@@ -1,9 +1,9 @@
 /*
  * sync_stress_test.c - the locks under a steady crowd (G2c, PLAN.md):
  * mutex order kept for queued waiters while new threads keep arriving,
- * how long a semaphore waiter can wait while others keep taking permits
- * (semaphore.h, FAIRNESS: NONE PROMISED - measured and bounded, not
- * ordered), and all four kinds of lock at once for some seconds with
+ * semaphore permits handed to waiters in arrival order and how long a
+ * waiter waits while others keep taking permits (semaphore.h, FAIRNESS:
+ * first come, first served since K455), and all four kinds of lock at once for some seconds with
  * their invariants checked. Run on 1, 2 and 4 CPUs (TEST_SMP=N); each
  * prints the lock counters it caused (sync/sync_stats.h).
  */
@@ -147,6 +147,106 @@ KTEST(mutex_fifo_order_holds_for_queued_waiters_under_new_arrivals)
     sync_stats_print(kprintf, &s0);
 }
 
+/* ------------------------------ semaphore: handed out in arrival order -- */
+
+/*
+ * K455: four threads line up on a semaphore with no permits, one after
+ * the other (each is in the line before the next starts), and a fifth
+ * waits with a time-out that runs out while it is third. Then permits
+ * come one at a time (the next once the last one's taker has run). Each
+ * must go to the waiter that has waited longest:
+ * a trydown() right after an up() finds nothing (the permit was handed,
+ * not counted - before K455 the caller of trydown took it), and the
+ * waiters return in their order. The timed-out one left the line and
+ * took nothing.
+ */
+#define ORDER_WAITERS 4
+
+static struct semaphore order_sem = SEMAPHORE_INIT(order_sem, 0, "arrival order");
+static uint64_t order_next;                 /* returns so far           */
+static uint64_t order_place[ORDER_WAITERS]; /* waiter i's return number */
+
+static size_t sem_queued(struct semaphore *sem)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&sem->lock);
+    for (struct list_node *node = sem->waiters.next; node != &sem->waiters; node = node->next)
+        n++;
+    spin_unlock_irqrestore(&sem->lock, flags);
+    return n;
+}
+
+static int order_waiter(void *argument)
+{
+    uint64_t i = (uint64_t)(uintptr_t)argument;
+    semaphore_down(&order_sem);
+    order_place[i] = __atomic_fetch_add(&order_next, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+static int order_timed_waiter(void *argument)
+{
+    int *result = argument;
+    *result = semaphore_down_timeout(&order_sem, 500);
+    return 0;
+}
+
+static bool wait_for_queued(struct semaphore *sem, size_t n)
+{
+    for (int i = 0; i < 2000 && sem_queued(sem) != n; i++)
+        thread_sleep_ms(1);
+    return sem_queued(sem) == n;
+}
+
+KTEST(semaphore_permits_go_to_waiters_in_arrival_order)
+{
+    order_next = 0;
+    struct thread *t[ORDER_WAITERS] = { NULL };
+    struct thread *timed = NULL;
+    int timed_result = 1;
+    bool lined_up = true;
+    for (uint64_t i = 0; i < ORDER_WAITERS; i++) {
+        t[i] = thread_create("in line", order_waiter, (void *)(uintptr_t)i);
+        /* Behind the timed one from the third on (it waits 500 ms: long
+         * enough for two more threads to line up). */
+        lined_up &= t[i] != NULL && wait_for_queued(&order_sem, (size_t)i + 1 + (i >= 2));
+        if (i == 1) {
+            timed = thread_create("in line, timed", order_timed_waiter, &timed_result);
+            lined_up &= timed != NULL && wait_for_queued(&order_sem, 3);
+        }
+    }
+    /* The timed one (third in line) gives up and leaves the line. */
+    if (timed != NULL)
+        thread_join(timed);
+    bool left = sem_queued(&order_sem) == ORDER_WAITERS;
+    /* One permit at a time, each time waiting until its taker has run:
+     * with several CPUs, two woken threads may run in either order, so
+     * the order checked is the order the permits were handed out. */
+    bool barged = false;
+    for (uint64_t k = 0; k < ORDER_WAITERS; k++) {
+        semaphore_up(&order_sem);
+        if (k == 0 && semaphore_trydown(&order_sem)) {
+            barged = true;                          /* must find nothing */
+            semaphore_up(&order_sem);
+        }
+        for (int i = 0; i < 2000 && __atomic_load_n(&order_next, __ATOMIC_SEQ_CST) <= k; i++)
+            thread_sleep_ms(1);
+    }
+    for (int i = 0; i < ORDER_WAITERS; i++)
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    kprintf("(returned as %lu %lu %lu %lu) ", order_place[0], order_place[1], order_place[2],
+            order_place[3]);
+    KCHECK(lined_up);
+    KCHECK_EQ(timed_result, -ETIMEDOUT);
+    KCHECK(left);
+    KCHECK(!barged);
+    for (int i = 0; i < ORDER_WAITERS; i++)
+        KCHECK_EQ(order_place[i], (uint64_t)i);
+    KCHECK_EQ(semaphore_count(&order_sem), 0);
+    KCHECK_EQ(sem_queued(&order_sem), 0);
+}
+
 /* ---------------------------------- semaphore: the longest wait, measured -- */
 
 /*
@@ -154,8 +254,9 @@ KTEST(mutex_fifo_order_holds_for_queued_waiters_under_new_arrivals)
  * one, working a little, giving it back and coming straight back for
  * another: arrivals never stop. Nobody may ever be inside with more
  * holders than permits, everyone must get turns, and the longest single
- * wait is reported - it is what barging costs (semaphore.h) - and must
- * stay under a bound far below a starvation's.
+ * wait is reported. Since K455 permits are handed out in arrival order
+ * (semaphore.h, FAIRNESS), so the longest wait is about one round of the
+ * other threads and the turns per thread are close.
  */
 #define SEM_THREADS 6
 #define SEM_PERMITS 2
@@ -219,11 +320,15 @@ KTEST(semaphore_longest_wait_under_sustained_arrivals_is_bounded)
     KCHECK(crowd_most <= SEM_PERMITS);
     KCHECK_EQ(semaphore_count(&crowd), SEM_PERMITS);
     KCHECK(fewest > 0);                     /* nobody starved outright */
-    /* Bounded, not fair: measured (QEMU, 16 December 2026) 4-5 ms on 4
-     * CPUs, 140-290 ms on 2 and 320-400 ms on 1 - there the thread that
-     * gives a permit back takes it again before the woken one runs, for
-     * the rest of its time slice. The bound is a starvation's: most of
-     * the run. */
+    /* Before K455 (barging, QEMU, 16 December 2026): longest 4-5 ms on 4
+     * CPUs, 140-290 ms on 2 and 320-400 ms on 1, turns per thread up to
+     * 7x apart on 1 CPU - the thread that gave a permit back took it
+     * again before the woken one ran, for the rest of its time slice.
+     * Handed out in arrival order, every thread gets about as many turns
+     * (measured: within 3 %); twice is far beyond the noise. The longest
+     * wait keeps the starvation bound (an emulator's host may stop a CPU
+     * for a while). */
+    KCHECK(most <= 2 * fewest);
     KCHECK(longest < (uint64_t)SEM_RUN_MS * 800000ull);
     sync_stats_print(kprintf, &s0);
 }

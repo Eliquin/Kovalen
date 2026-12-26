@@ -207,6 +207,8 @@ bool apps_program_path(const char *name, char *out);
  * caller). begin: a new hidden folder for NAME in the apps' folder, its
  * path to `staging_out` (FILE_PATH_MAX). commit: that folder, filled,
  * becomes the app (see apps.c for the steps and what a power cut leaves).
+ * begin refuses (-EEXIST) a name /bin has or kosh keeps for itself
+ * (security/shell_names.h): a typed name means one thing (K655).
  * abort: it goes. remove: the app goes, its data in the homes stays.
  */
 int  apps_begin(const char *name, char *staging_out);

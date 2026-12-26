@@ -124,7 +124,9 @@ struct aml_result {
  * arguments. For the kernel's own callers: no allowlist (the shell's
  * `acpi eval` uses acpi_aml_eval_safe). 0, -ENODEV (AML not running),
  * -ENOENT (no such object), -EINVAL (bad path), -EIO (the AML failed:
- * logged and counted).
+ * logged and counted), -ENOMEM (ACPICA ran out of memory on the way,
+ * finding the object or running it: it says nothing about the method -
+ * the same call may work a moment later; K653).
  */
 int acpi_aml_evaluate(const char *path, const uint64_t *args, unsigned count,
                       struct aml_result *out);
@@ -219,5 +221,14 @@ void acpi_ec_breaker_stats(uint64_t *trips, uint64_t *failed_fast);
 uint32_t acpi_ec_poll_interval(uint32_t current_ms, bool has_gpe, bool missed);
 /* Tests: the breaker's pause (0: the default, 30 s); returns the old. */
 uint64_t acpi_ec_test_breaker_ms(uint64_t ms);
+
+/* Tests (acpi_os.c): while on, every AcpiOsAllocate made by the CALLING
+ * thread fails (no other thread's, never in an interrupt), so an
+ * evaluation it makes ends with AE_NO_MEMORY - memory running short, on
+ * demand (K653). Off again with false. */
+void acpi_os_test_fail_allocations(bool on);
+/* The KTEST runner, after each test: switches it off; true if a test had
+ * left it on (that test then fails). */
+bool acpi_os_test_fail_allocations_left(void);
 
 #endif

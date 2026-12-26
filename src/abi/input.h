@@ -65,7 +65,27 @@ enum key_code {
     /* Modifiers. */
     KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_LEFT_ALT, KEY_LEFT_SUPER,
     KEY_RIGHT_CTRL, KEY_RIGHT_SHIFT, KEY_RIGHT_ALT, KEY_RIGHT_SUPER,
-    KEY_COUNT           /* keep last; stays below 128 (a 128-bit "down" map) */
+    KEY_COUNT,          /* the v1 keys: 106, frozen (src/abi/interface/v1.lock) */
+    /* MEDIA KEYS (K541): the consumer-control keys - USB HID's usage page
+     * 0x0C (Play/Pause 0xCD, Scan Next 0xB5, Scan Previous 0xB6, Stop
+     * 0xB7, Mute 0xE2, Volume Increment 0xE9, Volume Decrement 0xEA) and
+     * the PS/2 keyboards' E0 codes for the same (a laptop's Fn keys: E0
+     * 22, E0 19, E0 10, E0 24, E0 20, E0 30, E0 2E). They come after
+     * KEY_COUNT, which stays 106 for programs built against v1 (as
+     * AUDIO_OP_COUNT stayed 15): such a program may size a table by it,
+     * so the desktop never passes these keys on to a window - it acts on
+     * the volume keys itself (the master volume and mute, as the panel's
+     * speaker does) and keeps the others until a media session decides
+     * which app they go to (PLAN.md K541). They type no character. */
+    KEY_MEDIA_PLAY_PAUSE = KEY_COUNT,
+    KEY_MEDIA_NEXT,
+    KEY_MEDIA_PREVIOUS,
+    KEY_MEDIA_STOP,
+    KEY_VOLUME_MUTE,
+    KEY_VOLUME_UP,
+    KEY_VOLUME_DOWN,
+    KEY_CODE_END        /* keep last: every key code is below it; stays at
+                           most 128 (a 128-bit "down" map) */
 };
 
 /* Modifier and lock state, in every event (combine with |). */
@@ -116,6 +136,10 @@ enum input_event_type {
 /* SYS_INPUT_OPEN's flags. */
 #define INPUT_OPEN_SECURE 1u    /* the kernel's secure screen only: on top
                                  * of whoever has the input */
+#define INPUT_OPEN_MEDIA_KEYS 2u /* also deliver the media keys, codes from
+                                 * KEY_COUNT to KEY_CODE_END (K541): a v1
+                                 * program may size a table by KEY_COUNT,
+                                 * so only a reader that asks gets them */
 
 enum key_action {
     KEY_ACTION_RELEASE = 0,
@@ -260,7 +284,13 @@ struct input_owner {
  *
  * Anyone may GET. SET and SET_LAYOUT (G8b) are for root, and for the
  * FOREGROUND program of the person logged in (the one they are looking
- * at, or a program it started); with nobody logged in, for root only. A
+ * at, or a program it started); with nobody logged in, for root only -
+ * and SET_LAYOUT also for the session's login screen (K770, owner, 25
+ * December 2026: the program sessionk started as the login screen,
+ * running as nobody, in the foreground, while nobody is logged in), so a
+ * person can choose the layout their password is typed in. Once someone
+ * logs in, the layout goes back to what it was when the login screen
+ * started, and the desktop then sets the person's own. A
  * background job, or another account's, must not turn the mouse of
  * whoever sits at the computer upside down or change what their keys
  * type. Errors, each one rule:
@@ -343,7 +373,9 @@ _Static_assert(sizeof(struct input_owner) == 104, "struct input_owner is ABI");
 #define INPUT_EXPLAIN_VERSION       1u
 #define INPUT_EXPLAIN_OPEN          1u  /* SYS_INPUT_OPEN(0)                */
 #define INPUT_EXPLAIN_OPEN_SECURE   2u  /* SYS_INPUT_OPEN(INPUT_OPEN_SECURE)*/
-#define INPUT_EXPLAIN_CONFIGURE     3u  /* INPUT_CONFIG_SET / _SET_LAYOUT   */
+#define INPUT_EXPLAIN_CONFIGURE     3u  /* INPUT_CONFIG_SET (and, before
+                                           K770, SET_LAYOUT: the same rule) */
+#define INPUT_EXPLAIN_SET_LAYOUT    4u  /* INPUT_CONFIG_SET_LAYOUT (K770)   */
 
 #define INPUT_REASON_ALLOWED        0u  /* no rule refuses it now           */
 #define INPUT_REASON_NOT_FOREGROUND 1u  /* -EPERM: not the program the person

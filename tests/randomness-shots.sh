@@ -63,6 +63,10 @@ boot() {
 cat > "$W/steps-login" <<STEPS
 expect Session: login screen started
 sleep 4
+# The line is the sign-in's (the first stage shows only Log in and the
+# corner row): Enter opens it.
+key ret
+sleep 1
 screendump $W/login-not-ready-empty.ppm
 # The mouse only (a key would go into the name field): part of the bar.
 wiggle 60
@@ -73,6 +77,8 @@ STEPS
 cat > "$W/steps-settings" <<STEPS
 expect Session: login screen started
 sleep 4
+# The login screen's first stage: Enter opens the sign-in.
+key ret
 type root
 type toor
 sleep 2

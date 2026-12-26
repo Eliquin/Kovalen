@@ -41,6 +41,8 @@
 #include "lib/panic.h"
 #include "lib/klog.h"
 #include "security/agents.h"
+#include "proc/program_log.h"
+#include "lib/string.h"
 
 STATIC_ASSERT(PRIORITY_IDLE == SCHED_PRIORITY_IDLE && PRIORITY_LOW == SCHED_PRIORITY_LOW &&
               PRIORITY_NORMAL == SCHED_PRIORITY_NORMAL && PRIORITY_HIGH == SCHED_PRIORITY_HIGH,
@@ -263,6 +265,43 @@ static int64_t thread_join_op(struct process *p, uint64_t handle, uint64_t code_
     return err;
 }
 
+/* ------------------------------------------------------ thread names -- */
+
+STATIC_ASSERT(THREAD_NAME_LENGTH_MAX + 1 == THREAD_NAME_MAX, "the ABI's name length is the kernel's");
+
+/* THREAD_SET_NAME / THREAD_GET_NAME (K587): the text checked here, the
+ * thread found and named in process.c (process_thread_name), among the
+ * calling program's own threads only. */
+static int64_t thread_set_name_op(struct process *p, uint64_t tid, uint64_t user_name)
+{
+    char name[THREAD_NAME_MAX];
+    memset(name, 0, sizeof name);
+    long length = copy_string_from_user(name, (const char *)user_name, sizeof name);
+    if (length < 0)
+        return length;                  /* -EFAULT, -ENAMETOOLONG */
+    if (length == 0)
+        strlcpy(name, p->name, sizeof name);
+    /* Shown to people: what the program log does to a line. */
+    length = (long)program_log_clean(name, strlen(name));
+    name[length] = '\0';
+    return process_thread_name(p, tid, name, NULL);
+}
+
+static int64_t thread_get_name_op(struct process *p, uint64_t tid, uint64_t out, uint64_t size)
+{
+    char name[THREAD_NAME_MAX];
+    int err = process_thread_name(p, tid, NULL, name);
+    if (err < 0)
+        return err;
+    name[THREAD_NAME_MAX - 1] = '\0';
+    size_t length = strlen(name);
+    if (size < length + 1)
+        return -ERANGE;
+    if (!user_range_ok(out, length + 1) || copy_to_user((void *)out, name, length + 1) != 0)
+        return -EFAULT;
+    return (int64_t)length;
+}
+
 int64_t sys_thread(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     struct process *p = process_current();
@@ -309,6 +348,10 @@ int64_t sys_thread(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     }
     case THREAD_SELF:
         return (int64_t)thread_current()->id;
+    case THREAD_SET_NAME:
+        return thread_set_name_op(p, a, b);
+    case THREAD_GET_NAME:
+        return thread_get_name_op(p, a, b, c);
     case THREAD_SET_TLS: {
         if (!user_address_ok(a))
             return -EINVAL;

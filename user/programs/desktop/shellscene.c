@@ -61,7 +61,8 @@ static void body_draw(struct window *w)
 }
 static void body_pointer(struct window *w, const struct input_event *e) { (void)w; (void)e; }
 static void body_close(struct window *w) { (void)w; }
-static const struct window_ops body_ops = { body_draw, body_pointer, body_pointer, body_close };
+static const struct window_ops body_ops = { body_draw, body_pointer, body_pointer, body_close,
+                                            NULL };
 
 static struct window *scene_window(const char *title, const char *icon, int32_t x, int32_t y,
                                    int32_t w, int32_t h)
@@ -91,7 +92,7 @@ struct shot {
     uint64_t contrast;                  /* high contrast's (TK9)             */
 };
 static const struct shot shots[] = {
-    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x141ae6661beb4db6ull, 0x41cd00f121e28768ull, 0x6dfafc6edfccc822ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
+    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x2136388815f00bb0ull, 0xfbe374eaab6f006aull, 0xa83b2f0402dc2262ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
     { "shell-calendar", 0x6cf09bb4a341b94full, 0xf3015a4729602abeull, 0x19af1cd6eb5777ffull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull, 0x66fa9501b0ffc025ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull, 0x566c3034d5d000caull },
     { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull, 0x6d26a4a2bff10bc0ull }, { "shell-volume", 0x2b4b3575d319c157ull, 0xe4c3e8e1403156b7ull, 0xbfa355d034b9fe95ull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull, 0xf44c46de7ca7ad81ull },
 };
@@ -249,7 +250,7 @@ static int look_shots(struct gfx_surface *screen, struct window *win)
         { "shell-look", 5, -1, false, false, 0xc262ebea1841e0bdull },
         { "shell-look-file", 5, 0, false, false, 0xe2540981b56d4887ull },
         { "shell-look-view", 5, 3, true, false, 0x806a95604c383365ull },
-        { "shell-look-more", 10, -1, false, true, 0xf24d0b65b24f5d5dull },
+        { "shell-look-more", 10, -1, false, true, 0xfba47dd69b8a4949ull },
         /* an app without a menu bar merges too (the owner, 23 December
          * 2026): its name and buttons in the panel, the clock kept */
         { "shell-look-none", 0, -1, false, false, 0x90a3bb5165cb8320ull },
@@ -392,6 +393,132 @@ static void flyout_click(int32_t x, int32_t y)
             failures++;                                                         \
         }                                                                       \
     } while (0)
+
+/* The desktop's right-click menus (the owner's design, 25 December 2026):
+ * the empty desktop's menu, its Open > and Sort by > submenus opened by a
+ * click and by the keyboard, and a menu with the tool row and icons, each
+ * snug to its longest line, in the dark, light and high-contrast looks. */
+#define MCHECK(condition, ...) do {                                             \
+        if (!(condition)) {                                                     \
+            printf("desktop shell scene: menus: " __VA_ARGS__);                 \
+            printf("\n");                                                       \
+            failures++;                                                         \
+        }                                                                       \
+    } while (0)
+
+static bool scene_menu_key(uint16_t key)
+{
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.key = key;
+    e.action = KEY_ACTION_PRESS;
+    return menu_layer_key(&e);
+}
+
+static int scene_tools_chosen;
+static void scene_tools_pick(int id, void *context)
+{
+    (void)context;
+    scene_tools_chosen = id;
+}
+
+static void scene_tool_menu(void)
+{
+    static const struct menu_tool tools[] = {
+        { KUI_MARK_CUT, "Cut", false, 1 }, { KUI_MARK_COPY, "Copy", false, 2 },
+        { KUI_MARK_RENAME, "Rename", true, 3 }, { KUI_MARK_TRASH, "Move to Trash", false, 4 },
+    };
+    static const struct menu_item with[] = {
+        { .label = "Notepad", .icon = "notepad", .id = 20 },
+        { .label = "Paint", .icon = "paint", .id = 21 },
+    };
+    const struct menu_item items[] = {
+        { .label = "Open", .bold = true, .mark = KUI_MARK_OPEN, .keys = "Enter", .id = 10 },
+        { .label = "Open with", .mark = KUI_MARK_LIST, .sub = with, .sub_count = 2 },
+        { .label = "Compress...", .mark = KUI_MARK_ARCHIVE, .id = 11 },
+        { .label = "Copy path", .mark = KUI_MARK_PATH, .id = 12 },
+        { .label = "Properties", .mark = KUI_MARK_PROPERTIES, .keys = "Alt+Enter", .id = 13 },
+        { .label = NULL },
+        { .label = "Create shortcut", .mark = KUI_MARK_SHORTCUT, .id = 14 },
+    };
+    menu_open_tools(360, 180, false, tools, 4, items, 7, scene_tools_pick, NULL);
+}
+
+static int menu_scene(struct gfx_surface *screen)
+{
+    int failures = 0;
+    icons_scene(true);
+    static const struct { const char *name; uint64_t dark, light, contrast; } pics[] = {
+        { "shell-menu", 0xf134397e1629c8cbull, 0xec1d2635dfd84b5cull, 0xc951ac7c20dc2926ull },
+        { "shell-menu-open", 0xefe4be2352dea268ull, 0xa1d07979c825046eull, 0x19633b71791ea3dfull },
+        { "shell-menu-sort", 0x240102961044a159ull, 0x1c7c44767efd5efdull, 0x67340a9840a47a1aull },
+        { "shell-menu-tools", 0xf186e311c3a23a4bull, 0xbf9c5db6cc0d510bull, 0x9b7573afe65da91aull },
+    };
+    static const char *const suffix[] = { "", "-light", "-contrast" };
+    for (int look_i = 0; look_i <= 2; look_i++) {
+        desktop.choices.dark = look_i != 1;
+        desktop.choices.high_contrast = look_i == 2;
+        shell_look_refresh();
+        for (size_t i = 0; i < sizeof pics / sizeof pics[0]; i++) {
+            popup_close();
+            menu_close();
+            struct gfx_rect r[MENU_LEVELS];
+            if (i == 3) {
+                scene_tool_menu();
+                MCHECK(menu_levels(r, MENU_LEVELS) == 1, "the tool menu opens");
+            } else {
+                desktop_menu_open(300, 200);
+                MCHECK(menu_levels(r, MENU_LEVELS) == 1, "the desktop menu opens");
+                MCHECK(r[0].w < 320, "snug: %d px wide", r[0].w);
+                if (i == 1)
+                    MCHECK(menu_press(0, 7) && menu_levels(r, MENU_LEVELS) == 2,
+                           "a click on Open opens its categories");
+                if (i == 2) {
+                    /* the keyboard: Down to Sort by, Right opens it */
+                    scene_menu_key(KEY_DOWN);
+                    scene_menu_key(KEY_DOWN);
+                    scene_menu_key(KEY_RIGHT);
+                    MCHECK(menu_levels(r, MENU_LEVELS) == 2, "Right opens Sort by");
+                }
+            }
+            gfx_reset_clip(screen);
+            compose_scene(screen);
+            char name[64];
+            snprintf(name, sizeof name, "%s%s", pics[i].name, suffix[look_i]);
+            uint64_t want = look_i == 0 ? pics[i].dark : look_i == 1 ? pics[i].light
+                                                                     : pics[i].contrast;
+            if (golden_check("desktop", name, screen, want) < 0)
+                failures++;
+        }
+    }
+    /* The engine: Left/Esc close one level; Up from the first item
+     * reaches the tool row; a disabled tool can't be chosen; a tool's
+     * choice reaches `chosen` with its id. */
+    struct gfx_rect r[MENU_LEVELS];
+    menu_close();
+    desktop_menu_open(300, 200);
+    menu_press(0, 7);
+    scene_menu_key(KEY_LEFT);
+    MCHECK(menu_levels(r, MENU_LEVELS) == 1, "Left closes the submenu only");
+    scene_menu_key(KEY_ESCAPE);
+    MCHECK(menu_levels(r, MENU_LEVELS) < 0 && !menu_is_open(), "Esc closes the menu");
+    scene_tool_menu();
+    MCHECK(!menu_press(0, -3), "the dimmed Rename can't be chosen");
+    scene_tools_chosen = 0;
+    MCHECK(menu_press(0, -2) && scene_tools_chosen == 2 && !menu_is_open(),
+           "Copy in the tool row is chosen: %d", scene_tools_chosen);
+    scene_tool_menu();
+    scene_tools_chosen = 0;
+    MCHECK(menu_press(0, 1) && menu_levels(r, MENU_LEVELS) == 2 && menu_press(1, 1) &&
+           scene_tools_chosen == 21, "Open with > Paint gives its id: %d", scene_tools_chosen);
+    menu_close();
+    icons_scene(false);
+    desktop.choices.dark = 1;
+    desktop.choices.high_contrast = 0;
+    shell_look_refresh();
+    return failures;
+}
 
 /* The flyout's pictures (folded, and scrolled with the keys' ring on the
  * last app's speaker, in each theme) and what it does: speakers mute
@@ -577,6 +704,49 @@ static int volume_scene(struct gfx_surface *screen, const char *folder)
     flyout_line(NULL, first, sizeof first);
     VCHECK(strstr(first, "rows=0") && strstr(first, "status=\"none\""), "no apps: %s", first);
     VCHECK(popup.rect.h == 118 + 30 + 36, "a line saying so: %d", popup.rect.h);
+
+    /* The keyboard's media keys (K541): Volume Up and Down move the
+     * master 5 % a press and as they repeat, Mute mutes and unmutes it
+     * (a held Mute doesn't flicker), and the track keys are not the
+     * volume's (no app gets them yet: false). */
+    char before[256], after[256];
+    unsigned start_volume = 50;
+    struct input_event mk = { .type = INPUT_EVENT_KEY, .key = KEY_VOLUME_DOWN,
+                              .action = KEY_ACTION_PRESS };
+    for (int i = 0; i < 25; i++)            /* down to 0, whatever it was */
+        volume_media_key(&mk);
+    for (unsigned v = 0; v < start_volume; v += 5) {
+        mk.key = KEY_VOLUME_UP;
+        mk.action = v == 0 ? KEY_ACTION_PRESS : KEY_ACTION_REPEAT;
+        VCHECK(volume_media_key(&mk), "Volume Up is the desktop's");
+    }
+    VCHECK(flyout_has("Master volume", "value=50"), "Volume Up ten times: 50 %%");
+    mk.key = KEY_VOLUME_DOWN;
+    mk.action = KEY_ACTION_PRESS;
+    volume_media_key(&mk);
+    VCHECK(flyout_has("Master volume", "value=45"), "Volume Down: 45 %%");
+    mk.action = KEY_ACTION_RELEASE;
+    volume_media_key(&mk);
+    VCHECK(flyout_has("Master volume", "value=45"), "a release changes nothing");
+    flyout_line("Master volume", before, sizeof before);
+    mk.key = KEY_VOLUME_MUTE;
+    mk.action = KEY_ACTION_PRESS;
+    VCHECK(volume_media_key(&mk), "Mute is the desktop's");
+    VCHECK(flyout_has("Unmute all sound", "state=muted"), "Mute mutes the master");
+    mk.action = KEY_ACTION_REPEAT;
+    volume_media_key(&mk);
+    VCHECK(flyout_has("Unmute all sound", "state=muted"), "held, it stays muted");
+    mk.action = KEY_ACTION_PRESS;
+    volume_media_key(&mk);
+    flyout_line("Master volume", after, sizeof after);
+    VCHECK(flyout_has("Mute all sound", "state=sounding") && strcmp(before, after) == 0,
+           "Mute again: back at 45 %%: %s", after);
+    static const uint16_t track[] = { KEY_MEDIA_PLAY_PAUSE, KEY_MEDIA_NEXT, KEY_MEDIA_PREVIOUS,
+                                      KEY_MEDIA_STOP };
+    for (size_t i = 0; i < sizeof track / sizeof track[0]; i++) {
+        mk.key = track[i];
+        VCHECK(!volume_media_key(&mk), "a track key is not the volume's");
+    }
 out:
     popup_close();
     use_programs(3);                    /* back as the main pictures had it */
@@ -726,13 +896,13 @@ int shell_scene(void)
         int32_t gap;
         uint64_t expected;
     } shape_shots[] = {
-        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x999a75c81d4b37eaull },
-        { "shell-left", "apps", "left", 56, false, 4, 0xcb76eec1f88ebca5ull },
+        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x34ebbb14f7518851ull },
+        { "shell-left", "apps", "left", 56, false, 4, 0x907bd3791e3996c3ull },
         { "shell-left-calendar", "clock", "left", 56, false, 4, 0xd962c62ce4e48a0bull },
         { "shell-right", "windows", "right", 56, false, 4, 0x5cf2d2978f1c5515ull },
         { "shell-right-wide", "windows", "right", 200, false, 4, 0xc0ae7f5620f5a223ull },
         { "shell-top-thick", "power", "top", 48, false, 4, 0x72494bdf07dd5209ull },
-        { "shell-gap0", "apps", "top", 28, false, 0, 0xca456ba95b2c790full },
+        { "shell-gap0", "apps", "top", 28, false, 0, 0x1d44386f8ee72365ull },
         { "shell-autohide", NULL, "top", 28, true, 4, 0x4744ba7c5cbed732ull },
     };
     for (size_t i = 0; i < sizeof shape_shots / sizeof shape_shots[0]; i++) {
@@ -782,6 +952,35 @@ int shell_scene(void)
     }
     popup_close();
     menu_close();
+    /* K784: the docked keyboard stays above every window - one raised over
+     * it, or one opened after it, goes under it. */
+    struct window *dock = scene_window("Keyboard", "vkeyboard", 0, 500, 1280, 300);
+    struct window *over = scene_window("Over", "notepad", 100, 400, 640, 300);
+    if (dock == NULL || over == NULL) {
+        failures++;
+    } else {
+        dock->docked = true;
+        window_activate(dock);
+        window_activate(over);
+        if (window_at(300, 600) != dock) {
+            printf("desktop shell scene: a raised window covered the dock\n");
+            failures++;
+        }
+        struct window *later = scene_window("Later", "notepad", 120, 420, 640, 300);
+        if (later == NULL || window_at(300, 600) != dock || window_at(300, 450) != later) {
+            printf("desktop shell scene: a new window covered the dock\n");
+            failures++;
+        }
+        if (later != NULL)
+            window_destroy(later);
+    }
+    if (over != NULL)
+        window_destroy(over);
+    if (dock != NULL) {
+        dock->docked = false;
+        window_destroy(dock);
+    }
+    failures += menu_scene(&screen);
     printf("desktop shell scene: %s\n", failures == 0 ? "all pictures as expected" : "FAILED");
     return failures > 100 ? 100 : failures;
 }

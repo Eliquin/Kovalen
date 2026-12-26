@@ -207,6 +207,9 @@ struct file_job {
     char   (*names)[FILE_NAME_MAX];     /* a transfer (an undo): each path's */
                                         /* name to have in dest; NULL: its   */
                                         /* own (the job frees it)            */
+    char   (*dests)[FILE_PATH_MAX];     /* a transfer (an undo): each path's */
+                                        /* own folder instead of dest; NULL: */
+                                        /* dest for all (the job frees it)   */
 
     /* Results: the worker's until file_job_finished, then the window's. */
     struct op_report report;
@@ -221,6 +224,8 @@ struct file_job {
     uint64_t need, room;
     bool     cancelled_counting;        /* cancelled before anything was done */
     char     restored_to[FILE_PATH_MAX];/* a restore: where the last one went */
+    char   (*restored)[FILE_PATH_MAX];  /* a restore: per path, once done,   */
+                                        /* where it went (for Undo)          */
 
     /* Shared while it runs. */
     mutex_t  lock;                      /* guards `progress`                 */
@@ -395,7 +400,7 @@ enum glyph {
     GLYPH_FOLDER, GLYPH_COMPUTER, GLYPH_MEMORY, GLYPH_DISK, GLYPH_USB, GLYPH_SYSTEM,
     GLYPH_SEARCH, GLYPH_LIST, GLYPH_GRID, GLYPH_MENU, GLYPH_BACK, GLYPH_FORWARD, GLYPH_UP,
     GLYPH_CLOSE, GLYPH_CHEVRON, GLYPH_CHECK, GLYPH_LOCK, GLYPH_SORT_UP, GLYPH_SORT_DOWN,
-    GLYPH_EJECT, GLYPH_COUNT
+    GLYPH_EJECT, GLYPH_SHORTCUT_TILE, GLYPH_SHORTCUT_ARROW, GLYPH_COUNT
 };
 /* Make the pictures for `scale` (percent; nothing to do when it is the
  * scale they were made for). */
@@ -406,6 +411,9 @@ const struct gfx_surface *icon_big(enum icon_id id);
 /* A symbol, white, 16 points. */
 const struct gfx_surface *glyph_image(enum glyph g);
 enum icon_id icon_for_kind(enum item_kind kind);
+/* A shortcut's mark (view.c), drawn last in a kui_stack of an `icon`-
+ * pixel picture: the white tile and accent arrow at its bottom left. */
+void shortcut_badge(kui_ui *ui, int32_t icon);
 /* The glyph for a volume of this kind. */
 enum glyph volume_glyph(enum volume_kind kind);
 /* Shrink a picture into a smaller surface, averaging (good for icons). */
@@ -443,6 +451,7 @@ enum files_msg {
     MSG_SUBMENU,            /* ... a submenu's item opens it              */
     MSG_SUBMENU_CLOSE,
     MSG_SUBMENU_ITEM,       /* ... an item of the submenu                 */
+    MSG_MENU_TOOL,          /* ... a button of its tool row: .value        */
     MSG_DIALOG,             /* the open box: closed (KUI_WHAT_CLOSE)      */
     MSG_DIALOG_BUTTON,      /* ... a button: .value its number            */
     MSG_DIALOG_FIELD,       /* ... its text field                         */
@@ -480,6 +489,11 @@ void dialog_message(const char *title, const char *text);
 void dialog_ask(const char *title, const char *text, const char *yes, const char *no,
                 dialog_done done);
 void dialog_ask_danger(const char *title, const char *text, const char *yes, const char *no,
+                       dialog_done done);
+/* A question only the person may say yes to (its first button is
+ * KUI_PERSON_ONLY), not red: nothing is lost, but it is theirs to start
+ * (opening many items at once). */
+void dialog_ask_person(const char *title, const char *text, const char *yes, const char *no,
                        dialog_done done);
 /* A box with a text field, `initial` in it with its first `select_to`
  * bytes chosen (a rename chooses the name, not the extension). */
@@ -523,11 +537,25 @@ struct menu_item {
     const struct menu_item *submenu;
     int         submenu_count;
     bool        person_only;    /* KUI_PERSON_ONLY                   */
+    uint8_t     mark;           /* its icon (enum kui_mark), or 0    */
 };
+/* A button of the menu's tool row (Cut, Copy, Paste, Rename, Trash). */
+struct menu_tool {
+    uint8_t     mark;           /* enum kui_mark                     */
+    const char *name;           /* its name and tooltip              */
+    int         action;
+    bool        enabled;
+    bool        person_only;
+};
+#define MENU_TOOLS_MAX 6
 typedef void (*menu_chosen)(int action);
 /* Open it at (x, y), pixels in the window; `name` for the meaning tree. */
 void menu_show(int32_t x, int32_t y, const struct menu_item *items, int count,
                menu_chosen chosen, const char *name);
+/* The same with a tool row of buttons over the items. */
+void menu_show_tools(int32_t x, int32_t y, const struct menu_tool *tools, int tool_count,
+                     const struct menu_item *items, int count, menu_chosen chosen,
+                     const char *name);
 bool menu_is_open(void);
 void menu_close(void);
 void menu_view(kui_ui *ui);
@@ -535,6 +563,8 @@ bool menu_update(const struct kui_msg *m);
 /* Item n of the open menu (or of its submenu), for the self-test. */
 kui_id menu_item_id(int n);
 kui_id submenu_item_id(int n);
+kui_id menu_tool_id(int n);             /* button n of the tool row */
+int    menu_tool_find(int action);      /* its tool, or -1             */
 /* The number of the item with this action in the open menu (-1: none). */
 int  menu_find(int action);
 /* ... and in the submenu of item `parent`. */
@@ -569,6 +599,11 @@ enum command {
     CMD_EXTRACT_HERE, CMD_EXTRACT_TO, CMD_COMPRESS,     /* Kondensar */
     CMD_INSTALL_APP,                                    /* a NAME.kapp  */
     CMD_UNDO,                                           /* Ctrl+Z       */
+    CMD_REDO,                                           /* Ctrl+Y       */
+    CMD_CREATE_SHORTCUT,        /* shortcuts (fileops/shortcut.c): here, */
+    CMD_SHORTCUT_DESKTOP,       /* on the desktop,                       */
+    CMD_SHORTCUT_TARGET,        /* and where a shortcut's target is      */
+    CMD_PASTE_INTO,             /* paste into the one selected folder (K803) */
     CMD_COUNT
 };
 
@@ -648,6 +683,15 @@ struct explorer {
      * written down instead (the self-test reads it): "notepad notes.txt;" */
     bool              headless;
     char              scene_log[400];
+    /* K539: run as administrator by the root dialog (a "root task"): the
+     * kernel lets us start only the dialog's allow-list, so running
+     * programs, Open with, Open terminal here, Compress and the other
+     * helpers are off (ROOT_TASK_NOT_HERE; root_task_may_start). */
+    bool              root_task;
+    /* Runs as root (a root task, sudo, root's own session): a drop from
+     * another window is refused (the desktop already keeps a person's
+     * drags from root windows; K539 final review). */
+    bool              as_root;
     /* The window's size in points, from the last frame (remembered when
      * Files closes). */
     int32_t           width, height;
@@ -679,6 +723,7 @@ bool command_enabled(enum command c);
 /* Only the person may run it (an agent's press is refused). */
 /* What Ctrl+Z would undo ("Undo rename"), or NULL (commands.c, UNDO). */
 const char *undo_label(void);
+const char *redo_label(void);
 bool command_person_only(enum command c);
 /* Which place is selected in the sidebar (-1: none). */
 int  current_place(void);
@@ -776,11 +821,32 @@ void search_set(const char *text, size_t length);
 bool folder_changed_outside(void);
 uint64_t files_last_load(void);
 /* Programs we start. */
+/* K539: may a root task (app.root_task) start `program` with `argv`? The
+ * root dialog's allow-list and argument rules, as the kernel applies them. */
+bool root_task_may_start(const char *program, const char *const *argv, size_t argc);
+/* K539: does Files run as root (app.as_root) refuse to paste this clip?
+ * `err` and `info` are clipboard_info's; `sequence` the clip read (0 if
+ * not read yet). Only root's own clip passes. */
+bool paste_refused_as_root(int err, const struct clipboard_info *info, uint64_t sequence);
 bool launch_with(const char *program, const char *option, const char *argument,
                  const char *target);
 void launch(const char *program, const char *argument, const char *target);
 void show_properties(const char *path);
 void open_item(long index);
+/* Open shortcut `path` (main.c): its target as opening the target itself
+ * would - a folder shown here, a file with its app, a program run (the
+ * person's alone). A target that is gone says so and offers "Delete
+ * shortcut" (to the Trash). */
+void open_shortcut(const char *path);
+/* Show the folder `path` is in, with it selected - for a folder too
+ * (navigate would open that one): "Open target location". */
+void navigate_to_item(const char *path);
+/* Move one item to the Trash, as Delete does (commands.c). */
+void trash_one(const char *path);
+/* Open with the selection: several are each opened (K552, main.c). */
+void open_selected(void);
+void open_selected_pending(void);
+bool selection_runs_programs(void);
 void children_tick(void);
 void step_aside_tick(void);
 void children_quit(void);
@@ -844,8 +910,16 @@ void files_scene_step(kui_app *a, uint64_t now_ms);
 void files_scene_close(kui_app *a);
 /* Files headless on a real folder (main.c): the window's self-test copies,
  * deletes and refuses in /tmp through it. Close it with files_scene_close. */
-/* json.c: `files --json [FOLDER]` (and --help): a folder as JSON, no window. */
+/* json.c: `files --json [FOLDER]` (and --help): a folder as JSON, no window;
+ * also the Trash, Starred, Recent and a search of a tree (K551). */
 int  files_json(int argc, char **argv);
+/* For json.c: the saved Starred (`recent` false) or Recent paths, as the
+ * window shows them, read from the settings in `folder` (/config, or a
+ * test's). At most `max` (the lists keep at most 32 and 24); 0 when the
+ * settings can't be opened. */
+#define FILES_SAVED_MAX 32
+size_t files_saved_paths(const char *folder, bool recent, char (*out)[FILE_PATH_MAX],
+                         size_t max);
 /* Copy or move `paths` into `dest`, as a drop does (commands.c). */
 void files_transfer_paths(const char *const *paths, size_t count, const char *dest, bool move);
 /* The message being handled came from an agent: say that `what` is the

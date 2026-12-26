@@ -24,7 +24,9 @@
 
 #define ALIGNS "start center end"
 #define MARKS  "none check dot chevron-down chevron-right cross ring arc chevron-up " \
-               "search eye grip chevron-left calendar halo plus"
+               "search eye grip chevron-left calendar halo plus clock cut copy paste rename trash " \
+               "open list archive path properties shortcut desktop star grid sort refresh undo " \
+               "new apps gear terminal folder file"
 #define FONTS  "caption body strong subtitle title display mono"
 #define STATES "hot pressed focused disabled checked warning danger over empty away " \
                "today outside marked weekend"
@@ -198,6 +200,9 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
     [KUI__P_CONTENT_COLORS] = PROP("content-colors", KUI_CAT_BOOL, 0, NULL, "false",
         "its colours are its content (a colour sample, a chart's series): high contrast "
         "keeps them"),
+    [KUI__P_WHEEL_PASSES] = PROP("wheel-passes", KUI_CAT_BOOL, 0, NULL, "false",
+        "a tracked element leaves the wheel to the list or scroll box around it (its "
+        "presses and drags stay its own); only with track"),
 };
 
 const struct kui_cat_prop *kui_catalog_props(uint32_t *count)
@@ -280,6 +285,7 @@ static const struct kui_cat_hint hints[KUI__P_TOTAL] = {
     [KUI__P_SHOW]        = H(PART, WORDS, 0, NULL),
     [KUI__P_CURSOR]      = H(LOOK, CHOICE, 0, NULL),
     [KUI__P_CONTENT_COLORS] = H(LOOK, TOGGLE, 0, NULL),
+    [KUI__P_WHEEL_PASSES] = H(BEHAVIOUR, TOGGLE, 0, NULL),
 };
 
 const struct kui_cat_hint *kui_catalog_hints(uint32_t *count)
@@ -592,12 +598,15 @@ const struct kui_cat_element *kui_catalog(uint32_t *count)
 
 /* The properties past 1.0's mask follow from the element's others:
  * content-colors goes with any colour property (background, border or
- * color), on every element that has one. */
+ * color), on every element that has one; wheel-passes (K683) with track,
+ * since it changes only what a tracked element does with the wheel. */
 struct kui__props kui__element_props(const struct kui_cat_element *e)
 {
     struct kui__props s = { .lo = e->props, .hi = 0 };
     if (e->props & (B(BACKGROUND) | B(BORDER) | B(COLOR)))
         kui__props_add(&s, KUI__P_CONTENT_COLORS);
+    if (e->props & B(TRACK))
+        kui__props_add(&s, KUI__P_WHEEL_PASSES);
     return s;
 }
 

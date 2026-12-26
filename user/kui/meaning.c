@@ -20,7 +20,9 @@
  * checkbox, switch, radio, custom, decoration (a box or mark), image,
  * link, badge, progress, slider, segment, busy. After at=,
  * value=V/MIN-MAX for a progress bar or slider (the action "set" takes
- * a value: kui_act_value). A control's template parts are its look,
+ * a value: kui_act_value). A spin box says value=V/MIN-MAX too and
+ * actions=set,step (K566: "set" by kui_act_value, clamped as typed text
+ * is; "step" its arrows and keys, as before). A control's template parts are its look,
  * not its meaning: they are not listed. Version 1 only ever gains roles,
  * and fields at the end of a line; a reader skips what it doesn't know.
  * TK3c added, last on a line: tip= (the tooltip, quoted) and shortcut=
@@ -185,7 +187,8 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
     static const char *const agents[] = { "on", "paused", "off" };
     addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u agents=%s%s\n",
          (unsigned)count, (int)ui->width, (int)ui->height, (unsigned)ui->scale,
-         agents[ui->agents], ui->choices.high_contrast ? " contrast=high" : "");
+         ui->as_root ? "off" : agents[ui->agents],     /* K539: a root program's */
+         ui->choices.high_contrast ? " contrast=high" : "");
     /* the tree's order (a pop-up is listed under the window, after what
      * came before it), not the array's */
     for (int32_t i = total > 0 ? 0 : KUI_NONE; i != KUI_NONE; i = next_in_tree(ui, i)) {
@@ -242,7 +245,7 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         else if (kui__interactive(n) && n->p.msg != 0 && n->kind != KUI_PASSWORD)
             item(&o, &first, " actions=", n->kind == KUI_SLIDER || n->kind == KUI_SPLITTER ? "set"
                                          : n->kind == KUI_FIELD || n->kind == KUI_TEXTAREA
-                                           ? "type" : n->kind == KUI_SPINBOX ? "step"
+                                           ? "type" : n->kind == KUI_SPINBOX ? "set,step"
                                            : "press");
         if (n->kind == KUI_COMMAND && n->p.msg != 0 && !(n->p.flags & KUI_DISABLED))
             item(&o, &first, " actions=", "press");

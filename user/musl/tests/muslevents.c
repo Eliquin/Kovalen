@@ -4,7 +4,10 @@
  * pipe and a socket), waits that only a wake-up ends (a signalfd, nested
  * epolls: K245), memfd_create, /dev/null and /dev/zero, and
  * shm_open/shm_unlink shared between two programs (the parent and itself
- * started again as "shm-child"). Exits 0 only if everything holds.
+ * started again as "shm-child"). epoll's K645 checks: members added
+ * while a thread waits, EPOLLET (re-armed by EAGAIN, short transfers and
+ * accepts), closes meeting opens on one number, an epoll closed under a
+ * waiter. Exits 0 only if everything holds.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -25,7 +28,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
+#include <netinet/in.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -322,6 +327,518 @@ static pthread_t start_later(struct later *l)
  * when a pipe it watches is written. Each with no timeout: the wait ends
  * because the kernel's wait was told (the watch, the members' handles).
  */
+/* A member added (or re-armed by MOD) while another thread already
+ * waits forever in epoll_wait is seen at once (K645): .NET's socket
+ * engine waits on an epoll holding only its own pipe, then adds each
+ * socket from other threads. */
+struct adder {
+	int ep, fd, op;
+	unsigned long long data;
+};
+
+static void *add_to_epoll(void *arg)
+{
+	struct adder *a = arg;
+	struct timespec ts = { 0, 40 * 1000000L };
+	nanosleep(&ts, 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = a->data };
+	epoll_ctl(a->ep, a->op, a->fd, &e);
+	return 0;
+}
+
+static void check_added_while_waiting(void)
+{
+	int ep = epoll_create1(0), ready[2], other[2];
+	CHECK(ep >= 0 && pipe(ready) == 0 && pipe(other) == 0);
+	CHECK(write(ready[1], "x", 1) == 1);            /* readable from the start */
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 1 }, out[2];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, other[0], &e) == 0);  /* never ready */
+	struct adder a = { ep, ready[0], EPOLL_CTL_ADD, 42 };
+	pthread_t t;
+	CHECK(pthread_create(&t, 0, add_to_epoll, &a) == 0);
+	long long start = now_ms();
+	int n = epoll_wait(ep, out, 2, 5000);
+	long long took = now_ms() - start;
+	CHECK(n == 1 && out[0].data.u64 == 42);
+	CHECK(took >= 30 && took < 2000);               /* not at the 5 s timeout */
+	pthread_join(t, 0);
+
+	/* A one-shot entry reported, then re-armed by MOD while waiting. */
+	e.events = EPOLLIN | EPOLLONESHOT;
+	e.data.u64 = 7;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, ready[0], &e) == 0);
+	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.u64 == 7);
+	CHECK(epoll_wait(ep, out, 2, 0) == 0);          /* disarmed */
+	a.op = EPOLL_CTL_MOD;
+	a.data = 8;
+	CHECK(pthread_create(&t, 0, add_to_epoll, &a) == 0);
+	start = now_ms();
+	n = epoll_wait(ep, out, 2, -1);
+	took = now_ms() - start;
+	CHECK(n == 1 && out[0].data.u64 == 8 && took < 2000);
+	pthread_join(t, 0);
+	/* Nothing changed since: a short wait still times out. */
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, ready[0], 0) == 0);
+	CHECK(epoll_wait(ep, out, 2, 30) == 0);
+	close(ready[0]);
+	close(ready[1]);
+	close(other[0]);
+	close(other[1]);
+	close(ep);
+}
+
+/* EPOLLET (K645): a reported condition comes again only after the
+ * program found nothing to do on that side (EAGAIN) or a MOD; a
+ * level-triggered entry keeps reporting. */
+static void check_edge_triggered(void)
+{
+	int ep = epoll_create1(0), p[2];
+	CHECK(ep >= 0 && pipe2(p, O_NONBLOCK) == 0);
+	struct epoll_event e = { .events = EPOLLIN | EPOLLET, .data.u64 = 1 }, out[4];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e) == 0);
+	e.events = EPOLLOUT | EPOLLET;
+	e.data.u64 = 2;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[1], &e) == 0);
+
+	/* The write end: writable, reported once, then quiet. */
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 2 && (out[0].events & EPOLLOUT));
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);
+	CHECK(epoll_wait(ep, out, 4, 30) == 0);         /* waits, doesn't spin through */
+
+	/* One byte: the read end reports once; reading it all to EAGAIN and a
+	 * new byte bring it back. */
+	CHECK(write(p[1], "a", 1) == 1);
+	int n = epoll_wait(ep, out, 4, 1000);
+	CHECK(n == 1 && out[0].data.u64 == 1 && (out[0].events & EPOLLIN));
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* still there, not new */
+	char buf[4096];
+	CHECK(read(p[0], buf, sizeof buf) == 1);
+	CHECK(read(p[0], buf, sizeof buf) == -1 && errno == EAGAIN);
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* empty: nothing */
+	CHECK(write(p[1], "b", 1) == 1);
+	CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 1);
+
+	/* Filled to EAGAIN, the write end reports again once room is made. */
+	CHECK(read(p[0], buf, sizeof buf) == 1);
+	CHECK(read(p[0], buf, sizeof buf) == -1 && errno == EAGAIN);
+	long filled = 0;
+	for (;;) {
+		ssize_t w = write(p[1], buf, sizeof buf);
+		if (w < 0)
+			break;
+		filled += w;
+		if (filled > (64L << 20))
+			break;
+	}
+	CHECK(errno == EAGAIN && filled > 0 && filled <= (64L << 20));
+	/* (the read end has news: it was emptied to EAGAIN before; the full
+	 * write end has none) */
+	n = epoll_wait(ep, out, 4, 0);
+	CHECK(n == 1 && out[0].data.u64 == 1);
+	CHECK(read(p[0], buf, sizeof buf) > 0);         /* room now */
+	n = epoll_wait(ep, out, 4, 1000);
+	CHECK(n == 1 && out[0].data.u64 == 2 && (out[0].events & EPOLLOUT));
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);
+
+	/* MOD re-arms; a level-triggered entry reports every time. */
+	e.events = EPOLLOUT | EPOLLET;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, p[1], &e) == 0);
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 2);
+	e.events = EPOLLIN;
+	e.data.u64 = 1;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &e) == 0);
+	for (int i = 0; i < 3; i++) {
+		n = epoll_wait(ep, out, 4, 0);
+		CHECK(n == 1 && out[0].data.u64 == 1);
+	}
+	close(p[0]);
+	close(p[1]);
+
+	/* A closed descriptor leaves every epoll (K645): the next one given
+	 * the same number (and maybe the same handle) can be added, and a
+	 * descriptor replaced by dup2 is gone too. */
+	int q[2], r[2];
+	CHECK(pipe(q) == 0);
+	e.events = EPOLLIN;
+	e.data.u64 = 20;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, q[0], &e) == 0);
+	int number = q[0];
+	close(q[0]);
+	close(q[1]);
+	CHECK(pipe(r) == 0);
+	CHECK(r[0] == number);                          /* the lowest free, again */
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, r[0], &e) == -1 && errno == ENOENT);
+	e.data.u64 = 21;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, r[0], &e) == 0);
+	CHECK(write(r[1], "z", 1) == 1);
+	n = epoll_wait(ep, out, 4, 1000);
+	CHECK(n == 1 && out[0].data.u64 == 21);
+	int s[2];
+	CHECK(pipe(s) == 0);
+	CHECK(dup2(s[0], r[0]) == r[0]);               /* r[0] now another pipe */
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, r[0], 0) == -1 && errno == ENOENT);
+	CHECK(write(s[1], "y", 1) == 1);
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* not watched: nothing */
+	close(s[0]);
+	close(s[1]);
+	close(r[0]);
+	close(r[1]);
+	close(ep);
+}
+
+/* .NET's socket engine (K645): one thread waits forever on an epoll; a
+ * connected TCP socket is added edge-triggered for in, out and the
+ * peer's close after a receive said EAGAIN; its "writable" is reported
+ * once; data sent later wakes the waiter with "readable". */
+struct engine {
+	int ep;
+	int got;                    /* events seen for data 9 */
+	unsigned events;
+	int stop;
+};
+
+static void *engine_loop(void *arg)
+{
+	struct engine *g = arg;
+	struct epoll_event out[8];
+	while (!__atomic_load_n(&g->stop, __ATOMIC_ACQUIRE)) {
+		int n = epoll_wait(g->ep, out, 8, -1);
+		for (int i = 0; i < n; i++) {
+			if (out[i].data.u64 == 9) {
+				__atomic_or_fetch(&g->events, out[i].events, __ATOMIC_RELEASE);
+				__atomic_add_fetch(&g->got, 1, __ATOMIC_RELEASE);
+			}
+		}
+	}
+	return 0;
+}
+
+static unsigned wait_events(struct engine *g, unsigned want, int ms)
+{
+	long long end = now_ms() + ms;
+	while (now_ms() < end) {
+		unsigned have = __atomic_load_n(&g->events, __ATOMIC_ACQUIRE);
+		if (have & want)
+			return have;
+		struct timespec ts = { 0, 5 * 1000000L };
+		nanosleep(&ts, 0);
+	}
+	return __atomic_load_n(&g->events, __ATOMIC_ACQUIRE);
+}
+
+static void check_socket_engine(void)
+{
+	int lst = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001) };
+	socklen_t len = sizeof a;
+	CHECK(lst >= 0 && bind(lst, (struct sockaddr *)&a, sizeof a) == 0 && listen(lst, 4) == 0);
+	CHECK(getsockname(lst, (struct sockaddr *)&a, &len) == 0);
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(c >= 0 && connect(c, (struct sockaddr *)&a, sizeof a) == 0);
+	int p = accept4(lst, 0, 0, SOCK_NONBLOCK);
+	CHECK(p >= 0);
+
+	struct engine g = { epoll_create1(EPOLL_CLOEXEC), 0, 0, 0 };
+	CHECK(g.ep >= 0);
+	int wake[2];
+	CHECK(pipe2(wake, O_NONBLOCK) == 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 1 };
+	CHECK(epoll_ctl(g.ep, EPOLL_CTL_ADD, wake[0], &e) == 0);
+	pthread_t t;
+	CHECK(pthread_create(&t, 0, engine_loop, &g) == 0);
+	struct timespec ts = { 0, 30 * 1000000L };
+	nanosleep(&ts, 0);                              /* the engine waits */
+
+	char buf[64];
+	CHECK(recv(p, buf, sizeof buf, 0) == -1 && errno == EAGAIN);
+	e.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+	e.data.u64 = 9;
+	CHECK(epoll_ctl(g.ep, EPOLL_CTL_ADD, p, &e) == 0);
+	unsigned seen = wait_events(&g, EPOLLOUT, 2000);
+	CHECK(seen & EPOLLOUT);
+	CHECK(!(seen & EPOLLIN));
+	nanosleep(&ts, 0);
+	int before = __atomic_load_n(&g.got, __ATOMIC_ACQUIRE);
+	nanosleep(&ts, 0);
+	CHECK(__atomic_load_n(&g.got, __ATOMIC_ACQUIRE) == before);  /* quiet: not spinning */
+	CHECK(send(c, "data", 4, 0) == 4);
+	seen = wait_events(&g, EPOLLIN, 2000);
+	CHECK(seen & EPOLLIN);                          /* the data woke the engine */
+	CHECK(recv(p, buf, sizeof buf, 0) == 4);
+	CHECK(recv(p, buf, sizeof buf, 0) == -1 && errno == EAGAIN);
+	__atomic_and_fetch(&g.events, 0, __ATOMIC_RELEASE);
+	CHECK(send(c, "more", 4, 0) == 4);
+	seen = wait_events(&g, EPOLLIN, 2000);
+	CHECK(seen & EPOLLIN);                          /* again after EAGAIN */
+	close(c);                                       /* the peer's close */
+	CHECK(recv(p, buf, sizeof buf, 0) == 4);
+	__atomic_and_fetch(&g.events, 0, __ATOMIC_RELEASE);
+	CHECK(recv(p, buf, sizeof buf, 0) == 0 || errno == EAGAIN);
+	seen = wait_events(&g, EPOLLRDHUP | EPOLLHUP | EPOLLIN, 2000);
+	CHECK(seen & (EPOLLRDHUP | EPOLLHUP | EPOLLIN));
+
+	__atomic_store_n(&g.stop, 1, __ATOMIC_RELEASE);
+	CHECK(write(wake[1], "w", 1) == 1);
+	pthread_join(t, 0);
+	close(p);
+	close(lst);
+	close(wake[0]);
+	close(wake[1]);
+	close(g.ep);
+}
+
+/* EPOLLET re-arms where Linux would see a new edge (K645 review): after a
+ * short read (an nginx-style program stops there, it doesn't read on to
+ * EAGAIN), a short write, and an accept - a listener that takes one
+ * connection and waits is told of the next one queued. A full read does
+ * not re-arm: there may be more, and the program reads on. */
+static void check_edges_like_linux(void)
+{
+	int ep = epoll_create1(0), p[2], q[2];
+	CHECK(ep >= 0 && pipe2(p, O_NONBLOCK) == 0 && pipe2(q, O_NONBLOCK) == 0);
+	struct epoll_event e = { .events = EPOLLIN | EPOLLET, .data.u64 = 1 }, out[4];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e) == 0);
+	char buf[4096];
+	CHECK(write(p[1], "abc", 3) == 3);
+	CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 1);
+	CHECK(read(p[0], buf, 100) == 3);               /* short: all there was */
+	CHECK(write(p[1], "d", 1) == 1);
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 1);  /* the new data */
+	CHECK(write(p[1], "ef", 2) == 2);
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* reported, not read since */
+	CHECK(read(p[0], buf, 1) == 1);                 /* full: may be more */
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);
+	CHECK(read(p[0], buf, 100) == 2);               /* short */
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* re-armed, but empty */
+	CHECK(write(p[1], "g", 1) == 1);
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 1);
+
+	/* A short write: the pipe is full there; room made later is news. */
+	e.events = EPOLLOUT | EPOLLET;
+	e.data.u64 = 2;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, q[1], &e) == 0);
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 2);
+	ssize_t w = 0;
+	long total = 0;
+	static char big[5000];          /* past PIPE_ATOMIC_MAX: may go in in part */
+	memset(big, 'x', sizeof big);
+	do {                            /* 5000 doesn't divide the pipe's size */
+		w = write(q[1], big, sizeof big);
+		total += w > 0 ? w : 0;
+	} while (w == (ssize_t)sizeof big && total < (64L << 20));
+	CHECK(w > 0 && w < (ssize_t)sizeof big);       /* stopped at a short write, no EAGAIN */
+	CHECK(read(q[0], buf, sizeof buf) == (ssize_t)sizeof buf);      /* room */
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 2 && (out[0].events & EPOLLOUT));
+
+	/* A listener: one accept, then the next connection queued is told. */
+	int lst = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001) };
+	socklen_t len = sizeof a;
+	CHECK(lst >= 0 && bind(lst, (struct sockaddr *)&a, sizeof a) == 0 && listen(lst, 4) == 0);
+	CHECK(getsockname(lst, (struct sockaddr *)&a, &len) == 0);
+	e.events = EPOLLIN | EPOLLET;
+	e.data.u64 = 3;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, lst, &e) == 0);
+	int c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(c1 >= 0 && connect(c1, (struct sockaddr *)&a, sizeof a) == 0);
+	CHECK(c2 >= 0 && connect(c2, (struct sockaddr *)&a, sizeof a) == 0);
+	CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 3);
+	int s1 = accept(lst, 0, 0);
+	CHECK(s1 >= 0);
+	CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 3);   /* the second */
+	int s2 = accept(lst, 0, 0);
+	CHECK(s2 >= 0);
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* none left */
+	CHECK(accept(lst, 0, 0) == -1 && errno == EAGAIN);
+	close(s1);
+	close(s2);
+	close(c1);
+	close(c2);
+	close(lst);
+	close(p[0]);
+	close(p[1]);
+	close(q[0]);
+	close(q[1]);
+	close(ep);
+}
+
+/* fcntl's flags don't make a descriptor another file (K645 review): an
+ * entry added before O_NONBLOCK or FD_CLOEXEC was set still reports. */
+static void check_flags_keep_the_entry(void)
+{
+	int ep = epoll_create1(0), p[2];
+	CHECK(ep >= 0 && pipe(p) == 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 31 }, out[2];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e) == 0);
+	CHECK(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);
+	CHECK(fcntl(p[0], F_SETFD, FD_CLOEXEC) == 0);
+	CHECK(write(p[1], "k", 1) == 1);
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 31);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p[0], 0) == 0);  /* and it is still there */
+	close(p[0]);
+	close(p[1]);
+	close(ep);
+}
+
+/* Two threads open, add, remove and close descriptors on one epoll, so
+ * one's close and the other's open meet on the same number (K645
+ * review): a close takes only its own file's entry - never an entry the
+ * other thread just added (its DEL said ENOENT), and an entry left for
+ * the closed file never makes the new one's ADD fail (EEXIST). */
+struct churn {
+	int ep;
+	int bad;
+};
+
+static void *churn_loop(void *arg)
+{
+	struct churn *c = arg;
+	for (int i = 0; i < 20000; i++) {
+		int f[2];
+		if (pipe(f) != 0) {
+			__atomic_add_fetch(&c->bad, 1, __ATOMIC_RELAXED);
+			break;
+		}
+		struct epoll_event e = { .events = EPOLLIN, .data.u64 = (uint64_t)f[0] };
+		if (epoll_ctl(c->ep, EPOLL_CTL_ADD, f[0], &e) != 0)
+			__atomic_add_fetch(&c->bad, 1, __ATOMIC_RELAXED);
+		else if (epoll_ctl(c->ep, EPOLL_CTL_DEL, f[0], 0) != 0)
+			__atomic_add_fetch(&c->bad, 1, __ATOMIC_RELAXED);
+		close(f[0]);
+		close(f[1]);
+	}
+	return 0;
+}
+
+static void check_close_meets_open(void)
+{
+	struct churn c = { epoll_create1(0), 0 };
+	CHECK(c.ep >= 0);
+	pthread_t t[3];
+	for (int i = 0; i < 3; i++)
+		CHECK(pthread_create(&t[i], 0, churn_loop, &c) == 0);
+	for (int i = 0; i < 3; i++)
+		pthread_join(t[i], 0);
+	CHECK(c.bad == 0);
+	if (c.bad)
+		fprintf(stderr, "muslevents: %d adds or removes failed\n", c.bad);
+	close(c.ep);
+}
+
+/* An epoll closed by another thread while one waits on it (K645 review):
+ * the wait holds it, so nothing is freed under it, and it ends with the
+ * event that came, as on Linux. Before, the close unmapped the interest
+ * list the waiter then read. */
+struct closed_wait {
+	int ep;
+	int n;
+	uint64_t data;
+};
+
+static void *wait_on_closed(void *arg)
+{
+	struct closed_wait *w = arg;
+	struct epoll_event out[2];
+	w->n = epoll_wait(w->ep, out, 2, 5000);
+	if (w->n == 1)
+		w->data = out[0].data.u64;
+	return 0;
+}
+
+static void check_epoll_closed_while_waiting(void)
+{
+	int p[2];
+	struct closed_wait w = { epoll_create1(0), -2, 0 };
+	CHECK(w.ep >= 0 && pipe(p) == 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 42 };
+	CHECK(epoll_ctl(w.ep, EPOLL_CTL_ADD, p[0], &e) == 0);
+	pthread_t t;
+	CHECK(pthread_create(&t, 0, wait_on_closed, &w) == 0);
+	struct timespec ts = { 0, 50 * 1000000L };
+	nanosleep(&ts, 0);                              /* it waits */
+	CHECK(close(w.ep) == 0);
+	CHECK(epoll_ctl(w.ep, EPOLL_CTL_ADD, p[0], &e) == -1 && errno == EBADF);
+	CHECK(write(p[1], "c", 1) == 1);
+	pthread_join(t, 0);
+	CHECK(w.n == 1 && w.data == 42);
+	close(p[0]);
+	close(p[1]);
+}
+
+/* sendmsg and recvmsg gather at most 64 KiB at once (socket.c): what was
+ * moved is less than the program's buffers, a short transfer to it, so
+ * an edge-triggered entry re-arms (second review: a 200 KB sendmsg that
+ * sent 65536 counted as whole, and the program waited for ever). */
+static void check_gathered_edges(void)
+{
+	int lst = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001) };
+	socklen_t len = sizeof a;
+	CHECK(lst >= 0 && bind(lst, (struct sockaddr *)&a, sizeof a) == 0 && listen(lst, 4) == 0);
+	CHECK(getsockname(lst, (struct sockaddr *)&a, &len) == 0);
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(c >= 0 && connect(c, (struct sockaddr *)&a, sizeof a) == 0);
+	int p = accept4(lst, 0, 0, SOCK_NONBLOCK);
+	CHECK(p >= 0);
+	static char big[3][70000];
+	struct iovec v[3];
+	for (int i = 0; i < 3; i++) {
+		memset(big[i], 'a' + i, sizeof big[i]);
+		v[i].iov_base = big[i];
+		v[i].iov_len = sizeof big[i];
+	}
+	struct msghdr m = { .msg_iov = v, .msg_iovlen = 3 };
+
+	/* sendmsg: writable reported, 210000 asked, 65536 sent - re-armed. */
+	int ep = epoll_create1(0);
+	struct epoll_event e = { .events = EPOLLOUT | EPOLLET, .data.u64 = 51 }, out[2];
+	CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, p, &e) == 0);
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 51);
+	ssize_t sent = sendmsg(p, &m, 0);
+	CHECK(sent == 65536);
+	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.u64 == 51 && (out[0].events & EPOLLOUT));
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p, 0) == 0);
+
+	/* recvmsg: the other way, 100000 bytes queued, readable reported,
+	 * 65536 taken into 210000 of buffers - re-armed, the rest is told. */
+	int q = c;
+	CHECK(fcntl(q, F_SETFL, O_NONBLOCK) == 0);
+	char drain[8192];
+	long got = 0;
+	while (got < sent) {
+		ssize_t r = recv(q, drain, sizeof drain, 0);
+		if (r > 0) {
+			got += r;
+		} else {
+			struct pollfd pq = { q, POLLIN, 0 };
+			if (poll(&pq, 1, 1000) != 1)
+				break;
+		}
+	}
+	CHECK(got == sent);
+	e.events = EPOLLIN | EPOLLET;
+	e.data.u64 = 52;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, q, &e) == 0);
+	long put = 0;
+	while (put < 100000) {
+		ssize_t w = send(p, big[0], (size_t)(100000 - put), 0);
+		if (w <= 0)
+			break;
+		put += w;
+	}
+	CHECK(put == 100000);
+	struct timespec ts = { 0, 100 * 1000000L };
+	nanosleep(&ts, 0);                              /* all of it arrived */
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 52);
+	ssize_t taken = recvmsg(q, &m, 0);
+	CHECK(taken == 65536);
+	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.u64 == 52 && (out[0].events & EPOLLIN));
+	close(ep);
+	close(p);
+	close(q);
+	close(lst);
+}
+
 static void check_wakeups(void)
 {
 	sigset_t set;
@@ -391,6 +908,14 @@ static void check_wakeups(void)
 	close(ep);
 	close(sfd);
 	CHECK(sigprocmask(SIG_UNBLOCK, &set, 0) == 0);
+	check_added_while_waiting();
+	check_edge_triggered();
+	check_socket_engine();
+	check_edges_like_linux();
+	check_flags_keep_the_entry();
+	check_close_meets_open();
+	check_epoll_closed_while_waiting();
+	check_gathered_edges();
 }
 
 /* ------------------------------------------------------------ memfd -- */

@@ -344,7 +344,7 @@ int picture_save(const struct gfx_surface *img, const char *path, int bits, char
 int clipboard_put_picture(const struct gfx_surface *img)
 {
     size_t size = gfx_bmp_encoded_size(img->width, img->height, false);
-    if (size == 0 || size > CLIPBOARD_ITEM_MAX)
+    if (size == 0 || size > CLIPBOARD_ITEM_LIMIT)
         return -EFBIG;
     void *bmp = paint_malloc(size);
     if (bmp == NULL)

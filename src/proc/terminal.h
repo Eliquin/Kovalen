@@ -61,6 +61,9 @@ void console_info_fill(struct console_info *out);
 
 void terminal_get(struct terminal *t);
 void terminal_put(struct terminal *t);
+/* Kernel tests only: a terminal with no window and no shell (owner the
+ * kernel, counted against root), one reference: terminal_put it. */
+struct terminal *terminal_test_make(void);
 
 /* Output. Waits while the output ring is full (the window will make
  * room), unless the terminal is hung up (the text is then dropped) or

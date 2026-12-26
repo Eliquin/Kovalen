@@ -528,6 +528,72 @@ static void test_pictures(void)
     }
 }
 
+/* High contrast (TK9, K582): the text's ground, default text, cursor,
+ * selection and find marks are the theme's tokens; the 16 colours stay
+ * (content). Then the window: drawn with the person's high contrast on,
+ * the text area is the theme's black (no grey of the scheme left), and
+ * the chosen "notes.md" is the cyan selection with black letters on it -
+ * never the white text (1.4:1 on the cyan). */
+static void test_contrast(void)
+{
+    const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+    const struct scheme *base = scheme_find("campbell");
+    struct scheme c;
+    scheme_for_contrast(base, hc, &c);
+    check_text("contrast keeps the scheme's id", "campbell", c.id);
+    check_int("contrast ground", (long)(kui_theme_color(hc, KUI_C_WINDOW) & 0xFFFFFF),
+              (long)c.background);
+    check_int("contrast text", (long)(kui_theme_color(hc, KUI_C_TEXT) & 0xFFFFFF),
+              (long)c.foreground);
+    check_int("contrast selection", (long)(kui_theme_color(hc, KUI_C_TEXT_SELECTION) & 0xFFFFFF),
+              (long)c.selection);
+    check_int("contrast letters on the selection",
+              (long)(0xFF000000u | kui_theme_color(hc, KUI_C_ON_ACCENT)), (long)c.selection_text);
+    check_int("contrast current match", (long)(kui_theme_color(hc, KUI_C_FOCUS_RING) & 0xFFFFFF),
+              (long)c.match_current);
+    check("contrast keeps the 16 colours (content)",
+          memcmp(c.colors, base->colors, sizeof c.colors) == 0);
+    check("the normal schemes leave the selection's letters alone",
+          schemes[0].selection_text == 0 && base->selection_text == 0);
+    /* every pair high contrast promises: 7:1 for text */
+    check("contrast: text on the ground 7:1", scheme_contrast(c.foreground, c.background) >= 700);
+    check("contrast: letters on the selection 7:1",
+          scheme_contrast(c.selection_text & 0xFFFFFF, c.selection) >= 700);
+    check("contrast: the ground on the current match 7:1",
+          scheme_contrast(c.background, c.match_current) >= 700);
+    check("contrast: text on a match 7:1", scheme_contrast(c.foreground, c.match) >= 700);
+
+    struct gfx_surface s;
+    check_int("the scene in high contrast drawn", 0, terminal_scene(SCENE_CONTRAST, &s));
+    if (s.pixels == NULL)
+        return;
+    struct scheme shown;
+    scheme_for_contrast(scheme_find("pantheon"), hc, &shown);
+    uint32_t ground = 0xFF000000u | shown.background;
+    uint32_t old_ground = 0xFF000000u | scheme_find("pantheon")->background;
+    uint32_t cyan = 0xFF000000u | shown.selection, black = shown.selection_text;
+    long grey = 0, cyans = 0, blacks_on_cyan = 0, whites_on_cyan = 0;
+    for (int32_t y = TAB_STRIP_H; y < s.height; y++)
+        for (int32_t x = 0; x < s.width - SCROLLBAR_W; x++) {
+            uint32_t p = gfx_get_pixel(&s, x, y) | 0xFF000000u;
+            grey += p == old_ground;
+            if (p != cyan)
+                continue;
+            cyans++;
+            /* the letters inside the selection: what is right of a cyan pixel */
+            uint32_t next = x + 1 < s.width ? gfx_get_pixel(&s, x + 1, y) | 0xFF000000u : cyan;
+            blacks_on_cyan += next == black;
+            whites_on_cyan += next == 0xFFFFFFFFu;
+        }
+    check("high contrast: no scheme grey left in the text", grey == 0);
+    check("high contrast: the ground is the theme's",
+          (gfx_get_pixel(&s, 4, TAB_STRIP_H + 4) | 0xFF000000u) == ground);
+    check("high contrast: the selection is the theme's cyan", cyans > 100);
+    check("high contrast: black letters on the selection", blacks_on_cyan > 0);
+    check("high contrast: no white letters on the selection", whites_on_cyan == 0);
+    free(s.pixels);
+}
+
 int terminal_selftest(const char *golden_out)
 {
     if (golden_out != NULL)
@@ -542,6 +608,7 @@ int terminal_selftest(const char *golden_out)
     test_tabs();
     test_schemes_and_prefs();
     test_pictures();
+    test_contrast();
     /* the window itself, driven headless through kui (main.c) */
     int window = terminal_window_selftest();
     checks++;

@@ -86,6 +86,7 @@ enum { FOCUS_TEXT, FOCUS_FIND };      /* app.want_focus                     */
 struct app {
     kui_app *kui;                   /* NULL until the app runs              */
     struct view       view;
+    struct scheme     contrast;     /* the scheme under high contrast (K582) */
     struct tab_list   tabs;
     struct prefs      prefs;
     struct settings  *settings;
@@ -148,6 +149,9 @@ extern struct app app;
 /* Draw scene `which` (SCENE_*) headless into a new surface *s (the caller
  * frees s->pixels): the reference pictures (selftest.c). 0, or -ENOMEM. */
 enum { SCENE_TABS, SCENE_FIND, SCENE_MENU, SCENE_PREFS, SCENE_COUNT };
+/* The tabs scene with the person's high contrast on (K582): checked by
+ * its pixels (selftest.c), not in the hashed reference pictures. */
+#define SCENE_CONTRAST 100
 int terminal_scene(int which, struct gfx_surface *s);
 /* The window driven headless, as a person would (selftest.c): the number
  * of checks that failed. */

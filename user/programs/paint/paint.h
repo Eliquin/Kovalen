@@ -682,7 +682,7 @@ enum dropdown {
     DROP_SELECT, DROP_ROTATE, DROP_OUTLINE, DROP_FILL, DROP_SIZE, DROP_TEXT_SIZE,
     /* a folded group's choices (a narrow window) */
     DROP_GROUP_CLIPBOARD, DROP_GROUP_IMAGE, DROP_GROUP_TOOLS, DROP_GROUP_BRUSHES,
-    DROP_GROUP_SHAPES,
+    DROP_GROUP_SHAPES, DROP_GROUP_COLORS,
     DROP_COUNT
 };
 
@@ -873,6 +873,7 @@ kui_id ui_dropdown_button_id(enum dropdown d);
 kui_id ui_dropdown_item_id(enum dropdown d, int index);
 kui_id ui_tool_id(enum tool t);
 kui_id ui_swatch_id(int index);
+kui_id ui_menu_swatch_id(int index);
 kui_id ui_slot_id(int which);
 kui_id ui_zoom_slider_id(void);
 kui_id ui_dialog_id(void);
@@ -944,6 +945,7 @@ int  paint_scene_open(kui_app **out, bool dark);
 void paint_scene_step(kui_app *a, uint64_t now);
 void paint_scene_poke(kui_app *a);
 void paint_scene_close(kui_app *a);
+void paint_scene_size(int32_t width, int32_t height);
 int  paint_scene(enum paint_scene which, struct gfx_surface *out);
 /* The scenes' picture: a blue disc, a red frame and a green line. */
 void paint_scene_picture(void);

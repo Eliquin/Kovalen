@@ -106,6 +106,13 @@ bool ktest_run_all(void);
  * `only` ("" matches every name); and the exit through QEMU's
  * isa-debug-exit device (nothing on real hardware). */
 bool ktest_option_value(const char *cmdline, const char *key, char *out, size_t size);
+/* The same, saying which: absent, found, empty (`key=`) or too long for
+ * out[size] (out stays ""). */
+enum ktest_option_result {
+    KTEST_OPTION_ABSENT, KTEST_OPTION_FOUND, KTEST_OPTION_EMPTY, KTEST_OPTION_TOO_LONG,
+};
+enum ktest_option_result ktest_option(const char *cmdline, const char *key, char *out,
+                                      size_t size);
 bool ktest_name_matches(const char *name, const char *only);
 void ktest_exit_qemu(bool success);
 /* A panic from now on (until false) ends QEMU with a failure. */

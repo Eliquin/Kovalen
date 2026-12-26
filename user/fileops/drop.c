@@ -190,6 +190,7 @@ const char *kind_icon_name(enum item_kind kind)
     case KIND_FILE:
     case KIND_AUDIO:
     case KIND_VIDEO:
+    case KIND_SHORTCUT:
     case KIND_COUNT:
         break;
     }

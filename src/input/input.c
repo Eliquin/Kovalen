@@ -100,8 +100,9 @@ static struct spinlock input_lock = SPINLOCK_INIT("input");
 
 /* Everything below is protected by input_lock. */
 static uint64_t keys_down[2];
-/* Two 64-bit words: every key code below KEY_COUNT must have its bit. */
-_Static_assert(KEY_COUNT <= 2 * 64, "keys_down and hidden_releases hold 128 keys");
+/* Two 64-bit words: every key code below KEY_CODE_END (the media keys
+ * included, K541) must have its bit. */
+_Static_assert(KEY_CODE_END <= 2 * 64, "keys_down and hidden_releases hold 128 keys");
 static uint32_t modifiers;
 static uint32_t devices;
 static const struct keymap *layout;
@@ -244,6 +245,10 @@ static void client_wake(struct input_client *client)
  */
 static void client_push(struct input_client *client, const struct input_event *event)
 {
+    /* The media keys (K541) only to a reader that opened with
+     * INPUT_OPEN_MEDIA_KEYS: v1 programs know codes below KEY_COUNT. */
+    if (event->type == INPUT_EVENT_KEY && event->key >= KEY_COUNT && !client->media_keys)
+        return;
     if (client->overflowed) {           /* wait until the reader caught up */
         dropped_event_count++;
         return;
@@ -335,7 +340,7 @@ bool key_is_agent_pause(uint16_t key, bool pressed, uint32_t mods)
 
 void input_report_key(uint16_t key, bool pressed)
 {
-    if (key == KEY_NONE || key >= KEY_COUNT)
+    if (key == KEY_NONE || key >= KEY_CODE_END)
         return;
     random_note_event(RANDOM_SOURCE_KEYBOARD, (uint64_t)key << 1 | pressed);
 

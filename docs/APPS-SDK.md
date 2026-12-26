@@ -30,7 +30,17 @@ build checks the headers against every lock. Adding an entry is fine,
 since apps built earlier never use it. Changing or removing one fails
 the build and names the entry, because it would break the apps built for
 that version. One count may grow: `SYS_COUNT`, when system calls are
-added (an app never passes it).
+added (an app never passes it). And one limit may be raised:
+`WM_WINDOWS_PER_PROGRAM` (8 in version 1, 32 now: the owner's decision,
+25 December 2026). A program built for
+the lower number stays inside it - the window library it linked keeps a
+table of that size and refuses the window past it itself (-EMFILE) - and
+no program may rely on being refused at the limit; a program that talks
+the window protocol itself checks every WM_CREATE's answer (-EMFILE: its
+own 32; -EDQUOT: its 8 screens of pixels, or the 12 screens all the
+programs of its account share (`WM_ACCOUNT_SCREENS`); -ENFILE: the desktop's table
+is full but for the few slots kept for the system's own windows, the
+file chooser and the root dialog among them).
 
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,
@@ -170,6 +180,40 @@ Additions keep version 1 (old apps never send or expect them):
   job failed; the dialog said why), -EBUSY (a root dialog is open
   already), -EINVAL, -EPIPE. Nothing else can be run as root this way;
   wm/protocol.h "ROOT WORK" has the rules.
+* **The Magnifier (December 2026)**: `WM_MAGNIFY` (36, `wm_magnify()`)
+  and the event `WM_EV_MAGNIFIER` (134, `WM_EVENT_MAGNIFIER`) are the
+  system Magnifier's own: the desktop draws the lens and refuses the
+  request from any program but `/bin/magnifier` it started, run by the
+  person (wm/protocol.h "THE MAGNIFIER", docs/MAGNIFIER.md). An app has
+  nothing to do for the lens: it magnifies the screen as it is.
+* **A bigger clipboard (December 2026)**: `CLIPBOARD_ITEM_LIMIT` (64 MB
+  per format) and `CLIPBOARD_TOTAL_LIMIT` (128 MB per clip) are the
+  kernel's limits now; v1's `CLIPBOARD_ITEM_MAX` / `_TOTAL_MAX` (4 / 8
+  MB) stay as they were frozen, so apps built before never store more
+  (they read any size). A big clip can also get -ENOMEM when RAM is
+  short (all clips together hold at most a quarter of it). Files of any
+  size go by their paths (`CLIPBOARD_FILES`). The bridge has
+  `KVW_CLIP_ITEM_LIMIT`; Rust's `clipboard::ITEM_MAX` is 64 MB.
+* **Snip (December 2026)**: `WM_SNIP` (37, `wm_snip()`) and the event
+  `WM_EV_SNIP` (135, `WM_EVENT_SNIP`) are the system Snip's own: the
+  desktop freezes the screen, the person chooses, and only the chosen
+  part goes to `/bin/snip` it started, run by the person (wm/protocol.h
+  "SNIP", docs/SNIP.md). No app can read the screen. `png_write.h`
+  (`png_write_xrgb`) saves any picture as a PNG.
+* **The on-screen keyboard (December 2026)**: the window flag
+  `WM_FLAG_NO_FOCUS` (bit 2; `WM_FLAGS_ALL` is today's set, while
+  `WM_FLAGS_KNOWN` stays version 1's): a click never makes the window
+  active, so the keys stay where they were (a palette may use it too).
+  `WM_KEYBOARD_START` (35, `wm_keyboard_start()`) asks the desktop to
+  start or show the system's Virtual Keyboard; any app may send it.
+  `WM_KEY_SEND` (33) and `WM_DOCK` (34), with the event
+  `WM_EV_KEY_TARGET` (133), are the keyboard's own: the desktop refuses
+  them from any program but the system's `/bin/vkeyboard` it started
+  itself (wm/protocol.h "THE ON-SCREEN KEYBOARD", docs/VKEYBOARD.md). A
+  key it types reaches an app as an ordinary `WM_EV_INPUT`, sent as the
+  longer `struct wm_ev_input_from` with `origin` WM_INPUT_FROM_KEYBOARD;
+  the library gives it as `wm_event.input_origin` (an app built before
+  reads the first part only, and every key still works).
 
 ## 2. The SDK: `make app-sdk`
 
@@ -238,7 +282,17 @@ An app is a folder:
 
 * `app.conf` (strict; `user/include/appconf.h`): `name`, `version`,
   `program`, `title`, `icon`, `description`, optionally `terminal`,
-  `requires` (section 1), `selftest` (section 3) and `network` (below).
+  `requires` (section 1), `selftest` (section 3), `network` (below) and
+  `category`: `system`, `media`, `office`, `accessories` (the default) or
+  `games` - where the Start menu and the desktop's right-click Open >
+  list the app.
+  `title` and `description` must be UTF-8 without invisible characters
+  (controls, no-break or odd spaces, zero-width or direction marks, the
+  soft hyphen, a byte order mark: `appconf_invisible`). A title that
+  looks like a system app's, another app's, a system program's or a
+  word like "Kovalen" or "administrator" is not shown in the microphone
+  and camera questions and the indicator: there the app is named by its
+  `name` (docs/AUDIO.md, K670).
 * The program.
 * Anything else it needs, such as its icon, `defaults/` and `licenses/`.
 
@@ -249,8 +303,19 @@ checks that hash at every start of the program.
 
 An installed app runs by its name: for a bare name, `process.c` looks in
 `/bin` first, then in the installed apps. So Files, Search and drag and
-drop start it just as they start a system program. An app's name must
-not be a program in `/bin`.
+drop start it just as they start a system program, and so do the
+shells (K655): typed in the Terminal (`wordcraft-cli --version`, no
+`run` needed) or in kosh, with exactly `run`'s checks - the spawn's, so
+the hash rule, the file's permissions and the network line decide - and
+Tab completes the installed apps' names. An app's name must not be a
+program in `/bin` nor one kosh keeps for itself (its built-ins `cd`,
+`exit`, `help`, `jobs`, `unset` and its words `install`, `uninstall`,
+`apps`, `search`, `hw`, `boot`: `src/security/shell_names.h`); the
+installer refuses those. For an app installed under such a name
+before that rule, /bin's program or the shell's own command runs and
+the shell says which app it hid and how to start it (its path, or `run
+NAME` in the Terminal); a kosh word whose name is also an app's is
+refused, naming both.
 
 **The network line (G7, docs/AI.md FR-05).** An app says whether it
 uses the network:
@@ -357,7 +422,11 @@ screen, full screen and a hidden pointer, for players and games; 1.3:
 `kui_msg.button` saying which; 1.4: `struct kui_scrollbar`, kui's
 scroll bar for a custom element that scrolls itself, drawn and driven
 by `kui_scrollbar_paint` and `kui_scrollbar_pointer`; 1.5: high
-contrast, below).
+contrast, below; 1.6: scroll bars that work, `KUI_WHEEL_PASSES`; 1.7:
+`kui_act_value` sets a spin box, `wheel-passes` in the catalogue, an
+app's segment template owns its edges; 1.8: an on-screen keyboard's
+`kui_keyboard_window`, `kui_key_send`, `kui_dock`, `kui_resize`; 1.9:
+the Magnifier's `kui_magnifier`, `kui_magnify`).
 
 **High contrast (1.5, TK9).** A person can turn on Settings >
 Accessibility > High contrast. Every kui app then draws in "High

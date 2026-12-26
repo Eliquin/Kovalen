@@ -1387,7 +1387,14 @@ long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size
         return -EISDIR;
     if (size == 0)
         return 0;
+    if (file->fs->ops->read_wait != NULL) {
+        int err = file->fs->ops->read_wait(file);   /* no lock held (vfs.h) */
+        if (err < 0)
+            return err;
+    }
     __atomic_add_fetch(&file_system_reads, 1, __ATOMIC_RELAXED);
+    if (file->fs->ops->read_without_lock)
+        return file->fs->ops->read(file, offset, buffer, size);   /* (vfs.h) */
     mutex_lock(&file->fs->lock);
     long n = file->fs->ops->read(file, offset, buffer, size);
     mutex_unlock(&file->fs->lock);
@@ -1440,6 +1447,16 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
 
 long vfs_read(struct vfs_file *file, void *buffer, size_t size)
 {
+    /* A device's wait comes before the open file's lock (vfs.h: read_wait):
+     * held meanwhile, another reader or a seek of the same open file would
+     * wait for it in a mutex nobody can interrupt. (vfs_pread_direct asks
+     * again under it: at once, once the device is ready.) */
+    if (size > 0 && (file->flags & FILE_READ) && file->type != FILE_TYPE_DIR &&
+        file->fs->ops->read_wait != NULL) {
+        int err = file->fs->ops->read_wait(file);
+        if (err < 0)
+            return err;
+    }
     mutex_lock(&file->lock);
     long n = vfs_pread(file, file->position, buffer, size);
     if (n > 0)
@@ -2403,11 +2420,18 @@ int vfs_link(const char *existing, const char *path)
     return err;
 }
 
-int vfs_sync_all(void)
+/* A filesystem on a disk that is away for a moment (vfs_sync_background). */
+static bool on_waiting_disk(const struct filesystem *fs)
+{
+    return fs->device != NULL && block_waiting(fs->device);
+}
+
+/* vfs_sync_all, or with `background` vfs_sync_background. */
+static int sync_mounted(bool background)
 {
     /* First what mapped files changed in their page caches: those pages
      * become ordinary file writes, which the loop below then flushes. */
-    int result = page_cache_sync_all();
+    int result = page_cache_sync_except(background ? on_waiting_disk : NULL);
     for (size_t i = 0;; i++) {
         mutex_lock(&mount_lock);
         if (i >= mount_count) {
@@ -2419,6 +2443,10 @@ int vfs_sync_all(void)
             continue;
         }
         struct filesystem *fs = mounts[i].fs;
+        if (background && on_waiting_disk(fs)) {
+            mutex_unlock(&mount_lock);
+            continue;                   /* synced when its disk is back */
+        }
         fs->users++;
         fs->sync_users++;           /* unmount waits for these (see there) */
         mutex_unlock(&mount_lock);
@@ -2432,6 +2460,16 @@ int vfs_sync_all(void)
         release(fs);
     }
     return result;
+}
+
+int vfs_sync_all(void)
+{
+    return sync_mounted(false);
+}
+
+int vfs_sync_background(void)
+{
+    return sync_mounted(true);
 }
 
 static int sync_one(struct filesystem *fs)

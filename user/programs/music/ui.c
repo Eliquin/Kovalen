@@ -31,6 +31,10 @@
  * same elements (kui_act), never around them.
  */
 #include "music.h"
+#include "kui_textgrow.h"
+
+/* A button's fixed width, grown with the text size (K583). */
+#define GROWN(label, points) KUI_FIXED(kui_text_grown(ui, KUI_F_BODY, (label), (points)))
 
 #define ROWS_SHOWN   256            /* rows or tiles a frame can show         */
 #define TABLE_X      12             /* the table's left, in the main area     */
@@ -190,8 +194,20 @@ int ui_setup(kui_ui *ui)
  * windows drop Format, then Year, then Album. As before kui, in points. */
 void columns_for(int32_t lw, struct columns *c)
 {
-    static const int32_t fixed[COL_COUNT] = { 44, 0, 0, 0, 56, 60, 76 };
-    bool show[COL_COUNT] = { true, true, true, lw >= 470, lw >= 600, true, lw >= 680 };
+    columns_for_sized(lw, 100, c);
+}
+
+void columns_for_sized(int32_t lw, uint32_t text_size, struct columns *c)
+{
+    /* At a bigger text size the fixed columns and the widths at which
+     * columns are dropped grow with the text (K583: "Year" and "Time"
+     * were cut at 150%). */
+    uint32_t t = text_size < 100 ? 100 : text_size > 200 ? 200 : text_size;
+#define T(points) ((int32_t)(((points) * (int32_t)t + 50) / 100))
+    const int32_t fixed[COL_COUNT] = { T(44), 0, 0, 0, T(56), T(60), T(76) };
+    bool show[COL_COUNT] = { true, true, true, lw >= T(470), lw >= T(600), true,
+                             lw >= T(680) };
+#undef T
     memset(c, 0, sizeof *c);
     int32_t rest = lw;
     for (int i = 0; i < COL_COUNT; i++)
@@ -272,7 +288,10 @@ static void library_lines(char *line1, size_t size1, char *line2, size_t size2)
 
 static void sidebar(kui_ui *ui)
 {
-    kui_column(ui, KUI_KEY("side"), .width = KUI_FIXED(SIDE_W - 1), .height = KUI_GROW,
+    /* Wider at a bigger text size, as far as the search's hint grew
+     * (K583: it was cut); SIDE_W at 100%. */
+    app.side_w = kui_text_grown(ui, KUI_F_BODY, "Search  (Ctrl+F)", SIDE_W);
+    kui_column(ui, KUI_KEY("side"), .width = KUI_FIXED(app.side_w - 1), .height = KUI_GROW,
                .background = KUI_TOKEN(KUI_C_SIDEBAR), .pad = { .top = 10, .bottom = 8 }) {
         kui_row(ui, KUI_KEY("name"), .width = KUI_GROW, .height = KUI_FIXED(36), .gap = 10,
                 .pad = { .left = 14 }, .align_y = KUI_CENTER) {
@@ -415,7 +434,8 @@ static void header(kui_ui *ui)
         bool any = app.row_count > 0;
         kui_row(ui, KUI_KEY("actions"), .height = KUI_FIXED(42), .gap = 10, .pad = { .top = 10 }) {
             if (app.view == VIEW_PLAYLISTS && showing_tiles()) {
-                kui_button(ui, "New playlist", KUI_KEY("new-playlist"), .width = KUI_FIXED(132),
+                kui_button(ui, "New playlist", KUI_KEY("new-playlist"),
+                           .width = GROWN("New playlist", 132),
                            .height = KUI_FIXED(32), .variant = KUI_BUTTON_PRIMARY,
                            .msg = MSG_NEW_PLAYLIST,
                            .flags = app.playlists.count < PLAYLISTS_MAX ? 0 : KUI_DISABLED,
@@ -424,25 +444,26 @@ static void header(kui_ui *ui)
                                     : "Music keeps at most 100 playlists");
             } else if (app.view == VIEW_QUEUE) {
                 if (can_undo_clear())
-                    kui_button(ui, "Undo", KUI_KEY("undo"), .width = KUI_FIXED(96),
+                    kui_button(ui, "Undo", KUI_KEY("undo"), .width = GROWN("Undo", 96),
                                .height = KUI_FIXED(32), .msg = MSG_UNDO,
                                .tooltip = "Put back the songs just cleared (Ctrl+Z)");
-                kui_button(ui, "Save as playlist", KUI_KEY("save-queue"), .width = KUI_FIXED(148),
+                kui_button(ui, "Save as playlist", KUI_KEY("save-queue"),
+                           .width = GROWN("Save as playlist", 148),
                            .height = KUI_FIXED(32), .msg = MSG_SAVE_QUEUE,
                            .flags = app.queue.count ? 0 : KUI_DISABLED,
                            .tooltip = "Keep these songs, in this order, as a playlist");
-                kui_button(ui, "Clear queue", KUI_KEY("clear"), .width = KUI_FIXED(120),
+                kui_button(ui, "Clear queue", KUI_KEY("clear"), .width = GROWN("Clear queue", 120),
                            .height = KUI_FIXED(32), .msg = MSG_CLEAR_QUEUE,
                            .flags = app.queue.count ? 0 : KUI_DISABLED,
                            .tooltip = "Stop and empty the queue");
             } else if (!showing_tiles()) {
-                kui_button(ui, "Play all", KUI_KEY("play-all"), .width = KUI_FIXED(96),
+                kui_button(ui, "Play all", KUI_KEY("play-all"), .width = GROWN("Play all", 96),
                            .height = KUI_FIXED(32), .variant = KUI_BUTTON_PRIMARY,
                            .template_id = primary_icon_template, .image = button_icon(false),
                            .image_version = icons_version(), .msg = MSG_PLAY_ALL,
                            .flags = any ? 0 : KUI_DISABLED,
                            .tooltip = "Play these songs in order");
-                kui_button(ui, "Shuffle", KUI_KEY("shuffle-all"), .width = KUI_FIXED(112),
+                kui_button(ui, "Shuffle", KUI_KEY("shuffle-all"), .width = GROWN("Shuffle", 112),
                            .height = KUI_FIXED(32), .template_id = normal_icon_template,
                            .image = button_icon(true), .image_version = icons_version(),
                            .msg = MSG_SHUFFLE_ALL, .flags = any ? 0 : KUI_DISABLED,
@@ -669,7 +690,7 @@ static void body(kui_ui *ui)
 {
     int32_t list_w = app.main_w - TABLE_X - LIST_BAR_ROOM;
     struct columns c;
-    columns_for(list_w > 0 ? list_w : 0, &c);
+    columns_for_sized(list_w > 0 ? list_w : 0, kui_get_choices(ui)->text_size, &c);
     bool tiles = showing_tiles();
     if (!tiles)
         table_header(ui, &c);

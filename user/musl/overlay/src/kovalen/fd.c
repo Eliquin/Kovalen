@@ -63,6 +63,12 @@ static void handle_unref(int h)
 		KV1(SYS_HANDLE_CLOSE, h);
 }
 
+/* Does a descriptor name handle h already? (file.c, __kovalen_fd_adopt) */
+hidden int __kv_handle_named(int h)
+{
+	return (unsigned)h < KV_HANDLES && __atomic_load_n(&handle_refs[h], __ATOMIC_ACQUIRE) != 0;
+}
+
 /* One more / one less descriptor names what entry e names: a handle's
  * count, or a layer object's (events.c). */
 static void entry_ref(unsigned long long e)
@@ -181,6 +187,9 @@ hidden long __kv_close(long fd)
 	unsigned long long e = __atomic_exchange_n(&__kv_fds[fd], 0, __ATOMIC_ACQ_REL);
 	if (e == 0)
 		return -KE_BADF;
+	/* No epoll watches it now (K645) - forgotten before the unref, so
+	 * no descriptor opened meanwhile can name the same file. */
+	__kv_epoll_forget(fd, e);
 	entry_unref(e);
 	return 0;
 }
@@ -204,8 +213,10 @@ hidden long __kv_dup3(long old, long new_fd, long flags)
 	unsigned long long n = kv_fd_entry(KV_FD_HANDLE(e), KV_FD_KIND(e), f);
 	entry_ref(n);
 	unsigned long long previous = __atomic_exchange_n(&__kv_fds[new_fd], n, __ATOMIC_ACQ_REL);
-	if (previous != 0)
+	if (previous != 0) {
+		__kv_epoll_forget(new_fd, previous);    /* what it named is closed (K645) */
 		entry_unref(previous);
+	}
 	return new_fd;
 }
 
@@ -408,7 +419,26 @@ static long rw_err(long r)
 	return r == -KE_PERM ? -KE_BADF : __kv_err(r);
 }
 
+static long read_slow(int fd, void *buffer, unsigned long size);
+static long write_slow(int fd, const void *data, unsigned long size);
+
+/* read and write's slow paths; EAGAIN or a short transfer re-arms an
+ * edge-triggered epoll entry for fd (events.c, K645). */
 hidden long __kv_read_slow(int fd, void *buffer, unsigned long size)
+{
+	long r = read_slow(fd, buffer, size);
+	__kv_rearm(fd, 0, r, size);
+	return r;
+}
+
+hidden long __kv_write_slow(int fd, const void *data, unsigned long size)
+{
+	long r = write_slow(fd, data, size);
+	__kv_rearm(fd, 1, r, size);
+	return r;
+}
+
+static long read_slow(int fd, void *buffer, unsigned long size)
 {
 	unsigned long long e = __kv_fd_get(fd);
 	int h = KV_FD_HANDLE(e);
@@ -443,7 +473,7 @@ hidden long __kv_read_slow(int fd, void *buffer, unsigned long size)
 	}
 }
 
-hidden long __kv_write_slow(int fd, const void *data, unsigned long size)
+static long write_slow(int fd, const void *data, unsigned long size)
 {
 	unsigned long long e = __kv_fd_get(fd);
 	int h = KV_FD_HANDLE(e);

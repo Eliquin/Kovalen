@@ -19,6 +19,16 @@
 //! When the desktop goes away (Kovalen's "gone": the session ended, the
 //! screen was taken back), every window gets CloseRequested, the loop
 //! ends, and `run` returns the error.
+//!
+//! Files dragged onto a window (K611): winit's HoveredFile for each path
+//! when a drag enters, DroppedFile for each when it is dropped,
+//! HoveredFileCancelled when it leaves. winit has no way for the program
+//! to refuse a drop or to ask for a move, so every drag is answered
+//! "copy" when its source allows that (the program reads the files; the
+//! source keeps them) and refused otherwise - a move-only drag (to the
+//! Trash, say) is never accepted by a winit program. The file chooser's
+//! answers have no winit event: a program asks kovalen_window::chooser
+//! itself (`take`, after AboutToWait), as for the clipboard.
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -132,6 +142,8 @@ struct LoopWindow {
     redraw_since: Option<Instant>,
     /// The frame came (or the window was just opened): deliver it now.
     redraw_due: bool,
+    /// A drag over the window that winit was told of (HoveredFile).
+    drag: Option<u32>,
 }
 
 pub struct EventLoop<T: 'static> {
@@ -346,6 +358,45 @@ impl<T: 'static> EventLoop<T> {
                 }
             },
             kw::Event::Settings => self.settings_changed(handler),
+            kw::Event::DragEnter { window, drag, actions, .. }
+            | kw::Event::DragOver { window, drag, actions, .. } => {
+                let Some(w) = self.windows.get_mut(&window) else { return };
+                let answer = if actions & kw::DRAG_COPY != 0 { kw::DRAG_COPY } else { 0 };
+                if let Err(e) = kw::drag_answer(window, drag, answer) {
+                    tracing::warn!("kovalen: cannot answer a drag: {e}");
+                }
+                if answer == 0 || w.drag == Some(drag) {
+                    return; // refused, or told already
+                }
+                w.drag = Some(drag);
+                for path in kw::drag_paths(drag).iter().flat_map(|p| p.iter()) {
+                    send(handler, window, event::WindowEvent::HoveredFile(path.clone()));
+                }
+            },
+            kw::Event::DragLeave { window, drag } => {
+                let Some(w) = self.windows.get_mut(&window) else { return };
+                if w.drag == Some(drag) {
+                    w.drag = None;
+                    send(handler, window, event::WindowEvent::HoveredFileCancelled);
+                }
+            },
+            kw::Event::Drop { window, drag, action, .. } => {
+                let Some(w) = self.windows.get_mut(&window) else { return };
+                let told = w.drag == Some(drag);
+                w.drag = None;
+                if action != kw::DRAG_COPY {
+                    if told {
+                        send(handler, window, event::WindowEvent::HoveredFileCancelled);
+                    }
+                    return;
+                }
+                for path in kw::drag_paths(drag).iter().flat_map(|p| p.iter()) {
+                    send(handler, window, event::WindowEvent::DroppedFile(path.clone()));
+                }
+            },
+            // winit has neither drag sources nor a file chooser: these
+            // are for the program, through kovalen_window.
+            kw::Event::DragDone { .. } | kw::Event::Chosen { .. } | kw::Event::Saved { .. } => {},
             kw::Event::Gone => {
                 if self.gone.is_none() {
                     self.gone = Some(kw::Error::gone());

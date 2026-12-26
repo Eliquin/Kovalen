@@ -15,7 +15,9 @@
 #include "drivers/acpi/thermal.h"
 #include "drivers/acpi/aml.h"
 #include "proc/syscall_hwinfo.h"
+#include "drivers/acpi/acpi_report.h"
 #include "mm/kheap.h"
+#include "sched/thread.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 
@@ -339,6 +341,108 @@ static void critical_zone_checks(struct ktest_context *ktest_ctx)
     /* A reading that is no temperature (over 125 C) is not counted. */
     s = read_ktz1(4500);
     KCHECK(s.flags & HWINFO_THERMAL_BAD_VALUE);
+}
+
+/*
+ * K653: a _BQC read that fails because ACPICA is short of memory keeps the
+ * last level, with its age. It used to come back as -EIO, which gave _BQC
+ * up until the next boot: "not reported" from then on (once in a full run, right after a test that took
+ * every page: "_BQC failed (AE_NO_MEMORY)", then the backlight flags 3 in
+ * thermal_hwinfo_answers_for_everyone). acpi_os_test_fail_allocations
+ * makes this thread's ACPICA allocations fail, as the page-cache test's
+ * did for the thermal thread.
+ */
+KTEST(thermal_backlight_level_outlasts_a_read_without_memory)
+{
+    if (!thermal_running())
+        return;
+    struct hwinfo_firmware *f = kzalloc(sizeof *f);
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    thermal_test_hold(true);
+    thermal_test_read_backlight();
+    thermal_firmware_read(f);
+    KCHECK(f->backlight_flags & HWINFO_BACKLIGHT_CURRENT);
+    KCHECK_EQ(f->backlight_current, 70);
+    KCHECK(f->backlight_age_ms < 1000);
+
+    acpi_os_test_fail_allocations(true);
+    struct aml_result r;
+    int direct = acpi_aml_eval_safe("\\_SB.KGFX.KLCD._BQC", &r);
+    thread_sleep_ms(30);                /* the kept level ages */
+    thermal_test_read_backlight();
+    acpi_os_test_fail_allocations(false);
+    /* Not -EIO (the method failing) nor -EINVAL (a bad path): finding the
+     * object already needs memory (AcpiGetHandle). */
+    KCHECK_EQ(direct, -ENOMEM);
+    thermal_firmware_read(f);
+    KCHECK(f->backlight_flags & HWINFO_BACKLIGHT_CURRENT);
+    KCHECK_EQ(f->backlight_current, 70);
+    KCHECK(f->backlight_age_ms >= 30);
+
+    /* With memory again: read, and fresh. */
+    thermal_test_read_backlight();
+    thermal_firmware_read(f);
+    KCHECK(f->backlight_flags & HWINFO_BACKLIGHT_CURRENT);
+    KCHECK_EQ(f->backlight_current, 70);
+    KCHECK(f->backlight_age_ms < 30);
+    thermal_test_hold(false);
+    kfree(f);
+}
+
+/*
+ * K653 review: a _BCM that ACPICA could not run for want of memory used to
+ * give the firmware's brightness up until the next boot (bcm_failed). Now
+ * the level waits to be tried again. (The test SSDT has no _BCM, but with
+ * allocations failing, finding it already fails with -ENOMEM - the path
+ * under test. Without them it is a real failure: given up.)
+ */
+KTEST(thermal_backlight_set_short_of_memory_is_tried_again)
+{
+    if (!thermal_running())
+        return;
+    thermal_test_hold(true);
+    bool gave_up = true;
+    acpi_os_test_fail_allocations(true);
+    int32_t left = thermal_test_bcm_step(50, &gave_up);
+    acpi_os_test_fail_allocations(false);
+    KCHECK(!gave_up);
+    KCHECK_EQ(left, 50);                /* waiting for the next pass */
+    left = thermal_test_bcm_step(50, &gave_up);
+    KCHECK(gave_up);                    /* no _BCM: a real failure */
+    KCHECK_EQ(left, -1);
+    thermal_test_hold(false);
+}
+
+/* K653 review: the allocation-failure hook is switched off by the KTEST
+ * runner after every test (acpi_os_test_fail_allocations_left), so a test
+ * that stops early can't leave its thread failing allocations. */
+KTEST(acpi_allocation_failures_are_switched_off_after_a_test)
+{
+    KCHECK(!acpi_os_test_fail_allocations_left());
+    acpi_os_test_fail_allocations(true);
+    KCHECK(acpi_os_test_fail_allocations_left());
+    KCHECK(!acpi_os_test_fail_allocations_left());
+    if (!thermal_running())
+        return;
+    struct aml_result r;
+    KCHECK_EQ(acpi_aml_eval_safe("\\_SB.KGFX.KLCD._BQC", &r), 0);    /* works again */
+}
+
+/* K653 review: `acpi eval` says what an -ENOMEM is. */
+KTEST(acpi_eval_says_when_acpi_is_short_of_memory)
+{
+    if (!thermal_running())
+        return;
+    char *text = NULL;
+    size_t length = 0;
+    acpi_os_test_fail_allocations(true);
+    int rc = acpi_report(ACPI_REPORT_EVAL, "\\_SB.KGFX.KLCD._BQC", &text, &length);
+    acpi_os_test_fail_allocations(false);
+    KCHECK_EQ(rc, 0);
+    KCHECK(text != NULL && strstr(text, "short of memory") != NULL);
+    kfree(text);
 }
 
 /* A zone at its _CRT: one reading warns, the second in a row shuts the

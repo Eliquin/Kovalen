@@ -1,0 +1,114 @@
+Kovalen's patch to musl 1.2.5 (applied by user/musl/musl.mk after unpacking).
+
+Localhost names and the hosts file (owner's request, 24 December 2026;
+docs/MUSL.md section 5.6c). Before this, getaddrinfo("localhost") in a
+musl program found no /etc/hosts (Kovalen has no /etc), then asked a DNS
+server at 127.0.0.1 (musl's default without /etc/resolv.conf), where
+nobody listens: about 5 seconds, then EAI_AGAIN. Now:
+
+* lookup_name.c: "localhost" and every name ending in ".localhost" (RFC
+  6761 section 6.3) are 127.0.0.1, answered before the hosts file and
+  never asked of a server. No IPv6 on Kovalen: AF_INET6 alone gets
+  EAI_NODATA (AI_V4MAPPED maps the IPv4 answer as usual).
+* The hosts file is /config/hosts, the one Kovalen's resolver reads
+  (user/lib/dns_client.c), for names and for getnameinfo's reverse.
+* getnameinfo: a loopback address the hosts file doesn't name is
+  "localhost", without a PTR question.
+
+Tested by muslnet (user/musl/tests/muslnet.c, KTEST
+musl_resolver_answers_localhost_names_itself).
+
+--- a/src/network/lookup_name.c
++++ b/src/network/lookup_name.c
+@@ -6,6 +6,7 @@
+ #include <ctype.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <pthread.h>
+@@ -46,13 +47,47 @@
+ 	return __lookup_ipliteral(buf, name, family);
+ }
+ 
++/* Kovalen: the hosts file is each person's /config/hosts, the one
++ * Kovalen's own resolver reads (user/lib/dns_client.c); there is no /etc. */
++#define KV_HOSTS_FILE "/config/hosts"
++
++/* Kovalen (RFC 6761 section 6.3): "localhost", and every name ending in
++ * ".localhost", with or without one final dot, in any case, are this
++ * machine. They are answered here with the loopback address and never
++ * asked of a DNS server, whose answer could send local traffic off the
++ * machine. Kovalen has no IPv6 (an AF_INET6 socket is refused), so the
++ * answer is 127.0.0.1 alone; asked for AF_INET6 only, there is no address
++ * (EAI_NODATA) - but AI_V4MAPPED gives ::ffff:127.0.0.1, as for any IPv4
++ * answer. 0 when `name` is not a localhost name. */
++static int is_localhost_name(const char *name)
++{
++	size_t l = strnlen(name, 255), i, label = 0;
++	if (l && name[l-1]=='.') l--;
++	if (l < 9 || l > 253 || (l > 9 && name[l-10] != '.')) return 0;
++	if (strncasecmp(name+l-9, "localhost", 9)) return 0;
++	for (i=0; i<l; i++) {
++		if (name[i] != '.') label++;
++		else if (!label) return 0;
++		else label = 0;
++	}
++	return 1;
++}
++
++static int name_from_localhost(struct address buf[static 1], const char *name, int family)
++{
++	if (!name || !is_localhost_name(name)) return 0;
++	if (family == AF_INET6) return EAI_NODATA;
++	buf[0] = (struct address){ .family = AF_INET, .addr = { 127,0,0,1 } };
++	return 1;
++}
++
+ static int name_from_hosts(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family)
+ {
+ 	char line[512];
+ 	size_t l = strlen(name);
+ 	int cnt = 0, badfam = 0, have_canon = 0;
+ 	unsigned char _buf[1032];
+-	FILE _f, *f = __fopen_rb_ca("/etc/hosts", &_f, _buf, sizeof _buf);
++	FILE _f, *f = __fopen_rb_ca(KV_HOSTS_FILE, &_f, _buf, sizeof _buf);
+ 	if (!f) switch (errno) {
+ 	case ENOENT:
+ 	case ENOTDIR:
+@@ -330,7 +365,8 @@
+ 	cnt = name_from_null(buf, name, family, flags);
+ 	if (!cnt) cnt = name_from_numeric(buf, name, family);
+ 	if (!cnt && !(flags & AI_NUMERICHOST)) {
+-		cnt = name_from_hosts(buf, canon, name, family);
++		cnt = name_from_localhost(buf, name, family);
++		if (!cnt) cnt = name_from_hosts(buf, canon, name, family);
+ 		if (!cnt) cnt = name_from_dns_search(buf, canon, name, family);
+ 	}
+ 	if (cnt<=0) return cnt ? cnt : EAI_NONAME;
+--- a/src/network/getnameinfo.c
++++ b/src/network/getnameinfo.c
+@@ -47,7 +47,7 @@
+ 	char line[512], *p, *z;
+ 	unsigned char _buf[1032], atmp[16];
+ 	struct address iplit;
+-	FILE _f, *f = __fopen_rb_ca("/etc/hosts", &_f, _buf, sizeof _buf);
++	FILE _f, *f = __fopen_rb_ca("/config/hosts", &_f, _buf, sizeof _buf); /* Kovalen */
+ 	if (!f) return;
+ 	if (family == AF_INET) {
+ 		memcpy(atmp+12, a, 4);
+@@ -154,6 +154,13 @@
+ 		buf[0] = 0;
+ 		if (!(flags & NI_NUMERICHOST)) {
+ 			reverse_hosts(buf, a, scopeid, af);
++			/* Kovalen: a loopback address not in the hosts file is
++			 * "localhost", without a PTR question to a server
++			 * (127.0.0.0/8, ::1, ::ffff:127.x; RFC 6761, 6303). */
++			if (!*buf && (af == AF_INET ? a[0] == 127 :
++			    !memcmp(a, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\1", 16) ||
++			    (!memcmp(a, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) && a[12] == 127)))
++				strcpy(buf, "localhost");
+ 		}
+ 		if (!*buf && !(flags & NI_NUMERICHOST)) {
+ 			unsigned char query[18+PTR_MAX], reply[512];

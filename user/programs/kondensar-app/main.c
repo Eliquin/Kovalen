@@ -1215,6 +1215,14 @@ int kzapp_scene(int which, struct gfx_surface *s, const char *archive)
                                    .update = kz_update };
         kui_app *a = NULL;
         result = kui_app_create(&def, &a);
+        if (result == 0 && which == 3) {
+            /* the archive at 150% text (K583): what the runner does
+             * when the person chose that size */
+            struct kui_choices k = *kui_get_choices(kui_app_ui(a));
+            k.text_size = 150;
+            int f = kui_app_follow(a, &k, NULL);
+            result = f < 0 ? f : 0;
+        }
         if (result == 0)
             result = kui_app_frame(a, s->width, s->height);
         if (result == 0) {

@@ -1607,6 +1607,66 @@ static int win_act(kui_app *a, kui_id id, int what, enum kui_source source)
     return r;
 }
 
+/* High contrast (TK9, K582): a history graph drawn with High contrast
+ * black has the theme's solid white edge and no see-through fills (under
+ * the line, the range's red band); the same graph in the dark theme has
+ * both, so this tells the two apart. The series line stays its colour.
+ * A tint counts only inside a patch of it (its four neighbours the same):
+ * a smoothed line's edge pixels can land on the tint's exact colour by
+ * chance, a fill's inside can't be missed. */
+static int history_counts(const struct kui_theme *theme, uint32_t *edge, long *tints,
+                          long *series)
+{
+    static uint32_t pixels[400 * 160];
+    struct gfx_surface s;
+    if (!gfx_surface_init(&s, pixels, 400, 160, 400))
+        return -1;
+    struct range range;
+    range_set(&range, RANGE_HIGH, 0, 16000, "the test's");
+    struct history_paint p;
+    history_painter(&p, "acpi.battery.rate", &range, UNIT_WATT, KUI_C_RESOURCE_BATTERY, 1);
+    gfx_fill_rect(&s, gfx_surface_rect(&s), 0xFF808080u);
+    p.painter.paint(&p, &s, gfx_surface_rect(&s), theme, 100);
+    uint32_t ground = kui_theme_color(theme, KUI_C_EDITOR) | 0xFF000000u;
+    uint32_t color = kui_theme_color(theme, KUI_C_RESOURCE_BATTERY) | 0xFF000000u;
+    uint32_t danger = kui_theme_color(theme, KUI_C_DANGER);
+    uint32_t fill = gfx_mix(ground, color, 0x40) | 0xFF000000u;
+    uint32_t band = gfx_mix(ground, danger | 0xFF000000u, 0x22) | 0xFF000000u;
+    *edge = gfx_get_pixel(&s, 0, 80) | 0xFF000000u;
+    *tints = *series = 0;
+    for (int32_t y = 1; y < 159; y++)
+        for (int32_t x = 1; x < 399; x++) {
+            uint32_t q = gfx_get_pixel(&s, x, y) | 0xFF000000u;
+            bool patch = (gfx_get_pixel(&s, x - 1, y) | 0xFF000000u) == q &&
+                         (gfx_get_pixel(&s, x + 1, y) | 0xFF000000u) == q &&
+                         (gfx_get_pixel(&s, x, y - 1) | 0xFF000000u) == q &&
+                         (gfx_get_pixel(&s, x, y + 1) | 0xFF000000u) == q;
+            *tints += patch && (q == fill || q == band);
+            *series += q == color;
+        }
+    return 0;
+}
+
+static void test_contrast_graph(void)
+{
+    kui_app *a = NULL;
+    CHECK(scene_open(PAGE_POWER, &a) == 0, "the window opens headless for the graph");
+    if (a == NULL)
+        return;
+    const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+    uint32_t edge;
+    long tints, series;
+    CHECK(history_counts(hc, &edge, &tints, &series) == 0, "the graph is drawn");
+    CHECK(edge == (kui_theme_color(hc, KUI_C_CARD_BORDER) | 0xFF000000u),
+          "high contrast: the graph's edge is the theme's (%08x)", edge);
+    CHECK(tints == 0, "high contrast: no see-through fills (%ld pixels)", tints);
+    CHECK(series > 0, "high contrast: the series line keeps its colour");
+    CHECK(history_counts(kui_system_theme(true), &edge, &tints, &series) == 0,
+          "the graph is drawn (dark)");
+    CHECK(tints > 0, "the dark theme fills under the line (%ld pixels)", tints);
+    scene_close(a);
+}
+
 static void test_window(void)
 {
     CHECK(text_contains("Intel NVMe controller", "nvme"), "text_contains ignores case");
@@ -1648,10 +1708,29 @@ static void test_window(void)
     win_act(a, chevron, KUI_ACT_PRESS, KUI_SOURCE_PERSON);
     CHECK((app.collapsed & 1u) == 0, "and opens it again (%x)", app.collapsed);
 
-    /* The amber band's spin box sends its new value (kui keeps it in
-     * .min-.max; the page checks again: the message could be anyone's).
-     * kui_act_value takes no spin box yet (PLAN.md K566), so the message
-     * is given as the spin box would send it. */
+    /* The amber band's spin box: an agent sets it by value (K566), and
+     * kui keeps it in .min-.max (1-50) as it does typed text. */
+    static const char *const tools[] = { "sm", "body", "content", "page", "sensors", "tools",
+                                         "margin" };
+    kui_id margin = view_id(tools, 7);
+    CHECK(kui_rect_of(ui, margin, &box), "the amber band's spin box is laid out");
+    CHECK(kui_act_value(ui, margin, 30, KUI_SOURCE_AGENT, 7) == 0, "an agent sets the band");
+    win_step(a);
+    CHECK(app.margin == 30, "the amber band is 30 %% (%u)", app.margin);
+    CHECK(kui_act_value(ui, margin, 80, KUI_SOURCE_AGENT, 7) == 0, "an agent asks for 80");
+    win_step(a);
+    CHECK(app.margin == 50, "kui keeps it to 50 %% (%u)", app.margin);
+    size_t need = kui_meaning(ui, NULL, 0);
+    char *meaning = malloc(need + 1);
+    CHECK(meaning != NULL, "room for the meaning tree (%zu bytes)", need);
+    if (meaning != NULL) {
+        kui_meaning(ui, meaning, need + 1);
+        CHECK(strstr(meaning, "actions=set,step") != NULL &&
+              strstr(meaning, "value=50/1-50") != NULL,
+              "the meaning tree says the band can be set, and is 50 of 1-50");
+        free(meaning);
+    }
+    /* The page checks the message again (it could be anyone's). */
     struct kui_msg spin = { .size = sizeof spin, .msg = MSG_MARGIN, .value = 25 };
     CHECK(sensors_update(&spin), "the spin box's message is the page's");
     CHECK(app.margin == 25, "the amber band is 25 %% (%u)", app.margin);
@@ -1698,6 +1777,122 @@ static void test_window(void)
     scene_close(a);
 }
 
+/* The sensor log (sensorlog.c, K567): its columns, its rows, CSV's
+ * quoting, the limit, a safe save read back; and the window's controls. */
+static void test_sensor_log(void)
+{
+    struct snapshot *snap = calloc(1, sizeof *snap);
+    CHECK(snap != NULL, "memory for a snapshot");
+    if (snap == NULL)
+        return;
+    snap->seq = 1;
+    snap->uptime_ms = 812250;
+    snap->unix_time = 1798207381;               /* 2026-12-25 14:03:01 UTC */
+    snap->group_count = 2;
+    strlcpy(snap->groups[0].name, "Processor", sizeof snap->groups[0].name);
+    strlcpy(snap->groups[1].name, "=EVIL(), \"zone\"", sizeof snap->groups[1].name);
+    snap->sensor_count = 3;
+    struct sensor *t = &snap->sensors[0], *w = &snap->sensors[1], *z = &snap->sensors[2];
+    strlcpy(t->key, "cpu.pkg.temp", sizeof t->key);
+    strlcpy(t->name, "Package temperature", sizeof t->name);
+    t->unit = UNIT_CELSIUS;
+    t->valid = true;
+    t->value = 61000;
+    strlcpy(w->key, "cpu.pkg.power", sizeof w->key);
+    strlcpy(w->name, "Package power", sizeof w->name);
+    w->unit = UNIT_WATT;
+    w->valid = true;
+    w->value = -500;
+    strlcpy(z->key, "acpi.temp.0", sizeof z->key);
+    strlcpy(z->name, "TZ00", sizeof z->name);
+    z->group = 1;
+    z->unit = UNIT_CELSIUS;
+    z->valid = false;
+
+    CHECK(sensorlog_key_ok("cpu.pkg.temp") && !sensorlog_key_ok("a b") &&
+          !sensorlog_key_ok("a,b") && !sensorlog_key_ok(""),
+          "keys: printable, no space or comma");
+    struct sensor_log log;
+    memset(&log, 0, sizeof log);
+    static const char keys[3][LOG_KEY_MAX] = { "cpu.pkg.temp", "cpu.pkg.power", "acpi.temp.0" };
+    CHECK(sensorlog_start(&log, keys, 0, snap, "/tmp/x.csv") == -EINVAL,
+          "a log of no sensors is refused");
+    int r = sensorlog_start(&log, keys, 3, snap, "/tmp/sysmon-log-test.csv");
+    CHECK(r == 0 && log.active, "a log of three starts: %s", error_name(r));
+    if (r < 0) {
+        free(snap);
+        return;
+    }
+    const char *head = "Time,Uptime (s),Processor: Package temperature (\xC2\xB0" "C),"
+                       "Processor: Package power (W),\"'=EVIL(), \"\"zone\"\": TZ00 "
+                       "(\xC2\xB0" "C)\"\n";
+    CHECK(log.length == strlen(head) && memcmp(log.text, head, log.length) == 0,
+          "the columns, quoted and never a formula: %.*s", (int)log.length, log.text);
+    CHECK(sensorlog_add(&log, snap) == 0 && sensorlog_add(&log, snap) == 1 && log.rows == 1,
+          "one row per sample (the same sample twice is one row)");
+    const char *row = "2026-12-25 14:03:01,812.250,61.000,-0.500,\n";
+    CHECK(log.length == strlen(head) + strlen(row) &&
+          memcmp(log.text + strlen(head), row, strlen(row)) == 0,
+          "the row: values in their units, an empty field without a reading: %.*s",
+          (int)(log.length - strlen(head)), log.text + strlen(head));
+
+    /* Saved safely, read back whole. */
+    CHECK(sensorlog_save(log.path, log.text, log.length) == 0, "the log is saved");
+    char back[512];
+    int h = file_open(log.path, FILE_READ);
+    long n = h >= 0 ? file_read(h, back, sizeof back) : -1;
+    if (h >= 0)
+        handle_close(h);
+    CHECK(n == (long)log.length && memcmp(back, log.text, log.length) == 0,
+          "the file holds the log (%ld bytes)", n);
+    file_delete(log.path);
+
+    /* The limit: rows until the next would pass it, then it stops. */
+    uint64_t added = 1;
+    while (log.active && added < 100000) {
+        snap->seq++;
+        r = sensorlog_add(&log, snap);
+        added += r == 0;
+    }
+    CHECK(!log.active && log.full && r == -ENOSPC && log.length <= LOG_MAX_BYTES &&
+          log.length + strlen(row) + 4 > LOG_MAX_BYTES && log.text[log.length - 1] == '\n',
+          "it stops at its limit with whole rows: %lu bytes, %lu rows",
+          (unsigned long)log.length, (unsigned long)log.rows);
+    CHECK(sensorlog_add(&log, snap) == -EINVAL, "a stopped log takes no rows");
+    sensorlog_free(&log);
+    free(snap);
+
+    /* The window: the selected sensor's "Log this sensor", then Log. */
+    kui_app *a = NULL;
+    r = scene_open(PAGE_SENSORS, &a);
+    CHECK(r == 0, "the Sensors page opens headless (%d)", r);
+    if (r < 0)
+        return;
+    static const char *const info[] = { "sm", "body", "content", "page", "sensors", "panel",
+                                        "in", "info", "log" };
+    static const char *const tools[] = { "sm", "body", "content", "page", "sensors", "tools",
+                                         "log" };
+    app.message[0] = '\0';
+    CHECK(win_act(a, view_id(tools, 7), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0 &&
+          !app.log.active && strstr(app.message, "Choose the sensors") != NULL,
+          "Log with no sensor chosen says how to choose: %s", app.message);
+    CHECK(win_act(a, view_id(info, 9), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0 &&
+          app.log_count == 1 && app_log_chosen("cpu.pkg.temp"),
+          "an agent ticks Log this sensor (%u)", app.log_count);
+    CHECK(win_act(a, view_id(tools, 7), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0 &&
+          app.log.active && app.log.rows == 1 && strstr(app.message, "Logging 1 sensor") != NULL,
+          "Log starts a log of it: %s", app.message);
+    app_log_choose("cpu.pkg.power", true);
+    CHECK(app.log_count == 1 && strstr(app.message, "keeps its sensors") != NULL,
+          "the running log keeps its sensors: %s", app.message);
+    CHECK(win_act(a, view_id(tools, 7), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0 &&
+          !app.log.active && strstr(app.message, "Stopped the log") != NULL,
+          "Stop log stops it: %s", app.message);
+    CHECK(win_act(a, view_id(info, 9), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0 &&
+          app.log_count == 0, "unticked again (%u)", app.log_count);
+    scene_close(a);
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1709,7 +1904,8 @@ int selftest_run(void)
         { "boot stages", test_boot_stages },
         { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
         { "firmware", test_firmware }, { "power kit", test_power_kit },
-        { "window", test_window },
+        { "window", test_window }, { "sensor log", test_sensor_log },
+        { "high contrast graph", test_contrast_graph },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

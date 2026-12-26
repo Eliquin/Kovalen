@@ -11,6 +11,9 @@
 #include "shell/common.h"
 #include "shell/users.h"
 #include "proc/programs.h"
+#include "security/apps.h"
+#include "abi/security.h"
+#include "mm/kheap.h"
 #include "fs/vfs.h"
 #include "lib/string.h"
 
@@ -18,18 +21,32 @@
  * key press (and the list shows only LINE_COMPLETION_LISTED anyway). */
 #define FOLDER_SCAN_MAX 4096
 
+/* The installed apps' names: they start by name, or with `run` (K655). */
+static void offer_apps(struct line_completion *c)
+{
+    struct security_app *list = kmalloc(sizeof *list * APPS_MAX);
+    if (list == NULL)
+        return;                         /* (nothing offered: no harm) */
+    long n = apps_list(list, APPS_MAX);
+    for (long i = 0; i < n && i < APPS_MAX; i++)
+        line_completion_offer(c, list[i].name, 0, false);
+    kfree(list);
+}
+
 static void offer_commands(struct line_completion *c)
 {
     bool root = shell_is_root();
     for (size_t i = 0; i < shell_command_count(); i++)
         if (shell_command_shown(i, root))
             line_completion_offer(c, shell_command_name(i), 0, false);
+    offer_apps(c);
 }
 
 static void offer_programs(struct line_completion *c)
 {
     for (size_t i = 0; i < program_count(); i++)
         line_completion_offer(c, program_name(i), 0, false);
+    offer_apps(c);
 }
 
 /* Files and folders: the word's folder part ("docs/", "/disk/", or none:

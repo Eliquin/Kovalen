@@ -21,6 +21,7 @@
  *     defaults; a new file then gets mode & ~umask with SYS_CHMOD.
  */
 #include "kovalen_impl.h"
+#include "abi/program.h"
 
 /* --------------------------------------------------- paths of handles -- */
 
@@ -230,6 +231,41 @@ hidden long __kv_openat(long dirfd, const char *path, long flags, long mode)
 	__kv_handle_opened((int)h);
 	/* (A failed install has closed the handle already.) */
 	return __kv_fd_install(kv_fd_entry((int)h, kind, fdf), 0);
+}
+
+/*
+ * Kovalen's own, outside POSIX (declared where it is used: wm/wm_flat.c):
+ * a descriptor that owns Kovalen handle `handle`, one the program was
+ * given rather than opened through this layer - the system file
+ * chooser's answer (wm.h WM_EVENT_CHOSEN). `access`: 0 read only, 1 write
+ * only (what the chooser's handle allows: Open and Folder read, Save
+ * writes). `path`: where it is (absolute), for the calls that resolve
+ * names beside it (openat on a folder), or NULL. The descriptor is
+ * close-on-exec; close() closes the handle. The descriptor, or
+ * -EBADF (not a file or folder handle, or a descriptor names it already:
+ * it is not the caller's to give), -EINVAL, -EMFILE (no descriptor free:
+ * the handle is closed, as open's would be).
+ */
+int __kovalen_fd_adopt(int handle, int access, const char *path)
+{
+	if (access != 0 && access != 1)
+		return -KE_INVAL;
+	/* 0-2 resolved first, so "named" is the whole truth: an unresolved
+	 * standard number would otherwise look free here and then be made
+	 * stdout too. (fd.c's constructor resolves them before main, so this
+	 * is the second line of defence, not the first.) */
+	__kv_std_resolve();
+	if ((unsigned)handle >= KV_HANDLES || __kv_handle_named(handle))
+		return -KE_BADF;
+	struct file_info info;
+	if (KV2(SYS_FILE_FSTAT, handle, &info) < 0)
+		return -KE_BADF;
+	unsigned kind = info.type == FILE_TYPE_DIR ? KV_FD_DIR : KV_FD_FILE;
+	unsigned fdf = KV_FDF_CLOEXEC | (access == 1 ? KV_FDF_WRONLY : KV_FDF_RDONLY);
+	__kv_set_handle_path(handle, path != NULL && path[0] == '/' ? path : "");
+	__kv_handle_opened(handle);
+	/* (A failed install has closed the handle already.) */
+	return __kv_fd_install(kv_fd_entry(handle, kind, fdf), 0);
 }
 
 /* -------------------------------------------------------------- stat -- */
@@ -771,6 +807,33 @@ hidden long __kv_linkat(long olddir, const char *from, long newdir, const char *
 	return r < 0 ? r : __kv_err(KV3(SYS_LINK, LINK_HARD, a, b));
 }
 
+/*
+ * "/proc/self/exe" (K587): Kovalen has no /proc, but Linux programs find
+ * their own file through this link - Rust's std::env::current_exe, and so
+ * its backtraces' symbols. The kernel gives every program its path at its
+ * start (AT_EXECFN, abi/program.h: where the program file really is,
+ * links resolved - the path Task Manager shows), so the answer needs no
+ * system call. Only this name: /proc/PID/exe and the rest of /proc stay
+ * ENOENT (docs/MUSL.md).
+ */
+unsigned long getauxval(unsigned long);
+
+static long self_exe(char *target, unsigned long size)
+{
+	const char *path = (const char *)getauxval(AT_EXECFN);
+	if (path == 0 || path[0] != '/')
+		return -KE_NOENT;
+	unsigned long n = 0;
+	while (path[n] != '\0') {
+		if (n + 1 >= size)
+			return -KE_NAMETOOLONG;
+		target[n] = path[n];
+		n++;
+	}
+	target[n] = '\0';
+	return (long)n;
+}
+
 hidden long __kv_readlinkat(long dirfd, const char *path, char *buffer, long size)
 {
 	if (size <= 0)
@@ -780,7 +843,11 @@ hidden long __kv_readlinkat(long dirfd, const char *path, char *buffer, long siz
 	if (r < 0)
 		return r;
 	char target[FILE_PATH_MAX];
-	r = KV4(SYS_LINK, LINK_READ, abs, target, sizeof target);
+	static const char proc_self_exe[] = "/proc/self/exe";
+	if (__builtin_memcmp(abs, proc_self_exe, sizeof proc_self_exe) == 0)
+		r = self_exe(target, sizeof target);
+	else
+		r = KV4(SYS_LINK, LINK_READ, abs, target, sizeof target);
 	if (r < 0)
 		return __kv_err(r);
 	/* Linux: no '\0', cut to the buffer. */

@@ -45,7 +45,11 @@
 
 int bootdisk_test_write_iso_stick(struct block_device *disk, uint64_t image, uint8_t guid[16]);
 
-static struct block_device *stick, *nvme, *other, *twin;
+/* Every disk a test makes is one of these, so its KTEST drops them even
+ * when a KCHECK returned from the body half-way: a stick image left
+ * registered (the same disk GUID) makes every later boot-stick test see
+ * "another disk looks like the stick Kovalen started from". */
+static struct block_device *stick, *nvme, *other, *twin, *copy;
 static struct bootdisk_media media;
 
 static struct block_device *new_disk(const char *name, uint64_t sectors)
@@ -379,7 +383,7 @@ static void gated_body(struct ktest_context *ktest_ctx)
 
     /* An NVMe SSD with a copy of the image: which disk did Kovalen start
      * from? No exception, nothing written. */
-    struct block_device *copy = new_disk("ktkcopy", STICK);
+    copy = new_disk("ktkcopy", STICK);
     KCHECK(copy != NULL);
     if (copy != NULL) {
         KCHECK_EQ(bootdisk_test_write_iso_stick(copy, IMAGE, same), 0);
@@ -454,6 +458,7 @@ KTEST(keepfiles_sets_up_the_boot_stick_without_usbdisk_rw)
     other = new_disk("ktkother", 32u * 2048);
     gated_body(ktest_ctx);
     vault_test_forget();
+    drop_disk(&copy);
     drop_disk(&twin);
     drop_disk(&stick);
     drop_disk(&nvme);

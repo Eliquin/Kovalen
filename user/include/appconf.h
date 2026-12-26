@@ -43,11 +43,16 @@
  *                                    SDK.md section 2, G7). The kernel
  *                                    reads this line itself
  *                                    (security/apps.h, THE NETWORK LINE)
+ *   category    = media              (optional) where menus list the app
+ *                                    (the desktop's Open > menu): system,
+ *                                    media, office, accessories or games.
+ *                                    Not given: accessories
  *
  * The look of the settings files (settings.h: `key = value`, a value may
  * be in double quotes with \" and \\), but STRICT, as the list of
  * installed apps is: an unknown key, a key twice, a line that is not
- * `key = value`, a control character, a '\r', a missing required key, a
+ * `key = value`, a control character, a '\r', a title or description that
+ * is not UTF-8 or has an invisible character, a missing required key, a
  * file over APPCONF_MAX bytes - the whole file is refused, with the line
  * and the reason in `why`. What a package says is checked before anything
  * of it is unpacked (user/programs/kondensar/install.c), and again by
@@ -61,6 +66,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define APPCONF_MAX          4096
 #define APPCONF_NAME_MAX     32
@@ -77,6 +83,15 @@
 #define APPCONF_NETWORK_YES        1
 #define APPCONF_NETWORK_NO         2
 
+/* `category`: where the desktop's Open > menu lists the app. The same
+ * numbers as app_catalog.h's enum app_category. */
+#define APPCONF_CATEGORY_ACCESSORIES 0  /* also: not given */
+#define APPCONF_CATEGORY_SYSTEM      1
+#define APPCONF_CATEGORY_MEDIA       2
+#define APPCONF_CATEGORY_OFFICE      3
+#define APPCONF_CATEGORY_GAMES       4
+#define APPCONF_CATEGORY_COUNT       5
+
 struct appconf {
     char name[APPCONF_NAME_MAX + 1];
     char version[APPCONF_VERSION_MAX + 1];
@@ -88,7 +103,11 @@ struct appconf {
     char selftest[APPCONF_SELFTEST_MAX + 1];    /* "" if none */
     unsigned requires;                          /* 1 if not given */
     unsigned network;                           /* APPCONF_NETWORK_* */
+    unsigned category;                          /* APPCONF_CATEGORY_* */
 };
+
+/* The category's word in app.conf ("system", ...), or NULL. */
+const char *appconf_category_word(unsigned category);
 
 /* 0, or -1 with `why` (may be NULL) saying which line and why. */
 int  appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
@@ -96,5 +115,16 @@ int  appconf_parse(const char *text, size_t size, struct appconf *out, char *why
 /* The rules for the fields, as the kernel's (security/apps_list.c). */
 bool appconf_name_ok(const char *name);
 bool appconf_path_ok(const char *path);
+/* Text a person reads (title, description): well-formed UTF-8 (no
+ * overlong form, surrogate or cut-off sequence) without a character
+ * appconf_invisible names. Plain spaces are allowed. */
+bool appconf_text_ok(const char *text);
+/* A character that draws as nothing, or as a plain space, or changes how
+ * the text around it is shown: controls (C0, DEL, C1), U+00A0, the soft
+ * hyphen, zero-width and direction marks (U+200B-U+200F, U+202A-U+202E,
+ * U+2060-U+206F), U+FEFF, the odd spaces, fillers, variation selectors
+ * and tags. Such a character in a title could make it look like another
+ * app's (K670 review). */
+bool appconf_invisible(uint32_t c);
 
 #endif

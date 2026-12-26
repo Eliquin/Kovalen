@@ -122,19 +122,57 @@ KTEST(clipboard_refuses_what_it_cannot_hold)
     KCHECK(put_text("keep me") > 0);
     clipboard_info(&before);
 
-    /* Too big: per format, and in all. */
-    char *big = kmalloc(CLIPBOARD_ITEM_MAX + 1);
+    /* Too big: per format, and in all - refused before anything is
+     * allocated or read (the data pointers here hold only a few bytes). */
+    static const char few[] = "zzzz";
+    p = (struct clipboard_part){ CLIPBOARD_TEXT, few, CLIPBOARD_ITEM_LIMIT + 1u };
+    KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EFBIG);
+    struct clipboard_part three[3] = {
+        { CLIPBOARD_TEXT, few, CLIPBOARD_ITEM_LIMIT },
+        { CLIPBOARD_IMAGE, few, CLIPBOARD_ITEM_LIMIT },
+        { CLIPBOARD_FILES, few, 1 },
+    };
+    KCHECK_EQ(clipboard_set(three, 3, 0, 0, 0, false), -EFBIG);
+    clipboard_info(&after);
+    KCHECK_EQ(after.sequence, before.sequence);
+
+    /* Past version 1's 4 MB: 5 MB of text is kept whole. */
+    size_t five = 5u << 20;
+    char *big = kmalloc(five);
     KCHECK(big != NULL);
-    memset(big, 'z', CLIPBOARD_ITEM_MAX + 1);
-    p = (struct clipboard_part){ CLIPBOARD_TEXT, big, CLIPBOARD_ITEM_MAX + 1 };
-    int64_t too_big = clipboard_set(&p, 1, 0, 0, 0, false);
-    p.size = CLIPBOARD_ITEM_MAX;
-    int64_t biggest = clipboard_set(&p, 1, 0, 0, 0, false);
-    int64_t size = clipboard_get(CLIPBOARD_TEXT, NULL, 0, NULL, false);
-    kfree(big);
-    KCHECK_EQ(too_big, -EFBIG);
+    int64_t biggest = -1, size = -1;
+    if (big != NULL) {
+        memset(big, 'z', five);
+        p = (struct clipboard_part){ CLIPBOARD_TEXT, big, five };
+        biggest = clipboard_set(&p, 1, 0, 0, 0, false);
+        size = clipboard_get(CLIPBOARD_TEXT, NULL, 0, NULL, false);
+        char start[4] = { 0 };
+        KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, start, sizeof start, NULL, false), (int64_t)five);
+        KCHECK(memcmp(start, "zzzz", 4) == 0);
+    }
     KCHECK(biggest > 0);
-    KCHECK_EQ(size, CLIPBOARD_ITEM_MAX);
+    KCHECK_EQ(size, (int64_t)five);
+    KCHECK_EQ(clipboard_held(), five);          /* only the clip is alive */
+
+    /* The memory cap (THE MEMORY): with room for 6 MB in all, a second
+     * 5 MB clip can't be made while the first is held - refused, the
+     * first kept - and once the clip is small again it fits. */
+    clipboard_test_held_cap(6u << 20);
+    if (big != NULL) {
+        clipboard_info(&before);
+        p = (struct clipboard_part){ CLIPBOARD_TEXT, big, five };
+        KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -ENOMEM);
+        clipboard_info(&after);
+        KCHECK_EQ(after.sequence, before.sequence);
+        KCHECK_EQ(after.size[CLIPBOARD_TEXT], five);
+        KCHECK_EQ(clipboard_held(), five);      /* the refused room given back */
+        KCHECK(put_text("small") > 0);
+        KCHECK_EQ(clipboard_held(), 5u);
+        KCHECK(clipboard_set(&p, 1, 0, 0, 0, false) > 0);
+        KCHECK_EQ(clipboard_held(), five);
+    }
+    clipboard_test_held_cap(0);
+    kfree(big);
 
     /* A refused set leaves the clip as it was. */
     KCHECK(put_text("keep me") > 0);

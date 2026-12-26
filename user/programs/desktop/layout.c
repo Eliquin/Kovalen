@@ -29,11 +29,25 @@
 
 static bool loaded;
 
-static struct gfx_rect work_for(enum desktop_layout layout)
+static struct gfx_rect base_for(enum desktop_layout layout)
 {
     if (layout == LAYOUT_CLASSIC)
         return gfx_rect_make(0, 0, desktop.width, desktop.height - TASKBAR_HEIGHT);
     return panel_work_area();
+}
+
+/* The work area is the bar's rest less the docked on-screen keyboard's
+ * strip at its bottom (vkeys.c, WM_DOCK): maximized windows fit above. */
+static struct gfx_rect work_for(enum desktop_layout layout)
+{
+    struct gfx_rect r = base_for(layout);
+    r.h -= vkeys_dock_height();
+    return r;
+}
+
+struct gfx_rect layout_base_work(void)
+{
+    return base_for(desktop.layout);
 }
 
 static void layout_apply(enum desktop_layout layout)
@@ -53,12 +67,21 @@ static void layout_apply(enum desktop_layout layout)
 
 void layout_work_changed(void)
 {
-    if (!loaded || desktop.layout != LAYOUT_PANTHEON)
+    if (!loaded)
         return;
-    struct gfx_rect w = work_for(LAYOUT_PANTHEON);
+    struct gfx_rect w = work_for(desktop.layout);
     if (w.x != desktop.work.x || w.y != desktop.work.y || w.w != desktop.work.w ||
         w.h != desktop.work.h)
-        layout_apply(LAYOUT_PANTHEON);
+        layout_apply(desktop.layout);
+}
+
+void layout_refresh(void)
+{
+    if (!loaded) {
+        desktop.work = work_for(desktop.layout);
+        return;
+    }
+    layout_apply(desktop.layout);
 }
 
 void layout_load(void)
@@ -126,21 +149,20 @@ void bar_menu_open(int32_t x, int32_t y, bool above)
 {
     bool pantheon = desktop.layout == LAYOUT_PANTHEON;
     const struct menu_item items[BM_COUNT] = {
-        [BM_TITLE]        = { "Layout", true, true },
+        [BM_TITLE]        = { .label = "Layout", .disabled = true, .bold = true },
         /* The one in use is ticked and bold. */
-        [BM_PANTHEON]     = { pantheon ? "Pantheon (panel at the top)  \xE2\x9C\x93"
-                                       : "Pantheon (panel at the top)", false, pantheon },
-        [BM_CLASSIC]      = { pantheon ? "Classic (taskbar at the bottom)"
-                                       : "Classic (taskbar at the bottom)  \xE2\x9C\x93", false,
-                              !pantheon },
-        [BM_SEPARATOR]    = { NULL, false, false },
-        [BM_TASKMGR]      = { "Task Manager", false, false },
-        [BM_SHOW_DESKTOP] = { "Show desktop", false, false },
+        [BM_PANTHEON]     = { .label = pantheon ? "Pantheon (panel at the top)  \xE2\x9C\x93"
+                                       : "Pantheon (panel at the top)", .disabled = false, .bold = pantheon },
+        [BM_CLASSIC]      = { .label = pantheon ? "Classic (taskbar at the bottom)"
+                                       : "Classic (taskbar at the bottom)  \xE2\x9C\x93", .disabled = false, .bold = !pantheon },
+        [BM_SEPARATOR]    = { .label = NULL, .disabled = false, .bold = false },
+        [BM_TASKMGR]      = { .label = "Task Manager", .disabled = false, .bold = false },
+        [BM_SHOW_DESKTOP] = { .label = "Show desktop", .disabled = false, .bold = false },
         /* The panel's own (Pantheon only): locked shows the tick. */
-        [BM_SEPARATOR2]   = { NULL, false, false },
-        [BM_LOCK]         = { panel_shape_now()->locked ? "Lock the panel  \xE2\x9C\x93"
-                                                        : "Lock the panel", false, false },
-        [BM_PANEL_SETTINGS] = { "Panel settings...", false, false },
+        [BM_SEPARATOR2]   = { .label = NULL, .disabled = false, .bold = false },
+        [BM_LOCK]         = { .label = panel_shape_now()->locked ? "Lock the panel  \xE2\x9C\x93"
+                                                        : "Lock the panel", .disabled = false, .bold = false },
+        [BM_PANEL_SETTINGS] = { .label = "Panel settings...", .disabled = false, .bold = false },
     };
     menu_open(x, y, above, items, pantheon ? BM_COUNT : BM_SEPARATOR2, bar_menu_chosen, NULL);
 }

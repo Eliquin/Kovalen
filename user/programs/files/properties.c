@@ -86,6 +86,9 @@ static struct {
     uint32_t          serial;           /* the volume's, as disks.conf names it */
     bool              is_root, is_volume, is_folder;
     enum icon_id      icon_id;
+    /* A shortcut: where it leads ("" when it can't be read). */
+    bool              is_shortcut, target_missing;
+    char              target[FILE_PATH_MAX + 16];
 
     /* The folder count (not for volumes). */
     bool              counting, counted;
@@ -267,6 +270,26 @@ static int load(const char *path)
         enum item_kind kind = kind_for(p.location, name, p.info.type);
         type_text_for(kind, name, p.type, sizeof p.type);
         p.icon_id = icon_for_kind(kind);
+        if (kind == KIND_SHORTCUT) {
+            /* Shown by the name it shows, with its target's picture and
+             * where it leads (as Windows' Shortcut tab, read-only). */
+            p.is_shortcut = true;
+            shortcut_display_name(name, p.name, sizeof p.name);
+            char target[FILE_PATH_MAX];
+            enum item_kind target_kind = KIND_FILE;
+            target[0] = '\0';
+            int err = shortcut_resolve(p.path, target, &target_kind);
+            if (err == 0) {
+                strlcpy(p.target, target, sizeof p.target);
+                p.icon_id = icon_for_kind(target_kind);
+            } else if (err == -ENOENT) {
+                snprintf(p.target, sizeof p.target, "%s (not found)", target);
+                p.target_missing = true;
+            } else {
+                strlcpy(p.target, "(not a readable shortcut)", sizeof p.target);
+                p.target_missing = true;
+            }
+        }
     }
     p.counting = p.is_folder && !p.is_volume && !p.is_root;
     p.mode = p.saved_mode = p.info.mode & FILE_MODE_BITS;
@@ -549,8 +572,13 @@ static void prop_view(kui_ui *ui, const void *state, void *user)
                    .pad = { .left = PAD, .right = PAD, .top = PAD }) {
             kui_row(ui, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(BIG_ICON),
                     .gap = 12, .align_y = KUI_CENTER) {
-                kui_image(ui, KUI_KEY("icon"), .image = icon_big(p.icon_id),
-                          .width = KUI_FIXED(BIG_ICON), .height = KUI_FIXED(BIG_ICON));
+                kui_stack(ui, KUI_KEY("picture"), .width = KUI_FIXED(BIG_ICON),
+                          .height = KUI_FIXED(BIG_ICON)) {
+                    kui_image(ui, KUI_KEY("icon"), .image = icon_big(p.icon_id),
+                              .width = KUI_FIXED(BIG_ICON), .height = KUI_FIXED(BIG_ICON));
+                    if (p.is_shortcut)
+                        shortcut_badge(ui, BIG_ICON);
+                }
                 kui_text(ui, p.name, KUI_KEY("name"), .font = KUI_FONT(KUI_F_SUBTITLE),
                          .width = KUI_GROW, .flags = KUI_CLIP);
             }
@@ -561,6 +589,8 @@ static void prop_view(kui_ui *ui, const void *state, void *user)
                 label_row(ui, kui_key("opens"), "Opens at:", p.path);
             else if (!p.is_root)
                 label_row(ui, kui_key("location"), "Location:", p.location);
+            if (p.is_shortcut)
+                label_row(ui, kui_key("target"), "Target:", p.target);
             sizes(ui);
             if (p.info.created > 0 || p.info.modified > 0) {
                 line(ui, kui_key("line-2"));
@@ -602,6 +632,8 @@ static int32_t prop_height(void)
     int32_t h = PAD + BIG_ICON + 10 + 12 + LINE_H;     /* title, line, Type */
     if (!p.is_root)
         h += LINE_H;                                    /* Location / Opens at */
+    if (p.is_shortcut)
+        h += LINE_H;                                    /* Target */
     if (p.is_volume && p.have_fs)
         h += LINE_H * (4 + (p.fs.device[0] != '\0') + (p.serial != 0)) + 20;
     else if (!p.is_volume && !p.is_root)

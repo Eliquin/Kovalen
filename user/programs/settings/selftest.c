@@ -19,6 +19,7 @@
  * kernel test suite runs it (src/proc/settings_app_test.c).
  */
 #include "settingsapp.h"
+#include "app_catalog.h"
 #include "desktop_prefs.h"
 #include "golden.h"
 
@@ -767,6 +768,48 @@ static void test_info(void)
  * on any computer. Every category of the tree is checked, sub-pages
  * included, and each anchor must also have been laid out (a rectangle).
  */
+/* K681: Settings > Sound's Apps card names each program as the panel's
+ * flyout does - both by app_catalog_program_name: "Music" for music,
+ * "Calculator" for calc, a program the Applications list doesn't know by
+ * its own name. Each row's label is an anchor, so the names are read
+ * back from the frame. */
+static void test_sound_names(void)
+{
+    static const struct audio_program fake[] = {
+        { .pid = 11, .volume = 80, .flags = AUDIO_PROGRAM_PLAYING, .streams = 1, .name = "music" },
+        { .pid = 12, .volume = 40, .flags = 0, .streams = 1, .name = "calc" },
+        { .pid = 13, .volume = 60, .flags = 0, .streams = 1, .name = "mystery" },
+    };
+    static const char *const expected[] = { "Music", "Calculator", "mystery" };
+    for (size_t i = 0; i < 3; i++) {
+        const char *icon;
+        CHECK_STR(app_catalog_program_name(NULL, fake[i].name, &icon), expected[i]);
+    }
+    fonts_init();
+    app.screen_w = 1280;
+    app.screen_h = 800;
+    sound_test_programs(fake, 3);
+    kui_app *a = NULL;
+    int r = settings_headless_start("sound", 900, 3000, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0)
+        r = settings_headless_settle(a, 900, 3000, 4);
+    CHECK_EQ(r, 0);
+    for (size_t i = 0; r == 0 && i < 3; i++) {
+        kui_id id = parts_anchor(expected[i]);
+        struct gfx_rect rect = { 0 };
+        CHECK(id != 0 && kui_rect_of(kui_app_ui(a), id, &rect) && rect.w > 0);
+    }
+    CHECK(r != 0 || parts_anchor("calc") == 0);        /* never the program name */
+    if (a != NULL) {
+        const struct page *page = categories[category_find("sound")].page;
+        if (page->leave != NULL)
+            page->leave();
+        settings_headless_end(a);
+    }
+    sound_test_programs(NULL, 0);
+}
+
 static void test_anchors(void)
 {
     fonts_init();
@@ -1365,13 +1408,13 @@ static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
         [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xd1c5fa016a32da6eull },
-        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x85e3bac4a25efc70ull },
+        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0xee7024fc99a6a641ull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x409aea4d74c5e29bull },
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x4db651b7f73fa49aull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
         [SETTINGS_SCENE_PANEL]         = { "panel", 0x3466ef8d8cd71e2cull },
-        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x45263c544a1edf28ull },
+        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x85b61674215f31a8ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;
@@ -1384,8 +1427,30 @@ static void test_pictures(void)
     }
 }
 
+/* K539 final review: Settings run as administrator (a root task) starts
+ * only the root dialog's allow-list - the licence viewer (Notepad) and
+ * Keep your files are refused with the reason, before anything is
+ * started; Disks (on the list) is not refused by this rule. */
+static void test_root_task(void)
+{
+    app_test_root_task(true);
+    CHECK(!app_launch_with("/bin/notepad", "/res/licences/x.txt"));
+    CHECK(strstr(app_toast_text(), ROOT_TASK_NOT_HERE) != NULL &&
+          strstr(app_toast_text(), "notepad") != NULL);
+    CHECK(!app_launch("/bin/keepfiles"));
+    CHECK(strstr(app_toast_text(), "Opening keepfiles is " ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(!app_launch_with("/bin/disks", "--selftest"));         /* a test switch */
+    CHECK(strstr(app_toast_text(), ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(!app_launch("/InstalledApps/x/x"));
+    CHECK(strstr(app_toast_text(), ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(app_root_task());
+    app_test_root_task(false);
+    CHECK(!app_root_task() && app_toast_text()[0] == '\0');
+}
+
 int selftest_run(void)
 {
+    test_root_task();
     test_search();
     test_calendar();
     test_sizes();
@@ -1406,6 +1471,7 @@ int selftest_run(void)
     test_install();
     test_licences();
     test_anchors();
+    test_sound_names();
     test_randomness();
     test_pictures();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);

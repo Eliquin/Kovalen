@@ -1553,6 +1553,39 @@ static bool test_window(void)
     return true;
 }
 
+/* K573: in a narrow window the Colours group folds last, into a button
+ * whose drop-down holds the slots, the palette and Edit colours; a swatch
+ * picked there sets the chosen slot's colour and closes the menu. */
+static bool test_colours_fold(void)
+{
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    if (a == NULL)
+        return false;
+    paint_scene_size(560, 480);
+    win_step(a);
+    kui_ui *ui = kui_app_ui(a);
+    struct gfx_rect r;
+    CHECK(!kui_rect_of(ui, ui_swatch_id(3), &r));       /* the palette left the ribbon */
+    CHECK(win_click(a, ui_dropdown_button_id(DROP_GROUP_COLORS)));
+    CHECK(app.dropdown == DROP_GROUP_COLORS);
+    CHECK(kui_rect_of(ui, ui_menu_swatch_id(3), &r) && r.x + r.w <= 560);
+    CHECK(win_click(a, ui_menu_swatch_id(3)) && app.color[0] == (palette[3] & 0xFFFFFFu));
+    CHECK(app.dropdown == DROP_NONE);
+    /* Colour 2 chosen in the menu, then a swatch sets it. */
+    CHECK(win_click(a, ui_dropdown_button_id(DROP_GROUP_COLORS)));
+    CHECK(win_click(a, ui_dropdown_item_id(DROP_GROUP_COLORS, 1)) && app.active_color == 1);
+    CHECK(win_click(a, ui_dropdown_button_id(DROP_GROUP_COLORS)));
+    CHECK(win_click(a, ui_menu_swatch_id(7)) && app.color[1] == (palette[7] & 0xFFFFFFu));
+    app.active_color = 0;
+    /* Wide again: the palette is back in the ribbon. */
+    paint_scene_size(WINDOW_W_DEFAULT, WINDOW_H_DEFAULT);
+    win_step(a);
+    CHECK(kui_rect_of(ui, ui_swatch_id(3), &r));
+    paint_scene_close(a);
+    return true;
+}
+
 static bool test_recent_label(void)
 {
     char out[RECENT_LABEL_MAX];
@@ -1575,6 +1608,24 @@ static bool test_recent_label(void)
     CHECK(!check_size(0, 5, error, sizeof error) && strstr(error, "at least 1"));
     CHECK(!check_size(PAINT_MAX_SIDE + 1, 5, error, sizeof error) && strstr(error, "too big"));
     CHECK(check_size(800, 500, error, sizeof error));
+    return true;
+}
+
+/* High contrast (TK9, K582): the workspace's ground and the page's edge
+ * are the theme's tokens (black, solid white), not the dark theme's
+ * greys; the dark and light themes keep theirs. */
+static bool test_contrast_workspace(void)
+{
+    const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+    struct view_colors c;
+    view_colors(&c, hc, true);
+    CHECK(c.ground == (kui_theme_color(hc, KUI_C_WINDOW) | 0xFF000000u));
+    CHECK(c.edge == (kui_theme_color(hc, KUI_C_CARD_BORDER) | 0xFF000000u));
+    CHECK(c.ink == kui_theme_color(hc, KUI_C_TEXT));
+    view_colors(&c, hc, false);                 /* whatever the dark choice says */
+    CHECK(c.ground == (kui_theme_color(hc, KUI_C_WINDOW) | 0xFF000000u));
+    view_colors(&c, kui_system_theme(true), true);
+    CHECK(c.ground == gfx_rgb(0x1B, 0x1B, 0x1D));
     return true;
 }
 
@@ -1643,6 +1694,8 @@ int paint_selftest(int argc, char **argv)
         { "out of memory", test_out_of_memory },
         { "recent files and numbers", test_recent_label },
         { "the window", test_window },
+        { "colours folded", test_colours_fold },
+        { "high contrast workspace", test_contrast_workspace },
         { "pictures", test_pictures },
     };
     int failed = 0;

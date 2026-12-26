@@ -927,6 +927,19 @@ sees, and a screen only the kernel can call up.**
   accent typed but not yet used is forgotten; the desktop's one EXPOSE
   means "draw everything again and forget what you believed about the
   keys" (abi/input.h).
+- **The layout at the login screen (K770, owner, 25 December 2026).**
+  With nobody logged in only root changes the keyboard and mouse - except
+  SET_LAYOUT for the session's own login screen: the program sessionk
+  started as the login screen (`session_is_login_screen`), running as
+  `nobody`, in the foreground, until it has logged someone in. So the
+  person can pick the layout their password is typed in (the login
+  screen's Keyboard layout menu). Any other `nobody` program, the login
+  screen once someone is logged in, and the pointer and key repeat
+  (INPUT_CONFIG_SET) stay refused; the secure screen's and the lock's
+  `-EBUSY` comes first, as before. When someone logs in at the login
+  screen, the kernel puts the layout back as it was when the first login
+  screen of that round started, and the desktop then sets the person's
+  own. `INPUT_EXPLAIN_SET_LAYOUT` answers for this rule.
 - **Ctrl+Alt+Backspace sticks (G8b).** Outside the secure screen, the
   emergency key takes the input from whoever grabbed it AND bars that
   program and its children from taking it again (`-EPERM` from
@@ -998,7 +1011,7 @@ by itself.
 | skipping volumes that were ejected | the ejected mark itself: set by an eject, kept until the stick is plugged in again or mounted by a person - a mount `diskk` asks for is refused while it's set |
 | | **the system disk**: at boot the kernel itself mounts the first writable FAT32 volume at `/disk` and puts the security store, `/home` and `/config` on it, before process 1 starts |
 | | eject, "in use" (`-EBUSY` while files are open), the volume list, mounts by hand (the Files app, the shell's `mount`) |
-| | unplugging: everything on the stick is unmounted at once |
+| | unplugging: everything on the stick is unmounted at once - except a stick in use that only dropped off the bus (a controller reset): it waits up to 30 s to come back and, checked to be the same stick, carries on as it was (K710, drivers/usb/msc.c) |
 
 The system disk stays the kernel's on purpose: the accounts, the
 security store and `/home` must never depend on a service's choice. A

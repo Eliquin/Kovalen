@@ -406,19 +406,84 @@ size_t columns_to_words(uint32_t shown, const char **words, size_t max)
     return n;
 }
 
-void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COUNT])
+int32_t column_width_clamp(enum column c, int64_t width)
 {
+    int32_t low = c == COLUMN_NAME ? NAME_MIN_WIDTH : COLUMN_MIN_WIDTH;
+    if (width < low)
+        return low;
+    return width > COLUMN_MAX_WIDTH ? COLUMN_MAX_WIDTH : (int32_t)width;
+}
+
+size_t columns_widths_to_words(const int32_t person[COLUMN_COUNT], char words[][24], size_t max)
+{
+    size_t n = 0;
+    for (int c = 0; c < COLUMN_COUNT && n < max; c++)
+        if (person[c] > 0)
+            snprintf(words[n++], 24, "%s:%d", column_info[c].key, (int)person[c]);
+    return n;
+}
+
+void columns_widths_from_words(const char *const *words, size_t count,
+                               int32_t person[COLUMN_COUNT])
+{
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        person[c] = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *colon = words[i] != NULL ? strchr(words[i], ':') : NULL;
+        if (colon == NULL)
+            continue;
+        size_t key_length = (size_t)(colon - words[i]);
+        int64_t width = 0;
+        const char *d = colon + 1;
+        size_t digits = 0;
+        for (; *d >= '0' && *d <= '9' && digits < 6; d++, digits++)
+            width = width * 10 + (*d - '0');
+        if (digits == 0 || *d != '\0')
+            continue;                   /* not a number, or one far too big */
+        for (int c = 0; c < COLUMN_COUNT; c++)
+            if (strlen(column_info[c].key) == key_length &&
+                strncmp(words[i], column_info[c].key, key_length) == 0 &&
+                width == column_width_clamp((enum column)c, width))
+                person[c] = (int32_t)width;
+    }
+}
+
+void columns_layout(uint32_t shown, const int32_t person[COLUMN_COUNT], int32_t available,
+                    int32_t widths[COLUMN_COUNT])
+{
+    columns_layout_sized(shown, person, available, 100, widths);
+}
+
+/* A column's default width at `text_size` per cent: its text grows with
+ * it (K583: 150% text cut the numbers); 100 is the width as listed. A
+ * width the person dragged (K538) is theirs and is not scaled. */
+static int32_t column_width(int c, uint32_t text_size)
+{
+    return (int32_t)(((int64_t)column_info[c].width * text_size + 50) / 100);
+}
+
+void columns_layout_sized(uint32_t shown, const int32_t person[COLUMN_COUNT], int32_t available,
+                          uint32_t text_size, int32_t widths[COLUMN_COUNT])
+{
+    text_size = text_size < 100 ? 100 : text_size > 200 ? 200 : text_size;
+    int32_t name_min = (int32_t)(NAME_MIN_WIDTH * text_size / 100);
+    int32_t name_max = (int32_t)(NAME_MAX_WIDTH * text_size / 100);
     shown |= COLUMN_BIT(COLUMN_NAME);
     bool on[COLUMN_COUNT];
+    int32_t base[COLUMN_COUNT];         /* the person's width, else the default */
     int32_t fixed = 0;
     for (int c = 0; c < COLUMN_COUNT; c++) {
         on[c] = (shown & COLUMN_BIT(c)) != 0;
+        bool sized = person != NULL && person[c] > 0 && c != COLUMN_NAME;
+        base[c] = sized ? column_width_clamp((enum column)c, person[c]) : column_width(c, text_size);
         if (on[c])
-            fixed += column_info[c].width;
+            fixed += base[c];
         widths[c] = 0;
     }
+    int32_t name_person = person != NULL && person[COLUMN_NAME] > 0
+                              ? column_width_clamp(COLUMN_NAME, person[COLUMN_NAME]) : 0;
     /* Too narrow: leave out the lowest priority column, again and again. */
-    while (available - fixed < NAME_MIN_WIDTH) {
+    while (available - fixed < name_min) {
         int drop = -1;
         for (int c = 1; c < COLUMN_COUNT; c++)
             if (on[c] && (drop < 0 || column_info[c].priority < column_info[drop].priority))
@@ -426,18 +491,29 @@ void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COU
         if (drop < 0)
             break;                      /* only Name left */
         on[drop] = false;
-        fixed -= column_info[drop].width;
+        fixed -= base[drop];
     }
-    /* Name takes what is left, up to its maximum; beyond that the others
-     * share the extra in proportion to their widths, so a wide window
-     * gets a balanced table instead of a vast name column. */
+    /* Name takes what is left, up to its maximum (or the person's width
+     * for it); beyond that the columns the person hasn't sized share the
+     * extra in proportion to their widths, so a wide window gets a
+     * balanced table instead of a vast name column - and a column the
+     * person sized stays the width they gave it. */
     int32_t name_w = available - fixed;
     if (name_w < 0)
         name_w = 0;
+    int32_t name_cap = name_person > 0 ? name_person : name_max;
     int32_t extra = 0;
-    if (name_w > NAME_MAX_WIDTH && fixed > 0) {
-        extra = name_w - NAME_MAX_WIDTH;
-        name_w = NAME_MAX_WIDTH;
+    if (name_w > name_cap && (fixed > 0 || name_person > 0)) {
+        extra = name_w - name_cap;
+        name_w = name_cap;
+    }
+    int32_t sharing = 0;                /* the widths that share the extra */
+    for (int c = 1; c < COLUMN_COUNT; c++)
+        if (on[c] && !(person != NULL && person[c] > 0))
+            sharing += base[c];
+    if (sharing == 0 && name_person == 0) {
+        name_w += extra;                /* every other column sized: Name */
+        extra = 0;
     }
     int32_t given = 0;
     int last = COLUMN_NAME;
@@ -447,15 +523,16 @@ void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COU
         if (c == COLUMN_NAME) {
             widths[c] = name_w;
         } else {
-            int32_t share = fixed > 0 ? (int32_t)((int64_t)extra * column_info[c].width / fixed)
-                                      : 0;
-            widths[c] = column_info[c].width + share;
+            bool sized = person != NULL && person[c] > 0;
+            int32_t share = sharing > 0 && !sized
+                                ? (int32_t)((int64_t)extra * base[c] / sharing) : 0;
+            widths[c] = base[c] + share;
             given += share;
         }
         last = c;
     }
-    /* Rounding leftovers go to the last column: the table ends exactly at
-     * the right edge. */
+    /* Rounding leftovers (or, with every column sized, all the extra) go
+     * to the last column: the table ends exactly at the right edge. */
     widths[last] += extra - given;
 }
 

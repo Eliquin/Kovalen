@@ -254,7 +254,14 @@ KTEST(spawn_can_make_the_foreground_before_the_program_runs)
 {
     static const char *const argv[] = { "spin", "sleep" };
     struct process *p;
-    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", 0x200, &p), -EINVAL);
+    /* Unknown flags are refused: the lowest bit no SPAWN_* flag uses (a
+     * fixed number here became a real flag once, SPAWN_BOOT_IMAGE), and
+     * the top one. */
+    unsigned unknown = ~SPAWN_KNOWN_FLAGS & (SPAWN_KNOWN_FLAGS + 1u);
+    KCHECK(unknown != 0 && (unknown & SPAWN_KNOWN_FLAGS) == 0);
+    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", unknown, &p), -EINVAL);
+    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND | 0x80000000u,
+                                  &p), -EINVAL);
     KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND, &p), 0);
     KCHECK(process_in_foreground(p));
     process_kill(p);

@@ -307,6 +307,56 @@ more that the root dialog's caller is not an agent (-EPERM). Inside the
 dialog only the person's own input counts: kui's agent and program
 actions are ignored.
 
+The same holds for version 2's "run this program as root" (K539, Task
+Manager's "Create this task with administrative privileges"): the same
+call, refused to an agent by both gates (agenttest checks both jobs). Even for the person it starts only a short allow-list
+(owner, 25 December 2026: Task Manager, Settings, Files, Disks, System
+Monitor and the service and power tools; abi/syscall.h
+`login_root_program_rule`), with no test, job or file-writing switch
+(`login_root_arguments_rule`), so no interpreter, shell or script
+hidden behind a path can run as root from a dialog. Nor can anything
+that program starts: the kernel marks it a root task, its descendants
+keep the mark, and a marked process may start only the same allow-list
+under the same rules (K539 final review; proc/process.c
+`root_task_spawn_check`), so a root Task Manager, Files or Settings
+can't be used to reach a shell. Every refusal is in the security log
+whole (rule, program, every argument), including the ones the dialog
+makes before the password (`LOGIN_ROOT_JOB_REFUSED`). And no person's
+program can drag paths into a window run as root (the desktop delivers
+a drag only within one account).
+And an agent never acts in a **window of a program running as root**:
+kui's `agent_gate` (user/kui/core.c), the one door every agent action
+into a window goes through, refuses them all there ("agents never act in
+a window of a program running as root", -EACCES), and the window's
+meaning tree says `agents=off` - every window kui's runner puts on the
+screen (`kui__app_on_screen`). That is the one place it is enforced:
+an agent's program has no connection to the desktop at all (it can't
+look it up), and the desktop's own window controls (`WM_WINDOW_ACTION`)
+are only for the window's own account or root, so the only way an
+agent's action reaches a window is through kui's agent path.
+
+### 2.6 The on-screen keyboard is a person's (December 2026)
+
+The Virtual Keyboard (docs/VKEYBOARD.md) types into other programs'
+windows, so no agent can drive it. Three gates: every key of it is a
+person-only element (`KUI_PERSON_ONLY`: an agent's `kui_act` on a key is
+refused, -EACCES, and so is the program's own; only the person's pointer
+types); the desktop types a key only while the person's real pointer is
+on the keyboard's window (no program or agent can move the hardware's
+pointer); and the desktop refuses keys from any sender that is not the
+system's `/bin/vkeyboard` it started itself, running as the person and
+not as an agent (`PROCESS_DETAIL_AGENT` in the process details says
+which processes run for an agent). An agent can't reach the desktop to
+open a window anyway (2.5). Nor can an agent start or raise it, or turn
+on its hover to type: the desktop takes `WM_KEYBOARD_START` only from the
+person's own program right after the person's press in its window, never
+from an agent's process (and Settings' "Open" is person-only), and hover
+to type comes on only by the person's click in the keyboard, never from
+the settings file an agent could write. It can read the keyboard's
+meaning tree: where keys go now ("Types into Notepad" or "Keys off" and
+why), the layout, which keys are held or locked, and whether hover to
+type is on.
+
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,

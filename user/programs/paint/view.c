@@ -342,6 +342,18 @@ void zoom_text(int32_t zoom, char *out, size_t size)
 
 void view_colors(struct view_colors *c, const struct kui_theme *theme, bool dark)
 {
+    if (kui_theme_is_high_contrast(theme)) {
+        /* High contrast (TK9, K582): the workspace is the theme's - its
+         * black ground and a solid white edge round the page - so the
+         * page reads by its edge, not by a shade of grey. The picture is
+         * content and is not touched; the pixel grid lies on it, so it
+         * keeps its half-see-through grey, which shows on any colour. */
+        c->ground = kui_theme_color(theme, KUI_C_WINDOW) | 0xFF000000u;
+        c->edge = kui_theme_color(theme, KUI_C_CARD_BORDER) | 0xFF000000u;
+        c->ink = kui_theme_color(theme, KUI_C_TEXT);
+        c->grid = gfx_rgba(0x80, 0x80, 0x80, 0x70);
+        return;
+    }
     /* The canvas sits on a ground darker than the window in the dark
      * theme (today's #1B1B1D) and a little darker than the window in the
      * light one, so the white page stands out in both. */

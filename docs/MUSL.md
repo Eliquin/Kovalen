@@ -13,7 +13,8 @@ the kernel additions of section 4.3, and the rest of the translation layer
 (section 5.5) - threads, signals, files and folders, pipes, poll and
 select, sockets, timers, posix_spawn, wait - checked by three test
 programs and by musl's own test suite, libc-test (section 8). Phase 3:
-`/dev` with `null`, `zero` and `shm` in the kernel (section 4.4);
+`/dev` with `null`, `zero` and `shm` in the kernel (section 4.4; `random`
+and `urandom` later, K649);
 eventfd, timerfd, signalfd, epoll, memfd_create and a small-mapping arena
 in the layer (section 5.6); Lua 5.4.7 built unchanged and run in QEMU;
 benchmarks against `user/lib` (section 8.2); a host fuzzer of the layer's
@@ -344,6 +345,7 @@ The shared time page (section 7.1) is not done, on Phase 3's numbers
 | Change | Where | KTEST |
 |---|---|---|
 | A fixed device folder at `/dev` (`devfs`): `null` (reads end at once, writes vanish), `zero` (reads give zeroes, writes vanish) - a new file type, `FILE_TYPE_DEVICE`, which is never run (not even by root) and never mapped - and `shm` | `fs/devfs.c`, `abi/file.h`, `proc/cred.c` | `dev_null_and_dev_zero_read_and_write_as_on_unix`, `dev_is_fixed_and_its_devices_are_neither_run_nor_mapped` |
+| `/dev/random` and `/dev/urandom` (K649): the kernel's generator, the same for both. A read waits until the generator is seeded, as `getrandom` does (never unseeded bytes; Linux's `urandom` would give them), outside devfs's lock and the open file's own (`fs_ops.read_wait`), and a signal or a kill ends the wait (EINTR); a read gives up to 1 MiB at a time, takes no devfs lock (`fs_ops.read_without_lock`), and a long `read`/`pread` ends early at a signal or a kill with the bytes so far; the system call clears its buffers after the copy. Mode 0444, writes refused (EACCES; EPERM for root): Linux mixes them into its pool, Kovalen seeds only from sources it vouches for. No non-blocking mode (Kovalen's files have none): `O_NONBLOCK` waits too | `fs/devfs.c`, `fs/vfs.c`, `lib/random.c`, `proc/syscall_file.c` | `dev_random_and_urandom_give_the_generators_bytes_and_take_none`, `dev_urandom_waits_for_an_unseeded_generator_outside_the_devfs_lock`, `musl_reading_dev_urandom_waits_for_an_unseeded_generator`, `dev_urandom_waiters_on_one_open_file_can_be_stopped`, `dev_urandom_reads_without_the_devfs_lock`, `musl_dev_urandom_bytes_leave_nothing_in_the_kernels_buffers`, `musl_a_signal_ends_a_long_read_of_dev_urandom` |
 | `/dev/shm`: shared memory by name - a ramfs (mode 01777, like `/tmp`) where a file may be removed while it is open or mapped (POSIX's rule, `ramfs_unlink_open`); it lives on, nameless, until its last handle or mapping goes. Everywhere else an open file is still busy (EBUSY) | `fs/ramfs.c`, `fs/vfs.c` | `dev_shm_holds_shared_memory_by_name_for_everyone` |
 
 Why in the kernel and not emulated by the layer: a child's standard
@@ -363,6 +365,37 @@ good. Without `/dev/shm` it fails with ENOSYS rather than leave a file
 (`muslfiles` checks that it works and leaves no name).
 `/dev` itself is fixed: nothing can be made, removed or renamed in it
 (EPERM), and its devices' modes cannot be changed.
+
+### 4.5 What a program reads of itself (K587)
+
+Kovalen has no `/proc`, and gets none: the layer answers the two things
+programs read there.
+
+- `readlink("/proc/self/exe")` (and `readlinkat`) gives the path the
+  kernel put in the program's auxiliary vector at its start
+  (`AT_EXECFN`: the file it was started from, resolved and absolute;
+  `src/proc/process.c`). Rust's `std::env::current_exe` and its
+  backtraces' symboliser read it. Nothing else under `/proc` exists.
+- Thread names are the kernel's (`SYS_THREAD`: `THREAD_SET_NAME`,
+  `THREAD_GET_NAME`, abi/thread.h): `prctl(PR_SET_NAME)` names the calling
+  thread (15 bytes, Linux's cut), and `pthread_setname_np` /
+  `pthread_getname_np` are Kovalen's own
+  (`user/musl/overlay/src/thread/`; musl's wrote and read
+  `/proc/self/task/N/comm` for other threads): any thread of the same
+  program, up to 31 bytes (ERANGE beyond; a buffer under 16 bytes is
+  ERANGE, as on Linux), another program's threads ESRCH. The kernel keeps
+  a name's controls, broken UTF-8 and direction marks as `?`, so a crash
+  report or thread list can't be forged with them. KTESTs:
+  `threadtest_passes_as_an_ordinary_user_and_as_root` and
+  `the_kernel_calls_pthreads_are_built_on_work` (threadtest's thread-name
+  checks), `rust_finds_its_own_file_and_names_its_threads`.
+
+One more Kovalen-own call, for the window bridge: `__kovalen_fd_adopt
+(handle, access, path)` makes a descriptor that owns a Kovalen handle the
+program was given rather than opened through the layer - the system file
+chooser's answer (`wm/wm_flat.h` KVW_EVENT_CHOSEN; Rust's
+kovalen-window turns it into a `std::fs::File`). A handle a descriptor
+names already is refused (EBADF), so nothing ends up with two owners.
 
 ### 4.5 Console modes (K235)
 
@@ -707,13 +740,48 @@ and `process/posix_spawn{,p}.c`.
     another epoll is looked at, then its members' own wake-ups (their
     handles, readiness pipes, signal sets, nested epolls) join the outer
     wait, so it wakes at once too (K245). Each turn of a wait looks at
-    everything again, so such a wake-up only needs to be a hint. A member
-    added while someone already waits is seen at that wait's next wake-up.
-    `EPOLLONESHOT` is kept; `EPOLLET` is reported level-triggered -
-    correct for programs that read until EAGAIN, as edge-triggered use
-    requires, with more wake-ups; an entry whose fd was closed (or now
-    names something else) is dropped, where Linux watches the open file
-    while any duplicate lives (K245).
+    everything again, so such a wake-up only needs to be a hint. The
+    epoll's own pipe says "the list changed": `epoll_ctl` ADD or MOD puts
+    its byte while a thread waits in `epoll_wait`, which looks at the new
+    list at once (K645: .NET's socket engine waits before it adds its
+    sockets, and hung); with several threads waiting on one epoll one of
+    them sees it at once, the others at their next wake-up, and an epoll
+    inside a poll at that poll's next wake-up. `EPOLLONESHOT` is kept.
+    `EPOLLET` (K645): a reported condition of an edge-triggered entry is
+    neither reported nor waited for again until that side re-arms. Linux
+    reports a new edge when new data or room comes, which the layer can't
+    see, so it re-arms where the program has done all there was: a read
+    or receive that said EAGAIN or gave fewer bytes than asked, or any
+    accept, re-arms the read side; a write or send that said EAGAIN or
+    took fewer bytes, or a connect that said EINPROGRESS, the write side
+    ("fewer" against the program's own total: `sendmsg` and `recvmsg`
+    with several buffers gather at most 64 KiB at once)
+    (`__kv_again`, a count per descriptor and side, bumped by the read,
+    write, socket and accept paths and `__kv_dispatch`); a hang-up or
+    error re-arms with either; `EPOLL_CTL_MOD` re-arms it too. The first
+    re-arm of a side an entry sits out also wakes the waiters of every
+    epoll, which look again (a thread already waiting would otherwise
+    sleep through the data); later ones don't, until the next report, so a
+    busy socket costs one wake-up per report. So "read until EAGAIN"
+    (.NET, mio, libuv) and "stop at a short read or write" (nginx) both
+    work, and an idle connected socket (always writable) isn't reported
+    without end, as it was level-triggered (1012 ms of CPU in a second in
+    .NET's engine; 2 ms now). A re-armed side that is still ready is
+    reported again where Linux would wait for new data: a spare wake-up,
+    which EPOLLET programs take. A closed descriptor (`close`, or replaced
+    by `dup2`) leaves every epoll at once, as on Linux - only its own
+    entries, matched by number and file, so a descriptor another thread
+    opens with the same number meanwhile keeps its entry, and its
+    reported bits are left alone (a stale one costs a spare wake-up); an
+    ADD over an entry left for an earlier file replaces it, and an
+    `epoll_ctl` on a descriptor closed while it ran says EBADF. A report after a wait goes
+    only to the entry that was looked at (an ADD number per entry), and
+    `epoll_ctl` and `epoll_wait` hold the epoll for the call, so a close
+    of it by another thread frees nothing under them (K645 review). An
+    entry whose fd was closed (or now names another file) is dropped,
+    where Linux watches the open file while any duplicate lives (K245);
+    `fcntl`'s flags (`O_NONBLOCK`, `FD_CLOEXEC`) don't make it another
+    file.
 * **memfd_create**: a file in `/dev/shm` with no name
   (`SYS_FILE_OPEN("/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE)`,
   K246): made and opened in one step under the file system's lock, so no
@@ -803,6 +871,44 @@ fail for that reason (`user/musl/libc-test/expected-failures.txt`).
 127), `popen` both ways, `execle("/bin/sh")` with its own environment,
 and `posix_spawnp` of `echo` and of `sh` (KTEST
 `musl_files_pipes_sockets_and_spawn_work`).
+
+### 5.6c Name lookups: localhost and the hosts file
+
+musl's resolver (`getaddrinfo`, `gethostbyname`, `getnameinfo`; Rust's
+`ToSocketAddrs` calls `getaddrinfo`) is musl's own, unchanged but for
+one patch (`user/musl/patches/0010-localhost-names-and-hosts-file.patch`,
+December 2026). Before it, `getaddrinfo("localhost")` found no
+`/etc/hosts` (Kovalen has no `/etc`), then asked a DNS server at
+127.0.0.1 - musl's default without `/etc/resolv.conf` - where nobody
+listens: about 5 seconds, then `EAI_AGAIN`. With the patch:
+
+* **Localhost names** (RFC 6761 section 6.3): `localhost`, `localhost.`
+  and every name ending in `.localhost`, in any case, are 127.0.0.1,
+  answered first and never asked of a server (a server's answer could
+  send local traffic off the machine; a hosts line can't redirect them
+  either). Kovalen has no IPv6 (an `AF_INET6` socket is refused), so the
+  answer is 127.0.0.1 alone; `AF_INET6` alone gets `EAI_NODATA`, and
+  `AI_V4MAPPED` gives `::ffff:127.0.0.1` as for any IPv4 answer. Kovalen's
+  own resolver (`user/lib/dns_client.c`, `dns.h`) follows the same rule
+  (`dns_is_localhost_name`, src/lib/dns.c).
+* **The hosts file** is `/config/hosts`, each person's, the one
+  Kovalen's resolver reads, for names and for `getnameinfo`'s reverse.
+* **`getnameinfo`** names a loopback address (127.0.0.0/8, `::1`,
+  `::ffff:127.x`) "localhost" when the hosts file doesn't, with no PTR
+  question.
+
+**Other names still don't resolve in a musl program** (K720): without
+`/etc/resolv.conf`, musl asks 127.0.0.1, so every real name fails after
+about 5 s. Kovalen's own programs use `dns_client.c` (DHCP's or your own
+servers, random IDs from the kernel's generator, the cache); routing
+musl's DNS step to it is planned there.
+
+`muslnet` checks all of this, each answer timed (KTEST
+`musl_resolver_answers_localhost_names_itself`): the names, `AF_INET`,
+`AF_INET6` with and without `AI_V4MAPPED`, `AI_NUMERICHOST`,
+`gethostbyname`, `getnameinfo` both ways, a TCP connection to
+"localhost", and `/config/hosts` (only when the account has none: a
+person's file is never touched).
 
 ### 5.7 What a Kovalen answer means, next to Linux's (G4b)
 
@@ -983,7 +1089,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `pipe2` | **2 (done)** | `PIPE_CREATE` (O_NONBLOCK → `PIPE_SET_FLAGS`, O_CLOEXEC kept in the fd table) |
 | `poll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
 | `ppoll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask set atomically with the wait (`handle_wait_signals`) |
-| `prctl` | **2 (done)** | PR_SET_NAME/GET_NAME kept in user space; others EINVAL |
+| `prctl` | **2 (done)** | PR_SET_NAME (cut to 15 bytes) / PR_GET_NAME → `THREAD_SET_NAME` / `THREAD_GET_NAME` on the calling thread (K587); others EINVAL |
 | `pread64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
@@ -992,8 +1098,8 @@ dispatcher, so a program calling it directly gets the same answers.
 | `pwritev` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `pwritev2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `readahead` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
-| `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
-| `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
+| `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` answered from `AT_EXECFN`, the program's path (K587) |
+| `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` as readlink |
 | `recvfrom` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; MSG_PEEK/MSG_OOB EOPNOTSUPP; UDP through `SOCKET_RECV_DATAGRAM`: MSG_TRUNC returns a cut datagram's whole length (G7; EOPNOTSUPP on TCP) |
 | `recvmmsg` | **2 (done)** | one recvmsg after another |
 | `recvmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
@@ -1062,9 +1168,9 @@ dispatcher, so a program calling it directly gets the same answers.
 | `waitid` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; WNOWAIT EINVAL (K240) |
 | `epoll_create` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
 | `epoll_create1` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
-| `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLEXCLUSIVE accepted |
+| `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLET edge-triggered by EAGAIN re-arming (section 5.6), EPOLLEXCLUSIVE accepted; ADD and MOD wake a waiting `epoll_wait` |
 | `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set atomically with the wait as `ppoll`'s |
-| `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`) |
+| `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), plus the epoll's "list changed" pipe |
 | `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
 | `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
 | `memfd_create` | **3 (done)** | a file in `/dev/shm` with no name (`FILE_UNNAMED`): an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |

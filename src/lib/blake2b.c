@@ -11,6 +11,7 @@
  */
 #include "lib/blake2b.h"
 #include "lib/string.h"
+#include <stdbool.h>
 
 static const uint64_t IV[8] = {
     0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull,
@@ -39,59 +40,97 @@ static inline uint64_t rotr64(uint64_t x, unsigned n)
     return (x >> n) | (x << (64 - n));
 }
 
+/* Little-endian loads (x86-64 is little-endian: one move each). */
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "blake2b.c assumes little-endian");
+
 static inline uint64_t load64(const uint8_t *p)
 {
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; i--)
-        v = (v << 8) | p[i];
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
     return v;
 }
 
 #define G(a, b, c, d, x, y)                     \
     do {                                        \
-        v[a] = v[a] + v[b] + (x);               \
-        v[d] = rotr64(v[d] ^ v[a], 32);         \
-        v[c] = v[c] + v[d];                     \
-        v[b] = rotr64(v[b] ^ v[c], 24);         \
-        v[a] = v[a] + v[b] + (y);               \
-        v[d] = rotr64(v[d] ^ v[a], 16);         \
-        v[c] = v[c] + v[d];                     \
-        v[b] = rotr64(v[b] ^ v[c], 63);         \
+        a = a + b + (x);                        \
+        d = rotr64(d ^ a, 32);                  \
+        c = c + d;                              \
+        b = rotr64(b ^ c, 24);                  \
+        a = a + b + (y);                        \
+        d = rotr64(d ^ a, 16);                  \
+        c = c + d;                              \
+        b = rotr64(b ^ c, 63);                  \
     } while (0)
 
-static void compress(struct blake2b *s, const uint8_t block[BLAKE2B_BLOCK], int last)
+/* One round with SIGMA's row r written out: every index a constant, so
+ * the sixteen state words stay in registers and the message words are
+ * read straight from m[] - about twice as fast as looking SIGMA up at
+ * run time (measured: K621). */
+#define ROUND(r)                                                            \
+    do {                                                                    \
+        G(v0, v4, v8,  v12, m[SIGMA[r][0]],  m[SIGMA[r][1]]);               \
+        G(v1, v5, v9,  v13, m[SIGMA[r][2]],  m[SIGMA[r][3]]);               \
+        G(v2, v6, v10, v14, m[SIGMA[r][4]],  m[SIGMA[r][5]]);               \
+        G(v3, v7, v11, v15, m[SIGMA[r][6]],  m[SIGMA[r][7]]);               \
+        G(v0, v5, v10, v15, m[SIGMA[r][8]],  m[SIGMA[r][9]]);               \
+        G(v1, v6, v11, v12, m[SIGMA[r][10]], m[SIGMA[r][11]]);              \
+        G(v2, v7, v8,  v13, m[SIGMA[r][12]], m[SIGMA[r][13]]);              \
+        G(v3, v4, v9,  v14, m[SIGMA[r][14]], m[SIGMA[r][15]]);              \
+    } while (0)
+
+/* noinline: its frame must be where burn_stack's will be (below). */
+static __attribute__((noinline)) void compress(struct blake2b *s,
+                                               const uint8_t block[BLAKE2B_BLOCK], int last)
 {
-    uint64_t m[16], v[16];
+    uint64_t m[16];
     for (int i = 0; i < 16; i++)
         m[i] = load64(block + 8 * i);
-    for (int i = 0; i < 8; i++) {
-        v[i] = s->h[i];
-        v[i + 8] = IV[i];
-    }
-    v[12] ^= s->t[0];
-    v[13] ^= s->t[1];
-    if (last)
-        v[14] = ~v[14];
-    for (int r = 0; r < 12; r++) {
-        const uint8_t *z = SIGMA[r];
-        G(0, 4, 8, 12, m[z[0]], m[z[1]]);
-        G(1, 5, 9, 13, m[z[2]], m[z[3]]);
-        G(2, 6, 10, 14, m[z[4]], m[z[5]]);
-        G(3, 7, 11, 15, m[z[6]], m[z[7]]);
-        G(0, 5, 10, 15, m[z[8]], m[z[9]]);
-        G(1, 6, 11, 12, m[z[10]], m[z[11]]);
-        G(2, 7, 8, 13, m[z[12]], m[z[13]]);
-        G(3, 4, 9, 14, m[z[14]], m[z[15]]);
-    }
-    for (int i = 0; i < 8; i++)
-        s->h[i] ^= v[i] ^ v[i + 8];
-    /* The block and the working state are secrets when the data is (the
-     * random generator hashes its key into its pool, lib/random.c): wiped
-     * through volatile, so the compiler can't drop it as dead (G8c). This
-     * file is in the boot fuzzer too, so no secure_zero from sha256.c. */
-    volatile uint64_t *wipe_m = m, *wipe_v = v;
-    for (int i = 0; i < 16; i++)
-        wipe_m[i] = wipe_v[i] = 0;
+    uint64_t v0 = s->h[0], v1 = s->h[1], v2 = s->h[2], v3 = s->h[3];
+    uint64_t v4 = s->h[4], v5 = s->h[5], v6 = s->h[6], v7 = s->h[7];
+    uint64_t v8 = IV[0], v9 = IV[1], v10 = IV[2], v11 = IV[3];
+    uint64_t v12 = IV[4] ^ s->t[0], v13 = IV[5] ^ s->t[1];
+    uint64_t v14 = last ? ~IV[6] : IV[6], v15 = IV[7];
+    ROUND(0);
+    ROUND(1);
+    ROUND(2);
+    ROUND(3);
+    ROUND(4);
+    ROUND(5);
+    ROUND(6);
+    ROUND(7);
+    ROUND(8);
+    ROUND(9);
+    ROUND(10);
+    ROUND(11);
+    s->h[0] ^= v0 ^ v8;
+    s->h[1] ^= v1 ^ v9;
+    s->h[2] ^= v2 ^ v10;
+    s->h[3] ^= v3 ^ v11;
+    s->h[4] ^= v4 ^ v12;
+    s->h[5] ^= v5 ^ v13;
+    s->h[6] ^= v6 ^ v14;
+    s->h[7] ^= v7 ^ v15;
+}
+
+/*
+ * The block and the working state are secrets when the data is (the
+ * random generator hashes its key into its pool, lib/random.c), and
+ * compress leaves them on the stack: the message words, and whatever of
+ * v0-v15 the compiler spilled. So after compressing, blake2b_update and
+ * blake2b_final call this from the same frame that called compress: its
+ * frame lies where compress's was and is larger (compress needs about
+ * 300 bytes), and it zeroes all of it through volatile, so the compiler
+ * can't drop the stores (G8c; this also covers spills the old code's
+ * wipe of m[] and v[] missed). This file is in the boot fuzzer too, so
+ * no secure_zero from sha256.c.
+ */
+#define BURN_WORDS 96                   /* 768 bytes */
+static __attribute__((noinline)) void burn_stack(void)
+{
+    uint64_t area[BURN_WORDS];
+    volatile uint64_t *wipe = area;
+    for (int i = 0; i < BURN_WORDS; i++)
+        wipe[i] = 0;
 }
 
 static void count(struct blake2b *s, size_t n)
@@ -113,18 +152,21 @@ void blake2b_init(struct blake2b *s)
 void blake2b_update(struct blake2b *s, const void *data, size_t size)
 {
     const uint8_t *p = data;
+    bool compressed = false;
     while (size > 0) {
         /* A full buffer is compressed only when more data follows: the
          * LAST block must be compressed by blake2b_final, marked last. */
         if (s->used == BLAKE2B_BLOCK) {
             count(s, BLAKE2B_BLOCK);
             compress(s, s->buffer, 0);
+            compressed = true;
             s->used = 0;
         }
         if (s->used == 0) {
             while (size > BLAKE2B_BLOCK) {      /* whole blocks, straight from the data */
                 count(s, BLAKE2B_BLOCK);
                 compress(s, p, 0);
+                compressed = true;
                 p += BLAKE2B_BLOCK;
                 size -= BLAKE2B_BLOCK;
             }
@@ -137,6 +179,8 @@ void blake2b_update(struct blake2b *s, const void *data, size_t size)
         p += n;
         size -= n;
     }
+    if (compressed)
+        burn_stack();
 }
 
 void blake2b_final(struct blake2b *s, uint8_t out[BLAKE2B_SIZE])
@@ -144,6 +188,7 @@ void blake2b_final(struct blake2b *s, uint8_t out[BLAKE2B_SIZE])
     count(s, s->used);
     memset(s->buffer + s->used, 0, BLAKE2B_BLOCK - s->used);
     compress(s, s->buffer, 1);
+    burn_stack();
     for (int i = 0; i < 8; i++)
         for (int j = 0; j < 8; j++)
             out[8 * i + j] = (uint8_t)(s->h[i] >> (8 * j));

@@ -8,8 +8,11 @@
  * kernel: it is just a UDP conversation with a DNS server, which a
  * program can have with sockets like any other. In order it tries
  *   1. a number like "10.0.2.2" - no lookup at all;
- *   2. "localhost" (127.0.0.1) and the file /config/hosts, lines of
- *      "ADDRESS NAME [NAME...]" with # comments;
+ *   2. a localhost name - "localhost" and any name ending in
+ *      ".localhost" (RFC 6761) - is 127.0.0.1, always, never asked of a
+ *      server (an AAAA question about one: -ENODATA, no IPv6 here); then
+ *      the file /config/hosts, lines of "ADDRESS NAME [NAME...]" with #
+ *      comments;
  *   3. its cache of earlier answers (until their TTL runs out);
  *   4. the DNS servers: your own, if you chose some ([dns] in the
  *      "network" settings, below), else those DHCP gave (net_dns()),
@@ -57,7 +60,8 @@ struct dns_options {
     uint16_t type;              /* 0: DNS_TYPE_A; or DNS_TYPE_AAAA */
     uint64_t timeout_ms;        /* 0: 5000 */
     bool     no_cache;          /* ask the server even if we know */
-    bool     no_hosts;          /* skip "localhost" and /config/hosts */
+    bool     no_hosts;          /* skip /config/hosts (localhost names are
+                                   still answered here: RFC 6761) */
 };
 
 /* The full answer: every address, the canonical name, the TTL, which

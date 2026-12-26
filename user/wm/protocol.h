@@ -39,6 +39,11 @@
  *     and draws straight into the one the desktop is not showing, then
  *     flips: no copy in the program, no half-drawn frame. Below, at
  *     WM_FLIP.
+ *   - THE ON-SCREEN KEYBOARD (WM_FLAG_NO_FOCUS, WM_KEY_SEND, WM_DOCK,
+ *     WM_KEYBOARD_START; December 2026): a window that never takes the
+ *     keys, and the one program - the system's /bin/vkeyboard, started
+ *     by the desktop - whose keys the desktop types into the window
+ *     that has them. Below, at "THE ON-SCREEN KEYBOARD".
  *
  * WHO IS WHO
  * Every message carries its sender's process id, filled in by the kernel
@@ -69,8 +74,8 @@
 
 /*
  * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
- * up from 1, events from 101. Taken so far: requests 1-31, events
- * 101-130. Add new ones at the end of each list, never reuse a number.
+ * up from 1, events from 101. Taken so far: requests 1-35, events
+ * 101-133. Add new ones at the end of each list, never reuse a number.
  */
 
 #define WM_TITLE_MAX        64      /* bytes, UTF-8, including the '\0'      */
@@ -78,12 +83,52 @@
 #define WM_WINDOW_MIN_SIDE  64      /* smallest window contents               */
 #define WM_WINDOW_MAX_SIDE  4096    /* biggest (also never bigger than the screen) */
 #define WM_PRESENT_RECTS    14      /* rectangles per WM_PRESENT              */
-#define WM_WINDOWS_PER_PROGRAM 8
+/*
+ * A PROGRAM'S WINDOWS. At most WM_WINDOWS_PER_PROGRAM open at once
+ * (WM_CREATE answers -EMFILE beyond), and their buffers together hold at
+ * most WM_PROGRAM_SCREENS screens' worth of pixels - both frames of a
+ * WM_FLAG_FLIP window, and a resize's new buffer until the old one goes
+ * (-EDQUOT for a WM_CREATE beyond; a WM_SET_SIZE or WM_FULLSCREEN beyond
+ * is not carried out, and the desktop's log says so once per program).
+ * The buffers are shared memory the DESKTOP makes and maps, so their
+ * memory is the desktop's: the budget keeps one program from making it
+ * run out for everybody (8 screens was the most 8 maximized windows
+ * could hold before December 2026, when the count went from 8 to 32 for
+ * document editors: a window per document, dialogs, tool windows). What
+ * the person does with a frame - maximize, snap, an edge dragged - is
+ * never refused. A window's own cost apart from its pixels is small: a
+ * slot in the desktop's table (MAX_WINDOWS for the whole session) and
+ * in the library's. The table keeps a few slots for the system's own
+ * windows (the desktop's dialogs, the file chooser, the root dialog):
+ * when only those are left, a program's WM_CREATE is -ENFILE.
+ */
+#define WM_WINDOWS_PER_PROGRAM 32
+#define WM_PROGRAM_SCREENS  8
+/*
+ * AN ACCOUNT'S WINDOWS (owner, 25 December 2026). Every program of one
+ * account (the uid the kernel gives the desktop, never the program's
+ * word) shares a second budget: their buffers together at most
+ * WM_ACCOUNT_SCREENS screens' worth, counted the same way. A WM_CREATE
+ * past it is -EDQUOT too, and a WM_SET_SIZE or WM_FULLSCREEN past it is
+ * not carried out (the desktop's log says so once per account). Without
+ * it one account could hold a program's budget once per program it runs
+ * (the desktop takes 24). 12 screens: one program at its full 8 and room
+ * for the account's other apps beside it - four screens of ordinary
+ * windows is far more than a session uses (a full-screen 1920 x 1080
+ * window is 8 MB; 12 screens at that size, 95 MB). The system's own
+ * windows (the desktop's dialogs, the file chooser, the root dialog)
+ * count against no account.
+ */
+#define WM_ACCOUNT_SCREENS  12
 
 /* Window flags (WM_CREATE). Others are refused (-EINVAL). */
 #define WM_FLAG_RESIZABLE   (1u << 0)   /* the user may resize/maximize it   */
 #define WM_FLAG_FLIP        (1u << 1)   /* two frames per buffer: WM_FLIP    */
-#define WM_FLAGS_KNOWN      (WM_FLAG_RESIZABLE | WM_FLAG_FLIP)
+#define WM_FLAG_NO_FOCUS    (1u << 2)   /* a click never makes it active: the
+                                           keys stay where they are (an
+                                           on-screen keyboard; below)       */
+#define WM_FLAGS_KNOWN      (WM_FLAG_RESIZABLE | WM_FLAG_FLIP)  /* version 1's */
+#define WM_FLAGS_ALL        (WM_FLAGS_KNOWN | WM_FLAG_NO_FOCUS) /* today's   */
 
 /* Every message starts with this. */
 struct wm_header {
@@ -141,6 +186,19 @@ enum wm_request {
     WM_PORTAL_SAVED,    /* 31: a save was finished (struct wm_portal_saved) */
     WM_MENUBAR,         /* 32: our window's menu bar titles (struct wm_menubar):
                            the panel may show them (KOVALEN LOOK, below) */
+    /* The on-screen keyboard (December 2026; "THE ON-SCREEN KEYBOARD"). */
+    WM_KEY_SEND,        /* 33: type a key into the window that has the keys
+                           (struct wm_key_send; /bin/vkeyboard only)       */
+    WM_DOCK,            /* 34: keep the screen's bottom edge for our keyboard
+                           window, or give it back (struct wm_dock)        */
+    WM_KEYBOARD_START,  /* 35: start (or bring up) the system's on-screen
+                           keyboard (struct wm_keyboard_start; no hello)   */
+    /* The Magnifier (December 2026; "THE MAGNIFIER", below). */
+    WM_MAGNIFY,         /* 36: the lens on or off, its size and zoom
+                           (struct wm_magnify; /bin/magnifier only)        */
+    /* Snip (December 2026; "SNIP", below). */
+    WM_SNIP,            /* 37: let the person snip a part of the screen
+                           (struct wm_snip; /bin/snip only)                */
 };
 
 struct wm_hello {
@@ -389,9 +447,20 @@ struct wm_set_size {
  *                           password too)
  *   WM_ROOT_DELETE_ACCOUNT  name: the account (option WM_ROOT_OPTION_DELETE:
  *                           its home too)
+ *   WM_ROOT_RUN_PROGRAM     (K539) the start path is the command line to
+ *                           run as root, its program already as a full
+ *                           path ("/bin/spin sleep"; words as
+ *                           startup_parse_command reads them); name "".
+ *                           Only a program of the boot image, /bin/NAME,
+ *                           and not the session's or the services' own
+ *                           (abi/syscall.h login_root_program_ok): the
+ *                           dialog says so before asking, the kernel
+ *                           refuses anything else. It starts detached: 0
+ *                           means "started", not "finished".
  * `types` is "". The answer is WM_EV_CHOSEN with no path and no handle:
  * status 0 (done), -ECANCELED (the person said no), -EIO (the job ran and
- * failed; the dialog showed the person why), -EINVAL, -EBUSY or -EPIPE as
+ * failed; the dialog showed the person why), -EPERM (WM_ROOT_RUN_PROGRAM:
+ * refused by a rule, named in the dialog), -EINVAL, -EBUSY or -EPIPE as
  * for a file. The program then looks again at what changed (the apps,
  * the accounts) - it is told nothing else.
  */
@@ -399,6 +468,7 @@ struct wm_set_size {
 #define WM_ROOT_UNINSTALL_APP   2u
 #define WM_ROOT_CREATE_ACCOUNT  3u
 #define WM_ROOT_DELETE_ACCOUNT  4u
+#define WM_ROOT_RUN_PROGRAM     5u    /* K539 */
 #define WM_ROOT_OPTION_DELETE   1u
 
 struct wm_path_piece {
@@ -639,8 +709,11 @@ struct wm_get_stats {
  *
  * WHO SEES THE PATHS
  * Only the window under the pointer, and only if its program runs as the
- * same user as the source's, or as root (the window list's rule): a drag
- * never shows one user's file names to another user's program. The
+ * same user as the source's (wm_drag_may_see): a drag never shows one
+ * user's file names to another user's program, and never reaches a
+ * window run as root from a person's program (K539 final review: root
+ * Files would copy or move what a person's program named, with root's
+ * rights - a confused deputy). A root window's drags go to root windows. The
  * desktop's background is a target too (its icons: ~/Desktop).
  * WM_EV_DRAG_ENTER attaches a READ-only shared memory copy of the list,
  * made for that window alone; its `bytes` and `count` say what is in it
@@ -753,6 +826,14 @@ enum wm_event_kind {
                                (struct wm_ev_menubar)                      */
     WM_EV_MENU_OPEN,        /* 132: open (or close) one of its menus
                                (struct wm_ev_menu_open)                    */
+    WM_EV_KEY_TARGET,       /* 133: where the on-screen keyboard's keys go
+                               now, or why they don't (struct
+                               wm_ev_key_target)                          */
+    WM_EV_MAGNIFIER,        /* 134: the lens as the desktop shows it, or why
+                               not (struct wm_ev_magnifier)               */
+    WM_EV_SNIP,             /* 135: the snip the person took, or why none
+                               (struct wm_ev_snip; attach: its pixels,
+                               shm READ, when result is WM_SNIP_OK)       */
 };
 
 struct wm_ev_welcome {
@@ -815,7 +896,10 @@ struct wm_ev_created {
 struct wm_ev_failed {
     struct wm_header header;
     uint32_t request;
-    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE...          */
+    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE, -EDQUOT
+                                       (the program's or its account's),
+                                       -ENFILE (the desktop's table is
+                                       full but for the system's own)...  */
 };
 
 /* Pointer coordinates (x, y) are relative to the window's contents;
@@ -824,6 +908,23 @@ struct wm_ev_input {
     struct wm_header header;
     struct input_event event;
 };
+
+/* Since December 2026 (the on-screen keyboard): a WM_EV_INPUT that says
+ * where the event came from. The desktop sends it only for a key the
+ * on-screen keyboard typed; the person's own devices still send the
+ * plain wm_ev_input above, and a message that short means
+ * WM_INPUT_FROM_DEVICE. A program built before reads only the first
+ * part (its library takes messages at least that long), so the app
+ * interface's version 1 is unchanged. */
+struct wm_ev_input_from {
+    struct wm_ev_input input;
+    uint32_t origin;                /* WM_INPUT_FROM_*                       */
+    uint32_t reserved;              /* 0                                     */
+};
+#define WM_INPUT_FROM_DEVICE    0u  /* the person's keyboard or mouse        */
+#define WM_INPUT_FROM_KEYBOARD  1u  /* the system's on-screen keyboard
+                                       (/bin/vkeyboard; WM_KEY_SEND): a key
+                                       the person clicked on the screen     */
 
 struct wm_ev_state {                /* WM_EV_FOCUS and WM_EV_VISIBLE         */
     struct wm_header header;
@@ -1072,12 +1173,308 @@ struct wm_ev_drag_done {
     uint32_t reserved;
 };
 
+/*
+ * THE ON-SCREEN KEYBOARD (December 2026; the Virtual Keyboard app,
+ * user/programs/vkeyboard, docs/VKEYBOARD.md; desktop/vkeys.c)
+ *
+ * WM_FLAG_NO_FOCUS: a window that a click never makes active. It is
+ * raised and gets the pointer as any window does, but the keyboard focus
+ * stays with the window that had it - so a person can click keys on the
+ * screen while the text they type into keeps its caret. Only the
+ * system's on-screen keyboard may open one (rules 1 and 2 below; anyone
+ * else's WM_CREATE with it fails -EPERM): a window that takes clicks
+ * without moving the focus is what a fake keyboard needs to catch what a
+ * person types, so nothing else gets it (no other program needs it).
+ *
+ * WM_KEY_SEND: a key of the on-screen keyboard, pressed, repeated or let
+ * go. The desktop types it into the window that has the keys as an
+ * ordinary key event (WM_EV_INPUT, as a struct wm_ev_input_from with
+ * origin WM_INPUT_FROM_KEYBOARD),
+ * working out its character itself with the person's keyboard layout
+ * (the kernel's keymap, the one the hardware keyboard's keys go
+ * through), with the on-screen keyboard's own Shift, Ctrl, Alt, AltGr
+ * and Win held as it pressed them and its own Caps, Num and Scroll Lock.
+ * Nothing goes through the kernel's input: a key sent so is never Ctrl+
+ * Alt+Del, never the agents' stop key, never a desktop shortcut (Super,
+ * Alt+Tab, Alt+F4) - it reaches the active window and nothing else.
+ *
+ * The desktop takes a key only when ALL of these hold, and otherwise
+ * refuses it (docs/AI.md 3.1: the refusal says which rule decided):
+ *   1. the sender is the system's on-screen keyboard: /bin/vkeyboard from
+ *      the boot image (a system program), started by this desktop itself
+ *      (its child: the Applications menu, Run, WM_KEYBOARD_START) - the
+ *      way the desktop knows its portalk (portal.c). One started any
+ *      other way (from a terminal, by another program) is refused;
+ *   2. it runs as the person the desktop runs as (logged in) - so never
+ *      root on another account's desktop (on root's own desktop the person is root; owner, 25 December 2026) -
+ *      and it is not an agent (docs/AGENTS.md: an agent has no screen and
+ *      no keyboard; PROCESS_DETAIL_AGENT says so);
+ *   3. `header.window` is its own WM_FLAG_NO_FOCUS window, shown (not
+ *      minimized);
+ *   4. the person's own pointer - the hardware's, which no program and
+ *      no agent can move - is on that window, or left it less than
+ *      WM_KEYS_POINTER_GRACE_MS ago: a key is sent because a person
+ *      clicked or hovered there, never by a program on its own; and the
+ *      keyboard has been where it is, as it is, for WM_KEYS_SETTLE_MS:
+ *      not just shown, raised, moved, docked, or uncovered by a window
+ *      over it going (WM_KEYS_JUST_SHOWN) - so a program can't bring the
+ *      keyboard up under a click the person meant for something else;
+ *   5. a window of a program of the person's own account has the keys:
+ *      not a program run as root (`sudo files`) or as another account
+ *      (`su`) (WM_KEYS_OTHER_ACCOUNT), not the desktop's own (Run,
+ *      its dialogs, the panel's pop-ups), not a system window (the file
+ *      chooser, an agent's question); while the root dialog is up every
+ *      key is refused ("Keys off: the system's password dialog is open"),
+ *      and while any other portalk window is up too ("system windows
+ *      take only real keys"); and never while the screen is locked or a
+ *      lock is on its way (WM_KEYS_LOCKED);
+ *   6. at most WM_KEYS_BURST keys at once, then WM_KEYS_PER_SECOND a
+ *      second (a stuck program can't flood a window).
+ * A refused key is answered with WM_EV_KEY_TARGET (below); a taken one
+ * is not answered. Keys the on-screen keyboard holds down are let go
+ * (released to the window that got them) when the keys move to another
+ * window, when a rule stops holding, and when the keyboard goes.
+ *
+ * WM_EV_KEY_TARGET: where the keys go now - the active window's title -
+ * or the rule that stops them, in the person's words. Sent to the
+ * on-screen keyboard when it opens its no-focus window, whenever the
+ * answer changes (another window takes the keys, its title changes, the
+ * root dialog comes up), after each refused key, and as the answer to
+ * WM_DOCK. Its `modifiers` are the on-screen keyboard's modifiers and
+ * locks as the desktop holds them (what its next key types with).
+ *
+ * WM_DOCK: keep the bottom `height` pixels of the work area for the
+ * sender's no-focus window (the same rules 1-3 as a key): the window
+ * becomes as wide as the screen, without a frame, along the bottom, and
+ * maximized windows fit above it (the work area shrinks). height 0 gives
+ * it back: the window gets a frame again, where it was before. At most
+ * half the work area; one dock at a time. The dock goes when the window
+ * closes or its program ends. Answered with WM_EV_KEY_TARGET
+ * (dock_height: what is kept now; a WM_EV_RESIZE follows for the size).
+ *
+ * WM_KEYBOARD_START: a program of the person's (Settings > Accessibility)
+ * asks the desktop to start the system's on-screen keyboard - as its own
+ * child, which is what rule 1 needs - or, when it runs, to show it.
+ * `how` WM_KEYBOARD_AS_SAVED, _DOCKED or _FLOATING. Needs no hello; not
+ * answered. Taken only when the person asked, through that program:
+ *   - the sender runs as the person the desktop runs as (never root on
+ *     another account's desktop), not as an agent and not as a root task (PROCESS_DETAIL_ROOT_TASK);
+ *   - it owns the window that has the keys, and the person pressed a key
+ *     or a button in the last WM_KEYBOARD_ASK_MS (a background program,
+ *     or an agent driving a program's controls, can't pop the keyboard
+ *     up under the person's pointer, nor bring back one they closed);
+ *   - at most one start taken per WM_KEYBOARD_START_GAP_MS.
+ * A refused start is written to the desktop's log with the rule's words.
+ * The desktop's own ways (the Applications menu, Run, a program icon)
+ * go through the same start without the first two rules - the person
+ * is using the desktop itself. However it is asked, at most one keyboard
+ * is ever being started: while one started earlier is still running
+ * without its window, no other is started.
+ */
+#define WM_KEYBOARD_PROGRAM       "/bin/vkeyboard"
+#define WM_KEYS_POINTER_GRACE_MS  750u
+#define WM_KEYS_BURST             32u
+#define WM_KEYS_PER_SECOND        40u
+#define WM_KEYS_TEXT_MAX          96u   /* bytes of a reason, with the '\0'  */
+#define WM_KEYS_SETTLE_MS         500u  /* rule 4: still this long first     */
+#define WM_KEYBOARD_ASK_MS        2000u /* WM_KEYBOARD_START: the person's
+                                           press in the sender's window     */
+#define WM_KEYBOARD_START_GAP_MS  1000u /* one start taken per this long     */
+
+struct wm_key_send {
+    struct wm_header header;        /* window = the keyboard's own window    */
+    uint32_t key;                   /* enum key_code (abi/input.h)           */
+    uint32_t action;                /* KEY_ACTION_PRESS, _REPEAT, _RELEASE   */
+};
+
+struct wm_dock {
+    struct wm_header header;        /* window = the keyboard's own window    */
+    int32_t  height;                /* contents' height to keep, pixels; 0:
+                                       give it back                         */
+    uint32_t reserved;              /* 0                                     */
+};
+
+#define WM_KEYBOARD_AS_SAVED  0u
+#define WM_KEYBOARD_DOCKED    1u
+#define WM_KEYBOARD_FLOATING  2u
+struct wm_keyboard_start {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t how;                   /* WM_KEYBOARD_*                         */
+    uint32_t reserved;              /* 0                                     */
+};
+
+/* Why keys are not typed (wm_ev_key_target.reason). */
+enum wm_keys_reason {
+    WM_KEYS_ON = 0,                 /* they go to `title`                    */
+    WM_KEYS_NOT_KEYBOARD,           /* rule 1: not the system's keyboard     */
+    WM_KEYS_NOT_PERSON,             /* rule 2: another account, an agent     */
+    WM_KEYS_NO_WINDOW,              /* rule 3: not its own shown no-focus window */
+    WM_KEYS_NOT_PRESENT,            /* rule 4: the person's pointer isn't on it */
+    WM_KEYS_NO_TARGET,              /* rule 5: no window has the keys        */
+    WM_KEYS_DESKTOP,                /* rule 5: the desktop's own window has them */
+    WM_KEYS_SYSTEM,                 /* rule 5: a system window has them      */
+    WM_KEYS_PASSWORD,               /* rule 5: the password dialog is up     */
+    WM_KEYS_TOO_FAST,               /* rule 6                                */
+    WM_KEYS_BAD_KEY,                /* a key code or action it can't type    */
+    WM_KEYS_LOCKED,                 /* the screen is locked                  */
+    WM_KEYS_OTHER_ACCOUNT,          /* rule 5: another account's window has
+                                       them (root's, on a person's desktop) */
+    WM_KEYS_JUST_SHOWN,             /* rule 4: just shown, raised or moved   */
+    WM_KEYS_REASON_COUNT
+};
+
+struct wm_ev_key_target {
+    struct wm_header header;        /* window = the keyboard's window        */
+    uint32_t reason;                /* enum wm_keys_reason                   */
+    uint32_t modifiers;             /* MOD_*: the keyboard's, as held now    */
+    uint32_t refused_key;           /* the key a refusal was for, or 0       */
+    int32_t  dock_height;           /* the bottom edge kept for it (0: none) */
+    char     title[WM_TITLE_MAX];   /* WM_KEYS_ON: the window keys go to     */
+    char     text[WM_KEYS_TEXT_MAX];/* the reason in words ("" when on)      */
+};
+
+/*
+ * THE MAGNIFIER (December 2026; docs/MAGNIFIER.md). A lens that follows
+ * the person's pointer and shows what is under it larger, drawn by the
+ * desktop itself as the last thing of every frame (under the pointer
+ * only): the picture it magnifies is the desktop's own, so no program
+ * ever reads the screen - the Magnifier app only says on or off, the
+ * lens's size and its zoom. Its outline is 2 px in the person's accent
+ * colour, with the zoom ("4x") at its bottom right.
+ *
+ * WM_MAGNIFY: `on` 1 shows the lens (0 takes it away) with a view of
+ * `width` x `height` pixels at `zoom_pct` (100 = 1x .. 3200 = 32x). The
+ * desktop takes it only from the system's Magnifier: /bin/magnifier from
+ * the boot image, started by this desktop (its child), run as the person
+ * the desktop runs as (root only on root's own desktop), not an agent (an agent has no screen;
+ * docs/AGENTS.md) - the same rules 1 and 2 as the on-screen keyboard's.
+ * Sizes and zoom out of range are refused, never adjusted silently.
+ *
+ * WM_EV_MAGNIFIER: the answer to every WM_MAGNIFY, and sent by itself
+ * whenever the lens goes away without being asked: the person pressed
+ * Super+Esc (always the way to take it away at once). While the screen is
+ * locked the secure screen covers the desktop, lens and all; it is back
+ * after the unlock. `on` and the sizes are what is shown now; `reason` is
+ * WM_MAG_OK or the rule that refused, with `text` in the person's words.
+ * The lens also goes when the program that turned it on ends.
+ */
+#define WM_MAGNIFIER_PROGRAM   "/bin/magnifier"
+#define WM_MAG_ZOOM_MIN        100u
+#define WM_MAG_ZOOM_MAX        3200u
+#define WM_MAG_WIDTH_MIN       100
+#define WM_MAG_WIDTH_MAX       1200
+#define WM_MAG_HEIGHT_MIN      60
+#define WM_MAG_HEIGHT_MAX      900
+#define WM_MAG_TEXT_MAX        96u   /* bytes of a reason, with the '\0'     */
+
+struct wm_magnify {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t on;                    /* 1 show, 0 take away                   */
+    int32_t  width, height;         /* the view, pixels (outline outside)    */
+    uint32_t zoom_pct;              /* 100 .. 3200                           */
+};
+
+/* Why the lens isn't as asked (wm_ev_magnifier.reason). */
+enum wm_mag_reason {
+    WM_MAG_OK = 0,                  /* as asked                              */
+    WM_MAG_NOT_MAGNIFIER,           /* not the system's Magnifier            */
+    WM_MAG_NOT_PERSON,              /* another account, an agent             */
+    WM_MAG_BAD_SIZE,                /* a size or zoom out of range           */
+    WM_MAG_NO_MEMORY,               /* the desktop couldn't keep its copy    */
+    WM_MAG_PERSON_OFF,              /* the person took it away (Super+Esc)   */
+    WM_MAG_REASON_COUNT
+};
+
+struct wm_ev_magnifier {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t on;                    /* the lens is shown now                 */
+    uint32_t reason;                /* enum wm_mag_reason                    */
+    int32_t  width, height;         /* the view as shown (or last asked)     */
+    uint32_t zoom_pct;
+    uint32_t reserved;              /* 0                                     */
+    char     text[WM_MAG_TEXT_MAX]; /* the reason in words ("" when OK)      */
+};
+
+_Static_assert(sizeof(struct wm_magnify) == 24, "message layout");
+_Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
+
+/*
+ * SNIP (December 2026; docs/SNIP.md). A picture of a part of the screen
+ * the PERSON chooses, for the Snip app (/bin/snip) to copy or save.
+ *
+ * The desktop takes the picture itself, from the scene it composes, so no
+ * program can read the screen: WM_SNIP only asks the desktop to let the
+ * person choose. The desktop then freezes the screen (the asking
+ * program's own windows left out), dims it and shows a small bar with the
+ * three ways (a rectangle dragged, a window clicked, the whole screen);
+ * all keys and the pointer are the capture's until it ends. Esc, the
+ * bar's X, a lock or the root dialog end it with nothing taken. The
+ * answer is one WM_EV_SNIP: on WM_SNIP_OK it attaches a READ-only shared
+ * memory of width x height pixels (0xAARRGGBB, rows top to bottom, no
+ * gaps), the program's to map, copy and close.
+ *
+ * The rules, checked at every request (pids are never reused):
+ *   1. it comes from the system's /bin/snip (PROCESS_DETAIL_SYSTEM),
+ *      started by this desktop (WM_SNIP_NOT_SNIP otherwise);
+ *   2. run as the person the desktop runs as - not another account
+ *      (root, on a person's desktop) or an agent
+ *      (WM_SNIP_NOT_PERSON); the app also lets only the person press New;
+ *   3. one capture at a time (WM_SNIP_BUSY), never while the screen is
+ *      locked or the root dialog is up (WM_SNIP_LOCKED);
+ *   4. mode and delay in range (WM_SNIP_BAD_REQUEST).
+ * Nothing is ever taken without the person's own drag or click, and
+ * Super+Shift+S starts /bin/snip --new from anywhere.
+ */
+#define WM_SNIP_PROGRAM     "/bin/snip"
+#define WM_SNIP_DELAY_MAX   10u             /* seconds before the freeze     */
+#define WM_SNIP_TEXT_MAX    96u
+
+enum wm_snip_mode {
+    WM_SNIP_RECTANGLE = 0,          /* drag a rectangle                      */
+    WM_SNIP_WINDOW    = 1,          /* click a window                        */
+    WM_SNIP_SCREEN    = 2,          /* the whole screen, at once             */
+    WM_SNIP_MODE_COUNT
+};
+
+struct wm_snip {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t mode;                  /* enum wm_snip_mode: the bar's first    */
+    uint32_t delay_s;               /* 0 .. WM_SNIP_DELAY_MAX                */
+};
+
+enum wm_snip_result {
+    WM_SNIP_OK = 0,                 /* taken: pixels attached                */
+    WM_SNIP_CANCELLED,              /* the person ended it (Esc, X)          */
+    WM_SNIP_NOT_SNIP,               /* rule 1                                */
+    WM_SNIP_NOT_PERSON,             /* rule 2                                */
+    WM_SNIP_BUSY,                   /* rule 3: one is going on               */
+    WM_SNIP_LOCKED,                 /* rule 3: locked, or the root dialog    */
+    WM_SNIP_BAD_REQUEST,            /* rule 4                                */
+    WM_SNIP_NO_MEMORY,              /* the desktop couldn't hold the picture */
+    WM_SNIP_RESULT_COUNT
+};
+
+struct wm_ev_snip {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t result;                /* enum wm_snip_result                   */
+    uint32_t mode;                  /* how it was taken (OK)                 */
+    int32_t  width, height;         /* the picture (OK; else 0)              */
+    uint32_t reserved[2];           /* 0                                     */
+    char     text[WM_SNIP_TEXT_MAX]; /* the result in words ("" when OK)     */
+};
+
+_Static_assert(sizeof(struct wm_snip) == 16, "message layout");
+_Static_assert(sizeof(struct wm_ev_snip) == 128, "message layout");
+
 /* The checks the desktop and the library make (user/wm/drag.c, in libkovalen): one path of
  * `length` bytes (0 or -EINVAL / -ENAMETOOLONG), and a whole list -
  * `count` paths filling `bytes` bytes of `data`, each with its '\0' (0,
  * with out[i] pointing at path i when `out` is given; or -EINVAL, -E2BIG,
  * -ENAMETOOLONG). */
 int wm_drag_path_check(const char *path, size_t length);
+/* May a window of `target_uid` see (and take) a drag whose source runs as
+ * `source_uid`? Only the same account (WHO SEES THE PATHS). */
+bool wm_drag_may_see(uint32_t source_uid, uint32_t target_uid);
 int wm_drag_paths_check(const char *data, size_t bytes, size_t count, const char **out);
 
 _Static_assert(sizeof(struct wm_drag_data) <= PORT_MESSAGE_MAX, "message too big");
@@ -1098,5 +1495,11 @@ _Static_assert(sizeof(struct wm_ev_window) <= PORT_MESSAGE_MAX, "message too big
 _Static_assert(sizeof(struct wm_ev_stats) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_present) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_ev_input) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_ev_input_from) == sizeof(struct wm_ev_input) + 8,
+               "message layout");
+_Static_assert(sizeof(struct wm_key_send) == 16, "message layout");
+_Static_assert(sizeof(struct wm_dock) == 16, "message layout");
+_Static_assert(sizeof(struct wm_keyboard_start) == 16, "message layout");
+_Static_assert(sizeof(struct wm_ev_key_target) == 184, "message layout");
 
 #endif

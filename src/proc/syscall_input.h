@@ -29,6 +29,18 @@ struct process;
  * exactly it.) */
 int input_may_configure(const struct cred *who, bool foreground, uint32_t *reason);
 
+/* May a program running as `who` switch the keyboard LAYOUT (SET_LAYOUT;
+ * K770, owner, 25 December 2026)? input_may_configure's rule, with one
+ * narrow addition: while nobody is logged in, the session's login screen
+ * itself (`login_screen`: session_is_login_screen(pid), which the caller
+ * asks) running as `nobody` in the foreground may switch it, so a person
+ * can type their password in their own layout. Nothing else is widened:
+ * not the pointer or the key repeat (INPUT_CONFIG_SET), not any other
+ * program of `nobody`, not the login screen once someone is logged in,
+ * never under the secure screen or a lock (-EBUSY first, as before). */
+int input_may_set_layout(const struct cred *who, bool foreground, bool login_screen,
+                         uint32_t *reason);
+
 /* May program `p` take the input (SYS_INPUT_OPEN)? 0, or -EPERM with
  * *reason (if not NULL; INPUT_REASON_*): not in the foreground, not the
  * secure screen, or barred (it, or

@@ -63,6 +63,11 @@ struct runner {
     /* 1.2: kui_frames (the desktop sends a frame callback per refresh
      * while animating) and kui_full_screen, as last told to the desktop */
     bool animating, full_screen;
+    /* 1.8: the on-screen keyboard's dock and size, as last told */
+    uint32_t dock_serial, size_serial;
+    /* 1.9: the Magnifier's lens, as last told */
+    uint32_t mag_serial;
+    uint32_t snip_serial;
     /* 1.1: what the app asked for, carried out (asks()). */
     uint32_t title_serial;
     uint32_t tray_serial[KUI_TRAY_MAX];
@@ -636,8 +641,79 @@ static void chosen(struct runner *r, const struct wm_event *ev)
  * (app.c keeps the asks; each has a serial, so only changes are sent).
  * A refusal from the desktop changes nothing in the app: the title stays
  * the program's, an icon not shown is tried again on its next change. */
+static int32_t pixels(int32_t points, uint32_t scale);
+
+/* 1.8: the on-screen keyboard's keys, dock and size, carried out. A key
+ * the desktop can't take now (its queue full) stays for the next turn;
+ * keys asked while the window is closed are dropped (nothing to type
+ * through). */
+static void keyboard_asks(struct runner *r)
+{
+    if (kui_app_keyboard_window(r->app) == 0)
+        return;
+    struct kui_key_sent keys[KUI_KEYS_QUEUED];
+    size_t n = kui_app_keys_take(r->app, keys, KUI_KEYS_QUEUED);
+    for (size_t i = 0; i < n && r->window != NULL; i++)
+        (void)wm_key_send(r->window, keys[i].key, keys[i].action);
+    uint32_t serial;
+    int32_t dock = kui_app_dock(r->app, &serial);
+    if (serial != r->dock_serial && r->window != NULL) {
+        int32_t px = dock > 0 ? pixels(dock, r->scale) : 0;
+        if (wm_window_dock(r->window, px) == 0)
+            r->dock_serial = serial;
+    }
+    int32_t w, h;
+    serial = kui_app_resize_asked(r->app, &w, &h);
+    if (serial != r->size_serial && r->window != NULL) {
+        if (wm_window_set_size(r->window, pixels(w, r->scale), pixels(h, r->scale)) == 0)
+            r->size_serial = serial;
+    }
+}
+
+/* 1.9: the Magnifier's lens, carried out. Sent again on the next turn
+ * when the desktop's queue was full. */
+_Static_assert(KUI_MAG_ZOOM_MIN == WM_MAG_ZOOM_MIN && KUI_MAG_ZOOM_MAX == WM_MAG_ZOOM_MAX &&
+               KUI_MAG_WIDTH_MIN == WM_MAG_WIDTH_MIN && KUI_MAG_WIDTH_MAX == WM_MAG_WIDTH_MAX &&
+               KUI_MAG_HEIGHT_MIN == WM_MAG_HEIGHT_MIN &&
+               KUI_MAG_HEIGHT_MAX == WM_MAG_HEIGHT_MAX, "kui's lens limits are the desktop's");
+static void magnifier_asks(struct runner *r)
+{
+    if (kui_app_magnifier(r->app) == 0)
+        return;
+    bool on;
+    int32_t w, h;
+    uint32_t zoom;
+    uint32_t serial = kui_app_magnify_asked(r->app, &on, &w, &h, &zoom);
+    if (serial == r->mag_serial)
+        return;
+    int err = wm_magnify(on ? 1u : 0u, w, h, zoom);
+    if (err != -EAGAIN)
+        r->mag_serial = serial;         /* sent, or never will be (-ENOSYS) */
+}
+
+/* 1.9: a snip asked for, carried out (again next turn if the desktop's
+ * queue was full). */
+_Static_assert(KUI_SNIP_RECTANGLE == WM_SNIP_RECTANGLE && KUI_SNIP_WINDOW == WM_SNIP_WINDOW &&
+               KUI_SNIP_SCREEN == WM_SNIP_SCREEN && KUI_SNIP_DELAY_MAX == WM_SNIP_DELAY_MAX,
+               "kui's snip values are the desktop's");
+static void snip_asks(struct runner *r)
+{
+    if (kui_app_snipper(r->app) == 0)
+        return;
+    uint32_t mode, delay;
+    uint32_t serial = kui_app_snip_asked(r->app, &mode, &delay);
+    if (serial == r->snip_serial)
+        return;
+    int err = wm_snip(mode, delay);
+    if (err != -EAGAIN)
+        r->snip_serial = serial;
+}
+
 static void asks(struct runner *r)
 {
+    keyboard_asks(r);
+    magnifier_asks(r);
+    snip_asks(r);
     uint32_t serial = kui__app_title_serial(r->app);
     if (serial != r->title_serial && r->window != NULL) {
         (void)wm_window_set_title(r->window, kui_app_title(r->app));
@@ -764,6 +840,14 @@ static int32_t pixels(int32_t points, uint32_t scale)
          : p > WM_WINDOW_MAX_SIDE ? WM_WINDOW_MAX_SIDE : (int32_t)p;
 }
 
+/* The main window's flags: resizable if the app is; 1.8: never taking
+ * the keys for an on-screen keyboard (kui_keyboard_window). */
+static uint32_t main_flags(const struct runner *r, const struct kui_app_def *def)
+{
+    return (def->resizable ? WM_FLAG_RESIZABLE : 0) |
+           (kui_app_keyboard_window(r->app) != 0 ? WM_FLAG_NO_FOCUS : 0);
+}
+
 static void main_sized(struct runner *r)
 {
     struct gfx_surface *s = wm_window_surface(r->window);
@@ -789,7 +873,7 @@ static void match_windows(struct runner *r, const struct kui_app_def *def)
         int e = 0;
         r->window = wm_window_open(kui_app_title(r->app), pixels(r->hidden_w, r->scale),
                                    pixels(r->hidden_h, r->scale),
-                                   def->resizable ? WM_FLAG_RESIZABLE : 0, def->icon, &e);
+                                   main_flags(r, def), def->icon, &e);
         if (r->window != NULL) {
             r->title_serial = kui__app_title_serial(r->app);
             r->cursor = WM_CURSOR_ARROW;
@@ -978,6 +1062,16 @@ static void window_event(struct runner *r, uint32_t win, const struct wm_event *
     case WM_EVENT_MENU_OPEN:
         (void)kui__app_menu_open(r->app, win, ev->menubar.index);
         break;
+    case WM_EVENT_KEY_TARGET:
+        if (win == 0 && kui_app_keyboard_window(r->app) != 0) {
+            /* 1.8: where its keys go, or why not */
+            struct kui_msg m = { .size = sizeof m, .msg = kui_app_keyboard_window(r->app),
+                                 .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_KEY_TARGET,
+                                 .value = ev->keys.reason, .raw = &ev->keys,
+                                 .raw_size = sizeof ev->keys };
+            (void)kui_app_deliver(r->app, &m);
+        }
+        break;
     case WM_EVENT_CLOSE:
         if (win == 0)
             kui_app_close(r->app);
@@ -998,6 +1092,7 @@ int kui_run_app(const struct kui_app_def *def)
     int e = kui_app_create(def, &r.app);
     if (e < 0)
         return e;
+    kui__app_on_screen(r.app);          /* K539: a root program's windows refuse agents */
     /* Connect first (wm_connect), so the person's choices are known
      * before the window's size is worked out. */
     e = wm_connect();
@@ -1013,7 +1108,7 @@ int kui_run_app(const struct kui_app_def *def)
     if (kui_app_shown(r.app)) {
         r.window = wm_window_open(def->title != NULL ? def->title : "",
                                   pixels(r.hidden_w, r.scale), pixels(r.hidden_h, r.scale),
-                                  def->resizable ? WM_FLAG_RESIZABLE : 0, def->icon, &e);
+                                  main_flags(&r, def), def->icon, &e);
         if (r.window == NULL) {
             kui_app_destroy(r.app);
             return e < 0 ? e : -EIO;
@@ -1074,6 +1169,28 @@ int kui_run_app(const struct kui_app_def *def)
             break;
         case WM_EVENT_TRAY_MENU:
             (void)kui__app_tray_event(r.app, ev.tray_id, KUI_WHAT_TRAY_MENU, ev.item);
+            break;
+        case WM_EVENT_MAGNIFIER:
+            if (kui_app_magnifier(r.app) != 0) {
+                /* 1.9: the lens as the desktop shows it, or why not */
+                struct kui_msg m = { .size = sizeof m, .msg = kui_app_magnifier(r.app),
+                                     .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_MAGNIFIER,
+                                     .value = ev.magnifier.reason, .raw = &ev.magnifier,
+                                     .raw_size = sizeof ev.magnifier };
+                (void)kui_app_deliver(r.app, &m);
+            }
+            break;
+        case WM_EVENT_SNIP:
+            if (kui_app_snipper(r.app) != 0) {
+                /* 1.9: the person's snip, or why none; its pixels are
+                 * the app's to copy during update */
+                struct kui_msg m = { .size = sizeof m, .msg = kui_app_snipper(r.app),
+                                     .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_SNIP,
+                                     .value = ev.snip.result, .raw = &ev.snip,
+                                     .raw_size = sizeof ev.snip };
+                (void)kui_app_deliver(r.app, &m);
+            }
+            wm_snip_release();
             break;
         case WM_EVENT_SUMMON:
             if (!kui__app_summon(r.app) && r.window != NULL)

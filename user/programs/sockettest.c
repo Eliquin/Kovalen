@@ -432,6 +432,31 @@ static void test_list_and_dns(void)
     EXPECT(dns_resolve("10.0.2.2", &address, 1000), 0);
     EXPECT(address, NET_IPV4(10, 0, 2, 2));
     EXPECT(dns_resolve("bad..name", &address, 1000), -EINVAL);
+    /* RFC 6761: every localhost name is 127.0.0.1 and asks no server -
+     * not even one named here, which would refuse at once (port 9). An
+     * AAAA question about one has no address (no IPv6), also unasked. */
+    struct dns_options refusing = { .server = LOOPBACK, .port = 9, .timeout_ms = 300 };
+    struct dns_lookup_result local;
+    static const char *const local_names[] = { "localhost.", "LocalHost", "app.localhost",
+                                               "a.b.localhost." };
+    for (size_t i = 0; i < sizeof local_names / sizeof local_names[0]; i++) {
+        address = 0;
+        EXPECT(dns_resolve(local_names[i], &address, 1000), 0);
+        EXPECT(address, LOOPBACK);
+        EXPECT(dns_lookup(local_names[i], &refusing, &local), 0);
+        CHECK(local.answer.count == 1 && local.answer.addresses[0] == LOOPBACK &&
+              local.attempts == 0 && local.from_hosts);
+    }
+    struct dns_options six = refusing;
+    six.type = DNS_TYPE_AAAA;
+    EXPECT(dns_lookup("localhost", &six, &local), -ENODATA);
+    CHECK(local.attempts == 0);
+    struct dns_options no_hosts = refusing;
+    no_hosts.no_hosts = true;
+    EXPECT(dns_lookup("localhost", &no_hosts, &local), 0);
+    /* Not localhost names: asked of the (refusing) server. */
+    EXPECT(dns_lookup("localhost.example", &refusing, &local), -ECONNREFUSED);
+    EXPECT(dns_lookup("notlocalhost", &refusing, &local), -ECONNREFUSED);
     /* A "DNS server" on loopback that never answers: a timeout, on time. */
     int quiet = udp_open(0);
     struct socket_address q;

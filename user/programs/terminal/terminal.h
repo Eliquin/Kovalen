@@ -192,7 +192,12 @@ struct scheme {
     uint32_t    colors[16];
     uint32_t    foreground, background, cursor, selection;
     uint32_t    match, match_current;   /* find highlights                  */
+    uint32_t    selection_text;     /* the letters on the selection, opaque
+                                       0xFFRRGGBB; 0: the cell's own colour
+                                       (only high contrast sets it)         */
 };
+
+struct kui_theme;
 
 #define SCHEME_COUNT 4
 extern const struct scheme schemes[SCHEME_COUNT];
@@ -202,6 +207,14 @@ int scheme_index(const char *id);
 /* The contrast of two colours, times 100 (WCAG: 100 = none, 2100 = black
  * on white). The selftest checks every scheme's text is readable. */
 uint32_t scheme_contrast(uint32_t a, uint32_t b);
+/* High contrast (TK9, K582): `base` with what is not content taken from
+ * the high-contrast theme's tokens - the ground (WINDOW), the default
+ * text (TEXT), the cursor (TEXT), the selection (TEXT_SELECTION, with
+ * ON_ACCENT letters on it), the find marks (HOVER; the current one
+ * FOCUS_RING, with the ground's colour on it). The 16 colours programs
+ * choose are their content and are kept. Into *out (id and name kept). */
+void scheme_for_contrast(const struct scheme *base, const struct kui_theme *theme,
+                         struct scheme *out);
 
 /* =============================================================== prefs == */
 

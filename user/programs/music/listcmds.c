@@ -296,6 +296,14 @@ static void fill(size_t index, const uint32_t *ids, size_t count)
         app_message(false, "Added %zu song%s to %s.", added, added == 1 ? "" : "s", p->name);
 }
 
+void playlist_fill_open(const uint32_t *ids, size_t count)
+{
+    const struct playlist *p = open_playlist();
+    if (p == NULL)
+        return;
+    fill((size_t)(p - app.playlists.lists), ids, count);
+}
+
 static void name_ok(void)
 {
     long err;

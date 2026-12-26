@@ -4,7 +4,7 @@
 // headers (`make kui-cs-binding`); never edited by hand. The host check
 // (`make kui-cs-binding-test`) fails when this file differs from what the
 // generator writes, so the binding always matches the catalogue.
-// kui 1.6: 62 elements (56 offered to a binding), 65 properties.
+// kui 1.11: 62 elements (56 offered to a binding), 66 properties.
 // </auto-generated>
 #nullable enable
 using System.Runtime.InteropServices;
@@ -91,7 +91,7 @@ namespace Kovalen.Kui
     internal static class K
     {
         public const int KUI_VERSION = 1;
-        public const int KUI_VERSION_MINOR = 6;
+        public const int KUI_VERSION_MINOR = 11;
         public const int KUI_ELEMENT_LEAF = 0;
         public const int KUI_ELEMENT_OPEN = 1;
         public const int KUI_ELEMENT_SHUT = 2;
@@ -135,6 +135,30 @@ namespace Kovalen.Kui
         Calendar,
         Halo,
         Plus,
+        Clock,
+        Cut,
+        Copy,
+        Paste,
+        Rename,
+        Trash,
+        Open,
+        List,
+        Archive,
+        Path,
+        Properties,
+        Shortcut,
+        Desktop,
+        Star,
+        Grid,
+        Sort,
+        Refresh,
+        Undo,
+        New,
+        Apps,
+        Gear,
+        Terminal,
+        Folder,
+        File,
     }
 
     internal static partial class Words
@@ -157,6 +181,30 @@ namespace Kovalen.Kui
             Mark.Calendar => "calendar",
             Mark.Halo => "halo",
             Mark.Plus => "plus",
+            Mark.Clock => "clock",
+            Mark.Cut => "cut",
+            Mark.Copy => "copy",
+            Mark.Paste => "paste",
+            Mark.Rename => "rename",
+            Mark.Trash => "trash",
+            Mark.Open => "open",
+            Mark.List => "list",
+            Mark.Archive => "archive",
+            Mark.Path => "path",
+            Mark.Properties => "properties",
+            Mark.Shortcut => "shortcut",
+            Mark.Desktop => "desktop",
+            Mark.Star => "star",
+            Mark.Grid => "grid",
+            Mark.Sort => "sort",
+            Mark.Refresh => "refresh",
+            Mark.Undo => "undo",
+            Mark.New => "new",
+            Mark.Apps => "apps",
+            Mark.Gear => "gear",
+            Mark.Terminal => "terminal",
+            Mark.Folder => "folder",
+            Mark.File => "file",
             _ => throw new System.ArgumentOutOfRangeException(nameof(v), v, "not a Mark"),
         };
     }
@@ -603,7 +651,7 @@ namespace Kovalen.Kui
     public static class KuiCatalog
     {
         public const int Version = 1;
-        public const int VersionMinor = 6;
+        public const int VersionMinor = 11;
         /// <summary>The elements this binding describes, by their catalogue names.</summary>
         public static readonly string[] Offered =
         {

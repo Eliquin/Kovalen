@@ -16,7 +16,8 @@
  *   +-----------------------------+--------------------------------------+
  *
  * THE PIECES
- *   wav.c       the WAV reader (strict: files are outside data) and writer
+ *   lib/wav.c   the WAV reader, shared with Music (include/wav.h: the
+ *               formats, the strict walk, the 96 kHz filter) and writer
  *   model.c     recording, playing, the list of recordings, saving; it
  *               knows nothing of windows - selftest.c drives it headless
  *               through a fake microphone and a fake speaker
@@ -24,13 +25,23 @@
  *   selftest.c  `recorder --selftest`, with golden pictures
  *
  * RECORDING. 48 kHz, 16-bit, mono (what a voice needs; abi/audio.h's
- * capture stream converts) into memory, at most RECORDER_MAX_SECONDS;
- * Stop writes it to the recordings folder (~/Recordings) as
- * "Recording N.wav", with a safe save (file_save_*: a power cut leaves
- * the old file or the whole new one, docs/SAFE_SAVING.md). The level
+ * capture stream converts), streamed to the disk as it comes (struct
+ * rec_take, K665), at most RECORDER_MAX_FRAMES (12 hours: what a WAV
+ * file's sizes can say). It goes into the recordings folder
+ * (~/Recordings) as "Recording N.wav", made the safe save's way
+ * (docs/SAFE_SAVING.md): a temporary name until Stop, sizes written and
+ * synced every 10 s; a crash or power cut leaves a file the next start
+ * finishes as a recording (rec_init), a full disk stops the take and
+ * keeps what was written. Without a folder the take goes to /tmp and
+ * waits for Save as. The level
  * meter is the stream's own peak (the kernel's); the time is the frames
  * read, not a clock. Pausing keeps the stream open (the indicator still
  * shows it: the person sees the microphone is held) but drops what comes.
+ *
+ * PLAYING. From the file, a block at a time (rec_sound_read): any WAV
+ * that wav.h plays, 16-bit stereo or mono out, files above 48 kHz
+ * filtered down to a half or a quarter of their rate. Save as copies the
+ * file as it is (rec_copy_sound): nothing is lost to the 16-bit output.
  *
  * PERMISSION. The first time, the kernel refuses (-EACCES) and the app
  * asks (AUDIO_MIC_ASK): the system shows its own window, the person
@@ -52,7 +63,10 @@
 #include "wav.h"
 
 #define RECORDER_RATE         48000u
-#define RECORDER_MAX_SECONDS  (30u * 60)          /* 30 minutes: 165 MiB    */
+/* The most a take holds: what a WAV file's 32-bit sizes can say, 12 h
+ * 25 min at 48 kHz 16-bit mono. */
+#define RECORDER_MAX_FRAMES   ((size_t)(WAV_WRITE_DATA_MAX / 2))
+#define RECORDER_SYNC_FRAMES  (RECORDER_RATE * 10)  /* sizes written, synced: 10 s */
 #define RECORDER_LIST_MAX     200
 #define RECORDER_NAME_MAX     64                  /* a recording's name     */
 #define RECORDER_READ_FRAMES  4800                /* 100 ms per read        */
@@ -108,14 +122,32 @@ struct rec_item {
     int64_t  modified;
 };
 
-/* A sound in memory: what was recorded, or a file opened. */
+/* What is being recorded: streamed into its file as it comes (K665).
+ * The file is the safe save's temporary one, "NAME.wav.kvsave-PID-N"
+ * next to where it goes; every RECORDER_SYNC_FRAMES its header gets the
+ * sizes so far and it is synced, so a crash or power cut leaves a WAV
+ * that plays up to the last sync - and the next start finishes it
+ * (rec_init: "recovered"). Stop writes the final sizes, syncs and gives
+ * it its name. */
+struct rec_take {
+    struct file_save save;                  /* save.handle: -1 when none  */
+    size_t   frames;                        /* written whole              */
+    size_t   synced;                        /* in the header, synced      */
+    char     name[RECORDER_NAME_MAX];       /* what it will be called     */
+    bool     temporary;                     /* /tmp: no recordings folder */
+    int      write_error;                   /* the disk failed: stop      */
+};
+
+/* The sound chosen for playing: a WAV file, kept open and read as it
+ * plays (a long or 96 kHz file is never held whole in memory). */
 struct rec_sound {
-    int16_t *samples;
-    size_t   frames;
-    size_t   capacity;                      /* frames                     */
-    uint32_t channels, rate;
+    int      handle;                        /* the file; -1 none          */
+    struct wav_info wav;                    /* its format (wav_parse)     */
+    size_t   frames;                        /* as played: rate / factor   */
+    uint32_t channels, rate;                /* as played                  */
+    bool     temporary;                     /* ours in /tmp: deleted when let go */
     char     name[RECORDER_NAME_MAX];       /* "" none                    */
-    char     path[FILE_PATH_MAX];           /* where it is ("" not saved) */
+    char     path[FILE_PATH_MAX];           /* where it is                */
 };
 
 struct recorder {
@@ -125,7 +157,7 @@ struct recorder {
     enum rec_state state;
     int      capture;                       /* handle, or -1              */
     int      peak;                          /* the meter, 0..32767        */
-    struct rec_sound take;                  /* recording now              */
+    struct rec_take take;                   /* recording now              */
     struct rec_sound sound;                 /* chosen, for playing        */
     /* Playing */
     int      play;                          /* handle, or -1              */
@@ -158,12 +190,19 @@ int  rec_stop(struct recorder *r);                      /* and save        */
 void rec_tick(struct recorder *r, uint64_t now_ms);
 void rec_refresh_list(struct recorder *r);
 int  rec_choose(struct recorder *r, int index);         /* load for playing */
+/* Choose the WAV file open as `handle` (at `path`) for playing; on
+ * success the Recorder keeps the handle (closed when the sound is let
+ * go), on failure the caller still has it. */
 int  rec_load_file(struct recorder *r, int handle, const char *path);
 int  rec_play(struct recorder *r);                      /* play / pause    */
 void rec_seek(struct recorder *r, size_t frame);
 int  rec_rename(struct recorder *r, int index, const char *name);
 int  rec_delete(struct recorder *r, int index);
-int  rec_write_wav(const struct rec_sound *s, int handle);
+/* `count` frames from `first` of the sound as played (16-bit, its
+ * channels, at s->rate): how many (fewer at the end), or an error. */
+long rec_sound_read(struct rec_sound *s, size_t first, size_t count, int16_t *out);
+/* Save as: the chosen file, byte for byte, into `handle`. */
+int  rec_copy_sound(const struct rec_sound *s, int handle);
 bool rec_name_ok(const char *name);
 void rec_time_text(uint64_t frames, uint32_t rate, bool tenths, char *out, size_t size);
 void rec_notice(struct recorder *r, bool error, const char *format, ...) PRINTF_FORMAT(3, 4);

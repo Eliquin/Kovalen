@@ -268,13 +268,13 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK_EQ(vault_test_setup("ktvault", "wrong", NULL, recovery, hear, &heard), -EACCES);
     uint64_t start = timer_uptime_ms();
     int err = vault_test_setup("ktvault", ROOT_PW, NULL, recovery, hear, &heard);
-    KCHECK_EQ(err, 0);
     klog_info("vault test: set up in %lu ms, %d lines of progress", timer_uptime_ms() - start,
               heard.lines);
-    if (err != 0) {
+    /* The disk goes before the check: KCHECK returns at once, and a disk
+     * left behind fails every later test that makes one by this name. */
+    if (err != 0)
         drop_disk(&disk);
-        return;
-    }
+    KCHECK_EQ(err, 0);
     KCHECK(heard.switched && heard.lines >= 5);
     KCHECK_EQ(strlen(recovery), 39u);
     KCHECK_EQ(vault_test_setup("ktvault", ROOT_PW, NULL, recovery, NULL, NULL), -EEXIST);
@@ -510,11 +510,14 @@ static void one_cut(struct ktest_context *ktest_ctx, uint64_t cut, struct cut_ma
     char recovery[CRYPT_RECOVERY_TEXT];
     int err = vault_test_setup("ktvault", ROOT_PW, FATM, recovery, mark, marks);
     secure_zero(recovery, sizeof recovery);
-    if (cut == UINT64_MAX)
-        KCHECK_EQ(err, 0);
 
-    /* The power is gone: all that was in memory with it. */
+    /* The power is gone: all that was in memory with it. A setup refused
+     * when the whole of it should run is a failure, said at the end like
+     * the others: a KCHECK here would return with both disks registered
+     * (with the cut writes) and the FAT32 disk mounted under /tmp. */
     int failed = 0, why = 0;
+    if (cut == UINT64_MAX && err != 0)
+        failed = -1, why = 514;
     if (vault_test_forget() != 0)
         failed = -1, why = 493;
     storage_unmount(FATM);
@@ -985,12 +988,11 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     KCHECK_EQ(one_partition("ktvrel", 18), 0);
     int err = vault_test_setup("ktvrelp1", ROOT_PW, NULL, recovery, NULL, NULL);
     secure_zero(recovery, sizeof recovery);
-    KCHECK_EQ(err, 0);
-    if (err != 0) {
+    if (err != 0) {                     /* cleaned up first: KCHECK returns */
         block_remove_partitions(disk);
         drop_disk(&disk);
-        return;
     }
+    KCHECK_EQ(err, 0);
     KCHECK_EQ(put(HOME_PATH "/root/kept.txt", "kept through the release"), 0);
 
     /* In use: its disk can't be repartitioned. */
@@ -1273,6 +1275,10 @@ KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
     /* The setup runs in the background; its status hands the key once. */
     r = homes_req("ktvhsp1", ROOT_PW);
     int err = keepfiles_setup_partition(&r, &root);
+    if (err != 0) {                     /* cleaned up first: KCHECK returns */
+        block_remove_partitions(disk);
+        drop_disk(&disk);
+    }
     KCHECK_EQ(err, 0);
     struct disk_keep_status job;
     memset(&job, 0, sizeof job);

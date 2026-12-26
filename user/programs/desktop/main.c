@@ -31,6 +31,9 @@
  *     program can't fill our handle table.
  */
 #include "desktop.h"
+#include "fileops/fileops.h"
+#include "app_catalog.h"
+#include "kui/kui.h"
 #include "golden.h"
 #include "desktop_prefs.h"
 #include "startup.h"
@@ -247,6 +250,9 @@ static void client_remove(struct client *c)
     }
     tray_client_gone(c);
     dnd_client_gone(c);
+    vkeys_client_gone(c);
+    magnify_client_gone(c);         /* the lens goes with its program */
+    snip_client_gone(c);            /* and a capture it asked for */
     portal_client_gone(c->pid);
     handle_close(c->port);
     doomed[c - clients] = false;
@@ -373,18 +379,83 @@ static void terminate(char *field, size_t size)
     field[size - 1] = '\0';
 }
 
+/* A program asked for more window pixels than its budget allows: said
+ * in the log once per program (a program that keeps asking can't fill
+ * the log), with how much it holds. */
+/* Accounts whose budget's refusal is in the log already: once per
+ * account while the desktop runs. A ring: past ACCOUNTS_TOLD different
+ * accounts refused, the oldest may be logged again (bounded either way). */
+#define ACCOUNTS_TOLD 32
+static uint32_t accounts_told[ACCOUNTS_TOLD];
+static unsigned accounts_told_count, accounts_told_next;
+
+static bool account_told(uint32_t uid)
+{
+    for (unsigned i = 0; i < accounts_told_count; i++)
+        if (accounts_told[i] == uid)
+            return true;
+    accounts_told[accounts_told_next] = uid;
+    accounts_told_next = (accounts_told_next + 1) % ACCOUNTS_TOLD;
+    if (accounts_told_count < ACCOUNTS_TOLD)
+        accounts_told_count++;
+    return false;
+}
+
+/* A program's ask refused by a budget (windows.c): logged once per
+ * program for its own, once per account for its account's. */
+static void budget_refused(struct client *c, const char *what, enum window_budget verdict)
+{
+    if (verdict == BUDGET_ACCOUNT) {
+        if (account_told(c->uid))
+            return;
+        program_log(LOG_PROBLEM, "desktop: %s of %s (pid %ld) refused: the windows of account "
+                    "%u hold %llu of %llu pixels (%d screens; wm/protocol.h WM_ACCOUNT_SCREENS)",
+                    what, c->program, (long)c->pid, (unsigned)c->uid,
+                    (unsigned long long)account_window_pixels(c->uid),
+                    (unsigned long long)account_budget_pixels(), WM_ACCOUNT_SCREENS);
+        return;
+    }
+    if (c->budget_told)
+        return;
+    c->budget_told = true;
+    program_log(LOG_PROBLEM, "desktop: %s of %s (pid %ld) refused: its windows hold %llu of "
+                "%llu pixels (%d screens; wm/protocol.h WM_PROGRAM_SCREENS)",
+                what, c->program, (long)c->pid,
+                (unsigned long long)client_window_pixels(c),
+                (unsigned long long)window_budget_pixels(), WM_PROGRAM_SCREENS);
+}
+
 static void on_create(struct client *c, struct wm_create *m)
 {
     terminate(m->title, sizeof m->title);
     terminate(m->icon, sizeof m->icon);
     if (m->width < WM_WINDOW_MIN_SIDE || m->height < WM_WINDOW_MIN_SIDE ||
         m->width > WM_WINDOW_MAX_SIDE || m->height > WM_WINDOW_MAX_SIDE ||
-        (m->flags & ~WM_FLAGS_KNOWN) != 0) {
+        (m->flags & ~WM_FLAGS_ALL) != 0) {
         send_failed(c, m->request, -EINVAL);
+        return;
+    }
+    /* A window that takes clicks without the focus is only the system's
+     * on-screen keyboard's (wm/protocol.h WM_FLAG_NO_FOCUS): a fake one
+     * could catch what the person types. */
+    if ((m->flags & WM_FLAG_NO_FOCUS) && !vkeys_may_open_no_focus(c)) {
+        send_failed(c, m->request, -EPERM);
         return;
     }
     if (c->windows >= WM_WINDOWS_PER_PROGRAM) {
         send_failed(c, m->request, -EMFILE);
+        return;
+    }
+    /* Its windows' pixels together (windows.c, the budget). */
+    enum window_budget verdict = window_budget_allows(c, NULL, m->width, m->height, m->flags,
+                                                      false);
+    if (verdict != BUDGET_FITS) {
+        budget_refused(c, "a new window", verdict);
+        send_failed(c, m->request, -EDQUOT);
+        return;
+    }
+    if (!window_slot_free(c)) {
+        send_failed(c, m->request, -ENFILE);    /* the session's table is full */
         return;
     }
     struct window *w = window_new(c, m->title, m->width, m->height, m->flags, m->icon);
@@ -397,12 +468,25 @@ static void on_create(struct client *c, struct wm_create *m)
         w->system = true;
         portal_place(c->pid, &w->frame);
         w->restore = w->frame;
+    } else if (w->flags & WM_FLAG_NO_FOCUS) {
+        /* A no-focus window (the on-screen keyboard) starts at the bottom
+         * of the work area, in the middle: out of the way of what one
+         * types into. */
+        w->frame.x = (desktop.work.w - w->frame.w) / 2 + desktop.work.x;
+        w->frame.y = desktop.work.y + desktop.work.h - w->frame.h - 12;
+        if (w->frame.x < 0)
+            w->frame.x = 0;
+        if (w->frame.y < desktop.work.y)
+            w->frame.y = desktop.work.y;
+        w->restore = w->frame;
     }
     int err = window_show_new(w, m->request);
     if (err < 0) {
         window_destroy(w);
         send_failed(c, m->request, err);
+        return;
     }
+    vkeys_window_created(w);
 }
 
 /* The window `id`, if it belongs to c. */
@@ -447,6 +531,17 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             terminate(m->icon, sizeof m->icon);
             notify(m->title, m->body, m->icon);
         }
+        return;
+    }
+    if (h->type == WM_KEYBOARD_START) {
+        /* Settings' "Virtual keyboard", the Accessibility switch: start
+         * the system's on-screen keyboard as our child (only such a one
+         * may type: vkeys.c), or show the one running. Only the person's
+         * own program, just used by the person (vkeys.c says which rule
+         * refused, in the log); not answered. */
+        const struct wm_keyboard_start *m = data;
+        if (size == sizeof *m && m->reserved == 0)
+            (void)vkeys_keyboard_start(pid, m->how);
         return;
     }
     if (h->type == WM_LOCK) {
@@ -500,8 +595,17 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         const struct wm_fullscreen *m = data;
         struct window *w = owned(c, h->window);
         /* Not while the root dialog is up (K484): nothing covers it. */
-        if (size == sizeof *m && w != NULL && (m->on == 0 || portal_root_window() == NULL))
-            window_set_fullscreen(w, m->on != 0);
+        if (size != sizeof *m || w == NULL || (m->on != 0 && portal_root_window() != NULL))
+            break;
+        /* The whole screen is the program's ask: within its budget. */
+        if (m->on != 0 && !w->fullscreen) {
+            enum window_budget verdict = window_budget_allows(c, w, 0, 0, w->flags, true);
+            if (verdict != BUDGET_FITS) {
+                budget_refused(c, "full screen", verdict);
+                break;
+            }
+        }
+        window_set_fullscreen(w, m->on != 0);
         break;
     }
     case WM_CHOOSE_PATH:
@@ -516,10 +620,33 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     case WM_SET_SIZE: {
         const struct wm_set_size *m = data;
         struct window *w = owned(c, h->window);
-        if (size == sizeof *m && w != NULL)
-            window_set_content_size(w, m->width, m->height);
+        if (size != sizeof *m || w == NULL)
+            break;
+        enum window_budget verdict = window_budget_allows(c, w, m->width, m->height, w->flags,
+                                                          false);
+        if (verdict != BUDGET_FITS) {
+            budget_refused(c, "a bigger window", verdict);
+            break;
+        }
+        window_set_content_size(w, m->width, m->height);
         break;
     }
+    case WM_KEY_SEND:
+        if (size == sizeof(struct wm_key_send))
+            vkeys_key_send(c, data);
+        break;
+    case WM_DOCK:
+        if (size == sizeof(struct wm_dock))
+            vkeys_dock(c, data);
+        break;
+    case WM_MAGNIFY:
+        if (size == sizeof(struct wm_magnify))
+            magnify_request(c, data);
+        break;
+    case WM_SNIP:
+        if (size == sizeof(struct wm_snip))
+            snip_request(c, data);
+        break;
     case WM_MENUBAR: {
         /* Kovalen Look: kept per window, shown only while it is in the look */
         const struct wm_menubar *m = data;
@@ -656,43 +783,132 @@ static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
 }
 
 /* The menu of the empty desktop. Indexes into its items, below. */
-enum { DM_NEW_FOLDER, DM_NEW_TEXT, DM_PASTE, DM_SEPARATOR_ICONS, DM_SORT_NAME, DM_ALIGN,
-       DM_SEPARATOR0, DM_FILES, DM_TERMINAL, DM_TASKMGR, DM_RUN, DM_SEPARATOR1,
-       DM_SHOW_DESKTOP, DM_REFRESH, DM_SEPARATOR2, DM_PROPERTIES, DM_ABOUT, DM_COUNT };
+/* The empty desktop's right-click menu (the owner's design, 25 December
+ * 2026: the reference's order, our look): what `chosen` gets. Apps of the
+ * Open > menu come as DM_APP + their index in apps[]. */
+enum { DM_NONE, DM_ALIGN, DM_SHOW_DESKTOP, DM_SORT_NAME, DM_SORT_DATE, DM_SORT_TYPE,
+       DM_SORT_SIZE, DM_REFRESH, DM_PASTE, DM_NEW_FOLDER, DM_NEW_TEXT, DM_SETTINGS,
+       DM_TERMINAL, DM_ALL_APPS, DM_APP = 1000 };
 
-/* The catalog entry that starts `program`, or -1. */
-static int app_for_program(const char *program)
-{
-    for (int i = 0; i < app_count; i++)
-        if (apps[i].program != NULL && strcmp(apps[i].program, program) == 0 &&
-            apps[i].argument == NULL)
-            return i;
-    return -1;
-}
 
-static void desktop_menu_chosen(int index, void *context)
+static void desktop_menu_chosen(int id, void *context)
 {
     (void)context;
-    switch (index) {
+    if (id >= DM_APP && id < DM_APP + app_count) {
+        app_launch(id - DM_APP, NULL);
+        return;
+    }
+    switch (id) {
+    case DM_ALIGN:        icons_align(); break;
+    case DM_SHOW_DESKTOP: windows_show_desktop(); break;
+    case DM_SORT_NAME:    icons_sort(SORT_NAME); break;
+    case DM_SORT_DATE:    icons_sort(SORT_DATE); break;
+    case DM_SORT_TYPE:    icons_sort(SORT_TYPE); break;
+    case DM_SORT_SIZE:    icons_sort(SORT_SIZE); break;
+    case DM_REFRESH:      icons_init(); damage_all(); break;
+    case DM_PASTE:        icons_paste(); break;
     case DM_NEW_FOLDER:   icons_new_item(true); break;
     case DM_NEW_TEXT:     icons_new_item(false); break;
-    case DM_PASTE:        icons_paste(); break;
-    case DM_SORT_NAME:    icons_sort_by_name(); break;
-    case DM_ALIGN:        icons_align(); break;
-    case DM_FILES:        app_launch(app_for_program("files"), NULL); break;
-    case DM_TERMINAL:     app_launch(app_for_program("terminal"), NULL); break;
-    case DM_TASKMGR:      app_launch(app_for_program("taskmgr"), NULL); break;
-    case DM_RUN:          run_dialog_open(); break;
-    case DM_SHOW_DESKTOP: windows_show_desktop(); break;
-    case DM_REFRESH:      icons_init(); damage_all(); break;
-    case DM_PROPERTIES:
-        /* "Computer": every volume, the root's permissions. */
-        if (program_launch("files --properties /") < 0)
-            message_box("Properties", "The Properties window couldn't be opened.", "info");
+    case DM_SETTINGS:     app_launch(app_index_of("settings"), NULL); break;
+    case DM_TERMINAL: {
+        /* The Terminal, in the desktop's folder (its own home without one). */
+        const char *folder = icons_folder();
+        app_launch(app_index_of("terminal"), folder);
         break;
-    case DM_ABOUT:        about_open(); break;
+    }
+    case DM_ALL_APPS:     main_menu_toggle(); break;
     default:              break;
     }
+}
+
+/* The picture beside a category in Open >: one of its own apps' look. */
+static const char *category_icon(enum app_category c)
+{
+    switch (c) {
+    case APP_CATEGORY_SYSTEM:      return "taskmgr";
+    case APP_CATEGORY_MEDIA:       return "music";
+    case APP_CATEGORY_OFFICE:      return "notepad";
+    case APP_CATEGORY_ACCESSORIES: return "snip";
+    default:                       return NULL;     /* games: the apps mark */
+    }
+}
+
+/* Open >: each category that has apps, with its apps in the catalogue's
+ * order, then All apps... (the Start menu or the launcher). Fills `out`
+ * (APP_CATEGORY_COUNT + 2 rows at most) from the static tables below. */
+static int open_menu_items(struct menu_item *out)
+{
+    static struct menu_item per[APP_CATEGORY_COUNT][MENU_MAX];
+    static const enum app_category order[] = { APP_CATEGORY_SYSTEM, APP_CATEGORY_MEDIA,
+                                               APP_CATEGORY_OFFICE, APP_CATEGORY_ACCESSORIES,
+                                               APP_CATEGORY_GAMES };
+    int counts[APP_CATEGORY_COUNT] = { 0 };
+    for (int i = 0; i < app_count; i++) {
+        /* Run... and About Kovalen are the desktop's own, not apps */
+        if (apps[i].program == NULL || apps[i].category >= APP_CATEGORY_COUNT)
+            continue;
+        int c = apps[i].category;
+        if (counts[c] < MENU_MAX)
+            per[c][counts[c]++] = (struct menu_item){ .label = apps[i].name,
+                                                      .icon = apps[i].icon, .id = DM_APP + i };
+    }
+    int n = 0;
+    for (size_t k = 0; k < sizeof order / sizeof order[0]; k++) {
+        enum app_category c = order[k];
+        if (counts[c] == 0)
+            continue;
+        out[n++] = (struct menu_item){ .label = app_category_title(c), .icon = category_icon(c),
+                                       .mark = category_icon(c) == NULL ? KUI_MARK_APPS : 0,
+                                       .sub = per[c], .sub_count = counts[c], .id = DM_NONE };
+    }
+    out[n++] = (struct menu_item){ .label = NULL };
+    out[n++] = (struct menu_item){ .label = "All apps...", .id = DM_ALL_APPS };
+    return n;
+}
+
+void desktop_menu_open(int32_t x, int32_t y)
+{
+    bool icons = icons_available();
+    enum sort_key by = icons_sort_key();
+    const struct menu_item view[] = {
+        { .label = "Align icons to grid", .mark = KUI_MARK_GRID, .disabled = !icons,
+          .id = DM_ALIGN },
+        { .label = "Show desktop", .mark = KUI_MARK_DESKTOP, .keys = "Super+D",
+          .id = DM_SHOW_DESKTOP },
+    };
+    const struct menu_item sort[] = {
+        { .label = "Name", .chosen = by == SORT_NAME, .disabled = !icons, .id = DM_SORT_NAME },
+        { .label = "Date modified", .chosen = by == SORT_DATE, .disabled = !icons,
+          .id = DM_SORT_DATE },
+        { .label = "Type", .chosen = by == SORT_TYPE, .disabled = !icons, .id = DM_SORT_TYPE },
+        { .label = "Size", .chosen = by == SORT_SIZE, .disabled = !icons, .id = DM_SORT_SIZE },
+    };
+    const struct menu_item fresh[] = {
+        { .label = "Folder", .mark = KUI_MARK_FOLDER, .keys = "Ctrl+Shift+N", .disabled = !icons,
+          .id = DM_NEW_FOLDER },
+        { .label = "Text file", .mark = KUI_MARK_FILE, .disabled = !icons, .id = DM_NEW_TEXT },
+    };
+    struct menu_item open[APP_CATEGORY_COUNT + 2];
+    int open_count = open_menu_items(open);
+    const struct menu_item items[] = {
+        { .label = "View", .mark = KUI_MARK_GRID, .sub = view, .sub_count = 2 },
+        { .label = "Sort by", .mark = KUI_MARK_SORT, .sub = sort, .sub_count = 4,
+          .disabled = !icons },
+        { .label = "Refresh", .mark = KUI_MARK_REFRESH, .keys = "F5", .disabled = !icons,
+          .id = DM_REFRESH },
+        { .label = NULL },
+        { .label = "Paste", .mark = KUI_MARK_PASTE, .keys = "Ctrl+V",
+          .disabled = !icons || !icons_can_paste(), .id = DM_PASTE },
+        { .label = "New", .mark = KUI_MARK_NEW, .sub = fresh, .sub_count = 2,
+          .disabled = !icons },
+        { .label = NULL },
+        { .label = "Open", .mark = KUI_MARK_APPS, .sub = open, .sub_count = open_count },
+        { .label = "Settings", .mark = KUI_MARK_GEAR, .id = DM_SETTINGS },
+        { .label = NULL },
+        { .label = "Open in Terminal", .mark = KUI_MARK_TERMINAL, .id = DM_TERMINAL },
+    };
+    menu_open(x, y, false, items, (int)(sizeof items / sizeof items[0]), desktop_menu_chosen,
+              NULL);
 }
 
 /* The pointer's shape at (x, y): arrows on the bar and pop-ups, else
@@ -721,9 +937,19 @@ void cursor_refresh(void)
 static void on_pointer(const struct input_event *e)
 {
     desktop.buttons = e->buttons;
+    vkeys_pointer(e);                   /* the person's pointer on the keyboard? */
     bool pressed = (e->changed & e->buttons) != 0;
+    if (pressed) {
+        desktop.person_pressed = true;  /* WM_KEYBOARD_START's "the person asked" */
+        desktop.person_pressed_at = desktop.now;
+    }
     desktop.closed_by_press = POPUP_NONE;
 
+    /* Snip's capture screen takes all of the pointer until it ends. */
+    if (snip_pointer(e)) {
+        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
+        return;
+    }
     /* A drag of files takes all of the pointer until it ends (dnd.c). */
     if (dnd_active()) {
         dnd_pointer(e);
@@ -784,27 +1010,7 @@ static void on_pointer(const struct input_event *e)
         } else if ((e->changed & BUTTON_RIGHT) &&
                    !(e->buttons & BUTTON_RIGHT)) {
             /* Right-click on the empty desktop. */
-            bool icons = icons_available();
-            struct menu_item items[DM_COUNT] = {
-                [DM_NEW_FOLDER]   = { "New folder", !icons, false },
-                [DM_NEW_TEXT]     = { "New text file", !icons, false },
-                [DM_PASTE]        = { "Paste", !icons || !icons_can_paste(), false },
-                [DM_SEPARATOR_ICONS] = { NULL, false, false },
-                [DM_SORT_NAME]    = { "Sort by name", !icons, false },
-                [DM_ALIGN]        = { "Align to grid", !icons, false },
-                [DM_SEPARATOR0]   = { NULL, false, false },
-                [DM_FILES]        = { "Open Files", false, true },
-                [DM_TERMINAL]     = { "Open terminal", false, false },
-                [DM_TASKMGR]      = { "Task Manager", false, false },
-                [DM_RUN]          = { "Run...", false, false },
-                [DM_SEPARATOR1]   = { NULL, false, false },
-                [DM_SHOW_DESKTOP] = { "Show desktop", false, false },
-                [DM_REFRESH]      = { "Refresh", false, false },
-                [DM_SEPARATOR2]   = { NULL, false, false },
-                [DM_PROPERTIES]   = { "Computer properties", false, false },
-                [DM_ABOUT]        = { "About Kovalen", false, false },
-            };
-            menu_open(e->x, e->y, false, items, DM_COUNT, desktop_menu_chosen, NULL);
+            desktop_menu_open(e->x, e->y);
         }
     }
 cursor:
@@ -820,6 +1026,23 @@ static void on_key(const struct input_event *e)
 {
     desktop.modifiers = e->modifiers;
     bool press = e->action != KEY_ACTION_RELEASE;   /* press or repeat */
+    if (e->action == KEY_ACTION_PRESS) {
+        desktop.person_pressed = true;  /* WM_KEYBOARD_START's "the person asked" */
+        desktop.person_pressed_at = desktop.now;
+    }
+
+    /* The media keys (K541; abi/input.h MEDIA KEYS) are past v1's
+     * KEY_COUNT: a program built against v1 may size a table by it, so
+     * none of them ever goes to a window. The volume keys are the
+     * desktop's (volume.c); the track keys go nowhere until a media
+     * session says which app plays (PLAN.md K541). */
+    if (e->key >= KEY_COUNT) {
+        (void)volume_media_key(e);
+        return;
+    }
+    /* Snip's capture screen takes every key but Super+L (snip.c). */
+    if (snip_key(e))
+        return;
 
     /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
@@ -873,6 +1096,19 @@ static void on_key(const struct input_event *e)
         case KEY_F:
             stats_overlay_toggle();     /* frame times in the corner */
             return;
+        case KEY_S:
+            /* Super+Shift+S: Snip, to take a snip now (snip.c). */
+            if (!(e->modifiers & MOD_SHIFT))
+                break;
+            popup_close();
+            snip_start();
+            return;
+        case KEY_ESCAPE:
+            /* The Magnifier's lens away at once, whatever has the keys
+             * (protocol.h, THE MAGNIFIER); otherwise Esc as always. */
+            if (magnify_person_off())
+                return;
+            break;
         case KEY_UP:
             if (w != NULL && !w->maximized && (w->flags & WM_FLAG_RESIZABLE))
                 window_toggle_maximize(w);
@@ -972,6 +1208,8 @@ static void prefs_load(void)
         if (err < 0)
             printf("desktop: can't switch to the keyboard layout '%s': %s\n", layout,
                    error_name(err));
+        else
+            vkeys_layout_changed();     /* the on-screen keys follow now (K788) */
     }
 }
 
@@ -1124,7 +1362,9 @@ static int start_up(void)
         printf("desktop: can't open the screen: %s\n", error_name(err));
         return err;
     }
-    desktop.input = input_open();
+    /* With the media keys (K541): the desktop handles them itself and
+     * never hands them to a window (on_key). */
+    desktop.input = input_open_flags(INPUT_OPEN_MEDIA_KEYS);
     if (desktop.input < 0) {
         gfx_display_close(&desktop.display);
         struct input_explain why;
@@ -1319,6 +1559,9 @@ int main(int argc, char **argv)
         t = dialogs_tick();
         if (t < timeout)
             timeout = t;
+        t = snip_tick();
+        if (t < timeout)
+            timeout = t;
         if (desktop.now >= next_reap) {
             apps_reap();
             portal_reap();
@@ -1331,6 +1574,10 @@ int main(int argc, char **argv)
         /* The root dialog holds the screen while it is up (K484): each
          * pass, after whatever the last batch of messages changed. */
         portal_root_guard();
+        /* The on-screen keyboard is told where its keys go now (only
+         * when that changed), and keys it held for a window that lost
+         * them are let go (vkeys.c). */
+        vkeys_tick();
         if (next_reap - desktop.now < timeout)
             timeout = next_reap - desktop.now;
         /* Settings changed by `config set desktop ...` (or Notepad) show

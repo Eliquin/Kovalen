@@ -33,4 +33,21 @@ bool rtc_aligned(void);
 void rtc_test_stuck(bool stuck);
 bool rtc_test_align_once(uint64_t *polls);
 
+/* K589: how the alignment is doing. `last_move_ms`: how far the last
+ * re-anchor moved the second boundary from where the anchor before it
+ * predicted (the timer's drift against the chip, plus up to the 5 ms a
+ * usable look may be late); `late_looks`: changes of second not used
+ * because the looks around them were too far apart. */
+struct rtc_align_report {
+    bool aligned;
+    int64_t last_move_ms;
+    uint64_t late_looks;
+};
+void rtc_align_report(struct rtc_align_report *out);
+
+/* Tests: the next look of an alignment pass takes `ms` longer, between
+ * reading the chip and noting the time (a thread preempted inside
+ * rtc_read, or a busy machine's late wake-up). */
+void rtc_test_delay_next_look(uint64_t ms);
+
 #endif

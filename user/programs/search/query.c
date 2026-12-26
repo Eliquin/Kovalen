@@ -28,7 +28,7 @@ static inline int fold(int c)
     return fold_table[(uint8_t)c];
 }
 
-int name_compare(const char *a, const char *b)
+int search_name_compare(const char *a, const char *b)
 {
     for (;; a++, b++) {
         int x = fold((unsigned char)*a), y = fold((unsigned char)*b);
@@ -215,7 +215,7 @@ static bool term_match(const struct term *t, const char *name, const char *path,
         if (t->alt_count == 0)
             return ext[0] == '\0';
         for (int i = 0; i < t->alt_count; i++)
-            if (name_compare(ext, t->alts[i]) == 0)
+            if (search_name_compare(ext, t->alts[i]) == 0)
                 return true;
         return false;
     }
@@ -447,14 +447,14 @@ static int compare_slow(const struct index *ix, uint32_t a, uint32_t b, enum col
         char p[SEARCH_PATH_MAX], r[SEARCH_PATH_MAX];
         index_folder(ix, a, p, sizeof p);
         index_folder(ix, b, r, sizeof r);
-        c = name_compare(p, r);
+        c = search_name_compare(p, r);
         break;
     }
     default:
         break;
     }
     if (c == 0)
-        c = name_compare(index_name(ix, a), index_name(ix, b));
+        c = search_name_compare(index_name(ix, a), index_name(ix, b));
     return c;
 }
 

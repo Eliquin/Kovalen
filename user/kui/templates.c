@@ -723,10 +723,16 @@ static const struct kui_setter quiet_label[] = {
     { .kind = KUI_ROW, .depth = 2,                                                   \
       .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,   \
                      .gap = 3, .pad = { .right = (end_pad) }) }
+/* The leading column: the check mark while checked, and (1.11) the item's
+ * own .mark, an icon, in the same 22 points (a menu sets one or the other) */
 #define MENU_CHECK                                                                   \
-    { .kind = KUI_MARK, .depth = 3,                                                  \
-      .props = PROPS(.width = KUI_FIXED(22), .height = KUI_GROW, .mark = KUI_MARK_CHECK), \
-      SETTERS(menu_check) }
+    { .kind = KUI_STACK, .depth = 3,                                                 \
+      .props = PROPS(.width = KUI_FIXED(22), .height = KUI_GROW) },                  \
+    { .kind = KUI_MARK, .depth = 4,                                                  \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .mark = KUI_MARK_CHECK), \
+      SETTERS(menu_check) },                                                         \
+    { .kind = KUI_MARK, .depth = 4, .show = KUI_SHOW_MARK, .bind = B(KUI_PR_COLOR),  \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW) }
 #define MENU_LABEL                                                                   \
     { .kind = KUI_TEXT, .depth = 3, .source = KUI_SRC_LABEL,                         \
       .bind = B(KUI_PR_COLOR) | B(KUI_PR_FONT), .props = PROPS(.width = KUI_GROW) }

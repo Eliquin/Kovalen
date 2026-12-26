@@ -122,7 +122,7 @@ static int show(void)
             return 0;
         }
         json_array(&c, "keys_down");
-        for (uint16_t key = 1; key < KEY_COUNT; key++)
+        for (uint16_t key = 1; key < KEY_CODE_END; key++)
             if ((s.keys_down[key / 64] >> (key % 64)) & 1)
                 json_string(&c, NULL, key_name(key));
         json_end_array(&c);
@@ -153,7 +153,7 @@ static int show(void)
     }
     command_print(&c, "Keys down:");
     bool any = false;
-    for (uint16_t key = 1; key < KEY_COUNT; key++) {
+    for (uint16_t key = 1; key < KEY_CODE_END; key++) {
         if ((s.keys_down[key / 64] >> (key % 64)) & 1) {
             command_print(&c, " %s", key_name(key));
             any = true;

@@ -8,25 +8,25 @@ void micask_init(struct micask *m, const struct audio_mic_question *q)
 {
     int (*answer)(uint32_t, unsigned) = m->answer;
     bool camera = m->camera;
+    const struct app_catalog *catalog = m->catalog;
     memset(m, 0, sizeof *m);
     m->answer = answer;
     m->camera = camera;
+    m->catalog = catalog;
     m->q = *q;
     /* The kernel's copy: still, never trust a string to be ended. */
     m->q.subject[sizeof m->q.subject - 1] = '\0';
     m->q.program[sizeof m->q.program - 1] = '\0';
     /* The headline names what the kernel verified - the subject - never
      * the program's own name (q.program: argv[0], which whoever started
-     * it chose, so it could claim to be anything). */
+     * it chose, so it could claim to be anything): as the Applications
+     * list does - a system program's title, an installed app's title
+     * unless it is a built-in app's or another app's, else the installed
+     * name (app_catalog_subject_name; the owner's option B, K670). The
+     * verified line below still says which installed app it is. */
     const char *s = m->q.subject;
-    const char *name = s;
-    if (strncmp(s, "app:", 4) == 0 || strncmp(s, "bin:", 4) == 0) {
-        name = s + 4;
-    } else if (strncmp(s, "path:", 5) == 0) {
-        const char *slash = strrchr(s + 5, '/');
-        name = slash != NULL && slash[1] != '\0' ? slash + 1 : s + 5;
-    }
-    snprintf(m->who, sizeof m->who, "\"%s\" wants to use the %s", name,
+    app_catalog_subject_name(m->catalog, s, m->name, sizeof m->name);
+    snprintf(m->who, sizeof m->who, "\"%s\" wants to use the %s", m->name,
              camera ? "camera" : "microphone");
     if (strncmp(s, "app:", 4) == 0)
         snprintf(m->kind, sizeof m->kind, "The installed app \"%s\"", s + 4);
@@ -157,4 +157,11 @@ void micask_view(kui_ui *ui, const void *state, void *user)
             }
         }
     }
+}
+
+void micask_window_title(const struct micask *m, char *out, size_t size)
+{
+    /* The verified subject's name, as the headline's - never q.program
+     * (argv[0], which whoever started the program chose; K670 review). */
+    snprintf(out, size, "%s - %s", m->camera ? "Camera" : "Microphone", m->name);
 }

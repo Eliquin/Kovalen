@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 6             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 11            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -550,8 +550,40 @@ enum kui_mark {
     KUI_MARK_HALO,                      /* a 2-point ring, as big as fits (a
                                            chosen swatch)                     */
     KUI_MARK_PLUS,                      /* 1.1 (TK7): a + (a new tab)         */
+    KUI_MARK_CLOCK,                     /* 1.10: a clock face (a recent entry) */
+    /* 1.11: the line icons of menus and tool rows (cut, copy, ...). They
+     * keep their size (14 points) whatever their box, like the check. */
+    KUI_MARK_CUT,                       /* scissors                           */
+    KUI_MARK_COPY,                      /* two pages                          */
+    KUI_MARK_PASTE,                     /* a clipboard                        */
+    KUI_MARK_RENAME,                    /* a text box and its caret           */
+    KUI_MARK_TRASH,                     /* a bin                              */
+    KUI_MARK_OPEN,                      /* a box and an arrow out of it       */
+    KUI_MARK_LIST,                      /* three rows (open with: a choice)   */
+    KUI_MARK_ARCHIVE,                   /* a box with a zip down it           */
+    KUI_MARK_PATH,                      /* a box with slashes (a path)        */
+    KUI_MARK_PROPERTIES,                /* a page of lines                    */
+    KUI_MARK_SHORTCUT,                  /* a tile and its curved arrow        */
+    KUI_MARK_DESKTOP,                   /* a screen on its stand              */
+    KUI_MARK_STAR,                      /* a five-pointed star's outline      */
+    KUI_MARK_GRID,                      /* four squares (a view)              */
+    KUI_MARK_SORT,                      /* an arrow up and an arrow down      */
+    KUI_MARK_REFRESH,                   /* a ring nearly closed, an arrowhead */
+    KUI_MARK_UNDO,                      /* a curve back, an arrowhead         */
+    KUI_MARK_NEW,                       /* a + in a ring                      */
+    KUI_MARK_APPS,                      /* four rings (apps)                  */
+    KUI_MARK_GEAR,                      /* a cog (settings)                   */
+    KUI_MARK_TERMINAL,                  /* a window with a prompt             */
+    KUI_MARK_FOLDER,                    /* a folder's outline                 */
+    KUI_MARK_FILE,                      /* a page with a turned corner        */
     KUI_MARK_COUNT
 };
+
+/* 1.11: draw a mark into any surface (a program's own drawing, the
+ * desktop's menus): centred in `box`, `color` 0xAARRGGBB, at `scale`
+ * percent (100 to 400; others are clamped). Nothing for a bad mark. */
+void kui_mark_draw(struct gfx_surface *s, struct gfx_rect box, enum kui_mark which,
+                   uint32_t color, uint32_t scale);
 
 /* ------------------------------------------------- styles and states -- */
 
@@ -1344,6 +1376,18 @@ enum kui_drop_phase {
 /* 1.2: a frame is coming (kui_frames): source PROGRAM, .value the
  * monotonic nanoseconds at which the frame drawn now reaches the screen. */
 #define KUI_WHAT_FRAME     31
+/* 1.8: an on-screen keyboard's window (kui_keyboard_window) was told
+ * where its keys go: .raw is the platform's record (Kovalen: struct
+ * wm_keys_info, wm/wm.h), .value its reason (0: keys go to a window). */
+#define KUI_WHAT_KEY_TARGET 32
+/* 1.9: the Magnifier's lens (kui_magnifier) as the platform shows it:
+ * .raw is its record (Kovalen: struct wm_magnifier_info, wm/wm.h),
+ * .value its reason (0: as asked). */
+#define KUI_WHAT_MAGNIFIER  33
+/* 1.9: a snip the person took, or why none (kui_snipper): .raw is its
+ * record (Kovalen: struct wm_snip_info, wm/wm.h; its pixels valid only
+ * during update - copy them), .value its result (0: taken). */
+#define KUI_WHAT_SNIP       34
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1518,7 +1562,10 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
 /* Set a slider (the one action with a value): as if the person moved it
  * to `value` (clamped to its range and step). Also a splitter's size, a
  * list's item, a calendar's date and a share bar's share (its place;
- * -ERANGE past its shares). 0; -ENOENT; -EPERM disabled; -ENOSYS not one
+ * -ERANGE past its shares). K566 (kui 1.7): and a spin box's value, as if
+ * typed and Enter pressed - clamped to .min-.max (a time picker's without
+ * a range: 00:00-23:59, minutes) but, as typed text, not moved onto
+ * .step; -ENOMEM when its edit state can't be made. 0; -ENOENT; -EPERM disabled; -ENOSYS not one
  * of those with a .msg; -ERANGE beyond 32 bits; -ENOSPC the queue is
  * full. */
 int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,
@@ -1553,6 +1600,9 @@ int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
  *     drop-down or flyout - the pop-ups on top (above the highest dialog)
  *     only, as the pointer and the keys reach them;
  *   - then the rules every source has (disabled, no such action, ...).
+ * Before all of them (K539): in a program that runs as root, every agent
+ * action is refused (-EACCES, "agents never act in a window of a program
+ * running as root") - whatever the switch says, which can't lower it.
  * A program, the desktop or a self-test sets the switch; agents can't.
  * kui_refusal says which rule refused the last kui_act* call, in words an
  * agent can pass on to the person. */
@@ -1805,7 +1855,9 @@ int kui_save_finish(kui_app *app, uint32_t request, bool commit);
  * wm/protocol.h "ROOT WORK"): one of the system's root jobs - `action`
  * WM_ROOT_INSTALL_APP (`argument` the .kapp's absolute path),
  * WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or _DELETE_ACCOUNT (`argument`
- * the name; `option`: its data or home too). The person types root's
+ * the name; `option`: its data or home too), or (K539) WM_ROOT_RUN_PROGRAM
+ * (`argument` the command line, its program a full /bin path; started
+ * detached, so 0 means started). The person types root's
  * password in the system's window - never in the app. The answer comes
  * to update as `msg` with KUI_WHAT_CHOSEN, .x WM_CHOOSE_ROOT, .last the
  * request and .value the status only: 0 done, -ECANCELED the person said
@@ -1918,6 +1970,90 @@ int      kui_frames(kui_app *app, uint32_t msg);
 uint32_t kui_app_frames(const kui_app *app);
 int      kui_full_screen(kui_app *app, bool on);
 bool     kui_app_full_screen(const kui_app *app);
+
+/* 1.8: AN ON-SCREEN KEYBOARD (December 2026; the Virtual Keyboard,
+ * user/programs/vkeyboard; wm/protocol.h "THE ON-SCREEN KEYBOARD").
+ *
+ * kui_keyboard_window (in setup, before the window opens): the main
+ * window never takes the keys - clicking it leaves them with the window
+ * the person types into - and update gets `msg` (KUI_WHAT_KEY_TARGET)
+ * each time the platform says where keys would go or why they can't. On
+ * Kovalen only the system's own keyboard may have such a window: any
+ * other program's window is refused (-EPERM, kui_run fails), since a
+ * window that takes clicks without the keys is what a fake keyboard
+ * would need.
+ * kui_key_send: one key (a key code of abi/input.h; action as there: 1
+ * press, 0 release, 2 repeat), sent on kui_run's next turn, in order; -EAGAIN
+ * when KUI_KEYS_QUEUED wait, -EPERM without kui_keyboard_window. The
+ * desktop decides whether it is typed (only the system's own keyboard,
+ * the person present; refusals come back as KUI_WHAT_KEY_TARGET).
+ * kui_dock: keep the bottom of the screen, height_points high, for the
+ * main window (0: float again). kui_resize: ask for a new size of the
+ * main window, in points (a hint the desktop holds inside the screen).
+ * Headless (a self-test) nothing is sent: kui_app_keys_take hands the
+ * queued keys to the test, oldest first, and kui_app_dock /
+ * kui_app_resize_asked say what was asked. None is an element: no agent
+ * action reaches them, only the program's own code. */
+#define KUI_KEYS_QUEUED      64
+#define KUI_DOCK_MAX_POINTS  2048
+#define KUI_SIZE_MAX_POINTS  8192
+struct kui_key_sent {
+    uint32_t key;
+    uint32_t action;                    /* 1 press, 0 release, 2 repeat      */
+};
+int      kui_keyboard_window(kui_app *app, uint32_t msg);
+uint32_t kui_app_keyboard_window(const kui_app *app);
+int      kui_key_send(kui_app *app, uint32_t key, uint32_t action);
+size_t   kui_app_keys_take(kui_app *app, struct kui_key_sent *out, size_t max);
+int      kui_dock(kui_app *app, int32_t height_points);
+int32_t  kui_app_dock(const kui_app *app, uint32_t *serial);
+int      kui_resize(kui_app *app, int32_t width_points, int32_t height_points);
+uint32_t kui_app_resize_asked(const kui_app *app, int32_t *width_points,
+                              int32_t *height_points);
+
+/* 1.9: THE MAGNIFIER'S LENS (December 2026; the Magnifier app,
+ * user/programs/magnifier; wm/protocol.h "THE MAGNIFIER").
+ *
+ * kui_magnifier (in setup): update gets `msg` (KUI_WHAT_MAGNIFIER) each
+ * time the platform says what the lens shows or why not - the answer to
+ * each ask and any change the person made (Super+Esc). kui_magnify: ask
+ * for the lens on or off with a view of width x height pixels at
+ * zoom_pct (100 = 1x .. 3200 = 32x); sent on kui_run's next turn, only
+ * when it changed; -EINVAL out of range, -EPERM without kui_magnifier.
+ * The desktop draws the lens; only the system's own Magnifier is
+ * listened to. Headless (a self-test) nothing is sent:
+ * kui_app_magnify_asked says what was asked and its serial. Not an
+ * element: no agent action reaches it, only the program's own code. */
+#define KUI_MAG_ZOOM_MIN     100u
+#define KUI_MAG_ZOOM_MAX     3200u
+#define KUI_MAG_WIDTH_MIN    100
+#define KUI_MAG_WIDTH_MAX    1200
+#define KUI_MAG_HEIGHT_MIN   60
+#define KUI_MAG_HEIGHT_MAX   900
+int      kui_magnifier(kui_app *app, uint32_t msg);
+uint32_t kui_app_magnifier(const kui_app *app);
+int      kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t zoom_pct);
+uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int32_t *height,
+                               uint32_t *zoom_pct);
+
+/* 1.9: SNIP (December 2026; the Snip app, user/programs/snip;
+ * wm/protocol.h "SNIP").
+ *
+ * kui_snipper (in setup): update gets `msg` (KUI_WHAT_SNIP) with each
+ * snip's answer. kui_snip: ask the desktop to let the person snip, its
+ * bar starting at `mode` (KUI_SNIP_*), after delay_s seconds; sent on
+ * kui_run's next turn; -EINVAL out of range, -EPERM without kui_snipper.
+ * The desktop takes the picture and only from the person's own drag or
+ * click; only the system's own Snip is listened to. Headless nothing is
+ * sent: kui_app_snip_asked says what was asked and its serial. */
+#define KUI_SNIP_RECTANGLE   0u
+#define KUI_SNIP_WINDOW      1u
+#define KUI_SNIP_SCREEN      2u
+#define KUI_SNIP_DELAY_MAX   10u
+int      kui_snipper(kui_app *app, uint32_t msg);
+uint32_t kui_app_snipper(const kui_app *app);
+int      kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s);
+uint32_t kui_app_snip_asked(const kui_app *app, uint32_t *mode, uint32_t *delay_s);
 
 /*
  * SEVERAL WINDOWS (1.1, TK7; the owner's choice, 23 December 2026). An app

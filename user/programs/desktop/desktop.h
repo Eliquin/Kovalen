@@ -65,11 +65,13 @@
 #include "gfx/font.h"
 #include "gfx/damage.h"
 #include "gfx/system.h"
+#include "look/glyphs.h"       /* the panel's icons, shared with the login screen */
 #include "wm/protocol.h"
 #include "settings.h"
 #include "system_prefs.h"
 #include "panel_items.h"
 #include "clipboard.h"
+#include "app_catalog.h"
 #include "wm/cursor.h"
 #include "fileops/fileops.h"      /* struct op_report (jobs.c) */
 
@@ -87,7 +89,19 @@
 #define SNAP_EDGE           2       /* pointer this close to an edge: snap */
 
 #define MAX_CLIENTS         24      /* programs connected at once          */
-#define MAX_WINDOWS         48
+/* Every window of the session, the desktop's own dialogs included: room
+ * for a document editor's WM_WINDOWS_PER_PROGRAM and everyone else's.
+ * Each costs a struct window here (no pixels: those are the budget's,
+ * windows.c) and a turn in the per-frame walks over the stack. */
+#define MAX_WINDOWS         128
+_Static_assert(MAX_WINDOWS >= 2 * WM_WINDOWS_PER_PROGRAM, "one program can't take every window");
+/* Of those, slots only the system's own windows may take: the desktop's
+ * dialogs and the portal's (the file chooser, the root dialog). Programs
+ * filling the table (four of 32) must not keep the person from saving
+ * or from answering a question; a program's window past the rest is
+ * refused with -ENFILE. */
+#define WINDOWS_RESERVED    8
+_Static_assert(WINDOWS_RESERVED < MAX_WINDOWS - WM_WINDOWS_PER_PROGRAM, "room for programs");
 #define MAX_CHILDREN        32      /* programs started from the desktop   */
 #define BACKLOG             32      /* messages waiting for a busy program */
 #define CLIENT_HUNG_MS      15000   /* reads nothing this long: cut off    */
@@ -107,17 +121,9 @@
 
 /* ------------------------------------------------------------- icons -- */
 
-/* A picture from /res in the three sizes the desktop uses. */
-struct icon {
-    char               name[WM_ICON_MAX];
-    struct gfx_surface large;           /* 48: desktop, Start menu user    */
-    struct gfx_surface medium;          /* 32: taskbar, Start menu rows    */
-    struct gfx_surface small;           /* 16: title bars, lists           */
-};
-
 /* The icon called `name` (/res/NAME.bmp), loaded once and kept. Falls
  * back to the generic program icon; never NULL. */
-const struct icon *icon_get(const char *name);
+const struct app_icon *icon_get(const char *name);
 
 /* --------------------------------------------------------- programs -- */
 
@@ -130,6 +136,7 @@ struct app {
     const char *argument;               /* passed to it, or NULL           */
     bool        pinned;                 /* on the taskbar even when closed */
     void      (*internal)(void);        /* desktop's own window, not a program */
+    uint8_t     category;               /* enum app_category: the Open > menu */
 };
 
 /* The catalog: the built-in apps, then the installed ones (/InstalledApps,
@@ -138,6 +145,9 @@ struct app {
 #define APPS_CATALOG_MAX 64
 extern struct app apps[];
 extern int app_count;
+/* The installed apps as the catalog last read them (app_catalog.h): the
+ * flyout and the indicator name programs and subjects from it. */
+extern struct app_catalog apps_installed;
 /* Build it (main, before anything else uses it). */
 void apps_catalog_init(void);
 /* Look at the installed apps again; true if the catalog changed. */
@@ -168,6 +178,9 @@ void stack_rename(int stack, const char *name);
 /* Start app `index` (with an extra argument, e.g. a file, or NULL).
  * Shows a message if it can't. */
 void app_launch(int index, const char *argument);
+/* The catalogue entry that starts built-in or installed `program` (not a
+ * command-line app's Terminal), or -1. */
+int  app_index_of(const char *program);
 /* Start any program by name with arguments (the Run box): words apart by
  * blanks, a word in double quotes keeps its blanks. 0 or error: -EINVAL
  * a quote not closed, -ENOENT no program name, -E2BIG more than PROGRAM_WORDS_MAX
@@ -180,6 +193,7 @@ int  command_split(char *line, const char **argv, size_t *argc);
 /* The same with the arguments apart (argv[0] is the program's name): file
  * names with spaces. 0 or error. */
 int  program_launch_argv(const char *program, const char *const *argv, size_t argc);
+int64_t program_launch_argv_pid(const char *program, const char *const *argv, size_t argc);
 /* The app a process belongs to (we started it), or -1. */
 int  app_of_process(int64_t pid);
 /* Collect programs that have finished; report crashes. */
@@ -220,6 +234,8 @@ struct client {
     bool     watching;                  /* WM_WATCH_WINDOWS is on          */
     uint32_t list_lost;                 /* change events dropped, not yet
                                            told (WM_EV_WINDOW_LIST_OVERFLOW) */
+    bool     budget_told;               /* its window budget's refusal is in
+                                           the log (once per program)      */
 };
 
 /* Every connected program (main.c); unused slots have used = false. */
@@ -248,6 +264,9 @@ struct window_ops {
     void (*pointer)(struct window *w, const struct input_event *e);  /* local x, y */
     void (*key)(struct window *w, const struct input_event *e);
     void (*close)(struct window *w);            /* X clicked: free w->data */
+    /* Optional: does pressing at (x, y) of the contents move the window
+     * (a bare window's body, which has no title bar)? */
+    bool (*grab)(struct window *w, int32_t x, int32_t y);
 };
 
 struct window {
@@ -257,7 +276,7 @@ struct window {
     const struct window_ops *ops;       /* the desktop's own windows only  */
     void               *data;
     char                title[WM_TITLE_MAX];
-    const struct icon  *icon;
+    const struct app_icon  *icon;
     uint32_t            flags;          /* WM_FLAG_*                       */
     int                 app;            /* apps[] index, or -1             */
 
@@ -301,6 +320,19 @@ struct window {
     int32_t             look_x[WM_MENUBAR_MAX], look_top;
     bool                scene_program;  /* the shell scene's stand-in app: a
                                            program's window for the look    */
+    /* The on-screen keyboard docked at the bottom (vkeys.c, WM_DOCK): no
+     * frame, the strip under the work area; dock_restore is the frame to
+     * go back to when it floats again. */
+    bool                docked;
+    struct gfx_rect     dock_restore;
+    /* A desktop window that draws its own edge (the Run box, dialogs.c):
+     * no frame; its contents are blended, so what is transparent in them
+     * is see-through and takes no clicks; a soft shadow under each of
+     * the bare_parts (contents' pixels, rounded by bare_radius). */
+    bool                bare;
+    struct gfx_rect     bare_parts[2];
+    int                 bare_part_count;
+    int32_t             bare_radius;
 };
 
 /* All windows, bottom to top (minimized ones too). */
@@ -340,6 +372,28 @@ void window_set_fullscreen(struct window *w, bool on);
 /* WM_SET_SIZE: the contents at width x height, held inside the screen;
  * nothing for a maximized, snapped or full-screen window. */
 void window_set_content_size(struct window *w, int32_t width, int32_t height);
+/* A program's window budget (WM_PROGRAM_SCREENS): the most pixels its
+ * window buffers may hold together, what c's hold now, and whether a
+ * window of width x height contents (`flags`: WM_FLAG_FLIP counts two
+ * frames; full_screen: the screen's size) fits - in place of `replacing`
+ * (its buffers given back), or as a new one (NULL). */
+uint64_t window_budget_pixels(void);
+uint64_t client_window_pixels(const struct client *c);
+/* And an account's (WM_ACCOUNT_SCREENS), across every program of that
+ * uid: the most, and what they hold now. The desktop's own windows and
+ * the portal's are not counted (nor checked). */
+uint64_t account_budget_pixels(void);
+uint64_t account_window_pixels(uint32_t uid);
+enum window_budget {
+    BUDGET_FITS,                        /* within both                     */
+    BUDGET_PROGRAM,                     /* past the program's own          */
+    BUDGET_ACCOUNT,                     /* past its account's              */
+};
+/* May c (NULL: the desktop) have one more window now? An ordinary
+ * program not when only the reserved slots are left (WINDOWS_RESERVED). */
+bool window_slot_free(const struct client *c);
+enum window_budget window_budget_allows(const struct client *c, const struct window *replacing,
+                          int32_t width, int32_t height, uint32_t flags, bool full_screen);
 /* The topmost shown window is full screen: no panel or taskbar now. */
 bool windows_bar_hidden(void);
 /* The window under (x, y), skipping minimized ones; NULL for none. */
@@ -457,7 +511,14 @@ void     icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y
 void     icons_drag_done(bool dropped, uint32_t action);
 /* The wallpaper's menu: "Sort by name" (the saved places are forgotten)
  * and "Align to grid" (the gaps close up, the order stays). */
-void     icons_sort_by_name(void);
+enum sort_key;
+/* Sort the icons by name, date, type or size, and keep that order. */
+void     icons_sort(enum sort_key key);
+/* The order last chosen (SORT_NAME if none). */
+enum sort_key icons_sort_key(void);
+/* The desktop's folder (/home/NAME/Desktop), or NULL without icons. */
+const char *icons_folder(void);
+void icons_scene(bool on);              /* the shell scene's empty Desktop */
 void     icons_align(void);
 /* desktop.conf was changed by someone else: the saved places again. */
 void     icons_settings_changed(void);
@@ -605,6 +666,10 @@ struct desktop {
     uint32_t           buttons;
     uint32_t           modifiers;
     enum wm_cursor     cursor;
+    /* The person's last press of a real key or button (WM_KEYBOARD_START:
+     * a program asks for the keyboard only right after one, vkeys.c). */
+    bool               person_pressed;
+    uint64_t           person_pressed_at;
 
     bool               quit;            /* leave the main loop             */
     enum popup_kind    closed_by_press; /* the pop-up this pointer press closed */
@@ -748,6 +813,8 @@ struct gfx_rect bar_clock_rect(void);
 struct gfx_rect bar_flyout_rect(struct gfx_rect anchor, int32_t w, int32_t h);
 /* The Super key: the Start menu, or the Applications launcher. */
 void main_menu_toggle(void);
+/* The empty desktop's right-click menu at (x, y) (main.c). */
+void desktop_menu_open(int32_t x, int32_t y);
 /* Read the layout from the settings (at start, and when they change). */
 void layout_load(void);
 /* Switch to another layout now, and remember it. */
@@ -852,20 +919,56 @@ uint64_t calendar_tick(uint64_t next);
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
  * the item's index. Opens with its corner at (x, y), kept on screen. */
 struct menu_item {
-    const char *label;
+    const char *label;                  /* NULL: a separator line            */
     bool        disabled;
     bool        bold;
+    /* The right-click menus' redesign (25 December 2026); all zero: a
+     * plain item, as before. */
+    uint8_t     mark;                   /* enum kui_mark: a line icon in the
+                                           leading column (KUI_MARK_NONE)    */
+    const char *icon;                   /* or an app's picture (icon_get)    */
+    const char *keys;                   /* its shortcut, right-aligned ("F5") */
+    bool        checked;                /* a check mark in the leading column */
+    bool        chosen;                 /* a dot: the chosen one of a group   */
+    const struct menu_item *sub;        /* a submenu (copied at open): a
+                                           chevron; pointing at it or Right
+                                           opens it, beside the item          */
+    int         sub_count;
+    int         id;                     /* what `chosen` gets for it: needed
+                                           (non-zero) in a submenu; at the top
+                                           level 0 means its index            */
 };
+/* A button of the tool row across a menu's top (Cut, Copy, ...): an icon;
+ * its name shows while pointed at. `chosen` gets its id. */
+struct menu_tool {
+    uint8_t     mark;                   /* enum kui_mark                      */
+    const char *name;                   /* "Cut": its tooltip                 */
+    bool        disabled;
+    int         id;
+};
+#define MENU_LEVELS 3                   /* a menu, its submenu, and one more */
+#define MENU_MAX    32                  /* items in one level                 */
+#define MENU_TOOLS  6
 /* Open a menu over whatever pop-up is open (it stays, under the menu).
  * Esc or a click outside closes only the menu; choosing an item closes
- * the pop-up too, then calls `chosen`. */
+ * the pop-up too, then calls `chosen`. Labels and icons must outlive the
+ * menu (string constants, the catalogue); the item arrays are copied. */
 void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, int count,
                void (*chosen)(int index, void *context), void *context);
+/* The same with a tool row (`tools` may be NULL). */
+void menu_open_tools(int32_t x, int32_t y, bool above, const struct menu_tool *tools,
+                     int tool_count, const struct menu_item *items, int count,
+                     void (*chosen)(int index, void *context), void *context);
 void menu_close(void);
 bool menu_is_open(void);
 void menu_layer_draw(struct gfx_surface *s);
 bool menu_layer_pointer(const struct input_event *e);  /* true: used */
 bool menu_layer_key(const struct input_event *e);
+/* For the self-tests: the open levels and each one's place; -1 if no menu. */
+int  menu_levels(struct gfx_rect *rects, int max);
+/* For the self-tests: choose what a person would (level, item; item -1 - k
+ * for tool k), as a click would. False if there is no such enabled item. */
+bool menu_press(int level, int item);
 
 /* --------------------------------------------------------- dialogs -- */
 
@@ -935,6 +1038,9 @@ uint64_t volume_tick(void);
 bool volume_icon_shown(void);
 void draw_speaker(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void volume_wheel(int steps);
+/* A media key (K541): the volume keys move or mute the master (true);
+ * false for the track keys, which no app gets yet. */
+bool volume_media_key(const struct input_event *e);
 void volume_flyout_toggle(struct gfx_rect anchor);
 /* For the shell's self-test: show `info` and these programs in place of
  * the kernel's (nothing is read from or sent to the kernel while they
@@ -972,6 +1078,87 @@ void portal_choose(struct client *c, const void *data, size_t size);
 void portal_save_finish(struct client *c, const void *data, size_t size);
 /* A program went: its open requests end (portal stopped, file dropped). */
 void portal_client_gone(int64_t pid);
+/* THE ON-SCREEN KEYBOARD (vkeys.c; wm/protocol.h). WM_KEY_SEND and
+ * WM_DOCK from a client (every rule checked there); WM_KEYBOARD_START
+ * (start /bin/vkeyboard as our child, or show the one running). The
+ * desktop tells it: a window was made or went, a client ended, the real
+ * pointer moved (rule 4), the screen was locked; vkeys_tick after every
+ * batch of events tells the keyboard where its keys go and lets go of
+ * keys held for a window that lost them. The dock: its height (0: none),
+ * whether w is the docked window, and its strip under `base`. */
+void vkeys_key_send(struct client *c, const struct wm_key_send *m);
+void vkeys_dock(struct client *c, const struct wm_dock *m);
+/* `pid` 0: the desktop's own way (menu, Run); else the program that
+ * asked (it must be the person's, asking through its window that has
+ * the keys). 0, or -EPERM (refused, logged), -EBUSY (one still being
+ * started), -EINVAL, or why the program couldn't start. */
+int vkeys_keyboard_start(int64_t pid, uint32_t how);
+/* May c open a WM_FLAG_NO_FOCUS window? Only the genuine keyboard. */
+bool vkeys_may_open_no_focus(struct client *c);
+void vkeyboard_open(void);              /* the Applications menu's entry   */
+void vkeys_window_created(struct window *w);
+/* The keyboard layout changed: tell the on-screen keyboard now (K788). */
+void vkeys_layout_changed(void);
+void vkeys_window_gone(struct window *w);
+void vkeys_client_gone(struct client *c);
+void vkeys_pointer(const struct input_event *e);
+void vkeys_screen_locked(void);
+void vkeys_tick(void);
+int32_t vkeys_dock_height(void);
+bool vkeys_is_dock(const struct window *w);
+struct gfx_rect vkeys_dock_rect(struct gfx_rect base);
+/* THE MAGNIFIER (magnify.c, lens.c; wm/protocol.h). WM_MAGNIFY from a
+ * client (rules checked there); its program ending takes the lens away;
+ * Super+Esc takes it away (true if it was on). Each frame:
+ * magnify_frame_start before the damaged rectangles are drawn (damages
+ * what the lens needs), draw_scene leaves the pointer out while
+ * magnify_drawing, and magnify_frame_draw puts the lens and the pointer
+ * on the new frame. magnify_state: what is shown, for the self-test. */
+struct magnify_state {
+    bool     on;
+    int32_t  width, height;
+    uint32_t zoom_pct;
+    struct gfx_rect frame;              /* on the screen now (empty: none)  */
+};
+void magnify_request(struct client *c, const struct wm_magnify *m);
+void magnify_client_gone(struct client *c);
+bool magnify_person_off(void);
+bool magnify_active(void);
+bool magnify_drawing(void);
+void magnify_frame_start(struct gfx_damage *d);
+void magnify_frame_draw(struct gfx_surface *s, const struct gfx_damage *d);
+void magnify_state(struct magnify_state *out);
+
+/* SNIP (snip.c; wm/protocol.h). WM_SNIP from Snip starts a capture: after
+ * its delay the scene is frozen (compose_scene while snip_freezing, which
+ * leaves out the pointer and snip_hides' windows), then while
+ * snip_capturing compose draws snip_draw instead of the scene, and
+ * snip_pointer / snip_key take all of the input. snip_tick: when the
+ * delay ends (and stops it when locked or the root dialog is up).
+ * snip_start: Super+Shift+S. snip_state: for the self-test. */
+struct snip_state {
+    int             phase;              /* 0 idle, 1 waiting, 2 choosing    */
+    uint32_t        mode;
+    int64_t         owner_pid;
+    struct gfx_rect sel, bar;
+};
+void     snip_request(struct client *c, const struct wm_snip *m);
+void     snip_client_gone(struct client *c);
+void     snip_screen_locked(void);
+uint64_t snip_tick(void);
+bool     snip_capturing(void);
+bool     snip_freezing(void);
+bool     snip_hides(const struct window *w);
+bool     snip_pointer(const struct input_event *e);
+bool     snip_key(const struct input_event *e);
+void     snip_draw(struct gfx_surface *s);
+void     snip_start(void);
+void     snip_state(struct snip_state *out);
+/* The work area without the dock (what it may take half of), and a
+ * refit of every window to the work area as it is now. */
+struct gfx_rect layout_base_work(void);
+void layout_refresh(void);
+
 /* WM_PORTAL_* from any sender: true if it was one (handle then used or
  * closed here), false if it is some other message. */
 bool portal_message(int64_t pid, const void *data, size_t size, int handle);

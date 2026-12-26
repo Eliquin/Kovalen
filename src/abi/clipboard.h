@@ -20,10 +20,24 @@
 #define CLIPBOARD_CUT       (1u << 0)   /* the files are to be MOVED (Cut)    */
 #define CLIPBOARD_FLAGS     CLIPBOARD_CUT
 
-/* Limits. Text the size of a long book fits; the clipboard is not for
- * moving disk images around (copy the file instead). */
-#define CLIPBOARD_ITEM_MAX  (4u << 20)  /* bytes per format                   */
-#define CLIPBOARD_TOTAL_MAX (8u << 20)  /* bytes per clip, all formats        */
+/* Limits. The clipboard holds the bytes of text and pictures; files of
+ * any size (a 4 GB film, an archive) go by their paths (CLIPBOARD_FILES)
+ * and Paste copies the files themselves.
+ *
+ * What the kernel holds: CLIPBOARD_ITEM_LIMIT per format (a 4K screen as
+ * a BMP is 25 MB; owner, 25 December 2026) and CLIPBOARD_TOTAL_LIMIT per
+ * clip - and only while the machine has the memory for it: all clips,
+ * old ones still being read included, may hold a quarter of RAM at most
+ * (proc/clipboard.c), else -ENOMEM.
+ *
+ * CLIPBOARD_ITEM_MAX / _TOTAL_MAX are version 1's limits, frozen in its
+ * lock (src/abi/interface/v1.lock): an app built before the raise never
+ * stores more, and its library reads clips of any size. New code uses
+ * the _LIMIT names. */
+#define CLIPBOARD_ITEM_MAX  (4u << 20)  /* v1: bytes per format               */
+#define CLIPBOARD_TOTAL_MAX (8u << 20)  /* v1: bytes per clip, all formats    */
+#define CLIPBOARD_ITEM_LIMIT  (64u << 20)   /* bytes per format               */
+#define CLIPBOARD_TOTAL_LIMIT (128u << 20)  /* bytes per clip, all formats    */
 
 /* One format to store (SYS_CLIPBOARD_SET takes an array of them). */
 struct clipboard_item {

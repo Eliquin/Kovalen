@@ -198,6 +198,16 @@ int64_t thread_self(void)
     return syscall1(SYS_THREAD, THREAD_SELF);
 }
 
+int thread_set_name(int64_t id, const char *name)
+{
+    return (int)syscall3(SYS_THREAD, THREAD_SET_NAME, id, name);
+}
+
+long thread_get_name(int64_t id, char *out, size_t size)
+{
+    return syscall4(SYS_THREAD, THREAD_GET_NAME, id, out, size);
+}
+
 /* --------------------------------------------------------------- futexes -- */
 
 int futex_wait(volatile uint32_t *address, uint32_t expected, uint64_t timeout_ms)

@@ -404,25 +404,50 @@ hidden long __kv_sysinfo(void *out)
 #define L_PR_SET_NO_NEW_PRIVS 38
 #define L_PR_GET_NO_NEW_PRIVS 39
 
-static char thread_name[16];
+/*
+ * Thread names (K587): the kernel keeps them (SYS_THREAD's
+ * THREAD_SET_NAME, abi/thread.h), so crash reports and the kernel's
+ * thread lists show them. Linux's PR_SET_NAME takes at most 15 bytes and
+ * cuts a longer name; PR_GET_NAME gives 16 bytes with the '\0'. The
+ * pthread_*name_np functions (src/thread/, Kovalen's own) take the
+ * kernel's longer names and other threads of the program too.
+ */
+hidden long __kv_thread_set_name(long tid, const char *name)
+{
+	return __kv_err(KV3(SYS_THREAD, THREAD_SET_NAME, tid, name));
+}
+
+hidden long __kv_thread_get_name(long tid, char *out, unsigned long size)
+{
+	return __kv_err(KV4(SYS_THREAD, THREAD_GET_NAME, tid, out, size));
+}
 
 hidden long __kv_prctl(long op, long a, long b, long c, long d)
 {
 	(void)b; (void)c; (void)d;
 	switch (op) {
 	case L_PR_SET_NAME: {
-		/* Kept for PR_GET_NAME only (one name for all threads; Kovalen
-		 * names programs by their file). */
 		const char *name = (const char *)a;
+		char cut[16];
 		int i = 0;
 		for (; i < 15 && name[i]; i++)
-			thread_name[i] = name[i];
-		thread_name[i] = 0;
+			cut[i] = name[i];
+		cut[i] = 0;
+		return __kv_thread_set_name(0, cut);
+	}
+	case L_PR_GET_NAME: {
+		char name[THREAD_NAME_LENGTH_MAX + 1];
+		long r = __kv_thread_get_name(0, name, sizeof name);
+		if (r < 0)
+			return r;
+		char *out = (char *)a;
+		int i = 0;
+		for (; i < 15 && name[i]; i++)
+			out[i] = name[i];
+		for (; i < 16; i++)
+			out[i] = 0;
 		return 0;
 	}
-	case L_PR_GET_NAME:
-		__builtin_memcpy((char *)a, thread_name, 16);
-		return 0;
 	case L_PR_GET_DUMPABLE:
 		return 0;
 	case L_PR_SET_DUMPABLE:

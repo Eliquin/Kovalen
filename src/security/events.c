@@ -48,6 +48,7 @@
 #include "lib/klog.h"
 #include "lib/format.h"
 #include "lib/string.h"
+#include "lib/sha256.h"
 
 #define EVENT_RING   128
 #define REPORT_RING  64
@@ -169,6 +170,82 @@ void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subjec
     kvsnprintf(detail, sizeof detail, format, args);
     va_end(args);
     add(kind, uid, pid, subject, detail);
+}
+
+/* One piece of a command line, in parts of SECURITY_LOG_PART bytes:
+ * "TAG LABEL (part P of Q): ...". The longest tag and label (about 55
+ * bytes) and a part fit an event's 96-byte detail. At most *budget parts
+ * are written (each one used is taken off it); false if the piece didn't
+ * fit whole. A NULL budget: no limit (the rule - a kernel or dialog text
+ * of known, short length). */
+static bool log_piece(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                      const char *tag, const char *label, const char *text, size_t *budget)
+{
+    size_t length = strlen(text);
+    size_t parts = length == 0 ? 1 : (length + SECURITY_LOG_PART - 1) / SECURITY_LOG_PART;
+    for (size_t part = 0; part < parts; part++) {
+        if (budget != NULL) {
+            if (*budget == 0)
+                return false;
+            (*budget)--;
+        }
+        char tail[24] = "";
+        if (parts > 1)
+            ksnprintf(tail, sizeof tail, " (part %u of %u)", (unsigned)part + 1,
+                      (unsigned)parts);
+        security_event(kind, uid, pid, subject, "%.24s %s%s: %.40s", tag, label, tail,
+                       text + part * SECURITY_LOG_PART);
+    }
+    return true;
+}
+
+void security_command_hash(const char *program, const char *const *args, size_t count,
+                           uint8_t out[SHA256_SIZE], size_t *bytes)
+{
+    struct sha256 h;
+    sha256_init(&h);
+    size_t total = strlen(program) + 1;
+    sha256_update(&h, program, total);              /* with its '\0' */
+    for (size_t i = 0; i < count; i++) {
+        const char *a = args[i] != NULL ? args[i] : "";
+        size_t n = strlen(a) + 1;
+        sha256_update(&h, a, n);
+        total += n;
+    }
+    sha256_final(&h, out);
+    *bytes = total;
+}
+
+void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                          const char *header, const char *tag, const char *rule,
+                          const char *program, const char *const *args, size_t count)
+{
+    security_event(kind, uid, pid, subject, "%s", header);
+    if (rule != NULL)
+        log_piece(kind, uid, pid, subject, tag, "rule", rule, NULL);
+    /* The command line: its first SECURITY_LOG_COMMAND_PARTS parts (about
+     * 400 bytes), so one long refusal can't flood the ring; past that,
+     * its whole length and its SHA-256 (security_command_hash), so the
+     * record stays honest about what was cut and still names the line. */
+    size_t budget = SECURITY_LOG_COMMAND_PARTS;
+    bool whole = log_piece(kind, uid, pid, subject, tag, "program", program, &budget);
+    for (size_t i = 0; whole && i < count; i++) {
+        char label[24];
+        ksnprintf(label, sizeof label, "argument %u", (unsigned)i + 1);
+        whole = log_piece(kind, uid, pid, subject, tag, label, args[i] != NULL ? args[i] : "",
+                          &budget);
+    }
+    if (whole)
+        return;
+    uint8_t digest[SHA256_SIZE];
+    size_t bytes;
+    security_command_hash(program, args, count, digest, &bytes);
+    char hex[SHA256_SIZE * 2 + 1];
+    for (size_t i = 0; i < SHA256_SIZE; i++)
+        ksnprintf(hex + i * 2, 3, "%02x", digest[i]);
+    security_event(kind, uid, pid, subject, "%.24s cut here: the line is %lu bytes, %u "
+                   "argument(s)", tag, (unsigned long)bytes, (unsigned)count);
+    security_event(kind, uid, pid, subject, "%.24s sha256 %s", tag, hex);
 }
 
 uint64_t security_events_last(void)

@@ -2,6 +2,7 @@
  * mutex_test.c - tests for mutexes and semaphores.
  * (Same rule as sched_test.c: join all threads before checking.)
  */
+#include <stdbool.h>
 #include <stdint.h>
 #include "sync/mutex.h"
 #include "sync/semaphore.h"
@@ -141,19 +142,40 @@ static int consumer(void *argument)
     return 1;
 }
 
-KTEST(semaphores_pass_items_between_threads_in_order)
+/* Pass ITEMS through the queue to a consumer thread. With `own_producer`
+ * the producer is a thread too; without it (or when that thread can't be
+ * made) this thread produces. Joining a thread that was never made would
+ * panic, and a consumer left without a producer would wait forever, so
+ * every failed thread_create has its path (K591). */
+static void pass_items_through_the_queue(struct ktest_context *ktest_ctx, bool own_producer)
 {
     ring_write = ring_read = 0;
     enum { ITEMS = 500 };
     struct thread *c = thread_create("consumer", consumer, (void *)(uintptr_t)ITEMS);
-    struct thread *p = thread_create("producer", producer, (void *)(uintptr_t)ITEMS);
-    int consumer_result = c ? thread_join(c) : 0;
-    if (p)
+    KCHECK(c != NULL);
+    if (c == NULL)
+        return;
+    struct thread *p = own_producer
+        ? thread_create("producer", producer, (void *)(uintptr_t)ITEMS) : NULL;
+    KCHECK(!own_producer || p != NULL);
+    if (p == NULL)
+        producer((void *)(uintptr_t)ITEMS);   /* never leave the consumer waiting */
+    int consumer_result = thread_join(c);
+    if (p != NULL)
         thread_join(p);
-    KCHECK(c != NULL && p != NULL);
     KCHECK_EQ(consumer_result, 1);
     KCHECK_EQ(semaphore_count(&free_slots), QUEUE_SLOTS);
     KCHECK_EQ(semaphore_count(&used_slots), 0);
+}
+
+KTEST(semaphores_pass_items_between_threads_in_order)
+{
+    pass_items_through_the_queue(ktest_ctx, true);
+}
+
+KTEST(semaphores_pass_items_when_this_thread_is_the_producer)
+{
+    pass_items_through_the_queue(ktest_ctx, false);
 }
 
 static int up_after_delay(void *argument)

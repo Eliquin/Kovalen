@@ -1746,6 +1746,79 @@ static void test_window_scene(void)
     CHECK(strcmp(app.scene_log, "imgview sunset.bmp;") == 0, "Enter opened: %s",
           app.scene_log);
 
+    /* K539 final review: run as administrator (a root task), Files starts
+     * only the root dialog's allow-list - opening a picture with Photos is
+     * refused, said why, nothing started; the helpers are off; a Files
+     * window of its own (files FOLDER, --properties) still opens. As root,
+     * a drop from another window is refused; its own drags are not. */
+    app.root_task = true;
+    app.scene_log[0] = '\0';
+    key_event(a, KUI_KEY_ENTER, 0);
+    CHECK(app.scene_log[0] == '\0' && dialog_open() &&
+          strstr(dialog_text(), ROOT_TASK_NOT_HERE) != NULL,
+          "as a root task Enter refuses Photos: %s; %s", app.scene_log,
+          dialog_open() ? dialog_text() : "(no dialog)");
+    if (dialog_open()) {
+        step(a);                        /* its box drawn, then OK */
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+    }
+    CHECK(!dialog_open(), "the refusal's box closes");
+    CHECK(!command_enabled(CMD_OPEN_PAINT) && !command_enabled(CMD_OPEN_NOTEPAD) &&
+          !command_enabled(CMD_TERMINAL) && !command_enabled(CMD_COMPRESS),
+          "Open with, Open terminal here and Compress are off");
+    const char *self_argv[] = { "files", "/tmp" };
+    const char *kosh_argv[] = { "kosh" };
+    const char *test_argv[] = { "files", "--selftest" };
+    CHECK(root_task_may_start("files", self_argv, 2) &&
+          root_task_may_start("/bin/files", self_argv, 2) &&
+          !root_task_may_start("kosh", kosh_argv, 1) &&
+          !root_task_may_start("files", test_argv, 2) &&
+          !root_task_may_start("/InstalledApps/x/x", kosh_argv, 1),
+          "the root dialog's rules decide what a root task starts");
+    app.scene_log[0] = '\0';
+    show_properties(at("notes.txt"));
+    CHECK(strncmp(app.scene_log, "files --properties", 18) == 0,
+          "Properties (Files itself) still opens: %s", app.scene_log);
+    app.root_task = false;
+    app.as_root = true;
+    {
+        const char *dropped[1] = { at("notes.txt") };
+        struct wm_drag_info d = { .id = 991, .x = 10, .y = 10,
+                                  .actions = DROP_COPY | DROP_MOVE, .action = DROP_COPY,
+                                  .count = 1, .paths = dropped };
+        struct kui_msg m = { .what = KUI_WHAT_DROP, .last = KUI_DROP_ENTER, .value = 991,
+                             .raw = &d, .raw_size = sizeof d };
+        drop_message(&m);
+        CHECK(strstr(app.status, "takes no files dropped from another window") != NULL &&
+              app.drop.kind == TARGET_NONE, "as root a drop from elsewhere is refused: %s",
+              app.status);
+        m.last = KUI_DROP_DROP;
+        drop_message(&m);
+        CHECK(dialog_open() && strstr(dialog_text(), "dropped from another window") != NULL,
+              "and the drop itself says why");
+        CHECK(!job_running(), "nothing copied");
+        dialog_close();
+        step(a);
+        CHECK(!dialog_open(), "the drop's box closes");
+    }
+    /* ...and pastes only root's own clip: never another account's list,
+     * a clip it may not read, or one that changed while it was read. */
+    {
+        struct clipboard_info mine = { .sequence = 9, .owner_uid = 0 };
+        struct clipboard_info person = { .sequence = 9, .owner_uid = 1000 };
+        CHECK(!paste_refused_as_root(0, &mine, 9) && !paste_refused_as_root(0, &mine, 0),
+              "root's own clip pastes");
+        CHECK(paste_refused_as_root(0, &person, 9) && paste_refused_as_root(0, &person, 0),
+              "another account's clip is refused");
+        CHECK(paste_refused_as_root(-EPERM, &mine, 0), "a clip it may not read is refused");
+        CHECK(paste_refused_as_root(0, &mine, 8), "a clip that changed meanwhile is refused");
+        app.as_root = false;
+        CHECK(!paste_refused_as_root(0, &person, 9), "not as root: the kernel's rule alone");
+    }
+    app.as_root = false;
+    app.status[0] = '\0';
+
     /* A heading sorts; clicked again it turns the order round. */
     CHECK(click(a, view_head_id(COL_SIZE), 0) && app.sort == SORT_SIZE && !app.descending,
           "the Size heading sorts by size");
@@ -1785,12 +1858,15 @@ static void test_window_scene(void)
     r = kui_act(ui, view_item_id(index_of("notes.txt")), KUI_ACT_MENU, KUI_SOURCE_PERSON, 0);
     step(a);
     CHECK(r == 0 && menu_is_open(), "the item's menu opens: %s", error_name(r));
-    int trash_item = menu_find(CMD_TRASH);
-    CHECK(trash_item >= 0, "the menu has Move to Trash");
-    if (trash_item >= 0) {
-        r = kui_act(ui, menu_item_id(trash_item), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    int trash_tool = menu_tool_find(CMD_TRASH);
+    CHECK(trash_tool >= 0, "the menu's tool row has Move to Trash");
+    if (trash_tool >= 0) {
+        r = kui_act(ui, menu_tool_id(trash_tool), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
         CHECK(r == -EACCES, "an agent can't press it: %s", error_name(r));
+        CHECK(menu_is_open(), "and the menu stays open after the refusal");
     }
+    CHECK(menu_find(CMD_COPY_PATH) >= 0 && menu_find(CMD_PROPERTIES) >= 0 &&
+          menu_find(CMD_CREATE_SHORTCUT) >= 0, "Copy path, Properties, Create shortcut");
     key_event(a, KUI_KEY_ESCAPE, 0);
     CHECK(!menu_is_open(), "Esc closes the menu");
 
@@ -1850,6 +1926,134 @@ static void test_window_scene(void)
  * two share the tag name "command"). */
 int command_run_capture(const char *const *argv, size_t argc, char *output, size_t size);
 
+/* K551: the other views of `files --json` - the Trash with each item's
+ * origin, Starred and Recent (from a settings folder of the test's own),
+ * a search of a tree - and the refusals of wrong calls. Keys are only
+ * added: the plain folder view says "view":"folder" and keeps the rest. */
+static void test_json_views(void)
+{
+    static char out[16384];
+    struct op_report r;
+    report_init(&r);
+    char trash[FILE_PATH_MAX];
+    strlcpy(trash, at("json-trash"), sizeof trash);
+    bool made = dir_create(at("jv")) == 0 && dir_create(at("jv/deep")) == 0 &&
+                dir_create(at("jv/deep/er")) == 0 &&
+                write_file(at("jv/Report one.txt"), "12345", 5) == 0 &&
+                write_file(at("jv/deep/er/old report.md"), "x", 1) == 0 &&
+                write_file(at("jv/deep/other.txt"), "y", 1) == 0 &&
+                write_file(at("jv/gone.txt"), "bye", 3) == 0;
+    CHECK(made, "make the JSON views' folders");
+    if (!made)
+        return;
+
+    /* The Trash: each item with the path it came from. */
+    char gone[FILE_PATH_MAX];
+    strlcpy(gone, at("jv/gone.txt"), sizeof gone);
+    CHECK(trash_put(trash, gone, NULL, 0, &r, NULL) == 0, "trash a file for the JSON");
+    const char *tr[] = { "files", "--json", "--trash", trash };
+    int code = command_run_capture(tr, 4, out, sizeof out);
+    char want[FILE_PATH_MAX + 32];
+    snprintf(want, sizeof want, "\"origin\":\"%s\"", gone);
+    CHECK(code == 0 && strstr(out, "\"view\":\"trash\"") != NULL &&
+          strstr(out, "{\"name\":\"gone.txt\",\"kind\":\"text\"") != NULL &&
+          strstr(out, want) != NULL && strstr(out, "\"files\":1,") != NULL,
+          "the Trash with its origin: %d %s", code, out);
+    /* A damaged note: origin null, the item still listed. */
+    char info[FILE_PATH_MAX];
+    snprintf(info, sizeof info, "%s/info/gone.txt.trashinfo", trash);
+    CHECK(write_file(info, "[Trash Info]\nPath=nowhere\n", 26) == 0, "damage the note");
+    code = command_run_capture(tr, 4, out, sizeof out);
+    CHECK(code == 0 && strstr(out, "\"origin\":null") != NULL,
+          "a damaged note: origin null: %d %s", code, out);
+    /* A Trash folder that isn't there (given by name): an error, said. */
+    const char *no_trash[] = { "files", "--json", "--trash", at("no-such-trash") };
+    code = command_run_capture(no_trash, 4, out, sizeof out);
+    CHECK(code == 1 && strstr(out, "\"ok\":false") != NULL, "a missing Trash: %d %s", code,
+          out);
+
+    /* Starred and Recent from a settings folder of our own; Notepad's
+     * recent files come after Files' own, and a path that is gone is
+     * left out. */
+    char conf[FILE_PATH_MAX];
+    strlcpy(conf, at("json-settings"), sizeof conf);
+    CHECK(dir_create(conf) == 0, "the JSON settings folder");
+    char report[FILE_PATH_MAX], deep[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    strlcpy(report, at("jv/Report one.txt"), sizeof report);
+    strlcpy(deep, at("jv/deep"), sizeof deep);
+    strlcpy(other, at("jv/deep/other.txt"), sizeof other);
+    struct settings *fs = settings_open_in(conf, "files");
+    struct settings *np = settings_open_in(conf, "notepad");
+    const char *starred_list[] = { deep, at("jv/never-was.txt") };
+    const char *recent_list[] = { report };
+    const char *notepad_list[] = { other, report };
+    CHECK(fs != NULL && np != NULL &&
+          settings_set_list(fs, "starred", "items", starred_list, 2) == 0 &&
+          settings_set_list(fs, "recent", "files", recent_list, 1) == 0 &&
+          settings_set_list(np, "recent", "files", notepad_list, 2) == 0 &&
+          settings_save(fs) == 0 && settings_save(np) == 0, "write the test's lists");
+    settings_close(fs);
+    settings_close(np);
+    const char *st[] = { "files", "--json", "--starred", "--settings", conf };
+    code = command_run_capture(st, 5, out, sizeof out);
+    snprintf(want, sizeof want, "\"path\":\"%s\"", deep);
+    CHECK(code == 0 && strstr(out, "\"view\":\"starred\",\"folder\":null") != NULL &&
+          strstr(out, "{\"name\":\"deep\",\"kind\":\"folder\"") != NULL &&
+          strstr(out, want) != NULL && strstr(out, "never-was") == NULL &&
+          strstr(out, "\"folders\":1,\"files\":0,") != NULL,
+          "Starred, a gone path left out: %d %s", code, out);
+    const char *rc[] = { "files", "--json", "--recent", "--settings", conf };
+    code = command_run_capture(rc, 5, out, sizeof out);
+    const char *first = strstr(out, "\"name\":\"Report one.txt\"");
+    const char *second = strstr(out, "\"name\":\"other.txt\"");
+    CHECK(code == 0 && strstr(out, "\"view\":\"recent\"") != NULL && first != NULL &&
+          second != NULL && first < second && strstr(out, "\"files\":2,") != NULL &&
+          strstr(first + 1, "\"name\":\"Report one.txt\"") == NULL,
+          "Recent: ours, then Notepad's, each once: %d %s", code, out);
+
+    /* A search of the tree: any case, into subfolders, with full paths
+     * and the walk's counts. */
+    const char *se[] = { "files", "--json", "--search", "REPORT", at("jv") };
+    code = command_run_capture(se, 5, out, sizeof out);
+    snprintf(want, sizeof want, "\"path\":\"%s\"", at("jv/deep/er/old report.md"));
+    CHECK(code == 0 && strstr(out, "\"view\":\"search\"") != NULL &&
+          strstr(out, "\"query\":\"REPORT\"") != NULL &&
+          strstr(out, "\"name\":\"Report one.txt\"") != NULL && strstr(out, want) != NULL &&
+          strstr(out, "other.txt") == NULL && strstr(out, "\"files\":2,") != NULL &&
+          strstr(out, "\"searched\":3,\"unreadable\":0,\"truncated\":false") != NULL,
+          "search: two matches in three folders: %d %s", code, out);
+    const char *se_none[] = { "files", "--json", "--search", "zzz-nothing", at("jv") };
+    code = command_run_capture(se_none, 5, out, sizeof out);
+    CHECK(code == 0 && strstr(out, "\"items\":[]") != NULL, "search: no match: %d %s", code,
+          out);
+    const char *se_missing[] = { "files", "--json", "--search", "x", at("jv/not-there") };
+    code = command_run_capture(se_missing, 5, out, sizeof out);
+    CHECK(code == 1 && strstr(out, "\"errno\":2") != NULL, "search of nothing: %d %s", code,
+          out);
+
+    /* The plain view keeps its keys and adds "view". */
+    const char *plain[] = { "files", "--json", at("jv") };
+    code = command_run_capture(plain, 3, out, sizeof out);
+    CHECK(code == 0 && strstr(out, "\"view\":\"folder\",\"folder\":") != NULL &&
+          strstr(out, "\"volume\":{") != NULL && strstr(out, "\"path\"") == NULL,
+          "the folder view: %d %s", code, out);
+
+    /* Wrong calls: refused, the JSON says so. */
+    static const char *const wrong[][6] = {
+        { "files", "--json", "--trash", "--recent" },
+        { "files", "--json", "--search" },
+        { "files", "--json", "--settings", "/config" },
+        { "files", "--json", "--recent", "/tmp" },
+        { "files", "--json", "--bogus" },
+    };
+    static const size_t wrong_argc[] = { 4, 3, 4, 4, 3 };
+    for (size_t i = 0; i < sizeof wrong_argc / sizeof wrong_argc[0]; i++) {
+        code = command_run_capture(wrong[i], wrong_argc[i], out, sizeof out);
+        CHECK(code == 2 && strstr(out, "\"ok\":false") != NULL, "wrong call %lu refused: %d %s",
+              (unsigned long)i, code, out);
+    }
+}
+
 /* `files --json`: what an agent reads instead of the window. Run as a
  * program (as an agent would), its output captured: the folder's items
  * with hostile names escaped, a missing folder said, wrong calls refused. */
@@ -1895,6 +2099,9 @@ static void test_json(void)
     const char *help[] = { "files", "--help" };
     code = command_run_capture(help, 2, out, sizeof out);
     CHECK(code == 0 && strstr(out, "files --json [FOLDER]") != NULL, "--help: %d %s", code, out);
+    CHECK(strstr(out, "--trash") != NULL && strstr(out, "--search") != NULL,
+          "--help names the other views: %s", out);
+    test_json_views();
 }
 
 static void test_window_files(void)
@@ -2030,6 +2237,10 @@ static void test_window_files(void)
     STEP_UNTIL(a, !load_pending() && index_of("b.txt") >= 0);
     CHECK(r == 0 && exists(at("win/b.txt")) && !exists(at("win/c.txt")),
           "an agent's Undo renamed c.txt back to b.txt: %s", error_name(r));
+    /* Redo (Ctrl+Y) would do it again (K550). */
+    CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo rename") == 0 &&
+          command_enabled(CMD_REDO) && !command_person_only(CMD_REDO),
+          "then Redo offers: %s", redo_label() != NULL ? redo_label() : "(nothing)");
     /* Next, the agent's new folder: undoing it moves it to the Trash - the
      * person's, as Move to Trash is. */
     CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo new item") == 0,
@@ -2048,6 +2259,9 @@ static void test_window_files(void)
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("made-by-agent") < 0);
         CHECK(!exists(at("win/made-by-agent")) && undo_label() == NULL,
               "the person's Ctrl+Z moved the new folder to the Trash; nothing more to undo");
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo new item") == 0,
+              "Redo would restore the new folder: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
         /* Delete (to the Trash), then the agent's Undo restores it. */
         click(a, view_item_id(index_of("b.txt")), 0);
         kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
@@ -2055,9 +2269,32 @@ static void test_window_files(void)
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") < 0);
         CHECK(!exists(at("win/b.txt")) && undo_label() != NULL &&
               strcmp(undo_label(), "Undo move to Trash") == 0, "Delete moved b.txt to the Trash");
+        CHECK(redo_label() == NULL && !command_enabled(CMD_REDO),
+              "a new change empties Redo: %s", redo_label() != NULL ? redo_label() : "");
         r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") >= 0);
         CHECK(r == 0 && exists(at("win/b.txt")), "an agent's Undo restored b.txt: %s",
+              error_name(r));
+        /* Redo moves it to the Trash again: the person's, as Delete is. */
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo move to Trash") == 0 &&
+              command_person_only(CMD_REDO), "Redo offers: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
+        r = kui_act(ui, view_command_id(CMD_REDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == -EACCES && exists(at("win/b.txt")),
+              "an agent can't redo a move to the Trash: %s", error_name(r));
+        click(a, view_item_id(index_of("b.txt")), 0);
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, 'y', KUI_MOD_CTRL);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") < 0);
+        CHECK(!exists(at("win/b.txt")) && undo_label() != NULL &&
+              strcmp(undo_label(), "Undo move to Trash") == 0 && redo_label() == NULL,
+              "the person's Ctrl+Y moved b.txt to the Trash again: %s / %s",
+              undo_label() != NULL ? undo_label() : "-", redo_label() != NULL ? redo_label()
+                                                                              : "-");
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") >= 0);
+        CHECK(r == 0 && exists(at("win/b.txt")), "and Undo restored it once more: %s",
               error_name(r));
     }
 
@@ -2101,6 +2338,61 @@ static void test_window_files(void)
     CHECK(undo_label() == NULL || strcmp(undo_label(), "Undo copy") != 0,
           "the stale record is dropped");
 
+    /* A move whose items came from two folders (as from Recent or
+     * Starred) is offered for Undo too: each goes back into its own
+     * folder; Redo moves them again (K550). */
+    {
+        char m1[FILE_PATH_MAX], m2[FILE_PATH_MAX], other[FILE_PATH_MAX];
+        strlcpy(m1, at("win/m1.txt"), sizeof m1);
+        strlcpy(other, at("win/other"), sizeof other);
+        strlcpy(m2, at("win/other/m2.txt"), sizeof m2);
+        CHECK(dir_create(other) == 0 && write_file(m1, "one", 3) == 0 &&
+              write_file(m2, "two", 3) == 0, "make m1.txt and other/m2.txt");
+        const char *two[2] = { m1, m2 };
+        files_transfer_paths(two, 2, sub, true);
+        STEP_UNTIL(a, !job_running() && !exists(m1) && !exists(m2));
+        CHECK(exists(at("win/sub/m1.txt")) && exists(at("win/sub/m2.txt")) &&
+              undo_label() != NULL && strcmp(undo_label(), "Undo move") == 0,
+              "a move from two folders can be undone: %s",
+              undo_label() != NULL ? undo_label() : "(no undo)");
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && exists(m1) && exists(m2));
+        CHECK(r == 0 && exists(m1) && exists(m2) && !exists(at("win/sub/m1.txt")) &&
+              !exists(at("win/sub/m2.txt")), "Undo put each back into its own folder: %s",
+              error_name(r));
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo move") == 0 &&
+              !command_person_only(CMD_REDO), "then Redo offers: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
+        r = kui_act(ui, view_command_id(CMD_REDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && !exists(m1) && !exists(m2));
+        CHECK(r == 0 && exists(at("win/sub/m1.txt")) && exists(at("win/sub/m2.txt")) &&
+              redo_label() == NULL && undo_label() != NULL &&
+              strcmp(undo_label(), "Undo move") == 0,
+              "an agent's Redo moved both again: %s", error_name(r));
+        /* And undone again: each still finds its own folder. */
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && exists(m1) && exists(m2));
+        CHECK(r == 0 && exists(m1) && exists(m2), "the redone move undone again: %s",
+              error_name(r));
+    }
+
+    /* K803: Copy m1.txt, select the folder "other", Paste into it (an
+     * agent may: the folder is the person's own). Only offered for one
+     * folder; the view stays where it is. */
+    key_event(a, KUI_KEY_F5, 0);
+    STEP_UNTIL(a, !load_pending() && index_of("other") >= 0 && index_of("m1.txt") >= 0);
+    click(a, view_item_id(index_of("m1.txt")), 0);
+    CHECK(!command_enabled(CMD_PASTE_INTO), "no Paste into for a file");
+    command_run(CMD_COPY);
+    click(a, view_item_id(index_of("other")), 0);
+    CHECK(command_enabled(CMD_PASTE_INTO), "Paste into for the one selected folder");
+    r = kui_act(ui, view_command_id(CMD_PASTE_INTO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    STEP_UNTIL(a, !job_running() && !load_pending() && exists(at("win/other/m1.txt")));
+    CHECK(r == 0 && exists(at("win/other/m1.txt")) && exists(at("win/m1.txt")) &&
+          strcmp(app.list.path, at("win")) == 0, "pasted into the folder, the view stays: %s",
+          error_name(r));
+    CHECK(file_delete(at("win/other/m1.txt")) == 0, "the copy removed again");
+
     /* An agent can't run a program by opening it: not one in /bin, and
      * not an ELF file dressed up as notes.txt (it would run as itself).
      * The person can. (Enter and double-click are the list's ACTIVATE.) */
@@ -2137,6 +2429,134 @@ static void test_window_files(void)
     navigate(at("win"), true);
     STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("win")) == 0);
 
+    /* Open with several selected opens each (K552): files with what suits
+     * them, a folder in a new window; the window shown stays put. */
+    {
+        char mix[FILE_PATH_MAX];
+        strlcpy(mix, at("win/mix"), sizeof mix);
+        CHECK(dir_create(mix) == 0 && write_file(at("win/mix/o1.txt"), "1", 1) == 0 &&
+              write_file(at("win/mix/o2.txt"), "2", 1) == 0 &&
+              dir_create(at("win/mix/of")) == 0, "make mix/o1.txt, o2.txt and of/");
+        navigate(mix, true);
+        STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, mix) == 0 &&
+                      app.list.count == 3);
+        key_event(a, 'a', KUI_MOD_CTRL);    /* Ctrl+A: the commands drawn with it */
+        app.scene_log[0] = '\0';
+        CHECK(!command_person_only(CMD_OPEN), "Open of two notes and a folder is an "
+              "agent's too");
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && strstr(app.scene_log, "o1.txt;") != NULL &&
+              strstr(app.scene_log, "o2.txt;") != NULL &&
+              strstr(app.scene_log, "files of;") != NULL && strcmp(app.list.path, mix) == 0 &&
+              strstr(app.status, "Opened 3 items") != NULL,
+              "an agent's Open opened all three: %s (%s) selected %lu box %s: [%s] %s",
+              error_name(r), kui_refusal(ui), (unsigned long)app.selected,
+              dialog_open() ? dialog_title() : "-", app.scene_log, app.status);
+
+        /* One of them a program (an ELF file named prog.txt): an agent's
+         * Open is refused as a whole; the person's runs it with the rest. */
+        CHECK(write_file(at("win/mix/prog.txt"), elf, sizeof elf) == 0, "write prog.txt");
+        key_event(a, KUI_KEY_F5, 0);
+        STEP_UNTIL(a, !load_pending() && index_of("prog.txt") >= 0);
+        command_run(CMD_SELECT_ALL);
+        app.scene_log[0] = '\0';
+        CHECK(command_person_only(CMD_OPEN), "Open is the person's with a program among them");
+        app.agent = true;               /* past kui's mark: the gate itself */
+        open_selected();
+        app.agent = false;
+        step(a);
+        CHECK(app.scene_log[0] == '\0' && strstr(app.status, "Refused: running programs")
+              != NULL, "an agent's Open with a program among them opens nothing: [%s] %s",
+              app.scene_log, app.status);
+        command_run(CMD_OPEN);
+        step(a);
+        CHECK(strstr(app.scene_log, "prog.txt;") != NULL &&
+              strstr(app.scene_log, "o1.txt;") != NULL, "the person's Open runs it too: [%s]",
+              app.scene_log);
+
+        /* More than 15: a question first, the person's to answer. */
+        char many[FILE_PATH_MAX];
+        strlcpy(many, at("win/many"), sizeof many);
+        CHECK(dir_create(many) == 0, "make win/many");
+        for (int k = 0; k < 17; k++) {
+            char name[32];
+            snprintf(name, sizeof name, "win/many/n%02d.txt", k);
+            write_file(at(name), "n", 1);
+        }
+        navigate(many, true);
+        STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, many) == 0 &&
+                      app.list.count == 17);
+        key_event(a, 'a', KUI_MOD_CTRL);
+        app.scene_log[0] = '\0';
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0 &&
+              app.scene_log[0] == '\0', "opening 17 asks first: %s (%s) %s; %s",
+              error_name(r), kui_refusal(ui), dialog_open() ? dialog_title() : "(no box)",
+              app.status);
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == -EACCES && dialog_open() && app.scene_log[0] == '\0',
+              "an agent can't say yes: %s", error_name(r));
+        kui_act(ui, dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+        CHECK(!dialog_open() && app.scene_log[0] == '\0', "Cancel opens nothing: [%s]",
+              app.scene_log);
+        /* An agent's 17, one file swapped for a program while the question
+         * is up: the person's yes opens the 16 others, never the program
+         * (checked again as it opens, as the asker). */
+        app.scene_log[0] = '\0';
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,
+              "the agent's 17 asks: %s", error_name(r));
+        CHECK(write_file(at("win/many/n03.txt"), elf, sizeof elf) == 0, "swap n03 for a program");
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+        size_t swapped_opened = 0;
+        for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
+            swapped_opened++;
+        CHECK(r == 0 && strstr(app.scene_log, "n03.txt;") == NULL && swapped_opened == 16 &&
+              strstr(app.status, "Opened 16 of 17") != NULL,
+              "an agent's list never runs the swapped-in program: %lu [%s] %s",
+              (unsigned long)swapped_opened, app.scene_log, app.status);
+        CHECK(write_file(at("win/many/n03.txt"), "n", 1) == 0, "n03 a note again");
+        app.scene_log[0] = '\0';
+        kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,
+              "the person's Open asks too");
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        CHECK(r == 0, "the person's yes is taken: %s (%s)", error_name(r), kui_refusal(ui));
+        STEP_UNTIL(a, !dialog_open());
+        size_t opened = 0;
+        for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
+            opened++;
+        CHECK(opened == 17 && strstr(app.status, "Opened 17 items") != NULL,
+              "the person's yes opened all 17: %lu, %s", (unsigned long)opened, app.status);
+
+        /* More than Files keeps track of (64): refused, nothing started. */
+        for (int k = 17; k < 66; k++) {
+            char name[32];
+            snprintf(name, sizeof name, "win/many/n%02d.txt", k);
+            write_file(at(name), "n", 1);
+        }
+        key_event(a, KUI_KEY_F5, 0);
+        STEP_UNTIL(a, !load_pending() && app.list.count == 66);
+        key_event(a, 'a', KUI_MOD_CTRL);
+        app.scene_log[0] = '\0';
+        kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(dialog_open() && strcmp(dialog_title(), "Too many to open") == 0 &&
+              strstr(dialog_text(), "at most 64") != NULL && app.scene_log[0] == '\0',
+              "opening 66 is refused: %s", dialog_open() ? dialog_text() : "(no box)");
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+    }
+    navigate(at("win"), true);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("win")) == 0);
+
     /* A folder changed outside (another program): seen, read again. */
     CHECK(write_file(at("win/outside.txt"), "o", 1) == 0, "write a file from outside");
     STEP_UNTIL(a, index_of("outside.txt") >= 0);
@@ -2149,6 +2569,167 @@ static void test_window_files(void)
     delete_tree(at("win"), &rep, NULL);
     delete_tree(at("win-trash"), &rep, NULL);
     CHECK(!exists(at("win")) && !exists(at("win-trash")), "removed the window's folders");
+}
+
+/* Shortcuts (fileops/shortcut.c): made, named, listed with their
+ * target's kind, opened as their target, broken ones said so, hostile
+ * ones refused; then in the window: Create shortcut, Enter on one, its
+ * rename (the extension kept), and a broken one's "Delete shortcut". */
+static void test_shortcuts(void)
+{
+    bool made = dir_create(at("sc")) == 0 && dir_create(at("sc/Projects")) == 0 &&
+                write_file(at("sc/notes.txt"), "n", 1) == 0 && dir_create(at("sc/links")) == 0;
+    CHECK(made, "make the shortcut test's folders");
+    if (!made)
+        return;
+    char path[FILE_PATH_MAX], target[FILE_PATH_MAX];
+    enum item_kind kind;
+    int r = shortcut_create(at("sc/links"), at("sc/Projects"), path, sizeof path);
+    CHECK(r == 0 && strcmp(path_name(path), "Projects.kshortcut") == 0,
+          "a shortcut named as its target: %s %s", error_name(r), path);
+    r = shortcut_create(at("sc/links"), at("sc/Projects"), path, sizeof path);
+    CHECK(r == 0 && strcmp(path_name(path), "Projects (2).kshortcut") == 0,
+          "a second one: Projects (2): %s %s", error_name(r), path);
+    r = shortcut_create(at("sc/links"), at("sc/notes.txt"), path, sizeof path);
+    CHECK(r == 0 && strcmp(path_name(path), "notes.txt.kshortcut") == 0,
+          "a file's keeps its extension inside: %s", path);
+    r = shortcut_resolve(at("sc/links/Projects.kshortcut"), target, &kind);
+    CHECK(r == 0 && kind == KIND_FOLDER && strcmp(target, at("sc/Projects")) == 0,
+          "it leads to the folder: %s %d %s", error_name(r), (int)kind, target);
+    r = shortcut_resolve(at("sc/links/notes.txt.kshortcut"), target, &kind);
+    CHECK(r == 0 && kind == KIND_TEXT, "and the other to a text file: %d", (int)kind);
+    CHECK(shortcut_create(at("sc/links"), "relative/path", NULL, 0) == -EINVAL &&
+          shortcut_create(at("sc/links"), "/tmp/../etc", NULL, 0) == -EINVAL,
+          "no relative or .. target is written");
+
+    /* A shortcut of a shortcut opens as a file: never followed. */
+    r = shortcut_create(at("sc"), at("sc/links/Projects.kshortcut"), path, sizeof path);
+    r = r < 0 ? r : shortcut_resolve(path, target, &kind);
+    CHECK(r == 0 && kind == KIND_FILE, "a shortcut to a shortcut is a file: %s %d",
+          error_name(r), (int)kind);
+    file_delete(path);
+
+    /* Hostile ones, as from a USB stick. */
+    static const char dotdot[] = "Kovalen shortcut 1\ntarget=/tmp/../etc\n";
+    CHECK(write_file(at("sc/links/evil.kshortcut"), dotdot, sizeof dotdot - 1) == 0 &&
+          shortcut_resolve(at("sc/links/evil.kshortcut"), target, &kind) == -EINVAL,
+          "a .. target is refused");
+    static char big[SHORTCUT_MAX_BYTES + 100];
+    memset(big, '\n', sizeof big);
+    memcpy(big, "Kovalen shortcut 1\ntarget=/tmp\n", 31);
+    CHECK(write_file(at("sc/links/big.kshortcut"), big, sizeof big) == 0 &&
+          shortcut_resolve(at("sc/links/big.kshortcut"), target, &kind) == -EFBIG,
+          "a file far too big for a shortcut is refused");
+    file_delete(at("sc/links/big.kshortcut"));
+
+    /* The listing: kind, the target's kind for the picture, "Shortcut". */
+    struct listing l;
+    memset(&l, 0, sizeof l);
+    r = listing_load(&l, at("sc/links"));
+    CHECK(r == 0 && l.count == 4, "the links folder read: %s %u", error_name(r),
+          (unsigned)l.count);
+    for (size_t i = 0; r == 0 && i < l.count; i++) {
+        const struct item *it = &l.items[i];
+        const char *name = item_name(&l, it);
+        char type[64];
+        item_type_text(&l, it, type, sizeof type);
+        CHECK(it->kind == KIND_SHORTCUT && strcmp(type, "Shortcut") == 0,
+              "%s listed as a shortcut: %d %s", name, (int)it->kind, type);
+        enum item_kind want = strncmp(name, "Projects", 8) == 0 ? KIND_FOLDER
+                            : strcmp(name, "notes.txt.kshortcut") == 0 ? KIND_TEXT : KIND_COUNT;
+        CHECK(item_shortcut_kind(it) == want &&
+              item_icon_kind(it) == (want == KIND_COUNT ? KIND_FILE : want),
+              "%s shows its target's picture: %d", name, (int)item_shortcut_kind(it));
+        CHECK((it->attributes & ~(0xFFu << ITEM_SHORTCUT_SHIFT)) < (1u << 8),
+              "%s: the kernel's attributes kept apart", name);
+    }
+    listing_free(&l);
+
+    /* The target goes: the shortcut is broken, and says where it led. */
+    CHECK(file_delete(at("sc/notes.txt")) == 0, "delete the file");
+    r = shortcut_resolve(at("sc/links/notes.txt.kshortcut"), target, &kind);
+    CHECK(r == -ENOENT && strcmp(target, at("sc/notes.txt")) == 0,
+          "a missing target: %s %s", error_name(r), target);
+
+    /* ---- the window ---- */
+    bool trash = (dir_create(at("sc-trash")) == 0 || exists(at("sc-trash"))) &&
+                 trash_prepare(at("sc-trash")) == 0;
+    CHECK(trash, "make the shortcut test's Trash");
+    files_use_trash(at("sc-trash"));
+    kui_app *a = NULL;
+    r = files_headless_open(at("sc"), &a);
+    CHECK(r == 0, "open the window on %s: %s", at("sc"), error_name(r));
+    if (r < 0) {
+        files_use_trash(NULL);
+        return;
+    }
+    kui_ui *ui = kui_app_ui(a);
+    STEP_UNTIL(a, !load_pending() && app.list.count == 2);
+
+    /* An agent: Create shortcut on Projects - made here, selected. */
+    click(a, view_item_id(index_of("Projects")), 0);
+    r = kui_act(ui, view_command_id(CMD_CREATE_SHORTCUT), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    STEP_UNTIL(a, !load_pending() && index_of("Projects.kshortcut") >= 0);
+    CHECK(r == 0 && exists(at("sc/Projects.kshortcut")) &&
+          strcmp(focused_name(), "Projects.kshortcut") == 0,
+          "Create shortcut made it, selected: %s %s", error_name(r), focused_name());
+    long i = index_of("Projects.kshortcut");
+    CHECK(i >= 0 && item_icon_kind(&app.list.items[i]) == KIND_FOLDER,
+          "it shows a folder's picture");
+
+    /* Rename: the box shows "Projects", the extension stays on. */
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_F2, 0);
+    CHECK(dialog_open(), "F2 asks the new name");
+    kui_act_text(ui, dialog_field_id(), "Work", 4, KUI_SOURCE_PERSON, 0);
+    step(a);
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !load_pending() && index_of("Work.kshortcut") >= 0);
+    CHECK(exists(at("sc/Work.kshortcut")) && !exists(at("sc/Projects.kshortcut")),
+          "renamed to Work, still a shortcut: %s", focused_name());
+
+    /* Enter on it: the folder it leads to is shown. */
+    click(a, view_item_id(index_of("Work.kshortcut")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_ENTER, 0);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("sc/Projects")) == 0);
+    CHECK(strcmp(app.list.path, at("sc/Projects")) == 0, "Enter showed its target: %s",
+          app.list.path);
+
+    /* A broken one: said so, and "Delete shortcut" puts it in the Trash. */
+    navigate(at("sc/links"), true);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("sc/links")) == 0);
+    click(a, view_item_id(index_of("notes.txt.kshortcut")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    app.scene_log[0] = '\0';
+    key_event(a, KUI_KEY_ENTER, 0);
+    step(a);
+    CHECK(dialog_open() && strcmp(dialog_title(), "Shortcut target missing") == 0 &&
+          strstr(dialog_text(), "notes.txt") != NULL && app.scene_log[0] == '\0',
+          "a broken shortcut says so, opening nothing: %s",
+          dialog_open() ? dialog_text() : "(no box)");
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !job_running() && !load_pending() && index_of("notes.txt.kshortcut") < 0);
+    CHECK(!exists(at("sc/links/notes.txt.kshortcut")),
+          "Delete shortcut moved it to the Trash");
+    /* A hostile one: refused with the reason, nothing opened. */
+    click(a, view_item_id(index_of("evil.kshortcut")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_ENTER, 0);
+    step(a);
+    CHECK(dialog_open() && strcmp(dialog_title(), "Can't open shortcut") == 0 &&
+          app.scene_log[0] == '\0', "a bad shortcut is refused: %s",
+          dialog_open() ? dialog_title() : "(no box)");
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !dialog_open());
+    files_scene_close(a);
+    files_use_trash(NULL);
+
+    struct op_report rep;
+    report_init(&rep);
+    delete_tree(at("sc"), &rep, NULL);
+    delete_tree(at("sc-trash"), &rep, NULL);
+    CHECK(!exists(at("sc")) && !exists(at("sc-trash")), "removed the shortcut test's folders");
 }
 
 /* The Properties window, headless on a real file: the person changes
@@ -2218,7 +2799,7 @@ static void test_pictures(void)
     static const struct { const char *name; uint64_t expected; } scenes[FILES_SCENE_COUNT] = {
         [FILES_SCENE_LIST]       = { "list", 0xf0092f0e2a8ab2baull },
         [FILES_SCENE_ICONS]      = { "icons", 0xe11dda355967a8b6ull },
-        [FILES_SCENE_MENU]       = { "menu", 0xf2deebf5f2cf93b7ull },
+        [FILES_SCENE_MENU]       = { "menu", 0x74b9d88041a4f97eull },
         [FILES_SCENE_COMPUTER]   = { "computer", 0x2996e4d523f3ba32ull },
         [FILES_SCENE_PROPERTIES] = { "properties", 0x5ef180534a839166ull },
     };
@@ -2334,6 +2915,7 @@ int files_selftest(void)
         test_jobs();
         test_json();
         test_window_files();
+        test_shortcuts();
         test_properties_window();
     }
     test_window_scene();

@@ -257,6 +257,54 @@ static void test_open(void)
     chooser_free(&c);
 }
 
+/* K800: a shortcut in the chooser stands for its target - a folder's
+ * opens that folder, a file's is the file chosen; a shortcut to a file of
+ * another type, or one that leads nowhere, isn't offered; choosing a
+ * folder takes a shortcut's target folder. */
+static void test_shortcuts(void)
+{
+    static struct chooser c;
+    char to_sub[FILE_PATH_MAX], to_c[FILE_PATH_MAX], to_png[FILE_PATH_MAX];
+    char gone[FILE_PATH_MAX];
+    CHECK_EQ(dir_create(DIR "/links"), 0);
+    CHECK_EQ(make_file(DIR "/links/gone.txt", "soon gone"), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/sub", to_sub, sizeof to_sub), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/sub/c.txt", to_c, sizeof to_c), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/b.png", to_png, sizeof to_png), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/links/gone.txt", gone, sizeof gone), 0);
+    CHECK_EQ(file_delete(DIR "/links/gone.txt"), 0);
+    ready(&c, WM_CHOOSE_OPEN, "txt", "", DIR "/links");
+    char names[256];
+    shown_names(&c, names, sizeof names);
+    CHECK(index_of(&c, path_name(to_sub)) >= 0 && index_of(&c, path_name(to_c)) >= 0);
+    CHECK(index_of(&c, path_name(to_png)) < 0 && index_of(&c, path_name(gone)) < 0);
+    kui_app *a = app_for(&c);
+    CHECK(a != NULL);
+    if (a != NULL) {
+        send(a, &c, MSG_PICK, index_of(&c, path_name(to_sub)), KUI_WHAT_ACTIVATE, NULL);
+        CHECK_STR(c.folder, DIR "/sub");
+        chooser_go(&c, DIR "/links");
+        send(a, &c, MSG_PICK, index_of(&c, path_name(to_c)), KUI_WHAT_ACTIVATE, NULL);
+        CHECK_STR(accepted_path, DIR "/sub/c.txt");
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+    ready(&c, WM_CHOOSE_FOLDER, "", "", DIR "/links");
+    shown_names(&c, names, sizeof names);
+    CHECK_STR(names, path_name(to_sub));          /* only the folder's shortcut */
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_PICK, 0, KUI_WHAT_PRESS, NULL);
+        send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+        CHECK_STR(c.result, DIR "/sub");
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+    struct op_report r;
+    memset(&r, 0, sizeof r);
+    CHECK_EQ(delete_tree(DIR "/links", &r, NULL), 0);
+}
+
 /* The sidebar's places, pressed as a click presses them (each went to the
  * second place: kui sends a nav item's value as 1). */
 static void test_places(void)
@@ -745,6 +793,134 @@ static void mic_arm(struct micask *m)
     mic_send(m, MIC_MSG_ARM, KUI_SOURCE_PROGRAM, id);
 }
 
+
+/* K670 review: a title that only LOOKS like another name is no title.
+ * appconf refuses invisible characters and broken UTF-8 in a title or a
+ * description; a title that gets past it anyway is compared by its look
+ * (app_names.c), against the built-in apps, the other installed apps'
+ * titles and installed names, the system's own programs and words. */
+static void test_lookalike_titles(struct micask *m, struct audio_mic_question *q,
+                                  struct app_catalog *catalog)
+{
+    static const char *const refused[] = {
+        "Camera\xC2\x85",              /* U+0085, a C1 control: drawn as nothing */
+        "Camera\xC2\xA0",              /* a no-break space at the end            */
+        "Cam\xE2\x80\x8D" "era",         /* a zero-width joiner inside             */
+        "\xEF\xBB\xBF" "Camera",         /* a byte order mark first                */
+        "Cam\xE2\x80\xAE" "era",         /* right-to-left override                 */
+        "Cam\xC2\xAD" "era",             /* a soft hyphen                          */
+        "Camera\xE2\x81\xA0",           /* a word joiner                          */
+        "Cam\xC1\x81" "ra",              /* an overlong 'A'                        */
+        "Camera\xFF",                  /* not UTF-8                              */
+        "Camera\xE2\x80",               /* cut off                                */
+        "Cam\xED\xA0\x80" "era",         /* a surrogate half                       */
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        char text[256];
+        snprintf(text, sizeof text, "name = fake\nversion = 1\nprogram = fake\ntitle = %s\n",
+                 refused[i]);
+        struct appconf conf;
+        char why[96];
+        CHECK_EQ(appconf_parse(text, strlen(text), &conf, why, sizeof why), -1);
+        snprintf(text, sizeof text, "name = fake\nversion = 1\nprogram = fake\n"
+                 "description = %s\n", refused[i]);
+        CHECK_EQ(appconf_parse(text, strlen(text), &conf, why, sizeof why), -1);
+    }
+    {
+        static const char good[] = "name = fake\nversion = 1\nprogram = fake\n"
+                                   "title = Caf\xC3\xA9 Notes\ndescription = Notes, with \xE2\x82\xAC\n";
+        struct appconf conf;
+        CHECK_EQ(appconf_parse(good, strlen(good), &conf, NULL, 0), 0);
+        CHECK_STR(conf.title, "Caf\xC3\xA9 Notes");
+    }
+    /* Past appconf (the tests' own catalog): the look decides. */
+    static const char *const lookalikes[] = {
+        "Camera\xC2\x85", "Camera\xC2\xA0", "Cam\xE2\x80\x8D" "era", "\xC2\xA0 camera",
+        "Ca\xE2\x80\x8Bmera", "CAMERA\xEF\xBB\xBF", "Task  Manager", "calc",
+        "Kernel", "A Program", "kovalen  security", "Administrator", "ROOT", "System",
+        "portalk", "Desktop", "VoiceNotes", "brokenapp",
+        /* K730: other scripts' look-alike letters */
+        "\xD0\xA1\xD0\xB0mera",          /* Cyrillic С and а                      */
+        "C\xCE\xB1m\xD0\xB5r\xD0\xB0",   /* Greek α, Cyrillic е and а             */
+        "\xD0\xA1\xD0\x90\xD0\x9C\xD0\x95R\xD0\x90", /* СAМЕRА in capitals     */
+        "Vo\xC4\xB1" "ce Notes",        /* a dotless i                           */
+    };
+    for (size_t i = 0; i < sizeof lookalikes / sizeof lookalikes[0]; i++) {
+        app_catalog_init(catalog);
+        CHECK(app_catalog_add_test(catalog, "voicenotes", "Voice Notes"));
+        CHECK(app_catalog_add_test(catalog, "fakeapp", lookalikes[i]));
+        catalog->seen_count = 1;            /* an app whose app.conf failed */
+        strlcpy(catalog->seen_name[0], "brokenapp", sizeof catalog->seen_name[0]);
+        strlcpy(q->subject, "app:fakeapp", sizeof q->subject);
+        m->catalog = catalog;
+        micask_init(m, q);
+        if (strcmp(m->who, "\"fakeapp\" wants to use the microphone") != 0) {
+            printf("portalk selftest: FAILED: the title %zu passed: %s\n", i, m->who);
+            failures++;
+        }
+        checks++;
+    }
+    /* A title of its own, beyond ASCII, is shown as it is. */
+    app_catalog_init(catalog);
+    CHECK(app_catalog_add_test(catalog, "notes", "Caf\xC3\xA9 Notes"));
+    strlcpy(q->subject, "app:notes", sizeof q->subject);
+    micask_init(m, q);
+    CHECK_STR(m->who, "\"Caf\xC3\xA9 Notes\" wants to use the microphone");
+    /* A real Cyrillic title that passes for nothing is shown as it is:
+     * only the letters that look Latin are compared as Latin (K730). */
+    app_catalog_init(catalog);
+    CHECK(app_catalog_add_test(catalog, "notes", "\xD0\x97\xD0\xB0\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB8"));
+    micask_init(m, q);
+    CHECK_STR(m->who, "\"\xD0\x97\xD0\xB0\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB8\" wants to use the microphone");
+    app_catalog_init(catalog);
+}
+
+/* K670 review: an icon is kept by name AND install (a reinstalled app
+ * shows its new picture), and a file over 1 MiB is never decoded. */
+static void test_icon_cache(void)
+{
+    static const char path_a[] = "/tmp/portalk-icon-a.bmp", path_b[] = "/tmp/portalk-icon-b.bmp",
+                      path_big[] = "/tmp/portalk-icon-big.bmp";
+    static uint32_t pixels[24 * 24];
+    struct gfx_surface pic;
+    gfx_surface_init(&pic, pixels, 24, 24, 24);
+    gfx_fill_rect(&pic, gfx_surface_rect(&pic), gfx_rgb(200, 30, 30));
+    CHECK_EQ(gfx_image_save(path_a, &pic, gfx_surface_rect(&pic), false), 0);
+    CHECK_EQ(gfx_image_save(path_big, &pic, gfx_surface_rect(&pic), false), 0);
+    gfx_fill_rect(&pic, gfx_surface_rect(&pic), gfx_rgb(30, 30, 200));
+    CHECK_EQ(gfx_image_save(path_b, &pic, gfx_surface_rect(&pic), false), 0);
+    /* The same small picture, then 1.5 MiB of nothing after it. */
+    int h = file_open(path_big, FILE_WRITE | FILE_APPEND);
+    CHECK(h >= 0);
+    if (h >= 0) {
+        static uint8_t zeros[64 * 1024];
+        for (int i = 0; i < 24; i++)
+            CHECK_EQ(file_write(h, zeros, sizeof zeros), (long)sizeof zeros);
+        handle_close(h);
+    }
+    static struct app_catalog c;
+    app_catalog_init(&c);
+    CHECK(app_catalog_add_test_icon(&c, "iconapp", "Icon App", "1111111111111111", path_a));
+    const struct app_icon *first = app_icon_get(&c, "@iconapp");
+    CHECK(app_icon_cached_test("@iconapp", "1111111111111111"));
+    uint32_t red = first->small.pixels[8 * first->small.stride + 8];
+    /* Reinstalled: a new install, a new picture. */
+    app_catalog_init(&c);
+    CHECK(app_catalog_add_test_icon(&c, "iconapp", "Icon App", "2222222222222222", path_b));
+    const struct app_icon *second = app_icon_get(&c, "@iconapp");
+    CHECK(second != first);
+    CHECK(app_icon_cached_test("@iconapp", "2222222222222222"));
+    CHECK(second->small.pixels[8 * second->small.stride + 8] != red);
+    CHECK(first->small.pixels[8 * first->small.stride + 8] == red);   /* still good */
+    /* Too big a file: the generic icon, whatever is in it. */
+    CHECK(app_catalog_add_test_icon(&c, "bigicon", "Big Icon", "3333333333333333", path_big));
+    const struct app_icon *big = app_icon_get(&c, "@bigicon");
+    CHECK(big->small.pixels == app_icon_get(&c, "app")->small.pixels);
+    file_delete(path_a);
+    file_delete(path_b);
+    file_delete(path_big);
+}
+
 static void test_micask(void)
 {
     static struct micask m;
@@ -775,6 +951,66 @@ static void test_micask(void)
     micask_init(&m, &q);
     CHECK_STR(m.kind, "The program /home/ana/rec");
     CHECK_STR(m.who, "\"rec\" wants to use the microphone");
+    /* K670 (option B): the headline shows the Applications list's name.
+     * A system program: its title. An installed app: its title, unless
+     * that is a built-in app's ("Camera") or another installed app's
+     * (trimmed, without case) - then its installed name; one whose
+     * app.conf could not be read: its installed name. The verified line
+     * always names the installed app. */
+    static struct app_catalog catalog;
+    app_catalog_init(&catalog);
+    CHECK(app_catalog_add_test(&catalog, "recorder", "Camera"));
+    CHECK(app_catalog_add_test(&catalog, "voicenotes", "Voice Notes"));
+    CHECK(app_catalog_add_test(&catalog, "twin-a", "Twin"));
+    CHECK(app_catalog_add_test(&catalog, "twin-b", " twin "));
+    CHECK(app_catalog_add_test(&catalog, "broken", NULL));
+    CHECK(app_catalog_add_test(&catalog, "spaces", "  "));
+    m.catalog = &catalog;
+    sample_mic_question(&q);
+    micask_init(&m, &q);
+    CHECK(m.catalog == &catalog);                          /* kept by init */
+    CHECK_STR(m.who, "\"recorder\" wants to use the microphone");
+    CHECK_STR(m.kind, "The installed app \"recorder\"");
+    static const struct { const char *subject, *shown; } named[] = {
+        { "app:voicenotes", "Voice Notes" },
+        { "app:twin-a", "twin-a" },
+        { "app:twin-b", "twin-b" },
+        { "app:broken", "broken" },
+        { "app:spaces", "spaces" },
+        { "app:gone", "gone" },
+        { "bin:recorder", "Recorder" },
+        { "bin:cameraapp", "Camera" },
+        { "bin:sometool", "sometool" },
+    };
+    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
+        strlcpy(q.subject, named[i].subject, sizeof q.subject);
+        micask_init(&m, &q);
+        char want[96];
+        snprintf(want, sizeof want, "\"%s\" wants to use the microphone", named[i].shown);
+        CHECK_STR(m.who, want);
+    }
+    strlcpy(q.subject, "app:voicenotes", sizeof q.subject);
+    micask_init(&m, &q);
+    CHECK_STR(m.kind, "The installed app \"voicenotes\"");
+    /* A title that is a built-in app's in another case is no title. */
+    app_catalog_init(&catalog);
+    CHECK(app_catalog_add_test(&catalog, "fakecam", "  cAMERA "));
+    strlcpy(q.subject, "app:fakecam", sizeof q.subject);
+    m.camera = true;
+    micask_init(&m, &q);
+    CHECK_STR(m.who, "\"fakecam\" wants to use the camera");
+    /* The window title names the subject too, never argv[0] (K670 review). */
+    strlcpy(q.program, "Settings", sizeof q.program);
+    micask_init(&m, &q);
+    char window_title[WM_TITLE_MAX];
+    micask_window_title(&m, window_title, sizeof window_title);
+    CHECK_STR(window_title, "Camera - fakecam");
+    m.camera = false;
+    micask_init(&m, &q);
+    micask_window_title(&m, window_title, sizeof window_title);
+    CHECK_STR(window_title, "Microphone - fakecam");
+    test_lookalike_titles(&m, &q, &catalog);
+    m.catalog = NULL;
     sample_mic_question(&q);
     micask_init(&m, &q);
     /* Allow is dead until the window has been in front for the delay;
@@ -894,6 +1130,8 @@ static kui_app *root_app;
 static int fake_start(struct rootask *r)
 {
     start_calls++;
+    if (r->action == WM_ROOT_RUN_PROGRAM && start_gives == 0)
+        r->started_pid = 4242;          /* what the kernel would give */
     strlcpy(started_password, r->password, sizeof started_password);
     strlcpy(started_fresh, r->fresh, sizeof started_fresh);
     return start_gives;
@@ -1063,7 +1301,7 @@ static void test_root(void)
     /* Only what the desktop sends. */
     r.start = fake_start;
     CHECK(!rootask_init(&r, 0, 0, "x", "a"));
-    CHECK(!rootask_init(&r, WM_ROOT_DELETE_ACCOUNT + 1, 0, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM + 1, 0, "x", "a"));
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 2, "x", "a"));
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", ""));
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", NULL));
@@ -1287,10 +1525,157 @@ static void test_root(void)
     test_root_typing();
 }
 
+/* K539: a program as root - the exact program and each argument shown,
+ * anything but a boot-image /bin program refused before the password,
+ * started (detached) means done; the kernel's own refusal said too. */
+static void test_root_program(void)
+{
+    static struct rootask r;
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files sleep \"two words\"");
+    CHECK(r.phase == ROOTASK_ASKING);
+    CHECK(strcmp(r.ok_label, "Run") == 0);
+    CHECK(strstr(r.what, "Run as root: /bin/files") != NULL);
+    CHECK(strstr(r.what, "\nArgument 1: \"sleep\"") != NULL);
+    CHECK(strstr(r.what, "\nArgument 2: \"two words\"") != NULL);
+    CHECK(rootask_what_height(&r) >= 48);            /* three lines */
+    CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, WM_ROOT_OPTION_DELETE, "x", "/bin/files"));
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files sleep");
+    start_gives = 0;
+    /* An agent's OK and typing count for nothing. */
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_AGENT, "toor", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_AGENT, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 1);
+    CHECK(strcmp(started_password, "root pw") == 0);
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK(r.phase == ROOTASK_DONE && r.status == 0);
+    CHECK(strstr(r.info, "Started /bin/files as root (process 4242)") != NULL);
+    CHECK_EQ(r.poll_timer, 0);                       /* nothing to wait for */
+    /* Refused at once, the rule named, Close only: not the boot image's
+     * /bin, a path trick, an installed app, a bare name, a service's own,
+     * a broken command line. */
+    static const char *const refused[] = {
+        "/tmp/x", "/bin/../tmp/x", "/bin/sub/x", "/InstalledApps/snake/snake", "spin",
+        "/bin/.hidden", "/bin/initk", "/bin/portalk", "\"/bin/files", "",
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        if (refused[i][0] == '\0') {
+            CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, 0, "x", ""));
+            continue;
+        }
+        root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, refused[i]);
+        CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+        CHECK(strstr(r.info, "can't run as root") != NULL);
+        root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+        root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+        CHECK_EQ(start_calls, 0);
+    }
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/initk");
+    CHECK(strstr(r.info, "part of the system") != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/../tmp/x");
+    CHECK(strstr(r.info, "not a plain full path") != NULL);
+    /* Owner, 25 December 2026: interpreters, shells and file writers are
+     * refused with the kernel's words, before the password. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/lua /tmp/x.lua");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/fetch https://example.org -o /bin/x");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/taskmgr --golden-out /bin");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_TEST) != NULL);
+    /* A command that only prints: refused, its output would go nowhere. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/service list");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_PRINTS) != NULL);
+    /* A command-line tool started: the answer says its output isn't shown. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/service restart netk");
+    CHECK(r.phase == ROOTASK_ASKING);
+    start_gives = 0;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+    CHECK(r.phase == ROOTASK_DONE && r.status == 0);
+    CHECK(strstr(r.info, "Started service as root (process 4242). Its output isn't shown "
+                         "here; to see it, use sudo in a terminal.") != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/tmp/x");
+    CHECK(strstr(r.info, "/bin/NAME") != NULL);
+    /* The kernel refused where the dialog didn't (the file opened is not
+     * the boot image's): said, Close only. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
+    start_gives = -EPERM;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 1);
+    CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+    CHECK(strstr(r.info, "kernel refused") != NULL);
+    /* An argument of spaces, or with spaces at its edges, is shown in
+     * quotes: it can't pass for another line or argument (review 5c). */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files \"   \" \" x \"");
+    CHECK(r.phase == ROOTASK_ASKING);
+    CHECK(strstr(r.what, "\nArgument 1: \"   \"\nArgument 2: \" x \"") != NULL);
+    /* Bidi and zero-width characters: refused with the kernel's own rule
+     * (review 5b), not as "a control character". */
+    static const char *const unshowable[] = {
+        "/bin/files a\xE2\x80\xAE" "b",             /* U+202E right-to-left override */
+        "/bin/files a\xE2\x80\x8B" "b",             /* U+200B zero-width space */
+        "/bin/files a\xEF\xBB\xBF" "b",             /* U+FEFF */
+        "/bin/files a\xC0\xAF" "b",                  /* an overlong '/' */
+        "/bin/files a\xED\xA0\x80" "b",             /* a surrogate */
+    };
+    for (size_t i = 0; i < sizeof unshowable / sizeof unshowable[0]; i++) {
+        root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, unshowable[i]);
+        CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+        CHECK(strstr(r.info, "can't show as they are") != NULL);
+    }
+    CHECK(login_root_text_shown_ok("caf\xC3\xA9 \xF0\x9F\x99\x82"));  /* é and an emoji */
+    /* The longest line the dialog shows whole, and one character more:
+     * refused before the password, the rule named - never shown cut (the
+     * kernel would get it whole). Six arguments of W, grown together. */
+    {
+        static char line[FILE_PATH_MAX];
+        size_t longest = 0, over = 0;
+        for (size_t width = 1; width <= 38 && over == 0; width++) {   /* 10 + 6 * 40 < 256 */
+            for (size_t extra = 0; extra < 6 && over == 0; extra++) {
+                /* arguments 1..extra are one W longer than the rest */
+                size_t used = (size_t)snprintf(line, sizeof line, "/bin/files");
+                for (size_t a = 0; a < 6; a++) {
+                    line[used++] = ' ';
+                    size_t n = width + (a < extra ? 1 : 0);
+                    for (size_t k = 0; k < n; k++)
+                        line[used++] = 'W';
+                }
+                line[used] = '\0';
+                root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, line);
+                if (r.phase == ROOTASK_ASKING) {
+                    longest = used;
+                    /* every argument whole in what is shown */
+                    const char *at = r.what;
+                    for (size_t a = 0; a < 6 && at != NULL; a++)
+                        at = strstr(at, "\nArgument ");
+                    CHECK(at != NULL);
+                    CHECK(rootask_what_height(&r) <= ROOTASK_WHAT_LINES * 24);
+                } else {
+                    over = used;
+                    CHECK(r.status == -EPERM && strstr(r.info, "too long to show whole") != NULL);
+                    CHECK(strstr(r.what, "W\"") == NULL);  /* no argument shown, cut */
+                    CHECK_EQ(start_calls, 0);
+                }
+            }
+        }
+        CHECK(longest > 0 && over == longest + 1);
+    }
+    /* A wrong password: asked again, as for any job. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
+    start_gives = -EACCES;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "nope", KUI_EDIT_SUBMIT);
+    CHECK(r.phase == ROOTASK_ASKING);
+    start_gives = 0;
+    rootask_wipe(&r);
+}
+
 /* The root dialog's look (TK5c), approved by the owner on 21 December 2026. */
 #define GOLDEN_ROOT              0x3acb8150b049527bull
 #define GOLDEN_ROOT_CREATE_LIGHT 0xf2b55a335d59c030ull
 #define GOLDEN_ROOT_DONE         0x874af86b43388dd9ull
+/* K539: a program as root, in the same look. */
+#define GOLDEN_ROOT_RUN          0x69c2ae4c8f8735f4ull
 
 static void root_picture(const char *name, const struct kui_choices *choices, uint32_t action,
                          const char *argument, int how, uint64_t expected)
@@ -1310,7 +1695,8 @@ static void root_picture(const char *name, const struct kui_choices *choices, ui
     }
     struct gfx_surface s;
     uint32_t scale = choices != NULL ? choices->scale : 100;
-    int32_t height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0);
+    int32_t height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0) +
+                     (rootask_what_height(&r) - 22);    /* as main.c sizes it */
     if (gfx_surface_alloc(&s, (int32_t)(ROOTASK_WIDTH * scale / 100),
                           (int32_t)((uint32_t)height * scale / 100)) < 0) {
         printf("FAIL picture %s: no memory\n", name);
@@ -1355,6 +1741,7 @@ int portalk_selftest(void)
     test_places();
     test_save();
     test_folder_and_cancel();
+    test_shortcuts();
     test_pictures();
     test_asking();
     asking_picture("agent", NULL, true, GOLDEN_AGENT);
@@ -1362,6 +1749,7 @@ int portalk_selftest(void)
     light.dark = 0;
     asking_picture("agent-light", &light, false, GOLDEN_AGENT_LIGHT);
     test_micask();
+    test_icon_cache();
     micask_picture("mic", NULL, true, false, GOLDEN_MIC);
     micask_picture("mic-light", &light, false, false, GOLDEN_MIC_LIGHT);
     micask_picture("camera", NULL, true, true, GOLDEN_CAMERA);
@@ -1370,6 +1758,10 @@ int portalk_selftest(void)
     root_picture("root-create-light", &light, WM_ROOT_CREATE_ACCOUNT, "sam", 1,
                  GOLDEN_ROOT_CREATE_LIGHT);
     root_picture("root-done", NULL, WM_ROOT_UNINSTALL_APP, "paint", 2, GOLDEN_ROOT_DONE);
+    test_root_program();
+    root_picture("root-run", NULL, WM_ROOT_RUN_PROGRAM,
+                 "/bin/taskmgr --page \"Startup apps\"", 0,
+                 GOLDEN_ROOT_RUN);
     remove_scratch();
     printf("portalk selftest: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

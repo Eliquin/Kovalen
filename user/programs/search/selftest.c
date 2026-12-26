@@ -47,7 +47,7 @@ static void test_rules(void)
     CHECK(m("x/mus", "a.mp3", "/home/x/Music/a.mp3", false), "a / means the path");
     CHECK(m("\"my notes\"", "my notes.txt", NULL, false), "a quoted phrase");
     CHECK(!m("\"my notes\"", "notes my.txt", NULL, false), "phrase order");
-    CHECK(name_compare("abc", "ABD") < 0 && name_compare("B", "a") > 0, "name order");
+    CHECK(search_name_compare("abc", "ABD") < 0 && search_name_compare("B", "a") > 0, "name order");
     size_t s, l;
     struct query q;
     query_parse(&q, "!zzz tes");
@@ -149,7 +149,7 @@ static int path_compare(const char *a, const char *b)
         char x[256], y[256];
         snprintf(x, sizeof x, "%.*s", (int)la, a);
         snprintf(y, sizeof y, "%.*s", (int)lb, b);
-        int c = name_compare(x, y);
+        int c = search_name_compare(x, y);
         if (c != 0)
             return c;
         a += la;
@@ -207,7 +207,7 @@ static void test_index(void)
         index_folder(&ix, r[i], path, sizeof path);
         const char *name = index_name(&ix, r[i]);
         int c = i == 0 ? -1 : path_compare(prev, path);
-        if (c > 0 || (c == 0 && name_compare(prev_name, name) > 0)) {
+        if (c > 0 || (c == 0 && search_name_compare(prev_name, name) > 0)) {
             sorted = false;
             printf("  %s/%s before %s/%s\n", prev, prev_name, path, name);
         }

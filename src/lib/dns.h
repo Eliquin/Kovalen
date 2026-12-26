@@ -59,6 +59,13 @@ struct dns_answer {
  * Labels of 1-63 letters, digits, '-' or '_', 253 characters at most. */
 bool dns_name_valid(const char *name);
 
+/* Is `name` a localhost name (RFC 6761 section 6.3): "localhost" or a
+ * name ending in ".localhost", with or without one final dot, in any
+ * case, and otherwise a valid name (dns_name_valid)? A resolver answers
+ * these itself with the loopback address and never asks a server: a
+ * server's answer could send "localhost" traffic off the machine. */
+bool dns_is_localhost_name(const char *name);
+
 /* A question for `name`'s records of `type`, with recursion wanted.
  * Returns its length, or 0 if the name is invalid or `capacity` too small. */
 size_t dns_build_query(uint8_t *out, size_t capacity, uint16_t id, const char *name,

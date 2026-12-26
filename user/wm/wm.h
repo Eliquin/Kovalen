@@ -105,6 +105,46 @@ enum wm_event_type {
                                > 0, menubar.x) or stops (count 0)       */
     WM_EVENT_MENU_OPEN,     /* open menu menubar.index at menubar.x[it]
                                (-1: close our menus)                    */
+    WM_EVENT_KEY_TARGET,    /* the on-screen keyboard only: where its keys
+                               go now, or why not (keys)                */
+    WM_EVENT_MAGNIFIER,     /* the Magnifier only: the lens as shown, or
+                               why not (magnifier; window 0)            */
+    WM_EVENT_SNIP,          /* Snip only: the person's snip, or why none
+                               (snip; window 0)                         */
+};
+
+/* WM_EVENT_SNIP (protocol.h, SNIP): checked and '\0'-ended by the
+ * library. On WM_SNIP_OK `pixels` points to width x height pixels (rows
+ * of `width`, top to bottom), mapped READ-only by the library: valid
+ * until wm_snip_release() or the next WM_EVENT_SNIP - copy them out. */
+#define WM_SNIP_SIDE_MAX  16384
+struct wm_snip_info {
+    uint32_t        result;         /* enum wm_snip_result                  */
+    uint32_t        mode;           /* enum wm_snip_mode (OK)               */
+    int32_t         width, height;  /* 1 .. WM_SNIP_SIDE_MAX (OK; else 0)   */
+    const uint32_t *pixels;         /* OK only; else NULL                   */
+    char            text[WM_SNIP_TEXT_MAX]; /* the result in words          */
+};
+
+/* WM_EVENT_MAGNIFIER (protocol.h, THE MAGNIFIER): checked and '\0'-ended
+ * by the library. */
+struct wm_magnifier_info {
+    uint32_t on;                    /* the lens is shown                    */
+    uint32_t reason;                /* enum wm_mag_reason (WM_MAG_OK)       */
+    int32_t  width, height;         /* the view                             */
+    uint32_t zoom_pct;              /* 100 .. 3200                          */
+    char     text[WM_MAG_TEXT_MAX]; /* the reason in words                  */
+};
+
+/* WM_EVENT_KEY_TARGET (protocol.h, THE ON-SCREEN KEYBOARD): checked and
+ * '\0'-ended by the library. */
+struct wm_keys_info {
+    uint32_t reason;                /* enum wm_keys_reason (WM_KEYS_ON: on) */
+    uint32_t modifiers;             /* MOD_* the desktop holds for us       */
+    uint32_t refused_key;           /* a refusal's key, or 0                */
+    int32_t  dock_height;           /* the bottom edge kept for us (0: none) */
+    char     title[WM_TITLE_MAX];   /* WM_KEYS_ON: where keys go            */
+    char     text[WM_KEYS_TEXT_MAX];/* the reason in words                  */
 };
 
 /* WM_EVENT_MENUBAR / WM_EVENT_MENU_OPEN (Kovalen Look, protocol.h). The
@@ -176,13 +216,19 @@ struct wm_event {
     struct wm_drag_info drag;           /* DRAG_*, DROP                      */
     struct wm_choose_info choose;       /* CHOSEN, SAVED                     */
     struct wm_menubar_info menubar;     /* MENUBAR, MENU_OPEN                */
+    uint32_t           input_origin;    /* KEY, POINTER: WM_INPUT_FROM_*     */
+    struct wm_keys_info keys;           /* KEY_TARGET                        */
+    struct wm_magnifier_info magnifier; /* MAGNIFIER                         */
+    struct wm_snip_info snip;           /* SNIP                              */
 };
 
 /*
  * Open a window of width x height pixels of contents. `flags` are
  * WM_FLAG_* (RESIZABLE; FLIP: whole frames, below); `icon` names a picture in /res for the taskbar ("image" for
  * /res/image.bmp), or NULL. Returns NULL with *error set on failure
- * (-ENOMEM, -EBUSY: full screen and the screen is taken...). Standalone,
+ * (-ENOMEM, -EBUSY: full screen and the screen is taken; -EMFILE: the
+ * program has WM_WINDOWS_PER_PROGRAM windows open; -EDQUOT: their
+ * pixels would pass its budget, WM_PROGRAM_SCREENS...). Standalone,
  * the window is the whole screen whatever size was asked; only one.
  */
 struct wm_window *wm_window_open(const char *title, int32_t width, int32_t height,
@@ -360,6 +406,45 @@ int wm_drag_answer(struct wm_window *window, uint32_t drag_id, uint32_t action);
 /* wm_drag_path_check / wm_drag_paths_check: in protocol.h (the desktop
  * checks with them too). */
 
+/*
+ * THE ON-SCREEN KEYBOARD (protocol.h has the rules). wm_key_send: type
+ * `key` (enum key_code) - KEY_ACTION_PRESS, _REPEAT or _RELEASE - into
+ * the window that has the keys; `window` is the program's own window
+ * opened with WM_FLAG_NO_FOCUS. Only the system's /bin/vkeyboard started
+ * by the desktop is listened to; a refusal comes back as
+ * WM_EVENT_KEY_TARGET. wm_window_dock: keep the bottom `height` pixels of
+ * the screen for that window (0: float again); the answer is a
+ * WM_EVENT_KEY_TARGET (keys.dock_height) and a WM_EVENT_RESIZE. Both 0
+ * when sent, -EINVAL, -ENOSYS (standalone), -EPIPE.
+ * wm_keyboard_start: ask the desktop to start the on-screen keyboard (or
+ * show it), WM_KEYBOARD_AS_SAVED / _DOCKED / _FLOATING. Needs no window:
+ * 0, -EINVAL, or -ENOENT when there is no desktop.
+ */
+int wm_key_send(struct wm_window *window, uint32_t key, uint32_t action);
+int wm_window_dock(struct wm_window *window, int32_t height);
+int wm_keyboard_start(uint32_t how);
+
+/*
+ * THE MAGNIFIER (protocol.h has the rules). wm_magnify: the lens on (1)
+ * or off (0), its view width x height pixels and zoom_pct (100 = 1x ..
+ * 3200 = 32x). Only the system's /bin/magnifier started by the desktop
+ * is listened to; the answer (and any later change, as Super+Esc) comes
+ * as WM_EVENT_MAGNIFIER. 0 when sent, -EINVAL (out of range), -ENOSYS
+ * (standalone: no desktop to draw a lens), -EPIPE.
+ */
+int wm_magnify(uint32_t on, int32_t width, int32_t height, uint32_t zoom_pct);
+
+/*
+ * SNIP (protocol.h has the rules). wm_snip: ask the desktop to let the
+ * person snip, the bar starting at `mode` (enum wm_snip_mode), after
+ * delay_s seconds (0 .. WM_SNIP_DELAY_MAX). Only the system's /bin/snip
+ * started by the desktop is listened to; the answer comes as
+ * WM_EVENT_SNIP. 0 when sent, -EINVAL, -ENOSYS (standalone), -EPIPE.
+ * wm_snip_release: unmap the last snip's pixels (safe to call any time).
+ */
+int  wm_snip(uint32_t mode, uint32_t delay_s);
+void wm_snip_release(void);
+
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);
 
@@ -397,7 +482,8 @@ int wm_choose(struct wm_window *window, uint32_t request, unsigned mode, const c
  * to do one of the system's root jobs (WM_ROOT_INSTALL_APP with the
  * .kapp's absolute path; WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or
  * _DELETE_ACCOUNT with the name; `option`: delete the app's data or the
- * account's home too). The person types root's password there - never in
+ * account's home too; K539: WM_ROOT_RUN_PROGRAM with the command line,
+ * its program a full /bin path, started detached). The person types root's password there - never in
  * the program. The answer is WM_EVENT_CHOSEN with mode WM_CHOOSE_ROOT and
  * a status only (0 done, -ECANCELED, -EIO the job failed and the dialog
  * said why). Errors as wm_choose's.

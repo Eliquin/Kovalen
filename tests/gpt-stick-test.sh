@@ -277,6 +277,8 @@ shot() {
 
 LOGIN_FIRST='expect Session: login screen started
 sleep 4
+# The first stage of the login screen: Enter opens the sign-in.
+key ret
 type root
 type toor
 sleep 2
@@ -454,6 +456,8 @@ verdict keep-read "$v"
 cat > "$W/keep7.steps" <<'EOF'
 expect Session: login screen started
 sleep 4
+# The login screen's first stage: Enter opens the sign-in.
+key ret
 type root
 type secret12
 expect Session: the desktop is ready

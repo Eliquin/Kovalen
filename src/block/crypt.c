@@ -613,6 +613,7 @@ static int open_with(struct block_device *under, const struct header *h, int cur
         return -ENODEV;
     }
     v->under = under;                   /* its user is ours now (take_device) */
+    v->dev.below = under;               /* block_waiting looks through us */
     int err = block_register(&v->dev);
     if (err < 0) {
         block_put(under);

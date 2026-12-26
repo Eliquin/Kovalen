@@ -23,14 +23,37 @@
  *              descriptor's table entry when added); epoll_wait is a
  *              poll of the list. An epoll inside a poll or an epoll
  *              adds its members' wake-ups to that wait (epoll_wake), so
- *              it too wakes at once (K245); a member added to it while
- *              someone already waits is seen at that wait's next wake-
- *              up or slice. Edge-triggered entries are reported as
- *              level-triggered (correct for programs that read until
- *              EAGAIN, as EPOLLET requires; more wake-ups). An entry
- *              whose descriptor was closed (or now names something
- *              else) is dropped - Linux keeps watching the open file
- *              while any duplicate of it lives (K245)
+ *              it too wakes at once (K245). Its pipe says "the list
+ *              changed": epoll_ctl's ADD or MOD puts the byte while a
+ *              thread waits in epoll_wait, which then looks at the list
+ *              again at once (K645: .NET's socket engine waits before
+ *              it adds its sockets). With several threads waiting on one
+ *              epoll, one of them sees the change at once and the others
+ *              at their next wake-up, as Linux wakes one waiter per
+ *              event; an epoll inside a poll sees it at that poll's next
+ *              wake-up or slice. EPOLLET (K645): a reported condition
+ *              of an edge-triggered entry is not reported (nor waited
+ *              for) again until that side re-arms. Linux reports a new
+ *              edge when new data or room comes; the layer can't see
+ *              that, so it re-arms where the program has done all there
+ *              was: a read or receive that said EAGAIN or gave fewer
+ *              bytes than asked, or any accept, for the read side; a
+ *              write or send that said EAGAIN or took fewer bytes, or a
+ *              connect that said EINPROGRESS, for the write side
+ *              (__kv_again: a count per descriptor and side); MOD re-
+ *              arms too. The first re-arm of a side an entry sits out
+ *              also wakes the epolls' waiters to look again. So both
+ *              "read until EAGAIN" (.NET, mio, libuv) and "stop at a
+ *              short read" (nginx) work, and an idle connected socket
+ *              (always writable) is not reported without end, as it was
+ *              level-triggered (1012 ms of CPU a second in .NET's
+ *              engine). A re-armed side is reported again if it is
+ *              still ready, which Linux would only do on new data: a
+ *              spare wake-up, which EPOLLET programs take. An entry
+ *              whose descriptor was closed (or now names another file)
+ *              is dropped - Linux keeps watching the open file while any
+ *              duplicate of it lives (K245); fcntl's flags don't make it
+ *              another file
  *
  * memfd_create is not an object: it is a file in /dev/shm (src/fs/devfs.c)
  * made with no name at all (FILE_UNNAMED, K246), so it is an ordinary
@@ -86,7 +109,10 @@ struct interest {
 	unsigned long long data;
 	unsigned long long entry;   /* the descriptor's table entry when added */
 	int disabled;               /* EPOLLONESHOT, reported */
-	int pad;
+	unsigned reported;          /* EPOLLET: what was reported, not yet re-armed */
+	unsigned seen[2];           /* EPOLLET: __kv_again's counts when reported */
+	unsigned look[2];           /* ... and at the last look, before its wait */
+	unsigned serial;            /* which ADD made it: a report checks it    */
 };
 #define INTEREST_MAX KV_FD_MAX
 #define INTEREST_BYTES (INTEREST_MAX * sizeof(struct interest))
@@ -102,11 +128,51 @@ struct obj {
 	uint64_t mask;                  /* signalfd: its signals */
 	struct interest *list;          /* epoll: SYS_MEMORY_MAP'd, or 0 */
 	int n;
+	int waiters;                    /* epoll: threads in epoll_wait     */
+	int changed;                    /* epoll: the byte is in the pipe   */
 	int rotate;                     /* where the next report starts */
+	unsigned serial;                /* epoll: the last ADD's number */
 };
 
 static struct obj objs[OBJ_MAX];
 static int table_lock;
+
+/* How many epolls exist: close skips the epoll walk when none (K645). */
+static int epolls_alive;
+
+/* EPOLLET's re-arm (K645): how many times a read (0) or a write (1) on
+ * each descriptor did all there was to do (__kv_again). Only compared
+ * for change. */
+static unsigned again_count[2][KV_FD_MAX];
+/* The sides of each descriptor (bit 0 read, bit 1 write) an edge-
+ * triggered entry reported and sits out: only the first re-arm of such a
+ * side wakes the epolls' waiters, and clears its bit - the next report
+ * sets it again. So a busy socket costs one wake-up per report, not one
+ * per read (K645 review). */
+static unsigned char et_reported[KV_FD_MAX];
+
+static void wake_epoll_waiters(void);
+
+hidden void __kv_again(long fd, int writing)
+{
+	if ((unsigned long)fd >= KV_FD_MAX)
+		return;
+	__atomic_add_fetch(&again_count[writing != 0][fd], 1, __ATOMIC_RELEASE);
+	/* An entry sitting out this side is re-armed: a thread already
+	 * waiting must look again, or it would sleep through the data. */
+	unsigned char bit = writing ? 2 : 1;
+	if ((__atomic_load_n(&et_reported[fd], __ATOMIC_ACQUIRE) & bit) &&
+	    (__atomic_fetch_and(&et_reported[fd], (unsigned char)~bit, __ATOMIC_ACQ_REL) & bit))
+		wake_epoll_waiters();
+}
+
+/* Do two table entries name the same open file? The handle (or object)
+ * and the kind; not the flags, which fcntl changes (O_NONBLOCK, FD_
+ * CLOEXEC) without making it another file. */
+static int same_file(unsigned long long a, unsigned long long b)
+{
+	return a != 0 && ((a ^ b) & 0xffffffffffull) == 0;
+}
 
 static void lock_obj(struct obj *o, uint64_t *saved)
 {
@@ -157,6 +223,8 @@ static int obj_new(int type, int with_pipe)
 static void obj_free(int i)
 {
 	struct obj *o = &objs[i];
+	if (o->type == OBJ_EPOLL)
+		__atomic_sub_fetch(&epolls_alive, 1, __ATOMIC_RELAXED);
 	if (o->timer >= 0)
 		__kv_timer_fd_delete(o->timer);
 	if (o->rd >= 0)
@@ -470,10 +538,128 @@ hidden long __kv_epoll_create1(long flags)
 {
 	if (flags & ~(long)L_O_CLOEXEC)
 		return -KE_INVAL;
-	int i = obj_new(OBJ_EPOLL, 0);
+	int i = obj_new(OBJ_EPOLL, 1);     /* the pipe: "the list changed" */
 	if (i < 0)
 		return i;
+	__atomic_add_fetch(&epolls_alive, 1, __ATOMIC_RELAXED);
 	return install(i, flags);
+}
+
+/*
+ * Descriptor fd was closed (or replaced by dup2): no epoll watches it any
+ * more (K645). Linux drops a closed file from every epoll; an entry left
+ * behind would make an ADD of the next descriptor given that number fail
+ * with EEXIST (.NET closes and opens sockets all the time, and the
+ * descriptor and the kernel's handle are both the lowest free, so the
+ * table entry can even be the same). Each epoll is held by a reference
+ * taken only while it is alive, so none is freed under the walk.
+ */
+/* Take a reference on object i if it is alive and of `type` (0: any):
+ * 1, or 0 if not. A count of 0 is an object being freed (or not yet
+ * installed): never brought back. */
+static int obj_try_ref(int i, int type)
+{
+	if ((unsigned)i >= OBJ_MAX)
+		return 0;
+	struct obj *o = &objs[i];
+	int t = __atomic_load_n(&o->type, __ATOMIC_ACQUIRE);
+	if (t == OBJ_FREE || (type && t != type))
+		return 0;
+	int refs = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+	do {
+		if (refs <= 0)
+			return 0;
+	} while (!__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, 0,
+	                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+	t = __atomic_load_n(&o->type, __ATOMIC_ACQUIRE);
+	if (t == OBJ_FREE || (type && t != type)) {
+		__kv_obj_unref(i);
+		return 0;
+	}
+	return 1;
+}
+
+static int epoll_try_ref(int i)
+{
+	return obj_try_ref(i, OBJ_EPOLL);
+}
+
+/*
+ * The epoll descriptor epfd names, held by a reference for one call
+ * (K645 review): without it, a close of epfd by another thread during an
+ * epoll_ctl or epoll_wait freed the object - its interest list unmapped -
+ * under the call. Returns the object's index, or -EBADF / -EINVAL as
+ * Linux says them. The caller drops it with __kv_obj_unref.
+ */
+static int epoll_hold(long epfd)
+{
+	int i = obj_of(epfd, 0);
+	if (i < 0)
+		return __kv_fd_get(epfd) ? -KE_INVAL : -KE_BADF;
+	if (!obj_try_ref(i, 0))
+		return -KE_BADF;                /* closed meanwhile */
+	unsigned long long e = __kv_fd_get(epfd);
+	if (e == 0 || KV_FD_KIND(e) != KV_FD_OBJ || KV_FD_HANDLE(e) != i) {
+		__kv_obj_unref(i);
+		return -KE_BADF;                /* ... and its number reused */
+	}
+	if (__atomic_load_n(&objs[i].type, __ATOMIC_ACQUIRE) != OBJ_EPOLL) {
+		__kv_obj_unref(i);
+		return -KE_INVAL;
+	}
+	return i;
+}
+
+/* Every epoll with a thread in epoll_wait looks at its list again. */
+static void wake_epoll_waiters(void)
+{
+	if (__atomic_load_n(&epolls_alive, __ATOMIC_RELAXED) == 0)
+		return;
+	for (int i = 0; i < OBJ_MAX; i++) {
+		if (!epoll_try_ref(i))
+			continue;
+		struct obj *o = &objs[i];
+		uint64_t saved;
+		lock_obj(o, &saved);
+		if (o->waiters > 0 && !o->changed) {
+			char byte = 1;
+			KV3(SYS_FILE_WRITE, o->wr, &byte, 1);
+			o->changed = 1;
+		}
+		unlock_obj(o, &saved);
+		__kv_obj_unref(i);
+	}
+}
+
+/* Only the entries for fd AND its closed file go (K645 review): the slot
+ * is free before this runs, so another thread may already have opened a
+ * descriptor with the same number and added it - a new file, as the
+ * closed one's last reference is still held (fd.c), so same_file tells
+ * them apart. */
+hidden void __kv_epoll_forget(long fd, unsigned long long entry)
+{
+	if (__atomic_load_n(&epolls_alive, __ATOMIC_RELAXED) == 0)
+		return;
+	for (int i = 0; i < OBJ_MAX; i++) {
+		if (!epoll_try_ref(i))
+			continue;
+		struct obj *o = &objs[i];
+		uint64_t saved;
+		lock_obj(o, &saved);
+		for (int k = 0; o->list && k < o->n; ) {
+			if (o->list[k].fd == fd && same_file(o->list[k].entry, entry)) {
+				o->list[k] = o->list[--o->n];
+			} else {
+				k++;
+			}
+		}
+		unlock_obj(o, &saved);
+		__kv_obj_unref(i);
+	}
+	/* et_reported[fd] stays: the number may already be a new socket's,
+	 * reported meanwhile, and clearing its bit would keep its EAGAIN from
+	 * waking the waiter (second review). A stale bit costs one spare
+	 * wake-up at the next re-arm. */
 }
 
 static int find_interest(struct obj *o, long fd)
@@ -489,13 +675,20 @@ struct kv_epoll_event {
 	uint64_t data;
 } __attribute__((__packed__));
 
+static long epoll_ctl_obj(struct obj *o, long op, long fd, const void *event_in);
+
 hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event_in)
 {
-	int i = obj_of(epfd, 0);
+	int i = epoll_hold(epfd);       /* held: a close meanwhile frees nothing */
 	if (i < 0)
-		return __kv_fd_get(epfd) ? -KE_INVAL : -KE_BADF;
-	if (objs[i].type != OBJ_EPOLL || fd == epfd)
-		return -KE_INVAL;
+		return i;
+	long r = fd == epfd ? -KE_INVAL : epoll_ctl_obj(&objs[i], op, fd, event_in);
+	__kv_obj_unref(i);
+	return r;
+}
+
+static long epoll_ctl_obj(struct obj *o, long op, long fd, const void *event_in)
+{
 	unsigned long long e = __kv_fd_get(fd);
 	if (e == 0)
 		return -KE_BADF;
@@ -508,7 +701,6 @@ hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event_in)
 			return -KE_FAULT;
 		__builtin_memcpy(&ev, event_in, sizeof ev);
 	}
-	struct obj *o = &objs[i];
 	if (!o->list) {
 		struct memory_map_request req = {
 			.length = INTEREST_BYTES, .protection = MEMORY_READ | MEMORY_WRITE,
@@ -529,7 +721,21 @@ hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event_in)
 	}
 	uint64_t saved;
 	lock_obj(o, &saved);
+	/* Closed (or replaced) since it was read above: an entry made now
+	 * would be for a file nobody has, and its close's forget may have
+	 * run already (second review). */
+	if (!same_file(__kv_fd_get(fd), e)) {
+		unlock_obj(o, &saved);
+		return -KE_BADF;
+	}
 	int k = find_interest(o, fd);
+	/* An entry for an earlier file with this number (closed, its forget
+	 * not yet run): it is not this descriptor's, so it goes (K645
+	 * review) - an ADD takes its place, a MOD or DEL finds nothing. */
+	if (k >= 0 && !same_file(o->list[k].entry, e)) {
+		o->list[k] = o->list[--o->n];
+		k = -1;
+	}
 	long r = 0;
 	switch (op) {
 	case L_EPOLL_CTL_ADD:
@@ -538,7 +744,8 @@ hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event_in)
 		else if (o->n == INTEREST_MAX)
 			r = -KE_NOSPC;
 		else
-			o->list[o->n++] = (struct interest){ (int)fd, ev.events, ev.data, e, 0, 0 };
+			o->list[o->n++] = (struct interest){ (int)fd, ev.events, ev.data, e, 0, 0,
+			                                     { 0, 0 }, { 0, 0 }, ++o->serial };
 		break;
 	case L_EPOLL_CTL_MOD:
 		if (k < 0) {
@@ -547,6 +754,7 @@ hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event_in)
 			o->list[k].events = ev.events;
 			o->list[k].data = ev.data;
 			o->list[k].disabled = 0;
+			o->list[k].reported = 0;    /* MOD re-arms an EPOLLET entry */
 		}
 		break;
 	case L_EPOLL_CTL_DEL:
@@ -558,6 +766,13 @@ hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event_in)
 	default:
 		r = -KE_INVAL;
 	}
+	/* A thread waiting on the old list looks at the new one at once
+	 * (DEL needs no wake-up: a gone member's report is dropped). */
+	if (r == 0 && op != L_EPOLL_CTL_DEL && o->waiters > 0 && !o->changed) {
+		char byte = 1;
+		KV3(SYS_FILE_WRITE, o->wr, &byte, 1);
+		o->changed = 1;
+	}
 	unlock_obj(o, &saved);
 	return r;
 }
@@ -567,21 +782,60 @@ struct kv_pollfd {
 	short events, revents;
 };
 
+#define IN_SIDE  (L_EPOLLIN | L_EPOLLRDNORM | L_EPOLLRDBAND | L_EPOLLPRI | L_EPOLLRDHUP)
+#define OUT_SIDE (L_EPOLLOUT | L_EPOLLWRNORM | L_EPOLLWRBAND)
+#define BOTH_SIDES (L_EPOLLHUP | L_EPOLLERR)
+
+/* What entry t waits for now (object locked): its poll bits, less what an
+ * edge-triggered entry reported and the program hasn't re-armed (K645).
+ * A side re-arms when its again_count moved since; the hang-up and error
+ * re-arm with either side. *skip: nothing at all to wait for or report. */
+static short armed_events(struct interest *t, int *skip)
+{
+	unsigned ev = t->events & POLL_BITS;
+	*skip = 0;
+	if (!(t->events & L_EPOLLET) || t->reported == 0)
+		return (short)ev;
+	int moved_in = __atomic_load_n(&again_count[0][t->fd], __ATOMIC_ACQUIRE) != t->seen[0];
+	int moved_out = __atomic_load_n(&again_count[1][t->fd], __ATOMIC_ACQUIRE) != t->seen[1];
+	if (moved_in)
+		t->reported &= ~IN_SIDE;
+	if (moved_out)
+		t->reported &= ~OUT_SIDE;
+	if (moved_in || moved_out)
+		t->reported &= ~BOTH_SIDES;
+	ev &= ~t->reported;
+	/* A hang-up or error reported and not re-armed: poll would say it
+	 * again whatever is asked, so the entry sits this wait out. */
+	if ((t->reported & BOTH_SIDES) || ev == 0)
+		*skip = 1;
+	return (short)ev;
+}
+
 /* The interest list as a poll array (object locked): entries whose
- * descriptor is gone are dropped. Returns how many. */
-static int snapshot(struct obj *o, struct kv_pollfd *pfd, int *index)
+ * descriptor is gone (or names another file now) are dropped. Returns
+ * how many; serial[] says which ADD made each, so a report after the
+ * wait goes to the same entry, not one that took its place. */
+static int snapshot(struct obj *o, struct kv_pollfd *pfd, int *index, unsigned *serial)
 {
 	int n = 0;
 	for (int k = 0; k < o->n; ) {
 		struct interest *t = &o->list[k];
-		if (__kv_fd_get(t->fd) != t->entry) {
+		if (!same_file(__kv_fd_get(t->fd), t->entry)) {
 			*t = o->list[--o->n];       /* closed or reused: dropped */
 			continue;
 		}
-		if (!t->disabled) {
+		int skip = 0;
+		short ev = t->disabled ? 0 : armed_events(t, &skip);
+		if (!t->disabled && !skip) {
+			/* The counts before the wait: an EAGAIN after this
+			 * look re-arms what the wait then reports. */
+			t->look[0] = __atomic_load_n(&again_count[0][t->fd], __ATOMIC_ACQUIRE);
+			t->look[1] = __atomic_load_n(&again_count[1][t->fd], __ATOMIC_ACQUIRE);
 			pfd[n].fd = t->fd;
-			pfd[n].events = (short)(t->events & POLL_BITS);
+			pfd[n].events = ev;
 			pfd[n].revents = 0;
+			serial[n] = t->serial;
 			index[n++] = k;
 		}
 		k++;
@@ -601,15 +855,30 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 		deadline = __kv_monotonic_ns() + (unsigned long long)timeout * 1000000ull;
 	struct kv_pollfd pfd[INTEREST_MAX];
 	int index[INTEREST_MAX];
+	unsigned serial[INTEREST_MAX];
 	long got = 0;
 	for (;;) {
 		uint64_t saved;
 		lock_obj(o, &saved);
-		int n = o->list ? snapshot(o, pfd, index) : 0;
+		/* The change is seen by this look: the byte is taken. */
+		if (o->changed && !peek) {
+			char byte;
+			KV3(SYS_FILE_READ, o->rd, &byte, 1);
+			o->changed = 0;
+		}
+		int n = o->list ? snapshot(o, pfd, index, serial) : 0;
+		int waits = !peek && timeout != 0;
+		o->waiters += waits;
 		unlock_obj(o, &saved);
 		epoll_depth++;
-		long r = __kv_poll_mask(pfd, n, timeout, mask);
+		long r = waits ? __kv_poll_wake(pfd, n, timeout, mask, o->rd)
+		               : __kv_poll_mask(pfd, n, timeout, mask);
 		epoll_depth--;
+		if (waits) {
+			lock_obj(o, &saved);
+			o->waiters--;
+			unlock_obj(o, &saved);
+		}
 		if (r < 0) {
 			got = r;
 			break;
@@ -623,8 +892,8 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 					continue;
 				int k = index[p];
 				struct interest *t = &o->list[k];
-				if (k >= o->n || t->fd != pfd[p].fd || t->disabled)
-					continue;   /* changed meanwhile */
+				if (k >= o->n || t->serial != serial[p] || t->disabled)
+					continue;   /* changed meanwhile: not the entry looked at */
 				unsigned rev = (unsigned)(unsigned short)pfd[p].revents &
 				               (t->events | L_EPOLLERR | L_EPOLLHUP);
 				if ((rev & L_EPOLLHUP) && (t->events & L_EPOLLRDHUP))
@@ -640,6 +909,16 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 				got++;
 				if (t->events & L_EPOLLONESHOT)
 					t->disabled = 1;
+				if (t->events & L_EPOLLET) {
+					/* Reported: not again until re-armed (K645). */
+					t->reported |= rev & (IN_SIDE | OUT_SIDE | BOTH_SIDES);
+					t->seen[0] = t->look[0];
+					t->seen[1] = t->look[1];
+					unsigned char bits =
+						((rev & (IN_SIDE | BOTH_SIDES)) ? 1 : 0) |
+						((rev & (OUT_SIDE | BOTH_SIDES)) ? 2 : 0);
+					__atomic_fetch_or(&et_reported[t->fd], bits, __ATOMIC_ACQ_REL);
+				}
 			}
 			if (!peek)
 				o->rotate = start + 1;
@@ -660,42 +939,46 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 hidden long __kv_epoll_pwait(long epfd, void *events_out, long max, long timeout,
                              const void *mask, long mask_size)
 {
-	int i = obj_of(epfd, 0);
+	if (max <= 0 || max > INTEREST_MAX || epoll_depth > 4 || (mask && mask_size != 8))
+		return -KE_INVAL;       /* (Linux looks at the count first too) */
+	int i = epoll_hold(epfd);       /* held: a close meanwhile frees nothing */
 	if (i < 0)
-		return __kv_fd_get(epfd) ? -KE_INVAL : -KE_BADF;
-	if (objs[i].type != OBJ_EPOLL || max <= 0 || max > INTEREST_MAX)
-		return -KE_INVAL;
-	if (epoll_depth > 4)
-		return -KE_INVAL;
-	if (mask && mask_size != 8)
-		return -KE_INVAL;
+		return i;
 	/* The mask is set with each wait, atomically (as ppoll, K239). */
-	return epoll_wait_obj(&objs[i], events_out, max, timeout, 0, mask);
+	long r = epoll_wait_obj(&objs[i], events_out, max, timeout, 0, mask);
+	__kv_obj_unref(i);
+	return r;
 }
 
 /* ---------------------------------------------------- reads, writes -- */
 
+/* Reads and writes hold the object for the call: a close by another
+ * thread meanwhile frees it (its pipe closed, its timer deleted) only
+ * when the call is done (K645 review). */
 hidden long __kv_obj_read(int i, void *buffer, unsigned long size, unsigned fdf)
 {
-	if ((unsigned)i >= OBJ_MAX)
+	if (!obj_try_ref(i, 0))
 		return -KE_BADF;
 	struct obj *o = &objs[i];
+	long r;
 	switch (o->type) {
-	case OBJ_EVENT:  return eventfd_read(o, buffer, size, fdf);
-	case OBJ_TIMER:  return timerfd_read(o, buffer, size, fdf);
-	case OBJ_SIGNAL: return signalfd_read(o, buffer, size, fdf);
-	default:         return -KE_INVAL;
+	case OBJ_EVENT:  r = eventfd_read(o, buffer, size, fdf); break;
+	case OBJ_TIMER:  r = timerfd_read(o, buffer, size, fdf); break;
+	case OBJ_SIGNAL: r = signalfd_read(o, buffer, size, fdf); break;
+	default:         r = -KE_INVAL; break;
 	}
+	__kv_obj_unref(i);
+	return r;
 }
 
 hidden long __kv_obj_write(int i, const void *data, unsigned long size, unsigned fdf)
 {
-	if ((unsigned)i >= OBJ_MAX)
+	if (!obj_try_ref(i, 0))
 		return -KE_BADF;
 	struct obj *o = &objs[i];
-	if (o->type == OBJ_EVENT)
-		return eventfd_write(o, data, size, fdf);
-	return -KE_INVAL;
+	long r = o->type == OBJ_EVENT ? eventfd_write(o, data, size, fdf) : -KE_INVAL;
+	__kv_obj_unref(i);
+	return r;
 }
 
 /* ------------------------------------------------------------ poll -- */
@@ -723,17 +1006,19 @@ static void epoll_wake(struct obj *o, struct kv_wait_build *b)
 		int n = o->list ? o->n : 0, got = 0;
 		for (; k < n && got < WAKE_CHUNK; k++) {
 			struct interest *t = &o->list[k];
-			if (t->disabled)
+			int skip = 0;
+			short armed = t->disabled ? 0 : armed_events(t, &skip);
+			if (t->disabled || skip)
 				continue;
 			m[got].fd = t->fd;
-			m[got].events = (short)(t->events & POLL_BITS);
+			m[got].events = armed;
 			m[got].entry = t->entry;
 			got++;
 		}
 		unlock_obj(o, &saved);
 		for (int j = 0; j < got; j++) {
 			unsigned long long e = __kv_fd_get(m[j].fd);
-			if (e != m[j].entry)
+			if (!same_file(e, m[j].entry))
 				continue;           /* closed or reused: dropped at the next look */
 			short ev = m[j].events;
 			switch (KV_FD_KIND(e)) {
@@ -798,13 +1083,18 @@ hidden short __kv_obj_poll(int i, short events, struct kv_wait_build *b)
 	}
 	case OBJ_EPOLL: {
 		/* Ready if anything it watches is; if not, its members'
-		 * wake-ups go into this wait (K245). */
+		 * wake-ups go into this wait (K245). Held for the look: a
+		 * close meanwhile would unmap its list (K645 review). */
 		if (!(events & IN_BITS) || epoll_depth > 4)
 			return 0;
+		if (!epoll_try_ref(i))
+			return L_EPOLLNVAL;
 		if (epoll_wait_obj(o, 0, 1, 0, 1, 0) > 0)
-			return events & IN_BITS;
-		epoll_wake(o, b);
-		return 0;
+			now = events & IN_BITS;
+		else
+			epoll_wake(o, b);
+		__kv_obj_unref(i);
+		return now;
 	}
 	default:
 		return L_EPOLLNVAL;

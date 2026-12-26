@@ -51,6 +51,9 @@
  *                         plugged in again or Kovalen restarts, as when the
  *                         cache gave up on its own before G5).
  * A disk that goes away (unplugged) with failed blocks loses them, loudly.
+ * A USB disk in use that drops off its bus first waits to come back (its
+ * driver holds its reads and writes meanwhile; K710, A DISK THAT COMES
+ * BACK below): only one that is not back in time goes away.
  */
 #ifndef BLOCK_BLOCK_H
 #define BLOCK_BLOCK_H
@@ -155,6 +158,12 @@ struct block_device {
                                          * relaxed atomic, see transfer)   */
     bool     unflushed;                 /* whole disks: written since the
                                          * last cache flush (cache_lock)   */
+    uint64_t flush_started, flush_done, flush_ok;
+                                        /* whole disks: FLUSH GENERATIONS
+                                         * (block.c sync_disks): flushes
+                                         * decided on, the newest ended,
+                                         * the newest that worked
+                                         * (cache_lock)                    */
     /* Whole disks, the cache's part (block.c; set up at its first use or
      * block_register, whichever comes first - drivers allocate disks
      * zeroed): */
@@ -196,6 +205,17 @@ struct block_device {
                                          * 0 = closed                       */
     bool     claimed;                   /* whole disks: being changed by the
                                          * disk manager (block_claim)       */
+    bool     reattaching;               /* whole disks: the hardware went
+                                         * away and the driver waits for it
+                                         * to come back (USB, K710): its
+                                         * reads and writes wait meanwhile
+                                         * (atomic). The flusher and the
+                                         * room-making writeback pass it by
+                                         * (block_waiting)                 */
+    struct block_device *below;         /* stacked disks: the device its
+                                         * driver writes to (an encrypted
+                                         * volume's `under`; it holds a
+                                         * reference). NULL otherwise      */
     bool     stacked;                   /* whole disks: its driver writes to
                                          * another device THROUGH this cache
                                          * (an encrypted volume). Its dirty
@@ -307,6 +327,8 @@ struct block_io_info {
     bool     read_only;
     uint64_t failed_blocks;             /* unwritten blocks kept (4 KiB
                                          * each: WHEN WRITES FAIL)          */
+    bool     waiting;                   /* gone for a moment, waited for
+                                         * (block_waiting, K710)          */
 };
 size_t block_io_snapshot(struct block_io_info *out, size_t max);
 
@@ -509,6 +531,52 @@ void block_cache_forget_disk(struct block_device *dev);
  * `disk` - for tests and diagnostics. `disk` is only compared, never
  * followed, so it may be a disk already freed. */
 size_t block_cache_blocks_of(const struct block_device *disk);
+
+/*
+ * A DISK THAT COMES BACK (K710; drivers/usb/msc.c). A USB disk whose
+ * controller was reset, or whose bus dropped for a moment, comes back as
+ * a new USB device. Before its driver takes it for the disk it was (and
+ * lets the kept writes go to it), it checks that the content is the
+ * same: these help.
+ * block_sample_clean: up to `max` of whole disk `disk`'s CLEAN cached
+ * blocks (most recently used first; ones in use at this moment are
+ * skipped), copied with their place - each is what the disk held when it
+ * was read or last written. Returns how many. Thread context.
+ * block_has_unwritten: does the cache hold data of `disk` that the disk
+ * does not have yet (dirty, or kept after failed writes)?
+ */
+struct block_sample {
+    uint64_t lba;                       /* first sector                     */
+    uint32_t sectors;                   /* 8, or fewer at the disk's end    */
+    uint8_t  data[8 * SECTOR_SIZE];
+};
+size_t block_sample_clean(struct block_device *disk, struct block_sample *out, size_t max);
+bool   block_has_unwritten(struct block_device *disk);
+/* While such a disk is away, its reads and writes wait (up to the
+ * driver's time-out, ~38 s for USB). block_waiting: is `dev`'s disk, or a
+ * disk it is stacked on (an encrypted volume's), away right now
+ * (`reattaching`)? Such a disk is passed by where waiting for it would
+ * hold up the other disks: the flusher's writeback and flush
+ * (block_sync_background), and the writeback that makes room in the
+ * cache (a dirty block of it is not reused). An explicit block_sync of
+ * it, or of every disk, still waits: whoever asked wants to know. */
+bool   block_waiting(const struct block_device *dev);
+/* Data the disk took may be lost, and nobody can say which (K711: a USB
+ * disk back from a drop with writes from before it that could not all
+ * be checked): counted in lost_writes as `blocks` (at least 1), like data
+ * dropped by block_discard_failed (WHEN WRITES FAIL). The disk turns
+ * read-only - still readable - and every block_sync of it, and of a
+ * volume on it, says -EIO until it is plugged in again or Kovalen
+ * restarts. Thread context. */
+void   block_mark_lost(struct block_device *dev, uint64_t blocks);
+/* block_sync(NULL) for the background flusher (and vfs_sync_background):
+ * the disks that are away are passed by, their data kept for later. */
+int    block_sync_background(void);
+/* Kovalen is shutting down (storage_shutdown sets it first): a driver
+ * waiting for a disk to come back stops waiting - the disk is lost now,
+ * so the last sync does not sit out its time-out. Tests set it back. */
+void   block_set_shutting_down(bool stopping);
+bool   block_shutting_down(void);
 
 /* Ramdisks (ramdisk.c): memory pages are only taken when written. */
 struct block_device *ramdisk_create(const char *name, uint64_t sectors);

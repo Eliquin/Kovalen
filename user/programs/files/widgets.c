@@ -199,6 +199,7 @@ enum icon_id icon_for_kind(enum item_kind kind)
     case KIND_FILE:
     case KIND_AUDIO:
     case KIND_VIDEO:
+    case KIND_SHORTCUT:
     case KIND_COUNT:
         break;
     }
@@ -446,6 +447,12 @@ void draw_glyph(struct gfx_surface *s, enum glyph g, float cx, float cy, float s
                             1, color);
         break;
     }
+    case GLYPH_SHORTCUT_TILE:          /* the shortcut mark (fileops): */
+        shortcut_badge_tile(s, (int32_t)x0, (int32_t)y0, (int32_t)size, color);
+        break;                          /* tinted white over the icon,   */
+    case GLYPH_SHORTCUT_ARROW:         /* and its arrow in the accent   */
+        shortcut_badge_arrow(s, (int32_t)x0, (int32_t)y0, (int32_t)size, color);
+        break;
     case GLYPH_COUNT:
         break;                          /* not a glyph */
     }

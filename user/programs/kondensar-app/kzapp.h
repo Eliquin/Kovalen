@@ -316,8 +316,8 @@ int kzapp_selftest(const char *golden_out);
 /* The golden scenes (TK7: the pictures the move to kui must keep), drawn
  * headless by main.c's own code into `s`: 0 the window with no archive,
  * 1 the archive at `archive` open with its first folder expanded and its
- * second row chosen, 2 the same under a message sheet. 0, or -1 (the
- * archive didn't open). */
+ * second row chosen, 2 the same under a message sheet, 3 the archive
+ * as in 1 at 150% text (K583). 0, or -1 (the archive didn't open). */
 int kzapp_scene(int which, struct gfx_surface *s, const char *archive);
 
 /* ================================================== ui.c and main.c */

@@ -39,7 +39,7 @@ struct tray_item {
     bool                used;
     struct client      *client;
     uint32_t            id;
-    const struct icon  *icon;
+    const struct app_icon  *icon;
     char                tooltip[WM_TRAY_TIP_MAX];
     struct wm_tray_menu_item menu[WM_TRAY_MENU_ITEMS];
     int                 menu_count;
@@ -176,6 +176,7 @@ static void menu_chosen(int row, void *unused)
 static void open_menu(const struct tray_item *it, int32_t x, int32_t y)
 {
     struct menu_item list[WM_TRAY_MENU_ITEMS];
+    memset(list, 0, sizeof list);       /* the fields a tray item has no word for */
     memset(&shown, 0, sizeof shown);
     shown.pid = it->client->pid;
     shown.id = it->id;

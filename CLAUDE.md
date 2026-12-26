@@ -404,6 +404,26 @@ In short:
   Legion yet: `sudo audio report`, `sudo camera report`, the Camera app,
   Music and the flyout to check. Open: K669-K671, K680-K683, K690-K699
   (K698 needs the owner).
+- **Helium-842** (26 December 2026, merged to `Development` from
+  wip/menus, which holds wip/int-842, wip/magnifier, wip/shortcuts and
+  wip/run-redesign): the groundwork and debt batches A-G, the camera fix
+  (K715) and the USB gap, the login welcome, the Virtual Keyboard, the
+  Magnifier, Snip (copy and save; root's desktop tools), the clipboard at
+  64 MB per item (K795), shortcut files (Files' commands, the desktop),
+  the Run box redesign, the right-click menus redesigned (tool row, Open >
+  with the app categories, Settings; kui 1.11 marks; app.conf `category`)
+  and ten more debt rows (K400, K740, K803, K730, K750, K800, K784, K788,
+  K573; K805 split out). Tests on 0034555/4b4e4bd: plain kernel
+  1657/1657, IOMMU 698/698; the host checks stopped at the stale C#
+  binding (regenerated in 4b4e4bd), then every part after them passed:
+  host checks, Secure Boot, boot policy 18/18, boot stages 13/13,
+  recovery, boot menu, GPT stick, secure screen, hardware faults, service
+  kill, scrollback, battery, Rust and C# checks, the quick fuzzers,
+  no-AML 304/304 and C# 20/20 (the owner's rule: rerun only what failed
+  or didn't run). Not on the Legion yet: the camera, root's Snip, the
+  shortcuts, the Run box and the menus (K804). Kovalen-apps games need
+  `category = games` (K802). Open: K801, K802, K804, K805 and the rest
+  in PLAN.md.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

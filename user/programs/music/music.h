@@ -82,6 +82,9 @@ struct columns {
     int32_t w[COL_COUNT];
 };
 void columns_for(int32_t list_w, struct columns *c);
+/* The same at the person's text size (per cent): the fixed columns and
+ * the widths that drop columns grow with the text (K583). */
+void columns_for_sized(int32_t list_w, uint32_t text_size, struct columns *c);
 
 /* ------------------------------------------------------------ messages -- */
 
@@ -122,6 +125,7 @@ enum msg {
     MSG_DLG_REMOVE,             /* + a folder's index                       */
     MSG_DLG_SUGGEST = MSG_DLG_REMOVE + LIBRARY_MAX_FOLDERS,   /* + index     */
     MSG_TRAY = MSG_DLG_SUGGEST + 16,
+    MSG_DROP,                   /* files dragged over the window (K542)     */
     MSG_COUNT
 };
 /* A tracked element's messages carry no value of the program's, so a queue
@@ -145,6 +149,8 @@ enum action {
 
 #define SEARCH_MAX  96
 #define MESSAGE_MAX 240
+/* K542: the most files one drop opens (the owner, 25 December 2026) */
+#define MUSIC_DROP_MAX 1000
 #define VIS_BARS    20
 #define MENU_ITEMS_MAX 12
 
@@ -218,6 +224,8 @@ struct app {
 
     long      selected;                 /* row (or tile), -1 = none         */
     int32_t   main_w;                   /* the main area, points (MSG_WIDTH) */
+    int32_t   side_w;                   /* the sidebar: SIDE_W, more at a    */
+                                        /* bigger text size (K583); 0 at first */
     int32_t   window_w, window_h;       /* the window, points (for settings) */
     /* Dragging a queue row to reorder it. */
     long      drag_row;                 /* -1: none                         */
@@ -261,6 +269,7 @@ struct app {
     /* Messages (an info bar above the list). */
     char      message[MESSAGE_MAX];
     bool      message_error;
+    bool      drop_hint;                /* K542: the strip shows a drag's hint */
 
     /* Notifications on a new song. */
     bool      notify;
@@ -339,6 +348,9 @@ void  tray_menu_chosen(long index);
 bool  can_undo_clear(void);
 bool  ordered_view(void);         /* rows are places: the queue, a playlist */
 struct playlist *open_playlist(void);
+/* K542: put songs at the end of the open playlist (Playlists page), saved,
+ * with a message saying how many went in or which limit stopped them. */
+void  playlist_fill_open(const uint32_t *ids, size_t count);
 void  cmd_remove_row(long row);
 void  cmd_row_move(long from, long to);
 /* listcmds.c */
@@ -468,7 +480,9 @@ void  dialog_view(kui_ui *ui, struct art_ref *ref, struct kui_painter *painter);
 /* scenes.c */
 enum music_scene {
     MUSIC_SCENE_SONGS, MUSIC_SCENE_ALBUMS, MUSIC_SCENE_QUEUE_MENU,
-    MUSIC_SCENE_PROPERTIES, MUSIC_SCENE_FOLDERS, MUSIC_SCENE_COUNT
+    MUSIC_SCENE_PROPERTIES, MUSIC_SCENE_FOLDERS,
+    MUSIC_SCENE_SONGS_TEXT_150,         /* the songs at 150% text (K583) */
+    MUSIC_SCENE_COUNT
 };
 #define MUSIC_SCENE_W 1040
 #define MUSIC_SCENE_H 680
@@ -482,6 +496,9 @@ int   scene_open(kui_app **out);
 /* ... with `extra` made-up songs too (two to an album, thirty artists):
  * the views scroll (the scrolling self-test). */
 int   scene_open_big(kui_app **out, unsigned extra);
+/* K682: `lists` made-up playlists in the open scene (the first holds the
+ * whole library, the others three songs each). 0 or the first error. */
+int   scene_playlists(unsigned lists);
 void  scene_step(kui_app *a, uint64_t *clock, struct gfx_surface *s);
 uint32_t scene_event(kui_app *a, uint32_t kind, uint32_t key, uint32_t mods, int32_t x,
                      int32_t y, uint64_t *clock);

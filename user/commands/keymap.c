@@ -83,7 +83,7 @@ static int choose(const char *name)
     if (err == -EPERM || err == -EBUSY) {
         /* The kernel's own words for the rule that refused (K436). */
         struct input_explain why;
-        const char *text = input_refusal(INPUT_EXPLAIN_CONFIGURE, err, &why);
+        const char *text = input_refusal(INPUT_EXPLAIN_SET_LAYOUT, err, &why);
         command_error(&c, err, "can't switch the layout: %s",
                       text != NULL ? text : err == -EBUSY
                           ? "the secure screen or a locked session has the keyboard"

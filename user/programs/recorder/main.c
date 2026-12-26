@@ -74,7 +74,8 @@ int main(int argc, char **argv)
             rec_notice(&r, true, "%s can't be opened: %s.", argv[1], error_name(h));
         else {
             int err = rec_load_file(&r, h, argv[1]);
-            handle_close(h);
+            if (err < 0)
+                handle_close(h);        /* on success the sound keeps it */
             if (err < 0 && err != -EINVAL)
                 rec_notice(&r, true, "%s can't be opened: %s.", argv[1], error_name(err));
         }

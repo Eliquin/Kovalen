@@ -57,6 +57,7 @@
  *                        /InstalledApps to unpack the app into; -ENODEV:
  *                        no persistent partition (files not kept on the
  *                        stick), -EEXIST: the name of a /bin program
+ *                        or one kosh keeps (security/shell_names.h)
  *   SECURITY_APP_COMMIT  (const char *name, const char *staging,
  *                         const char *program)                  root
  *                        -> 0: the folder is the app NAME now (made

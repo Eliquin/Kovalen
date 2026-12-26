@@ -672,7 +672,7 @@ static bool part_open(enum part p)
 /* ------------------------------------------------------------ drawing -- */
 
 /* A small icon (16 or more) scaled to `size`, faded by `opacity`. */
-static void draw_icon(struct gfx_surface *s, const struct icon *icon, int32_t x, int32_t y,
+static void draw_icon(struct gfx_surface *s, const struct app_icon *icon, int32_t x, int32_t y,
                       int32_t size, uint32_t opacity)
 {
     const struct gfx_surface *src = size <= 16 ? &icon->small : size <= 32 ? &icon->medium
@@ -692,19 +692,10 @@ static void draw_icon(struct gfx_surface *s, const struct icon *icon, int32_t x,
                     GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
 }
 
-/* The power symbol: a ring open at the top, and a stroke into it. */
+/* The power symbol (look/glyphs.c: shared with the login screen). */
 void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
-    const float r = 5.5f, from = -0.95f, to = 4.1f;     /* radians; the gap is at the top */
-    float px = cx + r * gfx_cos(from), py = cy + r * gfx_sin(from);
-    for (int i = 1; i <= 16; i++) {
-        float a = from + (to - from) * (float)i / 16.0f;
-        float x = cx + r * gfx_cos(a), y = cy + r * gfx_sin(a);
-        gfx_draw_line_smooth(s, px, py, x, y, 1.6f, color);
-        px = x;
-        py = y;
-    }
-    gfx_draw_line_smooth(s, cx, cy - 7.0f, cx, cy - 1.0f, 1.6f, color);
+    glyph_power(s, cx, cy, 1.0f, color);
 }
 
 static void draw_part_background(struct gfx_surface *s, enum part p)
@@ -1180,7 +1171,7 @@ static void wl_draw(struct gfx_surface *s)
         bool is_active = w != NULL && w == active && !w->minimized;
         if (i == wl.hover || i == wl.selected)
             draw_flat_hover(s, gfx_rect_make(r.x, r.y + 1, r.w, r.h - 2), 6, false);
-        const struct icon *icon = w != NULL ? w->icon : icon_get(apps[e->app].icon);
+        const struct app_icon *icon = w != NULL ? w->icon : icon_get(apps[e->app].icon);
         uint32_t opacity = w != NULL && w->minimized ? 0x99 : 255;
         if (wl.icons_only) {
             if (is_active)
@@ -1284,8 +1275,8 @@ static void wl_menu(int i, int32_t x, int32_t y)
     if (w == NULL) {
         /* A pinned app that isn't running: open it, or unpin it. */
         const struct menu_item items[PM_COUNT] = {
-            [PM_OPEN]  = { "Open", false, true },
-            [PM_UNPIN] = { "Unpin from the panel", false, false },
+            [PM_OPEN]  = { .label = "Open", .disabled = false, .bold = true },
+            [PM_UNPIN] = { .label = "Unpin from the panel", .disabled = false, .bold = false },
         };
         menu_open(x, y, false, items, PM_COUNT, pinned_menu_chosen,
                   (void *)(uintptr_t)wl.entries[i].app);
@@ -1293,13 +1284,12 @@ static void wl_menu(int i, int32_t x, int32_t y)
     }
     bool can_new = w->app >= 0 && apps[w->app].internal == NULL;
     const struct menu_item items[WLM_COUNT] = {
-        [WLM_SWITCH]    = { "Switch to", false, true },
-        [WLM_MINIMIZE]  = { "Minimize", w->minimized, false },
-        [WLM_NEW]       = { "New window", !can_new, false },
-        [WLM_PIN]       = { app_pinned(w->app) ? "Unpin from the panel" : "Pin to the panel",
-                            !app_pinnable(w->app), false },
-        [WLM_SEPARATOR] = { NULL, false, false },
-        [WLM_CLOSE]     = { "Close", false, false },
+        [WLM_SWITCH]    = { .label = "Switch to", .disabled = false, .bold = true },
+        [WLM_MINIMIZE]  = { .label = "Minimize", .disabled = w->minimized, .bold = false },
+        [WLM_NEW]       = { .label = "New window", .disabled = !can_new, .bold = false },
+        [WLM_PIN]       = { .label = app_pinned(w->app) ? "Unpin from the panel" : "Pin to the panel", .disabled = !app_pinnable(w->app), .bold = false },
+        [WLM_SEPARATOR] = { .label = NULL, .disabled = false, .bold = false },
+        [WLM_CLOSE]     = { .label = "Close", .disabled = false, .bold = false },
     };
     menu_open(x, y, false, items, WLM_COUNT, window_menu_chosen, (void *)(uintptr_t)w->id);
 }

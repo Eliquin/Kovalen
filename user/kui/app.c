@@ -113,11 +113,29 @@ struct kui_app {
     bool     front;
     uint32_t frames_msg;                /* 1.2: kui_frames                    */
     bool     full_screen;               /* 1.2: kui_full_screen, as asked     */
+    /* 1.8: the on-screen keyboard's calls (kui_keyboard_window ...): keys
+     * waiting for kui_run's next turn (a ring), the dock and a new size
+     * asked for, each with a serial the runner compares. */
+    uint32_t keyboard_msg;
+    struct kui_key_sent keys[KUI_KEYS_QUEUED];
+    uint32_t key_head, key_count;
+    int32_t  dock_points;
+    uint32_t dock_serial;
+    int32_t  size_w, size_h;
+    uint32_t size_serial;
+    /* 1.9: the Magnifier's lens, as last asked, with its serial */
+    uint32_t magnifier_msg;
+    bool     mag_on;
+    int32_t  mag_w, mag_h;
+    uint32_t mag_zoom, mag_serial;
+    uint32_t snip_msg;
+    uint32_t snip_mode, snip_delay, snip_serial;
     struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
     uint32_t watch_count;
     struct kui__tray tray[KUI_TRAY_MAX];
     /* 1.1: several windows; the main one hidden (kui_app_show) */
     struct window windows[KUI_WINDOWS_MAX];
+    bool    on_screen;                  /* K539: run by kui_run (kui__app_on_screen) */
     uint32_t next_window;
     bool     hidden;
 };
@@ -134,6 +152,19 @@ static void unlock(struct kui_app *app)
 }
 
 /* -------------------------------------------------------------- making -- */
+
+/* K539: the runner shows this app on the screen: its windows, now and
+ * later, refuse agents when the program runs as root (core.c). */
+void kui__app_on_screen(kui_app *app)
+{
+    if (app == NULL)
+        return;
+    app->on_screen = true;
+    kui__on_screen(app->ui);
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (app->windows[i].ui != NULL)
+            kui__on_screen(app->windows[i].ui);
+}
 
 int kui_app_create(const struct kui_app_def *def, kui_app **out)
 {
@@ -892,6 +923,170 @@ uint32_t kui_app_frames(const kui_app *app)
     return app != NULL ? app->frames_msg : 0;
 }
 
+/* ------------------------------------------- 1.8: the on-screen keyboard -- */
+
+int kui_keyboard_window(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->keyboard_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_keyboard_window(const kui_app *app)
+{
+    return app != NULL ? app->keyboard_msg : 0;
+}
+
+int kui_key_send(kui_app *app, uint32_t key, uint32_t action)
+{
+    if (app == NULL || key == 0 || key > UINT16_MAX || action > 2)
+        return -EINVAL;
+    if (app->keyboard_msg == 0)
+        return -EPERM;                  /* not an on-screen keyboard's app */
+    if (app->key_count == KUI_KEYS_QUEUED)
+        return -EAGAIN;
+    uint32_t at = (app->key_head + app->key_count) % KUI_KEYS_QUEUED;
+    app->keys[at] = (struct kui_key_sent){ .key = key, .action = action };
+    app->key_count++;
+    return 0;
+}
+
+size_t kui_app_keys_take(kui_app *app, struct kui_key_sent *out, size_t max)
+{
+    size_t n = 0;
+    while (app != NULL && out != NULL && n < max && app->key_count > 0) {
+        out[n++] = app->keys[app->key_head];
+        app->key_head = (app->key_head + 1) % KUI_KEYS_QUEUED;
+        app->key_count--;
+    }
+    return n;
+}
+
+int kui_dock(kui_app *app, int32_t height_points)
+{
+    if (app == NULL || height_points < 0 || height_points > KUI_DOCK_MAX_POINTS)
+        return -EINVAL;
+    if (app->keyboard_msg == 0)
+        return -EPERM;
+    if (height_points != app->dock_points) {
+        app->dock_points = height_points;
+        app->dock_serial++;
+    }
+    return 0;
+}
+
+int32_t kui_app_dock(const kui_app *app, uint32_t *serial)
+{
+    if (serial != NULL)
+        *serial = app != NULL ? app->dock_serial : 0;
+    return app != NULL ? app->dock_points : 0;
+}
+
+int kui_resize(kui_app *app, int32_t width_points, int32_t height_points)
+{
+    if (app == NULL || width_points < 1 || height_points < 1 ||
+        width_points > KUI_SIZE_MAX_POINTS || height_points > KUI_SIZE_MAX_POINTS)
+        return -EINVAL;
+    app->size_w = width_points;
+    app->size_h = height_points;
+    app->size_serial++;
+    return 0;
+}
+
+uint32_t kui_app_resize_asked(const kui_app *app, int32_t *width_points, int32_t *height_points)
+{
+    if (width_points != NULL)
+        *width_points = app != NULL ? app->size_w : 0;
+    if (height_points != NULL)
+        *height_points = app != NULL ? app->size_h : 0;
+    return app != NULL ? app->size_serial : 0;
+}
+
+/* ------------------------------------------ 1.9: the Magnifier's lens -- */
+
+int kui_magnifier(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->magnifier_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_magnifier(const kui_app *app)
+{
+    return app != NULL ? app->magnifier_msg : 0;
+}
+
+int kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    if (app == NULL || width < KUI_MAG_WIDTH_MIN || width > KUI_MAG_WIDTH_MAX ||
+        height < KUI_MAG_HEIGHT_MIN || height > KUI_MAG_HEIGHT_MAX ||
+        zoom_pct < KUI_MAG_ZOOM_MIN || zoom_pct > KUI_MAG_ZOOM_MAX)
+        return -EINVAL;
+    if (app->magnifier_msg == 0)
+        return -EPERM;
+    if (app->mag_serial != 0 && on == app->mag_on && width == app->mag_w &&
+        height == app->mag_h && zoom_pct == app->mag_zoom)
+        return 0;                       /* as asked already */
+    app->mag_on = on;
+    app->mag_w = width;
+    app->mag_h = height;
+    app->mag_zoom = zoom_pct;
+    app->mag_serial++;
+    return 0;
+}
+
+uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int32_t *height,
+                               uint32_t *zoom_pct)
+{
+    if (on != NULL)
+        *on = app != NULL && app->mag_on;
+    if (width != NULL)
+        *width = app != NULL ? app->mag_w : 0;
+    if (height != NULL)
+        *height = app != NULL ? app->mag_h : 0;
+    if (zoom_pct != NULL)
+        *zoom_pct = app != NULL ? app->mag_zoom : 0;
+    return app != NULL ? app->mag_serial : 0;
+}
+
+/* --------------------------------------------------- 1.9: Snip ------- */
+
+int kui_snipper(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->snip_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_snipper(const kui_app *app)
+{
+    return app != NULL ? app->snip_msg : 0;
+}
+
+int kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s)
+{
+    if (app == NULL || mode > KUI_SNIP_SCREEN || delay_s > KUI_SNIP_DELAY_MAX)
+        return -EINVAL;
+    if (app->snip_msg == 0)
+        return -EPERM;
+    app->snip_mode = mode;
+    app->snip_delay = delay_s;
+    app->snip_serial++;                 /* every ask is a new capture */
+    return 0;
+}
+
+uint32_t kui_app_snip_asked(const kui_app *app, uint32_t *mode, uint32_t *delay_s)
+{
+    if (mode != NULL)
+        *mode = app != NULL ? app->snip_mode : 0;
+    if (delay_s != NULL)
+        *delay_s = app != NULL ? app->snip_delay : 0;
+    return app != NULL ? app->snip_serial : 0;
+}
+
 int kui_full_screen(kui_app *app, bool on)
 {
     if (app == NULL)
@@ -1153,6 +1348,8 @@ int kui_window_open(kui_app *app, const struct kui_window_def *def)
         free(title);
         return e;
     }
+    if (app->on_screen)
+        kui__on_screen(ui);             /* K539: as the main window */
     /* the main window's look and the person's choices, as they are now */
     kui_set_theme(ui, &app->ui->theme);
     kui_set_scale(ui, app->ui->scale);

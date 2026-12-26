@@ -14,8 +14,10 @@
  *     document.c  a buffer with a caret, a selection, undo/redo and the
  *                 editing commands (type, delete, indent, move by word...).
  *     search.c    find, replace and replace all (one undo step).
+ *     encoding.c  UTF-8, UTF-16 LE/BE and Windows-1252: detecting,
+ *                 decoding and encoding again byte for byte (K559).
  *     fileio.c    loading and SAFE saving (temporary file, sync, rename),
- *                 line endings (LF / CRLF / CR), byte order mark, binary
+ *                 line endings (LF / CRLF / CR), the encoding, binary
  *                 files, noticing a file changed or deleted on the disk.
  *     recovery.c  the recovery file: unsaved text written aside every so
  *                 often, offered back after a crash.
@@ -57,12 +59,20 @@
 #define NOTEPAD_H
 
 #include "kovalen.h"
+#include "encoding.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "settings.h"
 #include "clipboard.h"
 #include "kui/kui.h"
+
+/* Notepad's own error code for a save the chosen encoding can't hold
+ * (K559). The kernel never returns it (abi/errno.h has no EILSEQ); the
+ * value is the usual one, which abi/errno.h leaves free. */
+#ifndef EILSEQ
+#define EILSEQ 84
+#endif
 
 /* ------------------------------------------------------------ limits -- */
 
@@ -114,10 +124,8 @@ size_t np_simple_prefix(const char *p, size_t n);
 
 /* ------------------------------------------------------ UTF-8 helpers -- */
 
-/* Decode the character at text[0..length): its code point, and its length
- * in *size. An invalid or cut-off sequence is ONE byte long and decodes
- * to U+FFFD (the replacement character), so a loop always advances. */
-uint32_t utf8_decode(const char *text, size_t length, size_t *size);
+/* utf8_decode and the file encodings (UTF-8, UTF-16, Windows-1252):
+ * encoding.h (K559). */
 
 /* ------------------------------------------------- the text (buffer.c) -- */
 
@@ -310,18 +318,22 @@ struct document {
     size_t   written_point;
     bool     written_lost;
     enum line_ending written_eol;
-    bool     written_bom;
+    enum text_encoding written_encoding;
+    bool     written_no_bom;
     /* Counts every change of the text (for the recovery file). */
     uint64_t generation;
 
     /* About the file. */
     char     path[FILE_PATH_MAX];   /* "" = Untitled                        */
     enum line_ending eol;
-    bool     bom;                   /* starts with a UTF-8 byte order mark  */
+    enum text_encoding encoding;    /* how the file's bytes hold the text   */
+    bool     no_bom;                /* UTF-16 found without its byte order  */
+                                    /* mark: saved without it too (K559)    */
     bool     read_only;             /* binary file: editing refused         */
     bool     binary;                /* holds NUL bytes                      */
     bool     file_read_only;        /* the file can't be written (Save as)  */
     size_t   invalid_utf8;          /* bytes that aren't valid UTF-8        */
+    uint64_t encode_bad;            /* the last save's -EILSEQ: where       */
     struct disk_state disk;         /* the file as last loaded or saved     */
 
     /* What the last edit changed, for redrawing just that. */
@@ -461,7 +473,11 @@ char  *doc_copy_selection(const struct document *doc, size_t *length);
  * is normalised: every "\r\n" and lone '\r' becomes '\n' (one undo step).
  * The document is modified until saved. 0 or an edit's error. */
 int    doc_set_line_ending(struct document *doc, enum line_ending eol);
-void   doc_set_bom(struct document *doc, bool bom);
+/* The encoding the next save writes (Format menu). */
+void   doc_set_encoding(struct document *doc, enum text_encoding encoding);
+/* After a save failed with -EILSEQ: which character the encoding can't
+ * hold, and where ("line 3: \"😀\" (U+1F600)"). */
+void   doc_encode_problem(const struct document *doc, char *out, size_t size);
 
 /* Undo / redo one step. 0, 1 if there was nothing to do, -ENOMEM. */
 int    doc_undo(struct document *doc);
@@ -536,9 +552,11 @@ int  doc_load_handle(struct document *doc, int handle, const char *path, char *d
  */
 int  doc_save(struct document *doc, const char *path, char *detail, size_t detail_size);
 
-/* Write the document's bytes as they go into a file (BOM, line endings)
- * to an open handle. 0 or a write error. */
-int  doc_write_contents(const struct document *doc, int handle);
+/* Write the document's bytes as they go into a file (byte order mark,
+ * line endings, encoding) to an open handle. 0, a write error, or
+ * -EILSEQ at text the encoding can't hold (doc->encode_bad: where in the
+ * text; doc_encode_problem says it in words). */
+int  doc_write_contents(struct document *doc, int handle);
 
 /* Has the file changed on the disk since it was loaded or saved? */
 enum disk_change { DISK_SAME, DISK_CHANGED, DISK_GONE };
@@ -782,7 +800,10 @@ enum command {
     CMD_SELECT_LINE, CMD_INDENT, CMD_UNINDENT,
     CMD_FIND, CMD_FIND_NEXT, CMD_FIND_PREVIOUS, CMD_REPLACE, CMD_GO_TO,
     CMD_WORD_WRAP, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET,
-    CMD_EOL_LF, CMD_EOL_CRLF, CMD_EOL_CR, CMD_BOM, CMD_AUTO_INDENT, CMD_SPACES,
+    CMD_EOL_LF, CMD_EOL_CRLF, CMD_EOL_CR,
+    /* Format, the encoding: in enum text_encoding's order */
+    CMD_ENC_UTF8, CMD_ENC_UTF8_BOM, CMD_ENC_UTF16LE, CMD_ENC_UTF16BE, CMD_ENC_CP1252,
+    CMD_AUTO_INDENT, CMD_SPACES,
     CMD_TIME_DATE, CMD_STATUS_BAR, CMD_FONT,
     CMD_RECENT_FIRST,                   /* File menu: the recent files,    */
     CMD_RECENT_LAST = CMD_RECENT_FIRST + 7, /* newest first (RECENT_MAX) */

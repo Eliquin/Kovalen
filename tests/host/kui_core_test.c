@@ -1184,6 +1184,23 @@ static void test_text(const struct kui_theme *dark, const struct kui_theme *ligh
     CHECK(kui_act_text(ui, sample_text_id("ro"), "x", 1, KUI_SOURCE_AGENT, 9) == -EPERM,
           "a disabled box typed");
     CHECK(kui_act_text(ui, copies, "5", 1, KUI_SOURCE_AGENT, 9) == -ENOSYS, "a spin box typed");
+    /* K566: but set by value, as typed text with Enter is: clamped to
+     * 1-99, the agent's own message, the box showing it at once */
+    while (kui_message(ui, &m))
+        ;
+    CHECK(kui_act_value(ui, copies, 250, KUI_SOURCE_AGENT, 9) == 0 && kui_message(ui, &m) &&
+          m.msg == SAMPLE_COPIES && m.value == 99 && m.source == KUI_SOURCE_AGENT &&
+          m.agent == 9, "an agent's spin box value: %lld", (long long)m.value);
+    check_incremental(ui, &inc, "an agent's spin box value, drawn at once");
+    CHECK(kui_act_value(ui, copies, -5, KUI_SOURCE_AGENT, 9) == 0 && kui_message(ui, &m) &&
+          m.value == 1, "below the least: %lld", (long long)m.value);
+    CHECK(kui_act_value(ui, copies, 42, KUI_SOURCE_AGENT, 9) == 0 && kui_message(ui, &m) &&
+          m.value == 42, "within: %lld", (long long)m.value);
+    CHECK(kui_act_value(ui, copies, 1ll << 40, KUI_SOURCE_AGENT, 9) == -ERANGE &&
+          !kui_message(ui, &m), "a huge value");
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "spinbox id=") != NULL && strstr(text, "actions=set,step") != NULL,
+          "a spin box says it can be set:\n%s", text);
     CHECK(kui_act(ui, name, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) == -ENOSYS, "a box pressed");
     while (kui_message(ui, &m))
         ;
@@ -2590,6 +2607,39 @@ static void test_agents(void)
     CHECK(kui_act(ui, send, KUI_ACT_FOCUS, KUI_SOURCE_AGENT, 9) == -EACCES &&
           strcmp(kui_refusal(ui), "agents are off in this window") == 0, "off refused");
     CHECK(kui_set_agents(ui, KUI_AGENTS_ON) == 0, "on again");
+    /* K539: a program running as root - no agent acts in its window,
+     * whatever the switch says; the person still does. */
+    {
+        kui__test_as_root = true;
+        kui_ui *root_ui = NULL;
+        CHECK(kui_create(NULL, &root_ui) == 0, "a root program's ui");
+        if (root_ui != NULL) {
+            /* headless (a self-test, a picture): the program's own, as made */
+            agent_frame(root_ui);
+            CHECK(kui_act(root_ui, send, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) != -EACCES ||
+                      strcmp(kui_refusal(root_ui),
+                             "agents never act in a window of a program running as root") != 0,
+                  "headless: not the root rule");
+            kui__on_screen(root_ui);    /* the runner shows it */
+            agent_frame(root_ui);
+            kui_id root_send = send;
+            CHECK(kui_set_agents(root_ui, KUI_AGENTS_ON) == 0, "its switch on");
+            CHECK(kui_act(root_ui, root_send, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) == -EACCES &&
+                  strcmp(kui_refusal(root_ui),
+                         "agents never act in a window of a program running as root") == 0,
+                  "an agent in a root program's window: refused (%s)", kui_refusal(root_ui));
+            CHECK(kui_act_text(root_ui, root_send, "x", 1, KUI_SOURCE_AGENT, 9) == -EACCES,
+                  "nor typing");
+            CHECK(kui_act(root_ui, root_send, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0,
+                  "the person presses it");
+            static char root_text[1 << 14];
+            agent_frame(root_ui);
+            kui_meaning(root_ui, root_text, sizeof root_text);
+            CHECK(strstr(root_text, "agents=off\n") != NULL, "its meaning tree says off");
+            kui_destroy(root_ui);
+        }
+        kui__test_as_root = false;
+    }
     agent_frame(ui);
     kui_meaning(ui, text, sizeof text);
     CHECK(strstr(text, "agents=on\n") != NULL, "on");
@@ -5236,6 +5286,53 @@ static void test_several_windows(void)
     kui_app_destroy(app);                   /* with three windows open: freed */
 }
 
+/* 1.8: an on-screen keyboard's asks, headless: refused without
+ * kui_keyboard_window, the keys queued in order up to KUI_KEYS_QUEUED and
+ * handed over oldest first, the dock and a new size read back. */
+static void test_keyboard_asks(void)
+{
+    static struct asks_state s;
+    memset(&s, 0, sizeof s);
+    struct kui_app_def def = { .size = sizeof def, .title = "Virtual Keyboard", .state = &s,
+                               .view = asks_view, .update = asks_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "keyboard: kui_app_create");
+    kui_app_frame(app, 300, 120);
+    CHECK(kui_version_minor() >= 8, "1.8");
+    CHECK(kui_key_send(app, 41, 1) == -EPERM && kui_dock(app, 300) == -EPERM,
+          "not an on-screen keyboard: no keys, no dock");
+    CHECK(kui_keyboard_window(NULL, 9) == -EINVAL && kui_keyboard_window(app, 0) == -EINVAL,
+          "bad keyboard windows");
+    CHECK(kui_keyboard_window(app, 9) == 0 && kui_app_keyboard_window(app) == 9, "its message");
+    CHECK(kui_key_send(app, 0, 1) == -EINVAL && kui_key_send(app, 70000, 1) == -EINVAL &&
+          kui_key_send(app, 41, 3) == -EINVAL && kui_key_send(NULL, 41, 1) == -EINVAL,
+          "bad keys");
+    struct kui_key_sent out[KUI_KEYS_QUEUED + 4];
+    CHECK(kui_app_keys_take(app, out, KUI_KEYS_QUEUED) == 0, "none queued");
+    for (uint32_t i = 0; i < KUI_KEYS_QUEUED; i++)
+        CHECK(kui_key_send(app, 1 + i, i % 3) == 0, "key %u", (unsigned)i);
+    CHECK(kui_key_send(app, 99, 1) == -EAGAIN, "the queue is full");
+    CHECK(kui_app_keys_take(app, out, 10) == 10 && out[0].key == 1 && out[9].key == 10 &&
+          out[9].action == 0, "the oldest first");
+    CHECK(kui_key_send(app, 200, 2) == 0, "room again");
+    size_t n = kui_app_keys_take(app, out, KUI_KEYS_QUEUED + 4);
+    CHECK(n == KUI_KEYS_QUEUED - 9 && out[0].key == 11 && out[n - 1].key == 200 &&
+          out[n - 1].action == 2, "in order round the ring: %zu", n);
+    uint32_t serial = 7;
+    CHECK(kui_app_dock(app, &serial) == 0 && serial == 0, "no dock");
+    CHECK(kui_dock(app, -1) == -EINVAL && kui_dock(app, KUI_DOCK_MAX_POINTS + 1) == -EINVAL,
+          "bad docks");
+    CHECK(kui_dock(app, 300) == 0 && kui_dock(app, 300) == 0 &&
+          kui_app_dock(app, &serial) == 300 && serial == 1, "docked once");
+    CHECK(kui_dock(app, 0) == 0 && kui_app_dock(app, &serial) == 0 && serial == 2, "floating");
+    int32_t w = 0, h = 0;
+    CHECK(kui_resize(app, 0, 10) == -EINVAL && kui_resize(app, 10, KUI_SIZE_MAX_POINTS + 1) ==
+          -EINVAL && kui_app_resize_asked(app, &w, &h) == 0, "bad sizes");
+    CHECK(kui_resize(app, 900, 360) == 0 && kui_app_resize_asked(app, &w, &h) == 1 && w == 900 &&
+          h == 360, "a new size asked");
+    kui_app_destroy(app);
+}
+
 static void test_window_asks(void)
 {
     static struct asks_state s;
@@ -6675,6 +6772,102 @@ static void test_asks_menu(void)
           back == KUI_SHORTCUT(0, KUI_KEY_INSERT), "Insert: a key with a name");
 }
 
+/* K572: a segment drawn by the program's own template gets no hairline
+ * from kui between two unchosen neighbours (the template owns its look);
+ * the built-in segments keep it, so the decided look and its pictures
+ * stay as they were. A template that sets no background leaves the
+ * track's ground, so a hairline would be the only difference at the
+ * boundary. */
+static void test_segment_template_owns_hairline(void)
+{
+    static const struct kui_part parts[] = {
+        { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+          .props = { .size = sizeof(struct kui_props), .height = KUI_FIXED(28),
+                     .pad = { .left = 14, .right = 14 } } },
+        { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL,
+          .props = { .size = sizeof(struct kui_props), .width = KUI_GROW,
+                     .height = KUI_GROW, .text_align = KUI_CENTER } },
+    };
+    for (int mine = 0; mine <= 2; mine++) {      /* 0 built-in, 1 all mine, 2 only the first */
+        kui_ui *ui = new_ui();
+        uint32_t id = 0;
+        struct kui_template t = { .size = sizeof t, .name = "flat", .parts = parts,
+                                  .part_count = 2 };
+        CHECK(kui_template_add(ui, &t, &id) == 0, "the flat template");
+        kui_id root = kui_child_id(0, kui_key("kui-root"));
+        kui_id b = kui_child_id(kui_child_id(root, kui_key("seg")), kui_key("b"));
+        kui_begin(ui, 400, 80);
+        kui_segmented(ui, KUI_KEY("seg")) {
+            kui_segment(ui, "Alpha", KUI_KEY("a"), .msg = 1, .width = KUI_FIXED(100),
+                        .template_id = mine ? id : 0);
+            kui_segment(ui, "Beta", KUI_KEY("b"), .msg = 1, .width = KUI_FIXED(100),
+                        .template_id = mine == 1 ? id : 0);
+            kui_segment(ui, "Gamma", KUI_KEY("c"), .msg = 1, .width = KUI_FIXED(100),
+                        .checked = true, .template_id = mine == 1 ? id : 0);
+        }
+        CHECK(kui_end(ui) == 0, "segments %d", mine);
+        struct canvas cv;
+        canvas_init(&cv, 400, 80);
+        kui_paint(ui, &cv.s, true);
+        struct gfx_rect r = rect_of(ui, b);
+        int32_t y = r.y + r.h / 2;
+        uint32_t edge = cv.pixels[y * 400 + r.x], inside = cv.pixels[y * 400 + r.x + 4];
+        if (mine == 0)
+            CHECK(edge != inside, "built-in: the hairline between Alpha and Beta (%08x)", edge);
+        else
+            CHECK(edge == inside, "template %d: no hairline from kui (%08x, %08x)", mine, edge,
+                  inside);
+        free(cv.pixels);
+        kui_destroy(ui);
+    }
+}
+
+/* K566: kui_act_value on spin boxes: the spin box's own rules (typed
+ * text is clamped, never moved onto .step), a time picker kept to a day,
+ * and the refusals a slider has (disabled, no message, person-only). */
+static void test_spin_box_value(void)
+{
+    kui_ui *ui = new_ui();
+    kui_id root = kui_child_id(0, kui_key("kui-root"));
+    kui_id five = kui_child_id(root, kui_key("five")), time = kui_child_id(root, kui_key("t"));
+    kui_id off = kui_child_id(root, kui_key("off")), mute = kui_child_id(root, kui_key("mute"));
+    kui_id mine = kui_child_id(root, kui_key("mine"));
+    for (int pass = 0; pass < 2; pass++) {
+        kui_begin(ui, 400, 300);
+        kui_spinbox(ui, KUI_KEY("five"), .value = 10, .min = 0, .max = 100, .step = 5,
+                    .msg = 1, .name = "Five");
+        kui_time_picker(ui, KUI_KEY("t"), .value = 60, .step = 15, .msg = 2, .name = "Time");
+        kui_spinbox(ui, KUI_KEY("off"), .value = 1, .max = 9, .msg = 3, .flags = KUI_DISABLED);
+        kui_spinbox(ui, KUI_KEY("mute"), .value = 1, .max = 9);
+        kui_spinbox(ui, KUI_KEY("mine"), .value = 1, .max = 9, .msg = 4,
+                    .flags = KUI_PERSON_ONLY);
+        CHECK(kui_end(ui) == 0, "spin boxes");
+    }
+    struct kui_msg m;
+    CHECK(kui_act_value(ui, five, 37, KUI_SOURCE_AGENT, 2) == 0 && kui_message(ui, &m) &&
+          m.msg == 1 && m.value == 37, "not moved onto the step, as typed: %lld",
+          (long long)m.value);
+    CHECK(kui_act_value(ui, five, 37, KUI_SOURCE_PROGRAM, 0) == 0 && kui_message(ui, &m) &&
+          m.source == KUI_SOURCE_PROGRAM && m.agent == 0, "the program's own");
+    CHECK(kui_act_value(ui, time, 5000, KUI_SOURCE_AGENT, 2) == 0 && kui_message(ui, &m) &&
+          m.msg == 2 && m.value == 23 * 60 + 59, "a time kept to the day: %lld",
+          (long long)m.value);
+    CHECK(kui_act_value(ui, time, -1, KUI_SOURCE_AGENT, 2) == 0 && kui_message(ui, &m) &&
+          m.value == 0, "a time from midnight: %lld", (long long)m.value);
+    CHECK(kui_act_value(ui, off, 3, KUI_SOURCE_AGENT, 2) == -EPERM, "a disabled spin box");
+    CHECK(kui_act_value(ui, mute, 3, KUI_SOURCE_AGENT, 2) == -ENOSYS, "one with no message");
+    CHECK(kui_act_value(ui, mine, 3, KUI_SOURCE_AGENT, 2) < 0 && !kui_message(ui, &m),
+          "the person's alone");
+    CHECK(kui_act_value(ui, mine, 3, KUI_SOURCE_PERSON, 0) == 0 && kui_message(ui, &m) &&
+          m.value == 3, "the person may");
+    /* a full queue is said, not lost quietly */
+    int r = 0;
+    for (int k = 0; k < 100000 && r == 0; k++)
+        r = kui_act_value(ui, five, k % 100, KUI_SOURCE_PROGRAM, 0);
+    CHECK(r == -ENOSPC, "a full queue: %d", r);
+    kui_destroy(ui);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -6688,7 +6881,10 @@ int main(int argc, char **argv)
         return 2;
     CHECK(kui_version() == KUI_VERSION, "version");
     CHECK(kui_version_minor() == KUI_VERSION_MINOR, "minor version");
+    test_spin_box_value();
+    test_segment_template_owns_hairline();
     test_window_asks();
+    test_keyboard_asks();
     test_several_windows();
     test_search_needs();
     test_notepad_needs();

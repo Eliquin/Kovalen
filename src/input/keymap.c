@@ -56,7 +56,7 @@ struct keymap {
     const char *description;
     bool        altgr;              /* right Alt = AltGr                    */
     uint32_t    keypad_decimal;     /* what keypad "." types with Num Lock  */
-    struct keymap_entry keys[KEY_COUNT];
+    struct keymap_entry keys[KEY_COUNT];   /* the media keys type nothing (K541) */
 };
 
 /* K(key, plain, shift, altgr, shift+altgr) */
@@ -221,6 +221,22 @@ const struct keymap *keymap_default(void)       { return &layouts[0]; }
 const char *keymap_name(const struct keymap *m) { return m->name; }
 const char *keymap_description(const struct keymap *m) { return m->description; }
 bool keymap_has_altgr(const struct keymap *m)   { return m->altgr; }
+uint32_t keymap_keypad_decimal(const struct keymap *m) { return m->keypad_decimal; }
+
+uint32_t keymap_level(const struct keymap *m, uint16_t key, unsigned level, bool *dead)
+{
+    if (dead != NULL)
+        *dead = false;
+    if (m == NULL || key >= KEY_COUNT || level > 3)
+        return 0;
+    uint32_t c = m->keys[key].level[level];
+    if (IS_DEAD(c)) {
+        if (dead != NULL)
+            *dead = true;
+        c &= ~DEAD_FLAG;
+    }
+    return c;
+}
 
 const struct keymap *keymap_find(const char *name)
 {

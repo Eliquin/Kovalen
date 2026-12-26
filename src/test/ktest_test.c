@@ -58,3 +58,20 @@ KTEST(ktest_c_sharp_tests_run_where_their_programs_are)
      * out by name, never run to fail or skipped in silence. */
     KCHECK_EQ(csharp_left_out, !here);
 }
+
+/* K400/K740: an option is found, absent, empty or too long - and the
+ * runner stops on the last two instead of running every test. */
+KTEST(ktest_options_too_long_or_empty_are_told_apart)
+{
+    char out[8];
+    KCHECK_EQ(ktest_option("a ktest=abc b", "ktest", out, sizeof out), KTEST_OPTION_FOUND);
+    KCHECK(strcmp(out, "abc") == 0);
+    KCHECK_EQ(ktest_option("ktest.not=x", "ktest", out, sizeof out), KTEST_OPTION_ABSENT);
+    KCHECK_EQ(ktest_option("ktest= y", "ktest", out, sizeof out), KTEST_OPTION_EMPTY);
+    KCHECK_EQ(ktest_option("ktest=1234567", "ktest", out, sizeof out), KTEST_OPTION_FOUND);
+    KCHECK_EQ(ktest_option("ktest=12345678", "ktest", out, sizeof out), KTEST_OPTION_TOO_LONG);
+    KCHECK(out[0] == '\0');
+    KCHECK(!ktest_option_value("ktest=12345678", "ktest", out, sizeof out));
+    KCHECK(ktest_option_value("x ktest.not=csharp", "ktest.not", out, sizeof out) &&
+           strcmp(out, "csharp") == 0);
+}

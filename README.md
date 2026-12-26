@@ -131,7 +131,7 @@ laptop.
   **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
   deletes for good); **Undo** (Ctrl+Z) of the last renames, moves, copies,
   moves to the Trash and new items (an undo never deletes for good);
-  `files --json [FOLDER]` gives a folder as JSON for programs and agents; right-click menus everywhere, and a **Properties**
+  `files --json [FOLDER]` gives a folder as JSON for programs and agents (and `--trash`, `--starred`, `--recent`, `--search TEXT` the Trash with origins, the lists and a tree search); right-click menus everywhere, and a **Properties**
   window: size, dates, volume space, and the owner / group / everyone
   permissions, editable by the file's owner. An agent can drive every
   control through kui's meaning tree, but deleting, emptying the Trash,
@@ -1057,6 +1057,11 @@ Read the files in the order the computer runs them:
 | 180 | `user/programs/recorder/wav.c`, `model.c`, `view.c` | **The Recorder:** a strict WAV reader, recording into memory and a safe save, playing with a position from the speaker's own clock, person-only controls |
 | 181 | `src/drivers/usb/xhci.c` (CAMERAS), `uvc_parse.c`, `uvc.c`, `src/drivers/camera/camera.c`, `camera_access.c`, `src/proc/syscall_camera.c` | **The camera** (docs/CAMERA.md): isochronous transfers that are never retried and whose losses are counted, a USB Video Class camera's descriptors and payloads read as hostile input, pictures written straight into a reader's read-only shared memory with a slot it holds, the light off whenever the stream stops, who may use the camera and the switch that turns it off for all |
 | 182 | `user/programs/cameraapp/model.c`, `convert.c`, `view.c` | **The Camera app:** on and off as one button, YUY2/NV12 converted in integers straight from the shared slot, Motion JPEG decoded into the picture's own memory, every refusal in words, the camera's picture never in the meaning tree |
+| 183 | `user/wm/protocol.h` (THE ON-SCREEN KEYBOARD), `user/programs/desktop/vkeys.c`, `user/programs/vkeyboard/vk_board.c`, `view.c`, `paint.c` | **The Virtual Keyboard** (docs/VKEYBOARD.md): the desktop's six-rule gate that types a key only from the system's own keyboard under the person's real pointer, with the kernel's keymap; boards whose geometry is the toolkit's own rule, sticky keys, hover and repeat, the dock |
+| 184 | `user/wm/protocol.h` (THE MAGNIFIER), `user/programs/desktop/magnify.c`, `lens.c`, `user/programs/magnifier/model.c`, `view.c` | **The Magnifier** (docs/MAGNIFIER.md): a lens drawn by the desktop from the frame it composes, redrawn only when the pointer or what is under it moves, nearest-pixel rows built once and copied, the accent outline and zoom label; only the system's own Magnifier run by the person may show it, Super+Esc always takes it away |
+| 185 | `user/wm/protocol.h` (SNIP), `user/programs/desktop/snip.c`, `user/programs/snip/model.c`, `view.c`, `user/lib/kondensar/kz_png.c` | **Snip** (docs/SNIP.md): the desktop freezes its own scene without Snip's windows, dims it with a shift per pixel of what changed, and hands only the part the person chose to the system's Snip as read-only shared memory; Copy as a BMP, Save as a PNG through the Save dialog |
+| 186 | `user/fileops/shortcut_text.c`, `shortcut.c`, `shortcut_badge.c`, `user/programs/files/commands.c` (shortcuts) | **Shortcuts** (docs/SHORTCUTS.md): a small `.kshortcut` file naming an absolute path, read as hostile input; it opens its target through the target's own gates, never a command line, never another shortcut; the mark drawn once for Files and the desktop |
+| 187 | `user/programs/desktop/dialogs.c` (Run suggestions, `run_layout`), `windows.c` (bare windows) | **The Run box** (docs/RUN.md): suggestions built from the history, the catalogue, /bin and the folder of a typed path, with bounded reads; a frameless window that grows below or above its box without moving it; person-only rows |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
@@ -1217,7 +1222,12 @@ family is JetBrains Mono, since the editor keeps every letter one column
 wide); View has the zoom on top of that size (Ctrl+Plus / Minus / 0, or
 Ctrl+wheel). Format also shows and changes the
 line ending (LF, CRLF or CR - a file is saved with the one it had, mixed
-ones are kept as they are) and the byte order mark. Bytes that are not
+ones are kept as they are) and the encoding: UTF-8 with or without a
+byte order mark, UTF-16 LE or BE, or Windows-1252 (ANSI), also shown in
+the status bar. A file is opened in its own encoding (UTF-16 by its byte
+order mark, or without one only when plainly so; Windows-1252 when it
+is not UTF-8) and saved back byte for byte; text the chosen encoding
+can't hold is refused with its line, never dropped. Bytes that are not
 valid UTF-8 are shown as boxes and saved back exactly; a file with NUL
 bytes opens read-only. Saving writes a new file next to the old one and
 only then swaps them, keeping the file's permissions, so a full disk or a
@@ -1348,9 +1358,13 @@ clip > copy.txt               write it into a file (>> adds)
 clip clear                    empty it
 ```
 
-**Logging in.** Kovalen starts at a login screen in the lock screen's
-style: one field that asks for the name (Enter or the arrow), then the
-password. A wrong name and a wrong password get the same answer ("Can't
+**Logging in.** Kovalen starts at a login screen that shows the desktop
+picture, a small **Log in** button and, in the bottom-right corner, the
+keyboard layout, the network, accessibility (high contrast and the text
+size, for the login screen) and power (Restart, Shut down). A click on
+Log in, or Enter, opens the sign-in over the picture blurred as the lock
+screen's: one field that asks for the name (Enter or the arrow), then the
+password; Esc in the empty name field, or 30 s without input, goes back. A wrong name and a wrong password get the same answer ("Can't
 log in. Check the user name and password.") and the field shakes; no name
 is filled in, and Caps Lock is pointed out. The first time there is
 one account, the administrator: name **root**, password **toor**. Logging

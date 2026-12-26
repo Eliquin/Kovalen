@@ -58,6 +58,7 @@
 #include <stdbool.h>
 #include "lib/list.h"
 #include "sched/wait.h"
+#include "sched/thread.h"        /* THREAD_NAME_MAX */
 #include "sync/mutex.h"
 #include "proc/object.h"
 #include "abi/syscall.h"
@@ -323,6 +324,13 @@ struct process {
      * Handed to children at spawn like `input_family`. 0: none. */
     int64_t            input_family_pending;
     bool               system_program;  /* loaded from /bin (boot image)    */
+    /* Started by the root dialog, or by a process that was (SPAWN_ROOT_TASK):
+     * set at spawn, never cleared, handed to every child. */
+    bool               root_task;
+    /* Starts refused to it as a root task (root_task_spawn_check): the
+     * first ROOT_TASK_REFUSALS_LOGGED are logged whole, then only a count
+     * every ROOT_TASK_REFUSALS_EVERY, so a loop can't flood the log. */
+    uint32_t           root_task_refusals;
     /* The network (net/netaccess.h; docs/AI.md FR-05, G7): set at spawn,
      * never changed - an enum net_access, from its installed app's
      * `network` line or its parent's refusal; `net_app` names the app
@@ -472,6 +480,31 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * DISK_SVC_*): /bin/diskk from the boot image only. */
 #define SPAWN_DISK_SERVICE (1u << 8)
 #define DISK_SERVICE_PROGRAM "diskk"
+/* SPAWN_BOOT_IMAGE (K539, the root dialog's "run this program as root"):
+ * only a program whose file - the one really opened, links resolved - is
+ * on the read-only boot image, directly in /bin (exec_policy_boot_image):
+ * not an installed app, not a file on a disk, not one in a folder under
+ * /bin. Anything else is refused (-EPERM) before the process exists. */
+#define SPAWN_BOOT_IMAGE (1u << 9)
+/* SPAWN_NO_TERMINAL (K539 review): no console of the starter's - not its
+ * parent's, not the starting thread's terminal window. The root dialog's
+ * detached start; its output goes nowhere a person's window shows. */
+#define SPAWN_NO_TERMINAL (1u << 10)
+/* SPAWN_ROOT_TASK (K539 final review, owner 25 December 2026): the
+ * root dialog's program and everything it starts carry the `root_task`
+ * mark (struct process), which no child can drop. A process with the mark
+ * may start only the boot image's own /bin programs on the root dialog's
+ * allow-list, under its argument rules (abi/syscall.h,
+ * login_root_program_rule / login_root_arguments_rule); anything else is
+ * refused (-EPERM) and logged whole, with the rule. Only the kernel sets
+ * the flag (rootrun_start_program); no system call passes it. */
+#define SPAWN_ROOT_TASK (1u << 11)
+/* Every SPAWN_* flag: any other bit is refused (-EINVAL). A new flag goes
+ * in here, and the tests take their "unknown flag" from outside it. */
+#define SPAWN_KNOWN_FLAGS (SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP | \
+                           SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |       \
+                           SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE | \
+                           SPAWN_NO_TERMINAL | SPAWN_ROOT_TASK)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);
@@ -722,6 +755,15 @@ int  process_set_priority(struct process *p, uint8_t priority);
 int  process_set_suspended(struct process *p, bool suspended);
 /* Is `p` suspended (for tests and the task manager list)? */
 bool process_is_suspended(struct process *p);
+
+/* Name thread `tid` of p (0: the calling thread, which must be p's) with
+ * `set` (THREAD_NAME_MAX bytes, '\0'-ended and checked by the caller), or
+ * read its name into `get` (THREAD_NAME_MAX bytes): exactly one of them.
+ * -ESRCH if p has no such live thread. THREAD_SET_NAME (K587). */
+int process_thread_name(struct process *p, uint64_t tid, const char *set, char *get);
+/* The names of p's live threads, at most `max` of them, into `out`: how
+ * many. A snapshot for diagnostics and tests (K587). */
+size_t process_thread_names(struct process *p, char (*out)[THREAD_NAME_MAX], size_t max);
 /* Number of threads `p` has right now (0 once finished). */
 uint32_t process_thread_count(struct process *p);
 
@@ -991,6 +1033,11 @@ void process_count_io(unsigned kind, int64_t bytes);
 struct process *process_pick_out_of_memory_victim(const struct process *toucher);
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
+/* Programs being taken apart now: still alive, but ending (a thread is in
+ * process_exit) or killed and on their way there. Their memory is about
+ * to come back: the leak tests' snapshots wait for 0 (mm/leakcheck.c,
+ * K450). */
+size_t process_ending_count(void);
 int64_t process_pid(const struct process *p);
 /* The pid of p's parent now (0: started by the kernel, or adopted by it). */
 int64_t process_parent_pid(const struct process *p);

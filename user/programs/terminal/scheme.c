@@ -14,12 +14,19 @@
  *                    are hard to read on its blue background (the shell's
  *                    prompt is bright green and red)
  *
+ * HIGH CONTRAST (TK9, K582): while the person has it on, the scheme's
+ * ground, text, cursor, selection and find marks give way to the
+ * high-contrast theme's tokens (scheme_for_contrast); the 16 colours are
+ * what programs print in - content - and stay, as Windows Terminal keeps
+ * a program's colours under a contrast theme.
+ *
  * READABLE: the selftest checks that the text colour and every bright
  * colour (what the prompt uses) have a contrast of at least 3:1 against
  * the background, the WCAG measure (scheme_contrast below).
  */
 #include "kovalen.h"
 #include "terminal.h"
+#include "kui/kui.h"
 
 const struct scheme schemes[SCHEME_COUNT] = {
     {
@@ -88,4 +95,17 @@ uint32_t scheme_contrast(uint32_t a, uint32_t b)
     uint32_t hi = la > lb ? la : lb, lo = la > lb ? lb : la;
     /* (L1 + 0.05) / (L2 + 0.05), times 100 */
     return (hi + 500) * 100 / (lo + 500);
+}
+
+void scheme_for_contrast(const struct scheme *base, const struct kui_theme *theme,
+                         struct scheme *out)
+{
+    *out = *base;
+    out->background = kui_theme_color(theme, KUI_C_WINDOW) & 0xFFFFFFu;
+    out->foreground = kui_theme_color(theme, KUI_C_TEXT) & 0xFFFFFFu;
+    out->cursor = out->foreground;
+    out->selection = kui_theme_color(theme, KUI_C_TEXT_SELECTION) & 0xFFFFFFu;
+    out->selection_text = 0xFF000000u | kui_theme_color(theme, KUI_C_ON_ACCENT);
+    out->match = kui_theme_color(theme, KUI_C_HOVER) & 0xFFFFFFu;
+    out->match_current = kui_theme_color(theme, KUI_C_FOCUS_RING) & 0xFFFFFFu;
 }

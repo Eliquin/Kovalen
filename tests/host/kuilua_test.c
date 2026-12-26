@@ -267,6 +267,11 @@ static void test_content_colors(void)
     kuilua_free(k);
     runs_and_fails("content_colors on a separator",
                    VIEW("ui:separator({ content_colors = true })"), "no property", 0, 500);
+    /* K683: wheel_passes is wheel-passes, offered only with track (no
+     * script makes a tracked element yet), so a box refuses it by name */
+    runs_and_fails("wheel_passes on a box",
+                   VIEW("ui:box({ wheel_passes = true })"), "no property \"wheel-passes\"",
+                   0, 500);
 }
 
 static void test_hostile(void)

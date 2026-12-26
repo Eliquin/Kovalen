@@ -63,6 +63,7 @@
 #define ROW_H          28
 #define FOOTER_H       30
 #define CELL_PAD       10
+#define EDGE_W         8            /* a heading's edge: kui's splitter strip */
 #define SCROLL_ROOM    14           /* the scroll bar's lane, when it has one */
 #define NAME_INDENT    16           /* rows under their group's title     */
 #define KTHREAD_INDENT 66           /* kernel threads under "Kernel"      */
@@ -320,18 +321,40 @@ static void headings(kui_ui *ui)
                                                                                 : NULL);
         }
     }
-    /* 28 points with the line under them, as before */
+    /* 28 points with the line under them, as before. Between two
+     * headings, a splitter on their edge (K538): dragging it sizes the
+     * column before it, a double-click gives that column its usual width
+     * again. It takes half its strip from each heading, so the cells
+     * under them keep their places. */
+    int last = -1;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        if (widths[c] != 0)
+            last = c;
     kui_row(ui, KUI_KEY("heads"), .width = KUI_GROW, .height = KUI_FIXED(HEADER_H - 1)) {
+        bool after_edge = false;
         for (int c = 0; c < COLUMN_COUNT; c++) {
             if (widths[c] == 0)
                 continue;
             bool sorted = app.sort_key == (enum column)c;
+            int32_t w = widths[c] - (after_edge ? EDGE_W / 2 : 0) - (c != last ? EDGE_W / 2 : 0);
             kui_header(ui, column_info[c].label, KUI_KEY_N("head", (uint64_t)c),
-                       .width = KUI_FIXED(widths[c]), .height = KUI_GROW, .checked = sorted,
+                       .width = KUI_FIXED(w > 0 ? w : 0), .height = KUI_GROW, .checked = sorted,
                        .variant = sorted && app.sort_descending ? 1 : 0,
                        .msg = MSG_SORT_0 + (uint32_t)c, .text_align = column_align(c),
                        .flags = KUI_ASKS_MENU, .value = c,
                        .tooltip = "Sort by this column; right-click to choose the columns");
+            after_edge = c != last;
+            if (c != last) {
+                char name[48];
+                snprintf(name, sizeof name, "Width of the %s column", column_info[c].label);
+                kui_splitter(ui, KUI_KEY_N("edge", (uint64_t)c), .width = KUI_FIXED(EDGE_W),
+                             .value = widths[c],
+                             .min = c == COLUMN_NAME ? NAME_MIN_WIDTH : COLUMN_MIN_WIDTH,
+                             .max = COLUMN_MAX_WIDTH, .msg = MSG_EDGE_0 + (uint32_t)c,
+                             .name = name,
+                             .tooltip = "Drag to size the column; double-click to fit it to its "
+                                        "widest cell");
+            }
         }
     }
     kui_separator(ui);
@@ -535,7 +558,8 @@ void processes_view(kui_ui *ui)
     int32_t rows_h = app.body_h - TOTALS_H - HEADER_H - FOOTER_H;
     bool scrollable = rows_h < (int32_t)app.view_count * ROW_H;
     int32_t room = app.body_w - (scrollable ? SCROLL_ROOM : 0);
-    columns_layout(app.columns, room > 0 ? room : 0, widths);
+    columns_layout_sized(app.columns, app.column_widths, room > 0 ? room : 0,
+                         kui_get_choices(ui)->text_size, widths);
     struct clock_now now;
     clock_read(&now);
     kui_column(ui, KUI_KEY("processes"), .width = KUI_GROW, .height = KUI_GROW) {
@@ -671,8 +695,52 @@ static void open_menu_for(size_t i, int32_t x, int32_t y)
         app_open_menu(MENU_COLUMNS, x, y);
 }
 
+/* K750: the width that fits column c's widest cell - its heading (with
+ * room for the sort arrow) and its text in each row of the view, at most
+ * FIT_ROWS of them - as Windows fits a column on a double-click of its
+ * heading's edge. In points (the widths are), kept within the limits. */
+#define FIT_ROWS 512
+int32_t processes_fit_width(enum column c)
+{
+    if ((int)c < 0 || c >= COLUMN_COUNT || app.kui == NULL)
+        return 0;
+    const struct gfx_font *font = kui_theme_font(kui_get_theme(kui_app_ui(app.kui)),
+                                                 KUI_F_BODY, 100);
+    if (font == NULL)
+        return column_info[c].width;
+    int32_t widest = gfx_text_width(font, column_info[c].label) + 2 * CELL_PAD + 16;
+    struct clock_now now;
+    clock_read(&now);
+    char text[PROCESS_DETAIL_TEXT_MAX];
+    size_t seen = 0;
+    for (size_t i = 0; i < app.view_count && seen < FIT_ROWS; i++) {
+        const struct proc_row *row = row_at(i);
+        if (row == NULL)
+            continue;
+        seen++;
+        cell_text(row, c, &now, text, sizeof text);
+        int32_t w = gfx_text_width(font, text) + 2 * CELL_PAD;
+        if (c == COLUMN_NAME)           /* the indent, the icon and its gap */
+            w += 4 + (app.grouped ? NAME_INDENT : 0) + 16 + 10;
+        if (w > widest)
+            widest = w;
+    }
+    return column_width_clamp(c, widest);
+}
+
 bool processes_update(const struct kui_msg *m)
 {
+    if (m->msg >= MSG_EDGE_0 && m->msg < MSG_EDGE_0 + COLUMN_COUNT) {
+        /* A heading's edge (K538): dragged (or keyed) to a new width for
+         * the column before it; a double-click fits it to its widest
+         * cell (K750). Reset columns gives the usual widths back. */
+        enum column c = (enum column)(m->msg - MSG_EDGE_0);
+        if (m->what == KUI_WHAT_ACTIVATE)
+            app.column_widths[c] = processes_fit_width(c);
+        else
+            app.column_widths[c] = column_width_clamp(c, m->value);
+        return true;
+    }
     if (m->msg >= MSG_SORT_0 && m->msg < MSG_SORT_0 + COLUMN_COUNT) {
         enum column c = (enum column)(m->msg - MSG_SORT_0);
         if (m->what == KUI_WHAT_MENU)

@@ -364,6 +364,9 @@ static void commands(kui_ui *ui)
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, KUI_KEY_TAB));
     kui_command(ui, KUI_KEY("previous"), .name = "Previous page", .msg = MSG_PAGE_PREVIOUS,
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL | KUI_MOD_SHIFT, KUI_KEY_TAB));
+    kui_command(ui, KUI_KEY("log"), .name = app.log.active ? "Stop the sensor log"
+                                                           : "Start the sensor log",
+                .msg = MSG_LOG);
     kui_command(ui, KUI_KEY("quit"), .name = "Close the System Monitor", .msg = MSG_QUIT,
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'q'));
 }

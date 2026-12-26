@@ -22,14 +22,26 @@
  * system_prefs.h (a screen reader, sticky keys) come with the work that
  * makes them do something.
  *
+ * Typing has the Virtual Keyboard's launcher (user/programs/vkeyboard):
+ * it asks the desktop to start it (WM_KEYBOARD_START; the desktop starts
+ * the one keyboard it listens to, or shows the running one). The keyboard
+ * keeps its own settings (number pad, dock, hover to type) in its Options.
+ *
  * The High contrast card is person-only (KUI_PERSON_ONLY, docs/AI.md
  * 3.1; the owner, 23 December 2026): an agent that turned high contrast
- * off could leave someone unable to see what it does next. The other
- * choices stay open to agents, as before.
+ * off could leave someone unable to see what it does next. So is the
+ * Typing card: the desktop starts the keyboard only right after the
+ * person's own press in Settings (wm/protocol.h WM_KEYBOARD_START), and
+ * an agent can't press "Open" for them either. The other choices stay
+ * open to agents, as before.
  */
 #include "settingsapp.h"
 
-enum { ID_TEXT_SIZE = 1, ID_REDUCE_MOTION, ID_FOCUS_ALWAYS, ID_HIGH_CONTRAST };
+enum { ID_TEXT_SIZE = 1, ID_REDUCE_MOTION, ID_FOCUS_ALWAYS, ID_HIGH_CONTRAST, ID_KEYBOARD };
+
+/* Why the keyboard didn't start, the last time "Open" was pressed (0:
+ * it did, or not pressed yet). */
+static int keyboard_error;
 
 static void view(kui_ui *ui)
 {
@@ -65,6 +77,20 @@ static void view(kui_ui *ui)
                 p.focus_always, true);
     part_close(ui);
     part_note(ui, "Every window changes at once; the desktop within two seconds.");
+
+    part_heading(ui, "Typing");
+    part_card_open_flags(ui, "typing", KUI_PERSON_ONLY);
+    part_action(ui, "Virtual keyboard",
+                "A keyboard on the screen: click or touch its keys, or rest the pointer on "
+                "them, to type into the window you were using", "Open", ID_KEYBOARD, 0,
+                PART_NORMAL, true);
+    part_close(ui);
+    if (keyboard_error != 0) {
+        char text[96];
+        snprintf(text, sizeof text, "The desktop couldn't be asked to start it: %s.",
+                 error_name(keyboard_error));
+        part_status(ui, text, DOT_WARNING);
+    }
 }
 
 static void update(int id, int choice, const struct kui_msg *m)
@@ -80,6 +106,11 @@ static void update(int id, int choice, const struct kui_msg *m)
     case ID_REDUCE_MOTION: p.reduce_motion = m->value != 0; break;
     case ID_FOCUS_ALWAYS:  p.focus_always = m->value != 0; break;
     case ID_HIGH_CONTRAST: p.high_contrast = m->value != 0; break;
+    case ID_KEYBOARD: {
+        int err = wm_keyboard_start(WM_KEYBOARD_AS_SAVED);
+        keyboard_error = err < 0 ? err : 0;
+        return;
+    }
     default:
         return;
     }
@@ -95,7 +126,9 @@ const struct page page_accessibility = {
                 "Text size|Bigger text=Text size|Font size=Text size|Larger=Text size|"
                 "Reduce motion|Animations=Reduce motion|Motion=Reduce motion|"
                 "Always show the focus|Focus ring=Always show the focus|"
-                "Keyboard focus=Always show the focus",
+                "Keyboard focus=Always show the focus|"
+                "Virtual keyboard|On-screen keyboard=Virtual keyboard|"
+                "Onscreen keyboard=Virtual keyboard|Touch keyboard=Virtual keyboard",
     .icon = ICON_ACCESSIBILITY,
     .view = view,
     .update = update,

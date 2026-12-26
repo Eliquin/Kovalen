@@ -2,7 +2,7 @@
 #include "lib/key_names.h"
 #include "abi/input.h"
 
-static const char *const names[KEY_COUNT] = {
+static const char *const names[KEY_CODE_END] = {
     [KEY_NONE] = "none",
     [KEY_A] = "A", [KEY_B] = "B", [KEY_C] = "C", [KEY_D] = "D", [KEY_E] = "E",
     [KEY_F] = "F", [KEY_G] = "G", [KEY_H] = "H", [KEY_I] = "I", [KEY_J] = "J",
@@ -38,11 +38,15 @@ static const char *const names[KEY_COUNT] = {
     [KEY_LEFT_ALT] = "LeftAlt", [KEY_LEFT_SUPER] = "LeftWindows",
     [KEY_RIGHT_CTRL] = "RightCtrl", [KEY_RIGHT_SHIFT] = "RightShift",
     [KEY_RIGHT_ALT] = "RightAlt", [KEY_RIGHT_SUPER] = "RightWindows",
+    /* the media keys (K541) */
+    [KEY_MEDIA_PLAY_PAUSE] = "PlayPause", [KEY_MEDIA_NEXT] = "NextTrack",
+    [KEY_MEDIA_PREVIOUS] = "PreviousTrack", [KEY_MEDIA_STOP] = "Stop",
+    [KEY_VOLUME_MUTE] = "Mute", [KEY_VOLUME_UP] = "VolumeUp", [KEY_VOLUME_DOWN] = "VolumeDown",
 };
 
 const char *key_name(uint16_t key)
 {
-    if (key < KEY_COUNT && names[key] != 0)
+    if (key < KEY_CODE_END && names[key] != 0)
         return names[key];
     return "?";
 }

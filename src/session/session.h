@@ -128,6 +128,11 @@ bool session_user(char *name, size_t size, struct cred *out);
 int session_delete_account(const char *name, bool delete_home, char *kept, size_t size,
                            int *home_error);
 
+/* Is process `pid` the session's login screen, while nobody is logged
+ * in and before it has logged anyone in? (K770: it alone, then, may
+ * switch the keyboard layout; proc/syscall_input.c.) */
+bool session_is_login_screen(int64_t pid);
+
 /* The session's desktop process, or 0. */
 int64_t session_desktop_pid(void);
 /* The credentials the session's programs get: the logged-in person's,
@@ -168,6 +173,12 @@ void session_test_forget(void);
  * while a login screen, desktop or console runs). */
 void session_test_unstoppable(int64_t pid);
 int64_t session_test_logout(void);
+/* Tests: the login screen's pid, as if sessionk had started it (0:
+ * none); session_test_login_round: open (true) the login round's layout
+ * record as login_screen_op does, or forget it (K770's tests; a login's
+ * restore is tested through session_test_login_commit). */
+void session_test_login_pid(int64_t pid);
+void session_test_login_round(bool open);
 /* Tests: the desktop's pid, as if sessionk had started it (rootrun.c
  * checks the root dialog's parent against it); 0 forgets it. */
 void session_test_desktop_pid(int64_t pid);

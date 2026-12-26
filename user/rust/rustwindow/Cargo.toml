@@ -1,0 +1,21 @@
+# rustwindow - Kovalen's own test of the Rust window crate (kovalen-window)
+# and the flat window interface under it (user/wm/wm_flat.c): the
+# clipboard, the person's choices, a program's window limit, drag and drop
+# between two windows, and the system file chooser. Built with cargo
+# through tools/kovalen-cargo for the test image (RUST_PROGRAMS); it uses
+# no crate from crates.io and not the patched winit, so it fetches
+# nothing (K613). The kernel's test src/proc/rust_kovalen_window_test.c
+# runs it on a real desktop and is the person at the pointer and keys.
+[package]
+name = "rustwindow"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+kovalen-window = { path = "../lib/kovalen-window" }
+
+[profile.release]
+opt-level = 2
+debug = 1

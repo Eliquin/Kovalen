@@ -205,9 +205,20 @@ bool constant_time_equal(const void *a, const void *b, size_t size)
     return difference == 0;
 }
 
+/*
+ * memset, then an empty asm that the compiler must assume reads the
+ * memory at p (the "memory" clobber): so the stores can't be dropped as
+ * dead, as they could be before a free or the end of a buffer's life.
+ * This is how explicit_bzero is built in the C libraries (glibc, the BSDs).
+ * It used to be a volatile byte loop: correct, but one store per byte,
+ * some 12 times memset's time (K588: 256 KiB took 1,182 us against 101 us
+ * under QEMU) - and the page cache wipes every page of a file whose cache
+ * goes, a program's own image each time it ends.
+ */
 void secure_zero(void *p, size_t size)
 {
-    volatile uint8_t *q = p;
-    while (size-- > 0)
-        *q++ = 0;
+    if (size == 0)
+        return;
+    memset(p, 0, size);
+    __asm__ __volatile__("" : : "r"(p) : "memory");
 }

@@ -867,9 +867,9 @@ static void test_app_model(void)
 #define GOLDEN_CALENDAR_WEEK_150     0x45e27f031c1dc097ull
 #define GOLDEN_CALENDAR_MONTH_SUNDAY 0x8926bbecedfef772ull
 /* TK9: the month at 150% text (its day numbers whole, not "..."), and in
- * high contrast */
-#define GOLDEN_CALENDAR_MONTH_TEXT_150 0xd415364dbf7fa9e7ull
-#define GOLDEN_CALENDAR_MONTH_CONTRAST 0xf4d3c73f54f9c74bull
+ * high contrast (K582, 25 December 2026: all-day chips on the window's ground) */
+#define GOLDEN_CALENDAR_MONTH_TEXT_150 0xf72bf5bcafa5871aull
+#define GOLDEN_CALENDAR_MONTH_CONTRAST 0x8df65a075aa0081cull
 
 static const char picture_events[] =
     "event id=00000101 date=2026-12-07 time=09:00-10:30 color=blue title=\"Planning\" place=\"Room 2\"\n"
@@ -890,6 +890,40 @@ static int picture_setup(kui_app *a, void *user)
 /* The person's choices the pictures are drawn with (K481); NULL: the
  * defaults. The window is 940 x 640 points at their scale. */
 static const struct kui_choices *shown_choices;
+
+/* Called with each picture before it is hashed (NULL: none). */
+static void (*picture_probe)(const struct gfx_surface *s);
+
+/* K582, option B: in high contrast an all-day chip ("Release day", the
+ * 9th) has the window's ground inside its edge, so its white text is
+ * 21:1; in the dark theme it is the event's colour. 1 if that holds. */
+static int chip_ground_is_window(const struct gfx_surface *s)
+{
+    for (int i = 0; i < app.target_count; i++) {
+        const struct target *t = &app.targets[i];
+        if (t->kind != T_EVENT || t->id != 0x103)
+            continue;
+        /* Right of the title, inside the edge. */
+        int32_t x = t->rect.x + t->rect.w - PX(5), y = t->rect.y + t->rect.h / 2;
+        if (x < 0 || y < 0 || x >= s->width || y >= s->height)
+            return -1;
+        uint32_t got = s->pixels[y * s->stride + x] & 0xFFFFFF;
+        return got == (INK(WINDOW) & 0xFFFFFF);
+    }
+    return -1;                          /* the chip wasn't drawn */
+}
+
+static int chip_seen_dark = -2, chip_seen_contrast = -2;
+
+static void probe_dark(const struct gfx_surface *s)
+{
+    chip_seen_dark = chip_ground_is_window(s);
+}
+
+static void probe_contrast(const struct gfx_surface *s)
+{
+    chip_seen_contrast = chip_ground_is_window(s);
+}
 
 static void picture(const char *name, uint64_t expected)
 {
@@ -916,6 +950,8 @@ static void picture(const char *name, uint64_t expected)
         failures++;
     } else {
         kui_paint(kui_app_ui(a), &s, true);
+        if (picture_probe != NULL)
+            picture_probe(&s);
         if (golden_check("calendar", name, &s, expected) < 0)
             failures++;
     }
@@ -944,7 +980,9 @@ static void test_pictures(void)
     app.scroll = 8 * HOUR_H;                    /* the grid from 08:00 */
 
     app.view = VIEW_MONTH;
+    picture_probe = probe_dark;
     picture("month", GOLDEN_CALENDAR_MONTH);
+    picture_probe = NULL;
     app.view = VIEW_WEEK;
     picture("week", GOLDEN_CALENDAR_WEEK);
     app.view = VIEW_DAY;
@@ -979,8 +1017,19 @@ static void test_pictures(void)
     struct kui_choices contrast = *kui_get_choices(NULL);
     contrast.high_contrast = true;
     shown_choices = &contrast;
+    picture_probe = probe_contrast;
     picture("month-contrast", GOLDEN_CALENDAR_MONTH_CONTRAST);
+    picture_probe = NULL;
     shown_choices = NULL;
+    checks++;
+    if (chip_seen_dark != 0 || chip_seen_contrast != 1) {
+        printf("FAIL high contrast chips: the all-day chip's ground is %s in the dark theme and "
+               "%s in high contrast (K582: the window's in high contrast only)\n",
+               chip_seen_dark == 1 ? "the window's" : chip_seen_dark == 0 ? "its colour" : "not found",
+               chip_seen_contrast == 1 ? "the window's" : chip_seen_contrast == 0 ? "its colour"
+                                                                                   : "not found");
+        failures++;
+    }
     cal_store_free(&app.store);
     app = saved;
 }

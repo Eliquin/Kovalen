@@ -443,7 +443,7 @@ static void test_columns(void)
 
     /* Layout: wide enough for all chosen ones -> they add up exactly. */
     int32_t w[COLUMN_COUNT];
-    columns_layout(def, 900, w);
+    columns_layout(def, NULL, 900, w);
     int32_t sum = 0;
     bool chosen_shown = true;
     for (int c = 0; c < COLUMN_COUNT; c++) {
@@ -455,7 +455,7 @@ static void test_columns(void)
     CHECK_EQ(sum, 900);
     CHECK(w[COLUMN_NAME] >= NAME_MIN_WIDTH && w[COLUMN_NAME] <= NAME_MAX_WIDTH);
     /* Very wide: Name stops at its maximum, the rest share the extra. */
-    columns_layout(def, 3000, w);
+    columns_layout(def, NULL, 3000, w);
     CHECK_EQ(w[COLUMN_NAME], NAME_MAX_WIDTH);
     sum = 0;
     for (int c = 0; c < COLUMN_COUNT; c++)
@@ -464,7 +464,7 @@ static void test_columns(void)
     CHECK(w[COLUMN_PID] > column_info[COLUMN_PID].width);
     /* Narrow: the lowest priority columns go first; CPU and Memory stay,
      * Name keeps its minimum. */
-    columns_layout(COLUMNS_ALL, 420, w);
+    columns_layout(COLUMNS_ALL, NULL, 420, w);
     CHECK(w[COLUMN_NAME] >= NAME_MIN_WIDTH);
     CHECK(w[COLUMN_CPU] > 0);
     CHECK(w[COLUMN_MEMORY] > 0);
@@ -475,14 +475,103 @@ static void test_columns(void)
         sum += w[c];
     CHECK_EQ(sum, 420);
     /* Hopelessly narrow: only Name, never negative. */
-    columns_layout(COLUMNS_ALL, 40, w);
+    columns_layout(COLUMNS_ALL, NULL, 40, w);
     CHECK_EQ(w[COLUMN_NAME], 40);
     CHECK_EQ(w[COLUMN_CPU], 0);
-    columns_layout(COLUMNS_ALL, -5, w);
+    columns_layout(COLUMNS_ALL, NULL, -5, w);
     CHECK(w[COLUMN_NAME] >= 0);
     /* Name is added even when not asked for. */
-    columns_layout(COLUMN_BIT(COLUMN_PID), 500, w);
+    columns_layout(COLUMN_BIT(COLUMN_PID), NULL, 500, w);
     CHECK(w[COLUMN_NAME] > 0);
+    /* K583: at 150% text every column and Name's limits grow by half;
+     * at 100% it is columns_layout to the point. */
+    int32_t same[COLUMN_COUNT];
+    columns_layout(def, NULL, 900, w);
+    columns_layout_sized(def, NULL, 900, 100, same);
+    CHECK(memcmp(w, same, sizeof w) == 0);
+    columns_layout_sized(def, NULL, 1200, 150, same);     /* the others: 897 */
+    CHECK_EQ(same[COLUMN_PID], 96);
+    CHECK_EQ(same[COLUMN_STATUS], 195);
+    CHECK_EQ(same[COLUMN_NAME], 303);
+    columns_layout_sized(def, NULL, 3000, 150, same);
+    CHECK_EQ(same[COLUMN_NAME], 450);               /* its maximum, grown */
+    int32_t total = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        total += same[c];
+    CHECK_EQ(total, 3000);
+    /* narrow: lower priorities leave sooner than at 100% */
+    columns_layout_sized(def, NULL, 700, 150, same);
+    columns_layout(def, NULL, 700, w);
+    int shown_big = 0, shown_small = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        shown_big += same[c] > 0;
+        shown_small += w[c] > 0;
+    }
+    CHECK(shown_big < shown_small);
+    /* Both at once: at 150% a column the person sized keeps their width
+     * while the defaults grow (K538 with K583). */
+    int32_t one[COLUMN_COUNT] = { 0 };
+    one[COLUMN_CPU] = 100;
+    columns_layout_sized(def, one, 1200, 150, same);
+    CHECK_EQ(same[COLUMN_CPU], 100);
+    CHECK_EQ(same[COLUMN_PID], 96);
+    total = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        total += same[c];
+    CHECK_EQ(total, 1200);
+    /* The person's widths (K538): a sized column keeps its width, Name
+     * still takes what is left, the table still ends at the right edge. */
+    int32_t person[COLUMN_COUNT] = { 0 };
+    person[COLUMN_CPU] = 160;
+    columns_layout(def, person, 900, w);
+    sum = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        sum += w[c];
+    CHECK_EQ(w[COLUMN_CPU], 160);
+    CHECK_EQ(sum, 900);
+    /* Wide: the extra goes to the columns the person didn't size. */
+    columns_layout(def, person, 3000, w);
+    CHECK_EQ(w[COLUMN_CPU], 160);
+    CHECK(w[COLUMN_MEMORY] > column_info[COLUMN_MEMORY].width);
+    /* Name sized too, and every other column: the leftovers to the last. */
+    int32_t all[COLUMN_COUNT];
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        all[c] = c == COLUMN_NAME ? 200 : 70;
+    columns_layout(def, all, 2000, w);
+    sum = 0;
+    int last = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        sum += w[c];
+        if (w[c] > 0)
+            last = c;
+    }
+    CHECK_EQ(w[COLUMN_NAME], 200);
+    CHECK_EQ(w[COLUMN_PID], 70);
+    CHECK_EQ(sum, 2000);
+    CHECK(w[last] > 70);
+    /* Narrow: a sized column still drops by priority. */
+    person[COLUMN_PRIORITY] = 400;
+    columns_layout(def, person, 500, w);
+    CHECK_EQ(w[COLUMN_PRIORITY], 0);
+    /* Bounds and the settings words. */
+    CHECK_EQ(column_width_clamp(COLUMN_CPU, 3), COLUMN_MIN_WIDTH);
+    CHECK_EQ(column_width_clamp(COLUMN_NAME, 3), NAME_MIN_WIDTH);
+    CHECK_EQ(column_width_clamp(COLUMN_CPU, 1 << 30), COLUMN_MAX_WIDTH);
+    char texts[COLUMN_COUNT][24];
+    int32_t back[COLUMN_COUNT];
+    person[COLUMN_PRIORITY] = 0;
+    person[COLUMN_NAME] = 240;
+    size_t wn = columns_widths_to_words(person, texts, COLUMN_COUNT);
+    CHECK_EQ(wn, 2);
+    CHECK_STR(texts[0], "name:240");
+    CHECK_STR(texts[1], "cpu:160");
+    const char *word_list[6] = { texts[0], texts[1], "cpu:x", "memory:5", "nosuch:90",
+                                 "threads:99999999" };
+    columns_widths_from_words(word_list, 6, back);
+    CHECK_EQ(back[COLUMN_NAME], 240);
+    CHECK_EQ(back[COLUMN_CPU], 160);
+    CHECK_EQ(back[COLUMN_MEMORY], 0);           /* under its minimum: ignored */
+    CHECK_EQ(back[COLUMN_THREADS], 0);          /* too big: ignored */
 }
 
 /* -------------------------------------------------------- process tree -- */
@@ -1619,6 +1708,67 @@ static void test_live(void)
     CHECK_STR(why, "a quote is not closed");
     CHECK(app_run_command("../bin/x", why, sizeof why) == -EINVAL);
     CHECK(app_run_command("   ", why, sizeof why) == -EINVAL);
+    /* K539 final review: as root, the rules are the root dialog's - a
+     * command it will refuse goes to it all the same (it shows the rule
+     * and the kernel logs it); only what Run can't read stays here. In a
+     * scene the request is noted instead of asked. */
+    app.scene = true;
+    static const char *const to_dialog[][2] = {
+        { "/tmp/x", "/tmp/x" },
+        { "/InstalledApps/snake/snake", "/InstalledApps/snake/snake" },
+        { "portalk", "/bin/portalk" },
+        { "lua /tmp/x.lua", "/bin/lua /tmp/x.lua" },
+        { "kosh -c ls", "/bin/kosh -c ls" },
+        { "taskmgr --golden-out /bin", "/bin/taskmgr --golden-out /bin" },
+        { "service list", "/bin/service list" },
+        { "files a\xE2\x80\xAE" "b", "/bin/files a\xE2\x80\xAE" "b" },
+        { "sysmon", "/bin/sysmon" },
+    };
+    for (size_t i = 0; i < sizeof to_dialog / sizeof to_dialog[0]; i++) {
+        app.root_request = 0;
+        why[0] = '\0';
+        CHECK(app_run_command_as_root(to_dialog[i][0], why, sizeof why) == 1);
+        CHECK_STR(app.root_command, to_dialog[i][1]);
+    }
+    /* Asked already: refused here (no second dialog). */
+    CHECK(app_run_command_as_root("sysmon", why, sizeof why) == -EBUSY);
+    app.root_request = 0;
+    app.root_command[0] = '\0';
+    app.scene_log[0] = '\0';
+    app.scene = false;
+    CHECK(app_run_command_as_root("/bin/../tmp/x", why, sizeof why) == -EINVAL);
+    CHECK(app_run_command_as_root("initk", why, sizeof why) == -EINVAL);
+    CHECK(strstr(why, "part of the system") != NULL);
+    CHECK(app_run_command_as_root("notepad \"x", why, sizeof why) == -EINVAL);
+    /* A program run as administrator (a root task): Run new task and
+     * adding a startup app are off, said why - the kernel would refuse
+     * what they start anyway. */
+    app.root_task = true;
+    CHECK(app_run_command("sysmon", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(app_run_command_as_root("sysmon", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(startup_add_command("notepad", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, ROOT_TASK_NOT_HERE) != NULL);
+    app.root_task = false;
+    /* A command-line tool started: its output isn't shown, said plainly. */
+    app.root_request = 3;
+    strlcpy(app.root_command, "/bin/service restart netk", sizeof app.root_command);
+    app_root_run_answer(0);
+    CHECK_STR(app.message, "Started service as root. Its output isn't shown here; to see it, "
+                           "use sudo in a terminal.");
+    /* The answers, each said in words. */
+    static const struct { int status; const char *words; } answers[] = {
+        { -ECANCELED, "password was not given" }, { -EPERM, "refused it and said which rule" },
+        { -EAGAIN, "wait a moment" }, { -EBUSY, "another root dialog" },
+        { -EIO, "Not started as root" },
+    };
+    for (size_t i = 0; i < sizeof answers / sizeof answers[0]; i++) {
+        app.root_request = 3;
+        app_root_run_answer(answers[i].status);
+        CHECK(strstr(app.message, answers[i].words) != NULL);
+        CHECK_EQ(app.root_request, 0);
+    }
     app.scene = was_scene;
 }
 
@@ -1763,6 +1913,71 @@ static void test_window(void)
     CHECK(!app.sort_descending);
     CHECK_EQ(app.selected_pid, 109);    /* the selection is a pid: it follows */
 
+    /* a heading's edge (K538): the person drags it, the column and the
+     * cells under it follow; an agent sets a width by value; a
+     * double-click gives the usual width back */
+    {
+        kui_id edge = win_id(heads_path, 6, "edge", COLUMN_CPU);
+        struct gfx_rect er = { 0 }, cell_before = { 0 }, cell_after = { 0 };
+        CHECK(kui_rect_of(ui, edge, &er) && er.w > 0);
+        kui_id cell = kui_child_id(kui_child_id(list, kui_key_n("pid", 109)),
+                                   kui_key_n("c", COLUMN_MEMORY));
+        CHECK(kui_rect_of(ui, cell, &cell_before));
+        int32_t x = er.x + er.w / 2, y = er.y + er.h / 2;
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = x, .y = y,
+                               .button = 1 };
+        static const uint32_t steps[] = { KUI_EV_POINTER_MOVE, KUI_EV_POINTER_DOWN,
+                                          KUI_EV_POINTER_MOVE, KUI_EV_POINTER_UP };
+        for (size_t i = 0; i < 4; i++) {
+            win_time += 400;
+            e.kind = steps[i];
+            e.x = i >= 2 ? x + 30 : x;
+            e.time_ms = win_time;
+            kui_app_event(a, &e);
+            win_step(a);
+        }
+        win_step(a);
+        CHECK(app.column_widths[COLUMN_CPU] > column_info[COLUMN_CPU].width);
+        CHECK(kui_rect_of(ui, cell, &cell_after));
+        CHECK(cell_after.x > cell_before.x);    /* Memory moved right with the edge */
+        CHECK_EQ(kui_act_value(ui, edge, 130, KUI_SOURCE_AGENT, 7), 0);
+        win_step(a);
+        win_step(a);
+        CHECK_EQ(app.column_widths[COLUMN_CPU], 130);
+        struct gfx_rect cpu_cell = { 0 };
+        CHECK(kui_rect_of(ui, kui_child_id(kui_child_id(list, kui_key_n("pid", 109)),
+                                           kui_key_n("c", COLUMN_CPU)), &cpu_cell));
+        CHECK_EQ(cpu_cell.w, 130 * (int32_t)(kui_scale(ui) ? kui_scale(ui) : 100) / 100);
+        CHECK_EQ(kui_act_value(ui, edge, 5, KUI_SOURCE_AGENT, 7), 0);
+        win_step(a);
+        CHECK(app.column_widths[COLUMN_CPU] >= COLUMN_MIN_WIDTH);
+        /* a double-click: two presses close together */
+        CHECK(kui_rect_of(ui, edge, &er));
+        for (int k = 0; k < 2; k++) {
+            win_time += 100;
+            struct kui_event down = { .size = sizeof down, .kind = KUI_EV_POINTER_DOWN,
+                                      .x = er.x + er.w / 2, .y = er.y + er.h / 2, .button = 1,
+                                      .time_ms = win_time };
+            struct kui_event up = down;
+            up.kind = KUI_EV_POINTER_UP;
+            kui_app_event(a, &down);
+            kui_app_event(a, &up);
+            win_step(a);
+        }
+        win_step(a);
+        /* K750: fitted to its widest cell (the heading "CPU" or a value
+         * like "12.5%"), within the limits */
+        int32_t fit = processes_fit_width(COLUMN_CPU);
+        CHECK(fit >= COLUMN_MIN_WIDTH && fit <= COLUMN_MAX_WIDTH);
+        CHECK_EQ(app.column_widths[COLUMN_CPU], fit);
+        /* Name too, never under its minimum */
+        CHECK(processes_fit_width(COLUMN_NAME) >= NAME_MIN_WIDTH);
+        /* Reset columns forgets every width too */
+        app.column_widths[COLUMN_MEMORY] = 120;
+        app_reset_columns();
+        CHECK_EQ(app.column_widths[COLUMN_MEMORY], 0);
+    }
+
     /* a right-click on a heading: the column menu; PID hidden, then shown */
     CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_NAME), 3));
     CHECK_EQ(app.menu, MENU_COLUMNS);
@@ -1864,6 +2079,63 @@ static void test_window(void)
     CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
     CHECK(log_has("run /bin/notepad"));
     CHECK_STR(app.message, "Started notepad /home/alice/todo.txt.");
+    /* K539: "Create this task with administrative privileges" - the
+     * person's box; the line goes to the system's root dialog (in the
+     * scene: noted), never run here; only the boot image's /bin programs;
+     * the dialog's answer is said */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    generation = 0;
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    field = layer_item("dialog", generation, "command", -1);
+    kui_id admin = layer_item("dialog", generation, "admin", -1);
+    struct gfx_rect admin_rect;
+    CHECK(kui_rect_of(ui, admin, &admin_rect) && admin_rect.w > 0);
+    CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);  /* the person's */
+    CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    static const char as_root[] = "sysmon";
+    /* A line Run can't read is refused here, the reason said (a command
+     * the root dialog's rules refuse goes to the dialog: test_live). */
+    CHECK_EQ(kui_act_text(ui, field, "/tmp/../evil", 12, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    CHECK(!log_has("run as root /tmp"));
+    CHECK(kui_rect_of(ui, layer_item("dialog", generation, "problem", -1), &problem_rect));
+    CHECK_EQ(kui_act_text(ui, field, as_root, sizeof as_root - 1, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(log_has("run as root /bin/sysmon"));
+    CHECK(!log_has("run /bin/sysmon"));                  /* never run by Task Manager */
+    CHECK(strstr(app.message, "root's password") != NULL);
+    CHECK(app.root_request > 0);
+    app_root_run_answer(0);
+    CHECK_STR(app.message, "Started /bin/sysmon as root.");
+    CHECK_EQ(app.root_request, 0);
+    /* reopened, the box starts unticked: as root is chosen each time, so
+     * the same line now runs as the person */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    field = layer_item("dialog", generation, "command", -1);
+    CHECK_EQ(kui_act_text(ui, field, as_root, sizeof as_root - 1, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(log_has("run /bin/sysmon"));
+    CHECK_EQ(app.root_request, 0);
+
     /* the header's button opens it too; Esc closes it */
     CHECK(win_click(a, win_id(header_path, 4, "run", -1), 1));
     CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
@@ -1944,6 +2216,35 @@ static void test_window(void)
     CHECK_EQ(app.speed, SPEED_SLOW);
     CHECK_STR(app.message, "Updating every 4 seconds.");
 
+    /* K583: at 150% text the header's buttons and the table's columns
+     * grow with their words (they were cut); back at 100% they are the
+     * reference pictures' widths again. */
+    win_key(a, '1', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_PROCESSES);
+    struct kui_choices big = *kui_get_choices(ui);
+    big.text_size = 150;
+    CHECK(kui_app_follow(a, &big, NULL) >= 0);
+    win_step(a);
+    win_step(a);
+    const struct gfx_font *body = kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100);
+    struct gfx_rect run = { 0 }, end = { 0 }, memory = { 0 }, memory_100 = { 0 };
+    CHECK(body != NULL && kui_rect_of(ui, win_id(header_path, 4, "run", -1), &run));
+    CHECK(kui_rect_of(ui, win_id(header_path, 4, "end", -1), &end));
+    CHECK(kui_rect_of(ui, win_id(heads_path, 6, "head", COLUMN_MEMORY), &memory));
+    if (body != NULL) {
+        /* the icon (16), its gap (8) and 16 a side round the words */
+        CHECK(run.w >= gfx_text_width(body, "Run new task") + 56);
+        CHECK(end.w >= gfx_text_width(body, "End task") + 56);
+    }
+    big.text_size = 100;
+    CHECK(kui_app_follow(a, &big, NULL) >= 0);
+    win_step(a);
+    win_step(a);
+    CHECK(kui_rect_of(ui, win_id(header_path, 4, "run", -1), &run) && run.w == 150);
+    CHECK(kui_rect_of(ui, win_id(header_path, 4, "end", -1), &end) && end.w == 118);
+    CHECK(kui_rect_of(ui, win_id(heads_path, 6, "head", COLUMN_MEMORY), &memory_100));
+    CHECK(memory.w > memory_100.w);
+
     /* the commands: agents find F5 and Ctrl+Q; Ctrl+Q closes */
     app.scene_log[0] = '\0';
     win_key(a, 'q', KUI_MOD_CTRL);
@@ -1958,14 +2259,15 @@ static void test_window(void)
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[TASKMGR_SCENE_COUNT] = {
-        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x9f0320ad37c1d02cull },
-        [TASKMGR_SCENE_MENU]      = { "menu", 0xc2208c6be573e120ull },
+        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x824a34cbc1cb122full },
+        [TASKMGR_SCENE_MENU]      = { "menu", 0x9d5805969534d07bull },
         [TASKMGR_SCENE_CPU]       = { "cpu", 0x47efb8e8eb4a4a53ull },
         [TASKMGR_SCENE_MEMORY]    = { "memory", 0xa8b831bcfef50bbaull },
         [TASKMGR_SCENE_SERVICES]  = { "services", 0x5d9d8f09e4a12f90ull },
-        [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0x86a2547665ef87a3ull },
-        [TASKMGR_SCENE_RUN]       = { "run", 0xd1728fa21f930fceull },
-        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x080548541eb56b40ull },
+        [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0xfabb64c8e0c1a9b3ull },
+        [TASKMGR_SCENE_RUN]       = { "run", 0x99770bf9b2607d71ull },
+        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x5f54fe5d694e1b06ull },
+        [TASKMGR_SCENE_TEXT_150]  = { "processes-text-150", 0x4a9250362365e8e7ull },
     };
     for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
         struct gfx_surface s;

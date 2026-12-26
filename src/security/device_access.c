@@ -44,13 +44,23 @@
  * silently) and the table starts empty: every app is asked again - the
  * safe side, since nothing records or sees without a new yes. A missing
  * file is an empty table. Without a store (no system disk) answers last
- * until the machine restarts, said once in the log. WRITES ARE PACED: a
- * change marks the table to be saved, and a kernel thread writes it at
- * most once every SAVE_GAP_MS, the latest table each time - so a program
- * flipping its own answer in a loop costs one write a second, not one per
- * call. A change reaches the disk within SAVE_GAP_MS (a power cut sooner
- * loses only that change: the file is replaced whole,
- * docs/SAFE_SAVING.md).
+ * until the machine restarts, said once in the log. WHEN IT IS WRITTEN
+ * (K669, the owner's choice of 25 December 2026):
+ *   - the person's own changes - an answer to the question window
+ *     (devaccess_answer) and a change in Settings (devaccess_set with
+ *     by_person) - are written AT ONCE, in the call, before it returns
+ *     (save_now): a power cut after the window closes keeps the answer.
+ *     A person answers at the speed of clicks, so this costs nothing.
+ *   - a program denying ITSELF (the only change a program may make, and
+ *     one it can repeat as fast as it likes) is PACED: the change marks
+ *     the table to be saved, and a kernel thread writes it at most once
+ *     every SAVE_GAP_MS, the latest table each time (save). It reaches
+ *     the disk within SAVE_GAP_MS; a power cut sooner loses only that
+ *     change, which the program can make again.
+ *   - a change that changes nothing (denying what is denied already) is
+ *     never written, either way.
+ * Every write replaces the file whole (security_store_replace, a safe
+ * save: docs/SAFE_SAVING.md), so the table before it stays until then.
  */
 #include "security/device_access.h"
 #include "proc/process.h"
@@ -523,7 +533,8 @@ static int saver(void *argument)
     return 0;
 }
 
-/* After a change: have the table written (THE FILE, writes are paced). */
+/* After a program's change to itself: have the table written, paced (WHEN
+ * IT IS WRITTEN). */
 static void save(struct devaccess *a)
 {
     if (!a->persist)
@@ -550,6 +561,19 @@ static void save(struct devaccess *a)
     mutex_lock(&a->save_mutex);
     if (take_save_wish(a))
         write_table(a);
+    mutex_unlock(&a->save_mutex);
+}
+
+/* After the person's own change (WHEN IT IS WRITTEN): the table is written
+ * now, before the call returns. A paced wish waiting is taken with it -
+ * the table of this moment holds that change too. */
+static void save_now(struct devaccess *a)
+{
+    if (!a->persist)
+        return;
+    mutex_lock(&a->save_mutex);
+    (void)take_save_wish(a);
+    write_table(a);
     mutex_unlock(&a->save_mutex);
 }
 
@@ -765,6 +789,8 @@ int devaccess_answer(struct devaccess *a, uint32_t id, unsigned answer, uint32_t
     } else {
         bool allow = answer == DEVACCESS_ALLOW;
         struct devaccess_entry *e = entry_find(a, q->uid, q->subject);
+        if (e != NULL && e->allowed == allow)
+            err = 1;                    /* the same answer is kept: nothing to write */
         if (e == NULL)
             e = entry_new(a, q->uid);
         if (e == NULL) {
@@ -783,7 +809,7 @@ int devaccess_answer(struct devaccess *a, uint32_t id, unsigned answer, uint32_t
     }
     spin_unlock_irqrestore(&a->lock, flags);
     if (err == 0)
-        save(a);
+        save_now(a);                    /* the person's answer (WHEN IT IS WRITTEN) */
     return err == 1 ? 0 : err;
 }
 
@@ -808,12 +834,14 @@ size_t devaccess_apps(struct devaccess *a, uint32_t viewer, struct devaccess_ent
     return count;
 }
 
-int devaccess_set(struct devaccess *a, uint32_t uid, const char *subject, bool deny)
+int devaccess_set(struct devaccess *a, uint32_t uid, const char *subject, bool deny,
+                  bool by_person)
 {
     if (!devaccess_subject_valid(subject))
         return -EINVAL;
     ensure_loaded(a);
     int err = 0;
+    bool changed = true;
     uint64_t flags = spin_lock_irqsave(&a->lock);
     expire(a, timer_uptime_ms());
     struct devaccess_entry *e = entry_find(a, uid, subject);
@@ -825,6 +853,8 @@ int devaccess_set(struct devaccess *a, uint32_t uid, const char *subject, bool d
     } else if (e == NULL && question_of(a, uid, subject) == NULL) {
         err = -ENOENT;                  /* never asked about: nothing to deny,
                                          * and no row spent on it (FAIRNESS) */
+    } else if (e != NULL && !e->allowed) {
+        changed = false;                /* denied already: nothing to write */
     } else {
         if (e == NULL)
             e = entry_new(a, uid);
@@ -838,8 +868,12 @@ int devaccess_set(struct devaccess *a, uint32_t uid, const char *subject, bool d
         }
     }
     spin_unlock_irqrestore(&a->lock, flags);
-    if (err == 0)
-        save(a);
+    if (err == 0 && changed) {
+        if (by_person)
+            save_now(a);
+        else
+            save(a);
+    }
     return err;
 }
 

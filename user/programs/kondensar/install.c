@@ -330,8 +330,8 @@ static int cmd_install(int argc, char **argv)
         if (err == -ENODEV)
             printf("install: %s", no_partition_text);
         else if (err == -EEXIST)
-            printf("install: %s is the name of a system program; an app can't have it\n",
-                   conf.name);
+            printf("install: %s is the name of a system program or a shell command; an app "
+                   "can't have it\n", conf.name);
         else
             printf("install: can't start: %s\n", error_name(err));
         kz_close(archive);

@@ -131,6 +131,7 @@ struct calapp {
     /* The person's look and week (K481), from the toolkit at each view:
      * the body's painter draws in the theme's colours at the scale. */
     const struct kui_theme *theme;
+    bool                high_contrast;  /* the person's (kui_high_contrast) */
     uint32_t            scale;          /* per cent                        */
     int32_t             px_width, px_height;    /* the window, in pixels   */
     unsigned            week_start;     /* ISO weekday                     */

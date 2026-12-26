@@ -50,6 +50,23 @@ KTEST(scancode_decoder_handles_prefixes_and_oddities)
     KCHECK(c[0].key == KEY_UP && c[0].pressed);
     KCHECK(c[1].key == KEY_UP && !c[1].pressed);
 
+    /* The media keys (K541): a laptop's Fn keys and a keyboard's media
+     * row, E0-prefixed. Without the prefix they are letters. */
+    static const uint8_t media[] = { 0xE0, 0x22, 0xE0, 0xA2, 0xE0, 0x30, 0xE0, 0x2E,
+                                     0xE0, 0x20, 0xE0, 0x19, 0xE0, 0x10, 0xE0, 0x24 };
+    KCHECK_EQ(decode(media, sizeof media, c, 8), 8);
+    KCHECK(c[0].key == KEY_MEDIA_PLAY_PAUSE && c[0].pressed);
+    KCHECK(c[1].key == KEY_MEDIA_PLAY_PAUSE && !c[1].pressed);
+    KCHECK_EQ(c[2].key, KEY_VOLUME_UP);
+    KCHECK_EQ(c[3].key, KEY_VOLUME_DOWN);
+    KCHECK_EQ(c[4].key, KEY_VOLUME_MUTE);
+    KCHECK_EQ(c[5].key, KEY_MEDIA_NEXT);
+    KCHECK_EQ(c[6].key, KEY_MEDIA_PREVIOUS);
+    KCHECK_EQ(c[7].key, KEY_MEDIA_STOP);
+    static const uint8_t plain[] = { 0x22, 0x30 };
+    KCHECK_EQ(decode(plain, 2, c, 8), 2);
+    KCHECK(c[0].key == KEY_G && c[1].key == KEY_B);
+
     /* Without the prefix the same code is the keypad's 8. */
     static const uint8_t keypad[] = { 0x48 };
     KCHECK_EQ(decode(keypad, 1, c, 8), 1);
@@ -98,7 +115,7 @@ KTEST(scancode_decoder_handles_prefixes_and_oddities)
     KCHECK_EQ(c[0].key, KEY_KP_8);
 
     /* Codes we don't know produce nothing. */
-    static const uint8_t unknown[] = { 0x59, 0xE0, 0x10 };
+    static const uint8_t unknown[] = { 0x59, 0xE0, 0x11 };     /* (E0 10: Previous, K541) */
     KCHECK_EQ(decode(unknown, 3, c, 8), 0);
 }
 
@@ -495,6 +512,26 @@ KTEST(input_hub_delivers_merges_and_limits)
 
     hub_body(ktest_ctx, client, ev);
 
+    /* The media keys (K541), past v1's KEY_COUNT, never reach a reader
+     * that didn't ask (a v1 program may size a table by KEY_COUNT) ... */
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, false);
+    KCHECK_EQ(take_all(client, ev, 16), 0);
+    /* ... and reach one that opened with INPUT_OPEN_MEDIA_KEYS (the
+     * desktop) as keys that type nothing; a held one repeats like any
+     * key, and an unknown code past them is dropped. */
+    client->media_keys = true;
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, false);
+    input_report_key(KEY_CODE_END, true);
+    KCHECK_EQ(take_all(client, ev, 16), 3);
+    KCHECK(ev[0].type == INPUT_EVENT_KEY && ev[0].key == KEY_VOLUME_UP &&
+           ev[0].action == KEY_ACTION_PRESS && ev[0].codepoint == 0);
+    KCHECK(ev[1].key == KEY_VOLUME_UP && ev[1].action == KEY_ACTION_REPEAT);
+    KCHECK(ev[2].key == KEY_VOLUME_UP && ev[2].action == KEY_ACTION_RELEASE);
+
     input_release(client);
     KCHECK_EQ(input_read(client, ev, 16, 0, false), -EPIPE);
     KCHECK_EQ(input_grab(other), 0);            /* free again */
@@ -853,4 +890,31 @@ KTEST(every_keyboard_layout_name_is_one_the_kernel_knows)
         KCHECK(map != NULL && keymap_find(keyboard_layouts[i].name) == map);
         KCHECK(strcmp(keymap_description(map), keyboard_layouts[i].description) == 0);
     }
+}
+
+/* The on-screen keyboard's labels (keymap_level, December 2026): what is
+ * printed on a key at each level, dead accents marked, bad keys and
+ * levels answered with 0 - the user library compiles this same file, so
+ * the Virtual Keyboard shows exactly what the hardware keyboard types. */
+KTEST(keymap_levels_give_each_keys_printed_characters)
+{
+    const struct keymap *us = keymap_find("us"), *de = keymap_find("de");
+    KCHECK(us != NULL && de != NULL);
+    bool dead = true;
+    KCHECK_EQ(keymap_level(us, KEY_A, 0, &dead), 'a');
+    KCHECK(!dead);
+    KCHECK_EQ(keymap_level(us, KEY_A, 1, NULL), 'A');
+    KCHECK_EQ(keymap_level(us, KEY_2, 1, NULL), '@');
+    KCHECK_EQ(keymap_level(us, KEY_2, 2, NULL), 0);             /* no AltGr level */
+    KCHECK_EQ(keymap_level(de, KEY_Y, 0, NULL), 'z');
+    KCHECK_EQ(keymap_level(de, KEY_Q, 2, NULL), '@');
+    KCHECK_EQ(keymap_level(de, KEY_GRAVE, 0, &dead), '^');      /* a dead accent */
+    KCHECK(dead);
+    KCHECK_EQ(keymap_level(de, KEY_F1, 0, &dead), 0);
+    KCHECK(!dead);
+    KCHECK_EQ(keymap_level(us, KEY_COUNT, 0, &dead), 0);        /* out of range */
+    KCHECK_EQ(keymap_level(us, KEY_A, 4, &dead), 0);
+    KCHECK_EQ(keymap_level(NULL, KEY_A, 0, &dead), 0);
+    KCHECK_EQ(keymap_keypad_decimal(us), '.');
+    KCHECK_EQ(keymap_keypad_decimal(de), ',');
 }

@@ -75,6 +75,25 @@ bool dns_name_valid(const char *name)
     return label > 0;
 }
 
+bool dns_is_localhost_name(const char *name)
+{
+    if (!dns_name_valid(name))
+        return false;
+    size_t length = strlen(name);               /* <= DNS_NAME_MAX + 1 now */
+    if (name[length - 1] == '.')
+        length--;
+    static const char last[] = "localhost";
+    size_t n = sizeof last - 1;
+    if (length < n || (length > n && name[length - n - 1] != '.'))
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[length - n + i];
+        if ((c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c) != last[i])
+            return false;
+    }
+    return true;
+}
+
 size_t dns_build_query(uint8_t *out, size_t capacity, uint16_t id, const char *name,
                        uint16_t type)
 {

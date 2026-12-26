@@ -119,7 +119,12 @@ void spark_painter(struct spark_paint *p, const int64_t *values, uint32_t count,
 }
 
 /* A sensor's history (RING_LENGTH values at most, oldest first) with its
- * range as red bands, the top and bottom values and how many samples. */
+ * range as red bands, the top and bottom values and how many samples.
+ * High contrast (TK9, K582): the ground and grid are tokens anyway (black
+ * and white there); the edge is the theme's solid CARD_BORDER instead of
+ * a mix of the ground and the series, and the see-through fills (under
+ * the line, the range's band) are left out - the series' line and the
+ * range's edge, in their colours (content), stay. */
 static void paint_history(void *user, struct gfx_surface *s, struct gfx_rect r,
                           const struct kui_theme *theme, uint32_t scale)
 {
@@ -131,8 +136,10 @@ static void paint_history(void *user, struct gfx_surface *s, struct gfx_rect r,
     uint32_t danger = kui_theme_color(theme, KUI_C_DANGER);
     uint32_t muted = kui_theme_color(theme, KUI_C_TEXT_3);
     const struct gfx_font *small = kui_theme_font(theme, KUI_F_CAPTION, scale);
+    bool contrast = kui_theme_is_high_contrast(theme);
     gfx_fill_rect(s, r, ground);
-    gfx_draw_rect(s, r, 1, gfx_mix(ground, color, 0x70));
+    gfx_draw_rect(s, r, 1, contrast ? kui_theme_color(theme, KUI_C_CARD_BORDER)
+                                    : gfx_mix(ground, color, 0x70));
     struct gfx_rect in = gfx_rect_inset(r, 1);
     const struct range *range = &p->range;
     int64_t lo = 0, hi = 0;
@@ -158,16 +165,17 @@ static void paint_history(void *user, struct gfx_surface *s, struct gfx_rect r,
     uint32_t grid = kui_theme_color(theme, KUI_C_GRID_LINE);
     for (int k = 1; k < 4; k++)
         gfx_draw_hline(s, in.x, in.y + in.h * k / 4, in.w, grid);
-    uint32_t band = gfx_with_alpha(danger, 0x22), edge = gfx_with_alpha(danger, 0xA0);
+    uint32_t band = contrast ? 0 : gfx_with_alpha(danger, 0x22);
+    uint32_t edge = contrast ? danger : gfx_with_alpha(danger, 0xA0);
     if (range->flags & RANGE_HIGH) {
         float y = y_of(range->high, lo, hi, in);
-        if (y >= (float)in.y)
+        if (y >= (float)in.y && band != 0)
             gfx_fill_rect(s, gfx_rect_make(in.x, in.y, in.w, (int32_t)y - in.y), band);
         gfx_draw_hline(s, in.x, (int32_t)y, in.w, edge);
     }
     if (range->flags & RANGE_LOW) {
         float y = y_of(range->low, lo, hi, in);
-        if (y <= (float)(in.y + in.h))
+        if (y <= (float)(in.y + in.h) && band != 0)
             gfx_fill_rect(s, gfx_rect_make(in.x, (int32_t)y, in.w, in.y + in.h - (int32_t)y),
                           band);
         gfx_draw_hline(s, in.x, (int32_t)y, in.w, edge);
@@ -176,7 +184,7 @@ static void paint_history(void *user, struct gfx_surface *s, struct gfx_rect r,
     float x0 = (float)(in.x + in.w) - 0.5f - step * (float)(count - 1);
     bool have = false;
     float lx = 0, ly = 0;
-    uint32_t fill = gfx_with_alpha(color, 0x40);
+    uint32_t fill = contrast ? 0 : gfx_with_alpha(color, 0x40);
     for (uint32_t i = 0; i < count; i++) {
         if (values[i] == VALUE_INVALID) {
             have = false;
@@ -184,7 +192,7 @@ static void paint_history(void *user, struct gfx_surface *s, struct gfx_rect r,
         }
         float x = x0 + step * (float)i, y = y_of(values[i], lo, hi, in);
         if (have) {
-            for (int32_t cx = (int32_t)lx; cx < (int32_t)x; cx++) {
+            for (int32_t cx = (int32_t)lx; fill != 0 && cx < (int32_t)x; cx++) {
                 float t = x > lx ? ((float)cx - lx) / (x - lx) : 0.0f;
                 int32_t top = (int32_t)(ly + (y - ly) * t + 0.5f);
                 gfx_fill_rect(s, gfx_rect_make(cx, top, 1, in.y + in.h - top), fill);

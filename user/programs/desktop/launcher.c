@@ -373,7 +373,7 @@ static void draw_toolbar(struct gfx_surface *s)
         gfx_draw_circle(s, ax, ay, 19.5f, 1.0f, look.flyout_edge);
     else
         gfx_fill_circle(s, ax, ay, 20.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
-    const struct icon *pic = icon_get("user");
+    const struct app_icon *pic = icon_get("user");
     gfx_blit_scaled(s, gfx_rect_make((int32_t)ax - 14, (int32_t)ay - 14, 28, 28), &pic->large,
                     gfx_surface_rect(&pic->large), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
     static struct account_entry me;
@@ -429,7 +429,7 @@ static void draw_pinned(struct gfx_surface *s)
         if (lc.over == T_PIN && lc.over_index == i)
             draw_flat_hover(s, row, 8, lc.held == T_PIN && lc.held_index == i);
         const struct app *a = &apps[lc.pins[i]];
-        const struct icon *icon = icon_get(a->icon);
+        const struct app_icon *icon = icon_get(a->icon);
         gfx_blit_scaled(s, gfx_rect_make(row.x + 8, row.y + (row.h - 24) / 2, 24, 24),
                         &icon->medium, gfx_surface_rect(&icon->medium),
                         GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
@@ -445,7 +445,7 @@ static void draw_stack_icon(struct gfx_surface *s, int32_t x, int32_t y, const s
     shell_round_state(s, gfx_rect_make(x, y, 48, 48), 10, SHELL_REST, 0x26, false);
     gfx_draw_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, 1, shell_line(0x40));
     for (int j = 0; j < k->count && j < 4; j++) {
-        const struct icon *icon = icon_get(apps[k->apps[j]].icon);
+        const struct app_icon *icon = icon_get(apps[k->apps[j]].icon);
         gfx_blend(s, x + 6 + (j % 2) * 20, y + 6 + (j / 2) * 20, &icon->small,
                   gfx_surface_rect(&icon->small), 255);
     }
@@ -478,7 +478,7 @@ static void draw_list_row(struct gfx_surface *s, int i)
     if (i == lc.hover || i == lc.selected)
         draw_flat_hover(s, t, 8, i == lc.pressed);
     const struct app *a = &apps[lc.shown[i].app];
-    const struct icon *icon = icon_get(a->icon);
+    const struct app_icon *icon = icon_get(a->icon);
     gfx_blit_scaled(s, gfx_rect_make(t.x + 10, t.y + (t.h - 24) / 2, 24, 24), &icon->medium,
                     gfx_surface_rect(&icon->medium), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
     gfx_draw_text_in(s, desktop.font, gfx_rect_make(t.x + 46, t.y, t.w - 52, t.h), a->name,
@@ -520,7 +520,7 @@ static void launcher_draw(struct gfx_surface *s)
             draw_stack_icon(s, t.x + (t.w - 48) / 2, t.y + 14, &app_stacks[tile->stack]);
             name = app_stacks[tile->stack].name;
         } else {
-            const struct icon *icon = icon_get(apps[tile->app].icon);
+            const struct app_icon *icon = icon_get(apps[tile->app].icon);
             gfx_blend(s, t.x + (t.w - 48) / 2, t.y + 14, &icon->large,
                       gfx_surface_rect(&icon->large),
                       lc.dragging && tile->app == lc.drag_app ? 90 : 255);
@@ -540,7 +540,7 @@ static void launcher_draw(struct gfx_surface *s)
                             look.high_contrast ? look.text : shell_tint(0x40));  /* the thumb */
     }
     if (lc.dragging) {
-        const struct icon *icon = icon_get(apps[lc.drag_app].icon);
+        const struct app_icon *icon = icon_get(apps[lc.drag_app].icon);
         gfx_blend(s, lc.drag_x - 24, lc.drag_y - 24, &icon->large,
                   gfx_surface_rect(&icon->large), 220);
     }
@@ -669,9 +669,9 @@ static void tool_pressed(int k)
         /* a menu, not at once: one more click keeps work from going */
         struct gfx_rect r = tool_rect(TOOL_POWER);
         static const struct menu_item items[PM_COUNT] = {
-            [PM_SHUT_DOWN] = { "Shut down", false, true },
-            [PM_RESTART]   = { "Restart", false, false },
-            [PM_LOG_OFF]   = { "Log off", false, false },
+            [PM_SHUT_DOWN] = { .label = "Shut down", .disabled = false, .bold = true },
+            [PM_RESTART]   = { .label = "Restart", .disabled = false, .bold = false },
+            [PM_LOG_OFF]   = { .label = "Log off", .disabled = false, .bold = false },
         };
         menu_open(r.x + r.w, r.y + r.h, false, items, PM_COUNT, power_chosen, NULL);
         return;
@@ -777,10 +777,10 @@ static void tile_menu(int i, int32_t x, int32_t y)
     const struct tile t = lc.shown[i];
     if (t.app < 0) {
         const struct menu_item items[SM_COUNT] = {
-            [SM_OPEN]   = { "Open", false, true },
-            [SM_RENAME] = { "Rename", false, false },
-            [SM_SEP]    = { NULL, false, false },
-            [SM_DELETE] = { "Remove stack (keeps its apps)", false, false },
+            [SM_OPEN]   = { .label = "Open", .disabled = false, .bold = true },
+            [SM_RENAME] = { .label = "Rename", .disabled = false, .bold = false },
+            [SM_SEP]    = { .label = NULL, .disabled = false, .bold = false },
+            [SM_DELETE] = { .label = "Remove stack (keeps its apps)", .disabled = false, .bold = false },
         };
         menu_open(x, y, false, items, SM_COUNT, stack_menu_chosen, (void *)(uintptr_t)t.stack);
         return;
@@ -788,21 +788,19 @@ static void tile_menu(int i, int32_t x, int32_t y)
     static char add_labels[STACK_MAX][STACK_NAME_MAX + 16];
     struct menu_item items[AM_ADD + STACK_MAX];
     int in = stack_of(t.app);
-    items[AM_OPEN] = (struct menu_item){ "Open", false, true };
+    items[AM_OPEN] = (struct menu_item){ .label = "Open", .disabled = false, .bold = true };
     /* a pin shows in the panel and in the launcher's Pinned list */
-    items[AM_PIN] = (struct menu_item){ app_pinned(t.app) ? "Unpin" : "Pin",
-                                        !app_pinnable(t.app), false };
-    items[AM_SEP] = (struct menu_item){ NULL, false, false };
-    items[AM_NEW_STACK] = (struct menu_item){ "New stack with this app",
-                                              app_stack_count == STACK_MAX, false };
-    items[AM_REMOVE] = (struct menu_item){ "Remove from the stack", in < 0, false };
+    items[AM_PIN] = (struct menu_item){ .label = app_pinned(t.app) ? "Unpin" : "Pin", .disabled = !app_pinnable(t.app), .bold = false };
+    items[AM_SEP] = (struct menu_item){ .label = NULL, .disabled = false, .bold = false };
+    items[AM_NEW_STACK] = (struct menu_item){ .label = "New stack with this app", .disabled = app_stack_count == STACK_MAX, .bold = false };
+    items[AM_REMOVE] = (struct menu_item){ .label = "Remove from the stack", .disabled = in < 0, .bold = false };
     int n = AM_ADD;
     for (int k = 0; k < app_stack_count && n < 12; k++) {
         if (k == in)
             continue;
         snprintf(add_labels[n - AM_ADD], sizeof add_labels[0], "Add to %s", app_stacks[k].name);
         menu_stacks[n - AM_ADD] = k;
-        items[n] = (struct menu_item){ add_labels[n - AM_ADD], false, false };
+        items[n] = (struct menu_item){ .label = add_labels[n - AM_ADD], .disabled = false, .bold = false };
         n++;
     }
     lc.stack = in >= 0 ? in : -1;       /* where to come back to          */
@@ -825,8 +823,8 @@ static void pin_menu_chosen(int index, void *context)
 static void pin_menu(int i, int32_t x, int32_t y)
 {
     static const struct menu_item items[PN_COUNT] = {
-        [PN_OPEN]  = { "Open", false, true },
-        [PN_UNPIN] = { "Unpin", false, false },
+        [PN_OPEN]  = { .label = "Open", .disabled = false, .bold = true },
+        [PN_UNPIN] = { .label = "Unpin", .disabled = false, .bold = false },
     };
     menu_open(x, y, false, items, PN_COUNT, pin_menu_chosen, (void *)(uintptr_t)lc.pins[i]);
 }

@@ -20,6 +20,23 @@ uint64_t xhci_controllers_leaked(void);
 struct hwinfo_usb;
 void xhci_describe(struct hwinfo_usb *out);
 
+/* A USB string descriptor (`got` bytes asked, into a buffer zeroed
+ * before the request): its UTF-16LE code units start at desc + 2, and
+ * this is how many bytes of them the device sent - up to its length
+ * byte, what was asked, and the first 0 unit (where the device's reply
+ * ended: no string holds one), whole units only. -1 if it is not a
+ * string descriptor. For the serial numbers of disks (K710); pure, for
+ * the tests. */
+#include <stdbool.h>
+int  xhci_string_units(const uint8_t *desc, size_t got);
+/* The same as printable ASCII in out[size] (anything else as '?', cut to
+ * fit, always ended); false if it is not a string descriptor. */
+bool xhci_string_ascii(const uint8_t *desc, size_t got, char *out, size_t size);
+/* The same as a disk's serial number (all its units, and the printable
+ * form); false (and an empty one) if it is not a string descriptor. */
+struct msc_serial;
+bool xhci_string_serial(const uint8_t *desc, size_t got, struct msc_serial *out);
+
 /* For the tests (xhci_test.c): set up a pretend controller whose
  * registers are `size` bytes of RAM at `regs`, with no PCI device (so
  * DMA addresses are physical), and give up on it as a real one would be
@@ -100,10 +117,21 @@ void xhci_test_fake_stop(struct xhci *x);
  */
 struct xhci_fake_video {
     bool     camera, configured, active, broken;
+    bool     pages;                     /* its ring and buffers allocated  */
+    bool     needs_restart;             /* halted, for the thread's turn   */
     uint32_t pending, td_bytes, dci;
-    uint64_t completed, missed, overruns;
+    uint32_t endpoint_state;            /* its output context's state      */
+    uint64_t completed, missed, overruns, transaction, trb_errors;
+    uint32_t restarts, stop_retries, alt0_failures;
+    uint32_t bad_trb_control;           /* the refused TRB's last dword    */
+    uint32_t bad_trb_low, bad_trb_high; /* ...its address words, as kept   */
+    uint32_t bad_slot;                  /* ...its ring slot                */
+    uint32_t silent_halts;
+    uint64_t streams;
     uint32_t ep[5];                     /* its endpoint context, as configured */
     uint32_t trb_control;               /* the ring's first TRB               */
+    uint32_t variant;                   /* the Isoch TRB form (VIDEO FORMS)    */
+    uint32_t oldest_control;            /* the oldest queued transfer's TRB    */
     uint32_t ports_off;                 /* broken cameras' ports turned off    */
     uint32_t portsc;                    /* port 1's PORTSC as last written     */
 };
@@ -115,6 +143,9 @@ int  xhci_test_fake_camera(struct xhci *x, const uint8_t *config, size_t length,
 int  xhci_test_fake_iso(struct xhci *x, uint32_t skip, uint32_t code, const void *data,
                         uint32_t bytes);
 void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out);
+/* An event with `code` naming the stream ring's Link TRB (or, with
+ * `no_pointer`, no TRB at all), as a controller may report a TRB Error. */
+int  xhci_test_fake_iso_link(struct xhci *x, uint32_t code, bool no_pointer);
 void xhci_test_fake_unplug(struct xhci *x);
 /* The camera's device breaks (its control endpoint can't be recovered)
  * and the controller's thread retires it, as recover_endpoint's failure

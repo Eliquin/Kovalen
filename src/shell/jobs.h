@@ -4,6 +4,10 @@
 #include <stdbool.h>
 
 void cmd_run(const char *args);
+/* A command name the shell doesn't have: start the program of that name
+ * as `run` would (/bin, then an installed app; the same checks), quieter
+ * (K655). False if there is no such program (nothing was said). */
+bool jobs_run_typed(const char *name, const char *args);
 void cmd_nice(const char *args);
 void cmd_suspend(const char *args);
 void cmd_resume(const char *args);

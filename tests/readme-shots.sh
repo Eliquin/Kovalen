@@ -35,8 +35,13 @@ cat > "$W/steps" <<STEPS
 # The console once the kernel has started: its report and the services.
 expect Session: login screen started
 screendump $W/boot-screen.ppm
-# The login screen (logo, clock, build stamp).
+# The login screen: its first stage (the picture, Log in and the corner
+# row), then Enter opens the sign-in (the blurred picture, the field and
+# the build stamp) - README's picture is the sign-in.
 sleep 6
+screendump $W/login-first.ppm
+key ret
+sleep 2
 screendump $W/login.ppm
 # Log in: root's built-in password, then a new one twice.
 type root

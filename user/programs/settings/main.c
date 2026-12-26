@@ -116,6 +116,9 @@ static struct {
     bool     watching;                  /* the shell's terminal               */
     bool     headless;                  /* a self-test's scene                 */
     uint64_t now;                       /* headless: the scene's clock         */
+    bool     root_task;                 /* K539: run as administrator by the
+                                           root dialog: only its allow-list
+                                           may be started (app_launch_with) */
 } st;
 
 static const struct page *current(void)
@@ -250,10 +253,38 @@ bool app_launch(const char *program)
     return app_launch_with(program, NULL);
 }
 
+bool app_root_task(void)
+{
+    return st.root_task;
+}
+
+void app_test_root_task(bool on)
+{
+    st.root_task = on;
+    st.toast[0] = '\0';                 /* nothing left for the pictures */
+}
+
+const char *app_toast_text(void)
+{
+    return st.toast;
+}
+
 bool app_launch_with(const char *program, const char *argument)
 {
+    /* Its name, for the toasts (the program is a full /bin path, so an
+     * installed app of the same name never stands in for it). */
+    const char *name = strncmp(program, "/bin/", 5) == 0 ? program + 5 : program;
+    const char *argv[] = { name, argument };
+    if (st.root_task && (strchr(name, '/') != NULL || login_root_program_rule(name) != NULL ||
+                         login_root_arguments_rule(name, argument != NULL ? argv + 1 : NULL,
+                                                   argument != NULL ? 1 : 0) != NULL)) {
+        /* K539: run as administrator, only the root dialog's allow-list
+         * may start (the kernel refuses the rest, and logs it). */
+        app_toast(true, "Opening %s is " ROOT_TASK_NOT_HERE ".", name);
+        return false;
+    }
     if (st.headless) {
-        app_toast(false, "%s would open now.", program);
+        app_toast(false, "%s would open now.", name);
         return false;
     }
     if (wm_standalone()) {
@@ -265,10 +296,9 @@ bool app_launch_with(const char *program, const char *argument)
         app_toast(true, "Programs started from here are still open; close one first.");
         return false;
     }
-    const char *argv[] = { program, argument };
     int64_t pid = spawn(program, argv, argument != NULL ? 2 : 1);
     if (pid < 0) {
-        app_toast(true, "%s could not be started: %s.", program, error_name((int)pid));
+        app_toast(true, "%s could not be started: %s.", name, error_name((int)pid));
         return false;
     }
     st.children[st.child_count++] = pid;
@@ -876,6 +906,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    st.root_task = process_is_root_task() != 0;
     fonts_init();
     app.desktop = settings_open("desktop");     /* NULL: defaults, read-only */
     app.own = settings_open("settings");

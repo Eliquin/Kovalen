@@ -251,8 +251,16 @@ void vmm_leave_space(const void *space);
  * WHERE the live blocks happen to lie (one per 2 MiB stretch in use), not
  * on how much is allocated: leak tests count these pages as in use, not
  * as lost (mm/leakcheck.h).
+ *
+ * `pages` (may be NULL): the page allocator's statistics, read in the SAME
+ * hold of the kernel area's lock (K450). A table whose last block is freed
+ * stops being a table here and is counted as free by the page allocator
+ * at once (vmm.c, WHAT EACH KVA TABLE HOLDS) - both under that lock. Read
+ * apart, a vmm_free between the two readings left that page out of both:
+ * mm_stress once saw "tables 7/6, free pages equal" for a page nobody lost.
  */
-void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables);
+struct pmm_stats;
+void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables, struct pmm_stats *pages);
 
 /* The highest user address + 1: the lower half of the address space. */
 #define USER_SPACE_END 0x0000800000000000ull

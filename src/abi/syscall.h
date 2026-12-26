@@ -30,6 +30,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "abi/clipboard.h"
 #include "abi/audio.h"
 #include "abi/camera.h"
@@ -400,6 +401,293 @@ struct login_root_run {
     char     program[16];
     char     args[LOGIN_ROOT_ARGS_MAX][256];  /* FILE_PATH_MAX each */
 };
+
+/*
+ * LOGIN_ROOT_RUN, version 2 (K539): the request starts with the same
+ * `version` word, so the kernel reads that first and then the struct of
+ * that version (version 1 above keeps working, unchanged). A version-2
+ * request names its job:
+ *
+ *   LOGIN_ROOT_JOB_LIST     one of version 1's list, by the same rules
+ *                           (program "settings", args[0..argc) at most 4;
+ *                           std[] as there; the caller waits for it)
+ *   LOGIN_ROOT_JOB_PROGRAM  "Create this task with administrative
+ *                           privileges" (Task Manager's Run new task):
+ *                           `program` is "/bin/NAME", a program of the
+ *                           boot image itself (NAME: letters, digits, '-',
+ *                           '_' and '.', not starting with '.'; none of
+ *                           the session's or the services' own programs,
+ *                           login_root_program_ok), args[0..argc) its
+ *                           arguments (argv[1..]). The kernel opens the
+ *                           file and starts it only if the file it really
+ *                           opened (links resolved) is on the read-only
+ *                           boot image, directly in /bin (SPAWN_BOOT_IMAGE)
+ *                           - no installed app, nothing on a disk. It runs
+ *                           as root, DETACHED (in a group of its own, not
+ *                           the caller's child: the dialog doesn't wait),
+ *                           in "/", with root's default environment (never
+ *                           the caller's) and no standard handles: std[]
+ *                           must all be PIPE_SPAWN_INHERIT, which here
+ *                           means none.
+ *   LOGIN_ROOT_JOB_REFUSED  (K539 final review) the dialog refused a
+ *                           program request up front, before any password:
+ *                           the request as read (program and args, or an
+ *                           empty program and the whole line in args[0]
+ *                           when it couldn't be read), password EMPTY, std
+ *                           PIPE_SPAWN_INHERIT. The kernel logs it whole
+ *                           with its own rule (or the dialog's) and returns
+ *                           -EPERM; it starts nothing, checks no password
+ *                           and counts no try.
+ *
+ * Returns the new pid; the errors are version 1's, and -EPERM names a
+ * refused rule in the security log. Every string ends inside its field;
+ * unused args are empty; reserved is 0.
+ */
+#define LOGIN_ROOT_RUN_VERSION2   2u
+#define LOGIN_ROOT_JOB_LIST       1u
+#define LOGIN_ROOT_JOB_PROGRAM    2u
+#define LOGIN_ROOT_JOB_REFUSED    3u
+#define LOGIN_ROOT2_ARGS_MAX      8u
+#define LOGIN_ROOT2_PROGRAM_MAX   64u
+struct login_root_run2 {
+    uint32_t version;                   /* LOGIN_ROOT_RUN_VERSION2: first    */
+    uint32_t job;                       /* LOGIN_ROOT_JOB_*                  */
+    uint32_t argc;                      /* args used                         */
+    int32_t  std[3];
+    uint32_t reserved;
+    char     password[129];             /* ACCOUNT_PASSWORD_MAX + 1 */
+    char     program[LOGIN_ROOT2_PROGRAM_MAX];
+    char     args[LOGIN_ROOT2_ARGS_MAX][256];
+};
+
+/* Is `name` one of `list` (a NULL-ended table)? No libc here: the kernel
+ * and user space both include this. */
+static inline bool login_root_name_in(const char *name, const char *const *list)
+{
+    for (unsigned i = 0; list[i] != 0; i++) {
+        const char *a = list[i], *b = name;
+        while (*a != '\0' && *a == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
+            return true;
+    }
+    return false;
+}
+
+/* Which programs of the boot image a root job may start (K539), each
+ * refusal with the words of the rule that decided (the kernel logs them,
+ * the dialog says them). The same rules hold for everything a root task
+ * starts (SPAWN_ROOT_TASK, proc/process.c root_task_spawn_check):
+ *   - the session's and the services' own never (the kernel and initk
+ *     start them with rights of their own);
+ *   - otherwise only the short allow-list (owner, 25 December 2026):
+ *     Task Manager, Settings, Files, Disks, System Monitor and the
+ *     service and power tools. No interpreter, shell, su/sudo or file
+ *     tool is on it: a script or a file the person can't read in the
+ *     dialog can't run or be written as root this way.
+ * NULL: allowed (the arguments are checked by login_root_arguments_rule). */
+#define LOGIN_ROOT_RULE_SERVICE "the session's and the services' own programs never start as a " \
+                                "root task"
+#define LOGIN_ROOT_RULE_ALLOWED "only Task Manager, Settings, Files, Disks, System Monitor and " \
+                                "the service and power tools can be run as administrator; use " \
+                                "sudo in a terminal for others"
+static inline const char *login_root_program_rule(const char *name)
+{
+    static const char *const services[] = {
+        "initk", "securityk", "sessionk", "accountk", "netk", "diskk", "desktop", "login",
+        "portalk", 0,
+    };
+    static const char *const allowed[] = {
+        "taskmgr", "settings", "files", "disks", "sysmon", "service", "power", "reboot",
+        "shutdown", 0,
+    };
+    if (login_root_name_in(name, services))
+        return LOGIN_ROOT_RULE_SERVICE;
+    if (!login_root_name_in(name, allowed))
+        return LOGIN_ROOT_RULE_ALLOWED;
+    return 0;
+}
+
+static inline bool login_root_program_refused(const char *name)
+{
+    return login_root_program_rule(name) != 0;
+}
+
+/* Does `arg` start with `prefix`? */
+static inline bool login_root_starts(const char *arg, const char *prefix)
+{
+    while (*prefix != '\0' && *prefix == *arg) {
+        prefix++;
+        arg++;
+    }
+    return *prefix == '\0';
+}
+
+/* Is `a` exactly `b`? */
+static inline bool login_root_same(const char *a, const char *b)
+{
+    while (*a != '\0' && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* The arguments an allowed program may not be given as root (K539
+ * review), each with its rule; NULL if they may all be:
+ *   - any program: the test switches (--selftest..., --golden-out...),
+ *     which run test code and write where they are told;
+ *   - settings: its app and account switches - those are the root
+ *     dialog's own jobs (version 1's list), with their own checks;
+ *   - sysmon --report FILE and `power report [SECONDS] FILE`: they write
+ *     the file their argument names.
+ *   - commands that only print (--json, --print, --help, --preview,
+ *     `service list`/status/log, `power` alone or `power report`): a root
+ *     task has no output, so they would print into nothing.
+ * (Files' FOLDER only opens a window there and --properties shows one;
+ * taskmgr's --service and service's words name services, which initk
+ * checks.) */
+#define LOGIN_ROOT_RULE_TEST   "test switches (--selftest, --golden-out) can't be used as " \
+                               "administrator"
+#define LOGIN_ROOT_RULE_JOBS   "Settings' app and account switches are root dialog jobs of " \
+                               "their own, not a program to run as administrator"
+#define LOGIN_ROOT_RULE_WRITES "switches that write a file their argument names can't be used " \
+                               "as administrator"
+#define LOGIN_ROOT_RULE_PRINTS "commands that only print can't be run as administrator here: " \
+                               "their output isn't shown; use sudo in a terminal"
+static inline const char *login_root_arguments_rule(const char *name, const char *const *args,
+                                                    unsigned count)
+{
+    static const char *const settings_jobs[] = {
+        "--install-app", "--uninstall-app", "--create-account", "--delete-account",
+        "--no-window", "--delete-data", "--delete-home", "--expect", "--sha256", 0,
+    };
+    bool settings = login_root_same(name, "settings");
+    bool sysmon = login_root_same(name, "sysmon");
+    bool power = login_root_same(name, "power");
+    for (unsigned i = 0; i < count; i++) {
+        if (login_root_starts(args[i], "--selftest") || login_root_starts(args[i], "--golden-out"))
+            return LOGIN_ROOT_RULE_TEST;
+        for (unsigned k = 0; settings && settings_jobs[k] != 0; k++)
+            if (login_root_starts(args[i], settings_jobs[k]))
+                return LOGIN_ROOT_RULE_JOBS;
+        if (sysmon && login_root_starts(args[i], "--report"))
+            return LOGIN_ROOT_RULE_WRITES;
+    }
+    /* power report [SECONDS] [FILE]: anything after "report" that isn't
+     * a number of seconds is a file to write. */
+    if (power && count > 0 && login_root_same(args[0], "report"))
+        for (unsigned i = 1; i < count; i++) {
+            const char *a = args[i];
+            bool digits = a[0] != '\0';
+            for (; *a != '\0'; a++)
+                digits = digits && *a >= '0' && *a <= '9';
+            if (!digits)
+                return LOGIN_ROOT_RULE_WRITES;
+        }
+    /* A root task starts with no standard handles (detached), so a
+     * command that only prints would print into nothing: refused, said
+     * why. The switches that print, whichever program; the service tool
+     * without a change (list, status, log, help); power without one (its
+     * state, a report). */
+    static const char *const printing[] = {
+        "--json", "--print", "--help", "-h", "--preview", "--kernel-threads", "--services", 0,
+    };
+    for (unsigned i = 0; i < count; i++)
+        if (login_root_name_in(args[i], printing))
+            return LOGIN_ROOT_RULE_PRINTS;
+    if (login_root_same(name, "service") &&
+        (count == 0 || !login_root_name_in(args[0], (const char *const[]){
+                           "start", "stop", "restart", "enable", "disable", 0 })))
+        return LOGIN_ROOT_RULE_PRINTS;
+    if (power && (count == 0 || login_root_same(args[0], "report")))
+        return LOGIN_ROOT_RULE_PRINTS;
+    return 0;
+}
+
+/* The command-line tools of the allow-list: started detached, their
+ * output goes nowhere a person sees - the dialog and Task Manager say so
+ * when one is started. */
+static inline bool login_root_program_is_tool(const char *name)
+{
+    return login_root_name_in(name, (const char *const[]){
+        "service", "power", "reboot", "shutdown", 0 });
+}
+#define LOGIN_ROOT_TOOL_NOTE "Its output isn't shown here; to see it, use sudo in a terminal."
+
+
+/* Is `path` a program LOGIN_ROOT_JOB_PROGRAM may name: "/bin/NAME",
+ * NAME 1-63 of letters, digits, '-', '_' and '.', not starting with '.'
+ * (so neither "." nor ".." nor a hidden file), no further '/', and not
+ * login_root_program_refused? The text only: the kernel also checks the
+ * file it opens (SPAWN_BOOT_IMAGE). Shared by the kernel and the dialog,
+ * so both say the same. */
+static inline bool login_root_program_ok(const char *path)
+{
+    const char prefix[] = "/bin/";
+    for (unsigned i = 0; i < sizeof prefix - 1; i++)
+        if (path[i] != prefix[i])
+            return false;
+    const char *name = path + sizeof prefix - 1;
+    unsigned n = 0;
+    for (; name[n] != '\0'; n++) {
+        char c = name[n];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_' || (c == '.' && n > 0);
+        if (!ok || n >= 63)
+            return false;
+    }
+    return n > 0 && !login_root_program_refused(name);
+}
+
+/* K539 review: may this argument be shown to the person exactly as it
+ * is? Valid UTF-8 (no overlong forms, no surrogates, nothing past
+ * U+10FFFF), no control characters (C0, DEL, C1), and nothing invisible
+ * or that turns text around: U+2000-200F (odd and zero-width spaces, the
+ * direction marks), U+2028-202F (separators, embeddings), U+205F-206F
+ * (isolates, invisible operators), U+061C and U+FEFF - the rule the
+ * kernel's root dialog uses for paths too. Shared by the kernel and the
+ * dialog, so the dialog's refusal names the kernel's rule. */
+static inline bool login_root_text_shown_ok(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != 0) {
+        uint32_t c = *p, need, min;
+        if (c < 0x80) {
+            need = 0;
+            min = 0;
+        } else if ((c & 0xE0) == 0xC0) {
+            c &= 0x1F;
+            need = 1;
+            min = 0x80;
+        } else if ((c & 0xF0) == 0xE0) {
+            c &= 0x0F;
+            need = 2;
+            min = 0x800;
+        } else if ((c & 0xF8) == 0xF0) {
+            c &= 0x07;
+            need = 3;
+            min = 0x10000;
+        } else {
+            return false;               /* a continuation byte, or 0xF8 and up */
+        }
+        p++;
+        for (uint32_t i = 0; i < need; i++, p++) {
+            if ((*p & 0xC0) != 0x80)
+                return false;           /* cut short (the NUL included) */
+            c = (c << 6) | (*p & 0x3F);
+        }
+        if (c < min || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+            return false;
+        if (c < 0x20 || (c >= 0x7F && c < 0xA0) || (c >= 0x2000 && c <= 0x200F) ||
+            (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) || c == 0x061C ||
+            c == 0xFEFF)
+            return false;
+    }
+    return true;
+}
 
 /* Handle rights. */
 #define RIGHT_READ      (1u << 0)   /* shm: map it readable; file: read it    */

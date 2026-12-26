@@ -67,9 +67,39 @@ static bool keep_item(const struct listing *l, const struct item *it, const void
         return false;                   /* hidden, and "." / ".." */
     if (it->kind == KIND_FOLDER)
         return true;
+    if (it->kind == KIND_SHORTCUT) {
+        /* K800: a shortcut is shown as what it leads to - a folder's
+         * always, a file's when the file would be (its target's name
+         * decides the type). A broken one isn't offered. */
+        enum item_kind target = item_shortcut_kind(it);
+        if (target == KIND_FOLDER)
+            return true;
+        if (c->mode == WM_CHOOSE_FOLDER || target == KIND_COUNT)
+            return false;
+        char path[FILE_PATH_MAX], to[FILE_PATH_MAX];
+        return item_path(l, it, path) == 0 && shortcut_resolve(path, to, NULL) == 0 &&
+               chooser_type_matches(c, path_name(to));
+    }
     if (c->mode == WM_CHOOSE_FOLDER)
         return false;                   /* only folders to choose among */
     return chooser_type_matches(c, name);
+}
+
+/* K800: a shortcut item stands for its target. `path` becomes the
+ * target's and *kind its kind; false (with c->info said) if it is broken. */
+static bool follow_shortcut(struct chooser *c, char *path, enum item_kind *kind)
+{
+    char target[FILE_PATH_MAX];
+    enum item_kind k;
+    int r = shortcut_resolve(path, target, &k);
+    if (r < 0) {
+        snprintf(c->info, sizeof c->info, "That shortcut leads nowhere: %s.",
+                 r == -ENOENT ? "its target isn't there any more" : error_name(r));
+        return false;
+    }
+    strlcpy(path, target, FILE_PATH_MAX);
+    *kind = k;
+    return true;
 }
 
 /* The view of the folder again: filter and sort (folders first, names). */
@@ -256,9 +286,14 @@ int chooser_ok(struct chooser *c)
     char path[FILE_PATH_MAX];
     switch (c->mode) {
     case WM_CHOOSE_FOLDER:
-        /* The chosen folder, or (none chosen) the one we are in. */
-        if (it != NULL && item_path(&c->shown, it, path) == 0)
+        /* The chosen folder (a shortcut's target folder, K800), or (none
+         * chosen) the one we are in. */
+        if (it != NULL && item_path(&c->shown, it, path) == 0) {
+            enum item_kind kind = (enum item_kind)it->kind;
+            if (kind == KIND_SHORTCUT && !follow_shortcut(c, path, &kind))
+                return 0;
             return finish(c, path);
+        }
         return finish(c, c->folder);
     case WM_CHOOSE_SAVE: {
         struct file_info info;
@@ -296,7 +331,10 @@ int chooser_ok(struct chooser *c)
         }
         if (item_path(&c->shown, it, path) < 0)
             return 0;
-        if (it->kind == KIND_FOLDER) {
+        enum item_kind kind = (enum item_kind)it->kind;
+        if (kind == KIND_SHORTCUT && !follow_shortcut(c, path, &kind))
+            return 0;
+        if (kind == KIND_FOLDER) {
             chooser_go(c, path);
             return 0;
         }
@@ -314,7 +352,22 @@ static int activate(struct chooser *c, int index)
     char path[FILE_PATH_MAX];
     if (item_path(&c->shown, it, path) < 0)
         return 0;
-    if (it->kind == KIND_FOLDER) {
+    enum item_kind kind = (enum item_kind)it->kind;
+    if (kind == KIND_SHORTCUT) {
+        if (!follow_shortcut(c, path, &kind))
+            return 0;
+        if (kind == KIND_FOLDER) {
+            chooser_go(c, path);        /* into the folder it leads to */
+            return 0;
+        }
+        if (c->mode == WM_CHOOSE_SAVE) {
+            strlcpy(c->info, "That is a shortcut: type a name, or open its folder.",
+                    sizeof c->info);
+            return 0;
+        }
+        return finish(c, path);         /* its target is the file chosen */
+    }
+    if (kind == KIND_FOLDER) {
         chooser_go(c, path);
         return 0;
     }

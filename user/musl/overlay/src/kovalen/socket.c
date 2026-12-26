@@ -167,6 +167,10 @@ hidden long __kv_accept4(long fd, void *addr, unsigned *lenp, long flags)
 	struct socket_address peer;
 	__kv_std_resolve();
 	long n = KVB3(SYS_SOCKET, SOCKET_ACCEPT, h, &peer);
+	/* Taken or none waiting: an edge-triggered epoll entry for the
+	 * listener re-arms (events.c, K645), so a connection still queued,
+	 * or one that comes later, is reported. */
+	__kv_again(fd, 0);
 	if (n < 0)
 		return __kv_err(n);
 	if (flags & L_SOCK_NONBLOCK)
@@ -253,7 +257,9 @@ hidden long __kv_sendto(long fd, const void *data, long size, long flags, const 
 	r = addr ? KVB5(SYS_SOCKET, SOCKET_SENDTO, h, data, size, &a)
 	         : KVB4(SYS_SOCKET, SOCKET_SEND, h, data, size);
 	dontwait_end(h, dw);
-	return sock_err(r);
+	r = sock_err(r);
+	__kv_rearm(fd, 1, r, (unsigned long)size);      /* EPOLLET (events.c) */
+	return r;
 }
 
 /* One datagram (a UDP socket), by SOCKET_RECV_DATAGRAM, which also says
@@ -291,8 +297,25 @@ hidden long __kv_recvfrom(long fd, void *buffer, long size, long flags, void *ad
 	return recvfrom_flags(fd, buffer, size, flags, addr, alenp, 0);
 }
 
+static long recvfrom_core(long fd, void *buffer, long size, long flags, void *addr,
+                          unsigned *alenp, int *truncated);
+
+/* Every receive: EAGAIN or a short one re-arms an edge-triggered epoll
+ * entry (events.c, K645) - a datagram smaller than the buffer too, so
+ * the next one queued is reported. */
+/* (noinline: a function with a system call in it must be one libc.a
+ * names, or rust_check_program.sh refuses the program that links it) */
+__attribute__((__noinline__))
 static long recvfrom_flags(long fd, void *buffer, long size, long flags, void *addr,
                            unsigned *alenp, int *truncated)
+{
+	long r = recvfrom_core(fd, buffer, size, flags, addr, alenp, truncated);
+	__kv_rearm(fd, 0, r, (unsigned long)size);
+	return r;
+}
+
+static long recvfrom_core(long fd, void *buffer, long size, long flags, void *addr,
+                          unsigned *alenp, int *truncated)
 {
 	if (truncated)
 		*truncated = 0;
@@ -366,6 +389,7 @@ hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags)
 		return __kv_sendto(fd, m->iov[0].base, (long)m->iov[0].length, flags, m->name,
 		                   m->namelen);
 	/* One datagram (or one piece of a stream): gather first. */
+	unsigned long asked = total;
 	if (total > GATHER_MAX)
 		total = GATHER_MAX;
 	char *buffer = __builtin_alloca(total ? total : 1);
@@ -377,7 +401,13 @@ hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags)
 		__builtin_memcpy(buffer + at, m->iov[i].base, n);
 		at += n;
 	}
-	return __kv_sendto(fd, buffer, (long)total, flags, m->name, m->namelen);
+	long r = __kv_sendto(fd, buffer, (long)total, flags, m->name, m->namelen);
+	/* Less than the program asked (the gather cap took the rest): a
+	 * short write to it, so an edge-triggered entry re-arms (events.c,
+	 * K645) - __kv_sendto only saw the capped size go whole. */
+	if (r >= 0 && (unsigned long)r < asked)
+		__kv_again(fd, 1);
+	return r;
 }
 
 hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
@@ -400,6 +430,7 @@ hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
 	unsigned long total = 0;
 	for (int i = 0; i < m->iovlen; i++)
 		total += m->iov[i].length;
+	unsigned long asked = total;
 	if (total > GATHER_MAX)
 		total = GATHER_MAX;
 	char *buffer = __builtin_alloca(total ? total : 1);
@@ -408,6 +439,10 @@ hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
 	                        &truncated);
 	if (r < 0)
 		return r;
+	/* Less than the program's buffers hold: a short read to it (as in
+	 * __kv_sendmsg), whatever the gather cap made of it. */
+	if ((unsigned long)r < asked)
+		__kv_again(fd, 0);
 	if (m->name)
 		m->namelen = len;
 	if (truncated)

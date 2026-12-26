@@ -15,27 +15,32 @@
  *     until there is something. Interrupt handlers may call up() - that's
  *     how a driver tells a thread "your data has arrived".
  *
- * FAIRNESS: NONE PROMISED (G2c, outside review)
- * up() adds the permit and wakes the thread that has waited longest, but
- * does not reserve the permit for it. Until that thread runs, anyone may
- * take the permit - a thread calling down() or trydown() just then, or
- * the thread that called up() coming straight back ("barging"). The woken
- * thread looks again, and if the permit is gone it waits again, at the
- * END of the queue (with the same deadline: a timeout is never extended).
- * So there is no first-come-first-served order and no bound on how often
- * one waiter can lose: under a steady stream of downs and ups a waiter can
- * wait much longer than the others. That is the right trade for what
- * semaphores do here - counting free slots and signalling an event, where
- * any taker is as good as another and a reserved permit would leave it
- * idle while the woken thread is still being scheduled. The KTEST
- * semaphore_longest_wait_under_sustained_arrivals_is_bounded measures the
- * longest wait with six threads on two permits (QEMU, December 2026: 4-5
- * ms on 4 CPUs, 140-290 ms on 2, 320-400 ms on 1 CPU, where the thread
- * giving a permit back takes it again for the rest of its time slice);
- * `cpus locks` shows the longest since boot. A semaphore that must
- * be fair (a waiter that must not be overtaken) would hand the permit to
- * the woken thread, as mutex.h's handoff does: make one when something
- * needs it, with a test showing the need - not before.
+ * FAIRNESS: FIRST COME, FIRST SERVED (K455)
+ * up() with threads waiting does not add a permit anyone could take: it
+ * HANDS it to the thread that has waited longest, which is taken out of
+ * the line and woken already owning it (Linux's semaphore does the same,
+ * kernel/locking/semaphore.c: up() sets the first waiter's `up`). So a
+ * thread calling down() or trydown() while others wait - or the thread
+ * that called up() coming straight back - goes to the END of the line,
+ * and every waiter is served in arrival order. A timed wait that runs
+ * out leaves the line; if the permit was handed to it at the same
+ * moment, it keeps the permit and returns 0 (the permit is never lost).
+ *
+ * Before K455 the permit was only counted and the first waiter woken;
+ * until it ran, anyone could take it ("barging"), and the woken thread
+ * went back to the end of the queue. Measured with six threads on two
+ * permits (QEMU, December 2026): the longest wait was 320-400 ms on one
+ * CPU and 140-290 ms on two, and one thread got up to 7 times the turns
+ * of another; the KTEST
+ * semaphore_longest_wait_under_sustained_arrivals_is_bounded shows the
+ * numbers now (PLAN.md K455 has both). What fairness costs: a handed
+ * permit is reserved while its thread is still being scheduled, so a
+ * newcomer on another CPU can't use it meanwhile. The uses here are
+ * signalling (one waiter: no difference) and ACPICA's semaphores (AML
+ * `Acquire`/`Wait` with time-outs, where being overtaken without bound
+ * could make a wait time out). The fast paths are unchanged: a down()
+ * with a permit there and an up() with nobody waiting take the lock once
+ * and touch nothing else.
  */
 #ifndef SYNC_SEMAPHORE_H
 #define SYNC_SEMAPHORE_H
@@ -44,16 +49,20 @@
 #include <stdbool.h>
 #include "sync/spinlock.h"
 #include "sched/wait.h"
+#include "lib/list.h"
 
+/* While `waiters` is not empty, `count` is 0: up() hands its permit to
+ * the first waiter instead of counting it (FAIRNESS). */
 struct semaphore {
     struct spinlock   lock;
     uint64_t          count;
-    struct wait_queue waiters;
+    struct list_node  waiters;      /* struct sem_waiter, arrival order */
+    const char       *name;
 };
 
 #define SEMAPHORE_INIT(var, initial, sem_name) {                             \
         .lock = SPINLOCK_INIT(sem_name), .count = (initial),                 \
-        .waiters = WAIT_QUEUE_INIT((var).waiters, sem_name) }
+        .waiters = LIST_INIT((var).waiters), .name = (sem_name) }
 
 void semaphore_init(struct semaphore *s, uint64_t initial_count, const char *name);
 

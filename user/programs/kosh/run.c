@@ -25,11 +25,58 @@
  *   the kernel's rule), listed by `jobs`, reported when they end (before
  *   the next prompt), and ended when kosh ends.
  *
+ * FINDING A PROGRAM BY NAME (K655; security/shell_names.h)
+ *   A name with no '/' is, in this order: a built-in (builtins.c); one of
+ *   kosh's words for another program (`renamed`, below); a program in
+ *   /bin; an installed app of that name (/InstalledApps/NAME, its
+ *   program). The last two are the kernel's own lookup in PROCESS_SPAWN
+ *   (proc/process.c), so an app's command passes exactly the checks
+ *   `run` makes: r and x for this account on the file opened, the hash
+ *   rule (the app as installed, by the list root's security service
+ *   keeps), its network line. kosh adds no rule of its own and can't
+ *   skip one. The installer keeps apps off /bin's names and kosh's
+ *   (apps_begin), so a name means one thing; for an app installed under
+ *   one of them earlier:
+ *     - a word and an app of the same name: refused, naming both (the
+ *       two are different programs; kosh won't guess which was meant);
+ *     - /bin and an app: /bin's runs (the system wins, as the kernel's
+ *       lookup has it), and kosh says which app is not run and its path.
+ *   A built-in is the shell itself and always wins.
+ *
  * Exit codes ($?): the last program's; 127 no such program, 126 it can't
- * be started, 2 a line kosh refused, 1 a redirection that failed.
+ * be started, 2 a line kosh refused (also an ambiguous name), 1 a
+ * redirection that failed.
  */
 #include "kosh.h"
 #include "abi/exceptions.h"
+#include "security/apps.h"              /* APPS_MAX */
+#include "security/shell_names.h"
+
+/* start_program's answer for a name that means two things (reported). */
+#define KOSH_AMBIGUOUS  (-((int64_t)1 << 40))
+
+static struct security_app app_list[APPS_MAX];
+
+const struct security_app *installed_apps(size_t *count)
+{
+    long n = security_apps(app_list, APPS_MAX);
+    *count = n > 0 ? (size_t)(n < APPS_MAX ? n : APPS_MAX) : 0;
+    return app_list;
+}
+
+bool installed_app(const char *name, char *path)
+{
+    size_t count;
+    const struct security_app *apps = installed_apps(&count);
+    for (size_t i = 0; i < count; i++) {
+        /* The kernel fills both (NUL-ended); a cut path is no answer. */
+        if (strcmp(apps[i].name, name) != 0)
+            continue;
+        return (size_t)snprintf(path, FILE_PATH_MAX, "%s/%s", apps[i].path, apps[i].program) <
+               FILE_PATH_MAX;
+    }
+    return false;
+}
 
 static struct kosh_script script;      /* big: not on the stack */
 
@@ -122,6 +169,18 @@ static const struct {
     { "boot",      "sysmon",    { "--print",   "boot" }, NULL    },
 };
 
+bool renamed_match_shared_list(void)
+{
+    static const char *const shared[] = { KOSH_WORD_NAMES };
+    size_t count = sizeof renamed / sizeof renamed[0];
+    if (count != sizeof shared / sizeof shared[0])
+        return false;
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(renamed[i].name, shared[i]) != 0 || !shell_name_reserved(renamed[i].name))
+            return false;
+    return true;
+}
+
 /* Start one program. Its pid, or a negative error (already reported). */
 static int64_t start_program(const char *const *argv, size_t argc, int input, int output,
                              struct process_spawned *out)
@@ -129,10 +188,20 @@ static int64_t start_program(const char *const *argv, size_t argc, int input, in
     /* Up to three more words than the parser can make (KOSH_WORDS_MAX),
      * plus the NULL a reader of argv may expect. */
     const char *with_words[KOSH_WORDS_MAX + 4];
-    if (strchr(argv[0], '/') == NULL) {
+    bool bare = strchr(argv[0], '/') == NULL;
+    char app[FILE_PATH_MAX];
+    bool is_app = bare && installed_app(argv[0], app);
+    if (bare) {
         for (size_t i = 0; i < sizeof renamed / sizeof renamed[0]; i++) {
             if (strcmp(argv[0], renamed[i].name) != 0)
                 continue;
+            if (is_app) {
+                kosh_error("kosh: '%s' means two things: kosh's '%s' (it runs '%s %s') and the "
+                           "installed app '%s'. Type '%s %s ...' or '%s ...' to say which",
+                           argv[0], argv[0], renamed[i].program, renamed[i].words[0],
+                           argv[0], renamed[i].program, renamed[i].words[0], app);
+                return KOSH_AMBIGUOUS;
+            }
             if (argc > KOSH_WORDS_MAX) {
                 kosh_error("kosh: '%s' has too many words", argv[0]);
                 return -E2BIG;
@@ -168,9 +237,21 @@ static int64_t start_program(const char *const *argv, size_t argc, int input, in
         .envc = env_count,
     };
     int64_t pid = process_spawn(&request.spawn, out);
-    if (pid >= 0)
+    if (pid >= 0) {
+        /* /bin's ran (the kernel looks there first): the app is not. */
+        struct file_info info;
+        char system[FILE_PATH_MAX];
+        if (is_app && (size_t)snprintf(system, sizeof system, "/bin/%s", argv[0]) <
+                          sizeof system && file_stat(system, &info) == 0)
+            kosh_error("kosh: %s runs; the installed app '%s' has the same name: type '%s' "
+                       "to start it", system, argv[0], app);
         return pid;
-    if (pid == -ENOENT && strchr(argv[0], '/') == NULL)
+    }
+    if (pid == -EUNTRUSTED && is_app)
+        kosh_error("kosh: can't start '%s': the installed app is not as it was installed (the "
+                   "hash rule refused it). 'apps check %s' shows what changed; install it "
+                   "again", argv[0], argv[0]);
+    else if (pid == -ENOENT && strchr(argv[0], '/') == NULL)
         kosh_error("kosh: there is no program '%s' (type 'help' to see what there is)",
                    argv[0]);
     else if (pid == -ENOENT)
@@ -454,7 +535,7 @@ static int run_pipeline(const struct kosh_pipeline *pl)
                                 input >= 0 ? input : PIPE_SPAWN_INHERIT,
                                 output >= 0 ? output : PIPE_SPAWN_INHERIT, &spawned);
             if (pid < 0)
-                failed = pid == -ENOENT ? 127 : 126;
+                failed = pid == -ENOENT ? 127 : pid == KOSH_AMBIGUOUS ? 2 : 126;
         }
         close_if(&input);
         close_if(&output);

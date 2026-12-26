@@ -297,8 +297,20 @@ void micpill_selftest(void)
     CHECK(count == 1 && shown[0].pid == 78, "a new look replaces what was held");
 }
 
+/* K539 final review: a drag reaches only windows of the source's own
+ * account - never a root window from a person's program. */
+static void drag_rules(void)
+{
+    CHECK(wm_drag_may_see(1000, 1000), "the same account sees its drag");
+    CHECK(!wm_drag_may_see(1000, 0), "a root window never sees a person's drag");
+    CHECK(!wm_drag_may_see(0, 1000), "a person's window never sees root's");
+    CHECK(!wm_drag_may_see(1000, 1001), "nor another person's");
+    CHECK(wm_drag_may_see(0, 0), "root to root");
+}
+
 void places_selftest(const char *root)
 {
+    drag_rules();
     arrange_rules();
     move_rules();
     settings_round_trip(root);

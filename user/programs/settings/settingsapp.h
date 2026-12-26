@@ -640,6 +640,13 @@ void part_card_open_flags(kui_ui *ui, const char *key, uint32_t flags);
  * left; what the caller adds next goes at the right (give the control
  * KUI_KEY("ctl")). Close with part_close. */
 void part_row_open(kui_ui *ui, const char *label, const char *detail);
+/* The same with a 16-point picture before the words (an app's icon,
+ * app_catalog.h); `version` changes when its pixels do. */
+void part_row_open_picture(kui_ui *ui, const char *label, const char *detail,
+                           const struct gfx_surface *picture, uint64_t version);
+/* For the selftest (K681): Settings > Sound shows these programs and a
+ * sound device, not the computer's (NULL: the computer's again). */
+void sound_test_programs(const struct audio_program *list, size_t count);
 void part_close(kui_ui *ui);
 /* A line between two rows of a card. */
 void part_line(kui_ui *ui);
@@ -784,8 +791,18 @@ void app_show_page(const char *key);
 /* Start another program (e.g. "disks") in a window of its own. Reports
  * a failure as a toast; true if started. */
 bool app_launch(const char *program);
-/* The same with one argument (Notepad and a file to open). */
+/* The same with one argument (Notepad and a file to open). Give a full
+ * /bin path: a bare name falls back to an installed app of that name.
+ * Run as administrator (app_root_task), only the root dialog's
+ * allow-list starts; anything else is a toast saying why (K539). */
 bool app_launch_with(const char *program, const char *argument);
+/* K539: was Settings run as administrator by the root dialog (a root
+ * task)? Its pages switch off what would start another program. The
+ * self-test sets it with app_test_root_task. */
+bool app_root_task(void);
+void app_test_root_task(bool on);
+/* The toast shown last ("" none), for the self-test. */
+const char *app_toast_text(void);
 /* Ask the person to choose a file in the system's chooser (TK5a): the
  * answer comes to the page's update as its `id` with KUI_WHAT_CHOSEN.
  * The request (> 0) or an error. */

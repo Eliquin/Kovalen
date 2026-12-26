@@ -26,6 +26,10 @@
 //!                         codes, kill, a missing program
 //!   rusttests net         TCP and UDP over loopback, time-outs, refusals
 //!   rusttests random      a HashMap (its keys come from getrandom)
+//!   rusttests self        what std reads of the program itself (K587):
+//!                         current_exe, thread names reaching the kernel
+//!                         (the test reads them there while a thread
+//!                         waits), a backtrace with the program's symbols
 //!   rusttests exit N      std::process::exit(N)
 //!   rusttests exitcode N  main returns ExitCode::from(N)
 //!   rusttests mainerr     main returns Err: "Error: ..." and exit 1
@@ -820,10 +824,12 @@ fn time(c: &mut Checks) {
         c.check(slept >= Duration::from_millis(ms), &format!("sleep({} ms) took {:?}", ms, slept));
         c.check(slept < Duration::from_millis(ms + 2000), &format!("sleep({} ms) took {:?}", ms, slept));
     }
-    // Instant and SystemTime move together over a sleep. The wall clock
-    // may be stepped (Kovalen re-anchors it to the real-time clock's
-    // second each minute: in QEMU the step is often half a second), so it
-    // must agree in one of three tries, and every disagreement is shown.
+    // Instant and SystemTime move together over a sleep. Kovalen
+    // re-anchors the wall clock to the real-time clock's second each
+    // minute; since K589 a re-anchor moves it by the timer's drift (about
+    // a millisecond a minute in QEMU), not by a late look's half second.
+    // A setting of the clock may still step it, so it must agree in one of
+    // three tries, and every disagreement is shown.
     let mut agreed = false;
     for _ in 0..3 {
         let (i0, s0) = (Instant::now(), SystemTime::now());
@@ -910,13 +916,150 @@ fn environment(c: &mut Checks, given: &[String]) {
         }
     }
     c.fails_with(env::set_current_dir("/no/such/folder"), ErrorKind::NotFound, "set_current_dir to nowhere");
-    // current_exe reads /proc/self/exe, which Kovalen does not have: a
-    // clean error, never a crash (docs/RUST.md section 7).
-    match env::current_exe() {
-        Ok(p) => println!("rusttests env: current_exe is {:?}", p),
-        Err(e) => println!("rusttests env: current_exe: {} (as expected without /proc)", e),
-    }
+    // current_exe: checked by `rusttests self` (K587).
     println!("rusttests env: std::env::consts::OS is {:?} (the linux-musl target's)", env::consts::OS);
+}
+
+// -------------------------------------------------------------- self --
+
+// musl's own functions (Kovalen's versions: user/musl/overlay/src/thread/),
+// which std does not expose. Signatures as in <pthread.h> / <sys/prctl.h>.
+extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_setname_np(thread: usize, name: *const std::ffi::c_char) -> i32;
+    fn pthread_getname_np(thread: usize, name: *mut std::ffi::c_char, len: usize) -> i32;
+    fn prctl(op: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
+}
+const PR_SET_NAME: i32 = 15;
+const PR_GET_NAME: i32 = 16;
+const ERANGE: i32 = 34;
+const ESRCH: i32 = 3;
+/// The kernel's test looks for the named threads while this file exists,
+/// and writes GO when it has.
+const SELF_READY: &str = "/tmp/rusttests-self.ready";
+const SELF_GO: &str = "/tmp/rusttests-self.go";
+
+/// A thread's name as the kernel keeps it (pthread_getname_np).
+fn name_of(thread: usize) -> Result<String, i32> {
+    let mut buffer = [0 as std::ffi::c_char; 64];
+    // SAFETY: the buffer holds 64 bytes and the call writes at most that
+    // many, '\0' included.
+    let r = unsafe { pthread_getname_np(thread, buffer.as_mut_ptr(), buffer.len()) };
+    if r != 0 {
+        return Err(r);
+    }
+    // SAFETY: on success the buffer holds a '\0'-terminated name.
+    Ok(unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+fn set_name_of(thread: usize, name: &[u8]) -> i32 {
+    let Ok(name) = std::ffi::CString::new(name) else { return -1 };
+    // SAFETY: a '\0'-terminated name; `thread` is a live thread of ours.
+    unsafe { pthread_setname_np(thread, name.as_ptr()) }
+}
+
+#[inline(never)]
+fn backtrace_here() -> String {
+    std::backtrace::Backtrace::force_capture().to_string()
+}
+
+fn myself(c: &mut Checks) {
+    // current_exe: /proc/self/exe answered by Kovalen's musl with the path
+    // the kernel gave the program at its start (AT_EXECFN).
+    match env::current_exe() {
+        Ok(p) => {
+            println!("rusttests self: current_exe is {:?}", p);
+            c.check(p.is_absolute() && p.file_name().is_some_and(|n| n == "rusttests"),
+                    "current_exe names this program's file");
+            let head = fs::read(&p).ok().map(|b| b.get(..4).map(<[u8]>::to_vec));
+            c.check(head == Some(Some(b"\x7fELF".to_vec())), "current_exe's file is a program");
+        }
+        Err(e) => c.check(false, &format!("current_exe: {}", e)),
+    }
+    // Another link in /proc is still not there.
+    c.check(fs::read_link("/proc/self/cwd").is_err(), "the rest of /proc is not there");
+
+    // std names a thread from inside it (prctl(PR_SET_NAME), cut to 15).
+    let (named_tx, named_rx) = mpsc::channel::<Result<String, i32>>();
+    let hold = Arc::new((Mutex::new(false), Condvar::new()));
+    let hold2 = Arc::clone(&hold);
+    let worker = thread::Builder::new().name("rt-worker-7".into()).spawn(move || {
+        // SAFETY: pthread_self has no preconditions.
+        let _ = named_tx.send(name_of(unsafe { pthread_self() }));
+        let (lock, cond) = &*hold2;
+        let mut go = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*go {
+            go = cond.wait(go).unwrap_or_else(|e| e.into_inner());
+        }
+    });
+    let worker = match worker {
+        Ok(w) => w,
+        Err(e) => {
+            c.check(false, &format!("spawn a named thread: {}", e));
+            return;
+        }
+    };
+    let seen = named_rx.recv_timeout(Duration::from_secs(10));
+    c.check(matches!(seen, Ok(Ok(ref n)) if n == "rt-worker-7"),
+            &format!("a std thread's name reached the kernel: {:?}", seen));
+    // Named from the outside (another thread of ours), by its pthread_t.
+    use std::os::unix::thread::JoinHandleExt;
+    let other = worker.as_pthread_t() as usize;
+    c.check(set_name_of(other, b"rt-renamed") == 0, "name another thread of the program");
+    c.check(name_of(other).as_deref() == Ok("rt-renamed"), "and read it back");
+    // Too long (31 bytes is Kovalen's most): refused, not cut.
+    c.check(set_name_of(other, &[b'n'; 32]) == ERANGE, "a 32-byte name is ERANGE");
+    c.check(set_name_of(other, &[b'n'; 31]) == 0, "a 31-byte name is fine");
+    c.check(name_of(other).map(|n| n.len()) == Ok(31), "and kept whole");
+    // Controls are shown as '?' (the kernel's rule for text people read).
+    c.check(set_name_of(other, b"rt-\x1b[31mred") == 0, "a name with an escape");
+    c.check(name_of(other).as_deref() == Ok("rt-?[31mred"), "the escape kept as '?'");
+    c.check(set_name_of(other, b"rt-renamed") == 0, "the name again for the kernel's test");
+    // A small buffer: ERANGE, as on Linux.
+    let mut small = [0 as std::ffi::c_char; 8];
+    // SAFETY: the call is told the buffer's size and refuses before writing.
+    c.check(unsafe { pthread_getname_np(other, small.as_mut_ptr(), small.len()) } == ERANGE,
+            "a buffer under 16 bytes is ERANGE");
+    // prctl on the main thread: cut to 15, as Linux does.
+    let long = std::ffi::CString::new("rt-main-thread-long-name").unwrap_or_default();
+    // SAFETY: a '\0'-terminated name; PR_SET_NAME reads at most 16 bytes.
+    c.check(unsafe { prctl(PR_SET_NAME, long.as_ptr() as usize, 0, 0, 0) } == 0, "prctl(PR_SET_NAME)");
+    let mut back = [0u8; 16];
+    // SAFETY: PR_GET_NAME writes 16 bytes.
+    c.check(unsafe { prctl(PR_GET_NAME, back.as_mut_ptr() as usize, 0, 0, 0) } == 0, "prctl(PR_GET_NAME)");
+    c.check(&back[..] == b"rt-main-thread-\0", "PR_SET_NAME cut to 15 bytes, as Linux");
+
+    // Now the kernel's test reads the names in its own lists.
+    if c.ok(fs::write(SELF_READY, b"ready"), "say the names are set").is_some() {
+        let start = Instant::now();
+        while !Path::new(SELF_GO).exists() && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        c.check(Path::new(SELF_GO).exists(), "the kernel's test looked at the names");
+        let _ = fs::remove_file(SELF_READY);
+        let _ = fs::remove_file(SELF_GO);
+    }
+    {
+        let (lock, cond) = &*hold;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cond.notify_all();
+    }
+    c.check(worker.join().is_ok(), "the named thread ended");
+    // An ended thread can't be named (its pthread_t is gone: not tried);
+    // a thread of another program can't be reached through a pthread_t at
+    // all - the kernel's own test tries ids of other programs (ESRCH).
+    let _ = ESRCH;
+
+    // A backtrace: std finds the program's file (current_exe) and reads
+    // its symbol table (the shipped program keeps it: strip --strip-debug;
+    // without debug information only functions that were not inlined are
+    // named, so the one asked for is marked #[inline(never)]).
+    let trace = backtrace_here();
+    let named = trace.contains("rusttests::backtrace_here");
+    if !named {
+        println!("rusttests self: the backtrace was:\n{}", trace);
+    }
+    c.check(named, "a backtrace names this program's functions");
 }
 
 // ------------------------------------------------------------- alloc --
@@ -1252,7 +1395,7 @@ fn bench(c: &mut Checks) {
 // -------------------------------------------------------------- main --
 
 fn usage() -> Result<ExitCode, String> {
-    Err("usage: rusttests threads|sync|tls|files|time|env ARGS|alloc|process|net|random|\
+    Err("usage: rusttests threads|sync|tls|files|time|env ARGS|alloc|process|net|random|self|\
          exit N|exitcode N|mainerr|panic|panic-thread|overflow|bench"
         .into())
 }
@@ -1273,6 +1416,7 @@ fn main() -> Result<ExitCode, String> {
         "process" => "process",
         "net" => "net",
         "random" => "random",
+        "self" => "self",
         "bench" => "bench",
         "child" => return Ok(child(rest)),
         "exit" => {
@@ -1318,6 +1462,7 @@ fn main() -> Result<ExitCode, String> {
         "process" => processes(&mut c, &me),
         "net" => net(&mut c),
         "random" => random(&mut c),
+        "self" => myself(&mut c),
         "bench" => bench(&mut c),
         _ => unreachable!("every name above has a test"),
     }

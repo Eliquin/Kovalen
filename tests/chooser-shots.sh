@@ -36,6 +36,8 @@ cat > "$W/steps" <<STEPS
 # Log in: root's built-in password, then a new one twice.
 expect Session: login screen started
 sleep 4
+# The login screen's first stage: Enter opens the sign-in.
+key ret
 type root
 type toor
 sleep 2

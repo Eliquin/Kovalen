@@ -141,6 +141,7 @@ USER_CRT0        := build/user/lib/crt0.asm.o
 USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
                     build/user/lib/string.o build/user/lib/format.o \
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
+                    build/user/lib/keymap.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
@@ -162,7 +163,8 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 COMMAND_PROGRAMS := $(basename $(notdir $(wildcard user/commands/*.c)))
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
-MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
+MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslnet muslevents muslcrash muslterm muslbench \
+                 libctest lua \
                  muslstack muslstack256 muslstackhuge \
                  minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua
 # The ones the user's stick carries too: real programs to try on the
@@ -187,7 +189,7 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 # Rust programs that ship (glowmoth, wordcraft-cli) are apps in
 # Kovalen-apps, installed as .kapp files (docs/RUST.md section 10): no
 # image of this repository carries them.
-RUST_PROGRAMS := rusthello rusttests
+RUST_PROGRAMS := rusthello rusttests rustwindow
 # C# programs (docs/CSHARP.md, TK10; user/csharp/csharp.mk): compiled ahead
 # of time by .NET NativeAOT on the PC (the pinned SDK, tools/fetch_dotnet.sh)
 # and linked against Kovalen's musl. Test programs, never on kovalen.iso or
@@ -403,6 +405,17 @@ build/user/lib/%.o: user/lib/%.c GNUmakefile
 build/user/lib/kondensar/%.o: USER_CFLAGS += -Iuser/lib/kondensar -Iuser/lib/kondensar/miniz/compat
 
 build/user/lib/%.o: src/lib/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+# The kernel's keyboard layouts (src/input/keymap.c), compiled again for
+# programs: the desktop types the on-screen keyboard's keys with the very
+# tables the hardware keyboard's keys go through (wm/protocol.h, THE
+# ON-SCREEN KEYBOARD), and the Virtual Keyboard labels its keys with
+# them. Both come from the same boot image as the kernel, so they never
+# disagree with it.
+build/user/lib/keymap.o: src/input/keymap.c src/input/keymap.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
@@ -970,6 +983,10 @@ include tools/fuzz/kosh/fuzz.mk
 include tools/fuzz/taskmgr/fuzz.mk
 # ... and of the Recorder's WAV reader; adds fuzz-wav-quick to `make test`.
 include tools/fuzz/wav/fuzz.mk
+# ... and of Notepad's text encodings (K559); adds fuzz-notepad-quick.
+include tools/fuzz/notepad/fuzz.mk
+# ... and of a shortcut file's text; adds fuzz-shortcut-quick.
+include tools/fuzz/shortcut/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1039,19 +1056,91 @@ kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
 
-# The Recorder's WAV reader and writer (user/programs/recorder/wav.c) with
-# the sanitizers: each kind of file, each refusal, the conversions, and
-# random damage.
-build/host/wav_test: tests/host/wav_test.c user/programs/recorder/wav.c \
-                     user/programs/recorder/wav.h GNUmakefile
+# A shortcut file's text (user/fileops/shortcut_text.c) with the
+# sanitizers: the format, every refusal of hostile bytes, and writing
+# then reading back.
+build/host/shortcut_test: tests/host/shortcut_test.c user/fileops/shortcut_text.c \
+                          user/fileops/shortcut_text.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
-	@gcc -std=gnu11 -O1 -g -DWAV_HOST -Iuser/programs/recorder -Wall -Wextra -Werror \
-	    $(HOST_SANITIZE) tests/host/wav_test.c user/programs/recorder/wav.c -o $@
+	@gcc -std=gnu11 -O1 -g -iquote user -Wall -Wextra -Werror -DSHORTCUT_HOST \
+	    $(HOST_SANITIZE) tests/host/shortcut_test.c user/fileops/shortcut_text.c -o $@
+.PHONY: shortcut-host-test
+shortcut-host-test: build/host/shortcut_test
+	@printf '==> host check: '; build/host/shortcut_test
+host-tests: shortcut-host-test
+
+# app.conf (user/lib/appconf.c) with the sanitizers: the keys, their
+# defaults and refusals, and the `category` line the Open > menu reads.
+build/host/appconf_test: tests/host/appconf_test.c user/lib/appconf.c user/include/appconf.h \
+                         GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -I tools/fuzz/net/shim -I src -I user/include -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/appconf_test.c user/lib/appconf.c -o $@
+.PHONY: appconf-host-test
+appconf-host-test: build/host/appconf_test
+	@printf '==> host check: '; build/host/appconf_test
+host-tests: appconf-host-test
+
+# The Virtual Keyboard's pure part (user/programs/vkeyboard/vk_board.c,
+# with the kernel's keyboard layouts) with the sanitizers: the boards and
+# their geometry, hit-testing, the labels per layout, and what clicks send.
+build/host/vkeyboard_test: tests/host/vkeyboard_test.c user/programs/vkeyboard/vk_board.c \
+                           user/programs/vkeyboard/vk_board.h src/input/keymap.c \
+                           src/input/keymap.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -iquote user/programs/vkeyboard -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/vkeyboard_test.c user/programs/vkeyboard/vk_board.c \
+	    src/input/keymap.c -o $@
+.PHONY: vkeyboard-host-test
+vkeyboard-host-test: build/host/vkeyboard_test
+	@printf '==> host check: '; build/host/vkeyboard_test
+host-tests: vkeyboard-host-test
+
+# The Magnifier's lens (user/programs/desktop/lens.c: where it goes, the
+# magnified picture, its outline and label) with the sanitizers.
+build/host/lens_test: tests/host/lens_test.c user/programs/desktop/lens.c \
+                      user/programs/desktop/lens.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Iuser -Iuser/include -iquote user/programs/desktop \
+	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/lens_test.c \
+	    user/programs/desktop/lens.c user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c \
+	    user/gfx/font.c user/gfx/fontpack.c -lm -o $@
+.PHONY: lens-host-test
+lens-host-test: build/host/lens_test
+	@printf '==> host check: '; build/host/lens_test
+host-tests: lens-host-test
+
+# The system's WAV reader and writer (user/lib/wav.c: the Recorder's and
+# Music's) with the sanitizers: each kind of file, each refusal, the
+# conversions, the rate halving's filter, and random damage.
+build/host/wav_test: tests/host/wav_test.c user/lib/wav.c user/include/wav.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DWAV_HOST -Iuser/include -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/wav_test.c user/lib/wav.c -lm -o $@
 .PHONY: wav-host-test
 wav-host-test: build/host/wav_test
 	@printf '==> host check: '; build/host/wav_test
 host-tests: wav-host-test
+
+# Notepad's text encodings (user/programs/notepad/encoding.c, K559) with
+# the sanitizers: detection, every Windows-1252 byte and UTF-16 unit
+# written back unchanged, refusals at the right place, pieces cut anywhere.
+build/host/notepad_encoding_test: tests/host/notepad_encoding_test.c \
+                                  user/programs/notepad/encoding.c \
+                                  user/programs/notepad/encoding.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DNOTEPAD_HOST -Iuser/programs/notepad -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/notepad_encoding_test.c user/programs/notepad/encoding.c -o $@
+.PHONY: notepad-encoding-host-test
+notepad-encoding-host-test: build/host/notepad_encoding_test
+	@printf '==> host check: '; build/host/notepad_encoding_test
+host-tests: notepad-encoding-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py
@@ -1194,6 +1283,36 @@ font-host-test: build/host/font_test $(FONTS)
 	@build/host/font_test res/fonts/fonts.kfp
 	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
+
+# The login and lock screens' shared drawing (tests/host/login_test.c;
+# user/programs/login/backdrop.c): the first stage's golden images (the
+# same numbers `login --selftest` checks in Kovalen) and the lock screen's
+# blur. `make login-shots` also writes the first stage on the real
+# wallpaper as PNGs (build/golden): normal and high contrast, 100 % and
+# 150 % text, each corner menu open.
+LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
+                      user/programs/login/backdrop.c user/programs/login/welcome.c \
+                      user/look/glyphs.c user/kui/theme.c \
+                      user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
+                      user/gfx/font.c user/gfx/fontpack.c user/gfx/bmp.c user/gfx/image.c \
+                      user/gfx/png.c user/gfx/inflate.c user/gfx/jpeg.c user/gfx/gif.c \
+                      user/gfx/exif.c
+build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/look/glyphs.h \
+                       user/include/keyboard_layouts.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    $(LOGIN_HOST_SOURCES) -lm -o $@
+.PHONY: login-host-test login-shots
+login-host-test: build/host/login_test $(FONTS)
+	@printf '==> host check: '; build/host/login_test res/fonts/fonts.kfp res/wallpaper.png
+login-shots: build/host/login_test $(FONTS)
+	@mkdir -p build/golden
+	@build/host/login_test res/fonts/fonts.kfp res/wallpaper.png --out build/golden
+	@python3 tools/golden_png.py build/golden >/dev/null
+	@echo "login-shots: build/golden/login-*.png"
+host-tests: login-host-test
 
 # Kovalen UI's themes (tests/host/kui_test.c): dark.theme gives exactly the
 # built-in values, light.theme is complete and readable (WCAG AA), and each
@@ -1567,6 +1686,7 @@ build/limine-ktest.conf: $(KTEST_BASE_CONF) FORCE
 	@# would run without them - and a ktest= word reaching past character
 	@# 255 is dropped whole, so the run would be every test, for an hour.
 	@# Refuse any line that long instead.
+	@kt='$(KTEST)'; test $${#kt} -le 159 || { echo "make test-one: KTEST is $${#kt} characters; the test runner keeps 159 (K740) and stops rather than run a different set. Split KTEST into shorter runs."; exit 1; }
 	@line="$$(sed -n 's|^ *cmdline: selftest\(.*\)|selftest$(if $(KTEST), ktest=$(KTEST)) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))\1|p' $<)"; \
 	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would drop the options at its end (or the ktest= word, running every test). Split KTEST into shorter runs."; exit 1; }
 	@sed 's|^\( *cmdline: selftest\)|\1$(if $(KTEST), ktest=$(KTEST)) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new

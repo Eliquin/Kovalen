@@ -35,9 +35,11 @@ static void clipboard_failed(const char *action, int err)
                                "not %s it", action);
     else if (err == -EFBIG)
         command_error(&c, err, "too big for the clipboard (at most %u MiB of text)",
-                      CLIPBOARD_ITEM_MAX >> 20);
+                      CLIPBOARD_ITEM_LIMIT >> 20);
     else if (err == -EINVAL)
         command_error(&c, err, "that has NUL bytes: it isn't text");
+    else if (err == -ENOMEM)
+        command_error(&c, err, "not enough memory free for that on the clipboard now");
     else
         command_error(&c, err, "can't %s the clipboard", action);
 }
@@ -74,12 +76,12 @@ static void put_input(void)
     }
     for (;;) {
         if (used == capacity) {
-            if (capacity >= CLIPBOARD_ITEM_MAX) {
+            if (capacity >= CLIPBOARD_ITEM_LIMIT) {
                 clipboard_failed("change", -EFBIG);
                 free(text);
                 return;
             }
-            size_t bigger = capacity * 2 > CLIPBOARD_ITEM_MAX ? CLIPBOARD_ITEM_MAX + 1
+            size_t bigger = capacity * 2 > CLIPBOARD_ITEM_LIMIT ? CLIPBOARD_ITEM_LIMIT + 1
                                                               : capacity * 2;
             char *more = realloc(text, bigger);
             if (more == NULL) {
@@ -100,7 +102,7 @@ static void put_input(void)
             break;
         used += (size_t)n;
     }
-    if (used > CLIPBOARD_ITEM_MAX)
+    if (used > CLIPBOARD_ITEM_LIMIT)
         clipboard_failed("change", -EFBIG);
     else
         put(text, used);

@@ -206,8 +206,14 @@ size_t devaccess_apps(struct devaccess *a, uint32_t viewer, struct devaccess_ent
                       size_t max);
 /* Forget (deny false) or deny `uid`'s `subject`: 0, -EINVAL, -ENOENT
  * (forget: not remembered; deny: neither remembered nor asked about),
- * -ENOSPC. The caller checked who may and ends the subject's use. */
-int  devaccess_set(struct devaccess *a, uint32_t uid, const char *subject, bool deny);
+ * -ENOSPC. The caller checked who may and ends the subject's use.
+ * `by_person`: the person's change (Settings), written before this
+ * returns; false: a program denying itself, written paced (device_access.c,
+ * WHEN IT IS WRITTEN, K669). Denying what is denied already writes
+ * nothing. An answer (devaccess_answer) is always the person's: written
+ * before it returns. */
+int  devaccess_set(struct devaccess *a, uint32_t uid, const char *subject, bool deny,
+                   bool by_person);
 
 /* The store's text (pure; tested and fuzzed): format writes a table with
  * `header` as its first line, parse reads one - every line checked, the

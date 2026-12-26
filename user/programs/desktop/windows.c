@@ -87,9 +87,17 @@ static bool flat(void)
     return desktop.layout == LAYOUT_PANTHEON;
 }
 
+/* No frame at all: a full-screen window, the docked on-screen keyboard
+ * (vkeys.c), which spans the bottom of the screen, and a bare window
+ * that draws its own edge (the Run box). */
+static bool frameless(const struct window *w)
+{
+    return w->fullscreen || w->docked || w->bare;
+}
+
 static int32_t top_size(const struct window *w)
 {
-    if (w->fullscreen || klook_hides_title(w))
+    if (frameless(w) || klook_hides_title(w))
         return 0;                       /* no title bar (Kovalen Look: the panel's) */
     if (flat())
         return w->maximized ? FLAT_MAX_TITLE_HEIGHT : FLAT_TITLE_HEIGHT;
@@ -98,7 +106,7 @@ static int32_t top_size(const struct window *w)
 
 static int32_t side_size(const struct window *w)
 {
-    return w->maximized || w->fullscreen ? 0 : flat() ? 1 : BORDER;
+    return w->maximized || frameless(w) ? 0 : flat() ? 1 : BORDER;
 }
 
 struct gfx_rect window_content(const struct window *w)
@@ -132,7 +140,7 @@ static bool has_maximize(const struct window *w) { return w->ops == NULL && resi
 
 static struct gfx_rect button_rect(const struct window *w, enum frame_part part)
 {
-    if (w->fullscreen || klook_hides_title(w))
+    if (frameless(w) || klook_hides_title(w))
         return gfx_rect_make(0, 0, 0, 0);       /* no title bar */
     if (flat()) {
         /* All three on the right, as on Windows: minimize, maximize,
@@ -183,7 +191,7 @@ static struct gfx_rect hit_rect(const struct window *w)
     /* gfx_rect_inset GROWS by a positive amount (gfx.h): FLAT_GRAB
      * pixels all round. It was -FLAT_GRAB, which shrank the frame, so
      * only the title bar's top could ever resize a window. */
-    if (flat() && resizable(w) && !w->maximized && !w->fullscreen)
+    if (flat() && resizable(w) && !w->maximized && !frameless(w))
         return gfx_rect_inset(w->frame, FLAT_GRAB);
     return w->frame;
 }
@@ -207,7 +215,7 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
     if (gfx_rect_contains(window_content(w), x, y))
         return PART_CONTENT;
 
-    if (resizable(w) && !w->maximized && !w->fullscreen) {
+    if (resizable(w) && !w->maximized && !frameless(w)) {
         const int32_t corner = 16;
         int32_t edge = flat() ? FLAT_GRAB + side_size(w) : BORDER;
         int32_t edge_top = flat() ? FLAT_GRAB + 2 : 5;
@@ -228,10 +236,20 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
     return gfx_rect_contains(w->frame, x, y) ? PART_TITLE : PART_NONE;
 }
 
+/* A bare window's transparent pixels (its rounded corners, the gap
+ * between its parts) are not part of it: a click there goes through. */
+static bool see_through_at(const struct window *w, int32_t x, int32_t y)
+{
+    if (!w->bare || w->shown.pixels == NULL)
+        return false;
+    return (gfx_get_pixel(&w->shown, x - w->frame.x, y - w->frame.y) >> 24) == 0;
+}
+
 struct window *window_at(int32_t x, int32_t y)
 {
     for (int i = stack_count - 1; i >= 0; i--)
-        if (!stack[i]->minimized && gfx_rect_contains(hit_rect(stack[i]), x, y))
+        if (!stack[i]->minimized && gfx_rect_contains(hit_rect(stack[i]), x, y) &&
+            !see_through_at(stack[i], x, y))
             return stack[i];
     return NULL;
 }
@@ -447,10 +465,150 @@ static void copy_title(char *dst, const char *src)
     dst[i] = '\0';
 }
 
+/* A program window's contents never get bigger than the screen allows,
+ * nor smaller than the protocol's least side: what window_new and
+ * WM_SET_SIZE make of an asked size. */
+static void contents_bounds(int32_t *width, int32_t *height)
+{
+    int32_t max_w = desktop.width - 2 * BORDER;
+    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
+    if (*width > max_w) *width = max_w;
+    if (*height > max_h) *height = max_h;
+    if (*width < WM_WINDOW_MIN_SIDE) *width = WM_WINDOW_MIN_SIDE;
+    if (*height < WM_WINDOW_MIN_SIDE) *height = WM_WINDOW_MIN_SIDE;
+}
+
+/*
+ * A PROGRAM'S WINDOW BUDGET (wm/protocol.h, WM_PROGRAM_SCREENS). A
+ * program's window buffers are shared memory the DESKTOP makes and maps,
+ * so their memory is the desktop's: without a bound, one program asking
+ * for many big windows would make the desktop run out for everybody. The
+ * bound is in pixels - every buffer of the program's windows together,
+ * both frames of a WM_FLAG_FLIP window and a resize's new buffer
+ * included - at most WM_PROGRAM_SCREENS screens' worth. It is checked
+ * where the PROGRAM asks for more (WM_CREATE, WM_SET_SIZE, WM_FULLSCREEN
+ * on); what the person does with the frame (maximize, snap, drag an edge)
+ * is never refused: they decide, and their own resizes are bounded by
+ * the screen anyway.
+ */
+static uint64_t window_pixels(const struct window *w)
+{
+    if (w->client == NULL)
+        return 0;
+    uint64_t one = 0;
+    if (w->shown_memory != NULL)
+        one += (uint64_t)w->shown.width * (uint64_t)w->shown.height;
+    if (w->next_memory != NULL)
+        one += (uint64_t)w->next.width * (uint64_t)w->next.height;
+    return one * frames_of(w);
+}
+
+uint64_t window_budget_pixels(void)
+{
+    return (uint64_t)WM_PROGRAM_SCREENS * (uint64_t)desktop.width * (uint64_t)desktop.height;
+}
+
+uint64_t client_window_pixels(const struct client *c)
+{
+    uint64_t sum = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].used && windows[i].client == c)
+            sum += window_pixels(&windows[i]);
+    return sum;
+}
+
+/*
+ * AN ACCOUNT'S BUDGET (wm/protocol.h, WM_ACCOUNT_SCREENS; owner, 25
+ * December 2026, K704). The program's budget alone lets one account run
+ * many programs (the desktop takes MAX_CLIENTS) and hold all their
+ * budgets at once. So every program of one uid also shares a second,
+ * larger budget. The uid is the kernel's (process_details at hello,
+ * main.c), never the program's word, and it is counted live from the
+ * window table like the program's, so a closed window or an ended
+ * program gives its pixels back at once and nothing can be left over.
+ * The system's own windows - the desktop's and the portal's (the file
+ * chooser, the root dialog) - are not counted and never refused by it,
+ * as with the kept slots.
+ */
+static bool system_client(const struct client *c)
+{
+    return c == NULL || portal_is_portal(c->pid);
+}
+
+uint64_t account_budget_pixels(void)
+{
+    return (uint64_t)WM_ACCOUNT_SCREENS * (uint64_t)desktop.width * (uint64_t)desktop.height;
+}
+
+uint64_t account_window_pixels(uint32_t uid)
+{
+    uint64_t sum = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const struct window *w = &windows[i];
+        if (w->used && !system_client(w->client) && w->client->uid == uid)
+            sum += window_pixels(w);
+    }
+    return sum;
+}
+
+enum window_budget window_budget_allows(const struct client *c, const struct window *replacing,
+                                        int32_t width, int32_t height, uint32_t flags,
+                                        bool full_screen)
+{
+    if (full_screen) {
+        width = desktop.width;
+        height = desktop.height;
+    } else {
+        contents_bounds(&width, &height);
+    }
+    uint64_t frames = (flags & WM_FLAG_FLIP) ? 2 : 1;
+    uint64_t wanted = (uint64_t)width * (uint64_t)height * frames;
+    /* What the window gives up, and what it keeps beside the new buffer. */
+    uint64_t mine = 0, kept = 0;
+    if (replacing != NULL && replacing->client != NULL) {
+        /*
+         * The new buffer is made while the shown one is still mapped (it
+         * goes only when the program presents into the new one), so the
+         * window holds both at once. A resize already on its way becomes
+         * the shown buffer first (request_buffer sends one at a time), so
+         * the larger of the two is what stays beside the new one.
+         */
+        uint64_t shown = replacing->shown_memory != NULL
+            ? (uint64_t)replacing->shown.width * (uint64_t)replacing->shown.height * frames : 0;
+        uint64_t next = replacing->next_memory != NULL
+            ? (uint64_t)replacing->next.width * (uint64_t)replacing->next.height * frames : 0;
+        /* No bigger than it is: always allowed, even over a budget (the
+         * person maximized it); what it holds only goes down after. */
+        if (wanted <= shown)
+            return BUDGET_FITS;
+        mine = window_pixels(replacing);
+        kept = shown > next ? shown : next;
+    }
+    uint64_t used = client_window_pixels(c);
+    used = (used > mine ? used - mine : 0) + kept;
+    if (used + wanted > window_budget_pixels())
+        return BUDGET_PROGRAM;
+    if (system_client(c))
+        return BUDGET_FITS;
+    uint64_t account = account_window_pixels(c->uid);
+    account = (account > mine ? account - mine : 0) + kept;
+    if (account + wanted > account_budget_pixels())
+        return BUDGET_ACCOUNT;
+    return BUDGET_FITS;
+}
+
+bool window_slot_free(const struct client *c)
+{
+    int used = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        used += windows[i].used;
+    return used < (system_client(c) ? MAX_WINDOWS : MAX_WINDOWS - WINDOWS_RESERVED);
+}
+
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
                           uint32_t flags, const char *icon)
 {
-    if (stack_count >= MAX_WINDOWS)
+    if (stack_count >= MAX_WINDOWS || !window_slot_free(c))
         return NULL;
     struct window *w = NULL;
     for (int i = 0; i < MAX_WINDOWS && w == NULL; i++)
@@ -468,7 +626,7 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
         c->windows++;                   /* window_destroy takes it back */
     /* Two frames only for a program's window (the desktop's own draw
      * into their surfaces directly). */
-    w->flags = flags & (c != NULL ? WM_FLAGS_KNOWN : WM_FLAG_RESIZABLE);
+    w->flags = flags & (c != NULL ? WM_FLAGS_ALL : WM_FLAG_RESIZABLE);
     w->app = c != NULL ? app_of_process(c->pid) : -1;
     copy_title(w->title, title);
     /* The program's icon if it named one; else its catalog icon. */
@@ -478,12 +636,7 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
         w->icon = icon_get(w->app >= 0 ? apps[w->app].icon : "app");
 
     /* Never bigger than the screen allows. */
-    int32_t max_w = desktop.width - 2 * BORDER;
-    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
-    if (width > max_w) width = max_w;
-    if (height > max_h) height = max_h;
-    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
-    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    contents_bounds(&width, &height);
 
     /* Where: dialogs in the middle; others cascade from the top left. */
     struct gfx_rect f = frame_around(w, 0, 0, width, height);
@@ -546,6 +699,7 @@ void window_destroy(struct window *w)
             stack[i] = stack[i + 1];
         stack_count--;
     }
+    vkeys_window_gone(w);                   /* the dock given back, keys let go */
     if (w->client == NULL) {
         gfx_surface_free(&w->shown);
     } else {
@@ -569,10 +723,11 @@ void window_destroy(struct window *w)
     if (was_focused)
         focused = NULL;
     memset(w, 0, sizeof *w);
-    /* Focus goes to the top window that is still showing. */
+    /* Focus goes to the top window that is still showing (never to a
+     * no-focus one: the on-screen keyboard). */
     if (was_focused)
         for (int i = stack_count - 1; i >= 0; i--)
-            if (!stack[i]->minimized) {
+            if (!stack[i]->minimized && !(stack[i]->flags & WM_FLAG_NO_FOCUS)) {
                 window_activate(stack[i]);
                 break;
             }
@@ -602,6 +757,21 @@ bool window_contains(const struct window *w, int32_t x, int32_t y)
     return !w->minimized && gfx_rect_contains(hit_rect(w), x, y);
 }
 
+/* K784: the docked on-screen keyboard stays above every other window,
+ * as the strip it lives in is the screen's and not a window's to cover.
+ * The slot a raised `w` belongs in: the top for a docked window; for any
+ * other, just under the docked ones above it (they are kept at the top). */
+static int top_slot(const struct window *w)
+{
+    int to = stack_count - 1;
+    if (w->docked)
+        return to;
+    for (int i = stack_count - 1; i >= 0 && (stack[i]->docked || stack[i] == w); i--)
+        if (stack[i] != w)
+            to--;
+    return to < 0 ? 0 : to;
+}
+
 void window_activate(struct window *w)
 {
     /* While the root dialog is up, it is the one window that may be
@@ -610,10 +780,15 @@ void window_activate(struct window *w)
     struct window *root = portal_root_window();
     if (root != NULL)
         w = root;
+    /* A WM_FLAG_NO_FOCUS window (the on-screen keyboard, vkeys.c) is
+     * raised and shown, but the keys stay where they are: clicking it
+     * types into the window one is working in. */
+    bool takes_keys = !(w->flags & WM_FLAG_NO_FOCUS);
     /* Already the visible, topmost, focused window (the usual case for a
      * click inside the window one is working in): nothing changes, so
      * nothing - the taskbar especially - needs repainting. */
-    if (!w->minimized && focused == w && stack_count > 0 && stack[stack_count - 1] == w)
+    if (!w->minimized && (focused == w || !takes_keys) && stack_count > 0 &&
+        stack[top_slot(w)] == w)
         return;
     bool restored = w->minimized;
     if (w->minimized) {
@@ -628,13 +803,19 @@ void window_activate(struct window *w)
     for (int i = 0; i < stack_count; i++)
         if (stack[i] == w)
             at = i;
-    if (at >= 0 && at != stack_count - 1) {
-        for (int i = at; i + 1 < stack_count; i++)
-            stack[i] = stack[i + 1];
-        stack[stack_count - 1] = w;
+    int to = top_slot(w);
+    if (at >= 0 && at != to) {
+        if (at < to)
+            for (int i = at; i < to; i++)
+                stack[i] = stack[i + 1];
+        else                            /* a new window above the dock */
+            for (int i = at; i > to; i--)
+                stack[i] = stack[i - 1];
+        stack[to] = w;
         window_damage(w);
     }
-    set_focus(w);
+    if (takes_keys)
+        set_focus(w);
     bar_changed();
 }
 
@@ -668,7 +849,7 @@ void window_minimize(struct window *w)
     if (focused == w) {
         struct window *next = NULL;
         for (int i = stack_count - 1; i >= 0 && next == NULL; i--)
-            if (!stack[i]->minimized)
+            if (!stack[i]->minimized && !(stack[i]->flags & WM_FLAG_NO_FOCUS))
                 next = stack[i];
         set_focus(next);
     }
@@ -719,6 +900,8 @@ void windows_refit(const struct gfx_rect *contents)
         struct gfx_rect f;
         if (w->fullscreen) {
             f = gfx_rect_make(0, 0, desktop.width, desktop.height);
+        } else if (w->docked) {
+            f = vkeys_dock_rect(layout_base_work());   /* the strip under the work area */
         } else if (w->maximized) {
             f = area;
         } else if (w->snapped) {
@@ -743,7 +926,7 @@ void windows_refit(const struct gfx_rect *contents)
 
 void window_toggle_maximize(struct window *w)
 {
-    if (!has_maximize(w) || w->fullscreen)
+    if (!has_maximize(w) || w->fullscreen || w->docked)
         return;
     if (w->maximized) {
         w->maximized = false;
@@ -811,8 +994,9 @@ void window_restore(struct window *w)
     send_state(w, WM_EV_VISIBLE, true);
     window_damage(w);
     winlist_changed(w, WM_CHANGE_RESTORED);
-    /* Nothing had the focus (everything was minimized): it takes it. */
-    if (window_active() == NULL)
+    /* Nothing had the focus (everything was minimized): it takes it -
+     * unless it never takes the keys (WM_FLAG_NO_FOCUS). */
+    if (window_active() == NULL && !(w->flags & WM_FLAG_NO_FOCUS))
         set_focus(w);
     bar_changed();
 }
@@ -830,7 +1014,7 @@ void window_restore(struct window *w)
  */
 void window_set_fullscreen(struct window *w, bool on)
 {
-    if (w->client == NULL || !resizable(w) || w->fullscreen == on)
+    if (w->client == NULL || !resizable(w) || w->fullscreen == on || w->docked)
         return;
     window_damage(w);
     if (on) {
@@ -849,15 +1033,10 @@ void window_set_fullscreen(struct window *w, bool on)
 
 void window_set_content_size(struct window *w, int32_t width, int32_t height)
 {
-    if (w->client == NULL || w->maximized || w->snapped || w->fullscreen)
+    if (w->client == NULL || w->maximized || w->snapped || w->fullscreen || w->docked)
         return;
     /* The same bounds as a new window (window_new). */
-    int32_t max_w = desktop.width - 2 * BORDER;
-    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
-    if (width > max_w) width = max_w;
-    if (height > max_h) height = max_h;
-    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
-    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    contents_bounds(&width, &height);
     struct gfx_rect f = frame_around(w, w->frame.x, w->frame.y, width, height);
     /* Keep it on the screen: move it left or up if it now runs off. */
     if (f.x + f.w > desktop.width)
@@ -1182,7 +1361,24 @@ void window_draw(struct gfx_surface *s, const struct window *w)
         return;
     if (gfx_rect_empty(gfx_rect_intersect(window_bounds(w), s->clip)))
         return;                         /* nothing of it in this repaint */
-    if (w->fullscreen) {
+    if (w->bare) {
+        /* Its own edge: a shadow under each part, then the contents
+         * blended (the corners and gaps are see-through). */
+        bool active = w == window_active();
+        for (int i = 0; i < w->bare_part_count && i < 2; i++) {
+            struct gfx_rect sh = w->bare_parts[i];
+            sh.x += w->frame.x;
+            sh.y += w->frame.y + SHADOW_OFFSET;
+            gfx_draw_shadow(s, sh, w->bare_radius, SHADOW_BLUR,
+                            gfx_rgba(0, 0, 0, active ? 0x90 : 0x58));
+        }
+        if (w->shown.pixels != NULL)
+            gfx_blend(s, w->frame.x, w->frame.y, &w->shown,
+                      gfx_rect_intersect(gfx_surface_rect(&w->shown),
+                                         gfx_rect_make(0, 0, w->frame.w, w->frame.h)), 255);
+        return;
+    }
+    if (frameless(w)) {
         draw_contents(s, w, w->frame);  /* nothing round it */
         return;
     }
@@ -1380,11 +1576,11 @@ static void window_menu_chosen(int index, void *context)
 static void open_window_menu(struct window *w, int32_t x, int32_t y)
 {
     struct menu_item items[] = {
-        { "Restore", !w->maximized || !has_maximize(w), false },
-        { "Minimize", !has_minimize(w), false },
-        { "Maximize", w->maximized || !has_maximize(w), false },
-        { NULL, false, false },
-        { "Close            Alt+F4", false, true },
+        { .label = "Restore", .disabled = !w->maximized || !has_maximize(w) },
+        { .label = "Minimize", .disabled = !has_minimize(w) },
+        { .label = "Maximize", .disabled = w->maximized || !has_maximize(w) },
+        { .label = NULL },
+        { .label = "Close", .bold = true, .keys = "Alt+F4" },
     };
     menu_open(x, y, false, items, 5, window_menu_chosen, (void *)(uintptr_t)w->id);
 }
@@ -1511,6 +1707,13 @@ bool windows_pointer(const struct input_event *e)
     bool any_down = (e->changed & e->buttons) != 0;
     if (any_down)
         window_activate(w);
+    /* A bare window's body moves it, as a title bar would (asked before
+     * the drag starts: the window may change its size as it answers). */
+    if (part == PART_CONTENT && left_down && w->ops != NULL && w->ops->grab != NULL) {
+        struct gfx_rect c = window_content(w);
+        if (w->ops->grab(w, x - c.x, y - c.y))
+            part = PART_TITLE;
+    }
     if (part == PART_CONTENT) {
         window_send_pointer(w, e);
         if (any_down) {

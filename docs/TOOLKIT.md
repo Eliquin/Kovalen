@@ -454,7 +454,12 @@ system_choices` when something changed (and once right after
 window is resized by `WM_SET_SIZE`), reduce motion and the focus ring;
 an app that set its own `.theme` or `.scale` keeps them. Apps read the
 rest with `kui_get_choices(ui)` (Calendar's week start and date format,
-System Monitor's temperature unit). An app outside kui calls
+System Monitor's temperature unit). A width an app fixes in points at
+100% text grows with the text size through `kui_text_grown()`
+(`user/include/kui_textgrow.h`, K583): the width plus what its words
+grew, exactly the fixed width at 100% (Task Manager's buttons and
+columns, Music's buttons and sidebar, Calendar's view tabs, Kondensar's
+columns; Photos' bars grow with their two lines). An app outside kui calls
 `wm_system_choices()`, or `system_choices_load()` without a desktop.
 Settings shows only what takes effect today; the rest is reserved in the
 file's schema. Not yet following: the desktop's own panel and menus at
@@ -809,7 +814,7 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Photos | (imgview) | **its title changed**; frames paced by the screen for its zoom (`wm_window_animate`, read here first as an "opening animation": the old Photos had none; 1.2's `kui_frames` paces the zoom again since TK7's end) |
 | Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
 | Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
-| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment keeps kui's hairline (K572); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
+| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment kept kui's hairline (K572, fixed 25 December 2026: a template owns it); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
 | Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys; its scroll bar is kui 1.4's (`kui_scrollbar`) |
 | Kondensar | 1,400 | its title |
 | Keep your files (keepfiles) | 740 | moved (23 December 2026, TK7's end): reference pictures of its ten screens first, then kui; the window KUI_PERSON_ONLY, root's password in kui's system password box, the recovery key drawn by a painter (in no meaning tree) |
@@ -1083,6 +1088,14 @@ field at the struct's end: 1.0's 36-byte struct is still taken, as
   high-contrast theme: that is its look, not the person's setting), so
   an agent sees it too; an agent cannot turn it on
   or off (the High contrast switch is person-only, docs/AI.md 3.1).
+  The apps' custom painters that do (K582): Terminal's grid (the ground
+  WINDOW, text and cursor TEXT, the selection TEXT_SELECTION with
+  ON_ACCENT letters, find marks HOVER and FOCUS_RING; the 16 ANSI colours
+  are content and stay), System Monitor's history graphs (edge
+  CARD_BORDER, no see-through band or fill; the series colours stay) and
+  Paint's workspace (ground WINDOW, page edge CARD_BORDER) and
+  Calendar's all-day chips (the window's ground, an edge and a dot in the
+  event's colour, TEXT: 21:1; owner's choice, 25 December 2026).
 
 Every system surface follows, as they are kui windows: the file
 chooser, the root dialog, password fields, the desktop's dialogs, and
@@ -1117,9 +1130,8 @@ element that lets the wheel pass.
   wheel turn over it, so a tracked element covering a list's row or tile
   (Music's drag grip on a queue row) stopped the list scrolling there.
   With the flag the wheel goes on to the scroll container around it; the
-  element still gets its presses, drags and keys. `wheel-passes="true"`
-  is not offered in layout files yet: only C programs have tracked
-  elements. `KUI_FLAGS_KNOWN` grew to bit 15.
+  element still gets its presses, drags and keys. `KUI_FLAGS_KNOWN` grew
+  to bit 15. In the catalogue since 1.7 (`wheel-passes`, below).
 - **A list described again when it falls short.** `kui_list_open`
   works out the rows in sight from the last frame's size; after a
   resize, a scale change or wider tiles (more columns) the rows described
@@ -1131,7 +1143,6 @@ element that lets the wheel pass.
   ends in ` scroll=Y/MAX` (points; `0/0` when nothing scrolls), added at
   the end of the line as the tree's rules ask, so an agent knows whether
   the last item is in sight.
-
 Host checks in kui_core_test.c (`test_container_bar`: the near face and
 its partial repaint, the thumb dragged to the end with nothing chosen,
 the last tile in sight, the track paging back, a click left of the bar
@@ -1139,6 +1150,114 @@ reaching the tile, a wider list described again, no bar when nothing
 scrolls, a modal dialog over it, the wheel passing and not passing).
 Music's self-test scrolls every view to its end at 100% and 150% by the
 wheel, the bar and the End key. `kui_version_minor()` is 6.
+
+**Built in 1.7 (25 December 2026, a debt pass):** additions an agent and
+a designer need; nothing a 1.6 program uses changed.
+
+- **`wheel-passes` in the catalogue** (K683). `KUI_WHEEL_PASSES` is the
+  66th property, on every element that takes `track` (today the custom
+  element): the inspector (`kui_inspect`) and a designer's catalogue show
+  it, and the day a layout file or a Lua script can make a tracked
+  element it reads and writes `wheel-passes="true"` (`wheel_passes =
+  true` in Lua) with nothing more to add. Until then a file or a script
+  is refused it by name, as it is refused `track` (`<box> has no
+  property "wheel-passes"`).
+- **An agent sets a spin box by value** (K566, 25 December 2026).
+  `kui_act_value` takes a `KUI_SPINBOX` with a `.msg` as if the value
+  were typed and Enter pressed: clamped to `.min`-`.max` (a time picker
+  without a range to 00:00-23:59, in minutes) and, as typed text,
+  not moved onto `.step` (the step is the arrows' and chevrons'); the
+  message carries the caller's source and agent, the box shows it at
+  once, and the refusals are a slider's (disabled `-EPERM`, no `.msg`
+  `-ENOSYS`, person-only and the agent rules, past 32 bits `-ERANGE`,
+  a full queue `-ENOSPC`). The meaning tree says `actions=set,step` for
+  a spin box (it said `step` before; "set" is kui_act_value) and, as
+  before, `value=V/MIN-MAX`. System Monitor's amber band is set this
+  way in its self-test.
+- **A templated segment owns its edges** (K572, 25 December 2026). The
+  hairline kui draws between two unchosen segments (DEFAULT_LOOK batch
+  5) belongs to the built-in look: when either segment of the pair is
+  drawn by the program's own template (`.template_id`, `template=` in a
+  file), kui draws none there and the template decides. Built-in
+  segments draw exactly as before, so no picture changed.
+
+Host checks in kui_core_test.c (`test_spin_box_value`, the sample's
+spin box set by an agent, `test_segment_template_owns_hairline`),
+kui_layout_test.c (`test_wheel_passes`) and kuilua_test.c. System
+Monitor's self-test sets its amber band through `kui_act_value`.
+`kui_version_minor()` is 7.
+
+**Built in 1.8 (25 December 2026, for the Virtual Keyboard; docs/
+VKEYBOARD.md):** what an on-screen keyboard needs, and nothing an agent
+can reach.
+
+- **`kui_keyboard_window(app, msg)`** (in setup): the main window opens
+  with `WM_FLAG_NO_FOCUS` - a click on it never takes the keys from the
+  window the person types into - and `update` gets `msg` with
+  `KUI_WHAT_KEY_TARGET` (32) each time the desktop says where keys go or
+  why they don't (`.raw` a `struct wm_keys_info`, `.value` its reason).
+- **`kui_key_send(app, key, action)`**: one key (abi/input.h's code,
+  action 1 press, 0 release, 2 repeat), queued (`KUI_KEYS_QUEUED`, 64;
+  -EAGAIN past that) and sent on kui_run's next turn in order; -EPERM
+  without `kui_keyboard_window`. Whether it is typed is the desktop's
+  decision (wm/protocol.h "THE ON-SCREEN KEYBOARD").
+- **`kui_dock(app, points)`**: keep the bottom of the screen for the main
+  window (0: float again); **`kui_resize(app, w, h)`**: ask for a new
+  size of the main window in points (the Virtual Keyboard grows when its
+  number pad is shown).
+- Headless, nothing is sent: `kui_app_keys_take`, `kui_app_dock` and
+  `kui_app_resize_asked` hand a self-test what was asked.
+
+None of these is an element: an agent's action can't reach them, only
+the program's own code; the Virtual Keyboard makes every key
+`KUI_PERSON_ONLY` and sends a key only for the person's own pointer
+(`KUI_SOURCE_PERSON`). Host checks in kui_core_test.c
+(`test_keyboard_asks`: refused without the keyboard window, bad keys,
+the ring full and handed over in order, the dock and a size read back);
+the 1.0 record still holds. `kui_version_minor()` is 8.
+
+**Built in 1.9 (25 December 2026, for the Magnifier; docs/MAGNIFIER.md):**
+
+- **`kui_magnifier(app, msg)`** (in setup): `update` gets `msg` with
+  `KUI_WHAT_MAGNIFIER` (33) each time the desktop says what the lens
+  shows or why not (`.raw` a `struct wm_magnifier_info`, `.value` its
+  reason) - the answer to each ask, and Super+Esc taking it away.
+- **`kui_magnify(app, on, width, height, zoom_pct)`**: the lens on or
+  off with a view of width x height pixels (100-1200 x 60-900) at
+  100-3200 percent; sent on kui_run's next turn, only when it changed;
+  -EINVAL out of range, -EPERM without `kui_magnifier`. The desktop
+  draws the lens and listens only to the system's Magnifier.
+- Headless, nothing is sent: `kui_app_magnify_asked` hands a self-test
+  what was asked and its serial.
+
+Also in 1.9, for Snip (docs/SNIP.md):
+
+- **`kui_snipper(app, msg)`** (in setup): `update` gets `msg` with
+  `KUI_WHAT_SNIP` (34) for each snip's answer (`.raw` a `struct
+  wm_snip_info`: the result, the size and, when taken, the pixels -
+  valid only during update; `.value` the result).
+- **`kui_snip(app, mode, delay_s)`**: ask the desktop to let the person
+  snip (`KUI_SNIP_RECTANGLE`, `_WINDOW`, `_SCREEN`; 0-10 s); sent on
+  kui_run's next turn; -EINVAL, -EPERM without `kui_snipper`. The
+  desktop takes the picture only from the person's own drag or click,
+  and listens only to the system's Snip. Headless:
+  `kui_app_snip_asked`.
+
+Neither is an element: only the program's own code reaches them.
+
+1.10 (25 December 2026, for the Run box's recent commands):
+**`KUI_MARK_CLOCK`** (16), a clock face, "clock" in the catalogue.
+`kui_version_minor()` is 10.
+
+1.11 (25 December 2026, for the redesigned right-click menus): 23 line
+icons - `KUI_MARK_CUT`, `_COPY`, `_PASTE`, `_RENAME`, `_TRASH`, `_OPEN`,
+`_LIST`, `_ARCHIVE`, `_PATH`, `_PROPERTIES`, `_SHORTCUT`, `_DESKTOP`,
+`_STAR`, `_GRID`, `_SORT`, `_REFRESH`, `_UNDO`, `_NEW`, `_APPS`, `_GEAR`,
+`_TERMINAL`, `_FOLDER`, `_FILE` (named the same in the catalogue), drawn at
+a fixed 14 pt at any size; a menu item's `.mark` shows in its leading
+column (the menu-check slot); **`kui_mark_draw(surface, box, mark, color,
+scale)`** draws one outside kui (the desktop's own menus). Additions only;
+`kui_version_minor()` is 11.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
@@ -1435,6 +1554,95 @@ carries this into apps:
   root; a person changes their own password with `SYS_LOGIN
   LOGIN_PASSWORD` (the old one, then the new one), so no password is
   typed into a hidden terminal any more.
+  **Version 2 (K539)**: `struct login_root_run2` (abi/syscall.h; the
+  same call, told apart by its first word, so version 1's requests work
+  as before) has two jobs. `LOGIN_ROOT_JOB_LIST` is version 1's list.
+  `LOGIN_ROOT_JOB_PROGRAM` runs one program as root: Task Manager's Run
+  new task with "Create this task with administrative privileges" asks
+  for it (`WM_ROOT_RUN_PROGRAM`, the command line with the program's full
+  path). The dialog shows the exact program and each argument before the
+  password, and refuses at once, naming the rule, anything but a program
+  of the boot image: `/bin/NAME` (letters, digits, `-`, `_`, `.`, not
+  starting with `.`; no other folder, no `..`, no installed app) and not
+  the session's or the services' own (initk, securityk, sessionk,
+  accountk, netk, diskk, desktop, login, portalk;
+  `login_root_program_ok`). The owner decided (25 December 2026) that only a short
+  allow-list runs this way: Task Manager, Settings, Files, Disks, System
+  Monitor and the service and power tools (`taskmgr`, `settings`,
+  `files`, `disks`, `sysmon`, `service`, `power`, `reboot`,
+  `shutdown`); everything else is refused with that rule's own words
+  ("only Task Manager, Settings, Files, Disks, System Monitor and the
+  service and power tools can be run as administrator; use sudo in a
+  terminal for others") - so no interpreter, shell, su/sudo, file tool
+  or server. Their arguments are checked too: no test switch
+  (`--selftest...`, `--golden-out...`), none of Settings' app and
+  account switches (those are the dialog's own jobs), and no switch that
+  writes a file its argument names (`sysmon --report FILE`, `power
+  report [SECONDS] FILE`), and no command that only prints (`--json`,
+  `--print`, `--help`, `--preview`, `service list`/status/log, `power`
+  alone or `power report`): a root task has no output, so it is refused
+  up front, and a started command-line tool's answer says its output
+  isn't shown (use sudo in a terminal). The rules and their words are one table in
+  abi/syscall.h (`login_root_program_rule`, `login_root_arguments_rule`),
+  used by the kernel and portalk alike (and by Files and Settings run
+  as administrator, below). The dialog shows each argument in quotes (spaces at
+  its edges can't pass for another argument), checks each with the
+  kernel's own "shown as it is" rule (`login_root_text_shown_ok`: valid
+  UTF-8, no control, bidi or zero-width characters), and refuses a line
+  that would take more than 12 lines in its box (measured with the
+  body font as drawn); with a bigger text size the box scrolls, so the
+  whole command is always there to read. The kernel checks the same text rule
+  (rootrun.c `rootrun_request2_program`), then, as it opens the file,
+  that what it resolved is the boot image's read-only `/bin` itself
+  (`SPAWN_BOOT_IMAGE`, `exec_policy_boot_image`): a link or a mount
+  can't pass a different file off as one. It starts the program as root,
+  detached (nobody's child, its own group, no standard handles, working
+  folder `/`, root's own minimal environment - PATH, LANG, HOME, USER,
+  LOGNAME - never the caller's), and answers at once: 0 means started,
+  not finished; the dialog says the process number and that it is ended
+  in Task Manager. Every start and every refusal is in the security log
+  with the rule (a line the dialog refuses before asking is still sent
+  to the kernel, without a password, so the kernel refuses and logs it
+  itself); a start is logged whole - the program and every argument, in
+  parts of 40 bytes, so nothing is cut. The started program has no
+  terminal (`SPAWN_NO_TERMINAL`), not even the calling thread's. Agents can never ask for it (section 2.5 of docs/
+  AGENTS.md), and kui refuses every agent action in a window of a
+  program that runs as root (`agent_gate`; its meaning tree says
+  `agents=off`) - every window the runner puts on the screen
+  (`kui__app_on_screen`); a headless ui, as in a self-test, is the
+  program's own.
+  **What a root task may start (K539 final review, owner 25 December
+  2026)**: the kernel marks the dialog's program a *root task*
+  (`SPAWN_ROOT_TASK`, `struct process` `root_task`), every process it
+  starts inherits the mark, and nothing drops it. In every spawn path a
+  marked process may start only what the dialog itself could: a boot
+  image /bin program on the allow-list, under the argument rules
+  (proc/process.c `root_task_spawn_check`, the same abi/syscall.h
+  table); `files FOLDER` and `files --properties` pass, a shell, an
+  interpreter, Notepad, Kondensar or keepfiles do not (-EPERM, logged
+  whole with the rule). An ordinary root process (a service's child,
+  sudo's program) has no mark. A program reads its own mark
+  (`PROCESS_DETAIL_ROOT_TASK`; `process_is_root_task()` in kovalen.h),
+  and Task Manager, Files and Settings switch off what would start
+  anything else - Run new task, Add a startup app; opening programs and
+  other programs' files, Open with, Open terminal here, Compress,
+  Extract, Install; the licence viewer, Keep your files - saying "not
+  available in a program run as administrator; use sudo in a terminal"
+  (`ROOT_TASK_NOT_HERE`). **Every refusal is logged whole**: the rule,
+  the program and every argument in 40-byte parts
+  (`security_log_command`), a wrong password too; portalk hands each
+  refusal it makes before the password to the kernel as
+  `LOGIN_ROOT_JOB_REFUSED` (no password: never a try, never a start), so
+  the kernel logs it with its own rule (or the dialog's). Task Manager
+  leaves the dialog's rules to the dialog: a command it would refuse
+  goes there, is refused with the rule shown, and is logged. **Drags**:
+  the desktop delivers a drag only to windows of the source's account
+  (`wm_drag_may_see`), so a person's program can't hand paths to a
+  window run as root, and Files run as root refuses any drop but its
+  own drags. The clipboard is the person's alone already (the kernel's
+  `clipboard_may_use`); Files run as root also pastes only a clip root
+  itself set (`paste_refused_as_root`). What these root tools may
+  change, rather than start, is a known property (PLAN.md K751).
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
   draw (as the secure screen already has). The desktop draws it on the

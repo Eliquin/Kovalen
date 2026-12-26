@@ -165,18 +165,33 @@ KTEST(format_widths_are_capped)
  * text it checks to the byte. Each capture must hold exactly its owner's
  * text, NUL-terminated, never past its buffer (a canary after it), and
  * the state must end free.
+ *
+ * K671: the helpers used to run a fixed 3000 rounds each. On 4 CPUs under
+ * QEMU's TCG they used all of them up while this thread held the capture
+ * over its slow serial prints (it takes the capture again the moment it
+ * lets go), so no helper ever won and `won > 0` failed 3/3 - a test of
+ * the emulator's speed, not of the capture. Now the helpers race until
+ * this thread says stop, and this thread says it only after its own
+ * rounds AND after the helpers have won at least CAPTURE_HELPER_WINS
+ * captures with the capture otherwise free (or CAPTURE_SETTLE_MS have
+ * passed, which is then a real failure: a free capture nobody can take).
+ * Every round is still counted (won + refused == rounds).
  */
 #define CAPTURE_HELPERS     4
-#define CAPTURE_ROUNDS      3000
 #define CAPTURE_MAIN_ROUNDS 200
+#define CAPTURE_HELPER_WINS 256         /* won by the helpers before the end  */
+#define CAPTURE_SETTLE_MS   10000       /* ... at most this long, after ours  */
+#define CAPTURE_HELPER_MS   60000       /* a helper's own limit (never hang)  */
 #define CAPTURE_CANARY      0x5A
 
 struct capture_helper {
     unsigned index;
     char     text[32];
     char     canary[16];            /* must stay CAPTURE_CANARY */
-    uint64_t won, refused, bad;
+    uint64_t won, refused, bad, rounds; /* won and rounds: atomic (read live) */
 };
+
+static bool capture_stop;           /* atomic: the helpers end their race */
 
 static bool canary_intact(const char *canary, size_t size)
 {
@@ -191,9 +206,14 @@ static int capture_helper(void *argument)
     struct capture_helper *h = argument;
     char expected[32];
     ksnprintf(expected, sizeof expected, "k443 helper %u\n", h->index);
-    for (int round = 0; round < CAPTURE_ROUNDS; round++) {
-        if (round % 16 == 0)
+    uint64_t give_up = timer_uptime_ms() + CAPTURE_HELPER_MS;
+    for (uint64_t round = 0; !__atomic_load_n(&capture_stop, __ATOMIC_ACQUIRE); round++) {
+        if (round % 16 == 0) {
             thread_yield();             /* interleave on one CPU too */
+            if (timer_uptime_ms() >= give_up)
+                break;                  /* the main thread checks the count */
+        }
+        __atomic_store_n(&h->rounds, h->rounds + 1, __ATOMIC_RELAXED);
         if (!kprintf_capture(h->text, sizeof h->text)) {
             h->refused++;
             /* Refused: our buffer is empty, and the owner's capture may
@@ -202,8 +222,9 @@ static int capture_helper(void *argument)
                 h->bad++;
             continue;
         }
-        h->won++;
-        bool print = h->won % 64 == 1;  /* keep the serial log short */
+        uint64_t won = h->won + 1;
+        __atomic_store_n(&h->won, won, __ATOMIC_RELAXED);
+        bool print = won % 64 == 1;     /* keep the serial log short */
         if (print)
             kprintf("k443 helper %u\n", h->index);
         if (!kprintf_capture(NULL, 0))
@@ -214,6 +235,14 @@ static int capture_helper(void *argument)
             h->bad++;
     }
     return 0;
+}
+
+static uint64_t capture_helpers_won(const struct capture_helper *helpers)
+{
+    uint64_t won = 0;
+    for (unsigned i = 0; i < CAPTURE_HELPERS; i++)
+        won += __atomic_load_n(&helpers[i].won, __ATOMIC_RELAXED);
+    return won;
 }
 
 /* Starts a capture and ends without stopping it. */
@@ -228,6 +257,7 @@ KTEST(kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it)
 {
     static struct capture_helper helpers[CAPTURE_HELPERS];
     struct thread *threads[CAPTURE_HELPERS];
+    __atomic_store_n(&capture_stop, false, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < CAPTURE_HELPERS; i++) {
         memset(&helpers[i], 0, sizeof helpers[i]);
         helpers[i].index = i;
@@ -260,7 +290,15 @@ KTEST(kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it)
             main_bad++;
     }
 
-    uint64_t won = 0, refused = 0, bad = 0;
+    /* Our rounds are over: the capture is free now except for the
+     * helpers, so they must win some (K671). Then they stop. */
+    uint64_t settle_until = timer_uptime_ms() + CAPTURE_SETTLE_MS;
+    while (capture_helpers_won(helpers) < CAPTURE_HELPER_WINS &&
+           timer_uptime_ms() < settle_until)
+        thread_sleep_ms(1);
+    __atomic_store_n(&capture_stop, true, __ATOMIC_RELEASE);
+
+    uint64_t won = 0, refused = 0, bad = 0, rounds = 0;
     bool all_started = true;
     for (unsigned i = 0; i < CAPTURE_HELPERS; i++) {
         if (threads[i] == NULL) {
@@ -271,6 +309,7 @@ KTEST(kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it)
         won += helpers[i].won;
         refused += helpers[i].refused;
         bad += helpers[i].bad;
+        rounds += helpers[i].rounds;
     }
     kprintf("  kprintf_capture race: helpers won %lu, refused %lu; main won %lu\n",
             won, refused, main_won);
@@ -278,8 +317,8 @@ KTEST(kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it)
     KCHECK_EQ(main_bad, 0);
     KCHECK_EQ(main_starved, 0);
     KCHECK_EQ(bad, 0);
-    KCHECK_EQ(won + refused, (uint64_t)CAPTURE_HELPERS * CAPTURE_ROUNDS);
-    KCHECK(won > 0);
+    KCHECK_EQ(won + refused, rounds);
+    KCHECK(won >= CAPTURE_HELPER_WINS);
 
     /* The state ends free: nobody's capture to stop, and a new one works. */
     KCHECK(!kprintf_capture(NULL, 0));

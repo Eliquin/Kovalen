@@ -20,6 +20,14 @@ const char          *keymap_name(const struct keymap *map);
 const char          *keymap_description(const struct keymap *map);
 /* Does right Alt work as "AltGr" (a third level of characters)? */
 bool                 keymap_has_altgr(const struct keymap *map);
+/* What keypad "." types with Num Lock (',' on German, French, Spanish). */
+uint32_t             keymap_keypad_decimal(const struct keymap *map);
+/* What is printed on a key (the on-screen keyboard's labels, December
+ * 2026): the character at `level` (0 plain, 1 Shift, 2 AltGr, 3 Shift +
+ * AltGr), 0 for none or a bad key or level. A dead accent is given as its
+ * spacing character with *dead set (dead may be NULL). */
+uint32_t             keymap_level(const struct keymap *map, uint16_t key, unsigned level,
+                                  bool *dead);
 
 /* Remembers a DEAD KEY: an accent key (like ^ on a German keyboard) that
  * types nothing by itself, but changes the next letter: ^ then e = ê. */

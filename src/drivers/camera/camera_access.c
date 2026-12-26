@@ -117,9 +117,9 @@ size_t cam_apps(uint32_t viewer, struct camera_app *out, size_t max,
     return count;
 }
 
-int cam_set(uint32_t uid, const char *subject, bool deny)
+int cam_set(uint32_t uid, const char *subject, bool deny, bool by_person)
 {
-    return devaccess_set(&cam, uid, subject, deny);
+    return devaccess_set(&cam, uid, subject, deny, by_person);
 }
 
 size_t cam_format(const struct devaccess_entry *entries, size_t count, char *out, size_t size)
@@ -141,4 +141,9 @@ void cam_test_reset(bool keep)
 uint64_t cam_test_writes(void)
 {
     return devaccess_test_writes(&cam);
+}
+
+bool cam_test_save_pending(void)
+{
+    return devaccess_test_save_pending(&cam);
 }

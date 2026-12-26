@@ -90,6 +90,7 @@ static struct {
     enum mode        mode;
     bool             gone;              /* WM_EVENT_GONE was queued         */
     int32_t          screen_width, screen_height, work_height;
+    void            *snip_map;          /* the last snip's pixels (READ)   */
     struct wm_window windows[WM_WINDOWS_PER_PROGRAM];
 
     struct wm_event  queue[EVENT_QUEUE];/* events for the program           */
@@ -775,6 +776,11 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         if (w == NULL || size < (long)sizeof(struct wm_ev_input))
             break;
         e.input = ((const struct wm_ev_input *)data)->event;
+        /* The origin since December 2026: a key the on-screen keyboard
+         * typed (protocol.h); an older desktop's message is the device's. */
+        e.input_origin = size >= (long)sizeof(struct wm_ev_input_from)
+                       ? ((const struct wm_ev_input_from *)data)->origin
+                       : WM_INPUT_FROM_DEVICE;
         if (e.input.type == INPUT_EVENT_KEY)
             e.type = WM_EVENT_KEY;
         else if (e.input.type == INPUT_EVENT_POINTER)
@@ -948,6 +954,76 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
                                             .mode = WM_CHOOSE_SAVE, .handle = -1, .path = "" };
         if (e.choose.status > 0)
             e.choose.status = -EPROTO;
+        push_event(&e);
+        break;
+    }
+    case WM_EV_KEY_TARGET: {
+        /* The on-screen keyboard's answer (protocol.h): where its keys go,
+         * or why not. Only for one of our windows; texts made safe. */
+        const struct wm_ev_key_target *m = (const struct wm_ev_key_target *)data;
+        if (w == NULL || size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_KEY_TARGET;
+        e.keys.reason = m->reason < WM_KEYS_REASON_COUNT ? m->reason : WM_KEYS_NOT_KEYBOARD;
+        e.keys.modifiers = m->modifiers;
+        e.keys.refused_key = m->refused_key < KEY_COUNT ? m->refused_key : 0;
+        e.keys.dock_height = m->dock_height > 0 ? m->dock_height : 0;
+        copy_text(e.keys.title, m->title, sizeof e.keys.title);
+        copy_text(e.keys.text, m->text, sizeof e.keys.text);
+        push_event(&e);
+        break;
+    }
+    case WM_EV_MAGNIFIER: {
+        /* The Magnifier's answer (protocol.h): the lens as shown, or why
+         * not. Not about a window; texts made safe, values held. */
+        const struct wm_ev_magnifier *m = (const struct wm_ev_magnifier *)data;
+        if (size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_MAGNIFIER;
+        e.window = NULL;
+        e.magnifier.on = m->on != 0;
+        e.magnifier.reason = m->reason < WM_MAG_REASON_COUNT ? m->reason
+                                                             : WM_MAG_NOT_MAGNIFIER;
+        e.magnifier.width = m->width;
+        e.magnifier.height = m->height;
+        e.magnifier.zoom_pct = m->zoom_pct;
+        copy_text(e.magnifier.text, m->text, sizeof e.magnifier.text);
+        push_event(&e);
+        break;
+    }
+    case WM_EV_SNIP: {
+        /* Snip's answer (protocol.h, SNIP). The pixels are used only
+         * after the kernel said the memory holds them all; the previous
+         * snip's mapping goes (one kept, so a lost event leaks nothing). */
+        const struct wm_ev_snip *m = (const struct wm_ev_snip *)data;
+        if (size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_SNIP;
+        e.window = NULL;
+        e.snip.result = m->result < WM_SNIP_RESULT_COUNT ? m->result : WM_SNIP_NOT_SNIP;
+        e.snip.mode = m->mode < WM_SNIP_MODE_COUNT ? m->mode : WM_SNIP_RECTANGLE;
+        copy_text(e.snip.text, m->text, sizeof e.snip.text);
+        if (e.snip.result == WM_SNIP_OK) {
+            wm_snip_release();
+            void *pixels = NULL;
+            if (handle >= 0 && m->width >= 1 && m->width <= WM_SNIP_SIDE_MAX &&
+                m->height >= 1 && m->height <= WM_SNIP_SIDE_MAX) {
+                uint64_t bytes = (uint64_t)m->width * (uint64_t)m->height * 4u;
+                long have = shm_size(handle);
+                int err;
+                if (have > 0 && (uint64_t)have >= bytes)
+                    pixels = shm_map(handle, MAP_READ, &err);
+            }
+            if (pixels == NULL) {
+                e.snip.result = WM_SNIP_NO_MEMORY;  /* unusable: as none taken */
+                copy_text(e.snip.text, "the picture couldn't be read", sizeof e.snip.text);
+            } else {
+                wm.snip_map = pixels;
+                e.snip.pixels = pixels;
+                e.snip.width = m->width;
+                e.snip.height = m->height;
+            }
+        }
         push_event(&e);
         break;
     }
@@ -1559,6 +1635,107 @@ int wm_lock_screen(void)
     int err = port_send(server, &h, sizeof h, NO_HANDLE, 0);
     handle_close(server);
     return err;
+}
+
+/* ------------------------------------------- the on-screen keyboard -- */
+
+int wm_key_send(struct wm_window *w, uint32_t key, uint32_t action)
+{
+    if (w == NULL || !w->used || key == KEY_NONE || key >= KEY_COUNT ||
+        (action != KEY_ACTION_PRESS && action != KEY_ACTION_REPEAT &&
+         action != KEY_ACTION_RELEASE))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;                 /* the whole screen: no window to type into */
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_key_send m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_KEY_SEND;
+    m.header.window = w->id;
+    m.key = key;
+    m.action = action;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_window_dock(struct wm_window *w, int32_t height)
+{
+    if (w == NULL || !w->used || height < 0 || height > WM_WINDOW_MAX_SIDE ||
+        (height > 0 && height < WM_WINDOW_MIN_SIDE))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_dock m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_DOCK;
+    m.header.window = w->id;
+    m.height = height;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_keyboard_start(uint32_t how)
+{
+    if (how > WM_KEYBOARD_FLOATING)
+        return -EINVAL;
+    struct wm_keyboard_start m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_KEYBOARD_START;
+    m.how = how;
+    if (wm.mode == ON_DESKTOP)
+        return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    int server = port_lookup(WM_PORT_NAME);
+    if (server < 0)
+        return server;
+    int err = port_send(server, &m, sizeof m, NO_HANDLE, 0);
+    handle_close(server);
+    return err;
+}
+
+/* ------------------------------------------------------ the Magnifier -- */
+
+int wm_magnify(uint32_t on, int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    if (on > 1 || (on == 1 && (width < WM_MAG_WIDTH_MIN || width > WM_MAG_WIDTH_MAX ||
+                               height < WM_MAG_HEIGHT_MIN || height > WM_MAG_HEIGHT_MAX ||
+                               zoom_pct < WM_MAG_ZOOM_MIN || zoom_pct > WM_MAG_ZOOM_MAX)))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_magnify m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_MAGNIFY;
+    m.on = on;
+    m.width = width;
+    m.height = height;
+    m.zoom_pct = zoom_pct;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_snip(uint32_t mode, uint32_t delay_s)
+{
+    if (mode >= WM_SNIP_MODE_COUNT || delay_s > WM_SNIP_DELAY_MAX)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_snip m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_SNIP;
+    m.mode = mode;
+    m.delay_s = delay_s;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+void wm_snip_release(void)
+{
+    if (wm.snip_map != NULL)
+        memory_unmap(wm.snip_map);
+    wm.snip_map = NULL;
 }
 
 /* A pure pointer MOVE: no button changed, no wheel. */
@@ -2206,7 +2383,9 @@ int wm_ask_root(struct wm_window *window, uint32_t request, unsigned action,
 {
     if (request == 0 || argument == NULL || (window != NULL && !window->used))
         return -EINVAL;
-    bool install = action == WM_ROOT_INSTALL_APP;
+    /* An install's .kapp and a program's command line (K539) go as the
+     * start path; the other jobs' names in `name`. */
+    bool install = action == WM_ROOT_INSTALL_APP || action == WM_ROOT_RUN_PROGRAM;
     size_t length = install ? strlen(argument) : 0;
     if (length >= FILE_PATH_MAX)
         return -ENAMETOOLONG;

@@ -37,6 +37,7 @@
  * except what kui keeps (scroll positions, the keyboard's place).
  */
 #include "taskmgr.h"
+#include "kui_textgrow.h"
 
 #define TOP_H          48
 #define NAV_WIDE       200
@@ -214,7 +215,8 @@ static void top_bar(kui_ui *ui, int32_t w, int32_t nav_w)
                     .align_y = KUI_CENTER, .pad = { .left = 16 }, .gap = 10) {
                 kui_image(ui, KUI_KEY("logo"), .image = icon(ICON_APP_SYSTEM),
                           .width = KUI_FIXED(18), .height = KUI_FIXED(18));
-                kui_text(ui, "Task Manager", KUI_KEY("title"), .width = KUI_FIXED(130));
+                kui_text(ui, "Task Manager", KUI_KEY("title"),
+                         .width = KUI_FIXED(kui_text_grown(ui, KUI_F_BODY, "Task Manager", 130)));
                 kui_box(ui, .width = KUI_GROW);
                 kui_button(ui, "", KUI_KEY("close"), .variant = KUI_BUTTON_ICON,
                            .mark = KUI_MARK_CROSS, .width = KUI_FIXED(46),
@@ -281,25 +283,31 @@ static void header(kui_ui *ui, int32_t content_w)
 {
     int32_t header_w = content_w - 40;
     bool end = app.page == PAGE_PROCESSES;
+    /* The widths grow with the person's text size (K583); at 100% they
+     * are the reference pictures' own. */
+    int32_t end_w = kui_text_grown(ui, KUI_F_BODY, "End task", END_BUTTON_W);
+    int32_t run_w = kui_text_grown(ui, KUI_F_BODY, "Run new task", RUN_BUTTON_W);
+    int32_t speed_w = kui_text_grown(ui, KUI_F_BODY, speed_text(), SPEED_LABEL_W);
     /* Run new task shows when there is room for it beside End task. */
-    bool run = end && header_w - END_BUTTON_W - RUN_BUTTON_W - 24 >= 260;
-    int32_t label_right = end ? header_w - END_BUTTON_W - 12 - (run ? RUN_BUTTON_W + 12 : 0)
-                              : header_w;
+    bool run = end && header_w - end_w - run_w - 24 >= 260;
+    int32_t label_right = end ? header_w - end_w - 12 - (run ? run_w + 12 : 0) : header_w;
     bool speed = (app.page == PAGE_PROCESSES || app.page == PAGE_PERFORMANCE) &&
-                 label_right - SPEED_LABEL_W >= 200 && speed_text()[0] != '\0';
+                 label_right - speed_w >= 200 && speed_text()[0] != '\0';
     kui_row(ui, KUI_KEY("header"), .width = KUI_GROW, .height = KUI_FIXED(40),
             .align_y = KUI_CENTER, .pad = { .left = 24, .right = 16 }, .gap = 12) {
         kui_text(ui, page_names[app.page], KUI_KEY("title"), .width = KUI_GROW,
                  .font = KUI_FONT(KUI_F_TITLE));
         if (speed)
-            kui_text(ui, speed_text(), KUI_KEY("speed"), .width = KUI_FIXED(SPEED_LABEL_W),
+            kui_text(ui, speed_text(), KUI_KEY("speed"), .width = KUI_FIXED(speed_w),
                      .text_align = KUI_END,
                      .color = KUI_TOKEN(app.speed == SPEED_PAUSED ? KUI_C_WARNING
                                                                   : KUI_C_TEXT_3));
         if (run)
             kui_button(ui, "Run new task", KUI_KEY("run"), .template_id = end_template,
-                       .image = icon(ICON_RUN), .width = KUI_FIXED(RUN_BUTTON_W),
-                       .msg = MSG_RUN_TASK, .tooltip = "Start a program (Ctrl+N)");
+                       .image = icon(ICON_RUN), .width = KUI_FIXED(run_w),
+                       .msg = MSG_RUN_TASK, .flags = app.root_task ? KUI_DISABLED : 0,
+                       .tooltip = app.root_task ? "Run new task is " ROOT_TASK_NOT_HERE
+                                                : "Start a program (Ctrl+N)");
         if (end) {
             /* Enabled for a selected program that still runs; greyed out
              * with the reason otherwise. */
@@ -308,7 +316,7 @@ static void header(kui_ui *ui, int32_t content_w)
             static char why[96];
             bool enabled = action_allowed(ACT_END_TASK, &c, why, sizeof why);
             kui_button(ui, "End task", KUI_KEY("end"), .template_id = end_template,
-                       .image = icon(ICON_END_TASK), .width = KUI_FIXED(END_BUTTON_W),
+                       .image = icon(ICON_END_TASK), .width = KUI_FIXED(end_w),
                        .msg = MSG_END_TASK, .flags = enabled ? 0 : KUI_DISABLED,
                        .tooltip = enabled ? "End the selected program (Del)" : why);
         }

@@ -142,6 +142,7 @@ static enum group dropdown_group(enum dropdown d)
     case DROP_GROUP_CLIPBOARD:   return G_CLIPBOARD;
     case DROP_GROUP_TOOLS:       return G_TOOLS;
     case DROP_GROUP_BRUSHES:     return G_BRUSHES;
+    case DROP_GROUP_COLORS:      return G_COLORS;
     default:                     return G_COUNT;
     }
 }
@@ -157,6 +158,15 @@ static kui_id dropdown_parent_id(enum dropdown d)
     case DROP_TEXT_SIZE: return kui_child_id(items, kui_key_n("row", 1));
     default:            return items;
     }
+}
+
+/* A swatch in the folded Colours group's drop-down (K573). */
+kui_id ui_menu_swatch_id(int index)
+{
+    kui_id grid = kui_child_id(kui_child_id(dropdown_layer_id(), kui_key("palette")),
+                               kui_key("swatches"));
+    return kui_child_id(kui_child_id(grid, kui_key_n("row", (uint64_t)(index / 10))),
+                        kui_key_n("swatch", (uint64_t)index));
 }
 
 kui_id ui_dropdown_button_id(enum dropdown d)
@@ -805,10 +815,12 @@ static int32_t group_width(enum group g)
 }
 
 /* Which groups fold to one button so the ribbon fits `width` points:
- * brushes first, then shapes, tools, image and the clipboard (today's). */
+ * brushes first, then shapes, tools, image and the clipboard (today's),
+ * then the colours, whose palette moves into a drop-down (K573). */
 static void folding(int32_t width, bool folded[G_COUNT])
 {
-    static const enum group order[] = { G_BRUSHES, G_SHAPES, G_TOOLS, G_IMAGE, G_CLIPBOARD };
+    static const enum group order[] = { G_BRUSHES, G_SHAPES, G_TOOLS, G_IMAGE, G_CLIPBOARD,
+                                        G_COLORS };
     for (int g = 0; g < G_COUNT; g++)
         folded[g] = false;
     for (size_t round = 0; round <= sizeof order / sizeof order[0]; round++) {
@@ -868,6 +880,42 @@ static void tool_segment(kui_ui *ui, enum tool t)
                 .image_version = icons_version(), .tooltip = tool_tips[t], .name = tool_name(t));
 }
 
+/* The palette and the custom colours: 3 rows of 10 swatches (the
+ * Colours group, and its drop-down when the group is folded, K573). */
+static void swatch_grid(kui_ui *ui)
+{
+    kui_column(ui, KUI_KEY("swatches"), .gap = 2, .pad = { .top = 1 }) {
+        for (int r = 0; r < 3; r++)
+            kui_row(ui, .key = kui_key_n("row", (uint64_t)r), .gap = 2) {
+                for (int i = r * 10; i < r * 10 + 10; i++) {
+                    bool custom = i >= PALETTE_COUNT;
+                    int k = i - PALETTE_COUNT;
+                    bool there = !custom || k < app.custom_count;
+                    uint32_t c = custom ? (there ? app.custom[k] : 0) : palette[i];
+                    char name[32], hex[8];
+                    color_to_hex(c, hex);
+                    if (there)
+                        snprintf(name, sizeof name, "%s%s", custom ? "Custom colour " : "",
+                                 hex);
+                    else
+                        snprintf(name, sizeof name, "Custom colour %d (empty)", k + 1);
+                    kui_control_n(ui, KUI_SWATCH,
+                                  KUI_P(.key = kui_key_n("swatch", (uint64_t)i),
+                                        .template_id = swatch_template,
+                                        .width = KUI_FIXED(SWATCH),
+                                        .height = KUI_FIXED(SWATCH),
+                                        .background = there ? KUI_ARGB(c | 0xFF000000u)
+                                                            : (struct kui_color){ 0 },
+                                        .msg = MSG_SWATCH, .value = i,
+                                        .flags = (there ? 0 : KUI_DISABLED) | KUI_ASKS_MENU,
+                                        .tooltip = "Pick this colour (right-click: colour 2)",
+                                        .name = name),
+                                  NULL, 0);
+                }
+            }
+    }
+}
+
 static void group_content(kui_ui *ui, enum group g, bool folded)
 {
     if (folded) {
@@ -875,7 +923,7 @@ static void group_content(kui_ui *ui, enum group g, bool folded)
                                                          IC_BRUSH, IC_SHAPES, IC_SIZE, IC_WHEEL };
         static const enum dropdown folded_drop[G_COUNT] = {
             DROP_GROUP_CLIPBOARD, DROP_GROUP_IMAGE, DROP_GROUP_TOOLS, DROP_GROUP_BRUSHES,
-            DROP_GROUP_SHAPES, DROP_SIZE, DROP_NONE,
+            DROP_GROUP_SHAPES, DROP_SIZE, DROP_GROUP_COLORS,
         };
         drop_button(ui, group_names[g], folded_drop[g], big_template, folded_icons[g], FOLDED_W,
                     BIG_H, "The choices of this group", group_names[g]);
@@ -1020,36 +1068,7 @@ static void group_content(kui_ui *ui, enum group g, bool folded)
                 kui_box(ui, .width = KUI_FIXED(GAP));
         }
         kui_box(ui, .width = KUI_FIXED(6));
-        kui_column(ui, KUI_KEY("swatches"), .gap = 2, .pad = { .top = 1 }) {
-            for (int r = 0; r < 3; r++)
-                kui_row(ui, .key = kui_key_n("row", (uint64_t)r), .gap = 2) {
-                    for (int i = r * 10; i < r * 10 + 10; i++) {
-                        bool custom = i >= PALETTE_COUNT;
-                        int k = i - PALETTE_COUNT;
-                        bool there = !custom || k < app.custom_count;
-                        uint32_t c = custom ? (there ? app.custom[k] : 0) : palette[i];
-                        char name[32], hex[8];
-                        color_to_hex(c, hex);
-                        if (there)
-                            snprintf(name, sizeof name, "%s%s", custom ? "Custom colour " : "",
-                                     hex);
-                        else
-                            snprintf(name, sizeof name, "Custom colour %d (empty)", k + 1);
-                        kui_control_n(ui, KUI_SWATCH,
-                                      KUI_P(.key = kui_key_n("swatch", (uint64_t)i),
-                                            .template_id = swatch_template,
-                                            .width = KUI_FIXED(SWATCH),
-                                            .height = KUI_FIXED(SWATCH),
-                                            .background = there ? KUI_ARGB(c | 0xFF000000u)
-                                                                : (struct kui_color){ 0 },
-                                            .msg = MSG_SWATCH, .value = i,
-                                            .flags = (there ? 0 : KUI_DISABLED) | KUI_ASKS_MENU,
-                                            .tooltip = "Pick this colour (right-click: colour 2)",
-                                            .name = name),
-                                      NULL, 0);
-                    }
-                }
-        }
+        swatch_grid(ui);
         kui_box(ui, .width = KUI_FIXED(6));
         big_command(ui, "Edit", CMD_EDIT_COLORS, IC_WHEEL, 50, "Edit colours: mix any colour");
         break;
@@ -1191,6 +1210,20 @@ static void dropdown_menu(kui_ui *ui)
             drop_item(ui, &n, "Fill: none", MSG_FILL, STYLE_NONE, app.fill == STYLE_NONE, 0);
             drop_item(ui, &n, "Fill: solid (colour 2)", MSG_FILL, STYLE_SOLID,
                       app.fill == STYLE_SOLID, 0);
+            break;
+        case DROP_GROUP_COLORS:
+            /* The folded Colours group (K573): which slot the palette
+             * sets, the palette itself (Tab reaches it; a swatch picked
+             * closes the menu) and Edit colours. */
+            drop_item(ui, &n, "Colour 1 (draws)", MSG_SLOT, 0, app.active_color == 0, 0);
+            drop_item(ui, &n, "Colour 2 (eraser, fill, text background)", MSG_SLOT, 1,
+                      app.active_color == 1, 0);
+            kui_menu_separator(ui);
+            kui_column(ui, KUI_KEY("palette"), .pad = { 8, 4, 8, 4 }) {
+                swatch_grid(ui);
+            }
+            kui_menu_separator(ui);
+            drop_command(ui, &n, "Edit colours" ELLIPSIS, CMD_EDIT_COLORS);
             break;
         default:
             break;

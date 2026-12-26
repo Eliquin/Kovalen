@@ -35,6 +35,37 @@
  *   wmtest choose-gone   one Save, then nothing: the kernel test presses
  *                   Save and kills this program at once (K485: no
  *                   temporary file may be left behind)
+ *   wmtest fill N   opens small windows until refused, writes how many
+ *                   and the refusal to /tmp/wmtest-fill.N, and keeps them
+ *                   until /tmp/wmtest-fill.done exists
+ *   wmtest fill-big N   the same with flip windows as big as the screen
+ *                   allows (an account's budget: proc_test.c)
+ *   wmtest choose-full   with the desktop's table filled by programs: an
+ *                   Open, which the kernel test cancels (Esc) - the
+ *                   chooser's window must still open in the slots kept
+ *                   for the system's own (WINDOWS_RESERVED)
+ *   wmtest keys-target [NAME] / keys-start [now] / keys-stranger /
+ *          keys-fit FILE   the on-screen keyboard (src/proc/
+ *                   desktop_vkeyboard_test.c): a window that writes down
+ *                   every key it gets, with its origin, and every change
+ *                   of focus (NAME: its files are NAME.up, NAME.keys and
+ *                   NAME.done, for a second one run as root); asking the
+ *                   desktop for the docked keyboard after the person's
+ *                   key press in our window (now: at once, from the
+ *                   background - exit 4 if the desktop couldn't be
+ *                   reached); a program that is not the keyboard: refused
+ *                   a no-focus window, then its keys and dock asked
+ *                   through a plain window refused; and a window as big
+ *                   as it may be, which says its height (the dock's room)
+ *   wmtest keys-show minimize|restore   the keyboard's window, as the
+ *                   taskbar would (the dock's strip follows it)
+ *   wmtest mag-stranger   a program that is not the Magnifier asks for the
+ *                   lens (src/proc/desktop_magnifier_test.c): refused
+ *                   "not the Magnifier", the lens not shown (exit 3: not
+ *                   even connected, as an agent)
+ *   wmtest snip-stranger  a program that is not Snip asks for a snip
+ *                   (src/proc/desktop_snip_test.c): refused "not Snip",
+ *                   no capture (exit 3: not even connected, as an agent)
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -154,6 +185,219 @@ static int64_t create(int32_t w, int32_t h, uint32_t flags, uint32_t request)
     return -ETIMEDOUT;
 }
 
+/* WM_CREATE for a window the desktop may make smaller than asked (the
+ * screen): its id (> 0) and the contents' size it got, or the error. */
+static int64_t create_any(int32_t w, int32_t h, uint32_t flags, uint32_t request,
+                          int32_t *got_w, int32_t *got_h)
+{
+    struct wm_create c;
+    memset(&c, 0, sizeof c);
+    c.header.type = WM_CREATE;
+    c.request = request;
+    c.width = w;
+    c.height = h;
+    c.flags = flags;
+    strlcpy(c.title, "budget window", sizeof c.title);
+    send(&c, sizeof c);
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    uint64_t deadline = uptime_ms() + ANSWER_MS;
+    while (uptime_ms() < deadline) {
+        long n = receive(data, &info, deadline - uptime_ms());
+        if (n <= 0)
+            break;
+        const struct wm_header *hd = (const struct wm_header *)data;
+        if (info.handle >= 0)
+            handle_close(info.handle);  /* the buffer: not drawn into here */
+        if (hd->type == WM_EV_CREATED && n == sizeof(struct wm_ev_created) &&
+            ((const struct wm_ev_created *)data)->request == request) {
+            *got_w = ((const struct wm_ev_created *)data)->width;
+            *got_h = ((const struct wm_ev_created *)data)->height;
+            return hd->window;
+        }
+        if (hd->type == WM_EV_FAILED && n == sizeof(struct wm_ev_failed) &&
+            ((const struct wm_ev_failed *)data)->request == request)
+            return ((const struct wm_ev_failed *)data)->error;
+    }
+    return -ETIMEDOUT;
+}
+
+/*
+ * 10. A program's window budget (protocol.h, WM_PROGRAM_SCREENS): with
+ * every window closed, flip windows as big as the screen allows (two
+ * frames each) are made until the next would hold more pixels than the
+ * budget - that one is -EDQUOT, exactly there - and a small one that
+ * still fits is made after it. A WM_SET_SIZE that would pass the budget
+ * changes nothing (no new buffer comes); within it, it does.
+ */
+static void budget_test(int32_t screen_w, int32_t screen_h, int64_t *open, size_t open_count)
+{
+    for (size_t i = 0; i < open_count; i++) {
+        if (open[i] <= 0)
+            continue;
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)open[i] };
+        send(&close_it, sizeof close_it);
+    }
+    const uint64_t budget = (uint64_t)WM_PROGRAM_SCREENS * (uint64_t)screen_w * (uint64_t)screen_h;
+    int64_t made[WM_WINDOWS_PER_PROGRAM];
+    size_t count = 0;
+    uint64_t used = 0;
+    bool refused = false;
+    while (count < WM_WINDOWS_PER_PROGRAM && !refused) {
+        int32_t w = 0, h = 0;
+        int64_t id = create_any(WM_WINDOW_MAX_SIDE, WM_WINDOW_MAX_SIDE,
+                                WM_FLAG_FLIP | WM_FLAG_RESIZABLE, 100 + (uint32_t)count, &w, &h);
+        if (id == -EDQUOT) {
+            refused = true;
+            break;
+        }
+        CHECK(id > 0 && w > 0 && h > 0 && w <= screen_w && h <= screen_h);
+        if (id <= 0)
+            return;
+        made[count++] = id;
+        used += 2ull * (uint64_t)w * (uint64_t)h;
+        CHECK(used <= budget);
+    }
+    /* Refused, and only because the next would not have fitted: a window
+     * the screen's size, less its frame, is more than half a screen. */
+    CHECK(refused);
+    CHECK(count >= 2 && count < WM_WINDOWS_PER_PROGRAM);
+    printf("wmtest: window budget: %u big flip windows (%llu of %llu pixels), the next -EDQUOT\n",
+           (unsigned)count, (unsigned long long)used, (unsigned long long)budget);
+    /* A small one still fits (64 x 64 x 1 frame), unless what is left is
+     * smaller than that. */
+    int32_t w = 0, h = 0;
+    int64_t small = create_any(WM_WINDOW_MIN_SIDE, WM_WINDOW_MIN_SIDE, WM_FLAG_RESIZABLE, 140, &w, &h);
+    if (budget - used >= (uint64_t)WM_WINDOW_MIN_SIDE * WM_WINDOW_MIN_SIDE) {
+        CHECK(small > 0);
+    } else {
+        CHECK(small == -EDQUOT);
+    }
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    if (small > 0) {
+        /* Grown to the screen's size: more than is left - not done. */
+        struct wm_set_size grow = { { WM_SET_SIZE, (uint32_t)small }, WM_WINDOW_MAX_SIDE,
+                                    WM_WINDOW_MAX_SIDE };
+        send(&grow, sizeof grow);
+        long n = expect(WM_EV_RESIZE, data, &info, SILENCE_MS);
+        CHECK(n == 0);
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+        /* Full screen: the same. */
+        struct wm_fullscreen full = { { WM_FULLSCREEN, (uint32_t)small }, 1, 0 };
+        send(&full, sizeof full);
+        n = expect(WM_EV_RESIZE, data, &info, SILENCE_MS);
+        CHECK(n == 0);
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+    }
+    /* One big window gone: the small one may grow to a screen's size now
+     * (one frame, in the room of two). */
+    if (count > 0 && small > 0) {
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)made[--count] };
+        send(&close_it, sizeof close_it);
+        struct wm_set_size grow = { { WM_SET_SIZE, (uint32_t)small }, WM_WINDOW_MAX_SIDE,
+                                    WM_WINDOW_MAX_SIDE };
+        send(&grow, sizeof grow);
+        long n = expect(WM_EV_RESIZE, data, &info, ANSWER_MS);
+        CHECK(n == sizeof(struct wm_ev_resize));
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+    }
+    /* All gone again, for the next step. */
+    for (size_t i = 0; i < count; i++) {
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)made[i] };
+        send(&close_it, sizeof close_it);
+    }
+    if (small > 0) {
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)small };
+        send(&close_it, sizeof close_it);
+    }
+}
+
+/*
+ * 11. A resize's new buffer is made while the shown one is still mapped
+ * (until the program presents into the new one), so a bigger window
+ * costs its old pixels AND its new ones for a while. Big flip windows
+ * fill the budget but for R pixels; a 64 x 64 flip window (8192 pixels)
+ * goes in, then grows to a size whose two frames are more than R less
+ * its own 8192 but no more than R: that would pass the budget while both
+ * buffers are mapped, so it is not done (no resize comes). One that
+ * fits beside the old buffer is.
+ */
+static void budget_overshoot_test(int32_t screen_w, int32_t screen_h)
+{
+    const uint64_t budget = (uint64_t)WM_PROGRAM_SCREENS * (uint64_t)screen_w * (uint64_t)screen_h;
+    int64_t made[WM_WINDOWS_PER_PROGRAM];
+    size_t count = 0;
+    uint64_t used = 0;
+    int32_t max_w = 0, max_h = 0;
+    while (count + 1 < WM_WINDOWS_PER_PROGRAM) {
+        int32_t w = 0, h = 0;
+        int64_t id = create_any(WM_WINDOW_MAX_SIDE, WM_WINDOW_MAX_SIDE,
+                                WM_FLAG_FLIP | WM_FLAG_RESIZABLE, 200 + (uint32_t)count, &w, &h);
+        if (id == -EDQUOT)
+            break;
+        CHECK(id > 0);
+        if (id <= 0)
+            return;
+        made[count++] = id;
+        max_w = w;
+        max_h = h;
+        used += 2ull * (uint64_t)w * (uint64_t)h;
+    }
+    const uint64_t area = (uint64_t)max_w * (uint64_t)max_h;
+    uint64_t left = budget - used;
+    if (left < 8192 + 2 * 4096 && count > 0) {
+        /* Too little room for the small window and a grow: one fewer. */
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)made[--count] };
+        send(&close_it, sizeof close_it);
+        left += 2 * area;
+    }
+    /* Two frames of w x h: more than left - 8192, at most left. */
+    int32_t want_w = 0, want_h = 0;
+    for (int32_t h = max_h; h >= WM_WINDOW_MIN_SIDE && want_w == 0; h--) {
+        uint64_t w = left / 2 / (uint64_t)h;
+        if (w > (uint64_t)max_w || w < WM_WINDOW_MIN_SIDE)
+            continue;
+        if (2 * w * (uint64_t)h + 8192 > left && w * (uint64_t)h > 4096) {
+            want_w = (int32_t)w;
+            want_h = h;
+        }
+    }
+    CHECK(want_w > 0);
+    int32_t w = 0, h = 0;
+    int64_t small = create_any(WM_WINDOW_MIN_SIDE, WM_WINDOW_MIN_SIDE,
+                               WM_FLAG_FLIP | WM_FLAG_RESIZABLE, 260, &w, &h);
+    CHECK(small > 0 && w == WM_WINDOW_MIN_SIDE && h == WM_WINDOW_MIN_SIDE);
+    if (small > 0 && want_w > 0) {
+        printf("wmtest: budget left %llu: 64 x 64 flip grown to %d x %d is not done\n",
+               (unsigned long long)left, want_w, want_h);
+        _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        struct wm_set_size grow = { { WM_SET_SIZE, (uint32_t)small }, want_w, want_h };
+        send(&grow, sizeof grow);
+        long n = expect(WM_EV_RESIZE, data, &info, SILENCE_MS);
+        CHECK(n == 0);
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+        /* Fitting beside its old 8192: done. */
+        int32_t fit_h = want_h;
+        int32_t fit_w = (int32_t)((left - 8192) / 2 / (uint64_t)fit_h);
+        if (fit_w > want_w)
+            fit_w = want_w;
+        if (fit_w > WM_WINDOW_MIN_SIDE && (uint64_t)fit_w * (uint64_t)fit_h > 4096) {
+            struct wm_set_size fit = { { WM_SET_SIZE, (uint32_t)small }, fit_w, fit_h };
+            send(&fit, sizeof fit);
+            n = expect(WM_EV_RESIZE, data, &info, ANSWER_MS);
+            CHECK(n == sizeof(struct wm_ev_resize));
+            if (n > 0 && info.handle >= 0)
+                handle_close(info.handle);
+        }
+    }
+}
+
 static int raw_mode(void)
 {
     server = port_lookup(WM_PORT_NAME);
@@ -186,6 +430,7 @@ static int raw_mode(void)
     CHECK(welcome->version == WM_PROTOCOL_VERSION);
     CHECK(welcome->screen_width > 0 && welcome->screen_height > 0);
     CHECK(welcome->work_height > 0 && welcome->work_height < welcome->screen_height);
+    const int32_t screen_w = welcome->screen_width, screen_h = welcome->screen_height;
 
     /* 3b. The person's choices follow the welcome (K481): whole, from the
      * desktop, and well formed. */
@@ -207,7 +452,8 @@ static int raw_mode(void)
     CHECK(create(-5, -5, 0, 3) == -EINVAL);
     CHECK(create(100, 100, 0x80, 4) == -EINVAL);
 
-    /* 6. Up to WM_WINDOWS_PER_PROGRAM windows, then -EMFILE. */
+    /* 6. Up to WM_WINDOWS_PER_PROGRAM windows (32: a document editor's
+     * documents, dialogs and tool windows), then -EMFILE. */
     int64_t ids[WM_WINDOWS_PER_PROGRAM];
     for (int i = 0; i < WM_WINDOWS_PER_PROGRAM; i++) {
         ids[i] = create(120 + i, 90 + i, i % 2 ? WM_FLAG_RESIZABLE : 0, 10 + (uint32_t)i);
@@ -341,8 +587,14 @@ static int raw_mode(void)
     /* 9. Closing one makes room for another; the desktop still works. */
     struct wm_header close_one = { WM_DESTROY, (uint32_t)ids[0] };
     send(&close_one, sizeof close_one);
-    CHECK(create(150, 100, 0, 40) > 0);
+    ids[0] = create(150, 100, 0, 40);
+    CHECK(ids[0] > 0);
     CHECK(create(150, 100, 0, 41) == -EMFILE);
+
+    /* 10. The budget of pixels (budget_test). */
+    budget_test(screen_w, screen_h, ids, WM_WINDOWS_PER_PROGRAM);
+    /* 11. A resize costs both buffers until it is drawn. */
+    budget_overshoot_test(screen_w, screen_h);
 
     /* Leaving without closing anything: the desktop must notice (our
      * port hangs up) and remove all our windows by itself. */
@@ -2010,15 +2262,83 @@ static bool kill_blocked(void)
     return false;
 }
 
+/* ------------------------------------------- the desktop's table full -- */
+
+#define FILL_FILE  "/tmp/wmtest-fill."
+#define FILL_DONE  "/tmp/wmtest-fill.done"
+
+static int fill_mode(const char *n, bool big)
+{
+    static struct wm_window *open[WM_WINDOWS_PER_PROGRAM];
+    int count = 0, err = 0;
+    while (count < WM_WINDOWS_PER_PROGRAM) {
+        struct wm_window *w = big
+            ? wm_window_open("wmtest fill", WM_WINDOW_MAX_SIDE, WM_WINDOW_MAX_SIDE,
+                             WM_FLAG_FLIP | WM_FLAG_RESIZABLE, "app", &err)
+            : wm_window_open("wmtest fill", 64, 64, 0, "app", &err);
+        if (w == NULL)
+            break;
+        open[count++] = w;
+        err = 0;
+    }
+    char path[48], text[48];
+    snprintf(path, sizeof path, FILL_FILE "%s", n);
+    snprintf(text, sizeof text, "%d %d", count, err);
+    write_file(path, text);
+    uint64_t deadline = uptime_ms() + 120000;
+    while (!exists(FILL_DONE) && uptime_ms() < deadline) {
+        struct wm_event e;
+        (void)wm_wait_event(&e, 100);   /* keep reading: never cut off as hung */
+    }
+    for (int i = 0; i < count; i++)
+        wm_window_close(open[i]);
+    return 0;
+}
+
+static int choose_full_mode(void)
+{
+    CHECK(wm_connect() == 0);
+    /* A program's window is refused now: only the kept slots are left. */
+    int err = 0;
+    struct wm_window *more = wm_window_open("wmtest one more", 64, 64, 0, "app", &err);
+    CHECK(more == NULL && err == -ENFILE);
+    if (more != NULL)
+        wm_window_close(more);
+    CHECK(wm_choose(NULL, 1, WM_CHOOSE_OPEN, "/tmp", "", "") == 0);
+    /* The chooser's window came up (portalk's, in the kept slots). */
+    static struct wm_window_entry list[160];
+    bool shown = false;
+    for (int tries = 0; tries < 50 && !shown; tries++) {
+        long n = wm_list_windows(list, 160);
+        for (long i = 0; i < n; i++)
+            shown |= strcmp(list[i].program, "portalk") == 0;
+        if (!shown)
+            sleep_ms(100);
+    }
+    CHECK(shown);
+    write_file(CHOOSE_STEP "1", "");    /* the kernel test presses Esc */
+    struct wm_event e;
+    bool got = wait_for(WM_EVENT_CHOSEN, &e, 30000);
+    CHECK(got);
+    if (got) {
+        CHECK(e.choose.request == 1 && e.choose.status == -ECANCELED);
+        if (e.choose.status != -ECANCELED)
+            printf("wmtest choose-full: the chooser said %s\n", error_name(e.choose.status));
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 /* `wmtest root ACTION ARGUMENT [delete]` (TK5c): ask the desktop for one
  * of the system's root jobs and wait for the person (the kernel test at
  * the keyboard). A second ask while the first is open is -EBUSY at once:
  * one root dialog at a time. After a cancel, asking again at once is
- * -EAGAIN (the desktop's back-off). Exits 0 done, 10 cancelled, 11 the job
- * failed, 12 anything else, 1 a check failed. */
+ * -EAGAIN (the desktop's back-off). Action 5 (K539) is a program to run as
+ * root, ARGUMENT its whole command line. Exits 0 done, 10 cancelled, 11
+ * the job failed, 13 refused by a rule (-EPERM), 12 anything else, 1 a
+ * check failed. */
 static int root_mode(const char *action_text, const char *argument, bool option)
 {
-    if (action_text[0] < '1' || action_text[0] > (char)('0' + WM_ROOT_DELETE_ACCOUNT) ||
+    if (action_text[0] < '1' || action_text[0] > (char)('0' + WM_ROOT_RUN_PROGRAM) ||
         action_text[1] != '\0')
         return 2;
     unsigned action = (unsigned)(action_text[0] - '0');
@@ -2090,7 +2410,8 @@ static int root_mode(const char *action_text, const char *argument, bool option)
     wm_window_close(w);
     if (failures > 0)
         return 1;
-    return status == 0 ? 0 : status == -ECANCELED ? 10 : status == -EIO ? 11 : 12;
+    return status == 0 ? 0 : status == -ECANCELED ? 10 : status == -EIO ? 11 :
+           status == -EPERM ? 13 : 12;
 }
 
 /* `wmtest choose-gone` (K485): ask for one Save in CHOOSE_GONE_DIR, tell
@@ -2221,6 +2542,258 @@ static int choose_mode(void)
     return failures == 0 ? 0 : 1;
 }
 
+/* ------------------------------------------------ the on-screen keyboard -- */
+
+#define KEYS_TARGET_FILE "/tmp/vk.target"   /* keys-target's window id     */
+#define KEYS_LOG_FILE    "/tmp/vk.keys"     /* what it got, a line each    */
+#define KEYS_DONE_FILE   "/tmp/vk.done"     /* the kernel test is finished */
+
+static void append_line(const char *path, const char *line)
+{
+    int f = file_open(path, FILE_WRITE | FILE_CREATE | FILE_APPEND);
+    CHECK(f >= 0);
+    if (f >= 0) {
+        CHECK(file_write(f, line, strlen(line)) == (long)strlen(line));
+        handle_close(f);
+    }
+}
+
+/* A window that takes the keys and writes each one down as "key KEY
+ * ACTION CODEPOINT ORIGIN", and "focus 0/1" when that changes. `name`
+ * NULL: the kernel test's usual files; else NAME.up, .keys and .done. */
+static int keys_target_mode(const char *name)
+{
+    char up[128], log[128], done[128];
+    if (name == NULL) {
+        strlcpy(up, KEYS_TARGET_FILE, sizeof up);
+        strlcpy(log, KEYS_LOG_FILE, sizeof log);
+        strlcpy(done, KEYS_DONE_FILE, sizeof done);
+    } else if (snprintf(up, sizeof up, "%s.up", name) >= (int)sizeof up ||
+               snprintf(log, sizeof log, "%s.keys", name) >= (int)sizeof log ||
+               snprintf(done, sizeof done, "%s.done", name) >= (int)sizeof done) {
+        printf("wmtest keys-target: name too long\n");
+        return 1;
+    }
+    struct wm_window *w = plain_window("wmtest keys target", 480, 300);
+    if (w == NULL)
+        return 1;
+    char text[64];
+    snprintf(text, sizeof text, "%u", wm_window_id(w));
+    write_file(up, text);
+    uint64_t deadline = uptime_ms() + 240000;
+    while (!exists(done) && uptime_ms() < deadline) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1)
+            continue;
+        if (e.type == WM_EVENT_KEY) {
+            snprintf(text, sizeof text, "key %u %u %u %u\n", (unsigned)e.input.key,
+                     (unsigned)e.input.action, (unsigned)e.input.codepoint,
+                     (unsigned)e.input_origin);
+            append_line(log, text);
+        } else if (e.type == WM_EVENT_FOCUS) {
+            append_line(log, e.on ? "focus 1\n" : "focus 0\n");
+        } else if (e.type == WM_EVENT_RESIZE) {
+            gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x60, 0x90));
+            wm_window_present(w, NULL, 0);
+        } else if (e.type == WM_EVENT_GONE) {
+            break;
+        }
+    }
+    CHECK(exists(done));
+    wm_window_close(w);
+    return failures > 0;
+}
+
+#define KEYS_START_UP "/tmp/vk.start.up"    /* keys-start's window is open */
+
+/* Ask the desktop for the on-screen keyboard, docked: as Settings does,
+ * from our window right after the person pressed a key in it (the
+ * kernel test taps one once KEYS_START_UP is there) - or, `now`, at once
+ * from the background, which the desktop must refuse. */
+static int keys_start_mode(bool now)
+{
+    CHECK(wm_keyboard_start(3) == -EINVAL);
+    if (now) {
+        int r = wm_keyboard_start(WM_KEYBOARD_DOCKED);
+        printf("wmtest keys-start now: %s\n", r == 0 ? "sent" : error_name(r));
+        return r == 0 ? (failures > 0) : 4;
+    }
+    struct wm_window *w = plain_window("wmtest keys start", 300, 160);
+    if (w == NULL)
+        return 1;
+    write_file(KEYS_START_UP, "up");
+    bool asked = false;
+    uint64_t deadline = uptime_ms() + 20000;
+    while (!asked && uptime_ms() < deadline) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1)
+            continue;
+        if (e.type == WM_EVENT_KEY && e.input.action == KEY_ACTION_PRESS &&
+            e.input_origin == 0) {
+            CHECK(wm_keyboard_start(WM_KEYBOARD_DOCKED) == 0);
+            asked = true;
+        }
+    }
+    CHECK(asked);
+    wm_window_close(w);
+    return failures > 0;
+}
+
+/* Not the keyboard: a no-focus window is refused us (-EPERM: only the
+ * genuine keyboard may have one), and keys sent through a plain window
+ * of ours, and the dock asked for, must be refused with "not the
+ * keyboard" (WM_EVENT_KEY_TARGET), the window keeping no dock. Exit 0:
+ * all so; 3: no window could be opened at all (an agent can't reach the
+ * desktop; the kernel test says which it expects). */
+static int keys_stranger_mode(void)
+{
+    int err = 0;
+    struct wm_window *w = wm_window_open("wmtest keys stranger", 200, 120, WM_FLAG_NO_FOCUS,
+                                         "app", &err);
+    if (w != NULL) {
+        printf("wmtest keys-stranger: a no-focus window was given to a stranger\n");
+        CHECK(false);
+        wm_window_close(w);
+        return 1;
+    }
+    printf("wmtest keys-stranger: no-focus window refused: %s\n", error_name(err));
+    if (err != -EPERM)
+        return 3;                       /* not even connected (an agent) */
+    w = wm_window_open("wmtest keys stranger", 200, 120, 0, "app", &err);
+    if (w == NULL) {
+        printf("wmtest keys-stranger: no window: %s\n", error_name(err));
+        return 1;
+    }
+    gfx_clear(wm_window_surface(w), gfx_rgb(0x90, 0x30, 0x30));
+    CHECK(wm_window_present(w, NULL, 0) == 0);
+    write_file(KEYS_TARGET_FILE ".stranger", "up");
+    int refusals = 0, docks = 0, keys = 0;
+    CHECK(wm_key_send(w, KEY_Q, KEY_ACTION_PRESS) == 0);
+    CHECK(wm_key_send(w, KEY_Q, KEY_ACTION_RELEASE) == 0);
+    CHECK(wm_window_dock(w, 200) == 0);
+    uint64_t deadline = uptime_ms() + 6000;
+    while (uptime_ms() < deadline && !exists(KEYS_DONE_FILE ".stranger")) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1)
+            continue;
+        if (e.type == WM_EVENT_KEY_TARGET) {
+            CHECK(e.keys.reason == WM_KEYS_NOT_KEYBOARD);
+            CHECK(e.keys.dock_height == 0);
+            CHECK(strstr(e.keys.text, "Virtual Keyboard") != NULL);
+            if (e.keys.reason == WM_KEYS_NOT_KEYBOARD)
+                refusals++;
+            docks += e.keys.dock_height != 0;
+        } else if (e.type == WM_EVENT_KEY) {
+            keys++;                     /* its own refused sends never come back */
+        }
+    }
+    printf("wmtest keys-stranger: %d refusals, %d docks, %d keys\n", refusals, docks, keys);
+    CHECK(refusals >= 1);
+    CHECK(docks == 0);
+    CHECK(keys == 0);
+    wm_window_close(w);
+    return failures > 0;
+}
+
+/* The Magnifier's lens asked for by a program that isn't the system's
+ * Magnifier: the desktop answers with the rule, and shows nothing. */
+static int mag_stranger_mode(void)
+{
+    int err = 0;
+    struct wm_window *w = wm_window_open("wmtest mag stranger", 200, 120, 0, "app", &err);
+    if (w == NULL) {
+        printf("wmtest mag-stranger: no window: %s\n", error_name(err));
+        return 3;                       /* not even connected (an agent) */
+    }
+    gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x30, 0x90));
+    CHECK(wm_window_present(w, NULL, 0) == 0);
+    CHECK(wm_magnify(1, 400, 250, 400) == 0);
+    CHECK(wm_magnify(1, 99, 250, 400) == -EINVAL);  /* the library holds the range too */
+    int answers = 0;
+    uint64_t deadline = uptime_ms() + 6000;
+    while (uptime_ms() < deadline && answers == 0) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1 || e.type != WM_EVENT_MAGNIFIER)
+            continue;
+        answers++;
+        printf("wmtest mag-stranger: on %u, reason %u: %s\n", (unsigned)e.magnifier.on,
+               (unsigned)e.magnifier.reason, e.magnifier.text);
+        CHECK(e.magnifier.on == 0);
+        CHECK(e.magnifier.reason == WM_MAG_NOT_MAGNIFIER);
+        CHECK(strstr(e.magnifier.text, "Magnifier") != NULL);
+    }
+    CHECK(answers == 1);
+    wm_window_close(w);
+    return failures > 0;
+}
+
+/* A snip asked for by a program that isn't the system's Snip: the
+ * desktop answers with the rule, and no capture screen comes. */
+static int snip_stranger_mode(void)
+{
+    int err = 0;
+    struct wm_window *w = wm_window_open("wmtest snip stranger", 200, 120, 0, "app", &err);
+    if (w == NULL) {
+        printf("wmtest snip-stranger: no window: %s\n", error_name(err));
+        return 3;                       /* not even connected (an agent) */
+    }
+    gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x90, 0x30));
+    CHECK(wm_window_present(w, NULL, 0) == 0);
+    CHECK(wm_snip(WM_SNIP_RECTANGLE, 0) == 0);
+    CHECK(wm_snip(WM_SNIP_MODE_COUNT, 0) == -EINVAL);   /* the library holds the range */
+    CHECK(wm_snip(WM_SNIP_RECTANGLE, WM_SNIP_DELAY_MAX + 1) == -EINVAL);
+    int answers = 0;
+    uint64_t deadline = uptime_ms() + 6000;
+    while (uptime_ms() < deadline && answers == 0) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1 || e.type != WM_EVENT_SNIP)
+            continue;
+        answers++;
+        printf("wmtest snip-stranger: result %u: %s\n", (unsigned)e.snip.result, e.snip.text);
+        CHECK(e.snip.result == WM_SNIP_NOT_SNIP);
+        CHECK(e.snip.pixels == NULL && e.snip.width == 0);
+        CHECK(strstr(e.snip.text, "Snip") != NULL);
+    }
+    CHECK(answers == 1);
+    wm_window_close(w);
+    return failures > 0;
+}
+
+/* The on-screen keyboard's window minimized or restored, as the
+ * person's taskbar would (WM_WINDOW_ACTION; the same account may). */
+static int keys_show_mode(const char *how)
+{
+    bool minimize = strcmp(how, "minimize") == 0;
+    if (!minimize && strcmp(how, "restore") != 0)
+        return 2;
+    static struct wm_window_entry list[64];
+    int n = wm_list_windows(list, 64);
+    CHECK(n > 0);
+    for (int i = 0; i < n; i++)
+        if (strcmp(list[i].program, "vkeyboard") == 0) {
+            int r = wm_window_control(list[i].id, minimize ? WM_ACTION_MINIMIZE
+                                                           : WM_ACTION_RESTORE);
+            CHECK(r == 0);
+            return failures > 0;
+        }
+    printf("wmtest keys-show: no keyboard window\n");
+    return 1;
+}
+
+/* A window as big as the desktop allows: its contents' height, written
+ * to `path` (the docked keyboard's strip is not in the work area). */
+static int keys_fit_mode(const char *path)
+{
+    struct wm_window *w = plain_window("wmtest keys fit", 4096, 4096);
+    if (w == NULL)
+        return 1;
+    char text[32];
+    snprintf(text, sizeof text, "%d", (int)wm_window_surface(w)->height);
+    write_file(path, text);
+    wm_window_close(w);
+    return failures > 0;
+}
+
 int main(int argc, char **argv)
 {
     int r;
@@ -2256,21 +2829,48 @@ int main(int argc, char **argv)
         r = choose_mode();
     else if (argc == 2 && strcmp(argv[1], "choose-gone") == 0)
         r = choose_gone_mode();
+    else if (argc == 2 && strcmp(argv[1], "choose-full") == 0)
+        r = choose_full_mode();
+    else if (argc == 3 && strcmp(argv[1], "fill") == 0)
+        return fill_mode(argv[2], false);
+    else if (argc == 3 && strcmp(argv[1], "fill-big") == 0)
+        return fill_mode(argv[2], true);
     else if ((argc == 4 || (argc == 5 && strcmp(argv[4], "delete") == 0)) &&
              strcmp(argv[1], "root") == 0)
         return root_mode(argv[2], argv[3], argc == 5);
+    else if (argc == 2 && strcmp(argv[1], "keys-target") == 0)
+        r = keys_target_mode(NULL);
+    else if (argc == 3 && strcmp(argv[1], "keys-target") == 0)
+        r = keys_target_mode(argv[2]);
+    else if (argc == 2 && strcmp(argv[1], "keys-start") == 0)
+        r = keys_start_mode(false);
+    else if (argc == 3 && strcmp(argv[1], "keys-start") == 0 && strcmp(argv[2], "now") == 0)
+        r = keys_start_mode(true);
+    else if (argc == 2 && strcmp(argv[1], "keys-stranger") == 0)
+        r = keys_stranger_mode();
+    else if (argc == 2 && strcmp(argv[1], "mag-stranger") == 0)
+        r = mag_stranger_mode();
+    else if (argc == 2 && strcmp(argv[1], "snip-stranger") == 0)
+        r = snip_stranger_mode();
+    else if (argc == 3 && strcmp(argv[1], "keys-fit") == 0)
+        return keys_fit_mode(argv[2]);
+    else if (argc == 3 && strcmp(argv[1], "keys-show") == 0)
+        return keys_show_mode(argv[2]);
     else if (argc == 1)
         r = normal_mode();
     else {
         printf("usage: wmtest [raw | gone | frames | stall | list | victim | list-flood |\n"
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
-               "              choose-gone]\n"
+               "              choose-gone | choose-full | fill N | fill-big N |\n"
+               "              keys-target [NAME] | keys-start [now] | keys-stranger | mag-stranger | snip-stranger]\n"
+               "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;
     }
     printf("wmtest%s%s: %s\n", argc == 2 ? " " : "", argc == 2 ? argv[1] : "",
-           r == 0 ? "passed" : "FAILED");
+           r == 0 ? "passed" : r == 3 ? "no window (exit 3)"
+           : r == 4 ? "the desktop couldn't be reached (exit 4)" : "FAILED");
     return r;
 }

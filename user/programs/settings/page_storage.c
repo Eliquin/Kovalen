@@ -245,9 +245,13 @@ static void view_keep(kui_ui *ui)
     bool ask_again = button != NULL && (keep.flags & DISK_KEEP_DECLINED);
 
     part_card_open(ui, "keep");
+    /* K539: run as administrator (a root task), Keep your files can't be
+     * started from here - the kernel would refuse it; said so. */
+    if (button != NULL && app_root_task())
+        snprintf(detail, sizeof detail, "Keep your files is " ROOT_TASK_NOT_HERE);
     if (button != NULL)
         part_action(ui, line, detail, button, ID_KEEP, 0, PART_NORMAL,
-                    keep_root && !wm_standalone());
+                    keep_root && !wm_standalone() && !app_root_task());
     else
         part_value(ui, line, detail, NULL);
     if (ask_again) {
@@ -340,9 +344,11 @@ static void update(int id, int value, const struct kui_msg *m)
 {
     (void)value;
     (void)m;
-    if (id == ID_DISKS && app_launch("disks"))
+    if (id == ID_DISKS && app_launch("/bin/disks"))
         app_toast(false, "Disks is starting in a window of its own.");
-    if (id == ID_KEEP && app_launch("keepfiles"))
+    /* By its full path (K539 final review): a bare name would fall back
+     * to an installed app called "keepfiles". */
+    if (id == ID_KEEP && app_launch("/bin/keepfiles"))
         app_toast(false, "Keep your files: a window of its own is opening.");
     if (id == ID_KEEP_ASK_AGAIN) {
         int err = disk_keep_choose(DISK_KEEP_ASK_AGAIN);

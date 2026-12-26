@@ -608,8 +608,11 @@ static bool spin_parse(const struct kui_node *n, const struct kui_edit *e, int64
     return true;
 }
 
-/* Send a spin box's value (typed and committed, or stepped). */
-static void spin_send(struct kui_ui *ui, int32_t c, struct kui_edit *e, int64_t value)
+/* Send a spin box's value (typed and committed, or stepped; K566: or
+ * set by kui_act_value, so the source and agent are the caller's). False
+ * only when the message didn't fit the queue. */
+static bool spin_send(struct kui_ui *ui, int32_t c, struct kui_edit *e, int64_t value,
+                      enum kui_source source, uint32_t agent)
 {
     const struct kui_node *n = &ui->nodes[c];
     e->dirty = false;
@@ -617,11 +620,26 @@ static void spin_send(struct kui_ui *ui, int32_t c, struct kui_edit *e, int64_t 
     format_value(n, text, sizeof text, (int32_t)spin_clamp(n, value));
     set_text(e, text, strlen(text), SPIN_TEXT);
     if (n->p.msg == 0)
-        return;
+        return true;
     struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
-                         .source = KUI_SOURCE_PERSON, .value = spin_clamp(n, value) };
-    if (kui__post(ui, &m))
-        e->pending++;
+                         .source = source, .agent = source == KUI_SOURCE_AGENT ? agent : 0,
+                         .value = spin_clamp(n, value) };
+    if (!kui__post(ui, &m))
+        return false;
+    e->pending++;
+    return true;
+}
+
+int kui__spin_set(struct kui_ui *ui, int32_t c, int64_t value, enum kui_source source,
+                  uint32_t agent)
+{
+    struct kui_edit *e = kui__edit_of(ui, c);
+    if (e == NULL)
+        return -ENOMEM;
+    if (!spin_send(ui, c, e, value, source, agent))
+        return -ENOSPC;
+    kui__changed(ui);                       /* the box shows it now */
+    return 0;
 }
 
 void kui__spin_step(struct kui_ui *ui, int32_t c, int direction)
@@ -633,7 +651,7 @@ void kui__spin_step(struct kui_ui *ui, int32_t c, int direction)
     int64_t step = n->p.step > 0 ? n->p.step : 1, v = n->p.value;
     if (e->dirty)
         spin_parse(n, e, &v);
-    spin_send(ui, c, e, v + direction * step);
+    (void)spin_send(ui, c, e, v + direction * step, KUI_SOURCE_PERSON, 0);
 }
 
 /* The keyboard left a spin box: what was typed counts (or is undone). */
@@ -647,7 +665,7 @@ void kui__edit_leave(struct kui_ui *ui, kui_id id)
     if (e == NULL || !e->dirty)
         return;
     if (spin_parse(&ui->nodes[c], e, &v))
-        spin_send(ui, c, e, v);
+        (void)spin_send(ui, c, e, v, KUI_SOURCE_PERSON, 0);
     else
         e->dirty = false;                   /* not a number: the value stays */
 }

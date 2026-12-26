@@ -75,6 +75,12 @@ hidden unsigned long long __kv_fd_get(long fd);
 /* A new descriptor (the lowest free one at or above `minimum`) for an
  * entry; -EMFILE when none is free. Takes a reference on the handle. */
 hidden int __kv_fd_install(unsigned long long entry, int minimum);
+/* Does a descriptor name Kovalen handle h already? */
+hidden int __kv_handle_named(int h);
+/* process.c: THREAD_SET_NAME / THREAD_GET_NAME (abi/thread.h, K587),
+ * Linux's negative errors; tid 0 is the calling thread. */
+hidden long __kv_thread_set_name(long tid, const char *name);
+hidden long __kv_thread_get_name(long tid, char *out, unsigned long size);
 /* arena.c: small private anonymous mappings cut from shared chunks. */
 #define ARENA_MAX_PAGES 32UL                    /* 128 KiB at most */
 hidden unsigned long __kv_arena_alloc(unsigned long length);
@@ -192,6 +198,9 @@ hidden long __kv_pause(void);
 /* poll.c */
 hidden long __kv_poll(void *fds, long n, long timeout_ms);
 hidden long __kv_poll_mask(void *fds, long n, long timeout_ms, const uint64_t *mask);
+/* __kv_poll_mask that also returns (maybe 0) once pipe handle `wake` is
+ * readable: epoll_wait's "the interest list changed" (events.c). */
+hidden long __kv_poll_wake(void *fds, long n, long timeout_ms, const uint64_t *mask, int wake);
 hidden long __kv_ppoll(void *fds, long n, const void *ts, const void *mask, long size);
 hidden long __kv_pselect(long n, void *r, void *w, void *e, const void *ts, long tv_us,
                          const void *mask_arg);
@@ -260,6 +269,11 @@ hidden long __kv_timerfd_settime(long fd, long flags, const void *value, void *o
 hidden long __kv_timerfd_gettime(long fd, void *value);
 hidden long __kv_signalfd4(long fd, const void *mask, long size, long flags);
 hidden long __kv_epoll_create1(long flags);
+/* Descriptor fd, whose table entry was `entry`, was closed (or replaced
+ * by dup2): drop its entries from every epoll (events.c, K645). Call it
+ * before the entry's last reference goes, so no new descriptor can have
+ * the same file yet. */
+hidden void __kv_epoll_forget(long fd, unsigned long long entry);
 hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event);
 hidden long __kv_epoll_pwait(long epfd, void *events, long max, long timeout,
                              const void *mask, long mask_size);

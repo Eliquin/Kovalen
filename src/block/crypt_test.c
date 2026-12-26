@@ -679,22 +679,13 @@ static uint64_t cached_blocks(void)
  * right, written and read past the disk's cache, and on the disk
  * encrypted.
  */
-KTEST(crypt_data_is_cached_once)
+/* The steps; *v is open or NULL whenever a KCHECK returns from here, and
+ * the KTEST closes it and drops the disk: a disk left behind fails every
+ * later test's make_disk (-EEXIST). */
+static void cached_once_body(struct ktest_context *ktest_ctx, struct crypt_volume **v,
+                             uint8_t *data, uint8_t *back)
 {
-    KCHECK_EQ(make_disk(NULL, SECTORS), 0);
-    struct crypt_volume *v = NULL;
-    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
-    uint8_t *data = kmalloc(2048 * SECTOR_SIZE), *back = kmalloc(2048 * SECTOR_SIZE);
-    KCHECK(data != NULL && back != NULL);
-    if (v == NULL || data == NULL || back == NULL) {
-        kfree(data);
-        kfree(back);
-        if (v != NULL)
-            crypt_close(v);
-        drop_disk();
-        return;
-    }
-    struct block_device *dev = crypt_device(v);
+    struct block_device *dev = crypt_device(*v);
     race_fill(data, 4096, 2048);
     KCHECK_EQ(block_write(dev, 4096, 2048, data), 0);
     KCHECK_EQ(block_sync(dev), 0);
@@ -708,23 +699,42 @@ KTEST(crypt_data_is_cached_once)
     KCHECK(memcmp(back, data, 2048 * SECTOR_SIZE) == 0);
     /* On the disk: encrypted (not the plain text) and found again after
      * the volume's own cache is gone. */
-    KCHECK_EQ(crypt_close(v), 0);
+    int closed = crypt_close(*v);
+    *v = NULL;
+    KCHECK_EQ(closed, 0);
     uint8_t *image = snapshot(SECTORS);
     KCHECK(image != NULL);
-    if (image != NULL) {
-        KCHECK(memcmp(image + (CRYPT_DATA_OFFSET + 4096) * SECTOR_SIZE, data, SECTOR_SIZE) != 0);
-        kfree(image);
-    }
-    KCHECK_EQ(crypt_open(disk, "root", "pw", "ktcrypt0", &v), 0);
-    if (v != NULL) {
+    bool plain = memcmp(image + (CRYPT_DATA_OFFSET + 4096) * SECTOR_SIZE, data, SECTOR_SIZE) == 0;
+    kfree(image);
+    KCHECK(!plain);
+    KCHECK_EQ(crypt_open(disk, "root", "pw", "ktcrypt0", v), 0);
+    if (*v != NULL) {
         memset(back, 0, 2048 * SECTOR_SIZE);
-        KCHECK_EQ(block_read(crypt_device(v), 4096, 2048, back), 0);
+        KCHECK_EQ(block_read(crypt_device(*v), 4096, 2048, back), 0);
         KCHECK(memcmp(back, data, 2048 * SECTOR_SIZE) == 0);
-        KCHECK_EQ(crypt_close(v), 0);
+        closed = crypt_close(*v);
+        *v = NULL;
+        KCHECK_EQ(closed, 0);
     }
+}
+
+KTEST(crypt_data_is_cached_once)
+{
+    KCHECK_EQ(make_disk(NULL, SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    int made = crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v);
+    uint8_t *data = kmalloc(2048 * SECTOR_SIZE), *back = kmalloc(2048 * SECTOR_SIZE);
+    bool buffers = data != NULL && back != NULL;
+    if (made == 0 && v != NULL && buffers)
+        cached_once_body(ktest_ctx, &v, data, back);
+    /* Put back, whatever the body got to. */
+    if (v != NULL)
+        crypt_close(v);
     kfree(data);
     kfree(back);
     drop_disk();
+    KCHECK_EQ(made, 0);
+    KCHECK(buffers);
 }
 
 /* The volume's own read and write refuse ranges outside it (the sum

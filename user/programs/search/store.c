@@ -179,7 +179,7 @@ static int check(const uint8_t *base, const struct store_header *h, size_t names
             break;
         }
         seen[i] = 1;
-        if (k > 0 && name_compare(names + entries[by_name[k - 1]].name, names + entries[i].name) > 0)
+        if (k > 0 && search_name_compare(names + entries[by_name[k - 1]].name, names + entries[i].name) > 0)
             result = STORE_BAD_DATA;                /* not in name order */
     }
     free(depth);

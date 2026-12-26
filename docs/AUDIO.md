@@ -96,23 +96,42 @@ kernel (`src/drivers/audio/mic_access.c`):
   answer starts it over. One account has at most 2 questions waiting and
   keeps at most 16 answers, so it can't fill the tables another account's
   person needs; its quiet times are kept per account, so cycling through
-  subjects can't push anyone's wait out. The store's file is written at
-  most once a second (a thread writes the latest table), whatever a
-  program does.
+  subjects can't push anyone's wait out. The person's own changes (an
+  answer in the window, a change in Settings) are written to the store at
+  once, before the call returns (a safe save). A program denying itself
+  is written at most once a second (a thread writes the latest table),
+  however often it asks; a change that changes nothing is never written
+  (K669).
 - `AUDIO_MIC_ANSWER` is taken only from `/bin/portalk` of the boot image,
   started by the session's desktop, running as the person the question
   is for, not an agent - and only from **the** portalk the desktop named
   for that question (`AUDIO_MIC_SHOW`, the desktop's alone): no program
   allows itself, and another portalk can't answer for it. The window's
-  headline names the subject the kernel verified (`"recorder" wants to
-  use the microphone`), never the name a program was started under.
+  headline names the subject the kernel verified, never the name a
+  program was started under, the way the Applications list names it
+  (`user/lib/app_catalog.c`, `app_names.c`; K670, the owner's option
+  B): a system program by its title (`"Recorder" wants to use the
+  microphone`), an installed app by the title in its app.conf - unless
+  that title LOOKS like another name: compared by what the fonts draw
+  (characters drawn as nothing dropped, spaces collapsed, case folded)
+  with the built-in apps' titles and programs, the other installed
+  apps' titles and installed names, the system's own programs in /bin
+  and words like "kernel", "Kovalen" or "administrator". Then, as when
+  its app.conf is missing or broken, by its installed name. app.conf
+  refuses a title that is not UTF-8 or has an invisible character
+  (`appconf_invisible`). The window's title says the same name
+  (`Microphone - Recorder`). The line below always says which it is
+  (`The installed app "recorder"`), and the answer is kept for the
+  subject, never a title. Lookalike letters from other scripts are not
+  caught yet (K730).
 - Every refusal says which rule decided (`AUDIO_MIC_INFO.rule`), in words
   an app shows as they are.
 
 **Seeing and stopping.** While anything records, the desktop shows a
-pill at the top of the screen: a red dot, "recorder is using the
-microphone" (the subject the kernel verified, never the name the program
-was started under; or how many apps), and **Stop**, which ends every listed
+pill at the top of the screen: a red dot, "Recorder is using the
+microphone" (the subject the kernel verified, named as the question
+window names it, never the name the program was started under; or how
+many apps), and **Stop**, which ends every listed
 stream (`AUDIO_CAPTURE_STOP`; readers drain, then get `-ECANCELED`). **No
 recording is too short to see:** the kernel keeps a program in the list
 for 3 s after its streams end (`streams = 0`), longer than the desktop's
@@ -141,8 +160,26 @@ Settings.
 ## 4. Capture streams (the contract)
 
 `AUDIO_CAPTURE_OPEN` gives a handle (a kernel object, read-only right)
-for 48 kHz 16-bit, mono (the left and right averaged) or stereo, with a
-buffer of 100 ms to 2 s (1 s by default). `AUDIO_CAPTURE_READ` takes whole
+for 16-bit samples, mono (the left and right averaged) or stereo, with a
+buffer of 100 ms to 2 s (1 s by default) at the stream's rate. The rate
+is 48 kHz (`rate` 0, the microphone's own) or any from 8000 to 48000
+frames a second (K662): the pump then runs the stream's own **resampler**
+(`resample.c`). Going down in rate, what lies above the new rate's half
+must go first or it folds back as a false tone (a 12 kHz whistle
+recorded at 16 kHz would come out at 4 kHz), so this is not the mixer's
+straight line but a band-limited interpolation: a Kaiser-windowed sinc
+(16 zero crossings each side, beta 6, cutoff 0.9 of the new half; the
+table is worked out by `tools/make_resample_table.py` and committed as
+whole numbers, since the kernel has no FPU). It passes the band flat
+(a 6 kHz tone at 16 kHz keeps its level), stops what would fold back by
+more than 60 dB (a 12 kHz tone at 16 kHz comes out at 1/16000 of its
+level), keeps a constant level exactly and the frame count exact (no
+drift). It looks ahead `half` input frames, so a resampled stream is
+0.4 ms (44.1 kHz) to 2.3 ms (8 kHz) behind a 48 kHz one. **Cost**,
+measured on the build host: a second of stereo takes 4.1 ms to 8 kHz,
+4.2 ms to 16 kHz and 4.6 ms to 44.1 kHz (under 0.5 % of a core per
+stream; 48 kHz streams take no resampler and cost what they did); the
+KTEST `resampler_cost_is_small` prints the figures inside Kovalen. `AUDIO_CAPTURE_READ` takes whole
 frames, waiting with `AUDIO_READ_WAIT`; what the program doesn't read in
 time is counted as lost, never blocks the hardware. `AUDIO_CAPTURE_STATUS`
 gives the counts and the **peak** of the last ~50 ms (a level meter
@@ -170,10 +207,29 @@ manner of Windows 11's: record, pause, stop with a live level meter and
 the time; the recordings listed newest first (from `~/Recordings`, made
 when missing) with their lengths; play with a position slider; rename,
 delete (asks first), Save as (the system file chooser; the file is put
-in place only when written whole), Open (any 8/16/24-bit PCM WAV, 8-48
-kHz, mono or stereo). Recordings are 48 kHz 16-bit mono WAV, saved with
-a safe save (docs/SAFE_SAVING.md) as "Recording N". At most 30 minutes
-are kept in memory (K665: longer ones streamed to disk).
+in place only when written whole, a copy of the file byte for byte),
+Open (PCM WAV of 8, 16, 24 or 32 bits, IEEE floating-point WAV of 32 or
+64 bits, WAVE_FORMAT_EXTENSIBLE with either, mono or stereo, 8-48 kHz -
+and 88.2, 96, 176.4 or 192 kHz files, played at a half or a quarter of
+their rate, below). Recordings are 48 kHz 16-bit mono WAV, saved with
+a safe save (docs/SAFE_SAVING.md) as "Recording N". A file is
+played from the disk as it plays, a block at a time, never read whole.
+
+- **Long recordings (K665).** A take goes to the disk as it is made, at
+  most 12 hours (what a WAV file's 32-bit sizes can say): into the safe
+  save's temporary file next to "Recording N.wav", its header given the
+  sizes so far and the file synced every 10 seconds. Stop cuts it to
+  whole frames, writes the final sizes, syncs and renames it; a failure
+  there keeps the file (chosen, playable, Save as works) and says so. A
+  full disk stops the take and keeps what was written whole, with a
+  message. A crash or power cut leaves the temporary file playable up
+  to its last sync; the next start finishes such a file - only when its
+  Recorder is no longer running and its header is the Recorder's own -
+  as "Recording N" (or "Recording N (recovered)" if the name was taken)
+  and says so; one shorter than a header is deleted, anything else is
+  left alone. Record with nothing recorded leaves no file. Without a
+  recordings folder the take goes to /tmp and waits for Save as (/tmp
+  is not kept over a restart).
 
 - **Permission.** The first Record asks; the window says "Waiting for
   your answer" until the person answers in the system's window, then
@@ -185,11 +241,33 @@ are kept in memory (K665: longer ones streamed to disk).
   tree (status, time, position). An agent may play, pause, open and list;
   Record, Rename and Delete are the person's (KUI_PERSON_ONLY), and the
   kernel refuses an agent the microphone in any case.
-- **The WAV reader** (`wav.c`) is strict: RIFF sizes checked against the
-  file, chunks bounded, one `fmt ` before `data`, PCM only (WAVE_FORMAT_
-  EXTENSIBLE with the PCM sub-format), block size and byte rate must
-  agree, at most 512 MiB of data. It has a host test
-  (`tests/host/wav_test.c`) and a fuzzer (`tools/fuzz/wav`).
+- **The WAV reader** (`user/lib/wav.c`, `wav.h`; K666) is shared by
+  the Recorder and Music. The format chunk's reader is one for both:
+  tags 1 (PCM), 3 (IEEE float) and 0xFFFE (WAVE_FORMAT_EXTENSIBLE, its
+  whole sub-format GUID checked), the container width from the block
+  size, the valid bits no wider than it, at most 8 channels and 4-192
+  kHz; and so is the sample reader (every format to Q23, floats clipped
+  at four times full scale, NaN as silence). The Recorder's walk over
+  the chunks is strict (RIFF sizes checked against the file, chunks
+  bounded, one `fmt ` before `data`, block size and byte rate must agree,
+  the header within 64 KiB); Music's stays lenient and streaming, as a
+  player's should. It has a host test (`tests/host/wav_test.c`) and a
+  fuzzer (`tools/fuzz/wav`). Refusals say why in words: "only mono and
+  stereo files play here", "the sound is compressed (only PCM and
+  floating-point WAV play)", or the rates that play.
+- **Playing 96 kHz files.** The sound path takes 8-48 kHz (abi/audio.h),
+  so a faster file is played at a half (88.2 and 96 kHz, any even rate
+  up to 96 kHz) or a quarter (176.4 and 192 kHz, any rate up to 192 kHz
+  divisible by 4); other rates above 48 kHz are refused with the rates
+  that play. Dropping samples alone would fold everything above 24 kHz
+  back into the hearing range, so each output sample is a windowed-sinc
+  low-pass first (`wav_decimate`): Kaiser window, beta 7.86, 63 taps for
+  a half and 127 for a quarter, coefficients in Q30 (the tables in
+  wav.c). Flat to 0.001 dB up to 20 kHz, at least 80 dB down from 28 kHz
+  (for 96 kHz; the host test measures both on sines). The filter has no
+  memory between blocks - each output sample reads only the input around
+  it - so seeking is exact and a block costs a read of 63 extra frames.
+  The rest of the file's quality is kept: Save as copies it unchanged.
 - **Tests.** `recorder --selftest` runs everything with a fake
   microphone and speaker on the real file system, plus the golden
   pictures (dark, light, 150%, high contrast, recording); the KTEST

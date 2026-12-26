@@ -23,6 +23,7 @@
 #define KOSH_H
 
 #include "kovalen.h"
+#include "security.h"         /* the installed apps (K655) */
 #include "parse.h"
 
 #define KOSH_VARS_MAX      256          /* = SPAWN_MAX_ENV                    */
@@ -75,6 +76,19 @@ void jobs_reap(bool report);
 void jobs_stop_all(void);
 /* "finished", "failed with code 3", "crashed (exception 14)", ... */
 void describe_exit(int code, char *out, size_t size);
+
+/* The installed apps (SECURITY_APP_LIST: names anyone may read), asked
+ * for again on every call: `count` of them, valid until the next call.
+ * None when there is no place for apps or the list can't be read (then
+ * no name is an app's to kosh, and the kernel would refuse to start one
+ * anyway if its list could not be read). */
+const struct security_app *installed_apps(size_t *count);
+/* Is `name` an installed app's? Its program's path to `path` then
+ * (FILE_PATH_MAX). */
+bool installed_app(const char *name, char *path);
+
+/* Are kosh's words (run.c) exactly KOSH_WORD_NAMES, in order? (selftest) */
+bool renamed_match_shared_list(void);
 
 /* builtins.c */
 /* Is argv[0] a built-in? Then run it and return true (*code set). */
