@@ -153,8 +153,12 @@ KTEST(xhci_given_up_after_its_rings_keeps_its_pages)
 #define CMD_TIMEOUT_MS  300
 #define SWALLOW         0xFFFFu
 
+/* TRB types, copied from the xHCI 1.2 specification's table 6-91 (not
+ * from xhci.c: a wrong number there must not be copied here too - K715,
+ * where both said 17 for Isoch and the Legion's controller refused it). */
 enum {
-    T_LINK = 6, T_ENABLE_SLOT = 9, T_DISABLE_SLOT = 10, T_CONFIGURE_EP_CMD = 12,
+    T_NORMAL = 1, T_SETUP = 2, T_DATA = 3, T_STATUS = 4, T_ISOCH = 5, T_LINK = 6,
+    T_ENABLE_SLOT = 9, T_DISABLE_SLOT = 10, T_CONFIGURE_EP_CMD = 12,
     T_RESET_EP = 14, T_STOP_EP = 15, T_SET_DEQUEUE = 16, T_NOOP_CMD = 23, T_EV_COMMAND = 33,
 };
 
@@ -911,7 +915,7 @@ KTEST(a_usb_camera_streams_through_the_controller_and_turns_off)
     KCHECK_EQ((v.ep[1] >> 1) & 3, 0u);              /* no retries */
     KCHECK_EQ((v.ep[0] >> 16) & 0xFF, 0u);          /* every microframe */
     KCHECK_EQ(v.ep[4] >> 16, 3060u);                /* Max ESIT payload */
-    KCHECK_EQ((v.trb_control >> 10) & 0x3F, 17u);   /* Isoch TRB */
+    KCHECK_EQ((v.trb_control >> 10) & 0x3F, (uint32_t)T_ISOCH);
     KCHECK(v.trb_control & (1u << 31));             /* SIA */
     KCHECK_EQ((v.trb_control >> 16) & 15, 2u);      /* TLBPC: 3 packets */
     KCHECK_EQ(f.seen[T_CONFIGURE_EP], 1u);
@@ -1356,7 +1360,7 @@ KTEST(a_usb_camera_whose_first_transfer_is_refused_tries_the_other_trb_forms)
     KCHECK(v.active);
     KCHECK_EQ(v.variant, 2u);
     KCHECK(!(v.oldest_control & (1u << 9)) && !(v.oldest_control & (1u << 2)));
-    KCHECK_EQ((v.oldest_control >> 10) & 0x3F, 17u);   /* still an Isoch TRB */
+    KCHECK_EQ((v.oldest_control >> 10) & 0x3F, (uint32_t)T_ISOCH);
 
     /* It works now: pictures come, and the form stays. */
     xhci_test_fake_set_endpoint(x, v.dci, 1);
@@ -1474,7 +1478,7 @@ KTEST(a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error)
     xhci_test_fake_video(x, &v);
     KCHECK(v.needs_restart && !v.active && v.configured);
     KCHECK_EQ(v.trb_errors, 1u);
-    KCHECK_EQ((v.bad_trb_control >> 10) & 0x3F, 17u);   /* the Isoch TRB, kept */
+    KCHECK_EQ((v.bad_trb_control >> 10) & 0x3F, (uint32_t)T_ISOCH); /* kept */
     KCHECK_EQ(v.variant, 0u);           /* after good transfers: no other form */
     KCHECK_EQ(xhci_test_fake_iso(x, 0, 1, NULL, 0), -ENOENT);
     xhci_test_fake_turn(x);                         /* the controller's thread */
@@ -1585,7 +1589,7 @@ KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
     xhci_test_fake_video(x, &v);
     KCHECK(v.active);
     KCHECK_EQ(v.pending, (uint32_t)USBV_TDS);
-    KCHECK_EQ((v.trb_control >> 10) & 0x3F, 17u);   /* the ring starts afresh */
+    KCHECK_EQ((v.trb_control >> 10) & 0x3F, (uint32_t)T_ISOCH);   /* the ring starts afresh */
     struct camera_frame fr;
     KCHECK(feed_picture(x, 0, 21, UINT32_MAX));
     KCHECK_EQ(camera_frame(s, 100, &fr), 0);

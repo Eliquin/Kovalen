@@ -265,12 +265,16 @@ struct trb {
 #define TRB_BEI         (1u << 9)       /* Isoch: no interrupt for this event */
 #define TRB_SIA         (1u << 31)      /* Isoch: start as soon as possible */
 
+/* TRB types (xHCI 1.2, table 6-91). K715: Isoch was 17 here, which is
+ * the Reset Device command, so the controller refused every camera
+ * transfer with a TRB Error; xhci_test.c checks these against its own
+ * copy of the table. */
 enum {
-    TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_LINK = 6,
+    TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_ISOCH = 5, TRB_LINK = 6,
     TRB_NOOP = 8,
     TRB_ENABLE_SLOT = 9, TRB_DISABLE_SLOT = 10, TRB_ADDRESS_DEVICE = 11,
     TRB_CONFIGURE_ENDPOINT = 12, TRB_EVALUATE_CONTEXT = 13, TRB_RESET_ENDPOINT = 14,
-    TRB_STOP_ENDPOINT = 15, TRB_SET_DEQUEUE = 16, TRB_ISOCH = 17, TRB_NOOP_COMMAND = 23,
+    TRB_STOP_ENDPOINT = 15, TRB_SET_DEQUEUE = 16, TRB_NOOP_COMMAND = 23,
     TRB_EV_TRANSFER = 32, TRB_EV_COMMAND = 33, TRB_EV_PORT = 34,
 };
 
