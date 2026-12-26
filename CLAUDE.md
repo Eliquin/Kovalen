@@ -186,7 +186,11 @@ In short:
   the new generation goes on top. The commit hash rules stay as they are.
 - No ISOs, firmware, large binaries or keys in git. ISOs and `.kapp` files
   go to the owner as files. Keep only `kovalen-release.iso` and delete
-  older ISOs.
+  older ISOs. **ISOs are sent compressed** (owner, 26 December 2026: it
+  saves their download): `xz -T0 -9 -k kovalen-release.iso` gives
+  `kovalen-release.iso.xz` (57 MB -> about 10 MB); send the `.xz` with
+  the SHA-256 of both files. The owner unpacks it (7-Zip) or writes it
+  with a tool that reads `.xz` itself.
 - **The Secure Boot signing key** (`kovalen-mok.key` / `.crt`) belongs to
   the owner. Never commit it, print it or paste it in chat. If a session
   doesn't have it, ask the owner. Release build:
