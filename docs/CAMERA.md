@@ -106,8 +106,14 @@ still read it):
 2. Configure Endpoint drops it; it must succeed.
 3. Then SET_INTERFACE 0, which turns the camera's light off (Linux's
    `usb_set_interface` also drops the endpoints first). Unanswered or
-   refused, it is tried once more, then logged and counted (K716):
-   nothing on the controller depends on it any more.
+   refused, it is tried once more, then logged and counted. Nothing on
+   the controller depends on it any more, but the camera may go on
+   streaming to nobody with its light on, so (K716) it is retired as a
+   broken one is - its USB 2 port turned off (it suspends, the light
+   goes off), its pages kept - except that its port is not given up:
+   the next port scan attaches it afresh, and that attach's port reset
+   puts it back to setting 0. A built-in webcam comes back without a
+   replug.
 
 If 1 or 2 fails, the device is broken (below): its pages are kept for
 good. **The stream's pages** (its ring and 64 buffers) are allocated at

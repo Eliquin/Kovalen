@@ -432,6 +432,10 @@ struct usb_device {
      * command goes to the device again; its thread forgets it, keeping
      * its pages. */
     bool        broken;
+    /* ...and may be attached afresh after a port reset (K716: a camera
+     * that refused alternate setting 0 - its endpoint was dropped, so it
+     * is safe, but only a reset turns its sensor off). */
+    bool        reset_port;
 };
 
 struct xhci {
@@ -2051,10 +2055,21 @@ static void video_alt_zero(struct xhci *x, struct usb_device *d)
     }
     st->alt0_failures++;
     st->alt0_code = code;
-    if (!d->broken)
-        klog_warn("USB camera %04x:%04x: it refused alternate setting 0 (code %u: %s); its "
-                  "endpoint is dropped already, but its light may stay on", d->vendor,
-                  d->product, code, cc_words(code));
+    if (d->broken || x->failed)
+        return;
+    /* K716: it may still be streaming to nobody, its light on, and only
+     * a reset tells it otherwise. Its endpoint is dropped, so nothing of
+     * ours is at risk: it is retired (retire_broken turns its USB 2 port
+     * off: no more SOFs, it suspends and the light goes off), then
+     * attached again from the next port scan - the port reset puts every
+     * interface back to setting 0 (USB 2.0 section 9.1.1.3) - so a
+     * built-in webcam comes back without a replug. */
+    klog_warn("USB camera %04x:%04x: it refused alternate setting 0 (code %u: %s); its "
+              "endpoint is dropped already; its port is turned off and reset so its light "
+              "goes off, and it is attached again", d->vendor, d->product, code,
+              cc_words(code));
+    d->broken = true;
+    d->reset_port = true;
 }
 
 /* Stop it (usbv_stream_stop, STOPPING). Lock held. */
@@ -2686,7 +2701,9 @@ static void retire_broken(struct xhci *x)
         if (d == NULL || !d->broken)
             continue;
         x->port_device[port] = NULL;
-        x->port_failed[port] = ATTACH_TRIES;
+        /* Not tried again until plugged in again - unless it only needs
+         * the reset its next attach makes (reset_port, K716). */
+        x->port_failed[port] = d->reset_port ? 0 : ATTACH_TRIES;
         bool camera = d->camera != NULL;
         video_gone(d, true);
         if (d->hid_count > 0) {
@@ -3521,6 +3538,7 @@ void xhci_test_fake_status(struct xhci *x, struct xhci_fake_status *out)
     out->gone = x->gone;
     out->resets = x->resets;
     out->kept_pages = x->kept_total;
+    out->port_failed = x->port_failed[1];
     mutex_unlock(&x->lock);
 }
 

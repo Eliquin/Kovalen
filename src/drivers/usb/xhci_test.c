@@ -1403,16 +1403,7 @@ KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
     KCHECK_EQ(camera_frame(s, 100, &fr), 0);
     KCHECK(picture_is(s, &fr, 21));
 
-    /* SET_INTERFACE 0 never answered: reported; the endpoint is dropped
-     * already, so the camera stays usable. */
-    cam.fail_alt0 = 2;
-    kobject_put(s);
-    xhci_test_fake_video(x, &v);
-    KCHECK(!v.configured && !v.broken);
-    KCHECK_EQ(v.alt0_failures, 1u);
-    KCHECK(report_has("alternate setting 0 refused 1 time (last code 256)"));
-    KCHECK_EQ(camera_open(&who, &want, &s), 0);
-    KCHECK_EQ(cam.alt, 3);
+    /* (SET_INTERFACE 0 never answered: K716's test below.) */
 
     /* The endpoint never stops: the device is broken, SET_INTERFACE 0 is
      * not sent, and every page it had is kept, never reused. */
@@ -1430,6 +1421,64 @@ KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
     KCHECK(status.kept_pages >= kept + 1 + USBV_TDS);
     dma_get_stats(&after);
     KCHECK_EQ(after.buffers, during.buffers);       /* kept, not freed */
+
+    fake_xhci_stop(&f, x);                          /* gives the kept ones back */
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
+}
+
+/* K716: a camera that answers neither SET_INTERFACE 0 may go on
+ * streaming to nobody, its light on. Its endpoint is dropped first (the
+ * controller is safe); then it is retired: its USB 2 port turned off,
+ * its pages kept, and the port left free to attach it afresh - the reset
+ * of that attach puts it back to setting 0, so a built-in webcam comes
+ * back without a replug. */
+KTEST(a_usb_camera_that_refuses_setting_zero_is_turned_off_and_reset)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    cam.configures = &f.seen[T_CONFIGURE_EP];
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    size_t cameras = camera_test_devices();
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK_EQ(cam.alt, 3);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    uint32_t off_before = v.ports_off;
+
+    cam.fail_alt0 = 2;                              /* both tries unanswered */
+    kobject_put(s);
+    KCHECK_EQ(cam.configures_at_alt0, 2u);          /* dropped before setting 0 */
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured);
+    KCHECK_EQ(v.alt0_failures, 1u);
+    KCHECK(report_has("alternate setting 0 refused 1 time (last code 256)"));
+    struct xhci_fake_status status;
+    xhci_test_fake_status(x, &status);
+    KCHECK(status.broken);                          /* to be retired */
+
+    xhci_test_fake_turn(x);                         /* retire_broken */
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.ports_off, off_before + 1);
+    KCHECK(v.portsc & 2u);                          /* PED written 1: disable */
+    xhci_test_fake_status(x, &status);
+    KCHECK(!status.device);                         /* forgotten, pages kept */
+    KCHECK_EQ(status.port_failed, 0u);              /* attached again next scan */
+    KCHECK_EQ(camera_test_devices(), cameras - 1);
+    KCHECK(camera_open(&who, &want, &s) < 0);       /* gone until then */
 
     fake_xhci_stop(&f, x);                          /* gives the kept ones back */
     dma_get_stats(&after);

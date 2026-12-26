@@ -89,6 +89,8 @@ struct xhci_fake_status {
     bool     failed, gone;              /* the controller                 */
     uint32_t resets;
     uint64_t kept_pages;                /* never reused                   */
+    uint32_t port_failed;               /* port 1's failed attaches (3: given
+                                           up until a replug)             */
 };
 struct xhci *xhci_test_fake_running(volatile uint8_t *regs, size_t size, uint32_t timeout_ms);
 int  xhci_test_fake_device(struct xhci *x, bool keyboard);
