@@ -1,0 +1,120 @@
+/*
+ * service.h - transferk's heart, as a library (TR2; docs/TRANSFERS.md
+ * section 5; user/transfer/protocol.h is what programs send).
+ *
+ * WHY A LIBRARY. The queue, the jobs' states, who may ask what, and the
+ * handover between the main thread and the jobs' threads are the parts
+ * that can go subtly wrong. Here they call the system only through two
+ * tables - struct ts_os (ports, shared memory, journals, disks) and each
+ * job's struct te_fs - so the host test runs them on the engine test's
+ * in-memory disk with fake ports, and a fuzzer feeds them hostile
+ * messages. transferk's main.c is the Kovalen side and the message loop.
+ *
+ * THREADS. The main thread calls ts_message for each request and ts_tick
+ * a few times a second. A running job has a thread of its own, which
+ * alone touches the job's tj_job and te_engine while it runs. The main
+ * thread meets it only under the service's lock, through:
+ *   - a snapshot of its progress (te_engine.on_progress),
+ *   - a mirror of its waiting files (tj_job.on_change), and
+ *   - an inbox of decisions, taken at the start of each pass
+ *     (te_engine.at_pass), and pause/cancel (atomic requests).
+ * When a job is not running, its tj_job belongs to the main thread.
+ *
+ * DISKS. Jobs that share a disk (by the device of their destination and
+ * sources) run one at a time, in the order they came; jobs on different
+ * disks run side by side.
+ */
+#ifndef TRANSFER_SERVICE_H
+#define TRANSFER_SERVICE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "transfer/engine.h"
+#include "transfer/journal.h"
+#include "transfer/protocol.h"
+
+#define TS_DEVICES_MAX  8               /* disks a job's scheduling counts  */
+#define TS_DEVICE_MAX   48
+
+/* Who sent a message, as the kernel recorded it (SYS_PORT_RECEIVE_WHO). */
+struct ts_who {
+    int64_t  pid;
+    uint32_t uid;
+    uint32_t agent;
+};
+
+/* The system, for the service. Every call returns 0 or a negative errno. */
+struct ts_os {
+    void *ctx;
+    /* Send a message to a program's port; `attach` a handle or -1 (the
+     * receiver gets it READ-only). -EPIPE: the program is gone. */
+    int  (*send)(void *ctx, int port, const void *msg, size_t size, int attach);
+    void (*close)(void *ctx, int handle);
+    /* Shared memory holding `size` bytes of `data`; *handle to attach. */
+    int  (*share)(void *ctx, const void *data, size_t size, int *handle);
+    /* A private copy of a program's shared memory, at most `max` bytes
+     * (malloc'd into *out, the caller frees it): the bytes copied. The
+     * sender can't change the copy while it is checked. */
+    long (*read_shared)(void *ctx, int handle, size_t max, char **out);
+    /* Journals, by job number: the ones kept (and whether the person
+     * paused each), at most `max`, and the highest number of any journal
+     * file there (also past `max`, also a broken one: a new job never
+     * takes its number); read one whole, remove one, mark one paused. */
+    int  (*journals)(void *ctx, uint64_t *ids, bool *paused, size_t max, size_t *count,
+                     uint64_t *highest);
+    int  (*journal_read)(void *ctx, uint64_t id, char **data, size_t *size);
+    int  (*journal_remove)(void *ctx, uint64_t id);
+    int  (*mark_paused)(void *ctx, uint64_t id, bool paused);
+    /* The file side of one job: a te_fs whose journal calls write that
+     * job's journal. *owner is given back to job_fs_free. */
+    int  (*job_fs)(void *ctx, uint64_t id, const struct te_fs **fs, void **owner);
+    void (*job_fs_free)(void *ctx, void *owner);
+    /* The disk a path is on ("" unknown), for scheduling. */
+    int  (*device_of)(void *ctx, const char *path, char *out, size_t size);
+    /* Threads and the service's lock (the same contract as te_fs). */
+    int  (*thread_start)(void *ctx, int (*fn)(void *), void *arg, void **thread);
+    int  (*thread_join)(void *ctx, void *thread);
+    void (*lock)(void *ctx);
+    void (*unlock)(void *ctx);
+    uint64_t (*now_ms)(void *ctx);
+};
+
+struct ts_job;
+
+struct ts_client {
+    bool     used;
+    int64_t  pid;
+    int      port;                      /* SEND to the program's port      */
+    bool     watching;
+};
+
+struct ts_service {
+    const struct ts_os *os;
+    uint32_t uid;                       /* the person: the only one served */
+    struct ts_job *jobs[TX_JOBS_MAX];
+    uint32_t job_count;
+    uint64_t next_id;
+    struct ts_client clients[TX_CLIENTS_MAX];
+    uint64_t last_tick_ms;
+    /* Counters, for the self-test and `transfer status`. */
+    uint64_t refused, served;
+};
+
+/* Ready the service for account `uid`: reads the kept journals, resumes
+ * the jobs that hadn't ended (those the person paused stay paused). */
+int  ts_init(struct ts_service *s, const struct ts_os *os, uint32_t uid);
+/* One message from a program, `attach` its attached handle or -1 (the
+ * service closes it). */
+void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
+                int attach);
+/* A few times a second: jobs that stopped are taken back, queued ones
+ * started, watchers told of progress. */
+void ts_tick(struct ts_service *s);
+/* Is any job's thread running? */
+bool ts_busy(struct ts_service *s);
+/* Stop: every running job is paused and waited for, then everything is
+ * freed (journals stay: the next start resumes them). */
+void ts_stop(struct ts_service *s);
+
+#endif

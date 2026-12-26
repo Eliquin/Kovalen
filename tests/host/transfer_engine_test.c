@@ -332,9 +332,8 @@ static int new_handle(enum hkind kind, const char *path)
 #define LOCKED(expr) ({ pthread_mutex_lock(&fs_mutex); __typeof__(expr) r_ = (expr); \
                         pthread_mutex_unlock(&fs_mutex); r_; })
 
-static int m_open_base(void *ctx, const char *path, int *out)
+static int m_open_base_(const char *path, int *out)
 {
-    (void)ctx;
     int err = fault(F_OPEN_BASE, path);
     if (err < 0)
         return err;
@@ -346,6 +345,31 @@ static int m_open_base(void *ctx, const char *path, int *out)
         return h;
     *out = h;
     return 0;
+}
+/* Locked as the other calls are: transferk's test runs jobs side by side. */
+/* A gate for the service test: a call whose path contains gate_path
+ * waits (outside the lock) until the test clears it, so a job's thread
+ * can be held at a known point. gate_hit says one is waiting. */
+static const char *gate_path;
+static int gate_hit;
+
+static void gate_wait(const char *path)
+{
+    const char *g = __atomic_load_n(&gate_path, __ATOMIC_ACQUIRE);
+    if (g == NULL || path == NULL || strstr(path, g) == NULL)
+        return;
+    __atomic_store_n(&gate_hit, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&gate_path, __ATOMIC_ACQUIRE) != NULL) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+static int m_open_base(void *c, const char *p, int *o)
+{
+    (void)c;
+    gate_wait(p);
+    return LOCKED(m_open_base_(p, o));
 }
 
 static void stat_of(const struct node *n, struct te_stat *out)
@@ -389,7 +413,12 @@ static int m_open_read_(int base, const char *rel, bool media, int *out)
     *out = h;
     return 0;
 }
-static int m_open_read(void *c, int b, const char *r, bool m, int *o) { (void)c; return LOCKED(m_open_read_(b, r, m, o)); }
+static int m_open_read(void *c, int b, const char *r, bool m, int *o)
+{
+    (void)c;
+    gate_wait(r);
+    return LOCKED(m_open_read_(b, r, m, o));
+}
 
 static int m_create_(int base, const char *rel, int *out)
 {
@@ -823,9 +852,20 @@ struct thread_box {
     void *arg;
 };
 
+/* The service test: a new thread waits before it runs while this is
+ * set (gate_hit says one waits) - a request lands before any of it. */
+static int thread_hold;
+
 static void *thread_main(void *arg)
 {
     struct thread_box *b = arg;
+    if (__atomic_load_n(&thread_hold, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gate_hit, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&thread_hold, __ATOMIC_ACQUIRE)) {
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
     b->fn(b->arg);
     return NULL;
 }
@@ -1980,6 +2020,61 @@ static void test_root_without_volume(void)
     CHECK(open_handles() == 0);
 }
 
+/* TR2's hooks: the journal reports every change (transferk mirrors the
+ * waiting files by it), and at_pass is where a decision made while the
+ * job runs is applied, in the job's own thread. */
+struct mirror {
+    struct tj_job *job;
+    bool aside[64];
+    unsigned calls, resets, passes;
+};
+
+static void mirror_change(void *arg, uint32_t id)
+{
+    struct mirror *m = arg;
+    m->calls++;
+    if (id == TJ_NONE) {
+        memset(m->aside, 0, sizeof m->aside);
+        m->resets++;
+        return;
+    }
+    if (id < 64)
+        m->aside[id] = m->job->items[id].state == TJ_ASIDE;
+}
+
+static bool decide_when_seen(void *arg)
+{
+    struct mirror *m = arg;
+    m->passes++;
+    bool did = false;
+    for (uint32_t id = 0; id < m->job->count && id < 64; id++)
+        if (m->aside[id] && tj_set_decision(m->job, id, TJ_DECIDE_KEEP_BOTH) == 0)
+            did = true;
+    return did;
+}
+
+static void test_hooks_for_transferk(void)
+{
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    struct mirror m = { .job = &r.job };
+    r.job.on_change = mirror_change;
+    r.job.change_arg = &m;
+    r.e.at_pass = decide_when_seen;
+    r.e.pass_arg = &m;
+    CHECK(te_run(&r.e) == TE_FINISHED);         /* decided while it ran */
+    CHECK(strcmp(text_of("/dst/x (2).txt"), "x-text") == 0);
+    CHECK(strcmp(text_of("/dst/x.txt"), "old") == 0);
+    CHECK(m.passes >= 2 && m.calls >= r.job.count);
+    unsigned mirrored = 0;
+    for (int i = 0; i < 64; i++)
+        mirrored += m.aside[i];
+    CHECK(mirrored == r.job.aside && r.job.aside == 0);
+    finish(&r);
+}
+
 static void drop_a_file(void *arg, const struct te_progress *p)
 {
     (void)arg;
@@ -2041,6 +2136,7 @@ int main(void)
     test_minor_findings();
     test_kept_folder_counted_once();
     test_root_without_volume();
+    test_hooks_for_transferk();
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

@@ -1129,6 +1129,13 @@ void magnify_frame_start(struct gfx_damage *d);
 void magnify_frame_draw(struct gfx_surface *s, const struct gfx_damage *d);
 void magnify_state(struct magnify_state *out);
 
+/* transfers.c: starts /bin/transferk and hands out its port (wm/protocol.h
+ * "TRANSFERS"). transfers_message takes WM_TRANSFER_PORT/CONNECT (true:
+ * handled, handle taken); transfers_tick restarts it when it ended. */
+bool     transfers_message(int64_t pid, const void *data, size_t size, int handle);
+uint64_t transfers_tick(void);
+void     transfers_stop(void);
+
 /* SNIP (snip.c; wm/protocol.h). WM_SNIP from Snip starts a capture: after
  * its delay the scene is frozen (compose_scene while snip_freezing, which
  * leaves out the pointer and snip_hides' windows), then while

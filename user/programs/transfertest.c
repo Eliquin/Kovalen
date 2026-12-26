@@ -27,6 +27,7 @@
 #include "transfer/engine.h"
 #include "transfer/engine_kovalen.h"
 #include "transfer/journal.h"
+#include "transfer/client.h"
 
 static int failures;
 
@@ -540,11 +541,93 @@ static int bench(void)
     return failures;
 }
 
+/* `transfertest service NAME same|other`: a client of the transferk that
+ * published NAME (transferk --test-port). "same": a copy through it, a
+ * refused job (into itself), the list, forget. "other": run as another
+ * account, it must be refused with NOT_YOURS (TR2: transferk serves only
+ * its own account). */
+static uint8_t seen_state;
+static uint64_t seen_job;
+static void saw(void *arg, const struct tx_progress *pr)
+{
+    (void)arg;
+    if (pr->job == seen_job)
+        seen_state = pr->state;
+}
+
+static int service(const char *name, bool same)
+{
+    struct tc_client c;
+    int err = -EAGAIN;
+    for (int i = 0; i < 100 && err < 0; i++) {   /* transferk may still be starting */
+        err = tc_connect_name(&c, name);
+        if (err == -ENOENT)
+            sleep_ms(50);
+        else
+            break;
+    }
+    if (!same) {
+        /* The kernel's who says we aren't its account: the hello is
+         * answered with the refusal, and nothing else is served. */
+        CHECK(err == -EPERM);
+        return failures;
+    }
+    CHECK(err == 0);
+    if (err < 0)
+        return failures;
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    p(src, root, "src");
+    p(dst, root, "dst");
+    CHECK(dir_create(src) == 0 && dir_create(dst) == 0);
+    p(x, src, "one.txt");
+    put(x, "one");
+    p(x, src, "two.txt");
+    put(x, "two");
+    c.on_progress = saw;
+    struct tx_reply r;
+    CHECK(tc_watch(&c, true, &r) == 0);
+    const char *sources[] = { src };
+    /* Into itself: refused, with the rule that decided. */
+    CHECK(tc_job_new(&c, TJ_COPY, TJ_ASK, 0, src, sources, 1, NULL, &r) == -EINVAL &&
+          r.rule == TX_RULE_INTO_ITSELF);
+    uint64_t job = 0;
+    err = tc_job_new(&c, TJ_COPY, TJ_ASK, TJ_VERIFY, dst, sources, 1, &job, &r);
+    if (err != 0)
+        printf("transfertest: the job was refused: %d, rule %u, \"%s\"\n", err, r.rule, r.text);
+    CHECK(err == 0);
+    seen_job = job;
+    for (int i = 0; i < 400 && seen_state != TX_FINISHED; i++)
+        (void)tc_wait(&c, 50);
+    CHECK(seen_state == TX_FINISHED);
+    char want[FILE_PATH_MAX];
+    p(want, dst, "src/two.txt");
+    CHECK(holds(want, "two"));
+    struct tx_job_record *jobs = NULL;
+    uint32_t count = 0;
+    CHECK(tc_list(&c, &jobs, &count, &r) == 0 && count >= 1);
+    bool listed = false;
+    for (uint32_t i = 0; i < count; i++)
+        if (jobs[i].job == job)
+            listed = jobs[i].state == TX_FINISHED && jobs[i].items_done == jobs[i].items_total;
+    CHECK(listed);
+    free(jobs);
+    CHECK(tc_control(&c, TX_FORGET, job, &r) == 0);
+    CHECK(tc_control(&c, TX_FORGET, job, &r) == -ENOENT && r.rule == TX_RULE_NO_JOB);
+    tc_close(&c);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
     snprintf(root, sizeof root, "/tmp/transfertest-%d", (int)getpid());
     wipe(root);
     CHECK(dir_create(root) == 0);
+    if (argc == 4 && strcmp(argv[1], "service") == 0) {
+        int failed = service(argv[2], strcmp(argv[3], "same") == 0);
+        wipe(root);
+        printf("transfertest service %s: %s\n", argv[3], failed ? "FAILED" : "passed");
+        return failed;
+    }
     if (argc == 2 && strcmp(argv[1], "bench") == 0) {
         int failed = bench();
         wipe(root);

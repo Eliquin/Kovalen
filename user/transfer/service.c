@@ -1,0 +1,1415 @@
+/*
+ * service.c - transferk's queue, jobs and requests (service.h says what
+ * and why; protocol.h is the contract with programs).
+ *
+ * A JOB'S LIFE
+ *   QUEUED     made, or resumed after a restart, or decided on; starts
+ *              when no running job shares one of its disks.
+ *   RUNNING    its thread runs te_open (the first time) and te_run.
+ *   PAUSED     the person paused it (kept across restarts: mark_paused),
+ *              or it paused itself (a full disk, a gone disk, the
+ *              breaker: pause_error and text say why). Resume queues it.
+ *   WAITING    everything else is done; files wait for decisions. A
+ *              decision queues it again.
+ *   FINISHED, CANCELLED, FAILED   ended; kept in the list (its journal
+ *              too) until forgotten, the oldest first when the list is
+ *              full.
+ *
+ * LOCKING. One lock (os->lock) guards, for every job: `running`,
+ * `worker_done`, `result`, the progress snapshot, the mirror of waiting
+ * files and the inbox of decisions. A job's tj_job and te_engine belong
+ * to its thread while `running`, to the main thread otherwise; the main
+ * thread sets `running` before it starts the thread and clears it only
+ * after joining it. Callbacks from the job (on_change, on_progress,
+ * at_pass) run in whichever thread owns the job and take the lock
+ * themselves, so the owner never holds it while calling the journal.
+ */
+#ifdef TRANSFER_HOST
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
+#include "kovalen.h"
+#endif
+#include "transfer/service.h"
+#include "transfer/policy.h"
+
+#define ENDED_KEPT      32              /* ended jobs kept in the list      */
+#define INBOX_SLACK     256             /* decisions queued beyond the files
+                                         * waiting, before a pass takes them */
+#define TICK_MS         (1000u / TX_PROGRESS_HZ)
+
+struct decision {
+    uint32_t item;
+    uint8_t  decision;
+};
+
+struct ts_job {
+    struct ts_service *svc;
+    uint64_t id;
+    struct tj_job job;
+    bool     job_live;                  /* `job` holds a job (not freed)   */
+    struct te_engine e;
+    bool     opened;                    /* te_open succeeded               */
+    const struct te_fs *fs;
+    void    *fs_owner;
+    /* State, kept by the main thread. */
+    uint8_t  state;                     /* enum tx_state                   */
+    bool     cancel_wanted;             /* under the lock: the worker reads it */
+    bool     pause_wanted;              /* under the lock: asked while te_open
+                                         * ran (it clears the engine's flag) */
+    int32_t  pause_error;
+    char     text[TX_TEXT_MAX];
+    uint32_t kept, warnings, specials;
+    /* The thread. `running` and `worker_done` under the lock. */
+    void    *thread;
+    bool     running, worker_done;
+    enum te_result result;
+    int      open_error;                /* te_open failed (negative)       */
+    /* Under the lock: progress, its generation, the rate. */
+    struct te_progress prog;
+    uint64_t gen, sent_gen;
+    uint8_t  sent_state;                /* main thread: the state last told */
+    uint64_t rate, rate_bytes, rate_ms;
+    /* Under the lock: the waiting files, and where each item's is. */
+    struct tx_item_record *aside;
+    uint32_t aside_count, aside_cap;
+    uint32_t *slot_of;
+    uint32_t slot_cap;
+    bool     mirror_lost;               /* out of memory: rebuilt when stopped */
+    struct decision *inbox;
+    uint32_t inbox_count, inbox_cap;
+    /* Copies that never change. */
+    uint8_t  op, conflict;
+    uint32_t flags;
+    uint32_t agent;
+    char     dest[TJ_PATH_MAX];
+    char   (*sources)[TJ_PATH_MAX];
+    uint32_t source_count;
+    char     title[TX_NAME_MAX];
+    char     devices[TS_DEVICES_MAX][TS_DEVICE_MAX];
+    uint32_t device_count;
+};
+
+static void lock(struct ts_service *s)   { s->os->lock(s->os->ctx); }
+static void unlock(struct ts_service *s) { s->os->unlock(s->os->ctx); }
+
+static void copy_text(char *out, size_t size, const char *in)
+{
+    size_t n = strlen(in);
+    if (n >= size)
+        n = size - 1;
+    memcpy(out, in, n);
+    out[n] = '\0';
+}
+
+static const char *base_name(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash != NULL && slash[1] != '\0' ? slash + 1 : path;
+}
+
+static bool at_or_below(const char *path, const char *top)
+{
+    size_t n = strlen(top);
+    if (strcmp(top, "/") == 0)
+        return true;
+    return strncmp(path, top, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
+static bool ended(const struct ts_job *job)
+{
+    return job->state == TX_FINISHED || job->state == TX_CANCELLED || job->state == TX_FAILED;
+}
+
+/* ------------------------------------------------------------ mirror -- */
+
+static void mirror_clear_locked(struct ts_job *job)
+{
+    job->aside_count = 0;
+    for (uint32_t i = 0; i < job->slot_cap; i++)
+        job->slot_of[i] = UINT32_MAX;
+}
+
+/* Item `id` of the job changed: copy what the mirror shows of it. In the
+ * thread that owns the job (it reads the job), then under the lock. */
+static void mirror_change(void *arg, uint32_t id)
+{
+    struct ts_job *job = arg;
+    struct ts_service *s = job->svc;
+    if (id == TJ_NONE) {
+        lock(s);
+        mirror_clear_locked(job);
+        job->gen++;
+        unlock(s);
+        return;
+    }
+    const struct tj_item *it = &job->job.items[id];
+    struct tx_item_record rec = { 0 };
+    bool aside = it->state == TJ_ASIDE;
+    if (aside) {
+        rec.item = id;
+        rec.reason = it->reason;
+        rec.kind = it->kind;
+        rec.error = it->error;
+        rec.size = it->size;
+        rec.mtime = it->mtime;
+        rec.seen_size = it->seen_size;
+        rec.seen_mtime = it->seen_mtime;
+        if (tj_source_path(&job->job, id, rec.path, sizeof rec.path) < 0)
+            copy_text(rec.path, sizeof rec.path, tj_name(&job->job, id));
+    }
+    lock(s);
+    if (id >= job->slot_cap) {
+        uint32_t want = job->slot_cap ? job->slot_cap : 64;
+        while (want <= id)
+            want = want > UINT32_MAX / 2 ? id + 1 : want * 2;
+        uint32_t *bigger = realloc(job->slot_of, (size_t)want * sizeof *bigger);
+        if (bigger == NULL) {
+            job->mirror_lost = true;
+            unlock(s);
+            return;
+        }
+        for (uint32_t i = job->slot_cap; i < want; i++)
+            bigger[i] = UINT32_MAX;
+        job->slot_of = bigger;
+        job->slot_cap = want;
+    }
+    uint32_t slot = job->slot_of[id];
+    if (aside) {
+        if (slot == UINT32_MAX) {
+            if (job->aside_count == job->aside_cap) {
+                uint32_t want = job->aside_cap ? job->aside_cap * 2 : 16;
+                struct tx_item_record *bigger =
+                    realloc(job->aside, (size_t)want * sizeof *bigger);
+                if (bigger == NULL) {
+                    job->mirror_lost = true;
+                    unlock(s);
+                    return;
+                }
+                job->aside = bigger;
+                job->aside_cap = want;
+            }
+            slot = job->aside_count++;
+            job->slot_of[id] = slot;
+        }
+        job->aside[slot] = rec;
+    } else if (slot != UINT32_MAX) {
+        /* The last record takes its place. */
+        uint32_t last = --job->aside_count;
+        if (slot != last) {
+            job->aside[slot] = job->aside[last];
+            job->slot_of[job->aside[slot].item] = slot;
+        }
+        job->slot_of[id] = UINT32_MAX;
+    }
+    job->gen++;
+    unlock(s);
+}
+
+/* The main thread owns the job: the mirror made again from it. */
+static void mirror_rebuild(struct ts_job *job)
+{
+    lock(job->svc);
+    mirror_clear_locked(job);
+    job->mirror_lost = false;
+    unlock(job->svc);
+    for (uint32_t id = 0; id < job->job.count; id++)
+        if (job->job.items[id].state == TJ_ASIDE)
+            mirror_change(job, id);
+}
+
+/* ---------------------------------------------------- job callbacks -- */
+
+static void on_progress(void *arg, const struct te_progress *p)
+{
+    struct ts_job *job = arg;
+    lock(job->svc);
+    job->prog = *p;
+    job->gen++;
+    unlock(job->svc);
+}
+
+/* At the start of a pass, in the job's thread: the person's decisions. */
+static bool at_pass(void *arg)
+{
+    struct ts_job *job = arg;
+    struct ts_service *s = job->svc;
+    lock(s);
+    uint32_t n = job->inbox_count;
+    struct decision *taken = job->inbox;
+    job->inbox = NULL;
+    job->inbox_count = job->inbox_cap = 0;
+    unlock(s);
+    bool any = false;
+    for (uint32_t i = 0; i < n; i++)
+        if (tj_set_decision(&job->job, taken[i].item, (enum tj_decision)taken[i].decision) == 0)
+            any = true;
+    free(taken);
+    return any;
+}
+
+static int worker(void *arg)
+{
+    struct ts_job *job = arg;
+    enum te_result r = TE_FAILED;
+    int open_error = 0;
+    if (!job->opened) {
+        open_error = te_open(&job->e, &job->job, job->fs);
+        if (open_error == 0) {
+            job->opened = true;
+            job->e.on_progress = on_progress;
+            job->e.progress_arg = job;
+            job->e.at_pass = at_pass;
+            job->e.pass_arg = job;
+        }
+    }
+    if (job->opened) {
+        /* Asked while te_open ran: it set up the engine afresh, and the
+         * request it may have cleared is kept here. */
+        lock(job->svc);
+        bool cancel = job->cancel_wanted;
+        bool pause = job->pause_wanted;
+        unlock(job->svc);
+        if (cancel)
+            te_request_cancel(&job->e);
+        if (pause)
+            te_request_pause(&job->e);
+        r = te_run(&job->e);
+    }
+    lock(job->svc);
+    job->result = r;
+    job->open_error = open_error;
+    job->worker_done = true;
+    unlock(job->svc);
+    return 0;
+}
+
+/* -------------------------------------------------------------- jobs -- */
+
+static void job_free(struct ts_service *s, struct ts_job *job)
+{
+    if (job->opened)
+        te_close(&job->e);
+    if (job->fs_owner != NULL)
+        s->os->job_fs_free(s->os->ctx, job->fs_owner);
+    if (job->job_live)
+        tj_free(&job->job);
+    free(job->aside);
+    free(job->slot_of);
+    free(job->inbox);
+    free(job->sources);
+    free(job);
+}
+
+static struct ts_job *find_job(struct ts_service *s, uint64_t id)
+{
+    for (uint32_t i = 0; i < s->job_count; i++)
+        if (s->jobs[i]->id == id)
+            return s->jobs[i];
+    return NULL;
+}
+
+static void drop_job(struct ts_service *s, uint32_t index)
+{
+    job_free(s, s->jobs[index]);
+    memmove(&s->jobs[index], &s->jobs[index + 1],
+            (s->job_count - index - 1) * sizeof s->jobs[0]);
+    s->job_count--;
+}
+
+/* The copies the main thread reads without the job: paths, title, disks. */
+static int job_describe(struct ts_service *s, struct ts_job *job)
+{
+    const struct tj_job *j = &job->job;
+    job->op = j->op;
+    job->conflict = j->conflict;
+    job->flags = j->flags;
+    job->agent = j->who_set ? j->who_agent : 0;
+    copy_text(job->dest, sizeof job->dest, j->dest);
+    if (j->source_count == 0)
+        return -EINVAL;                 /* a journal cut before its sources */
+    job->sources = malloc((size_t)j->source_count * sizeof *job->sources);
+    if (job->sources == NULL)
+        return -ENOMEM;
+    memcpy(job->sources, j->sources, (size_t)j->source_count * sizeof *job->sources);
+    job->source_count = j->source_count;
+    const char *first = base_name(j->sources[0]);
+    if (j->source_count == 1)
+        copy_text(job->title, sizeof job->title, first);
+    else {
+        char more[24];
+        int n = snprintf(more, sizeof more, " and %u more", j->source_count - 1);
+        size_t room = sizeof job->title - (size_t)n - 1;
+        size_t len = strlen(first) < room ? strlen(first) : room;
+        memcpy(job->title, first, len);
+        memcpy(job->title + len, more, (size_t)n + 1);
+    }
+    /* The disks it uses: its destination's and its sources'. */
+    job->device_count = 0;
+    for (uint32_t i = 0; i <= j->source_count && job->device_count < TS_DEVICES_MAX; i++) {
+        const char *path = i == 0 ? (j->op == TJ_DELETE ? NULL : j->dest) : j->sources[i - 1];
+        if (path == NULL)
+            continue;
+        char device[TS_DEVICE_MAX] = "";
+        if (s->os->device_of(s->os->ctx, path, device, sizeof device) < 0)
+            device[0] = '\0';
+        bool seen = false;
+        for (uint32_t d = 0; d < job->device_count && !seen; d++)
+            seen = strcmp(job->devices[d], device) == 0;
+        if (!seen)
+            copy_text(job->devices[job->device_count++], TS_DEVICE_MAX, device);
+    }
+    job->prog.items_total = j->count;
+    job->prog.items_done = j->done;
+    job->prog.items_aside = j->aside;
+    job->prog.current = TJ_NONE;
+    return 0;
+}
+
+static struct ts_job *job_new(struct ts_service *s, uint64_t id)
+{
+    struct ts_job *job = calloc(1, sizeof *job);
+    if (job == NULL)
+        return NULL;
+    job->svc = s;
+    job->id = id;
+    return job;
+}
+
+/* Room for one more job: the oldest ended one goes if the list is full. */
+static bool make_room(struct ts_service *s)
+{
+    if (s->job_count < TX_JOBS_MAX)
+        return true;
+    for (uint32_t i = 0; i < s->job_count; i++)
+        if (ended(s->jobs[i])) {
+            s->os->journal_remove(s->os->ctx, s->jobs[i]->id);
+            drop_job(s, i);
+            return true;
+        }
+    return false;
+}
+
+/* An ended job keeps only its summary: the journal's items go. */
+static void job_ended(struct ts_service *s, struct ts_job *job)
+{
+    if (job->opened) {
+        job->kept = job->e.kept_sources;
+        job->warnings = job->e.warnings;
+        job->specials = job->e.specials;
+        te_close(&job->e);
+        job->opened = false;
+    }
+    if (job->fs_owner != NULL) {
+        s->os->job_fs_free(s->os->ctx, job->fs_owner);
+        job->fs_owner = NULL;
+        job->fs = NULL;
+    }
+    lock(s);
+    mirror_clear_locked(job);
+    free(job->inbox);
+    job->inbox = NULL;
+    job->inbox_count = job->inbox_cap = 0;
+    job->gen++;
+    unlock(s);
+    if (job->job_live) {
+        job->job.on_change = NULL;
+        tj_free(&job->job);
+        job->job_live = false;
+    }
+    s->os->mark_paused(s->os->ctx, job->id, false);
+    /* Keep at most ENDED_KEPT ended jobs. */
+    uint32_t kept = 0;
+    for (uint32_t i = s->job_count; i-- > 0;)
+        if (ended(s->jobs[i]) && ++kept > ENDED_KEPT && s->jobs[i] != job) {
+            s->os->journal_remove(s->os->ctx, s->jobs[i]->id);
+            drop_job(s, i);
+        }
+}
+
+static bool shares_disk(const struct ts_job *a, const struct ts_job *b)
+{
+    for (uint32_t i = 0; i < a->device_count; i++)
+        for (uint32_t k = 0; k < b->device_count; k++)
+            if (strcmp(a->devices[i], b->devices[k]) == 0)
+                return true;
+    return false;
+}
+
+static bool start(struct ts_service *s, struct ts_job *job)
+{
+    if (job->fs == NULL) {
+        int err = s->os->job_fs(s->os->ctx, job->id, &job->fs, &job->fs_owner);
+        if (err < 0) {
+            job->state = TX_PAUSED;
+            job->pause_error = -err;
+            copy_text(job->text, sizeof job->text, "The job's record can't be opened.");
+            return false;
+        }
+    }
+    lock(s);
+    job->running = true;
+    job->worker_done = false;
+    job->pause_wanted = false;
+    unlock(s);
+    job->state = TX_RUNNING;
+    job->pause_error = 0;
+    job->text[0] = '\0';
+    if (s->os->thread_start(s->os->ctx, worker, job, &job->thread) < 0) {
+        lock(s);
+        job->running = false;
+        unlock(s);
+        job->state = TX_QUEUED;                 /* tried again next tick   */
+        return false;
+    }
+    return true;
+}
+
+static bool running(struct ts_service *s, struct ts_job *job)
+{
+    lock(s);
+    bool r = job->running;
+    unlock(s);
+    return r;
+}
+
+/* The person's decisions, now (the main thread owns the job), and on
+ * the disk before the program hears "made": a crash or a stop before the
+ * job runs again keeps them. */
+static bool apply_inbox_now(struct ts_service *s, struct ts_job *job)
+{
+    bool any = at_pass(job);
+    if (job->job.out.size == 0)
+        return any;
+    int err = 0;
+    if (job->fs == NULL)
+        err = s->os->job_fs(s->os->ctx, job->id, &job->fs, &job->fs_owner);
+    if (err == 0)
+        err = job->fs->journal_write(job->fs->ctx, job->job.out.data, job->job.out.size);
+    if (err == 0)
+        err = job->fs->journal_sync(job->fs->ctx);
+    if (err == 0)
+        tj_out_clear(&job->job);
+    /* (else kept in memory: te_open writes them when the job runs) */
+    return any;
+}
+
+/* A job's thread ended: what it ran into decides the state. */
+static void reap(struct ts_service *s, struct ts_job *job);
+
+/* A job whose thread has ended but isn't reaped yet is reaped now, so a
+ * request sees what it really is (not "running"). */
+static void settle(struct ts_service *s, struct ts_job *job)
+{
+    lock(s);
+    bool done = job->running && job->worker_done;
+    unlock(s);
+    if (done)
+        reap(s, job);
+}
+
+static void reap(struct ts_service *s, struct ts_job *job)
+{
+    s->os->thread_join(s->os->ctx, job->thread);
+    job->thread = NULL;
+    lock(s);
+    job->running = false;
+    enum te_result r = job->result;
+    int open_error = job->open_error;
+    bool lost = job->mirror_lost;
+    unlock(s);
+    if (lost && job->job_live)
+        mirror_rebuild(job);
+    if (!job->opened) {
+        /* te_open failed: a disk not there, a folder gone. */
+        lock(s);
+        bool cancel = job->cancel_wanted;
+        unlock(s);
+        if (cancel) {
+            tj_set_end(&job->job, TJ_END_CANCELLED);
+            if (tj_write_all(&job->job) == 0)
+                job->fs->journal_replace(job->fs->ctx, job->job.out.data, job->job.out.size);
+            tj_out_clear(&job->job);
+            job->state = TX_CANCELLED;
+            job_ended(s, job);
+            return;
+        }
+        job->state = TX_PAUSED;
+        job->pause_error = -open_error;
+        copy_text(job->text, sizeof job->text,
+                  open_error == -ENODEV || open_error == -ENOENT
+                      ? "A folder or disk of this job isn't there."
+                      : "The job's folders can't be opened.");
+        return;
+    }
+    switch (r) {
+    case TE_FINISHED:
+        job->state = TX_FINISHED;
+        job_ended(s, job);
+        break;
+    case TE_WAITING_FOR_YOU:
+        if (apply_inbox_now(s, job))
+            job->state = TX_QUEUED;
+        else
+            job->state = TX_WAITING;
+        break;
+    case TE_PAUSED:
+        job->state = TX_PAUSED;
+        job->pause_error = job->e.pause_error;
+        copy_text(job->text, sizeof job->text, job->e.pause_text);
+        if (job->e.pause_error != 0)
+            s->os->mark_paused(s->os->ctx, job->id, false);
+        break;
+    case TE_CANCELLED:
+        job->state = TX_CANCELLED;
+        job_ended(s, job);
+        break;
+    case TE_FAILED:
+    default:
+        job->state = TX_FAILED;
+        job->pause_error = job->e.error;
+        copy_text(job->text, sizeof job->text, "The transfer engine stopped with an error.");
+        job_ended(s, job);
+        break;
+    }
+}
+
+/* ---------------------------------------------------------- answers -- */
+
+static struct ts_client *client_of(struct ts_service *s, int64_t pid)
+{
+    for (int i = 0; i < TX_CLIENTS_MAX; i++)
+        if (s->clients[i].used && s->clients[i].pid == pid)
+            return &s->clients[i];
+    return NULL;
+}
+
+static void client_drop(struct ts_service *s, struct ts_client *c)
+{
+    s->os->close(s->os->ctx, c->port);
+    memset(c, 0, sizeof *c);
+}
+
+static void send_to(struct ts_service *s, struct ts_client *c, const void *msg, size_t size,
+                    int attach)
+{
+    if (s->os->send(s->os->ctx, c->port, msg, size, attach) == -EPIPE)
+        client_drop(s, c);
+}
+
+static void reply(struct ts_service *s, struct ts_client *c, uint32_t request, int status,
+                  uint32_t count, uint64_t job, uint32_t next, enum tx_rule rule,
+                  const char *text, int attach)
+{
+    struct tx_reply r = {
+        .header = { .type = TX_EV_REPLY, .version = TX_VERSION, .request = request },
+        .status = status, .count = count, .job = job, .next = next, .rule = rule,
+    };
+    if (text != NULL)
+        copy_text(r.text, sizeof r.text, text);
+    if (status < 0)
+        s->refused++;
+    else
+        s->served++;
+    send_to(s, c, &r, sizeof r, attach);
+}
+
+static void refuse(struct ts_service *s, struct ts_client *c, uint32_t request, int status,
+                   enum tx_rule rule, const char *text)
+{
+    reply(s, c, request, status, 0, 0, 0, rule, text, -1);
+}
+
+/* Shared memory with `size` bytes of `data`, attached to an answer and
+ * closed here; -1 when it can't be made (the answer says -ENOMEM). */
+static int share(struct ts_service *s, const void *data, size_t size)
+{
+    int handle = -1;
+    if (s->os->share(s->os->ctx, data, size > 0 ? size : 1, &handle) < 0)
+        return -1;
+    return handle;
+}
+
+static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_record *r)
+{
+    memset(r, 0, sizeof *r);
+    r->job = job->id;
+    r->op = job->op;
+    r->state = job->state;
+    r->conflict = job->conflict;
+    r->flags = job->flags;
+    r->pause_error = job->pause_error;
+    r->source_count = job->source_count;
+    r->agent = job->agent;
+    r->kept_sources = job->kept;
+    r->warnings = job->warnings;
+    r->specials = job->specials;
+    copy_text(r->title, sizeof r->title, job->title);
+    copy_text(r->text, sizeof r->text, job->text);
+    copy_text(r->dest, sizeof r->dest, job->dest);
+    lock(s);
+    r->items_total = job->prog.items_total;
+    r->items_done = job->prog.items_done;
+    r->items_aside = job->prog.items_aside;
+    r->bytes_total = job->prog.bytes_total;
+    r->bytes_done = job->prog.bytes_done;
+    r->bytes_per_s = job->state == TX_RUNNING ? job->rate : 0;
+    unlock(s);
+}
+
+static void send_progress(struct ts_service *s, struct ts_job *job)
+{
+    struct tx_progress p = {
+        .header = { .type = TX_EV_PROGRESS, .version = TX_VERSION },
+        .job = job->id, .op = job->op, .state = job->state,
+        .pause_error = job->pause_error, .agent = job->agent,
+    };
+    copy_text(p.title, sizeof p.title, job->title);
+    lock(s);
+    p.items_total = job->prog.items_total;
+    p.items_done = job->prog.items_done;
+    p.items_aside = job->prog.items_aside;
+    p.bytes_total = job->prog.bytes_total;
+    p.bytes_done = job->prog.bytes_done;
+    p.bytes_per_s = job->state == TX_RUNNING ? job->rate : 0;
+    job->sent_gen = job->gen;
+    unlock(s);
+    job->sent_state = job->state;
+    for (int i = 0; i < TX_CLIENTS_MAX; i++)
+        if (s->clients[i].used && s->clients[i].watching)
+            send_to(s, &s->clients[i], &p, sizeof p, -1);
+}
+
+/* --------------------------------------------------------- requests -- */
+
+static void do_job_new(struct ts_service *s, struct ts_client *c, const struct tx_job_new *m,
+                       int attach)
+{
+    uint32_t rq = m->header.request;
+    if (m->op < TJ_COPY || m->op > TJ_DELETE || m->conflict > TJ_SKIP ||
+        (m->flags & ~TJ_FLAGS_KNOWN) != 0 || m->reserved != 0) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown operation, rule or option.");
+        return;
+    }
+    if (attach < 0) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "The paths are missing.");
+        return;
+    }
+    /* A private copy first: the sender may change its memory meanwhile. */
+    char *text = NULL;
+    long got = s->os->read_shared(s->os->ctx, attach, TX_PATHS_MAX_BYTES, &text);
+    struct tx_paths head;
+    if (got < (long)sizeof head) {
+        free(text);
+        refuse(s, c, rq, got == -ENOMEM ? -ENOMEM : -EINVAL,
+               got == -ENOMEM ? TX_RULE_NONE : TX_RULE_BAD_MESSAGE,
+               got == -ENOMEM ? "Out of memory." : "The paths can't be read.");
+        return;
+    }
+    memcpy(&head, text, sizeof head);
+    size_t avail = (size_t)got - sizeof head;
+    if (head.count == 0 || head.count > TJ_SOURCES_MAX || head.bytes > avail) {
+        free(text);
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "The list of paths is malformed.");
+        return;
+    }
+    const char *p = text + sizeof head, *end = p + head.bytes;
+    const char *paths[TJ_SOURCES_MAX + 1];
+    for (uint32_t i = 0; i <= head.count; i++) {
+        const char *nul = memchr(p, '\0', (size_t)(end - p));
+        if (nul == NULL || (size_t)(nul - p) >= TJ_PATH_MAX) {
+            free(text);
+            refuse(s, c, rq, -EINVAL, TX_RULE_BAD_PATH, "A path is too long or not ended.");
+            return;
+        }
+        paths[i] = p;
+        p = nul + 1;
+    }
+    const char *dest = m->op == TJ_DELETE ? "/" : paths[0];
+    if ((m->op == TJ_DELETE && paths[0][0] != '\0') ||
+        (m->op != TJ_DELETE && !tj_path_ok(dest))) {
+        free(text);
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_PATH, "The destination isn't a clean, whole path.");
+        return;
+    }
+    for (uint32_t i = 1; i <= head.count; i++) {
+        if (m->op != TJ_DELETE && at_or_below(dest, paths[i])) {
+            free(text);
+            refuse(s, c, rq, -EINVAL, TX_RULE_INTO_ITSELF,
+                   "A folder can't go into itself.");
+            return;
+        }
+    }
+    if (!make_room(s)) {
+        free(text);
+        refuse(s, c, rq, -EBUSY, TX_RULE_TOO_MANY, "Too many jobs; let some finish first.");
+        return;
+    }
+    /* A journal file with this number (made since we started, by hand)
+     * is never appended to: the next free number is taken. */
+    for (int tries = 0; tries < 16; tries++) {
+        char *old = NULL;
+        size_t old_size = 0;
+        int e = s->os->journal_read(s->os->ctx, s->next_id, &old, &old_size);
+        free(old);
+        if (e == -ENOENT)
+            break;
+        s->next_id++;
+    }
+    struct ts_job *job = job_new(s, s->next_id);
+    int err = job == NULL ? -ENOMEM
+                          : tj_init(&job->job, (enum tj_op)m->op, (enum tj_conflict)m->conflict,
+                                    m->flags, s->next_id, dest, true);
+    if (job != NULL && err == 0)
+        job->job_live = true;
+    /* Who asked comes first in the journal (tj_set_who: before the
+     * sources). Agents can't get here until TR6, so it is the person. */
+    if (err == 0)
+        err = tj_set_who(&job->job, s->uid, 0);
+    for (uint32_t i = 1; err == 0 && i <= head.count; i++)
+        err = tj_add_source(&job->job, paths[i]);
+    free(text);
+    if (err == 0)
+        err = job_describe(s, job);
+    if (err < 0) {
+        if (job != NULL)
+            job_free(s, job);
+        refuse(s, c, rq, err, err == -EINVAL || err == -E2BIG ? TX_RULE_BAD_PATH : TX_RULE_NONE,
+               err == -EINVAL ? "A source isn't a clean, whole path (\"/\" can't be one)."
+                              : "The job can't be made.");
+        return;
+    }
+    /* Its journal reaches the disk before the program hears "made": a
+     * job it was told about survives a crash of transferk (or a power
+     * cut) from here on. */
+    err = s->os->job_fs(s->os->ctx, job->id, &job->fs, &job->fs_owner);
+    if (err == 0)
+        err = job->fs->journal_write(job->fs->ctx, job->job.out.data, job->job.out.size);
+    if (err == 0)
+        err = job->fs->journal_sync(job->fs->ctx);
+    tj_out_clear(&job->job);
+    if (err < 0) {
+        s->os->journal_remove(s->os->ctx, job->id);
+        job_free(s, job);
+        refuse(s, c, rq, err, TX_RULE_NONE, "The job's record can't be saved.");
+        return;
+    }
+    job->job.on_change = mirror_change;
+    job->job.change_arg = job;
+    job->state = TX_QUEUED;
+    s->jobs[s->job_count++] = job;
+    s->next_id++;
+    reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
+    ts_tick(s);                                 /* start it now if it may  */
+}
+
+static void do_list(struct ts_service *s, struct ts_client *c, uint32_t rq)
+{
+    size_t n = s->job_count;
+    struct tx_job_record *records = calloc(n > 0 ? n : 1, sizeof *records);
+    if (records == NULL) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    for (size_t i = 0; i < n; i++)
+        fill_record(s, s->jobs[i], &records[i]);
+    int h = share(s, records, n * sizeof *records);
+    free(records);
+    if (h < 0) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    reply(s, c, rq, 0, (uint32_t)n, 0, 0, TX_RULE_NONE, NULL, h);
+    s->os->close(s->os->ctx, h);
+}
+
+static void do_items(struct ts_service *s, struct ts_client *c, const struct tx_job_ref *m,
+                     struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    lock(s);
+    uint32_t total = job->aside_count;
+    uint32_t from = m->from < total ? m->from : total;
+    uint32_t n = total - from < TX_ITEMS_PER_CALL ? total - from : TX_ITEMS_PER_CALL;
+    struct tx_item_record *copy = malloc((size_t)(n > 0 ? n : 1) * sizeof *copy);
+    if (copy != NULL && n > 0)          /* (none aside: aside may be NULL) */
+        memcpy(copy, job->aside + from, (size_t)n * sizeof *copy);
+    unlock(s);
+    if (copy == NULL) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    int h = share(s, copy, (size_t)n * sizeof *copy);
+    free(copy);
+    if (h < 0) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    uint32_t next = from + n < total ? from + n : 0;
+    reply(s, c, rq, 0, n, job->id, next, TX_RULE_NONE, NULL, h);
+    s->os->close(s->os->ctx, h);
+}
+
+static void do_paths(struct ts_service *s, struct ts_client *c, uint32_t rq, struct ts_job *job)
+{
+    size_t bytes = strlen(job->op == TJ_DELETE ? "" : job->dest) + 1;
+    for (uint32_t i = 0; i < job->source_count; i++)
+        bytes += strlen(job->sources[i]) + 1;
+    char *buf = malloc(sizeof(struct tx_paths) + bytes);
+    if (buf == NULL) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    struct tx_paths head = { .count = job->source_count, .bytes = (uint32_t)bytes };
+    memcpy(buf, &head, sizeof head);
+    char *p = buf + sizeof head;
+    const char *dest = job->op == TJ_DELETE ? "" : job->dest;
+    memcpy(p, dest, strlen(dest) + 1);
+    p += strlen(dest) + 1;
+    for (uint32_t i = 0; i < job->source_count; i++) {
+        size_t n = strlen(job->sources[i]) + 1;
+        memcpy(p, job->sources[i], n);
+        p += n;
+    }
+    int h = share(s, buf, sizeof head + bytes);
+    free(buf);
+    if (h < 0) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    reply(s, c, rq, 0, job->source_count, job->id, 0, TX_RULE_NONE, NULL, h);
+    s->os->close(s->os->ctx, h);
+}
+
+/* Queue a decision for a waiting file: into the inbox while the job runs
+ * (taken at its next pass), else applied now. */
+static int decide_one(struct ts_service *s, struct ts_job *job, uint32_t item, uint8_t decision)
+{
+    lock(s);
+    if (job->inbox_count == job->inbox_cap) {
+        uint32_t want = job->inbox_cap ? job->inbox_cap * 2 : 16;
+        struct decision *bigger = realloc(job->inbox, (size_t)want * sizeof *bigger);
+        if (bigger == NULL) {
+            unlock(s);
+            return -ENOMEM;
+        }
+        job->inbox = bigger;
+        job->inbox_cap = want;
+    }
+    job->inbox[job->inbox_count++] = (struct decision){ item, decision };
+    unlock(s);
+    return 0;
+}
+
+/* After decisions: a job that isn't running takes them now. */
+static void decisions_made(struct ts_service *s, struct ts_job *job)
+{
+    if (running(s, job))
+        return;
+    if (apply_inbox_now(s, job) && job->state == TX_WAITING)
+        job->state = TX_QUEUED;
+}
+
+static bool allowed(const struct tx_item_record *r, uint8_t decision)
+{
+    return decision >= TJ_DECIDE_RETRY && decision <= TJ_DECIDE_MAX &&
+           tp_decision_allowed((enum tj_reason)r->reason, r->kind, r->kind,
+                               (enum tj_decision)decision);
+}
+
+static void do_decide(struct ts_service *s, struct ts_client *c, const struct tx_decide *m,
+                      struct ts_job *job, bool all)
+{
+    uint32_t rq = m->header.request;
+    settle(s, job);
+    if (ended(job) || !job->job_live) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "The job has ended.");
+        return;
+    }
+    if (m->reserved != 0 || m->reason > TJ_REASON_MAX) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown reason.");
+        return;
+    }
+    /* Which files, from the mirror (under the lock: the job may run). */
+    uint32_t n = 0, cap = 0;
+    uint32_t *items = NULL;
+    bool found = false, ok = true;
+    lock(s);
+    for (uint32_t i = 0; i < job->aside_count && ok; i++) {
+        const struct tx_item_record *r = &job->aside[i];
+        if (all ? (m->reason == 0 || r->reason == m->reason) : r->item == m->item) {
+            found = true;
+            if (!allowed(r, m->decision))
+                continue;
+            if (n == cap) {
+                uint32_t want = cap ? cap * 2 : 16;
+                uint32_t *bigger = realloc(items, (size_t)want * sizeof *bigger);
+                if (bigger == NULL) {
+                    ok = false;
+                    break;
+                }
+                items = bigger;
+                cap = want;
+            }
+            items[n++] = r->item;
+        }
+    }
+    unlock(s);
+    if (!ok) {
+        free(items);
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    if (!all && !found) {
+        free(items);
+        refuse(s, c, rq, -ENOENT, TX_RULE_NO_JOB, "That file isn't waiting.");
+        return;
+    }
+    if (!all && n == 0) {
+        free(items);
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_ALLOWED,
+               "That choice isn't offered for this file.");
+        return;
+    }
+    /* At most the waiting files and a little more stay queued until the
+     * job's next pass takes them: asking again and again can't fill the
+     * memory. */
+    lock(s);
+    bool full = (uint64_t)job->inbox_count + n > (uint64_t)job->aside_count + INBOX_SLACK;
+    unlock(s);
+    if (full) {
+        free(items);
+        refuse(s, c, rq, -EBUSY, TX_RULE_NOT_NOW,
+               "Earlier decisions for this job are still being taken; ask again soon.");
+        return;
+    }
+    int err = 0;
+    for (uint32_t i = 0; i < n && err == 0; i++)
+        err = decide_one(s, job, items[i], m->decision);
+    free(items);
+    decisions_made(s, job);
+    if (err < 0)
+        refuse(s, c, rq, err, TX_RULE_NONE, "Out of memory.");
+    else
+        reply(s, c, rq, 0, n, job->id, 0, TX_RULE_NONE, NULL, -1);
+    ts_tick(s);
+}
+
+static void do_control(struct ts_service *s, struct ts_client *c, uint16_t type,
+                       const struct tx_job_ref *m, struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    settle(s, job);
+    bool is_running = running(s, job);
+    switch (type) {
+    case TX_PAUSE:
+        if (is_running) {
+            lock(s);
+            job->pause_wanted = true;       /* te_open may be clearing it */
+            unlock(s);
+            te_request_pause(&job->e);
+            s->os->mark_paused(s->os->ctx, job->id, true);
+        } else if (job->state == TX_QUEUED) {
+            job->state = TX_PAUSED;
+            job->pause_error = 0;
+            copy_text(job->text, sizeof job->text, "Paused.");
+            s->os->mark_paused(s->os->ctx, job->id, true);
+        } else {
+            refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "Only a running or queued job pauses.");
+            return;
+        }
+        break;
+    case TX_RESUME:
+        if (is_running || job->state != TX_PAUSED) {
+            refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "Only a paused job resumes.");
+            return;
+        }
+        job->state = TX_QUEUED;
+        job->text[0] = '\0';
+        job->pause_error = 0;
+        s->os->mark_paused(s->os->ctx, job->id, false);
+        break;
+    case TX_CANCEL:
+        if (ended(job)) {
+            refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "The job has ended.");
+            return;
+        }
+        lock(s);
+        job->cancel_wanted = true;          /* the worker may be reading it */
+        unlock(s);
+        if (is_running)
+            te_request_cancel(&job->e);
+        else
+            start(s, job);                      /* ends it, whatever its disk */
+        break;
+    case TX_FORGET:
+        if (!ended(job) || is_running) {
+            refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "Only an ended job can be forgotten.");
+            return;
+        }
+        for (uint32_t i = 0; i < s->job_count; i++)
+            if (s->jobs[i] == job) {
+                s->os->journal_remove(s->os->ctx, job->id);
+                uint64_t id = job->id;
+                drop_job(s, i);
+                reply(s, c, rq, 0, 0, id, 0, TX_RULE_NONE, NULL, -1);
+                return;
+            }
+        return;
+    }
+    reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
+    ts_tick(s);
+}
+
+static size_t size_of(uint16_t type)
+{
+    switch (type) {
+    case TX_HELLO:
+    case TX_GOODBYE:
+    case TX_LIST:       return sizeof(struct tx_header);
+    case TX_JOB_NEW:    return sizeof(struct tx_job_new);
+    case TX_ITEMS:
+    case TX_PATHS:
+    case TX_PAUSE:
+    case TX_RESUME:
+    case TX_CANCEL:
+    case TX_FORGET:     return sizeof(struct tx_job_ref);
+    case TX_DECIDE:
+    case TX_DECIDE_ALL: return sizeof(struct tx_decide);
+    case TX_WATCH:      return sizeof(struct tx_watch);
+    default:            return 0;
+    }
+}
+
+static bool reads_only(uint16_t type)
+{
+    return type == TX_HELLO || type == TX_LIST || type == TX_ITEMS || type == TX_PATHS ||
+           type == TX_WATCH || type == TX_GOODBYE;
+}
+
+void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
+                int attach)
+{
+    struct tx_header h;
+    if (size < sizeof h) {
+        s->refused++;
+        goto out;
+    }
+    memcpy(&h, msg, sizeof h);
+    if (h.type == TX_HELLO) {
+        /* The program's port: the only way to answer it. */
+        if (attach < 0 || size != sizeof h) {
+            s->refused++;
+            goto out;
+        }
+        struct ts_client tmp = { .used = true, .pid = who->pid, .port = attach };
+        if (who->uid != s->uid) {
+            reply(s, &tmp, h.request, -EPERM, 0, 0, 0, TX_RULE_NOT_YOURS,
+                  "This is another person's transfer service.", -1);
+            if (tmp.used)
+                s->os->close(s->os->ctx, attach);
+            return;
+        }
+        if (h.version != TX_VERSION) {
+            reply(s, &tmp, h.request, -EPROTO, 0, 0, 0, TX_RULE_BAD_MESSAGE,
+                  "Another protocol version.", -1);
+            if (tmp.used)
+                s->os->close(s->os->ctx, attach);
+            return;
+        }
+        struct ts_client *c = client_of(s, who->pid);
+        if (c != NULL) {
+            s->os->close(s->os->ctx, c->port);  /* a new port for the same program */
+        } else {
+            for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
+                if (!s->clients[i].used)
+                    c = &s->clients[i];
+        }
+        if (c == NULL) {
+            /* Full: programs that ended without a goodbye give their
+             * place back (a send to them fails). */
+            struct tx_header alive = { .type = TX_EV_ALIVE, .version = TX_VERSION };
+            for (int i = 0; i < TX_CLIENTS_MAX; i++)
+                if (s->clients[i].used)
+                    send_to(s, &s->clients[i], &alive, sizeof alive, -1);
+            for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
+                if (!s->clients[i].used)
+                    c = &s->clients[i];
+        }
+        if (c == NULL) {
+            reply(s, &tmp, h.request, -EBUSY, 0, 0, 0, TX_RULE_TOO_MANY,
+                  "Too many programs are connected.", -1);
+            if (tmp.used)
+                s->os->close(s->os->ctx, attach);
+            return;
+        }
+        *c = (struct ts_client){ .used = true, .pid = who->pid, .port = attach };
+        reply(s, c, h.request, 0, TX_VERSION, 0, 0, TX_RULE_NONE, NULL, -1);
+        return;
+    }
+    struct ts_client *c = client_of(s, who->pid);
+    if (c == NULL) {
+        s->refused++;                           /* nowhere to answer       */
+        goto out;
+    }
+    if (who->uid != s->uid) {
+        refuse(s, c, h.request, -EPERM, TX_RULE_NOT_YOURS,
+               "This is another person's transfer service.");
+        goto out;
+    }
+    size_t want = size_of(h.type);
+    if (want == 0 || size != want || h.version != TX_VERSION) {
+        refuse(s, c, h.request, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown or malformed request.");
+        goto out;
+    }
+    if (who->agent != 0 && !reads_only(h.type)) {
+        refuse(s, c, h.request, -EPERM, TX_RULE_AGENT_LATER,
+               "Agents may look at transfers, not start or change them (yet).");
+        goto out;
+    }
+    if (h.type == TX_GOODBYE) {
+        client_drop(s, c);
+        goto out;
+    }
+    if (h.type == TX_JOB_NEW) {
+        struct tx_job_new m;
+        memcpy(&m, msg, sizeof m);
+        do_job_new(s, c, &m, attach);
+        goto out;
+    }
+    if (h.type == TX_LIST) {
+        do_list(s, c, h.request);
+        goto out;
+    }
+    if (h.type == TX_WATCH) {
+        struct tx_watch m;
+        memcpy(&m, msg, sizeof m);
+        if (m.on > 1 || m.reserved != 0) {
+            refuse(s, c, h.request, -EINVAL, TX_RULE_BAD_MESSAGE, "Watch is 0 or 1.");
+            goto out;
+        }
+        c->watching = m.on == 1;
+        reply(s, c, h.request, 0, 0, 0, 0, TX_RULE_NONE, NULL, -1);
+        goto out;
+    }
+    if (h.type == TX_DECIDE || h.type == TX_DECIDE_ALL) {
+        struct tx_decide m;
+        memcpy(&m, msg, sizeof m);
+        struct ts_job *job = find_job(s, m.job);
+        if (job == NULL)
+            refuse(s, c, h.request, -ENOENT, TX_RULE_NO_JOB, "No such job.");
+        else
+            do_decide(s, c, &m, job, h.type == TX_DECIDE_ALL);
+        goto out;
+    }
+    struct tx_job_ref m;
+    memcpy(&m, msg, sizeof m);
+    struct ts_job *job = find_job(s, m.job);
+    if (job == NULL || m.reserved != 0) {
+        refuse(s, c, h.request, job == NULL ? -ENOENT : -EINVAL,
+               job == NULL ? TX_RULE_NO_JOB : TX_RULE_BAD_MESSAGE,
+               job == NULL ? "No such job." : "Malformed request.");
+        goto out;
+    }
+    if (h.type == TX_ITEMS)
+        do_items(s, c, &m, job);
+    else if (h.type == TX_PATHS)
+        do_paths(s, c, h.request, job);
+    else
+        do_control(s, c, h.type, &m, job);
+out:
+    if (attach >= 0)
+        s->os->close(s->os->ctx, attach);
+}
+
+/* ------------------------------------------------------------ ticks -- */
+
+void ts_tick(struct ts_service *s)
+{
+    uint64_t now = s->os->now_ms(s->os->ctx);
+    /* Threads that ended. */
+    for (uint32_t i = 0; i < s->job_count; i++) {
+        struct ts_job *job = s->jobs[i];
+        lock(s);
+        bool done = job->running && job->worker_done;
+        unlock(s);
+        if (done) {
+            reap(s, job);
+            /* reap may have dropped older ended jobs: start over. */
+            i = (uint32_t)-1;
+        }
+    }
+    /* Queued jobs whose disks are free, oldest first. */
+    for (uint32_t i = 0; i < s->job_count; i++) {
+        struct ts_job *job = s->jobs[i];
+        if (job->state != TX_QUEUED)
+            continue;
+        bool free_disks = true;
+        for (uint32_t k = 0; k < s->job_count && free_disks; k++)
+            if (s->jobs[k] != job && running(s, s->jobs[k]) && shares_disk(job, s->jobs[k]))
+                free_disks = false;
+        if (free_disks)
+            start(s, job);
+    }
+    /* Speed, once a second, and progress to watchers: at most
+     * TX_PROGRESS_HZ times a second (timed from the last paced round, so
+     * ticks that messages cause can't hold it back), but a change of
+     * state (waiting, paused, ended...) at once. */
+    bool due = now - s->last_tick_ms >= TICK_MS - TICK_MS / 4;
+    for (uint32_t i = 0; i < s->job_count; i++) {
+        struct ts_job *job = s->jobs[i];
+        lock(s);
+        if (now - job->rate_ms >= 1000) {
+            uint64_t dt = now - job->rate_ms;
+            uint64_t moved = job->prog.bytes_done >= job->rate_bytes
+                                 ? job->prog.bytes_done - job->rate_bytes : 0;
+            uint64_t r = dt > 0 && job->rate_ms != 0 ? moved * 1000 / dt : 0;
+            job->rate = job->rate == 0 ? r : (job->rate + r) / 2;
+            job->rate_bytes = job->prog.bytes_done;
+            job->rate_ms = now;
+        }
+        bool news = job->gen != job->sent_gen;
+        unlock(s);
+        if (job->state != job->sent_state || (news && due))
+            send_progress(s, job);
+    }
+    if (due)
+        s->last_tick_ms = now;
+}
+
+bool ts_busy(struct ts_service *s)
+{
+    for (uint32_t i = 0; i < s->job_count; i++)
+        if (running(s, s->jobs[i]))
+            return true;
+    return false;
+}
+
+/* -------------------------------------------------------------- start -- */
+
+static int load(struct ts_service *s, uint64_t id, bool paused)
+{
+    char *data = NULL;
+    size_t size = 0;
+    int err = s->os->journal_read(s->os->ctx, id, &data, &size);
+    if (err < 0)
+        return err;
+    struct ts_job *job = job_new(s, id);
+    if (job == NULL) {
+        free(data);
+        return -ENOMEM;
+    }
+    bool truncated;
+    uint32_t bad;
+    err = tj_replay(&job->job, data, size, &truncated, &bad);
+    free(data);
+    if (err < 0) {
+        free(job);
+        return err;
+    }
+    job->job_live = true;
+    /* The journal is in the person's own folder: one that names another
+     * job or another account is not this service's. */
+    if (job->job.id != id || !job->job.who_set || job->job.who_uid != s->uid) {
+        job_free(s, job);
+        return -EINVAL;
+    }
+    /* Agents can't start jobs (TR6): a journal that says one did wasn't
+     * written by this service. */
+    if (job->job.who_agent != 0) {
+        job_free(s, job);
+        return -EPERM;
+    }
+    job->job.recording = true;
+    err = job_describe(s, job);
+    if (err < 0) {
+        job_free(s, job);
+        return err;
+    }
+    if (job->job.ended != 0) {
+        /* A pause asked as it finished leaves a mark: an ended job has
+         * nothing to pause. */
+        if (paused)
+            s->os->mark_paused(s->os->ctx, id, false);
+        job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED : TX_FINISHED;
+        tj_free(&job->job);
+        job->job_live = false;
+    } else {
+        job->job.on_change = mirror_change;
+        job->job.change_arg = job;
+        mirror_rebuild(job);
+        /* A delete never goes on by itself after a restart: the person
+         * resumes it (TRANSFERS.md, C4). */
+        if (!paused && job->job.op == TJ_DELETE) {
+            paused = true;
+            s->os->mark_paused(s->os->ctx, id, true);
+        }
+        job->state = paused ? TX_PAUSED : TX_QUEUED;
+        if (paused)
+            copy_text(job->text, sizeof job->text,
+                      job->job.op == TJ_DELETE ? "Paused; a delete waits for you after a restart."
+                                               : "Paused.");
+    }
+    s->jobs[s->job_count++] = job;
+    if (id >= s->next_id)
+        s->next_id = id + 1;
+    return 0;
+}
+
+int ts_init(struct ts_service *s, const struct ts_os *os, uint32_t uid)
+{
+    memset(s, 0, sizeof *s);
+    s->os = os;
+    s->uid = uid;
+    s->next_id = 1;
+    uint64_t ids[TX_JOBS_MAX];
+    bool paused[TX_JOBS_MAX];
+    size_t count = 0;
+    uint64_t highest = 0;
+    int err = os->journals(os->ctx, ids, paused, TX_JOBS_MAX, &count, &highest);
+    if (err < 0)
+        return err;
+    if (highest >= s->next_id)
+        s->next_id = highest + 1;       /* never a kept journal's number */
+    /* Oldest first: the queue keeps the order they came in. */
+    for (size_t i = 1; i < count; i++)
+        for (size_t k = i; k > 0 && ids[k] < ids[k - 1]; k--) {
+            uint64_t t = ids[k];
+            ids[k] = ids[k - 1];
+            ids[k - 1] = t;
+            bool b = paused[k];
+            paused[k] = paused[k - 1];
+            paused[k - 1] = b;
+        }
+    for (size_t i = 0; i < count && s->job_count < TX_JOBS_MAX; i++)
+        if (load(s, ids[i], paused[i]) < 0)
+            s->refused++;                       /* a journal kept, not used */
+    return 0;
+}
+
+void ts_stop(struct ts_service *s)
+{
+    for (uint32_t i = 0; i < s->job_count; i++)
+        if (running(s, s->jobs[i])) {
+            lock(s);
+            s->jobs[i]->pause_wanted = true;    /* also one still opening */
+            unlock(s);
+            te_request_pause(&s->jobs[i]->e);
+        }
+    for (uint32_t i = 0; i < s->job_count; i++) {
+        struct ts_job *job = s->jobs[i];
+        if (running(s, job)) {
+            s->os->thread_join(s->os->ctx, job->thread);
+            lock(s);
+            job->running = false;
+            unlock(s);
+        }
+    }
+    while (s->job_count > 0)
+        drop_job(s, s->job_count - 1);
+    for (int i = 0; i < TX_CLIENTS_MAX; i++)
+        if (s->clients[i].used)
+            client_drop(s, &s->clients[i]);
+}

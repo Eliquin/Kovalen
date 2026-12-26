@@ -1,0 +1,225 @@
+/*
+ * protocol.h - how programs talk to transferk, the person's transfer
+ * service (TR2; docs/TRANSFERS.md section 5).
+ *
+ * FINDING IT. transferk is started by the desktop, as the person, one per
+ * session; it hands the desktop a SEND handle to its port
+ * (WM_TRANSFER_PORT) and the desktop gives that handle to any program of
+ * the session that asks (WM_TRANSFER_CONNECT, answered by
+ * WM_EV_TRANSFER_PORT). No port name is published: a name is first come,
+ * first served, so a program that took "transfer" first could pose as
+ * the service and see every path. The desktop trusts WM_TRANSFER_PORT
+ * only from the transferk it started (the pid the kernel stamps on each
+ * message; pids are never reused).
+ *
+ * WHO MAY ASK. transferk reads each request with SYS_PORT_RECEIVE_WHO
+ * (K1): the account and agent the kernel recorded when it was sent. Only
+ * the account transferk runs as is served; anyone else gets -EPERM. An
+ * agent (sender_agent != 0) may read (TX_LIST, TX_ITEMS, TX_PATHS) but
+ * not start, decide, pause, cancel or forget: that comes with grants and
+ * the person's yes in TR6 (-EPERM "agents come later" until then).
+ *
+ * THE SHAPE. Every message is at most PORT_MESSAGE_MAX (256) bytes and
+ * starts with struct tx_header. A program first sends TX_HELLO with a
+ * SEND handle to its own port attached; transferk answers there, and
+ * sends there everything that program asks for or watches. Each request
+ * carries a number the program chooses; its answer, TX_EV_REPLY, echoes
+ * it. Lists and paths (which don't fit 256 bytes) travel in shared
+ * memory attached READ-only to the reply. A program's shared memory
+ * (TX_JOB_NEW's paths) is copied by transferk before it is read: the
+ * sender could change it while it is read.
+ *
+ * LIMITS. TX_CLIENTS_MAX programs at once; TX_JOBS_MAX jobs kept (running,
+ * waiting, paused and the last finished ones); a job's paths at most
+ * TJ_SOURCES_MAX sources. A program whose port is full loses events
+ * (never answers: transferk waits for no program); it can ask again.
+ */
+#ifndef TRANSFER_PROTOCOL_H
+#define TRANSFER_PROTOCOL_H
+
+#include <stdint.h>
+#include "transfer/journal.h"
+
+#define TX_VERSION          1u
+#define TX_CLIENTS_MAX      32
+#define TX_JOBS_MAX         64
+#define TX_ITEMS_PER_CALL   1024        /* TX_ITEMS: records per answer     */
+#define TX_TEXT_MAX         96          /* a short sentence (why paused)    */
+#define TX_NAME_MAX         64          /* a job's title in TX_EV_PROGRESS  */
+
+/* Program -> transferk. */
+enum tx_request {
+    TX_HELLO = 1,       /* attach: SEND to the program's port. Answer:
+                           TX_EV_REPLY, status 0, count = TX_VERSION     */
+    TX_JOB_NEW,         /* struct tx_job_new; attach: shm (struct
+                           tx_paths). Answer: status 0 and `job`         */
+    TX_LIST,            /* a bare header. Answer: count jobs, attach: shm
+                           of struct tx_job_record[count]                */
+    TX_ITEMS,           /* struct tx_job_ref (job, from). Answer: count
+                           waiting files from `from` on, `next` the index
+                           to ask next (0: no more), attach: shm of
+                           struct tx_item_record[count]                  */
+    TX_PATHS,           /* struct tx_job_ref. Answer: attach: shm (struct
+                           tx_paths) with the job's destination and sources */
+    TX_DECIDE,          /* struct tx_decide: one waiting file            */
+    TX_DECIDE_ALL,      /* struct tx_decide, item ignored: every waiting
+                           file of the job with this reason (0: any) for
+                           which the decision is allowed; count = how many */
+    TX_PAUSE,           /* struct tx_job_ref                            */
+    TX_RESUME,          /* struct tx_job_ref                            */
+    TX_CANCEL,          /* struct tx_job_ref: keeps what is done        */
+    TX_FORGET,          /* struct tx_job_ref: a job that ended leaves the
+                           list (its journal is removed)                 */
+    TX_WATCH,           /* struct tx_watch: TX_EV_PROGRESS for every job's
+                           change, at most TX_PROGRESS_HZ a second a job */
+    TX_GOODBYE,         /* struct tx_header: the program is done; its
+                           place goes at once. No answer.               */
+    TX_REQUEST_LAST = TX_GOODBYE,
+};
+
+/* transferk -> program. */
+enum tx_event {
+    TX_EV_REPLY = 100,  /* struct tx_reply                              */
+    TX_EV_PROGRESS,     /* struct tx_progress                           */
+    TX_EV_ALIVE,        /* struct tx_header: "still there?", sent when
+                           the program table is full (a send to a program
+                           that has ended fails, and its place goes).
+                           Programs ignore it.                          */
+};
+
+#define TX_PROGRESS_HZ  4
+
+struct tx_header {
+    uint16_t type;                  /* enum tx_request / tx_event        */
+    uint16_t version;               /* TX_VERSION                        */
+    uint32_t request;               /* chosen by the program; echoed     */
+};
+
+struct tx_job_new {
+    struct tx_header header;
+    uint8_t  op;                    /* enum tj_op                        */
+    uint8_t  conflict;              /* enum tj_conflict (the rule)       */
+    uint16_t reserved;
+    uint32_t flags;                 /* TJ_VERIFY                         */
+};
+
+/* Paths in shared memory: `count` sources after the destination, each a
+ * NUL-ended absolute path (TJ_PATH_MAX at most with its NUL), `bytes`
+ * bytes of text in all, straight after this header. For a delete the
+ * destination is "". */
+struct tx_paths {
+    uint32_t count;                 /* sources                           */
+    uint32_t bytes;                 /* text after the header             */
+};
+#define TX_PATHS_MAX_BYTES  (sizeof(struct tx_paths) + (TJ_SOURCES_MAX + 1u) * TJ_PATH_MAX)
+
+struct tx_job_ref {
+    struct tx_header header;
+    uint64_t job;
+    uint32_t from;                  /* TX_ITEMS: the first index (0)     */
+    uint32_t reserved;
+};
+
+struct tx_decide {
+    struct tx_header header;
+    uint64_t job;
+    uint32_t item;
+    uint8_t  decision;              /* enum tj_decision                  */
+    uint8_t  reason;                /* TX_DECIDE_ALL: enum tj_reason, 0 any */
+    uint16_t reserved;
+};
+
+struct tx_watch {
+    struct tx_header header;
+    uint32_t on;                    /* 1: tell me; 0: stop               */
+    uint32_t reserved;
+};
+
+struct tx_reply {
+    struct tx_header header;        /* type TX_EV_REPLY, request echoed  */
+    int32_t  status;                /* 0 or a negative errno             */
+    uint32_t count;
+    uint64_t job;
+    uint32_t next;
+    uint32_t rule;                  /* which rule refused (TX_RULE_*), 0 */
+    char     text[TX_TEXT_MAX];     /* the refusal in words, or ""       */
+};
+
+/* Why a request was refused, as a number a program (or an agent) can
+ * act on; `text` says it in words. */
+enum tx_rule {
+    TX_RULE_NONE = 0,
+    TX_RULE_NOT_YOURS,              /* another account's request         */
+    TX_RULE_AGENT_LATER,            /* agents may only read (until TR6)  */
+    TX_RULE_BAD_MESSAGE,            /* wrong size, version or values     */
+    TX_RULE_BAD_PATH,               /* a path that isn't clean and absolute */
+    TX_RULE_INTO_ITSELF,            /* a folder into itself              */
+    TX_RULE_TOO_MANY,               /* jobs or programs: the limit       */
+    TX_RULE_NO_JOB,                 /* no such job                       */
+    TX_RULE_NOT_NOW,                /* not in this state (e.g. resume a
+                                       running job)                      */
+    TX_RULE_NOT_ALLOWED,            /* that decision isn't offered for
+                                       this file                         */
+    TX_RULE_NO_HELLO,               /* TX_HELLO first                    */
+};
+
+/* A job's state, as transferk shows it. */
+enum tx_state {
+    TX_QUEUED = 1,                  /* waits for its disk (another job uses it) */
+    TX_RUNNING,
+    TX_PAUSED,                      /* by the person, or the job's own
+                                       pause (a full disk, a gone disk) */
+    TX_WAITING,                     /* done but for files that wait for you */
+    TX_FINISHED,
+    TX_CANCELLED,
+    TX_FAILED,
+};
+
+struct tx_progress {
+    struct tx_header header;        /* type TX_EV_PROGRESS, request 0    */
+    uint64_t job;
+    uint8_t  op, state;             /* enum tj_op, enum tx_state         */
+    uint16_t reserved;
+    int32_t  pause_error;           /* why it paused itself (errno), 0   */
+    uint32_t items_total, items_done, items_aside;
+    uint32_t agent;                 /* the agent that asked (0: the person) */
+    uint64_t bytes_total, bytes_done;
+    uint64_t bytes_per_s;           /* over the last seconds             */
+    char     title[TX_NAME_MAX];    /* "photos", "photos and 3 more"     */
+};
+
+/* TX_LIST's records: a job, whole. */
+struct tx_job_record {
+    uint64_t job;
+    uint8_t  op, state, conflict;
+    uint8_t  reserved;
+    uint32_t flags;
+    int32_t  pause_error;
+    uint32_t items_total, items_done, items_aside;
+    uint32_t source_count;
+    uint32_t agent;
+    uint32_t kept_sources, warnings, specials;
+    uint64_t bytes_total, bytes_done, bytes_per_s;
+    char     title[TX_NAME_MAX];
+    char     text[TX_TEXT_MAX];     /* why it paused or failed, or ""    */
+    char     dest[TJ_PATH_MAX];
+};
+
+/* TX_ITEMS' records: one waiting file. */
+struct tx_item_record {
+    uint32_t item;
+    uint8_t  reason;                /* enum tj_reason                    */
+    uint8_t  kind;                  /* enum tj_kind                      */
+    int16_t  error;                 /* positive errno, 0                 */
+    uint64_t size;
+    int64_t  mtime;
+    uint64_t seen_size;             /* a conflict: what is there         */
+    int64_t  seen_mtime;
+    char     path[TJ_PATH_MAX];     /* where it is (its source path)     */
+};
+
+_Static_assert(sizeof(struct tx_progress) <= 256, "a message");
+_Static_assert(sizeof(struct tx_reply) <= 256, "a message");
+_Static_assert(sizeof(struct tx_job_new) <= 256, "a message");
+
+#endif

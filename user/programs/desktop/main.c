@@ -516,6 +516,9 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     /* The file chooser's portal answers (portal.c checks who sent it). */
     if (portal_message(pid, data, size, handle))
         return;
+    /* transferk's port, and programs asking for it (transfers.c). */
+    if (transfers_message(pid, data, size, handle))
+        return;
     /* Only hello, a big drag's start and the portal's carry a handle. */
     int list = -1;
     if (handle >= 0 && h->type == WM_DRAG_START_SHARED)
@@ -1427,6 +1430,7 @@ static int start_up(void)
 
 static void shut_down(void)
 {
+    transfers_stop();
     /* Dropping every program: they see our port hang up and get
      * WM_EVENT_GONE; the wm library then gives up its windows. */
     for (int i = 0; i < MAX_CLIENTS; i++)
@@ -1560,6 +1564,9 @@ int main(int argc, char **argv)
         if (t < timeout)
             timeout = t;
         t = snip_tick();
+        if (t < timeout)
+            timeout = t;
+        t = transfers_tick();
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {

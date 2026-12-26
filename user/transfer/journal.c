@@ -242,12 +242,19 @@ void tj_free(struct tj_job *j)
     memset(j, 0, sizeof *j);
 }
 
+static void changed(struct tj_job *j, uint32_t id)
+{
+    if (j->on_change != NULL)
+        j->on_change(j->change_arg, id);
+}
+
 void tj_clear_items(struct tj_job *j)
 {
     j->count = 0;
     j->pool_size = 0;
     j->walked = false;
     j->waiting = j->done = j->aside = 0;
+    changed(j, TJ_NONE);
 }
 
 int tj_add_source(struct tj_job *j, const char *path)
@@ -404,6 +411,7 @@ int tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags)
     put_u64(&l, id);
     put_u64(&l, flags);
     emit(j, &l);
+    changed(j, id);
     return 0;
 }
 
@@ -441,6 +449,7 @@ int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error
     put_u64(&l, seen_size);
     put_i64(&l, seen_mtime);
     emit(j, &l);
+    changed(j, id);
     return 0;
 }
 
@@ -458,6 +467,7 @@ int tj_set_decision(struct tj_job *j, uint32_t id, enum tj_decision decision)
     put_u64(&l, id);
     put_u64(&l, decision);
     emit(j, &l);
+    changed(j, id);
     return 0;
 }
 

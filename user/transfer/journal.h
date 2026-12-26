@@ -200,6 +200,13 @@ struct tj_job {
     struct tj_out out;
     /* Counts kept up to date by every change. */
     uint32_t waiting, done, aside;
+    /* Told of each item whose state changed (set aside, decided, done),
+     * after the change, in the thread that made it; TJ_NONE: every item
+     * went (tj_clear_items). transferk keeps its list of waiting files by
+     * it without reading the job from another thread. NULL: nobody; not
+     * called while tj_replay reads a journal. */
+    void (*on_change)(void *arg, uint32_t id);
+    void *change_arg;
 };
 
 /* A new, empty job: no sources, no items. Records its first two lines

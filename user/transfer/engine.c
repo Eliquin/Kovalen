@@ -1777,6 +1777,8 @@ enum te_result te_run(struct te_engine *e)
     for (;;) {
         bool changed = false;
         uint64_t next = UINT64_MAX;
+        if (e->at_pass != NULL && e->at_pass(e->pass_arg))
+            changed = true;
         if (j->op == TJ_MOVE) {
             s = finish_unmoved(e, &next, &changed);
             if (s != STEP_ON)

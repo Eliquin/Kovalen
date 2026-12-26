@@ -1,0 +1,65 @@
+/*
+ * client.h - talking to transferk, for programs (TR2; protocol.h is the
+ * contract, docs/TRANSFERS.md section 11 the design).
+ *
+ *     struct tc_client c;
+ *     tc_connect(&c);                     the desktop says where it is
+ *     const char *src[] = { "/home/me/photos" };
+ *     uint64_t job;
+ *     tc_job_new(&c, TJ_COPY, TJ_ASK, 0, "/disk/backup", src, 1, &job, &r);
+ *     ...  tc_wait(&c, ...)  for progress  ...
+ *     tc_close(&c);
+ *
+ * Every call waits for its answer (at most TC_ANSWER_MS) and returns 0 or
+ * a negative errno; a refusal also fills *reply (its rule and words), so
+ * a program can say which rule decided. Progress events that arrive
+ * while waiting go to on_progress, if set.
+ */
+#ifndef TRANSFER_CLIENT_H
+#define TRANSFER_CLIENT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "transfer/protocol.h"
+
+#define TC_ANSWER_MS    5000
+
+struct tc_client {
+    int      service;                   /* SEND to transferk, -1           */
+    int      port;                      /* ours: answers and progress      */
+    uint32_t next_request;
+    void   (*on_progress)(void *arg, const struct tx_progress *p);
+    void    *progress_arg;
+};
+
+/* Find transferk through the desktop (WM_TRANSFER_CONNECT) and say
+ * hello. -EAGAIN while it is starting; -EPERM if it isn't ours. */
+int  tc_connect(struct tc_client *c);
+/* The same through a published test name (transferk --test-port). */
+int  tc_connect_name(struct tc_client *c, const char *name);
+void tc_close(struct tc_client *c);
+
+/* A job: `dest` ("" or NULL for TJ_DELETE) and `count` sources. */
+int  tc_job_new(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags,
+                const char *dest, const char *const *sources, uint32_t count,
+                uint64_t *job, struct tx_reply *reply);
+/* Every job; *records malloc'd (free it), *count of them. */
+int  tc_list(struct tc_client *c, struct tx_job_record **records, uint32_t *count,
+             struct tx_reply *reply);
+/* Up to TX_ITEMS_PER_CALL waiting files from index `from`; *next is where
+ * the next call starts (0: no more). */
+int  tc_items(struct tc_client *c, uint64_t job, uint32_t from, struct tx_item_record **items,
+              uint32_t *count, uint32_t *next, struct tx_reply *reply);
+int  tc_decide(struct tc_client *c, uint64_t job, uint32_t item, uint8_t decision,
+               struct tx_reply *reply);
+int  tc_decide_all(struct tc_client *c, uint64_t job, uint8_t reason, uint8_t decision,
+                   struct tx_reply *reply);
+/* TX_PAUSE, TX_RESUME, TX_CANCEL or TX_FORGET. */
+int  tc_control(struct tc_client *c, uint16_t type, uint64_t job, struct tx_reply *reply);
+int  tc_watch(struct tc_client *c, bool on, struct tx_reply *reply);
+/* Wait up to `ms` for progress events (to on_progress): 0 when one came,
+ * -ETIMEDOUT when none. */
+int  tc_wait(struct tc_client *c, uint64_t ms);
+
+#endif

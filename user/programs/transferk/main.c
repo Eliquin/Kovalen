@@ -1,0 +1,649 @@
+/*
+ * transferk - the person's transfer service (TR2; docs/TRANSFERS.md
+ * sections 5 and 11; user/transfer/protocol.h is what programs send).
+ *
+ * Copies, moves and deletes for every program of the session, queued per
+ * disk, each kept in a journal so it survives a crash or a power cut and
+ * resumes. The queue and the rules are user/transfer/service.c; this file
+ * is the Kovalen side of it (struct ts_os: ports, shared memory, the
+ * journal folder, disks, threads) and the message loop.
+ *
+ * HOW PROGRAMS FIND IT. The desktop starts transferk as its child; we send
+ * the desktop our port (WM_TRANSFER_PORT) and it hands the port, SEND
+ * only, to programs that ask (WM_TRANSFER_CONNECT). No name is published:
+ * a name is first come, first served. Every message is then checked here
+ * by who the KERNEL says sent it (SYS_PORT_RECEIVE_WHO): the person's own
+ * account only, agents only looking (until TR6).
+ *
+ * WHERE THINGS ARE. Journals: /config/transfers/N.ktj (the person's own
+ * configuration folder), N.paused beside a job the person paused (kept
+ * across restarts). Replaced files go to the person's Trash.
+ *
+ * Usage:
+ *   transferk                       as the desktop starts it
+ *   transferk --test-port NAME [--config DIR]
+ *                                   for tests: publish NAME (instead of
+ *                                   telling the desktop), journals in DIR
+ *   transferk --selftest            a copy through the whole service
+ */
+#include "kovalen.h"
+#include "fileops/fileops.h"
+#include "transfer/engine_kovalen.h"
+#include "transfer/service.h"
+#include "wm/protocol.h"
+
+#define TICK_MS             (1000u / TX_PROGRESS_HZ)
+#define DESKTOP_PING_MS     2000        /* is the desktop still there?     */
+#define JOURNAL_FILE_MAX    (256u * 1024 * 1024)    /* a hostile one is refused */
+#define CONFIG_DEFAULT      "/config/transfers"
+
+struct os_state {
+    char    dir[FILE_PATH_MAX];         /* the journals                     */
+    char    trash[FILE_PATH_MAX];       /* "" without one                   */
+    mutex_t lock;
+    int     instance;                   /* the folder's .lock, held for life */
+};
+
+static struct os_state st;
+
+/* ------------------------------------------------------------- paths -- */
+
+static int journal_path(uint64_t id, const char *ext, char *out)
+{
+    int n = snprintf(out, FILE_PATH_MAX, "%s/%llu.%s", st.dir, (unsigned long long)id, ext);
+    return n < 0 || n >= FILE_PATH_MAX ? -ENAMETOOLONG : 0;
+}
+
+/* "123.ktj" -> 123; 0 for anything else (job numbers start at 1). */
+static uint64_t id_of(const char *name, const char *ext)
+{
+    uint64_t id = 0;
+    const char *p = name;
+    if (*p < '1' || *p > '9')
+        return 0;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (id > (UINT64_MAX - 9) / 10)
+            return 0;
+        id = id * 10 + (uint64_t)(*p - '0');
+    }
+    return *p == '.' && strcmp(p + 1, ext) == 0 ? id : 0;
+}
+
+/* ---------------------------------------------------------- the os -- */
+
+static int os_send(void *ctx, int port, const void *msg, size_t size, int attach)
+{
+    (void)ctx;
+    int err = port_send(port, msg, size, attach >= 0 ? attach : NO_HANDLE,
+                        attach >= 0 ? RIGHT_READ : 0);
+    return err == -EPIPE || err == -EBADF ? -EPIPE : err;
+}
+
+static void os_close(void *ctx, int handle)
+{
+    (void)ctx;
+    if (handle >= 0)
+        handle_close(handle);
+}
+
+static int os_share(void *ctx, const void *data, size_t size, int *handle)
+{
+    (void)ctx;
+    int shm = shm_create(size);
+    if (shm < 0)
+        return shm;
+    int err;
+    void *map = shm_map(shm, MAP_READ | MAP_WRITE, &err);
+    if (map == NULL) {
+        handle_close(shm);
+        return err;
+    }
+    memcpy(map, data, size);
+    memory_unmap(map);
+    *handle = shm;
+    return 0;
+}
+
+static long os_read_shared(void *ctx, int handle, size_t max, char **out)
+{
+    (void)ctx;
+    *out = NULL;
+    long size = shm_size(handle);
+    if (size < 0)
+        return size;                    /* not shared memory */
+    size_t want = (size_t)size < max ? (size_t)size : max;
+    char *copy = malloc(want > 0 ? want : 1);
+    if (copy == NULL)
+        return -ENOMEM;
+    int err = 0;
+    void *map = want > 0 ? shm_map(handle, MAP_READ, &err) : NULL;
+    if (want > 0 && map == NULL) {
+        free(copy);
+        return err;
+    }
+    if (want > 0) {
+        memcpy(copy, map, want);
+        memory_unmap(map);
+    }
+    *out = copy;
+    return (long)want;
+}
+
+static int os_journals(void *ctx, uint64_t *ids, bool *paused, size_t max, size_t *count,
+                       uint64_t *highest)
+{
+    (void)ctx;
+    *count = 0;
+    *highest = 0;
+    int dir = file_open(st.dir, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
+    if (dir < 0)
+        return dir == -ENOENT ? 0 : dir;
+    struct file_entry e;
+    int r;
+    while ((r = dir_read(dir, &e)) == 1) {
+        if (e.type != FILE_TYPE_FILE)
+            continue;
+        uint64_t id = id_of(e.name, "ktj");
+        if (id == 0)
+            continue;
+        if (id > *highest)
+            *highest = id;
+        if (*count == max)
+            continue;                   /* counted for `highest` only */
+        char mark[FILE_PATH_MAX];
+        struct file_info info;
+        ids[*count] = id;
+        paused[*count] = journal_path(id, "paused", mark) == 0 && file_stat(mark, &info) == 0;
+        (*count)++;
+    }
+    handle_close(dir);
+    return r < 0 ? r : 0;
+}
+
+static int os_journal_read(void *ctx, uint64_t id, char **data, size_t *size)
+{
+    (void)ctx;
+    *data = NULL;
+    *size = 0;
+    char path[FILE_PATH_MAX];
+    int err = journal_path(id, "ktj", path);
+    if (err < 0)
+        return err;
+    int h = file_open(path, FILE_READ | FILE_NOFOLLOW);
+    if (h < 0)
+        return h;
+    struct file_info info;
+    err = file_fstat(h, &info);
+    if (err == 0 && (info.type != FILE_TYPE_FILE || info.size > JOURNAL_FILE_MAX))
+        err = -EFBIG;
+    char *buf = err == 0 ? malloc(info.size > 0 ? info.size : 1) : NULL;
+    if (err == 0 && buf == NULL)
+        err = -ENOMEM;
+    size_t got = 0;
+    while (err == 0 && got < info.size) {
+        long n = file_read(h, buf + got, info.size - got);
+        if (n < 0)
+            err = (int)n;
+        else if (n == 0)
+            break;                      /* shorter than it said: read what is there */
+        else
+            got += (size_t)n;
+    }
+    handle_close(h);
+    if (err < 0) {
+        free(buf);
+        return err;
+    }
+    *data = buf;
+    *size = got;
+    return 0;
+}
+
+static int os_journal_remove(void *ctx, uint64_t id)
+{
+    (void)ctx;
+    char path[FILE_PATH_MAX];
+    if (journal_path(id, "paused", path) == 0)
+        (void)file_delete(path);
+    int err = journal_path(id, "ktj", path);
+    if (err == 0)
+        err = file_delete(path);
+    return err == -ENOENT ? 0 : err;
+}
+
+static int os_mark_paused(void *ctx, uint64_t id, bool paused)
+{
+    (void)ctx;
+    char path[FILE_PATH_MAX];
+    int err = journal_path(id, "paused", path);
+    if (err < 0)
+        return err;
+    if (!paused) {
+        err = file_delete(path);
+        return err == -ENOENT ? 0 : err;
+    }
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_NOFOLLOW);
+    if (h < 0)
+        return h;
+    handle_close(h);
+    return 0;
+}
+
+static int os_job_fs(void *ctx, uint64_t id, const struct te_fs **fs, void **owner)
+{
+    (void)ctx;
+    char path[FILE_PATH_MAX];
+    int err = journal_path(id, "ktj", path);
+    if (err < 0)
+        return err;
+    struct te_kovalen *k = malloc(sizeof *k);
+    if (k == NULL)
+        return -ENOMEM;
+    err = te_kovalen_init(k, path, st.trash[0] ? st.trash : NULL);
+    if (err < 0) {
+        free(k);
+        return err;
+    }
+    *fs = &k->fs;
+    *owner = k;
+    return 0;
+}
+
+static void os_job_fs_free(void *ctx, void *owner)
+{
+    (void)ctx;
+    te_kovalen_free(owner);
+    free(owner);
+}
+
+/* The disk a path is on: its nearest existing folder's device, without a
+ * partition number ("sata0p2" -> "sata0": partitions of one disk share
+ * its heads). "" for a volume in memory. */
+static int os_device_of(void *ctx, const char *path, char *out, size_t size)
+{
+    (void)ctx;
+    char p[FILE_PATH_MAX];
+    snprintf(p, sizeof p, "%s", path);
+    struct fs_info info;
+    for (;;) {
+        if (fs_info(p, &info) == 0)
+            break;
+        char *slash = strrchr(p, '/');
+        if (slash == NULL)
+            return -ENOENT;
+        if (slash == p) {
+            if (p[1] == '\0')
+                return -ENOENT;
+            p[1] = '\0';
+        } else
+            *slash = '\0';
+    }
+    char device[sizeof info.device + 1];
+    snprintf(device, sizeof device, "%.*s", (int)sizeof info.device, info.device);
+    size_t n = strlen(device);
+    size_t i = n;
+    while (i > 0 && device[i - 1] >= '0' && device[i - 1] <= '9')
+        i--;
+    if (i > 1 && i < n && device[i - 1] == 'p' && device[i - 2] >= '0' && device[i - 2] <= '9')
+        device[i - 1] = '\0';
+    snprintf(out, size, "%s", device);
+    return 0;
+}
+
+static int os_thread_start(void *ctx, int (*fn)(void *), void *arg, void **thread)
+{
+    (void)ctx;
+    thread_t t;
+    int err = thread_create(&t, fn, arg);
+    if (err < 0)
+        return err;
+    *thread = (void *)(intptr_t)t;
+    return 0;
+}
+
+static int os_thread_join(void *ctx, void *thread)
+{
+    (void)ctx;
+    int code = 0;
+    return thread_join((thread_t)(intptr_t)thread, &code);
+}
+
+static void os_lock(void *ctx) { (void)ctx; mutex_lock(&st.lock); }
+static void os_unlock(void *ctx) { (void)ctx; mutex_unlock(&st.lock); }
+static uint64_t os_now(void *ctx) { (void)ctx; return uptime_ms(); }
+
+static const struct ts_os the_os = {
+    .send = os_send, .close = os_close, .share = os_share, .read_shared = os_read_shared,
+    .journals = os_journals, .journal_read = os_journal_read,
+    .journal_remove = os_journal_remove, .mark_paused = os_mark_paused,
+    .job_fs = os_job_fs, .job_fs_free = os_job_fs_free, .device_of = os_device_of,
+    .thread_start = os_thread_start, .thread_join = os_thread_join,
+    .lock = os_lock, .unlock = os_unlock, .now_ms = os_now,
+};
+
+/* -------------------------------------------------------------- set up -- */
+
+static int set_up(const char *dir)
+{
+    memset(&st, 0, sizeof st);         /* an all-zero mutex is unlocked */
+    st.instance = -1;
+    if (strlen(dir) >= sizeof st.dir || dir[0] != '/')
+        return -EINVAL;
+    snprintf(st.dir, sizeof st.dir, "%s", dir);
+    int err = dir_create(st.dir);
+    if (err < 0 && err != -EEXIST)
+        return err;
+    /* One transferk per journal folder: two would resume the same jobs.
+     * The lock goes with the program (its handle closes at the end), so a
+     * crashed one never blocks the next. */
+    char lock_path[FILE_PATH_MAX];
+    if (snprintf(lock_path, sizeof lock_path, "%s/.lock", st.dir) >= (int)sizeof lock_path)
+        return -ENAMETOOLONG;
+    st.instance = file_open(lock_path, FILE_WRITE | FILE_CREATE | FILE_NOFOLLOW);
+    if (st.instance < 0)
+        return st.instance;
+    err = file_lock_try(st.instance, FILE_LOCK_EXCLUSIVE, 0, 0);
+    if (err < 0) {
+        handle_close(st.instance);
+        st.instance = -1;
+        return err == -EAGAIN ? -EBUSY : err;
+    }
+    /* The Trash for replaced files (owner's choice); without one (no
+     * home: a test account) a replace replaces in one step. */
+    if (trash_folder(st.trash) < 0 || trash_prepare(st.trash) < 0) {
+        program_log(LOG_INFO, "transferk: no Trash; replaced files are not kept");
+        st.trash[0] = '\0';
+    }
+    return 0;
+}
+
+/* One message waiting on `port` (up to `ms`): to the service. */
+static int serve_one(struct ts_service *s, int port, uint64_t ms)
+{
+    uint8_t buf[PORT_MESSAGE_MAX];
+    struct port_message_who info;
+    long n = port_receive_who(port, buf, sizeof buf, &info, ms);
+    if (n == -ETIMEDOUT)
+        return 0;
+    if (n < 0)
+        return (int)n;
+    struct ts_who who = { .pid = info.sender_pid, .uid = info.sender_uid,
+                          .agent = info.sender_agent };
+    ts_message(s, buf, (size_t)n, &who, info.handle);
+    return 1;
+}
+
+/* The message loop, until the desktop that started us is gone (`desktop`
+ * its port, or -1 in test mode): then the session is over, and the jobs
+ * wait in their journals for the next one. */
+static int serve(struct ts_service *s, int port, int desktop)
+{
+    uint64_t next_tick = uptime_ms() + TICK_MS;
+    uint64_t next_ping = uptime_ms() + DESKTOP_PING_MS;
+    for (;;) {
+        uint64_t now = uptime_ms();
+        int r = serve_one(s, port, next_tick > now ? next_tick - now : 0);
+        if (r < 0) {
+            program_log(LOG_PROBLEM, "transferk: can't receive: %s", error_name(r));
+            return r;
+        }
+        if (uptime_ms() >= next_tick) {
+            ts_tick(s);
+            next_tick = uptime_ms() + TICK_MS;
+        }
+        if (desktop >= 0 && uptime_ms() >= next_ping) {
+            /* WM_TRANSFER_PORT without a port: "still here?" (the desktop
+             * ignores it). -EPIPE: the desktop has ended. */
+            struct wm_transfer_port m = { .header = { .type = WM_TRANSFER_PORT },
+                                          .version = TX_VERSION };
+            int err = port_send(desktop, &m, sizeof m, NO_HANDLE, 0);
+            if (err == -EPIPE) {
+                program_log(LOG_INFO, "transferk: the desktop has ended; stopping");
+                return 0;
+            }
+            next_ping = uptime_ms() + DESKTOP_PING_MS;
+        }
+    }
+}
+
+/* Our port to the desktop; *desktop keeps the desktop's port for the
+ * pings. */
+static int tell_desktop(int port, int *desktop)
+{
+    *desktop = port_lookup("desktop");
+    if (*desktop < 0)
+        return *desktop;
+    struct wm_transfer_port m = { .header = { .type = WM_TRANSFER_PORT }, .version = TX_VERSION };
+    return port_send(*desktop, &m, sizeof m, port, RIGHT_SEND | RIGHT_TRANSFER);
+}
+
+/* ------------------------------------------------------------ selftest -- */
+
+/* The whole service in one process: our own port plays transferk's, a
+ * second one the program's. A small tree is copied with Ask, one file
+ * meets a conflict, KEEP_BOTH is decided, and the result is checked
+ * byte for byte. */
+static int write_file(const char *path, const char *text)
+{
+    return file_save_atomic(path, text, strlen(text));
+}
+
+static bool same_text(const char *path, const char *text)
+{
+    char buf[64];
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    long n = file_read(h, buf, sizeof buf);
+    handle_close(h);
+    return n == (long)strlen(text) && memcmp(buf, text, (size_t)n) == 0;
+}
+
+static struct tx_reply last_reply;
+static struct tx_progress last_progress;
+static bool have_progress;
+
+/* Receive what the service sent the "program", serving the service
+ * meanwhile, until a reply to `request` (or progress, request 0). */
+static bool pump(struct ts_service *s, int svc, int me, uint32_t request, uint64_t ms)
+{
+    uint64_t until = uptime_ms() + ms;
+    while (uptime_ms() < until) {
+        (void)serve_one(s, svc, 0);
+        ts_tick(s);
+        uint8_t buf[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        long n = port_receive(me, buf, sizeof buf, &info, 20);
+        if (n < (long)sizeof(struct tx_header))
+            continue;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        struct tx_header h;
+        memcpy(&h, buf, sizeof h);
+        if (h.type == TX_EV_REPLY && n == sizeof last_reply) {
+            memcpy(&last_reply, buf, sizeof last_reply);
+            if (h.request == request)
+                return true;
+        } else if (h.type == TX_EV_PROGRESS && n == sizeof last_progress) {
+            memcpy(&last_progress, buf, sizeof last_progress);
+            have_progress = true;
+            if (request == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static int selftest(void)
+{
+    char root[FILE_PATH_MAX], cfg[FILE_PATH_MAX], src[FILE_PATH_MAX], dst[FILE_PATH_MAX],
+        p[FILE_PATH_MAX];
+    snprintf(root, sizeof root, "/tmp/transferk-selftest-%lld", (long long)getpid());
+    snprintf(cfg, sizeof cfg, "%s/cfg", root);
+    snprintf(src, sizeof src, "%s/src", root);
+    snprintf(dst, sizeof dst, "%s/dst", root);
+    int failures = 0;
+#define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s\n", what); failures++; } } while (0)
+    CHECK(dir_create(root) == 0 && dir_create(src) == 0 && dir_create(dst) == 0, "make folders");
+    snprintf(p, sizeof p, "%s/a.txt", src);
+    CHECK(write_file(p, "alpha") == 0, "a.txt");
+    snprintf(p, sizeof p, "%s/b.txt", src);
+    CHECK(write_file(p, "bravo") == 0, "b.txt");
+    snprintf(p, sizeof p, "%s/src", dst);
+    CHECK(dir_create(p) == 0, "dst/src");
+    snprintf(p, sizeof p, "%s/src/b.txt", dst);
+    CHECK(write_file(p, "old") == 0, "the conflict");
+    CHECK(set_up(cfg) == 0, "set up");
+    st.trash[0] = '\0';                 /* nothing of the person's touched */
+
+    struct account_entry me;
+    CHECK(identity(&me) == 0, "identity");
+    struct ts_service s;
+    CHECK(ts_init(&s, &the_os, me.uid) == 0, "ts_init");
+    int svc = port_create(), mine = port_create();
+    CHECK(svc >= 0 && mine >= 0, "ports");
+
+    struct tx_header hello = { .type = TX_HELLO, .version = TX_VERSION, .request = 1 };
+    CHECK(port_send(svc, &hello, sizeof hello, mine, RIGHT_SEND) == 0, "send hello");
+    CHECK(pump(&s, svc, mine, 1, 2000) && last_reply.status == 0, "hello answered");
+
+    /* The job: copy src into dst, Ask on conflicts. */
+    char text[512];
+    struct tx_paths head = { .count = 1 };
+    size_t used = sizeof head;
+    used += (size_t)snprintf(text + used, sizeof text - used, "%s", dst) + 1;
+    used += (size_t)snprintf(text + used, sizeof text - used, "%s", src) + 1;
+    head.bytes = (uint32_t)(used - sizeof head);
+    memcpy(text, &head, sizeof head);
+    int shm = -1;
+    CHECK(os_share(NULL, text, used, &shm) == 0, "paths shared");
+    struct tx_job_new jn = { .header = { .type = TX_JOB_NEW, .version = TX_VERSION, .request = 2 },
+                             .op = TJ_COPY, .conflict = TJ_ASK };
+    CHECK(port_send(svc, &jn, sizeof jn, shm, RIGHT_READ) == 0, "send job");
+    handle_close(shm);
+    CHECK(pump(&s, svc, mine, 2, 2000) && last_reply.status == 0, "job made");
+    if (last_reply.status != 0)
+        printf("transferk selftest: the job was refused: %d, rule %u, \"%s\"\n",
+               last_reply.status, last_reply.rule, last_reply.text);
+    uint64_t job = last_reply.job;
+
+    struct tx_watch w = { .header = { .type = TX_WATCH, .version = TX_VERSION, .request = 3 },
+                          .on = 1 };
+    CHECK(port_send(svc, &w, sizeof w, NO_HANDLE, 0) == 0, "send watch");
+    CHECK(pump(&s, svc, mine, 3, 2000), "watching");
+
+    /* It waits for us: b.txt is taken. */
+    bool waiting = false;
+    for (int i = 0; i < 200 && !waiting; i++)
+        waiting = pump(&s, svc, mine, 0, 50) && last_progress.job == job &&
+                  last_progress.state == TX_WAITING;
+    CHECK(waiting, "the job waits for a decision");
+    CHECK(last_progress.items_aside == 1, "one file waits");
+
+    struct tx_decide d = { .header = { .type = TX_DECIDE_ALL, .version = TX_VERSION,
+                                       .request = 4 },
+                           .job = job, .decision = TJ_DECIDE_KEEP_BOTH };
+    CHECK(port_send(svc, &d, sizeof d, NO_HANDLE, 0) == 0, "send decide");
+    CHECK(pump(&s, svc, mine, 4, 2000) && last_reply.status == 0 && last_reply.count == 1,
+          "decided");
+    bool finished = false;
+    for (int i = 0; i < 200 && !finished; i++)
+        finished = pump(&s, svc, mine, 0, 50) && last_progress.job == job &&
+                   last_progress.state == TX_FINISHED;
+    CHECK(finished, "the job finished");
+
+    snprintf(p, sizeof p, "%s/src/a.txt", dst);
+    CHECK(same_text(p, "alpha"), "a.txt copied");
+    snprintf(p, sizeof p, "%s/src/b.txt", dst);
+    CHECK(same_text(p, "old"), "the old b.txt kept");
+    snprintf(p, sizeof p, "%s/src/b (2).txt", dst);
+    CHECK(same_text(p, "bravo"), "the new one beside it");
+
+    /* An agent may look but not change (TR6). */
+    struct ts_who agent = { .pid = getpid(), .uid = me.uid, .agent = 7 };
+    struct tx_job_ref forget = { .header = { .type = TX_FORGET, .version = TX_VERSION,
+                                             .request = 5 }, .job = job };
+    ts_message(&s, &forget, sizeof forget, &agent, -1);
+    CHECK(pump(&s, svc, mine, 5, 2000) && last_reply.status == -EPERM &&
+          last_reply.rule == TX_RULE_AGENT_LATER, "an agent can't forget a job");
+    /* Another account is refused. */
+    struct ts_who other = { .pid = getpid(), .uid = me.uid + 1 };
+    forget.header.request = 6;
+    ts_message(&s, &forget, sizeof forget, &other, -1);
+    CHECK(pump(&s, svc, mine, 6, 2000) && last_reply.status == -EPERM &&
+          last_reply.rule == TX_RULE_NOT_YOURS, "another account is refused");
+    forget.header.request = 7;
+    CHECK(port_send(svc, &forget, sizeof forget, NO_HANDLE, 0) == 0, "send forget");
+    CHECK(pump(&s, svc, mine, 7, 2000) && last_reply.status == 0, "forgotten");
+    snprintf(p, sizeof p, "%s/%llu.ktj", cfg, (unsigned long long)job);
+    struct file_info info;
+    CHECK(file_stat(p, &info) == -ENOENT, "its journal is gone");
+
+    ts_stop(&s);
+    handle_close(svc);
+    handle_close(mine);
+    handle_close(st.instance);
+    struct op_report report = { 0 };
+    (void)delete_tree(root, &report, NULL);
+    printf("transferk selftest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
+#undef CHECK
+    return failures ? 1 : 0;
+}
+
+/* --------------------------------------------------------------- main -- */
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
+        return selftest();
+    const char *test_name = NULL, *config = CONFIG_DEFAULT;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--test-port") == 0 && i + 1 < argc)
+            test_name = argv[++i];
+        else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc)
+            config = argv[++i];
+        else {
+            printf("usage: transferk [--test-port NAME [--config DIR]] | --selftest\n");
+            return 2;
+        }
+    }
+    if (config != (const char *)CONFIG_DEFAULT && test_name == NULL) {
+        printf("transferk: --config is for tests (with --test-port)\n");
+        return 2;
+    }
+    struct account_entry me;
+    int err = identity(&me);
+    if (err == 0)
+        err = set_up(config);
+    if (err == -EBUSY) {
+        program_log(LOG_INFO, "transferk: another transferk serves %s", config);
+        return 3;
+    }
+    if (err < 0) {
+        program_log(LOG_PROBLEM, "transferk: can't start: %s", error_name(err));
+        return 1;
+    }
+    int port = port_create();
+    if (port < 0) {
+        program_log(LOG_PROBLEM, "transferk: no port: %s", error_name(port));
+        return 1;
+    }
+    static struct ts_service s;
+    err = ts_init(&s, &the_os, me.uid);
+    if (err < 0) {
+        program_log(LOG_PROBLEM, "transferk: can't read %s: %s", st.dir, error_name(err));
+        return 1;
+    }
+    int desktop = -1;
+    err = test_name != NULL ? port_publish(port, test_name) : tell_desktop(port, &desktop);
+    if (err < 0) {
+        program_log(LOG_PROBLEM, "transferk: can't be found (%s): %s",
+                    test_name != NULL ? "publish" : "desktop", error_name(err));
+        ts_stop(&s);
+        return 1;
+    }
+    ts_tick(&s);                        /* resumed jobs start now */
+    err = serve(&s, port, desktop);
+    ts_stop(&s);
+    return err < 0 ? 1 : 0;
+}

@@ -115,8 +115,9 @@ The read-back must come from the disk itself, not from Kovalen's caches
 or to remove what this job made. The history keeps enough to undo a
 finished job: a copy's new files are removed, and a move is moved back,
 but only files that are unchanged since the job. (TR1's engine stops
-cleanly on cancel and leaves no `.kpart` behind; the "remove what was
-made" choice and undo come with transferk, TR2.)
+cleanly on cancel and leaves no `.kpart` behind. transferk, TR2, keeps
+what is done on cancel; the "remove what was made" choice and undo come
+with TR5, where the history can prove a file is unchanged.)
 
 **How the engine is built (TR1; `user/transfer/engine.h`).** The engine
 is a library that never calls the system directly: every file call goes
@@ -197,9 +198,9 @@ file system and the FAT32 test disk.
   queues a job and, with `--wait`, follows it to the end. `transfer list`
   and `transfer show ID` print the state, also as JSON (`--json`). `cp`
   and `mv` stay simple, plain commands that copy themselves.
-- **Apps** use a small client library in the SDK (`transfer_client.h`):
-  start a job, watch it, cancel it. The same calls are bound for Lua, C#
-  and Rust like kui's.
+- **Apps** use a small client library (`user/transfer/client.h`, TR2;
+  in the SDK with TR4): start a job, watch it, decide, pause, cancel.
+  The same calls are bound for Lua, C# and Rust like kui's.
 - **Settings > Files > Transfers:** verify copies by default; the
   default rule for conflicts; "when all jobs are done: nothing / notify".
 
@@ -222,11 +223,12 @@ file system and the FAT32 test disk.
   The kernel's permission checks are the gate. There are no root jobs.
   Copying as root stays with the root dialog, and is a debt row if
   wanted.
-- Requests come over a port. The kernel stamps each message with the
-  sender's pid. transferk accepts a request only from a process of the
-  same person, or from one of that person's agents within its grants.
-  Today the message carries only the pid, so TR2 checks how the uid is
-  read safely (a pid is never reused).
+- Requests come over a port. The kernel records each message's sender:
+  its pid, account and agent (K1, `SYS_PORT_RECEIVE_WHO`), taken when the
+  message is sent, so a program can't claim to be someone else. transferk
+  serves only its own account; an agent of the person may only look
+  until TR6 (section 12). Its port is never published by name: the
+  desktop hands it out (section 12).
 - Paths are canonicalised (`path_resolve`). A folder is never copied into
   itself. A volume is never moved. Every `paste_problem` rule stays.
 - The protocol and the journal get fuzzers. TR2 is reviewed by a fresh
@@ -411,3 +413,135 @@ The owner also decides whether a replaced file goes to the Trash.
   they fail; now they pass.
 
 **The owner's answers (26 December 2026):** all four kernel changes, K1 to K4. Each gets its own tests and a fresh security review. A replaced file goes to the Trash, so Replace can be undone. On ext4 that is a hard link; elsewhere it is a move into the Trash.
+
+## 12. transferk, the service (TR2)
+
+transferk is the person's transfer service: one program per session,
+started by the desktop, running as the person. It holds the queue,
+runs each job's engine on a thread of its own, and answers programs over
+a port. The code is in three parts:
+
+- `user/transfer/service.c` (`service.h`): the queue, the jobs' states,
+  who may ask what, and the handover between the main thread and the
+  jobs' threads. It calls the system only through `struct ts_os` and each
+  job's `struct te_fs`, so it is host-tested with fake ports
+  (`make transfer-service-host-test`, ASan/UBSan and ThreadSanitizer).
+- `user/programs/transferk/main.c`: the Kovalen side (ports, shared
+  memory, the journal folder, disks, threads) and the message loop.
+- `user/transfer/client.c` (`client.h`): what programs call. Every call
+  waits for its answer and returns 0 or an errno; a refusal also gives
+  its rule and words.
+
+**Finding it.** No port name is published: names are first come, first
+served, so a program that took the name first would receive everyone's
+jobs. The desktop starts `/bin/transferk` as its child and keeps the port
+transferk sends it (`WM_TRANSFER_PORT`), but only from the pid it
+started. A program asks the desktop with `WM_TRANSFER_CONNECT` and gets
+the port, SEND only, in `WM_EV_TRANSFER_PORT` (or -EAGAIN while
+transferk is starting). If transferk ends, the desktop starts it again
+(at once after a long run, else after 1, 2, 4 ... 60 seconds). At log
+out the desktop stops it; its jobs wait in their journals for the next
+session. transferk also asks the desktop "still there?" every 2 seconds
+(a `WM_TRANSFER_PORT` without a port) and stops when that send fails, so
+a crashed desktop's transferk makes way for the next one's. One
+transferk per journal folder: it holds a lock on `.lock` there for its
+whole life (the lock goes with the program), and a second one stops at
+once (exit 3).
+
+**Who may ask.** Every message is checked by who the kernel says sent it
+(K1, `SYS_PORT_RECEIVE_WHO`), never by what the message says:
+
+1. A program says hello first, with its port attached (the only way
+   transferk can answer it). At most 32 programs at once; `tc_close`
+   says goodbye (`TX_GOODBYE`), and when the table is full transferk
+   sends each program "still there?" (`TX_EV_ALIVE`, ignored by
+   programs): a program that ended without a word gives its place back.
+2. Only the person's own account is served. Another account's hello is
+   answered with `TX_RULE_NOT_YOURS` and its port dropped.
+3. An agent of the person may look (hello, list, items, paths, watch),
+   not start or change anything (`TX_RULE_AGENT_LATER`) until TR6
+   brings grants and the person's yes.
+4. Every message has its exact size and the version; anything else is
+   `TX_RULE_BAD_MESSAGE`.
+
+**A new job** (`TX_JOB_NEW`) carries its paths in shared memory: a count,
+then the destination and the sources, each ended by a 0 byte. transferk
+copies the memory before checking it, so the sender can't change it
+meanwhile. Each path must be absolute and clean (no "." or "..", no
+double slash), no source may be "/", and the destination may not be a
+source or below one (`TX_RULE_INTO_ITSELF`). The job's journal is written
+and synced BEFORE the program hears "made": from then on, the job survives
+a crash of transferk or a power cut.
+
+**The queue.** Jobs that share a disk (the device of the destination and
+of each source, partitions of one disk counted as one) run one at a time,
+in the order they came. Jobs on different disks run side by side. A job
+is QUEUED, RUNNING, PAUSED, WAITING (only files that wait for the person
+are left), or ended: FINISHED, CANCELLED, FAILED. Ended jobs stay listed
+(their summary only) until forgotten; past 32, the oldest go, with their
+journals.
+
+**Threads.** A running job's thread alone touches its journal and engine.
+The main thread meets it only under one lock, through a snapshot of its
+progress, a mirror of its waiting files (kept by the journal's change
+hook) and an inbox of decisions that the engine takes at the start of its
+next pass. The inbox holds at most the waiting files and 256 more; past
+that a decision is refused (`TX_RULE_NOT_NOW`) until the pass has taken
+them. Pause and cancel are the engine's own atomic requests, and both are
+also kept under the lock: a request that comes while the thread is still
+opening the job's folders (te_open sets the engine up afresh) is applied
+when it is done. When a job is not running, the main thread owns it: a
+decision for it is written to its journal and synced before the program
+hears "made", and a job whose thread has just ended is reaped before a
+request is answered, so the answer goes by what it really is.
+
+**Restart.** At start, transferk reads every journal in
+`/config/transfers/`. A job that hadn't ended resumes (queued again); one
+the person paused (`N.paused` beside it) stays paused, and so does a
+delete: a delete never goes on by itself after a restart, the person
+resumes it (C4). A journal that is broken, has no sources, names another
+job, has no `who` line, names another account or says an agent asked
+(agents can't start jobs before TR6) is left alone and counted. A new
+job never takes the number of any journal file there, loaded or not, so
+nothing is appended to a file it didn't make. The folder is the person's
+own settings folder, which their programs can write; a folder only
+transferk can write is debt (K814).
+
+**Cancel** stops the job between files and keeps what is done. Removing
+what the job made, and undo, come with TR5.
+
+### 12b. The fresh review of transferk (26 December 2026)
+
+A fresh agent, not told the plan, reviewed the service, the client, the
+desktop's part and the engine hooks for security and concurrency. 9
+findings, checked against the code: 6 true, 1 true in part, 1 true and
+harmless, 1 true and minor. All fixed with tests that fail without the
+fix (host test 292 checks, ASan/UBSan and ThreadSanitizer):
+
+1. A journal cut after its `job` line (no sources) crashed transferk at
+   every start (NULL read). Now refused at load.
+2. Journals are orders in a folder the person's programs write. True in
+   part: a program of the person can delete their files anyway, but an
+   agent's journal would go around TR6's grants. Journals without `who`
+   or with an agent are refused; resumed deletes wait for the person; a
+   guarded folder is K814.
+3. Client places were never freed: after 32 programs, nothing more.
+   Now `TX_GOODBYE`, and "still there?" probes when full.
+4. A pause asked while te_open ran was lost (and at log out, the join
+   waited for the whole job while the old transferk kept the lock).
+   Now kept under the lock and applied after te_open.
+5. A new job could take the number of a journal that didn't load and
+   append to its file. Now the highest number of any file is skipped,
+   and an existing file is never appended to.
+6. The decision inbox had no limit. Now bounded (above).
+7. The decision check passed the item's own kind as the destination's.
+   Harmless (the engine refuses a file over a folder at placing); the
+   journal doesn't record what it found at the destination yet: K815.
+8. A pause or cancel for a job whose thread had ended but wasn't reaped
+   was answered as if it ran. Now reaped first.
+9. Decisions for a job that wasn't running stayed in memory until it
+   ran again. Now written and synced before the answer.
+
+The service fuzzer, given real conversations and journals planted at
+start as seeds, then found a copy from an empty list of waiting files
+(a 0-byte memcpy from NULL, undefined behaviour; fixed, with a check).

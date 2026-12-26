@@ -1,0 +1,1257 @@
+/*
+ * transfer_service_test.c - transferk's queue and rules (user/transfer/
+ * service.c) on the host: the engine test's in-memory disk (included
+ * below, its own main left out) and fake ports, shared memory and
+ * journals. Real threads run the jobs, as on Kovalen, so ASan/UBSan and
+ * TSan-style mistakes in the handover show here first.
+ *
+ * What it proves (docs/TRANSFERS.md section 11):
+ *   - who may ask: hello first; the person's account only; agents only
+ *     look (until TR6); exact sizes and the version; a refusal names its
+ *     rule;
+ *   - JOB_NEW's checks on the shared paths (count, ends, clean whole
+ *     paths, into itself) and that a job's journal is saved before it is
+ *     answered;
+ *   - a job through to FINISHED; a conflict waits, is listed (ITEMS) and
+ *     decided (a choice not offered is refused); pause, resume, cancel,
+ *     forget; jobs on one disk queue, on two disks both run;
+ *   - a restart resumes the journals (a paused one stays paused, one of
+ *     another account or broken is left alone);
+ *   - a program that went is dropped; the 33rd program is refused.
+ */
+#define TRANSFER_FUZZ                   /* the engine test's main left out */
+#include "transfer_engine_test.c"
+#include "transfer/service.h"
+
+#ifndef PORT_MESSAGE_MAX
+#define PORT_MESSAGE_MAX 256              /* abi/syscall.h's, on the host */
+#endif
+
+#undef CHECK
+#define CHECK(c) do {                                                         \
+    checks++;                                                                 \
+    if (!(c)) {                                                               \
+        failures++;                                                           \
+        fprintf(stderr, "transfer_service_test.c:%d: CHECK FAILED: %s\n", __LINE__, #c); \
+    }                                                                         \
+} while (0)
+
+/* ============================================================ fake os */
+
+#define PORTS       256                 /* fake ports: 100 + i             */
+#define INBOX       512
+#define SHMS        64                  /* fake shared memory: 1000 + i    */
+#define JOURNALS    128
+
+struct message {
+    uint8_t data[PORT_MESSAGE_MAX];
+    size_t  size;
+    int     attach;
+};
+
+struct port {
+    bool   open, dead;                  /* dead: the program went (EPIPE)  */
+    int    alias;                       /* a received copy of port `alias`
+                                         * (as SYS_PORT_SEND gives the
+                                         * receiver its own handle), or 0  */
+    struct message inbox[INBOX];
+    int    count;
+};
+
+struct shm {
+    bool   used;
+    char  *data;
+    size_t size;
+};
+
+struct journal_file {
+    bool     used, paused;
+    uint64_t id;
+    char    *data;
+    size_t   size;
+};
+
+static struct port ports[PORTS];
+static struct shm shms[SHMS];
+static struct journal_file journals[JOURNALS];
+static pthread_mutex_t os_mutex = PTHREAD_MUTEX_INITIALIZER;   /* journals */
+static pthread_mutex_t svc_mutex = PTHREAD_MUTEX_INITIALIZER;  /* the service's */
+static uint64_t now;
+static int journal_write_error;         /* the next job_fs journal write fails */
+
+static struct port *port_of(int h)
+{
+    return h >= 100 && h < 100 + PORTS ? &ports[h - 100] : NULL;
+}
+
+static int new_port(void)
+{
+    for (int i = 0; i < PORTS; i++)
+        if (!ports[i].open) {
+            ports[i] = (struct port){ .open = true };
+            return 100 + i;
+        }
+    abort();
+}
+
+/* The handle a receiver gets for a port attached to a message: its own,
+ * delivering to the same inbox; closing it leaves the sender's open. */
+static int alias_of(int port)
+{
+    int h = new_port();
+    port_of(h)->alias = port;
+    return h;
+}
+
+static int new_shm(const void *data, size_t size)
+{
+    for (int i = 0; i < SHMS; i++)
+        if (!shms[i].used) {
+            shms[i].used = true;
+            shms[i].data = malloc(size > 0 ? size : 1);
+            memcpy(shms[i].data, data, size);
+            shms[i].size = size;
+            return 1000 + i;
+        }
+    abort();
+}
+
+static unsigned shms_open(void)
+{
+    unsigned n = 0;
+    for (int i = 0; i < SHMS; i++)
+        n += shms[i].used;
+    return n;
+}
+
+static int f_send(void *ctx, int port, const void *msg, size_t size, int attach)
+{
+    (void)ctx;
+    struct port *p = port_of(port);
+    if (p == NULL || !p->open)
+        return -EBADF;
+    if (p->alias != 0) {
+        p = port_of(p->alias);
+        if (!p->open)
+            return -EPIPE;              /* the program closed its port */
+    }
+    if (p->dead)
+        return -EPIPE;
+    if (p->count == INBOX || size > PORT_MESSAGE_MAX)
+        return -EAGAIN;
+    struct message *m = &p->inbox[p->count++];
+    memcpy(m->data, msg, size);
+    m->size = size;
+    m->attach = -1;
+    if (attach >= 0) {
+        /* The receiver gets its own copy of the handle (as SYS_PORT_SEND). */
+        struct shm *s = &shms[attach - 1000];
+        m->attach = new_shm(s->data, s->size);
+    }
+    return 0;
+}
+
+static void f_close(void *ctx, int h)
+{
+    (void)ctx;
+    if (h >= 1000 && h < 1000 + SHMS && shms[h - 1000].used) {
+        free(shms[h - 1000].data);
+        shms[h - 1000] = (struct shm){ 0 };
+    } else if (port_of(h) != NULL && port_of(h)->open) {
+        port_of(h)->open = false;
+    } else
+        abort();                        /* closed twice, or never ours */
+}
+
+static int f_share(void *ctx, const void *data, size_t size, int *handle)
+{
+    (void)ctx;
+    *handle = new_shm(data, size);
+    return 0;
+}
+
+static long f_read_shared(void *ctx, int h, size_t max, char **out)
+{
+    (void)ctx;
+    *out = NULL;
+    if (h < 1000 || h >= 1000 + SHMS || !shms[h - 1000].used)
+        return -EBADF;
+    struct shm *s = &shms[h - 1000];
+    size_t n = s->size < max ? s->size : max;
+    *out = malloc(n > 0 ? n : 1);
+    memcpy(*out, s->data, n);
+    return (long)n;
+}
+
+static struct journal_file *jfile(uint64_t id, bool make)
+{
+    for (int i = 0; i < JOURNALS; i++)
+        if (journals[i].used && journals[i].id == id)
+            return &journals[i];
+    if (!make)
+        return NULL;
+    for (int i = 0; i < JOURNALS; i++)
+        if (!journals[i].used) {
+            journals[i] = (struct journal_file){ .used = true, .id = id };
+            return &journals[i];
+        }
+    abort();
+}
+
+/* For checks from the test's own thread while jobs run. */
+static size_t journal_bytes(uint64_t id)
+{
+    pthread_mutex_lock(&os_mutex);
+    struct journal_file *f = jfile(id, false);
+    size_t n = f != NULL ? f->size : 0;
+    pthread_mutex_unlock(&os_mutex);
+    return n;
+}
+
+static bool marked_paused(uint64_t id)
+{
+    pthread_mutex_lock(&os_mutex);
+    struct journal_file *f = jfile(id, false);
+    bool p = f != NULL && f->paused;
+    pthread_mutex_unlock(&os_mutex);
+    return p;
+}
+
+static int f_journals(void *ctx, uint64_t *ids, bool *paused, size_t max, size_t *count,
+                      uint64_t *highest)
+{
+    (void)ctx;
+    *count = 0;
+    *highest = 0;
+    /* Newest first, so ts_init's sorting is tested too. */
+    for (int i = JOURNALS; i-- > 0;)
+        if (journals[i].used) {
+            if (journals[i].id > *highest)
+                *highest = journals[i].id;
+            if (*count == max)
+                continue;
+            ids[*count] = journals[i].id;
+            paused[*count] = journals[i].paused;
+            (*count)++;
+        }
+    return 0;
+}
+
+static int f_journal_read(void *ctx, uint64_t id, char **data, size_t *size)
+{
+    (void)ctx;
+    pthread_mutex_lock(&os_mutex);
+    struct journal_file *f = jfile(id, false);
+    int err = f == NULL ? -ENOENT : 0;
+    if (f != NULL) {
+        *data = malloc(f->size + 1);
+        memcpy(*data, f->data, f->size);
+        *size = f->size;
+    }
+    pthread_mutex_unlock(&os_mutex);
+    return err;
+}
+
+static int f_journal_remove(void *ctx, uint64_t id)
+{
+    (void)ctx;
+    pthread_mutex_lock(&os_mutex);
+    struct journal_file *f = jfile(id, false);
+    if (f != NULL) {
+        free(f->data);
+        *f = (struct journal_file){ 0 };
+    }
+    pthread_mutex_unlock(&os_mutex);
+    return 0;
+}
+
+static int f_mark_paused(void *ctx, uint64_t id, bool paused)
+{
+    (void)ctx;
+    pthread_mutex_lock(&os_mutex);
+    struct journal_file *f = jfile(id, false);
+    if (f != NULL)
+        f->paused = paused;
+    pthread_mutex_unlock(&os_mutex);
+    return 0;
+}
+
+/* One job's file side: memfs, its journal calls going to that job's file. */
+struct job_fs {
+    struct te_fs fs;
+    uint64_t id;
+};
+
+static int j_write(void *ctx, const char *data, size_t size)
+{
+    struct job_fs *j = ctx;
+    pthread_mutex_lock(&os_mutex);
+    int err = 0;
+    if (journal_write_error != 0) {
+        err = journal_write_error;
+        journal_write_error = 0;
+    } else {
+        struct journal_file *f = jfile(j->id, true);
+        f->data = realloc(f->data, f->size + size + 1);
+        memcpy(f->data + f->size, data, size);
+        f->size += size;
+    }
+    pthread_mutex_unlock(&os_mutex);
+    return err;
+}
+
+static int j_sync(void *ctx) { (void)ctx; return 0; }
+
+static int j_replace(void *ctx, const char *data, size_t size)
+{
+    struct job_fs *j = ctx;
+    pthread_mutex_lock(&os_mutex);
+    struct journal_file *f = jfile(j->id, true);
+    free(f->data);
+    f->data = malloc(size + 1);
+    memcpy(f->data, data, size);
+    f->size = size;
+    pthread_mutex_unlock(&os_mutex);
+    return 0;
+}
+
+static int f_job_fs(void *ctx, uint64_t id, const struct te_fs **fs, void **owner)
+{
+    (void)ctx;
+    struct job_fs *j = malloc(sizeof *j);
+    j->fs = memfs;
+    j->fs.ctx = j;
+    j->fs.journal_write = j_write;
+    j->fs.journal_sync = j_sync;
+    j->fs.journal_replace = j_replace;
+    j->id = id;
+    *fs = &j->fs;
+    *owner = j;
+    return 0;
+}
+
+static void f_job_fs_free(void *ctx, void *owner)
+{
+    (void)ctx;
+    free(owner);
+}
+
+/* "/a/..." is on disk A, "/b/..." on disk B. */
+static int f_device_of(void *ctx, const char *path, char *out, size_t size)
+{
+    (void)ctx;
+    snprintf(out, size, "%s", strncmp(path, "/a", 2) == 0 ? "diskA"
+                              : strncmp(path, "/b", 2) == 0 ? "diskB" : "");
+    return 0;
+}
+
+static void f_lock(void *ctx) { (void)ctx; pthread_mutex_lock(&svc_mutex); }
+static void f_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&svc_mutex); }
+static uint64_t f_now(void *ctx) { (void)ctx; return __atomic_load_n(&now, __ATOMIC_RELAXED); }
+
+static const struct ts_os fake_os = {
+    .send = f_send, .close = f_close, .share = f_share, .read_shared = f_read_shared,
+    .journals = f_journals, .journal_read = f_journal_read,
+    .journal_remove = f_journal_remove, .mark_paused = f_mark_paused,
+    .job_fs = f_job_fs, .job_fs_free = f_job_fs_free, .device_of = f_device_of,
+    .thread_start = m_thread_start, .thread_join = m_thread_join,
+    .lock = f_lock, .unlock = f_unlock, .now_ms = f_now,
+};
+
+static void os_reset(void)
+{
+    for (int i = 0; i < PORTS; i++)
+        ports[i] = (struct port){ 0 };
+    for (int i = 0; i < SHMS; i++) {
+        free(shms[i].data);
+        shms[i] = (struct shm){ 0 };
+    }
+    for (int i = 0; i < JOURNALS; i++) {
+        free(journals[i].data);
+        journals[i] = (struct journal_file){ 0 };
+    }
+    now = 5000;
+    journal_write_error = 0;
+}
+
+/* ======================================================= the program */
+
+#define ME      1000u
+#define PID     77
+
+struct prog {
+    struct ts_service *s;
+    struct ts_who who;
+    int port;                           /* where its answers arrive        */
+    uint32_t request;
+};
+
+static struct tx_reply last;
+static int last_attach = -1;
+static uint8_t told_state[256];         /* by job: the last state progress told */
+static bool told_waiting[256];
+
+/* The newest answer to `request` on p's port, or false. Messages taken
+ * are removed; their handles closed unless kept in last_attach. */
+static bool answer(struct prog *p, uint32_t request)
+{
+    struct port *q = port_of(p->port);
+    bool found = false;
+    if (last_attach >= 0) {
+        f_close(NULL, last_attach);
+        last_attach = -1;
+    }
+    for (int i = 0; i < q->count; i++) {
+        struct message *m = &q->inbox[i];
+        struct tx_header h;
+        memcpy(&h, m->data, sizeof h);
+        if (h.type == TX_EV_REPLY && h.request == request && m->size == sizeof last) {
+            memcpy(&last, m->data, sizeof last);
+            last_attach = m->attach;
+            found = true;
+        } else if (h.type == TX_EV_PROGRESS && m->size == sizeof(struct tx_progress)) {
+            struct tx_progress pr;
+            memcpy(&pr, m->data, sizeof pr);
+            if (pr.job < 256) {
+                told_state[pr.job] = pr.state;
+                told_waiting[pr.job] |= pr.state == TX_WAITING;
+            }
+        } else if (m->attach >= 0)
+            f_close(NULL, m->attach);
+    }
+    q->count = 0;
+    return found;
+}
+
+static int ask(struct prog *p, void *msg, size_t size, int attach)
+{
+    struct tx_header *h = msg;
+    h->version = h->version ? h->version : TX_VERSION;
+    h->request = ++p->request;
+    memset(&last, 0, sizeof last);
+    ts_message(p->s, msg, size, &p->who, attach);
+    if (!answer(p, h->request))
+        return 1;                       /* no answer at all */
+    return last.status;
+}
+
+static int hello(struct prog *p)
+{
+    struct tx_header h = { .type = TX_HELLO };
+    return ask(p, &h, sizeof h, alias_of(p->port));
+}
+
+static struct prog program(struct ts_service *s, uint32_t uid, uint32_t agent, int64_t pid)
+{
+    struct prog p = { .s = s, .who = { .pid = pid, .uid = uid, .agent = agent } };
+    p.port = new_port();
+    return p;
+}
+
+/* Paths as shared memory, the way tc_job_new lays them out. */
+static int paths(const char *dest, const char *const *src, uint32_t count)
+{
+    char buf[8192];
+    struct tx_paths head = { .count = count };
+    size_t used = sizeof head;
+    used += (size_t)snprintf(buf + used, sizeof buf - used, "%s", dest) + 1;
+    for (uint32_t i = 0; i < count; i++)
+        used += (size_t)snprintf(buf + used, sizeof buf - used, "%s", src[i]) + 1;
+    head.bytes = (uint32_t)(used - sizeof head);
+    memcpy(buf, &head, sizeof head);
+    return new_shm(buf, used);
+}
+
+static int job_new(struct prog *p, uint8_t op, uint8_t conflict, const char *dest,
+                   const char *src, uint64_t *job)
+{
+    struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = op, .conflict = conflict };
+    const char *list[] = { src };
+    int err = ask(p, &m, sizeof m, paths(dest, list, 1));
+    if (getenv("TX_DEBUG") != NULL && err != 0)
+        fprintf(stderr, "job_new: %d rule %u \"%s\"\n", err, last.rule, last.text);
+    if (job != NULL)
+        *job = last.job;
+    return err;
+}
+
+/* A job's state, as LIST says. 0 if it isn't listed. */
+static uint8_t state_of(struct prog *p, uint64_t job, struct tx_job_record *out)
+{
+    struct tx_header m = { .type = TX_LIST };
+    if (ask(p, &m, sizeof m, -1) != 0 || last_attach < 0)
+        return 0;
+    struct shm *s = &shms[last_attach - 1000];
+    uint8_t state = 0;
+    for (uint32_t i = 0; i < last.count; i++) {
+        struct tx_job_record r;
+        memcpy(&r, s->data + i * sizeof r, sizeof r);
+        if (r.job == job) {
+            state = r.state;
+            if (out != NULL)
+                *out = r;
+        }
+    }
+    return state;
+}
+
+/* Tick until the job reaches `state` (or 5 s of real time pass). */
+static bool reaches(struct prog *p, uint64_t job, uint8_t state)
+{
+    for (int i = 0; i < 5000; i++) {
+        now += 50;
+        ts_tick(p->s);
+        if (state_of(p, job, NULL) == state)
+            return true;
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return false;
+}
+
+static int control(struct prog *p, uint16_t type, uint64_t job)
+{
+    struct tx_job_ref m = { .header = { .type = type }, .job = job };
+    return ask(p, &m, sizeof m, -1);
+}
+
+static void svc_world(void)
+{
+    fs_reset();
+    os_reset();
+    memset(told_state, 0, sizeof told_state);
+    memset(told_waiting, 0, sizeof told_waiting);
+    add_volume("/a", "vol-a");
+    add_volume("/b", "vol-b");
+    put_dir("/a");
+    put_dir("/b");
+    put_dir("/a/src");
+    put_file("/a/src/one.txt", "one", 100);
+    put_file("/a/src/two.txt", "two", 100);
+    put_dir("/a/dst");
+    put_dir("/b/dst");
+}
+
+/* ============================================================== tests */
+
+static void test_who_may_ask(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+
+    /* No hello: nowhere to answer, nothing served. */
+    struct prog p = program(&s, ME, 0, PID);
+    struct tx_header list = { .type = TX_LIST };
+    CHECK(ask(&p, &list, sizeof list, -1) == 1);
+
+    /* Another account: refused at hello, with the rule. */
+    struct prog other = program(&s, ME + 1, 0, PID + 1);
+    struct tx_header oh = { .type = TX_HELLO };
+    int copy = alias_of(other.port);
+    CHECK(ask(&other, &oh, sizeof oh, copy) == -EPERM && last.rule == TX_RULE_NOT_YOURS);
+    CHECK(!port_of(copy)->open);        /* the copy it sent wasn't kept */
+    CHECK(ask(&other, &list, sizeof list, -1) == 1);
+
+    /* Another version. */
+    struct prog old = program(&s, ME, 0, PID + 2);
+    struct tx_header h = { .type = TX_HELLO, .version = 99 };
+    CHECK(ask(&old, &h, sizeof h, alias_of(old.port)) == -EPROTO);
+
+    /* A hello without its port. */
+    struct tx_header bare = { .type = TX_HELLO };
+    uint64_t refused = s.refused;
+    ts_message(&s, &bare, sizeof bare, &p.who, -1);
+    CHECK(s.refused == refused + 1);
+
+    CHECK(hello(&p) == 0 && last.count == TX_VERSION);
+    CHECK(ask(&p, &list, sizeof list, -1) == 0 && last.count == 0);
+
+    /* After hello, a message whose sender changed account (the kernel's
+     * record) is still refused. */
+    p.who.uid = ME + 1;
+    CHECK(ask(&p, &list, sizeof list, -1) == -EPERM && last.rule == TX_RULE_NOT_YOURS);
+    p.who.uid = ME;
+
+    /* Sizes, versions, unknown types. */
+    uint8_t big[40] = { 0 };
+    memcpy(big, &list, sizeof list);
+    CHECK(ask(&p, big, sizeof big, -1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
+    struct tx_header unknown = { .type = 77 };
+    CHECK(ask(&p, &unknown, sizeof unknown, -1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
+    struct tx_header wrong = { .type = TX_LIST, .version = 2 };
+    CHECK(ask(&p, &wrong, sizeof wrong, -1) == -EINVAL);
+    struct tx_watch w = { .header = { .type = TX_WATCH }, .on = 2 };
+    CHECK(ask(&p, &w, sizeof w, -1) == -EINVAL);
+    uint8_t tiny[3] = { 0 };
+    refused = s.refused;
+    ts_message(&s, tiny, sizeof tiny, &p.who, -1);
+    CHECK(s.refused == refused + 1);
+
+    /* An agent of the person may look, not change. */
+    struct prog agent = program(&s, ME, 9, PID + 3);
+    CHECK(hello(&agent) == 0);
+    CHECK(ask(&agent, &list, sizeof list, -1) == 0);
+    CHECK(job_new(&agent, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", NULL) == -EPERM &&
+          last.rule == TX_RULE_AGENT_LATER);
+    CHECK(control(&agent, TX_PAUSE, 1) == -EPERM && last.rule == TX_RULE_AGENT_LATER);
+    struct tx_decide d = { .header = { .type = TX_DECIDE }, .job = 1, .decision = 4 };
+    CHECK(ask(&agent, &d, sizeof d, -1) == -EPERM);
+
+    /* 32 programs at most. */
+    struct prog many[TX_CLIENTS_MAX];
+    int ok = 0;
+    for (int i = 0; i < TX_CLIENTS_MAX; i++) {
+        many[i] = program(&s, ME, 0, 1000 + i);
+        ok += hello(&many[i]) == 0;
+    }
+    CHECK(ok == TX_CLIENTS_MAX - 2);    /* p and agent hold two places */
+    CHECK(last.status == -EBUSY && last.rule == TX_RULE_TOO_MANY);
+
+    /* A program that went (its port hangs up) is dropped at the next send. */
+    port_of(p.port)->dead = true;
+    ask(&p, &list, sizeof list, -1);
+    port_of(p.port)->dead = false;
+    CHECK(ask(&p, &list, sizeof list, -1) == 1);    /* must say hello again */
+
+    ts_stop(&s);
+    CHECK(shms_open() == 0);
+}
+
+static void test_job_new_checks(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = TJ_COPY, .conflict = TJ_ASK };
+
+    /* No paths, paths that aren't shared memory. */
+    CHECK(ask(&p, &m, sizeof m, -1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
+    CHECK(ask(&p, &m, sizeof m, new_port()) == -EINVAL);  /* a port, not memory */
+
+    /* Unknown op, rule, flags, reserved. */
+    struct tx_job_new bad = m;
+    bad.op = 9;
+    CHECK(ask(&p, &bad, sizeof bad, paths("/a/dst", (const char *[]){ "/a/src" }, 1)) == -EINVAL);
+    bad = m;
+    bad.flags = 0x80;
+    CHECK(ask(&p, &bad, sizeof bad, paths("/a/dst", (const char *[]){ "/a/src" }, 1)) == -EINVAL);
+    bad = m;
+    bad.reserved = 1;
+    CHECK(ask(&p, &bad, sizeof bad, paths("/a/dst", (const char *[]){ "/a/src" }, 1)) == -EINVAL);
+
+    /* Malformed lists: a count that lies, a path without its end, too
+     * short, too long a path. */
+    char buf[600];
+    struct tx_paths head = { .count = 3, .bytes = 14 };
+    memcpy(buf, &head, sizeof head);
+    memcpy(buf + sizeof head, "/a/dst\0/a/src", 14);
+    CHECK(ask(&p, &m, sizeof m, new_shm(buf, sizeof head + 14)) == -EINVAL &&
+          last.rule == TX_RULE_BAD_PATH);
+    head = (struct tx_paths){ .count = 1, .bytes = 13 };
+    memcpy(buf, &head, sizeof head);
+    memcpy(buf + sizeof head, "/a/dst\0/a/src", 13);      /* no last '\0' */
+    CHECK(ask(&p, &m, sizeof m, new_shm(buf, sizeof head + 13)) == -EINVAL);
+    head = (struct tx_paths){ .count = 1, .bytes = 400 };
+    memcpy(buf, &head, sizeof head);
+    CHECK(ask(&p, &m, sizeof m, new_shm(buf, sizeof head + 14)) == -EINVAL &&
+          last.rule == TX_RULE_BAD_MESSAGE);                /* bytes past the end */
+    CHECK(ask(&p, &m, sizeof m, new_shm(buf, 3)) == -EINVAL);
+    head = (struct tx_paths){ .count = 0, .bytes = 0 };
+    memcpy(buf, &head, sizeof head);
+    CHECK(ask(&p, &m, sizeof m, new_shm(buf, sizeof head)) == -EINVAL);
+    char longp[TJ_PATH_MAX + 8];
+    memset(longp, 'x', sizeof longp - 1);
+    longp[0] = '/';
+    longp[sizeof longp - 1] = '\0';
+    CHECK(ask(&p, &m, sizeof m, paths("/a/dst", (const char *[]){ longp }, 1)) == -EINVAL &&
+          last.rule == TX_RULE_BAD_PATH);
+
+    /* Paths that aren't clean and whole. */
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "a/dst", "/a/src", NULL) == -EINVAL &&
+          last.rule == TX_RULE_BAD_PATH);
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/../dst", "/a/src", NULL) == -EINVAL);
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a//src", NULL) == -EINVAL &&
+          last.rule == TX_RULE_BAD_PATH);
+    /* Into itself (or below it). */
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/src", "/a/src", NULL) == -EINVAL &&
+          last.rule == TX_RULE_INTO_ITSELF);
+    CHECK(job_new(&p, TJ_MOVE, TJ_ASK, "/a/src/deeper", "/a/src", NULL) == -EINVAL &&
+          last.rule == TX_RULE_INTO_ITSELF);
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/", NULL) == -EINVAL &&
+          last.rule == TX_RULE_INTO_ITSELF);
+    /* A delete names no destination. */
+    CHECK(job_new(&p, TJ_DELETE, TJ_ASK, "/a/dst", "/a/src", NULL) == -EINVAL);
+
+    /* A journal that can't be written: refused, nothing kept. */
+    journal_write_error = -ENOSPC;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", NULL) == -ENOSPC);
+    CHECK(s.job_count == 0);
+    size_t n;
+    uint64_t ids[4];
+    bool paused[4];
+    uint64_t top;
+    f_journals(NULL, ids, paused, 4, &n, &top);
+    CHECK(n == 0);
+
+    /* A good one: its journal is there before the answer. */
+    uint64_t job = 0;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0 && job != 0);
+    CHECK(journal_bytes(job) > 0);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(text_of("/a/dst/src/two.txt") != NULL && strcmp(text_of("/a/dst/src/two.txt"), "two") == 0);
+    ts_stop(&s);
+    CHECK(shms_open() == 1);            /* the last LIST's, kept by answer() */
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+static void test_conflict_decided(void)
+{
+    svc_world();
+    put_dir("/a/dst/src");
+    put_file("/a/dst/src/two.txt", "old", 50);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    struct tx_watch w = { .header = { .type = TX_WATCH }, .on = 1 };
+    CHECK(ask(&p, &w, sizeof w, -1) == 0);
+    uint64_t job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    CHECK(reaches(&p, job, TX_WAITING));
+    /* A watcher hears of it by progress alone, at once (no byte moves). */
+    CHECK(told_waiting[job]);
+
+    /* The waiting file, by ITEMS. */
+    struct tx_job_ref items = { .header = { .type = TX_ITEMS }, .job = job };
+    CHECK(ask(&p, &items, sizeof items, -1) == 0 && last.count == 1 && last.next == 0);
+    struct tx_item_record rec;
+    CHECK(last_attach >= 0);
+    if (last_attach < 0)
+        return;
+    memcpy(&rec, shms[last_attach - 1000].data, sizeof rec);
+    CHECK(rec.reason == TJ_REASON_CONFLICT && strcmp(rec.path, "/a/src/two.txt") == 0);
+    CHECK(rec.seen_size == 3);
+    items.from = 5;                     /* past the end: nothing, not an error */
+    CHECK(ask(&p, &items, sizeof items, -1) == 0 && last.count == 0);
+
+    /* Decisions: not that file, not that choice, a bad reason. */
+    struct tx_decide d = { .header = { .type = TX_DECIDE }, .job = job, .item = rec.item + 100,
+                           .decision = TJ_DECIDE_KEEP_BOTH };
+    CHECK(ask(&p, &d, sizeof d, -1) == -ENOENT);
+    d.item = rec.item;
+    d.decision = 9;
+    CHECK(ask(&p, &d, sizeof d, -1) == -EINVAL && last.rule == TX_RULE_NOT_ALLOWED);
+    d.decision = TJ_DECIDE_NONE;
+    CHECK(ask(&p, &d, sizeof d, -1) == -EINVAL);
+    struct tx_decide all = { .header = { .type = TX_DECIDE_ALL }, .job = job, .reason = 99,
+                             .decision = TJ_DECIDE_SKIP };
+    CHECK(ask(&p, &all, sizeof all, -1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
+    struct tx_decide nojob = d;
+    nojob.job = 999;
+    CHECK(ask(&p, &nojob, sizeof nojob, -1) == -ENOENT && last.rule == TX_RULE_NO_JOB);
+
+    /* All conflicts: Keep both. */
+    all.reason = TJ_REASON_CONFLICT;
+    all.decision = TJ_DECIDE_KEEP_BOTH;
+    CHECK(ask(&p, &all, sizeof all, -1) == 0 && last.count == 1);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    now += 300;
+    ts_tick(&s);
+    struct tx_header ping = { .type = TX_LIST };
+    ask(&p, &ping, sizeof ping, -1);
+    CHECK(told_state[job] == TX_FINISHED);
+    CHECK(strcmp(text_of("/a/dst/src/two.txt"), "old") == 0);
+    CHECK(text_of("/a/dst/src/two (2).txt") != NULL &&
+          strcmp(text_of("/a/dst/src/two (2).txt"), "two") == 0);
+    /* An ended job takes no decision, and it is forgotten with its journal. */
+    CHECK(ask(&p, &d, sizeof d, -1) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(control(&p, TX_PAUSE, job) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(control(&p, TX_FORGET, job) == 0);
+    CHECK(jfile(job, false) == NULL);
+    CHECK(control(&p, TX_FORGET, job) == -ENOENT);
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+static void test_pause_resume_cancel(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    /* Made without a tick in between, then paused while still queued. */
+    struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = TJ_COPY, .conflict = TJ_ASK };
+    uint64_t first, second;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &first) == 0);
+    CHECK(job_new(&p, TJ_COPY, TJ_SKIP, "/a/dst", "/a/src", &second) == 0);
+    (void)m;
+    /* The second shares the disk: queued behind the first (or the first
+     * is already done; either way the second may be paused if queued). */
+    int paused = control(&p, TX_PAUSE, second);
+    if (paused == 0) {
+        CHECK(state_of(&p, second, NULL) == TX_PAUSED || state_of(&p, second, NULL) == TX_RUNNING);
+        CHECK(reaches(&p, first, TX_FINISHED));
+        if (state_of(&p, second, NULL) == TX_PAUSED) {
+            CHECK(marked_paused(second));
+            CHECK(control(&p, TX_PAUSE, second) == -EINVAL);    /* already */
+            CHECK(control(&p, TX_RESUME, second) == 0);
+            CHECK(!marked_paused(second));
+        }
+    }
+    CHECK(reaches(&p, second, TX_FINISHED));
+    CHECK(control(&p, TX_RESUME, second) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+
+    /* Cancel a queued job: it ends CANCELLED, its journal says so. */
+    put_dir("/b/src");
+    put_file("/b/src/x.txt", "x", 1);
+    uint64_t third;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/b/src", &third) == 0);
+    CHECK(control(&p, TX_CANCEL, third) == 0);
+    CHECK(reaches(&p, third, TX_CANCELLED));
+    CHECK(control(&p, TX_CANCEL, third) == -EINVAL);
+    ts_stop(&s);
+
+    /* A restart: the cancelled job is listed as ended. */
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, third, NULL) == TX_CANCELLED);
+    CHECK(state_of(&p, first, NULL) == TX_FINISHED);
+    CHECK(s.next_id > third);
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+static void test_restart_resumes(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    /* Jobs made, then transferk stops before they start (no tick). */
+    uint64_t a, b;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &a) == 0);
+    CHECK(control(&p, TX_PAUSE, a) == 0);    /* running or queued: either pauses */
+    put_dir("/b/src");
+    put_file("/b/src/y.txt", "y", 1);
+    ts_stop(&s);
+    /* b: written by hand as another account's job, in our folder. */
+    struct tj_job other;
+    CHECK(tj_init(&other, TJ_COPY, TJ_ASK, 0, 50, "/a/dst", true) == 0);
+    CHECK(tj_set_who(&other, ME + 1, 0) == 0 && tj_add_source(&other, "/b/src") == 0);
+    struct journal_file *f = jfile(50, true);
+    f->data = malloc(other.out.size);
+    memcpy(f->data, other.out.data, other.out.size);
+    f->size = other.out.size;
+    tj_free(&other);
+    /* c: garbage. */
+    f = jfile(51, true);
+    f->data = strdup("not a journal\n");
+    f->size = strlen(f->data);
+    /* d: a journal whose id inside isn't its file's. */
+    struct tj_job wrong;
+    CHECK(tj_init(&wrong, TJ_COPY, TJ_ASK, 0, 60, "/a/dst", true) == 0);
+    CHECK(tj_set_who(&wrong, ME, 0) == 0 && tj_add_source(&wrong, "/b/src") == 0);
+    f = jfile(52, true);
+    f->data = malloc(wrong.out.size);
+    memcpy(f->data, wrong.out.data, wrong.out.size);
+    f->size = wrong.out.size;
+    tj_free(&wrong);
+    b = 53;
+    struct tj_job good;
+    CHECK(tj_init(&good, TJ_COPY, TJ_ASK, 0, b, "/a/dst", true) == 0);
+    CHECK(tj_set_who(&good, ME, 0) == 0 && tj_add_source(&good, "/b/src") == 0);
+    f = jfile(b, true);
+    f->data = malloc(good.out.size);
+    memcpy(f->data, good.out.data, good.out.size);
+    f->size = good.out.size;
+    tj_free(&good);
+    /* e: the person paused it before the restart. */
+    uint64_t e = 54;
+    struct tj_job held;
+    CHECK(tj_init(&held, TJ_COPY, TJ_ASK, 0, e, "/b/dst", true) == 0);
+    CHECK(tj_set_who(&held, ME, 0) == 0 && tj_add_source(&held, "/b/src") == 0);
+    f = jfile(e, true);
+    f->data = malloc(held.out.size);
+    memcpy(f->data, held.out.data, held.out.size);
+    f->size = held.out.size;
+    f->paused = true;
+    tj_free(&held);
+
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(s.refused == 3);              /* the three bad ones, left alone */
+    CHECK(jfile(50, false) != NULL && jfile(51, false) != NULL);
+    CHECK(s.next_id == e + 1);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, 50, NULL) == 0 && state_of(&p, 51, NULL) == 0);
+    CHECK(reaches(&p, b, TX_FINISHED));
+    CHECK(text_of("/a/dst/src/y.txt") != NULL);
+    /* a: paused (resumed here), or it finished as the pause came - then
+     * its stale mark was cleared at load. */
+    if (state_of(&p, a, NULL) == TX_PAUSED)
+        CHECK(control(&p, TX_RESUME, a) == 0);
+    else
+        CHECK(!marked_paused(a));
+    CHECK(reaches(&p, a, TX_FINISHED));
+    CHECK(text_of("/b/dst/src/one.txt") != NULL);
+    /* e stays paused across the restart until the person resumes it. */
+    for (int i = 0; i < 20; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    struct tx_job_record r;
+    CHECK(state_of(&p, e, &r) == TX_PAUSED && r.pause_error == 0);
+    CHECK(control(&p, TX_RESUME, e) == 0 && !marked_paused(e));
+    CHECK(reaches(&p, e, TX_FINISHED));
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+static void test_two_disks_and_progress(void)
+{
+    svc_world();
+    for (int i = 0; i < 40; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "/a/src/f%02d.bin", i);
+        put_big(path, 64 * 1024);
+    }
+    put_dir("/b/src");
+    put_big("/b/src/big.bin", 1 << 20);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    struct tx_watch w = { .header = { .type = TX_WATCH }, .on = 1 };
+    CHECK(ask(&p, &w, sizeof w, -1) == 0);
+    uint64_t one, two;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &one) == 0);
+    CHECK(job_new(&p, TJ_MOVE, TJ_ASK, "/b/dst", "/b/src", &two) == 0);
+    /* Progress events arrive, each the right size, with the title. */
+    bool saw = false;
+    for (int i = 0; i < 2000 && !(state_of(&p, one, NULL) == TX_FINISHED &&
+                                  state_of(&p, two, NULL) == TX_FINISHED); i++) {
+        now += 300;
+        ts_tick(&s);
+        struct port *q = port_of(p.port);
+        for (int k = 0; k < q->count; k++) {
+            struct tx_progress pr;
+            if (q->inbox[k].size != sizeof pr)
+                continue;
+            memcpy(&pr, q->inbox[k].data, sizeof pr);
+            if (pr.header.type == TX_EV_PROGRESS && pr.job == one)
+                saw = saw || strcmp(pr.title, "src") == 0;
+        }
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(saw);
+    CHECK(state_of(&p, one, NULL) == TX_FINISHED && state_of(&p, two, NULL) == TX_FINISHED);
+    CHECK(exists("/b/dst/src/big.bin") && !exists("/b/src/big.bin"));
+    CHECK(exists("/a/dst/src/f39.bin"));
+    /* Stop watching: no more progress. */
+    w.on = 0;
+    CHECK(ask(&p, &w, sizeof w, -1) == 0);
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+/* Many ended jobs: the oldest go, so the list never fills for good. */
+static void test_ended_jobs_pruned(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    int made = 0;
+    for (int i = 0; i < TX_JOBS_MAX + 10; i++) {
+        uint64_t job;
+        if (job_new(&p, TJ_COPY, TJ_REPLACE, "/a/dst", "/a/src", &job) == 0) {
+            made++;
+            reaches(&p, job, TX_FINISHED);
+        }
+    }
+    CHECK(made == TX_JOBS_MAX + 10);
+    CHECK(s.job_count <= 32 + 1);
+    size_t n;
+    uint64_t ids[TX_JOBS_MAX];
+    bool paused[TX_JOBS_MAX];
+    uint64_t highest;
+    f_journals(NULL, ids, paused, TX_JOBS_MAX, &n, &highest);
+    CHECK(n == s.job_count);            /* a dropped job's journal goes too */
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+
+/* A hand-written journal file `id` from a job set up by `make`. */
+static void plant(uint64_t id, struct tj_job *j, bool paused)
+{
+    struct journal_file *f = jfile(id, true);
+    f->data = malloc(j->out.size);
+    memcpy(f->data, j->out.data, j->out.size);
+    f->size = j->out.size;
+    f->paused = paused;
+    tj_free(j);
+}
+
+/* The fresh review's findings (26 December 2026), each as it was found. */
+static void test_hostile_journals_at_start(void)
+{
+    svc_world();
+    /* 5: cut after the job line (no sources) - crashed every start. */
+    struct tj_job j;
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 5, "/a/dst", true) == 0);
+    plant(5, &j, false);
+    /* 6: who and no sources (a power cut after the who line). */
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 6, "/a/dst", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0);
+    plant(6, &j, false);
+    /* 7: no who at all - not written by this service. */
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 7, "/a/dst", true) == 0);
+    CHECK(tj_add_source(&j, "/a/src") == 0);
+    plant(7, &j, false);
+    /* 8: "an agent asked" - agents can't start jobs; a planted order. */
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, 0, 8, "/", true) == 0);
+    CHECK(tj_set_who(&j, ME, 7) == 0 && tj_add_source(&j, "/a/src") == 0);
+    plant(8, &j, false);
+    /* 9: the person's own delete: resumed only when they say so. */
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, 0, 9, "/", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/a/src") == 0);
+    plant(9, &j, false);
+    /* 40: garbage with a high number: a new job never takes it. */
+    struct journal_file *f = jfile(40, true);
+    f->data = strdup("KTJ 1\nnonsense\n");
+    f->size = strlen(f->data);
+
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(s.refused == 5);
+    CHECK(s.job_count == 1);
+    CHECK(s.next_id == 41);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    for (int i = 0; i < 20; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    struct tx_job_record r;
+    CHECK(state_of(&p, 9, &r) == TX_PAUSED && marked_paused(9));
+    CHECK(exists("/a/src/one.txt"));            /* nothing deleted by itself */
+    CHECK(state_of(&p, 8, NULL) == 0 && exists("/a/src"));
+    /* A journal made after the start is never appended to either. */
+    size_t before40 = journal_bytes(40);
+    f = jfile(41, true);
+    f->data = strdup("KTJ 1\n");
+    f->size = strlen(f->data);
+    uint64_t job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &job) == 0 && job == 42);
+    CHECK(journal_bytes(41) == 6 && journal_bytes(40) == before40);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    /* The person resumes the delete. */
+    CHECK(control(&p, TX_RESUME, 9) == 0);
+    CHECK(reaches(&p, 9, TX_FINISHED));
+    CHECK(!exists("/a/src"));
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+/* Programs that end without a word give their place back. */
+static void test_programs_come_and_go(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog gone[TX_CLIENTS_MAX];
+    for (int i = 0; i < TX_CLIENTS_MAX; i++) {
+        gone[i] = program(&s, ME, 0, 1000 + i);
+        CHECK(hello(&gone[i]) == 0);
+    }
+    /* Half say goodbye; the rest just end (their ports die). */
+    for (int i = 0; i < TX_CLIENTS_MAX; i++) {
+        if (i % 2 == 0) {
+            struct tx_header bye = { .type = TX_GOODBYE };
+            CHECK(ask(&gone[i], &bye, sizeof bye, -1) == 1);   /* no answer */
+        } else {
+            answer(&gone[i], 0);
+            port_of(gone[i].port)->dead = true;
+        }
+    }
+    for (int i = 0; i < TX_CLIENTS_MAX; i++) {
+        struct prog fresh = program(&s, ME, 0, 5000 + i);
+        CHECK(hello(&fresh) == 0);
+        answer(&fresh, 0);
+    }
+    /* Full of live programs: the next is refused, and the live ones were
+     * only asked "still there?" (and ignore it). */
+    struct prog extra = program(&s, ME, 0, 9000);
+    CHECK(hello(&extra) == -EBUSY && last.rule == TX_RULE_TOO_MANY);
+    /* A goodbye from a program that never said hello: nothing happens. */
+    struct tx_header bye = { .type = TX_GOODBYE };
+    CHECK(ask(&extra, &bye, sizeof bye, -1) == 1);
+    ts_stop(&s);
+    CHECK(shms_open() == 0);
+}
+
+/* A pause asked while the job's thread is still opening its folders. */
+static void test_pause_while_opening(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    /* Twice: held before te_open starts (it sets the engine up afresh,
+     * clearing a request made earlier), and held inside it. */
+    for (int round = 0; round < 2; round++) {
+        __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+        if (round == 0)
+            __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
+        else
+            __atomic_store_n(&gate_path, "/a/dst", __ATOMIC_RELEASE);  /* the destination */
+        uint64_t job;
+        CHECK(job_new(&p, TJ_COPY, TJ_ASK, round == 0 ? "/b/dst" : "/a/dst", "/a/src",
+                      &job) == 0);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
+        CHECK(__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE));
+        CHECK(control(&p, TX_PAUSE, job) == 0);
+        __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+        CHECK(reaches(&p, job, TX_PAUSED));
+        CHECK(!exists(round == 0 ? "/b/dst/src/one.txt" : "/a/dst/src/one.txt"));
+        /* Nothing set aside yet: ITEMS answers none (the fuzzer found a
+         * copy from the empty list). */
+        struct tx_job_ref items = { .header = { .type = TX_ITEMS }, .job = job };
+        CHECK(ask(&p, &items, sizeof items, -1) == 0 && last.count == 0 && last.next == 0);
+        CHECK(control(&p, TX_RESUME, job) == 0);
+        CHECK(reaches(&p, job, TX_FINISHED));
+    }
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+/* Decisions: never more queued than the files waiting (and a little);
+ * on the disk at once when the job isn't running; a job whose thread
+ * ended is seen as it is. */
+static void test_decisions_bounded_and_kept(void)
+{
+    svc_world();
+    put_dir("/a/src/a0");
+    put_file("/a/src/a0/c.txt", "new", 3);
+    put_dir("/a/dst/src");
+    put_dir("/a/dst/src/a0");
+    put_file("/a/dst/src/a0/c.txt", "old", 3);
+    put_dir("/a/src/zz");
+    put_file("/a/src/zz/held.txt", "z", 1);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+
+    /* Held at its last file, with one conflict set aside: DECIDE_ALL
+     * again and again fills the queue only up to its limit. */
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gate_path, "held.txt", __ATOMIC_RELEASE);
+    uint64_t job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE));
+    struct tx_decide all = { .header = { .type = TX_DECIDE_ALL }, .job = job,
+                             .decision = TJ_DECIDE_SKIP };
+    int taken = 0, refused = 0;
+    for (int i = 0; i < 2000; i++) {
+        int r = ask(&p, &all, sizeof all, -1);
+        if (r == 0 && last.count == 1)
+            taken++;
+        else if (r == -EBUSY && last.rule == TX_RULE_NOT_NOW)
+            refused++;
+    }
+    CHECK(taken >= 1 && taken <= 257 && refused == 2000 - taken);
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(strcmp(text_of("/a/dst/src/a0/c.txt"), "old") == 0);
+
+    /* A job that waits, its thread ended but not reaped: a pause is
+     * refused (a waiting job has nothing to pause), no mark left. */
+    put_file("/b/dst/c.txt", "old", 3);
+    put_dir("/b/src");
+    put_file("/b/src/c.txt", "new", 3);
+    uint64_t w;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/b/src/c.txt", &w) == 0);
+    struct timespec ts = { 0, 300000000 };
+    nanosleep(&ts, NULL);                       /* no tick: not reaped */
+    CHECK(control(&p, TX_PAUSE, w) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(!marked_paused(w));
+    CHECK(state_of(&p, w, NULL) == TX_WAITING);
+
+    /* Its disk busy with another job (held at its start): the decision
+     * can't run now, but it is in the journal before the answer. */
+    put_file("/b/src/d.txt", "d", 1);
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gate_path, "/b", __ATOMIC_RELEASE);
+    uint64_t busy;
+    CHECK(job_new(&p, TJ_COPY, TJ_SKIP, "/b/dst", "/b/src/d.txt", &busy) == 0);
+    for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {
+        struct timespec t1 = { 0, 1000000 };
+        nanosleep(&t1, NULL);
+    }
+    size_t before = journal_bytes(w);
+    struct tx_decide one = { .header = { .type = TX_DECIDE_ALL }, .job = w,
+                             .decision = TJ_DECIDE_KEEP_BOTH };
+    CHECK(ask(&p, &one, sizeof one, -1) == 0 && last.count == 1);
+    CHECK(state_of(&p, w, NULL) == TX_QUEUED);
+    CHECK(journal_bytes(w) > before);
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, busy, TX_FINISHED));
+    CHECK(reaches(&p, w, TX_FINISHED));
+    CHECK(text_of("/b/dst/c (2).txt") != NULL);
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+#ifndef TRANSFER_SERVICE_FUZZ
+int main(void)
+{
+    test_who_may_ask();
+    test_job_new_checks();
+    test_conflict_decided();
+    test_pause_resume_cancel();
+    test_restart_resumes();
+    test_two_disks_and_progress();
+    test_ended_jobs_pruned();
+    test_hostile_journals_at_start();
+    test_programs_come_and_go();
+    test_pause_while_opening();
+    test_decisions_bounded_and_kept();
+    fs_reset();
+    os_reset();
+    if (failures != 0) {
+        printf("transfer service (transferk's queue and rules): %d of %d checks FAILED\n",
+               failures, checks);
+        return 1;
+    }
+    printf("transfer service (transferk's queue and rules): %d checks passed\n", checks);
+    return 0;
+}
+#endif /* TRANSFER_SERVICE_FUZZ */

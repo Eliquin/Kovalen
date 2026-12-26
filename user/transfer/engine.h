@@ -196,6 +196,12 @@ struct te_engine {
     struct te_progress progress;
     void (*on_progress)(void *arg, const struct te_progress *p);
     void *progress_arg;
+    /* At the start of every pass over the items, in te_run's thread: the
+     * one place where its owner may change the job while it runs (apply
+     * the person's decisions, tj_set_decision). True: it changed
+     * something, so another pass follows. NULL: nothing. */
+    bool (*at_pass)(void *arg);
+    void *pass_arg;
 };
 
 /* Ready an engine for `job` (made with tj_init, with its sources, or read

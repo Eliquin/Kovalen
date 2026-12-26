@@ -8,7 +8,10 @@
 #   fuzz-transfer-resume   the engine resuming such a journal on the host
 #                          test's in-memory disk, with a fault: it never
 #                          acts outside the job (tools/fuzz/transfer/
-#                          fuzz_resume.c says exactly what is checked).
+#                          fuzz_resume.c says exactly what is checked);
+#   fuzz-transfer-service  transferk's request handling (TR2) fed hostile
+#                          messages from the person, another account and
+#                          an agent, on fake ports (fuzz_service.c).
 # Included by the GNUmakefile after the storage fuzzers, whose FUZZ_*
 # settings and tools/fuzz/driver.c it uses.
 #
@@ -44,6 +47,30 @@ $(FUZZ_DIR)/fuzz-transfer-resume: $(FUZZ_TRANSFER_SRC)/fuzz_resume.c $(FUZZ_TRAN
 	    $(FUZZ_TRANSFER_SRC)/fuzz_resume.c $(FUZZ_TRANSFER_LIB) \
 	    $(FUZZ_DIR)/obj/driver.o -o $@
 
+$(FUZZ_DIR)/fuzz-transfer-service: $(FUZZ_TRANSFER_SRC)/fuzz_service.c $(FUZZ_TRANSFER_DEPS) \
+                                   user/transfer/service.c tests/host/transfer_service_test.c \
+                                   $(FUZZ_DIR)/obj/driver.o
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) $(FUZZ_TRANSFER_CFLAGS) -iquote tests/host \
+	    $(FUZZ_TRANSFER_SRC)/fuzz_service.c user/transfer/service.c $(FUZZ_TRANSFER_LIB) \
+	    $(FUZZ_DIR)/obj/driver.o -o $@
+
+# The service fuzzer's seed: a hello, a job, a list, a decision for all,
+# a watch (its own corpus grows from there).
+$(FUZZ_DIR)/make-transfer-service-seeds: $(FUZZ_TRANSFER_SRC)/make_service_seeds.c \
+                                         $(FUZZ_TRANSFER_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) -g -O1 -std=gnu11 -Isrc -Wall -Wno-unused-function $(FUZZ_TRANSFER_CFLAGS) \
+	    $(FUZZ_TRANSFER_SRC)/make_service_seeds.c user/transfer/journal.c src/lib/blake2b.c -o $@
+
+$(FUZZ_DIR)/seeds-transfer-service/.done: $(FUZZ_DIR)/make-transfer-service-seeds
+	@echo "  GEN  $(FUZZ_DIR)/seeds-transfer-service"
+	@mkdir -p $(dir $@)
+	@$(FUZZ_DIR)/make-transfer-service-seeds $(dir $@) > /dev/null
+	@touch $@
+
 $(FUZZ_DIR)/make-transfer-seeds: $(FUZZ_TRANSFER_SRC)/make_seeds.c $(FUZZ_TRANSFER_DEPS)
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@"
@@ -60,8 +87,9 @@ $(FUZZ_DIR)/seeds-transfer/.done: $(FUZZ_DIR)/make-transfer-seeds
 
 .PHONY: fuzz-transfer fuzz-transfer-quick
 fuzz-transfer: $(FUZZ_DIR)/fuzz-transfer-journal $(FUZZ_DIR)/fuzz-transfer-resume \
-               $(FUZZ_DIR)/seeds-transfer/.done
-	@for t in journal resume; do \
+               $(FUZZ_DIR)/fuzz-transfer-service $(FUZZ_DIR)/seeds-transfer/.done \
+               $(FUZZ_DIR)/seeds-transfer-service/.done
+	@for t in journal resume service; do \
 	    mkdir -p $(FUZZ_DIR)/corpus/transfer-$$t $(FUZZ_DIR)/crashes/transfer-$$t; \
 	    $(FUZZ_DIR)/fuzz-transfer-$$t -corpus $(FUZZ_DIR)/seeds-transfer-$$t \
 	        -corpus $(FUZZ_DIR)/corpus/transfer-$$t -save $(FUZZ_DIR)/corpus/transfer-$$t \
@@ -72,8 +100,9 @@ fuzz: fuzz-transfer
 
 ifeq ($(FUZZ_HAVE),yes)
 fuzz-transfer-quick: $(FUZZ_DIR)/fuzz-transfer-journal $(FUZZ_DIR)/fuzz-transfer-resume \
-                     $(FUZZ_DIR)/seeds-transfer/.done
-	@for t in journal resume; do \
+                     $(FUZZ_DIR)/fuzz-transfer-service $(FUZZ_DIR)/seeds-transfer/.done \
+                     $(FUZZ_DIR)/seeds-transfer-service/.done
+	@for t in journal resume service; do \
 	    mkdir -p $(FUZZ_DIR)/crashes/transfer-$$t; \
 	    printf '  FUZZ transfer-%-8s' $$t; \
 	    $(FUZZ_DIR)/fuzz-transfer-$$t -quiet -corpus $(FUZZ_DIR)/seeds-transfer-$$t -seed 1 \

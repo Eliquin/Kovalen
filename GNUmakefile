@@ -1114,6 +1114,31 @@ build/host/transfer_engine_test: tests/host/transfer_engine_test.c $(TRANSFER_EN
 transfer-engine-host-test: build/host/transfer_engine_test
 	@printf '==> host check: '; build/host/transfer_engine_test
 host-tests: transfer-engine-host-test
+# transferk's queue and rules (user/transfer/service.c) on the engine
+# test's in-memory disk with fake ports: once with ASan/UBSan, once with
+# ThreadSanitizer (the jobs run on threads of their own, docs/TRANSFERS.md
+# section 11), which must report nothing.
+TRANSFER_SERVICE_SOURCES := tests/host/transfer_service_test.c user/transfer/service.c \
+                            $(TRANSFER_ENGINE_SOURCES)
+TRANSFER_SERVICE_CFLAGS := -std=gnu11 -O1 -g -Isrc -iquote user -iquote tests/host -Wall -Wextra \
+                           -Werror -Wno-unused-function -Wno-unused-variable -DTRANSFER_HOST -pthread
+build/host/transfer_service_test: $(TRANSFER_SERVICE_SOURCES) tests/host/transfer_engine_test.c \
+                                  user/transfer/service.h user/transfer/protocol.h \
+                                  user/transfer/engine.h user/transfer/journal.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc $(TRANSFER_SERVICE_CFLAGS) $(HOST_SANITIZE) $(TRANSFER_SERVICE_SOURCES) -o $@
+build/host/transfer_service_tsan: $(TRANSFER_SERVICE_SOURCES) tests/host/transfer_engine_test.c \
+                                  user/transfer/service.h user/transfer/protocol.h \
+                                  user/transfer/engine.h user/transfer/journal.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host, ThreadSanitizer)"
+	@gcc $(TRANSFER_SERVICE_CFLAGS) -fsanitize=thread $(TRANSFER_SERVICE_SOURCES) -o $@
+.PHONY: transfer-service-host-test
+transfer-service-host-test: build/host/transfer_service_test build/host/transfer_service_tsan
+	@printf '==> host check: '; build/host/transfer_service_test
+	@printf '==> host check (ThreadSanitizer): '; TSAN_OPTIONS=halt_on_error=1 build/host/transfer_service_tsan
+host-tests: transfer-service-host-test
 
 # app.conf (user/lib/appconf.c) with the sanitizers: the keys, their
 # defaults and refusals, and the `category` line the Open > menu reads.
