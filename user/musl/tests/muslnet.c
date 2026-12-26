@@ -10,6 +10,11 @@
  * /config/hosts, the one Kovalen's own resolver reads. Each answer is
  * timed: a lookup that went to a server would take seconds (musl waits
  * 5 s for one that never answers). Exits 0 only if everything holds.
+ *
+ * `muslnet dns` (as root: it serves port 53) checks K720: musl asks the
+ * person's own name servers ([dns] of /config/network.conf), here a
+ * small server of its own on 127.0.0.1:53 that answers one name, and
+ * every question carries a new id from the kernel's random generator.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -22,6 +27,8 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -181,8 +188,144 @@ static void hosts_file(void)
 	CHECK(unlink("/config/hosts") == 0);
 }
 
-int main(void)
+/* ------------------------------------------------ K720: name servers -- */
+
+#define DNS_NAME   "k720.kovalen.test"
+#define DNS_ANSWER 0xC0000237u          /* 192.0.2.55 */
+#define DNS_IDS    16
+
+static int dns_socket = -1;
+static volatile int dns_stop;
+static unsigned short dns_ids[DNS_IDS];
+static volatile int dns_count, dns_answered;
+
+/* The test's server: an A question for DNS_NAME gets DNS_ANSWER; any
+ * other question an empty NOERROR answer. Each question's id is noted. */
+static void *dns_server(void *unused)
 {
+	(void)unused;
+	unsigned char q[512], a[600];
+	while (!dns_stop) {
+		struct sockaddr_in from;
+		socklen_t fl = sizeof from;
+		ssize_t n = recvfrom(dns_socket, q, sizeof q, 0, (struct sockaddr *)&from, &fl);
+		if (n < 17)
+			continue;
+		if (dns_count < DNS_IDS)
+			dns_ids[dns_count] = (unsigned short)(q[0] << 8 | q[1]);
+		dns_count++;
+		/* The question: from byte 12 to its end (name, type, class). */
+		size_t i = 12;
+		char name[256];
+		size_t nl = 0;
+		while (i < (size_t)n && q[i] != 0 && q[i] < 64 && i + q[i] < (size_t)n) {
+			if (nl) name[nl++] = '.';
+			memcpy(name + nl, q + i + 1, q[i]);
+			nl += q[i];
+			i += q[i] + 1;
+			if (nl > 200) break;
+		}
+		name[nl] = 0;
+		if (i + 5 > (size_t)n)
+			continue;
+		size_t qend = i + 5;
+		unsigned type = (unsigned)(q[i + 1] << 8 | q[i + 2]);
+		memcpy(a, q, qend);
+		a[2] = 0x81;                    /* a response, recursion desired */
+		a[3] = 0x80;                    /* recursion available, NOERROR */
+		a[6] = a[7] = 0;
+		a[8] = a[9] = a[10] = a[11] = 0;
+		size_t len = qend;
+		if (type == 1 && strcmp(name, DNS_NAME) == 0) {
+			static const unsigned char rr[] = { 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 };
+			memcpy(a + len, rr, sizeof rr);
+			len += sizeof rr;
+			a[len++] = DNS_ANSWER >> 24;
+			a[len++] = DNS_ANSWER >> 16 & 0xFF;
+			a[len++] = DNS_ANSWER >> 8 & 0xFF;
+			a[len++] = DNS_ANSWER & 0xFF;
+			a[7] = 1;
+			dns_answered++;
+		}
+		sendto(dns_socket, a, len, 0, (struct sockaddr *)&from, fl);
+	}
+	return NULL;
+}
+
+static int name_servers(void)
+{
+	struct stat st;
+	if (stat("/config/network.conf", &st) == 0 || errno != ENOENT) {
+		printf("muslnet: /config/network.conf exists here; the check needs a clean account\n");
+		return 1;
+	}
+	dns_socket = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in me = { .sin_family = AF_INET, .sin_port = htons(53),
+	                          .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	CHECK(dns_socket >= 0);
+	CHECK(bind(dns_socket, (struct sockaddr *)&me, sizeof me) == 0);
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+	setsockopt(dns_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	pthread_t server;
+	CHECK(pthread_create(&server, NULL, dns_server, NULL) == 0);
+	int f = open("/config/network.conf", O_WRONLY | O_CREAT | O_EXCL, 0644);
+	CHECK(f >= 0);
+	static const char conf[] = "# muslnet's (K720)\n[dns]\nmode = \"custom\"\n"
+	                           "servers = [\"0.0.0.0\", \"127.0.0.1\"]\n";
+	CHECK(f >= 0 && write(f, conf, sizeof conf - 1) == (ssize_t)(sizeof conf - 1));
+	if (f >= 0)
+		close(f);
+
+	/* The name, through the person's server, several times: each
+	 * question a new id. */
+	char got[INET6_ADDRSTRLEN];
+	long long ms;
+	for (int k = 0; k < 4; k++) {
+		CHECK(lookup(DNS_NAME, AF_INET, 0, got, &ms) == 0 && strcmp(got, "192.0.2.55") == 0);
+		CHECK(ms < 2000);
+	}
+	CHECK(dns_answered >= 4);
+	int same = 0;
+	for (int i = 1; i < dns_count && i < DNS_IDS; i++)
+		for (int j = 0; j < i; j++)
+			same += dns_ids[i] == dns_ids[j];
+	CHECK(dns_count >= 4 && same == 0);
+	/* A name the server doesn't know: no address, quickly. */
+	CHECK(lookup("nosuch.kovalen.test", AF_INET, 0, got, &ms) != 0 && ms < 2000);
+	struct hostent *h = gethostbyname(DNS_NAME);
+	CHECK(h != NULL && h->h_length == 4 && h->h_addr_list[0] != NULL &&
+	      ((unsigned char *)h->h_addr_list[0])[3] == 55);
+	printf("muslnet: %d questions, ids %04x %04x %04x %04x\n", dns_count, dns_ids[0],
+	       dns_ids[1], dns_ids[2], dns_ids[3]);
+
+	/* Automatic again: the person's server is no longer asked. */
+	CHECK(unlink("/config/network.conf") == 0);
+	f = open("/config/network.conf", O_WRONLY | O_CREAT | O_EXCL, 0644);
+	static const char automatic[] = "[dns]\nmode = \"automatic\"\nservers = [\"127.0.0.1\"]\n";
+	CHECK(f >= 0 && write(f, automatic, sizeof automatic - 1) == (ssize_t)(sizeof automatic - 1));
+	if (f >= 0)
+		close(f);
+	int before = dns_count;
+	int r = lookup(DNS_NAME, AF_INET, 0, got, &ms);
+	CHECK(dns_count == before);
+	/* With no DHCP server either, nobody is asked: at once, "try again"
+	 * (musl asked 127.0.0.1 and waited 5 s). */
+	if (r == EAI_AGAIN)
+		CHECK(ms < 500);
+	printf("muslnet: automatic: %s in %lld ms\n", r == 0 ? "found" : gai_strerror(r), ms);
+	CHECK(unlink("/config/network.conf") == 0);
+	dns_stop = 1;
+	pthread_join(server, NULL);
+	close(dns_socket);
+	if (failures == 0)
+		printf("muslnet: all checks passed\n");
+	return failures == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc == 2 && strcmp(argv[1], "dns") == 0)
+		return name_servers();
 	localhost_names();
 	connect_by_name();
 	hosts_file();

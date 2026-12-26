@@ -438,6 +438,16 @@ KTEST(musl_resolver_answers_localhost_names_itself)
     run_checks(ktest_ctx, "muslnet", argv, 1);
 }
 
+/* K720: musl asks the person's own name servers ([dns] of
+ * /config/network.conf, here muslnet's own server on 127.0.0.1:53, which
+ * is why it runs as root), with a new random id for every question; set
+ * back to automatic, it no longer asks them (`muslnet dns`). */
+KTEST(musl_resolver_asks_the_persons_name_servers_with_random_ids)
+{
+    const char *argv[] = { "muslnet", "dns" };
+    run_checks_as(ktest_ctx, "muslnet", argv, 2, CRED_ROOT, 0);
+}
+
 /* K321: musl's rename over an existing file replaces it, as on Linux,
  * where Kovalen's own rename refuses the name - on the RAM file system,
  * then on FAT32 and exFAT volumes on RAM disks (`muslfiles rename DIR`:

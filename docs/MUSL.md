@@ -897,18 +897,42 @@ listens: about 5 seconds, then `EAI_AGAIN`. With the patch:
   `::ffff:127.x`) "localhost" when the hosts file doesn't, with no PTR
   question.
 
-**Other names still don't resolve in a musl program** (K720): without
-`/etc/resolv.conf`, musl asks 127.0.0.1, so every real name fails after
-about 5 s. Kovalen's own programs use `dns_client.c` (DHCP's or your own
-servers, random IDs from the kernel's generator, the cache); routing
-musl's DNS step to it is planned there.
+**Other names** (K720) go to a name server, as on any musl system, but
+the servers come from Kovalen, not from `/etc/resolv.conf` (which
+Kovalen doesn't have; a file someone writes there still wins). Patch
+0011 has `__get_resolv_conf` ask `__kv_dns_conf`
+(`overlay/src/kovalen/dns.c`):
+
+* **your own servers first**: `[dns]` of `/config/network.conf`, when
+  `mode = "custom"` and `servers` holds at least one usable IPv4
+  address (0.0.0.0 and anything that isn't an address are passed over;
+  at most 3) - what Settings > Network writes and Kovalen's own
+  resolver reads;
+* **else DHCP's** (`SYS_NET` `NET_DNS`), with the lease's domain as the
+  search domain when it is a plain name;
+* **else none**: the lookup fails at once with `EAI_AGAIN` ("try again":
+  no network yet). musl asked 127.0.0.1, where nobody listens, and
+  every name took 5 s to fail.
+
+Every question's id is two bytes from the kernel's random generator
+(`getrandom`; musl used the clock's nanoseconds, which a blind attacker
+can guess), and the kernel picks a random source port; no random bytes,
+no question. musl programs and Kovalen's own (`dns_client.c`) read the
+same servers but don't share a cache: each musl program asks for itself
+(K806).
 
 `muslnet` checks all of this, each answer timed (KTEST
 `musl_resolver_answers_localhost_names_itself`): the names, `AF_INET`,
 `AF_INET6` with and without `AI_V4MAPPED`, `AI_NUMERICHOST`,
 `gethostbyname`, `getnameinfo` both ways, a TCP connection to
 "localhost", and `/config/hosts` (only when the account has none: a
-person's file is never touched).
+person's file is never touched). `muslnet dns` (KTEST
+`musl_resolver_asks_the_persons_name_servers_with_random_ids`, as root:
+it serves port 53) runs its own server on 127.0.0.1:53 named in
+`[dns]`, finds a name through it with `getaddrinfo` and
+`gethostbyname`, sees a new id on every question and an unknown name
+fail quickly, and that with `mode = "automatic"` its server is no longer
+asked.
 
 ### 5.7 What a Kovalen answer means, next to Linux's (G4b)
 
