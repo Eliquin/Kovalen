@@ -6,6 +6,10 @@
  * storage, cancellation (also of a thread blocked in a read), barriers,
  * semaphores, timed waits, pthread_once and thread-directed signals. A
  * stress round makes and joins many threads that hammer one mutex.
+ * Robust mutexes (K234): a thread that ends holding one - returning,
+ * cancelled, detached - leaves it "owner died" for the next locker, in
+ * both process-private and process-shared form; priority inheritance is
+ * refused with ENOSYS until the kernel has it (K808).
  * Exits 0 only if everything holds (src/proc/musl_test.c runs it).
  */
 #include <errno.h>
@@ -362,6 +366,112 @@ static void check_pthread_kill(void)
 	signal(SIGUSR1, SIG_DFL);
 }
 
+/* ---------------------------------------------- robust mutexes (K234) -- */
+
+static void *lock_and_return(void *m)
+{
+	pthread_mutex_lock(m);
+	return NULL;                    /* ends holding it */
+}
+
+static sem_t robust_held;
+
+static void *lock_post_and_return(void *m)
+{
+	pthread_mutex_lock(m);
+	sem_post(&robust_held);
+	return NULL;                    /* ends holding it */
+}
+
+static void *lock_and_wait(void *arg)
+{
+	void **a = arg;
+	pthread_mutex_lock(a[0]);
+	pthread_barrier_wait(a[1]);
+	for (;;)
+		pause();                /* cancelled here, holding it */
+	return NULL;
+}
+
+static void check_robust_one(int pshared)
+{
+	pthread_mutexattr_t a;
+	pthread_mutex_t m;
+	pthread_t t;
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST) == 0);
+	int robust = -1;
+	CHECK(pthread_mutexattr_getrobust(&a, &robust) == 0 && robust == PTHREAD_MUTEX_ROBUST);
+	if (pshared)
+		CHECK(pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED) == 0);
+	/* The owner returns: the next lock says so; left inconsistent, it
+	 * becomes unusable. */
+	CHECK(pthread_mutex_init(&m, &a) == 0);
+	CHECK(pthread_create(&t, NULL, lock_and_return, &m) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(pthread_mutex_lock(&m) == EOWNERDEAD);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_lock(&m) == ENOTRECOVERABLE);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+	/* Made consistent: an ordinary mutex again. */
+	CHECK(pthread_mutex_init(&m, &a) == 0);
+	CHECK(pthread_create(&t, NULL, lock_and_return, &m) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(pthread_mutex_trylock(&m) == EOWNERDEAD);
+	CHECK(pthread_mutex_consistent(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_lock(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+	/* A waiter is woken when the owner is cancelled holding it. */
+	pthread_barrier_t b;
+	CHECK(pthread_barrier_init(&b, NULL, 2) == 0);
+	CHECK(pthread_mutex_init(&m, &a) == 0);
+	CHECK(pthread_create(&t, NULL, lock_and_wait, (void *[]){ &m, &b }) == 0);
+	pthread_barrier_wait(&b);
+	CHECK(pthread_cancel(t) == 0);
+	CHECK(pthread_mutex_lock(&m) == EOWNERDEAD);    /* waits until it ends */
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(pthread_mutex_consistent(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+	CHECK(pthread_barrier_destroy(&b) == 0);
+	/* Priority inheritance needs the kernel's (K808): refused cleanly. */
+	CHECK(pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT) == ENOSYS);
+	CHECK(pthread_mutexattr_destroy(&a) == 0);
+}
+
+static void check_robust(void)
+{
+	check_robust_one(0);
+	check_robust_one(1);
+	/* A detached thread ending with one held (its list is walked before
+	 * its stack goes). */
+	pthread_mutexattr_t a;
+	pthread_mutex_t m;
+	pthread_attr_t ta;
+	pthread_t t;
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST) == 0);
+	CHECK(pthread_mutex_init(&m, &a) == 0);
+	CHECK(pthread_attr_init(&ta) == 0);
+	CHECK(pthread_attr_setdetachstate(&ta, PTHREAD_CREATE_DETACHED) == 0);
+	CHECK(sem_init(&robust_held, 0, 0) == 0);
+	CHECK(pthread_create(&t, &ta, lock_post_and_return, &m) == 0);
+	CHECK(sem_wait(&robust_held) == 0);     /* it holds it now */
+	int r;
+	struct timespec pause_ = { 0, 2000000 };
+	for (int i = 0; i < 1000 && (r = pthread_mutex_trylock(&m)) == EBUSY; i++)
+		nanosleep(&pause_, NULL);
+	sem_destroy(&robust_held);
+	CHECK(r == EOWNERDEAD);
+	CHECK(pthread_mutex_consistent(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+	pthread_attr_destroy(&ta);
+	pthread_mutexattr_destroy(&a);
+}
+
 int main(void)
 {
 	check_create_join();
@@ -372,6 +482,7 @@ int main(void)
 	check_cancel();
 	check_sync();
 	check_pthread_kill();
+	check_robust();
 	if (failures == 0)
 		printf("muslthreads: all checks passed\n");
 	return failures == 0 ? 0 : 1;

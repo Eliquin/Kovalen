@@ -567,10 +567,12 @@ static long dispatch(long n, long a, long b, long c, long d, long e, long f)
 		 * (musl: the thread list's lock); returns the id. */
 		return __kv_err(KV2(SYS_THREAD, THREAD_SET_CLEAR_ID, a)) & 0x3fffffff;
 	case SYS_set_robust_list:
-		/* Accepted, not kept: a thread that dies holding a robust mutex
-		 * ends the whole program in Kovalen anyway (K234). */
+		/* Accepted, nothing to keep: musl walks the list itself when a
+		 * thread ends, and a thread can't end any other way on Kovalen
+		 * (a fault ends the program; src/thread/kovalen_robust.c, K234). */
 		return b == 24 ? 0 : -KE_INVAL;
-	case SYS_get_robust_list: return -KE_NOSYS;
+	case SYS_get_robust_list:
+		return __kv_get_robust_list(a, (void **)b, (size_t *)c);
 	case SYS_arch_prctl:
 		if (a == L_ARCH_SET_FS)
 			return __kv_err(KV2(SYS_THREAD, THREAD_SET_TLS, b));

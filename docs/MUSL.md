@@ -1075,7 +1075,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fsync` | **2 (done)** | `FILE_SYNC` (91) on the descriptor's handle: that file's data and what describes it on the disk, not the whole volume (K250); a folder too; EINVAL for a pipe, socket or the console |
 | `ftruncate` | **2 (done)** | `FILE_TRUNCATE` |
 | `futimesat` | **2 (done)** | `FILE_TIMES` SET (microseconds to nanoseconds), as utimensat (K236) |
-| `get_robust_list` | **2 (done)** | ENOSYS |
+| `get_robust_list` | **2 (done)** | the calling thread's list head and its size (`src/thread/kovalen_robust.c`, K234); another thread: ESRCH |
 | `getcpu` | **2 (done)** | 0: Kovalen moves threads freely |
 | `getcwd` | **2 (done)** | `GETCWD` |
 | `getdents` | **2 (done)** | never called (musl uses getdents64) |
@@ -1152,7 +1152,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `sendmmsg` | **2 (done)** | one sendmsg after another |
 | `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `sendto` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
-| `set_robust_list` | **2 (done)** | accepted, not kept: a thread that dies holding a robust mutex ends the program on Kovalen (K234) |
+| `set_robust_list` | **2 (done)** | accepted, nothing to keep: musl walks a thread's robust list itself when it ends, and a thread can't end any other way on Kovalen (a fault ends the program). So robust mutexes work, private and process-shared (futex words are the program's own) - K234 |
 | `setitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `setpgid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
 | `setpriority` | **2 (done)** | PRIO_PROCESS → `SCHED_GET_PRIORITY`/`SCHED_SET_PRIORITY` mapped to nice values; others EINVAL |
@@ -1406,9 +1406,10 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   and exits 0 only if every failure is listed in
   `user/musl/libc-test/expected-failures.txt` - with a reason and a debt
   row each - and no listed test passes (the list can only shrink).
-  Today: 113 of 131 pass; the 18 expected failures are fork/vfork (5,
-  won't-do), no shell or tools (3), System V IPC (3, won't-do), robust
-  and PI mutexes (3), named semaphores (2: `sem_open` tells semaphores
+  Today: 116 of 131 pass; the 15 expected failures are fork/vfork (5,
+  won't-do), no shell or tools (2), System V IPC (3, won't-do),
+  priority-inheriting mutexes (2: K808; robust ones work since K234),
+  named semaphores (2: `sem_open` tells semaphores
   apart by `st_ino`, a hash of the path here, K236), file times (1) and
   strptime's `%F %s %z`, which came after musl 1.2.5 (1). Phase 3 closed
   `stat`, `syscall-sign-extend` (`/dev/null`) and `pthread_cancel-points`
@@ -1909,7 +1910,8 @@ and the rest with K235 (raw and no-echo modes, done: section 4.5); a
 program may ask for a main stack bigger than 256 KiB (K232, done: section
 4.6); `O_NONBLOCK` is shared by dup'd fds (K231, done).
 
-K234-K244 (Phase 2): no robust or priority-inheriting mutexes (K234); the
+K234-K244 (Phase 2): robust mutexes (K234, done: musl's own walk at
+thread exit; priority inheritance is K808); the
 console's raw and no-echo modes (K235, done: section 4.5; what they
 leave approximate, K275); no inode numbers or settable
 file times (K236); `fcntl` locks only approximate POSIX (K237; `pread`
