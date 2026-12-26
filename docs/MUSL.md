@@ -1410,7 +1410,7 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   won't-do), no shell or tools (2), System V IPC (3, won't-do),
   priority-inheriting mutexes (2: K808; robust ones work since K234),
   named semaphores (2: `sem_open` tells semaphores
-  apart by `st_ino`, a hash of the path here, K236), file times (1) and
+  apart by `st_ino`, a hash of the path here, K236) and
   strptime's `%F %s %z`, which came after musl 1.2.5 (1). Phase 3 closed
   `stat`, `syscall-sign-extend` (`/dev/null`) and `pthread_cancel-points`
   (`shm_open`).
