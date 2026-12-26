@@ -7,3 +7,4 @@ firmware/
 keys/
 __pycache__/
 external/
+*.iso.xz
