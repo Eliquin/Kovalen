@@ -280,6 +280,101 @@ static void test_conflict(bool with_trash)
     wipe(trash);
 }
 
+/* A job of several sources into `dest` (`as`: each one's name there, or
+ * NULL), with the Trash at `trash`. */
+static int job_start_many(struct job *b, enum tj_op op, enum tj_conflict rule, uint32_t flags,
+                          const char *const *sources, const char *const *as, const char *dest,
+                          const char *trash)
+{
+    char journal[FILE_PATH_MAX];
+    p(journal, root, "job.ktj");
+    file_delete(journal);
+    memset(b, 0, sizeof *b);
+    int err = te_kovalen_init(&b->k, journal, trash);
+    if (err == 0)
+        err = tj_init(&b->j, op, rule, flags, 1, dest, true);
+    for (int i = 0; err == 0 && sources[i] != NULL; i++)
+        err = tj_add_source(&b->j, sources[i]);
+    for (int i = 0; err == 0 && as != NULL && sources[i] != NULL; i++)
+        if (as[i] != NULL)
+            err = tj_set_source_name(&b->j, (uint32_t)i, as[i]);
+    if (err == 0)
+        err = te_open(&b->e, &b->j, &b->k.fs);
+    return err;
+}
+
+/* TR4: Move to Trash (from `vol` into a Trash in RAM: a rename on one
+ * volume, a verified copy then the original deleted from another), each
+ * with its note as trash.c writes it; Restore under the old name; Empty
+ * Trash with the notes, an orphan note swept (docs/TRANSFERS.md 14). */
+static void test_trash(const char *vol)
+{
+    char src[FILE_PATH_MAX], trash[FILE_PATH_MAX], files[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    char tree[FILE_PATH_MAX], note[FILE_PATH_MAX], origin[FILE_PATH_MAX];
+    p(src, vol, "t-src");
+    p(trash, root, "Trash");
+    wipe(src);
+    wipe(trash);
+    CHECK(dir_create(src) == 0);
+    CHECK(trash_prepare(trash) == 0);
+    CHECK(trash_files_folder(trash, files) == 0);
+    p(tree, src, "tree");
+    CHECK(dir_create(tree) == 0);
+    p(x, tree, "a.txt");
+    put(x, "alpha");
+    p(x, tree, "sub");
+    CHECK(dir_create(x) == 0);
+    p(x, tree, "sub/b.txt");
+    put(x, "bravo-bravo");
+    p(note, src, "note.txt");
+    put(note, "n");
+    p(x, files, "note.txt");
+    put(x, "an older note.txt");                /* the Trash has the name */
+    CHECK(trash_note(trash, "note.txt", "/elsewhere/note.txt") == 0);
+
+    struct job b;
+    const char *const in[] = { tree, note, NULL };
+    CHECK(job_start_many(&b, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, in, NULL, files, trash) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    CHECK(!there(tree) && !there(note));
+    p(x, files, "tree/sub/b.txt");
+    CHECK(holds(x, "bravo-bravo"));
+    p(x, files, "note (2).txt");
+    CHECK(holds(x, "n"));
+    CHECK(trash_origin(trash, "tree", origin) == 0 && strcmp(origin, tree) == 0);
+    CHECK(trash_origin(trash, "note (2).txt", origin) == 0 && strcmp(origin, note) == 0);
+    CHECK(trash_origin(trash, "note.txt", origin) == 0 &&
+          strcmp(origin, "/elsewhere/note.txt") == 0);  /* the other's note untouched */
+
+    /* Restore both to where they came from, note.txt under its old name. */
+    char from_tree[FILE_PATH_MAX], from_note[FILE_PATH_MAX];
+    p(from_tree, files, "tree");
+    p(from_note, files, "note (2).txt");
+    const char *const out[] = { from_tree, from_note, NULL };
+    const char *const names[] = { NULL, "note.txt", NULL };
+    CHECK(job_start_many(&b, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, out, names, src, trash) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    CHECK(holds(note, "n"));
+    p(x, tree, "sub/b.txt");
+    CHECK(holds(x, "bravo-bravo"));
+    CHECK(!there(from_tree) && !there(from_note));
+    CHECK(trash_origin(trash, "tree", origin) < 0 && trash_origin(trash, "note (2).txt", origin) < 0);
+
+    /* Empty Trash: what is left goes, with its note, and an orphan note. */
+    CHECK(trash_note(trash, "ghost", "/nowhere/ghost") == 0);
+    p(x, files, "note.txt");
+    const char *const all[] = { x, NULL };
+    CHECK(job_start_many(&b, TJ_DELETE, TJ_ASK, TJ_TRASH, all, NULL, "/", trash) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    CHECK(trash_count(trash) == 0);
+    CHECK(trash_origin(trash, "note.txt", origin) < 0 && trash_origin(trash, "ghost", origin) < 0);
+    wipe(src);
+    wipe(trash);
+}
+
 /* A big file through the reader thread, verified from the disk. */
 static void test_big(const char *vol)
 {
@@ -639,6 +734,7 @@ int main(int argc, char **argv)
     test_move(root, root);
     test_conflict(true);
     test_conflict(false);
+    test_trash(root);
     test_big(root);
     test_resume();
     test_delete();
@@ -651,6 +747,7 @@ int main(int argc, char **argv)
         test_copy(root, argv[i], !fat);
         test_move(root, argv[i]);
         test_move(argv[i], root);
+        test_trash(argv[i]);
         test_big(argv[i]);
     }
     wipe(root);

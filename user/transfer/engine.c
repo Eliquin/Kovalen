@@ -616,6 +616,12 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
         }
     }
     free(tops);
+    /* The Trash's jobs need its notes. */
+    if (((job->flags & TJ_TRASH) && job->op == TJ_MOVE && fs->trash_note == NULL) ||
+        ((job->flags & TJ_RESTORE) && fs->trash_unnote == NULL) ||
+        ((job->flags & TJ_TRASH) && job->op == TJ_DELETE &&
+         (fs->trash_unnote == NULL || fs->trash_tidy == NULL)))
+        return -ENOSYS;
     e->resumed = job->count > 0;
     /* A folder never goes into itself, and a move never onto itself
      * (paste_problem's rules). */
@@ -896,6 +902,11 @@ static enum step walk(struct te_engine *e)
         err = tj_add_item(j, TJ_NONE, i, st.kind, st.kind == TJ_FILE ? st.size : 0, st.mtime,
                           name, &id);
         if (err < 0)
+            return walk_failed(e, err);
+        /* Its own name at the destination (a Restore: the name it had
+         * before the Trash). */
+        if (j->op != TJ_DELETE && j->source_as[i][0] != '\0' &&
+            (err = tj_set_dest_name(j, id, j->source_as[i])) < 0)
             return walk_failed(e, err);
         /* A copy into the folder it is in: "name - Copy" (C5). */
         char parent[TJ_PATH_MAX];
@@ -1601,6 +1612,14 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
     case TP_KEEP_BOTH:
         break;
     }
+    /* Into the Trash: the note first, whole and durable, so nothing is
+     * ever in the Trash without one (a note a failure leaves is stale and
+     * harmless: its name is free in the Trash). */
+    if ((j->flags & TJ_TRASH) && j->op == TJ_MOVE && it->parent == TJ_NONE) {
+        err = e->fs->trash_note(e->fs->ctx, tj_dest_name(j, id), j->sources[it->top]);
+        if (err < 0)
+            return item_failed(e, id, err, true);
+    }
     if (j->op == TJ_MOVE && e->same_volume[it->top]) {
         enum step s = move_rename(e, id, action);
         if (s != STEP_COPY_INSTEAD)
@@ -1760,11 +1779,35 @@ static enum step remove_folders(struct te_engine *e)
 
 /* ---------------------------------------------------------------- run -- */
 
+/* A Restore, or a delete in the Trash, as it ends (finished or
+ * cancelled): the note of every source that is gone from the Trash goes
+ * too, and a delete sweeps notes whose files are gone. Only what is gone
+ * loses its note - a folder whose move kept its source keeps it. A
+ * failure leaves a stale note, which is harmless (the Trash lists its
+ * files, and Empty Trash sweeps notes). */
+static void trash_notes_after(struct te_engine *e)
+{
+    const struct tj_job *j = e->job;
+    bool restore = (j->flags & TJ_RESTORE) != 0;
+    bool erase = (j->flags & TJ_TRASH) && j->op == TJ_DELETE;
+    if (!restore && !erase)
+        return;
+    for (uint32_t i = 0; i < j->source_count; i++) {
+        struct te_stat st;
+        const char *name = base_name(j->sources[i]);
+        if (e->src_base[i] >= 0 && e->fs->lstat(e->fs->ctx, e->src_base[i], name, &st) == -ENOENT)
+            e->fs->trash_unnote(e->fs->ctx, name);
+    }
+    if (erase)
+        e->fs->trash_tidy(e->fs->ctx);
+}
+
 static enum te_result stopped(struct te_engine *e, enum step s)
 {
     flush(e, true);
     tell(e);
     if (s == STEP_CANCEL) {
+        trash_notes_after(e);
         tj_set_end(e->job, TJ_END_CANCELLED);
         flush(e, true);
         return TE_CANCELLED;
@@ -1993,6 +2036,7 @@ enum te_result te_run(struct te_engine *e)
                 e->fs->unlink(e->fs->ctx, e->dest_base, trel);
         }
     }
+    trash_notes_after(e);
     int err = tj_set_end(j, TJ_END_FINISHED);
     if (err < 0) {
         e->error = -err;

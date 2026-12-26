@@ -369,6 +369,13 @@ int  trash_put(const char *trash, const char *path, char *trashed_name, size_t n
 const char *trash_put_problem(const char *trash, const char *path, char *buffer, size_t size);
 /* Where `name` (in the Trash's files folder) came from. */
 int  trash_origin(const char *trash, const char *name, char *out);
+/* The notes alone (transferk's Trash jobs, docs/TRANSFERS.md section 14):
+ * write `name`'s note for `origin`, whole and durable, over a stale one
+ * (-EINVAL for a path with a newline: the format can't hold it); remove
+ * `name`'s note (0 if none); remove every note whose file is gone. */
+int  trash_note(const char *trash, const char *name, const char *origin);
+int  trash_unnote(const char *trash, const char *name);
+int  trash_tidy(const char *trash);
 /* Put `name` back where it came from (making its folder again if it is
  * gone; under a new name if that one is taken). Where it went goes to
  * `restored` (FILE_PATH_MAX; may be NULL). */

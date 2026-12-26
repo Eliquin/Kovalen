@@ -124,6 +124,14 @@ struct te_fs {
      * put the file at `rel` in the person's Trash, so Replace can be
      * undone (owner, 26 December 2026). */
     int  (*trash)(void *ctx, int base, const char *rel);
+    /* The Trash's notes (TJ_TRASH, TJ_RESTORE; docs/TRANSFERS.md section
+     * 14), NULL where there is no Trash (then such a job can't open):
+     * write `name`'s note - where it came from (`origin`, absolute) and
+     * when - whole and durable, over a stale one; remove `name`'s note
+     * (0 if there was none); remove every note whose file is gone. */
+    int  (*trash_note)(void *ctx, const char *name, const char *origin);
+    int  (*trash_unnote)(void *ctx, const char *name);
+    int  (*trash_tidy)(void *ctx);
     /* The journal: append, and make what was appended durable. */
     int  (*journal_write)(void *ctx, const char *data, size_t size);
     int  (*journal_sync)(void *ctx);

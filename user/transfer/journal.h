@@ -28,6 +28,9 @@
  *   KTJ 1                                  first line: what and which version
  *   job OP CONFLICT FLAGS ID DEST          once, second
  *   src PATH                               a source, in order (index 0, 1, ...)
+ *   as INDEX NAME                          source INDEX's name at the destination
+ *                                          (a Restore: its name before the Trash);
+ *                                          after the sources, before the items
  *   item PARENT TOP KIND SIZE MTIME NAME   the next item (its id is the count so
  *                                          far); PARENT 4294967295 = a top item
  *   walked                                 every item is listed
@@ -92,7 +95,13 @@ enum tj_conflict {
 
 /* Job flags. */
 #define TJ_VERIFY        (1u << 0)      /* read copies back (TR5)           */
-#define TJ_FLAGS_KNOWN   TJ_VERIFY
+#define TJ_TRASH         (1u << 1)      /* a move: into the Trash, each top
+                                         * item's note written first; a
+                                         * delete: in the Trash, each top
+                                         * item's note removed (TR4)        */
+#define TJ_RESTORE       (1u << 2)      /* a move out of the Trash: each top
+                                         * item's note removed once moved   */
+#define TJ_FLAGS_KNOWN   (TJ_VERIFY | TJ_TRASH | TJ_RESTORE)
 
 enum tj_kind { TJ_FILE = 1, TJ_DIR = 2, TJ_LINK = 3 };
 
@@ -194,6 +203,7 @@ struct tj_job {
     char   (*source_volumes)[TJ_VOLUME_MAX];   /* one per source, "" unknown */
     char     dest[TJ_PATH_MAX];
     char   (*sources)[TJ_PATH_MAX];
+    char   (*source_as)[TJ_NAME_MAX];   /* per source, "" = its own name    */
     uint32_t source_count, source_capacity;
     struct tj_item *items;
     uint32_t count, capacity;
@@ -253,6 +263,9 @@ int  tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name);
  * again. -EINVAL otherwise. */
 int  tj_unskip(struct tj_job *j, uint32_t id);
 int  tj_set_end(struct tj_job *j, enum tj_end end);
+/* Source `index`'s name at the destination (`as`): once each, after the
+ * sources and before any item, not for a delete. */
+int  tj_set_source_name(struct tj_job *j, uint32_t index, const char *name);
 /* Forget every item (a walk that was cut short is done again). Not a
  * record: the journal is written whole afterwards (tj_write_all). */
 void tj_clear_items(struct tj_job *j);

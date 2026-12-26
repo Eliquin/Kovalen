@@ -79,7 +79,7 @@ struct volume_conf {
 enum op {
     F_OPEN_READ = 1, F_CREATE, F_READ, F_WRITE, F_SYNC, F_RENAME, F_MKDIR, F_UNLINK,
     F_RMDIR, F_LSTAT, F_OPEN_DIR, F_READ_DIR, F_JOURNAL_WRITE, F_SYMLINK, F_REPLACE,
-    F_VOLUME, F_OPEN_BASE, F_SYNC_DIR, F_TRASH,
+    F_VOLUME, F_OPEN_BASE, F_SYNC_DIR, F_TRASH, F_NOTE,
 };
 
 struct fault {
@@ -808,6 +808,70 @@ static int m_trash_(int base, const char *rel)
 }
 static int m_trash(void *c, int b, const char *r) { (void)c; return LOCKED(m_trash_(b, r)); }
 
+/* The Trash's notes (TJ_TRASH, TJ_RESTORE): kept as files NAME.trashinfo
+ * in NOTES ("Path=ORIGIN"), beside the Trash's files in TRASH_FILES. */
+#define TRASH_FILES "/dst/files"
+#define NOTES       "/dst/info"
+
+static int note_path(const char *name, char *out)
+{
+    return snprintf(out, TJ_PATH_MAX, NOTES "/%s.trashinfo", name) >= TJ_PATH_MAX
+               ? -ENAMETOOLONG : 0;
+}
+
+static int m_trash_note_(const char *name, const char *origin)
+{
+    char p[TJ_PATH_MAX];
+    int err = note_path(name, p);
+    if (err == 0)
+        err = fault(F_NOTE, p);
+    if (err < 0)
+        return err;
+    if (find(NOTES) == NULL)
+        return -ENOENT;
+    struct node *old = find(p);
+    if (old != NULL)
+        drop(old);
+    char text[TJ_PATH_MAX + 8];
+    snprintf(text, sizeof text, "Path=%s", origin);
+    put_file(p, text, 0);
+    return 0;
+}
+static int m_trash_note(void *c, const char *n, const char *o) { (void)c; return LOCKED(m_trash_note_(n, o)); }
+
+static int m_trash_unnote_(const char *name)
+{
+    char p[TJ_PATH_MAX];
+    int err = note_path(name, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n != NULL)
+        drop(n);
+    return 0;
+}
+static int m_trash_unnote(void *c, const char *n) { (void)c; return LOCKED(m_trash_unnote_(n)); }
+
+static int m_trash_tidy_(void)
+{
+    const char *suffix = ".trashinfo";
+    size_t prefix = strlen(NOTES "/"), sl = strlen(suffix);
+    for (int i = 0; i < NODES; i++) {
+        struct node *n = &nodes[i];
+        size_t len = strlen(n->path);
+        if (!n->used || strncmp(n->path, NOTES "/", prefix) != 0 || len <= prefix + sl ||
+            strcmp(n->path + len - sl, suffix) != 0)
+            continue;
+        char file[TJ_PATH_MAX];
+        snprintf(file, sizeof file, TRASH_FILES "/%.*s", (int)(len - prefix - sl),
+                 n->path + prefix);
+        if (find(file) == NULL)
+            drop(n);
+    }
+    return 0;
+}
+static int m_trash_tidy(void *c) { (void)c; return LOCKED(m_trash_tidy_()); }
+
 static int m_journal_write(void *ctx, const char *data, size_t size)
 {
     (void)ctx;
@@ -919,7 +983,8 @@ static struct te_fs memfs = {
     .sync = m_sync, .fstat = m_fstat, .set_mtime = m_set_mtime, .close = m_close,
     .mkdir = m_mkdir, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
     .rmdir = m_rmdir, .symlink = m_symlink, .readlink = m_readlink, .chmod = m_chmod,
-    .volume = m_volume, .trash = m_trash, .journal_write = m_journal_write,
+    .volume = m_volume, .trash = m_trash, .trash_note = m_trash_note,
+    .trash_unnote = m_trash_unnote, .trash_tidy = m_trash_tidy, .journal_write = m_journal_write,
     .journal_sync = m_journal_sync, .journal_replace = m_journal_replace, .now_ms = m_now,
     .sleep_ms = m_sleep,
 };
@@ -2352,6 +2417,290 @@ static void test_per_file_actions(const struct te_fs *fs)
 /* The fuzzer and its seed maker include this file for the in-memory
  * disk, without the tests' main. */
 #ifndef TRANSFER_FUZZ
+/* ====================================================== the Trash (TR4) */
+
+/* Is there a file at `path` holding `want`? (False, not a crash, if not.) */
+static bool text_is(const char *path, const char *want)
+{
+    const char *t = text_of(path);
+    return t != NULL && strcmp(t, want) == 0;
+}
+
+/* A job into `dest`, each source optionally with its name there (`as`). */
+static int start_at(struct run *r, enum tj_op op, enum tj_conflict rule, uint32_t flags,
+                    const char *dest, const char *const *sources, const char *const *as,
+                    const struct te_fs *fs)
+{
+    memset(r, 0, sizeof *r);
+    int err = tj_init(&r->job, op, rule, flags, 78, dest, true);
+    for (int i = 0; err == 0 && sources[i] != NULL; i++)
+        err = tj_add_source(&r->job, sources[i]);
+    for (int i = 0; err == 0 && as != NULL && sources[i] != NULL; i++)
+        if (as[i] != NULL)
+            err = tj_set_source_name(&r->job, (uint32_t)i, as[i]);
+    if (err == 0)
+        err = te_open(&r->e, &r->job, fs);
+    if (err == 0)
+        r->e.retry_base_ms = 1000;
+    return err;
+}
+
+static bool note_says(const char *name, const char *origin)
+{
+    char p[TJ_PATH_MAX], want[TJ_PATH_MAX + 8];
+    note_path(name, p);
+    snprintf(want, sizeof want, "Path=%s", origin);
+    return text_is(p, want);
+}
+
+static bool noted(const char *name)
+{
+    char p[TJ_PATH_MAX];
+    note_path(name, p);
+    return exists(p);
+}
+
+static void trash_world(bool other_volume)
+{
+    world(other_volume);
+    put_dir(TRASH_FILES);
+    put_dir(NOTES);
+}
+
+static void test_trash_rules(void)
+{
+    struct tj_job j;
+    /* The flags only where they mean something. */
+    CHECK(tj_init(&j, TJ_COPY, TJ_KEEP_BOTH, TJ_TRASH, 1, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_RESTORE, 1, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH | TJ_RESTORE, 1, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_ASK, TJ_TRASH, 1, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_REPLACE, TJ_RESTORE, 1, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_TRASH, 1, "/dst", false) == 0);
+    tj_free(&j);
+    /* `as`: after the sources, before the items, once, a name; not for a
+     * delete. */
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, 0, 1, "/dst", false) == 0);
+    CHECK(tj_add_source(&j, "/src/x.txt") == 0);
+    CHECK(tj_set_source_name(&j, 0, "y.txt") == -EINVAL);
+    tj_free(&j);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, 1, "/src", true) == 0);
+    CHECK(tj_add_source(&j, "/dst/files/x (2).txt") == 0);
+    CHECK(tj_set_source_name(&j, 1, "x.txt") == -EINVAL);
+    CHECK(tj_set_source_name(&j, 0, "a/b") == -EINVAL);
+    CHECK(tj_set_source_name(&j, 0, "..") == -EINVAL);
+    CHECK(tj_set_source_name(&j, 0, "x.txt") == 0);
+    CHECK(tj_set_source_name(&j, 0, "z.txt") == -EINVAL);   /* once */
+    uint32_t id;
+    CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_FILE, 1, 0, "x (2).txt", &id) == 0);
+    CHECK(tj_add_source(&j, "/dst/files/w") == -EINVAL);    /* (already) */
+    /* Read back, and written whole: the same. */
+    struct tj_job back;
+    bool cut;
+    uint32_t bad;
+    CHECK(tj_replay(&back, j.out.data, j.out.size, &cut, &bad) == 0);
+    CHECK(strcmp(back.source_as[0], "x.txt") == 0 && back.flags == TJ_RESTORE);
+    tj_free(&back);
+    CHECK(tj_write_all(&j) == 0);
+    CHECK(tj_replay(&back, j.out.data, j.out.size, &cut, &bad) == 0);
+    CHECK(strcmp(back.source_as[0], "x.txt") == 0);
+    tj_free(&back);
+    tj_free(&j);
+    /* A hostile journal: `as` for a source that isn't there, or twice. */
+    const char *bad_journals[] = {
+        "KTJ 1\njob 2 1 4 9 /src\nwho 1 0\nsrc /dst/files/a\nas 1 a\n",
+        "KTJ 1\njob 2 1 4 9 /src\nwho 1 0\nsrc /dst/files/a\nas 0 a\nas 0 b\n",
+        "KTJ 1\njob 2 1 4 9 /src\nwho 1 0\nsrc /dst/files/a\nas 0 a/b\n",
+        "KTJ 1\njob 1 1 2 9 /src\n",                       /* the Trash on a copy */
+        "KTJ 1\njob 2 0 2 9 /src\n",                       /* into it, asking */
+    };
+    for (size_t i = 0; i < sizeof bad_journals / sizeof bad_journals[0]; i++) {
+        CHECK(tj_replay(&back, bad_journals[i], strlen(bad_journals[i]), &cut, &bad) == -EINVAL);
+        tj_free(&back);
+    }
+    /* No notes, no Trash jobs. */
+    trash_world(false);
+    struct te_fs bare = memfs;
+    bare.trash_note = NULL;
+    bare.trash_unnote = NULL;
+    bare.trash_tidy = NULL;
+    const char *const one[] = { "/src/x.txt", NULL };
+    struct run r;
+    CHECK(start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, TRASH_FILES, one, NULL, &bare) ==
+          -ENOSYS);
+    tj_free(&r.job);
+    CHECK(start_at(&r, TJ_DELETE, TJ_ASK, TJ_TRASH, "/dst", one, NULL, &bare) == -ENOSYS);
+    tj_free(&r.job);
+    CHECK(start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", one, NULL, &bare) == -ENOSYS);
+    tj_free(&r.job);
+}
+
+static void test_trash_jobs(const struct te_fs *fs)
+{
+    /* Move to Trash, on one volume (a rename) and from another (a copy,
+     * verified, then the original deleted): a note for each top item
+     * with where it came from; a name the Trash has already keeps both. */
+    for (int other = 0; other < 2; other++) {
+        trash_world(other);
+        put_file(TRASH_FILES "/x.txt", "older", 1);
+        struct run r;
+        CHECK(start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, TRASH_FILES, both, NULL, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED);
+        CHECK(!exists("/src/x.txt") && !exists("/src/photos"));
+        CHECK(strcmp(text_of(TRASH_FILES "/x (2).txt"), "x-text") == 0);
+        CHECK(text_is(TRASH_FILES "/x.txt", "older"));
+        CHECK(text_is(TRASH_FILES "/photos/sub/b.jpg", "BBBBBBBB"));
+        CHECK(note_says("x (2).txt", "/src/x.txt") && note_says("photos", "/src/photos"));
+        CHECK(!noted("x.txt"));                  /* (not this job's) */
+        finish(&r);
+        CHECK(open_handles() == 0);
+    }
+
+    /* The note comes first: placing the file fails, the note is there
+     * (stale, harmless) and the original stays. A note that can't be
+     * written keeps the file out of the Trash. */
+    trash_world(false);
+    add_fault(F_RENAME, TRASH_FILES "/x.txt", -EIO, 0, -1);
+    add_fault(F_NOTE, "photos", -EIO, 0, -1);
+    struct run r;
+    CHECK(start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, TRASH_FILES, both, NULL, fs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(exists("/src/x.txt") && !exists(TRASH_FILES "/x.txt") && noted("x.txt"));
+    CHECK(exists("/src/photos/a.jpg") && !exists(TRASH_FILES "/photos") && !noted("photos"));
+    finish(&r);
+
+    /* Restore: each back under its old name (`as`), a taken name keeps
+     * both; the notes of what went back are removed, the others kept. */
+    trash_world(false);
+    put_file(TRASH_FILES "/old (2).txt", "old-text", 5);
+    put_file(TRASH_FILES "/x.txt", "x-again", 6);
+    put_file(TRASH_FILES "/stays.txt", "s", 7);
+    put_file(NOTES "/old (2).txt.trashinfo", "Path=/src/old.txt", 0);
+    put_file(NOTES "/x.txt.trashinfo", "Path=/src/x.txt", 0);
+    put_file(NOTES "/stays.txt.trashinfo", "Path=/src/stays.txt", 0);
+    add_fault(F_RENAME, "/src/stays.txt", -EACCES, 0, -1);
+    const char *const back[] = { TRASH_FILES "/old (2).txt", TRASH_FILES "/x.txt",
+                                 TRASH_FILES "/stays.txt", NULL };
+    const char *const names[] = { "old.txt", NULL, NULL };
+    CHECK(start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", back, names, fs) == 0);
+    enum te_result res = te_run(&r.e);
+    CHECK(res == TE_WAITING_FOR_YOU);           /* (stays.txt: refused) */
+    CHECK(text_is("/src/old.txt", "old-text"));
+    CHECK(strcmp(text_of("/src/x (2).txt"), "x-again") == 0);   /* x.txt was taken */
+    CHECK(text_is("/src/x.txt", "x-text"));
+    CHECK(!exists(TRASH_FILES "/old (2).txt") && !exists(TRASH_FILES "/x.txt"));
+    CHECK(exists(TRASH_FILES "/stays.txt"));
+    /* (The notes go as the job ends: it waits for a decision.) */
+    CHECK(tj_set_decision(&r.job, item_named(&r.job, "stays.txt"), TJ_DECIDE_SKIP) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!noted("old (2).txt") && !noted("x.txt") && noted("stays.txt"));
+    finish(&r);
+
+    /* Empty Trash: each top item's note with it, a note whose file is
+     * gone swept, one whose file couldn't be deleted kept. */
+    trash_world(false);
+    put_file(TRASH_FILES "/a.txt", "a", 1);
+    put_dir(TRASH_FILES "/f");
+    put_file(TRASH_FILES "/f/in.txt", "in", 1);
+    put_file(TRASH_FILES "/kept.txt", "k", 1);
+    put_file(NOTES "/a.txt.trashinfo", "Path=/src/a.txt", 0);
+    put_file(NOTES "/f.trashinfo", "Path=/src/f", 0);
+    put_file(NOTES "/kept.txt.trashinfo", "Path=/src/kept.txt", 0);
+    put_file(NOTES "/orphan.trashinfo", "Path=/src/orphan", 0);
+    add_fault(F_UNLINK, TRASH_FILES "/kept.txt", -EACCES, 0, -1);
+    const char *const all[] = { TRASH_FILES "/a.txt", TRASH_FILES "/f", TRASH_FILES "/kept.txt",
+                                NULL };
+    CHECK(start_at(&r, TJ_DELETE, TJ_ASK, TJ_TRASH, "/dst", all, NULL, fs) == 0);
+    res = te_run(&r.e);
+    if (res == TE_WAITING_FOR_YOU) {
+        CHECK(tj_set_decision(&r.job, item_named(&r.job, "kept.txt"), TJ_DECIDE_SKIP) == 0);
+        res = te_run(&r.e);
+    }
+    CHECK(res == TE_FINISHED);
+    CHECK(!exists(TRASH_FILES "/a.txt") && !exists(TRASH_FILES "/f") &&
+          exists(TRASH_FILES "/kept.txt"));
+    CHECK(!noted("a.txt") && !noted("f") && !noted("orphan") && noted("kept.txt"));
+    finish(&r);
+    CHECK(open_handles() == 0);
+}
+
+/* A crash at every journal write of a Move to Trash (one volume and from
+ * another) and of a Restore, each resumed from what was synced: the same
+ * end every time - each item once, under one name (never an "x (2)" of
+ * the job's own), its note right, and the originals gone. */
+static void trash_crash_case(bool restore, bool other_volume, unsigned *crashes)
+{
+    const char *const back[] = { TRASH_FILES "/old (2).txt", TRASH_FILES "/f", NULL };
+    const char *const names[] = { "old.txt", NULL };
+    for (int n = 1; n < 400; n++) {
+        trash_world(other_volume);
+        if (restore) {
+            put_file(TRASH_FILES "/old (2).txt", "old-text", 5);
+            put_dir(TRASH_FILES "/f");
+            put_file(TRASH_FILES "/f/in.txt", "in", 5);
+            put_file(NOTES "/old (2).txt.trashinfo", "Path=/src/old.txt", 0);
+            put_file(NOTES "/f.trashinfo", "Path=/src/f", 0);
+        }
+        struct run r;
+        add_fault(F_JOURNAL_WRITE, NULL, -EIO, n, -1);
+        int err = restore ? start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", back, names,
+                                     &memfs)
+                          : start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, TRASH_FILES, both,
+                                     NULL, &memfs);
+        if (err != 0) {
+            finish(&r);
+            continue;
+        }
+        enum te_result res = te_run(&r.e);
+        finish(&r);
+        if (res == TE_FINISHED)
+            break;
+        CHECK(res == TE_PAUSED);
+        (*crashes)++;
+        memset(faults, 0, sizeof faults);
+        struct tj_job j;
+        bool truncated;
+        uint32_t bad;
+        if (tj_replay(&j, journal, journal_synced, &truncated, &bad) != 0)
+            continue;
+        j.recording = true;
+        journal_size = journal_synced;
+        struct te_engine e;
+        CHECK(te_open(&e, &j, &memfs) == 0);
+        e.retry_base_ms = 1000;
+        res = te_run(&e);
+        if (res != TE_FINISHED)
+            fprintf(stderr, "  crash at journal write %d (%s): %d\n", n,
+                    restore ? "restore" : "trash", res);
+        CHECK(res == TE_FINISHED);
+        if (restore) {
+            CHECK(text_is("/src/old.txt", "old-text") && text_is("/src/f/in.txt", "in"));
+            CHECK(!exists("/src/old (2).txt") && !exists("/src/f (2)"));
+            CHECK(!exists(TRASH_FILES "/old (2).txt") && !exists(TRASH_FILES "/f"));
+            CHECK(!noted("old (2).txt") && !noted("f"));
+        } else {
+            CHECK(text_is(TRASH_FILES "/x.txt", "x-text"));
+            CHECK(text_is(TRASH_FILES "/photos/sub/b.jpg", "BBBBBBBB"));
+            CHECK(!exists(TRASH_FILES "/x (2).txt") && !exists(TRASH_FILES "/photos (2)"));
+            CHECK(!exists("/src/x.txt") && !exists("/src/photos"));
+            CHECK(note_says("x.txt", "/src/x.txt") && note_says("photos", "/src/photos"));
+        }
+        CHECK(count_temp() == 0);
+        te_close(&e);
+        tj_free(&j);
+    }
+}
+
+static void test_trash_crashes(void)
+{
+    unsigned crashes = 0;
+    trash_crash_case(false, false, &crashes);
+    trash_crash_case(false, true, &crashes);
+    trash_crash_case(true, false, &crashes);
+    trash_crash_case(true, true, &crashes);
+    CHECK(crashes > 20);
+}
+
 int main(void)
 {
     memfs_threads = memfs;
@@ -2394,6 +2743,10 @@ int main(void)
     test_hooks_for_transferk();
     test_per_file_actions(&memfs);
     test_per_file_actions(&memfs_threads);
+    test_trash_rules();
+    test_trash_jobs(&memfs);
+    test_trash_jobs(&memfs_threads);
+    test_trash_crashes();
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

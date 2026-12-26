@@ -218,6 +218,12 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
     if (op < TJ_COPY || op > TJ_DELETE || (unsigned)conflict > TJ_SKIP ||
         (flags & ~TJ_FLAGS_KNOWN) != 0 || strlen(dest) >= TJ_PATH_MAX || !tj_path_ok(dest))
         return -EINVAL;
+    /* The Trash flags: the Trash only on a move or a delete, Restore only
+     * on a move, never both; into or out of the Trash keeps both names. */
+    if (((flags & TJ_TRASH) && op == TJ_COPY) || ((flags & TJ_RESTORE) && op != TJ_MOVE) ||
+        ((flags & TJ_TRASH) && (flags & TJ_RESTORE)) ||
+        ((flags & (TJ_TRASH | TJ_RESTORE)) && op == TJ_MOVE && conflict != TJ_KEEP_BOTH))
+        return -EINVAL;
     j->op = (uint8_t)op;
     j->conflict = (uint8_t)conflict;
     j->flags = flags;
@@ -235,6 +241,7 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
 void tj_free(struct tj_job *j)
 {
     free(j->sources);
+    free(j->source_as);
     free(j->source_volumes);
     free(j->items);
     free(j->pool);
@@ -277,9 +284,14 @@ int tj_add_source(struct tj_job *j, const char *path)
         if (volumes == NULL)
             return -ENOMEM;             /* (sources grown: harmless)        */
         j->source_volumes = volumes;
+        void *names = realloc(j->source_as, (size_t)want * TJ_NAME_MAX);
+        if (names == NULL)
+            return -ENOMEM;             /* (the others grown: harmless)     */
+        j->source_as = names;
         j->source_capacity = want;
     }
     j->source_volumes[j->source_count][0] = '\0';
+    j->source_as[j->source_count][0] = '\0';
     memcpy(j->sources[j->source_count++], path, strlen(path) + 1);
     struct line l = { .size = 0 };
     put_word(&l, "src");
@@ -494,6 +506,20 @@ int tj_unskip(struct tj_job *j, uint32_t id)
     return 0;
 }
 
+int tj_set_source_name(struct tj_job *j, uint32_t index, const char *name)
+{
+    if (j->op == TJ_DELETE || j->count > 0 || j->walked || index >= j->source_count ||
+        !tj_name_ok(name) || j->source_as[index][0] != '\0')
+        return -EINVAL;
+    memcpy(j->source_as[index], name, strlen(name) + 1);
+    struct line l = { .size = 0 };
+    put_word(&l, "as");
+    put_u64(&l, index);
+    put_text(&l, name);
+    emit(j, &l);
+    return 0;
+}
+
 int tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name)
 {
     if (id >= j->count || !tj_name_ok(name))
@@ -638,6 +664,15 @@ int tj_write_all(struct tj_job *j)
         struct line l = { .size = 0 };
         put_word(&l, "src");
         put_text(&l, j->sources[s]);
+        emit(j, &l);
+    }
+    for (uint32_t s = 0; s < j->source_count; s++) {
+        if (j->source_as[s][0] == '\0')
+            continue;
+        struct line l = { .size = 0 };
+        put_word(&l, "as");
+        put_u64(&l, s);
+        put_text(&l, j->source_as[s]);
         emit(j, &l);
     }
     for (uint32_t s = 0; s <= j->source_count; s++) {
@@ -813,6 +848,11 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         if (n != 2 || !read_text(w[1], text, sizeof text))
             return -EINVAL;
         return tj_add_source(j, text);
+    }
+    if (strcmp(w[0], "as") == 0) {
+        if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_text(w[2], text, TJ_NAME_MAX))
+            return -EINVAL;
+        return tj_set_source_name(j, (uint32_t)a, text);
     }
     if (strcmp(w[0], "item") == 0) {
         if (n != 7 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], UINT32_MAX, &b) ||

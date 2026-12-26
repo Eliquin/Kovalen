@@ -133,21 +133,6 @@ int trash_prepare(const char *trash)
     return err;
 }
 
-static int write_text(const char *path, const char *text)
-{
-    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
-    if (h < 0)
-        return h;
-    size_t n = strlen(text);
-    long written = file_write(h, text, n);
-    int err = handle_close(h);
-    if (written < 0)
-        return (int)written;
-    if ((size_t)written != n)
-        return -ENOSPC;
-    return err;
-}
-
 const char *trash_put_problem(const char *trash, const char *path, char *buffer, size_t size)
 {
     if (path_is_within(trash, path))
@@ -201,15 +186,9 @@ int trash_put(const char *trash, const char *path, char *trashed_name, size_t na
         file_delete(info_path);
     }
 
-    /* The note first: if writing it fails, nothing has moved yet. */
-    int64_t now = 0;
-    unix_time(&now);
-    struct date_time dt;
-    time_from_unix(now, &dt);
-    char text[FILE_PATH_MAX + 96];
-    snprintf(text, sizeof text, "[Trash Info]\nPath=%s\nDeletionDate=%d-%02u-%02uT%02u:%02u:%02u\n",
-             path, (int)dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second);
-    err = write_text(info_path, text);
+    /* The note first, whole and durable: if writing it fails, nothing
+     * has moved yet. */
+    err = trash_note(trash, path_name(target), path);
     if (err < 0) {
         file_delete(info_path);
         report_failure(r, "write where it came from, for", path, err);
@@ -341,11 +320,82 @@ int trash_erase(const char *trash, const char *name, struct op_report *r,
     return err;
 }
 
-int trash_empty(const char *trash, struct op_report *r, struct op_context *ctx)
+/* Remove every note whose file is gone (a crash half-way, an earlier
+ * failure, a Restore that made its way). Best effort: 0, or why the
+ * notes couldn't be listed. */
+int trash_tidy(const char *trash)
 {
     char files[FILE_PATH_MAX], infos[FILE_PATH_MAX];
+    int err = part(trash, "files", NULL, NULL, files);
+    if (err == 0)
+        err = part(trash, "info", NULL, NULL, infos);
+    if (err < 0)
+        return err;
+    struct listing l;
+    err = listing_load(&l, infos);
+    if (err < 0)
+        return err;
+    for (size_t i = 0; i < l.count; i++) {
+        char path[FILE_PATH_MAX], name[FILE_NAME_MAX], target[FILE_PATH_MAX];
+        const char *info_name = item_name(&l, &l.items[i]);
+        size_t n = strlen(info_name), suffix = strlen(INFO_SUFFIX);
+        if (n <= suffix || strcmp(info_name + n - suffix, INFO_SUFFIX) != 0)
+            continue;
+        snprintf(name, sizeof name, "%.*s", (int)(n - suffix), info_name);
+        struct file_info info;
+        if (path_join(files, name, target) == 0 && file_lstat(target, &info) < 0 &&
+            path_join(infos, info_name, path) == 0)
+            file_delete(path);
+    }
+    listing_free(&l);
+    return 0;
+}
+
+/* Write `name`'s note: where it came from and when, whole and durable
+ * (a temporary file, synced, put in place over a stale one). A path with
+ * a newline in it can't be written in the note's format: -EINVAL. */
+int trash_note(const char *trash, const char *name, const char *origin)
+{
+    if (strchr(origin, '\n') != NULL || origin[0] != '/' || strchr(name, '/') != NULL ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || name[0] == '\0')
+        return -EINVAL;
+    int err = trash_prepare(trash);
+    char info_path[FILE_PATH_MAX];
+    if (err == 0)
+        err = part(trash, "info", name, INFO_SUFFIX, info_path);
+    if (err < 0)
+        return err;
+    int64_t now = 0;
+    unix_time(&now);
+    struct date_time dt;
+    time_from_unix(now, &dt);
+    char text[FILE_PATH_MAX + 96];
+    int n = snprintf(text, sizeof text,
+                     "[Trash Info]\nPath=%s\nDeletionDate=%d-%02u-%02uT%02u:%02u:%02u\n", origin,
+                     (int)dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second);
+    if (n < 0 || (size_t)n >= sizeof text)
+        return -ENAMETOOLONG;
+    return file_save_atomic(info_path, text, (size_t)n);
+}
+
+/* Remove `name`'s note (0 if it had none). */
+int trash_unnote(const char *trash, const char *name)
+{
+    if (strchr(name, '/') != NULL || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        name[0] == '\0')
+        return -EINVAL;
+    char info_path[FILE_PATH_MAX];
+    int err = part(trash, "info", name, INFO_SUFFIX, info_path);
+    if (err < 0)
+        return err;
+    err = file_delete(info_path);
+    return err == -ENOENT ? 0 : err;
+}
+
+int trash_empty(const char *trash, struct op_report *r, struct op_context *ctx)
+{
+    char files[FILE_PATH_MAX];
     part(trash, "files", NULL, NULL, files);
-    part(trash, "info", NULL, NULL, infos);
     struct listing l;
     int first_error = 0;
     if (listing_load(&l, files) == 0) {
@@ -357,21 +407,8 @@ int trash_empty(const char *trash, struct op_report *r, struct op_context *ctx)
         listing_free(&l);
     }
     /* Notes whose files are gone (a crash half-way, an earlier failure). */
-    if (!r->cancelled && listing_load(&l, infos) == 0) {
-        for (size_t i = 0; i < l.count; i++) {
-            char path[FILE_PATH_MAX], name[FILE_NAME_MAX], target[FILE_PATH_MAX];
-            const char *info_name = item_name(&l, &l.items[i]);
-            size_t n = strlen(info_name), suffix = strlen(INFO_SUFFIX);
-            if (n <= suffix || strcmp(info_name + n - suffix, INFO_SUFFIX) != 0)
-                continue;
-            snprintf(name, sizeof name, "%.*s", (int)(n - suffix), info_name);
-            struct file_info info;
-            if (path_join(files, name, target) == 0 && file_lstat(target, &info) < 0 &&
-                path_join(infos, info_name, path) == 0)
-                file_delete(path);
-        }
-        listing_free(&l);
-    }
+    if (!r->cancelled)
+        trash_tidy(trash);
     return first_error;
 }
 

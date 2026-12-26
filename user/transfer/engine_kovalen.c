@@ -352,6 +352,26 @@ static int kv_trash(void *ctx, int base, const char *rel)
     return err;
 }
 
+/* The Trash's notes for TJ_TRASH / TJ_RESTORE jobs: trash.c's own, so
+ * Files' Trash view reads what transferk writes (docs/TRANSFERS.md 14). */
+static int kv_trash_note(void *ctx, const char *name, const char *origin)
+{
+    struct te_kovalen *k = self_of(ctx);
+    return k->trash[0] == '\0' ? -ENOSYS : trash_note(k->trash, name, origin);
+}
+
+static int kv_trash_unnote(void *ctx, const char *name)
+{
+    struct te_kovalen *k = self_of(ctx);
+    return k->trash[0] == '\0' ? -ENOSYS : trash_unnote(k->trash, name);
+}
+
+static int kv_trash_tidy(void *ctx)
+{
+    struct te_kovalen *k = self_of(ctx);
+    return k->trash[0] == '\0' ? -ENOSYS : trash_tidy(k->trash);
+}
+
 /* ------------------------------------------------------------ journal -- */
 
 static int kv_journal_write(void *ctx, const char *data, size_t size)
@@ -455,6 +475,9 @@ int te_kovalen_init(struct te_kovalen *k, const char *journal_path, const char *
         .rename = kv_rename, .replace = kv_replace, .unlink = kv_unlink, .rmdir = kv_rmdir,
         .symlink = kv_symlink, .readlink = kv_readlink, .chmod = kv_chmod,
         .volume = kv_volume, .trash = trash != NULL ? kv_trash : NULL,
+        .trash_note = trash != NULL ? kv_trash_note : NULL,
+        .trash_unnote = trash != NULL ? kv_trash_unnote : NULL,
+        .trash_tidy = trash != NULL ? kv_trash_tidy : NULL,
         .journal_write = kv_journal_write, .journal_sync = kv_journal_sync,
         .journal_replace = kv_journal_replace, .now_ms = kv_now, .sleep_ms = kv_sleep,
         .thread_start = kv_thread_start, .thread_join = kv_thread_join,
