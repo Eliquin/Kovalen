@@ -251,7 +251,20 @@ enum syscall_number {
      * system refuses that (FAT, exFAT): -EBUSY; a read-only `to` on FAT or
      * exFAT: -EACCES. What a saver calls after file_sync of the new file
      * (file_save_atomic in the C library does it all). */
-    SYS_FILE_REPLACE    = 92, /* (const char *from, const char *to)       -> 0 */
+    SYS_FILE_REPLACE    = 92, /* (const char *from, const char *to, uint32_t flags,
+                               *  const struct file_replace_expect *expect) -> 0
+                               * flags (K2, docs/TRANSFERS.md section 11), 0 for
+                               * the plain call above (programs built before
+                               * pass 0):
+                               *   FILE_REPLACE_NOFOLLOW  a link as `to` is not
+                               *     followed: -ELOOP, nothing changes;
+                               *   FILE_REPLACE_EXPECT    `to` must still be the
+                               *     file *expect describes (size, modified),
+                               *     checked under the volume's lock with the
+                               *     replace: else -ESTALE (also when `to` has
+                               *     gone), nothing changes.
+                               * Other bits, or `expect` without EXPECT (or
+                               * EXPECT without it): -EINVAL. */
     /* pread / pwrite: a file read or written at `offset`, its position
      * untouched, so two threads sharing a handle don't disturb each other
      * (fs/vfs.h, vfs_pread / vfs_pwrite). A file opened with FILE_APPEND
@@ -271,6 +284,12 @@ enum syscall_number {
      * switch, the indicator's list (abi/camera.h). */
     SYS_CAMERA          = 97, /* (uint32_t op, uint64_t a, uint64_t b, uint64_t c,
                                *  uint64_t d)                             -> see abi/camera.h */
+    /* SYS_PORT_RECEIVE, and also WHO sent it: the account and the agent
+     * the sender ran as when it sent (struct port_message_who). A service
+     * decides by these, never by a pid, which can be reused (K1,
+     * docs/TRANSFERS.md section 11). */
+    SYS_PORT_RECEIVE_WHO = 98, /* (int port, void *buffer, size_t capacity,
+                                *  struct port_message_who *info, uint64_t timeout_ms) -> size */
     SYS_COUNT
 };
 
@@ -857,6 +876,20 @@ struct port_message_info {
     int64_t  sender_pid;    /* who sent it                                    */
     int32_t  handle;        /* attached handle, now in YOUR table, or NO_HANDLE */
     uint32_t size;          /* bytes of data                                  */
+};
+
+/* Filled in by SYS_PORT_RECEIVE_WHO: the same, then the sender's account
+ * and agent, taken by the kernel when the message was sent (a process
+ * can't choose them, and they stay right after the sender has exited).
+ * The kernel's own messages (sender_pid 0) say root and no agent. A
+ * separate call and struct, so programs built against the 16-byte
+ * port_message_info keep working. */
+struct port_message_who {
+    int64_t  sender_pid;
+    int32_t  handle;
+    uint32_t size;
+    uint32_t sender_uid;
+    uint32_t sender_agent;  /* 0: not an agent (security/agents.h)        */
 };
 
 /*

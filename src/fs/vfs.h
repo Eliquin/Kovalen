@@ -448,6 +448,11 @@ int  vfs_rename(const char *from, const char *to);
  * replaced. Permissions: those of renaming `from`, and of deleting `to`.
  * -ENOSYS where the file system has no replace. */
 int  vfs_replace(const char *from, const char *to);
+/* The same with SYS_FILE_REPLACE's flags (FILE_REPLACE_*, abi/syscall.h):
+ * NOFOLLOW refuses a link as `to` (-ELOOP); EXPECT replaces only while
+ * `to` is the file `expect` describes (-ESTALE). flags 0 is vfs_replace. */
+int  vfs_replace_ex(const char *from, const char *to, uint32_t flags,
+                    const struct file_replace_expect *expect);
 /* A saver's whole job, for the kernel's own files (the time zone, the
  * firewall's rules): `size` bytes of `data` into a new file next to
  * `path` (path + ".new"), synced (vfs_file_sync), then vfs_replace over

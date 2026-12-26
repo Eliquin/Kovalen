@@ -2196,7 +2196,12 @@ int vfs_volume_plug(const char *path, uint64_t *out)
     return NAME_OP(path, FOLLOW, false, plug_of(fs, out));
 }
 
-static int rename_once(const char *from, const char *to, bool replace);
+/* What a replace asks beyond a rename (NULL: a rename). */
+struct replace_opts {
+    uint32_t flags;
+    const struct file_replace_expect *expect;
+};
+static int rename_once(const char *from, const char *to, const struct replace_opts *replace);
 
 int vfs_rename(const char *from, const char *to)
 {
@@ -2204,23 +2209,35 @@ int vfs_rename(const char *from, const char *to)
      * replaces. */
     drop_cached(from, true);
     drop_cached(to, true);
-    int err = rename_once(from, to, false);
+    int err = rename_once(from, to, NULL);
     if (err == -EBUSY && drop_cached_volume(from))
-        err = rename_once(from, to, false);
+        err = rename_once(from, to, NULL);
     return err;
 }
 
 int vfs_replace(const char *from, const char *to)
 {
+    return vfs_replace_ex(from, to, 0, NULL);
+}
+
+int vfs_replace_ex(const char *from, const char *to, uint32_t flags,
+                   const struct file_replace_expect *expect)
+{
+    if ((flags & ~FILE_REPLACE_KNOWN) != 0 ||
+        ((flags & FILE_REPLACE_EXPECT) != 0) != (expect != NULL))
+        return -EINVAL;
+    struct replace_opts opts = { flags, expect };
+    bool follow = (flags & FILE_REPLACE_NOFOLLOW) == 0;
     /* As rename: the idle cached pages of both files go. `to` is the
-     * file a link there names (rename_once follows it too). */
+     * file a link there names (rename_once follows it too), unless
+     * NOFOLLOW. */
     char target[FILE_PATH_MAX];
-    if (vfs_realpath(to, true, target) == 0)
+    if (vfs_realpath(to, follow, target) == 0)
         drop_cached(target, false);
     drop_cached(from, false);
-    int err = rename_once(from, to, true);
+    int err = rename_once(from, to, &opts);
     if (err == -EBUSY && drop_cached_volume(from))
-        err = rename_once(from, to, true);
+        err = rename_once(from, to, &opts);
     return err;
 }
 
@@ -2228,7 +2245,7 @@ int vfs_replace(const char *from, const char *to)
  * source must be a file; the target a file, or not there (then it is a
  * rename). */
 static int replace_locked(struct filesystem *fs, const char *from, const char *to,
-                          const struct cred *c)
+                          const struct cred *c, const struct replace_opts *opts)
 {
     struct file_info source, target;
     int err = fs->ops->stat(fs, from, &source);
@@ -2237,12 +2254,21 @@ static int replace_locked(struct filesystem *fs, const char *from, const char *t
     if (source.type != FILE_TYPE_FILE)
         return source.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
     err = fs->ops->stat(fs, to, &target);
+    /* EXPECT: the file the caller decided on must still be there, as it
+     * was - checked here, under the volume's lock, so nothing can come in
+     * between the check and the replace (K2, I5). */
     if (err == -ENOENT)
-        return fs->ops->rename(fs, from, to);
+        return (opts->flags & FILE_REPLACE_EXPECT) ? -ESTALE : fs->ops->rename(fs, from, to);
     if (err < 0)
         return err;
+    /* NOFOLLOW: `to` was not followed, so a link is seen as itself. */
+    if (target.type == FILE_TYPE_LINK && (opts->flags & FILE_REPLACE_NOFOLLOW))
+        return -ELOOP;
     if (target.type != FILE_TYPE_FILE)
         return target.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    if ((opts->flags & FILE_REPLACE_EXPECT) &&
+        (target.size != opts->expect->size || target.modified != opts->expect->modified))
+        return -ESTALE;
     /* Replacing deletes the old file: the sticky rule applies to it. */
     if (!cred_is_root(c)) {
         err = check_remove(fs, to, c);
@@ -2252,13 +2278,14 @@ static int replace_locked(struct filesystem *fs, const char *from, const char *t
     return fs->ops->replace != NULL ? fs->ops->replace(fs, from, to) : -ENOSYS;
 }
 
-static int rename_once(const char *from, const char *to, bool replace)
+static int rename_once(const char *from, const char *to, const struct replace_opts *replace)
 {
     char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
     int err = vfs_realpath(from, false, a);
-    /* A saver replaces the file a link names, not the link. */
+    /* A saver replaces the file a link names, not the link (unless it
+     * asked NOFOLLOW: then the link is seen, and refused). */
     if (err == 0)
-        err = vfs_realpath(to, replace, b);
+        err = vfs_realpath(to, replace != NULL && !(replace->flags & FILE_REPLACE_NOFOLLOW), b);
     if (err < 0)
         return err;
     if (strcmp(a, b) == 0)
@@ -2310,8 +2337,8 @@ static int rename_once(const char *from, const char *to, bool replace)
         if (err == 0)
             err = security_store_guard(fa, rel_b);
         if (err == 0)
-            err = replace ? replace_locked(fa, rel_a, rel_b, &cred)
-                          : fa->ops->rename(fa, rel_a, rel_b);
+            err = replace != NULL ? replace_locked(fa, rel_a, rel_b, &cred, replace)
+                                  : fa->ops->rename(fa, rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
     release(fb);

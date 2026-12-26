@@ -404,15 +404,22 @@ FILE_SYSCALL(sys_rename)
     return err < 0 ? err : vfs_rename(from, to);
 }
 
-/* SYS_FILE_REPLACE: a file over another, atomically (fs/vfs.h). */
+/* SYS_FILE_REPLACE: a file over another, atomically (fs/vfs.h); a3 the
+ * FILE_REPLACE_* flags, a4 the struct file_replace_expect with EXPECT. */
 FILE_SYSCALL(sys_file_replace)
 {
-    UNUSED3(a3, a4, a5);
+    (void)a5;
+    if (a3 > UINT32_MAX || (a3 & ~(uint64_t)FILE_REPLACE_KNOWN) != 0 ||
+        ((a3 & FILE_REPLACE_EXPECT) != 0) != (a4 != 0))
+        return -EINVAL;
+    struct file_replace_expect expect;
+    if (a4 != 0 && copy_from_user(&expect, (const void *)a4, sizeof expect) < 0)
+        return -EFAULT;
     char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
     int err = user_path(a1, from);
     if (err == 0)
         err = user_path(a2, to);
-    return err < 0 ? err : vfs_replace(from, to);
+    return err < 0 ? err : vfs_replace_ex(from, to, (uint32_t)a3, a4 != 0 ? &expect : NULL);
 }
 
 /* a1 = NULL: every filesystem; else only the one that path is on. */

@@ -35,6 +35,8 @@
 struct port_message {
     struct list_node node;
     int64_t          sender_pid;
+    uint32_t         sender_uid;        /* as the sender ran when it sent */
+    uint32_t         sender_agent;
     struct kobject  *attached;          /* NULL, or a reference we own   */
     uint32_t         attached_rights;
     uint32_t         size;
@@ -68,6 +70,14 @@ static inline struct port *port_from_object(struct kobject *object)
  * takes over the caller's reference to it on success.
  * Returns 0, -EMSGSIZE, -EAGAIN (queue full), -EPIPE (port dead), -ENOMEM.
  */
+int port_send_as(struct port *port, const void *data, size_t size, int64_t sender_pid,
+                 uint32_t sender_uid, uint32_t sender_agent, struct kobject *attached,
+                 uint32_t attached_rights);
+
+/* The kernel's own messages (sender_pid 0: root, no agent). A non-zero
+ * sender_pid here (tests of the queue) is marked PORT_UID_UNKNOWN, so
+ * nothing can mistake it for root. */
+#define PORT_UID_UNKNOWN 0xFFFFFFFFu
 int port_send(struct port *port, const void *data, size_t size, int64_t sender_pid,
               struct kobject *attached, uint32_t attached_rights);
 

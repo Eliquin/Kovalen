@@ -126,6 +126,17 @@ struct file_info {
                                      * 1 on file systems without them     */
 };
 
+/* SYS_FILE_REPLACE's flags and what EXPECT compares (struct file_info's
+ * size and modified, as SYS_FILE_STAT gave them; abi/syscall.h,
+ * SYS_FILE_REPLACE). */
+#define FILE_REPLACE_NOFOLLOW  0x1u
+#define FILE_REPLACE_EXPECT    0x2u
+#define FILE_REPLACE_KNOWN     (FILE_REPLACE_NOFOLLOW | FILE_REPLACE_EXPECT)
+struct file_replace_expect {
+    uint64_t size;
+    int64_t  modified;
+};
+
 /*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of
  * the modification and creation times; this call gives all four times

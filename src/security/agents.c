@@ -459,6 +459,7 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
     case SYS_THREAD: case SYS_FUTEX: case SYS_PIPE:
     /* Ports it holds a handle to (given to it); never by name, below. */
     case SYS_PORT_CREATE: case SYS_PORT_SEND: case SYS_PORT_RECEIVE:
+    case SYS_PORT_RECEIVE_WHO:
     /* The console it was started on (its terminal's, if any). */
     case SYS_CONSOLE_WRITE: case SYS_CONSOLE_READ: case SYS_CONSOLE_INFO:
     case SYS_CONSOLE_MODE: case SYS_TERMINAL_READ: case SYS_TERMINAL_WRITE:

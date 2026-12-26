@@ -738,19 +738,24 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
         rights = our_rights & (uint32_t)attach_rights & ~RIGHT_RECEIVE;
     }
 
-    err = port_send(port_from_object(port), buffer, size, me->pid, attached, rights);
+    /* Who sent it, as the kernel knows it (K1): the receiver decides by
+     * the account and agent, which the sender can't choose. */
+    err = port_send_as(port_from_object(port), buffer, size, me->pid, me->cred.uid,
+                       me->cred.agent, attached, rights);
     if (err < 0 && attached != NULL)
         kobject_put(attached);          /* not delivered: still ours */
     kobject_put(port);
     return err;
 }
 
-static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capacity,
-                                uint64_t info_out, uint64_t timeout_ms)
+/* SYS_PORT_RECEIVE and SYS_PORT_RECEIVE_WHO: `who` picks the info struct
+ * (16 bytes, or 24 with the sender's account and agent). */
+static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t capacity,
+                                   uint64_t info_out, uint64_t timeout_ms, bool who)
 {
     struct process *me = self();
-    if (!user_range_ok(buffer, capacity) ||
-        !user_range_ok(info_out, sizeof(struct port_message_info)))
+    size_t info_size = who ? sizeof(struct port_message_who) : sizeof(struct port_message_info);
+    if (!user_range_ok(buffer, capacity) || !user_range_ok(info_out, info_size))
         return -EFAULT;
     struct kobject *object;
     int err = handle_get(&me->handles, handle_from_user(handle), KOBJECT_PORT, RIGHT_RECEIVE,
@@ -771,19 +776,26 @@ static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capac
 
     /* Deliver: data and info first. If the program's buffers are bad or
      * too small, the message goes back into the queue, untouched. */
-    struct port_message_info info = {
+    /* The 16-byte struct is the first part of the 24-byte one. */
+    _Static_assert(offsetof(struct port_message_who, size) ==
+                       offsetof(struct port_message_info, size) &&
+                   sizeof(struct port_message_info) == 16 &&
+                   sizeof(struct port_message_who) == 24, "port info layout");
+    struct port_message_who info = {
         .sender_pid = message->sender_pid,
         .handle = NO_HANDLE,
         .size = message->size,
+        .sender_uid = message->sender_uid,
+        .sender_agent = message->sender_agent,
     };
     if (message->size > capacity)
         err = -EMSGSIZE;
     else if (copy_to_user((void *)buffer, message->data, message->size) < 0 ||
-             copy_to_user((void *)info_out, &info, sizeof info) < 0)
+             copy_to_user((void *)info_out, &info, info_size) < 0)
         err = -EFAULT;
     if (err < 0) {
         if (err == -EMSGSIZE)
-            copy_to_user((void *)info_out, &info, sizeof info);  /* tell the size */
+            copy_to_user((void *)info_out, &info, info_size);   /* tell the size */
         port_message_return(port, message);
         kobject_put(object);
         return err;
@@ -795,13 +807,25 @@ static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capac
         int h = handle_install(&me->handles, message->attached, message->attached_rights);
         if (h >= 0) {
             info.handle = h;
-            copy_to_user((void *)info_out, &info, sizeof info);
+            copy_to_user((void *)info_out, &info, info_size);
         }
     }
     int64_t size = message->size;
     port_message_free(message);
     kobject_put(object);
     return size;
+}
+
+static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capacity,
+                                uint64_t info_out, uint64_t timeout_ms)
+{
+    return port_receive_common(handle, buffer, capacity, info_out, timeout_ms, false);
+}
+
+static int64_t sys_port_receive_who(uint64_t handle, uint64_t buffer, uint64_t capacity,
+                                    uint64_t info_out, uint64_t timeout_ms)
+{
+    return port_receive_common(handle, buffer, capacity, info_out, timeout_ms, true);
 }
 
 /* -------------------------------------------------------- the dispatcher -- */
@@ -900,6 +924,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_ACCOUNT]         = sys_account,         /* session/account_sys.c */
     [SYS_FILE_TIMES]      = sys_file_times,      /* proc/syscall_file.c */
     [SYS_CAMERA]          = sys_camera,          /* proc/syscall_camera.c */
+    [SYS_PORT_RECEIVE_WHO] = sys_port_receive_who,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

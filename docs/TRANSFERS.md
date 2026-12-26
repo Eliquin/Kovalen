@@ -239,4 +239,16 @@ owner's yes:
 
 The owner also decides whether a replaced file goes to the Trash.
 
+**Done so far:**
+
+- **K1** (SYS_PORT_RECEIVE_WHO = 98, `struct port_message_who`): the
+  kernel records the sender's uid and agent when a message is sent. It is
+  a new call, so programs built for the 16-byte `port_message_info` keep
+  working. The kernel's own messages say root and no agent.
+- **K2** (SYS_FILE_REPLACE's third and fourth arguments; every library
+  passed 0 there): `FILE_REPLACE_NOFOLLOW` refuses a link as the target
+  (-ELOOP). `FILE_REPLACE_EXPECT` replaces only while the target still has
+  the size and time the decision was made on (-ESTALE), checked under the
+  volume's lock.
+
 **The owner's answers (26 December 2026):** all four kernel changes, K1 to K4. Each gets its own tests and a fresh security review. A replaced file goes to the Trash, so Replace can be undone. On ext4 that is a hard link; elsewhere it is a move into the Trash.

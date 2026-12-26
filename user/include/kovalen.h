@@ -242,6 +242,12 @@ static inline long port_receive(int port, void *buffer, size_t capacity,
                                 struct port_message_info *info, uint64_t timeout_ms)
 { return syscall5(SYS_PORT_RECEIVE, (uint64_t)port, (uint64_t)buffer, capacity,
                   (uint64_t)info, timeout_ms); }
+/* The same, and *info also says which account and agent sent it (taken by
+ * the kernel; decide by these, not by the pid). */
+static inline long port_receive_who(int port, void *buffer, size_t capacity,
+                                    struct port_message_who *info, uint64_t timeout_ms)
+{ return syscall5(SYS_PORT_RECEIVE_WHO, (uint64_t)port, (uint64_t)buffer, capacity,
+                  (uint64_t)info, timeout_ms); }
 
 /* ---------------------------------------------------------------------------
  * Files and directories. Paths can be absolute ("/disk/notes.txt") or
@@ -289,6 +295,12 @@ static inline int file_rename(const char *from, const char *to)
  * `from` first (file_sync) - or let file_save_atomic do it all. */
 static inline int file_replace(const char *from, const char *to)
 { return (int)syscall2(SYS_FILE_REPLACE, from, to); }
+/* The same with FILE_REPLACE_* flags: NOFOLLOW refuses a link as `to`
+ * (-ELOOP); EXPECT (with `expect`) replaces only while `to` still has
+ * that size and time (-ESTALE otherwise). Nothing changes on a refusal. */
+static inline int file_replace_ex(const char *from, const char *to, unsigned flags,
+                                  const struct file_replace_expect *expect)
+{ return (int)syscall4(SYS_FILE_REPLACE, from, to, flags, expect); }
 /* Links (abi/file.h, LINKS). A symbolic link at `path` holding the text
  * `target` (absolute, or relative to the link's folder); -EPERM on a file
  * system without links (FAT, exFAT). */

@@ -150,6 +150,10 @@ static void test_big_file(void)
     EXPECT(file_delete("big.bin"), 0);
 }
 
+/* The volume under test lets the names of open files go (ramfs: /tmp,
+ * K760), so renaming or deleting an open file works there. */
+static bool unix_names;
+
 static void test_directories(void)
 {
     EXPECT(dir_create("sub"), 0);
@@ -201,10 +205,17 @@ static void test_directories(void)
     EXPECT(file_stat("sub/one.txt/x", &info), -ENOTDIR);
     EXPECT(file_stat("sub/nothing", &info), -ENOENT);
 
-    /* Rename and move. An open file can't be renamed or deleted. */
+    /* Rename and move. An open file can't be renamed or deleted on FAT
+     * and exFAT; in /tmp (ramfs, K760) its name may go, Unix's rule: it
+     * is renamed there and back. */
     int h = file_open("sub/one.txt", FILE_READ);
-    EXPECT(file_rename("sub/one.txt", "sub/uno.txt"), -EBUSY);
-    EXPECT(file_delete("sub/one.txt"), -EBUSY);
+    if (unix_names) {
+        EXPECT(file_rename("sub/one.txt", "sub/open.txt"), 0);
+        EXPECT(file_rename("sub/open.txt", "sub/one.txt"), 0);
+    } else {
+        EXPECT(file_rename("sub/one.txt", "sub/uno.txt"), -EBUSY);
+        EXPECT(file_delete("sub/one.txt"), -EBUSY);
+    }
     EXPECT(handle_close(h), 0);
     EXPECT(file_rename("sub/one.txt", "sub/uno.txt"), 0);
     EXPECT(file_stat("sub/one.txt", &info), -ENOENT);
@@ -337,6 +348,51 @@ static void test_file_times(void)
     EXPECT(file_delete("times.txt"), 0);
 }
 
+static int put_text(const char *path, const char *text)
+{
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h < 0)
+        return h;
+    long n = file_write(h, text, strlen(text));
+    handle_close(h);
+    return n == (long)strlen(text) ? 0 : -EIO;
+}
+
+/* SYS_FILE_REPLACE's flags (K2), on every file system the test runs on:
+ * EXPECT replaces only the file as it was seen; NOFOLLOW refuses a link
+ * where the file system has links; wrong arguments are refused. */
+static void test_replace_flags(void)
+{
+    struct file_info seen;
+    EXPECT(put_text("r_old", "seen"), 0);
+    EXPECT(put_text("r_new", "copied"), 0);
+    EXPECT(file_stat("r_old", &seen), 0);
+    struct file_replace_expect wrong = { seen.size + 1, seen.modified };
+    struct file_replace_expect right = { seen.size, seen.modified };
+    EXPECT(file_replace_ex("r_new", "r_old", FILE_REPLACE_EXPECT, &wrong), -ESTALE);
+    EXPECT(file_stat("r_new", &seen), 0);                   /* still there */
+    EXPECT(file_replace_ex("r_new", "r_gone", FILE_REPLACE_EXPECT, &right), -ESTALE);
+    EXPECT(syscall5(SYS_FILE_REPLACE, (uint64_t)"r_new", (uint64_t)"r_old", 0x40, 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_REPLACE, (uint64_t)"r_new", (uint64_t)"r_old",
+                    FILE_REPLACE_EXPECT, 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_REPLACE, (uint64_t)"r_new", (uint64_t)"r_old", 0,
+                    (uint64_t)&right, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_REPLACE, (uint64_t)"r_new", (uint64_t)"r_old",
+                    FILE_REPLACE_EXPECT, 0x1000, 0), -EFAULT);
+    EXPECT(syscall5(SYS_FILE_REPLACE, (uint64_t)"r_new", (uint64_t)"r_old",
+                    (1ull << 32) | FILE_REPLACE_NOFOLLOW, 0, 0), -EINVAL);
+    EXPECT(file_replace_ex("r_new", "r_old", FILE_REPLACE_EXPECT | FILE_REPLACE_NOFOLLOW, &right),
+           0);
+    EXPECT(file_stat("r_new", &seen), -ENOENT);
+    if (file_symlink("r_old", "r_link") == 0) {
+        EXPECT(put_text("r_new", "through?"), 0);
+        EXPECT(file_replace_ex("r_new", "r_link", FILE_REPLACE_NOFOLLOW, NULL), -ELOOP);
+        EXPECT(file_delete("r_link"), 0);
+        EXPECT(file_delete("r_new"), 0);
+    }
+    EXPECT(file_delete("r_old"), 0);
+}
+
 /* Run every test in directory `base`. */
 static void test_in(const char *base)
 {
@@ -350,6 +406,7 @@ static void test_in(const char *base)
     }
     printf("filetest: testing in %s (%s, %lu KiB free)\n", base, fs.type,
            (unsigned long)(fs.free_bytes / 1024));
+    unix_names = strcmp(fs.type, "ramfs") == 0;
     EXPECT(getcwd(start, sizeof start) > 0, 1);
     snprintf(path, sizeof path, "%s/filetest.tmp", base);
     EXPECT(dir_create(path), 0);
@@ -361,6 +418,7 @@ static void test_in(const char *base)
     test_many_files();
     test_bad_arguments();
     test_file_times();
+    test_replace_flags();
     EXPECT(chdir(".."), 0);
     EXPECT(dir_delete("filetest.tmp"), 0);
     EXPECT(chdir(start), 0);

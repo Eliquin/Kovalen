@@ -252,8 +252,56 @@ static int map(const char *file)
     return 1;
 }
 
+/* K1: a message says which account and agent sent it, as the kernel
+ * knows them; the old 16-byte receive writes no more than before.
+ * Returns 0 if all is right, else the number of the first wrong check. */
+static int port_who(uint32_t expect_uid)
+{
+    struct agent_info me;
+    uint32_t my_agent = agent_self(&me) == 0 ? me.id : 0;
+    int port = port_create();
+    if (port < 0)
+        return 10;
+    char data[8] = "who?";
+    if (port_send(port, data, 4, NO_HANDLE, 0) < 0)
+        return 11;
+    struct { struct port_message_who who; uint32_t canary; } w;
+    memset(&w, 0xA5, sizeof w);
+    char got[8];
+    if (port_receive_who(port, got, sizeof got, &w.who, 1000) != 4)
+        return 12;
+    if (w.who.sender_pid != getpid() || w.who.handle != NO_HANDLE || w.who.size != 4)
+        return 13;
+    if (w.who.sender_uid != expect_uid)
+        return 14;
+    if (w.who.sender_agent != my_agent)
+        return 15;
+    if (w.canary != 0xA5A5A5A5u)
+        return 16;
+    /* The old call: 16 bytes, nothing past them. */
+    if (port_send(port, data, 4, NO_HANDLE, 0) < 0)
+        return 17;
+    struct { struct port_message_info info; uint64_t canary; } o;
+    memset(&o, 0xA5, sizeof o);
+    if (port_receive(port, got, sizeof got, &o.info, 1000) != 4)
+        return 18;
+    if (o.info.sender_pid != getpid() || o.canary != 0xA5A5A5A5A5A5A5A5ull)
+        return 19;
+    /* A bad info pointer: refused, the message stays for the next try. */
+    if (port_send(port, data, 4, NO_HANDLE, 0) < 0)
+        return 20;
+    if (port_receive_who(port, got, sizeof got, (struct port_message_who *)8, 1000) != -EFAULT)
+        return 21;
+    if (port_receive_who(port, got, sizeof got, &w.who, 0) != 4)
+        return 22;
+    handle_close(port);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "port") == 0)
+        return port_who((uint32_t)number(argv[2]));
     if (argc == 5 && strcmp(argv[1], "check") == 0)
         return check(argv[2], argv[3], number(argv[4]));
     if (argc == 3 && strcmp(argv[1], "child") == 0) {
@@ -267,6 +315,7 @@ int main(int argc, char **argv)
         return hold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "map") == 0)
         return map(argv[2]);
-    printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE\n");
+    printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE | "
+           "port UID\n");
     return 2;
 }
