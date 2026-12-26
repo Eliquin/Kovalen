@@ -32,7 +32,15 @@
  *                                          far); PARENT 4294967295 = a top item
  *   walked                                 every item is listed
  *   done ID FLAGS                          finished (TJ_DONE_* flags)
- *   aside ID REASON ERROR                  set aside for the person
+ *   who UID AGENT                          who asked for the job (once, third;
+ *                                          AGENT 0 = the person themselves)
+ *   vol INDEX TEXT                         a volume's identity: INDEX is a
+ *                                          source's, 4294967295 the destination's
+ *   try ID                                 about to rename this item's file into
+ *                                          place: only a name the job tried can
+ *                                          be found as its own after a crash
+ *   aside ID REASON ERROR SIZE MTIME       set aside for the person; for a
+ *                                          conflict, what was at the name then
  *   decide ID DECISION                     the person's choice for it
  *   name ID NAME                           its name at the destination changed
  *   end STATE                              the job ended (finished / cancelled)
@@ -107,7 +115,11 @@ enum tj_reason {
     TJ_REASON_RETRIES = 3,              /* an error that came back 3 times  */
     TJ_REASON_TOO_BIG = 4,              /* more than the destination can hold in one file */
     TJ_REASON_GONE = 5,                 /* the source is no longer there    */
-    TJ_REASON_MAX = 5,
+    TJ_REASON_SAME_NAME = 6,            /* two items of the job get one name
+                                         * on this disk (Readme / README on a
+                                         * disk that ignores case)          */
+    TJ_REASON_BAD_NAME = 7,             /* the destination can't hold the name */
+    TJ_REASON_MAX = 7,
 };
 
 /* The person's choice for an item set aside. */
@@ -117,7 +129,8 @@ enum tj_decision {
     TJ_DECIDE_REPLACE = 2,
     TJ_DECIDE_KEEP_BOTH = 3,
     TJ_DECIDE_SKIP = 4,
-    TJ_DECIDE_MAX = 4,
+    TJ_DECIDE_REPLACE_OLDER = 5,        /* replace only if older (judged then) */
+    TJ_DECIDE_MAX = 5,
 };
 
 enum tj_end { TJ_END_FINISHED = 1, TJ_END_CANCELLED = 2 };
@@ -135,8 +148,17 @@ struct tj_item {
     uint8_t  decision;                  /* enum tj_decision, pending        */
     uint8_t  done;                      /* TJ_DONE_* flags                  */
     uint8_t  tries;                     /* passing errors so far (not kept) */
+    bool     tried;                     /* a `try` record: its rename was
+                                         * about to happen                  */
     int16_t  error;                     /* the error (positive errno)       */
+    /* For a conflict: what was at the destination name when the item was
+     * set aside. A decision is carried out only if it is still that
+     * (docs/TRANSFERS.md section 10, I5): else the person is asked again. */
+    uint64_t seen_size;
+    int64_t  seen_mtime;
 };
+
+#define TJ_VOLUME_MAX 96                /* a volume's identity text, with '\0' */
 
 /* Records waiting to be written: the engine appends them to the file. */
 struct tj_out {
@@ -150,6 +172,10 @@ struct tj_job {
     uint8_t  op, conflict;
     uint32_t flags;
     uint64_t id;                        /* the job's number (its file name) */
+    uint32_t who_uid, who_agent;        /* who asked (agent 0: the person)  */
+    bool     who_set;
+    char     dest_volume[TJ_VOLUME_MAX];
+    char   (*source_volumes)[TJ_VOLUME_MAX];   /* one per source, "" unknown */
     char     dest[TJ_PATH_MAX];
     char   (*sources)[TJ_PATH_MAX];
     uint32_t source_count, source_capacity;
@@ -181,7 +207,13 @@ int  tj_add_item(struct tj_job *j, uint32_t parent, uint32_t top, enum tj_kind k
                  uint64_t size, int64_t mtime, const char *name, uint32_t *id_out);
 int  tj_set_walked(struct tj_job *j);
 int  tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags);
-int  tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error);
+int  tj_set_who(struct tj_job *j, uint32_t uid, uint32_t agent);
+/* `index` a source's, or TJ_NONE for the destination; `text` printable,
+ * shorter than TJ_VOLUME_MAX. */
+int  tj_set_volume(struct tj_job *j, uint32_t index, const char *text);
+int  tj_set_tried(struct tj_job *j, uint32_t id);
+int  tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
+                  uint64_t seen_size, int64_t seen_mtime);
 int  tj_set_decision(struct tj_job *j, uint32_t id, enum tj_decision decision);
 int  tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name);
 int  tj_set_end(struct tj_job *j, enum tj_end end);

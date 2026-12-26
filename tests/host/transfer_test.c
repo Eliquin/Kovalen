@@ -27,8 +27,14 @@ static int failures, checks;
 static void build(struct tj_job *j, bool record)
 {
     CHECK(tj_init(j, TJ_COPY, TJ_ASK, 0, 42, "/dst", record) == 0);
+    CHECK(tj_set_who(j, 1000, 7) == 0);
     CHECK(tj_add_source(j, "/src/photos") == 0);
     CHECK(tj_add_source(j, "/src/x.txt") == 0);
+    CHECK(tj_set_who(j, 1, 1) == -EINVAL);                  /* once, first */
+    CHECK(tj_set_volume(j, 0, "usb0 KOVALEN 31999500288") == 0);
+    CHECK(tj_set_volume(j, TJ_NONE, "sata0p1 DATA 1000204886016") == 0);
+    CHECK(tj_set_volume(j, 2, "nowhere") == -EINVAL);
+    CHECK(tj_set_volume(j, 0, "") == -EINVAL);
     uint32_t photos, x, a, sub, b;
     CHECK(tj_add_item(j, TJ_NONE, 0, TJ_DIR, 0, 100, "photos", &photos) == 0);
     CHECK(tj_add_item(j, TJ_NONE, 1, TJ_FILE, 5, 101, "x.txt", &x) == 0);
@@ -88,15 +94,15 @@ static void test_rules(void)
     CHECK(j.waiting == 5 && j.done == 0 && j.aside == 0);
     CHECK(tj_set_done(&j, 1, TJ_DONE_CREATED) == 0);
     CHECK(tj_set_done(&j, 1, TJ_DONE_CREATED) == -EINVAL);  /* twice */
-    CHECK(tj_set_aside(&j, 2, TJ_REASON_CONFLICT, 0) == 0);
+    CHECK(tj_set_aside(&j, 2, TJ_REASON_CONFLICT, 0, 5, 99) == 0);
     CHECK(tj_set_done(&j, 2, TJ_DONE_CREATED) == -EINVAL);  /* decide first */
     CHECK(tj_set_decision(&j, 3, TJ_DECIDE_SKIP) == -EINVAL);   /* not aside */
     CHECK(tj_set_decision(&j, 2, 0) == -EINVAL);
     CHECK(tj_set_decision(&j, 2, TJ_DECIDE_REPLACE) == 0);
     CHECK(j.items[2].state == TJ_WAITING && j.items[2].decision == TJ_DECIDE_REPLACE);
-    CHECK(tj_set_aside(&j, 3, 0, 0) == -EINVAL);
-    CHECK(tj_set_aside(&j, 3, TJ_REASON_ERROR, -5) == -EINVAL);
-    CHECK(tj_set_aside(&j, 3, TJ_REASON_ERROR, 5000) == -EINVAL);
+    CHECK(tj_set_aside(&j, 3, 0, 0, 0, 0) == -EINVAL);
+    CHECK(tj_set_aside(&j, 3, TJ_REASON_ERROR, -5, 0, 0) == -EINVAL);
+    CHECK(tj_set_aside(&j, 3, TJ_REASON_ERROR, 5000, 0, 0) == -EINVAL);
     CHECK(tj_set_done(&j, 3, 0) == -EINVAL);
     CHECK(tj_set_done(&j, 3, 0x80) == -EINVAL);
     CHECK(j.waiting == 4 && j.done == 1 && j.aside == 0);
@@ -124,17 +130,21 @@ static bool same_job(const struct tj_job *a, const struct tj_job *b)
     if (a->op != b->op || a->conflict != b->conflict || a->flags != b->flags ||
         a->id != b->id || strcmp(a->dest, b->dest) != 0 || a->count != b->count ||
         a->source_count != b->source_count || a->walked != b->walked || a->ended != b->ended ||
-        a->waiting != b->waiting || a->done != b->done || a->aside != b->aside)
+        a->waiting != b->waiting || a->done != b->done || a->aside != b->aside ||
+        a->who_set != b->who_set || a->who_uid != b->who_uid || a->who_agent != b->who_agent ||
+        strcmp(a->dest_volume, b->dest_volume) != 0)
         return false;
     for (uint32_t s = 0; s < a->source_count; s++)
-        if (strcmp(a->sources[s], b->sources[s]) != 0)
+        if (strcmp(a->sources[s], b->sources[s]) != 0 ||
+            strcmp(a->source_volumes[s], b->source_volumes[s]) != 0)
             return false;
     for (uint32_t i = 0; i < a->count; i++) {
         const struct tj_item *x = &a->items[i], *y = &b->items[i];
         if (x->parent != y->parent || x->top != y->top || x->kind != y->kind ||
             x->size != y->size || x->mtime != y->mtime || x->state != y->state ||
             x->done != y->done || x->reason != y->reason || x->decision != y->decision ||
-            x->error != y->error || strcmp(tj_name(a, i), tj_name(b, i)) != 0 ||
+            x->error != y->error || x->tried != y->tried || x->seen_size != y->seen_size ||
+            x->seen_mtime != y->seen_mtime || strcmp(tj_name(a, i), tj_name(b, i)) != 0 ||
             strcmp(tj_dest_name(a, i), tj_dest_name(b, i)) != 0)
             return false;
     }
@@ -147,9 +157,11 @@ static void test_round_trip(void)
     build(&j, true);
     CHECK(tj_set_dest_name(&j, 1, "x (2).txt") == 0);
     CHECK(tj_set_done(&j, 1, TJ_DONE_CREATED) == 0);
-    CHECK(tj_set_aside(&j, 2, TJ_REASON_CONFLICT, 0) == 0);
-    CHECK(tj_set_aside(&j, 3, TJ_REASON_ERROR, EACCES) == 0);
+    CHECK(tj_set_aside(&j, 2, TJ_REASON_CONFLICT, 0, 5, 99) == 0);
+    CHECK(tj_set_aside(&j, 3, TJ_REASON_ERROR, EACCES, 0, 0) == 0);
     CHECK(tj_set_decision(&j, 3, TJ_DECIDE_RETRY) == 0);
+    CHECK(tj_set_tried(&j, 4) == 0);
+    CHECK(tj_set_tried(&j, 1) == -EINVAL);                  /* done already */
     CHECK(tj_set_walked(&j) == 0);
     CHECK(!j.out.failed && j.out.records > 0);
 
@@ -231,7 +243,7 @@ static void test_hostile(void)
     refuse(buf, 6);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndone 0 128\n", head);
     refuse(buf, 5);
-    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 6 0\n", head);
+    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 8 0 0 0\n", head);
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndecide 0 1\n", head);
     refuse(buf, 5);                                         /* not aside    */
@@ -284,35 +296,68 @@ static void test_policy(void)
 
     struct tp_seen none = { 0 }, file_old = { TJ_FILE, 5, 100 }, file_new = { TJ_FILE, 5, 300 },
                    dir = { TJ_DIR, 0, 0 }, link = { TJ_LINK, 3, 0 };
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &none, TJ_ASK, 0, false) == TP_GO);
-    CHECK(tp_conflict(TJ_DIR, 0, 0, &dir, TJ_ASK, 0, false) == TP_MERGE);
-    CHECK(tp_conflict(TJ_DIR, 0, 0, &dir, TJ_REPLACE, 0, false) == TP_MERGE);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_ASK, 0, false) == TP_ASIDE);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_KEEP_BOTH, 0, false) == TP_KEEP_BOTH);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_SKIP, 0, false) == TP_SKIP);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_REPLACE, 0, false) == TP_REPLACE);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_REPLACE_OLDER, 0, false) == TP_REPLACE);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_new, TJ_REPLACE_OLDER, 0, false) == TP_SKIP);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &none, TJ_ASK, 0, false, false, 1) == TP_GO);
+    CHECK(tp_conflict(TJ_DIR, 0, 0, &dir, TJ_ASK, 0, false, false, 1) == TP_MERGE);
+    CHECK(tp_conflict(TJ_DIR, 0, 0, &dir, TJ_REPLACE, 0, false, false, 1) == TP_MERGE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_ASK, 0, false, false, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_KEEP_BOTH, 0, false, false, 1) == TP_KEEP_BOTH);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_SKIP, 0, false, false, 1) == TP_SKIP);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_REPLACE, 0, false, false, 1) == TP_REPLACE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_REPLACE_OLDER, 0, false, false, 1) == TP_REPLACE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_new, TJ_REPLACE_OLDER, 0, false, false, 1) == TP_SKIP);
     /* Never a folder replaced, nor anything by a folder. */
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &dir, TJ_REPLACE, 0, false) == TP_ASIDE);
-    CHECK(tp_conflict(TJ_DIR, 0, 0, &file_old, TJ_REPLACE, 0, false) == TP_ASIDE);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &dir, TJ_ASK, TJ_DECIDE_REPLACE, false) == TP_ASIDE);
-    CHECK(tp_conflict(TJ_DIR, 0, 0, &file_old, TJ_REPLACE_OLDER, 0, false) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &dir, TJ_REPLACE, 0, false, false, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_DIR, 0, 0, &file_old, TJ_REPLACE, 0, false, false, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &dir, TJ_ASK, TJ_DECIDE_REPLACE, false, false, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_DIR, 0, 0, &file_old, TJ_REPLACE_OLDER, 0, false, false, 1) == TP_ASIDE);
     /* A link is replaced only when the person says so. */
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &link, TJ_REPLACE, 0, false) == TP_ASIDE);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &link, TJ_ASK, TJ_DECIDE_REPLACE, false) == TP_REPLACE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &link, TJ_REPLACE, 0, false, false, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &link, TJ_ASK, TJ_DECIDE_REPLACE, false, false, 1) == TP_REPLACE);
     /* Decisions win over the rule. */
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_SKIP, TJ_DECIDE_REPLACE, false) == TP_REPLACE);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_REPLACE, TJ_DECIDE_SKIP, false) == TP_SKIP);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_ASK, TJ_DECIDE_KEEP_BOTH, false) == TP_KEEP_BOTH);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_ASK, TJ_DECIDE_RETRY, false) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_SKIP, TJ_DECIDE_REPLACE, false, false, 1) == TP_REPLACE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_REPLACE, TJ_DECIDE_SKIP, false, false, 1) == TP_SKIP);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_ASK, TJ_DECIDE_KEEP_BOTH, false, false, 1) == TP_KEEP_BOTH);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_ASK, TJ_DECIDE_RETRY, false, false, 1) == TP_ASIDE);
     /* A resume finds its own copy (same size and time)... */
     struct tp_seen mine = { TJ_FILE, 5, 200 };
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_ASK, 0, true) == TP_FOUND);
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_ASK, 0, false) == TP_ASIDE);
-    CHECK(tp_conflict(TJ_FILE, 6, 200, &mine, TJ_ASK, 0, true) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_ASK, 0, true, false, 1) == TP_FOUND);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_ASK, 0, false, false, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 6, 200, &mine, TJ_ASK, 0, true, false, 1) == TP_ASIDE);
     /* ... but not when the person decided. */
-    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_ASK, TJ_DECIDE_KEEP_BOTH, true) == TP_KEEP_BOTH);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_ASK, TJ_DECIDE_KEEP_BOTH, true, false, 1) == TP_KEEP_BOTH);
+
+    /* C2: a same-size, same-time file the job never tried is not its own. */
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_ASK, 0, false, false, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &mine, TJ_REPLACE_OLDER, 0, false, false, 1) == TP_SKIP);
+    /* C5: the job's own file is never replaced, whatever the rule. */
+    CHECK(tp_conflict(TJ_FILE, 5, 900, &file_old, TJ_REPLACE, 0, false, true, 1) == TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 900, &file_old, TJ_ASK, TJ_DECIDE_REPLACE, false, true, 1) ==
+          TP_ASIDE);
+    CHECK(tp_conflict(TJ_FILE, 5, 900, &file_old, TJ_ASK, TJ_DECIDE_KEEP_BOTH, false, true, 1) ==
+          TP_KEEP_BOTH);
+    CHECK(tp_conflict(TJ_DIR, 0, 0, &dir, TJ_ASK, 0, false, true, 1) == TP_MERGE);
+    /* I2: on FAT (2 s steps) an odd-second source matches its own copy... */
+    struct tp_seen fat_copy = { TJ_FILE, 5, 200 };
+    CHECK(tp_conflict(TJ_FILE, 5, 201, &fat_copy, TJ_ASK, 0, true, false, 2) == TP_FOUND);
+    CHECK(tp_conflict(TJ_FILE, 5, 201, &fat_copy, TJ_ASK, 0, true, false, 1) == TP_ASIDE);
+    /* ... and "replace older" doesn't copy it again on every run. */
+    CHECK(tp_conflict(TJ_FILE, 5, 201, &fat_copy, TJ_REPLACE_OLDER, 0, false, false, 2) == TP_SKIP);
+    CHECK(tp_conflict(TJ_FILE, 5, 203, &fat_copy, TJ_REPLACE_OLDER, 0, false, false, 2) ==
+          TP_REPLACE);
+    CHECK(tp_same_time(-3, -4, 2) && !tp_same_time(-3, -2, 2) && tp_same_time(-1, -2, 2));
+    CHECK(tp_newer(1, -1, 2) && !tp_newer(1, 0, 2));
+    /* I6: "replace the older ones" is judged file by file. */
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_old, TJ_ASK, TJ_DECIDE_REPLACE_OLDER, false, false,
+                      1) == TP_REPLACE);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &file_new, TJ_ASK, TJ_DECIDE_REPLACE_OLDER, false, false,
+                      1) == TP_SKIP);
+    CHECK(tp_conflict(TJ_FILE, 5, 200, &link, TJ_ASK, TJ_DECIDE_REPLACE_OLDER, false, false, 1) ==
+          TP_ASIDE);
+    CHECK(tp_decision_allowed(TJ_REASON_SAME_NAME, TJ_FILE, TJ_FILE, TJ_DECIDE_KEEP_BOTH));
+    CHECK(!tp_decision_allowed(TJ_REASON_SAME_NAME, TJ_FILE, TJ_FILE, TJ_DECIDE_REPLACE));
+    CHECK(!tp_decision_allowed(TJ_REASON_BAD_NAME, TJ_FILE, 0, TJ_DECIDE_RETRY));
+    CHECK(tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_FILE, TJ_DECIDE_REPLACE_OLDER));
+    CHECK(!tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_LINK, TJ_DECIDE_REPLACE_OLDER));
 
     CHECK(tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_FILE, TJ_DECIDE_REPLACE));
     CHECK(!tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_DIR, TJ_DECIDE_REPLACE));

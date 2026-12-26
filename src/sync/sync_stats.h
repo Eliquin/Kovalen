@@ -120,6 +120,9 @@ struct sync_spin_longest {
     const void *holder_at;          /* NULL: not known                       */
     uint32_t    waiter_cpu;
     uint32_t    holder_cpu;         /* CPU index + 1 (0: not recorded)       */
+    uint64_t    at_tsc;             /* the TSC when it was recorded          */
+    uint64_t    at_ms;              /* ...as uptime in ms (by _get; 0 when the
+                                     * TSC rate is not known)                */
 };
 void sync_note_spin_wait(const char *lock_name, uint64_t wait_tsc, const void *waiter_at,
                          uint32_t holder, const void *holder_at);

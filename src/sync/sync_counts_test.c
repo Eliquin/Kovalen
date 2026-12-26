@@ -186,6 +186,8 @@ KTEST(the_longest_spinlock_wait_names_the_lock_the_waiter_and_the_holder)
      * so a little less, and other CPUs' longer waits would be another
      * lock (checked above). */
     KCHECK(timer_tsc_hz() == 0 || l.wait_ns >= 5000000ull);
+    /* When it happened: during this test, in uptime. */
+    KCHECK(timer_tsc_hz() == 0 || (l.at_ms > 0 && l.at_ms <= timer_uptime_ms()));
     KCHECK_EQ(l.waiter_cpu, longest_waiter_cpu);
     KCHECK_EQ(l.holder_cpu, longest_holder_cpu + 1);
     char where[96];

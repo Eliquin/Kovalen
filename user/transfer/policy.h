@@ -48,17 +48,32 @@ enum tp_action {
 };
 
 /* What to do with item `kind` (size, mtime as the walk saw them) given
- * what is at its destination name, the job's rule, the person's decision
- * for this item (TJ_DECIDE_NONE if none) and whether the job is resuming
- * (a file there with the same size and time is then taken as the one
- * this job made before the crash).
+ * what is at its destination name, the job's rule and the person's
+ * decision for this item (TJ_DECIDE_NONE if none).
+ *
+ *   tried        the job wrote a `try` record for this very name before a
+ *                crash: a file there with the same size and time is the
+ *                one it made (TP_FOUND). Only then - a file of the same
+ *                size and time that the job never tried is someone else's
+ *                (docs/TRANSFERS.md section 10, C2).
+ *   made_by_job  what is there was made by this job (two of its items get
+ *                one name on a disk that ignores case): never replaced,
+ *                never merged into blindly - set aside (C5).
+ *   time_step    the destination's time precision in seconds (1; 2 on
+ *                FAT): times are compared after rounding down to it (I2).
  *
  * Never destructive beyond what was asked: a folder is never replaced,
  * nor anything by a folder; "replace older" replaces only a file older
  * than the source; a link is replaced only on an explicit decision. */
 enum tp_action tp_conflict(uint8_t kind, uint64_t size, int64_t mtime,
                            const struct tp_seen *seen, enum tj_conflict rule,
-                           enum tj_decision decision, bool resuming);
+                           enum tj_decision decision, bool tried, bool made_by_job,
+                           uint32_t time_step);
+
+/* Are times a and b the same at the precision `step` (seconds)? Is a
+ * newer than b at that precision? */
+bool tp_same_time(int64_t a, int64_t b, uint32_t step);
+bool tp_newer(int64_t a, int64_t b, uint32_t step);
 
 /* May the person choose `decision` for an item set aside for `reason`,
  * of `kind`, with `seen_kind` at its destination (for a conflict)? The

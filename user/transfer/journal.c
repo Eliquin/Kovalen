@@ -235,6 +235,7 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
 void tj_free(struct tj_job *j)
 {
     free(j->sources);
+    free(j->source_volumes);
     free(j->items);
     free(j->pool);
     free(j->out.data);
@@ -265,8 +266,13 @@ int tj_add_source(struct tj_job *j, const char *path)
         if (bigger == NULL)
             return -ENOMEM;
         j->sources = bigger;
+        void *volumes = realloc(j->source_volumes, (size_t)want * TJ_VOLUME_MAX);
+        if (volumes == NULL)
+            return -ENOMEM;             /* (sources grown: harmless)        */
+        j->source_volumes = volumes;
         j->source_capacity = want;
     }
+    j->source_volumes[j->source_count][0] = '\0';
     memcpy(j->sources[j->source_count++], path, strlen(path) + 1);
     struct line l = { .size = 0 };
     put_word(&l, "src");
@@ -320,6 +326,47 @@ int tj_add_item(struct tj_job *j, uint32_t parent, uint32_t top, enum tj_kind ki
     return 0;
 }
 
+int tj_set_who(struct tj_job *j, uint32_t uid, uint32_t agent)
+{
+    if (j->who_set || j->source_count > 0)
+        return -EINVAL;                 /* once, before the sources         */
+    j->who_uid = uid;
+    j->who_agent = agent;
+    j->who_set = true;
+    struct line l = { .size = 0 };
+    put_word(&l, "who");
+    put_u64(&l, uid);
+    put_u64(&l, agent);
+    emit(j, &l);
+    return 0;
+}
+
+int tj_set_volume(struct tj_job *j, uint32_t index, const char *text)
+{
+    size_t n = strlen(text);
+    if (n == 0 || n >= TJ_VOLUME_MAX || (index != TJ_NONE && index >= j->source_count))
+        return -EINVAL;
+    memcpy(index == TJ_NONE ? j->dest_volume : j->source_volumes[index], text, n + 1);
+    struct line l = { .size = 0 };
+    put_word(&l, "vol");
+    put_u64(&l, index);
+    put_text(&l, text);
+    emit(j, &l);
+    return 0;
+}
+
+int tj_set_tried(struct tj_job *j, uint32_t id)
+{
+    if (id >= j->count || j->items[id].state != TJ_WAITING)
+        return -EINVAL;
+    j->items[id].tried = true;
+    struct line l = { .size = 0 };
+    put_word(&l, "try");
+    put_u64(&l, id);
+    emit(j, &l);
+    return 0;
+}
+
 int tj_set_walked(struct tj_job *j)
 {
     if (j->walked)
@@ -348,6 +395,7 @@ int tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags)
     struct tj_item *it = &j->items[id];
     move_state(j, it, TJ_DONE);
     it->done = (uint8_t)flags;
+    it->tried = false;
     it->reason = TJ_REASON_NONE;
     it->decision = TJ_DECIDE_NONE;
     it->error = 0;
@@ -359,21 +407,26 @@ int tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags)
     return 0;
 }
 
-int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error)
+int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
+                 uint64_t seen_size, int64_t seen_mtime)
 {
     if (id >= j->count || j->items[id].state != TJ_WAITING || reason < TJ_REASON_CONFLICT ||
-        reason > TJ_REASON_MAX || error < 0 || error > ERROR_MAX)
+        reason > TJ_REASON_MAX || error < 0 || error > ERROR_MAX || seen_size > INT64_MAX)
         return -EINVAL;
     struct tj_item *it = &j->items[id];
     move_state(j, it, TJ_ASIDE);
     it->reason = (uint8_t)reason;
     it->error = (int16_t)error;
     it->decision = TJ_DECIDE_NONE;
+    it->seen_size = seen_size;
+    it->seen_mtime = seen_mtime;
     struct line l = { .size = 0 };
     put_word(&l, "aside");
     put_u64(&l, id);
     put_u64(&l, reason);
     put_u64(&l, (uint64_t)error);
+    put_u64(&l, seen_size);
+    put_i64(&l, seen_mtime);
     emit(j, &l);
     return 0;
 }
@@ -404,6 +457,7 @@ int tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name)
     if (err < 0)
         return err;
     j->items[id].dest_name = offset;
+    j->items[id].tried = false;         /* a new name was never tried       */
     struct line l = { .size = 0 };
     put_word(&l, "name");
     put_u64(&l, id);
@@ -500,6 +554,14 @@ static void record_state(struct tj_job *j, uint32_t id)
         put_u64(&l, id);
         put_u64(&l, it->reason != TJ_REASON_NONE ? it->reason : TJ_REASON_ERROR);
         put_u64(&l, (uint64_t)(it->error >= 0 ? it->error : 0));
+        put_u64(&l, it->seen_size);
+        put_i64(&l, it->seen_mtime);
+        emit(j, &l);
+    }
+    if (it->state == TJ_WAITING && it->tried) {
+        l.size = 0;
+        put_word(&l, "try");
+        put_u64(&l, id);
         emit(j, &l);
     }
     if (it->decision != TJ_DECIDE_NONE) {
@@ -517,10 +579,27 @@ int tj_write_all(struct tj_job *j)
     j->recording = true;
     tj_out_clear(j);
     record_job(j);
+    if (j->who_set) {
+        struct line l = { .size = 0 };
+        put_word(&l, "who");
+        put_u64(&l, j->who_uid);
+        put_u64(&l, j->who_agent);
+        emit(j, &l);
+    }
     for (uint32_t s = 0; s < j->source_count; s++) {
         struct line l = { .size = 0 };
         put_word(&l, "src");
         put_text(&l, j->sources[s]);
+        emit(j, &l);
+    }
+    for (uint32_t s = 0; s <= j->source_count; s++) {
+        const char *v = s < j->source_count ? j->source_volumes[s] : j->dest_volume;
+        if (v[0] == '\0')
+            continue;
+        struct line l = { .size = 0 };
+        put_word(&l, "vol");
+        put_u64(&l, s < j->source_count ? s : TJ_NONE);
+        put_text(&l, v);
         emit(j, &l);
     }
     for (uint32_t id = 0; id < j->count; id++) {
@@ -667,6 +746,21 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
             return -EINVAL;
         return tj_init(j, (enum tj_op)a, (enum tj_conflict)b, (uint32_t)c, d, text, false);
     }
+    if (strcmp(w[0], "who") == 0) {
+        if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], UINT32_MAX, &b))
+            return -EINVAL;
+        return tj_set_who(j, (uint32_t)a, (uint32_t)b);
+    }
+    if (strcmp(w[0], "vol") == 0) {
+        if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_text(w[2], text, TJ_VOLUME_MAX))
+            return -EINVAL;
+        return tj_set_volume(j, (uint32_t)a, text);
+    }
+    if (strcmp(w[0], "try") == 0) {
+        if (n != 2 || !read_u64(w[1], UINT32_MAX, &a))
+            return -EINVAL;
+        return tj_set_tried(j, (uint32_t)a);
+    }
     if (strcmp(w[0], "src") == 0) {
         if (n != 2 || !read_text(w[1], text, sizeof text))
             return -EINVAL;
@@ -687,10 +781,11 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         return tj_set_done(j, (uint32_t)a, (uint32_t)b);
     }
     if (strcmp(w[0], "aside") == 0) {
-        if (n != 4 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_REASON_MAX, &b) ||
-            !read_u64(w[3], ERROR_MAX, &c))
+        if (n != 6 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_REASON_MAX, &b) ||
+            !read_u64(w[3], ERROR_MAX, &c) || !read_u64(w[4], INT64_MAX, &d) ||
+            !read_i64(w[5], &t))
             return -EINVAL;
-        return tj_set_aside(j, (uint32_t)a, (enum tj_reason)b, (int)c);
+        return tj_set_aside(j, (uint32_t)a, (enum tj_reason)b, (int)c, d, t);
     }
     if (strcmp(w[0], "decide") == 0) {
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_DECIDE_MAX, &b))

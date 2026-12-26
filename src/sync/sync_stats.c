@@ -6,6 +6,7 @@
 #include "sync/sync_stats.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
+#include "arch/x86_64/tsc.h"
 #include "drivers/timer.h"
 #include "lib/elf_symbols.h"
 #include "lib/kprintf.h"
@@ -81,6 +82,7 @@ void sync_note_spin_wait(const char *lock_name, uint64_t wait_tsc, const void *w
             longest.holder_at = holder_at;
             longest.waiter_cpu = this_cpu_index();
             longest.holder_cpu = holder;
+            longest.at_tsc = tsc_read_raw();        /* when (printed as uptime) */
             __atomic_store_n(&longest.wait_tsc, wait_tsc, __ATOMIC_RELAXED);
             __atomic_add_fetch(&longest_seq, 1, __ATOMIC_RELEASE);     /* even */
         }
@@ -100,6 +102,7 @@ void sync_spin_longest_get(struct sync_spin_longest *out)
             out->holder_at = __atomic_load_n(&longest.holder_at, __ATOMIC_RELAXED);
             out->waiter_cpu = __atomic_load_n(&longest.waiter_cpu, __ATOMIC_RELAXED);
             out->holder_cpu = __atomic_load_n(&longest.holder_cpu, __ATOMIC_RELAXED);
+            out->at_tsc = __atomic_load_n(&longest.at_tsc, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&longest_seq, __ATOMIC_RELAXED) == seq)
                 break;
@@ -110,6 +113,19 @@ void sync_spin_longest_get(struct sync_spin_longest *out)
         cpu_relax();
     }
     out->wait_ns = sync_tsc_to_ns(out->wait_tsc, timer_tsc_hz());
+    /* When: now's uptime minus the time since the record, so the slow path
+     * that made the record needed only a TSC read. */
+    out->at_ms = 0;
+    if (out->wait_tsc != 0 && timer_tsc_hz() != 0) {
+        /* The record may come from a CPU whose TSC is a little ahead of
+         * this one's (they agree to within a few hundred counts): never
+         * a negative "ago". */
+        uint64_t now_tsc = tsc_read_raw();
+        uint64_t ago = now_tsc > out->at_tsc ? now_tsc - out->at_tsc : 0;
+        uint64_t ago_ms = sync_tsc_to_ns(ago, timer_tsc_hz()) / 1000000;
+        uint64_t now_ms = timer_uptime_ms();
+        out->at_ms = ago_ms < now_ms ? now_ms - ago_ms : 0;
+    }
 }
 
 void sync_spin_longest_reset(void)
@@ -169,9 +185,13 @@ void sync_stats_print(void (*print)(const char *format, ...), const struct sync_
         char holder_cpu[16] = "?";
         if (l.holder_cpu != 0)
             ksnprintf(holder_cpu, sizeof holder_cpu, "%u", l.holder_cpu - 1);
-        print("  longest spinlock wait (any): %lu %s on \"%s\": CPU %u waited in %s; "
+        char when[40] = "";
+        if (l.at_ms != 0)
+            ksnprintf(when, sizeof when, " at %lu.%03lu s", l.at_ms / 1000, l.at_ms % 1000);
+        print("  longest spinlock wait (any): %lu %s on \"%s\"%s: CPU %u waited in %s; "
               "CPU %s held it, taken in %s\n", l.wait_ns, unit,
-              l.lock_name != NULL ? l.lock_name : "?", l.waiter_cpu, waiter, holder_cpu, held);
+              l.lock_name != NULL ? l.lock_name : "?", when, l.waiter_cpu, waiter, holder_cpu,
+              held);
     }
 
     uint64_t taken = minus(n->mutex_spin_taken, o->mutex_spin_taken);

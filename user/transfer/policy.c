@@ -48,19 +48,48 @@ uint64_t tp_retry_delay_ms(uint32_t base_ms, unsigned tries_so_far)
     return delay;
 }
 
+/* Rounded down to a multiple of `step` (also below zero). */
+static int64_t step_down(int64_t t, uint32_t step)
+{
+    if (step <= 1)
+        return t;
+    int64_t q = t / (int64_t)step;
+    if (t % (int64_t)step != 0 && t < 0)
+        q--;
+    return q;
+}
+
+bool tp_same_time(int64_t a, int64_t b, uint32_t step)
+{
+    return step_down(a, step) == step_down(b, step);
+}
+
+bool tp_newer(int64_t a, int64_t b, uint32_t step)
+{
+    return step_down(a, step) > step_down(b, step);
+}
+
 enum tp_action tp_conflict(uint8_t kind, uint64_t size, int64_t mtime,
                            const struct tp_seen *seen, enum tj_conflict rule,
-                           enum tj_decision decision, bool resuming)
+                           enum tj_decision decision, bool tried, bool made_by_job,
+                           uint32_t time_step)
 {
     if (seen->kind == 0)
         return TP_GO;
-    /* A folder onto a folder: what is inside is decided one by one. */
+    /* A folder onto a folder: what is inside is decided one by one (also
+     * a folder this job made: its contents meet the job's own files, and
+     * each of those is set aside below). */
     if (kind == TJ_DIR && seen->kind == TJ_DIR)
         return TP_MERGE;
-    /* After a crash, a file with the same size and time is the one this
-     * job made (it sets the time it copies) - unless the person asked. */
-    if (resuming && decision == TJ_DECIDE_NONE && kind == TJ_FILE && seen->kind == TJ_FILE &&
-        seen->size == size && seen->mtime == mtime)
+    /* The job's own work is never replaced, whatever the rule. */
+    if (made_by_job)
+        return decision == TJ_DECIDE_KEEP_BOTH ? TP_KEEP_BOTH
+             : decision == TJ_DECIDE_SKIP      ? TP_SKIP
+                                               : TP_ASIDE;
+    /* After a crash, the file this job was renaming into this very name
+     * (its `try` record) with the same size and time is its own. */
+    if (tried && decision == TJ_DECIDE_NONE && kind == TJ_FILE && seen->kind == TJ_FILE &&
+        seen->size == size && tp_same_time(seen->mtime, mtime, time_step))
         return TP_FOUND;
     /* Replacing is for a file or link in the place of a file or link;
      * never for a folder on either side. */
@@ -72,6 +101,10 @@ enum tp_action tp_conflict(uint8_t kind, uint64_t size, int64_t mtime,
         return TP_KEEP_BOTH;
     case TJ_DECIDE_SKIP:
         return TP_SKIP;
+    case TJ_DECIDE_REPLACE_OLDER:       /* judged now, file by file (I6)    */
+        if (kind != TJ_FILE || seen->kind != TJ_FILE)
+            return TP_ASIDE;
+        return tp_newer(mtime, seen->mtime, time_step) ? TP_REPLACE : TP_SKIP;
     case TJ_DECIDE_RETRY:               /* (look again: a conflict stays one) */
     case TJ_DECIDE_NONE:
         break;
@@ -86,7 +119,7 @@ enum tp_action tp_conflict(uint8_t kind, uint64_t size, int64_t mtime,
     case TJ_REPLACE_OLDER:
         if (kind != TJ_FILE || seen->kind != TJ_FILE)
             return TP_ASIDE;
-        return mtime > seen->mtime ? TP_REPLACE : TP_SKIP;
+        return tp_newer(mtime, seen->mtime, time_step) ? TP_REPLACE : TP_SKIP;
     case TJ_ASK:
         break;
     }
@@ -100,13 +133,18 @@ bool tp_decision_allowed(enum tj_reason reason, uint8_t kind, uint8_t seen_kind,
     case TJ_REASON_CONFLICT:
         if (decision == TJ_DECIDE_REPLACE)
             return kind != TJ_DIR && seen_kind != TJ_DIR;
+        if (decision == TJ_DECIDE_REPLACE_OLDER)
+            return kind == TJ_FILE && seen_kind == TJ_FILE;
         return decision == TJ_DECIDE_KEEP_BOTH || decision == TJ_DECIDE_SKIP ||
                decision == TJ_DECIDE_RETRY;
     case TJ_REASON_ERROR:
     case TJ_REASON_RETRIES:
     case TJ_REASON_GONE:
         return decision == TJ_DECIDE_RETRY || decision == TJ_DECIDE_SKIP;
+    case TJ_REASON_SAME_NAME:
+        return decision == TJ_DECIDE_KEEP_BOTH || decision == TJ_DECIDE_SKIP;
     case TJ_REASON_TOO_BIG:
+    case TJ_REASON_BAD_NAME:
         return decision == TJ_DECIDE_SKIP;
     case TJ_REASON_NONE:
         break;
@@ -135,7 +173,16 @@ void tp_reason_text(enum tj_reason reason, int error, const char *(*error_words)
         snprintf(out, size, "It failed %d times: %s.", TP_TRIES + 1, words);
         return;
     case TJ_REASON_TOO_BIG:
-        snprintf(out, size, "It is too big for the destination (FAT32 holds files up to 4 GiB).");
+        snprintf(out, size, "It is too big for the destination's file system "
+                            "(FAT32 holds files up to 4 GiB).");
+        return;
+    case TJ_REASON_SAME_NAME:
+        snprintf(out, size, "Another item of this job gets the same name on this disk, "
+                            "which doesn't tell capital letters from small ones.");
+        return;
+    case TJ_REASON_BAD_NAME:
+        snprintf(out, size, "The destination's file system can't hold this name "
+                            "(characters such as : * ? \" < > | or a dot or space at the end).");
         return;
     case TJ_REASON_GONE:
         snprintf(out, size, "It is no longer there.");
