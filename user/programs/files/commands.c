@@ -22,6 +22,8 @@
  * blocks the window on a disk.
  */
 #include "files.h"
+#include "system_prefs.h"
+#include "transfer/client.h"
 
 #define JOB_SHOW_MS     100
 #define JOB_MESSAGE_MS  2500    /* another message stays this long over it */
@@ -64,6 +66,39 @@ static void count_text(unsigned folders, unsigned files, char *out, size_t size)
         snprintf(out, size, "%u file%s", files, files == 1 ? "" : "s");
     else
         strlcpy(out, "nothing", size);
+}
+
+/* "1 item", "12 items": what transferk counts (files and folders). */
+static void items_text(unsigned n, char *out, size_t size)
+{
+    snprintf(out, size, "%u item%s", n, n == 1 ? "" : "s");
+}
+
+/*
+ * Some of a job waits for the person in Transfers (a name that is taken,
+ * a file that failed), or the job paused (a full disk, or the person
+ * paused it there): say so after `done` and open the Transfers window,
+ * where each one is decided (TR4). true: said - the caller says nothing
+ * more.
+ */
+static bool tell_waiting(const struct file_job *j, const char *done)
+{
+    if (j->waiting == 0 && !j->paused)
+        return false;
+    char text[sizeof app.status];
+    if (j->paused)
+        snprintf(text, sizeof text, "%s Paused: %.120s. It goes on from Transfers.", done,
+                 j->paused_why);
+    else
+        snprintf(text, sizeof text, "%s %u wait%s for you in Transfers.", done, j->waiting,
+                 j->waiting == 1 ? "s" : "");
+    set_status(text, false);
+    if (!file_jobs_testing()) {
+        int err = tc_show_window();
+        if (err < 0)
+            files_log("can't open the Transfers window: %s", error_name(err));
+    }
+    return true;
 }
 
 /* A summary of a report for a message box: the counts, then the lines. */
@@ -501,6 +536,13 @@ static void undo_note_new(const char *path)
  * got there completely (where it is now, and for a move where from). */
 static void undo_note_job(const struct file_job *j)
 {
+    /* Part of it waits in Transfers, or it paused: what it did isn't
+     * settled yet, so nothing is recorded (Transfers has the job). */
+    if (j->waiting > 0 || j->paused) {
+        if (note_role == ROLE_NEW)
+            undo_clear(&redos);
+        return;
+    }
     enum undo_kind kind;
     switch (j->kind) {
     case FILE_JOB_TRANSFER: kind = j->move ? UNDO_MOVE : UNDO_COPY; break;
@@ -1071,10 +1113,11 @@ static void finish_delete(struct file_job *j)
     files_log_report("delete for good", r);
     reload_refocus(app.focus);
     char text[DIALOG_TEXT_MAX], headline[300], counts[96];
-    count_text(r->folders, r->files, counts, sizeof counts);
+    items_text(r->files, counts, sizeof counts);
     if (r->failures == 0 && !r->cancelled) {
         snprintf(headline, sizeof headline, "Deleted %s.", counts);
-        set_status(headline, false);
+        if (!tell_waiting(j, headline))
+            set_status(headline, false);
         return;
     }
     snprintf(headline, sizeof headline, "%s %u of %lu items were deleted completely (%s "
@@ -1357,7 +1400,8 @@ static void finish_trash(struct file_job *j)
                      path_name(j->paths[0]));
         else
             snprintf(headline, sizeof headline, "%u items were moved to the Trash.", moved);
-        set_status(headline, false);
+        if (!tell_waiting(j, headline))
+            set_status(headline, false);
         return;
     }
     snprintf(headline, sizeof headline, "%s %u of %lu items were moved to the Trash.",
@@ -1399,7 +1443,8 @@ static void finish_restore(struct file_job *j)
                      path_name(j->restored_to), folder);
         else
             snprintf(headline, sizeof headline, "Restored %u items.", restored);
-        set_status(headline, false);
+        if (!tell_waiting(j, headline))
+            set_status(headline, false);
         return;
     }
     snprintf(headline, sizeof headline, "%s %u of %lu items were restored.",
@@ -1446,7 +1491,8 @@ static void finish_empty_trash(struct file_job *j)
     files_log_report("empty the Trash", r);
     reload(NULL, 0);
     if (r->failures == 0 && !r->cancelled) {
-        set_status("The Trash was emptied.", false);
+        if (!tell_waiting(j, "The Trash was emptied, but for some items."))
+            set_status("The Trash was emptied.", false);
         return;
     }
     char text[DIALOG_TEXT_MAX];
@@ -1677,6 +1723,8 @@ static void run_transfer(void)
         j->move = transfer.move;
         j->check_room = !transfer.move; /* a move on one volume writes nothing; */
                                         /* across, it's checked as it goes      */
+        /* The person's choice for a name that is taken, read now (TR4). */
+        j->rename_clashes = system_name_clash_load() == SYSTEM_CLASH_RENAME;
     }
     job_from_clipboard = transfer.from_clipboard;
     job_clip_sequence = transfer.sequence;
@@ -1743,11 +1791,12 @@ static void finish_transfer(struct file_job *j)
     const char *verb = j->move ? "Moved" : "Copied";
     char size[32], counts[96];
     format_size(r->bytes, size, sizeof size);
-    count_text(r->folders, r->files, counts, sizeof counts);
+    items_text(r->files, counts, sizeof counts);
     if (r->failures == 0 && j->refused == 0 && !r->cancelled) {
         snprintf(headline, sizeof headline, "%s %s, %s%s.", verb, counts, size,
                  r->renamed > 0 ? "; some got a new name, as the old one was taken" : "");
-        set_status(headline, false);
+        if (!tell_waiting(j, headline))
+            set_status(headline, false);
         return;
     }
     size_t n;
@@ -1764,6 +1813,15 @@ static void finish_transfer(struct file_job *j)
     if (j->refused > JOB_REFUSALS && n < sizeof headline)
         snprintf(headline + n, sizeof headline - n, "\n\n(%lu items were refused in all.)",
                  (unsigned long)j->refused);
+    if (j->waiting > 0 || j->paused) {
+        n = strlen(headline);
+        if (j->paused)
+            snprintf(headline + n, sizeof headline - n,
+                     "\n\nThe job paused (%.100s); it goes on from Transfers.", j->paused_why);
+        else
+            snprintf(headline + n, sizeof headline - n, "\n\n%u wait for you in Transfers.",
+                     j->waiting);
+    }
     report_text(r, headline, text, sizeof text);
     const char *title = job_from_clipboard ? "Paste" : j->move ? "Move" : "Copy";
     char caption[40];

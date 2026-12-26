@@ -210,6 +210,9 @@ struct file_job {
     char   (*dests)[FILE_PATH_MAX];     /* a transfer (an undo): each path's */
                                         /* own folder instead of dest; NULL: */
                                         /* dest for all (the job frees it)   */
+    bool     rename_clashes;            /* a transfer: a taken name gets     */
+                                        /* "(2)" at once ([files] name_clash */
+                                        /* = rename); false: those wait      */
 
     /* Results: the worker's until file_job_finished, then the window's. */
     struct op_report report;
@@ -226,6 +229,13 @@ struct file_job {
     char     restored_to[FILE_PATH_MAX];/* a restore: where the last one went */
     char   (*restored)[FILE_PATH_MAX];  /* a restore: per path, once done,   */
                                         /* where it went (for Undo)          */
+    uint32_t waiting;                   /* items that wait for the person in */
+                                        /* Transfers (a taken name, an error) */
+    bool     paused;                    /* a job paused (by itself: a full   */
+    char     paused_why[REPORT_LINE_MAX];/* disk; or by the person)          */
+    uint64_t tx_job;                    /* transferk's last job              */
+    int      no_service;                /* transferk unreachable: its errno  */
+    bool     total_counted;             /* check_room set progress.total     */
 
     /* Shared while it runs. */
     mutex_t  lock;                      /* guards `progress`                 */
@@ -247,6 +257,11 @@ bool file_job_cancelling(const struct file_job *job);
 void file_job_progress(struct file_job *job, struct file_job_progress *out);
 /* Free it (its work must have returned). NULL is fine. */
 void file_job_free(struct file_job *job);
+/* Jobs go to the transferk published as `name` (a self-test's own), not
+ * the person's (found through the desktop). */
+void file_jobs_use_service(const char *name);
+/* Set by a self-test: then no Transfers window is opened. */
+bool file_jobs_testing(void);
 
 /* ================================================================= log.c */
 

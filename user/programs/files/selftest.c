@@ -22,6 +22,7 @@
  * after failures. The exit code is the number of failed checks (capped).
  */
 #include "files.h"
+#include "transfer/client.h"
 #include "golden.h"
 
 static int checks, failures;
@@ -39,6 +40,21 @@ static int checks, failures;
     } while (0)
 
 static char root[FILE_PATH_MAX];       /* /tmp/files-selftest-PID */
+/* The test's own transferk (TR4): jobs go there, with its Trash. */
+static int64_t tk_pid;
+static char tk_name[48];               /* files-selftest-PID              */
+static char tk_trash[FILE_PATH_MAX];   /* root/trash                      */
+
+static void stop_transferk(void)
+{
+    file_jobs_use_service(NULL);
+    if (tk_pid <= 0)
+        return;
+    (void)kill(tk_pid);
+    int code;
+    (void)wait_child(tk_pid, &code);
+    tk_pid = 0;
+}
 static char scratch_top[FILE_PATH_MAX]; /* /files-selftest-PID (another volume) */
 
 /* root + "/" + relative, for brevity in the checks. */
@@ -1535,22 +1551,28 @@ static void test_jobs(void)
     if (!made)
         return;
 
-    /* A copy: counted first (the total for the progress), then copied. */
+    CHECK(tk_pid > 0, "a transferk for the jobs");
+    if (tk_pid <= 0)
+        return;
+    /* A copy: counted first (the total for the progress), then copied by
+     * transferk; its items are the folder and its two files. */
     struct file_job *j = transfer_job(at("jobs/in"), at("jobs/out"), false);
     CHECK(run_job(j), "the copy job ran");
     if (j != NULL) {
         struct file_job_progress p;
         file_job_progress(j, &p);
-        CHECK(j->report.failures == 0 && j->report.files == 2 && j->report.folders == 1 &&
+        CHECK(j->report.failures == 0 && j->report.files == 3 && j->report.items == 1 &&
               j->report.bytes == 5 + sizeof big && j->done[0] && !j->no_room &&
-              j->refused == 0, "copy: %u failures (%s), %u files, %lu bytes",
+              j->refused == 0 && j->waiting == 0 && !j->paused && j->tx_job != 0,
+              "copy: %u failures (%s), %u items, %lu bytes, %u waiting",
               j->report.failures, j->report.lines[0], j->report.files,
-              (unsigned long)j->report.bytes);
+              (unsigned long)j->report.bytes, j->waiting);
+        CHECK(strcmp(j->landed[0], "in") == 0, "landed as %s", j->landed[0]);
         CHECK(j->made_count == 1 && strcmp(j->made[0], "in") == 0, "made: %s",
               j->made_count > 0 ? j->made[0] : "nothing");
         /* The total is set once counting is done; the rest is a snapshot
          * (fileops calls at most every PROGRESS_INTERVAL_MS), never ahead. */
-        CHECK(p.total == 5 + sizeof big && p.bytes <= p.total && p.files <= 2 &&
+        CHECK(p.total == 5 + sizeof big && p.bytes <= p.total && p.files <= 3 &&
               p.verb[0] != '\0', "progress: total %lu, %lu bytes, %u files", (unsigned long)p.total,
               (unsigned long)p.bytes, p.files);
     }
@@ -1558,10 +1580,46 @@ static void test_jobs(void)
     CHECK(same_contents(at("jobs/in/big.bin"), at("jobs/out/in/big.bin")),
           "the job copied the big file exactly");
 
-    /* Again: never overwritten, a new name. */
+    /* Again, the person's setting "ask" (the default): never overwritten -
+     * the files whose names are taken wait for the person in Transfers,
+     * and Undo records nothing. */
+    CHECK(write_file(at("jobs/out/in/a.txt"), "HELLO", 5) == 0, "change the copy");
     j = transfer_job(at("jobs/in"), at("jobs/out"), false);
-    CHECK(run_job(j) && j->report.renamed == 1 && j->made_count == 1 &&
-          strcmp(j->made[0], "in (2)") == 0, "a second copy gets a new name");
+    CHECK(run_job(j) && j->waiting == 2 && j->report.failures == 0 && !exists(at("jobs/out/in (2)")),
+          "a second copy: %u wait, %u failures (%s)", j != NULL ? j->waiting : 0,
+          j != NULL ? j->report.failures : 0, j != NULL ? j->report.lines[0] : "");
+    /* The person cancels it in Transfers (it would hold the folders). */
+    struct tc_client c = { .service = -1, .port = -1 };
+    struct tx_reply reply = { .status = 0 };
+    CHECK(j != NULL && tc_connect_name(&c, tk_name) == 0, "connect to cancel");
+    if (j != NULL && c.service >= 0) {
+        CHECK(tc_control(&c, TX_CANCEL, j->tx_job, &reply) == 0, "cancel the waiting job: %s",
+              reply.text);
+        tc_close(&c);
+    }
+    file_job_free(j);
+    char back[8] = "";
+    int h = file_open(at("jobs/out/in/a.txt"), FILE_READ);
+    if (h >= 0) {
+        (void)file_read(h, back, 5);
+        handle_close(h);
+    }
+    CHECK(strcmp(back, "HELLO") == 0, "the file there was left alone: %s", back);
+
+    /* The setting "rename": a new name at once. */
+    j = transfer_job(at("jobs/in"), at("jobs/out"), false);
+    if (j != NULL)
+        j->rename_clashes = true;
+    CHECK(run_job(j) && j->report.renamed == 1 && j->made_count == 1 && j->waiting == 0 &&
+          strcmp(j->made[0], "in (2)") == 0, "with \"rename\" a second copy gets a new name: %s",
+          j != NULL && j->made_count > 0 ? j->made[0] : "nothing");
+    file_job_free(j);
+
+    /* Into its own folder: "in - Copy", whatever the setting. */
+    j = transfer_job(at("jobs/out/in"), at("jobs/out"), false);
+    CHECK(run_job(j) && j->made_count == 1 && j->waiting == 0 &&
+          strcmp(j->made[0], "in - Copy") == 0 && exists(at("jobs/out/in - Copy/big.bin")),
+          "a copy into its own folder: %s", j != NULL && j->made_count > 0 ? j->made[0] : "");
     file_job_free(j);
 
     /* Cancelled before it began (Esc right away): nothing at all is done. */
@@ -1594,15 +1652,17 @@ static void test_jobs(void)
           !exists(at("jobs/moved/in (2)")), "the delete job");
     file_job_free(j);
 
-    /* To the Trash, back, to the Trash again, and the Trash emptied. */
+    /* To the Trash, back, to the Trash again, and the Trash emptied
+     * (transferk's Trash: --trash). */
     char trash[FILE_PATH_MAX], files[FILE_PATH_MAX], trashed[FILE_PATH_MAX];
-    strlcpy(trash, at("jobs/.Trash"), sizeof trash);
+    strlcpy(trash, tk_trash, sizeof trash);
     trash_files_folder(trash, files);
     j = file_job_new(FILE_JOB_TRASH, one_path(at("jobs/out/in")), 1);
     if (j != NULL)
         strlcpy(j->trash, trash, sizeof j->trash);
-    CHECK(run_job(j) && j->done[0] && !exists(at("jobs/out/in")) && trash_count(trash) == 1,
-          "the Trash job");
+    CHECK(run_job(j) && j->done[0] && !exists(at("jobs/out/in")) && trash_count(trash) == 1 &&
+          strcmp(j->landed[0], "in") == 0, "the Trash job: %s (%s)",
+          j != NULL ? j->landed[0] : "", j != NULL ? j->report.lines[0] : "");
     file_job_free(j);
     path_join(files, "in", trashed);
     j = file_job_new(FILE_JOB_RESTORE, one_path(trashed), 1);
@@ -1617,6 +1677,43 @@ static void test_jobs(void)
         strlcpy(j->trash, trash, sizeof j->trash);
     CHECK(run_job(j) && trash_count(trash) == 1, "to the Trash again");
     file_job_free(j);
+    /* Restore into a folder that has gone since: made again. */
+    char gone[FILE_PATH_MAX];
+    strlcpy(gone, at("jobs/gone"), sizeof gone);
+    CHECK(dir_create(gone) == 0 && write_file(at("jobs/gone/g.txt"), "g", 1) == 0,
+          "jobs/gone/g.txt");
+    j = file_job_new(FILE_JOB_TRASH, one_path(at("jobs/gone/g.txt")), 1);
+    CHECK(run_job(j) && j->done[0], "g.txt to the Trash");
+    file_job_free(j);
+    CHECK(dir_delete(gone) == 0, "its folder goes");
+    path_join(files, "g.txt", trashed);
+    j = file_job_new(FILE_JOB_RESTORE, one_path(trashed), 1);
+    if (j != NULL)
+        strlcpy(j->trash, trash, sizeof j->trash);
+    CHECK(run_job(j) && j->done[0] && strcmp(j->restored_to, at("jobs/gone/g.txt")) == 0 &&
+          exists(at("jobs/gone/g.txt")), "restored where it was: %s",
+          j != NULL ? j->restored_to : "");
+    file_job_free(j);
+    /* A delete in the Trash: for good, with its note. */
+    j = file_job_new(FILE_JOB_TRASH, one_path(at("jobs/gone/g.txt")), 1);
+    CHECK(run_job(j) && j->done[0] && trash_count(trash) == 2, "g.txt to the Trash again");
+    file_job_free(j);
+    j = file_job_new(FILE_JOB_DELETE, one_path(trashed), 1);
+    if (j != NULL) {
+        strlcpy(j->trash, trash, sizeof j->trash);
+        strlcpy(j->trash_files, files, sizeof j->trash_files);
+    }
+    char origin[FILE_PATH_MAX];
+    CHECK(run_job(j) && j->done[0] && trash_count(trash) == 1 &&
+          trash_origin(trash, "g.txt", origin) < 0, "deleted from the Trash with its note");
+    file_job_free(j);
+    /* Without transferk nothing is done, and the job says so. */
+    file_jobs_use_service("files-selftest-nobody");
+    j = transfer_job(at("jobs/in"), at("jobs/moved"), false);
+    CHECK(run_job(j) && j->no_service < 0 && j->report.failures == 1 && !j->done[0] &&
+          !exists(at("jobs/moved/in")), "no transferk: refused, nothing done");
+    file_job_free(j);
+    file_jobs_use_service(tk_name);
     j = file_job_new(FILE_JOB_EMPTY_TRASH, NULL, 0);
     if (j != NULL)
         strlcpy(j->trash, trash, sizeof j->trash);
@@ -2111,12 +2208,12 @@ static void test_window_files(void)
     CHECK(made, "make the window's folder");
     if (!made)
         return;
-    /* A Trash of its own: whoever runs the test may have no home, and a
-     * person's Trash is left alone. */
-    bool trash = (dir_create(at("win-trash")) == 0 || exists(at("win-trash"))) &&
-                 trash_prepare(at("win-trash")) == 0;
+    /* A Trash of its own (transferk's, --trash): whoever runs the test may
+     * have no home, and a person's Trash is left alone. */
+    bool trash = (dir_create(tk_trash) == 0 || exists(tk_trash)) &&
+                 trash_prepare(tk_trash) == 0;
     CHECK(trash, "make the window's Trash");
-    files_use_trash(at("win-trash"));
+    files_use_trash(tk_trash);
     kui_app *a = NULL;
     int r = files_headless_open(at("win"), &a);
     CHECK(r == 0, "open the window on %s: %s", at("win"), error_name(r));
@@ -2250,7 +2347,7 @@ static void test_window_files(void)
     CHECK(r == -EACCES && exists(at("win/made-by-agent")),
           "an agent can't undo by moving to the Trash: %s (%s)", error_name(r),
           kui_refusal(ui));
-    CHECK(strcmp(app.trash, at("win-trash")) == 0, "the window uses the test's Trash: %s",
+    CHECK(strcmp(app.trash, tk_trash) == 0, "the window uses the test's Trash: %s",
           app.trash);
     {
         click(a, view_item_id(index_of("b.txt")), 0);
@@ -2567,8 +2664,7 @@ static void test_window_files(void)
     struct op_report rep;
     report_init(&rep);
     delete_tree(at("win"), &rep, NULL);
-    delete_tree(at("win-trash"), &rep, NULL);
-    CHECK(!exists(at("win")) && !exists(at("win-trash")), "removed the window's folders");
+    CHECK(!exists(at("win")), "removed the window's folder");
 }
 
 /* Shortcuts (fileops/shortcut.c): made, named, listed with their
@@ -2891,6 +2987,42 @@ int files_selftest_case(const char *folder)
     return failures > 100 ? 100 : failures;
 }
 
+/*
+ * The test's own transferk (TR4): published under a name of the test's,
+ * its journals and its Trash in the test's tree, so jobs never touch the
+ * person's. Files' jobs go to it (file_jobs_use_service).
+ */
+static void start_transferk(void)
+{
+    snprintf(tk_name, sizeof tk_name, "files-selftest-%ld", (long)getpid());
+    strlcpy(tk_trash, at("trash"), sizeof tk_trash);
+    char config[FILE_PATH_MAX];
+    strlcpy(config, at("transferk"), sizeof config);
+    const char *argv[] = { "/bin/transferk", "--test-port", tk_name, "--config", config,
+                           "--trash", tk_trash };
+    tk_pid = spawn("/bin/transferk", argv, 7);
+    CHECK(tk_pid > 0, "start a transferk: %s", tk_pid > 0 ? "ok" : error_name((int)tk_pid));
+    if (tk_pid <= 0)
+        return;
+    /* Until it has published its name (a few ms; at most 5 s). */
+    uint64_t until = uptime_ms() + 5000;
+    for (;;) {
+        struct tc_client c;
+        int err = tc_connect_name(&c, tk_name);
+        if (err == 0) {
+            tc_close(&c);
+            break;
+        }
+        if (uptime_ms() >= until) {
+            CHECK(false, "transferk answers: %s", error_name(err));
+            stop_transferk();
+            return;
+        }
+        sleep_ms(10);
+    }
+    file_jobs_use_service(tk_name);
+}
+
 int files_selftest(void)
 {
     snprintf(root, sizeof root, "/tmp/files-selftest-%ld", (long)getpid());
@@ -2903,6 +3035,7 @@ int files_selftest(void)
         delete_tree(root, &r, NULL);
     }
     if (build_tree()) {
+        start_transferk();
         test_listing();
         test_operations();
         test_many();
@@ -2924,7 +3057,9 @@ int files_selftest(void)
     test_drives();
     test_pictures();
 
-    /* Clean up, whatever happened. */
+    /* Clean up, whatever happened (transferk first: it holds a lock in
+     * the tree). */
+    stop_transferk();
     struct op_report r;
     report_init(&r);
     char elsewhere[FILE_PATH_MAX];

@@ -100,13 +100,15 @@ static void job_new(uint8_t who, uint8_t op, uint8_t conflict, uint32_t flags,
     job_new_named(who, op, conflict, flags, dest, src, NULL);
 }
 
-/* The same, with a Restore's name after the source (TR4). */
+/* The same, with the source's name at the destination (a Restore, an
+ * Undo's move; TR4). */
 static void job_new_named(uint8_t who, uint8_t op, uint8_t conflict, uint32_t flags,
                           const char *dest, const char *src, const char *name)
 {
     struct tx_job_new m = { .header = { .type = TX_JOB_NEW, .version = TX_VERSION,
                                         .request = 6 },
-                            .op = op, .conflict = conflict, .flags = flags };
+                            .op = op, .conflict = conflict, .named = name != NULL,
+                            .flags = flags };
     msg(who, 2, &m, sizeof m);
     uint8_t paths[1020] = { 0 };
     struct tx_paths head = { .count = 1 };
@@ -248,6 +250,7 @@ int main(int argc, char **argv)
     files(0, 2, 0, TX_FILTER_TOPS);
     job_new(0, TJ_DELETE, TJ_ASK, TJ_TRASH, "", "/dst/files/x.txt");
     job_new_named(0, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/a/dst", "/a/src", "");
+    job_new_named(0, TJ_MOVE, TJ_ASK, 0, "/b/dst", "/b/src/y.txt", "before.txt");
     ticks(6);
     save(dir);
 

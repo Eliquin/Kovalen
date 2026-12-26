@@ -680,6 +680,13 @@ Trash), Keep both and Skip are chosen per file, in Files or the
 Transfers window. (Today's silent "x (2)" stays only where it is the
 rule: the Trash, Restore, and a copy into its own folder, "x - Copy".)
 
+**A setting since** (owner, 26 December 2026): the person chooses, in
+Settings > Storage > "When a name is taken" (`[files] name_clash` in the
+`system` settings domain, user/include/system_prefs.h): **Ask me** (the
+default: as above) or **Rename** (the copy gets "name (2)", "name (3)"
+... at once, transferk's "keep both"). Files reads it at each paste or
+drop; the desktop will in step 4.
+
 **What transferk gains for it.** Files' own engine does five things;
 transferk did three (copy, move, delete). The Trash ones become flags on
 those ops, so they get the engine's journal, resume, verify and fault
@@ -712,9 +719,9 @@ tx_paths in protocol.h):
 - a `TJ_TRASH` move gives the destination as `""` and transferk puts in
   the person's Trash; no source may be the Trash, in it, or above it;
 - a `TJ_RESTORE` move's sources are each directly in the Trash's
-  `files/`, its destination is not in the Trash, and each name to
-  restore as (after the sources in the shared paths: `count` names, ""
-  for its own) is a plain file name;
+  `files/`, its destination is not in the Trash, and it is `named`:
+  each name to restore as (after the sources in the shared paths:
+  `count` names, "" for its own) is a plain file name;
 - a `TJ_TRASH` delete's sources are each directly in `files/`;
 - only these three: not a copy, not both flags, the moves with "keep
   both". Anything else is refused with `TX_RULE_TRASH` and the reason in
@@ -723,6 +730,13 @@ tx_paths in protocol.h):
 transferk learns the Trash at start (`ts_init`'s `trash_files`, from
 trash.c's `trash_folder`); the folder above `files/` (with `info/`) is
 "the Trash" for these rules.
+
+**Names for any copy or move** (step 3): `tx_job_new.named` (a byte that
+was reserved) says `count` names follow the sources, for a copy or a move
+too, not only a Restore: an Undo moves things back under their old names,
+and a copy into its own folder is "x - Copy". A name that isn't a plain
+file name is refused (`TX_RULE_BAD_PATH`), names on a delete or a Restore
+without them are malformed (`TX_RULE_BAD_MESSAGE`).
 
 **What Files needs back.** Undo needs each pasted or trashed item's final
 name: `TX_FILES` gains `TX_FILTER_TOPS`: the job's top items, each
@@ -761,7 +775,26 @@ folder's selection.
    world, transferk's self-test running the three jobs on Kovalen.
 3. Files on transferk: its jobs.c replaced; the status bar follows the
    job; "N wait for you" opens the Transfers window; Undo from the top
-   items; its self-test against a real transferk in the KTEST.
+   items; its self-test against a real transferk in the KTEST. **Done**
+   (26 December 2026). Files' jobs.c is now transferk's client: it
+   checks first what Files always checked (into itself, onto itself;
+   whether a copy fits), splits the work into one transferk job per
+   source folder (and per destination, for an Undo; `TJ_SOURCES_MAX`
+   sources each), follows each (its progress in the status bar; Esc
+   sends `TX_CANCEL`) until it ends, waits or pauses, and reads its top
+   items into the results Undo and the selection always used. A job that
+   waits for the person or paused: the status bar says "N wait for you
+   in Transfers" (or why it paused), the Transfers window opens (the
+   desktop's `WM_TRANSFER_SHOW`: the window it starts and trusts), and
+   Undo records nothing for it (what it did isn't settled). Without
+   transferk nothing is done and the job says so; there is no second
+   engine. The name-clash setting above. `transferk --trash DIR` (with
+   `--test-port` only) gives a test its own Trash; Files' self-test
+   starts its own transferk with its journals and Trash in the test's
+   tree and runs every job through it (copy, "ask" leaving 2 waiting and
+   the old file untouched, "rename", "x - Copy", move, delete, Trash,
+   Restore into a folder made again, delete in the Trash with its note,
+   Empty Trash, no transferk), plus the window tests.
 4. The desktop's drops and pastes on transferk; its jobs.c removed.
 5. The `transfer` command (`copy|move|delete|list|show`, `--wait`,
    `--json`, `--verify`, `--conflicts=`), and the client library in the

@@ -204,6 +204,9 @@ enum wm_request {
                            only from the transferk this desktop started)   */
     WM_TRANSFER_CONNECT,/* 39: where is transferk? (attach: the asker's
                            port, SEND; no hello needed)                    */
+    WM_TRANSFER_SHOW,   /* 40: open the Transfers window, or bring it to
+                           the front (struct wm_transfer_connect; no hello
+                           needed; TR4)                                    */
 };
 
 struct wm_hello {
@@ -1423,6 +1426,9 @@ _Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
  * transferk sends WM_TRANSFER_PORT without a port every 2 s ("still
  * here?", ignored) and stops when that send fails: the session is over.
  * One transferk per person: it holds a lock on its journal folder.
+ * WM_TRANSFER_SHOW (TR4): Files' "N wait for you" opens the Transfers
+ * window the desktop starts (the window it trusts by pid); it only shows
+ * a window the person can close, so anyone may ask.
  * Who may use the service is transferk's own check, per message
  * (port_receive_who: the person's account only; agents may only look,
  * until TR6), so the desktop hands the port to anyone who asks.

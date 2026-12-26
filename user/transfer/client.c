@@ -146,6 +146,17 @@ int tc_connect_name(struct tc_client *c, const char *name)
     return err;
 }
 
+int tc_show_window(void)
+{
+    int desktop = port_lookup("desktop");
+    if (desktop < 0)
+        return desktop;
+    struct wm_transfer_connect m = { .header = { .type = WM_TRANSFER_SHOW } };
+    int err = port_send(desktop, &m, sizeof m, NO_HANDLE, 0);
+    handle_close(desktop);
+    return err;
+}
+
 int tc_connect(struct tc_client *c)
 {
     int err = start(c);
@@ -240,7 +251,8 @@ int tc_job_new_named(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t
                      const char *dest, const char *const *sources, const char *const *names,
                      uint32_t count, uint64_t *job, struct tx_reply *reply)
 {
-    if (count == 0 || count > TJ_SOURCES_MAX || (names != NULL) != ((flags & TJ_RESTORE) != 0))
+    if (count == 0 || count > TJ_SOURCES_MAX || ((flags & TJ_RESTORE) && names == NULL) ||
+        (names != NULL && op == TJ_DELETE))
         return -EINVAL;
     if (dest == NULL)
         dest = "";
@@ -276,7 +288,7 @@ int tc_job_new_named(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t
     }
     memory_unmap(map);
     struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = op, .conflict = conflict,
-                            .flags = flags };
+                            .named = names != NULL, .flags = flags };
     struct tx_reply r;
     if (reply == NULL)
         reply = &r;

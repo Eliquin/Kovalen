@@ -34,6 +34,11 @@
  * page never sends anyone to another boot entry; when the stick can't be
  * written after all, the kernel's reason is shown.
  *
+ * COPYING AND MOVING (TR4; owner, 26 December 2026)
+ * What a paste or drop does when a name is taken, for Files and the
+ * desktop ([files] name_clash, system_prefs.h): ask (the clashing files
+ * wait in Transfers, the rest are copied) or rename ("name (2)" at once).
+ *
  * DISKS
  * Volumes are what is ON the disks. The disks themselves - partitions,
  * formatting, checking - are the Disks app's: "Open Disks" starts it.
@@ -43,7 +48,7 @@
 #define MAX_VOLUMES 12
 #define REFRESH_MS  3000
 
-enum { ID_DISKS = 1, ID_KEEP, ID_KEEP_ASK_AGAIN };
+enum { ID_DISKS = 1, ID_KEEP, ID_KEEP_ASK_AGAIN, ID_NAME_CLASH };
 
 struct volume {
     char           path[FILE_PATH_MAX];
@@ -332,6 +337,19 @@ static void view(kui_ui *ui)
                   "it too. In the Terminal: 'df' lists the volumes, 'sudo fsck' checks a "
                   "disk.");
 
+    /* What a paste or drop does with a name that is taken. */
+    part_heading(ui, "Copying and moving");
+    part_card_open(ui, "copying");
+    struct system_prefs p;
+    app_system_prefs(&p);
+    static const char *const clashes[] = { "Ask me", "Rename" };
+    part_choices(ui, "When a name is taken",
+                 p.name_clash == SYSTEM_CLASH_RENAME
+                     ? "The copy is named \"name (2)\", \"name (3)\" ... at once"
+                     : "Those files wait in Transfers: Replace, Keep both or Skip, each",
+                 ID_NAME_CLASH, clashes, 2, p.name_clash, true);
+    part_close(ui);
+
     /* The disks themselves: the Disks app. */
     part_heading(ui, "Disks");
     part_card_open(ui, "disks");
@@ -342,8 +360,16 @@ static void view(kui_ui *ui)
 
 static void update(int id, int value, const struct kui_msg *m)
 {
-    (void)value;
     (void)m;
+    if (id == ID_NAME_CLASH && value >= SYSTEM_CLASH_ASK && value <= SYSTEM_CLASH_RENAME) {
+        struct system_prefs p;
+        app_system_prefs(&p);
+        if (p.name_clash != value) {
+            p.name_clash = (uint8_t)value;
+            app_save_system(&p);
+        }
+        return;
+    }
     if (id == ID_DISKS && app_launch("/bin/disks"))
         app_toast(false, "Disks is starting in a window of its own.");
     /* By its full path (K539 final review): a bare name would fall back
@@ -367,7 +393,9 @@ const struct page page_storage = {
                 "Encrypted homes=Keep files on this stick|Keep files=Keep files on this stick|"
                 "Volumes|Free space=Volumes|FAT32=Volumes|df=Volumes|"
                 "Memory disk=Volumes|tmp=Volumes|Open Disks|Partitions=Open Disks|"
-                "Format=Open Disks|Disks=Open Disks",
+                "Format=Open Disks|Disks=Open Disks|When a name is taken|"
+                "Name clash=When a name is taken|Replace=When a name is taken|"
+                "Keep both=When a name is taken|Copying and moving=When a name is taken",
     .icon = ICON_STORAGE,
     .enter = enter,
     .view = view,

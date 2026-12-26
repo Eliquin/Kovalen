@@ -112,21 +112,24 @@ struct tx_job_new {
     struct tx_header header;
     uint8_t  op;                    /* enum tj_op                        */
     uint8_t  conflict;              /* enum tj_conflict (the rule)       */
-    uint16_t reserved;
+    uint8_t  named;                 /* 1: names follow the sources (TR4) */
+    uint8_t  reserved;
     uint32_t flags;                 /* TJ_VERIFY, TJ_TRASH, TJ_RESTORE   */
 };
 
 /* Paths in shared memory: `count` sources after the destination, each a
  * NUL-ended absolute path (TJ_PATH_MAX at most with its NUL), `bytes`
  * bytes of text in all, straight after this header. For a delete the
- * destination is "".
+ * destination is "". With `named` (a copy or move; a Restore must), `count`
+ * names follow: each source's name at the destination, "" its own (an
+ * Undo puts things back under their old names; TR4).
  *
  * The Trash (TR4; docs/TRANSFERS.md 14), only ever the person's own:
  *   TJ_TRASH on a move: the destination is "" (transferk puts the items
  *     in the person's Trash, a note for each); the sources aren't in it.
- *   TJ_RESTORE on a move: every source is directly in the Trash; after
- *     the sources come `count` names, each one's name at the destination
- *     ("" its own). A destination that has gone is made again.
+ *   TJ_RESTORE on a move: every source is directly in the Trash; it is
+ *     `named` (each one's old name). A destination that has gone is made
+ *     again.
  *   TJ_TRASH on a delete: every source is directly in the Trash (Empty
  *     Trash); the notes go with them.
  * Anything else: -EINVAL, TX_RULE_TRASH; no Trash at all: -ENOENT,

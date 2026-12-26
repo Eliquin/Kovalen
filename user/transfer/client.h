@@ -39,13 +39,16 @@ int  tc_connect(struct tc_client *c);
 /* The same through a published test name (transferk --test-port). */
 int  tc_connect_name(struct tc_client *c, const char *name);
 void tc_close(struct tc_client *c);
+/* Ask the desktop to open the Transfers window (or raise it). (TR4) */
+int  tc_show_window(void);
 
 /* A job: `dest` ("" or NULL for TJ_DELETE) and `count` sources. */
 int  tc_job_new(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags,
                 const char *dest, const char *const *sources, uint32_t count,
                 uint64_t *job, struct tx_reply *reply);
-/* The same, with `names`: a Restore's name for each source at the
- * destination ("" its own; required with TJ_RESTORE, else NULL). Move to
+/* The same, with `names`: each source's name at the destination ("" its
+ * own; required with TJ_RESTORE; for a copy or move optional (NULL), an
+ * Undo putting things back under their old names). Move to
  * Trash: TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, `dest` NULL (the person's
  * Trash). Empty Trash: TJ_DELETE with TJ_TRASH (struct tx_paths). (TR4) */
 int  tc_job_new_named(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags,

@@ -290,6 +290,14 @@ bool transfers_message(int64_t pid, const void *data, size_t size, int handle)
             handle_close(handle);
         return true;
     }
+    if (h->type == WM_TRANSFER_SHOW) {
+        const struct wm_transfer_connect *m = data;
+        if (size == sizeof *m && m->reserved[0] == 0 && m->reserved[1] == 0)
+            transfers_open_window();
+        if (handle >= 0)
+            handle_close(handle);
+        return true;
+    }
     if (h->type == WM_TRANSFER_CONNECT) {
         const struct wm_transfer_connect *m = data;
         if (size == sizeof *m && m->reserved[0] == 0 && m->reserved[1] == 0 && handle >= 0)

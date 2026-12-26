@@ -1657,7 +1657,7 @@ static int trash_job(struct prog *p, uint8_t op, uint8_t conflict, uint32_t flag
     head.bytes = (uint32_t)(used - sizeof head);
     memcpy(buf, &head, sizeof head);
     struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = op, .conflict = conflict,
-                            .flags = flags };
+                            .named = names != NULL, .flags = flags };
     int err = ask(p, &m, sizeof m, new_shm(buf, used));
     if (getenv("TX_DEBUG") != NULL && err != 0)
         fprintf(stderr, "trash_job: %d rule %u \"%s\"\n", err, last.rule, last.text);
@@ -1718,8 +1718,13 @@ static void test_trash_rules_in_service(void)
                                   NULL)));
     CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH | TJ_RESTORE, "", one,
                                   ok_name, 1, 0, NULL)));
-    CHECK(trash_refused(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_RESTORE, "", in_trash, ok_name, 1,
-                                  0, NULL)));
+    CHECK(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_RESTORE, "", in_trash, ok_name, 1, 0, NULL) ==
+              -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);     /* names on a delete */
+    CHECK(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_RESTORE, "", in_trash, NULL, 1, 0, NULL) ==
+              -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);     /* a Restore unnamed */
+    /* A Restore without its names. */
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", in_trash, NULL, 1, 0, NULL) ==
+              -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
     CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_ASK, TJ_TRASH, "", one, NULL, 1, 0, NULL)));
     CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_REPLACE, TJ_RESTORE, "/src", in_trash,
                                   ok_name, 1, 0, NULL)));
@@ -1748,8 +1753,12 @@ static void test_trash_rules_in_service(void)
                                   ok_name, 1, 0, NULL)));
     const char *bad_names[][1] = { { "a/b" }, { ".." }, { "." } };
     for (int i = 0; i < 3; i++)
-        CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", in_trash,
-                                      bad_names[i], 1, 0, NULL)));
+        CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", in_trash, bad_names[i],
+                        1, 0, NULL) == -EINVAL && last.rule == TX_RULE_BAD_PATH);
+    /* ... and on a plain move too (an Undo's names). */
+    const char *movable[] = { "/src/x.txt" };
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, 0, "/src/photos", movable, bad_names[0], 1, 0,
+                    NULL) == -EINVAL && last.rule == TX_RULE_BAD_PATH);
     /* A Restore's names missing: the list is malformed. */
     CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", in_trash, ok_name, 1, 2,
                     NULL) == -EINVAL && last.rule == TX_RULE_BAD_PATH);

@@ -1004,13 +1004,9 @@ static const char *trash_rules(const struct ts_service *s, const struct tx_job_n
             return "Only items in your Trash can be restored or deleted from it.";
         }
     }
-    if (flags & TJ_RESTORE) {
-        if (at_or_below(dest, s->trash_root))
-            return "Items can't be restored into the Trash.";
-        for (uint32_t i = 0; i < count; i++)
-            if (names[i][0] != '\0' && !tj_name_ok(names[i]))
-                return "A name to restore as isn't a plain file name.";
-    }
+    if ((flags & TJ_RESTORE) && at_or_below(dest, s->trash_root))
+        return "Items can't be restored into the Trash.";
+    (void)names;
     return NULL;
 }
 
@@ -1019,7 +1015,8 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
 {
     uint32_t rq = m->header.request;
     if (m->op < TJ_COPY || m->op > TJ_DELETE || m->conflict > TJ_SKIP ||
-        (m->flags & ~TJ_FLAGS_KNOWN) != 0 || m->reserved != 0) {
+        (m->flags & ~TJ_FLAGS_KNOWN) != 0 || m->reserved != 0 || m->named > 1 ||
+        (m->named && m->op == TJ_DELETE) || (!m->named && (m->flags & TJ_RESTORE))) {
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown operation, rule or option.");
         return;
     }
@@ -1046,10 +1043,9 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         return;
     }
     const char *p = text + sizeof head, *end = p + head.bytes;
-    /* The destination, the sources, and a Restore's names after them. */
-    bool restore = (m->flags & TJ_RESTORE) != 0;
+    /* The destination, the sources, and their names after them. */
     static const char *paths[2 * TJ_SOURCES_MAX + 1];    /* (main thread only) */
-    uint32_t strings = restore ? 2 * head.count + 1 : head.count + 1;
+    uint32_t strings = m->named ? 2 * head.count + 1 : head.count + 1;
     for (uint32_t i = 0; i < strings; i++) {
         const char *nul = memchr(p, '\0', (size_t)(end - p));
         if (nul == NULL || (size_t)(nul - p) >= TJ_PATH_MAX) {
@@ -1060,7 +1056,13 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         paths[i] = p;
         p = nul + 1;
     }
-    const char *const *names = restore ? paths + 1 + head.count : NULL;
+    const char *const *names = m->named ? paths + 1 + head.count : NULL;
+    for (uint32_t i = 0; names != NULL && i < head.count; i++)
+        if (names[i][0] != '\0' && !tj_name_ok(names[i])) {
+            free(text);
+            refuse(s, c, rq, -EINVAL, TX_RULE_BAD_PATH, "A name to give isn't a plain file name.");
+            return;
+        }
     bool to_trash = m->op == TJ_MOVE && (m->flags & TJ_TRASH);
     const char *dest = m->op == TJ_DELETE ? "/" : to_trash ? s->trash_files : paths[0];
     if ((m->flags & (TJ_TRASH | TJ_RESTORE)) && s->trash_files[0] == '\0') {

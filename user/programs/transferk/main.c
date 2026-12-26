@@ -21,9 +21,10 @@
  *
  * Usage:
  *   transferk                       as the desktop starts it
- *   transferk --test-port NAME [--config DIR]
+ *   transferk --test-port NAME [--config DIR] [--trash DIR]
  *                                   for tests: publish NAME (instead of
- *                                   telling the desktop), journals in DIR
+ *                                   telling the desktop), journals in DIR,
+ *                                   the Trash at DIR (Files' self-test)
  *   transferk --selftest            a copy through the whole service
  */
 #include "kovalen.h"
@@ -323,7 +324,7 @@ static const struct ts_os the_os = {
 
 /* -------------------------------------------------------------- set up -- */
 
-static int set_up(const char *dir)
+static int set_up(const char *dir, const char *trash)
 {
     memset(&st, 0, sizeof st);         /* an all-zero mutex is unlocked */
     st.instance = -1;
@@ -350,7 +351,11 @@ static int set_up(const char *dir)
     }
     /* The Trash for replaced files (owner's choice); without one (no
      * home: a test account) a replace replaces in one step. */
-    if (trash_folder(st.trash) < 0 || trash_prepare(st.trash) < 0) {
+    if (trash != NULL && (strlen(trash) >= sizeof st.trash || trash[0] != '/'))
+        return -EINVAL;
+    if (trash != NULL)
+        snprintf(st.trash, sizeof st.trash, "%s", trash);
+    if ((trash == NULL && trash_folder(st.trash) < 0) || trash_prepare(st.trash) < 0) {
         program_log(LOG_INFO, "transferk: no Trash; replaced files are not kept");
         st.trash[0] = '\0';
     }
@@ -504,7 +509,8 @@ static int selftest_job(struct ts_service *s, int svc, int mine, uint32_t reques
         return -ENOMEM;
     struct tx_job_new jn = { .header = { .type = TX_JOB_NEW, .version = TX_VERSION,
                                          .request = request },
-                             .op = op, .conflict = conflict, .flags = flags };
+                             .op = op, .conflict = conflict, .named = names != NULL,
+                             .flags = flags };
     int err = port_send(svc, &jn, sizeof jn, shm, RIGHT_READ);
     handle_close(shm);
     if (err < 0 || !pump(s, svc, mine, request, 2000))
@@ -581,13 +587,12 @@ static int selftest(void)
     CHECK(dir_create(p) == 0, "dst/src");
     snprintf(p, sizeof p, "%s/src/b.txt", dst);
     CHECK(write_file(p, "old") == 0, "the conflict");
-    CHECK(set_up(cfg) == 0, "set up");
-    /* A Trash of its own, in the test's folder: nothing of the person's
-     * is touched. */
+    /* A Trash of its own, in the test's folder (as --trash gives): nothing
+     * of the person's is touched. */
     char trash[FILE_PATH_MAX], trash_files[FILE_PATH_MAX];
     snprintf(trash, sizeof trash, "%s/Trash", root);
-    CHECK(trash_prepare(trash) == 0 && trash_files_folder(trash, trash_files) == 0, "a Trash");
-    snprintf(st.trash, sizeof st.trash, "%s", trash);
+    CHECK(set_up(cfg, trash) == 0 && strcmp(st.trash, trash) == 0, "set up");
+    CHECK(trash_files_folder(trash, trash_files) == 0, "a Trash");
 
     struct account_entry me;
     CHECK(identity(&me) == 0, "identity");
@@ -734,25 +739,28 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return selftest();
-    const char *test_name = NULL, *config = CONFIG_DEFAULT;
+    const char *test_name = NULL, *config = CONFIG_DEFAULT, *trash = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--test-port") == 0 && i + 1 < argc)
             test_name = argv[++i];
         else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc)
             config = argv[++i];
+        else if (strcmp(argv[i], "--trash") == 0 && i + 1 < argc)
+            trash = argv[++i];
         else {
-            printf("usage: transferk [--test-port NAME [--config DIR]] | --selftest\n");
+            printf("usage: transferk [--test-port NAME [--config DIR] [--trash DIR]] | "
+                   "--selftest\n");
             return 2;
         }
     }
-    if (config != (const char *)CONFIG_DEFAULT && test_name == NULL) {
-        printf("transferk: --config is for tests (with --test-port)\n");
+    if ((config != (const char *)CONFIG_DEFAULT || trash != NULL) && test_name == NULL) {
+        printf("transferk: --config and --trash are for tests (with --test-port)\n");
         return 2;
     }
     struct account_entry me;
     int err = identity(&me);
     if (err == 0)
-        err = set_up(config);
+        err = set_up(config, trash);
     if (err == -EBUSY) {
         program_log(LOG_INFO, "transferk: another transferk serves %s", config);
         return 3;

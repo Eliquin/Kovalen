@@ -454,15 +454,17 @@ static void test_system_prefs(void)
     p.date_format = SYSTEM_DATE_YMD;
     p.temperature = SYSTEM_TEMP_FAHRENHEIT;
     p.agent_requests = SYSTEM_AGENTS_NEVER;
+    p.name_clash = SYSTEM_CLASH_RENAME;
     CHECK_EQ(system_prefs_write(st, &p), 0);
     system_prefs_read(st, &back);
     CHECK(memcmp(&p, &back, sizeof p) == 0);
     CHECK(strcmp(settings_get_string(st, "appearance", "accent", ""), "graphite") == 0);
     CHECK(strcmp(settings_get_string(st, "regional", "week_start", ""), "sunday") == 0);
+    CHECK(strcmp(settings_get_string(st, "files", "name_clash", ""), "rename") == 0);
 
     /* each bad field refused, and nothing of it written */
-    struct system_prefs bad[8];
-    for (int i = 0; i < 8; i++)
+    struct system_prefs bad[9];
+    for (int i = 0; i < 9; i++)
         bad[i] = d;
     bad[0].theme = 3;
     bad[1].light_from = 24;
@@ -472,7 +474,8 @@ static void test_system_prefs(void)
     bad[5].week_start = 2;
     bad[6].date_format = 3;
     bad[7].agent_requests = 2;
-    for (int i = 0; i < 8; i++) {
+    bad[8].name_clash = 2;
+    for (int i = 0; i < 9; i++) {
         CHECK_EQ(system_prefs_write(st, &bad[i]), -EINVAL);
         system_prefs_read(st, &back);
         CHECK(memcmp(&p, &back, sizeof p) == 0);

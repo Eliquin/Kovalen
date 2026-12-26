@@ -43,6 +43,8 @@ void system_prefs_read(struct settings *s, struct system_prefs *p)
                           SYSTEM_TEMP_CELSIUS);
     p->agent_requests = pick(s, "agents", "requests", system_agent_requests_names, 2,
                              SYSTEM_AGENTS_ASK);
+    p->name_clash = pick(s, "files", "name_clash", system_name_clash_names, 2,
+                         SYSTEM_CLASH_ASK);
 }
 
 /* The index of `day` (an ISO weekday) in system_week_start_days; 0
@@ -65,7 +67,7 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
         system_prefs_text_size(p->text_size) != p->text_size ||
         system_week_start_days[week_start_index(p->week_start)] != p->week_start ||
         p->date_format > SYSTEM_DATE_YMD || p->temperature > SYSTEM_TEMP_FAHRENHEIT ||
-        p->agent_requests > SYSTEM_AGENTS_NEVER)
+        p->agent_requests > SYSTEM_AGENTS_NEVER || p->name_clash > SYSTEM_CLASH_RENAME)
         return -EINVAL;
     int err = 0;
 #define PUT(call) do { int e_ = (call); if (e_ < 0 && err == 0) err = e_; } while (0)
@@ -86,6 +88,7 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
                             system_temperature_names[p->temperature]));
     PUT(settings_set_string(s, "agents", "requests",
                             system_agent_requests_names[p->agent_requests]));
+    PUT(settings_set_string(s, "files", "name_clash", system_name_clash_names[p->name_clash]));
 #undef PUT
     return err;
 }
@@ -105,4 +108,13 @@ void system_choices_load(struct system_choices *out)
     }
     out->serial = 0;
     system_prefs_resolve(&p, hour, out);
+}
+
+uint8_t system_name_clash_load(void)
+{
+    struct system_prefs p;
+    struct settings *s = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_prefs_read(s, &p);           /* NULL reads as the defaults */
+    settings_close(s);
+    return p.name_clash;
 }
