@@ -68,7 +68,13 @@
  *  - A keyboard or mouse report that ends in an error (a STALL, a
  *    transaction error) gets its endpoint recovered and the next report
  *    queued again; more than ten errors in a second and the endpoint is
- *    given up (before G6, the first error stopped it for good).
+ *    given up (before G6, the first error stopped it for good). While its
+ *    ring is being moved, events for it are ignored (K18).
+ *  - What a device controls - every transfer's completion code and
+ *    residual length, at any time - is fuzzed in the kernel tests by an
+ *    event storm on the pretend controller (xhci_test.c, K18): disks,
+ *    keyboards and cameras, also with what only a broken controller would
+ *    write.
  *  - A camera's isochronous stream (CAMERAS, below) never ends on a
  *    transfer error: a lost service interval is counted and the picture
  *    it belonged to thrown away. An endpoint that halted or went to its
@@ -329,6 +335,8 @@ struct ring {
 struct hid_endpoint {
     bool        active;
     bool        needs_recovery;         /* a report ended in an error      */
+    bool        recovering;             /* recover_hid is moving its ring:
+                                           its events are stale (K18)      */
     uint32_t    error_code;             /* ...this completion code         */
     uint32_t    errors;                 /* in the current second           */
     uint64_t    error_window_ms;        /* when that second began          */
@@ -1025,7 +1033,7 @@ static void handle_event(struct xhci *x, const struct trb *ev)
     }
     for (size_t i = 0; i < d->hid_count; i++) {
         struct hid_endpoint *e = &d->hid[i];
-        if (!e->active || e->dci != dci || e->needs_recovery)
+        if (!e->active || e->dci != dci || e->needs_recovery || e->recovering)
             continue;
         ring_settled(&e->ring);         /* its one transfer is over */
         if (code == CC_SUCCESS || code == CC_SHORT) {
@@ -2753,10 +2761,17 @@ static void recover_hid(struct xhci *x)
                 changed = true;
                 continue;
             }
-            if (!recover_endpoint(x, d, e->dci, &e->ring))
-                break;                  /* broken: retire_broken forgets it */
-            if (e->error_code == CC_STALL)
+            /* The commands below wait for events and handle the others
+             * meanwhile (wait_event): one for this endpoint now names the
+             * ring being moved past, so it is ignored - acted on, it would
+             * queue a report beside the one queued below (K18's storm). */
+            e->recovering = true;
+            bool recovered = recover_endpoint(x, d, e->dci, &e->ring);
+            if (recovered && e->error_code == CC_STALL)
                 control(x, d, 0x02, 1, 0, e->address, 0);  /* CLEAR_FEATURE(HALT) */
+            e->recovering = false;
+            if (!recovered)
+                break;                  /* broken: retire_broken forgets it */
             if (!d->broken)
                 queue_report(x, d, e);
         }
@@ -3728,6 +3743,38 @@ void xhci_test_fake_break_camera(struct xhci *x)
         x->devices[0].broken = true;
     retire_broken(x);
     publish_devices(x);
+    mutex_unlock(&x->lock);
+}
+
+int xhci_test_fake_storage_command(struct xhci *x, const uint8_t *cdb, uint8_t cdb_length,
+                                   bool in, void *data, uint32_t length, uint32_t *actual)
+{
+    mutex_lock(&x->lock);
+    struct usb_storage *s = x->test_storage;
+    mutex_unlock(&x->lock);
+    if (s == NULL)
+        return -ENODEV;
+    return storage_command(s, cdb, cdb_length, in, data, length, actual);
+}
+
+void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32])
+{
+    memset(phys, 0, 32 * sizeof phys[0]);
+    mutex_lock(&x->lock);
+    const struct usb_device *d = &x->devices[0];
+    if (d->used) {
+        if (d->ep0.trbs != NULL)
+            phys[1] = d->ep0.phys;
+        if (d->msc) {
+            phys[d->bulk_in.dci & 31] = d->bulk_in.ring.phys;
+            phys[d->bulk_out.dci & 31] = d->bulk_out.ring.phys;
+        }
+        for (size_t i = 0; i < d->hid_count; i++)
+            if (d->hid[i].ring.trbs != NULL)
+                phys[d->hid[i].dci & 31] = d->hid[i].ring.phys;
+        if (d->stream.dci != 0 && d->stream.ring.trbs != NULL)
+            phys[d->stream.dci & 31] = d->stream.ring.phys;
+    }
     mutex_unlock(&x->lock);
 }
 

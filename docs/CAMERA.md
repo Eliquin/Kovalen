@@ -289,6 +289,13 @@ QEMU has no USB video device, so the camera is tested on fakes:
   `a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt` (a TRB
   Error naming the Link TRB or no TRB, a halt with no event, no physical
   address kept, a failed start keeping the counts).
+- **The event storm (K18)**: `a_usb_camera_survives_a_storm_of_hostile_transfer_events`
+  (and the same for a disk and a keyboard) - the pretend controller
+  writes hostile Transfer Events (any code, residuals up to 0xFFFFFF,
+  pointing at the transfer in flight, stale TRBs, the Link TRB or nothing;
+  then also other types, slots and pointers) into the real event ring
+  while the stream runs. Checked: no transfer past its size, no picture
+  past its slot, the ring never overrun, everything freed.
 - **KTESTs in `uvc_parse_test.c`**: descriptors (good and lying), probe
   round trips in all three UVC versions, and the payload assembler.
 - **Fuzzer `uvc`** (`make fuzz-drivers-uvc`; in `fuzz-check-drivers`):

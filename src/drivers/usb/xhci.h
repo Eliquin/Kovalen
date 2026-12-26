@@ -154,6 +154,15 @@ void xhci_test_fake_unplug(struct xhci *x);
  * would lead to. */
 void xhci_test_fake_break_camera(struct xhci *x);
 
+/* K18, the event storm (xhci_test.c): the fake disk's SCSI command as
+ * msc.c would send it (storage_command: 0 passed, 1 failed, -EIO,
+ * -ENODEV); and the physical address of the device's ring at each
+ * context index (0 where it has none), so that hostile events can name
+ * TRBs on them. */
+int  xhci_test_fake_storage_command(struct xhci *x, const uint8_t *cdb, uint8_t cdb_length,
+                                    bool in, void *data, uint32_t length, uint32_t *actual);
+void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32]);
+
 /* Where in a DMA run of `room` bytes at physical `phys` a buffer of
  * `want` bytes (at most 64 KiB) starts so that it crosses no 64 KiB
  * boundary (one Data TRB, xHCI 6.4.1): its offset, or SIZE_MAX if none
