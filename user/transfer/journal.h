@@ -1,0 +1,225 @@
+/*
+ * journal.h - a transfer job's list of files and the record of what
+ * happened to each, as kept on the disk (docs/TRANSFERS.md, section 4).
+ *
+ * Pure C: no system calls. The engine (engine.c) does the reading and
+ * writing of the file; this part holds the job in memory, turns every
+ * change into one line of text (the journal record), and reads a journal
+ * back - as hostile input, since the file sits in the person's home and
+ * can be anything after a crash, a bad disk or someone's editing. The
+ * host test (tests/host/transfer_test.c) and the fuzzer
+ * (tools/fuzz/transfer) build it as it is.
+ *
+ * THE JOB IN MEMORY
+ * A job is a list of sources (absolute paths), one destination folder,
+ * what to do, and its items: every file, folder and link the job
+ * touches, found by walking the sources. Items are kept as a tree - each
+ * holds its parent's id and its own name - so a million items with long
+ * paths cost tens of megabytes, not hundreds. Ids are dense (0, 1, 2...)
+ * and a parent's id is always smaller than its children's: walking the
+ * list in id order meets every folder before what is in it.
+ *
+ * Each item has two names: the one it has at the source and the one it
+ * gets at the destination - the same unless "keep both" gave the copy
+ * a new name ("photo (2).jpg").
+ *
+ * THE RECORDS (one per line; fields separated by one space; text fields
+ * last or escaped, see below)
+ *   KTJ 1                                  first line: what and which version
+ *   job OP CONFLICT FLAGS ID DEST          once, second
+ *   src PATH                               a source, in order (index 0, 1, ...)
+ *   item PARENT TOP KIND SIZE MTIME NAME   the next item (its id is the count so
+ *                                          far); PARENT 4294967295 = a top item
+ *   walked                                 every item is listed
+ *   done ID FLAGS                          finished (TJ_DONE_* flags)
+ *   aside ID REASON ERROR                  set aside for the person
+ *   decide ID DECISION                     the person's choice for it
+ *   name ID NAME                           its name at the destination changed
+ *   end STATE                              the job ended (finished / cancelled)
+ *
+ * Text (paths and names) is escaped: every byte below '!' (space and
+ * control characters, newline included), '%' and DEL becomes %XX. So a
+ * name with a newline in it (ext4 allows one) can't break a record.
+ *
+ * READING ONE BACK (tj_replay). Every rule is checked: the first two
+ * lines, numbers in range, ids that exist, parents that are folders of
+ * the same source, names that are names (not "", ".", "..", no '/'),
+ * paths that are absolute and canonical. A last line without its newline
+ * is what a power cut leaves: it is ignored (tj_replay says so). Anything
+ * else wrong refuses the whole journal with the line's number - a job
+ * is never resumed from a guess.
+ */
+#ifndef TRANSFER_JOURNAL_H
+#define TRANSFER_JOURNAL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define TJ_PATH_MAX      256            /* FILE_PATH_MAX, with its '\0'     */
+#define TJ_NAME_MAX      256            /* FILE_NAME_MAX, with its '\0'     */
+#define TJ_SOURCES_MAX   4096
+#define TJ_ITEMS_MAX     1000000u       /* a bigger job is refused, in parts */
+#define TJ_POOL_MAX      (96u << 20)    /* bytes of names, at most          */
+#define TJ_NONE          UINT32_MAX     /* "no parent": a top item          */
+/* The longest record: "item" and six numbers, then a name of 255 bytes
+ * escaped (3 bytes each), with room to spare. */
+#define TJ_LINE_MAX      1024
+
+enum tj_op { TJ_COPY = 1, TJ_MOVE = 2, TJ_DELETE = 3 };
+
+/* What to do when a name is already taken at the destination. */
+enum tj_conflict {
+    TJ_ASK = 0,                         /* set it aside for the person      */
+    TJ_KEEP_BOTH = 1,                   /* the copy gets a free name "x (2)" */
+    TJ_REPLACE_OLDER = 2,               /* replace if the source is newer, else skip */
+    TJ_REPLACE = 3,                     /* replace a file (never a folder)  */
+    TJ_SKIP = 4,                        /* leave what is there              */
+};
+
+/* Job flags. */
+#define TJ_VERIFY        (1u << 0)      /* read copies back (TR5)           */
+#define TJ_FLAGS_KNOWN   TJ_VERIFY
+
+enum tj_kind { TJ_FILE = 1, TJ_DIR = 2, TJ_LINK = 3 };
+
+enum tj_state {
+    TJ_WAITING = 0,                     /* to do (again, after a decision)  */
+    TJ_DONE = 1,                        /* finished: see its TJ_DONE_* flags */
+    TJ_ASIDE = 2,                       /* waits for the person             */
+};
+
+/* How an item was finished (several may be set). */
+#define TJ_DONE_CREATED   (1u << 0)     /* the job made it new              */
+#define TJ_DONE_REPLACED  (1u << 1)     /* it replaced a file that was there */
+#define TJ_DONE_SKIPPED   (1u << 2)     /* left alone (a rule or a decision) */
+#define TJ_DONE_MERGED    (1u << 3)     /* a folder that was there already  */
+#define TJ_DONE_MOVED     (1u << 4)     /* a move: the source is gone       */
+#define TJ_DONE_FOUND     (1u << 5)     /* already there whole (a resume)   */
+#define TJ_DONE_DELETED   (1u << 6)     /* a delete job removed it          */
+#define TJ_DONE_KNOWN     0x7Fu
+
+/* Why an item was set aside. */
+enum tj_reason {
+    TJ_REASON_NONE = 0,
+    TJ_REASON_CONFLICT = 1,             /* the name is taken at the destination */
+    TJ_REASON_ERROR = 2,                /* an error that won't pass by itself */
+    TJ_REASON_RETRIES = 3,              /* an error that came back 3 times  */
+    TJ_REASON_TOO_BIG = 4,              /* more than the destination can hold in one file */
+    TJ_REASON_GONE = 5,                 /* the source is no longer there    */
+    TJ_REASON_MAX = 5,
+};
+
+/* The person's choice for an item set aside. */
+enum tj_decision {
+    TJ_DECIDE_NONE = 0,
+    TJ_DECIDE_RETRY = 1,
+    TJ_DECIDE_REPLACE = 2,
+    TJ_DECIDE_KEEP_BOTH = 3,
+    TJ_DECIDE_SKIP = 4,
+    TJ_DECIDE_MAX = 4,
+};
+
+enum tj_end { TJ_END_FINISHED = 1, TJ_END_CANCELLED = 2 };
+
+struct tj_item {
+    uint32_t parent;                    /* TJ_NONE for a top item           */
+    uint32_t top;                       /* which source it came from        */
+    uint32_t name;                      /* in the pool: at the source       */
+    uint32_t dest_name;                 /* in the pool: at the destination  */
+    uint64_t size;                      /* bytes (files), as the walk saw it */
+    int64_t  mtime;                     /* seconds, as the walk saw it      */
+    uint8_t  kind;                      /* enum tj_kind                     */
+    uint8_t  state;                     /* enum tj_state                    */
+    uint8_t  reason;                    /* enum tj_reason, while aside      */
+    uint8_t  decision;                  /* enum tj_decision, pending        */
+    uint8_t  done;                      /* TJ_DONE_* flags                  */
+    uint8_t  tries;                     /* passing errors so far (not kept) */
+    int16_t  error;                     /* the error (positive errno)       */
+};
+
+/* Records waiting to be written: the engine appends them to the file. */
+struct tj_out {
+    char   *data;
+    size_t  size, capacity;
+    unsigned records;                   /* lines in `data`                  */
+    bool    failed;                     /* out of memory: a record was lost */
+};
+
+struct tj_job {
+    uint8_t  op, conflict;
+    uint32_t flags;
+    uint64_t id;                        /* the job's number (its file name) */
+    char     dest[TJ_PATH_MAX];
+    char   (*sources)[TJ_PATH_MAX];
+    uint32_t source_count, source_capacity;
+    struct tj_item *items;
+    uint32_t count, capacity;
+    char    *pool;                      /* names, each with its '\0'        */
+    uint32_t pool_size, pool_capacity;
+    bool     walked;
+    uint8_t  ended;                     /* enum tj_end, or 0                */
+    bool     recording;                 /* changes go to `out` as records   */
+    struct tj_out out;
+    /* Counts kept up to date by every change. */
+    uint32_t waiting, done, aside;
+};
+
+/* A new, empty job: no sources, no items. Records its first two lines
+ * (when `record`). 0 or -EINVAL (an unknown op, rule or flag; `dest` not
+ * absolute and canonical) / -ENOMEM. */
+int  tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t flags,
+             uint64_t id, const char *dest, bool record);
+void tj_free(struct tj_job *j);
+
+/* Changes; each records itself when the job records. -EINVAL for an id
+ * out of range, a parent that isn't a folder of the same source, a name
+ * that isn't one, a state change that makes no sense (done twice);
+ * -E2BIG past TJ_SOURCES_MAX / TJ_ITEMS_MAX / TJ_POOL_MAX; -ENOMEM. */
+int  tj_add_source(struct tj_job *j, const char *path);
+int  tj_add_item(struct tj_job *j, uint32_t parent, uint32_t top, enum tj_kind kind,
+                 uint64_t size, int64_t mtime, const char *name, uint32_t *id_out);
+int  tj_set_walked(struct tj_job *j);
+int  tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags);
+int  tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error);
+int  tj_set_decision(struct tj_job *j, uint32_t id, enum tj_decision decision);
+int  tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name);
+int  tj_set_end(struct tj_job *j, enum tj_end end);
+/* Forget every item (a walk that was cut short is done again). Not a
+ * record: the journal is written whole afterwards (tj_write_all). */
+void tj_clear_items(struct tj_job *j);
+
+/* An item's names. */
+const char *tj_name(const struct tj_job *j, uint32_t id);
+const char *tj_dest_name(const struct tj_job *j, uint32_t id);
+
+/* The item's full path at the source (its source's folder, then the
+ * source names) or at the destination (the destination folder, then the
+ * destination names). 0 or -ENAMETOOLONG (never a cut-off path) /
+ * -EINVAL (no such item). */
+int  tj_source_path(const struct tj_job *j, uint32_t id, char *out, size_t size);
+int  tj_dest_path(const struct tj_job *j, uint32_t id, char *out, size_t size);
+
+/* Read a journal's bytes into `j` (which tj_replay sets up itself: no
+ * tj_init before it). 0, with *truncated set when a last line without its
+ * newline was ignored; -EINVAL with *bad_line (1 = the first) for
+ * anything else wrong; -E2BIG, -ENOMEM. On failure `j` holds nothing (no
+ * tj_free needed). The job does not record afterwards until the caller
+ * sets `recording`. */
+int  tj_replay(struct tj_job *j, const char *data, size_t size, bool *truncated,
+               uint32_t *bad_line);
+
+/* The whole job as records, from its first line on, into j->out
+ * (emptied first): what a journal is rewritten with when it is made
+ * smaller, or when a resumed job starts a new one. 0 or -ENOMEM. */
+int  tj_write_all(struct tj_job *j);
+
+/* Empty j->out (after its records were written). */
+void tj_out_clear(struct tj_job *j);
+
+/* Is `name` one name a file can have ("" "." ".." and '/' are not;
+ * shorter than TJ_NAME_MAX)? Is `path` absolute and canonical? */
+bool tj_name_ok(const char *name);
+bool tj_path_ok(const char *path);
+
+#endif

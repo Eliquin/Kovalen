@@ -151,6 +151,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/kui/*.c)) \
                     build/user/kui/run/kovalen.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/fileops/*.c)) \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/transfer/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
 USER_LIB         := build/user/libkovalen.a
 # A program is either one file (user/programs/hello.c) or, when it is big,
@@ -435,6 +436,12 @@ build/user/kui/%.o: user/kui/%.c GNUmakefile
 # Files' core (paths, listings, copying, the Trash, drag and drop rules),
 # shared with the desktop: user/fileops/fileops.h.
 build/user/fileops/%.o: user/fileops/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+# The transfer engine (docs/TRANSFERS.md): jobs, the journal, the rules.
+build/user/transfer/%.o: user/transfer/%.c GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
@@ -1069,6 +1076,22 @@ build/host/shortcut_test: tests/host/shortcut_test.c user/fileops/shortcut_text.
 shortcut-host-test: build/host/shortcut_test
 	@printf '==> host check: '; build/host/shortcut_test
 host-tests: shortcut-host-test
+
+# The transfer engine's pure parts (user/transfer/journal.c, policy.c)
+# with the sanitizers: the job and its paths, records written and read
+# back, journals cut by a power cut or made hostile, every rule.
+build/host/transfer_test: tests/host/transfer_test.c user/transfer/journal.c \
+                          user/transfer/policy.c user/transfer/journal.h \
+                          user/transfer/policy.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -iquote user -Wall -Wextra -Werror -DTRANSFER_HOST \
+	    $(HOST_SANITIZE) tests/host/transfer_test.c user/transfer/journal.c \
+	    user/transfer/policy.c -o $@
+.PHONY: transfer-host-test
+transfer-host-test: build/host/transfer_test
+	@printf '==> host check: '; build/host/transfer_test
+host-tests: transfer-host-test
 
 # app.conf (user/lib/appconf.c) with the sanitizers: the keys, their
 # defaults and refusals, and the `category` line the Open > menu reads.
