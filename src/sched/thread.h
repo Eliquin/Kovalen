@@ -94,6 +94,9 @@ struct thread {
 
     uint64_t           id;
     char               name[THREAD_NAME_MAX];
+    /* > 0 while it reads a FILE_FROM_MEDIA file (fs/vfs.c, K4): its block
+     * reads go around the cache, and its block writes are refused. */
+    uint32_t           reads_from_media;
     enum thread_state  state;
     int                exit_code;
 

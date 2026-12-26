@@ -106,11 +106,9 @@ read-only). Links are copied as links, never followed.
 reading). After the destination's file is synced, it is read back and
 its checksum compared. The checksum is BLAKE2b (fast; the kernel already
 uses it for the boot files; the reference code is CC0/Apache-2.0).
-**Open point for TR5:** reading back through Kovalen's page cache would
-only compare RAM with RAM. The read-back must come from the disk itself.
-That needs either a way to drop one file's cached pages, or an uncached
-read flag. Either is a small, new kernel surface, and it goes to the
-owner with its reason before it is added.
+The read-back must come from the disk itself, not from Kovalen's caches
+(that would only compare RAM with RAM): it opens the copy with
+`FILE_FROM_MEDIA` (K4, section 11).
 
 **Cancel and undo.** Cancelling a job asks whether to keep what is done
 or to remove what this job made. The history keeps enough to undo a
@@ -257,5 +255,11 @@ The owner also decides whether a replaced file goes to the Trash.
   `vfs_rename_beneath`). Each name is checked again under the volume's
   lock. A replace never follows a link at the target. The engine opens
   the destination folder once and does all its work below it.
+- **K4** (`FILE_FROM_MEDIA`, abi/file.h): an open for reading only whose
+  reads skip the page cache. While the file system reads for it, the
+  thread's block reads go straight to the driver (block.c `transfer`), and
+  any block write by that thread is refused, so stale data is never
+  written back. This closes the open point under "Verify" above: the
+  read-back comes from the disk itself.
 
 **The owner's answers (26 December 2026):** all four kernel changes, K1 to K4. Each gets its own tests and a fresh security review. A replaced file goes to the Trash, so Replace can be undone. On ext4 that is a hard link; elsewhere it is a move into the Trash.

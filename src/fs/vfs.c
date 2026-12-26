@@ -1169,6 +1169,10 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
     if ((flags & FILE_UNNAMED) &&
         (!(flags & FILE_WRITE) || (flags & ~(FILE_UNNAMED | FILE_READ | FILE_WRITE))))
         return -EINVAL;
+    /* FILE_FROM_MEDIA (K4): for reading only. */
+    if ((flags & FILE_FROM_MEDIA) &&
+        (!(flags & FILE_READ) || (flags & ~(FILE_FROM_MEDIA | FILE_READ | FILE_NOFOLLOW))))
+        return -EINVAL;
 
     char normal[FILE_PATH_MAX];
     struct filesystem *fs;
@@ -1438,6 +1442,18 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
      * mappings wrote, and a file on a disk gets one at its first read, kept
      * after the last close, so reading it again needs no file system (debt
      * K91). Files in RAM (ramfs, bootfs) are in memory already. */
+    /* FILE_FROM_MEDIA (K4): from the disk itself - no page cache, and the
+     * thread's block reads go to the driver while the file system reads
+     * (block.c, transfer). A write by this thread meanwhile is refused
+     * there: the driver must never write back what it read around the
+     * cache. */
+    if (file->flags & FILE_FROM_MEDIA) {
+        struct thread *self = thread_current();
+        self->reads_from_media++;
+        long n = vfs_pread_direct(file, offset, buffer, size);
+        self->reads_from_media--;
+        return n;
+    }
     struct page_cache *pc = page_cache_find(file);
     if (pc == NULL && file->fs->device != NULL && page_cache_get(file, &pc) < 0)
         pc = NULL;

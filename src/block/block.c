@@ -980,6 +980,15 @@ static void read_cluster(struct block_device *disk, uint64_t index, uint64_t wan
 
 /* The one loop behind block_read and block_write: walk the range block by
  * block (the first and last may be partial). */
+/* Reads that went around the cache for FILE_FROM_MEDIA (K4): the tests
+ * see that the path was taken. */
+static uint64_t media_reads;
+
+uint64_t block_media_reads(void)
+{
+    return __atomic_load_n(&media_reads, __ATOMIC_RELAXED);
+}
+
 static int transfer(struct block_device *dev, uint64_t lba, size_t count,
                     void *read_buffer, const void *write_buffer)
 {
@@ -1008,6 +1017,17 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
         return -EROFS;
     if (count == 0)
         return 0;
+    /* A thread reading a FILE_FROM_MEDIA file (K4, fs/vfs.c): what the disk
+     * itself holds, never the cached copy - and no write while it does,
+     * so a driver can't write back data it read around the cache over a
+     * newer cached copy. */
+    struct thread *self = thread_current();
+    if (self != NULL && self->reads_from_media > 0) {
+        if (write_buffer != NULL)
+            return -EIO;
+        __atomic_add_fetch(&media_reads, 1, __ATOMIC_RELAXED);
+        return block_read_device(disk, sector, count, read_buffer);
+    }
     size_t done = 0;
 
     /* Reading where the previous read of this disk ended: a file being

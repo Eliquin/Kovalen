@@ -30,7 +30,15 @@
  * `path` is not a folder, -EACCES without write and search permission on
  * it, -ENOSPC at the file system's limits. */
 #define FILE_UNNAMED    (1u << 8)
-#define FILE_OPEN_FLAGS 0x1FFu
+/* K4 (docs/TRANSFERS.md, verify): every read of this open comes from the
+ * disk itself - around the page cache and the block cache - so a copy can
+ * be checked as it really landed, not as it sits in RAM. Only with
+ * FILE_READ (and FILE_NOFOLLOW): -EINVAL otherwise. Data still waiting in
+ * a cache to be written is not seen (sync first: that is the point).
+ * Slower than a normal read; for checking, not for everyday use. On a
+ * file system in RAM (no disk) it reads the RAM. */
+#define FILE_FROM_MEDIA (1u << 9)
+#define FILE_OPEN_FLAGS 0x3FFu
 
 #define FILE_TYPE_FILE  1
 #define FILE_TYPE_DIR   2

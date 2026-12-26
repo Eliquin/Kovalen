@@ -384,6 +384,18 @@ static void test_replace_flags(void)
     EXPECT(file_replace_ex("r_new", "r_old", FILE_REPLACE_EXPECT | FILE_REPLACE_NOFOLLOW, &right),
            0);
     EXPECT(file_stat("r_new", &seen), -ENOENT);
+    /* K4: reading from the disk itself (synced: the same bytes). */
+    EXPECT(fs_sync(), 0);
+    int m = file_open("r_old", FILE_READ | FILE_FROM_MEDIA);
+    EXPECT(m >= 0, 1);
+    if (m >= 0) {
+        char buf[16] = { 0 };
+        EXPECT(file_read(m, buf, sizeof buf), 6);
+        EXPECT(memcmp(buf, "copied", 6), 0);
+        EXPECT(handle_close(m), 0);
+    }
+    EXPECT(file_open("r_old", FILE_READ | FILE_WRITE | FILE_FROM_MEDIA), -EINVAL);
+    EXPECT(file_open("r_old", FILE_FROM_MEDIA), -EINVAL);
     if (file_symlink("r_old", "r_link") == 0) {
         EXPECT(put_text("r_new", "through?"), 0);
         EXPECT(file_replace_ex("r_new", "r_link", FILE_REPLACE_NOFOLLOW, NULL), -ELOOP);

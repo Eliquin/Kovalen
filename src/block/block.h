@@ -281,6 +281,9 @@ bool block_claimed(const struct block_device *dev);
  * so drivers with 4 KiB sectors work). Thread context.
  */
 int  block_read_device(struct block_device *disk, uint64_t lba, size_t count, void *buffer);
+/* How many reads went around the cache for FILE_FROM_MEDIA files (K4,
+ * fs/vfs.c) since boot - for the tests. */
+uint64_t block_media_reads(void);
 
 /*
  * Read sectors of a disk OR A PARTITION straight from the driver, around
