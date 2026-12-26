@@ -164,6 +164,15 @@ static int user_path(uint64_t user_pointer, char *out)
     return err;
 }
 
+/* A path for a confined lookup, copied as it is: relative to the folder
+ * handle, never joined to the working directory (an absolute path is
+ * then refused by the lookup itself, -EXDEV). */
+static int user_path_raw(uint64_t user_pointer, char *out)
+{
+    long length = copy_string_from_user(out, (const char *)user_pointer, FILE_PATH_MAX);
+    return length < 0 ? (int)length : 0;
+}
+
 /* The open file behind a handle, with a new reference (vfs_close it). */
 static int get_file(uint64_t handle, uint32_t rights, struct vfs_file **out)
 {
@@ -420,6 +429,78 @@ FILE_SYSCALL(sys_file_replace)
     if (err == 0)
         err = user_path(a2, to);
     return err < 0 ? err : vfs_replace_ex(from, to, (uint32_t)a3, a4 != 0 ? &expect : NULL);
+}
+
+/* SYS_FILE_BENEATH (K3; abi/file.h BENEATH): a1 op, a2 the folder handle,
+ * a3 the path below it, a4/a5 per op. */
+FILE_SYSCALL(sys_file_beneath)
+{
+    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_REPLACE)
+        return -EINVAL;
+    uint32_t op = (uint32_t)a1;
+    /* What each op takes; the rest must be 0. */
+    bool takes_a = op == FILE_BENEATH_OPEN || op == FILE_BENEATH_STAT ||
+                   op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE;
+    bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_REPLACE;
+    if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
+        return -EINVAL;
+    if (op == FILE_BENEATH_OPEN &&
+        (a4 > UINT32_MAX || (a4 & ~(uint64_t)(FILE_OPEN_FLAGS & ~FILE_UNNAMED)) ||
+         !(a4 & (FILE_READ | FILE_WRITE))))
+        return -EINVAL;
+    if (op == FILE_BENEATH_STAT && a5 > 1)
+        return -EINVAL;
+    struct file_replace_expect expect;
+    if (op == FILE_BENEATH_REPLACE && a5 != 0 &&
+        copy_from_user(&expect, (const void *)a5, sizeof expect) < 0)
+        return -EFAULT;
+
+    char *path = kmalloc(FILE_PATH_MAX), *to = kmalloc(FILE_PATH_MAX);
+    int err = path == NULL || to == NULL ? -ENOMEM : user_path_raw(a3, path);
+    if (err == 0 && (op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE))
+        err = user_path_raw(a4, to);
+    struct vfs_file *base = NULL;
+    struct kobject *object = NULL;
+    if (err == 0)
+        err = handle_get(&self()->handles, handle_from_user(a2), KOBJECT_FILE, RIGHT_READ,
+                         &object, NULL);
+    if (err == 0)
+        base = vfs_file_from_object(object);
+    int64_t result = err;
+    if (err == 0) {
+        switch (op) {
+        case FILE_BENEATH_OPEN: {
+            struct vfs_file *file = NULL;
+            unsigned flags = (unsigned)a4;
+            result = vfs_open_beneath(base, path, flags, &file);
+            if (result == 0) {
+                uint32_t rights = RIGHT_TRANSFER | ((flags & FILE_READ) ? RIGHT_READ : 0) |
+                                  ((flags & FILE_WRITE) ? RIGHT_WRITE : 0);
+                result = handle_install(&self()->handles, &file->object, rights);
+                vfs_close(file);
+            }
+            break;
+        }
+        case FILE_BENEATH_STAT: {
+            struct file_info info;
+            result = vfs_stat_beneath(base, path, a5 == 1, &info);
+            if (result == 0 && copy_to_user((void *)a4, &info, sizeof info) < 0)
+                result = -EFAULT;
+            break;
+        }
+        case FILE_BENEATH_MKDIR:   result = vfs_mkdir_beneath(base, path); break;
+        case FILE_BENEATH_UNLINK:  result = vfs_unlink_beneath(base, path); break;
+        case FILE_BENEATH_RMDIR:   result = vfs_rmdir_beneath(base, path); break;
+        case FILE_BENEATH_RENAME:  result = vfs_rename_beneath(base, path, to, false, NULL); break;
+        case FILE_BENEATH_REPLACE:
+            result = vfs_rename_beneath(base, path, to, true, a5 != 0 ? &expect : NULL);
+            break;
+        }
+        kobject_put(object);
+    }
+    kfree(to);
+    kfree(path);
+    return result;
 }
 
 /* a1 = NULL: every filesystem; else only the one that path is on. */

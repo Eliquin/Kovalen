@@ -426,6 +426,83 @@ struct swapper {
     int errors;
 };
 
+/* K3 (docs/TRANSFERS.md section 11): folders made, renames and replaces
+ * with both names beneath the base - what the transfer engine does at a
+ * destination - and every way out refused, leaving no trace. */
+KTEST(beneath_makes_folders_and_renames_only_inside)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct file_info info;
+    /* Folders: inside yes; out, through a link out, on a link: no. */
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), 0);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made/deeper"), 0);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), -EEXIST);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "../made"), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "up/made"), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, V "/made"), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "dangling"), -EEXIST);    /* a link: not followed */
+    KCHECK_EQ(vfs_stat(BOX "/newfile", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat(V "/made", &info), -ENOENT);
+
+    /* Rename inside, never replacing. */
+    KCHECK_EQ(put(BOX "/made/a.kpart", "copied"), 0);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a.kpart", "made/a", false, NULL), 0);
+    READS("made/a", "copied");
+    KCHECK_EQ(put(BOX "/made/b.kpart", "second"), 0);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", false, NULL), -EEXIST);
+    /* Out of the base, either name: refused, both files where they were. */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "../stolen", false, NULL), -EXDEV);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "up/stolen", false, NULL), -EXDEV);
+    KCHECK_EQ(vfs_rename_beneath(base, "up2", "made/x", false, NULL), 0);   /* the link itself */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/x", "up2", false, NULL), 0);
+    KCHECK_EQ(vfs_rename_beneath(base, "../outside", "made/x", false, NULL), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/stolen", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    /* Across the mount inside: another volume. */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "mnt/b", false, NULL), -EXDEV);
+    /* The base itself is open: it can't be moved, nor be the target. */
+    KCHECK_EQ(vfs_rename_beneath(base, ".", "made/box", false, NULL), -EBUSY);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", ".", true, NULL), -EBUSY);
+
+    /* Replace: a link as the target is refused, never written through -
+     * the file outside keeps its text. */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "up2", true, NULL), -ELOOP);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "abs_in", true, NULL), -ELOOP);
+    READS("file", "inside");
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    KCHECK_EQ(info.size, 6u);                                   /* "secret" */
+    /* As decided on, or not. */
+    KCHECK_EQ(vfs_stat_beneath(base, "made/a", false, &info), 0);
+    struct file_replace_expect wrong = { info.size + 1, info.modified };
+    struct file_replace_expect right = { info.size, info.modified };
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", true, &wrong), -ESTALE);
+    READS("made/a", "copied");
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", true, &right), 0);
+    READS("made/a", "second");
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a", "made/c", false, &right), -EINVAL);
+
+    /* A folder on the way swapped for a link out between the walk and the
+     * rename: refused (the place is checked again under the lock). */
+    KCHECK_EQ(put(BOX "/sub/new.kpart", "x"), 0);
+    static struct race_state r;
+    r = (struct race_state){ .what = RACE_SWAP_FOR_LINK };
+    vfs_beneath_set_test_hook(race_hook, &r);
+    int err = vfs_rename_beneath(base, "sub/new.kpart", "sub/new", false, NULL);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK(err == -ENOTDIR || err == -EXDEV || err == -ENOENT);
+    KCHECK_EQ(r.err, 0);
+    KCHECK_EQ(vfs_stat(V "/decoy/new", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat(V "/decoy/new.kpart", &info), -ENOENT);
+    KCHECK_EQ(vfs_unlink(BOX "/sub"), 0);
+    KCHECK_EQ(vfs_rename(BOX "/sub_real", BOX "/sub"), 0);
+    teardown(base);
+}
+
 /* Swap sub for a link out of the base and back, over and over. */
 static int swapper_main(void *argument)
 {

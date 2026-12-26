@@ -250,5 +250,12 @@ The owner also decides whether a replaced file goes to the Trash.
   (-ELOOP). `FILE_REPLACE_EXPECT` replaces only while the target still has
   the size and time the decision was made on (-ESTALE), checked under the
   volume's lock.
+- **K3** (SYS_FILE_BENEATH = 99, abi/file.h "BENEATH"): open, stat,
+  mkdir, delete, rename and replace with paths below an open folder,
+  never out of it. These are the kernel's confined lookups, plus two new
+  ones, mkdir and rename/replace (`vfs_mkdir_beneath`,
+  `vfs_rename_beneath`). Each name is checked again under the volume's
+  lock. A replace never follows a link at the target. The engine opens
+  the destination folder once and does all its work below it.
 
 **The owner's answers (26 December 2026):** all four kernel changes, K1 to K4. Each gets its own tests and a fresh security review. A replaced file goes to the Trash, so Replace can be undone. On ext4 that is a hard link; elsewhere it is a move into the Trash.

@@ -290,6 +290,13 @@ enum syscall_number {
      * docs/TRANSFERS.md section 11). */
     SYS_PORT_RECEIVE_WHO = 98, /* (int port, void *buffer, size_t capacity,
                                 *  struct port_message_who *info, uint64_t timeout_ms) -> size */
+    /* Confined lookups (K3, abi/file.h "BENEATH"): `path` below the open
+     * folder `base` and never out of it - no absolute path, no ".." above
+     * it, no link leading out, no mount crossed (-EXDEV); the folder
+     * renamed since it was opened: -ESTALE. The usual permission checks
+     * and an agent's grants apply. */
+    SYS_FILE_BENEATH    = 99, /* (uint32_t op = FILE_BENEATH_*, int base, const char *path,
+                               *  uint64_t a, uint64_t b)                 -> see abi/file.h */
     SYS_COUNT
 };
 

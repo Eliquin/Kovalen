@@ -925,6 +925,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FILE_TIMES]      = sys_file_times,      /* proc/syscall_file.c */
     [SYS_CAMERA]          = sys_camera,          /* proc/syscall_camera.c */
     [SYS_PORT_RECEIVE_WHO] = sys_port_receive_who,
+    [SYS_FILE_BENEATH]    = sys_file_beneath,    /* proc/syscall_file.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

@@ -138,6 +138,30 @@ struct file_replace_expect {
 };
 
 /*
+ * BENEATH (SYS_FILE_BENEATH, K3): what to do with `path` below the folder
+ * handle `base` (opened with FILE_READ). The last part of `path` is never
+ * followed, except by OPEN without FILE_NOFOLLOW and STAT with b = 1.
+ *   OPEN     a = FILE_* open flags (not FILE_UNNAMED)       -> a handle
+ *   STAT     a = struct file_info *, b = 1 follow / 0 not  -> 0
+ *   MKDIR    a = b = 0                                     -> 0
+ *   UNLINK   a = b = 0 (a file or a link; the base: -EBUSY) -> 0
+ *   RMDIR    a = b = 0 (an empty folder)                   -> 0
+ *   RENAME   a = const char *to (below base too), b = 0; never replaces
+ *            (-EEXIST)                                    -> 0
+ *   REPLACE  a = const char *to, b = struct file_replace_expect * or 0:
+ *            SYS_FILE_REPLACE with FILE_REPLACE_NOFOLLOW (and EXPECT when
+ *            b is given)                                  -> 0
+ * Arguments an op doesn't use must be 0 (-EINVAL).
+ */
+#define FILE_BENEATH_OPEN     1u
+#define FILE_BENEATH_STAT     2u
+#define FILE_BENEATH_MKDIR    3u
+#define FILE_BENEATH_UNLINK   4u
+#define FILE_BENEATH_RMDIR    5u
+#define FILE_BENEATH_RENAME   6u
+#define FILE_BENEATH_REPLACE  7u
+
+/*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of
  * the modification and creation times; this call gives all four times
  * with their nanoseconds, and sets the first two (utimensat, futimens,

@@ -2202,6 +2202,9 @@ struct replace_opts {
     const struct file_replace_expect *expect;
 };
 static int rename_once(const char *from, const char *to, const struct replace_opts *replace);
+static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
+                     const struct replace_opts *replace, const struct beneath *ba,
+                     const struct beneath *bb);
 
 int vfs_rename(const char *from, const char *to)
 {
@@ -2306,10 +2309,23 @@ static int rename_once(const char *from, const char *to, const struct replace_op
         release(fa);
         return err;
     }
+    err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, NULL, NULL);
+    release(fb);
+    release(fa);
+    return err;
+}
+
+/* Both names on `fa`, resolved: the checks and the driver call of a
+ * rename or replace. With `ba` and `bb` (a confined rename,
+ * vfs_rename_beneath), each name must still be where its walk meant,
+ * checked under the lock. */
+static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
+                     const struct replace_opts *replace, const struct beneath *ba,
+                     const struct beneath *bb)
+{
+    int err = 0;
     bool same = false;
-    if (fa != fb)
-        err = -EXDEV;
-    else if (fa->read_only)
+    if (fa->read_only)
         err = -EROFS;
     else if (*rel_a == '\0' || *rel_b == '\0' || holds_bind_root(fa, rel_a))
         err = -EBUSY;
@@ -2323,11 +2339,15 @@ static int rename_once(const char *from, const char *to, const struct replace_op
     else {
         struct cred cred = cred_current();
         mutex_lock(&fa->lock);
+        if (ba != NULL)
+            err = beneath_check_locked(fa, rel_a, ba);
+        if (err == 0 && bb != NULL)
+            err = beneath_check_locked(fa, rel_b, bb);
         /* The text check above can't see a mount added since, nor one
          * reached through a bind: this one, under the lock, can. */
-        if (holds_mount_point_dir(fa, rel_a) || holds_mount_point_dir(fa, rel_b))
+        if (err == 0 && (holds_mount_point_dir(fa, rel_a) || holds_mount_point_dir(fa, rel_b)))
             err = -EBUSY;
-        else if (!cred_is_root(&cred)) {
+        if (err == 0 && !cred_is_root(&cred)) {
             err = check_remove(fa, rel_a, &cred);           /* taken from here */
             if (err == 0)
                 err = check_create(fa, rel_b, &cred);       /* put there       */
@@ -2341,8 +2361,6 @@ static int rename_once(const char *from, const char *to, const struct replace_op
                                   : fa->ops->rename(fa, rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
-    release(fb);
-    release(fa);
     return err;
 }
 
@@ -3026,6 +3044,102 @@ int vfs_unlink_beneath(struct vfs_file *base, const char *path)
 int vfs_rmdir_beneath(struct vfs_file *base, const char *path)
 {
     return remove_beneath(base, path, true);
+}
+
+int vfs_mkdir_beneath(struct vfs_file *base, const char *path)
+{
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, false, global, b);
+    struct filesystem *fs;
+    const char *relative;
+    if (err == 0)
+        err = resolve(global, &fs, &relative);
+    if (err == 0) {
+        struct cred cred = cred_current();
+        if (fs->read_only) {
+            err = -EROFS;
+        } else {
+            mutex_lock(&fs->lock);
+            err = beneath_check_locked(fs, relative, b);
+            if (err == 0)
+                err = security_store_guard(fs, relative);
+            if (err == 0 && *relative == '\0')
+                err = -EEXIST;
+            if (err == 0)
+                err = CALLER_MAY(check_create(fs, relative, &cred));
+            if (err == 0)
+                err = fs->ops->mkdir(fs, relative);
+            mutex_unlock(&fs->lock);
+        }
+        release(fs);
+    }
+    kfree(global);
+    kfree(b);
+    return err;
+}
+
+/* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */
+static int rename_beneath_once(struct vfs_file *base, const char *from, const char *to,
+                               const struct replace_opts *replace, bool *busy_retry)
+{
+    struct beneath *ba = kmalloc(sizeof *ba), *bb = kmalloc(sizeof *bb);
+    char *ga = kmalloc(FILE_PATH_MAX), *gb = kmalloc(FILE_PATH_MAX);
+    int err = ba == NULL || bb == NULL || ga == NULL || gb == NULL ? -ENOMEM
+            : beneath_walk(base, from, false, ga, ba);
+    if (err == 0)
+        err = beneath_walk(base, to, false, gb, bb);
+    /* The base itself is open (and can't move under its own handle). */
+    if (err == 0 && (strcmp(ba->inside, ba->base_inside) == 0 ||
+                     strcmp(bb->inside, bb->base_inside) == 0))
+        err = -EBUSY;
+    bool same_name = err == 0 && strcmp(ga, gb) == 0;
+    if (err == 0 && !same_name) {
+        if (below(gb, ga) != NULL)
+            err = -EINVAL;                      /* a folder into itself */
+        else if (holds_mount_point(ga) || holds_mount_point(gb))
+            err = -EBUSY;
+    }
+    if (err == 0 && !same_name) {
+        drop_cached(ga, replace == NULL);
+        drop_cached(gb, replace == NULL);
+        const char *rel_a, *rel_b;
+        struct filesystem *fa, *fb;
+        err = resolve(ga, &fa, &rel_a);
+        if (err == 0) {
+            err = resolve(gb, &fb, &rel_b);
+            if (err == 0) {
+                err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, ba, bb);
+                release(fb);
+            }
+            release(fa);
+        }
+        if (err == -EBUSY && busy_retry != NULL)
+            *busy_retry = drop_cached_volume(ga);
+    }
+    kfree(gb);
+    kfree(ga);
+    kfree(bb);
+    kfree(ba);
+    return err;
+}
+
+int vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
+                       bool replace, const struct file_replace_expect *expect)
+{
+    if (expect != NULL && !replace)
+        return -EINVAL;
+    /* Neither name is followed: `to` a link is -ELOOP for a replace
+     * (NOFOLLOW), -EEXIST for a rename (rename never replaces). */
+    struct replace_opts opts = {
+        FILE_REPLACE_NOFOLLOW | (expect != NULL ? FILE_REPLACE_EXPECT : 0u), expect
+    };
+    const struct replace_opts *r = replace ? &opts : NULL;
+    bool again = false;
+    int err = rename_beneath_once(base, from, to, r, &again);
+    if (err == -EBUSY && again)
+        err = rename_beneath_once(base, from, to, r, NULL);
+    return err;
 }
 
 /* --------------------------------------------------------------- setup -- */

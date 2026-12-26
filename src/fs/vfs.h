@@ -331,6 +331,17 @@ int  vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_
  * followed (a link goes itself). The base itself: -EBUSY. */
 int  vfs_unlink_beneath(struct vfs_file *base, const char *path);
 int  vfs_rmdir_beneath(struct vfs_file *base, const char *path);
+/* A folder made below `base` (K3), as vfs_mkdir does (the last part is
+ * never followed: a link there is -EEXIST). */
+int  vfs_mkdir_beneath(struct vfs_file *base, const char *path);
+/* A rename (replace false) or vfs_replace_ex (replace true) with both
+ * names below `base`, the places decided as for vfs_open_beneath and
+ * neither last part followed: for a replace, a link as `to` is -ELOOP
+ * (FILE_REPLACE_NOFOLLOW); `expect` (replace only) as FILE_REPLACE_EXPECT.
+ * Each name is checked again under the volume's lock with the change.
+ * The base itself, on either side: -EBUSY (K3, docs/TRANSFERS.md). */
+int  vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
+                        bool replace, const struct file_replace_expect *expect);
 /* For the tests: `fn(arg)` runs inside every confined lookup between its
  * walk and its operation, with no lock held (NULL: none) - to race it. */
 void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);

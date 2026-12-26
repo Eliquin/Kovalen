@@ -97,6 +97,17 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     snprintf(other, sizeof other, "%s/moved", outside);
     EXPECT(file_rename(path, other), -EACCES);
     EXPECT(try_open("/tmp", FILE_READ | FILE_DIRECTORY), -EACCES);
+    /* Confined lookups (K3) from its folder: inside works, out never. */
+    int base = file_open(folder, FILE_READ | FILE_DIRECTORY);
+    EXPECT(base >= 0, 1);
+    if (base >= 0) {
+        EXPECT(dir_create_beneath(base, "bn-agent"), 0);
+        EXPECT(dir_delete_beneath(base, "bn-agent"), 0);
+        snprintf(other, sizeof other, "..%s/x", last != NULL ? last : "/");
+        EXPECT(file_open_beneath(base, other, FILE_READ), -EXDEV);
+        EXPECT(file_open_beneath(base, outside, FILE_READ), -EXDEV);
+        handle_close(base);
+    }
     /* Relative paths start from where it was started: its folder. */
     EXPECT(try_open("made-by-agent", FILE_READ), 0);
     EXPECT(chdir(outside), -EACCES);

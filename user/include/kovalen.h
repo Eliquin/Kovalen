@@ -298,6 +298,27 @@ static inline int file_replace(const char *from, const char *to)
 /* The same with FILE_REPLACE_* flags: NOFOLLOW refuses a link as `to`
  * (-ELOOP); EXPECT (with `expect`) replaces only while `to` still has
  * that size and time (-ESTALE otherwise). Nothing changes on a refusal. */
+/* Confined lookups (K3, abi/file.h BENEATH): `path` below the open folder
+ * `base` (opened FILE_READ) and never out of it (-EXDEV). */
+#define KV_BENEATH(op, base, path, a, b) \
+    ((int)syscall5(SYS_FILE_BENEATH, (op), (uint64_t)(int64_t)(base), \
+                   (uint64_t)(uintptr_t)(path), (uint64_t)(a), (uint64_t)(b)))
+static inline int file_open_beneath(int base, const char *path, unsigned flags)
+{ return KV_BENEATH(FILE_BENEATH_OPEN, base, path, flags, 0); }
+static inline int file_stat_beneath(int base, const char *path, bool follow,
+                                    struct file_info *out)
+{ return KV_BENEATH(FILE_BENEATH_STAT, base, path, (uintptr_t)out, follow ? 1 : 0); }
+static inline int dir_create_beneath(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_MKDIR, base, path, 0, 0); }
+static inline int file_delete_beneath(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, 0); }
+static inline int dir_delete_beneath(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_RMDIR, base, path, 0, 0); }
+static inline int file_rename_beneath(int base, const char *from, const char *to)
+{ return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, 0); }
+static inline int file_replace_beneath(int base, const char *from, const char *to,
+                                       const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_REPLACE, base, from, (uintptr_t)to, (uintptr_t)expect); }
 static inline int file_replace_ex(const char *from, const char *to, unsigned flags,
                                   const struct file_replace_expect *expect)
 { return (int)syscall4(SYS_FILE_REPLACE, from, to, flags, expect); }

@@ -393,6 +393,74 @@ static void test_replace_flags(void)
     EXPECT(file_delete("r_old"), 0);
 }
 
+/* SYS_FILE_BENEATH (K3), from a program, on every volume tested: the
+ * engine's steps at a destination (a folder, a .kpart opened exclusively,
+ * written, renamed into place, replaced as seen), ways out refused, and
+ * the arguments checked. */
+static void test_beneath(void)
+{
+    EXPECT(dir_create("bn"), 0);
+    int base = file_open("bn", FILE_READ | FILE_DIRECTORY);
+    EXPECT(base >= 0, 1);
+    if (base < 0)
+        return;
+    EXPECT(dir_create_beneath(base, "d"), 0);
+    int h = file_open_beneath(base, "d/x.kpart", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    EXPECT(h >= 0, 1);
+    if (h >= 0) {
+        EXPECT(file_write(h, "data", 4), 4);
+        EXPECT(handle_close(h), 0);
+    }
+    EXPECT(file_open_beneath(base, "d/x.kpart", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE),
+           -EEXIST);
+    EXPECT(file_rename_beneath(base, "d/x.kpart", "d/x"), 0);
+    struct file_info info;
+    EXPECT(file_stat_beneath(base, "d/x", false, &info), 0);
+    EXPECT(info.size, 4);
+    EXPECT(put_text("bn/d/y.kpart", "newer"), 0);
+    EXPECT(file_rename_beneath(base, "d/y.kpart", "d/x"), -EEXIST);
+    struct file_replace_expect wrong = { info.size + 1, info.modified };
+    struct file_replace_expect right = { info.size, info.modified };
+    EXPECT(file_replace_beneath(base, "d/y.kpart", "d/x", &wrong), -ESTALE);
+    EXPECT(file_replace_beneath(base, "d/y.kpart", "d/x", &right), 0);
+    EXPECT(file_stat_beneath(base, "d/x", true, &info), 0);
+    EXPECT(info.size, 5);
+    /* Out of the folder: refused, nothing made outside. */
+    EXPECT(dir_create_beneath(base, "../out"), -EXDEV);
+    EXPECT(file_open_beneath(base, "/tmp/out", FILE_WRITE | FILE_CREATE), -EXDEV);
+    EXPECT(file_rename_beneath(base, "d/x", "../out"), -EXDEV);
+    EXPECT(file_stat("out", &info), -ENOENT);
+    EXPECT(file_stat("bn/d/x", &info), 0);
+    /* Arguments: a bad op, unused arguments not 0, no such handle, a
+     * handle not open for reading, bad pointers. */
+    EXPECT(syscall5(SYS_FILE_BENEATH, 0, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, 8, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_MKDIR, (uint64_t)base, (uint64_t)"e", 1, 0),
+           -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_RENAME, (uint64_t)base, (uint64_t)"d/x",
+                    (uint64_t)"d/z", 1), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_STAT, (uint64_t)base, (uint64_t)"d/x",
+                    (uint64_t)&info, 2), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_OPEN, (uint64_t)base, (uint64_t)"d/x", 0, 0),
+           -EINVAL);
+    EXPECT(dir_create_beneath(4000, "e"), -EBADF);
+    EXPECT(file_stat_beneath(base, "d/x", false, (struct file_info *)8), -EFAULT);
+    EXPECT(file_replace_beneath(base, "d/x", "d/z", (struct file_replace_expect *)8), -EFAULT);
+    EXPECT(dir_create_beneath(base, (const char *)8), -EFAULT);
+    int w = file_open("bn/d/x", FILE_WRITE);
+    EXPECT(w >= 0, 1);
+    if (w >= 0) {
+        EXPECT(file_stat_beneath(w, "x", false, &info), -EPERM);    /* no read right */
+        EXPECT(handle_close(w), 0);
+    }
+    /* Clean up through the same calls. */
+    EXPECT(file_delete_beneath(base, "d/x"), 0);
+    EXPECT(dir_delete_beneath(base, "d"), 0);
+    EXPECT(dir_delete_beneath(base, "."), -EBUSY);
+    EXPECT(handle_close(base), 0);
+    EXPECT(dir_delete("bn"), 0);
+}
+
 /* Run every test in directory `base`. */
 static void test_in(const char *base)
 {
@@ -419,6 +487,7 @@ static void test_in(const char *base)
     test_bad_arguments();
     test_file_times();
     test_replace_flags();
+    test_beneath();
     EXPECT(chdir(".."), 0);
     EXPECT(dir_delete("filetest.tmp"), 0);
     EXPECT(chdir(start), 0);
