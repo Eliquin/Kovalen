@@ -1169,6 +1169,22 @@ vkeyboard-host-test: build/host/vkeyboard_test
 	@printf '==> host check: '; build/host/vkeyboard_test
 host-tests: vkeyboard-host-test
 
+# The panel's list of transferk's jobs (user/programs/desktop/
+# transfer_jobs.c: a full list, a watch's answer with lost messages).
+build/host/transfer_jobs_test: tests/host/transfer_jobs_test.c \
+                               user/programs/desktop/transfer_jobs.c \
+                               user/programs/desktop/transfer_jobs.h \
+                               user/transfer/protocol.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -iquote user -iquote user/programs/desktop \
+	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/transfer_jobs_test.c \
+	    user/programs/desktop/transfer_jobs.c -o $@
+.PHONY: transfer-jobs-host-test
+transfer-jobs-host-test: build/host/transfer_jobs_test
+	@printf '==> host check: '; build/host/transfer_jobs_test
+host-tests: transfer-jobs-host-test
+
 # The Magnifier's lens (user/programs/desktop/lens.c: where it goes, the
 # magnified picture, its outline and label) with the sanitizers.
 build/host/lens_test: tests/host/lens_test.c user/programs/desktop/lens.c \

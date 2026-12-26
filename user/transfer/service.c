@@ -103,6 +103,8 @@ struct ts_job {
     uint32_t names_used, names_cap;
     bool     engine_ready;              /* under the lock: te_open done, the
                                          * engine may be asked (te_request_*) */
+    bool     listed;                    /* under the lock: the walk is done,
+                                         * so item ids last (TX_FILE_ACT)   */
     /* Copies that never change. */
     uint8_t  op, conflict;
     uint32_t flags;
@@ -230,8 +232,20 @@ static void mirror_change(void *arg, uint32_t id)
     struct ts_job *job = arg;
     struct ts_service *s = job->svc;
     if (id == TJ_NONE) {
+        /* A walk begins again and numbers the items afresh: choices
+         * queued for the old numbers would land on other files. (The
+         * window's buttons are refused until the new walk ends.) */
         lock(s);
         mirror_clear_locked(job);
+        job->listed = false;
+        job->inbox_count = 0;
+        job->gen++;
+        unlock(s);
+        return;
+    }
+    if (id == TJ_WALKED) {
+        lock(s);
+        job->listed = true;
         job->gen++;
         unlock(s);
         return;
@@ -315,6 +329,7 @@ static void mirror_rebuild(struct ts_job *job)
     lock(job->svc);
     mirror_clear_locked(job);
     job->mirror_lost = false;
+    job->listed = job->job.walked;
     unlock(job->svc);
     for (uint32_t id = 0; id < job->job.count; id++)
         mirror_change(job, id);
@@ -726,11 +741,14 @@ static void client_drop(struct ts_service *s, struct ts_client *c)
     memset(c, 0, sizeof *c);
 }
 
-static void send_to(struct ts_service *s, struct ts_client *c, const void *msg, size_t size,
-                    int attach)
+/* 0, or the send's error (-EPIPE: the program is gone, its place freed). */
+static int send_to(struct ts_service *s, struct ts_client *c, const void *msg, size_t size,
+                   int attach)
 {
-    if (s->os->send(s->os->ctx, c->port, msg, size, attach) == -EPIPE)
+    int err = s->os->send(s->os->ctx, c->port, msg, size, attach);
+    if (err == -EPIPE)
         client_drop(s, c);
+    return err < 0 ? err : 0;
 }
 
 static void reply(struct ts_service *s, struct ts_client *c, uint32_t request, int status,
@@ -799,7 +817,7 @@ static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_
 /* The job's progress to the watchers: to those of every change, and to
  * those of state changes when its state changed - or, `only` not NULL,
  * to that one client (a watch just turned on). */
-static void send_progress(struct ts_service *s, struct ts_job *job, struct ts_client *only)
+static bool send_progress(struct ts_service *s, struct ts_job *job, struct ts_client *only)
 {
     struct tx_progress p = {
         .header = { .type = TX_EV_PROGRESS, .version = TX_VERSION },
@@ -819,8 +837,7 @@ static void send_progress(struct ts_service *s, struct ts_job *job, struct ts_cl
     p.current_done = p.current != TJ_NONE ? job->prog.bytes_done - job->prog.current_base : 0;
     if (only != NULL) {
         unlock(s);
-        send_to(s, only, &p, sizeof p, -1);
-        return;
+        return send_to(s, only, &p, sizeof p, -1) == 0;
     }
     job->sent_gen = job->gen;
     unlock(s);
@@ -832,6 +849,7 @@ static void send_progress(struct ts_service *s, struct ts_job *job, struct ts_cl
                         (c->watching == TX_WATCH_STATES && state_changed)))
             send_to(s, c, &p, sizeof p, -1);
     }
+    return true;
 }
 
 /* --------------------------------------------------------- requests -- */
@@ -1237,12 +1255,20 @@ static void do_file_act(struct ts_service *s, struct ts_client *c, const struct 
         return;
     }
     lock(s);
+    bool listed = job->listed;
     bool known = m->item < job->files_count && job->files[m->item].seen;
     struct ts_file f = known ? job->files[m->item] : (struct ts_file){ 0 };
     bool ready = job->running && job->engine_ready;
     uint32_t now = ready ? te_item_now(&job->e) : TJ_NONE;
     bool full = (uint64_t)job->inbox_count + 1 > (uint64_t)job->aside_count + INBOX_SLACK;
     unlock(s);
+    if (!listed) {
+        /* (Its files are numbered as they are found; a walk cut short is
+         * done again, numbered afresh.) */
+        refuse(s, c, rq, -EAGAIN, TX_RULE_NOT_NOW,
+               "The job is still finding its files; ask again when it has.");
+        return;
+    }
     if (!known) {
         refuse(s, c, rq, -ENOENT, TX_RULE_NO_JOB, "No such file in this job.");
         return;
@@ -1504,13 +1530,20 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
             goto out;
         }
         c->watching = (uint8_t)m.on;
-        /* Where things stand first, then the answer: the watcher knows
-         * every job once the answer comes. (send_to may drop c: then
-         * the rest finds it unused.) */
-        for (uint32_t i = 0; i < s->job_count && m.on != TX_WATCH_OFF && c->used; i++)
-            send_progress(s, s->jobs[i], c);
+        /* Where things stand first, then the answer with how many were
+         * told of how many: the watcher knows every job once the answer
+         * comes, if none was lost to its full port (protocol.h). A states
+         * watch is told only of jobs that haven't ended: fewer messages
+         * at once. (send_to may drop c: then the rest finds it unused.) */
+        uint32_t told = 0, there = 0;
+        for (uint32_t i = 0; i < s->job_count && m.on != TX_WATCH_OFF && c->used; i++) {
+            if (m.on == TX_WATCH_STATES && ended(s->jobs[i]))
+                continue;
+            there++;
+            told += send_progress(s, s->jobs[i], c);
+        }
         if (c->used)
-            reply(s, c, h.request, 0, 0, 0, 0, TX_RULE_NONE, NULL, -1);
+            reply(s, c, h.request, 0, told, 0, there, TX_RULE_NONE, NULL, -1);
         goto out;
     }
     if (h.type == TX_DECIDE || h.type == TX_DECIDE_ALL) {

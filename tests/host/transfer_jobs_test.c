@@ -1,0 +1,114 @@
+/*
+ * transfer_jobs_test.c - host check of the panel's list of transferk's
+ * jobs (user/programs/desktop/transfer_jobs.c), with the sanitizers.
+ *
+ * The cases are the TR3 review's finding 2: with transferk's 64 jobs
+ * heard of (most since dropped by transferk without a word), a new job
+ * must still be listed; and a watch's answer that says some messages
+ * were lost must not make the list forget a job.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "transfer_jobs.h"
+
+static int checks, failures;
+
+#define CHECK(c) do {                                                           \
+    checks++;                                                                   \
+    if (!(c)) {                                                                 \
+        failures++;                                                             \
+        printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                     \
+    }                                                                           \
+} while (0)
+
+static bool has(const struct tjobs *t, uint64_t job, uint8_t state)
+{
+    for (uint32_t i = 0; i < t->count; i++)
+        if (t->jobs[i].job == job)
+            return t->jobs[i].state == state;
+    return false;
+}
+
+static void test_basics(void)
+{
+    struct tjobs t;
+    memset(&t, 0, sizeof t);
+    tjobs_seed_begin(&t);
+    tjobs_told(&t, 1, TX_RUNNING);
+    tjobs_told(&t, 2, TX_WAITING);
+    tjobs_told(&t, 3, TX_FINISHED);
+    CHECK(t.count == 3 && tjobs_active(&t) == 2 && tjobs_waiting(&t));
+    tjobs_told(&t, 2, TX_RUNNING);                  /* told again: same place */
+    CHECK(t.count == 3 && !tjobs_waiting(&t) && has(&t, 2, TX_RUNNING));
+    for (uint8_t s = 0; s <= TX_FAILED + 1; s++)
+        CHECK(tjobs_active_state(s) ==
+              (s == TX_QUEUED || s == TX_RUNNING || s == TX_PAUSED || s == TX_WAITING));
+}
+
+static void test_seed(void)
+{
+    struct tjobs t;
+    memset(&t, 0, sizeof t);
+    tjobs_seed_begin(&t);
+    tjobs_told(&t, 1, TX_RUNNING);
+    tjobs_told(&t, 2, TX_RUNNING);
+    tjobs_told(&t, 3, TX_FINISHED);
+    /* A new watch: 1 told again; 2's message lost (2 of 3 sent): nothing
+     * is forgotten. */
+    tjobs_seed_begin(&t);
+    tjobs_told(&t, 1, TX_RUNNING);
+    CHECK(!tjobs_seed_end(&t, 1, 2) && t.count == 3);
+    /* Every one sent: those not told (2 gone, 3 ended) are forgotten. */
+    tjobs_seed_begin(&t);
+    tjobs_told(&t, 1, TX_PAUSED);
+    CHECK(tjobs_seed_end(&t, 1, 1) && t.count == 1 && has(&t, 1, TX_PAUSED));
+    CHECK(!tjobs_seed_end(&t, 1, 1));               /* nothing more to drop */
+    /* Nothing left at all. */
+    tjobs_seed_begin(&t);
+    CHECK(tjobs_seed_end(&t, 0, 0) && t.count == 0 && tjobs_active(&t) == 0);
+}
+
+static void test_full(void)
+{
+    /* 64 jobs heard of, all ended: transferk has dropped one for a new
+     * job, which must be listed (it was thrown away before the fix, and
+     * with nothing active the panel never asked again). */
+    struct tjobs t;
+    memset(&t, 0, sizeof t);
+    tjobs_seed_begin(&t);
+    for (uint64_t j = 1; j <= TX_JOBS_MAX; j++)
+        tjobs_told(&t, j, TX_FINISHED);
+    CHECK(t.count == TX_JOBS_MAX && tjobs_active(&t) == 0);
+    tjobs_told(&t, 1000, TX_RUNNING);
+    CHECK(t.count == TX_JOBS_MAX && has(&t, 1000, TX_RUNNING) && tjobs_active(&t) == 1);
+
+    /* All 64 active (some long gone from transferk): the one heard of
+     * longest ago makes room, never the new one. */
+    memset(&t, 0, sizeof t);
+    for (uint64_t j = 1; j <= TX_JOBS_MAX; j++) {
+        tjobs_seed_begin(&t);                       /* each in a later watch */
+        tjobs_told(&t, j, TX_QUEUED);
+    }
+    tjobs_seed_begin(&t);
+    tjobs_told(&t, 2000, TX_RUNNING);
+    CHECK(t.count == TX_JOBS_MAX && has(&t, 2000, TX_RUNNING));
+    bool first_gone = true;
+    for (uint32_t i = 0; i < t.count; i++)
+        first_gone &= t.jobs[i].job != 1;
+    CHECK(first_gone && has(&t, 2, TX_QUEUED));
+    /* Many new jobs in a row on a full list: each is kept as it comes. */
+    for (uint64_t j = 3000; j < 3000 + 3 * TX_JOBS_MAX; j++) {
+        tjobs_told(&t, j, TX_RUNNING);
+        CHECK(has(&t, j, TX_RUNNING) && t.count == TX_JOBS_MAX);
+    }
+}
+
+int main(void)
+{
+    test_basics();
+    test_seed();
+    test_full();
+    printf("panel transfer jobs: %d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

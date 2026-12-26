@@ -143,7 +143,11 @@ struct tx_decide {
 };
 
 /* TX_WATCH's modes. Turning it on first sends every job's progress once
- * (then the answer), so a watcher starts from what is, not from nothing. */
+ * (then the answer), so a watcher starts from what is, not from nothing;
+ * TX_WATCH_STATES only the jobs that haven't ended. The answer's `count`
+ * is how many were sent and `next` how many there were to send: a
+ * watcher whose port was full lost some (count < next), and must not take
+ * a job it didn't hear of for gone. */
 enum tx_watch_mode {
     TX_WATCH_OFF = 0,
     TX_WATCH_ALL = 1,               /* every change, TX_PROGRESS_HZ a job */

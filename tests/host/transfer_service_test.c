@@ -124,12 +124,19 @@ static unsigned shms_open(void)
     return n;
 }
 
+/* Set by a test: the next this many sends find the receiver's port full. */
+static int sends_to_fail;
+
 static int f_send(void *ctx, int port, const void *msg, size_t size, int attach)
 {
     (void)ctx;
     struct port *p = port_of(port);
     if (p == NULL || !p->open)
         return -EBADF;
+    if (sends_to_fail > 0) {
+        sends_to_fail--;
+        return -EAGAIN;
+    }
     if (p->alias != 0) {
         p = port_of(p->alias);
         if (!p->open)
@@ -360,6 +367,7 @@ static const struct ts_os fake_os = {
 
 static void os_reset(void)
 {
+    sends_to_fail = 0;
     for (int i = 0; i < PORTS; i++)
         ports[i] = (struct port){ 0 };
     for (int i = 0; i < SHMS; i++) {
@@ -1208,6 +1216,37 @@ static void gate(const char *path)
 /* TX_WATCH_STATES (the desktop's panel): turning it on sends every job
  * once, before the answer; then only state changes come - no event per
  * progress step. A mode past the last is refused. */
+/* A job whose walk was cut short (a power cut, then a restart) numbers
+ * its files afresh when it walks again: the person's per-file buttons
+ * are refused until it has, or a Skip could land on another file (TR3
+ * review, finding 3). */
+static void test_file_act_waits_for_the_walk(void)
+{
+    svc_world();
+    struct tj_job j;
+    uint32_t d, one;
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 5, "/b/dst", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/a/src") == 0);
+    CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_DIR, 0, 0, "src", &d) == 0);
+    CHECK(tj_add_item(&j, d, 0, TJ_FILE, 3, 100, "one.txt", &one) == 0);
+    plant(5, &j, true);                         /* (no "walked": cut short) */
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0 && s.job_count == 1);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, 5, NULL) == TX_PAUSED);
+    CHECK(file_act(&p, 5, one, TX_FILE_SKIP) == -EAGAIN && last.rule == TX_RULE_NOT_NOW);
+    CHECK(file_act(&p, 5, one, TX_FILE_LAST) == -EAGAIN);
+    /* Resumed: it walks again, then the buttons work; every file is
+     * copied (no Skip was kept for an old number). */
+    CHECK(control(&p, TX_RESUME, 5) == 0);
+    CHECK(reaches(&p, 5, TX_FINISHED));
+    CHECK(exists("/b/dst/src/one.txt") && exists("/b/dst/src/two.txt"));
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
 static void test_watch_states(void)
 {
     svc_world();
@@ -1240,6 +1279,21 @@ static void test_watch_states(void)
         memcpy(&r, q->inbox[1].data, sizeof r);
         CHECK(pr.header.type == TX_EV_PROGRESS && pr.job == job && pr.state == TX_RUNNING);
         CHECK(r.header.type == TX_EV_REPLY && r.header.request == 77 && r.status == 0);
+        CHECK(r.count == 1 && r.next == 1);     /* told 1 of 1 */
+    }
+    q->count = 0;
+    /* Its port full for the job's message: the answer says 0 of 1 were
+     * told, so the desktop forgets nothing (TR3 review, finding 2). */
+    sends_to_fail = 1;
+    w.header.request = 78;
+    ts_message(&s, &w, sizeof w, &d.who, -1);
+    q = port_of(d.port);
+    CHECK(q->count == 1);
+    if (q->count == 1) {
+        struct tx_reply r;
+        memcpy(&r, q->inbox[0].data, sizeof r);
+        CHECK(r.header.type == TX_EV_REPLY && r.header.request == 78 && r.status == 0 &&
+              r.count == 0 && r.next == 1);
     }
     q->count = 0;
     /* Progress steps: nothing for the states watcher. */
@@ -1268,6 +1322,29 @@ static void test_watch_states(void)
             others++;
     }
     CHECK(finished == 1 && others == 0);
+    q->count = 0;
+    /* A states watch is told only of jobs that haven't ended (fewer
+     * messages at once); a full watch of every job. */
+    w.header.request = 79;
+    ts_message(&s, &w, sizeof w, &d.who, -1);
+    q = port_of(d.port);
+    CHECK(q->count == 1);
+    if (q->count == 1) {
+        struct tx_reply r;
+        memcpy(&r, q->inbox[0].data, sizeof r);
+        CHECK(r.header.request == 79 && r.count == 0 && r.next == 0);
+    }
+    q->count = 0;
+    w.on = TX_WATCH_ALL;
+    w.header.request = 80;
+    ts_message(&s, &w, sizeof w, &d.who, -1);
+    q = port_of(d.port);
+    CHECK(q->count == 2);
+    if (q->count == 2) {
+        struct tx_reply r;
+        memcpy(&r, q->inbox[1].data, sizeof r);
+        CHECK(r.header.request == 80 && r.count == 1 && r.next == 1);
+    }
     q->count = 0;
     w.on = TX_WATCH_MODE_MAX + 1;
     CHECK(ask(&d, &w, sizeof w, -1) == -EINVAL);
@@ -1571,6 +1648,7 @@ int main(void)
     test_per_file_buttons();
     test_files_pages();
     test_watch_states();
+    test_file_act_waits_for_the_walk();
     fs_reset();
     os_reset();
     if (failures != 0) {

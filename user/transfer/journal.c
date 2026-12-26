@@ -383,6 +383,7 @@ int tj_set_walked(struct tj_job *j)
     struct line l = { .size = 0 };
     put_word(&l, "walked");
     emit(j, &l);
+    changed(j, TJ_WALKED);
     return 0;
 }
 

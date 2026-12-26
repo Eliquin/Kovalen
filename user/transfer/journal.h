@@ -74,6 +74,7 @@
 #define TJ_ITEMS_MAX     1000000u       /* a bigger job is refused, in parts */
 #define TJ_POOL_MAX      (96u << 20)    /* bytes of names, at most          */
 #define TJ_NONE          UINT32_MAX     /* "no parent": a top item          */
+#define TJ_WALKED        (UINT32_MAX - 1) /* on_change: every item is listed  */
 /* The longest record: "item" and six numbers, then a name of 255 bytes
  * escaped (3 bytes each), with room to spare. */
 #define TJ_LINE_MAX      1024
@@ -209,9 +210,11 @@ struct tj_job {
     uint32_t waiting, done, aside;
     /* Told of each item whose state changed (set aside, decided, done),
      * after the change, in the thread that made it; TJ_NONE: every item
-     * went (tj_clear_items). transferk keeps its list of waiting files by
-     * it without reading the job from another thread. NULL: nobody; not
-     * called while tj_replay reads a journal. */
+     * went (tj_clear_items); TJ_WALKED: every item is listed now
+     * (tj_set_walked; ids are below TJ_ITEMS_MAX, so neither is an item).
+     * transferk keeps its list of waiting files by it without reading the
+     * job from another thread. NULL: nobody; not called while tj_replay
+     * reads a journal. */
     void (*on_change)(void *arg, uint32_t id);
     void *change_arg;
 };

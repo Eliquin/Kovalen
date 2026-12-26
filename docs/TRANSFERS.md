@@ -545,3 +545,125 @@ fix (host test 292 checks, ASan/UBSan and ThreadSanitizer):
 The service fuzzer, given real conversations and journals planted at
 start as seeds, then found a copy from an empty list of waiting files
 (a 0-byte memcpy from NULL, undefined behaviour; fixed, with a check).
+
+## 13. The Transfers window and the panel item (TR3)
+
+The owner chose the layout (option B with a queue for every file, drawn
+as "B2", 26 December 2026): sections on the left (Running, Waiting for
+you, Queued, History) with the chosen section's jobs under them; on the
+right the chosen job's numbers, its Pause and Cancel, the set-aside
+files grouped by reason with a decision "for all", and the job's files,
+each with its own state and buttons. **The other files always go on.**
+
+**Per file** (the owner's words, 26 December 2026):
+
+- **Stop**: the file being copied stops, its half-copy is removed, and
+  it is set aside as "Stopped by you" (reason `TJ_REASON_STOPPED`,
+  decisions Retry or Skip): Retry puts it back in the queue.
+- **Skip**: the file is never copied (`done` with `TJ_DONE_SKIPPED |
+  TJ_DONE_BY_YOU`, "Skipped by you"). For the file being copied it is a
+  Stop that ends as skipped.
+- **Undo**: takes back a Skip while the job hasn't ended (journal line
+  `unskip ID`, files and links only).
+- **Last**: a waiting file goes after all the others. **In memory only**:
+  a restarted transferk forgets it (the journal keeps what was done, not
+  the person's order; K816).
+
+Folders have no buttons (their files do). The filter shows All, Left to
+do (not done) or Set aside. The buttons are refused ("still finding its
+files") until the job has listed every file: a walk cut short is done
+again and numbers the files afresh, so a choice for an old number would
+land on another file; the choices queued for the old numbers are dropped
+when a walk begins again.
+
+**How Stop and Skip reach the worker.** The engine publishes the item it
+is about to work on (`item_now`, sequentially consistent) and then reads
+`actions_pending`; the service stores an action and then sets
+`actions_pending` (also sequentially consistent) and reads `item_now`.
+One of the two always sees the other: either the worker applies the
+action at its next item, or the service sees that the file is the
+current one and asks the engine to stop it (`te_request_stop`). After
+publishing, the worker checks the file's state again, so a Skip that
+lands between the two is never lost. Before publishing, the worker drops
+any stop left over (one that came as the file ended, or for a Skip both
+sides took): a stop is meant only for a file seen as current, so a file
+put back by Undo or Retry is never stopped by an old one. A Stop and a Pause asked together
+both hold (the file is set aside or skipped first, then the job pauses;
+before stage 2's test this lost the Skip).
+
+**What the window reads.** `TX_FILES` (agents may read it) returns up to
+256 rows of the chosen filter from a row index (the window asks for the
+rows in sight), with how many pass each filter; transferk keeps a
+compact mirror of every job's files (size, parent, name, state, the Last
+mark) for it. `TX_FILE_ACT` is the person's Stop, Skip, Last and Undo;
+agents are refused (rule "agents may only look", until TR6). Every
+button in the window that changes something is `KUI_PERSON_ONLY`, and a
+refusal shows transferk's own words and rule. The window reads the job
+list and the rows at most every 250 ms while a job runs and every 2 s
+otherwise, woken by transferk's progress on its port (`kui_watch`).
+
+**The panel item** ("transfers", before the bell; Settings > Panel can
+move or hide it) is shown only while jobs are active, with a count badge
+in the accent colour, amber while a job waits for the person (section 2,
+decision 3); a click opens the window, or brings the one the desktop
+started to the front. The desktop watches transferk with the new
+`TX_WATCH_STATES` mode (a job's state changes only: no wake-up per
+progress step) on a port of its own (transferk's events never crowd the
+desktop's port) and never waits for an answer: HELLO and WATCH go out,
+replies are read when the port is readable in the main loop's one
+`handle_wait`. Turning a states watch on sends every job that hasn't
+ended once, then the answer with how many were sent of how many; only
+if none was lost are the jobs not heard of dropped. A new job always
+gets a place in the desktop's list (when it is full, an ended job's).
+The desktop turns the watch on again every 30 s while jobs are active
+and every 5 minutes while none is, which puts right an event lost to a
+full port. The list's rules are a pure file of their own
+(user/programs/desktop/transfer_jobs.c, host-tested). A panel item missing from a saved order
+(a panel arranged before TR3) goes before the item that follows it by
+default, so Transfers lands before the bell, not past the desktop strip.
+
+**Tests.** Engine host test (per-file actions on the in-memory disk,
+with and without threads, crash replay, the between-items Skip, Last's
+order, Undo's refusals); service host test (the list and filters,
+paging by row, every refusal, an agent may read but not act, Stop/Skip
+of the current file with a Pause, Last ordering, Retry, the states
+watch); the service fuzzer with the two new requests; `transfers
+--selftest` against a fake transferk (words, model, every button as a
+person and as an agent, six golden pictures: dark, light, 150%, high
+contrast, the set-aside filter, no service); the shell scene (the badge,
+blue and amber); Settings' panel page; the panel items host test.
+
+### 13b. The fresh review of TR3 (26 December 2026)
+
+A fresh agent reviewed the three stages (security and concurrency). Every
+claim was checked against the code; all true. Fixed, each with a test
+that fails without the fix:
+
+1. A stop was never cleared when it came too late: asked as the file
+   ended, or for a Skip both sides took at the file's start, it stopped
+   the file's next run (after an Undo the file was skipped again, the
+   Undo lost; after a Retry it was set aside as stopped). Now dropped at
+   each item's start (engine host test: a planted stale stop, Skip and
+   Stop).
+2. The desktop's list held at most 64 jobs and threw a new one away when
+   full; with transferk dropping ended jobs without a word, and the
+   desktop asking again only while jobs were active, a running job could
+   stay off the panel. A watch's answer could also be lost to a full
+   port, or come after a lost job message and make the list forget a
+   live job. Now a new job always gets a place, the answer says how many
+   jobs were sent of how many and the list forgets only when none was
+   lost, a states watch is told only of jobs that haven't ended, and the
+   watch is turned on again while idle too (transfer_jobs host test;
+   service host test with a full port).
+3. Per-file choices made while a job was still listing its files were
+   kept by item number; a walk cut short and done again numbers them
+   afresh, so a Skip could land on another file. Now refused until the
+   walk is done, and queued choices dropped when a walk begins again
+   (service host test: a planted journal cut during its walk).
+4. (Minor.) A move's last steps took a stop of the file for a pause of
+   the job. Now only the job's cancel or pause end them there; a stop
+   that comes after the copy is whole changes nothing (engine host test:
+   a stop as the source is deleted).
+5. (Minor, not changed.) TX_FILES scans every item under the lock for
+   its page; a program of the person can slow its own transfers with it.
+   Noted with K817's per-job record.

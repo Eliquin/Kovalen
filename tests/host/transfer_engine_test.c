@@ -666,10 +666,22 @@ static int m_replace_(int base, const char *from, const char *to, const struct t
 }
 static int m_replace(void *c, int b, const char *f, const char *t, const struct te_stat *e) { (void)c; return LOCKED(m_replace_(b, f, t, e)); }
 
+/* Set by a test: the next unlink of this path asks the engine to stop the
+ * file being worked on, then fails with -EINTR, as a stop landing while a
+ * move deletes its source would. */
+static struct te_engine *stop_on_unlink;
+static const char *stop_on_unlink_path;
+
 static int m_unlink_(int base, const char *rel)
 {
     char p[TJ_PATH_MAX];
     int err = full(base, rel, p);
+    if (err == 0 && stop_on_unlink != NULL && stop_on_unlink_path != NULL &&
+        strcmp(p, stop_on_unlink_path) == 0) {
+        te_request_stop(stop_on_unlink, te_item_now(stop_on_unlink), false);
+        stop_on_unlink = NULL;
+        return -EINTR;
+    }
     if (err == 0)
         err = fault(F_UNLINK, p);
     if (err < 0)
@@ -2306,6 +2318,33 @@ static void test_per_file_actions(const struct te_fs *fs)
     r.e.pass_arg = &h;
     CHECK(te_run(&r.e) == TE_FINISHED);
     CHECK(h.late_skip == TJ_NONE && !exists("/dst/x.txt") && exists("/dst/photos/a.jpg"));
+    finish(&r);
+
+    /* A stop left over from before (it came as the file ended, or for a
+     * Skip already taken) never stops the file's next run: after an Undo,
+     * or a Retry, the file is copied whole (TR3 review, finding 1). */
+    for (int skip = 0; skip < 2; skip++) {
+        world(true);
+        put_big("/src/big", 3 * TE_PIPE_CHUNK);
+        const char *const list[] = { "/src/big", "/src/x.txt", NULL };
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, list, fs) == 0);
+        te_request_stop(&r.e, 0, skip);         /* (item 0 is big, as above) */
+        CHECK(te_run(&r.e) == TE_FINISHED);
+        CHECK(r.job.items[0].state == TJ_DONE && (r.job.items[0].done & TJ_DONE_SKIPPED) == 0);
+        CHECK(exists("/dst/big") && find("/dst/big")->size == 3 * TE_PIPE_CHUNK);
+        finish(&r);
+    }
+
+    /* A stop of the file while its move deletes the source comes too late
+     * (the copy is whole): the job isn't paused for it (finding 1b). */
+    world(true);
+    const char *const one[] = { "/src/x.txt", NULL };
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    stop_on_unlink = &r.e;
+    stop_on_unlink_path = "/src/x.txt";
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(stop_on_unlink == NULL && strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    CHECK(exists("/src/x.txt") && r.e.kept_sources == 1);  /* kept, and counted */
     finish(&r);
     CHECK(open_handles() == 0);
 }

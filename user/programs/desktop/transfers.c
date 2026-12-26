@@ -22,14 +22,16 @@
  * port of its own (never the desktop's: transferk's events can't crowd
  * out the windows' messages). It never waits for transferk: HELLO and
  * WATCH go out, and what comes back is read when that port is readable
- * (the main loop's one handle_wait). Turning the watch on sends every
- * job's state first, then the answer; on the answer, jobs not heard of
- * again are forgotten (a job removed from the list sends nothing). While
- * jobs are active the watch is turned on again every RESEED_MS, so an
- * event lost to a full port is put right within that time.
+ * (the main loop's one handle_wait). Turning the watch on sends the state
+ * of every job that hasn't ended, then the answer with how many were sent
+ * of how many; if none was lost, jobs not heard of again are forgotten (a
+ * job removed from the list sends nothing). The watch is turned on again
+ * every RESEED_MS while jobs are active and every IDLE_RESEED_MS while
+ * none is, so an event lost to a full port is put right within that time.
  */
 #include "desktop.h"
 #include "transfer/protocol.h"
+#include "transfer_jobs.h"
 
 #define BACKOFF_FIRST_MS    1000
 #define BACKOFF_MAX_MS      60000
@@ -47,14 +49,14 @@ static struct {
 
 /* The jobs as transferk last told them (the panel item's state). */
 #define RESEED_MS           30000
+#define IDLE_RESEED_MS      300000
 static struct {
     int      port;                      /* ours: transferk's events, -1     */
     bool     asked;                     /* HELLO and WATCH sent             */
     bool     refused;                   /* HELLO refused: not until restart */
-    uint32_t next_request, seed_request, seed_gen;
+    uint32_t next_request, seed_request;
     uint64_t next_seed;
-    struct { uint64_t job; uint8_t state; uint32_t gen; } jobs[TX_JOBS_MAX];
-    uint32_t count;
+    struct tjobs list;                  /* transfer_jobs.c's rules          */
     int64_t  window_pid;                /* the Transfers window we started  */
 } tw = { .port = -1 };
 
@@ -64,7 +66,7 @@ static void forget_jobs(void)
         handle_close(tw.port);
     tw.port = -1;
     tw.asked = tw.refused = false;
-    tw.count = 0;
+    tw.list.count = 0;
     panel_changed();
 }
 
@@ -77,7 +79,7 @@ static void ask_states(void)
     if (port_send(tk.port, &w, sizeof w, NO_HANDLE, 0) < 0)
         return;                         /* (busy: the next reseed asks) */
     tw.seed_request = w.header.request;
-    tw.seed_gen++;
+    tjobs_seed_begin(&tw.list);
 }
 
 /* transferk's port is known: say hello and watch, without waiting. */
@@ -104,18 +106,6 @@ static void watch_transferk(void)
     tw.asked = true;
     ask_states();
     tw.next_seed = desktop.now + RESEED_MS;
-}
-
-static void job_told(const struct tx_progress *p)
-{
-    for (uint32_t i = 0; i < tw.count; i++)
-        if (tw.jobs[i].job == p->job) {
-            tw.jobs[i].state = p->state;
-            tw.jobs[i].gen = tw.seed_gen;
-            return;
-        }
-    if (tw.count < TX_JOBS_MAX)
-        tw.jobs[tw.count++] = (typeof(tw.jobs[0])){ p->job, p->state, tw.seed_gen };
 }
 
 int transfers_port(void)
@@ -145,7 +135,7 @@ void transfers_read(void)
             memcpy(&p, data, sizeof p);
             if (p.state < TX_QUEUED || p.state > TX_FAILED)
                 continue;               /* (hostile or newer: not shown) */
-            job_told(&p);
+            tjobs_told(&tw.list, p.job, p.state);
             changed = true;
         } else if (h.type == TX_EV_REPLY && size == (long)sizeof(struct tx_reply)) {
             struct tx_reply r;
@@ -155,49 +145,29 @@ void transfers_read(void)
                 program_log(LOG_PROBLEM, "desktop: transferk refused the panel (%s)",
                             error_name(r.status));
             }
-            if (r.status == 0 && h.request == tw.seed_request) {
-                /* Every job was told before this: the rest are gone. */
-                uint32_t kept = 0;
-                for (uint32_t i = 0; i < tw.count; i++)
-                    if (tw.jobs[i].gen == tw.seed_gen)
-                        tw.jobs[kept++] = tw.jobs[i];
-                changed |= kept != tw.count;
-                tw.count = kept;
-            }
+            if (r.status == 0 && h.request == tw.seed_request)
+                changed |= tjobs_seed_end(&tw.list, r.count, r.next);
         }
     }
     if (changed)
         panel_changed();
 }
 
-static bool active(uint8_t state)
-{
-    return state == TX_QUEUED || state == TX_RUNNING || state == TX_PAUSED ||
-           state == TX_WAITING;
-}
-
 uint32_t transfers_active(void)
 {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < tw.count; i++)
-        n += active(tw.jobs[i].state);
-    return n;
+    return tjobs_active(&tw.list);
 }
 
 bool transfers_waiting(void)
 {
-    for (uint32_t i = 0; i < tw.count; i++)
-        if (tw.jobs[i].state == TX_WAITING)
-            return true;
-    return false;
+    return tjobs_waiting(&tw.list);
 }
 
 void transfers_scene(uint32_t active, bool waiting)
 {
-    tw.count = 0;
+    tw.list.count = 0;
     for (uint32_t i = 0; i < active && i < TX_JOBS_MAX; i++)
-        tw.jobs[tw.count++] = (typeof(tw.jobs[0])){
-            1000 + i, waiting && i == 0 ? TX_WAITING : TX_RUNNING, tw.seed_gen };
+        tjobs_told(&tw.list, 1000 + i, waiting && i == 0 ? TX_WAITING : TX_RUNNING);
     panel_changed();
 }
 
@@ -249,11 +219,15 @@ uint64_t transfers_tick(void)
         int64_t got = wait_child_no_hang(tk.pid, &code);
         if (got == -EAGAIN) {
             /* Still running: the panel's watch (sent once its port is
-             * known; again every RESEED_MS while jobs are active). */
+             * known; again every RESEED_MS while jobs are active, every
+             * IDLE_RESEED_MS while none is). */
             watch_transferk();
-            if (tw.asked && transfers_active() > 0 && desktop.now >= tw.next_seed) {
+            uint64_t every = transfers_active() > 0 ? RESEED_MS : IDLE_RESEED_MS;
+            if (tw.asked && desktop.now >= tw.next_seed) {
                 ask_states();
-                tw.next_seed = desktop.now + RESEED_MS;
+                tw.next_seed = desktop.now + every;
+            } else if (tw.asked && tw.next_seed > desktop.now + every) {
+                tw.next_seed = desktop.now + every;     /* (a job began) */
             }
             return 1000;                /* look again in 1 s */
         }

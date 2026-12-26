@@ -1130,8 +1130,12 @@ static enum step move_kept(struct te_engine *e, uint32_t id, int err)
 {
     struct tj_item *it = &e->job->items[id];
     int code = err < 0 ? -err : err;
-    if (code == EINTR && stop_asked(e))
-        return __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE) ? STEP_CANCEL : STEP_PAUSE;
+    /* (Only the job's cancel or pause end it here: a stop of this one
+     * file comes too late, the copy is whole, and must not pause the job.) */
+    if (code == EINTR && __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE))
+        return STEP_CANCEL;
+    if (code == EINTR && __atomic_load_n(&e->pause_request, __ATOMIC_ACQUIRE))
+        return STEP_PAUSE;
     enum tp_class class = tp_classify(code, true);
     if (class == TP_JOB || roots_gone(e, it->top))
         return pause_for(e, class == TP_JOB ? code : ENODEV, NULL);
@@ -1244,9 +1248,10 @@ static enum step finish_unmoved(struct te_engine *e, uint64_t *next, bool *chang
             long lb = fs->readlink(fs->ctx, e->dest_base, drel, b, sizeof b);
             same = la >= 0 && lb >= 0 && strcmp(a, b) == 0;
         }
-        if (err == -EINTR && stop_asked(e))
-            return __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE) ? STEP_CANCEL
-                                                                          : STEP_PAUSE;
+        if (err == -EINTR && __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE))
+            return STEP_CANCEL;
+        if (err == -EINTR && __atomic_load_n(&e->pause_request, __ATOMIC_ACQUIRE))
+            return STEP_PAUSE;
         if (!same) {
             if (err < 0 && err != -EINTR) {
                 if ((s = move_kept(e, id, err)) != STEP_ON)
@@ -1909,7 +1914,11 @@ enum te_result te_run(struct te_engine *e)
              * at the person's choices. With te_request_actions' order
              * (actions_pending, then item_now) one of the two sides sees
              * the other: a Skip asked as this file begins is either taken
-             * here, or its asker sees the file is current and stops it. */
+             * here, or its asker sees the file is current and stops it.
+             * A stop left from before (asked as this file last ended, or
+             * for a Skip taken here last time) is dropped first: no stop
+             * for it can be meant until it is seen as current again. */
+            __atomic_store_n(&e->stop_item, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&e->item_now, id, __ATOMIC_SEQ_CST);
             if (__atomic_exchange_n(&e->actions_pending, 0, __ATOMIC_SEQ_CST) &&
                 e->at_pass != NULL && e->at_pass(e->pass_arg))
