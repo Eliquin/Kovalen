@@ -10,6 +10,11 @@
  *     ...  tc_wait(&c, ...)  for progress  ...
  *     tc_close(&c);
  *
+ * SEVERAL CONNECTIONS. Each tc_client is a connection of its own
+ * (tx_header.conn, numbered by this library), so one program may have
+ * several - one per thread; a tc_client itself is for one thread at a
+ * time.
+ *
  * Every call waits for its answer (at most TC_ANSWER_MS) and returns 0 or
  * a negative errno; a refusal also fills *reply (its rule and words), so
  * a program can say which rule decided. Progress events that arrive
@@ -29,6 +34,7 @@ struct tc_client {
     int      service;                   /* SEND to transferk, -1           */
     int      port;                      /* ours: answers and progress      */
     uint32_t next_request;
+    uint32_t conn;                      /* this connection's number        */
     void   (*on_progress)(void *arg, const struct tx_progress *p);
     void    *progress_arg;
 };

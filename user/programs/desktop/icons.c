@@ -63,11 +63,12 @@
  * Windows does). Files dropped on the wallpaper from elsewhere go into
  * ~/Desktop, on a folder icon into that folder; copy or move as fileops'
  * drop_decide says (Windows' rules). Each copy or move is a job of
- * jobs.c: on a thread of its own, so the screen never stops, up to
- * JOBS_AT_ONCE at a time and the rest waiting their turn - none is
- * refused. Each has its own box with Cancel when it takes more than a
- * moment (a waiting one says so; Cancel takes it off the list), and what
- * went wrong is said at its end, as Files says it.
+ * jobs.c, done by transferk (TR4) and followed on a thread of its own, so
+ * the screen never stops; one at a time, the rest waiting their turn -
+ * none is refused. Each has its own box with Cancel when it takes more
+ * than a moment (a waiting one says so; Cancel takes it off the list),
+ * and what went wrong is said at its end, as Files says it; files that
+ * wait for the person (a taken name, with "ask") open Transfers.
  *
  * KEEPING UP
  * Every two seconds the folder's modification time is looked at (one
@@ -511,10 +512,25 @@ static void job_finish(struct desk_job *j)
 {
     if (j->box != 0 && j->box != UINT32_MAX)
         dialog_close_id(j->box);
-    if (j->move && j->clip_clear && j->report.failures == 0 && !j->report.cancelled)
+    if (j->move && j->clip_clear && j->report.failures == 0 && !j->report.cancelled &&
+        j->waiting == 0 && !j->paused)
         clipboard_clear(j->clip_sequence);
     const struct op_report *r = &j->report;
-    if ((r->failures > 0 || r->cancelled) && j->started) {
+    /* Some of it waits for the person (a taken name, a file that failed),
+     * or the job paused: Transfers has it (TR4). */
+    if ((j->waiting > 0 || j->paused) && r->failures == 0 && !r->cancelled) {
+        char text[300];
+        if (j->paused)
+            snprintf(text, sizeof text, "The %s paused: %.120s.\n\nIt goes on from Transfers.",
+                     j->move ? "move" : "copy", j->paused_why);
+        else
+            snprintf(text, sizeof text, "%u of %lu items %s; %u wait%s for you in Transfers "
+                     "(a name that is taken, or a file that couldn't be done).", r->items,
+                     (unsigned long)j->count, j->move ? "were moved" : "were copied",
+                     j->waiting, j->waiting == 1 ? "s" : "");
+        message_box(j->move ? "Move" : "Copy", text, "info");
+        transfers_open_window();
+    } else if ((r->failures > 0 || r->cancelled) && j->started) {
         char text[400];
         size_t n = (size_t)snprintf(text, sizeof text, "%s %u of %lu items %s.",
                                     r->cancelled ? "Cancelled:" : "Not everything went:",
@@ -533,15 +549,21 @@ static void job_finish(struct desk_job *j)
 static void job_text(const struct desk_job *j, char *text, size_t size)
 {
     if (j->started) {
-        uint32_t item = __atomic_load_n(&j->item, __ATOMIC_ACQUIRE);
-        snprintf(text, size, "%s %u of %lu: %s\n\nCancel stops after the file being %s.",
-                 j->move ? "Moving" : "Copying", item + 1, (unsigned long)j->count,
-                 path_name(j->paths[item < j->count ? item : 0]), j->move ? "moved" : "copied");
+        uint32_t done = __atomic_load_n(&j->items_done, __ATOMIC_ACQUIRE);
+        uint32_t total = __atomic_load_n(&j->items_total, __ATOMIC_ACQUIRE);
+        if (total == 0)
+            snprintf(text, size, "%s %.120s%s ...\n\nCancel stops it.",
+                     j->move ? "Moving" : "Copying", path_name(j->paths[0]),
+                     j->count > 1 ? " and the rest" : "");
+        else
+            snprintf(text, size, "%s: %u of %u items done.\n\nCancel stops it.",
+                     j->move ? "Moving" : "Copying", done, total);
         return;
     }
     size_t ahead = jobs_waiting_before(j);
-    snprintf(text, size, "Waiting for its turn: %d copies are going on, %lu more wait before "
-             "this one.\n\nCancel takes it off the list.", JOBS_AT_ONCE, (unsigned long)ahead);
+    snprintf(text, size, "Waiting for its turn: another copy to the desktop is going on, %lu "
+             "more wait before this one.\n\nCancel takes it off the list.",
+             (unsigned long)ahead);
 }
 
 /* Finished jobs are handed back; each running or waiting job gets its box
@@ -1064,7 +1086,9 @@ static struct desk_job *transfer(const char *const *paths, size_t count, const c
         message_box(what, why, "info");
         return NULL;
     }
-    struct desk_job *j = jobs_add(paths, count, dest, move);
+    /* The person's choice for a name that is taken, read now (TR4). */
+    bool rename = system_name_clash_load() == SYSTEM_CLASH_RENAME;
+    struct desk_job *j = jobs_add(paths, count, dest, move, rename);
     if (j == NULL) {
         message_box(what, "There isn't enough memory to start the copy.", "info");
         return NULL;

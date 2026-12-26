@@ -14,14 +14,13 @@
  *   - checks what Files always checked first, before anything is asked
  *     (paste_problem: into itself, onto itself; and for a copy whether it
  *     fits, check_room);
- *   - splits the work into transferk jobs, one per source folder (and per
- *     destination, for an Undo's move), TJ_SOURCES_MAX sources each, and
- *     runs them one after the other;
- *   - follows each one (its progress to the status bar, Esc cancels it)
- *     until it ends, waits for the person or pauses;
- *   - reads its top items (TX_FILTER_TOPS: each source's name where it
- *     went) into the results the window has always had (done, landed,
- *     made, restored), so Undo and the selection go on as before.
+ *   - hands the list to the batch library (transfer/batch.c, shared with
+ *     the desktop and the `transfer` command): one transferk job per
+ *     source folder (and per destination, for an Undo's move), followed
+ *     until it ends, waits for the person or pauses (its progress to the
+ *     status bar, Esc cancels it), and where each item went read back;
+ *   - turns that into the results the window has always had (done,
+ *     landed, made, restored), so Undo and the selection go on as before.
  * A name that is taken: the person's setting ([files] name_clash,
  * Settings > Storage; owner, 26 December 2026) - "ask" sets the clashing
  * files aside in the job (the rest are copied) and the window says how
@@ -43,11 +42,7 @@
  * The connection to transferk is the worker's alone (one per job).
  */
 #include "files.h"
-#include "transfer/client.h"
-
-#define FOLLOW_STEP_MS  100             /* a look at the port, and at cancel */
-#define RECORD_EVERY_MS 1000            /* the job's record, in case an     */
-                                        /* event was lost (a full port)     */
+#include "transfer/batch.h"
 
 static const char *service_name;        /* a test's transferk (or NULL)    */
 
@@ -118,369 +113,80 @@ static void check_room(struct file_job *job)
     job->total_counted = true;
 }
 
-/* One transferk job as Files follows it. */
-struct follow {
-    struct file_job *job;
-    uint64_t id;                        /* 0 until transferk answered      */
-    uint64_t bytes_before;              /* the earlier jobs' bytes          */
-    unsigned items_before;
-};
-
-static const char *verb_of(const struct file_job *job, uint8_t op, uint8_t state)
-{
-    if (state == TX_QUEUED)
-        return "Waiting";               /* for its disk: another job uses it */
-    switch (job->kind) {
-    case FILE_JOB_TRASH:   return "Trashing";
-    case FILE_JOB_RESTORE: return "Restoring";
-    default:               break;
-    }
-    return op == TJ_DELETE ? "Deleting" : op == TJ_MOVE ? "Moving" : "Copying";
-}
-
 /* transferk's progress, for the job followed: to the status bar. */
-static void on_progress(void *arg, const struct tx_progress *p)
+static void batch_progress(void *arg, const struct tx_progress *p, uint64_t before_bytes,
+                           uint32_t before_items)
 {
-    struct follow *f = arg;
-    if (f->id == 0 || p->job != f->id)
-        return;
-    struct file_job *job = f->job;
+    struct file_job *job = arg;
+    const char *verb = p->state == TX_QUEUED ? "Waiting"      /* for its disk */
+                     : job->kind == FILE_JOB_TRASH ? "Trashing"
+                     : job->kind == FILE_JOB_RESTORE ? "Restoring"
+                     : p->op == TJ_DELETE ? "Deleting" : p->op == TJ_MOVE ? "Moving" : "Copying";
     mutex_lock(&job->lock);
-    strlcpy(job->progress.verb, verb_of(job, p->op, p->state), sizeof job->progress.verb);
+    strlcpy(job->progress.verb, verb, sizeof job->progress.verb);
     strlcpy(job->progress.current, p->title, sizeof job->progress.current);
-    job->progress.files = f->items_before + p->items_done;
-    job->progress.bytes = f->bytes_before + p->bytes_done;
-    /* A counted total (check_room) stays; else transferk's own. */
-    if (!job->total_counted)
-        job->progress.total = f->bytes_before + p->bytes_total;
+    job->progress.files = before_items + p->items_done;
+    job->progress.bytes = before_bytes + p->bytes_done;
+    if (!job->total_counted)            /* a counted total (check_room) stays */
+        job->progress.total = before_bytes + p->bytes_total;
     mutex_unlock(&job->lock);
 }
 
-/* Has the job ended, or does it wait for the person (Transfers)? */
-static bool settled(uint8_t state)
+static bool batch_cancelled(void *arg)
 {
-    return state == TX_WAITING || state == TX_FINISHED || state == TX_CANCELLED ||
-           state == TX_FAILED || state == TX_PAUSED;
+    return cancel_asked(arg);
 }
 
-/* The job's whole record (TX_LIST). -ENOENT: it was forgotten. */
-static int job_record(struct tc_client *c, uint64_t id, struct tx_job_record *out)
+static void batch_note(void *arg, const char *what, const char *why)
 {
-    struct tx_job_record *all = NULL;
-    uint32_t count = 0;
-    struct tx_reply r;
-    int err = tc_list(c, &all, &count, &r);
-    if (err < 0)
-        return err;
-    err = -ENOENT;
-    for (uint32_t i = 0; i < count; i++)
-        if (all[i].job == id) {
-            *out = all[i];
-            err = 0;
-            break;
-        }
-    free(all);
-    return err;
-}
-
-/* Follow job f->id until it settles (Esc: TX_CANCEL once); its record. */
-static int follow_job(struct tc_client *c, struct follow *f, struct tx_job_record *out)
-{
-    bool cancel_sent = false;
-    uint64_t next_look = 0;
-    for (;;) {
-        if (!cancel_sent && cancel_asked(f->job)) {
-            struct tx_reply r;
-            (void)tc_control(c, TX_CANCEL, f->id, &r);  /* (ended meanwhile: fine) */
-            cancel_sent = true;
-            next_look = 0;
-        }
-        int err = tc_wait(c, FOLLOW_STEP_MS);
-        if (err < 0 && err != -ETIMEDOUT)
-            return err;                 /* transferk has gone */
-        uint64_t now = uptime_ms();
-        if (now < next_look)
-            continue;
-        next_look = now + RECORD_EVERY_MS;
-        err = job_record(c, f->id, out);
-        if (err < 0)
-            return err;
-        if (settled(out->state))
-            return 0;
-    }
-}
-
-/* Room for the job's refusal or problem, in the report. */
-static void note(struct file_job *job, const char *what, const char *text)
-{
+    struct file_job *job = arg;
     char line[REPORT_LINE_MAX];
-    snprintf(line, sizeof line, "%s: %s", what, text);
-    job->report.failures++;
+    snprintf(line, sizeof line, "%s: %s", what, why);
     report_note(&job->report, line);
 }
 
-/*
- * One transferk job over job->paths[idx[0..n-1]] (one folder's), and its
- * results into the Files job. `names`: each one's name at the
- * destination (NULL: their own). false: Files should stop (transferk has
- * gone, or Esc).
- */
-static bool run_one(struct file_job *job, struct tc_client *c, uint8_t op, uint8_t conflict,
-                    uint32_t flags, const char *dest, const uint32_t *idx, uint32_t n,
-                    const char *const *names)
+/* Room for one more problem of Files' own, in the report. */
+static void note(struct file_job *job, const char *what, const char *why)
 {
-    const char **sources = calloc(n, sizeof *sources);
-    if (sources == NULL) {
+    job->report.failures++;
+    batch_note(job, what, why);
+}
+
+/* Run `items` (count of them) through transferk; the batch's results into
+ * the job. Each item's own results are read by the caller. */
+static void run_items(struct file_job *job, struct tc_client *c, struct tb_item *items,
+                      size_t count)
+{
+    struct tb_batch b = { .items = items, .count = count, .on_progress = batch_progress,
+                          .cancelled = batch_cancelled, .note = batch_note, .arg = job };
+    int err = tb_run(c, &b);
+    if (err == -ENOMEM)
         note(job, "Files", "not enough memory to ask for the work");
-        return false;
-    }
-    for (uint32_t k = 0; k < n; k++)
-        sources[k] = job->paths[idx[k]];
-    struct follow f = { .job = job, .bytes_before = job->report.bytes,
-                        .items_before = job->report.files };
-    c->on_progress = on_progress;
-    c->progress_arg = &f;
-    struct tx_reply r;
-    memset(&r, 0, sizeof r);
-    int err = tc_job_new_named(c, op, conflict, flags, dest, sources, names, n, &f.id, &r);
-    free(sources);
-    if (err < 0) {
-        note(job, "Transfers refused it", r.text[0] != '\0' ? r.text : error_name(err));
-        return err != -ECONNRESET && err != -EPIPE && err != -ETIMEDOUT;
-    }
-    job->tx_job = f.id;
-    struct tx_job_record rec;
-    err = follow_job(c, &f, &rec);
-    c->on_progress = NULL;
-    if (err < 0) {
-        note(job, "Transfers stopped answering", error_name(err));
-        return false;
-    }
-    job->report.bytes += rec.bytes_done;
-    job->report.files += rec.items_done;
-    job->waiting += rec.items_aside;
-    if (rec.state == TX_CANCELLED)
-        job->report.cancelled = true;
-    if (rec.state == TX_FAILED)
-        note(job, "The job failed", rec.text[0] != '\0' ? rec.text : "(no reason given)");
-    if (rec.state == TX_PAUSED) {
+    job->report.failures += b.failures;
+    job->report.bytes += b.bytes;
+    job->report.files += b.items_done;
+    job->report.items += b.tops_done;
+    job->report.renamed += b.renamed;
+    job->waiting += b.waiting;
+    if (b.paused && !job->paused) {
         job->paused = true;
-        strlcpy(job->paused_why, rec.text[0] != '\0' ? rec.text : "paused", REPORT_LINE_MAX);
+        strlcpy(job->paused_why, b.paused_why, REPORT_LINE_MAX);
     }
-
-    /* Its top items: where each source went. */
-    uint32_t from = 0;
-    do {
-        struct tx_files_head head;
-        struct tx_file_record *recs = NULL;
-        uint32_t next = 0;
-        err = tc_files(c, f.id, from, TX_FILTER_TOPS, &head, &recs, &next, &r);
-        if (err < 0) {
-            note(job, "Can't read what the job did", r.text[0] != '\0' ? r.text
-                                                                       : error_name(err));
-            break;
-        }
-        for (uint32_t k = 0; k < head.count; k++) {
-            const struct tx_file_record *t = &recs[k];
-            if (t->top >= n)
-                continue;               /* (not ours: never from transferk) */
-            uint32_t i = idx[t->top];
-            char name[FILE_NAME_MAX];
-            strlcpy(name, t->name, sizeof name);    /* (a hostile one is cut) */
-            bool done = t->state == TJ_DONE && !(t->done & TJ_DONE_SKIPPED);
-            job->done[i] = done;
-            if (!done)
-                continue;
-            job->report.items++;
-            /* A new name: not the one it had (an Undo: not its old one). */
-            const char *had = job->names != NULL ? job->names[i] : path_name(job->paths[i]);
-            if (job->kind == FILE_JOB_TRANSFER && strcmp(name, had) != 0)
-                job->report.renamed++;
-            if (job->landed != NULL)
-                strlcpy(job->landed[i], name, FILE_NAME_MAX);
-            if (job->made != NULL)
-                strlcpy(job->made[job->made_count++], name, FILE_NAME_MAX);
-            if (job->restored != NULL && path_join(dest, name, job->restored[i]) == 0)
-                strlcpy(job->restored_to, job->restored[i], FILE_PATH_MAX);
-        }
-        free(recs);
-        from = next;
-    } while (from != 0);
-    return !job->report.cancelled;
+    if (b.was_cancelled)
+        job->report.cancelled = true;
+    if (b.last_job != 0)
+        job->tx_job = b.last_job;
 }
 
-/* ------------------------------------------------- splitting the work -- */
-
-/* One source, by the folder it is in (and where it goes). */
-struct entry {
-    const char *folder;                 /* its folder: a prefix of `path`  */
-    uint32_t    folder_length;
-    uint32_t    index;                  /* into job->paths                 */
-    const char *dest;                   /* where it goes ("" none)         */
-};
-
-static int entry_order(const struct entry *x, const struct entry *y)
+static struct tb_item *new_items(struct file_job *job, size_t count)
 {
-    uint32_t n = x->folder_length < y->folder_length ? x->folder_length : y->folder_length;
-    int c = memcmp(x->folder, y->folder, n);
-    if (c == 0 && x->folder_length != y->folder_length)
-        c = x->folder_length < y->folder_length ? -1 : 1;
-    if (c == 0)
-        c = strcmp(x->dest, y->dest);
-    if (c == 0)
-        c = x->index < y->index ? -1 : x->index > y->index;    /* the order picked */
-    return c;
-}
-
-/* Heap sort by entry_order: O(n log n), no extra memory, whatever the
- * order picked (as listing.c sorts a folder). */
-static void sift(struct entry *e, size_t at, size_t n)
-{
-    for (;;) {
-        size_t big = at, l = 2 * at + 1, r = l + 1;
-        if (l < n && entry_order(&e[l], &e[big]) > 0)
-            big = l;
-        if (r < n && entry_order(&e[r], &e[big]) > 0)
-            big = r;
-        if (big == at)
-            return;
-        struct entry t = e[at];
-        e[at] = e[big];
-        e[big] = t;
-        at = big;
-    }
-}
-
-static void sort_entries(struct entry *e, size_t n)
-{
-    if (n < 2)
-        return;
-    for (size_t i = n / 2; i-- > 0;)
-        sift(e, i, n);
-    for (size_t end = n - 1; end > 0; end--) {
-        struct entry t = e[0];
-        e[0] = e[end];
-        e[end] = t;
-        sift(e, 0, end);
-    }
-}
-
-static bool same_group(const struct entry *x, const struct entry *y)
-{
-    return x->folder_length == y->folder_length &&
-           memcmp(x->folder, y->folder, x->folder_length) == 0 && strcmp(x->dest, y->dest) == 0;
-}
-
-/* An entry for `path` ("/a/b" -> folder "/a"; "/b" -> folder "/"). */
-static struct entry entry_of(const char *path, uint32_t index, const char *dest)
-{
-    const char *slash = strrchr(path, '/');
-    uint32_t length = slash == NULL ? 0 : slash == path ? 1 : (uint32_t)(slash - path);
-    return (struct entry){ path, length, index, dest != NULL ? dest : "" };
-}
-
-/* What run_groups asks of each group. */
-struct group_rule {
-    uint8_t  op, conflict;
-    uint32_t flags;
-    bool     dest_is_folder;            /* restore: dest = the group's folder */
-};
-
-/*
- * The entries sorted into groups (one folder, one destination), each run
- * as transferk jobs of at most TJ_SOURCES_MAX sources. `rule_of` decides
- * each group's op and rule; `name_of` (may be NULL) each source's name.
- */
-typedef void (*rule_fn)(struct file_job *job, const struct entry *first, struct group_rule *r);
-typedef const char *(*name_fn)(struct file_job *job, uint32_t index, const struct entry *e,
-                               char *buffer);
-
-static void run_groups(struct file_job *job, struct tc_client *c, struct entry *e, size_t n,
-                       rule_fn rule_of, name_fn name_of)
-{
-    if (n == 0)
-        return;
-    sort_entries(e, n);
-    uint32_t *idx = calloc(TJ_SOURCES_MAX, sizeof *idx);
-    const char **names = calloc(TJ_SOURCES_MAX, sizeof *names);
-    char (*name_buf)[FILE_NAME_MAX] = name_of != NULL ? calloc(TJ_SOURCES_MAX, FILE_NAME_MAX)
-                                                     : NULL;
-    if (idx == NULL || names == NULL || (name_of != NULL && name_buf == NULL)) {
+    struct tb_item *items = calloc(count > 0 ? count : 1, sizeof *items);
+    if (items == NULL)
         note(job, "Files", "not enough memory to ask for the work");
-        goto out;
-    }
-    for (size_t at = 0; at < n && !cancel_asked(job);) {
-        size_t end = at + 1;
-        while (end < n && end - at < TJ_SOURCES_MAX && same_group(&e[at], &e[end]))
-            end++;
-        struct group_rule rule = { 0 };
-        rule_of(job, &e[at], &rule);
-        char dest[FILE_PATH_MAX];
-        if (rule.dest_is_folder) {
-            uint32_t len = e[at].folder_length < sizeof dest ? e[at].folder_length : 0;
-            memcpy(dest, e[at].folder, len);
-            dest[len] = '\0';
-        } else {
-            strlcpy(dest, e[at].dest, sizeof dest);
-        }
-        bool named = false;
-        for (size_t k = at; k < end; k++) {
-            idx[k - at] = e[k].index;
-            names[k - at] = "";
-            if (name_of != NULL) {
-                const char *name = name_of(job, e[k].index, &e[k], name_buf[k - at]);
-                if (name != NULL) {
-                    names[k - at] = name;
-                    named = true;
-                }
-            }
-        }
-        if (!run_one(job, c, rule.op, rule.conflict, rule.flags, dest, idx, (uint32_t)(end - at),
-                     named || (rule.flags & TJ_RESTORE) ? names : NULL))
-            break;
-        at = end;
-    }
-out:
-    free(idx);
-    free(names);
-    free(name_buf);
+    return items;
 }
 
-/* ------------------------------------------------------------ the kinds -- */
-
-static void transfer_rule(struct file_job *job, const struct entry *first, struct group_rule *r)
-{
-    r->op = job->move ? TJ_MOVE : TJ_COPY;
-    /* An Undo, a copy into its own folder ("x - Copy"), or the person's
-     * "rename" setting: a new name at once. Else the clashes wait. */
-    bool own_folder = strlen(first->dest) == first->folder_length &&
-                      memcmp(first->dest, first->folder, first->folder_length) == 0;
-    r->conflict = job->names != NULL || own_folder || job->rename_clashes ? TJ_KEEP_BOTH
-                                                                         : TJ_ASK;
-}
-
-static const char *transfer_name(struct file_job *job, uint32_t i, const struct entry *e,
-                                 char *buffer)
-{
-    if (job->names != NULL)
-        return job->names[i];           /* an Undo: the old names */
-    bool own_folder = strlen(e->dest) == e->folder_length &&
-                      memcmp(e->dest, e->folder, e->folder_length) == 0;
-    if (!own_folder && !job->rename_clashes)
-        return NULL;                    /* its own name; a clash waits */
-    /* Into its own folder: "x - Copy", "x - Copy (2)" ...; with "rename"
-     * a taken name is "x (2)", "x (3)" ... - a folder too, never merged
-     * into the one there. Picked here; transferk's "keep both" covers a
-     * name taken meanwhile. */
-    struct file_info info;
-    bool is_folder = file_stat(job->paths[i], &info) == 0 && info.type == FILE_TYPE_DIR;
-    char target[FILE_PATH_MAX];
-    if (free_destination(e->dest, path_name(job->paths[i]), is_folder, own_folder, target) < 0)
-        return NULL;                    /* (keep both still gives a new name) */
-    strlcpy(buffer, path_name(target), FILE_NAME_MAX);
-    return buffer;
-}
-
+/* Paste, drop, an Undo's move: Files' own checks, then the batch. */
 static void run_transfer(struct file_job *job, struct tc_client *c)
 {
     if (job->check_room && !job->move) {
@@ -488,10 +194,13 @@ static void run_transfer(struct file_job *job, struct tc_client *c)
         if (job->no_room || job->report.cancelled)
             return;
     }
-    struct entry *e = calloc(job->count > 0 ? job->count : 1, sizeof *e);
-    if (e == NULL) {
-        note(job, "Files", "not enough memory to ask for the work");
-        return;
+    struct tb_item *items = new_items(job, job->count);
+    uint32_t *index = calloc(job->count > 0 ? job->count : 1, sizeof *index);
+    char (*picked)[TJ_NAME_MAX] = calloc(job->count > 0 ? job->count : 1, TJ_NAME_MAX);
+    if (items == NULL || index == NULL || picked == NULL) {
+        if (items != NULL)
+            note(job, "Files", "not enough memory to ask for the work");
+        goto out;
     }
     size_t n = 0;
     for (size_t i = 0; i < job->count; i++) {
@@ -505,81 +214,93 @@ static void run_transfer(struct file_job *job, struct tc_client *c)
             job->refused++;
             continue;
         }
-        e[n++] = entry_of(job->paths[i], (uint32_t)i, dest);
+        struct tb_item *it = &items[n];
+        it->source = job->paths[i];
+        it->dest = dest;
+        it->op = job->move ? TJ_MOVE : TJ_COPY;
+        /* An Undo: the old names. A copy into its own folder ("x - Copy")
+         * or the person's "rename" setting: a free name picked now (a
+         * folder too: "x (2)", never merged into the one there). Those
+         * keep both if the name is taken meanwhile; the rest wait for
+         * the person when their name is taken. */
+        if (job->names != NULL) {
+            it->name = job->names[i];
+            it->conflict = TJ_KEEP_BOTH;
+        } else if (tb_free_name(job->paths[i], dest, job->rename_clashes, picked[n])) {
+            it->name = picked[n];
+            it->conflict = TJ_KEEP_BOTH;
+            if (strcmp(picked[n], path_name(job->paths[i])) != 0)
+                job->report.renamed++;
+        } else {
+            it->conflict = job->rename_clashes ? TJ_KEEP_BOTH : TJ_ASK;
+        }
+        index[n++] = (uint32_t)i;
     }
-    run_groups(job, c, e, n, transfer_rule, transfer_name);
-    free(e);
+    run_items(job, c, items, n);
+    for (size_t k = 0; k < n; k++) {
+        uint32_t i = index[k];
+        job->done[i] = items[k].done;
+        if (!items[k].done)
+            continue;
+        strlcpy(job->landed[i], items[k].landed, FILE_NAME_MAX);
+        strlcpy(job->made[job->made_count++], items[k].landed, FILE_NAME_MAX);
+    }
+out:
+    free(items);
+    free(index);
+    free(picked);
 }
 
-static void delete_rule(struct file_job *job, const struct entry *first, struct group_rule *r)
+/* Delete for good (in the Trash: with its note), or Move to Trash. */
+static void run_paths(struct file_job *job, struct tc_client *c, bool to_trash)
 {
-    r->op = TJ_DELETE;
-    r->conflict = TJ_ASK;
-    /* In the Trash: for good, its notes too (transferk tidies them). */
-    bool in_trash = job->trash_files[0] != '\0' &&
-                    strlen(job->trash_files) == first->folder_length &&
-                    memcmp(job->trash_files, first->folder, first->folder_length) == 0;
-    r->flags = in_trash ? TJ_TRASH : 0;
-}
-
-static void trash_rule(struct file_job *job, const struct entry *first, struct group_rule *r)
-{
-    (void)job;
-    (void)first;
-    r->op = TJ_MOVE;
-    r->conflict = TJ_KEEP_BOTH;
-    r->flags = TJ_TRASH;
-}
-
-static void run_paths(struct file_job *job, struct tc_client *c, rule_fn rule)
-{
-    struct entry *e = calloc(job->count > 0 ? job->count : 1, sizeof *e);
-    if (e == NULL) {
-        note(job, "Files", "not enough memory to ask for the work");
+    struct tb_item *items = new_items(job, job->count);
+    if (items == NULL)
         return;
+    for (size_t i = 0; i < job->count; i++) {
+        struct tb_item *it = &items[i];
+        it->source = job->paths[i];
+        if (to_trash) {
+            it->op = TJ_MOVE;
+            it->conflict = TJ_KEEP_BOTH;
+            it->flags = TJ_TRASH;
+            continue;
+        }
+        char parent[FILE_PATH_MAX];
+        path_parent(job->paths[i], parent);
+        it->op = TJ_DELETE;
+        it->conflict = TJ_ASK;
+        it->flags = job->trash_files[0] != '\0' && strcmp(parent, job->trash_files) == 0
+                        ? TJ_TRASH : 0;
     }
-    for (size_t i = 0; i < job->count; i++)
-        e[i] = entry_of(job->paths[i], (uint32_t)i, NULL);
-    run_groups(job, c, e, job->count, rule, NULL);
-    free(e);
+    run_items(job, c, items, job->count);
+    for (size_t i = 0; i < job->count; i++) {
+        job->done[i] = items[i].done;
+        if (items[i].done && job->landed != NULL)
+            strlcpy(job->landed[i], items[i].landed, FILE_NAME_MAX);
+    }
+    free(items);
 }
 
-/* Restore: each item back where its note says it came from, grouped by
- * that folder; a missing note is said and that item left. */
-static char (*restore_origins)[FILE_PATH_MAX];  /* (the worker's, this job's) */
-
-static void restore_rule(struct file_job *job, const struct entry *first, struct group_rule *r)
-{
-    (void)job;
-    (void)first;
-    r->op = TJ_MOVE;
-    r->conflict = TJ_KEEP_BOTH;
-    r->flags = TJ_RESTORE;
-    r->dest_is_folder = true;
-}
-
-static const char *restore_name(struct file_job *job, uint32_t i, const struct entry *e,
-                                char *buffer)
-{
-    (void)job;
-    (void)e;
-    strlcpy(buffer, path_name(restore_origins[i]), FILE_NAME_MAX);
-    return buffer;
-}
-
+/* Restore: each item back where its note says it came from (transferk
+ * makes the folder again if it is gone); a missing note is said and that
+ * item left. */
 static void run_restore(struct file_job *job, struct tc_client *c)
 {
     size_t slots = job->count > 0 ? job->count : 1;
-    struct entry *e = calloc(slots, sizeof *e);
-    restore_origins = calloc(slots, FILE_PATH_MAX);
-    if (e == NULL || restore_origins == NULL) {
-        note(job, "Files", "not enough memory to ask for the work");
+    struct tb_item *items = new_items(job, job->count);
+    char (*origins)[FILE_PATH_MAX] = calloc(slots, FILE_PATH_MAX);
+    char (*folders)[FILE_PATH_MAX] = calloc(slots, FILE_PATH_MAX);
+    uint32_t *index = calloc(slots, sizeof *index);
+    if (items == NULL || origins == NULL || folders == NULL || index == NULL) {
+        if (items != NULL)
+            note(job, "Files", "not enough memory to ask for the work");
         goto out;
     }
     size_t n = 0;
     for (size_t i = 0; i < job->count; i++) {
         const char *name = path_name(job->paths[i]);
-        if (trash_origin(job->trash, name, restore_origins[i]) < 0) {
+        if (trash_origin(job->trash, name, origins[n]) < 0) {
             char line[REPORT_LINE_MAX];
             snprintf(line, sizeof line, "Nobody knows where %s came from (its note in the "
                      "Trash is missing): drag it out by hand - Cut, then Paste.", name);
@@ -587,14 +308,24 @@ static void run_restore(struct file_job *job, struct tc_client *c)
             report_note(&job->report, line);
             continue;
         }
-        /* The group's folder is the origin's: the entry is about it. */
-        e[n++] = entry_of(restore_origins[i], (uint32_t)i, NULL);
+        path_parent(origins[n], folders[n]);
+        items[n] = (struct tb_item){ .source = job->paths[i], .dest = folders[n],
+                                     .name = path_name(origins[n]), .op = TJ_MOVE,
+                                     .conflict = TJ_KEEP_BOTH, .flags = TJ_RESTORE };
+        index[n++] = (uint32_t)i;
     }
-    run_groups(job, c, e, n, restore_rule, restore_name);
+    run_items(job, c, items, n);
+    for (size_t k = 0; k < n; k++) {
+        uint32_t i = index[k];
+        job->done[i] = items[k].done;
+        if (items[k].done && path_join(folders[k], items[k].landed, job->restored[i]) == 0)
+            strlcpy(job->restored_to, job->restored[i], FILE_PATH_MAX);
+    }
 out:
-    free(e);
-    free(restore_origins);
-    restore_origins = NULL;
+    free(items);
+    free(origins);
+    free(folders);
+    free(index);
 }
 
 /* Empty Trash: every item of its files folder, for good. */
@@ -629,7 +360,7 @@ static void run_empty(struct file_job *job, struct tc_client *c)
             job->count++;
     listing_free(&l);
     strlcpy(job->trash_files, files, sizeof job->trash_files);
-    run_paths(job, c, delete_rule);
+    run_paths(job, c, false);
 }
 
 int64_t file_job_run(struct file_job *job)
@@ -653,8 +384,8 @@ int64_t file_job_run(struct file_job *job)
         files_log("can't follow the progress: %s", error_name(err));
     switch (job->kind) {
     case FILE_JOB_TRANSFER:    run_transfer(job, &c); break;
-    case FILE_JOB_DELETE:      run_paths(job, &c, delete_rule); break;
-    case FILE_JOB_TRASH:       run_paths(job, &c, trash_rule); break;
+    case FILE_JOB_DELETE:      run_paths(job, &c, false); break;
+    case FILE_JOB_TRASH:       run_paths(job, &c, true); break;
     case FILE_JOB_RESTORE:     run_restore(job, &c); break;
     case FILE_JOB_EMPTY_TRASH: run_empty(job, &c); break;
     }

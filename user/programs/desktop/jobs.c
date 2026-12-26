@@ -1,22 +1,40 @@
 /*
- * jobs.c - copies and moves into the desktop, several at once (K261).
+ * jobs.c - copies and moves into the desktop, several at once (K261; on
+ * transferk since TR4).
  *
  * A drop or a paste onto the wallpaper (or onto a folder icon on it)
- * becomes a JOB: fileops' copy_tree / move_tree over its list of paths,
- * never overwriting (free_destination names a copy "x (2)"), on a thread
- * of its own so the screen never stops. Up to JOBS_AT_ONCE run at the
- * same time; any more wait in a queue and start, in the order they came,
- * as running ones finish. Nothing is refused for being busy.
+ * becomes a JOB. The work itself is transferk's, the person's transfer
+ * service (docs/TRANSFERS.md section 14): one engine with a journal, the
+ * per-file queue and the Transfers window. Each desktop job is a worker
+ * thread that hands its list to the batch library (transfer/batch.c) and
+ * follows it to its end, so the screen never stops. One runs at a time
+ * (JOBS_AT_ONCE: every desktop job writes to the desktop's disk, where
+ * transferk runs one job at a time anyway); the others wait in a queue
+ * and start in the order they came. Nothing is refused for being busy.
+ * Each worker has a transferk connection of its own (tx_header.conn),
+ * beside the one transfers.c keeps for the panel.
+ *
+ * A NAME THAT IS TAKEN: the person's setting ([files] name_clash,
+ * Settings > Storage, read when the job is made): "ask" sets the clashing
+ * files aside - the rest are copied, and icons.c says how many wait and
+ * opens the Transfers window; "rename" gives the copy "x (2)" at once (a
+ * folder too). A copy into its own folder is "x - Copy". Nothing is ever
+ * overwritten.
+ *
+ * The worker talks to transferk through the desktop like any program
+ * (WM_TRANSFER_CONNECT): the main thread answers it, so the main thread
+ * itself never waits on transferk.
  *
  * This file is the engine alone - no windows - so the self-test can run
- * it: icons.c gives each job its small progress box with Cancel, says
- * how it went at the end, and reads the folder again.
+ * it (against its own transferk, jobs_use_service): icons.c gives each
+ * job its small progress box with Cancel, says how it went at the end,
+ * and reads the folder again.
  *
  * THE LIFE OF A JOB
  *   waiting    in the queue; no thread yet. Cancel ends it at once: it
  *              never starts and touches nothing.
- *   running    on its worker. Cancel sets `cancel`; the worker stops at
- *              the next file or 64 KiB (fileops' progress call).
+ *   running    on its worker. Cancel sets `cancel`; the worker cancels
+ *              the transferk job it follows within 100 ms.
  *   finished   the worker has returned (or it was cancelled while
  *              waiting); jobs_poll hands it to icons.c once, after
  *              joining the thread, and a waiting job takes its place.
@@ -24,33 +42,108 @@
  * asked for again at the next poll - the job just waits longer.
  *
  * WHAT THE WORKERS SHARE
- * Nothing but the folders: each job has its own paths, report and flags;
- * the main thread reads `item` and `finished` with atomics, and writes
- * only `cancel`. Two jobs copying things of the same name into one folder
- * at the same moment can both choose the same free name "x (2)"; the
- * second then fails on it ("already exists") and says so - nothing is
- * ever overwritten.
+ * Nothing: each job has its own paths, report, results and connection;
+ * the main thread reads `items_done`, `items_total` and `finished` with
+ * atomics, and writes only `cancel`. The results are read only after
+ * `finished`.
  */
 #include "desktop.h"
 #include "fileops/fileops.h"
+#include "transfer/batch.h"
 
 static struct {
     struct desk_job  *first, *last;     /* in the order they were added    */
     uint32_t          next_id;
     unsigned          sequence;         /* starts and ends, counted        */
     volatile uint32_t hold;             /* the self-test: workers wait     */
+    const char       *service;          /* the self-test's transferk       */
 } jobs = { .next_id = 1 };
+
+void jobs_use_service(const char *name)
+{
+    jobs.service = name;
+}
 
 /* ------------------------------------------------------------ the worker -- */
 
-static bool job_progress(void *context, const struct op_report *r, const char *verb,
-                         const char *current)
+static bool job_cancelled(void *arg)
 {
-    struct desk_job *j = context;
-    (void)r;
-    (void)verb;
-    (void)current;
-    return __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0;
+    struct desk_job *j = arg;
+    return __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void job_progress(void *arg, const struct tx_progress *p, uint64_t before_bytes,
+                         uint32_t before_items)
+{
+    struct desk_job *j = arg;
+    (void)before_bytes;
+    __atomic_store_n(&j->items_done, before_items + p->items_done, __ATOMIC_RELEASE);
+    __atomic_store_n(&j->items_total, before_items + p->items_total, __ATOMIC_RELEASE);
+}
+
+static void job_note(void *arg, const char *what, const char *why)
+{
+    struct desk_job *j = arg;
+    char line[REPORT_LINE_MAX];
+    snprintf(line, sizeof line, "%s: %s", what, why);
+    report_note(&j->report, line);
+}
+
+static void work(struct desk_job *j)
+{
+    struct tc_client c;
+    int err = jobs.service != NULL ? tc_connect_name(&c, jobs.service) : tc_connect(&c);
+    if (err < 0) {
+        j->report.failures++;
+        job_note(j, "Nothing was done", err == -EAGAIN
+                     ? "the transfer service (transferk) is starting; try again in a moment"
+                     : "the transfer service (transferk) can't be reached");
+        return;
+    }
+    struct tx_reply r;
+    (void)tc_watch(&c, true, &r);       /* (without: the record is still read) */
+    struct tb_item *items = calloc(j->count, sizeof *items);
+    char (*picked)[TJ_NAME_MAX] = calloc(j->count, TJ_NAME_MAX);
+    if (items == NULL || picked == NULL) {
+        j->report.failures++;
+        job_note(j, "Nothing was done", "not enough memory");
+        goto out;
+    }
+    for (size_t i = 0; i < j->count; i++) {
+        struct tb_item *it = &items[i];
+        it->source = j->paths[i];
+        it->dest = j->dest;
+        it->op = j->move ? TJ_MOVE : TJ_COPY;
+        if (tb_free_name(j->paths[i], j->dest, j->rename_clashes, picked[i])) {
+            it->name = picked[i];       /* "x - Copy", or "x (2)" by the setting */
+            it->conflict = TJ_KEEP_BOTH;
+            if (strcmp(picked[i], path_name(j->paths[i])) != 0)
+                j->report.renamed++;
+        } else {
+            it->conflict = j->rename_clashes ? TJ_KEEP_BOTH : TJ_ASK;
+        }
+    }
+    struct tb_batch b = { .items = items, .count = j->count, .on_progress = job_progress,
+                          .cancelled = job_cancelled, .note = job_note, .arg = j };
+    err = tb_run(&c, &b);
+    if (err == -ENOMEM) {
+        j->report.failures++;
+        job_note(j, "Not everything was asked for", "not enough memory");
+    }
+    j->report.failures += b.failures;
+    j->report.items = b.tops_done;
+    j->report.files = b.items_done;
+    j->report.bytes = b.bytes;
+    j->report.renamed += b.renamed;
+    j->report.cancelled = b.was_cancelled;
+    j->waiting = b.waiting;
+    j->paused = b.paused;
+    snprintf(j->paused_why, sizeof j->paused_why, "%s", b.paused_why);
+    j->tx_job = b.last_job;
+out:
+    free(items);
+    free(picked);
+    tc_close(&c);
 }
 
 static int job_thread(void *argument)
@@ -60,31 +153,10 @@ static int job_thread(void *argument)
     while (__atomic_load_n(&jobs.hold, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE))
         sleep_ms(5);
-    struct op_context ctx = { job_progress, j, 0 };
-    for (size_t i = 0; i < j->count && !j->report.cancelled; i++) {
-        __atomic_store_n(&j->item, (uint32_t)i, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE)) {
-            j->report.cancelled = true;
-            break;
-        }
-        const char *from = j->paths[i];
-        char parent[FILE_PATH_MAX], target[FILE_PATH_MAX];
-        path_parent(from, parent);
-        struct file_info info;
-        bool is_folder = file_stat(from, &info) == 0 && info.type == FILE_TYPE_DIR;
-        int err = free_destination(j->dest, path_name(from), is_folder,
-                                   strcmp(parent, j->dest) == 0, target);
-        if (err < 0) {
-            report_failure(&j->report, "find a free name for", from, err);
-            continue;
-        }
-        if (strcmp(path_name(target), path_name(from)) != 0)
-            j->report.renamed++;
-        if (j->move)
-            move_tree(from, target, &j->report, &ctx);
-        else
-            copy_tree(from, target, &j->report, &ctx);
-    }
+    if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE))
+        j->report.cancelled = true;
+    else
+        work(j);
     __atomic_store_n(&j->finished, 1, __ATOMIC_RELEASE);
     return 0;
 }
@@ -115,7 +187,8 @@ static void start_waiting(void)
     }
 }
 
-struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move)
+struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move,
+                          bool rename_clashes)
 {
     if (count == 0)
         return NULL;
@@ -132,6 +205,7 @@ struct desk_job *jobs_add(const char *const *paths, size_t count, const char *de
     j->count = count;
     strlcpy(j->dest, dest, sizeof j->dest);
     j->move = move;
+    j->rename_clashes = rename_clashes;
     report_init(&j->report);
     j->id = jobs.next_id++;
     if (jobs.next_id == 0)

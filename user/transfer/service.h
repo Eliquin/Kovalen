@@ -85,6 +85,7 @@ struct ts_job;
 struct ts_client {
     bool     used;
     int64_t  pid;
+    uint32_t conn;                      /* its connection (tx_header.conn) */
     int      port;                      /* SEND to the program's port      */
     uint8_t  watching;                  /* enum tx_watch_mode               */
 };

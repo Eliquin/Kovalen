@@ -796,6 +796,32 @@ folder's selection.
    Restore into a folder made again, delete in the Trash with its note,
    Empty Trash, no transferk), plus the window tests.
 4. The desktop's drops and pastes on transferk; its jobs.c removed.
+   **Done** (26 December 2026). The split-and-follow logic Files had is
+   now a library, `user/transfer/batch.c` (`tb_run`: any list of items,
+   each with its own op, rule, flags, destination and name, sorted into
+   groups of one folder and one destination, run as transferk jobs of
+   `TJ_SOURCES_MAX`, followed until each ends, waits or pauses, and where
+   every item went read back; `tb_free_name` for "x - Copy" and the
+   "rename" setting's "x (2)"). Files and the desktop both use it; step
+   5's command and the SDK will too. The desktop's jobs.c keeps its queue
+   and progress boxes, but its workers are transferk clients now (one job
+   at a time: all of them write to the desktop's disk, where transferk
+   runs one at a time anyway); files that wait for the person (a taken
+   name, with "ask") are said and the Transfers window opens; the setting
+   is read when the job is made. Delete on the desktop stays a rename into
+   the Trash on the spot (trash_put, whose notes are durable since step
+   1): it is one rename in the home, and the desktop's main thread never
+   waits on transferk. Found by the desktop's self-test: transferk knew a
+   program by its process only, so a second connection from the same
+   program (a copy's worker beside the panel's watch) replaced the first.
+   The header now carries the program's connection number
+   (`tx_header.conn`, protocol version 2; the client library numbers its
+   connections, the desktop's own watch is 0); transferk keys clients by
+   process and connection. Tests: service host test 495 checks (two
+   connections of one program each answered, a goodbye ending only its
+   own; failing when keyed by process only), the desktop's self-test
+   against its own transferk (one at a time, "ask" waiting, "rename",
+   "x - Copy", a move, no transferk), Files' self-test on the library.
 5. The `transfer` command (`copy|move|delete|list|show`, `--wait`,
    `--json`, `--verify`, `--conflicts=`), and the client library in the
    app SDK.

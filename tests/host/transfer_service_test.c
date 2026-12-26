@@ -395,6 +395,7 @@ struct prog {
     struct ts_who who;
     int port;                           /* where its answers arrive        */
     uint32_t request;
+    uint32_t conn;                      /* its connection (tx_header.conn) */
 };
 
 static struct tx_reply last;
@@ -439,6 +440,7 @@ static int ask(struct prog *p, void *msg, size_t size, int attach)
     struct tx_header *h = msg;
     h->version = h->version ? h->version : TX_VERSION;
     h->request = ++p->request;
+    h->conn = p->conn;
     memset(&last, 0, sizeof last);
     ts_message(p->s, msg, size, &p->who, attach);
     if (!answer(p, h->request))
@@ -590,7 +592,7 @@ static void test_who_may_ask(void)
     CHECK(ask(&p, big, sizeof big, -1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
     struct tx_header unknown = { .type = 77 };
     CHECK(ask(&p, &unknown, sizeof unknown, -1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
-    struct tx_header wrong = { .type = TX_LIST, .version = 2 };
+    struct tx_header wrong = { .type = TX_LIST, .version = TX_VERSION + 1 };
     CHECK(ask(&p, &wrong, sizeof wrong, -1) == -EINVAL);
     struct tx_watch w = { .header = { .type = TX_WATCH }, .on = TX_WATCH_MODE_MAX + 1 };
     CHECK(ask(&p, &w, sizeof w, -1) == -EINVAL);
@@ -1850,6 +1852,44 @@ static void test_trash_jobs_in_service(void)
 
 /* TX_FILTER_TOPS while the job runs (the mirror's names at the
  * destination, a kept-both one too), and paged. */
+/* One program, several connections (TR4: the desktop's panel watches
+ * transferk while its copies run): each answered on its own port, a
+ * goodbye ends only its own, a hello again replaces only its own. */
+static void test_connections_of_one_program(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog a = program(&s, ME, 0, PID), b = program(&s, ME, 0, PID);
+    a.conn = 0;                         /* the desktop's own watch          */
+    b.conn = 7;
+    CHECK(hello(&a) == 0 && hello(&b) == 0);    /* both connections said hello */
+    struct tx_header list = { .type = TX_LIST };
+    CHECK(ask(&a, &list, sizeof list, -1) == 0);    /* the first is answered */
+    CHECK(ask(&b, &list, sizeof list, -1) == 0);    /* the second is answered */
+    /* A job from the second; its reply goes to the second only. */
+    uint64_t last_job_seen = 0;
+    CHECK(job_new(&b, TJ_COPY, TJ_ASK, "/a/dst", "/a/src/one.txt", &last_job_seen) == 0);    /* a job on the second connection */
+    /* Goodbye on the second: the first goes on. */
+    struct tx_header bye = { .type = TX_GOODBYE };
+    b.request++;
+    bye.version = TX_VERSION;
+    bye.conn = b.conn;
+    ts_message(&s, &bye, sizeof bye, &b.who, -1);
+    CHECK(ask(&b, &list, sizeof list, -1) == 1);    /* the second is gone */
+    CHECK(ask(&a, &list, sizeof list, -1) == 0);    /* the first still is answered */
+    /* A hello again on the first replaces only it. */
+    struct prog a2 = program(&s, ME, 0, PID);
+    a2.conn = 0;
+    CHECK(hello(&a2) == 0 && ask(&a2, &list, sizeof list, -1) == 0);    /* the first again */
+    /* A header with its reserved word set is malformed: no answer. */
+    struct tx_header odd = { .type = TX_LIST, .reserved = 1 };
+    uint64_t refused = s.refused;
+    CHECK(ask(&a2, &odd, sizeof odd, -1) == 1 && s.refused == refused + 1);    /* reserved must be 0 */
+    CHECK(reaches(&a2, last_job_seen, TX_FINISHED));    /* the job ran to its end */
+    ts_stop(&s);
+}
+
 static void test_tops_live_and_paged(void)
 {
     trash_svc_world();
@@ -1937,6 +1977,7 @@ int main(void)
     test_trash_rules_in_service();
     test_trash_jobs_in_service();
     test_tops_live_and_paged();
+    test_connections_of_one_program();
     fs_reset();
     os_reset();
     if (failures != 0) {

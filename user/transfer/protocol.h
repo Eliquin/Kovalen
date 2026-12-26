@@ -40,7 +40,7 @@
 #include <stdint.h>
 #include "transfer/journal.h"
 
-#define TX_VERSION          1u
+#define TX_VERSION          2u      /* 2: tx_header.conn (TR4)          */
 #define TX_CLIENTS_MAX      32
 #define TX_JOBS_MAX         64
 #define TX_ITEMS_PER_CALL   1024        /* TX_ITEMS: records per answer     */
@@ -106,6 +106,11 @@ struct tx_header {
     uint16_t type;                  /* enum tx_request / tx_event        */
     uint16_t version;               /* TX_VERSION                        */
     uint32_t request;               /* chosen by the program; echoed     */
+    uint32_t conn;                  /* the program's connection: one     */
+                                    /* program may have several (TR4);   */
+                                    /* chosen by it, the same in every   */
+                                    /* request after its TX_HELLO        */
+    uint32_t reserved;              /* 0                                 */
 };
 
 struct tx_job_new {

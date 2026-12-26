@@ -25,6 +25,7 @@
  *            then goes; a new look replaces it.
  */
 #include "desktop.h"
+#include "transfer/client.h"
 
 #define CHECK SELFTEST_CHECK
 
@@ -340,8 +341,10 @@ static bool there(const char *dir, const char *name)
  * back, freed. How many. */
 struct handed {
     uint32_t id;
-    unsigned start_order, end_order, items;
+    unsigned start_order, end_order, items, waiting;
     bool     started, cancelled;
+    uint64_t tx_job;
+    char     why[REPORT_LINE_MAX];      /* its report's first line        */
 };
 
 static size_t hand_back(struct handed *out, size_t max)
@@ -352,7 +355,12 @@ static size_t hand_back(struct handed *out, size_t max)
         while ((j = jobs_poll()) != NULL) {
             if (n < max)
                 out[n] = (struct handed){ j->id, j->start_order, j->end_order, j->report.items,
-                                          j->started, j->report.cancelled };
+                                          j->waiting, j->started, j->report.cancelled,
+                                          j->tx_job, "" };
+            if (n < max)
+                strlcpy(out[n].why, j->report.lines[0], sizeof out[n].why);
+            if (j->report.lines[0][0] != '\0')   /* (the checks' words aren't printed) */
+                printf("desktop selftest: job %u: %s\n", j->id, j->report.lines[0]);
             n++;
             jobs_free(j);
         }
@@ -370,7 +378,61 @@ static const struct handed *find(const struct handed *h, size_t n, uint32_t id)
     return NULL;
 }
 
+/* A transferk of the test's own (TR4): its journals and Trash in the
+ * test's folder, published as `name`. Its pid, or a negative errno. */
+static int64_t start_transferk(const char *root, const char *name)
+{
+    char config[FILE_PATH_MAX], trash[FILE_PATH_MAX];
+    path_join(root, "transferk", config);
+    path_join(root, "tk-trash", trash);
+    const char *argv[] = { "/bin/transferk", "--test-port", name, "--config", config,
+                           "--trash", trash };
+    int64_t pid = spawn("/bin/transferk", argv, 7);
+    if (pid <= 0)
+        return pid;
+    for (uint64_t until = uptime_ms() + 5000;;) {
+        struct tc_client c;
+        int err = tc_connect_name(&c, name);
+        if (err == 0) {
+            tc_close(&c);
+            return pid;
+        }
+        if (uptime_ms() >= until) {
+            (void)kill(pid);
+            int code;
+            (void)wait_child(pid, &code);
+            return err;
+        }
+        sleep_ms(10);
+    }
+}
+
+static void stop_transferk(int64_t pid)
+{
+    jobs_use_service(NULL);
+    if (pid <= 0)
+        return;
+    (void)kill(pid);
+    int code;
+    (void)wait_child(pid, &code);
+}
+
+static void jobs_checks(const char *root, const char *service);
+
 void jobs_selftest(const char *root)
+{
+    char name[48];
+    snprintf(name, sizeof name, "desktop-selftest-%lld", (long long)getpid());
+    int64_t pid = start_transferk(root, name);
+    CHECK(pid > 0, "a transferk for the jobs: %s", pid > 0 ? "ok" : error_name((int)pid));
+    if (pid <= 0)
+        return;
+    jobs_use_service(name);
+    jobs_checks(root, name);
+    stop_transferk(pid);
+}
+
+static void jobs_checks(const char *root, const char *service)
 {
     char src[FILE_PATH_MAX], dest[FILE_PATH_MAX], file[6][FILE_PATH_MAX];
     path_join(root, "jobs-from", src);
@@ -383,13 +445,13 @@ void jobs_selftest(const char *root)
         make_file(file[i], "a file to copy\n");
     }
 
-    /* Six copies while the workers are held: four run, two wait. */
+    /* Six copies while the worker is held: one runs, five wait. */
     jobs_hold(true);
     struct desk_job *job[6];
     uint32_t id[6];
     for (int i = 0; i < 6; i++) {
         const char *one[] = { file[i] };
-        job[i] = jobs_add(one, 1, dest, false);
+        job[i] = jobs_add(one, 1, dest, false, false);
         CHECK(job[i] != NULL, "job %d added", i + 1);
         if (job[i] == NULL) {
             jobs_hold(false);
@@ -397,11 +459,10 @@ void jobs_selftest(const char *root)
         }
         id[i] = job[i]->id;
     }
-    CHECK(job[0]->started && job[1]->started && job[2]->started && job[3]->started,
-          "the first four run at once");
-    CHECK(!job[4]->started && !job[5]->started, "the fifth and sixth wait");
-    CHECK(jobs_waiting_before(job[5]) == 1 && jobs_waiting_before(job[4]) == 0,
-          "the sixth is behind the fifth");
+    CHECK(job[0]->started && !job[1]->started && !job[4]->started && !job[5]->started,
+          "the first runs, the others wait");
+    CHECK(jobs_waiting_before(job[5]) == 4 && jobs_waiting_before(job[1]) == 0,
+          "the sixth is behind four");
 
     /* The sixth called off while waiting: handed back at once, never run. */
     jobs_cancel(job[5]);
@@ -409,9 +470,9 @@ void jobs_selftest(const char *root)
     CHECK(first == job[5] && !first->started && first->report.cancelled,
           "the waiting one cancelled: back first, never started");
     jobs_free(first);
-    CHECK(!job[4]->started, "the fifth still waits (four run)");
+    CHECK(!job[4]->started, "the fifth still waits (one runs)");
 
-    /* The second called off while it runs; then the workers go. */
+    /* The second called off while it waits; then the worker goes. */
     jobs_cancel(job[1]);
     jobs_hold(false);
     struct handed h[8];
@@ -419,34 +480,64 @@ void jobs_selftest(const char *root)
     CHECK(n == 5 && !jobs_busy(), "the other five handed back, once each: %lu",
           (unsigned long)n);
     const struct handed *second = find(h, n, id[1]), *fifth = find(h, n, id[4]);
-    CHECK(second != NULL && second->cancelled && second->items == 0,
-          "the running one cancelled: nothing copied");
-    unsigned first_end = ~0u;
-    for (int i = 0; i < 4; i++) {
-        const struct handed *x = find(h, n, id[i]);
-        if (x != NULL && x->end_order < first_end)
-            first_end = x->end_order;
-    }
-    CHECK(fifth != NULL && fifth->started && fifth->start_order > first_end,
-          "the fifth started only after one of the four ended (%u > %u)",
-          fifth != NULL ? fifth->start_order : 0, first_end);
+    CHECK(second != NULL && second->cancelled && second->items == 0 && !second->started,
+          "the waiting one cancelled: never started, nothing copied");
+    const struct handed *fourth = find(h, n, id[3]);
+    CHECK(fifth != NULL && fourth != NULL && fifth->started &&
+          fifth->start_order > fourth->end_order,
+          "one at a time: the fifth started after the fourth ended (%u > %u)",
+          fifth != NULL ? fifth->start_order : 0, fourth != NULL ? fourth->end_order : 0);
     for (int i = 0; i < 5; i++) {
         const struct handed *x = find(h, n, id[i]);
         if (i != 1)
-            CHECK(x != NULL && !x->cancelled && x->items == 1, "job %d copied its file", i + 1);
+            CHECK(x != NULL && !x->cancelled && x->items == 1, "job %d copied its file: %s",
+                  i + 1, x != NULL ? x->why : "not handed back");
     }
     CHECK(there(dest, "f1.txt") && there(dest, "f3.txt") && there(dest, "f4.txt") &&
           there(dest, "f5.txt"), "the four copies are there");
     CHECK(!there(dest, "f2.txt") && !there(dest, "f6.txt"), "the cancelled ones are not");
     CHECK(there(src, "f1.txt"), "a copy leaves the original");
 
-    /* A taken name is never overwritten: "f1 (2).txt". Then a move. */
+    /* A taken name is never overwritten. The person's "ask" (the
+     * default): it waits for them in Transfers. */
     const char *again[] = { file[0] };
-    jobs_add(again, 1, dest, false);
+    jobs_add(again, 1, dest, false, false);
     n = hand_back(h, 8);
-    CHECK(n == 1 && there(dest, "f1 (2).txt"), "copied again as \"f1 (2).txt\"");
+    CHECK(n == 1 && h[0].waiting == 1 && h[0].items == 0 && !there(dest, "f1 (2).txt"),
+          "copied again with \"ask\": waits (%u waiting, %u done: %s)",
+          n == 1 ? h[0].waiting : 0, n == 1 ? h[0].items : 0, n == 1 ? h[0].why : "");
+    if (n == 1 && h[0].tx_job != 0) {   /* the person cancels it there */
+        struct tc_client c;
+        struct tx_reply r;
+        CHECK(tc_connect_name(&c, service) == 0, "connect to cancel");
+        if (c.service >= 0) {
+            CHECK(tc_control(&c, TX_CANCEL, h[0].tx_job, &r) == 0, "cancelled: %s", r.text);
+            tc_close(&c);
+        }
+    }
+    /* "rename": "f1 (2).txt" at once. */
+    jobs_add(again, 1, dest, false, true);
+    n = hand_back(h, 8);
+    CHECK(n == 1 && h[0].items == 1 && there(dest, "f1 (2).txt"),
+          "copied again with \"rename\" as \"f1 (2).txt\"");
+    /* Into its own folder: "f3 - Copy.txt", whatever the setting. */
+    char inside[FILE_PATH_MAX];
+    path_join(dest, "f3.txt", inside);
+    const char *own[] = { inside };
+    jobs_add(own, 1, dest, false, false);
+    n = hand_back(h, 8);
+    CHECK(n == 1 && h[0].items == 1 && there(dest, "f3 - Copy.txt"),
+          "a copy into its own folder: \"f3 - Copy.txt\"");
     const char *move[] = { file[5] };
-    jobs_add(move, 1, dest, true);
+    jobs_add(move, 1, dest, true, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && there(dest, "f6.txt") && !there(src, "f6.txt"), "moved");
+    /* Without transferk nothing is done, and the job says so. */
+    jobs_use_service("desktop-selftest-nobody");
+    const char *none[] = { file[2] };
+    jobs_add(none, 1, src, false, true);
+    n = hand_back(h, 8);
+    CHECK(n == 1 && h[0].items == 0 && !there(src, "f3 - Copy.txt"),
+          "no transferk: nothing done");
+    jobs_use_service(service);
 }

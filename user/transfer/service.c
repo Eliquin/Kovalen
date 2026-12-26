@@ -823,10 +823,12 @@ static void reap(struct ts_service *s, struct ts_job *job)
 
 /* ---------------------------------------------------------- answers -- */
 
-static struct ts_client *client_of(struct ts_service *s, int64_t pid)
+/* A program's connection: its process and the number it chose (one
+ * program - the desktop's panel and its copies - may have several). */
+static struct ts_client *client_of(struct ts_service *s, int64_t pid, uint32_t conn)
 {
     for (int i = 0; i < TX_CLIENTS_MAX; i++)
-        if (s->clients[i].used && s->clients[i].pid == pid)
+        if (s->clients[i].used && s->clients[i].pid == pid && s->clients[i].conn == conn)
             return &s->clients[i];
     return NULL;
 }
@@ -1648,13 +1650,17 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         goto out;
     }
     memcpy(&h, msg, sizeof h);
+    if (h.reserved != 0) {
+        s->refused++;                           /* malformed: no answer    */
+        goto out;
+    }
     if (h.type == TX_HELLO) {
         /* The program's port: the only way to answer it. */
         if (attach < 0 || size != sizeof h) {
             s->refused++;
             goto out;
         }
-        struct ts_client tmp = { .used = true, .pid = who->pid, .port = attach };
+        struct ts_client tmp = { .used = true, .pid = who->pid, .conn = h.conn, .port = attach };
         if (who->uid != s->uid) {
             reply(s, &tmp, h.request, -EPERM, 0, 0, 0, TX_RULE_NOT_YOURS,
                   "This is another person's transfer service.", -1);
@@ -1669,9 +1675,9 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                 s->os->close(s->os->ctx, attach);
             return;
         }
-        struct ts_client *c = client_of(s, who->pid);
+        struct ts_client *c = client_of(s, who->pid, h.conn);
         if (c != NULL) {
-            s->os->close(s->os->ctx, c->port);  /* a new port for the same program */
+            s->os->close(s->os->ctx, c->port);  /* a new port for the same connection */
         } else {
             for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
                 if (!s->clients[i].used)
@@ -1695,11 +1701,11 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                 s->os->close(s->os->ctx, attach);
             return;
         }
-        *c = (struct ts_client){ .used = true, .pid = who->pid, .port = attach };
+        *c = (struct ts_client){ .used = true, .pid = who->pid, .conn = h.conn, .port = attach };
         reply(s, c, h.request, 0, TX_VERSION, 0, 0, TX_RULE_NONE, NULL, -1);
         return;
     }
-    struct ts_client *c = client_of(s, who->pid);
+    struct ts_client *c = client_of(s, who->pid, h.conn);
     if (c == NULL) {
         s->refused++;                           /* nowhere to answer       */
         goto out;

@@ -21,11 +21,23 @@ static void reset(struct tc_client *c)
     c->next_request = 1;
 }
 
+/* A number for a new connection, unique in this program (0 is left to
+ * the desktop's own watch of transferk, which builds its messages). */
+static uint32_t new_conn(void)
+{
+    static uint32_t next;
+    uint32_t n;
+    do
+        n = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+    while (n == 0);
+    return n;
+}
+
 void tc_close(struct tc_client *c)
 {
     if (c->service >= 0) {
         /* Our place in transferk goes at once (no answer comes). */
-        struct tx_header bye = { .type = TX_GOODBYE, .version = TX_VERSION };
+        struct tx_header bye = { .type = TX_GOODBYE, .version = TX_VERSION, .conn = c->conn };
         (void)port_send(c->service, &bye, sizeof bye, NO_HANDLE, 0);
         handle_close(c->service);
     }
@@ -97,6 +109,7 @@ static int call(struct tc_client *c, void *msg, size_t size, int attach,
         return -ENOTCONN;
     struct tx_header *h = msg;
     h->version = TX_VERSION;
+    h->conn = c->conn;
     h->request = c->next_request++;
     if (c->next_request == 0)
         c->next_request = 1;
@@ -108,7 +121,9 @@ static int call(struct tc_client *c, void *msg, size_t size, int attach,
 
 static int hello(struct tc_client *c)
 {
-    struct tx_header h = { .type = TX_HELLO, .version = TX_VERSION, .request = c->next_request++ };
+    c->conn = new_conn();
+    struct tx_header h = { .type = TX_HELLO, .version = TX_VERSION, .request = c->next_request++,
+                           .conn = c->conn };
     int err = port_send(c->service, &h, sizeof h, c->port, RIGHT_SEND);
     if (err < 0)
         return err;

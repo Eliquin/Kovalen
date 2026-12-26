@@ -588,11 +588,14 @@ size_t places_count(struct settings *s);
 /* ----------------------------------------------------------- jobs.c -- */
 
 /*
- * Copies and moves into the desktop (K261): each on its own thread, up to
- * JOBS_AT_ONCE at a time, the rest waiting in order. icons.c shows each
- * one's progress box. See jobs.c.
+ * Copies and moves into the desktop (K261), done by transferk (TR4): each
+ * followed on a thread of its own, JOBS_AT_ONCE at a time, the rest
+ * waiting in order. icons.c shows each one's progress box. See jobs.c.
  */
-#define JOBS_AT_ONCE 4
+/* One at a time (TR4): every desktop job writes to the desktop's disk,
+ * where transferk runs one job at a time anyway - so the queue here says
+ * what really happens, and its boxes don't all claim to be copying. */
+#define JOBS_AT_ONCE 1
 struct desk_job {
     struct desk_job  *next;
     uint32_t          id;
@@ -605,7 +608,13 @@ struct desk_job {
     struct op_report  report;
     volatile uint32_t cancel;           /* main thread -> worker           */
     volatile uint32_t finished;         /* worker -> main thread           */
-    volatile uint32_t item;             /* the one being worked on         */
+    volatile uint32_t items_done;       /* transferk's count, every level  */
+    volatile uint32_t items_total;
+    bool              rename_clashes;   /* [files] name_clash = rename     */
+    uint32_t          waiting;          /* results: set aside for the      */
+    bool              paused;           /* person in Transfers; a job      */
+    char              paused_why[96];   /* that paused, and why            */
+    uint64_t          tx_job;           /* transferk's last job (0: none)  */
     unsigned          start_order, end_order;  /* 1, 2...: the self-test   */
     /* icons.c's: */
     uint64_t          added;            /* uptime when it came             */
@@ -614,8 +623,10 @@ struct desk_job {
     bool              clip_clear;
 };
 /* A new job (copied lists): started at once if fewer than JOBS_AT_ONCE
- * run, else queued. NULL only without memory. */
-struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move);
+ * run, else queued. `rename_clashes`: a taken name gets "x (2)" at once
+ * (else those files wait for the person). NULL only without memory. */
+struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move,
+                          bool rename_clashes);
 /* Stop it: a waiting one at once, a running one at its next file. */
 void   jobs_cancel(struct desk_job *j);
 /* A finished job (once each; NULL: none now), its worker joined; free it
@@ -629,6 +640,8 @@ bool   jobs_busy(void);
 size_t jobs_waiting_before(const struct desk_job *j);
 /* The self-test: workers wait before their first file while held. */
 void   jobs_hold(bool hold);
+/* The self-test: jobs go to the transferk published as `name`. */
+void   jobs_use_service(const char *name);
 
 /* --------------------------------------------------------- the screen -- */
 
