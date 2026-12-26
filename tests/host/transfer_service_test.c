@@ -1148,6 +1148,257 @@ static void test_pause_while_opening(void)
     CHECK(shms_open() == 0);
 }
 
+
+/* ===================================================== per-file (TR3) */
+
+static struct tx_files_head files_head;
+static struct tx_file_record files_got[TX_FILES_PER_CALL];
+
+/* TX_FILES into files_head / files_got. */
+static int files(struct prog *p, uint64_t job, uint32_t from, uint8_t filter)
+{
+    struct tx_files m = { .header = { .type = TX_FILES }, .job = job, .from = from,
+                          .filter = filter };
+    memset(&files_head, 0, sizeof files_head);
+    int err = ask(p, &m, sizeof m, -1);
+    if (err != 0)
+        return err;
+    if (last_attach < 0)
+        return -EPROTO;
+    struct shm *sh = &shms[last_attach - 1000];
+    memcpy(&files_head, sh->data, sizeof files_head);
+    if (files_head.count != last.count || files_head.count > TX_FILES_PER_CALL)
+        return -EPROTO;
+    memcpy(files_got, sh->data + sizeof files_head, files_head.count * sizeof files_got[0]);
+    return 0;
+}
+
+static uint32_t file_named(struct prog *p, uint64_t job, const char *name)
+{
+    if (files(p, job, 0, TX_FILTER_ALL) != 0)
+        return TJ_NONE;
+    for (uint32_t i = 0; i < files_head.count; i++)
+        if (strcmp(files_got[i].name, name) == 0)
+            return files_got[i].item;
+    return TJ_NONE;
+}
+
+static int file_act(struct prog *p, uint64_t job, uint32_t item, uint8_t action)
+{
+    struct tx_file_act m = { .header = { .type = TX_FILE_ACT }, .job = job, .item = item,
+                             .action = action };
+    return ask(p, &m, sizeof m, -1);
+}
+
+static void wait_gate(void)
+{
+    for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE));
+}
+
+static void gate(const char *path)
+{
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gate_path, path, __ATOMIC_RELEASE);
+}
+
+static void test_per_file_buttons(void)
+{
+    svc_world();
+    put_file("/a/src/three.txt", "three", 100);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    struct prog agent = program(&s, ME, 9, PID + 1);
+    CHECK(hello(&p) == 0 && hello(&agent) == 0);
+    /* The walk lists every item; held as the first file is opened. */
+    uint64_t job;
+    gate("src/");                               /* (a file of the source, opened) */
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &job) == 0);
+    wait_gate();
+    CHECK(files(&p, job, 0, TX_FILTER_ALL) == 0);
+    CHECK(files_head.all == 4 && files_head.count == 4 && last.next == 0);
+    uint32_t first = TJ_NONE, folder = TJ_NONE;
+    uint32_t other[2], others = 0;
+    for (uint32_t i = 0; i < files_head.count; i++) {
+        const struct tx_file_record *f = &files_got[i];
+        if (f->kind == TJ_DIR)
+            folder = f->item;
+        else if (f->current)
+            first = f->item;
+        else if (others < 2)
+            other[others++] = f->item;
+    }
+    CHECK(folder != TJ_NONE && first != TJ_NONE && others == 2);
+    CHECK(files(&agent, job, 0, TX_FILTER_LEFT) == 0);         /* agents may look */
+    /* Refusals, each with its rule. */
+    CHECK(file_act(&agent, job, first, TX_FILE_STOP) == -EPERM && last.rule == TX_RULE_AGENT_LATER);
+    CHECK(file_act(&p, job, folder, TX_FILE_SKIP) == -EINVAL && last.rule == TX_RULE_NOT_ALLOWED);
+    CHECK(file_act(&p, job, other[0], TX_FILE_STOP) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(file_act(&p, job, other[0], TX_FILE_UNDO) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(file_act(&p, job, first, TX_FILE_LAST) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(file_act(&p, job, 999, TX_FILE_SKIP) == -ENOENT && last.rule == TX_RULE_NO_JOB);
+    CHECK(file_act(&p, job, first, 9) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
+    CHECK(files(&p, job, 0, 3) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
+    /* Stop the first file, skip one still to do; send the other to the
+     * end (it is the only one left, so it simply runs). */
+    CHECK(file_act(&p, job, first, TX_FILE_STOP) == 0);
+    CHECK(file_act(&p, job, other[0], TX_FILE_SKIP) == 0);
+    CHECK(file_act(&p, job, other[1], TX_FILE_LAST) == 0);
+    CHECK(files(&p, job, 0, TX_FILTER_ALL) == 0);
+    for (uint32_t i = 0; i < files_head.count; i++)
+        if (files_got[i].item == other[1])
+            CHECK(files_got[i].later == 1);
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job, TX_WAITING));
+    CHECK(files(&p, job, 0, TX_FILTER_ASIDE) == 0);
+    CHECK(files_head.count == 2 && files_head.aside == 2 && files_head.left == 0);
+    for (uint32_t i = 0; i < files_head.count; i++) {
+        const struct tx_file_record *f = &files_got[i];
+        if (f->item == first)
+            CHECK(f->state == TJ_ASIDE && f->reason == TJ_REASON_STOPPED);
+        else
+            CHECK(f->item == other[0] && f->state == TJ_DONE &&
+                  f->done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU));
+    }
+    /* The job waits: Undo takes the skip back at once (and it runs). */
+    CHECK(file_act(&p, job, other[0], TX_FILE_UNDO) == 0);
+    CHECK(reaches(&p, job, TX_WAITING));
+    CHECK(files(&p, job, 0, TX_FILTER_ASIDE) == 0 && files_head.count == 1 &&
+          files_got[0].item == first);
+    /* "Stopped by you" is retried like any file that waits for you. */
+    struct tx_decide d = { .header = { .type = TX_DECIDE }, .job = job, .item = first,
+                           .decision = TJ_DECIDE_RETRY };
+    CHECK(ask(&p, &d, sizeof d, -1) == 0);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(exists("/b/dst/src/one.txt") && exists("/b/dst/src/two.txt") &&
+          exists("/b/dst/src/three.txt"));
+    CHECK(files(&p, job, 0, TX_FILTER_ALL) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(file_act(&p, job, first, TX_FILE_SKIP) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+
+    /* Last: of three files, the second sent to the end runs after the third. */
+    gate("src/");
+    uint64_t job2;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job2) == 0);
+    wait_gate();
+    CHECK(files(&p, job2, 0, TX_FILTER_LEFT) == 0 && files_head.left == 3);
+    uint32_t at[3], n = 0;                      /* the files' records, in order */
+    for (uint32_t i = 0; i < files_head.count && n < 3; i++)
+        if (files_got[i].kind == TJ_FILE)
+            at[n++] = i;
+    CHECK(n == 3 && files_got[at[0]].current);
+    CHECK(file_act(&p, job2, files_got[at[1]].item, TX_FILE_LAST) == 0);
+    char second_name[TJ_NAME_MAX + 8], third_path[TJ_NAME_MAX + 16];
+    snprintf(second_name, sizeof second_name, "src/%s", files_got[at[1]].name);
+    snprintf(third_path, sizeof third_path, "/a/dst/src/%s", files_got[at[2]].name);
+    gate(second_name);
+    CHECK(!LOCKED(exists(third_path)));         /* (the job's thread may write) */
+    wait_gate();                                /* the second begins... */
+    CHECK(LOCKED(exists(third_path)));          /* ...after the third */
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job2, TX_FINISHED));
+
+    /* Skip on the file being copied; then a restart, and Last on the job
+     * read back (not yet opened: the engine learns it when it opens). */
+    put_dir("/b/dst2");
+    gate("src/");
+    uint64_t job3;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst2", "/a/src", &job3) == 0);
+    wait_gate();
+    CHECK(files(&p, job3, 0, TX_FILTER_LEFT) == 0);
+    n = 0;
+    for (uint32_t i = 0; i < files_head.count && n < 3; i++)
+        if (files_got[i].kind == TJ_FILE)
+            at[n++] = i;
+    CHECK(n == 3 && files_got[at[0]].current);
+    struct tx_file_record skipped = files_got[at[0]];
+    CHECK(file_act(&p, job3, skipped.item, TX_FILE_SKIP) == 0);
+    CHECK(control(&p, TX_PAUSE, job3) == 0);
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job3, TX_PAUSED));
+    char skipped_path[TJ_NAME_MAX + 16];
+    snprintf(skipped_path, sizeof skipped_path, "/b/dst2/src/%s", skipped.name);
+    CHECK(!exists(skipped_path));
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, job3, NULL) == TX_PAUSED);
+    CHECK(files(&p, job3, 0, TX_FILTER_ALL) == 0);
+    n = 0;
+    for (uint32_t i = 0; i < files_head.count; i++) {
+        const struct tx_file_record *f = &files_got[i];
+        if (f->item == skipped.item)
+            CHECK(f->state == TJ_DONE && f->done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU));
+        else if (f->kind == TJ_FILE && f->state == TJ_WAITING && n < 2)
+            at[n++] = i;
+    }
+    CHECK(n == 2);
+    CHECK(file_act(&p, job3, files_got[at[0]].item, TX_FILE_LAST) == 0);
+    snprintf(second_name, sizeof second_name, "src/%s", files_got[at[0]].name);
+    snprintf(third_path, sizeof third_path, "/b/dst2/src/%s", files_got[at[1]].name);
+    gate(second_name);
+    CHECK(control(&p, TX_RESUME, job3) == 0);
+    for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {
+        now += 50;
+        ts_tick(&s);
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE));
+    CHECK(LOCKED(exists(third_path)));          /* the other went first */
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job3, TX_FINISHED));
+    CHECK(!exists(skipped_path));
+    ts_stop(&s);
+    answer(&p, 0);
+    answer(&agent, 0);
+    CHECK(shms_open() == 0);
+}
+
+
+/* TX_FILES pages by row: 300 files and their folder in two pages; the
+ * rows of a filter counted among that filter's own. */
+static void test_files_pages(void)
+{
+    svc_world();
+    put_dir("/a/many");
+    for (int i = 0; i < 300; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "/a/many/f%03d", i);
+        put_file(path, "x", 1);
+    }
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    gate("many/");
+    uint64_t job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/many", &job) == 0);
+    wait_gate();
+    CHECK(files(&p, job, 0, TX_FILTER_ALL) == 0);
+    CHECK(files_head.all == 301 && files_head.count == TX_FILES_PER_CALL &&
+          last.next == TX_FILES_PER_CALL);
+    uint32_t last_item = files_got[TX_FILES_PER_CALL - 1].item;
+    CHECK(files(&p, job, last.next, TX_FILTER_ALL) == 0);
+    CHECK(files_head.count == 301 - TX_FILES_PER_CALL && last.next == 0 &&
+          files_got[0].item == last_item + 1);
+    CHECK(files(&p, job, 400, TX_FILTER_ALL) == 0 && files_head.count == 0 && last.next == 0);
+    /* Left to do: the 300 files (the folder is done); row 1 is the second. */
+    CHECK(files(&p, job, 0, TX_FILTER_LEFT) == 0 && files_head.left == 300);
+    uint32_t second = files_got[1].item;
+    CHECK(files(&p, job, 1, TX_FILTER_LEFT) == 0 && files_got[0].item == second);
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
 /* Decisions: never more queued than the files waiting (and a little);
  * on the disk at once when the job isn't running; a job whose thread
  * ended is seen as it is. */
@@ -1245,6 +1496,8 @@ int main(void)
     test_programs_come_and_go();
     test_pause_while_opening();
     test_decisions_bounded_and_kept();
+    test_per_file_buttons();
+    test_files_pages();
     fs_reset();
     os_reset();
     if (failures != 0) {

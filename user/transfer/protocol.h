@@ -15,8 +15,8 @@
  * WHO MAY ASK. transferk reads each request with SYS_PORT_RECEIVE_WHO
  * (K1): the account and agent the kernel recorded when it was sent. Only
  * the account transferk runs as is served; anyone else gets -EPERM. An
- * agent (sender_agent != 0) may read (TX_LIST, TX_ITEMS, TX_PATHS) but
- * not start, decide, pause, cancel or forget: that comes with grants and
+ * agent (sender_agent != 0) may read (TX_LIST, TX_ITEMS, TX_PATHS,
+ * TX_FILES) but not start, decide, pause, cancel, forget or act on a file: that comes with grants and
  * the person's yes in TR6 (-EPERM "agents come later" until then).
  *
  * THE SHAPE. Every message is at most PORT_MESSAGE_MAX (256) bytes and
@@ -74,7 +74,18 @@ enum tx_request {
                            change, at most TX_PROGRESS_HZ a second a job */
     TX_GOODBYE,         /* struct tx_header: the program is done; its
                            place goes at once. No answer.               */
-    TX_REQUEST_LAST = TX_GOODBYE,
+    TX_FILES,           /* struct tx_files (job, from, filter): the job's
+                           files and folders that pass the filter, from
+                           the `from`th of them (a row of the window's
+                           list: it asks for the rows in sight). Answer:
+                           count, `next` the row to ask from next (0: no
+                           more), attach: shm of
+                           struct tx_files_head and tx_file_record[count].
+                           A job that has ended keeps only its summary:
+                           -EINVAL, TX_RULE_NOT_NOW (TR3)               */
+    TX_FILE_ACT,        /* struct tx_file_act: the person's per-file
+                           button (enum tx_file_action) (TR3)           */
+    TX_REQUEST_LAST = TX_FILE_ACT,
 };
 
 /* transferk -> program. */
@@ -186,6 +197,10 @@ struct tx_progress {
     uint64_t bytes_total, bytes_done;
     uint64_t bytes_per_s;           /* over the last seconds             */
     char     title[TX_NAME_MAX];    /* "photos", "photos and 3 more"     */
+    /* The item worked on (TJ_NONE: none), its size and bytes done (TR3). */
+    uint32_t current;
+    uint32_t reserved2;
+    uint64_t current_size, current_done;
 };
 
 /* TX_LIST's records: a job, whole. */
@@ -203,6 +218,9 @@ struct tx_job_record {
     char     title[TX_NAME_MAX];
     char     text[TX_TEXT_MAX];     /* why it paused or failed, or ""    */
     char     dest[TJ_PATH_MAX];
+    uint32_t current;               /* as in struct tx_progress (TR3)    */
+    uint32_t reserved2;
+    uint64_t current_size, current_done;
 };
 
 /* TX_ITEMS' records: one waiting file. */
@@ -218,7 +236,75 @@ struct tx_item_record {
     char     path[TJ_PATH_MAX];     /* where it is (its source path)     */
 };
 
+/* TX_FILES (TR3). The filters: */
+enum tx_filter {
+    TX_FILTER_ALL = 0,              /* every file and folder             */
+    TX_FILTER_LEFT = 1,             /* still to do (TJ_WAITING)          */
+    TX_FILTER_ASIDE = 2,            /* set aside: waiting for you, or
+                                       skipped by you (Undo takes it back) */
+    TX_FILTER_MAX = 2,
+};
+#define TX_FILES_PER_CALL   256
+
+struct tx_files {
+    struct tx_header header;
+    uint64_t job;
+    uint32_t from;                  /* the first row (0): its index among
+                                       the items that pass the filter   */
+    uint8_t  filter;                /* enum tx_filter                    */
+    uint8_t  reserved[3];
+};
+
+/* At the start of TX_FILES' shared memory: how many pass each filter. */
+struct tx_files_head {
+    uint32_t count;                 /* records after this head           */
+    uint32_t all, left, aside;
+};
+
+struct tx_file_record {
+    uint32_t item;
+    uint32_t parent;                /* its folder's item, TJ_NONE at the top */
+    uint8_t  state;                 /* enum tj_state                     */
+    uint8_t  kind;                  /* enum tj_kind                      */
+    uint8_t  done;                  /* TJ_DONE_* (state TJ_DONE)         */
+    uint8_t  reason;                /* enum tj_reason (state TJ_ASIDE)   */
+    int16_t  error;                 /* positive errno, 0                 */
+    uint8_t  later;                 /* sent to the end of the queue      */
+    uint8_t  current;               /* the one worked on now             */
+    uint64_t size;
+    char     name[TJ_NAME_MAX];
+};
+
+/* The person's per-file buttons. Each acts on one file (not a folder)
+ * while the other files go on:
+ *   STOP  the file being copied: its partial copy goes, it is set aside
+ *         as "stopped by you" (Retry or Skip it with TX_DECIDE).
+ *   SKIP  the file being copied, or one still to do: never copied.
+ *   LAST  one still to do: to the end of the queue (until a restart).
+ *   UNDO  a file skipped by you, while the job runs or waits: to do again.
+ * A file that waits for you is decided with TX_DECIDE instead. */
+enum tx_file_action {
+    TX_FILE_STOP = 1,
+    TX_FILE_SKIP,
+    TX_FILE_LAST,
+    TX_FILE_UNDO,
+    TX_FILE_ACTION_MAX = TX_FILE_UNDO,
+};
+
+struct tx_file_act {
+    struct tx_header header;
+    uint64_t job;
+    uint32_t item;
+    uint8_t  action;                /* enum tx_file_action               */
+    uint8_t  reserved[3];
+};
+
 _Static_assert(sizeof(struct tx_progress) <= 256, "a message");
+_Static_assert(sizeof(struct tx_files) <= 256, "a message");
+/* transferk finds the job of both by the same place (after the header). */
+_Static_assert(__builtin_offsetof(struct tx_files, job) == sizeof(struct tx_header), "job");
+_Static_assert(__builtin_offsetof(struct tx_file_act, job) == sizeof(struct tx_header), "job");
+_Static_assert(sizeof(struct tx_file_act) <= 256, "a message");
 _Static_assert(sizeof(struct tx_reply) <= 256, "a message");
 _Static_assert(sizeof(struct tx_job_new) <= 256, "a message");
 

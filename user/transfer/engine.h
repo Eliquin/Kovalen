@@ -219,7 +219,7 @@ struct te_engine {
      * item that can run. In memory only: after a restart the walk's order
      * holds again. */
     uint8_t *later;
-    uint32_t later_size;
+    uint32_t later_size, later_count;       /* later_count: files ever sent */
     bool later_any;
 };
 
@@ -252,8 +252,13 @@ void te_request_cancel(struct te_engine *e);
  * (skip: skip it rather than set it aside). Ignored if it isn't, or
  * when it has ended by the time the copy looks. */
 void te_request_stop(struct te_engine *e, uint32_t id, bool skip);
-/* From any thread: call at_pass before the next item. */
+/* From any thread: call at_pass before the next item (and once more
+ * after an item becomes current, before its work begins). */
 void te_request_actions(struct te_engine *e);
+/* From any thread: the item being worked on, or TJ_NONE. Read it AFTER
+ * te_request_actions: if it is the item the actions were about, they may
+ * come too late for it (te_request_stop it). */
+uint32_t te_item_now(const struct te_engine *e);
 /* In te_run's thread (from at_pass) or while it doesn't run: send a
  * waiting file to the end of the queue. 0, -EINVAL (no such waiting
  * file or link), -ENOMEM. */

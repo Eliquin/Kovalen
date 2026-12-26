@@ -69,6 +69,20 @@ static void decide(uint8_t who, uint16_t type, uint64_t job, uint8_t reason, uin
     msg(who, 0, &m, sizeof m);
 }
 
+static void files(uint8_t who, uint64_t job, uint32_t from, uint8_t filter)
+{
+    struct tx_files m = { .header = { .type = TX_FILES, .version = TX_VERSION }, .job = job,
+                          .from = from, .filter = filter };
+    msg(who, 0, &m, sizeof m);
+}
+
+static void file_act(uint8_t who, uint64_t job, uint32_t item, uint8_t action)
+{
+    struct tx_file_act m = { .header = { .type = TX_FILE_ACT, .version = TX_VERSION },
+                             .job = job, .item = item, .action = action };
+    msg(who, 0, &m, sizeof m);
+}
+
 static void watch(uint8_t who)
 {
     struct tx_watch w = { .header = { .type = TX_WATCH, .version = TX_VERSION, .request = 5 },
@@ -207,6 +221,39 @@ int main(int argc, char **argv)
     tj_free(&b);
     tj_free(&c);
     tj_free(&d);
+
+    /* The per-file buttons (TR3): list, skip, last, stop, undo, filters,
+     * an agent's try, a job read back. */
+    hello(0);
+    hello(3);
+    watch(0);
+    job_new(0, TJ_COPY, TJ_ASK, 0, "/b/dst", "/a/src");
+    files(0, 1, 0, TX_FILTER_ALL);
+    file_act(0, 1, 2, TX_FILE_SKIP);
+    file_act(0, 1, 3, TX_FILE_LAST);
+    file_act(0, 1, 1, TX_FILE_STOP);
+    file_act(3, 1, 1, TX_FILE_SKIP);
+    ticks(4);
+    files(0, 1, 0, TX_FILTER_ASIDE);
+    file_act(0, 1, 2, TX_FILE_UNDO);
+    files(3, 1, 1, TX_FILTER_LEFT);
+    ticks(4);
+    save(dir);
+
+    make_job(&a, TJ_COPY, 3, "/b/dst", "/a/src", 0);
+    byte('J');
+    byte(1);
+    journal(3, &a, 0);
+    hello(0);
+    ref(0, TX_PAUSE, 3);
+    files(0, 3, 0, TX_FILTER_LEFT);
+    file_act(0, 3, 1, TX_FILE_LAST);
+    file_act(0, 3, 2, TX_FILE_SKIP);
+    ref(0, TX_RESUME, 3);
+    ticks(6);
+    files(0, 3, 0, TX_FILTER_ALL);
+    save(dir);
+    tj_free(&a);
     printf("%u seeds\n", seeds);
     return 0;
 }

@@ -53,6 +53,16 @@ int  tc_items(struct tc_client *c, uint64_t job, uint32_t from, struct tx_item_r
               uint32_t *count, uint32_t *next, struct tx_reply *reply);
 int  tc_decide(struct tc_client *c, uint64_t job, uint32_t item, uint8_t decision,
                struct tx_reply *reply);
+/* Up to TX_FILES_PER_CALL of the job's items that pass `filter` (enum
+ * tx_filter), from the `from`th of them; *head says how many pass each
+ * filter; *files malloc'd (free it); *next is where the next call starts
+ * (0: no more). (TR3) */
+int  tc_files(struct tc_client *c, uint64_t job, uint32_t from, uint8_t filter,
+              struct tx_files_head *head, struct tx_file_record **files, uint32_t *next,
+              struct tx_reply *reply);
+/* A per-file button (enum tx_file_action) for item `item`. (TR3) */
+int  tc_file_act(struct tc_client *c, uint64_t job, uint32_t item, uint8_t action,
+                 struct tx_reply *reply);
 int  tc_decide_all(struct tc_client *c, uint64_t job, uint8_t reason, uint8_t decision,
                    struct tx_reply *reply);
 /* TX_PAUSE, TX_RESUME, TX_CANCEL or TX_FORGET. */
@@ -61,5 +71,9 @@ int  tc_watch(struct tc_client *c, bool on, struct tx_reply *reply);
 /* Wait up to `ms` for progress events (to on_progress): 0 when one came,
  * -ETIMEDOUT when none. */
 int  tc_wait(struct tc_client *c, uint64_t ms);
+/* Take what has come, without waiting (progress to on_progress): how
+ * many messages, or a negative errno (the port is gone). (TR3: a window
+ * watches the port and calls this when it is readable.) */
+int  tc_poll(struct tc_client *c);
 
 #endif

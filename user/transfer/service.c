@@ -40,9 +40,24 @@
                                          * waiting, before a pass takes them */
 #define TICK_MS         (1000u / TX_PROGRESS_HZ)
 
+/* The inbox: the person's choices for the job's thread to take at its
+ * next pass or item. action 0: a decision for a waiting file; else an
+ * enum tx_file_action (SKIP, LAST, UNDO). */
 struct decision {
     uint32_t item;
     uint8_t  decision;
+    uint8_t  action;
+};
+
+/* The mirror of one item for TX_FILES (TR3): what the window lists. */
+struct ts_file {
+    uint64_t size;
+    uint32_t parent;
+    uint32_t name;                      /* offset in the job's `names`     */
+    uint8_t  state, kind, done, reason;
+    int16_t  error;
+    uint8_t  later;                     /* sent to the end (main thread)   */
+    uint8_t  seen;                      /* filled in                       */
 };
 
 struct ts_job {
@@ -80,6 +95,14 @@ struct ts_job {
     bool     mirror_lost;               /* out of memory: rebuilt when stopped */
     struct decision *inbox;
     uint32_t inbox_count, inbox_cap;
+    /* Under the lock: every item, for TX_FILES (TR3), its names, and how
+     * many pass each filter. */
+    struct ts_file *files;
+    uint32_t files_count, files_cap, files_seen, files_left, files_aside;
+    char    *names;
+    uint32_t names_used, names_cap;
+    bool     engine_ready;              /* under the lock: te_open done, the
+                                         * engine may be asked (te_request_*) */
     /* Copies that never change. */
     uint8_t  op, conflict;
     uint32_t flags;
@@ -130,6 +153,74 @@ static void mirror_clear_locked(struct ts_job *job)
     job->aside_count = 0;
     for (uint32_t i = 0; i < job->slot_cap; i++)
         job->slot_of[i] = UINT32_MAX;
+    job->files_count = job->files_seen = job->files_left = job->files_aside = 0;
+    job->names_used = 0;
+}
+
+/* Which filters a file passes (TX_FILTER_LEFT, _ASIDE). */
+static bool file_left(const struct ts_file *f)
+{
+    return f->seen && f->state == TJ_WAITING;
+}
+
+static bool file_aside(const struct ts_file *f)
+{
+    return f->seen && (f->state == TJ_ASIDE ||
+                       (f->state == TJ_DONE && f->done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU)));
+}
+
+/* Under the lock: item `id` of the files mirror as `now` (its name from
+ * `name` the first time). False: out of memory (the mirror is lost). */
+static bool files_put_locked(struct ts_job *job, uint32_t id, const struct ts_file *now,
+                             const char *name)
+{
+    if (id >= job->files_cap) {
+        uint32_t want = job->files_cap ? job->files_cap : 256;
+        while (want <= id)
+            want = want > UINT32_MAX / 2 ? id + 1 : want * 2;
+        struct ts_file *bigger = realloc(job->files, (size_t)want * sizeof *bigger);
+        if (bigger == NULL)
+            return false;
+        job->files = bigger;
+        job->files_cap = want;
+    }
+    while (job->files_count <= id)
+        memset(&job->files[job->files_count++], 0, sizeof job->files[0]);
+    struct ts_file *f = &job->files[id];
+    if (!f->seen) {
+        size_t n = strlen(name) + 1;
+        if (job->names_used + n > job->names_cap) {
+            size_t want = job->names_cap ? job->names_cap : 4096;
+            while (job->names_used + n > want)
+                want *= 2;
+            if (want > UINT32_MAX)
+                return false;
+            char *bigger = realloc(job->names, want);
+            if (bigger == NULL)
+                return false;
+            job->names = bigger;
+            job->names_cap = (uint32_t)want;
+        }
+        memcpy(job->names + job->names_used, name, n);
+        struct ts_file fresh = *now;
+        fresh.name = job->names_used;
+        fresh.later = 0;
+        job->names_used += (uint32_t)n;
+        job->files_seen++;
+        *f = fresh;
+    } else {
+        job->files_left -= file_left(f);
+        job->files_aside -= file_aside(f);
+        uint32_t keep_name = f->name;
+        uint8_t keep_later = f->later;
+        *f = *now;
+        f->name = keep_name;
+        f->later = keep_later;
+    }
+    f->seen = 1;
+    job->files_left += file_left(f);
+    job->files_aside += file_aside(f);
+    return true;
 }
 
 /* Item `id` of the job changed: copy what the mirror shows of it. In the
@@ -146,6 +237,11 @@ static void mirror_change(void *arg, uint32_t id)
         return;
     }
     const struct tj_item *it = &job->job.items[id];
+    struct ts_file file = {
+        .size = it->size, .parent = it->parent, .state = it->state, .kind = it->kind,
+        .done = it->done, .reason = it->reason, .error = (int16_t)it->error,
+    };
+    const char *name = tj_name(&job->job, id);
     struct tx_item_record rec = { 0 };
     bool aside = it->state == TJ_ASIDE;
     if (aside) {
@@ -161,6 +257,11 @@ static void mirror_change(void *arg, uint32_t id)
             copy_text(rec.path, sizeof rec.path, tj_name(&job->job, id));
     }
     lock(s);
+    if (!files_put_locked(job, id, &file, name)) {
+        job->mirror_lost = true;
+        unlock(s);
+        return;
+    }
     if (id >= job->slot_cap) {
         uint32_t want = job->slot_cap ? job->slot_cap : 64;
         while (want <= id)
@@ -216,8 +317,7 @@ static void mirror_rebuild(struct ts_job *job)
     job->mirror_lost = false;
     unlock(job->svc);
     for (uint32_t id = 0; id < job->job.count; id++)
-        if (job->job.items[id].state == TJ_ASIDE)
-            mirror_change(job, id);
+        mirror_change(job, id);
 }
 
 /* ---------------------------------------------------- job callbacks -- */
@@ -243,9 +343,30 @@ static bool at_pass(void *arg)
     job->inbox_count = job->inbox_cap = 0;
     unlock(s);
     bool any = false;
-    for (uint32_t i = 0; i < n; i++)
-        if (tj_set_decision(&job->job, taken[i].item, (enum tj_decision)taken[i].decision) == 0)
-            any = true;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t item = taken[i].item;
+        switch (taken[i].action) {
+        case 0:
+            if (tj_set_decision(&job->job, item, (enum tj_decision)taken[i].decision) == 0)
+                any = true;
+            break;
+        case TX_FILE_SKIP:
+            /* (No longer waiting - copied, or begun and stopped as asked
+             * - then nothing to do.) */
+            if (item < job->job.count && job->job.items[item].state == TJ_WAITING &&
+                tj_set_done(&job->job, item, TJ_DONE_SKIPPED | TJ_DONE_BY_YOU) == 0)
+                any = true;
+            break;
+        case TX_FILE_UNDO:
+            if (tj_unskip(&job->job, item) == 0)
+                any = true;
+            break;
+        case TX_FILE_LAST:
+            if (job->opened)
+                (void)te_set_later(&job->e, item);  /* (else when it opens) */
+            break;
+        }
+    }
     free(taken);
     return any;
 }
@@ -263,6 +384,14 @@ static int worker(void *arg)
             job->e.progress_arg = job;
             job->e.at_pass = at_pass;
             job->e.pass_arg = job;
+            /* The engine may be asked from now on; files sent to the end
+             * before it opened go there now. */
+            lock(job->svc);
+            job->engine_ready = true;
+            for (uint32_t id = 0; id < job->files_count; id++)
+                if (job->files[id].later)
+                    (void)te_set_later(&job->e, id);
+            unlock(job->svc);
         }
     }
     if (job->opened) {
@@ -299,6 +428,8 @@ static void job_free(struct ts_service *s, struct ts_job *job)
     free(job->aside);
     free(job->slot_of);
     free(job->inbox);
+    free(job->files);
+    free(job->names);
     free(job->sources);
     free(job);
 }
@@ -395,6 +526,9 @@ static bool make_room(struct ts_service *s)
 /* An ended job keeps only its summary: the journal's items go. */
 static void job_ended(struct ts_service *s, struct ts_job *job)
 {
+    lock(s);
+    job->engine_ready = false;
+    unlock(s);
     if (job->opened) {
         job->kept = job->e.kept_sources;
         job->warnings = job->e.warnings;
@@ -656,6 +790,9 @@ static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_
     r->bytes_total = job->prog.bytes_total;
     r->bytes_done = job->prog.bytes_done;
     r->bytes_per_s = job->state == TX_RUNNING ? job->rate : 0;
+    r->current = job->state == TX_RUNNING ? job->prog.current : TJ_NONE;
+    r->current_size = r->current != TJ_NONE ? job->prog.current_size : 0;
+    r->current_done = r->current != TJ_NONE ? job->prog.bytes_done - job->prog.current_base : 0;
     unlock(s);
 }
 
@@ -674,6 +811,9 @@ static void send_progress(struct ts_service *s, struct ts_job *job)
     p.bytes_total = job->prog.bytes_total;
     p.bytes_done = job->prog.bytes_done;
     p.bytes_per_s = job->state == TX_RUNNING ? job->rate : 0;
+    p.current = job->state == TX_RUNNING ? job->prog.current : TJ_NONE;
+    p.current_size = p.current != TJ_NONE ? job->prog.current_size : 0;
+    p.current_done = p.current != TJ_NONE ? job->prog.bytes_done - job->prog.current_base : 0;
     job->sent_gen = job->gen;
     unlock(s);
     job->sent_state = job->state;
@@ -885,7 +1025,8 @@ static void do_paths(struct ts_service *s, struct ts_client *c, uint32_t rq, str
 
 /* Queue a decision for a waiting file: into the inbox while the job runs
  * (taken at its next pass), else applied now. */
-static int decide_one(struct ts_service *s, struct ts_job *job, uint32_t item, uint8_t decision)
+static int decide_one(struct ts_service *s, struct ts_job *job, uint32_t item, uint8_t decision,
+                      uint8_t action)
 {
     lock(s);
     if (job->inbox_count == job->inbox_cap) {
@@ -898,7 +1039,7 @@ static int decide_one(struct ts_service *s, struct ts_job *job, uint32_t item, u
         job->inbox = bigger;
         job->inbox_cap = want;
     }
-    job->inbox[job->inbox_count++] = (struct decision){ item, decision };
+    job->inbox[job->inbox_count++] = (struct decision){ item, decision, action };
     unlock(s);
     return 0;
 }
@@ -987,13 +1128,171 @@ static void do_decide(struct ts_service *s, struct ts_client *c, const struct tx
     }
     int err = 0;
     for (uint32_t i = 0; i < n && err == 0; i++)
-        err = decide_one(s, job, items[i], m->decision);
+        err = decide_one(s, job, items[i], m->decision, 0);
     free(items);
     decisions_made(s, job);
     if (err < 0)
         refuse(s, c, rq, err, TX_RULE_NONE, "Out of memory.");
     else
         reply(s, c, rq, 0, n, job->id, 0, TX_RULE_NONE, NULL, -1);
+    ts_tick(s);
+}
+
+/* TX_FILES: a page of the job's items that pass the filter. */
+static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_files *m,
+                     struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    if (m->filter > TX_FILTER_MAX || m->reserved[0] || m->reserved[1] || m->reserved[2]) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown filter.");
+        return;
+    }
+    settle(s, job);
+    if (ended(job) || !job->job_live) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "A job that has ended keeps only its summary.");
+        return;
+    }
+    size_t size = sizeof(struct tx_files_head) + TX_FILES_PER_CALL * sizeof(struct tx_file_record);
+    uint8_t *buf = malloc(size);
+    if (buf == NULL) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    struct tx_files_head head = { 0 };
+    struct tx_file_record *out = (struct tx_file_record *)(buf + sizeof head);
+    uint32_t next = 0;
+    lock(s);
+    uint32_t now = job->engine_ready ? te_item_now(&job->e) : TJ_NONE;
+    head.all = job->files_seen;
+    head.left = job->files_left;
+    head.aside = job->files_aside;
+    /* Rows by their index in the filtered list: a scan from the top (a
+     * million items is a few milliseconds; the window asks for the rows
+     * in sight, a few times a second at most). */
+    uint32_t row = 0;
+    for (uint32_t id = 0; id < job->files_count; id++) {
+        const struct ts_file *f = &job->files[id];
+        if (!f->seen || (m->filter == TX_FILTER_LEFT && !file_left(f)) ||
+            (m->filter == TX_FILTER_ASIDE && !file_aside(f)))
+            continue;
+        if (row++ < m->from)
+            continue;
+        if (head.count == TX_FILES_PER_CALL) {
+            next = row - 1;             /* (> 0: at least one came before) */
+            break;
+        }
+        struct tx_file_record *o = &out[head.count++];
+        memset(o, 0, sizeof *o);
+        o->item = id;
+        o->parent = f->parent;
+        o->state = f->state;
+        o->kind = f->kind;
+        o->done = f->done;
+        o->reason = f->reason;
+        o->error = f->error;
+        o->later = f->later && f->state == TJ_WAITING;
+        o->current = id == now;
+        o->size = f->size;
+        copy_text(o->name, sizeof o->name, job->names + f->name);
+    }
+    unlock(s);
+    memcpy(buf, &head, sizeof head);
+    int h = share(s, buf, sizeof head + (size_t)head.count * sizeof *out);
+    free(buf);
+    if (h < 0) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    reply(s, c, rq, 0, head.count, job->id, next, TX_RULE_NONE, NULL, h);
+    s->os->close(s->os->ctx, h);
+}
+
+/* TX_FILE_ACT: one of the person's per-file buttons. The file being
+ * worked on is stopped by the engine at once; the rest go through the
+ * inbox, taken before the job's next item (or now, if it doesn't run). */
+static void do_file_act(struct ts_service *s, struct ts_client *c, const struct tx_file_act *m,
+                        struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    if (m->action < TX_FILE_STOP || m->action > TX_FILE_ACTION_MAX || m->reserved[0] ||
+        m->reserved[1] || m->reserved[2]) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown action.");
+        return;
+    }
+    settle(s, job);
+    if (ended(job) || !job->job_live) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "The job has ended.");
+        return;
+    }
+    lock(s);
+    bool known = m->item < job->files_count && job->files[m->item].seen;
+    struct ts_file f = known ? job->files[m->item] : (struct ts_file){ 0 };
+    bool ready = job->running && job->engine_ready;
+    uint32_t now = ready ? te_item_now(&job->e) : TJ_NONE;
+    bool full = (uint64_t)job->inbox_count + 1 > (uint64_t)job->aside_count + INBOX_SLACK;
+    unlock(s);
+    if (!known) {
+        refuse(s, c, rq, -ENOENT, TX_RULE_NO_JOB, "No such file in this job.");
+        return;
+    }
+    if (f.kind == TJ_DIR) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_ALLOWED,
+               "A folder goes with its files: act on the files.");
+        return;
+    }
+    const char *why = NULL;
+    switch (m->action) {
+    case TX_FILE_STOP:
+        if (now != m->item)
+            why = "Only the file being copied can be stopped.";
+        break;
+    case TX_FILE_SKIP:
+        if (now != m->item && f.state != TJ_WAITING)
+            why = f.state == TJ_ASIDE ? "It waits for you: decide what happens to it."
+                                      : "That file isn't still to do.";
+        break;
+    case TX_FILE_LAST:
+        if (now == m->item || f.state != TJ_WAITING)
+            why = "Only a file still to do (not begun) can go to the end.";
+        break;
+    case TX_FILE_UNDO:
+        if (f.state != TJ_DONE || f.done != (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU))
+            why = "Only a file you skipped can be taken back.";
+        break;
+    }
+    if (why != NULL) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, why);
+        return;
+    }
+    if ((m->action == TX_FILE_STOP || m->action == TX_FILE_SKIP) && now == m->item) {
+        te_request_stop(&job->e, m->item, m->action == TX_FILE_SKIP);
+        reply(s, c, rq, 0, 1, job->id, 0, TX_RULE_NONE, NULL, -1);
+        return;
+    }
+    if (full) {
+        refuse(s, c, rq, -EBUSY, TX_RULE_NOT_NOW,
+               "Earlier choices for this job are still being taken; ask again soon.");
+        return;
+    }
+    if (decide_one(s, job, m->item, 0, m->action) < 0) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    lock(s);
+    if (m->action == TX_FILE_LAST && m->item < job->files_count)
+        job->files[m->item].later = 1;  /* (shown; and kept for te_open) */
+    bool still = job->running && job->engine_ready;
+    unlock(s);
+    if (still) {
+        /* Before the next item; and if this file has just begun, the
+         * engine may have looked already (te_item_now's contract). */
+        te_request_actions(&job->e);
+        if (m->action == TX_FILE_SKIP && te_item_now(&job->e) == m->item)
+            te_request_stop(&job->e, m->item, true);
+    } else {
+        decisions_made(s, job);
+    }
+    reply(s, c, rq, 0, 1, job->id, 0, TX_RULE_NONE, NULL, -1);
     ts_tick(s);
 }
 
@@ -1079,6 +1378,8 @@ static size_t size_of(uint16_t type)
     case TX_DECIDE:
     case TX_DECIDE_ALL: return sizeof(struct tx_decide);
     case TX_WATCH:      return sizeof(struct tx_watch);
+    case TX_FILES:      return sizeof(struct tx_files);
+    case TX_FILE_ACT:   return sizeof(struct tx_file_act);
     default:            return 0;
     }
 }
@@ -1086,7 +1387,7 @@ static size_t size_of(uint16_t type)
 static bool reads_only(uint16_t type)
 {
     return type == TX_HELLO || type == TX_LIST || type == TX_ITEMS || type == TX_PATHS ||
-           type == TX_WATCH || type == TX_GOODBYE;
+           type == TX_WATCH || type == TX_GOODBYE || type == TX_FILES;
 }
 
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
@@ -1202,6 +1503,23 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
             refuse(s, c, h.request, -ENOENT, TX_RULE_NO_JOB, "No such job.");
         else
             do_decide(s, c, &m, job, h.type == TX_DECIDE_ALL);
+        goto out;
+    }
+    if (h.type == TX_FILES || h.type == TX_FILE_ACT) {
+        uint64_t id;
+        memcpy(&id, (const uint8_t *)msg + sizeof h, sizeof id);
+        struct ts_job *job = find_job(s, id);
+        if (job == NULL) {
+            refuse(s, c, h.request, -ENOENT, TX_RULE_NO_JOB, "No such job.");
+        } else if (h.type == TX_FILES) {
+            struct tx_files m;
+            memcpy(&m, msg, sizeof m);
+            do_files(s, c, &m, job);
+        } else {
+            struct tx_file_act m;
+            memcpy(&m, msg, sizeof m);
+            do_file_act(s, c, &m, job);
+        }
         goto out;
     }
     struct tx_job_ref m;

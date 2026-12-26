@@ -95,7 +95,7 @@ static uint64_t hash_of(const struct node *n)
 
 static const uint16_t types[] = {
     TX_HELLO, TX_JOB_NEW, TX_LIST, TX_ITEMS, TX_PATHS, TX_DECIDE, TX_DECIDE_ALL,
-    TX_PAUSE, TX_RESUME, TX_CANCEL, TX_FORGET, TX_WATCH,
+    TX_PAUSE, TX_RESUME, TX_CANCEL, TX_FORGET, TX_WATCH, TX_FILES, TX_FILE_ACT,
 };
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)

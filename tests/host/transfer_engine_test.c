@@ -348,8 +348,9 @@ static int m_open_base_(const char *path, int *out)
 }
 /* Locked as the other calls are: transferk's test runs jobs side by side. */
 /* A gate for the service test: a call whose path contains gate_path
- * waits (outside the lock) until the test clears it, so a job's thread
- * can be held at a known point. gate_hit says one is waiting. */
+ * waits (outside the lock) until the test clears it or sets a gate that
+ * no longer matches, so a job's thread can be held at a known point.
+ * gate_hit says one is waiting. */
 static const char *gate_path;
 static int gate_hit;
 
@@ -359,7 +360,7 @@ static void gate_wait(const char *path)
     if (g == NULL || path == NULL || strstr(path, g) == NULL)
         return;
     __atomic_store_n(&gate_hit, 1, __ATOMIC_RELEASE);
-    while (__atomic_load_n(&gate_path, __ATOMIC_ACQUIRE) != NULL) {
+    while ((g = __atomic_load_n(&gate_path, __ATOMIC_ACQUIRE)) != NULL && strstr(path, g)) {
         struct timespec ts = { 0, 1000000 };
         nanosleep(&ts, NULL);
     }

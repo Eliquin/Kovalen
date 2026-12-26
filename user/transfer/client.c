@@ -328,6 +328,58 @@ int tc_items(struct tc_client *c, uint64_t job, uint32_t from, struct tx_item_re
     return err;
 }
 
+int tc_files(struct tc_client *c, uint64_t job, uint32_t from, uint8_t filter,
+             struct tx_files_head *head, struct tx_file_record **files, uint32_t *next,
+             struct tx_reply *reply)
+{
+    struct tx_reply r;
+    if (reply == NULL)
+        reply = &r;
+    struct tx_files m = { .header = { .type = TX_FILES }, .job = job, .from = from,
+                          .filter = filter };
+    int handle;
+    int err = call(c, &m, sizeof m, -1, reply, &handle);
+    *files = NULL;
+    *next = 0;
+    memset(head, 0, sizeof *head);
+    if (err < 0)
+        return err;
+    if (handle < 0 || reply->count > TX_FILES_PER_CALL) {
+        if (handle >= 0)
+            handle_close(handle);
+        return -EPROTO;
+    }
+    uint8_t *data = NULL;
+    size_t size = sizeof *head + (size_t)reply->count * sizeof **files;
+    err = take(handle, size, (void **)&data);
+    if (err < 0)
+        return err;
+    /* transferk wrote it, but check what is read: the head must agree. */
+    struct tx_files_head h;
+    memcpy(&h, data, sizeof h);
+    if (h.count != reply->count) {
+        free(data);
+        return -EPROTO;
+    }
+    /* (The records move to the front of the same copy.) */
+    memmove(data, data + sizeof h, (size_t)h.count * sizeof **files);
+    struct tx_file_record *list = (struct tx_file_record *)(void *)data;
+    for (uint32_t i = 0; i < h.count; i++)
+        list[i].name[sizeof list[i].name - 1] = '\0';
+    *head = h;
+    *files = list;
+    *next = reply->next;
+    return 0;
+}
+
+int tc_file_act(struct tc_client *c, uint64_t job, uint32_t item, uint8_t action,
+                struct tx_reply *reply)
+{
+    struct tx_file_act m = { .header = { .type = TX_FILE_ACT }, .job = job, .item = item,
+                             .action = action };
+    return call(c, &m, sizeof m, -1, reply, NULL);
+}
+
 int tc_decide(struct tc_client *c, uint64_t job, uint32_t item, uint8_t decision,
               struct tx_reply *reply)
 {
@@ -383,4 +435,31 @@ int tc_wait(struct tc_client *c, uint64_t ms)
             c->on_progress(c->progress_arg, &p);
         return 0;
     }
+}
+
+int tc_poll(struct tc_client *c)
+{
+    int taken = 0;
+    for (int i = 0; i < 64; i++) {              /* (a full port: the rest next time) */
+        uint8_t buf[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        long n = port_receive(c->port, buf, sizeof buf, &info, 0);
+        if (n == -ETIMEDOUT || n == -EAGAIN)
+            return taken;
+        if (n < 0)
+            return (int)n;
+        taken++;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        struct tx_progress p;
+        if (n != (long)sizeof p)
+            continue;
+        memcpy(&p, buf, sizeof p);
+        if (p.header.type != TX_EV_PROGRESS)
+            continue;
+        p.title[sizeof p.title - 1] = '\0';
+        if (c->on_progress != NULL)
+            c->on_progress(c->progress_arg, &p);
+    }
+    return taken;
 }
