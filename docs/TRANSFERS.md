@@ -670,3 +670,59 @@ that fails without the fix:
 5. (Minor, not changed.) TX_FILES scans every item under the lock for
    its page; a program of the person can slow its own transfers with it.
    Noted with K817's per-job record.
+
+## 14. Files, the desktop and the `transfer` command on transferk (TR4)
+
+The owner's decision (26 December 2026): **a paste or drop whose name is
+taken asks at the end** - the clashing files are set aside, the rest is
+copied, and Files says how many wait; Replace (the old file to the
+Trash), Keep both and Skip are chosen per file, in Files or the
+Transfers window. (Today's silent "x (2)" stays only where it is the
+rule: the Trash, Restore, and a copy into its own folder, "x - Copy".)
+
+**What transferk gains for it.** Files' own engine does five things;
+transferk did three (copy, move, delete). The Trash ones become flags on
+those ops, so they get the engine's journal, resume, verify and fault
+handling instead of a second engine:
+
+- `TJ_TRASH` on a **move** (Move to Trash): the destination is the
+  person's Trash (`~/.Trash/files`, the freedesktop layout trash.c
+  keeps); a taken name always keeps both. Before a top item is placed,
+  its note (`info/NAME.trashinfo`: where it came from, when) is written
+  whole and synced, so the item is never in the Trash without one; a
+  note left by a failure is stale and harmless (its name is free in
+  `files/`, so the next item of that name writes over it, and Empty
+  Trash sweeps it). From another volume the move is the engine's copy,
+  verified, then the original deleted - as any move.
+- `TJ_RESTORE` on a **move** (Restore): the sources are in the Trash,
+  the destination is the folder they came from (made again if it is
+  gone, by transferk, as the person), and each source goes back under
+  its old name (`as INDEX NAME`, a new journal record after the
+  sources; a taken name keeps both). After a top item is moved its note
+  is removed. Files starts one job per folder of origin.
+- `TJ_TRASH` on a **delete** (Empty Trash, and deleting inside the
+  Trash): after each top item is deleted its note is removed; at the end
+  notes without their file are swept.
+
+transferk accepts these flags only with the person's own Trash (a
+`TJ_TRASH` move's destination, a `TJ_RESTORE` move's sources and a
+`TJ_TRASH` delete's sources must be in it), so a program can't use them
+to write notes elsewhere.
+
+**What Files needs back.** Undo needs each pasted or trashed item's final
+name: `TX_FILES` gains `TX_FILTER_TOPS` (the job's top items, each
+record's name its name at the destination).
+
+**The steps** (each with tests; a fresh review at the end):
+
+1. The engine and the journal: the flags, `as`, the notes (host tests
+   with crashes at every step; the Kovalen backend; KTEST).
+2. transferk and the protocol: the flags' rules, the person's Trash,
+   Restore's folders, `TX_FILTER_TOPS`; client calls.
+3. Files on transferk: its jobs.c replaced; the status bar follows the
+   job; "N wait for you" opens the Transfers window; Undo from the top
+   items; its self-test against a real transferk in the KTEST.
+4. The desktop's drops and pastes on transferk; its jobs.c removed.
+5. The `transfer` command (`copy|move|delete|list|show`, `--wait`,
+   `--json`, `--verify`, `--conflicts=`), and the client library in the
+   app SDK.
