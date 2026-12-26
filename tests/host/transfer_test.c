@@ -147,6 +147,12 @@ static bool same_job(const struct tj_job *a, const struct tj_job *b)
             x->seen_mtime != y->seen_mtime || strcmp(tj_name(a, i), tj_name(b, i)) != 0 ||
             strcmp(tj_dest_name(a, i), tj_dest_name(b, i)) != 0)
             return false;
+        const uint8_t *sa = tj_sum(a, i), *sb = tj_sum(b, i);
+        if ((sa == NULL) != (sb == NULL) || (sa != NULL && memcmp(sa, sb, TJ_SUM_SIZE) != 0))
+            return false;
+        const char *oa = tj_old_name(a, i), *ob = tj_old_name(b, i);
+        if ((oa == NULL) != (ob == NULL) || (oa != NULL && strcmp(oa, ob) != 0))
+            return false;
     }
     return true;
 }
@@ -243,7 +249,7 @@ static void test_hostile(void)
     refuse(buf, 6);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndone 0 128\n", head);
     refuse(buf, 5);
-    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 10 0 0 0\n", head);   /* TJ_REASON_MAX + 1 */
+    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 11 0 0 0\n", head);   /* TJ_REASON_MAX + 1 */
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndecide 0 1\n", head);
     refuse(buf, 5);                                         /* not aside    */
@@ -454,6 +460,122 @@ static void test_moved(void)
     tj_free(&j);
 }
 
+/* TR5: `sum`, `old` and an undo job's `left`, written and read back,
+ * the whole job rewritten, and every hostile form refused. */
+static void test_sums_and_undo(void)
+{
+    struct tj_job j;
+    build(&j, true);
+    uint8_t s1[TJ_SUM_SIZE], s2[TJ_SUM_SIZE];
+    for (int i = 0; i < TJ_SUM_SIZE; i++) {
+        s1[i] = (uint8_t)(i * 7 + 1);
+        s2[i] = (uint8_t)(255 - i);
+    }
+    CHECK(tj_set_done(&j, 1, TJ_DONE_REPLACED) == 0);
+    CHECK(tj_set_sum(&j, 1, s1) == 0);
+    CHECK(tj_set_sum(&j, 1, s2) == -EINVAL);                /* once         */
+    CHECK(tj_set_sum(&j, 0, s2) == -EINVAL);                /* a folder     */
+    CHECK(tj_set_sum(&j, 99, s2) == -EINVAL);
+    CHECK(tj_set_sum(&j, 4, s2) == 0);                      /* (waiting: fine) */
+    CHECK(tj_set_old(&j, 1, "x.txt") == 0);
+    CHECK(tj_set_old(&j, 1, "x (2).txt") == -EINVAL);       /* once         */
+    CHECK(tj_set_old(&j, 2, "a.jpg") == -EINVAL);           /* not replaced */
+    CHECK(tj_set_old(&j, 1, "a/b") == -EINVAL || tj_old_name(&j, 1) != NULL);
+    CHECK(tj_set_left(&j, 2, TJ_REASON_CHANGED, 0) == -EINVAL);     /* not an undo */
+    CHECK(tj_sum(&j, 1) != NULL && memcmp(tj_sum(&j, 1), s1, TJ_SUM_SIZE) == 0);
+    CHECK(tj_sum(&j, 2) == NULL);
+    CHECK(tj_old_name(&j, 1) != NULL && strcmp(tj_old_name(&j, 1), "x.txt") == 0);
+    struct tj_job back;
+    bool truncated;
+    uint32_t bad;
+    CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
+    CHECK(!truncated && same_job(&j, &back));
+    tj_free(&back);
+    CHECK(tj_write_all(&j) == 0);
+    CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
+    CHECK(!truncated && same_job(&j, &back));
+    tj_free(&back);
+    tj_free(&j);
+
+    /* An undo job: what it leaves, and why. */
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, TJ_UNDO, 5, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_KEEP_BOTH, TJ_UNDO, 5, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_UNDO | TJ_TRASH, 5, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_UNDO, 5, "/dst", true) == 0);
+    CHECK(tj_add_source(&j, "/dst/a") == 0);
+    CHECK(tj_add_source(&j, "/dst/b") == 0);
+    uint32_t a, b;
+    CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_FILE, 3, 5, "a", &a) == 0);
+    CHECK(tj_add_item(&j, TJ_NONE, 1, TJ_FILE, 4, 6, "b", &b) == 0);
+    CHECK(tj_set_sum(&j, a, s1) == 0);
+    CHECK(tj_set_walked(&j) == 0);
+    CHECK(tj_set_left(&j, a, TJ_REASON_CHANGED, 0) == 0);
+    CHECK(j.items[a].state == TJ_DONE && j.items[a].done == TJ_DONE_SKIPPED &&
+          j.items[a].reason == TJ_REASON_CHANGED);
+    CHECK(tj_set_left(&j, a, TJ_REASON_GONE, 0) == -EINVAL);        /* done   */
+    CHECK(tj_set_left(&j, b, TJ_REASON_NONE, 0) == -EINVAL);
+    CHECK(tj_set_left(&j, b, 11, 0) == -EINVAL);
+    CHECK(tj_set_left(&j, b, TJ_REASON_ERROR, -1) == -EINVAL);
+    CHECK(tj_set_left(&j, b, TJ_REASON_ERROR, EACCES) == 0);
+    CHECK(j.done == 2 && j.waiting == 0);
+    CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
+    CHECK(!truncated && same_job(&j, &back));
+    tj_free(&back);
+    CHECK(tj_write_all(&j) == 0);
+    CHECK(strstr(j.out.data, "\nleft 0 10 0\n") != NULL &&
+          strstr(j.out.data, "\nleft 1 2 13\n") != NULL);
+    CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
+    CHECK(!truncated && same_job(&j, &back));
+    tj_free(&back);
+    tj_free(&j);
+
+    /* Hostile records. */
+    const char *head = "KTJ 1\njob 1 0 0 7 /d\nsrc /s/a\nitem 4294967295 0 1 5 0 a\n";
+    char hex[2 * TJ_SUM_SIZE + 2], buf[1024];
+    memset(hex, 'a', 2 * TJ_SUM_SIZE);
+    hex[2 * TJ_SUM_SIZE] = '\0';
+    snprintf(buf, sizeof buf, "%ssum 0 %s\n", head, hex);
+    {
+        struct tj_job r;
+        CHECK(replay_copy(buf, strlen(buf), &r, &truncated, &bad) == 0);
+        tj_free(&r);
+    }
+    snprintf(buf, sizeof buf, "%ssum 0 %s\nsum 0 %s\n", head, hex, hex);
+    refuse(buf, 6);                                         /* twice        */
+    snprintf(buf, sizeof buf, "%ssum 0 %.127s\n", head, hex);
+    refuse(buf, 5);                                         /* short        */
+    snprintf(buf, sizeof buf, "%ssum 0 %sa\n", head, hex);
+    refuse(buf, 5);                                         /* long         */
+    hex[5] = 'g';
+    snprintf(buf, sizeof buf, "%ssum 0 %s\n", head, hex);
+    refuse(buf, 5);                                         /* not hex      */
+    hex[5] = 'a';
+    snprintf(buf, sizeof buf, "%ssum 1 %s\n", head, hex);
+    refuse(buf, 5);                                         /* no item 1    */
+    snprintf(buf, sizeof buf, "KTJ 1\njob 1 0 0 7 /d\nsrc /s/a\nitem 4294967295 0 2 0 0 a\n"
+             "sum 0 %s\n", hex);
+    refuse(buf, 5);                                         /* a folder     */
+    snprintf(buf, sizeof buf, "%sold 0 x\n", head);
+    refuse(buf, 5);                                         /* not done     */
+    snprintf(buf, sizeof buf, "%sdone 0 1\nold 0 x\n", head);
+    refuse(buf, 6);                                         /* not replaced */
+    snprintf(buf, sizeof buf, "%sdone 0 2\nold 0 %%2E%%2E\n", head);
+    refuse(buf, 6);                                         /* ".."         */
+    snprintf(buf, sizeof buf, "%sleft 0 10 0\n", head);
+    refuse(buf, 5);                                         /* not an undo  */
+    const char *uhead = "KTJ 1\njob 3 0 8 7 /d\nsrc /s/a\nitem 4294967295 0 1 5 0 a\n";
+    snprintf(buf, sizeof buf, "%sleft 0 0 0\n", uhead);
+    refuse(buf, 5);                                         /* no reason    */
+    snprintf(buf, sizeof buf, "%sleft 0 11 0\n", uhead);
+    refuse(buf, 5);
+    snprintf(buf, sizeof buf, "%sleft 0 2 4096\n", uhead);
+    refuse(buf, 5);                                         /* errno range  */
+    snprintf(buf, sizeof buf, "%sleft 0 5\n", uhead);
+    refuse(buf, 5);                                         /* a word short */
+    refuse("KTJ 1\njob 1 0 8 7 /d\n", 2);                 /* an undo copy */
+    refuse("KTJ 1\njob 2 1 8 7 /d\n", 2);                 /* undo keep-both */
+}
+
 int main(void)
 {
     test_paths();
@@ -463,6 +585,7 @@ int main(void)
     test_policy();
     test_big();
     test_moved();
+    test_sums_and_undo();
     if (failures != 0) {
         printf("transfer engine (journal, rules): %d of %d checks FAILED\n", failures, checks);
         return 1;

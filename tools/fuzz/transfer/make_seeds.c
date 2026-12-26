@@ -2,7 +2,8 @@
  * make_seeds.c - seeds for the transfer fuzzers: real journals, written
  * by the engine on the in-memory disk of tests/host/transfer_engine_test.c
  * (copies on one volume and two, moves, a delete, conflicts with each
- * rule, a decision, a job paused half way), each cut after every line as
+ * rule, a decision, a job paused half way, undos that leave files: TR5's
+ * sum, old and left records), each cut after every line as
  * a crash would leave it. Nothing binary is kept in git: the build makes
  * these.
  *
@@ -12,6 +13,7 @@
  * resume fuzzer's two leading bytes (world and fault, decisions).
  */
 #define TRANSFER_FUZZ 1
+#define TRANSFER_UNDO_HELPERS 1
 #include "../../../tests/host/transfer_engine_test.c"
 
 static unsigned seeds;
@@ -66,6 +68,32 @@ static void job(const char *jdir, const char *rdir, bool two, enum tj_op op,
     save_cuts(jdir, rdir, (uint8_t)(two ? 1 : 0));
 }
 
+/* A job, then its undo (TR5) with one file changed and one gone, so the
+ * undo's journal has `left` records beside the sums it was given. */
+static void undo_job(const char *jdir, const char *rdir, bool two, enum tj_op op)
+{
+    world(two);
+    struct run r, u;
+    const char *const one[] = { "/src/photos", "/src/x.txt", NULL };
+    if (start(&r, op, TJ_ASK, 0, one, &memfs) != 0 || te_run(&r.e) != TE_FINISHED) {
+        fprintf(stderr, "make_seeds: a job to undo didn't finish\n");
+        exit(1);
+    }
+    struct node *n = find("/dst/photos/a.jpg");
+    if (n != NULL && n->size > 0)
+        n->data[0] ^= 1;
+    if ((n = find("/dst/photos/sub/b.jpg")) != NULL)
+        drop(n);
+    if (start_undo(&u, &r.job, "/src", &memfs) != 0) {
+        fprintf(stderr, "make_seeds: an undo didn't start\n");
+        exit(1);
+    }
+    (void)te_run(&u.e);
+    finish(&u);
+    finish(&r);
+    save_cuts(jdir, rdir, (uint8_t)(two ? 1 : 0));
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -79,6 +107,9 @@ int main(int argc, char **argv)
     job(argv[1], argv[2], true, TJ_MOVE, TJ_KEEP_BOTH, false, true);
     job(argv[1], argv[2], true, TJ_COPY, TJ_ASK, true, false);
     job(argv[1], argv[2], false, TJ_DELETE, TJ_ASK, false, false);
+    undo_job(argv[1], argv[2], true, TJ_COPY);
+    undo_job(argv[1], argv[2], true, TJ_MOVE);
+    undo_job(argv[1], argv[2], false, TJ_MOVE);
     fs_reset();
     printf("make_seeds: %u journals\n", seeds);
     return 0;

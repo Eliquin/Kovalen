@@ -147,6 +147,12 @@ const char *trash_put_problem(const char *trash, const char *path, char *buffer,
 int trash_put(const char *trash, const char *path, char *trashed_name, size_t name_size,
               struct op_report *r, struct op_context *ctx)
 {
+    return trash_put_as(trash, path, path, trashed_name, name_size, r, ctx);
+}
+
+int trash_put_as(const char *trash, const char *path, const char *as, char *trashed_name,
+                 size_t name_size, struct op_report *r, struct op_context *ctx)
+{
     char files[FILE_PATH_MAX], target[FILE_PATH_MAX], info_path[FILE_PATH_MAX];
     int err = trash_prepare(trash);
     if (err < 0) {
@@ -169,7 +175,7 @@ int trash_put(const char *trash, const char *path, char *trashed_name, size_t na
     /* A free name in files/ whose info/ name is free too (a stale
      * .trashinfo without its file is just removed). */
     for (int attempt = 0; attempt < 2; attempt++) {
-        err = free_destination(files, path_name(path), info.type == FILE_TYPE_DIR, false,
+        err = free_destination(files, path_name(as), info.type == FILE_TYPE_DIR, false,
                                target);
         if (err < 0) {
             report_failure(r, "find a name in the Trash for", path, err);
@@ -188,7 +194,7 @@ int trash_put(const char *trash, const char *path, char *trashed_name, size_t na
 
     /* The note first, whole and durable: if writing it fails, nothing
      * has moved yet. */
-    err = trash_note(trash, path_name(target), path);
+    err = trash_note(trash, path_name(target), as);
     if (err < 0) {
         file_delete(info_path);
         report_failure(r, "write where it came from, for", path, err);

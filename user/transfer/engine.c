@@ -319,6 +319,16 @@ static bool roots_gone(struct te_engine *e, uint32_t top)
 /* Item `id` failed with `err` (negative). Passing errors are tried again
  * later (TP_TRIES times, 1, 4, 16 s apart); lasting ones are set aside;
  * the job's own pause it. */
+/* Set an item aside for the person - or, in an undo job (TJ_UNDO), leave
+ * it as it is and say why: an undo never waits for anyone (TR5, owner). */
+static int set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
+                     uint64_t seen_size, int64_t seen_mtime)
+{
+    if (j->flags & TJ_UNDO)
+        return tj_set_left(j, id, reason, error);
+    return tj_set_aside(j, id, reason, error, seen_size, seen_mtime);
+}
+
 static enum step item_failed(struct te_engine *e, uint32_t id, int err, bool at_dest)
 {
     struct tj_job *j = e->job;
@@ -333,7 +343,7 @@ static enum step item_failed(struct te_engine *e, uint32_t id, int err, bool at_
         bool skip = __atomic_load_n(&e->stop_skip, __ATOMIC_ACQUIRE) != 0;
         __atomic_store_n(&e->stop_item, 0, __ATOMIC_RELEASE);
         int r = skip ? tj_set_done(j, id, TJ_DONE_SKIPPED | TJ_DONE_BY_YOU)
-                     : tj_set_aside(j, id, TJ_REASON_STOPPED, 0, 0, 0);
+                     : set_aside(j, id, TJ_REASON_STOPPED, 0, 0, 0);
         enum step s = journal_ok(e, r);
         if (s == STEP_ON)
             s = flush_or_pause(e, false);
@@ -366,7 +376,7 @@ static enum step item_failed(struct te_engine *e, uint32_t id, int err, bool at_
     enum tj_reason reason = class == TP_PASSING ? TJ_REASON_RETRIES
                           : code == ENOENT && !at_dest ? TJ_REASON_GONE
                           : TJ_REASON_ERROR;
-    return journal_ok(e, tj_set_aside(j, id, reason, code > 4095 ? EIO : code, 0, 0));
+    return journal_ok(e, set_aside(j, id, reason, code > 4095 ? EIO : code, 0, 0));
 }
 
 static void dest_ok(struct te_engine *e)
@@ -799,9 +809,9 @@ static int precheck(struct te_engine *e, uint32_t id)
     struct tj_item *it = &j->items[id];
     char rel[TJ_PATH_MAX];
     if (e->dest_vol.fat_names && !fat_name_ok(tj_name(j, id)))
-        return tj_set_aside(j, id, TJ_REASON_BAD_NAME, 0, 0, 0);
+        return set_aside(j, id, TJ_REASON_BAD_NAME, 0, 0, 0);
     if (it->kind == TJ_FILE && e->dest_vol.max_file != 0 && it->size > e->dest_vol.max_file)
-        return tj_set_aside(j, id, TJ_REASON_TOO_BIG, 0, 0, 0);
+        return set_aside(j, id, TJ_REASON_TOO_BIG, 0, 0, 0);
     /* The whole path must fit, and so must the temporary name next to
      * it (.kt-JOB-ITEM.kpart / .old, in the same folder). */
     char temp[48];
@@ -814,7 +824,7 @@ static int precheck(struct te_engine *e, uint32_t id)
     if (rel_path(j, id, true, rel, sizeof rel) < 0 ||
         strlen(j->dest) + 1 + strlen(rel) >= TJ_PATH_MAX ||
         strlen(j->dest) + 1 + parent + strlen(temp) >= TJ_PATH_MAX)
-        return tj_set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0);
+        return set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0);
     return 0;
 }
 
@@ -848,7 +858,7 @@ static int same_name_check(struct te_engine *e, uint32_t first)
         }
         if (clash) {
             if (j->items[id].state == TJ_WAITING)
-                err = tj_set_aside(j, id, TJ_REASON_SAME_NAME, 0, 0, 0);
+                err = set_aside(j, id, TJ_REASON_SAME_NAME, 0, 0, 0);
         } else {
             slot[at] = id;
         }
@@ -901,7 +911,7 @@ static enum step list_folder(struct te_engine *e, uint32_t id)
     if (err < 0) {
         if (tp_classify(-err, false) == TP_JOB || roots_gone(e, top))
             return walk_failed(e, err);
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_UNREAD, -err, 0, 0));
+        return journal_ok(e, set_aside(j, id, TJ_REASON_UNREAD, -err, 0, 0));
     }
     uint32_t first = j->count;
     int listed;
@@ -947,7 +957,7 @@ static enum step list_folder(struct te_engine *e, uint32_t id)
         if (tp_classify(-err, false) == TP_JOB || roots_gone(e, top))
             return walk_failed(e, err);
         if (j->items[id].state == TJ_WAITING)
-            return journal_ok(e, tj_set_aside(j, id, TJ_REASON_UNREAD, -err, 0, 0));
+            return journal_ok(e, set_aside(j, id, TJ_REASON_UNREAD, -err, 0, 0));
     }
     return STEP_ON;
 }
@@ -977,7 +987,7 @@ static enum step walk(struct te_engine *e)
             uint32_t id;
             err = tj_add_item(j, TJ_NONE, i, TJ_FILE, 0, 0, name, &id);
             if (err == 0)
-                err = tj_set_aside(j, id, TJ_REASON_GONE, ENOENT, 0, 0);
+                err = set_aside(j, id, TJ_REASON_GONE, ENOENT, 0, 0);
             if (err < 0)
                 return walk_failed(e, err);
             continue;
@@ -1007,7 +1017,7 @@ static enum step walk(struct te_engine *e)
             if (err == 0)
                 err = tj_set_dest_name(j, id, fresh);
             if (err < 0 && err != -ENOMEM)
-                err = tj_set_aside(j, id, TJ_REASON_ERROR, -err, 0, 0);
+                err = set_aside(j, id, TJ_REASON_ERROR, -err, 0, 0);
             if (err < 0)
                 return walk_failed(e, err);
         }
@@ -1106,7 +1116,8 @@ static int replace_to_trash(struct te_engine *e, uint32_t id, int base, const ch
     if (err == -EEXIST) {
         /* The old file of an earlier try a crash cut short: it goes to
          * the Trash first (it is someone's data, never just removed). */
-        err = fs->trash(fs->ctx, e->dest_base, hidden);
+        char stale[TJ_NAME_MAX];
+        err = fs->trash(fs->ctx, e->dest_base, hidden, drel, stale);
         if (err == 0)
             err = fs->rename(fs->ctx, e->dest_base, drel, hidden);
     }
@@ -1122,8 +1133,10 @@ static int replace_to_trash(struct te_engine *e, uint32_t id, int base, const ch
             e->warnings++;
         return err < 0 ? err : -ESTALE;
     }
-    err = fs->trash(fs->ctx, e->dest_base, hidden);
+    err = fs->trash(fs->ctx, e->dest_base, hidden, drel, e->replaced_name);
     bool trashed = err == 0;
+    if (!trashed)
+        e->replaced_name[0] = '\0';
     if (err < 0 && err != -EXDEV && err != -ENOSYS) {
         if (fs->rename(fs->ctx, e->dest_base, hidden, drel) < 0)
             e->warnings++;
@@ -1149,6 +1162,7 @@ static int place(struct te_engine *e, uint32_t id, int base, const char *trel, c
     const struct te_fs *fs = e->fs;
     struct tj_job *j = e->job;
     struct te_stat now_there = { 0 };
+    e->replaced_name[0] = '\0';
     if (action == TP_REPLACE) {
         int err = fs->lstat(fs->ctx, e->dest_base, drel, &now_there);
         if (err < 0)
@@ -1211,12 +1225,12 @@ static enum step set_aside_conflict(struct te_engine *e, uint32_t id, const char
          * that is taken but can't be seen is an error to show. */
         struct tj_item *it = &e->job->items[id];
         if (it->tries >= TP_TRIES)
-            return journal_ok(e, tj_set_aside(e->job, id, TJ_REASON_ERROR, EEXIST, 0, 0));
+            return journal_ok(e, set_aside(e->job, id, TJ_REASON_ERROR, EEXIST, 0, 0));
         it->tries++;
         e->retry_at[id] = now(e) + tp_retry_delay_ms(e->retry_base_ms, it->tries);
         return STEP_ON;
     }
-    return journal_ok(e, tj_set_aside(e->job, id, TJ_REASON_CONFLICT, 0, seen.size,
+    return journal_ok(e, set_aside(e->job, id, TJ_REASON_CONFLICT, 0, seen.size,
                                       seen.mtime < 0 ? 0 : seen.mtime));
 }
 
@@ -1374,6 +1388,67 @@ static enum step finish_unmoved(struct te_engine *e, uint64_t *next, bool *chang
     return STEP_ON;
 }
 
+/* What a placed item leaves for its history (TR5): the file's checksum
+ * as it was read (NULL: none - a move by rename doesn't read it), and,
+ * for a Replace, the old file's name in the Trash. After its `done`. */
+static int history(struct te_engine *e, uint32_t id, const uint8_t *sum)
+{
+    struct tj_job *j = e->job;
+    int err = 0;
+    if (sum != NULL && j->items[id].kind == TJ_FILE && tj_sum(j, id) == NULL)
+        err = tj_set_sum(j, id, sum);
+    if (err == 0 && e->replaced_name[0] != '\0' && (j->items[id].done & TJ_DONE_REPLACED))
+        err = tj_set_old(j, id, e->replaced_name);
+    e->replaced_name[0] = '\0';
+    return err;
+}
+
+/* An undo (TJ_UNDO): is the file at `rel` still what the job made? Its
+ * checksum read from the disk itself, when the job kept one; else its
+ * kind, size and time (a move by rename never read it). 0 yes, 1 it
+ * changed, or a negative errno (-ENOENT: gone). */
+static int undo_unchanged(struct te_engine *e, int base, const char *rel, uint32_t id)
+{
+    const struct tj_job *j = e->job;
+    const struct tj_item *it = &j->items[id];
+    struct te_stat st;
+    int err = e->fs->lstat(e->fs->ctx, base, rel, &st);
+    if (err < 0)
+        return err;
+    if (st.kind != it->kind)
+        return 1;
+    if (it->kind != TJ_FILE)
+        return 0;                       /* a link or folder: as it is       */
+    const uint8_t *sum = tj_sum(j, id);
+    if (sum == NULL)
+        return st.size == it->size && st.mtime == it->mtime ? 0 : 1;
+    if (st.size != it->size)
+        return 1;
+    uint8_t got[TE_HASH_SIZE];
+    uint64_t size = 0;
+    err = hash_file(e, base, rel, true, got, &size);
+    if (err < 0)
+        return err;
+    return size == it->size && memcmp(got, sum, TE_HASH_SIZE) == 0 ? 0 : 1;
+}
+
+/* The undo check's answer, for an item: on (0), or what was done with it. */
+static enum step undo_check(struct te_engine *e, uint32_t id, int base, const char *rel,
+                            bool *go)
+{
+    *go = false;
+    int r = undo_unchanged(e, base, rel, id);
+    if (r == 0) {
+        *go = true;
+        return STEP_ON;
+    }
+    if (r == 1)
+        return journal_ok(e, tj_set_left(e->job, id, TJ_REASON_CHANGED, 0));
+    if (r == -ENOENT)
+        return journal_ok(e, tj_set_left(e->job, id, TJ_REASON_GONE, 0));
+    return item_failed(e, id, r, false);
+}
+
 /* A file copied whole and placed (section 4): see the file's comment. */
 static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action action)
 {
@@ -1391,7 +1466,7 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     if (err == 0)
         err = join(trel, sizeof trel, dparent, temp);
     if (err < 0)
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
     int in = -1, out = -1;
     err = fs->open_read(fs->ctx, e->src_base[it->top], srel, false, &in);
     if (err < 0)
@@ -1419,7 +1494,9 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     blake2b_init(&hash);
     bool at_dest = false;
     uint64_t bytes_before = e->progress.bytes_done;
-    err = te_copy_data(e, in, out, before.size, verify ? &hash : NULL, &at_dest);
+    /* Always hashed (the reader thread does it, no extra pass): the sum is
+     * kept for undo and checksum lists (TR5); verify also reads it back. */
+    err = te_copy_data(e, in, out, before.size, &hash, &at_dest);
     if (err == 0) {
         at_dest = true;
         err = fs->sync(fs->ctx, out);
@@ -1439,11 +1516,21 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     fs->close(fs->ctx, in);
     if (err == 0 && e->dest_vol.modes && fs->chmod(fs->ctx, e->dest_base, trel, before.mode) < 0)
         e->warnings++;
+    uint8_t want[TE_HASH_SIZE];
+    if (err == 0)
+        blake2b_final(&hash, want);
+    /* An undo's move back: the file must still be what the job made. */
+    const uint8_t *expect = (j->flags & TJ_UNDO) ? tj_sum(j, id) : NULL;
+    if (err == 0 && expect != NULL &&
+        (before.size != j->items[id].size || memcmp(expect, want, TE_HASH_SIZE) != 0)) {
+        fs->unlink(fs->ctx, e->dest_base, trel);
+        e->progress.bytes_done = bytes_before;
+        return journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
+    }
     if (err == 0 && verify) {
         /* The copy as the disk holds it (K4), compared with what was read. */
-        uint8_t want[TE_HASH_SIZE], got[TE_HASH_SIZE];
+        uint8_t got[TE_HASH_SIZE];
         uint64_t size = 0;
-        blake2b_final(&hash, want);
         at_dest = true;
         err = hash_file(e, e->dest_base, trel, true, got, &size);
         if (err == 0 && (size != before.size || memcmp(want, got, sizeof want) != 0))
@@ -1471,6 +1558,8 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     }
     dest_ok(e);
     err = tj_set_done(j, id, action == TP_REPLACE ? TJ_DONE_REPLACED : TJ_DONE_CREATED);
+    if (err == 0)
+        err = history(e, id, want);
     if (err < 0)
         return journal_ok(e, err);
     if (j->op == TJ_MOVE)
@@ -1495,9 +1584,9 @@ static enum step copy_link(struct te_engine *e, uint32_t id, enum tp_action acti
     if (err == 0)
         err = join(trel, sizeof trel, dparent, temp);
     if (err < 0)
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
     if (!e->dest_vol.links)
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_ERROR, EPERM, 0, 0));
+        return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, EPERM, 0, 0));
     struct te_stat before;
     err = fs->lstat(fs->ctx, e->src_base[it->top], srel, &before);
     if (err == 0 && before.kind != TJ_LINK)
@@ -1527,6 +1616,8 @@ static enum step copy_link(struct te_engine *e, uint32_t id, enum tp_action acti
         return item_failed(e, id, err, true);
     dest_ok(e);
     err = tj_set_done(j, id, action == TP_REPLACE ? TJ_DONE_REPLACED : TJ_DONE_CREATED);
+    if (err == 0)
+        err = history(e, id, NULL);     /* (a link: its old file, if any) */
     if (err < 0)
         return journal_ok(e, err);
     if (j->op == TJ_MOVE)
@@ -1549,7 +1640,7 @@ static enum step move_rename(struct te_engine *e, uint32_t id, enum tp_action ac
     if (err == 0)
         err = join(to, sizeof to, e->move_to[it->top], drel);
     if (err < 0)
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
     if (action == TP_REPLACE) {
         err = place(e, id, e->move_base[it->top], from, to, drel, TP_REPLACE);
     } else {
@@ -1572,6 +1663,8 @@ static enum step move_rename(struct te_engine *e, uint32_t id, enum tp_action ac
         return item_failed(e, id, err, true);
     dest_ok(e);
     err = tj_set_done(j, id, TJ_DONE_MOVED | (action == TP_REPLACE ? TJ_DONE_REPLACED : 0));
+    if (err == 0)
+        err = history(e, id, NULL);     /* (not read: no sum)               */
     if (err < 0)
         return journal_ok(e, err);
     e->progress.bytes_done += it->kind == TJ_FILE ? it->size : 0;
@@ -1589,7 +1682,7 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
         return journal_ok(e, tj_set_done(j, id, TJ_DONE_SKIPPED));
     char drel[TJ_PATH_MAX];
     if (rel_path(j, id, true, drel, sizeof drel) < 0)
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
     struct tp_seen seen;
     int err = seen_at(e, drel, &seen);
     if (err < 0)
@@ -1636,7 +1729,7 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
                                         decision, it->tried, ours,
                                         e->dest_vol.time_step ? e->dest_vol.time_step : 1);
     if (ours && action == TP_ASIDE)
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_SAME_NAME, 0, seen.size,
+        return journal_ok(e, set_aside(j, id, TJ_REASON_SAME_NAME, 0, seen.size,
                                           seen.mtime < 0 ? 0 : seen.mtime));
     if (action == TP_KEEP_BOTH) {
         char fresh[TJ_NAME_MAX];
@@ -1650,7 +1743,7 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
         if ((err = tj_set_dest_name(j, id, fresh)) < 0)
             return journal_ok(e, err);
         if (rel_path(j, id, true, drel, sizeof drel) < 0)
-            return journal_ok(e, tj_set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+            return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
         if (e->index_size != 0 && index_insert(e, id, path_hash(e, drel)) < 0) {
             e->error = ENOMEM;
             return STEP_FAIL;
@@ -1685,7 +1778,9 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
              * that size and time may have taken the name.) */
             if (sa != sb || memcmp(a, b, sizeof a) != 0)
                 return set_aside_conflict(e, id, drel);
-            if ((err = tj_set_done(j, id, TJ_DONE_FOUND)) < 0)
+            if ((err = tj_set_done(j, id, TJ_DONE_FOUND)) == 0)
+                err = history(e, id, b);
+            if (err < 0)
                 return journal_ok(e, err);
             if (j->op != TJ_MOVE)
                 return flush_or_pause(e, false);
@@ -1693,7 +1788,7 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
         }
         return journal_ok(e, tj_set_done(j, id, TJ_DONE_FOUND));
     case TP_ASIDE:
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_CONFLICT, 0, seen.size,
+        return journal_ok(e, set_aside(j, id, TJ_REASON_CONFLICT, 0, seen.size,
                                           seen.mtime < 0 ? 0 : seen.mtime));
     case TP_MERGE:
         return journal_ok(e, tj_set_done(j, id, TJ_DONE_MERGED));
@@ -1709,6 +1804,19 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
         err = e->fs->trash_note(e->fs->ctx, tj_dest_name(j, id), j->sources[it->top]);
         if (err < 0)
             return item_failed(e, id, err, true);
+    }
+    if ((j->flags & TJ_UNDO) && it->kind == TJ_FILE && j->op == TJ_MOVE &&
+        e->same_volume[it->top]) {
+        /* Moving back by rename: only a file that is still what the job
+         * moved. (A copy back across volumes compares what it reads as it
+         * copies: copy_file, without reading the file twice.) */
+        char srel[TJ_PATH_MAX];
+        if (rel_path(j, id, false, srel, sizeof srel) < 0)
+            return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        bool go;
+        enum step s = undo_check(e, id, e->src_base[it->top], srel, &go);
+        if (!go)
+            return s;
     }
     if (j->op == TJ_MOVE && e->same_volume[it->top]) {
         enum step s = move_rename(e, id, action);
@@ -1738,7 +1846,14 @@ static enum step delete_item(struct te_engine *e, uint32_t id)
     char rel[TJ_PATH_MAX];
     int err = rel_path(j, id, false, rel, sizeof rel);
     if (err < 0)
-        return journal_ok(e, tj_set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+    if (j->flags & TJ_UNDO) {
+        /* Undoing a copy: only what is still the job's own copy goes. */
+        bool go;
+        enum step s = undo_check(e, id, e->src_base[j->items[id].top], rel, &go);
+        if (!go)
+            return s;
+    }
     err = e->fs->unlink(e->fs->ctx, e->src_base[j->items[id].top], rel);
     if (err < 0 && err != -ENOENT)
         return item_failed(e, id, err, true);
@@ -1853,6 +1968,12 @@ static enum step remove_folders(struct te_engine *e)
                 if (j->op == TJ_DELETE)
                     open[it->parent]--;
             }
+        } else if (j->op == TJ_DELETE && (j->flags & TJ_UNDO) &&
+                   (err == -ENOTEMPTY || err == -EEXIST)) {
+            /* An undo: something new is in the folder the job made. */
+            s = journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
+            if (s == STEP_ON && it->parent != TJ_NONE)
+                open[it->parent]--;
         } else if (j->op == TJ_DELETE) {
             s = item_failed(e, id, err, true);
         } else {

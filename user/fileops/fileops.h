@@ -370,6 +370,12 @@ int  trash_prepare(const char *trash);
  * kept unless everything got there). */
 int  trash_put(const char *trash, const char *path, char *trashed_name, size_t name_size,
                struct op_report *r, struct op_context *ctx);
+/* The same, for a file that is at `path` only for the moment: it is
+ * named in the Trash, and noted as coming from, `as` (transferk's
+ * Replace: the old file waits under the job's hidden name, but belongs
+ * at its real one, where Restore puts it back). */
+int  trash_put_as(const char *trash, const char *path, const char *as, char *trashed_name,
+                  size_t name_size, struct op_report *r, struct op_context *ctx);
 /* Why trash_put refuses `path` before trying (NULL: it doesn't): it is
  * the Trash or holds it, or it is in the Trash already. The sentence goes
  * to `buffer`. */

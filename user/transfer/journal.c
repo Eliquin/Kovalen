@@ -224,6 +224,12 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
         ((flags & TJ_TRASH) && (flags & TJ_RESTORE)) ||
         ((flags & (TJ_TRASH | TJ_RESTORE)) && op == TJ_MOVE && conflict != TJ_KEEP_BOTH))
         return -EINVAL;
+    /* Undo: a delete or a move, never with the Trash flags; a move back
+     * asks (a taken name is left, never replaced). */
+    if ((flags & TJ_UNDO) &&
+        (op == TJ_COPY || (flags & (TJ_TRASH | TJ_RESTORE)) ||
+         (op == TJ_MOVE && conflict != TJ_ASK)))
+        return -EINVAL;
     j->op = (uint8_t)op;
     j->conflict = (uint8_t)conflict;
     j->flags = flags;
@@ -246,6 +252,8 @@ void tj_free(struct tj_job *j)
     free(j->items);
     free(j->pool);
     free(j->out.data);
+    free(j->sums);
+    free(j->olds);
     memset(j, 0, sizeof *j);
 }
 
@@ -259,6 +267,8 @@ void tj_clear_items(struct tj_job *j)
 {
     j->count = 0;
     j->pool_size = 0;
+    j->sum_count = 0;
+    j->old_count = 0;
     j->walked = false;
     j->waiting = j->done = j->aside = 0;
     changed(j, TJ_NONE);
@@ -329,6 +339,7 @@ int tj_add_item(struct tj_job *j, uint32_t parent, uint32_t top, enum tj_kind ki
     j->items[id] = (struct tj_item){
         .parent = parent, .top = top, .name = offset, .dest_name = offset,
         .size = size, .mtime = mtime, .kind = (uint8_t)kind, .state = TJ_WAITING,
+        .sum = TJ_NONE,
     };
     j->waiting++;
     if (id_out != NULL)
@@ -551,6 +562,110 @@ int tj_set_end(struct tj_job *j, enum tj_end end)
     return 0;
 }
 
+static void put_hex(struct line *l, const uint8_t *bytes, size_t n)
+{
+    static const char digits[] = "0123456789abcdef";
+    char text[2 * TJ_SUM_SIZE + 1];
+    for (size_t i = 0; i < n; i++) {
+        text[2 * i] = digits[bytes[i] >> 4];
+        text[2 * i + 1] = digits[bytes[i] & 15];
+    }
+    text[2 * n] = '\0';
+    put_word(l, text);
+}
+
+int tj_set_sum(struct tj_job *j, uint32_t id, const uint8_t sum[TJ_SUM_SIZE])
+{
+    if (id >= j->count || j->items[id].kind != TJ_FILE || j->items[id].sum != TJ_NONE)
+        return -EINVAL;
+    if (j->sum_count == j->sum_capacity) {
+        uint32_t want = j->sum_capacity == 0 ? 64 : j->sum_capacity * 2;
+        if (want > TJ_ITEMS_MAX)
+            want = TJ_ITEMS_MAX;
+        if (want <= j->sum_count)
+            return -E2BIG;
+        void *bigger = realloc(j->sums, (size_t)want * TJ_SUM_SIZE);
+        if (bigger == NULL)
+            return -ENOMEM;
+        j->sums = bigger;
+        j->sum_capacity = want;
+    }
+    memcpy(j->sums[j->sum_count], sum, TJ_SUM_SIZE);
+    j->items[id].sum = j->sum_count++;
+    struct line l = { .size = 0 };
+    put_word(&l, "sum");
+    put_u64(&l, id);
+    put_hex(&l, sum, TJ_SUM_SIZE);
+    emit(j, &l);
+    return 0;
+}
+
+const uint8_t *tj_sum(const struct tj_job *j, uint32_t id)
+{
+    return id < j->count && j->items[id].sum != TJ_NONE ? j->sums[j->items[id].sum] : NULL;
+}
+
+int tj_set_old(struct tj_job *j, uint32_t id, const char *name)
+{
+    if (id >= j->count || j->items[id].state != TJ_DONE ||
+        !(j->items[id].done & TJ_DONE_REPLACED) || !tj_name_ok(name) ||
+        tj_old_name(j, id) != NULL)
+        return -EINVAL;
+    if (j->old_count == j->old_capacity) {
+        uint32_t want = j->old_capacity == 0 ? 16 : j->old_capacity * 2;
+        if (want > TJ_ITEMS_MAX)
+            want = TJ_ITEMS_MAX;
+        if (want <= j->old_count)
+            return -E2BIG;
+        struct tj_old *bigger = realloc(j->olds, (size_t)want * sizeof *bigger);
+        if (bigger == NULL)
+            return -ENOMEM;
+        j->olds = bigger;
+        j->old_capacity = want;
+    }
+    uint32_t offset;
+    int err = pool_add(j, name, &offset);
+    if (err < 0)
+        return err;
+    j->olds[j->old_count++] = (struct tj_old){ id, offset };
+    struct line l = { .size = 0 };
+    put_word(&l, "old");
+    put_u64(&l, id);
+    put_text(&l, name);
+    emit(j, &l);
+    return 0;
+}
+
+const char *tj_old_name(const struct tj_job *j, uint32_t id)
+{
+    for (uint32_t i = 0; i < j->old_count; i++)
+        if (j->olds[i].id == id)
+            return j->pool + j->olds[i].name;
+    return NULL;
+}
+
+int tj_set_left(struct tj_job *j, uint32_t id, enum tj_reason reason, int error)
+{
+    if (!(j->flags & TJ_UNDO) || id >= j->count || j->items[id].state != TJ_WAITING ||
+        reason < TJ_REASON_CONFLICT || reason > TJ_REASON_MAX || error < 0 || error > ERROR_MAX)
+        return -EINVAL;
+    struct tj_item *it = &j->items[id];
+    move_state(j, it, TJ_DONE);
+    it->done = TJ_DONE_SKIPPED;
+    it->tried = false;
+    it->reason = (uint8_t)reason;
+    it->decision = TJ_DECIDE_NONE;
+    it->error = (int16_t)error;
+    struct line l = { .size = 0 };
+    put_word(&l, "left");
+    put_u64(&l, id);
+    put_u64(&l, reason);
+    put_u64(&l, (uint64_t)error);
+    emit(j, &l);
+    changed(j, id);
+    return 0;
+}
+
 const char *tj_name(const struct tj_job *j, uint32_t id)
 {
     return id < j->count ? j->pool + j->items[id].name : "";
@@ -615,6 +730,14 @@ static void record_state(struct tj_job *j, uint32_t id)
 {
     const struct tj_item *it = &j->items[id];
     struct line l = { .size = 0 };
+    if (it->state == TJ_DONE && it->reason != TJ_REASON_NONE) {
+        put_word(&l, "left");           /* (an undo's: its reason kept)     */
+        put_u64(&l, id);
+        put_u64(&l, it->reason);
+        put_u64(&l, (uint64_t)(it->error >= 0 ? it->error : 0));
+        emit(j, &l);
+        return;
+    }
     if (it->state == TJ_DONE) {
         put_word(&l, "done");
         put_u64(&l, id);
@@ -710,8 +833,24 @@ int tj_write_all(struct tj_job *j)
         put_word(&l, "walked");
         emit(j, &l);
     }
+    for (uint32_t id = 0; id < j->count; id++) {
+        if (j->items[id].sum == TJ_NONE)
+            continue;
+        struct line l = { .size = 0 };
+        put_word(&l, "sum");
+        put_u64(&l, id);
+        put_hex(&l, j->sums[j->items[id].sum], TJ_SUM_SIZE);
+        emit(j, &l);
+    }
     for (uint32_t id = 0; id < j->count; id++)
         record_state(j, id);
+    for (uint32_t i = 0; i < j->old_count; i++) {
+        struct line l = { .size = 0 };
+        put_word(&l, "old");
+        put_u64(&l, j->olds[i].id);
+        put_text(&l, j->pool + j->olds[i].name);
+        emit(j, &l);
+    }
     if (j->ended != 0) {
         struct line l = { .size = 0 };
         put_word(&l, "end");
@@ -895,6 +1034,29 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_text(w[2], text, TJ_NAME_MAX))
             return -EINVAL;
         return tj_set_dest_name(j, (uint32_t)a, text);
+    }
+    if (strcmp(w[0], "sum") == 0) {
+        uint8_t sum[TJ_SUM_SIZE];
+        if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || strlen(w[2]) != 2 * TJ_SUM_SIZE)
+            return -EINVAL;
+        for (size_t i = 0; i < TJ_SUM_SIZE; i++) {
+            int hi = hex_digit(w[2][2 * i]), lo = hex_digit(w[2][2 * i + 1]);
+            if (hi < 0 || lo < 0)
+                return -EINVAL;
+            sum[i] = (uint8_t)(hi << 4 | lo);
+        }
+        return tj_set_sum(j, (uint32_t)a, sum);
+    }
+    if (strcmp(w[0], "old") == 0) {
+        if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_text(w[2], text, TJ_NAME_MAX))
+            return -EINVAL;
+        return tj_set_old(j, (uint32_t)a, text);
+    }
+    if (strcmp(w[0], "left") == 0) {
+        if (n != 4 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_REASON_MAX, &b) ||
+            !read_u64(w[3], ERROR_MAX, &c))
+            return -EINVAL;
+        return tj_set_left(j, (uint32_t)a, (enum tj_reason)b, (int)c);
     }
     if (strcmp(w[0], "end") == 0) {
         if (n != 2 || !read_u64(w[1], TJ_END_CANCELLED, &a))

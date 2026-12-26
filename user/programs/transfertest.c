@@ -262,6 +262,19 @@ static void test_conflict(bool with_trash)
     CHECK(tj_set_decision(&b.j, 0, TJ_DECIDE_REPLACE) == 0);
     CHECK(te_run(&b.e) == TE_FINISHED);
     CHECK(holds(x, "new"));
+    if (with_trash) {
+        /* TR5: the old file is in the Trash under its real name, noted as
+         * coming from there, and the job keeps that name (its `old`). */
+        char files[FILE_PATH_MAX], old[FILE_PATH_MAX], origin[FILE_PATH_MAX];
+        CHECK(tj_old_name(&b.j, 0) != NULL && strcmp(tj_old_name(&b.j, 0), "same.txt") == 0);
+        CHECK(trash_files_folder(trash, files) == 0);
+        p(old, files, "same.txt");
+        CHECK(holds(old, "old"));
+        CHECK(trash_origin(trash, "same.txt", origin) == 0 && strcmp(origin, x) == 0);
+        CHECK(tj_sum(&b.j, 0) != NULL);
+    } else {
+        CHECK(tj_old_name(&b.j, 0) == NULL);
+    }
     job_end(&b);
 
     /* A file changed after the person saw it: asked again, never lost. */

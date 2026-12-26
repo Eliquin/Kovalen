@@ -913,3 +913,96 @@ fix has a test that fails without it.
 9. **A job forgotten before its end was read stopped the batch** as if
    transferk had gone. True, unlikely (32 ended jobs are kept). The
    batch notes it and goes on. Checked by reading.
+
+## 15. History, undo and checksum lists (TR5)
+
+Verify itself came earlier: the design review moved it into TR1 and TR2
+(I8), and K4 gave the read-back from the disk itself. Copies and moves
+already hash every file while reading it (the pipeline's reader thread,
+no extra pass), and a move or a verified copy reads the copy back from
+the disk and compares. TR5 keeps what that proves and builds on it.
+
+**The owner's answers (26 December 2026):** the history keeps 32 ended
+jobs, as today (each with its whole journal: what it made can be
+undone and checked later); undo never touches a file changed since the
+job: it does the rest and lists what it left; checksum lists are written
+in the b2sum format (BLAKE2b-512, "HASH  path" per line), so Linux's
+`b2sum -c` and common Windows tools can check them too.
+
+**What the journal keeps.** Two new records:
+
+- `sum ID HEX` - the BLAKE2b-512 of a file the job placed (copied,
+  moved by a copy, or found whole on a resume), as it was read. A move
+  by one rename on the same volume doesn't read the file, so it has no
+  sum; its undo is a rename back, which can't change the data either,
+  and the file is compared by size and time instead.
+- `old ID NAME` - a file this job replaced went to the Trash under NAME
+  (the Trash gives a free name), so undo can put it back. The Trash now
+  names it, and notes it as coming from, its real name (`trash_put_as`):
+  before, it was named and noted by the job's hidden name
+  `.kt-JOB-ITEM.old`, so Files' Restore would have put it back under
+  that name.
+- `left ID REASON ERROR` - only in an undo job: the item was left as it
+  is, and why (`TJ_REASON_CHANGED`, `TJ_REASON_GONE`, a conflict for a
+  taken name, an error). It is done (skipped), never set aside: an undo
+  doesn't wait for the person.
+
+**Undo** (a finished or cancelled job, once): transferk makes the undo
+job from the ended job's journal, and the original is marked undone.
+
+- A copy: every file it made is deleted if it is still what the job
+  made (its size and checksum, read from the disk). A file it replaced
+  is put back from the Trash after its replacement is deleted. Folders
+  it made are removed once empty.
+- A move: every item goes back to where it came from, under its old
+  name, if it is unchanged and the old name is free; folders made again.
+- A Move to Trash: a Restore of what it put there.
+- A delete for good can't be undone, and Empty Trash neither: refused,
+  with the rule.
+
+A file that changed since the job (`TJ_REASON_CHANGED`), a name that is
+taken, a file that is gone: left as it is and listed in the undo job,
+never set aside to wait (the owner's answer).
+
+How the engine checks (step 1, `TJ_UNDO`; user/transfer/engine.c
+`undo_unchanged`): before deleting a file an undo of a copy is about to
+remove, it reads the file from the disk itself (as verify does, K4) and
+compares its size and checksum with the job's `sum`; a file without a
+sum (a link, or a file a same-volume move renamed) is compared by kind,
+size and time. A move back by rename checks the same way first. A move
+back across volumes doesn't read the file twice: the copy compares the
+checksum of what it read with the `sum` and throws its copy away on a
+difference, so the original stays where it is. A folder the undo of a
+copy would remove that has something new in it is left (changed), with
+what is in it. A top folder that a same-volume move renamed in one step
+goes back in one step, with what is in it: its files were never read,
+and nothing in it was made by anyone but the person (a file the person
+put in it since goes back with it; that is a rename of their own
+folder, not a loss).
+
+**Cancel with a choice.** Cancel keeps what is done (today); "Cancel and
+remove what this job made" cancels, then undoes the job.
+
+**Checksum lists.** "Save checksums" writes an ended job's sums as a
+b2sum list beside the copy (or where the person chooses); `transfer sums
+ID` prints one. Checking a folder against a list is a job of its own
+(`TJ_CHECK`): each file read from the disk, the ones that differ or are
+missing listed, with progress and pause like any other job.
+
+**The steps** (each with tests; a fresh review at the end):
+
+1. The journal and the engine: `sum` and `old`, `TJ_UNDO` (each file
+   compared before it is deleted or moved back; changed ones left).
+   Done: the journal's records and their limits (host test, hostile
+   records refused), every copy hashes (it costs nothing: the reader
+   thread hashed for verify already), the Trash gets the real name, the
+   undo checks; host tests for each (each fails without its part), the
+   fuzzers' seeds have undo journals, and the in-OS engine test checks
+   the Trash's name and note.
+2. transferk: `TX_UNDO`, cancel-and-remove, the undone mark, `TX_SUMS`.
+3. The Transfers window and the `transfer` command: Undo, the cancel
+   choice, Save checksums, `transfer undo`, `transfer sums`.
+4. Checking against a list: `TJ_CHECK`, the window's "Check a folder",
+   `transfer check`.
+5. A fresh review.
+

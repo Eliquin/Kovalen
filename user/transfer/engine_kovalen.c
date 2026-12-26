@@ -330,7 +330,7 @@ static bool same_volume(const char *a, const char *b)
  * meanwhile, the path can only name a file of that job's making. Any
  * other name is refused here too.
  */
-static int kv_trash(void *ctx, int base, const char *rel)
+static int kv_trash(void *ctx, int base, const char *rel, const char *as_rel, char *name)
 {
     struct te_kovalen *k = self_of(ctx);
     const char *root = base_path(k, base);
@@ -341,15 +341,22 @@ static int kv_trash(void *ctx, int base, const char *rel)
     size_t n = strlen(last);
     if (strncmp(last, ".kt-", 4) != 0 || n < 8 || strcmp(last + n - 4, ".old") != 0)
         return -EINVAL;
+    /* Its real name is in the same folder (the note can't send Restore
+     * anywhere else), and is a name. */
+    const char *as_last = strrchr(as_rel, '/');
+    as_last = as_last != NULL ? as_last + 1 : as_rel;
+    if ((size_t)(as_last - as_rel) != (size_t)(last - rel) ||
+        strncmp(as_rel, rel, (size_t)(last - rel)) != 0 || !tj_name_ok(as_last))
+        return -EINVAL;
     if (!same_volume(root, k->trash))
         return -EXDEV;
-    char path[FILE_PATH_MAX];
-    if ((size_t)snprintf(path, sizeof path, "%s/%s", strcmp(root, "/") == 0 ? "" : root, rel) >=
-        sizeof path)
+    char path[FILE_PATH_MAX], as[FILE_PATH_MAX];
+    const char *top = strcmp(root, "/") == 0 ? "" : root;
+    if ((size_t)snprintf(path, sizeof path, "%s/%s", top, rel) >= sizeof path ||
+        (size_t)snprintf(as, sizeof as, "%s/%s", top, as_rel) >= sizeof as)
         return -ENAMETOOLONG;
     struct op_report report = { 0 };
-    int err = trash_put(k->trash, path, NULL, 0, &report, NULL);
-    return err;
+    return trash_put_as(k->trash, path, as, name, TJ_NAME_MAX, &report, NULL);
 }
 
 /* The Trash's notes for TJ_TRASH / TJ_RESTORE jobs: trash.c's own, so

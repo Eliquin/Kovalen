@@ -51,6 +51,17 @@
  *                                          done, synced, verified, then the
  *                                          source goes, then this)
  *   end STATE                              the job ended (finished / cancelled)
+ *   sum ID HEX                             a file's BLAKE2b-512 (128 hex digits):
+ *                                          as the job read it when it placed the
+ *                                          file; in an undo job (TJ_UNDO), what
+ *                                          the file must still be (TR5)
+ *   old ID NAME                            the file this item replaced went to
+ *                                          the Trash as NAME (TR5: undo puts it
+ *                                          back)
+ *   left ID REASON ERROR                   an undo job left this item as it is
+ *                                          (changed since, gone, its old name
+ *                                          taken, an error): done, skipped, and
+ *                                          why; never set aside (TR5, owner)
  *
  * Text (paths and names) is escaped: every byte below '!' (space and
  * control characters, newline included), '%' and DEL becomes %XX. So a
@@ -101,7 +112,15 @@ enum tj_conflict {
                                          * item's note removed (TR4)        */
 #define TJ_RESTORE       (1u << 2)      /* a move out of the Trash: each top
                                          * item's note removed once moved   */
-#define TJ_FLAGS_KNOWN   (TJ_VERIFY | TJ_TRASH | TJ_RESTORE)
+#define TJ_UNDO          (1u << 3)      /* undoes an ended job (TR5): a delete
+                                         * of what a copy made, or a move
+                                         * back; each file is compared with
+                                         * its `sum` (or size and time) first
+                                         * and left, with `left`, if it
+                                         * changed; a name taken is left too,
+                                         * never set aside                  */
+#define TJ_FLAGS_KNOWN   (TJ_VERIFY | TJ_TRASH | TJ_RESTORE | TJ_UNDO)
+#define TJ_SUM_SIZE      64             /* BLAKE2b-512                      */
 
 enum tj_kind { TJ_FILE = 1, TJ_DIR = 2, TJ_LINK = 3 };
 
@@ -144,7 +163,9 @@ enum tj_reason {
     TJ_REASON_STOPPED = 9,              /* the person stopped this file while it
                                          * was copied (TR3): its partial copy
                                          * is gone; Retry or Skip           */
-    TJ_REASON_MAX = 9,
+    TJ_REASON_CHANGED = 10,             /* an undo: the file changed since the
+                                         * job (it is left as it is)        */
+    TJ_REASON_MAX = 10,
 };
 
 /* The person's choice for an item set aside. */
@@ -181,6 +202,13 @@ struct tj_item {
      * (docs/TRANSFERS.md section 10, I5): else the person is asked again. */
     uint64_t seen_size;
     int64_t  seen_mtime;
+    uint32_t sum;                       /* its slot in j->sums, TJ_NONE      */
+};
+
+/* A replaced file's name in the Trash (`old`). */
+struct tj_old {
+    uint32_t id;
+    uint32_t name;                      /* in the pool                      */
 };
 
 #define TJ_VOLUME_MAX 96                /* a volume's identity text, with '\0' */
@@ -216,6 +244,12 @@ struct tj_job {
                                          * (a power cut): write it whole
                                          * before appending again           */
     struct tj_out out;
+    /* The files' checksums (`sum`; an item's slot is its `sum`) and the
+     * replaced files' names in the Trash (`old`; few, in record order). */
+    uint8_t (*sums)[TJ_SUM_SIZE];
+    uint32_t sum_count, sum_capacity;
+    struct tj_old *olds;
+    uint32_t old_count, old_capacity;
     /* Counts kept up to date by every change. */
     uint32_t waiting, done, aside;
     /* Told of each item whose state changed (set aside, decided, done),
@@ -263,6 +297,19 @@ int  tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name);
  * again. -EINVAL otherwise. */
 int  tj_unskip(struct tj_job *j, uint32_t id);
 int  tj_set_end(struct tj_job *j, enum tj_end end);
+/* A file's checksum (TR5): once per item, a file only. */
+int  tj_set_sum(struct tj_job *j, uint32_t id, const uint8_t sum[TJ_SUM_SIZE]);
+/* Its checksum, or NULL. */
+const uint8_t *tj_sum(const struct tj_job *j, uint32_t id);
+/* The Trash name of the file item `id` replaced: once, a done item with
+ * TJ_DONE_REPLACED. */
+int  tj_set_old(struct tj_job *j, uint32_t id, const char *name);
+/* Its Trash name, or NULL. */
+const char *tj_old_name(const struct tj_job *j, uint32_t id);
+/* An undo job (TJ_UNDO) leaves a waiting item as it is: done, skipped,
+ * with the reason (TJ_REASON_CONFLICT a name taken, TJ_REASON_GONE,
+ * TJ_REASON_CHANGED, TJ_REASON_ERROR with `error`). */
+int  tj_set_left(struct tj_job *j, uint32_t id, enum tj_reason reason, int error);
 /* Source `index`'s name at the destination (`as`): once each, after the
  * sources and before any item, not for a delete. */
 int  tj_set_source_name(struct tj_job *j, uint32_t index, const char *name);

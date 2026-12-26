@@ -790,10 +790,14 @@ static int m_volume(void *c, int b, struct te_volume *o) { (void)c; return LOCKE
 
 static char trashed_from[TJ_PATH_MAX];  /* the last name given to the Trash */
 
-static int m_trash_(int base, const char *rel)
+static char trashed_as[TJ_PATH_MAX];    /* ... and the real name it gave   */
+
+static int m_trash_(int base, const char *rel, const char *as_rel, char *name)
 {
     char p[TJ_PATH_MAX], t[TJ_PATH_MAX];
     int err = full(base, rel, p);
+    if (err == 0)
+        err = full(base, as_rel, trashed_as);
     if (err == 0)
         err = fault(F_TRASH, p);
     if (err < 0)
@@ -802,11 +806,16 @@ static int m_trash_(int base, const char *rel)
     struct node *n = find(p);
     if (n == NULL)
         return -ENOENT;
+    snprintf(name, TJ_NAME_MAX, "%u", trashed);
     snprintf(t, sizeof t, "/trash/%u", trashed++);
     snprintf(n->path, sizeof n->path, "%s", t);
     return 0;
 }
-static int m_trash(void *c, int b, const char *r) { (void)c; return LOCKED(m_trash_(b, r)); }
+static int m_trash(void *c, int b, const char *r, const char *a, char *name)
+{
+    (void)c;
+    return LOCKED(m_trash_(b, r, a, name));
+}
 
 /* The Trash's notes (TJ_TRASH, TJ_RESTORE): kept as files NAME.trashinfo
  * in NOTES ("Path=ORIGIN"), beside the Trash's files in TRASH_FILES. */
@@ -2471,6 +2480,50 @@ static void trash_world(bool other_volume)
 
 #endif
 
+#if !defined(TRANSFER_FUZZ) || defined(TRANSFER_UNDO_HELPERS)
+/* The undo of a finished job `done` as transferk builds it (TR5): the
+ * same items where the job put them, with their sums; for a move, back
+ * into `back_to` under their old names. */
+static int start_undo(struct run *r, const struct tj_job *done, const char *back_to,
+                      const struct te_fs *fs)
+{
+    memset(r, 0, sizeof *r);
+    bool move = done->op == TJ_MOVE;
+    int err = tj_init(&r->job, move ? TJ_MOVE : TJ_DELETE, TJ_ASK, TJ_UNDO, 79,
+                      move ? back_to : "/", true);
+    for (uint32_t s = 0; err == 0 && s < done->source_count; s++) {
+        char path[TJ_PATH_MAX];
+        uint32_t top = TJ_NONE;
+        for (uint32_t i = 0; i < done->count && top == TJ_NONE; i++)
+            if (done->items[i].parent == TJ_NONE && done->items[i].top == s)
+                top = i;
+        if (top == TJ_NONE)
+            return -EINVAL;
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", done->dest, tj_dest_name(done, top)) >=
+            sizeof path)
+            return -ENAMETOOLONG;
+        err = tj_add_source(&r->job, path);
+        if (err == 0 && move)
+            err = tj_set_source_name(&r->job, s, tj_name(done, top));
+    }
+    for (uint32_t i = 0; err == 0 && i < done->count; i++) {
+        const struct tj_item *it = &done->items[i];
+        uint32_t id;
+        err = tj_add_item(&r->job, it->parent, it->top, it->kind, it->size, it->mtime,
+                          tj_dest_name(done, i), &id);
+        if (err == 0 && tj_sum(done, i) != NULL)
+            err = tj_set_sum(&r->job, id, tj_sum(done, i));
+    }
+    if (err == 0)
+        err = tj_set_walked(&r->job);
+    if (err == 0)
+        err = te_open(&r->e, &r->job, fs);
+    if (err == 0)
+        r->e.retry_base_ms = 1000;
+    return err;
+}
+#endif
+
 #ifndef TRANSFER_FUZZ
 static void test_trash_rules(void)
 {
@@ -2706,6 +2759,127 @@ static void test_trash_crashes(void)
     CHECK(crashes > 20);
 }
 
+/* ============================================================ TR5 history */
+
+static void sum_of(const char *text, uint8_t out[TE_HASH_SIZE])
+{
+    blake2b(text, strlen(text), out);
+}
+
+static void test_history(const struct te_fs *fs)
+{
+    struct run r, u;
+    uint8_t want[TE_HASH_SIZE];
+
+    /* A copy keeps each file's sum as read (verify or not); a link has none. */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    uint32_t a = item_named(&r.job, "a.jpg"), x = item_named(&r.job, "x.txt"),
+             link = item_named(&r.job, "link");
+    sum_of("AAAA", want);
+    CHECK(tj_sum(&r.job, a) != NULL && memcmp(tj_sum(&r.job, a), want, sizeof want) == 0);
+    sum_of("x-text", want);
+    CHECK(tj_sum(&r.job, x) != NULL && memcmp(tj_sum(&r.job, x), want, sizeof want) == 0);
+    CHECK(tj_sum(&r.job, link) == NULL && tj_old_name(&r.job, x) == NULL);
+    {
+        struct tj_job back;                     /* and the journal keeps them */
+        CHECK(replay(&back, journal_size) == 0);
+        CHECK(tj_sum(&back, a) != NULL && memcmp(tj_sum(&back, a), tj_sum(&r.job, a),
+                                                 TE_HASH_SIZE) == 0);
+        tj_free(&back);
+    }
+
+    /* Undo of that copy: the job's own copies go; one changed (same
+     * size), one gone, and a folder with a new file in it are left, each
+     * saying why; the person's new file is never touched. */
+    memcpy(find("/dst/photos/a.jpg")->data, "ZZZZ", 4);     /* same size, time */
+    drop(find("/dst/x.txt"));
+    put_file("/dst/photos/sub/mine.txt", "mine", 1700009999);
+    CHECK(start_undo(&u, &r.job, NULL, fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/dst/photos/a.jpg", "ZZZZ") && text_is("/dst/photos/sub/mine.txt", "mine"));
+    CHECK(!exists("/dst/photos/sub/b.jpg") && !exists("/dst/photos/link"));
+    CHECK(u.job.items[a].done == TJ_DONE_SKIPPED && u.job.items[a].reason == TJ_REASON_CHANGED);
+    CHECK(u.job.items[x].done == TJ_DONE_SKIPPED && u.job.items[x].reason == TJ_REASON_GONE);
+    uint32_t sub = item_named(&u.job, "sub");
+    CHECK(u.job.items[sub].reason == TJ_REASON_CHANGED);
+    CHECK(u.job.aside == 0 && exists("/src/photos/a.jpg"));
+    CHECK(strstr(journal, "\nleft ") != NULL);
+    finish(&u);
+    finish(&r);
+
+    /* Undo of a copy with everything as it made it: all gone, folders too. */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(start_undo(&u, &r.job, NULL, fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(!exists("/dst/photos") && !exists("/dst/x.txt") && exists("/src/x.txt"));
+    finish(&u);
+    finish(&r);
+
+    /* A Replace keeps the old file's name in the Trash (its `old`), and the
+     * Trash is told the real name it came from. */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    const char *const one[] = { "/src/x.txt", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(text_is("/dst/x.txt", "x-text") && text_is("/trash/0", "old"));
+    CHECK(tj_old_name(&r.job, 0) != NULL && strcmp(tj_old_name(&r.job, 0), "0") == 0);
+    CHECK(strcmp(trashed_as, "/dst/x.txt") == 0);
+    CHECK(strstr(journal, "\nold 0 0\n") != NULL);
+    finish(&r);
+
+    /* Same volume: moved by renames, so no sums; undone by size and time.
+     * Back by renames, but a file changed since stays where it is, and one
+     * whose old name is taken again is left too (never set aside). */
+    world(false);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(tj_sum(&r.job, item_named(&r.job, "x.txt")) == NULL);
+    find("/dst/x.txt")->mtime = 1700000301;
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(exists("/dst/x.txt") && !exists("/src/x.txt"));
+    CHECK(text_is("/src/photos/sub/b.jpg", "BBBBBBBB") && !exists("/dst/photos"));
+    x = item_named(&u.job, "x.txt");
+    CHECK(u.job.items[x].reason == TJ_REASON_CHANGED && u.job.aside == 0);
+    finish(&u);
+    finish(&r);
+
+    world(false);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    put_file("/src/x.txt", "new one", 1700005000);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "new one") && text_is("/dst/x.txt", "x-text"));
+    CHECK(u.job.items[0].state == TJ_DONE && u.job.items[0].done == TJ_DONE_SKIPPED &&
+          u.job.items[0].reason != TJ_REASON_NONE && u.job.aside == 0);
+    finish(&u);
+    finish(&r);
+
+    /* Two volumes: copied with sums, so undone by sum: a file changed but
+     * the same size and time is caught, and never copied back. */
+    world(true);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    x = item_named(&r.job, "x.txt");
+    CHECK(tj_sum(&r.job, x) != NULL);
+    memcpy(find("/dst/x.txt")->data, "X-TEXT", 6);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/dst/x.txt", "X-TEXT") && !exists("/src/x.txt"));
+    CHECK(text_is("/src/photos/a.jpg", "AAAA") && !exists("/dst/photos/a.jpg"));
+    CHECK(u.job.items[x].reason == TJ_REASON_CHANGED);
+    CHECK(count_temp() == 0);
+    finish(&u);
+    finish(&r);
+    CHECK(open_handles() == 0);
+}
+
 int main(void)
 {
     memfs_threads = memfs;
@@ -2752,6 +2926,8 @@ int main(void)
     test_trash_jobs(&memfs);
     test_trash_jobs(&memfs_threads);
     test_trash_crashes();
+    test_history(&memfs);
+    test_history(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

@@ -122,8 +122,10 @@ struct te_fs {
     int  (*volume)(void *ctx, int base, struct te_volume *out);
     /* Optional (NULL: a replace is SYS_FILE_REPLACE, the old file gone):
      * put the file at `rel` in the person's Trash, so Replace can be
-     * undone (owner, 26 December 2026). */
-    int  (*trash)(void *ctx, int base, const char *rel);
+     * undone (owner, 26 December 2026): named, and noted as coming from,
+     * `as_rel` (its real name; `rel` is the job's hidden one). Its name in
+     * the Trash goes to `name` (TJ_NAME_MAX bytes: the journal's `old`). */
+    int  (*trash)(void *ctx, int base, const char *rel, const char *as_rel, char *name);
     /* The Trash's notes (TJ_TRASH, TJ_RESTORE; docs/TRANSFERS.md section
      * 14), NULL where there is no Trash (then such a job can't open):
      * write `name`'s note - where it came from (`origin`, absolute) and
@@ -204,6 +206,8 @@ struct te_engine {
     uint32_t kept_sources;                  /* a move left these sources (changed, or
                                              * their deletion failed)       */
     uint32_t warnings;                      /* times or permissions not kept */
+    char     replaced_name[TJ_NAME_MAX];    /* the last Replace's old file, in
+                                             * the Trash ("": none) - its `old` */
     uint64_t last_sync_ms;
     unsigned unsynced;
     uint32_t retry_base_ms;                 /* TP_RETRY_BASE_MS; tests: less */
