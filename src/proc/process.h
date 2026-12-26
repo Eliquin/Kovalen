@@ -396,6 +396,9 @@ struct process {
     /* File lock records charged to it (fs/lock.c, under that file's lock
      * table lock; each record holds a reference to the process). */
     uint32_t           file_locks;
+    /* Of those, held by the program itself (FILE_LOCK_PROCESS, K237;
+     * same lock): its handle closes and its end drop them. */
+    uint32_t           posix_locks;
     /* Its console when it runs in a terminal window (proc/terminal.h),
      * else NULL (the real console). Inherited at spawn - from the parent,
      * or from the kernel thread that starts it (a terminal's shell) - and

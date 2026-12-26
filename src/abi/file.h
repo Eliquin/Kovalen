@@ -254,9 +254,19 @@ struct fs_info {
  * only another lock. A lock is held by an OPEN FILE (one file_open, and
  * every handle copied from it), not by a program: it goes when that open
  * is closed - its last handle, or the program's end - or when unlocked.
- * Like Linux's "open file description" locks (F_OFD_SETLK) and flock(),
- * not classic POSIX locks (there, closing ANY descriptor of a file drops
- * all the program's locks on it, which breaks libraries).
+ * Like Linux's "open file description" locks (F_OFD_SETLK) and flock().
+ *
+ * With FILE_LOCK_PROCESS in `reserved` - the flags field, its v1 name
+ * kept (K237) -, the lock is held by the
+ * PROGRAM instead - classic POSIX locks, fcntl's F_SETLK: one program's
+ * such locks never conflict with each other, whichever handle took them,
+ * and closing ANY of the program's handles to the file drops all of its
+ * FILE_LOCK_PROCESS locks on that file (as POSIX says, a trap for
+ * libraries - which is why it is asked for, not the default). They also
+ * go when the program ends. Locks of the two kinds held by one program
+ * on one file are separate owners and conflict like any two. A QUERY
+ * with the flag leaves the program's own POSIX locks out; without it,
+ * the asking open's own.
  *
  * A lock covers the bytes [start, start + length) of a regular file;
  * length 0 means "to the end of the file and beyond", so start 0,
@@ -288,8 +298,8 @@ struct fs_info {
  *
  * -ENOLCK: too many locks (FILE_LOCKS_PER_PROCESS for one program,
  * FILE_LOCKS_MAX in all; a lock in the middle of another of a different
- * type costs two more). -EINVAL: an unknown operation or type, a
- * non-zero reserved field, a range past FILE_LOCK_OFFSET_MAX.
+ * type costs two more). -EINVAL: an unknown operation or type, an
+ * unknown flag, a range past FILE_LOCK_OFFSET_MAX.
  */
 #define FILE_LOCK_TRY           0u
 #define FILE_LOCK_WAIT          1u
@@ -299,13 +309,17 @@ struct fs_info {
 #define FILE_LOCK_SHARED        1u
 #define FILE_LOCK_EXCLUSIVE     2u
 
+#define FILE_LOCK_PROCESS       1u      /* flags: held by the program (POSIX) */
+
 #define FILE_LOCK_OFFSET_MAX    0x7fffffffffffffffull  /* the last byte a lock may cover */
 #define FILE_LOCKS_PER_PROCESS  256     /* lock records one program may own  */
 #define FILE_LOCKS_MAX          4096    /* lock records in the whole system  */
 
 struct file_lock {
     uint32_t type;                  /* FILE_LOCK_UNLOCK / SHARED / EXCLUSIVE */
-    uint32_t reserved;              /* 0                                     */
+    uint32_t reserved;              /* the FLAGS (K237; v1's name kept):
+                                     * FILE_LOCK_PROCESS, or 0 = an open's
+                                     * lock, as for programs built before */
     uint64_t start;                 /* first byte                            */
     uint64_t length;                /* bytes; 0 = to the end and beyond      */
     int64_t  pid;                   /* QUERY: the holder's program (0: the

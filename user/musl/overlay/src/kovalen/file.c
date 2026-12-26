@@ -1030,10 +1030,11 @@ struct kv_flock {
 #define L_F_OFD_SETLKW 38
 
 /*
- * fcntl locks are Kovalen's advisory locks (SYS_LOCK), which belong to
- * the OPEN FILE - like Linux's "open file description" locks (F_OFD_*),
- * not quite POSIX's per-process ones (closing another descriptor of the
- * same file does not drop them). Debt K237.
+ * fcntl locks are Kovalen's advisory locks (SYS_LOCK). F_GETLK, F_SETLK
+ * and F_SETLKW ask for the PROGRAM's locks (FILE_LOCK_PROCESS, K237), as
+ * POSIX says: one program's never conflict with each other, and closing
+ * any descriptor of the file drops them all. The F_OFD_* ones (and
+ * flock) belong to the open file description, as on Linux.
  */
 hidden long __kv_fcntl_lock(long fd, long cmd, void *arg)
 {
@@ -1067,6 +1068,8 @@ hidden long __kv_fcntl_lock(long fd, long cmd, void *arg)
 	if (start < 0)
 		return -KE_INVAL;
 	struct file_lock lk = { 0 };
+	if (cmd == L_F_GETLK || cmd == L_F_SETLK || cmd == L_F_SETLKW)
+		lk.reserved = FILE_LOCK_PROCESS;
 	lk.start = (unsigned long)start;
 	lk.length = (unsigned long)len;
 	lk.type = fl->l_type == L_F_RDLCK ? FILE_LOCK_SHARED :

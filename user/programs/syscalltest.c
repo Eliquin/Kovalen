@@ -1282,7 +1282,7 @@ static void test_file_locks(void)
     l.type = FILE_LOCK_UNLOCK;
     EXPECT(syscall3(SYS_LOCK, FILE_LOCK_QUERY, h, &l), -EINVAL);       /* ask about a lock */
     l.type = FILE_LOCK_SHARED;
-    l.reserved = 1;
+    l.reserved = 2;                            /* no such flag (K237: 1 is POSIX) */
     EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, &l), -EINVAL);
     l.reserved = 0;
     l.start = FILE_LOCK_OFFSET_MAX + 1;

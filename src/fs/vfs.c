@@ -1129,8 +1129,16 @@ static void file_destroy(struct kobject *object)
     kfree(file);
 }
 
+/* A program closed one of its handles to this open: POSIX locks (K237)
+ * are the program's, and go with ANY of its handles to the file. */
+static void file_handle_closed_by(struct kobject *object, int64_t pid)
+{
+    vfs_lock_release_process((struct vfs_file *)object, pid);
+}
+
 static const struct kobject_ops file_ops = {
     .destroy = file_destroy,
+    .handle_closed_by = file_handle_closed_by,
 };
 
 struct vfs_file *vfs_file_from_object(struct kobject *object)

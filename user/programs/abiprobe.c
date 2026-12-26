@@ -566,7 +566,7 @@ static const struct zero_case zero_cases[] = {
     ZA("LINK_HARD a5", SYS_LINK, 4, 0, LINK_HARD, P(ZPATH), P(ZLINK), 0, 1),
     ZA("LINK_LSTAT a5", SYS_LINK, 4, 0, LINK_LSTAT, P(ZPATH), P(z_out), 0, 1),
     ZA("LINK_READ a5", SYS_LINK, 4, 0, LINK_READ, P(ZREAD), P(z_out), sizeof z_out, 1),
-    ZF("FILE_LOCK_TRY reserved", SYS_LOCK, z_lock.reserved, 0, FILE_LOCK_TRY, Z_FILE, P(&z_lock)),
+    ZF("FILE_LOCK_TRY flags", SYS_LOCK, z_lock.reserved, 0, FILE_LOCK_TRY, Z_FILE, P(&z_lock)),
     /* abi/pipe.h */
     ZA("PIPE_CREATE flags", SYS_PIPE, 2, 0, PIPE_CREATE, P(z_ends), 1u << 5),
     ZA("PIPE_SET_FLAGS flags", SYS_PIPE, 2, 0, PIPE_SET_FLAGS, Z_PIPE_READ, 1u << 5),
@@ -761,7 +761,7 @@ static bool reserved_prepare(void)
     z_clip = z_clip_ok;
     z_clip.reserved = 1;
     z_console = (struct console_mode){ .flags = CONSOLE_MODE_DEFAULT, .min = 1, .reserved = 1 };
-    z_lock = (struct file_lock){ .type = FILE_LOCK_SHARED, .reserved = 1 };
+    z_lock = (struct file_lock){ .type = FILE_LOCK_SHARED, .reserved = 1u << 5 };  /* unknown */
     z_pipe_spawn = (struct pipe_spawn){ .program = P("hello"), .argv = P(z_hello), .argc = 1,
                                         .std = { PIPE_SPAWN_INHERIT, PIPE_SPAWN_INHERIT,
                                                  PIPE_SPAWN_INHERIT }, .flags = 1 };

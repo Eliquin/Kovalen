@@ -663,7 +663,9 @@ and `process/posix_spawn{,p}.c`.
 * **Files and folders** (`file.c`): paths resolved in user space against
   the working folder or a dirfd's path; `struct stat` from `FILE_STAT`
   (`st_ino` a hash of the path, K236); `fcntl` locks on `SYS_LOCK`
-  (per open file, K237); `pread`/`pwrite` on `SYS_FILE_PREAD`/`SYS_FILE_PWRITE`.
+  (`F_SETLK`/`F_SETLKW`/`F_GETLK` the program's, as POSIX says -
+  closing any descriptor of the file drops them; the OFD forms and
+  `flock` per open file; K237); `pread`/`pwrite` on `SYS_FILE_PREAD`/`SYS_FILE_PWRITE`.
   fds 0-2 are resolved before the first handle is made, so a new handle
   never takes their numbers.
 * **Waiting for several** (`poll.c`): `poll`/`select` build one
@@ -1002,7 +1004,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `execveat` | **1 (done)** | as execve for AT_FDCWD or an absolute path; others ENOSYS |
 | `exit` | **1 (done)** | `THREAD_EXIT` (the last thread's exit ends the process) |
 | `exit_group` | **1 (done)** | `SYS_EXIT` |
-| `fcntl` | **1 (done)** | `F_DUPFD(_CLOEXEC)`, `F_GETFD/SETFD`, `F_GETFL/SETFL` (O_NONBLOCK → `PIPE_SET_FLAGS` / `SOCKET_SETOPT`); locks (`F_SETLK(W)`, `F_GETLK`, OFD forms) → `SYS_LOCK`, per open file (K237) |
+| `fcntl` | **1 (done)** | `F_DUPFD(_CLOEXEC)`, `F_GETFD/SETFD`, `F_GETFL/SETFL` (O_NONBLOCK → `PIPE_SET_FLAGS` / `SOCKET_SETOPT`); locks (`F_SETLK(W)`, `F_GETLK`, OFD forms) → `SYS_LOCK`: the POSIX forms with `FILE_LOCK_PROCESS` (the program's: never in its own way, dropped by closing any descriptor of the file or at its end), the OFD forms per open file (K237) |
 | `fork` | **1 (done)** | ENOSYS: Kovalen has no fork, a decided won't-do; `posix_spawn` is built on `SYS_SPAWN` (K240) |
 | `futex` | **1 (done)** | WAIT/WAIT_BITSET → `FUTEX_WAIT_NS` (ns, relative or absolute, monotonic or realtime, bitset), WAKE/WAKE_BITSET → `FUTEX_WAKE(_MASK)`, (CMP_)REQUEUE → `FUTEX_(CMP_)REQUEUE`; PI ops ENOSYS (K234) |
 | `getegid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |

@@ -582,3 +582,59 @@ KTEST(file_locks_a_signal_ends_a_wait_with_eintr)
     vfs_close(k);
     vfs_unlink(PATH);
 }
+
+/* K237: a program's POSIX locks, seen from outside it - held while it
+ * runs, gone when it closes ANOTHER handle to the file, and gone at its
+ * end (the kill closes its handles; the sweep finds any left). */
+static bool lock_count_becomes(size_t want, uint64_t ms)
+{
+    uint64_t deadline = timer_deadline_ms(ms);
+    while (vfs_lock_count(NULL) != want && timer_ticks() < deadline)
+        thread_sleep_ms(2);
+    return vfs_lock_count(NULL) == want;
+}
+
+KTEST(file_locks_posix_ones_go_with_any_handle_and_the_program)
+{
+    struct vfs_file *k;
+    KCHECK_EQ(shared_file(PATH, &k), 0);
+    size_t before = vfs_lock_count(NULL);
+    const char *hold[] = { "locktest", "posixhold", PATH };
+    struct process *p = start(hold, 3);
+    KCHECK(p != NULL);
+    KCHECK(lock_count_becomes(before + 1, 10000));
+    struct file_lock q;
+    KCHECK_EQ(query(k, FILE_LOCK_SHARED, 0, 0, &q), FILE_LOCK_EXCLUSIVE);
+    KCHECK_EQ(q.pid, p != NULL ? p->pid : 0);
+    KCHECK_EQ(lk(k, FILE_LOCK_SHARED, 0, 0), -EAGAIN);  /* another program's */
+    KCHECK_EQ(process_kill(p), 0);
+    KCHECK(finish(p, 10000) != -99999);
+    KCHECK_EQ(vfs_lock_count(NULL), before);
+    KCHECK_EQ(lk(k, FILE_LOCK_EXCLUSIVE, 0, 0), 0);
+    KCHECK_EQ(lk(k, FILE_LOCK_UNLOCK, 0, 0), 0);
+
+    /* posixdrop: takes the lock, opens the file again and closes that
+     * other handle - the lock goes, though the program still runs with
+     * the handle that took it. */
+    const char *drop[] = { "locktest", "posixdrop", PATH };
+    p = start(drop, 3);
+    KCHECK(p != NULL);
+    const char *mark = PATH ".dropped";
+    uint64_t deadline = timer_deadline_ms(10000);
+    struct vfs_file *m = NULL;
+    while (vfs_open(mark, FILE_READ, &m) < 0 && timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    KCHECK(m != NULL);
+    if (m != NULL)
+        vfs_close(m);
+    KCHECK(p != NULL && p->state == PROCESS_ALIVE);     /* the first handle still open */
+    KCHECK_EQ(vfs_lock_count(NULL), before);
+    KCHECK_EQ(lk(k, FILE_LOCK_EXCLUSIVE, 0, 0), 0);     /* nobody's in the way */
+    KCHECK_EQ(lk(k, FILE_LOCK_UNLOCK, 0, 0), 0);
+    KCHECK_EQ(process_kill(p), 0);
+    KCHECK(finish(p, 10000) != -99999);
+    KCHECK_EQ(vfs_lock_count(NULL), before);
+    vfs_close(k);
+    vfs_unlink(mark);
+    vfs_unlink(PATH);
+}

@@ -49,6 +49,10 @@ struct kobject_ops {
     /* A handle to it was closed (optional). Ports use this to notice that
      * their receiver went away. */
     void (*handle_closed)(struct kobject *object, uint32_t rights);
+    /* A handle to it in program `pid`'s table was closed (optional; after
+     * handle_closed; not for a kernel table, pid 0). Files drop that
+     * program's POSIX locks on the file here (fs/lock.c, K237). */
+    void (*handle_closed_by)(struct kobject *object, int64_t pid);
     /* What is true right now, for SYS_HANDLE_WAIT (optional; without it
      * the object is never ready): HANDLE_READABLE and/or HANDLE_HUNG_UP.
      * `rights` are the handle's - a port is readable only for its
@@ -92,6 +96,8 @@ struct handle_slot {
 struct handle_table {
     struct spinlock    lock;
     struct handle_slot slots[HANDLE_TABLE_SIZE];
+    int64_t            owner_pid;   /* the program it is for; 0: none yet
+                                       or the kernel (handle_closed_by)  */
 };
 
 void handle_table_init(struct handle_table *table);
