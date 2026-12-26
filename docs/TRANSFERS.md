@@ -238,3 +238,5 @@ owner's yes:
   section 4).
 
 The owner also decides whether a replaced file goes to the Trash.
+
+**The owner's answers (26 December 2026):** all four kernel changes, K1 to K4. Each gets its own tests and a fresh security review. A replaced file goes to the Trash, so Replace can be undone. On ext4 that is a hard link; elsewhere it is a move into the Trash.

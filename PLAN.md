@@ -3704,6 +3704,7 @@ end of the job, and the rest goes on. The job's journal survives a crash.
 A move is always verified; for copies, verifying is opt-in. A panel badge
 and the job's window say when something waits.
 
+- [ ] **The independent design review (26 December 2026; docs/TRANSFERS.md sections 10-11):** 5 critical and 11 important findings, all true, all folded into the design. The owner allowed the four kernel changes: K1, port messages carry the sender's uid and agent id; K2, a no-follow replace; K3, a confined lookup for user space; K4, the verify read-back from the disk. Replaced files go to the Trash. Verify moves into TR1/TR2.
 - [ ] TR1 The engine (a library): jobs, the journal, deferral and retry, `.kpart` files renamed only once synced, times and permissions, the reader/writer pipeline; host tests, a journal fuzzer, the benchmark suite and its first numbers
 - [ ] TR2 `transferk`, its protocol and the client library; started and restarted by the desktop for each person; requests only from the same person (how the uid is read safely is settled here); reviewed by a fresh agent (security and concurrency)
 - [ ] TR3 The Transfers window and the panel item with its badge; the look is chosen by the owner from drawn options first
