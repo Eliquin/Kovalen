@@ -448,9 +448,12 @@ the port, SEND only, in `WM_EV_TRANSFER_PORT` (or -EAGAIN while
 transferk is starting). If transferk ends, the desktop starts it again
 (at once after a long run, else after 1, 2, 4 ... 60 seconds). At log
 out the desktop stops it; its jobs wait in their journals for the next
-session. transferk also asks the desktop "still there?" every 2 seconds
-(a `WM_TRANSFER_PORT` without a port) and stops when that send fails, so
-a crashed desktop's transferk makes way for the next one's. One
+session. transferk also watches the desktop's port in the same wait as
+its own, and stops the moment the kernel reports it hung up (the
+desktop ended, however it ended), so a crashed desktop's transferk
+makes way for the next one's at once. (Until 27 December 2026 it pinged
+every 2 seconds; the stray transferk that left behind for up to 2 s
+showed in the full test's process and memory counts.) One
 transferk per journal folder: it holds a lock on `.lock` there for its
 whole life (the lock goes with the program), and a second one stops at
 once (exit 3).

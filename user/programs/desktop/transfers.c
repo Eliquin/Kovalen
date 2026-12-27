@@ -290,8 +290,8 @@ bool transfers_message(int64_t pid, const void *data, size_t size, int handle)
             watch_transferk();
             return true;
         }
-        /* Without a port, from our transferk: its "still here?" (it
-         * stops when a send to us fails). */
+        /* Without a port: nothing to keep (an older transferk's "still
+         * here?" ping; today's watches our port for its hang-up). */
         if (pid != tk.pid)
             program_log(LOG_PROBLEM, "desktop: WM_TRANSFER_PORT from pid %lld, not our "
                         "transferk: dropped", (long long)pid);

@@ -41,7 +41,6 @@
 #define AGENTS_LISTED       32          /* = the kernel's AGENTS_MAX       */
 
 #define TICK_MS             (1000u / TX_PROGRESS_HZ)
-#define DESKTOP_PING_MS     2000        /* is the desktop still there?     */
 #define JOURNAL_FILE_MAX    (256u * 1024 * 1024)    /* a hostile one is refused */
 #define CONFIG_DEFAULT      "/config/transfers"
 
@@ -465,39 +464,50 @@ static int serve_one(struct ts_service *s, int port, uint64_t ms)
 
 /* The message loop, until the desktop that started us is gone (`desktop`
  * its port, or -1 in test mode): then the session is over, and the jobs
- * wait in their journals for the next one. */
+ * wait in their journals for the next one. The desktop's port is watched
+ * in the same wait as ours: the kernel reports HANDLE_HUNG_UP on a send
+ * handle as soon as its receiver is gone (abi/syscall.h), so a desktop
+ * that crashed or was stopped takes transferk with it at once - not up
+ * to a ping later, which left a stray transferk (its memory, a process)
+ * behind it for 2 s. */
 static int serve(struct ts_service *s, int port, int desktop)
 {
     uint64_t next_tick = uptime_ms() + TICK_MS;
-    uint64_t next_ping = uptime_ms() + DESKTOP_PING_MS;
     for (;;) {
         uint64_t now = uptime_ms();
-        int r = serve_one(s, port, next_tick > now ? next_tick - now : 0);
-        if (r < 0) {
-            program_log(LOG_PROBLEM, "transferk: can't receive: %s", error_name(r));
-            return r;
+        struct handle_wait w[2] = {
+            { .handle = port, .wanted = HANDLE_READABLE },
+            { .handle = desktop, .wanted = 0 },     /* hang-ups only */
+        };
+        long n = handle_wait(w, desktop >= 0 ? 2 : 1, next_tick > now ? next_tick - now : 0);
+        if (n < 0) {
+            program_log(LOG_PROBLEM, "transferk: can't wait: %s", error_name((int)n));
+            return (int)n;
+        }
+        if (desktop >= 0 && (w[1].ready & (HANDLE_HUNG_UP | HANDLE_INVALID)) != 0) {
+            program_log(LOG_INFO, "transferk: the desktop has ended; stopping");
+            return 0;
+        }
+        if ((w[0].ready & (HANDLE_HUNG_UP | HANDLE_INVALID)) != 0) {
+            program_log(LOG_PROBLEM, "transferk: its own port is gone");
+            return -EPIPE;
+        }
+        if ((w[0].ready & HANDLE_READABLE) != 0) {
+            int r = serve_one(s, port, 0);
+            if (r < 0) {
+                program_log(LOG_PROBLEM, "transferk: can't receive: %s", error_name(r));
+                return r;
+            }
         }
         if (uptime_ms() >= next_tick) {
             ts_tick(s);
             next_tick = uptime_ms() + TICK_MS;
         }
-        if (desktop >= 0 && uptime_ms() >= next_ping) {
-            /* WM_TRANSFER_PORT without a port: "still here?" (the desktop
-             * ignores it). -EPIPE: the desktop has ended. */
-            struct wm_transfer_port m = { .header = { .type = WM_TRANSFER_PORT },
-                                          .version = TX_VERSION };
-            int err = port_send(desktop, &m, sizeof m, NO_HANDLE, 0);
-            if (err == -EPIPE) {
-                program_log(LOG_INFO, "transferk: the desktop has ended; stopping");
-                return 0;
-            }
-            next_ping = uptime_ms() + DESKTOP_PING_MS;
-        }
     }
 }
 
-/* Our port to the desktop; *desktop keeps the desktop's port for the
- * pings. */
+/* Our port to the desktop; *desktop keeps the desktop's port, watched
+ * for its hang-up (serve). */
 static int tell_desktop(int port, int *desktop)
 {
     *desktop = port_lookup("desktop");

@@ -19,6 +19,11 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "drivers/timer.h"
+#include "input/input.h"
+#include "proc/port.h"
+#include "lib/kprintf.h"
+#include "sched/thread.h"
+#include "lib/string.h"
 
 static int run_as(const char *const *argv, int argc, struct cred who, uint64_t ms)
 {
@@ -70,4 +75,76 @@ KTEST(transferk_serves_its_own_account_only)
      * /tmp is left as found. */
     KCHECK_EQ(vfs_unlink("/tmp/transferk-ktest/.lock"), 0);
     KCHECK_EQ(vfs_rmdir("/tmp/transferk-ktest"), 0);
+}
+
+/* The transferk processes alive now, and all of them (ended ones not yet
+ * collected too). */
+static void count_transferk(int *alive, int *all)
+{
+    static struct process_info info[128];
+    size_t n = process_snapshot(info, 128);
+    *alive = *all = 0;
+    for (size_t i = 0; i < n && i < 128; i++) {
+        if (strcmp(info[i].name, "transferk") != 0)
+            continue;
+        (*all)++;
+        if (info[i].state == PROCESS_ALIVE)
+            (*alive)++;
+    }
+}
+
+/* A desktop killed (a crash, a test) has no time to stop its transferk.
+ * transferk watches the desktop's port and ends when it hangs up; it
+ * used to ping every 2 s, so it lived on for up to 2 s - a stray process
+ * and its memory in whatever ran next (the full test's process and page
+ * counts caught it). Killed right after transferk came up, the old ping
+ * was 2 s away: the 500 ms limit fails it every time. */
+KTEST(the_desktops_transferk_ends_at_once_when_the_desktop_is_killed)
+{
+    int alive, all;
+    count_transferk(&alive, &all);
+    KCHECK_EQ(all, 0);                      /* none left by earlier tests */
+    static const char *const argv[] = { "desktop" };
+    struct process *desktop = NULL;
+    input_reset_state();
+    KCHECK_EQ(process_spawn_flags("desktop", argv, 1, NULL, "/", SPAWN_FOREGROUND, &desktop), 0);
+    if (desktop == NULL)
+        return;
+    /* transferk has told the desktop its port: it is watching. */
+    bool up = false;
+    for (int i = 0; i < 400 && !up; i++) {
+        struct port *port = port_lookup("desktop");
+        if (port != NULL)
+            kobject_put(&port->object);
+        count_transferk(&alive, &all);
+        up = port != NULL && alive == 1;
+        if (!up)
+            thread_sleep_ms(25);
+    }
+    KCHECK(up);
+    thread_sleep_ms(100);                   /* past tell_desktop, into its wait */
+
+    process_kill(desktop);
+    int code = -1;
+    KCHECK_EQ(process_wait(desktop, &code, false, timer_deadline_ms(5000)), 0);
+    uint64_t gone_at = timer_uptime_ms();
+    uint64_t took = 0;
+    do {
+        count_transferk(&alive, &all);
+        took = timer_uptime_ms() - gone_at;
+        if (alive != 0)
+            thread_sleep_ms(10);
+    } while (alive != 0 && took < 5000);
+    kprintf("    transferk ended %lu ms after the desktop\n", (unsigned long)took);
+    KCHECK_EQ(alive, 0);
+    KCHECK(took < 500);
+    /* And nothing of it is left to collect. */
+    for (int i = 0; i < 200 && all != 0; i++) {
+        thread_sleep_ms(10);
+        count_transferk(&alive, &all);
+    }
+    KCHECK_EQ(all, 0);
+    process_set_foreground(0);
+    process_release(desktop);
+    input_reset_state();
 }

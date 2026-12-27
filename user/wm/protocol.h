@@ -1423,8 +1423,9 @@ _Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
  * WM_TRANSFER_CONNECT, its own port attached, and gets one
  * WM_EV_TRANSFER_PORT on that port: status 0 with transferk's port
  * attached (SEND only), or -EAGAIN while transferk is (re)starting.
- * transferk sends WM_TRANSFER_PORT without a port every 2 s ("still
- * here?", ignored) and stops when that send fails: the session is over.
+ * transferk watches the desktop's port for its hang-up (HANDLE_HUNG_UP)
+ * and stops at once when the desktop is gone: the session is over. A
+ * WM_TRANSFER_PORT without a port is ignored.
  * One transferk per person: it holds a lock on its journal folder.
  * WM_TRANSFER_SHOW (TR4): Files' "N wait for you" opens the Transfers
  * window the desktop starts (the window it trusts by pid); it only shows
