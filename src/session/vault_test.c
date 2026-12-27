@@ -21,11 +21,14 @@
 #include "test/ktest.h"
 #include "session/vault.h"
 #include "session/homes.h"
+#include "security/security.h"
+#include "abi/accountservice.h"
 #include "block/crypt.h"
 #include "block/block.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
 #include "fs/vfs.h"
+#include "fs/storage.h"
 #include "fs/fat.h"
 #include "fs/storage.h"
 #include "abi/file.h"
@@ -576,6 +579,91 @@ static void one_cut(struct ktest_context *ktest_ctx, uint64_t cut, struct cut_ma
     vfs_rmdir(FATM);
     homes_refresh();
     *result = failed < 0 ? -1 : ready ? 1 : 0;
+}
+
+/*
+ * K822: Keep files with /home in memory and a file open there (a document
+ * left open): /home can't move onto the volume until the next login, but
+ * the accounts must be on it before it is marked ready - or a restart
+ * opens it with root's new password and finds no accounts file (root
+ * locked out). And a change while /home waits is written there too.
+ */
+KTEST(vault_setup_keeps_the_accounts_when_home_must_wait)
+{
+    accounts_test_mode(true);
+    account_delete("ktvkeep");
+    KCHECK(!vault_scan());
+    char where[FILE_PATH_MAX];
+    bool was_on_disk = homes_where(where, sizeof where);
+    if (was_on_disk)
+        KCHECK_EQ(homes_to_memory(), 0);
+    KCHECK(!homes_where(where, sizeof where));
+    uint32_t uid = 0;
+    KCHECK_EQ(account_create("ktvkeep", "keep pw", &uid), 0);
+    KCHECK_EQ(homes_create("ktvkeep", uid), 0);
+    KCHECK_EQ(put(HOME_PATH "/ktvkeep/open.txt", "left open"), 0);
+    struct vfs_file *held = NULL;
+    KCHECK_EQ(vfs_open(HOME_PATH "/ktvkeep/open.txt", FILE_READ, &held), 0);
+
+    struct block_device *disk = new_disk("ktvault", VAULT_SECTORS);
+    KCHECK(disk != NULL);
+    char recovery[CRYPT_RECOVERY_TEXT];
+    struct heard heard = { 0 };
+    int err = disk != NULL ? vault_test_setup("ktvault", ROOT_PW, NULL, recovery, hear, &heard)
+                           : -ENODEV;
+    if (err != 0) {                         /* (nothing left for later tests) */
+        if (held != NULL)
+            vfs_close(held);
+        drop_disk(&disk);
+    }
+    KCHECK_EQ(err, 0);
+    /* /home waited (the open file)... */
+    KCHECK(!heard.switched);
+    KCHECK(!homes_where(where, sizeof where));
+    KCHECK(vault_ready_open());
+    /* ...the accounts did not: on the volume, the account in them. */
+    KCHECK_EQ(stat_of(VAULT_PATH "/" SYSTEM_DISK_FOLDER "/accounts"), 0);
+    void *before = NULL, *after = NULL;
+    size_t before_size = 0, after_size = 0;
+    KCHECK_EQ(security_store_read(ACCOUNTS_FILE, ACCOUNT_SVC_FILE_MAX, &before, &before_size),
+              0);
+    char *text = kmalloc(before_size + 1);
+    if (text != NULL && before != NULL) {
+        memcpy(text, before, before_size);
+        text[before_size] = '\0';
+        KCHECK(contains(text, "ktvkeep"));
+    }
+    kfree(text);
+    /* A change while /home waits goes onto the volume too. */
+    KCHECK_EQ(account_change_password("ktvkeep", "keep pw", "keep pw 2"), 0);
+    KCHECK_EQ(security_store_read(ACCOUNTS_FILE, ACCOUNT_SVC_FILE_MAX, &after, &after_size), 0);
+    KCHECK(before != NULL && after != NULL &&
+           (before_size != after_size || memcmp(before, after, before_size) != 0));
+    kfree(before);
+    kfree(after);
+    secure_zero(recovery, sizeof recovery);
+
+    /* /vault unmounted while /home still waits (root's unmount, or the
+     * stick pulled): the store comes off it first (the fresh review: it
+     * named a file system that was gone). */
+    if (held != NULL)
+        vfs_close(held);
+    struct cred saved_cred = cred_begin_system_work();
+    KCHECK_EQ(storage_unmount(VAULT_PATH), 0);
+    cred_end_system_work(saved_cred);
+    struct filesystem *store_fs = NULL;
+    char m[FILE_PATH_MAX], f[FILE_PATH_MAX];
+    KCHECK(!security_store_test_get(&store_fs, m, f) || strcmp(m, VAULT_PATH) != 0);
+    /* Back as it was. */
+    KCHECK_EQ(restart(), 0);
+    KCHECK(!security_store_test_get(&store_fs, m, f) || strcmp(m, VAULT_PATH) != 0);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_test_choose();
+    account_delete("ktvkeep");
+    homes_delete_tree(HOME_PATH "/ktvkeep");
+    if (was_on_disk)
+        KCHECK(homes_where(where, sizeof where));
 }
 
 KTEST(vault_setup_survives_power_cuts)

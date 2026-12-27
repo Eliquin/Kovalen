@@ -114,6 +114,13 @@ static bool acts(enum tu_kind kind, const struct tj_item *it)
          * moved contents go back through it. */
         if (it->kind == TJ_DIR)
             return (it->done & (TJ_DONE_MOVED | TJ_DONE_MERGED | TJ_DONE_CREATED)) != 0;
+        /* K819: and a file it copied across disks but whose source it
+         * never deleted (cancelled or stopped in between, or the source
+         * couldn't go): the engine removes that copy, checked, when the
+         * source is still there as it was copied. */
+        if (it->kind == TJ_FILE &&
+            (it->done & (TJ_DONE_CREATED | TJ_DONE_REPLACED | TJ_DONE_FOUND)) != 0)
+            return true;
         return (it->done & TJ_DONE_MOVED) != 0;
     default:
         return (it->done & TJ_DONE_MOVED) != 0;

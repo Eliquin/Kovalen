@@ -1225,6 +1225,8 @@ static enum step walk(struct te_engine *e)
 
 /* ----------------------------------------------------------- hashing -- */
 
+static int hash_open(struct te_engine *e, int h, uint8_t out[TE_HASH_SIZE], uint64_t *size);
+
 /* Read a whole file and hash it; its size goes to *size. */
 static int hash_file(struct te_engine *e, int base, const char *rel, bool from_media,
                      uint8_t out[TE_HASH_SIZE], uint64_t *size)
@@ -1234,6 +1236,27 @@ static int hash_file(struct te_engine *e, int base, const char *rel, bool from_m
     int err = fs->open_read(fs->ctx, base, rel, from_media, &h);
     if (err < 0)
         return err;
+    return hash_open(e, h, out, size);
+}
+
+/* The same for the copy just written, from the disk, and only if its name
+ * still holds the file `written` is open on (K811). */
+static int hash_written(struct te_engine *e, int base, const char *rel, int written,
+                        uint8_t out[TE_HASH_SIZE], uint64_t *size)
+{
+    const struct te_fs *fs = e->fs;
+    int h;
+    int err = fs->open_read_same(fs->ctx, base, rel, written, &h);
+    if (err < 0)
+        return err;
+    return hash_open(e, h, out, size);
+}
+
+/* Hash the open file `h` to its end, and close it. */
+static int hash_open(struct te_engine *e, int h, uint8_t out[TE_HASH_SIZE], uint64_t *size)
+{
+    const struct te_fs *fs = e->fs;
+    int err = 0;
     struct blake2b b;
     blake2b_init(&b);
     uint64_t at = 0;
@@ -1687,9 +1710,8 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     }
     if (err == 0 && fs->set_mtime(fs->ctx, out, before.mtime, before.mtime_ns) < 0)
         e->warnings++;                  /* a time that can't be kept (I2) */
-    int closed = fs->close(fs->ctx, out);
-    if (err == 0 && closed < 0)
-        err = closed;
+    /* `out` stays open until the verify (K811): it names the file this
+     * copy wrote, whatever its temporary name holds by then. */
     if (err == 0) {
         at_dest = false;
         err = fs->fstat(fs->ctx, in, &after);
@@ -1707,18 +1729,26 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     const uint8_t *expect = (j->flags & TJ_UNDO) ? tj_sum(j, id) : NULL;
     if (err == 0 && expect != NULL &&
         (before.size != j->items[id].size || memcmp(expect, want, TE_HASH_SIZE) != 0)) {
+        fs->close(fs->ctx, out);
         fs->unlink(fs->ctx, e->dest_base, trel);
         e->progress.bytes_done = bytes_before;
         return journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
     }
     if (err == 0 && verify) {
-        /* The copy as the disk holds it (K4), compared with what was read. */
+        /* The copy as the disk holds it (K4), compared with what was read;
+         * and the very file written, not one swapped in under its
+         * temporary name (K811: -ESTALE, the item fails, nothing placed). */
         uint8_t got[TE_HASH_SIZE];
         uint64_t size = 0;
         at_dest = true;
-        err = hash_file(e, e->dest_base, trel, true, got, &size);
+        err = hash_written(e, e->dest_base, trel, out, got, &size);
         if (err == 0 && (size != before.size || memcmp(want, got, sizeof want) != 0))
             err = -EIO;
+    }
+    int closed = fs->close(fs->ctx, out);
+    if (err == 0 && closed < 0) {
+        at_dest = true;
+        err = closed;
     }
     if (err < 0) {
         fs->unlink(fs->ctx, e->dest_base, trel);
@@ -1855,6 +1885,67 @@ static enum step move_rename(struct te_engine *e, uint32_t id, enum tp_action ac
     return flush_or_pause(e, false);
 }
 
+/* K819: an undo of a move across disks finds the file's original place
+ * taken by a file. If that file is byte for byte what the move copied
+ * (its sum), the move never deleted its source - it was cancelled or
+ * stopped between the copy and the deletion, or the source couldn't go -
+ * and what the undo holds is a copy. That copy is removed, if it is
+ * still what the move made (undo_check), and the original stays. True
+ * with the step in *step; false: not such a file (the usual conflict). */
+static bool left_copy(struct te_engine *e, uint32_t id, const char *drel, enum step *step)
+{
+    struct tj_job *j = e->job;
+    struct tj_item *it = &j->items[id];
+    struct te_stat original;
+    int err = e->fs->lstat(e->fs->ctx, e->dest_base, drel, &original);
+    if (err < 0 || original.kind != TJ_FILE)
+        return false;
+    uint8_t got[TE_HASH_SIZE];
+    uint64_t size = 0;
+    err = hash_file(e, e->dest_base, drel, true, got, &size);
+    if (err == -EINTR) {
+        *step = item_failed(e, id, err, false);
+        return true;
+    }
+    if (err < 0 || size != it->size || memcmp(got, tj_sum(j, id), TE_HASH_SIZE) != 0)
+        return false;                   /* someone else's file: a conflict */
+    char srel[TJ_PATH_MAX];
+    if (rel_path(j, id, false, srel, sizeof srel) < 0) {
+        *step = journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        return true;
+    }
+    bool go;
+    *step = undo_check(e, id, e->src_base[it->top], srel, &go);
+    if (!go)
+        return true;
+    struct te_stat before;
+    err = e->fs->lstat(e->fs->ctx, e->src_base[it->top], srel, &before);
+    if (err < 0) {
+        *step = item_failed(e, id, err, false);
+        return true;
+    }
+    /* The original once more, just before its copy goes: still the file
+     * that was hashed (the fresh review: changed or deleted meanwhile,
+     * the copy may be the only one left). Not: the copy stays, left. */
+    struct te_stat now;
+    err = e->fs->lstat(e->fs->ctx, e->dest_base, drel, &now);
+    if (err < 0 || now.kind != TJ_FILE || now.size != original.size ||
+        now.mtime != original.mtime || now.mtime_ns != original.mtime_ns) {
+        *step = journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
+        return true;
+    }
+    /* Found (the original, whole), then the copy goes as a move's source
+     * does: finish_move syncs, checks it is unchanged, deletes it and
+     * records `moved` - or keeps it and says so. */
+    if ((err = tj_set_done(j, id, TJ_DONE_FOUND)) < 0) {
+        *step = journal_ok(e, err);
+        return true;
+    }
+    e->progress.bytes_done += it->size;
+    *step = finish_move(e, id, &before);
+    return true;
+}
+
 /* One item of a copy or move. */
 static enum step transfer_item(struct te_engine *e, uint32_t id)
 {
@@ -1871,6 +1962,12 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
     int err = seen_at(e, drel, &seen);
     if (err < 0)
         return item_failed(e, id, err, true);
+    if ((j->flags & TJ_UNDO) && j->op == TJ_MOVE && it->kind == TJ_FILE &&
+        seen.kind == TJ_FILE && !e->same_volume[it->top] && tj_sum(j, id) != NULL) {
+        enum step s;
+        if (left_copy(e, id, drel, &s))
+            return s;
+    }
     /* A link the job tried, there with the same target: its own (C2;
      * a new link's time is its own, so tp_conflict can't tell). */
     if (it->kind == TJ_LINK && it->tried && seen.kind == TJ_LINK) {

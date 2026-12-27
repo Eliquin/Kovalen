@@ -320,13 +320,15 @@ old file or the whole new one.
   tidy, the file is the old one or the new one - or, for a first save,
   none, or a prefix of the new bytes (a `NAME.new` cut before its rename,
   left for its reader and settled: whole it becomes `NAME`, short it is
-  kept aside as `NAME.unfinished-1`; K426). `accounts_fail_closed_when_the_file_is_damaged_or_unreadable`
+  kept aside as `NAME.unfinished-1` - or, for the accounts, as
+  `NAME.damaged-1`, which locks root until a recovery; K426, K498). `accounts_fail_closed_when_the_file_is_damaged_or_unreadable`
   (`src/proc/accounts_store_test.c`) cuts an account change after every
   write and checks the real accountk afterwards: the accounts are never
   locked, and the change is there whole or not at all;
   `accounts_survive_a_power_cut_in_their_first_save` does the same for the
-  accounts' first save on a new disk: never locked, a short leftover kept
-  aside, never made the file (K426).
+  accounts' first save on a new disk: whole, or a short leftover kept
+  aside as damaged, never made the file, and root locked until a recovery
+  (K426; fail closed since K498).
 - `safe_save_exfat_split_set_survives_power_cuts`: the relocation path,
   with sets placed at the end of a sector on purpose
   (`exfat_test_place_anywhere`).

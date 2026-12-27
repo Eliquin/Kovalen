@@ -446,6 +446,39 @@ static void test_beneath(void)
     EXPECT(file_replace_beneath(base, "d/y.kpart", "d/x", &right), 0);
     EXPECT(file_stat_beneath(base, "d/x", true, &info), 0);
     EXPECT(info.size, 5);
+    /* K811: an open that must reach the very file a handle holds - the
+     * same file under its name; another file's handle: -ESTALE. (While
+     * it is open its name can't be taken either: -EBUSY.) */
+    int held = file_open_beneath(base, "d/x", FILE_READ | FILE_NOFOLLOW);
+    EXPECT(held >= 0, 1);
+    int other = file_open_beneath(base, "d/other.kpart", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    EXPECT(other >= 0, 1);
+    if (held >= 0 && other >= 0) {
+        int same = file_open_beneath_same(base, "d/x", FILE_READ | FILE_NOFOLLOW, held);
+        EXPECT(same >= 0, 1);
+        if (same >= 0)
+            EXPECT(handle_close(same), 0);
+        EXPECT(file_write(other, "other", 5), 5);           /* the same size, another file */
+        EXPECT(file_open_beneath_same(base, "d/x", FILE_READ | FILE_NOFOLLOW, other), -ESTALE);
+        EXPECT(file_open_beneath_same(base, "d/other.kpart", FILE_READ | FILE_NOFOLLOW, held),
+               -ESTALE);
+        EXPECT(file_open_beneath_same(base, "d/x", FILE_READ | FILE_NOFOLLOW, base), -ESTALE);
+        EXPECT(file_open_beneath_same(base, "d/x", FILE_READ | FILE_NOFOLLOW, 4000), -EBADF);
+        EXPECT(handle_close(other), 0);
+        other = -1;
+        EXPECT(file_replace_beneath(base, "d/other.kpart", "d/x", NULL), -EBUSY);
+    }
+    if (other >= 0)
+        EXPECT(handle_close(other), 0);
+    if (held >= 0)
+        EXPECT(handle_close(held), 0);
+    EXPECT(file_delete_beneath(base, "d/other.kpart"), 0);
+    /* Only with OPEN, and the handle only with the flag. */
+    EXPECT(file_open("bn/d/x", FILE_READ | FILE_SAME_AS), -EINVAL);
+    EXPECT(KV_BENEATH(FILE_BENEATH_OPEN, base, "d/x", FILE_READ, 3), -EINVAL);
+    EXPECT(file_open_beneath_same(base, "d/new", FILE_WRITE | FILE_CREATE, base), -EINVAL);
+    EXPECT(file_open_beneath_same(base, "d/x", FILE_WRITE | FILE_TRUNCATE, base), -EINVAL);
+    EXPECT(file_stat_beneath(base, "d/new", false, &info), -ENOENT);  /* nothing made */
     /* Out of the folder: refused, nothing made outside. */
     EXPECT(dir_create_beneath(base, "../out"), -EXDEV);
     EXPECT(file_open_beneath(base, "/tmp/out", FILE_WRITE | FILE_CREATE), -EXDEV);

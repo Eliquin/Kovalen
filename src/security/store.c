@@ -1087,6 +1087,7 @@ static bool unfinished_name(char *out, const char *path, unsigned n)
 struct settle_order {
     const char *path;
     bool whole;
+    bool as_damaged;                    /* short: NAME.damaged-N (K498)   */
     unsigned number;
     bool lone;                          /* NAME.new without NAME was there */
 };
@@ -1116,7 +1117,7 @@ static int settle_now(void *arg)
         return err == 0 ? vfs_sync_path(o->path) : err;
     }
     for (unsigned n = 1; n <= SECURITY_STORE_ASIDE_MAX; n++) {
-        if (!unfinished_name(to, o->path, n))
+        if (o->as_damaged ? !aside_name(to, o->path, n) : !unfinished_name(to, o->path, n))
             return -ENAMETOOLONG;
         if (exists(to))
             continue;
@@ -1130,9 +1131,10 @@ static int settle_now(void *arg)
     return -ENOSPC;                     /* every place taken: left where it is */
 }
 
-static int settle_path(const char *path, const char *name, bool whole, unsigned *number_out)
+static int settle_path(const char *path, const char *name, bool whole, bool as_damaged,
+                       unsigned *number_out)
 {
-    struct settle_order o = { path, whole, 0, false };
+    struct settle_order o = { path, whole, as_damaged, 0, false };
     int err = as_writer(settle_now, &o);
     if (err < 0) {
         klog_fail("Security: can't settle %s.new, left by an unfinished save (%s): it stays "
@@ -1147,9 +1149,14 @@ static int settle_path(const char *path, const char *name, bool whole, unsigned 
     } else {
         if (number_out != NULL)
             *number_out = o.number;
-        klog_warn("Security: %s.new, left by a first save a power cut or crash stopped, is "
-                  "not whole: kept aside as %s.unfinished-%u, never read; %s stays as it was "
-                  "before that save (none)", path, name, o.number, name);
+        if (as_damaged)
+            klog_warn("Security: %s.new, left by a first save a power cut or crash stopped, "
+                      "is not whole: kept aside as %s.damaged-%u - damaged, as its reader "
+                      "asked (K498)", path, name, o.number);
+        else
+            klog_warn("Security: %s.new, left by a first save a power cut or crash stopped, "
+                      "is not whole: kept aside as %s.unfinished-%u, never read; %s stays as "
+                      "it was before that save (none)", path, name, o.number, name);
     }
     return 1;
 }
@@ -1163,7 +1170,19 @@ int security_store_settle(const char *name, bool whole, unsigned *number_out)
         return 0;                       /* no store: nothing to settle */
     if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
         return -ENAMETOOLONG;
-    return settle_path(path, name, whole, number_out);
+    return settle_path(path, name, whole, false, number_out);
+}
+
+int security_store_settle_damaged(const char *name, bool whole, unsigned *number_out)
+{
+    if (number_out != NULL)
+        *number_out = 0;
+    char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
+    if (!security_store_path(folder))
+        return 0;
+    if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
+        return -ENAMETOOLONG;
+    return settle_path(path, name, whole, true, number_out);
 }
 
 int security_store_test_settle(const char *path, bool whole, unsigned *number_out)
@@ -1171,7 +1190,7 @@ int security_store_test_settle(const char *path, bool whole, unsigned *number_ou
     if (number_out != NULL)
         *number_out = 0;
     const char *name = strrchr(path, '/');
-    return settle_path(path, name != NULL ? name + 1 : path, whole, number_out);
+    return settle_path(path, name != NULL ? name + 1 : path, whole, false, number_out);
 }
 
 /* -------------------------------------- what a power cut left (G8) -- */

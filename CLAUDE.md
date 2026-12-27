@@ -453,6 +453,22 @@ In short:
   Not on the Legion yet: Transfers, the camera fix. Open: K760, K818-K822
   (K822 important: Keep files when /config is busy) and the rest in
   PLAN.md. Lesson: a full `make test` after each debt batch and TR step.
+- **Helium-844** (27 December 2026, on `Development`, 71e8a1d): only the
+  kernel version fix (the Helium-843 merge had left two lines in
+  kernel-version.txt, which broke the release build). The owner got the
+  signed release ISO of 71e8a1d.
+- **Helium-845** (27 December 2026, merged to `Development` from
+  wip/debt-crit6): the critical debt batch K822 (the accounts on /vault
+  while /home waits), K498 (fail closed, owner: a cut first save locks
+  root until a recovery), K811 (FILE_SAME_AS: the Transfers verify reads
+  the very file it wrote) and K819 (a move's undo removes, checked, the
+  copies whose source stayed); a fresh agent reviewed them, its three
+  findings fixed with tests. Full `make test` on fdeb4a5: plain kernel
+  1692/1693 - the system-call fuzz test's occasional hang, K823, seen on
+  Development 71e8a1d too; reruns 5/6 - then every other part passed
+  (IOMMU 724/724, no-AML 311/311, C# 20/20, host checks, Secure Boot,
+  boot policy 18/18, boot stages 13/13, every end-to-end test). The owner
+  chose to merge. Not on the Legion yet. Open: K823.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

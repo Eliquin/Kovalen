@@ -16,6 +16,7 @@
 #include "proc/uaccess.h"
 #include "proc/object.h"
 #include "fs/vfs.h"
+#include "fs/lock.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
 #include "mm/reclaim.h"
@@ -444,14 +445,20 @@ FILE_SYSCALL(sys_file_beneath)
                    op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE ||
                    op == FILE_BENEATH_SYMLINK || op == FILE_BENEATH_READLINK ||
                    op == FILE_BENEATH_CHMOD;
+    bool same_as = op == FILE_BENEATH_OPEN && (a4 & FILE_SAME_AS) != 0;
     bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS ||
                    op == FILE_BENEATH_REPLACE ||
-                   op == FILE_BENEATH_READLINK;
+                   op == FILE_BENEATH_READLINK || same_as;
     if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
         return -EINVAL;
     if (op == FILE_BENEATH_OPEN &&
-        (a4 > UINT32_MAX || (a4 & ~(uint64_t)(FILE_OPEN_FLAGS & ~FILE_UNNAMED)) ||
+        (a4 > UINT32_MAX ||
+         (a4 & ~(uint64_t)((FILE_OPEN_FLAGS & ~FILE_UNNAMED) | FILE_SAME_AS)) ||
          !(a4 & (FILE_READ | FILE_WRITE))))
+        return -EINVAL;
+    /* FILE_SAME_AS only opens what is there: nothing made or emptied on
+     * the way to an -ESTALE (the fresh review). */
+    if (same_as && (a4 & (FILE_CREATE | FILE_TRUNCATE | FILE_EXCLUSIVE)))
         return -EINVAL;
     if ((op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS) && a5 > 1)
         return -EINVAL;
@@ -484,8 +491,25 @@ FILE_SYSCALL(sys_file_beneath)
         switch (op) {
         case FILE_BENEATH_OPEN: {
             struct vfs_file *file = NULL;
-            unsigned flags = (unsigned)a4;
+            unsigned flags = (unsigned)a4 & ~FILE_SAME_AS;
             result = vfs_open_beneath(base, path, flags, &file);
+            if (result == 0 && same_as) {
+                /* K811: the file reached must be the one the caller holds
+                 * (any rights: only its identity is compared), the way
+                 * file locks name a file (fs/lock.h). */
+                struct kobject *held_object = NULL;
+                result = handle_get(&self()->handles, handle_from_user(a5), KOBJECT_FILE, 0,
+                                    &held_object, NULL);
+                if (result == 0) {
+                    const struct vfs_file *held = vfs_file_from_object(held_object);
+                    if (held->fs != file->fs ||
+                        vfs_file_identity(held) != vfs_file_identity(file))
+                        result = -ESTALE;
+                    kobject_put(held_object);
+                }
+                if (result < 0)
+                    vfs_close(file);
+            }
             if (result == 0) {
                 uint32_t rights = RIGHT_TRANSFER | ((flags & FILE_READ) ? RIGHT_READ : 0) |
                                   ((flags & FILE_WRITE) ? RIGHT_WRITE : 0);

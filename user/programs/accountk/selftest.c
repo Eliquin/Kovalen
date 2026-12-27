@@ -118,7 +118,8 @@ static int64_t t_store_read_aside(void *out, size_t size)
 
 /* K426: what the store holds is accounts.new without accounts (a first
  * save cut before its rename) while `store_unfinished`; settled, it
- * becomes the file (whole) or is kept aside (not: unfinished_asides). */
+ * becomes the file (whole) or is kept aside (not: unfinished_asides) -
+ * as accounts.damaged-N since K498, so it counts in `asides` too. */
 static bool     store_unfinished;
 static int      unfinished_asides;
 static int      settles;
@@ -136,8 +137,11 @@ static int t_store_settle(bool whole)
         return 0;
     store_unfinished = false;
     if (!whole) {
+        memcpy(aside, store, (size_t)store_size);   /* accounts.damaged-N (K498) */
+        aside_size = store_size;
         store_size = -ENOENT;
         unfinished_asides++;
+        asides++;
     }
     return 1;
 }
@@ -1032,12 +1036,15 @@ static uint32_t account_flags_of_root(void)
 static void test_an_unfinished_first_save(void)
 {
     start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktalice", "alice pw", NULL), 0);
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "persist me", NULL), 0);
     char whole[ACCOUNT_SVC_FILE_MAX];
     int64_t whole_size = store_size;
     memcpy(whole, store, (size_t)whole_size);
 
-    /* Short: cut in the middle of carol's line. */
+    /* Short: cut in the middle of carol's line. K498 (owner, 27 December
+     * 2026: fail closed): damaged - kept aside, root LOCKED, never the
+     * built-in password of a new disk. */
     const char *carol = strstr(store, "ktcarol:");
     CHECK(carol != NULL, "carol is in the file");
     int64_t cut = carol != NULL ? (int64_t)(carol - store) + 12 : 10;
@@ -1049,16 +1056,18 @@ static void test_an_unfinished_first_save(void)
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     CHECK_EQ(settles, 1);
     CHECK_EQ(unfinished_asides, 1);
-    CHECK_EQ(asides, 0);                /* not kept aside as damaged */
-    const struct account_svc_entry *root = root_entry();
-    CHECK(root != NULL && !(root->flags & (ACCOUNT_ENTRY_STORE_DAMAGED |
-                                           ACCOUNT_ENTRY_STORE_UNREADABLE)),
-          "root is not locked (flags %x)", root != NULL ? root->flags : 0);
-    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD),
-          "as on a new system disk: root has the built-in password");
-    CHECK_EQ(check("root", "toor"), 0);
-    CHECK(store_writes == writes + 1 && store_size > 0, "what is in memory was saved again");
-    CHECK(listed("ktcarol") == NULL, "the cut save's account is not taken from it");
+    CHECK_EQ(asides, 1);                /* kept aside as damaged */
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "a cut first save");
+    CHECK(listed("ktalice") == NULL, "a cut first save: alice not listed while locked");
+    /* A restart of accountk (or of the computer): still locked. */
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "a cut first save, restarted");
+    /* The recovery keeps the whole lines: alice, with her own password;
+     * carol's line was cut. */
+    CHECK_EQ(recover_as("new root", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK_EQ(check("root", "new root"), 0);
+    CHECK_EQ(check("ktalice", "alice pw"), 0);
+    CHECK(listed("ktcarol") == NULL, "the cut line is not taken");
 
     /* The same, with a damaged file kept aside earlier: still locked. */
     start(0);
@@ -1072,17 +1081,15 @@ static void test_an_unfinished_first_save(void)
     check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "unfinished save after a damaged one");
 
     /* Short, cut between two lines: it parses, as a shorter list - and is
-     * still kept aside (no end line). */
+     * still damaged (no end line), as an old build's lone accounts.new. */
     start(0);
     memcpy(store, whole, (size_t)whole_size);
     store_size = carol != NULL ? (int64_t)(carol - store) : 10;
     store_unfinished = true;
+    writes = store_writes;
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     CHECK_EQ(unfinished_asides, 1);
-    CHECK((account_flags_of_root() & (ACCOUNT_ENTRY_DEFAULT_PASSWORD |
-                                      ACCOUNT_ENTRY_STORE_DAMAGED)) ==
-          ACCOUNT_ENTRY_DEFAULT_PASSWORD, "not locked, as a new disk (%x)",
-          account_flags_of_root());
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "a first save cut between two lines");
 
     /* Cut between two lines, and the settle fails (a read-only volume,
      * every .unfinished-N taken): never taken as the list - root locked as

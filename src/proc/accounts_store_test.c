@@ -18,9 +18,9 @@
  *   - A POWER CUT after every write request of an account change: after
  *     the "reboot" and the volume's own repair, the accounts are never
  *     locked and hold the change or not;
- *   - the same for the accounts' first save on a new disk (K426): a short
- *     accounts.new is kept aside as accounts.unfinished-N, never made the
- *     file.
+ *   - the same for the accounts' first save on a new disk (K426, K498): a
+ *     short accounts.new is kept aside as accounts.damaged-N, never made
+ *     the file, and root is locked until a recovery (fail closed).
  * At the end the store, the accounts file and the accounts in memory are
  * as they were.
  */
@@ -302,13 +302,13 @@ KTEST(accounts_fail_closed_when_the_file_is_damaged_or_unreadable)
 }
 
 /*
- * K426: a power cut after every write request of the accounts' FIRST save
- * (a new system disk: what is in memory goes onto it). Before, a cut
- * before its rename left a short accounts.new that the attach made the
- * file: damaged, root locked until a recovery. Now, after the "reboot"
- * and the volume's own repair: never locked; the accounts are whole
- * (promoted, or saved again from memory), and a short leftover is kept
- * aside as accounts.unfinished-N, never in the file's place.
+ * K426 and K498: a power cut after every write request of the accounts'
+ * FIRST save (a new system disk: what is in memory goes onto it). After
+ * the "reboot" and the volume's own repair: the accounts are whole
+ * (promoted, or saved again from memory) - or a short leftover is kept
+ * aside as accounts.damaged-N, never in the file's place, and root is
+ * LOCKED until a recovery (K498, the owner's decision, 27 December 2026:
+ * fail closed, never the built-in password of a new disk).
  */
 KTEST(accounts_survive_a_power_cut_in_their_first_save)
 {
@@ -357,26 +357,39 @@ KTEST(accounts_survive_a_power_cut_in_their_first_save)
             }
             KCHECK_EQ(use_volume(&v), 0);
             uint32_t locked = account_store_locked();
-            if (locked != 0)
-                kprintf("\n      cut after write %lu: the accounts are locked (%u)",
-                        (unsigned long)cut, locked);
-            KCHECK_EQ(locked, 0u);
-            KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
-            KCHECK(exists(FILE_));
+            bool aside = exists(FILE_ ".damaged-1");
             KCHECK(!exists(FILE_ ".new"));
-            KCHECK(!exists(FILE_ ".damaged-1"));
-            bool aside = exists(FILE_ ".unfinished-1");
-            if (short_left)
+            KCHECK(!exists(FILE_ ".unfinished-1"));
+            if (short_left) {
+                /* K498: a cut first save is damage - kept aside, root
+                 * locked until a recovery, never the built-in password. */
                 KCHECK(aside);
+                KCHECK(locked != 0);
+                KCHECK(!exists(FILE_));
+                KCHECK_EQ(account_check_password("root", "toor", NULL), -EACCES);
+            } else {
+                if (locked != 0)
+                    kprintf("\n      cut after write %lu: the accounts are locked (%u)",
+                            (unsigned long)cut, locked);
+                KCHECK_EQ(locked, 0u);
+                KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+                KCHECK(exists(FILE_));
+                KCHECK(!aside);
+            }
             kept_aside += aside;
             whole += !aside;
             leave_volume(&v);
+            /* Locked: a real reboot starts accountk whole again; here the
+             * system's own store unlocks it (its file reads), before the
+             * next round's first save from memory. */
+            if (short_left)
+                restore(&saved);
             KCHECK_EQ(ktest_volume_rewind(&v), 0);
             if (!lost || ktest_ctx->failed)
                 break;
         }
         KCHECK(cut < MAX_CUTS);
-        kprintf("\n      %lu cuts: whole %u, a short one kept aside %u", (unsigned long)cut + 1,
+        kprintf("\n      %lu cuts: whole %u, a short one kept aside (locked) %u", (unsigned long)cut + 1,
                 whole, kept_aside);
         powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
     }

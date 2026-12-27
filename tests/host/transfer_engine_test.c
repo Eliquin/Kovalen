@@ -62,6 +62,7 @@ struct node {
     int64_t  mtime;
     uint32_t ns, mode;
     char     target[TJ_PATH_MAX];
+    uint64_t serial;    /* which file this is (K811); new for every make() */
 };
 
 enum hkind { H_BASE = 1, H_FILE, H_DIR };
@@ -72,6 +73,7 @@ struct handle {
     char     path[TJ_PATH_MAX];
     bool     media;
     int      cursor;
+    uint64_t serial;    /* the file it was opened on (K811)             */
 };
 
 struct volume_conf {
@@ -106,6 +108,13 @@ static size_t journal_size, journal_capacity, journal_synced;
 static unsigned journal_syncs, trashed;
 static bool corrupt_media;          /* reads FROM_MEDIA see a flipped byte */
 static const char *grows_on_read;   /* a file that grows each time it is read */
+static uint64_t next_serial;
+static bool swap_before_verify;     /* K811: the copy's temporary name gets an
+                                     * identical file of someone else's just
+                                     * before the verify reads it back */
+static uint64_t swapped_serial;     /* ... that file */
+static const char *touch_after_media_read;  /* K819: this file's time changes
+                                     * right after a read from the disk */
 
 static void fs_reset(void)
 {
@@ -124,6 +133,8 @@ static void fs_reset(void)
     journal_syncs = trashed = 0;
     corrupt_media = false;
     grows_on_read = NULL;
+    swap_before_verify = false;
+    touch_after_media_read = NULL;
 }
 
 static void add_volume(const char *prefix, const char *id)
@@ -219,7 +230,8 @@ static struct node *make(const char *path, uint8_t kind)
     for (int i = 0; i < NODES; i++)
         if (!nodes[i].used) {
             nodes[i] = (struct node){ .used = true, .kind = kind, .mtime = 1700000000,
-                                      .ns = 123456789, .mode = 0644 };
+                                      .ns = 123456789, .mode = 0644,
+                                      .serial = ++next_serial };
             snprintf(nodes[i].path, sizeof nodes[i].path, "%s", path);
             return &nodes[i];
         }
@@ -406,6 +418,21 @@ static int m_open_read_(int base, const char *rel, bool media, int *out)
     if (err < 0)
         return err;
     struct node *n = find(p);
+    if (media && swap_before_verify && n != NULL) {
+        /* Someone with write access to the folder puts their own file,
+         * byte for byte the same, under the temporary name. */
+        swap_before_verify = false;
+        size_t size = n->size;
+        uint8_t *copy = malloc(size + 1);
+        memcpy(copy, n->data, size);
+        free(n->data);
+        *n = (struct node){ 0 };
+        struct node *m = make(p, TJ_FILE);
+        m->data = copy;
+        m->size = m->capacity = size;
+        swapped_serial = m->serial;
+    }
+    n = find(p);
     if (n == NULL)
         return -ENOENT;
     if (n->kind == TJ_DIR || n->kind == TJ_LINK)
@@ -414,6 +441,11 @@ static int m_open_read_(int base, const char *rel, bool media, int *out)
     if (h < 0)
         return h;
     handles[h].media = media;
+    handles[h].serial = n->serial;
+    if (media && touch_after_media_read != NULL && strcmp(n->path, touch_after_media_read) == 0) {
+        n->mtime += 7;                  /* someone saves it meanwhile */
+        touch_after_media_read = NULL;
+    }
     *out = h;
     return 0;
 }
@@ -422,6 +454,32 @@ static int m_open_read(void *c, int b, const char *r, bool m, int *o)
     (void)c;
     gate_wait(r);
     return LOCKED(m_open_read_(b, r, m, o));
+}
+
+/* K811: from the disk, and only the file `same` is open on. */
+static int m_open_read_same_(int base, const char *rel, int same, int *out)
+{
+    if (same < 0 || same >= HANDLES || !handles[same].used || handles[same].kind != H_FILE)
+        return -EBADF;
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err < 0)
+        return err;
+    int h;
+    err = m_open_read_(base, rel, true, &h);
+    if (err < 0)
+        return err;
+    if (handles[h].serial != handles[same].serial) {
+        handles[h].used = false;
+        return -ESTALE;
+    }
+    *out = h;
+    return 0;
+}
+static int m_open_read_same(void *c, int b, const char *r, int s, int *o)
+{
+    (void)c;
+    return LOCKED(m_open_read_same_(b, r, s, o));
 }
 
 static int m_create_(int base, const char *rel, int *out)
@@ -442,6 +500,7 @@ static int m_create_(int base, const char *rel, int *out)
     int h = new_handle(H_FILE, p);
     if (h < 0)
         return h;
+    handles[h].serial = n->serial;
     *out = h;
     return 0;
 }
@@ -993,6 +1052,7 @@ static void m_wake_all(void *c) { (void)c; pthread_cond_broadcast(&pipe_cond); }
 
 static struct te_fs memfs = {
     .open_base = m_open_base, .lstat = m_lstat, .open_read = m_open_read, .create = m_create,
+    .open_read_same = m_open_read_same,
     .open_dir = m_open_dir, .read_dir = m_read_dir, .read = m_read, .write = m_write,
     .sync = m_sync, .fstat = m_fstat, .set_mtime = m_set_mtime, .close = m_close,
     .mkdir = m_mkdir, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
@@ -1316,6 +1376,20 @@ static void test_errors(void)
     CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
     CHECK(r.job.items[0].reason == TJ_REASON_RETRIES && r.job.items[0].error == EIO);
     CHECK(!exists("/dst/x.txt") && count_temp() == 0);
+    finish(&r);
+    /* K811: the verify reads back the very file the copy wrote. An
+     * identical file swapped in under its temporary name is not checked
+     * in its place, and never placed: -ESTALE, a passing error, so the
+     * file is copied again and that copy is checked and placed. */
+    world(true);
+    swap_before_verify = true;
+    swapped_serial = 0;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, TJ_VERIFY, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!swap_before_verify && swapped_serial != 0);
+    CHECK(r.job.items[0].tries == 1);
+    CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->serial != swapped_serial);
+    CHECK(count_temp() == 0);
     finish(&r);
     /* ... and without verify, it is not read back at all. */
     world(true);
@@ -2895,6 +2969,71 @@ static void test_history(const struct te_fs *fs)
     CHECK(text_is("/src/photos/a.jpg", "AAAA") && !exists("/dst/photos/a.jpg"));
     CHECK(u.job.items[x].reason == TJ_REASON_CHANGED);
     CHECK(count_temp() == 0);
+    finish(&u);
+    finish(&r);
+
+    /* K819: across volumes, a source the move couldn't delete (or was
+     * stopped before deleting) leaves a copy. The undo removes that copy,
+     * checked, while the original is still there as it was copied; the
+     * rest moves back as usual. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    x = item_named(&r.job, "x.txt");
+    CHECK(r.e.kept_sources == 1 && exists("/src/x.txt") && exists("/dst/x.txt"));
+    CHECK(!(r.job.items[x].done & TJ_DONE_MOVED) && tj_sum(&r.job, x) != NULL);
+    memset(faults, 0, sizeof faults);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "x-text") && !exists("/dst/x.txt"));
+    CHECK(text_is("/src/photos/a.jpg", "AAAA") && !exists("/dst/photos/a.jpg"));
+    x = item_named(&u.job, "x.txt");
+    CHECK(u.job.items[x].state == TJ_DONE && (u.job.items[x].done & TJ_DONE_MOVED) &&
+          u.job.items[x].reason == TJ_REASON_NONE);
+    CHECK(count_temp() == 0 && u.job.aside == 0);
+    finish(&u);
+    finish(&r);
+    /* ... but only while the original is what was copied: changed since,
+     * it is not the job's to judge - the copy stays, and is left. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    memset(faults, 0, sizeof faults);
+    memcpy(find("/src/x.txt")->data, "edited", 6);     /* (the same size) */
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "edited") && text_is("/dst/x.txt", "x-text"));
+    CHECK(u.job.items[0].reason != TJ_REASON_NONE && u.job.aside == 0);
+    finish(&u);
+    finish(&r);
+    /* ... and the original is looked at again just before the copy goes:
+     * changed after it was hashed (the fresh review), the copy stays. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    memset(faults, 0, sizeof faults);
+    touch_after_media_read = "/src/x.txt";
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(touch_after_media_read == NULL);
+    CHECK(exists("/src/x.txt") && text_is("/dst/x.txt", "x-text"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED);
+    finish(&u);
+    finish(&r);
+    /* ... and only while the copy is what the move made. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    memset(faults, 0, sizeof faults);
+    memcpy(find("/dst/x.txt")->data, "X-TEXT", 6);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "x-text") && text_is("/dst/x.txt", "X-TEXT"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED);
     finish(&u);
     finish(&r);
     CHECK(open_handles() == 0);
