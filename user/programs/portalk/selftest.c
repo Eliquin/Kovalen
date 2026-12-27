@@ -1168,10 +1168,18 @@ static void root_arm(struct rootask *r)
     root_send(r, ROOT_MSG_ARM, KUI_SOURCE_PROGRAM, NULL, id);
 }
 
+static int refusals_told;
+static void fake_refused(struct rootask *r)
+{
+    (void)r;
+    refusals_told++;
+}
+
 static void root_ready(struct rootask *r, uint32_t action, uint32_t option, const char *argument)
 {
     r->start = fake_start;
     r->poll = fake_poll;
+    r->refused = fake_refused;
     CHECK(rootask_init(r, action, option, "Settings (settings)", argument));
     if (root_app != NULL)
         root_arm(r);
@@ -1576,6 +1584,30 @@ static void test_root_program(void)
     CHECK(strstr(r.info, "part of the system") != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/../tmp/x");
     CHECK(strstr(r.info, "not a plain full path") != NULL);
+    /* The up-front refusal reaches the kernel only once the window has
+     * shown (the desktop has named this portalk by then; K488), and once:
+     * told at rootask_init, the kernel could refuse it unnamed and the
+     * log would miss it (the full test, 27 December 2026). */
+    refusals_told = 0;
+    CHECK(rootask_init(&r, WM_ROOT_RUN_PROGRAM, 0, "x", "/bin/../tmp/x"));
+    CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+    CHECK_EQ(refusals_told, 0);         /* not yet: not shown */
+    r.armed = true;                     /* headless here: no arm timer */
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PERSON, NULL, 1);
+    CHECK_EQ(refusals_told, 0);         /* a fake "shown" isn't the toolkit's */
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 1);
+    CHECK_EQ(refusals_told, 1);
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 0);
+    rootask_tell_refusal(&r);           /* the window closed: not again */
+    CHECK_EQ(refusals_told, 1);
+    CHECK(rootask_init(&r, WM_ROOT_RUN_PROGRAM, 0, "x", "/bin/../tmp/x"));
+    rootask_tell_refusal(&r);           /* never shown: told at the end */
+    CHECK_EQ(refusals_told, 2);
+    CHECK(rootask_init(&r, WM_ROOT_RUN_PROGRAM, 0, "x", "/bin/service restart netk"));
+    r.armed = true;
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 1);
+    rootask_tell_refusal(&r);
+    CHECK_EQ(refusals_told, 2);         /* asked, not refused: nothing told */
     /* Owner, 25 December 2026: interpreters, shells and file writers are
      * refused with the kernel's words, before the password. */
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/lua /tmp/x.lua");

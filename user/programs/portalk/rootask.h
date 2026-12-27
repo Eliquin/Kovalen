@@ -129,8 +129,20 @@ struct rootask {
      * *exit_code, or an error (it can't be followed any more). */
     int  (*start)(struct rootask *r);
     int  (*poll)(struct rootask *r, int *exit_code);
+    /* A command line refused up front (phase DONE, -EPERM, before any
+     * question): told to the kernel for the security log (K539). Called
+     * once, when the window is first shown - the desktop has named this
+     * portalk as the root dialog to the kernel by then (it does so right
+     * after starting it, before it handles any window of ours; K488).
+     * Called earlier, the kernel could refuse it as "not the portalk
+     * named for the dialog" and the refusal would be lost. May be NULL. */
+    void (*refused)(struct rootask *r);
+    bool refusal_told;
     void *job;
 };
+
+/* The refusal not told yet (the window never showed): tell it now. */
+void rootask_tell_refusal(struct rootask *r);
 
 /* Ready the dialog. False for arguments the desktop never sends. */
 bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const char *who,

@@ -31,10 +31,12 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
 {
     int (*start)(struct rootask *) = r->start;
     int (*poll)(struct rootask *, int *) = r->poll;
+    void (*refused)(struct rootask *) = r->refused;
     void *job = r->job;
-    memset(r, 0, sizeof *r);
+    memset(r, 0, sizeof *r);            /* refusal_told too: a new dialog */
     r->start = start;
     r->poll = poll;
+    r->refused = refused;
     r->job = job;
     if (action < WM_ROOT_INSTALL_APP || action > WM_ROOT_RUN_PROGRAM ||
         option > WM_ROOT_OPTION_DELETE || argument == NULL || argument[0] == '\0' ||
@@ -410,6 +412,15 @@ static void follow(kui_app *app, struct rootask *r)
     }
 }
 
+void rootask_tell_refusal(struct rootask *r)
+{
+    if (r->refusal_told || r->refused == NULL || r->action != WM_ROOT_RUN_PROGRAM ||
+        r->phase != ROOTASK_DONE || r->status != -EPERM)
+        return;
+    r->refusal_told = true;
+    r->refused(r);
+}
+
 void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
 {
     (void)user;
@@ -423,6 +434,8 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
         if (m->source != KUI_SOURCE_PROGRAM)
             return;                     /* ours alone */
     }
+    if (m->msg == ROOT_MSG_SHOWN)
+        rootask_tell_refusal(r);        /* named by now (rootask.h) */
     if (m->msg == ROOT_MSG_SHOWN) {
         /* K486: the delay starts when the person can see the dialog. If
          * it leaves the front before it is armed, it starts over then. */

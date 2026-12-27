@@ -535,7 +535,7 @@ static int root_start_program(struct rootask *r)
  * in the security log with the kernel's own rule. Only a text the kernel's
  * rule refuses is sent (login_root_program_ok), so this never counts as a
  * wrong root password; the answer (-EPERM) changes nothing here. */
-static void root_report_refusal(const struct rootask *r)
+static void root_report_refusal(struct rootask *r)
 {
     /* K539 final review: every up-front refusal reaches the security log
      * whole - the kernel judges it again and logs it with its rule
@@ -684,14 +684,16 @@ static int root_work(int argc, char **argv)
     static struct root_job job = { .pid = -1, .output = -1 };
     r.start = root_start;
     r.poll = root_poll;
+    r.refused = root_report_refusal;
     r.job = &job;
     if (!rootask_init(&r, action, option, argv[5], argv[7])) {
         (void)wm_portal_root_answer(ticket, -EINVAL);
         return 2;
     }
     (void)argv[6];                      /* the program's name: in WHO already */
-    if (action == WM_ROOT_RUN_PROGRAM && r.phase == ROOTASK_DONE && r.status == -EPERM)
-        root_report_refusal(&r);
+    /* An up-front refusal is told to the kernel when the window shows
+     * (rootask.h `refused`), not here: the desktop may not have named us
+     * yet (seen in the full test: the refusal was lost). */
     if (action == WM_ROOT_INSTALL_APP) {
         /* K487: read the package ourselves, as the person, and show what
          * is in it; the request names exactly these bytes. */
@@ -728,6 +730,7 @@ static int root_work(int argc, char **argv)
         .shown_msg = ROOT_MSG_SHOWN,
     };
     int result = kui_run_app(&def);
+    rootask_tell_refusal(&r);           /* the window never showed */
     rootask_wipe(&r);
     if (result < 0) {
         program_log(LOG_PROBLEM, "portalk: can't show the root dialog: %s", error_name(result));
