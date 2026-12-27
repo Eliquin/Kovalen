@@ -476,6 +476,9 @@ static void test_beneath(void)
     /* Only with OPEN, and the handle only with the flag. */
     EXPECT(file_open("bn/d/x", FILE_READ | FILE_SAME_AS), -EINVAL);
     EXPECT(KV_BENEATH(FILE_BENEATH_OPEN, base, "d/x", FILE_READ, 3), -EINVAL);
+    EXPECT(file_open_beneath_same(base, "d/new", FILE_WRITE | FILE_CREATE, base), -EINVAL);
+    EXPECT(file_open_beneath_same(base, "d/x", FILE_WRITE | FILE_TRUNCATE, base), -EINVAL);
+    EXPECT(file_stat_beneath(base, "d/new", false, &info), -ENOENT);  /* nothing made */
     /* Out of the folder: refused, nothing made outside. */
     EXPECT(dir_create_beneath(base, "../out"), -EXDEV);
     EXPECT(file_open_beneath(base, "/tmp/out", FILE_WRITE | FILE_CREATE), -EXDEV);

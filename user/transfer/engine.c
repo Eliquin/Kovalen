@@ -1885,6 +1885,67 @@ static enum step move_rename(struct te_engine *e, uint32_t id, enum tp_action ac
     return flush_or_pause(e, false);
 }
 
+/* K819: an undo of a move across disks finds the file's original place
+ * taken by a file. If that file is byte for byte what the move copied
+ * (its sum), the move never deleted its source - it was cancelled or
+ * stopped between the copy and the deletion, or the source couldn't go -
+ * and what the undo holds is a copy. That copy is removed, if it is
+ * still what the move made (undo_check), and the original stays. True
+ * with the step in *step; false: not such a file (the usual conflict). */
+static bool left_copy(struct te_engine *e, uint32_t id, const char *drel, enum step *step)
+{
+    struct tj_job *j = e->job;
+    struct tj_item *it = &j->items[id];
+    struct te_stat original;
+    int err = e->fs->lstat(e->fs->ctx, e->dest_base, drel, &original);
+    if (err < 0 || original.kind != TJ_FILE)
+        return false;
+    uint8_t got[TE_HASH_SIZE];
+    uint64_t size = 0;
+    err = hash_file(e, e->dest_base, drel, true, got, &size);
+    if (err == -EINTR) {
+        *step = item_failed(e, id, err, false);
+        return true;
+    }
+    if (err < 0 || size != it->size || memcmp(got, tj_sum(j, id), TE_HASH_SIZE) != 0)
+        return false;                   /* someone else's file: a conflict */
+    char srel[TJ_PATH_MAX];
+    if (rel_path(j, id, false, srel, sizeof srel) < 0) {
+        *step = journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
+        return true;
+    }
+    bool go;
+    *step = undo_check(e, id, e->src_base[it->top], srel, &go);
+    if (!go)
+        return true;
+    struct te_stat before;
+    err = e->fs->lstat(e->fs->ctx, e->src_base[it->top], srel, &before);
+    if (err < 0) {
+        *step = item_failed(e, id, err, false);
+        return true;
+    }
+    /* The original once more, just before its copy goes: still the file
+     * that was hashed (the fresh review: changed or deleted meanwhile,
+     * the copy may be the only one left). Not: the copy stays, left. */
+    struct te_stat now;
+    err = e->fs->lstat(e->fs->ctx, e->dest_base, drel, &now);
+    if (err < 0 || now.kind != TJ_FILE || now.size != original.size ||
+        now.mtime != original.mtime || now.mtime_ns != original.mtime_ns) {
+        *step = journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
+        return true;
+    }
+    /* Found (the original, whole), then the copy goes as a move's source
+     * does: finish_move syncs, checks it is unchanged, deletes it and
+     * records `moved` - or keeps it and says so. */
+    if ((err = tj_set_done(j, id, TJ_DONE_FOUND)) < 0) {
+        *step = journal_ok(e, err);
+        return true;
+    }
+    e->progress.bytes_done += it->size;
+    *step = finish_move(e, id, &before);
+    return true;
+}
+
 /* One item of a copy or move. */
 static enum step transfer_item(struct te_engine *e, uint32_t id)
 {
@@ -1901,6 +1962,12 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
     int err = seen_at(e, drel, &seen);
     if (err < 0)
         return item_failed(e, id, err, true);
+    if ((j->flags & TJ_UNDO) && j->op == TJ_MOVE && it->kind == TJ_FILE &&
+        seen.kind == TJ_FILE && !e->same_volume[it->top] && tj_sum(j, id) != NULL) {
+        enum step s;
+        if (left_copy(e, id, drel, &s))
+            return s;
+    }
     /* A link the job tried, there with the same target: its own (C2;
      * a new link's time is its own, so tp_conflict can't tell). */
     if (it->kind == TJ_LINK && it->tried && seen.kind == TJ_LINK) {

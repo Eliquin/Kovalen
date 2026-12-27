@@ -116,7 +116,12 @@ name by someone else is refused (-ESTALE, a passing error: the file is
 copied again), never checked or placed in its place. (Kovalen also
 keeps the name of an open file: while the copy is open, its name can't
 be replaced or deleted, -EBUSY. The identity check doesn't rely on that
-rule, and holds on any back end.) Once placed, a
+rule, and holds on any back end.) What it does not cover (the fresh
+review): the copy is closed after the verify, since a file can't be
+renamed while open, so between the verify and the rename into place
+someone who may write the destination folder could still swap the
+temporary name. That gives them nothing they lack: the same permission
+lets them replace the file once it is placed. Once placed, a
 file can of course be replaced by anyone who may write its folder;
 that is the folder's permission, not a matter for the verify.
 
@@ -984,6 +989,15 @@ job from the ended job's journal, and the original is marked undone.
   it made are removed once empty.
 - A move: every item goes back to where it came from, under its old
   name, if it is unchanged and the old name is free; folders made again.
+  A file a move across disks copied but whose source it never deleted
+  (stopped or cancelled in between, or the source couldn't go) is still
+  in the undo (K819): if its old place holds a file byte for byte what
+  was copied (the job's sum), the copy is removed - checked as a copy's
+  undo checks it, and deleted as a move deletes its source - and the
+  original stays; the original is looked at once more (kind, size and
+  time) just before the copy goes, and if it changed meanwhile the copy
+  stays. An original changed since, or a copy changed since:
+  both stay, and the item is listed as left.
 - A Move to Trash: a Restore of what it put there.
 - A delete for good can't be undone, and Empty Trash neither: refused,
   with the rule.
@@ -1164,7 +1178,7 @@ differ or are missing listed, with progress and pause like any other job.
    | 2 | The undo of a move renames a folder back whole, so a file changed inside it since goes back unchecked | True | An undo moves folders back by their files, each checked; a folder that keeps something new stays (a kept source). Host test: a folder moved whole, a file in it changed and one added |
    | 3 | The put-back planner allocates a 256-byte key per item and `tj_old_name` scans: a big job is 256 MiB and quadratic | True | One key per member, a merge sort, and old names found by a flag per item and a binary search (sorted once after a replay, a heap sort in place). Host test: 200 000 replaced files given in the worst order read back and found in under 20 s (over 20 s before) |
    | 4 | `tu_item_path` stops at 64 levels, but a job may have 128: the deepest files drop silently out of checksum lists and put-backs | True | The chain is as deep as the journal allows (`TJ_DEPTH_MAX`, shared now); a deeper one is refused loudly. Host test at 120 levels |
-   | 5 | Cancel-and-remove of a move across disks leaves a copy made just before the cancel | True, narrow: only a file between its copy and the deletion of its source, or a source that couldn't be deleted | Debt K819 |
+   | 5 | Cancel-and-remove of a move across disks leaves a copy made just before the cancel | True, narrow: only a file between its copy and the deletion of its source, or a source that couldn't be deleted | Fixed (K819): the undo of a move also takes those copies, and removes each, checked, while its original is still there as copied |
    | 6 | An undo across disks of a file with no checksum (made before sums) moves it back unchecked | True | Without a sum, the size and time are checked; a changed file is left as CHANGED. Host test |
    | 7 | Between the check and the delete or move back, a program can still change the file | True, low: the same window as any check-then-act on a file system without file identity | Debt K820 (with K4's identity work) |
    | 8 | An agent reading `TX_SUMS` / `TX_LEFT` of a big job costs the service time | True but harmless: both are paged (`TX_ITEMS_PER_CALL`) and read-only | Noted here |

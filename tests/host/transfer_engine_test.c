@@ -113,6 +113,8 @@ static bool swap_before_verify;     /* K811: the copy's temporary name gets an
                                      * identical file of someone else's just
                                      * before the verify reads it back */
 static uint64_t swapped_serial;     /* ... that file */
+static const char *touch_after_media_read;  /* K819: this file's time changes
+                                     * right after a read from the disk */
 
 static void fs_reset(void)
 {
@@ -132,6 +134,7 @@ static void fs_reset(void)
     corrupt_media = false;
     grows_on_read = NULL;
     swap_before_verify = false;
+    touch_after_media_read = NULL;
 }
 
 static void add_volume(const char *prefix, const char *id)
@@ -439,6 +442,10 @@ static int m_open_read_(int base, const char *rel, bool media, int *out)
         return h;
     handles[h].media = media;
     handles[h].serial = n->serial;
+    if (media && touch_after_media_read != NULL && strcmp(n->path, touch_after_media_read) == 0) {
+        n->mtime += 7;                  /* someone saves it meanwhile */
+        touch_after_media_read = NULL;
+    }
     *out = h;
     return 0;
 }
@@ -2962,6 +2969,71 @@ static void test_history(const struct te_fs *fs)
     CHECK(text_is("/src/photos/a.jpg", "AAAA") && !exists("/dst/photos/a.jpg"));
     CHECK(u.job.items[x].reason == TJ_REASON_CHANGED);
     CHECK(count_temp() == 0);
+    finish(&u);
+    finish(&r);
+
+    /* K819: across volumes, a source the move couldn't delete (or was
+     * stopped before deleting) leaves a copy. The undo removes that copy,
+     * checked, while the original is still there as it was copied; the
+     * rest moves back as usual. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    x = item_named(&r.job, "x.txt");
+    CHECK(r.e.kept_sources == 1 && exists("/src/x.txt") && exists("/dst/x.txt"));
+    CHECK(!(r.job.items[x].done & TJ_DONE_MOVED) && tj_sum(&r.job, x) != NULL);
+    memset(faults, 0, sizeof faults);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "x-text") && !exists("/dst/x.txt"));
+    CHECK(text_is("/src/photos/a.jpg", "AAAA") && !exists("/dst/photos/a.jpg"));
+    x = item_named(&u.job, "x.txt");
+    CHECK(u.job.items[x].state == TJ_DONE && (u.job.items[x].done & TJ_DONE_MOVED) &&
+          u.job.items[x].reason == TJ_REASON_NONE);
+    CHECK(count_temp() == 0 && u.job.aside == 0);
+    finish(&u);
+    finish(&r);
+    /* ... but only while the original is what was copied: changed since,
+     * it is not the job's to judge - the copy stays, and is left. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    memset(faults, 0, sizeof faults);
+    memcpy(find("/src/x.txt")->data, "edited", 6);     /* (the same size) */
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "edited") && text_is("/dst/x.txt", "x-text"));
+    CHECK(u.job.items[0].reason != TJ_REASON_NONE && u.job.aside == 0);
+    finish(&u);
+    finish(&r);
+    /* ... and the original is looked at again just before the copy goes:
+     * changed after it was hashed (the fresh review), the copy stays. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    memset(faults, 0, sizeof faults);
+    touch_after_media_read = "/src/x.txt";
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(touch_after_media_read == NULL);
+    CHECK(exists("/src/x.txt") && text_is("/dst/x.txt", "x-text"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED);
+    finish(&u);
+    finish(&r);
+    /* ... and only while the copy is what the move made. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, 1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    memset(faults, 0, sizeof faults);
+    memcpy(find("/dst/x.txt")->data, "X-TEXT", 6);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "x-text") && text_is("/dst/x.txt", "X-TEXT"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED);
     finish(&u);
     finish(&r);
     CHECK(open_handles() == 0);

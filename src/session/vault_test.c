@@ -28,6 +28,7 @@
 #include "proc/accounts.h"
 #include "proc/cred.h"
 #include "fs/vfs.h"
+#include "fs/storage.h"
 #include "fs/fat.h"
 #include "fs/storage.h"
 #include "abi/file.h"
@@ -642,12 +643,19 @@ KTEST(vault_setup_keeps_the_accounts_when_home_must_wait)
     kfree(after);
     secure_zero(recovery, sizeof recovery);
 
-    /* Back as it was: the volume closed takes the store back to memory. */
+    /* /vault unmounted while /home still waits (root's unmount, or the
+     * stick pulled): the store comes off it first (the fresh review: it
+     * named a file system that was gone). */
     if (held != NULL)
         vfs_close(held);
-    KCHECK_EQ(restart(), 0);
+    struct cred saved_cred = cred_begin_system_work();
+    KCHECK_EQ(storage_unmount(VAULT_PATH), 0);
+    cred_end_system_work(saved_cred);
     struct filesystem *store_fs = NULL;
     char m[FILE_PATH_MAX], f[FILE_PATH_MAX];
+    KCHECK(!security_store_test_get(&store_fs, m, f) || strcmp(m, VAULT_PATH) != 0);
+    /* Back as it was. */
+    KCHECK_EQ(restart(), 0);
     KCHECK(!security_store_test_get(&store_fs, m, f) || strcmp(m, VAULT_PATH) != 0);
     drop_disk(&disk);
     KCHECK(!vault_scan());

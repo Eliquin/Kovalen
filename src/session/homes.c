@@ -877,6 +877,12 @@ int homes_detach(struct filesystem *fs)
     struct cred old = become_root(&switched);
     mutex_lock(&homes_lock);
     int err = 0;
+    /* The accounts on /vault while /home waits (K822), and /vault is the
+     * one leaving (unmounted, or its stick pulled): they come off it
+     * first, or the store would name a file system that is gone (the
+     * fresh review). */
+    if (store_on_vault && fs != NULL && fs == vfs_mounted_at(VAULT_PATH))
+        store_off_vault_locked();
     if (disk == fs) {
         if (in_session) {
             err = -EBUSY;

@@ -453,6 +453,12 @@ In short:
   Not on the Legion yet: Transfers, the camera fix. Open: K760, K818-K822
   (K822 important: Keep files when /config is busy) and the rest in
   PLAN.md. Lesson: a full `make test` after each debt batch and TR step.
+- **Helium-844** (27 December 2026, on `Development`, 71e8a1d): only the
+  kernel version fix (the Helium-843 merge had left two lines in
+  kernel-version.txt, which broke the release build). The owner got the
+  signed release ISO of 71e8a1d. Next: the critical debt batch on
+  wip/debt-crit6 (K822, K498 fail closed, K811, K819), then a full
+  `make test`.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

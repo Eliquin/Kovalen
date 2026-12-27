@@ -456,6 +456,10 @@ FILE_SYSCALL(sys_file_beneath)
          (a4 & ~(uint64_t)((FILE_OPEN_FLAGS & ~FILE_UNNAMED) | FILE_SAME_AS)) ||
          !(a4 & (FILE_READ | FILE_WRITE))))
         return -EINVAL;
+    /* FILE_SAME_AS only opens what is there: nothing made or emptied on
+     * the way to an -ESTALE (the fresh review). */
+    if (same_as && (a4 & (FILE_CREATE | FILE_TRUNCATE | FILE_EXCLUSIVE)))
+        return -EINVAL;
     if ((op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS) && a5 > 1)
         return -EINVAL;
     if ((op == FILE_BENEATH_SYMLINK && a4 == 0) || (op == FILE_BENEATH_READLINK && (a4 == 0 || a5 == 0)) ||

@@ -174,7 +174,8 @@ struct file_replace_expect {
  *            FILE_SAME_AS in a, b = the handle of an open file: the file
  *            reached must be that very file (same file system, same
  *            file), else -ESTALE and nothing stays open (K811: a check
- *            reads back what it wrote, not whatever holds the name now)
+ *            reads back what it wrote, not whatever holds the name now);
+ *            not with FILE_CREATE, FILE_TRUNCATE or FILE_EXCLUSIVE (-EINVAL)
  *                                                          -> a handle
  *   STAT     a = struct file_info *, b = 1 follow / 0 not  -> 0
  *   MKDIR    a = b = 0                                     -> 0
