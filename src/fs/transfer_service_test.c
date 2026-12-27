@@ -22,6 +22,7 @@
 #include "input/input.h"
 #include "proc/port.h"
 #include "lib/kprintf.h"
+#include "lib/errno.h"
 #include "sched/thread.h"
 #include "lib/string.h"
 
@@ -99,7 +100,7 @@ static void count_transferk(int *alive, int *all)
  * and its memory in whatever ran next (the full test's process and page
  * counts caught it). Killed right after transferk came up, the old ping
  * was 2 s away: the 500 ms limit fails it every time. */
-KTEST(the_desktops_transferk_ends_at_once_when_the_desktop_is_killed)
+KTEST(the_desktops_transferk_ends_with_the_desktop_and_pins_no_file)
 {
     int alive, all;
     count_transferk(&alive, &all);
@@ -123,6 +124,17 @@ KTEST(the_desktops_transferk_ends_at_once_when_the_desktop_is_killed)
     }
     KCHECK(up);
     thread_sleep_ms(100);                   /* past tell_desktop, into its wait */
+
+    /* It holds nothing open in its journal folder: an open file there
+     * pinned /config, so Keep files couldn't move it onto the encrypted
+     * volume (K822). The disks refuse to delete an open file (-EBUSY):
+     * the lock file it used to hold for life is either not there or can
+     * go. */
+    int gone = vfs_unlink("/config/transfers/.lock");
+    KCHECK(gone == 0 || gone == -ENOENT);
+    /* Still one per person: a second one of the same account stops (3). */
+    const char *second[] = { "transferk" };
+    KCHECK_EQ(run_as(second, 1, CRED_ROOT, 20000), 3);
 
     process_kill(desktop);
     int code = -1;

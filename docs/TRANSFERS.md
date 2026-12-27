@@ -454,9 +454,14 @@ desktop ended, however it ended), so a crashed desktop's transferk
 makes way for the next one's at once. (Until 27 December 2026 it pinged
 every 2 seconds; the stray transferk that left behind for up to 2 s
 showed in the full test's process and memory counts.) One
-transferk per journal folder: it holds a lock on `.lock` there for its
-whole life (the lock goes with the program), and a second one stops at
-once (exit 3).
+transferk per person: at start it looks at the process list, and if a
+running transferk from the boot image of the same account has a lower
+process id, it stops (exit 3). It holds no file open while idle: a lock
+file held for life pinned /config, so Keep files could not move /home
+and /config onto the encrypted volume (found by the full test, 27
+December 2026; K822). Test mode (`--test-port`, its own `--config`
+folder) keeps the folder lock `.lock`, and a second one there stops
+(exit 3).
 
 **Who may ask.** Every message is checked by who the kernel says sent it
 (K1, `SYS_PORT_RECEIVE_WHO`), never by what the message says:

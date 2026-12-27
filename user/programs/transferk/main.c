@@ -48,7 +48,7 @@ struct os_state {
     char    dir[FILE_PATH_MAX];         /* the journals                     */
     char    trash[FILE_PATH_MAX];       /* "" without one                   */
     mutex_t lock;
-    int     instance;                   /* the folder's .lock, held for life */
+    int     instance;                   /* test mode: the folder's .lock, held for life; else -1 */
 };
 
 static struct os_state st;
@@ -408,7 +408,34 @@ static const struct ts_os the_os = {
 
 /* -------------------------------------------------------------- set up -- */
 
-static int set_up(const char *dir, const char *trash)
+/* Is another transferk of this account already serving (normal mode)?
+ * The one with the lowest process id serves; any later one stops (3).
+ * Only running programs from the boot image (/bin/transferk) count: an
+ * installed program that calls itself transferk can't block the real one.
+ * Why not a lock file held open for life, as in test mode: an open file
+ * under /config pins it, and Keep files could then not move /home and
+ * /config onto the encrypted volume (the full test, 27 December 2026:
+ * "busy now", and the accounts of that session were lost; K822). */
+static bool another_transferk(uint32_t uid)
+{
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long n = process_list(list, PROCESS_LIST_MAX);
+    if (n < 0)
+        return false;                   /* can't tell: serve (the desktop starts one) */
+    int64_t me = getpid();
+    for (long i = 0; i < n && i < PROCESS_LIST_MAX; i++) {
+        const struct process_entry *e = &list[i];
+        if (e->pid != me && e->pid < me && e->uid == uid &&
+            e->state == PROCESS_ENTRY_RUNNING && (e->flags & PROCESS_ENTRY_SYSTEM) != 0 &&
+            strncmp(e->name, "transferk", sizeof e->name) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* `file_lock`: the folder's .lock held for life (test mode and the
+ * selftest, each on a folder of its own); else the process rule above. */
+static int set_up(const char *dir, const char *trash, bool file_lock)
 {
     memset(&st, 0, sizeof st);         /* an all-zero mutex is unlocked */
     st.instance = -1;
@@ -420,18 +447,21 @@ static int set_up(const char *dir, const char *trash)
         return err;
     /* One transferk per journal folder: two would resume the same jobs.
      * The lock goes with the program (its handle closes at the end), so a
-     * crashed one never blocks the next. */
-    char lock_path[FILE_PATH_MAX];
-    if (snprintf(lock_path, sizeof lock_path, "%s/.lock", st.dir) >= (int)sizeof lock_path)
-        return -ENAMETOOLONG;
-    st.instance = file_open(lock_path, FILE_WRITE | FILE_CREATE | FILE_NOFOLLOW);
-    if (st.instance < 0)
-        return st.instance;
-    err = file_lock_try(st.instance, FILE_LOCK_EXCLUSIVE, 0, 0);
-    if (err < 0) {
-        handle_close(st.instance);
-        st.instance = -1;
-        return err == -EAGAIN ? -EBUSY : err;
+     * crashed one never blocks the next. In normal mode the process rule
+     * does this (another_transferk), and nothing is held open. */
+    if (file_lock) {
+        char lock_path[FILE_PATH_MAX];
+        if (snprintf(lock_path, sizeof lock_path, "%s/.lock", st.dir) >= (int)sizeof lock_path)
+            return -ENAMETOOLONG;
+        st.instance = file_open(lock_path, FILE_WRITE | FILE_CREATE | FILE_NOFOLLOW);
+        if (st.instance < 0)
+            return st.instance;
+        err = file_lock_try(st.instance, FILE_LOCK_EXCLUSIVE, 0, 0);
+        if (err < 0) {
+            handle_close(st.instance);
+            st.instance = -1;
+            return err == -EAGAIN ? -EBUSY : err;
+        }
     }
     /* The Trash for replaced files (owner's choice); without one (no
      * home: a test account) a replace replaces in one step. */
@@ -686,7 +716,7 @@ static int selftest(void)
      * of the person's is touched. */
     char trash[FILE_PATH_MAX], trash_files[FILE_PATH_MAX];
     snprintf(trash, sizeof trash, "%s/Trash", root);
-    CHECK(set_up(cfg, trash) == 0 && strcmp(st.trash, trash) == 0, "set up");
+    CHECK(set_up(cfg, trash, true) == 0 && strcmp(st.trash, trash) == 0, "set up");
     CHECK(trash_files_folder(trash, trash_files) == 0, "a Trash");
 
     struct account_entry me;
@@ -820,7 +850,8 @@ static int selftest(void)
     ts_stop(&s);
     handle_close(svc);
     handle_close(mine);
-    handle_close(st.instance);
+    if (st.instance >= 0)
+        handle_close(st.instance);
     struct op_report report = { 0 };
     (void)delete_tree(root, &report, NULL);
     printf("transferk selftest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
@@ -854,8 +885,10 @@ int main(int argc, char **argv)
     }
     struct account_entry me;
     int err = identity(&me);
+    if (err == 0 && test_name == NULL && another_transferk(me.uid))
+        err = -EBUSY;
     if (err == 0)
-        err = set_up(config, trash);
+        err = set_up(config, trash, test_name != NULL);
     if (err == -EBUSY) {
         program_log(LOG_INFO, "transferk: another transferk serves %s", config);
         return 3;

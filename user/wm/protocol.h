@@ -1426,7 +1426,7 @@ _Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
  * transferk watches the desktop's port for its hang-up (HANDLE_HUNG_UP)
  * and stops at once when the desktop is gone: the session is over. A
  * WM_TRANSFER_PORT without a port is ignored.
- * One transferk per person: it holds a lock on its journal folder.
+ * One transferk per person: a later one of the same account stops (3).
  * WM_TRANSFER_SHOW (TR4): Files' "N wait for you" opens the Transfers
  * window the desktop starts (the window it trusts by pid); it only shows
  * a window the person can close, so any of the person's programs may
