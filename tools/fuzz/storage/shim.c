@@ -239,6 +239,19 @@ int block_read(struct block_device *dev, uint64_t lba, size_t count, void *buffe
     return 0;
 }
 
+/* A file's data (block.h, K4): the kernel reads it around its cache for
+ * a FILE_FROM_MEDIA file. The fuzzer has no cache and never sets that
+ * mode, so it is block_read, and nothing reads "from the media". */
+int block_read_file_data(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    return block_read(dev, lba, count, buffer);
+}
+
+bool block_reading_from_media(void)
+{
+    return false;
+}
+
 int block_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
 {
     int err = check_range(dev, lba, count);
