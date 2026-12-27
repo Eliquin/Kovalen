@@ -256,6 +256,22 @@ long __kv_raw5(long n, long a1, long a2, long a3, long a4, long a5)
     }
 }
 
+/* get_robust_list (K234) lives in musl's src/thread (it needs musl's
+ * private thread structure, which this build doesn't have): the same
+ * contract here - another thread ESRCH, a NULL pointer EFAULT, else a
+ * thread's own list head (three words, as musl's) and its size. */
+static __thread void *fuzz_robust_head[3];
+hidden long __kv_get_robust_list(long tid, void **head, size_t *length)
+{
+    if (tid != 0)
+        return -3;                      /* KE_SRCH */
+    if (!head || !length)
+        return -14;                     /* KE_FAULT */
+    *head = (void *)fuzz_robust_head;
+    *length = sizeof fuzz_robust_head;
+    return 0;
+}
+
 long __kv_block(long n, long a, long b, long c, long d, long e)
 {
     return __kv_raw5(n, a, b, c, d, e);
