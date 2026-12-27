@@ -15,6 +15,25 @@
  * WHEN IT ENDS: when the socket is freed - for TCP after the closing
  * handshake and TIME_WAIT, so a connection's last bytes are counted.
  *
+ * AN UNCONNECTED UDP SOCKET'S PEERS (K409; abi/net.h NET_CONN_LOG2): a
+ * DNS client or a server talks to many machines through one socket, so
+ * one record would hide all but one of them. Each peer it sends to or
+ * hears from gets its own counts - bytes and datagrams each way, its
+ * first and last datagram - in a table made at the socket's first
+ * unconnected datagram (struct netlog_peers, about 3.6 KiB, charged to
+ * the system's socket memory; none for TCP or a connected socket). The
+ * first NET_CONN_PEERS_MAX peers are kept apart; every peer after them
+ * is counted in one "other peers" entry, so a flood of datagrams from
+ * forged sources costs one table, never more (and the log's ring its
+ * NET_CONN_LOG_MAX records on top). The last peer found is looked at
+ * first: a socket that talks to one server pays one compare a datagram.
+ * Without memory for the table the socket says so (NET_CONN_PEERS_
+ * UNTRACKED) and keeps its whole-socket counts. At its end the socket
+ * leaves its version 1 record and one record per peer in the ring;
+ * NET_CONN_LOG shows the first, NET_CONN_LOG2 the others. A socket
+ * connected later shows as one record from then on (its peers' counts
+ * stop growing; the connected peer is its remote end).
+ *
  * WHO SEES WHAT (as the power kit's energy per program): root every
  * account's; anyone else only their own account's. Where a program
  * talks is as private as what it runs.
@@ -95,6 +114,7 @@ struct net_conn_record;
 #define NETLOG_APPS         64      /* apps with an entry of their own   */
 
 struct net_app_usage;
+struct netlog_peers;
 
 /* In every struct sock (inet.h): whose it is. born_ms 0: no program's. */
 struct netlog_tag {
@@ -103,6 +123,11 @@ struct netlog_tag {
     char     program[NETLOG_PROGRAM_MAX];
     char     app[NETLOG_APP_MAX];
     uint16_t app_slot;          /* its app's entry (when born_ms isn't 0)  */
+    /* K409, UDP (inet_lock): datagrams each way, and the peers of its
+     * unconnected use (NULL until the first; see above). */
+    bool     peers_untracked;   /* no memory for the table                 */
+    uint64_t datagrams_in, datagrams_out;
+    struct netlog_peers *peers;
 };
 
 /* socket.c: the calling process holds `s` now (its handle was just
@@ -112,10 +137,17 @@ void netlog_socket_owned(struct sock *s);
  * is); a program's socket leaves its record in the ring. */
 void netlog_socket_gone(struct sock *s);
 
-/* NET_CONN_LOG: the records the caller may see, ended (oldest first) then
- * open, into `out` (kernel memory, up to `max`); returns how many there
- * are to see, or -ENOMEM. */
-long netlog_collect(struct net_conn_record *out, size_t max);
+/* udp.c (inet_lock held): `s` sent `bytes` to, or received them from
+ * (`in`), address:port while not connected. Nothing for the kernel's own
+ * sockets. Counts the datagram for the socket and for its peer. */
+void netlog_udp_datagram(struct sock *s, uint32_t address, uint16_t port, size_t bytes,
+                         bool in);
+
+/* NET_CONN_LOG (`version` 1: struct net_conn_record) and NET_CONN_LOG2
+ * (2: struct net_conn_record_v2): the records the caller may see, ended
+ * (oldest first) then open, into `out` (kernel memory, up to `max`);
+ * returns how many there are to see, or -ENOMEM. */
+long netlog_collect(void *out, size_t max, int version);
 
 /* Tests: how many records have been written to the ring since boot. */
 uint64_t netlog_test_written(void);

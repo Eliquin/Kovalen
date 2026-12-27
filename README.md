@@ -602,7 +602,7 @@ laptop.
   Every change, profile change and refusal is in the security log
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
-  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
+  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm`, `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `acpi`, `mount`, `umount`, `format`, `fsck`, `keymap`,
   `input`, `log`, `crash`, `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the

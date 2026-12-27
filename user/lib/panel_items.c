@@ -36,6 +36,9 @@ static const struct panel_item_info items[PANEL_ITEM_COUNT] = {
                               PANEL_END, true },
     [PANEL_ITEM_DESKTOP]  = { "desktop", "Show desktop", "The thin strip at the far end",
                               PANEL_END, true },
+    [PANEL_ITEM_TRANSFERS] = { "transfers", "Transfers",
+                               "Copies, moves and deletes while they run; opens their window",
+                               PANEL_END, true },
 };
 
 /* The default order (left to right) of each zone. */
@@ -43,7 +46,8 @@ static const uint8_t default_start[] = { PANEL_ITEM_APPS, PANEL_ITEM_WINDOWS };
 static const uint8_t default_centre[] = { PANEL_ITEM_CLOCK };
 static const uint8_t default_end[] = {
     PANEL_ITEM_TRAY, PANEL_ITEM_KEYBOARD, PANEL_ITEM_POWER, PANEL_ITEM_BATTERY,
-    PANEL_ITEM_NETWORK, PANEL_ITEM_VOLUME, PANEL_ITEM_BELL, PANEL_ITEM_DESKTOP,
+    PANEL_ITEM_NETWORK, PANEL_ITEM_VOLUME, PANEL_ITEM_TRANSFERS, PANEL_ITEM_BELL,
+    PANEL_ITEM_DESKTOP,
 };
 _Static_assert(sizeof default_start + sizeof default_centre + sizeof default_end ==
                PANEL_ITEM_COUNT, "every item in a default zone");
@@ -89,12 +93,38 @@ static void take(struct panel_items *p, bool *placed, enum panel_zone zone, cons
     }
 }
 
+static const struct { const uint8_t *list; size_t n; } defaults[PANEL_ZONES] = {
+    { default_start, sizeof default_start }, { default_centre, sizeof default_centre },
+    { default_end, sizeof default_end },
+};
+
+/* An item the saved lists don't name (a new one, TR3's "transfers"): in
+ * its own zone, before the first item that follows it there by default
+ * (the bell, for transfers) - or at the zone's end if none does. */
+static void place_new(struct panel_items *p, int item)
+{
+    enum panel_zone z = items[item].zone;
+    const uint8_t *list = defaults[z].list;
+    size_t n = defaults[z].n, at = n;
+    for (size_t i = 0; i < n; i++)
+        if (list[i] == item)
+            at = i;
+    int before = p->count[z];
+    for (size_t i = at + 1; i < n && before == p->count[z]; i++)
+        for (int k = 0; k < p->count[z]; k++)
+            if (p->order[z][k] == list[i]) {
+                before = k;
+                break;
+            }
+    memmove(&p->order[z][before + 1], &p->order[z][before],
+            (size_t)(p->count[z] - before));
+    p->order[z][before] = (uint8_t)item;
+    p->count[z]++;
+}
+
 static void take_default(struct panel_items *p, bool *placed, enum panel_zone zone)
 {
-    static const struct { const uint8_t *list; size_t n; } d[PANEL_ZONES] = {
-        { default_start, sizeof default_start }, { default_centre, sizeof default_centre },
-        { default_end, sizeof default_end },
-    };
+    const typeof(defaults[0]) *d = defaults;
     for (size_t i = 0; i < d[zone].n; i++) {
         uint8_t item = d[zone].list[i];
         if (!placed[item]) {
@@ -119,8 +149,7 @@ void panel_items_read(struct panel_items *p, const char *start, const char *cent
     /* Anything still nowhere: the end of its own zone. */
     for (int i = 0; i < PANEL_ITEM_COUNT; i++)
         if (!placed[i]) {
-            enum panel_zone z = items[i].zone;
-            p->order[z][p->count[z]++] = (uint8_t)i;
+            place_new(p, i);
             placed[i] = true;
         }
     if (hidden != NULL) {

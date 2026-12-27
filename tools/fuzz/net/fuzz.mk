@@ -90,7 +90,10 @@ FUZZ_NET_APPCONF_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_APPCONF))
 # but for KOVALEN_HOST_FUZZ (kovalen_syscall.h): its kernel calls go to
 # fuzz_musl.c's made-up kernel. Only its own target links it.
 FUZZ_NET_MUSL_DIR   := user/musl/overlay/src/kovalen
-FUZZ_NET_MUSL       := $(wildcard $(FUZZ_NET_MUSL_DIR)/*.c)
+# dns.c (K720) is left out: it is glue for musl's own resolver and
+# includes musl's private headers (network/lookup.h), which this build
+# does not have; fuzz_musl.c never reaches it.
+FUZZ_NET_MUSL       := $(filter-out $(FUZZ_NET_MUSL_DIR)/dns.c,$(wildcard $(FUZZ_NET_MUSL_DIR)/*.c))
 FUZZ_NET_MUSL_OBJS  := $(patsubst user/%.c,$(FUZZ_NET_OUT)/user/%.o,$(FUZZ_NET_MUSL))
 FUZZ_NET_MUSL_FLAGS := -DKOVALEN_HOST_FUZZ -I $(FUZZ_NET_MUSL_DIR) -I user/musl/overlay/src/internal
 FUZZ_NET_SHIM_OBJ   := $(FUZZ_NET_OUT)/shim.o

@@ -97,6 +97,10 @@ struct fs_ops {
      * it without that lock - a long read of /dev/urandom then never holds
      * up /dev/null, /dev/zero or a lookup in /dev (K649). */
     bool read_without_lock;
+    /* true: its file reads take their data through block_read_file_data
+     * (block.h), so FILE_FROM_MEDIA works (K4). A file system on a disk
+     * without it refuses that flag (-ENOSYS); one in RAM needs none. */
+    bool reads_from_media;
     long (*write)(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
     int  (*truncate)(struct vfs_file *file, uint64_t size);
     /* Next directory entry after *cookie (0 = start), skipping "." and
@@ -309,6 +313,10 @@ int  vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
                       struct vfs_file **out);
 int  vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
                       struct file_info *out);
+/* The same with every time to the nanosecond (struct file_details, as
+ * FILE_TIMES_STAT gives them): what a copy compares a file by. */
+int  vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
+                         struct file_details *out);
 /*
  * PLACES, for an agent's folder grants (security/agents.c): where a path
  * really is - the file system and the path inside it, links followed,
@@ -331,6 +339,26 @@ int  vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_
  * followed (a link goes itself). The base itself: -EBUSY. */
 int  vfs_unlink_beneath(struct vfs_file *base, const char *path);
 int  vfs_rmdir_beneath(struct vfs_file *base, const char *path);
+/* A folder made below `base` (K3), as vfs_mkdir does (the last part is
+ * never followed: a link there is -EEXIST). */
+int  vfs_mkdir_beneath(struct vfs_file *base, const char *path);
+/* A rename (replace false) or vfs_replace_ex (replace true) with both
+ * names below `base`, the places decided as for vfs_open_beneath and
+ * neither last part followed: for a replace, a link as `to` is -ELOOP
+ * (FILE_REPLACE_NOFOLLOW); `expect` (replace only) as FILE_REPLACE_EXPECT.
+ * Each name is checked again under the volume's lock with the change.
+ * The base itself, on either side: -EBUSY (K3, docs/TRANSFERS.md). */
+/* K3's links and modes (the transfer engine copies a link as a link and
+ * a file's permissions): make a link `path` -> `target`, read the target
+ * of the link `path` (into FILE_PATH_MAX bytes; the length, as
+ * vfs_readlink), set the mode of `path` - each below `base`, its last
+ * part never followed (chmod on a link: -ELOOP). The checks are
+ * vfs_symlink's, vfs_readlink's and vfs_chmod's. */
+int  vfs_symlink_beneath(struct vfs_file *base, const char *path, const char *target);
+int  vfs_readlink_beneath(struct vfs_file *base, const char *path, char *out);
+int  vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode);
+int  vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
+                        bool replace, const struct file_replace_expect *expect);
 /* For the tests: `fn(arg)` runs inside every confined lookup between its
  * walk and its operation, with no lock held (NULL: none) - to race it. */
 void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);
@@ -448,6 +476,11 @@ int  vfs_rename(const char *from, const char *to);
  * replaced. Permissions: those of renaming `from`, and of deleting `to`.
  * -ENOSYS where the file system has no replace. */
 int  vfs_replace(const char *from, const char *to);
+/* The same with SYS_FILE_REPLACE's flags (FILE_REPLACE_*, abi/syscall.h):
+ * NOFOLLOW refuses a link as `to` (-ELOOP); EXPECT replaces only while
+ * `to` is the file `expect` describes (-ESTALE). flags 0 is vfs_replace. */
+int  vfs_replace_ex(const char *from, const char *to, uint32_t flags,
+                    const struct file_replace_expect *expect);
 /* A saver's whole job, for the kernel's own files (the time zone, the
  * firewall's rules): `size` bytes of `data` into a new file next to
  * `path` (path + ".new"), synced (vfs_file_sync), then vfs_replace over

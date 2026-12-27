@@ -1,0 +1,772 @@
+/*
+ * transfertest - the transfer engine on Kovalen's real file systems
+ * (user/transfer; docs/TRANSFERS.md section 8). The host test proves
+ * the engine's rules on an in-memory disk; this proves its disk side
+ * (engine_kovalen.c) on the kernel: the confined calls (K3), Replace
+ * with EXPECT (K2), the verify read-back from the disk (K4), times to
+ * the nanosecond, permissions, links, the reader thread, the journal
+ * file and a resume from it.
+ *
+ *   transfertest [VOLUME]   jobs inside /tmp (RAM), and when VOLUME is
+ *                           given (the test disk, FAT32) between the two:
+ *                           a copy with verify, a move across volumes,
+ *                           FAT's rules.
+ *   transfertest bench      the engine's speed in /tmp, next to a plain
+ *                           copy loop doing the same work (the same
+ *                           buffer size, a sync per file): one big file
+ *                           with and without verify, many small files,
+ *                           a move by rename, a delete. Lines "transfer
+ *                           bench LABEL VALUE UNIT"; the kernel bench
+ *                           fs.transfer reports them (docs/BENCHMARKS.md).
+ *
+ * Exit code = number of failures (0 = all passed). The kernel test
+ * transfer_engine_works_on_ram_and_fat runs it.
+ */
+#include "kovalen.h"
+#include "fileops/fileops.h"
+#include "transfer/engine.h"
+#include "transfer/engine_kovalen.h"
+#include "transfer/journal.h"
+#include "transfer/client.h"
+
+static int failures;
+
+#define CHECK(c) do {                                                         \
+    if (!(c)) {                                                               \
+        failures++;                                                           \
+        printf("transfertest: line %d: FAILED: %s\n", __LINE__, #c);          \
+    }                                                                         \
+} while (0)
+
+static char root[FILE_PATH_MAX];        /* this run's folder in /tmp        */
+
+static void put(const char *path, const char *text)
+{
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    if (h < 0)
+        return;
+    CHECK(file_write(h, text, strlen(text)) == (long)strlen(text));
+    handle_close(h);
+}
+
+/* Is `path` a file holding exactly `text`? */
+static bool holds(const char *path, const char *text)
+{
+    char buf[256];
+    int h = file_open(path, FILE_READ | FILE_NOFOLLOW);
+    if (h < 0)
+        return false;
+    long n = file_read(h, buf, sizeof buf - 1);
+    handle_close(h);
+    if (n < 0)
+        return false;
+    buf[n] = '\0';
+    return strcmp(buf, text) == 0;
+}
+
+static bool there(const char *path)
+{
+    struct file_info info;
+    return file_lstat(path, &info) == 0;
+}
+
+static void set_time(const char *path, int64_t s, uint32_t ns)
+{
+    struct file_times t = { .modified = s, .modified_ns = ns, .accessed_ns = FILE_TIME_OMIT };
+    CHECK(syscall4(SYS_FILE_TIMES, FILE_TIMES_SET, path, &t, 0) == 0);
+}
+
+static struct file_times times_of(const char *path)
+{
+    struct file_times t = { 0 };
+    syscall4(SYS_FILE_TIMES, FILE_TIMES_GET, path, &t, FILE_TIMES_NOFOLLOW);
+    return t;
+}
+
+/* Remove a tree this test made (deepest first). */
+static void wipe(const char *path)
+{
+    struct file_info info;
+    if (file_lstat(path, &info) < 0)
+        return;
+    if (info.type != FILE_TYPE_DIR) {
+        file_delete(path);
+        return;
+    }
+    int d = file_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
+    if (d >= 0) {
+        struct file_entry e;
+        char child[FILE_PATH_MAX];
+        while (dir_read(d, &e) > 0) {
+            if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0)
+                continue;
+            snprintf(child, sizeof child, "%s/%s", path, e.name);
+            wipe(child);
+        }
+        handle_close(d);
+    }
+    dir_delete(path);
+}
+
+static void p(char *out, const char *a, const char *b)
+{
+    snprintf(out, FILE_PATH_MAX, "%s/%s", a, b);
+}
+
+/* A source tree: tree/a.txt, tree/sub/b.txt, tree/link -> a.txt. */
+static void make_tree(const char *at)
+{
+    char x[FILE_PATH_MAX];
+    CHECK(dir_create(at) == 0);
+    p(x, at, "a.txt");
+    put(x, "alpha");
+    set_time(x, 1700000000, 123456789);
+    file_chmod(x, 0640);
+    p(x, at, "sub");
+    CHECK(dir_create(x) == 0);
+    p(x, at, "sub/b.txt");
+    put(x, "bravo-bravo");
+    p(x, at, "link");
+    file_symlink("a.txt", x);
+}
+
+struct job {
+    struct tj_job j;
+    struct te_kovalen k;
+    struct te_engine e;
+};
+
+static int job_start(struct job *b, enum tj_op op, enum tj_conflict rule, uint32_t flags,
+                     const char *source, const char *dest, const char *trash)
+{
+    char journal[FILE_PATH_MAX];
+    p(journal, root, "job.ktj");
+    file_delete(journal);
+    memset(b, 0, sizeof *b);
+    int err = te_kovalen_init(&b->k, journal, trash);
+    if (err == 0)
+        err = tj_init(&b->j, op, rule, flags, 1, dest, true);
+    if (err == 0)
+        err = tj_add_source(&b->j, source);
+    if (err == 0)
+        err = te_open(&b->e, &b->j, &b->k.fs);
+    return err;
+}
+
+static void job_end(struct job *b)
+{
+    te_close(&b->e);
+    te_kovalen_free(&b->k);
+    tj_free(&b->j);
+}
+
+/* A copy inside one volume, verified: data, times to the nanosecond,
+ * permissions, links, no .kpart left. */
+static void test_copy(const char *src_vol, const char *dst_vol, bool unix_names)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    p(src, src_vol, "tt-src");
+    p(dst, dst_vol, "tt-dst");
+    wipe(src);
+    wipe(dst);
+    make_tree(src);
+    CHECK(dir_create(dst) == 0);
+    struct job b;
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, TJ_VERIFY, src, dst, NULL) == 0);
+    enum te_result r = te_run(&b.e);
+    if (unix_names) {
+        CHECK(r == TE_FINISHED);
+    } else {
+        /* FAT keeps no links: the link waits for the person, the rest is done. */
+        CHECK(r == TE_WAITING_FOR_YOU && b.j.aside == 1);
+    }
+    p(x, dst, "tt-src/a.txt");
+    CHECK(holds(x, "alpha"));
+    struct file_times t = times_of(x);
+    if (unix_names) {
+        CHECK(t.modified == 1700000000 && t.modified_ns == 123456789);
+        struct file_info info;
+        CHECK(file_lstat(x, &info) == 0 && (info.mode & 0777) == 0640);
+        p(x, dst, "tt-src/link");
+        char target[64];
+        CHECK(file_readlink(x, target, sizeof target) == 5 && strcmp(target, "a.txt") == 0);
+    } else {
+        CHECK(t.modified == 1700000000);                /* 2-second steps */
+    }
+    p(x, dst, "tt-src/sub/b.txt");
+    CHECK(holds(x, "bravo-bravo"));
+    p(x, src, "a.txt");
+    CHECK(holds(x, "alpha"));                           /* a copy keeps its source */
+    CHECK(b.e.progress.bytes_done == 5 + 11);
+    job_end(&b);
+    wipe(src);
+    wipe(dst);
+}
+
+/* A move: one rename on one volume; copied, verified and deleted across. */
+static void test_move(const char *src_vol, const char *dst_vol)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    p(src, src_vol, "tt-msrc");
+    p(dst, dst_vol, "tt-mdst");
+    wipe(src);
+    wipe(dst);
+    CHECK(dir_create(src) == 0);
+    p(x, src, "f.txt");
+    put(x, "moved text");
+    p(x, src, "inner");
+    CHECK(dir_create(x) == 0);
+    p(x, src, "inner/g.txt");
+    put(x, "g");
+    CHECK(dir_create(dst) == 0);
+    struct job b;
+    CHECK(job_start(&b, TJ_MOVE, TJ_ASK, 0, src, dst, NULL) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    CHECK(!there(src));
+    p(x, dst, "tt-msrc/f.txt");
+    CHECK(holds(x, "moved text"));
+    p(x, dst, "tt-msrc/inner/g.txt");
+    CHECK(holds(x, "g"));
+    CHECK(b.e.kept_sources == 0);
+    job_end(&b);
+    wipe(dst);
+}
+
+/* A conflict waits; Replace then puts the old file in the Trash (or,
+ * without one, replaces it in one step with EXPECT). */
+static void test_conflict(bool with_trash)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX], trash[FILE_PATH_MAX];
+    p(src, root, "c-src");
+    p(dst, root, "c-dst");
+    p(trash, root, "Trash");
+    wipe(src);
+    wipe(dst);
+    wipe(trash);
+    CHECK(dir_create(src) == 0);
+    CHECK(dir_create(dst) == 0);
+    p(x, src, "same.txt");
+    put(x, "new");
+    p(x, dst, "same.txt");
+    put(x, "old");
+    if (with_trash)
+        CHECK(trash_prepare(trash) == 0);
+    p(x, src, "same.txt");
+    struct job b;
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, 0, x, dst, with_trash ? trash : NULL) == 0);
+    CHECK(te_run(&b.e) == TE_WAITING_FOR_YOU && b.j.aside == 1);
+    CHECK(b.j.items[0].reason == TJ_REASON_CONFLICT && b.j.items[0].seen_size == 3);
+    p(x, dst, "same.txt");
+    CHECK(holds(x, "old"));
+    CHECK(tj_set_decision(&b.j, 0, TJ_DECIDE_REPLACE) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    CHECK(holds(x, "new"));
+    if (with_trash) {
+        /* TR5: the old file is in the Trash under its real name, noted as
+         * coming from there, and the job keeps that name (its `old`). */
+        char files[FILE_PATH_MAX], old[FILE_PATH_MAX], origin[FILE_PATH_MAX];
+        CHECK(tj_old_name(&b.j, 0) != NULL && strcmp(tj_old_name(&b.j, 0), "same.txt") == 0);
+        CHECK(trash_files_folder(trash, files) == 0);
+        p(old, files, "same.txt");
+        CHECK(holds(old, "old"));
+        CHECK(trash_origin(trash, "same.txt", origin) == 0 && strcmp(origin, x) == 0);
+        CHECK(tj_sum(&b.j, 0) != NULL);
+    } else {
+        CHECK(tj_old_name(&b.j, 0) == NULL);
+    }
+    job_end(&b);
+
+    /* A file changed after the person saw it: asked again, never lost. */
+    put(x, "old again");
+    p(x, src, "same.txt");
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, 0, x, dst, with_trash ? trash : NULL) == 0);
+    CHECK(te_run(&b.e) == TE_WAITING_FOR_YOU);
+    p(x, dst, "same.txt");
+    put(x, "changed meanwhile");
+    CHECK(tj_set_decision(&b.j, 0, TJ_DECIDE_REPLACE) == 0);
+    CHECK(te_run(&b.e) == TE_WAITING_FOR_YOU);
+    CHECK(holds(x, "changed meanwhile"));
+    job_end(&b);
+    wipe(src);
+    wipe(dst);
+    wipe(trash);
+}
+
+/* A job of several sources into `dest` (`as`: each one's name there, or
+ * NULL), with the Trash at `trash`. */
+static int job_start_many(struct job *b, enum tj_op op, enum tj_conflict rule, uint32_t flags,
+                          const char *const *sources, const char *const *as, const char *dest,
+                          const char *trash)
+{
+    char journal[FILE_PATH_MAX];
+    p(journal, root, "job.ktj");
+    file_delete(journal);
+    memset(b, 0, sizeof *b);
+    int err = te_kovalen_init(&b->k, journal, trash);
+    if (err == 0)
+        err = tj_init(&b->j, op, rule, flags, 1, dest, true);
+    for (int i = 0; err == 0 && sources[i] != NULL; i++)
+        err = tj_add_source(&b->j, sources[i]);
+    for (int i = 0; err == 0 && as != NULL && sources[i] != NULL; i++)
+        if (as[i] != NULL)
+            err = tj_set_source_name(&b->j, (uint32_t)i, as[i]);
+    if (err == 0)
+        err = te_open(&b->e, &b->j, &b->k.fs);
+    return err;
+}
+
+/* TR4: Move to Trash (from `vol` into a Trash in RAM: a rename on one
+ * volume, a verified copy then the original deleted from another), each
+ * with its note as trash.c writes it; Restore under the old name; Empty
+ * Trash with the notes, an orphan note swept (docs/TRANSFERS.md 14). */
+static void test_trash(const char *vol)
+{
+    char src[FILE_PATH_MAX], trash[FILE_PATH_MAX], files[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    char tree[FILE_PATH_MAX], note[FILE_PATH_MAX], origin[FILE_PATH_MAX];
+    p(src, vol, "t-src");
+    p(trash, root, "Trash");
+    wipe(src);
+    wipe(trash);
+    CHECK(dir_create(src) == 0);
+    CHECK(trash_prepare(trash) == 0);
+    CHECK(trash_files_folder(trash, files) == 0);
+    p(tree, src, "tree");
+    CHECK(dir_create(tree) == 0);
+    p(x, tree, "a.txt");
+    put(x, "alpha");
+    p(x, tree, "sub");
+    CHECK(dir_create(x) == 0);
+    p(x, tree, "sub/b.txt");
+    put(x, "bravo-bravo");
+    p(note, src, "note.txt");
+    put(note, "n");
+    p(x, files, "note.txt");
+    put(x, "an older note.txt");                /* the Trash has the name */
+    CHECK(trash_note(trash, "note.txt", "/elsewhere/note.txt") == 0);
+
+    struct job b;
+    const char *const in[] = { tree, note, NULL };
+    CHECK(job_start_many(&b, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, in, NULL, files, trash) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    CHECK(!there(tree) && !there(note));
+    p(x, files, "tree/sub/b.txt");
+    CHECK(holds(x, "bravo-bravo"));
+    p(x, files, "note (2).txt");
+    CHECK(holds(x, "n"));
+    CHECK(trash_origin(trash, "tree", origin) == 0 && strcmp(origin, tree) == 0);
+    CHECK(trash_origin(trash, "note (2).txt", origin) == 0 && strcmp(origin, note) == 0);
+    CHECK(trash_origin(trash, "note.txt", origin) == 0 &&
+          strcmp(origin, "/elsewhere/note.txt") == 0);  /* the other's note untouched */
+
+    /* Restore both to where they came from, note.txt under its old name. */
+    char from_tree[FILE_PATH_MAX], from_note[FILE_PATH_MAX];
+    p(from_tree, files, "tree");
+    p(from_note, files, "note (2).txt");
+    const char *const out[] = { from_tree, from_note, NULL };
+    const char *const names[] = { NULL, "note.txt", NULL };
+    CHECK(job_start_many(&b, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, out, names, src, trash) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    CHECK(holds(note, "n"));
+    p(x, tree, "sub/b.txt");
+    CHECK(holds(x, "bravo-bravo"));
+    CHECK(!there(from_tree) && !there(from_note));
+    CHECK(trash_origin(trash, "tree", origin) < 0 && trash_origin(trash, "note (2).txt", origin) < 0);
+
+    /* Empty Trash: what is left goes, with its note, and an orphan note. */
+    CHECK(trash_note(trash, "ghost", "/nowhere/ghost") == 0);
+    p(x, files, "note.txt");
+    const char *const all[] = { x, NULL };
+    CHECK(job_start_many(&b, TJ_DELETE, TJ_ASK, TJ_TRASH, all, NULL, "/", trash) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    CHECK(trash_count(trash) == 0);
+    CHECK(trash_origin(trash, "note.txt", origin) < 0 && trash_origin(trash, "ghost", origin) < 0);
+    wipe(src);
+    wipe(trash);
+}
+
+/* A big file through the reader thread, verified from the disk. */
+static void test_big(const char *vol)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    p(src, root, "big.bin");
+    p(dst, vol, "tt-big");
+    wipe(dst);
+    CHECK(dir_create(dst) == 0);
+    size_t size = 3 * TE_PIPE_CHUNK + 4321;
+    uint8_t *data = malloc(size);
+    CHECK(data != NULL);
+    if (data == NULL)
+        return;
+    for (size_t i = 0; i < size; i++)
+        data[i] = (uint8_t)(i * 13 + (i >> 9));
+    int h = file_open(src, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0 && file_write(h, data, size) == (long)size);
+    handle_close(h);
+    struct job b;
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, TJ_VERIFY, src, dst, NULL) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    p(x, dst, "big.bin");
+    h = file_open(x, FILE_READ);
+    CHECK(h >= 0);
+    bool same = h >= 0;
+    uint8_t buf[4096];
+    size_t at = 0;
+    while (same) {
+        long n = file_read(h, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        same = at + (size_t)n <= size && memcmp(buf, data + at, (size_t)n) == 0;
+        at += (size_t)n;
+    }
+    CHECK(same && at == size);
+    handle_close(h);
+    free(data);
+    file_delete(src);
+    wipe(dst);
+}
+
+/* A job paused, then read back from its journal file as after a reboot,
+ * and finished by a new engine. */
+static void test_resume(void)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX], journal[FILE_PATH_MAX];
+    p(src, root, "r-src");
+    p(dst, root, "r-dst");
+    wipe(src);
+    wipe(dst);
+    make_tree(src);
+    CHECK(dir_create(dst) == 0);
+    struct job b;
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, 0, src, dst, NULL) == 0);
+    te_request_pause(&b.e);
+    CHECK(te_run(&b.e) == TE_PAUSED);
+    job_end(&b);
+
+    p(journal, root, "job.ktj");
+    int h = file_open(journal, FILE_READ);
+    CHECK(h >= 0);
+    static char text[65536];
+    long n = h >= 0 ? file_read(h, text, sizeof text) : -1;
+    handle_close(h);
+    CHECK(n > 0);
+    struct tj_job j;
+    bool truncated;
+    uint32_t bad;
+    CHECK(tj_replay(&j, text, n > 0 ? (size_t)n : 0, &truncated, &bad) == 0);
+    j.recording = true;
+    struct te_kovalen k;
+    struct te_engine e;
+    CHECK(te_kovalen_init(&k, journal, NULL) == 0);
+    CHECK(te_open(&e, &j, &k.fs) == 0);
+    CHECK(te_run(&e) == TE_FINISHED);
+    p(x, dst, "r-src/sub/b.txt");
+    CHECK(holds(x, "bravo-bravo"));
+    te_close(&e);
+    te_kovalen_free(&k);
+    tj_free(&j);
+    wipe(src);
+    wipe(dst);
+}
+
+/* A delete job. */
+static void test_delete(void)
+{
+    char src[FILE_PATH_MAX];
+    p(src, root, "d-tree");
+    wipe(src);
+    make_tree(src);
+    struct job b;
+    char journal[FILE_PATH_MAX];
+    p(journal, root, "job.ktj");
+    file_delete(journal);
+    memset(&b, 0, sizeof b);
+    CHECK(te_kovalen_init(&b.k, journal, NULL) == 0);
+    CHECK(tj_init(&b.j, TJ_DELETE, TJ_ASK, 0, 2, "/", true) == 0);
+    CHECK(tj_add_source(&b.j, src) == 0);
+    CHECK(te_open(&b.e, &b.j, &b.k.fs) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    CHECK(!there(src));
+    job_end(&b);
+}
+
+/* Bases are folders opened without following a link: a link given as a
+ * source's folder or the destination is refused, never followed. */
+static void test_refusals(void)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], ln[FILE_PATH_MAX];
+    p(src, root, "f-src");
+    p(dst, root, "f-dst");
+    p(ln, root, "f-link");
+    wipe(src);
+    wipe(dst);
+    file_delete(ln);
+    make_tree(src);
+    CHECK(dir_create(dst) == 0);
+    CHECK(file_symlink(dst, ln) == 0);
+    struct job b;
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, 0, src, ln, NULL) < 0);
+    job_end(&b);
+    /* Into itself. */
+    char inner[FILE_PATH_MAX];
+    p(inner, src, "sub");
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, 0, src, inner, NULL) == -EINVAL);
+    job_end(&b);
+    file_delete(ln);
+    wipe(src);
+    wipe(dst);
+}
+
+/* ------------------------------------------------------------ bench -- */
+
+#define BENCH_BIG    (32u << 20)        /* one file, bytes                  */
+#define BENCH_FILES  500                /* small files ...                  */
+#define BENCH_SMALL  4096               /* ... of this size                 */
+
+static void fill(const char *path, size_t size, uint8_t seed)
+{
+    static uint8_t chunk[1 << 16];
+    for (size_t i = 0; i < sizeof chunk; i++)
+        chunk[i] = (uint8_t)(i * 31 + seed);
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    for (size_t at = 0; h >= 0 && at < size;) {
+        size_t n = size - at < sizeof chunk ? size - at : sizeof chunk;
+        if (file_write(h, chunk, n) != (long)n) {
+            CHECK(!"write");
+            break;
+        }
+        at += n;
+    }
+    if (h >= 0)
+        handle_close(h);
+}
+
+/* What a plain program does: read and write in the engine's chunk size,
+ * sync, close. The yardstick for the engine's own cost. */
+static void plain_copy(const char *from, const char *to)
+{
+    static uint8_t buf[TE_PIPE_CHUNK];
+    int in = file_open(from, FILE_READ);
+    int out = file_open(to, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(in >= 0 && out >= 0);
+    for (;;) {
+        long n = in >= 0 && out >= 0 ? file_read(in, buf, sizeof buf) : -1;
+        if (n <= 0 || file_write(out, buf, (size_t)n) != n)
+            break;
+    }
+    if (out >= 0) {
+        CHECK(file_sync(out) == 0);
+        handle_close(out);
+    }
+    if (in >= 0)
+        handle_close(in);
+}
+
+static uint64_t engine_ms(enum tj_op op, uint32_t flags, const char *source, const char *dest)
+{
+    struct job b;
+    uint64_t t0 = uptime_ns();
+    CHECK(job_start(&b, op, TJ_ASK, flags, source, dest, NULL) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    return (uptime_ns() - t0) / 1000000;
+}
+
+static void report(const char *label, uint64_t value, const char *unit)
+{
+    printf("transfer bench %s %llu %s\n", label, (unsigned long long)value, unit);
+}
+
+/* MiB/s from bytes and ms (at least 1 ms). */
+static uint64_t mib_s(uint64_t bytes, uint64_t ms)
+{
+    return bytes * 1000 / (ms > 0 ? ms : 1) >> 20;
+}
+
+static int bench(void)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX], y[FILE_PATH_MAX];
+    /* One big file. */
+    p(src, root, "big.bin");
+    p(dst, root, "out");
+    fill(src, BENCH_BIG, 7);
+    CHECK(dir_create(dst) == 0);
+    p(x, dst, "plain.bin");
+    uint64_t t0 = uptime_ns();
+    plain_copy(src, x);
+    uint64_t plain = (uptime_ns() - t0) / 1000000;
+    file_delete(x);
+    uint64_t engine = engine_ms(TJ_COPY, 0, src, dst);
+    wipe(dst);
+    CHECK(dir_create(dst) == 0);
+    uint64_t verified = engine_ms(TJ_COPY, TJ_VERIFY, src, dst);
+    wipe(dst);
+    file_delete(src);
+    report("big_plain_copy", mib_s(BENCH_BIG, plain), "MiB/s");
+    report("big_engine_copy", mib_s(BENCH_BIG, engine), "MiB/s");
+    report("big_engine_copy_verified", mib_s(BENCH_BIG, verified), "MiB/s");
+
+    /* Many small files. */
+    p(src, root, "many");
+    CHECK(dir_create(src) == 0);
+    for (int i = 0; i < BENCH_FILES; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "f%04d.dat", i);
+        p(x, src, name);
+        fill(x, BENCH_SMALL, (uint8_t)i);
+    }
+    p(dst, root, "plain");
+    CHECK(dir_create(dst) == 0);
+    t0 = uptime_ns();
+    for (int i = 0; i < BENCH_FILES; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "f%04d.dat", i);
+        p(x, src, name);
+        p(y, dst, name);
+        plain_copy(x, y);
+    }
+    plain = (uptime_ns() - t0) / 1000000;
+    wipe(dst);
+    p(dst, root, "out");
+    CHECK(dir_create(dst) == 0);
+    engine = engine_ms(TJ_COPY, 0, src, dst);
+    report("small_plain_copy", BENCH_FILES * 1000 / (plain > 0 ? plain : 1), "files/s");
+    report("small_engine_copy", BENCH_FILES * 1000 / (engine > 0 ? engine : 1), "files/s");
+
+    /* A move on one volume (one rename) and a delete of 500 files. */
+    p(y, root, "moved");
+    CHECK(dir_create(y) == 0);
+    report("move_rename_500_files", engine_ms(TJ_MOVE, 0, src, y), "ms");
+    p(x, dst, "many");
+    report("delete_500_files", engine_ms(TJ_DELETE, 0, x, root), "ms");
+    wipe(y);
+    wipe(dst);
+    return failures;
+}
+
+/* `transfertest service NAME same|other`: a client of the transferk that
+ * published NAME (transferk --test-port). "same": a copy through it, a
+ * refused job (into itself), the list, forget. "other": run as another
+ * account, it must be refused with NOT_YOURS (TR2: transferk serves only
+ * its own account). */
+static uint8_t seen_state;
+static uint64_t seen_job;
+static void saw(void *arg, const struct tx_progress *pr)
+{
+    (void)arg;
+    if (pr->job == seen_job)
+        seen_state = pr->state;
+}
+
+static int service(const char *name, bool same)
+{
+    struct tc_client c;
+    int err = -EAGAIN;
+    for (int i = 0; i < 100 && err < 0; i++) {   /* transferk may still be starting */
+        err = tc_connect_name(&c, name);
+        if (err == -ENOENT)
+            sleep_ms(50);
+        else
+            break;
+    }
+    if (!same) {
+        /* The kernel's who says we aren't its account: the hello is
+         * answered with the refusal, and nothing else is served. */
+        CHECK(err == -EPERM);
+        return failures;
+    }
+    CHECK(err == 0);
+    if (err < 0)
+        return failures;
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    p(src, root, "src");
+    p(dst, root, "dst");
+    CHECK(dir_create(src) == 0 && dir_create(dst) == 0);
+    p(x, src, "one.txt");
+    put(x, "one");
+    p(x, src, "two.txt");
+    put(x, "two");
+    c.on_progress = saw;
+    struct tx_reply r;
+    CHECK(tc_watch(&c, true, &r) == 0);
+    const char *sources[] = { src };
+    /* Into itself: refused, with the rule that decided. */
+    CHECK(tc_job_new(&c, TJ_COPY, TJ_ASK, 0, src, sources, 1, NULL, &r) == -EINVAL &&
+          r.rule == TX_RULE_INTO_ITSELF);
+    uint64_t job = 0;
+    err = tc_job_new(&c, TJ_COPY, TJ_ASK, TJ_VERIFY, dst, sources, 1, &job, &r);
+    if (err != 0)
+        printf("transfertest: the job was refused: %d, rule %u, \"%s\"\n", err, r.rule, r.text);
+    CHECK(err == 0);
+    seen_job = job;
+    for (int i = 0; i < 400 && seen_state != TX_FINISHED; i++)
+        (void)tc_wait(&c, 50);
+    CHECK(seen_state == TX_FINISHED);
+    char want[FILE_PATH_MAX];
+    p(want, dst, "src/two.txt");
+    CHECK(holds(want, "two"));
+    struct tx_job_record *jobs = NULL;
+    uint32_t count = 0;
+    CHECK(tc_list(&c, &jobs, &count, &r) == 0 && count >= 1);
+    bool listed = false;
+    for (uint32_t i = 0; i < count; i++)
+        if (jobs[i].job == job)
+            listed = jobs[i].state == TX_FINISHED && jobs[i].items_done == jobs[i].items_total;
+    CHECK(listed);
+    free(jobs);
+    CHECK(tc_control(&c, TX_FORGET, job, &r) == 0);
+    CHECK(tc_control(&c, TX_FORGET, job, &r) == -ENOENT && r.rule == TX_RULE_NO_JOB);
+    tc_close(&c);
+    return failures;
+}
+
+int main(int argc, char **argv)
+{
+    snprintf(root, sizeof root, "/tmp/transfertest-%d", (int)getpid());
+    wipe(root);
+    CHECK(dir_create(root) == 0);
+    if (argc == 4 && strcmp(argv[1], "service") == 0) {
+        int failed = service(argv[2], strcmp(argv[3], "same") == 0);
+        wipe(root);
+        printf("transfertest service %s: %s\n", argv[3], failed ? "FAILED" : "passed");
+        return failed;
+    }
+    if (argc == 2 && strcmp(argv[1], "bench") == 0) {
+        int failed = bench();
+        wipe(root);
+        if (failed != 0)
+            printf("transfertest: %d FAILED\n", failed);
+        return failed;
+    }
+    test_copy(root, root, true);
+    test_move(root, root);
+    test_conflict(true);
+    test_conflict(false);
+    test_trash(root);
+    test_big(root);
+    test_resume();
+    test_delete();
+    test_refusals();
+    for (int i = 1; i < argc; i++) {
+        bool fat = true;
+        struct fs_info info;
+        if (fs_info(argv[i], &info) == 0)
+            fat = strncmp(info.type, "fat", 3) == 0 || strncmp(info.type, "exfat", 5) == 0;
+        test_copy(root, argv[i], !fat);
+        test_move(root, argv[i]);
+        test_move(argv[i], root);
+        test_trash(argv[i]);
+        test_big(argv[i]);
+    }
+    wipe(root);
+    if (failures == 0)
+        printf("transfertest: all tests passed\n");
+    else
+        printf("transfertest: %d FAILED\n", failures);
+    return failures;
+}

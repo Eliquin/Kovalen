@@ -94,6 +94,9 @@ struct thread {
 
     uint64_t           id;
     char               name[THREAD_NAME_MAX];
+    /* > 0 while it reads a FILE_FROM_MEDIA file (fs/vfs.c, K4): the file
+     * systems' data reads (block_read_file_data) go to the disk itself. */
+    uint32_t           reads_from_media;
     enum thread_state  state;
     int                exit_code;
 

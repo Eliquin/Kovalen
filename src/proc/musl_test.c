@@ -207,6 +207,10 @@ KTEST(musl_dev_urandom_bytes_leave_nothing_in_the_kernels_buffers)
         uint64_t v = c >= '0' && c <= '9' ? (uint64_t)(c - '0') : (uint64_t)(c - 'a' + 10);
         want = want << 4 | v;
     }
+    /* The buffer the read went through is back in the pool (nothing
+     * here empties it: K741's reclaim_pools runs at the leak counts and
+     * when RAM is short), so the check below looks at real memory. */
+    KCHECK(syscall_file_pool_holds(0xcbf29ce484222325ull, 0));
     KCHECK(!syscall_file_pool_holds(want, 16384));
 }
 
@@ -436,6 +440,16 @@ KTEST(musl_resolver_answers_localhost_names_itself)
 {
     const char *argv[] = { "muslnet" };
     run_checks(ktest_ctx, "muslnet", argv, 1);
+}
+
+/* K720: musl asks the person's own name servers ([dns] of
+ * /config/network.conf, here muslnet's own server on 127.0.0.1:53, which
+ * is why it runs as root), with a new random id for every question; set
+ * back to automatic, it no longer asks them (`muslnet dns`). */
+KTEST(musl_resolver_asks_the_persons_name_servers_with_random_ids)
+{
+    const char *argv[] = { "muslnet", "dns" };
+    run_checks_as(ktest_ctx, "muslnet", argv, 2, CRED_ROOT, 0);
 }
 
 /* K321: musl's rename over an existing file replaces it, as on Linux,

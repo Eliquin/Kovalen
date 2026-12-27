@@ -30,7 +30,28 @@
  * `path` is not a folder, -EACCES without write and search permission on
  * it, -ENOSPC at the file system's limits. */
 #define FILE_UNNAMED    (1u << 8)
-#define FILE_OPEN_FLAGS 0x1FFu
+/* K4 (docs/TRANSFERS.md, verify): every read of this open comes from the
+ * disk itself - around the page cache and the block cache - so a copy can
+ * be checked as it really landed, not as it sits in RAM. Only with
+ * FILE_READ (and FILE_NOFOLLOW): -EINVAL otherwise. Data still waiting in
+ * a cache to be written is not seen (sync first: that is the point).
+ * Slower than a normal read; for checking, not for everyday use. On a
+ * file system in RAM (no disk) it reads the RAM. The file's DATA comes
+ * from the disk; where it lies (FAT, extents) the file system knows from
+ * its cached bookkeeping. FAT, exFAT and ext4 support it; on another file
+ * system on a disk the open is -ENOSYS. Never mapped (-EINVAL). */
+#define FILE_FROM_MEDIA (1u << 9)
+/* A folder opened as a BASE for confined lookups (FILE_BENEATH_*) in which
+ * no link is ever followed, on the way or at the end: every lookup
+ * through this handle that meets a link fails with -ELOOP (Linux's
+ * RESOLVE_NO_SYMLINKS, kept on the handle so whoever it is passed to
+ * keeps the rule). For programs that walk a tree by the names they listed
+ * themselves (a copy, a tree delete): a folder of the tree swapped for a
+ * link by someone else then fails instead of leading elsewhere. Only on a
+ * folder opened with FILE_READ | FILE_DIRECTORY, nothing that writes:
+ * -EINVAL otherwise. */
+#define FILE_NO_LINKS   (1u << 10)
+#define FILE_OPEN_FLAGS 0x7FFu
 
 #define FILE_TYPE_FILE  1
 #define FILE_TYPE_DIR   2
@@ -125,6 +146,60 @@ struct file_info {
     uint32_t links;                 /* how many names it has (hard links);
                                      * 1 on file systems without them     */
 };
+
+/* SYS_FILE_REPLACE's flags and what EXPECT compares: the size (struct
+ * file_info's) and the modified time to the nanosecond (struct
+ * file_times' modified and modified_ns, as FILE_TIMES_GET or FGET gave
+ * them); `reserved` must be 0. A format keeps only the time it can hold
+ * (FAT: 2 seconds, exFAT: 10 ms), so EXPECT there is as fine as that:
+ * the size and that time are what a person deciding sees, and a file
+ * rewritten to the same size within the same tick passes. abi/syscall.h,
+ * SYS_FILE_REPLACE. */
+#define FILE_REPLACE_NOFOLLOW  0x1u
+#define FILE_REPLACE_EXPECT    0x2u
+#define FILE_REPLACE_KNOWN     (FILE_REPLACE_NOFOLLOW | FILE_REPLACE_EXPECT)
+struct file_replace_expect {
+    uint64_t size;
+    int64_t  modified;
+    uint32_t modified_ns;
+    uint32_t reserved;
+};
+
+/*
+ * BENEATH (SYS_FILE_BENEATH, K3): what to do with `path` below the folder
+ * handle `base` (opened with FILE_READ). The last part of `path` is never
+ * followed, except by OPEN without FILE_NOFOLLOW and STAT or DETAILS with
+ * b = 1.
+ *   OPEN     a = FILE_* open flags (not FILE_UNNAMED)       -> a handle
+ *   STAT     a = struct file_info *, b = 1 follow / 0 not  -> 0
+ *   MKDIR    a = b = 0                                     -> 0
+ *   UNLINK   a = b = 0 (a file or a link; the base: -EBUSY) -> 0
+ *   RMDIR    a = b = 0 (an empty folder)                   -> 0
+ *   RENAME   a = const char *to (below base too), b = 0; never replaces
+ *            (-EEXIST)                                    -> 0
+ *   REPLACE  a = const char *to, b = struct file_replace_expect * or 0:
+ *            SYS_FILE_REPLACE with FILE_REPLACE_NOFOLLOW (and EXPECT when
+ *            b is given)                                  -> 0
+ *   SYMLINK  a = const char *target (any text, as SYS_FILE_SYMLINK), b = 0:
+ *            a new link at `path`                         -> 0
+ *   READLINK a = char *out, b = its size: the link's target and its '\0'
+ *            (-ERANGE if it doesn't fit; as LINK_READ)    -> the length
+ *   CHMOD    a = the FILE_MODE_* bits, b = 0 (a link: -ELOOP) -> 0
+ *   DETAILS  a = struct file_details *, b = 1 follow / 0 not: STAT with
+ *            every time to the nanosecond (as FILE_TIMES_STAT) -> 0
+ * Arguments an op doesn't use must be 0 (-EINVAL).
+ */
+#define FILE_BENEATH_OPEN     1u
+#define FILE_BENEATH_STAT     2u
+#define FILE_BENEATH_MKDIR    3u
+#define FILE_BENEATH_UNLINK   4u
+#define FILE_BENEATH_RMDIR    5u
+#define FILE_BENEATH_RENAME   6u
+#define FILE_BENEATH_REPLACE  7u
+#define FILE_BENEATH_SYMLINK  8u
+#define FILE_BENEATH_READLINK 9u
+#define FILE_BENEATH_CHMOD    10u
+#define FILE_BENEATH_DETAILS  11u
 
 /*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of
@@ -254,9 +329,19 @@ struct fs_info {
  * only another lock. A lock is held by an OPEN FILE (one file_open, and
  * every handle copied from it), not by a program: it goes when that open
  * is closed - its last handle, or the program's end - or when unlocked.
- * Like Linux's "open file description" locks (F_OFD_SETLK) and flock(),
- * not classic POSIX locks (there, closing ANY descriptor of a file drops
- * all the program's locks on it, which breaks libraries).
+ * Like Linux's "open file description" locks (F_OFD_SETLK) and flock().
+ *
+ * With FILE_LOCK_PROCESS in `reserved` - the flags field, its v1 name
+ * kept (K237) -, the lock is held by the
+ * PROGRAM instead - classic POSIX locks, fcntl's F_SETLK: one program's
+ * such locks never conflict with each other, whichever handle took them,
+ * and closing ANY of the program's handles to the file drops all of its
+ * FILE_LOCK_PROCESS locks on that file (as POSIX says, a trap for
+ * libraries - which is why it is asked for, not the default). They also
+ * go when the program ends. Locks of the two kinds held by one program
+ * on one file are separate owners and conflict like any two. A QUERY
+ * with the flag leaves the program's own POSIX locks out; without it,
+ * the asking open's own.
  *
  * A lock covers the bytes [start, start + length) of a regular file;
  * length 0 means "to the end of the file and beyond", so start 0,
@@ -288,8 +373,8 @@ struct fs_info {
  *
  * -ENOLCK: too many locks (FILE_LOCKS_PER_PROCESS for one program,
  * FILE_LOCKS_MAX in all; a lock in the middle of another of a different
- * type costs two more). -EINVAL: an unknown operation or type, a
- * non-zero reserved field, a range past FILE_LOCK_OFFSET_MAX.
+ * type costs two more). -EINVAL: an unknown operation or type, an
+ * unknown flag, a range past FILE_LOCK_OFFSET_MAX.
  */
 #define FILE_LOCK_TRY           0u
 #define FILE_LOCK_WAIT          1u
@@ -299,13 +384,17 @@ struct fs_info {
 #define FILE_LOCK_SHARED        1u
 #define FILE_LOCK_EXCLUSIVE     2u
 
+#define FILE_LOCK_PROCESS       1u      /* flags: held by the program (POSIX) */
+
 #define FILE_LOCK_OFFSET_MAX    0x7fffffffffffffffull  /* the last byte a lock may cover */
 #define FILE_LOCKS_PER_PROCESS  256     /* lock records one program may own  */
 #define FILE_LOCKS_MAX          4096    /* lock records in the whole system  */
 
 struct file_lock {
     uint32_t type;                  /* FILE_LOCK_UNLOCK / SHARED / EXCLUSIVE */
-    uint32_t reserved;              /* 0                                     */
+    uint32_t reserved;              /* the FLAGS (K237; v1's name kept):
+                                     * FILE_LOCK_PROCESS, or 0 = an open's
+                                     * lock, as for programs built before */
     uint64_t start;                 /* first byte                            */
     uint64_t length;                /* bytes; 0 = to the end and beyond      */
     int64_t  pid;                   /* QUERY: the holder's program (0: the

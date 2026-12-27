@@ -238,10 +238,37 @@ static void describe_volume(struct block_device *dev, struct disk_part *p)
     }
 }
 
+/* The last published layout of disk `name`, copied into `l`; false if
+ * there is none (snap_lock taken here). */
+static bool last_layout(const char *name, struct disk_layout *l);
+
 /* Describe `disk` (storage lock held; the disk not claimed). */
 static void describe_locked(struct block_device *disk, struct disk_layout *l,
                             struct ptable *t)
 {
+    /* A disk that is away (a USB reset, K710) is not read: its reads wait
+     * for it to come back - up to the driver's time-out, ~38 s - and we
+     * hold the storage lock, which every mount, unmount and hot-plug
+     * needs (K712). It is shown as it was last seen, marked waiting and
+     * not editable (a job on it is refused, run_job); with no earlier
+     * description, as a disk whose table is not known yet. A disk that
+     * goes away during the read below still makes that read wait: the
+     * time-out bounds it. */
+    if (block_waiting(disk)) {
+        if (!last_layout(disk->name, l)) {
+            memset(l, 0, sizeof *l);
+            strlcpy(l->info.name, disk->name, sizeof l->info.name);
+            strlcpy(l->info.model, disk->model, sizeof l->info.model);
+            l->info.sectors = disk->sectors;
+            l->info.sector_size = SECTOR_SIZE;
+            l->info.table = DISK_TABLE_UNKNOWN;
+            strlcpy(l->info.note, "went away; its table is read when it is back",
+                    sizeof l->info.note);
+        }
+        l->info.flags |= DISK_WAITING;
+        l->info.flags &= ~(DISK_EDITABLE | DISK_TABLE_FULL);
+        return;
+    }
     memset(l, 0, sizeof *l);
     struct disk_info *info = &l->info;
     strlcpy(info->name, disk->name, sizeof info->name);
@@ -426,6 +453,19 @@ int diskman_describe(const char *name, struct disk_layout *out)
 }
 
 /* --------------------------------------------------------- the watcher -- */
+
+static bool last_layout(const char *name, struct disk_layout *l)
+{
+    mutex_lock(&snap_lock);
+    struct disk_layout *before = NULL;
+    for (size_t i = 0; i < snap_count && before == NULL; i++)
+        if (strcmp(snap[i]->info.name, name) == 0)
+            before = snap[i];
+    if (before != NULL)
+        memcpy(l, before, sizeof *l);
+    mutex_unlock(&snap_lock);
+    return before != NULL;
+}
 
 static struct disk_layout *old_layout(struct disk_layout **old, size_t count, const char *name)
 {
@@ -2124,6 +2164,12 @@ static int run_job(struct run *r)
     } else if (block_claimed(r->disk)) {
         say(r, "%s is being changed by something else. Nothing was done.", r->disk->name);
         err = -EBUSY;
+    } else if (block_waiting(r->disk)) {
+        /* Away for a moment (K710): reading its table would wait for it
+         * with the storage lock held, holding up every other disk (K712). */
+        say(r, "%s went away for a moment and Kovalen is waiting for it to come back. "
+            "Try again once it is back. Nothing was done.", r->disk->name);
+        err = -EAGAIN;
     } else if (rq->op == DISK_OP_RETRY_WRITES || rq->op == DISK_OP_DISCARD_WRITES) {
         set_phase(r, 0, "Checking");
         return op_unwritten(r, rq->op == DISK_OP_RETRY_WRITES);

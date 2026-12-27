@@ -230,6 +230,22 @@ KTEST(beneath_allows_what_stays_inside)
     KCHECK_EQ(info.type, FILE_TYPE_LINK);
     KCHECK_EQ(vfs_open_beneath(base, "in", FILE_READ | FILE_NOFOLLOW, &d), -ELOOP);
 
+    /* The details: the same, with the times to the nanosecond (what a
+     * copy compares a file by, and what EXPECT checks). */
+    struct file_details details;
+    struct file_times set = { .modified = 1700000000, .modified_ns = 123456789,
+                              .accessed_ns = FILE_TIME_OMIT };
+    KCHECK_EQ(vfs_set_times(BOX "/sub/deep", true, &set), 0);
+    KCHECK_EQ(vfs_details_beneath(base, "in", true, &details), 0);
+    KCHECK_EQ(details.info.type, FILE_TYPE_FILE);
+    KCHECK_EQ(details.info.size, 4);
+    KCHECK_EQ(details.times.modified, 1700000000);
+    KCHECK_EQ(details.times.modified_ns, 123456789);
+    KCHECK_EQ(vfs_details_beneath(base, "in", false, &details), 0);
+    KCHECK_EQ(details.info.type, FILE_TYPE_LINK);
+    KCHECK_EQ(vfs_details_beneath(base, "../x", false, &details), -EXDEV);
+    KCHECK_EQ(vfs_details_beneath(base, "nothing", false, &details), -ENOENT);
+
     /* Creating: a new name, and through a dangling link (its target). */
     KCHECK_EQ(vfs_open_beneath(base, "sub/made", FILE_WRITE | FILE_CREATE, &d), 0);
     vfs_close(d);
@@ -243,6 +259,51 @@ KTEST(beneath_allows_what_stays_inside)
         KCHECK_EQ(strcmp(d->path, BOX "/sub/deep"), 0);
         vfs_close(d);
     }
+    teardown(base);
+}
+
+/* A base opened FILE_NO_LINKS (a copy's, a tree delete's) never follows
+ * a link: on the way, at the end when it would be followed, inside the
+ * base or not; names without links work as before. */
+KTEST(beneath_with_no_links_never_follows_a_link)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct vfs_file *strict = NULL;
+    KCHECK_EQ(vfs_open(BOX, FILE_READ | FILE_DIRECTORY | FILE_NO_LINKS, &strict), 0);
+    if (strict == NULL) {
+        teardown(base);
+        return;
+    }
+    struct vfs_file *f = NULL;
+    struct file_info info;
+    /* Plain names: as before. */
+    KCHECK_EQ(vfs_open_beneath(strict, "sub/deep", FILE_READ, &f), 0);
+    if (f != NULL)
+        vfs_close(f);
+    KCHECK_EQ(vfs_stat_beneath(strict, "file", true, &info), 0);
+    /* A link to a folder inside, on the way: refused. */
+    KCHECK_EQ(vfs_open_beneath(strict, "insub/deep", FILE_READ, &f), -ELOOP);
+    KCHECK_EQ(vfs_stat_beneath(strict, "insub/deep", false, &info), -ELOOP);
+    KCHECK_EQ(vfs_unlink_beneath(strict, "insub/deep"), -ELOOP);
+    KCHECK_EQ(vfs_rename_beneath(strict, "insub/deep", "x", false, NULL), -ELOOP);
+    KCHECK_EQ(vfs_rename_beneath(strict, "file", "insub/x", false, NULL), -ELOOP);
+    /* At the end, when it would be followed: refused; looked at itself: fine. */
+    KCHECK_EQ(vfs_open_beneath(strict, "in", FILE_READ, &f), -ELOOP);
+    KCHECK_EQ(vfs_stat_beneath(strict, "in", true, &info), -ELOOP);
+    KCHECK_EQ(vfs_stat_beneath(strict, "in", false, &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_LINK);
+    /* The file is still there (nothing was done through the link). */
+    KCHECK_EQ(vfs_stat(BOX "/sub/deep", &info), 0);
+    /* Only on a folder opened to read, nothing that writes. */
+    KCHECK_EQ(vfs_open(BOX "/file", FILE_READ | FILE_NO_LINKS, &f), -EINVAL);
+    KCHECK_EQ(vfs_open(BOX, FILE_READ | FILE_WRITE | FILE_DIRECTORY | FILE_NO_LINKS, &f),
+              -EINVAL);
+    vfs_close(strict);
     teardown(base);
 }
 
@@ -425,6 +486,135 @@ struct swapper {
     volatile bool stop;
     int errors;
 };
+
+/* K3 (docs/TRANSFERS.md section 11): folders made, renames and replaces
+ * with both names beneath the base - what the transfer engine does at a
+ * destination - and every way out refused, leaving no trace. */
+/* The links and modes the transfer engine needs (K3's SYMLINK, READLINK,
+ * CHMOD): inside yes, never out, never through a link at the last part. */
+KTEST(beneath_makes_links_and_sets_modes_only_inside)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    char text[FILE_PATH_MAX];
+    struct file_info info;
+    /* A link, its target kept as text (even one pointing out: it is only
+     * text until someone follows it, and the engine never does). */
+    KCHECK_EQ(vfs_symlink_beneath(base, "ln", "../outside"), 0);
+    KCHECK_EQ(vfs_readlink_beneath(base, "ln", text), 10);
+    KCHECK(strcmp(text, "../outside") == 0);
+    KCHECK_EQ(vfs_symlink_beneath(base, "ln", "x"), -EEXIST);
+    KCHECK_EQ(vfs_symlink_beneath(base, "sub/ln2", "deep"), 0);
+    KCHECK_EQ(vfs_readlink_beneath(base, "sub/ln2", text), 4);
+    /* Never out: by "..", an absolute path, or a link on the way. */
+    KCHECK_EQ(vfs_symlink_beneath(base, "../escaped", "x"), -EXDEV);
+    KCHECK_EQ(vfs_symlink_beneath(base, V "/escaped", "x"), -EXDEV);
+    KCHECK_EQ(vfs_symlink_beneath(base, "up/escaped", "x"), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/escaped", &info), -ENOENT);
+    KCHECK_EQ(vfs_readlink_beneath(base, "up/decoy", text), -EXDEV);
+    /* readlink of a file is -EINVAL, as readlink. */
+    KCHECK_EQ(vfs_readlink_beneath(base, "file", text), -EINVAL);
+    KCHECK_EQ(vfs_symlink_beneath(base, "ln3", ""), -EINVAL);
+    /* Modes: a file inside, yes; a link at the last part is not followed
+     * (the file outside keeps its mode); out: no. */
+    KCHECK_EQ(vfs_chmod_beneath(base, "file", 0600), 0);
+    KCHECK_EQ(vfs_stat(BOX "/file", &info), 0);
+    KCHECK_EQ(info.mode & 0777, 0600u);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    uint32_t outside_mode = info.mode;
+    KCHECK_EQ(vfs_chmod_beneath(base, "up2", 0777), -ELOOP);
+    KCHECK_EQ(vfs_chmod_beneath(base, "../outside", 0777), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    KCHECK_EQ(info.mode, outside_mode);
+    KCHECK_EQ(vfs_chmod_beneath(base, "file", 0x10000), -EINVAL);
+    KCHECK_EQ(vfs_unlink_beneath(base, "ln"), 0);
+    KCHECK_EQ(vfs_unlink_beneath(base, "sub/ln2"), 0);
+    teardown(base);
+}
+
+KTEST(beneath_makes_folders_and_renames_only_inside)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct file_info info;
+    /* Folders: inside yes; out, through a link out, on a link: no. */
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), 0);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made/deeper"), 0);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), -EEXIST);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "../made"), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "up/made"), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, V "/made"), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "dangling"), -EEXIST);    /* a link: not followed */
+    KCHECK_EQ(vfs_stat(BOX "/newfile", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat(V "/made", &info), -ENOENT);
+
+    /* Rename inside, never replacing. */
+    KCHECK_EQ(put(BOX "/made/a.kpart", "copied"), 0);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a.kpart", "made/a", false, NULL), 0);
+    READS("made/a", "copied");
+    KCHECK_EQ(put(BOX "/made/b.kpart", "second"), 0);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", false, NULL), -EEXIST);
+    /* Out of the base, either name: refused, both files where they were. */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "../stolen", false, NULL), -EXDEV);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "up/stolen", false, NULL), -EXDEV);
+    KCHECK_EQ(vfs_rename_beneath(base, "up2", "made/x", false, NULL), 0);   /* the link itself */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/x", "up2", false, NULL), 0);
+    KCHECK_EQ(vfs_rename_beneath(base, "../outside", "made/x", false, NULL), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/stolen", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    /* Across the mount inside: another volume. */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "mnt/b", false, NULL), -EXDEV);
+    /* The base itself is open: it can't be moved, nor be the target. */
+    KCHECK_EQ(vfs_rename_beneath(base, ".", "made/box", false, NULL), -EBUSY);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", ".", true, NULL), -EBUSY);
+
+    /* Replace: a link as the target is refused, never written through -
+     * the file outside keeps its text. */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "up2", true, NULL), -ELOOP);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "abs_in", true, NULL), -ELOOP);
+    READS("file", "inside");
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    KCHECK_EQ(info.size, 6u);                                   /* "secret" */
+    /* As decided on, or not. */
+    KCHECK_EQ(vfs_stat_beneath(base, "made/a", false, &info), 0);
+    struct file_times t;
+    KCHECK_EQ(vfs_get_times(BOX "/made/a", false, &t), 0);
+    struct file_replace_expect wrong = { info.size + 1, t.modified, t.modified_ns, 0 };
+    struct file_replace_expect right = { info.size, t.modified, t.modified_ns, 0 };
+    /* Onto itself: checked all the same (it was 0 unchecked). */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a", "made/a", true, &wrong), -ESTALE);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/gone", "made/gone", true, NULL), -ENOENT);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a", "made/a", true, &right), 0);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", true, &wrong), -ESTALE);
+    READS("made/a", "copied");
+    KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", true, &right), 0);
+    READS("made/a", "second");
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a", "made/c", false, &right), -EINVAL);
+
+    /* A folder on the way swapped for a link out between the walk and the
+     * rename: refused (the place is checked again under the lock). */
+    KCHECK_EQ(put(BOX "/sub/new.kpart", "x"), 0);
+    static struct race_state r;
+    r = (struct race_state){ .what = RACE_SWAP_FOR_LINK };
+    vfs_beneath_set_test_hook(race_hook, &r);
+    int err = vfs_rename_beneath(base, "sub/new.kpart", "sub/new", false, NULL);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK(err == -ENOTDIR || err == -EXDEV || err == -ENOENT);
+    KCHECK_EQ(r.err, 0);
+    KCHECK_EQ(vfs_stat(V "/decoy/new", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat(V "/decoy/new.kpart", &info), -ENOENT);
+    KCHECK_EQ(vfs_unlink(BOX "/sub"), 0);
+    KCHECK_EQ(vfs_rename(BOX "/sub_real", BOX "/sub"), 0);
+    teardown(base);
+}
 
 /* Swap sub for a link out of the base and back, over and over. */
 static int swapper_main(void *argument)

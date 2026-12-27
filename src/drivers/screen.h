@@ -133,6 +133,9 @@ void   screen_scrollback_stop(void);
 bool screen_console_detach(void);
 void screen_console_attach(void);
 bool screen_console_detached(void);
+/* Pixel rows moved by scrolling since boot (for the tests: a lent
+ * console's scroll moves none, screen.c WHILE THE CONSOLE IS LENT). */
+uint64_t screen_pixel_rows_moved(void);
 /* True if the console can be detached at all (a screen and a back buffer). */
 bool screen_can_detach(void);
 /* The real framebuffer's row y (NULL if out of range): for the program

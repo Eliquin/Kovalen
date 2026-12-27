@@ -308,19 +308,35 @@ struct created_tables {
  * address spaces change under different locks.
  */
 static uint64_t table_pages;
+/* Of those, the ones of programs' address spaces: their top-level tables
+ * and every table of their lower half (K222). The leak checks count them
+ * as in use (vmm_user_table_pages): reclaim may free a live program's
+ * table when it takes the last page of a 2 MiB range, which is no leak -
+ * the program makes it again when it touches the range. */
+static uint64_t user_table_pages;
 
-static phys_addr_t table_alloc(void)
+static phys_addr_t table_alloc(bool user)
 {
     phys_addr_t pa = pmm_alloc_page_zeroed();
-    if (pa != PHYS_NULL)
+    if (pa != PHYS_NULL) {
         __atomic_add_fetch(&table_pages, 1, __ATOMIC_RELAXED);
+        if (user)
+            __atomic_add_fetch(&user_table_pages, 1, __ATOMIC_RELAXED);
+    }
     return pa;
 }
 
-static void table_free(phys_addr_t pa)
+static void table_free(phys_addr_t pa, bool user)
 {
     __atomic_sub_fetch(&table_pages, 1, __ATOMIC_RELAXED);
+    if (user)
+        __atomic_sub_fetch(&user_table_pages, 1, __ATOMIC_RELAXED);
     pmm_free_page(pa);
+}
+
+uint64_t vmm_user_table_pages(void)
+{
+    return __atomic_load_n(&user_table_pages, __ATOMIC_RELAXED);
 }
 
 /*
@@ -342,7 +358,7 @@ static void remove_created_tables(struct created_tables *created, uintptr_t va,
     tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus,
                         in_upper_half(va) ? TLB_CAUSE_KERNEL_OTHER : TLB_CAUSE_USER_UNMAP, true);
     for (int i = 0; i < created->count; i++)
-        table_free(pages[i]);
+        table_free(pages[i], !in_upper_half(va));
     created->count = 0;
 }
 
@@ -371,7 +387,7 @@ static int walk(struct address_space *owner, uintptr_t va, int depth, bool creat
             if (level == 0 && in_upper_half(va) && kernel_pml4_fixed)
                 panic("vmm: new kernel PML4 entry for %p after boot", (void *)va);
 
-            phys_addr_t new_table = table_alloc();
+            phys_addr_t new_table = table_alloc(!in_upper_half(va));
             if (new_table == PHYS_NULL) {
                 remove_created_tables(&created, va, owner);
                 return -ENOMEM;
@@ -606,7 +622,7 @@ int vmm_unmap_page(struct address_space *space, uintptr_t va, phys_addr_t *pa_ou
 
     spin_unlock_irqrestore(&owner->lock, lock_flags);
     for (int i = 0; i < empty_count; i++)
-        table_free(empty_tables[i]);
+        table_free(empty_tables[i], !in_upper_half(va));
     return err;
 }
 
@@ -689,7 +705,7 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
                 release(infos[i].pa, context);
         }
         for (size_t i = 0; i < table_count; i++)
-            table_free(tables[i]);
+            table_free(tables[i], !in_upper_half(batch));
         unmapped += (int64_t)found;
     }
     return unmapped;
@@ -743,7 +759,7 @@ int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected
     }
     spin_unlock_irqrestore(&space->lock, lock_flags);
     for (int i = 0; i < empty_count; i++)
-        table_free(empty_tables[i]);
+        table_free(empty_tables[i], true);     /* a user page's (user_page_request_ok) */
     return err;
 }
 
@@ -919,7 +935,7 @@ struct address_space *vmm_space_create(void)
     struct address_space *space = kzalloc(sizeof *space);
     if (space == NULL)
         return NULL;
-    space->pml4 = table_alloc();
+    space->pml4 = table_alloc(true);
     if (space->pml4 == PHYS_NULL) {
         kfree(space);
         return NULL;
@@ -995,13 +1011,13 @@ void vmm_space_destroy(struct address_space *space)
                     continue;
                 KASSERT(!(pd[k] & PTE_HUGE));
                 free_page_table(table_at(pd[k]));
-                table_free(pd[k] & PTE_ADDRESS_MASK);
+                table_free(pd[k] & PTE_ADDRESS_MASK, true);
             }
-            table_free(pdpt[j] & PTE_ADDRESS_MASK);
+            table_free(pdpt[j] & PTE_ADDRESS_MASK, true);
         }
-        table_free(pml4[i] & PTE_ADDRESS_MASK);
+        table_free(pml4[i] & PTE_ADDRESS_MASK, true);
     }
-    table_free(space->pml4);
+    table_free(space->pml4, true);
     space->pml4 = PHYS_NULL;
     kfree(space);
 }
@@ -1965,7 +1981,7 @@ void vmm_init(void)
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_NXE);
 
     /* 2. An empty top-level table. */
-    kernel_space.pml4 = table_alloc();
+    kernel_space.pml4 = table_alloc(false);
     if (kernel_space.pml4 == PHYS_NULL)
         panic("vmm: no memory for the kernel page table");
 

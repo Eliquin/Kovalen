@@ -662,7 +662,9 @@ and `process/posix_spawn{,p}.c`.
 * **Files and folders** (`file.c`): paths resolved in user space against
   the working folder or a dirfd's path; `struct stat` from `FILE_STAT`
   (`st_ino` a hash of the path, K236); `fcntl` locks on `SYS_LOCK`
-  (per open file, K237); `pread`/`pwrite` on `SYS_FILE_PREAD`/`SYS_FILE_PWRITE`.
+  (`F_SETLK`/`F_SETLKW`/`F_GETLK` the program's, as POSIX says -
+  closing any descriptor of the file drops them; the OFD forms and
+  `flock` per open file; K237); `pread`/`pwrite` on `SYS_FILE_PREAD`/`SYS_FILE_PWRITE`.
   fds 0-2 are resolved before the first handle is made, so a new handle
   never takes their numbers.
 * **Waiting for several** (`poll.c`): `poll`/`select` build one
@@ -897,18 +899,42 @@ listens: about 5 seconds, then `EAI_AGAIN`. With the patch:
   `::ffff:127.x`) "localhost" when the hosts file doesn't, with no PTR
   question.
 
-**Other names still don't resolve in a musl program** (K720): without
-`/etc/resolv.conf`, musl asks 127.0.0.1, so every real name fails after
-about 5 s. Kovalen's own programs use `dns_client.c` (DHCP's or your own
-servers, random IDs from the kernel's generator, the cache); routing
-musl's DNS step to it is planned there.
+**Other names** (K720) go to a name server, as on any musl system, but
+the servers come from Kovalen, not from `/etc/resolv.conf` (which
+Kovalen doesn't have; a file someone writes there still wins). Patch
+0011 has `__get_resolv_conf` ask `__kv_dns_conf`
+(`overlay/src/kovalen/dns.c`):
+
+* **your own servers first**: `[dns]` of `/config/network.conf`, when
+  `mode = "custom"` and `servers` holds at least one usable IPv4
+  address (0.0.0.0 and anything that isn't an address are passed over;
+  at most 3) - what Settings > Network writes and Kovalen's own
+  resolver reads;
+* **else DHCP's** (`SYS_NET` `NET_DNS`), with the lease's domain as the
+  search domain when it is a plain name;
+* **else none**: the lookup fails at once with `EAI_AGAIN` ("try again":
+  no network yet). musl asked 127.0.0.1, where nobody listens, and
+  every name took 5 s to fail.
+
+Every question's id is two bytes from the kernel's random generator
+(`getrandom`; musl used the clock's nanoseconds, which a blind attacker
+can guess), and the kernel picks a random source port; no random bytes,
+no question. musl programs and Kovalen's own (`dns_client.c`) read the
+same servers but don't share a cache: each musl program asks for itself
+(K806).
 
 `muslnet` checks all of this, each answer timed (KTEST
 `musl_resolver_answers_localhost_names_itself`): the names, `AF_INET`,
 `AF_INET6` with and without `AI_V4MAPPED`, `AI_NUMERICHOST`,
 `gethostbyname`, `getnameinfo` both ways, a TCP connection to
 "localhost", and `/config/hosts` (only when the account has none: a
-person's file is never touched).
+person's file is never touched). `muslnet dns` (KTEST
+`musl_resolver_asks_the_persons_name_servers_with_random_ids`, as root:
+it serves port 53) runs its own server on 127.0.0.1:53 named in
+`[dns]`, finds a name through it with `getaddrinfo` and
+`gethostbyname`, sees a new id on every question and an unknown name
+fail quickly, and that with `mode = "automatic"` its server is no longer
+asked.
 
 ### 5.7 What a Kovalen answer means, next to Linux's (G4b)
 
@@ -977,7 +1003,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `execveat` | **1 (done)** | as execve for AT_FDCWD or an absolute path; others ENOSYS |
 | `exit` | **1 (done)** | `THREAD_EXIT` (the last thread's exit ends the process) |
 | `exit_group` | **1 (done)** | `SYS_EXIT` |
-| `fcntl` | **1 (done)** | `F_DUPFD(_CLOEXEC)`, `F_GETFD/SETFD`, `F_GETFL/SETFL` (O_NONBLOCK → `PIPE_SET_FLAGS` / `SOCKET_SETOPT`); locks (`F_SETLK(W)`, `F_GETLK`, OFD forms) → `SYS_LOCK`, per open file (K237) |
+| `fcntl` | **1 (done)** | `F_DUPFD(_CLOEXEC)`, `F_GETFD/SETFD`, `F_GETFL/SETFL` (O_NONBLOCK → `PIPE_SET_FLAGS` / `SOCKET_SETOPT`); locks (`F_SETLK(W)`, `F_GETLK`, OFD forms) → `SYS_LOCK`: the POSIX forms with `FILE_LOCK_PROCESS` (the program's: never in its own way, dropped by closing any descriptor of the file or at its end), the OFD forms per open file (K237) |
 | `fork` | **1 (done)** | ENOSYS: Kovalen has no fork, a decided won't-do; `posix_spawn` is built on `SYS_SPAWN` (K240) |
 | `futex` | **1 (done)** | WAIT/WAIT_BITSET → `FUTEX_WAIT_NS` (ns, relative or absolute, monotonic or realtime, bitset), WAKE/WAKE_BITSET → `FUTEX_WAKE(_MASK)`, (CMP_)REQUEUE → `FUTEX_(CMP_)REQUEUE`; PI ops ENOSYS (K234) |
 | `getegid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
@@ -1050,7 +1076,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fsync` | **2 (done)** | `FILE_SYNC` (91) on the descriptor's handle: that file's data and what describes it on the disk, not the whole volume (K250); a folder too; EINVAL for a pipe, socket or the console |
 | `ftruncate` | **2 (done)** | `FILE_TRUNCATE` |
 | `futimesat` | **2 (done)** | `FILE_TIMES` SET (microseconds to nanoseconds), as utimensat (K236) |
-| `get_robust_list` | **2 (done)** | ENOSYS |
+| `get_robust_list` | **2 (done)** | the calling thread's list head and its size (`src/thread/kovalen_robust.c`, K234); another thread: ESRCH |
 | `getcpu` | **2 (done)** | 0: Kovalen moves threads freely |
 | `getcwd` | **2 (done)** | `GETCWD` |
 | `getdents` | **2 (done)** | never called (musl uses getdents64) |
@@ -1127,7 +1153,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `sendmmsg` | **2 (done)** | one sendmsg after another |
 | `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `sendto` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
-| `set_robust_list` | **2 (done)** | accepted, not kept: a thread that dies holding a robust mutex ends the program on Kovalen (K234) |
+| `set_robust_list` | **2 (done)** | accepted, nothing to keep: musl walks a thread's robust list itself when it ends, and a thread can't end any other way on Kovalen (a fault ends the program). So robust mutexes work, private and process-shared (futex words are the program's own) - K234 |
 | `setitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `setpgid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
 | `setpriority` | **2 (done)** | PRIO_PROCESS → `SCHED_GET_PRIORITY`/`SCHED_SET_PRIORITY` mapped to nice values; others EINVAL |
@@ -1381,10 +1407,11 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   and exits 0 only if every failure is listed in
   `user/musl/libc-test/expected-failures.txt` - with a reason and a debt
   row each - and no listed test passes (the list can only shrink).
-  Today: 113 of 131 pass; the 18 expected failures are fork/vfork (5,
-  won't-do), no shell or tools (3), System V IPC (3, won't-do), robust
-  and PI mutexes (3), named semaphores (2: `sem_open` tells semaphores
-  apart by `st_ino`, a hash of the path here, K236), file times (1) and
+  Today: 116 of 131 pass; the 15 expected failures are fork/vfork (5,
+  won't-do), no shell or tools (2), System V IPC (3, won't-do),
+  priority-inheriting mutexes (2: K808; robust ones work since K234),
+  named semaphores (2: `sem_open` tells semaphores
+  apart by `st_ino`, a hash of the path here, K236) and
   strptime's `%F %s %z`, which came after musl 1.2.5 (1). Phase 3 closed
   `stat`, `syscall-sign-extend` (`/dev/null`) and `pthread_cancel-points`
   (`shm_open`).
@@ -1884,7 +1911,8 @@ and the rest with K235 (raw and no-echo modes, done: section 4.5); a
 program may ask for a main stack bigger than 256 KiB (K232, done: section
 4.6); `O_NONBLOCK` is shared by dup'd fds (K231, done).
 
-K234-K244 (Phase 2): no robust or priority-inheriting mutexes (K234); the
+K234-K244 (Phase 2): robust mutexes (K234, done: musl's own walk at
+thread exit; priority inheritance is K808); the
 console's raw and no-echo modes (K235, done: section 4.5; what they
 leave approximate, K275); no inode numbers or settable
 file times (K236); `fcntl` locks only approximate POSIX (K237; `pread`

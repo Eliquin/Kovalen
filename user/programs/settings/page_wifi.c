@@ -71,6 +71,16 @@ static struct net_wifi_bss nearby[NET_WIFI_RESULTS_MAX];
 static int nearby_count;
 static struct net_wifi_known known[NET_WIFI_KNOWN_MAX];
 static int known_count;
+/* Network names and messages as shown (K778): a name is whatever bytes
+ * the access point sends, so before anything shows or quotes it, it goes
+ * through gfx_text_safe (bidirectional and invisible characters, controls
+ * and bad UTF-8 become U+FFFD). The bytes themselves stay for connecting
+ * and forgetting. */
+#define SHOWN_NAME GFX_TEXT_SAFE_SIZE(sizeof nearby[0].ssid)
+static char nearby_shown[NET_WIFI_RESULTS_MAX][SHOWN_NAME];
+static char known_shown[NET_WIFI_KNOWN_MAX][GFX_TEXT_SAFE_SIZE(sizeof known[0].ssid)];
+static char wifi_shown[GFX_TEXT_SAFE_SIZE(sizeof wifi.ssid)];
+static char message_shown[GFX_TEXT_SAFE_SIZE(sizeof wifi.message)];
 static struct net_adapter_info adapter;
 static bool have_adapter;
 
@@ -112,14 +122,18 @@ static void read_results(void)
     int n = wifi_results(nearby, NET_WIFI_RESULTS_MAX);
     n = n < 0 ? 0 : n > NET_WIFI_RESULTS_MAX ? NET_WIFI_RESULTS_MAX : n;
     nearby_count = wifi_list_tidy(nearby, n);
+    for (int i = 0; i < nearby_count; i++)
+        gfx_text_safe(nearby[i].ssid, sizeof nearby[i].ssid, nearby_shown[i], SHOWN_NAME);
 }
 
 static void read_known(void)
 {
     int n = wifi_known(known, NET_WIFI_KNOWN_MAX);
     known_count = n < 0 ? 0 : n > NET_WIFI_KNOWN_MAX ? NET_WIFI_KNOWN_MAX : n;
-    for (int i = 0; i < known_count; i++)
+    for (int i = 0; i < known_count; i++) {
         known[i].ssid[sizeof known[i].ssid - 1] = '\0';
+        gfx_text_safe(known[i].ssid, sizeof known[i].ssid, known_shown[i], sizeof known_shown[i]);
+    }
 }
 
 static void read_adapter(void)
@@ -140,6 +154,8 @@ static void read_status(void)
     wifi.ssid[sizeof wifi.ssid - 1] = '\0';
     wifi.device[sizeof wifi.device - 1] = '\0';
     wifi.message[sizeof wifi.message - 1] = '\0';
+    gfx_text_safe(wifi.ssid, sizeof wifi.ssid, wifi_shown, sizeof wifi_shown);
+    gfx_text_safe(wifi.message, sizeof wifi.message, message_shown, sizeof message_shown);
     struct net_status st;
     wifi_present_unsupported = !have_device && net_status(&st) == 0 &&
                                (st.flags & NET_STATUS_WIFI_PRESENT);
@@ -150,8 +166,58 @@ static bool radio_on(void)
     return have_device && wifi.state >= NET_WIFI_DISCONNECTED;
 }
 
+/* The selftest's Wi-Fi (wifi_test_feed): shown as if it came from the
+ * kernel, through the same gfx_text_safe steps. */
+static struct {
+    bool on;
+    struct net_wifi_status status;
+    struct net_wifi_bss list[NET_WIFI_RESULTS_MAX];
+    int count;
+    struct net_wifi_known saved[NET_WIFI_KNOWN_MAX];
+    int saved_count;
+} fed;
+
+void wifi_test_feed(const struct net_wifi_status *status, const struct net_wifi_bss *list,
+                    int count, const struct net_wifi_known *saved, int saved_count)
+{
+    fed.on = status != NULL;
+    if (!fed.on)
+        return;
+    fed.status = *status;
+    fed.count = count < 0 ? 0 : count > NET_WIFI_RESULTS_MAX ? NET_WIFI_RESULTS_MAX : count;
+    memcpy(fed.list, list, (size_t)fed.count * sizeof list[0]);
+    fed.saved_count = saved_count < 0 ? 0
+                    : saved_count > NET_WIFI_KNOWN_MAX ? NET_WIFI_KNOWN_MAX : saved_count;
+    memcpy(fed.saved, saved, (size_t)fed.saved_count * sizeof saved[0]);
+}
+
+static bool read_fed(void)
+{
+    if (!fed.on)
+        return false;
+    wifi = fed.status;
+    have_device = true;
+    wifi.ssid[sizeof wifi.ssid - 1] = '\0';
+    wifi.message[sizeof wifi.message - 1] = '\0';
+    gfx_text_safe(wifi.ssid, sizeof wifi.ssid, wifi_shown, sizeof wifi_shown);
+    gfx_text_safe(wifi.message, sizeof wifi.message, message_shown, sizeof message_shown);
+    memcpy(nearby, fed.list, (size_t)fed.count * sizeof fed.list[0]);
+    nearby_count = wifi_list_tidy(nearby, fed.count);
+    for (int i = 0; i < nearby_count; i++)
+        gfx_text_safe(nearby[i].ssid, sizeof nearby[i].ssid, nearby_shown[i], SHOWN_NAME);
+    memcpy(known, fed.saved, (size_t)fed.saved_count * sizeof fed.saved[0]);
+    known_count = fed.saved_count;
+    for (int i = 0; i < known_count; i++) {
+        known[i].ssid[sizeof known[i].ssid - 1] = '\0';
+        gfx_text_safe(known[i].ssid, sizeof known[i].ssid, known_shown[i], sizeof known_shown[i]);
+    }
+    return true;
+}
+
 static void read_all(void)
 {
+    if (read_fed())
+        return;
     read_status();
     if (!have_device) {
         nearby_count = known_count = 0;
@@ -210,6 +276,8 @@ static void watch_outcome(void)
 
 static bool tick(void)
 {
+    if (fed.on)
+        return false;
     uint64_t before = wifi.generation;
     bool had = have_device;
     read_status();
@@ -385,7 +453,7 @@ static void view_current(kui_ui *ui)
         strlcpy(status, wifi.state == NET_WIFI_HANDSHAKE ? "Checking the password..."
                                                           : "Connecting...", sizeof status);
     part_card_open(ui, "current");
-    part_action(ui, wifi.ssid, status, "Disconnect", ID_DISCONNECT, 0, PART_NORMAL, true);
+    part_action(ui, wifi_shown, status, "Disconnect", ID_DISCONNECT, 0, PART_NORMAL, true);
     part_line(ui);
     const char *const labels[] = { "Signal", "Security", "Channel", "Access point",
                                    "IPv4 address", "Router", "DNS server" };
@@ -438,10 +506,10 @@ static void view_nearby(kui_ui *ui)
         kui_row(ui, KUI_KEY_N("net", (uint64_t)i), .width = KUI_GROW, .gap = 12,
                 .min_height = 48, .align_y = KUI_CENTER,
                 .pad = { .left = 14, .right = 14, .top = 6, .bottom = 6 },
-                .name = b->ssid[0] ? b->ssid : "A network") {
+                .name = b->ssid[0] ? nearby_shown[i] : "A network") {
             bars(ui, wifi_bars(b->signal_dbm), !supported);
             kui_column(ui, .width = KUI_GROW, .gap = 2) {
-                kui_text(ui, b->ssid[0] ? b->ssid : "(no name)", .flags = KUI_WRAP,
+                kui_text(ui, b->ssid[0] ? nearby_shown[i] : "(no name)", .flags = KUI_WRAP,
                          .width = KUI_GROW);
                 kui_text(ui, detail, .font = KUI_FONT(KUI_F_CAPTION),
                          .color = KUI_TOKEN(KUI_C_TEXT_3), .flags = KUI_WRAP,
@@ -488,10 +556,10 @@ static void view_known(kui_ui *ui)
                  in_use ? ", in use" : automatic ? "" : ", only when asked");
         kui_column(ui, KUI_KEY_N("saved", (uint64_t)i), .width = KUI_GROW, .gap = 6,
                    .pad = { .left = 14, .right = 14, .top = 8, .bottom = 8 },
-                   .name = k->ssid) {
+                   .name = known_shown[i]) {
             kui_row(ui, .width = KUI_GROW, .gap = 12, .align_y = KUI_CENTER) {
                 kui_column(ui, .width = KUI_GROW, .gap = 2) {
-                    kui_text(ui, k->ssid, .flags = KUI_WRAP, .width = KUI_GROW);
+                    kui_text(ui, known_shown[i], .flags = KUI_WRAP, .width = KUI_GROW);
                     kui_text(ui, detail, .font = KUI_FONT(KUI_F_CAPTION),
                              .color = KUI_TOKEN(KUI_C_TEXT_3));
                 }
@@ -525,11 +593,14 @@ static void view_sheet(kui_ui *ui)
     if (!sheet.open)
         return;
     bool secure = sheet.security != NET_WIFI_SEC_OPEN;
-    char title[80];
-    if (sheet.hidden)
+    char shown[GFX_TEXT_SAFE_SIZE(sizeof sheet.ssid)];
+    char title[sizeof shown + 16];      /* never cut inside a character */
+    if (sheet.hidden) {
         strlcpy(title, "Join Another Network", sizeof title);
-    else
-        snprintf(title, sizeof title, "Connect to %s", sheet.ssid);
+    } else {
+        gfx_text_safe(sheet.ssid, sizeof sheet.ssid, shown, sizeof shown);
+        snprintf(title, sizeof title, "Connect to %s", shown);
+    }
     kui_dialog_open(ui, KUI_P(.flags = PAGE_DIALOG_FLAGS, .key = kui_key("connect"), .msg = PM(ID_SHEET_CANCEL),
                               .width = KUI_FIXED(420), .gap = 10), title);
     if (sheet.hidden) {
@@ -589,10 +660,10 @@ static void view(kui_ui *ui)
         view_missing(ui);
         return;
     }
-    char title[96], line[160];
+    char title[sizeof wifi_shown], line[sizeof message_shown + 32];
     enum part_dot dot = DOT_GREY;
     if (wifi.state == NET_WIFI_CONNECTED) {
-        snprintf(title, sizeof title, "%s", wifi.ssid);
+        snprintf(title, sizeof title, "%s", wifi_shown);
         char address[24];
         format_ipv4(have_adapter && (adapter.flags & NET_ADAPTER_IPV4) ? adapter.ipv4 : 0,
                     address, sizeof address);
@@ -600,7 +671,7 @@ static void view(kui_ui *ui)
                  (wifi.flags & NET_WIFI_FLAG_ONLINE) ? address : "getting an address...");
         dot = (wifi.flags & NET_WIFI_FLAG_ONLINE) ? DOT_GOOD : DOT_WARNING;
     } else if (wifi.state >= NET_WIFI_CONNECTING) {
-        snprintf(title, sizeof title, "%s", wifi.ssid);
+        snprintf(title, sizeof title, "%s", wifi_shown);
         snprintf(line, sizeof line, "%s...", wifi.state == NET_WIFI_HANDSHAKE
                                                  ? "Checking the password" : "Connecting");
         dot = DOT_WARNING;
@@ -609,7 +680,7 @@ static void view(kui_ui *ui)
                 sizeof title);
         if (wifi.message[0] && ((wifi.flags & NET_WIFI_FLAG_FAILED) ||
                                 wifi.state == NET_WIFI_UNAVAILABLE))
-            snprintf(line, sizeof line, "%s", wifi.message);
+            snprintf(line, sizeof line, "%s", message_shown);
         else
             snprintf(line, sizeof line, "%s", wifi.device);
         if (wifi.state == NET_WIFI_UNAVAILABLE)
@@ -618,7 +689,7 @@ static void view(kui_ui *ui)
     part_hero(ui, ICON_WIFI, title, line, dot);
 
     /* The radio. */
-    char detail[160];
+    char detail[sizeof wifi_shown + 64];   /* never cut inside a character */
     if (wifi.flags & NET_WIFI_FLAG_RFKILL)
         strlcpy(detail, "Switched off by the computer's Wi-Fi key or airplane-mode switch",
                 sizeof detail);
@@ -626,7 +697,7 @@ static void view(kui_ui *ui)
         strlcpy(detail, "Off: the card sends nothing (wired networking still works)",
                 sizeof detail);
     else if (wifi.state >= NET_WIFI_CONNECTING)
-        snprintf(detail, sizeof detail, "%s %s", state_words(), wifi.ssid);
+        snprintf(detail, sizeof detail, "%s %s", state_words(), wifi_shown);
     else
         snprintf(detail, sizeof detail, "%s, %s", state_words(), wifi.device);
     part_card_open(ui, "radio");
@@ -713,7 +784,7 @@ static void join(int i)
         return;
     }
     if (!(b->flags & NET_WIFI_BSS_SUPPORTED)) {
-        app_toast(true, "%s uses %s.", b->ssid, wifi_security_text(b->security));
+        app_toast(true, "%s uses %s.", nearby_shown[i], wifi_security_text(b->security));
         return;
     }
     if (b->flags & NET_WIFI_BSS_SAVED)

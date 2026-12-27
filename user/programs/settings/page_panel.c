@@ -184,7 +184,8 @@ static void item_row(kui_ui *ui, const struct panel_items *p, enum panel_zone zo
     char detail[160];
     snprintf(detail, sizeof detail, "%s%s", in->about,
              !in->can_hide ? ". Always shown"
-             : present_elsewhere(item) ? ". Shown when the computer has one" : "");
+             : present_elsewhere(item) ? ". Shown when the computer has one"
+             : item == PANEL_ITEM_TRANSFERS ? ". Shown while any are active" : "");
     uint32_t person = KUI_PERSON_ONLY | (can_save ? 0 : KUI_DISABLED);
     part_row_open(ui, in->title, detail);
     char name[96];

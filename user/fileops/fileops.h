@@ -357,18 +357,38 @@ int  trash_folder(char *out);
 int  trash_files_folder(const char *trash, char *out);
 /* Make the folders if they don't exist yet. */
 int  trash_prepare(const char *trash);
-/* Move `path` (a file or a whole folder) to the Trash, noting where it
+/* The Trash has one writer in a running system: transferk (TR4 review;
+ * two writers could pick the same free name, and trash_put's rename
+ * replaces). Programs put things in, restore and erase by transferk jobs
+ * (TJ_TRASH, TJ_RESTORE); trash_put, trash_restore, trash_erase and
+ * trash_tidy below are transferk's engine's and the tests' own (a test
+ * Trash in a test folder).
+ *
+ * Move `path` (a file or a whole folder) to the Trash, noting where it
  * came from. Its name in the Trash goes to `trashed_name` (NULL: not
  * needed). 0, or an error with the reason in the report (the original is
  * kept unless everything got there). */
 int  trash_put(const char *trash, const char *path, char *trashed_name, size_t name_size,
                struct op_report *r, struct op_context *ctx);
+/* The same, for a file that is at `path` only for the moment: it is
+ * named in the Trash, and noted as coming from, `as` (transferk's
+ * Replace: the old file waits under the job's hidden name, but belongs
+ * at its real one, where Restore puts it back). */
+int  trash_put_as(const char *trash, const char *path, const char *as, char *trashed_name,
+                  size_t name_size, struct op_report *r, struct op_context *ctx);
 /* Why trash_put refuses `path` before trying (NULL: it doesn't): it is
  * the Trash or holds it, or it is in the Trash already. The sentence goes
  * to `buffer`. */
 const char *trash_put_problem(const char *trash, const char *path, char *buffer, size_t size);
 /* Where `name` (in the Trash's files folder) came from. */
 int  trash_origin(const char *trash, const char *name, char *out);
+/* The notes alone (transferk's Trash jobs, docs/TRANSFERS.md section 14):
+ * write `name`'s note for `origin`, whole and durable, over a stale one
+ * (-EINVAL for a path with a newline: the format can't hold it); remove
+ * `name`'s note (0 if none); remove every note whose file is gone. */
+int  trash_note(const char *trash, const char *name, const char *origin);
+int  trash_unnote(const char *trash, const char *name);
+int  trash_tidy(const char *trash);
 /* Put `name` back where it came from (making its folder again if it is
  * gone; under a new name if that one is taken). Where it went goes to
  * `restored` (FILE_PATH_MAX; may be NULL). */
@@ -434,7 +454,7 @@ uint32_t drop_decide(const char *const *paths, size_t count, const char *dest, b
 
 /*
  * A drop on the Trash (Files' sidebar place): always "move to the Trash"
- * (trash_put, as Delete does), whatever Ctrl and Shift say. Refused, with
+ * (a transferk Trash job, as Delete), whatever Ctrl and Shift say. Refused, with
  * the sentences Delete gives: a volume (the folders right under /), the
  * Trash itself or anything in it, an item on a read-only volume (or in a
  * folder that can't be changed), a source that is gone, and a source

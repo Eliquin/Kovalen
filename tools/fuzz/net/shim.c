@@ -531,6 +531,8 @@ void netlog_count_in(struct sock *s, size_t n, uint32_t peer) { (void)s; (void)n
 void netlog_count_out(struct sock *s, size_t n, uint32_t peer) { (void)s; (void)n; (void)peer; }
 int netlog_may_send(struct sock *s, uint32_t address) { (void)s; (void)address; return 0; }
 bool netlog_receive_paused(struct sock *s) { (void)s; return false; }  /* (no caps: K411) */
+void netlog_udp_datagram(struct sock *s, uint32_t address, uint16_t port, size_t bytes, bool in)
+{ (void)s; (void)address; (void)port; (void)bytes; (void)in; }  /* (K409) */
 
 /* An idle wait (K126) is, for the fuzzers, an ordinary one. */
 int wait_queue_wait_idle(struct wait_queue *q, struct spinlock *lock, uint64_t deadline)

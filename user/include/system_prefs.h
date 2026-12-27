@@ -44,6 +44,20 @@
  *                                  grants don't cover, such as a file
  *                                  outside them; "never" refuses those
  *                                  at once, saying this rule  (ask)
+ *   [files]         name_clash     ask | rename: a paste or drop onto a
+ *                                  name that is taken. ask: the clashing
+ *                                  files wait, and you choose Replace,
+ *                                  Keep both or Skip per file (the rest
+ *                                  are copied); rename: the copy gets
+ *                                  "name (2)", "(3)" ... at once (TR4;
+ *                                  owner, 26 December 2026)   (ask)
+ *   [files]         verify_copies  yes | no: Files and the desktop read
+ *                                  each copy back and compare its
+ *                                  BLAKE2b with the original's (moves
+ *                                  always are; owner's choice for TR5:
+ *                                  copies opt-in). The `transfer`
+ *                                  command takes --verify itself, so a
+ *                                  script does the same everywhere  (no)
  *
  * RESERVED (written down so the names are not used for anything else;
  * not shown in Settings until something follows them): [appearance]
@@ -72,6 +86,7 @@ enum system_theme_mode { SYSTEM_THEME_DARK, SYSTEM_THEME_LIGHT, SYSTEM_THEME_AUT
 enum system_date_format { SYSTEM_DATE_DMY, SYSTEM_DATE_MDY, SYSTEM_DATE_YMD };
 enum system_temperature { SYSTEM_TEMP_CELSIUS, SYSTEM_TEMP_FAHRENHEIT };
 enum system_agent_requests { SYSTEM_AGENTS_ASK, SYSTEM_AGENTS_NEVER };
+enum system_name_clash { SYSTEM_CLASH_ASK, SYSTEM_CLASH_RENAME };
 
 #define SYSTEM_LIGHT_FROM_DEFAULT 7u
 #define SYSTEM_DARK_FROM_DEFAULT  19u
@@ -96,6 +111,7 @@ static const uint8_t system_week_start_days[] = { 1, 7, 6 };
 static const char *const system_date_format_names[] = { "dmy", "mdy", "ymd" };
 static const char *const system_temperature_names[] = { "celsius", "fahrenheit" };
 static const char *const system_agent_requests_names[] = { "ask", "never" };
+static const char *const system_name_clash_names[] = { "ask", "rename" };
 
 /* The person's choices as configured (what the file says, made valid). */
 struct system_prefs {
@@ -110,6 +126,8 @@ struct system_prefs {
     uint8_t  date_format;           /* enum system_date_format           */
     uint8_t  temperature;           /* enum system_temperature           */
     uint8_t  agent_requests;        /* enum system_agent_requests        */
+    uint8_t  name_clash;            /* enum system_name_clash (TR4)      */
+    bool     verify_copies;         /* [files] verify_copies (TR6)       */
 };
 
 /* What programs follow, worked out by the desktop: the same, with
@@ -165,7 +183,7 @@ static inline void system_prefs_defaults(struct system_prefs *p)
         .theme = SYSTEM_THEME_DARK, .light_from = SYSTEM_LIGHT_FROM_DEFAULT,
         .dark_from = SYSTEM_DARK_FROM_DEFAULT, .accent = 0, .scale = 100, .text_size = 100,
         .week_start = 1, .date_format = SYSTEM_DATE_DMY, .temperature = SYSTEM_TEMP_CELSIUS,
-        .agent_requests = SYSTEM_AGENTS_ASK,
+        .agent_requests = SYSTEM_AGENTS_ASK, .name_clash = SYSTEM_CLASH_ASK,
     };
 }
 
@@ -265,6 +283,12 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p);
  * "automatic" settled by the local hour. The defaults if neither can be
  * read. serial 0. (user/lib/system_prefs.c) */
 void system_choices_load(struct system_choices *out);
+/* [files] name_clash, read from the file now (enum system_name_clash):
+ * Files and the desktop ask at each paste or drop. */
+uint8_t system_name_clash_load(void);
+/* [files] verify_copies, read from the file now: Files and the desktop
+ * ask at each paste or drop (a copy gets TJ_VERIFY). */
+bool system_verify_copies_load(void);
 
 /* ------------------------------------------------------------ the sums -- */
 

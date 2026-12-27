@@ -10,6 +10,10 @@
  *   - try (-EAGAIN at once), wait with a timeout (-ETIMEDOUT), a wait
  *     another thread's unlock ends, closing a handle drops its open's locks
  *   - one program's cap: FILE_LOCKS_PER_PROCESS records, then -ENOLCK
+ *   - POSIX locks (FILE_LOCK_PROCESS, K237): one program's never conflict
+ *     whichever handle took them, they do conflict with an open's lock,
+ *     a query with the flag leaves them out, and closing ANY handle to
+ *     the file drops them all
  *
  * With no argument it runs all of these; exit code = failed checks. The
  * kernel's tests (src/fs/lock_test.c) also use its helper modes:
@@ -18,6 +22,10 @@
  *                  has it, else the error number
  *   waitsig PATH   the same with a SIGUSR1 handler: exit 0 if a signal
  *                  ended the wait with -EINTR
+ *   posixhold PATH lock PATH exclusively as a POSIX lock and sleep
+ *   posixdrop PATH the same, then open PATH again and close that handle
+ *                  (which drops the lock), make PATH.dropped to say so,
+ *                  keep the first handle and sleep
  */
 #include "kovalen.h"
 
@@ -154,6 +162,55 @@ static void test_cap(void)
     handle_close(a);
 }
 
+/* ---- POSIX locks (K237) -------------------------------------------------- */
+
+static long plock(int h, uint32_t op, uint32_t type, uint32_t flags, struct file_lock *out)
+{
+    struct file_lock l = { .type = type, .reserved = flags, .start = 0, .length = 0 };
+    long r = syscall3(SYS_LOCK, op, h, &l);
+    if (out != NULL)
+        *out = l;
+    return r;
+}
+
+static void test_posix(void)
+{
+    int a = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    int b = file_open(path, FILE_READ | FILE_WRITE);
+    CHECK(a >= 0 && b >= 0, "open twice: %d %d", a, b);
+    struct file_lock q;
+    CHECK(plock(a, FILE_LOCK_TRY, FILE_LOCK_EXCLUSIVE, FILE_LOCK_PROCESS, NULL) == 0,
+          "a POSIX lock through a");
+    CHECK(plock(b, FILE_LOCK_TRY, FILE_LOCK_EXCLUSIVE, FILE_LOCK_PROCESS, NULL) == 0,
+          "the program's own POSIX lock never stops it, through b too");
+    CHECK(plock(b, FILE_LOCK_TRY, FILE_LOCK_EXCLUSIVE, 0, NULL) == -EAGAIN,
+          "an open's lock is another owner: stopped by the program's");
+    CHECK(plock(b, FILE_LOCK_QUERY, FILE_LOCK_EXCLUSIVE, FILE_LOCK_PROCESS, &q) == 0 &&
+          q.type == FILE_LOCK_UNLOCK, "a POSIX query leaves the program's own out");
+    CHECK(plock(b, FILE_LOCK_QUERY, FILE_LOCK_EXCLUSIVE, 0, &q) == 0 &&
+          q.type == FILE_LOCK_EXCLUSIVE && q.pid == getpid() && q.reserved == 0,
+          "an open's query sees it, and who holds it");
+    CHECK(plock(a, FILE_LOCK_TRY, FILE_LOCK_SHARED, 1u << 4, NULL) == -EINVAL,
+          "an unknown flag");
+    /* Closing b - not the handle that took the lock - drops it (POSIX). */
+    handle_close(b);
+    CHECK(plock(a, FILE_LOCK_TRY, FILE_LOCK_EXCLUSIVE, 0, NULL) == 0,
+          "closing another handle dropped the program's lock");
+    CHECK(plock(a, FILE_LOCK_TRY, FILE_LOCK_UNLOCK, 0, NULL) == 0, "the open's lock goes");
+    /* An open's lock is not dropped by a close of another handle. */
+    b = file_open(path, FILE_READ | FILE_WRITE);
+    CHECK(b >= 0 && plock(a, FILE_LOCK_TRY, FILE_LOCK_EXCLUSIVE, 0, NULL) == 0,
+          "an open's lock through a");
+    handle_close(b);
+    b = file_open(path, FILE_READ | FILE_WRITE);
+    CHECK(b >= 0 && plock(b, FILE_LOCK_TRY, FILE_LOCK_SHARED, 0, NULL) == -EAGAIN,
+          "it stays after another handle's close");
+    CHECK(plock(b, FILE_LOCK_TRY, FILE_LOCK_SHARED, FILE_LOCK_PROCESS, NULL) == -EAGAIN,
+          "and stops the program's POSIX locks too");
+    handle_close(b);
+    handle_close(a);
+}
+
 /* ---- helper modes for the kernel tests --------------------------------- */
 
 static void on_usr1(int signal, struct signal_info *info, struct signal_context *context)
@@ -167,6 +224,25 @@ static int helper(const char *mode, const char *file)
         int h = file_open(file, FILE_READ | FILE_WRITE);
         if (h < 0 || file_lock_try(h, FILE_LOCK_EXCLUSIVE, 0, 0) < 0)
             return 1;
+        for (;;)
+            sleep_ms(1000);
+    }
+    if (strcmp(mode, "posixhold") == 0 || strcmp(mode, "posixdrop") == 0) {
+        int h = file_open(file, FILE_READ | FILE_WRITE);
+        if (h < 0 || plock(h, FILE_LOCK_TRY, FILE_LOCK_EXCLUSIVE, FILE_LOCK_PROCESS, NULL) < 0)
+            return 1;
+        if (strcmp(mode, "posixdrop") == 0) {
+            int other = file_open(file, FILE_READ);
+            if (other < 0)
+                return 2;
+            handle_close(other);
+            char mark[80];
+            snprintf(mark, sizeof mark, "%s.dropped", file);
+            int m = file_open(mark, FILE_WRITE | FILE_CREATE);
+            if (m < 0)
+                return 3;
+            handle_close(m);
+        }
         for (;;)
             sleep_ms(1000);
     }
@@ -194,6 +270,7 @@ int main(int argc, char **argv)
     test_refusals();
     test_waiting();
     test_cap();
+    test_posix();
     file_delete(path);
     printf("locktest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;

@@ -361,6 +361,24 @@ def recorder(path):
     finish(img, path)
 
 
+def transfers(path):
+    """Transfers (TR3): two white arrows, one each way, on a teal rounded
+    square - files going somewhere, and the panel item's own sign."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (40, 186, 170, 255),
+                                                 (16, 112, 128, 255)), shape))
+    d = ImageDraw.Draw(img)
+    white = (255, 255, 255, 255)
+    # The upper arrow points right, the lower one left.
+    d.rounded_rectangle([s(12), s(16.2), s(32), s(19.8)], radius=s(1.8), fill=white)
+    d.polygon([(s(30), s(10.5)), (s(38), s(18)), (s(30), s(25.5))], fill=white)
+    d.rounded_rectangle([s(16), s(28.2), s(36), s(31.8)], radius=s(1.8), fill=white)
+    d.polygon([(s(18), s(22.5)), (s(10), s(30)), (s(18), s(37.5))], fill=white)
+    finish(img, path)
+
+
 def camera_app(path):
     """Camera: a white camera with its lens, on a slate-blue rounded square."""
     img = canvas()
@@ -744,6 +762,7 @@ def main():
     music(f"{out}/music.bmp")
     recorder(f"{out}/recorder.bmp")
     camera_app(f"{out}/cameraapp.bmp")
+    transfers(f"{out}/transfers.bmp")
     virtual_keyboard(f"{out}/vkeyboard.bmp")
     magnifier(f"{out}/magnifier.bmp")
     snip_icon(f"{out}/snip.bmp")

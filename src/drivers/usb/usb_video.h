@@ -52,8 +52,10 @@ struct usbv_sink {
      * the endpoint started again after a halt). */
     void (*lost)(void *context);
     /* The stream can't go on (too many errors, the endpoint could not be
-     * recovered): no more payloads come. */
-    void (*failed)(void *context, const char *why);
+     * recovered): no more payloads come. `refused`: the controller
+     * refused its transfers with TRB Errors (every Isoch TRB form) and
+     * none ever succeeded - the setting itself is in question (K715). */
+    void (*failed)(void *context, const char *why, bool refused);
 };
 
 struct usbv_stream_params {

@@ -486,7 +486,7 @@ group id=8c2c15e5a20f3ef7 at=0,0,400,300
 ```
 
 One line per element, indented by depth: role (group, scroll, text,
-button, custom), id, name (quoted, escaped, at most 200 bytes), state
+button, custom), id, name (quoted, escaped, at most 200 bytes: `\"` `\\`, controls and bytes that aren't UTF-8 as `\xNN`, bidirectional and invisible characters as `\uXXXX`, K778), state
 (disabled, focused, hot, pressed), actions (press, focus), scroll
 position, rectangle in pixels. Fields are only ever added at the end of
 a line. What a line offers can be done with `kui_act(ui, id, action,

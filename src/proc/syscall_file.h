@@ -33,6 +33,7 @@ FILE_SYSCALL(sys_rename);
 FILE_SYSCALL(sys_fs_sync);
 FILE_SYSCALL(sys_file_sync);
 FILE_SYSCALL(sys_file_replace);
+FILE_SYSCALL(sys_file_beneath);
 FILE_SYSCALL(sys_fs_info);
 FILE_SYSCALL(sys_chdir);
 FILE_SYSCALL(sys_getcwd);

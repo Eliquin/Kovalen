@@ -99,10 +99,21 @@
  *      And programs still being taken apart give their memory back on
  *      their own time: each snapshot waits for them first.
  *
+ *  11. LIVE programs' page tables (K222). Reclaim (mm/reclaim.h) may take
+ *      every mapped page of a 2 MiB range of a program that lives on -
+ *      also one of an earlier test's - and then frees the page table that
+ *      held them (vmm_unmap_if); it comes back only when the program
+ *      touches the range again. Seen once in five 4-CPU runs of
+ *      running_out_of_ram_at_first_touch_ends_only_that_program: one page
+ *      more free, heap equal. Programs' table pages are counted as in use
+ *      (`user_tables`, vmm_user_table_pages). A program that ends frees
+ *      its tables with its space, so the count drops back; a lost address
+ *      space still shows through its own pages and heap blocks.
+ *
  * What remains is exact: the same work, done again, must give back the
  * same number of comparable pages - not "about the same". A page that a
- * process, a thread, a heap block or a user page table really lost still
- * shows up as a difference.
+ * process, a thread or a heap block really lost still shows up as a
+ * difference.
  */
 #ifndef MM_LEAKCHECK_H
 #define MM_LEAKCHECK_H
@@ -113,8 +124,10 @@
 struct mem_snapshot {
     uint64_t free_pages;            /* page allocator: free right now        */
     uint64_t kernel_tables;         /* KVA page tables (vmm_kva_table_census) */
+    uint64_t user_tables;           /* programs' page tables (11.)            */
     uint64_t empty_kernel_tables;   /* of those, mapping nothing: must be 0   */
-    uint64_t comparable_pages;      /* free_pages + kernel_tables + the heap
+    uint64_t comparable_pages;      /* free_pages + kernel_tables +
+                                       user_tables + the heap
                                        register's and slab pages + the pages
                                        of caches in use (above)              */
     uint64_t heap_allocations;      /* kernel heap: live objects, but not the

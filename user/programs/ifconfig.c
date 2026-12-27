@@ -5,7 +5,7 @@
  *   ifconfig          every adapter, and network cards without a driver
  *   net status        the network as one record (NET_REPORT), one
  *                     `name=value` per line - for scripts and assistants
- *   net log           every program's connections (NET_CONN_LOG): what
+ *   net log           every program's connections (NET_CONN_LOG2): what
  *                     went where, how much, when. Root sees every
  *                     account's, others their own (G7, "no hidden network
  *                     transfers")
@@ -199,16 +199,17 @@ static void print_duration(uint64_t ms)
         printf("%luh%02lum", (unsigned long)(ms / 3600000), (unsigned long)(ms % 3600000 / 60000));
 }
 
-/* `net log`: NET_CONN_LOG, the ended ones first, then those open. */
+/* `net log`: NET_CONN_LOG2, the ended ones first, then those open; an
+ * unconnected UDP socket one line per peer (K409). */
 static int show_log(void)
 {
-    enum { MAX = NET_CONN_LOG_MAX + 512 };
-    struct net_conn_record *list = malloc(MAX * sizeof *list);
+    enum { MAX = NET_CONN_LOG2_WRITE_MAX };
+    struct net_conn_record_v2 *list = malloc(MAX * sizeof *list);
     if (list == NULL) {
         printf("net: out of memory\n");
         return 1;
     }
-    int n = net_conn_log(list, MAX);
+    int n = net_conn_log2(list, MAX);
     if (n < 0) {
         printf("net: no connection log (%s)\n", error_name(-n));
         free(list);
@@ -219,18 +220,20 @@ static int show_log(void)
     printf("%-4s %-21s %-21s %9s %9s %8s %8s %6s  %s\n", "", "local", "remote", "in", "out",
            "started", "lasted", "pid", "program (app)");
     for (int i = 0; i < n && i < MAX; i++) {
-        const struct net_conn_record *c = &list[i];
+        const struct net_conn_record *c = &list[i].c;
         char ip[16], local[24], remote[24];
         ipv4_text(c->local_address, ip, sizeof ip);
         snprintf(local, sizeof local, "%s:%u", c->local_address ? ip : "*", c->local_port);
         ipv4_text(c->remote_address, ip, sizeof ip);
         if (c->flags & NET_CONN_LISTEN)
             snprintf(remote, sizeof remote, "(listening)");
+        else if (c->flags & NET_CONN_OTHER_PEERS)
+            snprintf(remote, sizeof remote, "(other peers)");
         else if (c->remote_address == 0)
             snprintf(remote, sizeof remote, "-");
         else
             snprintf(remote, sizeof remote, "%s:%u%s", ip, c->remote_port,
-                     (c->flags & NET_CONN_UNCONNECTED) ? "~" : "");
+                     (c->flags & NET_CONN_PEER) ? "~" : "");
         printf("%-4s %-21s %-21s %9lu %9lu ", c->protocol == NET_FW_PROTO_TCP ? "tcp" : "udp",
                local, remote, (unsigned long)c->bytes_in, (unsigned long)c->bytes_out);
         printf("%7lus ", (unsigned long)(c->start_ms / 1000));
@@ -246,8 +249,11 @@ static int show_log(void)
             printf(" (%s)", c->app);
         printf("\n");
     }
-    printf("%d connection(s): the last %d that ended, then those open ('+'). "
-           "Times are since boot; '~' a UDP socket's last peer.\n", n, NET_CONN_LOG_MAX);
+    printf("%d record(s): the last %d that ended, then those open ('+'). Times are since "
+           "boot; '~' one peer of a UDP socket (its own counts; %d peers a socket, then "
+           "the rest together).\n", n, NET_CONN_LOG_MAX, NET_CONN_PEERS_MAX);
+    if (n > MAX)
+        printf("(only the first %d shown)\n", MAX);
     free(list);
     return 0;
 }

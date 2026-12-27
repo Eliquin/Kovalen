@@ -144,6 +144,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/keymap.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
+                    build/user/lib/blake2b.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
@@ -151,6 +152,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/kui/*.c)) \
                     build/user/kui/run/kovalen.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/fileops/*.c)) \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/transfer/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
 USER_LIB         := build/user/libkovalen.a
 # A program is either one file (user/programs/hello.c) or, when it is big,
@@ -266,7 +268,7 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # files it was given, so an entry with no file costs nothing.
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
-                      signaltest sockettest syscalltest termtest threadtest wmtest \
+                      signaltest sockettest syscalltest termtest threadtest transfertest wmtest \
                       $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
@@ -435,6 +437,12 @@ build/user/kui/%.o: user/kui/%.c GNUmakefile
 # Files' core (paths, listings, copying, the Trash, drag and drop rules),
 # shared with the desktop: user/fileops/fileops.h.
 build/user/fileops/%.o: user/fileops/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+# The transfer engine (docs/TRANSFERS.md): jobs, the journal, the rules.
+build/user/transfer/%.o: user/transfer/%.c GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
@@ -987,6 +995,9 @@ include tools/fuzz/wav/fuzz.mk
 include tools/fuzz/notepad/fuzz.mk
 # ... and of a shortcut file's text; adds fuzz-shortcut-quick.
 include tools/fuzz/shortcut/fuzz.mk
+# ... and of the transfer engine's journal, read and resumed (TR1); adds
+# fuzz-transfer-quick.
+include tools/fuzz/transfer/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1070,6 +1081,68 @@ shortcut-host-test: build/host/shortcut_test
 	@printf '==> host check: '; build/host/shortcut_test
 host-tests: shortcut-host-test
 
+# The transfer engine's pure parts (user/transfer/journal.c, policy.c)
+# with the sanitizers: the job and its paths, records written and read
+# back, journals cut by a power cut or made hostile, every rule.
+build/host/transfer_test: tests/host/transfer_test.c user/transfer/journal.c \
+                          user/transfer/policy.c user/transfer/sumlist.c user/transfer/sumlist.h \
+                          user/transfer/journal.h \
+                          user/transfer/policy.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -iquote user -Wall -Wextra -Werror -DTRANSFER_HOST \
+	    $(HOST_SANITIZE) tests/host/transfer_test.c user/transfer/journal.c \
+	    user/transfer/policy.c user/transfer/sumlist.c -o $@
+.PHONY: transfer-host-test
+transfer-host-test: build/host/transfer_test
+	@printf '==> host check: '; build/host/transfer_test
+host-tests: transfer-host-test
+
+# The transfer engine itself (engine.c, pipeline.c) on an in-memory disk
+# that fails on demand: every rule of docs/TRANSFERS.md sections 3, 4 and
+# 10, with and without the reader thread, and a crash at every journal
+# write followed by a resume.
+TRANSFER_ENGINE_SOURCES := user/transfer/engine.c user/transfer/pipeline.c \
+                           user/transfer/journal.c user/transfer/policy.c user/transfer/undo.c \
+                           user/transfer/sumlist.c \
+                           src/lib/blake2b.c
+build/host/transfer_engine_test: tests/host/transfer_engine_test.c $(TRANSFER_ENGINE_SOURCES) \
+                                 user/transfer/engine.h user/transfer/journal.h \
+                                 user/transfer/policy.h user/transfer/undo.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -iquote user -Wall -Wextra -Werror -DTRANSFER_HOST \
+	    $(HOST_SANITIZE) -pthread tests/host/transfer_engine_test.c $(TRANSFER_ENGINE_SOURCES) -o $@
+.PHONY: transfer-engine-host-test
+transfer-engine-host-test: build/host/transfer_engine_test
+	@printf '==> host check: '; build/host/transfer_engine_test
+host-tests: transfer-engine-host-test
+# transferk's queue and rules (user/transfer/service.c) on the engine
+# test's in-memory disk with fake ports: once with ASan/UBSan, once with
+# ThreadSanitizer (the jobs run on threads of their own, docs/TRANSFERS.md
+# section 11), which must report nothing.
+TRANSFER_SERVICE_SOURCES := tests/host/transfer_service_test.c user/transfer/service.c \
+                            $(TRANSFER_ENGINE_SOURCES)
+TRANSFER_SERVICE_CFLAGS := -std=gnu11 -O1 -g -Isrc -iquote user -iquote tests/host -Wall -Wextra \
+                           -Werror -Wno-unused-function -Wno-unused-variable -DTRANSFER_HOST -pthread
+build/host/transfer_service_test: $(TRANSFER_SERVICE_SOURCES) tests/host/transfer_engine_test.c \
+                                  user/transfer/service.h user/transfer/protocol.h \
+                                  user/transfer/engine.h user/transfer/journal.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc $(TRANSFER_SERVICE_CFLAGS) $(HOST_SANITIZE) $(TRANSFER_SERVICE_SOURCES) -o $@
+build/host/transfer_service_tsan: $(TRANSFER_SERVICE_SOURCES) tests/host/transfer_engine_test.c \
+                                  user/transfer/service.h user/transfer/protocol.h \
+                                  user/transfer/engine.h user/transfer/journal.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host, ThreadSanitizer)"
+	@gcc $(TRANSFER_SERVICE_CFLAGS) -fsanitize=thread $(TRANSFER_SERVICE_SOURCES) -o $@
+.PHONY: transfer-service-host-test
+transfer-service-host-test: build/host/transfer_service_test build/host/transfer_service_tsan
+	@printf '==> host check: '; build/host/transfer_service_test
+	@printf '==> host check (ThreadSanitizer): '; TSAN_OPTIONS=halt_on_error=1 build/host/transfer_service_tsan
+host-tests: transfer-service-host-test
+
 # app.conf (user/lib/appconf.c) with the sanitizers: the keys, their
 # defaults and refusals, and the `category` line the Open > menu reads.
 build/host/appconf_test: tests/host/appconf_test.c user/lib/appconf.c user/include/appconf.h \
@@ -1098,6 +1171,22 @@ build/host/vkeyboard_test: tests/host/vkeyboard_test.c user/programs/vkeyboard/v
 vkeyboard-host-test: build/host/vkeyboard_test
 	@printf '==> host check: '; build/host/vkeyboard_test
 host-tests: vkeyboard-host-test
+
+# The panel's list of transferk's jobs (user/programs/desktop/
+# transfer_jobs.c: a full list, a watch's answer with lost messages).
+build/host/transfer_jobs_test: tests/host/transfer_jobs_test.c \
+                               user/programs/desktop/transfer_jobs.c \
+                               user/programs/desktop/transfer_jobs.h \
+                               user/transfer/protocol.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -iquote user -iquote user/programs/desktop \
+	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/transfer_jobs_test.c \
+	    user/programs/desktop/transfer_jobs.c -o $@
+.PHONY: transfer-jobs-host-test
+transfer-jobs-host-test: build/host/transfer_jobs_test
+	@printf '==> host check: '; build/host/transfer_jobs_test
+host-tests: transfer-jobs-host-test
 
 # The Magnifier's lens (user/programs/desktop/lens.c: where it goes, the
 # magnified picture, its outline and label) with the sanitizers.

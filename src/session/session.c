@@ -1490,6 +1490,10 @@ int64_t session_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_
     if (op == SESSION_INFO)
         return info_op(a);
     if (op == SESSION_CONSOLE) {
+        /* The mode is 32 bits: anything above is not a mode (the reserved
+         * rule; K462 found it was cut off and the rest obeyed). */
+        if (a > UINT32_MAX)
+            return -EINVAL;
         mutex_lock(&session_mutex);
         bool test = __atomic_load_n(&console_test_runner, __ATOMIC_ACQUIRE) != NULL;
         int64_t r = console_op((uint32_t)a, b);

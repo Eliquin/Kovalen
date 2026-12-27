@@ -149,6 +149,28 @@ static void check_files(void)
 	CHECK(fcntl(fd, F_SETLK, &fl) == 0);
 	CHECK(flock(fd, LOCK_EX | LOCK_NB) == 0);
 	CHECK(flock(fd, LOCK_UN) == 0);
+	/* POSIX locks are the program's (K237): taken through one open, they
+	 * don't stop the program through another; an OFD lock (another
+	 * owner) is stopped; closing ANY descriptor of the file drops them. */
+	{
+		int other = open(DIR_ "/a.txt", O_RDWR);
+		CHECK(other >= 0);
+		struct flock w = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+		CHECK(fcntl(fd, F_SETLK, &w) == 0);
+		CHECK(fcntl(other, F_SETLK, &w) == 0);
+		struct flock g = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+		CHECK(fcntl(other, F_GETLK, &g) == 0 && g.l_type == F_UNLCK);
+		struct flock o = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+		errno = 0;
+		CHECK(fcntl(other, F_OFD_SETLK, &o) == -1 && errno == EAGAIN);
+		int third = open(DIR_ "/a.txt", O_RDONLY);
+		CHECK(third >= 0);
+		close(third);                   /* drops the program's locks */
+		CHECK(fcntl(other, F_OFD_SETLK, &o) == 0);
+		o.l_type = F_UNLCK;
+		CHECK(fcntl(other, F_OFD_SETLK, &o) == 0);
+		close(other);
+	}
 	close(fd);
 
 	/* O_EXCL, O_APPEND, rename, link, symlink, unlink. */

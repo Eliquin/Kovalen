@@ -199,6 +199,14 @@ enum wm_request {
     /* Snip (December 2026; "SNIP", below). */
     WM_SNIP,            /* 37: let the person snip a part of the screen
                            (struct wm_snip; /bin/snip only)                */
+    /* Transfers (December 2026; "TRANSFERS", below). */
+    WM_TRANSFER_PORT,   /* 38: transferk's port (attach: SEND|TRANSFER;
+                           only from the transferk this desktop started)   */
+    WM_TRANSFER_CONNECT,/* 39: where is transferk? (attach: the asker's
+                           port, SEND; no hello needed)                    */
+    WM_TRANSFER_SHOW,   /* 40: open the Transfers window, or bring it to
+                           the front (struct wm_transfer_connect; no hello
+                           needed; TR4)                                    */
 };
 
 struct wm_hello {
@@ -834,6 +842,9 @@ enum wm_event_kind {
     WM_EV_SNIP,             /* 135: the snip the person took, or why none
                                (struct wm_ev_snip; attach: its pixels,
                                shm READ, when result is WM_SNIP_OK)       */
+    WM_EV_TRANSFER_PORT,    /* 136: answer to WM_TRANSFER_CONNECT (struct
+                               wm_ev_transfer_port; attach: transferk's
+                               port, SEND only, when status is 0)         */
 };
 
 struct wm_ev_welcome {
@@ -1397,6 +1408,49 @@ struct wm_ev_magnifier {
 
 _Static_assert(sizeof(struct wm_magnify) == 24, "message layout");
 _Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
+
+/*
+ * TRANSFERS (December 2026; docs/TRANSFERS.md section 11). How a program
+ * finds the person's transfer service, transferk, without a published
+ * port name (a name is first come, first served: any program could take
+ * it first and receive every job).
+ *
+ * The desktop starts /bin/transferk as the person and restarts it if it
+ * ends (after 1, 2, 4 ... up to 60 seconds; at once when nothing failed).
+ * transferk sends WM_TRANSFER_PORT with its port attached; the desktop
+ * keeps it only from the pid it started (from anyone else the message is
+ * dropped and the handle closed). A program asks with
+ * WM_TRANSFER_CONNECT, its own port attached, and gets one
+ * WM_EV_TRANSFER_PORT on that port: status 0 with transferk's port
+ * attached (SEND only), or -EAGAIN while transferk is (re)starting.
+ * transferk watches the desktop's port for its hang-up (HANDLE_HUNG_UP)
+ * and stops at once when the desktop is gone: the session is over. A
+ * WM_TRANSFER_PORT without a port is ignored.
+ * One transferk per person: a later one of the same account stops (3).
+ * WM_TRANSFER_SHOW (TR4): Files' "N wait for you" opens the Transfers
+ * window the desktop starts (the window it trusts by pid); it only shows
+ * a window the person can close, so any of the person's programs may
+ * ask - but not an agent (the kernel's sender agent): a window popping up
+ * on its own is the person's to cause (TR4 review).
+ * Who may use the service is transferk's own check, per message
+ * (port_receive_who: the person's account only; agents may only look,
+ * until TR6), so the desktop hands the port to anyone who asks.
+ */
+#define WM_TRANSFER_PROGRAM "/bin/transferk"
+struct wm_transfer_port {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t version;               /* TX_VERSION (transfer/protocol.h)      */
+    uint32_t reserved;              /* 0                                     */
+};
+struct wm_transfer_connect {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t reserved[2];           /* 0                                     */
+};
+struct wm_ev_transfer_port {
+    struct wm_header header;        /* window = 0                            */
+    int32_t  status;                /* 0, or -EAGAIN (not running yet)       */
+    uint32_t version;               /* TX_VERSION transferk said             */
+};
 
 /*
  * SNIP (December 2026; docs/SNIP.md). A picture of a part of the screen

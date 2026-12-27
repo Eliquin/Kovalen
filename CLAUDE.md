@@ -186,7 +186,11 @@ In short:
   the new generation goes on top. The commit hash rules stay as they are.
 - No ISOs, firmware, large binaries or keys in git. ISOs and `.kapp` files
   go to the owner as files. Keep only `kovalen-release.iso` and delete
-  older ISOs.
+  older ISOs. **ISOs are sent compressed** (owner, 26 December 2026: it
+  saves their download): `xz -T0 -9 -k kovalen-release.iso` gives
+  `kovalen-release.iso.xz` (57 MB -> about 10 MB); send the `.xz` with
+  the SHA-256 of both files. The owner unpacks it (7-Zip) or writes it
+  with a tool that reads `.xz` itself.
 - **The Secure Boot signing key** (`kovalen-mok.key` / `.crt`) belongs to
   the owner. Never commit it, print it or paste it in chat. If a session
   doesn't have it, ask the owner. Release build:
@@ -424,6 +428,31 @@ In short:
   shortcuts, the Run box and the menus (K804). Kovalen-apps games need
   `category = games` (K802). Open: K801, K802, K804, K805 and the rest
   in PLAN.md.
+- **Helium-843** (27 December 2026, merged to `Development` from
+  wip/critical5): Transfers TR1-TR6 (docs/TRANSFERS.md: the engine and
+  journal, the person's transferk service with its protocol and client
+  library, the Transfers window and panel item with per-file Stop, Skip
+  and Undo, Files and the desktop's drops, pastes and Trash on transferk,
+  the `transfer` command, undo, cancel-and-remove, b2sum checksums and
+  checks, agents' transfer jobs with the person's yes; kernel parts K1-K4:
+  port senders, confined lookups, FILE_FROM_MEDIA), each step with a
+  fresh review fixed with tests, and debt K18, K30, K222, K234, K237,
+  K409, K462, K527 (in part), K712, K715, K716, K720, K741, K778. K760 was
+  reverted and reopened (lock files rely on an open file's name staying).
+  After the full runs: transferk ends with the desktop at once, holds no
+  file open (Keep files could not move /config, K822), one per person;
+  the root dialog's refusal waits for its window; two fuzzer shims fixed.
+  Tests: six full `make test` runs on the way; together they passed every
+  part (run 5 on cdd36a6: plain 1692/1692, IOMMU 724/724, host checks,
+  Secure Boot, boot policy, boot stages, recovery, boot menu, GPT stick,
+  secure screen, hw faults, service kill, scrollback, battery; run 6 on
+  3196e6a: plain 1690/1692, the two (the syscall fuzz test's settle and a
+  block cache stress heap count) passed 4/4 on 1 and 4 CPUs; then Rust and
+  C# checks, early fault, no-AML 311/311, C# 20/20 and all quick fuzzers).
+  No single clean full run: the owner chose to rerun only what failed.
+  Not on the Legion yet: Transfers, the camera fix. Open: K760, K818-K822
+  (K822 important: Keep files when /config is busy) and the rest in
+  PLAN.md. Lesson: a full `make test` after each debt batch and TR step.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

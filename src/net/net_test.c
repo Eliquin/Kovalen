@@ -193,11 +193,15 @@ KTEST_WITH_NETK(dhcp_gives_an_address_and_the_gateway_answers_ping)
 #define ARP_ME      NET_IPV4(10, 98, 0, 1)
 #define ARP_GATEWAY NET_IPV4(10, 98, 0, 254)
 
+/* What the adapter sent last (K30: the check of the old MAC). */
+static uint8_t arp_sent[64];
+static size_t arp_sent_count;
+
 static int arp_discard(struct netdev *dev, const void *frame, size_t length)
 {
     (void)dev;
-    (void)frame;
-    (void)length;
+    memcpy(arp_sent, frame, length < sizeof arp_sent ? length : sizeof arp_sent);
+    arp_sent_count++;
     return 0;
 }
 
@@ -278,11 +282,22 @@ KTEST(arp_takes_a_new_mac_once_the_entry_is_not_fresh)
     net_test_arp_age(&arp_dev, NET_ARP_FRESH_MS - 1000);
     arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);
     bool kept = arp_holds(ARP_GATEWAY, mac_a);
-    /* Past it: a router's failover, a replaced card - taken (and the
-     * log says the gateway moved). */
+    /* Past it: the old MAC is asked first, straight (K30) - a "who has"
+     * to mac_a's own address, about the gateway - and kept meanwhile. */
     net_test_arp_age(&arp_dev, 2000);
     uint64_t refused = net_test_arp_refused();
+    size_t sent = arp_sent_count;
     arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);
+    bool asked = arp_sent_count == sent + 1 && memcmp(arp_sent, mac_a, ETH_ALEN) == 0 &&
+                 be16(arp_sent + 12) == ETHERTYPE_ARP && be16(arp_sent + 14 + 6) == 1 &&
+                 be32(arp_sent + 14 + 24) == ARP_GATEWAY;
+    bool held = arp_holds(ARP_GATEWAY, mac_a);
+    arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);     /* again: no second question */
+    bool once = arp_sent_count == sent + 1 && arp_holds(ARP_GATEWAY, mac_a);
+    /* It stays silent past ARP_CHALLENGE_MS: a router's failover, a
+     * replaced card - taken at the next packet sent (and the log says the
+     * gateway moved). */
+    net_test_arp_age(&arp_dev, 1100);
     bool moved = arp_holds(ARP_GATEWAY, mac_b);
     bool not_refused = net_test_arp_refused() == refused;
     /* Past its lifetime it isn't used to send - but a machine's packet
@@ -290,13 +305,52 @@ KTEST(arp_takes_a_new_mac_once_the_entry_is_not_fresh)
     net_test_arp_age(&arp_dev, NET_ARP_LIFETIME_MS + 1000);
     bool expired = arp_holds(ARP_GATEWAY, NULL);
     arp_send_in(1, mac_a, ARP_GATEWAY, NET_IPV4(10, 98, 0, 77));     /* not asking us */
+    net_test_arp_age(&arp_dev, 1100);               /* b, asked, stays silent */
     bool back = arp_holds(ARP_GATEWAY, mac_a);
     net_test_arp_forget(&arp_dev);
     KCHECK(kept);
+    KCHECK(asked);
+    KCHECK(held);
+    KCHECK(once);
     KCHECK(moved);
     KCHECK(not_refused);
     KCHECK(expired);
     KCHECK(back);
+}
+
+/* K30: someone claims an address whose machine is still there. The old
+ * MAC is asked; it answers; the claim is refused, however often it comes
+ * and however long it waits - the old one answers each new question. */
+KTEST(arp_keeps_a_machine_that_still_answers_against_a_claim)
+{
+    arp_setup();
+    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    net_test_arp_age(&arp_dev, NET_ARP_FRESH_MS + 1000);
+    uint64_t refused = net_test_arp_refused();
+    size_t sent = arp_sent_count;
+    arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);     /* the claim: a is asked */
+    bool asked = arp_sent_count == sent + 1 && memcmp(arp_sent, mac_a, ETH_ALEN) == 0;
+    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);     /* a answers */
+    net_test_arp_age(&arp_dev, 5000);               /* long past the question */
+    bool kept = arp_holds(ARP_GATEWAY, mac_a);
+    arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);     /* fresh again: refused flat */
+    bool still = arp_holds(ARP_GATEWAY, mac_a);
+    /* Once a is no longer fresh, b's next claim asks again; a answers. */
+    net_test_arp_age(&arp_dev, NET_ARP_FRESH_MS + 1000);
+    sent = arp_sent_count;
+    arp_send_in(1, mac_b, ARP_GATEWAY, ARP_GATEWAY);
+    bool asked_again = arp_sent_count == sent + 1;
+    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    net_test_arp_age(&arp_dev, 2000);
+    bool kept_again = arp_holds(ARP_GATEWAY, mac_a);
+    uint64_t refusals = net_test_arp_refused() - refused;
+    net_test_arp_forget(&arp_dev);
+    KCHECK(asked);
+    KCHECK(kept);
+    KCHECK(still);
+    KCHECK(asked_again);
+    KCHECK(kept_again);
+    KCHECK_EQ(refusals, 3);             /* two answered questions, one fresh refusal */
 }
 
 KTEST(arp_ignores_odd_packets)

@@ -1057,3 +1057,44 @@ KTEST(vmm_no_cpu_sees_a_freed_frame_through_a_stale_translation)
     if (cpus > 1)
         KCHECK(on_cpus > 1);            /* it really ran on other CPUs   */
 }
+
+/* K222: programs' page tables are counted (vmm_user_table_pages) and the
+ * leak checks count them as in use - a table freed under a LIVE program
+ * (reclaim's vmm_unmap_if taking the last page of a 2 MiB range) moves a
+ * page from "user tables" to "free", and the comparable count holds.
+ * Another program may make or free tables meanwhile: the counter is read
+ * around each step and the step retried a few times if it moved. */
+KTEST(vmm_user_tables_are_counted_and_a_live_programs_freed_table_is_no_leak)
+{
+    struct address_space *space = vmm_space_create();
+    KCHECK(space != NULL);
+    if (space == NULL)
+        return;
+    const uintptr_t va = 0x0000500000000000ull;    /* a path of its own */
+    phys_addr_t page = pmm_alloc_page_zeroed();
+    KCHECK(page != PHYS_NULL);
+    bool mapped_right = false, unmapped_right = false;
+    for (int attempt = 0; attempt < 5 && !mapped_right; attempt++) {
+        uint64_t u0 = vmm_user_table_pages();
+        KCHECK_EQ(vmm_map_page(space, va, page, VMM_USER | VMM_WRITE), 0);
+        mapped_right = vmm_user_table_pages() == u0 + 3;    /* PDPT, PD, PT */
+        if (!mapped_right) {
+            KCHECK_EQ(vmm_unmap_if(space, va, page, NULL), 0);
+        }
+    }
+    KCHECK(mapped_right);
+    for (int attempt = 0; attempt < 5 && !unmapped_right; attempt++) {
+        uint64_t u1 = vmm_user_table_pages();
+        KCHECK_EQ(vmm_unmap_if(space, va, page, NULL), 0);
+        unmapped_right = vmm_user_table_pages() + 3 == u1;  /* every empty table goes */
+        if (!unmapped_right)
+            KCHECK_EQ(vmm_map_page(space, va, page, VMM_USER | VMM_WRITE), 0);
+    }
+    KCHECK(unmapped_right);
+    pmm_free_page(page);
+    /* The space itself still holds its top-level table, counted until the
+     * space goes. */
+    uint64_t u2 = vmm_user_table_pages();
+    vmm_space_destroy(space);
+    KCHECK(vmm_user_table_pages() < u2);
+}

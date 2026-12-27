@@ -125,7 +125,8 @@ struct vm_region;
 #define PAGE_CACHE_KEPT_MAX_PAGES 8192
 
 /* The cache of the file `file` is an open of, made if there is none yet,
- * with a new reference: 0 or -ENOMEM (or a file system error). */
+ * with a new reference: 0 or -ENOMEM (or a file system error); -EINVAL
+ * for an open with FILE_FROM_MEDIA (it is never mapped). */
 int  page_cache_get(struct vfs_file *file, struct page_cache **out);
 /* The cache of that file if one exists (a new reference), else NULL. */
 struct page_cache *page_cache_find(struct vfs_file *file);

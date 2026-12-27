@@ -89,6 +89,8 @@ struct xhci_fake_status {
     bool     failed, gone;              /* the controller                 */
     uint32_t resets;
     uint64_t kept_pages;                /* never reused                   */
+    uint32_t port_failed;               /* port 1's failed attaches (3: given
+                                           up until a replug)             */
 };
 struct xhci *xhci_test_fake_running(volatile uint8_t *regs, size_t size, uint32_t timeout_ms);
 int  xhci_test_fake_device(struct xhci *x, bool keyboard);
@@ -151,6 +153,15 @@ void xhci_test_fake_unplug(struct xhci *x);
  * and the controller's thread retires it, as recover_endpoint's failure
  * would lead to. */
 void xhci_test_fake_break_camera(struct xhci *x);
+
+/* K18, the event storm (xhci_test.c): the fake disk's SCSI command as
+ * msc.c would send it (storage_command: 0 passed, 1 failed, -EIO,
+ * -ENODEV); and the physical address of the device's ring at each
+ * context index (0 where it has none), so that hostile events can name
+ * TRBs on them. */
+int  xhci_test_fake_storage_command(struct xhci *x, const uint8_t *cdb, uint8_t cdb_length,
+                                    bool in, void *data, uint32_t length, uint32_t *actual);
+void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32]);
 
 /* Where in a DMA run of `room` bytes at physical `phys` a buffer of
  * `want` bytes (at most 64 KiB) starts so that it crosses no 64 KiB

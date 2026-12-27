@@ -516,6 +516,9 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     /* The file chooser's portal answers (portal.c checks who sent it). */
     if (portal_message(pid, data, size, handle))
         return;
+    /* transferk's port, and programs asking for it (transfers.c). */
+    if (transfers_message(pid, data, size, handle))
+        return;
     /* Only hello, a big drag's start and the portal's carry a handle. */
     int list = -1;
     if (handle >= 0 && h->type == WM_DRAG_START_SHARED)
@@ -759,11 +762,13 @@ static void read_messages(void)
     /* Messages are at most PORT_MESSAGE_MAX bytes; align for the structs. */
     _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
     for (int n = 0; n < MESSAGE_BATCH; n++) {
-        struct port_message_info info;
-        long size = port_receive(desktop.port, data, sizeof data, &info, 0);
+        struct port_message_who info;
+        long size = port_receive_who(desktop.port, data, sizeof data, &info, 0);
         if (size < 0)
             return;                     /* -ETIMEDOUT/-EAGAIN: no more */
+        desktop.sender_agent = info.sender_agent;
         on_message(info.sender_pid, data, (size_t)size, info.handle);
+        desktop.sender_agent = 0;
     }
 }
 
@@ -1427,6 +1432,7 @@ static int start_up(void)
 
 static void shut_down(void)
 {
+    transfers_stop();
     /* Dropping every program: they see our port hang up and get
      * WM_EVENT_GONE; the wm library then gives up its windows. */
     for (int i = 0; i < MAX_CLIENTS; i++)
@@ -1562,6 +1568,9 @@ int main(int argc, char **argv)
         t = snip_tick();
         if (t < timeout)
             timeout = t;
+        t = transfers_tick();
+        if (t < timeout)
+            timeout = t;
         if (desktop.now >= next_reap) {
             apps_reap();
             portal_reap();
@@ -1660,9 +1669,9 @@ int main(int argc, char **argv)
         }
 
         /* Sleep until something happens. */
-        struct handle_wait items[3 + MAX_CLIENTS];
-        int owner[3 + MAX_CLIENTS];
-        int64_t owner_pid[3 + MAX_CLIENTS];
+        struct handle_wait items[4 + MAX_CLIENTS];
+        int owner[4 + MAX_CLIENTS];
+        int64_t owner_pid[4 + MAX_CLIENTS];
         size_t count = 0;
         items[count++] = (struct handle_wait){ .handle = desktop.input, .wanted = HANDLE_READABLE };
         items[count++] = (struct handle_wait){ .handle = desktop.display.handle, .wanted = 0 };
@@ -1673,6 +1682,13 @@ int main(int argc, char **argv)
                 owner_pid[count] = clients[i].pid;
                 items[count++] = (struct handle_wait){ .handle = clients[i].port, .wanted = 0 };
             }
+        size_t clients_end = count;
+        /* transferk's events for the panel (transfers.c), after the
+         * clients: not a client's port, never doomed. */
+        int transfer_port = transfers_port();
+        if (transfer_port >= 0)
+            items[count++] = (struct handle_wait){ .handle = transfer_port,
+                                                   .wanted = HANDLE_READABLE };
         long ready = handle_wait(items, count, timeout);
         if (ready < 0 && ready != -ETIMEDOUT) {
             if (ready == -EINTR)
@@ -1691,7 +1707,10 @@ int main(int argc, char **argv)
         /* read_messages() above may have ended a client and given its
          * slot (and even the same handle number) to a NEW one: only the
          * client we waited on may be doomed for that port's hang-up. */
-        for (size_t i = 3; i < count; i++) {
+        if (transfer_port >= 0 && (items[clients_end].ready & HANDLE_READABLE) &&
+            transfers_port() == transfer_port)
+            transfers_read();
+        for (size_t i = 3; i < clients_end; i++) {
             struct client *c = &clients[owner[i]];
             if ((items[i].ready & (HANDLE_HUNG_UP | HANDLE_INVALID)) && c->used &&
                 c->port == items[i].handle && c->pid == owner_pid[i])

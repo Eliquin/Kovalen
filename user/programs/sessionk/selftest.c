@@ -165,3 +165,34 @@ int sessionk_selftest(void)
     printf("sessionk selftest: %d checks, %d failed\n", checks, failed);
     return failed == 0 ? 0 : 1;
 }
+
+/* ------------------------------------------------- SYS_SESSION's rules -- */
+
+int sessionk_check_calls(void)
+{
+    checks = failed = 0;
+    struct session_info info;
+    memset(&info, 0xA5, sizeof info);
+    CHECK(syscall2(SYS_SESSION, SESSION_INFO, (uint64_t)&info) == 0, "SESSION_INFO");
+    /* The control: the call is ours (not -EPERM), so the refusals below
+     * are the checks themselves. */
+    CHECK(syscall2(SYS_SESSION, SESSION_INFO, 8) == -EFAULT, "SESSION_INFO into page 0");
+    CHECK(syscall3(SYS_SESSION, 0, 0, 0) == -EINVAL, "operation 0");
+    CHECK(syscall3(SYS_SESSION, 99, 0, 0) == -EINVAL, "an unknown operation");
+    CHECK(syscall3(SYS_SESSION, ((uint64_t)1 << 32) | SESSION_INFO, (uint64_t)&info, 0) == -EINVAL,
+          "SESSION_INFO with high bits set");
+    /* SESSION_CONSOLE's mode and message are checked before anything
+     * else: no console starts, nothing waits. */
+    CHECK(syscall3(SYS_SESSION, SESSION_CONSOLE, 0, 0) == -EINVAL, "console mode 0");
+    CHECK(syscall3(SYS_SESSION, SESSION_CONSOLE, 4, 0) == -EINVAL, "console mode 4");
+    CHECK(syscall3(SYS_SESSION, SESSION_CONSOLE, ((uint64_t)1 << 32) | SESSION_CONSOLE_WAIT, 0) ==
+          -EINVAL, "console mode with high bits set");
+    static char message[SESSION_MESSAGE_MAX + 2];
+    memset(message, 'x', sizeof message - 1);
+    CHECK(syscall3(SYS_SESSION, SESSION_CONSOLE, SESSION_CONSOLE_CONTINUE, (uint64_t)message) ==
+          -EINVAL, "a message longer than SESSION_MESSAGE_MAX");
+    CHECK(syscall3(SYS_SESSION, SESSION_CONSOLE, SESSION_CONSOLE_CONTINUE, 8) == -EFAULT,
+          "a message in page 0");
+    printf("sessionk: %d of %d call checks held\n", checks - failed, checks);
+    return failed == 0 ? 0 : 1;
+}

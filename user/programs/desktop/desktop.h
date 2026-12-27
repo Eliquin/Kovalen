@@ -588,11 +588,14 @@ size_t places_count(struct settings *s);
 /* ----------------------------------------------------------- jobs.c -- */
 
 /*
- * Copies and moves into the desktop (K261): each on its own thread, up to
- * JOBS_AT_ONCE at a time, the rest waiting in order. icons.c shows each
- * one's progress box. See jobs.c.
+ * Copies and moves into the desktop (K261), done by transferk (TR4): each
+ * followed on a thread of its own, JOBS_AT_ONCE at a time, the rest
+ * waiting in order. icons.c shows each one's progress box. See jobs.c.
  */
-#define JOBS_AT_ONCE 4
+/* One at a time (TR4): every desktop job writes to the desktop's disk,
+ * where transferk runs one job at a time anyway - so the queue here says
+ * what really happens, and its boxes don't all claim to be copying. */
+#define JOBS_AT_ONCE 1
 struct desk_job {
     struct desk_job  *next;
     uint32_t          id;
@@ -602,10 +605,18 @@ struct desk_job {
     size_t            count;
     char              dest[FILE_PATH_MAX];
     bool              move;
+    bool              trash;            /* Delete: a Move to Trash (dest "") */
     struct op_report  report;
     volatile uint32_t cancel;           /* main thread -> worker           */
     volatile uint32_t finished;         /* worker -> main thread           */
-    volatile uint32_t item;             /* the one being worked on         */
+    volatile uint32_t items_done;       /* transferk's count, every level  */
+    volatile uint32_t items_total;
+    bool              rename_clashes;   /* [files] name_clash = rename     */
+    bool              verify_copies;    /* [files] verify_copies (TR6)     */
+    uint32_t          waiting;          /* results: set aside for the      */
+    bool              paused;           /* person in Transfers; a job      */
+    char              paused_why[96];   /* that paused, and why            */
+    uint64_t          tx_job;           /* transferk's last job (0: none)  */
     unsigned          start_order, end_order;  /* 1, 2...: the self-test   */
     /* icons.c's: */
     uint64_t          added;            /* uptime when it came             */
@@ -614,8 +625,15 @@ struct desk_job {
     bool              clip_clear;
 };
 /* A new job (copied lists): started at once if fewer than JOBS_AT_ONCE
- * run, else queued. NULL only without memory. */
-struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move);
+ * run, else queued. `rename_clashes`: a taken name gets "x (2)" at once
+ * (else those files wait for the person); `verify_copies`: a copy is
+ * read back (a move always is). NULL only without memory. */
+struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move,
+                          bool rename_clashes, bool verify_copies);
+/* Delete: the items to the Trash, by transferk (the Trash's only writer,
+ * TR4 review). Started at once, beside a copy: transferk runs Trash jobs
+ * beside the disk's other jobs. NULL only without memory. */
+struct desk_job *jobs_add_trash(const char *const *paths, size_t count);
 /* Stop it: a waiting one at once, a running one at its next file. */
 void   jobs_cancel(struct desk_job *j);
 /* A finished job (once each; NULL: none now), its worker joined; free it
@@ -629,6 +647,8 @@ bool   jobs_busy(void);
 size_t jobs_waiting_before(const struct desk_job *j);
 /* The self-test: workers wait before their first file while held. */
 void   jobs_hold(bool hold);
+/* The self-test: jobs go to the transferk published as `name`. */
+void   jobs_use_service(const char *name);
 
 /* --------------------------------------------------------- the screen -- */
 
@@ -644,6 +664,9 @@ struct desktop {
     struct gfx_display display;         /* frame = the back buffer         */
     int                input;
     int                port;            /* published as WM_PORT_NAME       */
+    uint32_t           sender_agent;    /* the message being handled: its
+                                         * sender's agent (0: none), as the
+                                         * kernel took it (port_receive_who) */
     int32_t            width, height;   /* the screen                      */
     enum desktop_layout layout;         /* Pantheon (panel) or Classic (taskbar) */
     struct gfx_rect    work;            /* where windows go: the screen less the bar */
@@ -1128,6 +1151,27 @@ bool magnify_drawing(void);
 void magnify_frame_start(struct gfx_damage *d);
 void magnify_frame_draw(struct gfx_surface *s, const struct gfx_damage *d);
 void magnify_state(struct magnify_state *out);
+
+/* transfers.c: starts /bin/transferk and hands out its port (wm/protocol.h
+ * "TRANSFERS"). transfers_message takes WM_TRANSFER_PORT/CONNECT (true:
+ * handled, handle taken); transfers_tick restarts it when it ended. */
+bool     transfers_message(int64_t pid, const void *data, size_t size, int handle);
+bool     transfers_show_allowed(uint32_t sender_agent, const void *data, size_t size);
+uint64_t transfers_tick(void);
+void     transfers_stop(void);
+/* The panel's Transfers item (TR3): the port transferk's events come to
+ * (-1 none; the main loop waits on it and calls transfers_read when it is
+ * readable), how many jobs are active (queued, running, paused, waiting),
+ * whether one waits for the person, and the window (to the front if we
+ * started it and it is open, else started). */
+int      transfers_port(void);
+void     transfers_read(void);
+uint32_t transfers_active(void);
+bool     transfers_waiting(void);
+void     transfers_open_window(void);
+/* The shell scene only: show `active` jobs (the first waiting for the
+ * person if `waiting`); 0 shows none again. */
+void     transfers_scene(uint32_t active, bool waiting);
 
 /* SNIP (snip.c; wm/protocol.h). WM_SNIP from Snip starts a capture: after
  * its delay the scene is frozen (compose_scene while snip_freezing, which

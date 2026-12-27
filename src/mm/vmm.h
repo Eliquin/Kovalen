@@ -262,6 +262,10 @@ void vmm_leave_space(const void *space);
 struct pmm_stats;
 void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables, struct pmm_stats *pages);
 
+/* Pages holding programs' page tables (their top-level tables and all of
+ * their lower half), now (K222): the leak checks count them as in use. */
+uint64_t vmm_user_table_pages(void);
+
 /* The highest user address + 1: the lower half of the address space. */
 #define USER_SPACE_END 0x0000800000000000ull
 

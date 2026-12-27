@@ -374,7 +374,7 @@ static void log_checks(struct ktest_context *ktest_ctx, struct sock *l,
 
     /* Open: its TCP connection (2 bytes out), named and counted. */
     const size_t max = NET_CONN_LOG_MAX + SOCKETS_MAX;
-    long n = netlog_collect(list, max);
+    long n = netlog_collect(list, max, 1);
     KCHECK(n > 0);
     struct net_conn_record *tcp = find(list, n, pid, NET_FW_PROTO_TCP, true);
     KCHECK(tcp != NULL);
@@ -387,12 +387,12 @@ static void log_checks(struct ktest_context *ktest_ctx, struct sock *l,
     KCHECK(tcp->start_ms != 0 && tcp->end_ms == 0);
     /* Another account sees none of it; its own does. */
     struct cred old = cred_set_current((struct cred){ UID_USER + 1, GID_USERS, 0 });
-    long other = netlog_collect(list, max);
+    long other = netlog_collect(list, max, 1);
     bool leaked = false;
     for (long i = 0; i < other && (size_t)i < max; i++)
         leaked |= list[i].pid == pid;
     cred_set_current(CRED_USER);
-    long mine = netlog_collect(list, max);
+    long mine = netlog_collect(list, max, 1);
     cred_set_current(old);
     KCHECK(!leaked);
     KCHECK(find(list, mine, pid, NET_FW_PROTO_TCP, true) != NULL);
@@ -408,7 +408,7 @@ static void log_checks(struct ktest_context *ktest_ctx, struct sock *l,
     sock_close(a);
     *ap = NULL;
     KCHECK(WAIT_UNTIL(netlog_test_written() >= written + 2, 5000));
-    n = netlog_collect(list, max);
+    n = netlog_collect(list, max, 1);
     tcp = find(list, n, pid, NET_FW_PROTO_TCP, false);
     KCHECK(tcp != NULL);
     KCHECK_EQ(tcp->bytes_out, 2u);
@@ -441,6 +441,121 @@ KTEST(connection_log_shows_a_programs_connections_to_its_account)
         sock_close(a);
     sock_close(l);
     KCHECK(list != NULL);
+}
+
+/* K409: an unconnected UDP socket talks to 200 machines (loopback ports
+ * here): version 2 shows each of the first 64 with its own counts and the
+ * other 136 together, while it is open and after it ended; version 1 still
+ * one record with the whole socket's counts. A reply is counted for its
+ * peer, and a flood of peers costs one table and 65 records. */
+static long v2_find(const struct net_conn_record_v2 *list, long n, uint16_t port, uint64_t t0,
+                    bool live, uint32_t flag, uint16_t remote_port, long *count)
+{
+    long found = -1;
+    *count = 0;
+    for (long i = 0; i < n && i < NET_CONN_LOG2_WRITE_MAX; i++) {
+        const struct net_conn_record *c = &list[i].c;
+        if (c->local_port != port || c->start_ms < t0 || c->protocol != NET_FW_PROTO_UDP ||
+            ((c->flags & NET_CONN_LIVE) != 0) != live || !(c->flags & flag))
+            continue;
+        (*count)++;
+        if (remote_port == 0 || c->remote_port == remote_port)
+            found = i;
+    }
+    return found;
+}
+
+KTEST(connection_log_keeps_each_udp_peer_apart)
+{
+    enum { PEERS = 200 };
+    struct net_conn_record_v2 *list = kcalloc(NET_CONN_LOG2_WRITE_MAX, sizeof *list);
+    struct net_conn_record *v1 = kcalloc(NET_CONN_LOG_MAX + SOCKETS_MAX, sizeof *v1);
+    struct sock *s = NULL, *peer = NULL;
+    KCHECK(list != NULL && v1 != NULL);
+    KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &s), 0);
+    KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &peer), 0);
+    if (list == NULL || v1 == NULL || s == NULL || peer == NULL)
+        goto out;
+    uint64_t t0 = timer_uptime_ms();
+    KCHECK_EQ(sock_bind(s, INET_LOOPBACK, 0), 0);
+    KCHECK_EQ(sock_bind(peer, INET_LOOPBACK, 0), 0);
+    netlog_test_tag(s, "");                     /* a program's (the kernel's own aren't logged) */
+    uint16_t me = s->local_port, first = peer->local_port;
+    /* Three datagrams of 10 bytes to the first peer, which answers 7. */
+    for (int i = 0; i < 3; i++)
+        KCHECK_EQ(sock_sendto(s, "0123456789", 10, INET_LOOPBACK, first), 10);
+    KCHECK_EQ(sock_sendto(peer, "answer!", 7, INET_LOOPBACK, me), 7);
+    KCHECK(WAIT_UNTIL(s->log.datagrams_in == 1, 2000));
+    /* 199 more machines, 5 bytes each (nobody listens: unanswered). */
+    for (int i = 1, port = 50000; i < PEERS; port++) {
+        if (port == first || port == me)
+            continue;
+        KCHECK_EQ(sock_sendto(s, "hello", 5, INET_LOOPBACK, (uint16_t)port), 5);
+        i++;
+    }
+
+    /* Open. Version 2: 64 peers, one "others" record with the rest. */
+    long n = netlog_collect(list, NET_CONN_LOG2_WRITE_MAX, 2), peers, others;
+    long at = v2_find(list, n, me, t0, true, NET_CONN_PEER, first, &peers);
+    long rest = v2_find(list, n, me, t0, true, NET_CONN_OTHER_PEERS, 0, &others);
+    KCHECK_EQ(peers, NET_CONN_PEERS_MAX);
+    KCHECK_EQ(others, 1);
+    KCHECK(at >= 0 && rest >= 0);
+    if (at >= 0) {
+        const struct net_conn_record_v2 *r = &list[at];
+        KCHECK_EQ(r->c.bytes_out, 30u);
+        KCHECK_EQ(r->datagrams_out, 3u);
+        KCHECK_EQ(r->c.bytes_in, 7u);
+        KCHECK_EQ(r->datagrams_in, 1u);
+        KCHECK_EQ(r->c.remote_address, INET_LOOPBACK);
+        KCHECK(r->c.flags & NET_CONN_UNCONNECTED);
+        KCHECK(r->c.flags & NET_CONN_LOOPBACK);
+        KCHECK(r->c.start_ms >= t0 && r->last_ms >= r->c.start_ms);
+        KCHECK_EQ(strcmp(r->c.program, "kernel test"), 0);
+    }
+    if (rest >= 0) {
+        const struct net_conn_record_v2 *r = &list[rest];
+        KCHECK_EQ(r->datagrams_out, (uint64_t)(PEERS - NET_CONN_PEERS_MAX));
+        KCHECK_EQ(r->c.bytes_out, 5u * (PEERS - NET_CONN_PEERS_MAX));
+        KCHECK_EQ(r->c.remote_address, 0u);
+    }
+    /* Version 1: one record, the whole socket. */
+    long n1 = netlog_collect(v1, NET_CONN_LOG_MAX + SOCKETS_MAX, 1), mine = 0;
+    for (long i = 0; i < n1 && i < NET_CONN_LOG_MAX + SOCKETS_MAX; i++) {
+        if (v1[i].local_port != me || v1[i].start_ms < t0 || !(v1[i].flags & NET_CONN_LIVE))
+            continue;
+        mine++;
+        KCHECK_EQ(v1[i].bytes_out, 30u + 5u * (PEERS - 1));
+        KCHECK_EQ(v1[i].bytes_in, 7u);
+        KCHECK(v1[i].flags & NET_CONN_UNCONNECTED);
+        KCHECK_EQ(v1[i].flags & (NET_CONN_PEER | NET_CONN_OTHER_PEERS), 0u);
+    }
+    KCHECK_EQ(mine, 1);
+
+    /* Ended: its record and its 65 peers' go into the ring. */
+    uint64_t written = netlog_test_written();
+    sock_close(s);
+    s = NULL;
+    KCHECK(WAIT_UNTIL(netlog_test_written() >= written + 1 + NET_CONN_PEERS_MAX + 1, 2000));
+    n = netlog_collect(list, NET_CONN_LOG2_WRITE_MAX, 2);
+    at = v2_find(list, n, me, t0, false, NET_CONN_PEER, first, &peers);
+    v2_find(list, n, me, t0, false, NET_CONN_OTHER_PEERS, 0, &others);
+    KCHECK_EQ(peers, NET_CONN_PEERS_MAX);
+    KCHECK_EQ(others, 1);
+    KCHECK(at >= 0 && list[at].c.end_ms != 0 && list[at].c.bytes_in == 7);
+    n1 = netlog_collect(v1, NET_CONN_LOG_MAX + SOCKETS_MAX, 1);
+    mine = 0;
+    for (long i = 0; i < n1 && i < NET_CONN_LOG_MAX + SOCKETS_MAX; i++)
+        if (v1[i].local_port == me && v1[i].start_ms >= t0 && !(v1[i].flags & NET_CONN_LIVE))
+            mine++;
+    KCHECK_EQ(mine, 1);
+out:
+    if (s != NULL)
+        sock_close(s);
+    if (peer != NULL)
+        sock_close(peer);
+    kfree(list);
+    kfree(v1);
 }
 
 /* The network's service threads sleep until there is work - since G7 for

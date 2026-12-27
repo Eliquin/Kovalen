@@ -1129,8 +1129,16 @@ static void file_destroy(struct kobject *object)
     kfree(file);
 }
 
+/* A program closed one of its handles to this open: POSIX locks (K237)
+ * are the program's, and go with ANY of its handles to the file. */
+static void file_handle_closed_by(struct kobject *object, int64_t pid)
+{
+    vfs_lock_release_process((struct vfs_file *)object, pid);
+}
+
 static const struct kobject_ops file_ops = {
     .destroy = file_destroy,
+    .handle_closed_by = file_handle_closed_by,
 };
 
 struct vfs_file *vfs_file_from_object(struct kobject *object)
@@ -1161,6 +1169,16 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
     if ((flags & FILE_UNNAMED) &&
         (!(flags & FILE_WRITE) || (flags & ~(FILE_UNNAMED | FILE_READ | FILE_WRITE))))
         return -EINVAL;
+    /* FILE_NO_LINKS: a folder, read only (it is a base, not a file). */
+    if ((flags & FILE_NO_LINKS) &&
+        ((flags & (FILE_READ | FILE_DIRECTORY)) != (FILE_READ | FILE_DIRECTORY) ||
+         (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE | FILE_APPEND | FILE_EXCLUSIVE |
+                   FILE_UNNAMED | FILE_FROM_MEDIA))))
+        return -EINVAL;
+    /* FILE_FROM_MEDIA (K4): for reading only. */
+    if ((flags & FILE_FROM_MEDIA) &&
+        (!(flags & FILE_READ) || (flags & ~(FILE_FROM_MEDIA | FILE_READ | FILE_NOFOLLOW))))
+        return -EINVAL;
 
     char normal[FILE_PATH_MAX];
     struct filesystem *fs;
@@ -1189,6 +1207,11 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
         release(fs);
         kfree(real);
         return -EROFS;
+    }
+    if ((flags & FILE_FROM_MEDIA) && fs->device != NULL && !fs->ops->reads_from_media) {
+        release(fs);
+        kfree(real);
+        return -ENOSYS;
     }
 
     struct vfs_file *file = kzalloc(sizeof *file);
@@ -1430,6 +1453,17 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
      * mappings wrote, and a file on a disk gets one at its first read, kept
      * after the last close, so reading it again needs no file system (debt
      * K91). Files in RAM (ramfs, bootfs) are in memory already. */
+    /* FILE_FROM_MEDIA (K4): from the disk itself - no page cache, and the
+     * file system's DATA reads (block_read_file_data) go to the driver
+     * while it reads; its metadata still goes through the block cache. */
+    if (file->flags & FILE_FROM_MEDIA) {
+        struct thread *self = thread_current();
+        KASSERT(self != NULL);
+        self->reads_from_media++;
+        long n = vfs_pread_direct(file, offset, buffer, size);
+        self->reads_from_media--;
+        return n;
+    }
     struct page_cache *pc = page_cache_find(file);
     if (pc == NULL && file->fs->device != NULL && page_cache_get(file, &pc) < 0)
         pc = NULL;
@@ -2188,7 +2222,15 @@ int vfs_volume_plug(const char *path, uint64_t *out)
     return NAME_OP(path, FOLLOW, false, plug_of(fs, out));
 }
 
-static int rename_once(const char *from, const char *to, bool replace);
+/* What a replace asks beyond a rename (NULL: a rename). */
+struct replace_opts {
+    uint32_t flags;
+    const struct file_replace_expect *expect;
+};
+static int rename_once(const char *from, const char *to, const struct replace_opts *replace);
+static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
+                     const struct replace_opts *replace, const struct beneath *ba,
+                     const struct beneath *bb);
 
 int vfs_rename(const char *from, const char *to)
 {
@@ -2196,31 +2238,75 @@ int vfs_rename(const char *from, const char *to)
      * replaces. */
     drop_cached(from, true);
     drop_cached(to, true);
-    int err = rename_once(from, to, false);
+    int err = rename_once(from, to, NULL);
     if (err == -EBUSY && drop_cached_volume(from))
-        err = rename_once(from, to, false);
+        err = rename_once(from, to, NULL);
     return err;
 }
 
 int vfs_replace(const char *from, const char *to)
 {
+    return vfs_replace_ex(from, to, 0, NULL);
+}
+
+int vfs_replace_ex(const char *from, const char *to, uint32_t flags,
+                   const struct file_replace_expect *expect)
+{
+    if ((flags & ~FILE_REPLACE_KNOWN) != 0 ||
+        ((flags & FILE_REPLACE_EXPECT) != 0) != (expect != NULL) ||
+        (expect != NULL && (expect->reserved != 0 || expect->modified_ns >= 1000000000u)))
+        return -EINVAL;
+    struct replace_opts opts = { flags, expect };
+    bool follow = (flags & FILE_REPLACE_NOFOLLOW) == 0;
     /* As rename: the idle cached pages of both files go. `to` is the
-     * file a link there names (rename_once follows it too). */
+     * file a link there names (rename_once follows it too), unless
+     * NOFOLLOW. */
     char target[FILE_PATH_MAX];
-    if (vfs_realpath(to, true, target) == 0)
+    if (vfs_realpath(to, follow, target) == 0)
         drop_cached(target, false);
     drop_cached(from, false);
-    int err = rename_once(from, to, true);
+    int err = rename_once(from, to, &opts);
     if (err == -EBUSY && drop_cached_volume(from))
-        err = rename_once(from, to, true);
+        err = rename_once(from, to, &opts);
     return err;
 }
 
 /* Lock held: what replace adds to rename's checks, then the driver. The
  * source must be a file; the target a file, or not there (then it is a
  * rename). */
+/* Lock held: is `path` (stat gave `info`) the file EXPECT describes -
+ * its size and modified time to the nanosecond? 0, -ESTALE or an error. */
+static int expect_matches(struct filesystem *fs, const char *path, const struct file_info *info,
+                          const struct file_replace_expect *expect)
+{
+    struct file_times t;
+    int err = times_locked(fs, path, NULL, &t);
+    if (err < 0)
+        return err;
+    return info->size == expect->size && t.modified == expect->modified &&
+           t.modified_ns == expect->modified_ns ? 0 : -ESTALE;
+}
+
+/* Lock held: a name renamed onto itself. Nothing changes, but the answer
+ * is the rename's: the name must be there, and a replace's NOFOLLOW and
+ * EXPECT apply as in replace_locked - a confined replace of a name onto
+ * itself was 0 without any of that (review of K3). */
+static int same_name_locked(struct filesystem *fs, const char *path,
+                            const struct replace_opts *opts)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, path, &info);
+    if (err < 0 || opts == NULL)
+        return err;
+    if (info.type == FILE_TYPE_LINK && (opts->flags & FILE_REPLACE_NOFOLLOW))
+        return -ELOOP;
+    if (info.type != FILE_TYPE_FILE)
+        return info.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    return (opts->flags & FILE_REPLACE_EXPECT) ? expect_matches(fs, path, &info, opts->expect) : 0;
+}
+
 static int replace_locked(struct filesystem *fs, const char *from, const char *to,
-                          const struct cred *c)
+                          const struct cred *c, const struct replace_opts *opts)
 {
     struct file_info source, target;
     int err = fs->ops->stat(fs, from, &source);
@@ -2229,12 +2315,23 @@ static int replace_locked(struct filesystem *fs, const char *from, const char *t
     if (source.type != FILE_TYPE_FILE)
         return source.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
     err = fs->ops->stat(fs, to, &target);
+    /* EXPECT: the file the caller decided on must still be there, as it
+     * was - checked here, under the volume's lock, so nothing can come in
+     * between the check and the replace (K2, I5). */
     if (err == -ENOENT)
-        return fs->ops->rename(fs, from, to);
+        return (opts->flags & FILE_REPLACE_EXPECT) ? -ESTALE : fs->ops->rename(fs, from, to);
     if (err < 0)
         return err;
+    /* NOFOLLOW: `to` was not followed, so a link is seen as itself. */
+    if (target.type == FILE_TYPE_LINK && (opts->flags & FILE_REPLACE_NOFOLLOW))
+        return -ELOOP;
     if (target.type != FILE_TYPE_FILE)
         return target.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    if (opts->flags & FILE_REPLACE_EXPECT) {
+        err = expect_matches(fs, to, &target, opts->expect);
+        if (err < 0)
+            return err;
+    }
     /* Replacing deletes the old file: the sticky rule applies to it. */
     if (!cred_is_root(c)) {
         err = check_remove(fs, to, c);
@@ -2244,21 +2341,24 @@ static int replace_locked(struct filesystem *fs, const char *from, const char *t
     return fs->ops->replace != NULL ? fs->ops->replace(fs, from, to) : -ENOSYS;
 }
 
-static int rename_once(const char *from, const char *to, bool replace)
+static int rename_once(const char *from, const char *to, const struct replace_opts *replace)
 {
     char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
     int err = vfs_realpath(from, false, a);
-    /* A saver replaces the file a link names, not the link. */
+    /* A saver replaces the file a link names, not the link (unless it
+     * asked NOFOLLOW: then the link is seen, and refused). */
     if (err == 0)
-        err = vfs_realpath(to, replace, b);
+        err = vfs_realpath(to, replace != NULL && !(replace->flags & FILE_REPLACE_NOFOLLOW), b);
     if (err < 0)
         return err;
-    if (strcmp(a, b) == 0)
-        return 0;
+    /* The same name onto itself goes on to rename_in, which answers as
+     * the rename would (the name there, a replace's checks) and changes
+     * nothing. */
+    bool same = strcmp(a, b) == 0;
     /* A directory can't move into itself. */
-    if (below(b, a) != NULL)
+    if (!same && below(b, a) != NULL)
         return -EINVAL;
-    if (holds_mount_point(a) || holds_mount_point(b))
+    if (!same && (holds_mount_point(a) || holds_mount_point(b)))
         return -EBUSY;
 
     const char *rel_a, *rel_b;
@@ -2271,10 +2371,23 @@ static int rename_once(const char *from, const char *to, bool replace)
         release(fa);
         return err;
     }
+    err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, NULL, NULL);
+    release(fb);
+    release(fa);
+    return err;
+}
+
+/* Both names on `fa`, resolved: the checks and the driver call of a
+ * rename or replace. With `ba` and `bb` (a confined rename,
+ * vfs_rename_beneath), each name must still be where its walk meant,
+ * checked under the lock. */
+static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
+                     const struct replace_opts *replace, const struct beneath *ba,
+                     const struct beneath *bb)
+{
+    int err = 0;
     bool same = false;
-    if (fa != fb)
-        err = -EXDEV;
-    else if (fa->read_only)
+    if (fa->read_only)
         err = -EROFS;
     else if (*rel_a == '\0' || *rel_b == '\0' || holds_bind_root(fa, rel_a))
         err = -EBUSY;
@@ -2283,16 +2396,20 @@ static int rename_once(const char *from, const char *to, bool replace)
      * /disk/Kovalen/Config/x), and the check on the paths above can't see
      * that. A directory moved into itself would be cut off from the tree
      * (in ramfs, a loop of nodes nothing can reach or free). */
-    else if (relative_within(rel_b, rel_a, &same))
-        err = same ? 0 : -EINVAL;
+    else if (relative_within(rel_b, rel_a, &same) && !same)
+        err = -EINVAL;
     else {
         struct cred cred = cred_current();
         mutex_lock(&fa->lock);
+        if (ba != NULL)
+            err = beneath_check_locked(fa, rel_a, ba);
+        if (err == 0 && bb != NULL)
+            err = beneath_check_locked(fa, rel_b, bb);
         /* The text check above can't see a mount added since, nor one
          * reached through a bind: this one, under the lock, can. */
-        if (holds_mount_point_dir(fa, rel_a) || holds_mount_point_dir(fa, rel_b))
+        if (err == 0 && (holds_mount_point_dir(fa, rel_a) || holds_mount_point_dir(fa, rel_b)))
             err = -EBUSY;
-        else if (!cred_is_root(&cred)) {
+        if (err == 0 && !cred_is_root(&cred)) {
             err = check_remove(fa, rel_a, &cred);           /* taken from here */
             if (err == 0)
                 err = check_create(fa, rel_b, &cred);       /* put there       */
@@ -2302,12 +2419,11 @@ static int rename_once(const char *from, const char *to, bool replace)
         if (err == 0)
             err = security_store_guard(fa, rel_b);
         if (err == 0)
-            err = replace ? replace_locked(fa, rel_a, rel_b, &cred)
-                          : fa->ops->rename(fa, rel_a, rel_b);
+            err = same               ? same_name_locked(fa, rel_a, replace)
+                : replace != NULL    ? replace_locked(fa, rel_a, rel_b, &cred, replace)
+                                     : fa->ops->rename(fa, rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
-    release(fb);
-    release(fa);
     return err;
 }
 
@@ -2627,7 +2743,9 @@ int vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *s
  *     takes every ".." in Kovalen (not Linux's walk up the real parent);
  *   - a relative link whose target, put in the link's place, leaves the
  *     base (Linux's RESOLVE_BENEATH too). Links inside are followed as
- *     usual (LINK_FOLLOW_MAX, protected links). Not RESOLVE_IN_ROOT,
+ *     usual (LINK_FOLLOW_MAX, protected links) - unless the base was
+ *     opened FILE_NO_LINKS: then any link met is -ELOOP
+ *     (RESOLVE_NO_SYMLINKS). Not RESOLVE_IN_ROOT,
  *     which would read "/" in a link as the base: a link meant for the
  *     whole system would quietly name some other file inside the folder;
  *     refused, it is plain to see;
@@ -2820,6 +2938,10 @@ static int beneath_walk(struct vfs_file *base, const char *path, bool follow_las
          *joined = work + 3 * FILE_PATH_MAX;          /* 2 * FILE_PATH_MAX */
     struct cred cred = cred_current();
     unsigned followed = 0;
+    /* A base opened FILE_NO_LINKS: every link met is refused, the last
+     * part's too when it would be followed. (One swapped in after this
+     * walk fails in the driver, which never follows a link.) */
+    bool no_links = (base->flags & FILE_NO_LINKS) != 0;
     err = beneath_normalize(path, rel);
     /* rel[0..pos) is checked: no link, no mount point; pos starts a name. */
     size_t pos = 0;
@@ -2845,6 +2967,10 @@ static int beneath_walk(struct vfs_file *base, const char *path, bool follow_las
         if (found == 0) {
             pos = last ? next : next + 1;
             continue;
+        }
+        if (no_links) {
+            err = -ELOOP;
+            break;
         }
         if (++followed > LINK_FOLLOW_MAX) {
             err = -ELOOP;
@@ -2895,8 +3021,10 @@ int vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
     return err;
 }
 
-int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
-                     struct file_info *out)
+/* One of `info` (the details alone) or `details` (with every time, to
+ * the nanosecond, as FILE_TIMES_STAT) is filled in. */
+static int stat_beneath(struct vfs_file *base, const char *path, bool follow,
+                        struct file_info *info, struct file_details *details)
 {
     struct beneath *b = kmalloc(sizeof *b);
     char *global = kmalloc(FILE_PATH_MAX);
@@ -2910,13 +3038,27 @@ int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
         mutex_lock(&fs->lock);
         err = beneath_check_locked(fs, relative, b);
         if (err == 0)
-            err = stat_locked(fs, relative, &cred, out);
+            err = stat_locked(fs, relative, &cred, details != NULL ? &details->info : info);
+        if (err == 0 && details != NULL)
+            err = details_times_locked(fs, relative, NULL, details);
         mutex_unlock(&fs->lock);
         release(fs);
     }
     kfree(global);
     kfree(b);
     return err;
+}
+
+int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
+                     struct file_info *out)
+{
+    return stat_beneath(base, path, follow, out, NULL);
+}
+
+int vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
+                        struct file_details *out)
+{
+    return stat_beneath(base, path, follow, NULL, out);
 }
 
 /*
@@ -2991,6 +3133,193 @@ int vfs_unlink_beneath(struct vfs_file *base, const char *path)
 int vfs_rmdir_beneath(struct vfs_file *base, const char *path)
 {
     return remove_beneath(base, path, true);
+}
+
+int vfs_mkdir_beneath(struct vfs_file *base, const char *path)
+{
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, false, global, b);
+    struct filesystem *fs;
+    const char *relative;
+    if (err == 0)
+        err = resolve(global, &fs, &relative);
+    if (err == 0) {
+        struct cred cred = cred_current();
+        if (fs->read_only) {
+            err = -EROFS;
+        } else {
+            mutex_lock(&fs->lock);
+            err = beneath_check_locked(fs, relative, b);
+            if (err == 0)
+                err = security_store_guard(fs, relative);
+            if (err == 0 && *relative == '\0')
+                err = -EEXIST;
+            if (err == 0)
+                err = CALLER_MAY(check_create(fs, relative, &cred));
+            if (err == 0)
+                err = fs->ops->mkdir(fs, relative);
+            mutex_unlock(&fs->lock);
+        }
+        release(fs);
+    }
+    kfree(global);
+    kfree(b);
+    return err;
+}
+
+/* The walk, lock and check every one-name beneath call shares: `path`
+ * below `base` (never followed), then `fn` under the volume's lock with
+ * the name checked again (beneath_check_locked) and, for a change, the
+ * volume writable and the security store guarded. */
+struct beneath_call {
+    int (*fn)(struct filesystem *fs, const char *relative, const struct cred *c, void *arg);
+    void *arg;
+    bool writes;
+};
+
+static int beneath_name_call(struct vfs_file *base, const char *path,
+                             const struct beneath_call *call)
+{
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, false, global, b);
+    struct filesystem *fs;
+    const char *relative;
+    if (err == 0)
+        err = resolve(global, &fs, &relative);
+    if (err == 0) {
+        struct cred cred = cred_current();
+        if (call->writes && fs->read_only) {
+            err = -EROFS;
+        } else {
+            mutex_lock(&fs->lock);
+            err = beneath_check_locked(fs, relative, b);
+            if (err == 0 && call->writes)
+                err = security_store_guard(fs, relative);
+            if (err == 0)
+                err = call->fn(fs, relative, &cred, call->arg);
+            mutex_unlock(&fs->lock);
+        }
+        release(fs);
+    }
+    kfree(global);
+    kfree(b);
+    return err;
+}
+
+static int symlink_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                              void *target)
+{
+    if (*relative == '\0')
+        return -EEXIST;
+    if (fs->ops->symlink == NULL)
+        return -EPERM;
+    int err = cred_is_root(c) ? 0 : check_create(fs, relative, c);
+    return err < 0 ? err : fs->ops->symlink(fs, relative, target);
+}
+
+int vfs_symlink_beneath(struct vfs_file *base, const char *path, const char *target)
+{
+    if (target == NULL || target[0] == '\0' || strnlen(target, FILE_PATH_MAX) >= FILE_PATH_MAX)
+        return -EINVAL;
+    struct beneath_call call = { symlink_beneath_fn, (void *)target, true };
+    return beneath_name_call(base, path, &call);
+}
+
+static int readlink_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                               void *out)
+{
+    return readlink_locked(fs, relative, c, out);
+}
+
+int vfs_readlink_beneath(struct vfs_file *base, const char *path, char *out)
+{
+    struct beneath_call call = { readlink_beneath_fn, out, false };
+    return beneath_name_call(base, path, &call);
+}
+
+static int chmod_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                            void *mode)
+{
+    /* The last part is not followed: a link there is -ELOOP (chmod_locked). */
+    return chmod_locked(fs, relative, *(const uint32_t *)mode, c);
+}
+
+int vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode)
+{
+    if (mode & ~FILE_MODE_BITS)
+        return -EINVAL;
+    struct beneath_call call = { chmod_beneath_fn, &mode, true };
+    return beneath_name_call(base, path, &call);
+}
+
+/* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */
+static int rename_beneath_once(struct vfs_file *base, const char *from, const char *to,
+                               const struct replace_opts *replace, bool *busy_retry)
+{
+    struct beneath *ba = kmalloc(sizeof *ba), *bb = kmalloc(sizeof *bb);
+    char *ga = kmalloc(FILE_PATH_MAX), *gb = kmalloc(FILE_PATH_MAX);
+    int err = ba == NULL || bb == NULL || ga == NULL || gb == NULL ? -ENOMEM
+            : beneath_walk(base, from, false, ga, ba);
+    if (err == 0)
+        err = beneath_walk(base, to, false, gb, bb);
+    /* The base itself is open (and can't move under its own handle). */
+    if (err == 0 && (strcmp(ba->inside, ba->base_inside) == 0 ||
+                     strcmp(bb->inside, bb->base_inside) == 0))
+        err = -EBUSY;
+    bool same_name = err == 0 && strcmp(ga, gb) == 0;
+    if (err == 0 && !same_name) {
+        if (below(gb, ga) != NULL)
+            err = -EINVAL;                      /* a folder into itself */
+        else if (holds_mount_point(ga) || holds_mount_point(gb))
+            err = -EBUSY;
+    }
+    /* (The same name onto itself goes on too: rename_in answers as a
+     * rename would, under the lock, and changes nothing.) */
+    if (err == 0) {
+        if (!same_name) {
+            drop_cached(ga, replace == NULL);
+            drop_cached(gb, replace == NULL);
+        }
+        const char *rel_a, *rel_b;
+        struct filesystem *fa, *fb;
+        err = resolve(ga, &fa, &rel_a);
+        if (err == 0) {
+            err = resolve(gb, &fb, &rel_b);
+            if (err == 0) {
+                err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, ba, bb);
+                release(fb);
+            }
+            release(fa);
+        }
+        if (err == -EBUSY && busy_retry != NULL)
+            *busy_retry = drop_cached_volume(ga);
+    }
+    kfree(gb);
+    kfree(ga);
+    kfree(bb);
+    kfree(ba);
+    return err;
+}
+
+int vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
+                       bool replace, const struct file_replace_expect *expect)
+{
+    if ((expect != NULL && !replace) ||
+        (expect != NULL && (expect->reserved != 0 || expect->modified_ns >= 1000000000u)))
+        return -EINVAL;
+    /* Neither name is followed: `to` a link is -ELOOP for a replace
+     * (NOFOLLOW), -EEXIST for a rename (rename never replaces). */
+    struct replace_opts opts = {
+        FILE_REPLACE_NOFOLLOW | (expect != NULL ? FILE_REPLACE_EXPECT : 0u), expect
+    };
+    const struct replace_opts *r = replace ? &opts : NULL;
+    bool again = false;
+    int err = rename_beneath_once(base, from, to, r, &again);
+    if (err == -EBUSY && again)
+        err = rename_beneath_once(base, from, to, r, NULL);
+    return err;
 }
 
 /* --------------------------------------------------------------- setup -- */

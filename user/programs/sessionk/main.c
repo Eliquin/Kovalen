@@ -5,6 +5,8 @@
  *                             (res/services/sessionk.conf); started by
  *                             anyone else it says so and exits 2
  *   sessionk --selftest       the policy's self-test (exit 0: all passed)
+ *   sessionk --check-calls    SYS_SESSION's refusals, as the session
+ *                             manager (K462; session_test.c starts it so)
  *
  * For the kernel tests only (src/session/session_test.c), before nothing
  * else: --ready-deadline MS (a shorter wait for "ready") and --once (exit
@@ -367,6 +369,8 @@ int main(int argc, char **argv)
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0 && argc == 2)
             return sessionk_selftest();
+        if (strcmp(argv[i], "--check-calls") == 0 && argc == 2)
+            return sessionk_check_calls();
         if (strcmp(argv[i], "--once") == 0) {
             run_once = true;
         } else if (strcmp(argv[i], "--ready-deadline") == 0 && i + 1 < argc) {

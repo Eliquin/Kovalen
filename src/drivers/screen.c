@@ -40,6 +40,17 @@
  * the cells, then one copy to the framebuffer. A program writing 100 lines
  * at once pays for one move, not 100 (drivers.screen/lines_100_one_update).
  *
+ * WHILE THE CONSOLE IS LENT (detached, below) the pixels lag for as long
+ * as it is lent, not only for one update: nobody sees the back buffer
+ * until the console is attached again, so a scroll moves only the cells
+ * and the pixels catch up ONCE, at the attach (or when anything else
+ * needs them). The lag stops growing at the window's height: past that,
+ * the catch-up paints every row from its cells and moves nothing. Before
+ * (K527, the Legion, 26 December 2026), every kernel log line that
+ * reached the bottom while the desktop ran moved the whole window's
+ * pixels - about 8 MB at 1920x1080, 2.8 ms with the console lock held
+ * and another CPU spinning for it.
+ *
  * The mouse pointer is drawn only on the framebuffer, never into the back
  * buffer: the back buffer always holds the picture WITHOUT the arrow, so
  * removing the arrow is just copying those pixels back.
@@ -378,9 +389,12 @@ static void mark_stale(uint64_t top, uint64_t bottom)
 }
 
 /* Copy the stale rows from the back buffer to the framebuffer (the
- * lagging pixels caught up first). */
+ * lagging pixels caught up first). Lent: nothing to copy, and the pixels
+ * go on lagging (WHILE THE CONSOLE IS LENT). */
 static void flush_stale(void)
 {
+    if (detached)
+        return;
     settle();
     if (stale_top >= stale_bottom)
         return;
@@ -409,9 +423,12 @@ static void remember_line(uint64_t row)
  * at `base` with `pitch` bytes a row. Only the window's columns move: the
  * boot screen's pictures beside a narrowed window stay where they are. A
  * window as wide as the screen is one memmove of whole rows. */
+static uint64_t pixel_rows_moved;      /* screen_pixel_rows_moved (tests) */
+
 static void move_window_rows(uint8_t *base, uint64_t pitch, uint64_t dst, uint64_t src,
                              uint64_t count)
 {
+    pixel_rows_moved += count;
     if (win_left == 0 && win_right == columns && pitch == fb_width * 4) {
         memmove(base + dst * pitch, base + src * pitch, count * pitch);
         return;
@@ -459,10 +476,11 @@ static void settle(void)
 }
 
 /* May this scroll leave the pixels behind (SCROLLING MANY LINES AT
- * ONCE)? Inside an update, with the back buffer and the cells. */
+ * ONCE)? Inside an update, or while the console is lent (WHILE THE
+ * CONSOLE IS LENT), with the back buffer and the cells. */
 static bool can_lag(void)
 {
-    return hide_depth > 0 && back != NULL && grid != NULL && view_offset == 0 &&
+    return (hide_depth > 0 || detached) && back != NULL && grid != NULL && view_offset == 0 &&
            rows <= LAG_ROWS_MAX;
 }
 
@@ -968,6 +986,11 @@ void screen_console_attach(void)
 bool screen_console_detached(void)
 {
     return detached;
+}
+
+uint64_t screen_pixel_rows_moved(void)
+{
+    return pixel_rows_moved;
 }
 
 bool screen_can_detach(void)

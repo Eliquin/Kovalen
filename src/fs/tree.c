@@ -224,7 +224,11 @@ int tree_delete(const char *path, const struct tree_delete *how)
     if (err == 0 && info.type != FILE_TYPE_DIR) {
         err = file_gone(w, &info);      /* one file, or a link: itself */
     } else if (err == 0) {
-        err = vfs_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &w->base);
+        /* No link is ever followed below it: the tree is walked by the
+         * names it listed, and a folder swapped for a link by someone
+         * else fails instead of leading out (FILE_NO_LINKS). */
+        err = vfs_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS,
+                       &w->base);
         if (err == 0) {
             err = delete_contents(w, 0);
             vfs_close(w->base);

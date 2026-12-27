@@ -31,6 +31,8 @@
 #include "mm/page_cache.h"
 #include "mm/pmm.h"
 #include "mm/leakcheck.h"
+#include "mm/reclaim.h"
+#include "proc/syscall_file.h"
 #include "lib/kprintf.h"
 #include "sched/rgroup.h"
 #include "sched/thread.h"
@@ -409,6 +411,15 @@ KTEST(memory_on_touch_a_refused_touch_ends_only_that_program)
     rgroup_put(g);
     vfs_unlink("/tmp/maptest-on-touch");
     KCHECK_EQ(machine_committed(), m0);
+    /* maptest's file writes went through a pooled 16 KiB bounce buffer,
+     * kept for the next write: it is no leak of this test's, and the
+     * counts give the pool back (K741: alone, this test used to end 5
+     * pages and one heap object up). The empty FNV-1a hash matches any
+     * buffer. */
+    const uint64_t any_buffer = 0xcbf29ce484222325ull;
+    KCHECK(syscall_file_pool_holds(any_buffer, 0));
+    reclaim_pools();
+    KCHECK(!syscall_file_pool_holds(any_buffer, 0));
     mem_drop_caches();
     /* The block cache is left out (leakcheck.h, 9.: K375), as in
      * proc_test.c: the two out-of-memory reports above go to the kernel

@@ -127,7 +127,7 @@ size_t gfx_utf8_encode(uint32_t c, char out[4])
 }
 
 /* Characters that change or hide what a person reads (gfx_text_safe). */
-static bool hides_text(uint32_t c)
+bool gfx_text_hides(uint32_t c)
 {
     return c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0x061C ||
            (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
@@ -149,7 +149,7 @@ size_t gfx_text_safe(const char *in, size_t length, char *out, size_t size)
         /* U+FFFD itself, as written, is kept; one that stands for a bad
          * byte counts as replaced. */
         bool bad = (c == REPLACEMENT && !(p - was == 3 && (uint8_t)was[0] == 0xEF)) ||
-                   hides_text(c);
+                   gfx_text_hides(c);
         if (bad) {
             c = REPLACEMENT;
             replaced++;

@@ -39,6 +39,23 @@ KTEST(sessionk_passes_its_selftest)
     KCHECK_EQ(code, 0);
 }
 
+/* K462: SYS_SESSION's refusals, asked by the session manager itself
+ * (sessionk --check-calls, started as one): unknown operations and
+ * modes, high bits, a message too long or out of reach, a bad pointer;
+ * none of them changes the session. */
+KTEST(the_session_manager_s_calls_refuse_what_is_not_defined)
+{
+    session_test_forget();
+    const char *argv[] = { "sessionk", "--check-calls" };
+    struct process *p;
+    KCHECK_EQ(process_spawn_flags("sessionk", argv, 2, NULL, "/", SPAWN_SESSION_MANAGER, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+    session_test_forget();
+}
+
 KTEST(only_the_session_manager_may_ask_for_sessions)
 {
     /* Not a process at all (this test thread), and a program that was not

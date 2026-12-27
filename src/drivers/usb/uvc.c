@@ -97,6 +97,16 @@ struct uvc_camera {
     struct camera_sink *sink;
     struct uvc_assembler as;
     uint64_t lost;
+    uint64_t payloads;                  /* this stream's, before any failure */
+    /* ONE TRANSACTION ONLY (K715, atomic: set by on_failed on the
+     * controller's thread, read by negotiate under the lock). The
+     * Legion's controller refused every Isoch TRB on a setting of 3 x
+     * 1020 bytes a microframe, whatever the TRB's form. A stream on a
+     * setting of more than one transaction a service interval that ends
+     * before ANY payload came sets it; from then on, for the device's
+     * life, only one-transaction settings are chosen (a smaller picture,
+     * or MJPEG). `camera report` says so. */
+    bool     single_only;
 };
 
 static struct uvc_camera *camera_of(struct camera_device *dev)
@@ -131,15 +141,26 @@ static uint32_t intervals_per_second(const struct uvc_alt *a, uint8_t speed)
     return base >> (b - 1) ? base >> (b - 1) : 1;
 }
 
+/* Does setting `a` carry one transaction a service interval (no high-
+ * bandwidth multiplier, no SuperSpeed burst)? */
+static bool one_transaction(const struct uvc_alt *a, uint8_t speed)
+{
+    return uvc_alt_bytes(a, speed) <= (uint32_t)(a->max_packet & 0x7FF);
+}
+
 /* The bytes a second the best alternate setting carries (isochronous,
- * at most a page a service interval: PLAN.md K692), and that setting. */
-static uint64_t bus_room(const struct uvc_stream *s, uint8_t speed, const struct uvc_alt **best)
+ * at most a page a service interval: PLAN.md K692), and that setting.
+ * `single`: one-transaction settings only (ONE TRANSACTION ONLY). */
+static uint64_t bus_room(const struct uvc_stream *s, uint8_t speed, bool single,
+                         const struct uvc_alt **best)
 {
     uint64_t room = 0;
     *best = NULL;
     for (uint8_t i = 0; i < s->alt_count; i++) {
         const struct uvc_alt *a = &s->alts[i];
         if ((a->ep_attributes & 3) != 1)
+            continue;
+        if (single && !one_transaction(a, speed))
             continue;
         uint32_t bytes = uvc_alt_bytes(a, speed);
         if (bytes == 0 || bytes > 4096)
@@ -258,8 +279,8 @@ static bool better(const struct choice *a, const struct choice *b, uint32_t want
  * The mode for `wish` (CHOOSING THE MODE). Pure: reads the parsed
  * descriptors only. False when nothing can be shown.
  */
-static bool choose(const struct uvc_function *fn, uint8_t speed, const struct camera_config *wish,
-                   struct choice *out)
+static bool choose(const struct uvc_function *fn, uint8_t speed, bool single,
+                   const struct camera_config *wish, struct choice *out)
 {
     uint32_t max_w = wish != NULL && wish->width != 0 ? wish->width : DEFAULT_WIDTH;
     uint32_t max_h = wish != NULL && wish->height != 0 ? wish->height : DEFAULT_HEIGHT;
@@ -271,7 +292,7 @@ static bool choose(const struct uvc_function *fn, uint8_t speed, const struct ca
         if (st->bulk)
             continue;                           /* PLAN.md K693 */
         const struct uvc_alt *best;
-        uint64_t room = bus_room(st, speed, &best);
+        uint64_t room = bus_room(st, speed, single, &best);
         if (best == NULL)
             continue;
         for (uint8_t f = 0; f < st->format_count; f++) {
@@ -307,8 +328,12 @@ static bool choose(const struct uvc_function *fn, uint8_t speed, const struct ca
         }
     }
     bool sized = wish != NULL && wish->width != 0;
+    /* One transaction only: an uncompressed picture whose need we know
+     * exactly, before MJPEG, whose payload size the camera names (and may
+     * name more than one transaction carries). */
     if (raw.frame != NULL &&
-        (sized || (uint64_t)raw.frame->width * raw.frame->height >= MIN_UNCOMPRESSED_AREA ||
+        (sized || single ||
+         (uint64_t)raw.frame->width * raw.frame->height >= MIN_UNCOMPRESSED_AREA ||
          mjpeg.frame == NULL))
         *out = raw;
     else if (mjpeg.frame != NULL)
@@ -357,14 +382,17 @@ static int probe_io(struct uvc_camera *c, uint8_t request, uint8_t selector, uin
 }
 
 /* The smallest isochronous setting that carries `bytes` per interval
- * (and fits a page: K692). */
-static const struct uvc_alt *alt_for(const struct uvc_stream *s, uint8_t speed, uint32_t bytes)
+ * (and fits a page: K692); `single`: one-transaction ones only. */
+static const struct uvc_alt *alt_for(const struct uvc_stream *s, uint8_t speed, bool single,
+                                     uint32_t bytes)
 {
     const struct uvc_alt *pick = NULL;
     for (uint8_t i = 0; i < s->alt_count; i++) {
         const struct uvc_alt *a = &s->alts[i];
         uint32_t have = uvc_alt_bytes(a, speed);
         if ((a->ep_attributes & 3) != 1 || have < bytes || have > 4096)
+            continue;
+        if (single && !one_transaction(a, speed))
             continue;
         if (pick == NULL || have < uvc_alt_bytes(pick, speed))
             pick = a;
@@ -377,7 +405,8 @@ static int negotiate(struct camera_device *dev, const struct camera_config *wish
 {
     struct uvc_camera *c = camera_of(dev);
     struct choice ch;
-    if (!choose(c->fn, c->speed, wish, &ch))
+    bool single = __atomic_load_n(&c->single_only, __ATOMIC_ACQUIRE);
+    if (!choose(c->fn, c->speed, single, wish, &ch))
         return -ENOSYS;
     mutex_lock(&c->lock);
     int err = 0;
@@ -431,16 +460,16 @@ static int negotiate(struct camera_device *dev, const struct camera_config *wish
         frame_bytes = CAMERA_FRAME_MAX_BYTES;   /* a bigger JPEG is dropped as damaged */
     }
     uint32_t payload = got.max_payload_bytes;
-    const struct uvc_alt *alt = payload != 0 ? alt_for(st, c->speed, payload) : NULL;
+    const struct uvc_alt *alt = payload != 0 ? alt_for(st, c->speed, single, payload) : NULL;
     if (alt == NULL && uncompressed) {
         /* THE CAMERA'S OWN WORD: what the picture really needs a
          * service interval, plus a 12-byte header. */
         const struct uvc_alt *best;
-        (void)bus_room(st, c->speed, &best);
+        (void)bus_room(st, c->speed, single, &best);
         if (best != NULL) {
             uint64_t per_second = (uint64_t)exact * 10000000u / got.interval;
             uint64_t need = per_second / intervals_per_second(best, c->speed) + 1 + 12;
-            alt = need <= 4096 ? alt_for(st, c->speed, (uint32_t)need) : NULL;
+            alt = need <= 4096 ? alt_for(st, c->speed, single, (uint32_t)need) : NULL;
         }
     }
     if (alt == NULL) {
@@ -482,6 +511,7 @@ out:
 static void on_payload(void *context, const uint8_t *data, uint32_t length)
 {
     struct uvc_camera *c = context;
+    c->payloads++;
     struct uvc_feed f;
     uvc_asm_feed(&c->as, data, length, &f);
     if (f.end_before)
@@ -499,10 +529,20 @@ static void on_lost(void *context)
     uvc_asm_lost(&c->as);
 }
 
-static void on_failed(void *context, const char *why)
+static void on_failed(void *context, const char *why, bool refused)
 {
     struct uvc_camera *c = context;
     klog_warn("Camera %04x:%04x: %s; its picture stops", c->dev.vendor, c->dev.product, why);
+    /* ONE TRANSACTION ONLY: the controller refused a multi-transaction
+     * setting's transfers and nothing ever came. (c->alt is the stream's:
+     * set before the start, changed only by a negotiate, which can't run
+     * while it streams.) */
+    if (refused && c->payloads == 0 && c->alt != NULL && !one_transaction(c->alt, c->speed) &&
+        !__atomic_exchange_n(&c->single_only, true, __ATOMIC_ACQ_REL))
+        klog_warn("Camera %04x:%04x: nothing came on setting %u (%u bytes a service interval, "
+                  "more than one transaction); from its next start only one-transaction "
+                  "settings are used (a smaller picture)", c->dev.vendor, c->dev.product,
+                  c->alt->alt, uvc_alt_bytes(c->alt, c->speed));
     camera_sink_failed(c->sink, why);
 }
 
@@ -521,6 +561,7 @@ static int start(struct camera_device *dev, struct camera_sink *sink)
         const struct uvc_stream *st = &c->fn->streams[c->stream_index];
         c->sink = sink;
         c->lost = 0;
+        c->payloads = 0;
         uvc_asm_init(&c->as, c->frame_bytes, c->expect_bytes, c->format->kind == UVC_KIND_MJPEG);
         struct usbv_stream_params p = {
             .interface = st->interface,
@@ -749,7 +790,16 @@ static void report(struct camera_device *dev, char *out, size_t size)
             (fn->problems & UVC_PROBLEM_NO_HEADER) ? " a streaming interface without a header;" : "");
     }
     put_stream_stats(&t, c);
-    if (c->dev.usable)
+    struct choice one;
+    if (__atomic_load_n(&c->single_only, __ATOMIC_ACQUIRE)) {
+        char mode[sizeof c->dev.mode];
+        if (choose(c->fn, c->speed, true, NULL, &one))
+            describe_choice(&one, mode, sizeof mode);
+        else
+            strlcpy(mode, "nothing fits", sizeof mode);
+        put(&t, "  one transaction a service interval only (nothing came on a bigger "
+            "setting): Kovalen shows %s\n", mode);
+    } else if (c->dev.usable)
         put(&t, "  Kovalen would show: %s\n", c->dev.mode);
     else
         put(&t, "  Kovalen can't show its picture: %s\n", c->dev.mode);
@@ -823,7 +873,7 @@ struct uvc_camera *uvc_attach(struct usbv *v, uint8_t *config, size_t length, ui
     c->dev.has_shutter = (fn->camera_controls & UVC_CT_PRIVACY_BIT) && fn->camera_terminal != 0;
     ksnprintf(c->dev.name, sizeof c->dev.name, "USB camera (%04x:%04x)", vendor, product);
     struct choice ch;
-    c->dev.usable = choose(fn, speed, NULL, &ch);
+    c->dev.usable = choose(fn, speed, false, NULL, &ch);
     if (c->dev.usable)
         describe_choice(&ch, c->dev.mode, sizeof c->dev.mode);
     else

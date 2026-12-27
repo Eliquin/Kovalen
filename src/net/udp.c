@@ -148,6 +148,7 @@ void udp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
         s->udp_charged += cost;
         s->bytes_received += data_length;
         netlog_count_in(s, data_length, source);        /* G7b: per app (netlog.h) */
+        netlog_udp_datagram(s, source, source_port, data_length, true);     /* K409 */
         sock_wake(s);
     }
     spin_unlock_irqrestore(&inet_lock, flags);
@@ -198,6 +199,7 @@ long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, u
         return err;
     s->bytes_sent += size;
     netlog_count_out(s, size, address);                 /* G7b: per app (netlog.h) */
+    netlog_udp_datagram(s, address, port, size, false); /* K409: per peer (netlog.h) */
     return (long)size;
 }
 

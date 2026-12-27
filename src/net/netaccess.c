@@ -643,17 +643,25 @@ int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         if (a1 > 1)
             return -EINVAL;
         return netaccess_set_off(a1 == 1);
-    case NET_CONN_LOG: {
-        uint64_t max = a2 > NET_CONN_LOG_MAX + SOCKETS_MAX ? NET_CONN_LOG_MAX + SOCKETS_MAX : a2;
-        if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_conn_record)))
+    case NET_CONN_LOG:
+    case NET_CONN_LOG2: {
+        /* Version 1: one record a socket, so the ring and the socket table
+         * bound it. Version 2: a socket can be NET_CONN_PEERS_MAX + 1
+         * records - written up to NET_CONN_LOG2_WRITE_MAX (K409). */
+        int version = op == NET_CONN_LOG2 ? 2 : 1;
+        size_t size = version == 2 ? sizeof(struct net_conn_record_v2)
+                                   : sizeof(struct net_conn_record);
+        uint64_t limit = version == 2 ? NET_CONN_LOG2_WRITE_MAX : NET_CONN_LOG_MAX + SOCKETS_MAX;
+        uint64_t max = a2 > limit ? limit : a2;
+        if (max > 0 && !user_range_ok(a1, max * size))
             return -EFAULT;
-        struct net_conn_record *list = max > 0 ? kcalloc(max, sizeof *list) : NULL;
+        void *list = max > 0 ? kcalloc(max, size) : NULL;
         if (max > 0 && list == NULL)
             return -ENOMEM;
-        long total = netlog_collect(list, max);
+        long total = netlog_collect(list, max, version);
         int64_t result = total;
         size_t written = total < 0 ? 0 : (uint64_t)total < max ? (size_t)total : (size_t)max;
-        if (written > 0 && copy_to_user((void *)a1, list, written * sizeof *list) < 0)
+        if (written > 0 && copy_to_user((void *)a1, list, written * size) < 0)
             result = -EFAULT;
         kfree(list);
         return result;

@@ -12,8 +12,11 @@
  *
  * One line per element, indented two spaces per level. Fields, in this
  * order, each left out when empty: the role; id= (16 hex digits); name=
- * (quoted: \" \\ and bytes below 0x20 or 0x7F as \xNN; at most 200
- * bytes, then "..." after the quote); state= (disabled, focused, hot,
+ * (quoted: \" \\, bytes below 0x20 or 0x7F and bytes that aren't UTF-8
+ * as \xNN, and the characters gfx_text_safe would hide - C1 controls,
+ * bidirectional controls, zero-width and invisible ones - as \uXXXX, so
+ * a reader sees that they are there and can't be fooled by them (K778);
+ * at most 200 bytes of the text, then "..." after the quote); state= (disabled, focused, hot,
  * pressed, checked, comma-separated); actions= (press, focus);
  * scroll=Y/MAX (pixels; a scroll box); at=X,Y,W,H (pixels).
  * Roles: group (row, column, stack, grid), scroll, text, button,
@@ -35,6 +38,7 @@
  * added, last on a list's line: scroll=Y/MAX, as a scroll box's.
  */
 #include "kui/internal.h"
+#include "gfx/font.h"
 
 #define NAME_MAX_SHOWN 200
 
@@ -79,16 +83,28 @@ static void quoted(struct out *o, const char *text, size_t length)
             length--;
     }
     add(o, "\"", 1);
-    for (size_t i = 0; i < length; i++) {
-        uint8_t c = (uint8_t)text[i];
-        if (c == '"' || c == '\\') {
+    const char *p = text, *end = text + length;
+    while (p < end) {
+        const char *was = p;
+        uint32_t c = gfx_utf8_next(&p, end);
+        /* gfx_utf8_next gives U+FFFD and steps one byte for a byte that
+         * isn't UTF-8 (or a character cut off); a U+FFFD written as such
+         * is its three bytes. */
+        bool bad = c == 0xFFFD && !(p - was == 3 && (uint8_t)was[0] == 0xEF);
+        if (bad || c < 0x20 || c == 0x7F) {
+            uint8_t b = (uint8_t)*was;
+            char e[4] = { '\\', 'x', hex[b >> 4], hex[b & 15] };
+            add(o, e, 4);
+            p = was + 1;
+        } else if (c == '"' || c == '\\') {
             char e[2] = { '\\', (char)c };
             add(o, e, 2);
-        } else if (c < 0x20 || c == 0x7F) {
-            char e[4] = { '\\', 'x', hex[c >> 4], hex[c & 15] };
-            add(o, e, 4);
+        } else if (gfx_text_hides(c)) {        /* all below U+10000 */
+            char e[6] = { '\\', 'u', hex[c >> 12 & 15], hex[c >> 8 & 15], hex[c >> 4 & 15],
+                          hex[c & 15] };
+            add(o, e, 6);
         } else {
-            add(o, (const char *)&c, 1);
+            add(o, was, (size_t)(p - was));
         }
     }
     add(o, "\"", 1);

@@ -1,0 +1,104 @@
+Kovalen (K720): musl's name servers come from Kovalen, its query IDs from
+the kernel's random generator.
+
+Kovalen has no /etc/resolv.conf: musl asked 127.0.0.1, where nobody
+listens, and every name but localhost failed after about 5 s.
+__get_resolv_conf now asks __kv_dns_conf (user/musl/overlay/src/kovalen/
+dns.c) when the file gave no server: the person's own servers ([dns] of
+/config/network.conf), else DHCP's (SYS_NET NET_DNS) with its domain as
+the search domain. With no server known a lookup fails at once
+(EAI_AGAIN) instead of asking 127.0.0.1. res_mkquery's id was the
+clock's nanoseconds; it is now two bytes from getrandom, and no
+question is made without them.
+--- a/src/network/resolvconf.c
++++ b/src/network/resolvconf.c
+@@ -6,6 +6,10 @@
+ #include <stdlib.h>
+ #include <netinet/in.h>
+ 
++/* Kovalen (K720): with no /etc/resolv.conf, the servers come from the
++ * person's network settings or DHCP (src/kovalen/dns.c). */
++hidden int __kv_dns_conf(struct resolvconf *, char *, size_t);
++
+ int __get_resolv_conf(struct resolvconf *conf, char *search, size_t search_sz)
+ {
+ 	char line[256];
+@@ -83,10 +87,12 @@
+ 	__fclose_ca(f);
+ 
+ no_resolv_conf:
+-	if (!nns) {
+-		__lookup_ipliteral(conf->ns, "127.0.0.1", AF_UNSPEC);
+-		nns = 1;
+-	}
++	/* Kovalen (K720): no server known (no settings, no DHCP lease yet)
++	 * stays none - nothing listens on 127.0.0.1:53 here, and asking it
++	 * only cost every lookup its time-out. Lookups then fail at once
++	 * (EAI_AGAIN: try again once the network is up). */
++	if (!nns)
++		nns = __kv_dns_conf(conf, search, search_sz);
+ 
+ 	conf->nns = nns;
+ 
+--- a/src/network/res_mkquery.c
++++ b/src/network/res_mkquery.c
+@@ -1,6 +1,6 @@
+ #include <resolv.h>
+ #include <string.h>
+-#include <time.h>
++#include <sys/random.h>
+ 
+ int __res_mkquery(int op, const char *dname, int class, int type,
+ 	const unsigned char *data, int datalen,
+@@ -8,7 +8,7 @@
+ {
+ 	int id, i, j;
+ 	unsigned char q[280];
+-	struct timespec ts;
++	unsigned short rid;
+ 	size_t l = strnlen(dname, 255);
+ 	int n;
+ 
+@@ -32,9 +32,12 @@
+ 	q[i+1] = type;
+ 	q[i+3] = class;
+ 
+-	/* Make a reasonably unpredictable id */
+-	clock_gettime(CLOCK_REALTIME, &ts);
+-	id = ts.tv_nsec + ts.tv_nsec/65536UL & 0xffff;
++	/* Kovalen (K720): the id from the kernel's random generator, not
++	 * the clock - a guessable id lets a blind attacker forge answers.
++	 * No random bytes: no question (as Kovalen's own resolver). */
++	if (getrandom(&rid, sizeof rid, 0) != sizeof rid)
++		return -1;
++	id = rid;
+ 	q[0] = id/256;
+ 	q[1] = id;
+ 
+--- a/src/network/res_msend.c
++++ b/src/network/res_msend.c
+@@ -99,6 +99,12 @@
+ 	int r;
+ 	unsigned long t0, t1, t2;
+ 
++	/* Kovalen (K720): no name server known - nobody to ask. */
++	if (!conf->nns) {
++		errno = EAGAIN;
++		return -1;
++	}
++
+ 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+ 
+ 	timeout = 1000*conf->timeout;
+--- a/src/network/lookup_name.c
++++ b/src/network/lookup_name.c
+@@ -203,6 +203,9 @@
+ 		}
+ 	}
+ 
++	/* Kovalen (K720): no name server known yet: a temporary failure. */
++	if (!conf->nns)
++		return EAI_AGAIN;
+ 	if (__res_msend_rc(nq, qp, qlens, ap, alens, sizeof *abuf, conf) < 0)
+ 		return EAI_SYSTEM;
+ 

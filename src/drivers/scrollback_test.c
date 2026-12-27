@@ -264,15 +264,21 @@ static bool last_row_differs(const uint32_t *shot, uint64_t rows)
     return compare(shot, rows - 1, rows - 1, 1) == 0;
 }
 
-static void lines(uint64_t count, char name, unsigned colour)
+/* Lines [first, first + count) of the set `name` (as `lines` prints). */
+static void lines_from(uint64_t first, uint64_t count, char name, unsigned colour)
 {
     char text[96];
-    for (uint64_t i = 0; i < count; i++) {
+    for (uint64_t i = first; i < first + count; i++) {
         unsigned fg = (colour + (unsigned)i) % 8, bg = (colour + 3 + (unsigned)i) % 8;
         ksnprintf(text, sizeof text, "%c%02lu \x1b[3%um fg \x1b[4%um bg+fg \x1b[0m\x1b[10%umx\x1b[0m"
                   " plain \xC3\xA9\n", name, i, fg, bg, bg);
         put(text);
     }
+}
+
+static void lines(uint64_t count, char name, unsigned colour)
+{
+    lines_from(0, count, name, colour);
 }
 
 static void picture_draw(void *context)
@@ -345,6 +351,73 @@ KTEST(screen_scrollback_redraws_exactly_what_was_shown)
     KCHECK_EQ(c.offset_end, 0);
     KCHECK_EQ(c.bad_return_row, -1);
     KCHECK(c.lent_ignored);
+}
+
+/*
+ * K527: while the console is lent (the desktop owns the screen), a scroll
+ * moves no pixels; at the attach the pixels catch up from the cells, and
+ * the screen shows exactly what printing the same lines attached shows.
+ */
+struct lent_check {
+    bool     ready, memory, detached;
+    uint64_t rows, moved_while_lent;
+    int64_t  bad_row;
+};
+
+static void lent_draw(void *context)
+{
+    struct lent_check *c = context;
+    c->ready = console_has_scrollback();
+    if (!c->ready || snapshot_a == NULL)
+        return;
+    c->memory = true;
+    uint64_t rows = screen_rows();
+    c->rows = rows;
+    /* Attached: three screens of lines, then a picture of the result. */
+    put("\x1b[0m\n");
+    lines(3 * rows, 'A', 2);
+    snapshot(snapshot_a, rows);
+    /* Lent: the same lines (the scroll and its colours as before). */
+    put("\x1b[0m\n");
+    lines(3 * rows, 'B', 5);            /* other text in the cells first */
+    if (!screen_console_detach())
+        return;
+    c->detached = true;
+    uint64_t moved = screen_pixel_rows_moved();
+    put("\x1b[0m\n");
+    screen_flush();
+    /* One line at a time, each followed by an update's end: what each
+     * kernel log line does (console_write_line). Before the fix every
+     * one of them moved the window's pixels. */
+    for (uint64_t i = 0; i < 3 * rows; i++) {
+        lines_from(i, 1, 'A', 2);
+        screen_flush();
+    }
+    c->moved_while_lent = screen_pixel_rows_moved() - moved;
+    screen_console_attach();
+    c->bad_row = compare(snapshot_a, 0, 0, rows);
+}
+
+KTEST(a_lent_console_scrolls_no_pixels_and_catches_up_when_attached)
+{
+    struct lent_check c;
+    memset(&c, 0, sizeof c);
+    c.bad_row = -2;
+    snapshot_pages = (screen_width() * screen_height() * 4 + PAGE_SIZE - 1) / PAGE_SIZE;
+    snapshot_a = snapshot_pages > 0 ? vmm_alloc(snapshot_pages, VMM_WRITE) : NULL;
+    if (snapshot_a != NULL)
+        console_draw(lent_draw, &c);
+    if (snapshot_a != NULL)
+        vmm_free(snapshot_a, snapshot_pages);
+    snapshot_a = NULL;
+    if (!c.ready) {
+        kprintf("    (no screen with scrollback here: nothing to check)\n");
+        return;
+    }
+    KCHECK(c.memory);
+    KCHECK(c.detached);
+    KCHECK_EQ(c.moved_while_lent, 0u);
+    KCHECK_EQ(c.bad_row, -1);
 }
 
 /*

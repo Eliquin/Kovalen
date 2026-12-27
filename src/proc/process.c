@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "fs/lock.h"
 #include "proc/syscall_input.h"
 #include "net/netaccess.h"
 #include "proc/pipe.h"
@@ -797,6 +798,7 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
      * the same critical section, so that list is always sorted by pid -
      * process_list() relies on it. */
     p->pid = next_pid++;
+    p->handles.owner_pid = p->pid;      /* its POSIX locks (K237) */
     p->start_ms = timer_uptime_ms();
     p->parent = parent;
     /* K437: its parent's input family (process.h), kept for good. */
@@ -1125,6 +1127,7 @@ void process_exit(int exit_code)
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */
     handle_table_close_all(&p->handles);
+    vfs_lock_release_program(p);        /* POSIX locks left by a race (K237) */
 
     /* 2. Its memory. First leave its address space (we are running on
      *    it!), so that from now on the scheduler gives this thread the

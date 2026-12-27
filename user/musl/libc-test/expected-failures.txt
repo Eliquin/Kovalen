@@ -22,10 +22,9 @@ functional/ipc_msg               msgget: ENOSYS
 functional/ipc_sem               semget: ENOSYS
 functional/ipc_shm               shmget: ENOSYS
 
-# No robust or priority-inheriting mutexes (K234).
+# No priority-inheriting mutexes (K808; robust ones work since K234).
 functional/pthread_mutex_pi      PTHREAD_PRIO_INHERIT: ENOSYS
-functional/pthread_robust        pthread_mutexattr_setrobust: ENOSYS (then times out)
-regression/pthread-robust-detach pthread_mutexattr_setrobust: ENOSYS
+functional/pthread_robust        its PTHREAD_PRIO_INHERIT rounds: ENOSYS
 
 # Named semaphores: sem_open tells semaphores apart by st_ino, and the
 # layer's st_ino is a hash of the path, so the name made by link() from

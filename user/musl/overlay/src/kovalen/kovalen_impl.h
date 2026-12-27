@@ -209,6 +209,8 @@ hidden long __kv_pselect(long n, void *r, void *w, void *e, const void *ts, long
 hidden long __kv_wait4(long pid, int *status, long options, void *rusage);
 hidden long __kv_waitid(long type, long id, void *info, long options, void *rusage);
 hidden long __kv_getppid(void);
+/* src/thread/kovalen_robust.c (K234) */
+hidden long __kv_get_robust_list(long tid, void **head, size_t *length);
 hidden long __kv_execve(const char *path, char *const *argv, char *const *envp);
 hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
                        const int *std_fds, const char *cwd, int new_group);

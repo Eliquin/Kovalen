@@ -28,6 +28,7 @@
 #include "lib/time.h"
 #include "clipboard.h"
 #include "fileops/fileops.h"
+#include "transfer/client.h"
 
 #define MAX_CHILDREN 8
 
@@ -291,29 +292,77 @@ static int free_name(const char *dir, const char *name, char *out, size_t size)
     return -EEXIST;
 }
 
-/* Move to the Trash with Files' own code (user/fileops/trash.c: the
- * same folder, the same note of where it came from, a free name, a copy
- * and delete across drives), so Files shows and restores it. The reason
- * of a failure goes to `why` (a sentence; "" when the error says it). */
-static int move_to_trash(const char *path, char *why, size_t why_size)
+/* The transferk Photos' Trash jobs go to (NULL: the session's, found
+ * through the desktop); the self-test sets its own. */
+const char *photos_transfer_service;
+
+#define TRASH_WAIT_MS 2000              /* followed this long, at most     */
+
+/* Move to the Trash by transferk, the Trash's only writer (TR4 review:
+ * two writers could pick the same free name there), as Files and the
+ * desktop do: the same folder, the same note of where it came from, a
+ * free name, a copy and delete across drives; Files shows and restores
+ * it. The job is followed for TRASH_WAIT_MS at most, so the window never
+ * hangs: one still going after that is said (`*later`), and Transfers
+ * has it. The reason of a failure goes to `why` (a sentence; "" when the
+ * error says it). */
+static int move_to_trash(const char *path, char *why, size_t why_size, bool *later)
 {
     char trash[FILE_PATH_MAX];
     why[0] = '\0';
+    *later = false;
     int err = trash_folder(trash);
     if (err < 0)
         return err;
-    const char *problem = trash_put_problem(trash, path, why, why_size);
-    if (problem != NULL)
+    if (trash_put_problem(trash, path, why, why_size) != NULL)
         return -EINVAL;
-    err = trash_prepare(trash);
-    if (err < 0)
+    struct tc_client c = { .service = -1, .port = -1 };
+    err = photos_transfer_service != NULL ? tc_connect_name(&c, photos_transfer_service)
+                                          : tc_connect(&c);
+    if (err < 0) {
+        snprintf(why, why_size, "%s can't go to the Trash now: the transfer service isn't "
+                 "running (%s).", path_name(path), error_name(err));
         return err;
-    struct op_report r;
-    report_init(&r);
-    err = trash_put(trash, path, NULL, 0, &r, NULL);
-    if (err < 0 && r.failures > 0 && r.lines[0][0] != '\0')
-        strlcpy(why, r.lines[0], why_size);
-    return err;
+    }
+    const char *sources[] = { path };
+    uint64_t job = 0;
+    struct tx_reply r;
+    err = tc_job_new(&c, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, NULL, sources, 1, &job, &r);
+    if (err < 0) {
+        if (r.text[0] != '\0')
+            snprintf(why, why_size, "%s can't go to the Trash: %s", path_name(path), r.text);
+        tc_close(&c);
+        return err;
+    }
+    uint64_t until = uptime_ms() + TRASH_WAIT_MS;
+    uint8_t state = 0;
+    while (uptime_ms() < until) {
+        struct tx_job_record *recs = NULL;
+        uint32_t n = 0;
+        if (tc_list(&c, &recs, &n, &r) == 0)
+            for (uint32_t i = 0; i < n; i++)
+                if (recs[i].job == job) {
+                    state = recs[i].state;
+                    if (state == TX_FAILED || state == TX_PAUSED || state == TX_WAITING)
+                        snprintf(why, why_size, "%s didn't go to the Trash: %s (see "
+                                 "Transfers).", path_name(path),
+                                 recs[i].text[0] ? recs[i].text : "a file was set aside");
+                }
+        free(recs);
+        if (state == TX_FINISHED || state == TX_CANCELLED || state == TX_FAILED ||
+            state == TX_PAUSED || state == TX_WAITING)
+            break;
+        (void)tc_wait(&c, 20);
+    }
+    tc_close(&c);
+    if (state == TX_FINISHED)
+        return 0;
+    if (state == TX_CANCELLED)
+        return -ECANCELED;
+    if (why[0] != '\0')
+        return -EIO;
+    *later = true;                      /* still going: Transfers has it  */
+    return 0;
 }
 
 static void delete_error(const char *name, int err, char *message, size_t size)
@@ -348,9 +397,9 @@ bool action_delete(const char *path, char *message, size_t size)
     }
     char why[REPORT_LINE_MAX];
     why[0] = '\0';
-    bool trashed = false;
+    bool trashed = false, later = false;
     if (err == 0 && action_trash_available()) {
-        err = move_to_trash(path, why, sizeof why);
+        err = move_to_trash(path, why, sizeof why, &later);
         trashed = err == 0;
     } else if (err == 0) {
         err = file_delete(path);        /* no Trash to move it to: asked first */
@@ -362,8 +411,9 @@ bool action_delete(const char *path, char *message, size_t size)
             delete_error(name, err, message, size);
         return false;
     }
-    snprintf(message, size, trashed ? "%s was moved to the Trash (restore it from Files)."
-                                    : "%s was deleted.", name);
+    snprintf(message, size, later   ? "%s is going to the Trash (Transfers shows it)."
+                            : trashed ? "%s was moved to the Trash (restore it from Files)."
+                                      : "%s was deleted.", name);
     return true;
 }
 

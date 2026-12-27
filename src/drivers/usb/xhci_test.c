@@ -153,8 +153,12 @@ KTEST(xhci_given_up_after_its_rings_keeps_its_pages)
 #define CMD_TIMEOUT_MS  300
 #define SWALLOW         0xFFFFu
 
+/* TRB types, copied from the xHCI 1.2 specification's table 6-91 (not
+ * from xhci.c: a wrong number there must not be copied here too - K715,
+ * where both said 17 for Isoch and the Legion's controller refused it). */
 enum {
-    T_LINK = 6, T_ENABLE_SLOT = 9, T_DISABLE_SLOT = 10, T_CONFIGURE_EP_CMD = 12,
+    T_NORMAL = 1, T_SETUP = 2, T_DATA = 3, T_STATUS = 4, T_ISOCH = 5, T_LINK = 6,
+    T_ENABLE_SLOT = 9, T_DISABLE_SLOT = 10, T_CONFIGURE_EP_CMD = 12,
     T_RESET_EP = 14, T_STOP_EP = 15, T_SET_DEQUEUE = 16, T_NOOP_CMD = 23, T_EV_COMMAND = 33,
 };
 
@@ -187,6 +191,15 @@ struct fake_xhci {
     uint64_t swallowed_phys;
     uint32_t swallowed_index;
     bool     swallowed;
+    /* K18, the event storm (storm_post): while set, hostile transfer
+     * events go on the event ring beside the command completions. */
+    volatile bool storm;
+    bool     storm_wild;                /* also other event types, any slot,
+                                           any pointer (a broken controller) */
+    uint64_t storm_rng;
+    volatile uint64_t storm_rings[32];  /* xhci_test_fake_rings            */
+    volatile uint64_t storm_posted;
+    uint64_t ev_phys;
 };
 
 static uint32_t freg(struct fake_xhci *f, uint32_t at)
@@ -288,6 +301,135 @@ static void run_commands(struct fake_xhci *f)
     }
 }
 
+/* ------------------------------------------------ K18, event storm -- *
+ *
+ * What a hostile or broken USB device controls is what the controller
+ * reports about its transfers: the completion code and the residual
+ * length (bytes NOT moved), at any time, for any of its endpoints. The
+ * storm writes such Transfer Events into the real event ring the driver
+ * reads, up to 12 a turn of the fake (about 1 ms): codes from success to every error and
+ * nonsense ones, residuals from 0 to 0xFFFFFF (more than any transfer),
+ * pointing at TRBs on the device's own rings (the one in flight, stale
+ * ones, the link TRB) or at nothing. `storm_wild` adds what only a broken
+ * controller would write: other event types, other slots, any pointer,
+ * unaligned ones. The driver must never read or write outside its
+ * buffers, never report more bytes than it asked for, never overrun a
+ * ring (ring_push's KASSERTs), and keep answering. */
+
+static uint64_t storm_next(struct fake_xhci *f)
+{
+    uint64_t v = f->storm_rng;          /* xorshift64: a failure repeats */
+    v ^= v << 13;
+    v ^= v >> 7;
+    v ^= v << 17;
+    return f->storm_rng = v;
+}
+
+/* The newest TRB on a ring (the transfer in flight): where the cycle bit
+ * changes from one TRB to the next, else the last before the link. */
+static uint32_t storm_newest(uint64_t ring)
+{
+    const volatile struct ftrb *t = phys_to_virt(ring);
+    for (uint32_t j = 0; j + 1 < 255; j++)
+        if ((t[j].control & 1) != (t[j + 1].control & 1))
+            return j;
+    return 254;
+}
+
+/* A device that answers "properly" now and then: the status block (CSW,
+ * 13 bytes) a bulk IN transfer of 13 bytes asks for, with the tag of the
+ * command block 64 bytes before it (storage_command's layout) - status
+ * passed, failed or phase error, any residue - and random bytes into a
+ * data transfer, so that every path after a good CSW runs too. */
+static void storm_answer(struct fake_xhci *f, uint64_t trb_phys, uint32_t *status)
+{
+    const volatile struct ftrb *t = phys_to_virt(trb_phys);
+    if (((t->control >> 10) & 0x3F) != 1)          /* a Normal TRB */
+        return;
+    uint64_t r = storm_next(f);
+    uint32_t length = t->status & 0x1FFFF;
+    uint8_t *buffer = phys_to_virt(t->param);
+    if (length == 13 && (t->param & 0xFFF) == 64) {
+        uint32_t signature = 0x53425355u, tag, residue = (r & 3) ? 0 : (uint32_t)(r >> 8);
+        memcpy(&tag, buffer - 64 + 4, 4);
+        if ((r & 15) == 0)
+            tag ^= 1;                               /* a stale one */
+        memcpy(buffer, &signature, 4);
+        memcpy(buffer + 4, &tag, 4);
+        memcpy(buffer + 8, &residue, 4);
+        buffer[12] = (uint8_t)((r >> 4) % 8 == 7 ? 2 : (r >> 4) % 8 >= 5);
+        if ((r >> 7) & 7)
+            *status = 1u << 24;                     /* success, nothing left */
+    } else if (length > 0 && length <= 4096) {
+        for (uint32_t k = 0; k < length; k += 61)
+            buffer[k] = (uint8_t)(r >> (k % 56));
+        if ((r >> 5) & 7)                           /* success or short, any residual */
+            *status = ((r >> 7) & 1 ? 1u : 13u) << 24 | (uint32_t)(r >> 8) % (length + 2);
+    }
+}
+
+static void storm_post(struct fake_xhci *f)
+{
+    /* Never overrun what the driver has not read: ERDP says where it is
+     * (a real controller would report Event Ring Full instead). */
+    uint64_t erdp = freg64(f, FAKE_RT + 0x20 + 0x18) & ~0xFull;
+    if (erdp < f->ev_phys || erdp >= f->ev_phys + f->ev_size * sizeof(struct ftrb))
+        return;
+    uint32_t dequeue = (uint32_t)((erdp - f->ev_phys) / sizeof(struct ftrb));
+    static const uint8_t codes[] = { 1, 1, 1, 13, 13, 4, 6, 3, 5, 2, 21, 22, 23, 26, 27, 28,
+                                     19, 31, 0, 255 };
+    static const uint32_t residuals[] = { 0, 1, 13, 31, 512, 4096, 4097, 65536, 0xFFFFFF };
+    static const uint8_t dcis[] = { 1, 3, 4, 3, 4, 2, 5, 31 };
+    for (int n = 0; n < 12; n++) {
+        /* At most a few unread: an answer is made when its transfer is
+         * there to be named (hundreds queued would all be stale). */
+        uint32_t unread = (f->ev_index + f->ev_size - dequeue) % f->ev_size;
+        if (unread >= 4)
+            return;
+        uint64_t r = storm_next(f);
+        uint32_t type = 32, slot = 1, dci = dcis[r % sizeof dcis];
+        r >>= 3;
+        uint32_t code = codes[(r & 0xFF) % sizeof codes];
+        r >>= 8;
+        uint32_t residual = (r & 3) == 0 ? (uint32_t)(r >> 2) & 0xFFFFFF
+                                         : residuals[(r >> 2) % (sizeof residuals / 4)];
+        r >>= 26;
+        uint64_t param = 0;
+        uint64_t ring = f->storm_rings[dci];
+        if (ring != 0 && (r & 7) == 7)
+            param = ring + ((r >> 3) % 256) * sizeof(struct ftrb);     /* 255: the link */
+        else if (ring != 0 && (r & 7) != 0)
+            param = ring + storm_newest(ring) * sizeof(struct ftrb);   /* in flight */
+        r >>= 11;
+        uint32_t status = code << 24 | residual;
+        if (param != 0 && dci != 1)
+            storm_answer(f, param, &status);
+        if (f->storm_wild) {
+            uint64_t w = storm_next(f);
+            if ((w & 7) == 0)
+                type = (uint32_t)(w >> 3) & 0x3F;
+            if (((w >> 9) & 7) == 0)
+                slot = (uint32_t)(w >> 12) & 0xFF;
+            if (((w >> 20) & 7) == 0)
+                dci = (uint32_t)(w >> 23) & 0x1F;
+            if (((w >> 28) & 7) == 0)
+                param = storm_next(f);
+            else if (((w >> 31) & 7) == 0 && param != 0)
+                param += 1 + ((w >> 34) & 14);          /* inside a TRB */
+        }
+        volatile struct ftrb *e = &f->ev[f->ev_index];
+        e->param = param;
+        e->status = status;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        e->control = type << 10 | slot << 24 | dci << 16 | f->ev_cycle;
+        if (++f->ev_index == f->ev_size) {
+            f->ev_index = 0;
+            f->ev_cycle ^= 1;
+        }
+        f->storm_posted++;
+    }
+}
+
 static int fake_xhci_main(void *argument)
 {
     struct fake_xhci *f = argument;
@@ -309,6 +451,7 @@ static int fake_xhci_main(void *argument)
             f->cmd_index = 0;
             const uint64_t *erst = phys_to_virt(freg64(f, F_RT_ERSTBA));
             f->ev = phys_to_virt(erst[0]);
+            f->ev_phys = erst[0];
             f->ev_size = (uint32_t)erst[1] & 0xFFFF;
             f->ev_index = 0;
             f->ev_cycle = 1;
@@ -337,6 +480,8 @@ static int fake_xhci_main(void *argument)
                 f->swallowed = false;
             }
             run_commands(f);
+            if (f->storm)
+                storm_post(f);
         }
         thread_sleep_ms(1);
     }
@@ -770,7 +915,7 @@ KTEST(a_usb_camera_streams_through_the_controller_and_turns_off)
     KCHECK_EQ((v.ep[1] >> 1) & 3, 0u);              /* no retries */
     KCHECK_EQ((v.ep[0] >> 16) & 0xFF, 0u);          /* every microframe */
     KCHECK_EQ(v.ep[4] >> 16, 3060u);                /* Max ESIT payload */
-    KCHECK_EQ((v.trb_control >> 10) & 0x3F, 17u);   /* Isoch TRB */
+    KCHECK_EQ((v.trb_control >> 10) & 0x3F, (uint32_t)T_ISOCH);
     KCHECK(v.trb_control & (1u << 31));             /* SIA */
     KCHECK_EQ((v.trb_control >> 16) & 15, 2u);      /* TLBPC: 3 packets */
     KCHECK_EQ(f.seen[T_CONFIGURE_EP], 1u);
@@ -1215,7 +1360,7 @@ KTEST(a_usb_camera_whose_first_transfer_is_refused_tries_the_other_trb_forms)
     KCHECK(v.active);
     KCHECK_EQ(v.variant, 2u);
     KCHECK(!(v.oldest_control & (1u << 9)) && !(v.oldest_control & (1u << 2)));
-    KCHECK_EQ((v.oldest_control >> 10) & 0x3F, 17u);   /* still an Isoch TRB */
+    KCHECK_EQ((v.oldest_control >> 10) & 0x3F, (uint32_t)T_ISOCH);
 
     /* It works now: pictures come, and the form stays. */
     xhci_test_fake_set_endpoint(x, v.dci, 1);
@@ -1235,6 +1380,53 @@ KTEST(a_usb_camera_whose_first_transfer_is_refused_tries_the_other_trb_forms)
     KCHECK(v.active);
     KCHECK_EQ(v.variant, 2u);
     KCHECK(!(v.oldest_control & (1u << 9)) && !(v.oldest_control & (1u << 2)));
+    kobject_put(s);
+    fake_xhci_stop(&f, x);
+}
+
+/* K715, the Legion (26 December 2026): every form was refused on the 3 x
+ * 1020 setting and the stream ended with nothing delivered. The camera
+ * then keeps to one-transaction settings (uvc.c, ONE TRANSACTION ONLY):
+ * the next start streams a smaller YUY2 picture on the 1024-byte
+ * setting, and the report says so. */
+KTEST(a_usb_camera_refused_on_a_multi_transaction_setting_falls_back_to_one)
+{
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.td_bytes, 3060u);                   /* 640x480 YUY2: 3 x 1020 */
+    /* Refused four times in a row (each form, then the last one again):
+     * the stream ends with nothing delivered. */
+    for (int i = 0; i < 4 && v.active; i++) {
+        xhci_test_fake_set_endpoint(x, v.dci, 4);
+        KCHECK_EQ(xhci_test_fake_iso(x, 0, 5, NULL, 0), 0);
+        xhci_test_fake_turn(x);
+        xhci_test_fake_video(x, &v);
+    }
+    KCHECK(!v.active);
+    KCHECK(report_has("one transaction a service interval only"));
+    KCHECK(report_has("Kovalen shows YUY2 320x240"));
+    kobject_put(s);
+    s = NULL;
+
+    /* The next start: one transaction, the smaller picture. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.td_bytes, 1024u);
     kobject_put(s);
     fake_xhci_stop(&f, x);
 }
@@ -1286,7 +1478,7 @@ KTEST(a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error)
     xhci_test_fake_video(x, &v);
     KCHECK(v.needs_restart && !v.active && v.configured);
     KCHECK_EQ(v.trb_errors, 1u);
-    KCHECK_EQ((v.bad_trb_control >> 10) & 0x3F, 17u);   /* the Isoch TRB, kept */
+    KCHECK_EQ((v.bad_trb_control >> 10) & 0x3F, (uint32_t)T_ISOCH); /* kept */
     KCHECK_EQ(v.variant, 0u);           /* after good transfers: no other form */
     KCHECK_EQ(xhci_test_fake_iso(x, 0, 1, NULL, 0), -ENOENT);
     xhci_test_fake_turn(x);                         /* the controller's thread */
@@ -1397,22 +1589,13 @@ KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
     xhci_test_fake_video(x, &v);
     KCHECK(v.active);
     KCHECK_EQ(v.pending, (uint32_t)USBV_TDS);
-    KCHECK_EQ((v.trb_control >> 10) & 0x3F, 17u);   /* the ring starts afresh */
+    KCHECK_EQ((v.trb_control >> 10) & 0x3F, (uint32_t)T_ISOCH);   /* the ring starts afresh */
     struct camera_frame fr;
     KCHECK(feed_picture(x, 0, 21, UINT32_MAX));
     KCHECK_EQ(camera_frame(s, 100, &fr), 0);
     KCHECK(picture_is(s, &fr, 21));
 
-    /* SET_INTERFACE 0 never answered: reported; the endpoint is dropped
-     * already, so the camera stays usable. */
-    cam.fail_alt0 = 2;
-    kobject_put(s);
-    xhci_test_fake_video(x, &v);
-    KCHECK(!v.configured && !v.broken);
-    KCHECK_EQ(v.alt0_failures, 1u);
-    KCHECK(report_has("alternate setting 0 refused 1 time (last code 256)"));
-    KCHECK_EQ(camera_open(&who, &want, &s), 0);
-    KCHECK_EQ(cam.alt, 3);
+    /* (SET_INTERFACE 0 never answered: K716's test below.) */
 
     /* The endpoint never stops: the device is broken, SET_INTERFACE 0 is
      * not sent, and every page it had is kept, never reused. */
@@ -1430,6 +1613,64 @@ KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
     KCHECK(status.kept_pages >= kept + 1 + USBV_TDS);
     dma_get_stats(&after);
     KCHECK_EQ(after.buffers, during.buffers);       /* kept, not freed */
+
+    fake_xhci_stop(&f, x);                          /* gives the kept ones back */
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
+}
+
+/* K716: a camera that answers neither SET_INTERFACE 0 may go on
+ * streaming to nobody, its light on. Its endpoint is dropped first (the
+ * controller is safe); then it is retired: its USB 2 port turned off,
+ * its pages kept, and the port left free to attach it afresh - the reset
+ * of that attach puts it back to setting 0, so a built-in webcam comes
+ * back without a replug. */
+KTEST(a_usb_camera_that_refuses_setting_zero_is_turned_off_and_reset)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    cam.configures = &f.seen[T_CONFIGURE_EP];
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    size_t cameras = camera_test_devices();
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK_EQ(cam.alt, 3);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    uint32_t off_before = v.ports_off;
+
+    cam.fail_alt0 = 2;                              /* both tries unanswered */
+    kobject_put(s);
+    KCHECK_EQ(cam.configures_at_alt0, 2u);          /* dropped before setting 0 */
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured);
+    KCHECK_EQ(v.alt0_failures, 1u);
+    KCHECK(report_has("alternate setting 0 refused 1 time (last code 256)"));
+    struct xhci_fake_status status;
+    xhci_test_fake_status(x, &status);
+    KCHECK(status.broken);                          /* to be retired */
+
+    xhci_test_fake_turn(x);                         /* retire_broken */
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.ports_off, off_before + 1);
+    KCHECK(v.portsc & 2u);                          /* PED written 1: disable */
+    xhci_test_fake_status(x, &status);
+    KCHECK(!status.device);                         /* forgotten, pages kept */
+    KCHECK_EQ(status.port_failed, 0u);              /* attached again next scan */
+    KCHECK_EQ(camera_test_devices(), cameras - 1);
+    KCHECK(camera_open(&who, &want, &s) < 0);       /* gone until then */
 
     fake_xhci_stop(&f, x);                          /* gives the kept ones back */
     dma_get_stats(&after);
@@ -1523,5 +1764,219 @@ KTEST(a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt)
     fake_xhci_stop(&f, x);
     dma_get_stats(&after);
     KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
+}
+
+/* ===================================================================== *
+ * K18: the event storm (storm_post) against a disk, a keyboard and a
+ * camera. Each runs twice: what a hostile device can make the controller
+ * report (codes, residuals, at any time), then with what only a broken
+ * controller would add (storm_wild). Fixed seeds: a failure repeats.
+ * ===================================================================== */
+
+#define STORM_MS 1500
+
+static void storm_start(struct fake_xhci *f, struct xhci *x, bool wild, uint64_t seed)
+{
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    for (int i = 0; i < 32; i++)
+        f->storm_rings[i] = phys[i];
+    f->storm_rng = seed;
+    f->storm_wild = wild;
+    f->storm_posted = 0;
+    __atomic_store_n(&f->storm, true, __ATOMIC_RELEASE);
+}
+
+static void storm_stop(struct fake_xhci *f, struct xhci *x)
+{
+    __atomic_store_n(&f->storm, false, __ATOMIC_RELEASE);
+    thread_sleep_ms(5);                 /* its last batch is on the ring */
+    xhci_test_fake_turn(x);             /* ...and read */
+}
+
+/* One disk under the storm: SCSI reads and writes of every size while
+ * events say anything about them. Every answer is one storage_command may
+ * give, never more bytes than asked, never a byte written past the
+ * buffer; the controller is never failed by it; nothing leaks. */
+static bool disk_storm(bool wild, uint64_t seed, uint32_t *commands_out, uint64_t *posted_out)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    if (x == NULL)
+        return false;
+    bool ok = xhci_test_fake_device(x, false) == 0;
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    enum { MAX = 16 * 4096, GUARD = 64 };
+    uint8_t *data = kmalloc(MAX + GUARD);
+    ok = ok && data != NULL;
+    static const uint32_t sizes[] = { 0, 13, 512, 4095, 4096, 4097, 3 * 4096 + 7, MAX };
+    uint32_t commands = 0, outcome[4] = { 0 };     /* passed, failed, EIO, ENODEV */
+    if (ok) {
+        storm_start(&f, x, wild, seed);
+        uint64_t end = timer_uptime_ms() + STORM_MS, pick = seed;
+        while (ok && timer_uptime_ms() < end) {
+            pick = pick * 6364136223846793005ull + 1442695040888963407ull;
+            uint32_t length = (pick >> 33) % 4 == 0 ? (uint32_t)(pick >> 40) % (MAX + 1)
+                                                    : sizes[(pick >> 35) % 8];
+            bool in = (pick >> 50) & 1;
+            uint8_t cdb[10] = { in ? 0x28 : 0x2A, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
+            memset(data, in ? 0x5A : 0x3C, length);
+            memset(data + length, 0xA5, GUARD);
+            uint32_t actual = 0xDEADBEEF;
+            int r = xhci_test_fake_storage_command(x, cdb, sizeof cdb, in, data, length, &actual);
+            if (!(r == 0 || r == 1 || r == -EIO || r == -ENODEV) || actual > length) {
+                kprintf("    disk storm: command %u (%u bytes, %s) gave %d, %u bytes\n",
+                        commands, length, in ? "in" : "out", r, actual);
+                ok = false;
+            }
+            outcome[r == 0 ? 0 : r == 1 ? 1 : r == -EIO ? 2 : 3]++;
+            for (uint32_t k = 0; k < GUARD && ok; k++)
+                if (data[length + k] != 0xA5) {
+                    kprintf("    disk storm: byte %u past the %u-byte buffer written\n", k,
+                            length);
+                    ok = false;
+                }
+            if (++commands % 8 == 0)
+                xhci_test_fake_turn(x);
+        }
+        storm_stop(&f, x);
+        struct xhci_fake_status s;
+        xhci_test_fake_status(x, &s);
+        if (s.failed || s.gone)
+            ok = false;
+        kprintf("    (%s: %u passed, %u failed, %u EIO, %u gone)\n", wild ? "wild" : "device",
+                outcome[0], outcome[1], outcome[2], outcome[3]);
+    }
+    kfree(data);
+    *posted_out = f.storm_posted;
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    *commands_out = commands;
+    return ok && after.buffers == before.buffers;
+}
+
+KTEST(a_usb_disk_survives_a_storm_of_hostile_transfer_events)
+{
+    uint32_t commands;
+    uint64_t posted;
+    KCHECK(disk_storm(false, 0x18D15C0001ull, &commands, &posted));
+    kprintf("    (%u commands, %lu events)\n", commands, (unsigned long)posted);
+    KCHECK(commands >= 10);
+    KCHECK(posted >= 500);
+    KCHECK(disk_storm(true, 0x18D15C0002ull, &commands, &posted));
+    kprintf("    (%u commands, %lu events)\n", commands, (unsigned long)posted);
+    KCHECK(commands >= 10);
+    KCHECK(posted >= 500);
+}
+
+/* A keyboard: its report endpoint completes with anything; the driver
+ * decodes at most its packet, recovers or gives up, and never queues a
+ * second report beside the first. */
+static bool keyboard_storm(bool wild, uint64_t seed, uint64_t *posted_out)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    if (x == NULL)
+        return false;
+    bool ok = xhci_test_fake_device(x, true) == 0;
+    xhci_test_fake_set_endpoint(x, 1, 1);
+    xhci_test_fake_set_endpoint(x, 3, 1);
+    if (ok) {
+        storm_start(&f, x, wild, seed);
+        uint64_t end = timer_uptime_ms() + STORM_MS;
+        while (ok && timer_uptime_ms() < end) {
+            xhci_test_fake_turn(x);
+            struct xhci_fake_status s;
+            xhci_test_fake_status(x, &s);
+            if (s.hid_pending > 1 || s.failed) {
+                kprintf("    keyboard storm: %u reports queued, failed %d\n", s.hid_pending,
+                        s.failed);
+                ok = false;
+            }
+            thread_sleep_ms(1);
+        }
+        storm_stop(&f, x);
+    }
+    *posted_out = f.storm_posted;
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    return ok && after.buffers == before.buffers;
+}
+
+KTEST(a_usb_keyboard_survives_a_storm_of_hostile_transfer_events)
+{
+    uint64_t posted;
+    KCHECK(keyboard_storm(false, 0x18CB0001ull, &posted));
+    KCHECK(posted >= 500);
+    KCHECK(keyboard_storm(true, 0x18CB0002ull, &posted));
+    KCHECK(posted >= 500);
+}
+
+/* A camera streaming: its isochronous transfers complete with anything.
+ * Every payload handed on is at most a transfer's size, a picture given
+ * is never bigger than its slot, the ring never overruns, the stream is
+ * given up or restarted cleanly, and closing and unplugging free all. */
+static bool camera_storm(bool wild, uint64_t seed, uint64_t *posted_out)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    if (x == NULL)
+        return false;
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    bool ok = xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam) == 0;
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    ok = ok && camera_open(&who, &want, &s) == 0;
+    if (ok) {
+        xhci_test_fake_set_endpoint(x, 3, 1);
+        storm_start(&f, x, wild, seed);
+        uint64_t end = timer_uptime_ms() + STORM_MS;
+        while (ok && timer_uptime_ms() < end) {
+            xhci_test_fake_turn(x);
+            struct xhci_fake_video v;
+            xhci_test_fake_video(x, &v);
+            if (v.pending > USBV_TDS) {
+                kprintf("    camera storm: %u transfers queued\n", v.pending);
+                ok = false;
+            }
+            struct camera_frame fr;
+            if (camera_frame(s, 0, &fr) == 0 && fr.bytes > 640u * 480u * 2u) {
+                kprintf("    camera storm: a %u-byte picture\n", fr.bytes);
+                ok = false;
+            }
+            thread_sleep_ms(1);
+        }
+        storm_stop(&f, x);
+    }
+    if (s != NULL)
+        kobject_put(s);
+    xhci_test_fake_unplug(x);
+    *posted_out = f.storm_posted;
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    return ok && after.buffers == before.buffers;
+}
+
+KTEST(a_usb_camera_survives_a_storm_of_hostile_transfer_events)
+{
+    camera_test_switch_persist(false);
+    uint64_t posted;
+    KCHECK(camera_storm(false, 0x18CA0001ull, &posted));
+    KCHECK(posted >= 500);
+    KCHECK(camera_storm(true, 0x18CA0002ull, &posted));
+    KCHECK(posted >= 500);
     camera_test_switch_persist(true);
 }

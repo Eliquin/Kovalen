@@ -61,6 +61,11 @@ static int read_error;
 
 static struct net_wifi_status wifi;
 static bool have_wifi;                  /* a Wi-Fi adapter exists          */
+/* Outside text as shown (K778): the network's name (any bytes the access
+ * point sends), the failure message quoting it, and DHCP's domain go
+ * through gfx_text_safe before anything shows them. */
+static char wifi_shown[GFX_TEXT_SAFE_SIZE(sizeof wifi.ssid)];
+static char message_shown[GFX_TEXT_SAFE_SIZE(sizeof wifi.message)];
 static char wifi_error[96];
 
 static struct ping_test test;
@@ -86,6 +91,8 @@ static void read_all(void)
         wifi.ssid[sizeof wifi.ssid - 1] = '\0';
         wifi.device[sizeof wifi.device - 1] = '\0';
         wifi.message[sizeof wifi.message - 1] = '\0';
+        gfx_text_safe(wifi.ssid, sizeof wifi.ssid, wifi_shown, sizeof wifi_shown);
+        gfx_text_safe(wifi.message, sizeof wifi.message, message_shown, sizeof message_shown);
     }
     have_dns = net_dns(&dns_info) == 0;
     if (have_dns)
@@ -219,7 +226,7 @@ static void view_hero(kui_ui *ui)
     bool good = false;
     const char *title = have_status ? net_state_title(status.state, status.flags, &good)
                                     : "The network can't be asked";
-    char line[160];
+    char line[sizeof message_shown + 64];   /* never cut inside a character */
     const struct net_adapter_info *a = primary();
     if (!have_status) {
         snprintf(line, sizeof line, "SYS_NET answered %s", error_name(read_error));
@@ -237,7 +244,7 @@ static void view_hero(kui_ui *ui)
     } else if (status.state == NET_STATE_UNPLUGGED && have_wifi) {
         snprintf(line, sizeof line, "Wi-Fi: %s%s%s", wifi_state_words(),
                  wifi.state >= NET_WIFI_CONNECTING ? " " : "",
-                 wifi.state >= NET_WIFI_CONNECTING ? wifi.ssid : "");
+                 wifi.state >= NET_WIFI_CONNECTING ? wifi_shown : "");
     } else if (status.state == NET_STATE_UNPLUGGED) {
         snprintf(line, sizeof line, "%u adapter%s, none has a link: check the cable",
                  status.adapters, status.adapters == 1 ? "" : "s");
@@ -297,13 +304,13 @@ static void view_connections(kui_ui *ui)
 {
     part_heading(ui, "Connections");
     part_card_open(ui, "connections");
-    char detail[160];
+    char detail[sizeof message_shown + 64];
     if (have_wifi) {
         if (wifi.state >= NET_WIFI_CONNECTING)
-            snprintf(detail, sizeof detail, "%s %s", wifi_state_words(), wifi.ssid);
+            snprintf(detail, sizeof detail, "%s %s", wifi_state_words(), wifi_shown);
         else if (wifi.message[0] && ((wifi.flags & NET_WIFI_FLAG_FAILED) ||
                                      wifi.state == NET_WIFI_UNAVAILABLE))
-            snprintf(detail, sizeof detail, "%s: %s", wifi_state_words(), wifi.message);
+            snprintf(detail, sizeof detail, "%s: %s", wifi_state_words(), message_shown);
         else
             strlcpy(detail, wifi_state_words(), sizeof detail);
         part_row_open(ui, "Wi-Fi", detail);
@@ -362,9 +369,11 @@ static void view_dns(kui_ui *ui)
         }
     }
     part_card_open(ui, "dns");
-    char domain[96];
-    snprintf(domain, sizeof domain, "Domain: %s",
-             have_dns && dns_info.domain[0] ? dns_info.domain : "none");
+    char domain_shown[GFX_TEXT_SAFE_SIZE(sizeof dns_info.domain)];
+    gfx_text_safe(have_dns && dns_info.domain[0] ? dns_info.domain : "none",
+                  sizeof dns_info.domain, domain_shown, sizeof domain_shown);
+    char domain[sizeof domain_shown + 16];
+    snprintf(domain, sizeof domain, "Domain: %s", domain_shown);
     part_value(ui, "From DHCP", domain, from_dhcp);
     part_line(ui);
     static const char *const modes[] = { "Automatic", "Custom" };

@@ -2,6 +2,7 @@
  * port.c - message ports. See port.h.
  */
 #include "proc/port.h"
+#include "proc/cred.h"
 #include "sched/poll.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -129,6 +130,15 @@ static uint32_t queued_from(struct port *port, int64_t sender_pid)
 int port_send(struct port *port, const void *data, size_t size, int64_t sender_pid,
               struct kobject *attached, uint32_t attached_rights)
 {
+    return port_send_as(port, data, size, sender_pid,
+                        sender_pid == 0 ? UID_ROOT : PORT_UID_UNKNOWN, 0, attached,
+                        attached_rights);
+}
+
+int port_send_as(struct port *port, const void *data, size_t size, int64_t sender_pid,
+                 uint32_t sender_uid, uint32_t sender_agent, struct kobject *attached,
+                 uint32_t attached_rights)
+{
     if (size > PORT_MESSAGE_MAX)
         return -EMSGSIZE;
 
@@ -138,6 +148,8 @@ int port_send(struct port *port, const void *data, size_t size, int64_t sender_p
         return -ENOMEM;
     list_node_init(&message->node);
     message->sender_pid = sender_pid;
+    message->sender_uid = sender_uid;
+    message->sender_agent = sender_agent;
     message->attached = NULL;
     message->attached_rights = attached_rights;
     message->size = (uint32_t)size;

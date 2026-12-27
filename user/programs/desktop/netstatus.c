@@ -454,16 +454,21 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
     /* What it is doing, or why it can't. */
     bool failed = (w->flags & NET_WIFI_FLAG_FAILED) || w->state == NET_WIFI_UNAVAILABLE;
     uint32_t red = look.dark ? gfx_rgb(0xFF, 0x8A, 0x80) : look.danger;
-    char text[112];
+    /* The name and the message are outside text (K778): shown only after
+     * gfx_text_safe, in buffers that never cut a character. */
+    char ssid[GFX_TEXT_SAFE_SIZE(sizeof w->ssid)], message[GFX_TEXT_SAFE_SIZE(sizeof w->message)];
+    gfx_text_safe(w->ssid, sizeof w->ssid, ssid, sizeof ssid);
+    gfx_text_safe(w->message, sizeof w->message, message, sizeof message);
+    char text[sizeof ssid + 32];
     if (w->state == NET_WIFI_CONNECTED || w->state == NET_WIFI_CONNECTING ||
         w->state == NET_WIFI_HANDSHAKE)
-        snprintf(text, sizeof text, "%s: %s", wifi_state_text(w), w->ssid);
+        snprintf(text, sizeof text, "%s: %s", wifi_state_text(w), ssid);
     else
         strlcpy(text, wifi_state_text(w), sizeof text);
     small_line(s, y, text, w->state == NET_WIFI_CONNECTED ? (look.dark ? gfx_rgb(0x7E, 0xD3, 0x8A) : look.good)
                                                          : FLAT_TEXT_DIM);
     if (w->message[0] && (failed || w->state == NET_WIFI_STARTING))
-        small_line(s, y, w->message, failed ? red : FLAT_TEXT_DIM);
+        small_line(s, y, message, failed ? red : FLAT_TEXT_DIM);
     if (w->flags & NET_WIFI_FLAG_FIRMWARE_MISSING)
         small_line(s, y, "Run tools/fetch_firmware.sh and rebuild the ISO.", FLAT_TEXT_DIM);
     if (w->flags & NET_WIFI_FLAG_RFKILL)
@@ -503,8 +508,10 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
                              : !(b->flags & NET_WIFI_BSS_SUPPORTED) ? "Not supported"
                              : (b->flags & NET_WIFI_BSS_SAVED) ? "Saved" : "";
             int32_t note_w = note[0] ? gfx_text_width(desktop.font_small, note) + 8 : 0;
+            char name[GFX_TEXT_SAFE_SIZE(sizeof b->ssid)];
+            gfx_text_safe(b->ssid, sizeof b->ssid, name, sizeof name);
             gfx_draw_text_in(s, is_current(b) ? desktop.font_bold : desktop.font,
-                             gfx_rect_make(r.x + 46, r.y, r.w - 52 - note_w, r.h), b->ssid,
+                             gfx_rect_make(r.x + 46, r.y, r.w - 52 - note_w, r.h), name,
                              GFX_ALIGN_LEFT, FLAT_TEXT);
             if (note[0])
                 gfx_draw_text_in(s, desktop.font_small,
@@ -609,11 +616,13 @@ static void wifi_changed(const struct net_wifi_status *before, const struct net_
     bool failed_now = (now->flags & NET_WIFI_FLAG_FAILED) &&
                       (!(before->flags & NET_WIFI_FLAG_FAILED) || before->reason != now->reason ||
                        strcmp(before->message, now->message) != 0);
+    char message[GFX_TEXT_SAFE_SIZE(sizeof now->message)];   /* K778 */
+    gfx_text_safe(now->message, sizeof now->message, message, sizeof message);
     if (failed_now && now->message[0])
-        notify("Wi-Fi: not connected", now->message, "info");
+        notify("Wi-Fi: not connected", message, "info");
     else if (now->state == NET_WIFI_UNAVAILABLE && before->state != NET_WIFI_UNAVAILABLE &&
              now->message[0])
-        notify("Wi-Fi unavailable", now->message, "info");
+        notify("Wi-Fi unavailable", message, "info");
     if (now->state != before->state)
         wf.error[0] = '\0';
     if (popup.kind == POPUP_NETWORK) {

@@ -42,6 +42,7 @@ enum panel_item {
     PANEL_ITEM_APPS, PANEL_ITEM_WINDOWS, PANEL_ITEM_CLOCK, PANEL_ITEM_TRAY,
     PANEL_ITEM_KEYBOARD, PANEL_ITEM_POWER, PANEL_ITEM_BATTERY, PANEL_ITEM_NETWORK,
     PANEL_ITEM_VOLUME, PANEL_ITEM_BELL, PANEL_ITEM_DESKTOP,
+    PANEL_ITEM_TRANSFERS,               /* TR3: shown while jobs are active */
     PANEL_ITEM_COUNT                    /* add new items just before this */
 };
 

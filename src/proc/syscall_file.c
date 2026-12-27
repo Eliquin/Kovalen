@@ -18,6 +18,9 @@
 #include "fs/vfs.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
+#include "mm/reclaim.h"
+#include "mm/pmm.h"
+#include "lib/panic.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "sync/spinlock.h"
@@ -41,6 +44,8 @@
  *  - large ones reuse buffers from a small pool, which fills itself the
  *    first time several are in use at once and then stays (64 KiB at
  *    most). Only beyond that does a transfer fall back to kmalloc.
+ * The pool is given back when RAM runs short and before each leak
+ * test's count (mm/reclaim.h, POOLS; K741): pool_give_back.
  */
 #define SMALL_IO      256
 #define POOL_BUFFERS  4
@@ -68,12 +73,41 @@ bool syscall_file_pool_holds(uint64_t want, size_t size)
     return found;
 }
 
+/* Free every pooled buffer (reclaim.h, POOLS). A buffer in use now
+ * comes back through bounce_put and may be kept again. Bounce buffers
+ * may have held a reader's random bytes, but those are wiped after each
+ * chunk (forget_secret), so freeing them as they are is safe. */
+static size_t pool_give_back(void)
+{
+    void *taken[POOL_BUFFERS];
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    unsigned count = pool_count;
+    for (unsigned i = 0; i < count; i++)
+        taken[i] = pool[i];
+    pool_count = 0;
+    spin_unlock_irqrestore(&pool_lock, flags);
+    for (unsigned i = 0; i < count; i++)
+        kfree(taken[i]);
+    return count * (BOUNCE_SIZE / PAGE_SIZE);
+}
+
 static uint8_t *bounce_get(void)
 {
     uint64_t flags = spin_lock_irqsave(&pool_lock);
     void *buffer = pool_count > 0 ? pool[--pool_count] : NULL;
     spin_unlock_irqrestore(&pool_lock, flags);
-    return buffer != NULL ? buffer : kmalloc(BOUNCE_SIZE);
+    if (buffer != NULL)
+        return buffer;
+    /* The first buffer made: the pool is known to reclaim from now on
+     * (a no-op after the first time). Two pools exist in the whole
+     * kernel against RECLAIM_POOLS_MAX: a failure is a build mistake. */
+    static bool added;
+    if (!__atomic_load_n(&added, __ATOMIC_ACQUIRE)) {
+        int err = reclaim_add_pool(pool_give_back);
+        KASSERT(err == 0);
+        __atomic_store_n(&added, true, __ATOMIC_RELEASE);
+    }
+    return kmalloc(BOUNCE_SIZE);
 }
 
 static void bounce_put(uint8_t *buffer)
@@ -128,6 +162,15 @@ static int user_path(uint64_t user_pointer, char *out)
     }
     kfree(raw);
     return err;
+}
+
+/* A path for a confined lookup, copied as it is: relative to the folder
+ * handle, never joined to the working directory (an absolute path is
+ * then refused by the lookup itself, -EXDEV). */
+static int user_path_raw(uint64_t user_pointer, char *out)
+{
+    long length = copy_string_from_user(out, (const char *)user_pointer, FILE_PATH_MAX);
+    return length < 0 ? (int)length : 0;
 }
 
 /* The open file behind a handle, with a new reference (vfs_close it). */
@@ -370,15 +413,123 @@ FILE_SYSCALL(sys_rename)
     return err < 0 ? err : vfs_rename(from, to);
 }
 
-/* SYS_FILE_REPLACE: a file over another, atomically (fs/vfs.h). */
+/* SYS_FILE_REPLACE: a file over another, atomically (fs/vfs.h); a3 the
+ * FILE_REPLACE_* flags, a4 the struct file_replace_expect with EXPECT. */
 FILE_SYSCALL(sys_file_replace)
 {
-    UNUSED3(a3, a4, a5);
+    (void)a5;
+    if (a3 > UINT32_MAX || (a3 & ~(uint64_t)FILE_REPLACE_KNOWN) != 0 ||
+        ((a3 & FILE_REPLACE_EXPECT) != 0) != (a4 != 0))
+        return -EINVAL;
+    struct file_replace_expect expect;
+    if (a4 != 0 && copy_from_user(&expect, (const void *)a4, sizeof expect) < 0)
+        return -EFAULT;
     char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
     int err = user_path(a1, from);
     if (err == 0)
         err = user_path(a2, to);
-    return err < 0 ? err : vfs_replace(from, to);
+    return err < 0 ? err : vfs_replace_ex(from, to, (uint32_t)a3, a4 != 0 ? &expect : NULL);
+}
+
+/* SYS_FILE_BENEATH (K3; abi/file.h BENEATH): a1 op, a2 the folder handle,
+ * a3 the path below it, a4/a5 per op. */
+FILE_SYSCALL(sys_file_beneath)
+{
+    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_DETAILS)
+        return -EINVAL;
+    uint32_t op = (uint32_t)a1;
+    /* What each op takes; the rest must be 0. */
+    bool takes_a = op == FILE_BENEATH_OPEN || op == FILE_BENEATH_STAT ||
+                   op == FILE_BENEATH_DETAILS ||
+                   op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE ||
+                   op == FILE_BENEATH_SYMLINK || op == FILE_BENEATH_READLINK ||
+                   op == FILE_BENEATH_CHMOD;
+    bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS ||
+                   op == FILE_BENEATH_REPLACE ||
+                   op == FILE_BENEATH_READLINK;
+    if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
+        return -EINVAL;
+    if (op == FILE_BENEATH_OPEN &&
+        (a4 > UINT32_MAX || (a4 & ~(uint64_t)(FILE_OPEN_FLAGS & ~FILE_UNNAMED)) ||
+         !(a4 & (FILE_READ | FILE_WRITE))))
+        return -EINVAL;
+    if ((op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS) && a5 > 1)
+        return -EINVAL;
+    if ((op == FILE_BENEATH_SYMLINK && a4 == 0) || (op == FILE_BENEATH_READLINK && (a4 == 0 || a5 == 0)) ||
+        (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)))
+        return -EINVAL;
+    struct file_replace_expect expect;
+    if (op == FILE_BENEATH_REPLACE && a5 != 0 &&
+        copy_from_user(&expect, (const void *)a5, sizeof expect) < 0)
+        return -EFAULT;
+
+    char *path = kmalloc(FILE_PATH_MAX), *to = kmalloc(FILE_PATH_MAX);
+    int err = path == NULL || to == NULL ? -ENOMEM : user_path_raw(a3, path);
+    if (err == 0 && (op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE))
+        err = user_path_raw(a4, to);
+    /* A link's target is kept as text, exactly (as LINK_SYMLINK). */
+    if (err == 0 && op == FILE_BENEATH_SYMLINK) {
+        long length = copy_string_from_user(to, (const char *)a4, FILE_PATH_MAX);
+        err = length < 0 ? (int)length : length == 0 ? -EINVAL : 0;
+    }
+    struct vfs_file *base = NULL;
+    struct kobject *object = NULL;
+    if (err == 0)
+        err = handle_get(&self()->handles, handle_from_user(a2), KOBJECT_FILE, RIGHT_READ,
+                         &object, NULL);
+    if (err == 0)
+        base = vfs_file_from_object(object);
+    int64_t result = err;
+    if (err == 0) {
+        switch (op) {
+        case FILE_BENEATH_OPEN: {
+            struct vfs_file *file = NULL;
+            unsigned flags = (unsigned)a4;
+            result = vfs_open_beneath(base, path, flags, &file);
+            if (result == 0) {
+                uint32_t rights = RIGHT_TRANSFER | ((flags & FILE_READ) ? RIGHT_READ : 0) |
+                                  ((flags & FILE_WRITE) ? RIGHT_WRITE : 0);
+                result = handle_install(&self()->handles, &file->object, rights);
+                vfs_close(file);
+            }
+            break;
+        }
+        case FILE_BENEATH_STAT: {
+            struct file_info info;
+            result = vfs_stat_beneath(base, path, a5 == 1, &info);
+            if (result == 0 && copy_to_user((void *)a4, &info, sizeof info) < 0)
+                result = -EFAULT;
+            break;
+        }
+        case FILE_BENEATH_DETAILS: {
+            struct file_details details;
+            result = vfs_details_beneath(base, path, a5 == 1, &details);
+            if (result == 0 && copy_to_user((void *)a4, &details, sizeof details) < 0)
+                result = -EFAULT;
+            break;
+        }
+        case FILE_BENEATH_MKDIR:   result = vfs_mkdir_beneath(base, path); break;
+        case FILE_BENEATH_UNLINK:  result = vfs_unlink_beneath(base, path); break;
+        case FILE_BENEATH_RMDIR:   result = vfs_rmdir_beneath(base, path); break;
+        case FILE_BENEATH_RENAME:  result = vfs_rename_beneath(base, path, to, false, NULL); break;
+        case FILE_BENEATH_REPLACE:
+            result = vfs_rename_beneath(base, path, to, true, a5 != 0 ? &expect : NULL);
+            break;
+        case FILE_BENEATH_SYMLINK: result = vfs_symlink_beneath(base, path, to); break;
+        case FILE_BENEATH_READLINK:
+            result = vfs_readlink_beneath(base, path, to);
+            if (result >= 0 && (uint64_t)result + 1 > a5)
+                result = -ERANGE;
+            if (result >= 0 && copy_to_user((void *)a4, to, (size_t)result + 1) < 0)
+                result = -EFAULT;
+            break;
+        case FILE_BENEATH_CHMOD:   result = vfs_chmod_beneath(base, path, (uint32_t)a4); break;
+        }
+        kobject_put(object);
+    }
+    kfree(to);
+    kfree(path);
+    return result;
 }
 
 /* a1 = NULL: every filesystem; else only the one that path is on. */

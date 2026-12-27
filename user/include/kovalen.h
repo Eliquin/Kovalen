@@ -242,6 +242,12 @@ static inline long port_receive(int port, void *buffer, size_t capacity,
                                 struct port_message_info *info, uint64_t timeout_ms)
 { return syscall5(SYS_PORT_RECEIVE, (uint64_t)port, (uint64_t)buffer, capacity,
                   (uint64_t)info, timeout_ms); }
+/* The same, and *info also says which account and agent sent it (taken by
+ * the kernel; decide by these, not by the pid). */
+static inline long port_receive_who(int port, void *buffer, size_t capacity,
+                                    struct port_message_who *info, uint64_t timeout_ms)
+{ return syscall5(SYS_PORT_RECEIVE_WHO, (uint64_t)port, (uint64_t)buffer, capacity,
+                  (uint64_t)info, timeout_ms); }
 
 /* ---------------------------------------------------------------------------
  * Files and directories. Paths can be absolute ("/disk/notes.txt") or
@@ -289,6 +295,42 @@ static inline int file_rename(const char *from, const char *to)
  * `from` first (file_sync) - or let file_save_atomic do it all. */
 static inline int file_replace(const char *from, const char *to)
 { return (int)syscall2(SYS_FILE_REPLACE, from, to); }
+/* The same with FILE_REPLACE_* flags: NOFOLLOW refuses a link as `to`
+ * (-ELOOP); EXPECT (with `expect`) replaces only while `to` still has
+ * that size and time (-ESTALE otherwise). Nothing changes on a refusal. */
+/* Confined lookups (K3, abi/file.h BENEATH): `path` below the open folder
+ * `base` (opened FILE_READ) and never out of it (-EXDEV). */
+#define KV_BENEATH(op, base, path, a, b) \
+    ((int)syscall5(SYS_FILE_BENEATH, (op), (uint64_t)(int64_t)(base), \
+                   (uint64_t)(uintptr_t)(path), (uint64_t)(a), (uint64_t)(b)))
+static inline int file_open_beneath(int base, const char *path, unsigned flags)
+{ return KV_BENEATH(FILE_BENEATH_OPEN, base, path, flags, 0); }
+static inline int file_stat_beneath(int base, const char *path, bool follow,
+                                    struct file_info *out)
+{ return KV_BENEATH(FILE_BENEATH_STAT, base, path, (uintptr_t)out, follow ? 1 : 0); }
+static inline int file_details_beneath(int base, const char *path, bool follow,
+                                       struct file_details *out)
+{ return KV_BENEATH(FILE_BENEATH_DETAILS, base, path, (uintptr_t)out, follow ? 1 : 0); }
+static inline int dir_create_beneath(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_MKDIR, base, path, 0, 0); }
+static inline int file_delete_beneath(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, 0); }
+static inline int dir_delete_beneath(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_RMDIR, base, path, 0, 0); }
+static inline int file_rename_beneath(int base, const char *from, const char *to)
+{ return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, 0); }
+static inline int file_replace_beneath(int base, const char *from, const char *to,
+                                       const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_REPLACE, base, from, (uintptr_t)to, (uintptr_t)expect); }
+static inline int file_symlink_beneath(int base, const char *path, const char *target)
+{ return KV_BENEATH(FILE_BENEATH_SYMLINK, base, path, (uintptr_t)target, 0); }
+static inline long file_readlink_beneath(int base, const char *path, char *out, size_t size)
+{ return KV_BENEATH(FILE_BENEATH_READLINK, base, path, (uintptr_t)out, size); }
+static inline int file_chmod_beneath(int base, const char *path, uint32_t mode)
+{ return KV_BENEATH(FILE_BENEATH_CHMOD, base, path, mode, 0); }
+static inline int file_replace_ex(const char *from, const char *to, unsigned flags,
+                                  const struct file_replace_expect *expect)
+{ return (int)syscall4(SYS_FILE_REPLACE, from, to, flags, expect); }
 /* Links (abi/file.h, LINKS). A symbolic link at `path` holding the text
  * `target` (absolute, or relative to the link's folder); -EPERM on a file
  * system without links (FAT, exFAT). */
@@ -682,6 +724,9 @@ static inline int net_set_off(bool off)
 /* The connection log: up to `max` records; how many there are to see. */
 static inline int net_conn_log(struct net_conn_record *out, size_t max)
 { return (int)syscall3(SYS_NET, NET_CONN_LOG, out, max); }
+/* K409: version 2, one record per peer of an unconnected UDP socket. */
+static inline int net_conn_log2(struct net_conn_record_v2 *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_CONN_LOG2, out, max); }
 /* G7b, the firewall's guard: the sources blocked now (newest first; up to
  * `max`; how many there are), its counters, and lifting a block (root;
  * address 0: all). */

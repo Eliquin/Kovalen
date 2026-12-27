@@ -980,6 +980,37 @@ static void read_cluster(struct block_device *disk, uint64_t index, uint64_t wan
 
 /* The one loop behind block_read and block_write: walk the range block by
  * block (the first and last may be partial). */
+/* Reads that went around the cache for FILE_FROM_MEDIA (K4): the tests
+ * see that the path was taken. */
+static uint64_t media_reads;
+
+uint64_t block_media_reads(void)
+{
+    return __atomic_load_n(&media_reads, __ATOMIC_RELAXED);
+}
+
+bool block_reading_from_media(void)
+{
+    struct thread *self = thread_current();
+    return self != NULL && self->reads_from_media > 0;
+}
+
+int block_read_file_data(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    struct thread *self = thread_current();
+    if (self == NULL || self->reads_from_media == 0)
+        return block_read(dev, lba, count, buffer);
+    int err = check_range(dev, lba, count);
+    if (err < 0 || count == 0)
+        return err;
+    struct block_device *disk = disk_of(dev);
+    uint64_t base = dev->parent ? dev->start : 0;
+    if (base > disk->sectors || lba > disk->sectors - base || count > disk->sectors - base - lba)
+        return -EINVAL;
+    __atomic_add_fetch(&media_reads, 1, __ATOMIC_RELAXED);
+    return block_read_device(disk, base + lba, count, buffer);
+}
+
 static int transfer(struct block_device *dev, uint64_t lba, size_t count,
                     void *read_buffer, const void *write_buffer)
 {

@@ -45,6 +45,7 @@ void kobject_put(struct kobject *object)
 void handle_table_init(struct handle_table *table)
 {
     table->lock = (struct spinlock)SPINLOCK_INIT("handle table");
+    table->owner_pid = 0;
     for (int i = 0; i < HANDLE_TABLE_SIZE; i++) {
         table->slots[i].object = NULL;
         table->slots[i].rights = 0;
@@ -136,6 +137,8 @@ int handle_close_if(struct handle_table *table, int h, const struct kobject *exp
     /* Callbacks run without the table lock: they may take other locks. */
     if (slot.object->ops->handle_closed)
         slot.object->ops->handle_closed(slot.object, slot.rights);
+    if (slot.object->ops->handle_closed_by && table->owner_pid != 0)
+        slot.object->ops->handle_closed_by(slot.object, table->owner_pid);
     kobject_put(slot.object);
     return 0;
 }

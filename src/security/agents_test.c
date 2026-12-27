@@ -38,6 +38,7 @@
 #include "security/agents.h"
 #include "security/security.h"
 #include "proc/process.h"
+#include "proc/port.h"
 #include "proc/syscall_memory.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -358,6 +359,55 @@ KTEST(agent_program_gets_only_its_lot)
     KCHECK(has_record(id, AGENT_RECORD_CALL, -EACCES));
     KCHECK(has_record(id, AGENT_RECORD_NET, -EACCES));
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* K1 (docs/TRANSFERS.md section 11): a port message carries the account
+ * and agent its sender ran as, filled by the kernel - for an agent's
+ * program, for the person's own program, and the kernel's own message. */
+KTEST(a_port_message_says_which_account_and_agent_sent_it)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-port", f.uid, UID_ROOT, &id), 0);
+    char uid[16];
+    ksnprintf(uid, sizeof uid, "%u", f.uid);
+    const char *argv[] = { "agenttest", "port", uid };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, "/", 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 30000), 0);
+    p = NULL;
+    KCHECK_EQ(process_spawn_as("agenttest", argv, 3, NULL, "/", 0, &f.owner, &p), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 30000), 0);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+
+    /* In the kernel: port_send is the kernel's (root, no agent), or
+     * marked unknown for a made-up pid; port_send_as keeps what it's given. */
+    struct port *port = port_create();
+    KCHECK(port != NULL);
+    if (port != NULL) {
+        char byte = 1;
+        KCHECK_EQ(port_send(port, &byte, 1, 0, NULL, 0), 0);
+        KCHECK_EQ(port_send(port, &byte, 1, 77, NULL, 0), 0);
+        KCHECK_EQ(port_send_as(port, &byte, 1, 78, 1234, 9, NULL, 0), 0);
+        struct port_message *m = NULL;
+        uint32_t want_uid[3] = { UID_ROOT, PORT_UID_UNKNOWN, 1234 };
+        uint32_t want_agent[3] = { 0, 0, 9 };
+        for (int i = 0; i < 3; i++) {
+            m = NULL;
+            KCHECK_EQ(port_receive(port, &m, timer_ticks()), 0);
+            if (m == NULL)
+                break;
+            KCHECK_EQ(m->sender_uid, want_uid[i]);
+            KCHECK_EQ(m->sender_agent, want_agent[i]);
+            port_message_free(m);
+        }
+        kobject_put(&port->object);
+    }
     teardown();
 }
 
