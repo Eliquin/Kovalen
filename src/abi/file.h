@@ -170,7 +170,12 @@ struct file_replace_expect {
  * handle `base` (opened with FILE_READ). The last part of `path` is never
  * followed, except by OPEN without FILE_NOFOLLOW and STAT or DETAILS with
  * b = 1.
- *   OPEN     a = FILE_* open flags (not FILE_UNNAMED)       -> a handle
+ *   OPEN     a = FILE_* open flags (not FILE_UNNAMED), b = 0; or with
+ *            FILE_SAME_AS in a, b = the handle of an open file: the file
+ *            reached must be that very file (same file system, same
+ *            file), else -ESTALE and nothing stays open (K811: a check
+ *            reads back what it wrote, not whatever holds the name now)
+ *                                                          -> a handle
  *   STAT     a = struct file_info *, b = 1 follow / 0 not  -> 0
  *   MKDIR    a = b = 0                                     -> 0
  *   UNLINK   a = b = 0 (a file or a link; the base: -EBUSY) -> 0
@@ -190,6 +195,8 @@ struct file_replace_expect {
  * Arguments an op doesn't use must be 0 (-EINVAL).
  */
 #define FILE_BENEATH_OPEN     1u
+/* With FILE_BENEATH_OPEN only (never a plain open: not in FILE_OPEN_FLAGS). */
+#define FILE_SAME_AS          (1u << 11)
 #define FILE_BENEATH_STAT     2u
 #define FILE_BENEATH_MKDIR    3u
 #define FILE_BENEATH_UNLINK   4u

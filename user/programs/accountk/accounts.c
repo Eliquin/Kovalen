@@ -667,9 +667,8 @@ void accounts_reload(bool keep)
         return;
     }
     static char text[ACCOUNT_SVC_FILE_MAX];
-    /* Read twice at most: once more after an unfinished first save was
-     * kept aside (K426), to see the store as it was before that save. */
-    for (int pass = 0; pass < 2; pass++) {
+    /* Once (a block to break out of). */
+    do {
         int64_t size = read_store(text, sizeof text);
         last_read_try_ms = accountk_io->now_ms();
         if (size == -ENODEV) {
@@ -715,10 +714,13 @@ void accounts_reload(bool keep)
              * one, accountk can - it parses, and it ends with the end line
              * (a prefix cut between two lines parses too, as a shorter
              * list). Whole: it becomes the file. Short: kept
-             * aside, and read again - the store as before that save (no file:
-             * a new system disk; or a damaged one kept aside earlier: still
-             * locked). Never "damaged", which would lock root out for a save
-             * nobody was told had worked. */
+             * aside as damaged (K498, the owner's decision, 27 December 2026:
+             * fail closed): root is locked until a recovery, which keeps the
+             * accounts whose lines are whole. Until K498 the store was then
+             * read again as before that save - none: a fresh disk, root with
+             * the built-in password - which gave root to whoever cut the
+             * power during a first save, or left an old build's lone
+             * accounts.new. */
             int settled = accountk_io->store_settle(err == 0 &&
                                                     accounts_complete(text, (size_t)size));
             if (settled < 0 && settled != -ENODEV) {
@@ -741,12 +743,15 @@ void accounts_reload(bool keep)
             }
             if (settled == 1 && !accounts_complete(text, (size_t)size))
                 err = -EINVAL;              /* (kept aside: never the file) */
-            if (err != 0 && settled == 1 && pass == 0) {
+            if (err != 0 && settled == 1) {
                 secure_zero(parsed, sizeof parsed);
-                accountk_log("the accounts file's first save was cut short by a power cut or a "
-                             "crash: kept aside (accounts.unfinished-N), never read; the store "
-                             "is as it was before it");
-                continue;
+                salvage(text, (size_t)size, "the accounts' first save, cut short");
+                kept_aside = true;
+                lock(STORE_DAMAGED);
+                accountk_log("the accounts' first save was cut short by a power cut or a crash: "
+                             "kept aside as damaged, never written over; root is locked until a "
+                             "recovery (the recovery key, or the rescue console)");
+                break;
             }
             if (err == 0) {
                 if (state != STORE_WHOLE)
@@ -763,8 +768,7 @@ void accounts_reload(bool keep)
             }
             secure_zero(parsed, sizeof parsed);
         }
-        break;
-    }
+    } while (0);
     secure_zero(text, sizeof text);
     publish();
 }

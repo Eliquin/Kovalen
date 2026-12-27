@@ -122,7 +122,18 @@ int  homes_to_memory(void);
  * (session/vault.h) now, even during a session. 0, or -EBUSY when files
  * are open where /home is (it moves at the next login then). */
 int  homes_use_vault_now(void);
+/* Keep files with /home in memory (K822): the accounts and the security
+ * store onto the new volume at /vault before it is marked ready, so a
+ * restart before /home can move keeps them. 0 (also when /home is on a
+ * disk, whose system folder was copied), or why not: the setup stops. */
+int  homes_keep_accounts_on_vault(void);
+/* The setup was undone: the accounts back in memory (before /vault is
+ * unmounted). */
+void homes_accounts_off_vault(void);
 /* For tests: /home leaves the encrypted homes again. */
 void homes_leave_vault(void);
+/* For tests: choose where /home goes as between sessions (the test
+ * runner's console session doesn't hold it where it is). */
+void homes_test_choose(void);
 
 #endif

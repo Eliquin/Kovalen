@@ -1225,6 +1225,8 @@ static enum step walk(struct te_engine *e)
 
 /* ----------------------------------------------------------- hashing -- */
 
+static int hash_open(struct te_engine *e, int h, uint8_t out[TE_HASH_SIZE], uint64_t *size);
+
 /* Read a whole file and hash it; its size goes to *size. */
 static int hash_file(struct te_engine *e, int base, const char *rel, bool from_media,
                      uint8_t out[TE_HASH_SIZE], uint64_t *size)
@@ -1234,6 +1236,27 @@ static int hash_file(struct te_engine *e, int base, const char *rel, bool from_m
     int err = fs->open_read(fs->ctx, base, rel, from_media, &h);
     if (err < 0)
         return err;
+    return hash_open(e, h, out, size);
+}
+
+/* The same for the copy just written, from the disk, and only if its name
+ * still holds the file `written` is open on (K811). */
+static int hash_written(struct te_engine *e, int base, const char *rel, int written,
+                        uint8_t out[TE_HASH_SIZE], uint64_t *size)
+{
+    const struct te_fs *fs = e->fs;
+    int h;
+    int err = fs->open_read_same(fs->ctx, base, rel, written, &h);
+    if (err < 0)
+        return err;
+    return hash_open(e, h, out, size);
+}
+
+/* Hash the open file `h` to its end, and close it. */
+static int hash_open(struct te_engine *e, int h, uint8_t out[TE_HASH_SIZE], uint64_t *size)
+{
+    const struct te_fs *fs = e->fs;
+    int err = 0;
     struct blake2b b;
     blake2b_init(&b);
     uint64_t at = 0;
@@ -1687,9 +1710,8 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     }
     if (err == 0 && fs->set_mtime(fs->ctx, out, before.mtime, before.mtime_ns) < 0)
         e->warnings++;                  /* a time that can't be kept (I2) */
-    int closed = fs->close(fs->ctx, out);
-    if (err == 0 && closed < 0)
-        err = closed;
+    /* `out` stays open until the verify (K811): it names the file this
+     * copy wrote, whatever its temporary name holds by then. */
     if (err == 0) {
         at_dest = false;
         err = fs->fstat(fs->ctx, in, &after);
@@ -1707,18 +1729,26 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     const uint8_t *expect = (j->flags & TJ_UNDO) ? tj_sum(j, id) : NULL;
     if (err == 0 && expect != NULL &&
         (before.size != j->items[id].size || memcmp(expect, want, TE_HASH_SIZE) != 0)) {
+        fs->close(fs->ctx, out);
         fs->unlink(fs->ctx, e->dest_base, trel);
         e->progress.bytes_done = bytes_before;
         return journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
     }
     if (err == 0 && verify) {
-        /* The copy as the disk holds it (K4), compared with what was read. */
+        /* The copy as the disk holds it (K4), compared with what was read;
+         * and the very file written, not one swapped in under its
+         * temporary name (K811: -ESTALE, the item fails, nothing placed). */
         uint8_t got[TE_HASH_SIZE];
         uint64_t size = 0;
         at_dest = true;
-        err = hash_file(e, e->dest_base, trel, true, got, &size);
+        err = hash_written(e, e->dest_base, trel, out, got, &size);
         if (err == 0 && (size != before.size || memcmp(want, got, sizeof want) != 0))
             err = -EIO;
+    }
+    int closed = fs->close(fs->ctx, out);
+    if (err == 0 && closed < 0) {
+        at_dest = true;
+        err = closed;
     }
     if (err < 0) {
         fs->unlink(fs->ctx, e->dest_base, trel);

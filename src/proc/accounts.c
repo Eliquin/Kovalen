@@ -1082,11 +1082,14 @@ static int64_t store_settle(uint64_t whole)
     if (!accounts_persistent())
         return -ENODEV;
     unsigned number = 0;
-    int err = security_store_settle(ACCOUNTS_FILE, whole == 1, &number);
+    /* K498 (owner, 27 December 2026: fail closed): a cut first save is
+     * damage, kept aside as accounts.damaged-N - root locked until a
+     * recovery, never the built-in password. */
+    int err = security_store_settle_damaged(ACCOUNTS_FILE, whole == 1, &number);
     if (err == 1 && whole == 0)
         security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "accounts",
-                       "an unfinished first save of the accounts was cut short: kept aside "
-                       "as %s.unfinished-%u, never read", ACCOUNTS_FILE, number);
+                       "the accounts' first save was cut short: kept aside as %s.damaged-%u; "
+                       "nobody can log in until a recovery", ACCOUNTS_FILE, number);
     return err;
 }
 

@@ -121,6 +121,17 @@ static int kv_open_read(void *ctx, int base, const char *rel, bool from_media, i
     return 0;
 }
 
+static int kv_open_read_same(void *ctx, int base, const char *rel, int same_as, int *out)
+{
+    (void)ctx;
+    int h = file_open_beneath_same(base, rel, FILE_READ | FILE_NOFOLLOW | FILE_FROM_MEDIA,
+                                   same_as);
+    if (h < 0)
+        return h;
+    *out = h;
+    return 0;
+}
+
 static int kv_create(void *ctx, int base, const char *rel, int *out)
 {
     (void)ctx;
@@ -476,6 +487,7 @@ int te_kovalen_init(struct te_kovalen *k, const char *journal_path, const char *
     k->fs = (struct te_fs){
         .ctx = k,
         .open_base = kv_open_base, .lstat = kv_lstat, .open_read = kv_open_read,
+        .open_read_same = kv_open_read_same,
         .create = kv_create, .open_dir = kv_open_dir, .read_dir = kv_read_dir,
         .read = kv_read, .write = kv_write, .sync = kv_sync, .fstat = kv_fstat,
         .set_mtime = kv_set_mtime, .close = kv_close, .mkdir = kv_mkdir,

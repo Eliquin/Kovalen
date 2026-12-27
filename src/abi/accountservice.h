@@ -58,8 +58,8 @@
  *       What accountk found in what STORE_READ gave (K426): if that was
  *       accounts.new without accounts (a first save cut before its
  *       rename), whole (1) makes it accounts; not whole (0) keeps it aside
- *       as accounts.unfinished-N - never read - and the store is as
- *       before that save (read again: no file, or -ESTALE). 1 if so, 0 if
+ *       as accounts.damaged-N - damaged: root locked until a recovery
+ *       (K498, fail closed; a read finds -ESTALE from then on). 1 if so, 0 if
  *       there was nothing unfinished (accounts itself was read: damaged
  *       is damaged), -ENODEV without a system disk, or an error (it stays
  *       where it is).

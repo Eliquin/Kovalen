@@ -206,6 +206,11 @@ int  security_store_read(const char *name, size_t max, void **data_out, size_t *
  * line), not "it parses": a prefix cut between two lines parses too.
  */
 int  security_store_settle(const char *name, bool whole, unsigned *number_out);
+/* The same, but a short leftover is kept aside as NAME.damaged-N: a
+ * reader that FAILS CLOSED on a cut first save (the accounts, K498) -
+ * security_store_has_aside and _read_aside then see it, after a restart
+ * too, as for any damaged file. */
+int  security_store_settle_damaged(const char *name, bool whole, unsigned *number_out);
 
 /*
  * A store file found damaged is KEPT ASIDE, never written over (G8, the

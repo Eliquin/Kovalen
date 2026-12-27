@@ -1223,6 +1223,12 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     }
     if (err == 0)
         say(&c, "Copied and checked: %lu files, %lu KiB.", c.files, c.bytes >> 10);
+    /* /home in memory: the accounts go onto the volume now, not with /home
+     * (which may have to wait for the next login): K822, homes.h. */
+    if (err == 0 && !on_fat) {
+        say(&c, "Writing the accounts onto it...");
+        err = homes_keep_accounts_on_vault();
+    }
     if (err == 0) {
         char key[40];
         err = crypt_recovery_make(recovery_out);
@@ -1249,6 +1255,8 @@ static int setup(const char *device, const char *root_password, bool allow_whole
         /* Undone: the volume closed, the partition left as it is (its
          * header not ready, so it is not used). */
         say(&c, "Stopped: %s. Nothing changed for the homes.", error_name(err));
+        if (!on_fat)
+            homes_accounts_off_vault();     /* (before /vault goes) */
         if (v != NULL) {
             saved = cred_begin_system_work();
             storage_unmount(VAULT_PATH);

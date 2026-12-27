@@ -109,7 +109,16 @@ its checksum compared. The checksum is BLAKE2b (fast; the kernel already
 uses it for the boot files; the reference code is CC0/Apache-2.0).
 The read-back must come from the disk itself, not from Kovalen's caches
 (that would only compare RAM with RAM): it opens the copy with
-`FILE_FROM_MEDIA` (K4, section 11).
+`FILE_FROM_MEDIA` (K4, section 11). It is the very file this copy wrote:
+the copy stays open until the verify, and the read-back is opened with
+`FILE_SAME_AS` that handle (K811), so a file put under the temporary
+name by someone else is refused (-ESTALE, a passing error: the file is
+copied again), never checked or placed in its place. (Kovalen also
+keeps the name of an open file: while the copy is open, its name can't
+be replaced or deleted, -EBUSY. The identity check doesn't rely on that
+rule, and holds on any back end.) Once placed, a
+file can of course be replaced by anyone who may write its folder;
+that is the folder's permission, not a matter for the verify.
 
 **Cancel and undo.** Cancelling a job asks whether to keep what is done
 or to remove what this job made. The history keeps enough to undo a
@@ -357,9 +366,10 @@ against the code:
   swapped for a device read; error numbers above 4095; the temporary
   name's length; a moved folder counted twice; stale base entries; left
   `.kpart` files of a resumed job (removed when it finishes). Debt
-  (needs file identity in the kernel): the verify reads the copy back
-  by name, not by the handle it wrote; and two identical sticks (same
-  label and size) look like one volume (K811, K812).
+  (needs file identity in the kernel): the verify read the copy back
+  by name, not by the handle it wrote (K811, fixed with `FILE_SAME_AS`);
+  and two identical sticks (same label and size) look like one volume
+  (K812).
 
 Each fix has a host test (736 checks) and the kernel tests ran on 1 and
 4 CPUs.
@@ -403,6 +413,12 @@ The owner also decides whether a replaced file goes to the Trash.
   that a link is copied as a link and a file's permissions are kept
   without a path call that could be redirected. chmod never follows a
   link at the last part (-ELOOP).
+- **K811** (`FILE_SAME_AS`, abi/file.h BENEATH): `FILE_BENEATH_OPEN`
+  with this flag takes in `b` the handle of an open file, and the file
+  reached must be that very file - the same file system and the same
+  file as file locks name it (`vfs_file_identity`: ext4's inode, the
+  driver's node on FAT, exFAT and RAM) - else -ESTALE and nothing stays
+  open. Only with the confined open; a plain open refuses the flag.
 - **K4** (`FILE_FROM_MEDIA`, abi/file.h): an open for reading only whose
   reads skip the page cache, and whose file DATA comes from the disk itself
   (`block_read_file_data`, block.h). FAT, exFAT and ext4 call it at their

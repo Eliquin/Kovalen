@@ -305,6 +305,10 @@ static inline int file_replace(const char *from, const char *to)
                    (uint64_t)(uintptr_t)(path), (uint64_t)(a), (uint64_t)(b)))
 static inline int file_open_beneath(int base, const char *path, unsigned flags)
 { return KV_BENEATH(FILE_BENEATH_OPEN, base, path, flags, 0); }
+/* The same, but the file reached must be the one `same_as` is open on
+ * (-ESTALE otherwise; K811). */
+static inline int file_open_beneath_same(int base, const char *path, unsigned flags, int same_as)
+{ return KV_BENEATH(FILE_BENEATH_OPEN, base, path, flags | FILE_SAME_AS, (unsigned)same_as); }
 static inline int file_stat_beneath(int base, const char *path, bool follow,
                                     struct file_info *out)
 { return KV_BENEATH(FILE_BENEATH_STAT, base, path, (uintptr_t)out, follow ? 1 : 0); }

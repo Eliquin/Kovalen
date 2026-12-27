@@ -94,6 +94,10 @@ struct te_fs {
     int  (*lstat)(void *ctx, int base, const char *rel, struct te_stat *out);
     /* For reading; `from_media`: the disk's bytes, not a cache's (K4). */
     int  (*open_read)(void *ctx, int base, const char *rel, bool from_media, int *out);
+    /* The same, from the disk (K4), but only if `rel` is still the very
+     * file `same_as` (a handle this backend gave) is open on: -ESTALE if
+     * the name now holds another file (K811). */
+    int  (*open_read_same)(void *ctx, int base, const char *rel, int same_as, int *out);
     /* A new file for writing (exclusive: -EEXIST if the name is taken). */
     int  (*create)(void *ctx, int base, const char *rel, int *out);
     /* A folder, to list it (read_dir) or to sync it. `rel` NULL: `base`. */

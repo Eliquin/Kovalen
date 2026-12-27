@@ -38,6 +38,7 @@ static struct mutex homes_lock = MUTEX_INIT(homes_lock, "/home");
 static struct filesystem *ram;
 static struct filesystem *disk;
 static char disk_mount[FILE_PATH_MAX];  /* "/disk"                       */
+static bool store_on_vault;             /* the accounts on /vault, /home not (K822) */
 static bool in_session;
 static bool ready;                      /* homes_init() ran           */
 static bool config_bound;               /* something is mounted at /config */
@@ -358,6 +359,7 @@ static int use_disk(struct filesystem *fs, const char *mount)
         attach_apps(fs, mount);
     /* The security store first (security/store.c): the accounts are
      * saved through it. */
+    store_on_vault = false;             /* (attached here anew: K822) */
     security_store_attach(fs, mount, SYSTEM_DISK_FOLDER);
     logkeep_attach(mount);              /* the kernel's log too (fs/logkeep.h) */
     err = accounts_set_store(system);
@@ -367,6 +369,79 @@ static int use_disk(struct filesystem *fs, const char *mount)
     if (owned)
         vault_homes_switched();         /* the old FAT32 folders go */
     return 0;
+}
+
+/*
+ * THE ACCOUNTS ON THE ENCRYPTED HOMES BEFORE /home MOVES (K822). Keep
+ * files on a system with /home in memory makes the volume, copies the
+ * homes and then moves /home and /config onto it - which waits for the
+ * next login while any file is open in memory's /home. The accounts can't
+ * wait: the volume opens with root's new password at the next start, and
+ * an accounts file missing there means a fresh boot's defaults - root's
+ * password refused. So the accounts (and the security store with them)
+ * go onto the volume before it is marked ready, and stay there while
+ * /home is still in memory. `store_on_vault` says so; it ends when
+ * use_disk() takes the volume for /home too, or the homes go back to
+ * memory (to_memory_locked: the volume is about to close).
+ */
+
+/* homes_lock held: the accounts and the security store back in memory. */
+static void store_off_vault_locked(void)
+{
+    if (!store_on_vault)
+        return;
+    store_on_vault = false;
+    security_store_detach();
+    accounts_set_store(NULL);
+}
+
+int homes_keep_accounts_on_vault(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    struct filesystem *fs = vfs_mounted_at(VAULT_PATH);
+    char system[FILE_PATH_MAX];
+    int err = fs == NULL ? -ENOENT : disk != NULL ? -EALREADY : 0;
+    if (err == 0)
+        err = path_join(system, sizeof system, VAULT_PATH "/" SYSTEM_DISK_FOLDER);
+    if (err == 0) {
+        security_store_attach(fs, VAULT_PATH, SYSTEM_DISK_FOLDER);
+        store_on_vault = true;
+        err = accounts_set_store(system);
+    }
+    /* accountk writes what it has in memory onto a store with no accounts
+     * file (accounts_reload); read it back: the volume must not be marked
+     * ready without them. (No account service: nothing to keep.) */
+    if (err == 0 && accounts_service_attached()) {
+        void *data = NULL;
+        size_t size = 0;
+        err = security_store_read(ACCOUNTS_FILE, ACCOUNT_SVC_FILE_MAX, &data, &size);
+        if (err == 0 && size == 0)
+            err = -EIO;
+        kfree(data);
+    }
+    if (err < 0 && err != -EALREADY)
+        store_off_vault_locked();
+    if (err == -EALREADY)
+        err = 0;                        /* (/home is on a disk: use_disk keeps them) */
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+    if (err < 0)
+        klog_warn("Homes: the accounts can't be written onto the encrypted homes (%s)",
+                  error_name(err));
+    return err;
+}
+
+void homes_accounts_off_vault(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    if (disk == NULL)
+        store_off_vault_locked();
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
 }
 
 /* homes_lock held. /home in RAM. */
@@ -544,6 +619,7 @@ static int to_memory_locked(void)
     int err = disk != NULL ? leave_locked() : 0;
     if (err < 0)
         return err;
+    store_off_vault_locked();           /* (the volume closes next: K822) */
     err = use_ram();
     if (err == 0 && session_name[0] != '\0')
         homes_create_locked_name(session_name);
@@ -733,6 +809,8 @@ void homes_leave_vault(void)
     bool switched;
     struct cred old = become_root(&switched);
     mutex_lock(&homes_lock);
+    if (disk == NULL)
+        store_off_vault_locked();       /* (the volume closes next: K822) */
     if (disk != NULL && owned && leave_locked() == 0) {
         bool was = in_session;
         in_session = false;
@@ -741,6 +819,25 @@ void homes_leave_vault(void)
         rebind_config_locked();
     }
     mutex_unlock(&homes_lock);
+    restore(switched, old);
+}
+
+void homes_test_choose(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    bool was = in_session;
+    in_session = false;
+    if (disk == NULL)
+        leave_locked();                 /* (/config's bind into RAM's /home first) */
+    choose_locked();
+    in_session = was;
+    rebind_config_locked();
+    bool on_disk = disk != NULL;
+    mutex_unlock(&homes_lock);
+    if (on_disk)
+        accounts_reload();
     restore(switched, old);
 }
 
