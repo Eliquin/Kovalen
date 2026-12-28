@@ -282,6 +282,59 @@ int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected
  * -EINVAL. */
 int vmm_replace_page(struct address_space *space, uintptr_t va, phys_addr_t expected,
                      phys_addr_t pa, unsigned flags, bool *dirty_out);
+/*
+ * PARKED PAGES (K851, docs/COMPRESSED_MEMORY.md). A private program page
+ * may be compressed: its entry is "parked" (not present, PTE_PARKED,
+ * arch/x86_64/paging.h). While it is being compressed the entry is
+ * "pending" and still holds the frame; once stored it holds the pool
+ * handle (mm/compressed.h) and the frame is free. Every change is made
+ * under the space's lock with an atomic exchange, so a fault, the
+ * compressor and an unmap always agree who owns the frame or the handle.
+ * Unmapping a range (vmm_unmap_range...) and destroying the space free
+ * what parked entries hold.
+ */
+struct vmm_parked_page {
+    uintptr_t   va;
+    phys_addr_t frame;
+};
+/* Walk user pages [va, va + pages): a private, present, program-visible
+ * page used since the last walk (accessed bit) has the bit cleared; one
+ * not used is parked pending (if `park`, and it wasn't marked as not
+ * compressing) and listed in `out`, until `max` are. Both join `batch`:
+ * flush it before reading a parked frame (a CPU might still write it
+ * through a stale translation) - the pages can't be touched meanwhile, a
+ * fault on a pending entry takes the frame back. *next: where to go on.
+ * Returns how many were parked, or -EINVAL. */
+int64_t vmm_park_scan(struct address_space *space, uintptr_t va, size_t pages, bool park,
+                      struct vmm_unmap_batch *batch, struct vmm_parked_page *out, size_t max,
+                      uintptr_t *next);
+/* Pending `frame` at `va` becomes compressed `handle`: 0, or -ENOENT (the
+ * entry changed: a fault took the frame back, or the range went). */
+int vmm_park_finish(struct address_space *space, uintptr_t va, phys_addr_t frame, uint64_t handle);
+/* Pending `frame` at `va` is mapped again with `flags` (VMM_USER at
+ * least), marked as not compressing if `no_compress`: 0, or -ENOENT. */
+int vmm_park_restore(struct address_space *space, uintptr_t va, phys_addr_t frame,
+                     unsigned flags, bool no_compress);
+enum vmm_park_state {
+    VMM_NOT_PARKED,
+    VMM_PARKED_PENDING,         /* *value: the frame                       */
+    VMM_PARKED_COMPRESSED,      /* *value: the handle                      */
+};
+enum vmm_park_state vmm_park_state(struct address_space *space, uintptr_t va, uint64_t *value);
+/* Compressed `handle` at `va`: `fill(handle, page)` fills frame `fresh`
+ * (through the direct map) under the space's lock and, if it returns 0,
+ * the page is mapped there with `flags` - the caller then frees the
+ * handle. Returns 0, fill's error (the entry stays parked), or -ENOENT
+ * (it changed: `fresh` is still the caller's). */
+int vmm_unpark_compressed(struct address_space *space, uintptr_t va, uint64_t handle,
+                          phys_addr_t fresh, unsigned flags,
+                          int (*fill)(uint64_t handle, void *page));
+/* vmm_unmap_range, and how many compressed pages it freed (their handles
+ * go back to the pool; a pending page is reported as a mapped one). */
+int64_t vmm_unmap_range_counted(struct address_space *space, uintptr_t va, size_t pages,
+                                void (*release)(phys_addr_t pa, void *context), void *context,
+                                size_t *compressed_freed);
+
 /* Set the permissions (VMM_WRITE, VMM_EXEC, VMM_USER only) of every
  * mapped user page in the range: `shared_flags` for VMM_SHARED pages
  * (frames owned by shared memory or the page cache), `flags` for the

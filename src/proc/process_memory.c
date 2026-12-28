@@ -101,6 +101,9 @@
 #include "mm/memory.h"
 #include "mm/user_memory.h"
 #include "mm/page_cache.h"
+#include "mm/compressed.h"
+#include "drivers/timer.h"
+#include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -282,18 +285,131 @@ static void release_pages(struct process *p, struct vm_region *r, uintptr_t va, 
         return;
     case REGION_ANONYMOUS:
     case REGION_STACK:
-    case REGION_IMAGE:
-        vmm_unmap_range(r->space, va, pages, free_frame, &count);
+    case REGION_IMAGE: {
+        size_t compressed = 0;          /* K851: their handles go back too */
+        vmm_unmap_range_counted(r->space, va, pages, free_frame, &count, &compressed);
         process_memory_account(p, -(int64_t)count, -(int64_t)count);
         user_memory_backed(-(int64_t)count);
-        if (r->on_touch && count > 0) {
-            /* Exactly the pages that had RAM were promised. */
-            KASSERT(p->touch_committed_pages >= count);
-            p->touch_committed_pages -= count;
-            user_memory_uncommit(p->rgroup, &p->committed_pages, count);
+        if (compressed > 0)
+            add_size(&p->compressed_pages, -(int64_t)compressed);
+        if (r->on_touch && count + compressed > 0) {
+            /* Exactly the pages that had RAM or were compressed were
+             * promised. */
+            KASSERT(p->touch_committed_pages >= count + compressed);
+            p->touch_committed_pages -= count + compressed;
+            user_memory_uncommit(p->rgroup, &p->committed_pages, count + compressed);
         }
         return;
     }
+    }
+}
+
+/* ------------------------------------------- compressed memory (K851) -- */
+
+/* Pages looked at per process_compress_cold call at most, and parked per
+ * step: bounds how long memory_lock is held for reading (a mapping change
+ * waits behind it) and the stack. */
+#define COMPRESS_LOOK_MAX  8192
+#define COMPRESS_STEP      32
+
+/* Private memory the compressor may take: the program's heap, its
+ * stacks and its other anonymous memory that is promised (not a K640
+ * reservation, which has no pages). Never shared memory, file pages or
+ * the image. */
+static bool compressible(const struct vm_region *r)
+{
+    return (r->kind == REGION_ANONYMOUS || r->kind == REGION_STACK) &&
+           (r->charged || r->on_touch) && r->prot != MEMORY_NONE;
+}
+
+/* Compress what vmm_park_scan parked: each page whose copy is stored
+ * gives its frame back; the others are mapped again. *stop is set when
+ * the pool is full (or has no page): the rest are mapped again too. */
+static size_t compress_parked(struct process *p, struct vm_region *r,
+                              const struct vmm_parked_page *list, size_t count, bool *stop)
+{
+    size_t freed = 0;
+    unsigned flags = vmm_flags_of(r->prot);
+    for (size_t i = 0; i < count; i++) {
+        uint64_t handle = 0;
+        int err = *stop ? -ENOSPC : compressed_store(phys_to_virt(list[i].frame), &handle);
+        if (err == 0) {
+            if (vmm_park_finish(r->space, list[i].va, list[i].frame, handle) == 0) {
+                pmm_free_page(list[i].frame);
+                add_size(&p->compressed_pages, 1);
+                process_memory_account(p, -1, -1);
+                user_memory_backed(-1);
+                freed++;
+            } else {
+                compressed_free(handle);    /* a fault took the frame back */
+            }
+            continue;
+        }
+        if (err == -ENOSPC || err == -ENOMEM)
+            *stop = true;
+        /* Not stored: map it again (a fault may have done so already). A
+         * page that didn't compress is not tried again until it is used. */
+        (void)vmm_park_restore(r->space, list[i].va, list[i].frame, flags, err == -E2BIG);
+    }
+    return freed;
+}
+
+size_t process_compress_cold(struct process *p, size_t want, bool hard)
+{
+    if (want == 0 || !rwsem_try_read_lock(&p->memory_lock))
+        return 0;
+    size_t freed = 0, looked = 0;
+    if (p->space == NULL)
+        goto out;
+    uint64_t now = timer_uptime_ms() + 1;
+    /* Cold: not used since the last whole walk cleared the bits, and that
+     * long enough ago that "not used" means something (review K845-1). */
+    bool park = hard || (p->compress_pass_ms != 0 && now - p->compress_pass_ms >= PROCESS_COLD_MS);
+    bool stop = false;
+    uintptr_t cursor = p->compress_cursor;
+    struct vm_region *r;
+    bool wrapped = true;
+    for_regions_from(p, cursor, r) {
+        if (!compressible(r))
+            continue;
+        uintptr_t va = r->start > cursor ? r->start : cursor;
+        uintptr_t end = r->start + r->pages * PAGE_SIZE;
+        while (va < end) {
+            if (freed >= want || stop || looked >= COMPRESS_LOOK_MAX) {
+                wrapped = false;
+                break;
+            }
+            size_t pages = (end - va) / PAGE_SIZE;
+            if (pages > 512)
+                pages = 512;
+            struct vmm_parked_page list[COMPRESS_STEP];
+            struct vmm_unmap_batch batch = { 0 };
+            uintptr_t next = va;
+            int64_t parked = vmm_park_scan(r->space, va, pages, park, &batch, list,
+                                           COMPRESS_STEP, &next);
+            /* Every CPU forgets the old entries before a parked frame is
+             * read: a stale translation could still write it. */
+            vmm_unmap_batch_flush(&batch);
+            if (parked > 0)
+                freed += compress_parked(p, r, list, (size_t)parked, &stop);
+            looked += (next - va) / PAGE_SIZE;
+            KASSERT(next > va);
+            va = next;
+        }
+        cursor = va;
+        if (!wrapped)
+            break;
+    }
+    if (wrapped) {
+        /* A whole walk ended: every page's bit was cleared or looked at. */
+        p->compress_cursor = 0;
+        p->compress_pass_ms = now;
+    } else {
+        p->compress_cursor = cursor;
+    }
+out:
+    rwsem_read_unlock(&p->memory_lock);
+    return freed;
 }
 
 /* K640's invariant: an anonymous region promised neither whole nor page by
@@ -367,6 +483,62 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
     return 0;
 }
 
+/* K851: fill a fresh page from a pool handle (vmm_unpark_compressed). */
+static int fill_from_pool(uint64_t handle, void *page)
+{
+    return compressed_load(handle, page);
+}
+
+/*
+ * The not-present page `va` of r (private memory) may be parked - being
+ * compressed, or compressed (K851). Bring it back: 1 (mapped again), 0
+ * (not parked: give it a fresh page), -ENOMEM (no RAM for it now: the
+ * fault path frees some and asks again), -EIO (its stored copy is
+ * damaged: that program alone ends). Caller holds memory_lock.
+ */
+static int bring_back(struct process *p, struct vm_region *r, uintptr_t va)
+{
+    unsigned flags = vmm_flags_of(r->prot);
+    if (flags == 0)
+        flags = VMM_USER;           /* (only process_write_memory gets here) */
+    /* Each round sees the entry move on (pending -> compressed, or back
+     * to present); a handful of rounds is plenty, and then the access
+     * simply runs again. */
+    for (int round = 0; round < 8; round++) {
+        uint64_t value;
+        enum vmm_park_state state = vmm_park_state(r->space, va, &value);
+        if (state == VMM_NOT_PARKED)
+            return 0;
+        if (state == VMM_PARKED_PENDING) {
+            /* The compressor hasn't finished: take the frame back - it
+             * still holds the page, and it is still counted as RAM. */
+            if (vmm_park_restore(r->space, va, value, flags, false) == 0)
+                return 1;
+            continue;
+        }
+        phys_addr_t fresh = user_page_alloc();
+        if (fresh == PHYS_NULL)
+            return -ENOMEM;
+        int err = vmm_unpark_compressed(r->space, va, value, fresh, flags, fill_from_pool);
+        if (err == 0) {
+            compressed_free(value);
+            add_size(&p->compressed_pages, -1);
+            process_memory_account(p, 1, 1);
+            user_memory_backed(1);
+            user_memory_count_fault();
+            return 1;
+        }
+        pmm_free_page(fresh);
+        if (err == -EIO) {
+            klog(KLOG_FAIL, "memory: process %ld (%s): a compressed page at %lx is damaged; "
+                       "the program is ended", (long)p->pid, p->name, (unsigned long)va);
+            return -EIO;
+        }
+        /* -ENOENT: it changed meanwhile - look again. */
+    }
+    return 1;
+}
+
 /* A fault at page `va` of r, the access already allowed by r->prot. */
 static int resolve(struct process *p, struct vm_region *r, uintptr_t va, bool write, bool exec)
 {
@@ -380,6 +552,11 @@ static int resolve(struct process *p, struct vm_region *r, uintptr_t va, bool wr
         bool allowed = (flags & VMM_USER) && (!write || (flags & VMM_WRITE)) &&
                        (!exec || (flags & VMM_EXEC));
         return allowed ? 0 : -EFAULT;
+    }
+    if (r->kind != REGION_SHARED) {
+        int back = bring_back(p, r, va);
+        if (back != 0)
+            return back < 0 ? back : 0;
     }
     return populate(p, r, va);
 }
@@ -1329,10 +1506,15 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
         if (!vmm_query(p->space, address, &frame, NULL)) {
             /* Not touched yet: give it its page first. */
             struct vm_region *r = find_region(p, address);
-            if (r == NULL || r->kind == REGION_FILE)
+            if (r == NULL || r->kind == REGION_FILE) {
                 err = -EFAULT;
-            else
-                err = populate(p, r, ALIGN_DOWN(address, PAGE_SIZE));
+            } else {
+                /* A compressed page comes back first (K851). */
+                int back = r->kind != REGION_SHARED
+                         ? bring_back(p, r, ALIGN_DOWN(address, PAGE_SIZE)) : 0;
+                err = back < 0 ? back
+                    : back > 0 ? 0 : populate(p, r, ALIGN_DOWN(address, PAGE_SIZE));
+            }
             if (err == 0 && !vmm_query(p->space, address, &frame, NULL))
                 err = -EFAULT;
             if (err < 0)
@@ -1384,6 +1566,9 @@ void process_free_all_memory(struct process *p)
     }
     user_memory_backed(-(int64_t)__atomic_load_n(&p->private_pages, __ATOMIC_RELAXED));
     __atomic_store_n(&p->private_pages, 0, __ATOMIC_RELAXED);
+    /* Its compressed pages go back to the pool with the page tables
+     * (vmm_space_destroy). */
+    __atomic_store_n(&p->compressed_pages, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->mapped_pages, 0, __ATOMIC_RELAXED);
     KASSERT(p->committed_pages == 0 && p->region_count == 0 && p->reserved_pages == 0 &&
             p->region_tree.count == 0);

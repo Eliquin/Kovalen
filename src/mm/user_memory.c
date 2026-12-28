@@ -14,6 +14,7 @@
 #include "mm/pmm.h"
 #include "mm/reclaim.h"
 #include "proc/process.h"       /* USER_MEMORY_RESERVE_PAGES */
+#include "mm/compressed.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
 
@@ -29,9 +30,12 @@ static uint64_t out_of_memory_total;
  * always be dropped and read again: mm/reclaim.h). */
 static int64_t takeable_pages(void)
 {
-    /* The lock-free count: this runs on every commit (audit MM-5). */
-    return (int64_t)pmm_free_pages_now() + (int64_t)reclaim_clean_pages() -
-           (int64_t)USER_MEMORY_RESERVE_PAGES;
+    /* The lock-free count: this runs on every commit (audit MM-5). The
+     * pool pages that compressed pages give back when they return count,
+     * and by default half of what compression saves (K851, owner's
+     * decision; not with strict promises: mm/compressed.h). */
+    return (int64_t)pmm_free_pages_now() + (int64_t)reclaim_clean_pages() +
+           (int64_t)compressed_counted_pages() - (int64_t)USER_MEMORY_RESERVE_PAGES;
 }
 
 /* Promised but not yet backed by RAM (never below zero: the two counters

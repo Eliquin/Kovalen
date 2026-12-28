@@ -167,10 +167,19 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_MAY_WAIT) > 0)
         err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
+    /* Then programs' cold pages are compressed (K851): a few
+     * microseconds to bring one back beats a program ended. */
+    if (err == -ENOMEM && process_compress_memory(32, false) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
     /* Still none: the pages programs used lately go too (K845 keeps them
      * otherwise) - a page read back again beats a program warned or
-     * ended. */
+     * ended - and any page not used since its bit was cleared is
+     * compressed. */
     if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_HARD) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
+    if (err == -ENOMEM && process_compress_memory(32, true) > 0)
         err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
     if (err == -ENOMEM) {

@@ -47,6 +47,19 @@
                                        batched TLB flush: the rest of the
                                        entry still holds its frame (vmm.c,
                                        "DEFERRED FREES")                    */
+#define PTE_PARKED    (1ull << 11)  /* (ours, lower half only, never with
+                                       PTE_PRESENT) a compressed program
+                                       page (K851, vmm.h "PARKED PAGES"):
+                                       bits 12-51 hold its pool handle, or
+                                       with PTE_PARK_PENDING its frame     */
+#define PTE_PARK_PENDING (1ull << 10) /* (with PTE_PARKED) being compressed:
+                                       the entry still holds the frame
+                                       (bit 10 alone in the kernel half is
+                                       PTE_KVA_DEFERRED: never mixed)      */
+#define PTE_NO_COMPRESS (1ull << 52) /* (ours, a present user entry; bits
+                                       52-58 are free for the OS) its page
+                                       did not compress: not tried again
+                                       until it is used                    */
 #define PTE_NX        (1ull << 63)  /* "no execute": code can't run here     */
 
 /* Bits 12-51 hold the physical address of the page or next table. */

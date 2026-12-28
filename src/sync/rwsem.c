@@ -136,6 +136,23 @@ void rwsem_read_lock(struct rwsem *s)
     note_held(self, s);
 }
 
+bool rwsem_try_read_lock(struct rwsem *s)
+{
+    struct thread *self = thread_current();
+    /* Held already (in either mode), or no room to note it: no. Not past
+     * anyone waiting either (FAIRNESS), and never a wait. */
+    if (held_slot(self, s) >= 0 || held_slot(self, NULL) < 0)
+        return false;
+    uint64_t flags = spin_lock_irqsave(&s->lock);
+    bool taken = s->writer == NULL && list_empty(&s->waiters);
+    if (taken)
+        s->readers++;
+    spin_unlock_irqrestore(&s->lock, flags);
+    if (taken)
+        note_held(self, s);
+    return taken;
+}
+
 void rwsem_read_unlock(struct rwsem *s)
 {
     struct thread *self = thread_current();

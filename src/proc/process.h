@@ -298,11 +298,22 @@ struct process {
      * evicts a page from a mapping. */
     size_t             private_pages;
     size_t             mapped_pages;
+    /* Its private pages compressed now (K851, docs/COMPRESSED_MEMORY.md):
+     * no RAM of their own, still promised. Atomic: faults bring them back
+     * under memory_lock read. */
+    size_t             compressed_pages;
+    /* The compressor's place in it (memory_lock read; one compressor at a
+     * time, process_compress_memory): where the next walk starts, and
+     * when the last walk over all of it ended (a page not used since
+     * then is cold). */
+    uintptr_t          compress_cursor;
+    uint64_t           compress_pass_ms;
     size_t             committed_pages; /* promised (mm/user_memory.h)    */
     size_t             touch_committed_pages; /* of those, the pages of
                                            MEMORY_ON_TOUCH mappings that
-                                           have RAM (memory_lock written,
-                                           or read + touch_lock)          */
+                                           have RAM or are compressed
+                                           (memory_lock written, or read +
+                                           touch_lock)                    */
     /* Faults run side by side under memory_lock read (K831): their
      * promises on touch change committed_pages and touch_committed_pages
      * under this. */
@@ -957,6 +968,20 @@ void process_futex_key_put(enum futex_key_kind kind, void *key_object);
 
 /* For the page cache: pages of p that got (+) or lost (-) RAM. */
 void process_memory_account(struct process *p, int64_t private_delta, int64_t mapped_delta);
+
+/*
+ * COMPRESSED MEMORY (K851, docs/COMPRESSED_MEMORY.md). Compress up to
+ * `want` cold private pages of p - pages not used since its last full
+ * walk, which ended at least PROCESS_COLD_MS ago; with `hard`, any page
+ * not used since the bits were last cleared. Never waits for p's memory
+ * lock (busy: 0). Returns the pages whose RAM went back.
+ */
+#define PROCESS_COLD_MS 250
+size_t process_compress_cold(struct process *p, size_t want, bool hard);
+/* The same over every program, background band first, the front app last
+ * (K835's order); one caller at a time (the others wait). Thread context,
+ * no spinlock held; the caller may hold its own memory_lock. */
+size_t process_compress_memory(size_t want, bool hard);
 
 /* Map pages at a fixed address (program loading). */
 int  process_map_fixed(struct process *p, uintptr_t start, size_t pages,

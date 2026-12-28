@@ -36,6 +36,7 @@
 #include "mm/vmm.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
+#include "sync/mutex.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -2227,6 +2228,45 @@ bool process_memory_notice(void)
     }
     __atomic_store_n(&notice_busy, false, __ATOMIC_RELEASE);
     return true;
+}
+
+/* K851: one compressor at a time (it keeps each process's place). */
+static struct mutex compress_lock = MUTEX_INIT(compress_lock, "memory compressor");
+
+size_t process_compress_memory(size_t want, bool hard)
+{
+    if (want == 0)
+        return 0;
+    mutex_lock(&compress_lock);
+    /* Background first, then the apps, then the services, the app in
+     * front last (K835's order of who gives way). */
+    static const unsigned order[] = { MEMORY_BAND_BACKGROUND, MEMORY_BAND_APPS,
+                                      MEMORY_BAND_SYSTEM, MEMORY_BAND_FRONT };
+    static struct process *targets[NOTICE_MAX];
+    size_t freed = 0;
+    for (size_t o = 0; o < sizeof order / sizeof order[0] && freed < want; o++) {
+        size_t count = 0;
+        uint64_t flags = spin_lock_irqsave(&process_lock);
+        list_for_each(node, &all_processes) {
+            struct process *p = list_entry(node, struct process, all_node);
+            if (count == NOTICE_MAX)
+                break;
+            if (p->state == PROCESS_ALIVE && p->space != NULL && band_locked(p) == order[o] &&
+                __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED) > 0) {
+                p->references++;            /* process_get, under the lock held */
+                targets[count++] = p;
+            }
+        }
+        spin_unlock_irqrestore(&process_lock, flags);
+        for (size_t i = 0; i < count; i++) {
+            if (freed < want)
+                freed += process_compress_cold(targets[i], want - freed, hard);
+            process_put(targets[i]);
+            targets[i] = NULL;
+        }
+    }
+    mutex_unlock(&compress_lock);
+    return freed;
 }
 
 uint64_t process_memory_notice_age_ms(void)

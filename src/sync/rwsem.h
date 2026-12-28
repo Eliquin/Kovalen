@@ -61,6 +61,11 @@ struct rwsem {
 void rwsem_init(struct rwsem *s, const char *name);
 void rwsem_read_lock(struct rwsem *s);
 void rwsem_read_unlock(struct rwsem *s);
+/* Take it for reading only if that needs no wait (no writer holds it or
+ * waits for it) and this thread doesn't hold it already: true if taken.
+ * Never sleeps (K851: the compressor visits other processes' memory
+ * without ever waiting on one, whatever locks its caller holds). */
+bool rwsem_try_read_lock(struct rwsem *s);
 void rwsem_write_lock(struct rwsem *s);
 void rwsem_write_unlock(struct rwsem *s);
 bool rwsem_held_by_me(const struct rwsem *s);        /* in either mode */

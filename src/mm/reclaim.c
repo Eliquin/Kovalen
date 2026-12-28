@@ -114,6 +114,11 @@ static bool keep_free_memory(void)
             freed += block_cache_reclaim(KEEPER_STEP - freed, true);
         if (freed < KEEPER_STEP)
             freed += reclaim_pools();
+        /* Nothing clean left: programs' cold pages are compressed (K851).
+         * The first walk only clears the accessed bits; a later one, a
+         * quarter of a second on, finds which stayed clear. */
+        if (freed == 0)
+            freed = process_compress_memory(KEEPER_STEP, false);
         __atomic_add_fetch(&background_pages, freed, __ATOMIC_RELAXED);
         if (freed == 0) {
             /* Nothing clean left: ask the programs to give back what

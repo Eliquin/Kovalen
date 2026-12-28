@@ -102,6 +102,7 @@
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
+#include "mm/compressed.h"
 #include "arch/x86_64/paging.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/tlb.h"
@@ -489,7 +490,10 @@ static uintptr_t next_batch(uintptr_t batch, size_t count, uintptr_t jumped, uin
 static bool table_is_empty(const uint64_t *table)
 {
     for (int i = 0; i < PAGE_TABLE_ENTRIES; i++) {
-        if (table[i] & PTE_PRESENT)
+        /* A parked program page (K851) is not present but holds a frame
+         * or a pool handle: its table must stay. (Only lower-half
+         * tables have PTE_PARKED; kernel ones are checked stricter.) */
+        if (table[i] & (PTE_PRESENT | PTE_PARKED))
             return false;
     }
     return true;
@@ -641,8 +645,9 @@ int vmm_map_page(struct address_space *space, uintptr_t va, phys_addr_t pa,
      * not 0 either is a freed block's page waiting for the batched flush
      * ("DEFERRED FREES"): its address is not free yet, and the entry
      * still holds a frame - taken too. */
-    if (err == 0 && ((*pte & PTE_PRESENT) || (in_upper_half(va) && *pte != 0)))
-        err = -EEXIST;
+    if (err == 0 && ((*pte & PTE_PRESENT) || (in_upper_half(va) && *pte != 0) ||
+                     (!in_upper_half(va) && (*pte & PTE_PARKED))))
+        err = -EEXIST;          /* (a parked page is brought back, K851) */
     if (err == 0) {
         *pte = pa | flags_to_pte(va, flags);
         if (in_kva(va))
@@ -729,7 +734,7 @@ static void fill_info(struct vmm_page_info *info, uintptr_t va, uint64_t pte)
 static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_t pages,
                                 void (*release)(phys_addr_t pa, void *context),
                                 vmm_page_fn each, void *context,
-                                enum tlb_cause kernel_cause)
+                                enum tlb_cause kernel_cause, size_t *compressed_freed)
 {
     int err = check_range(space, va, pages);
     if (err < 0)
@@ -742,7 +747,8 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
                                                                : UNMAP_BATCH;
         struct vmm_page_info infos[UNMAP_BATCH];
         phys_addr_t tables[UNMAP_BATCH * 3];
-        size_t found = 0, table_count = 0;
+        uint64_t handles[UNMAP_BATCH];
+        size_t found = 0, table_count = 0, handle_count = 0;
         uintptr_t jumped = 0;
 
         uint64_t lock_flags = spin_lock_irqsave(&owner->lock);
@@ -757,8 +763,22 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
                 continue;
             }
             uint64_t *pte;
-            if (walk(owner, page, 3, false, false, &pte) != 0 || !(*pte & PTE_PRESENT))
+            if (walk(owner, page, 3, false, false, &pte) != 0)
                 continue;               /* not mapped (or part of a huge page) */
+            if (!(*pte & PTE_PRESENT) && !in_upper_half(page) && (*pte & PTE_PARKED)) {
+                /* K851: a parked page. Pending, it still holds its frame:
+                 * reported like a mapped page. Compressed, its handle goes
+                 * back to the pool after the lock. */
+                uint64_t old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
+                if (old & PTE_PARK_PENDING)
+                    fill_info(&infos[found++], page, old);
+                else
+                    handles[handle_count++] = (old & PTE_ADDRESS_MASK) >> 12;
+                table_count += (size_t)unlink_empty_tables(owner, page, &tables[table_count]);
+                continue;
+            }
+            if (!(*pte & PTE_PRESENT))
+                continue;
             /* Atomically: the CPU may be setting the dirty bit right now
              * on another processor (it does so with a locked operation). */
             uint64_t old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
@@ -767,7 +787,9 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
                 kva_count_unmapped(page);
             table_count += (size_t)unlink_empty_tables(owner, page, &tables[table_count]);
         }
-        if (found > 0)
+        /* (Tables freed under only parked entries need it too: the CPU
+         * may cache the upper levels of a walk.) */
+        if (found > 0 || table_count > 0)
             tlb_invalidate_range(batch, count, in_upper_half(batch), &owner->active_cpus,
                                  in_upper_half(batch) ? kernel_cause : TLB_CAUSE_USER_UNMAP,
                                  table_count > 0);
@@ -779,6 +801,10 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
             else if (release != NULL)
                 release(infos[i].pa, context);
         }
+        for (size_t i = 0; i < handle_count; i++)
+            compressed_free(handles[i]);
+        if (compressed_freed != NULL)
+            *compressed_freed += handle_count;
         for (size_t i = 0; i < table_count; i++)
             table_free(owner, tables[i], !in_upper_half(batch));
         unmapped += (int64_t)found;
@@ -790,13 +816,23 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
 int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
                         void (*release)(phys_addr_t pa, void *context), void *context)
 {
-    return unmap_range_core(space, va, pages, release, NULL, context, TLB_CAUSE_KERNEL_OTHER);
+    return unmap_range_core(space, va, pages, release, NULL, context, TLB_CAUSE_KERNEL_OTHER,
+                            NULL);
+}
+
+int64_t vmm_unmap_range_counted(struct address_space *space, uintptr_t va, size_t pages,
+                                void (*release)(phys_addr_t pa, void *context), void *context,
+                                size_t *compressed_freed)
+{
+    return unmap_range_core(space, va, pages, release, NULL, context, TLB_CAUSE_KERNEL_OTHER,
+                            compressed_freed);
 }
 
 int64_t vmm_unmap_range_each(struct address_space *space, uintptr_t va, size_t pages,
                              vmm_page_fn each, void *context)
 {
-    return unmap_range_core(space, va, pages, NULL, each, context, TLB_CAUSE_KERNEL_OTHER);
+    return unmap_range_core(space, va, pages, NULL, each, context, TLB_CAUSE_KERNEL_OTHER,
+                            NULL);
 }
 
 /* Walk to the level-1 entry of user page `va` (no tables made). Caller
@@ -908,6 +944,180 @@ void vmm_unmap_batch_flush(struct vmm_unmap_batch *batch)
     irq_restore(flags);
     batch->cpus = 0;
     batch->pages = 0;
+}
+
+/* ------------------------------------------------ parked pages (K851) -- */
+
+/* The level-1 entry of user page `va`, whatever it holds (NULL: no table
+ * there). Caller holds space->lock. */
+static uint64_t *user_leaf(struct address_space *space, uintptr_t va)
+{
+    uint64_t *pte;
+    if (walk(space, va, 3, false, false, &pte) != 0)
+        return NULL;
+    return pte;
+}
+
+static uint64_t parked_pending(phys_addr_t frame)
+{
+    return (frame & PTE_ADDRESS_MASK) | PTE_PARKED | PTE_PARK_PENDING;
+}
+
+static uint64_t parked_compressed(uint64_t handle)
+{
+    return ((handle << 12) & PTE_ADDRESS_MASK) | PTE_PARKED;
+}
+
+static void batch_note(struct address_space *space, struct vmm_unmap_batch *batch)
+{
+    /* As vmm_unmap_if_batched: the changed entry is visible before the set
+     * of CPUs is read. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    batch->cpus |= __atomic_load_n(&space->active_cpus, __ATOMIC_RELAXED);
+    batch->pages++;
+}
+
+int64_t vmm_park_scan(struct address_space *space, uintptr_t va, size_t pages, bool park,
+                      struct vmm_unmap_batch *batch, struct vmm_parked_page *out, size_t max,
+                      uintptr_t *next)
+{
+    if (!user_page_request_ok(space, va) || pages > (USER_SPACE_END - va) / PAGE_SIZE ||
+        batch == NULL || next == NULL || (park && (out == NULL || max == 0)))
+        return -EINVAL;
+    uintptr_t end = va + pages * PAGE_SIZE;
+    int64_t parked = 0;
+    uintptr_t at = va;
+    while (at < end && (!park || (size_t)parked < max)) {
+        size_t count = (end - at) / PAGE_SIZE < UNMAP_BATCH ? (end - at) / PAGE_SIZE
+                                                            : UNMAP_BATCH;
+        uintptr_t jumped = 0, stopped = 0;
+        uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t page = at + i * PAGE_SIZE;
+            uintptr_t skip = skip_absent(space, page);
+            if (skip != page) {
+                jumped = skip;
+                if (skip - at >= count * PAGE_SIZE)
+                    break;
+                i = (skip - at) / PAGE_SIZE - 1;
+                continue;
+            }
+            uint64_t *pte = user_pte(space, page);
+            if (pte == NULL)
+                continue;
+            uint64_t old = __atomic_load_n(pte, __ATOMIC_RELAXED);
+            /* Only the program's own pages it can reach: not shared
+             * memory or the page cache's frames, not "no access" pages. */
+            if ((old & PTE_SHARED) || !(old & PTE_USER))
+                continue;
+            if (old & PTE_ACCESSED) {
+                /* Used since the last walk: not cold. Its contents may
+                 * have changed, so a page that didn't compress may now. */
+                __atomic_fetch_and(pte, ~(PTE_ACCESSED | PTE_NO_COMPRESS), __ATOMIC_SEQ_CST);
+                batch_note(space, batch);
+                continue;
+            }
+            if (!park || (old & PTE_NO_COMPRESS))
+                continue;
+            /* The CPU may set the accessed or dirty bit at this moment:
+             * park only the entry we looked at. */
+            phys_addr_t frame = old & PTE_ADDRESS_MASK;
+            if (!__atomic_compare_exchange_n(pte, &old, parked_pending(frame), false,
+                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                continue;               /* just used: leave it */
+            batch_note(space, batch);
+            out[parked].va = page;
+            out[parked].frame = frame;
+            parked++;
+            if ((size_t)parked == max) {
+                stopped = page + PAGE_SIZE;
+                break;
+            }
+        }
+        spin_unlock_irqrestore(&space->lock, lock_flags);
+        at = stopped != 0 ? stopped : next_batch(at, count, jumped, end);
+    }
+    *next = at;
+    return parked;
+}
+
+int vmm_park_finish(struct address_space *space, uintptr_t va, phys_addr_t frame, uint64_t handle)
+{
+    if (!user_page_request_ok(space, va) || handle == 0 || handle > COMPRESSED_HANDLE_MAX)
+        return -EINVAL;
+    int err = -ENOENT;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_leaf(space, va);
+    uint64_t expected = parked_pending(frame);
+    if (pte != NULL && __atomic_compare_exchange_n(pte, &expected, parked_compressed(handle),
+                                                   false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        err = 0;
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    return err;
+}
+
+int vmm_park_restore(struct address_space *space, uintptr_t va, phys_addr_t frame,
+                     unsigned flags, bool no_compress)
+{
+    if (!user_page_request_ok(space, va) || !(flags & VMM_USER) ||
+        !valid_mapping_request(va, flags))
+        return -EINVAL;
+    int err = -ENOENT;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_leaf(space, va);
+    uint64_t expected = parked_pending(frame);
+    uint64_t now = (frame & PTE_ADDRESS_MASK) | flags_to_pte(va, flags) |
+                   (no_compress ? PTE_NO_COMPRESS : 0);
+    /* Not present before: no CPU caches it, no invalidation. */
+    if (pte != NULL && __atomic_compare_exchange_n(pte, &expected, now, false,
+                                                   __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        err = 0;
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    return err;
+}
+
+enum vmm_park_state vmm_park_state(struct address_space *space, uintptr_t va, uint64_t *value)
+{
+    if (!user_page_request_ok(space, va))
+        return VMM_NOT_PARKED;
+    enum vmm_park_state state = VMM_NOT_PARKED;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_leaf(space, va);
+    uint64_t entry = pte != NULL ? __atomic_load_n(pte, __ATOMIC_RELAXED) : 0;
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    if (!(entry & PTE_PRESENT) && (entry & PTE_PARKED)) {
+        if (entry & PTE_PARK_PENDING) {
+            state = VMM_PARKED_PENDING;
+            *value = entry & PTE_ADDRESS_MASK;
+        } else {
+            state = VMM_PARKED_COMPRESSED;
+            *value = (entry & PTE_ADDRESS_MASK) >> 12;
+        }
+    }
+    return state;
+}
+
+int vmm_unpark_compressed(struct address_space *space, uintptr_t va, uint64_t handle,
+                          phys_addr_t fresh, unsigned flags,
+                          int (*fill)(uint64_t handle, void *page))
+{
+    if (!user_page_request_ok(space, va) || !(flags & VMM_USER) ||
+        !valid_mapping_request(va, flags) || fill == NULL ||
+        !IS_ALIGNED(fresh, PAGE_SIZE) || (fresh & ~PTE_ADDRESS_MASK) != 0)
+        return -EINVAL;
+    int err = -ENOENT;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_leaf(space, va);
+    if (pte != NULL && __atomic_load_n(pte, __ATOMIC_RELAXED) == parked_compressed(handle)) {
+        /* Under the lock: nobody else can take the handle meanwhile (an
+         * unmap or a second fault waits here). LZ4 takes a few
+         * microseconds for a page. */
+        err = fill(handle, phys_to_virt(fresh));
+        if (err == 0)
+            __atomic_store_n(pte, fresh | flags_to_pte(va, flags), __ATOMIC_SEQ_CST);
+    }
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    return err;
 }
 
 int vmm_replace_page(struct address_space *space, uintptr_t va, phys_addr_t expected,
@@ -1133,6 +1343,13 @@ static void free_page_table(uint64_t *pt)
         uint64_t entry = pt[i];
         if ((entry & PTE_PRESENT) && !(entry & PTE_SHARED))
             pmm_free_page(entry & PTE_ADDRESS_MASK);
+        else if (!(entry & PTE_PRESENT) && (entry & PTE_PARKED)) {
+            /* K851: a parked page - its frame (pending) or its handle. */
+            if (entry & PTE_PARK_PENDING)
+                pmm_free_page(entry & PTE_ADDRESS_MASK);
+            else
+                compressed_free((entry & PTE_ADDRESS_MASK) >> 12);
+        }
     }
 }
 
@@ -1888,7 +2105,7 @@ static void unmap_block_pages(uintptr_t va, size_t pages, bool free_frames)
     int64_t unmapped = unmap_range_core(&kernel_space, va, pages,
                                         free_frames ? free_frame : NULL, NULL, NULL,
                                         free_frames ? TLB_CAUSE_KERNEL_FREE
-                                                    : TLB_CAUSE_KERNEL_DEVICE);
+                                                    : TLB_CAUSE_KERNEL_DEVICE, NULL);
     if (unmapped != (int64_t)pages)
         panic("vmm: kernel block %p (%zu pages): only %ld could be unmapped",
               (void *)va, pages, unmapped);

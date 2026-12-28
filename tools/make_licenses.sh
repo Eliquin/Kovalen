@@ -101,6 +101,7 @@ FFMPEG_SHA="$(script_value fetch_ffmpeg.sh SHA256)"
 DAV1D_VERSION="$(script_value fetch_dav1d.sh VERSION)"
 DAV1D_SHA="$(script_value fetch_dav1d.sh SHA256)"
 ACPICA_TAG="$(script_value fetch_acpica.sh TAG)"
+LZ4_TAG="$(script_value fetch_lz4.sh TAG)"
 MINIZ_TAG="$(script_value fetch_miniz.sh TAG)"
 FIRMWARE_TAG="$(script_value fetch_firmware.sh TAG)"
 SHIM_PACKAGE="$(sed -n 's/.*shim-signed_\([^_]*\)_amd64\.deb.*/\1/p' tools/fetch_shim.sh | head -n 1)"
@@ -122,6 +123,7 @@ need "$CACERTS_PEM" "tools/fetch_cacerts.sh fetches it"
 need "$LIMINE_DIR/LICENSE" "make clones Limine"
 need "$SHIM_DIR/copyright" "tools/fetch_shim.sh fetches it"
 need src/drivers/acpica/LICENSE.BSD-3-Clause "in the tree"
+need src/lib/lz4/LICENSE.BSD-2-Clause "in the tree"
 need user/lib/kondensar/miniz/LICENSE "in the tree"
 need fonts/LICENSE-Inter.txt "in the tree"
 need fonts/LICENSE-JetBrainsMono.txt "in the tree"
@@ -207,6 +209,10 @@ component acpica "ACPICA" "$ACPICA_TAG" "BSD-3-Clause (from its BSD/GPL dual lic
     "the kernel: the ACPI AML interpreter, unchanged" \
     "https://github.com/acpica/acpica, tag $ACPICA_TAG; kept in Kovalen's tree (src/drivers/acpica, tools/fetch_acpica.sh --check)" \
     < src/drivers/acpica/LICENSE.BSD-3-Clause
+component lz4 "LZ4" "$LZ4_TAG" "BSD-2-Clause" \
+    "the kernel: compressed memory (the block format), unchanged" \
+    "https://github.com/lz4/lz4, tag $LZ4_TAG; kept in Kovalen's tree (src/lib/lz4, tools/fetch_lz4.sh --check)" \
+    < src/lib/lz4/LICENSE.BSD-2-Clause
 component font8x8 "font8x8" "no releases" "Public domain" \
     "the kernel's 8x8 console font (src/lib/font.c)" \
     "https://github.com/dhepper/font8x8" <<'EOF'

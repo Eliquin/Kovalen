@@ -18,6 +18,8 @@
  *   maptest hold MIB          maps MIB MiB, touches every page, then sleeps
  *                             (the big program out-of-memory should end)
  *   maptest hot FILE PAGES HOT READY
+ *   maptest cold PAGES READY GO   (K851: memory to compress, checked after;
+ *                                  exit 0 all intact, 3 a page differs)
  *                             maps PAGES pages of FILE shared, reads each
  *                             once, makes READY, then keeps reading the
  *                             first HOT pages (K845) until it is ended
@@ -507,6 +509,87 @@ static int write_shared(const char *path, const char *pages_text, const char *go
         sleep_ms(1000);                         /* until it is ended */
 }
 
+/* K851: what page i of the cold mode holds - a quarter each all-zero,
+ * text-like, a repeating word pattern, and noise that doesn't compress. */
+static void cold_fill(uint8_t *page, size_t i)
+{
+    switch (i % 4) {
+    case 0:
+        memset(page, 0, PAGE);
+        break;
+    case 1:
+        for (size_t b = 0; b < PAGE; b++)
+            page[b] = (uint8_t)("compressed memory keeps cold pages "[(b + i) % 35]);
+        break;
+    case 2:
+        for (size_t b = 0; b < PAGE; b += 8) {
+            uint64_t w = (uint64_t)i * 0x9e3779b97f4a7c15ull + (b / 64);
+            memcpy(page + b, &w, 8);
+        }
+        break;
+    default: {
+        uint64_t s = (uint64_t)i * 0x2545f4914f6cdd1dull + 1;
+        for (size_t b = 0; b < PAGE; b += 8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            memcpy(page + b, &s, 8);
+        }
+        break;
+    }
+    }
+}
+
+/*
+ * K851: fill PAGES pages of private memory (cold_fill), write their
+ * address (16 hex digits) to READY, touch nothing until GO exists, then
+ * give back the second half (its pages may be compressed: the unmap frees
+ * them) and check the first half page by page.
+ */
+static int cold_pages(const char *pages_text, const char *ready, const char *go)
+{
+    size_t pages = (size_t)number(pages_text);
+    if (pages < 2)
+        return 2;
+    int err;
+    uint8_t *buf = memory_map(pages * PAGE, &err);
+    if (buf == NULL)
+        return 4;
+    for (size_t i = 0; i < pages; i++)
+        cold_fill(buf + i * PAGE, i);
+    char text[17];
+    uintptr_t a = (uintptr_t)buf;
+    for (int d = 15; d >= 0; d--, a >>= 4)
+        text[d] = "0123456789abcdef"[a & 15];
+    text[16] = 0;
+    int g = file_open(ready, FILE_WRITE | FILE_CREATE);
+    if (g < 0)
+        return 5;
+    bool written = file_write(g, text, 16) == 16;
+    handle_close(g);
+    if (!written)
+        return 5;
+    for (;;) {
+        int h = file_open(go, FILE_READ);
+        if (h >= 0) {
+            handle_close(h);
+            break;
+        }
+        sleep_ms(10);
+    }
+    if (memory_unmap_range(buf + (pages / 2) * PAGE, (pages - pages / 2) * PAGE) != 0)
+        return 6;
+    static uint8_t expect[PAGE];
+    for (size_t i = 0; i < pages / 2; i++) {
+        cold_fill(expect, i);
+        if (memcmp(buf + i * PAGE, expect, PAGE) != 0) {
+            printf("maptest cold: page %zu differs\n", i);
+            return 3;
+        }
+    }
+    return 0;
+}
+
 /*
  * K845: map PAGES pages of a file (shared, read), read every page once,
  * say so in READY, then keep reading the first HOT pages - a running
@@ -893,6 +976,8 @@ int main(int argc, char **argv)
         return out_of_memory(argv[2], argv[3]);
     if (strcmp(mode, "hold") == 0 && argc > 2)
         return hold(argv[2]);
+    if (strcmp(mode, "cold") == 0 && argc > 4)
+        return cold_pages(argv[2], argv[3], argv[4]);
     if (strcmp(mode, "hot") == 0 && argc > 5)
         return hot_pages(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(mode, "write-shared") == 0 && argc > 4)

@@ -1,0 +1,414 @@
+/*
+ * compressed_test.c - tests for compressed memory (K851,
+ * docs/COMPRESSED_MEMORY.md): the pool (mm/compressed.c), parked page-
+ * table entries (mm/vmm.c, PARKED PAGES), and a real program whose cold
+ * pages are compressed and come back intact (proc/process_memory.c).
+ *
+ * Each test gathers what it found, cleans up, and only then checks: a
+ * failed check returns at once.
+ */
+#include <stdint.h>
+#include "mm/compressed.h"
+#include "mm/vmm.h"
+#include "mm/pmm.h"
+#include "mm/memory.h"
+#include "arch/x86_64/paging.h"
+#include "fs/vfs.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "lib/errno.h"
+#include "lib/random.h"
+#include "lib/string.h"
+#include "lib/kprintf.h"
+#include "test/ktest.h"
+
+/* A page that compresses well: text, varied by `seed`. */
+static void text_page(uint8_t *page, unsigned seed)
+{
+    static const char words[] = "the cold pages of a program wait here, squeezed ";
+    for (size_t b = 0; b < PAGE_SIZE; b++)
+        page[b] = (uint8_t)words[(b + seed) % (sizeof words - 1)];
+    page[0] = (uint8_t)seed;
+}
+
+/* A fresh page for the test, through the direct map (NULL: none). */
+static uint8_t *test_page(phys_addr_t *frame)
+{
+    *frame = pmm_alloc_page();
+    return *frame != PHYS_NULL ? phys_to_virt(*frame) : NULL;
+}
+
+#define MANY 200
+
+KTEST(compressed_pool_stores_brings_back_and_gives_back_its_pages)
+{
+    struct compressed_stats before, full, after;
+    compressed_get_stats(&before);
+    phys_addr_t fa, fb;
+    uint8_t *a = test_page(&fa), *b = test_page(&fb);
+    KCHECK(a != NULL && b != NULL);
+
+    /* One page there and back. */
+    text_page(a, 7);
+    uint64_t h = 0;
+    int stored = compressed_store(a, &h);
+    memset(b, 0xee, PAGE_SIZE);
+    int loaded = stored == 0 ? compressed_load(h, b) : -1;
+    bool same = loaded == 0 && memcmp(a, b, PAGE_SIZE) == 0;
+    if (stored == 0)
+        compressed_free(h);
+
+    /* The zero page needs no pool space. */
+    memset(a, 0, PAGE_SIZE);
+    uint64_t hz = 0;
+    int zero_stored = compressed_store(a, &hz);
+    memset(b, 0x11, PAGE_SIZE);
+    int zero_loaded = zero_stored == 0 ? compressed_load(hz, b) : -1;
+    bool zero_same = zero_loaded == 0 && memcmp(a, b, PAGE_SIZE) == 0;
+    if (zero_stored == 0)
+        compressed_free(hz);
+
+    /* Noise doesn't compress: refused, nothing kept. */
+    random_bytes(a, PAGE_SIZE);
+    uint64_t hr = 0;
+    int noise = compressed_store(a, &hr);
+
+    /* Many pages: pool pages fill and all go back when freed. */
+    static uint64_t handles[MANY];
+    size_t kept = 0;
+    for (unsigned i = 0; i < MANY; i++) {
+        text_page(a, i);
+        if (compressed_store(a, &handles[kept]) == 0)
+            kept++;
+    }
+    compressed_get_stats(&full);
+    bool strict_was = compressed_strict();
+    compressed_set_strict(false);
+    uint64_t counted_default = compressed_counted_pages();
+    compressed_set_strict(true);
+    uint64_t counted_strict = compressed_counted_pages();
+    compressed_set_strict(strict_was);
+    /* Each comes back as it was. */
+    size_t wrong = 0;
+    for (unsigned i = 0; i < kept; i++) {
+        text_page(a, i);
+        if (compressed_load(handles[i], b) != 0 || memcmp(a, b, PAGE_SIZE) != 0)
+            wrong++;
+    }
+    for (size_t i = 0; i < kept; i++)
+        compressed_free(handles[i]);
+
+    /* A damaged copy is refused, not trusted; it can still be freed. */
+    text_page(a, 99);
+    uint64_t hd = 0;
+    int damaged_stored = compressed_store(a, &hd);
+    if (damaged_stored == 0)
+        compressed_damage_for_tests(hd);
+    int damaged_loaded = damaged_stored == 0 ? compressed_load(hd, b) : 0;
+    if (damaged_stored == 0)
+        compressed_free(hd);
+
+    /* The cap holds: one more pool page, then -ENOSPC. */
+    compressed_get_stats(&after);
+    compressed_set_cap_for_tests(after.pool_pages + 1);
+    size_t capped = 0;
+    int last = 0;
+    for (unsigned i = 0; i < MANY && last == 0; i++) {
+        text_page(a, 1000 + i);
+        last = compressed_store(a, &handles[capped]);
+        if (last == 0)
+            capped++;
+    }
+    for (size_t i = 0; i < capped; i++)
+        compressed_free(handles[i]);
+    compressed_set_cap_for_tests(0);
+    compressed_get_stats(&after);
+    pmm_free_page(fa);
+    pmm_free_page(fb);
+
+    KCHECK_EQ(stored, 0);
+    KCHECK(h != COMPRESSED_ZERO);
+    KCHECK(same);
+    KCHECK_EQ(zero_stored, 0);
+    KCHECK_EQ(hz, COMPRESSED_ZERO);
+    KCHECK(zero_same);
+    KCHECK_EQ(noise, -E2BIG);
+    KCHECK_EQ(kept, MANY);
+    KCHECK_EQ(wrong, 0);
+    KCHECK(full.pool_pages > before.pool_pages);
+    KCHECK(full.pool_pages - before.pool_pages < MANY / 4);    /* > 4 per pool page */
+    /* The owner's rule: the pool pages, plus half the saving by default. */
+    KCHECK_EQ(counted_strict, full.pool_pages);
+    KCHECK_EQ(counted_default, full.pool_pages + (full.pages - full.pool_pages) / 2);
+    KCHECK_EQ(damaged_stored, 0);
+    KCHECK_EQ(damaged_loaded, -EIO);
+    KCHECK_EQ(last, -ENOSPC);
+    KCHECK(capped > 0);
+    /* Everything went back. */
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+    KCHECK_EQ(after.bytes, before.bytes);
+}
+
+static void count_frame(phys_addr_t frame, void *context)
+{
+    (void)frame;
+    (*(size_t *)context)++;
+}
+
+#define PARK_VA 0x10000000ul
+
+KTEST(vmm_parks_a_page_and_brings_it_back)
+{
+    struct compressed_stats before, after;
+    compressed_get_stats(&before);
+    struct address_space *space = vmm_space_create();
+    KCHECK(space != NULL);
+    phys_addr_t frame, fresh = PHYS_NULL;
+    uint8_t *page = test_page(&frame);
+    KCHECK(page != NULL);
+    text_page(page, 3);
+    static uint8_t copy[PAGE_SIZE];
+    memcpy(copy, page, PAGE_SIZE);
+    const unsigned flags = VMM_USER | VMM_WRITE;
+    int mapped = vmm_map_page(space, PARK_VA, frame, flags);
+
+    /* Never used through the CPU (no accessed bit): parked at once. */
+    struct vmm_parked_page list[4];
+    struct vmm_unmap_batch batch = { 0 };
+    uintptr_t next = 0;
+    int64_t parked = vmm_park_scan(space, PARK_VA, 1, true, &batch, list, 4, &next);
+    vmm_unmap_batch_flush(&batch);
+    phys_addr_t parked_frame = list[0].frame;   /* (list is used again below) */
+    uint64_t value = 0;
+    enum vmm_park_state pending = vmm_park_state(space, PARK_VA, &value);
+    uint64_t pending_value = value;
+    int over = vmm_map_page(space, PARK_VA, frame, flags);   /* never over it */
+    /* A touch while pending takes the frame back. */
+    int restored = vmm_park_restore(space, PARK_VA, frame, flags, false);
+    phys_addr_t now = PHYS_NULL;
+    bool present = vmm_query(space, PARK_VA, &now, NULL) && now == frame;
+
+    /* Parked again and stored: the frame is free, the entry holds the
+     * handle. */
+    batch = (struct vmm_unmap_batch){ 0 };
+    int64_t parked2 = vmm_park_scan(space, PARK_VA, 1, true, &batch, list, 4, &next);
+    vmm_unmap_batch_flush(&batch);
+    uint64_t handle = 0;
+    int stored = compressed_store(page, &handle);
+    int finished = stored == 0 ? vmm_park_finish(space, PARK_VA, frame, handle) : -1;
+    int finished_again = vmm_park_finish(space, PARK_VA, frame, handle);
+    if (finished == 0)
+        pmm_free_page(frame);
+    enum vmm_park_state compressed = vmm_park_state(space, PARK_VA, &value);
+    uint64_t compressed_value = value;
+
+    /* A touch: decompressed into a fresh page, mapped there. */
+    uint8_t *back = test_page(&fresh);
+    int unparked = back != NULL && finished == 0
+                 ? vmm_unpark_compressed(space, PARK_VA, handle, fresh, flags, compressed_load)
+                 : -1;
+    if (unparked == 0)
+        compressed_free(handle);
+    bool intact = unparked == 0 && memcmp(back, copy, PAGE_SIZE) == 0;
+
+    /* Unmapping frees a compressed entry's handle (and counts it). */
+    batch = (struct vmm_unmap_batch){ 0 };
+    int64_t parked3 = vmm_park_scan(space, PARK_VA, 1, true, &batch, list, 4, &next);
+    vmm_unmap_batch_flush(&batch);
+    uint64_t handle3 = 0;
+    int stored3 = compressed_store(back, &handle3);
+    int finished3 = stored3 == 0 ? vmm_park_finish(space, PARK_VA, fresh, handle3) : -1;
+    if (finished3 == 0)
+        pmm_free_page(fresh);
+    size_t frames = 0, freed_handles = 0;
+    vmm_unmap_range_counted(space, PARK_VA, 1, count_frame, &frames, &freed_handles);
+
+    /* Destroying a space frees a compressed entry's handle too. */
+    phys_addr_t f4;
+    uint8_t *p4 = test_page(&f4);
+    int64_t parked4 = 0;
+    int finished4 = -1;
+    if (p4 != NULL) {
+        text_page(p4, 4);
+        vmm_map_page(space, PARK_VA + PAGE_SIZE, f4, flags);
+        batch = (struct vmm_unmap_batch){ 0 };
+        parked4 = vmm_park_scan(space, PARK_VA + PAGE_SIZE, 1, true, &batch, list, 4, &next);
+        vmm_unmap_batch_flush(&batch);
+        uint64_t h4 = 0;
+        if (compressed_store(p4, &h4) == 0) {
+            finished4 = vmm_park_finish(space, PARK_VA + PAGE_SIZE, f4, h4);
+            if (finished4 == 0)
+                pmm_free_page(f4);
+            else
+                compressed_free(h4);
+        }
+    }
+    vmm_space_destroy(space);
+    compressed_get_stats(&after);
+
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(parked, 1);
+    KCHECK_EQ(parked_frame, frame);
+    KCHECK_EQ(pending, VMM_PARKED_PENDING);
+    KCHECK_EQ(pending_value, frame);
+    KCHECK_EQ(over, -EEXIST);
+    KCHECK_EQ(restored, 0);
+    KCHECK(present);
+    KCHECK_EQ(parked2, 1);
+    KCHECK_EQ(stored, 0);
+    KCHECK_EQ(finished, 0);
+    KCHECK_EQ(finished_again, -ENOENT);
+    KCHECK_EQ(compressed, VMM_PARKED_COMPRESSED);
+    KCHECK_EQ(compressed_value, handle);
+    KCHECK_EQ(unparked, 0);
+    KCHECK(intact);
+    KCHECK_EQ(parked3, 1);
+    KCHECK_EQ(finished3, 0);
+    KCHECK_EQ(frames, 0);
+    KCHECK_EQ(freed_handles, 1);
+    KCHECK_EQ(parked4, 1);
+    KCHECK_EQ(finished4, 0);
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+}
+
+/* --- a real program ------------------------------------------------------ */
+
+#define COLD_READY "/tmp/kcold.ready"
+#define COLD_GO    "/tmp/kcold.go"
+
+struct cold_run {
+    struct process *p;
+    int spawned;
+    bool ready;
+    uintptr_t buffer;
+};
+
+/* Start `maptest cold PAGES` and wait for it to fill its memory. */
+static void cold_start(struct cold_run *run, const char *pages)
+{
+    vfs_unlink(COLD_READY);
+    vfs_unlink(COLD_GO);
+    const char *argv[] = { "maptest", "cold", pages, COLD_READY, COLD_GO };
+    struct cred root = CRED_ROOT;
+    run->p = NULL;
+    run->buffer = 0;
+    run->spawned = process_spawn_as("maptest", argv, 5, NULL, "/", 0, &root, &run->p);
+    struct file_info info;
+    uint64_t deadline = timer_deadline_ms(10000);
+    while (run->spawned == 0 && (vfs_stat(COLD_READY, &info) < 0 || info.size < 16) &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    run->ready = run->spawned == 0 && vfs_stat(COLD_READY, &info) == 0 && info.size >= 16;
+    struct vfs_file *f;
+    char text[16];
+    if (run->ready && vfs_open(COLD_READY, FILE_READ, &f) == 0) {
+        if (vfs_read(f, text, 16) == 16) {
+            for (int i = 0; i < 16; i++) {
+                char c = text[i];
+                unsigned d = c >= '0' && c <= '9' ? (unsigned)(c - '0')
+                           : c >= 'a' && c <= 'f' ? (unsigned)(c - 'a' + 10) : 0;
+                run->buffer = (run->buffer << 4) | d;
+            }
+        }
+        vfs_close(f);
+    }
+    run->ready = run->ready && run->buffer != 0;
+}
+
+/* Let it check its memory; its exit code (-99999: it didn't end). */
+static int cold_finish(struct cold_run *run)
+{
+    int code = -99999;
+    if (run->p == NULL)
+        return code;
+    struct vfs_file *f;
+    if (vfs_open(COLD_GO, FILE_WRITE | FILE_CREATE, &f) == 0)
+        vfs_close(f);
+    if (process_wait(run->p, &code, false, timer_deadline_ms(20000)) < 0) {
+        process_kill(run->p);
+        process_wait(run->p, &code, false, WAIT_FOREVER);
+        code = -99999;
+    }
+    process_release(run->p);
+    run->p = NULL;
+    vfs_unlink(COLD_READY);
+    vfs_unlink(COLD_GO);
+    return code;
+}
+
+KTEST(compressing_a_program_keeps_its_memory_intact_and_gives_its_ram_back)
+{
+    struct compressed_stats before, during, after;
+    compressed_get_stats(&before);
+    struct cold_run run;
+    cold_start(&run, "512");
+    size_t first = 0, second = 0, compressed = 0, private_before = 0, private_after = 0;
+    if (run.ready) {
+        private_before = __atomic_load_n(&run.p->private_pages, __ATOMIC_RELAXED);
+        /* The first walk only clears the accessed bits; a page still
+         * unused a quarter of a second on is cold. */
+        first = process_compress_cold(run.p, SIZE_MAX, false);
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        second = process_compress_cold(run.p, SIZE_MAX, false);
+        compressed = __atomic_load_n(&run.p->compressed_pages, __ATOMIC_RELAXED);
+        private_after = __atomic_load_n(&run.p->private_pages, __ATOMIC_RELAXED);
+    }
+    compressed_get_stats(&during);
+    int code = cold_finish(&run);
+    compressed_get_stats(&after);
+    kprintf("    %zu pages compressed into %lu pool pages\n", second,
+            (unsigned long)(during.pool_pages - before.pool_pages));
+
+    KCHECK_EQ(run.spawned, 0);
+    KCHECK(run.ready);
+    KCHECK_EQ(first, 0);
+    /* Its 384 compressible pages at least (the 128 of noise stay). */
+    KCHECK(second >= 384);
+    KCHECK_EQ(compressed, second);
+    KCHECK(private_before - private_after >= second - 8);
+    KCHECK(during.refused_total - before.refused_total >= 128);
+    KCHECK(during.zero_pages - before.zero_pages >= 128);
+    /* The program found every page as it left it, after half of them
+     * were unmapped while compressed. */
+    KCHECK_EQ(code, 0);
+    /* Nothing stayed in the pool. */
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+}
+
+KTEST(a_damaged_compressed_page_ends_only_its_program)
+{
+    struct compressed_stats before, after;
+    compressed_get_stats(&before);
+    struct cold_run run;
+    cold_start(&run, "64");
+    size_t freed = 0;
+    enum vmm_park_state state = VMM_NOT_PARKED;
+    if (run.ready) {
+        process_compress_cold(run.p, SIZE_MAX, false);
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        freed = process_compress_cold(run.p, SIZE_MAX, false);
+        /* Page 1 holds text: stored in the pool. Damage its copy. */
+        uint64_t handle = 0;
+        state = vmm_park_state(run.p->space, run.buffer + PAGE_SIZE, &handle);
+        if (state == VMM_PARKED_COMPRESSED && handle != COMPRESSED_ZERO)
+            compressed_damage_for_tests(handle);
+    }
+    int code = cold_finish(&run);
+    compressed_get_stats(&after);
+    kprintf("    the program ended with %d\n", code);
+
+    KCHECK_EQ(run.spawned, 0);
+    KCHECK(run.ready);
+    KCHECK(freed > 0);
+    KCHECK_EQ(state, VMM_PARKED_COMPRESSED);
+    /* It ended (not with its own "all intact" or "a page differs"), and
+     * the kernel goes on - this test is still running. */
+    KCHECK(code != 0 && code != 3 && code != -99999);
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+}
