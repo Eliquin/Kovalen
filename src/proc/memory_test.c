@@ -1257,3 +1257,51 @@ KTEST(cache_pages_in_use_are_not_counted_as_lost)
     KCHECK_EQ(grown.comparable_pages, before.comparable_pages);
     KCHECK_EQ(kept.heap_allocations, grown.heap_allocations + 1);
 }
+
+/*
+ * K837: a shared memory object takes no RAM when made, only the machine's
+ * promise of its pages; a page arrives, zeroed, when first touched, the
+ * same frame for every caller; going gives back pages and promise.
+ */
+KTEST(shared_memory_takes_its_pages_on_first_touch)
+{
+    const size_t pages = 1024;                  /* 4 MiB */
+    uint64_t free_before = pmm_free_pages_now();
+    uint64_t promised_before = user_memory_promised_pages();
+    size_t resident_before = shm_resident_pages();
+    int err = 0;
+    struct shm *shm = shm_create(pages * PAGE_SIZE, &err);
+    KCHECK(shm != NULL);
+    if (shm == NULL)
+        return;
+    uint64_t free_made = pmm_free_pages_now();
+    uint64_t promised_made = user_memory_promised_pages();
+    size_t resident_made = shm_resident_pages();
+    bool none_yet = shm_page_if_present(shm, 700) == PHYS_NULL;
+    /* The first touch of page 700 takes it; dirty it, and the second
+     * caller sees the same frame. */
+    phys_addr_t first = shm_page(shm, 700);
+    bool zeroed = true;
+    if (first != PHYS_NULL) {
+        const uint8_t *bytes = phys_to_virt(first);
+        for (size_t i = 0; i < PAGE_SIZE && zeroed; i++)
+            zeroed = bytes[i] == 0;
+        ((uint8_t *)phys_to_virt(first))[9] = 0x5A;
+    }
+    phys_addr_t again = shm_page(shm, 700);
+    size_t resident_touched = shm_resident_pages();
+    uint64_t promised_touched = user_memory_promised_pages();
+    kobject_put(&shm->object);
+    /* (Other kernel work may move the free count by a little.) */
+    KCHECK(free_before - free_made < 64);       /* not 1024 pages */
+    KCHECK_EQ(promised_made, promised_before + pages);
+    KCHECK_EQ(resident_made, resident_before);
+    KCHECK(none_yet);
+    KCHECK(first != PHYS_NULL);
+    KCHECK(zeroed);
+    KCHECK_EQ(again, first);
+    KCHECK_EQ(resident_touched, resident_before + 1);
+    KCHECK_EQ(promised_touched, promised_before + pages - 1);
+    KCHECK_EQ(shm_resident_pages(), resident_before);
+    KCHECK_EQ(user_memory_promised_pages(), promised_before);
+}

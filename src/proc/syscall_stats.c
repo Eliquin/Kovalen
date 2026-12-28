@@ -91,7 +91,7 @@ void stats_memory(struct memory_stats *out)
     if (out->largest_free > out->available)     /* kept from a moment ago */
         out->largest_free = out->available;
     out->programs = (uint64_t)process_private_pages_total() * PAGE_SIZE;
-    out->shared = (uint64_t)shm_total_pages() * PAGE_SIZE;
+    out->shared = (uint64_t)shm_resident_pages() * PAGE_SIZE;   /* in RAM */
     /* Each cached block is one page of disk data (its small descriptor
      * is a heap object, counted with the heap). */
     out->file_cache = cache.blocks * PAGE_SIZE;

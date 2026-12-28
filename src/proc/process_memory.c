@@ -302,7 +302,9 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
     if (r->kind == REGION_SHARED) {
         size_t index = r->offset + (va - r->start) / PAGE_SIZE;
         KASSERT(index < r->shm->pages);
-        int err = vmm_map_page(r->space, va, r->shm->frames[index], flags | VMM_SHARED);
+        phys_addr_t frame = shm_page(r->shm, index);       /* taken now if new */
+        int err = frame != PHYS_NULL ? vmm_map_page(r->space, va, frame, flags | VMM_SHARED)
+                                     : -ENOMEM;
         if (err == 0) {
             process_memory_account(p, 0, 1);
             user_memory_count_fault();
