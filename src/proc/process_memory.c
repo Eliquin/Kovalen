@@ -710,12 +710,20 @@ static int commit_or_compress(struct process *p, size_t pages)
     if (err == 0 || compressed_strict() || pages > limit || p->committed_pages > limit - pages)
         return err;
     size_t done = 0;
+    bool hard = false;
     while (done < COMMIT_COMPRESS_MAX) {
         size_t want = pages > (COMMIT_COMPRESS_MAX - done) / 2 ? COMMIT_COMPRESS_MAX - done
                                                                 : pages * 2;
-        size_t compressed = process_compress_memory(want, false);
-        if (compressed == 0)
-            break;
+        size_t compressed = process_compress_memory(want, hard);
+        if (compressed == 0) {
+            /* A first look only clears the accessed bits (the soak found
+             * a promise refused for that): before refusing, take what
+             * wasn't used since - once. */
+            if (hard)
+                break;
+            hard = true;
+            continue;
+        }
         done += compressed;
         err = user_memory_commit(p->rgroup, &p->committed_pages, limit, pages);
         if (err == 0)

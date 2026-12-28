@@ -505,8 +505,8 @@ KTEST(a_refused_promise_compresses_cold_pages_unless_strict)
     int strict_err = 1, loose_err = 1;
     size_t strict_compressed = 1, loose_compressed = 0, eaten = 0, eaten2 = 0;
     if (run.ready && asker.ready) {
-        process_compress_cold(run.p, SIZE_MAX, false);  /* clears the accessed bits */
-        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        /* No walk first: the retry itself must find cold pages (the soak
+         * found a promise refused when nothing had looked yet). */
         compressed_set_strict(true);
         size_t held = 0;
         eaten = eat_promise_room(&held);

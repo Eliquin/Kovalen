@@ -20,10 +20,14 @@
  *   maptest hot FILE PAGES HOT READY
  *   maptest cold PAGES READY GO   (K851: memory to compress, checked after;
  *                                  exit 0 all intact, 3 a page differs)
- *   maptest churn PAGES READY GO  (K851 review: keeps touching, checking
+ *   maptest churn PAGES READY GO [SHARE [HOT]]
+ *                                 (K851 review: keeps touching, checking
  *                                  and changing random pages while the
- *                                  kernel compresses the rest; exit 0, or
- *                                  3 when a page lost a write)
+ *                                  kernel compresses the rest - PAGES /
+ *                                  SHARE a round, SHARE 8 if not given;
+ *                                  HOT 1: 9 touches in 10 go to the first
+ *                                  tenth, as a program's working set;
+ *                                  exit 0, or 3 when a page lost a write)
  *                             maps PAGES pages of FILE shared, reads each
  *                             once, makes READY, then keeps reading the
  *                             first HOT pages (K845) until it is ended
@@ -614,10 +618,13 @@ static int cold_pages(const char *pages_text, const char *ready, const char *go)
  * shows as a wrong counter or pattern. Then every page is checked once
  * more. READY is made once the pages are filled.
  */
-static int churn_pages(const char *pages_text, const char *ready, const char *go)
+static int churn_pages(const char *pages_text, const char *ready, const char *go,
+                       const char *share_text, const char *hot_text)
 {
+    bool hot = hot_text != NULL && number(hot_text) == 1;
     size_t pages = (size_t)number(pages_text);
-    if (pages < 8 || pages > 65536)
+    size_t share = share_text != NULL ? (size_t)number(share_text) : 8;
+    if (pages < 8 || pages > 65536 || share < 1 || share > pages)
         return 2;
     int err;
     uint8_t *buf = memory_map(pages * PAGE, &err);
@@ -643,11 +650,12 @@ static int churn_pages(const char *pages_text, const char *ready, const char *go
                 break;
             }
         }
-        for (size_t k = 0; k < pages / 8; k++) {
+        for (size_t k = 0; k < pages / share; k++) {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            size_t i = (size_t)(seed % pages);
+            size_t i = hot && seed % 10 != 0 ? (size_t)((seed >> 8) % (pages / 10))
+                                             : (size_t)(seed % pages);
             uint8_t *page = buf + i * PAGE;
             uint64_t seen;
             memcpy(&seen, page, 8);
@@ -1063,7 +1071,8 @@ int main(int argc, char **argv)
     if (strcmp(mode, "cold") == 0 && argc > 4)
         return cold_pages(argv[2], argv[3], argv[4]);
     if (strcmp(mode, "churn") == 0 && argc > 4)
-        return churn_pages(argv[2], argv[3], argv[4]);
+        return churn_pages(argv[2], argv[3], argv[4], argc > 5 ? argv[5] : NULL,
+                           argc > 6 ? argv[6] : NULL);
     if (strcmp(mode, "hot") == 0 && argc > 5)
         return hot_pages(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(mode, "write-shared") == 0 && argc > 4)

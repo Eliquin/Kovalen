@@ -1761,6 +1761,14 @@ test-soak:
 	  TEST_TIMEOUT=$$(( $(SOAK_SECONDS) + 900 ))
 .PHONY: test-soak
 
+# Memory pressure (K851, src/mm/mm_soak_test.c): programs wanting 1.2
+# times the free RAM, compressed while they write, restarted each minute.
+# `make test` runs it 20 s; this runs it SOAK_SECONDS.
+test-mm-soak:
+	$(MAKE) test-one KTEST=mm_pressure_soak KTEST_CMDLINE=mm.soak=$(SOAK_SECONDS) \
+	  TEST_TIMEOUT=$$(( $(SOAK_SECONDS) + 900 ))
+.PHONY: test-mm-soak
+
 # One kernel test (or every test whose name contains KTEST; KTEST=a,b: a or b), REPEAT times
 # over, to chase a failure that comes once in many runs:
 #   make test-one KTEST=futex_in_shared_memory REPEAT=50
