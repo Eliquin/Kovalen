@@ -250,8 +250,10 @@ uint64_t pmm_total_pages(void);
  */
 uint64_t pmm_largest_free_run(void);
 
-/* For a test (audit MM-8): the word-wise run searches agree with a plain
- * bit-by-bit walk, for the largest run and the first fit of each count. */
-bool pmm_runs_agree_for_tests(const uint64_t *counts, size_t n);
+/* For a test (audit MM-8): over the words around [first, first + pages),
+ * the word-wise run searches agree with a plain bit-by-bit walk, for the
+ * largest run and the first fit of each count. */
+bool pmm_runs_agree_for_tests(phys_addr_t first, size_t pages, const uint64_t *counts,
+                              size_t n);
 
 #endif

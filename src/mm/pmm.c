@@ -695,12 +695,13 @@ static inline unsigned next_middle_run(uint64_t *middle, unsigned *length)
  * and a mixed word by its runs (word_runs): with interrupts off, on a
  * 16 GiB machine that is at most 65536 words instead of 4 million bits.
  * The bits past page_count are always set, so every word is whole.
- * Caller holds pmm_lock.
+ * [from, to) is a range of whole words (multiples of 64; `to` may be
+ * page_count): the whole bitmap, or a test's block. Caller holds pmm_lock.
  */
-static uint64_t first_fit_locked(uint64_t count)
+static uint64_t first_fit_locked(uint64_t count, uint64_t from, uint64_t to)
 {
     uint64_t run_start = 0, run_length = 0;
-    for (uint64_t page = 0; page < page_count; page += 64) {
+    for (uint64_t page = from; page < to; page += 64) {
         uint64_t word = bitmap[page / 64];
         if (word == WORD_FULL) {                /* breaks any run */
             run_length = 0;
@@ -735,11 +736,12 @@ static uint64_t first_fit_locked(uint64_t count)
     return UINT64_MAX;
 }
 
-/* The longest run of free pages, the same way. Caller holds pmm_lock. */
-static uint64_t largest_run_locked(void)
+/* The longest run of free pages in [from, to), the same way. Caller
+ * holds pmm_lock. */
+static uint64_t largest_run_locked(uint64_t from, uint64_t to)
 {
     uint64_t best = 0, run = 0;
-    for (uint64_t page = 0; page < page_count; page += 64) {
+    for (uint64_t page = from; page < to; page += 64) {
         uint64_t word = bitmap[page / 64];
         if (word == WORD_FULL) {
             run = 0;
@@ -776,7 +778,7 @@ static phys_addr_t alloc_pages_once(size_t count, bool count_failure)
         spin_unlock_irqrestore(&pmm_lock, flags);
         return PHYS_NULL;
     }
-    uint64_t first = first_fit_locked(count);
+    uint64_t first = first_fit_locked(count, 0, page_count);
     if (first == UINT64_MAX) {
         /* Enough free pages exist, but not next to each other ("fragmented"). */
         failed_requests += count_failure;
@@ -795,36 +797,56 @@ uint64_t pmm_largest_free_run(void)
     if (!initialized)
         return 0;
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-    uint64_t best = largest_run_locked();
+    uint64_t best = largest_run_locked(0, page_count);
     spin_unlock_irqrestore(&pmm_lock, flags);
     return best;
 }
 
 /*
  * For a test (audit MM-8): the word-wise searches against a plain bit-by-
- * bit walk of the same bitmap, under one hold of the lock. True when the
+ * bit walk of the same bitmap, over the whole words around [first, first
+ * + pages) (a test's own block: over all of RAM the answers are decided
+ * by big free areas elsewhere), under one hold of the lock. True when the
  * largest run agrees and, for each of `counts`, the first fit agrees.
  */
-bool pmm_runs_agree_for_tests(const uint64_t *counts, size_t n)
+bool pmm_runs_agree_for_tests(phys_addr_t first, size_t pages, const uint64_t *counts,
+                              size_t n)
 {
+    uint64_t from = (first / PAGE_SIZE) & ~63ull;
+    uint64_t to = ALIGN_UP(first / PAGE_SIZE + pages, 64);
+    if (pages == 0 || to > ALIGN_UP(page_count, 64))
+        return false;
+    if (to > page_count)
+        to = page_count;
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-    bool agree = true;
     uint64_t best = 0, run = 0;
-    for (uint64_t page = 0; page < page_count; page++) {
+    for (uint64_t page = from; page < to; page++) {
         run = page_is_used(page) ? 0 : run + 1;
         if (run > best)
             best = run;
     }
-    agree = largest_run_locked() == best;
+    bool agree = largest_run_locked(from, to) == best;
+    /* Word by word too: a word whose longest run lies between used pages
+     * is decided by that middle run alone. */
+    for (uint64_t word = from; word < to && agree; word += 64) {
+        uint64_t end = word + 64 < to ? word + 64 : to, one = 0;
+        run = 0;
+        for (uint64_t page = word; page < end; page++) {
+            run = page_is_used(page) ? 0 : run + 1;
+            if (run > one)
+                one = run;
+        }
+        agree = largest_run_locked(word, end) == one;
+    }
     for (size_t i = 0; i < n && agree; i++) {
         uint64_t expect = UINT64_MAX;
         run = 0;
-        for (uint64_t page = 0; page < page_count && expect == UINT64_MAX; page++) {
+        for (uint64_t page = from; page < to && expect == UINT64_MAX; page++) {
             run = page_is_used(page) ? 0 : run + 1;
             if (run == counts[i])
                 expect = page + 1 - counts[i];
         }
-        agree = first_fit_locked(counts[i]) == expect;
+        agree = first_fit_locked(counts[i], from, to) == expect;
     }
     spin_unlock_irqrestore(&pmm_lock, flags);
     return agree;
