@@ -1516,9 +1516,14 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
  */
 static volatile int failed_reads;
 static volatile uint64_t failed_frame;
+static struct thread *failing_thread;
 
+/* Fails the reads of THIS test's thread only: another program reading
+ * meanwhile must not see an error. */
 static long fail_after_reading(void *frame_bytes, long read)
 {
+    if (thread_current() != failing_thread)
+        return read;
     __atomic_add_fetch(&failed_reads, 1, __ATOMIC_SEQ_CST);
     failed_frame = virt_to_phys(frame_bytes);
     return read > 0 ? -EIO : read;              /* the bytes stay in the frame */
@@ -1547,8 +1552,12 @@ KTEST(a_failed_page_read_is_wiped_and_not_read_again)
     page_cache_reclaim(SIZE_MAX);
     failed_reads = 0;
     failed_frame = 0;
+    failing_thread = thread_current();
     page_cache_set_read_hook_for_tests(fail_after_reading);
-    int fault = mapped == 0 ? process_handle_fault(p, at + 7 * PAGE_SIZE, false, false) : 0;
+    /* The file's last page: read on its own, straight into its frame (a
+     * window would be read through a buffer, K832). */
+    int fault = mapped == 0 ? process_handle_fault(p, at + (CACHE_PAGES - 1) * PAGE_SIZE,
+                                                   false, false) : 0;
     page_cache_set_read_hook_for_tests(NULL);
     /* The frame is free now; nothing of the file may be left in it. */
     bool wiped = failed_frame != 0;
@@ -1562,4 +1571,133 @@ KTEST(a_failed_page_read_is_wiped_and_not_read_again)
     KCHECK_EQ(fault, -EIO);
     KCHECK_EQ(failed_reads, 1);
     KCHECK(wiped);
+}
+
+/*
+ * K832: walking through a mapped file that is not cached reads it in
+ * growing windows - a handful of file system reads, not one per page -
+ * and every byte comes out right.
+ */
+static volatile int counted_reads;
+static struct thread *counting_thread;
+
+/* Counts the reads THIS test's thread makes (its faults fill the cache in
+ * this thread; other programs may read other files meanwhile). */
+static long count_reads(void *bytes, long read)
+{
+    (void)bytes;
+    if (thread_current() == counting_thread)
+        __atomic_add_fetch(&counted_reads, 1, __ATOMIC_SEQ_CST);
+    return read;
+}
+
+/* Map the cache file read-only, shared, anywhere; its address or 0. */
+static uintptr_t map_cache_file(struct process *p, struct vfs_file *f)
+{
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    return process_map(p, &rq, f, RIGHT_READ, &at) == 0 ? at : 0;
+}
+
+/* Every page of the mapping at `at` mapped, holding the file's bytes? */
+static bool mapping_reads_right(struct process *p, uintptr_t at)
+{
+    for (size_t n = 0; n < CACHE_PAGES; n++) {
+        phys_addr_t pa = PHYS_NULL;
+        if (!vmm_query(p->space, at + n * PAGE_SIZE, &pa, NULL))
+            return false;
+        const uint8_t *bytes = phys_to_virt(pa);
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            if (bytes[i] != cache_pattern(n * PAGE_SIZE + i))
+                return false;
+    }
+    return true;
+}
+
+KTEST(faults_read_a_mapped_file_ahead_in_growing_windows)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    uintptr_t at = map_cache_file(p, f);
+    page_cache_reclaim(SIZE_MAX);               /* nothing of it cached */
+    counted_reads = 0;
+    counting_thread = thread_current();
+    page_cache_set_read_hook_for_tests(count_reads);
+    int failed = 0;
+    for (size_t n = 0; at != 0 && n < CACHE_PAGES && failed == 0; n++)
+        failed = process_handle_fault(p, at + n * PAGE_SIZE, false, false);
+    page_cache_set_read_hook_for_tests(NULL);
+    bool right = at != 0 && mapping_reads_right(p, at);
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(at != 0);
+    KCHECK_EQ(failed, 0);
+    KCHECK(right);
+    /* Windows of 4, 8, 16, 32 and the last 4 pages: 5 reads (one per
+     * page would be 64). */
+    KCHECK(counted_reads <= 6);
+}
+
+/*
+ * K832: one fault maps the cached pages around it - its block of 16,
+ * aligned in the address space - and nothing outside that block.
+ */
+KTEST(a_fault_maps_the_cached_pages_around_it)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    /* A first mapping, wholly touched, keeps every page cached. */
+    uintptr_t first = map_cache_file(p, f);
+    int failed = 0;
+    for (size_t n = 0; first != 0 && n < CACHE_PAGES && failed == 0; n++)
+        failed = process_handle_fault(p, first + n * PAGE_SIZE, false, false);
+    uintptr_t second = map_cache_file(p, f);
+    int fault = second != 0 ? process_handle_fault(p, second + 20 * PAGE_SIZE, false, false)
+                            : -1;
+    /* The block is aligned in the ADDRESS space: where page 20 falls. */
+    uintptr_t block = ALIGN_DOWN(second + 20 * PAGE_SIZE, 16 * PAGE_SIZE);
+    size_t block_first = (block - second) / PAGE_SIZE;
+    size_t mapped_in_block = 0;
+    bool outside = false;
+    for (size_t n = 0; second != 0 && n < CACHE_PAGES; n++) {
+        bool present = vmm_query(p->space, second + n * PAGE_SIZE, NULL, NULL);
+        if (n >= block_first && n < block_first + 16)
+            mapped_in_block += present;
+        else
+            outside = outside || present;
+    }
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(first != 0 && second != 0);
+    KCHECK_EQ(failed, 0);
+    KCHECK_EQ(fault, 0);
+    KCHECK_EQ(mapped_in_block, 16);
+    KCHECK(!outside);
 }

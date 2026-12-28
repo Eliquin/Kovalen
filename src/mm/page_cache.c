@@ -119,6 +119,10 @@ struct page_cache {
      * (the log says it): set under registry_lock with the decision. */
     const char        *lost_reason;
     struct list_node   mappings;    /* struct vm_region, cache_node      */
+    /* Read-ahead for faults (K832, page_cache_fill): the page a fault in
+     * order would want next, and the window the last read took. */
+    uint64_t           ahead_next;
+    uint32_t           ahead_window;
 };
 
 static struct mutex registry_lock = MUTEX_INIT(registry_lock, "page caches");
@@ -515,6 +519,11 @@ static struct cache_page *page_get(struct page_cache *pc, uint64_t index, int *e
  */
 static int fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
 {
+    uint64_t file_pages = ALIGN_UP(pc->size, PAGE_SIZE) / PAGE_SIZE;
+    if (file_pages == 0)
+        return 0;
+    if (last >= file_pages)
+        last = file_pages - 1;          /* nothing past the file's end */
     size_t count = 1;
     while (count < FILL_RUN_PAGES && index + count <= last && page_find(pc, index + count) == NULL)
         count++;
@@ -528,6 +537,9 @@ static int fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
     if (buffer == NULL)
         return 0;                       /* (then page by page) */
     long n = vfs_pread_direct(pc->reader, at, buffer, bytes);
+    long (*hook)(void *, long) = __atomic_load_n(&page_read_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL)
+        n = hook(buffer, n);
     int err = 0;
     for (size_t i = 0; n > 0 && i < count; i++) {
         size_t from = i * PAGE_SIZE;
@@ -1273,6 +1285,19 @@ bool page_cache_has(struct page_cache *pc, uint64_t index)
     return here;
 }
 
+/*
+ * READ-AHEAD FOR FAULTS (K832). A program that walks through a mapped
+ * file faults page after page; reading each on its own costs one disk
+ * request per 4 KiB. So a fault that finds its page missing reads a
+ * window from it on, in ONE request (fill_run): FAULT_AHEAD_FIRST pages
+ * for a fault anywhere, and when a fault comes where the last window
+ * ended - the program reads in order - twice the last window, up to
+ * FILL_RUN_PAGES (128 KiB). A fault out of order starts small again.
+ * Linux grows its read-ahead window the same way (mm/readahead.c; read,
+ * not copied); its 128 KiB default is the same size.
+ */
+#define FAULT_AHEAD_FIRST 4
+
 int page_cache_fill(struct page_cache *pc, uint64_t index)
 {
     mutex_lock(&pc->lock);
@@ -1281,10 +1306,60 @@ int page_cache_fill(struct page_cache *pc, uint64_t index)
         err = -EIO;
     else if (index * PAGE_SIZE >= ALIGN_UP(pc->size, PAGE_SIZE))
         err = -EFAULT;
-    else if (page_get(pc, index, &err) == NULL)
+    if (err == 0 && page_find(pc, index) == NULL) {
+        uint32_t window = FAULT_AHEAD_FIRST;
+        if (index == pc->ahead_next && pc->ahead_window != 0)
+            window = pc->ahead_window * 2 < FILL_RUN_PAGES ? pc->ahead_window * 2
+                                                            : FILL_RUN_PAGES;
+        pc->ahead_window = window;
+        pc->ahead_next = index + window;
+        /* The file system's error is the fault's answer (one read, not
+         * a second try page by page); a window that was not read at all
+         * (one page, or no memory for the buffer) leaves it to page_get. */
+        int ahead = fill_run(pc, index, index + window - 1);
+        if (ahead < 0)
+            err = ahead == -ENOMEM ? -ENOMEM : -EIO;
+    }
+    if (err == 0 && page_get(pc, index, &err) == NULL)
         err = err == -ENOMEM ? -ENOMEM : -EIO;     /* as page_cache_fault says */
     mutex_unlock(&pc->lock);
     return err;
+}
+
+/*
+ * FAULT-AROUND (K832). Once a fault has mapped its page, the cached pages
+ * next to it - in the same aligned block of FAULT_AROUND_PAGES (64 KiB,
+ * one page table), inside the region and the file - are mapped too, the
+ * same way, so a program reading through a cached file faults once per
+ * block, not once per page. Only pages already cached: nothing is read
+ * for them. Nothing here can fail the fault: a neighbour that can't be
+ * mapped (a page table can't be had) just stays for its own fault.
+ * (Linux's fault-around, mm/filemap.c filemap_map_pages, maps 16 pages
+ * the same way; read, not copied.) Called with pc->lock held.
+ */
+#define FAULT_AROUND_PAGES 16
+
+static void map_around(struct page_cache *pc, struct vm_region *r, uintptr_t va,
+                       unsigned map_flags)
+{
+    uintptr_t block = ALIGN_DOWN(va, FAULT_AROUND_PAGES * PAGE_SIZE);
+    uintptr_t region_end = r->start + r->pages * PAGE_SIZE;
+    uint64_t file_pages = ALIGN_UP(pc->size, PAGE_SIZE) / PAGE_SIZE;
+    for (size_t i = 0; i < FAULT_AROUND_PAGES; i++) {
+        uintptr_t at = block + i * PAGE_SIZE;
+        if (at == va || at < r->start || at >= region_end)
+            continue;
+        uint64_t index = r->offset + (at - r->start) / PAGE_SIZE;
+        if (index >= file_pages)
+            break;                      /* the rest is past the file's end */
+        struct cache_page *cp = page_find(pc, index);
+        if (cp == NULL || vmm_query(r->space, at, NULL, NULL))
+            continue;                   /* not cached, or mapped already */
+        if (vmm_map_page(r->space, at, cp->frame, map_flags) < 0)
+            break;
+        cp->mapcount++;
+        process_memory_account(r->owner, 0, 1);
+    }
 }
 
 int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, bool write)
@@ -1351,6 +1426,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
         if (err == 0) {
             cp->mapcount++;
             process_memory_account(r->owner, 0, 1);
+            map_around(pc, r, va, map_flags);
         }
     }
     if (err == 0)
