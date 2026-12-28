@@ -682,6 +682,8 @@ int window_show_new(struct window *w, uint32_t request)
     return 0;
 }
 
+static void tell_front(const struct window *w);    /* K835, below */
+
 void window_destroy(struct window *w)
 {
     if (w == NULL || !w->used)
@@ -731,10 +733,29 @@ void window_destroy(struct window *w)
                 window_activate(stack[i]);
                 break;
             }
+    if (focused == NULL)
+        tell_front(NULL);               /* nothing in front now (K835) */
     bar_changed();
 }
 
 /* ---------------------------------------------------------- states -- */
+
+/*
+ * K835: tell the kernel which program the person is using, so it is the
+ * last one ended when RAM runs out (abi/process.h MEMORY BANDS). Only
+ * the screen's owner may say it; while the secure screen is on top the
+ * kernel refuses (-EPERM) and the old answer stands, which is harmless:
+ * it is only an order of choice. Sent only when it changes.
+ */
+static void tell_front(const struct window *w)
+{
+    static int64_t told = -1;
+    int64_t pid = w != NULL && w->client != NULL ? w->client->pid : 0;
+    if (pid == told)
+        return;
+    if (syscall2(SYS_PROCESS, PROCESS_SET_FRONT, pid) == 0)
+        told = pid;
+}
 
 static void set_focus(struct window *w)
 {
@@ -745,6 +766,7 @@ static void set_focus(struct window *w)
         window_damage(focused);
     }
     focused = w;
+    tell_front(w);
     if (w != NULL) {
         send_state(w, WM_EV_FOCUS, true);
         window_damage(w);

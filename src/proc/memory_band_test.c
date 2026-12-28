@@ -114,19 +114,21 @@ KTEST(out_of_memory_ends_the_background_band_first_and_the_front_app_last)
  */
 KTEST(memory_bands_follow_their_owner_and_agents_only_lower_them)
 {
+    /* An agent belongs to a real account: the test account (the picker
+     * is not called here, so its other programs don't matter). */
     uint32_t agent = 0;
-    KCHECK_EQ(agent_create("ktband", BAND_UID, UID_ROOT, &agent), 0);
-    struct process *p = start_as(BAND_UID, 0);
-    struct process *by_agent = start_as(BAND_UID, agent);
+    KCHECK_EQ(agent_create("ktband", UID_USER, UID_ROOT, &agent), 0);
+    struct process *p = start_as(UID_USER, 0);
+    struct process *by_agent = start_as(UID_USER, agent);
     int64_t pid = p != NULL ? process_pid(p) : 0;
 
-    int stranger = process_set_memory_band(stand_in(BAND_UID + 1, 0), pid, MEMORY_BAND_BACKGROUND);
-    int as_system = process_set_memory_band(stand_in(BAND_UID, 0), pid, MEMORY_BAND_SYSTEM);
-    int as_front = process_set_memory_band(stand_in(BAND_UID, 0), pid, MEMORY_BAND_FRONT);
-    int lower = process_set_memory_band(stand_in(BAND_UID, agent), pid, MEMORY_BAND_BACKGROUND);
+    int stranger = process_set_memory_band(stand_in(UID_USER + 1, 0), pid, MEMORY_BAND_BACKGROUND);
+    int as_system = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_SYSTEM);
+    int as_front = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_FRONT);
+    int lower = process_set_memory_band(stand_in(UID_USER, agent), pid, MEMORY_BAND_BACKGROUND);
     unsigned lowered = p != NULL ? process_memory_band(p) : 99;
-    int raise = process_set_memory_band(stand_in(BAND_UID, agent), pid, MEMORY_BAND_APPS);
-    int person = process_set_memory_band(stand_in(BAND_UID, 0), pid, MEMORY_BAND_APPS);
+    int raise = process_set_memory_band(stand_in(UID_USER, agent), pid, MEMORY_BAND_APPS);
+    int person = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_APPS);
     unsigned raised = p != NULL ? process_memory_band(p) : 99;
     int root = process_set_memory_band(stand_in(UID_ROOT, 0), pid, MEMORY_BAND_BACKGROUND);
     int missing = process_set_memory_band(stand_in(UID_ROOT, 0), 0x7ffffff0, MEMORY_BAND_APPS);
