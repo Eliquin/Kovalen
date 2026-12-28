@@ -104,3 +104,19 @@ An agent that had not seen the plan reviewed `31461ab^..fac3085` (src only). Eac
 | - | the aligned page scan starts at word 0 with interrupts off | true, minor | K842 |
 
 The review found the rwsem, the parallel fault paths, the lazy shared memory, the batched TLB flush and K827-K829 correct.
+
+### mm design item K832 (read-ahead and fault-around)
+
+- A fault that finds its page missing reads a window, in one request:
+  4 pages, doubling to 32 (128 KiB) while the faults come in order. Only
+  for files on a device; a RAM file system's pages are copied one by one.
+- After mapping its page, a fault maps the cached pages of its 16-page
+  block (one page table).
+- Tests: faults_read_a_mapped_file_ahead_in_growing_windows (a file on the
+  test disk: 5 requests, not 64), a_fault_maps_the_cached_pages_around_it,
+  a_ram_file_is_not_read_ahead; each mutation-checked (the window off;
+  fault-around off; windows on RAM files).
+- Folder runs: 4 CPUs (mm, proc, sync, fs, lib) 868/868; 1 CPU (mm, proc,
+  sync) 559/560, the one failure the desktop's frame test (K844), which
+  passed 4/4 when rerun.
+- Benchmark: PERFORMANCE.md (cached walk -34 %).

@@ -73,6 +73,7 @@ results: build/bench/mm-before, build/bench/mm-after (not in git).
 | mm.kheap/kmalloc_free_4k (K838, 5 boots) | 10.2 us | 4.51 us | -55.8 % |
 | mm.kheap/kmalloc_free_8k (K838, 5 boots) | 15.0 us | 8.08 us | -46.1 % |
 | mm.fault/anon_fault_4_threads (K831, 5 boots) | 54.5k faults/s | 96.3k faults/s | +76.5 % |
+| mm.fault/file_walk_cached (K832, 5 boots) | 273.8 us | 179.9 us | -34.3 % |
 
 Every other heap row the same within the noise. Not measured on the Legion.
 
@@ -83,3 +84,16 @@ in QEMU (96k against 213k a second): the lock is no longer the limit,
 and what remains (the address space's page-table spinlock, the frame
 allocator, TCG itself) needs a real machine to judge. Not measured on
 the Legion.
+
+K832 (read-ahead and fault-around): a 64-page cached file is walked in
+180 us instead of 274 us, with 4 faults instead of 64 (better, outside
+the noise). The cold walk is on /tmp, a RAM file system, where read-ahead
+is off by design (a window there only adds a second copy; the first
+version, with windows on RAM files too, made the walk 1.2 -> 1.5 ms, which
+is why they were turned off). The cold row stays "the same within the
+noise" over four runs of 5 boots, but its median came out 14-31 % higher
+each time; the fault-around block lookups (15 hash lookups per fault, all
+misses on a RAM file) are the only new work on that path. To be judged
+on the Legion with a file on the NVMe, where read-ahead saves 59 of 64
+disk requests (test faults_read_a_mapped_file_ahead_in_growing_windows).
+Not measured on the Legion.
