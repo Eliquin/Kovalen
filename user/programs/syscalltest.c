@@ -1683,6 +1683,22 @@ static void test_rgroups(void)
     EXPECT(handle_close(g), 0);
 }
 
+/* K835: a program's memory band, and the front app (only the screen's
+ * owner may name it; this program owns no screen). */
+static void test_memory_bands(void)
+{
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_BACKGROUND), 0);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_APPS), 0);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_SYSTEM), -EINVAL);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_FRONT), -EINVAL);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, 4), -EINVAL);
+    EXPECT(syscall4(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_APPS, 1), -EINVAL);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 1, MEMORY_BAND_BACKGROUND), -EPERM);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 999999, MEMORY_BAND_BACKGROUND), -ESRCH);
+    EXPECT(syscall2(SYS_PROCESS, PROCESS_SET_FRONT, getpid()), -EPERM);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_SET_FRONT, 0, 1), -EINVAL);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1761,6 +1777,7 @@ int main(int argc, char **argv)
     test_pipes_and_signals();
     test_memory();
     test_rgroups();
+    test_memory_bands();
     test_port_attach();
     test_hwinfo();
     test_audio_streams();
