@@ -305,3 +305,12 @@ Checked by the review and found sound: park, flush, compress and finish
 order (no lost write through a stale TLB entry), the compressor against
 unmap, exit and mprotect, the lock order, the handle encoding, the two
 new system call ops.
+
+Mutations of the review fixes, each caught: RAM given back counted
+gross (the program test), the slot not wiped (the wiped-slot test),
+protected services compressed (the protected test), the copy path not
+ending the program (same test), the count after finish again (the
+certain race test: "assertion failed: was > 0"; with random timing
+alone the churn test did not hit that window in 3 runs, hence the
+test-only switch that brings a page back at once).
+
