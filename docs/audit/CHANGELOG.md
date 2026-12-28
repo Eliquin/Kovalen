@@ -34,3 +34,20 @@ src/proc test before MM-7/MM-8 (513/517: the four on-touch tests then
 fixed, 16/16 twice); after MM-7/MM-8 every src/mm test (79/79) and the
 memory statistics, Task Manager, reserve and on-touch tests (16/16). The
 full `make test` has not run yet.
+
+### Review of the fixes (MMR-1..6)
+
+| Item | Change | Test | Fails without the fix |
+|---|---|---|---|
+| MMR-1 | table refusals by the process's or group's limit are -EDQUOT | page_tables_are_charged_to_the_program_and_its_group | yes (-12 instead of -122) |
+| MMR-2 | process 1 at its own limit ends nobody | process_one_at_its_own_limit_waits_and_ends_nobody | yes (the bystander was ended) |
+| MMR-3 | tables marked backed | the table test's unbacked check | yes |
+| MMR-4 | make_room writes back pages dirty only in a mapping | making_room_writes_back_pages_dirty_only_in_a_mapping | yes (-ENOMEM) |
+| MMR-5 | pmm_total_pages atomic | none (no visible effect) | - |
+| MMR-6 | vmm.h account contract | doc only | - |
+
+When MMR-1, 2, 3 and 4 were broken together, the table test failed only on
+MMR-3's check, not on MMR-1's. MMR-1 broken alone was caught. Why the
+combined run returned -EDQUOT was not found out.
+The run of every src/mm and src/proc test on 51ebfcc (before these):
+518/519, the one failure the known K823 (a fuzz run hanging at start).
