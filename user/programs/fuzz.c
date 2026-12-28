@@ -416,6 +416,14 @@ static void remove_new_in_tmp(void)
     }
 }
 
+/* K823: SYS_PORT_RECEIVE_WHO came after this program and slipped past
+ * the zero timeout SYS_PORT_RECEIVE gets - a random timeout on the
+ * fuzzer's own port then waited for ever, now and then. A new system
+ * call must be looked at here first: can it wait, end the run, or touch
+ * something outside the program? Give it its rule in main()'s switch,
+ * then raise this number. */
+_Static_assert(SYS_COUNT == 100, "a new system call: give it its rule in main() first");
+
 int main(int argc, char **argv)
 {
     uint64_t seed = argc > 1 ? number(argv[1]) : uptime_ms() * 2654435761u;
@@ -456,7 +464,8 @@ int main(int argc, char **argv)
         case SYS_TERMINAL_WRITE: a[2] &= 3; break;
         case SYS_SLEEP:          a[0] = below(3); break;
         case SYS_WAIT:           a[2] |= WAIT_NO_HANG; break;
-        case SYS_PORT_RECEIVE:   a[4] = 0; break;
+        case SYS_PORT_RECEIVE:                       /* and its _WHO form (K823: */
+        case SYS_PORT_RECEIVE_WHO: a[4] = 0; break;  /* without it, a wait forever) */
         case SYS_INPUT_READ:     a[3] = 0; break;
         case SYS_HANDLE_WAIT:    a[2] = 0; break;
         case SYS_LOGIN:          a[0] = a[0] == LOGIN_LOGOUT ? LOGIN_INFO : a[0]; break;
