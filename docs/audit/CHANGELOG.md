@@ -120,3 +120,38 @@ The review found the rwsem, the parallel fault paths, the lazy shared memory, th
   sync) 559/560, the one failure the desktop's frame test (K844), which
   passed 4/4 when rerun.
 - Benchmark: PERFORMANCE.md (cached walk -34 %).
+
+### mm design items K833 and K834 (aging across files; the memory keeper)
+
+- K833: every cached page is on one of two global lists (inactive and
+  active) under one spinlock. A use (a fault that maps the page, or a
+  read that doesn't just go on where the last stopped) counts; a page
+  used twice moves to the active list when reclaim meets it. Reclaim
+  walks the lists across all files and only TRIES each cache's lock.
+- K834: the "memory keeper" kernel thread gives back clean unmapped
+  cache when free RAM falls below a low mark (reserve + max(RAM/256,
+  1 MiB)), up to a high mark (low + the same). The marks and the pages
+  given back early (by the thread) and late (inside an allocation) are
+  in struct memory_stats and in `mem`.
+- Tests: reclaim_keeps_pages_used_twice_over_newer_pages_used_once,
+  the_memory_keeper_gives_back_cache_below_the_low_mark, each mutation-
+  checked (no second chance; a keeper that gives nothing back).
+- Fresh review (one agent, code only), checked against the code:
+
+| # | Finding | Verdict | Done |
+|---|---|---|---|
+| 1 | a small file read whole again counts as used once (only the page number was compared) | true | a read is a new use unless it goes on where the last stopped; test a_small_file_read_whole_twice_outlives_a_newer_one_read_once (mutation caught) |
+| 2 | the keeper is woken for every page taken while nothing is left to give | true | no wake within 1 s of a futile run; test the_memory_keeper_is_not_woken_again_while_nothing_is_left (mutation caught) |
+| 3 | one reclaim call can walk every cached page twice under registry_lock | true | at most 32 pages looked at per page asked for |
+| 4 | a busy cache's page loses its use on a skip | true, minor | the use is put back when the cache's lock is busy |
+| 5 | the K833 test could take A's pages after B's in the same call | true (depends on what else is cached) | the test reclaims one page per call |
+| 6 | the keeper test assumes free RAM stays steady | true but harmless | none |
+
+  The review found the cache lifetime (destroy against a reclaimer
+  holding the trylock), the lock order, the counts, the flush order and
+  the wait-queue use correct. It is noted that mapped pages' use isn't
+  seen (K845).
+- Folder runs before the review fixes: 4 CPUs (mm, proc, sync, fs, lib,
+  block) 925/925; 1 CPU (mm, proc, sync) 563/563. Not measured on the
+  Legion; no benchmark (the change is about which pages go, not speed;
+  the per-hit cost is one atomic store).
