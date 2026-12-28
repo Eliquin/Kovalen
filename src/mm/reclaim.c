@@ -57,6 +57,7 @@ size_t reclaim_pools(void)
 static size_t low_mark, high_mark;          /* pages; set once at boot   */
 static size_t default_low, default_high;
 static uint64_t background_runs, background_pages, direct_pages;
+static uint64_t wakes;                      /* under keeper_lock          */
 static struct spinlock keeper_lock = SPINLOCK_INIT("memory keeper");
 static struct wait_queue keeper_queue = WAIT_QUEUE_INIT(keeper_queue, "memory keeper");
 static bool keeper_woken;                   /* under keeper_lock          */
@@ -64,7 +65,8 @@ static bool keeper_running;
 /* When a run last found nothing clean to give back (ms; 0 none): RAM full
  * of programs' pages. The next wake-up is then left for the 1 s poll -
  * else every page a program takes would start another walk for nothing. */
-static uint64_t futile_at;                  /* the keeper thread's own   */
+static uint64_t futile_at;                  /* written by the keeper only;
+                                             * read by reclaim_note_taken */
 
 /* At most this many pages per step: the locks are let go between steps,
  * so a program's fault never waits behind a long walk. */
@@ -75,9 +77,16 @@ void reclaim_note_taken(void)
     if (!__atomic_load_n(&keeper_running, __ATOMIC_ACQUIRE) ||
         pmm_free_pages_now() >= __atomic_load_n(&low_mark, __ATOMIC_RELAXED))
         return;
+    /* Its last run found nothing to give back less than a second ago: RAM
+     * is full of programs' pages, and the 1 s poll will look again. No
+     * wake-up (and no context switch) for every page taken meanwhile. */
+    uint64_t futile = __atomic_load_n(&futile_at, __ATOMIC_RELAXED);
+    if (futile != 0 && timer_uptime_ms() - futile < 1000)
+        return;
     uint64_t flags = spin_lock_irqsave(&keeper_lock);
     if (!keeper_woken) {
         keeper_woken = true;
+        wakes++;
         wait_queue_wake_one(&keeper_queue);
     }
     spin_unlock_irqrestore(&keeper_lock, flags);
@@ -117,7 +126,8 @@ static int keeper_main(void *unused)
         spin_unlock_irqrestore(&keeper_lock, flags);
         if (futile_at != 0 && timer_uptime_ms() - futile_at < 1000)
             continue;
-        futile_at = keep_free_memory() ? 0 : timer_uptime_ms();
+        __atomic_store_n(&futile_at, keep_free_memory() ? 0 : timer_uptime_ms(),
+                         __ATOMIC_RELAXED);
     }
     return 0;                           /* (never: it runs until power-off) */
 }
@@ -129,6 +139,7 @@ void reclaim_get_stats(struct reclaim_stats *out)
     out->background_runs = __atomic_load_n(&background_runs, __ATOMIC_RELAXED);
     out->background_pages = __atomic_load_n(&background_pages, __ATOMIC_RELAXED);
     out->direct_pages = __atomic_load_n(&direct_pages, __ATOMIC_RELAXED);
+    out->wakes = __atomic_load_n(&wakes, __ATOMIC_RELAXED);
 }
 
 void reclaim_set_marks_for_tests(size_t low, size_t high)
@@ -136,6 +147,7 @@ void reclaim_set_marks_for_tests(size_t low, size_t high)
     KASSERT(low <= high);
     __atomic_store_n(&high_mark, low == 0 ? default_high : high, __ATOMIC_RELAXED);
     __atomic_store_n(&low_mark, low == 0 ? default_low : low, __ATOMIC_RELAXED);
+    __atomic_store_n(&futile_at, 0, __ATOMIC_RELAXED);     /* (a new start) */
     reclaim_note_taken();
 }
 

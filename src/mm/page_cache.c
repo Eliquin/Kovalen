@@ -158,8 +158,8 @@ struct page_cache {
      * order would want next, and the window the last read took. */
     uint64_t           ahead_next;
     uint32_t           ahead_window;
-    /* The last page a read() used (K833, page_used): UINT64_MAX none. */
-    uint64_t           last_read_page;
+    /* Where the last read() stopped (K833, page_used): UINT64_MAX none. */
+    uint64_t           last_read_end;
 };
 
 static struct mutex registry_lock = MUTEX_INIT(registry_lock, "page caches");
@@ -782,7 +782,7 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
     fresh->references = 1;
     mutex_init(&fresh->lock, "page cache");
     list_init(&fresh->lru);
-    fresh->last_read_page = UINT64_MAX;
+    fresh->last_read_end = UINT64_MAX;
     list_init(&fresh->mappings);
     list_node_init(&fresh->registry_node);
     list_node_init(&fresh->idle_node);
@@ -955,8 +955,11 @@ void page_cache_put(struct page_cache *pc)
         trim_idle_locked(&gone);
     }
     mutex_unlock(&registry_lock);
-    /* Off the registry: nobody can find them any more (reclaim walks the
-     * registry under its lock), so they are ours alone. */
+    /* Off the registry: nobody can find them any more, so they are ours
+     * alone - but for reclaim, which reaches their pages through the age
+     * lists and only ever TRIES their lock: destroy takes it before it
+     * frees a page, and frees the cache only once every page is off the
+     * lists (AGING ACROSS FILES). */
     destroy_all(&gone);
     if (retry) {
         if (!pc->swap_tried) {
@@ -1060,13 +1063,15 @@ long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_
         struct cache_page *cp = page_get(pc, index, &err);
         if (cp == NULL)
             break;
-        /* One use per page however it is read: a program reading a page
-         * in small pieces would otherwise "use" it again with each piece
-         * (Linux keeps the previous read's position for the same reason,
-         * mm/filemap.c). */
-        if (index != pc->last_read_page)
+        /* One use per page however it is read: a read that only goes on
+         * where the last one stopped, inside the same page, is the same
+         * use (a program reading a page in small pieces would otherwise
+         * "use" it again with each piece). A read that starts anywhere
+         * else - a small file read whole again, from 0 - is a new use.
+         * Linux keeps the previous read's position for the same reason
+         * (mm/filemap.c). */
+        if (!(at == pc->last_read_end && at % PAGE_SIZE != 0))
             page_used(cp);
-        pc->last_read_page = index;
         size_t in_page = PAGE_SIZE - (size_t)(at % PAGE_SIZE);
         size_t n = size - (size_t)done;
         if (n > in_page)
@@ -1076,6 +1081,7 @@ long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_
         memcpy((uint8_t *)buffer + done, (const uint8_t *)phys_to_virt(cp->frame) +
                at % PAGE_SIZE, n);
         done += (long)n;
+        pc->last_read_end = at + n;
     }
     mutex_unlock(&pc->lock);
     return done > 0 || err == 0 ? done : err;
@@ -1636,6 +1642,10 @@ static void age_balance_locked(bool refill)
     }
 }
 
+/* Pages one reclaim call looks at, at most, for each page it is asked for
+ * (and AGE_CHUNK more). */
+#define RECLAIM_LOOK 32
+
 /* One reclaim walk's state: the cache whose lock it holds, and the mapped
  * pages of that cache waiting for their flush. */
 struct reclaim_walk {
@@ -1676,7 +1686,8 @@ static struct cache_page *walk_next(struct reclaim_walk *w)
         struct cache_page *cp = list_entry(inactive_list.next, struct cache_page, age_node);
         list_remove(&cp->age_node);
         found = WALK_SKIP;
-        if (__atomic_exchange_n(&cp->referenced, 0, __ATOMIC_RELAXED) >= 2) {
+        uint8_t uses = __atomic_exchange_n(&cp->referenced, 0, __ATOMIC_RELAXED);
+        if (uses >= 2) {
             cp->active = true;          /* a second chance */
             inactive_count--;
             active_count++;
@@ -1691,6 +1702,10 @@ static struct cache_page *walk_next(struct reclaim_walk *w)
                 prev = w->held;
                 w->held = cp->owner;
                 found = cp;
+            } else if (uses > 0) {
+                /* Its cache is busy: it keeps the use it had (a lock taken
+                 * elsewhere is no reason to age the page). */
+                __atomic_store_n(&cp->referenced, uses, __ATOMIC_RELAXED);
             }
         }
     }
@@ -1715,10 +1730,15 @@ static size_t reclaim_locked(size_t want, bool mapped)
     struct reclaim_walk w = { .held = NULL, .batch = { .count = 0 } };
     for (int pass = 0; pass < (mapped ? 2 : 1) && freed < want; pass++) {
         /* Each page can be looked at twice: once moved to the active list,
-         * once more when it comes back. */
+         * once more when it comes back - but never more than RECLAIM_LOOK
+         * pages for each one asked for: registry_lock is held throughout,
+         * and with most pages mapped or dirty a full walk would be every
+         * cached page twice (the caller asks again for more). */
         spin_lock(&age_lock);
         size_t budget = 2 * (inactive_count + active_count);
         spin_unlock(&age_lock);
+        if (want <= SIZE_MAX / RECLAIM_LOOK && budget > want * RECLAIM_LOOK + AGE_CHUNK)
+            budget = want * RECLAIM_LOOK + AGE_CHUNK;
         while (freed < want && budget-- > 0) {
             struct cache_page *cp = walk_next(&w);
             if (cp == WALK_EMPTY)

@@ -93,6 +93,7 @@ struct reclaim_stats {
     uint64_t background_runs;   /* times the thread found free < low      */
     uint64_t background_pages;  /* pages it gave back                     */
     uint64_t direct_pages;      /* pages given back inside an allocation  */
+    uint64_t wakes;             /* times the thread was woken (not polls) */
 };
 void reclaim_get_stats(struct reclaim_stats *out);
 

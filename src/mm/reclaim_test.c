@@ -390,8 +390,10 @@ KTEST(reclaim_keeps_pages_used_twice_over_newer_pages_used_once)
                 read_through(a, AGE_PAGES) && read_through(b, AGE_PAGES);
     KCHECK(read);
     size_t a_before = read ? resident(a) : 0, b_before = read ? resident(b) : 0;
-    for (int round = 0; read && round < 4096 && resident(b) > 0; round++)
-        if (page_cache_reclaim(16) == 0)
+    /* One page per call, so the walk stops the moment B is gone (pages
+     * after B - A's among them, once moved back - are not reached). */
+    for (int round = 0; read && round < 65536 && resident(b) > 0; round++)
+        if (page_cache_reclaim(1) == 0)
             break;
     size_t a_after = read ? resident(a) : 0, b_after = read ? resident(b) : 0;
     if (a != NULL) {
@@ -442,4 +444,68 @@ KTEST(the_memory_keeper_gives_back_cache_below_the_low_mark)
     /* Back to the boot marks: above the reserve, in order. */
     KCHECK(after.low_mark > USER_MEMORY_RESERVE_PAGES);
     KCHECK(after.high_mark > after.low_mark);
+}
+
+/*
+ * Review of K833: a small file read whole again and again starts each
+ * read on the page the last one used - and was counted as used once,
+ * so it went before a newer file read only once. A read that starts
+ * anywhere but where the last one stopped is a new use.
+ */
+KTEST(a_small_file_read_whole_twice_outlives_a_newer_one_read_once)
+{
+    if (vfs_mounted_at("/disk") == NULL)
+        return;                         /* no test disk on this machine */
+    struct vfs_file *a = disk_file("/disk/ktage-s.tmp", 1);
+    struct vfs_file *b = disk_file("/disk/ktage-t.tmp", 8);
+    KCHECK(a != NULL && b != NULL);
+    bool read = a != NULL && b != NULL && read_through(a, 1) && read_through(a, 1) &&
+                read_through(b, 8);
+    KCHECK(read);
+    for (int round = 0; read && round < 65536 && resident(b) > 0; round++)
+        if (page_cache_reclaim(1) == 0)
+            break;
+    size_t a_after = read ? resident(a) : 0, b_after = read ? resident(b) : 0;
+    if (a != NULL) {
+        vfs_close(a);
+        vfs_unlink("/disk/ktage-s.tmp");
+    }
+    if (b != NULL) {
+        vfs_close(b);
+        vfs_unlink("/disk/ktage-t.tmp");
+    }
+    KCHECK_EQ(b_after, 0);
+    KCHECK_EQ(a_after, 1);
+}
+
+/*
+ * Review of K834: with nothing clean left to give back (RAM full of
+ * programs' pages), the memory keeper was still woken for every page a
+ * program took. After a run that gave back nothing, a second passes
+ * before it is woken again. (Marks above all RAM: nothing can reach
+ * them, so the run ends with nothing more to give.)
+ */
+KTEST(the_memory_keeper_is_not_woken_again_while_nothing_is_left)
+{
+    struct reclaim_stats before, after;
+    reclaim_get_stats(&before);
+    size_t all = (size_t)pmm_total_pages();
+    reclaim_set_marks_for_tests(all, all);
+    /* Wait for the run to end with nothing more to give (each step gives
+     * nothing twice in a row at the end: the runs counter moves once). */
+    uint64_t pages = before.background_pages;
+    for (int waited = 0; waited < 300; waited++) {
+        thread_sleep_ms(10);
+        reclaim_get_stats(&after);
+        if (after.background_runs > before.background_runs && after.background_pages == pages)
+            break;
+        pages = after.background_pages;
+    }
+    thread_sleep_ms(20);
+    reclaim_get_stats(&before);
+    for (int i = 0; i < 100; i++)
+        reclaim_note_taken();
+    reclaim_get_stats(&after);
+    reclaim_set_marks_for_tests(0, 0);
+    KCHECK_EQ(after.wakes, before.wakes);
 }
