@@ -88,3 +88,19 @@ The first K838 folder run panicked in mm_stress (the medium table's pages were a
 src/mm, src/proc, src/sync, src/session, src/lib on 4 CPUs: 720/720;
 src/mm, src/proc, src/sync on 1 CPU: 556/556.
 
+
+### Fresh review of the mm debt fixes (K824-K831, K837, K838)
+
+An agent that had not seen the plan reviewed `31461ab^..fac3085` (src only). Each claim checked against the code:
+
+| # | Claim | Verdict | Action |
+|---|---|---|---|
+| 1 | a 1-8 KiB kmalloc fails when no 32 KiB aligned run is free (no fallback) | true | falls back to a large block; test kheap_medium_sizes_fall_back_when_no_span_can_be_had (mutation caught) |
+| 2 | 1-8 KiB blocks lost their guard page | true, a hardening trade-off | K841 |
+| 3 | a half-read page and two private-copy failure paths freed unwiped | true | wiped; test a_failed_page_read_is_wiped_and_not_read_again (mutation caught; the copy paths can't be failed from a test) |
+| 4 | futex keys, file mapping lists, range checks take the memory lock to write | true | read; covered by faults_of_one_program_run_side_by_side (mutation caught) |
+| 5 | a failing page is read three times per fault | true | the unlocked read's error is the answer; same test (mutation caught) |
+| 6 | batched reclaim leaves empty page tables charged | true, bounded | K843 |
+| - | the aligned page scan starts at word 0 with interrupts off | true, minor | K842 |
+
+The review found the rwsem, the parallel fault paths, the lazy shared memory, the batched TLB flush and K827-K829 correct.
