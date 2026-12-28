@@ -181,7 +181,8 @@ struct stats_compressed_process {
 };
 struct stats_compressed {
     uint64_t pages_bytes;       /* program memory held compressed            */
-    uint64_t stored_bytes;      /* ...compressed to this many bytes          */
+    uint64_t stored_bytes;      /* ...compressed to this many bytes (root
+                                 * only, else 0: it measures compressibility) */
     uint64_t pool_bytes;        /* RAM the pool takes for it                 */
     uint64_t zero_bytes;        /* of pages_bytes, all-zero pages (no pool)  */
     uint64_t counted_bytes;     /* added to what may still be promised       */

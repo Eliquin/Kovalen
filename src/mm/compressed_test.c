@@ -668,3 +668,26 @@ KTEST(protected_services_are_never_compressed_and_damage_ends_the_program)
     KCHECK_EQ(kill_code, EXIT_CRASHED(14));
     KCHECK(code != 0 && code != 3 && code != -99999);
 }
+
+/* Review K851-1, made certain: a page brought back the very moment its
+ * entry says "compressed" - before the compressor's next line - leaves
+ * the program's count right (it was counted first; below 0 would trip
+ * the assertion in bring_back) and its memory intact. */
+KTEST(a_page_brought_back_the_moment_it_is_compressed_keeps_the_count)
+{
+    struct cold_run run = { 0 };
+    cold_start(&run, "64");
+    size_t compressed_after = 1;
+    if (run.ready) {
+        process_compress_cold(run.p, SIZE_MAX, false);
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        process_compress_race_for_tests(true);
+        process_compress_cold(run.p, SIZE_MAX, false);
+        process_compress_race_for_tests(false);
+        compressed_after = __atomic_load_n(&run.p->compressed_pages, __ATOMIC_RELAXED);
+    }
+    int code = cold_finish(&run);
+    KCHECK(run.ready);
+    KCHECK_EQ(compressed_after, 0);     /* each came back at once */
+    KCHECK_EQ(code, 0);
+}

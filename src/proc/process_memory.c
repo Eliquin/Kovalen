@@ -324,6 +324,16 @@ static bool compressible(const struct vm_region *r)
            (r->charged || r->on_touch) && r->prot != MEMORY_NONE;
 }
 
+/* Tests only: bring each page back the moment it is compressed, as a
+ * thread of the program racing the compressor would (review K851-1). */
+static bool bring_back_at_once_for_tests;
+static int bring_back(struct process *p, struct vm_region *r, uintptr_t va);
+
+void process_compress_race_for_tests(bool on)
+{
+    __atomic_store_n(&bring_back_at_once_for_tests, on, __ATOMIC_RELEASE);
+}
+
 /* Compress what vmm_park_scan parked: each page whose copy is stored
  * gives its frame back; the others are mapped again. *stop is set when
  * the pool is full (or has no page): the rest are mapped again too. */
@@ -344,6 +354,8 @@ static size_t compress_parked(struct process *p, struct vm_region *r,
             process_memory_account(p, -1, -1);
             user_memory_backed(-1);
             if (vmm_park_finish(r->space, list[i].va, list[i].frame, handle) == 0) {
+                if (__atomic_load_n(&bring_back_at_once_for_tests, __ATOMIC_ACQUIRE))
+                    (void)bring_back(p, r, list[i].va);
                 pmm_free_page(list[i].frame);
                 freed++;
             } else {

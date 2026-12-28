@@ -283,3 +283,25 @@ Mutations, each caught by a failing check:
 Benchmark (KBENCH mm_compressed, QEMU, 3 boots): compress a text page
 17-27 us, a zero page 2.5-4.3 us, decompress 4.5-8.7 us, park +
 compress + bring back 24-44 us. QEMU only; not on the Legion.
+
+Fresh review (read-only agent), verdicts:
+
+| # | Claim | Verdict |
+|---|-------|---------|
+| 1 | The per-program compressed count could wrap: the entry said "compressed" before the count went up, and a fault could bring it back in between | True; fixed (counted first, undone if finish loses), and asserted never below 0 |
+| 2 | "Freed" counted every stored page, not the RAM given back less the pool pages taken | True; fixed (net of pool growth) |
+| 3 | Compressibility side channel and copies left in the pool | True; fixed: freed slots wiped, compressed byte counts root only, securityk and the account service never compressed |
+| 4 | A damaged page: wrong message; a system call's copy didn't end the program; a log line per touch | True; fixed (the program is ended once, said once, right message) |
+| 5 | The strict switch left no record | True; fixed (a log line with who) |
+| 6 | Bringing back clears a page LZ4 then overwrites | True, minor; kept: user_page_alloc's reclaim on shortage is wanted there (about 1 us in 4.5-8.7) |
+| 7 | Bring-back giving up after 8 rounds failed a debugger write with -EFAULT | True; fixed (-EAGAIN, retried) |
+| 8 | Programs past 256 per band never compressed | Wrong: there are never more than 256 programs (PROCESS_LIST_MAX) |
+| 9 | Pages written only by the kernel look cold | True but harmless (debugger writes) |
+| 10 | The keeper warned programs before compression had a second look | True; fixed (a hard pass first when below the low mark) |
+| 11 | Exact-match compares on pending entries are brittle | True, low risk: nothing sets bits in a not-present entry; kept |
+| T | No concurrency test; tests raced the keeper | True; fixed: a program writing while compressed hundreds of times (no write lost), tests now take the compressor's lock |
+
+Checked by the review and found sound: park, flush, compress and finish
+order (no lost write through a stale TLB entry), the compressor against
+unmap, exit and mprotect, the lock order, the handle encoding, the two
+new system call ops.

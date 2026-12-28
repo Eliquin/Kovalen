@@ -982,6 +982,8 @@ void process_memory_account(struct process *p, int64_t private_delta, int64_t ma
 #define PROCESS_COLD_MS 250
 size_t process_compress_cold(struct process *p, size_t want, bool hard);
 size_t process_compress_cold_locked(struct process *p, size_t want, bool hard);
+/* Tests only: each page is brought back the moment it is compressed. */
+void process_compress_race_for_tests(bool on);
 /* The same over every program, background band first, the front app last
  * (K835's order); one caller at a time (the others wait). Thread context,
  * no spinlock held; the caller may hold its own memory_lock. */
