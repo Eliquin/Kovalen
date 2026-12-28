@@ -621,6 +621,13 @@ void process_unclaim_collect(struct process *p);
  * user mode, even if it's waiting for something - SIGKILL, which no
  * handler can catch. 0 or -ESRCH (finished). */
 int  process_kill(struct process *p);
+/* Print each of p's threads: its state, the wait queue it sleeps on, the
+ * system call it is in (number, first arguments, where in the program)
+ * and, if it is not running, its kernel call chain. For a program that
+ * hangs - a test prints it at its time-out, before the kill (K823). A
+ * thread that starts running during the walk may show a chain that is
+ * already out of date; nothing is changed. */
+void process_report_threads(struct process *p);
 /* The same, ending it with `code` (EXIT_OUT_OF_MEMORY from mm/fault.c) -
  * unless a kill is already pending, whose reason is kept. 0, -ESRCH, or
  * -EPERM for process 1 (only the kernel's end). */

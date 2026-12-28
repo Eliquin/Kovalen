@@ -30,6 +30,7 @@
 #include "proc/shm.h"
 #include "sched/thread.h"
 #include "arch/x86_64/idt.h"
+#include "arch/x86_64/stacktrace.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/user_mode.h"
 #include "mm/vmm.h"
@@ -959,6 +960,42 @@ int process_kill_because(struct process *p, int code)
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return result;
+}
+
+/* The "vector" syscall_entry stores in a system call's frame
+ * (user_entry.asm, SYSCALL_VECTOR). */
+#define FRAME_SYSCALL_VECTOR 0x80
+
+void process_report_threads(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    kprintf_unlocked("Threads of process %ld (%s), %u of them:\n", (long)p->pid, p->name,
+                     p->thread_count);
+    list_for_each(node, &p->threads) {
+        struct thread *t = list_entry(node, struct thread, process_node);
+        struct wait_queue *queue = __atomic_load_n(&t->waiting_on, __ATOMIC_RELAXED);
+        enum thread_state state = __atomic_load_n(&t->state, __ATOMIC_RELAXED);
+        kprintf_unlocked("  thread %lu '%s': %s%s%s\n", t->id, t->name,
+                         thread_state_name(state), queue != NULL ? ", waiting on " : "",
+                         queue != NULL && queue->name != NULL ? queue->name : "");
+        /* The frame at the top of its kernel stack is the program's, from
+         * its last entry into the kernel (user_entry.asm builds it). */
+        const struct interrupt_frame *frame =
+            (const struct interrupt_frame *)(t->stack + t->stack_pages * PAGE_SIZE) - 1;
+        if (frame->vector == FRAME_SYSCALL_VECTOR)
+            kprintf_unlocked("    in system call %lu (%#lx, %#lx, %#lx), from %#lx\n",
+                             frame->rax, frame->rdi, frame->rsi, frame->rdx, frame->rip);
+        else
+            kprintf_unlocked("    last entry: vector %lu at %#lx\n", frame->vector, frame->rip);
+        if (state != THREAD_RUNNING) {
+            /* context_switch saved r15..r12, rbx, rbp, rflags: rbp is
+             * the sixth word from where its stack pointer stopped. */
+            const uint64_t *saved = (const uint64_t *)t->saved_rsp;
+            stacktrace_print(saved[5]);
+        }
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
 }
 
 /* Is `p`, or one of its ancestors, the foreground process? (Below.) */
