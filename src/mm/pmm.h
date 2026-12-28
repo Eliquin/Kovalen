@@ -153,6 +153,12 @@ phys_addr_t pmm_alloc_page_zeroed(void);
  */
 phys_addr_t pmm_alloc_pages(size_t count);
 
+/* The same, but the whole run lies below the physical address `limit`
+ * (for a device that reaches only low memory: DMA_32BIT). Even one page
+ * comes from the bitmap, never a CPU's stash. PHYS_NULL if no such run
+ * is free (K824). */
+phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit);
+
 /*
  * When memory is full, before an allocation fails, ask `handler` to give
  * back up to `pages` pages it keeps only as a cache (the page cache, debt

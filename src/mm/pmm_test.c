@@ -507,3 +507,34 @@ KTEST(free_runs_are_found_word_by_word_exactly_as_bit_by_bit)
     static const uint64_t small[] = { 2, 5, 3, 40, 7, 13, 2, 31 };
     KCHECK(cut_and_compare(small, sizeof small / sizeof small[0]));
 }
+
+/*
+ * K824: a run below a limit comes from the bitmap below it - one page
+ * too, never a CPU's stash (a stashed page can be anywhere, and a 32-bit
+ * device got a high one and failed with low memory free).
+ */
+KTEST(pages_below_a_limit_are_found_there_one_page_too)
+{
+    /* The lowest free run of two, as a known free place. */
+    phys_addr_t a = pmm_alloc_pages_below(2, 1ull << 32);
+    KCHECK(a != PHYS_NULL);
+    if (a == PHYS_NULL)
+        return;
+    pmm_free_pages(a, 2);                       /* two pages: back to the bitmap */
+    phys_addr_t limit = ALIGN_UP(a + 2 * PAGE_SIZE, 64 * PAGE_SIZE);
+    /* One page, below a limit just above that place: first fit, so at
+     * or below it - wherever the stashes' pages are. */
+    phys_addr_t one = pmm_alloc_pages_below(1, limit);
+    phys_addr_t two = pmm_alloc_pages_below(2, limit);
+    KCHECK(one != PHYS_NULL && one <= a);
+    KCHECK(two != PHYS_NULL && two + 2 * PAGE_SIZE <= limit);
+    if (one != PHYS_NULL)
+        pmm_free_pages(one, 1);
+    if (two != PHYS_NULL)
+        pmm_free_pages(two, 2);
+    /* Nothing fits below one page (page 0 is never given), nor more pages
+     * than lie below the limit. */
+    KCHECK_EQ(pmm_alloc_pages_below(1, PAGE_SIZE), PHYS_NULL);
+    KCHECK_EQ(pmm_alloc_pages_below(65, 64 * PAGE_SIZE), PHYS_NULL);
+    KCHECK_EQ(pmm_alloc_pages_below(0, 1ull << 32), PHYS_NULL);
+}

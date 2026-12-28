@@ -230,13 +230,15 @@ void *dma_alloc_coherent(const struct pci_device *dev, size_t bytes, unsigned fl
     }
     size_t pages = pages_for(bytes);
     struct record *r = kzalloc(sizeof *r);
-    phys_addr_t phys = pages == 1 ? pmm_alloc_page() : pmm_alloc_pages(pages);
+    /* A 32-bit device gets memory below 4 GiB, searched for there (K824:
+     * a single page used to come from a CPU's stash - anywhere - and a
+     * high one failed the request with low memory still free). */
+    phys_addr_t phys = (flags & DMA_32BIT) ? pmm_alloc_pages_below(pages, 1ull << 32)
+                     : pages == 1           ? pmm_alloc_page()
+                                            : pmm_alloc_pages(pages);
     if (r == NULL || phys == PHYS_NULL)
         goto fail;
-    /* A 32-bit device can't reach the buffer: not usable. (The page
-     * allocator gives out low memory first, so this is rare.) */
-    if ((flags & DMA_32BIT) && phys + pages * PAGE_SIZE > (1ull << 32))
-        goto fail;
+    KASSERT(!(flags & DMA_32BIT) || phys + pages * PAGE_SIZE <= (1ull << 32));
     memset(phys_to_virt(phys), 0, pages * PAGE_SIZE);
 
     /* Listed (MAPPING) before the IOMMU call, as every record is. The

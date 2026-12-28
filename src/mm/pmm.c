@@ -624,7 +624,33 @@ phys_addr_t pmm_alloc_page_zeroed(void)
     return page;
 }
 
-static phys_addr_t alloc_pages_once(size_t count, bool count_failure);
+static phys_addr_t alloc_pages_once(size_t count, bool count_failure, uint64_t to);
+
+/*
+ * Pages below `limit` (a physical address; K824): first fit in the bitmap
+ * below it, never from a CPU's stash (a stashed page can be anywhere), with
+ * the same retries as pmm_alloc_pages. For devices that reach only low
+ * memory (a 32-bit DMA engine).
+ */
+phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit)
+{
+    KASSERT(initialized);
+    uint64_t to = limit / PAGE_SIZE;
+    to -= to % 64;                      /* whole bitmap words (below the limit) */
+    if (to > page_count)
+        to = page_count;
+    if (count == 0 || count > to)
+        return PHYS_NULL;
+    phys_addr_t first = alloc_pages_once(count, false, to);
+    if (first == PHYS_NULL) {
+        pmm_drain_cpu_caches();
+        first = alloc_pages_once(count, true, to);
+    }
+    if (first == PHYS_NULL && relieve_shortage(count))
+        first = alloc_pages_once(count, true, to);
+    KASSERT(first == PHYS_NULL || first + count * PAGE_SIZE <= limit);
+    return first;
+}
 
 phys_addr_t pmm_alloc_pages(size_t count)
 {
@@ -635,15 +661,15 @@ phys_addr_t pmm_alloc_pages(size_t count)
         return pmm_alloc_page();
     /* The first try doesn't count as a refusal: the same request may
      * still be met once the stashes are emptied. */
-    phys_addr_t first = alloc_pages_once(count, false);
+    phys_addr_t first = alloc_pages_once(count, false, page_count);
     if (first == PHYS_NULL) {
         /* Pages in the CPUs' stashes may be what is missing - in number,
          * or the ones that would join two free stretches into a run. */
         pmm_drain_cpu_caches();
-        first = alloc_pages_once(count, true);
+        first = alloc_pages_once(count, true, page_count);
     }
     if (first == PHYS_NULL && relieve_shortage(count))
-        first = alloc_pages_once(count, true);
+        first = alloc_pages_once(count, true, page_count);
     return first;
 }
 
@@ -771,7 +797,9 @@ static uint64_t largest_run_locked(uint64_t from, uint64_t to)
     return best;
 }
 
-static phys_addr_t alloc_pages_once(size_t count, bool count_failure)
+/* A run of `count` in [0, to) of the bitmap (`to`: whole words, or
+ * page_count). */
+static phys_addr_t alloc_pages_once(size_t count, bool count_failure, uint64_t to)
 {
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
     if (count > free_pages) {
@@ -779,7 +807,7 @@ static phys_addr_t alloc_pages_once(size_t count, bool count_failure)
         spin_unlock_irqrestore(&pmm_lock, flags);
         return PHYS_NULL;
     }
-    uint64_t first = first_fit_locked(count, 0, page_count);
+    uint64_t first = first_fit_locked(count, 0, to);
     if (first == UINT64_MAX) {
         /* Enough free pages exist, but not next to each other ("fragmented"). */
         failed_requests += count_failure;

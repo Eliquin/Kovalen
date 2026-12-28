@@ -233,6 +233,9 @@ size_t page_cache_idle_count(const struct filesystem *fs);
 size_t page_cache_idle_pages(const struct filesystem *fs);
 /* Set the per-file limit (0: back to PAGE_CACHE_FILE_MAX_PAGES). */
 void page_cache_set_file_limit_for_tests(size_t pages);
+/* Tests only (K825): `hook` runs where a new cache reads its file's size;
+ * a negative result stands for that read failing. NULL: none. */
+void page_cache_set_size_hook_for_tests(int (*hook)(void));
 /* Audit MM-1: make room in the file's cache while holding page `index`,
  * as a copy-on-write fault does. 0 if another page went, -ENOMEM if
  * nothing else could go, -EFAULT if the held page was evicted (the bug),

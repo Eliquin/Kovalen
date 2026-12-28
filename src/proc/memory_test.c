@@ -987,6 +987,55 @@ KTEST(making_room_writes_back_pages_dirty_only_in_a_mapping)
 }
 
 /*
+ * K825: a new cache is registered before its file's size is read (so no
+ * write slips between). If that read fails, whoever found the cache in
+ * that moment must get an error, not an empty file, and nobody may find
+ * it afterwards. The hook stands for a second opener in that moment.
+ */
+static struct vfs_file *size_hook_file;
+static struct page_cache *size_hook_found;
+
+static int size_read_fails(void)
+{
+    size_hook_found = page_cache_find(size_hook_file);
+    return -EIO;
+}
+
+KTEST(a_cache_whose_size_cannot_be_read_is_never_an_empty_file)
+{
+    mem_drop_caches();
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    mem_drop_caches();                  /* no cache of it yet */
+    size_hook_file = f;
+    size_hook_found = NULL;
+    page_cache_set_size_hook_for_tests(size_read_fails);
+    struct page_cache *pc = NULL;
+    int got = page_cache_get(f, &pc);
+    page_cache_set_size_hook_for_tests(NULL);
+    bool found_in_window = size_hook_found != NULL;
+    static uint8_t page[PAGE_SIZE];
+    long read_broken = found_in_window ? page_cache_read(size_hook_found, 0, page, 16) : 1;
+    struct page_cache *after = page_cache_find(f);
+    if (after != NULL)
+        page_cache_put(after);
+    if (size_hook_found != NULL)
+        page_cache_put(size_hook_found);
+    /* Without the failure: a cache with the right size and bytes. */
+    bool right = file_reads_right(f);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    mem_drop_caches();
+    KCHECK_EQ(got, -EIO);
+    KCHECK(found_in_window);
+    KCHECK_EQ(read_broken, -EIO);       /* not 0 bytes: an empty file */
+    KCHECK(after == NULL);              /* off the registry */
+    KCHECK(right);
+}
+
+/*
  * Audit MM-2: cutting a shared file mapping in two (a protection change
  * on part of it) must reach the page cache as one step. Its walkers -
  * truncation, eviction, reclaim - read a region's extent under the

@@ -100,6 +100,10 @@ struct page_cache {
                                      * so a program's open - and the
                                      * file locks it holds - can close */
     uint64_t           size;        /* the file's size in bytes          */
+    /* Its size could not be read when it was made (K825): taken off the
+     * registry at once; whoever took it in that moment gets this error
+     * (negative) from every read and fault instead of an empty file. */
+    int                broken;
     struct cache_page *buckets[CACHE_BUCKETS];
     struct list_node   lru;
     size_t             pages;
@@ -193,8 +197,11 @@ static void take_locked(struct page_cache *pc)
  * it is the caller's alone. registry_lock held. */
 static void unregister_locked(struct page_cache *pc)
 {
-    list_remove(&pc->registry_node);
-    __atomic_sub_fetch(&cache_count, 1, __ATOMIC_RELAXED);
+    /* (Taken off already: a cache whose size could not be read, K825.) */
+    if (pc->registry_node.next != &pc->registry_node) {
+        list_remove(&pc->registry_node);
+        __atomic_sub_fetch(&cache_count, 1, __ATOMIC_RELAXED);
+    }
     if (pc->idle) {
         list_remove(&pc->idle_node);
         pc->idle = false;
@@ -610,6 +617,29 @@ static void keep_locked(struct page_cache *pc)
     kept_pages_total += pc->kept_pages;
 }
 
+/* Tests only (K825): an error in place of reading a new cache's size. */
+static int (*fresh_size_hook)(void);
+
+void page_cache_set_size_hook_for_tests(int (*hook)(void))
+{
+    fresh_size_hook = hook;
+}
+
+/* A cache found registered, for page_cache_get: once its maker has read
+ * its size (its lock), usable - or broken (K825), then given back. */
+static int usable(struct page_cache *pc, struct page_cache **out)
+{
+    mutex_lock(&pc->lock);
+    int broken = pc->broken;
+    mutex_unlock(&pc->lock);
+    if (broken < 0) {
+        page_cache_put(pc);
+        return broken;
+    }
+    *out = pc;
+    return 0;
+}
+
 int page_cache_get(struct vfs_file *file, struct page_cache **out)
 {
     if (file->type != FILE_TYPE_FILE)
@@ -619,10 +649,8 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
     if (file->flags & FILE_FROM_MEDIA)
         return -EINVAL;
     struct page_cache *pc = page_cache_find(file);
-    if (pc != NULL) {
-        *out = pc;
-        return 0;
-    }
+    if (pc != NULL)
+        return usable(pc, out);
     /* Make one outside the registry lock (its own open of the file needs
      * the file system), then insert it - unless another thread was
      * quicker. */
@@ -666,16 +694,26 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
         vfs_close(fresh->reader);
         kfree(fresh->relative);
         kfree(fresh);
-        *out = pc;
-        return 0;
+        return usable(pc, out);
     }
     /* The size, now that it is registered: every write and truncate of
      * the file from now on finds the cache (and waits for this lock), and
      * every one before shows in this size. */
     struct file_info info;
-    int err = vfs_fstat(fresh->reader, &info);
+    int err = fresh_size_hook != NULL ? fresh_size_hook() : 0;
     if (err == 0)
+        err = vfs_fstat(fresh->reader, &info);
+    if (err == 0) {
         fresh->size = info.size;
+    } else {
+        /* Size 0 would read as an empty file to anyone who found the
+         * cache meanwhile (K825): off the registry, so no one else finds
+         * it, and broken for those who did. */
+        fresh->broken = err < 0 ? err : -EIO;
+        mutex_lock(&registry_lock);
+        unregister_locked(fresh);
+        mutex_unlock(&registry_lock);
+    }
     mutex_unlock(&fresh->lock);
     if (err < 0) {
         page_cache_put(fresh);          /* (no pages: never kept idle) */
@@ -878,6 +916,11 @@ long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_
 {
     KASSERT(buffer != NULL || size == 0);
     mutex_lock(&pc->lock);
+    if (pc->broken < 0) {
+        int broken = pc->broken;
+        mutex_unlock(&pc->lock);
+        return broken;
+    }
     /* Bounds first, by subtraction, so nothing below can wrap around or
      * overflow `done` (G1, from an outside review): nothing at or past
      * the end; never past the end of the file; never more than a long
@@ -1198,6 +1241,10 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
 {
     uint64_t index = r->offset + (va - r->start) / PAGE_SIZE;
     mutex_lock(&pc->lock);
+    if (pc->broken < 0) {
+        mutex_unlock(&pc->lock);
+        return -EIO;                    /* its size was never known (K825) */
+    }
     int err = 0;
     phys_addr_t present;
     unsigned flags;
