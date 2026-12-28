@@ -22,6 +22,7 @@
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "sched/thread.h"
+#include "proc/process.h"
 #include "test/ktest.h"
 
 #define DISK_BLOCKS 512                 /* 2 MiB: 512 cache blocks       */
@@ -319,4 +320,126 @@ KTEST(reclaim_empties_each_buffer_pool_once_per_call)
     KCHECK_EQ(test_pool_calls, 1);
     reclaim_clean_memory(SIZE_MAX, RECLAIM_TRY);    /* asks the pools last */
     KCHECK_EQ(test_pool_calls, 2);
+}
+
+/* ----------------------------------------- aging and background (K833-4) -- */
+
+#define AGE_PAGES 64
+
+/* A file of `pages` pages on the test disk, written, synced and opened
+ * again read-only (its cache then reads from the disk); NULL without a
+ * writable test disk. */
+static struct vfs_file *disk_file(const char *path, size_t pages)
+{
+    struct fs_info info;
+    if (vfs_mounted_at("/disk") == NULL || vfs_statfs("/disk", &info) < 0 || info.read_only)
+        return NULL;
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return NULL;
+    static uint8_t page[PAGE_SIZE];
+    bool written = true;
+    for (size_t n = 0; n < pages && written; n++) {
+        memset(page, (int)(n + 1), sizeof page);
+        written = vfs_write(f, page, PAGE_SIZE) == PAGE_SIZE;
+    }
+    written = written && vfs_file_sync(f) == 0;
+    vfs_close(f);
+    if (!written || vfs_open(path, FILE_READ, &f) < 0) {
+        vfs_unlink(path);
+        return NULL;
+    }
+    return f;
+}
+
+/* Read the whole file, a page per read (each read one use of its page). */
+static bool read_through(struct vfs_file *f, size_t pages)
+{
+    static uint8_t page[PAGE_SIZE];
+    for (size_t n = 0; n < pages; n++)
+        if (vfs_pread(f, (uint64_t)n * PAGE_SIZE, page, PAGE_SIZE) != PAGE_SIZE ||
+            page[0] != (uint8_t)(n + 1))
+            return false;
+    return true;
+}
+
+static size_t resident(struct vfs_file *f)
+{
+    struct page_cache *pc = page_cache_find(f);
+    if (pc == NULL)
+        return 0;
+    size_t pages = page_cache_resident(pc);
+    page_cache_put(pc);
+    return pages;
+}
+
+/*
+ * K833: pages are aged across files, and a page used twice outlives a
+ * newer one used once. File A is read twice, then file B once; reclaim,
+ * until B is gone, must leave A whole - with one list and no second
+ * chance, A (the older) would go first.
+ */
+KTEST(reclaim_keeps_pages_used_twice_over_newer_pages_used_once)
+{
+    if (vfs_mounted_at("/disk") == NULL)
+        return;                         /* no test disk on this machine */
+    struct vfs_file *a = disk_file("/disk/ktage-a.tmp", AGE_PAGES);
+    struct vfs_file *b = disk_file("/disk/ktage-b.tmp", AGE_PAGES);
+    KCHECK(a != NULL && b != NULL);
+    bool read = a != NULL && b != NULL && read_through(a, AGE_PAGES) &&
+                read_through(a, AGE_PAGES) && read_through(b, AGE_PAGES);
+    KCHECK(read);
+    size_t a_before = read ? resident(a) : 0, b_before = read ? resident(b) : 0;
+    for (int round = 0; read && round < 4096 && resident(b) > 0; round++)
+        if (page_cache_reclaim(16) == 0)
+            break;
+    size_t a_after = read ? resident(a) : 0, b_after = read ? resident(b) : 0;
+    if (a != NULL) {
+        vfs_close(a);
+        vfs_unlink("/disk/ktage-a.tmp");
+    }
+    if (b != NULL) {
+        vfs_close(b);
+        vfs_unlink("/disk/ktage-b.tmp");
+    }
+    KCHECK_EQ(a_before, AGE_PAGES);
+    KCHECK_EQ(b_before, AGE_PAGES);
+    KCHECK_EQ(b_after, 0);
+    KCHECK_EQ(a_after, AGE_PAGES);
+}
+
+/*
+ * K834: below the low mark the memory keeper gives back clean cache by
+ * itself, up to the high mark - no allocation has to fail or dip into
+ * the reserve first. The marks are set just above free RAM now; a file's
+ * clean pages are there to give.
+ */
+KTEST(the_memory_keeper_gives_back_cache_below_the_low_mark)
+{
+    if (vfs_mounted_at("/disk") == NULL)
+        return;                         /* no test disk on this machine */
+    struct vfs_file *f = disk_file("/disk/ktkeep.tmp", 4 * AGE_PAGES);
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    KCHECK(read_through(f, 4 * AGE_PAGES));
+    struct reclaim_stats before, after;
+    reclaim_get_stats(&before);
+    size_t now = (size_t)pmm_free_pages_now();
+    reclaim_set_marks_for_tests(now + AGE_PAGES, now + 2 * AGE_PAGES);
+    for (int waited = 0; waited < 300; waited++) {
+        reclaim_get_stats(&after);
+        if (after.background_pages - before.background_pages >= AGE_PAGES)
+            break;
+        thread_sleep_ms(10);
+    }
+    reclaim_set_marks_for_tests(0, 0);
+    reclaim_get_stats(&after);
+    vfs_close(f);
+    vfs_unlink("/disk/ktkeep.tmp");
+    KCHECK(after.background_runs > before.background_runs);
+    KCHECK(after.background_pages - before.background_pages >= AGE_PAGES);
+    /* Back to the boot marks: above the reserve, in order. */
+    KCHECK(after.low_mark > USER_MEMORY_RESERVE_PAGES);
+    KCHECK(after.high_mark > after.low_mark);
 }
