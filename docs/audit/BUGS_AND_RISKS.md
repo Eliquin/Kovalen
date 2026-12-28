@@ -37,7 +37,7 @@ listed. Every entry below was checked against the code by the lead.
   "except" argument), or the frame is taken before the lookup.
 - Verify: a KTEST with the per-file limit at 1 and free RAM held at the
   reserve, then a private write fault and a copy-on-write fault.
-- Verdict: confirmed [C]. Status: open, proposed for this round.
+- Verdict: confirmed [C]. Status: fixed on wip/audit-mm; test `making_room_never_evicts_the_page_being_copied` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
 
 **MM-2. Splitting a shared file mapping races the page cache (kernel panic).**
 - Where: `src/proc/process_memory.c` `split_region`, against
@@ -59,7 +59,7 @@ listed. Every entry below was checked against the code by the lead.
   the piece in the same hold; the same for merges.
 - Verify: a KTEST splitting a shared file mapping in a loop while another
   thread truncates the file.
-- Verdict: confirmed [S]. Status: open, proposed for this round.
+- Verdict: confirmed [S]. Status: fixed on wip/audit-mm; test `cutting_a_shared_file_mapping_is_one_step_for_the_page_cache` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
 
 **MM-3. Page tables and region records are charged to nobody.**
 - Where: `src/mm/vmm.c` `table_alloc` (from `walk`, on every user fault);
@@ -80,7 +80,7 @@ listed. Every entry below was checked against the code by the lead.
   out-of-memory score; optionally limit regions per account.
 - Verify: a KTEST mapping and touching sparse pages and checking the charge
   and the refusal at the limit.
-- Verdict: confirmed [X]. Status: open, proposed for this round.
+- Verdict: confirmed [X]. Status: fixed on wip/audit-mm; test `page_tables_are_charged_to_the_program_and_its_group` (proc/reserve_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
 
 **MM-4. Process 1 out of memory in its own code panics the kernel.**
 - Where: `src/mm/fault.c` `mm_page_fault`, the out-of-memory branch.
@@ -95,7 +95,7 @@ listed. Every entry below was checked against the code by the lead.
   reserve for its promised pages and retry from it, else wait and retry.
 - Verify: a KTEST with the test hook for process 1 and RAM held at the
   reserve.
-- Verdict: confirmed [X]. Status: open, proposed for this round.
+- Verdict: confirmed [X]. Status: fixed on wip/audit-mm; test `process_one_out_of_ram_waits_for_memory_and_is_never_ended` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
 
 ### Medium
 
@@ -123,7 +123,7 @@ listed. Every entry below was checked against the code by the lead.
   later write-back can put them on disk.
 - Fix: on growth, zero [old size, min(new size, page end)) of the old last
   page, as Linux's `pagecache_isize_extended` does.
-- Verdict: confirmed [C, X]. Status: open, proposed for this round.
+- Verdict: confirmed [C, X]. Status: fixed on wip/audit-mm; test `a_growing_file_never_takes_bytes_stored_past_its_end` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
 
 **MM-7. Range walks cost the mapped size, not what is present.**
 - Where: `src/mm/vmm.c` `unmap_range_core`, `vmm_protect_range`,
@@ -158,14 +158,14 @@ listed. Every entry below was checked against the code by the lead.
 and fails if it lies above 4 GiB; no retry from low memory. A 32-bit-only
 controller can fail to start late in uptime with plenty of low memory free.
 The Legion's HDA, xHCI and NVMe do 64-bit, so not seen there. Fix: an
-allocation below a limit. Verdict: confirmed [C, lead]. Status: debt row.
+allocation below a limit. Verdict: confirmed [C, lead]. Status: debt row K824.
 
 **MM-10. A cache whose first stat fails stays registered with size 0.**
 `src/mm/page_cache.c` `page_cache_get`: the cache is registered before
 `vfs_fstat`; another opener can take a reference in the window, and on
 failure it stays registered, reading as an empty file until the last
 reference goes. Needs a stat I/O error. Verdict: confirmed (window) [C].
-Status: debt row.
+Status: debt row K825.
 
 **MM-11. `vmm_alloc` and `vmm_map_physical` accept dangerous requests.**
 `src/mm/vmm.c`: `vmm_alloc` accepts `VMM_EXEC`, uncached and write-combine
@@ -175,55 +175,67 @@ refuse the kernel image's physical range, which is kept out of the direct
 map so its code has no writable alias. No caller does either today.
 Fix: `vmm_alloc` takes `VMM_WRITE` only; `vmm_map_physical` refuses the
 kernel image and allocator-managed RAM. Verdict: confirmed, latent [C].
-Status: proposed for this round (small).
+Status: fixed on wip/audit-mm (`vmm_alloc` takes `VMM_WRITE` only; `vmm_map_physical`
+refuses the kernel image). Allocator RAM is still accepted with the direct
+map's own cache type (ACPI tables in reclaimed RAM need it; two cache types
+were already refused). Test: `vmm_refuses_writable_executable_and_unknown_flags`,
+fails without the fix (QEMU).
 
 **MM-12. Plain text of encrypted files is freed unwiped on three paths.**
 `page_cache.h` promises an encrypted volume's files leave no plain text in
 free memory; cache pages are wiped, but private copy-on-write copies,
 `fill_run`'s bounce buffer (up to 128 KiB) and freed DMA buffers
 (`dma_free_coherent`) are not. Verdict: confirmed [C, X]. Status: debt row
-(wipe, or narrow the contract).
+(wipe, or narrow the contract): K826.
 
 **MM-13. Each freed page scans the region list under the global lock.**
 `src/mm/pmm.c` `check_free_locked` -> `pmm_layout_covers` is linear over up
 to 1024 regions; `pmm_free_deferred` does it for up to 1152 frames in one
 interrupt-off hold. `page_status_unlocked` already has the binary search.
-Verdict: confirmed [C]. Status: proposed for this round (small).
+Verdict: confirmed [C]. Status: fixed on wip/audit-mm (binary search to the
+first region). Test `pmm_layout_covers_finds_the_region_at_every_edge_of_a_long_table`
+guards the answers (it passes with or without the fix: the fix is speed).
 
 **MM-14. A double free of a deferred kernel page is not caught.**
 `src/mm/pmm.c` `pmm_free_deferred` clears "used" without the fence and
 stash-mark re-check that `pmm_free_pages` has, so a racing buggy free into
 a CPU's stash can leave the page free twice, silently. Detection gap only.
-Verdict: confirmed [S]. Status: proposed for this round (small).
+Verdict: confirmed [S]. Status: fixed on wip/audit-mm (the same fence and
+re-check as `pmm_free_pages`). No test: the race needs two CPUs freeing one
+page in the same instant; not reliably reproducible in a KTEST.
 
 **MM-15. The consistency check briefly clears the stash marks.**
 `src/mm/pmm.c` `check_stashes_locked` clears marks the lockless
 `page_status_unlocked` (used by `kfree`) reads; during a check a stashed
 page reads as allocated. Detection only; tests and the shell run it.
-Verdict: confirmed [C, S]. Status: debt row.
+Verdict: confirmed [C, S]. Status: debt row K827.
 
 **MM-16. Direct-map edges round outward.** `src/mm/vmm.c`
 `map_direct_range` rounds RAM ranges outward while the page allocator
 rounds inward: a page shared with MMIO gets a write-back mapping. Needs a
 firmware map with sub-page entries. Verdict: hypothesis [C]. Status: debt
-row.
+row K828.
 
 **MM-17. Any exception-table entry counts as a user copy in the fault
 handler.** `src/mm/fault.c`: the probes' entries are accepted too; a probe
 on a user address would loop or give RAM on the kernel's behalf. All
 probe callers check for kernel addresses today. Verdict: hypothesis,
-hardening [X]. Status: proposed for this round (small).
+hardening [X]. Status: fixed on wip/audit-mm (only `user_copy_raw` and
+`user_strnlen_raw` may page in). Test
+`only_the_user_copy_instructions_may_page_in_from_the_kernel`, fails without
+the fix (QEMU).
 
 **MM-18. Without NX, W^X silently does not exist.** `src/mm/vmm.c`
 `vmm_init`: no message when NX, SMEP or SMAP is missing. The Legion has all
-three. Verdict: confirmed [X]. Status: proposed for this round (a loud log
-line).
+three. Verdict: confirmed [X]. Status: fixed on wip/audit-mm: a warning line at
+boot for each one missing (QEMU's software CPU shows the SMEP and SMAP
+lines). A warning, not a failure: Kovalen runs, with less protection.
 
 **MM-19. `vmm_space_destroy` assumes the caller does not migrate.**
 Correct for both callers today. Verdict: hypothesis, fragile [S]. Status:
-debt row.
+debt row K829.
 
 **MM-20. Reclaim holds the global cache registry across shootdowns.**
 `page_cache_reclaim` evicts mapped pages one by one under `registry_lock`,
 one TLB shootdown each; every file read waits. Verdict: confirmed
-(performance) [S]. Status: with MM-5's work, or a debt row.
+(performance) [S]. Status: debt row K830.
