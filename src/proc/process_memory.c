@@ -290,8 +290,10 @@ static void release_pages(struct process *p, struct vm_region *r, uintptr_t va, 
         vmm_unmap_range_counted(r->space, va, pages, free_frame, &count, &compressed);
         process_memory_account(p, -(int64_t)count, -(int64_t)count);
         user_memory_backed(-(int64_t)count);
-        if (compressed > 0)
-            add_size(&p->compressed_pages, -(int64_t)compressed);
+        if (compressed > 0) {
+            size_t was = __atomic_fetch_sub(&p->compressed_pages, compressed, __ATOMIC_RELAXED);
+            KASSERT(was >= compressed);
+        }
         if (r->on_touch && count + compressed > 0) {
             /* Exactly the pages that had RAM or were compressed were
              * promised. */
@@ -538,7 +540,10 @@ static int bring_back(struct process *p, struct vm_region *r, uintptr_t va)
         int err = vmm_unpark_compressed(r->space, va, value, fresh, flags, fill_from_pool);
         if (err == 0) {
             compressed_free(value);
-            add_size(&p->compressed_pages, -1);
+            /* It was counted before its entry said "compressed"
+             * (compress_parked): never below 0. */
+            size_t was = __atomic_fetch_sub(&p->compressed_pages, 1, __ATOMIC_RELAXED);
+            KASSERT(was > 0);
             process_memory_account(p, 1, 1);
             user_memory_backed(1);
             user_memory_count_fault();
