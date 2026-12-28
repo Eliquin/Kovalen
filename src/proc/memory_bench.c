@@ -1,0 +1,130 @@
+/*
+ * memory_bench.c - benchmarks of a program's memory as the kernel handles
+ * it (src/test/kbench.h; `make bench KBENCH=mm` runs them with the other
+ * mm suites).
+ *
+ *   mm.fault    the costs the audit of src/mm (docs/audit, MM-5, MM-7,
+ *               MM-8) found on paths every program takes:
+ *     anon_write_fault          one page fault on fresh private memory
+ *                               (a frame taken, zeroed, mapped; MM-5 put
+ *                               a lock of every CPU's page stash on it)
+ *     unmap_1gib_one_page       unmapping a 1 GiB reservation with one
+ *                               page in it (MM-7: the walk cost the
+ *                               size, not what is present)
+ *     largest_free_run          the "largest free run" any program can
+ *                               ask for through STATS_MEMORY (MM-8: a
+ *                               bit-by-bit scan with interrupts off)
+ *
+ * They run against a sleeping `spin` program, as the reserve tests do,
+ * and leave memory as they found it.
+ */
+#include <stdint.h>
+#include "test/kbench.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "mm/pmm.h"
+#include "mm/memory.h"
+#include "abi/memory.h"
+#include "sched/thread.h"
+#include "lib/errno.h"
+
+/* Far above anything `spin` maps (first fit from its base). */
+#define AREA         (USER_MAP_END - (1ull << 37))
+#define GIB_PAGES    262144ull
+#define FAULT_BATCH  256u
+
+static struct process *sleeper(void)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    if (process_spawn_grouped("spin", argv, 2, NULL, "/", 0, &user, NULL, NULL, NULL, &p) < 0)
+        return NULL;
+    thread_sleep_ms(200);                   /* settled: its own start is done */
+    return p;
+}
+
+static int map_at(struct process *p, uintptr_t address, size_t pages, uint32_t prot)
+{
+    struct memory_map_request rq = {
+        .address = address, .length = pages * PAGE_SIZE, .protection = prot,
+        .flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_FIXED_NOREPLACE, .handle = -1,
+    };
+    uintptr_t at = 0;
+    int err = process_map(p, &rq, NULL, 0, &at);
+    return err == 0 && at != address ? -EINVAL : err;
+}
+
+struct fault_bench {
+    struct process *p;
+    int error;                              /* the first failure, kept */
+};
+
+static void keep_error(struct fault_bench *b, int err)
+{
+    if (err < 0 && b->error == 0)
+        b->error = err;
+}
+
+/* n faults, in batches of FAULT_BATCH pages mapped, touched, unmapped
+ * (the map and unmap are 1/256 of each operation). */
+static void anon_write_fault(void *arg, uint64_t n)
+{
+    struct fault_bench *b = arg;
+    while (n > 0) {
+        uint64_t pages = n < FAULT_BATCH ? n : FAULT_BATCH;
+        int err = map_at(b->p, AREA, pages, MEMORY_READ | MEMORY_WRITE);
+        keep_error(b, err);
+        if (err < 0)
+            return;
+        for (uint64_t i = 0; i < pages; i++)
+            keep_error(b, process_handle_fault(b->p, AREA + i * PAGE_SIZE, true, false));
+        keep_error(b, process_unmap_range(b->p, AREA, pages * PAGE_SIZE));
+        n -= pages;
+    }
+}
+
+/* A 1 GiB reservation (no access, nothing promised), one page in it made
+ * usable and touched, then the whole range unmapped: the walk the audit
+ * measured. */
+static void unmap_1gib_one_page(void *arg, uint64_t n)
+{
+    struct fault_bench *b = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        int err = map_at(b->p, AREA, GIB_PAGES, MEMORY_NONE);
+        keep_error(b, err);
+        if (err < 0)
+            return;
+        uintptr_t page = AREA + (GIB_PAGES / 2) * PAGE_SIZE;
+        keep_error(b, process_protect(b->p, page, PAGE_SIZE, MEMORY_READ | MEMORY_WRITE));
+        keep_error(b, process_handle_fault(b->p, page, true, false));
+        keep_error(b, process_unmap_range(b->p, AREA, GIB_PAGES * PAGE_SIZE));
+    }
+}
+
+static void largest_free_run(void *arg, uint64_t n)
+{
+    volatile uint64_t *sink = arg;
+    for (uint64_t i = 0; i < n; i++)
+        *sink = pmm_largest_free_run();
+}
+
+KBENCH(mm_fault)
+{
+    struct fault_bench b = { .p = sleeper() };
+    if (b.p == NULL) {
+        kbench_fail(kb, "no program to fault in (spin did not start)");
+        return;
+    }
+    kbench_time(kb, "anon_write_fault", anon_write_fault, &b);
+    kbench_time(kb, "unmap_1gib_one_page", unmap_1gib_one_page, &b);
+    if (b.error != 0)
+        kbench_fail(kb, "a map, fault or unmap failed: %s", error_name(b.error));
+    int code;
+    process_kill(b.p);
+    process_wait(b.p, &code, false, WAIT_FOREVER);
+    process_release(b.p);
+
+    volatile uint64_t run = 0;
+    kbench_time(kb, "largest_free_run", largest_free_run, (void *)&run);
+}
