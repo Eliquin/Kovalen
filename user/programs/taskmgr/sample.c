@@ -15,7 +15,9 @@
  *                     hundred extra calls every second) - and, only
  *                     while the Disk or Network column shows, each
  *                     program's file and socket traffic (K14; one call
- *                     per program per sample, measured in the self-test)
+ *                     per program per sample, measured in the self-test),
+ *                     and only while the Memory band column shows, its
+ *                     memory band (K835; the same call when both show)
  *   SYS_DISK          the disks' traffic counters (DISK_IO, every time);
  *                     their models and volumes (DISK_LIST / DISK_LAYOUT,
  *                     only when DISK_STATUS says the description changed)
@@ -233,17 +235,24 @@ static const struct proc_extra *extra_for(int64_t pid, const struct process_deta
     return free_slot;
 }
 
-/* A program's traffic counters (K14), when the caller wants them. One
- * STATS_PROCESS call; its answer also serves extra_for. Returns the
- * answer, or NULL if the kernel said no (the program ended between the
- * two calls, or the call failed): the row then shows no traffic. */
-static const struct process_details *sample_io(struct proc_row *r)
+/* A program's traffic counters (K14) and its memory band (K835), when
+ * the caller wants them (`io`, `band`). One STATS_PROCESS call for both;
+ * its answer also serves extra_for. Returns the answer, or NULL if the
+ * kernel said no (the program ended between the two calls, or the call
+ * failed): the row then shows no traffic and no band. */
+static const struct process_details *sample_details(struct proc_row *r, bool io, bool band)
 {
     r->io_known = false;
     r->disk_bytes = r->net_bytes = 0;
+    r->band_known = false;
+    r->band = 0;
     if (r->finished || process_details(r->pid, &details) != 0 || details.pid != r->pid)
         return NULL;
-    if ((details.flags & PROCESS_DETAIL_IO_HIDDEN) == 0) {
+    if (band) {
+        r->band = (uint8_t)band_from_detail_flags(details.flags);
+        r->band_known = true;
+    }
+    if (io && (details.flags & PROCESS_DETAIL_IO_HIDDEN) == 0) {
         r->io_known = true;
         /* Counters of bytes moved: they can't come near 2^63 each, but
          * add with a ceiling all the same rather than wrap. */
@@ -320,10 +329,12 @@ static void sample_programs(struct monitor *m, uint64_t now)
         r->start_ms = e->start_ms;
         r->user = user_name(e->uid);
         const struct process_details *answer = NULL;
-        if (m->want_io)
-            answer = sample_io(r);
-        else
+        if (m->want_io || m->want_band) {
+            answer = sample_details(r, m->want_io, m->want_band);
+        } else {
             r->io_known = false;
+            r->band_known = false;
+        }
         r->extra = extra_for(e->pid, answer);
         if (!r->finished)
             m->running++;

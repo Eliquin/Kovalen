@@ -743,9 +743,10 @@ void window_destroy(struct window *w)
 /*
  * K835: tell the kernel which program the person is using, so it is the
  * last one ended when RAM runs out (abi/process.h MEMORY BANDS). Only
- * the screen's owner may say it; while the secure screen is on top the
- * kernel refuses (-EPERM) and the old answer stands, which is harmless:
- * it is only an order of choice. Sent only when it changes.
+ * the screen's owner may say it (the desktop keeps owning it under the
+ * secure screen). If the kernel refuses - the screen was taken back -
+ * nothing is remembered, so the next change tries again. Sent only when
+ * it changes.
  */
 static void tell_front(const struct window *w)
 {

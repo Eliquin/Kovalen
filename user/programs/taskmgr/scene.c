@@ -41,6 +41,18 @@ static void scene_row(size_t i, int64_t pid, int64_t parent, const char *name, u
     r->handles = handles;
     r->cpu_time_ms = 1000ull * (uint64_t)(pid - 100);
     r->start_ms = 2000ull * (uint64_t)(pid - 100);
+    /* K835's bands as the kernel would give them: the services System,
+     * the Task Manager (the window in use) In front, "spin" - a batch
+     * job - Background, the rest Apps. */
+    r->band_known = true;
+    if (flags & (PROCESS_ENTRY_INIT | PROCESS_ENTRY_SERVICE))
+        r->band = MEMORY_BAND_SYSTEM;
+    else if (pid == SCENE_PID)
+        r->band = MEMORY_BAND_FRONT;
+    else if (strcmp(name, "spin") == 0)
+        r->band = MEMORY_BAND_BACKGROUND;
+    else
+        r->band = MEMORY_BAND_APPS;
 }
 
 /* A smooth fixed curve: sample i between low and high. */

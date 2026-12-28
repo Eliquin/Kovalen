@@ -167,11 +167,13 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_MAY_WAIT) > 0)
         err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
-    if (err == -ENOMEM && process_memory_notice()) {
+    if (err == -ENOMEM) {
         /* K835: first ask every program but the services to give back
          * what it can (SIGMEMORY), and give them a quarter of a second
-         * before anything is ended. */
-        for (int i = 0; i < 5 && err == -ENOMEM; i++) {
+         * after the notice - whoever sent it (this fault, another one, or
+         * the memory keeper) - before anything is ended. */
+        process_memory_notice();
+        for (int i = 0; i < 6 && err == -ENOMEM && process_memory_notice_age_ms() < 250; i++) {
             thread_sleep_ms(50);
             err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                        (error & PF_FETCH) != 0);

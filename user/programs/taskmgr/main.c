@@ -148,6 +148,16 @@ static int sys_priority(int64_t pid, unsigned priority)
     return sched_set_priority(pid, priority);
 }
 
+static int sys_memory_band(int64_t pid, unsigned band)
+{
+    if (app.scene) {
+        scene_note("band %ld %u", (long)pid, band);
+        return 0;
+    }
+    int64_t r = process_memory_band(pid, band);
+    return r < 0 ? (int)r : 0;
+}
+
 int app_clipboard_put(const char *text, size_t length)
 {
     if (app.scene) {
@@ -217,9 +227,17 @@ static bool traffic_wanted(void)
            app.sort_key == COLUMN_NETWORK;
 }
 
+/* The same for the memory band (K835): it can change every second (the
+ * app in front), so it is asked every sample, but only while it shows. */
+static bool band_wanted(void)
+{
+    return (app.columns & COLUMN_BIT(COLUMN_BAND)) != 0 || app.sort_key == COLUMN_BAND;
+}
+
 static void take_sample(void)
 {
     app.monitor.want_io = traffic_wanted();
+    app.monitor.want_band = band_wanted();
     if (!app.scene)
         monitor_sample(&app.monitor);
     processes_refresh_view();
@@ -745,6 +763,51 @@ void app_do_action(enum proc_action action)
     case ACT_COUNT:
         break;
     }
+}
+
+void app_band_context(const struct proc_row *row, bool known, unsigned band, bool by_agent,
+                      struct band_context *c)
+{
+    memset(c, 0, sizeof *c);
+    bool root = app.our_uid_known && app.our_uid == 0;
+    c->known = known;
+    c->finished = row->finished;
+    c->not_ours = !root && (!app.our_uid_known || row->uid != app.our_uid);
+    c->by_agent = by_agent;
+    c->now = (uint8_t)band;
+}
+
+bool app_move_band(const struct proc_row *row, bool known, unsigned band, unsigned target,
+                   bool by_agent)
+{
+    struct band_context c;
+    app_band_context(row, known, band, by_agent, &c);
+    char why[192];
+    if (!band_move_allowed(&c, target, why, sizeof why)) {
+        app_message(false, "%s (PID %ld) stays in %s: %s.", row->name, (long)row->pid,
+                    known ? band_name(band) : "its band", why);
+        return false;
+    }
+    /* pid 0 would mean "the caller" to the kernel: never ask for a row
+     * without a real pid (the kernel's list has none, but check). */
+    int err = row->pid > 0 ? sys_memory_band(row->pid, target) : -ESRCH;
+    if (err < 0) {
+        band_error_text(err, target, why, sizeof why);
+        /* The reason first: the message line holds 200 bytes, and a
+         * long name is what may be cut, never the rule. */
+        app_message(true, "Not moved to %s: %s (%s, PID %ld).", band_name(target), why,
+                    row->name, (long)row->pid);
+        app_sample_soon();
+        return false;
+    }
+    app_message(false, target == MEMORY_BAND_BACKGROUND
+                           ? "%s (PID %ld) is in Background now: if memory runs out, it is "
+                             "among the first programs ended."
+                           : "%s (PID %ld) is in Apps now: if memory runs out, it is ended "
+                             "only after the Background programs.",
+                row->name, (long)row->pid);
+    app_sample_soon();
+    return true;
 }
 
 void app_end_programs(const int64_t *pids, size_t count, const char *name)

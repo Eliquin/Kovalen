@@ -1423,6 +1423,14 @@ static inline int64_t rgroup_spawn(const struct process_spawn_env *request, int 
 { return syscall4(SYS_PROCESS, PROCESS_RGROUP_SPAWN, request, group, out); }
 static inline long rgroup_kill(int group)
 { return syscall2(SYS_PROCESS, PROCESS_RGROUP_KILL, group); }
+/* K835 (abi/process.h, MEMORY BANDS): move program `pid` (0: the
+ * caller) to MEMORY_BAND_APPS or MEMORY_BAND_BACKGROUND - which programs
+ * are ended last when RAM runs out. 0, or -EPERM (another account's, or
+ * a service), -EACCES (an agent asking for APPS), -EINVAL (another
+ * band), -ESRCH (not running). Its band now is in STATS_PROCESS's flags
+ * (PROCESS_DETAIL_BAND_MASK, abi/stats.h). */
+static inline int64_t process_memory_band(int64_t pid, unsigned band)
+{ return syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, pid, band); }
 /* Collect any ended child (pid -1): its pid and *code, -ECHILD (none),
  * -EAGAIN (WAIT_NO_HANG: none ended yet). */
 static inline int64_t wait_any(int *code, unsigned flags)

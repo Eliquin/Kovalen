@@ -143,13 +143,22 @@
  *   MEMORY_BAND_BACKGROUND  agents (they start here) and batch jobs
  * Before anything is ended, every program in bands 1-3 is sent SIGMEMORY
  * (abi/signal.h; ignored unless it asks for it): "give back what you
- * can" - at most once in 2 s; the kernel waits a quarter of a second for
- * memory to come back. A child starts in its parent's band when that is
- * BACKGROUND. The band is in STATS_PROCESS's flags (abi/stats.h).
+ * can" - at most once in 2 s; a touch that finds no RAM waits until a
+ * quarter of a second after the last notice for memory to come back. A child starts in its parent's band when that is
+ * BACKGROUND. The band is in STATS_PROCESS's process_details.flags
+ * (PROCESS_DETAIL_BAND_*, abi/stats.h). The band comes before the size:
+ * a small background job is ended before a big app (the person's work
+ * matters more than the bytes); if that frees too little, the next
+ * failing touch ends the next one. A service that runs out itself is
+ * ended if it holds more than the program the bands would pick, so a
+ * leaking service never ends the person's programs one by one.
  *   PROCESS_MEMORY_BAND (int64_t pid, unsigned band) -> 0
  *       Move a program (0: the caller) to MEMORY_BAND_APPS or
- *       MEMORY_BAND_BACKGROUND. Its owner, or root. Into BACKGROUND:
- *       anyone with that right, an agent too (for its own programs).
+ *       MEMORY_BAND_BACKGROUND. Itself; else SIGNAL_SEND's rules: its
+ *       account or root, an agent only its own agent's programs, and
+ *       only a program the caller started or while the caller is in the
+ *       foreground (Task Manager). Into BACKGROUND: anyone with that
+ *       right, an agent too.
  *       Into APPS - less likely to be ended - is the person's decision:
  *       never an agent (-EACCES). A service's band can't change (-EPERM);
  *       SYSTEM and FRONT can't be asked for (-EINVAL). -ESRCH no such

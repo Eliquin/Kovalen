@@ -8,9 +8,9 @@
  *   [] spin          7  Running   root  24.9%   0.3 MB        1        0
  *
  * THE COLUMNS
- * Fourteen are available (model.c's column_info: PID, status, user, CPU,
- * CPU time, memory, threads, handles, parent, start time, file, command
- * line, priority); a right-click on the headings (or the Menu key with
+ * Sixteen are available (model.c's column_info: PID, status, user, CPU,
+ * CPU time, memory, disk, network, threads, handles, parent, start time,
+ * file, command line, priority, memory band - K835); a right-click on the headings (or the Menu key with
  * nothing selected) opens a menu of check marks to choose, as in Windows,
  * and the Settings page has the same list. model.c's columns_layout()
  * decides the widths from the page's width (kui tells it in MSG_BODY_SIZE,
@@ -200,6 +200,11 @@ static void cell_text(const struct proc_row *row, enum column c, const struct cl
                 size);
         break;
     case COLUMN_HANDLES:  snprintf(out, size, "%u", row->handles); break;
+    /* K835: where the kernel puts it when RAM runs out; "-" not known. */
+    case COLUMN_BAND:
+        if (!row->finished)
+            strlcpy(out, row->band_known ? band_name(row->band) : "-", size);
+        break;
     case COLUMN_PARENT:
         if (row->parent_pid > 0)
             snprintf(out, size, "%ld", (long)row->parent_pid);

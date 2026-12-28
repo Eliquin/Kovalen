@@ -282,6 +282,10 @@ int row_compare(const struct proc_row *a, const struct proc_row *b, enum column 
     case COLUMN_COMMAND:  return compare_names(command_of(a), command_of(b));
     case COLUMN_PRIORITY:
         return COMPARE(PROCESS_ENTRY_PRIORITY(a->flags), PROCESS_ENTRY_PRIORITY(b->flags));
+    /* In the kernel's order (System first, Background last: the order
+     * programs are spared in); an unknown band sorts after them all. */
+    case COLUMN_BAND:     return COMPARE(a->band_known ? a->band : 4u,
+                                         b->band_known ? b->band : 4u);
     case COLUMN_COUNT:    break;
     }
     return 0;
@@ -376,6 +380,8 @@ const struct column_info column_info[COLUMN_COUNT] = {
     [COLUMN_PATH]     = { "Path",         "path",     170, false, 10,  false },
     [COLUMN_COMMAND]  = { "Command line", "command",  220, false, 5,   false },
     [COLUMN_PRIORITY] = { "Priority",     "priority", 80,  false, 28,  true  },
+    /* Off by default: a system call per program per sample, as Disk. */
+    [COLUMN_BAND]     = { "Memory band",  "band",     110, false, 27,  false },
 };
 
 uint32_t columns_default(void)
@@ -1147,6 +1153,91 @@ const char *priority_name(unsigned priority)
 {
     static const char *const names[] = { "Idle", "Low", "Normal", "High" };
     return priority < 4 ? names[priority] : "?";
+}
+
+/* ------------------------------------------------------ memory bands -- */
+
+const char *band_name(unsigned band)
+{
+    switch (band) {
+    case MEMORY_BAND_SYSTEM:     return "System";
+    case MEMORY_BAND_FRONT:      return "In front";
+    case MEMORY_BAND_APPS:       return "Apps";
+    case MEMORY_BAND_BACKGROUND: return "Background";
+    default:                     return "?";
+    }
+}
+
+const char *band_key(unsigned band)
+{
+    switch (band) {
+    case MEMORY_BAND_SYSTEM:     return "system";
+    case MEMORY_BAND_FRONT:      return "front";
+    case MEMORY_BAND_APPS:       return "apps";
+    case MEMORY_BAND_BACKGROUND: return "background";
+    default:                     return "";
+    }
+}
+
+unsigned band_from_detail_flags(uint32_t flags)
+{
+    return (flags & PROCESS_DETAIL_BAND_MASK) >> PROCESS_DETAIL_BAND_SHIFT;
+}
+
+bool band_move_allowed(const struct band_context *c, unsigned target, char *why, size_t size)
+{
+    /* The kernel's rules (process_set_memory_band), in the order a
+     * person would look for the reason: what the program is first, then
+     * who asks. */
+    if (target != MEMORY_BAND_APPS && target != MEMORY_BAND_BACKGROUND)
+        return refuse(why, size, "Only Apps and Background can be chosen");
+    if (!c->known)
+        return refuse(why, size, "Its memory band is not known");
+    if (c->finished)
+        return refuse(why, size, "It has already ended");
+    if (c->now == MEMORY_BAND_SYSTEM)
+        return refuse(why, size, "It is a service: its band is System and never changes");
+    if (c->now == MEMORY_BAND_FRONT)
+        return refuse(why, size, "It is the app in front: the desktop sets that band "
+                                 "while you use it");
+    if (c->now == target)
+        return refuse(why, size, target == MEMORY_BAND_APPS ? "It is in Apps already"
+                                                            : "It is in Background already");
+    if (c->not_ours)
+        return refuse(why, size, "Only its owner or root can change this");
+    if (target == MEMORY_BAND_APPS && c->by_agent)
+        return refuse(why, size, "An agent can only move programs into Background; "
+                                 "Apps is the person's choice");
+    return true;
+}
+
+void band_error_text(int err, unsigned target, char *out, size_t size)
+{
+    switch (err) {
+    case -EPERM:
+        /* The kernel says EPERM for several rules: SIGNAL_SEND's (its
+         * owner or root, and then only a program the caller started or
+         * while the caller is in front; an agent only its own agent's
+         * programs), and a service (whose band never changes). */
+        strlcpy(out, "Only its owner or root, a program it started or while it is in "
+                     "front, an agent only its own programs; a service's band never "
+                     "changes", size);
+        break;
+    case -EACCES:
+        strlcpy(out, "An agent can only move programs into Background; Apps is the "
+                     "person's choice", size);
+        break;
+    case -ESRCH:
+        strlcpy(out, "It is no longer running", size);
+        break;
+    case -EINVAL:
+        snprintf(out, size, "%s can't be chosen: only Apps and Background can",
+                 band_name(target));
+        break;
+    default:
+        snprintf(out, size, "the kernel said %s", error_name(err < 0 ? -err : err));
+        break;
+    }
 }
 
 void format_status(const struct proc_row *row, char *out, size_t size)

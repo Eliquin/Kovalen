@@ -118,6 +118,9 @@ static void release_locked(void)
 {
     struct display_handle *old = owner;
     __atomic_store_n(&owner, NULL, __ATOMIC_RELEASE);
+    /* K835: the front app was the old owner's word; nobody's now (the
+     * next owner names its own; process_lock is a leaf under this). */
+    process_set_front(0);
     if (cover == NULL && !hold)
         console_draw(attach_console, NULL);
     if (old != NULL)

@@ -1078,8 +1078,11 @@ int process_set_memory_band(struct process *caller, int64_t pid, unsigned band);
 void process_set_front(int64_t pid);
 int64_t process_front(void);
 /* SIGMEMORY to every running program in bands 1-3 (at most 256), unless
- * that was done less than 2 s ago. True if sent now. Thread context. */
+ * that was done less than 2 s ago or another thread is sending it. True
+ * if sent now. Thread context. */
 bool process_memory_notice(void);
+/* Milliseconds since the last notice went out (UINT64_MAX: never). */
+uint64_t process_memory_notice_age_ms(void);
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
 /* Programs being taken apart now: still alive, but ending (a thread is in

@@ -188,6 +188,12 @@ struct proc_row {
     uint64_t net_bytes;             /* received + sent, all its life        */
     uint64_t disk_rate;             /* bytes per second, last interval      */
     uint64_t net_rate;              /* bytes per second, last interval      */
+    /* Its memory band (K835: MEMORY_BAND_*, abi/process.h), from the same
+     * STATS_PROCESS answer as the traffic: asked only while the Memory
+     * band column shows (monitor.want_band) - it changes as the person
+     * moves between windows, so it is asked every sample then. */
+    bool     band_known;
+    uint8_t  band;
     const char *user;               /* the account's name ("" unknown)      */
     const struct proc_extra *extra; /* path, command line; NULL unknown     */
 };
@@ -230,7 +236,7 @@ void rows_compute_io(struct proc_row *rows, size_t count, const struct proc_row 
 enum column {
     COLUMN_NAME, COLUMN_PID, COLUMN_STATUS, COLUMN_USER, COLUMN_CPU, COLUMN_CPU_TIME,
     COLUMN_MEMORY, COLUMN_DISK, COLUMN_NETWORK, COLUMN_THREADS, COLUMN_HANDLES, COLUMN_PARENT, COLUMN_STARTED,
-    COLUMN_PATH, COLUMN_COMMAND, COLUMN_PRIORITY, COLUMN_COUNT
+    COLUMN_PATH, COLUMN_COMMAND, COLUMN_PRIORITY, COLUMN_BAND, COLUMN_COUNT
 };
 struct column_info {
     const char *label;              /* the heading                          */
@@ -524,6 +530,35 @@ enum mem_part {
 };
 void memory_composition(const struct memory_stats *m, uint64_t parts[MEM_PART_COUNT]);
 
+/*
+ * MEMORY BANDS (K835; abi/process.h): when RAM runs out, the kernel ends
+ * programs from the last band to the first. The person sees the band of
+ * each program (the Memory band column, Properties, `--json`) and can
+ * move their own programs between Apps and Background (Properties). The
+ * kernel decides (process_memory_band); these only say what it would
+ * say, before asking and after a refusal, naming the rule that decided.
+ */
+/* "System", "In front", "Apps", "Background"; "?" for anything else. */
+const char *band_name(unsigned band);
+/* Its stable word for `--json` and agents: "system", "front", "apps",
+ * "background"; "" for anything else. */
+const char *band_key(unsigned band);
+/* The band in STATS_PROCESS's flags (PROCESS_DETAIL_BAND_MASK). */
+unsigned band_from_detail_flags(uint32_t flags);
+/* What the person (or an agent, `by_agent`) may ask for a program in
+ * band `now`: moving it to `target`. False with the rule in `why`. */
+struct band_context {
+    bool known;                     /* the kernel told us its band           */
+    bool finished;                  /* it has ended                          */
+    bool not_ours;                  /* another account's, and we are not root */
+    bool by_agent;                  /* an agent asks (through kui_act)       */
+    uint8_t now;                    /* MEMORY_BAND_*                         */
+};
+bool band_move_allowed(const struct band_context *c, unsigned target, char *why, size_t size);
+/* The kernel's refusal of a move to `target` in words, saying which rule
+ * decided ("Only its owner or root can change this ..."). */
+void band_error_text(int err, unsigned target, char *out, size_t size);
+
 /* "1.4 MB", "512 KB", "0 KB" - like Windows, never more than 4 digits. */
 void format_bytes(uint64_t bytes, char *out, size_t size);
 /* "12.3%": one decimal, except "0%" and "100%" (as Windows shows them). */
@@ -663,6 +698,10 @@ struct monitor {
     /* Ask each program's file and socket traffic too (the Disk or Network
      * column shows, or `taskmgr --json`): set by the caller. */
     bool             want_io;
+    /* Ask each program's memory band too (the Memory band column shows,
+     * or `taskmgr --json`; K835): set by the caller. Shares the call with
+     * want_io when both are set. */
+    bool             want_band;
 
     uint64_t         sample_ms;     /* uptime of the last sample            */
     uint64_t         samples;       /* how many were taken                  */
@@ -873,6 +912,7 @@ enum {
     MSG_DLG, MSG_DLG_OK, MSG_DLG_CANCEL, MSG_DLG_COPY, MSG_DLG_FIELD,
     MSG_DLG_ADMIN,                  /* Run new task's "administrative privileges" */
     MSG_ROOT_RUN,                   /* the root dialog's answer (K539)       */
+    MSG_DLG_BAND,                   /* Properties: move its memory band (K835) */
     MSG_PAGE_0 = 0x100,             /* + page: the rail                      */
     MSG_SORT_0 = 0x200,             /* + column: a heading                   */
     MSG_SET_SPEED_0 = 0x300,        /* + speed: Settings' radios             */
@@ -919,6 +959,16 @@ void commands_view(kui_ui *ui);
  * task button and the keys all end up here. */
 void app_action_context(struct action_context *c);
 void app_do_action(enum proc_action action);
+/* K835: move `row`'s program (its band `band`, if `known`) to the memory
+ * band `target` (MEMORY_BAND_APPS or _BACKGROUND), for the person or an
+ * agent (`by_agent`: never into Apps). Checks band_move_allowed, asks
+ * the kernel, and says in the message line how it went - a refusal with
+ * the rule that decided. True when it moved. */
+bool app_move_band(const struct proc_row *row, bool known, unsigned band, unsigned target,
+                   bool by_agent);
+/* The band_context for that question (what Properties greys out). */
+void app_band_context(const struct proc_row *row, bool known, unsigned band, bool by_agent,
+                      struct band_context *c);
 /* End these programs, in this order (the confirmation's "End"): says how
  * it went in the message line; ending ourselves closes the window last.
  * `name` is the program the user chose, for the message. */

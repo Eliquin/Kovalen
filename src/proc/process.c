@@ -2102,8 +2102,11 @@ void process_count_io(unsigned kind, int64_t bytes)
 /* The program the person is using (PROCESS_SET_FRONT; 0 none). Under
  * process_lock (read lock-free for a glance). */
 static int64_t front_pid;
-/* When SIGMEMORY last went out (ms + 1; 0 never). */
+/* When SIGMEMORY last went out (ms + 1; 0 never), and whether a sender
+ * is still walking (its array is shared: one sender at a time, however
+ * long it is held off the CPU). */
 static uint64_t notice_ms;
+static bool notice_busy;
 
 /* The band p is in (process_lock held, or a glance). */
 static unsigned band_locked(const struct process *p)
@@ -2113,6 +2116,15 @@ static unsigned band_locked(const struct process *p)
     if (p->pid == __atomic_load_n(&front_pid, __ATOMIC_RELAXED))
         return MEMORY_BAND_FRONT;
     return p->memory_band;
+}
+
+/* Is `p` the process `pid` or started by it (process_lock held)? */
+static bool descends_locked(const struct process *p, int64_t pid)
+{
+    for (; p != NULL; p = p->parent)
+        if (p->pid == pid)
+            return true;
+    return false;
 }
 
 unsigned process_memory_band(const struct process *p)
@@ -2150,10 +2162,20 @@ int process_set_memory_band(struct process *caller, int64_t pid, unsigned band)
             continue;
         if (p->state != PROCESS_ALIVE)
             break;
-        if (!cred_is_root(&caller->cred) && p->cred.uid != caller->cred.uid)
-            result = -EPERM;
+        /* Who may: SIGNAL_SEND's rules (proc/signal.c may_send) - a band
+         * decides who is ended first, so changing it is as strong as a
+         * signal. Itself; else its account (or root), an agent only its
+         * own agent's programs, and only a program it started or while it
+         * is in the foreground (process_end's rule: Task Manager). */
+        bool self = p == caller;
+        if (!self && !cred_is_root(&caller->cred) && p->cred.uid != caller->cred.uid)
+            result = -EPERM;        /* another account's */
+        else if (!self && !agent_may_touch(&caller->cred, &p->cred))
+            result = -EPERM;        /* an agent: its own programs only */
         else if (band_locked(p) == MEMORY_BAND_SYSTEM)
             result = -EPERM;        /* a service stays a service */
+        else if (!self && !descends_locked(p, caller->pid) && !in_foreground_locked(caller))
+            result = -EPERM;        /* not its own and not in the foreground */
         else {
             p->memory_band = (uint8_t)band;
             result = 0;
@@ -2174,10 +2196,16 @@ bool process_memory_notice(void)
     uint64_t last = __atomic_load_n(&notice_ms, __ATOMIC_RELAXED);
     if (last != 0 && now - last < 2000)
         return false;
-    if (!__atomic_compare_exchange_n(&notice_ms, &last, now, false, __ATOMIC_RELAXED,
+    bool idle = false;
+    if (!__atomic_compare_exchange_n(&notice_busy, &idle, true, false, __ATOMIC_ACQUIRE,
                                      __ATOMIC_RELAXED))
         return false;               /* another thread is sending it */
-    /* (Only the winner of the exchange is here, at most every 2 s.) */
+    if (!__atomic_compare_exchange_n(&notice_ms, &last, now, false, __ATOMIC_RELAXED,
+                                     __ATOMIC_RELAXED)) {
+        __atomic_store_n(&notice_busy, false, __ATOMIC_RELEASE);
+        return false;               /* sent meanwhile */
+    }
+    /* Only the holder of notice_busy is here. */
     static struct process *targets[NOTICE_MAX];
     size_t count = 0;
     uint64_t flags = spin_lock_irqsave(&process_lock);
@@ -2195,8 +2223,16 @@ bool process_memory_notice(void)
     for (size_t i = 0; i < count; i++) {
         (void)signal_send_kernel(targets[i], SIGMEMORY, 0);    /* (finishing: -ESRCH) */
         process_put(targets[i]);
+        targets[i] = NULL;
     }
+    __atomic_store_n(&notice_busy, false, __ATOMIC_RELEASE);
     return true;
+}
+
+uint64_t process_memory_notice_age_ms(void)
+{
+    uint64_t last = __atomic_load_n(&notice_ms, __ATOMIC_RELAXED);
+    return last == 0 ? UINT64_MAX : timer_uptime_ms() + 1 - last;
 }
 
 /*
@@ -2228,6 +2264,17 @@ struct process *process_pick_out_of_memory_victim(const struct process *toucher)
             most = pages;
             victim_band = band;
         }
+    }
+    /* A service that runs out itself is never protected from its own
+     * growth: if it holds more than the program the bands would end, it
+     * is the one ended (initk restarts it). Otherwise one leaking
+     * service would end the person's programs one by one. */
+    if (band_locked(toucher) == MEMORY_BAND_SYSTEM && toucher != init_process &&
+        !security_process_protected(toucher) && toucher->state == PROCESS_ALIVE) {
+        size_t own = __atomic_load_n(&toucher->private_pages, __ATOMIC_RELAXED) +
+                     __atomic_load_n(&toucher->table_pages, __ATOMIC_RELAXED);
+        if (victim == NULL || own >= most)
+            victim = (struct process *)toucher;
     }
     if (victim != NULL) {
         KASSERT(victim->references > 0);

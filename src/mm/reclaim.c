@@ -118,7 +118,11 @@ static bool keep_free_memory(void)
         if (freed == 0) {
             /* Nothing clean left: ask the programs to give back what
              * they can before an allocation fails (K835). */
-            if (pmm_free_pages_now() < USER_MEMORY_RESERVE_PAGES + (low_mark - USER_MEMORY_RESERVE_PAGES) / 2)
+            size_t low = __atomic_load_n(&low_mark, __ATOMIC_RELAXED);
+            size_t early = low > USER_MEMORY_RESERVE_PAGES
+                         ? USER_MEMORY_RESERVE_PAGES + (low - USER_MEMORY_RESERVE_PAGES) / 2
+                         : low;
+            if (pmm_free_pages_now() < early)
                 process_memory_notice();
             return false;           /* direct reclaim's and the out-of-
                                      * memory path's turn */

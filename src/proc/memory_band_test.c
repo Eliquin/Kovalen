@@ -53,15 +53,31 @@ static void stop(struct process *p)
 }
 
 /* A stand-in for the program that touched memory, or the caller of
- * PROCESS_MEMORY_BAND: the picker and the band rules read only its
- * account (and pid, never 0 here). */
+ * PROCESS_MEMORY_BAND: the picker and the band rules read its account,
+ * pid (never a real one), parent (none), size and service flag. One
+ * reference, the test's own (the picker may hand it back). */
+#define STAND_IN_PID 0x7fff0000
 static struct process *stand_in(uint32_t uid, uint32_t agent)
 {
     static struct process fake;
     memset(&fake, 0, sizeof fake);
-    fake.pid = 0x7fff0000;
+    fake.pid = STAND_IN_PID;
     fake.cred = (struct cred){ uid, GID_USERS, agent };
+    fake.state = PROCESS_ALIVE;
+    fake.references = 1;
     return &fake;
+}
+
+/* The picker's answer, its reference given back (a stand-in's by hand:
+ * it is no real process). */
+static void drop(struct process *picked)
+{
+    if (picked == NULL)
+        return;
+    if (picked->pid == STAND_IN_PID)
+        picked->references--;
+    else
+        process_put(picked);
 }
 
 /*
@@ -76,6 +92,8 @@ KTEST(out_of_memory_ends_the_background_band_first_and_the_front_app_last)
     KCHECK(a != NULL && b != NULL && c != NULL);
     struct process *toucher = stand_in(BAND_UID, 0);
     int64_t front_before = process_front();
+    int64_t foreground_before = process_foreground(NULL);
+    process_set_foreground(STAND_IN_PID);   /* Task Manager's position */
 
     /* b in the background: picked, whatever its size. */
     int moved = process_set_memory_band(toucher, process_pid(b), MEMORY_BAND_BACKGROUND);
@@ -87,13 +105,12 @@ KTEST(out_of_memory_ends_the_background_band_first_and_the_front_app_last)
     unsigned c_band = process_memory_band(c);
     struct process *second = process_pick_out_of_memory_victim(toucher);
     process_set_front(front_before);
+    process_set_foreground(foreground_before);
     unsigned c_after = process_memory_band(c);
 
     bool first_b = first == b, second_not_c = second != NULL && second != c;
-    if (first != NULL)
-        process_put(first);
-    if (second != NULL)
-        process_put(second);
+    drop(first);
+    drop(second);
     stop(a);
     stop(b);
     stop(c);
@@ -127,24 +144,42 @@ KTEST(memory_bands_follow_their_owner_and_agents_only_lower_them)
     struct process *by_agent = start_as(UID_USER, agent);
     int64_t pid = p != NULL ? process_pid(p) : 0;
 
+    int64_t foreground_before = process_foreground(NULL);
+    process_set_foreground(0);
+    /* Its own account, but neither its parent nor in the foreground. */
+    int behind = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_BACKGROUND);
+    process_set_foreground(STAND_IN_PID);   /* Task Manager's position */
     int stranger = process_set_memory_band(stand_in(UID_USER + 1, 0), pid, MEMORY_BAND_BACKGROUND);
+    /* An agent never touches the person's own programs (review K835-1). */
+    int agent_on_person = process_set_memory_band(stand_in(UID_USER, agent), pid,
+                                                  MEMORY_BAND_BACKGROUND);
+    int64_t agent_pid = by_agent != NULL ? process_pid(by_agent) : 0;
     int as_system = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_SYSTEM);
     int as_front = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_FRONT);
-    int lower = process_set_memory_band(stand_in(UID_USER, agent), pid, MEMORY_BAND_BACKGROUND);
-    unsigned lowered = p != NULL ? process_memory_band(p) : 99;
-    int raise = process_set_memory_band(stand_in(UID_USER, agent), pid, MEMORY_BAND_APPS);
+    unsigned agent_band = by_agent != NULL ? process_memory_band(by_agent) : 99;
+    int raise = process_set_memory_band(stand_in(UID_USER, agent), agent_pid, MEMORY_BAND_APPS);
+    int person_raises = process_set_memory_band(stand_in(UID_USER, 0), agent_pid, MEMORY_BAND_APPS);
+    int lower = process_set_memory_band(stand_in(UID_USER, agent), agent_pid,
+                                        MEMORY_BAND_BACKGROUND);
+    unsigned lowered = by_agent != NULL ? process_memory_band(by_agent) : 99;
+    int to_background = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_BACKGROUND);
     int person = process_set_memory_band(stand_in(UID_USER, 0), pid, MEMORY_BAND_APPS);
     unsigned raised = p != NULL ? process_memory_band(p) : 99;
     int root = process_set_memory_band(stand_in(UID_ROOT, 0), pid, MEMORY_BAND_BACKGROUND);
     int missing = process_set_memory_band(stand_in(UID_ROOT, 0), 0x7ffffff0, MEMORY_BAND_APPS);
     int service = process_set_memory_band(stand_in(UID_ROOT, 0), 1, MEMORY_BAND_BACKGROUND);
-    unsigned agent_band = by_agent != NULL ? process_memory_band(by_agent) : 99;
+    process_set_foreground(foreground_before);
     stop(p);
     stop(by_agent);
     agent_remove(agent, UID_ROOT);
 
     KCHECK(p != NULL && by_agent != NULL);
+    KCHECK_EQ(behind, -EPERM);
     KCHECK_EQ(stranger, -EPERM);
+    KCHECK_EQ(agent_on_person, -EPERM);
+    KCHECK_EQ(agent_band, MEMORY_BAND_BACKGROUND);  /* agents start there */
+    KCHECK_EQ(person_raises, 0);
+    KCHECK_EQ(to_background, 0);
     KCHECK_EQ(as_system, -EINVAL);
     KCHECK_EQ(as_front, -EINVAL);
     KCHECK_EQ(lower, 0);
@@ -155,7 +190,32 @@ KTEST(memory_bands_follow_their_owner_and_agents_only_lower_them)
     KCHECK_EQ(root, 0);
     KCHECK_EQ(missing, -ESRCH);
     KCHECK_EQ(service, -EPERM);
-    KCHECK_EQ(agent_band, MEMORY_BAND_BACKGROUND);
+}
+
+/*
+ * A service that runs out itself is ended when it holds more than the
+ * program the bands would pick; a small one still costs a program
+ * (review K835-3: one leaking service must not end the person's programs
+ * one by one).
+ */
+KTEST(a_leaking_service_is_ended_itself_before_the_persons_programs)
+{
+    struct process *app = start_as(BAND_UID, 0);
+    KCHECK(app != NULL);
+    thread_sleep_ms(50);                /* (its first pages) */
+    struct process *service = stand_in(UID_ROOT, 0);
+    service->service = true;
+    service->private_pages = 1u << 20;  /* 4 GiB: the leak */
+    struct process *big = process_pick_out_of_memory_victim(service);
+    bool big_is_itself = big == service;
+    drop(big);
+    service->private_pages = 0;         /* a small service: an app goes */
+    struct process *small = process_pick_out_of_memory_victim(service);
+    bool small_is_other = small != NULL && small != service;
+    drop(small);
+    stop(app);
+    KCHECK(big_is_itself);
+    KCHECK(small_is_other);
 }
 
 /*
