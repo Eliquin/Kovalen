@@ -1380,6 +1380,17 @@ static int fault_beside(void *argument)
 {
     (void)argument;
     int err = process_handle_fault(side_process, side_address, true, false);
+    /* The paths that only look (review of K831) read the lock too. */
+    if (err == 0)
+        err = process_check_range(side_process, side_address, PAGE_SIZE);
+    void *key_object = NULL;
+    uint64_t key_offset = 0;
+    if (err == 0 && process_futex_key(side_process, side_address, &key_object,
+                                      &key_offset) != FUTEX_KEY_PRIVATE)
+        err = -EINVAL;
+    struct process_file_mapping none[1];
+    if (err == 0 && process_file_mappings(side_process, 0, none, 1) != 0)
+        err = -EINVAL;
     __atomic_store_n(&side_result, err, __ATOMIC_SEQ_CST);
     return 0;
 }
@@ -1496,4 +1507,59 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
     KCHECK_EQ(read_hook_unmapped, 0);
     KCHECK_EQ(fault, -EFAULT);
     KCHECK(!present);
+}
+
+/*
+ * Review of K826/K831: a page read that fails half way wipes what it read
+ * before the frame goes back (file bytes, perhaps plain text), and the
+ * fault gives the error after ONE read - not again under the lock.
+ */
+static volatile int failed_reads;
+static volatile uint64_t failed_frame;
+
+static long fail_after_reading(void *frame_bytes, long read)
+{
+    __atomic_add_fetch(&failed_reads, 1, __ATOMIC_SEQ_CST);
+    failed_frame = virt_to_phys(frame_bytes);
+    return read > 0 ? -EIO : read;              /* the bytes stay in the frame */
+}
+
+KTEST(a_failed_page_read_is_wiped_and_not_read_again)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    page_cache_reclaim(SIZE_MAX);
+    failed_reads = 0;
+    failed_frame = 0;
+    page_cache_set_read_hook_for_tests(fail_after_reading);
+    int fault = mapped == 0 ? process_handle_fault(p, at + 7 * PAGE_SIZE, false, false) : 0;
+    page_cache_set_read_hook_for_tests(NULL);
+    /* The frame is free now; nothing of the file may be left in it. */
+    bool wiped = failed_frame != 0;
+    for (size_t i = 0; wiped && i < PAGE_SIZE; i++)
+        wiped = ((const uint8_t *)phys_to_virt(failed_frame))[i] == 0;
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(fault, -EIO);
+    KCHECK_EQ(failed_reads, 1);
+    KCHECK(wiped);
 }

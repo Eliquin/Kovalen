@@ -604,3 +604,33 @@ KTEST(kheap_medium_blocks_never_read_their_contents_as_a_header)
     KCHECK(consistent);
     KCHECK(heap_consistent());
 }
+
+/*
+ * Review of K838: with no 32 KiB aligned run to be had (physical memory
+ * in scattered pages), a 2/4/8 KiB kmalloc falls back to a large block
+ * rather than fail with memory free.
+ */
+KTEST(kheap_medium_sizes_fall_back_when_no_span_can_be_had)
+{
+    kheap_refuse_medium_slabs_for_tests(true);
+    kheap_drain_cpu_caches();
+    static const size_t sizes[] = { 1500, 4096, 8000 };
+    void *blocks[3];
+    bool all = true, usable = true;
+    for (int i = 0; i < 3; i++) {
+        blocks[i] = kmalloc(sizes[i]);
+        all = all && blocks[i] != NULL;
+        if (blocks[i] != NULL) {
+            memset(blocks[i], 0xA5, sizes[i]);
+            usable = usable && kheap_check(blocks[i]) == KHEAP_OK;
+        }
+    }
+    for (int i = 0; i < 3; i++)
+        kfree(blocks[i]);
+    kheap_refuse_medium_slabs_for_tests(false);
+    char problem[160];
+    bool consistent = kheap_check_consistency(problem, sizeof problem);
+    KCHECK(all);
+    KCHECK(usable);
+    KCHECK(consistent);
+}

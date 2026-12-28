@@ -64,6 +64,9 @@ const char *kheap_status_name(enum kheap_status status);
  * for tests, the shell and diagnostics, not hot paths.
  */
 bool kheap_check_consistency(char *problem, size_t size);
+/* Tests: the 2/4/8 KiB classes find no slot and no new span (true), as
+ * with fragmented physical memory; kmalloc must fall back. */
+void kheap_refuse_medium_slabs_for_tests(bool refuse);
 
 /* The small-object size classes (16 ... 8192 bytes; K838); see kheap.c. */
 #define KHEAP_CLASS_COUNT 10

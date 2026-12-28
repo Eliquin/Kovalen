@@ -430,6 +430,15 @@ static phys_addr_t take_frame(struct page_cache *pc, const struct cache_page *ke
  * already, else they are read from the file system now. NULL with *error
  * set (-ENOMEM, or the file system's error).
  */
+/* Tests: a page read from the file system returns this instead (the
+ * bytes it read stay in the frame): a read that fails half way. */
+static long (*page_read_hook)(void *frame_bytes, long read);
+
+void page_cache_set_read_hook_for_tests(long (*hook)(void *frame_bytes, long read))
+{
+    __atomic_store_n(&page_read_hook, hook, __ATOMIC_RELEASE);
+}
+
 static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const void *data,
                                    size_t length, int *error)
 {
@@ -458,7 +467,11 @@ static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const 
     } else if (at < pc->size) {
         size_t want = pc->size - at < PAGE_SIZE ? (size_t)(pc->size - at) : PAGE_SIZE;
         long n = vfs_pread_direct(pc->reader, at, phys_to_virt(frame), want);
+        long (*hook)(void *, long) = __atomic_load_n(&page_read_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL)
+            n = hook(phys_to_virt(frame), n);
         if (n < 0) {
+            secure_zero(phys_to_virt(frame), want);   /* a part may be read (K826) */
             pmm_free_page(frame);
             kfree(cp);
             *error = (int)n;            /* (a fault makes it -EIO) */
@@ -1242,6 +1255,7 @@ static int map_private_copy(struct page_cache *pc, struct vm_region *r, uintptr_
     memcpy(phys_to_virt(frame), phys_to_virt(cp->frame), PAGE_SIZE);
     int err = vmm_map_page(r->space, va, frame, VMM_USER | VMM_WRITE);
     if (err < 0) {
+        secure_zero(phys_to_virt(frame), PAGE_SIZE);    /* the file's bytes (K826) */
         pmm_free_page(frame);
         return err;
     }
@@ -1267,8 +1281,8 @@ int page_cache_fill(struct page_cache *pc, uint64_t index)
         err = -EIO;
     else if (index * PAGE_SIZE >= ALIGN_UP(pc->size, PAGE_SIZE))
         err = -EFAULT;
-    else if (page_get(pc, index, &err) == NULL && err == 0)
-        err = -EIO;
+    else if (page_get(pc, index, &err) == NULL)
+        err = err == -ENOMEM ? -ENOMEM : -EIO;     /* as page_cache_fault says */
     mutex_unlock(&pc->lock);
     return err;
 }
@@ -1309,6 +1323,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
             user_memory_backed(1);
             user_memory_count_copy();
         } else {
+            secure_zero(phys_to_virt(frame), PAGE_SIZE);    /* the copy (K826) */
             pmm_free_page(frame);       /* (can't happen under our lock) */
         }
         mutex_unlock(&pc->lock);

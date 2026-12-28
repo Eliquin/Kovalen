@@ -1061,8 +1061,18 @@ static void *alloc_large(size_t size)
  * slots become "allocated" in their slabs with no recorded size, and are
  * poisoned whole.
  */
+/* Test switch: medium classes find no slot and no span (K838's fallback). */
+static bool medium_refused_for_tests;
+
+void kheap_refuse_medium_slabs_for_tests(bool refuse)
+{
+    __atomic_store_n(&medium_refused_for_tests, refuse, __ATOMIC_RELAXED);
+}
+
 static void cache_refill(struct cpu_cache *c, int ci)
 {
+    if (class_is_medium(ci) && __atomic_load_n(&medium_refused_for_tests, __ATOMIC_RELAXED))
+        return;
     struct size_class *cls = &classes[ci];
     uint32_t want = cache_limit(ci) / 2;
     uint32_t had = c->count[ci];
@@ -1227,6 +1237,12 @@ static void *kmalloc_untracked(size_t size)
             cache_refill(c, ci);
         if (c->count[ci] == 0) {
             spin_unlock_irqrestore(&c->lock, flags);
+            /* A medium class needs 8 free pages in a row, 32 KiB aligned;
+             * free memory in scattered pages may have none. The block
+             * fits a large one too (page by page, as before K838): take
+             * that rather than fail with plenty of memory free. */
+            if (class_is_medium(ci))
+                return alloc_large(size);
             count_failure();
             return NULL;
         }

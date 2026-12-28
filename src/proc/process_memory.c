@@ -428,8 +428,12 @@ int process_handle_fault(struct process *p, uintptr_t address, bool write, bool 
                     __atomic_load_n(&unlocked_read_hook, __ATOMIC_ACQUIRE);
                 if (hook != NULL)
                     hook(p);
-                page_cache_fill(pc, index);     /* (a failure shows below) */
+                int filled = page_cache_fill(pc, index);
                 page_cache_put(pc);
+                /* A failed read (-EIO, -ENOMEM; -EFAULT past the end) is
+                 * the fault's answer: the page is not read again. */
+                if (filled < 0)
+                    return filled;
                 continue;
             } else {
                 err = resolve(p, r, va, write, exec);
@@ -943,7 +947,7 @@ size_t process_file_mappings(struct process *p, uintptr_t from,
                              struct process_file_mapping *out, size_t max)
 {
     size_t count = 0;
-    rwsem_write_lock(&p->memory_lock);
+    rwsem_read_lock(&p->memory_lock);
     struct vm_region *r;
     for_regions_from(p, from, r) {
         if (count == max)
@@ -956,7 +960,7 @@ size_t process_file_mappings(struct process *p, uintptr_t from,
             .writes_file = r->shared && (r->max_prot & MEMORY_WRITE),
         };
     }
-    rwsem_write_unlock(&p->memory_lock);
+    rwsem_read_unlock(&p->memory_lock);
     return count;
 }
 
@@ -1116,9 +1120,9 @@ int process_check_range(struct process *p, uintptr_t address, size_t length)
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    rwsem_write_lock(&p->memory_lock);
+    rwsem_read_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
-    rwsem_write_unlock(&p->memory_lock);
+    rwsem_read_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1285,7 +1289,7 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     *key_offset = 0;
     if (rwsem_held_by_me(&p->memory_lock))
         return kind;
-    rwsem_write_lock(&p->memory_lock);
+    rwsem_read_lock(&p->memory_lock);
     struct vm_region *r = find_region(p, address);
     if (r != NULL && r->kind == REGION_SHARED) {
         kobject_get(&r->shm->object);
@@ -1298,7 +1302,7 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     }
     if (kind != FUTEX_KEY_PRIVATE)
         *key_offset = r->offset * PAGE_SIZE + (address - r->start);
-    rwsem_write_unlock(&p->memory_lock);
+    rwsem_read_unlock(&p->memory_lock);
     return kind;
 }
 
