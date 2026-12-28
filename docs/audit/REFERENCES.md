@@ -294,6 +294,33 @@ audit (docs/audit/BUGS_AND_RISKS.md, FEATURE_COMPLETENESS.md section 1).
 | 1.11 | Group soft limit and pressure signal | adopt | K835 |
 | 1.12 | One definition of "available" | keep | (done) |
 
+### 1.14 Where Kovalen can go further than any of them
+
+Each system above was held back by what it already had: Linux by `fork`
+and overcommit, NT by thirty years of programs, XNU by Mach's shadow
+objects. Starting from scratch, Kovalen can put together decisions that
+none of them has in one place:
+
+- **Promises that hold, and pressure that is told early.** NT's strict
+  commit (no surprise kills) together with XNU's warnings and priority
+  bands (who goes first, decided early). Today nobody has both: NT has
+  no jetsam, XNU overcommits.
+- **Memory that knows whose it is.** Every page charged to a program, its
+  group and its agent identity (docs/AGENTS.md), with priority bands that
+  put an agent's background work below the person's open document. The
+  person can see, limit and stop an agent's memory like its files.
+- **Honest, machine-readable memory state.** One definition of
+  "available", the pressure level, who holds what and why something was
+  ended, in a stable record agents and Task Manager read the same way.
+  Linux got there late (MemAvailable, PSI) and in pieces.
+- **Memory objects with rights from the start** (the Zircon idea) instead
+  of adding sharing, file maps and DMA as three mechanisms and joining
+  them later.
+- **The narrow locks before the code grows** (1.6), instead of a
+  twenty-year retrofit.
+
+These are directions for the owner to choose, not yet designs.
+
 ### Sources (public)
 
 - Linux: kernel documentation (admin-guide/mm, "Overcommit accounting",
