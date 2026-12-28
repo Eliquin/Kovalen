@@ -65,6 +65,7 @@ static uint32_t         total_threads;
  * the program that handed it over with CONSOLE_FOREGROUND_SET (0: the
  * kernel did; see process_hand_foreground). Under process_lock. */
 static int64_t foreground_pid;
+static unsigned band_locked(const struct process *p);     /* K835, below */
 static struct handover foreground_handed;   /* proc/handover.h */
 static void foreground_process_ended(struct process *p);
 static struct wait_queue foreground_waiters =
@@ -816,6 +817,11 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     p->disk_service = (flags_in & SPAWN_DISK_SERVICE) != 0;
     p->service = parent != NULL &&
                  (parent == init_process || (parent->service && !parent->session_manager));
+    /* K835: agents start in the background band; a background job's
+     * children stay there with it. */
+    p->memory_band = p->cred.agent != 0 ||
+                     (parent != NULL && parent->memory_band == MEMORY_BAND_BACKGROUND)
+                   ? MEMORY_BAND_BACKGROUND : MEMORY_BAND_APPS;
     if (flags_in & SPAWN_INIT)
         init_process = p;
     if (flags_in & SPAWN_HOLD)
@@ -2061,7 +2067,8 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
                       (p->terminal != NULL ? PROCESS_DETAIL_TERMINAL : 0) |
                       (p->root_task ? PROCESS_DETAIL_ROOT_TASK : 0) |
                       (p->command_line_cut ? PROCESS_DETAIL_CUT : 0) |
-                      (p->cred.agent != 0 ? PROCESS_DETAIL_AGENT : 0);
+                      (p->cred.agent != 0 ? PROCESS_DETAIL_AGENT : 0) |
+                      (band_locked(p) << PROCESS_DETAIL_BAND_SHIFT);
         out->children = p->child_count;
         out->ended_by = p->ended_by;
         result = 0;
@@ -2090,26 +2097,136 @@ void process_count_io(unsigned kind, int64_t bytes)
         __atomic_add_fetch(&p->io_bytes[kind], (uint64_t)bytes, __ATOMIC_RELAXED);
 }
 
+/* ------------------------------------------------- memory bands (K835) -- */
+
+/* The program the person is using (PROCESS_SET_FRONT; 0 none). Under
+ * process_lock (read lock-free for a glance). */
+static int64_t front_pid;
+/* When SIGMEMORY last went out (ms + 1; 0 never). */
+static uint64_t notice_ms;
+
+/* The band p is in (process_lock held, or a glance). */
+static unsigned band_locked(const struct process *p)
+{
+    if (p->service || p == init_process || security_process_protected(p))
+        return MEMORY_BAND_SYSTEM;
+    if (p->pid == __atomic_load_n(&front_pid, __ATOMIC_RELAXED))
+        return MEMORY_BAND_FRONT;
+    return p->memory_band;
+}
+
+unsigned process_memory_band(const struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    unsigned band = band_locked(p);
+    spin_unlock_irqrestore(&process_lock, flags);
+    return band;
+}
+
+void process_set_front(int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    __atomic_store_n(&front_pid, pid > 0 ? pid : 0, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+int64_t process_front(void)
+{
+    return __atomic_load_n(&front_pid, __ATOMIC_RELAXED);
+}
+
+int process_set_memory_band(struct process *caller, int64_t pid, unsigned band)
+{
+    if (band != MEMORY_BAND_APPS && band != MEMORY_BAND_BACKGROUND)
+        return -EINVAL;
+    bool agent = caller->cred.agent != 0;
+    if (band == MEMORY_BAND_APPS && agent)
+        return -EACCES;             /* less likely to be ended: the person's */
+    int result = -ESRCH;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        if (p->pid != (pid == 0 ? caller->pid : pid))
+            continue;
+        if (p->state != PROCESS_ALIVE)
+            break;
+        if (!cred_is_root(&caller->cred) && p->cred.uid != caller->cred.uid)
+            result = -EPERM;
+        else if (band_locked(p) == MEMORY_BAND_SYSTEM)
+            result = -EPERM;        /* a service stays a service */
+        else {
+            p->memory_band = (uint8_t)band;
+            result = 0;
+        }
+        break;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+/* At most this many programs are signalled by one notice (the list is
+ * walked under a spinlock; the signals are sent after it). */
+#define NOTICE_MAX 256
+
+bool process_memory_notice(void)
+{
+    uint64_t now = timer_uptime_ms() + 1;
+    uint64_t last = __atomic_load_n(&notice_ms, __ATOMIC_RELAXED);
+    if (last != 0 && now - last < 2000)
+        return false;
+    if (!__atomic_compare_exchange_n(&notice_ms, &last, now, false, __ATOMIC_RELAXED,
+                                     __ATOMIC_RELAXED))
+        return false;               /* another thread is sending it */
+    /* (Only the winner of the exchange is here, at most every 2 s.) */
+    static struct process *targets[NOTICE_MAX];
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        if (count == NOTICE_MAX)
+            break;
+        if (p->state == PROCESS_ALIVE && p->space != NULL &&
+            band_locked(p) != MEMORY_BAND_SYSTEM) {
+            p->references++;            /* process_get, under the lock held */
+            targets[count++] = p;
+        }
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    for (size_t i = 0; i < count; i++) {
+        (void)signal_send_kernel(targets[i], SIGMEMORY, 0);    /* (finishing: -ESRCH) */
+        process_put(targets[i]);
+    }
+    return true;
+}
+
+/*
+ * Which program to end: the last band first, the biggest in it (its own
+ * pages and its page tables - audit MM-3: a program made of tables alone
+ * was never picked). Never a service (band SYSTEM): no program's memory
+ * need ends one (K835).
+ */
 struct process *process_pick_out_of_memory_victim(const struct process *toucher)
 {
     struct process *victim = NULL;
     size_t most = 0;
+    unsigned victim_band = 0;
     bool root = cred_is_root(&toucher->cred);
     uint64_t flags = spin_lock_irqsave(&process_lock);
     list_for_each(node, &all_processes) {
         struct process *p = list_entry(node, struct process, all_node);
-        if (p->state != PROCESS_ALIVE || p->space == NULL || p == init_process ||
-            security_process_protected(p))
+        if (p->state != PROCESS_ALIVE || p->space == NULL)
             continue;
+        unsigned band = band_locked(p);
+        if (band == MEMORY_BAND_SYSTEM)
+            continue;               /* process 1, securityk, the services */
         if (!root && p->cred.uid != toucher->cred.uid)
             continue;               /* nobody's memory need ends another's */
-        /* Its own pages and its page tables (audit MM-3: a program made
-         * of tables alone was never picked). */
         size_t pages = __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED) +
                        __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
-        if (victim == NULL || pages > most) {
+        if (victim == NULL || band > victim_band || (band == victim_band && pages > most)) {
             victim = p;
             most = pages;
+            victim_band = band;
         }
     }
     if (victim != NULL) {

@@ -115,9 +115,14 @@ static bool keep_free_memory(void)
         if (freed < KEEPER_STEP)
             freed += reclaim_pools();
         __atomic_add_fetch(&background_pages, freed, __ATOMIC_RELAXED);
-        if (freed == 0)
-            return false;           /* nothing clean left: direct reclaim's
-                                     * and the out-of-memory path's turn */
+        if (freed == 0) {
+            /* Nothing clean left: ask the programs to give back what
+             * they can before an allocation fails (K835). */
+            if (pmm_free_pages_now() < USER_MEMORY_RESERVE_PAGES + (low_mark - USER_MEMORY_RESERVE_PAGES) / 2)
+                process_memory_notice();
+            return false;           /* direct reclaim's and the out-of-
+                                     * memory path's turn */
+        }
     }
     return true;
 }

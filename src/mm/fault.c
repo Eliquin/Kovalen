@@ -24,10 +24,13 @@
  * (which may sleep and fault the page in) and tries again (sync/futex.c).
  *
  * OUT OF MEMORY
- * If no RAM can be found for a page, the BIGGEST program is ended (K94):
- * the one with the most private pages among those the toucher's account
- * could end itself, never the protected security service
- * (process_pick_out_of_memory_victim). If that is another program, it is
+ * If no RAM can be found for a page, every program but the services is
+ * first asked to give memory back (SIGMEMORY, at most once in 2 s; K835)
+ * and given a quarter of a second. Then a program is ended: the last
+ * memory band first (background, then the other apps, then the front
+ * app - abi/process.h MEMORY BANDS), the biggest in it (K94: the most
+ * private pages and tables), among those the toucher's account could end
+ * itself; never a service (process_pick_out_of_memory_victim). If that is another program, it is
  * ended, and the touch tries again as its memory comes back (up to a
  * second). If the toucher is the biggest, or nothing came back, the
  * toucher is ended with EXIT_OUT_OF_MEMORY and a line in the log. From
@@ -164,6 +167,16 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_MAY_WAIT) > 0)
         err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
+    if (err == -ENOMEM && process_memory_notice()) {
+        /* K835: first ask every program but the services to give back
+         * what it can (SIGMEMORY), and give them a quarter of a second
+         * before anything is ended. */
+        for (int i = 0; i < 5 && err == -ENOMEM; i++) {
+            thread_sleep_ms(50);
+            err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                       (error & PF_FETCH) != 0);
+        }
+    }
     if (err == -ENOMEM) {
         struct process *victim = process_pick_out_of_memory_victim(p);
         if (victim != NULL && victim != p) {

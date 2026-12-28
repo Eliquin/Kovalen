@@ -14,6 +14,7 @@
  */
 #include "proc/syscall_process.h"
 #include "proc/process.h"
+#include "proc/syscall_display.h"
 #include "fs/storage.h"
 #include "proc/object.h"
 #include "proc/pipe.h"
@@ -649,6 +650,17 @@ int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     case PROCESS_RGROUP_STATS:  return rgroup_stats_op(a, b);
     case PROCESS_RGROUP_SPAWN:  return rgroup_spawn_op(a, b, c);
     case PROCESS_RGROUP_KILL:   return rgroup_kill_op(a);
+    case PROCESS_MEMORY_BAND:
+        if (b > UINT32_MAX || c != 0)
+            return -EINVAL;             /* (unused arguments are refused) */
+        return process_set_memory_band(process_current(), (int64_t)a, (unsigned)b);
+    case PROCESS_SET_FRONT:
+        if (b != 0 || c != 0)
+            return -EINVAL;
+        if (!display_owned_by(process_pid(process_current())))
+            return -EPERM;              /* only the desktop knows the front */
+        process_set_front((int64_t)a);
+        return 0;
     default:                    return -EINVAL;
     }
 }

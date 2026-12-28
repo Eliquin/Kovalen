@@ -400,6 +400,11 @@ struct process {
      * the session manager starts for the person (the login screen, the
      * desktop). A logout ends everything else (session/session.c). */
     bool               service;
+    /* Its chosen memory band (K835, abi/process.h MEMORY BANDS):
+     * MEMORY_BAND_APPS or _BACKGROUND; under the process lock. The band
+     * it is in is process_memory_band's (a service is SYSTEM; the front
+     * app FRONT). */
+    uint8_t            memory_band;
     /* A child of it ended (SYS_WAIT with pid -1 waits here). Under the
      * process lock. */
     struct wait_queue  child_waiters;
@@ -1064,6 +1069,17 @@ void process_count_io(unsigned kind, int64_t bytes);
  * NULL if there is none.
  */
 struct process *process_pick_out_of_memory_victim(const struct process *toucher);
+
+/* K835 (abi/process.h, MEMORY BANDS). The band `p` is in now. */
+unsigned process_memory_band(const struct process *p);
+/* PROCESS_MEMORY_BAND's rules, for `caller`. */
+int process_set_memory_band(struct process *caller, int64_t pid, unsigned band);
+/* PROCESS_SET_FRONT (the caller checked it owns the screen). */
+void process_set_front(int64_t pid);
+int64_t process_front(void);
+/* SIGMEMORY to every running program in bands 1-3 (at most 256), unless
+ * that was done less than 2 s ago. True if sent now. Thread context. */
+bool process_memory_notice(void);
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
 /* Programs being taken apart now: still alive, but ending (a thread is in

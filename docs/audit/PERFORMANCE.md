@@ -97,3 +97,13 @@ misses on a RAM file) are the only new work on that path. To be judged
 on the Legion with a file on the NVMe, where read-ahead saves 59 of 64
 disk requests (test faults_read_a_mapped_file_ahead_in_growing_windows).
 Not measured on the Legion.
+
+K833 and K834 (aging across files; the memory keeper), 5 boots each side
+against 8a9afca: all 10 mm.fault rows the same within the noise (the
+cached walk 271 -> 215 us, the cold walk 2.24 -> 2.22 ms, the anonymous
+faults -13 % to +12 %). As predicted before the run: one atomic store per
+page hit and one global spinlock per page added or dropped cost nothing
+measurable next to a fault. The noise was wider than in earlier runs (a
+kernel build ran on the host beside part of it), so a small cost would
+not have shown; the change is about which pages go, which the tests
+check. Not measured on the Legion.
