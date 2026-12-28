@@ -73,6 +73,8 @@ static uint32_t soak_seconds(void)
     return s > SOAK_MAX_S ? SOAK_MAX_S : (uint32_t)s;
 }
 
+static size_t soak_go_failed;      /* GO files that could not be made */
+
 struct worker {
     struct process *p;
     char ready[32], go[32];
@@ -101,10 +103,36 @@ static int worker_end(struct worker *w)
     int code = -99999;
     if (w->p == NULL)
         return code;
+    /* GO, checked: under pressure making it can fail (said, and tried
+     * again for half a minute). */
     struct vfs_file *f;
-    if (vfs_open(w->go, FILE_WRITE | FILE_CREATE, &f) == 0)
-        vfs_close(f);
-    if (process_wait(w->p, &code, false, timer_deadline_ms(300000)) < 0) {
+    int made = -1;
+    for (int tries = 0; tries < 300; tries++) {
+        made = vfs_open(w->go, FILE_WRITE | FILE_CREATE, &f);
+        if (made == 0) {
+            vfs_close(f);
+            break;
+        }
+        if (tries == 0)
+            kprintf("    making %s failed: %d (tried again)\n", w->go, made);
+        thread_sleep_ms(100);
+    }
+    if (made != 0)
+        soak_go_failed++;
+    /* Not ended within a minute: say where it is, twice 5 s apart (is it
+     * moving?), then give it the rest of its time. */
+    if (process_wait(w->p, &code, false, timer_deadline_ms(60000)) < 0) {
+        for (int look = 0; look < 2; look++) {
+            kprintf("    slow to end: process %ld, %zu private and %zu compressed pages\n",
+                    (long)w->p->pid, __atomic_load_n(&w->p->private_pages, __ATOMIC_RELAXED),
+                    __atomic_load_n(&w->p->compressed_pages, __ATOMIC_RELAXED));
+            process_report_threads(w->p);
+            if (process_wait(w->p, &code, false, timer_deadline_ms(5000)) == 0)
+                break;
+        }
+    }
+    if (w->p->state == PROCESS_ALIVE &&
+        process_wait(w->p, &code, false, timer_deadline_ms(235000)) < 0) {
         process_kill(w->p);
         process_wait(w->p, &code, false, WAIT_FOREVER);
         code = -99999;
@@ -119,6 +147,7 @@ static int worker_end(struct worker *w)
 KTEST(mm_pressure_soak_compresses_under_pressure_and_loses_nothing)
 {
     uint32_t seconds = soak_seconds();
+    soak_go_failed = 0;
     struct compressed_stats before, st;
     struct user_memory_stats um_before, um_after;
     compressed_get_stats(&before);
@@ -207,6 +236,7 @@ KTEST(mm_pressure_soak_compresses_under_pressure_and_loses_nothing)
             (unsigned long)(um_after.out_of_memory - um_before.out_of_memory), first_bad);
 
     KCHECK(cycles > 0);
+    KCHECK_EQ(soak_go_failed, 0);
     KCHECK_EQ(spawn_failed, 0);
     KCHECK_EQ(lost, 0);
     KCHECK_EQ(crashed, 0);
