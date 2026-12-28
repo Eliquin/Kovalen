@@ -13,6 +13,8 @@
 #include "mm/user_memory.h"
 #include "mm/page_cache.h"
 #include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/memory.h"
 #include "mm/leakcheck.h"
 #include "mm/kheap.h"
 #include "fs/vfs.h"
@@ -1033,6 +1035,56 @@ KTEST(a_cache_whose_size_cannot_be_read_is_never_an_empty_file)
     KCHECK_EQ(read_broken, -EIO);       /* not 0 bytes: an empty file */
     KCHECK(after == NULL);              /* off the registry */
     KCHECK(right);
+}
+
+/*
+ * K826: a private copy of a file page (copy-on-write) is wiped when it is
+ * given back, as the cache's own pages are: a file on an encrypted volume
+ * leaves no plain text in free memory.
+ */
+KTEST(a_private_copy_of_a_file_page_is_wiped_when_given_back)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_PRIVATE, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    /* A write fault: the private copy, holding the file's bytes. */
+    int copied = mapped == 0 ? process_handle_fault(p, at, true, false) : -1;
+    phys_addr_t frame = PHYS_NULL;
+    unsigned flags = 0;
+    bool present = copied == 0 && vmm_query(p->space, at, &frame, &flags);
+    bool is_copy = present && !(flags & VMM_SHARED);
+    int unmapped = mapped == 0 ? process_unmap_range(p, at, PAGE_SIZE) : -1;
+    /* The freed frame, read at once (another use would zero it too). */
+    size_t file_bytes = 0;
+    if (is_copy) {
+        const uint8_t *bytes = phys_to_virt(frame);
+        for (size_t i = 1; i < PAGE_SIZE; i++)          /* (byte 0 of the pattern is 0) */
+            file_bytes += bytes[i] == cache_pattern(i);
+    }
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(copied, 0);
+    KCHECK(is_copy);
+    KCHECK_EQ(unmapped, 0);
+    KCHECK(file_bytes < 64);            /* zero gives ~1 in 256 matches; unwiped 4095 */
 }
 
 /*

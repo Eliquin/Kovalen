@@ -511,6 +511,7 @@ static int fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
         if (page_add(pc, index + i, buffer + from, length, &err) == NULL)
             break;
     }
+    secure_zero(buffer, bytes);         /* file bytes, perhaps plain text (K826) */
     kfree(buffer);
     return n < 0 ? (int)n : 0;
 }
@@ -1320,7 +1321,11 @@ static void unmapped_page(const struct vmm_page_info *info, void *context)
     struct unmapping *u = context;
     u->mapped_gone++;
     if (!(info->flags & VMM_SHARED)) {
-        pmm_free_page(info->pa);        /* a private copy */
+        /* A private copy of a file page: wiped like the cache's own pages
+         * (K826: a file on an encrypted volume leaves no plain text in
+         * free memory). */
+        secure_zero(phys_to_virt(info->pa), PAGE_SIZE);
+        pmm_free_page(info->pa);
         u->private_freed++;
         return;
     }

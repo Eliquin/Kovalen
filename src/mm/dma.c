@@ -35,6 +35,7 @@
  * it is given.
  */
 #include "mm/dma.h"
+#include "lib/sha256.h"         /* secure_zero */
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "drivers/iommu/iommu.h"
@@ -309,6 +310,10 @@ void dma_free_coherent(void *virt, size_t bytes)
     if (iommu_unmap(found->dev, found->device_address, found->pages) < 0)
         panic("dma_free_coherent: %p was not mapped for its device", virt);
     unlist(found, true, false);
+    /* What the device read or wrote - a disk's sectors, perhaps an
+     * encrypted volume's plain text - leaves no copy in free memory
+     * (K826). */
+    secure_zero(phys_to_virt(phys), found->pages * PAGE_SIZE);
     pmm_free_pages(phys, found->pages);
     kfree(found);
 }

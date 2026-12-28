@@ -380,3 +380,23 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
     KCHECK_EQ(after.buffers, before.buffers);
     KCHECK_EQ(after.failures, before.failures + 4);     /* the four clashes */
 }
+
+/*
+ * K826: a freed DMA buffer leaves nothing of what the device moved in free
+ * memory (a disk's sectors may be an encrypted volume's plain text).
+ */
+KTEST(a_freed_dma_buffer_leaves_no_data_in_free_memory)
+{
+    dma_addr_t device = 0;
+    uint8_t *buffer = dma_alloc_coherent(NULL, 2 * PAGE_SIZE, 0, &device);
+    KCHECK(buffer != NULL);
+    if (buffer == NULL)
+        return;
+    memset(buffer, 0xA5, 2 * PAGE_SIZE);
+    const uint8_t *after = phys_to_virt((phys_addr_t)device);   /* identity: no IOMMU here */
+    dma_free_coherent(buffer, 2 * PAGE_SIZE);
+    size_t left = 0;
+    for (size_t i = 0; i < 2 * PAGE_SIZE; i++)
+        left += after[i] == 0xA5;
+    KCHECK_EQ(left, 0);
+}
