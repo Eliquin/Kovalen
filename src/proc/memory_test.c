@@ -945,12 +945,18 @@ KTEST(making_room_writes_back_pages_dirty_only_in_a_mapping)
         return;
     const char *go = "/tmp/maptest-shared-go";
     vfs_unlink(go);
+    /* Made by the kernel (root); the program runs as an ordinary account. */
+    KCHECK_EQ(vfs_chmod(CACHE_FILE, 0666), 0);
     const char *argv[] = { "maptest", "write-shared", CACHE_FILE, "64", go };
     struct process *p = start(argv, 5);
     uint64_t deadline = timer_deadline_ms(20000);
-    while (p != NULL && !file_exists(go) && timer_ticks() < deadline)
-        thread_sleep_ms(5);
+    int early = 0;
+    while (p != NULL && !file_exists(go) && timer_ticks() < deadline &&
+           process_wait(p, &early, false, timer_deadline_ms(5)) < 0)
+        ;
     bool written = p != NULL && file_exists(go);
+    if (!written && p != NULL)
+        kprintf("maptest write-shared: no signal (exit code %d if it ended)\n", early);
     struct page_cache *pc = NULL;
     int got = page_cache_get(f, &pc);
     size_t before = got == 0 ? page_cache_resident(pc) : 0;
