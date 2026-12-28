@@ -86,6 +86,13 @@ static size_t private_pages(struct process *p)
     return __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED);
 }
 
+/* The program's page tables: promised and charged like its memory (audit
+ * MM-3), so the machine's and the group's totals include them. */
+static size_t tables(struct process *p)
+{
+    return __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+}
+
 static uint64_t machine_committed(void)
 {
     struct user_memory_stats s;
@@ -106,7 +113,7 @@ KTEST(memory_reserved_none_promises_only_what_is_made_usable)
     if (p == NULL)
         return;
     size_t c0 = committed(p), r0 = private_pages(p), v0 = p->reserved_pages;
-    size_t regions0 = p->region_count;
+    size_t regions0 = p->region_count, t0 = tables(p);
     uint64_t m0 = machine_committed();
     KCHECK(GIB_PAGES > process_memory_limit_pages());   /* the case that failed */
 
@@ -166,12 +173,12 @@ KTEST(memory_reserved_none_promises_only_what_is_made_usable)
     KCHECK_EQ(map_at(p, AREA, GIB_PAGES, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
     KCHECK_EQ(process_protect(p, AREA, 40 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), 0);
     KCHECK_EQ(process_handle_fault(p, AREA + 3 * PAGE_SIZE, true, false), 0);
-    KCHECK_EQ(machine_committed(), m0 + 40);
+    KCHECK_EQ(machine_committed(), m0 + 40 + (tables(p) - t0));   /* + the new tables */
     end_sleeper(p);
     uint64_t deadline = timer_deadline_ms(5000);
-    while (machine_committed() > m0 - c0 && timer_ticks() < deadline)
+    while (machine_committed() > m0 - c0 - t0 && timer_ticks() < deadline)
         thread_sleep_ms(5);
-    KCHECK_EQ(machine_committed(), m0 - c0);
+    KCHECK_EQ(machine_committed(), m0 - c0 - t0);
 }
 
 /*
@@ -200,7 +207,7 @@ KTEST(memory_reserved_a_refused_commit_changes_nothing)
 
     struct rgroup_stats gs;
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0);
+    KCHECK_EQ(gs.committed_pages, c0 + tables(p));       /* its tables too (MM-3) */
     KCHECK_EQ(rgroup_set_memory_limit(g, gs.committed_pages + 10), 0);
     KCHECK_EQ(process_protect(p, AREA, 11 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), -ENOMEM);
     KCHECK_EQ(committed(p), c0);
@@ -416,7 +423,7 @@ KTEST(memory_reserved_two_threads_protecting_overlapping_ranges_keep_the_books)
     if (p == NULL)
         return;
     size_t c0 = committed(p), r0 = private_pages(p), regions0 = p->region_count;
-    size_t v0 = p->reserved_pages;
+    size_t v0 = p->reserved_pages, t0 = tables(p);
     uint64_t m0 = machine_committed();
     KCHECK_EQ(map_at(p, AREA, RACE_PAGES, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
     struct protect_race t[2] = {
@@ -434,7 +441,7 @@ KTEST(memory_reserved_two_threads_protecting_overlapping_ranges_keep_the_books)
     }
     /* Each window was made usable whole once: every page promised, once. */
     KCHECK_EQ(committed(p), c0 + RACE_PAGES);
-    KCHECK_EQ(machine_committed(), m0 + RACE_PAGES);
+    KCHECK_EQ(machine_committed(), m0 + RACE_PAGES + (tables(p) - t0));
     KCHECK(p->region_count <= regions0 + 2 * 300 * 2 + 1);
     unmap_and_check(ktest_ctx, p, AREA, RACE_PAGES, c0, regions0, v0);
     KCHECK_EQ(private_pages(p), r0);
