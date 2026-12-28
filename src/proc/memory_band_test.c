@@ -29,10 +29,15 @@
 
 static struct process *start_as(uint32_t uid, uint32_t agent)
 {
-    struct cred cred = { uid, GID_USERS, agent };
+    struct cred cred = { uid, GID_USERS, 0 };
     const char *argv[] = { "spin", "sleep" };
     struct process *p;
-    if (process_spawn_as(argv[0], argv, 2, NULL, "/", 0, &cred, &p) < 0)
+    /* A program is its parent's agent whatever a cred says: an agent's
+     * program is started as one (process_spawn_agent). */
+    int err = agent != 0
+        ? process_spawn_agent(argv[0], argv, 2, NULL, "/", 0, &cred, NULL, NULL, NULL, agent, &p)
+        : process_spawn_as(argv[0], argv, 2, NULL, "/", 0, &cred, &p);
+    if (err < 0)
         return NULL;
     return p;
 }
