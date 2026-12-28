@@ -281,7 +281,8 @@ struct process {
     bool               suspended;
     struct wait_queue  resume_waiters;  /* its threads while suspended      */
 
-    struct mutex       memory_lock; /* protects regions and the counts     */
+    struct rwsem       memory_lock; /* the regions and the counts: faults
+                                       read, every change writes (K831)   */
     /* An agent's program (K430 review): held by SYS_MEMORY's file map from
      * taking the file's handle until the mapping is added, and by a
      * revocation from closing the handles until it has looked at the
@@ -300,7 +301,12 @@ struct process {
     size_t             committed_pages; /* promised (mm/user_memory.h)    */
     size_t             touch_committed_pages; /* of those, the pages of
                                            MEMORY_ON_TOUCH mappings that
-                                           have RAM (memory_lock)         */
+                                           have RAM (memory_lock written,
+                                           or read + touch_lock)          */
+    /* Faults run side by side under memory_lock read (K831): their
+     * promises on touch change committed_pages and touch_committed_pages
+     * under this. */
+    struct spinlock    touch_lock;
     size_t             reserved_pages;  /* in all regions: the address
                                            space it set aside             */
     /* Its page tables (audit MM-3): promised like its memory, charged to
@@ -958,6 +964,9 @@ void process_free_all_memory(struct process *p);
  * region in two (NULL: none). */
 struct page_cache;
 void process_memory_set_split_hook_for_tests(void (*hook)(struct page_cache *pc));
+/* Called by a fault with memory_lock let go, before it reads a file page
+ * (K831); NULL to stop. */
+void process_memory_set_unlocked_read_hook_for_tests(void (*hook)(struct process *p));
 /* Make the process's page tables count against it (audit MM-3). Called
  * once at spawn, after its resource group is set and before anything is
  * mapped. */

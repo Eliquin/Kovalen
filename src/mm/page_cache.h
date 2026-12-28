@@ -202,6 +202,13 @@ void page_cache_merge_regions(struct page_cache *pc, struct vm_region *r,
  * (past the end of the file), -ENOMEM, -EIO.
  */
 int  page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, bool write);
+/* For a fault that lets go of its process's memory lock while the disk is
+ * read (K831): is page `index` cached now (a hint - it may go at once)?
+ * And read it into the cache: 0, or -EIO / -ENOMEM / -EFAULT (past the
+ * end) - the fault that follows meets the same answer and gives it. The
+ * caller holds a reference to pc. */
+bool page_cache_has(struct page_cache *pc, uint64_t index);
+int  page_cache_fill(struct page_cache *pc, uint64_t index);
 /* Remove r's pages in [va, va + pages * 4096): cache pages lose a mapping
  * (a shared region's changes are noted and written back), private copies
  * are freed. 0, or -EIO if the write-back failed (the pages are unmapped

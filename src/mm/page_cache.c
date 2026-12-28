@@ -1251,6 +1251,28 @@ static int map_private_copy(struct page_cache *pc, struct vm_region *r, uintptr_
     return 0;
 }
 
+bool page_cache_has(struct page_cache *pc, uint64_t index)
+{
+    mutex_lock(&pc->lock);
+    bool here = page_find(pc, index) != NULL;
+    mutex_unlock(&pc->lock);
+    return here;
+}
+
+int page_cache_fill(struct page_cache *pc, uint64_t index)
+{
+    mutex_lock(&pc->lock);
+    int err = 0;
+    if (pc->broken < 0)
+        err = -EIO;
+    else if (index * PAGE_SIZE >= ALIGN_UP(pc->size, PAGE_SIZE))
+        err = -EFAULT;
+    else if (page_get(pc, index, &err) == NULL && err == 0)
+        err = -EIO;
+    mutex_unlock(&pc->lock);
+    return err;
+}
+
 int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, bool write)
 {
     uint64_t index = r->offset + (va - r->start) / PAGE_SIZE;

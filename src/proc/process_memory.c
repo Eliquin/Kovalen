@@ -60,8 +60,21 @@
  * hold page by page (the program's and its resource group's, in
  * user_memory_commit); a page that cannot be promised fails its fault
  * with -EDQUOT, and mm/fault.c ends only the program that touched it.
- * Everything happens under memory_lock, so two threads touching one page
- * at once promise it once: the second finds it present (resolve).
+ * Two threads touching one page at once (faults run side by side, K831)
+ * both promise it under touch_lock; the one whose map finds it present
+ * already gives its promise and frame back (populate).
+ *
+ * FAULTS SIDE BY SIDE (K831)
+ * memory_lock is a reader-writer lock (sync/rwsem.h): every fault READS
+ * it, so the threads of one program fault at the same time; whatever
+ * changes the regions - map, unmap, protect, the end of the process -
+ * WRITES it. What a fault changes is safe side by side: the page tables
+ * under their own spinlock (a second map of one page is -EEXIST, and the
+ * loser gives its frame back), the counts by atomics or touch_lock, a
+ * file's pages under their cache's lock, a shared object's pages by a
+ * compare-and-swap (shm.c). A fault that needs a file page read from
+ * disk lets go of memory_lock for the read (process_handle_fault), so an
+ * unmap or a map in another thread need not wait for the disk.
  *
  * SPLITTING
  * SYS_MEMORY works on any page range, so a region may have to be cut in
@@ -305,6 +318,8 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
         phys_addr_t frame = shm_page(r->shm, index);       /* taken now if new */
         int err = frame != PHYS_NULL ? vmm_map_page(r->space, va, frame, flags | VMM_SHARED)
                                      : -ENOMEM;
+        if (err == -EEXIST)
+            return 0;                   /* another thread mapped it first */
         if (err == 0) {
             process_memory_account(p, 0, 1);
             user_memory_count_fault();
@@ -320,20 +335,32 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
     }
     /* Promised on touch: this page's promise first, as a mapping's would
      * be (the program's limit, its group's, the machine's). */
-    if (r->on_touch &&
-        user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), 1) < 0)
-        return -EDQUOT;
+    if (r->on_touch) {
+        uint64_t lock_flags = spin_lock_irqsave(&p->touch_lock);
+        int promised = user_memory_commit(p->rgroup, &p->committed_pages,
+                                          process_memory_limit_pages(), 1);
+        spin_unlock_irqrestore(&p->touch_lock, lock_flags);
+        if (promised < 0)
+            return -EDQUOT;
+    }
     phys_addr_t frame = user_page_alloc();
     int err = frame != PHYS_NULL ? vmm_map_page(r->space, va, frame, flags) : -ENOMEM;
     if (err < 0) {
         if (frame != PHYS_NULL)
             pmm_free_page(frame);
-        if (r->on_touch)
+        if (r->on_touch) {
+            uint64_t lock_flags = spin_lock_irqsave(&p->touch_lock);
             user_memory_uncommit(p->rgroup, &p->committed_pages, 1);
-        return err;
+            spin_unlock_irqrestore(&p->touch_lock, lock_flags);
+        }
+        /* -EEXIST: another thread's fault mapped it first - done. */
+        return err == -EEXIST ? 0 : err;
     }
-    if (r->on_touch)
+    if (r->on_touch) {
+        uint64_t lock_flags = spin_lock_irqsave(&p->touch_lock);
         p->touch_committed_pages++;
+        spin_unlock_irqrestore(&p->touch_lock, lock_flags);
+    }
     process_memory_account(p, 1, 1);
     user_memory_backed(1);
     user_memory_count_fault();
@@ -357,22 +384,60 @@ static int resolve(struct process *p, struct vm_region *r, uintptr_t va, bool wr
     return populate(p, r, va);
 }
 
+/* How many times a fault lets go of memory_lock to read a file page and
+ * looks again; after that it reads under the lock (the page could be
+ * dropped again each time memory is short: this bounds the loop). */
+#define FAULT_READ_ROUNDS 2
+
+/* Test hook: called with memory_lock let go, before a file page is read
+ * (K831's test holds the read there while another thread unmaps). */
+static void (*unlocked_read_hook)(struct process *p);
+
+void process_memory_set_unlocked_read_hook_for_tests(void (*hook)(struct process *p))
+{
+    __atomic_store_n(&unlocked_read_hook, hook, __ATOMIC_RELEASE);
+}
+
 int process_handle_fault(struct process *p, uintptr_t address, bool write, bool exec)
 {
     /* Our own code touching program memory while it holds this lock
      * would wait for itself forever: refuse (the copy fails cleanly). */
-    if (mutex_is_held_by_me(&p->memory_lock))
+    if (rwsem_held_by_me(&p->memory_lock))
         return -EFAULT;
-    mutex_lock(&p->memory_lock);
-    int err = -EFAULT;
-    struct vm_region *r = p->space != NULL ? find_region(p, address) : NULL;
-    if (r != NULL) {
-        uint32_t need = write ? MEMORY_WRITE : exec ? MEMORY_EXEC : MEMORY_READ;
-        err = (r->prot & need) ? resolve(p, r, ALIGN_DOWN(address, PAGE_SIZE), write, exec)
-                               : -EACCES;
+    uintptr_t va = ALIGN_DOWN(address, PAGE_SIZE);
+    for (int round = 0;; round++) {
+        rwsem_read_lock(&p->memory_lock);       /* FAULTS SIDE BY SIDE */
+        int err = -EFAULT;
+        struct vm_region *r = p->space != NULL ? find_region(p, address) : NULL;
+        if (r != NULL) {
+            uint32_t need = write ? MEMORY_WRITE : exec ? MEMORY_EXEC : MEMORY_READ;
+            if (!(r->prot & need)) {
+                err = -EACCES;
+            } else if (r->kind == REGION_FILE && round < FAULT_READ_ROUNDS &&
+                       !vmm_query(r->space, va, NULL, NULL) &&
+                       !page_cache_has(r->cache, r->offset + (va - r->start) / PAGE_SIZE)) {
+                /* The page must come from the disk: read it into the cache
+                 * with memory_lock let go - the cache held, so it can't
+                 * go - then look again from the start (the region may
+                 * have changed or gone meanwhile). */
+                struct page_cache *pc = r->cache;
+                uint64_t index = r->offset + (va - r->start) / PAGE_SIZE;
+                page_cache_hold(pc);
+                rwsem_read_unlock(&p->memory_lock);
+                void (*hook)(struct process *) =
+                    __atomic_load_n(&unlocked_read_hook, __ATOMIC_ACQUIRE);
+                if (hook != NULL)
+                    hook(p);
+                page_cache_fill(pc, index);     /* (a failure shows below) */
+                page_cache_put(pc);
+                continue;
+            } else {
+                err = resolve(p, r, va, write, exec);
+            }
+        }
+        rwsem_read_unlock(&p->memory_lock);
+        return err;
     }
-    mutex_unlock(&p->memory_lock);
-    return err;
 }
 
 /* ---------------------------------------------------- making regions -- */
@@ -415,7 +480,7 @@ size_t process_memory_limit_pages(void)
 static int add_region(struct process *p, const struct region_spec *spec, uint64_t mapping_id,
                       struct vm_region **out)
 {
-    KASSERT(mutex_is_held_by_me(&p->memory_lock));
+    KASSERT(rwsem_write_held_by_me(&p->memory_lock));
     KASSERT(p->space != NULL);
     KASSERT(!spec->on_touch || (spec->kind == REGION_ANONYMOUS && !spec->charged));
     uintptr_t start = spec->start;
@@ -759,7 +824,7 @@ static int find_free_range(struct process *p, size_t pages, uintptr_t *start_out
 
 int process_memory_free_range_locked(struct process *p, size_t pages, uintptr_t *start_out)
 {
-    KASSERT(mutex_is_held_by_me(&p->memory_lock));
+    KASSERT(rwsem_write_held_by_me(&p->memory_lock));
     return find_free_range(p, pages, start_out);
 }
 
@@ -774,9 +839,9 @@ int process_map_fixed(struct process *p, uintptr_t start, size_t pages,
         .start = start, .pages = pages, .prot = prot, .max_prot = prot,
         .kind = kind, .charged = true,
     };
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = add_region(p, &spec, 0, NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -794,14 +859,14 @@ int process_map_image_file(struct process *p, uintptr_t start, size_t pages,
     int err = page_cache_get(file, &spec.cache);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct vm_region *region = NULL;
     err = p->space != NULL ? add_region(p, &spec, 0, &region) : -EINVAL;
     if (err == 0) {
         region->image = true;
         page_cache_attach(spec.cache, region, NULL);
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     if (err < 0)
         page_cache_put(spec.cache);
     return err;
@@ -816,7 +881,7 @@ int process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_ou
     if (bytes == 0 || bytes > MAP_MAX_BYTES)
         return -EINVAL;
     size_t pages = ALIGN_UP(bytes, PAGE_SIZE) / PAGE_SIZE;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct region_spec spec = {
         .pages = pages, .prot = MEMORY_READ | MEMORY_WRITE,
         .max_prot = MEMORY_READ | MEMORY_WRITE, .kind = REGION_ANONYMOUS, .charged = true,
@@ -824,7 +889,7 @@ int process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_ou
     int err = p->space ? find_free_range(p, pages, &spec.start) : -EINVAL;
     if (err == 0)
         err = add_region(p, &spec, 0, NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     if (err == 0)
         *address_out = spec.start;
     return err;
@@ -838,11 +903,11 @@ int process_map_shared(struct process *p, struct shm *shm, bool writable,
         .pages = shm->pages, .prot = prot, .max_prot = prot,
         .kind = REGION_SHARED, .shm = shm,
     };
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = p->space ? find_free_range(p, shm->pages, &spec.start) : -EINVAL;
     if (err == 0)
         err = add_region(p, &spec, 0, NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     if (err == 0)
         *address_out = spec.start;
     return err;
@@ -850,7 +915,7 @@ int process_map_shared(struct process *p, struct shm *shm, bool writable,
 
 int process_unmap(struct process *p, uintptr_t address)
 {
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = -EINVAL;
     struct vm_region *first = find_region(p, address);
     /* The program's own image and stack can't be unmapped. */
@@ -868,7 +933,7 @@ int process_unmap(struct process *p, uintptr_t address)
         }
         err = 0;
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -878,7 +943,7 @@ size_t process_file_mappings(struct process *p, uintptr_t from,
                              struct process_file_mapping *out, size_t max)
 {
     size_t count = 0;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct vm_region *r;
     for_regions_from(p, from, r) {
         if (count == max)
@@ -891,14 +956,14 @@ size_t process_file_mappings(struct process *p, uintptr_t from,
             .writes_file = r->shared && (r->max_prot & MEMORY_WRITE),
         };
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return count;
 }
 
 bool process_end_mapping(struct process *p, uint64_t mapping_id, struct page_cache *cache)
 {
     bool removed = false;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct vm_region *r;
     for_regions_from(p, 0, r) {
         if (r->kind == REGION_FILE && !r->image && r->mapping_id == mapping_id &&
@@ -907,7 +972,7 @@ bool process_end_mapping(struct process *p, uint64_t mapping_id, struct page_cac
             removed = true;
         }
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return removed;
 }
 
@@ -974,7 +1039,7 @@ int process_map(struct process *p, const struct memory_map_request *request,
             return err;
     }
 
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = p->space != NULL ? 0 : -EINVAL;
     uintptr_t hint = request->address;
     if (err == 0 && fixed) {
@@ -1005,7 +1070,7 @@ int process_map(struct process *p, const struct memory_map_request *request,
     if (err == 0 && spec.kind == REGION_FILE)
         page_cache_attach(spec.cache, region,
                           shared && (spec.max_prot & MEMORY_WRITE) ? file : NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
 
     if (own_shm != NULL)
         kobject_put(&own_shm->object);  /* the region holds its own */
@@ -1025,12 +1090,12 @@ int process_unmap_range(struct process *p, uintptr_t address, size_t length)
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     if (touches_fixed_regions(p, address, end))
         err = -EINVAL;
     else
         err = remove_range(p, address, end);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1051,9 +1116,9 @@ int process_check_range(struct process *p, uintptr_t address, size_t length)
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1093,7 +1158,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     if (err < 0)
         return err;
 
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
     /* Every region must allow it; what promise_first names is committed
      * first, all of it or nothing. */
@@ -1121,7 +1186,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
         err = user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), to_charge);
     if (err < 0) {
         spares_drop(&s);
-        mutex_unlock(&p->memory_lock);
+        rwsem_write_unlock(&p->memory_lock);
         return err;
     }
     split_at_edges(p, address, end, &s);
@@ -1154,7 +1219,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
                mergeable(r, list_entry(r->node.next, struct vm_region, node)))
             merge_with_next(p, r);
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return 0;
 }
 
@@ -1165,7 +1230,7 @@ int process_sync(struct process *p, uintptr_t address, size_t length)
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     /* msync may name the image or stack (nothing to write there). */
     if (!fully_mapped(p, address, end))
         err = -ENOMEM;
@@ -1182,7 +1247,7 @@ int process_sync(struct process *p, uintptr_t address, size_t length)
                 err = -EIO;
         }
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1193,7 +1258,7 @@ int process_advise_dont_need(struct process *p, uintptr_t address, size_t length
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
     if (err == 0) {
         struct vm_region *r;
@@ -1206,7 +1271,7 @@ int process_advise_dont_need(struct process *p, uintptr_t address, size_t length
             release_pages(p, r, from, count);   /* the next touch starts afresh */
         }
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1218,9 +1283,9 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     enum futex_key_kind kind = FUTEX_KEY_PRIVATE;
     *key_object = NULL;
     *key_offset = 0;
-    if (mutex_is_held_by_me(&p->memory_lock))
+    if (rwsem_held_by_me(&p->memory_lock))
         return kind;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct vm_region *r = find_region(p, address);
     if (r != NULL && r->kind == REGION_SHARED) {
         kobject_get(&r->shm->object);
@@ -1233,7 +1298,7 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     }
     if (kind != FUTEX_KEY_PRIVATE)
         *key_offset = r->offset * PAGE_SIZE + (address - r->start);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return kind;
 }
 
@@ -1252,7 +1317,7 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
 {
     const uint8_t *source = data;
     int err = 0;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     while (size > 0 && err == 0) {
         size_t in_page = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         size_t chunk = size < in_page ? size : in_page;
@@ -1277,13 +1342,13 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
         source += chunk;
         size -= chunk;
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
 void process_free_all_memory(struct process *p)
 {
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     /* File and shared regions are taken apart properly: the page cache
      * must hear about every mapping that goes (and write back what a
      * shared one changed); shared memory objects lose a reference. The
@@ -1320,7 +1385,7 @@ void process_free_all_memory(struct process *p)
             p->region_tree.count == 0);
     struct vfs_file *image = p->image_file;
     p->image_file = NULL;
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     /* Nothing maps the program file any more: it may be written again. */
     if (image != NULL)
         exec_policy_close_image(image);

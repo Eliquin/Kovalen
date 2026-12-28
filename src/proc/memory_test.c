@@ -1366,3 +1366,134 @@ KTEST(reclaim_flushes_mapped_pages_in_batches)
     KCHECK(flushes < 16);
     KCHECK(right);
 }
+
+/*
+ * K831: the faults of one program run side by side - a fault waits for
+ * no other fault. Here this thread holds the memory lock as a fault does
+ * (to read), and another thread's fault must still finish meanwhile.
+ */
+static struct process *side_process;
+static uintptr_t side_address;
+static volatile int side_result = 1;
+
+static int fault_beside(void *argument)
+{
+    (void)argument;
+    int err = process_handle_fault(side_process, side_address, true, false);
+    __atomic_store_n(&side_result, err, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+KTEST(faults_of_one_program_run_side_by_side)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    struct memory_map_request rq = {
+        .address = 0, .length = 4 * PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS, .handle = -1,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, NULL, 0, &at);
+    side_process = p;
+    side_address = at + PAGE_SIZE;
+    side_result = 1;
+    bool done_meanwhile = false;
+    struct thread *t = NULL;
+    if (mapped == 0) {
+        rwsem_read_lock(&p->memory_lock);           /* "a fault in progress" */
+        t = thread_create("fault beside", fault_beside, NULL);
+        uint64_t give_up = timer_uptime_ms() + 2000;
+        while (t != NULL && __atomic_load_n(&side_result, __ATOMIC_SEQ_CST) == 1 &&
+               timer_uptime_ms() < give_up)
+            thread_sleep_ms(1);
+        done_meanwhile = __atomic_load_n(&side_result, __ATOMIC_SEQ_CST) != 1;
+        rwsem_read_unlock(&p->memory_lock);
+        if (t != NULL)
+            thread_join(t);
+    }
+    bool present = mapped == 0 && vmm_query(p->space, at + PAGE_SIZE, NULL, NULL);
+    process_kill(p);
+    finish(p, 10000);
+    KCHECK_EQ(mapped, 0);
+    KCHECK(t != NULL);
+    KCHECK(done_meanwhile);
+    KCHECK_EQ(side_result, 0);
+    KCHECK(present);
+}
+
+/*
+ * K831: a fault that must read a file page from the disk lets go of the
+ * memory lock for the read, so another thread can change the program's
+ * memory meanwhile - here it unmaps the very mapping - and the fault then
+ * looks again and gives the honest answer (no mapping: -EFAULT), without
+ * touching the region that went.
+ */
+static uintptr_t read_hook_address;
+static volatile int read_hook_calls, read_hook_unmapped = 1;
+static volatile bool read_hook_unmaps;
+
+static void unmap_during_read(struct process *p)
+{
+    if (__atomic_add_fetch(&read_hook_calls, 1, __ATOMIC_SEQ_CST) == 1 && read_hook_unmaps)
+        read_hook_unmapped = process_unmap(p, read_hook_address);
+}
+
+KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    page_cache_reclaim(SIZE_MAX);               /* the pages must come from disk */
+    uint64_t frame = 0;
+    bool cached_before = page_cache_frame_for_tests(f, 3, &frame);
+    read_hook_address = at;
+    process_memory_set_unlocked_read_hook_for_tests(unmap_during_read);
+    /* First an ordinary read: one unlocked read, one look again, the
+     * file's bytes mapped. */
+    read_hook_calls = 0;
+    read_hook_unmaps = false;
+    int plain = mapped == 0 ? process_handle_fault(p, at + 5 * PAGE_SIZE, false, false) : -1;
+    int plain_calls = read_hook_calls;
+    phys_addr_t pa = PHYS_NULL;
+    bool right = plain == 0 && vmm_query(p->space, at + 5 * PAGE_SIZE, &pa, NULL);
+    for (size_t i = 0; right && i < PAGE_SIZE; i++)
+        right = ((const uint8_t *)phys_to_virt(pa))[i] == cache_pattern(5 * PAGE_SIZE + i);
+    /* Then the mapping goes during the read. */
+    read_hook_calls = 0;
+    read_hook_unmapped = 1;
+    read_hook_unmaps = true;
+    int fault = mapped == 0 ? process_handle_fault(p, at + 3 * PAGE_SIZE, false, false) : 0;
+    process_memory_set_unlocked_read_hook_for_tests(NULL);
+    bool present = mapped == 0 && vmm_query(p->space, at + 3 * PAGE_SIZE, NULL, NULL);
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK(!cached_before);
+    KCHECK_EQ(plain, 0);
+    KCHECK_EQ(plain_calls, 1);
+    KCHECK(right);
+    KCHECK_EQ(read_hook_calls, 1);
+    KCHECK_EQ(read_hook_unmapped, 0);
+    KCHECK_EQ(fault, -EFAULT);
+    KCHECK(!present);
+}
