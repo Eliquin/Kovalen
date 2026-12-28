@@ -22,6 +22,7 @@
 #include "fs/vfs.h"
 #include "mm/memory.h"
 #include "lib/errno.h"
+#include "mm/compressed.h"
 
 static void (*agent_map_hook)(struct process *p);
 
@@ -136,6 +137,21 @@ int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         }
     case MEMORY_SHM_SIZE:
         return memory_shm_size_op(p, a, b, c);
+    case MEMORY_POLICY:
+        if (c != 0)
+            return -EINVAL;
+        if (a == MEMORY_POLICY_STRICT_GET)
+            return b != 0 ? -EINVAL : (compressed_strict() ? 1 : 0);
+        if (a == MEMORY_POLICY_STRICT_SET) {
+            if (b > 1)
+                return -EINVAL;
+            struct cred who = process_cred(p);
+            if (!cred_is_root(&who) || who.agent != 0)
+                return -EPERM;
+            compressed_set_strict(b == 1);
+            return 0;
+        }
+        return -EINVAL;
     default:
         return -EINVAL;
     }

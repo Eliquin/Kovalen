@@ -544,7 +544,8 @@ static void cold_fill(uint8_t *page, size_t i)
  * K851: fill PAGES pages of private memory (cold_fill), write their
  * address (16 hex digits) to READY, touch nothing until GO exists, then
  * give back the second half (its pages may be compressed: the unmap frees
- * them) and check the first half page by page.
+ * them), delete READY and wait until GO is gone (the kernel test counts
+ * what is still compressed), and check the first half page by page.
  */
 static int cold_pages(const char *pages_text, const char *ready, const char *go)
 {
@@ -579,6 +580,15 @@ static int cold_pages(const char *pages_text, const char *ready, const char *go)
     }
     if (memory_unmap_range(buf + (pages / 2) * PAGE, (pages - pages / 2) * PAGE) != 0)
         return 6;
+    if (file_delete(ready) != 0)
+        return 5;
+    for (;;) {
+        int h = file_open(go, FILE_READ);
+        if (h < 0)
+            break;
+        handle_close(h);
+        sleep_ms(10);
+    }
     static uint8_t expect[PAGE];
     for (size_t i = 0; i < pages / 2; i++) {
         cold_fill(expect, i);

@@ -1699,6 +1699,30 @@ static void test_memory_bands(void)
     EXPECT(syscall3(SYS_PROCESS, PROCESS_SET_FRONT, 0, 1), -EINVAL);
 }
 
+/* K851: compressed memory's stats and the strict switch. The test runs as
+ * a plain user: it may read both, never set the switch. */
+static void test_compressed_memory(void)
+{
+    static struct stats_compressed st;
+    EXPECT(stats_compressed(&st), 0);
+    EXPECT(st.processes <= STATS_COMPRESSED_PROCESSES, 1);
+    EXPECT(st.pool_bytes <= st.cap_bytes || st.cap_bytes == 0, 1);
+    EXPECT(st.strict <= 1, 1);
+    EXPECT(syscall3(SYS_STATS, STATS_COMPRESSED, &st, 1), -EINVAL);
+    EXPECT(syscall3(SYS_STATS, STATS_COMPRESSED, 16, 0), -EFAULT);
+    int strict = memory_strict();
+    EXPECT(strict == 0 || strict == 1, 1);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_GET, 1, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, 7, 0, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_SET, 2, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_SET, 0, 1), -EINVAL);
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    if (me.uid != 0)
+        EXPECT(memory_set_strict(!strict), -EPERM);
+    EXPECT(memory_strict(), strict);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1778,6 +1802,7 @@ int main(int argc, char **argv)
     test_memory();
     test_rgroups();
     test_memory_bands();
+    test_compressed_memory();
     test_port_attach();
     test_hwinfo();
     test_audio_streams();

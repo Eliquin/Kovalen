@@ -12,6 +12,7 @@
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include "mm/memory.h"
+#include "mm/user_memory.h"
 #include "arch/x86_64/paging.h"
 #include "fs/vfs.h"
 #include "proc/process.h"
@@ -246,9 +247,23 @@ KTEST(vmm_parks_a_page_and_brings_it_back)
                 compressed_free(h4);
         }
     }
+    /* Its table holds that compressed entry and one present page: taking
+     * the present one away must keep the table (and the entry). */
+    phys_addr_t f5;
+    enum vmm_park_state kept = VMM_NOT_PARKED;
+    if (test_page(&f5) != NULL) {
+        size_t frames5 = 0, handles5 = 0;
+        if (vmm_map_page(space, PARK_VA + 2 * PAGE_SIZE, f5, flags) == 0)
+            vmm_unmap_range_counted(space, PARK_VA + 2 * PAGE_SIZE, 1, count_frame,
+                                    &frames5, &handles5);
+        pmm_free_page(f5);
+        uint64_t v5;
+        kept = vmm_park_state(space, PARK_VA + PAGE_SIZE, &v5);
+    }
     vmm_space_destroy(space);
     compressed_get_stats(&after);
 
+    KCHECK_EQ(kept, VMM_PARKED_COMPRESSED);
     KCHECK_EQ(mapped, 0);
     KCHECK_EQ(parked, 1);
     KCHECK_EQ(parked_frame, frame);
@@ -281,6 +296,7 @@ KTEST(vmm_parks_a_page_and_brings_it_back)
 #define COLD_GO    "/tmp/kcold.go"
 
 struct cold_run {
+    const char *ready_path, *go_path;   /* NULL: COLD_READY, COLD_GO */
     struct process *p;
     int spawned;
     bool ready;
@@ -290,22 +306,26 @@ struct cold_run {
 /* Start `maptest cold PAGES` and wait for it to fill its memory. */
 static void cold_start(struct cold_run *run, const char *pages)
 {
-    vfs_unlink(COLD_READY);
-    vfs_unlink(COLD_GO);
-    const char *argv[] = { "maptest", "cold", pages, COLD_READY, COLD_GO };
+    if (run->ready_path == NULL) {
+        run->ready_path = COLD_READY;
+        run->go_path = COLD_GO;
+    }
+    vfs_unlink(run->ready_path);
+    vfs_unlink(run->go_path);
+    const char *argv[] = { "maptest", "cold", pages, run->ready_path, run->go_path };
     struct cred root = CRED_ROOT;
     run->p = NULL;
     run->buffer = 0;
     run->spawned = process_spawn_as("maptest", argv, 5, NULL, "/", 0, &root, &run->p);
     struct file_info info;
     uint64_t deadline = timer_deadline_ms(10000);
-    while (run->spawned == 0 && (vfs_stat(COLD_READY, &info) < 0 || info.size < 16) &&
+    while (run->spawned == 0 && (vfs_stat(run->ready_path, &info) < 0 || info.size < 16) &&
            timer_ticks() < deadline)
         thread_sleep_ms(10);
-    run->ready = run->spawned == 0 && vfs_stat(COLD_READY, &info) == 0 && info.size >= 16;
+    run->ready = run->spawned == 0 && vfs_stat(run->ready_path, &info) == 0 && info.size >= 16;
     struct vfs_file *f;
     char text[16];
-    if (run->ready && vfs_open(COLD_READY, FILE_READ, &f) == 0) {
+    if (run->ready && vfs_open(run->ready_path, FILE_READ, &f) == 0) {
         if (vfs_read(f, text, 16) == 16) {
             for (int i = 0; i < 16; i++) {
                 char c = text[i];
@@ -319,15 +339,29 @@ static void cold_start(struct cold_run *run, const char *pages)
     run->ready = run->ready && run->buffer != 0;
 }
 
+/* Let it give back the second half of its memory; true once it has (it
+ * then waits, touching nothing, for cold_end). */
+static bool cold_half(struct cold_run *run)
+{
+    if (run->p == NULL)
+        return false;
+    struct vfs_file *f;
+    if (vfs_open(run->go_path, FILE_WRITE | FILE_CREATE, &f) == 0)
+        vfs_close(f);
+    struct file_info info;
+    uint64_t deadline = timer_deadline_ms(10000);
+    while (vfs_stat(run->ready_path, &info) == 0 && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    return vfs_stat(run->ready_path, &info) < 0;
+}
+
 /* Let it check its memory; its exit code (-99999: it didn't end). */
-static int cold_finish(struct cold_run *run)
+static int cold_end(struct cold_run *run)
 {
     int code = -99999;
     if (run->p == NULL)
         return code;
-    struct vfs_file *f;
-    if (vfs_open(COLD_GO, FILE_WRITE | FILE_CREATE, &f) == 0)
-        vfs_close(f);
+    vfs_unlink(run->go_path);
     if (process_wait(run->p, &code, false, timer_deadline_ms(20000)) < 0) {
         process_kill(run->p);
         process_wait(run->p, &code, false, WAIT_FOREVER);
@@ -335,30 +369,57 @@ static int cold_finish(struct cold_run *run)
     }
     process_release(run->p);
     run->p = NULL;
-    vfs_unlink(COLD_READY);
-    vfs_unlink(COLD_GO);
+    vfs_unlink(run->ready_path);
+    vfs_unlink(run->go_path);
     return code;
+}
+
+static int cold_finish(struct cold_run *run)
+{
+    cold_half(run);
+    return cold_end(run);
+}
+
+/* Compressed entries in [start, start + pages pages) of p. */
+static size_t count_compressed(struct process *p, uintptr_t start, size_t pages)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < pages; i++) {
+        uint64_t handle;
+        n += vmm_park_state(p->space, start + i * PAGE_SIZE, &handle) == VMM_PARKED_COMPRESSED;
+    }
+    return n;
 }
 
 KTEST(compressing_a_program_keeps_its_memory_intact_and_gives_its_ram_back)
 {
     struct compressed_stats before, during, after;
     compressed_get_stats(&before);
-    struct cold_run run;
+    struct cold_run run = { 0 };
     cold_start(&run, "512");
-    size_t first = 0, second = 0, compressed = 0, private_before = 0, private_after = 0;
+    size_t first = 0, again = 1, second = 0, compressed = 0, private_before = 0, private_after = 0;
     if (run.ready) {
         private_before = __atomic_load_n(&run.p->private_pages, __ATOMIC_RELAXED);
         /* The first walk only clears the accessed bits; a page still
          * unused a quarter of a second on is cold. */
         first = process_compress_cold(run.p, SIZE_MAX, false);
+        /* At once again: too soon to call anything cold. */
+        again = process_compress_cold(run.p, SIZE_MAX, false);
         thread_sleep_ms(PROCESS_COLD_MS + 50);
         second = process_compress_cold(run.p, SIZE_MAX, false);
         compressed = __atomic_load_n(&run.p->compressed_pages, __ATOMIC_RELAXED);
         private_after = __atomic_load_n(&run.p->private_pages, __ATOMIC_RELAXED);
     }
     compressed_get_stats(&during);
-    int code = cold_finish(&run);
+    /* The second half given back while compressed: what the program
+     * counts as compressed is what its first half still holds. */
+    bool halved = cold_half(&run);
+    size_t counted_half = 0, held_half = 0;
+    if (halved) {
+        counted_half = __atomic_load_n(&run.p->compressed_pages, __ATOMIC_RELAXED);
+        held_half = count_compressed(run.p, run.buffer, 256);
+    }
+    int code = cold_end(&run);
     compressed_get_stats(&after);
     kprintf("    %zu pages compressed into %lu pool pages\n", second,
             (unsigned long)(during.pool_pages - before.pool_pages));
@@ -366,9 +427,13 @@ KTEST(compressing_a_program_keeps_its_memory_intact_and_gives_its_ram_back)
     KCHECK_EQ(run.spawned, 0);
     KCHECK(run.ready);
     KCHECK_EQ(first, 0);
+    KCHECK_EQ(again, 0);
     /* Its 384 compressible pages at least (the 128 of noise stay). */
     KCHECK(second >= 384);
     KCHECK_EQ(compressed, second);
+    KCHECK(halved);
+    KCHECK(held_half > 0 && held_half < second);
+    KCHECK_EQ(counted_half, held_half);
     KCHECK(private_before - private_after >= second - 8);
     KCHECK(during.refused_total - before.refused_total >= 128);
     KCHECK(during.zero_pages - before.zero_pages >= 128);
@@ -384,7 +449,7 @@ KTEST(a_damaged_compressed_page_ends_only_its_program)
 {
     struct compressed_stats before, after;
     compressed_get_stats(&before);
-    struct cold_run run;
+    struct cold_run run = { 0 };
     cold_start(&run, "64");
     size_t freed = 0;
     enum vmm_park_state state = VMM_NOT_PARKED;
@@ -411,4 +476,60 @@ KTEST(a_damaged_compressed_page_ends_only_its_program)
     KCHECK(code != 0 && code != 3 && code != -99999);
     KCHECK_EQ(after.pages, before.pages);
     KCHECK_EQ(after.pool_pages, before.pool_pages);
+}
+
+/*
+ * A promise the machine can't make compresses cold pages for room (K851,
+ * docs/COMPRESSED_MEMORY.md section 2) - unless promises are strict.
+ * The promise room is eaten first, so only compression can make any.
+ * A second program asks: the compressor never takes the asker's own
+ * memory lock (the asker holds it), so its cold pages are another's.
+ */
+static size_t eat_promise_room(size_t *eaten)
+{
+    *eaten = 0;
+    for (size_t chunk = 1u << 20; chunk > 0; chunk /= 2)
+        while (user_memory_commit(NULL, eaten, SIZE_MAX, chunk) == 0)
+            ;
+    return *eaten;
+}
+
+KTEST(a_refused_promise_compresses_cold_pages_unless_strict)
+{
+    bool was_strict = compressed_strict();
+    struct cold_run run = { 0 };
+    cold_start(&run, "512");
+    struct cold_run asker = { .ready_path = "/tmp/kcold2.ready", .go_path = "/tmp/kcold2.go" };
+    cold_start(&asker, "8");
+    int strict_err = 1, loose_err = 1;
+    size_t strict_compressed = 1, loose_compressed = 0, eaten = 0, eaten2 = 0;
+    if (run.ready && asker.ready) {
+        process_compress_cold(run.p, SIZE_MAX, false);  /* clears the accessed bits */
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        compressed_set_strict(true);
+        size_t held = 0;
+        eaten = eat_promise_room(&held);
+        strict_err = process_commit_for_tests(asker.p, 16);
+        strict_compressed = __atomic_load_n(&run.p->compressed_pages, __ATOMIC_RELAXED);
+        user_memory_uncommit(NULL, &held, held);
+        compressed_set_strict(false);
+        eaten2 = eat_promise_room(&held);
+        loose_err = process_commit_for_tests(asker.p, 16);
+        loose_compressed = __atomic_load_n(&run.p->compressed_pages, __ATOMIC_RELAXED);
+        user_memory_uncommit(NULL, &held, held);
+    }
+    compressed_set_strict(was_strict);
+    int code = cold_finish(&run);
+    int asker_code = cold_finish(&asker);
+    kprintf("    strict: %d, %zu compressed; not strict: %d, %zu compressed (%zu, %zu eaten)\n",
+            strict_err, strict_compressed, loose_err, loose_compressed, eaten, eaten2);
+
+    KCHECK(run.ready && asker.ready);
+    KCHECK_EQ(asker_code, 0);
+    KCHECK(eaten > 0 && eaten2 > 0);
+    KCHECK_EQ(strict_err, -ENOMEM);
+    KCHECK_EQ(strict_compressed, 0);
+    KCHECK_EQ(loose_err, 0);
+    KCHECK(loose_compressed > 0);
+    KCHECK_EQ(code, 0);
 }

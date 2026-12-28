@@ -982,6 +982,13 @@ size_t process_compress_cold(struct process *p, size_t want, bool hard);
  * (K835's order); one caller at a time (the others wait). Thread context,
  * no spinlock held; the caller may hold its own memory_lock. */
 size_t process_compress_memory(size_t want, bool hard);
+/* STATS_COMPRESSED's per-program list: up to `max` running programs with
+ * compressed pages. Returns how many were written. */
+/* Tests only: promise `pages` to p as a mapping would (compressing cold
+ * pages for room unless strict), then give them back. 0 or -ENOMEM. */
+int process_commit_for_tests(struct process *p, size_t pages);
+struct stats_compressed_process;
+size_t process_compressed_list(struct stats_compressed_process *out, size_t max);
 
 /* Map pages at a fixed address (program loading). */
 int  process_map_fixed(struct process *p, uintptr_t start, size_t pages,

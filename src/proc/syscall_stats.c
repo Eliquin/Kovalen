@@ -47,6 +47,7 @@
 #include "sync/sync_stats.h"
 #include "sync/mutex.h"
 #include "proc/signal.h"
+#include "mm/compressed.h"
 #include <stdarg.h>
 
 /*
@@ -454,6 +455,30 @@ static int64_t stats_acpi_report(uint64_t user_request, uint64_t user_out)
     return err;
 }
 
+/* K851: compressed memory, the whole machine and each program. */
+static int64_t stats_compressed(uint64_t out_address)
+{
+    struct stats_compressed *out = kzalloc(sizeof *out);
+    if (out == NULL)
+        return -ENOMEM;
+    struct compressed_stats st;
+    compressed_get_stats(&st);
+    out->pages_bytes = st.pages * PAGE_SIZE;
+    out->stored_bytes = st.bytes;
+    out->pool_bytes = st.pool_pages * PAGE_SIZE;
+    out->zero_bytes = st.zero_pages * PAGE_SIZE;
+    out->counted_bytes = st.counted * PAGE_SIZE;
+    out->cap_bytes = st.cap_pages * PAGE_SIZE;
+    out->stored_total = st.stored_total;
+    out->loaded_total = st.loaded_total;
+    out->refused_total = st.refused_total;
+    out->strict = st.strict ? 1 : 0;
+    out->processes = (uint32_t)process_compressed_list(out->process, STATS_COMPRESSED_PROCESSES);
+    int64_t result = copy_to_user((void *)out_address, out, sizeof *out) < 0 ? -EFAULT : 0;
+    kfree(out);
+    return result;
+}
+
 int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
 {
     if (a4 != 0 || a5 != 0)
@@ -486,6 +511,8 @@ int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         return stats_report(a, b);
     case STATS_ACPI_REPORT:
         return stats_acpi_report(a, b);
+    case STATS_COMPRESSED:
+        return b != 0 ? -EINVAL : stats_compressed(a);
     default:
         return -EINVAL;
     }

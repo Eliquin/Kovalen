@@ -14,6 +14,7 @@
  *   STATS_MEMTEST      struct stats_memtest *io       0                 0
  *   STATS_REPORT       uint64_t which (STATS_REPORT_*) char *out (STATS_REPORT_MAX)  bytes
  *   STATS_ACPI_REPORT  const struct stats_acpi_request *  char *out     bytes
+ *   STATS_COMPRESSED   struct stats_compressed *out   0                 0
  *
  * WHY A SEPARATE CALL
  * SYS_SYSTEM_INFO (abi/syscall.h) answers "how much memory is free"; a
@@ -110,6 +111,7 @@
 #define STATS_MEMTEST       7u
 #define STATS_REPORT        8u
 #define STATS_ACPI_REPORT   9u
+#define STATS_COMPRESSED    10u     /* added December 2026 (K851) */
 
 /*
  * STATS_MEMORY: where the RAM is (all in bytes). How the parts relate:
@@ -160,6 +162,39 @@ struct memory_stats {
     uint64_t reclaimed_direct;  /* bytes                                     */
 };
 _Static_assert(sizeof(struct memory_stats) == 160, "struct memory_stats is ABI");
+
+/*
+ * STATS_COMPRESSED (K851, docs/COMPRESSED_MEMORY.md): compressed memory.
+ * Cold program pages are kept LZ4-compressed in a pool in RAM until they
+ * are touched. Byte counts; `pages_bytes` is what the stored pages were
+ * (4 KiB each), `pool_bytes` the RAM they take now, so the saving is the
+ * difference. `counted_bytes` is what compression adds to the memory
+ * programs may still be promised: the pool, plus half the saving unless
+ * `strict` (MEMORY_POLICY in abi/memory.h). One entry per program that
+ * has compressed pages, up to STATS_COMPRESSED_PROCESSES (every program
+ * fits: PROCESS_LIST_MAX). Anyone may read it, like SYS_PROCESS_LIST.
+ */
+#define STATS_COMPRESSED_PROCESSES 256
+struct stats_compressed_process {
+    int64_t  pid;
+    uint64_t bytes;             /* its pages compressed now (4 KiB each)     */
+};
+struct stats_compressed {
+    uint64_t pages_bytes;       /* program memory held compressed            */
+    uint64_t stored_bytes;      /* ...compressed to this many bytes          */
+    uint64_t pool_bytes;        /* RAM the pool takes for it                 */
+    uint64_t zero_bytes;        /* of pages_bytes, all-zero pages (no pool)  */
+    uint64_t counted_bytes;     /* added to what may still be promised       */
+    uint64_t cap_bytes;         /* the pool's limit (a quarter of RAM)       */
+    uint64_t stored_total;      /* pages compressed since boot               */
+    uint64_t loaded_total;      /* pages brought back since boot             */
+    uint64_t refused_total;     /* pages that didn't compress, since boot    */
+    uint32_t strict;            /* 1: strict promises (nothing counted)      */
+    uint32_t processes;         /* entries in process[]                      */
+    uint64_t reserved[4];       /* 0                                         */
+    struct stats_compressed_process process[STATS_COMPRESSED_PROCESSES];
+};
+_Static_assert(sizeof(struct stats_compressed) == 4208, "struct stats_compressed is ABI");
 
 /* STATS_SCHED: the scheduler's counters (they only grow: a rate needs two
  * samples, like SYS_CPU_STATS). */

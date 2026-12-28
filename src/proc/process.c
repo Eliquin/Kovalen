@@ -2230,6 +2230,25 @@ bool process_memory_notice(void)
     return true;
 }
 
+size_t process_compressed_list(struct stats_compressed_process *out, size_t max)
+{
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        size_t pages = __atomic_load_n(&p->compressed_pages, __ATOMIC_RELAXED);
+        if (pages == 0 || p->state != PROCESS_ALIVE)
+            continue;
+        if (count == max)
+            break;
+        out[count].pid = p->pid;
+        out[count].bytes = (uint64_t)pages * PAGE_SIZE;
+        count++;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return count;
+}
+
 /* K851: one compressor at a time (it keeps each process's place). */
 static struct mutex compress_lock = MUTEX_INIT(compress_lock, "memory compressor");
 
@@ -2297,8 +2316,11 @@ struct process *process_pick_out_of_memory_victim(const struct process *toucher)
             continue;               /* process 1, securityk, the services */
         if (!root && p->cred.uid != toucher->cred.uid)
             continue;               /* nobody's memory need ends another's */
+        /* Its compressed pages count half (K851): ending it gives back
+         * only their share of the pool, but they are still promised. */
         size_t pages = __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED) +
-                       __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+                       __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED) +
+                       __atomic_load_n(&p->compressed_pages, __ATOMIC_RELAXED) / 2;
         if (victim == NULL || band > victim_band || (band == victim_band && pages > most)) {
             victim = p;
             most = pages;

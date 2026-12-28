@@ -654,6 +654,48 @@ size_t process_memory_limit_pages(void)
 }
 
 /*
+ * Promise `pages` more to p (K851). When the machine's promise room is
+ * what refuses, and promises aren't strict, compress cold program pages
+ * - half of what that saves becomes room - and ask again, step by step,
+ * until it fits, nothing more compresses, or COMMIT_COMPRESS_MAX pages
+ * were compressed for it. The program's own limit and its group's are not helped by
+ * compressing, so those refusals stand. Caller holds p->memory_lock for
+ * writing; the compressor only TRIES other programs' locks and never
+ * takes p's, so this cannot deadlock. 0 or -ENOMEM.
+ */
+#define COMMIT_COMPRESS_MAX 16384u      /* pages compressed per refusal, at most */
+static int commit_or_compress(struct process *p, size_t pages)
+{
+    size_t limit = process_memory_limit_pages();
+    int err = user_memory_commit(p->rgroup, &p->committed_pages, limit, pages);
+    if (err == 0 || compressed_strict() || pages > limit || p->committed_pages > limit - pages)
+        return err;
+    size_t done = 0;
+    while (done < COMMIT_COMPRESS_MAX) {
+        size_t want = pages > (COMMIT_COMPRESS_MAX - done) / 2 ? COMMIT_COMPRESS_MAX - done
+                                                                : pages * 2;
+        size_t compressed = process_compress_memory(want, false);
+        if (compressed == 0)
+            break;
+        done += compressed;
+        err = user_memory_commit(p->rgroup, &p->committed_pages, limit, pages);
+        if (err == 0)
+            break;
+    }
+    return err;
+}
+
+int process_commit_for_tests(struct process *p, size_t pages)
+{
+    rwsem_write_lock(&p->memory_lock);
+    int err = commit_or_compress(p, pages);
+    if (err == 0)
+        user_memory_uncommit(p->rgroup, &p->committed_pages, pages);
+    rwsem_write_unlock(&p->memory_lock);
+    return err;
+}
+
+/*
  * Create a region (no RAM, no page tables: those come at first touch).
  * Caller holds memory_lock. 0, or -EINVAL / -EEXIST / -ENOMEM with
  * nothing changed (the cache reference stays the caller's on failure).
@@ -678,8 +720,7 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
     struct vm_region *region = kzalloc(sizeof *region);
     if (region == NULL)
         return -ENOMEM;
-    if (spec->charged &&
-        user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), pages) < 0) {
+    if (spec->charged && commit_or_compress(p, pages) < 0) {
         kfree(region);
         return -ENOMEM;
     }
@@ -1364,7 +1405,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     if (err == 0)
         err = spares_take(p, &s, address, end);
     if (err == 0 && to_charge > 0)
-        err = user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), to_charge);
+        err = commit_or_compress(p, to_charge);
     if (err < 0) {
         spares_drop(&s);
         rwsem_write_unlock(&p->memory_lock);

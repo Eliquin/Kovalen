@@ -644,6 +644,15 @@ static inline int stats_memory(struct memory_stats *out)
 { return (int)syscall3(SYS_STATS, STATS_MEMORY, out, 0); }
 static inline int stats_sched(struct sched_summary *out)
 { return (int)syscall3(SYS_STATS, STATS_SCHED, out, 0); }
+/* Compressed memory, the machine and each program (K851). */
+static inline int stats_compressed(struct stats_compressed *out)
+{ return (int)syscall3(SYS_STATS, STATS_COMPRESSED, out, 0); }
+/* Strict memory promises (abi/memory.h MEMORY_POLICY): 1, 0 or an error;
+ * setting it is root's (Settings > System > Memory). */
+static inline int memory_strict(void)
+{ return (int)syscall3(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_GET, 0); }
+static inline int memory_set_strict(int strict)
+{ return (int)syscall3(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_SET, strict ? 1 : 0); }
 /* -ESRCH: no such program (any more). */
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
