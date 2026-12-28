@@ -106,9 +106,9 @@ void user_mode_init(void)
     /* Kovalen runs without them, but a kernel bug then becomes much easier
      * to exploit from a program: say so loudly, once (audit MM-18). */
     if (!smep_enabled)
-        klog_fail("CPU: no SMEP - the kernel may run code from program memory");
+        klog_warn("CPU: no SMEP - the kernel may run code from program memory");
     if (!smap_enabled)
-        klog_fail("CPU: no SMAP - the kernel may read program memory by mistake");
+        klog_warn("CPU: no SMAP - the kernel may read program memory by mistake");
     syscall_setup();
 }
 

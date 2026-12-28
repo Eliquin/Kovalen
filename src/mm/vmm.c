@@ -2008,7 +2008,7 @@ void vmm_init(void)
     if (nx_supported)
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_NXE);
     else    /* W^X can't be enforced: data pages are executable (audit MM-18) */
-        klog_fail("CPU: no NX - data and stacks are executable, W^X is off");
+        klog_warn("CPU: no NX - data and stacks are executable, W^X is off");
 
     /* 2. An empty top-level table. */
     kernel_space.pml4 = table_alloc(&kernel_space, false);
