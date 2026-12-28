@@ -114,3 +114,13 @@ the Legion will be faster): compressing a text page and freeing it
 4.5-8.7 us, a whole park, compress and bring back through the vmm
 24-44 us. Not measured on the Legion yet.
 
+Pressure soak (src/mm/mm_soak_test.c, `make test-mm-soak
+SOAK_SECONDS=N`, 20 s in `make test`): eight `maptest churn` programs
+wanting 1.2 times the free RAM, started one after another, each writing
+and checking a hot tenth of its memory (9 touches in 10) while the rest
+goes cold; all are ended and started again every minute. A program that
+loses a write, crashes or ends for any other reason than the out-of-
+memory path fails it, and so does a pool or free RAM that doesn't come
+back. With touches spread evenly over more than RAM one program can
+starve for minutes (K853).
+
