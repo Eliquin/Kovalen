@@ -218,7 +218,12 @@ Test: `reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest`
 take the 48 others and never the 16; then a hard reclaim takes them and
 the program reads them back). Mutation (the check switched off): a used
 page went missing after 54 of 132 steps, the test failed. With the fix:
-0 lost.
+0 lost. Second mutation (the hard reclaim behaving as the normal one):
+it took 0 of the 16 used pages, the test failed; with the fix it takes
+16 and the program reads all 16 back (3/3 runs). Related tests (reclaim,
+page cache, mapped files, read-ahead, CPU caches, out of memory, memory
+bands) 66/66 with repeat 2; the K845 test 60/60 on one CPU before the
+review fixes. QEMU only; not on the Legion.
 
 Fresh review (read-only agent), verdicts:
 
