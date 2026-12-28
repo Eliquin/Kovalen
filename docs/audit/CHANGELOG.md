@@ -51,3 +51,7 @@ MMR-3's check, not on MMR-1's. MMR-1 broken alone was caught. Why the
 combined run returned -EDQUOT was not found out.
 The run of every src/mm and src/proc test on 51ebfcc (before these):
 518/519, the one failure the known K823 (a fuzz run hanging at start).
+Every src/mm and src/proc test on 11ed9be (after the review fixes):
+520/521. The one failure was K823 again (fuzz seed 1 hung at its start,
+exit code -2). Alone 4/4 on 1 CPU afterwards. Seen in both folder runs
+today: K823 stays open and comes before any merge.
