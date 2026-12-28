@@ -334,14 +334,22 @@ static size_t compress_parked(struct process *p, struct vm_region *r,
         uint64_t handle = 0;
         int err = *stop ? -ENOSPC : compressed_store(phys_to_virt(list[i].frame), &handle);
         if (err == 0) {
+            /* Counted as compressed BEFORE the entry says so: a thread of
+             * p may bring it back the moment finish returns (both hold
+             * memory_lock for reading), and its -1 must never find the
+             * +1 missing (review K851-1: the count wrapped). */
+            add_size(&p->compressed_pages, 1);
+            process_memory_account(p, -1, -1);
+            user_memory_backed(-1);
             if (vmm_park_finish(r->space, list[i].va, list[i].frame, handle) == 0) {
                 pmm_free_page(list[i].frame);
-                add_size(&p->compressed_pages, 1);
-                process_memory_account(p, -1, -1);
-                user_memory_backed(-1);
                 freed++;
             } else {
-                compressed_free(handle);    /* a fault took the frame back */
+                /* A fault took the frame back: undo. */
+                add_size(&p->compressed_pages, -1);
+                process_memory_account(p, 1, 1);
+                user_memory_backed(1);
+                compressed_free(handle);
             }
             continue;
         }
@@ -354,11 +362,15 @@ static size_t compress_parked(struct process *p, struct vm_region *r,
     return freed;
 }
 
-size_t process_compress_cold(struct process *p, size_t want, bool hard)
+size_t process_compress_cold_locked(struct process *p, size_t want, bool hard)
 {
-    if (want == 0 || !rwsem_try_read_lock(&p->memory_lock))
+    /* securityk and the account service hold the secrets: never
+     * compressed, so their pages' compressibility can't be measured
+     * (review K851-3). */
+    if (want == 0 || security_process_protected(p) || !rwsem_try_read_lock(&p->memory_lock))
         return 0;
     size_t freed = 0, looked = 0;
+    uint64_t pool_before = compressed_pool_pages();
     if (p->space == NULL)
         goto out;
     uint64_t now = timer_uptime_ms() + 1;
@@ -409,7 +421,11 @@ size_t process_compress_cold(struct process *p, size_t want, bool hard)
     }
 out:
     rwsem_read_unlock(&p->memory_lock);
-    return freed;
+    /* RAM given back: the frames freed less the pool pages taken for
+     * them (review K851-2; bring-backs meanwhile only make this lower). */
+    uint64_t pool_after = compressed_pool_pages();
+    size_t grown = pool_after > pool_before ? (size_t)(pool_after - pool_before) : 0;
+    return freed > grown ? freed - grown : 0;
 }
 
 /* K640's invariant: an anonymous region promised neither whole nor page by
@@ -530,13 +546,17 @@ static int bring_back(struct process *p, struct vm_region *r, uintptr_t va)
         }
         pmm_free_page(fresh);
         if (err == -EIO) {
-            klog(KLOG_FAIL, "memory: process %ld (%s): a compressed page at %lx is damaged; "
-                       "the program is ended", (long)p->pid, p->name, (unsigned long)va);
+            /* The program ends, whoever touched the page - itself, or a
+             * system call's copy (review K851-4); said once. */
+            if (process_kill_because(p, EXIT_CRASHED(14)) == 0)
+                klog(KLOG_FAIL, "memory: process %ld (%s): a compressed page at %lx is "
+                     "damaged; the program is ended", (long)p->pid, p->name,
+                     (unsigned long)va);
             return -EIO;
         }
         /* -ENOENT: it changed meanwhile - look again. */
     }
-    return 1;
+    return -EAGAIN;     /* still moving: the caller tries again */
 }
 
 /* A fault at page `va` of r, the access already allowed by r->prot. */
@@ -555,6 +575,8 @@ static int resolve(struct process *p, struct vm_region *r, uintptr_t va, bool wr
     }
     if (r->kind != REGION_SHARED) {
         int back = bring_back(p, r, va);
+        if (back == -EAGAIN)
+            return 0;       /* the access runs again */
         if (back != 0)
             return back < 0 ? back : 0;
     }
@@ -1550,9 +1572,17 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
             if (r == NULL || r->kind == REGION_FILE) {
                 err = -EFAULT;
             } else {
-                /* A compressed page comes back first (K851). */
-                int back = r->kind != REGION_SHARED
-                         ? bring_back(p, r, ALIGN_DOWN(address, PAGE_SIZE)) : 0;
+                /* A compressed page comes back first (K851); one still
+                 * moving is asked again a few times. */
+                int back = 0;
+                for (int tries = 0; tries < 16 && r->kind != REGION_SHARED; tries++) {
+                    back = bring_back(p, r, ALIGN_DOWN(address, PAGE_SIZE));
+                    if (back != -EAGAIN)
+                        break;
+                    thread_yield();
+                }
+                if (back == -EAGAIN)
+                    back = -EBUSY;
                 err = back < 0 ? back
                     : back > 0 ? 0 : populate(p, r, ALIGN_DOWN(address, PAGE_SIZE));
             }

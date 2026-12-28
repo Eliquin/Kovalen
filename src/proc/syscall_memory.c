@@ -23,6 +23,7 @@
 #include "mm/memory.h"
 #include "lib/errno.h"
 #include "mm/compressed.h"
+#include "lib/klog.h"
 
 static void (*agent_map_hook)(struct process *p);
 
@@ -148,6 +149,9 @@ int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
             struct cred who = process_cred(p);
             if (!cred_is_root(&who) || who.agent != 0)
                 return -EPERM;
+            if (compressed_strict() != (b == 1))
+                klog(KLOG_INFO, "memory: strict promises turned %s by process %ld (%s), user %u",
+                     b == 1 ? "on" : "off", (long)p->pid, p->name, (unsigned)who.uid);
             compressed_set_strict(b == 1);
             return 0;
         }

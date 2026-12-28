@@ -267,8 +267,8 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
          * have been present: say "protection" for the crash report. */
         frame->error_code |= PF_PRESENT;
     } else if (err == -EIO) {
-        kprintf("\n[process %ld '%s': the file mapped at %p could not be read]\n",
-                p->pid, p->name, (void *)address);
+        kprintf("\n[process %ld '%s': its page at %p could not be read (the file it maps, "
+                "or its compressed copy, is damaged)]\n", p->pid, p->name, (void *)address);
     }
     if (err == 0 && from_user)
         process_return_to_user_check(frame);    /* killed while we waited? signals */

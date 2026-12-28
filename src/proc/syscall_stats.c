@@ -22,6 +22,7 @@
  */
 #include "proc/syscall_stats.h"
 #include "proc/process.h"
+#include "proc/cred.h"
 #include "proc/shm.h"
 #include "proc/uaccess.h"
 #include "block/block.h"
@@ -464,7 +465,10 @@ static int64_t stats_compressed(uint64_t out_address)
     struct compressed_stats st;
     compressed_get_stats(&st);
     out->pages_bytes = st.pages * PAGE_SIZE;
-    out->stored_bytes = st.bytes;
+    /* The exact compressed size tells how compressible memory is: root
+     * only (review K851-3); others see 0. */
+    struct cred who = process_cred(process_current());
+    out->stored_bytes = cred_is_root(&who) && who.agent == 0 ? st.bytes : 0;
     out->pool_bytes = st.pool_pages * PAGE_SIZE;
     out->zero_bytes = st.zero_pages * PAGE_SIZE;
     out->counted_bytes = st.counted * PAGE_SIZE;

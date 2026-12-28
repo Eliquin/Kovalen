@@ -1718,8 +1718,10 @@ static void test_compressed_memory(void)
     EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_SET, 0, 1), -EINVAL);
     struct account_entry me;
     EXPECT(identity(&me), 0);
-    if (me.uid != 0)
+    if (me.uid != 0) {
         EXPECT(memory_set_strict(!strict), -EPERM);
+        EXPECT(st.stored_bytes, 0);     /* root only (review K851-3) */
+    }
     EXPECT(memory_strict(), strict);
 }
 

@@ -974,10 +974,14 @@ void process_memory_account(struct process *p, int64_t private_delta, int64_t ma
  * `want` cold private pages of p - pages not used since its last full
  * walk, which ended at least PROCESS_COLD_MS ago; with `hard`, any page
  * not used since the bits were last cleared. Never waits for p's memory
- * lock (busy: 0). Returns the pages whose RAM went back.
+ * lock (busy: 0); never compresses securityk or the account service.
+ * Returns the RAM given back (pages freed less pool pages taken). Takes
+ * the compressor's lock; _locked is for its holder (process_compress_
+ * memory).
  */
 #define PROCESS_COLD_MS 250
 size_t process_compress_cold(struct process *p, size_t want, bool hard);
+size_t process_compress_cold_locked(struct process *p, size_t want, bool hard);
 /* The same over every program, background band first, the front app last
  * (K835's order); one caller at a time (the others wait). Thread context,
  * no spinlock held; the caller may hold its own memory_lock. */

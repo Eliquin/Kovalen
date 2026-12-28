@@ -20,6 +20,10 @@
  *   maptest hot FILE PAGES HOT READY
  *   maptest cold PAGES READY GO   (K851: memory to compress, checked after;
  *                                  exit 0 all intact, 3 a page differs)
+ *   maptest churn PAGES READY GO  (K851 review: keeps touching, checking
+ *                                  and changing random pages while the
+ *                                  kernel compresses the rest; exit 0, or
+ *                                  3 when a page lost a write)
  *                             maps PAGES pages of FILE shared, reads each
  *                             once, makes READY, then keeps reading the
  *                             first HOT pages (K845) until it is ended
@@ -601,6 +605,76 @@ static int cold_pages(const char *pages_text, const char *ready, const char *go)
 }
 
 /*
+ * K851 review: PAGES pages, each holding its own pattern and a counter
+ * in its first 8 bytes. Until GO exists, pick pages at random: check the
+ * page (its pattern, and the counter we last wrote), then count it up.
+ * An eighth of the pages per round, so most stay cold long enough to be
+ * compressed while others are touched mid-way - the kernel test
+ * compresses again and again meanwhile. A write lost or a page mixed up
+ * shows as a wrong counter or pattern. Then every page is checked once
+ * more. READY is made once the pages are filled.
+ */
+static int churn_pages(const char *pages_text, const char *ready, const char *go)
+{
+    size_t pages = (size_t)number(pages_text);
+    if (pages < 8 || pages > 65536)
+        return 2;
+    int err;
+    uint8_t *buf = memory_map(pages * PAGE, &err);
+    uint64_t *count = memory_map(pages * sizeof(uint64_t), &err);
+    if (buf == NULL || count == NULL)
+        return 4;
+    for (size_t i = 0; i < pages; i++) {
+        cold_fill(buf + i * PAGE, i);
+        memset(buf + i * PAGE, 0, 8);
+        count[i] = 0;
+    }
+    int g = file_open(ready, FILE_WRITE | FILE_CREATE);
+    if (g < 0)
+        return 5;
+    handle_close(g);
+    static uint8_t expect[PAGE];
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    for (uint64_t round = 0;; round++) {
+        if ((round & 63) == 0) {
+            int h = file_open(go, FILE_READ);
+            if (h >= 0) {
+                handle_close(h);
+                break;
+            }
+        }
+        for (size_t k = 0; k < pages / 8; k++) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            size_t i = (size_t)(seed % pages);
+            uint8_t *page = buf + i * PAGE;
+            uint64_t seen;
+            memcpy(&seen, page, 8);
+            cold_fill(expect, i);
+            if (seen != count[i] || memcmp(page + 8, expect + 8, PAGE - 8) != 0) {
+                printf("maptest churn: page %zu: counter %llu, expected %llu\n", i,
+                       (unsigned long long)seen, (unsigned long long)count[i]);
+                return 3;
+            }
+            count[i]++;
+            memcpy(page, &count[i], 8);
+        }
+        sleep_ms(1);
+    }
+    for (size_t i = 0; i < pages; i++) {
+        uint64_t seen;
+        memcpy(&seen, buf + i * PAGE, 8);
+        cold_fill(expect, i);
+        if (seen != count[i] || memcmp(buf + i * PAGE + 8, expect + 8, PAGE - 8) != 0) {
+            printf("maptest churn: page %zu differs at the end\n", i);
+            return 3;
+        }
+    }
+    return 0;
+}
+
+/*
  * K845: map PAGES pages of a file (shared, read), read every page once,
  * say so in READY, then keep reading the first HOT pages - a running
  * program's code and data, which the page cache's reclaim must keep while
@@ -988,6 +1062,8 @@ int main(int argc, char **argv)
         return hold(argv[2]);
     if (strcmp(mode, "cold") == 0 && argc > 4)
         return cold_pages(argv[2], argv[3], argv[4]);
+    if (strcmp(mode, "churn") == 0 && argc > 4)
+        return churn_pages(argv[2], argv[3], argv[4]);
     if (strcmp(mode, "hot") == 0 && argc > 5)
         return hot_pages(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(mode, "write-shared") == 0 && argc > 4)

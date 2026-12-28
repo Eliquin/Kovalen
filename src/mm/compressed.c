@@ -237,8 +237,11 @@ void compressed_free(uint64_t handle)
      * (or memory damage) that must not pass quietly. */
     if (pp == NULL)
         panic("compressed_free: handle %lx is not a stored page", (unsigned long)handle);
-    const uint8_t *s = slot_at(pp, slot);
+    uint8_t *s = (uint8_t *)slot_at(pp, slot);
     size_t len = (size_t)s[0] | ((size_t)s[1] << 8);
+    /* No compressed copy outlives its page (review K851-3): a program's
+     * secrets don't stay behind in the pool. */
+    memset(s, 0, 2 + len);
     bool was_full = pp->used_count == pp->slots;
     pp->used &= ~(1ull << slot);
     pp->used_count--;
@@ -256,6 +259,11 @@ void compressed_free(uint64_t handle)
         pmm_free_page(give_back);
     __atomic_sub_fetch(&stat_pages, 1, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&stat_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+}
+
+uint64_t compressed_pool_pages(void)
+{
+    return __atomic_load_n(&stat_pool, __ATOMIC_RELAXED);
 }
 
 bool compressed_strict(void)
@@ -307,6 +315,15 @@ void compressed_get_stats(struct compressed_stats *st)
 void compressed_set_cap_for_tests(uint64_t pages)
 {
     __atomic_store_n(&cap_override, pages, __ATOMIC_RELAXED);
+}
+
+const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes)
+{
+    unsigned slot;
+    struct pool_page *pp = decode(handle, &slot);
+    KASSERT(pp != NULL);
+    *bytes = class_size(pp->slots);
+    return slot_at(pp, slot);
 }
 
 void compressed_damage_for_tests(uint64_t handle)

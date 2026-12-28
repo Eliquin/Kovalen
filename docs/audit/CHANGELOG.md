@@ -237,3 +237,49 @@ Fresh review (read-only agent), verdicts:
 
 Lock order, TLB flushing, mapcount matching and the dirty-bit race were
 checked by the review and found correct.
+
+## K851: compressed memory (28 December 2026)
+
+Kovalen has no swap, so a full RAM could only drop file pages or end a
+program. Cold private pages of programs are now compressed with LZ4
+1.10.0 (BSD, vendored in src/lib/lz4 with SHA-256 hashes) into a pool
+in RAM, at most a quarter of it, and brought back on the next touch.
+The design and the owner's decision (half the saving counts towards
+promises, a strict switch counts none) are in docs/COMPRESSED_MEMORY.md.
+
+What changed: the pool (mm/compressed.c); parked page-table entries
+(PTE_PARKED, PTE_PARK_PENDING, PTE_NO_COMPRESS) in mm/vmm.c; cold walks
+per process with a 250 ms cold guard, the bands' order and one
+compressor at a time (proc/process_memory.c, proc/process.c); the
+memory keeper, the fault path and a refused promise compress before
+anything is ended; the out-of-memory pick counts compressed pages half;
+STATS_COMPRESSED and MEMORY_POLICY for user space; `mem` shows it all
+and takes `strict on|off` (root). The Settings switch and a Task
+Manager column are K852.
+
+Tests (src/mm/compressed_test.c, 5 KTESTs): the pool stores and brings
+back zero, text and noise pages; the vmm parks, restores, finishes,
+brings back and frees entries on unmap and on destroy, and keeps a
+table that holds only a compressed entry; a real program (`maptest
+cold`) keeps every page intact while half its memory is compressed and
+half of that is unmapped, and its count of compressed pages matches its
+page tables at that moment; a damaged pool slot ends only its program;
+a refused promise compresses cold pages of another program, not when
+strict. Also syscalltest (the new ops, -EPERM for a plain user) and the
+`mem` self-test. Wider run (memory, process, fault, syscall fuzz and
+the rest): 189/189 before step 2.
+
+Mutations, each caught by a failing check:
+
+| Mutation | Caught by |
+|----------|-----------|
+| A refused promise doesn't compress | the refused-promise test |
+| Strict ignored by the retry | the refused-promise test |
+| A fault doesn't bring a compressed page back | the program tests |
+| Unmapping doesn't account compressed pages | the program test's count |
+| No cold guard (a page called cold at once) | the program test |
+| A table with only parked entries counted empty | the vmm test |
+
+Benchmark (KBENCH mm_compressed, QEMU, 3 boots): compress a text page
+17-27 us, a zero page 2.5-4.3 us, decompress 4.5-8.7 us, park +
+compress + bring back 24-44 us. QEMU only; not on the Legion.

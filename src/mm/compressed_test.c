@@ -421,20 +421,21 @@ KTEST(compressing_a_program_keeps_its_memory_intact_and_gives_its_ram_back)
     }
     int code = cold_end(&run);
     compressed_get_stats(&after);
-    kprintf("    %zu pages compressed into %lu pool pages\n", second,
+    kprintf("    %zu pages compressed into %lu pool pages\n", compressed,
             (unsigned long)(during.pool_pages - before.pool_pages));
 
     KCHECK_EQ(run.spawned, 0);
     KCHECK(run.ready);
     KCHECK_EQ(first, 0);
     KCHECK_EQ(again, 0);
-    /* Its 384 compressible pages at least (the 128 of noise stay). */
-    KCHECK(second >= 384);
-    KCHECK_EQ(compressed, second);
+    /* Its 384 compressible pages at least (the 128 of noise stay); the
+     * RAM given back is those pages less the pool pages they took. */
+    KCHECK(compressed >= 384);
+    KCHECK_EQ(second, compressed - (size_t)(during.pool_pages - before.pool_pages));
     KCHECK(halved);
-    KCHECK(held_half > 0 && held_half < second);
+    KCHECK(held_half > 0 && held_half < compressed);
     KCHECK_EQ(counted_half, held_half);
-    KCHECK(private_before - private_after >= second - 8);
+    KCHECK(private_before - private_after >= compressed - 8);
     KCHECK(during.refused_total - before.refused_total >= 128);
     KCHECK(during.zero_pages - before.zero_pages >= 128);
     /* The program found every page as it left it, after half of them
@@ -532,4 +533,138 @@ KTEST(a_refused_promise_compresses_cold_pages_unless_strict)
     KCHECK_EQ(loose_err, 0);
     KCHECK(loose_compressed > 0);
     KCHECK_EQ(code, 0);
+}
+
+/*
+ * Review K851: a program keeps touching, checking and changing its pages
+ * on one processor while the compressor parks and compresses them again
+ * and again on another - the fault's restore of a pending page, a finish
+ * that loses to it, a page brought back right after it was compressed.
+ * No write may be lost, and the program's count of compressed pages must
+ * never wrap (it was counted after the entry changed).
+ */
+KTEST(compressing_while_the_program_writes_loses_nothing)
+{
+    struct compressed_stats before, after;
+    compressed_get_stats(&before);
+    vfs_unlink("/tmp/kchurn.ready");
+    vfs_unlink("/tmp/kchurn.go");
+    const char *argv[] = { "maptest", "churn", "1024", "/tmp/kchurn.ready", "/tmp/kchurn.go" };
+    struct cred root = CRED_ROOT;
+    struct process *p = NULL;
+    int spawned = process_spawn_as("maptest", argv, 5, NULL, "/", 0, &root, &p);
+    struct file_info info;
+    uint64_t deadline = timer_deadline_ms(10000);
+    while (spawned == 0 && vfs_stat("/tmp/kchurn.ready", &info) < 0 && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool ready = spawned == 0 && vfs_stat("/tmp/kchurn.ready", &info) == 0;
+    size_t total = 0, most = 0, rounds = 0;
+    if (ready) {
+        uint64_t end = timer_deadline_ms(3000);
+        while (timer_ticks() < end) {
+            total += process_compress_cold(p, SIZE_MAX, true);
+            size_t now = __atomic_load_n(&p->compressed_pages, __ATOMIC_RELAXED);
+            if (now > most)
+                most = now;
+            rounds++;
+            thread_sleep_ms(2);
+        }
+    }
+    int code = -99999;
+    if (p != NULL) {
+        struct vfs_file *f;
+        if (vfs_open("/tmp/kchurn.go", FILE_WRITE | FILE_CREATE, &f) == 0)
+            vfs_close(f);
+        if (process_wait(p, &code, false, timer_deadline_ms(30000)) < 0) {
+            process_kill(p);
+            process_wait(p, &code, false, WAIT_FOREVER);
+            code = -99999;
+        }
+        process_release(p);
+    }
+    vfs_unlink("/tmp/kchurn.ready");
+    vfs_unlink("/tmp/kchurn.go");
+    compressed_get_stats(&after);
+    kprintf("    %zu rounds, %zu pages given back in all, at most %zu compressed at once\n",
+            rounds, total, most);
+
+    KCHECK_EQ(spawned, 0);
+    KCHECK(ready);
+    KCHECK(total > 0);
+    /* 1024 pages and the 2 of its counters: never more (no wrap). */
+    KCHECK(most > 0 && most <= 1026 + 16);
+    KCHECK_EQ(code, 0);
+    KCHECK_EQ(after.pages, before.pages);
+}
+
+/* Review K851-3: a freed slot is wiped, so no compressed copy of a page
+ * (a secret) stays behind in the pool. */
+KTEST(a_freed_compressed_page_leaves_nothing_behind)
+{
+    phys_addr_t fa, fb;
+    uint8_t *a = test_page(&fa), *b = test_page(&fb);
+    KCHECK(a != NULL && b != NULL);
+    text_page(a, 7);
+    text_page(b, 8);
+    uint64_t ha = 0, hb = 0;
+    int sa = compressed_store(a, &ha), sb = compressed_store(b, &hb);
+    size_t bytes = 0, nonzero = 0, before = 0;
+    if (sa == 0 && sb == 0) {
+        const uint8_t *slot = compressed_slot_for_tests(ha, &bytes);
+        for (size_t i = 0; i < bytes; i++)
+            before += slot[i] != 0;
+        compressed_free(ha);            /* hb keeps the pool page */
+        for (size_t i = 0; i < bytes; i++)
+            nonzero += slot[i] != 0;
+        compressed_free(hb);
+    } else {
+        if (sa == 0)
+            compressed_free(ha);
+        if (sb == 0)
+            compressed_free(hb);
+    }
+    pmm_free_page(fa);
+    pmm_free_page(fb);
+    KCHECK_EQ(sa, 0);
+    KCHECK_EQ(sb, 0);
+    KCHECK(before > 0);
+    KCHECK_EQ(nonzero, 0);
+}
+
+/* Review K851-3: securityk and the account service are never compressed;
+ * review K851-4: a damaged page touched by a system call's copy ends its
+ * program too, not only the program's own touch. */
+KTEST(protected_services_are_never_compressed_and_damage_ends_the_program)
+{
+    struct cold_run run = { 0 };
+    cold_start(&run, "64");
+    size_t protected_freed = 1, freed = 0;
+    int write_err = 1, kill_code = 0;
+    if (run.ready) {
+        run.p->account_service = true;      /* as the account service is */
+        process_compress_cold(run.p, SIZE_MAX, false);
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        protected_freed = process_compress_cold(run.p, SIZE_MAX, false);
+        run.p->account_service = false;
+        process_compress_cold(run.p, SIZE_MAX, false);
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        freed = process_compress_cold(run.p, SIZE_MAX, false);
+        uint64_t handle = 0;
+        if (vmm_park_state(run.p->space, run.buffer + PAGE_SIZE, &handle) ==
+                VMM_PARKED_COMPRESSED && handle != COMPRESSED_ZERO) {
+            compressed_damage_for_tests(handle);
+            uint8_t byte = 1;
+            write_err = process_write_memory(run.p, run.buffer + PAGE_SIZE, &byte, 1);
+            kill_code = __atomic_load_n(&run.p->kill_exit_code, __ATOMIC_ACQUIRE);
+        }
+    }
+    int code = cold_finish(&run);
+    kprintf("    protected: %zu given back; not: %zu; the copy: %d, ended with %d\n",
+            protected_freed, freed, write_err, code);
+    KCHECK(run.ready);
+    KCHECK_EQ(protected_freed, 0);
+    KCHECK(freed > 0);
+    KCHECK_EQ(write_err, -EIO);
+    KCHECK_EQ(kill_code, EXIT_CRASHED(14));
+    KCHECK(code != 0 && code != 3 && code != -99999);
 }

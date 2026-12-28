@@ -120,6 +120,14 @@ static bool keep_free_memory(void)
         if (freed == 0)
             freed = process_compress_memory(KEEPER_STEP, false);
         __atomic_add_fetch(&background_pages, freed, __ATOMIC_RELAXED);
+        if (freed == 0 && pmm_free_pages_now() < __atomic_load_n(&low_mark, __ATOMIC_RELAXED)) {
+            /* Before programs are told to give memory back, compress
+             * whatever wasn't used since the bits were cleared - even if
+             * that was just now (review K851-10: the first walk alone
+             * compresses nothing). */
+            freed = process_compress_memory(KEEPER_STEP, true);
+            __atomic_add_fetch(&background_pages, freed, __ATOMIC_RELAXED);
+        }
         if (freed == 0) {
             /* Nothing clean left: ask the programs to give back what
              * they can before an allocation fails (K835). */

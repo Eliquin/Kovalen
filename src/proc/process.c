@@ -2252,6 +2252,14 @@ size_t process_compressed_list(struct stats_compressed_process *out, size_t max)
 /* K851: one compressor at a time (it keeps each process's place). */
 static struct mutex compress_lock = MUTEX_INIT(compress_lock, "memory compressor");
 
+size_t process_compress_cold(struct process *p, size_t want, bool hard)
+{
+    mutex_lock(&compress_lock);
+    size_t freed = process_compress_cold_locked(p, want, hard);
+    mutex_unlock(&compress_lock);
+    return freed;
+}
+
 size_t process_compress_memory(size_t want, bool hard)
 {
     if (want == 0)
@@ -2279,7 +2287,7 @@ size_t process_compress_memory(size_t want, bool hard)
         spin_unlock_irqrestore(&process_lock, flags);
         for (size_t i = 0; i < count; i++) {
             if (freed < want)
-                freed += process_compress_cold(targets[i], want - freed, hard);
+                freed += process_compress_cold_locked(targets[i], want - freed, hard);
             process_put(targets[i]);
             targets[i] = NULL;
         }

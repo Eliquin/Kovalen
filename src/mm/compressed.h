@@ -72,6 +72,8 @@ void compressed_get_stats(struct compressed_stats *stats);
 
 /* What compression adds to what may be promised (THE PROMISE, above). */
 uint64_t compressed_counted_pages(void);
+/* Pool pages in use now (cheap: one load). */
+uint64_t compressed_pool_pages(void);
 bool compressed_strict(void);
 void compressed_set_strict(bool strict);
 
@@ -79,6 +81,9 @@ void compressed_set_strict(bool strict);
 void compressed_set_cap_for_tests(uint64_t pages);
 /* Tests only: damage the stored bytes of `handle` (not COMPRESSED_ZERO),
  * so that loading it fails. */
+/* Tests only: where a stored page's slot is, and its size in bytes (it
+ * stays readable while another slot keeps its pool page). */
+const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes);
 void compressed_damage_for_tests(uint64_t handle);
 
 #endif
