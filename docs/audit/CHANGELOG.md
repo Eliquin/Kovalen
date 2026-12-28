@@ -197,3 +197,38 @@ old out-of-memory and Task Manager tests. Mutations, each caught: band
 order, the 2 s limit, the agent's raise, the agent touching the person's
 program, the foreground rule, the leaking service, SIGMEMORY ignored by
 default, the desktop naming the front app. Not on the Legion.
+
+## K845: mapped pages aged by the CPU's accessed bits (28 December 2026)
+
+Before: the page cache's aging (K833) could not see a program using a
+mapped page, so reclaim took a running program's busy code and data as
+readily as pages nobody touched.
+
+Now: `page_cache_reclaim` reads and clears the accessed bit in every
+mapping of a mapped page it meets (`vmm_test_clear_accessed`, under the
+space's lock; cleared entries join the walk's TLB batch so CPUs look them
+up afresh). A page used since the last look counts as two uses and is
+kept. Each page is asked once per reclaim call. The memory keeper and
+`page_cache_shrink` touch no page tables. `RECLAIM_HARD`, the fault
+path's last step before a program is warned or ended, takes used mapped
+pages too.
+
+Test: `reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest`
+(maptest's `hot` mode reads 16 of 64 mapped pages in a loop; reclaim must
+take the 48 others and never the 16; then a hard reclaim takes them and
+the program reads them back). Mutation (the check switched off): a used
+page went missing after 54 of 132 steps, the test failed. With the fix:
+0 lost.
+
+Fresh review (read-only agent), verdicts:
+
+| # | Claim | Verdict |
+|---|-------|---------|
+| 1 | A kept page could be demoted by the balancing and asked again in the same call, its bit just cleared, and taken | True; fixed (asked once a call) |
+| 2 | That made the test a flake risk | True; fixed with 1 |
+| 3 | The keeper cleared bits (and flushed TLBs on every CPU) for mapped pages it can never take | True; fixed (only the mapped pass asks) |
+| 4 | No fallback: if every mapped page was used, reclaim freed nothing and a program was ended sooner | True; fixed (RECLAIM_HARD in the fault path) |
+| 5 | Header comment overstated | True; rewritten |
+
+Lock order, TLB flushing, mapcount matching and the dirty-bit race were
+checked by the review and found correct.

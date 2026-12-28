@@ -583,8 +583,10 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     uint64_t give_up = timer_deadline_ms(60000);
     for (; ready && pc != NULL && timer_ticks() < give_up &&
            hot_present(pc, HOT_USED, HOT_PAGES) > 0; rounds++) {
-        if (page_cache_reclaim(1) == 0)
-            break;
+        /* A call may meet only pages programs use (their code too) and
+         * free nothing; it moved them up, so the next call goes further -
+         * as a real caller asks again. */
+        (void)page_cache_reclaim(1);
         if (hot_present(pc, 0, HOT_USED) < HOT_USED)
             lost++;
         thread_sleep_ms(2);
