@@ -25,6 +25,7 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "drivers/timer.h"
+#include "lib/kprintf.h"
 #include "test/ktest.h"
 
 #define DISK_BLOCKS 512                 /* 2 MiB: 512 cache blocks       */
@@ -542,6 +543,7 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     if (f == NULL)
         return;
     vfs_unlink(HOT_READY);
+    int readable = vfs_chmod(HOT_FILE, 0644);   /* made by root: the program reads it */
     const char *argv[] = { "maptest", "hot", HOT_FILE, "64", "16", HOT_READY };
     struct cred user = CRED_USER;
     struct process *p = NULL;
@@ -551,6 +553,11 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     while (spawned == 0 && vfs_stat(HOT_READY, &info) < 0 && timer_ticks() < deadline)
         thread_sleep_ms(10);
     bool ready = spawned == 0 && vfs_stat(HOT_READY, &info) == 0;
+    if (!ready && p != NULL) {
+        int code = -99999;
+        if (process_wait(p, &code, true, 0) >= 0)
+            kprintf("    maptest hot ended early: exit code %d\n", code);
+    }
     thread_sleep_ms(50);                /* (its loop under way) */
 
     struct page_cache *pc = page_cache_find(f);
@@ -579,6 +586,7 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     vfs_unlink(HOT_FILE);
     vfs_unlink(HOT_READY);
 
+    KCHECK_EQ(readable, 0);
     KCHECK_EQ(spawned, 0);
     KCHECK(ready);
     KCHECK_EQ(cold_before, HOT_PAGES - HOT_USED);
