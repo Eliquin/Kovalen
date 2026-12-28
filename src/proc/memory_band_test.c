@@ -167,7 +167,20 @@ KTEST(memory_bands_follow_their_owner_and_agents_only_lower_them)
     unsigned raised = p != NULL ? process_memory_band(p) : 99;
     int root = process_set_memory_band(stand_in(UID_ROOT, 0), pid, MEMORY_BAND_BACKGROUND);
     int missing = process_set_memory_band(stand_in(UID_ROOT, 0), 0x7ffffff0, MEMORY_BAND_APPS);
-    int service = process_set_memory_band(stand_in(UID_ROOT, 0), 1, MEMORY_BAND_BACKGROUND);
+    /* A live service, protected or not (not "pid 1": a full run
+     * restarts accountk). */
+    int64_t service_pid = 0;
+    for (int64_t id = 1; id < 100000 && service_pid == 0; id++) {
+        struct process *s = process_find(id);
+        if (s != NULL && s->state == PROCESS_ALIVE &&
+            process_memory_band(s) == MEMORY_BAND_SYSTEM)
+            service_pid = id;
+        if (s != NULL)
+            process_put(s);
+    }
+    int service = service_pid == 0 ? -ESRCH
+                : process_set_memory_band(stand_in(UID_ROOT, 0), service_pid,
+                                          MEMORY_BAND_BACKGROUND);
     process_set_foreground(foreground_before);
     stop(p);
     stop(by_agent);

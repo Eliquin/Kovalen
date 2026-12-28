@@ -1693,7 +1693,17 @@ static void test_memory_bands(void)
     EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_FRONT), -EINVAL);
     EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, 4), -EINVAL);
     EXPECT(syscall4(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_APPS, 1), -EINVAL);
-    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 1, MEMORY_BAND_BACKGROUND), -EPERM);
+    /* Someone else's program (not ours, not our child): refused. Not
+     * "pid 1": a full test run restarts accountk, which was pid 1. */
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long count = process_list(list, PROCESS_LIST_MAX);
+    int64_t other = 0;
+    for (long i = 0; i < count && other == 0; i++)
+        if (list[i].state == PROCESS_ENTRY_RUNNING && list[i].pid != getpid() &&
+            list[i].parent_pid != getpid())
+            other = list[i].pid;
+    EXPECT(other != 0, 1);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, other, MEMORY_BAND_BACKGROUND), -EPERM);
     EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 999999, MEMORY_BAND_BACKGROUND), -ESRCH);
     EXPECT(syscall2(SYS_PROCESS, PROCESS_SET_FRONT, getpid()), -EPERM);
     EXPECT(syscall3(SYS_PROCESS, PROCESS_SET_FRONT, 0, 1), -EINVAL);
