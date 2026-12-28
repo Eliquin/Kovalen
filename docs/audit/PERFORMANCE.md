@@ -38,3 +38,28 @@ speed change (MM-P0).
 
 Idle power: src/mm runs no timers or scanners (good); the flip side is
 that all reclaim and zeroing cost lands in faults.
+
+
+## src/mm, measured (28 December 2026)
+
+`tools/bench_ab.sh`, 5 boots of each image alternated, QEMU (4 CPUs, KVM
+off); `tools/bench_compare.py`. "Before": d790b6d's sources with the new
+`mm.fault` suite added (the label says aa32cb3+: the HEAD at build time).
+"After": 3845f8f. 7 better, 0 worse, 35 the same within the noise.
+
+| Result | Before | After | Change | Verdict |
+|---|---|---|---|---|
+| mm.fault/unmap_1gib_one_page (MM-7) | 18.05 ms | 115.4 us | -99.4 % | better |
+| mm.fault/largest_free_run (MM-8) | 157.6 us | 30.8 us | -80.4 % | better |
+| mm.pmm/run_256_search_fragmented p50 (MM-8) | 78.2 us | 28.9 us | -63.1 % | better |
+| mm.pmm/run_256_search_fragmented p99 (MM-8) | 229.4 us | 111.1 us | -51.6 % | better |
+| mm.pmm/alloc_free_run_64_fragmented (MM-8) | 77.9 us | 32.5 us | -58.3 % | better |
+| mm.pmm/alloc_free_run_64 | 6.0 us | 3.4 us | -44.3 % | better |
+| mm.pmm/alloc_free_run_8 | 2.9 us | 1.3 us | -55.1 % | better |
+| mm.fault/anon_write_fault (MM-5) | 6.2 us | 5.3 us | -14.2 % | same (noise) |
+
+MM-5 is not proven by these numbers: the saving (one lock per CPU stash
+per fault) grows with the CPU count; QEMU's 4 CPUs leave it inside the
+noise. To be measured on the Legion. The run searches got faster even
+unfragmented because a mixed word is no longer walked bit by bit. Raw
+results: build/bench/mm-before, build/bench/mm-after (not in git).

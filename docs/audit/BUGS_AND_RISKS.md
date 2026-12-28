@@ -112,7 +112,7 @@ listed. Every entry below was checked against the code by the lead.
 - Fix: a lock-free free-page count (free + stashed + deferred) for the
   admission checks; the reserve enforced in the allocator; `pmm_get_stats`
   for statistics only. Measure with a new fault benchmark first.
-- Verdict: confirmed [P, C, S, X]. Status: open, proposed for this round.
+- Verdict: confirmed [P, C, S, X]. Status: fixed on wip/audit-mm (`pmm_free_pages_now()`, lock-free, and `pmm_total_pages()` on the fault, commit and cache paths). Measured (mm.fault/anon_write_fault, 5 alternated boots, QEMU 4 CPUs): 6219 -> 5333 ns, -14 %, within the noise; the cost grows with the CPU count, so the Legion (12 threads) should show more. Not yet measured there.
 
 **MM-6. A file that grows keeps stray bytes past its old end.**
 - Where: `src/mm/page_cache.c` `page_cache_wrote_locked`,
@@ -137,7 +137,7 @@ listed. Every entry below was checked against the code by the lead.
   reservations.
 - Fix: walkers that skip to the next table boundary when an upper entry is
   absent; refuse file mappings far past the end of the file.
-- Verdict: confirmed [X, P]. Status: open, proposed for this round.
+- Verdict: confirmed [X, P]. Status: fixed on wip/audit-mm (`skip_absent` in the three walkers). Test `range_walks_skip_missing_tables_and_miss_no_page` (edges of 2 MiB, 1 GiB, 512 GiB) fails without it and with a skip one level too far. Measured: mm.fault/unmap_1gib_one_page 18.05 ms -> 115 us (-99.4 %).
 
 **MM-8. Unprivileged statistics scan the page bitmap with interrupts off.**
 - Where: `src/mm/pmm.c` `pmm_largest_free_run`, from `STATS_MEMORY`
@@ -149,7 +149,7 @@ listed. Every entry below was checked against the code by the lead.
   interrupt-off time and blocks every CPU's stash refills.
 - Fix: step through free runs with ctz/clz on whole words; cache the largest
   run (or compute it only for root).
-- Verdict: confirmed [X, S, P]. Status: open, proposed for this round.
+- Verdict: confirmed [X, S, P]. Status: fixed on wip/audit-mm (word-wise runs in the first fit and the largest run; free words skipped in `kva_reserve`; STATS_MEMORY keeps the largest run 250 ms, capped at what is available). Test `free_runs_are_found_word_by_word_exactly_as_bit_by_bit` fails with the middle runs ignored and with a wrong first fit. Measured: largest_free_run 157.6 -> 30.8 us (-80 %), run_256_search_fragmented p50 78.2 -> 28.9 us, p99 229 -> 111 us, alloc_free_run_64_fragmented 77.9 -> 32.5 us.
 
 ### Low
 
