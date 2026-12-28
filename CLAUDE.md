@@ -469,6 +469,16 @@ In short:
   (IOMMU 724/724, no-AML 311/311, C# 20/20, host checks, Secure Boot,
   boot policy 18/18, boot stages 13/13, every end-to-end test). The owner
   chose to merge. Not on the Legion yet. Open: K823.
+- **Helium-846** (28 December 2026, merged to `Development` from
+  wip/audit-mm): the audit of `src/mm` (docs/audit/), the mm debt
+  K824-K838, K835 (memory bands, SIGMEMORY), K845 (accessed bits) and K851
+  (compressed memory, docs/COMPRESSED_MEMORY.md; `make test-mm-soak`).
+  Full `make test` on 529f751: plain 1743/1745 (two tests assumed pid 1
+  lives, fixed), then every part passed or passed on rerun. Not on the
+  Legion yet. Open: K852-K855. Next: audit 2 (src/sync, src/sched) - four
+  reviews done, findings K856-K868 (K856 and K857 high); the owner's
+  Kovalen Server idea is K869, and each folder's audit notes what a
+  server needs.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/
