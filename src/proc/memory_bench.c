@@ -21,6 +21,9 @@
  *                               pays too): K832's read-ahead
  *     file_walk_cached          the same, every page cached: K832's
  *                               fault-around (one fault per 16 pages)
+ *     file_map_unmap            the walk's map and unmap alone, nothing
+ *                               touched: what the two walks cost besides
+ *                               their faults
  *     largest_free_run          the "largest free run" any program can
  *                               ask for through STATS_MEMORY (MM-8: a
  *                               bit-by-bit scan with interrupts off)
@@ -146,6 +149,7 @@ struct walk_bench {
     struct fault_bench *b;
     struct vfs_file *f;
     bool cold;
+    bool touch;                 /* false: only map and unmap (the baseline) */
 };
 
 static void file_walk(void *arg, uint64_t n)
@@ -165,7 +169,7 @@ static void file_walk(void *arg, uint64_t n)
             return;
         /* As the processor does: a fault only where nothing is mapped
          * (a page fault-around mapped is simply read). */
-        for (uint64_t k = 0; k < WALK_PAGES; k++)
+        for (uint64_t k = 0; w->touch && k < WALK_PAGES; k++)
             if (!vmm_query(w->b->p->space, at + k * PAGE_SIZE, NULL, NULL))
                 keep_error(w->b, process_handle_fault(w->b->p, at + k * PAGE_SIZE, false,
                                                       false));
@@ -236,10 +240,13 @@ KBENCH(mm_fault)
     if (walk.f == NULL) {
         kbench_fail(kb, "the walk file could not be made in /tmp");
     } else {
+        walk.touch = true;
         walk.cold = true;
         kbench_time(kb, "file_walk_cold", file_walk, &walk);
         walk.cold = false;
         kbench_time(kb, "file_walk_cached", file_walk, &walk);
+        walk.touch = false;
+        kbench_time(kb, "file_map_unmap", file_walk, &walk);
         vfs_close(walk.f);
         vfs_unlink(WALK_FILE);
     }

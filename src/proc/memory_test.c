@@ -1617,9 +1617,40 @@ static bool mapping_reads_right(struct process *p, uintptr_t at)
     return true;
 }
 
+#define AHEAD_FILE "/disk/ktahead.tmp"
+
+/* The cache file's bytes in a file on the test disk, written, synced and
+ * opened again read-only (its cache then reads from the disk); NULL if
+ * there is no writable test disk. */
+static struct vfs_file *make_disk_file(void)
+{
+    struct fs_info info;
+    if (vfs_mounted_at("/disk") == NULL || vfs_statfs("/disk", &info) < 0 || info.read_only)
+        return NULL;
+    struct vfs_file *f;
+    if (vfs_open(AHEAD_FILE, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return NULL;
+    static uint8_t page[PAGE_SIZE];
+    bool written = true;
+    for (size_t n = 0; n < CACHE_PAGES && written; n++) {
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            page[i] = cache_pattern(n * PAGE_SIZE + i);
+        written = vfs_write(f, page, PAGE_SIZE) == PAGE_SIZE;
+    }
+    written = written && vfs_file_sync(f) == 0;
+    vfs_close(f);
+    if (!written || vfs_open(AHEAD_FILE, FILE_READ, &f) < 0) {
+        vfs_unlink(AHEAD_FILE);
+        return NULL;
+    }
+    return f;
+}
+
 KTEST(faults_read_a_mapped_file_ahead_in_growing_windows)
 {
-    struct vfs_file *f = make_cache_file();
+    if (vfs_mounted_at("/disk") == NULL)
+        return;                         /* no test disk on this machine */
+    struct vfs_file *f = make_disk_file();
     KCHECK(f != NULL);
     if (f == NULL)
         return;
@@ -1628,7 +1659,7 @@ KTEST(faults_read_a_mapped_file_ahead_in_growing_windows)
     KCHECK(p != NULL);
     if (p == NULL) {
         vfs_close(f);
-        vfs_unlink(CACHE_FILE);
+        vfs_unlink(AHEAD_FILE);
         return;
     }
     uintptr_t at = map_cache_file(p, f);
@@ -1644,7 +1675,7 @@ KTEST(faults_read_a_mapped_file_ahead_in_growing_windows)
     process_kill(p);
     finish(p, 10000);
     vfs_close(f);
-    vfs_unlink(CACHE_FILE);
+    vfs_unlink(AHEAD_FILE);
     KCHECK(at != 0);
     KCHECK_EQ(failed, 0);
     KCHECK(right);
@@ -1700,4 +1731,42 @@ KTEST(a_fault_maps_the_cached_pages_around_it)
     KCHECK_EQ(fault, 0);
     KCHECK_EQ(mapped_in_block, 16);
     KCHECK(!outside);
+}
+
+/*
+ * K832: a file on a RAM file system is read page by page - its "read" is
+ * a copy from memory, and a window would only add a second one.
+ */
+KTEST(a_ram_file_is_not_read_ahead)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    uintptr_t at = map_cache_file(p, f);
+    page_cache_reclaim(SIZE_MAX);
+    counted_reads = 0;
+    counting_thread = thread_current();
+    page_cache_set_read_hook_for_tests(count_reads);
+    int failed = 0;
+    for (size_t n = 0; at != 0 && n < CACHE_PAGES && failed == 0; n++)
+        failed = process_handle_fault(p, at + n * PAGE_SIZE, false, false);
+    page_cache_set_read_hook_for_tests(NULL);
+    bool right = at != 0 && mapping_reads_right(p, at);
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(at != 0);
+    KCHECK_EQ(failed, 0);
+    KCHECK(right);
+    KCHECK_EQ(counted_reads, CACHE_PAGES);
 }
