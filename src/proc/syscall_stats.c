@@ -48,6 +48,27 @@
 #include "proc/signal.h"
 #include <stdarg.h>
 
+/*
+ * The largest free run, for STATS_MEMORY: a scan of the whole page bitmap
+ * with interrupts off, and any program may ask. Kept for 250 ms (audit
+ * MM-8): Task Manager and System Monitor ask once a second; a program
+ * asking in a loop gets the kept answer instead of one scan per call.
+ */
+#define LARGEST_RUN_KEEP_MS 250
+
+static uint64_t largest_free_run_kept(void)
+{
+    static uint64_t kept_pages, kept_at_ms;       /* 0: never measured */
+    uint64_t now = timer_uptime_ms();
+    uint64_t at = __atomic_load_n(&kept_at_ms, __ATOMIC_ACQUIRE);
+    if (at != 0 && now - at < LARGEST_RUN_KEEP_MS)
+        return __atomic_load_n(&kept_pages, __ATOMIC_RELAXED);
+    uint64_t pages = pmm_largest_free_run();
+    __atomic_store_n(&kept_pages, pages, __ATOMIC_RELAXED);
+    __atomic_store_n(&kept_at_ms, now != 0 ? now : 1, __ATOMIC_RELEASE);
+    return pages;
+}
+
 void stats_memory(struct memory_stats *out)
 {
     memset(out, 0, sizeof *out);
@@ -66,7 +87,9 @@ void stats_memory(struct memory_stats *out)
     out->not_managed = summary.ram_reported > summary.ram_managed
                      ? summary.ram_reported - summary.ram_managed : 0;
     out->peak_used = summary.ram_peak_used;
-    out->largest_free = pmm_largest_free_run() * PAGE_SIZE;
+    out->largest_free = largest_free_run_kept() * PAGE_SIZE;
+    if (out->largest_free > out->available)     /* kept from a moment ago */
+        out->largest_free = out->available;
     out->programs = (uint64_t)process_private_pages_total() * PAGE_SIZE;
     out->shared = (uint64_t)shm_total_pages() * PAGE_SIZE;
     /* Each cached block is one page of disk data (its small descriptor

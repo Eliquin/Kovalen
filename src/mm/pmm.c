@@ -646,72 +646,148 @@ phys_addr_t pmm_alloc_pages(size_t count)
     return first;
 }
 
+/*
+ * The free runs inside one bitmap word that is neither all used nor all
+ * free (a set bit is a used page), in address order, without looking at
+ * each bit (audit MM-8: the scans that went bit by bit with interrupts
+ * off cost up to 64 steps per word of a fragmented bitmap). Each run is
+ * (first bit, length); `low` is the run that starts at bit 0 (it joins
+ * the run carried from the words before), `high` the one that ends at
+ * bit 63 (it is carried into the next word); the others lie between.
+ * The caller handles the all-used and all-free words itself.
+ */
+struct word_runs {
+    unsigned low;               /* free bits at the bottom (0-63)            */
+    unsigned high;              /* free bits at the top (0-63)               */
+    uint64_t middle;            /* the free bits between the two, as a mask  */
+};
+
+static inline struct word_runs word_runs(uint64_t word)
+{
+    struct word_runs r;
+    KASSERT(word != 0);         /* all free: the caller's case (ctz of 0 is undefined) */
+    r.low = (unsigned)__builtin_ctzll(word);
+    r.high = (unsigned)__builtin_clzll(word);
+    uint64_t free = ~word;
+    /* Take the low and high runs out of the free mask (each < 64 bits:
+     * the word has a used bit). */
+    free &= ~((1ull << r.low) - 1);
+    if (r.high > 0)
+        free &= ~(~0ull << (64 - r.high));
+    r.middle = free;
+    return r;
+}
+
+/* The next run of `middle` (non-zero): its first bit and its length; the
+ * run is taken out of *middle. A middle run never reaches bit 63. */
+static inline unsigned next_middle_run(uint64_t *middle, unsigned *length)
+{
+    unsigned first = (unsigned)__builtin_ctzll(*middle);
+    uint64_t rest = ~(*middle >> first);                  /* != 0: bit 63 used */
+    *length = (unsigned)__builtin_ctzll(rest);
+    *middle &= ~(((1ull << *length) - 1) << first);
+    return first;
+}
+
+/*
+ * The first run of `count` free pages (first fit), as a page index, or
+ * UINT64_MAX. Whole words are taken in one step - all used, all free -
+ * and a mixed word by its runs (word_runs): with interrupts off, on a
+ * 16 GiB machine that is at most 65536 words instead of 4 million bits.
+ * The bits past page_count are always set, so every word is whole.
+ * Caller holds pmm_lock.
+ */
+static uint64_t first_fit_locked(uint64_t count)
+{
+    uint64_t run_start = 0, run_length = 0;
+    for (uint64_t page = 0; page < page_count; page += 64) {
+        uint64_t word = bitmap[page / 64];
+        if (word == WORD_FULL) {                /* breaks any run */
+            run_length = 0;
+            continue;
+        }
+        if (word == 0) {                        /* adds 64 to the run */
+            if (run_length == 0)
+                run_start = page;
+            if (count - run_length <= 64)
+                return run_start;
+            run_length += 64;
+            continue;
+        }
+        /* A mixed word: its free runs, lowest first. */
+        struct word_runs r = word_runs(word);
+        if (r.low > 0 && run_length == 0)
+            run_start = page;
+        run_length += r.low;
+        if (run_length >= count)
+            return run_start;
+        while (r.middle != 0) {
+            unsigned length;
+            unsigned first = next_middle_run(&r.middle, &length);
+            if (length >= count)
+                return page + first;
+        }
+        run_length = r.high;
+        run_start = page + 64 - r.high;
+        if (run_length >= count)
+            return run_start;
+    }
+    return UINT64_MAX;
+}
+
+/* The longest run of free pages, the same way. Caller holds pmm_lock. */
+static uint64_t largest_run_locked(void)
+{
+    uint64_t best = 0, run = 0;
+    for (uint64_t page = 0; page < page_count; page += 64) {
+        uint64_t word = bitmap[page / 64];
+        if (word == WORD_FULL) {
+            run = 0;
+            continue;
+        }
+        if (word == 0) {
+            run += 64;
+            if (run > best)
+                best = run;
+            continue;
+        }
+        struct word_runs r = word_runs(word);
+        run += r.low;
+        if (run > best)
+            best = run;
+        while (r.middle != 0) {
+            unsigned length;
+            next_middle_run(&r.middle, &length);
+            if (length > best)
+                best = length;
+        }
+        run = r.high;
+        if (run > best)
+            best = run;
+    }
+    return best;
+}
+
 static phys_addr_t alloc_pages_once(size_t count, bool count_failure)
 {
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-
     if (count > free_pages) {
         failed_requests += count_failure;
         spin_unlock_irqrestore(&pmm_lock, flags);
         return PHYS_NULL;
     }
-
-    /* Walk the bitmap looking for `count` free pages in a row. This runs
-     * with interrupts off, so whole words are taken in one step: on a
-     * 16 GiB machine that is 65536 words instead of 4 million bits. */
-    uint64_t run_start = 0;
-    uint64_t run_length = 0;
-    uint64_t page = 0;
-    while (page < page_count) {
-        if (page % 64 == 0) {
-            uint64_t word = bitmap[page / 64];
-            /* A full word breaks any run; skip all 64 pages at once. */
-            if (word == WORD_FULL) {
-                run_length = 0;
-                page += 64;
-                continue;
-            }
-            /* An empty word adds 64 pages to the run. (The bits past
-             * page_count are always set, so an empty word lies wholly
-             * inside the bitmap; the check costs nothing.) */
-            if (word == 0 && page + 64 <= page_count) {
-                if (run_length == 0)
-                    run_start = page;
-                if (count - run_length <= 64) {
-                    mark_pages(run_start, count, true);
-                    free_pages -= count;
-                    note_low_water();
-                    spin_unlock_irqrestore(&pmm_lock, flags);
-                    return run_start * PAGE_SIZE;
-                }
-                run_length += 64;
-                page += 64;
-                continue;
-            }
-        }
-        if (page_is_used(page)) {
-            run_length = 0;
-            page++;
-            continue;
-        }
-        if (run_length == 0)
-            run_start = page;
-        run_length++;
-        page++;
-
-        if (run_length == count) {
-            mark_pages(run_start, count, true);
-            free_pages -= count;
-            note_low_water();
-            spin_unlock_irqrestore(&pmm_lock, flags);
-            return run_start * PAGE_SIZE;
-        }
+    uint64_t first = first_fit_locked(count);
+    if (first == UINT64_MAX) {
+        /* Enough free pages exist, but not next to each other ("fragmented"). */
+        failed_requests += count_failure;
+        spin_unlock_irqrestore(&pmm_lock, flags);
+        return PHYS_NULL;
     }
-
-    /* Enough free pages exist, but not next to each other ("fragmented"). */
-    failed_requests += count_failure;
+    mark_pages(first, count, true);
+    free_pages -= count;
+    note_low_water();
     spin_unlock_irqrestore(&pmm_lock, flags);
-    return PHYS_NULL;
+    return first * PAGE_SIZE;
 }
 
 uint64_t pmm_largest_free_run(void)
@@ -719,33 +795,39 @@ uint64_t pmm_largest_free_run(void)
     if (!initialized)
         return 0;
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-    uint64_t best = 0, run = 0, page = 0;
-    while (page < page_count) {
-        /* Whole words first: all used ends a run, all free adds 64. */
-        if (page % 64 == 0 && page + 64 <= page_count) {
-            uint64_t word = bitmap[page / 64];
-            if (word == WORD_FULL) {
-                run = 0;
-                page += 64;
-                continue;
-            }
-            if (word == 0) {
-                run += 64;
-                if (run > best)
-                    best = run;
-                page += 64;
-                continue;
-            }
-        }
-        if (page_is_used(page)) {
-            run = 0;
-        } else if (++run > best) {
-            best = run;
-        }
-        page++;
-    }
+    uint64_t best = largest_run_locked();
     spin_unlock_irqrestore(&pmm_lock, flags);
     return best;
+}
+
+/*
+ * For a test (audit MM-8): the word-wise searches against a plain bit-by-
+ * bit walk of the same bitmap, under one hold of the lock. True when the
+ * largest run agrees and, for each of `counts`, the first fit agrees.
+ */
+bool pmm_runs_agree_for_tests(const uint64_t *counts, size_t n)
+{
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    bool agree = true;
+    uint64_t best = 0, run = 0;
+    for (uint64_t page = 0; page < page_count; page++) {
+        run = page_is_used(page) ? 0 : run + 1;
+        if (run > best)
+            best = run;
+    }
+    agree = largest_run_locked() == best;
+    for (size_t i = 0; i < n && agree; i++) {
+        uint64_t expect = UINT64_MAX;
+        run = 0;
+        for (uint64_t page = 0; page < page_count && expect == UINT64_MAX; page++) {
+            run = page_is_used(page) ? 0 : run + 1;
+            if (run == counts[i])
+                expect = page + 1 - counts[i];
+        }
+        agree = first_fit_locked(counts[i]) == expect;
+    }
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return agree;
 }
 
 /* ------------------------------------------------------------- freeing -- */

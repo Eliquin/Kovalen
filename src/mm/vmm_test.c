@@ -1137,3 +1137,70 @@ KTEST(only_the_user_copy_instructions_may_page_in_from_the_kernel)
     KCHECK(!mm_is_user_access_instruction((uint64_t)cpu_power_msr_write_access));
     KCHECK(!mm_is_user_access_instruction(0));
 }
+
+/*
+ * Audit MM-7: a range walk skips upper tables that are missing. Pages put
+ * at the edges a skip could get wrong (each side of a 2 MiB, a 1 GiB and
+ * a 512 GiB boundary, and the first and last page of the range) are all
+ * found by unmap, protect and dirty harvesting over a 600 GiB range, and
+ * nothing outside it is touched; and the walk over that range takes far
+ * less than the 157 million entries it used to look at (seconds).
+ */
+static void count_page(const struct vmm_page_info *info, void *context)
+{
+    (void)info;
+    (*(size_t *)context)++;
+}
+
+KTEST(range_walks_skip_missing_tables_and_miss_no_page)
+{
+    struct address_space *s = vmm_space_create();
+    phys_addr_t frame = pmm_alloc_page();
+    KCHECK(s != NULL && frame != PHYS_NULL);
+    if (s == NULL || frame == PHYS_NULL) {
+        if (s != NULL)
+            vmm_space_destroy(s);
+        if (frame != PHYS_NULL)
+            pmm_free_page(frame);
+        return;
+    }
+    const uintptr_t first = 0x400000ull;                       /* 4 MiB */
+    const size_t pages = (600ull << 30) / PAGE_SIZE;           /* 600 GiB */
+    const uintptr_t at[] = {
+        first,                                                 /* the first page */
+        (2ull << 20) * 5 - PAGE_SIZE, (2ull << 20) * 5,        /* a 2 MiB edge */
+        (1ull << 30) * 3 - PAGE_SIZE, (1ull << 30) * 3,        /* a 1 GiB edge */
+        (512ull << 30) - PAGE_SIZE, (512ull << 30),            /* a 512 GiB edge */
+        first + (pages - 1) * PAGE_SIZE,                       /* the last page */
+    };
+    const size_t n = sizeof at / sizeof at[0];
+    const uintptr_t outside = first + pages * PAGE_SIZE;       /* just past it */
+    bool mapped = true;
+    for (size_t i = 0; i < n; i++)
+        mapped = mapped && vmm_map_page(s, at[i], frame, VMM_USER | VMM_WRITE | VMM_SHARED) == 0;
+    mapped = mapped && vmm_map_page(s, outside, frame, VMM_USER | VMM_WRITE | VMM_SHARED) == 0;
+    KCHECK(mapped);
+
+    /* All there; protect finds each one. (Harvesting walks the same way;
+     * no CPU wrote to them, so it finds no dirty page, only must not
+     * fail or stop early.) */
+    for (size_t i = 0; i < n; i++) {
+        phys_addr_t pa;
+        KCHECK(vmm_query(s, at[i], &pa, NULL) && pa == frame);
+    }
+    KCHECK_EQ(vmm_protect_range(s, first, pages, VMM_USER, VMM_USER), (int64_t)n);
+    size_t harvested = 0;
+    KCHECK_EQ(vmm_harvest_dirty(s, first, pages, count_page, &harvested), 0);
+    KCHECK_EQ(harvested, 0);
+    uint64_t t0 = timer_uptime_ms();
+    int64_t unmapped = vmm_unmap_range(s, first, pages, NULL, NULL);
+    uint64_t took = timer_uptime_ms() - t0;
+    KCHECK_EQ(unmapped, (int64_t)n);
+    for (size_t i = 0; i < n; i++)
+        KCHECK(!vmm_query(s, at[i], NULL, NULL));
+    KCHECK(vmm_query(s, outside, NULL, NULL));                  /* not in the range */
+    KCHECK(took < 500);                                          /* was seconds */
+    KCHECK_EQ(vmm_unmap_range(s, outside, 1, NULL, NULL), 1);
+    vmm_space_destroy(s);
+    pmm_free_page(frame);
+}

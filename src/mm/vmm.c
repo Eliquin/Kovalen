@@ -433,6 +433,45 @@ static int walk(struct address_space *owner, uintptr_t va, int depth, bool creat
     return 0;
 }
 
+/*
+ * Range walks skip what isn't there (audit MM-7). `va` is a page in a
+ * range being walked: if one of its upper tables is missing, no page
+ * exists up to the end of what that missing entry would cover (512 GiB,
+ * 1 GiB or 2 MiB), and the walk can jump there. Returns that address -
+ * UINTPTR_MAX past the top of the address space - or `va` itself when
+ * its level-1 table (or a huge page) is there and the page must be looked
+ * at. Before, unmapping a 1 GiB reservation with one page in it looked
+ * at 262144 entries under the lock with interrupts off.
+ * Called with the owning lock held.
+ */
+static uintptr_t skip_absent(struct address_space *owner, uintptr_t va)
+{
+    static const unsigned shift[3] = { 39, 30, 21 };
+    const unsigned indexes[3] = { pml4_index(va), pdpt_index(va), pd_index(va) };
+    const uint64_t *table = phys_to_virt(owner->pml4);
+    for (int level = 0; level < 3; level++) {
+        uint64_t entry = table[indexes[level]];
+        if (!(entry & PTE_PRESENT)) {
+            uintptr_t next = (va | ((1ull << shift[level]) - 1)) + 1;
+            return next > va ? next : UINTPTR_MAX;      /* wrapped: the top */
+        }
+        if (entry & PTE_HUGE)
+            return va;
+        table = table_at(entry);
+    }
+    return va;
+}
+
+/* Where a batched range walk goes on after the batch [batch, batch+count
+ * pages): past a jump that went beyond the batch, else the next batch. */
+static uintptr_t next_batch(uintptr_t batch, size_t count, uintptr_t jumped, uintptr_t end)
+{
+    uintptr_t next = batch + count * PAGE_SIZE;
+    if (jumped > next)
+        next = jumped < end ? jumped : end;
+    return next;
+}
+
 /* Is a page table completely empty? */
 static bool table_is_empty(const uint64_t *table)
 {
@@ -685,16 +724,25 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
     uintptr_t end = va + pages * PAGE_SIZE;
     struct address_space *owner = owner_of(space, va);
     int64_t unmapped = 0;
-    for (uintptr_t batch = va; batch < end; batch += UNMAP_BATCH * PAGE_SIZE) {
+    for (uintptr_t batch = va, next; batch < end; batch = next) {
         size_t count = (end - batch) / PAGE_SIZE < UNMAP_BATCH ? (end - batch) / PAGE_SIZE
                                                                : UNMAP_BATCH;
         struct vmm_page_info infos[UNMAP_BATCH];
         phys_addr_t tables[UNMAP_BATCH * 3];
         size_t found = 0, table_count = 0;
+        uintptr_t jumped = 0;
 
         uint64_t lock_flags = spin_lock_irqsave(&owner->lock);
         for (size_t i = 0; i < count; i++) {
             uintptr_t page = batch + i * PAGE_SIZE;
+            uintptr_t skip = skip_absent(owner, page);
+            if (skip != page) {                 /* nothing mapped up to skip */
+                jumped = skip;
+                if (skip - batch >= count * PAGE_SIZE)
+                    break;
+                i = (skip - batch) / PAGE_SIZE - 1;
+                continue;
+            }
             uint64_t *pte;
             if (walk(owner, page, 3, false, false, &pte) != 0 || !(*pte & PTE_PRESENT))
                 continue;               /* not mapped (or part of a huge page) */
@@ -721,6 +769,7 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
         for (size_t i = 0; i < table_count; i++)
             table_free(owner, tables[i], !in_upper_half(batch));
         unmapped += (int64_t)found;
+        next = next_batch(batch, count, jumped, end);
     }
     return unmapped;
 }
@@ -829,12 +878,21 @@ int64_t vmm_protect_range(struct address_space *space, uintptr_t va, size_t page
 
     uintptr_t end = va + pages * PAGE_SIZE;
     int64_t changed = 0;
-    for (uintptr_t batch = va; batch < end; batch += UNMAP_BATCH * PAGE_SIZE) {
+    for (uintptr_t batch = va, next; batch < end; batch = next) {
         size_t count = (end - batch) / PAGE_SIZE < UNMAP_BATCH ? (end - batch) / PAGE_SIZE
                                                                : UNMAP_BATCH;
         size_t found = 0;
+        uintptr_t jumped = 0;
         uint64_t lock_flags = spin_lock_irqsave(&space->lock);
         for (size_t i = 0; i < count; i++) {
+            uintptr_t skip = skip_absent(space, batch + i * PAGE_SIZE);
+            if (skip != batch + i * PAGE_SIZE) {
+                jumped = skip;
+                if (skip - batch >= count * PAGE_SIZE)
+                    break;
+                i = (skip - batch) / PAGE_SIZE - 1;
+                continue;
+            }
             uint64_t *pte = user_pte(space, batch + i * PAGE_SIZE);
             if (pte == NULL)
                 continue;
@@ -851,6 +909,7 @@ int64_t vmm_protect_range(struct address_space *space, uintptr_t va, size_t page
                                  false);
         spin_unlock_irqrestore(&space->lock, lock_flags);
         changed += (int64_t)found;
+        next = next_batch(batch, count, jumped, end);
     }
     return changed;
 }
@@ -865,14 +924,23 @@ int64_t vmm_harvest_dirty(struct address_space *space, uintptr_t va, size_t page
         return -EINVAL;
     uintptr_t end = va + pages * PAGE_SIZE;
     int64_t harvested = 0;
-    for (uintptr_t batch = va; batch < end; batch += UNMAP_BATCH * PAGE_SIZE) {
+    for (uintptr_t batch = va, next; batch < end; batch = next) {
         size_t count = (end - batch) / PAGE_SIZE < UNMAP_BATCH ? (end - batch) / PAGE_SIZE
                                                                : UNMAP_BATCH;
         struct vmm_page_info infos[UNMAP_BATCH];
         size_t found = 0;
+        uintptr_t jumped = 0;
         uint64_t lock_flags = spin_lock_irqsave(&space->lock);
         for (size_t i = 0; i < count; i++) {
             uintptr_t page = batch + i * PAGE_SIZE;
+            uintptr_t skip = skip_absent(space, page);
+            if (skip != page) {
+                jumped = skip;
+                if (skip - batch >= count * PAGE_SIZE)
+                    break;
+                i = (skip - batch) / PAGE_SIZE - 1;
+                continue;
+            }
             uint64_t *pte = user_pte(space, page);
             if (pte == NULL || !(*pte & PTE_DIRTY))
                 continue;
@@ -889,6 +957,7 @@ int64_t vmm_harvest_dirty(struct address_space *space, uintptr_t va, size_t page
         for (size_t i = 0; i < found; i++)
             each(&infos[i], context);
         harvested += (int64_t)found;
+        next = next_batch(batch, count, jumped, end);
     }
     return harvested;
 }
@@ -1274,6 +1343,22 @@ static int64_t kva_reserve(uint64_t count)
             /* Skip 64 used pages at once. */
             if (i % 64 == 0 && kva_used[i / 64] == ~0ull && i + 64 <= to) {
                 run = 0;
+                i += 63;
+                continue;
+            }
+            /* ...and 64 free ones (audit MM-8: the free tail of the area
+             * was walked bit by bit with interrupts off). */
+            if (i % 64 == 0 && kva_used[i / 64] == 0 && i + 64 <= to) {
+                if (count - run <= 64) {
+                    uint64_t last = i + (count - run) - 1;
+                    uint64_t first = last + 1 - count;
+                    for (uint64_t j = first; j <= last; j++)
+                        bit_set(kva_used, j);
+                    kva_used_pages += count;
+                    kva_hint = last + 1 < KVA_PAGES ? last + 1 : 0;
+                    return (int64_t)first;
+                }
+                run += 64;
                 i += 63;
                 continue;
             }

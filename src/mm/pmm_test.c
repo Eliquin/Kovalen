@@ -447,3 +447,52 @@ KTEST(pmm_runs_across_whole_free_words_are_exact)
             took / ROUNDS);
     KCHECK_EQ(free_pages_now(), before);
 }
+
+/*
+ * Audit MM-8: the run searches take mixed bitmap words by their runs, not
+ * bit by bit. A block is cut into holes of many lengths (inside a word,
+ * across word edges, exactly 63 and 64 and more) between used pages of
+ * 1-4; the word-wise largest run and the first fit for many counts must
+ * be exactly what a plain bit-by-bit walk of the same bitmap finds.
+ */
+KTEST(free_runs_are_found_word_by_word_exactly_as_bit_by_bit)
+{
+    enum { BLOCK = 2048 };
+    phys_addr_t block = pmm_alloc_pages(BLOCK);
+    KCHECK(block != PHYS_NULL);
+    if (block == PHYS_NULL)
+        return;
+    static const uint64_t holes[] = { 2, 3, 5, 7, 13, 31, 62, 63, 64, 65, 70, 2, 127, 9 };
+    static const uint64_t gaps[] = { 1, 2, 3, 4 };
+    /* Record the used segments to free them at the end. */
+    uint64_t used_at[80], used_len[80];       /* about 52 are needed */
+    size_t used = 0;
+    uint64_t at = 0;
+    for (size_t i = 0; at < BLOCK && used < 76; i++) {
+        uint64_t gap = gaps[i % 4];
+        if (at + gap > BLOCK)
+            gap = BLOCK - at;
+        used_at[used] = at;
+        used_len[used++] = gap;
+        at += gap;
+        uint64_t hole = holes[i % (sizeof holes / sizeof holes[0])];
+        if (at + hole > BLOCK)
+            hole = BLOCK - at;
+        if (hole >= 2)          /* one page would go to a CPU's stash, not the bitmap */
+            pmm_free_pages(block + at * PAGE_SIZE, hole);
+        else if (hole == 1) {
+            used_at[used] = at;
+            used_len[used++] = 1;
+        }
+        at += hole;
+    }
+    if (at < BLOCK) {           /* the rest stays used, freed below */
+        used_at[used] = at;
+        used_len[used++] = BLOCK - at;
+    }
+    static const uint64_t counts[] = { 1, 2, 3, 4, 5, 6, 8, 13, 14, 31, 32, 62, 63, 64, 65,
+                                       66, 70, 71, 100, 127, 128, 129, 300 };
+    KCHECK(pmm_runs_agree_for_tests(counts, sizeof counts / sizeof counts[0]));
+    for (size_t i = 0; i < used; i++)
+        pmm_free_pages(block + used_at[i] * PAGE_SIZE, used_len[i]);
+}
