@@ -121,6 +121,13 @@ and checking a hot tenth of its memory (9 touches in 10) while the rest
 goes cold; all are ended and started again every minute. A program that
 loses a write, crashes or ends for any other reason than the out-of-
 memory path fails it, and so does a pool or free RAM that doesn't come
-back. With touches spread evenly over more than RAM one program can
-starve for minutes (K853).
+back. The pattern with touches spread evenly over more than RAM is
+still to be rerun (K853).
+
+15-minute run (QEMU, 256 MiB, 82d9058): 14 cycles, 112 programs, at
+most 25 065 pages compressed in 1 358 pool pages (about 18.5 to 1),
+475 521 compressed and 473 747 brought back, nothing lost, crashed or
+ended for memory; free RAM 42 751 -> 43 082 pages, the pool back to
+empty. /tmp refused the soak's own small file (-ENOSPC) in 12 of 14
+cycles and a retry made it (K853).
 
