@@ -109,6 +109,13 @@ static size_t private_pages(struct process *p)
     return __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED);
 }
 
+/* The program's page tables: promised like its memory (audit MM-3), so
+ * the machine's and the group's totals include them. */
+static size_t tables(struct process *p)
+{
+    return __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+}
+
 static uint64_t machine_committed(void)
 {
     struct user_memory_stats s;
@@ -129,7 +136,7 @@ KTEST(memory_on_touch_promises_only_the_pages_touched)
     KCHECK(p != NULL);
     if (p == NULL)
         return;
-    size_t c0 = committed(p), r0 = private_pages(p);
+    size_t c0 = committed(p), r0 = private_pages(p), t0 = tables(p);
     uint64_t m0 = machine_committed();
 
     KCHECK_EQ(map_on_touch(p, AREA, AREA_PAGES, MEMORY_READ | MEMORY_WRITE), 0);
@@ -150,7 +157,7 @@ KTEST(memory_on_touch_promises_only_the_pages_touched)
     KCHECK_EQ(committed(p), c0 + 3);
     KCHECK_EQ(private_pages(p), r0 + 3);
     KCHECK_EQ(p->touch_committed_pages, 3);
-    KCHECK_EQ(machine_committed(), m0 + 3);
+    KCHECK_EQ(machine_committed(), m0 + 3 + (tables(p) - t0));
 
     /* Given back (the page stays mapped, its next touch starts afresh). */
     KCHECK_EQ(process_advise_dont_need(p, top - PAGE_SIZE, 2 * PAGE_SIZE), 0);
@@ -190,12 +197,12 @@ KTEST(memory_on_touch_promises_only_the_pages_touched)
     KCHECK_EQ(map_on_touch(p, AREA, AREA_PAGES, MEMORY_READ | MEMORY_WRITE), 0);
     for (size_t i = 0; i < 40; i++)
         KCHECK_EQ(process_handle_fault(p, AREA + i * 9 * PAGE_SIZE, true, false), 0);
-    KCHECK_EQ(machine_committed(), m0 + 40);
+    KCHECK_EQ(machine_committed(), m0 + 40 + (tables(p) - t0));
     end_sleeper(p);
     uint64_t deadline = timer_deadline_ms(5000);
-    while (machine_committed() > m0 - c0 && timer_ticks() < deadline)
+    while (machine_committed() > m0 - c0 - t0 && timer_ticks() < deadline)
         thread_sleep_ms(5);
-    KCHECK_EQ(machine_committed(), m0 - c0);
+    KCHECK_EQ(machine_committed(), m0 - c0 - t0);
 }
 
 /*
@@ -246,12 +253,15 @@ KTEST(memory_on_touch_a_refused_promise_fails_only_that_touch)
     size_t c0 = committed(p), r0 = private_pages(p);
     KCHECK_EQ(map_on_touch(p, AREA, AREA_PAGES, MEMORY_READ | MEMORY_WRITE), 0);
 
-    /* The group: room for exactly 5 more pages. */
+    /* The group: room for exactly 5 more pages. The first is touched
+     * before the limit is set, so the area's page tables (charged too,
+     * audit MM-3) exist and the limit is about pages only. */
+    KCHECK_EQ(process_handle_fault(p, AREA, true, false), 0);
     struct rgroup_stats gs;
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0);
-    KCHECK_EQ(rgroup_set_memory_limit(g, gs.committed_pages + 5), 0);
-    for (size_t i = 0; i < 5; i++)
+    KCHECK_EQ(gs.committed_pages, c0 + 1 + tables(p));
+    KCHECK_EQ(rgroup_set_memory_limit(g, gs.committed_pages + 4), 0);
+    for (size_t i = 1; i < 5; i++)
         KCHECK_EQ(process_handle_fault(p, AREA + i * PAGE_SIZE, true, false), 0);
     KCHECK_EQ(process_handle_fault(p, AREA + 5 * PAGE_SIZE, true, false), -EDQUOT);
     KCHECK_EQ(process_handle_fault(p, AREA + 5 * PAGE_SIZE, false, false), -EDQUOT);
@@ -264,7 +274,7 @@ KTEST(memory_on_touch_a_refused_promise_fails_only_that_touch)
     KCHECK_EQ(process_handle_fault(p, AREA + 5 * PAGE_SIZE, true, false), 0);
     KCHECK_EQ(process_handle_fault(p, AREA + 6 * PAGE_SIZE, true, false), -EDQUOT);
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0 + 5);
+    KCHECK_EQ(gs.committed_pages, c0 + 5 + tables(p));
     KCHECK_EQ(rgroup_set_memory_limit(g, 0), 0);
 
     /* The machine: nothing above the kernel's reserve left to promise. */
@@ -281,7 +291,7 @@ KTEST(memory_on_touch_a_refused_promise_fails_only_that_touch)
     KCHECK_EQ(process_unmap_range(p, AREA, AREA_PAGES * PAGE_SIZE), 0);
     KCHECK_EQ(committed(p), c0);
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0);
+    KCHECK_EQ(gs.committed_pages, c0 + tables(p));
     end_sleeper(p);
     rgroup_put(g);
 }
@@ -315,7 +325,7 @@ KTEST(memory_on_touch_pages_touched_at_once_are_promised_once)
     KCHECK(p != NULL);
     if (p == NULL)
         return;
-    size_t c0 = committed(p), r0 = private_pages(p);
+    size_t c0 = committed(p), r0 = private_pages(p), t0 = tables(p);
     uint64_t m0 = machine_committed();
     KCHECK_EQ(map_on_touch(p, AREA, AREA_PAGES, MEMORY_READ | MEMORY_WRITE), 0);
     for (int round = 0; round < 3; round++) {
@@ -334,7 +344,7 @@ KTEST(memory_on_touch_pages_touched_at_once_are_promised_once)
         KCHECK_EQ(committed(p), c0 + AREA_PAGES);
         KCHECK_EQ(private_pages(p), r0 + AREA_PAGES);
         KCHECK_EQ(p->touch_committed_pages, AREA_PAGES);
-        KCHECK_EQ(machine_committed(), m0 + AREA_PAGES);
+        KCHECK_EQ(machine_committed(), m0 + AREA_PAGES + (tables(p) - t0));
         /* All given back for the next round. */
         KCHECK_EQ(process_advise_dont_need(p, AREA, AREA_PAGES * PAGE_SIZE), 0);
         KCHECK_EQ(committed(p), c0);
@@ -450,7 +460,7 @@ KTEST(memory_on_touch_mapped_over_and_mapping_over_keep_the_books)
     KCHECK(p != NULL);
     if (p == NULL)
         return;
-    size_t c0 = committed(p);
+    size_t c0 = committed(p), t0 = tables(p);
     uint64_t m0 = machine_committed();
     const size_t half = AREA_PAGES / 2;
 
@@ -462,7 +472,7 @@ KTEST(memory_on_touch_mapped_over_and_mapping_over_keep_the_books)
     KCHECK_EQ(map_fixed(p, AREA, half, false), 0);        /* ordinary over the low half */
     KCHECK_EQ(p->touch_committed_pages, 16);
     KCHECK_EQ(committed(p), c0 + 16 + half);
-    KCHECK_EQ(machine_committed(), m0 + 16 + half);
+    KCHECK_EQ(machine_committed(), m0 + 16 + half + (tables(p) - t0));
     /* The low half is ordinary now: touching it promises nothing more. */
     KCHECK_EQ(process_handle_fault(p, AREA + 5 * PAGE_SIZE, true, false), 0);
     KCHECK_EQ(committed(p), c0 + 16 + half);
@@ -481,7 +491,7 @@ KTEST(memory_on_touch_mapped_over_and_mapping_over_keep_the_books)
         KCHECK_EQ(process_handle_fault(p, AREA + i * PAGE_SIZE, true, false), 0);
     KCHECK_EQ(committed(p), c0 + half + 10);
     KCHECK_EQ(p->touch_committed_pages, 10);
-    KCHECK_EQ(machine_committed(), m0 + half + 10);
+    KCHECK_EQ(machine_committed(), m0 + half + 10 + (tables(p) - t0));
     KCHECK_EQ(process_unmap_range(p, AREA, AREA_PAGES * PAGE_SIZE), 0);
     KCHECK_EQ(committed(p), c0);
     KCHECK_EQ(p->touch_committed_pages, 0);
