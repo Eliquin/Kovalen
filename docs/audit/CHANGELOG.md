@@ -78,3 +78,13 @@ Every src/mm test after K824-K829: 82/82 (before K826).
 | K838 | heap classes 2048/4096/8192 in 32 KiB medium slabs, headers outside the slots | kheap_medium_blocks_never_read_..., aligned_page_runs_... | yes (forged header read as damage) | 2 KiB -57 %, 4 KiB -56 %, 8 KiB -46 %, rest the same (5 boots a side) |
 
 The first K838 folder run panicked in mm_stress (the medium table's pages were added to `registry_pages`, which also sizes the registry's own free); fixed in ca30f5a. Then src/mm, src/lib, src/proc: 622/622. src/mm + src/fs after K830: 300/300.
+
+### mm debt, batch 3 (K831, option A)
+
+| Item | Change | Test | Fails without the fix | Measured |
+|---|---|---|---|---|
+| K831 | `memory_lock` a reader-writer lock (sync/rwsem.c); faults read it side by side; file pages read with it let go | four rwsem tests, faults_of_one_program_run_side_by_side, a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file | yes (fault taking it to write: 1422; read under the lock: 1493) | 4 threads of one program: 54.5k -> 96.3k faults/s (5 boots a side) |
+
+src/mm, src/proc, src/sync, src/session, src/lib on 4 CPUs: 720/720;
+src/mm, src/proc, src/sync on 1 CPU: 556/556.
+

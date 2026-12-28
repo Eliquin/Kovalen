@@ -72,5 +72,14 @@ results: build/bench/mm-before, build/bench/mm-after (not in git).
 | mm.kheap/kmalloc_free_2k (K838, 5 boots) | 5842 ns | 2518 ns | -56.9 % |
 | mm.kheap/kmalloc_free_4k (K838, 5 boots) | 10.2 us | 4.51 us | -55.8 % |
 | mm.kheap/kmalloc_free_8k (K838, 5 boots) | 15.0 us | 8.08 us | -46.1 % |
+| mm.fault/anon_fault_4_threads (K831, 5 boots) | 54.5k faults/s | 96.3k faults/s | +76.5 % |
 
 Every other heap row the same within the noise. Not measured on the Legion.
+
+K831 (faults read the memory lock side by side): 2 threads +50 % and 1
+thread +12 %, both inside the noise; every other mm.fault row the same.
+Four threads of one program still fault slower in total than one alone
+in QEMU (96k against 213k a second): the lock is no longer the limit,
+and what remains (the address space's page-table spinlock, the frame
+allocator, TCG itself) needs a real machine to judge. Not measured on
+the Legion.
