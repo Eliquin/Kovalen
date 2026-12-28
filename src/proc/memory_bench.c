@@ -33,6 +33,7 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "mm/pmm.h"
+#include "mm/vmm.h"
 #include "mm/memory.h"
 #include "abi/memory.h"
 #include "proc/shm.h"
@@ -162,8 +163,12 @@ static void file_walk(void *arg, uint64_t n)
         keep_error(w->b, err);
         if (err < 0)
             return;
+        /* As the processor does: a fault only where nothing is mapped
+         * (a page fault-around mapped is simply read). */
         for (uint64_t k = 0; k < WALK_PAGES; k++)
-            keep_error(w->b, process_handle_fault(w->b->p, at + k * PAGE_SIZE, false, false));
+            if (!vmm_query(w->b->p->space, at + k * PAGE_SIZE, NULL, NULL))
+                keep_error(w->b, process_handle_fault(w->b->p, at + k * PAGE_SIZE, false,
+                                                      false));
         keep_error(w->b, process_unmap_range(w->b->p, at, WALK_PAGES * PAGE_SIZE));
     }
 }
