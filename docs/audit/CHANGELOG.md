@@ -55,3 +55,16 @@ Every src/mm and src/proc test on 11ed9be (after the review fixes):
 520/521. The one failure was K823 again (fuzz seed 1 hung at its start,
 exit code -2). Alone 4/4 on 1 CPU afterwards. Seen in both folder runs
 today: K823 stays open and comes before any merge.
+
+### mm debt, batch 1 (K824-K829)
+
+| Item | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K824 | 32-bit DMA searched below 4 GiB, one page too | pages_below_a_limit_are_found_there_one_page_too | yes (after the test put a high page into the stash) |
+| K825 | a cache whose size can't be read: off the registry, broken | a_cache_whose_size_cannot_be_read_is_never_an_empty_file | yes (read 0 bytes, not -EIO) |
+| K826 | private copies, the bounce buffer, freed DMA buffers wiped | a_freed_dma_buffer_..., a_private_copy_of_a_file_page_... | yes (both) |
+| K827 | stash check reads the marks only | the_consistency_check_leaves_stashed_pages_free_... | yes |
+| K828 | direct map: edge pages only if wholly RAM | the_direct_map_takes_an_edge_page_only_if_all_of_it_is_ram | yes |
+| K829 | space teardown repeats until no CPU has it | none (needs a CPU move at one point; tests run on 1 CPU) | - |
+
+Every src/mm test after K824-K829: 82/82 (before K826).
