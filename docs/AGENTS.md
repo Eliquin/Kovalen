@@ -357,6 +357,33 @@ meaning tree: where keys go now ("Types into Notepad" or "Keys off" and
 why), the layout, which keys are held or locked, and whether hover to
 type is on.
 
+### 2.7 Human Only (planned: K847-K850; owner, 28 December 2026)
+
+The person can put an app, and files and folders, out of every agent's
+reach: no agent may see, read, change, save or share them, whatever it
+holds. Design agreed with the owner; not built yet.
+
+- **An app** (K847): Task Manager's right-click "Human Only On" sets a
+  kernel flag on the program and everything it starts; "Human Only Off"
+  clears it. Only a person switches it, never an agent; its owner or
+  root, from the window in front. While on, kui's agent gate refuses
+  every agent read and action in its windows (the refusal names the
+  rule), files it saves are marked, the desktop notifies on and off and
+  marks the title bar. It lasts while the app runs.
+- **Files and folders** (K848): marked from Files' and the desktop's
+  right-click menus. A marked folder covers what is in it; moves and
+  copies keep the mark. An agent never sees a marked item's name in a
+  listing and is refused by name. Disks that can't keep the mark (FAT,
+  exFAT) refuse it, and copying a marked item onto one asks the person.
+- **Only apps the person started** (K849): marked items open only in
+  programs started from the desktop by the person (and what they
+  start), plus a short named list of system helpers - so a malicious
+  program that never declares itself an agent is refused too.
+- **What it can't do** (K850): it does not protect a disk read on another
+  computer (that needs encryption, which Kovalen does not have yet); it
+  does not undo what an agent read before the switch; switching an app
+  off does not unmark the files it saved.
+
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,
