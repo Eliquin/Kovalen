@@ -185,8 +185,16 @@ int  page_cache_sync_except(bool (*skip)(const struct filesystem *fs));
 void page_cache_attach(struct page_cache *pc, struct vm_region *r, struct vfs_file *writer);
 /* The region (all of its pages unmapped already) no longer uses it. */
 void page_cache_detach(struct page_cache *pc, struct vm_region *r);
-/* A region was split: `piece` (its new second half) uses the cache too. */
-void page_cache_attach_piece(struct page_cache *pc, struct vm_region *piece);
+/* A region is cut: r keeps its first `lower` pages and `piece` (its new
+ * second half, which holds its own reference) uses the cache too. The
+ * cut and the attach are one step for the cache (audit MM-2). */
+void page_cache_split_region(struct page_cache *pc, struct vm_region *r, size_t lower,
+                             struct vm_region *piece);
+/* Two regions become one: r grows by next's pages and next (all of its
+ * pages now covered by r) leaves the cache's list, in one step. The
+ * caller then drops next's reference. */
+void page_cache_merge_regions(struct page_cache *pc, struct vm_region *r,
+                              struct vm_region *next);
 /*
  * A fault at user page `va` of r (the access is allowed by r's
  * protection): map the cache page (shared, or read-only for private), or
@@ -225,6 +233,11 @@ size_t page_cache_idle_count(const struct filesystem *fs);
 size_t page_cache_idle_pages(const struct filesystem *fs);
 /* Set the per-file limit (0: back to PAGE_CACHE_FILE_MAX_PAGES). */
 void page_cache_set_file_limit_for_tests(size_t pages);
+/* Audit MM-1: make room in the file's cache while holding page `index`,
+ * as a copy-on-write fault does. 0 if another page went, -ENOMEM if
+ * nothing else could go, -EFAULT if the held page was evicted (the bug),
+ * -ENOENT if the file or page is not cached. */
+int page_cache_make_room_keeping_for_tests(struct vfs_file *file, uint64_t index);
 /* Set the idle caches' budget in pages (0: back to the default; trimmed
  * at once). */
 void page_cache_set_idle_budget_for_tests(size_t pages);

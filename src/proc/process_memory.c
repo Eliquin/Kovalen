@@ -395,9 +395,7 @@ size_t process_memory_limit_pages(void)
     static size_t limit;
     size_t l = __atomic_load_n(&limit, __ATOMIC_RELAXED);
     if (l == 0) {
-        struct pmm_stats st;
-        pmm_get_stats(&st);
-        uint64_t half = st.total_pages / 2;
+        uint64_t half = pmm_total_pages() / 2;
         l = half < PROCESS_MEMORY_LIMIT_PAGES ? PROCESS_MEMORY_LIMIT_PAGES
           : half > PROCESS_MEMORY_LIMIT_MAX_PAGES ? PROCESS_MEMORY_LIMIT_MAX_PAGES
           : (size_t)half;
@@ -482,6 +480,62 @@ static void destroy_region(struct process *p, struct vm_region *r)
     kfree(r);
 }
 
+/* ------------------------------------------------- page tables (MM-3) -- */
+
+/*
+ * A page table for this process: promised as its memory is (the machine's
+ * total and its resource group's limit, mm/user_memory.h), never from the
+ * kernel's reserve, and at most the process's memory limit in all. This
+ * runs with the space's lock held and interrupts off, so nothing can be
+ * reclaimed here: short of RAM the mapping fails with -ENOMEM and the
+ * fault's out-of-memory handling takes over, as for a page of memory.
+ */
+static int charge_table(struct vmm_table_account *account)
+{
+    struct process *p = (struct process *)((char *)account -
+                                          offsetof(struct process, table_account));
+    if (pmm_free_pages_now() <= USER_MEMORY_RESERVE_PAGES)
+        return -ENOMEM;
+    size_t limit = process_memory_limit_pages();
+    if (__atomic_add_fetch(&p->table_pages, 1, __ATOMIC_RELAXED) > limit) {
+        __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
+        return -ENOMEM;
+    }
+    size_t one = 0;                     /* the process's count is ours, above */
+    if (user_memory_commit(p->rgroup, &one, limit, 1) < 0) {
+        __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+static void uncharge_table(struct vmm_table_account *account, size_t tables)
+{
+    struct process *p = (struct process *)((char *)account -
+                                          offsetof(struct process, table_account));
+    size_t before = __atomic_fetch_sub(&p->table_pages, tables, __ATOMIC_RELAXED);
+    KASSERT(before >= tables);
+    size_t count = tables;
+    user_memory_uncommit(p->rgroup, &count, tables);
+}
+
+void process_memory_charge_tables(struct process *p)
+{
+    p->table_account.charge = charge_table;
+    p->table_account.uncharge = uncharge_table;
+    vmm_space_set_account(p->space, &p->table_account);
+}
+
+/* Tests only (audit MM-2): run while a file region is being cut, with
+ * the process's memory lock held and the cache's not, where another CPU's
+ * truncation or reclaim could walk the cache's mappings. */
+static void (*split_hook_for_tests)(struct page_cache *pc);
+
+void process_memory_set_split_hook_for_tests(void (*hook)(struct page_cache *pc))
+{
+    split_hook_for_tests = hook;
+}
+
 /*
  * Cut r in two at `at` (strictly inside it), using the preallocated
  * `piece` for the upper part, which is returned. Promises, references and
@@ -498,14 +552,19 @@ static struct vm_region *split_region(struct process *p, struct vm_region *r, ui
     piece->start = at;
     piece->pages = r->pages - lower;
     piece->offset = r->offset + lower;
-    r->pages = lower;
+    if (piece->kind == REGION_FILE) {
+        /* The cache's walkers read r's extent under the cache's lock
+         * only: the cut and the new piece reach them together. */
+        page_cache_hold(piece->cache);
+        if (split_hook_for_tests != NULL)
+            split_hook_for_tests(piece->cache);     /* "another CPU runs now" */
+        page_cache_split_region(piece->cache, r, lower, piece);
+    } else {
+        r->pages = lower;
+    }
     region_tree_resized(&p->region_tree, r);
     if (piece->shm != NULL)
         kobject_get(&piece->shm->object);
-    if (piece->kind == REGION_FILE) {
-        page_cache_hold(piece->cache);
-        page_cache_attach_piece(piece->cache, piece);
-    }
     link_region(p, piece);                              /* just after r */
     p->region_count++;
     return piece;
@@ -531,12 +590,14 @@ static void merge_with_next(struct process *p, struct vm_region *r)
     if (!mergeable(r, next))
         return;
     unlink_region(p, next);
-    r->pages += next->pages;
-    region_tree_resized(&p->region_tree, r);
     if (next->kind == REGION_FILE) {
-        page_cache_detach(next->cache, next);
+        /* As for a cut: growth and next leaving the list in one step. */
+        page_cache_merge_regions(next->cache, r, next);
         page_cache_put(next->cache);
+    } else {
+        r->pages += next->pages;
     }
+    region_tree_resized(&p->region_tree, r);
     if (next->kind == REGION_SHARED)
         kobject_put(&next->shm->object);
     p->region_count--;

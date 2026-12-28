@@ -166,9 +166,9 @@ static bool injected_failure(struct ramfs *r)
  * array or the heap blocks of a name), keeping the kernel's reserve? */
 static bool free_above_reserve(uint64_t pages)
 {
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.free_pages > RESERVE_PAGES && stats.free_pages - RESERVE_PAGES > pages;
+    /* On every page a write takes: the lock-free count (audit MM-5). */
+    uint64_t free_pages = pmm_free_pages_now();
+    return free_pages > RESERVE_PAGES && free_pages - RESERVE_PAGES > pages;
 }
 
 /* Pages for a file or a record, above the reserve. Short of them, the

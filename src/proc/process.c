@@ -691,6 +691,9 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         rgroup_hold(p->rgroup);
         rgroup_member_join(p->rgroup);
     }
+    /* Its page tables count against it and that group from the first
+     * (audit MM-3): set before anything is mapped. */
+    process_memory_charge_tables(p);
 
     strlcpy(p->cwd, cwd, sizeof p->cwd);
     strlcpy(p->path, path, sizeof p->path);
@@ -2062,7 +2065,10 @@ struct process *process_pick_out_of_memory_victim(const struct process *toucher)
             continue;
         if (!root && p->cred.uid != toucher->cred.uid)
             continue;               /* nobody's memory need ends another's */
-        size_t pages = __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED);
+        /* Its own pages and its page tables (audit MM-3: a program made
+         * of tables alone was never picked). */
+        size_t pages = __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED) +
+                       __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
         if (victim == NULL || pages > most) {
             victim = p;
             most = pages;

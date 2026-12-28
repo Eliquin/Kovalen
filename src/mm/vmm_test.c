@@ -7,9 +7,11 @@
  */
 #include <stdint.h>
 #include "mm/vmm.h"
+#include "boot/boot_info.h"
 #include "mm/pmm.h"
 #include "net/firewall.h"
 #include "mm/memory.h"
+#include "mm/fault.h"
 #include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
 #include "arch/x86_64/paging.h"
@@ -368,6 +370,20 @@ KTEST(vmm_refuses_writable_executable_and_unknown_flags)
     KCHECK(vmm_alloc(1, VMM_WRITE | (1u << 30)) == NULL);
     /* vmm_alloc owns its pages: "shared" (not ours) makes no sense there. */
     KCHECK(vmm_alloc(1, VMM_WRITE | VMM_SHARED) == NULL);
+    /* Audit MM-11: its RAM is in the direct map too, writable and write-
+     * back - so never executable (a writable alias of code), uncached or
+     * write-combining (two cache types for one page). Plain RAM works. */
+    KCHECK(vmm_alloc(1, VMM_EXEC) == NULL);
+    KCHECK(vmm_alloc(1, VMM_WRITE | VMM_UNCACHED) == NULL);
+    KCHECK(vmm_alloc(1, VMM_WRITE | VMM_WRITE_COMBINE) == NULL);
+    void *plain = vmm_alloc(1, VMM_WRITE);
+    KCHECK(plain != NULL);
+    vmm_free(plain, 1);
+    /* ...and the kernel image is never mapped again: it has no writable
+     * alias by design (not in the direct map). */
+    const struct boot_info *boot = boot_info();
+    KCHECK(vmm_map_physical(boot->kernel_physical_base, PAGE_SIZE, VMM_WRITE) == NULL);
+    KCHECK(vmm_map_physical(boot->kernel_physical_base + 3 * PAGE_SIZE, 8, 0) == NULL);
     /* Device memory is never executable or for user mode. */
     KCHECK(vmm_map_physical(0xfee00000, 16, VMM_UNCACHED | VMM_EXEC) == NULL);
     KCHECK(vmm_map_physical(0xfee00000, 16, VMM_UNCACHED | VMM_USER) == NULL);
@@ -1097,4 +1113,27 @@ KTEST(vmm_user_tables_are_counted_and_a_live_programs_freed_table_is_no_leak)
     uint64_t u2 = vmm_user_table_pages();
     vmm_space_destroy(space);
     KCHECK(vmm_user_table_pages() < u2);
+}
+
+/*
+ * Audit MM-17: a kernel-mode page fault fills in a program's page only at
+ * the two user-copy instructions. Every other entry of the exception
+ * table (the probes, the MSR writes) is not a copy to or from a program;
+ * before, a fault at any of them went into the program's fault path and
+ * could page in, copy on write or count an out-of-memory against it.
+ */
+extern const uint64_t user_access_instructions[2];
+extern const char cpu_power_msr_write_access[];
+
+KTEST(only_the_user_copy_instructions_may_page_in_from_the_kernel)
+{
+    /* The two are real exception-table entries... */
+    KCHECK(extable_find_fixup(user_access_instructions[0]) != 0);
+    KCHECK(extable_find_fixup(user_access_instructions[1]) != 0);
+    KCHECK(mm_is_user_access_instruction(user_access_instructions[0]));
+    KCHECK(mm_is_user_access_instruction(user_access_instructions[1]));
+    /* ...and another entry, with a fixup of its own, is not one. */
+    KCHECK(extable_find_fixup((uint64_t)cpu_power_msr_write_access) != 0);
+    KCHECK(!mm_is_user_access_instruction((uint64_t)cpu_power_msr_write_access));
+    KCHECK(!mm_is_user_access_instruction(0));
 }

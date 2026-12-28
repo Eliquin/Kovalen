@@ -58,8 +58,6 @@ struct shm *shm_create(size_t bytes, int *error)
      * kernel keeps for itself, nor into what programs were promised
      * (mm/user_memory.h). (A rough check - another allocation may race
      * with it - but the allocations below fail cleanly anyway.) */
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
     if (!user_memory_can_take(pages)) {
         *error = -ENOMEM;
         return NULL;
@@ -67,7 +65,7 @@ struct shm *shm_create(size_t bytes, int *error)
     /* Reserve our share of the global cap up front (atomically: two
      * creators must not both squeeze under it); given back on failure. */
     size_t before = __atomic_fetch_add(&total_shm_pages, pages, __ATOMIC_RELAXED);
-    if (before + pages > stats.total_pages / 2) {
+    if (before + pages > pmm_total_pages() / 2) {
         __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
         *error = -ENOMEM;
         return NULL;

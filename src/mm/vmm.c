@@ -315,23 +315,37 @@ static uint64_t table_pages;
  * the program makes it again when it touches the range. */
 static uint64_t user_table_pages;
 
-static phys_addr_t table_alloc(bool user)
+static phys_addr_t table_alloc(struct address_space *owner, bool user)
 {
+    struct vmm_table_account *account = user ? owner->account : NULL;
+    if (account != NULL && account->charge(account) < 0)
+        return PHYS_NULL;               /* its account can't pay: -ENOMEM */
     phys_addr_t pa = pmm_alloc_page_zeroed();
     if (pa != PHYS_NULL) {
         __atomic_add_fetch(&table_pages, 1, __ATOMIC_RELAXED);
         if (user)
             __atomic_add_fetch(&user_table_pages, 1, __ATOMIC_RELAXED);
+    } else if (account != NULL) {
+        account->uncharge(account, 1);
     }
     return pa;
 }
 
-static void table_free(phys_addr_t pa, bool user)
+static void table_free(struct address_space *owner, phys_addr_t pa, bool user)
 {
     __atomic_sub_fetch(&table_pages, 1, __ATOMIC_RELAXED);
-    if (user)
+    if (user) {
         __atomic_sub_fetch(&user_table_pages, 1, __ATOMIC_RELAXED);
+        if (owner->account != NULL)
+            owner->account->uncharge(owner->account, 1);
+    }
     pmm_free_page(pa);
+}
+
+void vmm_space_set_account(struct address_space *space, struct vmm_table_account *account)
+{
+    KASSERT(space != NULL && space != &kernel_space && space->account == NULL);
+    space->account = account;
 }
 
 uint64_t vmm_user_table_pages(void)
@@ -358,7 +372,7 @@ static void remove_created_tables(struct created_tables *created, uintptr_t va,
     tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus,
                         in_upper_half(va) ? TLB_CAUSE_KERNEL_OTHER : TLB_CAUSE_USER_UNMAP, true);
     for (int i = 0; i < created->count; i++)
-        table_free(pages[i], !in_upper_half(va));
+        table_free(owner, pages[i], !in_upper_half(va));
     created->count = 0;
 }
 
@@ -387,7 +401,7 @@ static int walk(struct address_space *owner, uintptr_t va, int depth, bool creat
             if (level == 0 && in_upper_half(va) && kernel_pml4_fixed)
                 panic("vmm: new kernel PML4 entry for %p after boot", (void *)va);
 
-            phys_addr_t new_table = table_alloc(!in_upper_half(va));
+            phys_addr_t new_table = table_alloc(owner, !in_upper_half(va));
             if (new_table == PHYS_NULL) {
                 remove_created_tables(&created, va, owner);
                 return -ENOMEM;
@@ -622,7 +636,7 @@ int vmm_unmap_page(struct address_space *space, uintptr_t va, phys_addr_t *pa_ou
 
     spin_unlock_irqrestore(&owner->lock, lock_flags);
     for (int i = 0; i < empty_count; i++)
-        table_free(empty_tables[i], !in_upper_half(va));
+        table_free(owner, empty_tables[i], !in_upper_half(va));
     return err;
 }
 
@@ -705,7 +719,7 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
                 release(infos[i].pa, context);
         }
         for (size_t i = 0; i < table_count; i++)
-            table_free(tables[i], !in_upper_half(batch));
+            table_free(owner, tables[i], !in_upper_half(batch));
         unmapped += (int64_t)found;
     }
     return unmapped;
@@ -759,7 +773,7 @@ int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected
     }
     spin_unlock_irqrestore(&space->lock, lock_flags);
     for (int i = 0; i < empty_count; i++)
-        table_free(empty_tables[i], true);     /* a user page's (user_page_request_ok) */
+        table_free(space, empty_tables[i], true);  /* a user page's (user_page_request_ok) */
     return err;
 }
 
@@ -935,7 +949,7 @@ struct address_space *vmm_space_create(void)
     struct address_space *space = kzalloc(sizeof *space);
     if (space == NULL)
         return NULL;
-    space->pml4 = table_alloc(true);
+    space->pml4 = table_alloc(space, true);      /* (no account yet: not charged) */
     if (space->pml4 == PHYS_NULL) {
         kfree(space);
         return NULL;
@@ -1011,13 +1025,15 @@ void vmm_space_destroy(struct address_space *space)
                     continue;
                 KASSERT(!(pd[k] & PTE_HUGE));
                 free_page_table(table_at(pd[k]));
-                table_free(pd[k] & PTE_ADDRESS_MASK, true);
+                table_free(space, pd[k] & PTE_ADDRESS_MASK, true);
             }
-            table_free(pdpt[j] & PTE_ADDRESS_MASK, true);
+            table_free(space, pdpt[j] & PTE_ADDRESS_MASK, true);
         }
-        table_free(pml4[i] & PTE_ADDRESS_MASK, true);
+        table_free(space, pml4[i] & PTE_ADDRESS_MASK, true);
     }
-    table_free(space->pml4, true);
+    /* The top table was made before the account was set: never charged. */
+    space->account = NULL;
+    table_free(space, space->pml4, true);
     space->pml4 = PHYS_NULL;
     kfree(space);
 }
@@ -1670,8 +1686,11 @@ static void unmap_block_pages(uintptr_t va, size_t pages, bool free_frames)
 void *vmm_alloc(size_t pages, unsigned flags)
 {
     /* Kernel RAM only: no user pages, no "not ours" pages, legal flags. */
-    if (pages == 0 || pages >= KVA_PAGES || !valid_flags(flags) ||
-        (flags & (VMM_USER | VMM_SHARED)))
+    /* Readable, or readable and writable, and nothing else (audit MM-11):
+     * the frames are RAM the direct map also maps, writable and write-
+     * back - executable here would be code with a writable alias (W^X
+     * broken), uncached or write-combining two cache types for one page. */
+    if (pages == 0 || pages >= KVA_PAGES || (flags & ~VMM_WRITE) != 0)
         return NULL;
 
     /* 1. Reserve virtual space: the guard page + the pages. No room:
@@ -1760,6 +1779,15 @@ void *vmm_map_physical(phys_addr_t pa, size_t size, unsigned flags)
     size_t pages;
     if (!valid_flags(flags) || (flags & (VMM_USER | VMM_EXEC | VMM_SHARED)) ||
         !physical_range(pa, size, &first, &pages) || pages >= KVA_PAGES)
+        return NULL;
+    /* Never the kernel image: it is kept out of the direct map so that its
+     * code has no writable alias, and this must not make one (audit
+     * MM-11). */
+    const struct boot_info *boot = boot_info();
+    phys_addr_t image_first = boot->kernel_physical_base;
+    phys_addr_t image_end = image_first + ALIGN_UP((uint64_t)(__kernel_end - __kernel_start),
+                                                   PAGE_SIZE);
+    if (first < image_end && first + pages * PAGE_SIZE > image_first)
         return NULL;
 
     for (size_t i = 0; i < pages; i++) {
@@ -1979,9 +2007,11 @@ void vmm_init(void)
     detect_features();
     if (nx_supported)
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_NXE);
+    else    /* W^X can't be enforced: data pages are executable (audit MM-18) */
+        klog_fail("CPU: no NX - data and stacks are executable, W^X is off");
 
     /* 2. An empty top-level table. */
-    kernel_space.pml4 = table_alloc(false);
+    kernel_space.pml4 = table_alloc(&kernel_space, false);
     if (kernel_space.pml4 == PHYS_NULL)
         panic("vmm: no memory for the kernel page table");
 

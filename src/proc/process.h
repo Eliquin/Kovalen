@@ -70,6 +70,7 @@
 #include "proc/program_log.h"
 #include "proc/environment.h"
 #include "proc/region_tree.h"
+#include "mm/vmm.h"               /* struct vmm_table_account */
 
 struct interrupt_frame;
 struct thread;
@@ -302,6 +303,11 @@ struct process {
                                            have RAM (memory_lock)         */
     size_t             reserved_pages;  /* in all regions: the address
                                            space it set aside             */
+    /* Its page tables (audit MM-3): promised like its memory, charged to
+     * its resource group, counted in its out-of-memory score. The count
+     * is atomic (charged under the space's lock, given back after it). */
+    struct vmm_table_account table_account;
+    size_t             table_pages;
     size_t             region_count;
     uint64_t           next_mapping_id;
 
@@ -948,6 +954,14 @@ void process_free_all_memory(struct process *p);
  * at `start`, with vmm_flags' rights (VMM_WRITE: private, copied on the
  * first write; VMM_EXEC: executable). Fixed like REGION_IMAGE. 0 or an
  * error, with nothing changed. */
+/* Tests only (audit MM-2): a function run in the middle of cutting a file
+ * region in two (NULL: none). */
+struct page_cache;
+void process_memory_set_split_hook_for_tests(void (*hook)(struct page_cache *pc));
+/* Make the process's page tables count against it (audit MM-3). Called
+ * once at spawn, after its resource group is set and before anything is
+ * mapped. */
+void process_memory_charge_tables(struct process *p);
 int process_map_image_file(struct process *p, uintptr_t start, size_t pages,
                            unsigned vmm_flags, struct vfs_file *file, uint64_t file_page);
 

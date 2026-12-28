@@ -29,9 +29,8 @@ static uint64_t out_of_memory_total;
  * always be dropped and read again: mm/reclaim.h). */
 static int64_t takeable_pages(void)
 {
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return (int64_t)stats.free_pages + (int64_t)reclaim_clean_pages() -
+    /* The lock-free count: this runs on every commit (audit MM-5). */
+    return (int64_t)pmm_free_pages_now() + (int64_t)reclaim_clean_pages() -
            (int64_t)USER_MEMORY_RESERVE_PAGES;
 }
 
@@ -110,9 +109,8 @@ bool user_memory_can_take(size_t pages)
 /* Free RAM above the reserve, for one more page? */
 static bool above_reserve(void)
 {
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.free_pages > USER_MEMORY_RESERVE_PAGES;
+    /* On every user page fault: the lock-free count (audit MM-5). */
+    return pmm_free_pages_now() > USER_MEMORY_RESERVE_PAGES;
 }
 
 /* How many clean cache pages to drop at once when RAM runs short: enough

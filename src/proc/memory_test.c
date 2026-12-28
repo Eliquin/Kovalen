@@ -20,6 +20,7 @@
 #include "proc/shm.h"
 #include "abi/memory.h"
 #include "abi/file.h"
+#include "abi/syscall.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "lib/errno.h"
@@ -276,6 +277,72 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
     KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
     KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
     KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
+}
+
+/*
+ * Audit MM-4: process 1 out of RAM in its own code (ring 3) is never
+ * ended - ending it stops the kernel. It waits for memory and goes on
+ * once RAM comes back. The stand-in process 1 runs under a user account,
+ * so the only program its out-of-memory rounds may end is itself (never
+ * picked): nothing else in the test machine is touched.
+ */
+static volatile int oom_init_code;
+static volatile bool oom_init_ended;
+
+static void oom_init_hook(int exit_code)
+{
+    oom_init_code = exit_code;
+    __atomic_store_n(&oom_init_ended, true, __ATOMIC_RELEASE);
+}
+
+KTEST(process_one_out_of_ram_waits_for_memory_and_is_never_ended)
+{
+    const char *go = "/tmp/maptest-go";
+    vfs_unlink(go);
+    oom_init_ended = false;
+    oom_init_code = 12345;
+    process_init_test_hook(oom_init_hook);
+    const char *argv[] = { "maptest", "oom", "16", go };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int spawned = process_spawn_grouped("maptest", argv, 4, NULL, "/", SPAWN_INIT, &user,
+                                        NULL, NULL, NULL, &p);
+    uint64_t deadline = timer_deadline_ms(20000);
+    while (spawned == 0 && __atomic_load_n(&p->committed_pages, __ATOMIC_RELAXED) < 4096 &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    bool mapped = spawned == 0 && p->committed_pages >= 4096;
+
+    mem_drop_caches();
+    struct grab held = { PHYS_NULL, 0 };
+    grab_until(&held, (USER_MEMORY_RESERVE_PAGES > RAMFS_RESERVE_PAGES ? USER_MEMORY_RESERVE_PAGES
+                                                                       : RAMFS_RESERVE_PAGES) + 8);
+    struct vfs_file *f = NULL;
+    int opened = mapped ? vfs_open(go, FILE_WRITE | FILE_CREATE, &f) : -1;
+    if (opened == 0)
+        vfs_close(f);
+    /* Longer than the 1 s an ordinary toucher waits before it is ended. */
+    thread_sleep_ms(2500);
+    bool waited = !__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    grab_release(&held);
+    /* RAM is back: it finishes its touches and ends normally. */
+    deadline = timer_deadline_ms(30000);
+    while (!__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE) && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool ended = __atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    if (spawned == 0) {
+        int code;
+        process_wait(p, &code, false, timer_deadline_ms(10000));
+        process_release(p);
+    }
+    process_init_test_hook(NULL);
+    vfs_unlink(go);
+    KCHECK_EQ(spawned, 0);
+    KCHECK(mapped);
+    KCHECK_EQ(opened, 0);
+    KCHECK(waited);                     /* not ended while RAM was short */
+    KCHECK(ended);
+    KCHECK_EQ(oom_init_code, 0);        /* and then it finished normally */
 }
 
 /*
@@ -746,6 +813,180 @@ KTEST(clean_cache_pages_are_evicted_under_pressure)
     KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
     KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
     KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
+}
+
+/*
+ * Audit MM-1: a copy-on-write fault holds the cache page it copies from
+ * while it looks for a frame; when RAM is short it makes room in the same
+ * cache. That must never evict the held page - it would free the record
+ * and frame the fault then copies from (a use after free a program could
+ * reach under memory pressure). Here the held page is the oldest one, the
+ * first a plain eviction would take, and then the only one.
+ */
+KTEST(making_room_never_evicts_the_page_being_copied)
+{
+    mem_drop_caches();
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    struct page_cache *pc = NULL;
+    if (page_cache_get(f, &pc) < 0) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        KCHECK(false);
+    }
+    /* The whole file cached, page 0 first in (the oldest). */
+    bool filled = file_reads_right(f) && page_cache_resident(pc) == CACHE_PAGES;
+    int with_others = page_cache_make_room_keeping_for_tests(f, 0);
+    size_t after_one = page_cache_resident(pc);
+    /* Only page 0 cached: nothing else may go, and it stays. */
+    mem_drop_caches();
+    static uint8_t page[PAGE_SIZE];
+    bool one = vfs_pread(f, 0, page, PAGE_SIZE) == PAGE_SIZE && page_cache_resident(pc) == 1;
+    int alone = page_cache_make_room_keeping_for_tests(f, 0);
+    size_t after_alone = page_cache_resident(pc);
+    bool still_right = file_reads_right(f);
+    page_cache_put(pc);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    mem_drop_caches();
+    KCHECK(filled);
+    KCHECK_EQ(with_others, 0);          /* another page went ... */
+    KCHECK_EQ(after_one, CACHE_PAGES - 1);
+    KCHECK(one);
+    KCHECK_EQ(alone, -ENOMEM);          /* ... but never the held one */
+    KCHECK_EQ(after_alone, 1);
+    KCHECK(still_right);
+}
+
+/*
+ * Audit MM-2: cutting a shared file mapping in two (a protection change
+ * on part of it) must reach the page cache as one step. Its walkers -
+ * truncation, eviction, reclaim - read a region's extent under the
+ * cache's lock alone; if the region were shortened before the cut-off
+ * piece joined the cache's list, a truncation in between would find a
+ * mapped page no region covers and stop the kernel (its mapping count
+ * never reaching zero). The hook truncates the file at exactly that point.
+ */
+static struct vfs_file *split_truncate_file;
+static int split_truncated = 1;
+
+static void truncate_during_split(struct page_cache *pc)
+{
+    (void)pc;
+    split_truncated = vfs_truncate(split_truncate_file, 4 * PAGE_SIZE);
+}
+
+KTEST(cutting_a_shared_file_mapping_is_one_step_for_the_page_cache)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        KCHECK(false);
+    }
+    /* All 64 pages shared and readable at one place, all touched. */
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    int touched = 0;
+    for (size_t i = 0; mapped == 0 && i < CACHE_PAGES && touched == 0; i++)
+        touched = process_handle_fault(p, at + i * PAGE_SIZE, false, false);
+    /* Cut it at page 16 (no access above), truncating the file to 4
+     * pages in the middle of the cut. */
+    split_truncate_file = f;
+    split_truncated = 1;
+    process_memory_set_split_hook_for_tests(truncate_during_split);
+    int cut = mapped == 0 ? process_protect(p, at + 16 * PAGE_SIZE,
+                                            (CACHE_PAGES - 16) * PAGE_SIZE, MEMORY_NONE)
+                          : -1;
+    process_memory_set_split_hook_for_tests(NULL);
+    /* Every page past the new end left every mapping. */
+    uint64_t frame = 0;
+    bool gone = !page_cache_frame_for_tests(f, 40, &frame);
+    int unmapped = mapped == 0 ? process_unmap_range(p, at, CACHE_PAGES * PAGE_SIZE) : -1;
+    process_kill(p);
+    int code = finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(touched, 0);
+    KCHECK_EQ(cut, 0);
+    KCHECK_EQ(split_truncated, 0);
+    KCHECK(gone);
+    KCHECK_EQ(unmapped, 0);
+    KCHECK_EQ(code, EXIT_KILLED);
+}
+
+/*
+ * Audit MM-6: bytes a shared mapping stored past the end of a file, in
+ * its last page, are not file content. When the file grows - a write
+ * past the end, or a truncate upwards - they must read as zeros, as on
+ * the disk, not become part of the file. The stray bytes are put in the
+ * cache page directly here, as a program's store through a mapping would.
+ */
+static bool tail_reads_zero(struct vfs_file *f, uint64_t from, uint64_t to)
+{
+    static uint8_t buffer[PAGE_SIZE];
+    if (vfs_pread(f, from, buffer, to - from) != (long)(to - from))
+        return false;
+    for (uint64_t i = 0; i < to - from; i++)
+        if (buffer[i] != 0)
+            return false;
+    return true;
+}
+
+static bool scribble_past_end(struct vfs_file *f, uint64_t from)
+{
+    uint64_t frame = 0;
+    if (!page_cache_frame_for_tests(f, 0, &frame))
+        return false;
+    memset((uint8_t *)phys_to_virt(frame) + from, 0x5A, PAGE_SIZE - from);
+    return true;
+}
+
+KTEST(a_growing_file_never_takes_bytes_stored_past_its_end)
+{
+    struct vfs_file *f = NULL;
+    KCHECK_EQ(vfs_open(CACHE_FILE, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f), 0);
+    if (f == NULL)
+        return;
+    struct page_cache *pc = NULL;
+    bool cached = page_cache_get(f, &pc) == 0;
+    static const char head[100] = "the first hundred bytes";
+    static uint8_t page[PAGE_SIZE];
+    bool written = vfs_pwrite(f, 0, head, sizeof head) == (long)sizeof head &&
+                   vfs_pread(f, 0, page, sizeof head) == (long)sizeof head;
+    /* Grown by a write further on. */
+    bool scribbled = scribble_past_end(f, 100);
+    bool wrote_on = vfs_pwrite(f, 3000, "x", 1) == 1;
+    bool by_write = tail_reads_zero(f, 100, 3000);
+    /* Shrunk back, scribbled again, grown by a truncate. */
+    bool shrunk = vfs_truncate(f, 100) == 0;
+    bool scribbled2 = scribble_past_end(f, 100);
+    bool grown = vfs_truncate(f, 2 * PAGE_SIZE) == 0;
+    bool by_truncate = tail_reads_zero(f, 100, PAGE_SIZE);
+    bool head_kept = vfs_pread(f, 0, page, sizeof head) == (long)sizeof head &&
+                     memcmp(page, head, sizeof head) == 0;
+    if (cached)
+        page_cache_put(pc);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(cached);
+    KCHECK(written);
+    KCHECK(scribbled);
+    KCHECK(wrote_on);
+    KCHECK(by_write);
+    KCHECK(shrunk);
+    KCHECK(scribbled2);
+    KCHECK(grown);
+    KCHECK(by_truncate);
+    KCHECK(head_kept);
 }
 
 /* A cache in use that grows between two measurements - a live program

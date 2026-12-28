@@ -34,8 +34,28 @@
  * An address space = one set of page tables. Every process has its own;
  * the upper (kernel) half is the same in all of them.
  */
+/*
+ * Who pays for a program's page tables (audit MM-3). Before, they came
+ * straight from the page allocator, promised by nobody: a program with
+ * thousands of one-page mappings far apart made tens of MiB of tables
+ * outside every limit (its own, its resource group's, the machine's
+ * promises, the kernel's reserve). Now each table of a user half is
+ * charged to the account set on its space when made, and given back when
+ * freed. charge runs with the space's lock held and interrupts off,
+ * uncharge after it is dropped (or with nothing held): neither may sleep
+ * or allocate, and they may run on two CPUs at once (atomic counts). A
+ * refused charge fails the mapping with -ENOMEM.
+ */
+struct vmm_table_account {
+    int  (*charge)(struct vmm_table_account *account);
+    void (*uncharge)(struct vmm_table_account *account, size_t tables);
+};
+
 struct address_space {
     phys_addr_t     pml4;       /* physical address of the top-level table */
+    /* Charged for each table of the lower half but the top one (NULL: no
+     * one; the kernel's space and spaces made for tests). */
+    struct vmm_table_account *account;
     struct spinlock lock;       /* protects the LOWER half's tables        */
     /* The CPUs that have it loaded in CR3 (bit = CPU index): the ones that
      * may cache its translations, so a TLB shootdown for its lower half
@@ -52,6 +72,10 @@ struct address_space {
  * address outside the kernel virtual area (vmm_alloc's area) is refused
  * with -EPERM - the kernel image and the direct map can't be changed.
  */
+
+/* Set who pays for the space's lower-half tables from now on. Set once,
+ * right after vmm_space_create, before anything is mapped in it. */
+void vmm_space_set_account(struct address_space *space, struct vmm_table_account *account);
 
 /* Build the kernel's page tables and switch to them. Needs pmm_init(). */
 void vmm_init(void);

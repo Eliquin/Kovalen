@@ -293,6 +293,38 @@ KTEST(pmm_free_accepts_runs_that_cross_touching_regions)
     KCHECK(!pmm_layout_covers(&test_layout, 0x0F0000, 0x110000));
 }
 
+/* Audit MM-13: the cover check starts from a binary search. Over a long
+ * table of regions with gaps, every edge answers as a walk from the start
+ * would: inside each region, at both its ends, across each gap, before
+ * the first and after the last. */
+KTEST(pmm_layout_covers_finds_the_region_at_every_edge_of_a_long_table)
+{
+    test_layout.count = 0;
+    for (size_t i = 0; i < 200; i++) {
+        test_layout.regions[i].base = 0x1000000 + i * 0x20000;   /* 128 KiB apart */
+        test_layout.regions[i].end = test_layout.regions[i].base + 0x10000;
+        test_layout.regions[i].waiting = false;
+    }
+    test_layout.count = 200;
+    bool right = true;
+    for (size_t i = 0; i < 200; i++) {
+        phys_addr_t b = test_layout.regions[i].base, e = test_layout.regions[i].end;
+        right = right && pmm_layout_covers(&test_layout, b, e);
+        right = right && pmm_layout_covers(&test_layout, b, b + 0x1000);
+        right = right && pmm_layout_covers(&test_layout, e - 0x1000, e);
+        right = right && !pmm_layout_covers(&test_layout, b - 0x1000, b + 0x1000);
+        right = right && !pmm_layout_covers(&test_layout, e - 0x1000, e + 0x1000);
+        right = right && !pmm_layout_covers(&test_layout, e, e + 0x1000);
+    }
+    KCHECK(right);
+    KCHECK(!pmm_layout_covers(&test_layout, 0x1000, 0x2000));
+    KCHECK(!pmm_layout_covers(&test_layout, 0x1000000 + 200 * 0x20000, 0x1000000 + 200 * 0x20000 + 0x1000));
+    /* Two touching regions are crossed. */
+    test_layout.regions[5].end = test_layout.regions[6].base;
+    KCHECK(pmm_layout_covers(&test_layout, test_layout.regions[6].base - 0x1000,
+                             test_layout.regions[6].base + 0x1000));
+}
+
 KTEST(pmm_layout_merges_even_when_the_table_is_full)
 {
     /* PMM_MAX_REGIONS separate regions of 2 pages, 1 MiB apart. */

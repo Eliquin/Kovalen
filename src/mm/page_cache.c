@@ -208,9 +208,7 @@ static size_t idle_budget(void)
 {
     if (idle_budget_override != 0)
         return idle_budget_override;
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.total_pages / 8;
+    return pmm_total_pages() / 8;
 }
 
 /* The kept caches' budget in dirty pages (K372). */
@@ -366,26 +364,36 @@ static int evict(struct page_cache *pc, struct cache_page *cp, bool may_write)
 }
 
 /* Make room for one more page in pc (its own limit): evict the oldest
- * clean page, else write back and evict the oldest dirty one. */
-static int make_room(struct page_cache *pc)
+ * clean page, else write back and evict the oldest dirty one. Never
+ * `keep`: the page a caller holds and is about to read (a copy-on-write
+ * source - evicting it would free the very record and frame the caller
+ * then copies from; audit MM-1). NULL keeps nothing. */
+static int make_room(struct page_cache *pc, const struct cache_page *keep)
 {
+    struct cache_page *oldest_dirty = NULL;
     list_for_each(link, &pc->lru) {
         struct cache_page *cp = list_entry(link, struct cache_page, lru_node);
-        if (!cp->dirty && evict(pc, cp, false) == 0)
-            return 0;
+        if (cp == keep)
+            continue;
+        if (!cp->dirty) {
+            if (evict(pc, cp, false) == 0)
+                return 0;
+        } else if (oldest_dirty == NULL) {
+            oldest_dirty = cp;
+        }
     }
-    if (list_empty(&pc->lru))
+    if (oldest_dirty == NULL)
         return -ENOMEM;
-    struct cache_page *oldest = list_entry(pc->lru.next, struct cache_page, lru_node);
-    return evict(pc, oldest, true);
+    return evict(pc, oldest_dirty, true);
 }
 
 /* A frame for a new page: RAM for programs (above the reserve), else give
- * up one of our own pages (other caches are tried by user_page_alloc). */
-static phys_addr_t take_frame(struct page_cache *pc)
+ * up one of our own pages but `keep` (other caches are tried by
+ * user_page_alloc). */
+static phys_addr_t take_frame(struct page_cache *pc, const struct cache_page *keep)
 {
     phys_addr_t frame = user_page_alloc();
-    if (frame == PHYS_NULL && make_room(pc) == 0)
+    if (frame == PHYS_NULL && make_room(pc, keep) == 0)
         frame = user_page_alloc();
     return frame;
 }
@@ -399,23 +407,18 @@ static phys_addr_t take_frame(struct page_cache *pc)
 static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const void *data,
                                    size_t length, int *error)
 {
-    if (pc->pages >= file_limit && make_room(pc) < 0) {
+    if (pc->pages >= file_limit && make_room(pc, NULL) < 0) {
         *error = -ENOMEM;
         return NULL;
     }
-    size_t share = 0;
-    {
-        struct pmm_stats stats;
-        pmm_get_stats(&stats);
-        share = stats.total_pages / 4;
-    }
+    size_t share = pmm_total_pages() / 4;   /* fixed: no locks (audit MM-5) */
     if (__atomic_load_n(&total_pages, __ATOMIC_RELAXED) >= share &&
-        page_cache_reclaim(8) == 0 && make_room(pc) < 0) {
+        page_cache_reclaim(8) == 0 && make_room(pc, NULL) < 0) {
         *error = -ENOMEM;
         return NULL;
     }
     struct cache_page *cp = kzalloc(sizeof *cp);
-    phys_addr_t frame = cp != NULL ? take_frame(pc) : PHYS_NULL;
+    phys_addr_t frame = cp != NULL ? take_frame(pc, NULL) : PHYS_NULL;
     if (frame == PHYS_NULL) {
         kfree(cp);
         *error = -ENOMEM;
@@ -922,10 +925,30 @@ void page_cache_unlock(struct page_cache *pc)
     mutex_unlock(&pc->lock);
 }
 
+/*
+ * The file grows past `old` bytes. A shared writable mapping may store
+ * anywhere in the last page, past the end of the file too; those bytes
+ * were never file content, and the disk has zeros there. Growing would
+ * make them file content in the cache (and on disk at the next write-
+ * back), so they are zeroed first, to the end of that page - as Linux's
+ * pagecache_isize_extended does (audit MM-6). The bytes of the write that
+ * grows the file are copied in after this.
+ */
+static void zero_past_old_end(struct page_cache *pc, uint64_t old, uint64_t size)
+{
+    if (size <= old || old % PAGE_SIZE == 0)
+        return;
+    struct cache_page *cp = page_find(pc, old / PAGE_SIZE);
+    if (cp != NULL)
+        memset((uint8_t *)phys_to_virt(cp->frame) + old % PAGE_SIZE, 0,
+               PAGE_SIZE - old % PAGE_SIZE);
+}
+
 void page_cache_wrote_locked(struct page_cache *pc, uint64_t offset, const void *data,
                              size_t size)
 {
     KASSERT(mutex_is_held_by_me(&pc->lock));
+    zero_past_old_end(pc, pc->size, offset + size);
     /* The file system has the bytes; the pages we hold must too. Pages we
      * don't hold will be read from the file when needed. */
     for (size_t done = 0; done < size;) {
@@ -946,6 +969,7 @@ void page_cache_wrote_locked(struct page_cache *pc, uint64_t offset, const void 
 void page_cache_truncated_locked(struct page_cache *pc, uint64_t size)
 {
     KASSERT(mutex_is_held_by_me(&pc->lock));
+    zero_past_old_end(pc, pc->size, size);
     uint64_t first_gone = ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE;
     list_for_each_safe(link, &pc->lru) {
         struct cache_page *cp = list_entry(link, struct cache_page, lru_node);
@@ -1112,10 +1136,29 @@ void page_cache_attach(struct page_cache *pc, struct vm_region *r, struct vfs_fi
     mutex_unlock(&pc->lock);
 }
 
-void page_cache_attach_piece(struct page_cache *pc, struct vm_region *piece)
+/*
+ * A region's extent is read under pc->lock alone by everything that walks
+ * the mappings (unmap_everywhere for eviction, truncation and reclaim;
+ * syncs). So a cut or a merge changes the extent and the list in ONE hold
+ * of that lock: in between, a page of the cut-off part would be covered
+ * by no region on the list, its mapping count would never reach zero, and
+ * a still-mapped frame would be freed (audit MM-2).
+ */
+void page_cache_split_region(struct page_cache *pc, struct vm_region *r, size_t lower,
+                             struct vm_region *piece)
 {
     mutex_lock(&pc->lock);
+    r->pages = lower;
     list_push_back(&pc->mappings, &piece->cache_node);
+    mutex_unlock(&pc->lock);
+}
+
+void page_cache_merge_regions(struct page_cache *pc, struct vm_region *r,
+                              struct vm_region *next)
+{
+    mutex_lock(&pc->lock);
+    r->pages += next->pages;
+    list_remove(&next->cache_node);
     mutex_unlock(&pc->lock);
 }
 
@@ -1130,7 +1173,7 @@ void page_cache_detach(struct page_cache *pc, struct vm_region *r)
 static int map_private_copy(struct page_cache *pc, struct vm_region *r, uintptr_t va,
                             struct cache_page *cp)
 {
-    phys_addr_t frame = take_frame(pc);
+    phys_addr_t frame = take_frame(pc, cp);
     if (frame == PHYS_NULL)
         return -ENOMEM;
     memcpy(phys_to_virt(frame), phys_to_virt(cp->frame), PAGE_SIZE);
@@ -1165,7 +1208,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
             mutex_unlock(&pc->lock);
             return -EFAULT;
         }
-        phys_addr_t frame = take_frame(pc);
+        phys_addr_t frame = take_frame(pc, cp);
         if (frame == PHYS_NULL) {
             mutex_unlock(&pc->lock);
             return -ENOMEM;
@@ -1474,6 +1517,29 @@ size_t page_cache_dirty_pages_for_tests(struct vfs_file *file)
     mutex_unlock(&pc->lock);
     page_cache_put(pc);
     return dirty;
+}
+
+int page_cache_make_room_keeping_for_tests(struct vfs_file *file, uint64_t index)
+{
+    struct page_cache *pc = page_cache_find(file);
+    if (pc == NULL)
+        return -ENOENT;
+    mutex_lock(&pc->lock);
+    struct cache_page *cp = page_find(pc, index);
+    int err = -ENOENT;
+    if (cp != NULL) {
+        uint64_t frame = cp->frame;
+        err = make_room(pc, cp);
+        /* The kept page must still be the same record with the same
+         * frame (a freed record would not be found, or a new one would
+         * have another frame). */
+        struct cache_page *after = page_find(pc, index);
+        if (after != cp || after->frame != frame)
+            err = -EFAULT;
+    }
+    mutex_unlock(&pc->lock);
+    page_cache_put(pc);
+    return err;
 }
 
 void page_cache_set_file_limit_for_tests(size_t pages)

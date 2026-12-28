@@ -755,8 +755,21 @@ bool pmm_layout_covers(const struct pmm_layout *l, phys_addr_t first, phys_addr_
     /* The range may span several regions that touch: once the "reclaim
      * later" memory is reclaimed, a run pmm_alloc_pages finds can cross
      * from one region into the next (the layout keeps the kinds apart). */
+    /* Start at the last region beginning at or below `first` (binary
+     * search: the regions are sorted and don't overlap, so every one
+     * before it ends at or below `first`). A linear walk from the start
+     * cost up to 1024 steps per freed page under pmm_lock with interrupts
+     * off - 1152 frames in one deferred purge (audit MM-13). */
+    size_t lo = 0, hi = l->count;
+    while (hi - lo > 1) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (l->regions[mid].base <= first)
+            lo = mid;
+        else
+            hi = mid;
+    }
     phys_addr_t covered = first;
-    for (size_t i = 0; i < l->count && covered < end; i++) {
+    for (size_t i = lo; i < l->count && covered < end; i++) {
         if (l->regions[i].end <= covered)
             continue;
         if (l->regions[i].base > covered || l->regions[i].waiting)
@@ -975,6 +988,17 @@ void pmm_free_deferred(const phys_addr_t *frames, size_t count)
         if (word < search_hint)
             search_hint = word;
     }
+    /* As in pmm_free_pages: a free of one of these frames into a stash at
+     * this very moment (a double free) set its mark before it looked at
+     * "used"; now that "used" is off, the marks show it (audit MM-14:
+     * without this, the frame was silently free twice). */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (size_t i = 0; i < count; i++) {
+        if (page_is_cached(frames[i] / PAGE_SIZE)) {
+            spin_unlock_irqrestore(&pmm_lock, flags);
+            panic("pmm: deferred page 0x%lx was freed twice at the same time", frames[i]);
+        }
+    }
     /* In one step under the lock: the stats never see a page twice or
      * not at all (free + deferred is unchanged). */
     free_pages += count;
@@ -1010,6 +1034,27 @@ static void unlock_everything(uint32_t cpus, uint64_t flags)
     }
     irq_restore(flags);
     preempt_check_resched();
+}
+
+uint64_t pmm_free_pages_now(void)
+{
+    if (!initialized)
+        return 0;
+    /* Each count is written under its own lock; read here one by one
+     * without them. A page moving between the bitmap and a stash at the
+     * same moment can be seen in both or neither: a page or a batch off,
+     * which a snapshot check can live with. */
+    uint64_t pages = __atomic_load_n(&free_pages, __ATOMIC_RELAXED) +
+                     __atomic_load_n(&deferred_pages, __ATOMIC_RELAXED);
+    uint32_t cpus = cpu_count();
+    for (uint32_t i = 0; i < cpus; i++)
+        pages += __atomic_load_n(&pcps[i].count, __ATOMIC_RELAXED);
+    return pages;
+}
+
+uint64_t pmm_total_pages(void)
+{
+    return total_pages;
 }
 
 void pmm_get_stats(struct pmm_stats *stats)

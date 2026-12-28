@@ -24,4 +24,9 @@ struct interrupt_frame;
  */
 bool mm_page_fault(struct interrupt_frame *frame, uint64_t address);
 
+/* True for the two kernel instructions that copy to or from user memory
+ * (user_copy_raw, user_strnlen_raw): only a fault there may fill in a
+ * program's page from kernel mode (audit MM-17). */
+bool mm_is_user_access_instruction(uint64_t rip);
+
 #endif

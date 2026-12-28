@@ -226,6 +226,20 @@ const char *pmm_free_status_name(enum pmm_free_status status);
 void pmm_get_stats(struct pmm_stats *stats);
 
 /*
+ * Free pages right now as pmm_get_stats counts them (the bitmap's, the
+ * CPUs' stashes', the deferred ones), but read WITHOUT any lock: a
+ * snapshot that may be a few pages off while other CPUs allocate. For the
+ * admission checks on hot paths - a user page fault, a page-cache fill, a
+ * commit - which were snapshots anyway; pmm_get_stats takes every stash
+ * lock and pmm_lock with interrupts off, which serialised every CPU's
+ * page faults (audit MM-5). Statistics and checks that need the exact
+ * number keep pmm_get_stats.
+ */
+uint64_t pmm_free_pages_now(void);
+/* Pages the allocator manages (fixed after pmm_init). */
+uint64_t pmm_total_pages(void);
+
+/*
  * The longest run of free pages right now: the largest block
  * pmm_alloc_pages could hand out in one piece. Next to free_pages it
  * shows FRAGMENTATION - 400 MiB free but at most 64 KiB in one piece

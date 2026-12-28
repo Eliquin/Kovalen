@@ -48,7 +48,10 @@
  * out-of-memory way above, as for any promised page. If a kill is
  * already pending, its reason is the exit code (the first one wins).
  * Process 1 can't be killed: a refused touch in its system call's copy
- * fails that call, and the log line is rate-limited.
+ * fails that call, and the log line is rate-limited. In its own code
+ * (ring 3) there is no call to fail: it waits for RAM, ending the biggest
+ * program its account may end each round, and is never ended itself
+ * (audit MM-4: it used to be, which stopped the kernel).
  */
 #include "mm/fault.h"
 #include "mm/user_memory.h"
@@ -57,11 +60,11 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
-#include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
 #include "proc/process.h"
 #include "sched/thread.h"
 #include "mm/memory.h"
+#include "mm/reclaim.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "drivers/timer.h"
@@ -73,6 +76,53 @@
 #define PF_RESERVED  (1u << 3)  /* a reserved bit set: broken page tables */
 #define PF_FETCH     (1u << 4)  /* an instruction fetch                  */
 
+/*
+ * Process 1 out of memory in its own code (audit MM-4). It can't be
+ * ended - that stops the kernel - and there is no system call to fail.
+ * So it waits: each round the biggest program its account may end is
+ * ended (never process 1 itself, never the security service: the picker's
+ * rules), then the touch is tried again, until RAM comes back. The kernel
+ * stays up whatever happens; the log says why process 1 is waiting, at
+ * most once every 10 seconds.
+ */
+static int init_waits_for_memory(struct process *p, uint64_t address, bool write, bool fetch,
+                                 int err)
+{
+    uint64_t logged_ms = 0;
+    unsigned rounds = 0;
+    while (err == -ENOMEM || err == -EDQUOT) {
+        uint64_t now = timer_uptime_ms();
+        if (logged_ms == 0 || now - logged_ms >= 10000) {
+            kprintf("\n[process 1 '%s': no RAM for its page at %p; it waits for memory "
+                    "(%u tries so far) - process 1 is never ended]\n", p->name,
+                    (void *)address, rounds);
+            logged_ms = now != 0 ? now : 1;
+        }
+        struct process *victim = process_pick_out_of_memory_victim(p);
+        if (victim != NULL) {
+            if (victim != p) {
+                kprintf("\n[out of memory: ending process %ld '%s', the biggest, so that "
+                        "process 1 can go on]\n", victim->pid, victim->name);
+                user_memory_count_out_of_memory();
+                process_kill(victim);
+            }
+            process_put(victim);
+        }
+        thread_sleep_ms(50);
+        rounds++;
+        err = process_handle_fault(p, address, write, fetch);
+    }
+    return err;
+}
+
+/* The user-copy instructions (arch/x86_64/user_entry.asm). */
+extern const uint64_t user_access_instructions[2];
+
+bool mm_is_user_access_instruction(uint64_t rip)
+{
+    return rip == user_access_instructions[0] || rip == user_access_instructions[1];
+}
+
 bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
 {
     bool from_user = (frame->cs & 3) == 3;
@@ -83,8 +133,9 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     if (p == NULL)
         return false;                   /* a kernel thread: no program memory */
     if (!from_user) {
-        if (extable_find_fixup(frame->rip) == 0)
-            return false;               /* not a user copy: a kernel bug */
+        if (!mm_is_user_access_instruction(frame->rip))
+            return false;               /* not a user copy: a kernel bug, or a
+                                         * probe/MSR fixup (audit MM-17) */
         if (!(frame->rflags & RFLAGS_IF) || this_cpu_preempt_count() != 0 ||
             this_cpu_irq_nesting() != 0) {
             user_memory_count_refused_atomic();
@@ -100,6 +151,13 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     user_access_end();
     interrupts_enable();
     int err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
+    /* A page table can't reclaim for itself (it is charged under the
+     * space's lock: audit MM-3), so short of RAM give clean cache pages
+     * back here, with nothing held, and try once more before anything is
+     * ended. */
+    if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_MAY_WAIT) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
     if (err == -ENOMEM) {
         struct process *victim = process_pick_out_of_memory_victim(p);
@@ -118,6 +176,13 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
         }
         if (victim != NULL)
             process_put(victim);
+    }
+    if ((err == -ENOMEM || err == -EDQUOT) && from_user && process_is_init(p)) {
+        /* Process 1 in its own code: there is no call to fail, and ending
+         * it stops the kernel. It waits for RAM instead (audit MM-4). */
+        user_memory_count_out_of_memory();
+        err = init_waits_for_memory(p, address, (error & PF_WRITE) != 0,
+                                    (error & PF_FETCH) != 0, err);
     }
     if (err == -ENOMEM || err == -EDQUOT) {
         user_memory_count_out_of_memory();
