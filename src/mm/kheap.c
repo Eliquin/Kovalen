@@ -183,6 +183,7 @@ static uint64_t peak_bytes;
 static uint64_t failed_allocations;
 static uint64_t large_live;
 static uint64_t registry_pages;
+static uint64_t medium_table_pages;  /* the medium headers' table and leaves */
 
 /*
  * One CPU's stashes (PER-CPU CACHES above): free slots of each class,
@@ -687,7 +688,7 @@ static struct slab *medium_entry(phys_addr_t span)
         l = phys_to_virt(pages);
         memset(l, 0, LEAF_BYTES);
         __atomic_store_n(&medium_leaves[leaf], l, __ATOMIC_RELEASE);
-        registry_pages += LEAF_PAGES;
+        medium_table_pages += LEAF_PAGES;
     }
     return (struct slab *)(l + (index % LEAF_SPANS) * MEDIUM_ENTRY_SIZE);
 }
@@ -1009,7 +1010,7 @@ void kheap_init(void)
     medium_leaves = vmm_alloc(table_pages, VMM_WRITE);      /* zeroed */
     if (medium_leaves == NULL)
         panic("kheap_init: no memory for the medium slabs' table (%zu pages)", table_pages);
-    registry_pages += table_pages;
+    medium_table_pages += table_pages;
     for (uint32_t i = 0; i < MAX_CPUS; i++)
         cpu_caches[i].lock = (struct spinlock)SPINLOCK_INIT("kheap cpu cache");
     initialized = true;
@@ -1787,7 +1788,7 @@ void kheap_get_stats(struct kheap_stats *stats)
     stats->cpu_cached_objects = cached_total;
     stats->slab_pages = slab_pages;
     stats->large_pages = large_pages;
-    stats->registry_pages = registry_pages;
+    stats->registry_pages = registry_pages + medium_table_pages;
     /* peak_bytes counts stashed slots as used (PER-CPU CACHES); never
      * below what is live now. */
     stats->peak_bytes = peak_bytes > stats->live_bytes ? peak_bytes : stats->live_bytes;
