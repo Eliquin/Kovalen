@@ -564,15 +564,22 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     struct page_cache *pc = page_cache_find(f);
     size_t cold_before = pc != NULL ? hot_present(pc, HOT_USED, HOT_PAGES) : 0;
     size_t lost = 0;                    /* steps after which a hot page was gone */
-    for (int round = 0; ready && pc != NULL && round < 65536 &&
-                        hot_present(pc, HOT_USED, HOT_PAGES) > 0; round++) {
+    int rounds = 0;
+    /* A step at a time, each followed by 2 ms - twice the program's round
+     * - so a page it uses is always used between two looks at it (a page
+     * looked at again before its program could touch it is rightly seen
+     * as unused). At most 60 s. */
+    uint64_t give_up = timer_deadline_ms(60000);
+    for (; ready && pc != NULL && timer_ticks() < give_up &&
+           hot_present(pc, HOT_USED, HOT_PAGES) > 0; rounds++) {
         if (page_cache_reclaim(1) == 0)
             break;
         if (hot_present(pc, 0, HOT_USED) < HOT_USED)
             lost++;
-        if (round % 8 == 7)
-            thread_sleep_ms(1);         /* the program's turn (one CPU too) */
+        thread_sleep_ms(2);
     }
+    kprintf("    %d steps, a used page missing after %lu of them\n", rounds,
+            (unsigned long)lost);
     size_t cold_after = pc != NULL ? hot_present(pc, HOT_USED, HOT_PAGES) : HOT_PAGES;
     size_t hot_after = pc != NULL ? hot_present(pc, 0, HOT_USED) : 0;
     if (pc != NULL)
