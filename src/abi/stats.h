@@ -149,7 +149,15 @@ struct memory_stats {
                                  * free for them (mm/user_memory.h)          */
     uint64_t page_cache;        /* pages of files kept in RAM for mapping and
                                  * futexes (mm/page_cache.h); part of "used" */
-    uint64_t reserved[4];       /* 0                                         */
+    /* Since K834 (0 from an older kernel): the background reclaim
+     * (mm/reclaim.h) keeps `available` above `reclaim_low`, giving back
+     * clean cache up to `reclaim_high`; what it gave back, and what was
+     * given back inside allocations instead (a burst it couldn't keep up
+     * with), since boot. */
+    uint64_t reclaim_low;       /* bytes                                     */
+    uint64_t reclaim_high;      /* bytes                                     */
+    uint64_t reclaimed_background;  /* bytes                                 */
+    uint64_t reclaimed_direct;  /* bytes                                     */
 };
 _Static_assert(sizeof(struct memory_stats) == 160, "struct memory_stats is ABI");
 

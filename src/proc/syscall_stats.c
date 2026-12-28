@@ -27,6 +27,7 @@
 #include "block/block.h"
 #include "mm/mem_stats.h"
 #include "mm/pmm.h"
+#include "mm/reclaim.h"
 #include "mm/kheap.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
@@ -103,6 +104,12 @@ void stats_memory(struct memory_stats *out)
     out->failed_allocations = summary.failed_allocations;
     out->promised = user_memory_promised_pages() * PAGE_SIZE;
     out->page_cache = (uint64_t)page_cache_pages() * PAGE_SIZE;
+    struct reclaim_stats reclaim;
+    reclaim_get_stats(&reclaim);
+    out->reclaim_low = reclaim.low_mark * PAGE_SIZE;
+    out->reclaim_high = reclaim.high_mark * PAGE_SIZE;
+    out->reclaimed_background = reclaim.background_pages * PAGE_SIZE;
+    out->reclaimed_direct = reclaim.direct_pages * PAGE_SIZE;
 }
 
 static int64_t stats_sched(uint64_t a)

@@ -122,8 +122,10 @@ phys_addr_t user_page_alloc(void)
     for (int attempt = 0; attempt < 3; attempt++) {
         if (above_reserve()) {
             phys_addr_t frame = pmm_alloc_page_zeroed();
-            if (frame != PHYS_NULL)
+            if (frame != PHYS_NULL) {
+                reclaim_note_taken();   /* below the low mark? (K834) */
                 return frame;
+            }
         }
         /* Short of RAM: clean cache pages (the page cache's, then the
          * block cache's) are the one thing that can be given back at

@@ -228,6 +228,10 @@ size_t page_cache_reclaim(size_t want);
  * lock too, and leaves pages a program maps alone (mm/reclaim.h,
  * RECLAIM_TRY). */
 size_t page_cache_shrink(size_t want);
+/* The same as page_cache_reclaim, but pages a program maps stay (the
+ * background reclaim, mm/reclaim.h: it must not take a running program's
+ * code to keep free memory above a mark). */
+size_t page_cache_reclaim_unmapped(size_t want);
 /* Pages held by all caches, and of those the ones known to be clean. */
 size_t page_cache_pages(void);
 size_t page_cache_clean_pages(void);

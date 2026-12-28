@@ -199,6 +199,10 @@ int main(int argc, char **argv)
         json_uint(&c, "kernel_heap_used_bytes", m.kernel_heap_used);
         json_uint(&c, "page_tables_bytes", m.page_tables);
         json_uint(&c, "failed_allocations", m.failed_allocations);
+        json_uint(&c, "reclaim_low_bytes", m.reclaim_low);
+        json_uint(&c, "reclaim_high_bytes", m.reclaim_high);
+        json_uint(&c, "reclaimed_background_bytes", m.reclaimed_background);
+        json_uint(&c, "reclaimed_direct_bytes", m.reclaimed_direct);
         json_array(&c, "programs");
         for (long i = 0; i < n; i++) {
             if (list[i].state != PROCESS_ENTRY_RUNNING)
@@ -229,6 +233,14 @@ int main(int argc, char **argv)
         line("Files kept for mapping", m.page_cache, "");
         line("Kernel heap", m.kernel_heap, "");
         line("Page tables", m.page_tables, "");
+        if (m.reclaim_low) {
+            command_size_text(m.reclaim_high, note, sizeof note);
+            char keep[96];
+            snprintf(keep, sizeof keep, "(cache given back up to %s when free goes below)", note);
+            line("Kept free", m.reclaim_low, keep);
+            line("Cache given back early", m.reclaimed_background, "(by the memory keeper)");
+            line("Cache given back late", m.reclaimed_direct, "(inside a request for memory)");
+        }
         if (m.failed_allocations)
             command_print(&c, "%lu request(s) for memory were refused since the start.\n",
                           (unsigned long)m.failed_allocations);
