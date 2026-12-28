@@ -159,6 +159,16 @@ phys_addr_t pmm_alloc_pages(size_t count);
  * is free (K824). */
 phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit);
 
+/* `count` pages (a power of two, 2 to 64) starting at a multiple of
+ * `count` pages - 8 pages at a 32 KiB boundary - from the bitmap, with
+ * the same retries as pmm_alloc_pages. For the kernel heap's medium slabs
+ * (mm/kheap.c), found from any address inside by rounding it down. */
+phys_addr_t pmm_alloc_pages_aligned(size_t count);
+
+/* Pages the bitmap covers: every page index is below this (fixed after
+ * pmm_init). */
+uint64_t pmm_page_limit(void);
+
 /*
  * When memory is full, before an allocation fails, ask `handler` to give
  * back up to `pages` pages it keeps only as a cache (the page cache, debt

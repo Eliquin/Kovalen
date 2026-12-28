@@ -385,8 +385,11 @@ KTEST(mm_cpu_cache_blocks_in_another_cpus_cache_are_handed_out_before_failing)
 
     KCHECK(all_made);
     KCHECK(got < 100000);
-    KCHECK(exhausted.class_live[KHEAP_CLASS_COUNT - 1] >=
-           before.class_live[KHEAP_CLASS_COUNT - 1] + (uint64_t)got);
+    int c1024 = 0;                              /* the 1024-byte class */
+    while (c1024 < KHEAP_CLASS_COUNT - 1 && before.class_size[c1024] != 1024)
+        c1024++;
+    KCHECK_EQ(before.class_size[c1024], 1024);
+    KCHECK(exhausted.class_live[c1024] >= before.class_live[c1024] + (uint64_t)got);
     KCHECK_EQ(ours + elsewhere, HELPER_BLOCKS); /* none stuck in a cache  */
     KCHECK(ours > 0);
     KCHECK(settled(free_before, &before));

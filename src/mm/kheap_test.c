@@ -262,15 +262,20 @@ static bool heap_consistent(void)
 KTEST(kheap_sizes_map_to_the_right_class)
 {
     void *a = kmalloc(16), *b = kmalloc(100), *c = kmalloc(1024), *d = kmalloc(1025);
-    KCHECK(a && b && c && d);
+    void *e = kmalloc(8192), *f = kmalloc(8193);
+    KCHECK(a && b && c && d && e && f);
     KCHECK_EQ(ksize(a), 16);
     KCHECK_EQ(ksize(b), 128);
     KCHECK_EQ(ksize(c), 1024);
-    /* 1025 is the first large size: whole pages in the kernel area. */
-    KCHECK(vmm_in_kernel_area((uintptr_t)d));
-    KCHECK_EQ(ksize(d), PAGE_SIZE - LARGE_HEADER_SIZE);
+    /* 1025 to 8192: the medium slab classes (K838), in the direct map. */
+    KCHECK_EQ(ksize(d), 2048);
+    KCHECK_EQ(ksize(e), 8192);
+    KCHECK(!vmm_in_kernel_area((uintptr_t)d) && !vmm_in_kernel_area((uintptr_t)e));
+    /* 8193 is the first large size: whole pages in the kernel area. */
+    KCHECK(vmm_in_kernel_area((uintptr_t)f));
+    KCHECK_EQ(ksize(f), 3 * PAGE_SIZE - LARGE_HEADER_SIZE);
     KCHECK(!vmm_in_kernel_area((uintptr_t)c));
-    kfree(a); kfree(b); kfree(c); kfree(d);
+    kfree(a); kfree(b); kfree(c); kfree(d); kfree(e); kfree(f);
 
     /* A freed slot is the next one handed out (last in, first out). The
      * other CPUs stand still meanwhile: one of them could take the slot. */
@@ -288,15 +293,15 @@ KTEST(kheap_statistics_separate_requested_from_usable)
 {
     struct kheap_stats before = heap_stats();
     void *small = kmalloc(100);                 /* 128-byte slot         */
-    void *large = kmalloc(5000);                /* two pages             */
+    void *large = kmalloc(9000);                /* three pages           */
     KCHECK(small && large);
     struct kheap_stats during = heap_stats();
-    KCHECK_EQ(during.live_requested - before.live_requested, 100 + 5000);
-    KCHECK_EQ(during.live_bytes - before.live_bytes, 128 + 2 * PAGE_SIZE - LARGE_HEADER_SIZE);
+    KCHECK_EQ(during.live_requested - before.live_requested, 100 + 9000);
+    KCHECK_EQ(during.live_bytes - before.live_bytes, 128 + 3 * PAGE_SIZE - LARGE_HEADER_SIZE);
 
     /* Shrinking in place only changes what was requested. */
     KCHECK(krealloc(small, 40) == small);
-    KCHECK_EQ(heap_stats().live_requested - before.live_requested, 40 + 5000);
+    KCHECK_EQ(heap_stats().live_requested - before.live_requested, 40 + 9000);
     kfree(small);
     kfree(large);
     struct kheap_stats after = heap_stats();
@@ -507,21 +512,21 @@ KTEST(kheap_freed_large_blocks_are_kept_poisoned_and_reused)
     smp_pause_others();
     kheap_trim();                               /* nothing kept to start */
     uint64_t kept_at_start = heap_stats().large_kept_pages;
-    uint8_t *a = kmalloc(5000);                 /* two pages             */
+    uint8_t *a = kmalloc(9000);                 /* three pages           */
     if (a == NULL) {
         smp_resume_others();
         KCHECK(a != NULL);
     }
-    memset(a, 0x5A, 5000);
+    memset(a, 0x5A, 9000);
     kfree(a);
     uint64_t kept = heap_stats().large_kept_pages;
-    uint8_t *b = kmalloc(6000);                 /* two pages: it again   */
+    uint8_t *b = kmalloc(10000);                /* three pages: it again */
     if (b == NULL) {
         smp_resume_others();
         KCHECK(b != NULL);
     }
     bool zeroed = true;
-    for (size_t i = 0; zeroed && i < 6000; i++)
+    for (size_t i = 0; zeroed && i < 10000; i++)
         zeroed = b[i] == 0;
     enum kheap_status live = kheap_check(b);
     kfree(b);
@@ -544,14 +549,58 @@ KTEST(kheap_freed_large_blocks_are_kept_poisoned_and_reused)
 
     KCHECK(a != NULL);
     KCHECK_EQ(kept_at_start, 0);
-    KCHECK_EQ(kept, 2);
+    KCHECK_EQ(kept, 3);
     KCHECK(b == a);
     KCHECK(zeroed);
     KCHECK_EQ(live, KHEAP_OK);
     KCHECK(found);
     KCHECK(repaired);
-    KCHECK(released >= 2);
+    KCHECK(released >= 3);
     KCHECK_EQ(heap_stats().large_kept_pages, 0);
     KCHECK_EQ(gone, -EFAULT);
+    KCHECK(heap_consistent());
+}
+
+/*
+ * K838: the medium classes' slabs (2048, 4096, 8192 bytes) keep their
+ * headers outside the slots. A block whose bytes look like a slab header
+ * - here a copy of a real one, at the start of a page - never makes the
+ * heap read it as one: the blocks stay OK, free and check clean. (Read
+ * from the slot, the copy's seal, made for another address, would have
+ * reported damage.)
+ */
+KTEST(kheap_medium_blocks_never_read_their_contents_as_a_header)
+{
+    uint8_t *small = kmalloc(64);
+    uint8_t *page_a = kmalloc(4096), *page_b = kmalloc(4096);
+    uint8_t *half_a = kmalloc(2048), *half_b = kmalloc(2048);
+    KCHECK(small && page_a && page_b && half_a && half_b);
+    if (!small || !page_a || !page_b || !half_a || !half_b) {
+        kfree(small); kfree(page_a); kfree(page_b); kfree(half_a); kfree(half_b);
+        return;
+    }
+    /* 4096-byte slots start pages; a 2048-byte one at an odd slot has a
+     * page start inside its neighbour. */
+    const uint8_t *header = (const uint8_t *)ALIGN_DOWN((uintptr_t)small, PAGE_SIZE);
+    bool page_aligned = IS_ALIGNED((uintptr_t)page_a, PAGE_SIZE) &&
+                        IS_ALIGNED((uintptr_t)page_b, PAGE_SIZE);
+    memcpy(page_a, header, SLAB_HEADER_SIZE);
+    memcpy(page_b, header, SLAB_HEADER_SIZE);
+    memcpy(half_a, header, SLAB_HEADER_SIZE);
+    memcpy(half_b, header, SLAB_HEADER_SIZE);
+    enum kheap_status a = kheap_check(page_a), b = kheap_check(page_b);
+    enum kheap_status c = kheap_check(half_a), d = kheap_check(half_b);
+    bool consistent = heap_consistent();
+    kfree(page_a);
+    kfree(page_b);
+    kfree(half_a);
+    kfree(half_b);
+    kfree(small);
+    KCHECK(page_aligned);
+    KCHECK_EQ(a, KHEAP_OK);
+    KCHECK_EQ(b, KHEAP_OK);
+    KCHECK_EQ(c, KHEAP_OK);
+    KCHECK_EQ(d, KHEAP_OK);
+    KCHECK(consistent);
     KCHECK(heap_consistent());
 }

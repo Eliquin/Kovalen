@@ -586,3 +586,30 @@ KTEST(the_consistency_check_leaves_stashed_pages_free_to_the_lockless_check)
     KCHECK_EQ(before, PMM_FREE_NOT_ALLOCATED);
     KCHECK_EQ(check_hook_status, PMM_FREE_NOT_ALLOCATED);   /* not OK: "allocated" */
 }
+
+/* K838: runs of 2-64 pages at a multiple of their own size (the heap's
+ * medium slabs: 8 pages at 32 KiB); anything else refused. */
+KTEST(aligned_page_runs_start_at_a_multiple_of_their_size)
+{
+    phys_addr_t a = pmm_alloc_pages_aligned(8), b = pmm_alloc_pages_aligned(8);
+    phys_addr_t big = pmm_alloc_pages_aligned(64);
+    bool refused = pmm_alloc_pages_aligned(0) == PHYS_NULL &&
+                   pmm_alloc_pages_aligned(1) == PHYS_NULL &&
+                   pmm_alloc_pages_aligned(12) == PHYS_NULL &&
+                   pmm_alloc_pages_aligned(128) == PHYS_NULL;
+    bool held = a != PHYS_NULL && pmm_check_free(a, 8) == PMM_FREE_OK &&
+                b != PHYS_NULL && pmm_check_free(b, 8) == PMM_FREE_OK;
+    if (a != PHYS_NULL)
+        pmm_free_pages(a, 8);
+    if (b != PHYS_NULL)
+        pmm_free_pages(b, 8);
+    if (big != PHYS_NULL)
+        pmm_free_pages(big, 64);
+    KCHECK(a != PHYS_NULL && b != PHYS_NULL && big != PHYS_NULL);
+    KCHECK_EQ(a % (8 * PAGE_SIZE), 0);
+    KCHECK_EQ(b % (8 * PAGE_SIZE), 0);
+    KCHECK_EQ(big % (64 * PAGE_SIZE), 0);
+    KCHECK(a != b);
+    KCHECK(held);
+    KCHECK(refused);
+}

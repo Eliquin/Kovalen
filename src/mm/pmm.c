@@ -652,6 +652,60 @@ phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit)
     return first;
 }
 
+/* The first free run of `count` pages at a multiple of `count` (a power
+ * of two, at most 64): an all-zero field of the bitmap word. Caller holds
+ * pmm_lock. */
+static uint64_t aligned_fit_locked(uint64_t count)
+{
+    uint64_t mask = count == 64 ? ~0ull : (1ull << count) - 1;
+    for (uint64_t page = 0; page < page_count; page += 64) {
+        uint64_t word = bitmap[page / 64];
+        if (word == WORD_FULL)
+            continue;
+        for (uint64_t shift = 0; shift < 64; shift += count)
+            if (((word >> shift) & mask) == 0)
+                return page + shift;    /* bits past page_count are set */
+    }
+    return UINT64_MAX;
+}
+
+static phys_addr_t alloc_aligned_once(size_t count, bool count_failure)
+{
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t first = count <= free_pages ? aligned_fit_locked(count) : UINT64_MAX;
+    if (first == UINT64_MAX) {
+        failed_requests += count_failure;
+        spin_unlock_irqrestore(&pmm_lock, flags);
+        return PHYS_NULL;
+    }
+    mark_pages(first, count, true);
+    free_pages -= count;
+    note_low_water();
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return first * PAGE_SIZE;
+}
+
+phys_addr_t pmm_alloc_pages_aligned(size_t count)
+{
+    KASSERT(initialized);
+    if (count < 2 || count > 64 || (count & (count - 1)) != 0)
+        return PHYS_NULL;
+    phys_addr_t first = alloc_aligned_once(count, false);
+    if (first == PHYS_NULL) {
+        pmm_drain_cpu_caches();
+        first = alloc_aligned_once(count, true);
+    }
+    if (first == PHYS_NULL && relieve_shortage(count))
+        first = alloc_aligned_once(count, true);
+    KASSERT(first % (count * PAGE_SIZE) == 0);
+    return first;
+}
+
+uint64_t pmm_page_limit(void)
+{
+    return page_count;
+}
+
 phys_addr_t pmm_alloc_pages(size_t count)
 {
     KASSERT(initialized);

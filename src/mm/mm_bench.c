@@ -183,11 +183,13 @@ static void heap_realloc_grow(void *arg, uint64_t n)
 
 KBENCH(mm_kheap)
 {
-    static const size_t sizes[] = { 16, 64, 256, 1024, 2048, 8192, 65536, 262144 };
+    /* 2k-8k: large blocks kept for reuse until K838, medium slabs since
+     * (the labels kept for comparison with older runs). */
+    static const size_t sizes[] = { 16, 64, 256, 1024, 2048, 4096, 8192, 65536, 262144 };
     static const char *const labels[] = {
         "kmalloc_free_16", "kmalloc_free_64", "kmalloc_free_256", "kmalloc_free_1024",
-        "kmalloc_free_2k_kept", "kmalloc_free_8k_kept", "kmalloc_free_64k_kept",
-        "kmalloc_free_256k_mapped",
+        "kmalloc_free_2k_kept", "kmalloc_free_4k", "kmalloc_free_8k_kept",
+        "kmalloc_free_64k_kept", "kmalloc_free_256k_mapped",
     };
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
         kbench_time(kb, labels[i], heap_one, (void *)(uintptr_t)sizes[i]);
