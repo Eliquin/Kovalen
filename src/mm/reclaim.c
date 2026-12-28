@@ -11,6 +11,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
 #include "sync/spinlock.h"
+#include "sync/mutex.h"
 #include "sched/wait.h"
 #include "drivers/timer.h"
 #include "proc/process.h"
@@ -62,6 +63,12 @@ static struct spinlock keeper_lock = SPINLOCK_INIT("memory keeper");
 static struct wait_queue keeper_queue = WAIT_QUEUE_INIT(keeper_queue, "memory keeper");
 static bool keeper_woken;                   /* under keeper_lock          */
 static bool keeper_running;
+/* Tests that count free pages exactly while they drain RAM hold the keeper
+ * still (reclaim_hold_keeper_for_tests) until this uptime (ms; 0 not
+ * held) - a deadline, so a test that ends early (a failed check returns)
+ * can't hold it for good. A run in progress holds keeper_run. */
+static uint64_t keeper_held_until;
+static struct mutex keeper_run = MUTEX_INIT(keeper_run, "memory keeper run");
 /* When a run last found nothing clean to give back (ms; 0 none): RAM full
  * of programs' pages. The next wake-up is then left for the 1 s poll -
  * else every page a program takes would start another walk for nothing. */
@@ -126,8 +133,11 @@ static int keeper_main(void *unused)
         spin_unlock_irqrestore(&keeper_lock, flags);
         if (futile_at != 0 && timer_uptime_ms() - futile_at < 1000)
             continue;
-        __atomic_store_n(&futile_at, keep_free_memory() ? 0 : timer_uptime_ms(),
-                         __ATOMIC_RELAXED);
+        mutex_lock(&keeper_run);
+        if (timer_uptime_ms() >= __atomic_load_n(&keeper_held_until, __ATOMIC_RELAXED))
+            __atomic_store_n(&futile_at, keep_free_memory() ? 0 : timer_uptime_ms(),
+                             __ATOMIC_RELAXED);
+        mutex_unlock(&keeper_run);
     }
     return 0;                           /* (never: it runs until power-off) */
 }
@@ -140,6 +150,14 @@ void reclaim_get_stats(struct reclaim_stats *out)
     out->background_pages = __atomic_load_n(&background_pages, __ATOMIC_RELAXED);
     out->direct_pages = __atomic_load_n(&direct_pages, __ATOMIC_RELAXED);
     out->wakes = __atomic_load_n(&wakes, __ATOMIC_RELAXED);
+}
+
+void reclaim_hold_keeper_for_tests(bool hold)
+{
+    __atomic_store_n(&keeper_held_until, hold ? timer_uptime_ms() + 60000 : 0,
+                     __ATOMIC_RELAXED);
+    mutex_lock(&keeper_run);            /* a run already going ends first */
+    mutex_unlock(&keeper_run);
 }
 
 void reclaim_set_marks_for_tests(size_t low, size_t high)

@@ -35,6 +35,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 enum reclaim_how {
     /* Only TRY each lock, never sleep for one, and leave pages a program
@@ -100,6 +101,11 @@ void reclaim_get_stats(struct reclaim_stats *out);
 /* Free pages may have fallen below the low mark: wake the thread if so.
  * One lock-free read when they haven't; any thread context. */
 void reclaim_note_taken(void);
+
+/* Tests that count free pages exactly while draining RAM: hold the thread
+ * still (true; returns once a run in progress has ended; at most 60 s) or
+ * let it go. */
+void reclaim_hold_keeper_for_tests(bool hold);
 
 /* Tests: set the marks (0, 0: back to the defaults) and wake the thread. */
 void reclaim_set_marks_for_tests(size_t low, size_t high);
