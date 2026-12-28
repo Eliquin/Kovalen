@@ -17,6 +17,10 @@
  *                             EXIT_OUT_OF_MEMORY)
  *   maptest hold MIB          maps MIB MiB, touches every page, then sleeps
  *                             (the big program out-of-memory should end)
+ *   maptest hot FILE PAGES HOT READY
+ *                             maps PAGES pages of FILE shared, reads each
+ *                             once, makes READY, then keeps reading the
+ *                             first HOT pages (K845) until it is ended
  *   maptest write-shared FILE PAGES GO
  *                             maps PAGES pages of FILE shared and writable,
  *                             writes 0x5A at the start of each page, makes
@@ -503,6 +507,42 @@ static int write_shared(const char *path, const char *pages_text, const char *go
         sleep_ms(1000);                         /* until it is ended */
 }
 
+/*
+ * K845: map PAGES pages of a file (shared, read), read every page once,
+ * say so in READY, then keep reading the first HOT pages - a running
+ * program's code and data, which the page cache's reclaim must keep while
+ * it takes the pages nobody uses. Until it is ended.
+ */
+static int hot_pages(const char *path, const char *pages_text, const char *hot_text,
+                     const char *ready)
+{
+    size_t pages = (size_t)number(pages_text), hot = (size_t)number(hot_text);
+    if (pages == 0 || hot > pages)
+        return 2;
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return 3;
+    int err;
+    volatile const uint8_t *p = memory_map_ex(NULL, pages * PAGE, MEMORY_READ, MEMORY_SHARED,
+                                              h, 0, &err);
+    handle_close(h);                            /* the mapping keeps it open */
+    if (p == NULL)
+        return 4;
+    unsigned sum = 0;
+    for (size_t i = 0; i < pages; i++)
+        sum += p[i * PAGE];
+    int g = file_open(ready, FILE_WRITE | FILE_CREATE);
+    if (g < 0)
+        return 5;
+    handle_close(g);
+    for (;;) {
+        for (size_t i = 0; i < hot; i++)
+            sum += p[i * PAGE];
+        sleep_ms(1);                            /* (a one-CPU machine too) */
+    }
+    return (int)(sum & 0);
+}
+
 /* MIB MiB promised on touch, written by the program itself or (`by_read`)
  * by the kernel, reading a 64 KiB file into it piece by piece. */
 static int on_touch(const char *mib_text, bool by_read)
@@ -853,6 +893,8 @@ int main(int argc, char **argv)
         return out_of_memory(argv[2], argv[3]);
     if (strcmp(mode, "hold") == 0 && argc > 2)
         return hold(argv[2]);
+    if (strcmp(mode, "hot") == 0 && argc > 5)
+        return hot_pages(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(mode, "write-shared") == 0 && argc > 4)
         return write_shared(argv[2], argv[3], argv[4]);
     if (strcmp(mode, "on-touch") == 0 && argc > 2)

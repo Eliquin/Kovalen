@@ -23,6 +23,8 @@
 #include "lib/string.h"
 #include "sched/thread.h"
 #include "proc/process.h"
+#include "proc/cred.h"
+#include "drivers/timer.h"
 #include "test/ktest.h"
 
 #define DISK_BLOCKS 512                 /* 2 MiB: 512 cache blocks       */
@@ -508,4 +510,79 @@ KTEST(the_memory_keeper_is_not_woken_again_while_nothing_is_left)
     reclaim_get_stats(&after);
     reclaim_set_marks_for_tests(0, 0);
     KCHECK_EQ(after.wakes, before.wakes);
+}
+
+/*
+ * K845: a mapped page a running program keeps using is kept; mapped pages
+ * nobody uses go. maptest maps a 64-page file and keeps reading its first
+ * 16 pages; reclaim then runs a page at a time (mapped pages allowed)
+ * until the other 48 are gone. After every step none of the 16 may be
+ * missing - without the accessed bits, the oldest mapped pages (the hot
+ * ones, read first) were taken first, and the program read them back.
+ */
+#define HOT_FILE  "/disk/kthot.tmp"
+#define HOT_READY "/tmp/kthot.ready"
+#define HOT_PAGES 64
+#define HOT_USED  16
+
+static size_t hot_present(struct page_cache *pc, uint64_t from, uint64_t to)
+{
+    size_t n = 0;
+    for (uint64_t i = from; i < to; i++)
+        n += page_cache_has(pc, i);
+    return n;
+}
+
+KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
+{
+    if (vfs_mounted_at("/disk") == NULL)
+        return;                         /* no test disk on this machine */
+    struct vfs_file *f = disk_file(HOT_FILE, HOT_PAGES);
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    vfs_unlink(HOT_READY);
+    const char *argv[] = { "maptest", "hot", HOT_FILE, "64", "16", HOT_READY };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int spawned = process_spawn_as("maptest", argv, 6, NULL, "/", 0, &user, &p);
+    struct file_info info;
+    uint64_t deadline = timer_deadline_ms(10000);
+    while (spawned == 0 && vfs_stat(HOT_READY, &info) < 0 && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool ready = spawned == 0 && vfs_stat(HOT_READY, &info) == 0;
+    thread_sleep_ms(50);                /* (its loop under way) */
+
+    struct page_cache *pc = page_cache_find(f);
+    size_t cold_before = pc != NULL ? hot_present(pc, HOT_USED, HOT_PAGES) : 0;
+    size_t lost = 0;                    /* steps after which a hot page was gone */
+    for (int round = 0; ready && pc != NULL && round < 65536 &&
+                        hot_present(pc, HOT_USED, HOT_PAGES) > 0; round++) {
+        if (page_cache_reclaim(1) == 0)
+            break;
+        if (hot_present(pc, 0, HOT_USED) < HOT_USED)
+            lost++;
+        if (round % 8 == 7)
+            thread_sleep_ms(1);         /* the program's turn (one CPU too) */
+    }
+    size_t cold_after = pc != NULL ? hot_present(pc, HOT_USED, HOT_PAGES) : HOT_PAGES;
+    size_t hot_after = pc != NULL ? hot_present(pc, 0, HOT_USED) : 0;
+    if (pc != NULL)
+        page_cache_put(pc);
+    if (p != NULL) {
+        int code;
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        process_release(p);
+    }
+    vfs_close(f);
+    vfs_unlink(HOT_FILE);
+    vfs_unlink(HOT_READY);
+
+    KCHECK_EQ(spawned, 0);
+    KCHECK(ready);
+    KCHECK_EQ(cold_before, HOT_PAGES - HOT_USED);
+    KCHECK_EQ(cold_after, 0);           /* the unused mapped pages went */
+    KCHECK_EQ(lost, 0);                 /* the used ones never did */
+    KCHECK_EQ(hot_after, HOT_USED);
 }

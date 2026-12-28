@@ -262,6 +262,19 @@ struct vmm_unmap_batch {
 int  vmm_unmap_if_batched(struct address_space *space, uintptr_t va, phys_addr_t expected,
                           bool *dirty_out, struct vmm_unmap_batch *batch);
 void vmm_unmap_batch_flush(struct vmm_unmap_batch *batch);
+/*
+ * K845: was the user page at `va` (if it still maps `expected`) used since
+ * this was last asked? Reads and clears the entry's accessed bit: 1 used,
+ * 0 not, -ENOENT not mapped there (or another page), -EINVAL a bad
+ * request. A cleared bit joins `batch` (flushed by vmm_unmap_batch_flush):
+ * until then a CPU holding the translation uses the page without marking
+ * it again, so the next question would wrongly answer "not used" - the
+ * flush makes every CPU look the entry up afresh. (Linux on x86 skips
+ * that flush and accepts the wrong guesses; reclaim here flushes in
+ * batches anyway, so it costs one more page in a flush it makes.)
+ */
+int vmm_test_clear_accessed(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                            struct vmm_unmap_batch *batch);
 int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected,
                  bool *dirty_out);
 /* Make user page `va`, which must map `expected`, map `pa` with `flags`

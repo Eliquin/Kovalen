@@ -815,6 +815,31 @@ static bool user_page_request_ok(struct address_space *space, uintptr_t va)
            va < USER_SPACE_END;
 }
 
+int vmm_test_clear_accessed(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                            struct vmm_unmap_batch *batch)
+{
+    if (!user_page_request_ok(space, va))
+        return -EINVAL;
+    int result = -ENOENT;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_pte(space, va);
+    if (pte != NULL && (*pte & PTE_PRESENT) && (*pte & PTE_ADDRESS_MASK) == expected) {
+        /* Atomically: the CPU may be setting the bit (or the dirty bit,
+         * which must survive) right now. */
+        uint64_t old = __atomic_fetch_and(pte, ~PTE_ACCESSED, __ATOMIC_SEQ_CST);
+        result = (old & PTE_ACCESSED) != 0;
+        if (result) {
+            /* As vmm_unmap_if_batched: the cleared bit is visible before
+             * the set of CPUs is read. */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            batch->cpus |= __atomic_load_n(&space->active_cpus, __ATOMIC_RELAXED);
+            batch->pages++;
+        }
+    }
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    return result;
+}
+
 int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected,
                  bool *dirty_out)
 {
