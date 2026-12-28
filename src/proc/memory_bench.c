@@ -11,6 +11,10 @@
  *     unmap_1gib_one_page       unmapping a 1 GiB reservation with one
  *                               page in it (MM-7: the walk cost the
  *                               size, not what is present)
+ *     anon_fault_N_threads      page faults per second of N threads of
+ *                               ONE program, each in its own memory
+ *                               (K831: before it, the program's one
+ *                               memory lock let one fault in at a time)
  *     largest_free_run          the "largest free run" any program can
  *                               ask for through STATS_MEMORY (MM-8: a
  *                               bit-by-bit scan with interrupts off)
@@ -103,6 +107,28 @@ static void unmap_1gib_one_page(void *arg, uint64_t n)
     }
 }
 
+/* One thread's share of anon_fault_N_threads: its own 1 GiB slot above
+ * AREA, up to FAULT_BATCH pages mapped, each touched, unmapped (the
+ * runner asks for 64 at a time: the map and the unmap, which write the
+ * memory lock, are 1/64 of the work - as a program that maps a buffer
+ * and fills it). */
+static void parallel_fault(void *arg, unsigned thread, uint64_t n)
+{
+    struct fault_bench *b = arg;
+    uintptr_t base = AREA + (uintptr_t)(thread + 1) * (GIB_PAGES * PAGE_SIZE);
+    while (n > 0) {
+        uint64_t pages = n < FAULT_BATCH ? n : FAULT_BATCH;
+        int err = map_at(b->p, base, pages, MEMORY_READ | MEMORY_WRITE);
+        keep_error(b, err);
+        if (err < 0)
+            return;
+        for (uint64_t i = 0; i < pages; i++)
+            keep_error(b, process_handle_fault(b->p, base + i * PAGE_SIZE, true, false));
+        keep_error(b, process_unmap_range(b->p, base, pages * PAGE_SIZE));
+        n -= pages;
+    }
+}
+
 static void largest_free_run(void *arg, uint64_t n)
 {
     volatile uint64_t *sink = arg;
@@ -138,6 +164,11 @@ KBENCH(mm_fault)
     kbench_time(kb, "anon_write_fault", anon_write_fault, &b);
     kbench_time(kb, "unmap_1gib_one_page", unmap_1gib_one_page, &b);
     kbench_time(kb, "shm_8mib_touch_one", shm_8mib_touch_one, &b);
+    static const unsigned counts[] = { 1, 2, 4 };
+    static const char *const labels[] = { "anon_fault_1_thread", "anon_fault_2_threads",
+                                          "anon_fault_4_threads" };
+    for (int i = 0; i < 3; i++)
+        kbench_parallel(kb, labels[i], counts[i], parallel_fault, &b);
     if (b.error != 0)
         kbench_fail(kb, "a map, fault or unmap failed: %s", error_name(b.error));
     int code;
