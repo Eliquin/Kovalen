@@ -1204,3 +1204,29 @@ KTEST(range_walks_skip_missing_tables_and_miss_no_page)
     vmm_space_destroy(s);
     pmm_free_page(frame);
 }
+
+/*
+ * K828: the direct map maps an entry's edge page only if all of it is RAM:
+ * a page shared with device registers or the kernel image must not get a
+ * write-back RAM mapping.
+ */
+KTEST(the_direct_map_takes_an_edge_page_only_if_all_of_it_is_ram)
+{
+    const struct boot_memory_region map[] = {
+        { 0x10000, 0x1800, BOOT_MEMORY_USABLE },        /* ends mid-page 0x11000 */
+        { 0x11800, 0x800, BOOT_MEMORY_RESERVED },       /* ... next to a device */
+        { 0x20000, 0x1800, BOOT_MEMORY_USABLE },        /* ends mid-page 0x21000 */
+        { 0x21800, 0x2800, BOOT_MEMORY_ACPI_RECLAIMABLE }, /* ... next to more RAM */
+        { 0x30000, 0x800, BOOT_MEMORY_USABLE },         /* half a page, then */
+        { 0x30800, 0x800, BOOT_MEMORY_KERNEL },         /* the kernel image */
+        { 0x40000, 0x800, BOOT_MEMORY_USABLE },         /* half a page, then a gap */
+    };
+    size_t n = sizeof map / sizeof map[0];
+    KCHECK(vmm_page_wholly_ram(map, n, 0x10000));       /* all usable */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x11000));      /* half a device's */
+    KCHECK(vmm_page_wholly_ram(map, n, 0x21000));       /* usable then ACPI: RAM */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x30000));      /* half the kernel's */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x40000));      /* half nothing */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x50000));      /* not in the map */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x10800));      /* not a page address */
+}

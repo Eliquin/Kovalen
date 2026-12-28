@@ -1250,22 +1250,42 @@ static unsigned count_ones(uint64_t x)
  * The stashes against the marks (part 4 of the check below; everything
  * locked). Every stashed page must be a managed page, "used" in the
  * bitmap and marked; no page may be in two stashes or twice in one; and
- * no page may be marked without being in a stash. To find duplicates
- * without memory of its own, the check CLEARS each stashed page's mark
- * as it goes (a page met again finds its mark gone), looks for marks
- * left over, and then sets back every mark it cleared.
+ * no page may be marked without being in a stash. The marks are only
+ * READ (K827: clearing them for a moment made the lockless
+ * page_status_unlocked that kfree reads call a stashed page allocated).
+ * Duplicates are looked for directly, entry against entry (quadratic in
+ * the stashed pages - a few hundred - and only in this check); then every
+ * entry is marked, no page twice, and exactly as many marks as entries
+ * means no mark lies outside the stashes.
  */
+static bool stashed_anywhere(uint32_t cpus, uint64_t page, uint32_t *times)
+{
+    *times = 0;
+    for (uint32_t i = 0; i < cpus; i++)
+        for (uint32_t k = 0; k < pcps[i].count && k < PCP_PAGES; k++)
+            if (pcps[i].pages[k] / PAGE_SIZE == page)
+                (*times)++;
+    return *times != 0;
+}
+
+/* Tests only (K827): run inside the check, everything locked, after the
+ * stashes were looked at; it may read the lockless page status. */
+static void (*check_hook_for_tests)(void);
+
+void pmm_set_check_hook_for_tests(void (*hook)(void))
+{
+    check_hook_for_tests = hook;
+}
+
 static bool check_stashes_locked(uint32_t cpus, char *problem, size_t size)
 {
-    bool ok = true;
-    uint32_t cleared_cpu = 0, cleared_at = 0;   /* how far marks were cleared */
-    for (uint32_t i = 0; ok && i < cpus; i++) {
+    uint64_t entries = 0;
+    for (uint32_t i = 0; i < cpus; i++) {
         const struct pcp *c = &pcps[i];
         if (c->count > PCP_PAGES) {
             ksnprintf(problem, size, "CPU %u's page cache claims %u pages (at most %u)",
                       i, c->count, PCP_PAGES);
-            ok = false;
-            break;
+            return false;
         }
         for (uint32_t k = 0; k < c->count; k++) {
             phys_addr_t addr = c->pages[k];
@@ -1275,44 +1295,57 @@ static bool check_stashes_locked(uint32_t cpus, char *problem, size_t size)
                 (addr >= bitmap_phys && addr < bitmap_phys + bitmap_pages * PAGE_SIZE)) {
                 ksnprintf(problem, size, "CPU %u's page cache holds 0x%lx, not a managed page",
                           i, addr);
-                ok = false;
-            } else if (!page_is_used(page)) {
+                return false;
+            }
+            if (!page_is_used(page)) {
                 ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache and free in "
                           "the bitmap", addr, i);
-                ok = false;
-            } else if (!cached_mark(page, false)) {
-                ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache without its mark, "
-                          "or in a cache twice", addr, i);
-                ok = false;
+                return false;
             }
-            if (!ok)
-                break;
-            cleared_cpu = i;
-            cleared_at = k + 1;
+            if (!page_is_cached(page)) {
+                ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache without its mark",
+                          addr, i);
+                return false;
+            }
+            entries++;
         }
     }
-    if (ok) {
-        for (uint64_t w = 0; w < bitmap_words; w++) {
-            uint64_t left = __atomic_load_n(&cached_map[w], __ATOMIC_RELAXED);
-            if (left != 0) {
+    for (uint32_t i = 0; i < cpus; i++) {
+        for (uint32_t k = 0; k < pcps[i].count; k++) {
+            uint64_t page = pcps[i].pages[k] / PAGE_SIZE;
+            uint32_t times;
+            stashed_anywhere(cpus, page, &times);
+            if (times > 1) {
+                ksnprintf(problem, size, "page 0x%lx is in the CPUs' caches %u times",
+                          page * PAGE_SIZE, times);
+                return false;
+            }
+        }
+    }
+    if (check_hook_for_tests != NULL)
+        check_hook_for_tests();
+    uint64_t marks = 0;
+    for (uint64_t w = 0; w < bitmap_words; w++)
+        marks += count_ones(__atomic_load_n(&cached_map[w], __ATOMIC_RELAXED));
+    if (marks == entries)
+        return true;
+    /* Find the culprit: a marked page in no stash, or one in two. */
+    for (uint64_t w = 0; w < bitmap_words; w++) {
+        uint64_t left = __atomic_load_n(&cached_map[w], __ATOMIC_RELAXED);
+        while (left != 0) {
+            uint64_t page = w * 64 + (uint64_t)__builtin_ctzll(left);
+            left &= left - 1;
+            uint32_t times;
+            if (!stashed_anywhere(cpus, page, &times)) {
                 ksnprintf(problem, size, "page 0x%lx is marked as cached but is in no "
-                          "CPU's cache", (w * 64 + (uint64_t)__builtin_ctzll(left)) * PAGE_SIZE);
-                ok = false;
-                break;
+                          "CPU's cache", page * PAGE_SIZE);
+                return false;
             }
         }
     }
-    /* Put back every mark cleared above: all of the stashes up to
-     * (cleared_cpu, cleared_at). A page met twice gets it back twice:
-     * harmless. */
-    for (uint32_t i = 0; i <= cleared_cpu && i < cpus; i++) {
-        uint32_t upto = i < cleared_cpu ? pcps[i].count : cleared_at;
-        if (upto > PCP_PAGES)
-            upto = PCP_PAGES;
-        for (uint32_t k = 0; k < upto; k++)
-            cached_mark(pcps[i].pages[k] / PAGE_SIZE, true);
-    }
-    return ok;
+    ksnprintf(problem, size, "%lu pages marked as cached, %lu in the CPUs' caches",
+              marks, entries);
+    return false;
 }
 
 bool pmm_check_consistency(char *problem, size_t size)

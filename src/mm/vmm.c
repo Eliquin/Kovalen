@@ -1076,17 +1076,27 @@ void vmm_space_destroy(struct address_space *space)
      * switch_hardware), so a space no thread uses any more can still be
      * loaded - here, or on other CPUs. Switch every one of them to the
      * kernel's before freeing its tables: no CPU may ever walk page
-     * tables that are being freed. */
-    uint64_t flags = irq_save();
-    if (active_here() == space)
-        vmm_activate(NULL);
-    irq_restore(flags);
-    uint64_t others = __atomic_load_n(&space->active_cpus, __ATOMIC_ACQUIRE);
-    if (others != 0)
-        smp_leave_space(others, space);
-    if (__atomic_load_n(&space->active_cpus, __ATOMIC_ACQUIRE) != 0)
-        panic("vmm: address space %p is still loaded on CPUs %lx while being destroyed",
-              (void *)space, space->active_cpus);
+     * tables that are being freed. The caller may be moved to another
+     * CPU between the steps (K829: that CPU may have the space loaded, and
+     * smp_leave_space never interrupts its own CPU), so this repeats until
+     * no CPU has it: a CPU that left it can't load it again (nobody runs
+     * in it), so every round leaves fewer, and two always suffice - the
+     * bound only catches a broken contract. */
+    for (int round = 0; ; round++) {
+        uint64_t flags = irq_save();
+        if (active_here() == space)
+            vmm_activate(NULL);
+        uint64_t others = __atomic_load_n(&space->active_cpus, __ATOMIC_ACQUIRE) &
+                          ~(1ull << this_cpu_index());
+        irq_restore(flags);
+        if (others != 0)
+            smp_leave_space(others, space);
+        if (__atomic_load_n(&space->active_cpus, __ATOMIC_ACQUIRE) == 0)
+            break;
+        if (round == 7)
+            panic("vmm: address space %p is still loaded on CPUs %lx while being destroyed",
+                  (void *)space, space->active_cpus);
+    }
 
     /* Walk the lower half (entries 0-255) and free everything. User
      * mappings never use huge pages, so every entry below is a table. The
@@ -1214,6 +1224,38 @@ static void check_existing_direct(uintptr_t va, phys_addr_t pa, unsigned flags,
  * The range must lie below PMM_PHYS_LIMIT (all the direct map can cover);
  * a range that doesn't is a firmware/bootloader error: reported, skipped.
  */
+/* The memory map's kinds the direct map covers as RAM (read-write). */
+static bool direct_ram_type(enum boot_memory_type type)
+{
+    return type == BOOT_MEMORY_USABLE || type == BOOT_MEMORY_BOOTLOADER_RECLAIMABLE ||
+           type == BOOT_MEMORY_ACPI_RECLAIMABLE || type == BOOT_MEMORY_ACPI_NVS;
+}
+
+bool vmm_page_wholly_ram(const struct boot_memory_region *map, size_t count, phys_addr_t page)
+{
+    if (!IS_ALIGNED(page, PAGE_SIZE) || page > UINT64_MAX - PAGE_SIZE)
+        return false;
+    phys_addr_t covered = page, end = page + PAGE_SIZE;
+    /* Each round extends the covered part by one entry, or gives up: at
+     * most `count` rounds. */
+    for (size_t round = 0; round < count && covered < end; round++) {
+        bool grew = false;
+        for (size_t i = 0; i < count; i++) {
+            const struct boot_memory_region *r = &map[i];
+            if (!direct_ram_type(r->type) || r->length > UINT64_MAX - r->base)
+                continue;
+            if (r->base <= covered && covered < r->base + r->length) {
+                covered = r->base + r->length < end ? r->base + r->length : end;
+                grew = true;
+                break;
+            }
+        }
+        if (!grew)
+            return false;
+    }
+    return covered >= end;
+}
+
 static void map_direct_range(phys_addr_t start, phys_addr_t end, unsigned flags)
 {
     if (end <= start)
@@ -2130,16 +2172,32 @@ void vmm_init(void)
                       r->base);
             continue;
         }
-        switch (r->type) {
-        case BOOT_MEMORY_USABLE:
-        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE:
-        case BOOT_MEMORY_ACPI_RECLAIMABLE:
-        case BOOT_MEMORY_ACPI_NVS:
-            map_direct_range(r->base, r->base + r->length, VMM_WRITE);
-            break;
-        default:
-            break;
+        if (!direct_ram_type(r->type))
+            continue;
+        /* Whole pages only (K828): an entry that starts or ends inside a
+         * page shares it with whatever the firmware put next to it - a
+         * device's registers, or the kernel image (which must have no
+         * writable alias) - and a write-back RAM mapping of that would be
+         * wrong. An edge page is mapped only if all of it is RAM in the
+         * map. UEFI maps are page-aligned; a BIOS (E820) map may not be. */
+        phys_addr_t start = r->base, end = r->base + r->length;
+        phys_addr_t from = ALIGN_UP(start, PAGE_SIZE), to = ALIGN_DOWN(end, PAGE_SIZE);
+        if (from != start) {
+            if (vmm_page_wholly_ram(boot->memory, boot->memory_count, from - PAGE_SIZE))
+                from -= PAGE_SIZE;
+            else
+                klog_warn("vmm: RAM at 0x%lx starts inside a page shared with something "
+                          "else; that page is not mapped", start);
         }
+        if (to != end) {
+            if (vmm_page_wholly_ram(boot->memory, boot->memory_count, to))
+                to += PAGE_SIZE;
+            else
+                klog_warn("vmm: RAM ending at 0x%lx ends inside a page shared with "
+                          "something else; that page is not mapped", end);
+        }
+        if (from < to)
+            map_direct_range(from, to, VMM_WRITE);
     }
     /* The bootloader's modules (program files): read-only, never
      * executable. Programs are COPIED out of them into their own memory,

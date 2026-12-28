@@ -195,6 +195,13 @@ bool vmm_in_kernel_area(uintptr_t va);
  */
 struct address_space *vmm_space_create(void);
 void vmm_space_destroy(struct address_space *space);
+
+/* Is every byte of the page at `page` RAM in the firmware's memory map
+ * (usable, bootloader, ACPI)? The direct map maps an entry's edge page
+ * only then (K828). Exposed for the tests. */
+struct boot_memory_region;
+bool vmm_page_wholly_ram(const struct boot_memory_region *map, size_t count,
+                         phys_addr_t page);
 void vmm_activate(struct address_space *space);
 /* The space loaded on THIS CPU (call with interrupts off or preemption
  * disabled to be sure the answer is about the CPU you are still on). */

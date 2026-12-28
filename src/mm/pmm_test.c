@@ -520,8 +520,22 @@ KTEST(pages_below_a_limit_are_found_there_one_page_too)
     KCHECK(a != PHYS_NULL);
     if (a == PHYS_NULL)
         return;
-    pmm_free_pages(a, 2);                       /* two pages: back to the bitmap */
     phys_addr_t limit = ALIGN_UP(a + 2 * PAGE_SIZE, 64 * PAGE_SIZE);
+    /* A page surely above the limit, into this CPU's stash, where a
+     * one-page allocation from the stash would find it first: the last
+     * page of a free run of 128 (lower than a no such run can start, a
+     * being the lowest run of two). */
+    phys_addr_t big = pmm_alloc_pages(128);
+    KCHECK(big != PHYS_NULL && big > a);
+    if (big == PHYS_NULL) {
+        pmm_free_pages(a, 2);
+        return;
+    }
+    phys_addr_t high = big + 127 * PAGE_SIZE;
+    KCHECK(high >= limit);
+    pmm_free_pages(big, 127);
+    pmm_free_pages(a, 2);                       /* two pages: back to the bitmap */
+    pmm_free_pages(high, 1);                    /* one: into a stash */
     /* One page, below a limit just above that place: first fit, so at
      * or below it - wherever the stashes' pages are. */
     phys_addr_t one = pmm_alloc_pages_below(1, limit);
@@ -537,4 +551,38 @@ KTEST(pages_below_a_limit_are_found_there_one_page_too)
     KCHECK_EQ(pmm_alloc_pages_below(1, PAGE_SIZE), PHYS_NULL);
     KCHECK_EQ(pmm_alloc_pages_below(65, 64 * PAGE_SIZE), PHYS_NULL);
     KCHECK_EQ(pmm_alloc_pages_below(0, 1ull << 32), PHYS_NULL);
+}
+
+/*
+ * K827: the consistency check must not change what the lockless status
+ * check (kfree's double-free guard) sees. It used to clear each stashed
+ * page's mark while it looked, so during a check a stashed - free - page
+ * read as allocated, and a double free of it could slip through.
+ */
+static phys_addr_t check_hook_page;
+static enum pmm_free_status check_hook_status;
+
+static void status_during_check(void)
+{
+    check_hook_status = pmm_check_free_page_unlocked(check_hook_page);
+}
+
+KTEST(the_consistency_check_leaves_stashed_pages_free_to_the_lockless_check)
+{
+    phys_addr_t two = pmm_alloc_pages(2);
+    KCHECK(two != PHYS_NULL);
+    if (two == PHYS_NULL)
+        return;
+    check_hook_page = two + PAGE_SIZE;
+    pmm_free_pages(two + PAGE_SIZE, 1);         /* one page: into a stash */
+    enum pmm_free_status before = pmm_check_free_page_unlocked(check_hook_page);
+    check_hook_status = PMM_FREE_INVALID_COUNT; /* (not a status it can return) */
+    pmm_set_check_hook_for_tests(status_during_check);
+    static char problem[160];
+    bool ok = pmm_check_consistency(problem, sizeof problem);
+    pmm_set_check_hook_for_tests(NULL);
+    pmm_free_pages(two, 1);
+    KCHECK(ok);
+    KCHECK_EQ(before, PMM_FREE_NOT_ALLOCATED);
+    KCHECK_EQ(check_hook_status, PMM_FREE_NOT_ALLOCATED);   /* not OK: "allocated" */
 }

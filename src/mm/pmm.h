@@ -229,6 +229,10 @@ enum pmm_free_status pmm_check_free_page_unlocked(phys_addr_t page);
 void pmm_drain_cpu_caches(void);
 const char *pmm_free_status_name(enum pmm_free_status status);
 
+/* Tests only (K827): `hook` runs inside pmm_check_consistency, with
+ * everything locked, after the CPUs' stashes were looked at. NULL: none. */
+void pmm_set_check_hook_for_tests(void (*hook)(void));
+
 void pmm_get_stats(struct pmm_stats *stats);
 
 /*
