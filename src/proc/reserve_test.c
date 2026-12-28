@@ -204,24 +204,32 @@ KTEST(memory_reserved_a_refused_commit_changes_nothing)
     size_t c0 = committed(p), r0 = private_pages(p);
     KCHECK_EQ(map_at(p, AREA, 4096, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
     KCHECK_EQ(committed(p), c0);
+    /* One page of the same 2 MiB made usable and touched first: the page
+     * tables for this area exist before the limit is set, so the limit
+     * below is about pages only (tables are charged too: audit MM-3). */
+    const uintptr_t warm = AREA + 511 * PAGE_SIZE;
+    KCHECK_EQ(process_protect(p, warm, PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), 0);
+    KCHECK_EQ(process_handle_fault(p, warm, true, false), 0);
+    size_t c_warm = c0 + 1;
+    KCHECK_EQ(committed(p), c_warm);
 
     struct rgroup_stats gs;
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0 + tables(p));       /* its tables too (MM-3) */
+    KCHECK_EQ(gs.committed_pages, c_warm + tables(p));
     KCHECK_EQ(rgroup_set_memory_limit(g, gs.committed_pages + 10), 0);
     KCHECK_EQ(process_protect(p, AREA, 11 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), -ENOMEM);
-    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(committed(p), c_warm);
     KCHECK_EQ(process_handle_fault(p, AREA, true, false), -EACCES);   /* still no access */
     KCHECK_EQ(process_protect(p, AREA, 10 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), 0);
-    KCHECK_EQ(committed(p), c0 + 10);
+    KCHECK_EQ(committed(p), c_warm + 10);
     KCHECK_EQ(process_handle_fault(p, AREA + 9 * PAGE_SIZE, true, false), 0);
     /* Over the 10 committed and one more: refused whole; the 10 stay usable. */
     KCHECK_EQ(process_protect(p, AREA, 11 * PAGE_SIZE, MEMORY_READ), -ENOMEM);
-    KCHECK_EQ(committed(p), c0 + 10);
+    KCHECK_EQ(committed(p), c_warm + 10);
     KCHECK_EQ(process_handle_fault(p, AREA + 9 * PAGE_SIZE, true, false), 0);
     KCHECK_EQ(process_handle_fault(p, AREA + 10 * PAGE_SIZE, false, false), -EACCES);
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0 + 10);
+    KCHECK_EQ(gs.committed_pages, c_warm + 10 + tables(p));
     KCHECK_EQ(rgroup_set_memory_limit(g, 0), 0);
 
     /* The kernel writing into a reserved page: refused, no RAM given. */
@@ -229,7 +237,7 @@ KTEST(memory_reserved_a_refused_commit_changes_nothing)
     uint32_t word = 0x4b4f5641;
     KCHECK_EQ(process_write_memory(p, AREA + 100 * PAGE_SIZE, &word, sizeof word), -EFAULT);
     KCHECK_EQ(private_pages(p), rp);
-    KCHECK_EQ(committed(p), c0 + 10);
+    KCHECK_EQ(committed(p), c_warm + 10);
     /* ... into a committed one: works, as for any usable page. */
     KCHECK_EQ(process_write_memory(p, AREA + 2 * PAGE_SIZE, &word, sizeof word), 0);
     KCHECK_EQ(private_pages(p), rp + 1);
