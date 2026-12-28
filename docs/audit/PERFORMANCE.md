@@ -63,3 +63,14 @@ per fault) grows with the CPU count; QEMU's 4 CPUs leave it inside the
 noise. To be measured on the Legion. The run searches got faster even
 unfragmented because a mixed word is no longer walked bit by bit. Raw
 results: build/bench/mm-before, build/bench/mm-after (not in git).
+
+### mm debt speed items (28 December 2026, QEMU, tools/bench_ab.sh)
+
+| Benchmark | Before | After | Change |
+|---|---|---|---|
+| mm.fault/shm_8mib_touch_one (K837, 3 boots) | 6.04 ms | 42.8 us | -99.3 % |
+| mm.kheap/kmalloc_free_2k (K838, 5 boots) | 5842 ns | 2518 ns | -56.9 % |
+| mm.kheap/kmalloc_free_4k (K838, 5 boots) | 10.2 us | 4.51 us | -55.8 % |
+| mm.kheap/kmalloc_free_8k (K838, 5 boots) | 15.0 us | 8.08 us | -46.1 % |
+
+Every other heap row the same within the noise. Not measured on the Legion.

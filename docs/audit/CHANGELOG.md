@@ -68,3 +68,13 @@ today: K823 stays open and comes before any merge.
 | K829 | space teardown repeats until no CPU has it | none (needs a CPU move at one point; tests run on 1 CPU) | - |
 
 Every src/mm test after K824-K829: 82/82 (before K826).
+
+### mm debt, batch 2 (speed: K830, K837, K838)
+
+| Item | Change | Test | Fails without the fix | Measured |
+|---|---|---|---|---|
+| K837 | shared memory promised at creation, pages on first touch | shared_memory_takes_its_pages_on_first_touch | yes | 8 MiB made, 1 page touched: 6.04 ms -> 43 us (3 boots a side) |
+| K830 | reclaim: one TLB flush per 64 mapped pages, frames freed after it | reclaim_flushes_mapped_pages_in_batches | yes | flush requests counted by the test; in part: the flush stays under the cache's lock (registry_lock too) |
+| K838 | heap classes 2048/4096/8192 in 32 KiB medium slabs, headers outside the slots | kheap_medium_blocks_never_read_..., aligned_page_runs_... | yes (forged header read as damage) | 2 KiB -57 %, 4 KiB -56 %, 8 KiB -46 %, rest the same (5 boots a side) |
+
+The first K838 folder run panicked in mm_stress (the medium table's pages were added to `registry_pages`, which also sizes the registry's own free); fixed in ca30f5a. Then src/mm, src/lib, src/proc: 622/622. src/mm + src/fs after K830: 300/300.
