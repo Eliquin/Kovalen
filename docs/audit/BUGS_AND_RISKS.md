@@ -289,3 +289,54 @@ as it is: the mutation check panicked, so it does catch the old order).
 `process_handle_fault`, not the full fault path, is what the table test
 calls (the fault path's split on -ENOMEM/-EDQUOT is a two-line branch;
 the init test covers it from ring 3).
+
+## 2. src/sync, src/sched (28 December 2026)
+
+Four fresh reviews (correctness, concurrency, security, maturity and speed)
+that had not seen PLAN.md or docs/. The lead's read was targeted (the
+futex, the spinlock, the restart path), not a full read. Each claim below
+was checked against the code; verdicts as in section 1.
+
+### High
+
+- **K856, futex requeue onto itself loops with interrupts off.** All
+  three bug-hunting reviews found it on their own. Confirmed: in
+  `futex_requeue` a moved waiter goes to the tail of the same list with
+  the same key and is met again; only the user's `requeue` count stops
+  it. Any program can hold one CPU with interrupts off for minutes.
+- **K857, a restarted futex wait can come back as SYS_SLEEP and panic the
+  kernel.** Confirmed by reading: the restart is matched by address and
+  stack only, rax comes from the user's saved context, and a WAIT_FOREVER
+  deadline reaches `block_current`'s KASSERT with no queue.
+
+### Medium
+
+- K858 resource groups can be left by creating a new one (to verify).
+- K859 a lowered priority isn't kept; root agents above NORMAL.
+- K860 root agents set the clock; the zone change moves the RTC before
+  saving and hides a failed save (confirmed by reading clock.c).
+- K861 no per-account thread/process limits.
+- K862 poll's global generation lets any program keep pollers awake.
+- K863 one global wait lock; snapshots under it with interrupts off.
+
+### Maturity and speed (design items)
+
+K864 (fair spinlock), K865 (private futex fast path), K866 (interactivity:
+EEVDF-like fairness, front-app boost), K867 (topology, affinity,
+real-time class, priority inheritance). The reviews found the core sound:
+the run-queue lock handed across the switch, the wake/on_cpu protocol,
+the idle loop's check-then-halt, tickless arming, the mutex handoff, the
+semaphore and rwsem, the futex relock after a requeue, the seqlocks.
+
+### Low
+
+K868 collects the small items (one batch).
+
+### Wrong or harmless
+
+- My own first read flagged `spinlock_timeout_parse` as never storing its
+  value: wrong (my filter hid the line).
+- Mutex owner ABA (concurrency review 5): harmless, needs another bug first.
+- thread_set_priority against a steal: true but harmless (no queue weight
+  goes wrong).
+

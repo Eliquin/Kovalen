@@ -314,3 +314,27 @@ certain race test: "assertion failed: was > 0"; with random timing
 alone the churn test did not hit that window in 3 runs, hence the
 test-only switch that brings a page back at once).
 
+### Outside review of src/mm (owner, 28 December 2026)
+
+| Point | Verdict |
+|---|---|
+| P1 compressed_free zeroes with an unchecked length; decode doesn't check header geometry | true (reached only by memory damage or a kernel bug); K854 |
+| P2 pmm_alloc_pages_below ignores the last partial bitmap word | true but harmless today (the 32-bit DMA limit is aligned); K855 |
+| Keep auditing address-space teardown, TLB shootdown, deferred frees and parked pages together | agreed; K841-K843 and the next concurrency pass |
+| Measure the cost of always-on heap checks | agreed; part of the next mm bench pass |
+| Hardware validation | open: the Legion check |
+
+### The full test before the merge (28 December 2026)
+
+`make test` on 529f751: plain kernel 1743/1745. Both failures were my K835
+tests assuming pid 1 (accountk) is alive; an earlier test in a full run
+restarts accountk. Fixed (they now pick a live service or someone else's
+program) and rerun 2/2 after the account-service test. The rest of
+`make test` then ran from the IOMMU part on: IOMMU 723/724 (a USB
+twin-stick reattach test, a timing flake: 3/3 on rerun), the licence
+check failed (LZ4 missing from its list: fixed, passes), then host
+checks, Secure Boot, boot policy 18/18, boot stages 13/13, recovery,
+boot menu, GPT stick, secure screen, hardware faults, service kill,
+scrollback, battery, Rust and C# checks, the quick fuzzers, early fault,
+no-AML 311/311 and C# 20/20 all passed. QEMU only.
+

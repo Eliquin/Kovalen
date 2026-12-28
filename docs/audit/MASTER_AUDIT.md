@@ -29,6 +29,9 @@ the audit's.
 3. Every claim checked against the code. Verdicts: **confirmed**, **true but
    harmless**, **already fixed**, **wrong**. Unconfirmed ideas stay marked as
    hypotheses.
+   Each folder is also read for a server (owner, 28 December 2026; K869):
+   what it needs to run with no desktop, unattended, administered from
+   afar - headless start, serial console, restarts, logs, limits.
 4. The owner reviews the confirmed findings and chooses what is fixed now.
 5. Each fix gets a test that fails without it; speed work is measured before
    and after (`make bench`, `tools/bench_ab.sh`).
