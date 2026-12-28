@@ -23,6 +23,7 @@
 #include "abi/syscall.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
+#include "sched/rgroup.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -343,6 +344,77 @@ KTEST(process_one_out_of_ram_waits_for_memory_and_is_never_ended)
     KCHECK(waited);                     /* not ended while RAM was short */
     KCHECK(ended);
     KCHECK_EQ(oom_init_code, 0);        /* and then it finished normally */
+}
+
+/*
+ * Review of MM-4: process 1 held back by its OWN group's limit (its page
+ * tables can't be promised) waits without ending anyone - ending other
+ * programs frees nothing it may use. Here a bystander of the same account,
+ * bigger and outside the group, must survive the wait; once the limit is
+ * lifted process 1 finishes normally.
+ */
+KTEST(process_one_at_its_own_limit_waits_and_ends_nobody)
+{
+    const char *go = "/tmp/maptest-go";
+    vfs_unlink(go);
+    oom_init_ended = false;
+    oom_init_code = 12345;
+    struct rgroup *g = rgroup_create("init limit test");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    const char *hold_argv[] = { "maptest", "hold", "24" };
+    struct process *bystander = start(hold_argv, 3);
+    process_init_test_hook(oom_init_hook);
+    const char *argv[] = { "maptest", "oom", "16", go };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int spawned = process_spawn_grouped("maptest", argv, 4, NULL, "/", SPAWN_INIT, &user,
+                                        NULL, NULL, g, &p);
+    uint64_t deadline = timer_deadline_ms(20000);
+    while (spawned == 0 && bystander != NULL &&
+           (__atomic_load_n(&p->committed_pages, __ATOMIC_RELAXED) < 4096 ||
+            __atomic_load_n(&bystander->private_pages, __ATOMIC_RELAXED) < 6144) &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    bool ready = spawned == 0 && bystander != NULL && p->committed_pages >= 4096 &&
+                 bystander->private_pages >= 6144;
+    /* Exactly what the group holds now: the 16 MiB's new tables can't be. */
+    struct rgroup_stats gs;
+    rgroup_get_stats(g, &gs);
+    int limited = rgroup_set_memory_limit(g, gs.committed_pages);
+    struct vfs_file *f = NULL;
+    int opened = ready ? vfs_open(go, FILE_WRITE | FILE_CREATE, &f) : -1;
+    if (opened == 0)
+        vfs_close(f);
+    thread_sleep_ms(1500);
+    bool waited = !__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    int code = 0;
+    bool bystander_alive = bystander != NULL &&
+                           process_wait(bystander, &code, false, timer_deadline_ms(1)) < 0;
+    rgroup_set_memory_limit(g, 0);
+    deadline = timer_deadline_ms(30000);
+    while (!__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE) && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool ended = __atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    if (spawned == 0) {
+        process_wait(p, &code, false, timer_deadline_ms(10000));
+        process_release(p);
+    }
+    process_init_test_hook(NULL);
+    if (bystander != NULL) {
+        process_kill(bystander);
+        finish(bystander, 10000);
+    }
+    rgroup_put(g);
+    vfs_unlink(go);
+    KCHECK(ready);
+    KCHECK_EQ(limited, 0);
+    KCHECK_EQ(opened, 0);
+    KCHECK(waited);                     /* held at its limit, not ended */
+    KCHECK(bystander_alive);            /* and nobody was ended for it */
+    KCHECK(ended);
+    KCHECK_EQ(oom_init_code, 0);        /* then it finished normally */
 }
 
 /*
@@ -856,6 +928,56 @@ KTEST(making_room_never_evicts_the_page_being_copied)
     KCHECK_EQ(alone, -ENOMEM);          /* ... but never the held one */
     KCHECK_EQ(after_alone, 1);
     KCHECK(still_right);
+}
+
+/*
+ * Review of MM-1: pages clean in the cache but written through a shared
+ * mapping (the page tables alone know) are still candidates for the
+ * write-back: making room must write one and evict it, not give up with
+ * -ENOMEM while the cache is full of them.
+ */
+KTEST(making_room_writes_back_pages_dirty_only_in_a_mapping)
+{
+    mem_drop_caches();
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *go = "/tmp/maptest-shared-go";
+    vfs_unlink(go);
+    const char *argv[] = { "maptest", "write-shared", CACHE_FILE, "64", go };
+    struct process *p = start(argv, 5);
+    uint64_t deadline = timer_deadline_ms(20000);
+    while (p != NULL && !file_exists(go) && timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    bool written = p != NULL && file_exists(go);
+    struct page_cache *pc = NULL;
+    int got = page_cache_get(f, &pc);
+    size_t before = got == 0 ? page_cache_resident(pc) : 0;
+    int made = written ? page_cache_make_room_keeping_for_tests(f, 0) : -1;
+    size_t after = got == 0 ? page_cache_resident(pc) : 0;
+    if (got == 0)
+        page_cache_put(pc);
+    if (p != NULL) {
+        process_kill(p);
+        finish(p, 10000);
+    }
+    /* Every page holds the program's byte, the written-back one too. */
+    bool kept = true;
+    for (size_t n = 0; n < CACHE_PAGES && kept; n++) {
+        uint8_t byte = 0;
+        kept = vfs_pread(f, n * PAGE_SIZE, &byte, 1) == 1 && byte == 0x5A;
+    }
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    vfs_unlink(go);
+    mem_drop_caches();
+    KCHECK(written);
+    KCHECK_EQ(got, 0);
+    KCHECK_EQ(before, CACHE_PAGES);
+    KCHECK_EQ(made, 0);                 /* -ENOMEM before the fix */
+    KCHECK_EQ(after, CACHE_PAGES - 1);
+    KCHECK(kept);
 }
 
 /*

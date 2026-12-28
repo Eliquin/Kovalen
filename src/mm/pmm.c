@@ -423,7 +423,8 @@ uint64_t pmm_reclaim(void)
          * (page_status_unlocked). */
         __atomic_store_n(&layout.regions[i].waiting, false, __ATOMIC_RELEASE);
     }
-    total_pages += reclaimed;
+    /* Atomic: pmm_total_pages reads it without the lock. */
+    __atomic_store_n(&total_pages, total_pages + reclaimed, __ATOMIC_RELAXED);
     free_pages += reclaimed;
     waiting_pages = 0;
 
@@ -1158,7 +1159,7 @@ uint64_t pmm_free_pages_now(void)
 
 uint64_t pmm_total_pages(void)
 {
-    return total_pages;
+    return __atomic_load_n(&total_pages, __ATOMIC_RELAXED);
 }
 
 void pmm_get_stats(struct pmm_stats *stats)

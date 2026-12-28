@@ -315,11 +315,23 @@ static uint64_t table_pages;
  * the program makes it again when it touches the range. */
 static uint64_t user_table_pages;
 
-static phys_addr_t table_alloc(struct address_space *owner, bool user)
+/* A table page, or PHYS_NULL with *error set (if not NULL): -ENOMEM (no
+ * RAM, or the machine can't promise it), -EDQUOT (the account's own
+ * limit refused it: its process's or its group's). */
+static phys_addr_t table_alloc(struct address_space *owner, bool user, int *error)
 {
     struct vmm_table_account *account = user ? owner->account : NULL;
-    if (account != NULL && account->charge(account) < 0)
-        return PHYS_NULL;               /* its account can't pay: -ENOMEM */
+    if (account != NULL) {
+        int err = account->charge(account);
+        if (err < 0) {
+            KASSERT(err == -ENOMEM || err == -EDQUOT);
+            if (error != NULL)
+                *error = err;
+            return PHYS_NULL;
+        }
+    }
+    if (error != NULL)
+        *error = -ENOMEM;
     phys_addr_t pa = pmm_alloc_page_zeroed();
     if (pa != PHYS_NULL) {
         __atomic_add_fetch(&table_pages, 1, __ATOMIC_RELAXED);
@@ -401,10 +413,11 @@ static int walk(struct address_space *owner, uintptr_t va, int depth, bool creat
             if (level == 0 && in_upper_half(va) && kernel_pml4_fixed)
                 panic("vmm: new kernel PML4 entry for %p after boot", (void *)va);
 
-            phys_addr_t new_table = table_alloc(owner, !in_upper_half(va));
+            int table_error;
+            phys_addr_t new_table = table_alloc(owner, !in_upper_half(va), &table_error);
             if (new_table == PHYS_NULL) {
                 remove_created_tables(&created, va, owner);
-                return -ENOMEM;
+                return table_error;
             }
             /*
              * Intermediate entries are permissive (present + writable,
@@ -1018,7 +1031,7 @@ struct address_space *vmm_space_create(void)
     struct address_space *space = kzalloc(sizeof *space);
     if (space == NULL)
         return NULL;
-    space->pml4 = table_alloc(space, true);      /* (no account yet: not charged) */
+    space->pml4 = table_alloc(space, true, NULL);      /* (no account yet: not charged) */
     if (space->pml4 == PHYS_NULL) {
         kfree(space);
         return NULL;
@@ -2096,7 +2109,7 @@ void vmm_init(void)
         klog_warn("CPU: no NX - data and stacks are executable, W^X is off");
 
     /* 2. An empty top-level table. */
-    kernel_space.pml4 = table_alloc(&kernel_space, false);
+    kernel_space.pml4 = table_alloc(&kernel_space, false, NULL);
     if (kernel_space.pml4 == PHYS_NULL)
         panic("vmm: no memory for the kernel page table");
 

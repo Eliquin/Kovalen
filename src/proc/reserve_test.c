@@ -482,6 +482,7 @@ KTEST(page_tables_are_charged_to_the_program_and_its_group)
     size_t t0 = __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
     struct rgroup_stats gs0, gs1, gs2;
     rgroup_get_stats(g, &gs0);
+    uint64_t u0 = user_memory_promised_pages();
     int mapped = 0, touched = 0;
     for (int i = 0; i < 32; i++) {
         if (map_at(p, AREA + (uintptr_t)i * gib, 1, MEMORY_READ | MEMORY_WRITE,
@@ -491,6 +492,9 @@ KTEST(page_tables_are_charged_to_the_program_and_its_group)
             touched++;
     }
     size_t t1 = __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+    /* Touched pages and their tables are held, not promised-but-unbacked:
+     * counted as both they would take promise room twice. */
+    uint64_t u1 = user_memory_promised_pages();
     rgroup_get_stats(g, &gs1);
 
     /* One page left under the group's limit: the next mapping's page is
@@ -517,7 +521,10 @@ KTEST(page_tables_are_charged_to_the_program_and_its_group)
     /* The group holds the 32 pages and every table. */
     KCHECK_EQ(gs1.committed_pages, gs0.committed_pages + 32 + (t1 - t0));
     KCHECK_EQ(last_mapped, 0);
-    KCHECK_EQ(last_touched, -ENOMEM);
+    KCHECK(u1 < u0 + 32);                       /* the tables are backed (64+ if not) */
+    /* The group's limit, not the machine's RAM: -EDQUOT, so only this
+     * program could be ended, never another to make room. */
+    KCHECK_EQ(last_touched, -EDQUOT);
     KCHECK_EQ(t_refused, t1);                    /* the refused tables went back */
     KCHECK_EQ(t2, t0);                           /* unmapped: all given back */
     KCHECK_EQ(gs2.committed_pages, gs0.committed_pages);

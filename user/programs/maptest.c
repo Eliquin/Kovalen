@@ -17,6 +17,11 @@
  *                             EXIT_OUT_OF_MEMORY)
  *   maptest hold MIB          maps MIB MiB, touches every page, then sleeps
  *                             (the big program out-of-memory should end)
+ *   maptest write-shared FILE PAGES GO
+ *                             maps PAGES pages of FILE shared and writable,
+ *                             writes 0x5A at the start of each page, makes
+ *                             the file GO, then sleeps (the page cache sees
+ *                             the writes only in the page tables)
  *   maptest on-touch MIB      maps MIB MiB promised on touch
  *                             (MEMORY_ON_TOUCH, K586) and writes every page;
  *                             exit 0 if all were promised (the kernel test
@@ -476,6 +481,28 @@ static int hold(const char *mib_text)
         sleep_ms(1000);                         /* until it is ended */
 }
 
+static int write_shared(const char *path, const char *pages_text, const char *go)
+{
+    size_t length = (size_t)number(pages_text) * PAGE;
+    int h = file_open(path, FILE_READ | FILE_WRITE);
+    if (h < 0)
+        return 2;
+    int err;
+    volatile uint8_t *p = memory_map_ex(NULL, length, MEMORY_READ | MEMORY_WRITE,
+                                        MEMORY_SHARED, h, 0, &err);
+    handle_close(h);                            /* the mapping keeps it open */
+    if (p == NULL)
+        return 3;
+    for (size_t at = 0; at < length; at += PAGE)
+        p[at] = 0x5A;
+    int g = file_open(go, FILE_WRITE | FILE_CREATE);
+    if (g < 0)
+        return 4;
+    handle_close(g);
+    for (;;)
+        sleep_ms(1000);                         /* until it is ended */
+}
+
 /* MIB MiB promised on touch, written by the program itself or (`by_read`)
  * by the kernel, reading a 64 KiB file into it piece by piece. */
 static int on_touch(const char *mib_text, bool by_read)
@@ -826,6 +853,8 @@ int main(int argc, char **argv)
         return out_of_memory(argv[2], argv[3]);
     if (strcmp(mode, "hold") == 0 && argc > 2)
         return hold(argv[2]);
+    if (strcmp(mode, "write-shared") == 0 && argc > 4)
+        return write_shared(argv[2], argv[3], argv[4]);
     if (strcmp(mode, "on-touch") == 0 && argc > 2)
         return on_touch(argv[2], false);
     if (strcmp(mode, "on-touch-read") == 0 && argc > 2)

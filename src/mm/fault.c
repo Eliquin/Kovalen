@@ -79,11 +79,14 @@
 /*
  * Process 1 out of memory in its own code (audit MM-4). It can't be
  * ended - that stops the kernel - and there is no system call to fail.
- * So it waits: each round the biggest program its account may end is
- * ended (never process 1 itself, never the security service: the picker's
- * rules), then the touch is tried again, until RAM comes back. The kernel
- * stays up whatever happens; the log says why process 1 is waiting, at
- * most once every 10 seconds.
+ * So it waits, and tries the touch again every 50 ms. Only when the
+ * machine is short of RAM (-ENOMEM) is the biggest program its account
+ * may end ended each round (never process 1 itself, never the security
+ * service: the picker's rules). When its own limit refused (-EDQUOT: its
+ * process limit or its group's), ending others frees nothing it may use,
+ * so nobody is ended: it waits until its own memory shrinks or the limit
+ * is raised (review of MM-4). The kernel stays up whatever happens; the
+ * log says why process 1 is waiting, at most once every 10 seconds.
  */
 static int init_waits_for_memory(struct process *p, uint64_t address, bool write, bool fetch,
                                  int err)
@@ -93,12 +96,14 @@ static int init_waits_for_memory(struct process *p, uint64_t address, bool write
     while (err == -ENOMEM || err == -EDQUOT) {
         uint64_t now = timer_uptime_ms();
         if (logged_ms == 0 || now - logged_ms >= 10000) {
-            kprintf("\n[process 1 '%s': no RAM for its page at %p; it waits for memory "
+            kprintf("\n[process 1 '%s': %s for its page at %p; it waits for memory "
                     "(%u tries so far) - process 1 is never ended]\n", p->name,
+                    err == -EDQUOT ? "its own memory limit (or its group's) leaves no room"
+                                   : "no RAM",
                     (void *)address, rounds);
             logged_ms = now != 0 ? now : 1;
         }
-        struct process *victim = process_pick_out_of_memory_victim(p);
+        struct process *victim = err == -ENOMEM ? process_pick_out_of_memory_victim(p) : NULL;
         if (victim != NULL) {
             if (victim != p) {
                 kprintf("\n[out of memory: ending process %ld '%s', the biggest, so that "

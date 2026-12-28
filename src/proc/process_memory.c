@@ -81,6 +81,7 @@
 #include "proc/shm.h"
 #include "abi/memory.h"
 #include "fs/vfs.h"
+#include "sched/rgroup.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
@@ -483,12 +484,16 @@ static void destroy_region(struct process *p, struct vm_region *r)
 /* ------------------------------------------------- page tables (MM-3) -- */
 
 /*
- * A page table for this process: promised as its memory is (the machine's
- * total and its resource group's limit, mm/user_memory.h), never from the
- * kernel's reserve, and at most the process's memory limit in all. This
- * runs with the space's lock held and interrupts off, so nothing can be
- * reclaimed here: short of RAM the mapping fails with -ENOMEM and the
- * fault's out-of-memory handling takes over, as for a page of memory.
+ * A page table for this process: promised as its memory is (its group's
+ * limit and the machine's total, mm/user_memory.h), backed at once (its
+ * frame is taken right after), never from the kernel's reserve, and at
+ * most the process's memory limit in all. This runs with the space's lock
+ * held and interrupts off, so nothing can be reclaimed here. The two
+ * refusals differ (review of MM-3): the process's own limit or its
+ * group's is -EDQUOT - ending another program would not help, so the
+ * fault ends only this one, as for a refused promise on touch; the
+ * machine short of RAM or of promise room is -ENOMEM, and the fault's
+ * out-of-memory handling takes over, as for a page of memory.
  */
 static int charge_table(struct vmm_table_account *account)
 {
@@ -499,13 +504,23 @@ static int charge_table(struct vmm_table_account *account)
     size_t limit = process_memory_limit_pages();
     if (__atomic_add_fetch(&p->table_pages, 1, __ATOMIC_RELAXED) > limit) {
         __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
-        return -ENOMEM;
+        return -EDQUOT;
+    }
+    if (p->rgroup != NULL && rgroup_commit(p->rgroup, 1) < 0) {
+        __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
+        return -EDQUOT;
     }
     size_t one = 0;                     /* the process's count is ours, above */
-    if (user_memory_commit(p->rgroup, &one, limit, 1) < 0) {
+    if (user_memory_commit(NULL, &one, limit, 1) < 0) {
+        if (p->rgroup != NULL)
+            rgroup_uncommit(p->rgroup, 1);
         __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
         return -ENOMEM;
     }
+    /* Promised and held: not an unbacked promise (a page of memory is
+     * marked backed the same way when its frame is taken). If the frame
+     * can't be had, uncharge undoes this too. */
+    user_memory_backed(1);
     return 0;
 }
 
@@ -515,6 +530,7 @@ static void uncharge_table(struct vmm_table_account *account, size_t tables)
                                           offsetof(struct process, table_account));
     size_t before = __atomic_fetch_sub(&p->table_pages, tables, __ATOMIC_RELAXED);
     KASSERT(before >= tables);
+    user_memory_backed(-(int64_t)tables);
     size_t count = tables;
     user_memory_uncommit(p->rgroup, &count, tables);
 }

@@ -41,10 +41,13 @@
  * outside every limit (its own, its resource group's, the machine's
  * promises, the kernel's reserve). Now each table of a user half is
  * charged to the account set on its space when made, and given back when
- * freed. charge runs with the space's lock held and interrupts off,
- * uncharge after it is dropped (or with nothing held): neither may sleep
- * or allocate, and they may run on two CPUs at once (atomic counts). A
- * refused charge fails the mapping with -ENOMEM.
+ * freed. Both may run with the space's lock held and interrupts off (a
+ * failed walk gives back the tables it made before unlocking): neither
+ * may sleep, allocate or take a lock, and they may run on two CPUs at once
+ * (atomic counts). charge returns 0, -ENOMEM (the machine can't promise
+ * or hold it: the fault's out-of-memory handling may end another program)
+ * or -EDQUOT (the account's own limit: only the program that touched it
+ * is ended, as for a refused promise on touch); the mapping fails with it.
  */
 struct vmm_table_account {
     int  (*charge)(struct vmm_table_account *account);
@@ -89,7 +92,8 @@ struct address_space *vmm_kernel_space(void);
  * Returns 0, -EINVAL (bad space, unaligned/non-canonical address, illegal
  * flags, user page in the kernel half or the other way round), -EPERM
  * (frozen kernel address), -EEXIST (already mapped, or inside a huge
- * page), or -ENOMEM (no memory for a new page table). On failure nothing
+ * page), -ENOMEM (no memory for a new page table) or -EDQUOT (the
+ * space's account refused a new table: its own limit). On failure nothing
  * has changed: page tables created on the way are freed again.
  */
 int vmm_map_page(struct address_space *space, uintptr_t va, phys_addr_t pa,

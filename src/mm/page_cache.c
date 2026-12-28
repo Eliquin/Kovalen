@@ -376,8 +376,14 @@ static int make_room(struct page_cache *pc, const struct cache_page *keep)
         if (cp == keep)
             continue;
         if (!cp->dirty) {
+            /* -EBUSY: clean here but written through a mapping (evict
+             * found it dirty while unmapping it) - a candidate for the
+             * write-back below, as the old code's oldest page was
+             * (review of MM-1). */
             if (evict(pc, cp, false) == 0)
                 return 0;
+            if (cp->dirty && oldest_dirty == NULL)
+                oldest_dirty = cp;
         } else if (oldest_dirty == NULL) {
             oldest_dirty = cp;
         }

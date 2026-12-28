@@ -239,3 +239,53 @@ debt row K829.
 `page_cache_reclaim` evicts mapped pages one by one under `registry_lock`,
 one TLB shootdown each; every file read waits. Verdict: confirmed
 (performance) [S]. Status: debt row K830.
+
+### Review of the fixes (fresh agent, 28 December 2026)
+
+A fresh agent that had not seen the plan reviewed `git diff d790b6d..HEAD
+-- src`. Each claim was checked against the code. All six are true; all
+fixed on wip/audit-mm.
+
+- **MMR-1 (high): the table charge's refusal was always -ENOMEM.** When a
+  group's limit or the process's own limit refused a table, the fault
+  treated it as the machine being out of RAM. It ended the biggest program
+  of the account, inside the group or not; for root, any program. So an
+  agent held in a group could end the person's other programs. Fixed:
+  `charge_table` returns -EDQUOT for the process's or group's limit and
+  -ENOMEM only for the machine. `table_alloc` and `walk` pass the code on,
+  and the fault ends only the toucher, as for a refused promise on touch.
+  Test: `page_tables_are_charged_to_the_program_and_its_group` now expects
+  -EDQUOT.
+- **MMR-2 (medium): process 1's wait ended programs even at its own
+  limit.** Ending them frees nothing process 1 may use, so in the worst
+  case the session would be emptied one program every 50 ms. Fixed: only
+  -ENOMEM ends a victim; at -EDQUOT it waits, and the log says why. Test:
+  `process_one_at_its_own_limit_waits_and_ends_nobody` (a bigger bystander
+  of the same account survives).
+- **MMR-3 (medium): a table took two pages of promise room.** It was
+  promised but never marked backed, while its frame also lowered the
+  takeable RAM. Fixed: `user_memory_backed(+1/-1)` in charge and uncharge.
+  Test: the table test checks that the unbacked promises don't grow with
+  the tables.
+- **MMR-4 (low-medium): MM-1's `make_room` could give up with -ENOMEM.**
+  This happened when every page was clean in the cache but written
+  through a mapping (only the page tables knew); the old code wrote one
+  back. Fixed: a page that turns out dirty while being evicted becomes the
+  write-back candidate. Test: `making_room_writes_back_pages_dirty_only_in_a_mapping`
+  (new `maptest write-shared` mode).
+- **MMR-5 (low): `pmm_total_pages()` was read without an atomic load,**
+  and its comment said "fixed after pmm_init" although the boot regions
+  grow it once. Fixed: atomic store and load; the comment is corrected.
+  No test: a formal race with no visible effect on x86.
+- **MMR-6 (low): vmm.h said uncharge runs after the lock is dropped.** A
+  failed walk gives tables back with the lock held. Fixed: the contract
+  now says both may run under the lock and must not sleep, allocate or
+  lock. Doc only.
+
+The review also named tests that would not catch their bug. The reserve
+and on-touch expectations had built in MMR-3's double count (fixed with
+it). The MM-2 hook shows the order, not the old interleaving failing (kept
+as it is: the mutation check panicked, so it does catch the old order).
+`process_handle_fault`, not the full fault path, is what the table test
+calls (the fault path's split on -ENOMEM/-EDQUOT is a two-line branch;
+the init test covers it from ring 3).

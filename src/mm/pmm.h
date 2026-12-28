@@ -236,7 +236,8 @@ void pmm_get_stats(struct pmm_stats *stats);
  * number keep pmm_get_stats.
  */
 uint64_t pmm_free_pages_now(void);
-/* Pages the allocator manages (fixed after pmm_init). */
+/* Pages the allocator manages: set by pmm_init, grown once when the
+ * boot-time regions are given back, never shrunk. Lock-free. */
 uint64_t pmm_total_pages(void);
 
 /*
