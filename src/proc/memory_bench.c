@@ -19,8 +19,11 @@
  *                               in order, nothing of it cached (the
  *                               cache emptied first, which each sample
  *                               pays too): K832's read-ahead
- *     file_walk_cached          the same, every page cached: K832's
- *                               fault-around (one fault per 16 pages)
+ *     file_walk_cached          the same, every page cached (a second
+ *                               mapping, read through once, keeps the
+ *                               cache alive, as another program using a
+ *                               library does): K832's fault-around (one
+ *                               fault per 16 pages)
  *     file_map_unmap            the walk's map and unmap alone, nothing
  *                               touched: what the two walks cost besides
  *                               their faults
@@ -244,7 +247,20 @@ KBENCH(mm_fault)
         walk.cold = true;
         kbench_time(kb, "file_walk_cold", file_walk, &walk);
         walk.cold = false;
-        kbench_time(kb, "file_walk_cached", file_walk, &walk);
+        struct memory_map_request hold = {
+            .address = 0, .length = WALK_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+            .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+        };
+        uintptr_t held = 0;
+        int err = process_map(b.p, &hold, walk.f, RIGHT_READ, &held);
+        for (uint64_t k = 0; err == 0 && k < WALK_PAGES; k++)
+            err = process_handle_fault(b.p, held + k * PAGE_SIZE, false, false);
+        if (err < 0)
+            kbench_fail(kb, "the walk file could not be cached");
+        else
+            kbench_time(kb, "file_walk_cached", file_walk, &walk);
+        if (held != 0)
+            process_unmap_range(b.p, held, WALK_PAGES * PAGE_SIZE);
         walk.touch = false;
         kbench_time(kb, "file_map_unmap", file_walk, &walk);
         vfs_close(walk.f);
