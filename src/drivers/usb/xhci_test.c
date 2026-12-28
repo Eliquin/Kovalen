@@ -843,7 +843,7 @@ static bool picture_is(struct kobject *stream, const struct camera_frame *fr, ui
     bool same = true;
     for (uint32_t k = 0; k < fr->bytes && same; k += 997) {
         uint64_t at = (uint64_t)fr->offset + k;
-        const uint8_t *page = phys_to_virt(shm->frames[at / 4096]);
+        const uint8_t *page = phys_to_virt(shm_page_if_present(shm, at / 4096));
         same = page[at % 4096] == (uint8_t)(k * 7 + pattern);
     }
     kobject_put(object);

@@ -185,8 +185,16 @@ int  page_cache_sync_except(bool (*skip)(const struct filesystem *fs));
 void page_cache_attach(struct page_cache *pc, struct vm_region *r, struct vfs_file *writer);
 /* The region (all of its pages unmapped already) no longer uses it. */
 void page_cache_detach(struct page_cache *pc, struct vm_region *r);
-/* A region was split: `piece` (its new second half) uses the cache too. */
-void page_cache_attach_piece(struct page_cache *pc, struct vm_region *piece);
+/* A region is cut: r keeps its first `lower` pages and `piece` (its new
+ * second half, which holds its own reference) uses the cache too. The
+ * cut and the attach are one step for the cache (audit MM-2). */
+void page_cache_split_region(struct page_cache *pc, struct vm_region *r, size_t lower,
+                             struct vm_region *piece);
+/* Two regions become one: r grows by next's pages and next (all of its
+ * pages now covered by r) leaves the cache's list, in one step. The
+ * caller then drops next's reference. */
+void page_cache_merge_regions(struct page_cache *pc, struct vm_region *r,
+                              struct vm_region *next);
 /*
  * A fault at user page `va` of r (the access is allowed by r's
  * protection): map the cache page (shared, or read-only for private), or
@@ -194,6 +202,13 @@ void page_cache_attach_piece(struct page_cache *pc, struct vm_region *piece);
  * (past the end of the file), -ENOMEM, -EIO.
  */
 int  page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, bool write);
+/* For a fault that lets go of its process's memory lock while the disk is
+ * read (K831): is page `index` cached now (a hint - it may go at once)?
+ * And read it into the cache: 0, or -EIO / -ENOMEM / -EFAULT (past the
+ * end) - the fault that follows meets the same answer and gives it. The
+ * caller holds a reference to pc. */
+bool page_cache_has(struct page_cache *pc, uint64_t index);
+int  page_cache_fill(struct page_cache *pc, uint64_t index);
 /* Remove r's pages in [va, va + pages * 4096): cache pages lose a mapping
  * (a shared region's changes are noted and written back), private copies
  * are freed. 0, or -EIO if the write-back failed (the pages are unmapped
@@ -209,10 +224,17 @@ int  page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t
 /* Give back up to `want` clean pages from caches whose lock is free right
  * now. Returns how many were freed. */
 size_t page_cache_reclaim(size_t want);
+/* The same, but mapped pages are taken whether a program used them lately
+ * or not (K845): the last step before a program is warned or ended. */
+size_t page_cache_reclaim_hard(size_t want);
 /* The same, for a caller that may hold any lock: only TRIES the list's
  * lock too, and leaves pages a program maps alone (mm/reclaim.h,
  * RECLAIM_TRY). */
 size_t page_cache_shrink(size_t want);
+/* The same as page_cache_reclaim, but pages a program maps stay (the
+ * background reclaim, mm/reclaim.h: it must not take a running program's
+ * code to keep free memory above a mark). */
+size_t page_cache_reclaim_unmapped(size_t want);
 /* Pages held by all caches, and of those the ones known to be clean. */
 size_t page_cache_pages(void);
 size_t page_cache_clean_pages(void);
@@ -225,6 +247,17 @@ size_t page_cache_idle_count(const struct filesystem *fs);
 size_t page_cache_idle_pages(const struct filesystem *fs);
 /* Set the per-file limit (0: back to PAGE_CACHE_FILE_MAX_PAGES). */
 void page_cache_set_file_limit_for_tests(size_t pages);
+/* Tests only (K825): `hook` runs where a new cache reads its file's size;
+ * a negative result stands for that read failing. NULL: none. */
+void page_cache_set_size_hook_for_tests(int (*hook)(void));
+/* Tests: what a page read from the file system returns is the hook's
+ * answer (given the frame and what was read); NULL to stop. */
+void page_cache_set_read_hook_for_tests(long (*hook)(void *frame_bytes, long read));
+/* Audit MM-1: make room in the file's cache while holding page `index`,
+ * as a copy-on-write fault does. 0 if another page went, -ENOMEM if
+ * nothing else could go, -EFAULT if the held page was evicted (the bug),
+ * -ENOENT if the file or page is not cached. */
+int page_cache_make_room_keeping_for_tests(struct vfs_file *file, uint64_t index);
 /* Set the idle caches' budget in pages (0: back to the default; trimmed
  * at once). */
 void page_cache_set_idle_budget_for_tests(size_t pages);

@@ -10,6 +10,12 @@
  *               the paging features (STATS_MEMORY_MAP)
  *   mem check   root: the page allocator's and the heap's own data walked
  *               for damage, read-only (STATS_MEMORY_CHECK)
+ *   mem strict on|off
+ *               root: strict memory promises (MEMORY_POLICY, K851,
+ *               docs/COMPRESSED_MEMORY.md): with it on, the RAM that
+ *               compression saves is not promised to programs
+ *
+ * Compressed memory (STATS_COMPRESSED, K851) is shown with the rest.
  */
 #include "command.h"
 #include "lib/errno.h"
@@ -17,10 +23,11 @@
 
 static struct command c = {
     .name = "mem",
-    .usage = "mem [map | check]",
+    .usage = "mem [map | check | strict on|off]",
     .about = "Shows how the memory is used, and each program's share ('ps' shows the\n"
              "programs in detail). Root: 'map' the physical memory map, 'check' the\n"
-             "kernel's allocators checked for damage.",
+             "kernel's allocators checked for damage, 'strict on' promises programs\n"
+             "only real RAM (not what compression saves), 'strict off' the default.",
     .options = COMMAND_JSON,
 };
 
@@ -126,6 +133,35 @@ static int show_memory_check(void)
     return end != 0 ? end : (m.pages_ok && m.heap_ok ? 0 : 1);
 }
 
+/* A program's compressed bytes, 0 if none or unknown. */
+static uint64_t compressed_of(const struct stats_compressed *z, int zerr, int64_t pid)
+{
+    if (zerr < 0)
+        return 0;
+    for (uint32_t i = 0; i < z->processes && i < STATS_COMPRESSED_PROCESSES; i++)
+        if (z->process[i].pid == pid)
+            return z->process[i].bytes;
+    return 0;
+}
+
+/* `mem strict on|off` (root). */
+static int set_strict(const char *value)
+{
+    int on = strcmp(value, "on") == 0 ? 1 : strcmp(value, "off") == 0 ? 0 : -1;
+    if (on < 0)
+        return command_usage(&c, "strict takes on or off, not %s", value);
+    int err = memory_set_strict(on);
+    if (err == -EPERM)
+        command_error(&c, err, "only root may change it ('sudo mem strict %s')", value);
+    else if (err < 0)
+        command_error(&c, err, "can't change it: %s", error_name(err));
+    else if (c.json)
+        json_bool(&c, "strict", on == 1);
+    else
+        command_print(&c, "Strict memory promises: %s\n", on ? "on" : "off");
+    return command_end(&c);
+}
+
 static int selftest(void)
 {
     int failures = 0;
@@ -153,6 +189,18 @@ static int selftest(void)
                                        command_contains(out, "no-execute protection: on")
                                  : r == 1 && command_contains(out, "only root"),
                   "map: the regions (root), or refused");
+    const char *strict_bad[] = { "mem", "strict", "maybe" };
+    COMMAND_CHECK(failures, command_run_capture(strict_bad, 3, out, sizeof out) != 0,
+                  "strict: on or off only");
+    int was = memory_strict();
+    const char *strict_same[] = { "mem", "strict", was == 1 ? "on" : "off" };
+    r = command_run_capture(strict_same, 3, out, sizeof out);
+    COMMAND_CHECK(failures, root ? r == 0 && command_contains(out, "Strict memory promises")
+                                 : r == 1 && command_contains(out, "only root"),
+                  "strict: set (root), or refused");
+    COMMAND_CHECK(failures, memory_strict() == was, "strict: unchanged");
+    COMMAND_CHECK(failures, command_run_capture(plain, 1, out, sizeof out) == 0 &&
+                            command_contains(out, "Compressed"), "the compressed line");
     const char *map_json[] = { "mem", "--json", "map" };
     if (root)
         COMMAND_CHECK(failures, command_run_capture(map_json, 3, out, sizeof out) == 0 &&
@@ -173,6 +221,8 @@ int main(int argc, char **argv)
         return show_memory_map();
     if (argc == 2 && strcmp(argv[1], "check") == 0)
         return show_memory_check();
+    if (argc == 3 && strcmp(argv[1], "strict") == 0)
+        return set_strict(argv[2]);
     if (argc > 1)
         return command_usage(&c, "no option %s", argv[1]);
     struct memory_stats m;
@@ -181,6 +231,8 @@ int main(int argc, char **argv)
         command_error(&c, err, "the kernel did not say: %s", error_name(err));
         return command_end(&c);
     }
+    static struct stats_compressed z;
+    int zerr = stats_compressed(&z);
     struct process_entry *list = malloc(PROCESS_LIST_MAX * sizeof *list);
     long n = list != NULL ? process_list(list, PROCESS_LIST_MAX) : -ENOMEM;
     if (c.json) {
@@ -199,6 +251,16 @@ int main(int argc, char **argv)
         json_uint(&c, "kernel_heap_used_bytes", m.kernel_heap_used);
         json_uint(&c, "page_tables_bytes", m.page_tables);
         json_uint(&c, "failed_allocations", m.failed_allocations);
+        json_uint(&c, "reclaim_low_bytes", m.reclaim_low);
+        json_uint(&c, "reclaim_high_bytes", m.reclaim_high);
+        json_uint(&c, "reclaimed_background_bytes", m.reclaimed_background);
+        json_uint(&c, "reclaimed_direct_bytes", m.reclaimed_direct);
+        if (zerr == 0) {
+            json_uint(&c, "compressed_bytes", z.pages_bytes);
+            json_uint(&c, "compressed_pool_bytes", z.pool_bytes);
+            json_uint(&c, "compressed_counted_bytes", z.counted_bytes);
+            json_bool(&c, "strict", z.strict != 0);
+        }
         json_array(&c, "programs");
         for (long i = 0; i < n; i++) {
             if (list[i].state != PROCESS_ENTRY_RUNNING)
@@ -207,6 +269,7 @@ int main(int argc, char **argv)
             json_int(&c, "pid", list[i].pid);
             json_string(&c, "name", list[i].name);
             json_uint(&c, "memory_bytes", list[i].memory_bytes);
+            json_uint(&c, "compressed_bytes", compressed_of(&z, zerr, list[i].pid));
             json_end_object(&c);
         }
         json_end_array(&c);
@@ -229,6 +292,21 @@ int main(int argc, char **argv)
         line("Files kept for mapping", m.page_cache, "");
         line("Kernel heap", m.kernel_heap, "");
         line("Page tables", m.page_tables, "");
+        if (m.reclaim_low) {
+            command_size_text(m.reclaim_high, note, sizeof note);
+            char keep[96];
+            snprintf(keep, sizeof keep, "(cache given back up to %s when free goes below)", note);
+            line("Kept free", m.reclaim_low, keep);
+            line("Cache given back early", m.reclaimed_background, "(by the memory keeper)");
+            line("Cache given back late", m.reclaimed_direct, "(inside a request for memory)");
+        }
+        if (zerr == 0) {
+            char pool[24], why[96];
+            command_size_text(z.pool_bytes, pool, sizeof pool);
+            snprintf(why, sizeof why, "(cold program pages, in %s of RAM)", pool);
+            line("Compressed", z.pages_bytes, why);
+            command_print(&c, "Strict memory promises: %s\n", z.strict ? "on" : "off");
+        }
         if (m.failed_allocations)
             command_print(&c, "%lu request(s) for memory were refused since the start.\n",
                           (unsigned long)m.failed_allocations);
@@ -242,6 +320,9 @@ int main(int argc, char **argv)
                 continue;
             command_print(&c, "%s %s %lu KiB", first ? ":" : ",", list[i].name,
                           (unsigned long)(list[i].memory_bytes / 1024));
+            uint64_t packed = compressed_of(&z, zerr, list[i].pid);
+            if (packed)
+                command_print(&c, " (+%lu KiB compressed)", (unsigned long)(packed / 1024));
             first = false;
         }
         command_print(&c, "\n");

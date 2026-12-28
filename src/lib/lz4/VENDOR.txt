@@ -1,0 +1,11 @@
+LZ4 1.10.0 (https://github.com/lz4/lz4, tag v1.10.0), the block format
+library only, unchanged at upstream's lib/ paths minus the folder. BSD
+2-clause (LICENSE.BSD-2-Clause, upstream's lib/LICENSE). Used by
+mm/compressed.c (K851, docs/COMPRESSED_MEMORY.md), built freestanding
+(GNUmakefile: LZ4_FREESTANDING, the kernel's memcpy/memmove/memset).
+tools/fetch_lz4.sh --check verifies these hashes; tools/fetch_lz4.sh
+fetches the files again and refuses any that differ.
+
+9396f7de527bc8435de9c7569fb7998e56545a84b4f3c2d808c0235c01774539  lz4.c
+26b82efc53d1570f3b54eef02e9c4764c1ad374ff03cac04e2ced5ea4d4c552f  lz4.h
+8b58c446121a109ccf32edc094bba3010a3d85e4ee3702950db55e4d3e87736c  LICENSE.BSD-2-Clause

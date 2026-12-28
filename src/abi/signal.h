@@ -271,6 +271,11 @@
 #define SIGALRM     14      /* * a timer (for programs' own use for now)   */
 #define SIGTERM     15      /* * please stop (a task manager's End)        */
 #define SIGCHLD     17      /*   a child ended (ignored by default)        */
+#define SIGMEMORY   23      /*   RAM is short: give back what you can
+                             *   (ignored by default; K835, abi/process.h
+                             *   MEMORY BANDS). A musl program knows the
+                             *   number as SIGURG - Kovalen has no urgent
+                             *   socket data, so it means only this.    */
 #define SIGNAL_MAX  64      /* signals are 1..64; masks are bit (n - 1)    */
 
 #define SIGNAL_BIT(n)   (1ull << ((n) - 1))

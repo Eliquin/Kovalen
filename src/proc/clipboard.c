@@ -60,9 +60,7 @@ static uint64_t held_cap(void)
     uint64_t test = __atomic_load_n(&held_cap_test, __ATOMIC_RELAXED);
     if (test != 0)
         return test;
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.total_pages * PAGE_SIZE / 4;
+    return pmm_total_pages() * PAGE_SIZE / 4;
 }
 
 /* Take room for `bytes` of a new blob; false: no room (-ENOMEM). */

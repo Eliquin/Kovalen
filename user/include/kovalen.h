@@ -644,6 +644,15 @@ static inline int stats_memory(struct memory_stats *out)
 { return (int)syscall3(SYS_STATS, STATS_MEMORY, out, 0); }
 static inline int stats_sched(struct sched_summary *out)
 { return (int)syscall3(SYS_STATS, STATS_SCHED, out, 0); }
+/* Compressed memory, the machine and each program (K851). */
+static inline int stats_compressed(struct stats_compressed *out)
+{ return (int)syscall3(SYS_STATS, STATS_COMPRESSED, out, 0); }
+/* Strict memory promises (abi/memory.h MEMORY_POLICY): 1, 0 or an error;
+ * setting it is root's (Settings > System > Memory). */
+static inline int memory_strict(void)
+{ return (int)syscall3(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_GET, 0); }
+static inline int memory_set_strict(int strict)
+{ return (int)syscall3(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_SET, strict ? 1 : 0); }
 /* -ESRCH: no such program (any more). */
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
@@ -1423,6 +1432,14 @@ static inline int64_t rgroup_spawn(const struct process_spawn_env *request, int 
 { return syscall4(SYS_PROCESS, PROCESS_RGROUP_SPAWN, request, group, out); }
 static inline long rgroup_kill(int group)
 { return syscall2(SYS_PROCESS, PROCESS_RGROUP_KILL, group); }
+/* K835 (abi/process.h, MEMORY BANDS): move program `pid` (0: the
+ * caller) to MEMORY_BAND_APPS or MEMORY_BAND_BACKGROUND - which programs
+ * are ended last when RAM runs out. 0, or -EPERM (another account's, or
+ * a service), -EACCES (an agent asking for APPS), -EINVAL (another
+ * band), -ESRCH (not running). Its band now is in STATS_PROCESS's flags
+ * (PROCESS_DETAIL_BAND_MASK, abi/stats.h). */
+static inline int64_t process_memory_band(int64_t pid, unsigned band)
+{ return syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, pid, band); }
 /* Collect any ended child (pid -1): its pid and *code, -ECHILD (none),
  * -EAGAIN (WAIT_NO_HANG: none ended yet). */
 static inline int64_t wait_any(int *code, unsigned flags)

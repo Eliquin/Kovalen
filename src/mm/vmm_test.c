@@ -7,9 +7,11 @@
  */
 #include <stdint.h>
 #include "mm/vmm.h"
+#include "boot/boot_info.h"
 #include "mm/pmm.h"
 #include "net/firewall.h"
 #include "mm/memory.h"
+#include "mm/fault.h"
 #include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
 #include "arch/x86_64/paging.h"
@@ -368,6 +370,20 @@ KTEST(vmm_refuses_writable_executable_and_unknown_flags)
     KCHECK(vmm_alloc(1, VMM_WRITE | (1u << 30)) == NULL);
     /* vmm_alloc owns its pages: "shared" (not ours) makes no sense there. */
     KCHECK(vmm_alloc(1, VMM_WRITE | VMM_SHARED) == NULL);
+    /* Audit MM-11: its RAM is in the direct map too, writable and write-
+     * back - so never executable (a writable alias of code), uncached or
+     * write-combining (two cache types for one page). Plain RAM works. */
+    KCHECK(vmm_alloc(1, VMM_EXEC) == NULL);
+    KCHECK(vmm_alloc(1, VMM_WRITE | VMM_UNCACHED) == NULL);
+    KCHECK(vmm_alloc(1, VMM_WRITE | VMM_WRITE_COMBINE) == NULL);
+    void *plain = vmm_alloc(1, VMM_WRITE);
+    KCHECK(plain != NULL);
+    vmm_free(plain, 1);
+    /* ...and the kernel image is never mapped again: it has no writable
+     * alias by design (not in the direct map). */
+    const struct boot_info *boot = boot_info();
+    KCHECK(vmm_map_physical(boot->kernel_physical_base, PAGE_SIZE, VMM_WRITE) == NULL);
+    KCHECK(vmm_map_physical(boot->kernel_physical_base + 3 * PAGE_SIZE, 8, 0) == NULL);
     /* Device memory is never executable or for user mode. */
     KCHECK(vmm_map_physical(0xfee00000, 16, VMM_UNCACHED | VMM_EXEC) == NULL);
     KCHECK(vmm_map_physical(0xfee00000, 16, VMM_UNCACHED | VMM_USER) == NULL);
@@ -1097,4 +1113,120 @@ KTEST(vmm_user_tables_are_counted_and_a_live_programs_freed_table_is_no_leak)
     uint64_t u2 = vmm_user_table_pages();
     vmm_space_destroy(space);
     KCHECK(vmm_user_table_pages() < u2);
+}
+
+/*
+ * Audit MM-17: a kernel-mode page fault fills in a program's page only at
+ * the two user-copy instructions. Every other entry of the exception
+ * table (the probes, the MSR writes) is not a copy to or from a program;
+ * before, a fault at any of them went into the program's fault path and
+ * could page in, copy on write or count an out-of-memory against it.
+ */
+extern const uint64_t user_access_instructions[2];
+extern const char cpu_power_msr_write_access[];
+
+KTEST(only_the_user_copy_instructions_may_page_in_from_the_kernel)
+{
+    /* The two are real exception-table entries... */
+    KCHECK(extable_find_fixup(user_access_instructions[0]) != 0);
+    KCHECK(extable_find_fixup(user_access_instructions[1]) != 0);
+    KCHECK(mm_is_user_access_instruction(user_access_instructions[0]));
+    KCHECK(mm_is_user_access_instruction(user_access_instructions[1]));
+    /* ...and another entry, with a fixup of its own, is not one. */
+    KCHECK(extable_find_fixup((uint64_t)cpu_power_msr_write_access) != 0);
+    KCHECK(!mm_is_user_access_instruction((uint64_t)cpu_power_msr_write_access));
+    KCHECK(!mm_is_user_access_instruction(0));
+}
+
+/*
+ * Audit MM-7: a range walk skips upper tables that are missing. Pages put
+ * at the edges a skip could get wrong (each side of a 2 MiB, a 1 GiB and
+ * a 512 GiB boundary, and the first and last page of the range) are all
+ * found by unmap, protect and dirty harvesting over a 600 GiB range, and
+ * nothing outside it is touched; and the walk over that range takes far
+ * less than the 157 million entries it used to look at (seconds).
+ */
+static void count_page(const struct vmm_page_info *info, void *context)
+{
+    (void)info;
+    (*(size_t *)context)++;
+}
+
+KTEST(range_walks_skip_missing_tables_and_miss_no_page)
+{
+    struct address_space *s = vmm_space_create();
+    phys_addr_t frame = pmm_alloc_page();
+    KCHECK(s != NULL && frame != PHYS_NULL);
+    if (s == NULL || frame == PHYS_NULL) {
+        if (s != NULL)
+            vmm_space_destroy(s);
+        if (frame != PHYS_NULL)
+            pmm_free_page(frame);
+        return;
+    }
+    const uintptr_t first = 0x400000ull;                       /* 4 MiB */
+    const size_t pages = (600ull << 30) / PAGE_SIZE;           /* 600 GiB */
+    const uintptr_t at[] = {
+        first,                                                 /* the first page */
+        (2ull << 20) * 5 - PAGE_SIZE, (2ull << 20) * 5,        /* a 2 MiB edge */
+        (1ull << 30) * 3 - PAGE_SIZE, (1ull << 30) * 3,        /* a 1 GiB edge */
+        (512ull << 30) - PAGE_SIZE, (512ull << 30),            /* a 512 GiB edge */
+        first + (pages - 1) * PAGE_SIZE,                       /* the last page */
+    };
+    const size_t n = sizeof at / sizeof at[0];
+    const uintptr_t outside = first + pages * PAGE_SIZE;       /* just past it */
+    bool mapped = true;
+    for (size_t i = 0; i < n; i++)
+        mapped = mapped && vmm_map_page(s, at[i], frame, VMM_USER | VMM_WRITE | VMM_SHARED) == 0;
+    mapped = mapped && vmm_map_page(s, outside, frame, VMM_USER | VMM_WRITE | VMM_SHARED) == 0;
+    KCHECK(mapped);
+
+    /* All there; protect finds each one. (Harvesting walks the same way;
+     * no CPU wrote to them, so it finds no dirty page, only must not
+     * fail or stop early.) */
+    for (size_t i = 0; i < n; i++) {
+        phys_addr_t pa;
+        KCHECK(vmm_query(s, at[i], &pa, NULL) && pa == frame);
+    }
+    KCHECK_EQ(vmm_protect_range(s, first, pages, VMM_USER, VMM_USER), (int64_t)n);
+    size_t harvested = 0;
+    KCHECK_EQ(vmm_harvest_dirty(s, first, pages, count_page, &harvested), 0);
+    KCHECK_EQ(harvested, 0);
+    uint64_t t0 = timer_uptime_ms();
+    int64_t unmapped = vmm_unmap_range(s, first, pages, NULL, NULL);
+    uint64_t took = timer_uptime_ms() - t0;
+    KCHECK_EQ(unmapped, (int64_t)n);
+    for (size_t i = 0; i < n; i++)
+        KCHECK(!vmm_query(s, at[i], NULL, NULL));
+    KCHECK(vmm_query(s, outside, NULL, NULL));                  /* not in the range */
+    KCHECK(took < 500);                                          /* was seconds */
+    KCHECK_EQ(vmm_unmap_range(s, outside, 1, NULL, NULL), 1);
+    vmm_space_destroy(s);
+    pmm_free_page(frame);
+}
+
+/*
+ * K828: the direct map maps an entry's edge page only if all of it is RAM:
+ * a page shared with device registers or the kernel image must not get a
+ * write-back RAM mapping.
+ */
+KTEST(the_direct_map_takes_an_edge_page_only_if_all_of_it_is_ram)
+{
+    const struct boot_memory_region map[] = {
+        { 0x10000, 0x1800, BOOT_MEMORY_USABLE },        /* ends mid-page 0x11000 */
+        { 0x11800, 0x800, BOOT_MEMORY_RESERVED },       /* ... next to a device */
+        { 0x20000, 0x1800, BOOT_MEMORY_USABLE },        /* ends mid-page 0x21000 */
+        { 0x21800, 0x2800, BOOT_MEMORY_ACPI_RECLAIMABLE }, /* ... next to more RAM */
+        { 0x30000, 0x800, BOOT_MEMORY_USABLE },         /* half a page, then */
+        { 0x30800, 0x800, BOOT_MEMORY_KERNEL },         /* the kernel image */
+        { 0x40000, 0x800, BOOT_MEMORY_USABLE },         /* half a page, then a gap */
+    };
+    size_t n = sizeof map / sizeof map[0];
+    KCHECK(vmm_page_wholly_ram(map, n, 0x10000));       /* all usable */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x11000));      /* half a device's */
+    KCHECK(vmm_page_wholly_ram(map, n, 0x21000));       /* usable then ACPI: RAM */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x30000));      /* half the kernel's */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x40000));      /* half nothing */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x50000));      /* not in the map */
+    KCHECK(!vmm_page_wholly_ram(map, n, 0x10800));      /* not a page address */
 }

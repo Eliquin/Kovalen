@@ -86,6 +86,13 @@ static size_t private_pages(struct process *p)
     return __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED);
 }
 
+/* The program's page tables: promised and charged like its memory (audit
+ * MM-3), so the machine's and the group's totals include them. */
+static size_t tables(struct process *p)
+{
+    return __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+}
+
 static uint64_t machine_committed(void)
 {
     struct user_memory_stats s;
@@ -106,7 +113,7 @@ KTEST(memory_reserved_none_promises_only_what_is_made_usable)
     if (p == NULL)
         return;
     size_t c0 = committed(p), r0 = private_pages(p), v0 = p->reserved_pages;
-    size_t regions0 = p->region_count;
+    size_t regions0 = p->region_count, t0 = tables(p);
     uint64_t m0 = machine_committed();
     KCHECK(GIB_PAGES > process_memory_limit_pages());   /* the case that failed */
 
@@ -166,12 +173,12 @@ KTEST(memory_reserved_none_promises_only_what_is_made_usable)
     KCHECK_EQ(map_at(p, AREA, GIB_PAGES, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
     KCHECK_EQ(process_protect(p, AREA, 40 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), 0);
     KCHECK_EQ(process_handle_fault(p, AREA + 3 * PAGE_SIZE, true, false), 0);
-    KCHECK_EQ(machine_committed(), m0 + 40);
+    KCHECK_EQ(machine_committed(), m0 + 40 + (tables(p) - t0));   /* + the new tables */
     end_sleeper(p);
     uint64_t deadline = timer_deadline_ms(5000);
-    while (machine_committed() > m0 - c0 && timer_ticks() < deadline)
+    while (machine_committed() > m0 - c0 - t0 && timer_ticks() < deadline)
         thread_sleep_ms(5);
-    KCHECK_EQ(machine_committed(), m0 - c0);
+    KCHECK_EQ(machine_committed(), m0 - c0 - t0);
 }
 
 /*
@@ -197,24 +204,32 @@ KTEST(memory_reserved_a_refused_commit_changes_nothing)
     size_t c0 = committed(p), r0 = private_pages(p);
     KCHECK_EQ(map_at(p, AREA, 4096, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
     KCHECK_EQ(committed(p), c0);
+    /* One page of the same 2 MiB made usable and touched first: the page
+     * tables for this area exist before the limit is set, so the limit
+     * below is about pages only (tables are charged too: audit MM-3). */
+    const uintptr_t warm = AREA + 511 * PAGE_SIZE;
+    KCHECK_EQ(process_protect(p, warm, PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), 0);
+    KCHECK_EQ(process_handle_fault(p, warm, true, false), 0);
+    size_t c_warm = c0 + 1;
+    KCHECK_EQ(committed(p), c_warm);
 
     struct rgroup_stats gs;
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0);
+    KCHECK_EQ(gs.committed_pages, c_warm + tables(p));
     KCHECK_EQ(rgroup_set_memory_limit(g, gs.committed_pages + 10), 0);
     KCHECK_EQ(process_protect(p, AREA, 11 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), -ENOMEM);
-    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(committed(p), c_warm);
     KCHECK_EQ(process_handle_fault(p, AREA, true, false), -EACCES);   /* still no access */
     KCHECK_EQ(process_protect(p, AREA, 10 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), 0);
-    KCHECK_EQ(committed(p), c0 + 10);
+    KCHECK_EQ(committed(p), c_warm + 10);
     KCHECK_EQ(process_handle_fault(p, AREA + 9 * PAGE_SIZE, true, false), 0);
     /* Over the 10 committed and one more: refused whole; the 10 stay usable. */
     KCHECK_EQ(process_protect(p, AREA, 11 * PAGE_SIZE, MEMORY_READ), -ENOMEM);
-    KCHECK_EQ(committed(p), c0 + 10);
+    KCHECK_EQ(committed(p), c_warm + 10);
     KCHECK_EQ(process_handle_fault(p, AREA + 9 * PAGE_SIZE, true, false), 0);
     KCHECK_EQ(process_handle_fault(p, AREA + 10 * PAGE_SIZE, false, false), -EACCES);
     rgroup_get_stats(g, &gs);
-    KCHECK_EQ(gs.committed_pages, c0 + 10);
+    KCHECK_EQ(gs.committed_pages, c_warm + 10 + tables(p));
     KCHECK_EQ(rgroup_set_memory_limit(g, 0), 0);
 
     /* The kernel writing into a reserved page: refused, no RAM given. */
@@ -222,7 +237,7 @@ KTEST(memory_reserved_a_refused_commit_changes_nothing)
     uint32_t word = 0x4b4f5641;
     KCHECK_EQ(process_write_memory(p, AREA + 100 * PAGE_SIZE, &word, sizeof word), -EFAULT);
     KCHECK_EQ(private_pages(p), rp);
-    KCHECK_EQ(committed(p), c0 + 10);
+    KCHECK_EQ(committed(p), c_warm + 10);
     /* ... into a committed one: works, as for any usable page. */
     KCHECK_EQ(process_write_memory(p, AREA + 2 * PAGE_SIZE, &word, sizeof word), 0);
     KCHECK_EQ(private_pages(p), rp + 1);
@@ -416,7 +431,7 @@ KTEST(memory_reserved_two_threads_protecting_overlapping_ranges_keep_the_books)
     if (p == NULL)
         return;
     size_t c0 = committed(p), r0 = private_pages(p), regions0 = p->region_count;
-    size_t v0 = p->reserved_pages;
+    size_t v0 = p->reserved_pages, t0 = tables(p);
     uint64_t m0 = machine_committed();
     KCHECK_EQ(map_at(p, AREA, RACE_PAGES, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
     struct protect_race t[2] = {
@@ -434,10 +449,84 @@ KTEST(memory_reserved_two_threads_protecting_overlapping_ranges_keep_the_books)
     }
     /* Each window was made usable whole once: every page promised, once. */
     KCHECK_EQ(committed(p), c0 + RACE_PAGES);
-    KCHECK_EQ(machine_committed(), m0 + RACE_PAGES);
+    KCHECK_EQ(machine_committed(), m0 + RACE_PAGES + (tables(p) - t0));
     KCHECK(p->region_count <= regions0 + 2 * 300 * 2 + 1);
     unmap_and_check(ktest_ctx, p, AREA, RACE_PAGES, c0, regions0, v0);
     KCHECK_EQ(private_pages(p), r0);
     KCHECK_EQ(machine_committed(), m0);
     end_sleeper(p);
+}
+
+/*
+ * Audit MM-3: a program's page tables are promised and charged like its
+ * memory. One-page mappings a GiB apart each need a page directory and a
+ * page table of their own: before, those came from nowhere (no promise,
+ * no group limit, no out-of-memory score), so a program of many small
+ * mappings far apart could take tens of MiB outside every limit. Here
+ * they count against the program and its resource group, the group's
+ * limit refuses one more, and unmapping gives them all back.
+ */
+KTEST(page_tables_are_charged_to_the_program_and_its_group)
+{
+    struct rgroup *g = rgroup_create("table test");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    struct process *p = sleeper(g);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        rgroup_put(g);
+        return;
+    }
+    const uintptr_t gib = GIB_PAGES * PAGE_SIZE;
+    size_t t0 = __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+    struct rgroup_stats gs0, gs1, gs2;
+    rgroup_get_stats(g, &gs0);
+    uint64_t u0 = user_memory_promised_pages();
+    int mapped = 0, touched = 0;
+    for (int i = 0; i < 32; i++) {
+        if (map_at(p, AREA + (uintptr_t)i * gib, 1, MEMORY_READ | MEMORY_WRITE,
+                   MEMORY_FIXED_NOREPLACE) == 0)
+            mapped++;
+        if (process_handle_fault(p, AREA + (uintptr_t)i * gib, true, false) == 0)
+            touched++;
+    }
+    size_t t1 = __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+    /* Touched pages and their tables are held, not promised-but-unbacked:
+     * counted as both they would take promise room twice. */
+    uint64_t u1 = user_memory_promised_pages();
+    rgroup_get_stats(g, &gs1);
+
+    /* One page left under the group's limit: the next mapping's page is
+     * promised, but its two new tables can't be. */
+    KCHECK_EQ(rgroup_set_memory_limit(g, gs1.committed_pages + 2), 0);
+    int last_mapped = map_at(p, AREA + 32 * gib, 1, MEMORY_READ | MEMORY_WRITE,
+                             MEMORY_FIXED_NOREPLACE);
+    int last_touched = process_handle_fault(p, AREA + 32 * gib, true, false);
+    size_t t_refused = __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+    KCHECK_EQ(rgroup_set_memory_limit(g, 0), 0);
+
+    for (int i = 0; i <= 32; i++)
+        process_unmap_range(p, AREA + (uintptr_t)i * gib, PAGE_SIZE);
+    size_t t2 = __atomic_load_n(&p->table_pages, __ATOMIC_RELAXED);
+    rgroup_get_stats(g, &gs2);
+    end_sleeper(p);
+    struct rgroup_stats gs3;
+    rgroup_get_stats(g, &gs3);
+    rgroup_put(g);
+
+    KCHECK_EQ(mapped, 32);
+    KCHECK_EQ(touched, 32);
+    KCHECK(t1 >= t0 + 64);                       /* a directory and a table each */
+    /* The group holds the 32 pages and every table. */
+    KCHECK_EQ(gs1.committed_pages, gs0.committed_pages + 32 + (t1 - t0));
+    KCHECK_EQ(last_mapped, 0);
+    KCHECK(u1 < u0 + 32);                       /* the tables are backed (64+ if not) */
+    /* The group's limit, not the machine's RAM: -EDQUOT, so only this
+     * program could be ended, never another to make room. */
+    KCHECK_EQ(last_touched, -EDQUOT);
+    KCHECK_EQ(t_refused, t1);                    /* the refused tables went back */
+    KCHECK_EQ(t2, t0);                           /* unmapped: all given back */
+    KCHECK_EQ(gs2.committed_pages, gs0.committed_pages);
+    KCHECK_EQ(gs3.committed_pages, 0);           /* the program ended: nothing left */
 }

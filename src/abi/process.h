@@ -128,6 +128,51 @@
 #define PROCESS_RGROUP_SPAWN   9u
 #define PROCESS_RGROUP_KILL    10u
 #define PROCESS_SPAWN_AS       11u     /* G8d stage 4: su, sudo */
+#define PROCESS_MEMORY_BAND    12u     /* K835 */
+#define PROCESS_SET_FRONT      13u     /* K835: the desktop only */
+
+/*
+ * MEMORY BANDS (K835; owner, 28 December 2026). When RAM runs out and
+ * nothing clean is left to give back, a program is ended - from the last
+ * band to the first, the biggest in a band first:
+ *   MEMORY_BAND_SYSTEM      services (process 1 and what it starts): never
+ *                           ended for a program's memory
+ *   MEMORY_BAND_FRONT       the app the person is using (the desktop says
+ *                           which: PROCESS_SET_FRONT)
+ *   MEMORY_BAND_APPS        the person's other programs (the default)
+ *   MEMORY_BAND_BACKGROUND  agents (they start here) and batch jobs
+ * Before anything is ended, every program in bands 1-3 is sent SIGMEMORY
+ * (abi/signal.h; ignored unless it asks for it): "give back what you
+ * can" - at most once in 2 s; a touch that finds no RAM waits until a
+ * quarter of a second after the last notice for memory to come back. A child starts in its parent's band when that is
+ * BACKGROUND. The band is in STATS_PROCESS's process_details.flags
+ * (PROCESS_DETAIL_BAND_*, abi/stats.h). The band comes before the size:
+ * a small background job is ended before a big app (the person's work
+ * matters more than the bytes); if that frees too little, the next
+ * failing touch ends the next one. A service that runs out itself is
+ * ended if it holds more than the program the bands would pick, so a
+ * leaking service never ends the person's programs one by one.
+ *   PROCESS_MEMORY_BAND (int64_t pid, unsigned band) -> 0
+ *       Move a program (0: the caller) to MEMORY_BAND_APPS or
+ *       MEMORY_BAND_BACKGROUND. Itself; else SIGNAL_SEND's rules: its
+ *       account or root, an agent only its own agent's programs, and
+ *       only a program the caller started or while the caller is in the
+ *       foreground (Task Manager). Into BACKGROUND: anyone with that
+ *       right, an agent too.
+ *       Into APPS - less likely to be ended - is the person's decision:
+ *       never an agent (-EACCES). A service's band can't change (-EPERM);
+ *       SYSTEM and FRONT can't be asked for (-EINVAL). -ESRCH no such
+ *       running program; -EPERM another account's (not root).
+ *   PROCESS_SET_FRONT (int64_t pid) -> 0
+ *       The program whose window the person is using (0: none). Only the
+ *       program that owns the screen (abi/display.h: the desktop), else
+ *       -EPERM. The pid need not be running (a window that just closed);
+ *       it is simply never found then.
+ */
+#define MEMORY_BAND_SYSTEM      0u
+#define MEMORY_BAND_FRONT       1u
+#define MEMORY_BAND_APPS        2u
+#define MEMORY_BAND_BACKGROUND  3u
 
 /* PROCESS_SPAWN flags. */
 #define PROCESS_SPAWN_NEW_GROUP       (1u << 0)  /* its group is its own pid       */

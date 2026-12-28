@@ -293,6 +293,38 @@ KTEST(pmm_free_accepts_runs_that_cross_touching_regions)
     KCHECK(!pmm_layout_covers(&test_layout, 0x0F0000, 0x110000));
 }
 
+/* Audit MM-13: the cover check starts from a binary search. Over a long
+ * table of regions with gaps, every edge answers as a walk from the start
+ * would: inside each region, at both its ends, across each gap, before
+ * the first and after the last. */
+KTEST(pmm_layout_covers_finds_the_region_at_every_edge_of_a_long_table)
+{
+    test_layout.count = 0;
+    for (size_t i = 0; i < 200; i++) {
+        test_layout.regions[i].base = 0x1000000 + i * 0x20000;   /* 128 KiB apart */
+        test_layout.regions[i].end = test_layout.regions[i].base + 0x10000;
+        test_layout.regions[i].waiting = false;
+    }
+    test_layout.count = 200;
+    bool right = true;
+    for (size_t i = 0; i < 200; i++) {
+        phys_addr_t b = test_layout.regions[i].base, e = test_layout.regions[i].end;
+        right = right && pmm_layout_covers(&test_layout, b, e);
+        right = right && pmm_layout_covers(&test_layout, b, b + 0x1000);
+        right = right && pmm_layout_covers(&test_layout, e - 0x1000, e);
+        right = right && !pmm_layout_covers(&test_layout, b - 0x1000, b + 0x1000);
+        right = right && !pmm_layout_covers(&test_layout, e - 0x1000, e + 0x1000);
+        right = right && !pmm_layout_covers(&test_layout, e, e + 0x1000);
+    }
+    KCHECK(right);
+    KCHECK(!pmm_layout_covers(&test_layout, 0x1000, 0x2000));
+    KCHECK(!pmm_layout_covers(&test_layout, 0x1000000 + 200 * 0x20000, 0x1000000 + 200 * 0x20000 + 0x1000));
+    /* Two touching regions are crossed. */
+    test_layout.regions[5].end = test_layout.regions[6].base;
+    KCHECK(pmm_layout_covers(&test_layout, test_layout.regions[6].base - 0x1000,
+                             test_layout.regions[6].base + 0x1000));
+}
+
 KTEST(pmm_layout_merges_even_when_the_table_is_full)
 {
     /* PMM_MAX_REGIONS separate regions of 2 pages, 1 MiB apart. */
@@ -414,4 +446,170 @@ KTEST(pmm_runs_across_whole_free_words_are_exact)
     kprintf("    pmm: a 256-page run found and freed in %lu ns on average\n",
             took / ROUNDS);
     KCHECK_EQ(free_pages_now(), before);
+}
+
+/*
+ * Audit MM-8: the run searches take mixed bitmap words by their runs, not
+ * bit by bit. A block is cut into holes of many lengths (inside a word,
+ * across word edges, exactly 63 and 64 and more) between used pages of
+ * 1-4; the word-wise largest run and the first fit for many counts must
+ * be exactly what a plain bit-by-bit walk of the same bitmap finds.
+ */
+/* Cut a fresh block into holes (lengths from `holes`, in turn) between
+ * used pages of 1-4 and compare the searches over it; then free it all. */
+static bool cut_and_compare(const uint64_t *holes, size_t nholes)
+{
+    enum { BLOCK = 2048 };
+    phys_addr_t block = pmm_alloc_pages(BLOCK);
+    if (block == PHYS_NULL)
+        return false;
+    static const uint64_t gaps[] = { 1, 2, 3, 4 };
+    static uint64_t used_at[1100], used_len[1100];  /* one or two per hole; not on the stack */
+    size_t used = 0;
+    uint64_t at = 0;
+    for (size_t i = 0; at < BLOCK && used < 1096; i++) {
+        uint64_t gap = gaps[i % 4];
+        if (at + gap > BLOCK)
+            gap = BLOCK - at;
+        used_at[used] = at;
+        used_len[used++] = gap;
+        at += gap;
+        uint64_t hole = holes[i % nholes];
+        if (at + hole > BLOCK)
+            hole = BLOCK - at;
+        if (hole >= 2) {        /* one page would go to a CPU's stash, not the bitmap */
+            pmm_free_pages(block + at * PAGE_SIZE, hole);
+        } else if (hole == 1) {
+            used_at[used] = at;
+            used_len[used++] = 1;
+        }
+        at += hole;
+    }
+    if (at < BLOCK) {           /* the rest stays used, freed below */
+        used_at[used] = at;
+        used_len[used++] = BLOCK - at;
+    }
+    static const uint64_t counts[] = { 1, 2, 3, 4, 5, 6, 8, 13, 14, 31, 32, 40, 41, 62, 63,
+                                       64, 65, 66, 70, 71, 100, 127, 128, 129, 300 };
+    bool agree = pmm_runs_agree_for_tests(block, BLOCK, counts,
+                                          sizeof counts / sizeof counts[0]);
+    for (size_t i = 0; i < used; i++)
+        pmm_free_pages(block + used_at[i] * PAGE_SIZE, used_len[i]);
+    return agree;
+}
+
+KTEST(free_runs_are_found_word_by_word_exactly_as_bit_by_bit)
+{
+    /* Holes inside a word, across word edges, exactly 63 and 64 and more. */
+    static const uint64_t mixed[] = { 2, 3, 5, 7, 13, 31, 62, 63, 64, 65, 70, 2, 127, 9 };
+    KCHECK(cut_and_compare(mixed, sizeof mixed / sizeof mixed[0]));
+    /* Only holes smaller than a word: the largest is inside one. */
+    static const uint64_t small[] = { 2, 5, 3, 40, 7, 13, 2, 31 };
+    KCHECK(cut_and_compare(small, sizeof small / sizeof small[0]));
+}
+
+/*
+ * K824: a run below a limit comes from the bitmap below it - one page
+ * too, never a CPU's stash (a stashed page can be anywhere, and a 32-bit
+ * device got a high one and failed with low memory free).
+ */
+KTEST(pages_below_a_limit_are_found_there_one_page_too)
+{
+    /* The lowest free run of two, as a known free place. */
+    phys_addr_t a = pmm_alloc_pages_below(2, 1ull << 32);
+    KCHECK(a != PHYS_NULL);
+    if (a == PHYS_NULL)
+        return;
+    phys_addr_t limit = ALIGN_UP(a + 2 * PAGE_SIZE, 64 * PAGE_SIZE);
+    /* A page surely above the limit, into this CPU's stash, where a
+     * one-page allocation from the stash would find it first: the last
+     * page of a free run of 128 (lower than a no such run can start, a
+     * being the lowest run of two). */
+    phys_addr_t big = pmm_alloc_pages(128);
+    KCHECK(big != PHYS_NULL && big > a);
+    if (big == PHYS_NULL) {
+        pmm_free_pages(a, 2);
+        return;
+    }
+    phys_addr_t high = big + 127 * PAGE_SIZE;
+    KCHECK(high >= limit);
+    pmm_free_pages(big, 127);
+    pmm_free_pages(a, 2);                       /* two pages: back to the bitmap */
+    pmm_free_pages(high, 1);                    /* one: into a stash */
+    /* One page, below a limit just above that place: first fit, so at
+     * or below it - wherever the stashes' pages are. */
+    phys_addr_t one = pmm_alloc_pages_below(1, limit);
+    phys_addr_t two = pmm_alloc_pages_below(2, limit);
+    KCHECK(one != PHYS_NULL && one <= a);
+    KCHECK(two != PHYS_NULL && two + 2 * PAGE_SIZE <= limit);
+    if (one != PHYS_NULL)
+        pmm_free_pages(one, 1);
+    if (two != PHYS_NULL)
+        pmm_free_pages(two, 2);
+    /* Nothing fits below one page (page 0 is never given), nor more pages
+     * than lie below the limit. */
+    KCHECK_EQ(pmm_alloc_pages_below(1, PAGE_SIZE), PHYS_NULL);
+    KCHECK_EQ(pmm_alloc_pages_below(65, 64 * PAGE_SIZE), PHYS_NULL);
+    KCHECK_EQ(pmm_alloc_pages_below(0, 1ull << 32), PHYS_NULL);
+}
+
+/*
+ * K827: the consistency check must not change what the lockless status
+ * check (kfree's double-free guard) sees. It used to clear each stashed
+ * page's mark while it looked, so during a check a stashed - free - page
+ * read as allocated, and a double free of it could slip through.
+ */
+static phys_addr_t check_hook_page;
+static enum pmm_free_status check_hook_status;
+
+static void status_during_check(void)
+{
+    check_hook_status = pmm_check_free_page_unlocked(check_hook_page);
+}
+
+KTEST(the_consistency_check_leaves_stashed_pages_free_to_the_lockless_check)
+{
+    phys_addr_t two = pmm_alloc_pages(2);
+    KCHECK(two != PHYS_NULL);
+    if (two == PHYS_NULL)
+        return;
+    check_hook_page = two + PAGE_SIZE;
+    pmm_free_pages(two + PAGE_SIZE, 1);         /* one page: into a stash */
+    enum pmm_free_status before = pmm_check_free_page_unlocked(check_hook_page);
+    check_hook_status = PMM_FREE_INVALID_COUNT; /* (not a status it can return) */
+    pmm_set_check_hook_for_tests(status_during_check);
+    static char problem[160];
+    bool ok = pmm_check_consistency(problem, sizeof problem);
+    pmm_set_check_hook_for_tests(NULL);
+    pmm_free_pages(two, 1);
+    KCHECK(ok);
+    KCHECK_EQ(before, PMM_FREE_NOT_ALLOCATED);
+    KCHECK_EQ(check_hook_status, PMM_FREE_NOT_ALLOCATED);   /* not OK: "allocated" */
+}
+
+/* K838: runs of 2-64 pages at a multiple of their own size (the heap's
+ * medium slabs: 8 pages at 32 KiB); anything else refused. */
+KTEST(aligned_page_runs_start_at_a_multiple_of_their_size)
+{
+    phys_addr_t a = pmm_alloc_pages_aligned(8), b = pmm_alloc_pages_aligned(8);
+    phys_addr_t big = pmm_alloc_pages_aligned(64);
+    bool refused = pmm_alloc_pages_aligned(0) == PHYS_NULL &&
+                   pmm_alloc_pages_aligned(1) == PHYS_NULL &&
+                   pmm_alloc_pages_aligned(12) == PHYS_NULL &&
+                   pmm_alloc_pages_aligned(128) == PHYS_NULL;
+    bool held = a != PHYS_NULL && pmm_check_free(a, 8) == PMM_FREE_OK &&
+                b != PHYS_NULL && pmm_check_free(b, 8) == PMM_FREE_OK;
+    if (a != PHYS_NULL)
+        pmm_free_pages(a, 8);
+    if (b != PHYS_NULL)
+        pmm_free_pages(b, 8);
+    if (big != PHYS_NULL)
+        pmm_free_pages(big, 64);
+    KCHECK(a != PHYS_NULL && b != PHYS_NULL && big != PHYS_NULL);
+    KCHECK_EQ(a % (8 * PAGE_SIZE), 0);
+    KCHECK_EQ(b % (8 * PAGE_SIZE), 0);
+    KCHECK_EQ(big % (64 * PAGE_SIZE), 0);
+    KCHECK(a != b);
+    KCHECK(held);
+    KCHECK(refused);
 }

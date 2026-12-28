@@ -1,0 +1,342 @@
+# Bugs and risks found by the audit
+
+Every finding of the system audit (see MASTER_AUDIT.md), by folder, most
+severe first. IDs are the folder's prefix and a number (MM-1, ...). Each
+entry gives: subsystem, files and functions, the problem, the evidence,
+severity (critical, high, medium, low), consequence, the fix, dependencies,
+how it is verified, the verdict (confirmed, true but harmless, already
+fixed, wrong, hypothesis) and the status (fixed in <commit>, K-row, or
+not to be fixed and why).
+
+## 1. src/mm (28 December 2026)
+
+Sources: the lead's read and four independent reviews (correctness,
+concurrency, security, maturity and performance). Agent IDs in brackets
+(C, S, X, P) say which review raised it; where several did, all are
+listed. Every entry below was checked against the code by the lead.
+
+### High
+
+**MM-1. A copy-on-write fault can free the page it is copying (use after free).**
+- Where: `src/mm/page_cache.c` `page_cache_fault` (copy-on-write branch) and
+  `map_private_copy`, through `take_frame` -> `make_room` -> `evict`.
+- Problem: both hold a `struct cache_page *cp` and then call `take_frame(pc)`.
+  When RAM is at the reserve, `take_frame` calls `make_room(pc)`, which
+  evicts the oldest clean page of the same cache; `evict` unmaps a mapped
+  page everywhere and frees it (`page_free`: frame to the page allocator,
+  record to `kfree`). If that was `cp`, the retry of `user_page_alloc` now
+  succeeds and `memcpy` reads `cp->frame` from the freed record.
+- Evidence: `evict` calls `unmap_everywhere` and then `page_free` with no
+  check that the page is in use by the caller; the copy-on-write `cp` comes
+  from `page_find` without touching the LRU, so it is often the oldest.
+- Consequence: `kfree` poisons the record (0x6B...), `phys_to_virt` of that
+  is non-canonical: a #GP and a kernel panic, reachable by an unprivileged
+  program under memory pressure. With a reused slot it would copy an
+  arbitrary physical page into the program.
+- Fix: `make_room` must never evict the page the caller holds (an
+  "except" argument), or the frame is taken before the lookup.
+- Verify: a KTEST with the per-file limit at 1 and free RAM held at the
+  reserve, then a private write fault and a copy-on-write fault.
+- Verdict: confirmed [C]. Status: fixed on wip/audit-mm; test `making_room_never_evicts_the_page_being_copied` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
+
+**MM-2. Splitting a shared file mapping races the page cache (kernel panic).**
+- Where: `src/proc/process_memory.c` `split_region`, against
+  `src/mm/page_cache.c` `unmap_everywhere` (and `merge_with_next`,
+  `page_cache_sync`).
+- Problem: `split_region` sets `r->pages = lower` under the process's
+  `memory_lock` only, and adds the upper piece to the cache's list of
+  mappings later, under `pc->lock`. `unmap_everywhere` walks that list
+  under `pc->lock` alone. In the window a page of the upper part is
+  covered by no region on the list.
+- Evidence: a truncate (`page_cache_truncated_locked`), reclaim or
+  `make_room` reaching `unmap_everywhere` for such a page finds no region,
+  leaves `mapcount` at 1, and `KASSERT(cp->mapcount == 0)` fires.
+- Consequence: an unprivileged program (mprotect/munmap of part of a shared
+  file mapping in one thread, ftruncate or memory pressure in another)
+  panics the kernel; without the assertion a still-mapped frame would be
+  freed. A sync in the window can also miss the piece's dirty pages.
+- Fix: one page-cache call that, under `pc->lock`, shrinks `r` and attaches
+  the piece in the same hold; the same for merges.
+- Verify: a KTEST splitting a shared file mapping in a loop while another
+  thread truncates the file.
+- Verdict: confirmed [S]. Status: fixed on wip/audit-mm; test `cutting_a_shared_file_mapping_is_one_step_for_the_page_cache` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
+
+**MM-3. Page tables and region records are charged to nobody.**
+- Where: `src/mm/vmm.c` `table_alloc` (from `walk`, on every user fault);
+  `vm_region` records in `src/proc/process_memory.c`.
+- Problem: page-table pages for user mappings come straight from
+  `pmm_alloc_page_zeroed`: not promised (`user_memory_commit`), not charged
+  to the process's resource group, not held to the kernel's reserve, not in
+  `private_pages` (the out-of-memory score).
+- Evidence/attack: 8192 one-page shared mappings (file or shared anonymous),
+  1 GiB apart, each touched once: about 16 000 table pages (64 MiB) per
+  process with almost nothing committed. Many processes multiply it.
+- Consequence: the promise model breaks (promised first touches of other
+  programs find no RAM and are killed), the kernel's reserve drains,
+  resource-group limits (meant to confine agents) are bypassed, and the
+  out-of-memory picker never picks the attacker. Feeds MM-4.
+- Fix: charge table pages to the process and its group when created,
+  allocate them through the reserve-aware path, count them in the
+  out-of-memory score; optionally limit regions per account.
+- Verify: a KTEST mapping and touching sparse pages and checking the charge
+  and the refusal at the limit.
+- Verdict: confirmed [X]. Status: fixed on wip/audit-mm; test `page_tables_are_charged_to_the_program_and_its_group` (proc/reserve_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
+
+**MM-4. Process 1 out of memory in its own code panics the kernel.**
+- Where: `src/mm/fault.c` `mm_page_fault`, the out-of-memory branch.
+- Problem: `process_kill_because(init)` returns -EPERM; the special case for
+  process 1 only covers faults inside system calls (`!from_user`). A fault
+  from ring 3 falls through to `process_exit(EXIT_OUT_OF_MEMORY)`, and
+  process 1 ending stops the kernel (`init_ending`). The file's own comment
+  says process 1 is never ended.
+- Consequence: anything that drives free RAM to the reserve (MM-3) while
+  initk touches a new page crashes the whole system.
+- Fix: never end process 1 from the fault path: keep a small emergency
+  reserve for its promised pages and retry from it, else wait and retry.
+- Verify: a KTEST with the test hook for process 1 and RAM held at the
+  reserve.
+- Verdict: confirmed [X]. Status: fixed on wip/audit-mm; test `process_one_out_of_ram_waits_for_memory_and_is_never_ended` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
+
+### Medium
+
+**MM-5. Every user page allocation locks every CPU's page stash.**
+- Where: `src/mm/user_memory.c` `above_reserve` and `takeable_pages`;
+  `src/mm/page_cache.c` `page_add`; all through `pmm_get_stats` ->
+  `lock_everything` in `src/mm/pmm.c`.
+- Problem: each first touch, copy-on-write copy, page-cache fill and commit
+  takes all stash locks plus `pmm_lock` with interrupts off (13 on the
+  Legion) to read one number.
+- Consequence: page faults serialise across CPUs and undo the per-CPU
+  stashes (K356); interrupt handlers allocating pages wait behind it. One
+  program with many threads can slow every CPU's allocations.
+- Fix: a lock-free free-page count (free + stashed + deferred) for the
+  admission checks; the reserve enforced in the allocator; `pmm_get_stats`
+  for statistics only. Measure with a new fault benchmark first.
+- Verdict: confirmed [P, C, S, X]. Status: fixed on wip/audit-mm (`pmm_free_pages_now()`, lock-free, and `pmm_total_pages()` on the fault, commit and cache paths). Measured (mm.fault/anon_write_fault, 5 alternated boots, QEMU 4 CPUs): 6219 -> 5333 ns, -14 %, within the noise; the cost grows with the CPU count, so the Legion (12 threads) should show more. Not yet measured there.
+
+**MM-6. A file that grows keeps stray bytes past its old end.**
+- Where: `src/mm/page_cache.c` `page_cache_wrote_locked`,
+  `page_cache_truncated_locked`.
+- Problem: a shared writable mapping may store past end of file inside the
+  last page. When the file grows (write past the end, truncate up), those
+  bytes become file content in the cache while the disk has zeros, and a
+  later write-back can put them on disk.
+- Fix: on growth, zero [old size, min(new size, page end)) of the old last
+  page, as Linux's `pagecache_isize_extended` does.
+- Verdict: confirmed [C, X]. Status: fixed on wip/audit-mm; test `a_growing_file_never_takes_bytes_stored_past_its_end` (proc/memory_test.c) passes with the fix and fails without it (QEMU, 28 December 2026). Not on the Legion yet.
+
+**MM-7. Range walks cost the mapped size, not what is present.**
+- Where: `src/mm/vmm.c` `unmap_range_core`, `vmm_protect_range`,
+  `vmm_harvest_dirty`; `src/mm/page_cache.c` `page_cache_unmap_range`.
+- Problem: one four-level walk per 4 KiB, never skipping an absent upper
+  level; file ranges are walked under the cache's lock, which every process
+  using the file shares.
+- Consequence: a program mapping a shared file (a program image) at 4 GiB
+  and unmapping it in a loop stalls faults on that file in every other
+  program (about 1M walks per unmap). Also slow munmap/mprotect of big GC
+  reservations.
+- Fix: walkers that skip to the next table boundary when an upper entry is
+  absent; refuse file mappings far past the end of the file.
+- Verdict: confirmed [X, P]. Status: fixed on wip/audit-mm (`skip_absent` in the three walkers). Test `range_walks_skip_missing_tables_and_miss_no_page` (edges of 2 MiB, 1 GiB, 512 GiB) fails without it and with a skip one level too far. Measured: mm.fault/unmap_1gib_one_page 18.05 ms -> 115 us (-99.4 %).
+
+**MM-8. Unprivileged statistics scan the page bitmap with interrupts off.**
+- Where: `src/mm/pmm.c` `pmm_largest_free_run`, from `STATS_MEMORY`
+  (`src/proc/syscall_stats.c`, no privilege check); the same scan shape in
+  `alloc_pages_once` and `src/mm/vmm.c` `kva_reserve`.
+- Problem: bit by bit through partly used words: up to about 4M steps on
+  16 GiB under `pmm_lock` with interrupts off.
+- Consequence: any program looping the call adds milliseconds of
+  interrupt-off time and blocks every CPU's stash refills.
+- Fix: step through free runs with ctz/clz on whole words; cache the largest
+  run (or compute it only for root).
+- Verdict: confirmed [X, S, P]. Status: fixed on wip/audit-mm (word-wise runs in the first fit and the largest run; free words skipped in `kva_reserve`; STATS_MEMORY keeps the largest run 250 ms, capped at what is available). Test `free_runs_are_found_word_by_word_exactly_as_bit_by_bit` fails with the middle runs ignored and with a wrong first fit. Measured: largest_free_run 157.6 -> 30.8 us (-80 %), run_256_search_fragmented p50 78.2 -> 28.9 us, p99 229 -> 111 us, alloc_free_run_64_fragmented 77.9 -> 32.5 us.
+
+### Low
+
+**MM-9. DMA for 32-bit devices does not look below 4 GiB.**
+`src/mm/dma.c` `dma_alloc_coherent`: a `DMA_32BIT` request takes any page
+and fails if it lies above 4 GiB; no retry from low memory. A 32-bit-only
+controller can fail to start late in uptime with plenty of low memory free.
+The Legion's HDA, xHCI and NVMe do 64-bit, so not seen there. Fix: an
+allocation below a limit. Verdict: confirmed [C, lead]. Status: debt row K824.
+
+**MM-10. A cache whose first stat fails stays registered with size 0.**
+`src/mm/page_cache.c` `page_cache_get`: the cache is registered before
+`vfs_fstat`; another opener can take a reference in the window, and on
+failure it stays registered, reading as an empty file until the last
+reference goes. Needs a stat I/O error. Verdict: confirmed (window) [C].
+Status: debt row K825.
+
+**MM-11. `vmm_alloc` and `vmm_map_physical` accept dangerous requests.**
+`src/mm/vmm.c`: `vmm_alloc` accepts `VMM_EXEC`, uncached and write-combine
+for RAM that the direct map also maps writable and write-back (an executable
+page with a writable alias; two cache types). `vmm_map_physical` does not
+refuse the kernel image's physical range, which is kept out of the direct
+map so its code has no writable alias. No caller does either today.
+Fix: `vmm_alloc` takes `VMM_WRITE` only; `vmm_map_physical` refuses the
+kernel image and allocator-managed RAM. Verdict: confirmed, latent [C].
+Status: fixed on wip/audit-mm (`vmm_alloc` takes `VMM_WRITE` only; `vmm_map_physical`
+refuses the kernel image). Allocator RAM is still accepted with the direct
+map's own cache type (ACPI tables in reclaimed RAM need it; two cache types
+were already refused). Test: `vmm_refuses_writable_executable_and_unknown_flags`,
+fails without the fix (QEMU).
+
+**MM-12. Plain text of encrypted files is freed unwiped on three paths.**
+`page_cache.h` promises an encrypted volume's files leave no plain text in
+free memory; cache pages are wiped, but private copy-on-write copies,
+`fill_run`'s bounce buffer (up to 128 KiB) and freed DMA buffers
+(`dma_free_coherent`) are not. Verdict: confirmed [C, X]. Status: debt row
+(wipe, or narrow the contract): K826.
+
+**MM-13. Each freed page scans the region list under the global lock.**
+`src/mm/pmm.c` `check_free_locked` -> `pmm_layout_covers` is linear over up
+to 1024 regions; `pmm_free_deferred` does it for up to 1152 frames in one
+interrupt-off hold. `page_status_unlocked` already has the binary search.
+Verdict: confirmed [C]. Status: fixed on wip/audit-mm (binary search to the
+first region). Test `pmm_layout_covers_finds_the_region_at_every_edge_of_a_long_table`
+guards the answers (it passes with or without the fix: the fix is speed).
+
+**MM-14. A double free of a deferred kernel page is not caught.**
+`src/mm/pmm.c` `pmm_free_deferred` clears "used" without the fence and
+stash-mark re-check that `pmm_free_pages` has, so a racing buggy free into
+a CPU's stash can leave the page free twice, silently. Detection gap only.
+Verdict: confirmed [S]. Status: fixed on wip/audit-mm (the same fence and
+re-check as `pmm_free_pages`). No test: the race needs two CPUs freeing one
+page in the same instant; not reliably reproducible in a KTEST.
+
+**MM-15. The consistency check briefly clears the stash marks.**
+`src/mm/pmm.c` `check_stashes_locked` clears marks the lockless
+`page_status_unlocked` (used by `kfree`) reads; during a check a stashed
+page reads as allocated. Detection only; tests and the shell run it.
+Verdict: confirmed [C, S]. Status: debt row K827.
+
+**MM-16. Direct-map edges round outward.** `src/mm/vmm.c`
+`map_direct_range` rounds RAM ranges outward while the page allocator
+rounds inward: a page shared with MMIO gets a write-back mapping. Needs a
+firmware map with sub-page entries. Verdict: hypothesis [C]. Status: debt
+row K828.
+
+**MM-17. Any exception-table entry counts as a user copy in the fault
+handler.** `src/mm/fault.c`: the probes' entries are accepted too; a probe
+on a user address would loop or give RAM on the kernel's behalf. All
+probe callers check for kernel addresses today. Verdict: hypothesis,
+hardening [X]. Status: fixed on wip/audit-mm (only `user_copy_raw` and
+`user_strnlen_raw` may page in). Test
+`only_the_user_copy_instructions_may_page_in_from_the_kernel`, fails without
+the fix (QEMU).
+
+**MM-18. Without NX, W^X silently does not exist.** `src/mm/vmm.c`
+`vmm_init`: no message when NX, SMEP or SMAP is missing. The Legion has all
+three. Verdict: confirmed [X]. Status: fixed on wip/audit-mm: a warning line at
+boot for each one missing (QEMU's software CPU shows the SMEP and SMAP
+lines). A warning, not a failure: Kovalen runs, with less protection.
+
+**MM-19. `vmm_space_destroy` assumes the caller does not migrate.**
+Correct for both callers today. Verdict: hypothesis, fragile [S]. Status:
+debt row K829.
+
+**MM-20. Reclaim holds the global cache registry across shootdowns.**
+`page_cache_reclaim` evicts mapped pages one by one under `registry_lock`,
+one TLB shootdown each; every file read waits. Verdict: confirmed
+(performance) [S]. Status: debt row K830.
+
+### Review of the fixes (fresh agent, 28 December 2026)
+
+A fresh agent that had not seen the plan reviewed `git diff d790b6d..HEAD
+-- src`. Each claim was checked against the code. All six are true; all
+fixed on wip/audit-mm.
+
+- **MMR-1 (high): the table charge's refusal was always -ENOMEM.** When a
+  group's limit or the process's own limit refused a table, the fault
+  treated it as the machine being out of RAM. It ended the biggest program
+  of the account, inside the group or not; for root, any program. So an
+  agent held in a group could end the person's other programs. Fixed:
+  `charge_table` returns -EDQUOT for the process's or group's limit and
+  -ENOMEM only for the machine. `table_alloc` and `walk` pass the code on,
+  and the fault ends only the toucher, as for a refused promise on touch.
+  Test: `page_tables_are_charged_to_the_program_and_its_group` now expects
+  -EDQUOT.
+- **MMR-2 (medium): process 1's wait ended programs even at its own
+  limit.** Ending them frees nothing process 1 may use, so in the worst
+  case the session would be emptied one program every 50 ms. Fixed: only
+  -ENOMEM ends a victim; at -EDQUOT it waits, and the log says why. Test:
+  `process_one_at_its_own_limit_waits_and_ends_nobody` (a bigger bystander
+  of the same account survives).
+- **MMR-3 (medium): a table took two pages of promise room.** It was
+  promised but never marked backed, while its frame also lowered the
+  takeable RAM. Fixed: `user_memory_backed(+1/-1)` in charge and uncharge.
+  Test: the table test checks that the unbacked promises don't grow with
+  the tables.
+- **MMR-4 (low-medium): MM-1's `make_room` could give up with -ENOMEM.**
+  This happened when every page was clean in the cache but written
+  through a mapping (only the page tables knew); the old code wrote one
+  back. Fixed: a page that turns out dirty while being evicted becomes the
+  write-back candidate. Test: `making_room_writes_back_pages_dirty_only_in_a_mapping`
+  (new `maptest write-shared` mode).
+- **MMR-5 (low): `pmm_total_pages()` was read without an atomic load,**
+  and its comment said "fixed after pmm_init" although the boot regions
+  grow it once. Fixed: atomic store and load; the comment is corrected.
+  No test: a formal race with no visible effect on x86.
+- **MMR-6 (low): vmm.h said uncharge runs after the lock is dropped.** A
+  failed walk gives tables back with the lock held. Fixed: the contract
+  now says both may run under the lock and must not sleep, allocate or
+  lock. Doc only.
+
+The review also named tests that would not catch their bug. The reserve
+and on-touch expectations had built in MMR-3's double count (fixed with
+it). The MM-2 hook shows the order, not the old interleaving failing (kept
+as it is: the mutation check panicked, so it does catch the old order).
+`process_handle_fault`, not the full fault path, is what the table test
+calls (the fault path's split on -ENOMEM/-EDQUOT is a two-line branch;
+the init test covers it from ring 3).
+
+## 2. src/sync, src/sched (28 December 2026)
+
+Four fresh reviews (correctness, concurrency, security, maturity and speed)
+that had not seen PLAN.md or docs/. The lead's read was targeted (the
+futex, the spinlock, the restart path), not a full read. Each claim below
+was checked against the code; verdicts as in section 1.
+
+### High
+
+- **K856, futex requeue onto itself loops with interrupts off.** All
+  three bug-hunting reviews found it on their own. Confirmed: in
+  `futex_requeue` a moved waiter goes to the tail of the same list with
+  the same key and is met again; only the user's `requeue` count stops
+  it. Any program can hold one CPU with interrupts off for minutes.
+- **K857, a restarted futex wait can come back as SYS_SLEEP and panic the
+  kernel.** Confirmed by reading: the restart is matched by address and
+  stack only, rax comes from the user's saved context, and a WAIT_FOREVER
+  deadline reaches `block_current`'s KASSERT with no queue.
+
+### Medium
+
+- K858 resource groups can be left by creating a new one (to verify).
+- K859 a lowered priority isn't kept; root agents above NORMAL.
+- K860 root agents set the clock; the zone change moves the RTC before
+  saving and hides a failed save (confirmed by reading clock.c).
+- K861 no per-account thread/process limits.
+- K862 poll's global generation lets any program keep pollers awake.
+- K863 one global wait lock; snapshots under it with interrupts off.
+
+### Maturity and speed (design items)
+
+K864 (fair spinlock), K865 (private futex fast path), K866 (interactivity:
+EEVDF-like fairness, front-app boost), K867 (topology, affinity,
+real-time class, priority inheritance). The reviews found the core sound:
+the run-queue lock handed across the switch, the wake/on_cpu protocol,
+the idle loop's check-then-halt, tickless arming, the mutex handoff, the
+semaphore and rwsem, the futex relock after a requeue, the seqlocks.
+
+### Low
+
+K868 collects the small items (one batch).
+
+### Wrong or harmless
+
+- My own first read flagged `spinlock_timeout_parse` as never storing its
+  value: wrong (my filter hid the line).
+- Mutex owner ABA (concurrency review 5): harmless, needs another bug first.
+- thread_set_priority against a steal: true but harmless (no queue weight
+  goes wrong).
+

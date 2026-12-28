@@ -7,7 +7,9 @@
  *   Properties         everything known about one program: its file,
  *                      command line, folder, account, start time, CPU
  *                      time, memory (private and shared), threads,
- *                      handles. It follows the program while it is open:
+ *                      handles, its memory band (K835) with a button to
+ *                      move it between Apps and Background. It follows
+ *                      the program while it is open:
  *                      the numbers change with every sample, and when the
  *                      program ends the box says so instead of vanishing.
  *
@@ -49,6 +51,7 @@
 #define LINE_H           21
 #define LABEL_W          150
 #define FACTS_MAX        20             /* every fact that can show at once */
+#define BAND_ROW_H       40             /* the memory band's control         */
 
 /* What the facts are about: one program, as last seen. */
 struct subject {
@@ -178,8 +181,19 @@ void dialog_run_task(void)
 
 static void fetch_details(struct subject *s)
 {
-    if (app.scene) {                    /* a made-up pid: never the kernel's */
-        s->have_details = false;
+    if (app.scene) {
+        /* A made-up pid: never the kernel's. What the scene's row says,
+         * as the kernel would say it (its file in /bin, its band), so
+         * the box and its memory band control can be tested. */
+        memset(&s->details, 0, sizeof s->details);
+        s->details.pid = s->pid;
+        s->details.parent_pid = s->row.parent_pid;
+        s->details.uid = s->row.uid;
+        snprintf(s->details.path, sizeof s->details.path, "/bin/%s", s->row.name);
+        strlcpy(s->details.command_line, s->row.name, sizeof s->details.command_line);
+        s->details.flags = (s->row.finished ? PROCESS_DETAIL_FINISHED : 0) |
+                           ((uint32_t)(s->row.band & 3u) << PROCESS_DETAIL_BAND_SHIFT);
+        s->have_details = s->row.band_known;
         return;
     }
     s->have_details = process_details(s->pid, &s->details) == 0;
@@ -287,6 +301,17 @@ static size_t collect_facts(const struct subject *s, struct fact *f)
         format_bytes(d->shared_bytes, a, sizeof a);
         FACT("Shared memory", "%s (window pictures...); %lu memory regions in all", a,
              (unsigned long)d->regions);
+    }
+    if (d != NULL) {
+        /* K835: who is ended first when RAM runs out. */
+        static const char *const meaning[4] = {
+            [MEMORY_BAND_SYSTEM]     = "a service: never ended for a program's memory",
+            [MEMORY_BAND_FRONT]      = "the app you are using: ended last of all programs",
+            [MEMORY_BAND_APPS]       = "ended only after the Background programs",
+            [MEMORY_BAND_BACKGROUND] = "among the first ended if memory runs out",
+        };
+        unsigned band = band_from_detail_flags(d->flags);
+        FACT("Memory band", "%s - %s", band_name(band), meaning[band & 3u]);
     }
     if (d != NULL && !(d->flags & PROCESS_DETAIL_IO_HIDDEN)) {
         format_bytes(d->file_read_bytes, a, sizeof a);
@@ -429,6 +454,49 @@ static void end_box(kui_ui *ui)
     kui_close(ui);
 }
 
+/*
+ * K835: the memory band's control under the facts. A program in Apps can
+ * be moved to Background and back (its owner, or root); a service
+ * (System) and the app in front (the desktop sets it) offer no change -
+ * the reason is written in its place. The two buttons have keys of their
+ * own ("band-background", "band-apps"), so an agent always finds the
+ * same action under the same name. Moving into Apps - less likely to be
+ * ended - is the person's choice (the kernel refuses an agent too):
+ * KUI_PERSON_ONLY, and checked again in dialog_update.
+ */
+static void band_control(kui_ui *ui, const struct subject *s)
+{
+    unsigned band = band_from_detail_flags(s->details.flags);
+    unsigned target = band == MEMORY_BAND_BACKGROUND ? MEMORY_BAND_APPS : MEMORY_BAND_BACKGROUND;
+    struct band_context c;
+    app_band_context(&s->row, true, band, false, &c);
+    static char why[128];
+    bool ok = band_move_allowed(&c, target, why, sizeof why);
+    kui_row(ui, KUI_KEY("band"), .width = KUI_GROW, .height = KUI_FIXED(BAND_ROW_H),
+            .align_y = KUI_CENTER, .gap = 12, .name = "Memory band") {
+        if (band == MEMORY_BAND_SYSTEM || band == MEMORY_BAND_FRONT) {
+            kui_text(ui, why, KUI_KEY("band-fixed"), .width = KUI_GROW,
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3),
+                     .name = "Why its memory band can't change");
+        } else if (target == MEMORY_BAND_BACKGROUND) {
+            kui_button(ui, "Move to Background", KUI_KEY("band-background"),
+                       .msg = MSG_DLG_BAND, .value = (int32_t)MEMORY_BAND_BACKGROUND,
+                       .width = KUI_FIXED(180), .height = KUI_FIXED(32),
+                       .flags = ok ? 0 : KUI_DISABLED,
+                       .tooltip = ok ? "If memory runs out, end it before your other apps"
+                                     : why);
+        } else {
+            kui_button(ui, "Move to Apps", KUI_KEY("band-apps"),
+                       .msg = MSG_DLG_BAND, .value = (int32_t)MEMORY_BAND_APPS,
+                       .width = KUI_FIXED(180), .height = KUI_FIXED(32),
+                       .flags = KUI_PERSON_ONLY | (ok ? 0 : KUI_DISABLED),
+                       .tooltip = ok ? "If memory runs out, end it only after the "
+                                       "Background programs"
+                                     : why);
+        }
+    }
+}
+
 static void properties_box(kui_ui *ui)
 {
     static struct fact facts[FACTS_MAX];
@@ -436,7 +504,9 @@ static void properties_box(kui_ui *ui)
     size_t n = collect_facts(s, facts);
     char title[PROGRAM_NAME_MAX + 24];
     snprintf(title, sizeof title, "%s - Properties", s->row.name);
-    open_box(ui, title, PROPS_W, 70 + (int32_t)n * LINE_H + 64, "Properties");
+    bool band_row = s->have_details && !s->gone && !s->row.finished;
+    open_box(ui, title, PROPS_W, 70 + (int32_t)n * LINE_H + 64 + (band_row ? BAND_ROW_H : 0),
+             "Properties");
     /* Ctrl+C copies everything, as before (the box's own command). */
     kui_command(ui, KUI_KEY("copy"), .name = "Copy the properties", .msg = MSG_DLG_COPY,
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'c'));
@@ -451,6 +521,8 @@ static void properties_box(kui_ui *ui)
                          .color = KUI_TOKEN(s->gone && i == 3 ? KUI_C_DANGER : KUI_C_TEXT));
             }
     }
+    if (band_row)
+        band_control(ui, s);
     buttons(ui, "Copy", KUI_BUTTON_NORMAL, MSG_DLG_COPY, 0, "Close", KUI_BUTTON_PRIMARY,
             MSG_DLG_CANCEL);
     kui_close(ui);
@@ -629,6 +701,19 @@ bool dialog_update(const struct kui_msg *m)
     case MSG_DLG_COPY:
         if (dlg.kind == DIALOG_PROPERTIES)
             copy_properties();
+        return true;
+    case MSG_DLG_BAND:
+        /* K835: the Properties box's memory band button (band_control).
+         * The band is the one the box shows - the kernel's last answer -
+         * and the kernel checks again. */
+        if (dlg.kind == DIALOG_PROPERTIES && dlg.subject.have_details && !dlg.subject.gone) {
+            struct subject *s = &dlg.subject;
+            unsigned target = m->value == (int32_t)MEMORY_BAND_APPS ? MEMORY_BAND_APPS
+                                                                    : MEMORY_BAND_BACKGROUND;
+            if (app_move_band(&s->row, true, band_from_detail_flags(s->details.flags), target,
+                              m->source != KUI_SOURCE_PERSON))
+                dialog_refresh();       /* show the new band at once */
+        }
         return true;
     case MSG_DLG_ADMIN:
         /* kui_checkbox sends the new state; the person's only (the box is

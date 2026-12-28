@@ -22,6 +22,7 @@
  * With TEST_SMP=1 the cross-CPU parts run on one CPU (and still pass).
  */
 #include <stdint.h>
+#include "mm/reclaim.h"
 #include "test/ktest.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
@@ -190,6 +191,9 @@ static int fill_page_cache(void *argument)
 
 KTEST(mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing)
 {
+    /* It drains RAM: the memory keeper (K834) would give cache back
+     * meanwhile, and the count at the end would not be the start's. */
+    reclaim_hold_keeper_for_tests(true);
     /* Counted before anything is made: the helper's memory (its thread,
      * this table and the slab under it) is all given back by the end.
      * Counted at rest, as the leak tests count (mm/leakcheck.h): after the
@@ -249,6 +253,7 @@ KTEST(mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing)
               mem_pages_apart_from_disk_cache(&mem_before));
     KCHECK_EQ(mem_heap_apart_from_disk_cache(&mem_after),
               mem_heap_apart_from_disk_cache(&mem_before));
+    reclaim_hold_keeper_for_tests(false);
 }
 
 /* ------------------------------------------------------------- heap -- */
@@ -335,6 +340,9 @@ static int fill_heap_cache(void *argument)
 
 KTEST(mm_cpu_cache_blocks_in_another_cpus_cache_are_handed_out_before_failing)
 {
+    /* It drains RAM: the memory keeper (K834) would give cache back
+     * meanwhile, and the count at the end would not be the start's. */
+    reclaim_hold_keeper_for_tests(true);
     firewall_test_settle(5000);         /* (as above) */
     kheap_trim();
     struct kheap_stats before = heap_now();
@@ -385,11 +393,15 @@ KTEST(mm_cpu_cache_blocks_in_another_cpus_cache_are_handed_out_before_failing)
 
     KCHECK(all_made);
     KCHECK(got < 100000);
-    KCHECK(exhausted.class_live[KHEAP_CLASS_COUNT - 1] >=
-           before.class_live[KHEAP_CLASS_COUNT - 1] + (uint64_t)got);
+    int c1024 = 0;                              /* the 1024-byte class */
+    while (c1024 < KHEAP_CLASS_COUNT - 1 && before.class_size[c1024] != 1024)
+        c1024++;
+    KCHECK_EQ(before.class_size[c1024], 1024);
+    KCHECK(exhausted.class_live[c1024] >= before.class_live[c1024] + (uint64_t)got);
     KCHECK_EQ(ours + elsewhere, HELPER_BLOCKS); /* none stuck in a cache  */
     KCHECK(ours > 0);
     KCHECK(settled(free_before, &before));
+    reclaim_hold_keeper_for_tests(false);
 }
 
 /* --------------------------------------------------------- counters -- */
@@ -455,6 +467,9 @@ enum { PRESSURE_BLOCKS = 4, PRESSURE_BLOCK_PAGES = 8 };
 
 KTEST(mm_cpu_cache_pressure_takes_deferred_frees_and_remote_caches_together)
 {
+    /* It drains RAM: the memory keeper (K834) would give cache back
+     * meanwhile, and the count at the end would not be the start's. */
+    reclaim_hold_keeper_for_tests(true);
     firewall_test_settle(5000);         /* no save of an earlier test meanwhile */
     vmm_kva_purge();
     kheap_trim();
@@ -569,6 +584,7 @@ KTEST(mm_cpu_cache_pressure_takes_deferred_frees_and_remote_caches_together)
     KCHECK(frames_here > 0);
     KCHECK(blocks_here > 0);
     KCHECK(settled(free_before, &heap_before));
+    reclaim_hold_keeper_for_tests(false);
 }
 
 /* -------------------------------------------- several CPUs at once -- */

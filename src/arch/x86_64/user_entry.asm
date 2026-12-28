@@ -200,4 +200,16 @@ user_strnlen_raw:
     ret
 EXTABLE_ENTRY user_strnlen_raw.read, user_strnlen_raw.fault
 
+; The two instructions above that touch user memory. A kernel-mode page
+; fault fills in a program's page (demand paging, copy on write) only when
+; it happened at one of these (mm/fault.c, audit MM-17); a fault at any
+; other entry of the exception table - an MSR or a probe - is never a user
+; copy and takes its fixup instead.
+section .rodata
+align 8
+global user_access_instructions
+user_access_instructions:
+    dq user_copy_raw.copy, user_strnlen_raw.read
+section .text
+
 section .note.GNU-stack noalloc noexec nowrite progbits

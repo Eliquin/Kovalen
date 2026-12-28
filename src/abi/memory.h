@@ -175,6 +175,20 @@
 #define MEMORY_SYNC         3u
 #define MEMORY_ADVISE       4u
 #define MEMORY_SHM_SIZE     5u      /* added December 2026 (K263) */
+#define MEMORY_POLICY       6u      /* added December 2026 (K851) */
+
+/*
+ * MEMORY_POLICY (a = MEMORY_POLICY_*, b, c = 0): the machine's memory
+ * rules (docs/COMPRESSED_MEMORY.md).
+ *   MEMORY_POLICY_STRICT_GET (b = 0): 1 if promises are strict - the RAM
+ *       compression saves is not promised to programs - else 0. Anyone.
+ *   MEMORY_POLICY_STRICT_SET (b = 0 or 1): set it. Root only (an agent
+ *       never is root), so a person decides, in Settings; -EPERM for
+ *       anyone else, -EINVAL for another b. Takes effect at once: what
+ *       was already promised stays promised.
+ */
+#define MEMORY_POLICY_STRICT_GET  0u
+#define MEMORY_POLICY_STRICT_SET  1u
 
 /* Protection (as PROT_*). */
 #define MEMORY_NONE         0u

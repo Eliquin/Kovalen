@@ -729,6 +729,91 @@ static void test_actions(void)
     CHECK_STR(priority_name(9), "?");
 }
 
+/* K835: the memory bands' names and words, the band in STATS_PROCESS's
+ * flags, which moves are offered and why not, the kernel's refusals in
+ * words (each naming its rule), and sorting by band. */
+static void test_bands(void)
+{
+    CHECK_STR(band_name(MEMORY_BAND_SYSTEM), "System");
+    CHECK_STR(band_name(MEMORY_BAND_FRONT), "In front");
+    CHECK_STR(band_name(MEMORY_BAND_APPS), "Apps");
+    CHECK_STR(band_name(MEMORY_BAND_BACKGROUND), "Background");
+    CHECK_STR(band_name(4), "?");
+    CHECK_STR(band_key(MEMORY_BAND_SYSTEM), "system");
+    CHECK_STR(band_key(MEMORY_BAND_FRONT), "front");
+    CHECK_STR(band_key(MEMORY_BAND_APPS), "apps");
+    CHECK_STR(band_key(MEMORY_BAND_BACKGROUND), "background");
+    CHECK_STR(band_key(17), "");
+    /* bits 8-9, whatever the other flags say */
+    CHECK_EQ(band_from_detail_flags(PROCESS_DETAIL_AGENT | PROCESS_DETAIL_SYSTEM), 0u);
+    CHECK_EQ(band_from_detail_flags(0xFFFFFCFFu | (MEMORY_BAND_BACKGROUND << 8)),
+             MEMORY_BAND_BACKGROUND);
+    CHECK_EQ(band_from_detail_flags(MEMORY_BAND_FRONT << PROCESS_DETAIL_BAND_SHIFT),
+             MEMORY_BAND_FRONT);
+
+    char why[192];
+    struct band_context c = { .known = true, .now = MEMORY_BAND_APPS };
+    CHECK(band_move_allowed(&c, MEMORY_BAND_BACKGROUND, why, sizeof why));
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_APPS, why, sizeof why));
+    CHECK_STR(why, "It is in Apps already");
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_FRONT, why, sizeof why));
+    CHECK_STR(why, "Only Apps and Background can be chosen");
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_SYSTEM, why, sizeof why));
+    c.by_agent = true;                  /* an agent lowers, never raises */
+    CHECK(band_move_allowed(&c, MEMORY_BAND_BACKGROUND, why, sizeof why));
+    c.now = MEMORY_BAND_BACKGROUND;
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_APPS, why, sizeof why));
+    CHECK(strncmp(why, "An agent can only move programs into Background", 47) == 0);
+    c.by_agent = false;
+    CHECK(band_move_allowed(&c, MEMORY_BAND_APPS, why, sizeof why));
+    c.not_ours = true;
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_APPS, why, sizeof why));
+    CHECK_STR(why, "Only its owner or root can change this");
+    c.not_ours = false;
+    c.now = MEMORY_BAND_SYSTEM;         /* System and In front: no change */
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_BACKGROUND, why, sizeof why));
+    CHECK(strstr(why, "service") != NULL);
+    c.now = MEMORY_BAND_FRONT;
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_BACKGROUND, why, sizeof why));
+    CHECK(strstr(why, "in front") != NULL);
+    c.now = MEMORY_BAND_APPS;
+    c.finished = true;
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_BACKGROUND, why, sizeof why));
+    CHECK_STR(why, "It has already ended");
+    c.finished = false;
+    c.known = false;
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_BACKGROUND, why, sizeof why));
+    CHECK_STR(why, "Its memory band is not known");
+    CHECK(!band_move_allowed(&c, MEMORY_BAND_BACKGROUND, NULL, 0));    /* NULL why */
+
+    band_error_text(-EPERM, MEMORY_BAND_APPS, why, sizeof why);
+    CHECK(strncmp(why, "Only its owner or root", 22) == 0);
+    CHECK(strstr(why, "an agent only its own programs") != NULL);
+    CHECK(strstr(why, "a service's band never changes") != NULL);
+    band_error_text(-EACCES, MEMORY_BAND_APPS, why, sizeof why);
+    CHECK(strncmp(why, "An agent can only move programs into Background", 47) == 0);
+    band_error_text(-ESRCH, MEMORY_BAND_BACKGROUND, why, sizeof why);
+    CHECK_STR(why, "It is no longer running");
+    band_error_text(-EINVAL, MEMORY_BAND_FRONT, why, sizeof why);
+    CHECK_STR(why, "In front can't be chosen: only Apps and Background can");
+    band_error_text(-EIO, MEMORY_BAND_APPS, why, sizeof why);
+    CHECK(strncmp(why, "the kernel said ", 16) == 0);
+
+    /* sorting: the kernel's order, an unknown band last */
+    struct proc_row a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    a.band_known = b.band_known = true;
+    a.band = MEMORY_BAND_SYSTEM;
+    b.band = MEMORY_BAND_BACKGROUND;
+    CHECK(row_compare(&a, &b, COLUMN_BAND) < 0);
+    b.band_known = false;
+    a.band = MEMORY_BAND_BACKGROUND;
+    CHECK(row_compare(&a, &b, COLUMN_BAND) < 0);
+    CHECK_STR(column_info[COLUMN_BAND].key, "band");
+    CHECK(!column_info[COLUMN_BAND].shown_by_default);  /* a call per program */
+}
+
 /* ------------------------------------------------- memory composition -- */
 
 static uint64_t parts_sum(const uint64_t *parts)
@@ -1643,7 +1728,19 @@ static void test_json_document(void)
     CHECK(strstr(doc, "{\"pid\":109,\"parent\":105,\"name\":\"spin\",\"user\":\"alice\","
                       "\"uid\":1000,\"group\":\"yours\",\"state\":\"running\","
                       "\"cpu_percent\":24.7,") != NULL);
-    CHECK(strstr(doc, "\"network_bits_per_s\":7372800}") != NULL);
+    CHECK(strstr(doc, "\"network_bits_per_s\":7372800,\"memory_band\":\"background\"}")
+          != NULL);
+    CHECK(strstr(doc, "\"kind\":\"init\"") != NULL);
+    const char *initk = strstr(doc, "\"name\":\"initk\"");
+    const char *band = initk != NULL ? strstr(initk, "\"memory_band\":") : NULL;
+    static const char system_band[] = "\"memory_band\":\"system\"";
+    CHECK(band != NULL && strncmp(band, system_band, sizeof system_band - 1) == 0);
+    /* a band the kernel didn't give: null */
+    app.monitor.rows[8].band_known = false;
+    CHECK(taskmgr_json(&app.monitor, app.our_uid, doc, sizeof doc) > 0);
+    CHECK(strstr(doc, "\"network_bits_per_s\":7372800,\"memory_band\":null}") != NULL);
+    app.monitor.rows[8].band_known = true;
+    CHECK(taskmgr_json(&app.monitor, app.our_uid, doc, sizeof doc) > 0);
     /* another account's traffic: null (not told), never 0 */
     const char *securityk = strstr(doc, "\"name\":\"securityk\"");
     CHECK(securityk != NULL);
@@ -2159,6 +2256,47 @@ static void test_window(void)
     processes_refresh_view();
     win_step(a);
 
+    /* K835, the memory band in Properties: notepad (Apps) offers "Move to
+     * Background", which an agent may press too; spin (Background) offers
+     * "Move to Apps", the person's only; the Task Manager (In front) and
+     * initk (System) offer no change and say why */
+    static const struct { int64_t pid; const char *key; } band_rows[] = {
+        { 107, "band-background" }, { 109, "band-apps" }, { 108, "band-fixed" },
+        { 101, "band-fixed" },
+    };
+    for (size_t k = 0; k < sizeof band_rows / sizeof band_rows[0]; k++) {
+        dialog_properties(band_rows[k].pid);
+        win_step(a);
+        win_step(a);
+        CHECK_EQ(dialog_open_kind(), DIALOG_PROPERTIES);
+        uint32_t g = 0;
+        for (uint32_t t = 0; t < 64; t++) {
+            struct gfx_rect rect;
+            if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", t)), &rect))
+                g = t;
+        }
+        kui_id band_row = layer_item("dialog", g, "band", -1);
+        kui_id control = kui_child_id(band_row, kui_key(band_rows[k].key));
+        struct gfx_rect rect;
+        CHECK(kui_rect_of(ui, control, &rect));
+        if (band_rows[k].pid == 107) {
+            CHECK(win_act(a, control, KUI_ACT_PRESS, KUI_SOURCE_AGENT) >= 0);
+            CHECK(log_has("band 107 3"));
+            CHECK(strstr(app.message, "is in Background now") != NULL);
+        } else if (band_rows[k].pid == 109) {
+            CHECK_EQ(win_act(a, control, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+            CHECK(!log_has("band 109 2"));
+            CHECK(win_act(a, control, KUI_ACT_PRESS, KUI_SOURCE_PERSON) >= 0);
+            CHECK(log_has("band 109 2"));
+            CHECK(strstr(app.message, "is in Apps now") != NULL);
+        } else {
+            CHECK(!kui_rect_of(ui, kui_child_id(band_row, kui_key("band-background")), &rect));
+            CHECK(!kui_rect_of(ui, kui_child_id(band_row, kui_key("band-apps")), &rect));
+        }
+        win_key(a, KUI_KEY_ESCAPE, 0);     /* closed as the person closes it */
+        CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    }
+
     /* type to search: the box takes the text, the table shows spin only */
     CHECK_EQ(win_act(a, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
     win_text(a, "sp");
@@ -2295,6 +2433,7 @@ int selftest_run(void)
     test_columns();
     test_process_tree();
     test_actions();
+    test_bands();
     test_memory_composition();
     test_formatting();
     test_groups();

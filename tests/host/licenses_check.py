@@ -36,6 +36,7 @@ PARTS = {
     "zlib": "This software is provided 'as-is'",
     "SQLite": "The author disclaims copyright",
     "Mbed TLS": "Apache License",
+    "LZ4": "Redistribution and use in source and binary forms",   # compressed memory (K851)
     "Mozilla's root certificates": "Mozilla Public License 2.0",
     "FFmpeg": None,                         # its text is in video.kapp (K332)
     "dav1d": None,                          # likewise

@@ -1683,6 +1683,58 @@ static void test_rgroups(void)
     EXPECT(handle_close(g), 0);
 }
 
+/* K835: a program's memory band, and the front app (only the screen's
+ * owner may name it; this program owns no screen). */
+static void test_memory_bands(void)
+{
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_BACKGROUND), 0);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_APPS), 0);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_SYSTEM), -EINVAL);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_FRONT), -EINVAL);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, 4), -EINVAL);
+    EXPECT(syscall4(SYS_PROCESS, PROCESS_MEMORY_BAND, 0, MEMORY_BAND_APPS, 1), -EINVAL);
+    /* Someone else's program (not ours, not our child): refused. Not
+     * "pid 1": a full test run restarts accountk, which was pid 1. */
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long count = process_list(list, PROCESS_LIST_MAX);
+    int64_t other = 0;
+    for (long i = 0; i < count && other == 0; i++)
+        if (list[i].state == PROCESS_ENTRY_RUNNING && list[i].pid != getpid() &&
+            list[i].parent_pid != getpid())
+            other = list[i].pid;
+    EXPECT(other != 0, 1);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, other, MEMORY_BAND_BACKGROUND), -EPERM);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, 999999, MEMORY_BAND_BACKGROUND), -ESRCH);
+    EXPECT(syscall2(SYS_PROCESS, PROCESS_SET_FRONT, getpid()), -EPERM);
+    EXPECT(syscall3(SYS_PROCESS, PROCESS_SET_FRONT, 0, 1), -EINVAL);
+}
+
+/* K851: compressed memory's stats and the strict switch. The test runs as
+ * a plain user: it may read both, never set the switch. */
+static void test_compressed_memory(void)
+{
+    static struct stats_compressed st;
+    EXPECT(stats_compressed(&st), 0);
+    EXPECT(st.processes <= STATS_COMPRESSED_PROCESSES, 1);
+    EXPECT(st.pool_bytes <= st.cap_bytes || st.cap_bytes == 0, 1);
+    EXPECT(st.strict <= 1, 1);
+    EXPECT(syscall3(SYS_STATS, STATS_COMPRESSED, &st, 1), -EINVAL);
+    EXPECT(syscall3(SYS_STATS, STATS_COMPRESSED, 16, 0), -EFAULT);
+    int strict = memory_strict();
+    EXPECT(strict == 0 || strict == 1, 1);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_GET, 1, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, 7, 0, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_SET, 2, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_POLICY, MEMORY_POLICY_STRICT_SET, 0, 1), -EINVAL);
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    if (me.uid != 0) {
+        EXPECT(memory_set_strict(!strict), -EPERM);
+        EXPECT(st.stored_bytes, 0);     /* root only (review K851-3) */
+    }
+    EXPECT(memory_strict(), strict);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1761,6 +1813,8 @@ int main(int argc, char **argv)
     test_pipes_and_signals();
     test_memory();
     test_rgroups();
+    test_memory_bands();
+    test_compressed_memory();
     test_port_attach();
     test_hwinfo();
     test_audio_streams();

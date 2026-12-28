@@ -43,6 +43,8 @@
 #ifndef SCHED_THREAD_H
 #define SCHED_THREAD_H
 
+#include "sync/rwsem.h"
+
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -97,6 +99,9 @@ struct thread {
     /* > 0 while it reads a FILE_FROM_MEDIA file (fs/vfs.c, K4): the file
      * systems' data reads (block_read_file_data) go to the disk itself. */
     uint32_t           reads_from_media;
+    /* The rwsems this thread holds, in either mode (sync/rwsem.h, WHO
+     * HOLDS IT); written only by the thread itself. */
+    struct rwsem      *rwsems_held[RWSEM_HELD_MAX];
     enum thread_state  state;
     int                exit_code;
 

@@ -1,0 +1,103 @@
+# Kovalen system audit: the master record
+
+What this is: the overall assessment of Kovalen from the full engineering
+audit the owner started on 28 December 2026. It holds the map of the code,
+the order the folders are audited in, the checklist of what has been read,
+each folder's verdict, and the cross-cutting weaknesses. The detail lives in
+the five files beside it:
+
+| File | Holds |
+| --- | --- |
+| BUGS_AND_RISKS.md | every finding, with its evidence, severity, verdict and status |
+| PERFORMANCE.md | measured costs, before/after numbers, optimisation work |
+| FEATURE_COMPLETENESS.md | each component against a mature implementation of its kind |
+| ROADMAP.md | the order of the audit's follow-up work, by dependency |
+| CHANGELOG.md | every change made by the audit, with its tests |
+
+The debt register stays PLAN.md section 4: a finding that is not fixed on
+the spot becomes a K-row there, and these files point to it. The project's
+own ROADMAP.md and PLAN.md remain the record of the project; this folder is
+the audit's.
+
+## How a folder is audited
+
+1. Read by the lead (the main session), in full.
+2. Four independent reviews by fresh agents that have not seen PLAN.md or
+   docs/: correctness and memory safety; concurrency and interrupts;
+   security and hostile input; maturity against mature systems plus
+   performance.
+3. Every claim checked against the code. Verdicts: **confirmed**, **true but
+   harmless**, **already fixed**, **wrong**. Unconfirmed ideas stay marked as
+   hypotheses.
+   Each folder is also read for a server (owner, 28 December 2026; K869):
+   what it needs to run with no desktop, unattended, administered from
+   afar - headless start, serial console, restarts, logs, limits.
+4. The owner reviews the confirmed findings and chooses what is fixed now.
+5. Each fix gets a test that fails without it; speed work is measured before
+   and after (`make bench`, `tools/bench_ab.sh`).
+6. Tests on QEMU are reported as QEMU; hardware behaviour stays open until
+   the owner checks it on the Legion.
+
+## The map (28 December 2026, Development d790b6d)
+
+Lines are C, headers and assembly, tests included.
+
+| Tree | Files | Lines | What it is |
+| --- | ---: | ---: | --- |
+| src/ | 1 129 | 457 000 | the kernel |
+| user/ | 720 | 347 000 | musl port, kui, window manager, desktop, apps, commands, Rust and C# |
+| tools/ | 81 | 18 000 | build and test tools, signing, benchmarks |
+| tests/ | 37 | 25 000 | host tests and end-to-end scripts |
+
+The kernel, by folder:
+
+| Folder | Files | Lines | Depends on |
+| --- | ---: | ---: | --- |
+| mm | 36 | 14 200 | arch, sync, lib |
+| sync | 14 | 3 171 | arch, sched |
+| sched | 20 | 7 162 | arch, sync, mm |
+| arch | 49 | 9 621 | lib |
+| boot (+ kernel.c) | 25 | 7 703 | everything it starts |
+| lib | 80 | 14 883 | none |
+| abi | 29 | 11 366 | proc, mm, security |
+| proc | 146 | 43 654 | mm, sched, fs, security |
+| security | 24 | 16 959 | fs, lib |
+| session | 25 | 12 491 | security, proc |
+| block | 15 | 11 526 | drivers, mm |
+| fs | 70 | 49 534 | block, mm, security |
+| drivers | 368 | 180 818 | arch, mm, sync, block, net |
+| net | 48 | 32 188 | drivers, mm, security |
+| input | 11 | 4 847 | drivers |
+| shell | 61 | 15 787 | proc, fs (now the rescue console) |
+| test | 9 | 2 101 | the KTEST runner |
+
+## The order (owner: lowest kernel layers first)
+
+The checklist. A folder is ticked only when all four reviews and the lead's
+read are done and its findings have verdicts.
+
+- [ ] 1. src/mm
+- [ ] 2. src/sync, src/sched
+- [ ] 3. src/arch
+- [ ] 4. src/boot, src/kernel.c
+- [ ] 5. src/lib
+- [ ] 6. src/abi
+- [ ] 7. src/proc
+- [ ] 8. src/security, src/session
+- [ ] 9. src/block, src/fs
+- [ ] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
+- [ ] 11. src/net
+- [ ] 12. src/input
+- [ ] 13. src/shell, src/test
+- [ ] 14. user/musl, user/lib, user/rust, user/csharp (the language platforms)
+- [ ] 15. user/kui, user/wm, user/look (toolkit and desktop)
+- [ ] 16. user/programs, user/commands, user/transfer (apps and services)
+- [ ] 17. tools/, tests/, the build system
+
+## Verdicts by folder
+
+(filled in as each folder is finished)
+
+## Cross-cutting weaknesses
+
+(filled in as patterns show across folders)

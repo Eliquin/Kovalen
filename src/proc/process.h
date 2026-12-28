@@ -70,6 +70,7 @@
 #include "proc/program_log.h"
 #include "proc/environment.h"
 #include "proc/region_tree.h"
+#include "mm/vmm.h"               /* struct vmm_table_account */
 
 struct interrupt_frame;
 struct thread;
@@ -280,7 +281,8 @@ struct process {
     bool               suspended;
     struct wait_queue  resume_waiters;  /* its threads while suspended      */
 
-    struct mutex       memory_lock; /* protects regions and the counts     */
+    struct rwsem       memory_lock; /* the regions and the counts: faults
+                                       read, every change writes (K831)   */
     /* An agent's program (K430 review): held by SYS_MEMORY's file map from
      * taking the file's handle until the mapping is added, and by a
      * revocation from closing the handles until it has looked at the
@@ -296,12 +298,33 @@ struct process {
      * evicts a page from a mapping. */
     size_t             private_pages;
     size_t             mapped_pages;
+    /* Its private pages compressed now (K851, docs/COMPRESSED_MEMORY.md):
+     * no RAM of their own, still promised. Atomic: faults bring them back
+     * under memory_lock read. */
+    size_t             compressed_pages;
+    /* The compressor's place in it (memory_lock read; one compressor at a
+     * time, process_compress_memory): where the next walk starts, and
+     * when the last walk over all of it ended (a page not used since
+     * then is cold). */
+    uintptr_t          compress_cursor;
+    uint64_t           compress_pass_ms;
     size_t             committed_pages; /* promised (mm/user_memory.h)    */
     size_t             touch_committed_pages; /* of those, the pages of
                                            MEMORY_ON_TOUCH mappings that
-                                           have RAM (memory_lock)         */
+                                           have RAM or are compressed
+                                           (memory_lock written, or read +
+                                           touch_lock)                    */
+    /* Faults run side by side under memory_lock read (K831): their
+     * promises on touch change committed_pages and touch_committed_pages
+     * under this. */
+    struct spinlock    touch_lock;
     size_t             reserved_pages;  /* in all regions: the address
                                            space it set aside             */
+    /* Its page tables (audit MM-3): promised like its memory, charged to
+     * its resource group, counted in its out-of-memory score. The count
+     * is atomic (charged under the space's lock, given back after it). */
+    struct vmm_table_account table_account;
+    size_t             table_pages;
     size_t             region_count;
     uint64_t           next_mapping_id;
 
@@ -388,6 +411,11 @@ struct process {
      * the session manager starts for the person (the login screen, the
      * desktop). A logout ends everything else (session/session.c). */
     bool               service;
+    /* Its chosen memory band (K835, abi/process.h MEMORY BANDS):
+     * MEMORY_BAND_APPS or _BACKGROUND; under the process lock. The band
+     * it is in is process_memory_band's (a service is SYSTEM; the front
+     * app FRONT). */
+    uint8_t            memory_band;
     /* A child of it ended (SYS_WAIT with pid -1 waits here). Under the
      * process lock. */
     struct wait_queue  child_waiters;
@@ -609,6 +637,13 @@ void process_unclaim_collect(struct process *p);
  * user mode, even if it's waiting for something - SIGKILL, which no
  * handler can catch. 0 or -ESRCH (finished). */
 int  process_kill(struct process *p);
+/* Print each of p's threads: its state, the wait queue it sleeps on, the
+ * system call it is in (number, first arguments, where in the program)
+ * and, if it is not running, its kernel call chain. For a program that
+ * hangs - a test prints it at its time-out, before the kill (K823). A
+ * thread that starts running during the walk may show a chain that is
+ * already out of date; nothing is changed. */
+void process_report_threads(struct process *p);
 /* The same, ending it with `code` (EXIT_OUT_OF_MEMORY from mm/fault.c) -
  * unless a kill is already pending, whose reason is kept. 0, -ESRCH, or
  * -EPERM for process 1 (only the kernel's end). */
@@ -934,6 +969,33 @@ void process_futex_key_put(enum futex_key_kind kind, void *key_object);
 /* For the page cache: pages of p that got (+) or lost (-) RAM. */
 void process_memory_account(struct process *p, int64_t private_delta, int64_t mapped_delta);
 
+/*
+ * COMPRESSED MEMORY (K851, docs/COMPRESSED_MEMORY.md). Compress up to
+ * `want` cold private pages of p - pages not used since its last full
+ * walk, which ended at least PROCESS_COLD_MS ago; with `hard`, any page
+ * not used since the bits were last cleared. Never waits for p's memory
+ * lock (busy: 0); never compresses securityk or the account service.
+ * Returns the RAM given back (pages freed less pool pages taken). Takes
+ * the compressor's lock; _locked is for its holder (process_compress_
+ * memory).
+ */
+#define PROCESS_COLD_MS 250
+size_t process_compress_cold(struct process *p, size_t want, bool hard);
+size_t process_compress_cold_locked(struct process *p, size_t want, bool hard);
+/* Tests only: each page is brought back the moment it is compressed. */
+void process_compress_race_for_tests(bool on);
+/* The same over every program, background band first, the front app last
+ * (K835's order); one caller at a time (the others wait). Thread context,
+ * no spinlock held; the caller may hold its own memory_lock. */
+size_t process_compress_memory(size_t want, bool hard);
+/* STATS_COMPRESSED's per-program list: up to `max` running programs with
+ * compressed pages. Returns how many were written. */
+/* Tests only: promise `pages` to p as a mapping would (compressing cold
+ * pages for room unless strict), then give them back. 0 or -ENOMEM. */
+int process_commit_for_tests(struct process *p, size_t pages);
+struct stats_compressed_process;
+size_t process_compressed_list(struct stats_compressed_process *out, size_t max);
+
 /* Map pages at a fixed address (program loading). */
 int  process_map_fixed(struct process *p, uintptr_t start, size_t pages,
                        unsigned vmm_flags, enum region_kind kind);
@@ -948,6 +1010,17 @@ void process_free_all_memory(struct process *p);
  * at `start`, with vmm_flags' rights (VMM_WRITE: private, copied on the
  * first write; VMM_EXEC: executable). Fixed like REGION_IMAGE. 0 or an
  * error, with nothing changed. */
+/* Tests only (audit MM-2): a function run in the middle of cutting a file
+ * region in two (NULL: none). */
+struct page_cache;
+void process_memory_set_split_hook_for_tests(void (*hook)(struct page_cache *pc));
+/* Called by a fault with memory_lock let go, before it reads a file page
+ * (K831); NULL to stop. */
+void process_memory_set_unlocked_read_hook_for_tests(void (*hook)(struct process *p));
+/* Make the process's page tables count against it (audit MM-3). Called
+ * once at spawn, after its resource group is set and before anything is
+ * mapped. */
+void process_memory_charge_tables(struct process *p);
 int process_map_image_file(struct process *p, uintptr_t start, size_t pages,
                            unsigned vmm_flags, struct vfs_file *file, uint64_t file_page);
 
@@ -1034,6 +1107,20 @@ void process_count_io(unsigned kind, int64_t bytes);
  * NULL if there is none.
  */
 struct process *process_pick_out_of_memory_victim(const struct process *toucher);
+
+/* K835 (abi/process.h, MEMORY BANDS). The band `p` is in now. */
+unsigned process_memory_band(const struct process *p);
+/* PROCESS_MEMORY_BAND's rules, for `caller`. */
+int process_set_memory_band(struct process *caller, int64_t pid, unsigned band);
+/* PROCESS_SET_FRONT (the caller checked it owns the screen). */
+void process_set_front(int64_t pid);
+int64_t process_front(void);
+/* SIGMEMORY to every running program in bands 1-3 (at most 256), unless
+ * that was done less than 2 s ago or another thread is sending it. True
+ * if sent now. Thread context. */
+bool process_memory_notice(void);
+/* Milliseconds since the last notice went out (UINT64_MAX: never). */
+uint64_t process_memory_notice_age_ms(void);
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
 /* Programs being taken apart now: still alive, but ending (a thread is in

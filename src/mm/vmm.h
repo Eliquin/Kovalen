@@ -34,8 +34,31 @@
  * An address space = one set of page tables. Every process has its own;
  * the upper (kernel) half is the same in all of them.
  */
+/*
+ * Who pays for a program's page tables (audit MM-3). Before, they came
+ * straight from the page allocator, promised by nobody: a program with
+ * thousands of one-page mappings far apart made tens of MiB of tables
+ * outside every limit (its own, its resource group's, the machine's
+ * promises, the kernel's reserve). Now each table of a user half is
+ * charged to the account set on its space when made, and given back when
+ * freed. Both may run with the space's lock held and interrupts off (a
+ * failed walk gives back the tables it made before unlocking): neither
+ * may sleep, allocate or take a lock, and they may run on two CPUs at once
+ * (atomic counts). charge returns 0, -ENOMEM (the machine can't promise
+ * or hold it: the fault's out-of-memory handling may end another program)
+ * or -EDQUOT (the account's own limit: only the program that touched it
+ * is ended, as for a refused promise on touch); the mapping fails with it.
+ */
+struct vmm_table_account {
+    int  (*charge)(struct vmm_table_account *account);
+    void (*uncharge)(struct vmm_table_account *account, size_t tables);
+};
+
 struct address_space {
     phys_addr_t     pml4;       /* physical address of the top-level table */
+    /* Charged for each table of the lower half but the top one (NULL: no
+     * one; the kernel's space and spaces made for tests). */
+    struct vmm_table_account *account;
     struct spinlock lock;       /* protects the LOWER half's tables        */
     /* The CPUs that have it loaded in CR3 (bit = CPU index): the ones that
      * may cache its translations, so a TLB shootdown for its lower half
@@ -53,6 +76,10 @@ struct address_space {
  * with -EPERM - the kernel image and the direct map can't be changed.
  */
 
+/* Set who pays for the space's lower-half tables from now on. Set once,
+ * right after vmm_space_create, before anything is mapped in it. */
+void vmm_space_set_account(struct address_space *space, struct vmm_table_account *account);
+
 /* Build the kernel's page tables and switch to them. Needs pmm_init(). */
 void vmm_init(void);
 /* Has vmm_init() finished (our tables active, vmm_alloc usable)? */
@@ -65,7 +92,8 @@ struct address_space *vmm_kernel_space(void);
  * Returns 0, -EINVAL (bad space, unaligned/non-canonical address, illegal
  * flags, user page in the kernel half or the other way round), -EPERM
  * (frozen kernel address), -EEXIST (already mapped, or inside a huge
- * page), or -ENOMEM (no memory for a new page table). On failure nothing
+ * page), -ENOMEM (no memory for a new page table) or -EDQUOT (the
+ * space's account refused a new table: its own limit). On failure nothing
  * has changed: page tables created on the way are freed again.
  */
 int vmm_map_page(struct address_space *space, uintptr_t va, phys_addr_t pa,
@@ -167,6 +195,13 @@ bool vmm_in_kernel_area(uintptr_t va);
  */
 struct address_space *vmm_space_create(void);
 void vmm_space_destroy(struct address_space *space);
+
+/* Is every byte of the page at `page` RAM in the firmware's memory map
+ * (usable, bootloader, ACPI)? The direct map maps an entry's edge page
+ * only then (K828). Exposed for the tests. */
+struct boot_memory_region;
+bool vmm_page_wholly_ram(const struct boot_memory_region *map, size_t count,
+                         phys_addr_t page);
 void vmm_activate(struct address_space *space);
 /* The space loaded on THIS CPU (call with interrupts off or preemption
  * disabled to be sure the answer is about the CPU you are still on). */
@@ -208,6 +243,38 @@ int64_t vmm_unmap_range_each(struct address_space *space, uintptr_t va, size_t p
                              vmm_page_fn each, void *context);
 /* Unmap user page `va` only if it maps frame `expected`: 0 (and whether
  * it was dirty), -ENOENT (not mapped, or another frame), -EINVAL. */
+/*
+ * BATCHED UNMAPS (K830): vmm_unmap_if_batched clears the entry like
+ * vmm_unmap_if but leaves the TLB alone, noting in `batch` which CPUs had
+ * the space loaded; vmm_unmap_batch_flush then makes every one of them
+ * forget everything, once, for the whole batch. Until that returned the
+ * caller must neither free nor reuse the frames, nor let the pages be
+ * mapped again (a CPU could read the old frame through a stale entry
+ * while the new one is written). Meant for CLEAN pages: an entry the CPU
+ * had not marked dirty can't be written through a stale translation (a
+ * write must set the dirty bit, which walks the tables and faults). Empty
+ * page tables are left in place (freed with the space, or by a later
+ * unmap of the range). */
+struct vmm_unmap_batch {
+    uint64_t cpus;              /* had one of the spaces loaded            */
+    size_t   pages;             /* entries cleared since the last flush    */
+};
+int  vmm_unmap_if_batched(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                          bool *dirty_out, struct vmm_unmap_batch *batch);
+void vmm_unmap_batch_flush(struct vmm_unmap_batch *batch);
+/*
+ * K845: was the user page at `va` (if it still maps `expected`) used since
+ * this was last asked? Reads and clears the entry's accessed bit: 1 used,
+ * 0 not, -ENOENT not mapped there (or another page), -EINVAL a bad
+ * request. A cleared bit joins `batch` (flushed by vmm_unmap_batch_flush):
+ * until then a CPU holding the translation uses the page without marking
+ * it again, so the next question would wrongly answer "not used" - the
+ * flush makes every CPU look the entry up afresh. (Linux on x86 skips
+ * that flush and accepts the wrong guesses; reclaim here flushes in
+ * batches anyway, so it costs one more page in a flush it makes.)
+ */
+int vmm_test_clear_accessed(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                            struct vmm_unmap_batch *batch);
 int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected,
                  bool *dirty_out);
 /* Make user page `va`, which must map `expected`, map `pa` with `flags`
@@ -215,6 +282,59 @@ int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected
  * -EINVAL. */
 int vmm_replace_page(struct address_space *space, uintptr_t va, phys_addr_t expected,
                      phys_addr_t pa, unsigned flags, bool *dirty_out);
+/*
+ * PARKED PAGES (K851, docs/COMPRESSED_MEMORY.md). A private program page
+ * may be compressed: its entry is "parked" (not present, PTE_PARKED,
+ * arch/x86_64/paging.h). While it is being compressed the entry is
+ * "pending" and still holds the frame; once stored it holds the pool
+ * handle (mm/compressed.h) and the frame is free. Every change is made
+ * under the space's lock with an atomic exchange, so a fault, the
+ * compressor and an unmap always agree who owns the frame or the handle.
+ * Unmapping a range (vmm_unmap_range...) and destroying the space free
+ * what parked entries hold.
+ */
+struct vmm_parked_page {
+    uintptr_t   va;
+    phys_addr_t frame;
+};
+/* Walk user pages [va, va + pages): a private, present, program-visible
+ * page used since the last walk (accessed bit) has the bit cleared; one
+ * not used is parked pending (if `park`, and it wasn't marked as not
+ * compressing) and listed in `out`, until `max` are. Both join `batch`:
+ * flush it before reading a parked frame (a CPU might still write it
+ * through a stale translation) - the pages can't be touched meanwhile, a
+ * fault on a pending entry takes the frame back. *next: where to go on.
+ * Returns how many were parked, or -EINVAL. */
+int64_t vmm_park_scan(struct address_space *space, uintptr_t va, size_t pages, bool park,
+                      struct vmm_unmap_batch *batch, struct vmm_parked_page *out, size_t max,
+                      uintptr_t *next);
+/* Pending `frame` at `va` becomes compressed `handle`: 0, or -ENOENT (the
+ * entry changed: a fault took the frame back, or the range went). */
+int vmm_park_finish(struct address_space *space, uintptr_t va, phys_addr_t frame, uint64_t handle);
+/* Pending `frame` at `va` is mapped again with `flags` (VMM_USER at
+ * least), marked as not compressing if `no_compress`: 0, or -ENOENT. */
+int vmm_park_restore(struct address_space *space, uintptr_t va, phys_addr_t frame,
+                     unsigned flags, bool no_compress);
+enum vmm_park_state {
+    VMM_NOT_PARKED,
+    VMM_PARKED_PENDING,         /* *value: the frame                       */
+    VMM_PARKED_COMPRESSED,      /* *value: the handle                      */
+};
+enum vmm_park_state vmm_park_state(struct address_space *space, uintptr_t va, uint64_t *value);
+/* Compressed `handle` at `va`: `fill(handle, page)` fills frame `fresh`
+ * (through the direct map) under the space's lock and, if it returns 0,
+ * the page is mapped there with `flags` - the caller then frees the
+ * handle. Returns 0, fill's error (the entry stays parked), or -ENOENT
+ * (it changed: `fresh` is still the caller's). */
+int vmm_unpark_compressed(struct address_space *space, uintptr_t va, uint64_t handle,
+                          phys_addr_t fresh, unsigned flags,
+                          int (*fill)(uint64_t handle, void *page));
+/* vmm_unmap_range, and how many compressed pages it freed (their handles
+ * go back to the pool; a pending page is reported as a mapped one). */
+int64_t vmm_unmap_range_counted(struct address_space *space, uintptr_t va, size_t pages,
+                                void (*release)(phys_addr_t pa, void *context), void *context,
+                                size_t *compressed_freed);
+
 /* Set the permissions (VMM_WRITE, VMM_EXEC, VMM_USER only) of every
  * mapped user page in the range: `shared_flags` for VMM_SHARED pages
  * (frames owned by shared memory or the page cache), `flags` for the

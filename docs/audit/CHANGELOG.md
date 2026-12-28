@@ -1,0 +1,340 @@
+# Changes made by the audit
+
+Every fix, change and test the audit makes, newest last, with its commit,
+the tests that prove it, and where it was verified (QEMU or the Legion).
+
+## src/mm, round 1 (wip/audit-mm, 28 December 2026)
+
+Each fix was run with its test (QEMU), then taken out again to see the
+test fail ("mutation check"). Not on the Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| MM-1 | `make_room` / `take_frame` never evict the page the caller holds (`keep`) | making_room_never_evicts_the_page_being_copied | yes |
+| MM-2 | `page_cache_split_region` / `page_cache_merge_regions`: the region's new size and the new piece reach the cache under one hold of its lock | cutting_a_shared_file_mapping_is_one_step_for_the_page_cache | yes (kernel panic `cp->mapcount == 0`) |
+| MM-3 | user page tables charged to the program (`table_pages`), its group and the machine's promise; counted in the out-of-memory score; one reclaim and retry in the fault path | page_tables_are_charged_to_the_program_and_its_group | yes |
+| MM-4 | process 1 out of memory in ring 3 waits (ends another program, sleeps, retries) instead of ending | process_one_out_of_ram_waits_for_memory_and_is_never_ended | yes |
+| MM-5 | `pmm_free_pages_now()` (lock-free) and `pmm_total_pages()` replace `pmm_get_stats` on the fault and allocation paths | mm.fault/anon_write_fault: -14 %, within the noise on QEMU | - |
+| MM-7 | range walks (unmap, protect, dirty harvest) skip missing upper tables | range_walks_skip_missing_tables_and_miss_no_page; unmap of 1 GiB with one page 18 ms -> 115 us | yes (no skip; a skip one level too far) |
+| MM-8 | word-wise run searches; free words skipped in kva_reserve; STATS_MEMORY keeps the largest run 250 ms | free_runs_are_found_word_by_word_exactly_as_bit_by_bit; largest run -80 %, fragmented search -63 % | yes (middle runs ignored; wrong first fit) |
+| MM-6 | a file that grows zeroes its old last page past the old end (`zero_past_old_end`) | a_growing_file_never_takes_bytes_stored_past_its_end | yes |
+| MM-11 | `vmm_alloc` takes `VMM_WRITE` only; `vmm_map_physical` refuses the kernel image | vmm_refuses_writable_executable_and_unknown_flags | yes |
+| MM-13 | `pmm_layout_covers` starts from a binary search | pmm_layout_covers_finds_the_region_at_every_edge_of_a_long_table | no (guards answers; speed fix) |
+| MM-14 | `pmm_free_deferred` has the fence and stash-mark re-check | none (race not reproducible in a KTEST) | - |
+| MM-17 | only the two user-copy instructions may page in from kernel mode | only_the_user_copy_instructions_may_page_in_from_the_kernel | yes |
+| MM-18 | a boot warning for missing NX, SMEP, SMAP | seen in the QEMU log (no SMEP/SMAP there) | - |
+
+Debt rows: K824-K830 (MM-9, 10, 12, 15, 16, 19, 20); K831-K840 (completeness
+and performance gaps found by the review).
+
+Also: the reserve and on-touch tests count the program's page tables now
+(MM-3 charges them); the MM-8 test was made stronger after it missed a
+mutation (it compared over all of RAM). Tests run: every src/mm and
+src/proc test before MM-7/MM-8 (513/517: the four on-touch tests then
+fixed, 16/16 twice); after MM-7/MM-8 every src/mm test (79/79) and the
+memory statistics, Task Manager, reserve and on-touch tests (16/16). The
+full `make test` has not run yet.
+
+### Review of the fixes (MMR-1..6)
+
+| Item | Change | Test | Fails without the fix |
+|---|---|---|---|
+| MMR-1 | table refusals by the process's or group's limit are -EDQUOT | page_tables_are_charged_to_the_program_and_its_group | yes (-12 instead of -122) |
+| MMR-2 | process 1 at its own limit ends nobody | process_one_at_its_own_limit_waits_and_ends_nobody | yes (the bystander was ended) |
+| MMR-3 | tables marked backed | the table test's unbacked check | yes |
+| MMR-4 | make_room writes back pages dirty only in a mapping | making_room_writes_back_pages_dirty_only_in_a_mapping | yes (-ENOMEM) |
+| MMR-5 | pmm_total_pages atomic | none (no visible effect) | - |
+| MMR-6 | vmm.h account contract | doc only | - |
+
+When MMR-1, 2, 3 and 4 were broken together, the table test failed only on
+MMR-3's check, not on MMR-1's. MMR-1 broken alone was caught. Why the
+combined run returned -EDQUOT was not found out.
+The run of every src/mm and src/proc test on 51ebfcc (before these):
+518/519, the one failure the known K823 (a fuzz run hanging at start).
+Every src/mm and src/proc test on 11ed9be (after the review fixes):
+520/521. The one failure was K823 again (fuzz seed 1 hung at its start,
+exit code -2). Alone 4/4 on 1 CPU afterwards. Seen in both folder runs
+today: K823 stays open and comes before any merge.
+
+### mm debt, batch 1 (K824-K829)
+
+| Item | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K824 | 32-bit DMA searched below 4 GiB, one page too | pages_below_a_limit_are_found_there_one_page_too | yes (after the test put a high page into the stash) |
+| K825 | a cache whose size can't be read: off the registry, broken | a_cache_whose_size_cannot_be_read_is_never_an_empty_file | yes (read 0 bytes, not -EIO) |
+| K826 | private copies, the bounce buffer, freed DMA buffers wiped | a_freed_dma_buffer_..., a_private_copy_of_a_file_page_... | yes (both) |
+| K827 | stash check reads the marks only | the_consistency_check_leaves_stashed_pages_free_... | yes |
+| K828 | direct map: edge pages only if wholly RAM | the_direct_map_takes_an_edge_page_only_if_all_of_it_is_ram | yes |
+| K829 | space teardown repeats until no CPU has it | none (needs a CPU move at one point; tests run on 1 CPU) | - |
+
+Every src/mm test after K824-K829: 82/82 (before K826).
+
+### mm debt, batch 2 (speed: K830, K837, K838)
+
+| Item | Change | Test | Fails without the fix | Measured |
+|---|---|---|---|---|
+| K837 | shared memory promised at creation, pages on first touch | shared_memory_takes_its_pages_on_first_touch | yes | 8 MiB made, 1 page touched: 6.04 ms -> 43 us (3 boots a side) |
+| K830 | reclaim: one TLB flush per 64 mapped pages, frames freed after it | reclaim_flushes_mapped_pages_in_batches | yes | flush requests counted by the test; in part: the flush stays under the cache's lock (registry_lock too) |
+| K838 | heap classes 2048/4096/8192 in 32 KiB medium slabs, headers outside the slots | kheap_medium_blocks_never_read_..., aligned_page_runs_... | yes (forged header read as damage) | 2 KiB -57 %, 4 KiB -56 %, 8 KiB -46 %, rest the same (5 boots a side) |
+
+The first K838 folder run panicked in mm_stress (the medium table's pages were added to `registry_pages`, which also sizes the registry's own free); fixed in ca30f5a. Then src/mm, src/lib, src/proc: 622/622. src/mm + src/fs after K830: 300/300.
+
+### mm debt, batch 3 (K831, option A)
+
+| Item | Change | Test | Fails without the fix | Measured |
+|---|---|---|---|---|
+| K831 | `memory_lock` a reader-writer lock (sync/rwsem.c); faults read it side by side; file pages read with it let go | four rwsem tests, faults_of_one_program_run_side_by_side, a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file | yes (fault taking it to write: 1422; read under the lock: 1493) | 4 threads of one program: 54.5k -> 96.3k faults/s (5 boots a side) |
+
+src/mm, src/proc, src/sync, src/session, src/lib on 4 CPUs: 720/720;
+src/mm, src/proc, src/sync on 1 CPU: 556/556.
+
+
+### Fresh review of the mm debt fixes (K824-K831, K837, K838)
+
+An agent that had not seen the plan reviewed `31461ab^..fac3085` (src only). Each claim checked against the code:
+
+| # | Claim | Verdict | Action |
+|---|---|---|---|
+| 1 | a 1-8 KiB kmalloc fails when no 32 KiB aligned run is free (no fallback) | true | falls back to a large block; test kheap_medium_sizes_fall_back_when_no_span_can_be_had (mutation caught) |
+| 2 | 1-8 KiB blocks lost their guard page | true, a hardening trade-off | K841 |
+| 3 | a half-read page and two private-copy failure paths freed unwiped | true | wiped; test a_failed_page_read_is_wiped_and_not_read_again (mutation caught; the copy paths can't be failed from a test) |
+| 4 | futex keys, file mapping lists, range checks take the memory lock to write | true | read; covered by faults_of_one_program_run_side_by_side (mutation caught) |
+| 5 | a failing page is read three times per fault | true | the unlocked read's error is the answer; same test (mutation caught) |
+| 6 | batched reclaim leaves empty page tables charged | true, bounded | K843 |
+| - | the aligned page scan starts at word 0 with interrupts off | true, minor | K842 |
+
+The review found the rwsem, the parallel fault paths, the lazy shared memory, the batched TLB flush and K827-K829 correct.
+
+### mm design item K832 (read-ahead and fault-around)
+
+- A fault that finds its page missing reads a window, in one request:
+  4 pages, doubling to 32 (128 KiB) while the faults come in order. Only
+  for files on a device; a RAM file system's pages are copied one by one.
+- After mapping its page, a fault maps the cached pages of its 16-page
+  block (one page table).
+- Tests: faults_read_a_mapped_file_ahead_in_growing_windows (a file on the
+  test disk: 5 requests, not 64), a_fault_maps_the_cached_pages_around_it,
+  a_ram_file_is_not_read_ahead; each mutation-checked (the window off;
+  fault-around off; windows on RAM files).
+- Folder runs: 4 CPUs (mm, proc, sync, fs, lib) 868/868; 1 CPU (mm, proc,
+  sync) 559/560, the one failure the desktop's frame test (K844), which
+  passed 4/4 when rerun.
+- Benchmark: PERFORMANCE.md (cached walk -34 %).
+
+### mm design items K833 and K834 (aging across files; the memory keeper)
+
+- K833: every cached page is on one of two global lists (inactive and
+  active) under one spinlock. A use (a fault that maps the page, or a
+  read that doesn't just go on where the last stopped) counts; a page
+  used twice moves to the active list when reclaim meets it. Reclaim
+  walks the lists across all files and only TRIES each cache's lock.
+- K834: the "memory keeper" kernel thread gives back clean unmapped
+  cache when free RAM falls below a low mark (reserve + max(RAM/256,
+  1 MiB)), up to a high mark (low + the same). The marks and the pages
+  given back early (by the thread) and late (inside an allocation) are
+  in struct memory_stats and in `mem`.
+- Tests: reclaim_keeps_pages_used_twice_over_newer_pages_used_once,
+  the_memory_keeper_gives_back_cache_below_the_low_mark, each mutation-
+  checked (no second chance; a keeper that gives nothing back).
+- Fresh review (one agent, code only), checked against the code:
+
+| # | Finding | Verdict | Done |
+|---|---|---|---|
+| 1 | a small file read whole again counts as used once (only the page number was compared) | true | a read is a new use unless it goes on where the last stopped; test a_small_file_read_whole_twice_outlives_a_newer_one_read_once (mutation caught) |
+| 2 | the keeper is woken for every page taken while nothing is left to give | true | no wake within 1 s of a futile run; test the_memory_keeper_is_not_woken_again_while_nothing_is_left (mutation caught) |
+| 3 | one reclaim call can walk every cached page twice under registry_lock | true | at most 32 pages looked at per page asked for |
+| 4 | a busy cache's page loses its use on a skip | true, minor | the use is put back when the cache's lock is busy |
+| 5 | the K833 test could take A's pages after B's in the same call | true (depends on what else is cached) | the test reclaims one page per call |
+| 6 | the keeper test assumes free RAM stays steady | true but harmless | none |
+
+  The review found the cache lifetime (destroy against a reclaimer
+  holding the trylock), the lock order, the counts, the flush order and
+  the wait-queue use correct. It is noted that mapped pages' use isn't
+  seen (K845).
+- Folder runs before the review fixes: 4 CPUs (mm, proc, sync, fs, lib,
+  block) 925/925; 1 CPU (mm, proc, sync) 563/563. Not measured on the
+  Legion; no benchmark (the change is about which pages go, not speed;
+  the per-hit cost is one atomic store).
+
+## K835: memory bands, the front app, SIGMEMORY (28 December 2026)
+
+Owner's design: four bands ended last to first (services never for a
+program's memory; the front app; the other apps; background agents and
+jobs), a warning to programs before anything is ended, the band shown
+and changed in Task Manager. Contract: abi/process.h MEMORY BANDS.
+
+- Kernel: `struct process` memory_band; band_locked (services, process
+  1 and securityk SYSTEM; the desktop's front pid FRONT); PROCESS_MEMORY_BAND
+  (op 12) with SIGNAL_SEND's rules; PROCESS_SET_FRONT (op 13, the screen's
+  owner only; cleared when it lets go); the picker by band, then size;
+  a service that runs out itself is ended when it holds more than the
+  band's pick; SIGMEMORY (23, ignored by default) to bands 1-3 at most
+  every 2 s, one sender at a time; every failing touch waits until 250 ms
+  after the last notice; the memory keeper warns early.
+- Desktop: tells the kernel the front program on every focus change.
+- Task Manager: a Memory band column (off by default), Properties shows
+  and moves the band (Apps <-> Background; Apps is person-only), refusals
+  name the rule, `--json` gives `memory_band`.
+
+Fresh review (security and concurrency), every point checked:
+
+| # | Claim | Verdict |
+|---|-------|---------|
+| 1 | An agent could move the person's programs (the desktop too) into Background | true, fixed (agent_may_touch) |
+| 2 | Same uid was enough: a background program could demote the desktop | true, fixed (descendant or foreground, as signals) |
+| 3 | A leaking service ended every user program before itself | true, fixed |
+| 4 | The notice's static array could be overwritten by a second sender | true, fixed (one sender at a time) |
+| 5 | The 250 ms grace held only for the notice's sender | true, fixed (wait after any notice) |
+| 6 | low_mark read plainly; unsigned wrap | true, fixed |
+| 7 | Band before size: a small job is ended before a big app | true, by design; documented |
+| 8 | A stale front pid after the desktop lets go | true, fixed (cleared on release) |
+| 9 | A comment and the contract's field name wrong | true, fixed |
+| 10 | Tests didn't prove some claims | partly fixed (agent refusal, foreground rule, leaking service); open: a handler receiving SIGMEMORY and the fault path's wait are not tested |
+
+Tests (QEMU): memory_band_test.c (4), desktop_front_test.c,
+syscalltest test_memory_bands, Task Manager's selftest; 12/12 with the
+old out-of-memory and Task Manager tests. Mutations, each caught: band
+order, the 2 s limit, the agent's raise, the agent touching the person's
+program, the foreground rule, the leaking service, SIGMEMORY ignored by
+default, the desktop naming the front app. Not on the Legion.
+
+## K845: mapped pages aged by the CPU's accessed bits (28 December 2026)
+
+Before: the page cache's aging (K833) could not see a program using a
+mapped page, so reclaim took a running program's busy code and data as
+readily as pages nobody touched.
+
+Now: `page_cache_reclaim` reads and clears the accessed bit in every
+mapping of a mapped page it meets (`vmm_test_clear_accessed`, under the
+space's lock; cleared entries join the walk's TLB batch so CPUs look them
+up afresh). A page used since the last look counts as two uses and is
+kept. Each page is asked once per reclaim call. The memory keeper and
+`page_cache_shrink` touch no page tables. `RECLAIM_HARD`, the fault
+path's last step before a program is warned or ended, takes used mapped
+pages too.
+
+Test: `reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest`
+(maptest's `hot` mode reads 16 of 64 mapped pages in a loop; reclaim must
+take the 48 others and never the 16; then a hard reclaim takes them and
+the program reads them back). Mutation (the check switched off): a used
+page went missing after 54 of 132 steps, the test failed. With the fix:
+0 lost. Second mutation (the hard reclaim behaving as the normal one):
+it took 0 of the 16 used pages, the test failed; with the fix it takes
+16 and the program reads all 16 back (3/3 runs). Related tests (reclaim,
+page cache, mapped files, read-ahead, CPU caches, out of memory, memory
+bands) 66/66 with repeat 2; the K845 test 60/60 on one CPU before the
+review fixes. QEMU only; not on the Legion.
+
+Fresh review (read-only agent), verdicts:
+
+| # | Claim | Verdict |
+|---|-------|---------|
+| 1 | A kept page could be demoted by the balancing and asked again in the same call, its bit just cleared, and taken | True; fixed (asked once a call) |
+| 2 | That made the test a flake risk | True; fixed with 1 |
+| 3 | The keeper cleared bits (and flushed TLBs on every CPU) for mapped pages it can never take | True; fixed (only the mapped pass asks) |
+| 4 | No fallback: if every mapped page was used, reclaim freed nothing and a program was ended sooner | True; fixed (RECLAIM_HARD in the fault path) |
+| 5 | Header comment overstated | True; rewritten |
+
+Lock order, TLB flushing, mapcount matching and the dirty-bit race were
+checked by the review and found correct.
+
+## K851: compressed memory (28 December 2026)
+
+Kovalen has no swap, so a full RAM could only drop file pages or end a
+program. Cold private pages of programs are now compressed with LZ4
+1.10.0 (BSD, vendored in src/lib/lz4 with SHA-256 hashes) into a pool
+in RAM, at most a quarter of it, and brought back on the next touch.
+The design and the owner's decision (half the saving counts towards
+promises, a strict switch counts none) are in docs/COMPRESSED_MEMORY.md.
+
+What changed: the pool (mm/compressed.c); parked page-table entries
+(PTE_PARKED, PTE_PARK_PENDING, PTE_NO_COMPRESS) in mm/vmm.c; cold walks
+per process with a 250 ms cold guard, the bands' order and one
+compressor at a time (proc/process_memory.c, proc/process.c); the
+memory keeper, the fault path and a refused promise compress before
+anything is ended; the out-of-memory pick counts compressed pages half;
+STATS_COMPRESSED and MEMORY_POLICY for user space; `mem` shows it all
+and takes `strict on|off` (root). The Settings switch and a Task
+Manager column are K852.
+
+Tests (src/mm/compressed_test.c, 5 KTESTs): the pool stores and brings
+back zero, text and noise pages; the vmm parks, restores, finishes,
+brings back and frees entries on unmap and on destroy, and keeps a
+table that holds only a compressed entry; a real program (`maptest
+cold`) keeps every page intact while half its memory is compressed and
+half of that is unmapped, and its count of compressed pages matches its
+page tables at that moment; a damaged pool slot ends only its program;
+a refused promise compresses cold pages of another program, not when
+strict. Also syscalltest (the new ops, -EPERM for a plain user) and the
+`mem` self-test. Wider run (memory, process, fault, syscall fuzz and
+the rest): 189/189 before step 2.
+
+Mutations, each caught by a failing check:
+
+| Mutation | Caught by |
+|----------|-----------|
+| A refused promise doesn't compress | the refused-promise test |
+| Strict ignored by the retry | the refused-promise test |
+| A fault doesn't bring a compressed page back | the program tests |
+| Unmapping doesn't account compressed pages | the program test's count |
+| No cold guard (a page called cold at once) | the program test |
+| A table with only parked entries counted empty | the vmm test |
+
+Benchmark (KBENCH mm_compressed, QEMU, 3 boots): compress a text page
+17-27 us, a zero page 2.5-4.3 us, decompress 4.5-8.7 us, park +
+compress + bring back 24-44 us. QEMU only; not on the Legion.
+
+Fresh review (read-only agent), verdicts:
+
+| # | Claim | Verdict |
+|---|-------|---------|
+| 1 | The per-program compressed count could wrap: the entry said "compressed" before the count went up, and a fault could bring it back in between | True; fixed (counted first, undone if finish loses), and asserted never below 0 |
+| 2 | "Freed" counted every stored page, not the RAM given back less the pool pages taken | True; fixed (net of pool growth) |
+| 3 | Compressibility side channel and copies left in the pool | True; fixed: freed slots wiped, compressed byte counts root only, securityk and the account service never compressed |
+| 4 | A damaged page: wrong message; a system call's copy didn't end the program; a log line per touch | True; fixed (the program is ended once, said once, right message) |
+| 5 | The strict switch left no record | True; fixed (a log line with who) |
+| 6 | Bringing back clears a page LZ4 then overwrites | True, minor; kept: user_page_alloc's reclaim on shortage is wanted there (about 1 us in 4.5-8.7) |
+| 7 | Bring-back giving up after 8 rounds failed a debugger write with -EFAULT | True; fixed (-EAGAIN, retried) |
+| 8 | Programs past 256 per band never compressed | Wrong: there are never more than 256 programs (PROCESS_LIST_MAX) |
+| 9 | Pages written only by the kernel look cold | True but harmless (debugger writes) |
+| 10 | The keeper warned programs before compression had a second look | True; fixed (a hard pass first when below the low mark) |
+| 11 | Exact-match compares on pending entries are brittle | True, low risk: nothing sets bits in a not-present entry; kept |
+| T | No concurrency test; tests raced the keeper | True; fixed: a program writing while compressed hundreds of times (no write lost), tests now take the compressor's lock |
+
+Checked by the review and found sound: park, flush, compress and finish
+order (no lost write through a stale TLB entry), the compressor against
+unmap, exit and mprotect, the lock order, the handle encoding, the two
+new system call ops.
+
+Mutations of the review fixes, each caught: RAM given back counted
+gross (the program test), the slot not wiped (the wiped-slot test),
+protected services compressed (the protected test), the copy path not
+ending the program (same test), the count after finish again (the
+certain race test: "assertion failed: was > 0"; with random timing
+alone the churn test did not hit that window in 3 runs, hence the
+test-only switch that brings a page back at once).
+
+### Outside review of src/mm (owner, 28 December 2026)
+
+| Point | Verdict |
+|---|---|
+| P1 compressed_free zeroes with an unchecked length; decode doesn't check header geometry | true (reached only by memory damage or a kernel bug); K854 |
+| P2 pmm_alloc_pages_below ignores the last partial bitmap word | true but harmless today (the 32-bit DMA limit is aligned); K855 |
+| Keep auditing address-space teardown, TLB shootdown, deferred frees and parked pages together | agreed; K841-K843 and the next concurrency pass |
+| Measure the cost of always-on heap checks | agreed; part of the next mm bench pass |
+| Hardware validation | open: the Legion check |
+
+### The full test before the merge (28 December 2026)
+
+`make test` on 529f751: plain kernel 1743/1745. Both failures were my K835
+tests assuming pid 1 (accountk) is alive; an earlier test in a full run
+restarts accountk. Fixed (they now pick a live service or someone else's
+program) and rerun 2/2 after the account-service test. The rest of
+`make test` then ran from the IOMMU part on: IOMMU 723/724 (a USB
+twin-stick reattach test, a timing flake: 3/3 on rerun), the licence
+check failed (LZ4 missing from its list: fixed, passes), then host
+checks, Secure Boot, boot policy 18/18, boot stages 13/13, recovery,
+boot menu, GPT stick, secure screen, hardware faults, service kill,
+scrollback, battery, Rust and C# checks, the quick fuzzers, early fault,
+no-AML 311/311 and C# 20/20 all passed. QEMU only.
+

@@ -27,6 +27,7 @@
 #include "mm/kheap.h"
 #include "mm/vmm.h"
 #include "mm/dma.h"
+#include "mm/compressed.h"
 #include "mm/memory.h"
 #include "lib/string.h"
 
@@ -183,11 +184,13 @@ static void heap_realloc_grow(void *arg, uint64_t n)
 
 KBENCH(mm_kheap)
 {
-    static const size_t sizes[] = { 16, 64, 256, 1024, 2048, 8192, 65536, 262144 };
+    /* 2k-8k: large blocks kept for reuse until K838, medium slabs since
+     * (the labels kept for comparison with older runs). */
+    static const size_t sizes[] = { 16, 64, 256, 1024, 2048, 4096, 8192, 65536, 262144 };
     static const char *const labels[] = {
         "kmalloc_free_16", "kmalloc_free_64", "kmalloc_free_256", "kmalloc_free_1024",
-        "kmalloc_free_2k_kept", "kmalloc_free_8k_kept", "kmalloc_free_64k_kept",
-        "kmalloc_free_256k_mapped",
+        "kmalloc_free_2k_kept", "kmalloc_free_4k", "kmalloc_free_8k_kept",
+        "kmalloc_free_64k_kept", "kmalloc_free_256k_mapped",
     };
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
         kbench_time(kb, labels[i], heap_one, (void *)(uintptr_t)sizes[i]);
@@ -333,4 +336,115 @@ KBENCH(mm_parallel)
     for (int i = 0; i < 3; i++)
         kbench_parallel(kb, block[i], counts[i], par_block, NULL);
     kheap_trim();
+}
+
+/* -------------------------------------------------------- compressed -- */
+/*
+ * K851 (docs/COMPRESSED_MEMORY.md): what a cold page costs to compress,
+ * what bringing it back costs, and the whole fault-side step (decompress
+ * into a fresh frame and map it) through the vmm. Text compresses about
+ * 3:1, like most program data; an all-zero page takes no pool space.
+ */
+struct compress_bench {
+    uint8_t *page;                  /* the source page (text)              */
+    uint8_t *zero;                  /* an all-zero page                    */
+    uint8_t *out;                   /* where loads go                      */
+    uint64_t handle;                /* one stored copy of `page`           */
+    struct address_space *space;
+    phys_addr_t frame;              /* `page`'s frame                      */
+};
+
+static void compress_store_free(void *arg, uint64_t n)
+{
+    struct compress_bench *b = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t h;
+        if (compressed_store(b->page, &h) == 0)
+            compressed_free(h);
+    }
+}
+
+static void compress_store_zero(void *arg, uint64_t n)
+{
+    struct compress_bench *b = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t h;
+        if (compressed_store(b->zero, &h) == 0)
+            compressed_free(h);
+    }
+}
+
+static void compress_load(void *arg, uint64_t n)
+{
+    struct compress_bench *b = arg;
+    for (uint64_t i = 0; i < n; i++)
+        (void)compressed_load(b->handle, b->out);
+}
+
+/* Park the mapped page, store it, then bring it back as a fault would. */
+static void compress_round_trip(void *arg, uint64_t n)
+{
+    struct compress_bench *b = arg;
+    const unsigned flags = VMM_USER | VMM_WRITE;
+    for (uint64_t i = 0; i < n; i++) {
+        struct vmm_parked_page list[1];
+        struct vmm_unmap_batch batch = { 0 };
+        uintptr_t next = 0;
+        int64_t parked = vmm_park_scan(b->space, BENCH_USER_VA, 1, true, &batch, list, 1, &next);
+        vmm_unmap_batch_flush(&batch);
+        uint64_t h;
+        if (parked != 1 || compressed_store(b->page, &h) != 0) {
+            (void)vmm_park_restore(b->space, BENCH_USER_VA, b->frame, flags, false);
+            continue;
+        }
+        if (vmm_park_finish(b->space, BENCH_USER_VA, b->frame, h) != 0) {
+            compressed_free(h);
+            continue;
+        }
+        /* The same frame stands in for the fresh one a fault would take. */
+        if (vmm_unpark_compressed(b->space, BENCH_USER_VA, h, b->frame, flags,
+                                  compressed_load) == 0)
+            compressed_free(h);
+    }
+}
+
+KBENCH(mm_compressed)
+{
+    struct compress_bench b = { 0 };
+    phys_addr_t zero_frame = pmm_alloc_page_zeroed(), out_frame = pmm_alloc_page();
+    b.frame = pmm_alloc_page();
+    b.space = vmm_space_create();
+    if (zero_frame == PHYS_NULL || out_frame == PHYS_NULL || b.frame == PHYS_NULL ||
+        b.space == NULL) {
+        kbench_fail(kb, "no pages or address space for the compression benchmarks");
+    } else {
+        b.page = phys_to_virt(b.frame);
+        b.zero = phys_to_virt(zero_frame);
+        b.out = phys_to_virt(out_frame);
+        static const char words[] = "cold program data, squeezed while nobody looks ";
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            b.page[i] = (uint8_t)words[(i * 7 + i / 64) % (sizeof words - 1)];
+        kbench_time(kb, "store_free_text_page", compress_store_free, &b);
+        kbench_time(kb, "store_free_zero_page", compress_store_zero, &b);
+        if (compressed_store(b.page, &b.handle) == 0) {
+            kbench_time(kb, "load_text_page", compress_load, &b);
+            compressed_free(b.handle);
+        } else {
+            kbench_fail(kb, "the text page did not compress");
+        }
+        if (vmm_map_page(b.space, BENCH_USER_VA, b.frame, VMM_USER | VMM_WRITE) == 0) {
+            kbench_time(kb, "park_store_bring_back", compress_round_trip, &b);
+            vmm_unmap_page(b.space, BENCH_USER_VA, NULL);
+        } else {
+            kbench_fail(kb, "the page could not be mapped for the round trip");
+        }
+    }
+    if (b.space != NULL)
+        vmm_space_destroy(b.space);
+    if (b.frame != PHYS_NULL)
+        pmm_free_page(b.frame);
+    if (zero_frame != PHYS_NULL)
+        pmm_free_page(zero_frame);
+    if (out_frame != PHYS_NULL)
+        pmm_free_page(out_frame);
 }

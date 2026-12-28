@@ -60,8 +60,21 @@
  * hold page by page (the program's and its resource group's, in
  * user_memory_commit); a page that cannot be promised fails its fault
  * with -EDQUOT, and mm/fault.c ends only the program that touched it.
- * Everything happens under memory_lock, so two threads touching one page
- * at once promise it once: the second finds it present (resolve).
+ * Two threads touching one page at once (faults run side by side, K831)
+ * both promise it under touch_lock; the one whose map finds it present
+ * already gives its promise and frame back (populate).
+ *
+ * FAULTS SIDE BY SIDE (K831)
+ * memory_lock is a reader-writer lock (sync/rwsem.h): every fault READS
+ * it, so the threads of one program fault at the same time; whatever
+ * changes the regions - map, unmap, protect, the end of the process -
+ * WRITES it. What a fault changes is safe side by side: the page tables
+ * under their own spinlock (a second map of one page is -EEXIST, and the
+ * loser gives its frame back), the counts by atomics or touch_lock, a
+ * file's pages under their cache's lock, a shared object's pages by a
+ * compare-and-swap (shm.c). A fault that needs a file page read from
+ * disk lets go of memory_lock for the read (process_handle_fault), so an
+ * unmap or a map in another thread need not wait for the disk.
  *
  * SPLITTING
  * SYS_MEMORY works on any page range, so a region may have to be cut in
@@ -81,12 +94,16 @@
 #include "proc/shm.h"
 #include "abi/memory.h"
 #include "fs/vfs.h"
+#include "sched/rgroup.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
 #include "mm/user_memory.h"
 #include "mm/page_cache.h"
+#include "mm/compressed.h"
+#include "drivers/timer.h"
+#include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -268,18 +285,161 @@ static void release_pages(struct process *p, struct vm_region *r, uintptr_t va, 
         return;
     case REGION_ANONYMOUS:
     case REGION_STACK:
-    case REGION_IMAGE:
-        vmm_unmap_range(r->space, va, pages, free_frame, &count);
+    case REGION_IMAGE: {
+        size_t compressed = 0;          /* K851: their handles go back too */
+        vmm_unmap_range_counted(r->space, va, pages, free_frame, &count, &compressed);
         process_memory_account(p, -(int64_t)count, -(int64_t)count);
         user_memory_backed(-(int64_t)count);
-        if (r->on_touch && count > 0) {
-            /* Exactly the pages that had RAM were promised. */
-            KASSERT(p->touch_committed_pages >= count);
-            p->touch_committed_pages -= count;
-            user_memory_uncommit(p->rgroup, &p->committed_pages, count);
+        if (compressed > 0) {
+            size_t was = __atomic_fetch_sub(&p->compressed_pages, compressed, __ATOMIC_RELAXED);
+            KASSERT(was >= compressed);
+        }
+        if (r->on_touch && count + compressed > 0) {
+            /* Exactly the pages that had RAM or were compressed were
+             * promised. */
+            KASSERT(p->touch_committed_pages >= count + compressed);
+            p->touch_committed_pages -= count + compressed;
+            user_memory_uncommit(p->rgroup, &p->committed_pages, count + compressed);
         }
         return;
     }
+    }
+}
+
+/* ------------------------------------------- compressed memory (K851) -- */
+
+/* Pages looked at per process_compress_cold call at most, and parked per
+ * step: bounds how long memory_lock is held for reading (a mapping change
+ * waits behind it) and the stack. */
+#define COMPRESS_LOOK_MAX  8192
+#define COMPRESS_STEP      32
+
+/* Private memory the compressor may take: the program's heap, its
+ * stacks and its other anonymous memory that is promised (not a K640
+ * reservation, which has no pages). Never shared memory, file pages or
+ * the image. */
+static bool compressible(const struct vm_region *r)
+{
+    return (r->kind == REGION_ANONYMOUS || r->kind == REGION_STACK) &&
+           (r->charged || r->on_touch) && r->prot != MEMORY_NONE;
+}
+
+/* Tests only: bring each page back the moment it is compressed, as a
+ * thread of the program racing the compressor would (review K851-1). */
+static bool bring_back_at_once_for_tests;
+static int bring_back(struct process *p, struct vm_region *r, uintptr_t va);
+
+void process_compress_race_for_tests(bool on)
+{
+    __atomic_store_n(&bring_back_at_once_for_tests, on, __ATOMIC_RELEASE);
+}
+
+/* Compress what vmm_park_scan parked: each page whose copy is stored
+ * gives its frame back; the others are mapped again. *stop is set when
+ * the pool is full (or has no page): the rest are mapped again too. */
+static size_t compress_parked(struct process *p, struct vm_region *r,
+                              const struct vmm_parked_page *list, size_t count, bool *stop)
+{
+    size_t freed = 0;
+    unsigned flags = vmm_flags_of(r->prot);
+    for (size_t i = 0; i < count; i++) {
+        uint64_t handle = 0;
+        int err = *stop ? -ENOSPC : compressed_store(phys_to_virt(list[i].frame), &handle);
+        if (err == 0) {
+            /* Counted as compressed BEFORE the entry says so: a thread of
+             * p may bring it back the moment finish returns (both hold
+             * memory_lock for reading), and its -1 must never find the
+             * +1 missing (review K851-1: the count wrapped). */
+            add_size(&p->compressed_pages, 1);
+            process_memory_account(p, -1, -1);
+            user_memory_backed(-1);
+            if (vmm_park_finish(r->space, list[i].va, list[i].frame, handle) == 0) {
+                if (__atomic_load_n(&bring_back_at_once_for_tests, __ATOMIC_ACQUIRE))
+                    (void)bring_back(p, r, list[i].va);
+                pmm_free_page(list[i].frame);
+                freed++;
+            } else {
+                /* A fault took the frame back: undo. */
+                add_size(&p->compressed_pages, -1);
+                process_memory_account(p, 1, 1);
+                user_memory_backed(1);
+                compressed_free(handle);
+            }
+            continue;
+        }
+        if (err == -ENOSPC || err == -ENOMEM)
+            *stop = true;
+        /* Not stored: map it again (a fault may have done so already). A
+         * page that didn't compress is not tried again until it is used. */
+        (void)vmm_park_restore(r->space, list[i].va, list[i].frame, flags, err == -E2BIG);
+    }
+    return freed;
+}
+
+size_t process_compress_cold_locked(struct process *p, size_t want, bool hard)
+{
+    /* securityk and the account service hold the secrets: never
+     * compressed, so their pages' compressibility can't be measured
+     * (review K851-3). */
+    if (want == 0 || security_process_protected(p) || !rwsem_try_read_lock(&p->memory_lock))
+        return 0;
+    size_t freed = 0, looked = 0;
+    uint64_t pool_before = compressed_pool_pages();
+    if (p->space == NULL)
+        goto out;
+    uint64_t now = timer_uptime_ms() + 1;
+    /* Cold: not used since the last whole walk cleared the bits, and that
+     * long enough ago that "not used" means something (review K845-1). */
+    bool park = hard || (p->compress_pass_ms != 0 && now - p->compress_pass_ms >= PROCESS_COLD_MS);
+    bool stop = false;
+    uintptr_t cursor = p->compress_cursor;
+    struct vm_region *r;
+    bool wrapped = true;
+    for_regions_from(p, cursor, r) {
+        if (!compressible(r))
+            continue;
+        uintptr_t va = r->start > cursor ? r->start : cursor;
+        uintptr_t end = r->start + r->pages * PAGE_SIZE;
+        while (va < end) {
+            if (freed >= want || stop || looked >= COMPRESS_LOOK_MAX) {
+                wrapped = false;
+                break;
+            }
+            size_t pages = (end - va) / PAGE_SIZE;
+            if (pages > 512)
+                pages = 512;
+            struct vmm_parked_page list[COMPRESS_STEP];
+            struct vmm_unmap_batch batch = { 0 };
+            uintptr_t next = va;
+            int64_t parked = vmm_park_scan(r->space, va, pages, park, &batch, list,
+                                           COMPRESS_STEP, &next);
+            /* Every CPU forgets the old entries before a parked frame is
+             * read: a stale translation could still write it. */
+            vmm_unmap_batch_flush(&batch);
+            if (parked > 0)
+                freed += compress_parked(p, r, list, (size_t)parked, &stop);
+            looked += (next - va) / PAGE_SIZE;
+            KASSERT(next > va);
+            va = next;
+        }
+        cursor = va;
+        if (!wrapped)
+            break;
+    }
+    if (wrapped) {
+        /* A whole walk ended: every page's bit was cleared or looked at. */
+        p->compress_cursor = 0;
+        p->compress_pass_ms = now;
+    } else {
+        p->compress_cursor = cursor;
+    }
+out:
+    rwsem_read_unlock(&p->memory_lock);
+    /* RAM given back: the frames freed less the pool pages taken for
+     * them (review K851-2; bring-backs meanwhile only make this lower). */
+    uint64_t pool_after = compressed_pool_pages();
+    size_t grown = pool_after > pool_before ? (size_t)(pool_after - pool_before) : 0;
+    return freed > grown ? freed - grown : 0;
 }
 
 /* K640's invariant: an anonymous region promised neither whole nor page by
@@ -301,7 +461,11 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
     if (r->kind == REGION_SHARED) {
         size_t index = r->offset + (va - r->start) / PAGE_SIZE;
         KASSERT(index < r->shm->pages);
-        int err = vmm_map_page(r->space, va, r->shm->frames[index], flags | VMM_SHARED);
+        phys_addr_t frame = shm_page(r->shm, index);       /* taken now if new */
+        int err = frame != PHYS_NULL ? vmm_map_page(r->space, va, frame, flags | VMM_SHARED)
+                                     : -ENOMEM;
+        if (err == -EEXIST)
+            return 0;                   /* another thread mapped it first */
         if (err == 0) {
             process_memory_account(p, 0, 1);
             user_memory_count_fault();
@@ -317,24 +481,99 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
     }
     /* Promised on touch: this page's promise first, as a mapping's would
      * be (the program's limit, its group's, the machine's). */
-    if (r->on_touch &&
-        user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), 1) < 0)
-        return -EDQUOT;
+    if (r->on_touch) {
+        uint64_t lock_flags = spin_lock_irqsave(&p->touch_lock);
+        int promised = user_memory_commit(p->rgroup, &p->committed_pages,
+                                          process_memory_limit_pages(), 1);
+        spin_unlock_irqrestore(&p->touch_lock, lock_flags);
+        if (promised < 0)
+            return -EDQUOT;
+    }
     phys_addr_t frame = user_page_alloc();
     int err = frame != PHYS_NULL ? vmm_map_page(r->space, va, frame, flags) : -ENOMEM;
     if (err < 0) {
         if (frame != PHYS_NULL)
             pmm_free_page(frame);
-        if (r->on_touch)
+        if (r->on_touch) {
+            uint64_t lock_flags = spin_lock_irqsave(&p->touch_lock);
             user_memory_uncommit(p->rgroup, &p->committed_pages, 1);
-        return err;
+            spin_unlock_irqrestore(&p->touch_lock, lock_flags);
+        }
+        /* -EEXIST: another thread's fault mapped it first - done. */
+        return err == -EEXIST ? 0 : err;
     }
-    if (r->on_touch)
+    if (r->on_touch) {
+        uint64_t lock_flags = spin_lock_irqsave(&p->touch_lock);
         p->touch_committed_pages++;
+        spin_unlock_irqrestore(&p->touch_lock, lock_flags);
+    }
     process_memory_account(p, 1, 1);
     user_memory_backed(1);
     user_memory_count_fault();
     return 0;
+}
+
+/* K851: fill a fresh page from a pool handle (vmm_unpark_compressed). */
+static int fill_from_pool(uint64_t handle, void *page)
+{
+    return compressed_load(handle, page);
+}
+
+/*
+ * The not-present page `va` of r (private memory) may be parked - being
+ * compressed, or compressed (K851). Bring it back: 1 (mapped again), 0
+ * (not parked: give it a fresh page), -ENOMEM (no RAM for it now: the
+ * fault path frees some and asks again), -EIO (its stored copy is
+ * damaged: that program alone ends). Caller holds memory_lock.
+ */
+static int bring_back(struct process *p, struct vm_region *r, uintptr_t va)
+{
+    unsigned flags = vmm_flags_of(r->prot);
+    if (flags == 0)
+        flags = VMM_USER;           /* (only process_write_memory gets here) */
+    /* Each round sees the entry move on (pending -> compressed, or back
+     * to present); a handful of rounds is plenty, and then the access
+     * simply runs again. */
+    for (int round = 0; round < 8; round++) {
+        uint64_t value;
+        enum vmm_park_state state = vmm_park_state(r->space, va, &value);
+        if (state == VMM_NOT_PARKED)
+            return 0;
+        if (state == VMM_PARKED_PENDING) {
+            /* The compressor hasn't finished: take the frame back - it
+             * still holds the page, and it is still counted as RAM. */
+            if (vmm_park_restore(r->space, va, value, flags, false) == 0)
+                return 1;
+            continue;
+        }
+        phys_addr_t fresh = user_page_alloc();
+        if (fresh == PHYS_NULL)
+            return -ENOMEM;
+        int err = vmm_unpark_compressed(r->space, va, value, fresh, flags, fill_from_pool);
+        if (err == 0) {
+            compressed_free(value);
+            /* It was counted before its entry said "compressed"
+             * (compress_parked): never below 0. */
+            size_t was = __atomic_fetch_sub(&p->compressed_pages, 1, __ATOMIC_RELAXED);
+            KASSERT(was > 0);
+            process_memory_account(p, 1, 1);
+            user_memory_backed(1);
+            user_memory_count_fault();
+            return 1;
+        }
+        pmm_free_page(fresh);
+        if (err == -EIO) {
+            /* The program ends, whoever touched the page - itself, or a
+             * system call's copy (review K851-4); said once. */
+            if (process_kill_because(p, EXIT_CRASHED(14)) == 0)
+                klog(KLOG_FAIL, "memory: process %ld (%s): a compressed page at %lx is "
+                     "damaged; the program is ended", (long)p->pid, p->name,
+                     (unsigned long)va);
+            return -EIO;
+        }
+        /* -ENOENT: it changed meanwhile - look again. */
+    }
+    return -EAGAIN;     /* still moving: the caller tries again */
 }
 
 /* A fault at page `va` of r, the access already allowed by r->prot. */
@@ -351,25 +590,74 @@ static int resolve(struct process *p, struct vm_region *r, uintptr_t va, bool wr
                        (!exec || (flags & VMM_EXEC));
         return allowed ? 0 : -EFAULT;
     }
+    if (r->kind != REGION_SHARED) {
+        int back = bring_back(p, r, va);
+        if (back == -EAGAIN)
+            return 0;       /* the access runs again */
+        if (back != 0)
+            return back < 0 ? back : 0;
+    }
     return populate(p, r, va);
+}
+
+/* How many times a fault lets go of memory_lock to read a file page and
+ * looks again; after that it reads under the lock (the page could be
+ * dropped again each time memory is short: this bounds the loop). */
+#define FAULT_READ_ROUNDS 2
+
+/* Test hook: called with memory_lock let go, before a file page is read
+ * (K831's test holds the read there while another thread unmaps). */
+static void (*unlocked_read_hook)(struct process *p);
+
+void process_memory_set_unlocked_read_hook_for_tests(void (*hook)(struct process *p))
+{
+    __atomic_store_n(&unlocked_read_hook, hook, __ATOMIC_RELEASE);
 }
 
 int process_handle_fault(struct process *p, uintptr_t address, bool write, bool exec)
 {
     /* Our own code touching program memory while it holds this lock
      * would wait for itself forever: refuse (the copy fails cleanly). */
-    if (mutex_is_held_by_me(&p->memory_lock))
+    if (rwsem_held_by_me(&p->memory_lock))
         return -EFAULT;
-    mutex_lock(&p->memory_lock);
-    int err = -EFAULT;
-    struct vm_region *r = p->space != NULL ? find_region(p, address) : NULL;
-    if (r != NULL) {
-        uint32_t need = write ? MEMORY_WRITE : exec ? MEMORY_EXEC : MEMORY_READ;
-        err = (r->prot & need) ? resolve(p, r, ALIGN_DOWN(address, PAGE_SIZE), write, exec)
-                               : -EACCES;
+    uintptr_t va = ALIGN_DOWN(address, PAGE_SIZE);
+    for (int round = 0;; round++) {
+        rwsem_read_lock(&p->memory_lock);       /* FAULTS SIDE BY SIDE */
+        int err = -EFAULT;
+        struct vm_region *r = p->space != NULL ? find_region(p, address) : NULL;
+        if (r != NULL) {
+            uint32_t need = write ? MEMORY_WRITE : exec ? MEMORY_EXEC : MEMORY_READ;
+            if (!(r->prot & need)) {
+                err = -EACCES;
+            } else if (r->kind == REGION_FILE && round < FAULT_READ_ROUNDS &&
+                       !vmm_query(r->space, va, NULL, NULL) &&
+                       !page_cache_has(r->cache, r->offset + (va - r->start) / PAGE_SIZE)) {
+                /* The page must come from the disk: read it into the cache
+                 * with memory_lock let go - the cache held, so it can't
+                 * go - then look again from the start (the region may
+                 * have changed or gone meanwhile). */
+                struct page_cache *pc = r->cache;
+                uint64_t index = r->offset + (va - r->start) / PAGE_SIZE;
+                page_cache_hold(pc);
+                rwsem_read_unlock(&p->memory_lock);
+                void (*hook)(struct process *) =
+                    __atomic_load_n(&unlocked_read_hook, __ATOMIC_ACQUIRE);
+                if (hook != NULL)
+                    hook(p);
+                int filled = page_cache_fill(pc, index);
+                page_cache_put(pc);
+                /* A failed read (-EIO, -ENOMEM; -EFAULT past the end) is
+                 * the fault's answer: the page is not read again. */
+                if (filled < 0)
+                    return filled;
+                continue;
+            } else {
+                err = resolve(p, r, va, write, exec);
+            }
+        }
+        rwsem_read_unlock(&p->memory_lock);
+        return err;
     }
-    mutex_unlock(&p->memory_lock);
-    return err;
 }
 
 /* ---------------------------------------------------- making regions -- */
@@ -395,15 +683,63 @@ size_t process_memory_limit_pages(void)
     static size_t limit;
     size_t l = __atomic_load_n(&limit, __ATOMIC_RELAXED);
     if (l == 0) {
-        struct pmm_stats st;
-        pmm_get_stats(&st);
-        uint64_t half = st.total_pages / 2;
+        uint64_t half = pmm_total_pages() / 2;
         l = half < PROCESS_MEMORY_LIMIT_PAGES ? PROCESS_MEMORY_LIMIT_PAGES
           : half > PROCESS_MEMORY_LIMIT_MAX_PAGES ? PROCESS_MEMORY_LIMIT_MAX_PAGES
           : (size_t)half;
         __atomic_store_n(&limit, l, __ATOMIC_RELAXED);
     }
     return l;
+}
+
+/*
+ * Promise `pages` more to p (K851). When the machine's promise room is
+ * what refuses, and promises aren't strict, compress cold program pages
+ * - half of what that saves becomes room - and ask again, step by step,
+ * until it fits, nothing more compresses, or COMMIT_COMPRESS_MAX pages
+ * were compressed for it. The program's own limit and its group's are not helped by
+ * compressing, so those refusals stand. Caller holds p->memory_lock for
+ * writing; the compressor only TRIES other programs' locks and never
+ * takes p's, so this cannot deadlock. 0 or -ENOMEM.
+ */
+#define COMMIT_COMPRESS_MAX 16384u      /* pages compressed per refusal, at most */
+static int commit_or_compress(struct process *p, size_t pages)
+{
+    size_t limit = process_memory_limit_pages();
+    int err = user_memory_commit(p->rgroup, &p->committed_pages, limit, pages);
+    if (err == 0 || compressed_strict() || pages > limit || p->committed_pages > limit - pages)
+        return err;
+    size_t done = 0;
+    bool hard = false;
+    while (done < COMMIT_COMPRESS_MAX) {
+        size_t want = pages > (COMMIT_COMPRESS_MAX - done) / 2 ? COMMIT_COMPRESS_MAX - done
+                                                                : pages * 2;
+        size_t compressed = process_compress_memory(want, hard);
+        if (compressed == 0) {
+            /* A first look only clears the accessed bits (the soak found
+             * a promise refused for that): before refusing, take what
+             * wasn't used since - once. */
+            if (hard)
+                break;
+            hard = true;
+            continue;
+        }
+        done += compressed;
+        err = user_memory_commit(p->rgroup, &p->committed_pages, limit, pages);
+        if (err == 0)
+            break;
+    }
+    return err;
+}
+
+int process_commit_for_tests(struct process *p, size_t pages)
+{
+    rwsem_write_lock(&p->memory_lock);
+    int err = commit_or_compress(p, pages);
+    if (err == 0)
+        user_memory_uncommit(p->rgroup, &p->committed_pages, pages);
+    rwsem_write_unlock(&p->memory_lock);
+    return err;
 }
 
 /*
@@ -414,7 +750,7 @@ size_t process_memory_limit_pages(void)
 static int add_region(struct process *p, const struct region_spec *spec, uint64_t mapping_id,
                       struct vm_region **out)
 {
-    KASSERT(mutex_is_held_by_me(&p->memory_lock));
+    KASSERT(rwsem_write_held_by_me(&p->memory_lock));
     KASSERT(p->space != NULL);
     KASSERT(!spec->on_touch || (spec->kind == REGION_ANONYMOUS && !spec->charged));
     uintptr_t start = spec->start;
@@ -431,8 +767,7 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
     struct vm_region *region = kzalloc(sizeof *region);
     if (region == NULL)
         return -ENOMEM;
-    if (spec->charged &&
-        user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), pages) < 0) {
+    if (spec->charged && commit_or_compress(p, pages) < 0) {
         kfree(region);
         return -ENOMEM;
     }
@@ -482,6 +817,77 @@ static void destroy_region(struct process *p, struct vm_region *r)
     kfree(r);
 }
 
+/* ------------------------------------------------- page tables (MM-3) -- */
+
+/*
+ * A page table for this process: promised as its memory is (its group's
+ * limit and the machine's total, mm/user_memory.h), backed at once (its
+ * frame is taken right after), never from the kernel's reserve, and at
+ * most the process's memory limit in all. This runs with the space's lock
+ * held and interrupts off, so nothing can be reclaimed here. The two
+ * refusals differ (review of MM-3): the process's own limit or its
+ * group's is -EDQUOT - ending another program would not help, so the
+ * fault ends only this one, as for a refused promise on touch; the
+ * machine short of RAM or of promise room is -ENOMEM, and the fault's
+ * out-of-memory handling takes over, as for a page of memory.
+ */
+static int charge_table(struct vmm_table_account *account)
+{
+    struct process *p = (struct process *)((char *)account -
+                                          offsetof(struct process, table_account));
+    if (pmm_free_pages_now() <= USER_MEMORY_RESERVE_PAGES)
+        return -ENOMEM;
+    size_t limit = process_memory_limit_pages();
+    if (__atomic_add_fetch(&p->table_pages, 1, __ATOMIC_RELAXED) > limit) {
+        __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
+        return -EDQUOT;
+    }
+    if (p->rgroup != NULL && rgroup_commit(p->rgroup, 1) < 0) {
+        __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
+        return -EDQUOT;
+    }
+    size_t one = 0;                     /* the process's count is ours, above */
+    if (user_memory_commit(NULL, &one, limit, 1) < 0) {
+        if (p->rgroup != NULL)
+            rgroup_uncommit(p->rgroup, 1);
+        __atomic_sub_fetch(&p->table_pages, 1, __ATOMIC_RELAXED);
+        return -ENOMEM;
+    }
+    /* Promised and held: not an unbacked promise (a page of memory is
+     * marked backed the same way when its frame is taken). If the frame
+     * can't be had, uncharge undoes this too. */
+    user_memory_backed(1);
+    return 0;
+}
+
+static void uncharge_table(struct vmm_table_account *account, size_t tables)
+{
+    struct process *p = (struct process *)((char *)account -
+                                          offsetof(struct process, table_account));
+    size_t before = __atomic_fetch_sub(&p->table_pages, tables, __ATOMIC_RELAXED);
+    KASSERT(before >= tables);
+    user_memory_backed(-(int64_t)tables);
+    size_t count = tables;
+    user_memory_uncommit(p->rgroup, &count, tables);
+}
+
+void process_memory_charge_tables(struct process *p)
+{
+    p->table_account.charge = charge_table;
+    p->table_account.uncharge = uncharge_table;
+    vmm_space_set_account(p->space, &p->table_account);
+}
+
+/* Tests only (audit MM-2): run while a file region is being cut, with
+ * the process's memory lock held and the cache's not, where another CPU's
+ * truncation or reclaim could walk the cache's mappings. */
+static void (*split_hook_for_tests)(struct page_cache *pc);
+
+void process_memory_set_split_hook_for_tests(void (*hook)(struct page_cache *pc))
+{
+    split_hook_for_tests = hook;
+}
+
 /*
  * Cut r in two at `at` (strictly inside it), using the preallocated
  * `piece` for the upper part, which is returned. Promises, references and
@@ -498,14 +904,19 @@ static struct vm_region *split_region(struct process *p, struct vm_region *r, ui
     piece->start = at;
     piece->pages = r->pages - lower;
     piece->offset = r->offset + lower;
-    r->pages = lower;
+    if (piece->kind == REGION_FILE) {
+        /* The cache's walkers read r's extent under the cache's lock
+         * only: the cut and the new piece reach them together. */
+        page_cache_hold(piece->cache);
+        if (split_hook_for_tests != NULL)
+            split_hook_for_tests(piece->cache);     /* "another CPU runs now" */
+        page_cache_split_region(piece->cache, r, lower, piece);
+    } else {
+        r->pages = lower;
+    }
     region_tree_resized(&p->region_tree, r);
     if (piece->shm != NULL)
         kobject_get(&piece->shm->object);
-    if (piece->kind == REGION_FILE) {
-        page_cache_hold(piece->cache);
-        page_cache_attach_piece(piece->cache, piece);
-    }
     link_region(p, piece);                              /* just after r */
     p->region_count++;
     return piece;
@@ -531,12 +942,14 @@ static void merge_with_next(struct process *p, struct vm_region *r)
     if (!mergeable(r, next))
         return;
     unlink_region(p, next);
-    r->pages += next->pages;
-    region_tree_resized(&p->region_tree, r);
     if (next->kind == REGION_FILE) {
-        page_cache_detach(next->cache, next);
+        /* As for a cut: growth and next leaving the list in one step. */
+        page_cache_merge_regions(next->cache, r, next);
         page_cache_put(next->cache);
+    } else {
+        r->pages += next->pages;
     }
+    region_tree_resized(&p->region_tree, r);
     if (next->kind == REGION_SHARED)
         kobject_put(&next->shm->object);
     p->region_count--;
@@ -680,7 +1093,7 @@ static int find_free_range(struct process *p, size_t pages, uintptr_t *start_out
 
 int process_memory_free_range_locked(struct process *p, size_t pages, uintptr_t *start_out)
 {
-    KASSERT(mutex_is_held_by_me(&p->memory_lock));
+    KASSERT(rwsem_write_held_by_me(&p->memory_lock));
     return find_free_range(p, pages, start_out);
 }
 
@@ -695,9 +1108,9 @@ int process_map_fixed(struct process *p, uintptr_t start, size_t pages,
         .start = start, .pages = pages, .prot = prot, .max_prot = prot,
         .kind = kind, .charged = true,
     };
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = add_region(p, &spec, 0, NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -715,14 +1128,14 @@ int process_map_image_file(struct process *p, uintptr_t start, size_t pages,
     int err = page_cache_get(file, &spec.cache);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct vm_region *region = NULL;
     err = p->space != NULL ? add_region(p, &spec, 0, &region) : -EINVAL;
     if (err == 0) {
         region->image = true;
         page_cache_attach(spec.cache, region, NULL);
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     if (err < 0)
         page_cache_put(spec.cache);
     return err;
@@ -737,7 +1150,7 @@ int process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_ou
     if (bytes == 0 || bytes > MAP_MAX_BYTES)
         return -EINVAL;
     size_t pages = ALIGN_UP(bytes, PAGE_SIZE) / PAGE_SIZE;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct region_spec spec = {
         .pages = pages, .prot = MEMORY_READ | MEMORY_WRITE,
         .max_prot = MEMORY_READ | MEMORY_WRITE, .kind = REGION_ANONYMOUS, .charged = true,
@@ -745,7 +1158,7 @@ int process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_ou
     int err = p->space ? find_free_range(p, pages, &spec.start) : -EINVAL;
     if (err == 0)
         err = add_region(p, &spec, 0, NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     if (err == 0)
         *address_out = spec.start;
     return err;
@@ -759,11 +1172,11 @@ int process_map_shared(struct process *p, struct shm *shm, bool writable,
         .pages = shm->pages, .prot = prot, .max_prot = prot,
         .kind = REGION_SHARED, .shm = shm,
     };
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = p->space ? find_free_range(p, shm->pages, &spec.start) : -EINVAL;
     if (err == 0)
         err = add_region(p, &spec, 0, NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     if (err == 0)
         *address_out = spec.start;
     return err;
@@ -771,7 +1184,7 @@ int process_map_shared(struct process *p, struct shm *shm, bool writable,
 
 int process_unmap(struct process *p, uintptr_t address)
 {
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = -EINVAL;
     struct vm_region *first = find_region(p, address);
     /* The program's own image and stack can't be unmapped. */
@@ -789,7 +1202,7 @@ int process_unmap(struct process *p, uintptr_t address)
         }
         err = 0;
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -799,7 +1212,7 @@ size_t process_file_mappings(struct process *p, uintptr_t from,
                              struct process_file_mapping *out, size_t max)
 {
     size_t count = 0;
-    mutex_lock(&p->memory_lock);
+    rwsem_read_lock(&p->memory_lock);
     struct vm_region *r;
     for_regions_from(p, from, r) {
         if (count == max)
@@ -812,14 +1225,14 @@ size_t process_file_mappings(struct process *p, uintptr_t from,
             .writes_file = r->shared && (r->max_prot & MEMORY_WRITE),
         };
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_read_unlock(&p->memory_lock);
     return count;
 }
 
 bool process_end_mapping(struct process *p, uint64_t mapping_id, struct page_cache *cache)
 {
     bool removed = false;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     struct vm_region *r;
     for_regions_from(p, 0, r) {
         if (r->kind == REGION_FILE && !r->image && r->mapping_id == mapping_id &&
@@ -828,7 +1241,7 @@ bool process_end_mapping(struct process *p, uint64_t mapping_id, struct page_cac
             removed = true;
         }
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return removed;
 }
 
@@ -895,7 +1308,7 @@ int process_map(struct process *p, const struct memory_map_request *request,
             return err;
     }
 
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int err = p->space != NULL ? 0 : -EINVAL;
     uintptr_t hint = request->address;
     if (err == 0 && fixed) {
@@ -926,7 +1339,7 @@ int process_map(struct process *p, const struct memory_map_request *request,
     if (err == 0 && spec.kind == REGION_FILE)
         page_cache_attach(spec.cache, region,
                           shared && (spec.max_prot & MEMORY_WRITE) ? file : NULL);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
 
     if (own_shm != NULL)
         kobject_put(&own_shm->object);  /* the region holds its own */
@@ -946,12 +1359,12 @@ int process_unmap_range(struct process *p, uintptr_t address, size_t length)
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     if (touches_fixed_regions(p, address, end))
         err = -EINVAL;
     else
         err = remove_range(p, address, end);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -972,9 +1385,9 @@ int process_check_range(struct process *p, uintptr_t address, size_t length)
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_read_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
-    mutex_unlock(&p->memory_lock);
+    rwsem_read_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1014,7 +1427,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     if (err < 0)
         return err;
 
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
     /* Every region must allow it; what promise_first names is committed
      * first, all of it or nothing. */
@@ -1039,10 +1452,10 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     if (err == 0)
         err = spares_take(p, &s, address, end);
     if (err == 0 && to_charge > 0)
-        err = user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), to_charge);
+        err = commit_or_compress(p, to_charge);
     if (err < 0) {
         spares_drop(&s);
-        mutex_unlock(&p->memory_lock);
+        rwsem_write_unlock(&p->memory_lock);
         return err;
     }
     split_at_edges(p, address, end, &s);
@@ -1075,7 +1488,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
                mergeable(r, list_entry(r->node.next, struct vm_region, node)))
             merge_with_next(p, r);
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return 0;
 }
 
@@ -1086,7 +1499,7 @@ int process_sync(struct process *p, uintptr_t address, size_t length)
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     /* msync may name the image or stack (nothing to write there). */
     if (!fully_mapped(p, address, end))
         err = -ENOMEM;
@@ -1103,7 +1516,7 @@ int process_sync(struct process *p, uintptr_t address, size_t length)
                 err = -EIO;
         }
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1114,7 +1527,7 @@ int process_advise_dont_need(struct process *p, uintptr_t address, size_t length
     int err = user_pages(address, length, &end, &pages);
     if (err < 0)
         return err;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
     if (err == 0) {
         struct vm_region *r;
@@ -1127,7 +1540,7 @@ int process_advise_dont_need(struct process *p, uintptr_t address, size_t length
             release_pages(p, r, from, count);   /* the next touch starts afresh */
         }
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
@@ -1139,9 +1552,9 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     enum futex_key_kind kind = FUTEX_KEY_PRIVATE;
     *key_object = NULL;
     *key_offset = 0;
-    if (mutex_is_held_by_me(&p->memory_lock))
+    if (rwsem_held_by_me(&p->memory_lock))
         return kind;
-    mutex_lock(&p->memory_lock);
+    rwsem_read_lock(&p->memory_lock);
     struct vm_region *r = find_region(p, address);
     if (r != NULL && r->kind == REGION_SHARED) {
         kobject_get(&r->shm->object);
@@ -1154,7 +1567,7 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     }
     if (kind != FUTEX_KEY_PRIVATE)
         *key_offset = r->offset * PAGE_SIZE + (address - r->start);
-    mutex_unlock(&p->memory_lock);
+    rwsem_read_unlock(&p->memory_lock);
     return kind;
 }
 
@@ -1173,7 +1586,7 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
 {
     const uint8_t *source = data;
     int err = 0;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     while (size > 0 && err == 0) {
         size_t in_page = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         size_t chunk = size < in_page ? size : in_page;
@@ -1181,10 +1594,23 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
         if (!vmm_query(p->space, address, &frame, NULL)) {
             /* Not touched yet: give it its page first. */
             struct vm_region *r = find_region(p, address);
-            if (r == NULL || r->kind == REGION_FILE)
+            if (r == NULL || r->kind == REGION_FILE) {
                 err = -EFAULT;
-            else
-                err = populate(p, r, ALIGN_DOWN(address, PAGE_SIZE));
+            } else {
+                /* A compressed page comes back first (K851); one still
+                 * moving is asked again a few times. */
+                int back = 0;
+                for (int tries = 0; tries < 16 && r->kind != REGION_SHARED; tries++) {
+                    back = bring_back(p, r, ALIGN_DOWN(address, PAGE_SIZE));
+                    if (back != -EAGAIN)
+                        break;
+                    thread_yield();
+                }
+                if (back == -EAGAIN)
+                    back = -EBUSY;
+                err = back < 0 ? back
+                    : back > 0 ? 0 : populate(p, r, ALIGN_DOWN(address, PAGE_SIZE));
+            }
             if (err == 0 && !vmm_query(p->space, address, &frame, NULL))
                 err = -EFAULT;
             if (err < 0)
@@ -1198,13 +1624,13 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
         source += chunk;
         size -= chunk;
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return err;
 }
 
 void process_free_all_memory(struct process *p)
 {
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     /* File and shared regions are taken apart properly: the page cache
      * must hear about every mapping that goes (and write back what a
      * shared one changed); shared memory objects lose a reference. The
@@ -1236,12 +1662,15 @@ void process_free_all_memory(struct process *p)
     }
     user_memory_backed(-(int64_t)__atomic_load_n(&p->private_pages, __ATOMIC_RELAXED));
     __atomic_store_n(&p->private_pages, 0, __ATOMIC_RELAXED);
+    /* Its compressed pages go back to the pool with the page tables
+     * (vmm_space_destroy). */
+    __atomic_store_n(&p->compressed_pages, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->mapped_pages, 0, __ATOMIC_RELAXED);
     KASSERT(p->committed_pages == 0 && p->region_count == 0 && p->reserved_pages == 0 &&
             p->region_tree.count == 0);
     struct vfs_file *image = p->image_file;
     p->image_file = NULL;
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     /* Nothing maps the program file any more: it may be written again. */
     if (image != NULL)
         exec_policy_close_image(image);

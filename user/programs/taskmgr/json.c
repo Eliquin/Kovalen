@@ -16,7 +16,8 @@
  *                      "cpu_percent": P, "memory_bytes": N, "threads": N,
  *                      "handles": N, "cpu_time_ms": N, "priority": "...",
  *                      "kind": "program|service|init",
- *                      "disk_bytes_per_s": N|null, "network_bits_per_s": N|null },
+ *                      "disk_bytes_per_s": N|null, "network_bits_per_s": N|null,
+ *                      "memory_band": "system|front|apps|background"|null },
  *                    ... ],
  *     "disks":   [ { "name": "...", "read_bytes_per_s": N,
  *                    "write_bytes_per_s": N }, ... ],
@@ -27,7 +28,10 @@
  * a network's speed bits per second (as the pages show it). Only what the
  * kernel tells this account: other accounts' programs are listed as the
  * Processes page lists them, and their traffic is null - not 0 - because
- * the kernel does not tell it (K14's rule; the page shows "-"). The format's name carries its version: a field is only ever
+ * the kernel does not tell it (K14's rule; the page shows "-"). The memory
+ * band (K835, abi/process.h) is the order programs are ended in when RAM
+ * runs out; null when the kernel did not say (the program ended between
+ * two calls). The format's name carries its version: a field is only ever
  * added, never renamed or given another meaning, without a new version.
  *
  * Strings are the kernel's and the accounts' names - outside data - so
@@ -165,6 +169,11 @@ size_t taskmgr_json(const struct monitor *m, uint32_t our_uid, char *out, size_t
         put_rate(&w, r->io_rated, r->disk_rate);
         put_raw(&w, ",\"network_bits_per_s\":", 22);
         put_rate(&w, r->io_rated, bits(r->net_rate));
+        put_raw(&w, ",\"memory_band\":", 15);
+        if (r->band_known && band_key(r->band)[0] != '\0')
+            put(&w, "\"%s\"", band_key(r->band));
+        else
+            put_raw(&w, "null", 4);
         put_raw(&w, "}", 1);
     }
     put_raw(&w, "],\"disks\":[", 11);
@@ -215,6 +224,7 @@ int taskmgr_json_cli(void)
     monitor_identify_cpu(m);
     monitor_load_accounts();
     m->want_io = true;
+    m->want_band = true;
     monitor_sample(m);
     sleep_ms(1000);                     /* a rate needs two samples */
     monitor_sample(m);

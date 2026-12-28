@@ -18,6 +18,9 @@ void display_init(void);
 
 /* True if graphical programs can have the screen (display_init worked). */
 bool display_available(void);
+/* Does process `pid` own the screen now (the desktop; not the secure
+ * screen on top of it)? K835: only it says which app is in front. */
+bool display_owned_by(int64_t pid);
 
 /* Take the screen back for the console from whatever program has it (as
  * Ctrl+Alt+Backspace does; `why` names who, for the log). True if one had

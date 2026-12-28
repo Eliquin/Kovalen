@@ -27,6 +27,7 @@ static int fuzz(const char *seed, const char *calls)
         return -1;
     int code = -1;
     if (process_wait(p, &code, false, timer_deadline_ms(120000)) < 0) {
+        process_report_threads(p);      /* where it hangs (K823) */
         process_kill(p);
         process_wait(p, &code, false, WAIT_FOREVER);
         code = -2;                      /* it hung */

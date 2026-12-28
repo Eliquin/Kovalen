@@ -396,9 +396,9 @@ void camera_sink_write(struct camera_sink *sink, uint32_t offset, const void *da
     const uint8_t *from = data;
     while (length > 0) {
         size_t page = (size_t)(at / PAGE_SIZE), within = (size_t)(at % PAGE_SIZE);
-        KASSERT(page < sink->shm->pages);
+        KASSERT(page < sink->shm->pages && shm_page_if_present(sink->shm, page) != PHYS_NULL);
         size_t n = PAGE_SIZE - within < length ? PAGE_SIZE - within : length;
-        memcpy((uint8_t *)phys_to_virt(sink->shm->frames[page]) + within, from, n);
+        memcpy((uint8_t *)phys_to_virt(shm_page_if_present(sink->shm, page)) + within, from, n);
         from += n;
         at += n;
         length -= (uint32_t)n;
@@ -597,7 +597,9 @@ int camera_open(const struct camera_who *who, const struct camera_config *config
     if (err == 0) {
         s->sink.frame_bytes = mode.frame_bytes;
         s->sink.slot_bytes = (uint32_t)ALIGN_UP((size_t)mode.frame_bytes, PAGE_SIZE);
-        s->sink.shm = shm_create((size_t)s->sink.slot_bytes * CAMERA_SLOTS, &err);
+        /* Every page now: camera_sink_write runs from the USB completion,
+         * where no page can be waited for. */
+        s->sink.shm = shm_create_resident((size_t)s->sink.slot_bytes * CAMERA_SLOTS, &err);
         if (s->sink.shm == NULL) {
             kfree(s);
             s = NULL;

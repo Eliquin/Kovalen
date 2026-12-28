@@ -3,18 +3,21 @@
  *
  * TWO KINDS OF ALLOCATION
  *
- * 1. SMALL (up to 1024 bytes): a "slab allocator".
+ * 1. SMALL (up to 8192 bytes): a "slab allocator".
  *    Most kernel objects are small and come in a few sizes. So we round
- *    every request up to a "size class" - 16, 32, 64, 128, 256, 512 or
- *    1024 bytes - and give each class its own pages ("slabs"). A slab is
- *    one 4 KiB page from the page allocator, cut into equal slots (layout
- *    in kheap_internal.h). Free slots are chained into a list (each free
+ *    every request up to a "size class" - 16, 32, 64, 128, 256, 512,
+ *    1024, 2048, 4096 or 8192 bytes - and give each class its own pages
+ *    ("slabs"). A slab of the classes up to 1024 is one 4 KiB page from
+ *    the page allocator, cut into equal slots (layout in
+ *    kheap_internal.h); the three bigger "medium" classes use 32 KiB
+ *    slabs (MEDIUM SLABS below). Free slots are chained into a list (each free
  *    slot holds a pointer to the next), so allocating and freeing take a
  *    few instructions: no searching, no fragmentation inside a class.
- *    To find a slot's header when freeing, round the pointer DOWN to its
- *    page boundary - the header is always at the start of the page.
+ *    To find a slot's header when freeing: a medium slot's is in the
+ *    heap's own table, looked up by the slot's 32 KiB span; any other
+ *    slot's is at the start of its page (round the pointer DOWN).
  *
- * 2. LARGE (over 1024 bytes): whole pages from vmm_alloc(), which puts an
+ * 2. LARGE (over 8192 bytes): whole pages from vmm_alloc(), which puts an
  *    unmapped guard page in front of each block. The heap's REGISTRY (a
  *    hash table, below) records every live large block: its address, its
  *    page count and the size asked for.
@@ -131,8 +134,14 @@
 
 #define CLASS_COUNT     KHEAP_CLASS_COUNT
 #define SMALLEST_CLASS  16
-#define LARGEST_CLASS   1024
-static const uint32_t class_sizes[] = { 16, 32, 64, 128, 256, 512, 1024 };
+#define LARGEST_CLASS   8192
+static const uint32_t class_sizes[] = { 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
+#define SMALL_CLASSES   7               /* one-page slabs; the rest medium */
+
+static inline bool class_is_medium(uint32_t class_index)
+{
+    return class_index >= SMALL_CLASSES && class_index < CLASS_COUNT;
+}
 STATIC_ASSERT(sizeof class_sizes / sizeof class_sizes[0] == CLASS_COUNT,
               "class_sizes[] and KHEAP_CLASS_COUNT disagree");
 STATIC_ASSERT(sizeof(struct slab) <= SLAB_HEADER_SIZE, "slab header too big");
@@ -174,6 +183,7 @@ static uint64_t peak_bytes;
 static uint64_t failed_allocations;
 static uint64_t large_live;
 static uint64_t registry_pages;
+static uint64_t medium_table_pages;  /* the medium headers' table and leaves */
 
 /*
  * One CPU's stashes (PER-CPU CACHES above): free slots of each class,
@@ -276,7 +286,8 @@ static int class_for_size(size_t size)
 static inline uint32_t cache_limit(int class_index)
 {
     uint32_t n = CACHE_BYTES / class_sizes[class_index];
-    return n < CACHE_MAX_OBJECTS ? n : CACHE_MAX_OBJECTS;
+    /* At least 2: a refill takes half (one 8192-byte block). */
+    return n < 2 ? 2 : n < CACHE_MAX_OBJECTS ? n : CACHE_MAX_OBJECTS;
 }
 
 /* This CPU's stash, locked. Interrupts go off BEFORE the CPU is asked:
@@ -295,6 +306,58 @@ static inline bool in_direct_map(uintptr_t p)
     return p >= hhdm_offset && p - hhdm_offset < PMM_PHYS_LIMIT;
 }
 
+/*
+ * MEDIUM SLABS (K838)
+ * Objects of 1-8 KiB used to be large blocks: whole mapped pages behind a
+ * guard page - a 4096-byte buffer took two pages and a mapping, and every
+ * one freed beyond the few kept meant a TLB shootdown. Now 2048, 4096 and
+ * 8192 are slab classes too, in slabs of MEDIUM_SPAN (8 pages at a 32 KiB
+ * boundary, pmm_alloc_pages_aligned), with exactly 16, 8 or 4 slots.
+ *
+ * Their headers live outside the slots: in a slab, every byte - page
+ * starts included - is some block's, which its user may fill with
+ * anything, a copy of a header among it. So the heap never reads a
+ * header from inside a medium span. It keeps its own table, one LEAF per
+ * 4 MiB of physical memory (made when the first medium slab there is),
+ * with one header slot per 32 KiB span; a slot holds a live header only
+ * while its magic is set, set last when the slab is made, cleared first
+ * when it goes. A block's slab is then found from its address alone
+ * (slab_of): a live entry for its span means medium, else it is a small
+ * slab whose header starts its page, as before. The table is read
+ * without the heap lock (kfree's own fast path): a leaf pointer, once
+ * set, never changes.
+ */
+#define LEAF_SPANS 128                  /* 128 x 32 KiB = 4 MiB per leaf */
+#define LEAF_BYTES (LEAF_SPANS * MEDIUM_ENTRY_SIZE)
+#define LEAF_PAGES (LEAF_BYTES / PAGE_SIZE)
+STATIC_ASSERT(LEAF_BYTES % PAGE_SIZE == 0, "a leaf is whole pages");
+STATIC_ASSERT(MEDIUM_SPAN == MEDIUM_SPAN_PAGES * PAGE_SIZE, "span size");
+static uint8_t **medium_leaves;         /* vmm_alloc'd at kheap_init */
+static uint64_t medium_leaf_count;
+
+/* The live medium header for the span holding direct-map address `p`,
+ * or NULL. No lock needed. */
+static struct slab *medium_slab_at(uintptr_t p)
+{
+    uint64_t span = virt_to_phys((const void *)p) / MEDIUM_SPAN;
+    uint64_t leaf = span / LEAF_SPANS;
+    if (leaf >= medium_leaf_count)
+        return NULL;
+    uint8_t *l = __atomic_load_n(&medium_leaves[leaf], __ATOMIC_ACQUIRE);
+    if (l == NULL)
+        return NULL;
+    struct slab *s = (struct slab *)(l + (span % LEAF_SPANS) * MEDIUM_ENTRY_SIZE);
+    return __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == SLAB_MAGIC ? s : NULL;
+}
+
+/* The slab a direct-map address belongs to: its medium header, else the
+ * start of its page (a small slab's header, still to be checked). */
+static inline struct slab *slab_of(uintptr_t p)
+{
+    struct slab *m = medium_slab_at(p);
+    return m != NULL ? m : (struct slab *)ALIGN_DOWN(p, PAGE_SIZE);
+}
+
 /* ------------------------------------------------------- slab headers -- */
 
 static uint64_t slab_seal(const struct slab *s)
@@ -302,12 +365,13 @@ static uint64_t slab_seal(const struct slab *s)
     uint64_t h = mix64((uintptr_t)s ^ SLAB_MAGIC);
     h = mix64(h ^ ((uint64_t)s->class_index << 32 | s->slot_size));
     h = mix64(h ^ ((uint64_t)s->capacity << 32 | s->first_slot));
+    h = mix64(h ^ (uint64_t)(uintptr_t)s->slots);
     return h;
 }
 
 static inline uint8_t *slot_address(const struct slab *s, uint32_t index)
 {
-    return (uint8_t *)s + s->first_slot + (uint64_t)index * s->slot_size;
+    return s->slots + (uint64_t)index * s->slot_size;
 }
 
 static inline bool slot_allocated(const struct slab *s, uint32_t index)
@@ -321,7 +385,7 @@ static inline bool slot_allocated(const struct slab *s, uint32_t index)
  */
 static bool slot_index(const struct slab *s, uintptr_t p, uint32_t *index)
 {
-    uintptr_t first = (uintptr_t)s + s->first_slot;
+    uintptr_t first = (uintptr_t)s->slots;
     if (p < first)
         return false;
     uint64_t offset = p - first;
@@ -347,6 +411,17 @@ static const char *slab_fixed_problem(const struct slab *s)
     if (s->slot_size != class_sizes[s->class_index] || s->capacity != l->capacity ||
         s->first_slot != l->first_slot)
         return "the slab's slot size or capacity doesn't match its class";
+    /* Where its slots are: right after a small slab's header in its own
+     * page; a medium slab's span, whose table entry must be this very
+     * header (MEDIUM SLABS). */
+    if (class_is_medium(s->class_index)) {
+        uintptr_t slots = (uintptr_t)s->slots;
+        if (!in_direct_map(slots) || !IS_ALIGNED(slots, MEDIUM_SPAN) ||
+            medium_slab_at(slots) != s)
+            return "the medium slab's slots are not its own span";
+    } else if (!IS_ALIGNED((uintptr_t)s, PAGE_SIZE) || s->slots != (uint8_t *)s + s->first_slot) {
+        return "the slab's slots are not in its own page";
+    }
     if (s->seal != slab_seal(s))
         return "the slab header's seal doesn't match (header overwritten)";
     return NULL;
@@ -598,21 +673,59 @@ static void *next_free_slot(const struct slab *s, const uint8_t *slot)
 
 /* Make a new slab for a class: one page from the PMM, slots chained up.
  * Caller holds heap_lock. */
+/* A medium slab's header slot, its leaf made first if need be (heap_lock
+ * held); NULL with no page for the leaf. */
+static struct slab *medium_entry(phys_addr_t span)
+{
+    uint64_t index = span / MEDIUM_SPAN;
+    uint64_t leaf = index / LEAF_SPANS;
+    KASSERT(leaf < medium_leaf_count);  /* the bitmap covers the span */
+    uint8_t *l = medium_leaves[leaf];
+    if (l == NULL) {
+        phys_addr_t pages = pmm_alloc_pages(LEAF_PAGES);
+        if (pages == PHYS_NULL)
+            return NULL;
+        l = phys_to_virt(pages);
+        memset(l, 0, LEAF_BYTES);
+        __atomic_store_n(&medium_leaves[leaf], l, __ATOMIC_RELEASE);
+        medium_table_pages += LEAF_PAGES;
+    }
+    return (struct slab *)(l + (index % LEAF_SPANS) * MEDIUM_ENTRY_SIZE);
+}
+
 static struct slab *slab_create(int class_index)
 {
-    phys_addr_t page = pmm_alloc_page();
-    if (page == PHYS_NULL)
-        return NULL;
-
-    struct slab *s = phys_to_virt(page);
-    memset(s, 0, layouts[class_index].first_slot);
-    s->magic = SLAB_MAGIC;
+    struct slab *s;
+    uint8_t *slots;
+    if (class_is_medium((uint32_t)class_index)) {
+        phys_addr_t span = pmm_alloc_pages_aligned(MEDIUM_SPAN_PAGES);
+        if (span == PHYS_NULL)
+            return NULL;
+        s = medium_entry(span);
+        if (s == NULL) {
+            pmm_free_pages(span, MEDIUM_SPAN_PAGES);
+            return NULL;
+        }
+        memset(s, 0, MEDIUM_ENTRY_SIZE);
+        slots = phys_to_virt(span);
+    } else {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            return NULL;
+        s = phys_to_virt(page);
+        memset(s, 0, layouts[class_index].first_slot);
+        slots = (uint8_t *)s + layouts[class_index].first_slot;
+    }
+    s->slots = slots;
     s->class_index = (uint32_t)class_index;
     s->slot_size = class_sizes[class_index];
     s->capacity = layouts[class_index].capacity;
     s->first_slot = layouts[class_index].first_slot;
     s->seal = slab_seal(s);
     s->free_count = s->capacity;
+    /* Live from here (a medium one is found by its magic, MEDIUM SLABS):
+     * set after everything else, though nobody has a block of it yet. */
+    __atomic_store_n(&s->magic, SLAB_MAGIC, __ATOMIC_RELEASE);
 
     /* Chain the slots: slot 0 -> slot 1 -> ... -> NULL, all poisoned. */
     for (uint32_t i = 0; i < s->capacity; i++) {
@@ -622,18 +735,25 @@ static struct slab *slab_create(int class_index)
     }
     s->free_list = slot_address(s, 0);
     all_push(s);
-    slab_pages++;
+    slab_pages += class_is_medium(s->class_index) ? MEDIUM_SPAN_PAGES : 1;
     return s;
 }
 
-/* Give a completely free slab's page back. Caller holds heap_lock. */
+/* Give a completely free slab's pages back. Caller holds heap_lock. */
 static void slab_destroy(struct slab *s)
 {
     all_remove(s);
-    s->magic = 0;
+    bool medium = class_is_medium(s->class_index);
+    phys_addr_t pages = virt_to_phys(medium ? (const void *)s->slots : (const void *)s);
+    __atomic_store_n(&s->magic, 0, __ATOMIC_RELEASE);  /* gone before its pages */
     s->seal = 0;
-    slab_pages--;
-    pmm_free_page(virt_to_phys(s));
+    if (medium) {
+        slab_pages -= MEDIUM_SPAN_PAGES;
+        pmm_free_pages(pages, MEDIUM_SPAN_PAGES);
+    } else {
+        slab_pages--;
+        pmm_free_page(pages);
+    }
 }
 
 /* --------------------------------------------- the large-block registry -- */
@@ -773,11 +893,13 @@ static enum kheap_status find_block(const void *ptr, struct block *b, const char
     uintptr_t page = ALIGN_DOWN(p, PAGE_SIZE);
     if (pmm_check_free(virt_to_phys((const void *)page), 1) != PMM_FREE_OK)
         return KHEAP_NOT_HEAP;
-    uint64_t magic;
-    if (probe_read_u64((const void *)page, &magic) < 0 || magic != SLAB_MAGIC)
-        return KHEAP_NOT_HEAP;
-
-    struct slab *s = (struct slab *)page;
+    struct slab *s = medium_slab_at(p);     /* (MEDIUM SLABS) */
+    if (s == NULL) {
+        uint64_t magic;
+        if (probe_read_u64((const void *)page, &magic) < 0 || magic != SLAB_MAGIC)
+            return KHEAP_NOT_HEAP;
+        s = (struct slab *)page;
+    }
     *why = slab_problem(s);
     if (*why != NULL)
         return KHEAP_CORRUPT;
@@ -818,10 +940,13 @@ static enum kheap_status find_small_unlocked(const void *ptr, struct slab **slab
     uintptr_t page = ALIGN_DOWN(p, PAGE_SIZE);
     if (pmm_check_free_page_unlocked(virt_to_phys((const void *)page)) != PMM_FREE_OK)
         return KHEAP_NOT_HEAP;
-    uint64_t magic;
-    if (probe_read_u64((const void *)page, &magic) < 0 || magic != SLAB_MAGIC)
-        return KHEAP_NOT_HEAP;
-    struct slab *s = (struct slab *)page;
+    struct slab *s = medium_slab_at(p);     /* (MEDIUM SLABS) */
+    if (s == NULL) {
+        uint64_t magic;
+        if (probe_read_u64((const void *)page, &magic) < 0 || magic != SLAB_MAGIC)
+            return KHEAP_NOT_HEAP;
+        s = (struct slab *)page;
+    }
     *why = slab_fixed_problem(s);
     if (*why != NULL)
         return KHEAP_CORRUPT;
@@ -857,6 +982,14 @@ void kheap_init(void)
      * requested[] array, slots 16-byte aligned. */
     for (int i = 0; i < CLASS_COUNT; i++) {
         KASSERT(class_sizes[i] % 16 == 0 && (i == 0 || class_sizes[i] > class_sizes[i - 1]));
+        if (class_is_medium((uint32_t)i)) {
+            /* Slots only; the header is in the table (MEDIUM SLABS). */
+            layouts[i].capacity = MEDIUM_SPAN / class_sizes[i];
+            layouts[i].first_slot = 0;
+            KASSERT(MEDIUM_SPAN % class_sizes[i] == 0 &&
+                    layouts[i].capacity <= MEDIUM_MAX_SLOTS);
+            continue;
+        }
         uint32_t capacity = (PAGE_SIZE - SLAB_HEADER_SIZE) / class_sizes[i];
         uint32_t first;
         for (;; capacity--) {
@@ -869,6 +1002,15 @@ void kheap_init(void)
         layouts[i].first_slot = first;
     }
     memset(classes, 0, sizeof classes);
+    /* The medium headers' table: a leaf pointer per 4 MiB of what the page
+     * allocator manages (16 GiB: 32 KiB), leaves made as needed. */
+    uint64_t spans = ALIGN_UP(pmm_page_limit(), MEDIUM_SPAN_PAGES) / MEDIUM_SPAN_PAGES;
+    medium_leaf_count = ALIGN_UP(spans, LEAF_SPANS) / LEAF_SPANS;
+    size_t table_pages = ALIGN_UP(medium_leaf_count * sizeof(uint8_t *), PAGE_SIZE) / PAGE_SIZE;
+    medium_leaves = vmm_alloc(table_pages, VMM_WRITE);      /* zeroed */
+    if (medium_leaves == NULL)
+        panic("kheap_init: no memory for the medium slabs' table (%zu pages)", table_pages);
+    medium_table_pages += table_pages;
     for (uint32_t i = 0; i < MAX_CPUS; i++)
         cpu_caches[i].lock = (struct spinlock)SPINLOCK_INIT("kheap cpu cache");
     initialized = true;
@@ -919,8 +1061,18 @@ static void *alloc_large(size_t size)
  * slots become "allocated" in their slabs with no recorded size, and are
  * poisoned whole.
  */
+/* Test switch: medium classes find no slot and no span (K838's fallback). */
+static bool medium_refused_for_tests;
+
+void kheap_refuse_medium_slabs_for_tests(bool refuse)
+{
+    __atomic_store_n(&medium_refused_for_tests, refuse, __ATOMIC_RELAXED);
+}
+
 static void cache_refill(struct cpu_cache *c, int ci)
 {
+    if (class_is_medium(ci) && __atomic_load_n(&medium_refused_for_tests, __ATOMIC_RELAXED))
+        return;
     struct size_class *cls = &classes[ci];
     uint32_t want = cache_limit(ci) / 2;
     uint32_t had = c->count[ci];
@@ -988,7 +1140,7 @@ static void cache_drain_locked(struct cpu_cache *c, int ci, uint32_t n)
     struct size_class *cls = &classes[ci];
     for (uint32_t k = 0; k < n; k++) {
         uint8_t *slot = c->objects[ci][--c->count[ci]];
-        struct slab *s = (struct slab *)ALIGN_DOWN((uintptr_t)slot, PAGE_SIZE);
+        struct slab *s = slab_of((uintptr_t)slot);
         const char *why = slab_problem(s);
         uint32_t index;
         if (why == NULL && s->class_index != (uint32_t)ci)
@@ -1085,13 +1237,19 @@ static void *kmalloc_untracked(size_t size)
             cache_refill(c, ci);
         if (c->count[ci] == 0) {
             spin_unlock_irqrestore(&c->lock, flags);
+            /* A medium class needs 8 free pages in a row, 32 KiB aligned;
+             * free memory in scattered pages may have none. The block
+             * fits a large one too (page by page, as before K838): take
+             * that rather than fail with plenty of memory free. */
+            if (class_is_medium(ci))
+                return alloc_large(size);
             count_failure();
             return NULL;
         }
     }
 
     uint8_t *slot = c->objects[ci][--c->count[ci]];
-    struct slab *s = (struct slab *)ALIGN_DOWN((uintptr_t)slot, PAGE_SIZE);
+    struct slab *s = slab_of((uintptr_t)slot);
     /* The slot was checked when it entered the stash; its slab's header
      * and its poison could have been hit since. */
     const char *why = slab_fixed_problem(s);
@@ -1370,7 +1528,8 @@ bool kheap_check_consistency(char *problem, size_t size)
     bool ok = true;
     uint32_t cpus;
     uint64_t flags = lock_everything(&cpus);
-    uint64_t slabs = 0, out[CLASS_COUNT] = { 0 }, cached[CLASS_COUNT] = { 0 };
+    uint64_t slabs = 0, slab_pages_found = 0;
+    uint64_t out[CLASS_COUNT] = { 0 }, cached[CLASS_COUNT] = { 0 };
     uint64_t requested = 0;
     /* How far the stashes were marked "seen" (part 3), to undo it. */
     uint32_t marked_cpu = 0, marked_class = 0, marked_at = 0;
@@ -1379,9 +1538,11 @@ bool kheap_check_consistency(char *problem, size_t size)
     /* 1. Every slab: header, bitmap, free list, poison, recorded sizes. */
     for (struct slab *s = all_slabs; s != NULL; s = s->all_next) {
         uint64_t magic;
-        if (!in_direct_map((uintptr_t)s) || !IS_ALIGNED((uintptr_t)s, PAGE_SIZE) ||
+        /* (slab_problem proves where a header may be: its page's start, or
+         * its span's entry in the medium table.) */
+        if (!in_direct_map((uintptr_t)s) || !IS_ALIGNED((uintptr_t)s, 16) ||
             probe_read_u64(s, &magic) < 0)
-            FAIL("slab list leads to %p, not a slab page", (void *)s);
+            FAIL("slab list leads to %p, not a slab header", (void *)s);
         if (++slabs > slab_pages)
             FAIL("slab list is longer than the %lu slabs counted (a loop?)", slab_pages);
         const char *why = slab_problem(s);
@@ -1410,6 +1571,7 @@ bool kheap_check_consistency(char *problem, size_t size)
             FAIL("slab %p: free list has %u slots, free count says %u", (void *)s,
                  free_slots, s->free_count);
 
+        slab_pages_found += class_is_medium(s->class_index) ? MEDIUM_SPAN_PAGES : 1;
         out[s->class_index] += s->capacity - s->free_count;
         for (uint32_t i = 0; i < s->capacity; i++) {
             uint16_t r = requested_load(s, i);
@@ -1432,8 +1594,8 @@ bool kheap_check_consistency(char *problem, size_t size)
             requested += r;
         }
     }
-    if (slabs != slab_pages)
-        FAIL("%lu slabs found, %lu counted", slabs, slab_pages);
+    if (slab_pages_found != slab_pages)
+        FAIL("%lu slab pages found, %lu counted", slab_pages_found, slab_pages);
     for (int i = 0; i < CLASS_COUNT; i++)
         if (out[i] != class_out[i])
             FAIL("%u-byte class: %lu blocks taken from the slabs, %lu counted",
@@ -1479,11 +1641,11 @@ bool kheap_check_consistency(char *problem, size_t size)
                 uintptr_t p = (uintptr_t)c->objects[ci][k];
                 uintptr_t page = ALIGN_DOWN(p, PAGE_SIZE);
                 uint64_t magic;
-                struct slab *s = (struct slab *)page;
+                struct slab *s = in_direct_map(p) ? slab_of(p) : NULL;
                 uint32_t index;
-                if (!in_direct_map(p) ||
+                if (s == NULL ||
                     pmm_check_free(virt_to_phys((const void *)page), 1) != PMM_FREE_OK ||
-                    probe_read_u64((const void *)page, &magic) < 0 || magic != SLAB_MAGIC ||
+                    probe_read_u64(s, &magic) < 0 || magic != SLAB_MAGIC ||
                     slab_problem(s) != NULL || s->class_index != (uint32_t)ci ||
                     !slot_index(s, p, &index))
                     FAIL("CPU %u's %u-byte cache holds %p, not a slot of that class", cpu,
@@ -1535,7 +1697,7 @@ out:
                                 ? marked_at : cpu_caches[cpu].count[ci];
                 for (uint32_t k = 0; k < upto && k < cache_limit((int)ci); k++) {
                     uintptr_t p = (uintptr_t)cpu_caches[cpu].objects[ci][k];
-                    struct slab *s = (struct slab *)ALIGN_DOWN(p, PAGE_SIZE);
+                    struct slab *s = slab_of(p);
                     uint32_t index;
                     /* Every one of these passed the checks above. */
                     if (slot_index(s, p, &index) && requested_load(s, index) == SEEN_MARK)
@@ -1642,7 +1804,7 @@ void kheap_get_stats(struct kheap_stats *stats)
     stats->cpu_cached_objects = cached_total;
     stats->slab_pages = slab_pages;
     stats->large_pages = large_pages;
-    stats->registry_pages = registry_pages;
+    stats->registry_pages = registry_pages + medium_table_pages;
     /* peak_bytes counts stashed slots as used (PER-CPU CACHES); never
      * below what is live now. */
     stats->peak_bytes = peak_bytes > stats->live_bytes ? peak_bytes : stats->live_bytes;

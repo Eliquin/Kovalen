@@ -47,7 +47,7 @@ static bool valid_signal(uint64_t n)
 /* What a signal does when its action is SIGNAL_DEFAULT. */
 static bool default_ignores(int n)
 {
-    return n == SIGCHLD;
+    return n == SIGCHLD || n == SIGMEMORY;
 }
 
 bool signal_default_ignores(int n)

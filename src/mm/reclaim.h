@@ -34,6 +34,8 @@
 #define MM_RECLAIM_H
 
 #include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
 
 enum reclaim_how {
     /* Only TRY each lock, never sleep for one, and leave pages a program
@@ -44,6 +46,10 @@ enum reclaim_how {
      * (their mappings are removed; they fault back in): only for a
      * caller holding none of those locks (a program's page fault). */
     RECLAIM_MAY_WAIT,
+    /* As RECLAIM_MAY_WAIT, and mapped pages a program used lately go too
+     * (K845: they are kept otherwise): the fault path's last step before
+     * a program is warned or ended. */
+    RECLAIM_HARD,
 };
 
 /* Give back up to `want` clean pages; returns how many went back to the
@@ -70,8 +76,47 @@ int reclaim_add_pool(reclaim_pool_fn give_back);
 /* Empty every pool; returns the pages given back. */
 size_t reclaim_pools(void);
 
+/*
+ * BACKGROUND RECLAIM (K834). Reclaim used to run only when an allocation
+ * failed or a program's page would dip into the reserve: the program that
+ * met the line paid for all of it, inside its fault. Now a kernel thread,
+ * "memory keeper", keeps free RAM above a LOW mark: when free pages fall
+ * below it (seen by user_page_alloc and the page cache on every page they
+ * take, and by the thread itself each second) it gives back clean cache
+ * pages - nobody's mapped ones - until free RAM is back at the HIGH mark,
+ * or nothing more can go. Linux's kswapd does the same between its low
+ * and high watermarks (mm/vmscan.c; read, not copied). The marks sit
+ * above the reserve:
+ *     low  = reserve + max(RAM / 256, 256 pages)
+ *     high = low     + max(RAM / 256, 256 pages)
+ * (16 GiB of RAM: 64 MiB, then 128 MiB above the reserve). Direct reclaim
+ * stays as it was, for a burst faster than the thread.
+ */
+struct reclaim_stats {
+    uint64_t low_mark;          /* pages                                  */
+    uint64_t high_mark;
+    uint64_t background_runs;   /* times the thread found free < low      */
+    uint64_t background_pages;  /* pages it gave back                     */
+    uint64_t direct_pages;      /* pages given back inside an allocation  */
+    uint64_t wakes;             /* times the thread was woken (not polls) */
+};
+void reclaim_get_stats(struct reclaim_stats *out);
+
+/* Free pages may have fallen below the low mark: wake the thread if so.
+ * One lock-free read when they haven't; any thread context. */
+void reclaim_note_taken(void);
+
+/* Tests that count free pages exactly while draining RAM: hold the thread
+ * still (true; returns once a run in progress has ended; at most 60 s) or
+ * let it go. */
+void reclaim_hold_keeper_for_tests(bool hold);
+
+/* Tests: set the marks (0, 0: back to the defaults) and wake the thread. */
+void reclaim_set_marks_for_tests(size_t low, size_t high);
+
 /* Make reclaim_clean_memory(RECLAIM_TRY) the page allocator's shortage
- * handler (pmm_set_shortage_handler). Once, at boot, after block_init. */
+ * handler (pmm_set_shortage_handler), work out the marks and start the
+ * background thread. Once, at boot, after block_init. */
 void reclaim_init(void);
 
 #endif

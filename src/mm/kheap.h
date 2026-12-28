@@ -64,9 +64,12 @@ const char *kheap_status_name(enum kheap_status status);
  * for tests, the shell and diagnostics, not hot paths.
  */
 bool kheap_check_consistency(char *problem, size_t size);
+/* Tests: the 2/4/8 KiB classes find no slot and no new span (true), as
+ * with fragmented physical memory; kmalloc must fall back. */
+void kheap_refuse_medium_slabs_for_tests(bool refuse);
 
-/* The small-object size classes (16 ... 1024 bytes); see kheap.c. */
-#define KHEAP_CLASS_COUNT 7
+/* The small-object size classes (16 ... 8192 bytes; K838); see kheap.c. */
+#define KHEAP_CLASS_COUNT 10
 
 struct kheap_stats {
     uint64_t live_allocations;  /* kmalloc'd and not yet freed             */
@@ -76,7 +79,9 @@ struct kheap_stats {
                                    live_bytes is internal fragmentation     */
     uint64_t slab_pages;        /* pages used for small objects            */
     uint64_t large_pages;       /* pages used for large blocks             */
-    uint64_t registry_pages;    /* pages of the large-block registry       */
+    uint64_t registry_pages;    /* pages of the heap's own tables: the
+                                   large-block registry, the medium slabs'
+                                   headers (kheap.c)                       */
     uint64_t large_live;        /* large blocks in use                     */
     uint64_t large_kept_pages;  /* freed large blocks kept mapped for reuse
                                    (kheap.c; kheap_trim gives them back)    */

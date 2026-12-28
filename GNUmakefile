@@ -253,7 +253,7 @@ FIRMWARE     := $(sort $(wildcard firmware/*.ucode))
 # tools/make_licenses.sh from the fetched tarballs' own licence files and
 # the ones kept in the tree (the rule is after musl.mk's include, which
 # names the tarballs); never committed. Hash checked like every boot file.
-LICENSE_NAMES := INDEX acpica font8x8 inter jetbrains-mono limine lua miniz musl shim \
+LICENSE_NAMES := INDEX acpica lz4 font8x8 inter jetbrains-mono limine lua miniz musl shim \
                  sqlite zlib mbedtls mozilla-roots \
                  $(if $(FIRMWARE),iwlwifi-firmware)
 LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
@@ -338,6 +338,14 @@ ACPICA_INCLUDES := -Isrc/drivers/acpi/include -Isrc/drivers/acpica/source/includ
 build/obj/drivers/acpi/%.o: CFLAGS += -Isrc/drivers/acpi/include -isystem src/drivers/acpica/source/include
 # The platform drivers' benchmarks (G6) evaluate AML through ACPICA too.
 build/obj/drivers/platform_bench.o: CFLAGS += -Isrc/drivers/acpi/include -isystem src/drivers/acpica/source/include
+# LZ4 (src/lib/lz4, vendored unchanged; tools/fetch_lz4.sh --check): the
+# block format for compressed memory (K851), built freestanding on the
+# kernel's own memcpy/memmove/memset. mm/compressed.c includes its header
+# with the same definitions (LZ4_KERNEL_FLAGS).
+LZ4_KERNEL_FLAGS := -DLZ4_FREESTANDING=1 -DLZ4_memcpy=__builtin_memcpy \
+    -DLZ4_memmove=__builtin_memmove -DLZ4_memset=__builtin_memset
+build/obj/lib/lz4/%.o: CFLAGS += $(LZ4_KERNEL_FLAGS)
+build/obj/mm/compressed.o build/obj/mm/compressed_test.o: CFLAGS += $(LZ4_KERNEL_FLAGS)
 build/obj/drivers/acpica/%.o: CFLAGS += $(ACPICA_INCLUDES) -Wno-unused-parameter \
     -Wno-implicit-fallthrough -Wno-sign-compare -Wno-missing-field-initializers
 
@@ -1659,7 +1667,7 @@ test: fuzz-tls-quick
 LICENSE_INPUTS := tools/make_licenses.sh $(wildcard tools/fetch_*.sh) GNUmakefile \
                   $(MUSL_TARBALL) $(LUA_TARBALL) $(ZLIB_TARBALL) $(SQLITE_TARBALL) \
                   $(MBEDTLS_TARBALL) $(CACERTS_FILE) \
-                  $(SHIM_DIR)/copyright src/drivers/acpica/LICENSE.BSD-3-Clause \
+                  $(SHIM_DIR)/copyright src/drivers/acpica/LICENSE.BSD-3-Clause src/lib/lz4/LICENSE.BSD-2-Clause \
                   user/lib/kondensar/miniz/LICENSE fonts/LICENSE-Inter.txt \
                   fonts/LICENSE-JetBrainsMono.txt build/firmware.list \
                   $(if $(FIRMWARE),$(wildcard firmware/LICENCE.iwlwifi_firmware))
@@ -1752,6 +1760,14 @@ test-soak:
 	$(MAKE) test-one KTEST=lib_soak KTEST_CMDLINE=ktest.soak=$(SOAK_SECONDS) \
 	  TEST_TIMEOUT=$$(( $(SOAK_SECONDS) + 900 ))
 .PHONY: test-soak
+
+# Memory pressure (K851, src/mm/mm_soak_test.c): programs wanting 1.2
+# times the free RAM, compressed while they write, restarted each minute.
+# `make test` runs it 20 s; this runs it SOAK_SECONDS.
+test-mm-soak:
+	$(MAKE) test-one KTEST=mm_pressure_soak KTEST_CMDLINE=mm.soak=$(SOAK_SECONDS) \
+	  TEST_TIMEOUT=$$(( $(SOAK_SECONDS) + 900 ))
+.PHONY: test-mm-soak
 
 # One kernel test (or every test whose name contains KTEST; KTEST=a,b: a or b), REPEAT times
 # over, to chase a failure that comes once in many runs:

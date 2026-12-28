@@ -423,7 +423,8 @@ uint64_t pmm_reclaim(void)
          * (page_status_unlocked). */
         __atomic_store_n(&layout.regions[i].waiting, false, __ATOMIC_RELEASE);
     }
-    total_pages += reclaimed;
+    /* Atomic: pmm_total_pages reads it without the lock. */
+    __atomic_store_n(&total_pages, total_pages + reclaimed, __ATOMIC_RELAXED);
     free_pages += reclaimed;
     waiting_pages = 0;
 
@@ -623,7 +624,87 @@ phys_addr_t pmm_alloc_page_zeroed(void)
     return page;
 }
 
-static phys_addr_t alloc_pages_once(size_t count, bool count_failure);
+static phys_addr_t alloc_pages_once(size_t count, bool count_failure, uint64_t to);
+
+/*
+ * Pages below `limit` (a physical address; K824): first fit in the bitmap
+ * below it, never from a CPU's stash (a stashed page can be anywhere), with
+ * the same retries as pmm_alloc_pages. For devices that reach only low
+ * memory (a 32-bit DMA engine).
+ */
+phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit)
+{
+    KASSERT(initialized);
+    uint64_t to = limit / PAGE_SIZE;
+    to -= to % 64;                      /* whole bitmap words (below the limit) */
+    if (to > page_count)
+        to = page_count;
+    if (count == 0 || count > to)
+        return PHYS_NULL;
+    phys_addr_t first = alloc_pages_once(count, false, to);
+    if (first == PHYS_NULL) {
+        pmm_drain_cpu_caches();
+        first = alloc_pages_once(count, true, to);
+    }
+    if (first == PHYS_NULL && relieve_shortage(count))
+        first = alloc_pages_once(count, true, to);
+    KASSERT(first == PHYS_NULL || first + count * PAGE_SIZE <= limit);
+    return first;
+}
+
+/* The first free run of `count` pages at a multiple of `count` (a power
+ * of two, at most 64): an all-zero field of the bitmap word. Caller holds
+ * pmm_lock. */
+static uint64_t aligned_fit_locked(uint64_t count)
+{
+    uint64_t mask = count == 64 ? ~0ull : (1ull << count) - 1;
+    for (uint64_t page = 0; page < page_count; page += 64) {
+        uint64_t word = bitmap[page / 64];
+        if (word == WORD_FULL)
+            continue;
+        for (uint64_t shift = 0; shift < 64; shift += count)
+            if (((word >> shift) & mask) == 0)
+                return page + shift;    /* bits past page_count are set */
+    }
+    return UINT64_MAX;
+}
+
+static phys_addr_t alloc_aligned_once(size_t count, bool count_failure)
+{
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t first = count <= free_pages ? aligned_fit_locked(count) : UINT64_MAX;
+    if (first == UINT64_MAX) {
+        failed_requests += count_failure;
+        spin_unlock_irqrestore(&pmm_lock, flags);
+        return PHYS_NULL;
+    }
+    mark_pages(first, count, true);
+    free_pages -= count;
+    note_low_water();
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return first * PAGE_SIZE;
+}
+
+phys_addr_t pmm_alloc_pages_aligned(size_t count)
+{
+    KASSERT(initialized);
+    if (count < 2 || count > 64 || (count & (count - 1)) != 0)
+        return PHYS_NULL;
+    phys_addr_t first = alloc_aligned_once(count, false);
+    if (first == PHYS_NULL) {
+        pmm_drain_cpu_caches();
+        first = alloc_aligned_once(count, true);
+    }
+    if (first == PHYS_NULL && relieve_shortage(count))
+        first = alloc_aligned_once(count, true);
+    KASSERT(first % (count * PAGE_SIZE) == 0);
+    return first;
+}
+
+uint64_t pmm_page_limit(void)
+{
+    return page_count;
+}
 
 phys_addr_t pmm_alloc_pages(size_t count)
 {
@@ -634,84 +715,164 @@ phys_addr_t pmm_alloc_pages(size_t count)
         return pmm_alloc_page();
     /* The first try doesn't count as a refusal: the same request may
      * still be met once the stashes are emptied. */
-    phys_addr_t first = alloc_pages_once(count, false);
+    phys_addr_t first = alloc_pages_once(count, false, page_count);
     if (first == PHYS_NULL) {
         /* Pages in the CPUs' stashes may be what is missing - in number,
          * or the ones that would join two free stretches into a run. */
         pmm_drain_cpu_caches();
-        first = alloc_pages_once(count, true);
+        first = alloc_pages_once(count, true, page_count);
     }
     if (first == PHYS_NULL && relieve_shortage(count))
-        first = alloc_pages_once(count, true);
+        first = alloc_pages_once(count, true, page_count);
     return first;
 }
 
-static phys_addr_t alloc_pages_once(size_t count, bool count_failure)
+/*
+ * The free runs inside one bitmap word that is neither all used nor all
+ * free (a set bit is a used page), in address order, without looking at
+ * each bit (audit MM-8: the scans that went bit by bit with interrupts
+ * off cost up to 64 steps per word of a fragmented bitmap). Each run is
+ * (first bit, length); `low` is the run that starts at bit 0 (it joins
+ * the run carried from the words before), `high` the one that ends at
+ * bit 63 (it is carried into the next word); the others lie between.
+ * The caller handles the all-used and all-free words itself.
+ */
+struct word_runs {
+    unsigned low;               /* free bits at the bottom (0-63)            */
+    unsigned high;              /* free bits at the top (0-63)               */
+    uint64_t middle;            /* the free bits between the two, as a mask  */
+};
+
+static inline struct word_runs word_runs(uint64_t word)
+{
+    struct word_runs r;
+    KASSERT(word != 0);         /* all free: the caller's case (ctz of 0 is undefined) */
+    r.low = (unsigned)__builtin_ctzll(word);
+    r.high = (unsigned)__builtin_clzll(word);
+    uint64_t free = ~word;
+    /* Take the low and high runs out of the free mask (each < 64 bits:
+     * the word has a used bit). */
+    free &= ~((1ull << r.low) - 1);
+    if (r.high > 0)
+        free &= ~(~0ull << (64 - r.high));
+    r.middle = free;
+    return r;
+}
+
+/* The next run of `middle` (non-zero): its first bit and its length; the
+ * run is taken out of *middle. A middle run never reaches bit 63. */
+static inline unsigned next_middle_run(uint64_t *middle, unsigned *length)
+{
+    unsigned first = (unsigned)__builtin_ctzll(*middle);
+    uint64_t rest = ~(*middle >> first);                  /* != 0: bit 63 used */
+    *length = (unsigned)__builtin_ctzll(rest);
+    *middle &= ~(((1ull << *length) - 1) << first);
+    return first;
+}
+
+/*
+ * The first run of `count` free pages (first fit), as a page index, or
+ * UINT64_MAX. Whole words are taken in one step - all used, all free -
+ * and a mixed word by its runs (word_runs): with interrupts off, on a
+ * 16 GiB machine that is at most 65536 words instead of 4 million bits.
+ * The bits past page_count are always set, so every word is whole.
+ * [from, to) is a range of whole words (multiples of 64; `to` may be
+ * page_count): the whole bitmap, or a test's block. Caller holds pmm_lock.
+ */
+static uint64_t first_fit_locked(uint64_t count, uint64_t from, uint64_t to)
+{
+    uint64_t run_start = 0, run_length = 0;
+    for (uint64_t page = from; page < to; page += 64) {
+        uint64_t word = bitmap[page / 64];
+        if (word == WORD_FULL) {                /* breaks any run */
+            run_length = 0;
+            continue;
+        }
+        if (word == 0) {                        /* adds 64 to the run */
+            if (run_length == 0)
+                run_start = page;
+            if (count - run_length <= 64)
+                return run_start;
+            run_length += 64;
+            continue;
+        }
+        /* A mixed word: its free runs, lowest first. */
+        struct word_runs r = word_runs(word);
+        if (r.low > 0 && run_length == 0)
+            run_start = page;
+        run_length += r.low;
+        if (run_length >= count)
+            return run_start;
+        while (r.middle != 0) {
+            unsigned length;
+            unsigned first = next_middle_run(&r.middle, &length);
+            if (length >= count)
+                return page + first;
+        }
+        run_length = r.high;
+        run_start = page + 64 - r.high;
+        if (run_length >= count)
+            return run_start;
+    }
+    return UINT64_MAX;
+}
+
+/* The longest run of free pages in [from, to), the same way. Caller
+ * holds pmm_lock. */
+static uint64_t largest_run_locked(uint64_t from, uint64_t to)
+{
+    uint64_t best = 0, run = 0;
+    for (uint64_t page = from; page < to; page += 64) {
+        uint64_t word = bitmap[page / 64];
+        if (word == WORD_FULL) {
+            run = 0;
+            continue;
+        }
+        if (word == 0) {
+            run += 64;
+            if (run > best)
+                best = run;
+            continue;
+        }
+        struct word_runs r = word_runs(word);
+        run += r.low;
+        if (run > best)
+            best = run;
+        while (r.middle != 0) {
+            unsigned length;
+            next_middle_run(&r.middle, &length);
+            if (length > best)
+                best = length;
+        }
+        run = r.high;
+        if (run > best)
+            best = run;
+    }
+    return best;
+}
+
+/* A run of `count` in [0, to) of the bitmap (`to`: whole words, or
+ * page_count). */
+static phys_addr_t alloc_pages_once(size_t count, bool count_failure, uint64_t to)
 {
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-
     if (count > free_pages) {
         failed_requests += count_failure;
         spin_unlock_irqrestore(&pmm_lock, flags);
         return PHYS_NULL;
     }
-
-    /* Walk the bitmap looking for `count` free pages in a row. This runs
-     * with interrupts off, so whole words are taken in one step: on a
-     * 16 GiB machine that is 65536 words instead of 4 million bits. */
-    uint64_t run_start = 0;
-    uint64_t run_length = 0;
-    uint64_t page = 0;
-    while (page < page_count) {
-        if (page % 64 == 0) {
-            uint64_t word = bitmap[page / 64];
-            /* A full word breaks any run; skip all 64 pages at once. */
-            if (word == WORD_FULL) {
-                run_length = 0;
-                page += 64;
-                continue;
-            }
-            /* An empty word adds 64 pages to the run. (The bits past
-             * page_count are always set, so an empty word lies wholly
-             * inside the bitmap; the check costs nothing.) */
-            if (word == 0 && page + 64 <= page_count) {
-                if (run_length == 0)
-                    run_start = page;
-                if (count - run_length <= 64) {
-                    mark_pages(run_start, count, true);
-                    free_pages -= count;
-                    note_low_water();
-                    spin_unlock_irqrestore(&pmm_lock, flags);
-                    return run_start * PAGE_SIZE;
-                }
-                run_length += 64;
-                page += 64;
-                continue;
-            }
-        }
-        if (page_is_used(page)) {
-            run_length = 0;
-            page++;
-            continue;
-        }
-        if (run_length == 0)
-            run_start = page;
-        run_length++;
-        page++;
-
-        if (run_length == count) {
-            mark_pages(run_start, count, true);
-            free_pages -= count;
-            note_low_water();
-            spin_unlock_irqrestore(&pmm_lock, flags);
-            return run_start * PAGE_SIZE;
-        }
+    uint64_t first = first_fit_locked(count, 0, to);
+    if (first == UINT64_MAX) {
+        /* Enough free pages exist, but not next to each other ("fragmented"). */
+        failed_requests += count_failure;
+        spin_unlock_irqrestore(&pmm_lock, flags);
+        return PHYS_NULL;
     }
-
-    /* Enough free pages exist, but not next to each other ("fragmented"). */
-    failed_requests += count_failure;
+    mark_pages(first, count, true);
+    free_pages -= count;
+    note_low_water();
     spin_unlock_irqrestore(&pmm_lock, flags);
-    return PHYS_NULL;
+    return first * PAGE_SIZE;
 }
 
 uint64_t pmm_largest_free_run(void)
@@ -719,33 +880,59 @@ uint64_t pmm_largest_free_run(void)
     if (!initialized)
         return 0;
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-    uint64_t best = 0, run = 0, page = 0;
-    while (page < page_count) {
-        /* Whole words first: all used ends a run, all free adds 64. */
-        if (page % 64 == 0 && page + 64 <= page_count) {
-            uint64_t word = bitmap[page / 64];
-            if (word == WORD_FULL) {
-                run = 0;
-                page += 64;
-                continue;
-            }
-            if (word == 0) {
-                run += 64;
-                if (run > best)
-                    best = run;
-                page += 64;
-                continue;
-            }
-        }
-        if (page_is_used(page)) {
-            run = 0;
-        } else if (++run > best) {
-            best = run;
-        }
-        page++;
-    }
+    uint64_t best = largest_run_locked(0, page_count);
     spin_unlock_irqrestore(&pmm_lock, flags);
     return best;
+}
+
+/*
+ * For a test (audit MM-8): the word-wise searches against a plain bit-by-
+ * bit walk of the same bitmap, over the whole words around [first, first
+ * + pages) (a test's own block: over all of RAM the answers are decided
+ * by big free areas elsewhere), under one hold of the lock. True when the
+ * largest run agrees and, for each of `counts`, the first fit agrees.
+ */
+bool pmm_runs_agree_for_tests(phys_addr_t first, size_t pages, const uint64_t *counts,
+                              size_t n)
+{
+    uint64_t from = (first / PAGE_SIZE) & ~63ull;
+    uint64_t to = ALIGN_UP(first / PAGE_SIZE + pages, 64);
+    if (pages == 0 || to > ALIGN_UP(page_count, 64))
+        return false;
+    if (to > page_count)
+        to = page_count;
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t best = 0, run = 0;
+    for (uint64_t page = from; page < to; page++) {
+        run = page_is_used(page) ? 0 : run + 1;
+        if (run > best)
+            best = run;
+    }
+    bool agree = largest_run_locked(from, to) == best;
+    /* Word by word too: a word whose longest run lies between used pages
+     * is decided by that middle run alone. */
+    for (uint64_t word = from; word < to && agree; word += 64) {
+        uint64_t end = word + 64 < to ? word + 64 : to, one = 0;
+        run = 0;
+        for (uint64_t page = word; page < end; page++) {
+            run = page_is_used(page) ? 0 : run + 1;
+            if (run > one)
+                one = run;
+        }
+        agree = largest_run_locked(word, end) == one;
+    }
+    for (size_t i = 0; i < n && agree; i++) {
+        uint64_t expect = UINT64_MAX;
+        run = 0;
+        for (uint64_t page = from; page < to && expect == UINT64_MAX; page++) {
+            run = page_is_used(page) ? 0 : run + 1;
+            if (run == counts[i])
+                expect = page + 1 - counts[i];
+        }
+        agree = first_fit_locked(counts[i], from, to) == expect;
+    }
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return agree;
 }
 
 /* ------------------------------------------------------------- freeing -- */
@@ -755,8 +942,21 @@ bool pmm_layout_covers(const struct pmm_layout *l, phys_addr_t first, phys_addr_
     /* The range may span several regions that touch: once the "reclaim
      * later" memory is reclaimed, a run pmm_alloc_pages finds can cross
      * from one region into the next (the layout keeps the kinds apart). */
+    /* Start at the last region beginning at or below `first` (binary
+     * search: the regions are sorted and don't overlap, so every one
+     * before it ends at or below `first`). A linear walk from the start
+     * cost up to 1024 steps per freed page under pmm_lock with interrupts
+     * off - 1152 frames in one deferred purge (audit MM-13). */
+    size_t lo = 0, hi = l->count;
+    while (hi - lo > 1) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (l->regions[mid].base <= first)
+            lo = mid;
+        else
+            hi = mid;
+    }
     phys_addr_t covered = first;
-    for (size_t i = 0; i < l->count && covered < end; i++) {
+    for (size_t i = lo; i < l->count && covered < end; i++) {
         if (l->regions[i].end <= covered)
             continue;
         if (l->regions[i].base > covered || l->regions[i].waiting)
@@ -975,6 +1175,17 @@ void pmm_free_deferred(const phys_addr_t *frames, size_t count)
         if (word < search_hint)
             search_hint = word;
     }
+    /* As in pmm_free_pages: a free of one of these frames into a stash at
+     * this very moment (a double free) set its mark before it looked at
+     * "used"; now that "used" is off, the marks show it (audit MM-14:
+     * without this, the frame was silently free twice). */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (size_t i = 0; i < count; i++) {
+        if (page_is_cached(frames[i] / PAGE_SIZE)) {
+            spin_unlock_irqrestore(&pmm_lock, flags);
+            panic("pmm: deferred page 0x%lx was freed twice at the same time", frames[i]);
+        }
+    }
     /* In one step under the lock: the stats never see a page twice or
      * not at all (free + deferred is unchanged). */
     free_pages += count;
@@ -1010,6 +1221,27 @@ static void unlock_everything(uint32_t cpus, uint64_t flags)
     }
     irq_restore(flags);
     preempt_check_resched();
+}
+
+uint64_t pmm_free_pages_now(void)
+{
+    if (!initialized)
+        return 0;
+    /* Each count is written under its own lock; read here one by one
+     * without them. A page moving between the bitmap and a stash at the
+     * same moment can be seen in both or neither: a page or a batch off,
+     * which a snapshot check can live with. */
+    uint64_t pages = __atomic_load_n(&free_pages, __ATOMIC_RELAXED) +
+                     __atomic_load_n(&deferred_pages, __ATOMIC_RELAXED);
+    uint32_t cpus = cpu_count();
+    for (uint32_t i = 0; i < cpus; i++)
+        pages += __atomic_load_n(&pcps[i].count, __ATOMIC_RELAXED);
+    return pages;
+}
+
+uint64_t pmm_total_pages(void)
+{
+    return __atomic_load_n(&total_pages, __ATOMIC_RELAXED);
 }
 
 void pmm_get_stats(struct pmm_stats *stats)
@@ -1072,22 +1304,42 @@ static unsigned count_ones(uint64_t x)
  * The stashes against the marks (part 4 of the check below; everything
  * locked). Every stashed page must be a managed page, "used" in the
  * bitmap and marked; no page may be in two stashes or twice in one; and
- * no page may be marked without being in a stash. To find duplicates
- * without memory of its own, the check CLEARS each stashed page's mark
- * as it goes (a page met again finds its mark gone), looks for marks
- * left over, and then sets back every mark it cleared.
+ * no page may be marked without being in a stash. The marks are only
+ * READ (K827: clearing them for a moment made the lockless
+ * page_status_unlocked that kfree reads call a stashed page allocated).
+ * Duplicates are looked for directly, entry against entry (quadratic in
+ * the stashed pages - a few hundred - and only in this check); then every
+ * entry is marked, no page twice, and exactly as many marks as entries
+ * means no mark lies outside the stashes.
  */
+static bool stashed_anywhere(uint32_t cpus, uint64_t page, uint32_t *times)
+{
+    *times = 0;
+    for (uint32_t i = 0; i < cpus; i++)
+        for (uint32_t k = 0; k < pcps[i].count && k < PCP_PAGES; k++)
+            if (pcps[i].pages[k] / PAGE_SIZE == page)
+                (*times)++;
+    return *times != 0;
+}
+
+/* Tests only (K827): run inside the check, everything locked, after the
+ * stashes were looked at; it may read the lockless page status. */
+static void (*check_hook_for_tests)(void);
+
+void pmm_set_check_hook_for_tests(void (*hook)(void))
+{
+    check_hook_for_tests = hook;
+}
+
 static bool check_stashes_locked(uint32_t cpus, char *problem, size_t size)
 {
-    bool ok = true;
-    uint32_t cleared_cpu = 0, cleared_at = 0;   /* how far marks were cleared */
-    for (uint32_t i = 0; ok && i < cpus; i++) {
+    uint64_t entries = 0;
+    for (uint32_t i = 0; i < cpus; i++) {
         const struct pcp *c = &pcps[i];
         if (c->count > PCP_PAGES) {
             ksnprintf(problem, size, "CPU %u's page cache claims %u pages (at most %u)",
                       i, c->count, PCP_PAGES);
-            ok = false;
-            break;
+            return false;
         }
         for (uint32_t k = 0; k < c->count; k++) {
             phys_addr_t addr = c->pages[k];
@@ -1097,44 +1349,57 @@ static bool check_stashes_locked(uint32_t cpus, char *problem, size_t size)
                 (addr >= bitmap_phys && addr < bitmap_phys + bitmap_pages * PAGE_SIZE)) {
                 ksnprintf(problem, size, "CPU %u's page cache holds 0x%lx, not a managed page",
                           i, addr);
-                ok = false;
-            } else if (!page_is_used(page)) {
+                return false;
+            }
+            if (!page_is_used(page)) {
                 ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache and free in "
                           "the bitmap", addr, i);
-                ok = false;
-            } else if (!cached_mark(page, false)) {
-                ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache without its mark, "
-                          "or in a cache twice", addr, i);
-                ok = false;
+                return false;
             }
-            if (!ok)
-                break;
-            cleared_cpu = i;
-            cleared_at = k + 1;
+            if (!page_is_cached(page)) {
+                ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache without its mark",
+                          addr, i);
+                return false;
+            }
+            entries++;
         }
     }
-    if (ok) {
-        for (uint64_t w = 0; w < bitmap_words; w++) {
-            uint64_t left = __atomic_load_n(&cached_map[w], __ATOMIC_RELAXED);
-            if (left != 0) {
+    for (uint32_t i = 0; i < cpus; i++) {
+        for (uint32_t k = 0; k < pcps[i].count; k++) {
+            uint64_t page = pcps[i].pages[k] / PAGE_SIZE;
+            uint32_t times;
+            stashed_anywhere(cpus, page, &times);
+            if (times > 1) {
+                ksnprintf(problem, size, "page 0x%lx is in the CPUs' caches %u times",
+                          page * PAGE_SIZE, times);
+                return false;
+            }
+        }
+    }
+    if (check_hook_for_tests != NULL)
+        check_hook_for_tests();
+    uint64_t marks = 0;
+    for (uint64_t w = 0; w < bitmap_words; w++)
+        marks += count_ones(__atomic_load_n(&cached_map[w], __ATOMIC_RELAXED));
+    if (marks == entries)
+        return true;
+    /* Find the culprit: a marked page in no stash, or one in two. */
+    for (uint64_t w = 0; w < bitmap_words; w++) {
+        uint64_t left = __atomic_load_n(&cached_map[w], __ATOMIC_RELAXED);
+        while (left != 0) {
+            uint64_t page = w * 64 + (uint64_t)__builtin_ctzll(left);
+            left &= left - 1;
+            uint32_t times;
+            if (!stashed_anywhere(cpus, page, &times)) {
                 ksnprintf(problem, size, "page 0x%lx is marked as cached but is in no "
-                          "CPU's cache", (w * 64 + (uint64_t)__builtin_ctzll(left)) * PAGE_SIZE);
-                ok = false;
-                break;
+                          "CPU's cache", page * PAGE_SIZE);
+                return false;
             }
         }
     }
-    /* Put back every mark cleared above: all of the stashes up to
-     * (cleared_cpu, cleared_at). A page met twice gets it back twice:
-     * harmless. */
-    for (uint32_t i = 0; i <= cleared_cpu && i < cpus; i++) {
-        uint32_t upto = i < cleared_cpu ? pcps[i].count : cleared_at;
-        if (upto > PCP_PAGES)
-            upto = PCP_PAGES;
-        for (uint32_t k = 0; k < upto; k++)
-            cached_mark(pcps[i].pages[k] / PAGE_SIZE, true);
-    }
-    return ok;
+    ksnprintf(problem, size, "%lu pages marked as cached, %lu in the CPUs' caches",
+              marks, entries);
+    return false;
 }
 
 bool pmm_check_consistency(char *problem, size_t size)

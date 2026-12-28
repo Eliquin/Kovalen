@@ -656,9 +656,9 @@ static size_t holders(struct filesystem *fs, char *out, size_t size)
             }
             spin_unlock_irqrestore(&p->handles.lock, flags);
             if (!holds) {
-                mutex_lock(&p->memory_lock);
+                rwsem_read_lock(&p->memory_lock);
                 holds = p->image_file != NULL && p->image_file->fs == fs;
-                mutex_unlock(&p->memory_lock);
+                rwsem_read_unlock(&p->memory_lock);
             }
             process_put(p);
             if (!holds)

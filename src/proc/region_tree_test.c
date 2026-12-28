@@ -346,7 +346,7 @@ static int map_at(struct process *p, uintptr_t address, size_t pages, uint32_t p
  * count agrees, and the tree's invariants hold. Takes the lock. */
 static int consistent(struct process *p)
 {
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int line = 0;
     if (!region_tree_check(&p->region_tree) || p->region_tree.count != p->region_count)
         line = __LINE__;
@@ -361,7 +361,7 @@ static int consistent(struct process *p)
     }
     if (line == 0 && (t != NULL || listed != p->region_count))
         line = __LINE__;
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return line;
 }
 
@@ -378,7 +378,7 @@ static int matches_model(struct process *p, const struct page_model *m)
     int line = consistent(p);
     if (line != 0)
         return line;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     for (size_t i = 0; i < AREA_PAGES && line == 0; i++) {
         const struct vm_region *r = region_tree_find(&p->region_tree, AREA + i * PAGE_SIZE);
         if ((r != NULL) != m[i].mapped)
@@ -386,16 +386,16 @@ static int matches_model(struct process *p, const struct page_model *m)
         else if (r != NULL && (r->prot != m[i].prot || r->mapping_id != m[i].id))
             line = __LINE__;
     }
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return line;
 }
 
 static uint64_t id_at(struct process *p, uintptr_t address)
 {
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     const struct vm_region *r = region_tree_find(&p->region_tree, address);
     uint64_t id = r != NULL ? r->mapping_id : 0;
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return id;
 }
 
@@ -458,11 +458,11 @@ static int random_memory_changes(struct process *p, struct page_model *m)
         case 4: {                               /* a whole mapping, by its start */
             if (!m[first].mapped)
                 break;
-            mutex_lock(&p->memory_lock);
+            rwsem_write_lock(&p->memory_lock);
             const struct vm_region *r = region_tree_find(&p->region_tree, a);
             uintptr_t start = r->start;
             uint64_t id = r->mapping_id;
-            mutex_unlock(&p->memory_lock);
+            rwsem_write_unlock(&p->memory_lock);
             if (process_unmap(p, start) != 0)
                 return __LINE__;
             for (size_t i = 0; i < AREA_PAGES; i++)
@@ -479,10 +479,10 @@ static int random_memory_changes(struct process *p, struct page_model *m)
             break;
         }
         default: {                              /* not a region's start */
-            mutex_lock(&p->memory_lock);
+            rwsem_write_lock(&p->memory_lock);
             const struct vm_region *r = region_tree_find(&p->region_tree, a);
             bool start = r != NULL && r->start == a;
-            mutex_unlock(&p->memory_lock);
+            rwsem_write_unlock(&p->memory_lock);
             if (!start && process_unmap(p, a) != -EINVAL)
                 return __LINE__;            /* (refused, nothing changed) */
             break;
@@ -536,10 +536,10 @@ static int linear_first_fit(struct process *p, size_t pages, uintptr_t *out)
 static int free_range_matches(struct process *p, size_t pages)
 {
     uintptr_t fast = 0, slow = 0;
-    mutex_lock(&p->memory_lock);
+    rwsem_write_lock(&p->memory_lock);
     int a = process_memory_free_range_locked(p, pages, &fast);
     int b = linear_first_fit(p, pages, &slow);
-    mutex_unlock(&p->memory_lock);
+    rwsem_write_unlock(&p->memory_lock);
     return a == b && fast == slow ? 0 : __LINE__;
 }
 

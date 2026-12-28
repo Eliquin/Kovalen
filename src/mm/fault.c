@@ -24,10 +24,13 @@
  * (which may sleep and fault the page in) and tries again (sync/futex.c).
  *
  * OUT OF MEMORY
- * If no RAM can be found for a page, the BIGGEST program is ended (K94):
- * the one with the most private pages among those the toucher's account
- * could end itself, never the protected security service
- * (process_pick_out_of_memory_victim). If that is another program, it is
+ * If no RAM can be found for a page, every program but the services is
+ * first asked to give memory back (SIGMEMORY, at most once in 2 s; K835)
+ * and given a quarter of a second. Then a program is ended: the last
+ * memory band first (background, then the other apps, then the front
+ * app - abi/process.h MEMORY BANDS), the biggest in it (K94: the most
+ * private pages and tables), among those the toucher's account could end
+ * itself; never a service (process_pick_out_of_memory_victim). If that is another program, it is
  * ended, and the touch tries again as its memory comes back (up to a
  * second). If the toucher is the biggest, or nothing came back, the
  * toucher is ended with EXIT_OUT_OF_MEMORY and a line in the log. From
@@ -48,7 +51,10 @@
  * out-of-memory way above, as for any promised page. If a kill is
  * already pending, its reason is the exit code (the first one wins).
  * Process 1 can't be killed: a refused touch in its system call's copy
- * fails that call, and the log line is rate-limited.
+ * fails that call, and the log line is rate-limited. In its own code
+ * (ring 3) there is no call to fail: it waits for RAM, ending the biggest
+ * program its account may end each round, and is never ended itself
+ * (audit MM-4: it used to be, which stopped the kernel).
  */
 #include "mm/fault.h"
 #include "mm/user_memory.h"
@@ -57,11 +63,11 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
-#include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
 #include "proc/process.h"
 #include "sched/thread.h"
 #include "mm/memory.h"
+#include "mm/reclaim.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "drivers/timer.h"
@@ -73,6 +79,58 @@
 #define PF_RESERVED  (1u << 3)  /* a reserved bit set: broken page tables */
 #define PF_FETCH     (1u << 4)  /* an instruction fetch                  */
 
+/*
+ * Process 1 out of memory in its own code (audit MM-4). It can't be
+ * ended - that stops the kernel - and there is no system call to fail.
+ * So it waits, and tries the touch again every 50 ms. Only when the
+ * machine is short of RAM (-ENOMEM) is the biggest program its account
+ * may end ended each round (never process 1 itself, never the security
+ * service: the picker's rules). When its own limit refused (-EDQUOT: its
+ * process limit or its group's), ending others frees nothing it may use,
+ * so nobody is ended: it waits until its own memory shrinks or the limit
+ * is raised (review of MM-4). The kernel stays up whatever happens; the
+ * log says why process 1 is waiting, at most once every 10 seconds.
+ */
+static int init_waits_for_memory(struct process *p, uint64_t address, bool write, bool fetch,
+                                 int err)
+{
+    uint64_t logged_ms = 0;
+    unsigned rounds = 0;
+    while (err == -ENOMEM || err == -EDQUOT) {
+        uint64_t now = timer_uptime_ms();
+        if (logged_ms == 0 || now - logged_ms >= 10000) {
+            kprintf("\n[process 1 '%s': %s for its page at %p; it waits for memory "
+                    "(%u tries so far) - process 1 is never ended]\n", p->name,
+                    err == -EDQUOT ? "its own memory limit (or its group's) leaves no room"
+                                   : "no RAM",
+                    (void *)address, rounds);
+            logged_ms = now != 0 ? now : 1;
+        }
+        struct process *victim = err == -ENOMEM ? process_pick_out_of_memory_victim(p) : NULL;
+        if (victim != NULL) {
+            if (victim != p) {
+                kprintf("\n[out of memory: ending process %ld '%s', the biggest, so that "
+                        "process 1 can go on]\n", victim->pid, victim->name);
+                user_memory_count_out_of_memory();
+                process_kill(victim);
+            }
+            process_put(victim);
+        }
+        thread_sleep_ms(50);
+        rounds++;
+        err = process_handle_fault(p, address, write, fetch);
+    }
+    return err;
+}
+
+/* The user-copy instructions (arch/x86_64/user_entry.asm). */
+extern const uint64_t user_access_instructions[2];
+
+bool mm_is_user_access_instruction(uint64_t rip)
+{
+    return rip == user_access_instructions[0] || rip == user_access_instructions[1];
+}
+
 bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
 {
     bool from_user = (frame->cs & 3) == 3;
@@ -83,8 +141,9 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     if (p == NULL)
         return false;                   /* a kernel thread: no program memory */
     if (!from_user) {
-        if (extable_find_fixup(frame->rip) == 0)
-            return false;               /* not a user copy: a kernel bug */
+        if (!mm_is_user_access_instruction(frame->rip))
+            return false;               /* not a user copy: a kernel bug, or a
+                                         * probe/MSR fixup (audit MM-17) */
         if (!(frame->rflags & RFLAGS_IF) || this_cpu_preempt_count() != 0 ||
             this_cpu_irq_nesting() != 0) {
             user_memory_count_refused_atomic();
@@ -101,6 +160,40 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     interrupts_enable();
     int err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
+    /* A page table can't reclaim for itself (it is charged under the
+     * space's lock: audit MM-3), so short of RAM give clean cache pages
+     * back here, with nothing held, and try once more before anything is
+     * ended. */
+    if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_MAY_WAIT) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
+    /* Then programs' cold pages are compressed (K851): a few
+     * microseconds to bring one back beats a program ended. */
+    if (err == -ENOMEM && process_compress_memory(32, false) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
+    /* Still none: the pages programs used lately go too (K845 keeps them
+     * otherwise) - a page read back again beats a program warned or
+     * ended - and any page not used since its bit was cleared is
+     * compressed. */
+    if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_HARD) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
+    if (err == -ENOMEM && process_compress_memory(32, true) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
+    if (err == -ENOMEM) {
+        /* K835: first ask every program but the services to give back
+         * what it can (SIGMEMORY), and give them a quarter of a second
+         * after the notice - whoever sent it (this fault, another one, or
+         * the memory keeper) - before anything is ended. */
+        process_memory_notice();
+        for (int i = 0; i < 6 && err == -ENOMEM && process_memory_notice_age_ms() < 250; i++) {
+            thread_sleep_ms(50);
+            err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                       (error & PF_FETCH) != 0);
+        }
+    }
     if (err == -ENOMEM) {
         struct process *victim = process_pick_out_of_memory_victim(p);
         if (victim != NULL && victim != p) {
@@ -118,6 +211,13 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
         }
         if (victim != NULL)
             process_put(victim);
+    }
+    if ((err == -ENOMEM || err == -EDQUOT) && from_user && process_is_init(p)) {
+        /* Process 1 in its own code: there is no call to fail, and ending
+         * it stops the kernel. It waits for RAM instead (audit MM-4). */
+        user_memory_count_out_of_memory();
+        err = init_waits_for_memory(p, address, (error & PF_WRITE) != 0,
+                                    (error & PF_FETCH) != 0, err);
     }
     if (err == -ENOMEM || err == -EDQUOT) {
         user_memory_count_out_of_memory();
@@ -167,8 +267,8 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
          * have been present: say "protection" for the crash report. */
         frame->error_code |= PF_PRESENT;
     } else if (err == -EIO) {
-        kprintf("\n[process %ld '%s': the file mapped at %p could not be read]\n",
-                p->pid, p->name, (void *)address);
+        kprintf("\n[process %ld '%s': its page at %p could not be read (the file it maps, "
+                "or its compressed copy, is damaged)]\n", p->pid, p->name, (void *)address);
     }
     if (err == 0 && from_user)
         process_return_to_user_check(frame);    /* killed while we waited? signals */

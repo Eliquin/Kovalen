@@ -85,6 +85,8 @@ struct display_handle {
     bool           revoked;         /* taken back by Ctrl+Alt+Backspace */
     bool           secure;          /* opened as the secure screen */
     char           name[PROGRAM_NAME_MAX];
+    int64_t        pid;             /* who opened it (K835: the front app
+                                     * is told by the screen's owner)  */
 };
 
 static struct mutex display_lock;
@@ -116,6 +118,9 @@ static void release_locked(void)
 {
     struct display_handle *old = owner;
     __atomic_store_n(&owner, NULL, __ATOMIC_RELEASE);
+    /* K835: the front app was the old owner's word; nobody's now (the
+     * next owner names its own; process_lock is a leaf under this). */
+    process_set_front(0);
     if (cover == NULL && !hold)
         console_draw(attach_console, NULL);
     if (old != NULL)
@@ -152,6 +157,14 @@ static void release(struct display_handle *handle)
      * know when "the screen froze" (and tests/hw-matrix.sh checks it). */
     if (owned && !handle->revoked)
         klog_info("Graphics: screen back to the console (from '%s')", handle->name);
+}
+
+bool display_owned_by(int64_t pid)
+{
+    mutex_lock(&display_lock);
+    bool owns = owner != NULL && owner->pid == pid;
+    mutex_unlock(&display_lock);
+    return owns;
 }
 
 /* ----------------------------------------------- the emergency exit -- */
@@ -424,6 +437,7 @@ DISPLAY_SYSCALL(sys_display_open)
         return -ENOMEM;
     kobject_init(&handle->object, KOBJECT_DISPLAY, &display_handle_ops);
     strlcpy(handle->name, self->name, sizeof handle->name);
+    handle->pid = process_pid(self);
     handle->secure = on_top;
 
     int result;

@@ -32,9 +32,7 @@ uint64_t account_limit(uint32_t uid, enum account_resource r)
         return UINT64_MAX;
     switch (r) {
     case ACCOUNT_SHM_PAGES: {
-        struct pmm_stats stats;
-        pmm_get_stats(&stats);
-        return stats.total_pages / ACCOUNT_SHM_RAM_DIVISOR;
+        return pmm_total_pages() / ACCOUNT_SHM_RAM_DIVISOR;
     }
     case ACCOUNT_TERMINALS:
         return ACCOUNT_TERMINALS_MAX;
@@ -50,7 +48,7 @@ bool account_charge(uint32_t uid, enum account_resource r, uint64_t amount)
     KASSERT(r < ACCOUNT_RESOURCES);
     if (uid == UID_ROOT)
         return true;
-    uint64_t limit = account_limit(uid, r);     /* (pmm_get_stats: not under our lock) */
+    uint64_t limit = account_limit(uid, r);
     uint64_t flags = spin_lock_irqsave(&lock);
     int found = -1, free_slot = -1;
     for (unsigned i = 0; i < ACCOUNT_LIMIT_SLOTS && found < 0; i++) {

@@ -239,8 +239,12 @@ KTEST(memory_stats_parts_fit_inside_the_ram_in_use)
      * both new numbers count whole pages. */
     KCHECK(m.promised % PAGE_SIZE == 0);
     KCHECK(m.page_cache % PAGE_SIZE == 0);
-    for (size_t i = 0; i < sizeof m.reserved / sizeof m.reserved[0]; i++)
-        KCHECK_EQ(m.reserved[i], 0);
+    /* K834: the background reclaim's marks, above the reserve, in order;
+     * what was given back, in whole pages. */
+    KCHECK(m.reclaim_low > (uint64_t)USER_MEMORY_RESERVE_PAGES * PAGE_SIZE);
+    KCHECK(m.reclaim_high > m.reclaim_low);
+    KCHECK(m.reclaimed_background % PAGE_SIZE == 0);
+    KCHECK(m.reclaimed_direct % PAGE_SIZE == 0);
 }
 
 KTEST(largest_free_run_is_a_real_contiguous_block)

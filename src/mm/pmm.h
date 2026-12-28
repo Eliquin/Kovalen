@@ -153,6 +153,22 @@ phys_addr_t pmm_alloc_page_zeroed(void);
  */
 phys_addr_t pmm_alloc_pages(size_t count);
 
+/* The same, but the whole run lies below the physical address `limit`
+ * (for a device that reaches only low memory: DMA_32BIT). Even one page
+ * comes from the bitmap, never a CPU's stash. PHYS_NULL if no such run
+ * is free (K824). */
+phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit);
+
+/* `count` pages (a power of two, 2 to 64) starting at a multiple of
+ * `count` pages - 8 pages at a 32 KiB boundary - from the bitmap, with
+ * the same retries as pmm_alloc_pages. For the kernel heap's medium slabs
+ * (mm/kheap.c), found from any address inside by rounding it down. */
+phys_addr_t pmm_alloc_pages_aligned(size_t count);
+
+/* Pages the bitmap covers: every page index is below this (fixed after
+ * pmm_init). */
+uint64_t pmm_page_limit(void);
+
 /*
  * When memory is full, before an allocation fails, ask `handler` to give
  * back up to `pages` pages it keeps only as a cache (the page cache, debt
@@ -223,7 +239,26 @@ enum pmm_free_status pmm_check_free_page_unlocked(phys_addr_t page);
 void pmm_drain_cpu_caches(void);
 const char *pmm_free_status_name(enum pmm_free_status status);
 
+/* Tests only (K827): `hook` runs inside pmm_check_consistency, with
+ * everything locked, after the CPUs' stashes were looked at. NULL: none. */
+void pmm_set_check_hook_for_tests(void (*hook)(void));
+
 void pmm_get_stats(struct pmm_stats *stats);
+
+/*
+ * Free pages right now as pmm_get_stats counts them (the bitmap's, the
+ * CPUs' stashes', the deferred ones), but read WITHOUT any lock: a
+ * snapshot that may be a few pages off while other CPUs allocate. For the
+ * admission checks on hot paths - a user page fault, a page-cache fill, a
+ * commit - which were snapshots anyway; pmm_get_stats takes every stash
+ * lock and pmm_lock with interrupts off, which serialised every CPU's
+ * page faults (audit MM-5). Statistics and checks that need the exact
+ * number keep pmm_get_stats.
+ */
+uint64_t pmm_free_pages_now(void);
+/* Pages the allocator manages: set by pmm_init, grown once when the
+ * boot-time regions are given back, never shrunk. Lock-free. */
+uint64_t pmm_total_pages(void);
 
 /*
  * The longest run of free pages right now: the largest block
@@ -235,5 +270,11 @@ void pmm_get_stats(struct pmm_stats *stats);
  * empties those caches before it fails, so it may find a little more).
  */
 uint64_t pmm_largest_free_run(void);
+
+/* For a test (audit MM-8): over the words around [first, first + pages),
+ * the word-wise run searches agree with a plain bit-by-bit walk, for the
+ * largest run and the first fit of each count. */
+bool pmm_runs_agree_for_tests(phys_addr_t first, size_t pages, const uint64_t *counts,
+                              size_t n);
 
 #endif

@@ -10,6 +10,7 @@
 #include "mm/kheap.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
+#include <stdint.h>
 
 /*
  * Pages held by all shared memory objects together. Objects outlive the
@@ -25,19 +26,36 @@ static size_t total_shm_pages;
 
 size_t shm_total_pages(void)
 {
-    /* The cap's own counter: reserved in shm_create BEFORE the pages are
-     * taken, so for a moment it can be a few pages ahead of the RAM really
-     * in use - never behind it. */
+    /* The cap's own counter: every page of every object, touched or not
+     * (reserved in shm_create before anything else). */
     return __atomic_load_n(&total_shm_pages, __ATOMIC_RELAXED);
+}
+
+/* Pages of all objects really in RAM (touched): the memory breakdown's
+ * "shared" line (SYS_STATS). */
+static size_t resident_shm_pages;
+
+size_t shm_resident_pages(void)
+{
+    return __atomic_load_n(&resident_shm_pages, __ATOMIC_RELAXED);
 }
 
 static void shm_destroy(struct kobject *object)
 {
     struct shm *shm = shm_from_object(object);
+    size_t resident = 0;
+    for (size_t i = 0; i < shm->pages; i++) {
+        if (shm->frames[i] != PHYS_NULL) {
+            pmm_free_page(shm->frames[i]);
+            resident++;
+        }
+    }
+    KASSERT(resident == __atomic_load_n(&shm->resident, __ATOMIC_RELAXED));
+    __atomic_fetch_sub(&resident_shm_pages, resident, __ATOMIC_RELAXED);
+    user_memory_backed(-(int64_t)resident);
+    user_memory_uncommit(NULL, &shm->committed, shm->committed);
     __atomic_fetch_sub(&total_shm_pages, shm->pages, __ATOMIC_RELAXED);
     account_release(shm->owner, ACCOUNT_SHM_PAGES, shm->pages);
-    for (size_t i = 0; i < shm->pages; i++)
-        pmm_free_page(shm->frames[i]);
     kfree(shm->frames);
     kfree(shm);
 }
@@ -46,6 +64,17 @@ static const struct kobject_ops shm_ops = {
     .destroy = shm_destroy,
 };
 
+/*
+ * PAGES ON FIRST TOUCH (K837)
+ * An object takes no RAM when it is made, only a PROMISE of its pages
+ * (mm/user_memory.h, the machine's: it is nobody's process memory), so a
+ * 64 MiB buffer of which a program draws into a corner costs that corner.
+ * The promise is what keeps a later touch from being refused for want of
+ * one: the machine keeps room for every promised page, as for private
+ * memory. Each page is taken when first needed (shm_page), by whichever
+ * mapping or kernel writer gets there first; two at once race with a
+ * compare-and-swap, and the loser gives its page back.
+ */
 struct shm *shm_create(size_t bytes, int *error)
 {
     if (bytes == 0 || bytes > SHM_MAX_BYTES) {
@@ -54,20 +83,10 @@ struct shm *shm_create(size_t bytes, int *error)
     }
     size_t pages = ALIGN_UP(bytes, PAGE_SIZE) / PAGE_SIZE;
 
-    /* Like private memory, shared memory may never eat into the RAM the
-     * kernel keeps for itself, nor into what programs were promised
-     * (mm/user_memory.h). (A rough check - another allocation may race
-     * with it - but the allocations below fail cleanly anyway.) */
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    if (!user_memory_can_take(pages)) {
-        *error = -ENOMEM;
-        return NULL;
-    }
     /* Reserve our share of the global cap up front (atomically: two
      * creators must not both squeeze under it); given back on failure. */
     size_t before = __atomic_fetch_add(&total_shm_pages, pages, __ATOMIC_RELAXED);
-    if (before + pages > stats.total_pages / 2) {
+    if (before + pages > pmm_total_pages() / 2) {
         __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
         *error = -ENOMEM;
         return NULL;
@@ -81,8 +100,14 @@ struct shm *shm_create(size_t bytes, int *error)
     }
 
     struct shm *shm = kzalloc(sizeof *shm);
-    phys_addr_t *frames = kcalloc(pages, sizeof *frames);
-    if (shm == NULL || frames == NULL) {
+    phys_addr_t *frames = kcalloc(pages, sizeof *frames);   /* all PHYS_NULL */
+    /* Like private memory, shared memory may never eat into the RAM the
+     * kernel keeps for itself, nor into what programs were promised: the
+     * machine's promise of every page, now (one atomic step against the
+     * others, mm/user_memory.c). */
+    int err = shm == NULL || frames == NULL ? -ENOMEM
+            : user_memory_commit(NULL, &shm->committed, SIZE_MAX, pages);
+    if (err < 0) {
         kfree(shm);
         kfree(frames);
         __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
@@ -90,23 +115,50 @@ struct shm *shm_create(size_t bytes, int *error)
         *error = -ENOMEM;
         return NULL;
     }
-    for (size_t i = 0; i < pages; i++) {
-        frames[i] = pmm_alloc_page_zeroed();
-        if (frames[i] == PHYS_NULL) {
-            /* Give back what we got so far. */
-            while (i-- > 0)
-                pmm_free_page(frames[i]);
-            kfree(frames);
-            kfree(shm);
-            __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
-            account_release(owner, ACCOUNT_SHM_PAGES, pages);
-            *error = -ENOMEM;
-            return NULL;
-        }
-    }
     kobject_init(&shm->object, KOBJECT_SHM, &shm_ops);
     shm->pages = pages;
     shm->frames = frames;
     shm->owner = owner;
     return shm;
+}
+
+struct shm *shm_create_resident(size_t bytes, int *error)
+{
+    struct shm *shm = shm_create(bytes, error);
+    for (size_t i = 0; shm != NULL && i < shm->pages; i++) {
+        if (shm_page(shm, i) == PHYS_NULL) {
+            kobject_put(&shm->object);      /* frees what it got */
+            *error = -ENOMEM;
+            return NULL;
+        }
+    }
+    return shm;
+}
+
+phys_addr_t shm_page(struct shm *shm, size_t index)
+{
+    KASSERT(index < shm->pages);
+    phys_addr_t frame = __atomic_load_n(&shm->frames[index], __ATOMIC_ACQUIRE);
+    if (frame != PHYS_NULL)
+        return frame;
+    phys_addr_t fresh = user_page_alloc();      /* zeroed */
+    if (fresh == PHYS_NULL)
+        return PHYS_NULL;
+    phys_addr_t expected = PHYS_NULL;
+    /* Release: the zeroes are visible before the frame is. */
+    if (!__atomic_compare_exchange_n(&shm->frames[index], &expected, fresh, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pmm_free_page(fresh);                   /* another got there first */
+        return expected;
+    }
+    __atomic_fetch_add(&shm->resident, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&resident_shm_pages, 1, __ATOMIC_RELAXED);
+    user_memory_backed(1);                      /* a promised page, now RAM */
+    return fresh;
+}
+
+phys_addr_t shm_page_if_present(const struct shm *shm, size_t index)
+{
+    KASSERT(index < shm->pages);
+    return __atomic_load_n(&shm->frames[index], __ATOMIC_ACQUIRE);
 }

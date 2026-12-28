@@ -1,0 +1,89 @@
+/*
+ * compressed.h - the compressed-memory pool (K851, docs/COMPRESSED_MEMORY.md).
+ *
+ * Cold program pages are stored here, LZ4-compressed, while their page-
+ * table entries are "parked" (vmm.h, PARKED PAGES): the frame goes back
+ * to the page allocator and a touch brings the page back from its handle.
+ *
+ * THE POOL
+ * Pool pages are kernel pages from the page allocator. Each holds slots
+ * of one size class, with a 32-byte header at its start (the class, which
+ * slots are used, its place in its class's list of pages with room).
+ * The classes are "n slots per page" for n = 2..63, so a stored page costs
+ * at most half a pool page and the space lost to rounding is small. A
+ * page that compresses to more than half a page is not stored (-E2BIG):
+ * it would save nothing. An all-zero page is stored as a handle alone
+ * (COMPRESSED_ZERO), with no pool space. A pool page goes back to the
+ * page allocator as soon as its last slot is freed. The pool never grows
+ * past a quarter of RAM (-ENOSPC).
+ *
+ * HANDLES
+ * A handle is (pool page frame number << 6) | slot: 40 bits at most, so it
+ * fits in a parked entry's address bits. 0 is never a handle; COMPRESSED_ZERO
+ * (frame 0, slot 1: frame 0 is never a pool page) is the zero page. The
+ * owner of a handle (the parked entry that holds it) is the only one who
+ * loads or frees it: loading needs no lock.
+ *
+ * THE PROMISE (owner, 28 December 2026)
+ * A compressed page has no RAM but stays promised, so mm/user_memory.c
+ * counts it as a page still to give. compressed_counted_pages() is added
+ * to what may still be promised: the pool pages (they come back when the
+ * pages do, so with them the promise stays exactly as before - strict
+ * promises, compressed_set_strict or the boot option memory.strict), plus
+ * by default half of the measured saving (pages stored minus pool pages):
+ * that half is what lets more programs fit.
+ *
+ * Thread context or with spinlocks held; never sleeps. One compression at
+ * a time per caller: compressed_store uses a scratch area it locks.
+ */
+#ifndef MM_COMPRESSED_H
+#define MM_COMPRESSED_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define COMPRESSED_ZERO       1ull          /* the all-zero page          */
+#define COMPRESSED_HANDLE_MAX ((1ull << 40) - 1)
+
+/* Store one 4 KiB page. 0 and *handle; -E2BIG (it doesn't compress to half
+ * a page), -ENOSPC (the pool is at its cap), -ENOMEM (no pool page). */
+int  compressed_store(const void *page, uint64_t *handle);
+/* Fill `page` (4 KiB) from `handle`: 0, or -EIO if the stored data does
+ * not decompress to exactly one page (the pool's memory was damaged; the
+ * handle stays the caller's to free). */
+int  compressed_load(uint64_t handle, void *page);
+/* Give a handle's space back. */
+void compressed_free(uint64_t handle);
+
+struct compressed_stats {
+    uint64_t pages;         /* pages stored (zero pages included)          */
+    uint64_t zero_pages;    /* of them, all-zero (no pool space)           */
+    uint64_t pool_pages;    /* pool pages holding them                     */
+    uint64_t bytes;         /* compressed bytes stored                     */
+    uint64_t counted;       /* compressed_counted_pages()                  */
+    uint64_t stored_total;  /* stores since boot                           */
+    uint64_t loaded_total;  /* loads since boot                            */
+    uint64_t refused_total; /* pages that didn't compress (-E2BIG)         */
+    uint64_t cap_pages;     /* the pool's cap                              */
+    bool     strict;
+};
+void compressed_get_stats(struct compressed_stats *stats);
+
+/* What compression adds to what may be promised (THE PROMISE, above). */
+uint64_t compressed_counted_pages(void);
+/* Pool pages in use now (cheap: one load). */
+uint64_t compressed_pool_pages(void);
+bool compressed_strict(void);
+void compressed_set_strict(bool strict);
+
+/* Tests only: the pool's cap in pages (0: back to a quarter of RAM). */
+void compressed_set_cap_for_tests(uint64_t pages);
+/* Tests only: damage the stored bytes of `handle` (not COMPRESSED_ZERO),
+ * so that loading it fails. */
+/* Tests only: where a stored page's slot is, and its size in bytes (it
+ * stays readable while another slot keeps its pool page). */
+const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes);
+void compressed_damage_for_tests(uint64_t handle);
+
+#endif

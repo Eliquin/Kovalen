@@ -500,7 +500,8 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
          * opening others' processes nor signalling service groups. */
         return op == PROCESS_STATUS || op == PROCESS_SPAWN || op == PROCESS_RGROUP_CREATE ||
                op == PROCESS_RGROUP_LIMITS || op == PROCESS_RGROUP_STATS ||
-               op == PROCESS_RGROUP_SPAWN || op == PROCESS_RGROUP_KILL;
+               op == PROCESS_RGROUP_SPAWN || op == PROCESS_RGROUP_KILL ||
+               op == PROCESS_MEMORY_BAND;  /* into BACKGROUND only (K835) */
     case SYS_SECURITY:
         /* What anyone may read of the policy; its own agent's record;
          * a report (the account's budget, and marked as the agent's).

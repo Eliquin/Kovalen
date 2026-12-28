@@ -22,11 +22,13 @@
  */
 #include "proc/syscall_stats.h"
 #include "proc/process.h"
+#include "proc/cred.h"
 #include "proc/shm.h"
 #include "proc/uaccess.h"
 #include "block/block.h"
 #include "mm/mem_stats.h"
 #include "mm/pmm.h"
+#include "mm/reclaim.h"
 #include "mm/kheap.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
@@ -46,7 +48,29 @@
 #include "sync/sync_stats.h"
 #include "sync/mutex.h"
 #include "proc/signal.h"
+#include "mm/compressed.h"
 #include <stdarg.h>
+
+/*
+ * The largest free run, for STATS_MEMORY: a scan of the whole page bitmap
+ * with interrupts off, and any program may ask. Kept for 250 ms (audit
+ * MM-8): Task Manager and System Monitor ask once a second; a program
+ * asking in a loop gets the kept answer instead of one scan per call.
+ */
+#define LARGEST_RUN_KEEP_MS 250
+
+static uint64_t largest_free_run_kept(void)
+{
+    static uint64_t kept_pages, kept_at_ms;       /* 0: never measured */
+    uint64_t now = timer_uptime_ms();
+    uint64_t at = __atomic_load_n(&kept_at_ms, __ATOMIC_ACQUIRE);
+    if (at != 0 && now - at < LARGEST_RUN_KEEP_MS)
+        return __atomic_load_n(&kept_pages, __ATOMIC_RELAXED);
+    uint64_t pages = pmm_largest_free_run();
+    __atomic_store_n(&kept_pages, pages, __ATOMIC_RELAXED);
+    __atomic_store_n(&kept_at_ms, now != 0 ? now : 1, __ATOMIC_RELEASE);
+    return pages;
+}
 
 void stats_memory(struct memory_stats *out)
 {
@@ -66,9 +90,11 @@ void stats_memory(struct memory_stats *out)
     out->not_managed = summary.ram_reported > summary.ram_managed
                      ? summary.ram_reported - summary.ram_managed : 0;
     out->peak_used = summary.ram_peak_used;
-    out->largest_free = pmm_largest_free_run() * PAGE_SIZE;
+    out->largest_free = largest_free_run_kept() * PAGE_SIZE;
+    if (out->largest_free > out->available)     /* kept from a moment ago */
+        out->largest_free = out->available;
     out->programs = (uint64_t)process_private_pages_total() * PAGE_SIZE;
-    out->shared = (uint64_t)shm_total_pages() * PAGE_SIZE;
+    out->shared = (uint64_t)shm_resident_pages() * PAGE_SIZE;   /* in RAM */
     /* Each cached block is one page of disk data (its small descriptor
      * is a heap object, counted with the heap). */
     out->file_cache = cache.blocks * PAGE_SIZE;
@@ -80,6 +106,12 @@ void stats_memory(struct memory_stats *out)
     out->failed_allocations = summary.failed_allocations;
     out->promised = user_memory_promised_pages() * PAGE_SIZE;
     out->page_cache = (uint64_t)page_cache_pages() * PAGE_SIZE;
+    struct reclaim_stats reclaim;
+    reclaim_get_stats(&reclaim);
+    out->reclaim_low = reclaim.low_mark * PAGE_SIZE;
+    out->reclaim_high = reclaim.high_mark * PAGE_SIZE;
+    out->reclaimed_background = reclaim.background_pages * PAGE_SIZE;
+    out->reclaimed_direct = reclaim.direct_pages * PAGE_SIZE;
 }
 
 static int64_t stats_sched(uint64_t a)
@@ -424,6 +456,33 @@ static int64_t stats_acpi_report(uint64_t user_request, uint64_t user_out)
     return err;
 }
 
+/* K851: compressed memory, the whole machine and each program. */
+static int64_t stats_compressed(uint64_t out_address)
+{
+    struct stats_compressed *out = kzalloc(sizeof *out);
+    if (out == NULL)
+        return -ENOMEM;
+    struct compressed_stats st;
+    compressed_get_stats(&st);
+    out->pages_bytes = st.pages * PAGE_SIZE;
+    /* The exact compressed size tells how compressible memory is: root
+     * only (review K851-3); others see 0. */
+    struct cred who = process_cred(process_current());
+    out->stored_bytes = cred_is_root(&who) && who.agent == 0 ? st.bytes : 0;
+    out->pool_bytes = st.pool_pages * PAGE_SIZE;
+    out->zero_bytes = st.zero_pages * PAGE_SIZE;
+    out->counted_bytes = st.counted * PAGE_SIZE;
+    out->cap_bytes = st.cap_pages * PAGE_SIZE;
+    out->stored_total = st.stored_total;
+    out->loaded_total = st.loaded_total;
+    out->refused_total = st.refused_total;
+    out->strict = st.strict ? 1 : 0;
+    out->processes = (uint32_t)process_compressed_list(out->process, STATS_COMPRESSED_PROCESSES);
+    int64_t result = copy_to_user((void *)out_address, out, sizeof *out) < 0 ? -EFAULT : 0;
+    kfree(out);
+    return result;
+}
+
 int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
 {
     if (a4 != 0 || a5 != 0)
@@ -456,6 +515,8 @@ int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         return stats_report(a, b);
     case STATS_ACPI_REPORT:
         return stats_acpi_report(a, b);
+    case STATS_COMPRESSED:
+        return b != 0 ? -EINVAL : stats_compressed(a);
     default:
         return -EINVAL;
     }

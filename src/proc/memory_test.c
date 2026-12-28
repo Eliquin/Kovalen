@@ -13,15 +13,20 @@
 #include "mm/user_memory.h"
 #include "mm/page_cache.h"
 #include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/memory.h"
 #include "mm/leakcheck.h"
 #include "mm/kheap.h"
 #include "fs/vfs.h"
 #include "sync/futex.h"
 #include "proc/shm.h"
+#include "arch/x86_64/tlb_stats.h"
 #include "abi/memory.h"
 #include "abi/file.h"
+#include "abi/syscall.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
+#include "sched/rgroup.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -276,6 +281,143 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
     KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
     KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
     KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
+}
+
+/*
+ * Audit MM-4: process 1 out of RAM in its own code (ring 3) is never
+ * ended - ending it stops the kernel. It waits for memory and goes on
+ * once RAM comes back. The stand-in process 1 runs under a user account,
+ * so the only program its out-of-memory rounds may end is itself (never
+ * picked): nothing else in the test machine is touched.
+ */
+static volatile int oom_init_code;
+static volatile bool oom_init_ended;
+
+static void oom_init_hook(int exit_code)
+{
+    oom_init_code = exit_code;
+    __atomic_store_n(&oom_init_ended, true, __ATOMIC_RELEASE);
+}
+
+KTEST(process_one_out_of_ram_waits_for_memory_and_is_never_ended)
+{
+    const char *go = "/tmp/maptest-go";
+    vfs_unlink(go);
+    oom_init_ended = false;
+    oom_init_code = 12345;
+    process_init_test_hook(oom_init_hook);
+    const char *argv[] = { "maptest", "oom", "16", go };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int spawned = process_spawn_grouped("maptest", argv, 4, NULL, "/", SPAWN_INIT, &user,
+                                        NULL, NULL, NULL, &p);
+    uint64_t deadline = timer_deadline_ms(20000);
+    while (spawned == 0 && __atomic_load_n(&p->committed_pages, __ATOMIC_RELAXED) < 4096 &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    bool mapped = spawned == 0 && p->committed_pages >= 4096;
+
+    mem_drop_caches();
+    struct grab held = { PHYS_NULL, 0 };
+    grab_until(&held, (USER_MEMORY_RESERVE_PAGES > RAMFS_RESERVE_PAGES ? USER_MEMORY_RESERVE_PAGES
+                                                                       : RAMFS_RESERVE_PAGES) + 8);
+    struct vfs_file *f = NULL;
+    int opened = mapped ? vfs_open(go, FILE_WRITE | FILE_CREATE, &f) : -1;
+    if (opened == 0)
+        vfs_close(f);
+    /* Longer than the 1 s an ordinary toucher waits before it is ended. */
+    thread_sleep_ms(2500);
+    bool waited = !__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    grab_release(&held);
+    /* RAM is back: it finishes its touches and ends normally. */
+    deadline = timer_deadline_ms(30000);
+    while (!__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE) && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool ended = __atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    if (spawned == 0) {
+        int code;
+        process_wait(p, &code, false, timer_deadline_ms(10000));
+        process_release(p);
+    }
+    process_init_test_hook(NULL);
+    vfs_unlink(go);
+    KCHECK_EQ(spawned, 0);
+    KCHECK(mapped);
+    KCHECK_EQ(opened, 0);
+    KCHECK(waited);                     /* not ended while RAM was short */
+    KCHECK(ended);
+    KCHECK_EQ(oom_init_code, 0);        /* and then it finished normally */
+}
+
+/*
+ * Review of MM-4: process 1 held back by its OWN group's limit (its page
+ * tables can't be promised) waits without ending anyone - ending other
+ * programs frees nothing it may use. Here a bystander of the same account,
+ * bigger and outside the group, must survive the wait; once the limit is
+ * lifted process 1 finishes normally.
+ */
+KTEST(process_one_at_its_own_limit_waits_and_ends_nobody)
+{
+    const char *go = "/tmp/maptest-go";
+    vfs_unlink(go);
+    oom_init_ended = false;
+    oom_init_code = 12345;
+    struct rgroup *g = rgroup_create("init limit test");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    const char *hold_argv[] = { "maptest", "hold", "24" };
+    struct process *bystander = start(hold_argv, 3);
+    process_init_test_hook(oom_init_hook);
+    const char *argv[] = { "maptest", "oom", "16", go };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int spawned = process_spawn_grouped("maptest", argv, 4, NULL, "/", SPAWN_INIT, &user,
+                                        NULL, NULL, g, &p);
+    uint64_t deadline = timer_deadline_ms(20000);
+    while (spawned == 0 && bystander != NULL &&
+           (__atomic_load_n(&p->committed_pages, __ATOMIC_RELAXED) < 4096 ||
+            __atomic_load_n(&bystander->private_pages, __ATOMIC_RELAXED) < 6144) &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    bool ready = spawned == 0 && bystander != NULL && p->committed_pages >= 4096 &&
+                 bystander->private_pages >= 6144;
+    /* Exactly what the group holds now: the 16 MiB's new tables can't be. */
+    struct rgroup_stats gs;
+    rgroup_get_stats(g, &gs);
+    int limited = rgroup_set_memory_limit(g, gs.committed_pages);
+    struct vfs_file *f = NULL;
+    int opened = ready ? vfs_open(go, FILE_WRITE | FILE_CREATE, &f) : -1;
+    if (opened == 0)
+        vfs_close(f);
+    thread_sleep_ms(1500);
+    bool waited = !__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    int code = 0;
+    bool bystander_alive = bystander != NULL &&
+                           process_wait(bystander, &code, false, timer_deadline_ms(1)) < 0;
+    rgroup_set_memory_limit(g, 0);
+    deadline = timer_deadline_ms(30000);
+    while (!__atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE) && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool ended = __atomic_load_n(&oom_init_ended, __ATOMIC_ACQUIRE);
+    if (spawned == 0) {
+        process_wait(p, &code, false, timer_deadline_ms(10000));
+        process_release(p);
+    }
+    process_init_test_hook(NULL);
+    if (bystander != NULL) {
+        process_kill(bystander);
+        finish(bystander, 10000);
+    }
+    rgroup_put(g);
+    vfs_unlink(go);
+    KCHECK(ready);
+    KCHECK_EQ(limited, 0);
+    KCHECK_EQ(opened, 0);
+    KCHECK(waited);                     /* held at its limit, not ended */
+    KCHECK(bystander_alive);            /* and nobody was ended for it */
+    KCHECK(ended);
+    KCHECK_EQ(oom_init_code, 0);        /* then it finished normally */
 }
 
 /*
@@ -748,6 +890,335 @@ KTEST(clean_cache_pages_are_evicted_under_pressure)
     KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
 }
 
+/*
+ * Audit MM-1: a copy-on-write fault holds the cache page it copies from
+ * while it looks for a frame; when RAM is short it makes room in the same
+ * cache. That must never evict the held page - it would free the record
+ * and frame the fault then copies from (a use after free a program could
+ * reach under memory pressure). Here the held page is the oldest one, the
+ * first a plain eviction would take, and then the only one.
+ */
+KTEST(making_room_never_evicts_the_page_being_copied)
+{
+    mem_drop_caches();
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    struct page_cache *pc = NULL;
+    if (page_cache_get(f, &pc) < 0) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        KCHECK(false);
+    }
+    /* The whole file cached, page 0 first in (the oldest). */
+    bool filled = file_reads_right(f) && page_cache_resident(pc) == CACHE_PAGES;
+    int with_others = page_cache_make_room_keeping_for_tests(f, 0);
+    size_t after_one = page_cache_resident(pc);
+    /* Only page 0 cached: nothing else may go, and it stays. */
+    mem_drop_caches();
+    static uint8_t page[PAGE_SIZE];
+    bool one = vfs_pread(f, 0, page, PAGE_SIZE) == PAGE_SIZE && page_cache_resident(pc) == 1;
+    int alone = page_cache_make_room_keeping_for_tests(f, 0);
+    size_t after_alone = page_cache_resident(pc);
+    bool still_right = file_reads_right(f);
+    page_cache_put(pc);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    mem_drop_caches();
+    KCHECK(filled);
+    KCHECK_EQ(with_others, 0);          /* another page went ... */
+    KCHECK_EQ(after_one, CACHE_PAGES - 1);
+    KCHECK(one);
+    KCHECK_EQ(alone, -ENOMEM);          /* ... but never the held one */
+    KCHECK_EQ(after_alone, 1);
+    KCHECK(still_right);
+}
+
+/*
+ * Review of MM-1: pages clean in the cache but written through a shared
+ * mapping (the page tables alone know) are still candidates for the
+ * write-back: making room must write one and evict it, not give up with
+ * -ENOMEM while the cache is full of them.
+ */
+KTEST(making_room_writes_back_pages_dirty_only_in_a_mapping)
+{
+    mem_drop_caches();
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *go = "/tmp/maptest-shared-go";
+    vfs_unlink(go);
+    /* Made by the kernel (root); the program runs as an ordinary account. */
+    KCHECK_EQ(vfs_chmod(CACHE_FILE, 0666), 0);
+    const char *argv[] = { "maptest", "write-shared", CACHE_FILE, "64", go };
+    struct process *p = start(argv, 5);
+    uint64_t deadline = timer_deadline_ms(20000);
+    int early = 0;
+    while (p != NULL && !file_exists(go) && timer_ticks() < deadline &&
+           process_wait(p, &early, false, timer_deadline_ms(5)) < 0)
+        ;
+    bool written = p != NULL && file_exists(go);
+    if (!written && p != NULL)
+        kprintf("maptest write-shared: no signal (exit code %d if it ended)\n", early);
+    struct page_cache *pc = NULL;
+    int got = page_cache_get(f, &pc);
+    size_t before = got == 0 ? page_cache_resident(pc) : 0;
+    int made = written ? page_cache_make_room_keeping_for_tests(f, 0) : -1;
+    size_t after = got == 0 ? page_cache_resident(pc) : 0;
+    if (got == 0)
+        page_cache_put(pc);
+    if (p != NULL) {
+        process_kill(p);
+        finish(p, 10000);
+    }
+    /* Every page holds the program's byte, the written-back one too. */
+    bool kept = true;
+    for (size_t n = 0; n < CACHE_PAGES && kept; n++) {
+        uint8_t byte = 0;
+        kept = vfs_pread(f, n * PAGE_SIZE, &byte, 1) == 1 && byte == 0x5A;
+    }
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    vfs_unlink(go);
+    mem_drop_caches();
+    KCHECK(written);
+    KCHECK_EQ(got, 0);
+    KCHECK_EQ(before, CACHE_PAGES);
+    KCHECK_EQ(made, 0);                 /* -ENOMEM before the fix */
+    KCHECK_EQ(after, CACHE_PAGES - 1);
+    KCHECK(kept);
+}
+
+/*
+ * K825: a new cache is registered before its file's size is read (so no
+ * write slips between). If that read fails, whoever found the cache in
+ * that moment must get an error, not an empty file, and nobody may find
+ * it afterwards. The hook stands for a second opener in that moment.
+ */
+static struct vfs_file *size_hook_file;
+static struct page_cache *size_hook_found;
+
+static int size_read_fails(void)
+{
+    size_hook_found = page_cache_find(size_hook_file);
+    return -EIO;
+}
+
+KTEST(a_cache_whose_size_cannot_be_read_is_never_an_empty_file)
+{
+    mem_drop_caches();
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    mem_drop_caches();                  /* no cache of it yet */
+    size_hook_file = f;
+    size_hook_found = NULL;
+    page_cache_set_size_hook_for_tests(size_read_fails);
+    struct page_cache *pc = NULL;
+    int got = page_cache_get(f, &pc);
+    page_cache_set_size_hook_for_tests(NULL);
+    bool found_in_window = size_hook_found != NULL;
+    static uint8_t page[PAGE_SIZE];
+    long read_broken = found_in_window ? page_cache_read(size_hook_found, 0, page, 16) : 1;
+    struct page_cache *after = page_cache_find(f);
+    if (after != NULL)
+        page_cache_put(after);
+    if (size_hook_found != NULL)
+        page_cache_put(size_hook_found);
+    /* Without the failure: a cache with the right size and bytes. */
+    bool right = file_reads_right(f);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    mem_drop_caches();
+    KCHECK_EQ(got, -EIO);
+    KCHECK(found_in_window);
+    KCHECK_EQ(read_broken, -EIO);       /* not 0 bytes: an empty file */
+    KCHECK(after == NULL);              /* off the registry */
+    KCHECK(right);
+}
+
+/*
+ * K826: a private copy of a file page (copy-on-write) is wiped when it is
+ * given back, as the cache's own pages are: a file on an encrypted volume
+ * leaves no plain text in free memory.
+ */
+KTEST(a_private_copy_of_a_file_page_is_wiped_when_given_back)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_PRIVATE, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    /* A write fault: the private copy, holding the file's bytes. */
+    int copied = mapped == 0 ? process_handle_fault(p, at, true, false) : -1;
+    phys_addr_t frame = PHYS_NULL;
+    unsigned flags = 0;
+    bool present = copied == 0 && vmm_query(p->space, at, &frame, &flags);
+    bool is_copy = present && !(flags & VMM_SHARED);
+    int unmapped = mapped == 0 ? process_unmap_range(p, at, PAGE_SIZE) : -1;
+    /* The freed frame, read at once (another use would zero it too). */
+    size_t file_bytes = 0;
+    if (is_copy) {
+        const uint8_t *bytes = phys_to_virt(frame);
+        for (size_t i = 1; i < PAGE_SIZE; i++)          /* (byte 0 of the pattern is 0) */
+            file_bytes += bytes[i] == cache_pattern(i);
+    }
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(copied, 0);
+    KCHECK(is_copy);
+    KCHECK_EQ(unmapped, 0);
+    KCHECK(file_bytes < 64);            /* zero gives ~1 in 256 matches; unwiped 4095 */
+}
+
+/*
+ * Audit MM-2: cutting a shared file mapping in two (a protection change
+ * on part of it) must reach the page cache as one step. Its walkers -
+ * truncation, eviction, reclaim - read a region's extent under the
+ * cache's lock alone; if the region were shortened before the cut-off
+ * piece joined the cache's list, a truncation in between would find a
+ * mapped page no region covers and stop the kernel (its mapping count
+ * never reaching zero). The hook truncates the file at exactly that point.
+ */
+static struct vfs_file *split_truncate_file;
+static int split_truncated = 1;
+
+static void truncate_during_split(struct page_cache *pc)
+{
+    (void)pc;
+    split_truncated = vfs_truncate(split_truncate_file, 4 * PAGE_SIZE);
+}
+
+KTEST(cutting_a_shared_file_mapping_is_one_step_for_the_page_cache)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        KCHECK(false);
+    }
+    /* All 64 pages shared and readable at one place, all touched. */
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    int touched = 0;
+    for (size_t i = 0; mapped == 0 && i < CACHE_PAGES && touched == 0; i++)
+        touched = process_handle_fault(p, at + i * PAGE_SIZE, false, false);
+    /* Cut it at page 16 (no access above), truncating the file to 4
+     * pages in the middle of the cut. */
+    split_truncate_file = f;
+    split_truncated = 1;
+    process_memory_set_split_hook_for_tests(truncate_during_split);
+    int cut = mapped == 0 ? process_protect(p, at + 16 * PAGE_SIZE,
+                                            (CACHE_PAGES - 16) * PAGE_SIZE, MEMORY_NONE)
+                          : -1;
+    process_memory_set_split_hook_for_tests(NULL);
+    /* Every page past the new end left every mapping. */
+    uint64_t frame = 0;
+    bool gone = !page_cache_frame_for_tests(f, 40, &frame);
+    int unmapped = mapped == 0 ? process_unmap_range(p, at, CACHE_PAGES * PAGE_SIZE) : -1;
+    process_kill(p);
+    int code = finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(touched, 0);
+    KCHECK_EQ(cut, 0);
+    KCHECK_EQ(split_truncated, 0);
+    KCHECK(gone);
+    KCHECK_EQ(unmapped, 0);
+    KCHECK_EQ(code, EXIT_KILLED);
+}
+
+/*
+ * Audit MM-6: bytes a shared mapping stored past the end of a file, in
+ * its last page, are not file content. When the file grows - a write
+ * past the end, or a truncate upwards - they must read as zeros, as on
+ * the disk, not become part of the file. The stray bytes are put in the
+ * cache page directly here, as a program's store through a mapping would.
+ */
+static bool tail_reads_zero(struct vfs_file *f, uint64_t from, uint64_t to)
+{
+    static uint8_t buffer[PAGE_SIZE];
+    if (vfs_pread(f, from, buffer, to - from) != (long)(to - from))
+        return false;
+    for (uint64_t i = 0; i < to - from; i++)
+        if (buffer[i] != 0)
+            return false;
+    return true;
+}
+
+static bool scribble_past_end(struct vfs_file *f, uint64_t from)
+{
+    uint64_t frame = 0;
+    if (!page_cache_frame_for_tests(f, 0, &frame))
+        return false;
+    memset((uint8_t *)phys_to_virt(frame) + from, 0x5A, PAGE_SIZE - from);
+    return true;
+}
+
+KTEST(a_growing_file_never_takes_bytes_stored_past_its_end)
+{
+    struct vfs_file *f = NULL;
+    KCHECK_EQ(vfs_open(CACHE_FILE, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f), 0);
+    if (f == NULL)
+        return;
+    struct page_cache *pc = NULL;
+    bool cached = page_cache_get(f, &pc) == 0;
+    static const char head[100] = "the first hundred bytes";
+    static uint8_t page[PAGE_SIZE];
+    bool written = vfs_pwrite(f, 0, head, sizeof head) == (long)sizeof head &&
+                   vfs_pread(f, 0, page, sizeof head) == (long)sizeof head;
+    /* Grown by a write further on. */
+    bool scribbled = scribble_past_end(f, 100);
+    bool wrote_on = vfs_pwrite(f, 3000, "x", 1) == 1;
+    bool by_write = tail_reads_zero(f, 100, 3000);
+    /* Shrunk back, scribbled again, grown by a truncate. */
+    bool shrunk = vfs_truncate(f, 100) == 0;
+    bool scribbled2 = scribble_past_end(f, 100);
+    bool grown = vfs_truncate(f, 2 * PAGE_SIZE) == 0;
+    bool by_truncate = tail_reads_zero(f, 100, PAGE_SIZE);
+    bool head_kept = vfs_pread(f, 0, page, sizeof head) == (long)sizeof head &&
+                     memcmp(page, head, sizeof head) == 0;
+    if (cached)
+        page_cache_put(pc);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(cached);
+    KCHECK(written);
+    KCHECK(scribbled);
+    KCHECK(wrote_on);
+    KCHECK(by_write);
+    KCHECK(shrunk);
+    KCHECK(scribbled2);
+    KCHECK(grown);
+    KCHECK(by_truncate);
+    KCHECK(head_kept);
+}
+
 /* A cache in use that grows between two measurements - a live program
  * bringing in a page of its file, as accountk did in the fuzz test with
  * 4 processors - is memory in use, not lost (mm/leakcheck.h, 6.); a heap
@@ -786,4 +1257,516 @@ KTEST(cache_pages_in_use_are_not_counted_as_lost)
     KCHECK_EQ(grown.heap_allocations, before.heap_allocations);
     KCHECK_EQ(grown.comparable_pages, before.comparable_pages);
     KCHECK_EQ(kept.heap_allocations, grown.heap_allocations + 1);
+}
+
+/*
+ * K837: a shared memory object takes no RAM when made, only the machine's
+ * promise of its pages; a page arrives, zeroed, when first touched, the
+ * same frame for every caller; going gives back pages and promise.
+ */
+KTEST(shared_memory_takes_its_pages_on_first_touch)
+{
+    const size_t pages = 1024;                  /* 4 MiB */
+    uint64_t free_before = pmm_free_pages_now();
+    uint64_t promised_before = user_memory_promised_pages();
+    size_t resident_before = shm_resident_pages();
+    int err = 0;
+    struct shm *shm = shm_create(pages * PAGE_SIZE, &err);
+    KCHECK(shm != NULL);
+    if (shm == NULL)
+        return;
+    uint64_t free_made = pmm_free_pages_now();
+    uint64_t promised_made = user_memory_promised_pages();
+    size_t resident_made = shm_resident_pages();
+    bool none_yet = shm_page_if_present(shm, 700) == PHYS_NULL;
+    /* The first touch of page 700 takes it; dirty it, and the second
+     * caller sees the same frame. */
+    phys_addr_t first = shm_page(shm, 700);
+    bool zeroed = true;
+    if (first != PHYS_NULL) {
+        const uint8_t *bytes = phys_to_virt(first);
+        for (size_t i = 0; i < PAGE_SIZE && zeroed; i++)
+            zeroed = bytes[i] == 0;
+        ((uint8_t *)phys_to_virt(first))[9] = 0x5A;
+    }
+    phys_addr_t again = shm_page(shm, 700);
+    size_t resident_touched = shm_resident_pages();
+    uint64_t promised_touched = user_memory_promised_pages();
+    kobject_put(&shm->object);
+    /* (Other kernel work may move the free count by a little.) */
+    KCHECK(free_before - free_made < 64);       /* not 1024 pages */
+    KCHECK_EQ(promised_made, promised_before + pages);
+    KCHECK_EQ(resident_made, resident_before);
+    KCHECK(none_yet);
+    KCHECK(first != PHYS_NULL);
+    KCHECK(zeroed);
+    KCHECK_EQ(again, first);
+    KCHECK_EQ(resident_touched, resident_before + 1);
+    KCHECK_EQ(promised_touched, promised_before + pages - 1);
+    KCHECK_EQ(shm_resident_pages(), resident_before);
+    KCHECK_EQ(user_memory_promised_pages(), promised_before);
+}
+
+/*
+ * K830: reclaim takes a program's mapped file pages back with one TLB
+ * flush per batch, not one per page - and the program then reads them
+ * again, right.
+ */
+KTEST(reclaim_flushes_mapped_pages_in_batches)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    int touched = 0;
+    for (size_t i = 0; mapped == 0 && i < CACHE_PAGES && touched == 0; i++)
+        touched = process_handle_fault(p, at + i * PAGE_SIZE, false, false);
+    struct tlb_cause_counts before[TLB_CAUSES], after[TLB_CAUSES];
+    uint64_t lazy;
+    tlb_stats_total(before, &lazy);
+    page_cache_reclaim(SIZE_MAX);
+    tlb_stats_total(after, &lazy);
+    uint64_t flushes = after[TLB_CAUSE_USER_UNMAP].changes - before[TLB_CAUSE_USER_UNMAP].changes;
+    uint64_t frame = 0;
+    size_t left = 0;
+    for (uint64_t i = 0; i < CACHE_PAGES; i++)
+        left += page_cache_frame_for_tests(f, i, &frame);
+    /* Read again: page 5 comes back from the file. */
+    int again = mapped == 0 ? process_handle_fault(p, at + 5 * PAGE_SIZE, false, false) : -1;
+    phys_addr_t pa = PHYS_NULL;
+    bool right = again == 0 && vmm_query(p->space, at + 5 * PAGE_SIZE, &pa, NULL);
+    if (right) {
+        const uint8_t *bytes = phys_to_virt(pa);
+        for (size_t i = 0; i < PAGE_SIZE && right; i++)
+            right = bytes[i] == cache_pattern(5 * PAGE_SIZE + i);
+    }
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(touched, 0);
+    KCHECK_EQ(left, 0);
+    /* Our 64 pages are one batch; other programs' mapped pages a few more.
+     * One flush per page would be 64 or more. */
+    KCHECK(flushes < 16);
+    KCHECK(right);
+}
+
+/*
+ * K831: the faults of one program run side by side - a fault waits for
+ * no other fault. Here this thread holds the memory lock as a fault does
+ * (to read), and another thread's fault must still finish meanwhile.
+ */
+static struct process *side_process;
+static uintptr_t side_address;
+static volatile int side_result = 1;
+
+static int fault_beside(void *argument)
+{
+    (void)argument;
+    int err = process_handle_fault(side_process, side_address, true, false);
+    /* The paths that only look (review of K831) read the lock too. */
+    if (err == 0)
+        err = process_check_range(side_process, side_address, PAGE_SIZE);
+    void *key_object = NULL;
+    uint64_t key_offset = 0;
+    if (err == 0 && process_futex_key(side_process, side_address, &key_object,
+                                      &key_offset) != FUTEX_KEY_PRIVATE)
+        err = -EINVAL;
+    struct process_file_mapping none[1];
+    if (err == 0 && process_file_mappings(side_process, 0, none, 1) != 0)
+        err = -EINVAL;
+    __atomic_store_n(&side_result, err, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+KTEST(faults_of_one_program_run_side_by_side)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    struct memory_map_request rq = {
+        .address = 0, .length = 4 * PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS, .handle = -1,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, NULL, 0, &at);
+    side_process = p;
+    side_address = at + PAGE_SIZE;
+    side_result = 1;
+    bool done_meanwhile = false;
+    struct thread *t = NULL;
+    if (mapped == 0) {
+        rwsem_read_lock(&p->memory_lock);           /* "a fault in progress" */
+        t = thread_create("fault beside", fault_beside, NULL);
+        uint64_t give_up = timer_uptime_ms() + 2000;
+        while (t != NULL && __atomic_load_n(&side_result, __ATOMIC_SEQ_CST) == 1 &&
+               timer_uptime_ms() < give_up)
+            thread_sleep_ms(1);
+        done_meanwhile = __atomic_load_n(&side_result, __ATOMIC_SEQ_CST) != 1;
+        rwsem_read_unlock(&p->memory_lock);
+        if (t != NULL)
+            thread_join(t);
+    }
+    bool present = mapped == 0 && vmm_query(p->space, at + PAGE_SIZE, NULL, NULL);
+    process_kill(p);
+    finish(p, 10000);
+    KCHECK_EQ(mapped, 0);
+    KCHECK(t != NULL);
+    KCHECK(done_meanwhile);
+    KCHECK_EQ(side_result, 0);
+    KCHECK(present);
+}
+
+/*
+ * K831: a fault that must read a file page from the disk lets go of the
+ * memory lock for the read, so another thread can change the program's
+ * memory meanwhile - here it unmaps the very mapping - and the fault then
+ * looks again and gives the honest answer (no mapping: -EFAULT), without
+ * touching the region that went.
+ */
+static uintptr_t read_hook_address;
+static volatile int read_hook_calls, read_hook_unmapped = 1;
+static volatile bool read_hook_unmaps;
+
+static void unmap_during_read(struct process *p)
+{
+    if (__atomic_add_fetch(&read_hook_calls, 1, __ATOMIC_SEQ_CST) == 1 && read_hook_unmaps)
+        read_hook_unmapped = process_unmap(p, read_hook_address);
+}
+
+KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    page_cache_reclaim(SIZE_MAX);               /* the pages must come from disk */
+    uint64_t frame = 0;
+    bool cached_before = page_cache_frame_for_tests(f, 3, &frame);
+    read_hook_address = at;
+    process_memory_set_unlocked_read_hook_for_tests(unmap_during_read);
+    /* First an ordinary read: one unlocked read, one look again, the
+     * file's bytes mapped. */
+    read_hook_calls = 0;
+    read_hook_unmaps = false;
+    int plain = mapped == 0 ? process_handle_fault(p, at + 5 * PAGE_SIZE, false, false) : -1;
+    int plain_calls = read_hook_calls;
+    phys_addr_t pa = PHYS_NULL;
+    bool right = plain == 0 && vmm_query(p->space, at + 5 * PAGE_SIZE, &pa, NULL);
+    for (size_t i = 0; right && i < PAGE_SIZE; i++)
+        right = ((const uint8_t *)phys_to_virt(pa))[i] == cache_pattern(5 * PAGE_SIZE + i);
+    /* Then the mapping goes during the read. */
+    read_hook_calls = 0;
+    read_hook_unmapped = 1;
+    read_hook_unmaps = true;
+    int fault = mapped == 0 ? process_handle_fault(p, at + 3 * PAGE_SIZE, false, false) : 0;
+    process_memory_set_unlocked_read_hook_for_tests(NULL);
+    bool present = mapped == 0 && vmm_query(p->space, at + 3 * PAGE_SIZE, NULL, NULL);
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK(!cached_before);
+    KCHECK_EQ(plain, 0);
+    KCHECK_EQ(plain_calls, 1);
+    KCHECK(right);
+    KCHECK_EQ(read_hook_calls, 1);
+    KCHECK_EQ(read_hook_unmapped, 0);
+    KCHECK_EQ(fault, -EFAULT);
+    KCHECK(!present);
+}
+
+/*
+ * Review of K826/K831: a page read that fails half way wipes what it read
+ * before the frame goes back (file bytes, perhaps plain text), and the
+ * fault gives the error after ONE read - not again under the lock.
+ */
+static volatile int failed_reads;
+static volatile uint64_t failed_frame;
+static struct thread *failing_thread;
+
+/* Fails the reads of THIS test's thread only: another program reading
+ * meanwhile must not see an error. */
+static long fail_after_reading(void *frame_bytes, long read)
+{
+    if (thread_current() != failing_thread)
+        return read;
+    __atomic_add_fetch(&failed_reads, 1, __ATOMIC_SEQ_CST);
+    failed_frame = virt_to_phys(frame_bytes);
+    return read > 0 ? -EIO : read;              /* the bytes stay in the frame */
+}
+
+KTEST(a_failed_page_read_is_wiped_and_not_read_again)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    page_cache_reclaim(SIZE_MAX);
+    failed_reads = 0;
+    failed_frame = 0;
+    failing_thread = thread_current();
+    page_cache_set_read_hook_for_tests(fail_after_reading);
+    /* The file's last page: read on its own, straight into its frame (a
+     * window would be read through a buffer, K832). */
+    int fault = mapped == 0 ? process_handle_fault(p, at + (CACHE_PAGES - 1) * PAGE_SIZE,
+                                                   false, false) : 0;
+    page_cache_set_read_hook_for_tests(NULL);
+    /* The frame is free now; nothing of the file may be left in it. */
+    bool wiped = failed_frame != 0;
+    for (size_t i = 0; wiped && i < PAGE_SIZE; i++)
+        wiped = ((const uint8_t *)phys_to_virt(failed_frame))[i] == 0;
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(fault, -EIO);
+    KCHECK_EQ(failed_reads, 1);
+    KCHECK(wiped);
+}
+
+/*
+ * K832: walking through a mapped file that is not cached reads it in
+ * growing windows - a handful of file system reads, not one per page -
+ * and every byte comes out right.
+ */
+static volatile int counted_reads;
+static struct thread *counting_thread;
+
+/* Counts the reads THIS test's thread makes (its faults fill the cache in
+ * this thread; other programs may read other files meanwhile). */
+static long count_reads(void *bytes, long read)
+{
+    (void)bytes;
+    if (thread_current() == counting_thread)
+        __atomic_add_fetch(&counted_reads, 1, __ATOMIC_SEQ_CST);
+    return read;
+}
+
+/* Map the cache file read-only, shared, anywhere; its address or 0. */
+static uintptr_t map_cache_file(struct process *p, struct vfs_file *f)
+{
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    return process_map(p, &rq, f, RIGHT_READ, &at) == 0 ? at : 0;
+}
+
+/* Every page of the mapping at `at` mapped, holding the file's bytes? */
+static bool mapping_reads_right(struct process *p, uintptr_t at)
+{
+    for (size_t n = 0; n < CACHE_PAGES; n++) {
+        phys_addr_t pa = PHYS_NULL;
+        if (!vmm_query(p->space, at + n * PAGE_SIZE, &pa, NULL))
+            return false;
+        const uint8_t *bytes = phys_to_virt(pa);
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            if (bytes[i] != cache_pattern(n * PAGE_SIZE + i))
+                return false;
+    }
+    return true;
+}
+
+#define AHEAD_FILE "/disk/ktahead.tmp"
+
+/* The cache file's bytes in a file on the test disk, written, synced and
+ * opened again read-only (its cache then reads from the disk); NULL if
+ * there is no writable test disk. */
+static struct vfs_file *make_disk_file(void)
+{
+    struct fs_info info;
+    if (vfs_mounted_at("/disk") == NULL || vfs_statfs("/disk", &info) < 0 || info.read_only)
+        return NULL;
+    struct vfs_file *f;
+    if (vfs_open(AHEAD_FILE, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return NULL;
+    static uint8_t page[PAGE_SIZE];
+    bool written = true;
+    for (size_t n = 0; n < CACHE_PAGES && written; n++) {
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            page[i] = cache_pattern(n * PAGE_SIZE + i);
+        written = vfs_write(f, page, PAGE_SIZE) == PAGE_SIZE;
+    }
+    written = written && vfs_file_sync(f) == 0;
+    vfs_close(f);
+    if (!written || vfs_open(AHEAD_FILE, FILE_READ, &f) < 0) {
+        vfs_unlink(AHEAD_FILE);
+        return NULL;
+    }
+    return f;
+}
+
+KTEST(faults_read_a_mapped_file_ahead_in_growing_windows)
+{
+    if (vfs_mounted_at("/disk") == NULL)
+        return;                         /* no test disk on this machine */
+    struct vfs_file *f = make_disk_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(AHEAD_FILE);
+        return;
+    }
+    uintptr_t at = map_cache_file(p, f);
+    page_cache_reclaim(SIZE_MAX);               /* nothing of it cached */
+    counted_reads = 0;
+    counting_thread = thread_current();
+    page_cache_set_read_hook_for_tests(count_reads);
+    int failed = 0;
+    for (size_t n = 0; at != 0 && n < CACHE_PAGES && failed == 0; n++)
+        failed = process_handle_fault(p, at + n * PAGE_SIZE, false, false);
+    page_cache_set_read_hook_for_tests(NULL);
+    bool right = at != 0 && mapping_reads_right(p, at);
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(AHEAD_FILE);
+    KCHECK(at != 0);
+    KCHECK_EQ(failed, 0);
+    KCHECK(right);
+    /* Windows of 4, 8, 16, 32 and the last 4 pages: 5 reads (one per
+     * page would be 64). */
+    KCHECK(counted_reads <= 6);
+}
+
+/*
+ * K832: one fault maps the cached pages around it - its block of 16,
+ * aligned in the address space - and nothing outside that block.
+ */
+KTEST(a_fault_maps_the_cached_pages_around_it)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    /* A first mapping, wholly touched, keeps every page cached. */
+    uintptr_t first = map_cache_file(p, f);
+    int failed = 0;
+    for (size_t n = 0; first != 0 && n < CACHE_PAGES && failed == 0; n++)
+        failed = process_handle_fault(p, first + n * PAGE_SIZE, false, false);
+    uintptr_t second = map_cache_file(p, f);
+    int fault = second != 0 ? process_handle_fault(p, second + 20 * PAGE_SIZE, false, false)
+                            : -1;
+    /* The block is aligned in the ADDRESS space: where page 20 falls. */
+    uintptr_t block = ALIGN_DOWN(second + 20 * PAGE_SIZE, 16 * PAGE_SIZE);
+    size_t block_first = (block - second) / PAGE_SIZE;
+    size_t mapped_in_block = 0;
+    bool outside = false;
+    for (size_t n = 0; second != 0 && n < CACHE_PAGES; n++) {
+        bool present = vmm_query(p->space, second + n * PAGE_SIZE, NULL, NULL);
+        if (n >= block_first && n < block_first + 16)
+            mapped_in_block += present;
+        else
+            outside = outside || present;
+    }
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(first != 0 && second != 0);
+    KCHECK_EQ(failed, 0);
+    KCHECK_EQ(fault, 0);
+    KCHECK_EQ(mapped_in_block, 16);
+    KCHECK(!outside);
+}
+
+/*
+ * K832: a file on a RAM file system is read page by page - its "read" is
+ * a copy from memory, and a window would only add a second one.
+ */
+KTEST(a_ram_file_is_not_read_ahead)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    uintptr_t at = map_cache_file(p, f);
+    page_cache_reclaim(SIZE_MAX);
+    counted_reads = 0;
+    counting_thread = thread_current();
+    page_cache_set_read_hook_for_tests(count_reads);
+    int failed = 0;
+    for (size_t n = 0; at != 0 && n < CACHE_PAGES && failed == 0; n++)
+        failed = process_handle_fault(p, at + n * PAGE_SIZE, false, false);
+    page_cache_set_read_hook_for_tests(NULL);
+    bool right = at != 0 && mapping_reads_right(p, at);
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(at != 0);
+    KCHECK_EQ(failed, 0);
+    KCHECK(right);
+    KCHECK_EQ(counted_reads, CACHE_PAGES);
 }

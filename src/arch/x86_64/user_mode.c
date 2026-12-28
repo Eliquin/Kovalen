@@ -41,6 +41,7 @@
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/percpu.h"
 #include "lib/string.h"
+#include "lib/klog.h"
 
 /* In user_entry.asm. */
 extern void syscall_entry(void);
@@ -102,6 +103,12 @@ void user_mode_init(void)
 {
     fpu_init_boot();
     protections_setup();
+    /* Kovalen runs without them, but a kernel bug then becomes much easier
+     * to exploit from a program: say so loudly, once (audit MM-18). */
+    if (!smep_enabled)
+        klog_warn("CPU: no SMEP - the kernel may run code from program memory");
+    if (!smap_enabled)
+        klog_warn("CPU: no SMAP - the kernel may read program memory by mistake");
     syscall_setup();
 }
 

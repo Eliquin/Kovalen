@@ -18,6 +18,33 @@
  *                       system refused (K372), oldest failure first:
  *                       kept until a sync gets them written, within a
  *                       budget of their own.
+ *   the age lists       every cached page of every file, in two lists:
+ *                       INACTIVE and ACTIVE (K833, below).
+ *
+ * AGING ACROSS FILES (K833)
+ * Reclaim used to walk the caches one after another, each from its own
+ * oldest page: a busy file's cold pages and a quiet file's hot ones were
+ * taken in whatever order the caches lay in the registry. Now every page
+ * is on one of two global lists, under one spinlock (age_lock):
+ *   - a new page goes to the INACTIVE list's tail;
+ *   - a hit (a read or a fault that finds it) only sets its `referenced`
+ *     flag - one atomic store, no list lock on the hot path;
+ *   - reclaim takes the inactive list from its head: a page referenced
+ *     since it was last looked at moves to the ACTIVE list instead of
+ *     going (a second chance); the others are taken;
+ *   - whenever the active list is the longer, its head pages move back
+ *     to the inactive tail (a referenced one goes round once more).
+ * A file read once from end to end so fills only the inactive list and
+ * leaves the pages read again and again - in the active list - alone:
+ * Linux's two-list LRU (mm/vmscan.c, mm/swap.c; read, not copied) works
+ * the same way. Mapped pages are not seen being used (that would need
+ * the page tables' accessed bits): they are skipped unless reclaim may
+ * take mapped pages, as before. The per-file LRU (pc->lru) stays for the
+ * per-file limit (make_room) and for walking one file's pages.
+ * Lock order: pc->lock, then age_lock. Reclaim, holding age_lock, only
+ * TRIES a cache's lock - and a page on a list proves its cache is alive:
+ * a page leaves the lists (page_unlist, under age_lock) before its cache
+ * can be freed.
  *
  * DIRTY PAGES
  * A shared writable mapping maps a cache page writable. The program then
@@ -34,6 +61,22 @@
  * dirty bit), and the page is no longer reachable - a later access just
  * faults it in again. Only a page that turned out dirty needs writing
  * first; reclaiming for RAM skips those (it must not wait for a disk).
+ * Mapped pages (K845): the CPU marks a page-table entry "accessed" when a
+ * program uses the page, without the kernel seeing it. Reclaim that may
+ * take mapped pages reads and clears that bit in every mapping of a page
+ * it meets (used_through_mappings): a page used since the last look
+ * counts as two uses and is kept - a running program's code and data
+ * stay, the mapped pages nobody touches go. A page is asked once a call
+ * (met again after the balancing moved it back, it is still "used"). The
+ * cleared entries join the walk's TLB batch, so a CPU that cached one
+ * looks it up afresh and marks it on its next use. If every mapped page
+ * left was used, the fault path's last step before a program is warned
+ * or ended takes them anyway (page_cache_reclaim_hard: a page read back
+ * beats a program ended). Only page_cache_reclaim asks: the memory keeper's
+ * reclaim takes no mapped pages and touches no page tables, nor does
+ * page_cache_shrink (its caller may hold a page-table lock). Pages on the
+ * active list are not asked: a demoted hot page is asked when it comes
+ * round on the inactive list.
  */
 #include <limits.h>
 #include "mm/page_cache.h"
@@ -61,9 +104,20 @@
 #define CACHE_BUCKETS 256           /* per cache: pages by index         */
 #define REGISTRY_BUCKETS 64         /* caches by file                    */
 
+struct page_cache;
+
 struct cache_page {
     struct cache_page *hash_next;
     struct list_node   lru_node;    /* in pc->lru, oldest first          */
+    struct list_node   age_node;    /* in an age list (age_lock)         */
+    struct page_cache *owner;       /* the cache it belongs to           */
+    uint8_t            referenced;  /* hit since reclaim last looked
+                                     * (atomic: set under pc->lock,
+                                     * tested under age_lock)            */
+    bool               active;      /* on the active list (age_lock)     */
+    uint32_t           asked;       /* the reclaim call that last found it
+                                     * used through a mapping (K845;
+                                     * pc->lock; 0 never)                */
     uint64_t           index;       /* page number in the file           */
     phys_addr_t        frame;
     uint32_t           mapcount;    /* page-table entries pointing at it */
@@ -100,6 +154,10 @@ struct page_cache {
                                      * so a program's open - and the
                                      * file locks it holds - can close */
     uint64_t           size;        /* the file's size in bytes          */
+    /* Its size could not be read when it was made (K825): taken off the
+     * registry at once; whoever took it in that moment gets this error
+     * (negative) from every read and fault instead of an empty file. */
+    int                broken;
     struct cache_page *buckets[CACHE_BUCKETS];
     struct list_node   lru;
     size_t             pages;
@@ -115,6 +173,12 @@ struct page_cache {
      * (the log says it): set under registry_lock with the decision. */
     const char        *lost_reason;
     struct list_node   mappings;    /* struct vm_region, cache_node      */
+    /* Read-ahead for faults (K832, page_cache_fill): the page a fault in
+     * order would want next, and the window the last read took. */
+    uint64_t           ahead_next;
+    uint32_t           ahead_window;
+    /* Where the last read() stopped (K833, page_used): UINT64_MAX none. */
+    uint64_t           last_read_end;
 };
 
 static struct mutex registry_lock = MUTEX_INIT(registry_lock, "page caches");
@@ -130,6 +194,11 @@ static size_t idle_budget_override;         /* pages; 0 = the default   */
 /* Kept caches (K372), oldest failure first, and their dirty pages. */
 static struct list_node kept_list = LIST_INIT(kept_list);
 static size_t kept_pages_total;             /* under registry_lock */
+/* The age lists (K833): every cached page, oldest at the head. */
+static struct spinlock age_lock = SPINLOCK_INIT("page cache ages");
+static struct list_node inactive_list = LIST_INIT(inactive_list);
+static struct list_node active_list = LIST_INIT(active_list);
+static size_t inactive_count, active_count;         /* under age_lock */
 static size_t kept_budget_override;         /* pages; 0 = the default   */
 static uint64_t kept_order_next;            /* under registry_lock */
 /* All caches together; atomics (read by user_memory.c without a lock). */
@@ -193,8 +262,11 @@ static void take_locked(struct page_cache *pc)
  * it is the caller's alone. registry_lock held. */
 static void unregister_locked(struct page_cache *pc)
 {
-    list_remove(&pc->registry_node);
-    __atomic_sub_fetch(&cache_count, 1, __ATOMIC_RELAXED);
+    /* (Taken off already: a cache whose size could not be read, K825.) */
+    if (pc->registry_node.next != &pc->registry_node) {
+        list_remove(&pc->registry_node);
+        __atomic_sub_fetch(&cache_count, 1, __ATOMIC_RELAXED);
+    }
     if (pc->idle) {
         list_remove(&pc->idle_node);
         pc->idle = false;
@@ -208,9 +280,7 @@ static size_t idle_budget(void)
 {
     if (idle_budget_override != 0)
         return idle_budget_override;
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.total_pages / 8;
+    return pmm_total_pages() / 8;
 }
 
 /* The kept caches' budget in dirty pages (K372). */
@@ -256,7 +326,8 @@ static void set_dirty(struct page_cache *pc, struct cache_page *cp, bool dirty)
 }
 
 /* Take a page out of the cache and free it (no mappings left). */
-static void page_free(struct page_cache *pc, struct cache_page *cp, bool wipe)
+/* Take cp out of pc and free its record; its frame is the caller's. */
+static phys_addr_t page_unlist(struct page_cache *pc, struct cache_page *cp)
 {
     KASSERT(cp->mapcount == 0);
     set_dirty(pc, cp, false);
@@ -265,12 +336,42 @@ static void page_free(struct page_cache *pc, struct cache_page *cp, bool wipe)
         link = &(*link)->hash_next;
     *link = cp->hash_next;
     list_remove(&cp->lru_node);
+    spin_lock(&age_lock);
+    list_remove(&cp->age_node);
+    if (cp->active)
+        active_count--;
+    else
+        inactive_count--;
+    spin_unlock(&age_lock);
     pc->pages--;
     __atomic_sub_fetch(&total_pages, 1, __ATOMIC_RELAXED);
-    if (wipe)
-        secure_zero(phys_to_virt(cp->frame), PAGE_SIZE);
-    pmm_free_page(cp->frame);
+    phys_addr_t frame = cp->frame;
     kfree(cp);
+    return frame;
+}
+
+static void page_free(struct page_cache *pc, struct cache_page *cp, bool wipe)
+{
+    phys_addr_t frame = page_unlist(pc, cp);
+    if (wipe)
+        secure_zero(phys_to_virt(frame), PAGE_SIZE);
+    pmm_free_page(frame);
+}
+
+/*
+ * A program used page cp (K833): a fault mapped it, or a read copied from
+ * it. The first use since reclaim last looked makes `referenced` 1, the
+ * second 2 - and only a page used TWICE goes to the active list: a file
+ * read once from end to end must not push out the pages used again and
+ * again. (Pages read ahead start at 0: being read ahead is no use.) Under
+ * pc->lock; reclaim clears it under age_lock (a lost step either way only
+ * moves one page one step).
+ */
+static void page_used(struct cache_page *cp)
+{
+    uint8_t now = __atomic_load_n(&cp->referenced, __ATOMIC_RELAXED);
+    if (now < 2)
+        __atomic_store_n(&cp->referenced, (uint8_t)(now + 1), __ATOMIC_RELAXED);
 }
 
 static void lru_touch(struct page_cache *pc, struct cache_page *cp)
@@ -290,8 +391,10 @@ static bool region_covers(const struct vm_region *r, uint64_t index)
     return index >= r->offset && index - r->offset < r->pages;
 }
 
-/* Remove every page-table entry pointing at cp, noting dirty bits. */
-static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp)
+/* Remove every page-table entry pointing at cp, noting dirty bits. With
+ * `batch`, the TLBs are left to vmm_unmap_batch_flush (K830, vmm.h). */
+static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp,
+                             struct vmm_unmap_batch *batch)
 {
     list_for_each(link, &pc->mappings) {
         if (cp->mapcount == 0)
@@ -300,7 +403,10 @@ static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp)
         if (!region_covers(r, cp->index))
             continue;
         bool dirty = false;
-        if (vmm_unmap_if(r->space, region_va(r, cp->index), cp->frame, &dirty) == 0) {
+        uintptr_t va = region_va(r, cp->index);
+        int err = batch != NULL ? vmm_unmap_if_batched(r->space, va, cp->frame, &dirty, batch)
+                                : vmm_unmap_if(r->space, va, cp->frame, &dirty);
+        if (err == 0) {
             cp->mapcount--;
             process_memory_account(r->owner, 0, -1);
             if (dirty && r->shared)
@@ -308,6 +414,32 @@ static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp)
         }
     }
     KASSERT(cp->mapcount == 0);
+}
+
+/*
+ * K845: did a program use cp through one of its mappings since reclaim
+ * last looked? Reads and clears the accessed bit of every entry mapping
+ * it (each mapping is asked, so every bit is cleared for the next look);
+ * the entries whose bit was set join `batch`'s flush. pc->lock held.
+ */
+static bool used_through_mappings(struct page_cache *pc, struct cache_page *cp,
+                                  struct vmm_unmap_batch *batch)
+{
+    bool used = false;
+    size_t left = cp->mapcount;
+    list_for_each(link, &pc->mappings) {
+        if (left == 0)
+            break;
+        struct vm_region *r = list_entry(link, struct vm_region, cache_node);
+        if (!region_covers(r, cp->index))
+            continue;
+        int got = vmm_test_clear_accessed(r->space, region_va(r, cp->index), cp->frame, batch);
+        if (got >= 0)
+            left--;
+        if (got == 1)
+            used = true;
+    }
+    return used;
 }
 
 /* Write a dirty page to the file: 0 or -EIO (it stays dirty). */
@@ -351,7 +483,7 @@ static int write_back(struct page_cache *pc, struct cache_page *cp)
  */
 static int evict(struct page_cache *pc, struct cache_page *cp, bool may_write)
 {
-    unmap_everywhere(pc, cp);
+    unmap_everywhere(pc, cp, NULL);
     if (cp->dirty) {
         if (!may_write)
             return -EBUSY;
@@ -366,26 +498,42 @@ static int evict(struct page_cache *pc, struct cache_page *cp, bool may_write)
 }
 
 /* Make room for one more page in pc (its own limit): evict the oldest
- * clean page, else write back and evict the oldest dirty one. */
-static int make_room(struct page_cache *pc)
+ * clean page, else write back and evict the oldest dirty one. Never
+ * `keep`: the page a caller holds and is about to read (a copy-on-write
+ * source - evicting it would free the very record and frame the caller
+ * then copies from; audit MM-1). NULL keeps nothing. */
+static int make_room(struct page_cache *pc, const struct cache_page *keep)
 {
+    struct cache_page *oldest_dirty = NULL;
     list_for_each(link, &pc->lru) {
         struct cache_page *cp = list_entry(link, struct cache_page, lru_node);
-        if (!cp->dirty && evict(pc, cp, false) == 0)
-            return 0;
+        if (cp == keep)
+            continue;
+        if (!cp->dirty) {
+            /* -EBUSY: clean here but written through a mapping (evict
+             * found it dirty while unmapping it) - a candidate for the
+             * write-back below, as the old code's oldest page was
+             * (review of MM-1). */
+            if (evict(pc, cp, false) == 0)
+                return 0;
+            if (cp->dirty && oldest_dirty == NULL)
+                oldest_dirty = cp;
+        } else if (oldest_dirty == NULL) {
+            oldest_dirty = cp;
+        }
     }
-    if (list_empty(&pc->lru))
+    if (oldest_dirty == NULL)
         return -ENOMEM;
-    struct cache_page *oldest = list_entry(pc->lru.next, struct cache_page, lru_node);
-    return evict(pc, oldest, true);
+    return evict(pc, oldest_dirty, true);
 }
 
 /* A frame for a new page: RAM for programs (above the reserve), else give
- * up one of our own pages (other caches are tried by user_page_alloc). */
-static phys_addr_t take_frame(struct page_cache *pc)
+ * up one of our own pages but `keep` (other caches are tried by
+ * user_page_alloc). */
+static phys_addr_t take_frame(struct page_cache *pc, const struct cache_page *keep)
 {
     phys_addr_t frame = user_page_alloc();
-    if (frame == PHYS_NULL && make_room(pc) == 0)
+    if (frame == PHYS_NULL && make_room(pc, keep) == 0)
         frame = user_page_alloc();
     return frame;
 }
@@ -396,26 +544,30 @@ static phys_addr_t take_frame(struct page_cache *pc)
  * already, else they are read from the file system now. NULL with *error
  * set (-ENOMEM, or the file system's error).
  */
+/* Tests: a page read from the file system returns this instead (the
+ * bytes it read stay in the frame): a read that fails half way. */
+static long (*page_read_hook)(void *frame_bytes, long read);
+
+void page_cache_set_read_hook_for_tests(long (*hook)(void *frame_bytes, long read))
+{
+    __atomic_store_n(&page_read_hook, hook, __ATOMIC_RELEASE);
+}
+
 static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const void *data,
                                    size_t length, int *error)
 {
-    if (pc->pages >= file_limit && make_room(pc) < 0) {
+    if (pc->pages >= file_limit && make_room(pc, NULL) < 0) {
         *error = -ENOMEM;
         return NULL;
     }
-    size_t share = 0;
-    {
-        struct pmm_stats stats;
-        pmm_get_stats(&stats);
-        share = stats.total_pages / 4;
-    }
+    size_t share = pmm_total_pages() / 4;   /* fixed: no locks (audit MM-5) */
     if (__atomic_load_n(&total_pages, __ATOMIC_RELAXED) >= share &&
-        page_cache_reclaim(8) == 0 && make_room(pc) < 0) {
+        page_cache_reclaim(8) == 0 && make_room(pc, NULL) < 0) {
         *error = -ENOMEM;
         return NULL;
     }
     struct cache_page *cp = kzalloc(sizeof *cp);
-    phys_addr_t frame = cp != NULL ? take_frame(pc) : PHYS_NULL;
+    phys_addr_t frame = cp != NULL ? take_frame(pc, NULL) : PHYS_NULL;
     if (frame == PHYS_NULL) {
         kfree(cp);
         *error = -ENOMEM;
@@ -429,7 +581,11 @@ static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const 
     } else if (at < pc->size) {
         size_t want = pc->size - at < PAGE_SIZE ? (size_t)(pc->size - at) : PAGE_SIZE;
         long n = vfs_pread_direct(pc->reader, at, phys_to_virt(frame), want);
+        long (*hook)(void *, long) = __atomic_load_n(&page_read_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL)
+            n = hook(phys_to_virt(frame), n);
         if (n < 0) {
+            secure_zero(phys_to_virt(frame), want);   /* a part may be read (K826) */
             pmm_free_page(frame);
             kfree(cp);
             *error = (int)n;            /* (a fault makes it -EIO) */
@@ -442,6 +598,11 @@ static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const 
     cp->hash_next = *slot;
     *slot = cp;
     list_push_back(&pc->lru, &cp->lru_node);
+    cp->owner = pc;
+    spin_lock(&age_lock);               /* new: the inactive tail (K833) */
+    list_push_back(&inactive_list, &cp->age_node);
+    inactive_count++;
+    spin_unlock(&age_lock);
     pc->pages++;
     __atomic_add_fetch(&total_pages, 1, __ATOMIC_RELAXED);
     return cp;
@@ -473,6 +634,11 @@ static struct cache_page *page_get(struct page_cache *pc, uint64_t index, int *e
  */
 static int fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
 {
+    uint64_t file_pages = ALIGN_UP(pc->size, PAGE_SIZE) / PAGE_SIZE;
+    if (file_pages == 0)
+        return 0;
+    if (last >= file_pages)
+        last = file_pages - 1;          /* nothing past the file's end */
     size_t count = 1;
     while (count < FILL_RUN_PAGES && index + count <= last && page_find(pc, index + count) == NULL)
         count++;
@@ -486,6 +652,9 @@ static int fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
     if (buffer == NULL)
         return 0;                       /* (then page by page) */
     long n = vfs_pread_direct(pc->reader, at, buffer, bytes);
+    long (*hook)(void *, long) = __atomic_load_n(&page_read_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL)
+        n = hook(buffer, n);
     int err = 0;
     for (size_t i = 0; n > 0 && i < count; i++) {
         size_t from = i * PAGE_SIZE;
@@ -495,6 +664,7 @@ static int fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
         if (page_add(pc, index + i, buffer + from, length, &err) == NULL)
             break;
     }
+    secure_zero(buffer, bytes);         /* file bytes, perhaps plain text (K826) */
     kfree(buffer);
     return n < 0 ? (int)n : 0;
 }
@@ -601,6 +771,29 @@ static void keep_locked(struct page_cache *pc)
     kept_pages_total += pc->kept_pages;
 }
 
+/* Tests only (K825): an error in place of reading a new cache's size. */
+static int (*fresh_size_hook)(void);
+
+void page_cache_set_size_hook_for_tests(int (*hook)(void))
+{
+    fresh_size_hook = hook;
+}
+
+/* A cache found registered, for page_cache_get: once its maker has read
+ * its size (its lock), usable - or broken (K825), then given back. */
+static int usable(struct page_cache *pc, struct page_cache **out)
+{
+    mutex_lock(&pc->lock);
+    int broken = pc->broken;
+    mutex_unlock(&pc->lock);
+    if (broken < 0) {
+        page_cache_put(pc);
+        return broken;
+    }
+    *out = pc;
+    return 0;
+}
+
 int page_cache_get(struct vfs_file *file, struct page_cache **out)
 {
     if (file->type != FILE_TYPE_FILE)
@@ -610,10 +803,8 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
     if (file->flags & FILE_FROM_MEDIA)
         return -EINVAL;
     struct page_cache *pc = page_cache_find(file);
-    if (pc != NULL) {
-        *out = pc;
-        return 0;
-    }
+    if (pc != NULL)
+        return usable(pc, out);
     /* Make one outside the registry lock (its own open of the file needs
      * the file system), then insert it - unless another thread was
      * quicker. */
@@ -636,6 +827,7 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
     fresh->references = 1;
     mutex_init(&fresh->lock, "page cache");
     list_init(&fresh->lru);
+    fresh->last_read_end = UINT64_MAX;
     list_init(&fresh->mappings);
     list_node_init(&fresh->registry_node);
     list_node_init(&fresh->idle_node);
@@ -657,16 +849,26 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
         vfs_close(fresh->reader);
         kfree(fresh->relative);
         kfree(fresh);
-        *out = pc;
-        return 0;
+        return usable(pc, out);
     }
     /* The size, now that it is registered: every write and truncate of
      * the file from now on finds the cache (and waits for this lock), and
      * every one before shows in this size. */
     struct file_info info;
-    int err = vfs_fstat(fresh->reader, &info);
+    int err = fresh_size_hook != NULL ? fresh_size_hook() : 0;
     if (err == 0)
+        err = vfs_fstat(fresh->reader, &info);
+    if (err == 0) {
         fresh->size = info.size;
+    } else {
+        /* Size 0 would read as an empty file to anyone who found the
+         * cache meanwhile (K825): off the registry, so no one else finds
+         * it, and broken for those who did. */
+        fresh->broken = err < 0 ? err : -EIO;
+        mutex_lock(&registry_lock);
+        unregister_locked(fresh);
+        mutex_unlock(&registry_lock);
+    }
     mutex_unlock(&fresh->lock);
     if (err < 0) {
         page_cache_put(fresh);          /* (no pages: never kept idle) */
@@ -798,8 +1000,11 @@ void page_cache_put(struct page_cache *pc)
         trim_idle_locked(&gone);
     }
     mutex_unlock(&registry_lock);
-    /* Off the registry: nobody can find them any more (reclaim walks the
-     * registry under its lock), so they are ours alone. */
+    /* Off the registry: nobody can find them any more, so they are ours
+     * alone - but for reclaim, which reaches their pages through the age
+     * lists and only ever TRIES their lock: destroy takes it before it
+     * frees a page, and frees the cache only once every page is off the
+     * lists (AGING ACROSS FILES). */
     destroy_all(&gone);
     if (retry) {
         if (!pc->swap_tried) {
@@ -869,6 +1074,11 @@ long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_
 {
     KASSERT(buffer != NULL || size == 0);
     mutex_lock(&pc->lock);
+    if (pc->broken < 0) {
+        int broken = pc->broken;
+        mutex_unlock(&pc->lock);
+        return broken;
+    }
     /* Bounds first, by subtraction, so nothing below can wrap around or
      * overflow `done` (G1, from an outside review): nothing at or past
      * the end; never past the end of the file; never more than a long
@@ -898,6 +1108,15 @@ long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_
         struct cache_page *cp = page_get(pc, index, &err);
         if (cp == NULL)
             break;
+        /* One use per page however it is read: a read that only goes on
+         * where the last one stopped, inside the same page, is the same
+         * use (a program reading a page in small pieces would otherwise
+         * "use" it again with each piece). A read that starts anywhere
+         * else - a small file read whole again, from 0 - is a new use.
+         * Linux keeps the previous read's position for the same reason
+         * (mm/filemap.c). */
+        if (!(at == pc->last_read_end && at % PAGE_SIZE != 0))
+            page_used(cp);
         size_t in_page = PAGE_SIZE - (size_t)(at % PAGE_SIZE);
         size_t n = size - (size_t)done;
         if (n > in_page)
@@ -907,6 +1126,7 @@ long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_
         memcpy((uint8_t *)buffer + done, (const uint8_t *)phys_to_virt(cp->frame) +
                at % PAGE_SIZE, n);
         done += (long)n;
+        pc->last_read_end = at + n;
     }
     mutex_unlock(&pc->lock);
     return done > 0 || err == 0 ? done : err;
@@ -922,10 +1142,30 @@ void page_cache_unlock(struct page_cache *pc)
     mutex_unlock(&pc->lock);
 }
 
+/*
+ * The file grows past `old` bytes. A shared writable mapping may store
+ * anywhere in the last page, past the end of the file too; those bytes
+ * were never file content, and the disk has zeros there. Growing would
+ * make them file content in the cache (and on disk at the next write-
+ * back), so they are zeroed first, to the end of that page - as Linux's
+ * pagecache_isize_extended does (audit MM-6). The bytes of the write that
+ * grows the file are copied in after this.
+ */
+static void zero_past_old_end(struct page_cache *pc, uint64_t old, uint64_t size)
+{
+    if (size <= old || old % PAGE_SIZE == 0)
+        return;
+    struct cache_page *cp = page_find(pc, old / PAGE_SIZE);
+    if (cp != NULL)
+        memset((uint8_t *)phys_to_virt(cp->frame) + old % PAGE_SIZE, 0,
+               PAGE_SIZE - old % PAGE_SIZE);
+}
+
 void page_cache_wrote_locked(struct page_cache *pc, uint64_t offset, const void *data,
                              size_t size)
 {
     KASSERT(mutex_is_held_by_me(&pc->lock));
+    zero_past_old_end(pc, pc->size, offset + size);
     /* The file system has the bytes; the pages we hold must too. Pages we
      * don't hold will be read from the file when needed. */
     for (size_t done = 0; done < size;) {
@@ -946,13 +1186,14 @@ void page_cache_wrote_locked(struct page_cache *pc, uint64_t offset, const void 
 void page_cache_truncated_locked(struct page_cache *pc, uint64_t size)
 {
     KASSERT(mutex_is_held_by_me(&pc->lock));
+    zero_past_old_end(pc, pc->size, size);
     uint64_t first_gone = ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE;
     list_for_each_safe(link, &pc->lru) {
         struct cache_page *cp = list_entry(link, struct cache_page, lru_node);
         if (cp->index >= first_gone) {
             /* Past the new end: its mappings go (a later touch there
              * finds no file and fails), its changes with it. */
-            unmap_everywhere(pc, cp);
+            unmap_everywhere(pc, cp, NULL);
             set_dirty(pc, cp, false);
             page_free(pc, cp, true);
         } else if (cp->index == size / PAGE_SIZE && size % PAGE_SIZE != 0) {
@@ -1112,10 +1353,29 @@ void page_cache_attach(struct page_cache *pc, struct vm_region *r, struct vfs_fi
     mutex_unlock(&pc->lock);
 }
 
-void page_cache_attach_piece(struct page_cache *pc, struct vm_region *piece)
+/*
+ * A region's extent is read under pc->lock alone by everything that walks
+ * the mappings (unmap_everywhere for eviction, truncation and reclaim;
+ * syncs). So a cut or a merge changes the extent and the list in ONE hold
+ * of that lock: in between, a page of the cut-off part would be covered
+ * by no region on the list, its mapping count would never reach zero, and
+ * a still-mapped frame would be freed (audit MM-2).
+ */
+void page_cache_split_region(struct page_cache *pc, struct vm_region *r, size_t lower,
+                             struct vm_region *piece)
 {
     mutex_lock(&pc->lock);
+    r->pages = lower;
     list_push_back(&pc->mappings, &piece->cache_node);
+    mutex_unlock(&pc->lock);
+}
+
+void page_cache_merge_regions(struct page_cache *pc, struct vm_region *r,
+                              struct vm_region *next)
+{
+    mutex_lock(&pc->lock);
+    r->pages += next->pages;
+    list_remove(&next->cache_node);
     mutex_unlock(&pc->lock);
 }
 
@@ -1130,12 +1390,13 @@ void page_cache_detach(struct page_cache *pc, struct vm_region *r)
 static int map_private_copy(struct page_cache *pc, struct vm_region *r, uintptr_t va,
                             struct cache_page *cp)
 {
-    phys_addr_t frame = take_frame(pc);
+    phys_addr_t frame = take_frame(pc, cp);
     if (frame == PHYS_NULL)
         return -ENOMEM;
     memcpy(phys_to_virt(frame), phys_to_virt(cp->frame), PAGE_SIZE);
     int err = vmm_map_page(r->space, va, frame, VMM_USER | VMM_WRITE);
     if (err < 0) {
+        secure_zero(phys_to_virt(frame), PAGE_SIZE);    /* the file's bytes (K826) */
         pmm_free_page(frame);
         return err;
     }
@@ -1145,10 +1406,104 @@ static int map_private_copy(struct page_cache *pc, struct vm_region *r, uintptr_
     return 0;
 }
 
+bool page_cache_has(struct page_cache *pc, uint64_t index)
+{
+    mutex_lock(&pc->lock);
+    bool here = page_find(pc, index) != NULL;
+    mutex_unlock(&pc->lock);
+    return here;
+}
+
+/*
+ * READ-AHEAD FOR FAULTS (K832). A program that walks through a mapped
+ * file faults page after page; reading each on its own costs one disk
+ * request per 4 KiB. So a fault that finds its page missing reads a
+ * window from it on, in ONE request (fill_run): FAULT_AHEAD_FIRST pages
+ * for a fault anywhere, and when a fault comes where the last window
+ * ended - the program reads in order - twice the last window, up to
+ * FILL_RUN_PAGES (128 KiB). A fault out of order starts small again.
+ * Linux grows its read-ahead window the same way (mm/readahead.c; read,
+ * not copied); its 128 KiB default is the same size.
+ *
+ * Only for a file on a device: a RAM file system's "read" is a copy from
+ * memory, with no request to save, and a window would only add a buffer
+ * and a second copy (measured: a 64-page walk of a /tmp file 1.2 ms ->
+ * 1.5 ms with windows).
+ */
+#define FAULT_AHEAD_FIRST 4
+
+int page_cache_fill(struct page_cache *pc, uint64_t index)
+{
+    mutex_lock(&pc->lock);
+    int err = 0;
+    if (pc->broken < 0)
+        err = -EIO;
+    else if (index * PAGE_SIZE >= ALIGN_UP(pc->size, PAGE_SIZE))
+        err = -EFAULT;
+    if (err == 0 && pc->fs->device != NULL && page_find(pc, index) == NULL) {
+        uint32_t window = FAULT_AHEAD_FIRST;
+        if (index == pc->ahead_next && pc->ahead_window != 0)
+            window = pc->ahead_window * 2 < FILL_RUN_PAGES ? pc->ahead_window * 2
+                                                            : FILL_RUN_PAGES;
+        pc->ahead_window = window;
+        pc->ahead_next = index + window;
+        /* The file system's error is the fault's answer (one read, not
+         * a second try page by page); a window that was not read at all
+         * (one page, or no memory for the buffer) leaves it to page_get. */
+        int ahead = fill_run(pc, index, index + window - 1);
+        if (ahead < 0)
+            err = ahead == -ENOMEM ? -ENOMEM : -EIO;
+    }
+    if (err == 0 && page_get(pc, index, &err) == NULL)
+        err = err == -ENOMEM ? -ENOMEM : -EIO;     /* as page_cache_fault says */
+    mutex_unlock(&pc->lock);
+    return err;
+}
+
+/*
+ * FAULT-AROUND (K832). Once a fault has mapped its page, the cached pages
+ * next to it - in the same aligned block of FAULT_AROUND_PAGES (64 KiB,
+ * one page table), inside the region and the file - are mapped too, the
+ * same way, so a program reading through a cached file faults once per
+ * block, not once per page. Only pages already cached: nothing is read
+ * for them. Nothing here can fail the fault: a neighbour that can't be
+ * mapped (a page table can't be had) just stays for its own fault.
+ * (Linux's fault-around, mm/filemap.c filemap_map_pages, maps 16 pages
+ * the same way; read, not copied.) Called with pc->lock held.
+ */
+#define FAULT_AROUND_PAGES 16
+
+static void map_around(struct page_cache *pc, struct vm_region *r, uintptr_t va,
+                       unsigned map_flags)
+{
+    uintptr_t block = ALIGN_DOWN(va, FAULT_AROUND_PAGES * PAGE_SIZE);
+    uintptr_t region_end = r->start + r->pages * PAGE_SIZE;
+    uint64_t file_pages = ALIGN_UP(pc->size, PAGE_SIZE) / PAGE_SIZE;
+    for (size_t i = 0; i < FAULT_AROUND_PAGES; i++) {
+        uintptr_t at = block + i * PAGE_SIZE;
+        if (at == va || at < r->start || at >= region_end)
+            continue;
+        uint64_t index = r->offset + (at - r->start) / PAGE_SIZE;
+        if (index >= file_pages)
+            break;                      /* the rest is past the file's end */
+        struct cache_page *cp = page_find(pc, index);
+        if (cp == NULL || vmm_query(r->space, at, NULL, NULL))
+            continue;                   /* not cached, or mapped already */
+        if (vmm_map_page(r->space, at, cp->frame, map_flags) < 0)
+            break;
+        cp->mapcount++;
+        process_memory_account(r->owner, 0, 1);
+    }
+}
+
 int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, bool write)
 {
     uint64_t index = r->offset + (va - r->start) / PAGE_SIZE;
     mutex_lock(&pc->lock);
+    if (pc->broken < 0) {
+        mutex_unlock(&pc->lock);
+        return -EIO;                    /* its size was never known (K825) */
+    }
     int err = 0;
     phys_addr_t present;
     unsigned flags;
@@ -1165,7 +1520,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
             mutex_unlock(&pc->lock);
             return -EFAULT;
         }
-        phys_addr_t frame = take_frame(pc);
+        phys_addr_t frame = take_frame(pc, cp);
         if (frame == PHYS_NULL) {
             mutex_unlock(&pc->lock);
             return -ENOMEM;
@@ -1177,6 +1532,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
             user_memory_backed(1);
             user_memory_count_copy();
         } else {
+            secure_zero(phys_to_virt(frame), PAGE_SIZE);    /* the copy (K826) */
             pmm_free_page(frame);       /* (can't happen under our lock) */
         }
         mutex_unlock(&pc->lock);
@@ -1192,6 +1548,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
         mutex_unlock(&pc->lock);
         return err == -ENOMEM ? -ENOMEM : -EIO;
     }
+    page_used(cp);
     if (write && !r->shared) {
         err = map_private_copy(pc, r, va, cp);
     } else {
@@ -1204,6 +1561,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
         if (err == 0) {
             cp->mapcount++;
             process_memory_account(r->owner, 0, 1);
+            map_around(pc, r, va, map_flags);
         }
     }
     if (err == 0)
@@ -1224,7 +1582,11 @@ static void unmapped_page(const struct vmm_page_info *info, void *context)
     struct unmapping *u = context;
     u->mapped_gone++;
     if (!(info->flags & VMM_SHARED)) {
-        pmm_free_page(info->pa);        /* a private copy */
+        /* A private copy of a file page: wiped like the cache's own pages
+         * (K826: a file on an encrypted volume leaves no plain text in
+         * free memory). */
+        secure_zero(phys_to_virt(info->pa), PAGE_SIZE);
+        pmm_free_page(info->pa);
         u->private_freed++;
         return;
     }
@@ -1267,60 +1629,233 @@ int page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t 
 
 /* ----------------------------------------------------- memory pressure -- */
 
-/* Evict up to `want` clean pages of pc (mapped ones too if `mapped`),
- * oldest first, if its lock is free right now. registry_lock held. */
-static size_t reclaim_from(struct page_cache *pc, size_t want, bool mapped)
+/*
+ * MAPPED PAGES IN BATCHES (K830)
+ * Taking a mapped page back means making every CPU that runs one of its
+ * programs forget it - an interrupt to each and a wait. One per page made
+ * reclaim hold its locks (the registry's among them) for as many
+ * round-trips as pages. So mapped pages are unmapped without that
+ * (vmm_unmap_if_batched), RECLAIM_BATCH of them, then one flush for all,
+ * and only then are their frames wiped and freed. The flush comes before
+ * pc->lock is let go: until it, a CPU may still read a page through a
+ * stale entry, and nobody may map it again meanwhile (fault would give a
+ * fresh frame that the stale reader would not see written).
+ */
+#define RECLAIM_BATCH 64
+
+struct reclaim_batch {
+    struct vmm_unmap_batch tlb;
+    size_t                 count;
+    phys_addr_t            frames[RECLAIM_BATCH];
+};
+
+/* The flush, then the frames wiped (an encrypted volume's plain text) and
+ * freed. */
+static void reclaim_batch_finish(struct reclaim_batch *b)
 {
-    /* Only TRY: its owner may be filling a page and be the one who asked
-     * us for RAM - or be waiting for a disk. */
-    if (!mutex_trylock(&pc->lock))
-        return 0;
-    size_t freed = 0;
-    list_for_each_safe(page_link, &pc->lru) {
-        if (freed >= want)
-            break;
-        struct cache_page *cp = list_entry(page_link, struct cache_page, lru_node);
-        if (!mapped && cp->mapcount > 0)
-            continue;
-        if (!cp->dirty && evict(pc, cp, false) == 0)
-            freed++;
+    vmm_unmap_batch_flush(&b->tlb);
+    for (size_t i = 0; i < b->count; i++) {
+        secure_zero(phys_to_virt(b->frames[i]), PAGE_SIZE);
+        pmm_free_page(b->frames[i]);
     }
-    mutex_unlock(&pc->lock);
-    return freed;
+    b->count = 0;
 }
 
-/*
- * The idle caches' pages first, least recently used cache first (an
- * emptied idle cache goes at the next page_cache_put); then pages nobody
- * maps; only then, if `mapped`, mapped ones (a running program's code,
- * K90 - taking those means it reads them back at once). registry_lock
- * held.
- */
-static size_t reclaim_locked(size_t want, bool mapped)
+/* How many list moves one hold of age_lock makes at most (balancing the
+ * lists runs with preemption off). */
+#define AGE_CHUNK 64
+
+/* Move pages from the active list's head to the inactive tail - while the
+ * active list is the longer, or (`refill`) while the inactive list is
+ * empty - a referenced one goes round the active list once more instead.
+ * At most AGE_CHUNK moves. age_lock held. */
+static void age_balance_locked(bool refill)
 {
-    size_t freed = 0;
-    list_for_each(link, &idle_list) {
-        if (freed >= want)
+    for (int moves = 0; moves < AGE_CHUNK && !list_empty(&active_list); moves++) {
+        if (!(active_count > inactive_count || (refill && inactive_count == 0)))
             break;
-        struct page_cache *pc = list_entry(link, struct page_cache, idle_node);
-        freed += reclaim_from(pc, want - freed, false);
+        struct cache_page *cp = list_entry(active_list.next, struct cache_page, age_node);
+        list_remove(&cp->age_node);
+        if (__atomic_exchange_n(&cp->referenced, 0, __ATOMIC_RELAXED)) {
+            list_push_back(&active_list, &cp->age_node);
+            continue;
+        }
+        cp->active = false;
+        active_count--;
+        list_push_back(&inactive_list, &cp->age_node);
+        inactive_count++;
     }
-    for (int pass = 0; pass < (mapped ? 2 : 1) && freed < want; pass++)
-    for (int b = 0; b < REGISTRY_BUCKETS && registry_ready && freed < want; b++) {
-        list_for_each(link, &registry[b]) {
-            if (freed >= want)
-                break;
-            struct page_cache *pc = list_entry(link, struct page_cache, registry_node);
-            freed += reclaim_from(pc, want - freed, pass == 1);
+}
+
+/* Pages one reclaim call looks at, at most, for each page it is asked for
+ * (and AGE_CHUNK more). */
+#define RECLAIM_LOOK 32
+
+/* One reclaim walk's state: the cache whose lock it holds, and the mapped
+ * pages of that cache waiting for their flush. */
+struct reclaim_walk {
+    struct page_cache  *held;
+    struct reclaim_batch batch;
+};
+
+/* Done with the held cache: its batch flushed and freed, its lock let go.
+ * (The flush comes first: until it, a stale entry may still read a page.) */
+static void walk_let_go(struct reclaim_walk *w)
+{
+    if (w->held == NULL)
+        return;
+    reclaim_batch_finish(&w->batch);
+    mutex_unlock(&w->held->lock);
+    w->held = NULL;
+}
+
+/* What walk_next found. */
+#define WALK_EMPTY ((struct cache_page *)NULL)          /* nothing left */
+#define WALK_SKIP  ((struct cache_page *)(uintptr_t)1)  /* look again   */
+
+/*
+ * Look at the inactive list's oldest page. Referenced since last time: it
+ * moves to the active list (WALK_SKIP). Its cache busy: WALK_SKIP. Else
+ * the page, with its cache's lock held (w->held). A page looked at is
+ * moved to the inactive tail first, so one that must stay (dirty, mapped,
+ * its cache busy) is not met again before the others. WALK_EMPTY when
+ * both lists are empty.
+ */
+static struct cache_page *walk_next(struct reclaim_walk *w)
+{
+    struct page_cache *prev = NULL;
+    struct cache_page *found = WALK_EMPTY;
+    spin_lock(&age_lock);
+    age_balance_locked(true);
+    if (!list_empty(&inactive_list)) {
+        struct cache_page *cp = list_entry(inactive_list.next, struct cache_page, age_node);
+        list_remove(&cp->age_node);
+        found = WALK_SKIP;
+        uint8_t uses = __atomic_exchange_n(&cp->referenced, 0, __ATOMIC_RELAXED);
+        if (uses >= 2) {
+            cp->active = true;          /* a second chance */
+            inactive_count--;
+            active_count++;
+            list_push_back(&active_list, &cp->age_node);
+        } else {
+            list_push_back(&inactive_list, &cp->age_node);
+            /* The page is on a list, so its cache is alive. Only TRY its
+             * lock: the order is pc->lock, then age_lock. */
+            if (cp->owner == w->held) {
+                found = cp;
+            } else if (mutex_trylock(&cp->owner->lock)) {
+                prev = w->held;
+                w->held = cp->owner;
+                found = cp;
+            } else if (uses > 0) {
+                /* Its cache is busy: it keeps the use it had (a lock taken
+                 * elsewhere is no reason to age the page). */
+                __atomic_store_n(&cp->referenced, uses, __ATOMIC_RELAXED);
+            }
         }
     }
+    spin_unlock(&age_lock);
+    if (prev != NULL) {
+        reclaim_batch_finish(&w->batch);
+        mutex_unlock(&prev->lock);
+    }
+    return found;
+}
+
+/* Reclaim calls so far (K845: a page found used is asked once a call).
+ * registry_lock. */
+static uint32_t reclaim_calls;
+
+/*
+ * Give back up to `want` clean pages, oldest first across every file
+ * (AGING ACROSS FILES): pages nobody maps first; then, if `mapped`, the
+ * mapped ones too (a running program's code, K90 - taking those means it
+ * reads them back at once), except those a program used since the last
+ * look (their entries' accessed bits, K845), each asked at most once a
+ * call - unless `hard`: the last step before a program is warned or ended
+ * takes mapped pages used or not (better a page read back). Only the
+ * mapped pass touches page tables, and only `mapped` callers have it
+ * (never page_cache_shrink, whose caller may hold a page-table lock).
+ * registry_lock held (one reclaimer at a time).
+ */
+static size_t reclaim_locked(size_t want, bool mapped, bool hard)
+{
+    size_t freed = 0;
+    struct reclaim_walk w = { .held = NULL, .batch = { .count = 0 } };
+    uint32_t call = ++reclaim_calls;
+    if (call == 0)
+        call = ++reclaim_calls;         /* 0 means "never" */
+    for (int pass = 0; pass < (mapped ? 2 : 1) && freed < want; pass++) {
+        /* Each page can be looked at twice: once moved to the active list,
+         * once more when it comes back - but never more than RECLAIM_LOOK
+         * pages for each one asked for: registry_lock is held throughout,
+         * and with most pages mapped or dirty a full walk would be every
+         * cached page twice (the caller asks again for more). */
+        spin_lock(&age_lock);
+        size_t budget = 2 * (inactive_count + active_count);
+        spin_unlock(&age_lock);
+        if (want <= SIZE_MAX / RECLAIM_LOOK && budget > want * RECLAIM_LOOK + AGE_CHUNK)
+            budget = want * RECLAIM_LOOK + AGE_CHUNK;
+        while (freed < want && budget-- > 0) {
+            struct cache_page *cp = walk_next(&w);
+            if (cp == WALK_EMPTY)
+                break;
+            if (cp == WALK_SKIP)
+                continue;
+            struct page_cache *pc = w.held;
+            if (pass == 1 && !hard && cp->mapcount > 0 &&
+                (cp->asked == call || used_through_mappings(pc, cp, &w.batch.tlb))) {
+                /* K845: a program used it since the last look - the CPU
+                 * marked its entry. Two uses' worth: the next look moves
+                 * it to the active list (a running program's code and
+                 * data stay; walk_next rotated it to the inactive tail).
+                 * Met again in this call (moved back by the balancing),
+                 * it is not asked again: its bit was just cleared, and
+                 * "not used in the last microseconds" is no evidence. */
+                cp->asked = call;
+                __atomic_store_n(&cp->referenced, 2, __ATOMIC_RELAXED);
+                continue;
+            }
+            if (cp->dirty || (pass == 0 && cp->mapcount > 0))
+                continue;
+            if (cp->mapcount == 0) {
+                if (evict(pc, cp, false) == 0)
+                    freed++;
+                continue;
+            }
+            if (w.batch.count == RECLAIM_BATCH)
+                reclaim_batch_finish(&w.batch);
+            unmap_everywhere(pc, cp, &w.batch.tlb);
+            if (cp->dirty)
+                continue;       /* written through a mapping: kept, unmapped */
+            w.batch.frames[w.batch.count++] = page_unlist(pc, cp);
+            freed++;
+        }
+    }
+    walk_let_go(&w);
     return freed;
 }
 
 size_t page_cache_reclaim(size_t want)
 {
     mutex_lock(&registry_lock);
-    size_t freed = reclaim_locked(want, true);
+    size_t freed = reclaim_locked(want, true, false);
+    mutex_unlock(&registry_lock);
+    return freed;
+}
+
+size_t page_cache_reclaim_hard(size_t want)
+{
+    mutex_lock(&registry_lock);
+    size_t freed = reclaim_locked(want, true, true);
+    mutex_unlock(&registry_lock);
+    return freed;
+}
+
+size_t page_cache_reclaim_unmapped(size_t want)
+{
+    mutex_lock(&registry_lock);
+    size_t freed = reclaim_locked(want, false, false);
     mutex_unlock(&registry_lock);
     return freed;
 }
@@ -1338,7 +1873,7 @@ size_t page_cache_shrink(size_t want)
         return 0;
     if (!mutex_trylock(&registry_lock))
         return 0;
-    size_t freed = reclaim_locked(want, false);
+    size_t freed = reclaim_locked(want, false, false);
     mutex_unlock(&registry_lock);
     return freed;
 }
@@ -1474,6 +2009,29 @@ size_t page_cache_dirty_pages_for_tests(struct vfs_file *file)
     mutex_unlock(&pc->lock);
     page_cache_put(pc);
     return dirty;
+}
+
+int page_cache_make_room_keeping_for_tests(struct vfs_file *file, uint64_t index)
+{
+    struct page_cache *pc = page_cache_find(file);
+    if (pc == NULL)
+        return -ENOENT;
+    mutex_lock(&pc->lock);
+    struct cache_page *cp = page_find(pc, index);
+    int err = -ENOENT;
+    if (cp != NULL) {
+        uint64_t frame = cp->frame;
+        err = make_room(pc, cp);
+        /* The kept page must still be the same record with the same
+         * frame (a freed record would not be found, or a new one would
+         * have another frame). */
+        struct cache_page *after = page_find(pc, index);
+        if (after != cp || after->frame != frame)
+            err = -EFAULT;
+    }
+    mutex_unlock(&pc->lock);
+    page_cache_put(pc);
+    return err;
 }
 
 void page_cache_set_file_limit_for_tests(size_t pages)

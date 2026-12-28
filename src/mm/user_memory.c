@@ -14,6 +14,7 @@
 #include "mm/pmm.h"
 #include "mm/reclaim.h"
 #include "proc/process.h"       /* USER_MEMORY_RESERVE_PAGES */
+#include "mm/compressed.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
 
@@ -29,10 +30,12 @@ static uint64_t out_of_memory_total;
  * always be dropped and read again: mm/reclaim.h). */
 static int64_t takeable_pages(void)
 {
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return (int64_t)stats.free_pages + (int64_t)reclaim_clean_pages() -
-           (int64_t)USER_MEMORY_RESERVE_PAGES;
+    /* The lock-free count: this runs on every commit (audit MM-5). The
+     * pool pages that compressed pages give back when they return count,
+     * and by default half of what compression saves (K851, owner's
+     * decision; not with strict promises: mm/compressed.h). */
+    return (int64_t)pmm_free_pages_now() + (int64_t)reclaim_clean_pages() +
+           (int64_t)compressed_counted_pages() - (int64_t)USER_MEMORY_RESERVE_PAGES;
 }
 
 /* Promised but not yet backed by RAM (never below zero: the two counters
@@ -110,9 +113,8 @@ bool user_memory_can_take(size_t pages)
 /* Free RAM above the reserve, for one more page? */
 static bool above_reserve(void)
 {
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.free_pages > USER_MEMORY_RESERVE_PAGES;
+    /* On every user page fault: the lock-free count (audit MM-5). */
+    return pmm_free_pages_now() > USER_MEMORY_RESERVE_PAGES;
 }
 
 /* How many clean cache pages to drop at once when RAM runs short: enough
@@ -124,8 +126,10 @@ phys_addr_t user_page_alloc(void)
     for (int attempt = 0; attempt < 3; attempt++) {
         if (above_reserve()) {
             phys_addr_t frame = pmm_alloc_page_zeroed();
-            if (frame != PHYS_NULL)
+            if (frame != PHYS_NULL) {
+                reclaim_note_taken();   /* below the low mark? (K834) */
                 return frame;
+            }
         }
         /* Short of RAM: clean cache pages (the page cache's, then the
          * block cache's) are the one thing that can be given back at
