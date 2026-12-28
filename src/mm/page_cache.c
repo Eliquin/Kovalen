@@ -62,15 +62,21 @@
  * faults it in again. Only a page that turned out dirty needs writing
  * first; reclaiming for RAM skips those (it must not wait for a disk).
  * Mapped pages (K845): the CPU marks a page-table entry "accessed" when a
- * program uses the page, without the kernel seeing it. When reclaim meets
- * a mapped page it reads and clears that bit in every mapping
- * (used_through_mappings); a page used since the last look counts as two
- * uses and is kept - a running program's code and data stay, the mapped
- * pages nobody touches go. The cleared entries join the walk's TLB batch,
- * so a CPU that cached the entry looks it up afresh and marks it again on
- * its next use. Never from page_cache_shrink (its caller may hold a page-
- * table lock), and active pages are not asked: a hot page that is
- * demoted is asked when it comes round on the inactive list.
+ * program uses the page, without the kernel seeing it. Reclaim that may
+ * take mapped pages reads and clears that bit in every mapping of a page
+ * it meets (used_through_mappings): a page used since the last look
+ * counts as two uses and is kept - a running program's code and data
+ * stay, the mapped pages nobody touches go. A page is asked once a call
+ * (met again after the balancing moved it back, it is still "used"). The
+ * cleared entries join the walk's TLB batch, so a CPU that cached one
+ * looks it up afresh and marks it on its next use. If every mapped page
+ * left was used, the fault path's last step before a program is warned
+ * or ended takes them anyway (page_cache_reclaim_hard: a page read back
+ * beats a program ended). Only page_cache_reclaim asks: the memory keeper's
+ * reclaim takes no mapped pages and touches no page tables, nor does
+ * page_cache_shrink (its caller may hold a page-table lock). Pages on the
+ * active list are not asked: a demoted hot page is asked when it comes
+ * round on the inactive list.
  */
 #include <limits.h>
 #include "mm/page_cache.h"
@@ -109,6 +115,9 @@ struct cache_page {
                                      * (atomic: set under pc->lock,
                                      * tested under age_lock)            */
     bool               active;      /* on the active list (age_lock)     */
+    uint32_t           asked;       /* the reclaim call that last found it
+                                     * used through a mapping (K845;
+                                     * pc->lock; 0 never)                */
     uint64_t           index;       /* page number in the file           */
     phys_addr_t        frame;
     uint32_t           mapcount;    /* page-table entries pointing at it */
@@ -1753,20 +1762,29 @@ static struct cache_page *walk_next(struct reclaim_walk *w)
     return found;
 }
 
+/* Reclaim calls so far (K845: a page found used is asked once a call).
+ * registry_lock. */
+static uint32_t reclaim_calls;
+
 /*
  * Give back up to `want` clean pages, oldest first across every file
  * (AGING ACROSS FILES): pages nobody maps first; then, if `mapped`, the
  * mapped ones too (a running program's code, K90 - taking those means it
- * reads them back at once). Each pass looks at each page at most about
- * once. With `tables`, mapped pages a program used since the last look
- * (their entries' accessed bits, K845) are kept and aged up - never from
- * page_cache_shrink, whose caller may hold a page-table lock. registry_lock
- * held (one reclaimer at a time).
+ * reads them back at once), except those a program used since the last
+ * look (their entries' accessed bits, K845), each asked at most once a
+ * call - unless `hard`: the last step before a program is warned or ended
+ * takes mapped pages used or not (better a page read back). Only the
+ * mapped pass touches page tables, and only `mapped` callers have it
+ * (never page_cache_shrink, whose caller may hold a page-table lock).
+ * registry_lock held (one reclaimer at a time).
  */
-static size_t reclaim_locked(size_t want, bool mapped, bool tables)
+static size_t reclaim_locked(size_t want, bool mapped, bool hard)
 {
     size_t freed = 0;
     struct reclaim_walk w = { .held = NULL, .batch = { .count = 0 } };
+    uint32_t call = ++reclaim_calls;
+    if (call == 0)
+        call = ++reclaim_calls;         /* 0 means "never" */
     for (int pass = 0; pass < (mapped ? 2 : 1) && freed < want; pass++) {
         /* Each page can be looked at twice: once moved to the active list,
          * once more when it comes back - but never more than RECLAIM_LOOK
@@ -1785,11 +1803,16 @@ static size_t reclaim_locked(size_t want, bool mapped, bool tables)
             if (cp == WALK_SKIP)
                 continue;
             struct page_cache *pc = w.held;
-            if (tables && cp->mapcount > 0 && used_through_mappings(pc, cp, &w.batch.tlb)) {
+            if (pass == 1 && !hard && cp->mapcount > 0 &&
+                (cp->asked == call || used_through_mappings(pc, cp, &w.batch.tlb))) {
                 /* K845: a program used it since the last look - the CPU
                  * marked its entry. Two uses' worth: the next look moves
                  * it to the active list (a running program's code and
-                 * data stay; walk_next rotated it to the inactive tail). */
+                 * data stay; walk_next rotated it to the inactive tail).
+                 * Met again in this call (moved back by the balancing),
+                 * it is not asked again: its bit was just cleared, and
+                 * "not used in the last microseconds" is no evidence. */
+                cp->asked = call;
                 __atomic_store_n(&cp->referenced, 2, __ATOMIC_RELAXED);
                 continue;
             }
@@ -1816,6 +1839,14 @@ static size_t reclaim_locked(size_t want, bool mapped, bool tables)
 size_t page_cache_reclaim(size_t want)
 {
     mutex_lock(&registry_lock);
+    size_t freed = reclaim_locked(want, true, false);
+    mutex_unlock(&registry_lock);
+    return freed;
+}
+
+size_t page_cache_reclaim_hard(size_t want)
+{
+    mutex_lock(&registry_lock);
     size_t freed = reclaim_locked(want, true, true);
     mutex_unlock(&registry_lock);
     return freed;
@@ -1824,7 +1855,7 @@ size_t page_cache_reclaim(size_t want)
 size_t page_cache_reclaim_unmapped(size_t want)
 {
     mutex_lock(&registry_lock);
-    size_t freed = reclaim_locked(want, false, true);
+    size_t freed = reclaim_locked(want, false, false);
     mutex_unlock(&registry_lock);
     return freed;
 }

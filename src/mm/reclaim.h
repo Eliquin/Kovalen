@@ -46,6 +46,10 @@ enum reclaim_how {
      * (their mappings are removed; they fault back in): only for a
      * caller holding none of those locks (a program's page fault). */
     RECLAIM_MAY_WAIT,
+    /* As RECLAIM_MAY_WAIT, and mapped pages a program used lately go too
+     * (K845: they are kept otherwise): the fault path's last step before
+     * a program is warned or ended. */
+    RECLAIM_HARD,
 };
 
 /* Give back up to `want` clean pages; returns how many went back to the

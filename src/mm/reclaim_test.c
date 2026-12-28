@@ -526,6 +526,17 @@ KTEST(the_memory_keeper_is_not_woken_again_while_nothing_is_left)
 #define HOT_PAGES 64
 #define HOT_USED  16
 
+/* Reads of the hot pages (page n holds the byte n + 1 throughout). */
+static volatile size_t hot_reads;
+
+static long count_hot_reads(void *bytes, long read)
+{
+    const uint8_t *b = bytes;
+    if (read == PAGE_SIZE && b[0] >= 1 && b[0] <= HOT_USED && b[PAGE_SIZE - 1] == b[0])
+        __atomic_add_fetch(&hot_reads, 1, __ATOMIC_RELAXED);
+    return read;
+}
+
 static size_t hot_present(struct page_cache *pc, uint64_t from, uint64_t to)
 {
     size_t n = 0;
@@ -582,6 +593,15 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
             (unsigned long)lost);
     size_t cold_after = pc != NULL ? hot_present(pc, HOT_USED, HOT_PAGES) : HOT_PAGES;
     size_t hot_after = pc != NULL ? hot_present(pc, 0, HOT_USED) : 0;
+    /* The last resort before a program is warned or ended takes them too
+     * (review K845-4): the program reads them back. */
+    hot_reads = 0;
+    page_cache_set_read_hook_for_tests(count_hot_reads);
+    if (ready && pc != NULL)
+        page_cache_reclaim_hard(SIZE_MAX);
+    thread_sleep_ms(200);               /* its rounds read them again */
+    page_cache_set_read_hook_for_tests(NULL);
+    size_t read_back = hot_reads;
     if (pc != NULL)
         page_cache_put(pc);
     if (p != NULL) {
@@ -600,4 +620,5 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     KCHECK_EQ(cold_after, 0);           /* the unused mapped pages went */
     KCHECK_EQ(lost, 0);                 /* the used ones never did */
     KCHECK_EQ(hot_after, HOT_USED);
+    KCHECK(read_back > 0);
 }

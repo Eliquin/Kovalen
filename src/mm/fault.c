@@ -167,6 +167,12 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_MAY_WAIT) > 0)
         err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
+    /* Still none: the pages programs used lately go too (K845 keeps them
+     * otherwise) - a page read back again beats a program warned or
+     * ended. */
+    if (err == -ENOMEM && reclaim_clean_memory(32, RECLAIM_HARD) > 0)
+        err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
     if (err == -ENOMEM) {
         /* K835: first ask every program but the services to give back
          * what it can (SIGMEMORY), and give them a quarter of a second

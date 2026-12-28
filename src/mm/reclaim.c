@@ -186,10 +186,11 @@ size_t reclaim_clean_memory(size_t want, enum reclaim_how how)
     if (want == 0 || !sched_started() || !interrupts_enabled() ||
         this_cpu_preempt_count() != 0)
         return 0;
-    size_t freed = how == RECLAIM_MAY_WAIT ? page_cache_reclaim(want)
+    size_t freed = how == RECLAIM_HARD     ? page_cache_reclaim_hard(want)
+                 : how == RECLAIM_MAY_WAIT ? page_cache_reclaim(want)
                                            : page_cache_shrink(want);
     if (freed < want)
-        freed += block_cache_reclaim(want - freed, how == RECLAIM_MAY_WAIT);
+        freed += block_cache_reclaim(want - freed, how != RECLAIM_TRY);
     if (freed < want)
         freed += reclaim_pools();
     __atomic_add_fetch(&direct_pages, freed, __ATOMIC_RELAXED);

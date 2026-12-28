@@ -224,6 +224,9 @@ int  page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t
 /* Give back up to `want` clean pages from caches whose lock is free right
  * now. Returns how many were freed. */
 size_t page_cache_reclaim(size_t want);
+/* The same, but mapped pages are taken whether a program used them lately
+ * or not (K845): the last step before a program is warned or ended. */
+size_t page_cache_reclaim_hard(size_t want);
 /* The same, for a caller that may hold any lock: only TRIES the list's
  * lock too, and leaves pages a program maps alone (mm/reclaim.h,
  * RECLAIM_TRY). */
