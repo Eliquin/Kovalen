@@ -155,3 +155,45 @@ The review found the rwsem, the parallel fault paths, the lazy shared memory, th
   block) 925/925; 1 CPU (mm, proc, sync) 563/563. Not measured on the
   Legion; no benchmark (the change is about which pages go, not speed;
   the per-hit cost is one atomic store).
+
+## K835: memory bands, the front app, SIGMEMORY (28 December 2026)
+
+Owner's design: four bands ended last to first (services never for a
+program's memory; the front app; the other apps; background agents and
+jobs), a warning to programs before anything is ended, the band shown
+and changed in Task Manager. Contract: abi/process.h MEMORY BANDS.
+
+- Kernel: `struct process` memory_band; band_locked (services, process
+  1 and securityk SYSTEM; the desktop's front pid FRONT); PROCESS_MEMORY_BAND
+  (op 12) with SIGNAL_SEND's rules; PROCESS_SET_FRONT (op 13, the screen's
+  owner only; cleared when it lets go); the picker by band, then size;
+  a service that runs out itself is ended when it holds more than the
+  band's pick; SIGMEMORY (23, ignored by default) to bands 1-3 at most
+  every 2 s, one sender at a time; every failing touch waits until 250 ms
+  after the last notice; the memory keeper warns early.
+- Desktop: tells the kernel the front program on every focus change.
+- Task Manager: a Memory band column (off by default), Properties shows
+  and moves the band (Apps <-> Background; Apps is person-only), refusals
+  name the rule, `--json` gives `memory_band`.
+
+Fresh review (security and concurrency), every point checked:
+
+| # | Claim | Verdict |
+|---|-------|---------|
+| 1 | An agent could move the person's programs (the desktop too) into Background | true, fixed (agent_may_touch) |
+| 2 | Same uid was enough: a background program could demote the desktop | true, fixed (descendant or foreground, as signals) |
+| 3 | A leaking service ended every user program before itself | true, fixed |
+| 4 | The notice's static array could be overwritten by a second sender | true, fixed (one sender at a time) |
+| 5 | The 250 ms grace held only for the notice's sender | true, fixed (wait after any notice) |
+| 6 | low_mark read plainly; unsigned wrap | true, fixed |
+| 7 | Band before size: a small job is ended before a big app | true, by design; documented |
+| 8 | A stale front pid after the desktop lets go | true, fixed (cleared on release) |
+| 9 | A comment and the contract's field name wrong | true, fixed |
+| 10 | Tests didn't prove some claims | partly fixed (agent refusal, foreground rule, leaking service); open: a handler receiving SIGMEMORY and the fault path's wait are not tested |
+
+Tests (QEMU): memory_band_test.c (4), desktop_front_test.c,
+syscalltest test_memory_bands, Task Manager's selftest; 12/12 with the
+old out-of-memory and Task Manager tests. Mutations, each caught: band
+order, the 2 s limit, the agent's raise, the agent touching the person's
+program, the foreground rule, the leaking service, SIGMEMORY ignored by
+default, the desktop naming the front app. Not on the Legion.
