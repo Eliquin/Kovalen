@@ -839,6 +839,52 @@ int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected
     return err;
 }
 
+int vmm_unmap_if_batched(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                         bool *dirty_out, struct vmm_unmap_batch *batch)
+{
+    if (!user_page_request_ok(space, va))
+        return -EINVAL;
+    int err = -ENOENT;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_pte(space, va);
+    if (pte != NULL && (*pte & PTE_ADDRESS_MASK) == expected) {
+        uint64_t old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
+        if (dirty_out != NULL)
+            *dirty_out = (old & PTE_DIRTY) != 0;
+        /* As tlb_invalidate_range: the cleared entry is visible before the
+         * set is read; a CPU that loads the space later sees it cleared. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        batch->cpus |= __atomic_load_n(&space->active_cpus, __ATOMIC_RELAXED);
+        batch->pages++;
+        err = 0;
+    }
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    return err;
+}
+
+void vmm_unmap_batch_flush(struct vmm_unmap_batch *batch)
+{
+    if (batch->pages == 0)
+        return;
+    /* Interrupts off: this CPU stays this CPU between the test and the
+     * flush (as the page-table lock does for tlb_invalidate_range). No
+     * PCIDs: a CPU that left a space since forgot it when it loaded
+     * another. More than TLB_FULL_FLUSH_PAGES makes the others forget
+     * everything too, whatever the address. */
+    uint64_t flags = irq_save();
+    uint64_t me = 1ull << this_cpu_index();
+    if (batch->cpus & me)
+        tlb_flush_local_everything();
+    if (smp_active() && (batch->cpus & ~me) != 0)
+        smp_tlb_shootdown(batch->cpus & ~me, 0, TLB_FULL_FLUSH_PAGES + 1,
+                          TLB_CAUSE_USER_UNMAP, false);
+    else
+        tlb_count(TLB_CAUSE_USER_UNMAP, 0, 0, 0, 0);
+    irq_restore(flags);
+    batch->cpus = 0;
+    batch->pages = 0;
+}
+
 int vmm_replace_page(struct address_space *space, uintptr_t va, phys_addr_t expected,
                      phys_addr_t pa, unsigned flags, bool *dirty_out)
 {

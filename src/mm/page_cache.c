@@ -261,7 +261,8 @@ static void set_dirty(struct page_cache *pc, struct cache_page *cp, bool dirty)
 }
 
 /* Take a page out of the cache and free it (no mappings left). */
-static void page_free(struct page_cache *pc, struct cache_page *cp, bool wipe)
+/* Take cp out of pc and free its record; its frame is the caller's. */
+static phys_addr_t page_unlist(struct page_cache *pc, struct cache_page *cp)
 {
     KASSERT(cp->mapcount == 0);
     set_dirty(pc, cp, false);
@@ -272,10 +273,17 @@ static void page_free(struct page_cache *pc, struct cache_page *cp, bool wipe)
     list_remove(&cp->lru_node);
     pc->pages--;
     __atomic_sub_fetch(&total_pages, 1, __ATOMIC_RELAXED);
-    if (wipe)
-        secure_zero(phys_to_virt(cp->frame), PAGE_SIZE);
-    pmm_free_page(cp->frame);
+    phys_addr_t frame = cp->frame;
     kfree(cp);
+    return frame;
+}
+
+static void page_free(struct page_cache *pc, struct cache_page *cp, bool wipe)
+{
+    phys_addr_t frame = page_unlist(pc, cp);
+    if (wipe)
+        secure_zero(phys_to_virt(frame), PAGE_SIZE);
+    pmm_free_page(frame);
 }
 
 static void lru_touch(struct page_cache *pc, struct cache_page *cp)
@@ -295,8 +303,10 @@ static bool region_covers(const struct vm_region *r, uint64_t index)
     return index >= r->offset && index - r->offset < r->pages;
 }
 
-/* Remove every page-table entry pointing at cp, noting dirty bits. */
-static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp)
+/* Remove every page-table entry pointing at cp, noting dirty bits. With
+ * `batch`, the TLBs are left to vmm_unmap_batch_flush (K830, vmm.h). */
+static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp,
+                             struct vmm_unmap_batch *batch)
 {
     list_for_each(link, &pc->mappings) {
         if (cp->mapcount == 0)
@@ -305,7 +315,10 @@ static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp)
         if (!region_covers(r, cp->index))
             continue;
         bool dirty = false;
-        if (vmm_unmap_if(r->space, region_va(r, cp->index), cp->frame, &dirty) == 0) {
+        uintptr_t va = region_va(r, cp->index);
+        int err = batch != NULL ? vmm_unmap_if_batched(r->space, va, cp->frame, &dirty, batch)
+                                : vmm_unmap_if(r->space, va, cp->frame, &dirty);
+        if (err == 0) {
             cp->mapcount--;
             process_memory_account(r->owner, 0, -1);
             if (dirty && r->shared)
@@ -356,7 +369,7 @@ static int write_back(struct page_cache *pc, struct cache_page *cp)
  */
 static int evict(struct page_cache *pc, struct cache_page *cp, bool may_write)
 {
-    unmap_everywhere(pc, cp);
+    unmap_everywhere(pc, cp, NULL);
     if (cp->dirty) {
         if (!may_write)
             return -EBUSY;
@@ -1026,7 +1039,7 @@ void page_cache_truncated_locked(struct page_cache *pc, uint64_t size)
         if (cp->index >= first_gone) {
             /* Past the new end: its mappings go (a later touch there
              * finds no file and fails), its changes with it. */
-            unmap_everywhere(pc, cp);
+            unmap_everywhere(pc, cp, NULL);
             set_dirty(pc, cp, false);
             page_free(pc, cp, true);
         } else if (cp->index == size / PAGE_SIZE && size % PAGE_SIZE != 0) {
@@ -1370,6 +1383,38 @@ int page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t 
 
 /* Evict up to `want` clean pages of pc (mapped ones too if `mapped`),
  * oldest first, if its lock is free right now. registry_lock held. */
+/*
+ * MAPPED PAGES IN BATCHES (K830)
+ * Taking a mapped page back means making every CPU that runs one of its
+ * programs forget it - an interrupt to each and a wait. One per page made
+ * reclaim hold its locks (the registry's among them) for as many
+ * round-trips as pages. So mapped pages are unmapped without that
+ * (vmm_unmap_if_batched), RECLAIM_BATCH of them, then one flush for all,
+ * and only then are their frames wiped and freed. The flush comes before
+ * pc->lock is let go: until it, a CPU may still read a page through a
+ * stale entry, and nobody may map it again meanwhile (fault would give a
+ * fresh frame that the stale reader would not see written).
+ */
+#define RECLAIM_BATCH 64
+
+struct reclaim_batch {
+    struct vmm_unmap_batch tlb;
+    size_t                 count;
+    phys_addr_t            frames[RECLAIM_BATCH];
+};
+
+/* The flush, then the frames wiped (an encrypted volume's plain text) and
+ * freed. */
+static void reclaim_batch_finish(struct reclaim_batch *b)
+{
+    vmm_unmap_batch_flush(&b->tlb);
+    for (size_t i = 0; i < b->count; i++) {
+        secure_zero(phys_to_virt(b->frames[i]), PAGE_SIZE);
+        pmm_free_page(b->frames[i]);
+    }
+    b->count = 0;
+}
+
 static size_t reclaim_from(struct page_cache *pc, size_t want, bool mapped)
 {
     /* Only TRY: its owner may be filling a page and be the one who asked
@@ -1377,15 +1422,27 @@ static size_t reclaim_from(struct page_cache *pc, size_t want, bool mapped)
     if (!mutex_trylock(&pc->lock))
         return 0;
     size_t freed = 0;
+    struct reclaim_batch batch = { .count = 0 };
     list_for_each_safe(page_link, &pc->lru) {
         if (freed >= want)
             break;
         struct cache_page *cp = list_entry(page_link, struct cache_page, lru_node);
-        if (!mapped && cp->mapcount > 0)
+        if (cp->dirty || (!mapped && cp->mapcount > 0))
             continue;
-        if (!cp->dirty && evict(pc, cp, false) == 0)
-            freed++;
+        if (cp->mapcount == 0) {
+            if (evict(pc, cp, false) == 0)
+                freed++;
+            continue;
+        }
+        if (batch.count == RECLAIM_BATCH)
+            reclaim_batch_finish(&batch);
+        unmap_everywhere(pc, cp, &batch.tlb);
+        if (cp->dirty)
+            continue;           /* written through a mapping: kept, unmapped */
+        batch.frames[batch.count++] = page_unlist(pc, cp);
+        freed++;
     }
+    reclaim_batch_finish(&batch);
     mutex_unlock(&pc->lock);
     return freed;
 }

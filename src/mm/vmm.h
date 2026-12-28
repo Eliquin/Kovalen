@@ -243,6 +243,25 @@ int64_t vmm_unmap_range_each(struct address_space *space, uintptr_t va, size_t p
                              vmm_page_fn each, void *context);
 /* Unmap user page `va` only if it maps frame `expected`: 0 (and whether
  * it was dirty), -ENOENT (not mapped, or another frame), -EINVAL. */
+/*
+ * BATCHED UNMAPS (K830): vmm_unmap_if_batched clears the entry like
+ * vmm_unmap_if but leaves the TLB alone, noting in `batch` which CPUs had
+ * the space loaded; vmm_unmap_batch_flush then makes every one of them
+ * forget everything, once, for the whole batch. Until that returned the
+ * caller must neither free nor reuse the frames, nor let the pages be
+ * mapped again (a CPU could read the old frame through a stale entry
+ * while the new one is written). Meant for CLEAN pages: an entry the CPU
+ * had not marked dirty can't be written through a stale translation (a
+ * write must set the dirty bit, which walks the tables and faults). Empty
+ * page tables are left in place (freed with the space, or by a later
+ * unmap of the range). */
+struct vmm_unmap_batch {
+    uint64_t cpus;              /* had one of the spaces loaded            */
+    size_t   pages;             /* entries cleared since the last flush    */
+};
+int  vmm_unmap_if_batched(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                          bool *dirty_out, struct vmm_unmap_batch *batch);
+void vmm_unmap_batch_flush(struct vmm_unmap_batch *batch);
 int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected,
                  bool *dirty_out);
 /* Make user page `va`, which must map `expected`, map `pa` with `flags`

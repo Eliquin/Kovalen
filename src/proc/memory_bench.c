@@ -25,6 +25,7 @@
 #include "mm/pmm.h"
 #include "mm/memory.h"
 #include "abi/memory.h"
+#include "proc/shm.h"
 #include "sched/thread.h"
 #include "lib/errno.h"
 
@@ -109,6 +110,24 @@ static void largest_free_run(void *arg, uint64_t n)
         *sink = pmm_largest_free_run();
 }
 
+/* A window-sized shared buffer (8 MiB, a full-HD window) made, one page
+ * touched, and dropped: the cost of a buffer barely used (K837). */
+static void shm_8mib_touch_one(void *arg, uint64_t n)
+{
+    struct fault_bench *b = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        int err = 0;
+        struct shm *shm = shm_create(8u << 20, &err);
+        if (shm == NULL) {
+            keep_error(b, err);
+            continue;
+        }
+        if (shm_page(shm, 0) == PHYS_NULL)
+            keep_error(b, -ENOMEM);
+        kobject_put(&shm->object);
+    }
+}
+
 KBENCH(mm_fault)
 {
     struct fault_bench b = { .p = sleeper() };
@@ -118,6 +137,7 @@ KBENCH(mm_fault)
     }
     kbench_time(kb, "anon_write_fault", anon_write_fault, &b);
     kbench_time(kb, "unmap_1gib_one_page", unmap_1gib_one_page, &b);
+    kbench_time(kb, "shm_8mib_touch_one", shm_8mib_touch_one, &b);
     if (b.error != 0)
         kbench_fail(kb, "a map, fault or unmap failed: %s", error_name(b.error));
     int code;

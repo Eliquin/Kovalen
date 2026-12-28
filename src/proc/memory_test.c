@@ -20,6 +20,7 @@
 #include "fs/vfs.h"
 #include "sync/futex.h"
 #include "proc/shm.h"
+#include "arch/x86_64/tlb_stats.h"
 #include "abi/memory.h"
 #include "abi/file.h"
 #include "abi/syscall.h"
@@ -1304,4 +1305,64 @@ KTEST(shared_memory_takes_its_pages_on_first_touch)
     KCHECK_EQ(promised_touched, promised_before + pages - 1);
     KCHECK_EQ(shm_resident_pages(), resident_before);
     KCHECK_EQ(user_memory_promised_pages(), promised_before);
+}
+
+/*
+ * K830: reclaim takes a program's mapped file pages back with one TLB
+ * flush per batch, not one per page - and the program then reads them
+ * again, right.
+ */
+KTEST(reclaim_flushes_mapped_pages_in_batches)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    if (f == NULL)
+        return;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        return;
+    }
+    struct memory_map_request rq = {
+        .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    uintptr_t at = 0;
+    int mapped = process_map(p, &rq, f, RIGHT_READ, &at);
+    int touched = 0;
+    for (size_t i = 0; mapped == 0 && i < CACHE_PAGES && touched == 0; i++)
+        touched = process_handle_fault(p, at + i * PAGE_SIZE, false, false);
+    struct tlb_cause_counts before[TLB_CAUSES], after[TLB_CAUSES];
+    uint64_t lazy;
+    tlb_stats_total(before, &lazy);
+    page_cache_reclaim(SIZE_MAX);
+    tlb_stats_total(after, &lazy);
+    uint64_t flushes = after[TLB_CAUSE_USER_UNMAP].changes - before[TLB_CAUSE_USER_UNMAP].changes;
+    uint64_t frame = 0;
+    size_t left = 0;
+    for (uint64_t i = 0; i < CACHE_PAGES; i++)
+        left += page_cache_frame_for_tests(f, i, &frame);
+    /* Read again: page 5 comes back from the file. */
+    int again = mapped == 0 ? process_handle_fault(p, at + 5 * PAGE_SIZE, false, false) : -1;
+    phys_addr_t pa = PHYS_NULL;
+    bool right = again == 0 && vmm_query(p->space, at + 5 * PAGE_SIZE, &pa, NULL);
+    if (right) {
+        const uint8_t *bytes = phys_to_virt(pa);
+        for (size_t i = 0; i < PAGE_SIZE && right; i++)
+            right = bytes[i] == cache_pattern(5 * PAGE_SIZE + i);
+    }
+    process_kill(p);
+    finish(p, 10000);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(mapped, 0);
+    KCHECK_EQ(touched, 0);
+    KCHECK_EQ(left, 0);
+    /* Our 64 pages are one batch; other programs' mapped pages a few more.
+     * One flush per page would be 64 or more. */
+    KCHECK(flushes < 16);
+    KCHECK(right);
 }
