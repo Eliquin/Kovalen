@@ -543,11 +543,12 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     if (f == NULL)
         return;
     vfs_unlink(HOT_READY);
-    int readable = vfs_chmod(HOT_FILE, 0644);   /* made by root: the program reads it */
     const char *argv[] = { "maptest", "hot", HOT_FILE, "64", "16", HOT_READY };
-    struct cred user = CRED_USER;
+    /* As root: the test disk's folder is root's (the account is not what
+     * this test is about). */
+    struct cred root = CRED_ROOT;
     struct process *p = NULL;
-    int spawned = process_spawn_as("maptest", argv, 6, NULL, "/", 0, &user, &p);
+    int spawned = process_spawn_as("maptest", argv, 6, NULL, "/", 0, &root, &p);
     struct file_info info;
     uint64_t deadline = timer_deadline_ms(10000);
     while (spawned == 0 && vfs_stat(HOT_READY, &info) < 0 && timer_ticks() < deadline)
@@ -586,7 +587,6 @@ KTEST(reclaim_keeps_mapped_pages_a_program_uses_and_takes_the_rest)
     vfs_unlink(HOT_FILE);
     vfs_unlink(HOT_READY);
 
-    KCHECK_EQ(readable, 0);
     KCHECK_EQ(spawned, 0);
     KCHECK(ready);
     KCHECK_EQ(cold_before, HOT_PAGES - HOT_USED);
