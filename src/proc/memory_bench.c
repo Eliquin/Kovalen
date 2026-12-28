@@ -15,6 +15,12 @@
  *                               ONE program, each in its own memory
  *                               (K831: before it, the program's one
  *                               memory lock let one fault in at a time)
+ *     file_walk_cold            a 64-page file mapped and read through
+ *                               in order, nothing of it cached (the
+ *                               cache emptied first, which each sample
+ *                               pays too): K832's read-ahead
+ *     file_walk_cached          the same, every page cached: K832's
+ *                               fault-around (one fault per 16 pages)
  *     largest_free_run          the "largest free run" any program can
  *                               ask for through STATS_MEMORY (MM-8: a
  *                               bit-by-bit scan with interrupts off)
@@ -32,6 +38,9 @@
 #include "proc/shm.h"
 #include "sched/thread.h"
 #include "lib/errno.h"
+#include "fs/vfs.h"
+#include "mm/page_cache.h"
+#include "abi/file.h"
 
 /* Far above anything `spin` maps (first fit from its base). */
 #define AREA         (USER_MAP_END - (1ull << 37))
@@ -129,6 +138,55 @@ static void parallel_fault(void *arg, unsigned thread, uint64_t n)
     }
 }
 
+#define WALK_FILE  "/tmp/kbench-walk"
+#define WALK_PAGES 64
+
+struct walk_bench {
+    struct fault_bench *b;
+    struct vfs_file *f;
+    bool cold;
+};
+
+static void file_walk(void *arg, uint64_t n)
+{
+    struct walk_bench *w = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        if (w->cold)
+            page_cache_reclaim(SIZE_MAX);
+        struct memory_map_request rq = {
+            .address = 0, .length = WALK_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
+            .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+        };
+        uintptr_t at = 0;
+        int err = process_map(w->b->p, &rq, w->f, RIGHT_READ, &at);
+        keep_error(w->b, err);
+        if (err < 0)
+            return;
+        for (uint64_t k = 0; k < WALK_PAGES; k++)
+            keep_error(w->b, process_handle_fault(w->b->p, at + k * PAGE_SIZE, false, false));
+        keep_error(w->b, process_unmap_range(w->b->p, at, WALK_PAGES * PAGE_SIZE));
+    }
+}
+
+/* The walk file: WALK_PAGES pages of bytes; NULL if it can't be made. */
+static struct vfs_file *walk_file(void)
+{
+    struct vfs_file *f;
+    if (vfs_open(WALK_FILE, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return NULL;
+    static uint8_t page[PAGE_SIZE];
+    for (size_t k = 0; k < WALK_PAGES; k++) {
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            page[i] = (uint8_t)(k + i);
+        if (vfs_write(f, page, PAGE_SIZE) != PAGE_SIZE) {
+            vfs_close(f);
+            vfs_unlink(WALK_FILE);
+            return NULL;
+        }
+    }
+    return f;
+}
+
 static void largest_free_run(void *arg, uint64_t n)
 {
     volatile uint64_t *sink = arg;
@@ -169,6 +227,17 @@ KBENCH(mm_fault)
                                           "anon_fault_4_threads" };
     for (int i = 0; i < 3; i++)
         kbench_parallel(kb, labels[i], counts[i], parallel_fault, &b);
+    struct walk_bench walk = { .b = &b, .f = walk_file() };
+    if (walk.f == NULL) {
+        kbench_fail(kb, "the walk file could not be made in /tmp");
+    } else {
+        walk.cold = true;
+        kbench_time(kb, "file_walk_cold", file_walk, &walk);
+        walk.cold = false;
+        kbench_time(kb, "file_walk_cached", file_walk, &walk);
+        vfs_close(walk.f);
+        vfs_unlink(WALK_FILE);
+    }
     if (b.error != 0)
         kbench_fail(kb, "a map, fault or unmap failed: %s", error_name(b.error));
     int code;
