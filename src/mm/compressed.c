@@ -356,7 +356,7 @@ uint16_t compressed_set_slot_size_for_tests(uint64_t handle, uint16_t size)
     return was;
 }
 
-void compressed_set_length_for_tests(uint64_t handle, uint16_t len)
+uint16_t compressed_set_length_for_tests(uint64_t handle, uint16_t len)
 {
     unsigned slot;
     struct pool_page *pp = decode(handle, &slot);
@@ -370,6 +370,7 @@ void compressed_set_length_for_tests(uint64_t handle, uint16_t len)
     __atomic_add_fetch(&stat_bytes, (uint64_t)will - (uint64_t)was, __ATOMIC_RELAXED);
     s[0] = (uint8_t)len;
     s[1] = (uint8_t)(len >> 8);
+    return (uint16_t)was;
 }
 
 void compressed_damage_for_tests(uint64_t handle)

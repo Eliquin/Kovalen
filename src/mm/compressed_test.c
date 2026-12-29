@@ -656,14 +656,21 @@ KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
                     (h[0] >> 6) == (h[1] >> 6) && (h[1] >> 6) == (h[2] >> 6) &&
                     (h[0] & 63) == 0 && (h[1] & 63) == 1 && (h[2] & 63) == 2;
     int neighbour = -1, big_header = 0, after = -1;
+    bool count_right = false;
     if (laid_out) {
         /* Slot 1's length runs 100 bytes into slot 2; freeing slot 1
          * must leave slot 2 whole. */
         size_t bytes = 0;
         (void)compressed_slot_for_tests(h[1], &bytes);
-        compressed_set_length_for_tests(h[1], (uint16_t)(bytes + 100));
+        struct compressed_stats mid;
+        compressed_get_stats(&mid);
+        uint16_t real = compressed_set_length_for_tests(h[1], (uint16_t)(bytes + 100));
         compressed_free(h[1]);
         h[1] = 0;
+        /* The count lost the real length, not the damaged one (slots 0
+         * and 2 still stored, so it can't hide at zero). */
+        compressed_get_stats(&st_after);
+        count_right = st_after.bytes == mid.bytes - real;
         neighbour = compressed_load(h[2], pg[2]);
         /* The header's slot size made bigger than its class: slot 0 (whose
          * place doesn't move with the size) would load, so only the
@@ -687,6 +694,7 @@ KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
     /* The damage left the byte count right for the tests after this one
      * (the review of K854: it drifted, and could wrap). */
     KCHECK_EQ(st_after.bytes, st_before.bytes);
+    KCHECK(count_right);
 }
 
 /* Review K851-3: securityk and the account service are never compressed;
