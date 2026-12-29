@@ -75,6 +75,7 @@
 struct interrupt_frame;
 struct thread;
 struct shm;
+struct port_charge;
 
 #define USER_IMAGE_START   0x0000000000010000ull  /* lowest address for a program */
 #define USER_MAP_START     0x0000100000000000ull  /* SYS_MEMORY_MAP area          */
@@ -313,6 +314,7 @@ struct process {
      * before it closed, its mapping added after the look). Only agents'
      * programs take it; before memory_lock. */
     struct mutex       agent_map_lock;
+    struct port_charge *port_charge;    /* its queued port messages (port.c) */
     struct list_node   regions;
     struct region_tree region_tree; /* the same regions, by address      */
     /* Set (for good) when its first shared region is added - a shared

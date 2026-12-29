@@ -391,7 +391,7 @@ against the code on wip/debt51 (42f966b); fixes on wip/audit-proc. Verdicts
 | Port queues are uncharged kernel memory (about 2.4 MiB per process) | security (low) | confirmed | K971 fixed: counted per account and agent |
 | An agent's shared memory has no sub-limit within its person's share | security (low) | confirmed (terminals and audio streams: not in an agent's calls, so not affected) | K972 fixed |
 | process_report_threads prints with process_lock held, interrupts off | concurrency (low) | confirmed (diagnostic only) | K973 fixed: copied under the lock, printed after |
-| Two concurrent hand-overs can lift the input barrier in the wrong order | concurrency (low) | confirmed | K974 fixed: decided by the holder now |
+| Two concurrent hand-overs can lift the input barrier in the wrong order | concurrency (low) | confirmed | K974 fixed: decided by the holder now, as one step |
 | su/sudo's "at the keyboard" holds for any terminal window, not only the one in front | security (low) | true | K975 (needs the desktop's window focus in the kernel) |
 | With nobody logged in, power and volume calls are open to every account | security (low) | true but low: logout ends every program of the person (session.c end_all_programs), so only services and programs that ignored the end remain | K976 |
 | The process table (256), threads (256/2048), handles (128, linear scan), spawn arguments (32 / 4 KiB) | maturity | confirmed | K977 |
@@ -417,3 +417,17 @@ is a quarter of its person's share.
 Server lens (K869): K977 (limits sized from RAM, a growable handle table)
 and K978 (per-process locks, a pid index) matter most for a server; K979's
 crash records and accounting next.
+
+### Audit 7: the fresh review of wip/audit-proc (7f42817)
+
+No in-session agent tool was available to start a separate reviewer, so
+the review ran as the `/code-review` skill's forked reviewer on the commit
+(it had not seen the plan). Its first run, on the wrong range, reviewed
+wip/debt51's own 66ec552 instead; those two points are left to that
+branch's owner (listed in the report).
+
+| Claim | Verdict | Action | Test | Fails without the fix |
+|---|---|---|---|---|
+| One program can fill its account's whole queued-message share (128 ports x 64), and then every other program of the person (the desktop, transferk) gets -EAGAIN | true | a count per sending program: at most 1024 queued, and a reserve of 64 past a full share | one_program_cannot_fill_its_accounts_port_share_or_silence_the_rest | see CHANGELOG |
+| K974's check still reads the holder and unbars in two steps, so a stale check can lift the barrier after a newer check kept it | true | the read, decision and unbar under one mutex | by reading (the interleaving can't be forced from a test) | - |
+

@@ -42,6 +42,7 @@ struct port_message {
     uint32_t         size;
     bool             charged;           /* counted against sender_uid and
                                          * sender_agent (port.c, K971)   */
+    struct port_charge *program;        /* and its sender's count, or NULL */
     uint8_t          data[];            /* `size` bytes                  */
 };
 
@@ -53,6 +54,32 @@ struct port_message {
  * (PORT_QUEUE_MAX) still holds first. */
 #define PORT_QUEUED_PER_ACCOUNT 8192u
 #define PORT_QUEUED_PER_AGENT   2048u
+/* And per sending program (fresh review of audit 7): one program may have
+ * at most PORT_QUEUED_PER_PROCESS queued, so it alone can't fill its
+ * account's share; and a program with fewer than PORT_QUEUED_RESERVE
+ * queued may send even when the account's share is full, so a stuck or
+ * hostile app of the person can't silence the desktop's, transferk's or
+ * Settings' requests. Worst case per account: the share plus
+ * PORT_QUEUED_RESERVE for each of its programs (128 x 64), under 5 MiB. */
+#define PORT_QUEUED_PER_PROCESS 1024u
+#define PORT_QUEUED_RESERVE       64u
+
+struct port;
+
+/* A sending program's count of queued messages. The program holds one
+ * reference and each of its queued messages another, so a message that
+ * outlives its sender still finds it (port.c). */
+struct port_charge {
+    uint32_t queued;
+    uint32_t refs;
+};
+/* The program's own reference, when its descriptor is freed (process.c;
+ * safe with interrupts off). */
+void port_charge_release(struct port_charge **holder);
+/* port_send_as with an explicit holder of the sending program's count
+ * (tests; port_send_as uses the current program's own). */
+int port_send_held(struct port *port, const void *data, size_t size, int64_t sender_pid,
+                   uint32_t sender_uid, uint32_t sender_agent, struct port_charge **holder);
 /* How many messages account `uid` (agent: `agent` if non-zero) has
  * waiting in queues now (tests and the stats). */
 uint32_t port_queued_by(uint32_t uid, uint32_t agent);

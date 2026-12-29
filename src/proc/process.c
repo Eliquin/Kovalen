@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "proc/port.h"
 #include "fs/lock.h"
 #include "proc/syscall_input.h"
 #include "net/netaccess.h"
@@ -337,6 +338,7 @@ static void free_process(struct process *p)
         terminal_put(p->terminal);
     security_unprotect(p);      /* S4: no stale "protected" pointer */
     signal_process_free(p);     /* K98: signals still queued for it */
+    port_charge_release(&p->port_charge);  /* its count; messages keep theirs */
     env_free(&p->environment);
     if (p->rgroup != NULL) {    /* its promises were taken back with its memory */
         rgroup_member_leave(p->rgroup);

@@ -1118,3 +1118,64 @@ KTEST(queued_port_messages_are_counted_per_account_and_agent)
     kfree(ports);
     KCHECK_EQ(port_queued_by(uid, 0), 0);
 }
+
+/* Fresh review of audit 7 (K971): one program of a person can't fill its
+ * account's queued-message share alone, and a program within its reserve
+ * may still send when the share is full - one stuck app can't silence the
+ * person's desktop. */
+KTEST(one_program_cannot_fill_its_accounts_port_share_or_silence_the_rest)
+{
+    const size_t count = PORT_QUEUED_PER_ACCOUNT / PORT_QUEUE_MAX + 2;
+    struct port **ports = kzalloc(count * sizeof *ports);
+    KCHECK(ports != NULL);
+    if (ports == NULL)
+        return;
+    bool made = true;
+    for (size_t i = 0; i < count && made; i++)
+        made = (ports[i] = port_create()) != NULL;
+    KCHECK(made);
+    const uint32_t uid = 4101;
+    struct port_charge *hog = NULL, *desktop = NULL;
+    if (made) {
+        /* One program: refused at its own limit, far below the share. */
+        uint32_t sent = 0;
+        int err = 0;
+        for (size_t i = 0; i < count && err == 0; i++)
+            for (uint32_t m = 0; m < PORT_QUEUE_MAX && err == 0; m++)
+                if ((err = port_send_held(ports[i], "h", 1, 5001, uid, 0, &hog)) == 0)
+                    sent++;
+        KCHECK_EQ(err, -EAGAIN);
+        KCHECK_EQ(sent, PORT_QUEUED_PER_PROCESS);
+        /* Fill the rest of the share from programs with no count. */
+        size_t next = PORT_QUEUED_PER_PROCESS / PORT_QUEUE_MAX;
+        err = 0;
+        for (size_t i = next; i < count && err == 0; i++)
+            for (uint32_t m = 0; m < PORT_QUEUE_MAX && err == 0; m++)
+                err = port_send_as(ports[i], "o", 1, 5002, uid, 0, NULL, 0);
+        KCHECK_EQ(err, -EAGAIN);
+        KCHECK_EQ(port_queued_by(uid, 0), PORT_QUEUED_PER_ACCOUNT);
+        /* The desktop (a program with little queued) still gets through,
+         * up to its reserve; then it too waits for the share. */
+        struct port *to = port_create();
+        KCHECK(to != NULL);
+        if (to != NULL) {
+            uint32_t through = 0;
+            err = 0;
+            while (err == 0 && through <= PORT_QUEUED_RESERVE)
+                if ((err = port_send_held(to, "d", 1, 5003, uid, 0, &desktop)) == 0)
+                    through++;
+            KCHECK_EQ(err, -EAGAIN);
+            KCHECK_EQ(through, PORT_QUEUED_RESERVE);
+            kobject_put(&to->object);
+        }
+        /* The programs end before their messages: the counts stay valid
+         * until the last message goes. */
+        port_charge_release(&hog);
+        port_charge_release(&desktop);
+    }
+    for (size_t i = 0; i < count; i++)
+        if (ports[i] != NULL)
+            kobject_put(&ports[i]->object);
+    kfree(ports);
+    KCHECK_EQ(port_queued_by(uid, 0), 0);
+}
