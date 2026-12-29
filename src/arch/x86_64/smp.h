@@ -82,8 +82,10 @@ uint32_t smp_start_others(const char **problem);
 /* The set of CPUs scheduling threads (bit = CPU index). */
 uint64_t smp_online_cpus(void);
 
-/* Ask CPU `index` to look at the run queue now (it may be idling). */
-void smp_kick(uint32_t index);
+/* Ask CPU `index` to look at the run queue now (it may be idling).
+ * False only if the interrupt could not be sent (lapic_send_ipi: the
+ * ICR stayed busy); offline CPUs and this one need none (true). */
+bool smp_kick(uint32_t index);
 
 /*
  * TLB shootdown: make the CPUs in `targets` (this one is ignored) forget

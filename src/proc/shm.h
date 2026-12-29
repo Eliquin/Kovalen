@@ -39,6 +39,7 @@ struct shm {
     size_t         resident;    /* frames taken (atomic)               */
     size_t         committed;   /* the machine's promise: `pages`      */
     uint32_t       owner;       /* the account it is counted against   */
+    uint64_t       serial;      /* its futexes' name (sync/futex.h)    */
 };
 
 /* A new zero-filled object of at least `bytes` (rounded up to pages), with

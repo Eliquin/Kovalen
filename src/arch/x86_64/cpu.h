@@ -108,15 +108,22 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
 #define CR0_NW  (1ul << 29)    /* "not write-through" (only with CD)         */
 #define CR0_CD  (1ul << 30)    /* "cache disable": no new cache line fills   */
 #define CR4_PGE (1ul << 7)     /* global pages                               */
+#define CR4_PCE (1ul << 8)     /* programs may read performance counters
+                                  (rdpmc)                                    */
 #define CR4_OSFXSR     (1ul << 9)   /* OS saves SSE state with fxsave        */
 #define CR4_OSXMMEXCPT (1ul << 10)  /* OS handles SSE exceptions             */
 #define CR4_UMIP (1ul << 11)   /* programs may not read the GDT/IDT/... address
                                   (sgdt, sidt, sldt, smsw, str)              */
+#define CR4_FSGSBASE (1ul << 16) /* programs may set their FS/GS base
+                                  themselves (wrfsbase, wrgsbase)            */
 #define CR4_OSXSAVE (1ul << 18) /* OS saves state with XSAVE: xgetbv,
                                   xsetbv and AVX usable (arch/x86_64/fpu.c) */
 #define CR4_SMEP (1ul << 20)   /* kernel may not EXECUTE user pages          */
 #define CR4_SMAP (1ul << 21)   /* kernel may not ACCESS user pages (unless
                                   it says so with `stac`)                    */
+#define CR4_PKE  (1ul << 22)   /* protection keys for user pages (wrpkru)    */
+#define CR4_CET  (1ul << 23)   /* control-flow enforcement                   */
+#define CR4_PKS  (1ul << 24)   /* protection keys for kernel pages           */
 
 static inline uint64_t read_cr0(void)
 {

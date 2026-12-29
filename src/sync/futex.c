@@ -112,7 +112,37 @@
 struct futex_key {
     const void *object;     /* the address space, or the shared object  */
     uint64_t    offset;     /* the address, or the offset in the object */
+    uint64_t    serial;     /* the shared object's serial (0: private):
+                               another object later at the same address
+                               has another (K868, futex_wake_name)       */
 };
+
+/* Serials for shared objects (futex.h): never 0, never reused. */
+static uint64_t next_serial;
+
+uint64_t futex_object_serial(void)
+{
+    return __atomic_add_fetch(&next_serial, 1, __ATOMIC_RELAXED);
+}
+
+/* A bucket's lead (see the top, K458): a key without its serial, to keep
+ * the bucket in one cache line. Exact all the same: every waiter holds its
+ * key's object, so two waiters with one object pointer are on one live
+ * object - with one serial. */
+struct futex_lead {
+    const void *object;
+    uint64_t    offset;
+};
+
+static bool same_lead(const struct futex_lead *lead, const struct futex_key *key)
+{
+    return lead->object == key->object && lead->offset == key->offset;
+}
+
+static struct futex_lead lead_of(const struct futex_key *key)
+{
+    return (struct futex_lead){ .object = key->object, .offset = key->offset };
+}
 
 /* The key of (space, address), and what must be released afterwards. */
 struct key_holder {
@@ -127,7 +157,7 @@ struct futex_bucket {
     struct list_node waiters;
     uint32_t         length;    /* waiters in the list (lock): the counters */
     uint32_t         lead_count;/* of them, with `lead` (see the top, K458) */
-    struct futex_key lead;      /* some waiter's key (lock); any when empty */
+    struct futex_lead lead;     /* some waiter's key (lock); any when empty */
 } __attribute__((aligned(FUTEX_CACHE_LINE)));
 
 _Static_assert(sizeof(struct futex_bucket) == FUTEX_CACHE_LINE,
@@ -187,9 +217,11 @@ static void key_find(struct address_space *space, uintptr_t address, struct key_
     if (h->kind == FUTEX_KEY_PRIVATE) {
         h->key.object = space;
         h->key.offset = address;
+        h->key.serial = 0;
     } else {
         h->key.object = h->object;
         h->key.offset = offset;
+        h->key.serial = process_futex_key_serial(h->kind, h->object);  /* held: alive */
     }
 }
 
@@ -200,7 +232,7 @@ static void key_release(struct key_holder *h)
 
 static bool same_key(const struct futex_key *a, const struct futex_key *b)
 {
-    return a->object == b->object && a->offset == b->offset;
+    return a->object == b->object && a->offset == b->offset && a->serial == b->serial;
 }
 
 /*
@@ -212,16 +244,16 @@ static bool bucket_has_other(const struct futex_bucket *b, const struct futex_ke
 {
     if (b->length == 0)
         return false;
-    return !same_key(&b->lead, key) || b->length > b->lead_count;
+    return !same_lead(&b->lead, key) || b->length > b->lead_count;
 }
 
 /* w joins b's list (its lock held), keeping the lead's count. */
 static void bucket_add(struct futex_bucket *b, struct futex_waiter *w)
 {
     if (b->length == 0) {
-        b->lead = w->key;
+        b->lead = lead_of(&w->key);
         b->lead_count = 1;
-    } else if (same_key(&b->lead, &w->key)) {
+    } else if (same_lead(&b->lead, &w->key)) {
         b->lead_count++;
     }
     list_push_back(&b->waiters, &w->node);
@@ -235,10 +267,10 @@ static void lead_elect(struct futex_bucket *b)
 {
     const struct futex_waiter *first =
         list_entry(b->waiters.next, struct futex_waiter, node);
-    b->lead = first->key;
+    b->lead = lead_of(&first->key);
     uint32_t n = 0;
     for (struct list_node *node = b->waiters.next; node != &b->waiters; node = node->next)
-        if (same_key(&list_entry(node, struct futex_waiter, node)->key, &b->lead))
+        if (same_lead(&b->lead, &list_entry(node, struct futex_waiter, node)->key))
             n++;
     b->lead_count = n;
 }
@@ -248,7 +280,7 @@ static void bucket_remove(struct futex_bucket *b, struct futex_waiter *w)
 {
     list_remove(&w->node);
     b->length--;
-    if (same_key(&b->lead, &w->key)) {
+    if (same_lead(&b->lead, &w->key)) {
         b->lead_count--;
         if (b->lead_count == 0 && b->length > 0)
             lead_elect(b);
@@ -298,7 +330,7 @@ int futex_collision_model(const int *ops, size_t n)
         uint32_t length = 0, lead = 0;
         for (struct list_node *node = b.waiters.next; node != &b.waiters; node = node->next) {
             length++;
-            if (same_key(&list_entry(node, struct futex_waiter, node)->key, &b.lead))
+            if (same_lead(&b.lead, &list_entry(node, struct futex_waiter, node)->key))
                 lead++;
         }
         if (length != b.length || (length > 0 && (lead != b.lead_count || lead == 0)))
@@ -446,6 +478,7 @@ int futex_name_of(struct address_space *space, uintptr_t address, struct futex_n
 {
     out->object = NULL;
     out->offset = 0;
+    out->serial = 0;
     out->shared = false;
     if (!address_ok(address))
         return -EINVAL;
@@ -454,6 +487,7 @@ int futex_name_of(struct address_space *space, uintptr_t address, struct futex_n
     if (holder.kind != FUTEX_KEY_PRIVATE) {
         out->object = holder.key.object;
         out->offset = holder.key.offset;
+        out->serial = holder.key.serial;
         out->shared = true;
     }
     key_release(&holder);               /* the name keeps no reference (futex.h) */
@@ -464,7 +498,8 @@ int futex_wake_name(const struct futex_name *name, uint32_t count)
 {
     if (!name->shared)
         return 0;
-    struct futex_key key = { .object = name->object, .offset = name->offset };
+    struct futex_key key = { .object = name->object, .offset = name->offset,
+                             .serial = name->serial };
     struct futex_bucket *b = bucket_for(&key);
     uint64_t flags = spin_lock_irqsave(&b->lock);
     int woken = wake_locked(b, &key, count, FUTEX_BITSET_ALL);

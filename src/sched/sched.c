@@ -509,6 +509,48 @@ static void charge_level(struct run_queue *rq, const struct thread *t, uint64_t 
     rq->level_pass[level] += charge ? charge : 1;
 }
 
+/*
+ * Tell CPU `index` (not this one) that a switch is due: its need_resched,
+ * and an interrupt so it acts now. If need_resched was set already, the
+ * interrupt is skipped (K868): whoever set it sent one that has not been
+ * taken yet (the CPU clears the flag only in schedule_locked, under its
+ * queue's lock, and then looks at the queue afresh), or the CPU set it
+ * itself and switches at the end of its interrupt or at preempt_enable.
+ * Either way it will look at its queue after this - a second interrupt
+ * only cost it an entry and an exit. Counted: sched_stats.kicks_saved.
+ * Unless the interrupt that went with the flag could not be sent (the
+ * sender's ICR stayed busy, lapic_send_ipi): then the CPU owes one
+ * (kick_owed), and the next kick sends it - otherwise an idle CPU with
+ * its tick stopped could sleep on with the flag set, every later kick
+ * skipped. Two kickers at once send two at worst; an owed kick stays
+ * owed until one gets through.
+ */
+static uint64_t kicks_saved;
+
+static void kick_to_switch(struct cpu *c, uint32_t index)
+{
+    if (__atomic_exchange_n(&c->need_resched, 1, __ATOMIC_ACQ_REL) != 0 &&
+        __atomic_load_n(&c->kick_owed, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_add_fetch(&kicks_saved, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&c->kick_owed, 0, __ATOMIC_RELAXED);
+    if (!smp_kick(index))
+        __atomic_store_n(&c->kick_owed, 1, __ATOMIC_RELEASE);
+}
+
+uint64_t sched_kicks_saved(void)
+{
+    return __atomic_load_n(&kicks_saved, __ATOMIC_RELAXED);
+}
+
+void sched_test_kick_to_switch(uint32_t index)
+{
+    struct cpu *c = cpu_at(index);
+    KASSERT(c != NULL && index != this_cpu_index());
+    kick_to_switch(c, index);
+}
+
 /* `t` was just put on rq's queue: make its CPU notice (rq locked). A CPU
  * that idles is woken; one that runs a lower level is told to switch now
  * rather than at the end of its slice (the switch still goes through the
@@ -533,8 +575,7 @@ static void notify_cpu(struct run_queue *rq, const struct thread *t)
         this_cpu_set_need_resched(true);    /* at the end of the interrupt, or soon */
         return;
     }
-    __atomic_store_n(&c->need_resched, 1, __ATOMIC_RELEASE);
-    smp_kick(rq->index);
+    kick_to_switch(c, rq->index);
 }
 
 /* Put READY thread `t`, in no queue, on CPU `target`'s queue. */
@@ -1111,8 +1152,7 @@ static void wake_tickless_helper(uint32_t me)
     struct cpu *c = cpu_at(target);
     if (c == NULL || !timer_tick_stopped(target))
         return;                         /* its own tick will look */
-    __atomic_store_n(&c->need_resched, 1, __ATOMIC_RELEASE);
-    smp_kick(target);
+    kick_to_switch(c, target);
 }
 
 /*

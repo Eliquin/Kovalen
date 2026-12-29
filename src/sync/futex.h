@@ -61,16 +61,20 @@ int futex_wake(struct address_space *space, uintptr_t address, uint32_t count);
  * The name holds NO reference: the object's pointer is only compared,
  * never followed. While a sleeper waits on the futex its own key holds
  * the object, so the name is exact whenever there is someone to wake. If
- * every user let go and the object was freed, another object could come
- * to live at the same address, and futex_wake_name could wake one of its
- * sleepers at the same offset once: a spurious wake-up, which a futex
- * waiter must expect anyway (it checks its word and waits again).
+ * every user let go and the object was freed, another object can come to
+ * live at the same address - but it has another SERIAL (each shared
+ * memory object and file cache gets one when it is made, never reused),
+ * and the serial is part of the name and of every sleeper's key, so the
+ * wake can't reach a stranger's sleeper (K868; it could, once, before).
  */
 struct futex_name {
     const void *object;
     uint64_t    offset;
+    uint64_t    serial;
     bool        shared;
 };
+/* A new serial for a shared object (shm.c, page_cache.c): never 0. */
+uint64_t futex_object_serial(void);
 /* The name of the futex at `address` in `space` now. Only for the
  * calling program's own space (a shared word is known only there);
  * otherwise, or for private memory, shared is false. -EINVAL as

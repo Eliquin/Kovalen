@@ -226,9 +226,10 @@ void ap_main(struct cpu *c)
 }
 
 /* Memory for one more CPU: its struct, its start-up stack (which becomes
- * its idle thread's stack) and its three emergency stacks, each behind a
- * guard page (vmm_alloc). Nothing is freed on failure: a CPU we can't set
- * up is simply not used, and the memory is a few pages. */
+ * its idle thread's stack), its three emergency stacks and its second NMI
+ * stack, each behind a guard page (vmm_alloc). Nothing is freed on
+ * failure: a CPU we can't set up is simply not used, and the memory is a
+ * few pages. */
 static struct cpu *prepare_cpu(uint32_t index, uint32_t apic_id)
 {
     size_t struct_pages = (sizeof(struct cpu) + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -244,11 +245,15 @@ static struct cpu *prepare_cpu(uint32_t index, uint32_t apic_id)
         return NULL;
     c->boot_stack_top = (uint64_t)(c->boot_stack + c->boot_stack_pages * PAGE_SIZE);
     for (int i = 0; i < 3; i++) {
-        uint8_t *ist = vmm_alloc(IST_STACK_SIZE / PAGE_SIZE, VMM_WRITE);
+        uint8_t *ist = gdt_alloc_ist_stack();
         if (ist == NULL)
             return NULL;
         c->ist_tops[i] = (uint64_t)(ist + IST_STACK_SIZE);
     }
+    uint8_t *nested = gdt_alloc_ist_stack();    /* the second NMI stack */
+    if (nested == NULL)
+        return NULL;
+    c->nmi_nested_top = (uint64_t)(nested + IST_STACK_SIZE);
     return c;
 }
 
@@ -405,12 +410,12 @@ void smp_cpu_online(struct cpu *c)
 
 /* ------------------------------------------------------ the IPI vectors -- */
 
-void smp_kick(uint32_t index)
+bool smp_kick(uint32_t index)
 {
     struct cpu *c = cpu_at(index);
     if (c == NULL || !c->online || index == this_cpu_index())
-        return;
-    lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
+        return true;
+    return lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
 }
 
 void smp_timer_interrupt(const struct interrupt_frame *frame)
@@ -526,8 +531,13 @@ static void post_and_wait(uint64_t targets)
 {
     __atomic_store_n(&smp_requests_pending, targets, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < MAX_CPUS; i++) {
-        if (targets & (1ull << i))
-            lapic_send_ipi(cpu_at(i)->apic_id, VECTOR_TLB_SHOOTDOWN);
+        /* Not sent (this CPU's APIC never finished its last IPI, K876):
+         * no answer can come, and waiting would only end in the panic
+         * below naming the wrong cause. */
+        if ((targets & (1ull << i)) &&
+            !lapic_send_ipi(cpu_at(i)->apic_id, VECTOR_TLB_SHOOTDOWN) && !panic_in_progress())
+            panic("TLB shootdown: this CPU's local APIC never finished sending its last "
+                  "interrupt (CPU %u not asked)", i);
     }
     uint64_t spins = 0;
     uint64_t pending;

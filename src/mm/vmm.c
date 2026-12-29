@@ -355,6 +355,22 @@ static void table_free(struct address_space *owner, phys_addr_t pa, bool user)
     pmm_free_page(pa);
 }
 
+/* table_free in two halves, for a batched unmap (K843): the space's
+ * charge at the unmap (the space is alive then), the page itself - and
+ * the counts that call it a table - after the batch's flush. */
+static void table_uncharge(struct address_space *owner)
+{
+    if (owner->account != NULL)
+        owner->account->uncharge(owner->account, 1);
+}
+
+static void user_table_release(phys_addr_t pa)
+{
+    __atomic_sub_fetch(&table_pages, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&user_table_pages, 1, __ATOMIC_RELAXED);
+    pmm_free_page(pa);
+}
+
 void vmm_space_set_account(struct address_space *space, struct vmm_table_account *account)
 {
     KASSERT(space != NULL && space != &kernel_space && space->account == NULL);
@@ -905,13 +921,23 @@ int vmm_unmap_if_batched(struct address_space *space, uintptr_t va, phys_addr_t 
 {
     if (!user_page_request_ok(space, va))
         return -EINVAL;
+    /* Room for the (up to) three tables this unmap may empty. */
+    if (batch->table_count > VMM_BATCH_TABLES - 3)
+        vmm_unmap_batch_flush(batch);
     int err = -ENOENT;
+    int empty_count = 0;
     uint64_t lock_flags = spin_lock_irqsave(&space->lock);
     uint64_t *pte = user_pte(space, va);
     if (pte != NULL && (*pte & PTE_ADDRESS_MASK) == expected) {
         uint64_t old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
         if (dirty_out != NULL)
             *dirty_out = (old & PTE_DIRTY) != 0;
+        /* Tables left empty come out of the tree now (nobody walks into
+         * them again: a fault there makes new ones); a CPU may still hold
+         * a cached walk through them, so their pages wait for the flush
+         * (K843). */
+        empty_count = unlink_empty_tables(space, va, &batch->tables[batch->table_count]);
+        batch->table_count += (size_t)empty_count;
         /* As tlb_invalidate_range: the cleared entry is visible before the
          * set is read; a CPU that loads the space later sees it cleared. */
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -920,6 +946,8 @@ int vmm_unmap_if_batched(struct address_space *space, uintptr_t va, phys_addr_t 
         err = 0;
     }
     spin_unlock_irqrestore(&space->lock, lock_flags);
+    for (int i = 0; i < empty_count; i++)
+        table_uncharge(space);
     return err;
 }
 
@@ -936,12 +964,19 @@ void vmm_unmap_batch_flush(struct vmm_unmap_batch *batch)
     uint64_t me = 1ull << this_cpu_index();
     if (batch->cpus & me)
         tlb_flush_local_everything();
+    /* Freed tables: a CPU asleep with the space still loaded may walk
+     * them speculatively, so it is interrupted too, not left a note
+     * (tlb.h, LAZY CPUS). */
     if (smp_active() && (batch->cpus & ~me) != 0)
         smp_tlb_shootdown(batch->cpus & ~me, 0, TLB_FULL_FLUSH_PAGES + 1,
-                          TLB_CAUSE_USER_UNMAP, false);
+                          TLB_CAUSE_USER_UNMAP, batch->table_count > 0);
     else
         tlb_count(TLB_CAUSE_USER_UNMAP, 0, 0, 0, 0);
     irq_restore(flags);
+    /* Every CPU has forgotten them: the emptied tables go (K843). */
+    for (size_t i = 0; i < batch->table_count; i++)
+        user_table_release(batch->tables[i]);
+    batch->table_count = 0;
     batch->cpus = 0;
     batch->pages = 0;
 }

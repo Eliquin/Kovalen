@@ -12,6 +12,10 @@
 void user_mode_init(void);
 /* The same for each further CPU, after the boot CPU's user_mode_init(). */
 void user_mode_init_cpu(void);
+/* Clear the CR4 bits Kovalen doesn't use but firmware may have left on
+ * (FSGSBASE, PCE, PKE, PKS, CET; K876) on this CPU, and note its CR4.
+ * Both init calls do it; the tests call it again. */
+void user_mode_drop_unused_cr4(void);
 
 /* Which protections the CPU offers (for `info` and the boot log). */
 bool cpu_has_smep(void);

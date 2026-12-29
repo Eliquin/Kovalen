@@ -404,3 +404,15 @@ KTEST(a_suspended_program_uses_no_cpu_and_a_kill_still_ends_it)
     KCHECK_EQ(process_kill(p), 0);
     KCHECK_EQ(finish(p, 10000), EXIT_KILLED);
 }
+
+/* K868: the clear-ID wake of a thread whose word's shared object was
+ * freed meanwhile never reaches a sleeper on another object that came to
+ * live at the same kernel address: the futex name carries the object's
+ * serial (threadtest clearidstranger has the details). */
+KTEST(a_clear_id_wake_never_reaches_a_stranger_on_a_reused_object)
+{
+    const char *argv[] = { "threadtest", "clearidstranger" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 2, &user), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+}
