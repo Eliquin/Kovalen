@@ -73,7 +73,8 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_ETHERNET]   = 0xFF2A7BB8, [ICON_DEVICES]   = 0xFF5E6AD2,
         [ICON_STARTUP]    = 0xFFD98A2B, [ICON_SOFTWARE]  = 0xFF3A8F7C,
         [ICON_HARDWARE]   = 0xFF5A6B78, [ICON_FIREWALL]  = 0xFFC2502E,
-        [ICON_CAMERA]     = 0xFF4F5B66,
+        [ICON_CAMERA]     = 0xFF4F5B66, [ICON_CLIPBOARD] = 0xFFB8842E,
+        [ICON_TRASH]      = 0xFF6B7178,
     };
     if ((unsigned)kind >= ICON_COUNT)
         return;
@@ -339,6 +340,28 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         gfx_fill_round_rect(s, gfx_rect_make((int32_t)PX(7.5), (int32_t)PY(4.5), (int32_t)U(5),
                                              (int32_t)U(2.4)), (int32_t)U(0.8), white);
         gfx_draw_circle(s, PX(10), PY(11), U(2.6), U(1.3), white);
+        break;
+    case ICON_CLIPBOARD:
+        /* A clipboard: the board, its clip at the top, two lines. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(5), (int32_t)PY(5), (int32_t)U(10),
+                                             (int32_t)U(11.5)),
+                            (int32_t)U(1.3), (int32_t)(U(1.2) + 0.5f), white);
+        gfx_fill_round_rect(s, gfx_rect_make((int32_t)PX(7.5), (int32_t)PY(3.5), (int32_t)U(5),
+                                             (int32_t)U(3)), (int32_t)U(0.8), white);
+        LINE(7.5, 10, 12.5, 10, 1.2);
+        LINE(7.5, 13, 11, 13, 1.2);
+        break;
+    case ICON_TRASH:
+        /* A bin: its lid with a handle, the body narrowing, two ribs. */
+        LINE(5, 6.5, 15, 6.5, 1.4);
+        LINE(8.5, 6.5, 8.5, 4.8, 1.2);
+        LINE(8.5, 4.8, 11.5, 4.8, 1.2);
+        LINE(11.5, 4.8, 11.5, 6.5, 1.2);
+        LINE(6.3, 6.5, 7.2, 15.5, 1.3);
+        LINE(13.7, 6.5, 12.8, 15.5, 1.3);
+        LINE(7.2, 15.5, 12.8, 15.5, 1.3);
+        LINE(8.9, 9, 9.1, 13.5, 1.0);
+        LINE(11.1, 9, 10.9, 13.5, 1.0);
         break;
     case ICON_COUNT:
         break;

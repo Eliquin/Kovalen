@@ -360,7 +360,7 @@ static void view(kui_ui *ui)
         strlcpy(volume_kind, "Samples scaled by the kernel", sizeof volume_kind);
     uint64_t bytes_per_second = (uint64_t)AUDIO_SAMPLE_RATE * AUDIO_FRAME_BYTES;
     format_duration(info.played_bytes * 1000 / bytes_per_second, played, sizeof played);
-    format_size(info.buffer_bytes, buffer, sizeof buffer);
+    size_words(info.buffer_bytes, buffer, sizeof buffer);
     const char *const labels[] = { "Output device", "Plays through", "Format",
                                    "Volume control", "Buffer", "Played since start-up" };
     const char *const values[] = { info.name[0] ? info.name : "Unknown",

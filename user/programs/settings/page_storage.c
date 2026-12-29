@@ -218,14 +218,14 @@ static void view_keep(kui_ui *ui)
     const char *button = NULL;
     switch (keep.state) {
     case DISK_KEEP_FREE:
-        format_size(keep.free_sectors * 512, size_text, sizeof size_text);
+        size_words(keep.free_sectors * 512, size_text, sizeof size_text);
         strlcpy(line, "Not kept: everything is gone when Kovalen restarts", sizeof line);
         snprintf(detail, sizeof detail, "%s free on %.*s after Kovalen's own partitions, for "
                  "an encrypted space", size_text, (int)sizeof keep.disk, keep.disk);
         button = "Set up...";
         break;
     case DISK_KEEP_EXISTING:
-        format_size(keep.existing_sectors * 512, size_text, sizeof size_text);
+        size_words(keep.existing_sectors * 512, size_text, sizeof size_text);
         strlcpy(line, (keep.flags & DISK_KEEP_UNFINISHED)
                 ? "A setup was cut short" : "Not kept: everything is gone when Kovalen restarts",
                 sizeof line);
@@ -285,7 +285,7 @@ static void view_volume(kui_ui *ui, const struct volume *v)
         snprintf(detail + n, sizeof detail - n, ". Also at %s", v->also);
 
     char size_text[32], used_text[32], free_text[32], value[64], line[96];
-    format_size(f->total_bytes, size_text, sizeof size_text);
+    size_words(f->total_bytes, size_text, sizeof size_text);
     part_card_open(ui, v->path);
     if (f->read_only || f->total_bytes == 0) {
         snprintf(value, sizeof value, f->total_bytes > 0 ? "%s, nothing can be added"
@@ -293,8 +293,8 @@ static void view_volume(kui_ui *ui, const struct volume *v)
         part_value(ui, describe(v), detail, value);
     } else {
         uint64_t free = f->free_bytes > f->total_bytes ? f->total_bytes : f->free_bytes;
-        format_size(f->total_bytes - free, used_text, sizeof used_text);
-        format_size(free, free_text, sizeof free_text);
+        size_words(f->total_bytes - free, used_text, sizeof used_text);
+        size_words(free, free_text, sizeof free_text);
         snprintf(value, sizeof value, "%s free", free_text);
         part_value(ui, describe(v), detail, value);
         uint32_t permille = usage_permille(f->total_bytes, f->free_bytes);

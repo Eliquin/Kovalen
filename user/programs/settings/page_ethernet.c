@@ -63,7 +63,7 @@ static void traffic_text(uint64_t packets, uint64_t bytes, char *out, size_t siz
 {
     char count[32], amount[32];
     format_count(packets, count, sizeof count);
-    format_size(bytes, amount, sizeof amount);
+    size_words(bytes, amount, sizeof amount);
     snprintf(out, size, "%s packets, %s", count, amount);
 }
 

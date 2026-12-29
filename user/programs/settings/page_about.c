@@ -25,6 +25,20 @@
  *   this start        SYS_HWINFO's HWINFO_SYSTEM (version 3): Secure Boot
  *                     as the firmware said, the kernel's own check of the
  *                     boot files, and the boot menu entry's options
+ *   installed         when "Keep your files on this stick" set this stick
+ *                     up - Kovalen's install: the creation time of the
+ *                     encrypted volume's root (/vault, ext4, label
+ *                     "Kovalen"), which ext4_mkfs stamps from the clock
+ *                     when it makes it. Nothing new is written for it.
+ *                     Without that volume, or made while the clock wasn't
+ *                     known: "Not recorded", never a guess
+ *   Kovalen name      the person's name for their Kovalen ([about] name in
+ *                     the system settings; system_name_check has the
+ *                     rule), typed and saved on this page; shown in its
+ *                     hero, in Copy Details and in the desktop's About
+ *                     box. It is the account's, as /config is: a name for
+ *                     the whole computer (the login screen, the network)
+ *                     needs a root-owned store (PLAN.md K885)
  *
  *   third-party       /res/licenses/INDEX.txt (tools/make_licenses.sh, PLAN.md
  *   licences          K259), read on each visit: one row per part, its
@@ -38,17 +52,24 @@
  */
 #include "settingsapp.h"
 #include "clipboard.h"
+#include "calendar.h"
 
-enum { ID_COPY = 1, ID_LICENCE, ID_OPEN };
+enum { ID_COPY = 1, ID_LICENCE, ID_OPEN, ID_NAME_TEXT, ID_NAME_SAVE };
+
+/* What is in the name box, while it differs from the saved name. */
+static char name_typed[SYSTEM_NAME_MAX * 2 + 1];
+static bool name_editing;
 
 /* The details table: labels fixed, values composed. */
 enum {
-    ROW_VERSION, ROW_KERNEL, ROW_MACHINE, ROW_PROCESSOR, ROW_CORES, ROW_MEMORY, ROW_SCREEN,
-    ROW_DISKS, ROW_NETWORK, ROW_SOUND, ROW_UPTIME, ROW_PROGRAMS, ROW_LOG, ROW_COUNT
+    ROW_NAME, ROW_VERSION, ROW_KERNEL, ROW_INSTALLED, ROW_MACHINE, ROW_PROCESSOR, ROW_CORES,
+    ROW_MEMORY, ROW_SCREEN, ROW_DISKS, ROW_NETWORK, ROW_SOUND, ROW_UPTIME, ROW_PROGRAMS,
+    ROW_LOG, ROW_COUNT
 };
 static const char *const labels[ROW_COUNT] = {
-    "Kernel", "Built", "Machine", "Processor", "Processor cores", "Memory", "Screen",
-    "Disks", "Network adapter", "Sound device", "Running for", "Programs", "Kernel log",
+    "Kovalen name", "Kernel", "Built", "Installed", "Machine", "Processor", "Processor cores",
+    "Memory", "Screen", "Disks", "Network adapter", "Sound device", "Running for", "Programs",
+    "Kernel log",
 };
 #define VALUE_MAX 96
 static char values[ROW_COUNT][VALUE_MAX];
@@ -114,7 +135,7 @@ static void compose_disks(char *out, size_t size)
     for (long i = 0; i < n; i++)
         total += disks[i].sectors * (disks[i].sector_size ? disks[i].sector_size : 512);
     char amount[32];
-    format_size(total, amount, sizeof amount);
+    size_words(total, amount, sizeof amount);
     disks[0].name[DISK_NAME_MAX - 1] = '\0';
     if (n == 1)
         snprintf(out, size, "1 disk, %s (%s)", amount, disks[0].name);
@@ -161,6 +182,34 @@ static const char *info_value(const char *known)
     }
 }
 
+/* When this stick was set up to keep files (the header says why that is
+ * the install), in the person's date format. */
+#define VAULT_FOLDER "/vault"           /* session/vault.h VAULT_PATH        */
+#define VAULT_LABEL  "Kovalen"          /* what vault_setup formats it as    */
+void about_installed_words(char *out, size_t size)
+{
+    struct fs_info fi;
+    memset(&fi, 0, sizeof fi);
+    struct file_info info;
+    if (fs_info(VAULT_FOLDER, &fi) < 0 ||
+        strncmp(fi.type, "ext4", sizeof fi.type) != 0 ||
+        strncmp(fi.label, VAULT_LABEL, sizeof fi.label) != 0 ||
+        file_stat(VAULT_FOLDER, &info) < 0) {
+        strlcpy(out, "Not recorded (this stick doesn't keep files)", size);
+        return;
+    }
+    if (info.created <= 0) {
+        strlcpy(out, "Not recorded (the clock wasn't known when it was set up)", size);
+        return;
+    }
+    struct date_time dt;
+    time_from_unix(info.created, &dt);
+    struct system_prefs p;
+    app_system_prefs(&p);
+    system_date_text(out, size, p.date_format, NULL, dt.year, dt.month, dt.day,
+                     cal_month_name(dt.month), true);
+}
+
 /* Every value, now. True if any of them changed. */
 static bool compose(void)
 {
@@ -168,6 +217,11 @@ static bool compose(void)
     memset(fresh, 0, sizeof fresh);     /* compared whole, below */
     /* The kernel's name ("Helium-166": an element, then the number of
      * commits - PLAN.md, "Versioning") and when it was built. */
+    struct system_prefs prefs;
+    app_system_prefs(&prefs);
+    strlcpy(fresh[ROW_NAME], prefs.name[0] != '\0' ? prefs.name : "None (it is called Kovalen)",
+            VALUE_MAX);
+    about_installed_words(fresh[ROW_INSTALLED], VALUE_MAX);
     strlcpy(fresh[ROW_VERSION], info_value(kernel_version), VALUE_MAX);
     strlcpy(fresh[ROW_KERNEL], info_value(build_date), VALUE_MAX);
     strlcpy(fresh[ROW_MACHINE], info_value(machine), VALUE_MAX);
@@ -183,8 +237,8 @@ static bool compose(void)
     struct system_info sys;
     if (system_info(&sys) == 0) {
         char total[32], available[32];
-        format_size(sys.ram_managed, total, sizeof total);
-        format_size(sys.ram_available, available, sizeof available);
+        size_words(sys.ram_managed, total, sizeof total);
+        size_words(sys.ram_available, available, sizeof available);
         snprintf(fresh[ROW_MEMORY], VALUE_MAX, "%s (%s free)", total, available);
         snprintf(fresh[ROW_PROGRAMS], VALUE_MAX, "%u running", sys.processes);
         if (sys.log_warnings + sys.log_failures == 0)
@@ -454,8 +508,33 @@ static void rows(kui_ui *ui, const char *key, const int *which, int count)
     part_close(ui);
 }
 
+static void view_name(kui_ui *ui, const struct system_prefs *p)
+{
+    part_heading(ui, "Name");
+    part_card_open_flags(ui, "name", KUI_PERSON_ONLY);
+    part_row_open(ui, "Kovalen name", "Your name for this Kovalen: up to 32 letters");
+    const char *shown = name_editing ? name_typed : p->name;
+    kui_field(ui, shown, .key = kui_key("ctl"), .name = "Kovalen name",
+                .width = KUI_FIXED(220), .msg = PM(ID_NAME_TEXT));
+    char check[SYSTEM_NAME_MAX + 1];
+    bool ok = system_name_check(shown, check) == NULL;
+    kui_button(ui, "Save", .key = kui_key("save"), .msg = PM(ID_NAME_SAVE),
+               .name = "Save the Kovalen name",
+               .flags = name_editing && ok && strcmp(check, p->name) != 0 ? 0 : KUI_DISABLED);
+    part_close(ui);
+    if (name_editing && !ok) {
+        part_line(ui);
+        part_status(ui, system_name_check(shown, check), DOT_WARNING);
+    }
+    part_close(ui);
+    part_note(ui, "Shown here and in the desktop's About box, and copied with the details. "
+                  "It is yours: another account names its Kovalen itself.");
+}
+
 static void view_about(kui_ui *ui)
 {
+    struct system_prefs prefs;
+    app_system_prefs(&prefs);
     char version_line[80];
     if (info_state == INFO_KNOWN && kernel_version[0] != '\0')
         snprintf(version_line, sizeof version_line, "Kernel %s, x86-64", kernel_version);
@@ -468,7 +547,10 @@ static void view_about(kui_ui *ui)
         kui_custom(ui, .painter = &logo_painter, .width = KUI_FIXED(72),
                    .height = KUI_FIXED(72), .name = "Kovalen");
         kui_column(ui, .width = KUI_GROW, .gap = 4) {
-            kui_text(ui, OS_NAME, .font = KUI_FONT(KUI_F_DISPLAY));
+            kui_text(ui, prefs.name[0] != '\0' ? prefs.name : OS_NAME,
+                     .font = KUI_FONT(KUI_F_DISPLAY));
+            if (prefs.name[0] != '\0')
+                kui_text(ui, OS_NAME, .color = KUI_TOKEN(KUI_C_TEXT_2));
             kui_text(ui, version_line, .color = KUI_TOKEN(KUI_C_TEXT_2));
             kui_text(ui, "An operating system for people and AI, written from the kernel up.",
                      .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3),
@@ -477,6 +559,7 @@ static void view_about(kui_ui *ui)
         kui_button(ui, "Copy Details", .key = kui_key("copy"), .msg = PM(ID_COPY),
                    .name = "Copy the details to the clipboard");
     }
+    view_name(ui, &prefs);
     part_heading(ui, "At a glance");
     static const int glance[] = { ROW_PROCESSOR, ROW_MEMORY, ROW_SCREEN, ROW_UPTIME };
     rows(ui, "glance", glance, 4);
@@ -494,9 +577,11 @@ static void view_about(kui_ui *ui)
 static void view_software(kui_ui *ui)
 {
     part_heading(ui, "Kovalen");
-    static const int which[] = { ROW_VERSION, ROW_KERNEL, ROW_UPTIME, ROW_PROGRAMS, ROW_LOG };
-    rows(ui, "kernel", which, 5);
-    part_note(ui, "The kernel's name is an element and the number of changes it has had. In "
+    static const int which[] = { ROW_VERSION, ROW_KERNEL, ROW_INSTALLED, ROW_UPTIME,
+                                 ROW_PROGRAMS, ROW_LOG };
+    rows(ui, "kernel", which, 6);
+    part_note(ui, "The kernel's name is an element and the number of changes it has had. "
+                  "Installed is when Keep files set this stick up to keep your files. In "
                   "the Terminal, 'info' and 'log problems' tell more.");
 
     /* How this start was checked. */
@@ -575,9 +660,41 @@ static void copy_details(void)
         app_toast(false, "The details are on the clipboard.");
 }
 
+static void save_name(void)
+{
+    struct system_prefs p;
+    app_system_prefs(&p);
+    char name[SYSTEM_NAME_MAX + 1];
+    const char *why = system_name_check(name_typed, name);
+    if (why != NULL) {
+        app_toast(true, "That name can't be used: %s", why);
+        return;
+    }
+    memcpy(p.name, name, sizeof p.name);
+    if (app_save_system(&p)) {
+        name_editing = false;
+        compose();
+        app_toast(false, name[0] != '\0' ? "Your Kovalen is called \"%s\" now."
+                                         : "The name is cleared: it is called Kovalen.", name);
+    }
+}
+
 static void update(int id, int value, const struct kui_msg *m)
 {
-    (void)m;
+    if (id == ID_NAME_TEXT) {
+        if (m == NULL)
+            return;
+        if (!part_text(m, name_typed, sizeof name_typed))
+            name_typed[sizeof name_typed - 1] = '\0';   /* cut: the check says too long */
+        name_editing = true;
+        if (m->value == KUI_EDIT_SUBMIT)
+            save_name();
+        return;
+    }
+    if (id == ID_NAME_SAVE) {
+        save_name();
+        return;
+    }
     if (id == ID_COPY)
         copy_details();
     else if (id == ID_LICENCE)
@@ -591,7 +708,8 @@ const struct page page_about = {
     .key = "about",
     .aliases = "system|info",
     .keywords = "Copy Details|At a glance|Software|Hardware|Version=Software|"
-                "System=At a glance",
+                "System=At a glance|Kovalen name|Computer name=Kovalen name|"
+                "Rename=Kovalen name|Name=Kovalen name",
     .icon = ICON_ABOUT,
     .enter = enter,
     .view = view_about,
@@ -604,7 +722,8 @@ const struct page page_software = {
     .name = "Software",
     .key = "about/software",
     .aliases = "software|licences|licenses",
-    .keywords = "Kernel|Version=Kernel|Built|Build=Built|Running for|Uptime=Running for|"
+    .keywords = "Kernel|Version=Kernel|Built|Build=Built|Installed|Install date=Installed|"
+                "Running for|Uptime=Running for|"
                 "Programs|Kernel log|Secure Boot|Boot options|Boot files|Boot policy|"
                 "This start|Third-party licences|Licences=Third-party licences|"
                 "Licenses=Third-party licences|Open source=Third-party licences|"

@@ -78,7 +78,7 @@ static void clipboard_text(char *out, size_t size)
     for (uint32_t i = 0; i <= CLIPBOARD_FORMATS; i++)
         if (clip.formats & (1u << i))
             total += clip.size[i];
-    format_size(total, amount, sizeof amount);
+    size_words(total, amount, sizeof amount);
     snprintf(out, size, "%s%s (%s)",
              (clip.formats & (1u << CLIPBOARD_FILES)) ? "Files" : "Text",
              (clip.flags & CLIPBOARD_CUT) ? ", to be moved" : "", amount);
