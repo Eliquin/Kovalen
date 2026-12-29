@@ -164,6 +164,26 @@ size_t process_memory_limit_pages(void);
  */
 #define PROCESS_MAX_THREADS        256
 #define THREADS_MAX_TOTAL          2048
+/*
+ * Per account (K861). One person's account - its programs and its
+ * agents' (they run as it) - may hold at most half the processes and half
+ * the threads, so one account can't starve another; and the people's
+ * accounts together never take the last PROCESS_RESERVE processes and
+ * THREADS_RESERVE threads, which stay for root and the system accounts
+ * (the services initk starts again, the login screen as nobody). Root
+ * and the system accounts (uids below ACCOUNT_SVC_PEOPLE_FIRST, and
+ * nobody) have no limit of their own. -EAGAIN past a limit, as at the
+ * system's.
+ */
+#define ACCOUNT_PROCESS_MAX        (PROCESS_MAX_TOTAL / 2)          /* 128 */
+#define ACCOUNT_THREADS_MAX        (THREADS_MAX_TOTAL / 2)          /* 1024 */
+#define PROCESS_RESERVE            32
+#define THREADS_RESERVE            256
+/* Within its person's share, one agent's programs (K889 review): at most
+ * a quarter of the account's, so a looping agent leaves its person room
+ * for the desktop, the session and their restarts. */
+#define AGENT_PROCESS_MAX          (ACCOUNT_PROCESS_MAX / 4)        /* 32 */
+#define AGENT_THREADS_MAX          (ACCOUNT_THREADS_MAX / 4)        /* 256 */
 
 enum process_state {
     PROCESS_ALIVE,
@@ -254,6 +274,9 @@ struct process {
      * yet, the first one included. Protected by the process lock. */
     struct list_node   threads;
     uint32_t           thread_count;    /* entries in `threads`             */
+    int16_t            account_slot;    /* K861: its account's use (process.c
+                                         * account_uses), -1: not counted */
+    int16_t            agent_slot;      /* its agent's use (agent_uses), -1 */
     /* CPU time of threads that have left, in ns (process_cpu_time_ns adds
      * the live ones'). */
     uint64_t           ended_threads_ns;
@@ -784,11 +807,23 @@ int  process_thread_join(struct process *p, struct thread *t, int *exit_code,
 
 /* --- priorities and suspending (SYS_SCHED) --- */
 
+/* K861, for the tests: the processes and threads account `uid` holds
+ * now (0, 0 for root and the system accounts: not counted). */
+void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads);
+/* The same for agent `agent`'s programs (AGENT_PROCESS_MAX). */
+void process_agent_use(uint32_t agent, uint32_t *processes, uint32_t *threads);
+
 /* Priority of `p` (SCHED_PRIORITY_*). */
 uint8_t process_priority(struct process *p);
 /* Set the priority of `p` and all its threads (permission checks are
  * the caller's: see sys_sched). -ESRCH if it has finished. */
 int  process_set_priority(struct process *p, uint8_t priority);
+/* The same; with `only_lower`, -EPERM if `priority` is above the one it
+ * has - compared and set under one lock (K859: an agent only lowers). */
+int  process_set_priority_checked(struct process *p, uint8_t priority, bool only_lower);
+/* The priority a new program starts at: its parent's, but never above
+ * NORMAL for a program of an agent (`agent` != 0; K859). */
+uint8_t process_start_priority(uint8_t parent_priority, uint32_t agent);
 /* Suspend or resume `p`. -ESRCH if it has finished. */
 int  process_set_suspended(struct process *p, bool suspended);
 /* Is `p` suspended (for tests and the task manager list)? */

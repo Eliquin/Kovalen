@@ -1010,7 +1010,7 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
     who_is_calling(&w);
     const char *proto = protocol == NET_FW_PROTO_TCP ? "tcp" :
                         protocol == NET_FW_PROTO_UDP ? "udp" : "icmp";
-    /* Short and in one shape (the detail holds 96 bytes): what, whose,
+    /* Short and in one shape (the detail holds 92 bytes): what, whose,
      * why, where. */
     if (agent != NULL) {
         /* The agent's own record says it too (its log, docs/AGENTS.md). */
@@ -1019,7 +1019,9 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
             ksnprintf(why_text, sizeof why_text, "refused: block rule #%u", id);
         else
             ksnprintf(why_text, sizeof why_text, "refused: no grant or rule for it");
-        agent_net_refused(agent_id, protocol, destination, port, why_text);
+        agent_net_refused(agent_id, protocol, destination, port,
+                          why == OUT_BLOCKED ? AGENT_RULE_NET_BLOCK_RULE
+                                             : AGENT_RULE_NET_NOT_COVERED, why_text);
     }
     if (why == OUT_BLOCKED)
         audit_refusal(&w, "out %s %u.%u.%u.%u:%u%s%s: refused by rule #%u (%s)", proto,

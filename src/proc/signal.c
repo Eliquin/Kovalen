@@ -490,6 +490,13 @@ static int send_from_program(struct process *caller, int64_t pid, uint64_t sig,
     if (target == NULL)
         return -ESRCH;
     int result = may_send(caller, target, sig);
+    if (result == -EPERM) {
+        /* An agent's program reaching for a program not its agent's
+         * (K889): refused as always, and recorded in its log. */
+        struct cred me = process_cred(caller), them = process_cred(target);
+        if (!agent_may_touch(&me, &them))
+            agent_touch_refused(&me, process_pid(target), "a signal");
+    }
     if (result == 0) {
         struct signal_info info = program_signal_info(caller, sig, has_value, value);
         result = send(target, (int)sig, &info);

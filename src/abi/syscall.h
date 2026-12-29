@@ -376,11 +376,14 @@ enum syscall_number {
 #define LOGIN_READY_FIRST 1
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
 #define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
-#define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor"     */
+#define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor" (told
+                                           only to root, the login screen and
+                                           the person logged in, K889) */
 #define LOGIN_FLAG_IN_MEMORY    2u      /* no disk: accounts and homes are
                                          * forgotten at shutdown              */
 #define LOGIN_FLAG_MUST_CHANGE  4u      /* root/toor must choose a new password
-                                         * at its first login (S10)          */
+                                         * at its first login (S10); told
+                                         * only as DEFAULT_ROOT is (K889)    */
 #define LOGIN_FLAG_RECOVERY_KEY 8u      /* root's password is still the
                                          * encrypted homes' recovery key (a
                                          * login used it): change it      */

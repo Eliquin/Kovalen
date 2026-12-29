@@ -134,6 +134,10 @@ static void add(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
     e.kind = kind;
     e.uid = uid;
     e.pid = pid;
+    /* Where an agent acted (K889): the thread making the event is its
+     * program's (a refusal, a report). Work done FOR an agent by someone
+     * else - root granting, the person answering - says 0: they acted. */
+    e.agent = agent_current();
     if (subject != NULL)
         strlcpy(e.subject, subject, sizeof e.subject);
     strlcpy(e.detail, detail, sizeof e.detail);
@@ -174,7 +178,7 @@ void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subjec
 
 /* One piece of a command line, in parts of SECURITY_LOG_PART bytes:
  * "TAG LABEL (part P of Q): ...". The longest tag and label (about 55
- * bytes) and a part fit an event's 96-byte detail. At most *budget parts
+ * bytes) and a part fit an event's 92-byte detail. At most *budget parts
  * are written (each one used is taken off it); false if the piece didn't
  * fit whole. A NULL budget: no limit (the rule - a kernel or dialog text
  * of known, short length). */
@@ -299,8 +303,12 @@ static size_t format_line(const struct security_event *e, char *out, size_t size
         time_from_unix(e->time, &dt);
         time_format(&dt, when);
     }
-    size_t n = ksnprintf(out, size, "%s %s uid=%u pid=%ld %s%s%s\n", when, kind_name(e->kind),
-                         e->uid, e->pid, e->subject, e->subject[0] ? ": " : "", e->detail);
+    char agent[24] = "";
+    if (e->agent != 0)
+        ksnprintf(agent, sizeof agent, " agent=%u", e->agent);   /* K889 */
+    size_t n = ksnprintf(out, size, "%s %s uid=%u pid=%ld%s %s%s%s\n", when, kind_name(e->kind),
+                         e->uid, e->pid, agent, e->subject, e->subject[0] ? ": " : "",
+                         e->detail);
     return n;
 }
 

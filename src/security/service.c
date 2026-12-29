@@ -39,6 +39,7 @@
  * stop it (shutdown; an unresponsive service), never a program.
  */
 #include "security/security.h"
+#include "session/session.h"
 #include "security/apps.h"
 #include "security/agents.h"
 #include "proc/syscall_audio.h"         /* audio_may_change_volume: the person at the computer */
@@ -356,11 +357,21 @@ int64_t security_service_wait(struct security_request *user_out, uint64_t timeou
     return result;
 }
 
+bool security_service_result_valid(int64_t result)
+{
+    /* 0, or an error number as the kernel's are (-1..-4095): what the
+     * waiting caller passes on as its own answer (security_service_request
+     * returns it as an int, and its callers test `< 0`, compare with
+     * -ENOENT...). A value outside - a huge negative cut to an int could
+     * read as success - is the service misbehaving: refused (K889). */
+    return result <= 0 && result >= -SECURITY_SERVICE_ERRNO_MAX;
+}
+
 int64_t security_service_done(uint64_t id, int64_t result)
 {
     if (!security_service_is_current())
         return -EPERM;
-    if (result > 0)
+    if (!security_service_result_valid(result))
         return -EINVAL;
     uint64_t flags = spin_lock_irqsave(&service_lock);
     int64_t err = -EINVAL;
@@ -583,7 +594,12 @@ static int64_t status(uint64_t out)
         s.flags |= SECURITY_STATUS_EXEC_OPEN;
     if (security_store_path(s.store))
         s.flags |= SECURITY_STATUS_STORE;
-    if (account_root_password_is_default())
+    /* That root still has the built-in password is the way to root: told
+     * only to those who must act on it (K889; session.h). */
+    struct process *me = process_current();
+    struct cred caller = me != NULL ? process_cred(me) : cred_current();
+    if (session_may_know_root_default(&caller, me != NULL ? process_pid(me) : 0) &&
+        account_root_password_is_default())
         s.flags |= SECURITY_STATUS_DEFAULT_ROOT;
     s.service_pid = pid;
     s.places = (uint32_t)exec_policy_places(NULL, 0);

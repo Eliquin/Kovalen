@@ -757,6 +757,15 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
 
 /* SYS_PORT_RECEIVE and SYS_PORT_RECEIVE_WHO: `who` picks the info struct
  * (16 bytes, or 24 with the sender's account and agent). */
+/* The tests' way into PORT_RECEIVE's window between an agent's check of
+ * an attached handle and its install (agents_test.c); NULL normally. */
+static void (*agent_receive_hook)(void);
+
+void port_test_agent_receive_hook(void (*hook)(void))
+{
+    __atomic_store_n(&agent_receive_hook, hook, __ATOMIC_RELEASE);
+}
+
 static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t capacity,
                                    uint64_t info_out, uint64_t timeout_ms, bool who)
 {
@@ -810,13 +819,24 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
 
     /* Then the attached handle, into OUR table. If the table is full, the
      * object is dropped and the program sees NO_HANDLE. */
-    if (message->attached != NULL && me->cred.agent != 0 &&
-        agent_received_handle_check(me->cred.agent, message->attached) < 0) {
-        /* An agent gets a handle only if its grants cover it NOW: a file
-         * parked in a port queue during a revocation must not come back
-         * (audit 6). Refused (recorded): the message without it. */
-        kobject_put(message->attached);
-        message->attached = NULL;
+    /* An agent gets a handle only if it may hold it NOW: a kind agents
+     * hold, covered by its grants - a file parked in a port queue during
+     * a revocation must not come back (audit 6). Refused (recorded): the
+     * message without it. The check and the install are one step against
+     * a revocation (K889 review): its closing scans the table under
+     * agent_map_lock, so a grant taken back after the check finds the
+     * handle installed and closes it. */
+    bool agent = message->attached != NULL && me->cred.agent != 0;
+    if (agent) {
+        mutex_lock(&me->agent_map_lock);
+        void (*hook)(void) = __atomic_load_n(&agent_receive_hook, __ATOMIC_ACQUIRE);
+        if (agent_received_handle_check(me->cred.agent, message->attached,
+                                        message->attached_rights) < 0) {
+            kobject_put(message->attached);
+            message->attached = NULL;
+        } else if (hook != NULL) {
+            hook();                     /* the tests' window: checked, not installed */
+        }
     }
     if (message->attached != NULL) {
         int h = handle_install(&me->handles, message->attached, message->attached_rights);
@@ -825,6 +845,8 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
             copy_to_user((void *)info_out, &info, info_size);
         }
     }
+    if (agent)
+        mutex_unlock(&me->agent_map_lock);
     int64_t size = message->size;
     port_message_free(message);
     kobject_put(object);

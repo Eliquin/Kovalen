@@ -385,4 +385,9 @@ int64_t security_service_done(uint64_t id, int64_t result);
 /* SYS_SECURITY (proc/syscall.c's table). */
 int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
+/* SECURITY_SERVICE_DONE's result (K889): 0 or -1..-SECURITY_SERVICE_ERRNO_MAX,
+ * the range of the kernel's error numbers; anything else is refused. */
+#define SECURITY_SERVICE_ERRNO_MAX 4095
+bool security_service_result_valid(int64_t result);
+
 #endif

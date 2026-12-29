@@ -165,6 +165,8 @@ static bool has_record(uint32_t id, uint32_t kind, int32_t result)
     return found;
 }
 
+static bool has_detail(uint32_t id, const char *words);
+
 static int finish(struct process *p, uint64_t ms)
 {
     int code = -1;
@@ -358,6 +360,10 @@ KTEST(agent_program_gets_only_its_lot)
     }
     KCHECK(has_record(id, AGENT_RECORD_CALL, -EACCES));
     KCHECK(has_record(id, AGENT_RECORD_NET, -EACCES));
+    /* K889: its signal to the person's program was refused AND recorded,
+     * saying the rule (before: a bare -EPERM, unseen). */
+    KCHECK(has_record(id, AGENT_RECORD_CALL, -EPERM));
+    KCHECK(has_detail(id, "not a program of the same agent"));
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
 }
@@ -1186,7 +1192,8 @@ KTEST(agent_record_flood_stays_its_own)
     char line[512];
     size_t len = agent_record_format(&one, "ktag-flood", line, sizeof line);
     KCHECK(len > 0 && line[len - 1] == '\n');
-    KCHECK(strstr(line, " v1 seq=") != NULL);
+    KCHECK(strstr(line, " v2 boot=") != NULL);                 /* K889 */
+    KCHECK(strstr(line, " rule=folder-outside ") != NULL);
     KCHECK(strstr(line, "kind=file") != NULL);
     KCHECK(strstr(line, "approval=none") != NULL);
     KCHECK_EQ(agent_remove(a, UID_ROOT), 0);

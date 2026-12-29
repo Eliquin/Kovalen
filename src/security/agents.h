@@ -76,7 +76,25 @@ int  agent_net_socket(uint32_t agent, const char *what);
  * attached object is covered by its grants now, or -EACCES (recorded) -
  * a handle parked in a port queue must not outlive a revocation. */
 struct kobject;
-int  agent_received_handle_check(uint32_t agent, struct kobject *object);
+int  agent_received_handle_check(uint32_t agent, struct kobject *object, uint32_t rights);
+/* FILE_OPEN for a program of `agent` (K889): how many of its grants were
+ * taken back so far (UINT64_MAX: no such agent) - read before the open;
+ * then, with the process's agent_map_lock held up to the handle's install
+ * (a revocation's closing takes it too), agent_open_recheck: 0 if none
+ * was taken back since `before` or the grants left still cover the file;
+ * else -EACCES, recorded - the revocation's closing ran in between and
+ * would never see this handle. */
+struct vfs_file;
+uint64_t agent_revocations(uint32_t agent);
+int  agent_open_recheck(uint32_t agent, uint64_t before, struct vfs_file *file, bool write);
+/* Incoming network traffic for a program of `agent` (K889; agents.c,
+ * INCOMING): may this peer reach it? No lock but leaves taken (inet_lock
+ * may be held). The refusal's record (no lock held): `count` refusals on
+ * that socket so far. */
+bool agent_net_incoming_ok(uint32_t agent, uint8_t adapter, uint8_t protocol, uint32_t peer,
+                           uint16_t peer_port, uint16_t local_port);
+void agent_net_incoming_refused(uint32_t agent, uint8_t protocol, uint32_t peer,
+                                uint16_t peer_port, uint16_t local_port, uint32_t count);
 /* net/firewall.c, after root's rules for the agent said nothing: does a
  * network grant of `agent` allow it? Counted as the grant's use.
  * `name_out` (AGENT_NAME_MAX, may be NULL): the agent's name, for the
@@ -86,7 +104,18 @@ bool agent_net_granted(uint32_t agent, uint8_t protocol, uint32_t destination, u
 bool agent_name_of(uint32_t agent, char out[AGENT_NAME_MAX]);
 /* The firewall refused it: an action record. */
 void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port,
-                       const char *why);
+                       uint32_t rule, const char *why);
+
+/* A refused attempt of agent `agent` (0: nothing done) at what only a
+ * person or root may: an action record, result -EPERM, with the rule
+ * (AGENT_RULE_*). K889: before, these were bare -EPERM, unseen. */
+void agent_control_refused(uint32_t agent, uint32_t rule, const char *target,
+                           const char *detail);
+/* `caller` (an agent's program; else nothing) was refused a signal, a
+ * priority, a suspend, a band or an end for process `target_pid`, not
+ * the same agent's (agent_may_touch): recorded. No lock may be held but
+ * sleeping ones (it takes agents_lock and wakes the log writer). */
+void agent_touch_refused(const struct cred *caller, int64_t target_pid, const char *what);
 
 /* proc/syscall.c, before every system call of a program whose cred has
  * an agent: 0, or -EACCES (recorded). `a1`: the call's first argument
@@ -124,6 +153,13 @@ void     agents_stop_key_status(struct agent_stop_key *out);
 long    agent_stop(uint32_t id, uint32_t by);
 /* Note a program started as it (AGENT_SPAWN's record). */
 void    agent_started(uint32_t id, int64_t pid, const char *path, uint32_t by);
+/* The account `owner` was deleted (proc/accounts.c, K889): its agents are
+ * stopped and removed, recorded as done by `by` - an agent must not
+ * outlive its person, nor act for whoever gets the uid next. How many. */
+size_t  agents_owner_gone(uint32_t owner, uint32_t by);
+/* A new account got uid `owner` (proc/accounts.c): agents may be made for
+ * it again (agents_owner_gone marked it). */
+void    agents_owner_new(uint32_t owner);
 int     agent_info_get(uint32_t id, struct agent_info *out);
 /* Its grants, its records with seq > after: how many there are / were
  * copied. -ESRCH: no such agent. */
@@ -150,6 +186,10 @@ extern uint64_t agents_ask_quiet_ms;
 size_t agents_records_pending(char *out, size_t size, char *name, size_t name_size,
                               uint32_t *agent_out, uint64_t *last_out);
 void   agents_records_written(uint32_t agent, uint64_t last);
+
+/* This boot's tag in every record line (boot=, K889): random, fixed for
+ * the boot, never 0. */
+uint64_t agents_boot_tag(void);
 
 /* For tests: the records' lines exactly as the log file gets them. */
 size_t agent_record_format(const struct agent_record *r, const char *name, char *out,
