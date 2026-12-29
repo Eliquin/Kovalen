@@ -5,9 +5,10 @@
 #include "test/ktest.h"
 #include "lib/line_edit.h"
 #include "lib/string.h"
+#include "lib/format.h"
 
 struct capture {
-    char   text[512];
+    char   text[2048];     /* room for a whole search's redraws */
     size_t length;
 };
 
@@ -110,6 +111,39 @@ KTEST(line_edit_handles_utf8_limits_and_end_of_input)
     /* Unknown escape sequences and control keys are ignored. */
     type("a\x1b[1;5C\x1bOP\tb\n", line, sizeof line, NULL, &screen);
     KCHECK_STR_EQ(line, "ab");
+}
+
+/* K887: the line stays valid UTF-8. Overlong forms (C0/C1 leads, E0 80,
+ * F0 80), surrogates (ED A0-BF), leads past U+10FFFF (F4 90, F5-F7) and
+ * stray continuations are dropped; valid 2-, 3- and 4-byte ones stay. */
+KTEST(line_edit_refuses_invalid_utf8)
+{
+    char line[64];
+    struct capture screen;
+    static const char *const refused[] = {
+        "\xC0\xAF", "\xC1\xBF", "\xE0\x80\xAF", "\xED\xA0\x80", "\xED\xBF\xBF",
+        "\xF0\x80\x80\xAF", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+        "\xF7\xBF\xBF\xBF", "\x80", "\xBF",
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        char keys[32];
+        ksnprintf(keys, sizeof keys, "a%sb\n", refused[i]);
+        type(keys, line, sizeof line, NULL, &screen);
+        KCHECK_STR_EQ(line, "ab");
+    }
+    /* The edges that are valid: U+0080, U+07FF, U+0800, U+D7FF, U+E000,
+     * U+FFFF, U+10000 and U+10FFFF. */
+    static const char *const kept[] = {
+        "\xC2\x80", "\xDF\xBF", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80",
+        "\xEF\xBF\xBF", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF",
+    };
+    for (size_t i = 0; i < sizeof kept / sizeof kept[0]; i++) {
+        char keys[32], want[16];
+        ksnprintf(keys, sizeof keys, "a%sb\n", kept[i]);
+        ksnprintf(want, sizeof want, "a%sb", kept[i]);
+        type(keys, line, sizeof line, NULL, &screen);
+        KCHECK_STR_EQ(line, want);
+    }
 }
 
 KTEST(line_edit_history)
@@ -303,6 +337,12 @@ KTEST(line_edit_ctrl_r_searches_the_history)
     /* Nothing found: says so, keeps the search text. */
     type_full("\x12" "zzz", line, sizeof line, &history, &screen);
     KCHECK(strstr(screen.text, "(failed search)'zzz': ") != NULL);
+    /* K887: malformed UTF-8 never joins the search text - an overlong
+     * '/', a surrogate, an F5 lead, a cut-short sequence. */
+    type_full("\x12" "ec\xC0\xAF" "h\xED\xA0\x80" "o\xF5\x80\xE2\x82" "\n", line,
+              sizeof line, &history, &screen);
+    KCHECK(strstr(screen.text, "(search)'echo': echo two") != NULL);
+    KCHECK_STR_EQ(line, "echo two");
     /* No history: Ctrl+R is only a bell. */
     type_full("\x12" "a\n", line, sizeof line, NULL, &screen);
     KCHECK_STR_EQ(line, "a");
