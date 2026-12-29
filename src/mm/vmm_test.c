@@ -1230,3 +1230,107 @@ KTEST(the_direct_map_takes_an_edge_page_only_if_all_of_it_is_ram)
     KCHECK(!vmm_page_wholly_ram(map, n, 0x50000));      /* not in the map */
     KCHECK(!vmm_page_wholly_ram(map, n, 0x10800));      /* not a page address */
 }
+
+/*
+ * K843: a batched unmap (reclaim's, K830) that empties page tables frees
+ * them at the batch's flush - not leaving them in place, charged to the
+ * program, until a later unmap of the range or the program's end. The
+ * charge goes back at the unmap, the pages (still "tables" in the counts)
+ * after the flush. The space here has a counting account of its own; the
+ * table counter is shared with every other program, so each step is
+ * retried a few times if another one moved it.
+ */
+struct counting_account {
+    struct vmm_table_account base;
+    int64_t                  tables;
+};
+
+static int count_charge(struct vmm_table_account *account)
+{
+    ((struct counting_account *)account)->tables++;
+    return 0;
+}
+
+static void count_uncharge(struct vmm_table_account *account, size_t tables)
+{
+    ((struct counting_account *)account)->tables -= (int64_t)tables;
+}
+
+KTEST(vmm_a_batched_unmap_frees_the_tables_it_empties_at_the_flush)
+{
+    struct address_space *space = vmm_space_create();
+    KCHECK(space != NULL);
+    if (space == NULL)
+        return;
+    static struct counting_account account = {
+        .base = { .charge = count_charge, .uncharge = count_uncharge } };
+    account.tables = 0;
+    vmm_space_set_account(space, &account.base);
+    const uintptr_t va = 0x0000500000000000ull;    /* a path of its own */
+    phys_addr_t page = pmm_alloc_page_zeroed();
+    KCHECK(page != PHYS_NULL);
+    bool right = false;
+    int64_t charged_after_unmap = -1;
+    size_t pending = 0;
+    for (int attempt = 0; attempt < 5 && !right; attempt++) {
+        KCHECK_EQ(vmm_map_page(space, va, page, VMM_USER | VMM_WRITE), 0);
+        KCHECK_EQ(account.tables, 3);              /* PDPT, PD, PT */
+        uint64_t u0 = vmm_user_table_pages();
+        struct vmm_unmap_batch batch = { 0 };
+        bool dirty = true;
+        KCHECK_EQ(vmm_unmap_if_batched(space, va, page, &dirty, &batch), 0);
+        KCHECK(!dirty);
+        charged_after_unmap = account.tables;
+        pending = batch.table_count;
+        bool counted_until_flush = vmm_user_table_pages() == u0;
+        vmm_unmap_batch_flush(&batch);
+        right = counted_until_flush && vmm_user_table_pages() + 3 == u0;
+        KCHECK_EQ(batch.table_count, 0);
+    }
+    KCHECK(right);
+    KCHECK_EQ(charged_after_unmap, 0);             /* given back at the unmap */
+    KCHECK_EQ(pending, 3);
+    KCHECK(!vmm_query(space, va, NULL, NULL));
+    /* And the path is made again on demand. */
+    KCHECK_EQ(vmm_map_page(space, va, page, VMM_USER | VMM_WRITE), 0);
+    KCHECK_EQ(vmm_unmap_if(space, va, page, NULL), 0);
+    KCHECK_EQ(account.tables, 0);
+    pmm_free_page(page);
+    vmm_space_destroy(space);
+}
+
+/* More emptied tables than one batch holds: the unmap flushes first, and
+ * nothing is lost or kept (a stretch of spaced-out pages, each with a
+ * path of its own below one PDPT). */
+KTEST(vmm_a_batch_full_of_emptied_tables_flushes_early_and_keeps_none)
+{
+    struct address_space *space = vmm_space_create();
+    KCHECK(space != NULL);
+    if (space == NULL)
+        return;
+    static struct counting_account account = {
+        .base = { .charge = count_charge, .uncharge = count_uncharge } };
+    account.tables = 0;
+    vmm_space_set_account(space, &account.base);
+    enum { PAGES = 20 };                            /* 20 x (PD + PT) > 24 */
+    const uintptr_t base = 0x0000510000000000ull;
+    const uintptr_t step = 1ull << 30;              /* one PD per page */
+    phys_addr_t page = pmm_alloc_page_zeroed();
+    KCHECK(page != PHYS_NULL);
+    for (int i = 0; i < PAGES; i++)
+        KCHECK_EQ(vmm_map_page(space, base + (uintptr_t)i * step, page,
+                               VMM_USER | VMM_WRITE | VMM_SHARED), 0);
+    KCHECK_EQ(account.tables, 1 + 2 * PAGES);
+    struct vmm_unmap_batch batch = { 0 };
+    for (int i = 0; i < PAGES; i++) {
+        KCHECK_EQ(vmm_unmap_if_batched(space, base + (uintptr_t)i * step, page, NULL, &batch),
+                  0);
+        KCHECK(batch.table_count <= VMM_BATCH_TABLES);
+    }
+    vmm_unmap_batch_flush(&batch);
+    KCHECK_EQ(account.tables, 0);
+    for (int i = 0; i < PAGES; i++)
+        KCHECK(!vmm_query(space, base + (uintptr_t)i * step, NULL, NULL));
+    pmm_free_page(page);
+    vmm_space_destroy(space);
+}
