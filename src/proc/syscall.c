@@ -67,6 +67,7 @@
 #include "mm/pmm.h"
 #include "arch/x86_64/percpu.h"
 #include "lib/panic.h"
+#include "test/ktest.h"
 #include "security/agents.h"
 
 typedef int64_t (*syscall_function)(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -756,6 +757,17 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
     return err;
 }
 
+/* Tests only (K889): the next receive by a program named "abiprobe" that
+ * installs an attached handle fails the info copy after the install, as a
+ * second thread unmapping `info_out` would make it. */
+static bool fail_attached_info_copy;
+
+void port_test_fail_attached_info_copy(bool fail)
+{
+    KASSERT(ktest_is_running());
+    __atomic_store_n(&fail_attached_info_copy, fail, __ATOMIC_RELEASE);
+}
+
 /* SYS_PORT_RECEIVE and SYS_PORT_RECEIVE_WHO: `who` picks the info struct
  * (16 bytes, or 24 with the sender's account and agent). */
 /* The tests' way into PORT_RECEIVE's window between an agent's check of
@@ -840,10 +852,31 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
         }
     }
     if (message->attached != NULL) {
-        int h = handle_install(&me->handles, message->attached, message->attached_rights);
+        uint32_t generation = 0;
+        int h = handle_install_tagged(&me->handles, message->attached,
+                                      message->attached_rights, &generation);
         if (h >= 0) {
             info.handle = h;
-            copy_to_user((void *)info_out, &info, info_size);
+            bool fail = strcmp(me->name, "abiprobe") == 0 &&
+                        __atomic_exchange_n(&fail_attached_info_copy, false, __ATOMIC_ACQ_REL);
+            if (fail || copy_to_user((void *)info_out, &info, info_size) < 0) {
+                /* The program can't be told its handle (another thread
+                 * unmapped `info_out`; K889: the handle stayed, never
+                 * told). Another of its threads may already have used the
+                 * number - guessable, the lowest free one - e.g. taken a
+                 * POSIX lock through it, so the handle is closed the
+                 * normal way, close callbacks and all (they can't be
+                 * undone - a port's receiver or a socket would be gone -
+                 * so the message is not put back: it is consumed, and the
+                 * program, which pulled its own buffer away, gets -EFAULT).
+                 * Only if the slot is still this install: one the
+                 * program closed and got filled again, even with the same
+                 * object, is its own now (review of K889). */
+                handle_close_installed(&me->handles, h, message->attached, generation);
+                port_message_free(message);
+                kobject_put(object);
+                return -EFAULT;
+            }
         }
     }
     if (agent)

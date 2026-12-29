@@ -22,8 +22,10 @@ program's Kovalen mark (`KOVALEN_NOTE_ABI` in `src/abi/program.h`).
 Version 1 is today's.
 
 **Frozen.** `src/abi/interface/v1.lock` records version 1 as frozen on
-14 December 2026 (1,717 entries), and `v1.1.lock` what was added since
-(2,262 entries, 29 December 2026, audit 6): every enum value and
+14 December 2026 (1,717 entries), `v1.1.lock` what was added since
+(2,262 entries, 29 December 2026, audit 6), and `v1.2.lock` the headers
+`<kovalen.h>` also pulls into every program and the minor note (2,779
+entries, 29 December 2026, K889): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
@@ -54,10 +56,35 @@ file chooser and the root dialog among them).
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,
 display, input, clipboard, log, exceptions, camera, the program mark) and
-`user/wm/protocol.h`. The system-only headers (the service channels,
-Disks, the System Monitor, sessions, security) are not part of it: those
-programs ship in the image with the kernel and change with it. Their
-system call numbers are still locked, since a number is never reused.
+`user/wm/protocol.h`, and since v1.2 (K889) every other header
+`<kovalen.h>` pulls in: volumes, Disks, the System Monitor's statistics,
+the hardware information and sessions - an app can use them, so they
+can't change under it. The hardware information's answers grow by the
+rule below ("Structures that grow"), so their sizes may grow; their
+fields' offsets and types are locked like everything else. Only the
+service channels (`accountservice.h`, `netservice.h`, `security.h`,
+`agent.h`, `init.h`) are not part of it: those programs ship in the image
+with the kernel and change with it. Their system call numbers are still
+locked, since a number is never reused.
+
+**The minor number (K889).** Additions are frozen as `v1.1`, `v1.2` ...,
+and `KOVALEN_NOTE_ABI_MINOR` in `src/abi/program.h` is the newest of them
+this kernel runs (2 now). Every program carries the one its start files
+were built with in a second note beside the mark (`KOVALEN_NOTE_MINOR`;
+crt0 and Kovalen's musl crt1 write it, so C, Lua, Rust and C# apps all
+get it by being rebuilt). The loader refuses a program of the newest
+version whose minor number is above the kernel's (-ENOEXEC), and the
+installer says "update Kovalen first": an app built for additions an
+older Kovalen lacks no longer starts there only to see its new calls fail
+one by one. A program without the note - every one built before it -
+counts as minor 0 and runs as before; a program of an older version runs
+whatever its minor number. `tools/app_interface.py check` fails when
+`KOVALEN_NOTE_ABI_MINOR` is not the newest lock's number, and
+`freeze-additions` says to raise it (with the two start files) when it
+writes a new lock. The kernel test
+`elf_minor_note_refuses_additions_this_kernel_lacks` checks the rule and
+that today's start files carry today's number; `bad-minornewer.kapp`
+checks the installer.
 
 **Meaning is frozen too.** Within a version, a field, a flag, an
 operation or a call never changes what it means: the same arguments
@@ -65,9 +92,11 @@ give the same kind of answer, the same errors for the same reasons, and
 a field keeps its unit and its range. The lock can only see numbers and
 layouts, so this half is checked by behaviour:
 `src/proc/abi_probe_test.c` runs `abiprobe` (every version 1 call
-family: results, main errors, the reserved rule row by row) and two
+family: results, main errors, the reserved rule row by row) and three
 programs built from pinned version 1 sources that include nothing of
-today's tree (`tests/abi-v1/`, built at test time). Checks there are
+today's tree (`tests/abi-v1/`, built at test time; `abiv1more`, K889,
+makes every version 1 call an ordinary account can make safely - about
+50 of them - beyond the first two's 19). Checks there are
 only ever added; a changed meaning is a breaking change.
 
 **Structures that grow.** A structure a call fills in may grow within a

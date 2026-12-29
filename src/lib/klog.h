@@ -141,9 +141,29 @@ void klog_test_between_entries(void (*hook)(size_t i));
  * Shared with the tests. */
 size_t klog_source_length(const char *text);
 
+/*
+ * For the lib benchmark (lib_bench.c, K887): a log book of its own - a
+ * history and a stream like the kernel's, in pages of its own - and one
+ * line recorded into it the way klog records one (formatted, kept in the
+ * history, rendered for the serial port, put in the stream), with no
+ * console. Measuring then never overwrites the kernel's own log, and
+ * measures klog, not the screen. NULL: no memory.
+ */
+struct klog_book;
+struct klog_book *klog_bench_book_new(void);
+void klog_bench_book_free(struct klog_book *book);
+void klog_bench_line(struct klog_book *book, enum klog_level level, const char *format, ...)
+    KPRINTF_FORMAT(3, 4);
+
 /* The last `count` messages, with their times, printed with no locks
  * taken: for crash reports (lib/crash_report.c). */
 void klog_print_recent(unsigned count);
+/* One history slot's text rendered (unwrapped, no colours) from a bounded
+ * copy: at most `text_size` bytes of `text` (and at most the history's
+ * slot size, less its '\0') are read, '\0' or not - a slot whose writer
+ * was stopped mid-copy has none (K887). Same result as klog_render. */
+size_t klog_render_bounded(enum klog_level level, const char *text, size_t text_size,
+                           char *out, size_t size);
 
 /*
  * Format one message as it appears on screen, word-wrapped to `width`

@@ -768,6 +768,7 @@ KTEST(the_clock_can_be_set_and_given_a_time_zone)
     KCHECK_EQ(z.offset_minutes, 0);
     struct clock_zone berlin = { .offset_minutes = 60 };
     strlcpy(berlin.name, "Berlin, Paris, Rome", sizeof berlin.name);
+    berlin.name[sizeof berlin.name - 2] = 'Z';          /* after the '\0': not kept (K889) */
     KCHECK(time_now(&before));
     KCHECK_EQ(clock_set_zone(&berlin), 0);
     KCHECK(time_now(&later));
@@ -776,6 +777,8 @@ KTEST(the_clock_can_be_set_and_given_a_time_zone)
     KCHECK(z.flags & CLOCK_ZONE_CHOSEN);
     KCHECK_EQ(z.offset_minutes, 60);
     KCHECK(strcmp(z.name, "Berlin, Paris, Rome") == 0);
+    KCHECK_EQ(z.name[sizeof z.name - 2], 0);
+    berlin.name[sizeof berlin.name - 2] = '\0';
     struct file_info info;
     if (vfs_stat("/home/root", &info) == 0) {
         void *data = NULL;

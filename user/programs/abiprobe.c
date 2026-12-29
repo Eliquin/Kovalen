@@ -195,6 +195,7 @@ static void check_files_and_folders(void)
     CHECK(syscall4(SYS_LINK, LINK_SYMLINK, "b", FAMILY_DIR "/l", 0) == 0);
     CHECK(syscall4(SYS_LINK, LINK_READ, FAMILY_DIR "/l", buf, sizeof buf) == 1 && buf[0] == 'b');
     CHECK(syscall4(SYS_LINK, LINK_READ, FAMILY_DIR "/l", buf, 1) == -ERANGE);
+    CHECK(syscall4(SYS_LINK, LINK_READ, FAMILY_DIR "/l", buf, 0) == -EINVAL);  /* as documented */
     CHECK(syscall4(SYS_LINK, LINK_LSTAT, FAMILY_DIR "/l", &fi, 0) == 0 &&
           fi.type == FILE_TYPE_LINK);
     CHECK(syscall2(SYS_FILE_STAT, FAMILY_DIR "/l", &fi) == 0 && fi.type == FILE_TYPE_FILE);
@@ -262,6 +263,22 @@ static void check_system_and_people(void)
     CHECK(syscall2(SYS_SECURITY, SECURITY_CHECK_EXEC, "/tmp/abiprobe-no-such") == -ENOENT);
     CHECK(syscall4(SYS_LOG, LOG_WRITE, LOG_INFO, "abiprobe: a line", 16) == 16);
     CHECK(syscall4(SYS_LOG, LOG_WRITE, 9, "x", 1) == -EINVAL);
+    /* A '\0' ends the text: nothing after it is read (K889), so text that
+     * ends just before a no-access page is taken whole, not -EFAULT. */
+    char *two = memory_map_ex(NULL, 8192, MEMORY_READ | MEMORY_WRITE,
+                              MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, NULL);
+    CHECK(two != NULL);
+    if (two != NULL) {
+        CHECK(memory_protect(two + 4096, 4096, MEMORY_NONE) == 0);
+        static const char line[] = "abiprobe: at a page end";
+        char *at = two + 4096 - sizeof line;
+        for (size_t i = 0; i < sizeof line; i++)
+            at[i] = line[i];
+        CHECK(syscall4(SYS_LOG, LOG_WRITE, LOG_INFO, at, 200) == (int64_t)sizeof line - 1);
+        two[4095] = 'x';                /* no '\0' before the page: a fault */
+        CHECK(syscall4(SYS_LOG, LOG_WRITE, LOG_INFO, two + 4096 - 4, 200) == -EFAULT);
+        memory_unmap_range(two, 8192);
+    }
     CHECK(syscall4(SYS_INIT, INIT_LOG, 0, "x", 1) == -EPERM);   /* process 1 only */
     CHECK(syscall3(SYS_SESSION, SESSION_DESKTOP, 0, 0) == -EPERM); /* sessionk only */
     CHECK(syscall2(SYS_SCHED, SCHED_GET_PRIORITY, 0) == PRIORITY_NORMAL);
@@ -286,6 +303,10 @@ static void check_devices(void)
     CHECK(ie.result == -EPERM && ie.reason == INPUT_REASON_NOT_SECURE_SCREEN);
     CHECK(strstr(ie.text, "secure screen") != NULL);
     CHECK(syscall1(SYS_INPUT_OPEN, INPUT_OPEN_SECURE) == -EPERM);
+    /* SYS_INPUT_READ's count, checked before the handle (syscall.h). */
+    struct input_event ev;
+    CHECK(syscall4(SYS_INPUT_READ, -1, &ev, 0, 0) == 0);
+    CHECK(syscall4(SYS_INPUT_READ, -1, &ev, (1u << 20) + 1, 0) == -EFAULT);
     CHECK(input_explain(77, &ie) == -EINVAL);
     struct display_info di;
     int64_t r = syscall1(SYS_DISPLAY_INFO, &di);
@@ -991,10 +1012,49 @@ static int mode_reserved(void)
     return failures;
 }
 
+/* "porthandle": the kernel test has made this program's next receive of
+ * a handle fail to say which handle it is (K889). The receive answers
+ * -EFAULT, the handle it installed closed again the normal way (another
+ * thread may have used the number meanwhile: its close callbacks must
+ * run) and the message consumed - nothing is left in the table, nothing
+ * comes back on the next receive. */
+static int mode_porthandle(void)
+{
+    int port = (int)syscall0(SYS_PORT_CREATE);
+    int shm = (int)syscall1(SYS_SHM_CREATE, 4096);
+    char name[PORT_NAME_MAX];
+    snprintf(name, sizeof name, "abiprobe-ph-%ld", (long)syscall0(SYS_GETPID));
+    CHECK(port >= 0 && shm >= 0 && syscall2(SYS_PORT_PUBLISH, port, name) == 0);
+    int send = (int)syscall1(SYS_PORT_LOOKUP, name);
+    CHECK(send >= 0);
+    /* The lowest free handle number: the one an install takes. */
+    int probe = (int)syscall0(SYS_PORT_CREATE);
+    CHECK(probe >= 0 && syscall1(SYS_HANDLE_CLOSE, probe) == 0);
+    CHECK(SC5(SYS_PORT_SEND, send, "pong", 4, shm, RIGHT_READ) == 0);
+    char buf[16];
+    struct port_message_info info;
+    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == -EFAULT);
+    CHECK(syscall1(SYS_HANDLE_CLOSE, probe) == -EBADF);     /* not left in the table */
+    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == -ETIMEDOUT);
+    /* The port still works: the next message, handle and all. */
+    CHECK(SC5(SYS_PORT_SEND, send, "ping", 4, shm, RIGHT_READ) == 0);
+    info.handle = -1;
+    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == 4);
+    CHECK(memcmp(buf, "ping", 4) == 0 && info.handle == probe);
+    if (info.handle >= 0)
+        CHECK(syscall1(SYS_HANDLE_CLOSE, info.handle) == 0);
+    syscall1(SYS_HANDLE_CLOSE, send);
+    syscall1(SYS_HANDLE_CLOSE, shm);
+    syscall1(SYS_HANDLE_CLOSE, port);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "reserved") == 0)
         return mode_reserved();
+    if (argc > 1 && strcmp(argv[1], "porthandle") == 0)
+        return mode_porthandle();
     /* Processes and time. */
     CHECK(getpid() > 0);
     uint64_t t0 = uptime_ns();

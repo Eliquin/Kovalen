@@ -154,3 +154,31 @@ long copy_string_from_user(char *kernel_destination, const char *user_source,
         return max < capacity ? -EFAULT : -ENAMETOOLONG;
     return result < 0 ? -EFAULT : length;
 }
+
+long copy_text_from_user(char *kernel_destination, const char *user_source, size_t size)
+{
+    check_may_sleep("copy_text_from_user", (uintptr_t)__builtin_return_address(0));
+    if (size == 0)
+        return 0;
+    uintptr_t address = (uintptr_t)user_source;
+    if (address >= USER_SPACE_END || size > USER_SPACE_END - address)
+        return -EFAULT;
+    user_access_begin();
+    long length = user_strnlen_raw(user_source, size);
+    user_access_end();
+    if (length < 0)
+        return -EFAULT;
+    /* Up to and with the '\0', or `size` bytes without one: only what the
+     * scan went over is checked and copied (K93 as for strings). */
+    size_t take = (size_t)length < size ? (size_t)length + 1 : size;
+    if (range_has_no_access_page(address, take))
+        return -EFAULT;
+    user_access_begin();
+    long copied = user_copy_raw(kernel_destination, user_source, take);
+    user_access_end();
+    if (copied < 0)
+        return -EFAULT;
+    /* Another thread may have changed the bytes since the scan: the
+     * length is the scan's, and the caller reads only that many. */
+    return (size_t)length < size ? length : (long)size;
+}

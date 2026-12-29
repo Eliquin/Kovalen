@@ -4,6 +4,11 @@
  * (sha256_test.c).
  */
 #include "lib/sha256.h"
+#include "lib/errno.h"
+
+/* What sha*_final wipes below its frame: update()'s and compress()'s
+ * frames, the message schedule and spills (checked with objdump). */
+#define STACK_SCRUB_BYTES 1024
 #include "lib/string.h"
 
 static const uint32_t K[64] = {
@@ -104,6 +109,9 @@ void sha256_final(struct sha256 *s, uint8_t out[SHA256_SIZE])
         out[4 * i + 3] = (uint8_t)s->state[i];
     }
     secure_zero(s, sizeof *s);
+    /* compress()'s working variables (a, b, ...) are scalars: what the
+     * compiler spilled of them is in the dead frames below (K887). */
+    secure_stack_scrub(STACK_SCRUB_BYTES);
 }
 
 void sha256(const void *data, size_t size, uint8_t out[SHA256_SIZE])
@@ -162,9 +170,15 @@ void hmac_sha256(const void *key, size_t key_size, const void *data, size_t size
     secure_zero(&h, sizeof h);
 }
 
-void pbkdf2_sha256(const void *password, size_t password_size, const void *salt,
+int pbkdf2_sha256(const void *password, size_t password_size, const void *salt,
                    size_t salt_size, uint32_t iterations, uint8_t *out, size_t out_size)
 {
+    /* RFC 8018 5.2: at least one iteration (0 would hand out U1 as if
+     * it were the slow key), and at most (2^32 - 1) blocks - the block
+     * counter is 32 bits; past that it would wrap and repeat key bytes
+     * (K887). Every caller bounds both today; this is the last guard. */
+    if (iterations == 0 || out_size > 0xFFFFFFFFull * SHA256_SIZE)
+        return -EINVAL;
     struct hmac h;
     hmac_prepare(&h, password, password_size);
     for (uint32_t block = 1; out_size > 0; block++) {
@@ -194,6 +208,7 @@ void pbkdf2_sha256(const void *password, size_t password_size, const void *salt,
         secure_zero(inner, sizeof inner);
     }
     secure_zero(&h, sizeof h);
+    return 0;
 }
 
 bool constant_time_equal(const void *a, const void *b, size_t size)
@@ -221,4 +236,54 @@ void secure_zero(void *p, size_t size)
         return;
     memset(p, 0, size);
     __asm__ __volatile__("" : : "r"(p) : "memory");
+}
+
+/*
+ * Wipe the stack just below the caller's frame: where the functions it
+ * called kept their locals. A compression function's working variables
+ * (SHA's a..h) and the bitsliced S-box's intermediates are scalars: the
+ * compiler keeps them in registers and spills some to the stack, where no
+ * secure_zero of a named buffer reaches them (K887). This frame lies where
+ * those frames were, so wiping its own top `size` bytes wipes theirs -
+ * whatever the compiler chose to spill. (libsodium's sodium_stackzero
+ * does the same.) noinline: it must have a frame of its own, at the
+ * caller's depth (plus secure_stack_scrub's few words of return address
+ * and saved registers, which are themselves overwritten by the call);
+ * only `size` bytes are touched, so a deep stack is never walked past
+ * its guard page.
+ */
+/* One frame of exactly N bytes of area, its top `size` wiped. A fixed
+ * 2 KiB area for every request added that much stack depth to every
+ * SHA final, on 16 KiB kernel stacks (review of K887): each request takes
+ * the smallest of these that holds it, so the frame is the size it
+ * wipes, rounded up to the next 512 bytes. */
+#define SCRUB_FRAME(N)                                                       \
+    __attribute__((noinline)) static void scrub_##N(size_t size)             \
+    {                                                                        \
+        uint8_t area[N];                                                     \
+        secure_zero(area + sizeof area - size, size);                        \
+    }
+SCRUB_FRAME(512)
+SCRUB_FRAME(1024)
+SCRUB_FRAME(1536)
+SCRUB_FRAME(2048)
+_Static_assert(SECURE_STACK_SCRUB_MAX == 2048, "scrub_2048 is the largest frame");
+
+__attribute__((noinline)) void secure_stack_scrub(size_t size)
+{
+    /* (This frame holds no area; the compiler tail-calls the chosen
+     * scrub_N - checked with objdump, December 2026: frames of N + 16
+     * bytes - so it lies where a one-frame scrub's would. A frame's size
+     * shows only in rsp inside it, which a test can't see from outside,
+     * hence no test of the depth itself.) */
+    if (size > SECURE_STACK_SCRUB_MAX)
+        size = SECURE_STACK_SCRUB_MAX;
+    if (size <= 512)
+        scrub_512(size);
+    else if (size <= 1024)
+        scrub_1024(size);
+    else if (size <= 1536)
+        scrub_1536(size);
+    else
+        scrub_2048(size);
 }

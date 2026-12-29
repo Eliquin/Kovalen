@@ -202,6 +202,9 @@ struct thread {
      * THREAD_JOIN waits for this, not for THREAD_DEAD: the program may
      * free the thread's stack from this moment on. */
     bool               left_process;
+    /* A test or benchmark asked for AES in software on this thread only
+     * (lib/aes_xts.h aes_hardware_test_use; K887). */
+    bool               aes_software_only;
     /* Where the thread starts in the program (a thread made with
      * THREAD_CREATE; a process's first thread starts from the process's
      * own start fields instead). */

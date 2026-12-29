@@ -4,6 +4,11 @@
  * vectors in sha1_test.c. Same shape as sha256.c.
  */
 #include "lib/sha1.h"
+#include "lib/errno.h"
+
+/* What sha*_final wipes below its frame: update()'s and compress()'s
+ * frames, the message schedule and spills (checked with objdump). */
+#define STACK_SCRUB_BYTES 1024
 #include "lib/sha256.h"                 /* secure_zero */
 #include "lib/string.h"
 
@@ -96,6 +101,9 @@ void sha1_final(struct sha1 *s, uint8_t out[SHA1_SIZE])
         out[4 * i + 3] = (uint8_t)s->state[i];
     }
     secure_zero(s, sizeof *s);
+    /* compress()'s working variables (a, b, ...) are scalars: what the
+     * compiler spilled of them is in the dead frames below (K887). */
+    secure_stack_scrub(STACK_SCRUB_BYTES);
 }
 
 void sha1(const void *data, size_t size, uint8_t out[SHA1_SIZE])
@@ -163,9 +171,15 @@ void hmac_sha1(const void *key, size_t key_size, const void *data, size_t size,
     hmac_sha1_vector(key, key_size, 1, pieces, sizes, out);
 }
 
-void pbkdf2_sha1(const void *password, size_t password_size, const void *salt,
+int pbkdf2_sha1(const void *password, size_t password_size, const void *salt,
                  size_t salt_size, uint32_t iterations, uint8_t *out, size_t out_size)
 {
+    /* RFC 8018 5.2: at least one iteration (0 would hand out U1 as if
+     * it were the slow key), and at most (2^32 - 1) blocks - the block
+     * counter is 32 bits; past that it would wrap and repeat key bytes
+     * (K887). Every caller bounds both today; this is the last guard. */
+    if (iterations == 0 || out_size > 0xFFFFFFFFull * SHA1_SIZE)
+        return -EINVAL;
     struct hmac1 h;
     hmac_prepare(&h, password, password_size);
     for (uint32_t block = 1; out_size > 0; block++) {
@@ -193,4 +207,5 @@ void pbkdf2_sha1(const void *password, size_t password_size, const void *salt,
         secure_zero(t, sizeof t);
     }
     secure_zero(&h, sizeof h);
+    return 0;
 }

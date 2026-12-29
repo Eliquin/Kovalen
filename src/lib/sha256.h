@@ -34,9 +34,12 @@ void sha256(const void *data, size_t size, uint8_t out[SHA256_SIZE]);
 void hmac_sha256(const void *key, size_t key_size, const void *data, size_t size,
                  uint8_t out[SHA256_SIZE]);
 
-/* `out_size` bytes of key from the password and salt. */
-void pbkdf2_sha256(const void *password, size_t password_size, const void *salt,
-                   size_t salt_size, uint32_t iterations, uint8_t *out, size_t out_size);
+/* `out_size` bytes of key from the password and salt (RFC 8018). 0, or
+ * -EINVAL (nothing written) for 0 iterations or an `out_size` past 2^32 - 1
+ * blocks, which would wrap the block counter (K887). */
+int pbkdf2_sha256(const void *password, size_t password_size, const void *salt,
+                  size_t salt_size, uint32_t iterations, uint8_t *out, size_t out_size)
+    __attribute__((warn_unused_result));
 
 /* Compare without an early exit, so the time taken says nothing about
  * where two secrets differ. */
@@ -44,5 +47,12 @@ bool constant_time_equal(const void *a, const void *b, size_t size);
 
 /* Overwrite a secret (the compiler may not skip it). */
 void secure_zero(void *p, size_t size);
+
+/* Overwrite the `size` bytes of stack just below the caller's frame
+ * (at most SECURE_STACK_SCRUB_MAX): the dead frames of what it called,
+ * register spills included (K887). Called by the hashes' final step and
+ * the software AES paths before they return. */
+#define SECURE_STACK_SCRUB_MAX 2048
+void secure_stack_scrub(size_t size);
 
 #endif

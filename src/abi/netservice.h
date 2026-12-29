@@ -164,4 +164,9 @@ _Static_assert(sizeof(struct net_svc_adapter) == 28, "net_svc_adapter layout");
 _Static_assert(sizeof(struct net_svc_event) == 24 + NET_SVC_FRAME_MAX, "net_svc_event layout");
 _Static_assert(sizeof(struct net_svc_keys) == 8 + 48 + 8 + 32 + 8 + 8, "net_svc_keys layout");
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct net_svc_address) == 100, "ABI");
+_Static_assert(sizeof(struct net_svc_handshake) == 224, "ABI");
+
 #endif

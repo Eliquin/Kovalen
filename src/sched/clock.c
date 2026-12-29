@@ -329,6 +329,10 @@ int clock_set_zone(const struct clock_zone *in)
     z.flags = CLOCK_ZONE_CHOSEN;
     if (!zone_valid(&z))
         return -EINVAL;
+    /* Nothing after the name's '\0' is kept (K889): whatever the caller
+     * left there would go on to every program that reads the zone. */
+    size_t name_length = strnlen(z.name, sizeof z.name);
+    memset(z.name + name_length, 0, sizeof z.name - name_length);
     mutex_lock(&zone_lock);
     zone_load();
     int32_t delta_minutes = z.offset_minutes - zone.offset_minutes;

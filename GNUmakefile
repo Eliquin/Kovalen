@@ -144,7 +144,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/keymap.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
-                    build/user/lib/blake2b.o \
+                    build/user/lib/blake2b.o build/user/lib/program_note.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
@@ -205,7 +205,7 @@ CSHARP_PROGRAMS := cshello cstests cscounter
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
-ABI_V1_PROGRAMS := abiv1basic abiv1threads
+ABI_V1_PROGRAMS := abiv1basic abiv1threads abiv1more
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(COMMAND_PROGRAMS) \
                        $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
@@ -1703,8 +1703,14 @@ build/limine-early-fault.conf: build/limine-test.conf
 	@sed 's/^\( *cmdline: selftest\)/\1 early_fault_test/' $< > $@
 build/kovalen-early-fault.iso: build/limine-early-fault.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-early-fault.conf,$@,test,,,rust)
-test-early-fault: build/kovalen-early-fault.iso
-	tests/early-fault-test.sh build/kovalen-early-fault.iso
+# And a crash inside a crash (K887): "nested_crash_test" panics with a
+# report that faults on purpose; the end marker and the test exit must come.
+build/limine-nested-crash.conf: build/limine-test.conf
+	@sed 's/^\( *cmdline: selftest\)/\1 nested_crash_test/' $< > $@
+build/kovalen-nested-crash.iso: build/limine-nested-crash.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-nested-crash.conf,$@,test,,,rust)
+test-early-fault: build/kovalen-early-fault.iso build/kovalen-nested-crash.iso
+	tests/early-fault-test.sh build/kovalen-early-fault.iso build/kovalen-nested-crash.iso
 test: test-early-fault
 
 # The boot option acpi=noaml (the menu's "ACPI's AML interpreter off"):

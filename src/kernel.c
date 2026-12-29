@@ -391,10 +391,14 @@ static int hang_rescue_thread(void *argument)
  * services. */
 static void boot_stage_hang_answer(enum boot_stage stage, const char *why)
 {
-    if (boot_stage_info(stage)->class == BOOT_STAGE_FATAL)
+    switch (boot_stage_hang_choose(stage, __atomic_load_n(&rescue_possible, __ATOMIC_ACQUIRE))) {
+    case BOOT_HANG_STOP_FATAL:
         panic("%s", why);
-    if (!__atomic_load_n(&rescue_possible, __ATOMIC_ACQUIRE))
+    case BOOT_HANG_STOP_TOO_EARLY:
         panic("%s; too early for the rescue console (no file system yet)", why);
+    case BOOT_HANG_RESCUE:
+        break;
+    }
     klog_fail("Boot stage: %s. The rescue console opens; no services start", why);
     strlcpy(hang_reason, why, sizeof hang_reason);
     struct thread *t = thread_create("rescue console", hang_rescue_thread, hang_reason);
@@ -906,6 +910,22 @@ static void start_process_one(void)
     klog_ok("Init: %s started as process %ld", INIT_PROGRAM, process_pid(p));
 }
 
+/* One of make test's crash checks (early_fault_test, nested_crash_test)
+ * asked on the command line, with selftest. Never on a release kernel: a
+ * boot menu edit must not be able to crash it on purpose (review of
+ * K887); said in the log instead (tests/boot-policy-test.sh's
+ * release-crashtest case). */
+static bool crash_test_asked(const char *word)
+{
+    if (!boot_cmdline_has("selftest") || !boot_cmdline_has(word))
+        return false;
+    if (boot_policy_built() == BOOT_POLICY_RELEASE) {
+        klog_warn("Tests: '%s' ignored - a release build does not crash on purpose", word);
+        return false;
+    }
+    return true;
+}
+
 /* --------------------------------------------------------------------------
  * The entry point. Limine jumps here. It must never return - there is
  * nothing to return TO.
@@ -942,7 +962,7 @@ void kmain(void)
     hhdm_offset = boot->hhdm_offset;
     /* make test's early-fault check (K139): a fault where the Legion's
      * was - before the screen and the interrupt table - must be reported. */
-    if (boot_cmdline_has("selftest") && boot_cmdline_has("early_fault_test"))
+    if (crash_test_asked("early_fault_test"))
         (void)*(volatile uint64_t *)0x8000000000000000ull;      /* non-canonical: #GP */
 
     /* 3. The screen. Without one we keep running with serial output only:
@@ -995,6 +1015,14 @@ void kmain(void)
     gdt_init();
     idt_init();
     boot_log_cpu_tables();
+    /* make test's nested-crash check (K887): a panic whose report faults
+     * must still end with the end marker and the test runner's exit,
+     * never a silent halt that waits out the hang guard. */
+    if (crash_test_asked("nested_crash_test")) {
+        ktest_mark_running(true);
+        panic_test_fault_in_report();
+        panic("nested crash test: this report faults on purpose");
+    }
 
     /* 5. Memory. */
     boot_stage_begin(BOOT_STAGE_MEMORY);

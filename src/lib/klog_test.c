@@ -37,6 +37,29 @@ KTEST(klog_tags_and_indents)
     KCHECK_STR_EQ(out, "[ INFO ] x");
 }
 
+/* K887: the crash report renders a history slot whose writer an NMI may
+ * have stopped mid-copy, so its text may have no '\0'. The render reads
+ * at most the slot, never what lies behind it. */
+KTEST(klog_crash_render_of_an_unterminated_slot_stays_in_the_slot)
+{
+    char text[KLOG_TEXT_MAX + 40];
+    memset(text, 'a', KLOG_TEXT_MAX);                    /* the slot: no '\0' */
+    memset(text + KLOG_TEXT_MAX, 'Z', 39);               /* the next slot */
+    text[sizeof text - 1] = '\0';
+    char out[400];
+    klog_render_bounded(KLOG_INFO, text, KLOG_TEXT_MAX, out, sizeof out);
+    KCHECK(strchr(out, 'Z') == NULL);
+    size_t as = 0;
+    for (const char *p = out; *p != '\0'; p++)
+        as += *p == 'a';
+    KCHECK_EQ(as, KLOG_TEXT_MAX - 1);                    /* as a kept text */
+    /* A terminated text renders as klog_render does. */
+    klog_render_bounded(KLOG_WARN, "disk  gone", KLOG_TEXT_MAX, out, sizeof out);
+    KCHECK_STR_EQ(out, "[ WARN ] disk gone");
+    klog_render_bounded(KLOG_OK, "abcdef", 3, out, sizeof out);
+    KCHECK_STR_EQ(out, "[  OK  ] abc");
+}
+
 KTEST(klog_word_wrap)
 {
     char out[256];
@@ -409,4 +432,25 @@ KTEST(klog_entries_keep_the_ring_when_a_line_lands_mid_read)
         if (strcmp(got[i].source, "KtestMid") == 0)
             seen = true;
     KCHECK(seen);
+}
+
+/* K887: the lib benchmark records its lines into a log book of its own:
+ * the kernel's history and stream are exactly as they were. */
+KTEST(klog_benchmark_book_leaves_the_kernels_log_alone)
+{
+    struct klog_entries_info before, after;
+    struct klog_entry one;
+    (void)klog_entries(UINT64_MAX, &one, 1, &before);
+    uint64_t stream_before = klog_stream_position();
+    struct klog_book *book = klog_bench_book_new();
+    KCHECK(book != NULL);
+    if (book == NULL)
+        return;
+    for (unsigned i = 0; i < 1000; i++)
+        klog_bench_line(book, KLOG_INFO, "Bench: one log line, number %u", i);
+    klog_bench_book_free(book);
+    (void)klog_entries(UINT64_MAX, &one, 1, &after);
+    KCHECK_EQ(after.next, before.next);
+    KCHECK_EQ(after.first_kept, before.first_kept);
+    KCHECK_EQ(klog_stream_position(), stream_before);
 }

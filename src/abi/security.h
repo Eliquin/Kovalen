@@ -361,4 +361,8 @@ struct security_request {
     uint8_t  data[SECURITY_REQUEST_DATA_MAX];
 };
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct security_request) == 16656, "ABI");
+
 #endif

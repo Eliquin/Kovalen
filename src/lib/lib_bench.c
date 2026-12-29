@@ -6,10 +6,12 @@
  *   lib    memcpy, memmove and memset small (8-64 bytes), medium (256
  *          bytes-4 KiB) and large (64 KiB-1 MiB), aligned and not;
  *          memmove of overlapping areas both ways; ksnprintf of a
- *          typical log line; one klog line end to end (history, stream,
- *          screen and serial) and its rendering alone; SHA-256 of 4 KiB;
- *          AES-256-XTS of one 4 KiB unit in software (AES-NI turned off
- *          for the measurement) and with AES-NI when the processor has it
+ *          typical log line; one klog line recorded (format, history,
+ *          serial render, stream; into a log book of the benchmark's own,
+ *          no console: K887) and its screen rendering alone; SHA-256 of
+ *          4 KiB; AES-256-XTS of one 4 KiB unit in software (AES-NI turned
+ *          off for the benchmark's own thread only, K887) and with AES-NI
+ *          when the processor has it
  *          (value `aes_ni`: QEMU's default processor has none); one AES-128
  *          block in software (Wi-Fi's CCMP without AES-NI); a kernel
  *          address turned into a function name (crash reports, the
@@ -95,11 +97,15 @@ static void bench_snprintf(void *arg, uint64_t n)
     }
 }
 
+/* One line recorded as klog records it (format, history, serial render,
+ * stream) - into a book of the benchmark's own: the kernel's log is left
+ * as it was, and the console (the screen, the serial port), which used to
+ * be most of what this measured, is not in it (K887). */
 static void bench_klog(void *arg, uint64_t n)
 {
-    (void)arg;
+    struct klog_book *book = arg;
     for (uint64_t i = 0; i < n; i++)
-        klog_info("Bench: one log line, number %lu", i);
+        klog_bench_line(book, KLOG_INFO, "Bench: one log line, number %lu", i);
 }
 
 static void bench_klog_render(void *arg, uint64_t n)
@@ -231,7 +237,13 @@ KBENCH(lib)
 
     copy_cases(kb);
     kbench_time(kb, "ksnprintf_log_line", bench_snprintf, NULL);
-    kbench_time(kb, "klog_line", bench_klog, NULL);
+    struct klog_book *book = klog_bench_book_new();
+    if (book != NULL) {
+        kbench_time(kb, "klog_line_record", bench_klog, book);
+        klog_bench_book_free(book);
+    } else {
+        kbench_fail(kb, "no memory for a log book of the benchmark's own");
+    }
     kbench_time(kb, "klog_render", bench_klog_render, NULL);
     kbench_time(kb, "sha256_4k", bench_sha256, NULL);
 
@@ -239,7 +251,8 @@ KBENCH(lib)
     for (size_t i = 0; i < sizeof key; i++)
         key[i] = (uint8_t)(i * 13 + 1);
     bool had = aes_hardware_test_use(false);
-    aes_xts_init(&xts_keys, key);
+    if (aes_xts_init(&xts_keys, key) != 0)
+        xts_failed = true;
     aes128_init(&aes128_key, key);
     kbench_time(kb, "aes_xts_4k_encrypt_software", bench_xts_encrypt, NULL);
     kbench_time(kb, "aes_xts_4k_decrypt_software", bench_xts_decrypt, NULL);
@@ -248,14 +261,15 @@ KBENCH(lib)
     bool hardware = aes_hardware();
     kbench_value(kb, "aes_ni", "present", hardware ? 1 : 0);
     if (hardware) {
-        aes_xts_init(&xts_keys, key);
+        if (aes_xts_init(&xts_keys, key) != 0)
+            xts_failed = true;
         kbench_time(kb, "aes_xts_4k_encrypt_aesni", bench_xts_encrypt, NULL);
         kbench_time(kb, "aes_xts_4k_decrypt_aesni", bench_xts_decrypt, NULL);
     }
     aes_hardware_test_use(had);
     aes_xts_wipe(&xts_keys);
     if (xts_failed)
-        kbench_fail(kb, "aes_xts refused a 4 KiB unit");
+        kbench_fail(kb, "aes_xts refused its key or a 4 KiB unit");
     secure_zero(&aes128_key, sizeof aes128_key);
     secure_zero(key, sizeof key);
 

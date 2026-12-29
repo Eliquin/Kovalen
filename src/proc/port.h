@@ -93,6 +93,10 @@ int port_receive(struct port *port, struct port_message **message_out, uint64_t 
  * copying it to the program failed). */
 void port_message_return(struct port *port, struct port_message *message);
 
+/* Tests only (proc/syscall.c, K889): make the next PORT_RECEIVE by a
+ * program named "abiprobe" fail to tell it the handle it installed. */
+void port_test_fail_attached_info_copy(bool fail);
+
 /* Free a message, dropping its attached reference if it still has one. */
 void port_message_free(struct port_message *message);
 

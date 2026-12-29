@@ -9,6 +9,7 @@
 #include "apppackage.h"
 #include "abi/program.h"
 #include "lib/sha256.h"
+#include "lib/program_note.h"
 
 static int interface_check(kz_archive *archive, size_t program, const struct appconf *conf,
                            char *why, size_t why_size);
@@ -115,13 +116,17 @@ int kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
 }
 
 /* The ABI number in an ELF program's Kovalen mark (abi/program.h), from
- * the first n bytes of the file; 0 if there is none. *need gets how many
- * bytes from the start would hold all the notes, when n is too few (the
- * user library's linker script puts the note after .rodata, musl's crt1
- * at the start). */
-static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need)
+ * the first n bytes of the file; 0 if there is none, or marks of two
+ * versions. *minor gets the highest minor note's M (0 without one: K889).
+ * Every note segment is read, as the loader does (lib/program_note.h), so
+ * both reach one verdict. *need gets how many bytes from the start would
+ * hold all the notes, when n is too few (then 0 is returned: the caller
+ * reads that much and asks again; the user library's linker script puts
+ * the note after .rodata, musl's crt1 at the start). */
+static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need, uint32_t *minor)
 {
     *need = 0;
+    *minor = 0;
     if (n < 64 || memcmp(f, "\x7f" "ELF", 4) != 0 || f[4] != 2 || f[5] != 1)
         return 0;
     uint64_t phoff;
@@ -131,6 +136,8 @@ static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need)
     memcpy(&phnum, f + 56, 2);
     if (phentsize < 56)
         return 0;
+    struct program_note_scan scan;
+    program_note_scan_start(&scan);
     for (uint16_t i = 0; i < phnum; i++) {
         uint64_t at = phoff + (uint64_t)i * phentsize;
         if (at > n || n - at < 56)
@@ -147,25 +154,18 @@ static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need)
                 *need = offset + size;
             continue;
         }
-        /* Each note: namesz, descsz, type, the name and the description,
-         * each padded to 4 bytes. */
-        for (uint64_t p = offset; p + 12 <= offset + size;) {
-            uint32_t h[3];
-            memcpy(h, f + p, 12);
-            uint64_t name_end = p + 12 + ((h[0] + 3u) & ~3u);
-            uint64_t next = name_end + ((h[1] + 3u) & ~3u);
-            if (next > offset + size)
-                break;
-            if (h[0] == KOVALEN_NOTE_NAME_SIZE && h[1] == 4 && h[2] == KOVALEN_NOTE_PROGRAM &&
-                memcmp(f + p + 12, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0) {
-                uint32_t abi;
-                memcpy(&abi, f + name_end, 4);
-                return abi;
-            }
-            p = next;
-        }
+        /* Every note segment, by the loader's own rules (lib/program_note.c:
+         * a malformed note ends a segment's walk, all marks one version,
+         * the highest minor note counts; review of K889). */
+        program_note_scan_segment(&scan, f + offset, (size_t)size);
     }
-    return 0;
+    if (*need > n)
+        return 0;               /* a note segment further in: read up to it, then decide */
+    *need = 0;
+    if (!scan.marked || scan.conflicting)
+        return 0;
+    *minor = scan.minor;
+    return scan.abi;
 }
 
 /* The app interface (docs/APPS-SDK.md section 1): what app.conf says it
@@ -183,7 +183,8 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
                          * always comes before unpacking, refuses it and says
                          * exactly what is wrong */
     uint64_t need = 0;
-    uint32_t built = mark_abi(head, length, &need);
+    uint32_t minor = 0;
+    uint32_t built = mark_abi(head, length, &need, &minor);
     if (built == 0 && need > length && need <= kz_entry_at(archive, program)->size &&
         need <= KAPP_MAX_BYTES) {
         /* The note is further in: read up to its end. */
@@ -196,7 +197,7 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
         int status = kz_read_entry(archive, program, more, (size_t)need, true, &got, &r);
         if (status == KZ_OK) {
             uint64_t again;
-            built = mark_abi(more, got, &again);
+            built = mark_abi(more, got, &again, &minor);
         }
         free(more);
         if (status != KZ_OK)
@@ -225,6 +226,12 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
     if (needs > KOVALEN_NOTE_ABI) {
         snprintf(why, why_size, "it needs Kovalen's app interface %u, and this Kovalen has %u: "
                  "update Kovalen first", (unsigned)needs, (unsigned)KOVALEN_NOTE_ABI);
+        return -1;
+    }
+    if (built == KOVALEN_NOTE_ABI && minor > KOVALEN_NOTE_ABI_MINOR) {
+        snprintf(why, why_size, "it is built for app interface %u.%u, and this Kovalen has "
+                 "%u.%u: update Kovalen first", (unsigned)built, (unsigned)minor,
+                 (unsigned)KOVALEN_NOTE_ABI, (unsigned)KOVALEN_NOTE_ABI_MINOR);
         return -1;
     }
     if (needs < KOVALEN_NOTE_ABI_MIN) {

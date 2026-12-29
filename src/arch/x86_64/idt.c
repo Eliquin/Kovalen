@@ -425,8 +425,7 @@ static void print_code_bytes(uint64_t rip)
 __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f,
                                                        uint64_t cr2)
 {
-    if (!panic_begin())
-        cpu_halt_forever();
+    panic_begin();
 
     uint64_t n = f->vector;
     char where[96];

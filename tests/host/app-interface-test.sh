@@ -105,11 +105,51 @@ rc=0; out=$(cd "$WORK" && python3 tools/app_interface.py check --release 2>&1) |
 [ $rc -ne 0 ] || fail "an unfrozen addition passed a release check"
 grep -qF SOCKET_LATER_ADDITION <<<"$out" || fail "the release check didn't name the addition ($out)"
 (cd "$WORK" && python3 tools/app_interface.py freeze-additions >/dev/null)
-ls "$WORK/src/abi/interface/" | grep -q '^v1\.2\.lock$' || fail "freeze-additions didn't write v1.2.lock"
+ls "$WORK/src/abi/interface/" | grep -q '^v1\.3\.lock$' || fail "freeze-additions didn't write v1.3.lock"
+# K889: the new lock is v1.3, so the kernel's minor number must follow.
+rc=0; out=$(cd "$WORK" && python3 tools/app_interface.py check --release 2>&1) || rc=$?
+[ $rc -ne 0 ] || fail "a new lock passed with KOVALEN_NOTE_ABI_MINOR left behind"
+grep -qF KOVALEN_NOTE_ABI_MINOR <<<"$out" || fail "the check didn't name KOVALEN_NOTE_ABI_MINOR ($out)"
+sed -i 's/^#define KOVALEN_NOTE_ABI_MINOR  2u/#define KOVALEN_NOTE_ABI_MINOR  3u/' "$WORK/src/abi/program.h"
+grep -q 'KOVALEN_NOTE_ABI_MINOR  3u' "$WORK/src/abi/program.h" || fail "test setup: KOVALEN_NOTE_ABI_MINOR not found"
 rc=0; (cd "$WORK" && python3 tools/app_interface.py check --release >/dev/null 2>&1) || rc=$?
 [ $rc -eq 0 ] || fail "the release check failed after freezing"
 sed -i 's/^#define SOCKET_LATER_ADDITION 7u/#define SOCKET_LATER_ADDITION 8u/' "$WORK/src/abi/socket.h"
 expect fail "a frozen addition changed" SOCKET_LATER_ADDITION
+
+# K889: the headers kovalen.h pulls in are locked too (v1.2.lock).
+fresh
+sed -i 's/^#define DISK_ALIGN /#define DISK_ALIGN 4096 \/\/ /' "$WORK/src/abi/disk.h"
+grep -q '^#define DISK_ALIGN 4096' "$WORK/src/abi/disk.h" || fail "test setup: DISK_ALIGN not found"
+expect fail "a number in a header kovalen.h pulls in changed" DISK_ALIGN
+fresh
+sed -i 's/^#define KOVALEN_NOTE_ABI_MINOR  2u/#define KOVALEN_NOTE_ABI_MINOR  1u/' "$WORK/src/abi/program.h"
+expect fail "the minor number below the newest lock" KOVALEN_NOTE_ABI_MINOR
+# hwinfo's answers grow by appending (abi/hwinfo.h): a size may grow; a
+# field may not move.
+fresh
+python3 - "$WORK/src/abi/hwinfo.h" <<'PY'
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+old = "struct hwinfo_random {\n"
+assert old in s, "test setup: struct hwinfo_random not found"
+start = s.index(old); end = s.index("\n};", start)
+s = s[:end] + "\n    uint64_t appended_later;" + s[end:]
+s = re.sub(r"_Static_assert\(sizeof\(struct hwinfo_random\)[^;]*;", "", s)
+open(p, "w").write(s)
+PY
+expect pass "a hwinfo answer grew at its end"
+fresh
+python3 - "$WORK/src/abi/hwinfo.h" <<'PY'
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+old = "struct hwinfo_random {\n    struct hwinfo_header h;\n"
+assert old in s, "test setup: hwinfo_random's header not found"
+s = s.replace(old, old + "    uint64_t inserted_early;\n", 1)
+s = re.sub(r"_Static_assert\(sizeof\(struct hwinfo_random\)[^;]*;", "", s)
+open(p, "w").write(s)
+PY
+expect fail "a field inserted in a hwinfo answer" hwinfo_random
 
 find "$WORK" -mindepth 1 -delete
 if [ $failures -eq 0 ]; then

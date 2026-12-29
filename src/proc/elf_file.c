@@ -17,6 +17,7 @@
  * that write are refused while it runs.
  */
 #include "proc/elf.h"
+#include "lib/program_note.h"
 #include "proc/process.h"
 #include "fs/vfs.h"
 #include "mm/vmm.h"
@@ -92,24 +93,27 @@ static int load_segment(struct process *p, struct vfs_file *file, const struct e
     return 0;
 }
 
-/* Does one of the candidate notes hold the Kovalen mark? 0, -ENOEXEC
- * (none does) or a read error. */
+/* Do the note segments, all of them, make this a Kovalen program this
+ * kernel runs (lib/program_note.h, as elf_marked)? 0, -ENOEXEC or a read
+ * error. */
 static int check_mark(struct vfs_file *file, const struct elf_info *info)
 {
     uint8_t *buffer = kmalloc(ELF_NOTE_MAX);
     if (buffer == NULL)
         return -ENOMEM;
-    int err = -ENOEXEC;
-    for (size_t i = 0; err == -ENOEXEC && i < info->note_count; i++) {
+    struct program_note_scan scan;
+    program_note_scan_start(&scan);
+    int err = 0;
+    for (size_t i = 0; err == 0 && i < info->note_count; i++) {
         const struct elf_note *n = &info->notes[i];
-        int r = read_exact(file, n->file_offset, buffer, (size_t)n->file_size);
-        if (r < 0)
-            err = r;
-        else if (elf_note_is_kovalen(buffer, (size_t)n->file_size))
-            err = 0;
+        err = read_exact(file, n->file_offset, buffer, (size_t)n->file_size);
+        if (err == 0)
+            program_note_scan_segment(&scan, buffer, (size_t)n->file_size);
     }
     kfree(buffer);
-    return err;
+    if (err < 0)
+        return err;
+    return program_note_scan_runs(&scan) ? 0 : -ENOEXEC;
 }
 
 int elf_load_file(struct process *p, struct vfs_file *file, uint64_t size,

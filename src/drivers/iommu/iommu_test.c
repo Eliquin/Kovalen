@@ -27,6 +27,7 @@
 #include "sched/thread.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/klog.h"
 
 /* ---- building DMAR tables ---------------------------------------------------- */
 
@@ -835,4 +836,34 @@ KTEST(iommu_remapping_switches_off_and_on_again)
     iommu_get_stats(&s);
     KCHECK(s.units_remapping >= 1);
     KCHECK_EQ(s.remap_entries, entries);
+}
+
+/* K882: the lockdown's failure path. A device it could not block is
+ * counted (kmain then fails the security stage: the rescue console) and
+ * stays as it was; the next lockdown blocks it. Needs a blocked device
+ * without a driver, an RMRR or a display role (the IOMMU run has them). */
+KTEST(iommu_lockdown_counts_a_device_it_could_not_block)
+{
+    if (!iommu_active())
+        return;
+    const struct pci_device *dev = NULL;
+    for (size_t i = 0; i < pci_device_count() && dev == NULL; i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (iommu_device_state(d) == IOMMU_DEVICE_BLOCKED && iommu_test_passthrough(d) == 0)
+            dev = d;
+    }
+    if (dev == NULL) {
+        klog_info("iommu test: no blocked device to put back in pass-through; skipped");
+        return;
+    }
+    KCHECK_EQ(iommu_device_state(dev), IOMMU_DEVICE_PASSTHROUGH);
+    iommu_test_fail_lockdown(1);
+    size_t failed = iommu_lockdown();
+    enum iommu_device_state after_failure = iommu_device_state(dev);
+    size_t failed_again = iommu_lockdown();
+    iommu_test_fail_lockdown(0);
+    KCHECK_EQ(failed, 1);
+    KCHECK_EQ(after_failure, IOMMU_DEVICE_PASSTHROUGH);
+    KCHECK_EQ(failed_again, 0);
+    KCHECK_EQ(iommu_device_state(dev), IOMMU_DEVICE_BLOCKED);
 }

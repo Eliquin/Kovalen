@@ -123,6 +123,47 @@ bool boot_stage_hung(enum boot_stage stage, uint64_t start_ms, uint64_t now_ms)
     return now_ms - start_ms > (uint64_t)stages[stage].deadline_ms + BOOT_STAGE_HANG_GRACE_MS;
 }
 
+bool boot_stage_hang_mark(enum boot_stage stage, struct boot_stage_record *r,
+                          uint64_t now_ms, bool *acted, uint64_t *ran_ms)
+{
+    *ran_ms = 0;
+    if (*acted || !boot_stage_hung(stage, r->start_ms, now_ms))
+        return false;
+    *ran_ms = now_ms - r->start_ms;
+    r->failed = true;
+    r->recovered = true;
+    ksnprintf(r->problem, sizeof r->problem, "hung: %lu s", *ran_ms / 1000);
+    *acted = true;
+    return true;
+}
+
+void boot_stage_hang_why(enum boot_stage stage, uint64_t ran_ms, const char *boot_thread_wait,
+                         char *out, size_t size)
+{
+    if ((unsigned)stage >= BOOT_STAGES) {
+        if (size > 0)
+            out[0] = '\0';
+        return;
+    }
+    if (boot_thread_wait != NULL && boot_thread_wait[0] != '\0')
+        ksnprintf(out, size, "boot stage '%s' did not finish in %lu s (deadline %u s); "
+                  "the boot thread waits for %s", stages[stage].name, ran_ms / 1000,
+                  stages[stage].deadline_ms / 1000, boot_thread_wait);
+    else
+        ksnprintf(out, size, "boot stage '%s' did not finish in %lu s (deadline %u s); "
+                  "the boot thread is running", stages[stage].name, ran_ms / 1000,
+                  stages[stage].deadline_ms / 1000);
+}
+
+enum boot_stage_hang_choice boot_stage_hang_choose(enum boot_stage stage, bool rescue_possible)
+{
+    if ((unsigned)stage >= BOOT_STAGES || stages[stage].class == BOOT_STAGE_FATAL)
+        return BOOT_HANG_STOP_FATAL;
+    if (!rescue_possible)
+        return BOOT_HANG_STOP_TOO_EARLY;
+    return BOOT_HANG_RESCUE;
+}
+
 bool boot_stage_ended_late(enum boot_stage stage, uint64_t took_ms, bool waits_cut,
                            uint64_t before_waits_ms)
 {
@@ -886,31 +927,22 @@ void boot_stage_watch_hang(uint64_t now_ms, const char *boot_thread_wait)
         return;
     uint64_t flags = spin_lock_irqsave(&lock);
     enum boot_stage s = current;
+    uint64_t ran_ms = 0;
+    /* Decided under the lock the boot thread takes to leave its last
+     * stage (boot_stage_begin): either it left first, and this stage is
+     * not current, or it sees hang_acted as it leaves and starts no
+     * services beside the rescue console (the outside audit of src/boot:
+     * set after the unlock, both could run). Marked once only
+     * (boot_stage_hang_mark: a second hung round finds `acted`). */
+    bool acted = __atomic_load_n(&hang_acted, __ATOMIC_ACQUIRE);
     bool hung = s < BOOT_STAGES && clock_is_known() &&
-                boot_stage_hung(s, records[s].start_ms, now_ms);
-    uint64_t ran_ms = hung ? now_ms - records[s].start_ms : 0;
-    if (hung) {
-        records[s].failed = true;
-        records[s].recovered = true;
-        ksnprintf(records[s].problem, sizeof records[s].problem, "hung: %lu s", ran_ms / 1000);
-        /* Decided under the lock the boot thread takes to leave its last
-         * stage (boot_stage_begin): either it left first, and this stage
-         * is not current, or it sees this as it leaves and starts no
-         * services beside the rescue console (the outside audit of
-         * src/boot: set after the unlock, both could run). */
+                boot_stage_hang_mark(s, &records[s], now_ms, &acted, &ran_ms);
+    if (hung)
         __atomic_store_n(&hang_acted, true, __ATOMIC_RELEASE);
-    }
     spin_unlock_irqrestore(&lock, flags);
     if (!hung)
         return;
     char why[160];
-    if (boot_thread_wait != NULL && boot_thread_wait[0] != '\0')
-        ksnprintf(why, sizeof why, "boot stage '%s' did not finish in %lu s (deadline %u s); "
-                  "the boot thread waits for %s", stages[s].name, ran_ms / 1000,
-                  stages[s].deadline_ms / 1000, boot_thread_wait);
-    else
-        ksnprintf(why, sizeof why, "boot stage '%s' did not finish in %lu s (deadline %u s); "
-                  "the boot thread is running", stages[s].name, ran_ms / 1000,
-                  stages[s].deadline_ms / 1000);
+    boot_stage_hang_why(s, ran_ms, boot_thread_wait, why, sizeof why);
     hang_handler(s, why);
 }

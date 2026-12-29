@@ -189,9 +189,10 @@ static int64_t write_op(uint64_t level, uint64_t user_text, uint64_t length)
         return -EINVAL;
     size_t n = length > LOG_LINE_MAX ? LOG_LINE_MAX : (size_t)length;
     char text[LOG_LINE_MAX + 1];
-    if (copy_from_user(text, (const void *)user_text, n) < 0)
+    long got = copy_text_from_user(text, (const char *)user_text, n);
+    if (got < 0)
         return -EFAULT;
-    n = program_log_clean(text, n);
+    n = program_log_clean(text, (size_t)got);
     text[n] = '\0';
     if (n == 0)
         return -EINVAL;                 /* "\0...": nothing to say */

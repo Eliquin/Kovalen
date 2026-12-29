@@ -262,15 +262,21 @@ struct slot_keys {
     uint8_t mac_key[32];
 };
 
-static void derive(const struct slot *s, const char *password, struct slot_keys *k)
+/* 0, or -EINVAL when PBKDF2 refuses (0 iterations: header_valid and
+ * new_slot_iterations already keep the count in its bounds; K887). */
+static int derive(const struct slot *s, const char *password, struct slot_keys *k)
 {
     uint8_t kek[32];
-    pbkdf2_sha256(password, strlen(password), s->salt, sizeof s->salt, s->iterations, kek,
-                  sizeof kek);
+    if (pbkdf2_sha256(password, strlen(password), s->salt, sizeof s->salt, s->iterations, kek,
+                      sizeof kek) != 0) {
+        secure_zero(k, sizeof *k);
+        return -EINVAL;
+    }
     hmac_sha256(kek, sizeof kek, "wrap 1", 6, k->pad);
     hmac_sha256(kek, sizeof kek, "wrap 2", 6, k->pad + 32);
     hmac_sha256(kek, sizeof kek, "check", 5, k->mac_key);
     secure_zero(kek, sizeof kek);
+    return 0;
 }
 
 static void slot_check(const struct header *h, int index, const struct slot *s,
@@ -339,7 +345,11 @@ static int fill_slot(struct header *h, int index, const char *name, const char *
         return err;
     name_tag(&s, name, s.tag);
     struct slot_keys k;
-    derive(&s, password, &k);
+    err = derive(&s, password, &k);
+    if (err < 0) {
+        secure_zero(&s, sizeof s);
+        return err;
+    }
     for (int i = 0; i < VOLUME_KEY; i++)
         s.wrapped[i] = key[i] ^ k.pad[i];
     slot_check(h, index, &s, k.mac_key, s.check);
@@ -373,7 +383,10 @@ static int unwrap(const struct header *h, const char *name, const char *password
         }
     }
     struct slot_keys k;
-    derive(s, password, &k);
+    if (derive(s, password, &k) < 0) {
+        secure_zero(key, VOLUME_KEY);
+        return -EACCES;
+    }
     uint8_t check[32];
     slot_check(h, index < 0 ? 0 : index, s, k.mac_key, check);
     bool right = index >= 0 && constant_time_equal(check, s->check, 32);
@@ -588,7 +601,13 @@ static int open_with(struct block_device *under, const struct header *h, int cur
     mutex_init(&v->lock, "crypt volume");
     mutex_init(&v->drain_lock, "crypt volume drain");
     semaphore_init(&v->drained, 0, "crypt volume drained");
-    aes_xts_init(&v->xts, key);
+    if (aes_xts_init(&v->xts, key) != 0) {
+        /* Equal halves (IEEE 1619): a volume key no volume of ours
+         * makes (random_bytes_secure); refused, not used (K887). */
+        kfree(bounce);
+        kfree(v);
+        return -EINVAL;
+    }
     struct block_device *disk = under->parent != NULL ? under->parent : under;
     strlcpy(v->dev.name, device_name, sizeof v->dev.name);
     strlcpy(v->dev.model, "Encrypted volume", sizeof v->dev.model);

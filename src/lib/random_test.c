@@ -12,6 +12,8 @@
 #include "sched/thread.h"
 #include "lib/kprintf.h"
 #include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "arch/x86_64/cpu.h"
 
 KTEST(random_is_seeded_at_boot)
 {
@@ -215,4 +217,35 @@ KTEST(random_becomes_ready_only_from_one_full_reseed)
     KCHECK(s_full.ready);
     KCHECK_EQ(s_full.reseeds, s0.reseeds + 1);
     KCHECK_EQ(s_full.pool_bits, 0);
+}
+
+/* K887: random_bytes with no event noted since the last fold skips
+ * hashing the event slots again (nothing new to add); one new event and
+ * the next call folds them. Interrupts are off on this CPU; the other
+ * CPUs' events may still come, so "far fewer folds than calls". */
+KTEST(random_bytes_folds_events_only_when_there_are_new_ones)
+{
+    struct random_stats *before = kmalloc(sizeof *before), *after = kmalloc(sizeof *after);
+    KCHECK(before != NULL && after != NULL);
+    uint8_t out[32];
+    random_bytes(out, sizeof out);
+    uint64_t flags = irq_save();
+    random_get_stats(before);
+    for (int i = 0; i < 1000; i++)
+        random_bytes(out, sizeof out);
+    random_get_stats(after);
+    irq_restore(flags);
+    uint64_t idle_folds = after->event_folds - before->event_folds;
+    uint64_t events = after->events - before->events;
+    /* A new event (an unknown source: mixed in, never credited). */
+    random_note_event(RANDOM_SOURCES, 0x1234);
+    random_get_stats(before);
+    random_bytes(out, sizeof out);
+    random_get_stats(after);
+    uint64_t new_folds = after->event_folds - before->event_folds;
+    kfree(before);
+    kfree(after);
+    KCHECK(idle_folds <= events + 1);   /* one per event that came (+1: one just before) */
+    KCHECK(idle_folds < 500);
+    KCHECK(new_folds >= 1);
 }

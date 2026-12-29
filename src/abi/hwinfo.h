@@ -2106,4 +2106,9 @@ struct hwinfo_boot_check {
 _Static_assert(sizeof(struct hwinfo_boot_check) == 16 + 32 + 160 + 72 * HWINFO_BOOT_CHECK_FILES,
                "struct hwinfo_boot_check is ABI");
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct hwinfo_cpu_interrupts) == 24, "ABI");
+_Static_assert(sizeof(struct hwinfo_pci_bar) == 24, "ABI");
+
 #endif

@@ -171,6 +171,37 @@ const char *boot_efi_region_problem(uint64_t physical, uint64_t pages, uint64_t 
  * a size near UINT64_MAX can't wrap around to look small). G3c. */
 const char *boot_efi_map_problem(uint64_t physical, uint64_t size, uint64_t limit);
 
+/*
+ * Make a memory map's entries of different types stop overlapping
+ * (K882): the stricter type wins. Free RAM (USABLE) loses to every other
+ * type, the bootloader's memory (given out after the boot) to every type
+ * but free RAM; two entries both never given out are left as they are.
+ * The losing entry is cut back; when the stricter one sits inside it, it
+ * becomes two pieces - with no room for the second (`max` entries in
+ * all), that piece is not used and its bytes are added to *lost (RAM
+ * lost, never RAM given out twice). Entries cut to nothing are dropped,
+ * and the map ends sorted by address. Returns the overlaps cut. Before,
+ * pmm panicked on a free/bootloader overlap and missed a free/reserved
+ * one altogether.
+ */
+size_t boot_memory_map_trim(struct boot_memory_region *map, size_t *count, size_t max,
+                            uint64_t *lost);
+
+/*
+ * NULL if `size` bytes at `physical` (an address the bootloader handed
+ * over: the screen's memory, a loaded file, a firmware table) can be what
+ * the bootloader says they are, else why not (K882): reaching past
+ * `limit` (as above), or overlapping an entry of `map` the kernel would
+ * give out as free RAM (USABLE) or that is BAD - the page allocator would
+ * then hand the screen, a program file or the ACPI root to whoever asked
+ * next. Entries of the other types (reserved, ACPI, the bootloader's,
+ * "kernel and modules", framebuffer), and addresses no entry covers (the
+ * BIOS area, device memory), are fine. `size` 0 checks one byte. Every
+ * entry of `map` ends at or below `limit` (boot_memory_region_fix).
+ */
+const char *boot_range_map_problem(const struct boot_memory_region *map, size_t count,
+                                   uint64_t physical, uint64_t size, uint64_t limit);
+
 struct boot_efi_region {
     uint64_t physical;
     uint64_t pages;                       /* 4 KiB pages                    */
@@ -213,6 +244,9 @@ struct boot_info {
     uint64_t memory_dropped;    /* entries beyond the limit (should be 0) */
     uint64_t memory_invalid;    /* entries with no length or past the
                                  * physical limit: dropped or cut short   */
+    uint64_t memory_overlaps;   /* overlaps of different types cut back
+                                 * (boot_memory_map_trim; should be 0)    */
+    uint64_t memory_overlap_lost; /* bytes not used for want of a slot    */
 
     /* The screen, if the bootloader set one up. */
     bool     framebuffer_present;
@@ -247,6 +281,9 @@ struct boot_info {
      * 64-bit "_SM3_"); 0 if the bootloader found none. */
     uint64_t smbios_entry32_physical;
     uint64_t smbios_entry64_physical;
+    /* A firmware table address refused (boot_range_map_problem; then 0
+     * above): the first one and why, for the boot log (K882). */
+    char     tables_problem[112];
 
     /* Who started us: for the boot log only, never needed to run. */
     char bootloader_name[32];           /* "Limine"                         */
