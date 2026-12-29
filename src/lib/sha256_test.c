@@ -223,6 +223,10 @@ KTEST(pbkdf2_refuses_zero_iterations_and_a_wrapping_block_counter)
  * they are known: the digest's words less the initial hash values (FIPS
  * 180-4 6.2.2 step 4). Interrupts are off, so nothing else writes there
  * between the call and the look. Words of 0 are not looked for.
+ * Compiler-dependent: today's build keeps the working variables in
+ * registers, so this passes with the scrub taken out too (checked,
+ * December 2026); it guards a build that spills them. The scrub itself
+ * is proven by secure_stack_scrub_wipes_the_dead_frames_below.
  */
 static const uint32_t sha256_initial[8] = {
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
