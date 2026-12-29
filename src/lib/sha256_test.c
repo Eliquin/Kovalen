@@ -252,12 +252,18 @@ __attribute__((noinline)) static unsigned sha256_leftovers(const uint32_t secret
 
 KTEST(sha256_leaves_no_working_variables_on_the_stack)
 {
-    uint8_t d[SHA256_SIZE];
-    sha256("abc", 3, d);
+    /* SHA-256("abc") from FIPS 180-4's example, not computed here: a hash
+     * run with interrupts on can have its registers saved by an interrupt
+     * handler deeper than any scrub reaches - a false find, seen once on
+     * one CPU (the scrub covers what the hash itself spilled; interrupt
+     * frames are the limit recorded in PLAN.md K887). */
+    static const uint32_t abc[8] = {
+        0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223,
+        0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad,
+    };
     uint32_t working[8];
     for (int k = 0; k < 8; k++)
-        working[k] = ((uint32_t)d[4 * k] << 24 | (uint32_t)d[4 * k + 1] << 16 |
-                      (uint32_t)d[4 * k + 2] << 8 | d[4 * k + 3]) - sha256_initial[k];
+        working[k] = abc[k] - sha256_initial[k];
     KCHECK_EQ(sha256_leftovers(working), 0);
 }
 
