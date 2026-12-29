@@ -182,11 +182,14 @@ static bool no_cpu_word(uint64_t *out)
 
 KTEST(random_becomes_ready_only_from_one_full_reseed)
 {
+    /* Everything is recorded first and checked after the restore: a
+     * check returns at once, and must never leave the generator not ready
+     * with the scripted CPU source in place for the tests after it. */
     struct random_test_saved saved;
     random_test_unready(&saved);
     random_cpu_test_source before = random_set_cpu_test_source(no_cpu_word);
     random_test_fold_unlimited(true);
-    struct random_stats s0, s1;
+    struct random_stats s0, s_short, s_full;
     random_get_stats(&s0);
     /* Three counted seeds of 16 bytes: 64 bits each, 192 in all. */
     uint8_t seed[16];
@@ -194,19 +197,22 @@ KTEST(random_becomes_ready_only_from_one_full_reseed)
         memset(seed, 0x30 + i, sizeof seed);
         random_add_seed(seed, sizeof seed, true);
     }
-    KCHECK_EQ(random_fold_now(), 0);    /* the person asks: still not enough */
-    random_get_stats(&s1);
-    KCHECK(!s1.ready);
-    KCHECK_EQ(s1.reseeds, s0.reseeds);  /* no key from a short pool */
-    KCHECK(s1.credited_bits >= 192);
+    int fold = random_fold_now();       /* the person asks: still not enough */
+    random_get_stats(&s_short);
     /* The fourth makes 256 in the one pool: one reseed, and READY. */
     memset(seed, 0x40, sizeof seed);
     random_add_seed(seed, sizeof seed, true);
-    random_get_stats(&s1);
-    KCHECK(s1.ready);
-    KCHECK_EQ(s1.reseeds, s0.reseeds + 1);
+    random_get_stats(&s_full);
     random_test_fold_unlimited(false);
     random_set_cpu_test_source(before);
     random_test_restore(&saved);
+
     KCHECK(random_ready());
+    KCHECK_EQ(fold, 0);
+    KCHECK(!s_short.ready);
+    KCHECK_EQ(s_short.reseeds, s0.reseeds);     /* no key from a short pool */
+    KCHECK(s_short.pool_bits >= 192 && s_short.pool_bits < 256);   /* kept: HWINFO shows it */
+    KCHECK(s_full.ready);
+    KCHECK_EQ(s_full.reseeds, s0.reseeds + 1);
+    KCHECK_EQ(s_full.pool_bits, 0);
 }

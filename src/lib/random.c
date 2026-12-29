@@ -675,11 +675,16 @@ void random_init(void)
             credit_locked(jitter, &credited_jitter);
     }
     secure_zero(digest, sizeof digest);
-    reseed_locked();
+    /* A key from this pool only if it is enough (reseed_locked); short of
+     * it, its CPU words and jitter stay in it, credit and all, for the
+     * input to top up (the fresh review of audit 5: an unconditional
+     * reseed here threw a short boot's credit away). */
+    if (pool_bits >= READY_BITS)
+        reseed_locked();
     bool now_ready = random_ready();
     bool broken = cpu_broken;
     broken_unlogged = false;            /* (said just below) */
-    uint32_t bits = credited_total;
+    uint32_t bits = now_ready ? credited_total : pool_bits;
     spin_unlock_irqrestore(&random_lock, flags);
 
     if (broken)
@@ -710,6 +715,7 @@ void random_get_stats(struct random_stats *out)
     uint64_t flags = spin_lock_irqsave(&random_lock);
     out->ready = random_ready();
     out->credited_bits = credited_total;
+    out->pool_bits = pool_bits;
     out->reseeds = reseeds;
     out->cpu_words = cpu_words;
     out->cpu_failures = cpu_failures;

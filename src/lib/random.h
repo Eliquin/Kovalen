@@ -150,6 +150,8 @@ struct random_stats {
     /* What READY came from: bits credited from each (whole bits). */
     uint32_t cpu_bits, jitter_bits_credited, input_bits, seed_bits;
     uint32_t pending_input_bits;    /* earned by events, not folded in yet */
+    uint32_t pool_bits;             /* credited in the pool now: READY comes
+                                     * from one reseed of READY_BITS here  */
     uint64_t ready_ms;              /* uptime it became ready; 0: not yet  */
     uint64_t folds, last_fold_ms;   /* random_fold_now's                   */
     uint64_t seeds_mixed, seeds_counted;

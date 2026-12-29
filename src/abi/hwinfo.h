@@ -1955,9 +1955,11 @@ _Static_assert(sizeof(struct hwinfo_log_entries) == 48 + 216 * HWINFO_LOG_ENTRIE
  *   flags            HWINFO_RANDOM_*: READY; the CPU's generator counted
  *                    (or not trusted: random.trust_cpu=off; or broken);
  *                    the saved seed used / trusted (counted); COARSE (below)
- *   credited_bits    entropy credited toward READY since the start (all
- *                    sources; READY at ready_bits, 256), with what input
- *                    earned but the generator has not folded in yet
+ *   credited_bits    not READY: the entropy gathered toward READY now (the
+ *                    pool's credit - READY comes from one reseed of
+ *                    ready_bits, 256, in it - with what input earned but
+ *                    the generator has not folded in yet); READY: the
+ *                    credit since the start
  *   cpu_bits, jitter_bits, input_bits, seed_bits
  *                    of those, from each origin (a source's credit is
  *                    counted as it is folded in)

@@ -627,3 +627,17 @@ check; %n consuming nothing; utf16_to_utf8 leaving no terminator.
 
 Owner (29 December 2026, K882): devices behind an IOMMU unit that never
 switched on are reported and the boot goes on (unchanged code).
+
+### Fresh review of the audit 5 fixes (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No path gives secure bytes before a full 256-bit reseed; READY always reachable; locking sound; jitter, klog, %n, UTF-16 changes correct | true as far as read | - |
+| 1 random_init still reseeds a short pool, throwing a short boot's CPU and jitter credit away | true | fixed: reseeds only with 256 bits in the pool; the boot log's figure is the pool's while not ready. Boot-only: no KTEST can rerun random_init (stated) |
+| 2 HWINFO, login and Settings show credit since boot, not what READY needs | true | fixed: random_stats.pool_bits; HWINFO's credited_bits is the pool's (plus pending input) while not ready; hwinfo.h comment corrected |
+| 3 The new KTEST leaves the generator not ready if a check fails | true | fixed: values recorded, state restored, then checked |
+| 4 The KTEST doesn't cover reseed_locked's condition, maybe_reseed or random_init | true | the fold and seed guards are covered (mutations caught); the rest is recorded in K887 |
+| 5 Restore keeps READY from known test seeds | true, test-only | as the stress test does already; recorded |
+
+After: random, urandom, devfs, hwinfo and seed tests 49/49 on 4 CPUs and
+on 1; the boot reached READY from timing jitter with the period-two rule.
