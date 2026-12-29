@@ -1013,9 +1013,11 @@ static int mode_reserved(void)
 }
 
 /* "porthandle": the kernel test has made this program's next receive of
- * a handle fail to say which handle it is (K889). The receive must answer
- * -EFAULT with nothing left behind - the number not taken, the message
- * still queued with its handle - and the next receive get it all. */
+ * a handle fail to say which handle it is (K889). The receive answers
+ * -EFAULT, the handle it installed closed again the normal way (another
+ * thread may have used the number meanwhile: its close callbacks must
+ * run) and the message consumed - nothing is left in the table, nothing
+ * comes back on the next receive. */
 static int mode_porthandle(void)
 {
     int port = (int)syscall0(SYS_PORT_CREATE);
@@ -1033,9 +1035,12 @@ static int mode_porthandle(void)
     struct port_message_info info;
     CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == -EFAULT);
     CHECK(syscall1(SYS_HANDLE_CLOSE, probe) == -EBADF);     /* not left in the table */
-    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == 4);
-    CHECK(memcmp(buf, "pong", 4) == 0 && info.handle == probe);
     CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == -ETIMEDOUT);
+    /* The port still works: the next message, handle and all. */
+    CHECK(SC5(SYS_PORT_SEND, send, "ping", 4, shm, RIGHT_READ) == 0);
+    info.handle = -1;
+    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == 4);
+    CHECK(memcmp(buf, "ping", 4) == 0 && info.handle == probe);
     if (info.handle >= 0)
         CHECK(syscall1(SYS_HANDLE_CLOSE, info.handle) == 0);
     syscall1(SYS_HANDLE_CLOSE, send);

@@ -831,23 +831,30 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
         message->attached = NULL;
     }
     if (message->attached != NULL) {
-        int h = handle_install(&me->handles, message->attached, message->attached_rights);
+        uint32_t generation = 0;
+        int h = handle_install_tagged(&me->handles, message->attached,
+                                      message->attached_rights, &generation);
         if (h >= 0) {
             info.handle = h;
             bool fail = strcmp(me->name, "abiprobe") == 0 &&
                         __atomic_exchange_n(&fail_attached_info_copy, false, __ATOMIC_ACQ_REL);
             if (fail || copy_to_user((void *)info_out, &info, info_size) < 0) {
                 /* The program can't be told its handle (another thread
-                 * unmapped `info_out`): take it back, unseen, and put the
-                 * message back, handle and all - as for a bad buffer
-                 * above (K889: the handle stayed, never told). If the
-                 * program closed the number meanwhile, it had it: the
-                 * message is then delivered as it stands. */
-                if (handle_take_back(&me->handles, h, message->attached) == 0) {
-                    port_message_return(port, message);
-                    kobject_put(object);
-                    return -EFAULT;
-                }
+                 * unmapped `info_out`; K889: the handle stayed, never
+                 * told). Another of its threads may already have used the
+                 * number - guessable, the lowest free one - e.g. taken a
+                 * POSIX lock through it, so the handle is closed the
+                 * normal way, close callbacks and all (they can't be
+                 * undone - a port's receiver or a socket would be gone -
+                 * so the message is not put back: it is consumed, and the
+                 * program, which pulled its own buffer away, gets -EFAULT).
+                 * Only if the slot is still this install: one the
+                 * program closed and got filled again, even with the same
+                 * object, is its own now (review of K889). */
+                handle_close_installed(&me->handles, h, message->attached, generation);
+                port_message_free(message);
+                kobject_put(object);
+                return -EFAULT;
             }
         }
     }

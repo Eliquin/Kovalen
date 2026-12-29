@@ -50,10 +50,17 @@ void handle_table_init(struct handle_table *table)
     for (int i = 0; i < HANDLE_TABLE_SIZE; i++) {
         table->slots[i].object = NULL;
         table->slots[i].rights = 0;
+        table->slots[i].generation = 0;
     }
 }
 
 int handle_install(struct handle_table *table, struct kobject *object, uint32_t rights)
+{
+    return handle_install_tagged(table, object, rights, NULL);
+}
+
+int handle_install_tagged(struct handle_table *table, struct kobject *object,
+                          uint32_t rights, uint32_t *generation)
 {
     kobject_get(object);
     uint64_t flags = spin_lock_irqsave(&table->lock);
@@ -61,6 +68,9 @@ int handle_install(struct handle_table *table, struct kobject *object, uint32_t 
         if (table->slots[i].object == NULL) {
             table->slots[i].object = object;
             table->slots[i].rights = rights;
+            table->slots[i].generation++;
+            if (generation != NULL)
+                *generation = table->slots[i].generation;
             spin_unlock_irqrestore(&table->lock, flags);
             return i;
         }
@@ -81,6 +91,7 @@ int handle_install_at(struct handle_table *table, int h, struct kobject *object,
     if (free) {
         table->slots[h].object = object;
         table->slots[h].rights = rights;
+        table->slots[h].generation++;
     }
     spin_unlock_irqrestore(&table->lock, flags);
     if (!free) {
@@ -117,23 +128,8 @@ int handle_get(struct handle_table *table, int h, enum kobject_type type,
     return result;
 }
 
-int handle_take_back(struct handle_table *table, int h, const struct kobject *expected)
-{
-    if (h < 0 || h >= HANDLE_TABLE_SIZE || expected == NULL)
-        return -EBADF;
-    h = (int)spec_index((uint64_t)h, HANDLE_TABLE_SIZE);   /* as in handle_get */
-    uint64_t flags = spin_lock_irqsave(&table->lock);
-    struct kobject *object = table->slots[h].object;
-    if (object == expected) {
-        table->slots[h].object = NULL;
-        table->slots[h].rights = 0;
-    }
-    spin_unlock_irqrestore(&table->lock, flags);
-    if (object != expected)
-        return -EBADF;
-    kobject_put(object);                /* the table's; the caller still holds one */
-    return 0;
-}
+static int close_checked(struct handle_table *table, int h, const struct kobject *expected,
+                         bool check_generation, uint32_t generation);
 
 int handle_close(struct handle_table *table, int h)
 {
@@ -142,11 +138,28 @@ int handle_close(struct handle_table *table, int h)
 
 int handle_close_if(struct handle_table *table, int h, const struct kobject *expected)
 {
+    return close_checked(table, h, expected, false, 0);
+}
+
+int handle_close_installed(struct handle_table *table, int h, const struct kobject *expected,
+                           uint32_t generation)
+{
+    if (expected == NULL)
+        return -EBADF;
+    return close_checked(table, h, expected, true, generation);
+}
+
+/* Close handle `h`; with `expected`, only while it holds that object, and
+ * with `check_generation`, only while the slot is still that install. */
+static int close_checked(struct handle_table *table, int h, const struct kobject *expected,
+                         bool check_generation, uint32_t generation)
+{
     if (h < 0 || h >= HANDLE_TABLE_SIZE)
         return -EBADF;
     h = (int)spec_index((uint64_t)h, HANDLE_TABLE_SIZE);   /* as in handle_get */
     uint64_t flags = spin_lock_irqsave(&table->lock);
-    if (expected != NULL && table->slots[h].object != expected) {
+    if ((expected != NULL && table->slots[h].object != expected) ||
+        (check_generation && table->slots[h].generation != generation)) {
         spin_unlock_irqrestore(&table->lock, flags);
         return -EBADF;                  /* closed (and maybe reused) meanwhile */
     }
