@@ -43,9 +43,14 @@ void panic_test_fault_in_report(void)
 }
 
 /* How long a crash inside a crash waits for the first report to finish:
- * a report is a few KB, about half a second at 115200 baud; generous so a
- * slow serial line or a long stack trace is not cut into. */
+ * a report is a few KB, about half a second at 115200 baud. It waits
+ * while the report is still being written - the serial port took bytes
+ * in the last NESTED_WAIT_SECONDS - up to NESTED_WAIT_MAX_SECONDS, so a
+ * slow line or a long stack trace is not cut into (review of K887), and a
+ * report that stopped (this CPU's own, which faulted) is given up on
+ * after one quiet window. */
 #define NESTED_WAIT_SECONDS 5
+#define NESTED_WAIT_MAX_SECONDS 60
 /* The TSC's rate before the timer has measured it (an early crash): a
  * high guess, so the wait is never shorter than meant, only longer. */
 #define NESTED_TSC_HZ_GUESS 4000000000ull
@@ -67,10 +72,21 @@ __attribute__((noreturn)) static void panic_nested(void)
     uint64_t hz = timer_tsc_hz();
     if (hz == 0)
         hz = NESTED_TSC_HZ_GUESS;
-    uint64_t start = tsc_read_raw();
-    while (!__atomic_load_n(&panic_report_done, __ATOMIC_ACQUIRE) &&
-           tsc_read_raw() - start < hz * NESTED_WAIT_SECONDS)
+    uint64_t start = tsc_read_raw(), window_start = start;
+    uint64_t bytes = serial_bytes_written();
+    while (!__atomic_load_n(&panic_report_done, __ATOMIC_ACQUIRE)) {
+        uint64_t now = tsc_read_raw();
+        if (now - start >= hz * NESTED_WAIT_MAX_SECONDS)
+            break;
+        if (now - window_start >= hz * NESTED_WAIT_SECONDS) {
+            uint64_t b = serial_bytes_written();
+            if (b == bytes)
+                break;                      /* a whole window without a byte */
+            bytes = b;
+            window_start = now;
+        }
         __builtin_ia32_pause();
+    }
     if (!__atomic_load_n(&panic_report_done, __ATOMIC_ACQUIRE)) {
         serial_write("\n[crash] another fault while the crash report was printed: "
                      "the report above is cut off\n");
