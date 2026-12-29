@@ -1703,8 +1703,14 @@ build/limine-early-fault.conf: build/limine-test.conf
 	@sed 's/^\( *cmdline: selftest\)/\1 early_fault_test/' $< > $@
 build/kovalen-early-fault.iso: build/limine-early-fault.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-early-fault.conf,$@,test,,,rust)
-test-early-fault: build/kovalen-early-fault.iso
-	tests/early-fault-test.sh build/kovalen-early-fault.iso
+# And a crash inside a crash (K887): "nested_crash_test" panics with a
+# report that faults on purpose; the end marker and the test exit must come.
+build/limine-nested-crash.conf: build/limine-test.conf
+	@sed 's/^\( *cmdline: selftest\)/\1 nested_crash_test/' $< > $@
+build/kovalen-nested-crash.iso: build/limine-nested-crash.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-nested-crash.conf,$@,test,,,rust)
+test-early-fault: build/kovalen-early-fault.iso build/kovalen-nested-crash.iso
+	tests/early-fault-test.sh build/kovalen-early-fault.iso build/kovalen-nested-crash.iso
 test: test-early-fault
 
 # The boot option acpi=noaml (the menu's "ACPI's AML interpreter off"):

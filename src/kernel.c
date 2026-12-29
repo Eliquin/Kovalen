@@ -995,6 +995,14 @@ void kmain(void)
     gdt_init();
     idt_init();
     boot_log_cpu_tables();
+    /* make test's nested-crash check (K887): a panic whose report faults
+     * must still end with the end marker and the test runner's exit,
+     * never a silent halt that waits out the hang guard. */
+    if (boot_cmdline_has("selftest") && boot_cmdline_has("nested_crash_test")) {
+        ktest_mark_running(true);
+        panic_test_fault_in_report();
+        panic("nested crash test: this report faults on purpose");
+    }
 
     /* 5. Memory. */
     boot_stage_begin(BOOT_STAGE_MEMORY);
