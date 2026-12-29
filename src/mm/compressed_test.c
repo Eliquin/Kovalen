@@ -639,38 +639,45 @@ KTEST(a_freed_compressed_page_leaves_nothing_behind)
  * than trusted. */
 KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
 {
-    phys_addr_t fa, fb;
-    uint8_t *a = test_page(&fa), *b = test_page(&fb);
-    KCHECK(a != NULL && b != NULL);
-    text_page(a, 11);
-    text_page(b, 12);
-    uint64_t ha = 0, hb = 0;
-    int sa = compressed_store(a, &ha), sb = compressed_store(b, &hb);
-    bool same_page = sa == 0 && sb == 0 && (ha >> 6) == (hb >> 6);
-    int neighbour = -1, big_header = 0, after = -1;
-    if (same_page) {
-        /* The lower slot's length runs 100 bytes into the next slot. */
-        uint64_t low = (ha & 63) < (hb & 63) ? ha : hb, high = low == ha ? hb : ha;
-        size_t bytes = 0;
-        (void)compressed_slot_for_tests(low, &bytes);
-        compressed_set_length_for_tests(low, (uint16_t)(bytes + 100));
-        compressed_free(low);
-        neighbour = compressed_load(high, b);    /* untouched by that free */
-        /* The header's slot size made bigger than its class. */
-        uint16_t was = compressed_set_slot_size_for_tests(high, SLOT_AREA_FOR_TESTS);
-        big_header = compressed_load(high, b);
-        compressed_set_slot_size_for_tests(high, was);
-        after = compressed_load(high, b);
-        compressed_free(high);
-    } else {
-        if (sa == 0)
-            compressed_free(ha);
-        if (sb == 0)
-            compressed_free(hb);
+    /* Three pages of one class, so three slots of one pool page: 0, 1, 2. */
+    phys_addr_t f[3];
+    uint8_t *pg[3];
+    uint64_t h[3] = { 0, 0, 0 };
+    int s[3];
+    for (int i = 0; i < 3; i++) {
+        pg[i] = test_page(&f[i]);
+        KCHECK(pg[i] != NULL);
+        text_page(pg[i], 11);
+        s[i] = compressed_store(pg[i], &h[i]);
     }
-    pmm_free_page(fa);
-    pmm_free_page(fb);
-    KCHECK(same_page);
+    bool laid_out = s[0] == 0 && s[1] == 0 && s[2] == 0 &&
+                    (h[0] >> 6) == (h[1] >> 6) && (h[1] >> 6) == (h[2] >> 6) &&
+                    (h[0] & 63) == 0 && (h[1] & 63) == 1 && (h[2] & 63) == 2;
+    int neighbour = -1, big_header = 0, after = -1;
+    if (laid_out) {
+        /* Slot 1's length runs 100 bytes into slot 2; freeing slot 1
+         * must leave slot 2 whole. */
+        size_t bytes = 0;
+        (void)compressed_slot_for_tests(h[1], &bytes);
+        compressed_set_length_for_tests(h[1], (uint16_t)(bytes + 100));
+        compressed_free(h[1]);
+        h[1] = 0;
+        neighbour = compressed_load(h[2], pg[2]);
+        /* The header's slot size made bigger than its class: slot 0 (whose
+         * place doesn't move with the size) would load, so only the
+         * geometry check refuses it. */
+        uint16_t was = compressed_set_slot_size_for_tests(h[0], SLOT_AREA_FOR_TESTS);
+        big_header = compressed_load(h[0], pg[0]);
+        compressed_set_slot_size_for_tests(h[0], was);
+        after = compressed_load(h[0], pg[0]);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (s[i] == 0 && h[i] != 0)
+            compressed_free(h[i]);
+        if (pg[i] != NULL)
+            pmm_free_page(f[i]);
+    }
+    KCHECK(laid_out);
     KCHECK_EQ(neighbour, 0);
     KCHECK_EQ(big_header, -EIO);
     KCHECK_EQ(after, 0);
