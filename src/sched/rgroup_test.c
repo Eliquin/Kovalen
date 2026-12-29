@@ -337,3 +337,29 @@ KTEST(rgroup_limits_changed_while_cpus_charge_and_commit)
     KCHECK(st.capped_periods > 0);
     rgroup_put(race.g);
 }
+
+/* K868: a charge timed just before the period began (another CPU read the
+ * clock, then took the lock after a newer charge) counts in this period;
+ * it once restarted the period, dropping the time charged and lifting the
+ * throttle. */
+KTEST(a_late_charge_with_an_older_time_keeps_the_period)
+{
+    struct rgroup *g = rgroup_create("ktlate");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_cpu_cap(g, 500), 0);
+    uint64_t now = timer_uptime_ns() + RGROUP_PERIOD_NS;    /* a fresh period */
+    rgroup_charge(g, 1000, now);
+    uint64_t start = __atomic_load_n(&g->period_start_ns, __ATOMIC_RELAXED);
+    rgroup_charge(g, 1000, now - 5000);                     /* the late one */
+    KCHECK_EQ(__atomic_load_n(&g->period_start_ns, __ATOMIC_RELAXED), start);
+    KCHECK_EQ(__atomic_load_n(&g->period_used_ns, __ATOMIC_RELAXED), 2000);
+    rgroup_charge(g, RGROUP_PERIOD_NS * 64, now);           /* past any budget */
+    KCHECK(rgroup_throttled(g));
+    rgroup_charge(g, 1, now - 1);
+    KCHECK(rgroup_throttled(g));                            /* still throttled */
+    KCHECK_EQ(rgroup_set_cpu_cap(g, 0), 0);
+    rgroup_put(g);
+}
+

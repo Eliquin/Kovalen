@@ -160,10 +160,14 @@ static uint64_t budget_ns(uint32_t cap)
     return RGROUP_PERIOD_NS * cpus * cap / RGROUP_CPU_CAP_MAX;
 }
 
-/* Start a new period if this one is over (g->lock held). */
+/* Start a new period if this one is over (g->lock held). A `now` from
+ * before the period's start (another CPU read the clock just before this
+ * period began, then took the lock after) belongs to this period: once it
+ * started a new one, dropping what was charged and lifting the throttle
+ * (K868). */
 static void roll_period(struct rgroup *g, uint64_t now)
 {
-    if (now - g->period_start_ns < RGROUP_PERIOD_NS && now >= g->period_start_ns)
+    if (now < g->period_start_ns || now - g->period_start_ns < RGROUP_PERIOD_NS)
         return;
     g->period_start_ns = now;
     g->period_used_ns = 0;
