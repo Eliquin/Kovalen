@@ -1669,6 +1669,14 @@ static void test_rgroups(void)
     EXPECT(code, EXIT_KILLED);
     handle_close(sp.handle);
     EXPECT(rgroup_kill(g), 0);                           /* nobody left */
+    /* K858: a program in a group with limits can't make a group of its
+     * own to leave them (syscalltest rgroupcreate exits 0 when refused). */
+    const char *escape[] = { "syscalltest", "rgroupcreate" };
+    pid = spawn_in(g, escape, 2, &sp);
+    CHECK(pid > 0);
+    EXPECT(wait_child(pid, &code), pid);
+    EXPECT(code, 0);
+    handle_close(sp.handle);
     /* Unused means 0: envp without PROCESS_SPAWN_ENVIRONMENT. */
     struct process_spawn_env r;
     memset(&r, 0, sizeof r);
@@ -1793,6 +1801,27 @@ int main(int argc, char **argv)
         return hold(argv[2], argv[3], argv[4]);
     /* `syscalltest taskman`: only the task manager's calls (the kernel's
      * task manager tests run this; the full run covers everything). */
+    /* K859: run as an agent's program: it may lower its own priority but
+     * not raise it again (the person lowered it, or it did). Exit 0 when
+     * every refusal held. */
+    if (argc == 2 && strcmp(argv[1], "agentlimits") == 0) {
+        int bad = 0;
+        if (sched_set_priority(0, PRIORITY_LOW) != 0) { printf("agentlimits: lowering refused\n"); bad++; }
+        if (sched_get_priority(0) != PRIORITY_LOW) { printf("agentlimits: not lowered\n"); bad++; }
+        int r = sched_set_priority(0, PRIORITY_NORMAL);
+        if (r != -EPERM) { printf("agentlimits: raising back gave %d\n", r); bad++; }
+        if (sched_set_priority(0, PRIORITY_IDLE) != 0) { printf("agentlimits: lowering again refused\n"); bad++; }
+        return bad == 0 ? 0 : 1;
+    }
+    if (argc == 2 && strcmp(argv[1], "rgroupcreate") == 0) {
+        struct process_rgroup_limits free_group;
+        memset(&free_group, 0, sizeof free_group);
+        strlcpy(free_group.name, "escape", sizeof free_group.name);
+        int r = rgroup_create(&free_group);
+        if (r >= 0)
+            printf("syscalltest rgroupcreate: a group inside a limited one was made\n");
+        return r == -EPERM ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "taskman") == 0) {
         test_task_manager();
         printf("syscalltest taskman: %s (%d failures)\n", failures ? "FAILED" : "passed",
