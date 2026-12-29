@@ -427,3 +427,23 @@ Cost (tools/bench_ab.sh, 5 alternated boots each, proc_syscall, arch_irq, sched_
 | F8 the flags stay writable after boot; the test hook ships | true, low | open (K870) |
 
 After the fixes: the speculation, NMI, handle, signal and system call tests, twice, 42/42 on 1 CPU and 48/48 on 4 CPUs.
+
+### The full test before Helium-848, and the camera race test (29 December 2026)
+
+Full `make test` on d45713c: plain kernel 1757/1757; IOMMU 723/724 - `a_closing_camera_stream_races_the_switch_and_stop_safely` (900 closes, no ending met a closing stream). Rerun 3 times behind the IOMMU: 1/3; in no-AML 310/311 the same test. Every other part passed (host checks, Secure Boot, boot policy, boot stages, recovery, boot menu, GPT stick, secure screen, hw faults, service kill, scrollback, battery, Rust and C# checks, quick fuzzers, early fault, C# 20/20).
+
+Bisected: Development 3-9 hits per 200 closes; 9e4d431 the same; 4419e03 (NMI code the test never runs) none. The window - a stream with no reference left, still current - is a few instructions wide (the test's streams never start, so the slow stop never widens it), and under QEMU meeting it depended on the kernel's layout. Fixed in the test: a destroy hook runs the three ending paths inside the window on every close (20 closes, 60 met at 0, every run); the racer part stays, its hits reported. Mutation (a reference taken at 0, the original bug): caught.
+
+## K877: the compressed pool's bookkeeping out of its pages (29 December 2026)
+
+Outside review of src/mm (owner, 29 December 2026), checked against the code:
+
+| Claim | Verdict | Action |
+|---|---|---|
+| A damaged pool header ends the program at the fault, then panics the kernel in the teardown's compressed_free | true (vmm teardown frees parked handles; decode refused the same header) | descriptors in kernel memory; the test overwrites a program's whole pool page and lets the teardown run |
+| The K854 test restores the header before freeing, hiding it | true | it no longer restores |
+| decode dereferences the frame a handle names before knowing it is a pool page | true | handles name descriptors; no frame is read for an unknown handle |
+| Separate a bad handle (kernel bug, panic) from damaged pool memory (end the program) | agreed | a bad handle still panics; damage can no longer reach the bookkeeping |
+| (found while checking) the header's list links reached the next allocation | true | gone with the header |
+
+Tests: 130/130 mm tests twice on 1 CPU, 36/36 compressed/cold/reclaim twice on 4 CPUs. Mutation (decode trusting the page's stored length): caught.
