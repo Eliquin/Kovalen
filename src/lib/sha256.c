@@ -247,13 +247,43 @@ void secure_zero(void *p, size_t size)
  * those frames were, so wiping its own top `size` bytes wipes theirs -
  * whatever the compiler chose to spill. (libsodium's sodium_stackzero
  * does the same.) noinline: it must have a frame of its own, at the
- * caller's depth; only the top `size` bytes are touched, so a deep stack
- * is never walked past its guard page.
+ * caller's depth (plus secure_stack_scrub's few words of return address
+ * and saved registers, which are themselves overwritten by the call);
+ * only `size` bytes are touched, so a deep stack is never walked past
+ * its guard page.
  */
+/* One frame of exactly N bytes of area, its top `size` wiped. A fixed
+ * 2 KiB area for every request added that much stack depth to every
+ * SHA final, on 16 KiB kernel stacks (review of K887): each request takes
+ * the smallest of these that holds it, so the frame is the size it
+ * wipes, rounded up to the next 512 bytes. */
+#define SCRUB_FRAME(N)                                                       \
+    __attribute__((noinline)) static void scrub_##N(size_t size)             \
+    {                                                                        \
+        uint8_t area[N];                                                     \
+        secure_zero(area + sizeof area - size, size);                        \
+    }
+SCRUB_FRAME(512)
+SCRUB_FRAME(1024)
+SCRUB_FRAME(1536)
+SCRUB_FRAME(2048)
+_Static_assert(SECURE_STACK_SCRUB_MAX == 2048, "scrub_2048 is the largest frame");
+
 __attribute__((noinline)) void secure_stack_scrub(size_t size)
 {
-    uint8_t area[SECURE_STACK_SCRUB_MAX];
-    if (size > sizeof area)
-        size = sizeof area;
-    secure_zero(area + sizeof area - size, size);
+    /* (This frame holds no area; the compiler tail-calls the chosen
+     * scrub_N - checked with objdump, December 2026: frames of N + 16
+     * bytes - so it lies where a one-frame scrub's would. A frame's size
+     * shows only in rsp inside it, which a test can't see from outside,
+     * hence no test of the depth itself.) */
+    if (size > SECURE_STACK_SCRUB_MAX)
+        size = SECURE_STACK_SCRUB_MAX;
+    if (size <= 512)
+        scrub_512(size);
+    else if (size <= 1024)
+        scrub_1024(size);
+    else if (size <= 1536)
+        scrub_1536(size);
+    else
+        scrub_2048(size);
 }
