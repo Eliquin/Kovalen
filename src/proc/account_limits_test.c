@@ -258,3 +258,48 @@ KTEST(audio_streams_one_account_takes_only_its_share)
     KCHECK_EQ(audio_stream_count(), streams);
     KCHECK_EQ(audio_list_programs(NULL, 0), programs);
 }
+
+/* Audit 7, K972: an agent's shared memory, all its objects together, is
+ * at most 1/SHM_AGENT_SHARE_DIVISOR of its person's share - the rest stays
+ * for the person's own windows, which draw from the same share. */
+KTEST(shared_memory_an_agent_takes_only_its_part_of_the_persons_share)
+{
+    uint64_t limit = account_limit(A, ACCOUNT_SHM_PAGES);
+    size_t part = (size_t)(limit / SHM_AGENT_SHARE_DIVISOR);
+    size_t chunk = SHM_MAX_BYTES / PAGE_SIZE;
+    size_t count = part / chunk + 2;
+    struct shm **held = kzalloc(count * sizeof *held);
+    KCHECK(held != NULL);
+    if (held == NULL)
+        return;
+    const uint32_t agent = 4321;
+    struct cred saved = cred_set_current((struct cred){ A, GID_USERS, agent });
+    size_t n = 0, used = 0;
+    int err = 0;
+    while (used < part && n < count) {
+        size_t pages = part - used < chunk ? part - used : chunk;
+        held[n] = shm_create(pages * PAGE_SIZE, &err);
+        if (held[n] == NULL)
+            break;
+        used += pages;
+        n++;
+    }
+    KCHECK_EQ(used, part);
+    KCHECK_EQ(shm_agent_pages(agent), part);
+    struct shm *one = shm_create(PAGE_SIZE, &err);
+    KCHECK(one == NULL);                        /* its part is used */
+    KCHECK_EQ(err, -ENOMEM);
+    KCHECK_EQ(account_usage(A, ACCOUNT_SHM_PAGES), part);   /* the refusal took nothing */
+    /* The person: still has the rest. */
+    cred_set_current((struct cred){ A, GID_USERS, 0 });
+    one = shm_create(PAGE_SIZE, &err);
+    KCHECK(one != NULL);
+    if (one != NULL)
+        kobject_put(&one->object);
+    cred_set_current(saved);
+    for (size_t i = 0; i < n; i++)
+        kobject_put(&held[i]->object);
+    kfree(held);
+    KCHECK_EQ(shm_agent_pages(agent), 0);
+    KCHECK_EQ(account_usage(A, ACCOUNT_SHM_PAGES), 0);
+}

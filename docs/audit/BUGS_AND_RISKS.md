@@ -367,3 +367,53 @@ against the code; verdicts:
 
 Server lens: K873 (machine-check reporting) and K874 (I/O APIC, interrupts
 spread over CPUs) matter most for a server; the 64-CPU limit is in K876.
+
+## 7. src/proc (29 December 2026)
+
+Four fresh reviews (correctness, concurrency, security, maturity and
+performance), none of which saw PLAN.md or docs/. Every claim was checked
+against the code on wip/debt51 (42f966b); fixes on wip/audit-proc. Verdicts
+(claims found by more than one review are listed once):
+
+| Claim | Found by | Verdict | Action |
+|---|---|---|---|
+| PORT_RECEIVE's "can't tell the handle" -EFAULT path returns with the agent's `agent_map_lock` held: the agent's next open panics (recursive mutex), revocation hangs holding `control_mutex` | correctness, concurrency, security (critical) | confirmed | K960 fixed: one exit; KTEST agent_receive_that_cannot_tell_its_handle_gives_the_lock_back (agenttest losthold) |
+| A left-but-not-dead thread switched in reads `p->space` while the exiter frees it (page-table use after free) | concurrency | confirmed (window of a few instructions, real under virtualisation) | K961 fixed: a left thread never loads its program's space |
+| `display_lock` held across `copy_from_user` of the frame: a slow file-backed page delays Ctrl+Alt+Backspace | correctness (low), concurrency (medium) | confirmed | K962 fixed: rectangles read before the lock, pixels copied without sleeping, pages brought in with the lock dropped |
+| Kernel prints into a full terminal wait uninterruptibly: the program can't be killed | concurrency | confirmed | K963 fixed: killable wait; the shell's end also wakes writers |
+| Any desktop app may hand the screen's foreground to its own child, leaving Task Manager outside it | security (medium) | confirmed | K964 fixed: only the holder hands on the screen's foreground |
+| Other accounts read a program's full command line, path and devaccess subject | security (medium) | confirmed | K965 fixed: hidden as the cwd is (root and the own account see them); PROCESS_LIST's names stay (decision below) |
+| `use_slot_locked` KASSERTs a free entry | correctness (low) | confirmed, theoretical | K966 fixed: -EAGAIN |
+| SIGNAL_SEND_THREAD with tid 0 reaches an unstarted thread; an abandoned thread's queued signals stay keyed by a freed pointer | concurrency (low) | confirmed | K967 fixed |
+| A polite stop of an exiting program pins its zombie for the grace period | correctness, concurrency (low) | confirmed | K968 fixed |
+| Any account may stop/play the legacy sound and read every account's recordings list | security (low) | confirmed | K969 fixed |
+| SCHED_SUSPEND skips the foreground rule of signals and End | security (low) | confirmed | K970 fixed (resume stays open) |
+| Port queues are uncharged kernel memory (about 2.4 MiB per process) | security (low) | confirmed | K971 fixed: counted per account and agent |
+| An agent's shared memory has no sub-limit within its person's share | security (low) | confirmed (terminals and audio streams: not in an agent's calls, so not affected) | K972 fixed |
+| process_report_threads prints with process_lock held, interrupts off | concurrency (low) | confirmed (diagnostic only) | K973 fixed: copied under the lock, printed after |
+| Two concurrent hand-overs can lift the input barrier in the wrong order | concurrency (low) | confirmed | K974 fixed: decided by the holder now |
+| su/sudo's "at the keyboard" holds for any terminal window, not only the one in front | security (low) | true | K975 (needs the desktop's window focus in the kernel) |
+| With nobody logged in, power and volume calls are open to every account | security (low) | true but low: logout ends every program of the person (session.c end_all_programs), so only services and programs that ignored the end remain | K976 |
+| The process table (256), threads (256/2048), handles (128, linear scan), spawn arguments (32 / 4 KiB) | maturity | confirmed | K977 |
+| One global irq-off `process_lock`; linear process_find; kill(0/-1) O(N^2); wake-everyone joins, waits and pipes; ports: three copies, no call/reply | maturity, concurrency (low) | confirmed by reading; costs not measured | K978 |
+| No process groups/sessions/job control, `#!`, exec, rusage, crash records, debugger, subreaper | maturity | confirmed | K979 |
+| MEMORY_FIXED drops the old range before adding the new one (ENOMEM leaves a hole) | correctness (info) | true but harmless: POSIX allows it and Linux does the same | none |
+| copy_from_user's K93 check and the copy are two steps | security (info) | true but harmless: only the program's own memory | none |
+| An unprivileged parent may SIGKILL its SPAWN_AS child (sudo) | security (info) | true, intended | decision: kept - the person at the terminal can always stop what they started (Ctrl+C on sudo), as terminal job control does |
+
+Decisions made for the owner (asleep; delegated): the screen's foreground
+is passed on by its holder only (kosh, su and sudo on the screen's console
+hold it when they hand it on, so nothing they do changes); terminals keep
+their rule (the job's tree, inside one window). PROCESS_LIST keeps every
+account's names, accounts and numbers (Task Manager shows the services;
+Windows and `ps` show every program's name too); only the arguments, the
+path and the working folder are the account's own. STATS_SUBJECT answers
+"app:" and "bin:" for anyone (they name no more than the name) and refuses
+another account's "path:". The legacy sound follows the volume's rule.
+Queued messages are charged to the SENDER (who made the allocation; a
+flood fills its own share, not the receiver's). An agent's shared memory
+is a quarter of its person's share.
+
+Server lens (K869): K977 (limits sized from RAM, a growable handle table)
+and K978 (per-process locks, a pid index) matter most for a server; K979's
+crash records and accounting next.

@@ -826,6 +826,11 @@ static void finish_switch(void)
  * With XSAVE (arch/x86_64/fpu.c) the same holds for the AVX/AVX-512
  * registers; xsaveopt then writes only what changed since the load.
  */
+bool sched_thread_loads_program_space(const struct thread *t)
+{
+    return t->process != NULL && !__atomic_load_n(&t->left_process, __ATOMIC_ACQUIRE);
+}
+
 static void switch_hardware(struct cpu *c, struct thread *previous, struct thread *next)
 {
     if (previous->process != NULL && previous->state != THREAD_DEAD) {
@@ -846,7 +851,15 @@ static void switch_hardware(struct cpu *c, struct thread *previous, struct threa
     if (next->process == NULL)
         return;
     user_mode_set_kernel_stack((uint64_t)(next->stack + next->stack_pages * PAGE_SIZE));
-    vmm_activate(process_address_space(next->process));
+    /* A thread that has LEFT its program (process.c leave_locked) runs
+     * only kernel code until it is dead, so it keeps whatever space is
+     * loaded, as a kernel thread does. It must not load its program's:
+     * the exiter waits only for every other thread to have left, then
+     * frees the space - a left thread switched in on another CPU could
+     * read p->space just before and load freed page tables just after
+     * vmm_space_destroy found no CPU in it (audit 7, K961). */
+    if (sched_thread_loads_program_space(next))
+        vmm_activate(process_address_space(next->process));
     spec_switch_to(next->process);      /* IBPB on a change of account or agent */
     /* Each program thread has its own FS base (its thread-local storage,
      * see SYS_THREAD). The kernel never uses FS, so the register simply

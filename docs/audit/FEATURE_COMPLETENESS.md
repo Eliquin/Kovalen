@@ -60,3 +60,28 @@ More complex than needed: the deferred-free machinery for the kernel area
 exists mostly because every heap block over 1 KiB goes through
 `vmm_alloc`; slab classes to 8 KiB would remove most of that traffic. Two
 caches (block and page) each with its own reclaim, budget and wiping.
+
+## 7. src/proc: processes, threads, handles, ports, signals (29 December 2026)
+
+Purpose: run programs as isolated processes with threads, give them
+handles to kernel objects, let them talk (ports, pipes, shared memory)
+and be stopped, all behind the permission checks. Judged against Linux,
+FreeBSD and NT. Source: the maturity review (independent of PLAN.md),
+checked by the lead.
+
+| Capability of a mature process layer | Kovalen | Gap | E/O |
+| --- | --- | --- | --- |
+| Process creation | spawn (no fork, owner's decision K240), image from the page cache, two-phase thread start | no exec in place, no `#!` (K979) | `#!` E; exec O |
+| Pids | 64-bit, never reused (no pid-reuse race) | none | complete |
+| Limits | per account and agent counts (K861) | fixed and small: 256 processes, 128 handles, 32 arguments (K977) | E for servers and builds |
+| Handles | generation-checked, rights, close callbacks outside the lock | fixed 128-slot table, linear scan (K977) | E |
+| Signals | POSIX-like, queues with values, alternate stack, restart | no stop/continue signals, no groups (K979) | E for a shell |
+| Job control | one foreground pid per console with a hand-over stack | no process groups or sessions (K979) | E for a POSIX sh |
+| IPC | ports (kernel-stamped sender), pipes, shm, futexes | no synchronous call/reply, three copies per message (K978) | E (desktop RPC speed) |
+| Accounting | total CPU, private and shared memory, I/O bytes | no user/kernel split, peak RSS, faults, rusage (K979) | E (observability) |
+| Crash handling | kernel log report, one "last crash" | no crash record service, no dumps, no debugger (K979) | E |
+| Scaling | one global irq-off lock | per-process locks, pid index (K978) | E for 12+ threads |
+| AI and people (docs/AI.md 3.1) | agents' calls allow-listed, handles checked at receive, revocation reaches tables and queues; the person's foreground protected (K964); other accounts see names, not arguments (K965) | su's "window in front" (K975) | - |
+
+Maturity class: FUNCTIONAL BUT INCOMPLETE - sound and well checked for a
+desktop, with the server and POSIX-shell gaps above.

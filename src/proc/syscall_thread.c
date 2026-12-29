@@ -483,6 +483,12 @@ int64_t sys_sched(uint64_t op, uint64_t pid_in, uint64_t a, uint64_t a4, uint64_
             result = -EPERM;
         else if (op == SCHED_SUSPEND && process_descends_from(self, pid))
             result = -EPERM;        /* an ancestor: it could never resume us */
+        else if (op == SCHED_SUSPEND && !process_descends_from(target, process_pid(self)) &&
+                 !process_in_foreground(self))
+            result = -EPERM;        /* SIGNAL_SEND's foreground rule (audit 7, K970):
+                                     * freezing is stopping, outside the person's
+                                     * view only for one's own children. Resuming
+                                     * stays open: it only undoes a freeze. */
         else
             result = process_set_suspended(target, op == SCHED_SUSPEND);
         break;

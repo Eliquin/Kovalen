@@ -383,3 +383,23 @@ KTEST(a_sync_wakeup_runs_the_woken_thread_on_the_wakers_cpu)
     kprintf("(%d of 20 on the waker's CPU) ", same);
     KCHECK(same >= 15);
 }
+
+/* Audit 7, K961: a thread that has left its program (process.c
+ * leave_locked) runs only kernel code until it is dead, and the exiter
+ * frees the program's address space as soon as every other thread has
+ * left. Switching such a thread in must not load that space (it could be
+ * freed between the read of p->space and the load). The decision
+ * switch_hardware makes, on a descriptor of each kind. */
+KTEST(a_thread_that_left_its_program_never_loads_its_space)
+{
+    struct thread *t = kzalloc(sizeof *t);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    KCHECK(!sched_thread_loads_program_space(t));       /* a kernel thread */
+    t->process = (struct process *)t;                   /* any program; not read */
+    KCHECK(sched_thread_loads_program_space(t));
+    __atomic_store_n(&t->left_process, true, __ATOMIC_RELEASE);
+    KCHECK(!sched_thread_loads_program_space(t));       /* left: never again */
+    kfree(t);
+}

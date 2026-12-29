@@ -492,6 +492,18 @@ static int64_t job_control(struct process *self, uint64_t op, uint64_t argument)
     bool taking_back = pid == me && by == me;
     if (!taking_back && !in_foreground(self))
         return -EPERM;
+    /* The screen's foreground (no terminal) is passed on only by the
+     * program that HOLDS it, not by any program below it (audit 7, K964):
+     * every app started from the desktop descends from the desktop, the
+     * holder, and could otherwise take the whole screen's foreground for
+     * a child of its own - Task Manager and every other desktop program
+     * would then fall out of it (no End, no signals, no su), and only the
+     * app could give it back. kosh, su and sudo on the screen's console
+     * each hold it when they hand it on (user/lib/command.c), so their
+     * chain is unchanged; it comes back down the chain as each one ends
+     * (proc/handover.h). */
+    if (!taking_back && t == NULL && process_foreground(NULL) != me)
+        return -EPERM;
     if (pid != me) {
         struct process *target = process_find(pid);
         if (target == NULL)

@@ -328,11 +328,18 @@ KTEST(process_details_tell_path_command_line_and_cwd)
     KCHECK(!(seen.flags & (PROCESS_DETAIL_CWD_HIDDEN | PROCESS_DETAIL_CUT)));
     KCHECK_EQ(seen.uid, UID_ROOT);
     KCHECK_EQ(seen.private_bytes, 0);               /* a zombie owns no memory */
-    /* Another account's program: everything but the working directory. */
+    KCHECK(!(seen.flags & PROCESS_DETAIL_COMMAND_HIDDEN));
+    /* Another account's program: not its path, command line or working
+     * directory (audit 7, K965: the arguments can name a person's files
+     * or carry a token); its name, account and numbers, yes. */
     KCHECK_EQ(as_user, 0);
     KCHECK(hidden.flags & PROCESS_DETAIL_CWD_HIDDEN);
+    KCHECK(hidden.flags & PROCESS_DETAIL_COMMAND_HIDDEN);
     KCHECK_EQ(hidden.cwd[0], '\0');
-    KCHECK(strcmp(hidden.path, "/bin/args") == 0);
+    KCHECK_EQ(hidden.path[0], '\0');
+    KCHECK_EQ(hidden.command_line[0], '\0');
+    KCHECK_EQ(hidden.pid, pid);
+    KCHECK_EQ(hidden.uid, UID_ROOT);
     KCHECK_EQ(after, -ESRCH);
     KCHECK_EQ(process_get_details(999999, &root, &d), -ESRCH);
     KCHECK_EQ(process_get_details(0, &root, &d), -ESRCH);

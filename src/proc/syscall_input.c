@@ -180,6 +180,15 @@ void input_foreground_handed_over(int64_t pid)
     int64_t barred = input_barrier(NULL);
     if (barred == 0)
         return;
+    /* Decided by who holds the foreground NOW, not by `pid`, whom this
+     * caller handed it to: this runs after the hand-over's lock, so two
+     * hand-overs racing could check in the other order - one to the
+     * barred program's own child, then a late check of an earlier one
+     * to an outsider lifting the barrier while the barred family holds
+     * the foreground (audit 7, K974). The last check reads the last
+     * holder. */
+    (void)pid;
+    pid = process_foreground(NULL);
     if (pid != 0) {
         struct process *p = process_find(pid);
         bool keep = p != NULL && process_in_input_family(p, barred);

@@ -40,8 +40,22 @@ struct port_message {
     struct kobject  *attached;          /* NULL, or a reference we own   */
     uint32_t         attached_rights;
     uint32_t         size;
+    bool             charged;           /* counted against sender_uid and
+                                         * sender_agent (port.c, K971)   */
     uint8_t          data[];            /* `size` bytes                  */
 };
+
+/* Audit 7, K971: messages waiting in queues are kernel memory, so a
+ * person's account may have at most this many queued at once, all its
+ * programs and ports together (an agent: the smaller number, within its
+ * person's); root, the services and the kernel are not counted. About
+ * 300 bytes each: under 2.5 MiB per account. The per-port limit
+ * (PORT_QUEUE_MAX) still holds first. */
+#define PORT_QUEUED_PER_ACCOUNT 8192u
+#define PORT_QUEUED_PER_AGENT   2048u
+/* How many messages account `uid` (agent: `agent` if non-zero) has
+ * waiting in queues now (tests and the stats). */
+uint32_t port_queued_by(uint32_t uid, uint32_t agent);
 
 struct port {
     struct kobject    object;           /* must be first */
@@ -68,7 +82,9 @@ static inline struct port *port_from_object(struct kobject *object)
 /*
  * Queue a message (data is copied). If `attached` is not NULL, the port
  * takes over the caller's reference to it on success.
- * Returns 0, -EMSGSIZE, -EAGAIN (queue full), -EPIPE (port dead), -ENOMEM.
+ * Returns 0, -EMSGSIZE, -EAGAIN (queue full, or the sender's account or
+ * agent has PORT_QUEUED_PER_* waiting already), -EPIPE (port dead),
+ * -ENOMEM.
  */
 int port_send_as(struct port *port, const void *data, size_t size, int64_t sender_pid,
                  uint32_t sender_uid, uint32_t sender_agent, struct kobject *attached,
@@ -96,6 +112,10 @@ void port_message_return(struct port *port, struct port_message *message);
 /* Tests only (proc/syscall.c, K889): make the next PORT_RECEIVE by a
  * program named "abiprobe" fail to tell it the handle it installed. */
 void port_test_fail_attached_info_copy(bool fail);
+/* The same for a program of another name (audit 7: an agent's). */
+void port_test_fail_attached_info_copy_for(const char *program, bool fail);
+/* Whether that failure is still to come (not yet used up). */
+bool port_test_fail_attached_info_copy_pending(void);
 
 /* Free a message, dropping its attached reference if it still has one. */
 void port_message_free(struct port_message *message);

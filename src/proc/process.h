@@ -822,6 +822,7 @@ int  process_thread_join(struct process *p, struct thread *t, int *exit_code,
  * now (0, 0 for root and the system accounts: not counted). */
 void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads);
 bool process_test_use_entry_kept(void);    /* tests only (K861) */
+bool process_test_use_table_full_refuses(void);    /* tests only (K966) */
 /* The same for agent `agent`'s programs (AGENT_PROCESS_MAX). */
 void process_agent_use(uint32_t agent, uint32_t *processes, uint32_t *threads);
 

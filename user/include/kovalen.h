@@ -669,7 +669,8 @@ static inline int memory_set_strict(int strict)
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
 /* Who program `pid` is, as the kernel checked it: "app:NAME", "bin:NAME"
- * or "path:/..." (abi/stats.h STATS_SUBJECT). 0, -ESRCH, -ENAMETOOLONG. */
+ * or "path:/..." (abi/stats.h STATS_SUBJECT). 0, -ESRCH, -ENAMETOOLONG,
+ * or -EPERM for another account's "path:" (its path is hidden; K965). */
 static inline int process_subject(int64_t pid, char out[STATS_SUBJECT_MAX])
 { return (int)syscall3(SYS_STATS, STATS_SUBJECT, pid, out); }
 /* K539: was this program run as administrator by the root dialog, or

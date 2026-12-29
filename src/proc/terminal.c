@@ -223,9 +223,13 @@ long terminal_write(struct terminal *t, const char *data, size_t length, bool in
         if (room == 0) {
             if (!may_block)
                 break;                  /* can't wait: drop the rest */
+            /* A kernel print (not interruptible: a signal must not cut
+             * it) still ends when the thread is asked to stop - else a
+             * program whose window stopped reading would be unkillable
+             * in its crash report (audit 7, K963). */
             int err = interruptible
                 ? wait_queue_wait_interruptible(&t->writers, &t->lock, WAIT_FOREVER)
-                : wait_queue_wait(&t->writers, &t->lock, WAIT_FOREVER);
+                : wait_queue_wait_killable(&t->writers, &t->lock, WAIT_FOREVER);
             if (err == -EINTR) {
                 result = -EINTR;
                 break;
@@ -441,6 +445,7 @@ void terminal_shell_ended(struct terminal *t)
     t->shell_done = true;
     t->hung_up = true;                  /* programs left over: no more input */
     wait_queue_wake_all(&t->readers);
+    wait_queue_wake_all(&t->writers);   /* a full ring's writers: dropped now */
     wait_queue_wake_all(&t->foreground_waiters);
     spin_unlock_irqrestore(&t->lock, flags);
     poll_notify(&t->object);

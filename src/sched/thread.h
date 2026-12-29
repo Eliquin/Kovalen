@@ -337,6 +337,11 @@ void sched_assert_may_block(void);
 /* The same question, answered instead of enforced. */
 bool sched_may_block(void);
 
+/* Does switching to t load its program's address space? Not for a kernel
+ * thread, nor for a thread that has left its program (audit 7, K961: the
+ * program's space may be freed under it). */
+bool sched_thread_loads_program_space(const struct thread *t);
+
 /* Turn the code that is running now (kmain, on its boot stack) into the
  * first thread, and create the idle thread. Interrupts must be off. */
 void sched_init(uint8_t *boot_stack, size_t boot_stack_pages);

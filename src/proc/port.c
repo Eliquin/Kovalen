@@ -3,6 +3,7 @@
  */
 #include "proc/port.h"
 #include "proc/cred.h"
+#include "abi/accountservice.h"     /* ACCOUNT_SVC_PEOPLE_* */
 #include "sched/poll.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -23,10 +24,87 @@ static void unpublish(struct port *port)
         kobject_put(&port->object);      /* the registry's reference */
 }
 
+/*
+ * K971: queued messages per account and per agent. A short table each
+ * (as pipe.c's): an account or agent with nothing queued has no entry;
+ * when more have messages waiting at once than the table holds, the next
+ * one's send is refused (-EAGAIN), never let through uncounted.
+ */
+#define PORT_QUEUERS 64
+struct queuer { uint32_t key; uint32_t count; };
+static struct queuer account_queued[PORT_QUEUERS], agent_queued[PORT_QUEUERS];
+static struct spinlock queued_lock = SPINLOCK_INIT("port queued");
+
+/* Is this sender counted? A person's account (or an agent of one). */
+static bool counted_sender(uint32_t uid)
+{
+    return uid >= ACCOUNT_SVC_PEOPLE_FIRST && uid <= ACCOUNT_SVC_PEOPLE_LAST;
+}
+
+/* queued_lock held: key's entry (or a free one for it), -1 if full. */
+static int queuer_slot(struct queuer *table, uint32_t key)
+{
+    int free_slot = -1;
+    for (int i = 0; i < PORT_QUEUERS; i++) {
+        if (table[i].count > 0 && table[i].key == key)
+            return i;
+        if (table[i].count == 0 && free_slot < 0)
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+        table[free_slot].key = key;
+    return free_slot;
+}
+
+static bool charge(uint32_t uid, uint32_t agent)
+{
+    uint64_t flags = spin_lock_irqsave(&queued_lock);
+    int a = queuer_slot(account_queued, uid);
+    int g = agent != 0 ? queuer_slot(agent_queued, agent) : -1;
+    bool ok = a >= 0 && account_queued[a].count < PORT_QUEUED_PER_ACCOUNT &&
+              (agent == 0 || (g >= 0 && agent_queued[g].count < PORT_QUEUED_PER_AGENT));
+    if (ok) {
+        account_queued[a].count++;
+        if (agent != 0)
+            agent_queued[g].count++;
+    }
+    spin_unlock_irqrestore(&queued_lock, flags);
+    return ok;
+}
+
+static void uncharge(uint32_t uid, uint32_t agent)
+{
+    uint64_t flags = spin_lock_irqsave(&queued_lock);
+    int a = queuer_slot(account_queued, uid);
+    KASSERT(a >= 0 && account_queued[a].count > 0);
+    account_queued[a].count--;
+    if (agent != 0) {
+        int g = queuer_slot(agent_queued, agent);
+        KASSERT(g >= 0 && agent_queued[g].count > 0);
+        agent_queued[g].count--;
+    }
+    spin_unlock_irqrestore(&queued_lock, flags);
+}
+
+uint32_t port_queued_by(uint32_t uid, uint32_t agent)
+{
+    uint32_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&queued_lock);
+    const struct queuer *table = agent != 0 ? agent_queued : account_queued;
+    uint32_t key = agent != 0 ? agent : uid;
+    for (int i = 0; i < PORT_QUEUERS; i++)
+        if (table[i].count > 0 && table[i].key == key)
+            count = table[i].count;
+    spin_unlock_irqrestore(&queued_lock, flags);
+    return count;
+}
+
 void port_message_free(struct port_message *message)
 {
     if (message->attached != NULL)
         kobject_put(message->attached);
+    if (message->charged)
+        uncharge(message->sender_uid, message->sender_agent);
     kfree(message);
 }
 
@@ -153,7 +231,17 @@ int port_send_as(struct port *port, const void *data, size_t size, int64_t sende
     message->attached = NULL;
     message->attached_rights = attached_rights;
     message->size = (uint32_t)size;
+    message->charged = false;
     memcpy(message->data, data, size);
+    /* Counted against the sender's account (and agent) while it waits
+     * (K971). Before the port's lock: a refused charge is undone below. */
+    if (sender_pid > 0 && counted_sender(sender_uid)) {
+        if (!charge(sender_uid, sender_agent)) {
+            kfree(message);
+            return -EAGAIN;
+        }
+        message->charged = true;
+    }
 
     uint64_t flags = spin_lock_irqsave(&port->lock);
     int result = 0;
@@ -175,8 +263,10 @@ int port_send_as(struct port *port, const void *data, size_t size, int64_t sende
     }
     spin_unlock_irqrestore(&port->lock, flags);
 
-    if (result != 0)
-        kfree(message);         /* attached stays with the caller */
+    if (result != 0) {
+        message->attached = NULL;       /* attached stays with the caller */
+        port_message_free(message);     /* (and its charge goes) */
+    }
     else
         poll_notify(&port->object);     /* a receiver may be in SYS_HANDLE_WAIT */
     return result;

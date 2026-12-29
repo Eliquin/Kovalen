@@ -450,3 +450,112 @@ KTEST(nobody_may_signal_the_protected_security_service)
     KCHECK_EQ(process_wait(service, &code, false, timer_deadline_ms(5000)), 0);
     process_release(service);
 }
+
+/* --------------------------------------- the screen's foreground, audit 7 -- */
+
+/* K964: only the program holding the screen's foreground passes it on -
+ * not any program below it (every desktop app descends from the desktop,
+ * and could take the foreground for a child of its own, leaving Task
+ * Manager and the rest out of it). signaltest fghand, started as the
+ * foreground: its child is refused, it may hand on and take back. */
+KTEST(only_the_holder_hands_the_screens_foreground_on)
+{
+    const char *argv[] = { "signaltest", "fghand" };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_as(argv[0], argv, 2, NULL, "/", SPAWN_FOREGROUND, &user, &p), 0);
+    if (p == NULL)
+        return;
+    int code = finish(p, 30000);
+    process_set_foreground(0);          /* the tests own the console again */
+    KCHECK_EQ(code, 0);
+}
+
+/* K970: SCHED_SUSPEND follows SIGNAL_SEND's foreground rule - a program of
+ * the person outside the foreground, not the target's ancestor (one that
+ * left the desktop's tree), can't freeze the person's other programs.
+ * signaltest suspendother exits 0 when refused, 1 when it could. */
+static int suspend_from(int64_t pid, bool foreground)
+{
+    char pid_text[24];
+    ksnprintf(pid_text, sizeof pid_text, "%ld", (long)pid);
+    const char *argv[] = { "signaltest", "suspendother", pid_text };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int err = process_spawn_as(argv[0], argv, 3, NULL, "/", foreground ? SPAWN_FOREGROUND : 0,
+                               &user, &p);
+    if (err < 0)
+        return err;
+    int code = finish(p, 30000);
+    if (foreground)
+        process_set_foreground(0);
+    return code;
+}
+
+KTEST(suspending_follows_the_foreground_rule_of_signals)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *target = start(argv, 2);
+    KCHECK(target != NULL);
+    if (target == NULL)
+        return;
+    KCHECK_EQ(suspend_from(process_pid(target), false), 0);    /* refused */
+    KCHECK_EQ(suspend_from(process_pid(target), true), 1);     /* allowed (and resumed) */
+    process_kill(target);
+    finish(target, 10000);
+}
+
+/* ------------------------------------------------ audit 7: the small ones -- */
+
+/* K967: a thread added but not started (THREAD_CREATE between its add and
+ * its start) has id 0 and is not there for SIGNAL_SEND_THREAD; one given
+ * its id early (THREAD_CREATE_EX) and then abandoned takes its queued
+ * signals with it - they were left keyed by the freed descriptor. */
+KTEST(signals_for_a_thread_never_started_go_with_it)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    thread_sleep_ms(50);
+    struct thread *t = NULL;
+    KCHECK_EQ(process_thread_add(p, 0x401000, 0, 0x10000000, 0, &t), 0);
+    if (t != NULL) {
+        KCHECK_EQ(signal_test_send_thread(p, 0, SIGUSR1, 1), -ESRCH);   /* id 0 */
+        uint64_t id = thread_prepared_id(t);
+        size_t before = signal_queued_count(p);
+        KCHECK_EQ(signal_test_send_thread(p, id, SIGUSR1, 2), 0);
+        KCHECK_EQ(signal_test_send_thread(p, id, SIGUSR1, 3), 0);
+        KCHECK(signal_queued_count(p) > before);
+        process_thread_abandon(p, t);
+        KCHECK_EQ(signal_queued_count(p), before);
+    }
+    process_kill(p);
+    finish(p, 10000);
+}
+
+/* K968: a polite stop (End) of a program that is ending already doesn't
+ * put it on the stop list - that pinned the finished descriptor, and its
+ * account's count, for the grace period. Asked of a finished program
+ * whose exit code nobody collected (it went through its exit). */
+KTEST(a_polite_stop_of_an_ending_program_is_not_kept)
+{
+    const char *argv[] = { "signaltest", "exit", "0" };
+    struct process *p = start(argv, 3);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    int code = -1;
+    KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(10000)), 0);  /* not collected */
+    KCHECK_EQ(signal_polite_stop(p, 0), -ESRCH);
+    KCHECK(!signal_stop_pending(p));
+    finish(p, 10000);
+}
+
+/* K966: the account use table refuses when every entry is held instead
+ * of asserting. */
+KTEST(a_full_account_use_table_refuses_instead_of_asserting)
+{
+    KCHECK(process_test_use_table_full_refuses());
+}

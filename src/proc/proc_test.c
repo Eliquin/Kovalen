@@ -9,6 +9,7 @@
  * code (0 = everything passed; they print the details of any failure).
  */
 #include <stdint.h>
+#include <stdarg.h>
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "proc/elf.h"
@@ -25,6 +26,8 @@
 #include "lib/string.h"
 #include "abi/exceptions.h"
 #include "drivers/screen.h"
+#include "proc/syscall_display.h"
+#include "proc/terminal.h"
 #include "input/input.h"
 #include "fs/vfs.h"
 #include "test/ktest.h"
@@ -347,6 +350,41 @@ KTEST(graphics_library_and_display_calls_work)
     process_release(p);
     KCHECK_EQ(code, 0);
     /* It closed (or lost, by exiting) the display: the console is back. */
+    KCHECK(!screen_console_detached());
+}
+
+/* Audit 7, K962: a present whose pixels are not in RAM yet brings them in
+ * with display_lock dropped - the emergency exit (Ctrl+Alt+Backspace) and
+ * every other display call need that lock, and a file mapping on a slow
+ * or pulled stick could keep it for as long as the device stalls. */
+static int present_faults, present_faults_unlocked;
+
+static void present_fault_seen(void)
+{
+    __atomic_add_fetch(&present_faults, 1, __ATOMIC_RELAXED);
+    if (display_test_lock_is_free())
+        __atomic_add_fetch(&present_faults_unlocked, 1, __ATOMIC_RELAXED);
+}
+
+KTEST(display_present_brings_pixels_in_without_the_display_lock)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    present_faults = present_faults_unlocked = 0;
+    display_test_present_fault_hook(present_fault_seen);
+    static const char *const argv[] = { "gfxtest", "untouched" };
+    struct process *p = spawn_foreground(argv, 2);
+    KCHECK(p != NULL);
+    int code = -1;
+    if (p != NULL) {
+        KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(30000)), 0);
+        process_set_foreground(0);
+        process_release(p);
+    }
+    display_test_present_fault_hook(NULL);
+    KCHECK_EQ(code, 0);
+    KCHECK(present_faults > 0);
+    KCHECK_EQ(present_faults_unlocked, present_faults);
     KCHECK(!screen_console_detached());
 }
 
@@ -961,4 +999,122 @@ KTEST(elf_minor_note_refuses_additions_this_kernel_lacks)
         KCHECK_EQ(abi, KOVALEN_NOTE_ABI);
         KCHECK_EQ(minor, KOVALEN_NOTE_ABI_MINOR);
     }
+}
+
+/* ------------------------------------------ a kernel print on a full ring -- */
+
+/* Audit 7, K963: a kernel print into a program's terminal (kprintf on its
+ * thread, e.g. its crash report) waits while the window is not reading.
+ * That wait was not even killable: a program whose window stopped
+ * draining could not be ended. Now a stop request ends it (the rest of
+ * the text is dropped); a signal still doesn't. */
+static struct terminal *flood_terminal;
+static volatile int flood_done;
+
+static void flood_print(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    terminal_vprintf(flood_terminal, format, args);
+    va_end(args);
+}
+
+static int flood_thread(void *unused)
+{
+    (void)unused;
+    static char line[129];
+    memset(line, 'x', 128);
+    line[128] = '\0';
+    /* Twice the ring's size: the second half has to wait. */
+    for (size_t i = 0; i < 2 * TERMINAL_OUTPUT_SIZE / 128; i++)
+        flood_print("%s", line);
+    __atomic_store_n(&flood_done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(a_kernel_print_waiting_on_a_full_terminal_ends_when_stopped)
+{
+    flood_terminal = terminal_test_make();
+    KCHECK(flood_terminal != NULL);
+    if (flood_terminal == NULL)
+        return;
+    flood_done = 0;
+    struct thread *t = thread_create("ktest flood", flood_thread, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL) {
+        terminal_put(flood_terminal);
+        return;
+    }
+    thread_sleep_ms(200);               /* the ring is full; it waits */
+    KCHECK_EQ(__atomic_load_n(&flood_done, __ATOMIC_ACQUIRE), 0);
+    thread_interrupt(t);
+    for (int i = 0; i < 200 && !__atomic_load_n(&flood_done, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(10);
+    bool ended = __atomic_load_n(&flood_done, __ATOMIC_ACQUIRE) != 0;
+    KCHECK(ended);
+    if (!ended)
+        terminal_shell_ended(flood_terminal);   /* hung up: let it go */
+    thread_join(t);
+    terminal_put(flood_terminal);
+    flood_terminal = NULL;
+}
+
+/* ------------------------------------------- queued messages, audit 7 -- */
+
+/* K971: messages waiting in port queues are kernel memory: a person's
+ * account may have PORT_QUEUED_PER_ACCOUNT waiting at once, over all its
+ * ports (an agent PORT_QUEUED_PER_AGENT); then even a fresh port refuses
+ * its sends, and everything is given back as the queues go. */
+static int fill_queues(struct port **ports, size_t port_count, uint32_t uid, uint32_t agent,
+                       uint32_t *sent)
+{
+    *sent = 0;
+    for (size_t i = 0; i < port_count; i++)
+        for (uint32_t m = 0; m < PORT_QUEUE_MAX; m++) {
+            int err = port_send_as(ports[i], "q", 1, 4242, uid, agent, NULL, 0);
+            if (err < 0)
+                return err;
+            (*sent)++;
+        }
+    return 0;
+}
+
+KTEST(queued_port_messages_are_counted_per_account_and_agent)
+{
+    const size_t count = PORT_QUEUED_PER_ACCOUNT / PORT_QUEUE_MAX + 1;
+    struct port **ports = kzalloc(count * sizeof *ports);
+    KCHECK(ports != NULL);
+    if (ports == NULL)
+        return;
+    bool made = true;
+    for (size_t i = 0; i < count && made; i++)
+        made = (ports[i] = port_create()) != NULL;
+    KCHECK(made);
+    const uint32_t uid = 4100, agent = 77;
+    uint32_t sent = 0;
+    if (made) {
+        /* An agent: refused at its own share. */
+        KCHECK_EQ(fill_queues(ports, count, uid, agent, &sent), -EAGAIN);
+        KCHECK_EQ(sent, PORT_QUEUED_PER_AGENT);
+        KCHECK_EQ(port_queued_by(uid, agent), PORT_QUEUED_PER_AGENT);
+        for (size_t i = 0; i < count; i++) {
+            kobject_put(&ports[i]->object);
+            ports[i] = port_create();
+            made = made && ports[i] != NULL;
+        }
+        KCHECK_EQ(port_queued_by(uid, agent), 0);       /* given back */
+        KCHECK_EQ(port_queued_by(uid, 0), 0);
+    }
+    if (made) {
+        /* The person's account: refused at its share, on any port. */
+        KCHECK_EQ(fill_queues(ports, count, uid, 0, &sent), -EAGAIN);
+        KCHECK_EQ(sent, PORT_QUEUED_PER_ACCOUNT);
+        /* Root and the services are not counted. */
+        KCHECK_EQ(port_send_as(ports[count - 1], "r", 1, 4243, UID_ROOT, 0, NULL, 0), 0);
+    }
+    for (size_t i = 0; i < count; i++)
+        if (ports[i] != NULL)
+            kobject_put(&ports[i]->object);
+    kfree(ports);
+    KCHECK_EQ(port_queued_by(uid, 0), 0);
 }

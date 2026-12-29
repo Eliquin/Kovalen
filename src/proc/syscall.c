@@ -823,15 +823,30 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
     return err;
 }
 
-/* Tests only (K889): the next receive by a program named "abiprobe" that
+/* Tests only (K889): the next receive by a program of the chosen name
+ * ("abiprobe", or another for port_test_fail_attached_info_copy_for) that
  * installs an attached handle fails the info copy after the install, as a
- * second thread unmapping `info_out` would make it. */
+ * second thread unmapping `info_out` would make it. The name is set only
+ * while the flag is clear, before the program starts. */
 static bool fail_attached_info_copy;
+static char fail_attached_program[PROGRAM_NAME_MAX] = "abiprobe";
+
+void port_test_fail_attached_info_copy_for(const char *program, bool fail)
+{
+    KASSERT(ktest_is_running());
+    if (fail)
+        strlcpy(fail_attached_program, program, sizeof fail_attached_program);
+    __atomic_store_n(&fail_attached_info_copy, fail, __ATOMIC_RELEASE);
+}
 
 void port_test_fail_attached_info_copy(bool fail)
 {
-    KASSERT(ktest_is_running());
-    __atomic_store_n(&fail_attached_info_copy, fail, __ATOMIC_RELEASE);
+    port_test_fail_attached_info_copy_for("abiprobe", fail);
+}
+
+bool port_test_fail_attached_info_copy_pending(void)
+{
+    return __atomic_load_n(&fail_attached_info_copy, __ATOMIC_ACQUIRE);
 }
 
 /* SYS_PORT_RECEIVE and SYS_PORT_RECEIVE_WHO: `who` picks the info struct
@@ -905,6 +920,7 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
      * a revocation (K889 review): its closing scans the table under
      * agent_map_lock, so a grant taken back after the check finds the
      * handle installed and closes it. */
+    int64_t result = message->size;
     bool agent = message->attached != NULL && me->cred.agent != 0;
     if (agent) {
         mutex_lock(&me->agent_map_lock);
@@ -923,7 +939,8 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
                                       message->attached_rights, &generation);
         if (h >= 0) {
             info.handle = h;
-            bool fail = strcmp(me->name, "abiprobe") == 0 &&
+            bool fail = __atomic_load_n(&fail_attached_info_copy, __ATOMIC_ACQUIRE) &&
+                        strcmp(me->name, fail_attached_program) == 0 &&
                         __atomic_exchange_n(&fail_attached_info_copy, false, __ATOMIC_ACQ_REL);
             if (fail || copy_to_user((void *)info_out, &info, info_size) < 0) {
                 /* The program can't be told its handle (another thread
@@ -939,18 +956,18 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
                  * program closed and got filled again, even with the same
                  * object, is its own now (review of K889). */
                 handle_close_installed(&me->handles, h, message->attached, generation);
-                port_message_free(message);
-                kobject_put(object);
-                return -EFAULT;
+                result = -EFAULT;
             }
         }
     }
+    /* One way out, so the agent's map lock is always given back (audit 7,
+     * K960: this path once returned with it held - the agent's next open
+     * panicked on the recursive lock and every revocation hung). */
     if (agent)
         mutex_unlock(&me->agent_map_lock);
-    int64_t size = message->size;
     port_message_free(message);
     kobject_put(object);
-    return size;
+    return result;
 }
 
 static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capacity,
