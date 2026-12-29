@@ -447,3 +447,5 @@ Outside review of src/mm (owner, 29 December 2026), checked against the code:
 | (found while checking) the header's list links reached the next allocation | true | gone with the header |
 
 Tests: 130/130 mm tests twice on 1 CPU, 36/36 compressed/cold/reclaim twice on 4 CPUs. Mutation (decode trusting the page's stored length): caught.
+
+Cost (tools/bench_ab.sh, 5 alternated boots, mm_compressed and mm_fault): 2 better, 0 worse, 12 the same - load_text_page 5124 -> 2432 ns, store_free_text_page 9532 -> 7744 ns (QEMU; why the load halved is not measured apart: the classes are 32 bytes wider, and no pool page's header is read).
