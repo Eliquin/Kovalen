@@ -560,22 +560,40 @@ edited by another program of the person's (an agent with a write grant
 on Settings, above all), every write to a journal ends with a line
 `seal <64 hex>`: HMAC-SHA-256, under the job's key, of every byte of the
 journal before it except earlier seal lines. The job's key is
-HMAC-SHA-256(program key, "Kovalen transferk journal 1\0" + the job's
-number), so a journal can't be moved to another number. The program key
+HMAC-SHA-256(program key, "Kovalen transferk journal 2\0" + scope +
+"\0" + the job's number), so a journal can't be moved to another number,
+and the scope - "real:/config/transfers", or "test:" and the folder for
+`--config` and the selftest - keeps a test's journal from opening in the
+real folder (review of K814). The program key
 is the kernel's `PROCESS_PROGRAM_KEY`: HMAC-SHA-256 of a 32-byte secret
 kept in the security store (`program-key`, made once, carried over from
 the boot's own when the store first comes) with the account and the
 program's path - given only to a program started from `/bin` (the
 read-only boot image), never to an agent. Another program of the person
 gets another key, or none. On reading, what follows the last good seal
-(a write cut by a power cut) is dropped; a seal that doesn't match, a
-malformed one, or a journal with none is refused and counted, and the
-file left alone (a journal from before K814 too: its job is not resumed).
+(a write cut by a power cut) is dropped - also when the last seal itself
+is bad but no seal follows it: a torn last write (a complete line whose
+bytes didn't all reach the disk, as FAT's block order or delayed
+allocation can leave) goes back to the seal before it, no worse than a
+rollback. A bad seal with another seal after it, a journal with none,
+or one whose first write is torn is refused and counted, and the file
+left alone (a journal from before K814 too: its job is not resumed).
 Before writing to a journal with such a tail, transferk cuts the tail
-away (a safe replace). What a seal can't stop: a journal deleted, or
-replaced by an older sealed one of the same job (K900); `N.paused` marks
-aren't sealed either (a mark removed resumes a paused job, which runs as
-the person did ask it to).
+away (a safe replace). transferk keeps each job's last seal line as it
+read or wrote it (its mark): a sealed append goes on only from that very
+file - one put back to an older sealed copy while transferk runs is
+refused, as is a file at a new job's number or a journal gone. The
+program key can change during a session (the encrypted homes opened
+under a session bring a store with a master of its own); transferk asks
+for it again at most once a second while a job writes, and on a change
+seals the journal afresh with the new key, so the next start opens it
+(a save that fails keeps the old seal; it is tried again). A one-off
+read error of the saved master is refused (asked again next time), never
+taken for damage. What a seal can't stop across a restart: a journal
+deleted, or replaced by an older sealed one of the same job, or a
+finished job's sealed journal put back while its number is free (K900);
+`N.paused` marks aren't sealed either (a mark removed resumes a paused
+job, which runs as the person did ask it to).
 
 **Cancel** stops the job between files and keeps what is done. Removing
 what the job made, and undo, come with TR5.

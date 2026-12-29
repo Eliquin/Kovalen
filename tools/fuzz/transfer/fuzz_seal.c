@@ -25,7 +25,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     char *records;
     size_t n, upto;
     struct ts_seal state;
-    int r = ts_seal_open(key, 42, (const char *)data, size, &records, &n, &upto, &state);
+    int r = ts_seal_open(key, "real:/config/transfers", 42, (const char *)data, size, &records, &n, &upto, &state);
     MUST(r == 0 || r == -EPROTO);
     if (r == 0) {
         MUST(upto <= size && n <= upto);
@@ -52,17 +52,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         at += len;
     }
     struct ts_seal s;
-    ts_seal_init(&s, key, 42);
+    ts_seal_init(&s, key, "real:/config/transfers", 42);
     ts_seal_add(&s, own, used);
     ts_seal_line(&s, own + used);
     ts_seal_wipe(&s);
-    r = ts_seal_open(key, 42, own, used + TS_SEAL_LINE_SIZE, &records, &n, &upto, NULL);
+    r = ts_seal_open(key, "real:/config/transfers", 42, own, used + TS_SEAL_LINE_SIZE, &records, &n, &upto, NULL);
     MUST(r == 0 && n == used && upto == used + TS_SEAL_LINE_SIZE &&
          memcmp(records, own, used) == 0);
     free(records);
     if (used > 0) {
         own[size % used] ^= 0x01;
-        r = ts_seal_open(key, 42, own, used + TS_SEAL_LINE_SIZE, &records, &n, &upto, NULL);
+        r = ts_seal_open(key, "real:/config/transfers", 42, own, used + TS_SEAL_LINE_SIZE, &records, &n, &upto, NULL);
         /* A flip that made a record line into a seal line, or broke a line
          * in two, still changes what is hashed: never the same tag. */
         MUST(r == -EPROTO || (r == 0 && n < used));

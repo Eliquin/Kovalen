@@ -26,6 +26,7 @@ static bool    loaded;                          /* loaded_master is the store's 
 static uint64_t loaded_generation;              /* ... of this attach      */
 static uint8_t loaded_master[PROGRAM_KEY_SIZE];
 static bool    told_unsaved;
+static int     told_read_error;                 /* the last one logged     */
 
 /* How long a first master waits for the random generator (a key made
  * before it is ready would be guessable): then -EAGAIN. */
@@ -145,16 +146,27 @@ static int master_locked(uint8_t out[PROGRAM_KEY_SIZE])
         }
     } else if (may_pass(err)) {
         return -EAGAIN;                 /* asked again: never a new master */
+    } else if (err != -ENOENT && err != -EFBIG && err != -EISDIR) {
+        /* Not read (-EIO, ...): perhaps a moment's trouble, perhaps not -
+         * the file itself isn't known to be wrong, so it is never set
+         * aside or replaced for it (the review of K814): refused, and
+         * read again at the next call. */
+        if (err != told_read_error)
+            klog_warn("Program keys: the saved master can't be read (%s): no key until it "
+                      "can", error_name(err));
+        told_read_error = err;
+        return err;
     } else if (err != -ENOENT) {
+        /* Too big for one, or a folder in its place: not a master. */
         unsigned number = 0;
         int aside = security_store_set_aside(PROGRAM_KEY_FILE, &number);
         if (aside < 0 && aside != -ENOENT) {
-            klog_warn("Program keys: the saved master can't be read (%s) nor kept aside (%s): "
+            klog_warn("Program keys: the saved master isn't one (%s) and can't be kept aside (%s): "
                       "this boot's own is used, not saved", error_name(err), error_name(aside));
             memcpy(out, boot_master, PROGRAM_KEY_SIZE);
             return 0;
         }
-        klog_warn("Program keys: the saved master can't be read (%s): kept aside as "
+        klog_warn("Program keys: the saved master isn't one (%s): kept aside as "
                   "%s.damaged-%u", error_name(err), PROGRAM_KEY_FILE, number);
     }
 
@@ -229,6 +241,7 @@ void program_key_test_reset(uint8_t saved_boot[PROGRAM_KEY_SIZE], bool *had_boot
     loaded = false;
     secure_zero(loaded_master, sizeof loaded_master);
     told_unsaved = false;
+    told_read_error = 0;
     mutex_unlock(&key_mutex);
 }
 

@@ -479,8 +479,9 @@ static int read_whole(const char *path, char **data, size_t *size)
     return 0;
 }
 
-int te_kovalen_read_sealed(const char *path, const uint8_t key[TS_SEAL_KEY_SIZE], uint64_t id,
-                           char **records, size_t *size)
+int te_kovalen_read_sealed(const char *path, const uint8_t key[TS_SEAL_KEY_SIZE],
+                           const char *scope, uint64_t id, char **records, size_t *size,
+                           struct te_seal_mark *mark)
 {
     *records = NULL;
     *size = 0;
@@ -489,41 +490,85 @@ int te_kovalen_read_sealed(const char *path, const uint8_t key[TS_SEAL_KEY_SIZE]
     int err = read_whole(path, &raw, &raw_size);
     if (err < 0)
         return err;
-    err = ts_seal_open(key, id, raw, raw_size, records, size, &sealed_size, NULL);
+    struct ts_seal state;
+    err = ts_seal_open(key, scope, id, raw, raw_size, records, size, &sealed_size, &state);
     free(raw);
+    if (err == 0 && mark != NULL) {
+        ts_seal_line(&state, mark->line);
+        mark->known = true;
+    }
+    if (err == 0)
+        ts_seal_wipe(&state);
+    return err;
+}
+
+/* The file's journal, opened with `key` and checked against the mark: it
+ * must be the very file the job's last write left (review of K814: put
+ * back to an older sealed copy meanwhile, it is refused, -EPROTO). 0 and
+ * the raw bytes, the records, how much is sealed and the seal there; or
+ * -ENOENT (no file), -EEXIST (a file where the mark knows none) or the
+ * read's or seal's error. */
+static int open_marked(const struct te_kovalen *k, const uint8_t key[TS_SEAL_KEY_SIZE],
+                       char **raw, size_t *raw_size, char **records, size_t *records_size,
+                       size_t *sealed_size, struct ts_seal *state)
+{
+    *raw = NULL;
+    *records = NULL;
+    int err = read_whole(k->journal_path, raw, raw_size);
+    if (err < 0)
+        return err;
+    if (!k->mark->known) {
+        err = -EEXIST;                  /* a file at a new job's number */
+    } else {
+        err = ts_seal_open(key, k->seal_scope, k->seal_id, *raw, *raw_size, records,
+                           records_size, sealed_size, state);
+        if (err == 0) {
+            char line[TS_SEAL_LINE_SIZE];
+            ts_seal_line(state, line);
+            if (memcmp(line, k->mark->line, sizeof line) != 0) {
+                err = -EPROTO;
+                ts_seal_wipe(state);
+                free(*records);
+                *records = NULL;
+            }
+        }
+    }
+    if (err < 0) {
+        free(*raw);
+        *raw = NULL;
+    }
     return err;
 }
 
 /* Sealing (K814), before the first append to a journal that exists: the
- * seal so far is taken from the file - which must open with our key, or
- * nothing is appended to it (-EPROTO: not this service's) - and what
- * follows its last seal (a write a power cut cut short, or lines someone
- * added) is cut off first, so the next seal covers only what we wrote. */
+ * seal so far is taken from the file - which must open with our key and
+ * be the file the job's last write left (its mark), or nothing is
+ * appended to it (-EPROTO; -EEXIST for a file at a new job's number) -
+ * and what follows its last seal (a write a power cut cut short, or lines
+ * someone added) is cut off first, so the next seal covers only what we
+ * wrote. */
 static int seal_resume(struct te_kovalen *k)
 {
-    char *raw;
-    size_t raw_size;
-    int err = read_whole(k->journal_path, &raw, &raw_size);
+    char *raw, *records;
+    size_t raw_size, records_size, sealed_size;
+    int err = open_marked(k, k->seal_key, &raw, &raw_size, &records, &records_size,
+                          &sealed_size, &k->seal);
     if (err == -ENOENT) {
-        ts_seal_init(&k->seal, k->seal_key, k->seal_id);       /* a new journal */
+        if (k->mark->known)
+            return -EPROTO;             /* our journal gone: nothing to add to */
+        ts_seal_init(&k->seal, k->seal_key, k->seal_scope, k->seal_id);  /* a new one */
         k->seal_ready = true;
         return 0;
     }
     if (err < 0)
         return err;
-    char *records;
-    size_t records_size, sealed_size;
-    err = ts_seal_open(k->seal_key, k->seal_id, raw, raw_size, &records, &records_size,
-                       &sealed_size, &k->seal);
-    if (err == 0) {
-        free(records);
-        if (sealed_size < raw_size)
-            err = file_save_atomic(k->journal_path, raw, sealed_size);
-        if (err == 0)
-            k->seal_ready = true;
-        else
-            ts_seal_wipe(&k->seal);
-    }
+    free(records);
+    if (sealed_size < raw_size)
+        err = file_save_atomic(k->journal_path, raw, sealed_size);
+    if (err == 0)
+        k->seal_ready = true;
+    else
+        ts_seal_wipe(&k->seal);
     free(raw);
     return err;
 }
@@ -542,9 +587,80 @@ static int write_all(int h, const char *data, size_t size)
     return 0;
 }
 
+/* A new program key, if the source has one now (asked at most every
+ * TE_KEY_CHECK_MS): true and the key in `fresh`. */
+static bool key_changed(struct te_kovalen *k, uint8_t fresh[TS_SEAL_KEY_SIZE])
+{
+    if (k->key_now == NULL)
+        return false;
+    uint64_t now = uptime_ms();
+    if (k->key_checked_ms != 0 && now - k->key_checked_ms < TE_KEY_CHECK_MS)
+        return false;
+    k->key_checked_ms = now != 0 ? now : 1;
+    if (k->key_now(fresh) < 0 || memcmp(fresh, k->seal_key, TS_SEAL_KEY_SIZE) == 0) {
+        secure_zero(fresh, TS_SEAL_KEY_SIZE);
+        return false;                   /* (none now: the one we have stays) */
+    }
+    return true;
+}
+
+/* The journal as it stands, sealed afresh with the new key `fresh` (a
+ * safe replace): the next start, with that key, opens it. Nothing there
+ * yet: only the key changes. 0, or an error (the old key stays). */
+static int reseal(struct te_kovalen *k, const uint8_t fresh[TS_SEAL_KEY_SIZE])
+{
+    char *raw, *records;
+    size_t raw_size, records_size, sealed_size;
+    struct ts_seal old;
+    int err = open_marked(k, k->seal_key, &raw, &raw_size, &records, &records_size,
+                          &sealed_size, &old);
+    if (err == -ENOENT && !k->mark->known) {
+        memcpy(k->seal_key, fresh, TS_SEAL_KEY_SIZE);
+        k->seal_ready = false;          /* a new journal, with the new key */
+        return 0;
+    }
+    if (err < 0)
+        return err;
+    ts_seal_wipe(&old);
+    free(raw);
+    struct ts_seal next;
+    ts_seal_init(&next, fresh, k->seal_scope, k->seal_id);
+    ts_seal_add(&next, records, records_size);
+    char *buf = malloc(records_size + TS_SEAL_LINE_SIZE);
+    if (buf == NULL) {
+        free(records);
+        ts_seal_wipe(&next);
+        return -ENOMEM;
+    }
+    memcpy(buf, records, records_size);
+    free(records);
+    ts_seal_line(&next, buf + records_size);
+    if (k->journal >= 0) {              /* the file is replaced: opened anew */
+        handle_close(k->journal);
+        k->journal = -1;
+    }
+    err = file_save_atomic(k->journal_path, buf, records_size + TS_SEAL_LINE_SIZE);
+    if (err == 0) {
+        memcpy(k->mark->line, buf + records_size, TS_SEAL_LINE_SIZE);
+        memcpy(k->seal_key, fresh, TS_SEAL_KEY_SIZE);
+        k->seal = next;
+        k->seal_ready = true;
+    } else {
+        k->seal_ready = false;          /* the old file stands: read it again */
+    }
+    ts_seal_wipe(&next);
+    free(buf);
+    return err;
+}
+
 static int kv_journal_write(void *ctx, const char *data, size_t size)
 {
     struct te_kovalen *k = self_of(ctx);
+    uint8_t fresh[TS_SEAL_KEY_SIZE];
+    if (k->sealing && key_changed(k, fresh)) {
+        (void)reseal(k, fresh);         /* (failed: tried again in a while) */
+        secure_zero(fresh, sizeof fresh);
+    }
     if (k->sealing && !k->seal_ready) {
         int err = seal_resume(k);
         if (err < 0)
@@ -571,10 +687,13 @@ static int kv_journal_write(void *ctx, const char *data, size_t size)
     memcpy(buf, data, size);
     ts_seal_line(&next, buf + size);
     int err = write_all(k->journal, buf, size + TS_SEAL_LINE_SIZE);
-    free(buf);
-    if (err == 0)
+    if (err == 0) {
         k->seal = next;
-    else {
+        memcpy(k->mark->line, buf + size, TS_SEAL_LINE_SIZE);
+        k->mark->known = true;
+    }
+    free(buf);
+    if (err != 0) {
         /* Part of it may be in the file: the next write starts over from
          * what the file holds (cut back to its last seal). */
         k->seal_ready = false;
@@ -602,15 +721,24 @@ static int kv_journal_replace(void *ctx, const char *data, size_t size)
     }
     if (!k->sealing)
         return file_save_atomic(k->journal_path, data, size);
+    uint8_t key[TS_SEAL_KEY_SIZE];
+    if (key_changed(k, key)) {          /* all of it is written anew: the new key */
+        memcpy(k->seal_key, key, sizeof key);
+        secure_zero(key, sizeof key);
+    }
     char *buf = malloc(size + TS_SEAL_LINE_SIZE);
     if (buf == NULL)
         return -ENOMEM;
     struct ts_seal fresh;
-    ts_seal_init(&fresh, k->seal_key, k->seal_id);
+    ts_seal_init(&fresh, k->seal_key, k->seal_scope, k->seal_id);
     ts_seal_add(&fresh, data, size);
     memcpy(buf, data, size);
     ts_seal_line(&fresh, buf + size);
     int err = file_save_atomic(k->journal_path, buf, size + TS_SEAL_LINE_SIZE);
+    if (err == 0) {
+        memcpy(k->mark->line, buf + size, TS_SEAL_LINE_SIZE);
+        k->mark->known = true;
+    }
     free(buf);
     if (err == 0) {
         k->seal = fresh;
@@ -695,10 +823,16 @@ int te_kovalen_init(struct te_kovalen *k, const char *journal_path, const char *
     return 0;
 }
 
-int te_kovalen_seal(struct te_kovalen *k, const uint8_t key[TS_SEAL_KEY_SIZE], uint64_t id)
+int te_kovalen_seal(struct te_kovalen *k, const uint8_t key[TS_SEAL_KEY_SIZE], const char *scope,
+                    uint64_t id, struct te_seal_mark *mark, te_key_source key_now)
 {
-    if (id == 0 || k->journal >= 0)
+    if (id == 0 || k->journal >= 0 || mark == NULL || scope == NULL ||
+        strlen(scope) >= sizeof k->seal_scope)
         return -EINVAL;
+    memcpy(k->seal_scope, scope, strlen(scope) + 1);
+    k->mark = mark;
+    k->key_now = key_now;
+    k->key_checked_ms = 0;
     memcpy(k->seal_key, key, TS_SEAL_KEY_SIZE);
     k->seal_id = id;
     k->sealing = true;

@@ -5,10 +5,11 @@
  * A journal sealed piece by piece opens and gives back its records; the
  * seal matches a one-shot HMAC-SHA-256 (RFC 2104) of the records; a
  * planted journal (no seal, a seal made with another key, another job's
- * number), a changed byte, an inserted record and a malformed seal line
- * are refused; what follows the last seal (a power cut's leftover, lines
- * someone appended) is dropped and the state given back goes on sealing
- * so the next append opens again.
+ * number, another folder or a test's), a changed byte, an inserted record
+ * and a malformed seal line with a seal after it are refused; what follows
+ * the last good seal (a power cut's leftover, lines someone appended, a
+ * torn last write whose seal line came through whole) is dropped and the
+ * state given back goes on sealing so the next append opens again.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@ static int failures, checks;
 
 static const uint8_t key_a[TS_SEAL_KEY_SIZE] = { 1, 2, 3, 4, 5 };
 static const uint8_t key_b[TS_SEAL_KEY_SIZE] = { 1, 2, 3, 4, 6 };
+static const char *scope = "real:/config/transfers";
 
 /* A journal as transferk writes it: each piece then its seal. */
 struct text { char data[8192]; size_t size; };
@@ -56,7 +58,7 @@ static void sealed(struct text *t, const uint8_t *key, uint64_t id)
 {
     t->size = 0;
     struct ts_seal s;
-    ts_seal_init(&s, key, id);
+    ts_seal_init(&s, key, scope, id);
     for (size_t i = 0; i < 3; i++)
         piece(t, &s, pieces[i]);
     ts_seal_wipe(&s);
@@ -65,7 +67,7 @@ static void sealed(struct text *t, const uint8_t *key, uint64_t id)
 static int open_it(const struct text *t, const uint8_t *key, uint64_t id, char **records,
                    size_t *size, size_t *sealed_size, struct ts_seal *state)
 {
-    return ts_seal_open(key, id, t->data, t->size, records, size, sealed_size, state);
+    return ts_seal_open(key, scope, id, t->data, t->size, records, size, sealed_size, state);
 }
 
 static void test_round_trip(void)
@@ -81,11 +83,14 @@ static void test_round_trip(void)
 
     /* The seal is HMAC-SHA-256 under the job's key of the records so far. */
     uint8_t job_key[SHA256_SIZE], tag[SHA256_SIZE];
-    char message[64];
-    static const char domain[] = "Kovalen transferk journal 1";
+    char message[128];
+    static const char domain[] = "Kovalen transferk journal 2";
     memcpy(message, domain, sizeof domain);
-    memcpy(message + sizeof domain, "7", 1);
-    hmac_sha256(key_a, sizeof key_a, message, sizeof domain + 1, job_key);
+    size_t at = sizeof domain;
+    memcpy(message + at, scope, strlen(scope) + 1);
+    at += strlen(scope) + 1;
+    memcpy(message + at, "7", 1);
+    hmac_sha256(key_a, sizeof key_a, message, at + 1, job_key);
     hmac_sha256(job_key, sizeof job_key, all_records, sizeof all_records - 1, tag);
     char hex[2 * SHA256_SIZE + 1];
     for (size_t i = 0; i < SHA256_SIZE; i++)
@@ -125,19 +130,36 @@ static void test_planted(void)
     memcpy(in.data + cut + sizeof extra - 1, t.data + cut, t.size - cut);
     in.size = t.size + sizeof extra - 1;
     CHECK(open_it(&in, key_a, 7, &r, &n, &upto, NULL) == -EPROTO);
-    /* A seal line in upper case, or one digit short. */
+    /* A seal line in upper case, or one digit short, with a seal after
+     * it (the first piece's). */
     sealed(&t, key_a, 7);
-    size_t last = t.size - TS_SEAL_LINE_SIZE;
-    for (size_t i = last + 5; i < t.size - 1; i++)
+    size_t first = strlen(pieces[0]);
+    for (size_t i = first + 5; i < first + TS_SEAL_LINE_SIZE - 1; i++)
         if (t.data[i] >= 'a' && t.data[i] <= 'f') {
             t.data[i] = (char)(t.data[i] - 'a' + 'A');
             break;
         }
     CHECK(open_it(&t, key_a, 7, &r, &n, &upto, NULL) == -EPROTO);
     sealed(&t, key_a, 7);
-    memmove(t.data + t.size - 2, t.data + t.size - 1, 1);
+    memmove(t.data + first + 5, t.data + first + 6, t.size - first - 6);
     t.size--;
     CHECK(open_it(&t, key_a, 7, &r, &n, &upto, NULL) == -EPROTO);
+    /* Another folder, or the same folder as a test's (review of K814). */
+    sealed(&t, key_a, 7);
+    CHECK(ts_seal_open(key_a, "test:/config/transfers", 7, t.data, t.size, &r, &n, &upto,
+                       NULL) == -EPROTO);
+    CHECK(ts_seal_open(key_a, "real:/tmp/x", 7, t.data, t.size, &r, &n, &upto, NULL) ==
+          -EPROTO);
+    CHECK(ts_seal_open(key_a, "real:/config/transfers/", 7, t.data, t.size, &r, &n, &upto,
+                       NULL) == -EPROTO);
+    /* A torn first write (no seal before it): nothing to go back to. */
+    struct text one = { 0 };
+    struct ts_seal s;
+    ts_seal_init(&s, key_a, scope, 7);
+    piece(&one, &s, pieces[0]);
+    ts_seal_wipe(&s);
+    one.data[3] ^= 1;
+    CHECK(open_it(&one, key_a, 7, &r, &n, &upto, NULL) == -EPROTO);
 }
 
 static void test_tail(void)
@@ -169,6 +191,41 @@ static void test_tail(void)
     t.size -= 20;
     CHECK(open_it(&t, key_a, 7, &r, &n, &upto, NULL) == 0);
     CHECK(n == strlen(pieces[0]) + strlen(pieces[1]));
+    free(r);
+    /* A torn last write whose seal line came through whole but whose
+     * records didn't (blocks written out of order): back to the seal
+     * before, as a cut write is - the review of K814. */
+    sealed(&t, key_a, 7);
+    size_t two = strlen(pieces[0]) + strlen(pieces[1]) + 2 * TS_SEAL_LINE_SIZE;
+    t.data[two + 2] ^= 0x20;                    /* "done" -> "doNe" */
+    struct ts_seal back;
+    CHECK(open_it(&t, key_a, 7, &r, &n, &upto, &back) == 0);
+    CHECK(n == strlen(pieces[0]) + strlen(pieces[1]) && upto == two);
+    free(r);
+    /* ... and it goes on from there. */
+    t.size = upto;
+    piece(&t, &back, "undone 9\n");
+    ts_seal_wipe(&back);
+    CHECK(open_it(&t, key_a, 7, &r, &n, &upto, NULL) == 0 && upto == t.size);
+    free(r);
+    /* The last seal malformed (upper case; one digit short; junk after
+     * it that isn't a seal): back to the seal before. */
+    sealed(&t, key_a, 7);
+    size_t last = t.size - TS_SEAL_LINE_SIZE;
+    for (size_t i = last + 5; i < t.size - 1; i++)
+        if (t.data[i] >= 'a' && t.data[i] <= 'f') {
+            t.data[i] = (char)(t.data[i] - 'a' + 'A');
+            break;
+        }
+    memcpy(t.data + t.size, "junk\n", 5);
+    t.size += 5;
+    CHECK(open_it(&t, key_a, 7, &r, &n, &upto, NULL) == 0 && upto == last - strlen(pieces[2]));
+    free(r);
+    sealed(&t, key_a, 7);
+    memmove(t.data + t.size - 2, t.data + t.size - 1, 1);
+    t.size--;
+    CHECK(open_it(&t, key_a, 7, &r, &n, &upto, NULL) == 0 &&
+          upto == t.size + 1 - TS_SEAL_LINE_SIZE - strlen(pieces[2]));
     free(r);
 }
 

@@ -186,6 +186,26 @@ KTEST(program_key_keeps_a_damaged_master_aside_and_never_uses_it)
     teardown(ktest_ctx, &f);
 }
 
+/* The review of K814: a read that fails (-EIO) once is not damage - the
+ * key is refused that time, and the saved master stays, never set aside. */
+KTEST(program_key_survives_a_read_error_and_keeps_its_master)
+{
+    struct fixture f;
+    KCHECK(setup(&f, true));
+    uint8_t first[PROGRAM_KEY_SIZE], now[PROGRAM_KEY_SIZE];
+    KCHECK_EQ(key(1000, "/bin/transferk", first), 0);
+    uint8_t scratch[PROGRAM_KEY_SIZE];
+    bool had;
+    program_key_test_reset(scratch, &had);              /* a restart */
+    security_store_test_fail_reads(PROGRAM_KEY_FILE, -EIO, 1);
+    KCHECK_EQ(key(1000, "/bin/transferk", now), -EIO);
+    security_store_test_fail_reads(NULL, 0, 0);
+    KCHECK(!file_there(TOP KEYFILE ".damaged-1"));
+    KCHECK_EQ(key(1000, "/bin/transferk", now), 0);
+    KCHECK(memcmp(first, now, sizeof first) == 0);
+    teardown(ktest_ctx, &f);
+}
+
 KTEST(program_key_on_a_read_only_store_writes_nothing)
 {
     struct fixture f;
