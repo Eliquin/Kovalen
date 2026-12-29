@@ -39,27 +39,68 @@ static bool cpu_has_rdrand(void)
     return (c & (1u << 30)) != 0;
 }
 
+/* CPUID leaf 7, EBX bit 18 (Intel SDM vol. 2, CPUID). Leaf 7 exists only
+ * when leaf 0 says so. */
+static bool cpu_has_rdseed(void)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    if (a < 7)
+        return false;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+    return (b & (1u << 18)) != 0;
+}
+
+/* What the canary was made from (stack_protector_sources). */
+static unsigned canary_sources;
+
+unsigned stack_protector_sources(void)
+{
+    return canary_sources;
+}
+
 /*
  * Not protected itself: it changes the value every protected function
  * compares against, so a protected caller still running would see a
  * different canary on its way out. Its callers (kmain) aren't protected
  * either, and everything it calls returns before the change.
+ *
+ * K887: RDSEED first (the hardware's entropy source itself, not its
+ * generator's output), then RDRAND, each tried a few times as the SDM
+ * advises (they may run dry for a moment), and the time-stamp counter
+ * always mixed in - alone it is only "different on every boot". Plain
+ * instructions: no MSR is read or written.
  */
 __attribute__((no_stack_protector))
 void stack_protector_init(void)
 {
     uint64_t value = 0;
-    if (cpu_has_rdrand()) {
+    unsigned sources = STACK_CANARY_TSC;
+    if (cpu_has_rdseed()) {
         for (int tries = 0; tries < 10; tries++) {
+            uint64_t seed;
             uint8_t ok;
-            __asm__ volatile ("rdrand %0; setc %1" : "=r"(value), "=qm"(ok) :: "cc");
-            if (ok)
+            __asm__ volatile ("rdseed %0; setc %1" : "=r"(seed), "=qm"(ok) :: "cc");
+            if (ok) {
+                value ^= seed;
+                sources |= STACK_CANARY_RDSEED;
                 break;
-            value = 0;
+            }
+            __builtin_ia32_pause();
         }
     }
-    /* Without RDRAND (or if it failed): the time-stamp counter, mixed.
-     * Weaker, but different on every boot. */
+    if (cpu_has_rdrand()) {
+        for (int tries = 0; tries < 10; tries++) {
+            uint64_t random;
+            uint8_t ok;
+            __asm__ volatile ("rdrand %0; setc %1" : "=r"(random), "=qm"(ok) :: "cc");
+            if (ok) {
+                value ^= random;
+                sources |= STACK_CANARY_RDRAND;
+                break;
+            }
+        }
+    }
     uint32_t lo, hi;
     __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
     uint64_t tsc = ((uint64_t)hi << 32) | lo;
@@ -70,5 +111,6 @@ void stack_protector_init(void)
     value &= ~0xffull;                  /* the '\0' byte (see the top) */
     if (value == 0)
         value = 0x1234567800ull;
+    canary_sources = sources;
     __stack_chk_guard = value;
 }
