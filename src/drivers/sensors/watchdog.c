@@ -139,6 +139,7 @@
 #include "arch/x86_64/lapic.h"
 #include "drivers/sensors/hpet_nmi.h"
 #include "drivers/sensors/tco.h"
+#include "arch/x86_64/idt.h"
 
 #define MSR_MCG_CAP                 0x179
 #define MSR_MC0_STATUS              0x401   /* bank i: 0x401 + 4 * i      */
@@ -527,6 +528,18 @@ bool watchdog_running(void)
 
 /* What the HPET NMI watchdog found since the last round (K371): an event
  * (round_lock held). */
+/* NMIs let go unclaimed (idt.c): said when new ones came. */
+static void check_unclaimed_nmis(void)
+{
+    static uint64_t seen;
+    uint64_t now = idt_unclaimed_nmis();
+    if (now != seen) {
+        klog_warn("Watchdog: %lu NMI(s) nobody claimed since the last look (%lu in all); "
+                  "let go - no bus or memory error was flagged", now - seen, now);
+        seen = now;
+    }
+}
+
 static void check_hpet_nmi(void)
 {
     struct hpet_nmi_finding f;
@@ -925,6 +938,7 @@ static void round_locked(void)
     check_storms(now_ms);
     check_nvme(now_ms);
     check_hpet_nmi();
+    check_unclaimed_nmis();
     __atomic_add_fetch(&rounds, 1, __ATOMIC_RELAXED);
     log_new_events();
 }

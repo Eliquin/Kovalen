@@ -12,7 +12,8 @@ bits 64
 %define EFAULT 14
 %define USER_DATA_SELECTOR (0x18 | 3)
 %define USER_CODE_SELECTOR (0x20 | 3)
-%define SYSCALL_VECTOR 0x80     ; marks a syscall in struct interrupt_frame
+%define SYSCALL_VECTOR 0x100    ; marks a syscall in struct interrupt_frame: no
+                                ; real vector (idt.h INTERRUPT_FRAME_SYSCALL)
 
 extern syscall_dispatch         ; syscall.c
 extern interrupt_return         ; interrupts.asm: restore registers + iretq

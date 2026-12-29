@@ -23,6 +23,7 @@
 #include "arch/x86_64/tlb.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/irq_vector.h"
+#include "arch/x86_64/io.h"
 #include "sync/spinlock.h"
 #include "mm/vmm.h"
 #include "mm/fault.h"
@@ -440,6 +441,26 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
     panic_finish();
 }
 
+/* Unclaimed NMIs let go (interrupt_handler), for the watchdog's report. */
+static uint64_t unclaimed_nmis;
+
+uint64_t idt_unclaimed_nmis(void)
+{
+    return __atomic_load_n(&unclaimed_nmis, __ATOMIC_RELAXED);
+}
+
+/* An NMI no handler claimed: harmless unless the chipset's NMI status
+ * (port 0x61, the legacy "NMI status and control" register every PCH
+ * keeps) says a bus error (SERR#, bit 7) or an I/O channel check
+ * (IOCHK#, bit 6) raised it - those stay fatal, as hardware errors. */
+static bool nmi_unclaimed_is_harmless(void)
+{
+    if (inb(0x61) & 0xC0)
+        return false;
+    __atomic_add_fetch(&unclaimed_nmis, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
 /*
  * Called from interrupts.asm for EVERY interrupt.
  * Interrupts are switched off while we are in here (interrupt gate, see
@@ -456,12 +477,26 @@ void interrupt_handler(struct interrupt_frame *frame)
 
     if (n < 32) {
         /* A panic on another CPU stops this one with an NMI (smp.c): halt
-         * here, quietly - the report is being printed over there. */
-        if (n == EXCEPTION_NMI && panic_in_progress())
+         * here, quietly - the report is being printed over there. On the
+         * CPU printing it, an NMI (the HPET watchdog's, once a second) is
+         * ignored: halting there cut the report off (audit 3). Not
+         * answering the HPET's leaves it unarmed, so no more come. */
+        if (n == EXCEPTION_NMI && panic_in_progress()) {
+            if (panic_here())
+                return;
             cpu_halt_forever();
+        }
         /* The watchdog asking a CPU stuck with interrupts off where it
          * is (K127): noted, and back to whatever it was doing. */
         if (n == EXCEPTION_NMI && watchdog_nmi(frame->rip))
+            return;
+        /* An NMI nobody claims: two that came together are delivered as
+         * one, or one arrives after its handler already ran (a watcher's
+         * and the HPET's at once), or the platform sent one. Unless the
+         * chipset says a bus or memory error caused it (port 0x61: SERR
+         * bit 7, IOCHK bit 6), counted and let go - the watchdog thread
+         * reports new ones. It used to stop the machine (audit 3). */
+        if (n == EXCEPTION_NMI && nmi_unclaimed_is_harmless())
             return;
 
         /* The faulting address, read NOW: CR2 is overwritten by the next
@@ -514,9 +549,13 @@ void interrupt_handler(struct interrupt_frame *frame)
          * 3): the program did something illegal. That's the program's
          * problem, not the kernel's: end the process, keep everything
          * else running. (NMI and machine check are hardware events, not
-         * the program's fault; they stay fatal.)
+         * the program's fault; they stay fatal. A double fault too: its
+         * saved CS:RIP are undefined (SDM vol. 3, 6.15), so a ring-3 CS
+         * there proves nothing - and it runs on its own small stack,
+         * where nothing may sleep; audit 3.)
          */
-        if ((frame->cs & 3) == 3 && n != EXCEPTION_NMI && n != EXCEPTION_MACHINE_CHECK) {
+        if ((frame->cs & 3) == 3 && n != EXCEPTION_NMI && n != EXCEPTION_MACHINE_CHECK &&
+            n != EXCEPTION_DOUBLE_FAULT) {
             interrupts_enable();
             /* Unless the program catches it (K95): a handler for SIGSEGV,
              * SIGFPE, SIGILL... runs instead (proc/signal.c). */
