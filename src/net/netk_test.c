@@ -113,9 +113,15 @@ KTEST(net_service_address_lease_end_saturates)
     a.netmask = NET_IPV4(255, 255, 255, 0);
     a.gateway = NET_IPV4(10, 0, 2, 2);
     a.lease_s = 3600;
+    /* A domain with bytes after its '\0': they are not passed on (K889). */
+    strlcpy(a.domain, "home.lan", sizeof a.domain);
+    a.domain[sizeof a.domain - 2] = 'Q';
     struct netdev_ipv4 out;
     KCHECK(net_service_check_address(&a, 1000, &out));
     KCHECK_EQ(out.lease_end_ms, 1000 + 3600000ull);
+    KCHECK(strcmp(out.domain, "home.lan") == 0);
+    for (size_t i = strlen("home.lan"); i < sizeof out.domain; i++)
+        KCHECK_EQ(out.domain[i], 0);
     /* Near the end of the clock: the end saturates, never wraps. */
     KCHECK(net_service_check_address(&a, UINT64_MAX - 1000, &out));
     KCHECK_EQ(out.lease_end_ms, UINT64_MAX - 1);
