@@ -71,6 +71,8 @@
  * counters, so the fault thread and the tests never wait on a table change.
  */
 #include "drivers/iommu/iommu.h"
+#include "test/ktest.h"
+#include "lib/panic.h"
 #include "drivers/driver_list.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/iommu_pt.h"
@@ -1918,6 +1920,32 @@ void iommu_init(void)
         klog_detail("iommu=lax: devices without a driver will keep reaching all memory");
 }
 
+/* Tests only (K882): the next this many devices the lockdown tries to
+ * block fail as if out of memory, so its failure path runs. Under `lock`. */
+static unsigned lockdown_failures_wanted;
+
+void iommu_test_fail_lockdown(unsigned devices)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    lockdown_failures_wanted = devices;
+    mutex_unlock(&lock);
+}
+
+int iommu_test_passthrough(const struct pci_device *dev)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    int err = d == NULL || d->unit == NULL || !d->unit->translating || d->unit->failed ||
+              d->display || d->has_rmrr || d->state != IOMMU_DEVICE_BLOCKED ? -EINVAL
+            : set_context(d->unit, d, PHYS_NULL, DID_PASSTHROUGH);
+    if (err == 0)
+        d->state = IOMMU_DEVICE_PASSTHROUGH;
+    mutex_unlock(&lock);
+    return err;
+}
+
 size_t iommu_lockdown(void)
 {
     if (!active || boot_weakening_option("iommu=lax"))
@@ -1933,8 +1961,14 @@ size_t iommu_lockdown(void)
             kept++;
             continue;
         }
-        int err = d->has_rmrr ? own_domain(d)
+        int err;
+        if (lockdown_failures_wanted > 0) {
+            lockdown_failures_wanted--;
+            err = -ENOMEM;              /* (tests: iommu_test_fail_lockdown) */
+        } else {
+            err = d->has_rmrr ? own_domain(d)
                               : set_context(d->unit, d, d->unit->blocked.root, DID_BLOCKED);
+        }
         if (err < 0) {
             failed++;
             continue;
