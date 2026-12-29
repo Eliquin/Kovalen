@@ -23,6 +23,7 @@
 #include "drivers/timer.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "proc/port.h"
 #include "abi/agent.h"
 
 /* Run abiprobe with `mode` (NULL: the default checks) as `cred` (NULL: the kernel's own, root); its exit
@@ -76,7 +77,7 @@ KTEST(port_receive_takes_back_a_handle_it_could_not_report)
  */
 KTEST(abi_v1_old_binaries_still_run)
 {
-    static const char *const programs[] = { "abiv1basic", "abiv1threads" };
+    static const char *const programs[] = { "abiv1basic", "abiv1threads", "abiv1more" };
     struct cred user = CRED_USER;
     for (size_t i = 0; i < sizeof programs / sizeof programs[0]; i++) {
         const char *argv[] = { programs[i] };

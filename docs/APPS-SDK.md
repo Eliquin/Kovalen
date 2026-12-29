@@ -92,9 +92,11 @@ give the same kind of answer, the same errors for the same reasons, and
 a field keeps its unit and its range. The lock can only see numbers and
 layouts, so this half is checked by behaviour:
 `src/proc/abi_probe_test.c` runs `abiprobe` (every version 1 call
-family: results, main errors, the reserved rule row by row) and two
+family: results, main errors, the reserved rule row by row) and three
 programs built from pinned version 1 sources that include nothing of
-today's tree (`tests/abi-v1/`, built at test time). Checks there are
+today's tree (`tests/abi-v1/`, built at test time; `abiv1more`, K889,
+makes every version 1 call an ordinary account can make safely - about
+50 of them - beyond the first two's 19). Checks there are
 only ever added; a changed meaning is a breaking change.
 
 **Structures that grow.** A structure a call fills in may grow within a

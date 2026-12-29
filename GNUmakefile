@@ -205,7 +205,7 @@ CSHARP_PROGRAMS := cshello cstests cscounter
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
-ABI_V1_PROGRAMS := abiv1basic abiv1threads
+ABI_V1_PROGRAMS := abiv1basic abiv1threads abiv1more
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(COMMAND_PROGRAMS) \
                        $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
