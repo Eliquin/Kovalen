@@ -566,3 +566,64 @@ failed with the network stage's stall, as before the fix).
 | 5 Early screen checked against 2^52 before the CPU's limit is known | true, harmless | stated |
 
 After the fixes: boot, cmdline, graphics mode and iommu tests 74/74 on 4 CPUs.
+
+## Audit 5: src/lib, round 1 (29 December 2026)
+
+Four fresh reviews (crypto; the random generator; strings and
+formatting; logging, panic and the parsers), none of which had read the
+plan. Each claim checked against the code. Fixed: K886; open: K887.
+
+### Crypto (review 1)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No correctness bug in AES, XTS, SHA-1/256, HMAC, PBKDF2, BLAKE2b, ChaCha20 | true as far as read | - |
+| 1 aes_xts_init doesn't refuse equal key halves (IEEE 1619) | true, harmless | the one caller (crypt.c) uses a random 512-bit key; K887 |
+| 2 No ciphertext stealing | true, harmless | refused cleanly (units are multiples of 16) |
+| 3 PBKDF2 takes 0 iterations, and an output size wrapping the block counter | true, harmless | every caller bounds both (crypt, accountk, WPA's 4096); K887 |
+| 4 SHA working variables and AES planes not wiped | true, low | K887 |
+| 5 memcmp on key material | true, harmless | a test-only path |
+| Gaps: SHA at the padding edges, CRC-32C check value, XTS vectors 11-14 | true | first two added (sha256_padding_edges, crc32c_check_value); XTS 11-14 in K887 |
+
+### Random generator (review 2)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 READY counts credit since boot, not entropy in one reseed (catastrophic reseed) | true | fixed: a new key before READY only from a pool with 256 credited bits; READY from that reseed (random_becomes_ready_only_from_one_full_reseed) |
+| 2 The jitter's stuck test passes period-two patterns | true | fixed: a delta equal to the one before last earns nothing |
+| 3 A counted saved seed can be forged by whoever writes the disk offline | true, inherent | K887 |
+| 4 Stack canary on the boot TSC alone without RDRAND | true, low (the Legion has RDRAND) | K887 |
+| 5 Every random_bytes takes the global lock and rehashes the events | true (speed) | K887 |
+
+### Strings and formatting (review 3)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No high or medium bug; kprintf locking deadlock-free | true as far as read | - |
+| 1 The line editor accepts invalid UTF-8 | true, low | K887 |
+| 2 format.c's comment: an unknown letter consumes nothing, so %n shifts every later argument | true | fixed: %n's pointer consumed, never written (ksnprintf_takes_n_off_the_list_and_never_writes_it); comment corrected |
+| 3 utf16_to_utf8 leaves its output part-written on false | true, harmless today | fixed: an empty string (utf16_to_utf8_that_does_not_fit_leaves_an_empty_string) |
+| 4 path_join checks no names | true, by design | stated in K887 |
+
+### Logging, panic and parsers (review 4)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| dns.c, elf_symbols.c, log_chain.c sound against hostile input; panic path's locking sound | true as far as read | - |
+| 1 One line logged during klog_entries hides most of the ring | true | fixed: an entry logged after the snapshot waits for the next read (klog_entries_keep_the_ring_when_a_line_lands_mid_read) |
+| 2 A crash inside a crash halts with no end marker and no test exit | true, low | K887 (needs a bounded wait so a second CPU's panic can't cut the owner's report) |
+| 3 A torn slot rendered without a bound on the crash path | true, low | K887 |
+| 4 Stream order may differ from sequence order | true, harmless | lines never torn; K887 |
+| 5 The klog_line benchmark overwrites the log and measures the console | true | K887 |
+| 6 The software-AES benchmark turns AES-NI off kernel-wide | true, harmless | K887 |
+| 7 Stale symbol-lookup benchmark comment | true | fixed |
+
+Tests: random, devfs and klog tests 47/47 on 4 CPUs and 47/47 on 1;
+kprintf, unicode, sha1/sha256, crc32c and aes_xts tests 18/18 on 4 and
+on 1.
+Mutations, each caught: a fold keying a short pool; every counted seed
+reseeding; period-two jitter passing; a mid-read entry moving the order
+check; %n consuming nothing; utf16_to_utf8 leaving no terminator.
+
+Owner (29 December 2026, K882): devices behind an IOMMU unit that never
+switched on are reported and the boot goes on (unchanged code).
