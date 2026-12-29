@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """app_interface.py - Kovalen's app interface, frozen (docs/APPS-SDK.md 1).
 
-    app_interface.py check    every number of every frozen version still
-                              there, unchanged (run by every kernel build)
+    app_interface.py check    every number of every frozen lock still
+                              there, unchanged (run by every kernel build);
+                              lists the additions no lock holds yet
+    app_interface.py check --release
+                              the same, and an addition no lock holds fails
+                              (a release kernel: what ships is frozen)
     app_interface.py show     what the headers hold now, in the lock's format
     app_interface.py freeze N write src/abi/interface/vN.lock from the
                               headers (only when starting version N)
+    app_interface.py freeze-additions
+                              write the next vN.M.lock with the additions no
+                              lock holds (frozen from then on, like vN's)
 
 An app is linked statically against Kovalen's C library and the bridge,
 so what it was built with is frozen inside it: the system call numbers,
@@ -14,8 +21,12 @@ interface is that set, numbered (abi/program.h's KOVALEN_NOTE_ABI, in
 every program's Kovalen mark and in app.conf's `requires`).
 
 A version's lock lists every name and number of the interface's headers
-(APP_HEADERS): enum values, #define'd numbers and the sizes the headers
-assert (_Static_assert(sizeof(struct x) == n)). The check fails if any
+(APP_HEADERS): enum values, #define'd numbers (hex too, and macros over
+several lines), one-argument macros at two sample arguments, string
+macros (a hash of the text), and every structure's size, alignment,
+field offsets and field types (a hash of the type as the compiler
+spells it). Additions after vN.lock was written are frozen into vN.1,
+vN.2 ... (freeze-additions): checked exactly like vN. The check fails if any
 locked entry is gone or has another value: that would break the apps
 built for that version. New entries are fine - an addition, which apps
 built before it never use. A change that must break something is a new
@@ -41,6 +52,7 @@ APP_HEADERS = [
     "src/abi/pipe.h", "src/abi/socket.h", "src/abi/net.h",
     "src/abi/audio.h", "src/abi/display.h", "src/abi/input.h",
     "src/abi/clipboard.h", "src/abi/log.h", "src/abi/exceptions.h",
+    "src/abi/camera.h",                 # syscall.h's SYS_CAMERA (audit 6)
     "user/wm/protocol.h",
 ]
 
@@ -55,7 +67,10 @@ UNLOCKED = {"KOVALEN_NOTE_ABI", "KOVALEN_NOTE_ABI_MIN"}
 # #define'd numbers come from the text (macros are gone from the tree),
 # and are evaluated by the same program.
 DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Z][A-Z0-9_]*)\s+(.+?)\s*(?:/[*/].*)?$")
-INTEGER_EXPR = re.compile(r"^[\s0-9A-Za-z_()+\-*/%<>|&~^]+$")
+DEFINE_FN_RE = re.compile(r"^\s*#\s*define\s+([A-Z][A-Z0-9_]*)\(([a-z_][a-z0-9_]*)\)\s+(.+?)\s*(?:/[*/].*)?$")
+STRING_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
+NUMBER_RE = re.compile(r"\b(?:0[xX][0-9A-Fa-f]+|[0-9]+)[uUlL]*\b")
+INTEGER_EXPR = re.compile(r"^[\s0-9A-Za-z_()+\-*/%<>|&~^=!]+$")
 CFLAGS = ["-std=gnu11", "-ffreestanding", "-I", os.path.join(ROOT, "src"),
           "-I", os.path.join(ROOT, "user")]
 
@@ -65,11 +80,37 @@ def is_integer_expression(value):
     # types or calls (lower-case words other than the suffixes).
     if not INTEGER_EXPR.match(value):
         return False
-    for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", value):
-        if not re.match(r"^[A-Z][A-Z0-9_]*$", word) and \
-           not re.match(r"^(0[xX])?[0-9A-Fa-f]*[uUlL]*$", word):
+    # Numbers first, whole (0x7FFu once split into "x7FFu", which matched
+    # nothing, and every hex #define was silently left out; audit 6).
+    for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", NUMBER_RE.sub("0", value)):
+        if not re.match(r"^[A-Z][A-Z0-9_]*$", word):
             return False
     return bool(re.search(r"[0-9]", value)) or bool(re.search(r"[A-Z]", value))
+
+
+def text_hash(text):
+    """A stable number for a text (FNV-1a, 63 bits): a type's spelling or
+    a string macro, so the lock's one format (name number) holds them."""
+    h = 0xcbf29ce484222325
+    for b in text.encode():
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h & 0x7FFFFFFFFFFFFFFF
+
+
+def logical_lines(path):
+    """The file's lines with backslash continuations joined (a #define
+    over several lines is one)."""
+    out, held = [], ""
+    for line in open(path):
+        line = line.rstrip("\n")
+        if line.endswith("\\"):
+            held += line[:-1] + " "
+            continue
+        out.append(held + line)
+        held = ""
+    if held:
+        out.append(held)
+    return out
 
 
 def run(cmd, **kw):
@@ -94,6 +135,7 @@ def current():
         ast = json.loads(run(["clang"] + CFLAGS + ["-fsyntax-only", "-Xclang", "-ast-dump=json", unit]))
 
         entries = []                    # (key, C expression)
+        hashed = {}                     # key: number, from the text
         state = {"file": None}
 
         def file_of(node):
@@ -115,9 +157,11 @@ def current():
                 tag = "%s %s" % (node["tagUsed"], node["name"])
                 entries.append(("%s:sizeof(%s)" % (short, tag), "sizeof(%s)" % tag))
                 entries.append(("%s:alignof(%s)" % (short, tag), "_Alignof(%s)" % tag))
-                for field in fields(node):
+                for field, qual in fields(node):
                     entries.append(("%s:offsetof(%s, %s)" % (short, tag, field),
                                     "__builtin_offsetof(%s, %s)" % (tag, field)))
+                    if qual is not None:    # same size, other type: caught too
+                        hashed["%s:type(%s, %s)" % (short, tag, field)] = text_hash(qual)
             for child in node.get("inner", []):
                 walk(child)
 
@@ -125,19 +169,40 @@ def current():
             out = []
             for child in record.get("inner", []):
                 if child.get("kind") == "FieldDecl" and child.get("name") and not child.get("isBitfield"):
-                    out.append(child["name"])
+                    ty = child.get("type", {})
+                    out.append((child["name"], ty.get("desugaredQualType", ty.get("qualType"))))
                 elif child.get("kind") == "IndirectFieldDecl" and child.get("name"):
-                    out.append(child["name"])
+                    out.append((child["name"], None))
             return out
 
         walk(ast)
 
         for path, short in sorted(paths.items(), key=lambda p: p[1]):
-            for line in open(path):
+            for line in logical_lines(path):
                 m = DEFINE_RE.match(line)
-                if m and "(" not in line[line.index(m.group(1)) + len(m.group(1)):][:1] \
-                        and is_integer_expression(m.group(2)):
-                    entries.append(("%s:%s" % (short, m.group(1)), m.group(1)))
+                if m and "(" not in line[line.index(m.group(1)) + len(m.group(1)):][:1]:
+                    value = m.group(2).strip()
+                    if is_integer_expression(value):
+                        entries.append(("%s:%s" % (short, m.group(1)), m.group(1)))
+                    elif STRING_RE.match(value):
+                        hashed["%s:%s#text" % (short, m.group(1))] = text_hash(value)
+                    continue
+                m = DEFINE_FN_RE.match(line)
+                if m:
+                    # One argument: its value at two samples (EXIT_SIGNALED's
+                    # base, a flag bit's shift) - what a program built with it
+                    # computed.
+                    name, param, body = m.groups()
+                    plain = re.sub(r"\b%s\b" % param, "1", body)
+                    plain = re.sub(r"\(\s*(?:unsigned\s+)?(?:int|long|u?int(?:8|16|32|64)_t)\s*\)",
+                                   "", plain)
+                    if is_integer_expression(plain):
+                        # (-1105, -1205: inside the exit-code ranges the
+                        # EXIT_IS_* tests decode)
+                        samples = (1, 9, -1105, -1205) if name.startswith("EXIT_") else (1, 9)
+                        for sample in samples:
+                            entries.append(("%s:%s(%d)" % (short, name, sample),
+                                            "%s(%d)" % (name, sample)))
 
         seen = set()
         program = os.path.join(tmp, "show.c")
@@ -159,6 +224,7 @@ def current():
             key, value = line.rsplit(" ", 1)
             if key.split(":", 1)[1] not in UNLOCKED:
                 found[key] = int(value)
+        found.update(hashed)
         return found
 
 
@@ -183,10 +249,15 @@ def locks():
         return []
     out = []
     for name in os.listdir(LOCK_DIR):
-        m = re.match(r"v(\d+)\.lock$", name)
+        m = re.match(r"v(\d+)(?:\.(\d+))?\.lock$", name)
         if m:
-            out.append((int(m.group(1)), os.path.join(LOCK_DIR, name)))
+            out.append(((int(m.group(1)), int(m.group(2) or 0)), os.path.join(LOCK_DIR, name)))
     return sorted(out)
+
+
+def lock_name(version):
+    major, minor = version
+    return "v%d" % major if minor == 0 else "v%d.%d" % (major, minor)
 
 
 def newest_abi():
@@ -204,22 +275,41 @@ def newest_abi():
 GROWS = {"syscall.h:SYS_COUNT", "protocol.h:WM_WINDOWS_PER_PROGRAM"}
 
 
-def check():
+def unfrozen(now, versions):
+    held = set()
+    for _, path in versions:
+        held.update(read_lock(path))
+    return sorted(k for k in now if k not in held)
+
+
+def check(release=False):
     now = current()
     versions = locks()
     newest = newest_abi()
     bad = []
-    if not versions or versions[-1][0] != newest:
+    if not versions or max(v[0] for v, _ in versions) != newest:
         bad.append("src/abi/interface/v%d.lock is missing: KOVALEN_NOTE_ABI is %d "
                    "(tools/app_interface.py freeze %d)" % (newest, newest, newest))
     for version, path in versions:
+        name = lock_name(version)
         for key, value in sorted(read_lock(path).items()):
             if key not in now:
-                bad.append("v%d: %s (%d) is gone" % (version, key, value))
+                bad.append("%s: %s (%d) is gone" % (name, key, value))
             elif key in GROWS and now[key] > value:
                 continue
             elif now[key] != value:
-                bad.append("v%d: %s was %d, is %d" % (version, key, value, now[key]))
+                bad.append("%s: %s was %d, is %d" % (name, key, value, now[key]))
+    added = unfrozen(now, versions)
+    if added:
+        # An addition is fine while it is being made; what a release ships
+        # is frozen, or a later change to it would break apps unseen.
+        say = "\n".join("  " + k for k in added[:20]) + \
+              ("\n  ... and %d more" % (len(added) - 20) if len(added) > 20 else "")
+        sys.stderr.write("app_interface.py: %d addition(s) no lock holds yet "
+                         "(tools/app_interface.py freeze-additions):\n%s\n" % (len(added), say))
+        if release:
+            bad.append("%d addition(s) not frozen: a release ships only a frozen interface"
+                       % len(added))
     if bad:
         sys.stderr.write("The app interface changed (docs/APPS-SDK.md section 1): apps built "
                          "for it would break.\n")
@@ -233,7 +323,25 @@ def check():
 
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "check":
-        sys.exit(check())
+        sys.exit(check(release="--release" in sys.argv[2:]))
+    if len(sys.argv) == 2 and sys.argv[1] == "freeze-additions":
+        now = current()
+        versions = locks()
+        newest = newest_abi()
+        added = unfrozen(now, versions)
+        if not added:
+            print("nothing to freeze: every entry is in a lock")
+            return
+        minor = max([v[1] for v, _ in versions if v[0] == newest] + [0]) + 1
+        path = os.path.join(LOCK_DIR, "v%d.%d.lock" % (newest, minor))
+        with open(path, "w") as out:
+            out.write("# Kovalen app interface v%d, additions frozen as v%d.%d "
+                      "(tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).\n"
+                      % (newest, newest, minor))
+            out.write("# Never edit: checked exactly like v%d.lock.\n" % newest)
+            write_lock({k: now[k] for k in added}, out)
+        print("wrote", path, "(%d entries)" % len(added))
+        return
     if len(sys.argv) >= 2 and sys.argv[1] == "show":
         write_lock(current(), sys.stdout)
         return

@@ -70,6 +70,47 @@ fresh
 printf '\n#define SOCKET_SOMETHING_NEW 99u\n' >> "$WORK/src/abi/socket.h"
 expect pass "an addition"
 
+# Audit 6: the kinds the check once let through, each in v1.1.lock now.
+fresh
+sed -i 's/^#define FILE_TIME_NOW       0x3FFFFFFFu/#define FILE_TIME_NOW       0x3FFFFFFDu/' "$WORK/src/abi/file.h"
+grep -q 'FILE_TIME_NOW       0x3FFFFFFDu' "$WORK/src/abi/file.h" || fail "test setup: FILE_TIME_NOW not found"
+expect fail "a hex number changed" FILE_TIME_NOW
+
+fresh
+sed -i 's/^#define WM_PORT_NAME        "desktop"/#define WM_PORT_NAME        "wm"/' "$WORK/user/wm/protocol.h"
+grep -q 'WM_PORT_NAME        "wm"' "$WORK/user/wm/protocol.h" || fail "test setup: WM_PORT_NAME not found"
+expect fail "a string changed" WM_PORT_NAME
+
+fresh
+sed -i 's/^#define MEMORY_MAP_FLAGS    (MEMORY_SHARED | MEMORY_PRIVATE/#define MEMORY_MAP_FLAGS    (MEMORY_PRIVATE/' "$WORK/src/abi/memory.h"
+grep -q 'MEMORY_MAP_FLAGS    (MEMORY_PRIVATE' "$WORK/src/abi/memory.h" || fail "test setup: MEMORY_MAP_FLAGS not found"
+expect fail "a mask over two lines changed" MEMORY_MAP_FLAGS
+
+fresh
+sed -i 's/(-1200 - (int)(signal))/(-1300 - (int)(signal))/' "$WORK/src/abi/signal.h"
+grep -q '(-1300 - (int)(signal))' "$WORK/src/abi/signal.h" || fail "test setup: EXIT_SIGNALED not found"
+expect fail "a one-argument macro changed" EXIT_SIGNALED
+
+fresh
+sed -i '141s/^    int64_t  modified; /    uint64_t modified; /' "$WORK/src/abi/file.h"
+sed -n 141p "$WORK/src/abi/file.h" | grep -q 'uint64_t modified;' || fail "test setup: file_info.modified not found"
+expect fail "a field's type changed (same size)" "type(struct file_info, modified)"
+
+# An addition no lock holds: fine while it is made, refused for a release,
+# and once frozen (freeze-additions) a change to it fails like any other.
+fresh
+printf '\n#define SOCKET_LATER_ADDITION 7u\n' >> "$WORK/src/abi/socket.h"
+expect pass "an addition not yet frozen"
+rc=0; out=$(cd "$WORK" && python3 tools/app_interface.py check --release 2>&1) || rc=$?
+[ $rc -ne 0 ] || fail "an unfrozen addition passed a release check"
+grep -qF SOCKET_LATER_ADDITION <<<"$out" || fail "the release check didn't name the addition ($out)"
+(cd "$WORK" && python3 tools/app_interface.py freeze-additions >/dev/null)
+ls "$WORK/src/abi/interface/" | grep -q '^v1\.2\.lock$' || fail "freeze-additions didn't write v1.2.lock"
+rc=0; (cd "$WORK" && python3 tools/app_interface.py check --release >/dev/null 2>&1) || rc=$?
+[ $rc -eq 0 ] || fail "the release check failed after freezing"
+sed -i 's/^#define SOCKET_LATER_ADDITION 7u/#define SOCKET_LATER_ADDITION 8u/' "$WORK/src/abi/socket.h"
+expect fail "a frozen addition changed" SOCKET_LATER_ADDITION
+
 find "$WORK" -mindepth 1 -delete
 if [ $failures -eq 0 ]; then
     echo "app-interface-test: the frozen interface's check catches every break tried"

@@ -21,13 +21,22 @@ That set is the **app interface**. Its version is the ABI number in every
 program's Kovalen mark (`KOVALEN_NOTE_ABI` in `src/abi/program.h`).
 Version 1 is today's.
 
-**Frozen.** `src/abi/interface/v1.lock` records version 1: every enum
-value and `#define`d number in the app-facing headers, plus every
-structure's size, alignment and field offsets (1,717 entries). The
-compiler reads them (`tools/app_interface.py`, via clang), not a text
-search, so a value without an explicit `= n` is caught too. Every kernel
-build checks the headers against every lock. Adding an entry is fine,
-since apps built earlier never use it. Changing or removing one fails
+**Frozen.** `src/abi/interface/v1.lock` records version 1 as frozen on
+14 December 2026 (1,717 entries), and `v1.1.lock` what was added since
+(2,262 entries, 29 December 2026, audit 6): every enum value and
+`#define`d number in the app-facing headers (hex and macros over several
+lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
+`SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
+and every structure's size, alignment, field offsets and field types (a
+hash of the type as the compiler spells it, so a same-size change of
+type is caught). The compiler reads them (`tools/app_interface.py`, via
+clang), not a text search, so a value without an explicit `= n` is
+caught too. Every kernel build checks the headers against every lock.
+Adding an entry is fine, since apps built earlier never use it; the
+build lists additions no lock holds yet, and a release kernel refuses
+them: `tools/app_interface.py freeze-additions` writes the next
+`v1.N.lock`, checked from then on like `v1.lock`, so what ships is
+always frozen. Changing or removing one fails
 the build and names the entry, because it would break the apps built for
 that version. One count may grow: `SYS_COUNT`, when system calls are
 added (an app never passes it). And one limit may be raised:
@@ -44,7 +53,7 @@ file chooser and the root dialog among them).
 
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,
-display, input, clipboard, log, exceptions, the program mark) and
+display, input, clipboard, log, exceptions, camera, the program mark) and
 `user/wm/protocol.h`. The system-only headers (the service channels,
 Disks, the System Monitor, sessions, security) are not part of it: those
 programs ship in the image with the kernel and change with it. Their

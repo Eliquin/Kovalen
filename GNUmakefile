@@ -367,6 +367,14 @@ $(APP_INTERFACE_CHECKED): $(wildcard src/abi/*.h src/abi/interface/*.lock) user/
 	@echo "  CHECK the app interface (src/abi/interface)"
 	@python3 tools/app_interface.py check
 	@mkdir -p $(dir $@) && touch $@
+# A release kernel ships only a frozen interface: an addition no lock holds
+# fails here (tools/app_interface.py freeze-additions writes vN.M.lock).
+APP_INTERFACE_RELEASE := build/app-interface.release-checked
+$(APP_INTERFACE_RELEASE): $(wildcard src/abi/*.h src/abi/interface/*.lock) user/wm/protocol.h \
+                          tools/app_interface.py
+	@echo "  CHECK the app interface is frozen (release)"
+	@python3 tools/app_interface.py check --release
+	@mkdir -p $(dir $@) && touch $@
 
 build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED)
 	@echo "  LD   $@"
@@ -394,7 +402,8 @@ $(RELEASE_POLICY_OBJECT): src/boot/boot_policy_built.c src/boot/boot_policy.h GN
 
 # Checked, not assumed: the release kernel must hold the release object's
 # list hash (if the patsubst above ever stopped matching, it wouldn't).
-build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED)
+build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED) \
+                          $(APP_INTERFACE_RELEASE)
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@ (release)"
 	@ld $(LDFLAGS) $(RELEASE_OBJECTS) -o $@.new
