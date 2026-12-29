@@ -1804,10 +1804,14 @@ __attribute__((noreturn)) static int expiry_thread(void *argument)
     for (;;) {
         uint64_t end = next_end();
         uint64_t flags = spin_lock_irqsave(&expiry_lock);
-        if (end == UINT64_MAX || timer_uptime_ms() < end)
+        /* With no timed grant it waits for work: an idle wait (K126), or
+         * the watchdog took the thread for hung after 120 s without a
+         * timed grant (found by the full test run, 29 December 2026). */
+        if (end == UINT64_MAX)
+            wait_queue_wait_idle(&expiry_queue, &expiry_lock, WAIT_FOREVER);
+        else if (timer_uptime_ms() < end)
             wait_queue_wait(&expiry_queue, &expiry_lock,
-                            end == UINT64_MAX ? WAIT_FOREVER
-                                              : timer_deadline_ms(end - timer_uptime_ms()));
+                            timer_deadline_ms(end - timer_uptime_ms()));
         spin_unlock_irqrestore(&expiry_lock, flags);
         uint64_t now = timer_uptime_ms();
         if (end != UINT64_MAX && now >= end)

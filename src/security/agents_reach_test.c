@@ -582,6 +582,35 @@ KTEST(agent_programs_start_no_higher_than_normal)
 /* K861: one person's account can't fill the process table: it stops at
  * ACCOUNT_PROCESS_MAX (its agents' programs count as its own), and root
  * can still start one then. */
+/* An account's usage entry whose last process went while one of its
+ * threads was still leaving was handed to the next account, and the late
+ * exit was taken off that account: its thread count wrapped and all its
+ * later starts failed (the full test run, 29 December 2026). */
+KTEST(an_accounts_entry_is_not_reused_while_its_threads_leave)
+{
+    KCHECK(process_test_use_entry_kept());
+}
+
+/* The grant-expiry thread with no timed grant waits for work: an idle
+ * wait, never one the watchdog reports as hung after 120 s. */
+KTEST(agent_grant_expiry_waits_idle_without_a_timed_grant)
+{
+    static struct thread_wait_info w[256];
+    bool seen = false, idle = false;
+    for (int round = 0; round < 50 && !seen; round++) {
+        size_t n = thread_wait_snapshot(w, 256);
+        for (size_t i = 0; i < n && i < 256; i++)
+            if (strcmp(w[i].name, "agent-grants") == 0 && !w[i].has_deadline) {
+                seen = true;
+                idle = w[i].idle;
+            }
+        if (!seen)
+            thread_sleep_ms(10);
+    }
+    KCHECK(seen);
+    KCHECK(idle);
+}
+
 KTEST(an_account_cannot_fill_the_process_table)
 {
     enum { TRIES = ACCOUNT_PROCESS_MAX + 8 };

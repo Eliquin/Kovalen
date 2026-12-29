@@ -52,6 +52,7 @@
 #include "drivers/power/power_model.h" /* power_share: the energy estimate */
 #include "abi/hwinfo.h"
 #include "security/agents.h"
+#include "test/ktest.h"             /* ktest_is_running: a test-only helper */
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -89,8 +90,15 @@ static bool account_counted(uint32_t uid)
 static int use_slot_locked(struct use *table, uint32_t key)
 {
     int free_slot = -1;
+    /* An entry is free only with no process AND no thread counted: a
+     * process's entry can lose its last process (put_locked) while one of
+     * its threads is still on the way out (leave_locked, abandon). Taken
+     * over then, the new owner's thread count was reset and that late
+     * thread's exit was taken off it - its count fell below what it held
+     * and finally wrapped, and every later start of that account answered
+     * -EAGAIN (found by the full test run, 29 December 2026). */
     for (int i = 0; i < PROCESS_MAX_TOTAL; i++) {
-        if (table[i].processes == 0) {
+        if (table[i].processes == 0 && table[i].threads == 0) {
             if (free_slot < 0)
                 free_slot = i;
         } else if (table[i].key == key) {
@@ -172,6 +180,26 @@ static void use_get(const struct use *table, uint32_t key, uint32_t *processes,
             *threads = table[i].threads;
         }
     spin_unlock_irqrestore(&process_lock, flags);
+}
+
+/* Tests only: an entry whose last process went while one thread is still
+ * leaving is not handed to another account; the thread's leaving is taken
+ * off its own account. True when that held. */
+bool process_test_use_entry_kept(void)
+{
+    KASSERT(ktest_is_running());
+    static struct use t[PROCESS_MAX_TOTAL];
+    memset(t, 0, sizeof t);
+    int a = use_slot_locked(t, 5001);
+    t[a].processes = 1;
+    t[a].threads = 1;
+    t[a].processes = 0;                 /* put_locked: the last process went */
+    int b = use_slot_locked(t, 5002);   /* another account's first program */
+    t[b].processes = 1;
+    t[b].threads = 1;
+    bool kept = a != b && t[a].key == 5001 && use_slot_locked(t, 5001) == a;
+    t[a].threads--;                     /* the late thread leaves */
+    return kept && t[b].threads == 1 && t[a].threads == 0 && use_slot_locked(t, 5003) == a;
 }
 
 void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads)
