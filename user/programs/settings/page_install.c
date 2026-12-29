@@ -432,7 +432,7 @@ static void view(kui_ui *ui, const void *state, void *user)
                      .width = KUI_GROW);
         if (w.loaded) {
             char size[24], replaces[160];
-            format_size(w.bytes, size, sizeof size);
+            size_words(w.bytes, size, sizeof size);
             snprintf(text, sizeof text, "%s in %lu file%s", size, (unsigned long)w.files,
                      w.files == 1 ? "" : "s");
             install_replaces_text(w.old, w.conf.version, replaces, sizeof replaces);

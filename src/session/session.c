@@ -830,6 +830,7 @@ static void logout(void)
     size_t left;
     bool gone = end_all_programs(&left);
     jobs_release_all();
+    clipboard_history_logout(account_session_uid());   /* before the uid goes */
     clipboard_clear(0);
     empty_tmp(gone, left);
     if (someone)
@@ -867,6 +868,7 @@ static void session_begin(void)
         strlcpy(home, "/", sizeof home);
     }
     account_session_set(who.uid);
+    clipboard_history_login(who.uid);   /* nobody else's clips kept through it */
     uint64_t flags = spin_lock_irqsave(&state_lock);
     strlcpy(user_home, home, sizeof user_home);
     spin_unlock_irqrestore(&state_lock, flags);

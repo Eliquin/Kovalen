@@ -524,6 +524,18 @@ static void test_task_manager(void)
     EXPECT(process_details(getpid(), NULL), -EFAULT);
     EXPECT(process_details(getpid(), (struct process_details *)KERNEL_ADDRESS), -EFAULT);
     EXPECT(process_details(getpid(), (struct process_details *)0x400000), -EFAULT);
+    /* STATS_SUBJECT: who the kernel says a program is */
+    static char subject[STATS_SUBJECT_MAX];
+    memset(subject, 'x', sizeof subject);
+    EXPECT(process_subject(getpid(), subject), 0);
+    EXPECT(strcmp(subject, "bin:syscalltest"), 0);
+    EXPECT(subject[sizeof subject - 1], 0);         /* the rest zeroed */
+    EXPECT(process_subject(999999, subject), -ESRCH);
+    EXPECT(process_subject(0, subject), -ESRCH);
+    EXPECT(process_subject(-1, subject), -ESRCH);
+    EXPECT(process_subject(getpid(), NULL), -EFAULT);
+    EXPECT(process_subject(getpid(), (char *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(process_subject(getpid(), (char *)0x400000), -EFAULT);
 
     /* SYS_DISK's DISK_IO: the whole disks' traffic counters. */
     static struct disk_io disks[DISK_MAX];

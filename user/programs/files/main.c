@@ -1689,9 +1689,11 @@ bool item_runs_itself(long index)
 static bool open_file(const char *path, enum item_kind kind)
 {
     const char *name = path_name(path);
-    char program[FILE_PATH_MAX];
-    open_program_for(path, kind, program);      /* drop.c: the desktop's choice too */
-    if (strcmp(program, path) == 0) {
+    /* default_apps.c: the person's default app for the type (Settings >
+     * Apps > Default apps), the same choice the desktop opens with */
+    struct open_command cmd;
+    open_command_for(path, kind, &cmd);
+    if (cmd.runs_itself) {
         /* It runs itself (by its kind, or because it holds a program
          * whatever its name says): running programs is the person's. This
          * is the gate - the menu's and kui's marks come from the last
@@ -1708,7 +1710,18 @@ static bool open_file(const char *path, enum item_kind kind)
         return false;
     }
     remember_recent(path);
-    return launch_with(program, NULL, path, name);
+    if (cmd.fell_back && !files_standalone()) {
+        const struct default_type_info *t = default_type_info(cmd.type);
+        char message[160];
+        snprintf(message, sizeof message, "Your default app for %s can't be used now: opened "
+                 "with %s. Settings > Apps > Default apps says why.",
+                 t != NULL ? t->title : "this file", t != NULL ? t->builtin_title : "Notepad");
+        bool started = launch_with(cmd.program, cmd.flag, path, name);
+        if (started)
+            set_status(message, true);
+        return started;
+    }
+    return launch_with(cmd.program, cmd.flag, path, name);
 }
 
 /* The shortcut whose target is gone, while its question is up. */

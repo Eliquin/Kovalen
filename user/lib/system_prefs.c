@@ -46,6 +46,115 @@ void system_prefs_read(struct settings *s, struct system_prefs *p)
     p->name_clash = pick(s, "files", "name_clash", system_name_clash_names, 2,
                          SYSTEM_CLASH_ASK);
     p->verify_copies = s != NULL && settings_get_bool(s, "files", "verify_copies", false);
+    p->trash_auto_delete = pick(s, "files", "trash_auto_delete", system_trash_age_names,
+                                SYSTEM_TRASH_AGE_COUNT, SYSTEM_TRASH_NEVER);
+    p->clip_history = s != NULL && settings_get_bool(s, "clipboard", "history", false);
+    int64_t size = settings_get_int(s, "clipboard", "history_size",
+                                    SYSTEM_CLIP_HISTORY_DEFAULT);
+    p->clip_history_size = system_clip_history_size_ok(size) ? (uint8_t)size
+                                                             : SYSTEM_CLIP_HISTORY_DEFAULT;
+    p->clip_clear_at_logout = s == NULL || settings_get_bool(s, "clipboard", "clear_at_logout",
+                                                             true);
+    /* a hand-edited name that breaks the rule reads as none */
+    if (system_name_check(settings_get_string(s, "about", "name", ""), p->name) != NULL)
+        p->name[0] = '\0';
+}
+
+/* The code point at s (its length in *len), or -1 for bytes that are not
+ * UTF-8 (overlong forms and surrogates included). */
+static int32_t utf8_at(const unsigned char *s, size_t *len)
+{
+    unsigned char c = s[0];
+    if (c < 0x80) {
+        *len = 1;
+        return c;
+    }
+    /* 0xC0, 0xC1 (overlong) and 0xF5-0xFF (past U+10FFFF) never lead
+     * (fresh review: 0xF5-0xFF were read as 3-byte leads). */
+    int n = c >= 0xF0 && c <= 0xF4 ? 4 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xC2 && c < 0xE0 ? 2 : 0;
+    if (n == 0)
+        return -1;
+    int32_t cp = c & (0x7F >> n);
+    for (int i = 1; i < n; i++) {
+        if ((s[i] & 0xC0) != 0x80)
+            return -1;
+        cp = (cp << 6) | (s[i] & 0x3F);
+    }
+    if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+        (cp >= 0xD800 && cp <= 0xDFFF))
+        return -1;
+    *len = (size_t)n;
+    return cp;
+}
+
+/* Characters a name never holds: controls (C0, C1), the ones that can't
+ * be seen or that look like a space without being one, and the ones
+ * that turn text around or tag it - so a name can't pass for another
+ * one or hide a word. (Fresh review: U+061C, U+00AD, U+180E, U+2028/9,
+ * the variation selectors, the Hangul fillers and the tags added.) */
+static bool name_char_hidden(int32_t cp)
+{
+    return cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x00AD || cp == 0x061C ||
+           cp == 0x115F || cp == 0x1160 || cp == 0x180E || (cp >= 0x200B && cp <= 0x200F) ||
+           cp == 0x2028 || cp == 0x2029 || (cp >= 0x202A && cp <= 0x202E) ||
+           (cp >= 0x2060 && cp <= 0x206F) || cp == 0x3164 || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+           cp == 0xFEFF || cp == 0xFFA0 || (cp >= 0xFFF9 && cp <= 0xFFFB) ||
+           (cp >= 0xE0000 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+/* The combining marks' main blocks (accents drawn on the letter before). */
+static bool name_char_combining(int32_t cp)
+{
+    return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+           (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+           (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+const char *system_name_check(const char *in, char out[SYSTEM_NAME_MAX + 1])
+{
+    out[0] = '\0';
+    if (in == NULL)
+        return NULL;
+    char tmp[SYSTEM_NAME_MAX + 1];
+    size_t o = 0;
+    bool space = false;
+    unsigned marks = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p == ' ')
+        p++;
+    for (size_t i = 0; p[i] != '\0';) {
+        size_t len;
+        int32_t cp = utf8_at(p + i, &len);
+        if (cp < 0)
+            return "It isn't proper text (UTF-8).";
+        if (name_char_hidden(cp))
+            return "It has a character that can't be seen or that turns text around.";
+        /* A pile of combining marks draws over the text around it. */
+        marks = name_char_combining(cp) ? marks + 1 : 0;
+        if (marks > SYSTEM_NAME_MARKS_MAX)
+            return "It has too many accents on one letter.";
+        if (cp == '<' || cp == '>' || cp == '"' || cp == '/' || cp == '\\' || cp == '|')
+            return "It can't have < > \" / \\ or |.";
+        if (cp == ' ') {
+            space = true;
+            i += len;
+            continue;
+        }
+        if (space) {
+            if (o + 1 > SYSTEM_NAME_MAX)
+                return "It is too long: 32 letters at most (fewer with accents).";
+            tmp[o++] = ' ';
+            space = false;
+        }
+        if (o + len > SYSTEM_NAME_MAX)
+            return "It is too long: 32 letters at most (fewer with accents).";
+        memcpy(tmp + o, p + i, len);
+        o += len;
+        i += len;
+    }
+    tmp[o] = '\0';
+    memcpy(out, tmp, o + 1);
+    return NULL;
 }
 
 /* The index of `day` (an ISO weekday) in system_week_start_days; 0
@@ -68,8 +177,14 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
         system_prefs_text_size(p->text_size) != p->text_size ||
         system_week_start_days[week_start_index(p->week_start)] != p->week_start ||
         p->date_format > SYSTEM_DATE_YMD || p->temperature > SYSTEM_TEMP_FAHRENHEIT ||
-        p->agent_requests > SYSTEM_AGENTS_NEVER || p->name_clash > SYSTEM_CLASH_RENAME)
+        p->agent_requests > SYSTEM_AGENTS_NEVER || p->name_clash > SYSTEM_CLASH_RENAME ||
+        p->trash_auto_delete >= SYSTEM_TRASH_AGE_COUNT ||
+        !system_clip_history_size_ok(p->clip_history_size))
         return -EINVAL;
+    char name[SYSTEM_NAME_MAX + 1];
+    if (memchr(p->name, '\0', sizeof p->name) == NULL || system_name_check(p->name, name) != NULL ||
+        strcmp(name, p->name) != 0)
+        return -EINVAL;                 /* only a checked name is written */
     int err = 0;
 #define PUT(call) do { int e_ = (call); if (e_ < 0 && err == 0) err = e_; } while (0)
     PUT(settings_set_string(s, "appearance", "theme", system_theme_names[p->theme]));
@@ -91,6 +206,13 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
                             system_agent_requests_names[p->agent_requests]));
     PUT(settings_set_string(s, "files", "name_clash", system_name_clash_names[p->name_clash]));
     PUT(settings_set_bool(s, "files", "verify_copies", p->verify_copies));
+    PUT(settings_set_string(s, "files", "trash_auto_delete",
+                            system_trash_age_names[p->trash_auto_delete]));
+    PUT(settings_set_bool(s, "clipboard", "history", p->clip_history));
+    PUT(settings_set_int(s, "clipboard", "history_size", p->clip_history_size));
+    PUT(settings_set_bool(s, "clipboard", "clear_at_logout", p->clip_clear_at_logout));
+    PUT(p->name[0] != '\0' ? settings_set_string(s, "about", "name", p->name)
+                           : settings_remove(s, "about", "name"));
 #undef PUT
     return err;
 }
@@ -128,4 +250,13 @@ bool system_verify_copies_load(void)
     system_prefs_read(s, &p);           /* NULL reads as the defaults */
     settings_close(s);
     return p.verify_copies;
+}
+
+uint32_t system_trash_age_load(void)
+{
+    struct system_prefs p;
+    struct settings *s = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_prefs_read(s, &p);           /* NULL reads as the defaults */
+    settings_close(s);
+    return system_trash_age_seconds[p.trash_auto_delete];
 }

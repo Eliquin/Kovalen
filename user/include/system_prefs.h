@@ -58,6 +58,26 @@
  *                                  copies opt-in). The `transfer`
  *                                  command takes --verify itself, so a
  *                                  script does the same everywhere  (no)
+ *   [files]         trash_auto_delete  never | 1h | 24h | 7d | 30d: what
+ *                                  has been in the Trash longer than
+ *                                  this is deleted for good by transferk
+ *                                  (a journaled delete job; a power cut
+ *                                  midway drops it and the next sweep
+ *                                  looks again; docs/TRANSFERS.md 17)
+ *                                                             (never)
+ *   [clipboard]     history        yes | no: keep the last items copied,
+ *                                  for paste-again (the kernel keeps them,
+ *                                  only for this account; proc/clipboard.h
+ *                                  HISTORY)                   (no)
+ *   [clipboard]     history_size   10 | 25 | 50 | 100 items   (25)
+ *   [clipboard]     clear_at_logout  yes | no: forget the history (all
+ *                                  but pinned items) when you log out (yes)
+ *   [about]         name           the person's name for their Kovalen
+ *                                  (Settings > About, "Kovalen name";
+ *                                  system_name_check has the rule); shown
+ *                                  in Settings > About and the desktop's
+ *                                  About box. "" or a bad one: none, and
+ *                                  "Kovalen" shows                ("")
  *
  * RESERVED (written down so the names are not used for anything else;
  * not shown in Settings until something follows them): [appearance]
@@ -87,6 +107,8 @@ enum system_date_format { SYSTEM_DATE_DMY, SYSTEM_DATE_MDY, SYSTEM_DATE_YMD };
 enum system_temperature { SYSTEM_TEMP_CELSIUS, SYSTEM_TEMP_FAHRENHEIT };
 enum system_agent_requests { SYSTEM_AGENTS_ASK, SYSTEM_AGENTS_NEVER };
 enum system_name_clash { SYSTEM_CLASH_ASK, SYSTEM_CLASH_RENAME };
+enum system_trash_age { SYSTEM_TRASH_NEVER, SYSTEM_TRASH_1H, SYSTEM_TRASH_24H,
+                        SYSTEM_TRASH_7D, SYSTEM_TRASH_30D, SYSTEM_TRASH_AGE_COUNT };
 
 #define SYSTEM_LIGHT_FROM_DEFAULT 7u
 #define SYSTEM_DARK_FROM_DEFAULT  19u
@@ -112,6 +134,19 @@ static const char *const system_date_format_names[] = { "dmy", "mdy", "ymd" };
 static const char *const system_temperature_names[] = { "celsius", "fahrenheit" };
 static const char *const system_agent_requests_names[] = { "ask", "never" };
 static const char *const system_name_clash_names[] = { "ask", "rename" };
+static const char *const system_trash_age_names[SYSTEM_TRASH_AGE_COUNT] = {
+    "never", "1h", "24h", "7d", "30d"
+};
+/* How long an item may stay in the Trash, in seconds (0: for ever). */
+static const uint32_t system_trash_age_seconds[SYSTEM_TRASH_AGE_COUNT] = {
+    0, 3600u, 24u * 3600u, 7u * 24u * 3600u, 30u * 24u * 3600u
+};
+static const uint32_t system_clip_history_sizes[] = { 10, 25, 50, 100 };
+#define SYSTEM_CLIP_HISTORY_SIZE_COUNT 4
+#define SYSTEM_CLIP_HISTORY_DEFAULT    25
+/* [about] name: at most this many bytes (UTF-8). */
+#define SYSTEM_NAME_MAX                32
+#define SYSTEM_NAME_MARKS_MAX 2     /* combining marks in a row, at most */
 
 /* The person's choices as configured (what the file says, made valid). */
 struct system_prefs {
@@ -128,12 +163,31 @@ struct system_prefs {
     uint8_t  agent_requests;        /* enum system_agent_requests        */
     uint8_t  name_clash;            /* enum system_name_clash (TR4)      */
     bool     verify_copies;         /* [files] verify_copies (TR6)       */
+    uint8_t  trash_auto_delete;     /* enum system_trash_age             */
+    bool     clip_history;          /* [clipboard] history               */
+    uint8_t  clip_history_size;     /* 10, 25, 50 or 100                 */
+    bool     clip_clear_at_logout;  /* [clipboard] clear_at_logout       */
+    char     name[SYSTEM_NAME_MAX + 1];   /* [about] name; "" none           */
 };
 
 /* What programs follow, worked out by the desktop: the same, with
  * "automatic" settled into dark or light. It is part of the window
  * protocol (struct system_choices, user/wm/protocol.h): WM_EV_SETTINGS
  * carries it. */
+
+/* A Kovalen name as typed, checked (the file and Settings use it): the
+ * spaces at its ends dropped and runs of spaces made one, into
+ * out[SYSTEM_NAME_MAX + 1]. NULL if it may be used ("" clears it), else
+ * why not, in words for the person: longer than SYSTEM_NAME_MAX bytes;
+ * not UTF-8 (overlong forms, surrogates and leads 0xF5-0xFF included);
+ * a control character, or one that draws as nothing, looks like a space,
+ * tags text or turns it around (system_prefs.c name_char_hidden has the
+ * list: U+00AD, U+061C, U+180E, U+200B-U+200F, U+2028-U+202E,
+ * U+2060-U+206F, U+3164, U+FE00-U+FE0F, U+FEFF, U+FFA0, U+E0000-U+E007F
+ * and more) - a name must look like what it is; more than
+ * SYSTEM_NAME_MARKS_MAX combining marks in a row; or one of < > " / \ |
+ * (it is pasted into reports and file names). out is "" on a refusal. */
+const char *system_name_check(const char *in, char out[SYSTEM_NAME_MAX + 1]);
 
 /* The index of `name` in `names` (count of them), or -1. */
 static inline int system_prefs_find(const char *const *names, size_t count, const char *name)
@@ -184,6 +238,8 @@ static inline void system_prefs_defaults(struct system_prefs *p)
         .dark_from = SYSTEM_DARK_FROM_DEFAULT, .accent = 0, .scale = 100, .text_size = 100,
         .week_start = 1, .date_format = SYSTEM_DATE_DMY, .temperature = SYSTEM_TEMP_CELSIUS,
         .agent_requests = SYSTEM_AGENTS_ASK, .name_clash = SYSTEM_CLASH_ASK,
+        .trash_auto_delete = SYSTEM_TRASH_NEVER, .clip_history = false,
+        .clip_history_size = SYSTEM_CLIP_HISTORY_DEFAULT, .clip_clear_at_logout = true,
     };
 }
 
@@ -289,6 +345,17 @@ uint8_t system_name_clash_load(void);
 /* [files] verify_copies, read from the file now: Files and the desktop
  * ask at each paste or drop (a copy gets TJ_VERIFY). */
 bool system_verify_copies_load(void);
+/* [files] trash_auto_delete in seconds (0: never), read from the file
+ * now: transferk asks before each sweep of the Trash. */
+uint32_t system_trash_age_load(void);
+/* Is n one of the history sizes offered? */
+static inline bool system_clip_history_size_ok(int64_t n)
+{
+    for (int i = 0; i < SYSTEM_CLIP_HISTORY_SIZE_COUNT; i++)
+        if (n == system_clip_history_sizes[i])
+            return true;
+    return false;
+}
 
 /* ------------------------------------------------------------ the sums -- */
 

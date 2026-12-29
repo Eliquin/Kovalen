@@ -25,6 +25,8 @@ static int failures;
         }                                                                      \
     } while (0)
 
+#define CHECK(condition) EXPECT(!!(condition), 1)
+
 #define KERNEL_ADDRESS  0xffffffff80000000ull
 #define UNMAPPED        0x0000000000001000ull
 #define HAMMERS         3
@@ -213,6 +215,44 @@ static int hammer(const char *n)
     return bad;
 }
 
+/* The history through its system call: bad arguments, then a round
+ * trip (on, copy, list, paste again, pin, clear, off). */
+static void test_history(void)
+{
+    struct clipboard_history_config was, on = { 1, 2, 1, 0 }, off = { 0, 25, 1, 0 };
+    EXPECT(clipboard_history_config(&was), 0);
+    EXPECT(clipboard_history_raw(CLIPBOARD_HISTORY_OP_COUNT, 0, 0), -EINVAL);
+    EXPECT(clipboard_history_raw(CLIPBOARD_HISTORY_CONFIG_GET, 0, 0), -EFAULT);
+    EXPECT(clipboard_history_raw(CLIPBOARD_HISTORY_CONFIG_GET, (uintptr_t)&was, 1), -EINVAL);
+    EXPECT(clipboard_history_raw(CLIPBOARD_HISTORY_CONFIG_SET, UNMAPPED, 0), -EFAULT);
+    EXPECT(clipboard_history_raw(CLIPBOARD_HISTORY_LIST, KERNEL_ADDRESS, 5), -EFAULT);
+    EXPECT(clipboard_history_raw(CLIPBOARD_HISTORY_PIN, 1, 2), -EINVAL);
+    EXPECT(clipboard_history_raw(CLIPBOARD_HISTORY_CLEAR, 2, 0), -EINVAL);
+    EXPECT(syscall5(SYS_CLIPBOARD_HISTORY, CLIPBOARD_HISTORY_LIST, 0, 0, 1, 0), -EINVAL);
+    EXPECT(clipboard_history_configure(&on), 0);
+    EXPECT(clipboard_put_text("first", 5), 0);
+    EXPECT(clipboard_put_text("second", 6), 0);
+    EXPECT(clipboard_put_text_private("hidden", 6), 0);
+    struct clipboard_history_entry list[4];
+    EXPECT(clipboard_history_list(list, 4), 2);
+    CHECK(strcmp(list[0].preview, "second") == 0 && strcmp(list[1].preview, "first") == 0);
+    struct clipboard_info info;
+    EXPECT(clipboard_info(&info), 0);
+    CHECK(info.flags == CLIPBOARD_PRIVATE);
+    int64_t s = clipboard_history_restore(list[1].id);
+    CHECK(s > 0);
+    size_t length = 0;
+    char *text = clipboard_get_text(&length, NULL);
+    CHECK(text != NULL && length == 5 && memcmp(text, "first", 5) == 0);
+    free(text);
+    EXPECT(clipboard_history_pin((uint64_t)s, true), 0);
+    EXPECT(clipboard_history_clear(false), 1);
+    EXPECT(clipboard_history_list(list, 4), 1);
+    EXPECT(clipboard_history_clear(true), 1);
+    EXPECT(clipboard_history_configure(&off), 0);
+    (void)was;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "copy") == 0)
@@ -228,12 +268,17 @@ int main(int argc, char **argv)
         EXPECT(clipboard_get_raw(CLIPBOARD_TEXT, buffer, sizeof buffer, NULL), -EPERM);
         EXPECT(clipboard_set_raw(&item, 1, 0), -EPERM);
         EXPECT(clipboard_clear_raw(0), -EPERM);
+        struct clipboard_history_config hc;
+        EXPECT(clipboard_history_config(&hc), -EPERM);
+        EXPECT(clipboard_history_list(NULL, 0), -EPERM);
+        EXPECT(clipboard_history_clear(true), -EPERM);
         return failures;
     }
 
     test_raw();
     test_library();
     test_between_programs();
+    test_history();
     clipboard_clear(0);
     if (failures == 0)
         printf("cliptest: all passed\n");

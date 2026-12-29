@@ -223,6 +223,9 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
     if (((flags & TJ_TRASH) && op == TJ_COPY) || ((flags & TJ_RESTORE) && op != TJ_MOVE) ||
         ((flags & TJ_TRASH) && (flags & TJ_RESTORE)))
         return -EINVAL;
+    /* The auto-delete: only a delete in the Trash. */
+    if ((flags & TJ_SWEEP) && (op != TJ_DELETE || !(flags & TJ_TRASH) || (flags & TJ_UNDO)))
+        return -EINVAL;
     /* Undo: a delete or a move, never into the Trash; a move back asks (a
      * taken name is left, never replaced), and so does a Restore that
      * undoes a Move to Trash (TJ_RESTORE's own rule, KEEP_BOTH, is for a

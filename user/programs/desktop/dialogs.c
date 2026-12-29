@@ -87,6 +87,7 @@ enum {
 struct about_facts {
     char version[96], secure_boot[48], screen[48], uptime[48], memory[64], keyboard[64],
          disk[64], programs[64], health[64];
+    char name[SYSTEM_NAME_MAX + 1];     /* the person's Kovalen name, or "" */
 };
 
 struct dialog {
@@ -588,6 +589,9 @@ static void about_facts_read(struct about_facts *f)
         *f = fixed_facts;
         return;
     }
+    /* The person's name for their Kovalen (Settings > About; checked when
+     * the system settings were read: system_prefs_read). */
+    strlcpy(f->name, desktop.system_prefs.name, sizeof f->name);
     /* The kernel's name and build, and Secure Boot (HWINFO_SYSTEM; the
      * answer is outside data: its strings are ended here). */
     static struct hwinfo_system sys_info;
@@ -815,11 +819,14 @@ static void view_about(kui_ui *ui, const struct dialog *d)
         kui_image(ui, KUI_KEY("icon"), .image = &icon_get("info")->large,
                   .width = KUI_FIXED(48), .height = KUI_FIXED(48));
         kui_column(ui, KUI_KEY("name"), .width = KUI_GROW, .gap = 2) {
-            kui_text(ui, "Kovalen", KUI_KEY("title"), .width = KUI_GROW,
+            bool named = d->facts.name[0] != '\0';
+            kui_text(ui, named ? d->facts.name : "Kovalen", KUI_KEY("title"), .width = KUI_GROW,
                      .height = KUI_FIXED(d->sz.title), .font = KUI_FONT(KUI_F_DISPLAY),
                      .color = KUI_TOKEN(KUI_C_ON_ACCENT));
-            kui_text(ui, "For people and AI, together", KUI_KEY("motto"), .width = KUI_GROW,
-                     .height = KUI_FIXED(d->sz.motto), .color = KUI_TOKEN(KUI_C_ON_ACCENT));
+            kui_text(ui, named ? "Kovalen, for people and AI, together"
+                               : "For people and AI, together", KUI_KEY("motto"),
+                     .width = KUI_GROW, .height = KUI_FIXED(d->sz.motto),
+                     .color = KUI_TOKEN(KUI_C_ON_ACCENT));
         }
     }
     kui_column(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW,
@@ -1402,11 +1409,15 @@ static int run_command(const char *command, const char *const *argv, size_t argc
             return program_launch_argv("files", words, 2);
         }
         if (kind != KIND_COUNT) {
-            char program[FILE_PATH_MAX];
-            open_program_for(argv[0], kind, program);
-            if (strcmp(program, argv[0]) != 0) {
-                const char *words[] = { program, argv[0] };
-                return program_launch_argv(program, words, 2);
+            struct open_command cmd;            /* the person's default app */
+            open_command_for(argv[0], kind, &cmd);
+            if (!cmd.runs_itself && cmd.flag != NULL) {
+                const char *words[] = { cmd.program, cmd.flag, argv[0] };
+                return program_launch_argv(cmd.program, words, 3);
+            }
+            if (!cmd.runs_itself) {
+                const char *words[] = { cmd.program, argv[0] };
+                return program_launch_argv(cmd.program, words, 2);
             }
         }
     }

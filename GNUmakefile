@@ -1327,6 +1327,24 @@ kernel-version-host-test:
 	@tests/host/kernel-version-test.sh build/host/kernel-version
 host-tests: kernel-version-host-test
 
+# Settings' pure rules (tests/host/settings_rules_test.c): the default
+# apps' types and stored choices (user/fileops/default_apps_rules.c) and
+# the per-app notification switches and record (user/lib/notify_rules.c),
+# with hostile and random input.
+build/host/settings_rules_test: tests/host/settings_rules_test.c \
+                                user/fileops/default_apps_rules.c user/lib/notify_rules.c \
+                                user/fileops/default_apps_rules.h user/include/notify_rules.h \
+                                GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DDEFAULT_APPS_HOST -DNOTIFY_RULES_HOST -iquote user -Iuser/include -Wall -Wextra \
+	    -Werror $(HOST_SANITIZE) tests/host/settings_rules_test.c \
+	    user/fileops/default_apps_rules.c user/lib/notify_rules.c -o $@
+.PHONY: settings-rules-host-test
+settings-rules-host-test: build/host/settings_rules_test
+	@printf '==> host check: '; build/host/settings_rules_test
+host-tests: settings-rules-host-test
+
 # The Pantheon panel's item list (user/lib/panel_items.c, shell stage 2):
 # the defaults, hand-edited values, moving and hiding, random values.
 build/host/panel_items_test: tests/host/panel_items_test.c user/lib/panel_items.c \

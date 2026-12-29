@@ -15,6 +15,7 @@
  *   STATS_REPORT       uint64_t which (STATS_REPORT_*) char *out (STATS_REPORT_MAX)  bytes
  *   STATS_ACPI_REPORT  const struct stats_acpi_request *  char *out     bytes
  *   STATS_COMPRESSED   struct stats_compressed *out   0                 0
+ *   STATS_SUBJECT      int64_t pid                char out[STATS_SUBJECT_MAX]  0
  *
  * WHY A SEPARATE CALL
  * SYS_SYSTEM_INFO (abi/syscall.h) answers "how much memory is free"; a
@@ -112,6 +113,21 @@
 #define STATS_REPORT        8u
 #define STATS_ACPI_REPORT   9u
 #define STATS_COMPRESSED    10u     /* added December 2026 (K851) */
+#define STATS_SUBJECT       11u     /* added December 2026 (Settings >
+                                       Notifications, per app) */
+
+/*
+ * STATS_SUBJECT: who a program is, as the kernel checked it at its start -
+ * "app:NAME" (an installed app's own image, by the manifest the kernel
+ * verified), "bin:NAME" (a program of the system's own in /bin), else
+ * "path:/the/program" - the subject the microphone and the camera are
+ * allowed by (security/device_access.h). The desktop names and switches a
+ * notification's sender by it: a program can't pass for an installed app
+ * by its file's name. Anyone may ask (a program's path is public in
+ * STATS_PROCESS already); -ESRCH no such program, -ENAMETOOLONG a path
+ * subject that doesn't fit, -EFAULT.
+ */
+#define STATS_SUBJECT_MAX   48      /* with its '\0' (DEVACCESS_SUBJECT_MAX) */
 
 /*
  * STATS_MEMORY: where the RAM is (all in bytes). How the parts relate:

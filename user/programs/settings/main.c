@@ -157,6 +157,26 @@ static kui_id path_id(const char *const *keys, int count)
     return id;
 }
 
+/* For the self-test: where the element at keys[0..count) of category
+ * c's sidebar entry is (the tree, not a search), in the frame drawn
+ * last. False if the entry or the element isn't shown. */
+bool settings_sidebar_rect(struct kui_app *a, int c, const char *const *keys, int count,
+                           struct gfx_rect *out)
+{
+    static const char *const nav[] = { "main", "side", "nav" };
+    if (a == NULL || st.search[0] != '\0')
+        return false;
+    for (int i = 0; i < st.item_count; i++) {
+        if (st.items[i].cat != c)
+            continue;
+        kui_id id = kui_child_id(path_id(nav, 3), kui_key_n("item", (uint64_t)c * 64 + (uint64_t)i));
+        for (int k = 0; k < count; k++)
+            id = kui_child_id(id, kui_key(keys[k]));
+        return kui_rect_of(kui_app_ui(a), id, out);
+    }
+    return false;
+}
+
 static kui_id page_column_id(void)
 {
     static const char *const keys[] = { "main", "panel", "scroll", "page" };
@@ -436,23 +456,113 @@ static void open_item(int i, bool focus)
 
 /* -------------------------------------------------------------- view -- */
 
+/*
+ * A SUB-PAGE IN THE TREE (the owner's choice, 29 December 2026: option
+ * D's bar with option E's dots). An open category's sub-pages have no
+ * icon: a thin bar in the accent colour runs down beside them, under the
+ * parent's icon, from the first sub-page to the last, and a small dot
+ * stands before each name - in the accent colour on the chosen one, dim
+ * on the others, whose names are in the dimmer secondary text. The top
+ * level keeps its chevron, its icon tile and its normal text, so a parent
+ * and its children can't be mistaken for each other.
+ *
+ * Each item draws its own piece of the bar, the whole item high: the
+ * list's items touch, so the pieces join into one bar. The first piece
+ * starts BAR_INSET below the parent and the last ends BAR_INSET above the
+ * next top-level row; those two are rounded.
+ *
+ * Colours are theme tokens, so light, dark and the accent follow. In high
+ * contrast the chosen row is filled with the accent itself, so on that
+ * row the bar's piece and the dot take the colour drawn on the accent
+ * (on-accent) and stay visible; elsewhere the high-contrast accent and
+ * text tokens are bright on black already.
+ */
+#define FOLD_W         18               /* the chevron's column (points): the
+                                           same for a page without sub-pages,
+                                           so every top-level icon lines up  */
+#define ICON_W         20
+#define BAR_W          3                /* points                            */
+#define BAR_INSET      4                /* the bar's ends, from the rows'    */
+#define LEVEL_PAD      18               /* kui's left pad for an item's .level
+                                           1 (KUI_ITEM)                      */
+/* After the sub-item's indent: the bar's middle under the parent's icon's
+ * middle. The parent's icon starts at 2 (row pad) + FOLD_W + 8 (gap); a
+ * sub-item's bar at LEVEL_PAD + 2 + BAR_LEFT. */
+#define BAR_LEFT       (2 + FOLD_W + 8 + ICON_W / 2 - LEVEL_PAD - 2 - (BAR_W + 1) / 2)
+#define DOT_SIZE       5
+#define BAR_TO_DOT     14
+
+static void sub_item_marks(kui_ui *ui, int cat, bool chosen)
+{
+    bool first = cat > 0 && categories[cat - 1].parent != categories[cat].parent;
+    bool last = cat + 1 >= category_count || categories[cat + 1].parent != categories[cat].parent;
+    bool on_accent = chosen && kui_high_contrast(ui);
+    struct kui_color bar = KUI_TOKEN(on_accent ? KUI_C_ON_ACCENT : KUI_C_ACCENT);
+    kui_box(ui, .key = kui_key("indent"), .width = KUI_FIXED(BAR_LEFT), .height = KUI_FIXED(1));
+    kui_column(ui, KUI_KEY("bar"), .width = KUI_FIXED(BAR_W), .height = KUI_GROW) {
+        if (first)
+            kui_box(ui, .key = kui_key("top"), .height = KUI_FIXED(BAR_INSET),
+                    .width = KUI_FIXED(BAR_W));
+        kui_box(ui, .key = kui_key("piece"), .width = KUI_FIXED(BAR_W), .height = KUI_GROW,
+                .background = bar, .radius = first || last ? 1 : 0);
+        if (last)
+            kui_box(ui, .key = kui_key("end"), .height = KUI_FIXED(BAR_INSET),
+                    .width = KUI_FIXED(BAR_W));
+    }
+    kui_box(ui, .key = kui_key("gap"), .width = KUI_FIXED(BAR_TO_DOT - DOT_SIZE),
+            .height = KUI_FIXED(1));
+    kui_box(ui, .key = kui_key("dot"), .width = KUI_FIXED(DOT_SIZE),
+            .height = KUI_FIXED(DOT_SIZE), .radius = 3,
+            .background = KUI_TOKEN(on_accent ? KUI_C_ON_ACCENT
+                                    : chosen  ? KUI_C_ACCENT
+                                              : KUI_C_TEXT_3));
+}
+
 static void sidebar_item(kui_ui *ui, int i, bool chosen)
 {
     const struct item *it = &st.items[i];
     const struct category *c = &categories[it->cat];
     bool tree = st.search[0] == '\0';
     bool child = tree && c->parent >= 0;
+    if (child) {
+        /* a sub-page in the tree: the bar and the dot, no icon (above) */
+        kui_item(ui, .value = i, KUI_KEY_N("item", (uint64_t)it->cat * 64 + (uint64_t)i),
+                 .checked = chosen, .level = 1, .name = c->page->name) {
+            kui_row(ui, KUI_KEY("line"), .width = KUI_GROW, .height = KUI_GROW, .gap = 0,
+                    .align_y = KUI_CENTER, .pad = { .left = 2, .right = 4 }) {
+                sub_item_marks(ui, it->cat, chosen);
+                kui_box(ui, .key = kui_key("space"), .width = KUI_FIXED(8),
+                        .height = KUI_FIXED(1));
+                /* the chosen one in the normal text colour (kui keeps it
+                 * readable on the selection); the others dimmer */
+                if (chosen)
+                    kui_text(ui, c->page->name, .key = kui_key("label"), .width = KUI_GROW);
+                else
+                    kui_text(ui, c->page->name, .key = kui_key("label"), .width = KUI_GROW,
+                             .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+        }
+        return;
+    }
     /* a result's key: its category and which of its hits */
     kui_item(ui, .value = i, KUI_KEY_N("item", (uint64_t)it->cat * 64 + (uint64_t)i),
-             .checked = chosen, .level = child ? 1 : 0, .name = c->page->name) {
-        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .gap = 8, .align_y = KUI_CENTER,
-                .pad = { .left = 2, .right = 4 }) {
-            if (tree && category_has_children(it->cat))
-                kui_disclosure(ui, .key = kui_key("fold"), .checked = st.open[it->cat],
-                               .msg = MSG_FOLD_0 + (uint32_t)it->cat, .name = c->page->name);
-            else if (tree && !child)
-                kui_box(ui, .width = KUI_FIXED(16), .height = KUI_FIXED(16));
-            part_icon(ui, c->page->icon, 20);
+             .checked = chosen, .level = 0, .name = c->page->name) {
+        kui_row(ui, KUI_KEY("line"), .width = KUI_GROW, .height = KUI_GROW, .gap = 8,
+                .align_y = KUI_CENTER, .pad = { .left = 2, .right = 4 }) {
+            /* the chevron in a column of its own width, and the same
+             * column empty without sub-pages: every icon lines up (they
+             * were 2 points apart before) */
+            if (tree)
+                kui_stack(ui, KUI_KEY("foldcol"), .width = KUI_FIXED(FOLD_W),
+                          .height = KUI_FIXED(FOLD_W), .align_x = KUI_CENTER,
+                          .align_y = KUI_CENTER) {
+                    if (category_has_children(it->cat))
+                        kui_disclosure(ui, .key = kui_key("fold"), .checked = st.open[it->cat],
+                                       .msg = MSG_FOLD_0 + (uint32_t)it->cat,
+                                       .name = c->page->name);
+                }
+            kui_stack(ui, KUI_KEY("icon"), .width = KUI_FIXED(ICON_W), .height = KUI_FIXED(ICON_W))
+                part_icon(ui, c->page->icon, ICON_W);
             kui_column(ui, .width = KUI_GROW, .gap = 1) {
                 kui_text(ui, c->page->name);
                 if (it->hint[0] != '\0')
@@ -833,6 +943,11 @@ int settings_scene(int which, struct gfx_surface *out)
         [SETTINGS_SCENE_PANEL]         = { "personalisation/panel", "", 900, 1100 },
         [SETTINGS_SCENE_SEARCH]        = { "personalisation", "dark", 900, 620 },
         [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility", "", 900, 620 },
+        /* the sidebar's sub-pages (the bar and the dots) in high contrast
+         * and in the light theme; Default apps */
+        [SETTINGS_SCENE_PANEL_CONTRAST] = { "personalisation/panel", "", 900, 620 },
+        [SETTINGS_SCENE_PANEL_LIGHT]    = { "personalisation/panel", "", 900, 620 },
+        [SETTINGS_SCENE_DEFAULTS]       = { "apps/defaults", "", 900, 900 },
     };
     memset(out, 0, sizeof *out);
     if (which < 0 || which >= SETTINGS_SCENE_COUNT)
@@ -841,13 +956,19 @@ int settings_scene(int which, struct gfx_surface *out)
     if (gfx_surface_alloc(out, w, h) < 0)
         return -ENOMEM;
     kui_app *a = NULL;
-    scene_high_contrast = which == SETTINGS_SCENE_ACCESSIBILITY_CONTRAST;
+    scene_high_contrast = which == SETTINGS_SCENE_ACCESSIBILITY_CONTRAST ||
+                          which == SETTINGS_SCENE_PANEL_CONTRAST;
+    bool light = which == SETTINGS_SCENE_PANEL_LIGHT;
     int r = settings_headless_start(scenes[which].page, w, h, &a);
-    if (r == 0 && scene_high_contrast) {
-        /* what the runner does when the desktop says high contrast is on */
+    if (r == 0 && (scene_high_contrast || light)) {
+        /* what the runner does when the desktop says high contrast is on
+         * (or the light theme) */
         struct kui_choices k = *kui_get_choices(kui_app_ui(a));
-        k.high_contrast = true;
-        int f = kui_app_follow(a, &k, NULL);   /* the scale it now draws at, or -errno */
+        k.high_contrast = scene_high_contrast;
+        if (light)
+            k.dark = false;
+        int f = kui_app_follow(a, &k, light ? kui_system_theme(false) : NULL);
+                                        /* the scale it now draws at, or -errno */
         r = f < 0 ? f : kui_app_frame(a, w, h);
     }
     if (r == 0 && scenes[which].search[0] != '\0') {

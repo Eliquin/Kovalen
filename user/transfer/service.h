@@ -141,6 +141,14 @@ int  ts_init(struct ts_service *s, const struct ts_os *os, uint32_t uid, const c
  * service closes it). */
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
                 int attach);
+/* The Trash's auto-delete: one journaled Empty-Trash job of `names`
+ * (plain names of items directly in the person's Trash), made by
+ * transferk's own sweep. 0 (*job its number, may be NULL); -EINVAL (no
+ * names, too many, or one isn't a plain name); -ENOENT (no Trash);
+ * -EBUSY (another Trash job is waiting or running, or the job list is
+ * full: the next sweep tries again); else why it couldn't be saved. */
+int  ts_trash_expire(struct ts_service *s, const char *const *names, uint32_t count,
+                     uint64_t *job);
 /* A few times a second: jobs that stopped are taken back, queued ones
  * started, watchers told of progress. */
 void ts_tick(struct ts_service *s);

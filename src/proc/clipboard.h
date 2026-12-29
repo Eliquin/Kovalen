@@ -106,6 +106,25 @@ int clipboard_clear(uint64_t expected);
  * read, new ones being made). For tests and `clip`. */
 uint64_t clipboard_held(void);
 
+/* THE HISTORY (abi/clipboard.h). Every call is about account `uid`'s
+ * items only; the system call checks clipboard_may_use first. Same
+ * returns as the ops there. `out` of LIST is kernel memory. */
+int     clipboard_history_config_get(struct clipboard_history_config *out, uint32_t uid);
+int     clipboard_history_config_set(const struct clipboard_history_config *in, uint32_t uid);
+int64_t clipboard_history_list(struct clipboard_history_entry *out, size_t max, uint32_t uid);
+int64_t clipboard_history_restore(uint64_t id, int64_t pid, uint32_t uid);
+int     clipboard_history_pin(uint64_t id, bool on, uint32_t uid);
+int     clipboard_history_delete(uint64_t id, uint32_t uid);
+int64_t clipboard_history_clear(uint32_t uid, bool pinned_too);
+/* The session of `uid` ends: the history is switched off, and its
+ * unpinned items are forgotten if the person chose so. */
+void    clipboard_history_logout(uint32_t uid);
+/* `uid`'s session begins (session.c): every item that isn't theirs is
+ * forgotten, pinned ones too. */
+void    clipboard_history_login(uint32_t uid);
+/* Bytes the history's items hold (tests, `clip`). */
+uint64_t clipboard_history_bytes(void);
+
 /* Tests only: cap what all blobs may hold at `cap` bytes (0: a quarter
  * of RAM again). */
 void clipboard_test_held_cap(uint64_t cap);

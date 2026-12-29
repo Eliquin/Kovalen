@@ -129,7 +129,13 @@ enum tj_conflict {
                                          * and left, with `left`, if it
                                          * changed; a name taken is left too,
                                          * never set aside                  */
-#define TJ_FLAGS_KNOWN   (TJ_VERIFY | TJ_TRASH | TJ_RESTORE | TJ_UNDO)
+#define TJ_SWEEP         (1u << 4)      /* transferk's own auto-delete of
+                                         * old Trash items (a delete with
+                                         * TJ_TRASH; never a program's): a
+                                         * restart drops it unfinished - the
+                                         * next sweep looks at the dates
+                                         * again (docs/TRANSFERS.md 17)     */
+#define TJ_FLAGS_KNOWN   (TJ_VERIFY | TJ_TRASH | TJ_RESTORE | TJ_UNDO | TJ_SWEEP)
 #define TJ_SUM_SIZE      64             /* BLAKE2b-512                      */
 
 enum tj_kind { TJ_FILE = 1, TJ_DIR = 2, TJ_LINK = 3 };

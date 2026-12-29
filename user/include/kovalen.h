@@ -469,6 +469,10 @@ static inline int clipboard_info(struct clipboard_info *out)
 { return (int)syscall1(SYS_CLIPBOARD_INFO, out); }
 static inline int clipboard_clear_raw(uint64_t expected_sequence)
 { return (int)syscall1(SYS_CLIPBOARD_CLEAR, expected_sequence); }
+/* The clipboard's history (abi/clipboard.h "THE HISTORY"; clipboard.h has
+ * the easy functions). */
+static inline long clipboard_history_raw(uint32_t op, uint64_t a, uint64_t b)
+{ return syscall3(SYS_CLIPBOARD_HISTORY, op, a, b); }
 
 /* The computer's accounts, up to `max` (ACCOUNT_LIST_MAX gets them all).
  * Returns how many were written. */
@@ -656,6 +660,10 @@ static inline int memory_set_strict(int strict)
 /* -ESRCH: no such program (any more). */
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
+/* Who program `pid` is, as the kernel checked it: "app:NAME", "bin:NAME"
+ * or "path:/..." (abi/stats.h STATS_SUBJECT). 0, -ESRCH, -ENAMETOOLONG. */
+static inline int process_subject(int64_t pid, char out[STATS_SUBJECT_MAX])
+{ return (int)syscall3(SYS_STATS, STATS_SUBJECT, pid, out); }
 /* K539: was this program run as administrator by the root dialog, or
  * started by one that was (a "root task")? Such a program may start only
  * the dialog's allow-list (the kernel refuses the rest), so its apps hide

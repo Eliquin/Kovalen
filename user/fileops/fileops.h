@@ -36,6 +36,7 @@
 #define FILEOPS_FILEOPS_H
 
 #include "kovalen.h"
+#include "fileops/default_apps_rules.h"
 
 /* ================================================================ path.c */
 
@@ -403,6 +404,26 @@ int  trash_empty(const char *trash, struct op_report *r, struct op_context *ctx)
 size_t trash_count(const char *trash);
 /* Is anything in it? (Reads one entry, not the whole folder.) */
 bool trash_has_items(const char *trash);
+/* The auto-delete (Settings > Storage > Trash; transferk sweeps). When a
+ * note (its `size` bytes of text) says the item was put in the Trash:
+ * its DeletionDate, exactly YYYY-MM-DDTHH:MM:SS as trash_note writes it,
+ * as Unix time. false for a missing or malformed date, and for one
+ * before 2020 (written while the clock was unknown: its age is unknown,
+ * so it is never auto-deleted). */
+bool trash_note_date(const char *text, size_t size, int64_t *when);
+/* Every item whose note says it has been in the Trash `age` seconds or
+ * longer at `now`: `found` gets its name in the files folder (return
+ * false to stop: that one is taken). Items without a readable note, with
+ * a date ahead of `now`, or whose note is bigger than trash_note writes,
+ * are left. At most `notes_max` entries of info/ are read per call
+ * (transferk: TRASH_SWEEP_NOTES_MAX), starting after the first *from
+ * (names only, skipped); *from is set to where the next call starts (0
+ * after the folder's end), so every note is reached in turn. The count
+ * found, or a negative errno (-EINVAL for age 0, an unknown clock or no
+ * `from`). */
+#define TRASH_SWEEP_NOTES_MAX 4096
+int  trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
+                   uint32_t notes_max, bool (*found)(void *arg, const char *name), void *arg);
 
 /* ================================================== homes (trash.c) */
 
@@ -467,11 +488,74 @@ const char *trash_drop_problem(const char *const *paths, size_t count, const cha
 uint32_t trash_drop_decide(const char *const *paths, size_t count, const char *trash,
                            uint32_t allowed, char *why, size_t why_size);
 
-/* What opens a file (not a folder): the program, written to `out`
- * (FILE_PATH_MAX): the file itself when it is a program (in /bin, or it
- * starts like an ELF file), Kondensar's window for an archive, Photos
- * (imgview) for a picture, Music for a sound, Notepad for the rest. */
+/* What opens a file (not a folder): open_command_for's program alone,
+ * written to `out` (FILE_PATH_MAX) - the file itself when it is a
+ * program, else the person's default app for its type (Settings >
+ * Default apps; default_apps.c below), or the built-in one. For callers
+ * that need only the program (an icon, a test); what is run needs
+ * open_command_for (an option may go before the file). */
 void open_program_for(const char *path, enum item_kind kind, char *out);
+
+/* ======================================================= default_apps.c */
+
+/*
+ * THE DEFAULT APPS (Settings > Apps > Default apps; docs/SETTINGS.md
+ * "Default apps"). Which program opens each type of file is the person's
+ * choice, kept in the "defaultapps" settings domain; the rules of the
+ * types and the stored text are default_apps_rules.h. open_command_for is
+ * what Files, the desktop's icons and the Run box use to open a file, so
+ * the choice is the one every place opens with.
+ *
+ * A choice is checked again each time it is used: a program chosen by its
+ * place that is gone, is no longer a program, or may no longer run
+ * (the kernel's trusted places), or an app that was uninstalled, is not
+ * started - the type's built-in program is, and `fell_back` says so, for
+ * the caller to tell the person.
+ */
+struct open_command {
+    char              program[FILE_PATH_MAX];   /* what to start            */
+    const char       *flag;                     /* an option before the file
+                                                   ("--install-app"), or NULL */
+    bool              runs_itself;              /* program is the file      */
+    enum default_type type;                     /* DT_COUNT when it runs itself */
+    bool              fell_back;                /* the person's choice couldn't
+                                                   be used: the built-in one */
+};
+/* How to open the file at `path` of `kind` (not a folder): the file
+ * itself when it is a program (in /bin, or it starts like an ELF file),
+ * else the person's default app for its type, else the built-in one. */
+void open_command_for(const char *path, enum item_kind kind, struct open_command *out);
+/* The type of a file for "open it with" (DT_COUNT for a folder, a
+ * shortcut or a program). */
+enum default_type default_type_of(const char *path, enum item_kind kind);
+/* The person's choice for type `t` as stored now (the built-in when
+ * nothing, or nothing valid, is stored). */
+void default_app_read(enum default_type t, struct default_choice *out);
+/* May `c` be used now? 0, or a negative error with the reason in words
+ * in `why` (may be NULL): a system program must be one of the built-in
+ * apps (app_catalog.h); an app must be installed and have a window; a
+ * place must be a whole path to a regular file that starts like an ELF
+ * program, that the person may run and that the kernel's trusted places
+ * allow (SECURITY_CHECK_EXEC). The built-in choice is always 0. */
+int  default_app_check(const struct default_choice *c, char *why, size_t why_size);
+/* What to start for choice `c` of type `t` (program and flag), whether
+ * `c` can be used or not (no check here). */
+void default_app_command(enum default_type t, const struct default_choice *c,
+                         struct open_command *out);
+/* The setting is the person's (Settings' page is person-only): write
+ * choice `c` for `t` (the built-in: the setting is removed). Checked with
+ * default_app_check first. 0, or the check's or the save's error. */
+int  default_app_write(enum default_type t, const struct default_choice *c, char *why,
+                       size_t why_size);
+/* What the person calls choice `c` for type `t`: the built-in app's or
+ * an installed app's title ("Photos"), or a program's file name. */
+void default_choice_title(enum default_type t, const struct default_choice *c, char *out,
+                          size_t size);
+/* Every type back to its built-in program. 0, or the save's error. */
+int  default_apps_reset(void);
+/* For the self-tests: keep the domain in `folder` instead of /config
+ * (NULL: /config again). */
+void default_apps_test_folder(const char *folder);
 /* Does the file start like an ELF program? */
 bool is_program_file(const char *path);
 /* The picture Files shows for an item of this kind, by its name in /res

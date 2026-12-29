@@ -688,6 +688,7 @@ static const char *call_name(uint64_t number)
                               return "the screen";
     case SYS_CLIPBOARD_SET: case SYS_CLIPBOARD_GET: case SYS_CLIPBOARD_INFO:
     case SYS_CLIPBOARD_CLEAR: return "the clipboard";
+    case SYS_CLIPBOARD_HISTORY: return "the clipboard's history";
     case SYS_AUDIO:           return "sound";
     case SYS_CAMERA:          return "the camera";
     case SYS_LOGIN:           return "logging in";

@@ -581,6 +581,72 @@ static int64_t sys_clipboard_clear(uint64_t expected, uint64_t a2, uint64_t a3, 
     return clipboard_clear(expected);
 }
 
+/* SYS_CLIPBOARD_HISTORY (abi/clipboard.h "THE HISTORY"): the person's
+ * own items only. Agents never get here (the agent gate refuses the call
+ * by default). Unused arguments must be 0. */
+static int64_t sys_clipboard_history(uint64_t op, uint64_t a, uint64_t b, uint64_t a4,
+                                     uint64_t a5)
+{
+    if (a4 != 0 || a5 != 0 || op >= CLIPBOARD_HISTORY_OP_COUNT)
+        return -EINVAL;
+    struct process *me = self();
+    uint32_t uid = process_cred(me).uid;
+    if (!clipboard_may_use(uid))
+        return -EPERM;
+    switch (op) {
+    case CLIPBOARD_HISTORY_CONFIG_GET: {
+        if (b != 0)
+            return -EINVAL;
+        struct clipboard_history_config c;
+        clipboard_history_config_get(&c, uid);
+        return copy_to_user((void *)a, &c, sizeof c) < 0 ? -EFAULT : 0;
+    }
+    case CLIPBOARD_HISTORY_CONFIG_SET: {
+        if (b != 0)
+            return -EINVAL;
+        struct clipboard_history_config c;
+        if (copy_from_user(&c, (const void *)a, sizeof c) < 0)
+            return -EFAULT;
+        return clipboard_history_config_set(&c, uid);
+    }
+    case CLIPBOARD_HISTORY_LIST: {
+        size_t max = b > CLIPBOARD_HISTORY_MAX + CLIPBOARD_HISTORY_PINS_MAX + 1
+                         ? CLIPBOARD_HISTORY_MAX + CLIPBOARD_HISTORY_PINS_MAX + 1
+                         : (size_t)b;
+        if (max > 0 && !user_range_ok(a, max * sizeof(struct clipboard_history_entry)))
+            return -EFAULT;
+        struct clipboard_history_entry *list = NULL;
+        if (max > 0) {
+            list = kmalloc(max * sizeof *list);
+            if (list == NULL)
+                return -ENOMEM;
+        }
+        int64_t n = clipboard_history_list(list, max, uid);
+        size_t copy = (size_t)n < max ? (size_t)n : max;
+        if (copy > 0 && copy_to_user((void *)a, list, copy * sizeof *list) < 0)
+            n = -EFAULT;
+        kfree(list);
+        return n;
+    }
+    case CLIPBOARD_HISTORY_RESTORE:
+        if (b != 0)
+            return -EINVAL;
+        return clipboard_history_restore(a, me->pid, uid);
+    case CLIPBOARD_HISTORY_PIN:
+        if (b > 1)
+            return -EINVAL;
+        return clipboard_history_pin(a, b != 0, uid);
+    case CLIPBOARD_HISTORY_DELETE:
+        if (b != 0)
+            return -EINVAL;
+        return clipboard_history_delete(a, uid);
+    default:                            /* CLIPBOARD_HISTORY_CLEAR */
+        if (a > 1 || b != 0)
+            return -EINVAL;
+        return clipboard_history_clear(uid, a != 0);
+    }
+}
+
 /* --------------------------------------------------------------- memory -- */
 
 static int64_t sys_memory_map(uint64_t bytes, uint64_t a2, uint64_t a3,
@@ -997,6 +1063,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CAMERA]          = sys_camera,          /* proc/syscall_camera.c */
     [SYS_PORT_RECEIVE_WHO] = sys_port_receive_who,
     [SYS_FILE_BENEATH]    = sys_file_beneath,    /* proc/syscall_file.c */
+    [SYS_CLIPBOARD_HISTORY] = sys_clipboard_history,
 };
 
 /*
