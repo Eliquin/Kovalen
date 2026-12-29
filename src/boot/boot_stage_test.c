@@ -164,9 +164,15 @@ KTEST(boot_stage_workers_run_side_by_side)
     }
 }
 
+/* Long beside the 150 ms deadline below: the test asks only that the wait
+ * ended well before this work did, so a loaded host that wakes the test
+ * hundreds of milliseconds late still passes (K882: a 500 ms bound on the
+ * wait failed past 450 ms of host delay, the code being right). */
+#define HANG_WORK_MS 2500
+
 static void hang_work(void *argument)
 {
-    thread_sleep_ms(600);                   /* a controller that won't answer */
+    thread_sleep_ms(HANG_WORK_MS);          /* a controller that won't answer */
     __atomic_store_n((int *)argument, 1, __ATOMIC_RELEASE);
 }
 
@@ -195,7 +201,10 @@ KTEST(boot_stage_hung_worker_holds_up_no_other)
     uint64_t start = timer_uptime_ms();
     KCHECK_EQ(boot_stage_contain_all(runs, 2), 1u);
     uint64_t took = timer_uptime_ms() - start;
-    KCHECK_SAYS(took < 500, "waited %lu ms for a 150 ms deadline", took);
+    /* The boot stopped waiting at the hung one's deadline, not at its end
+     * (HANG_WORK_MS); its unfinished state below says the same. */
+    KCHECK_SAYS(took >= 150 && took < HANG_WORK_MS - 300,
+                "waited %lu ms for a 150 ms deadline", took);
     struct boot_stage_worker_record hung, ok;
     boot_stage_contained_record(&runs[0], &hung);
     boot_stage_contained_record(&runs[1], &ok);
@@ -206,7 +215,7 @@ KTEST(boot_stage_hung_worker_holds_up_no_other)
     KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 0);
 
     /* It finishes on its own: finished late, its end time recorded. */
-    KCHECK_EQ(semaphore_down_timeout(&runs[0].done, 5000), 0);
+    KCHECK_EQ(semaphore_down_timeout(&runs[0].done, HANG_WORK_MS + 5000), 0);
     boot_stage_contained_record(&runs[0], &hung);
     KCHECK_EQ(boot_stage_worker_outcome(&hung), BOOT_WORKER_FINISHED_LATE);
     KCHECK(hung.finished && hung.abandoned && hung.end_tsc > hung.start_tsc);
