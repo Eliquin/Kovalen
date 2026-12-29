@@ -656,7 +656,8 @@ KTEST(crypt_pbkdf2_cost)
 {
     uint8_t out[32];
     uint64_t start = timer_uptime_ms();
-    pbkdf2_sha256("password", 8, "salt-salt-salt-salt", 19, 20000, out, sizeof out);
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt-salt-salt-salt", 19, 20000, out, sizeof out),
+              0);
     uint64_t ms = timer_uptime_ms() - start;
     klog_info("crypt test: 20000 PBKDF2 rounds in %lu ms: %u rounds would take about %lu ms",
               ms, CRYPT_ITERATIONS, ms * (CRYPT_ITERATIONS / 20000));

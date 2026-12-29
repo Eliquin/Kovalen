@@ -10,6 +10,9 @@
 #include "mm/vmm.h"
 #include "drivers/timer.h"
 #include "lib/kprintf.h"
+#include "lib/sha1.h"
+#include "lib/errno.h"
+#include "arch/x86_64/cpu.h"
 
 static void hex(const uint8_t *bytes, size_t n, char *out)
 {
@@ -84,20 +87,20 @@ KTEST(pbkdf2_sha256_known_answers)
     uint8_t d[64];
     char h[2 * sizeof d + 1];
 
-    pbkdf2_sha256("password", 8, "salt", 4, 1, d, 32);
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt", 4, 1, d, 32), 0);
     hex(d, 32, h);
     KCHECK_STR_EQ(h, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
 
-    pbkdf2_sha256("password", 8, "salt", 4, 2, d, 32);
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt", 4, 2, d, 32), 0);
     hex(d, 32, h);
     KCHECK_STR_EQ(h, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
 
-    pbkdf2_sha256("password", 8, "salt", 4, 4096, d, 32);
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt", 4, 4096, d, 32), 0);
     hex(d, 32, h);
     KCHECK_STR_EQ(h, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
 
     /* RFC 7914: more than one block of output. */
-    pbkdf2_sha256("passwd", 6, "salt", 4, 1, d, 64);
+    KCHECK_EQ(pbkdf2_sha256("passwd", 6, "salt", 4, 1, d, 64), 0);
     hex(d, 64, h);
     KCHECK_STR_EQ(h, "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
                      "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783");
@@ -190,4 +193,98 @@ KTEST(sha256_padding_edges)
 KTEST(crc32c_check_value)
 {
     KCHECK_EQ(~crc32c_raw(~0u, "123456789", 9), 0xE3069283u);
+}
+
+/* K887: PBKDF2 (both hashes) refuses 0 iterations, and an output so long
+ * its 32-bit block counter would wrap (more than 2^32 - 1 blocks) - with
+ * nothing written. The longest allowed output is not refused up front
+ * (only checked by its size: it is never actually derived here). */
+KTEST(pbkdf2_refuses_zero_iterations_and_a_wrapping_block_counter)
+{
+    uint8_t d[32];
+    memset(d, 0xA5, sizeof d);
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt", 4, 0, d, sizeof d), -EINVAL);
+    KCHECK_EQ(pbkdf2_sha1("password", 8, "salt", 4, 0, d, 20), -EINVAL);
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt", 4, 1, d, 0xFFFFFFFFull * 32 + 1), -EINVAL);
+    KCHECK_EQ(pbkdf2_sha1("password", 8, "salt", 4, 1, d, 0xFFFFFFFFull * 20 + 1), -EINVAL);
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt", 4, 1, d, SIZE_MAX), -EINVAL);
+    for (size_t i = 0; i < sizeof d; i++)
+        KCHECK_EQ(d[i], 0xA5);
+    /* One iteration is fine. */
+    KCHECK_EQ(pbkdf2_sha256("password", 8, "salt", 4, 1, d, sizeof d), 0);
+}
+
+/*
+ * K887: what a hash leaves on the stack. After sha256() returns, the dead
+ * frames below the caller (sha256_final's, sha256_update's, compress's)
+ * must not hold compress's working variables a..h - scalars the compiler
+ * keeps in registers and spills where no named buffer's wipe reaches;
+ * secure_stack_scrub wipes them. For a one-block message (here "abc")
+ * they are known: the digest's words less the initial hash values (FIPS
+ * 180-4 6.2.2 step 4). Interrupts are off, so nothing else writes there
+ * between the call and the look. Words of 0 are not looked for.
+ */
+static const uint32_t sha256_initial[8] = {
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+};
+
+__attribute__((noinline)) static unsigned sha256_leftovers(const uint32_t secret[8])
+{
+    uint8_t digest[SHA256_SIZE];
+    uint64_t flags = irq_save();
+    sha256("abc", 3, digest);
+    uint64_t rsp;
+    __asm__ volatile ("mov %%rsp, %0" : "=r"(rsp));
+    unsigned found = 0;
+    const volatile uint32_t *dead = (const volatile uint32_t *)(rsp - 2048);
+    for (size_t i = 0; i < 2048 / 4; i++)
+        for (int k = 0; k < 8; k++)
+            found += secret[k] != 0 && dead[i] == secret[k];
+    irq_restore(flags);
+    secure_zero(digest, sizeof digest);
+    return found;
+}
+
+KTEST(sha256_leaves_no_working_variables_on_the_stack)
+{
+    uint8_t d[SHA256_SIZE];
+    sha256("abc", 3, d);
+    uint32_t working[8];
+    for (int k = 0; k < 8; k++)
+        working[k] = ((uint32_t)d[4 * k] << 24 | (uint32_t)d[4 * k + 1] << 16 |
+                      (uint32_t)d[4 * k + 2] << 8 | d[4 * k + 3]) - sha256_initial[k];
+    KCHECK_EQ(sha256_leftovers(working), 0);
+}
+
+/* The scrub itself: a function's secret locals, dead once it returned,
+ * are gone after secure_stack_scrub and found without it. */
+__attribute__((noinline)) static void leave_a_secret(uint64_t secret)
+{
+    volatile uint64_t local[64];
+    for (size_t i = 0; i < 64; i++)
+        local[i] = secret ^ i;
+    __asm__ volatile ("" : : "r"(local) : "memory");
+}
+
+__attribute__((noinline)) static unsigned secret_left(uint64_t secret, bool scrub)
+{
+    uint64_t flags = irq_save();
+    leave_a_secret(secret);
+    if (scrub)
+        secure_stack_scrub(1024);
+    uint64_t rsp;
+    __asm__ volatile ("mov %%rsp, %0" : "=r"(rsp));
+    unsigned found = 0;
+    const volatile uint64_t *dead = (const volatile uint64_t *)(rsp - 2048);
+    for (size_t i = 0; i < 2048 / 8; i++)
+        found += (dead[i] ^ secret) < 64;
+    irq_restore(flags);
+    return found;
+}
+
+KTEST(secure_stack_scrub_wipes_the_dead_frames_below)
+{
+    KCHECK(secret_left(0x5ec2e75ec2e70000ull, false) > 0);  /* the test can see it */
+    KCHECK_EQ(secret_left(0x5ec2e75ec2e70000ull, true), 0);
 }
