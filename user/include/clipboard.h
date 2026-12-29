@@ -82,4 +82,23 @@ uint64_t clipboard_sequence(void);
  * 0, or -EAGAIN when something else was copied since. */
 int   clipboard_clear(uint64_t sequence);
 
+/* The same as clipboard_put_text, marked CLIPBOARD_PRIVATE: pasted as
+ * usual, never kept in the clipboard's history (a password a program
+ * shows on purpose, a key). */
+int   clipboard_put_text_private(const char *text, size_t length);
+
+/* THE HISTORY (abi/clipboard.h): the person's own, off unless they turn
+ * it on (Settings > Clipboard). Each returns what the op does, or a
+ * negative errno (-EPERM: not the person logged in; -EACCES: an agent). */
+int   clipboard_history_config(struct clipboard_history_config *out);
+int   clipboard_history_configure(const struct clipboard_history_config *in);
+/* Newest first, at most `max` into `out`: how many there are. */
+long  clipboard_history_list(struct clipboard_history_entry *out, size_t max);
+/* Make item `id` the clip again (paste again): the new sequence. */
+int64_t clipboard_history_restore(uint64_t id);
+int   clipboard_history_pin(uint64_t id, bool on);
+int   clipboard_history_delete(uint64_t id);
+/* Forget the items (the pinned ones too if `pinned_too`): how many. */
+long  clipboard_history_clear(bool pinned_too);
+
 #endif

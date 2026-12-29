@@ -271,3 +271,191 @@ KTEST(clipboard_belongs_to_the_person_logged_in)
     KCHECK_EQ(run_cliptest_as(CRED_USER, "refused"), 0);
     clipboard_clear(0);
 }
+
+/* ------------------------------------------------------------ history -- */
+
+static int64_t put_text_as(const char *text, uint32_t uid, uint32_t flags)
+{
+    struct clipboard_part p = { CLIPBOARD_TEXT, text, strlen(text) };
+    return clipboard_set(&p, 1, flags, 7, uid, false);
+}
+
+static int history_on(uint32_t uid, uint32_t max, bool clear_at_logout)
+{
+    struct clipboard_history_config c = { 1, max, clear_at_logout, 0 };
+    return clipboard_history_config_set(&c, uid);
+}
+
+/* The history (abi/clipboard.h "THE HISTORY"): off by default; while on,
+ * the newest `max_items` clips of the person, never a private one or a
+ * too-big one; the same bytes as the clip (nothing copied); trimmed
+ * oldest first; pins kept past the limit; turning it off forgets the
+ * unpinned items; and the memory all comes back. */
+KTEST(clipboard_history_keeps_the_last_clips_only_when_asked)
+{
+    struct clipboard_history_entry list[8];
+    uint64_t held_before = clipboard_held();
+    clipboard_clear(0);
+    put_text_as("before", 1000, 0);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 0);        /* off: nothing kept */
+    struct clipboard_history_config c;
+    KCHECK_EQ(clipboard_history_config_get(&c, 1000), 0);
+    KCHECK(c.enabled == 0);
+
+    /* bad configurations refused */
+    struct clipboard_history_config bad[] = {
+        { 2, 10, 1, 0 }, { 1, 0, 1, 0 }, { 1, CLIPBOARD_HISTORY_MAX + 1, 1, 0 },
+        { 1, 10, 2, 0 }, { 1, 10, 1, 1 },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        KCHECK_EQ(clipboard_history_config_set(&bad[i], 1000), -EINVAL);
+
+    KCHECK_EQ(history_on(1000, 3, true), 0);
+    put_text_as("one", 1000, 0);
+    put_text_as("two", 1000, 0);
+    int64_t three = put_text_as("three\nlines\there", 1000, 0);
+    put_text_as("four", 1000, 0);
+    put_text_as("a password", 1000, CLIPBOARD_PRIVATE);         /* never kept */
+    put_text_as("someone else's", 1001, 0);                     /* not theirs */
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 3);
+    KCHECK(strcmp(list[0].preview, "four") == 0);
+    KCHECK(strcmp(list[1].preview, "three lines here") == 0);  /* controls as spaces */
+    KCHECK(strcmp(list[2].preview, "two") == 0);
+    KCHECK_EQ(list[1].id, (uint64_t)three);
+    KCHECK_EQ(list[1].formats, 1u << CLIPBOARD_TEXT);
+    KCHECK_EQ(list[1].size[CLIPBOARD_TEXT], 16);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1001), 0);        /* another account */
+    KCHECK_EQ(clipboard_history_list(NULL, 0, 1000), 3);        /* counting only */
+    /* the private clip is on the clipboard all the same */
+    char buffer[64];
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, buffer, sizeof buffer, NULL, false), 14);
+
+    /* a pin outlives the limit; paste again makes an item the clip */
+    uint64_t two = list[2].id;
+    KCHECK_EQ(clipboard_history_pin(two, true, 1000), 0);
+    KCHECK_EQ(clipboard_history_pin(two, true, 1001), -ENOENT);   /* not theirs */
+    put_text_as("five", 1000, 0);
+    put_text_as("six", 1000, 0);
+    put_text_as("seven", 1000, 0);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 4);        /* 3 + the pin */
+    KCHECK(strcmp(list[3].preview, "two") == 0 && list[3].pinned == 1);
+    int64_t again = clipboard_history_restore(two, 9, 1000);
+    KCHECK(again > 0);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, buffer, sizeof buffer, NULL, false), 3);
+    KCHECK(memcmp(buffer, "two", 3) == 0);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 4);        /* moved, not doubled */
+    KCHECK(strcmp(list[0].preview, "two") == 0 && list[0].id == (uint64_t)again);
+    KCHECK_EQ(clipboard_history_restore(12345678, 9, 1000), -ENOENT);
+    KCHECK_EQ(clipboard_history_restore(again, 9, 1001), -ENOENT);
+
+    /* delete one; clear leaves the pin; off forgets the rest */
+    KCHECK_EQ(clipboard_history_delete(list[1].id, 1000), 0);
+    KCHECK_EQ(clipboard_history_delete(list[1].id, 1000), -ENOENT);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 3);
+    KCHECK_EQ(clipboard_history_clear(1000, false), 2);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 1);
+    KCHECK(list[0].pinned == 1);
+    struct clipboard_history_config off = { 0, 3, 1, 0 };
+    KCHECK_EQ(clipboard_history_config_set(&off, 1000), 0);
+    put_text_as("while off", 1000, 0);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 1);        /* only the pin */
+    KCHECK_EQ(clipboard_history_clear(1000, true), 1);
+    KCHECK_EQ(clipboard_history_bytes(), 0);
+    clipboard_clear(0);
+    KCHECK_EQ(clipboard_held(), held_before);                   /* every byte back */
+}
+
+/* A clip bigger than CLIPBOARD_HISTORY_ITEM_MAX is copied as usual but not
+ * kept; the preview never cuts a UTF-8 character; pins are capped. */
+KTEST(clipboard_history_skips_big_clips_and_caps_pins)
+{
+    struct clipboard_history_entry *list = kmalloc(sizeof *list * 32);
+    KCHECK(list != NULL);
+    if (list == NULL)
+        return;
+    KCHECK_EQ(history_on(1000, CLIPBOARD_HISTORY_MAX, true), 0);
+    size_t big = CLIPBOARD_HISTORY_ITEM_MAX + 1;
+    char *text = kmalloc(big + 1);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        memset(text, 'a', big);
+        text[big] = '\0';
+        KCHECK(put_text_as(text, 1000, 0) > 0);
+        KCHECK_EQ(clipboard_history_list(list, 32, 1000), 0);
+        /* 126 'a's then "é" (2 bytes): only 127 bytes fit with the '\0',
+         * so the "é" is left out whole */
+        memset(text, 'a', 126);
+        memcpy(text + 126, "\xc3\xa9zz", 5);
+        KCHECK(put_text_as(text, 1000, 0) > 0);
+        KCHECK_EQ(clipboard_history_list(list, 32, 1000), 1);
+        KCHECK_EQ(strlen(list[0].preview), 126);
+        kfree(text);
+    }
+    for (int i = 0; i < 30; i++) {
+        char t[16] = "item ";
+        t[5] = (char)('a' + i % 26);
+        t[6] = (char)('0' + i / 26);
+        KCHECK(put_text_as(t, 1000, 0) > 0);
+    }
+    int64_t n = clipboard_history_list(list, 32, 1000);
+    KCHECK_EQ(n, 31);
+    int pinned = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (clipboard_history_pin(list[i].id, true, 1000) == 0)
+            pinned++;
+    KCHECK_EQ(pinned, (int)CLIPBOARD_HISTORY_PINS_MAX);
+    KCHECK_EQ(clipboard_history_clear(1000, true), 31);
+    struct clipboard_history_config off = { 0, 25, 1, 0 };
+    KCHECK_EQ(clipboard_history_config_set(&off, 1000), 0);
+    clipboard_clear(0);
+    kfree(list);
+}
+
+/* Log-out: the history is switched off; with clear_at_logout the items
+ * not pinned are forgotten and pins stay for the same person; another
+ * account starting to use it forgets the first one's items, pins too. */
+KTEST(clipboard_history_ends_with_the_session)
+{
+    struct clipboard_history_entry list[8];
+    KCHECK_EQ(history_on(1000, 10, true), 0);
+    put_text_as("kept", 1000, 0);
+    put_text_as("forgotten", 1000, 0);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 2);
+    KCHECK_EQ(clipboard_history_pin(list[1].id, true, 1000), 0);
+    clipboard_history_logout(1000);
+    struct clipboard_history_config c;
+    clipboard_history_config_get(&c, 1000);
+    KCHECK(c.enabled == 0);
+    put_text_as("after", 1000, 0);                      /* off now: not kept */
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 1);
+    KCHECK(strcmp(list[0].preview, "kept") == 0);
+    /* without clear_at_logout the unpinned items stay too */
+    KCHECK_EQ(history_on(1000, 10, false), 0);
+    put_text_as("stays", 1000, 0);
+    clipboard_history_logout(1000);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 2);
+    /* someone else logs in and turns it on: the first one's are gone */
+    KCHECK_EQ(history_on(1001, 10, true), 0);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 0);
+    KCHECK_EQ(clipboard_history_bytes(), 0);
+    clipboard_history_logout(1001);
+    clipboard_clear(0);
+}
+
+/* Root is uid 0: before anyone configured the history (and after a
+ * log-out), its CONFIG_GET reads the defaults - which CONFIG_SET takes
+ * back - not a zeroed config (uid 0 once meant "nobody"). */
+KTEST(clipboard_history_config_reads_back_for_root_too)
+{
+    clipboard_history_logout(1000);     /* nobody's config, as after a log-out */
+    struct clipboard_history_config c;
+    KCHECK_EQ(clipboard_history_config_get(&c, 0), 0);
+    KCHECK(c.enabled == 0 && c.max_items == 25 && c.clear_at_logout == 1);
+    KCHECK_EQ(clipboard_history_config_set(&c, 0), 0);
+    struct clipboard_history_config back;
+    KCHECK_EQ(clipboard_history_config_get(&back, 0), 0);
+    KCHECK(back.max_items == 25 && back.enabled == 0);
+    clipboard_history_logout(0);
+    KCHECK_EQ(clipboard_history_config_get(&back, 0), 0);
+    KCHECK(back.max_items == 25);       /* nobody's again: the defaults */
+}

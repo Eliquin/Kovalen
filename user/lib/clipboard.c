@@ -202,3 +202,47 @@ int clipboard_clear(uint64_t sequence)
 {
     return clipboard_clear_raw(sequence);
 }
+
+int clipboard_put_text_private(const char *text, size_t length)
+{
+    struct clipboard_item item = { CLIPBOARD_TEXT, 0, (uint64_t)(uintptr_t)text, length };
+    long r = clipboard_set_raw(&item, 1, CLIPBOARD_PRIVATE);
+    return r < 0 ? (int)r : 0;
+}
+
+/* ------------------------------------------------------------ history -- */
+
+int clipboard_history_config(struct clipboard_history_config *out)
+{
+    return (int)clipboard_history_raw(CLIPBOARD_HISTORY_CONFIG_GET, (uint64_t)(uintptr_t)out, 0);
+}
+
+int clipboard_history_configure(const struct clipboard_history_config *in)
+{
+    return (int)clipboard_history_raw(CLIPBOARD_HISTORY_CONFIG_SET, (uint64_t)(uintptr_t)in, 0);
+}
+
+long clipboard_history_list(struct clipboard_history_entry *out, size_t max)
+{
+    return clipboard_history_raw(CLIPBOARD_HISTORY_LIST, (uint64_t)(uintptr_t)out, max);
+}
+
+int64_t clipboard_history_restore(uint64_t id)
+{
+    return clipboard_history_raw(CLIPBOARD_HISTORY_RESTORE, id, 0);
+}
+
+int clipboard_history_pin(uint64_t id, bool on)
+{
+    return (int)clipboard_history_raw(CLIPBOARD_HISTORY_PIN, id, on ? 1 : 0);
+}
+
+int clipboard_history_delete(uint64_t id)
+{
+    return (int)clipboard_history_raw(CLIPBOARD_HISTORY_DELETE, id, 0);
+}
+
+long clipboard_history_clear(bool pinned_too)
+{
+    return clipboard_history_raw(CLIPBOARD_HISTORY_CLEAR, pinned_too ? 1 : 0, 0);
+}

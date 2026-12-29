@@ -619,6 +619,10 @@ KTEST(agent_calls_outside_its_lot_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_PORT_SEND, SOCKET_LIST), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_HWINFO, SOCKET_LIST), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_CLIPBOARD_GET, 0), -EACCES);
+    /* the clipboard's history: not even its list (the person's own) */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CLIPBOARD_HISTORY, CLIPBOARD_HISTORY_LIST), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CLIPBOARD_HISTORY, CLIPBOARD_HISTORY_CONFIG_GET),
+              -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_DISPLAY_OPEN, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_OPEN, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_PORT_LOOKUP, 0), -EACCES);

@@ -297,6 +297,10 @@ enum syscall_number {
      * and an agent's grants apply. */
     SYS_FILE_BENEATH    = 99, /* (uint32_t op = FILE_BENEATH_*, int base, const char *path,
                                *  uint64_t a, uint64_t b)                 -> see abi/file.h */
+    /* The clipboard's history (Settings > Clipboard; abi/clipboard.h "THE
+     * HISTORY"): the person's own only, never an agent's. */
+    SYS_CLIPBOARD_HISTORY = 100, /* (uint32_t op = CLIPBOARD_HISTORY_*, uint64_t a,
+                                  *  uint64_t b)            -> see abi/clipboard.h */
     SYS_COUNT
 };
 

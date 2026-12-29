@@ -811,6 +811,7 @@ static void logout(void)
     size_t left;
     bool gone = end_all_programs(&left);
     jobs_release_all();
+    clipboard_history_logout(account_session_uid());   /* before the uid goes */
     clipboard_clear(0);
     empty_tmp(gone, left);
     if (someone)
