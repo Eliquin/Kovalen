@@ -162,7 +162,11 @@ phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit);
 /* `count` pages (a power of two, 2 to 64) starting at a multiple of
  * `count` pages - 8 pages at a 32 KiB boundary - from the bitmap, with
  * the same retries as pmm_alloc_pages. For the kernel heap's medium slabs
- * (mm/kheap.c), found from any address inside by rounding it down. */
+ * (mm/kheap.c), found from any address inside by rounding it down.
+ * Memory above 4 GiB first, from where the last run was found, holding
+ * pmm_lock for a bounded stretch at a time (pmm.c, ALIGNED RUNS);
+ * interrupts come in between stretches only if the caller has them on,
+ * which the heap does not. */
 phys_addr_t pmm_alloc_pages_aligned(size_t count);
 
 /* Pages the bitmap covers: every page index is below this (fixed after
@@ -276,5 +280,14 @@ uint64_t pmm_largest_free_run(void);
  * largest run and the first fit of each count. */
 bool pmm_runs_agree_for_tests(phys_addr_t first, size_t pages, const uint64_t *counts,
                               size_t n);
+
+/* For a test (K842): the aligned-run search (pmm.c, ALIGNED RUNS) over a
+ * bitmap of the test's own of `words` words, high memory from word
+ * `high_word` on, with the zones' hints in hints[2] (updated), `budget`
+ * words per step (each step starts where the last stopped). The first
+ * page of a free run of `count` pages at a multiple of `count`, or
+ * UINT64_MAX. */
+uint64_t pmm_aligned_search_for_tests(const uint64_t *map, uint64_t words, uint64_t high_word,
+                                      uint64_t *hints, unsigned count, uint64_t budget);
 
 #endif

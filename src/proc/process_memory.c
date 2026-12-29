@@ -791,6 +791,11 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
     region->space = p->space;
     if (region->shm != NULL)
         kobject_get(&region->shm->object);
+    /* Before the region can be found: from here a futex key looks at the
+     * regions (process_futex_key, K865). A split copies a region that
+     * was added here, so this is the only place a shared one appears. */
+    if (region->kind == REGION_SHARED || (region->kind == REGION_FILE && region->shared))
+        __atomic_store_n(&p->had_shared_memory, true, __ATOMIC_RELEASE);
     p->reserved_pages += pages;
     p->region_count++;
     link_region(p, region);
@@ -1552,6 +1557,12 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     enum futex_key_kind kind = FUTEX_KEY_PRIVATE;
     *key_object = NULL;
     *key_offset = 0;
+    /* Never a shared region in it: private, without the lock (K865). A
+     * thread racing an mmap that puts shared memory at this very address
+     * gets either key - the program's own race; one that learned of the
+     * mapping after it returned sees the flag (release/acquire). */
+    if (!__atomic_load_n(&p->had_shared_memory, __ATOMIC_ACQUIRE))
+        return kind;
     if (rwsem_held_by_me(&p->memory_lock))
         return kind;
     rwsem_read_lock(&p->memory_lock);

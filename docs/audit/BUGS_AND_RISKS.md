@@ -358,7 +358,7 @@ against the code; verdicts:
 | Non-canonical RCX after syscall, iretq #GP after swapgs | security, correctness | true, unreachable today | K872 |
 | No speculative-execution mitigations | security, maturity | confirmed | K870 (owner: MSRs) |
 | MSRs written outside the list (PAT, TSC_ADJUST) | security, maturity | confirmed | K871 (owner) |
-| Machine checks: CR4.MCE, no bank report, no CMCI, no microcode | maturity | confirmed | K873 |
+| Machine checks: CR4.MCE, no bank report, no CMCI, no microcode | maturity | confirmed | K873: CR4.MCE and the #MC bank report fixed (wip/debt51-b); bank clearing, CMCI, microcode need MSR writes (owner) |
 | No I/O APIC | maturity | confirmed (no code in src) | K874 |
 | Shootdown cost, PGE toggling, no PCID | maturity, concurrency | confirmed by reading; costs not measured | K875 |
 | NMI nested on the IST stack after a fixed-up fault in an NMI panic | concurrency, correctness | true; with the owner fix the nested NMI returns, the outer frame may be overwritten (report only) | K876 |

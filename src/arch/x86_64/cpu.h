@@ -107,6 +107,7 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
 #define CR0_WP  (1ul << 16)    /* read-only pages are read-only for ring 0   */
 #define CR0_NW  (1ul << 29)    /* "not write-through" (only with CD)         */
 #define CR0_CD  (1ul << 30)    /* "cache disable": no new cache line fills   */
+#define CR4_MCE (1ul << 6)     /* machine-check exception (arch/x86_64/mce.h) */
 #define CR4_PGE (1ul << 7)     /* global pages                               */
 #define CR4_PCE (1ul << 8)     /* programs may read performance counters
                                   (rdpmc)                                    */

@@ -31,8 +31,10 @@ void *kcalloc(size_t count, size_t size);       /* zero-filled array,
 void *krealloc(void *ptr, size_t new_size);     /* resize, keeping data   */
 void  kfree(void *ptr);
 
-/* How many bytes can really be used at ptr (>= the size asked for: the
- * slot or page-rounded size). Panics if ptr is not a LIVE kmalloc block. */
+/* How many bytes the block at ptr occupies (>= the size asked for: the
+ * slot or page-rounded size) - what it costs. Only the size asked for may
+ * be written: a slab block's bytes after it are checked as poison when it
+ * is freed (K841). Panics if ptr is not a LIVE kmalloc block. */
 size_t ksize(const void *ptr);
 
 /*
@@ -67,6 +69,12 @@ bool kheap_check_consistency(char *problem, size_t size);
 /* Tests: the 2/4/8 KiB classes find no slot and no new span (true), as
  * with fragmented physical memory; kmalloc must fall back. */
 void kheap_refuse_medium_slabs_for_tests(bool refuse);
+/* The boot option `kheap_guard` (K841): blocks of 1025-8192 bytes as large
+ * blocks, each behind an unmapped guard page, instead of in medium slabs -
+ * slower, for chasing an overflow. Blocks already handed out keep their
+ * kind. */
+void kheap_set_medium_guard(bool on);
+bool kheap_medium_guard(void);
 
 /* The small-object size classes (16 ... 8192 bytes; K838); see kheap.c. */
 #define KHEAP_CLASS_COUNT 10

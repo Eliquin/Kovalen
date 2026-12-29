@@ -1770,3 +1770,82 @@ KTEST(a_ram_file_is_not_read_ahead)
     KCHECK(right);
     KCHECK_EQ(counted_reads, CACHE_PAGES);
 }
+
+/*
+ * K865: a futex key in a program that never mapped shared memory needs no
+ * look at its regions and no memory lock - an mmap or munmap in progress
+ * (the lock written) doesn't stall the program's futex calls. Once a
+ * shared mapping is added the key looks again (and finds it shared).
+ */
+static struct process *key_process;
+static uintptr_t key_address;
+static volatile int key_kind = -1;
+
+static int key_beside(void *argument)
+{
+    (void)argument;
+    void *object = NULL;
+    uint64_t offset = 0;
+    enum futex_key_kind kind = process_futex_key(key_process, key_address, &object, &offset);
+    process_futex_key_put(kind, object);
+    __atomic_store_n(&key_kind, (int)kind, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* The key of `address` found by another thread while this one holds the
+ * memory lock written for up to 1 s: its kind, or -1 if it had to wait. */
+static int key_while_written(struct process *p, uintptr_t address, int *after)
+{
+    key_process = p;
+    key_address = address;
+    key_kind = -1;
+    rwsem_write_lock(&p->memory_lock);          /* "an mmap in progress" */
+    struct thread *t = thread_create("futex key beside", key_beside, NULL);
+    uint64_t give_up = timer_uptime_ms() + 1000;
+    while (t != NULL && __atomic_load_n(&key_kind, __ATOMIC_SEQ_CST) == -1 &&
+           timer_uptime_ms() < give_up)
+        thread_sleep_ms(1);
+    int during = __atomic_load_n(&key_kind, __ATOMIC_SEQ_CST);
+    rwsem_write_unlock(&p->memory_lock);
+    if (t != NULL)
+        thread_join(t);
+    *after = key_kind;
+    return during;
+}
+
+KTEST(a_futex_key_in_private_only_memory_takes_no_memory_lock)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    struct memory_map_request rq = {
+        .address = 0, .length = PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS, .handle = -1,
+    };
+    uintptr_t priv = 0, shared = 0;
+    int mapped = process_map(p, &rq, NULL, 0, &priv);
+    bool none_shared = !__atomic_load_n(&p->had_shared_memory, __ATOMIC_ACQUIRE);
+    int after = -2, during = -2, shared_during = -2, shared_after = -2;
+    if (mapped == 0)
+        during = key_while_written(p, priv, &after);
+    struct memory_map_request srq = {
+        .address = 0, .length = PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    int mapped_shared = process_map(p, &srq, NULL, 0, &shared);
+    bool flagged = __atomic_load_n(&p->had_shared_memory, __ATOMIC_ACQUIRE);
+    if (mapped_shared == 0)
+        shared_during = key_while_written(p, shared, &shared_after);
+    process_kill(p);
+    finish(p, 10000);
+    KCHECK_EQ(mapped, 0);
+    KCHECK(none_shared);                        /* the program maps none itself */
+    KCHECK_EQ(during, FUTEX_KEY_PRIVATE);       /* found while the lock was held */
+    KCHECK_EQ(after, FUTEX_KEY_PRIVATE);
+    KCHECK_EQ(mapped_shared, 0);
+    KCHECK(flagged);
+    KCHECK_EQ(shared_during, -1);               /* now it looks: waits for the lock */
+    KCHECK_EQ(shared_after, FUTEX_KEY_SHM);
+}

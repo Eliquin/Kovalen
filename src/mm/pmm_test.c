@@ -641,3 +641,83 @@ KTEST(aligned_page_runs_start_at_a_multiple_of_their_size)
     KCHECK(held);
     KCHECK(refused);
 }
+
+/* K842: the aligned search finds exactly the fields a bit-by-bit look
+ * finds, prefers high memory, starts from the zone's hint and goes around,
+ * and gives the same answer however small its steps (the lock is let go
+ * between steps). On bitmaps of the test's own: the real one's layout
+ * (one zone on a QEMU machine with 1-2 GiB) can't show the order. */
+static unsigned naive_field(uint64_t word, unsigned count)
+{
+    for (unsigned shift = 0; shift < 64; shift += count) {
+        uint64_t mask = count == 64 ? ~0ull : (1ull << count) - 1;
+        if (((word >> shift) & mask) == 0)
+            return shift;
+    }
+    return 64;
+}
+
+KTEST(aligned_runs_prefer_high_memory_and_start_from_the_last_one)
+{
+    /* Every field, against the plain loop, on words of many shapes. */
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    bool fields_agree = true;
+    for (int i = 0; i < 4000 && fields_agree; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        /* Mostly used words with holes of every size. */
+        uint64_t word = i % 4 == 0 ? x : (i % 4 == 1 ? x | (x >> 3) : x & (x << 5));
+        if (i < 64)
+            word = ~0ull ^ (((i % 2) ? 0xFFull : 0xFFFFull) << i);
+        for (unsigned count = 2; count <= 64 && fields_agree; count <<= 1) {
+            uint64_t map[1] = { word };
+            uint64_t hints[2] = { 0, 0 };
+            uint64_t page = pmm_aligned_search_for_tests(map, 1, 1, hints, count, 1);
+            unsigned want = naive_field(word, count);
+            fields_agree = want == 64 ? page == UINT64_MAX : page == want;
+        }
+    }
+    KCHECK(fields_agree);
+
+    /* Words 0-7 low memory, 8-15 high (split at word 8). A free 8-field
+     * in word 2 (low) and in words 9 and 13 (high). */
+    uint64_t map[16];
+    for (int i = 0; i < 16; i++)
+        map[i] = ~0ull;
+    map[2] = ~0ull ^ (0xFFull << 16);       /* pages 128 + 16 .. +23 */
+    map[9] = ~0ull ^ (0xFFull << 40);
+    map[13] = ~0ull ^ (0xFFull << 8);
+    for (uint64_t budget = 1; budget <= 64; budget *= 4) {
+        uint64_t hints[2] = { 0, 0 };
+        KCHECK_EQ(pmm_aligned_search_for_tests(map, 16, 8, hints, 8, budget), 9 * 64 + 40);
+        KCHECK_EQ(hints[0], 9u);
+        /* From the hint: word 9 again while it has room ... */
+        KCHECK_EQ(pmm_aligned_search_for_tests(map, 16, 8, hints, 8, budget), 9 * 64 + 40);
+        /* ... then onward to 13, and around to 9 from a hint past it. */
+        hints[0] = 10;
+        KCHECK_EQ(pmm_aligned_search_for_tests(map, 16, 8, hints, 8, budget), 13 * 64 + 8);
+        hints[0] = 14;
+        KCHECK_EQ(pmm_aligned_search_for_tests(map, 16, 8, hints, 8, budget), 9 * 64 + 40);
+        /* High memory full: low memory, from its own hint. */
+        uint64_t full[16];
+        for (int i = 0; i < 16; i++)
+            full[i] = map[i];
+        full[9] = full[13] = ~0ull;
+        hints[1] = 5;
+        KCHECK_EQ(pmm_aligned_search_for_tests(full, 16, 8, hints, 8, budget), 2 * 64 + 16);
+        KCHECK_EQ(hints[1], 2u);
+        /* Nothing anywhere. */
+        full[2] = ~0ull;
+        KCHECK_EQ(pmm_aligned_search_for_tests(full, 16, 8, hints, 8, budget), UINT64_MAX);
+        /* No high memory at all (split past the end): one zone. */
+        hints[0] = hints[1] = 0;
+        KCHECK_EQ(pmm_aligned_search_for_tests(map, 16, 64, hints, 8, budget), 2 * 64 + 16);
+    }
+    /* A field never straddles a word, and never a misaligned one: free
+     * pages 60-67 hold no aligned 8-run (60 is not a multiple of 8). */
+    uint64_t edge[2] = { ~0ull ^ (0xFull << 60), ~0ull ^ 0xFull };
+    uint64_t hints[2] = { 0, 0 };
+    KCHECK_EQ(pmm_aligned_search_for_tests(edge, 2, 2, hints, 8, 64), UINT64_MAX);
+    KCHECK_EQ(pmm_aligned_search_for_tests(edge, 2, 2, hints, 4, 64), 60u);
+}

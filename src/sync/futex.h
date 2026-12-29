@@ -92,6 +92,12 @@ int futex_wake_name(const struct futex_name *name, uint32_t count);
  * ever disagrees with a walk of it. */
 int futex_collision_model(const int *ops, size_t n);
 
+/* For the tests (K865): take (hold) or let go of (!hold) the bucket lock
+ * of the private futex (space, address), interrupts off while held - to
+ * show that a wake with nobody asleep doesn't wait for it. Balanced
+ * calls, one held at a time. */
+void futex_hold_bucket_for_tests(struct address_space *space, uintptr_t address, bool hold);
+
 /* Threads sleeping in futex_wait right now, system-wide (tests). */
 uint32_t futex_waiters(void);
 
