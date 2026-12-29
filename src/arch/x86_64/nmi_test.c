@@ -92,7 +92,9 @@ KTEST(every_cpus_emergency_stacks_have_guard_pages)
         if (!guarded(c->nmi_nested_top))
             ktest_fail(ktest_ctx, __FILE__, __LINE__, "CPU %u: second NMI stack unguarded", i);
         KCHECK_EQ(c->tss.ist[IST_DOUBLE_FAULT - 1], c->ist_tops[0]);
-        KCHECK_EQ(c->tss.ist[IST_NMI - 1], c->ist_tops[1]);       /* no NMI running */
+        /* One of its two NMI stacks: they take turns (idt.c). */
+        KCHECK(c->tss.ist[IST_NMI - 1] == c->ist_tops[1] ||
+               c->tss.ist[IST_NMI - 1] == c->nmi_nested_top);
         KCHECK_EQ(c->tss.ist[IST_MACHINE_CHECK - 1], c->ist_tops[2]);
         KCHECK_EQ(c->nmi_depth, 0);
         checked++;
@@ -112,24 +114,55 @@ static bool on_stack(uintptr_t at, uint64_t top)
     return at < top && at >= top - IST_STACK_SIZE;
 }
 
-KTEST(an_nmi_nested_after_a_fixed_up_fault_gets_a_stack_of_its_own)
+/* The NMI stack an NMI's frame at `at` is on, and the other one. */
+static bool split_stacks(struct cpu *c, uintptr_t at, uint64_t *mine, uint64_t *other)
+{
+    if (on_stack(at, c->ist_tops[1])) {
+        *mine = c->ist_tops[1];
+        *other = c->nmi_nested_top;
+        return true;
+    }
+    if (on_stack(at, c->nmi_nested_top)) {
+        *mine = c->nmi_nested_top;
+        *other = c->ist_tops[1];
+        return true;
+    }
+    return false;
+}
+
+static void nest_rounds(struct ktest_context *ktest_ctx, void (*drive)(uintptr_t *, uintptr_t *))
 {
     KCHECK(lapic_ready());
-    for (int round = 0; round < 3; round++) {
+    for (int round = 0; round < 4; round++) {
         uint64_t nested = idt_nested_nmis();
         preempt_disable();              /* this CPU's stacks, read on this CPU */
         uintptr_t outer, inner;
-        idt_nmi_nest_test(&outer, &inner);
+        drive(&outer, &inner);
         struct cpu *c = this_cpu();
-        uint64_t first = c->ist_tops[1], second = c->nmi_nested_top;
+        uint64_t mine = 0, other = 0;
+        bool known = split_stacks(c, outer, &mine, &other);
         uint64_t slot = c->tss.ist[IST_NMI - 1];
         preempt_enable();
         if (inner == outer)
             kprintf("[the nested NMI's frame overwrote the first one's at %#lx] ", outer);
         KCHECK(outer != 0 && inner != 0);
-        KCHECK(on_stack(outer, first));
-        KCHECK(on_stack(inner, second));
-        KCHECK_EQ(slot, first);         /* put back when the NMI ended */
+        KCHECK(known);
+        KCHECK(on_stack(inner, other));
+        KCHECK_EQ(slot, other);         /* the next NMI starts on the other one */
         KCHECK(idt_nested_nmis() >= nested + 1);
     }
+}
+
+KTEST(an_nmi_nested_after_a_fixed_up_fault_gets_a_stack_of_its_own)
+{
+    nest_rounds(ktest_ctx, idt_nmi_nest_test);
+}
+
+/* The first NMI's handler has returned and nmi_depth is down, but its
+ * frame is still on its stack until the iretq: an NMI let in there (by a
+ * fixed-up fault earlier) must not land on it, and must be taken for a
+ * nested one (the review of K876's fix). */
+KTEST(an_nmi_in_the_first_ones_exit_stays_off_its_frame)
+{
+    nest_rounds(ktest_ctx, idt_nmi_exit_window_test);
 }

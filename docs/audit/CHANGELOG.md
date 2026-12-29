@@ -717,3 +717,12 @@ fail ("mutation check"). Not on the Legion yet.
 | K868 futex_wake_name after reuse | futex keys carry the shared object's serial | a_clear_id_wake_never_reaches_a_stranger_on_a_reused_object | yes |
 | K868 IPIs with need_resched set | no interrupt when the flag was set already; sched_stats.kicks_saved | a_cpu_told_to_switch_is_not_interrupted_again_for_it | yes |
 | K843 batched unmap keeps empty tables | unlinked at the unmap, freed after the flush | vmm_a_batched_unmap_frees_the_tables_it_empties_at_the_flush, vmm_a_batch_full_of_emptied_tables_flushes_early_and_keeps_none | yes |
+
+### Debt batch B: the fresh review of wip/debt50-b (f02a632)
+
+| Claim | Verdict | Action | Test | Fails without the fix |
+|---|---|---|---|---|
+| 1 the NMI slot was put back and nmi_depth dropped before the pops and iretq: an NMI let in there landed on the first one's frame | true | the two NMI stacks take turns (no put-back); the asm drops nmi_depth; an NMI in nmi_exit_window..nmi_exit_window_end is a nested one | an_nmi_in_the_first_ones_exit_stays_off_its_frame | yes |
+| 2 a kick lost to a busy ICR left need_resched set, every later kick skipped | true | smp_kick returns the result; the CPU owes a kick (kick_owed) and the next kick sends it | a_kick_that_could_not_be_sent_is_sent_by_the_next | yes |
+| 3 a nested NMI is only counted, a second real one lost | true, by design | written down (idt.c, PLAN.md K876) | - | - |
+| 4 irq_unregister masks a line irq_register never unmasked | true, harmless | documented: drivers unmask; with no handler masked is the safe state | - | - |

@@ -108,6 +108,10 @@ struct cpu {
     volatile uint64_t  timer_ticks;     /* local timer interrupts              */
     volatile uint64_t  ipis_received;   /* inter-processor interrupts          */
     volatile uint64_t  kicks_received;  /* of them, reschedule IPIs (smp_kick) */
+    volatile uint8_t   kick_owed;       /* a reschedule IPI to this CPU could
+                                           not be sent (its sender's ICR stayed
+                                           busy): the next kick sends one even
+                                           if need_resched is set (sched.c)  */
     volatile uint64_t  shootdowns;      /* TLB invalidation requests served    */
     volatile uint64_t  tlb_lazy_flushes;/* whole-TLB flushes on waking from a
                                            lazy sleep (tlb.h, LAZY CPUS)       */

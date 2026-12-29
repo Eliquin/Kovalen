@@ -46,6 +46,7 @@ bits 64
 extern smap_enabled            ; user_mode.c: true once SMAP is on
 
 extern interrupt_handler        ; the C function in idt.c
+extern nmi_exit_window_test     ; idt.c: its test's switch (a byte)
 extern spec_verw_on_return      ; spec.c: VERW on the way back to a program
 extern verw_selector            ; spec.c: its operand
 
@@ -306,6 +307,33 @@ interrupt_paranoid:
     call interrupt_handler
     ; Back here only from an NMI that was handled (watchdog_nmi): restore
     ; GS as it was, then everything else, and return.
+    ; A first NMI returns its CPU's nmi_depth in rax, dropped only now
+    ; (idt.c, NESTED NMIS): from here to the iretq its frame is still on
+    ; its stack, and an NMI that comes in this stretch (NMIs are let in
+    ; again if the handler had a fault fixed up) is told by its return
+    ; address, nmi_exit_window..nmi_exit_window_end, and kept off it.
+    test rax, rax
+    jz nmi_exit_window
+    dec dword [rax]
+global nmi_exit_window
+nmi_exit_window:
+    ; The test of that stretch (idt.c, idt_nmi_exit_window_test): an
+    ; iretq to the next instruction, which lets in the NMI the test left
+    ; waiting - so it arrives exactly here.
+    cmp byte [rel nmi_exit_window_test], 0
+    je .window_tested
+    mov byte [rel nmi_exit_window_test], 0
+    mov rax, rsp
+    mov rcx, ss
+    push rcx
+    push rax
+    pushfq
+    mov rcx, cs
+    push rcx
+    lea rcx, [rel .window_tested]
+    push rcx
+    iretq
+.window_tested:
     test r12d, r12d
     jz .gs_restored
     swapgs
@@ -339,6 +367,8 @@ interrupt_paranoid:
 .paranoid_out:
     add rsp, 16
     iretq
+global nmi_exit_window_end
+nmi_exit_window_end:
 
 ; -----------------------------------------------------------------------------
 ; A table with the address of every stub, so idt.c can fill in the IDT with

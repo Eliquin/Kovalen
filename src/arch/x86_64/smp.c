@@ -410,12 +410,12 @@ void smp_cpu_online(struct cpu *c)
 
 /* ------------------------------------------------------ the IPI vectors -- */
 
-void smp_kick(uint32_t index)
+bool smp_kick(uint32_t index)
 {
     struct cpu *c = cpu_at(index);
     if (c == NULL || !c->online || index == this_cpu_index())
-        return;
-    lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
+        return true;
+    return lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
 }
 
 void smp_timer_interrupt(const struct interrupt_frame *frame)

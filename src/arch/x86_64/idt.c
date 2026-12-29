@@ -269,6 +269,11 @@ void irq_unregister(int irq, irq_handler_t handler)
     uint64_t flags = spin_lock_irqsave(&handlers_lock);
     KASSERT(irq_handlers[irq] == handler);
     irq_handlers[irq] = NULL;
+    /* Not the mirror of irq_register, on purpose: that one leaves the
+     * line masked for its driver to unmask once its device is ready
+     * (drivers call pic_unmask). With no handler left, a masked line is
+     * the only safe state - an interrupt on it would be answered by no
+     * one - as irq_unregister_shared does for a shared line's last. */
     pic_mask(irq);
     spin_unlock_irqrestore(&handlers_lock, flags);
     /* A CPU that read the handler before it was cleared may still be in
@@ -808,14 +813,32 @@ static void handle_interrupt(struct interrupt_frame *frame)
  * its frame would land on the first one's frames, and the report being
  * printed returns into garbage.
  *
- * So while an NMI is handled, the slot names this CPU's second NMI stack
- * (percpu.h nmi_nested_top). An NMI that comes in the middle runs there
- * and does only what needs no fixup: during a panic it halts this CPU or
+ * So each CPU has two NMI stacks (ist_tops[1] and percpu.h
+ * nmi_nested_top), and a first NMI points the slot at the one it is NOT
+ * on, for good: the slot is never put back (an NMI may still come after
+ * the put-back, while the first one's registers are popped and before its
+ * iretq). An NMI that comes in the middle runs on the other stack and
+ * does only what needs no fixup: during a panic it halts this CPU or
  * returns (as the first one would), otherwise it is counted and let go
- * (idt_nested_nmis). It ends with iretq before a third can come, so the
- * second stack is free again for the next. (Linux solves the same with a
- * copy of the frame and a "nested" flag on the NMI stack; one more stack
- * per CPU is simpler here.)
+ * (idt_nested_nmis). It ends with iretq before a third can come, so that
+ * stack is free again for the next; the next first NMI, once the first
+ * has ended, starts there and points the slot back.
+ *
+ * "In the middle" is told two ways: nmi_depth, kept up by the first NMI
+ * until interrupts.asm has popped nothing yet but is about to (the asm
+ * drops it, from the word handle_nmi returns), and, for the stretch from
+ * there to the iretq, the interrupted address: nmi_exit_window to
+ * nmi_exit_window_end (interrupts.asm). (Linux solves the same with a
+ * copy of the frame, a "nested" flag on the NMI stack and the same kind
+ * of address check; two stacks are simpler here.)
+ *
+ * An NMI let go this way is lost: a second real NMI (a SERR or IOCHK from
+ * the chipset, the HPET watchdog's outside a panic) that comes while the
+ * first is handled is only counted. The first one's handler looks at every
+ * source anyway (handle_interrupt), and the watchdog's comes again a
+ * second later; nothing waits for a reply to it (K876). An NMI that comes
+ * in the exit stretch of a machine check (the same asm) is let go the
+ * same way.
  */
 static uint64_t nested_nmis;
 
@@ -828,7 +851,25 @@ uint64_t idt_nested_nmis(void)
  * makes a fixed-up fault and sends itself a second NMI; both frames'
  * addresses are noted. 0: not armed; else the CPU's index + 1. */
 static uint32_t nest_test_cpu;
+static uint32_t nest_test_mode;         /* NEST_IN_HANDLER or NEST_IN_EXIT */
+enum { NEST_IN_HANDLER = 1, NEST_IN_EXIT = 2 };
 static uintptr_t nest_outer, nest_inner;
+
+/* interrupts.asm: the stretch of the NMI's exit after nmi_depth dropped,
+ * and its test's switch (read and cleared by the asm). */
+extern const char nmi_exit_window[], nmi_exit_window_end[];
+uint8_t nmi_exit_window_test;
+
+static bool in_exit_window(const struct interrupt_frame *frame)
+{
+    return (frame->cs & 3) == 0 && frame->rip >= (uint64_t)nmi_exit_window &&
+           frame->rip < (uint64_t)nmi_exit_window_end;
+}
+
+static bool on_ist_stack(uint64_t top, const void *at)
+{
+    return (uintptr_t)at < top && (uintptr_t)at >= top - IST_STACK_SIZE;
+}
 
 static void nested_nmi(struct interrupt_frame *frame)
 {
@@ -851,6 +892,13 @@ static bool nest_test_outer(struct interrupt_frame *frame)
         return false;
     __atomic_store_n(&nest_test_cpu, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&nest_outer, (uintptr_t)frame, __ATOMIC_RELEASE);
+    if (nest_test_mode == NEST_IN_EXIT) {
+        /* No fault here: NMIs stay blocked, so the NMI sent now waits -
+         * until the asm's iretq to itself in the exit stretch. */
+        lapic_send_nmi(lapic_id());
+        __atomic_store_n(&nmi_exit_window_test, 1, __ATOMIC_RELEASE);
+        return true;
+    }
     uint64_t ignored;
     (void)probe_read_u64((const void *)USER_SPACE_END, &ignored);   /* #GP, fixed up */
     lapic_send_nmi(lapic_id());
@@ -860,46 +908,68 @@ static bool nest_test_outer(struct interrupt_frame *frame)
     return true;
 }
 
-static void handle_nmi(struct interrupt_frame *frame)
+/* Returns the depth word interrupts.asm drops just before it pops the
+ * first NMI's registers (NULL: nothing to drop). */
+static uint32_t *handle_nmi(struct interrupt_frame *frame)
 {
     /* GS is the kernel's here: interrupt_paranoid made sure. Only this
      * CPU writes its depth and its TSS slot, and the CPU reads the slot
      * in program order with its own stores when the next NMI comes. */
     struct cpu *c = this_cpu();
-    if (++c->nmi_depth > 1) {
+    if (++c->nmi_depth > 1 || in_exit_window(frame)) {
         nested_nmi(frame);
         c->nmi_depth--;
-        return;
+        return NULL;
     }
-    c->tss.ist[IST_NMI - 1] = c->nmi_nested_top;
+    /* The next NMI, nested or not, starts on the other stack. */
+    c->tss.ist[IST_NMI - 1] =
+        on_ist_stack(c->ist_tops[1], frame) ? c->nmi_nested_top : c->ist_tops[1];
     if (!nest_test_outer(frame))
         handle_interrupt(frame);
-    c->tss.ist[IST_NMI - 1] = c->ist_tops[1];
-    c->nmi_depth--;
+    return &c->nmi_depth;
 }
 
-void idt_nmi_nest_test(uintptr_t *outer, uintptr_t *inner)
+static void nest_test(uint32_t mode, uintptr_t *outer, uintptr_t *inner)
 {
     __atomic_store_n(&nest_outer, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&nest_inner, 0, __ATOMIC_RELAXED);
+    nest_test_mode = mode;
     uint64_t flags = irq_save();        /* stay on this CPU */
     __atomic_store_n(&nest_test_cpu, this_cpu_index() + 1, __ATOMIC_RELEASE);
     lapic_send_nmi(lapic_id());
     for (uint64_t spins = 0; spins < (1ull << 26) &&
                              __atomic_load_n(&nest_outer, __ATOMIC_ACQUIRE) == 0; spins++)
         cpu_relax();
+    /* In the exit stretch the second NMI comes after the first one's
+     * handler returned: wait for it too. */
+    for (uint64_t spins = 0; spins < (1ull << 26) &&
+                             __atomic_load_n(&nest_outer, __ATOMIC_ACQUIRE) != 0 &&
+                             __atomic_load_n(&nest_inner, __ATOMIC_ACQUIRE) == 0; spins++)
+        cpu_relax();
     __atomic_store_n(&nest_test_cpu, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&nmi_exit_window_test, 0, __ATOMIC_RELAXED);
     irq_restore(flags);
     *outer = __atomic_load_n(&nest_outer, __ATOMIC_ACQUIRE);
     *inner = __atomic_load_n(&nest_inner, __ATOMIC_ACQUIRE);
     __atomic_store_n(&nest_outer, 0, __ATOMIC_RELEASE);
 }
 
-/* Called from interrupts.asm for EVERY interrupt. */
-void interrupt_handler(struct interrupt_frame *frame)
+void idt_nmi_nest_test(uintptr_t *outer, uintptr_t *inner)
+{
+    nest_test(NEST_IN_HANDLER, outer, inner);
+}
+
+void idt_nmi_exit_window_test(uintptr_t *outer, uintptr_t *inner)
+{
+    nest_test(NEST_IN_EXIT, outer, inner);
+}
+
+/* Called from interrupts.asm for EVERY interrupt. What it returns is
+ * looked at only by interrupt_paranoid (handle_nmi above). */
+uint32_t *interrupt_handler(struct interrupt_frame *frame)
 {
     if (frame->vector == EXCEPTION_NMI)
-        handle_nmi(frame);
-    else
-        handle_interrupt(frame);
+        return handle_nmi(frame);
+    handle_interrupt(frame);
+    return NULL;
 }

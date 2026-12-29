@@ -59,8 +59,9 @@ void idt_load(void);
  * irq_try_register returns -EBUSY instead (an exclusive handler, or any
  * shared one, is there). The check and the claim are one step under the
  * handlers' lock (K876: a shared registration in between used to slip
- * through). irq_unregister removes it again and masks the line; when it
- * returns, no CPU is inside the handler any more.
+ * through). The driver unmasks the line itself once it is ready (pic_unmask).
+ * irq_unregister removes the handler again and masks the line (no one would
+ * answer it); when it returns, no CPU is inside the handler any more.
  */
 void irq_register(int irq, irq_handler_t handler);
 int  irq_try_register(int irq, irq_handler_t handler);
@@ -104,6 +105,10 @@ uint64_t idt_nested_nmis(void);
  * and sends itself another NMI; the addresses of the first one's frame
  * and the nested one's (0: it never came). */
 void idt_nmi_nest_test(uintptr_t *outer, uintptr_t *inner);
+/* The same with no fault: the second NMI is let in by an iretq in the
+ * first one's exit stretch, after its handler returned (interrupts.asm,
+ * nmi_exit_window). */
+void idt_nmi_exit_window_test(uintptr_t *outer, uintptr_t *inner);
 /* Does port 0x61's value name a hardware error as an NMI's cause (SERR or
  * IOCHK, each only while its NMI is enabled)? */
 bool idt_nmi_reason_is_error(uint8_t reason);
