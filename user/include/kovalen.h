@@ -323,6 +323,14 @@ static inline int dir_delete_beneath(int base, const char *path)
 { return KV_BENEATH(FILE_BENEATH_RMDIR, base, path, 0, 0); }
 static inline int file_rename_beneath(int base, const char *from, const char *to)
 { return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, 0); }
+/* K820: delete or rename `path` only while it is still the file `expect`
+ * describes, judged by the kernel with the change (-ESTALE: it changed). */
+static inline int file_delete_beneath_known(int base, const char *path,
+                                            const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, (uintptr_t)expect); }
+static inline int file_rename_beneath_known(int base, const char *from, const char *to,
+                                            const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, (uintptr_t)expect); }
 static inline int file_replace_beneath(int base, const char *from, const char *to,
                                        const struct file_replace_expect *expect)
 { return KV_BENEATH(FILE_BENEATH_REPLACE, base, from, (uintptr_t)to, (uintptr_t)expect); }
@@ -1448,6 +1456,12 @@ static inline long rgroup_kill(int group)
  * (PROCESS_DETAIL_BAND_MASK, abi/stats.h). */
 static inline int64_t process_memory_band(int64_t pid, unsigned band)
 { return syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, pid, band); }
+/* K814 (abi/process.h PROCESS_PROGRAM_KEY): this boot program's own
+ * secret key for its account, for sealing what it keeps in the person's
+ * folders. 0, -EPERM (not from /bin), -EACCES (an agent), -EAGAIN (ask
+ * again a moment later). */
+static inline int program_key(uint8_t out[PROGRAM_KEY_BYTES])
+{ return (int)syscall2(SYS_PROCESS, PROCESS_PROGRAM_KEY, out); }
 /* Collect any ended child (pid -1): its pid and *code, -ECHILD (none),
  * -EAGAIN (WAIT_NO_HANG: none ended yet). */
 static inline int64_t wait_any(int *code, unsigned flags)

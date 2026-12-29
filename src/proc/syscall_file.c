@@ -487,7 +487,8 @@ FILE_SYSCALL(sys_file_beneath)
                    op == FILE_BENEATH_CHMOD;
     bool same_as = op == FILE_BENEATH_OPEN && (a4 & FILE_SAME_AS) != 0;
     bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS ||
-                   op == FILE_BENEATH_REPLACE ||
+                   op == FILE_BENEATH_REPLACE || op == FILE_BENEATH_UNLINK ||
+                   op == FILE_BENEATH_RENAME ||
                    op == FILE_BENEATH_READLINK || same_as;
     if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
         return -EINVAL;
@@ -506,8 +507,10 @@ FILE_SYSCALL(sys_file_beneath)
         (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)))
         return -EINVAL;
     struct file_replace_expect expect;
-    if (op == FILE_BENEATH_REPLACE && a5 != 0 &&
-        copy_from_user(&expect, (const void *)a5, sizeof expect) < 0)
+    /* REPLACE: what `to` must be; UNLINK and RENAME (K820): what `path`
+     * must be. (vfs checks reserved and the nanoseconds.) */
+    if ((op == FILE_BENEATH_REPLACE || op == FILE_BENEATH_UNLINK || op == FILE_BENEATH_RENAME) &&
+        a5 != 0 && copy_from_user(&expect, (const void *)a5, sizeof expect) < 0)
         return -EFAULT;
 
     char *path = kmalloc(FILE_PATH_MAX), *to = kmalloc(FILE_PATH_MAX);
@@ -575,9 +578,15 @@ FILE_SYSCALL(sys_file_beneath)
             break;
         }
         case FILE_BENEATH_MKDIR:   result = vfs_mkdir_beneath(base, path); break;
-        case FILE_BENEATH_UNLINK:  result = vfs_unlink_beneath(base, path); break;
+        case FILE_BENEATH_UNLINK:
+            result = a5 != 0 ? vfs_unlink_beneath_known(base, path, &expect)
+                             : vfs_unlink_beneath(base, path);
+            break;
         case FILE_BENEATH_RMDIR:   result = vfs_rmdir_beneath(base, path); break;
-        case FILE_BENEATH_RENAME:  result = vfs_rename_beneath(base, path, to, false, NULL); break;
+        case FILE_BENEATH_RENAME:
+            result = a5 != 0 ? vfs_rename_beneath_known(base, path, to, &expect)
+                             : vfs_rename_beneath(base, path, to, false, NULL);
+            break;
         case FILE_BENEATH_REPLACE:
             result = vfs_rename_beneath(base, path, to, true, a5 != 0 ? &expect : NULL);
             break;

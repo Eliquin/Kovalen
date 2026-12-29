@@ -216,8 +216,7 @@ static void groups_view(kui_ui *ui, const struct transfers *t)
                 const uint8_t *order = tw_decision_order(grp->reason);
                 int k = 0;
                 for (size_t i = 0; i < TW_DECISIONS; i++) {
-                    if (!tp_decision_allowed((enum tj_reason)grp->reason, grp->kind, grp->kind,
-                                             (enum tj_decision)order[i]))
+                    if (!(grp->allowed & (1u << order[i])))
                         continue;
                     snprintf(words[g][k], sizeof words[g][k], "%s for all",
                              tw_decision_word(order[i]));

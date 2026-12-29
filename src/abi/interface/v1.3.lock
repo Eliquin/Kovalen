@@ -43,6 +43,8 @@ clipboard.h:type(struct clipboard_history_entry, pinned) 4228560087959233995
 clipboard.h:type(struct clipboard_history_entry, preview) 5432924390356187490
 clipboard.h:type(struct clipboard_history_entry, reserved) 4228560087959233995
 clipboard.h:type(struct clipboard_history_entry, size) 5527804037237625830
+process.h:PROCESS_PROGRAM_KEY 14
+process.h:PROGRAM_KEY_BYTES 32
 protocol.h:WM_NOTIFY_ANSWER_MS 2000
 stats.h:STATS_SUBJECT 11
 stats.h:STATS_SUBJECT_MAX 48

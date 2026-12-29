@@ -179,10 +179,16 @@ struct file_replace_expect {
  *                                                          -> a handle
  *   STAT     a = struct file_info *, b = 1 follow / 0 not  -> 0
  *   MKDIR    a = b = 0                                     -> 0
- *   UNLINK   a = b = 0 (a file or a link; the base: -EBUSY) -> 0
+ *   UNLINK   a = 0, b = 0 or struct file_replace_expect * (a file or a
+ *            link; the base: -EBUSY); with b, `path` must still be the
+ *            file *b describes (size, modified to the nanosecond), judged
+ *            under the volume's lock with the removal: else -ESTALE (also
+ *            when gone), -ELOOP for a link, nothing changes (K820: an undo
+ *            removes only the file it checked)                -> 0
  *   RMDIR    a = b = 0 (an empty folder)                   -> 0
- *   RENAME   a = const char *to (below base too), b = 0; never replaces
- *            (-EEXIST)                                    -> 0
+ *   RENAME   a = const char *to (below base too), b = 0 or struct
+ *            file_replace_expect *: `path` must be that file, as UNLINK's
+ *            b (K820); never replaces (-EEXIST)            -> 0
  *   REPLACE  a = const char *to, b = struct file_replace_expect * or 0:
  *            SYS_FILE_REPLACE with FILE_REPLACE_NOFOLLOW (and EXPECT when
  *            b is given)                                  -> 0

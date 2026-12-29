@@ -130,6 +130,23 @@
 #define PROCESS_SPAWN_AS       11u     /* G8d stage 4: su, sudo */
 #define PROCESS_MEMORY_BAND    12u     /* K835 */
 #define PROCESS_SET_FRONT      13u     /* K835: the desktop only */
+#define PROCESS_PROGRAM_KEY    14u     /* K814: a boot program's own key */
+
+/*
+ * PROCESS_PROGRAM_KEY (uint8_t out[PROGRAM_KEY_BYTES]) -> 0 (K814)
+ *     The calling program's own secret key for its account: the same
+ *     every time for the same program of the same account (across
+ *     restarts while the system volume keeps its store), different for
+ *     every other program or account. For sealing what a service keeps
+ *     in the person's folders, which the person's other programs and
+ *     agents can write: they can't make a file the service takes as its
+ *     own (transferk's journals, docs/TRANSFERS.md section 12). Only a
+ *     program of the boot image (/bin: its path is the program), else
+ *     -EPERM; never an agent's program, -EACCES; -EAGAIN when the random
+ *     generator isn't ready for a first key, or the store can't be read
+ *     just now: ask again. security/program_key.h has how it is made.
+ */
+#define PROGRAM_KEY_BYTES      32u
 
 /*
  * MEMORY BANDS (K835; owner, 28 December 2026). When RAM runs out and

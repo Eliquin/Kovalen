@@ -127,6 +127,9 @@ bool security_store_path(char *out);
  * (may be NULL): the store's file system, to tell one volume from
  * another - compared, never used. */
 bool security_store_writable(const void **volume_out);
+/* Changes at every attach and detach (K814: what was read from one store
+ * is never taken for another's, even one at the same address). */
+uint64_t security_store_generation(void);
 /* For tests: the attached store's parts (to attach it again after). */
 bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder);
 

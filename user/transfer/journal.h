@@ -42,8 +42,12 @@
  *   try ID                                 about to rename this item's file into
  *                                          place: only a name the job tried can
  *                                          be found as its own after a crash
- *   aside ID REASON ERROR SIZE MTIME       set aside for the person; for a
- *                                          conflict, what was at the name then
+ *   aside ID REASON ERROR SIZE MTIME KIND  set aside for the person; for a
+ *                                          conflict, what was at the name then:
+ *                                          its size, time and kind (K815: 1 file,
+ *                                          2 folder, 3 link; 0 not known - not a
+ *                                          conflict, or a journal written before
+ *                                          K815, whose 6-field line still reads)
  *   decide ID DECISION                     the person's choice for it
  *   name ID NAME                           its name at the destination changed
  *   moved ID                               a move's item, done earlier: its source
@@ -222,6 +226,7 @@ struct tj_item {
      * (docs/TRANSFERS.md section 10, I5): else the person is asked again. */
     uint64_t seen_size;
     int64_t  seen_mtime;
+    uint8_t  seen_kind;                 /* enum tj_kind there, 0 not known (K815) */
     uint32_t sum;                       /* its slot in j->sums, TJ_NONE      */
     bool     keep;                      /* an undo's move back: a folder that
                                          * was there before the job - made
@@ -320,6 +325,10 @@ int  tj_set_volume(struct tj_job *j, uint32_t index, const char *text);
 int  tj_set_tried(struct tj_job *j, uint32_t id);
 int  tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
                   uint64_t seen_size, int64_t seen_mtime);
+/* The same, with the kind of what is at the destination (K815; 0 not
+ * known): the window then offers only the choices that can work there. */
+int  tj_set_aside_seen(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
+                       uint64_t seen_size, int64_t seen_mtime, uint8_t seen_kind);
 int  tj_set_decision(struct tj_job *j, uint32_t id, enum tj_decision decision);
 int  tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name);
 /* The person takes back their Skip of one file (TJ_DONE_SKIPPED |

@@ -48,7 +48,6 @@
 #define AGENTS_LISTED       32          /* = the kernel's AGENTS_MAX       */
 
 #define TICK_MS             (1000u / TX_PROGRESS_HZ)
-#define JOURNAL_FILE_MAX    (256u * 1024 * 1024)    /* a hostile one is refused */
 #define CONFIG_DEFAULT      "/config/transfers"
 #define SWEEP_FIRST_MS      (30u * 1000)        /* after start: let the session settle */
 #define SWEEP_EVERY_MS      (5u * 60 * 1000)    /* then every 5 minutes; 1 h is the
@@ -60,9 +59,89 @@ struct os_state {
     char    trash[FILE_PATH_MAX];       /* "" without one                   */
     mutex_t lock;
     int     instance;                   /* test mode: the folder's .lock, held for life; else -1 */
+    /* K814: our program key (PROCESS_PROGRAM_KEY): every journal is sealed
+     * with it, and only a journal that opens with it is ours. Under
+     * key_lock: the jobs' threads refresh it (fresh_key). */
+    uint8_t key[TS_SEAL_KEY_SIZE];
+    /* ... for this folder: "real:" or "test:" and st.dir (transfer/seal.h,
+     * review of K814: a test's journal doesn't open in the real folder). */
+    char    scope[TS_SCOPE_MAX];
 };
 
 static struct os_state st;
+static mutex_t key_lock;                /* (all zero: unlocked) */
+
+/* Where the key comes from: the kernel; the selftest puts in its own to
+ * see a key change handled. */
+static te_key_source key_source = program_key;
+
+/* The key now (te_kovalen asks it again while a job writes): kept as
+ * ours too, so jobs made later and journals read later use it. */
+static int fresh_key(uint8_t out[TS_SEAL_KEY_SIZE])
+{
+    int err = key_source(out);
+    if (err == 0) {
+        mutex_lock(&key_lock);
+        memcpy(st.key, out, TS_SEAL_KEY_SIZE);
+        mutex_unlock(&key_lock);
+    }
+    return err;
+}
+
+static void key_copy(uint8_t out[TS_SEAL_KEY_SIZE])
+{
+    mutex_lock(&key_lock);
+    memcpy(out, st.key, TS_SEAL_KEY_SIZE);
+    mutex_unlock(&key_lock);
+}
+
+/* Each job's journal as the last read or write left it (the review of
+ * K814; engine_kovalen.h te_seal_mark). The slots are taken and given
+ * back by the main thread only; a running job's thread writes only its
+ * own slot's line. */
+static int journal_path(uint64_t id, const char *ext, char *out);
+#define MARKS_MAX (2 * TX_JOBS_MAX)
+static struct {
+    bool     used;
+    uint64_t id;
+    struct te_seal_mark mark;
+} marks[MARKS_MAX];
+
+static struct te_seal_mark *mark_of(uint64_t id, bool make)
+{
+    int free_slot = -1;
+    for (int i = 0; i < MARKS_MAX; i++) {
+        if (marks[i].used && marks[i].id == id)
+            return &marks[i].mark;
+        if (!marks[i].used && free_slot < 0)
+            free_slot = i;
+    }
+    if (make && free_slot < 0) {
+        /* All taken (a job dropped by a way that kept no journal): the
+         * slots whose journal is gone are no one's now. */
+        for (int i = 0; i < MARKS_MAX && free_slot < 0; i++) {
+            char path[FILE_PATH_MAX];
+            struct file_info info;
+            if (journal_path(marks[i].id, "ktj", path) == 0 && file_stat(path, &info) == -ENOENT) {
+                marks[i] = (typeof(marks[i])){ 0 };
+                free_slot = i;
+            }
+        }
+    }
+    if (!make || free_slot < 0)
+        return NULL;
+    marks[free_slot].used = true;
+    marks[free_slot].id = id;
+    marks[free_slot].mark = (struct te_seal_mark){ 0 };
+    return &marks[free_slot].mark;
+}
+
+static void mark_drop(uint64_t id)
+{
+    for (int i = 0; i < MARKS_MAX; i++)
+        if (marks[i].used && marks[i].id == id)
+            marks[i] = (typeof(marks[i])){ 0 };
+}
 
 /* ------------------------------------------------------------- paths -- */
 
@@ -178,6 +257,9 @@ static int os_journals(void *ctx, uint64_t *ids, bool *paused, size_t max, size_
     return r < 0 ? r : 0;
 }
 
+/* A journal is ours only if it opens with our seal (K814; transfer/seal.h):
+ * one planted, changed or from before the seal is refused (-EPROTO), and
+ * the service leaves it alone and counts it. */
 static int os_journal_read(void *ctx, uint64_t id, char **data, size_t *size)
 {
     (void)ctx;
@@ -187,34 +269,26 @@ static int os_journal_read(void *ctx, uint64_t id, char **data, size_t *size)
     int err = journal_path(id, "ktj", path);
     if (err < 0)
         return err;
-    int h = file_open(path, FILE_READ | FILE_NOFOLLOW);
-    if (h < 0)
-        return h;
-    struct file_info info;
-    err = file_fstat(h, &info);
-    if (err == 0 && (info.type != FILE_TYPE_FILE || info.size > JOURNAL_FILE_MAX))
-        err = -EFBIG;
-    char *buf = err == 0 ? malloc(info.size > 0 ? info.size : 1) : NULL;
-    if (err == 0 && buf == NULL)
-        err = -ENOMEM;
-    size_t got = 0;
-    while (err == 0 && got < info.size) {
-        long n = file_read(h, buf + got, info.size - got);
-        if (n < 0)
-            err = (int)n;
-        else if (n == 0)
-            break;                      /* shorter than it said: read what is there */
-        else
-            got += (size_t)n;
+    uint8_t key[TS_SEAL_KEY_SIZE];
+    key_copy(key);
+    struct te_seal_mark mark;
+    err = te_kovalen_read_sealed(path, key, st.scope, id, data, size, &mark);
+    secure_zero(key, sizeof key);
+    if (err == 0) {
+        struct te_seal_mark *m = mark_of(id, true);
+        if (m == NULL) {
+            free(*data);
+            *data = NULL;
+            *size = 0;
+            return -ENOSPC;             /* (more journals than jobs: never) */
+        }
+        *m = mark;
     }
-    handle_close(h);
-    if (err < 0) {
-        free(buf);
-        return err;
-    }
-    *data = buf;
-    *size = got;
-    return 0;
+    if (err == -EPROTO)
+        program_log(LOG_WARNING, "transferk: journal %llu is not sealed by this service "
+                    "(planted, changed, or from before K814): left alone",
+                    (unsigned long long)id);
+    return err;
 }
 
 static int os_journal_remove(void *ctx, uint64_t id)
@@ -226,6 +300,8 @@ static int os_journal_remove(void *ctx, uint64_t id)
     int err = journal_path(id, "ktj", path);
     if (err == 0)
         err = file_delete(path);
+    if (err == 0 || err == -ENOENT)
+        mark_drop(id);
     return err == -ENOENT ? 0 : err;
 }
 
@@ -258,6 +334,17 @@ static int os_job_fs(void *ctx, uint64_t id, const struct te_fs **fs, void **own
     if (k == NULL)
         return -ENOMEM;
     err = te_kovalen_init(k, path, st.trash[0] ? st.trash : NULL);
+    /* Its mark: the journal as it was read or last written; none yet for
+     * a new job (then no file may be there). */
+    struct te_seal_mark *mark = err == 0 ? mark_of(id, true) : NULL;
+    if (err == 0 && mark == NULL)
+        err = -ENOSPC;
+    if (err == 0) {
+        uint8_t key[TS_SEAL_KEY_SIZE];
+        key_copy(key);
+        err = te_kovalen_seal(k, key, st.scope, id, mark, fresh_key);
+        secure_zero(key, sizeof key);
+    }
     if (err < 0) {
         free(k);
         return err;
@@ -446,13 +533,55 @@ static bool another_transferk(uint32_t uid)
 
 /* `file_lock`: the folder's .lock held for life (test mode and the
  * selftest, each on a folder of its own); else the process rule above. */
+/* Our program key (K814): asked again while the kernel says "not yet"
+ * (the random generator before its first key; the store busy), up to
+ * KEY_WAIT_MS. Without it nothing can be sealed or opened: no service. */
+#define KEY_WAIT_MS   30000u
+#define KEY_PAUSE_MS  250u
+
+static int get_key(void)
+{
+    uint64_t until = uptime_ms() + KEY_WAIT_MS;
+    for (;;) {
+        int err = key_source(st.key);
+        if (err != -EAGAIN || uptime_ms() >= until)
+            return err;
+        sleep_ms(KEY_PAUSE_MS);
+    }
+}
+
+/* An absolute path in its one spelling: no "//", "." or ".." part, no
+ * '/' at the end - so the scope names one folder one way. */
+static bool clean_path(const char *p)
+{
+    if (p[0] != '/' || p[1] == '\0')
+        return false;
+    for (const char *part = p + 1;;) {
+        const char *end = strchr(part, '/');
+        size_t n = end != NULL ? (size_t)(end - part) : strlen(part);
+        if (n == 0 || (n == 1 && part[0] == '.') || (n == 2 && part[0] == '.' && part[1] == '.'))
+            return false;
+        if (end == NULL)
+            return true;
+        part = end + 1;
+    }
+}
+
 static int set_up(const char *dir, const char *trash, bool file_lock)
 {
     memset(&st, 0, sizeof st);         /* an all-zero mutex is unlocked */
+    memset(marks, 0, sizeof marks);
     st.instance = -1;
-    if (strlen(dir) >= sizeof st.dir || dir[0] != '/')
+    int key_err = get_key();
+    if (key_err < 0) {
+        program_log(LOG_PROBLEM, "transferk: no program key to seal its journals with: %s",
+                    error_name(key_err));
+        return key_err;
+    }
+    if (strlen(dir) >= sizeof st.dir || !clean_path(dir))
         return -EINVAL;
     snprintf(st.dir, sizeof st.dir, "%s", dir);
+    snprintf(st.scope, sizeof st.scope, "%s:%s", file_lock ? "test" : "real", dir);
     int err = dir_create(st.dir);
     if (err < 0 && err != -EEXIST)
         return err;
@@ -775,6 +904,119 @@ static void selftest_tops(struct ts_service *s, int svc, int mine, uint32_t requ
     handle_close(h);
 }
 
+/* The selftest's key source: what test_key_now holds. */
+static uint8_t test_key_now[TS_SEAL_KEY_SIZE];
+
+static int test_key(uint8_t out[TS_SEAL_KEY_SIZE])
+{
+    memcpy(out, test_key_now, TS_SEAL_KEY_SIZE);
+    return 0;
+}
+
+/* A file's bytes (at most `max`): its size, or a negative errno. */
+static long slurp(const char *path, char *out, size_t max)
+{
+    int h = file_open(path, FILE_READ | FILE_NOFOLLOW);
+    if (h < 0)
+        return h;
+    long got = 0;
+    for (;;) {
+        long n = file_read(h, out + got, max - (size_t)got);
+        if (n <= 0) {
+            if (n < 0)
+                got = n;
+            break;
+        }
+        got += n;
+        if ((size_t)got == max)
+            break;
+    }
+    handle_close(h);
+    return got;
+}
+
+/* One append through a fresh te_kovalen for job `id` at `path` (as the
+ * service makes one per run of a job): its answer. */
+static int append_as_job(const char *path, uint64_t id, struct te_seal_mark *mark,
+                         const char *text, bool key_changes_after_first)
+{
+    struct te_kovalen *k = malloc(sizeof *k);
+    if (k == NULL)
+        return -ENOMEM;
+    int err = te_kovalen_init(k, path, NULL);
+    uint8_t key[TS_SEAL_KEY_SIZE];
+    key_copy(key);
+    if (err == 0)
+        err = te_kovalen_seal(k, key, st.scope, id, mark, fresh_key);
+    if (err == 0)
+        err = k->fs.journal_write(k->fs.ctx, text, strlen(text));
+    if (err == 0 && key_changes_after_first) {
+        test_key_now[0] ^= 0x5a;            /* the store's master changed */
+        k->key_checked_ms = 0;              /* (asked again now, not in a second) */
+        err = k->fs.journal_write(k->fs.ctx, "after\n", 6);
+    }
+    te_kovalen_free(k);
+    free(k);
+    return err;
+}
+
+/* The review of K814: a journal put back to an older sealed copy, or a
+ * file at a new job's number, isn't appended to; a key that changes while
+ * a job writes seals the journal afresh with the new one. */
+static int seal_checks(const char *cfg)
+{
+    int failures = 0;
+#define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s\n", what); failures++; } } while (0)
+    te_key_source saved_source = key_source;
+    uint8_t saved_key[TS_SEAL_KEY_SIZE];
+    key_copy(saved_key);
+    memcpy(test_key_now, saved_key, sizeof test_key_now);
+    key_source = test_key;
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/900.ktj", cfg);
+    static char v1[4096], now[4096];
+    struct te_seal_mark mark = { 0 };
+    CHECK(append_as_job(path, 900, &mark, "one\n", false) == 0 && mark.known, "written, marked");
+    long v1_size = slurp(path, v1, sizeof v1);
+    CHECK(v1_size > 0 && append_as_job(path, 900, &mark, "two\n", false) == 0,
+          "appended by the next run");
+    /* Put back to the copy after "one": the next append is refused, the
+     * file stays as it was put. */
+    CHECK(v1_size > 0 && file_save_atomic(path, v1, (size_t)v1_size) == 0, "rolled back");
+    CHECK(append_as_job(path, 900, &mark, "three\n", false) == -EPROTO, "a roll back refused");
+    CHECK(slurp(path, now, sizeof now) == v1_size && memcmp(now, v1, (size_t)v1_size) == 0,
+          "... and left alone");
+    /* A file at a new job's number. */
+    struct te_seal_mark none = { 0 };
+    CHECK(append_as_job(path, 900, &none, "x\n", false) == -EEXIST, "a file at a new number");
+    /* The key changes while the job writes: sealed afresh with the new
+     * one, which the next start will have. */
+    mark = (struct te_seal_mark){ 0 };
+    CHECK(file_delete(path) == 0, "a fresh journal");
+    CHECK(append_as_job(path, 900, &mark, "one\n", true) == 0, "written across a key change");
+    uint8_t new_key[TS_SEAL_KEY_SIZE];
+    memcpy(new_key, test_key_now, sizeof new_key);
+    char *records = NULL;
+    size_t size = 0;
+    CHECK(te_kovalen_read_sealed(path, new_key, st.scope, 900, &records, &size, NULL) == 0 &&
+          size == 10 && memcmp(records, "one\nafter\n", 10) == 0,
+          "the whole journal opens with the new key");
+    free(records);
+    records = NULL;
+    CHECK(te_kovalen_read_sealed(path, saved_key, st.scope, 900, &records, &size, NULL) ==
+          -EPROTO, "... and not with the old");
+    free(records);
+    (void)file_delete(path);
+    key_source = saved_source;
+    mutex_lock(&key_lock);
+    memcpy(st.key, saved_key, sizeof saved_key);
+    mutex_unlock(&key_lock);
+    secure_zero(saved_key, sizeof saved_key);
+    secure_zero(new_key, sizeof new_key);
+#undef CHECK
+    return failures;
+}
+
 static int selftest(void)
 {
     char root[FILE_PATH_MAX], cfg[FILE_PATH_MAX], src[FILE_PATH_MAX], dst[FILE_PATH_MAX],
@@ -1002,7 +1244,52 @@ static int selftest(void)
     CHECK(sweep_from == 0 && sj == 0, "the place back at the top, nothing more");
     sweep_notes_max = TRASH_SWEEP_NOTES_MAX;
 
+    /* K814: only a journal sealed with our key is ours. The last job's
+     * journal opens; the same records without the seal (planted, or from
+     * before K814) are refused at the next start; sealed again, taken. */
+    uint32_t listed = s.job_count;
     ts_stop(&s);
+    uint64_t ids[TX_JOBS_MAX], kept = 0;
+    bool paused_marks[TX_JOBS_MAX];
+    size_t journals = 0;
+    CHECK(os_journals(NULL, ids, paused_marks, TX_JOBS_MAX, &journals, &kept) == 0 &&
+          journals == listed, "every journal was listed");
+    char kp[FILE_PATH_MAX];
+    snprintf(kp, sizeof kp, "%s/%llu.ktj", cfg, (unsigned long long)kept);
+    char *records = NULL;
+    size_t records_size = 0;
+    CHECK(kept != 0 && te_kovalen_read_sealed(kp, st.key, st.scope, kept, &records,
+                                              &records_size, NULL) == 0 &&
+          records_size > 0, "the journal opens with our seal");
+    /* ... for this folder as a test's only (review of K814): copied into
+     * the real folder it wouldn't open. */
+    char *elsewhere = NULL;
+    size_t elsewhere_size = 0;
+    CHECK(strncmp(st.scope, "test:", 5) == 0 &&
+          te_kovalen_read_sealed(kp, st.key, "real:" CONFIG_DEFAULT, kept, &elsewhere, &elsewhere_size,
+                                 NULL) == -EPROTO && elsewhere == NULL,
+          "a test's journal isn't the real folder's");
+    CHECK(records != NULL && file_save_atomic(kp, records, records_size) == 0, "planted plain");
+    CHECK(ts_init(&s, &the_os, me.uid, trash_files) == 0 && s.refused == 1 &&
+          s.job_count == listed - 1, "a journal without our seal is refused");
+    ts_stop(&s);
+    if (records != NULL) {
+        struct ts_seal seal;
+        char line[TS_SEAL_LINE_SIZE];
+        ts_seal_init(&seal, st.key, st.scope, kept);
+        ts_seal_add(&seal, records, records_size);
+        ts_seal_line(&seal, line);
+        ts_seal_wipe(&seal);
+        int h = file_open(kp, FILE_WRITE | FILE_APPEND | FILE_NOFOLLOW);
+        CHECK(h >= 0 && file_write(h, line, sizeof line) == (long)sizeof line, "sealed again");
+        if (h >= 0)
+            handle_close(h);
+    }
+    free(records);
+    CHECK(ts_init(&s, &the_os, me.uid, trash_files) == 0 && s.refused == 0 &&
+          s.job_count == listed, "sealed again, it is taken");
+    ts_stop(&s);
+    failures += seal_checks(cfg);
     handle_close(svc);
     handle_close(mine);
     if (st.instance >= 0)

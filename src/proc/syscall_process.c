@@ -39,6 +39,7 @@
 #include "proc/accounts.h"
 #include "proc/environment.h"
 #include "security/security.h"
+#include "security/program_key.h"
 #include "abi/security.h"
 
 /* ----------------------------------------------------- process handles -- */
@@ -645,6 +646,20 @@ static int64_t rgroup_kill_op(uint64_t handle)
     return (int64_t)killed;
 }
 
+/* PROCESS_PROGRAM_KEY (K814): the key goes straight to the caller and is
+ * wiped here. */
+static int64_t program_key_op(uint64_t user_out)
+{
+    struct process *me = process_current();
+    struct cred cred = process_cred(me);
+    uint8_t key[PROGRAM_KEY_SIZE];
+    int err = program_key_for(cred.uid, cred.agent, me->system_program, me->path, key);
+    if (err == 0 && copy_to_user((void *)user_out, key, sizeof key) < 0)
+        err = -EFAULT;
+    secure_zero(key, sizeof key);
+    return err;
+}
+
 int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     (void)d;
@@ -671,6 +686,10 @@ int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
             return -EPERM;              /* only the desktop knows the front */
         process_set_front((int64_t)a);
         return 0;
+    case PROCESS_PROGRAM_KEY:
+        if (b != 0 || c != 0)
+            return -EINVAL;
+        return program_key_op(a);
     default:                    return -EINVAL;
     }
 }
@@ -754,3 +773,4 @@ int64_t sys_init(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         return -EINVAL;
     }
 }
+_Static_assert(PROGRAM_KEY_SIZE == PROGRAM_KEY_BYTES, "abi/process.h and program_key.h agree");

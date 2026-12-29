@@ -616,6 +616,93 @@ KTEST(beneath_makes_folders_and_renames_only_inside)
     teardown(base);
 }
 
+/* Set only `path`'s modified time (SET takes nothing else but the
+ * access time, left as it is). */
+static int set_modified(const char *path, int64_t seconds, uint32_t ns)
+{
+    struct file_times t = { 0 };
+    t.accessed_ns = FILE_TIME_OMIT;
+    t.modified = seconds;
+    t.modified_ns = ns;
+    return vfs_set_times(path, false, &t);
+}
+
+/* K820: between the walk and the act, the file is written again (the
+ * same size; a time of its own each time, never one the test expects:
+ * RAM file system times may repeat within a clock tick), as a program
+ * would between an undo's check and its removal. */
+static int rewrites;
+
+static void rewrite_hook(void *arg)
+{
+    int *state = arg;
+    if (state[0]++ != 0)
+        return;
+    state[1] = put(BOX "/made/k", "CHANGE");
+    if (state[1] == 0)
+        state[1] = set_modified(BOX "/made/k", 1500000000 + ++rewrites * 1000, 0);
+}
+
+KTEST(beneath_known_removes_and_renames_only_the_file_checked)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct file_info info;
+    struct file_times t;
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), 0);
+    KCHECK_EQ(put(BOX "/made/k", "copied"), 0);
+    KCHECK_EQ(vfs_get_times(BOX "/made/k", false, &t), 0);
+    struct file_replace_expect right = { 6, t.modified, t.modified_ns, 0 };
+    struct file_replace_expect wrong = { 7, t.modified, t.modified_ns, 0 };
+    struct file_replace_expect bad = { 6, t.modified, 1000000000u, 0 };
+    /* Not as described, a link, a folder, nothing there, a malformed
+     * expectation: refused, nothing changes. */
+    KCHECK_EQ(vfs_unlink_beneath_known(base, "made/k", &wrong), -ESTALE);
+    KCHECK_EQ(vfs_rename_beneath_known(base, "made/k", "made/k2", &wrong), -ESTALE);
+    KCHECK_EQ(vfs_unlink_beneath_known(base, "made/k", &bad), -EINVAL);
+    KCHECK_EQ(vfs_rename_beneath_known(base, "made/k", "made/k2", NULL), -EINVAL);
+    KCHECK_EQ(vfs_unlink_beneath_known(base, "up2", &right), -ELOOP);
+    KCHECK_EQ(vfs_unlink_beneath_known(base, "made", &right), -EISDIR);
+    KCHECK_EQ(vfs_unlink_beneath_known(base, "made/none", &right), -ESTALE);
+    KCHECK_EQ(vfs_stat(BOX "/made/k", &info), 0);
+    KCHECK_EQ(vfs_stat(BOX "/made/k2", &info), -ENOENT);
+    /* Changed between the walk and the act (the race the check closes):
+     * kept, for the removal and for the rename. */
+    static int state[2];
+    state[0] = state[1] = 0;
+    vfs_beneath_set_test_hook(rewrite_hook, state);
+    int err = vfs_unlink_beneath_known(base, "made/k", &right);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(state[1], 0);
+    KCHECK_EQ(err, -ESTALE);
+    READS("made/k", "CHANGE");
+    KCHECK_EQ(vfs_get_times(BOX "/made/k", false, &t), 0);
+    right = (struct file_replace_expect){ 6, t.modified, t.modified_ns, 0 };
+    KCHECK_EQ(put(BOX "/made/k", "copied"), 0);         /* back to the first text */
+    KCHECK_EQ(set_modified(BOX "/made/k", t.modified, t.modified_ns), 0);
+    state[0] = state[1] = 0;
+    vfs_beneath_set_test_hook(rewrite_hook, state);
+    err = vfs_rename_beneath_known(base, "made/k", "made/k2", &right);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(state[1], 0);
+    KCHECK_EQ(err, -ESTALE);
+    KCHECK_EQ(vfs_stat(BOX "/made/k2", &info), -ENOENT);
+    /* As described: renamed, then removed. */
+    KCHECK_EQ(vfs_get_times(BOX "/made/k", false, &t), 0);
+    right = (struct file_replace_expect){ 6, t.modified, t.modified_ns, 0 };
+    KCHECK_EQ(vfs_rename_beneath_known(base, "made/k", "made/k2", &right), 0);
+    READS("made/k2", "CHANGE");
+    KCHECK_EQ(vfs_rename_beneath_known(base, "made/k2", "up2", &right), -EEXIST);
+    KCHECK_EQ(vfs_unlink_beneath_known(base, "made/k2", &right), 0);
+    KCHECK_EQ(vfs_stat(BOX "/made/k2", &info), -ENOENT);
+    KCHECK_EQ(vfs_rmdir_beneath(base, "made"), 0);
+    teardown(base);
+}
+
 /* Swap sub for a link out of the base and back, over and over. */
 static int swapper_main(void *argument)
 {
