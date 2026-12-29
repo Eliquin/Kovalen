@@ -300,6 +300,18 @@ interrupt_paranoid:
     pop rcx
     pop rbx
     pop rax
+    ; Back to a program (r12 said GS was its own): empty the buffers the
+    ; handler's data went through, as on interrupt_return (spec.h). r12
+    ; is popped already, so the frame's CS says where we return to.
+    test byte [rsp + 24], 3     ; CS of the hardware frame (after the 16 popped)
+    jz .paranoid_out
+    add rsp, 16
+    cmp byte [rel spec_verw_on_return], 0
+    je .paranoid_iret
+    verw [rel verw_selector]
+.paranoid_iret:
+    iretq
+.paranoid_out:
     add rsp, 16
     iretq
 

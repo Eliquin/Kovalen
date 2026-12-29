@@ -946,7 +946,7 @@ void syscall_dispatch(struct interrupt_frame *frame)
     uint64_t slot = spec_index(number, SYS_COUNT);
     if (number >= SYS_COUNT || syscall_table[slot] == NULL)
         result = -ENOSYS;
-    else if (agent != 0 && (result = agent_syscall_gate(agent, number, frame->rdi)) < 0)
+    else if (agent != 0 && (result = agent_syscall_gate(agent, slot, frame->rdi)) < 0)
         ;                               /* refused, and recorded */
     else
         result = syscall_table[slot](frame->rdi, frame->rsi, frame->rdx,

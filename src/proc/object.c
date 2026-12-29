@@ -1,6 +1,7 @@
 /*
  * object.c - reference counting and handle tables. See object.h.
  */
+#include "arch/x86_64/spec.h"
 #include "proc/object.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -94,6 +95,9 @@ int handle_get(struct handle_table *table, int h, enum kobject_type type,
 {
     if (h < 0 || h >= HANDLE_TABLE_SIZE)
         return -EBADF;
+    /* The program's number, made safe from a guessed bounds check before
+     * it indexes the table (Spectre v1; arch/x86_64/spec.h). */
+    h = (int)spec_index((uint64_t)h, HANDLE_TABLE_SIZE);
     uint64_t flags = spin_lock_irqsave(&table->lock);
     struct handle_slot slot = table->slots[h];
     int result = 0;
@@ -122,6 +126,7 @@ int handle_close_if(struct handle_table *table, int h, const struct kobject *exp
 {
     if (h < 0 || h >= HANDLE_TABLE_SIZE)
         return -EBADF;
+    h = (int)spec_index((uint64_t)h, HANDLE_TABLE_SIZE);   /* as in handle_get */
     uint64_t flags = spin_lock_irqsave(&table->lock);
     if (expected != NULL && table->slots[h].object != expected) {
         spin_unlock_irqrestore(&table->lock, flags);

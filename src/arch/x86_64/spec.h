@@ -10,18 +10,27 @@
  * entry code (interrupts.asm) and the scheduler use what it decided:
  *
  *   Enhanced IBRS   SPEC_CTRL bit 0, set once on CPUs that have it
- *                   (ARCH_CAPABILITIES IBRS_ALL): a program can't steer
- *                   the kernel's indirect jumps, nor another thread's.
+ *                   (ARCH_CAPABILITIES IBRS_ALL): a program can't put
+ *                   targets in the predictor for the kernel's indirect
+ *                   jumps, nor for another thread's. Not against Branch
+ *                   History Injection (CPUs without BHI_NO): that gap is
+ *                   SPEC_GAP_BHI, open in K870.
  *   IBPB            PRED_CMD, on a switch to a program of another
  *                   account or agent: what one trained in the branch
  *                   predictor can't steer the next (spec_switch_to).
- *   VERW            on every return to a program, when the CPU has
- *                   MD_CLEAR and is affected by MDS or MMIO stale data:
- *                   empties the buffers the kernel's data passed through.
+ *   VERW            on every return to a program (also from an NMI),
+ *                   when the CPU is affected by MDS or TAA and has
+ *                   MD_CLEAR: empties the buffers the kernel's data passed
+ *                   through. MMIO stale data alone needs none: it reaches
+ *                   data only through virtual machines, which Kovalen
+ *                   doesn't run (Linux clears for it only on VM entry).
  *   lfence          after the conditional swapgs on interrupt entry: no
  *                   load through the wrong GS is guessed (interrupts.asm).
  *   spec_index      a table index made safe from a guessed bounds check
- *                   (the system call table).
+ *                   (the system call table, the handle tables).
+ *
+ * What it can't cover is said, not hidden: the SPEC_GAP_* flags, in the
+ * log and in hwinfo for programs.
  *
  * Owner, 29 December 2026: SPEC_CTRL (0x48) and PRED_CMD (0x49) may be
  * written, with their cost measured. What is not done (no eIBRS: the
@@ -43,8 +52,12 @@ struct process;
 #define SPEC_EIBRS          (1u << 3)   /* Enhanced IBRS on, every CPU       */
 #define SPEC_IBPB           (1u << 4)   /* IBPB between accounts and agents  */
 #define SPEC_VERW           (1u << 5)   /* VERW on every return to a program */
-#define SPEC_NOT_AFFECTED   (1u << 6)   /* MDS and MMIO stale data: not hit  */
+#define SPEC_NOT_AFFECTED   (1u << 6)   /* nothing to clear on return (MDS, TAA) */
 #define SPEC_SWAPGS_FENCE   (1u << 7)   /* lfence after swapgs (always)      */
+#define SPEC_GAP_BHI        (1u << 8)   /* Branch History Injection open     */
+#define SPEC_GAP_SMT        (1u << 9)   /* a sibling thread is not covered   */
+#define SPEC_GAP_GDS        (1u << 10)  /* Gather Data Sampling, no microcode */
+#define SPEC_GAP_CLEAR      (1u << 11)  /* must clear on return, can't (microcode) */
 /* The same numbers as the ABI's (abi/hwinfo.h), checked in spec.c. */
 
 /* The boot CPU: read the processor's abilities, decide, apply. Before any
@@ -72,9 +85,18 @@ uint64_t spec_domain_of(const struct process *p);
 /* How many IBPBs this CPU issued (the tests, the benchmarks). */
 uint64_t spec_ibpb_count(void);
 
-/* The rule spec_init applies, apart (a test checks it): from CPUID 7 EDX
- * and ARCH_CAPABILITIES, the SPEC_* flags to use. */
-uint32_t spec_decide(uint32_t cpuid7_edx, uint64_t arch_caps);
+/* What spec_init reads from the processor, for spec_decide. */
+struct spec_cpu {
+    bool     intel, amd;        /* CPUID 0's vendor                         */
+    uint32_t edx7, ebx7;        /* CPUID 7.0                                */
+    uint32_t amd_ebx;           /* CPUID 0x80000008 EBX (AMD's IBRS/IBPB)   */
+    uint64_t caps;              /* ARCH_CAPABILITIES (ignored if absent)    */
+    bool     smt;               /* more than one thread per core (CPUID 0xB) */
+    bool     gds_mitigated;     /* MCU_OPT_CTRL says the GDS microcode is on */
+};
+/* The rule spec_init applies, apart (a test checks it): the SPEC_* flags
+ * to use on such a processor. */
+uint32_t spec_decide(const struct spec_cpu *cpu);
 
 /* interrupts.asm reads it on every return to a program: VERW or not. */
 extern uint8_t spec_verw_on_return;

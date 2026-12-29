@@ -141,6 +141,7 @@ struct cpu {
     /* Speculation (spec.c): the account and agent of the last program run
      * here (uid << 32 | agent; UINT64_MAX none yet), and IBPBs issued. */
     uint64_t           spec_domain;
+    uint64_t           spec_ctrl;    /* SPEC_CTRL as read back after spec.c set it */
     uint64_t           spec_ibpbs;
 
     /* Its own segment tables (gdt.c): the TSS holds this CPU's kernel stack

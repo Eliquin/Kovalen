@@ -405,8 +405,13 @@ _Static_assert(sizeof(struct hwinfo_cpu) == 7576, "struct hwinfo_cpu is ABI");
 #define HWINFO_SPEC_EIBRS          (1u << 3)   /* Enhanced IBRS on              */
 #define HWINFO_SPEC_IBPB           (1u << 4)   /* IBPB between accounts/agents  */
 #define HWINFO_SPEC_VERW           (1u << 5)   /* VERW on each return to programs */
-#define HWINFO_SPEC_NOT_AFFECTED   (1u << 6)   /* not hit by MDS/MMIO stale data */
+#define HWINFO_SPEC_NOT_AFFECTED   (1u << 6)   /* nothing to clear (MDS, TAA)   */
 #define HWINFO_SPEC_SWAPGS_FENCE   (1u << 7)   /* lfence after swapgs           */
+/* What is NOT covered on this machine (honest gaps, K870): */
+#define HWINFO_SPEC_GAP_BHI        (1u << 8)   /* Branch History Injection      */
+#define HWINFO_SPEC_GAP_SMT        (1u << 9)   /* the sibling hyperthread       */
+#define HWINFO_SPEC_GAP_GDS        (1u << 10)  /* Gather Data Sampling          */
+#define HWINFO_SPEC_GAP_CLEAR      (1u << 11)  /* buffers need clearing, can't  */
 /* hwinfo_cpu.features: a few of the kernel's cpu_feature bits by name
  * (what the processor has; usable by programs only if XCR0 has their
  * state too). */

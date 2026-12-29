@@ -444,6 +444,15 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
 /* Unclaimed NMIs let go (interrupt_handler), for the watchdog's report. */
 static uint64_t unclaimed_nmis;
 
+/* Of those, the ones that came while a program ran: they return to it
+ * through interrupt_paranoid's VERW (spec.h; a test counts them). */
+static uint64_t user_nmis;
+
+uint64_t idt_user_nmis(void)
+{
+    return __atomic_load_n(&user_nmis, __ATOMIC_RELAXED);
+}
+
 uint64_t idt_unclaimed_nmis(void)
 {
     return __atomic_load_n(&unclaimed_nmis, __ATOMIC_RELAXED);
@@ -525,8 +534,11 @@ void interrupt_handler(struct interrupt_frame *frame)
          * chipset says a bus or memory error caused it (port 0x61: SERR
          * bit 7, IOCHK bit 6), counted and let go - the watchdog thread
          * reports new ones. It used to stop the machine (audit 3). */
-        if (n == EXCEPTION_NMI && nmi_unclaimed_is_harmless())
+        if (n == EXCEPTION_NMI && nmi_unclaimed_is_harmless()) {
+            if ((frame->cs & 3) == 3)
+                __atomic_add_fetch(&user_nmis, 1, __ATOMIC_RELAXED);
             return;
+        }
 
         /* The faulting address, read NOW: CR2 is overwritten by the next
          * page fault anywhere - after interrupts come back on, a fault in
