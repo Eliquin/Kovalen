@@ -1696,6 +1696,38 @@ static void test_cancel_and_pause(const struct te_fs *fs)
     finish(&r);
 }
 
+/* The byte reports made while one big file is copied carry the job's
+ * item counts (the owner saw "0 of 0 items" and an empty copy box on the
+ * Legion until the file ended): every report in the middle of the file
+ * says 1 item, none done. */
+struct mid_counts { unsigned reports, wrong; };
+
+static void on_progress_counts(void *arg, const struct te_progress *p)
+{
+    struct mid_counts *m = arg;
+    if (p->bytes_done == 0 || p->bytes_done >= p->bytes_total)
+        return;                         /* only the reports inside the file */
+    m->reports++;
+    if (p->items_total != 1 || p->items_done != 0)
+        m->wrong++;
+}
+
+static void test_counts_while_a_big_file_copies(const struct te_fs *fs)
+{
+    world(true);
+    put_big("/src/big", 3 * TE_PIPE_CHUNK);
+    const char *const big[] = { "/src/big", NULL };
+    struct run r;
+    struct mid_counts m = { 0, 0 };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, big, fs) == 0);
+    r.e.on_progress = on_progress_counts;
+    r.e.progress_arg = &m;
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(m.reports > 0);
+    CHECK(m.wrong == 0);
+    finish(&r);
+}
+
 /* A big file through the pipeline: every byte, in order. */
 static void test_big_file(const struct te_fs *fs)
 {
@@ -3663,6 +3695,8 @@ int main(void)
     test_review_limits();
     test_check(&memfs);
     test_check(&memfs_threads);
+    test_counts_while_a_big_file_copies(&memfs);
+    test_counts_while_a_big_file_copies(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

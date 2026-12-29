@@ -605,7 +605,9 @@ static void job_info(struct desk_job *j, struct job_box *b)
     uint64_t bytes = __atomic_load_n(&j->bytes_done, __ATOMIC_ACQUIRE);
     uint64_t bytes_total = __atomic_load_n(&j->bytes_total, __ATOMIC_ACQUIRE);
     bool counted = __atomic_load_n(&j->counted, __ATOMIC_ACQUIRE) != 0;
-    if (!counted || total == 0) {
+    /* Bytes alone are enough for the bar (one big file: its byte count
+     * is known before any item ends). */
+    if (!counted || (total == 0 && bytes_total == 0)) {
         snprintf(b->detail, sizeof b->detail, total == 0 ? "Getting the list of items ready"
                  : "Getting the list of items ready: %u so far", total);
         return;
@@ -622,8 +624,11 @@ static void job_info(struct desk_job *j, struct job_box *b)
         char have[32], all[32];
         format_size(bytes, have, sizeof have);
         format_size(bytes_total, all, sizeof all);
-        snprintf(b->detail, sizeof b->detail, "%u of %u items - %s of %s", done, total,
-                 have, all);
+        if (total == 0)                 /* (no count yet: the bytes alone) */
+            snprintf(b->detail, sizeof b->detail, "%s of %s", have, all);
+        else
+            snprintf(b->detail, sizeof b->detail, "%u of %u items - %s of %s", done, total,
+                     have, all);
     } else {
         b->info.permille = (int32_t)((uint64_t)done * 1000 / total);
         snprintf(b->detail, sizeof b->detail, "%u of %u items", done, total);
@@ -2322,7 +2327,17 @@ static void selftest_job_box(void)
     job_info(&j, &b);
     CHECK(b.info.permille == -1 && strstr(b.detail, "40 so far") != NULL,
           "still listing: no share, the count so far (%s)", b.detail);
+    /* Bytes known, no item count (one big file, as transferk once sent
+     * it): the bar goes by bytes, no "0 of 0 items" (owner, Legion). */
+    j.items_total = 0;
     j.counted = 1;
+    j.bytes_total = 1000;
+    j.bytes_done = 205;
+    job_info(&j, &b);
+    CHECK(b.info.permille == 205 && strstr(b.detail, "items") == NULL &&
+              strstr(b.detail, " of ") != NULL,
+          "bytes without an item count: %d, %s", (int)b.info.permille, b.detail);
+    j.items_total = 40;
     j.items_done = 10;
     j.bytes_total = 4000000;
     j.bytes_done = 2000000;

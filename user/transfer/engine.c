@@ -200,12 +200,21 @@ static bool own_stop(const struct te_engine *e, uint32_t id)
            __atomic_load_n(&e->item_now, __ATOMIC_ACQUIRE) == id;
 }
 
-static void tell(struct te_engine *e)
+/* The job's item counts into the progress record. The byte reports made
+ * while a file is copied (pipeline.c) send the record as it stands, so the
+ * counts are set as each item starts too: a job of one big file used to
+ * show "0 of 0 items" until that file ended (owner, on the Legion). */
+static void count_items(struct te_engine *e)
 {
     struct tj_job *j = e->job;
     e->progress.items_total = j->count;
     e->progress.items_done = j->done;
     e->progress.items_aside = j->aside;
+}
+
+static void tell(struct te_engine *e)
+{
+    count_items(e);
     if (e->on_progress != NULL)
         e->on_progress(e->progress_arg, &e->progress);
 }
@@ -2578,6 +2587,7 @@ enum te_result te_run(struct te_engine *e)
             e->progress.current = id;
             e->progress.current_size = it->kind == TJ_FILE ? it->size : 0;
             e->progress.current_base = e->progress.bytes_done;
+            count_items(e);
             if (r == DONE_WITH_PARENT) {
                 if ((flags & TJ_DONE_MOVED) && it->kind == TJ_FILE)
                     e->progress.bytes_done += it->size;     /* went with its folder */
