@@ -380,3 +380,19 @@ allocation is now checked with the known free run back; 8/8.
 
 Related tests on 1 and 4 CPUs, twice each: 50/50 and 52/52.
 
+### Fresh review of the audit 3 round 1 fixes (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| x2APIC fence, #DF, syscall mark: correct | true | - |
+| F2.1 a nested panic now reads the APIC before seeing the claim | true | returns first; touches nothing |
+| F2.2 x2APIC id 0xFFFFFFFE collides with EARLY | true, theoretical | such ids count as no reading |
+| F2.3 the comment on the HPET comparator | true (32-bit wrap) | comment fixed |
+| F3.1 port 0x61 status read without its enable bits | true | idt_nmi_reason_is_error; test; mutation caught |
+| F3.2 an unclaimed-NMI flood hangs silently | true | over 10000 per watchdog round is fatal (no test: it panics) |
+| F3.3 check_hpet_nmi's comment moved | true | fixed |
+| TSC-deadline and EOI WRMSRs also unfenced | true, no data handed over | noted (K876) |
+| Tests: the owner rule only, not idt.c's call | true | stated; a panic can't run in a KTEST |
+
+After the fixes: the related tests on 1 and 4 CPUs, twice each, 48/48.
+
