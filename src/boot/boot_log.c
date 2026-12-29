@@ -107,6 +107,12 @@ void boot_log_bootloader(void)
     if (boot->memory_invalid > 0)
         klog_warn("%lu memory map entries with no length or past the processor's physical "
                   "addresses: dropped or cut short", boot->memory_invalid);
+    if (boot->memory_overlaps > 0)
+        klog_warn("%lu overlaps of different types in the memory map: the stricter type "
+                  "kept the memory (%lu KiB not used for want of room)", boot->memory_overlaps,
+                  boot->memory_overlap_lost / 1024);
+    if (boot->tables_problem[0] != '\0')
+        klog_warn("A firmware table was refused: %s", boot->tables_problem);
 }
 
 void boot_log_screen(void)

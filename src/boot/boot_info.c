@@ -139,6 +139,30 @@ static volatile LIMINE_REQUESTS_END_MARKER;
 
 static struct boot_info info;
 
+/* The firmware tables' fixed parts, as far as the kernel reads them before
+ * checking their own lengths: ACPI 6.5 5.2.5.3 (the RSDP, 36 bytes), the
+ * SMBIOS 3.7 entry points (31 and 24 bytes), UEFI 2.10 4.3 (the system
+ * table: 120 bytes on x86-64). */
+#define RSDP_SIZE         36
+#define SMBIOS32_SIZE     31
+#define SMBIOS64_SIZE     24
+#define EFI_ST_SIZE       120
+
+/* A firmware table's physical address as the bootloader gave it, or 0 if
+ * it can't be (boot_range_map_problem): the first refusal is kept for the
+ * boot log, the rest only refused (K882). */
+static uint64_t table_address(const char *what, uint64_t physical, uint64_t size)
+{
+    const char *why = boot_range_map_problem(info.memory, info.memory_count, physical, size,
+                                             info.physical_limit);
+    if (why == NULL)
+        return physical;
+    if (info.tables_problem[0] == '\0')
+        ksnprintf(info.tables_problem, sizeof info.tables_problem, "%s at %#lx is %s", what,
+                  physical, why);
+    return 0;
+}
+
 const struct boot_info *boot_info(void)
 {
     return &info;
@@ -248,8 +272,9 @@ void boot_info_collect_efi_runtime(void)
     struct limine_efi_system_table_response *st = efi_system_table_request.response;
     uint64_t address = 0;
     if (st != NULL && peek((const uint8_t *)&st->address, &address) && address != 0)
-        info.efi_system_table_physical = address >= info.hhdm_offset ? address - info.hhdm_offset
-                                                                     : address;
+        info.efi_system_table_physical =
+            table_address("the UEFI system table", address >= info.hhdm_offset
+                              ? address - info.hhdm_offset : address, EFI_ST_SIZE);
     struct limine_efi_memmap_response *m = efi_memmap_request.response;
     if (m == NULL)
         return;
@@ -432,6 +457,11 @@ const char *boot_info_collect(void)
         r->length = length;
         r->type = convert_type(map->entries[i]->type);
     }
+    /* Entries of different types that overlap (a broken firmware map):
+     * the stricter type wins, before anything reads the map (K882). */
+    info.memory_overlaps = boot_memory_map_trim(info.memory, &info.memory_count,
+                                                BOOT_MAX_MEMORY_REGIONS,
+                                                &info.memory_overlap_lost);
 
     /*
      * --- optional: the screen. Only 32-bit pixels laid out 0x00RRGGBB are
@@ -439,6 +469,7 @@ const char *boot_info_collect(void)
      * the programs - writes them directly). Anything else is refused WITH
      * the reason, so the log can say why there is no picture.
      */
+    const char *why;
     if (framebuffer_request.response == NULL ||
         framebuffer_request.response->framebuffer_count == 0) {
         strlcpy(info.framebuffer_problem, "the bootloader set up no graphics mode",
@@ -463,6 +494,16 @@ const char *boot_info_collect(void)
             ksnprintf(info.framebuffer_problem, sizeof info.framebuffer_problem,
                       "the graphics mode's size is impossible (%lux%lu, %lu bytes per row)",
                       fb->width, fb->height, fb->pitch);
+        } else if ((why = boot_range_map_problem(info.memory, info.memory_count,
+                                                 (uint64_t)fb->address - info.hhdm_offset,
+                                                 fb->pitch * fb->height,
+                                                 info.physical_limit)) != NULL) {
+            /* (pitch * height fits: boot_framebuffer_problem checked it.)
+             * The screen's memory where the map says free RAM: drawing
+             * there would scribble over whatever the kernel put there. */
+            ksnprintf(info.framebuffer_problem, sizeof info.framebuffer_problem,
+                      "the graphics memory at %#lx is %s",
+                      (uint64_t)fb->address - info.hhdm_offset, why);
         } else {
             info.framebuffer_present = true;
             /* Limine gives a direct-map address; we store the physical one,
@@ -495,7 +536,9 @@ const char *boot_info_collect(void)
          * then stops, its own file unchecked. */
         uint64_t physical;
         if (boot_module_location((uint64_t)file->address, file->size, info.hhdm_offset,
-                                 info.physical_limit, &physical) == NULL) {
+                                 info.physical_limit, &physical) == NULL &&
+            boot_range_map_problem(info.memory, info.memory_count, physical, file->size,
+                                   info.physical_limit) == NULL) {
             info.kernel_file_physical = physical;
             info.kernel_file_size = file->size;
         }
@@ -512,9 +555,13 @@ const char *boot_info_collect(void)
         for (uint64_t i = 0; i < mods->module_count; i++) {
             struct limine_file *file = mods->modules[i];
             uint64_t physical = 0;
-            const char *why = boot_module_location((uint64_t)file->address, file->size,
-                                                   info.hhdm_offset, info.physical_limit,
-                                                   &physical);
+            why = boot_module_location((uint64_t)file->address, file->size,
+                                       info.hhdm_offset, info.physical_limit, &physical);
+            /* Where it is must be what Limine loads files into, not free
+             * RAM the kernel would hand out and overwrite (K882). */
+            if (why == NULL)
+                why = boot_range_map_problem(info.memory, info.memory_count, physical,
+                                             file->size, info.physical_limit);
             if (why != NULL)
                 info.modules_dropped++;
             else if (boot_module_add(info.modules, &info.module_count, &info.modules_dropped,
@@ -540,8 +587,10 @@ const char *boot_info_collect(void)
      * revisions gave a direct-map pointer. Accept either. */
     if (rsdp_request.response != NULL) {
         uint64_t address = (uint64_t)rsdp_request.response->address;
-        info.acpi_rsdp_physical = address >= info.hhdm_offset ? address - info.hhdm_offset
-                                                              : address;
+        info.acpi_rsdp_physical = table_address("the ACPI RSDP",
+                                                address >= info.hhdm_offset
+                                                    ? address - info.hhdm_offset : address,
+                                                RSDP_SIZE);
     }
 
     /* SMBIOS: physical addresses as for the RSDP (either form accepted). */
@@ -549,9 +598,13 @@ const char *boot_info_collect(void)
         uint64_t e32 = (uint64_t)smbios_request.response->entry_32;
         uint64_t e64 = (uint64_t)smbios_request.response->entry_64;
         if (e32 != 0)
-            info.smbios_entry32_physical = e32 >= info.hhdm_offset ? e32 - info.hhdm_offset : e32;
+            info.smbios_entry32_physical =
+                table_address("the SMBIOS entry point", e32 >= info.hhdm_offset
+                                  ? e32 - info.hhdm_offset : e32, SMBIOS32_SIZE);
         if (e64 != 0)
-            info.smbios_entry64_physical = e64 >= info.hhdm_offset ? e64 - info.hhdm_offset : e64;
+            info.smbios_entry64_physical =
+                table_address("the SMBIOS 3 entry point", e64 >= info.hhdm_offset
+                                  ? e64 - info.hhdm_offset : e64, SMBIOS64_SIZE);
     }
 
     /* --- optional: who started us (only shown in the boot log) --- */
