@@ -270,10 +270,27 @@ static void credit_locked(uint32_t bits, uint32_t *from)
     *from = add_capped(*from, bits);
 }
 
+/* What the last fold saw (under random_lock): with no event noted since,
+ * the slots hold what was folded already - folding them again would add
+ * nothing, credit nothing, and cost every random_bytes a hash (K887). */
+static uint64_t folded_event_count = UINT64_MAX, folded_event_eighths;
+static uint64_t event_folds;            /* times the slow path ran */
+
 /* The events since the last fold, into the pool and credited. */
 static void events_into_pool_locked(void)
 {
     uint64_t count = __atomic_load_n(&event_count, __ATOMIC_RELAXED);
+    uint64_t eighths = __atomic_load_n(&event_eighths, __ATOMIC_RELAXED);
+    /* The fast path. Both counts unchanged: no event began since (the
+     * count goes up first, random_note_event), and none earned credit
+     * (its eighths are added last). An event between its count and its
+     * slot's xor is folded with the next event, never lost; until then
+     * it was not credited either. */
+    if (count == folded_event_count && eighths == folded_event_eighths)
+        return;
+    folded_event_count = count;
+    folded_event_eighths = eighths;
+    event_folds++;
     uint64_t slots[EVENT_SLOTS];
     for (int i = 0; i < EVENT_SLOTS; i++)
         slots[i] = __atomic_load_n(&events[i], __ATOMIC_RELAXED);
@@ -281,7 +298,7 @@ static void events_into_pool_locked(void)
     blake2b_update(&pool, &count, sizeof count);
     /* Credit only what the events EARNED (random_note_event), in whole
      * bits; the fraction waits for the next fold. */
-    uint64_t earned = __atomic_load_n(&event_eighths, __ATOMIC_RELAXED) / 8;
+    uint64_t earned = eighths / 8;
     uint64_t fresh = earned - event_bits_credited;
     event_bits_credited = earned;
     credit_locked((uint32_t)(fresh > READY_BITS ? READY_BITS : fresh), &credited_input);
@@ -723,6 +740,7 @@ void random_get_stats(struct random_stats *out)
     out->jitter_runs = jitter_runs;
     out->jitter_bits = jitter_bits;
     out->events = __atomic_load_n(&event_count, __ATOMIC_RELAXED);
+    out->event_folds = event_folds;
     out->cpu_suspect = cpu_suspect;
     out->jitter_unhealthy = jitter_unhealthy;
     out->trust_cpu = trust_cpu;

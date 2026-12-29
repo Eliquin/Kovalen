@@ -160,6 +160,8 @@ struct random_stats {
     bool cpu_broken;                /* the repeated-value check tripped   */
     uint64_t jitter_runs, jitter_bits;  /* boot collections and their bits */
     uint64_t events;
+    uint64_t event_folds;           /* times new events were hashed into the
+                                     * pool (none new: skipped, K887)     */
     uint64_t cpu_suspect;           /* words of all zeros or all ones      */
     uint64_t jitter_unhealthy;      /* boot jitter samples refused by the
                                      * health tests                        */
