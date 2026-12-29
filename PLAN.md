@@ -1124,6 +1124,55 @@ needs. The order:
    software OpenGL...: what each needed from the system). The result is
    a list of what to take, each with its licence checked (section 7);
    their kernel and drivers are a different design, ideas only.
+   **The survey is written (docs/REDOX_SURVEY.md, 23 December 2026).** **Owner (23 December 2026):** GPL programs only as separate apps with their full source published; others' open-source games and emulators may be ported, credited to their creators in the app; winit (with softbuffer) first, then egui; the picks' order agreed; no NetSurf - a modern engine instead, one that can run sites such as YouTube.
+   Top 3 picks: SDL2 with a Kovalen backend (zlib), a Kovalen backend
+   for winit + softbuffer (Apache-2.0 / MIT) to carry egui and iced,
+   and NetSurf as the browser (GPL-2.0, so only as a separate app: the
+   owner decides). Five owner decisions are listed there.
+   **The display step (owner, 24 December 2026: "small enough, and
+   important"; K630).** Kovalen draws on the framebuffer the firmware
+   leaves at boot, in that one mode. A mode-setting driver for the
+   Legion's Comet Lake iGPU: list the panel's and outside screens'
+   modes (EDID over the GPU's DDC/AUX), change resolution and refresh
+   rate, outside screens over HDMI and USB-C/DisplayPort, and page
+   flips at vertical blank (no tearing). Display only: no 3D, no GPU
+   drawing - everything is still drawn by the processor. Models:
+   Redox's `ihdgd` (MIT, 4,839 lines; Comet Lake ids marked Kaby
+   Lake-compatible, docs/REDOX_SURVEY.md) - ideas and, being MIT, parts
+   with credit - and Intel's Comet Lake / Kaby Lake graphics PRMs as the
+   source of truth; Linux's i915 read for behaviour only, never copied.
+   Sits next to the backlight (K198, src/drivers/backlight.c). Rules: the
+   firmware's mode stays the fallback when anything fails or the GPU is
+   not one we know; hostile EDID is checked and fuzzed; a mode change
+   the screen doesn't take is undone by itself after a time-out unless
+   the person keeps it (Settings > Display, as Windows does); the
+   desktop's frame and kui follow the new size and scale. Tests: KTESTs
+   on a fake register file, an EDID fuzzer, QEMU for the fallback paths;
+   the real driver is done only when the owner has checked it on the
+   Legion (internal panel, an HDMI screen, a USB-C screen; hybrid and
+   dGPU-only modes).
+   **SDL2 and a NES emulator (owner, 24 December 2026; K631).** SDL2
+   (zlib) with a Kovalen backend - video on our window protocol drawn
+   in software, keyboard, mouse and game controllers, sound on
+   `audio_stream_*`, timers and threads from musl - modelled on Redox's
+   Orbital driver (docs/REDOX_SURVEY.md); SDL2 is fetched and pinned by
+   SHA-256 and shipped only inside apps. Its first user is a NES
+   emulator (the owner's choice), as a `.kapp` in Kovalen-apps: a
+   maintained emulator under a permissive licence, chosen when the step
+   starts with its licence checked (candidates: TetaNES's core, Rust,
+   MIT/Apache-2.0, under our own frontend; a GPL one only as a separate
+   app with its full source published), credited to its creators in
+   its About box. No game files ship with it: the person brings their
+   own (from a USB stick: Kovalen reads FAT and exFAT); free homebrew
+   games may be used for its tests, where their licence allows.
+   ROM files are hostile input: checked (iNES/NES 2.0 header, sizes,
+   mappers it doesn't know refused with a clear message) and fuzzed.
+   Tests: SDL2's own test programs on Kovalen, the emulator's
+   `--selftest` (a homebrew test ROM's frames against golden images,
+   sound buffers, input), save states that survive a power cut; the
+   owner checks it on the Legion with a USB game controller and the
+   keyboard. Order: after the WordCraft groundwork, beside the egui
+   work (K610).
 3. **`wordcraft-cli`**: .docx to PDF, PNG and text, and inspecting
    documents - the proof that the engine runs here.
 4. **An egui backend for Kovalen**: our window protocol's input in,
@@ -4350,6 +4399,8 @@ confirming.
 | K840 | TLB shootdowns are one per page or range, synchronous, with no batching across an unmap of many ranges, no per-CPU queues and no PCID (every address-space switch flushes the TLB). Batch, queue, and use PCID where the CPU has it. Owner (28 December 2026): with the arch audit, measured on the Legion | audit performance | closed (staleness sweep, 29 December 2026): the same item as K875 |
 | K750 | ~~A double-click on a Task Manager heading's edge gives the column its usual width (K538); Windows fits it to the widest cell shown. Fitting needs each column's cell text measured over the rows in view (processes.c's cell_text per row and the theme's font), as Search's content_width does~~ Fixed (25 December 2026, wip/menus): `processes_fit_width` measures the heading and each row's cell (the Name column with its indent and icon) over up to 512 rows, clamped to the column's limits; a double-click on an edge fits the column. Task Manager's self-test checks the fitted width. | TK7 (K538) | fixed |
 | K751 | Programs run as administrator from the root dialog write as root. Root Files, Settings and Disks are interactive root tools the owner allowed knowingly (25 December 2026): the root-task mark limits what they may START (K539 final review), not what they may change, so a person who knows root's password can edit any file root may (bootfs stays read-only; NVMe stays gated). A known property, not a bug. The idea for later: a "protected system files" rule - system configuration and service files (/config's system domains, accounts, the firewall file, boot settings) changed only through their own tools or a second, explicit confirmation, even as root, with each change in the security log | K539 | open (a known property; owner to decide the rule) |
+| K630 | The display step: a Comet Lake mode-setting driver (resolutions, refresh rates, outside screens over HDMI and USB-C/DisplayPort, page flips at vertical blank), the firmware's mode kept as the fallback, EDID treated as hostile (fuzzer), Settings > Display with a self-undoing mode change; display only, no 3D. Plan in the Rust/Redox steps ("The display step"); models: Redox's `ihdgd` (MIT) and Intel's PRMs | Display | planned (owner, 24 December 2026) |
+| K631 | SDL2 with a Kovalen backend (video in software, input and game controllers, sound), then a NES emulator as a `.kapp` in Kovalen-apps (permissive licence, credited; no game files shipped; ROMs fuzzed). Plan in the Rust/Redox steps ("SDL2 and a NES emulator") | Ports | planned (owner, 24 December 2026) |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |
