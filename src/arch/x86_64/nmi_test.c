@@ -44,3 +44,19 @@ KTEST(an_nmi_during_a_panic_stops_only_the_other_cpus)
     KCHECK(panic_owner_is(PANIC_OWNER_EARLY, 1));   /* before the APIC: one CPU */
     KCHECK(panic_owner_is(PANIC_OWNER_EARLY, 9));
 }
+
+/* Port 0x61 names a hardware error only for a status bit whose NMI is
+ * enabled: SERR (bit 7) while bit 2 is clear, IOCHK (bit 6) while bit 3
+ * is clear. A latched bit with its NMI disabled made every harmless NMI
+ * fatal (review of audit 3). Bits 4 and 5 (refresh, PIT 2) mean nothing. */
+KTEST(an_nmi_is_a_hardware_error_only_when_its_cause_is_enabled)
+{
+    KCHECK(!idt_nmi_reason_is_error(0x00));
+    KCHECK(!idt_nmi_reason_is_error(0x30));
+    KCHECK(idt_nmi_reason_is_error(0x80));
+    KCHECK(!idt_nmi_reason_is_error(0x80 | 0x04));
+    KCHECK(idt_nmi_reason_is_error(0x40));
+    KCHECK(!idt_nmi_reason_is_error(0x40 | 0x08));
+    KCHECK(idt_nmi_reason_is_error(0x40 | 0x04));   /* IOCHK on, SERR's off */
+}
+

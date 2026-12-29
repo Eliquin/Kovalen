@@ -526,8 +526,6 @@ bool watchdog_running(void)
     return __atomic_load_n(&thread_running, __ATOMIC_ACQUIRE);
 }
 
-/* What the HPET NMI watchdog found since the last round (K371): an event
- * (round_lock held). */
 /* NMIs let go unclaimed (idt.c): said when new ones came. */
 static void check_unclaimed_nmis(void)
 {
@@ -540,6 +538,8 @@ static void check_unclaimed_nmis(void)
     }
 }
 
+/* What the HPET NMI watchdog found since the last round (K371): an event
+ * (round_lock held). */
 static void check_hpet_nmi(void)
 {
     struct hpet_nmi_finding f;

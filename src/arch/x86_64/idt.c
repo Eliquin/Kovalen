@@ -449,17 +449,44 @@ uint64_t idt_unclaimed_nmis(void)
     return __atomic_load_n(&unclaimed_nmis, __ATOMIC_RELAXED);
 }
 
+/* More unclaimed NMIs than this between two rounds of the watchdog
+ * thread is a flood (a stuck source, a device writing NMI messages): fatal,
+ * not a silent hang of the CPU it starves (review of audit 3). A round is
+ * about a second; a real system sees a handful in a boot. */
+#define NMI_FLOOD_LIMIT 10000
+static uint64_t flood_round, flood_count;
+
 /* An NMI no handler claimed: harmless unless the chipset's NMI status
  * (port 0x61, the legacy "NMI status and control" register every PCH
- * keeps) says a bus error (SERR#, bit 7) or an I/O channel check
- * (IOCHK#, bit 6) raised it - those stay fatal, as hardware errors. */
+ * keeps) says a bus error (SERR#, bit 7, routed to NMI when bit 2 is 0)
+ * or an I/O channel check (IOCHK#, bit 6, when bit 3 is 0) raised it -
+ * those stay fatal, as hardware errors. A status bit whose NMI is
+ * disabled is a latched note, not this NMI's cause (review of audit 3). */
+bool idt_nmi_reason_is_error(uint8_t reason)
+{
+    bool serr = (reason & 0x80) && !(reason & 0x04);
+    bool iochk = (reason & 0x40) && !(reason & 0x08);
+    return serr || iochk;
+}
+
 static bool nmi_unclaimed_is_harmless(void)
 {
-    if (inb(0x61) & 0xC0)
+    if (idt_nmi_reason_is_error(inb(0x61)))
+        return false;
+    /* Counted per watchdog round (an atomic read; several CPUs may race
+     * on the two words, which only blurs the count a little). */
+    uint64_t round = watchdog_rounds();
+    if (__atomic_load_n(&flood_round, __ATOMIC_RELAXED) != round) {
+        __atomic_store_n(&flood_round, round, __ATOMIC_RELAXED);
+        __atomic_store_n(&flood_count, 0, __ATOMIC_RELAXED);
+    }
+    if (__atomic_add_fetch(&flood_count, 1, __ATOMIC_RELAXED) > NMI_FLOOD_LIMIT)
         return false;
     __atomic_add_fetch(&unclaimed_nmis, 1, __ATOMIC_RELAXED);
     return true;
 }
+
+
 
 /*
  * Called from interrupts.asm for EVERY interrupt.
@@ -479,8 +506,10 @@ void interrupt_handler(struct interrupt_frame *frame)
         /* A panic on another CPU stops this one with an NMI (smp.c): halt
          * here, quietly - the report is being printed over there. On the
          * CPU printing it, an NMI (the HPET watchdog's, once a second) is
-         * ignored: halting there cut the report off (audit 3). Not
-         * answering the HPET's leaves it unarmed, so no more come. */
+         * ignored: halting there cut the report off (audit 3). The HPET's
+         * is not answered, so it isn't re-armed (its 32-bit comparator
+         * matches again only when the counter wraps, minutes later, and
+         * that one is ignored too). */
         if (n == EXCEPTION_NMI && panic_in_progress()) {
             if (panic_here())
                 return;

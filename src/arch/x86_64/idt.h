@@ -84,6 +84,9 @@ void irq_unregister_shared(int irq, shared_irq_handler_t handler, void *context)
 bool in_interrupt(void);
 /* How many NMIs no handler claimed and were let go (the watchdog says). */
 uint64_t idt_unclaimed_nmis(void);
+/* Does port 0x61's value name a hardware error as an NMI's cause (SERR or
+ * IOCHK, each only while its NMI is enabled)? */
+bool idt_nmi_reason_is_error(uint8_t reason);
 
 /* Interrupts delivered on each legacy line (IRQ 0-15) since boot, spurious
  * ones, and which lines have a handler (bit = line). Read-only. */

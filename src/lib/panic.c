@@ -31,7 +31,13 @@ bool panic_in_progress(void)
 
 static uint32_t this_cpu_as_owner(void)
 {
-    return lapic_ready() ? lapic_id() + 1 : PANIC_OWNER_EARLY;
+    if (!lapic_ready())
+        return PANIC_OWNER_EARLY;
+    uint32_t id = lapic_id();
+    /* 0xFFFFFFFF is x2APIC's broadcast id, never a CPU's; 0xFFFFFFFE
+     * would read as PANIC_OWNER_EARLY. Neither is real: such a reading is
+     * as good as none (review of audit 3). */
+    return id < 0xFFFFFFFEu ? id + 1 : PANIC_OWNER_EARLY;
 }
 
 bool panic_owner_is(uint32_t owner, uint32_t me)
@@ -48,6 +54,10 @@ bool panic_here(void)
 bool panic_begin(void)
 {
     interrupts_disable();
+    /* A crash while handling a crash: stop, touching nothing - not even
+     * the local APIC, which might be what faulted (review of audit 3). */
+    if (panic_in_progress())
+        return false;
     /* Atomically claim the panic and see if it was already claimed. */
     uint32_t nobody = 0;
     if (!__atomic_compare_exchange_n(&panic_owner, &nobody, this_cpu_as_owner(), false,
