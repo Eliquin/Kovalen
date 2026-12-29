@@ -33,7 +33,7 @@
  * nothing is dropped without a trace. A path too long for a subject is
  * named by its end ("path:/…/build/tool"). A sender that ended before it
  * could be asked about can't be named: its notification is shown (the
- * `notify` command ends at once) and not counted (PLAN.md K884). The
+ * `notify` command ends at once) and not counted (PLAN.md K897). The
  * desktop's own notifications (drives, the battery) come from no program
  * and are never switched off.
  */

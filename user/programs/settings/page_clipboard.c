@@ -24,7 +24,7 @@
  * Big pictures (over 4 MB in all) are copied and pasted as always but
  * not kept; everything kept together stays under 64 MB, the oldest
  * unpinned items going first. Pins are kept in memory: a restart forgets
- * them (PLAN.md K883).
+ * them (PLAN.md K896).
  */
 #include "settingsapp.h"
 #include "clipboard.h"

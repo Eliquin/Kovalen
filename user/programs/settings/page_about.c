@@ -38,7 +38,7 @@
  *                     hero, in Copy Details and in the desktop's About
  *                     box. It is the account's, as /config is: a name for
  *                     the whole computer (the login screen, the network)
- *                     needs a root-owned store (PLAN.md K885)
+ *                     needs a root-owned store (PLAN.md K898)
  *
  *   third-party       /res/licenses/INDEX.txt (tools/make_licenses.sh, PLAN.md
  *   licences          K259), read on each visit: one row per part, its

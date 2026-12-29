@@ -24,7 +24,7 @@
  *
  * Web and e-mail links are not here: nothing on Kovalen opens a link yet
  * (no browser, no e-mail app), and a setting nothing reads would be a
- * fake (PLAN.md K880).
+ * fake (PLAN.md K893).
  */
 #include "settingsapp.h"
 #include "fileops/fileops.h"

@@ -62,7 +62,7 @@ Privacy & Security.
   `defaultapps` domain, `[open]`; read by Files, the desktop, the Run
   box and both Open with menus (`open_command_for`, fileops); a choice
   that no longer passes falls back to the built-in app and says so. Reset
-  puts every type back. Links: K880. Rules: `user/fileops/default_apps*`.
+  puts every type back. Links: K893. Rules: `user/fileops/default_apps*`.
 - **Trash** (`storage/trash`, person-only): the space and item count
   (walked in steps, links not followed, "at least" past 1 000 000
   entries), Open Trash (Files), Empty Trash after a question (transferk
@@ -88,9 +88,9 @@ Privacy & Security.
 - **About**: the Kovalen name (`[about] name`, system domain; the rule
   is system_name_check: 32 bytes, no control, invisible or bidi
   characters, none of `< > " / \ |`), shown in About's hero, in Copy
-  Details and in the desktop's About box; it is the account's (K885).
+  Details and in the desktop's About box; it is the account's (K898).
   **Software > Installed**: when Keep files set the stick up (the
-  encrypted volume's creation time), else "Not recorded" (K886).
+  encrypted volume's creation time), else "Not recorded" (K899).
 - **The sidebar's sub-pages** (the owner's choice, 29 December 2026: D's
   bar with E's dots): an expanded section's sub-pages hang from a thin
   accent bar at the parent icon's centre line; each has a small dot
