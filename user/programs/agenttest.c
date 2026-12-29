@@ -20,6 +20,13 @@
  *                                         receive's check and install):
  *                                         0 taken away, 3 refused at the
  *                                         receive, 1 after 20 s
+ *   agenttest accepthold PORT             listen on 127.0.0.1:PORT, accept
+ *                                         one connection and hold it as
+ *                                         hold does (K889: a revocation
+ *                                         between accept's check and the
+ *                                         handle's install): 0 taken
+ *                                         away, 3 refused at the accept,
+ *                                         1 after 20 s, 2 error
  *   agenttest map FILE                    map FILE (private, read-only),
  *                                         close its handle, read the
  *                                         mapping once, then wait until
@@ -301,6 +308,29 @@ static int parkhold(const char *file)
     return 1;
 }
 
+static int accepthold(uint16_t port)
+{
+    int l = socket_create(SOCKET_STREAM, 0);
+    if (l < 0 || socket_bind(l, 0x7F000001u, port) < 0 || socket_listen(l, 4) < 0) {
+        printf("agenttest accepthold: can't listen on port %u (%d)\n", port, l);
+        return 2;
+    }
+    int c = socket_accept(l, NULL);
+    if (c == -EACCES)
+        return 3;                       /* refused at the accept */
+    if (c < 0) {
+        printf("agenttest accepthold: accept: %s\n", error_name(c));
+        return 2;
+    }
+    struct socket_address a;
+    for (int i = 0; i < 2000; i++) {
+        if (socket_name(c, true, &a) == -EBADF)
+            return 0;                   /* taken away */
+        sleep_ms(10);
+    }
+    return 1;
+}
+
 static int map(const char *file)
 {
     int h = file_open(file, FILE_READ);
@@ -394,7 +424,9 @@ int main(int argc, char **argv)
         return parkhold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "park") == 0)
         return park(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "accepthold") == 0)
+        return accepthold((uint16_t)number(argv[2]));
     printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE | "
-           "park FILE | port UID\n");
+           "park FILE | parkhold FILE | accepthold PORT | port UID\n");
     return 2;
 }

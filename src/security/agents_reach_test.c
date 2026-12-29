@@ -23,6 +23,12 @@
  *   security_service_results_are_range_checked
  *   agent_programs_start_no_higher_than_normal       K859
  *   an_account_cannot_fill_the_process_table         K861
+ *   agent_accept_revoked_before_its_install_is_not_kept  the review's points:
+ *   agent_accepted_connection_ends_with_its_grant      SOCKET_ACCEPT's window,
+ *   agent_revocation_judges_a_file_by_its_handles_rights  the closing's
+ *   root_must_change_is_told_only_to_who_may_know      judgement, LOGIN_INFO,
+ *   an_agent_cannot_fill_its_persons_share             one agent's share, a
+ *   no_agent_is_made_for_an_account_being_deleted      create after the scan
  */
 #include "test/ktest.h"
 #include "security/agents.h"
@@ -281,13 +287,15 @@ KTEST(agent_records_say_the_rule_and_the_boot)
     r.result = -EACCES;
     r.rule = AGENT_RULE_FOLDER_READ_ONLY;
     strlcpy(r.detail, "refused: its grant here is read-only", sizeof r.detail);
+    /* The tag is made once, with no lock held (agent_create; the review:
+     * not from agent_record_format under agents_lock). */
+    uint64_t tag = agents_boot_tag();
     char line[512];
     size_t n = agent_record_format(&r, "ktreach", line, sizeof line);
     KCHECK(n > 0 && line[n - 1] == '\n');
     KCHECK(strstr(line, " v2 boot=") != NULL);
     KCHECK(strstr(line, " rule=folder-read-only ") != NULL);
     /* The boot's tag: fixed for the boot, never 0, in every line. */
-    uint64_t tag = agents_boot_tag();
     KCHECK(tag != 0);
     KCHECK_EQ(agents_boot_tag(), tag);
     char hex[24];
@@ -313,6 +321,38 @@ KTEST(agent_reason_refuses_what_a_person_cant_see)
     KCHECK(!agent_reason_ok("\xEF\xBB\xBF" "bom"));                    /* U+FEFF */
     KCHECK(!agent_reason_ok("arabic\xD8\x9Cmark"));                    /* U+061C */
     KCHECK(!agent_reason_ok("turn\xE2\x80\xAE" "around"));             /* U+202E */
+    /* Strict UTF-8 (the review): overlong forms hiding a newline or a
+     * U+202E, surrogates, past U+10FFFF, stray and missing continuations. */
+    KCHECK(!agent_reason_ok("over\xC0\x8Along"));                      /* overlong \n */
+    KCHECK(!agent_reason_ok("over\xC1\xBF"));                          /* overlong 7F */
+    KCHECK(!agent_reason_ok("over\xE0\x80\xAF"));                      /* overlong '/' */
+    KCHECK(!agent_reason_ok("over\xF0\x82\x80\xAE"));                  /* overlong 202E */
+    KCHECK(!agent_reason_ok("surrogate\xED\xA0\x80"));                 /* U+D800 */
+    KCHECK(!agent_reason_ok("big\xF4\x90\x80\x80"));                   /* U+110000 */
+    KCHECK(!agent_reason_ok("big\xF5\x80\x80\x80"));
+    KCHECK(!agent_reason_ok("stray\x80"));
+    KCHECK(!agent_reason_ok("cut\xE2\x82"));                            /* missing one */
+    KCHECK(!agent_reason_ok("cut\xE2\x82" "x"));
+    KCHECK(!agent_reason_ok("\xFF"));
+    /* Code points that show nothing (the review's list). */
+    KCHECK(!agent_reason_ok("soft\xC2\xADhyphen"));                     /* U+00AD */
+    KCHECK(!agent_reason_ok("cgj\xCD\x8F"));                            /* U+034F */
+    KCHECK(!agent_reason_ok("filler\xE1\x85\x9F"));                    /* U+115F */
+    KCHECK(!agent_reason_ok("filler\xE3\x85\xA4"));                    /* U+3164 */
+    KCHECK(!agent_reason_ok("mongolian\xE1\xA0\x8E"));                 /* U+180E */
+    KCHECK(!agent_reason_ok("invisible\xE2\x81\xA1times"));            /* U+2061 */
+    KCHECK(!agent_reason_ok("invisible\xE2\x81\xA4plus"));             /* U+2064 */
+    KCHECK(!agent_reason_ok("vs\xEF\xB8\x8F"));                        /* U+FE0F */
+    KCHECK(!agent_reason_ok("annot\xEF\xBF\xB9"));                     /* U+FFF9 */
+    KCHECK(!agent_reason_ok("annot\xEF\xBF\xBB"));                     /* U+FFFB */
+    KCHECK(!agent_reason_ok("nonchar\xEF\xBF\xBF"));                   /* U+FFFF */
+    KCHECK(!agent_reason_ok("tag\xF3\xA0\x80\x81"));                   /* U+E0001 */
+    KCHECK(!agent_reason_ok("tag\xF3\xA0\x81\xBF"));                   /* U+E007F */
+    KCHECK(!agent_reason_ok("vs\xF3\xA0\x84\x80"));                    /* U+E0100 */
+    /* Still taken: other scripts and emoji. */
+    KCHECK(agent_reason_ok("\xE6\x97\xA5\xE6\x9C\xAC \xD0\x9F\xD1\x80\xD0\xB8"));   /* 日本 При */
+    KCHECK(agent_reason_ok("ok \xF0\x9F\x98\x80"));                    /* U+1F600 */
+    KCHECK(agent_reason_ok("\xF4\x8F\xBF\xBD"));                       /* U+10FFFD */
 }
 
 KTEST(security_events_say_which_agent_acted)
@@ -584,4 +624,271 @@ KTEST(an_account_cannot_fill_the_process_table)
     kfree(held);
     process_account_use(UID_USER, &now, &threads);
     KCHECK_EQ(now, before);
+}
+
+/* ------------------------------------------- the fresh review's points -- */
+
+/* A program of agent `id` that only sleeps, to hold handles the test puts
+ * in its table (NULL: couldn't). */
+static struct process *sleeper(const struct fixture *f, uint32_t id)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = NULL;
+    if (process_spawn_agent("spin", argv, 2, NULL, "/", 0, &f->owner, NULL, NULL, NULL, id,
+                            &p) < 0)
+        return NULL;
+    return p;
+}
+
+static bool handle_holds(struct process *p, int h, struct kobject *expected)
+{
+    struct kobject *object;
+    uint32_t rights;
+    if (handle_get(&p->handles, h, KOBJECT_ANY, 0, &object, &rights) < 0)
+        return false;
+    bool same = object == expected;
+    kobject_put(object);
+    return same;
+}
+
+/* SOCKET_ACCEPT's window (review point 1): the peer is checked under
+ * inet_lock, a grant taken back before the handle is installed must not
+ * leave the agent the connection: refused at the accept (3) or closed
+ * (0); never kept (1). */
+KTEST(agent_accept_revoked_before_its_install_is_not_kept)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-acc", f.uid, UID_ROOT, &id), 0);
+    enum { PORT = 47211 };
+    char text[64];
+    ksnprintf(text, sizeof text, "net tcp to 127.0.0.1 port %u", PORT);
+    int64_t g = grant_text(id, text);
+    KCHECK(g > 0);
+    __atomic_store_n(&window_hooked, 0, __ATOMIC_RELEASE);
+    sock_test_agent_accept_hook(slow_window);
+    char port_text[8];
+    ksnprintf(port_text, sizeof port_text, "%u", PORT);
+    const char *argv[] = { "agenttest", "accepthold", port_text };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    struct sock *c = NULL;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &c), 0);
+    /* Until it listens: a refused connect is retried with a new socket. */
+    for (int i = 0; c != NULL && i < 200; i++) {
+        if (sock_connect(c, INET_LOOPBACK, PORT) == 0)
+            break;
+        sock_close(c);
+        c = NULL;
+        thread_sleep_ms(10);
+        if (sock_create(SOCKET_STREAM, &c) < 0)
+            c = NULL;
+    }
+    KCHECK(c != NULL);
+    for (int i = 0; i < 500 && __atomic_load_n(&window_hooked, __ATOMIC_ACQUIRE) == 0; i++)
+        thread_sleep_ms(10);
+    KCHECK_EQ(__atomic_load_n(&window_hooked, __ATOMIC_ACQUIRE), 1);
+    KCHECK_EQ(agent_revoke(id, (uint32_t)g, UID_ROOT), 0);     /* inside the window */
+    sock_test_agent_accept_hook(NULL);
+    if (p != NULL) {
+        int code = finish(p, 10000);
+        KCHECK(code == 3 || code == 0);
+    }
+    if (c != NULL)
+        sock_close(c);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* A connection an agent accepted was let in by a grant naming its own
+ * port; taking that grant back ends it (the revocation judges a socket by
+ * the peer's port or its own, as INCOMING does). */
+KTEST(agent_accepted_connection_ends_with_its_grant)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-acc2", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "net tcp to 127.0.0.2 port 1") > 0);     /* some network */
+    struct cred as = { f.uid, f.gid, id };
+    struct process *p = sleeper(&f, id);
+    KCHECK(p != NULL);
+    struct sock *l = NULL, *c = NULL, *child = NULL;
+    struct cred saved = cred_set_current(as);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
+    cred_set_current(saved);
+    if (l == NULL || p == NULL)
+        goto out;
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(l, INET_LOOPBACK, 0), 0);
+    KCHECK_EQ(sock_listen(l, 4), 0);
+    char text[64];
+    ksnprintf(text, sizeof text, "net tcp to 127.0.0.1 port %u", l->local_port);
+    int64_t g = grant_text(id, text);
+    KCHECK(g > 0);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &c), 0);
+    if (c != NULL)
+        KCHECK_EQ(sock_connect(c, INET_LOOPBACK, l->local_port), 0);
+    child = accept_as(&as, l, 2000);
+    KCHECK(child != NULL);
+    if (child == NULL)
+        goto out;
+    int h = handle_install(&p->handles, &child->object, RIGHT_READ | RIGHT_WRITE);
+    KCHECK(h >= 0);
+    KCHECK(handle_holds(p, h, &child->object));
+    KCHECK_EQ(agent_revoke(id, (uint32_t)g, UID_ROOT), 0);
+    KCHECK(!handle_holds(p, h, &child->object));
+    if (h >= 0) {
+        /* The handle's closing (the revocation's, or the program's end)
+         * closes the connection; only our reference is left to drop. */
+        kobject_put(&child->object);
+        child = NULL;
+    }
+out:
+    if (child != NULL)
+        sock_close(child);
+    if (c != NULL)
+        sock_close(c);
+    if (l != NULL)
+        sock_close(l);
+    if (p != NULL) {
+        process_kill(p);
+        finish(p, 5000);
+    }
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* The revocation's closing judges a file by what the handle may do, as
+ * the receive check does (review point 7): a file opened for writing but
+ * held read-only stays under a read grant when the write grant goes; the
+ * same file held with the write right is closed. */
+KTEST(agent_revocation_judges_a_file_by_its_handles_rights)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-rights", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "read " ROOT_DIR) > 0);
+    int64_t w = grant_text(id, "write " IN);
+    KCHECK(w > 0);
+    struct process *p = sleeper(&f, id);
+    KCHECK(p != NULL);
+    struct cred saved = cred_set_current(f.owner);
+    struct vfs_file *file = NULL;
+    KCHECK_EQ(vfs_open(IN "/a", FILE_READ | FILE_WRITE, &file), 0);
+    cred_set_current(saved);
+    if (p != NULL && file != NULL) {
+        int reader = handle_install(&p->handles, &file->object, RIGHT_READ);
+        int writer = handle_install(&p->handles, &file->object, RIGHT_READ | RIGHT_WRITE);
+        KCHECK(reader >= 0 && writer >= 0);
+        KCHECK_EQ(agent_revoke(id, (uint32_t)w, UID_ROOT), 0);
+        KCHECK(handle_holds(p, reader, &file->object));
+        KCHECK(!handle_holds(p, writer, &file->object));
+    }
+    if (file != NULL)
+        vfs_close(file);
+    if (p != NULL) {
+        process_kill(p);
+        finish(p, 5000);
+    }
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* LOGIN_INFO (review point 3): MUST_CHANGE tells what DEFAULT_ROOT does
+ * (the store sets both for root on its built-in password), so it goes to
+ * the same callers only. */
+KTEST(root_must_change_is_told_only_to_who_may_know)
+{
+    struct cred root = CRED_ROOT;
+    uint32_t told = session_login_flags(&root, 0);
+    KCHECK_EQ((told & LOGIN_FLAG_MUST_CHANGE) != 0, account_must_change_password("root"));
+    KCHECK_EQ((told & LOGIN_FLAG_DEFAULT_ROOT) != 0, account_root_password_is_default());
+    struct cred root_agent = { UID_ROOT, GID_ROOT, 33 };
+    KCHECK_EQ(session_login_flags(&root_agent, 0) &
+              (LOGIN_FLAG_MUST_CHANGE | LOGIN_FLAG_DEFAULT_ROOT), 0u);
+    struct cred stranger = { 4000123, 4000123, 0 };
+    struct cred person;
+    if (!session_user(NULL, 0, &person) || person.uid != stranger.uid)
+        KCHECK_EQ(session_login_flags(&stranger, 0) &
+                  (LOGIN_FLAG_MUST_CHANGE | LOGIN_FLAG_DEFAULT_ROOT), 0u);
+    /* Root on its built-in password (the store marks it both ways): told
+     * to who may know, to nobody else - whatever this image's root is. */
+    KCHECK_EQ(session_login_root_flags(true, true, true),
+              LOGIN_FLAG_DEFAULT_ROOT | LOGIN_FLAG_MUST_CHANGE);
+    KCHECK_EQ(session_login_root_flags(false, true, true), 0u);
+    KCHECK_EQ(session_login_root_flags(false, false, true), 0u);
+}
+
+/* One agent can't take its person's whole share (review point 4): it
+ * stops at AGENT_PROCESS_MAX, and the person can still start programs. */
+KTEST(an_agent_cannot_fill_its_persons_share)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-many", f.uid, UID_ROOT, &id), 0);
+    enum { TRIES = AGENT_PROCESS_MAX + 4 };
+    struct process **held = kzalloc(sizeof *held * TRIES);
+    KCHECK(held != NULL);
+    if (held == NULL)
+        return;
+    size_t started = 0;
+    int err = 0;
+    const char *argv[] = { "spin", "sleep" };
+    while (started < TRIES) {
+        err = process_spawn_agent("spin", argv, 2, NULL, "/", 0, &f.owner, NULL, NULL, NULL, id,
+                                  &held[started]);
+        if (err < 0)
+            break;
+        started++;
+    }
+    KCHECK_EQ(err, -EAGAIN);
+    KCHECK_EQ(started, (size_t)AGENT_PROCESS_MAX);
+    uint32_t processes = 0, threads = 0;
+    process_agent_use(id, &processes, &threads);
+    KCHECK_EQ(processes, (uint32_t)AGENT_PROCESS_MAX);
+    /* Its person is not locked out. */
+    struct process *mine = NULL;
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, &mine), 0);
+    if (mine != NULL) {
+        process_put(mine);
+        process_kill(mine);
+        finish(mine, 5000);
+    }
+    for (size_t i = 0; i < started; i++) {
+        process_kill(held[i]);
+        finish(held[i], 5000);
+    }
+    kfree(held);
+    process_agent_use(id, &processes, &threads);
+    KCHECK_EQ(processes, 0u);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* An AGENT_CREATE landing after account_delete's scan for its agents
+ * (review point 6): the account is marked gone before the scan, under the
+ * lock agent_create looks under, so it is refused - even while the
+ * account directory still lists the uid. A new account with the uid
+ * clears the mark. */
+KTEST(no_agent_is_made_for_an_account_being_deleted)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    /* The scan has run; the directory (accountk's) still lists it. */
+    KCHECK_EQ(agents_owner_gone(f.uid, UID_ROOT), 0u);
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-late", f.uid, UID_ROOT, &id), -EINVAL);
+    if (id != 0)
+        agent_remove(id, UID_ROOT);
+    agents_owner_new(f.uid);                    /* as account_create does */
+    id = 0;
+    KCHECK_EQ(agent_create("ktreach-late", f.uid, UID_ROOT, &id), 0);
+    if (id != 0)
+        KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
 }

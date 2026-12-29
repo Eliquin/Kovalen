@@ -49,7 +49,25 @@ itself. The kernel checks this, not the `agents` program.
 **An agent ends with its person (K889).** When its owner's account is
 deleted, its agents are stopped and removed (`agents_owner_gone`, from
 `account_delete`): an agent acts for one person only, and the uid may be
-given to someone else later. Their log files stay.
+given to someone else later. Their log files stay. The uid is marked
+gone before the agents are looked for, under the lock `agent_create`
+checks the account under, so an AGENT_CREATE racing the deletion is
+either found and removed or refused (`-EINVAL`); a new account given the
+uid clears the mark.
+
+**One agent can't take its person's room (K861, K889 review).** A
+person's account holds at most 128 processes and 1024 threads (the last
+32 and 256 of the machine stay for root and the services); within that,
+one agent's programs at most 32 processes and 256 threads
+(`AGENT_PROCESS_MAX`, `-EAGAIN` past it), so a looping agent leaves its
+person room for the desktop, the session and their restarts.
+
+**A reason it gives** (AGENT_ASK) must be well-formed UTF-8, decoded
+strictly (no overlong forms, surrogates, nothing past U+10FFFF), with no
+character a person can't see as written: controls, line separators,
+characters that show nothing (zero widths, soft hyphen, fillers,
+variation selectors, tags, invisible operators, the BOM), the marks that
+turn text around, and the noncharacters (`agent_reason_ok`, abi/agent.h).
 
 **Its programs start no higher than NORMAL (K859)**, even when a service
 running higher starts one for it, and an agent's "lower only" priority
@@ -278,11 +296,17 @@ nothing maps. Each closing and unmapping is a record.
 
 **No handle slips past a revocation (K889).** The closing scans each of
 the agent's programs under its `agent_map_lock`; FILE_OPEN,
-FILE_BENEATH's open and PORT_RECEIVE install their handle under the same
-lock. A receive checks and installs in one step; an open, which can
-wait on a disk, notes the agent's revocation count before it opens and,
-under the lock, looks at the file again if a grant was taken back in
-between (`agent_open_recheck`): refused unless the grants left cover it.
+FILE_BENEATH's open, SOCKET_ACCEPT and PORT_RECEIVE install their handle
+under the same lock. A receive checks and installs in one step; an open,
+which can wait on a disk, and an accept, which can wait for a caller,
+note the agent's revocation count first and, under the lock, look again
+if a grant was taken back in between (`agent_open_recheck`; for an
+accept the peer, as INCOMING judges it): refused unless the grants left
+cover it (an accepted connection is reset, the call says `-EACCES`).
+The closing judges a connection as INCOMING does - by the peer's port or
+its own - so taking back the grant that let a caller in ends the
+connection; and a file by what its handle may do (the write right and a
+file open for writing both needed), as the receive check does.
 
 **Handles an agent may receive** (PORT_RECEIVE, K889): an allow list -
 shared memory, ports and pipes (nothing a grant names), a file its

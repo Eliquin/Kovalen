@@ -317,6 +317,9 @@ struct sock {
  * (timeouts, non-blocking). */
 int  sock_create(uint32_t type, struct sock **out);
 void sock_close(struct sock *s);                /* the creator's reference */
+/* Tests only (agents_reach_test.c): called in SOCKET_ACCEPT between the
+ * agent check and the install, with agent_map_lock held. NULL: none. */
+void sock_test_agent_accept_hook(void (*hook)(void));
 int  sock_bind(struct sock *s, uint32_t address, uint16_t port);
 int  sock_listen(struct sock *s, uint32_t backlog);
 int  sock_accept(struct sock *s, struct sock **out);

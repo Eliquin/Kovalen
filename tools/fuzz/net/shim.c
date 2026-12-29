@@ -303,6 +303,11 @@ void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, u
 bool agent_net_incoming_ok(uint32_t agent, uint8_t adapter, uint8_t protocol, uint32_t peer,
                            uint16_t peer_port, uint16_t local_port)
 { (void)agent; (void)adapter; (void)protocol; (void)peer; (void)peer_port; (void)local_port; return true; }
+uint64_t agent_revocations(uint32_t agent) { (void)agent; return 0; }
+/* SOCKET_ACCEPT's agent path takes the program's agent_map_lock (K889);
+ * the fuzzer runs on one thread and is no agent, so these only link. */
+void mutex_lock(struct mutex *m) { (void)m; }
+void mutex_unlock(struct mutex *m) { (void)m; }
 void agent_net_incoming_refused(uint32_t agent, uint8_t protocol, uint32_t peer,
                                 uint16_t peer_port, uint16_t local_port, uint32_t count)
 { (void)agent; (void)protocol; (void)peer; (void)peer_port; (void)local_port; (void)count; }

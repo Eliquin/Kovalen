@@ -376,6 +376,15 @@ static bool file_covered_locked(struct agent *a, const struct filesystem *fs, ui
  * resource group - is never an agent's: refused, recorded. */
 static int file_check_now(uint32_t id, struct vfs_file *f, bool write, const char *detail);
 
+/* May a handle with `rights` on `f` write to it? Both must say so: the
+ * handle's right (what was sent, K889) and the file's open mode (vfs_write
+ * refuses a file not open for writing whatever the handle says). The
+ * receive check and the revocation's closing judge a file the same way. */
+static bool file_handle_writes(const struct vfs_file *f, uint32_t rights)
+{
+    return (rights & RIGHT_WRITE) != 0 && (f->flags & (FILE_WRITE | FILE_APPEND)) != 0;
+}
+
 int agent_received_handle_check(uint32_t id, struct kobject *object, uint32_t rights)
 {
     struct cred c = cred_current();
@@ -411,7 +420,8 @@ int agent_received_handle_check(uint32_t id, struct kobject *object, uint32_t ri
                c.uid, target, "refused: a kind of handle agents never hold");
         return -EACCES;
     }
-    return file_check_now(id, vfs_file_from_object(object), (rights & RIGHT_WRITE) != 0,
+    struct vfs_file *f = vfs_file_from_object(object);
+    return file_check_now(id, f, file_handle_writes(f, rights),
                           "refused: a received handle no grant covers");
 }
 
@@ -892,17 +902,26 @@ static bool taken_net(const struct close_pass *pass, uint8_t protocol, uint32_t 
     return false;
 }
 
+/* A connection is judged as INCOMING judges a peer (K889 review): by the
+ * peer's port or by its own port - a connection it accepted on port 8080
+ * was let in by a grant naming 8080, not the caller's passing port, and
+ * taking that grant back must end it. */
 static bool socket_covered(const struct close_pass *pass, struct sock *s, bool any_network)
 {
     uint32_t remote = __atomic_load_n(&s->remote_address, __ATOMIC_RELAXED);
     uint16_t port = __atomic_load_n(&s->remote_port, __ATOMIC_RELAXED);
+    uint16_t local = __atomic_load_n(&s->local_port, __ATOMIC_RELAXED);
     uint8_t protocol = s->type == SOCKET_STREAM ? NET_FW_PROTO_TCP : NET_FW_PROTO_UDP;
-    if (!taken_net(pass, protocol, remote, port, remote != 0))
+    bool connected = remote != 0;
+    if (!taken_net(pass, protocol, remote, port, connected) &&
+        !(connected && taken_net(pass, protocol, remote, local, true)))
         return true;                    /* not the taken grant's doing */
-    if (remote == 0)
+    if (!connected)
         return any_network;             /* unconnected: each send is checked */
     return net_granted(pass->id, protocol, remote, port, false) ||
-           firewall_agent_allowed(s->fw_adapter, pass->name, protocol, remote, port);
+           net_granted(pass->id, protocol, remote, local, false) ||
+           firewall_agent_allowed(s->fw_adapter, pass->name, protocol, remote, port) ||
+           firewall_agent_allowed(s->fw_adapter, pass->name, protocol, remote, local);
 }
 
 /*
@@ -999,7 +1018,11 @@ static void close_in(struct process *p, void *arg)
             struct vfs_file *f = vfs_file_from_object(object);
             char relative[FILE_PATH_MAX];
             uint64_t serial;
-            bool write = (f->flags & (FILE_WRITE | FILE_APPEND | FILE_TRUNCATE)) != 0;
+            /* Judged as the receive check judges it (K889 review): by
+             * what this handle may do, not only by the file's mode - a
+             * file opened for writing but sent read-only stays under a
+             * read grant. */
+            bool write = file_handle_writes(f, rights);
             /* Where it is now; a file whose place can't be told (its
              * volume gone or mounted over) is closed: fail closed. */
             if (vfs_file_place(f, relative, &serial) < 0) {
@@ -1043,6 +1066,25 @@ static size_t close_uncovered(uint32_t id, struct close_pass *pass)
 
 /* --------------------------------------------------------- the registry -- */
 
+/*
+ * Accounts deleted lately (K889 review), under control_mutex: no agent is
+ * made for one, even while the account directory still lists it (accountk
+ * publishes it again on its own). A uid given to a new account leaves the
+ * list (agents_owner_new). The oldest falls out after OWNERS_GONE_KEPT
+ * deletes - long after the directory has dropped it.
+ */
+#define OWNERS_GONE_KEPT 16
+static uint32_t owners_gone[OWNERS_GONE_KEPT];
+static size_t   owners_gone_next;
+
+static bool owner_gone_locked(uint32_t owner)
+{
+    for (size_t i = 0; i < OWNERS_GONE_KEPT; i++)
+        if (owners_gone[i] == owner)
+            return true;
+    return false;
+}
+
 static bool may_own(uint32_t uid)
 {
     return uid >= ACCOUNT_SVC_PEOPLE_FIRST && uid <= ACCOUNT_SVC_PEOPLE_LAST;
@@ -1070,9 +1112,7 @@ int agent_create(const char *name, uint32_t owner, uint32_t by, uint32_t *id_out
 {
     if (name == NULL || !agent_name_ok(name) || !may_own(owner))
         return -EINVAL;
-    struct account_entry account;
-    if (!account_by_uid(owner, &account))
-        return -EINVAL;
+    (void)agents_boot_tag();            /* made here, no lock held (its records' tag) */
     struct agent *fresh = kzalloc(sizeof *fresh);
     if (fresh == NULL)
         return -ENOMEM;
@@ -1080,6 +1120,16 @@ int agent_create(const char *name, uint32_t owner, uint32_t by, uint32_t *id_out
     uint64_t up;
     int64_t when = clock_now(&up);
     mutex_lock(&control_mutex);
+    /* Its person's account must exist, looked at under control_mutex: an
+     * account being deleted is marked here (agents_owner_gone) before its
+     * agents are looked for, so a create either comes first - and its
+     * agent is found and removed - or is refused (K889 review). */
+    struct account_entry account;
+    if (owner_gone_locked(owner) || !account_by_uid(owner, &account)) {
+        mutex_unlock(&control_mutex);
+        kfree(fresh);
+        return -EINVAL;
+    }
     struct agent *gone = NULL;
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     int err = 0;
@@ -1624,8 +1674,26 @@ int agent_remove(uint32_t id, uint32_t by)
     return 0;
 }
 
+void agents_owner_new(uint32_t owner)
+{
+    mutex_lock(&control_mutex);
+    for (size_t i = 0; i < OWNERS_GONE_KEPT; i++)
+        if (owners_gone[i] == owner)
+            owners_gone[i] = 0;
+    mutex_unlock(&control_mutex);
+}
+
 size_t agents_owner_gone(uint32_t owner, uint32_t by)
 {
+    /* Marked first, under control_mutex (agent_create looks under it):
+     * from here no agent is made for it, and every one made before is in
+     * the registry for the scan below. */
+    mutex_lock(&control_mutex);
+    if (!owner_gone_locked(owner)) {
+        owners_gone[owners_gone_next] = owner;
+        owners_gone_next = (owners_gone_next + 1) % OWNERS_GONE_KEPT;
+    }
+    mutex_unlock(&control_mutex);
     uint32_t ids[AGENTS_MAX];
     size_t count = 0;
     uint64_t flags = spin_lock_irqsave(&agents_lock);
@@ -1773,10 +1841,13 @@ static void expiry_thread_start(void)
 
 /* ----------------------------------------------------- records to disk -- */
 
+/* 0 until the first agent is made (agent_create asks, with no lock
+ * held); then fixed for the boot. */
+static uint64_t boot_tag;
+
 uint64_t agents_boot_tag(void)
 {
-    static uint64_t tag;                /* 0 until the first asks; then fixed */
-    uint64_t t = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
+    uint64_t t = __atomic_load_n(&boot_tag, __ATOMIC_ACQUIRE);
     if (t != 0)
         return t;
     /* Uniqueness, not secrecy: the generator's bytes, even before it is
@@ -1786,7 +1857,7 @@ uint64_t agents_boot_tag(void)
     if (t == 0)
         t = 1;
     uint64_t expected = 0;
-    if (!__atomic_compare_exchange_n(&tag, &expected, t, false, __ATOMIC_ACQ_REL,
+    if (!__atomic_compare_exchange_n(&boot_tag, &expected, t, false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE))
         t = expected;                   /* another CPU's came first */
     return t;
@@ -1811,7 +1882,12 @@ size_t agent_record_format(const struct agent_record *r, const char *name, char 
                              "%s v%u boot=%016lx seq=%lu agent=%s id=%u uid=%u pid=%ld kind=%s "
                              "right=%s result=%d rule=%s approval=%s grant=%u detail=\"%s\" "
                              "target=\"%s\"\n",
-                             when, r->version, (unsigned long)agents_boot_tag(),
+                             when, r->version,
+                             /* Only read here: agent_record_format runs under
+                              * agents_lock (agents_records_pending), and the
+                              * generator is no leaf (review). A record exists
+                              * only once an agent was made, which set it. */
+                             (unsigned long)__atomic_load_n(&boot_tag, __ATOMIC_ACQUIRE),
                              (unsigned long)r->seq, name, r->agent, r->uid, (long)r->pid,
                              agent_record_kind_name(r->kind), right_name(r->right), r->result,
                              agent_rule_name(r->rule), approval, r->grant, r->detail, r->target);

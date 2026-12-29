@@ -686,9 +686,12 @@ int account_create(const char *name, const char *password, uint32_t *uid_out)
         return -EINVAL;
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_CREATE, name, password, NULL, &a);
-    if (result == 0 && uid_out != NULL) {
+    if (result == 0) {
         struct account_svc_entry e;
-        *uid_out = directory_get(name, &e) ? e.uid : a.uid;
+        uint32_t uid = directory_get(name, &e) ? e.uid : a.uid;
+        if (uid_out != NULL)
+            *uid_out = uid;
+        agents_owner_new(uid);          /* a uid used before: agents again (K889) */
     }
     if (result == 0)
         vault_password_changed(name, password);  /* its key to the encrypted homes */

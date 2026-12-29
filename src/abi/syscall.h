@@ -382,7 +382,8 @@ enum syscall_number {
 #define LOGIN_FLAG_IN_MEMORY    2u      /* no disk: accounts and homes are
                                          * forgotten at shutdown              */
 #define LOGIN_FLAG_MUST_CHANGE  4u      /* root/toor must choose a new password
-                                         * at its first login (S10)          */
+                                         * at its first login (S10); told
+                                         * only as DEFAULT_ROOT is (K889)    */
 #define LOGIN_FLAG_RECOVERY_KEY 8u      /* root's password is still the
                                          * encrypted homes' recovery key (a
                                          * login used it): change it      */

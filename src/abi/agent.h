@@ -420,36 +420,80 @@ static inline const char *agent_question_state_name(uint32_t state)
     }
 }
 
+/* A code point a person can't see as written (K889; agent_reason_ok):
+ * controls (C0, DEL, C1), line and paragraph separators, characters that
+ * show nothing (soft hyphen, the grapheme joiner, the Hangul and Khmer
+ * fillers, the Mongolian selectors, zero widths, the invisible operators,
+ * variation selectors, the BOM, tags, the musical format marks), the
+ * marks that turn text around (U+061C, U+200E/F, U+202A-E, U+2066-9 and
+ * the deprecated U+206A-F), the interlinear annotation marks and the
+ * specials U+FFF0-FFFB, and the noncharacters. */
+static inline bool agent_reason_hidden(uint32_t c)
+{
+    if (c < 0x20 || (c >= 0x7F && c <= 0x9F))
+        return true;                                    /* C0, DEL, C1 */
+    if ((c & 0xFFFE) == 0xFFFE || (c >= 0xFDD0 && c <= 0xFDEF))
+        return true;                                    /* noncharacters */
+    return c == 0x00AD || c == 0x034F || c == 0x061C ||
+           c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 ||
+           (c >= 0x180B && c <= 0x180F) ||
+           (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) ||
+           (c >= 0x2060 && c <= 0x206F) || c == 0x3164 ||
+           (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || c == 0xFFA0 ||
+           (c >= 0xFFF0 && c <= 0xFFFB) ||
+           (c >= 0x1D173 && c <= 0x1D17A) ||
+           (c >= 0xE0000 && c <= 0xE007F) || (c >= 0xE0100 && c <= 0xE01EF);
+}
+
 /* A reason the kernel takes: '\0'-ended within AGENT_REASON_MAX, not
- * empty, and nothing a person can't see as written (it is shown to a
- * person, and written to a log): no control characters - C0, DEL, and
- * the C1 controls U+0080..U+009F (UTF-8 C2 80..C2 9F) -, no line or
- * paragraph separator (U+2028/9: a second line in a log reader), no
- * invisible characters (zero width U+200B-D, the word joiner U+2060,
- * U+FEFF), and none of the marks that turn text around (U+061C,
- * U+200E/F, U+202A-E, U+2066-9) should a renderer ever honour them
- * (K889). */
+ * empty, well-formed UTF-8 decoded strictly (no overlong forms - C0 8A,
+ * F0 82 80 AE would hide a newline or a U+202E -, no surrogates, nothing
+ * past U+10FFFF, no stray or missing continuation bytes), and no code
+ * point agent_reason_hidden names: it is shown to a person and written
+ * to a log, so it must read as it is (K889, and its review). */
 static inline bool agent_reason_ok(const char *reason)
 {
+    const unsigned char *u = (const unsigned char *)reason;
     size_t n = 0;
-    while (n < AGENT_REASON_MAX && reason[n] != '\0') {
-        const unsigned char *u = (const unsigned char *)reason + n;
-        if (u[0] < 0x20 || u[0] == 0x7f)
+    while (n < AGENT_REASON_MAX && u[n] != '\0') {
+        unsigned char b = u[n];
+        uint32_t c;
+        size_t length;
+        unsigned char low = 0x80, high = 0xBF;          /* the second byte's range */
+        if (b < 0x80) {
+            c = b;
+            length = 1;
+        } else if (b >= 0xC2 && b <= 0xDF) {            /* C0, C1: overlong */
+            c = b & 0x1Fu;
+            length = 2;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            c = b & 0x0Fu;
+            length = 3;
+            if (b == 0xE0)
+                low = 0xA0;                             /* overlong below U+0800 */
+            else if (b == 0xED)
+                high = 0x9F;                            /* U+D800-DFFF: surrogates */
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            c = b & 0x07u;
+            length = 4;
+            if (b == 0xF0)
+                low = 0x90;                             /* overlong below U+10000 */
+            else if (b == 0xF4)
+                high = 0x8F;                            /* past U+10FFFF */
+        } else {
+            return false;                               /* a stray continuation, F5-FF */
+        }
+        for (size_t k = 1; k < length; k++) {
+            if (n + k >= AGENT_REASON_MAX)
+                return false;
+            unsigned char t = u[n + k];                 /* '\0' fails the range too */
+            if (t < (k == 1 ? low : 0x80) || t > (k == 1 ? high : 0xBF))
+                return false;
+            c = (c << 6) | (t & 0x3Fu);
+        }
+        if (agent_reason_hidden(c))
             return false;
-        if (u[0] == 0xC2 && n + 1 < AGENT_REASON_MAX && u[1] >= 0x80 && u[1] <= 0x9F)
-            return false;                       /* C1 */
-        if (u[0] == 0xD8 && n + 1 < AGENT_REASON_MAX && u[1] == 0x9C)
-            return false;                       /* U+061C */
-        if (u[0] == 0xE2 && n + 2 < AGENT_REASON_MAX &&
-            ((u[1] == 0x80 && ((u[2] >= 0x8B && u[2] <= 0x8F) ||      /* 200B-200F */
-                               u[2] == 0xA8 || u[2] == 0xA9 ||        /* 2028, 2029 */
-                               (u[2] >= 0xAA && u[2] <= 0xAE))) ||    /* 202A-202E */
-             (u[1] == 0x81 && (u[2] == 0xA0 ||                        /* 2060 */
-                               (u[2] >= 0xA6 && u[2] <= 0xA9)))))     /* 2066-2069 */
-            return false;
-        if (u[0] == 0xEF && n + 2 < AGENT_REASON_MAX && u[1] == 0xBB && u[2] == 0xBF)
-            return false;                       /* U+FEFF */
-        n++;
+        n += length;
     }
     return n > 0 && n < AGENT_REASON_MAX;
 }

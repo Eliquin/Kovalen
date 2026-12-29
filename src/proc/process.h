@@ -179,6 +179,11 @@ size_t process_memory_limit_pages(void);
 #define ACCOUNT_THREADS_MAX        (THREADS_MAX_TOTAL / 2)          /* 1024 */
 #define PROCESS_RESERVE            32
 #define THREADS_RESERVE            256
+/* Within its person's share, one agent's programs (K889 review): at most
+ * a quarter of the account's, so a looping agent leaves its person room
+ * for the desktop, the session and their restarts. */
+#define AGENT_PROCESS_MAX          (ACCOUNT_PROCESS_MAX / 4)        /* 32 */
+#define AGENT_THREADS_MAX          (ACCOUNT_THREADS_MAX / 4)        /* 256 */
 
 enum process_state {
     PROCESS_ALIVE,
@@ -271,6 +276,7 @@ struct process {
     uint32_t           thread_count;    /* entries in `threads`             */
     int16_t            account_slot;    /* K861: its account's use (process.c
                                          * account_uses), -1: not counted */
+    int16_t            agent_slot;      /* its agent's use (agent_uses), -1 */
     /* CPU time of threads that have left, in ns (process_cpu_time_ns adds
      * the live ones'). */
     uint64_t           ended_threads_ns;
@@ -804,6 +810,8 @@ int  process_thread_join(struct process *p, struct thread *t, int *exit_code,
 /* K861, for the tests: the processes and threads account `uid` holds
  * now (0, 0 for root and the system accounts: not counted). */
 void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads);
+/* The same for agent `agent`'s programs (AGENT_PROCESS_MAX). */
+void process_agent_use(uint32_t agent, uint32_t *processes, uint32_t *threads);
 
 /* Priority of `p` (SCHED_PRIORITY_*). */
 uint8_t process_priority(struct process *p);

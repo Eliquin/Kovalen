@@ -1276,17 +1276,54 @@ static int64_t sys_create(uint64_t type, uint64_t flags)
     return h;
 }
 
+/* The tests' window between accept's check and the handle's install
+ * (agents_reach_test.c): called with agent_map_lock held. */
+static void (*agent_accept_hook)(void);
+
+void sock_test_agent_accept_hook(void (*hook)(void))
+{
+    __atomic_store_n(&agent_accept_hook, hook, __ATOMIC_RELEASE);
+}
+
 static int64_t sys_accept(struct sock *s, uint64_t peer)
 {
     /* Prove `peer` writable first: a connection must not be taken and
      * then lost for a bad pointer. */
     if (peer != 0 && write_address(peer, 0, 0) < 0)
         return -EFAULT;
+    /* An agent's program (K889 review): sock_accept checked the peer
+     * against its grants under inet_lock; a grant taken back between
+     * that check and the install would leave it a live connection the
+     * revocation's closing never saw (recv_tcp checks nothing). So, as
+     * FILE_OPEN does: the agent's revocation count before, and the
+     * install under agent_map_lock - the closing scans the table under
+     * it - with the peer looked at again if a grant went meanwhile. */
+    struct process *me = process_current();
+    uint32_t agent = agent_current();
+    uint64_t revocations = agent != 0 ? agent_revocations(agent) : 0;
     struct sock *child;
     int err = sock_accept(s, &child);
     if (err < 0)
         return err;
+    if (agent != 0) {
+        mutex_lock(&me->agent_map_lock);
+        void (*hook)(void) = __atomic_load_n(&agent_accept_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL)
+            hook();                     /* the tests' window: checked, not installed */
+        if (agent_revocations(agent) != revocations &&
+            !agent_net_incoming_ok(agent, child->fw_adapter, NET_FW_PROTO_TCP,
+                                   child->remote_address, child->remote_port,
+                                   child->local_port)) {
+            mutex_unlock(&me->agent_map_lock);
+            agent_net_incoming_refused(agent, NET_FW_PROTO_TCP, child->remote_address,
+                                       child->remote_port, child->local_port, 1);
+            sock_close(child);                  /* reset, never seen (its reference) */
+            return -EACCES;
+        }
+    }
     int64_t h = install(child);
+    if (agent != 0)
+        mutex_unlock(&me->agent_map_lock);
     if (h < 0) {
         sock_close(child);                      /* no room: reset it */
         return h;

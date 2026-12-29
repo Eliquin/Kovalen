@@ -195,6 +195,28 @@ static const char *console_reason(void)
 
 /* ------------------------------------------------------------ login -- */
 
+uint32_t session_login_root_flags(bool may_know, bool is_default, bool must_change)
+{
+    if (!may_know)
+        return 0;
+    return (is_default ? LOGIN_FLAG_DEFAULT_ROOT : 0) | (must_change ? LOGIN_FLAG_MUST_CHANGE : 0);
+}
+
+uint32_t session_login_flags(const struct cred *caller, int64_t pid)
+{
+    /* Root still on its built-in password: the store marks root both
+     * DEFAULT_PASSWORD and MUST_CHANGE, so both flags tell it, and both
+     * go only to who may know (K889 review: MUST_CHANGE alone told every
+     * caller what DEFAULT_ROOT was kept from). The login screen and the
+     * logged-in person's Settings still get them. */
+    return session_login_root_flags(session_may_know_root_default(caller, pid),
+                                    account_root_password_is_default(),
+                                    account_must_change_password("root")) |
+           (accounts_persistent() || vault_present() ? 0 : LOGIN_FLAG_IN_MEMORY) |
+           (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0) |
+           (homes_config_missing() ? LOGIN_FLAG_NO_SETTINGS : 0);
+}
+
 int64_t session_sys_login(uint32_t op, const char *name, const char *password,
                           struct login_info *info)
 {
@@ -203,13 +225,7 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         struct login_info out;
         memset(&out, 0, sizeof out);
         struct cred caller = me != NULL ? process_cred(me) : cred_current();
-        bool may_know = session_may_know_root_default(&caller, me != NULL ? process_pid(me) : 0);
-        out.flags = (may_know && account_root_password_is_default() ? LOGIN_FLAG_DEFAULT_ROOT
-                                                                     : 0) |
-                    (accounts_persistent() || vault_present() ? 0 : LOGIN_FLAG_IN_MEMORY) |
-                    (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0) |
-                    (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0) |
-                    (homes_config_missing() ? LOGIN_FLAG_NO_SETTINGS : 0);
+        out.flags = session_login_flags(&caller, me != NULL ? process_pid(me) : 0);
         uint32_t locked = account_store_locked();
         if (locked & ACCOUNT_ENTRY_STORE_DAMAGED)
             out.flags |= LOGIN_FLAG_ACCOUNTS_DAMAGED;

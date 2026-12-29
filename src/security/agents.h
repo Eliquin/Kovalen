@@ -157,6 +157,9 @@ void    agent_started(uint32_t id, int64_t pid, const char *path, uint32_t by);
  * stopped and removed, recorded as done by `by` - an agent must not
  * outlive its person, nor act for whoever gets the uid next. How many. */
 size_t  agents_owner_gone(uint32_t owner, uint32_t by);
+/* A new account got uid `owner` (proc/accounts.c): agents may be made for
+ * it again (agents_owner_gone marked it). */
+void    agents_owner_new(uint32_t owner);
 int     agent_info_get(uint32_t id, struct agent_info *out);
 /* Its grants, its records with seq > after: how many there are / were
  * copied. -ESRCH: no such agent. */

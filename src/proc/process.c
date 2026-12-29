@@ -62,53 +62,72 @@ static int64_t next_pid = 1;
 /* Program threads in all processes (THREADS_MAX_TOTAL), under process_lock. */
 static uint32_t         total_threads;
 /*
- * K861: what each person's account holds (process.h, ACCOUNT_PROCESS_MAX).
- * One entry per account with a process alive or a zombie - at most one per
- * process, so PROCESS_MAX_TOTAL entries are enough; a process keeps its
- * entry's index (account_slot), so a thread's start and end cost no
+ * K861: what each person's account holds (process.h, ACCOUNT_PROCESS_MAX),
+ * and within it what each of its agents holds (AGENT_PROCESS_MAX: a
+ * looping agent never takes the room its person needs for the desktop and
+ * the session's restarts; K889 review). One entry per account (per agent)
+ * with a process alive or a zombie - at most one per process, so
+ * PROCESS_MAX_TOTAL entries are enough; a process keeps its entries'
+ * indexes (account_slot, agent_slot), so a thread's start and end cost no
  * search. Under process_lock.
  */
-struct account_use {
-    uint32_t uid;
+struct use {
+    uint32_t key;                       /* the uid, or the agent's id */
     uint16_t processes;                 /* 0: the entry is free */
     uint16_t threads;
 };
-static struct account_use account_uses[PROCESS_MAX_TOTAL];
+static struct use account_uses[PROCESS_MAX_TOTAL];
+static struct use agent_uses[PROCESS_MAX_TOTAL];
 
 static bool account_counted(uint32_t uid)
 {
     return uid >= ACCOUNT_SVC_PEOPLE_FIRST && uid <= ACCOUNT_SVC_PEOPLE_LAST;
 }
 
-/* process_lock held: may account `uid` start a process with one thread?
- * Its entry's index in *slot (-1: not counted), or -EAGAIN. */
-static int account_may_spawn_locked(uint32_t uid, int *slot)
+/* process_lock held: `key`'s entry in `table`, or a free one taken for it
+ * (its counts 0) - never none (one entry per live process at most). */
+static int use_slot_locked(struct use *table, uint32_t key)
 {
-    *slot = -1;
-    if (!account_counted(uid))
-        return 0;
     int free_slot = -1;
     for (int i = 0; i < PROCESS_MAX_TOTAL; i++) {
-        if (account_uses[i].processes == 0) {
+        if (table[i].processes == 0) {
             if (free_slot < 0)
                 free_slot = i;
-        } else if (account_uses[i].uid == uid) {
-            *slot = i;
-            break;
+        } else if (table[i].key == key) {
+            return i;
         }
     }
+    KASSERT(free_slot >= 0);
+    table[free_slot].key = key;
+    table[free_slot].threads = 0;
+    return free_slot;
+}
+
+/* process_lock held: may a program of account `uid` (as agent `agent`, 0:
+ * none) start with one thread? Its entries' indexes in *account_slot and
+ * *agent_slot (-1: not counted), or -EAGAIN. */
+static int account_may_spawn_locked(uint32_t uid, uint32_t agent, int *account_slot,
+                                    int *agent_slot)
+{
+    *account_slot = *agent_slot = -1;
+    if (!account_counted(uid))
+        return 0;                       /* root and the system accounts */
     if (total_processes >= PROCESS_MAX_TOTAL - PROCESS_RESERVE ||
         total_threads >= THREADS_MAX_TOTAL - THREADS_RESERVE)
         return -EAGAIN;                 /* the rest is root's and the services' */
-    if (*slot >= 0 && (account_uses[*slot].processes >= ACCOUNT_PROCESS_MAX ||
-                       account_uses[*slot].threads >= ACCOUNT_THREADS_MAX))
+    int a = use_slot_locked(account_uses, uid);
+    if (account_uses[a].processes >= ACCOUNT_PROCESS_MAX ||
+        account_uses[a].threads >= ACCOUNT_THREADS_MAX)
         return -EAGAIN;
-    if (*slot < 0) {
-        KASSERT(free_slot >= 0);        /* one entry per live process at most */
-        *slot = free_slot;
-        account_uses[free_slot].uid = uid;
-        account_uses[free_slot].threads = 0;
+    int g = -1;
+    if (agent != 0) {
+        g = use_slot_locked(agent_uses, agent);
+        if (agent_uses[g].processes >= AGENT_PROCESS_MAX ||
+            agent_uses[g].threads >= AGENT_THREADS_MAX)
+            return -EAGAIN;             /* (a taken entry stays free: counts 0) */
     }
+    *account_slot = a;
+    *agent_slot = g;
     return 0;
 }
 
@@ -118,7 +137,16 @@ static bool account_may_add_thread_locked(const struct process *p)
     if (p->account_slot < 0)
         return true;
     return account_uses[p->account_slot].threads < ACCOUNT_THREADS_MAX &&
+           (p->agent_slot < 0 || agent_uses[p->agent_slot].threads < AGENT_THREADS_MAX) &&
            total_threads < THREADS_MAX_TOTAL - THREADS_RESERVE;
+}
+
+static void account_thread_added_locked(const struct process *p)
+{
+    if (p->account_slot >= 0)
+        account_uses[p->account_slot].threads++;
+    if (p->agent_slot >= 0)
+        agent_uses[p->agent_slot].threads++;
 }
 
 static void account_thread_left_locked(const struct process *p)
@@ -127,18 +155,33 @@ static void account_thread_left_locked(const struct process *p)
         KASSERT(account_uses[p->account_slot].threads > 0);
         account_uses[p->account_slot].threads--;
     }
+    if (p->agent_slot >= 0) {
+        KASSERT(agent_uses[p->agent_slot].threads > 0);
+        agent_uses[p->agent_slot].threads--;
+    }
 }
 
-void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads)
+static void use_get(const struct use *table, uint32_t key, uint32_t *processes,
+                    uint32_t *threads)
 {
     *processes = *threads = 0;
     uint64_t flags = spin_lock_irqsave(&process_lock);
     for (int i = 0; i < PROCESS_MAX_TOTAL; i++)
-        if (account_uses[i].processes > 0 && account_uses[i].uid == uid) {
-            *processes = account_uses[i].processes;
-            *threads = account_uses[i].threads;
+        if (table[i].processes > 0 && table[i].key == key) {
+            *processes = table[i].processes;
+            *threads = table[i].threads;
         }
     spin_unlock_irqrestore(&process_lock, flags);
+}
+
+void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads)
+{
+    use_get(account_uses, uid, processes, threads);
+}
+
+void process_agent_use(uint32_t agent, uint32_t *processes, uint32_t *threads)
+{
+    use_get(agent_uses, agent, processes, threads);
 }
 
 /* The program that owns the keyboard (see process_set_foreground), and
@@ -218,6 +261,10 @@ static bool put_locked(struct process *p)
         if (p->account_slot >= 0) {     /* K861: the account's entry */
             KASSERT(account_uses[p->account_slot].processes > 0);
             account_uses[p->account_slot].processes--;
+        }
+        if (p->agent_slot >= 0) {       /* and its agent's */
+            KASSERT(agent_uses[p->agent_slot].processes > 0);
+            agent_uses[p->agent_slot].processes--;
         }
         /* Its last stretch of CPU time leaves the estimate's view here:
          * counted, so its share is not handed to the others. */
@@ -311,6 +358,7 @@ static struct process *process_allocate(const char *name)
     p->touch_lock = (struct spinlock)SPINLOCK_INIT("process touch promises");
     mutex_init(&p->agent_map_lock, "agent map");
     p->account_slot = -1;               /* K861: counted at the spawn */
+    p->agent_slot = -1;
     list_init(&p->regions);
     region_tree_init(&p->region_tree);
     handle_table_init(&p->handles);
@@ -865,7 +913,7 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         return -ENOMEM;
     }
     signal_thread_init(t, NULL);        /* a new program: nothing blocked */
-    int account_slot = -1;              /* K861 */
+    int account_slot = -1, agent_slot = -1;     /* K861 */
 
     uint64_t flags = spin_lock_irqsave(&process_lock);
     if (parent != NULL && (parent->state != PROCESS_ALIVE || parent->exiting))
@@ -875,7 +923,8 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     else if (total_processes >= PROCESS_MAX_TOTAL || total_threads >= THREADS_MAX_TOTAL ||
              (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN))
         err = -EAGAIN;
-    else if ((err = account_may_spawn_locked(cred.uid, &account_slot)) < 0)
+    else if ((err = account_may_spawn_locked(cred.uid, cred.agent, &account_slot,
+                                             &agent_slot)) < 0)
         ;                               /* K861: its account's share is used up */
     /* Its agent stopped or removed meanwhile: not started. Paused: it
      * starts held. Read here, under the process lock, because the agent's
@@ -923,10 +972,12 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     list_push_back(&all_processes, &p->all_node);
     total_processes++;
     p->account_slot = (int16_t)account_slot;
-    if (account_slot >= 0) {
+    p->agent_slot = (int16_t)agent_slot;
+    if (account_slot >= 0)
         account_uses[account_slot].processes++;
-        account_uses[account_slot].threads++;      /* its first thread, below */
-    }
+    if (agent_slot >= 0)
+        agent_uses[agent_slot].processes++;
+    account_thread_added_locked(p);             /* its first thread, below */
     /* SPAWN_FOREGROUND: it is the foreground BEFORE its first instruction.
      * Setting it after the spawn would be a race: a program that opens
      * the screen at once (the desktop) could ask before it was allowed,
@@ -1661,8 +1712,7 @@ int process_thread_add(struct process *p, uint64_t entry, uint64_t argument,
         list_push_back(&p->threads, &t->process_node);
         p->thread_count++;
         total_threads++;
-        if (p->account_slot >= 0)
-            account_uses[p->account_slot].threads++;
+        account_thread_added_locked(p);
     }
     spin_unlock_irqrestore(&process_lock, flags);
     if (err < 0) {
