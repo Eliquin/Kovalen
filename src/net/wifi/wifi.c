@@ -2481,6 +2481,19 @@ void wifi_get_status(struct net_wifi_status *out)
         out->flags |= NET_WIFI_FLAG_ONLINE;
 }
 
+bool wifi_connected_name(uint8_t ssid[NET_WIFI_SSID_MAX], uint8_t *length)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool connected = sta.status.state == NET_WIFI_CONNECTED && sta.status.ssid_len > 0 &&
+                     sta.status.ssid_len <= NET_WIFI_SSID_MAX;
+    if (connected) {
+        memcpy(ssid, sta.status.ssid, sta.status.ssid_len);
+        *length = sta.status.ssid_len;
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return connected;
+}
+
 static bool usable(void)
 {
     return wifi_present() && sta.device_ok;

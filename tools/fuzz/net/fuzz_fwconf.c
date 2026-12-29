@@ -8,7 +8,11 @@
  * cost its bad lines. The rule parsers in abi/net.h are the same code the
  * firewall program and Settings run on what a user types.
  *
- * Input: the text of a firewall.conf (G7's, version 2, 3 or 4). Checked:
+ * Input: the text of a firewall.conf (G7's, version 2 to 6). Checked:
+ *   - every pinned ARP entry taken (version 6, K807) is valid
+ *     (firewall_arp_pin_valid), none twice for one network and address,
+ *     at most NET_ARP_PINS_MAX; they round-trip, a cut never makes one
+ *     up, and a cut that lost one says so (a problem);
  *   - firewall_parse never takes more rules, networks or caps than it has
  *     room for, every rule it takes is valid (net_fw_rule2_valid) and not
  *     timed, every cap an app's name (or the system's) and at least
@@ -67,6 +71,14 @@ static bool cap_known(const struct netlog_cap *c, const struct firewall_conf *wh
     return false;
 }
 
+static bool pin_known(const struct net_arp_pin *p, const struct firewall_conf *whole)
+{
+    for (size_t j = 0; j < whole->pin_count; j++)
+        if (memcmp(p, &whole->pins[j], sizeof *p) == 0)
+            return true;
+    return false;
+}
+
 static void check_line_parsers(char *line)
 {
     struct net_fw_rule r;
@@ -106,6 +118,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     conf.count = 99999;
     conf.network_count = 99999;
     conf.cap_count = 99999;
+    conf.pin_count = 99999;
     struct firewall_parse_info info;
     firewall_parse(text, size, &conf, &info);
     CHECK(conf.count <= NET_FW_RULES2_MAX);
@@ -124,6 +137,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         for (size_t j = 0; j < i; j++)
             CHECK(conf.guard_allow[i].address != conf.guard_allow[j].address ||
                   conf.guard_allow[i].prefix != conf.guard_allow[j].prefix);
+    }
+    CHECK(conf.pin_count <= NET_ARP_PINS_MAX);
+    for (size_t i = 0; i < conf.pin_count; i++) {
+        CHECK(firewall_arp_pin_valid(&conf.pins[i]));
+        for (size_t j = 0; j < i; j++)
+            CHECK(conf.pins[i].gateway != conf.pins[j].gateway ||
+                  conf.pins[i].address != conf.pins[j].address ||
+                  conf.pins[i].ssid_len != conf.pins[j].ssid_len ||
+                  memcmp(conf.pins[i].ssid, conf.pins[j].ssid, conf.pins[i].ssid_len) != 0);
     }
     CHECK(conf.cap_count <= NETLOG_CAPS_MAX);
     for (size_t i = 0; i < conf.cap_count; i++) {
@@ -156,6 +178,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                  conf.network_count * sizeof conf.networks[0]) == 0);
     CHECK(again.cap_count == conf.cap_count);
     CHECK(memcmp(again.caps, conf.caps, conf.cap_count * sizeof conf.caps[0]) == 0);
+    CHECK(again.pin_count == conf.pin_count);
+    CHECK(memcmp(again.pins, conf.pins, conf.pin_count * sizeof conf.pins[0]) == 0);
 
     size_t line = 0;
     for (size_t i = 0; i < n; i++) {
@@ -173,7 +197,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         CHECK(flipped > 0 && info.rule_problems > 0);
         out[at] = (char)(out[at] ^ (1u << ((size > k ? data[k] : k) % 8)));
     }
-    const char *version = strstr(out, "version = 5\n");
+    const char *version = strstr(out, "version = 6\n");
     CHECK(version != NULL);
     size_t version_end = (size_t)(version - out) + 12;
     for (size_t k = 0; k < 8 && n > 0; k++) {
@@ -199,6 +223,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             CHECK(network_known(&cut_conf.networks[i], &conf));
         for (size_t i = 0; i < cut_conf.cap_count; i++)
             CHECK(cap_known(&cut_conf.caps[i], &conf));
+        for (size_t i = 0; i < cut_conf.pin_count; i++)
+            CHECK(pin_known(&cut_conf.pins[i], &conf));
+        if (cut >= version_end && cut_conf.pin_count < conf.pin_count)
+            CHECK(cut_problems > 0);
         if (cut >= version_end && cut_conf.count < conf.count)
             CHECK(info.rule_problems > 0);
         if (cut >= version_end && cut_conf.cap_count < conf.cap_count)

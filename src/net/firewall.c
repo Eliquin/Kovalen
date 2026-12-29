@@ -70,6 +70,7 @@
 #include "net/firewall.h"
 #include "net/netaccess.h"
 #include "net/fwguard.h"
+#include "net/arppin.h"
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/wifi/wifi.h"
@@ -2544,8 +2545,9 @@ static int store_load(void)
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
     size_t dropped = 0, caps_refused = 0, guard_refused = 0;
-    bool guard_off = false;
+    bool guard_off = false, take_pins = false;
     if (had_file && !fw.changed_before_load) {
+        take_pins = true;                       /* after the lock (below) */
         /* The file wins; what is never saved (temporary, timed) stays. */
         size_t kept = 0;
         for (size_t i = 0; i < fw.count; i++)
@@ -2610,6 +2612,13 @@ static int store_load(void)
     bool now_enabled = fw.enabled, now_strict = fw.strict;
     size_t now_count = fw.count, homes = fw.home_count;
     spin_unlock_irqrestore(&fw_lock, flags);
+    /* The pinned ARP entries as the file says (K807), outside fw_lock
+     * (arppin.h LOCKS). */
+    size_t pins_refused = take_pins ? arppin_replace(file->conf.pins, file->conf.pin_count) : 0;
+    if (pins_refused > 0)
+        klog_warn("Firewall: %lu pinned ARP entr%s in %s not taken (twice, or not valid)",
+                  (unsigned long)pins_refused, pins_refused == 1 ? "y" : "ies",
+                  FIREWALL_STORE_PATH);
 
     if (had_file && file->problems > 0)
         klog_warn("Firewall: %s has %lu line(s) or entries that don't make sense; skipped "
@@ -2723,6 +2732,10 @@ static int store_save(void)
     conf->guard = guard.on;
     conf->guard_allow_count = guard.allow_count;
     memcpy(conf->guard_allow, guard.allow, sizeof conf->guard_allow);
+    /* The pinned ARP entries likewise (K807: arp_pin_set_syscall changes
+     * the generation after the pins). Never with fw_lock held: net.c asks
+     * the firewall with net_lock held (arppin.h LOCKS). */
+    conf->pin_count = arppin_saved(conf->pins, NET_ARP_PINS_MAX);
 
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;
@@ -3048,6 +3061,61 @@ static int64_t report_syscall(uint64_t user, uint64_t size)
     return result;
 }
 
+/* NET_FW_ARP_PIN_SET (K807, arppin.h): root's and never an agent's -
+ * checked before the pointer is touched, refusals audited; a change is
+ * logged, audited and saved in firewall.conf (marked unsaved after the
+ * pins changed, as the caps are: store_save reads them after the
+ * generation, so a save between the two is written again). */
+int firewall_arp_pin_allowed(void)
+{
+    /* Never an agent's, root's or not: which MAC is trusted for the
+     * gateway is the person's choice (as the guard's switch). */
+    if (agent_current() != 0) {
+        struct who w;
+        who_is_calling(&w);
+        audit_refusal(&w, "arp-pin refused: an agent may never pin or unpin a MAC");
+        return -EPERM;
+    }
+    return caller_is_root() ? 0 : (int)refuse_change("arp-pin");
+}
+
+int firewall_arp_pin(const struct net_arp_pin *in)
+{
+    struct who w;
+    who_is_calling(&w);
+    struct net_arp_pin done;
+    int err = arppin_set(in, &done);
+    bool removing = in->flags & NET_ARP_PIN_REMOVE;
+    if (err < 0) {
+        audit_change(&w, "arp-pin %s failed (%s)", removing ? "remove" : "add",
+                     error_name(err));
+        return err;
+    }
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    changed_locked(true);
+    spin_unlock_irqrestore(&fw_lock, flags);
+    wake_thread();
+    klog_info("Firewall: %s %s the MAC of %u.%u.%u.%u on the %s network of gateway "
+              "%u.%u.%u.%u", w.text, removing ? "unpinned" : "pinned", IPV4_ARGS(done.address),
+              done.ssid_len > 0 ? "Wi-Fi" : "wired", IPV4_ARGS(done.gateway));
+    audit_change(&w, "arp-pin %s ok: %u.%u.%u.%u, gateway %u.%u.%u.%u (%s)",
+                 removing ? "remove" : "add", IPV4_ARGS(done.address), IPV4_ARGS(done.gateway),
+                 done.ssid_len > 0 ? "wifi" : "wired");
+    return 0;
+}
+
+/* NET_FW_ARP_PIN_SET: who may, before the pointer is read. */
+static int64_t arp_pin_set_syscall(uint64_t address)
+{
+    int err = firewall_arp_pin_allowed();
+    if (err < 0)
+        return err;
+    struct net_arp_pin in;
+    if (copy_from_user(&in, (const void *)address, sizeof in) < 0)
+        return -EFAULT;
+    return firewall_arp_pin(&in);
+}
+
 int64_t firewall_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     (void)a3;
@@ -3156,6 +3224,30 @@ int64_t firewall_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         if (copy_from_user(&n, (const void *)a1, sizeof n) < 0)
             return -EFAULT;
         return firewall_network_set(&n, true);
+    }
+    case NET_FW_ARP_PIN_SET:
+        return arp_pin_set_syscall(a1);
+    case NET_FW_ARP_PINS: {
+        /* Where this machine has been and which machines it trusts there
+         * are private, as the Home networks are: root and the person
+         * logged in; the MACs root's only. */
+        if (!caller_sees_names())
+            return -EPERM;
+        uint64_t max = a2 > NET_ARP_PINS_MAX ? NET_ARP_PINS_MAX : a2;
+        if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_arp_pin)))
+            return -EFAULT;
+        struct net_arp_pin list[NET_ARP_PINS_MAX];
+        size_t total = arppin_list(list, max);
+        size_t n = total < max ? total : (size_t)max;
+        if (!caller_is_root())
+            for (size_t i = 0; i < n; i++) {
+                memset(list[i].mac, 0, sizeof list[i].mac);
+                memset(list[i].last_claimant, 0, sizeof list[i].last_claimant);
+                list[i].flags |= NET_ARP_PIN_MAC_HIDDEN;
+            }
+        if (n > 0 && copy_to_user((void *)a1, list, n * sizeof list[0]) < 0)
+            return -EFAULT;
+        return (int64_t)total;
     }
     case NET_FW_NETWORKS: {
         if (!caller_sees_names())

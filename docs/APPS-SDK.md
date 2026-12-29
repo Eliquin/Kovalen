@@ -26,8 +26,9 @@ Version 1 is today's.
 (2,262 entries, 29 December 2026, audit 6), and `v1.2.lock` the headers
 `<kovalen.h>` also pulls into every program and the minor note (2,779
 entries, 29 December 2026, K889), and `v1.3.lock` the clipboard's history
-(SYS_CLIPBOARD_HISTORY, abi/clipboard.h) and STATS_SUBJECT (47 entries,
-29 December 2026, the Settings upgrade): every enum value and
+(SYS_CLIPBOARD_HISTORY, abi/clipboard.h), STATS_SUBJECT, PROCESS_PROGRAM_KEY
+(K814) and the pinned ARP entries' calls and structure (K807): 83 entries,
+29 December 2026, merged from three branches (Helium-850): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),

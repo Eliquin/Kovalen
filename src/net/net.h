@@ -94,6 +94,15 @@ void net_get_dns_info(struct net_dns_info *out);
 int  net_route(uint32_t destination, struct netdev **dev, uint32_t *next_hop);
 const uint8_t *net_arp_lookup(struct netdev *dev, uint32_t address);
 void net_arp_request(struct netdev *dev, uint32_t address);
+/* Net lock held: the MAC ARP learned for `address` on `dev`, when the
+ * entry is in use (not expired) and not under a K30 challenge - what
+ * NET_FW_ARP_PIN_SET's CURRENT may pin (arppin.c). */
+bool net_arp_confirmed_locked(struct netdev *dev, uint32_t address, uint8_t mac[ETH_ALEN]);
+/* Net lock held: forget the entry for `address` on `dev` if it holds
+ * another MAC than `mac` - one learned before a pin (arppin.c), which
+ * must not come back into use when the pin is taken off. */
+void net_arp_drop_other_locked(struct netdev *dev, uint32_t address,
+                               const uint8_t mac[ETH_ALEN]);
 /* ip.c: every IPv4 frame (net lock NOT held); a MAC became known and the
  * stack's timers (net lock held; returns the next deadline, uptime ms,
  * UINT64_MAX for none - netdev.h, netdev_set_receiver). */

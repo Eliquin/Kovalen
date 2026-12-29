@@ -158,6 +158,31 @@
  *       The networks marked Home. Root and the person logged in only
  *       (-EPERM): where this machine is at home is private; the MAC
  *       addresses for root only (zeros and NET_FW_NETWORK_MAC_HIDDEN).
+ *   SYS_NET(NET_FW_ARP_PIN_SET, const struct net_arp_pin *pin)       -> 0
+ *       Root, never an agent (-EPERM, audited; K807): pin an address's
+ *       MAC on one network - the gateway's above all, so that an impostor
+ *       who answers ARP first, or later, is never believed there. A
+ *       network is named by its gateway's IPv4 address and, on Wi-Fi, its
+ *       name (NET_ARP_PIN_WIRELESS, `ssid`). `address` 0 means the
+ *       gateway itself. With NET_ARP_PIN_CURRENT the network is the one
+ *       on adapter `adapter` now, and an all-zero `mac` takes the MAC ARP
+ *       learned there (-ENOENT: no such adapter up, no gateway, Wi-Fi not
+ *       connected, or the MAC not learned or under a K30 challenge); else
+ *       `gateway`, `ssid` and `mac` say it all. NET_ARP_PIN_REMOVE takes
+ *       a pin off (-ENOENT none). -EEXIST pinned already (take it off
+ *       first: a pin changes only by two explicit steps); -ENOSPC
+ *       NET_ARP_PINS_MAX pins; -EINVAL a broadcast, multicast, loopback
+ *       or zero address or MAC, a name with WIRELESS missing or the other
+ *       way round, reserved fields not 0. Saved in firewall.conf.
+ *       While a pin holds on an adapter (its network is the pin's), the
+ *       address's MAC is the pin's: used without asking, never expiring,
+ *       and every claim by another MAC refused, counted and recorded in
+ *       the security log (at the 1st, 2nd, 4th, 8th... refusal).
+ *   SYS_NET(NET_FW_ARP_PINS, struct net_arp_pin *out, size_t max)    -> n
+ *       Every pin, with where it holds now (NET_ARP_PIN_ACTIVE, `adapter`)
+ *       and the claims it refused. Root and the person logged in only
+ *       (-EPERM, as NET_FW_NETWORKS); the MACs for root only (zeros and
+ *       NET_ARP_PIN_MAC_HIDDEN).
  *
  * THE NETWORK AS ONE RECORD, THE SWITCH, THE CONNECTION LOG (80-87; G7,
  * docs/AI.md FR-05, FR-08, P5 and "no hidden network transfers"; the
@@ -258,6 +283,8 @@
 #define NET_FW_EXPLAIN      59u
 #define NET_FW_NETWORK_SET  60u
 #define NET_FW_NETWORKS     61u
+#define NET_FW_ARP_PIN_SET     62u     /* K807: pinned ARP entries per network */
+#define NET_FW_ARP_PINS        63u
 
 /* (64-70 are the network service's, abi/netservice.h.) */
 #define NET_REPORT          80u
@@ -824,6 +851,32 @@ struct net_fw_network {
     uint8_t  reserved[8];       /* 0                                          */
 };
 _Static_assert(sizeof(struct net_fw_network) == 56, "struct net_fw_network is ABI");
+
+/* A pinned ARP entry (K807; NET_FW_ARP_PIN_SET above). The network is named
+ * as a Home network is, but by its gateway's IPv4 address instead of its
+ * MAC (the MAC is what is pinned): `gateway` and, on Wi-Fi, the name. */
+#define NET_ARP_PINS_MAX        16      /* pins, at most                       */
+#define NET_ARP_PIN_CURRENT     (1u << 0)   /* SET: the network on `adapter` now */
+#define NET_ARP_PIN_REMOVE      (1u << 1)   /* SET: take the pin off            */
+#define NET_ARP_PIN_WIRELESS    (1u << 2)   /* a Wi-Fi network, named by `ssid`  */
+#define NET_ARP_PIN_ACTIVE      (1u << 3)   /* PINS: in force on `adapter` now  */
+#define NET_ARP_PIN_MAC_HIDDEN  (1u << 4)   /* PINS, not root: MACs are zeros   */
+struct net_arp_pin {
+    uint32_t flags;             /* NET_ARP_PIN_*                              */
+    uint32_t gateway;           /* the network: its gateway's IPv4 address    */
+    uint32_t address;           /* the pinned address (SET: 0 = the gateway)  */
+    uint32_t adapter;           /* SET with CURRENT: which; PINS: where it
+                                   holds now, NET_NONE where it doesn't       */
+    uint8_t  mac[6];            /* the only MAC believed for `address`        */
+    uint8_t  ssid_len;          /* 0..32; 0 = a wired network                 */
+    uint8_t  reserved0;         /* 0                                          */
+    uint8_t  ssid[32];          /* the Wi-Fi network's name (any bytes)       */
+    uint64_t refused;           /* PINS: claims by another MAC refused        */
+    uint64_t last_refused_ms;   /* PINS: uptime of the last one (0: none)     */
+    uint8_t  last_claimant[6];  /* PINS: the MAC it refused last (root only)  */
+    uint8_t  reserved[2];       /* 0                                          */
+};
+_Static_assert(sizeof(struct net_arp_pin) == 80, "struct net_arp_pin is ABI");
 
 /* NET_FW_REPORT version 2 (K422): one adapter's own profile. Each
  * adapter is judged by its own network (firewall.h, PROFILES): Home only

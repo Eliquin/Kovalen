@@ -228,12 +228,19 @@ def fwconf_seeds():
         'strict = false\nguard = false\nguard_allow = ["192.168.1.50/32", "10.9.0.0/16"]\n'
     ).encode()
     v5 = v5_body + b"checksum = sha256 " + hashlib.sha256(v5_body).hexdigest().encode() + b"\n"
+    # Version 6 (K807): pinned ARP entries, a wired one and a Wi-Fi one,
+    # with their count, after the caps.
+    v6_body = v5_body.replace(b'version = 5', b'version = 6') + (
+        b'arp_pins = 2\n'
+        b'arp_pin = ["wired 192.168.1.1 192.168.1.1 525400123456", '
+        b'"wifi 4b6f76616c656e 10.0.0.1 10.0.0.20 0a1b2c3d4e5f"]\n')
+    v6 = v6_body + b"checksum = sha256 " + hashlib.sha256(v6_body).hexdigest().encode() + b"\n"
     rules2 = (b"allow tcp 80\nallow in tcp 8080 app httpd for 30m\n"
               b"block both with 10.0.0.0/8 profile public\nblock out any app game\n"
               b"allow out udp 53 to 10.0.2.3 app mail profile all for 7d\n")
     return {"conf": conf.encode(), "rules": b"tcp 8080\nudp 53 from 10.0.0.0/8\ntcp 1-65535\n",
             "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n",
-            "v2": v2.encode(), "v3": v3.encode(), "v4": v4, "v5": v5, "rules2": rules2,
+            "v2": v2.encode(), "v3": v3.encode(), "v4": v4, "v5": v5, "v6": v6, "rules2": rules2,
             "v2strict": b"[firewall]\nversion = 2\nstrict = true\nrules = 0\nrule = []\n"}
 
 

@@ -34,6 +34,15 @@
  *   firewall guard allow ADDRESS[/BITS]   never count or block that
  *                                network - a monitoring host (root)
  *   firewall guard remove ADDRESS[/BITS]  take it off the list (root)
+ *   firewall pins                the pinned ARP entries: where each holds
+ *                                now, the claims it refused (K807)
+ *   firewall pin gateway ADAPTER     pin the MAC of the gateway of the
+ *                                network on ADAPTER now, as ARP learned it
+ *                                (root): only that MAC is believed for it
+ *                                on that network from now on
+ *   firewall pin ADDRESS MAC ADAPTER pin ADDRESS to MAC on the network on
+ *                                ADAPTER now - a static entry (root)
+ *   firewall unpin N             take pin N (firewall pins) off (root)
  *
  * Anyone may look and ask; changing it is root's. The kernel logs and
  * audits every change and keeps the rules in root's settings
@@ -738,11 +747,188 @@ static int usage(void)
            "                 explain PROTO ADDRESS[:PORT] [in|out] [app NAME] [reply] |\n"
            "                 network [home|public] | ping on|off | strict on|off | on | off |\n"
            "                 report | drops | check tcp|udp PORT | clear |\n"
-           "                 guard [on|off | allow ADDRESS[/BITS] | remove ADDRESS[/BITS]]]\n"
+           "                 guard [on|off | allow ADDRESS[/BITS] | remove ADDRESS[/BITS]] |\n"
+           "                 pins | pin gateway ADAPTER | pin ADDRESS MAC ADAPTER | unpin N]\n"
            "  RULE: allow|block [in|out|both] [tcp|udp|any [PORT[-LAST]]]\n"
            "        [from|to|with ADDRESS[/BITS]] [app NAME] [profile home|public|all]\n"
            "        [for N(s|m|h|d)]\n");
     return 1;
+}
+
+/* ------------------------------------------------------ ARP pins (K807) -- */
+
+static void print_mac(const uint8_t *m)
+{
+    printf("%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+/* "aa:bb:cc:dd:ee:ff" (or with '-'), hex digits either case. */
+static bool parse_mac(const char *text, uint8_t out[6])
+{
+    for (int i = 0; i < 6; i++) {
+        unsigned value = 0;
+        for (int d = 0; d < 2; d++) {
+            char c = *text++;
+            int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                  : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (v < 0)
+                return false;
+            value = value * 16 + (unsigned)v;
+        }
+        out[i] = (uint8_t)value;
+        if (i < 5 && *text != ':' && *text != '-')
+            return false;
+        if (i < 5)
+            text++;
+    }
+    return *text == '\0';
+}
+
+/* The number of adapter `name` ("eth0"), from the record; -1 said here. */
+static int adapter_number(const char *name, uint32_t *out)
+{
+    int err;
+    const struct net_fw_report *r = read_record(&err);
+    if (r == NULL)
+        return complain(err, "pin");
+    for (uint32_t i = 0; has_adapters(r) && i < r->adapter_count && i < NET_ADAPTERS_MAX; i++) {
+        const struct net_fw_adapter_profile *a = &r->adapters[i];
+        if (strlen(name) < sizeof a->ifname && strncmp(a->ifname, name, sizeof a->ifname) == 0) {
+            *out = a->adapter;
+            return 0;
+        }
+    }
+    printf("firewall: %s has no network now (see: firewall network)\n", name);
+    return 1;
+}
+
+static int pin_complain(int err)
+{
+    if (err == -EPERM)
+        printf("firewall: only root may pin or unpin a MAC, and never an agent (try: sudo "
+               "firewall pin ...)\n");
+    else if (err == -ENOENT)
+        printf("firewall: nothing to pin there yet - no such adapter on a network, no "
+               "gateway, Wi-Fi not connected, or the MAC not learned yet or being checked "
+               "(try again in a moment)\n");
+    else if (err == -EEXIST)
+        printf("firewall: that address is pinned on that network already (unpin it first: "
+               "a pin changes only in two steps)\n");
+    else if (err == -ENOSPC)
+        printf("firewall: too many pins (at most %d)\n", NET_ARP_PINS_MAX);
+    else if (err == -EINVAL)
+        printf("firewall: not an address or MAC a machine can have (no broadcast, "
+               "multicast, loopback or zero)\n");
+    else
+        return complain(err, "pin");
+    return 1;
+}
+
+static int pins_list(void)
+{
+    static struct net_arp_pin list[NET_ARP_PINS_MAX];
+    int n = arp_pins(list, NET_ARP_PINS_MAX);
+    if (n == -EPERM) {
+        printf("firewall: the pins are root's and the person's logged in to see\n");
+        return 1;
+    }
+    if (n < 0)
+        return complain(n, "pins");
+    if (n == 0) {
+        printf("No pinned ARP entries. Root pins the gateway of a network it knows with "
+               "`firewall pin gateway ADAPTER`.\n");
+        return 0;
+    }
+    printf("Pinned ARP entries (only the pinned MAC is believed for the address on its "
+           "network):\n");
+    for (int i = 0; i < n && i < NET_ARP_PINS_MAX; i++) {
+        const struct net_arp_pin *p = &list[i];
+        printf("  %d. ", i + 1);
+        print_address(p->address);
+        printf(p->address == p->gateway ? " (the gateway) " : " ");
+        if (p->flags & NET_ARP_PIN_MAC_HIDDEN)
+            printf("= (MAC: root only)");
+        else {
+            printf("= ");
+            print_mac(p->mac);
+        }
+        printf(" on the %s network of gateway ", p->ssid_len > 0 ? "Wi-Fi" : "wired");
+        print_address(p->gateway);
+        if (p->ssid_len > 0)
+            printf(" \"%.*s\"", (int)p->ssid_len, (const char *)p->ssid);
+        printf(p->flags & NET_ARP_PIN_ACTIVE ? ", holds now (adapter %u)" : ", not here now",
+               p->adapter);
+        printf("\n");
+        if (p->refused > 0) {
+            printf("     %lu claim(s) by another MAC refused", (unsigned long)p->refused);
+            if (!(p->flags & NET_ARP_PIN_MAC_HIDDEN)) {
+                printf(", the last by ");
+                print_mac(p->last_claimant);
+            }
+            printf(" - someone pretending, or another network whose gateway has the same "
+                   "address\n");
+        }
+    }
+    return 0;
+}
+
+static int pin(int argc, char **argv)
+{
+    struct net_arp_pin p;
+    memset(&p, 0, sizeof p);
+    p.flags = NET_ARP_PIN_CURRENT;
+    if (argc == 4 && strcmp(argv[2], "gateway") == 0) {
+        int bad = adapter_number(argv[3], &p.adapter);
+        if (bad != 0)
+            return bad;
+    } else if (argc == 5) {
+        if (!net_parse_ipv4(argv[2], &p.address) || !parse_mac(argv[3], p.mac)) {
+            printf("usage: firewall pin gateway ADAPTER | firewall pin ADDRESS MAC ADAPTER\n");
+            return 1;
+        }
+        int bad = adapter_number(argv[4], &p.adapter);
+        if (bad != 0)
+            return bad;
+    } else {
+        printf("usage: firewall pin gateway ADAPTER | firewall pin ADDRESS MAC ADAPTER\n");
+        return 1;
+    }
+    int err = arp_pin_set(&p);
+    if (err < 0)
+        return pin_complain(err);
+    printf("Pinned. On this network only that MAC is believed for the address from now on; "
+           "see `firewall pins`.\n");
+    return 0;
+}
+
+static int unpin(int argc, char **argv)
+{
+    int64_t number = 0;
+    if (argc != 3 || !parse_int(argv[2], &number) || number < 1 || number > NET_ARP_PINS_MAX) {
+        printf("usage: firewall unpin N   (N from `firewall pins`)\n");
+        return 1;
+    }
+    static struct net_arp_pin list[NET_ARP_PINS_MAX];
+    int n = arp_pins(list, NET_ARP_PINS_MAX);
+    if (n < 0)
+        return pin_complain(n);
+    if (number > n) {
+        printf("firewall: there is no pin %ld (see: firewall pins)\n", (long)number);
+        return 1;
+    }
+    struct net_arp_pin p;
+    memset(&p, 0, sizeof p);
+    const struct net_arp_pin *which = &list[number - 1];
+    p.flags = NET_ARP_PIN_REMOVE | (which->flags & NET_ARP_PIN_WIRELESS);
+    p.gateway = which->gateway;
+    p.address = which->address;
+    p.ssid_len = which->ssid_len;
+    memcpy(p.ssid, which->ssid, sizeof p.ssid);
+    int err = arp_pin_set(&p);
+    if (err < 0)
+        return pin_complain(err);
+    printf("Unpinned: ARP's ordinary rules hold for that address again.\n");
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -768,6 +954,12 @@ int main(int argc, char **argv)
         return check(argc, argv);
     if (strcmp(cmd, "guard") == 0)
         return guard(argc, argv);
+    if (strcmp(cmd, "pins") == 0 && argc == 2)
+        return pins_list();
+    if (strcmp(cmd, "pin") == 0)
+        return pin(argc, argv);
+    if (strcmp(cmd, "unpin") == 0)
+        return unpin(argc, argv);
     if (strcmp(cmd, "clear") == 0) {
         int err = firewall_clear();
         if (err < 0)

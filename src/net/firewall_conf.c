@@ -22,6 +22,8 @@
  *   rule = ["allow in tcp 22 from 192.168.1.0/24 profile home", ...]
  *   network = ["home 525400123456 4b6f76616c656e"]
  *   cap = ["mail 50000000"]
+ *   arp_pins = 1
+ *   arp_pin = ["wired 192.168.1.1 192.168.1.1 525400123456"]
  *   checksum = sha256 3f1c...(64 hex digits)
  *
  * `rule` entries are the rule text of abi/net.h (net_fw_rule2_parse); a
@@ -38,7 +40,11 @@
  * reads as a valid rule - "allow in tcp 22" turned "allow in tcp 23" - is
  * told from what the kernel wrote. `guard` is the scan and flood guard's
  * switch and `guard_allow` its allow-list, networks as ADDRESS/BITS
- * (fwguard.h ROOT'S SETTINGS; K413). Several `rule` and `network` lines add up: the
+ * (fwguard.h ROOT'S SETTINGS; K413). An `arp_pin` entry (version 6,
+ * K807; net/arppin.h) is a pinned ARP entry: "wired" or "wifi" and the
+ * network's name as hex, the network's gateway, the pinned address (both
+ * dotted, exactly as written) and its MAC as 12 hex digits; `arp_pins`
+ * how many there are. Several `rule` and `network` lines add up: the
  * kernel writes at most FIREWALL_RULES_PER_LINE rules and
  * FIREWALL_NETWORKS_PER_LINE networks on each, so that every line stays
  * within the settings format's SETTINGS_LINE_MAX (1,024 bytes; a G7 build
@@ -96,7 +102,12 @@
  *     (off is more open), and its allow-list's valid entries - an entry
  *     lost only makes the guard count more. A version 5 file without a
  *     `guard` line, or with a damaged `guard_allow` entry, is a problem
- *     (failing safe as above), not a rule's.
+ *     (failing safe as above), not a rule's;
+ *   - the pinned ARP entries (version 6, K807): a damaged `arp_pin` entry,
+ *     or an `arp_pins` count that doesn't match, is a problem (failing
+ *     safe as above) - the pin is lost, and with it the protection it
+ *     gave, so the last good copy gives pins back as it gives block rules
+ *     (below): a pin only ever closes (a MAC not believed).
  * What failing safe cannot do alone: give back a BLOCK rule that was in
  * a damaged entry. So (K419) the firewall thread keeps a LAST GOOD COPY,
  * firewall.conf.last-good (FIREWALL_GOOD_PATH): the same text, written
@@ -137,7 +148,11 @@
 /* Caps per line: a name of 32 and 20 digits, a blank, quoted and a ", "
  * (57); 16 make 912 bytes with the key. */
 #define FIREWALL_CAPS_PER_LINE      16
-#define FIREWALL_CONF_VERSION       5
+/* Pins per line: "wifi " + 64 hex digits + two addresses of 15 + 12 hex
+ * digits and three blanks (113), quoted: 117 each; 6 make 714 bytes. */
+#define FIREWALL_PINS_PER_LINE      6
+#define PIN_TEXT_MAX                128
+#define FIREWALL_CONF_VERSION       6
 /* "checksum = sha256 " and 64 hex digits (K404). */
 #define CHECKSUM_KEY                "checksum = sha256 "
 #define NETWORK_TEXT_MAX            96
@@ -175,6 +190,68 @@ static void network_format(const struct net_fw_network *nw, char *out)
     *p = '\0';
 }
 
+/* An address as written in the file: four decimal numbers, no zeros in
+ * front - exactly what pin_format writes, so a parse checks by writing it
+ * again. */
+static void ipv4_format(uint32_t a, char *out, size_t size)
+{
+    ksnprintf(out, size, "%u.%u.%u.%u", a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
+}
+
+bool firewall_arp_pin_valid(const struct net_arp_pin *p)
+{
+    /* An address a machine on a network can have: not 0.x, 127.x,
+     * multicast or above, nor the broadcast. */
+    #define HOST_ADDRESS(a) ((a) != 0 && ((a) >> 24) != 0 && ((a) >> 24) != 127 && \
+                             ((a) >> 28) < 0xE)
+    static const uint8_t zero[6];
+    if (!HOST_ADDRESS(p->gateway) || !HOST_ADDRESS(p->address))
+        return false;
+    #undef HOST_ADDRESS
+    if ((p->mac[0] & 1) || memcmp(p->mac, zero, 6) == 0)
+        return false;                   /* multicast, broadcast, none */
+    if (p->flags & ~(uint32_t)NET_ARP_PIN_WIRELESS)
+        return false;
+    if (((p->flags & NET_ARP_PIN_WIRELESS) != 0) != (p->ssid_len != 0) ||
+        p->ssid_len > sizeof p->ssid)
+        return false;
+    for (size_t i = p->ssid_len; i < sizeof p->ssid; i++)
+        if (p->ssid[i] != 0)
+            return false;
+    if (p->reserved0 != 0 || p->adapter != 0 || p->refused != 0 || p->last_refused_ms != 0)
+        return false;
+    for (size_t i = 0; i < sizeof p->last_claimant; i++)
+        if (p->last_claimant[i] != 0)
+            return false;
+    for (size_t i = 0; i < sizeof p->reserved; i++)
+        if (p->reserved[i] != 0)
+            return false;
+    return true;
+}
+
+/* "wired GATEWAY ADDRESS MAC12" or "wifi SSIDHEX GATEWAY ADDRESS MAC12". */
+static void pin_format(const struct net_arp_pin *p, char *out, size_t size)
+{
+    char name[2 * NET_WIFI_SSID_MAX + 1], gateway[16], address[16], mac[13];
+    size_t len = p->ssid_len <= sizeof p->ssid ? p->ssid_len : sizeof p->ssid;
+    for (size_t i = 0; i < len; i++) {
+        name[2 * i] = hex_digits[p->ssid[i] >> 4];
+        name[2 * i + 1] = hex_digits[p->ssid[i] & 15];
+    }
+    name[2 * len] = '\0';
+    for (int i = 0; i < 6; i++) {
+        mac[2 * i] = hex_digits[p->mac[i] >> 4];
+        mac[2 * i + 1] = hex_digits[p->mac[i] & 15];
+    }
+    mac[12] = '\0';
+    ipv4_format(p->gateway, gateway, sizeof gateway);
+    ipv4_format(p->address, address, sizeof address);
+    if (len > 0)
+        ksnprintf(out, size, "wifi %s %s %s %s", name, gateway, address, mac);
+    else
+        ksnprintf(out, size, "wired %s %s %s", gateway, address, mac);
+}
+
 size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
 {
     size_t n = 0;
@@ -186,7 +263,7 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
         "# changes it with the `firewall` program (or Settings > Network);\n"
         "# read at boot. Rules: abi/net.h; this file: net/firewall_conf.c.\n"
         "[firewall]\n"
-        "version = 5\n");
+        "version = 6\n");
     put(out, size, &n, conf->enabled ? "enabled = true\n" : "enabled = false\n");
     put(out, size, &n, conf->ping ? "ping = true\n" : "ping = false\n");
     put(out, size, &n, conf->strict ? "strict = true\n" : "strict = false\n");
@@ -250,6 +327,20 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
         }
         put(out, size, &n, "]\n");
     } while (i < conf->cap_count);
+    ksnprintf(count, sizeof count, "arp_pins = %lu\n", (unsigned long)conf->pin_count);
+    put(out, size, &n, count);
+    i = 0;
+    do {
+        put(out, size, &n, "arp_pin = [");
+        for (size_t k = 0; k < FIREWALL_PINS_PER_LINE && i < conf->pin_count; k++, i++) {
+            char text[PIN_TEXT_MAX];
+            pin_format(&conf->pins[i], text, sizeof text);
+            put(out, size, &n, k > 0 ? ", \"" : "\"");
+            put(out, size, &n, text);
+            put(out, size, &n, "\"");
+        }
+        put(out, size, &n, "]\n");
+    } while (i < conf->pin_count);
     /* The checksum of everything above, as the last line (K404). Only of
      * a whole text: one cut off (n >= size) is never written anyway. */
     if (n < size) {
@@ -348,7 +439,96 @@ static bool same_network(const struct net_fw_network *a, const struct net_fw_net
            memcmp(a->ssid, b->ssid, a->ssid_len <= sizeof a->ssid ? a->ssid_len : 0) == 0;
 }
 
-enum list_kind { LIST_ALLOW, LIST_RULE, LIST_NETWORK, LIST_CAP, LIST_GUARD };
+enum list_kind { LIST_ALLOW, LIST_RULE, LIST_NETWORK, LIST_CAP, LIST_GUARD, LIST_PIN };
+
+/* The next blank-separated word of `*p` into out (at most size - 1
+ * bytes; false if longer, or none). */
+static bool next_word(const char **p, char *out, size_t size)
+{
+    const char *start = *p;
+    while (**p != '\0' && **p != ' ')
+        (*p)++;
+    size_t n = (size_t)(*p - start);
+    if (n == 0 || n >= size)
+        return false;
+    memcpy(out, start, n);
+    out[n] = '\0';
+    if (**p == ' ')
+        (*p)++;
+    return true;
+}
+
+/* "A.B.C.D", exactly as ipv4_format writes it. */
+static bool ipv4_parse(const char *text, uint32_t *out)
+{
+    uint32_t value = 0;
+    const char *p = text;
+    for (int part = 0; part < 4; part++) {
+        if (*p < '0' || *p > '9')
+            return false;
+        uint32_t n = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 4) {
+            n = n * 10 + (uint32_t)(*p++ - '0');
+            digits++;
+        }
+        if (n > 255 || (part < 3 && *p++ != '.'))
+            return false;
+        value = value << 8 | n;
+    }
+    if (*p != '\0')
+        return false;
+    char again[16];
+    ipv4_format(value, again, sizeof again);
+    if (strcmp(again, text) != 0)
+        return false;                   /* zeros in front: not as written */
+    *out = value;
+    return true;
+}
+
+/* An `arp_pin` entry (pin_format's text) - a whole, valid pin, or false. */
+static bool pin_parse(const char *text, struct net_arp_pin *out)
+{
+    memset(out, 0, sizeof *out);
+    const char *p = text;
+    char word[2 * NET_WIFI_SSID_MAX + 1];
+    if (!next_word(&p, word, sizeof word))
+        return false;
+    if (strcmp(word, "wifi") == 0) {
+        if (!next_word(&p, word, sizeof word) || strlen(word) % 2 != 0)
+            return false;
+        size_t len = strlen(word) / 2;
+        for (size_t i = 0; i < len; i++) {
+            int hi = hex_value(word[2 * i]), lo = hex_value(word[2 * i + 1]);
+            if (hi < 0 || lo < 0)
+                return false;
+            out->ssid[i] = (uint8_t)(hi << 4 | lo);
+        }
+        out->ssid_len = (uint8_t)len;
+        out->flags = NET_ARP_PIN_WIRELESS;
+    } else if (strcmp(word, "wired") != 0) {
+        return false;
+    }
+    if (!next_word(&p, word, sizeof word) || !ipv4_parse(word, &out->gateway) ||
+        !next_word(&p, word, sizeof word) || !ipv4_parse(word, &out->address) ||
+        !next_word(&p, word, sizeof word) || strlen(word) != 12 || *p != '\0' ||
+        p[-1] == ' ')
+        return false;
+    for (int i = 0; i < 6; i++) {
+        int hi = hex_value(word[2 * i]), lo = hex_value(word[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        out->mac[i] = (uint8_t)(hi << 4 | lo);
+    }
+    return firewall_arp_pin_valid(out);
+}
+
+static bool same_pin_key(const struct net_arp_pin *a, const struct net_arp_pin *b)
+{
+    return a->gateway == b->gateway && a->address == b->address &&
+           a->ssid_len == b->ssid_len &&
+           memcmp(a->ssid, b->ssid, a->ssid_len <= sizeof a->ssid ? a->ssid_len : 0) == 0;
+}
 
 /* "NAME BYTES": an app's name as NET_APP_CAP takes it and a decimal cap of
  * at least NET_APP_CAP_MIN (no sign, no leading zero, no overflow). */
@@ -413,6 +593,18 @@ static bool take_entry(enum list_kind kind, const char *text, struct firewall_co
             if (strcmp(conf->caps[i].app, cap.app) == 0)
                 return false;
         conf->caps[conf->cap_count++] = cap;
+        return true;
+    }
+    if (kind == LIST_PIN) {
+        struct net_arp_pin pin;
+        if (!pin_parse(text, &pin) || conf->pin_count >= NET_ARP_PINS_MAX)
+            return false;
+        /* A network's address twice: which MAC did root mean? A problem;
+         * the first stays (the caller then fails safe). */
+        for (size_t i = 0; i < conf->pin_count; i++)
+            if (same_pin_key(&conf->pins[i], &pin))
+                return false;
+        conf->pins[conf->pin_count++] = pin;
         return true;
     }
     if (kind == LIST_NETWORK) {
@@ -536,13 +728,14 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
     bool in_section = false, seen_enabled = false, seen_ping = false, seen_strict = false;
     bool seen_version = false, saw_allow = false, seen_rules = false, saw_rule = false;
     bool seen_caps = false, saw_cap = false, seen_checksum = false, after_checksum = false;
-    bool seen_guard = false, seen_guard_allow = false;
+    bool seen_guard = false, seen_guard_allow = false, seen_pins = false, saw_pin = false;
     unsigned version = 1;
-    uint32_t rules_said = 0, caps_said = 0;
+    uint32_t rules_said = 0, caps_said = 0, pins_said = 0;
     conf->count = 0;
     conf->network_count = 0;
     conf->cap_count = 0;
     conf->guard_allow_count = 0;
+    conf->pin_count = 0;
     /* Lines may be as long as the file (bounded by the caller:
      * FIREWALL_STORE_MAX on disk); a G7 build's "allow" line may be
      * longer than SETTINGS_LINE_MAX. */
@@ -647,6 +840,12 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
             rule_damage += bad;
         } else if (KEY("network")) {
             problems += parse_list(LIST_NETWORK, q, line_end, conf);
+        } else if (KEY("arp_pins")) {
+            problems += seen_pins || !parse_count(q, line_end, NET_ARP_PINS_MAX, &pins_said);
+            seen_pins = true;
+        } else if (KEY("arp_pin")) {
+            saw_pin = true;
+            problems += parse_list(LIST_PIN, q, line_end, conf);
         } else {
             unknown++;
         }
@@ -674,6 +873,10 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
     }
     /* Version 5 always says whether the guard is on (K413). */
     if (version >= 5 && !seen_guard)
+        problems++;
+    /* Version 6 always says how many pins it holds (K807); an `arp_pin`
+     * line or a count in any file must agree with it. */
+    if ((version >= 6 || seen_pins || saw_pin) && (!seen_pins || pins_said != conf->pin_count))
         problems++;
     /* Version 3 always says how many caps it holds (a version 2 file has
      * none); a `cap` line or a count in any file must agree with it. */
@@ -715,6 +918,21 @@ size_t firewall_restore_blocks(struct firewall_conf *conf, const struct firewall
             continue;
         }
         conf->rules[conf->count++] = *r;
+        added++;
+    }
+    /* Pinned ARP entries (K807): one the damaged file lost comes back -
+     * not one whose network and address the file pins otherwise. */
+    for (size_t i = 0; i < good->pin_count; i++) {
+        bool there = false;
+        for (size_t k = 0; k < conf->pin_count && !there; k++)
+            there = same_pin_key(&conf->pins[k], &good->pins[i]);
+        if (there)
+            continue;
+        if (conf->pin_count >= NET_ARP_PINS_MAX) {
+            left++;
+            continue;
+        }
+        conf->pins[conf->pin_count++] = good->pins[i];
         added++;
     }
     if (no_room != NULL)
