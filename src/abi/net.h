@@ -268,7 +268,7 @@
  * person logged in. NET_WIFI_FLAG_POWER_SAVE(_OFF) in the status say
  * what is in effect. */
 #define NET_WIFI_POWER_SAVE 42u
-/* The firewall: 48-63 (48-61 used so far; 62-63 free). */
+/* The firewall: 48-63 (all used since K807; 43-47 and 71-79 are free). */
 #define NET_FW_STATUS       48u
 #define NET_FW_RULES        49u
 #define NET_FW_ADD          50u

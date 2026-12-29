@@ -598,6 +598,49 @@ KTEST(agent_timed_grant_ends_by_itself)
     teardown();
 }
 
+/* Is the grant-expiry thread waiting (within `ms`) with a deadline
+ * (`timed`), or idle without one? */
+static bool expiry_waits(bool timed, uint64_t ms)
+{
+    static struct thread_wait_info w[512];
+    uint64_t until = timer_uptime_ms() + ms;
+    do {
+        size_t n = thread_wait_snapshot(w, 512);
+        for (size_t i = 0; i < n; i++)
+            if (strcmp(w[i].name, "agent-grants") == 0 && w[i].has_deadline == timed &&
+                (timed || w[i].idle))
+                return true;
+        thread_sleep_ms(10);
+    } while (timer_uptime_ms() < until);
+    return false;
+}
+
+/* K938: a timed grant taken back, or its agent removed, and the expiry
+ * thread rests again at once: before, it slept on towards the grant's
+ * end (an hour here), a timed wait for a grant that was gone. */
+KTEST(agent_timed_grant_taken_back_lets_the_expiry_thread_rest)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-rest", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "read " IN " for 1h");
+    bool timed = g > 0 && expiry_waits(true, 2000);
+    bool revoked = g > 0 && agent_revoke(id, (uint32_t)g, UID_ROOT) == 0;
+    bool rested = expiry_waits(false, 2000);
+    g = grant_text(id, "read " IN " for 1h");
+    bool timed_again = g > 0 && expiry_waits(true, 2000);
+    bool removed = agent_remove(id, UID_ROOT) == 0;
+    bool rested_again = expiry_waits(false, 2000);
+    teardown();
+    KCHECK(timed);
+    KCHECK(revoked);
+    KCHECK(rested);                     /* taken back: nothing timed is left */
+    KCHECK(timed_again);
+    KCHECK(removed);
+    KCHECK(rested_again);               /* the agent removed with it */
+}
+
 /* ------------------------------------------------------------- network -- */
 
 KTEST(agent_network_needs_a_grant_or_a_rule)

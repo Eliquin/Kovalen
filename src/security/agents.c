@@ -1385,9 +1385,11 @@ int agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by)
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(id);
     int err = a == NULL ? -ESRCH : -ENOENT;
+    bool timed = false;
     for (uint32_t i = 0; a != NULL && i < a->grant_count; i++) {
         if (a->grants[i].g.id != grant_id)
             continue;
+        timed = a->grants[i].g.expires_ms != 0;
         agent_grant_format(&a->grants[i].g, text, sizeof text);
         pass->taken[pass->count++] = a->grants[i];
         drop_grant_locked(a, i);
@@ -1403,6 +1405,11 @@ int agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by)
     size_t closed = err == 0 ? close_uncovered(id, pass) : 0;
     mutex_unlock(&control_mutex);
     kfree(pass);
+    /* A timed grant taken back: the expiry thread looks again, or it
+     * slept on towards that grant's end (an hour at most) though nothing
+     * timed was left - a wait for nothing, said as a timed one (K938). */
+    if (timed)
+        expiry_kick();
     if (err == 0)
         security_event(SECURITY_EVENT_AGENT, by, current_pid(), name,
                        "grant #%u taken back (%lu open closed): %s", grant_id,
@@ -1653,10 +1660,12 @@ int agent_remove(uint32_t id, uint32_t by)
     struct agent *a = lookup_locked(id);
     struct agent *gone = NULL;
     char name[AGENT_NAME_MAX] = "";
+    bool timed = false;
     if (a != NULL) {
         strlcpy(name, a->name, sizeof name);
         record_locked(a, AGENT_RECORD_REMOVED, AGENT_RIGHT_CONTROL, 0, 0, current_pid(), by, "",
                       "removed: its grants are gone", when, up);
+        timed = a->timed > 0;
         a->grant_count = a->net_grants = a->timed = 0;
         a->removed = true;
         a->revocations++;
@@ -1670,6 +1679,8 @@ int agent_remove(uint32_t id, uint32_t by)
         return -ESRCH;
     /* Its programs are being ended; whatever they still hold goes. */
     kfree(gone);
+    if (timed)
+        expiry_kick();                  /* its timed grants went too (K938) */
     security_service_kick();
     security_event(SECURITY_EVENT_AGENT, by, current_pid(), name, "agent removed (id %u)", id);
     return 0;
