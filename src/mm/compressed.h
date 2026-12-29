@@ -7,8 +7,10 @@
  *
  * THE POOL
  * Pool pages are kernel pages from the page allocator. Each holds slots
- * of one size class, with a 32-byte header at its start (the class, which
- * slots are used, its place in its class's list of pages with room).
+ * of one size class and nothing else: what the pool knows about it (the
+ * class, which slots are used, its place in its class's list of pages
+ * with room) is in a descriptor in the kernel's own memory (K877), so
+ * damage to a pool page can only spoil stored bytes, never the pool.
  * The classes are "n slots per page" for n = 2..63, so a stored page costs
  * at most half a pool page and the space lost to rounding is small. A
  * page that compresses to more than half a page is not stored (-E2BIG):
@@ -18,9 +20,11 @@
  * past a quarter of RAM (-ENOSPC).
  *
  * HANDLES
- * A handle is (pool page frame number << 6) | slot: 40 bits at most, so it
- * fits in a parked entry's address bits. 0 is never a handle; COMPRESSED_ZERO
- * (frame 0, slot 1: frame 0 is never a pool page) is the zero page. The
+ * A handle is (descriptor index << 6) | slot: 40 bits at most, so it fits
+ * in a parked entry's address bits. 0 is never a handle; COMPRESSED_ZERO
+ * (index 0, slot 1: index 0 is never a descriptor) is the zero page. A
+ * handle is checked against the descriptors alone: no frame is read for
+ * one the pool doesn't own. The
  * owner of a handle (the parked entry that holds it) is the only one who
  * loads or frees it: loading needs no lock.
  *
@@ -60,6 +64,7 @@ struct compressed_stats {
     uint64_t pages;         /* pages stored (zero pages included)          */
     uint64_t zero_pages;    /* of them, all-zero (no pool space)           */
     uint64_t pool_pages;    /* pool pages holding them                     */
+    uint64_t meta_pages;    /* the pool's descriptor pages (kept)          */
     uint64_t bytes;         /* compressed bytes stored                     */
     uint64_t counted;       /* compressed_counted_pages()                  */
     uint64_t stored_total;  /* stores since boot                           */
@@ -79,15 +84,20 @@ void compressed_set_strict(bool strict);
 
 /* Tests only: the pool's cap in pages (0: back to a quarter of RAM). */
 void compressed_set_cap_for_tests(uint64_t pages);
-/* Tests only: damage the stored bytes of `handle` (not COMPRESSED_ZERO),
- * so that loading it fails. */
 /* Tests only: where a stored page's slot is, and its size in bytes (it
  * stays readable while another slot keeps its pool page). */
 const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes);
+/* Tests only: damage the stored bytes of `handle` (not COMPRESSED_ZERO),
+ * so that loading it fails. */
 void compressed_damage_for_tests(uint64_t handle);
-/* Tests only (K854): damage a pool page's header (its slot size; the old
- * one returned) or a slot's stored length. */
-uint16_t compressed_set_slot_size_for_tests(uint64_t handle, uint16_t size);
+/* Tests only (K854): set a slot's stored length; the old one returned. */
 uint16_t compressed_set_length_for_tests(uint64_t handle, uint16_t len);
+/* Tests only (K877): stores open new pool pages, never ones others left
+ * room in, while on; so a test's pages hold only its own slots. */
+void compressed_fresh_pages_for_tests(bool on);
+/* Tests only (K877): overwrite every used slot of the pool page holding
+ * `handle` with `byte` (lengths and data). Only on a page of the test's
+ * own (compressed_fresh_pages_for_tests). */
+void compressed_scribble_pool_page_for_tests(uint64_t handle, uint8_t byte);
 
 #endif

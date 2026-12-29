@@ -368,3 +368,101 @@ allocation is now checked with the known free run back; 8/8.
 | Test layout and pmm refill races could fail a test spuriously | plausible | watched in the full run |
 | Nested restart overwrites the outer one | true but pre-existing, low | noted |
 
+## Audit 3, round 1 fixes (wip/audit-arch, 29 December 2026)
+
+| Fix | Test | Mutation |
+|---|---|---|
+| x2APIC ICR fence | none can fail in QEMU (TCG doesn't reorder); Legion | - |
+| Panic owner: NMIs halt only other CPUs | an_nmi_during_a_panic_stops_only_the_other_cpus (the rule) | caught |
+| Unclaimed NMI let go and reported | an_nmi_nobody_claims_is_counted_and_let_go | caught (the kernel panicked) |
+| #DF never a program's fault | none (needs a real double fault) | - |
+| Syscall frame mark 0x100 | static assert | caught (the build stops) |
+
+Related tests on 1 and 4 CPUs, twice each: 50/50 and 52/52.
+
+### Fresh review of the audit 3 round 1 fixes (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| x2APIC fence, #DF, syscall mark: correct | true | - |
+| F2.1 a nested panic now reads the APIC before seeing the claim | true | returns first; touches nothing |
+| F2.2 x2APIC id 0xFFFFFFFE collides with EARLY | true, theoretical | such ids count as no reading |
+| F2.3 the comment on the HPET comparator | true (32-bit wrap) | comment fixed |
+| F3.1 port 0x61 status read without its enable bits | true | idt_nmi_reason_is_error; test; mutation caught |
+| F3.2 an unclaimed-NMI flood hangs silently | true | over 10000 per watchdog round is fatal (no test: it panics) |
+| F3.3 check_hpet_nmi's comment moved | true | fixed |
+| TSC-deadline and EOI WRMSRs also unfenced | true, no data handed over | noted (K876) |
+| Tests: the owner rule only, not idt.c's call | true | stated; a panic can't run in a KTEST |
+
+After the fixes: the related tests on 1 CPU, twice, 48/48. (Correction, 29 December 2026: the run called "4 CPUs" had TEST_SMP=1, which is one CPU - TEST_SMP is a count. Rerun on 4 CPUs with the panic tests added: 58/58.)
+
+## K870: the speculation protections (wip/audit-arch, 29 December 2026)
+
+Owner, 29 December 2026: SPEC_CTRL (0x48) and PRED_CMD (0x49) may be written, with their cost measured.
+
+| What | Where | Test (mutation) |
+|---|---|---|
+| The decision rule from CPUID 7, ARCH_CAPABILITIES, AMD's leaf, SMT, GDS | spec.c spec_decide | speculation_protections_follow_what_the_cpu_says (VERW on MD_CLEAR with MDS_NO: caught; eIBRS without IBRS_ALL: caught) |
+| Enhanced IBRS on every CPU, read back | spec.c apply_here | speculation_protections_are_on_as_decided (checks each CPU) |
+| IBPB on a change of account or agent | spec.c spec_domain_step | an_ibpb_comes_only_when_the_account_or_agent_changes (IBPB on every switch: caught) |
+| VERW on interrupt_return and user_enter | interrupts.asm, user_entry.asm | programs_run_with_verw_on_every_return (ud2 in its place: caught) |
+| VERW on the NMI (paranoid) return to a program | interrupts.asm | an_nmi_in_a_program_returns_through_verw, 4 CPUs (ud2: caught) |
+| lfence after the conditional swapgs | interrupts.asm | none possible in QEMU (no speculation to observe) |
+| spec_index on the syscall table, handle tables, agent gate | syscall.c, object.c | a_table_index_is_masked_past_the_end (wrong mask: caught) |
+| The report for programs | abi/hwinfo.h, cpu_sensors.c | static assert that the flags agree |
+
+Cost (tools/bench_ab.sh, 5 alternated boots each, proc_syscall, arch_irq, sched_switch): 0 better, 0 worse, 19 the same within the noise. Under QEMU only the fence and the masks run; IBRS, IBPB and VERW need the Legion's numbers (K870).
+
+### Fresh review of K870 (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| F1 the paranoid (NMI) return to a program has no VERW | true | VERW added; counted; test with NMIs to busy programs; mutation caught |
+| F2 VERW on MD_CLEAR with MDS_NO clears nothing for MMIO; MMIO alone needs no clear on return | true (Intel: FB_CLEAR; Linux clears for MMIO alone only on VM entry) | VERW for MDS or TAA with MD_CLEAR; SPEC_GAP_CLEAR without it; the Legion's class needs none |
+| F3 "Enhanced IBRS on" overclaims: Branch History Injection; GDS, TAA unreported | true | SPEC_GAP_BHI, SPEC_GAP_GDS reported; TAA in the rule; the BHI clear sequence open (K870) |
+| F4 Hyper-Threading: sibling not covered, not reported | true | SPEC_GAP_SMT (CPUID 0xB); STIBP open (K870) |
+| F5 edge cases: TAA, FB_CLEAR, AMD, no allow-list, idle | TAA and AMD true, fixed; the rest true but harmless | written in spec.c |
+| F6 the handle table's lookup is not masked | true | spec_index in handle_get and handle_close_if; the agent gate gets the masked number |
+| F7 no spec_index test; one CPU checked; the IBPB test leaves a fake domain | true | tests added; each CPU's SPEC_CTRL read back; the real domain put back |
+| F8 the flags stay writable after boot; the test hook ships | true, low | open (K870) |
+
+After the fixes: the speculation, NMI, handle, signal and system call tests, twice, 42/42 on 1 CPU and 48/48 on 4 CPUs.
+
+### The full test before Helium-848, and the camera race test (29 December 2026)
+
+Full `make test` on d45713c: plain kernel 1757/1757; IOMMU 723/724 - `a_closing_camera_stream_races_the_switch_and_stop_safely` (900 closes, no ending met a closing stream). Rerun 3 times behind the IOMMU: 1/3; in no-AML 310/311 the same test. Every other part passed (host checks, Secure Boot, boot policy, boot stages, recovery, boot menu, GPT stick, secure screen, hw faults, service kill, scrollback, battery, Rust and C# checks, quick fuzzers, early fault, C# 20/20).
+
+Bisected: Development 3-9 hits per 200 closes; 9e4d431 the same; 4419e03 (NMI code the test never runs) none. The window - a stream with no reference left, still current - is a few instructions wide (the test's streams never start, so the slow stop never widens it), and under QEMU meeting it depended on the kernel's layout. Fixed in the test: a destroy hook runs the three ending paths inside the window on every close (20 closes, 60 met at 0, every run); the racer part stays, its hits reported. Mutation (a reference taken at 0, the original bug): caught.
+
+## K877: the compressed pool's bookkeeping out of its pages (29 December 2026)
+
+Outside review of src/mm (owner, 29 December 2026), checked against the code:
+
+| Claim | Verdict | Action |
+|---|---|---|
+| A damaged pool header ends the program at the fault, then panics the kernel in the teardown's compressed_free | true (vmm teardown frees parked handles; decode refused the same header) | descriptors in kernel memory; the test overwrites a program's whole pool page and lets the teardown run |
+| The K854 test restores the header before freeing, hiding it | true | it no longer restores |
+| decode dereferences the frame a handle names before knowing it is a pool page | true | handles name descriptors; no frame is read for an unknown handle |
+| Separate a bad handle (kernel bug, panic) from damaged pool memory (end the program) | agreed | a bad handle still panics; damage can no longer reach the bookkeeping |
+| (found while checking) the header's list links reached the next allocation | true | gone with the header |
+
+Tests: 130/130 mm tests twice on 1 CPU, 36/36 compressed/cold/reclaim twice on 4 CPUs. Mutation (decode trusting the page's stored length): caught.
+
+Cost (tools/bench_ab.sh, 5 alternated boots, mm_compressed and mm_fault): 2 better, 0 worse, 12 the same - load_text_page 5124 -> 2432 ns, store_free_text_page 9532 -> 7744 ns (QEMU; why the load halved is not measured apart: the classes are 32 bytes wider, and no pool page's header is read).
+
+### Fresh review of K877 (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No race a correct caller can hit; the fault-kill-teardown path no longer panics | true | - |
+| 1 A stale or doubly freed handle comes back bit for bit (LIFO reuse, slot 0 first) and names the next owner's slot | true | 8-bit generation in each handle; test; mutation caught |
+| 2 A damaged parked page-table entry still panics at teardown | true | the generation catches most; page tables are kernel memory: open in K877 |
+| 3 Descriptor pages outside the cap and the promise | true | counted (meta_pages); the round-trip test checks; mutation caught |
+| 4 Descriptor fields read without the lock (formal race; a bad handle could see a new frame with an old class) | true, low | frame published last with release, read with acquire; used atomic; slot bounded to the page |
+| 5 The scribble hook hits other programs' slots in a shared pool page | true (test only) | compressed_fresh_pages_for_tests: the test's pages are its own |
+| 6 The test hooks decode without the lock | true (test only) | under pool_lock |
+| 7 Free slots stay dirty after a scribble | true, harmless | only used slots are scribbled |
+| 8 The full-path test: teardown frees the scribbled handle; the kill code isn't checked exactly | true | stated; the teardown free that panicked is exercised |
+| 9 Header comments misplaced | true | fixed |
+
+After the fixes: mm tests 132/132 twice on 1 CPU; compressed, cold, reclaim and camera race 40/40 twice on 4 CPUs.

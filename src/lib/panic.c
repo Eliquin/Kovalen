@@ -13,21 +13,55 @@
 #include "sched/thread.h"
 #include "arch/x86_64/idt.h"
 #include "lib/crash_report.h"
+#include "arch/x86_64/lapic.h"
 
-/* Becomes true the first time panic starts. Atomic on both sides (G8c:
- * it was exchanged atomically but read as a plain volatile). */
-static bool panicking;
+/* Who is panicking: 0 nobody yet, else the CPU's local APIC id + 1, or
+ * PANIC_OWNER_EARLY before the local APIC can be read (one CPU then).
+ * One word, set once, so "a panic is on" and "on which CPU" can never
+ * disagree - even for an NMI that comes between two instructions of
+ * panic_begin (audit 3: the CPU printing the report used to halt itself
+ * on the next NMI, the HPET watchdog's every second, cutting the report
+ * off). By the APIC, not GS: an NMI can come in the middle of a swapgs. */
+static uint32_t panic_owner;
 
 bool panic_in_progress(void)
 {
-    return __atomic_load_n(&panicking, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&panic_owner, __ATOMIC_ACQUIRE) != 0;
+}
+
+static uint32_t this_cpu_as_owner(void)
+{
+    if (!lapic_ready())
+        return PANIC_OWNER_EARLY;
+    uint32_t id = lapic_id();
+    /* 0xFFFFFFFF is x2APIC's broadcast id, never a CPU's; 0xFFFFFFFE
+     * would read as PANIC_OWNER_EARLY. Neither is real: such a reading is
+     * as good as none (review of audit 3). */
+    return id < 0xFFFFFFFEu ? id + 1 : PANIC_OWNER_EARLY;
+}
+
+bool panic_owner_is(uint32_t owner, uint32_t me)
+{
+    return owner != 0 && (owner == PANIC_OWNER_EARLY || owner == me);
+}
+
+bool panic_here(void)
+{
+    uint32_t owner = __atomic_load_n(&panic_owner, __ATOMIC_ACQUIRE);
+    return owner != 0 && panic_owner_is(owner, this_cpu_as_owner());
 }
 
 bool panic_begin(void)
 {
     interrupts_disable();
-    /* Atomically set the flag and see if it was already set. */
-    if (__atomic_exchange_n(&panicking, true, __ATOMIC_SEQ_CST)) {
+    /* A crash while handling a crash: stop, touching nothing - not even
+     * the local APIC, which might be what faulted (review of audit 3). */
+    if (panic_in_progress())
+        return false;
+    /* Atomically claim the panic and see if it was already claimed. */
+    uint32_t nobody = 0;
+    if (!__atomic_compare_exchange_n(&panic_owner, &nobody, this_cpu_as_owner(), false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
         /*
          * We crashed WHILE handling a crash (e.g. the stack trace code
          * touched bad memory). Printing more could crash again in a loop,

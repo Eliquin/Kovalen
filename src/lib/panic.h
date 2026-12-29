@@ -40,6 +40,13 @@ __attribute__((noreturn)) void panic_finish(void);
 
 /* True once a panic has started (e.g. so the screen code can skip locks). */
 bool panic_in_progress(void);
+/* True on the CPU that is printing the panic's report (idt.c: an NMI
+ * there is ignored; on every other CPU it halts). */
+bool panic_here(void);
+/* The rule panic_here applies, apart (a test checks it): does the claim
+ * `owner` (0 nobody, APIC id + 1, or PANIC_OWNER_EARLY) name `me`? */
+#define PANIC_OWNER_EARLY 0xFFFFFFFFu
+bool panic_owner_is(uint32_t owner, uint32_t me);
 
 /*
  * __builtin_expect tells the compiler the condition is almost always true,

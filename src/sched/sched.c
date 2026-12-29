@@ -170,6 +170,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "arch/x86_64/spec.h"
 #include "sched/thread.h"
 #include "arch/x86_64/cpu_idle.h"
 #include "sched/wait.h"
@@ -810,6 +811,7 @@ static void switch_hardware(struct cpu *c, struct thread *previous, struct threa
         return;
     user_mode_set_kernel_stack((uint64_t)(next->stack + next->stack_pages * PAGE_SIZE));
     vmm_activate(process_address_space(next->process));
+    spec_switch_to(next->process);      /* IBPB on a change of account or agent */
     /* Each program thread has its own FS base (its thread-local storage,
      * see SYS_THREAD). The kernel never uses FS, so the register simply
      * holds the value of the last program thread that ran here; one wrmsr

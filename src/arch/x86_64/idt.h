@@ -9,13 +9,22 @@
  * Everything on the stack when interrupt_handler() is called, in memory
  * order. It must match the push order in interrupts.asm exactly.
  */
+/* The "vector" syscall_entry (user_entry.asm) puts in a system call's
+ * frame. Past every real vector (0-255): it once was 0x80, which is also a
+ * vector handed to message-signalled interrupts, so an interrupt there
+ * that cut into user code with rax == -EINTR looked like an interrupted
+ * system call and was "restarted" (audit 3). */
+#define INTERRUPT_FRAME_SYSCALL 0x100
+_Static_assert(INTERRUPT_FRAME_SYSCALL > 255, "the system call mark must be no vector");
+
 struct interrupt_frame {
     /* pushed by interrupt_common in interrupts.asm (last pushed = first here) */
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
     uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
 
     /* pushed by our stub */
-    uint64_t vector;        /* interrupt number 0-239 or 255 */
+    uint64_t vector;        /* interrupt number 0-239 or 255, or
+                               INTERRUPT_FRAME_SYSCALL                  */
     uint64_t error_code;    /* from the CPU, or 0    */
 
     /* pushed automatically by the CPU */
@@ -73,6 +82,13 @@ void irq_unregister_shared(int irq, shared_irq_handler_t handler, void *context)
  * interrupt handler isn't a thread, so there is nothing to put to sleep.
  */
 bool in_interrupt(void);
+/* How many NMIs no handler claimed and were let go (the watchdog says). */
+uint64_t idt_unclaimed_nmis(void);
+/* How many of them came while a program ran (the paranoid return to it). */
+uint64_t idt_user_nmis(void);
+/* Does port 0x61's value name a hardware error as an NMI's cause (SERR or
+ * IOCHK, each only while its NMI is enabled)? */
+bool idt_nmi_reason_is_error(uint8_t reason);
 
 /* Interrupts delivered on each legacy line (IRQ 0-15) since boot, spurious
  * ones, and which lines have a handler (bit = line). Read-only. */

@@ -12,10 +12,13 @@ bits 64
 %define EFAULT 14
 %define USER_DATA_SELECTOR (0x18 | 3)
 %define USER_CODE_SELECTOR (0x20 | 3)
-%define SYSCALL_VECTOR 0x80     ; marks a syscall in struct interrupt_frame
+%define SYSCALL_VECTOR 0x100    ; marks a syscall in struct interrupt_frame: no
+                                ; real vector (idt.h INTERRUPT_FRAME_SYSCALL)
 
 extern syscall_dispatch         ; syscall.c
 extern interrupt_return         ; interrupts.asm: restore registers + iretq
+extern spec_verw_on_return      ; spec.c
+extern verw_selector            ; spec.c
 
 ; Fields of this CPU's struct cpu (percpu.h), reached through GS.
 %define PERCPU_SYSCALL_STACK 8  ; top of the running thread's kernel stack
@@ -150,6 +153,12 @@ user_enter:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
+    ; A program's first run: its buffers emptied too, as on every return
+    ; (interrupt_return; spec.c).
+    cmp byte [rel spec_verw_on_return], 0
+    je .no_verw
+    verw [rel verw_selector]
+.no_verw:
     swapgs
     iretq
 

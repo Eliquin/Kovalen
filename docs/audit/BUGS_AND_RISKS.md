@@ -340,3 +340,30 @@ K868 collects the small items (one batch).
 - thread_set_priority against a steal: true but harmless (no queue weight
   goes wrong).
 
+
+
+## 3. src/arch (29 December 2026)
+
+Four fresh reviews (correctness, concurrency, security, maturity and
+performance), none of which saw PLAN.md or docs/. Every claim checked
+against the code; verdicts:
+
+| Claim | Found by | Verdict | Action |
+|---|---|---|---|
+| x2APIC ICR WRMSR not serializing: a shootdown IPI can overtake its request and the requester panics | 3 of 4 | confirmed (SDM 11.12.3) | fixed: mfence; lfence (QEMU's TCG can't show the reorder; no test can fail without it here) |
+| The panicking CPU halts itself on the next NMI (HPET watchdog, 1 s) | concurrency | confirmed | fixed: the owner ignores NMIs; test of the owner rule |
+| An unclaimed NMI panics (back-to-back NMIs, platform NMIs) | correctness | confirmed | fixed: counted, let go unless SERR/IOCHK; test with a self-NMI |
+| #DF with a ring-3 CS treated as the program's fault | correctness | confirmed (SDM 6.15) | fixed; no test (needs a real double fault) |
+| Syscall frame mark 0x80 equals MSI vector 128 | correctness | confirmed (dynamic 64-239) | fixed: 0x100 and a static assert |
+| Non-canonical RCX after syscall, iretq #GP after swapgs | security, correctness | true, unreachable today | K872 |
+| No speculative-execution mitigations | security, maturity | confirmed | K870 (owner: MSRs) |
+| MSRs written outside the list (PAT, TSC_ADJUST) | security, maturity | confirmed | K871 (owner) |
+| Machine checks: CR4.MCE, no bank report, no CMCI, no microcode | maturity | confirmed | K873 |
+| No I/O APIC | maturity | confirmed (no code in src) | K874 |
+| Shootdown cost, PGE toggling, no PCID | maturity, concurrency | confirmed by reading; costs not measured | K875 |
+| NMI nested on the IST stack after a fixed-up fault in an NMI panic | concurrency, correctness | true; with the owner fix the nested NMI returns, the outer frame may be overwritten (report only) | K876 |
+| A starting CPU reads stale translations before joining online_mask | concurrency | plausible, not shown | K876 watch |
+| Lower items (guards, CR4 bits, SYSENTER, fake vectors, xAPIC timeout, stale MSI, irq_register race, LINT1, EFI FPU, monitor line, sysret, MSI lock, polling, 64 CPUs) | various | true, low | K876 |
+
+Server lens: K873 (machine-check reporting) and K874 (I/O APIC, interrupts
+spread over CPUs) matter most for a server; the 64-CPU limit is in K876.

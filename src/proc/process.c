@@ -971,7 +971,7 @@ int process_kill_because(struct process *p, int code)
 
 /* The "vector" syscall_entry stores in a system call's frame
  * (user_entry.asm, SYSCALL_VECTOR). */
-#define FRAME_SYSCALL_VECTOR 0x80
+#define FRAME_SYSCALL_VECTOR INTERRUPT_FRAME_SYSCALL
 
 void process_report_threads(struct process *p)
 {

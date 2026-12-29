@@ -104,6 +104,9 @@ void lapic_eoi(void);
  * or off). An NMI ignores the vector and can't be blocked by `cli`. */
 void lapic_send_ipi(uint32_t apic_id, uint8_t vector);
 void lapic_send_nmi(uint32_t apic_id);
+/* Can lapic_id() be read yet (the registers are mapped, or x2APIC)? A
+ * panic before that has no local APIC to name its CPU by. */
+bool lapic_ready(void);
 
 /* The measured timer speed after its divider (counts per millisecond, so
  * 1000 = 1 MHz), 0 if not measured. For the boot log. */

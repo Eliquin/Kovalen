@@ -1188,6 +1188,16 @@ static int camera_racer(void *argument)
     return 0;
 }
 
+/* Every ending path, run from inside the closing stream's window (the
+ * destroy hook): each must see the stream at 0 and leave it alone. */
+static void end_it_every_way(void)
+{
+    (void)camera_stop_pid(0);
+    (void)camera_stop_subject(0, "kernel");
+    (void)camera_set_off(true);
+    (void)camera_set_off(false);
+}
+
 KTEST(a_closing_camera_stream_races_the_switch_and_stop_safely)
 {
     struct dma_stats before, after;
@@ -1205,24 +1215,41 @@ KTEST(a_closing_camera_stream_races_the_switch_and_stop_safely)
     struct camera_who who;
     camera_who_of(NULL, &who);
     struct camera_config want = { 0 };
+    /* Then 200 streams closed while the racer ends them at will (or 30 s):
+     * real concurrency, and the stream state checked at the end. Whether
+     * the racer meets the window by chance depends on timing - under QEMU
+     * on the code's very layout (a change in an unrelated file took it
+     * from 3-9 hits per 200 to none in 900) - so it is reported, not
+     * required: the window is met on purpose above. */
+    uint32_t opened = 0;
+    int bad_open = 0;
+    /* First the window met on purpose: a few closes with the ending paths
+     * run inside it, each one must count as raced (and not take a
+     * reference at 0, which panicked before the fix). */
+    uint64_t raced_on_purpose = camera_test_raced_destroys();
+    uint32_t closed_on_purpose = 0;
+    camera_test_set_destroy_hook(end_it_every_way);
+    for (int i = 0; i < 20 && bad_open == 0; i++) {
+        struct kobject *s = NULL;
+        int err = camera_open(&who, &want, &s);
+        if (err != 0) {
+            if (err != -EBUSY)
+                bad_open = err;
+            thread_sleep_ms(1);
+            continue;
+        }
+        closed_on_purpose++;
+        kobject_put(s);
+    }
+    camera_test_set_destroy_hook(NULL);
+    raced_on_purpose = camera_test_raced_destroys() - raced_on_purpose;
     __atomic_store_n(&racer_done, false, __ATOMIC_RELEASE);
     racer_rounds = 0;
     struct thread *t = thread_create("camera racer", camera_racer, NULL);
     KCHECK(t != NULL);
-    /* At least 200 streams closed, and on until an ending has met a stream
-     * being destroyed (the window is a matter of timing: one full run under
-     * the IOMMU closed 200 without a hit), at most 5000 streams or 30 s:
-     * each close stops the device for at least 1 ms with no reference left,
-     * and the racer runs meanwhile (on one CPU, while the closer sleeps).
-     * 30 s, not 10: since the stop no longer frees the stream's 65 pages
-     * (xhci.c, STREAM PAGES) its window is shorter, and behind the IOMMU
-     * two runs of four closed about 300 streams in 10 s without a hit. */
-    uint32_t opened = 0;
-    int bad_open = 0;
     uint64_t raced = camera_test_raced_destroys();
     uint64_t until = timer_uptime_ms() + 30000;
-    while ((opened < 200 || camera_test_raced_destroys() == raced) &&
-           opened < 5000 && timer_uptime_ms() < until && bad_open == 0) {
+    while (opened < 200 && timer_uptime_ms() < until && bad_open == 0) {
         struct kobject *s = NULL;
         int err = camera_open(&who, &want, &s);
         if (err != 0 && err != -EACCES && err != -EBUSY)
@@ -1250,7 +1277,12 @@ KTEST(a_closing_camera_stream_races_the_switch_and_stop_safely)
     KCHECK_EQ(bad_open, 0);
     KCHECK_EQ(joined, 0);
     KCHECK(opened >= 50);
-    KCHECK(raced > 0);                              /* the window was really hit */
+    /* The window met on purpose, every time (the stop and the subject's
+     * stop each count one; the switch ends it through the same check). */
+    KCHECK(closed_on_purpose >= 10);
+    KCHECK(raced_on_purpose >= 2u * closed_on_purpose);
+    kprintf("  camera race on purpose: %u closes, %lu met at 0; by chance: %lu\n",
+            closed_on_purpose, (unsigned long)raced_on_purpose, (unsigned long)raced);
     KCHECK(off_at_end);
     KCHECK(!(info.flags & CAMERA_IN_USE));
     KCHECK(!(info.flags & CAMERA_OFF));

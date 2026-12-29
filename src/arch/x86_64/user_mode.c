@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "arch/x86_64/user_mode.h"
+#include "arch/x86_64/spec.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/fpu.h"
 #include "arch/x86_64/gdt.h"
@@ -109,6 +110,7 @@ void user_mode_init(void)
         klog_warn("CPU: no SMEP - the kernel may run code from program memory");
     if (!smap_enabled)
         klog_warn("CPU: no SMAP - the kernel may read program memory by mistake");
+    spec_init();
     syscall_setup();
 }
 
@@ -127,6 +129,7 @@ void user_mode_init_cpu(void)
         cr4 |= CR4_UMIP;
     write_cr4(cr4);
     this_cpu()->cr4 = read_cr4();
+    spec_init_cpu();
     syscall_setup();
 }
 

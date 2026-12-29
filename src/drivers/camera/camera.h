@@ -146,6 +146,9 @@ void     camera_test_switch_read_fault(int err);
 uint64_t camera_test_ender_ended(void);
 uint64_t camera_test_shutter_reads(void);
 uint64_t camera_test_raced_destroys(void);      /* a STOP met a closing stream */
+/* Called at the start of a stream's destroy (no reference left, still
+ * current); NULL: none. Tests only. */
+void camera_test_set_destroy_hook(void (*hook)(void));
 void     camera_test_forget_shutter(void);
 
 #endif

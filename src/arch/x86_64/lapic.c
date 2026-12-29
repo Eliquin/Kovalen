@@ -77,6 +77,11 @@ bool lapic_x2apic_mode(void)
     return x2apic;
 }
 
+bool lapic_ready(void)
+{
+    return x2apic || mmio != NULL;
+}
+
 uint32_t lapic_timer_counts_per_ms(void)
 {
     return counts_per_ms;
@@ -295,6 +300,14 @@ static void send(uint32_t apic_id, uint32_t low)
 {
     uint64_t flags = irq_save();
     if (x2apic) {
+        /* In x2APIC mode the ICR write is a WRMSR, which is NOT serializing
+         * (SDM vol. 3, 11.12.3): the IPI may reach the target before this
+         * CPU's earlier stores are visible to it - a shootdown's request
+         * word, read at once by the target, still clear. mfence makes the
+         * stores visible, lfence keeps the WRMSR from starting before
+         * (Linux's weak_wrmsr_fence does the same). The MMIO write of
+         * xAPIC mode is uncached and ordered after them already. */
+        __asm__ volatile ("mfence; lfence" ::: "memory");
         wrmsr(0x800 + (REG_ICR_LOW >> 4), (uint64_t)apic_id << 32 | low);
     } else {
         uint32_t guard = 0;

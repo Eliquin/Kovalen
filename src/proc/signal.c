@@ -25,7 +25,7 @@
 #include "security/agents.h"
 
 /* user_entry.asm marks a system call's frame with this "vector". */
-#define SYSCALL_FRAME_VECTOR  0x80
+#define SYSCALL_FRAME_VECTOR  INTERRUPT_FRAME_SYSCALL
 /* `syscall` is 2 bytes (0F 05): a restart moves rip back over it. */
 #define SYSCALL_INSTRUCTION_SIZE 2
 /* The x86-64 ABI lets a function use 128 bytes below rsp unannounced. */

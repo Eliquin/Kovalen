@@ -13,6 +13,7 @@
  *   3. Return a negative error code for anything wrong. A bad system call
  *      must never harm the kernel or any other process.
  */
+#include "arch/x86_64/spec.h"
 #include "session/account_sys.h"
 #include <stdint.h>
 #include "session/session.h"
@@ -939,12 +940,16 @@ void syscall_dispatch(struct interrupt_frame *frame)
     /* A program running as an AGENT (security/agents.h): only the calls
      * in an agent's lot (one load and a branch for every other program). */
     uint32_t agent = thread_current()->cred.agent;
-    if (number >= SYS_COUNT || syscall_table[number] == NULL)
+    /* The table is indexed by `slot`, never by `number`: while the bounds
+     * check is still being guessed, a number past the table must not
+     * fetch a "function" from memory after it (Spectre v1; spec.h). */
+    uint64_t slot = spec_index(number, SYS_COUNT);
+    if (number >= SYS_COUNT || syscall_table[slot] == NULL)
         result = -ENOSYS;
-    else if (agent != 0 && (result = agent_syscall_gate(agent, number, frame->rdi)) < 0)
+    else if (agent != 0 && (result = agent_syscall_gate(agent, slot, frame->rdi)) < 0)
         ;                               /* refused, and recorded */
     else
-        result = syscall_table[number](frame->rdi, frame->rsi, frame->rdx,
+        result = syscall_table[slot](frame->rdi, frame->rsi, frame->rdx,
                                        frame->r10, frame->r8);
     frame->rax = (uint64_t)result;
 
