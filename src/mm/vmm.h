@@ -252,12 +252,19 @@ int64_t vmm_unmap_range_each(struct address_space *space, uintptr_t va, size_t p
  * mapped again (a CPU could read the old frame through a stale entry
  * while the new one is written). Meant for CLEAN pages: an entry the CPU
  * had not marked dirty can't be written through a stale translation (a
- * write must set the dirty bit, which walks the tables and faults). Empty
- * page tables are left in place (freed with the space, or by a later
- * unmap of the range). */
+ * write must set the dirty bit, which walks the tables and faults).
+ * Page tables an unmap leaves empty are unlinked at once and freed by the
+ * flush, after every CPU forgot its cached walks through them (K843: they
+ * used to stay in place, charged to the program, until a later unmap of
+ * the range or its end); their charge goes back at once (the space is
+ * alive then). An unmap that finds the list full flushes first - an early
+ * flush is always allowed. Start a batch zeroed ({ 0 }). */
+#define VMM_BATCH_TABLES 24
 struct vmm_unmap_batch {
-    uint64_t cpus;              /* had one of the spaces loaded            */
-    size_t   pages;             /* entries cleared since the last flush    */
+    uint64_t    cpus;           /* had one of the spaces loaded            */
+    size_t      pages;          /* entries cleared since the last flush    */
+    size_t      table_count;    /* emptied tables waiting for the flush    */
+    phys_addr_t tables[VMM_BATCH_TABLES];
 };
 int  vmm_unmap_if_batched(struct address_space *space, uintptr_t va, phys_addr_t expected,
                           bool *dirty_out, struct vmm_unmap_batch *batch);

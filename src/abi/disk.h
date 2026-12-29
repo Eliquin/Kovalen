@@ -513,4 +513,21 @@ struct disk_homes_busy {
     char     programs[200];         /* RELEASE -EBUSY: who has files open   */
 };
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct disk_gap) == 16, "ABI");
+_Static_assert(sizeof(struct disk_homes_busy) == 200, "ABI");
+_Static_assert(sizeof(struct disk_homes_key) == 48, "ABI");
+_Static_assert(sizeof(struct disk_homes_request) == 152, "ABI");
+_Static_assert(sizeof(struct disk_homes_status) == 808, "ABI");
+_Static_assert(sizeof(struct disk_info) == 328, "ABI");
+_Static_assert(sizeof(struct disk_job) == 448, "ABI");
+_Static_assert(sizeof(struct disk_keep_info) == 288, "ABI");
+_Static_assert(sizeof(struct disk_keep_request) == 152, "ABI");
+_Static_assert(sizeof(struct disk_keep_status) == 464, "ABI");
+_Static_assert(sizeof(struct disk_layout) == 12888, "ABI");
+_Static_assert(sizeof(struct disk_part) == 376, "ABI");
+_Static_assert(sizeof(struct disk_request) == 352, "ABI");
+_Static_assert(sizeof(struct disk_status) == 32, "ABI");
+
 #endif

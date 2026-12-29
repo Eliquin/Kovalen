@@ -10,6 +10,17 @@
  * and then waits for "running" to drop to zero, so after it returns no
  * CPU is inside the handler - the caller may free the context.
  *
+ * A FREED VECTOR RESTS (K876)
+ * Its owner switched its device off first (pci_msi.c), but a message the
+ * device had already sent may still be on its way through the fabric, or
+ * waiting in the target CPU's request register until that CPU next takes
+ * interrupts. Handed straight to the next driver, the vector would run
+ * the new handler for the old device's message. So a freed slot is not
+ * handed out again for VECTOR_REST_NS: a late message finds no handler
+ * and is counted as a stray. Only when every free slot is resting does
+ * the one freed longest ago go (the pool is 176 vectors; a machine uses
+ * a few dozen).
+ *
  * COUNTS
  * A count is a plain 64-bit counter bumped with an atomic add on the CPU
  * that took the interrupt; the snapshot reads them without stopping
@@ -28,6 +39,7 @@
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "lib/panic.h"
+#include "drivers/timer.h"
 
 #define DYNAMIC_COUNT (VECTOR_DYNAMIC_LAST - VECTOR_DYNAMIC_FIRST + 1)
 
@@ -39,8 +51,12 @@ struct slot {
     uint32_t             cpu;
     uint32_t             running;       /* CPUs inside the handler now        */
     uint64_t             count;
+    uint64_t             freed_ns;      /* when it was last freed (0: never) */
     char                 name[IRQ_NAME_MAX];
 };
+
+/* How long a freed vector rests before it is handed out again (the top). */
+#define VECTOR_REST_NS (100ull * 1000 * 1000)
 
 static struct slot slots[DYNAMIC_COUNT];
 static struct spinlock table_lock = SPINLOCK_INIT("irq vectors");
@@ -86,16 +102,23 @@ int irq_vector_alloc(const char *name, enum irq_kind kind, irq_vector_handler_t 
     if (cpu >= 0 && !(cpus & (1ull << cpu)))
         return -EINVAL;
 
+    uint64_t now = timer_uptime_ns();
     uint64_t flags = spin_lock_irqsave(&table_lock);
-    int free_slot = -1;
+    int free_slot = -1, oldest_resting = -1;
     uint32_t load[MAX_CPUS];
     memset(load, 0, sizeof load);
     for (int i = 0; i < DYNAMIC_COUNT; i++) {
-        if (slots[i].used)
+        if (slots[i].used) {
             load[slots[i].cpu]++;
-        else if (free_slot < 0)
+        } else if (slots[i].freed_ns != 0 && now - slots[i].freed_ns < VECTOR_REST_NS) {
+            if (oldest_resting < 0 || slots[i].freed_ns < slots[oldest_resting].freed_ns)
+                oldest_resting = i;     /* resting (the top) */
+        } else if (free_slot < 0) {
             free_slot = i;
+        }
     }
+    if (free_slot < 0)
+        free_slot = oldest_resting;     /* every free one rests: the longest */
     if (free_slot < 0) {
         spin_unlock_irqrestore(&table_lock, flags);
         return -ENOSPC;
@@ -146,9 +169,11 @@ void irq_vector_free(uint8_t vector)
      * it: wait until it is out (handlers are short). */
     while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) != 0)
         cpu_relax();
+    uint64_t now = timer_uptime_ns();
     flags = spin_lock_irqsave(&table_lock);
     s->used = false;
     s->context = NULL;
+    s->freed_ns = now != 0 ? now : 1;   /* resting from now (the top) */
     spin_unlock_irqrestore(&table_lock, flags);
 }
 

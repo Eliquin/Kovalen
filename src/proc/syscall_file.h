@@ -42,4 +42,8 @@ FILE_SYSCALL(sys_chown);
 FILE_SYSCALL(sys_link);
 FILE_SYSCALL(sys_file_times);
 
+/* Tests only (agents_test.c): called in an agent's FILE_OPEN between the
+ * open and the handle's install; NULL to stop. */
+void file_test_agent_open_hook(void (*hook)(void));
+
 #endif

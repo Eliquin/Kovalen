@@ -42,8 +42,11 @@ void hmac_sha1_vector(const void *key, size_t key_size, size_t count,
                       const void *const pieces[], const size_t sizes[],
                       uint8_t out[SHA1_SIZE]);
 
-/* `out_size` bytes of key from the password and salt (RFC 8018). */
-void pbkdf2_sha1(const void *password, size_t password_size, const void *salt,
-                 size_t salt_size, uint32_t iterations, uint8_t *out, size_t out_size);
+/* `out_size` bytes of key from the password and salt (RFC 8018). 0, or
+ * -EINVAL (nothing written) for 0 iterations or an `out_size` past 2^32 - 1
+ * blocks, which would wrap the block counter (K887). */
+int pbkdf2_sha1(const void *password, size_t password_size, const void *salt,
+                size_t salt_size, uint32_t iterations, uint8_t *out, size_t out_size)
+    __attribute__((warn_unused_result));
 
 #endif

@@ -1106,7 +1106,10 @@ int kui_run_app(const struct kui_app_def *def)
     /* An app that starts hidden (Search at login, in the tray) opens no
      * window until it is shown. */
     if (kui_app_shown(r.app)) {
-        r.window = wm_window_open(def->title != NULL ? def->title : "",
+        /* The app's title now, not def's: init may have set one (the
+         * Video Player names the film it was started with), and the
+         * serial below counts it as the window's. */
+        r.window = wm_window_open(kui_app_title(r.app),
                                   pixels(r.hidden_w, r.scale), pixels(r.hidden_h, r.scale),
                                   main_flags(&r, def), def->icon, &e);
         if (r.window == NULL) {

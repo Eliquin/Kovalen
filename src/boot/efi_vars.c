@@ -383,36 +383,65 @@ static enum secure_boot_state read_secure_boot(const struct boot_info *boot,
         strlcpy(out->problem, problem, sizeof out->problem);
         return out->state;
     }
-    if (status == EFI_CALL_FAULTED || setup_status == EFI_CALL_FAULTED ||
-        mok_status == EFI_CALL_FAULTED) {
+    struct efi_secure_boot_answers answers = {
+        .secure_boot_status = status, .setup_status = setup_status, .mok_status = mok_status,
+        .secure_boot_size = secure_boot_size, .setup_size = setup_mode_size,
+        .mok_size = mok_state_size,
+        .secure_boot = secure_boot[0], .setup_mode = setup_mode[0], .mok_state = mok_state[0],
+        .fault_vector = efi_call_fault_vector, .fault_rip = efi_call_fault_rip,
+    };
+    return efi_secure_boot_decode(&answers, out);
+}
+
+/*
+ * The firmware's three answers, in words (pure: K882, tested alone).
+ * The sizes are what GetVariable reported back: the buffers were 8 bytes,
+ * a firmware may claim any size, and only the documented one counts.
+ */
+enum secure_boot_state efi_secure_boot_decode(const struct efi_secure_boot_answers *a,
+                                              struct efi_secure_boot *out)
+{
+    out->state = SECURE_BOOT_UNKNOWN;
+    out->setup_mode = -1;
+    out->shim_validation = -1;
+    out->firmware_faulted = false;
+    out->problem[0] = '\0';
+    if (a->secure_boot_status == EFI_CALL_FAULTED || a->setup_status == EFI_CALL_FAULTED ||
+        a->mok_status == EFI_CALL_FAULTED) {
         out->firmware_faulted = true;
         ksnprintf(out->problem, sizeof out->problem,
-                  "the firmware crashed (exception %lu at %lx)", efi_call_fault_vector,
-                  efi_call_fault_rip);
-        if (status == EFI_CALL_FAULTED)
+                  "the firmware crashed (exception %lu at %lx)", a->fault_vector,
+                  a->fault_rip);
+        if (a->secure_boot_status == EFI_CALL_FAULTED)
             return out->state;
     }
-    if (setup_status == EFI_SUCCESS && setup_mode_size == 1)
-        out->setup_mode = setup_mode[0] == 1;
+    /* SetupMode (UEFI 3.3): one byte, 1 in setup mode. */
+    if (a->setup_status == EFI_SUCCESS && a->setup_size == 1)
+        out->setup_mode = a->setup_mode == 1;
     /* shim publishes MokSBStateRT = 1 when its own checks were switched
      * off with `mokutil --disable-validation`. Absent (NOT_FOUND): they
      * are on - or there is no shim, and the firmware itself checked the
      * loader. Anything else (the firmware faulted, another answer, a
      * value that is too short): NOT known, and never counted as on. */
-    if (mok_status == EFI_SUCCESS && mok_state_size >= 1)
-        out->shim_validation = mok_state[0] == 1 ? 0 : 1;
-    else if (mok_status == EFI_NOT_FOUND)
+    if (a->mok_status == EFI_SUCCESS && a->mok_size >= 1)
+        out->shim_validation = a->mok_state == 1 ? 0 : 1;
+    else if (a->mok_status == EFI_NOT_FOUND)
         out->shim_validation = 1;
-    if (status == EFI_SUCCESS && secure_boot_size == 1) {
-        if (secure_boot[0] == 1)
+    if (a->secure_boot_status == EFI_SUCCESS && a->secure_boot_size == 1) {
+        if (a->secure_boot == 1)
             return out->state = SECURE_BOOT_ON;
         return out->state = out->setup_mode == 1 ? SECURE_BOOT_SETUP_MODE : SECURE_BOOT_OFF;
     }
-    if (status == EFI_NOT_FOUND) {
+    if (a->secure_boot_status == EFI_NOT_FOUND) {
         strlcpy(out->problem, "this firmware has no Secure Boot", sizeof out->problem);
         return out->state = SECURE_BOOT_OFF;
     }
-    ksnprintf(out->problem, sizeof out->problem, "GetVariable answered 0x%lx", status);
+    if (a->secure_boot_status == EFI_SUCCESS)
+        ksnprintf(out->problem, sizeof out->problem,
+                  "SecureBoot came back %lu bytes long (1 expected)", a->secure_boot_size);
+    else
+        ksnprintf(out->problem, sizeof out->problem, "GetVariable answered 0x%lx",
+                  a->secure_boot_status);
     return out->state;
 }
 

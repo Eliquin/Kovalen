@@ -150,6 +150,8 @@ struct random_stats {
     /* What READY came from: bits credited from each (whole bits). */
     uint32_t cpu_bits, jitter_bits_credited, input_bits, seed_bits;
     uint32_t pending_input_bits;    /* earned by events, not folded in yet */
+    uint32_t pool_bits;             /* credited in the pool now: READY comes
+                                     * from one reseed of READY_BITS here  */
     uint64_t ready_ms;              /* uptime it became ready; 0: not yet  */
     uint64_t folds, last_fold_ms;   /* random_fold_now's                   */
     uint64_t seeds_mixed, seeds_counted;
@@ -158,6 +160,8 @@ struct random_stats {
     bool cpu_broken;                /* the repeated-value check tripped   */
     uint64_t jitter_runs, jitter_bits;  /* boot collections and their bits */
     uint64_t events;
+    uint64_t event_folds;           /* times new events were hashed into the
+                                     * pool (none new: skipped, K887)     */
     uint64_t cpu_suspect;           /* words of all zeros or all ones      */
     uint64_t jitter_unhealthy;      /* boot jitter samples refused by the
                                      * health tests                        */

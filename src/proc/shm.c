@@ -11,6 +11,7 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 #include <stdint.h>
+#include "sync/futex.h"              /* futex_object_serial */
 
 /*
  * Pages held by all shared memory objects together. Objects outlive the
@@ -119,6 +120,7 @@ struct shm *shm_create(size_t bytes, int *error)
     shm->pages = pages;
     shm->frames = frames;
     shm->owner = owner;
+    shm->serial = futex_object_serial();
     return shm;
 }
 

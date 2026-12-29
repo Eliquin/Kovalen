@@ -46,6 +46,7 @@ bits 64
 extern smap_enabled            ; user_mode.c: true once SMAP is on
 
 extern interrupt_handler        ; the C function in idt.c
+extern nmi_exit_window_test     ; idt.c: its test's switch (a byte)
 extern spec_verw_on_return      ; spec.c: VERW on the way back to a program
 extern verw_selector            ; spec.c: its operand
 
@@ -159,7 +160,23 @@ interrupt_common:
     test byte [rsp + 24], 3
     jz .from_kernel
     swapgs
+    jmp .gs_settled
 .from_kernel:
+    ; Ring 0 - but one ring-0 place runs on the PROGRAM's GS: the iretq
+    ; back to a program, after interrupt_return's swapgs. If THAT iretq
+    ; faults (a non-canonical return address, K872), the fault arrives
+    ; here with a kernel CS and the program's GS: take the kernel's, and
+    ; idt.c turns the fault into the program's own (idt_bad_iret_fixups).
+    ; (Linux's error_entry compares the fault RIP with its iretq the same
+    ; way.) rax is the only register used, and given back before the
+    ; frame is built; pop leaves the flags of the compare alone.
+    push rax
+    lea rax, [rel iretq_to_user]
+    cmp [rsp + 24], rax         ; the saved RIP (one word deeper now)
+    pop rax
+    jne .gs_settled
+    swapgs
+.gs_settled:
     ; Both ways join here: nothing below may be guessed before the test
     ; above is settled, or a load through GS could run speculatively with
     ; the wrong GS (SWAPGS speculation, CVE-2019-1125; spec.h).
@@ -226,7 +243,7 @@ interrupt_return:
     ; Back to a user program? Then give it its GS back. (The saved CS is
     ; now at rsp + 8, above the saved rip.)
     test byte [rsp + 8], 3
-    jz .to_kernel
+    jz iretq_to_kernel
     ; Empty the CPU's buffers before a program runs again, where it is
     ; affected by MDS or MMIO stale data (spec.c decides; the registers are
     ; all the program's already, so only flags are touched - and iretq
@@ -236,8 +253,17 @@ interrupt_return:
     verw [rel verw_selector]
 .no_verw:
     swapgs
-.to_kernel:
-    ; Return to the interrupted code. iretq pops rip, cs, rflags, rsp, ss.
+    ; Return to the program. iretq pops rip, cs, rflags, rsp, ss. Every
+    ; return to a program passes this one iretq (user_enter's first jump
+    ; and system calls too), and it runs on the program's GS: a fault on
+    ; it is recognised by its address (interrupt_common, K872). (The
+    ; paranoid exit below returns only to where an NMI found a program
+    ; running - an address the CPU was executing, canonical by nature.)
+global iretq_to_user
+iretq_to_user:
+    iretq
+iretq_to_kernel:
+    ; Return to interrupted kernel code (kernel GS all along).
     iretq
 
 ; -----------------------------------------------------------------------------
@@ -281,6 +307,33 @@ interrupt_paranoid:
     call interrupt_handler
     ; Back here only from an NMI that was handled (watchdog_nmi): restore
     ; GS as it was, then everything else, and return.
+    ; A first NMI returns its CPU's nmi_depth in rax, dropped only now
+    ; (idt.c, NESTED NMIS): from here to the iretq its frame is still on
+    ; its stack, and an NMI that comes in this stretch (NMIs are let in
+    ; again if the handler had a fault fixed up) is told by its return
+    ; address, nmi_exit_window..nmi_exit_window_end, and kept off it.
+    test rax, rax
+    jz nmi_exit_window
+    dec dword [rax]
+global nmi_exit_window
+nmi_exit_window:
+    ; The test of that stretch (idt.c, idt_nmi_exit_window_test): an
+    ; iretq to the next instruction, which lets in the NMI the test left
+    ; waiting - so it arrives exactly here.
+    cmp byte [rel nmi_exit_window_test], 0
+    je .window_tested
+    mov byte [rel nmi_exit_window_test], 0
+    mov rax, rsp
+    mov rcx, ss
+    push rcx
+    push rax
+    pushfq
+    mov rcx, cs
+    push rcx
+    lea rcx, [rel .window_tested]
+    push rcx
+    iretq
+.window_tested:
     test r12d, r12d
     jz .gs_restored
     swapgs
@@ -314,6 +367,8 @@ interrupt_paranoid:
 .paranoid_out:
     add rsp, 16
     iretq
+global nmi_exit_window_end
+nmi_exit_window_end:
 
 ; -----------------------------------------------------------------------------
 ; A table with the address of every stub, so idt.c can fill in the IDT with

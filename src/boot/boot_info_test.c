@@ -54,6 +54,20 @@ KTEST(cmdline_copy_never_cuts_a_word_in_half)
 
     /* A zero-sized buffer is left alone. */
     KCHECK_EQ(boot_cmdline_copy(out, 0, "x"), 0);
+
+    /* The outside audit of src/boot: control characters become spaces,
+     * so a tab splits words for the kernel as it does for initk (and the
+     * release filter sees the option), and none reaches the console. */
+    char line[64];
+    boot_cmdline_copy(line, sizeof line, "quiet\tservice.securityk=off\x1b[2J");
+    KCHECK(boot_cmdline_contains(line, "service.securityk=off"));
+    KCHECK(strchr(line, '\t') == NULL && strchr(line, 0x1b) == NULL);
+    char filtered[64];
+    boot_policy_options_in_effect(BOOT_POLICY_RELEASE, line, filtered, sizeof filtered);
+    KCHECK(!boot_cmdline_contains(filtered, "service.securityk=off"));
+    /* A tab just past the cut ends the word before it: kept whole. */
+    KCHECK_EQ(boot_cmdline_copy(out, 9, "selftest\tx"), 8);
+    KCHECK(strcmp(out, "selftest") == 0);
 }
 
 /* The kernel's name (PLAN.md, "Versioning"): an element of the periodic
@@ -523,4 +537,137 @@ KTEST(efi_runtime_region_checks_at_the_edges)
     KCHECK(boot_efi_region_problem(UINT64_MAX & ~0xfffull, 1, 0) != NULL);
     /* This boot's regions (UEFI in QEMU): none was refused. */
     KCHECK_EQ(boot_info()->efi_runtime_invalid, 0u);
+}
+
+/* The outside audit of src/boot: one rule for a graphics mode, used by
+ * the boot's screen and by the early-fault report (which once drew to a
+ * mode the boot had refused, through the direct map over RAM). */
+KTEST(a_graphics_mode_is_checked_without_overflow_by_one_rule)
+{
+    const uint64_t hhdm = 0xffff800000000000ull, limit = 1ull << 39;
+    const uint64_t fb = hhdm + 0x80000000ull;
+    /* A real mode: 1920x1080, 7680 bytes per row. */
+    KCHECK(boot_framebuffer_problem(fb, 1920, 1080, 7680, hhdm, limit) == NULL);
+    /* No size; a row shorter than its pixels; width*4 overflowing. */
+    KCHECK(boot_framebuffer_problem(fb, 0, 1080, 7680, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1920, 0, 7680, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1920, 1080, 7676, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1ull << 62, 1, UINT64_MAX, hhdm, limit) != NULL);
+    /* The review's case: a garbage height, pitch * height past memory
+     * (and past 2^64). */
+    KCHECK(boot_framebuffer_problem(fb, 1024, 1ull << 40, 4096, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1024, 1ull << 61, 4096, hhdm, limit) != NULL);
+    /* Below the direct map; reaching past the limit by one row. */
+    KCHECK(boot_framebuffer_problem(0x80000000ull, 1920, 1080, 7680, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(hhdm + limit - 7680ull * 1080, 1920, 1080, 7680, hhdm,
+                                    limit) == NULL);
+    KCHECK(boot_framebuffer_problem(hhdm + limit - 7680ull * 1079, 1920, 1080, 7680, hhdm,
+                                    limit) != NULL);
+    KCHECK(boot_framebuffer_problem(hhdm + limit, 1, 1, 4, hhdm, limit) != NULL);
+}
+
+/* K882: the screen's memory, the loaded files and the firmware tables'
+ * addresses are checked against the memory map's types and the address
+ * limit: never in free RAM (the page allocator would hand it out) or bad
+ * RAM; fine in the types meant for them and where no entry says. */
+KTEST(boot_addresses_are_checked_against_the_memory_maps_types)
+{
+    const uint64_t limit = 1ull << 39;
+    static const struct boot_memory_region map[] = {
+        { 0x0,         0x9f000,     BOOT_MEMORY_USABLE },
+        { 0x9f000,     0x61000,     BOOT_MEMORY_RESERVED },          /* EBDA, BIOS */
+        { 0x100000,    0x7ef00000,  BOOT_MEMORY_USABLE },
+        { 0x7f000000,  0x800000,    BOOT_MEMORY_KERNEL },            /* kernel, files */
+        { 0x7f800000,  0x400000,    BOOT_MEMORY_BOOTLOADER_RECLAIMABLE },
+        { 0x7fc00000,  0x100000,    BOOT_MEMORY_ACPI_RECLAIMABLE },
+        { 0x7fd00000,  0x100000,    BOOT_MEMORY_BAD },
+        { 0xfd000000,  0x800000,    BOOT_MEMORY_FRAMEBUFFER },
+    };
+    const size_t n = sizeof map / sizeof map[0];
+    /* Where each belongs: fine. */
+    KCHECK(boot_range_map_problem(map, n, 0xfd000000, 1920 * 4 * 1080, limit) == NULL);
+    KCHECK(boot_range_map_problem(map, n, 0x7f010000, 0x20000, limit) == NULL);
+    KCHECK(boot_range_map_problem(map, n, 0x7f900000, 0x1000, limit) == NULL);
+    KCHECK(boot_range_map_problem(map, n, 0x7fc00040, 36, limit) == NULL);
+    KCHECK(boot_range_map_problem(map, n, 0xf5a20, 36, limit) == NULL);       /* BIOS RSDP */
+    KCHECK(boot_range_map_problem(map, n, 0xfee00000, 0x1000, limit) == NULL); /* no entry */
+    /* In free RAM, wholly or by one byte at either end: refused. */
+    KCHECK(boot_range_map_problem(map, n, 0x200000, 36, limit) != NULL);
+    KCHECK(boot_range_map_problem(map, n, 0x9f000 - 1, 36, limit) != NULL);
+    KCHECK(boot_range_map_problem(map, n, 0x7f000000 - 1, 2, limit) != NULL);
+    KCHECK(boot_range_map_problem(map, n, 0x7f000000, 0, limit) == NULL);     /* one byte */
+    KCHECK(boot_range_map_problem(map, n, 0x7effffff, 0, limit) != NULL);
+    /* Bad RAM; spanning from a good type into bad. */
+    KCHECK(boot_range_map_problem(map, n, 0x7fd00000, 16, limit) != NULL);
+    KCHECK(boot_range_map_problem(map, n, 0x7fcfff00, 0x200, limit) != NULL);
+    /* Past the processor's limit, or wrapping past 2^64. */
+    KCHECK(boot_range_map_problem(map, n, limit, 1, limit) != NULL);
+    KCHECK(boot_range_map_problem(map, n, limit - 16, 36, limit) != NULL);
+    KCHECK(boot_range_map_problem(map, n, UINT64_MAX - 8, 36, limit) != NULL);
+    KCHECK(boot_range_map_problem(map, n, 0xfd000000, UINT64_MAX, limit) != NULL);
+    /* An empty map refuses only by the limit. */
+    KCHECK(boot_range_map_problem(map, 0, 0x200000, 36, limit) == NULL);
+}
+
+/* K882: overlapping memory map entries of different types are cut back,
+ * the stricter type winning; nothing is ever free twice. */
+KTEST(overlapping_memory_map_entries_are_trimmed_stricter_type_wins)
+{
+    struct boot_memory_region map[8] = {
+        { 0x100000, 0x400000, BOOT_MEMORY_USABLE },                  /* 1-5 MiB */
+        { 0x200000, 0x100000, BOOT_MEMORY_RESERVED },                /* inside it */
+        { 0x480000, 0x100000, BOOT_MEMORY_BOOTLOADER_RECLAIMABLE },  /* its end */
+        { 0x800000, 0x100000, BOOT_MEMORY_BOOTLOADER_RECLAIMABLE },
+        { 0x7f0000, 0x20000,  BOOT_MEMORY_ACPI_NVS },                /* its start */
+        { 0xa00000, 0x1000,   BOOT_MEMORY_USABLE },
+        { 0x9ff000, 0x3000,   BOOT_MEMORY_KERNEL },                  /* covers it */
+    };
+    size_t count = 7;
+    uint64_t lost = 1;
+    size_t cut = boot_memory_map_trim(map, &count, 8, &lost);
+    KCHECK_EQ(cut, 4);
+    KCHECK_EQ(lost, 0);
+    /* Sorted; no free or bootloader byte under a stricter entry. */
+    for (size_t i = 1; i < count; i++)
+        KCHECK(map[i - 1].base <= map[i].base);
+    for (size_t i = 0; i < count; i++)
+        for (size_t j = 0; j < count; j++) {
+            if (i == j)
+                continue;
+            bool weaker = map[i].type == BOOT_MEMORY_USABLE ||
+                          (map[i].type == BOOT_MEMORY_BOOTLOADER_RECLAIMABLE &&
+                           map[j].type != BOOT_MEMORY_USABLE);
+            bool overlap = map[i].base < map[j].base + map[j].length &&
+                           map[j].base < map[i].base + map[i].length;
+            KCHECK(!(weaker && overlap && map[i].type != map[j].type));
+        }
+    /* The free 1-5 MiB became 1-2 and 3-4.5 MiB; the small free page is
+     * gone; the reclaimable one at 8 MiB starts after the NVS. */
+    KCHECK_EQ(count, 7);
+    KCHECK_EQ(map[0].base, 0x100000);
+    KCHECK_EQ(map[0].length, 0x100000);
+    KCHECK_EQ(map[0].type, BOOT_MEMORY_USABLE);
+    KCHECK_EQ(map[2].base, 0x300000);
+    KCHECK_EQ(map[2].length, 0x180000);
+    KCHECK_EQ(map[2].type, BOOT_MEMORY_USABLE);
+    KCHECK_EQ(map[5].base, 0x810000);
+    KCHECK_EQ(map[5].length, 0xf0000);
+    /* No room for the second piece: lost, never kept as free. */
+    struct boot_memory_region full[2] = {
+        { 0x100000, 0x300000, BOOT_MEMORY_USABLE },
+        { 0x200000, 0x1000,   BOOT_MEMORY_FRAMEBUFFER },
+    };
+    count = 2;
+    KCHECK_EQ(boot_memory_map_trim(full, &count, 2, &lost), 1);
+    KCHECK_EQ(count, 2);
+    KCHECK_EQ(full[0].length, 0x100000);
+    KCHECK_EQ(lost, 0x1ff000);
+    /* A clean map is left alone. */
+    struct boot_memory_region clean[2] = {
+        { 0x0, 0x9f000, BOOT_MEMORY_USABLE }, { 0x9f000, 0x1000, BOOT_MEMORY_RESERVED },
+    };
+    count = 2;
+    KCHECK_EQ(boot_memory_map_trim(clean, &count, 2, &lost), 0);
+    KCHECK_EQ(count, 2);
+    KCHECK_EQ(clean[0].length, 0x9f000);
 }

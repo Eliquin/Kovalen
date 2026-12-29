@@ -32,9 +32,11 @@
  *                                  bytes for %s)
  *   size       hh h l ll z j t    (all consumed with the right va_arg type)
  *   conversion d i u x X o c s p %
- * Every argument a conversion names is consumed, even for a conversion we
- * then print verbatim (an unknown letter), so one bad conversion can never
- * shift the meaning of all the arguments after it.
+ * '*' widths and precisions are always consumed. An unknown letter is
+ * printed verbatim and consumes nothing - except %n, which -Wformat lets
+ * through: its pointer is consumed (and never written), so it cannot
+ * shift every argument after it (the outside audit of src/lib; this
+ * comment once promised that for every letter).
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -321,6 +323,12 @@ static size_t format_engine(struct emitter e, const char *format, va_list args)
         }
         case '%':
             out(&e, '%');
+            break;
+        case 'n':
+            /* Writing through it is the classic format-string attack:
+             * never. Shown verbatim, its argument taken off the list. */
+            (void)va_arg(ap, void *);
+            out_run(&e, conversion_start, (size_t)(p - conversion_start));
             break;
         default:
             /* Unknown conversion: print it unchanged so the bug is visible. */

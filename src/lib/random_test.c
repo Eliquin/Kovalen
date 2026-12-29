@@ -12,6 +12,8 @@
 #include "sched/thread.h"
 #include "lib/kprintf.h"
 #include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "arch/x86_64/cpu.h"
 
 KTEST(random_is_seeded_at_boot)
 {
@@ -34,6 +36,7 @@ KTEST(random_source_health_checks)
     KCHECK(!random_jitter_sample_ok(9, 7, 5));     /* +2, +2: a counter */
     KCHECK(random_jitter_sample_ok(10, 7, 5));
     KCHECK(random_jitter_sample_ok(3, 7, 5));
+    KCHECK(!random_jitter_sample_ok(120, 124, 120));   /* period two */
     /* The CPU's words: the same value twice in a row is a broken source. */
     KCHECK(random_cpu_value_repeats(0x1234, 0x1234));
     KCHECK(!random_cpu_value_repeats(0x1234, 0x1235));
@@ -165,4 +168,84 @@ KTEST(random_output_looks_random)
     memset(odd, 0, sizeof odd);
     random_bytes(odd, sizeof odd);
     KCHECK(memcmp(odd + 64, "\0\0\0\0\0\0\0\0\0\0\0\0\0", 13) != 0);
+}
+
+/* The outside audit of src/lib: before READY, the generator makes a new
+ * key only from a pool holding READY_BITS credited bits, and becomes READY
+ * from that one reseed. Credit added up over small reseeds once made it
+ * READY (each small reseed's few new bits can be guessed against the
+ * output given out between them), and a fold every second emptied the
+ * pool so it might never get there. */
+static bool no_cpu_word(uint64_t *out)
+{
+    (void)out;
+    return false;                       /* a failed read: nothing credited */
+}
+
+KTEST(random_becomes_ready_only_from_one_full_reseed)
+{
+    /* Everything is recorded first and checked after the restore: a
+     * check returns at once, and must never leave the generator not ready
+     * with the scripted CPU source in place for the tests after it. */
+    struct random_test_saved saved;
+    random_test_unready(&saved);
+    random_cpu_test_source before = random_set_cpu_test_source(no_cpu_word);
+    random_test_fold_unlimited(true);
+    struct random_stats s0, s_short, s_full;
+    random_get_stats(&s0);
+    /* Three counted seeds of 16 bytes: 64 bits each, 192 in all. */
+    uint8_t seed[16];
+    for (int i = 0; i < 3; i++) {
+        memset(seed, 0x30 + i, sizeof seed);
+        random_add_seed(seed, sizeof seed, true);
+    }
+    int fold = random_fold_now();       /* the person asks: still not enough */
+    random_get_stats(&s_short);
+    /* The fourth makes 256 in the one pool: one reseed, and READY. */
+    memset(seed, 0x40, sizeof seed);
+    random_add_seed(seed, sizeof seed, true);
+    random_get_stats(&s_full);
+    random_test_fold_unlimited(false);
+    random_set_cpu_test_source(before);
+    random_test_restore(&saved);
+
+    KCHECK(random_ready());
+    KCHECK_EQ(fold, 0);
+    KCHECK(!s_short.ready);
+    KCHECK_EQ(s_short.reseeds, s0.reseeds);     /* no key from a short pool */
+    KCHECK(s_short.pool_bits >= 192 && s_short.pool_bits < 256);   /* kept: HWINFO shows it */
+    KCHECK(s_full.ready);
+    KCHECK_EQ(s_full.reseeds, s0.reseeds + 1);
+    KCHECK_EQ(s_full.pool_bits, 0);
+}
+
+/* K887: random_bytes with no event noted since the last fold skips
+ * hashing the event slots again (nothing new to add); one new event and
+ * the next call folds them. Interrupts are off on this CPU; the other
+ * CPUs' events may still come, so "far fewer folds than calls". */
+KTEST(random_bytes_folds_events_only_when_there_are_new_ones)
+{
+    struct random_stats *before = kmalloc(sizeof *before), *after = kmalloc(sizeof *after);
+    KCHECK(before != NULL && after != NULL);
+    uint8_t out[32];
+    random_bytes(out, sizeof out);
+    uint64_t flags = irq_save();
+    random_get_stats(before);
+    for (int i = 0; i < 1000; i++)
+        random_bytes(out, sizeof out);
+    random_get_stats(after);
+    irq_restore(flags);
+    uint64_t idle_folds = after->event_folds - before->event_folds;
+    uint64_t events = after->events - before->events;
+    /* A new event (an unknown source: mixed in, never credited). */
+    random_note_event(RANDOM_SOURCES, 0x1234);
+    random_get_stats(before);
+    random_bytes(out, sizeof out);
+    random_get_stats(after);
+    uint64_t new_folds = after->event_folds - before->event_folds;
+    kfree(before);
+    kfree(after);
+    KCHECK(idle_folds <= events + 1);   /* one per event that came (+1: one just before) */
+    KCHECK(idle_folds < 500);
+    KCHECK(new_folds >= 1);
 }

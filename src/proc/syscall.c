@@ -24,6 +24,7 @@
 #include "proc/terminal.h"
 #include "proc/console_mode.h"     /* SYS_CONSOLE_MODE */
 #include "mm/memory.h"
+#include "mm/vmm.h"                 /* USER_SPACE_END */
 #include "lib/klog.h"
 #include "mm/mem_stats.h"
 #include "proc/uaccess.h"
@@ -66,6 +67,7 @@
 #include "mm/pmm.h"
 #include "arch/x86_64/percpu.h"
 #include "lib/panic.h"
+#include "test/ktest.h"
 #include "security/agents.h"
 
 typedef int64_t (*syscall_function)(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -452,6 +454,10 @@ static int64_t sys_login(uint64_t op, uint64_t name, uint64_t password, uint64_t
                          uint64_t a5)
 {
     (void)a5;
+    /* An op with high bits set must not alias a real one (audit 6; as
+     * SYS_ACCOUNT below). */
+    if (op > UINT32_MAX)
+        return -EINVAL;
     return session_sys_login((uint32_t)op, (const char *)name, (const char *)password,
                              (struct login_info *)info);
 }
@@ -817,8 +823,28 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
     return err;
 }
 
+/* Tests only (K889): the next receive by a program named "abiprobe" that
+ * installs an attached handle fails the info copy after the install, as a
+ * second thread unmapping `info_out` would make it. */
+static bool fail_attached_info_copy;
+
+void port_test_fail_attached_info_copy(bool fail)
+{
+    KASSERT(ktest_is_running());
+    __atomic_store_n(&fail_attached_info_copy, fail, __ATOMIC_RELEASE);
+}
+
 /* SYS_PORT_RECEIVE and SYS_PORT_RECEIVE_WHO: `who` picks the info struct
  * (16 bytes, or 24 with the sender's account and agent). */
+/* The tests' way into PORT_RECEIVE's window between an agent's check of
+ * an attached handle and its install (agents_test.c); NULL normally. */
+static void (*agent_receive_hook)(void);
+
+void port_test_agent_receive_hook(void (*hook)(void))
+{
+    __atomic_store_n(&agent_receive_hook, hook, __ATOMIC_RELEASE);
+}
+
 static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t capacity,
                                    uint64_t info_out, uint64_t timeout_ms, bool who)
 {
@@ -872,13 +898,55 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
 
     /* Then the attached handle, into OUR table. If the table is full, the
      * object is dropped and the program sees NO_HANDLE. */
-    if (message->attached != NULL) {
-        int h = handle_install(&me->handles, message->attached, message->attached_rights);
-        if (h >= 0) {
-            info.handle = h;
-            copy_to_user((void *)info_out, &info, info_size);
+    /* An agent gets a handle only if it may hold it NOW: a kind agents
+     * hold, covered by its grants - a file parked in a port queue during
+     * a revocation must not come back (audit 6). Refused (recorded): the
+     * message without it. The check and the install are one step against
+     * a revocation (K889 review): its closing scans the table under
+     * agent_map_lock, so a grant taken back after the check finds the
+     * handle installed and closes it. */
+    bool agent = message->attached != NULL && me->cred.agent != 0;
+    if (agent) {
+        mutex_lock(&me->agent_map_lock);
+        void (*hook)(void) = __atomic_load_n(&agent_receive_hook, __ATOMIC_ACQUIRE);
+        if (agent_received_handle_check(me->cred.agent, message->attached,
+                                        message->attached_rights) < 0) {
+            kobject_put(message->attached);
+            message->attached = NULL;
+        } else if (hook != NULL) {
+            hook();                     /* the tests' window: checked, not installed */
         }
     }
+    if (message->attached != NULL) {
+        uint32_t generation = 0;
+        int h = handle_install_tagged(&me->handles, message->attached,
+                                      message->attached_rights, &generation);
+        if (h >= 0) {
+            info.handle = h;
+            bool fail = strcmp(me->name, "abiprobe") == 0 &&
+                        __atomic_exchange_n(&fail_attached_info_copy, false, __ATOMIC_ACQ_REL);
+            if (fail || copy_to_user((void *)info_out, &info, info_size) < 0) {
+                /* The program can't be told its handle (another thread
+                 * unmapped `info_out`; K889: the handle stayed, never
+                 * told). Another of its threads may already have used the
+                 * number - guessable, the lowest free one - e.g. taken a
+                 * POSIX lock through it, so the handle is closed the
+                 * normal way, close callbacks and all (they can't be
+                 * undone - a port's receiver or a socket would be gone -
+                 * so the message is not put back: it is consumed, and the
+                 * program, which pulled its own buffer away, gets -EFAULT).
+                 * Only if the slot is still this install: one the
+                 * program closed and got filled again, even with the same
+                 * object, is its own now (review of K889). */
+                handle_close_installed(&me->handles, h, message->attached, generation);
+                port_message_free(message);
+                kobject_put(object);
+                return -EFAULT;
+            }
+        }
+    }
+    if (agent)
+        mutex_unlock(&me->agent_map_lock);
     int64_t size = message->size;
     port_message_free(message);
     kobject_put(object);
@@ -998,9 +1066,37 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CLIPBOARD_HISTORY] = sys_clipboard_history,
 };
 
+/*
+ * K872: a `syscall` in the last two bytes of user space leaves its return
+ * address in RCX as USER_SPACE_END - not canonical, and an iretq there
+ * faults in ring 0 (idt.c catches that too, as a last net). Such a call
+ * is never run: the program ends as for any other impossible jump. (No
+ * program can get there today - nothing executable is mapped above the
+ * image - but executable mappings, a JIT's, would make it possible.)
+ * Counted for the tests.
+ */
+static uint64_t calls_from_the_edge;
+
+uint64_t syscall_refused_at_the_edge(void)
+{
+    return __atomic_load_n(&calls_from_the_edge, __ATOMIC_RELAXED);
+}
+
+__attribute__((noreturn)) static void syscall_from_the_edge(void)
+{
+    __atomic_add_fetch(&calls_from_the_edge, 1, __ATOMIC_RELAXED);
+    struct process *p = process_current();
+    klog_warn("'%s' (process %ld): a system call at the very end of user space, which "
+              "can't return: ended", p->name, process_pid(p));
+    process_exit(EXIT_SIGNALED(SIGSEGV));
+}
+
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */
 void syscall_dispatch(struct interrupt_frame *frame)
 {
+    /* The return address first (K872, above): one compare. */
+    if (__builtin_expect(frame->rip >= USER_SPACE_END, 0))
+        syscall_from_the_edge();
     uint64_t number = frame->rax;
     int64_t result;
     signal_syscall_enter(frame);        /* which call, for restarting it */

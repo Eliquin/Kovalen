@@ -93,6 +93,10 @@ int port_receive(struct port *port, struct port_message **message_out, uint64_t 
  * copying it to the program failed). */
 void port_message_return(struct port *port, struct port_message *message);
 
+/* Tests only (proc/syscall.c, K889): make the next PORT_RECEIVE by a
+ * program named "abiprobe" fail to tell it the handle it installed. */
+void port_test_fail_attached_info_copy(bool fail);
+
 /* Free a message, dropping its attached reference if it still has one. */
 void port_message_free(struct port_message *message);
 
@@ -117,5 +121,10 @@ bool port_name_reserved(const char *name);
  */
 int port_publish(struct port *port, const char *name);
 struct port *port_lookup(const char *name);
+
+/* Tests only (security/agents_test.c; proc/syscall.c has it): called in
+ * an agent's PORT_RECEIVE after the attached handle's check, before its
+ * install, with agent_map_lock held; NULL to stop. */
+void port_test_agent_receive_hook(void (*hook)(void));
 
 #endif

@@ -325,7 +325,10 @@ void pmm_init(const struct pmm_region *input, size_t input_count)
     if (input == NULL && input_count != 0)
         panic("pmm: no memory map (NULL with %lu entries)", (uint64_t)input_count);
 
-    /* 1. Clean up the regions: only whole pages, sorted, merged. */
+    /* 1. Clean up the regions: only whole pages, sorted, merged. The
+     * boot side has already cut overlapping entries of different types
+     * back (boot_memory_map_trim, K882), so a conflict here is a kernel
+     * bug, not a firmware's broken map. */
     if (!pmm_layout_build(input, input_count, &layout))
         panic("pmm: memory map has overlapping regions of different types "
               "(0x%lx-0x%lx and 0x%lx-0x%lx)",

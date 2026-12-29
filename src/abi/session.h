@@ -102,4 +102,8 @@ struct session_info {
     char     desktop_problem[SESSION_TEXT_MAX];
 };
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct session_info) == 320, "ABI");
+
 #endif

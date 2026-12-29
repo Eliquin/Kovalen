@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "arch/x86_64/lapic.h"
+#include "arch/x86_64/percpu.h"
 #include "arch/x86_64/vectors.h"
 #include "arch/x86_64/cpu.h"
 #include "drivers/timer.h"
@@ -289,14 +290,36 @@ bool lapic_timer_pending(void)
     return (lapic_read(reg) & (1u << (VECTOR_LAPIC_TIMER % 32))) != 0;
 }
 
+/* IPIs not sent because the ICR stayed busy (send), and the CPU (index +
+ * 1) whose ICR the tests make look busy (0: none). */
+static uint64_t ipi_timeouts;
+static uint32_t icr_busy_test_cpu;
+
+uint64_t lapic_ipi_timeouts(void)
+{
+    return __atomic_load_n(&ipi_timeouts, __ATOMIC_RELAXED);
+}
+
+void lapic_test_icr_busy(bool busy)
+{
+    __atomic_store_n(&icr_busy_test_cpu, busy ? this_cpu_index() + 1 : 0, __ATOMIC_RELEASE);
+}
+
+static bool icr_forced_busy(void)
+{
+    uint32_t test = __atomic_load_n(&icr_busy_test_cpu, __ATOMIC_RELAXED);
+    return test != 0 && test == this_cpu_index() + 1;
+}
+
 /*
  * Writing the low half of the ICR sends the interrupt. In xAPIC mode the
  * target goes into the HIGH half first - two separate writes, so nothing
  * on this CPU may send another IPI in between: interrupts are off for the
  * duration. And the previous IPI must have left (the "pending" bit) before
- * the ICR is reused.
+ * the ICR is reused; if it never does, nothing is written (K876: the old
+ * code wrote anyway after its time-out) and the caller hears false.
  */
-static void send(uint32_t apic_id, uint32_t low)
+static bool send(uint32_t apic_id, uint32_t low)
 {
     uint64_t flags = irq_save();
     if (x2apic) {
@@ -310,21 +333,31 @@ static void send(uint32_t apic_id, uint32_t low)
         __asm__ volatile ("mfence; lfence" ::: "memory");
         wrmsr(0x800 + (REG_ICR_LOW >> 4), (uint64_t)apic_id << 32 | low);
     } else {
-        uint32_t guard = 0;
-        while ((lapic_read(REG_ICR_LOW) & ICR_PENDING) && ++guard < (1u << 24))
+        /* The tests' busy ICR gives up after a few polls, not 2^24 with
+         * interrupts off. */
+        bool forced = icr_forced_busy();
+        uint32_t guard = 0, limit = forced ? 16 : (1u << 24);
+        bool busy;
+        while ((busy = forced || (lapic_read(REG_ICR_LOW) & ICR_PENDING)) && ++guard < limit)
             cpu_relax();
+        if (busy) {
+            __atomic_add_fetch(&ipi_timeouts, 1, __ATOMIC_RELAXED);
+            irq_restore(flags);
+            return false;
+        }
         lapic_write(REG_ICR_HIGH, apic_id << 24);
         lapic_write(REG_ICR_LOW, low);
     }
     irq_restore(flags);
+    return true;
 }
 
-void lapic_send_ipi(uint32_t apic_id, uint8_t vector)
+bool lapic_send_ipi(uint32_t apic_id, uint8_t vector)
 {
-    send(apic_id, ICR_LEVEL_ASSERT | vector);
+    return send(apic_id, ICR_LEVEL_ASSERT | vector);
 }
 
-void lapic_send_nmi(uint32_t apic_id)
+bool lapic_send_nmi(uint32_t apic_id)
 {
-    send(apic_id, ICR_LEVEL_ASSERT | ICR_DELIVERY_NMI);
+    return send(apic_id, ICR_LEVEL_ASSERT | ICR_DELIVERY_NMI);
 }

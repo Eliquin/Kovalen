@@ -29,13 +29,15 @@ __attribute__((noreturn)) void panic(const char *format, ...) KPRINTF_FORMAT(1, 
 /*
  * Lower-level pieces, for the CPU exception handler which prints its own
  * report (registers etc.) first:
- *   panic_begin()  - claim the "panicking" state, stop interrupts; returns
- *                    false if we were ALREADY panicking (a crash inside the
- *                    crash handler) - then the caller should just halt.
+ *   panic_begin()  - claim the "panicking" state, stop interrupts. If we
+ *                    were ALREADY panicking (a crash inside the crash
+ *                    handler) it does not return: a bounded wait for the
+ *                    first report, then (if that never finished) one serial
+ *                    line, the end marker and the test runner's exit (K887).
  *   panic_finish() - the shared context (lib/crash_report.h), the final
  *                    message, notify the test runner, halt forever.
  */
-bool panic_begin(void);
+void panic_begin(void);
 __attribute__((noreturn)) void panic_finish(void);
 
 /* True once a panic has started (e.g. so the screen code can skip locks). */
@@ -47,6 +49,9 @@ bool panic_here(void);
  * `owner` (0 nobody, APIC id + 1, or PANIC_OWNER_EARLY) name `me`? */
 #define PANIC_OWNER_EARLY 0xFFFFFFFFu
 bool panic_owner_is(uint32_t owner, uint32_t me);
+/* make test's nested-crash check only (kmain, "selftest
+ * nested_crash_test"): the next report faults on purpose (K887). */
+void panic_test_fault_in_report(void);
 
 /*
  * __builtin_expect tells the compiler the condition is almost always true,

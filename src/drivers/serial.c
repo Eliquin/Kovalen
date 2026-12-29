@@ -46,6 +46,8 @@ static bool     present;     /* a UART answered at COM1                      */
 static bool     stuck;       /* it stopped draining: don't wait on it again  */
 static unsigned fifo_room;   /* bytes we may still write without checking   */
 static unsigned fifo_depth = 1;
+static uint64_t written;      /* bytes handed to the UART, ever: a crash
+                                 inside a crash watches it for progress */
 
 void serial_init(void)
 {
@@ -118,6 +120,12 @@ void serial_putc(char c)
     }
     outb(COM1 + REG_DATA, (uint8_t)c);
     fifo_room--;
+    __atomic_store_n(&written, written + 1, __ATOMIC_RELAXED);
+}
+
+uint64_t serial_bytes_written(void)
+{
+    return __atomic_load_n(&written, __ATOMIC_RELAXED);
 }
 
 void serial_write(const char *text)

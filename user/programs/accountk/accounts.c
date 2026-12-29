@@ -438,8 +438,9 @@ static int set_password(struct accountk_account *a, const char *password)
     a->iterations = iterations_for_new;
     memcpy(a->salt, salt, sizeof a->salt);
     secure_zero(salt, sizeof salt);
-    pbkdf2_sha256(password, strlen(password), a->salt, sizeof a->salt, a->iterations,
-                  a->hash, sizeof a->hash);
+    if (pbkdf2_sha256(password, strlen(password), a->salt, sizeof a->salt, a->iterations,
+                      a->hash, sizeof a->hash) != 0)
+        return -EINVAL;
     return 0;
 }
 
@@ -866,8 +867,10 @@ static int check(const struct account_svc_request *r, struct account_svc_answer 
     bool ok;
     if (exists && a.default_password) {
         uint8_t ignored[ACCOUNTK_HASH];
-        pbkdf2_sha256(r->secret, length, "kovalen-default", 15, iterations_for_new,
-                      ignored, sizeof ignored);
+        /* (Only the time it takes matters; the count is never 0.) */
+        if (pbkdf2_sha256(r->secret, length, "kovalen-default", 15, iterations_for_new,
+                          ignored, sizeof ignored) != 0)
+            memset(ignored, 0, sizeof ignored);
         size_t n = sizeof ACCOUNTK_DEFAULT_ROOT_PASSWORD - 1;
         ok = length == n && constant_time_equal(r->secret, ACCOUNTK_DEFAULT_ROOT_PASSWORD, n);
     } else {
@@ -876,9 +879,11 @@ static int check(const struct account_svc_request *r, struct account_svc_answer 
             a.iterations = iterations_for_new;
         }
         uint8_t hash[ACCOUNTK_HASH];
-        pbkdf2_sha256(r->secret, length, a.salt, sizeof a.salt, a.iterations, hash,
-                      sizeof hash);
-        ok = constant_time_equal(hash, a.hash, sizeof hash) && exists;
+        /* A refusal (0 iterations: the store's reader already keeps the
+         * count in its bounds) never lets anyone in (K887). */
+        bool derived = pbkdf2_sha256(r->secret, length, a.salt, sizeof a.salt, a.iterations,
+                                     hash, sizeof hash) == 0;
+        ok = derived && constant_time_equal(hash, a.hash, sizeof hash) && exists;
         secure_zero(hash, sizeof hash);
     }
     if (ok) {

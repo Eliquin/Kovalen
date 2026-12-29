@@ -61,6 +61,33 @@ static uint32_t online_count(void)
     return n;
 }
 
+/* The outside review of src/arch: a further CPU checks it can use the
+ * boot CPU's choice before XSETBV (which would fault on a CPU without a
+ * component), and is refused cleanly, with the reason, when it can't. */
+KTEST(a_cpu_that_cannot_use_the_boot_cpus_fpu_choice_is_refused)
+{
+    const uint64_t x = XFEATURE_X87 | XFEATURE_SSE, xa = x | XFEATURE_AVX;
+    /* fxsave: every CPU fits. */
+    KCHECK(fpu_cpu_mismatch(FPU_MODE_FXSAVE, 0, 512, false, 0, false, 0) == NULL);
+    /* The same CPU: fits. */
+    KCHECK(fpu_cpu_mismatch(FPU_MODE_XSAVEOPT, xa, 832, true, xa, true, 832) == NULL);
+    KCHECK(fpu_cpu_mismatch(FPU_MODE_XSAVE, x, 576, true, xa, false, 576) == NULL);
+    /* No XSAVE at all. */
+    KCHECK(fpu_cpu_mismatch(FPU_MODE_XSAVE, x, 576, false, 0, false, 0) != NULL);
+    /* A component missing (AVX on the boot CPU, not on this one). */
+    KCHECK(fpu_cpu_mismatch(FPU_MODE_XSAVE, xa, 832, true, x, true, 576) != NULL);
+    /* No XSAVEOPT when the boot CPU uses it. */
+    KCHECK(fpu_cpu_mismatch(FPU_MODE_XSAVEOPT, xa, 832, true, xa, false, 832) != NULL);
+    /* A larger save area than every thread's. */
+    KCHECK(fpu_cpu_mismatch(FPU_MODE_XSAVE, xa, 832, true, xa, false, 896) != NULL);
+    /* And this CPU passes it (it is online, so it did). It writes CR4 and
+     * XCR0 back as they are: on one CPU, so preemption off. */
+    preempt_disable();
+    const char *why = fpu_check_this_cpu();
+    preempt_enable();
+    KCHECK(why == NULL);
+}
+
 KTEST(fpu_xsave_matches_the_processor_on_every_cpu)
 {
     uint32_t a, b, c, d;

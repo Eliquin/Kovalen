@@ -66,6 +66,44 @@ def newer_mark(program):
     return program[:at + 20] + b"\x02" + program[at + 21:]
 
 
+def newer_minor(program):
+    """The program with its minor note (K889; abi/program.h) saying v1.99:
+    additions this Kovalen does not have."""
+    note = b"\x08\x00\x00\x00\x04\x00\x00\x00\x02\x00\x00\x00Kovalen\x00"
+    at = program.find(note)
+    assert at >= 0, "no minor note in the sample program"
+    return program[:at + 20] + b"\x63" + program[at + 21:]
+
+
+def second_note_newer_minor(program):
+    """The program with a second PT_NOTE segment (one more program header,
+    pointing at bytes added at the end) holding a mark and
+    a minor note saying v1.99, while its own first segment stays fine: the
+    loader and the installer read every note segment (review of K889)."""
+    import struct
+    phoff, = struct.unpack_from("<Q", program, 32)
+    phentsize, phnum = struct.unpack_from("<HH", program, 54)
+    notes = (b"\x08\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00Kovalen\x00\x01\x00\x00\x00"
+             b"\x08\x00\x00\x00\x04\x00\x00\x00\x02\x00\x00\x00Kovalen\x00\x63\x00\x00\x00")
+    out = bytearray(program)
+    while len(out) % 4:
+        out.append(0)
+    at = len(out)
+    out += notes
+    # One more program header after the table: the bytes there must be
+    # unused (zero, before the first segment's data).
+    h = phoff + phnum * phentsize
+    first = min(struct.unpack_from("<Q", out, phoff + i * phentsize + 8)[0]
+                for i in range(phnum)
+                if struct.unpack_from("<Q", out, phoff + i * phentsize + 32)[0] > 0)
+    assert h + phentsize <= first and not any(out[h:h + phentsize]), \
+        "no room for one more program header in the sample program"
+    # p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
+    struct.pack_into("<IIQQQQQQ", out, h, 4, 4, at, 0, 0, len(notes), len(notes), 4)
+    struct.pack_into("<H", out, 56, phnum + 1)
+    return bytes(out)
+
+
 def main():
     out, program_path, app_dir, icon_path = sys.argv[1:5]
     os.makedirs(out, exist_ok=True)
@@ -112,6 +150,11 @@ def main():
         "requireszero": [("app.conf", conf(requires="0"), 0o100644)] + app()[1:],
         "nomark": [("app.conf", conf(program="message.txt"), 0o100644)] + app()[1:],
         "marknewer": [app()[0], ("hello-window", newer_mark(program), 0o100755)] + app()[2:],
+        # Built for later additions (v1.99) than this Kovalen has (K889).
+        "minornewer": [app()[0], ("hello-window", newer_minor(program), 0o100755)] + app()[2:],
+        # The same in a second note segment, the first one fine (review of K889).
+        "minorsecond": [app()[0], ("hello-window", second_note_newer_minor(program), 0o100755)]
+                       + app()[2:],
         # selftest = ...: the same rules as terminal.
         "selftest": [("app.conf", conf(extra="").replace(b"selftest = hello-window --selftest",
                                                           b"selftest = reboot"), 0o100644)]

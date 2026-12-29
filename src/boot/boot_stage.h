@@ -256,6 +256,26 @@ bool boot_stage_overdue(enum boot_stage stage, uint64_t start_ms, uint64_t now_m
  * grace at `now_ms` (hung)? */
 bool boot_stage_hung(enum boot_stage stage, uint64_t start_ms, uint64_t now_ms);
 
+/* The hang answer's pure parts (K882), which boot_stage_watch_hang runs
+ * on the live record under its lock. boot_stage_hang_mark: if `stage`,
+ * started at r->start_ms, is hung at `now_ms` and *acted is still false,
+ * mark the record (failed, recovered, problem "hung: <s> s"), set *acted
+ * and *ran_ms, and return true - once only: with *acted set it changes
+ * nothing and returns false. boot_stage_hang_why: the sentence the answer
+ * is given. boot_stage_hang_choose: what kernel.c's answer does - a fatal
+ * stage (or no stage) stops with the report, as does any stage before the
+ * file system is up (`rescue_possible` false); else the rescue console. */
+bool boot_stage_hang_mark(enum boot_stage stage, struct boot_stage_record *r,
+                          uint64_t now_ms, bool *acted, uint64_t *ran_ms);
+void boot_stage_hang_why(enum boot_stage stage, uint64_t ran_ms, const char *boot_thread_wait,
+                         char *out, size_t size);
+enum boot_stage_hang_choice {
+    BOOT_HANG_STOP_FATAL,               /* panic: the kernel can't be trusted  */
+    BOOT_HANG_STOP_TOO_EARLY,           /* panic: no file system for a console */
+    BOOT_HANG_RESCUE,                   /* the rescue console, no services     */
+};
+enum boot_stage_hang_choice boot_stage_hang_choose(enum boot_stage stage, bool rescue_possible);
+
 /* Did a stage that took `took_ms` end over its deadline? A contained
  * stage whose waits were cut at the deadline (`waits_cut`: a worker was
  * abandoned) stopped there by design and is judged by its own work before

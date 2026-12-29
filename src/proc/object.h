@@ -91,6 +91,10 @@ bool kobject_try_get(struct kobject *object);
 struct handle_slot {
     struct kobject *object;     /* NULL = free slot */
     uint32_t        rights;
+    uint32_t        generation; /* raised by every install into the slot:
+                                   tells "still the handle I installed"
+                                   from "closed and filled again with the
+                                   same object" (handle_close_installed) */
 };
 
 struct handle_table {
@@ -129,6 +133,20 @@ int  handle_close(struct handle_table *table, int h);
  * which mustn't be closed under it (audit 2). The caller keeps its own
  * reference to `expected` until then, so its address can't be reused. */
 int  handle_close_if(struct handle_table *table, int h, const struct kobject *expected);
+/* handle_install, also giving the slot's new generation (for
+ * handle_close_installed). */
+int  handle_install_tagged(struct handle_table *table, struct kobject *object,
+                           uint32_t rights, uint32_t *generation);
+/* Undo a handle_install_tagged the program can't be told about (K889: the
+ * PORT_RECEIVE info copy failed): close handle `h` through the normal
+ * close path - handle_closed and handle_closed_by run, so a POSIX lock
+ * another thread of the program took through the number meanwhile is
+ * released - but only if the slot still holds `expected` AND the same
+ * generation. A slot closed and filled again (even with the same object,
+ * the ABA case) is the program's own handle now and is left alone.
+ * 0 or -EBADF. */
+int  handle_close_installed(struct handle_table *table, int h, const struct kobject *expected,
+                            uint32_t generation);
 
 /* A handle number as a system call passed it (64 bits). Anything above
  * INT32_MAX becomes -1 - an invalid handle - instead of being cut down to

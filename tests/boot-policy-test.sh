@@ -29,6 +29,9 @@
 #   release-alias      the desktop loaded once more as
 #                      /boot/desktop (found as /bin too) rescue console
 #   release-selftest   the boot menu says selftest       ignored, login screen
+#   release-crashtest  selftest with make test's crash
+#                      checks (early_fault_test,
+#                      nested_crash_test)                ignored, login screen
 #   release-damaged    a line of the list damaged        rescue console, locked
 #   release-loosen     desktop changed, and the boot
 #                      menu says bootpolicy=development  rescue console (ignored)
@@ -84,6 +87,7 @@ CASES=(
 "release-rewritten|release|locked:release boot policy: the list of hashes on the boot stick is not the one this kernel was built with|$NOT_STARTED"
 "release-alias    |release|rescue:release boot policy: the critical file /boot/desktop is not in the list of hashes|$NOT_STARTED"
 "release-selftest |release|boot:Tests: 'selftest' ignored - a release build does not run the kernel tests"
+"release-crashtest|release|boot:Tests: 'early_fault_test' ignored - a release build does not crash on purpose|Tests: 'nested_crash_test' ignored"
 "release-loosen   |release|rescue:release boot policy: the critical file /boot/bin/desktop does not match its hash|'bootpolicy=development' ignored && $NOT_STARTED"
 "release-no-session|release|rescue:release boot policy: the critical file /boot/res/services/sessionk.conf is missing|$NOT_STARTED"
 "dev-no-session   |dev    |initrescue:there is no session service: no service file says role = \"session\""
@@ -108,6 +112,7 @@ prepare() {
     release-rewritten) change "$s" /boot/bin/desktop && relist "$s" /boot/bin/desktop ;;
     release-alias)    alias_module "$s" /boot/bin/desktop /boot/desktop ;;
     release-selftest) option "$s" selftest ;;
+    release-crashtest) option "$s" "selftest early_fault_test nested_crash_test" ;;
     release-loosen)   change "$s" /boot/bin/desktop && option "$s" bootpolicy=development ;;
     release-no-session) unload "$s" /boot/res/services/sessionk.conf ;;
     dev-no-session)   unload "$s" /boot/res/services/sessionk.conf ;;

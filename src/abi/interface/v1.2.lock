@@ -1,0 +1,2781 @@
+# Kovalen app interface v1, additions frozen as v1.2 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+disk.h:DISK_ALIGN 2048
+disk.h:DISK_BUSY 8
+disk.h:DISK_BUS_MEMORY 4
+disk.h:DISK_BUS_NVME 2
+disk.h:DISK_BUS_OTHER 0
+disk.h:DISK_BUS_SATA 1
+disk.h:DISK_BUS_USB 3
+disk.h:DISK_CANCEL 5
+disk.h:DISK_EDITABLE 32
+disk.h:DISK_FS_BITLOCKER 4
+disk.h:DISK_FS_EXFAT 3
+disk.h:DISK_FS_EXT4 6
+disk.h:DISK_FS_FAT12 8
+disk.h:DISK_FS_FAT16 7
+disk.h:DISK_FS_FAT32 1
+disk.h:DISK_FS_NONE 0
+disk.h:DISK_FS_NTFS 2
+disk.h:DISK_FS_OTHER 5
+disk.h:DISK_GAP_MAX 33
+disk.h:DISK_HOMES_AES_NI 16
+disk.h:DISK_HOMES_ATTACH 16
+disk.h:DISK_HOMES_ENCRYPTED 4
+disk.h:DISK_HOMES_NAMES 256
+disk.h:DISK_HOMES_NAMES_CUT 128
+disk.h:DISK_HOMES_ON_DISK 2
+disk.h:DISK_HOMES_OPEN 8
+disk.h:DISK_HOMES_RECOVERY 14
+disk.h:DISK_HOMES_RECOVERY_KEY 32
+disk.h:DISK_HOMES_RELEASE 15
+disk.h:DISK_HOMES_RELEASED 1
+disk.h:DISK_HOMES_ROOT_IS_KEY 64
+disk.h:DISK_HOMES_SETUP 13
+disk.h:DISK_HOMES_STATUS 12
+disk.h:DISK_IN_USE 4
+disk.h:DISK_IO 7
+disk.h:DISK_JOB 4
+disk.h:DISK_JOB_CANCELLED 4
+disk.h:DISK_JOB_CAN_CANCEL 1
+disk.h:DISK_JOB_DONE 2
+disk.h:DISK_JOB_FAILED 3
+disk.h:DISK_JOB_QUEUED 0
+disk.h:DISK_JOB_RUNNING 1
+disk.h:DISK_KEEP_ASK 1
+disk.h:DISK_KEEP_ASK_AGAIN 3
+disk.h:DISK_KEEP_CHOOSE 9
+disk.h:DISK_KEEP_DECLINED 2
+disk.h:DISK_KEEP_DONE 3
+disk.h:DISK_KEEP_EXISTING 2
+disk.h:DISK_KEEP_FAILED 3
+disk.h:DISK_KEEP_FINISHED 2
+disk.h:DISK_KEEP_FREE 1
+disk.h:DISK_KEEP_IDLE 0
+disk.h:DISK_KEEP_INFO 8
+disk.h:DISK_KEEP_IN_USE 32
+disk.h:DISK_KEEP_NEVER 2
+disk.h:DISK_KEEP_NONE 0
+disk.h:DISK_KEEP_NOT_NOW 1
+disk.h:DISK_KEEP_READ_ONLY 4
+disk.h:DISK_KEEP_RUNNING 16
+disk.h:DISK_KEEP_START 10
+disk.h:DISK_KEEP_STATUS 11
+disk.h:DISK_KEEP_UNFINISHED 8
+disk.h:DISK_KEEP_WORKING 1
+disk.h:DISK_LAYOUT 2
+disk.h:DISK_LIST 1
+disk.h:DISK_MAX 16
+disk.h:DISK_MBR_EFI 239
+disk.h:DISK_MBR_FAT32 12
+disk.h:DISK_MBR_LINUX 131
+disk.h:DISK_MBR_NTFS_EXFAT 7
+disk.h:DISK_NAME_MAX 16
+disk.h:DISK_OP_CHECK 8
+disk.h:DISK_OP_CREATE 2
+disk.h:DISK_OP_DELETE 3
+disk.h:DISK_OP_DISCARD_WRITES 13
+disk.h:DISK_OP_FORMAT 4
+disk.h:DISK_OP_MERGE 7
+disk.h:DISK_OP_MOUNT 9
+disk.h:DISK_OP_NEW_TABLE 1
+disk.h:DISK_OP_REPAIR_TABLE 11
+disk.h:DISK_OP_RESIZE 6
+disk.h:DISK_OP_RETRY_WRITES 12
+disk.h:DISK_OP_SET 5
+disk.h:DISK_OP_UNMOUNT 10
+disk.h:DISK_PART_MAX 32
+disk.h:DISK_READ_ONLY 1
+disk.h:DISK_REFRESH 6
+disk.h:DISK_REMOVABLE 2
+disk.h:DISK_REQ_EXFAT 512
+disk.h:DISK_REQ_EXT4 256
+disk.h:DISK_REQ_FORMAT 1
+disk.h:DISK_REQ_MOUNT 2
+disk.h:DISK_REQ_REPAIR 4
+disk.h:DISK_REQ_SET_LABEL 64
+disk.h:DISK_REQ_SET_NAME 16
+disk.h:DISK_REQ_SET_TYPE 32
+disk.h:DISK_REQ_UNMOUNT_BOOT_ONLY 128
+disk.h:DISK_REQ_UNMOUNT_FIRST 8
+disk.h:DISK_SECTOR 512
+disk.h:DISK_START 3
+disk.h:DISK_STATE_BACKUP_BAD 2
+disk.h:DISK_STATE_BAD_ENTRIES 4
+disk.h:DISK_STATE_DAMAGED 3
+disk.h:DISK_STATE_IO_ERROR 6
+disk.h:DISK_STATE_OK 0
+disk.h:DISK_STATE_PRIMARY_BAD 1
+disk.h:DISK_STATE_UNSUPPORTED 5
+disk.h:DISK_STATUS 0
+disk.h:DISK_SYSTEM 16
+disk.h:DISK_TABLE_FULL 64
+disk.h:DISK_TABLE_GPT 2
+disk.h:DISK_TABLE_MBR 1
+disk.h:DISK_TABLE_NONE 0
+disk.h:DISK_TABLE_UNKNOWN 4
+disk.h:DISK_TABLE_WHOLE 3
+disk.h:DISK_UNWRITTEN 128
+disk.h:DISK_WAITING 256
+disk.h:DPART_ACTIVE 32
+disk.h:DPART_EXTENDED 16
+disk.h:DPART_FREE_KNOWN 1024
+disk.h:DPART_FS_DIRTY 128
+disk.h:DPART_FS_READ_ONLY 64
+disk.h:DPART_IN_USE 4
+disk.h:DPART_LOGICAL 8
+disk.h:DPART_MOUNTED 2
+disk.h:DPART_PROTECTED 1
+disk.h:DPART_SYSTEM 256
+disk.h:DPART_WHOLE_DISK 512
+disk.h:alignof(struct disk_gap) 8
+disk.h:alignof(struct disk_homes_busy) 1
+disk.h:alignof(struct disk_homes_key) 1
+disk.h:alignof(struct disk_homes_request) 4
+disk.h:alignof(struct disk_homes_status) 8
+disk.h:alignof(struct disk_info) 8
+disk.h:alignof(struct disk_io) 8
+disk.h:alignof(struct disk_job) 8
+disk.h:alignof(struct disk_keep_info) 8
+disk.h:alignof(struct disk_keep_request) 8
+disk.h:alignof(struct disk_keep_status) 4
+disk.h:alignof(struct disk_layout) 8
+disk.h:alignof(struct disk_part) 8
+disk.h:alignof(struct disk_request) 8
+disk.h:alignof(struct disk_status) 8
+disk.h:offsetof(struct disk_gap, sectors) 8
+disk.h:offsetof(struct disk_gap, start) 0
+disk.h:offsetof(struct disk_homes_busy, programs) 0
+disk.h:offsetof(struct disk_homes_key, key) 0
+disk.h:offsetof(struct disk_homes_request, device) 0
+disk.h:offsetof(struct disk_homes_request, password) 20
+disk.h:offsetof(struct disk_homes_request, reserved) 16
+disk.h:offsetof(struct disk_homes_status, data_bytes) 16
+disk.h:offsetof(struct disk_homes_status, device) 24
+disk.h:offsetof(struct disk_homes_status, flags) 0
+disk.h:offsetof(struct disk_homes_status, iterations) 12
+disk.h:offsetof(struct disk_homes_status, slots_max) 8
+disk.h:offsetof(struct disk_homes_status, slots_used) 4
+disk.h:offsetof(struct disk_homes_status, where) 40
+disk.h:offsetof(struct disk_homes_status, with_key) 296
+disk.h:offsetof(struct disk_homes_status, without_key) 552
+disk.h:offsetof(struct disk_info, bus) 124
+disk.h:offsetof(struct disk_info, first_usable) 176
+disk.h:offsetof(struct disk_info, flags) 128
+disk.h:offsetof(struct disk_info, gap_count) 144
+disk.h:offsetof(struct disk_info, guid) 160
+disk.h:offsetof(struct disk_info, max_entries) 148
+disk.h:offsetof(struct disk_info, mbr_signature) 156
+disk.h:offsetof(struct disk_info, model) 16
+disk.h:offsetof(struct disk_info, name) 0
+disk.h:offsetof(struct disk_info, note) 192
+disk.h:offsetof(struct disk_info, partition_count) 140
+disk.h:offsetof(struct disk_info, read_only_reason) 64
+disk.h:offsetof(struct disk_info, sector_size) 120
+disk.h:offsetof(struct disk_info, sectors) 112
+disk.h:offsetof(struct disk_info, state) 136
+disk.h:offsetof(struct disk_info, table) 132
+disk.h:offsetof(struct disk_info, unwritten_bytes) 320
+disk.h:offsetof(struct disk_info, usable_end) 184
+disk.h:offsetof(struct disk_info, used_entries) 152
+disk.h:offsetof(struct disk_io, bus) 48
+disk.h:offsetof(struct disk_io, flags) 52
+disk.h:offsetof(struct disk_io, io_errors) 40
+disk.h:offsetof(struct disk_io, name) 0
+disk.h:offsetof(struct disk_io, reserved) 56
+disk.h:offsetof(struct disk_io, sectors) 16
+disk.h:offsetof(struct disk_io, sectors_read) 24
+disk.h:offsetof(struct disk_io, sectors_written) 32
+disk.h:offsetof(struct disk_job, device) 48
+disk.h:offsetof(struct disk_job, disk) 32
+disk.h:offsetof(struct disk_job, flags) 24
+disk.h:offsetof(struct disk_job, id) 0
+disk.h:offsetof(struct disk_job, message) 128
+disk.h:offsetof(struct disk_job, mount) 384
+disk.h:offsetof(struct disk_job, op) 8
+disk.h:offsetof(struct disk_job, phase) 64
+disk.h:offsetof(struct disk_job, progress) 20
+disk.h:offsetof(struct disk_job, reserved) 28
+disk.h:offsetof(struct disk_job, result) 16
+disk.h:offsetof(struct disk_job, state) 12
+disk.h:offsetof(struct disk_keep_info, device) 24
+disk.h:offsetof(struct disk_keep_info, disk) 8
+disk.h:offsetof(struct disk_keep_info, disk_sectors) 40
+disk.h:offsetof(struct disk_keep_info, existing_sectors) 72
+disk.h:offsetof(struct disk_keep_info, existing_what) 80
+disk.h:offsetof(struct disk_keep_info, flags) 4
+disk.h:offsetof(struct disk_keep_info, free_sectors) 56
+disk.h:offsetof(struct disk_keep_info, free_start) 48
+disk.h:offsetof(struct disk_keep_info, min_sectors) 64
+disk.h:offsetof(struct disk_keep_info, state) 0
+disk.h:offsetof(struct disk_keep_info, why) 128
+disk.h:offsetof(struct disk_keep_request, password) 16
+disk.h:offsetof(struct disk_keep_request, reserved) 12
+disk.h:offsetof(struct disk_keep_request, sectors) 0
+disk.h:offsetof(struct disk_keep_request, use_existing) 8
+disk.h:offsetof(struct disk_keep_status, device) 16
+disk.h:offsetof(struct disk_keep_status, message) 160
+disk.h:offsetof(struct disk_keep_status, moved) 12
+disk.h:offsetof(struct disk_keep_status, phase) 32
+disk.h:offsetof(struct disk_keep_status, recovery_key) 416
+disk.h:offsetof(struct disk_keep_status, result) 4
+disk.h:offsetof(struct disk_keep_status, state) 0
+disk.h:offsetof(struct disk_keep_status, step) 8
+disk.h:offsetof(struct disk_layout, gaps) 12360
+disk.h:offsetof(struct disk_layout, info) 0
+disk.h:offsetof(struct disk_layout, parts) 328
+disk.h:offsetof(struct disk_part, attributes) 72
+disk.h:offsetof(struct disk_part, cluster_size) 368
+disk.h:offsetof(struct disk_part, device) 0
+disk.h:offsetof(struct disk_part, flags) 20
+disk.h:offsetof(struct disk_part, fs) 84
+disk.h:offsetof(struct disk_part, fs_bytes) 344
+disk.h:offsetof(struct disk_part, fs_free) 352
+disk.h:offsetof(struct disk_part, fs_max_sectors) 360
+disk.h:offsetof(struct disk_part, label) 196
+disk.h:offsetof(struct disk_part, mbr_type) 80
+disk.h:offsetof(struct disk_part, mount) 232
+disk.h:offsetof(struct disk_part, name) 120
+disk.h:offsetof(struct disk_part, number) 16
+disk.h:offsetof(struct disk_part, reserved) 372
+disk.h:offsetof(struct disk_part, sectors) 32
+disk.h:offsetof(struct disk_part, start) 24
+disk.h:offsetof(struct disk_part, type_guid) 40
+disk.h:offsetof(struct disk_part, type_name) 88
+disk.h:offsetof(struct disk_part, unique_guid) 56
+disk.h:offsetof(struct disk_part, why_protected) 296
+disk.h:offsetof(struct disk_request, confirm) 176
+disk.h:offsetof(struct disk_request, disk) 8
+disk.h:offsetof(struct disk_request, expect_sectors) 40
+disk.h:offsetof(struct disk_request, expect_start) 32
+disk.h:offsetof(struct disk_request, flags) 4
+disk.h:offsetof(struct disk_request, label) 164
+disk.h:offsetof(struct disk_request, mbr_type) 68
+disk.h:offsetof(struct disk_request, name) 88
+disk.h:offsetof(struct disk_request, number) 24
+disk.h:offsetof(struct disk_request, number2) 28
+disk.h:offsetof(struct disk_request, op) 0
+disk.h:offsetof(struct disk_request, reply) 192
+disk.h:offsetof(struct disk_request, sectors) 56
+disk.h:offsetof(struct disk_request, start) 48
+disk.h:offsetof(struct disk_request, table) 64
+disk.h:offsetof(struct disk_request, type_guid) 72
+disk.h:offsetof(struct disk_status, disks) 24
+disk.h:offsetof(struct disk_status, generation) 8
+disk.h:offsetof(struct disk_status, job) 16
+disk.h:offsetof(struct disk_status, refreshing) 28
+disk.h:offsetof(struct disk_status, serial) 0
+disk.h:sizeof(struct disk_gap) 16
+disk.h:sizeof(struct disk_homes_busy) 200
+disk.h:sizeof(struct disk_homes_key) 48
+disk.h:sizeof(struct disk_homes_request) 152
+disk.h:sizeof(struct disk_homes_status) 808
+disk.h:sizeof(struct disk_info) 328
+disk.h:sizeof(struct disk_io) 72
+disk.h:sizeof(struct disk_job) 448
+disk.h:sizeof(struct disk_keep_info) 288
+disk.h:sizeof(struct disk_keep_request) 152
+disk.h:sizeof(struct disk_keep_status) 464
+disk.h:sizeof(struct disk_layout) 12888
+disk.h:sizeof(struct disk_part) 376
+disk.h:sizeof(struct disk_request) 352
+disk.h:sizeof(struct disk_status) 32
+disk.h:type(struct disk_gap, sectors) 2930216532891176188
+disk.h:type(struct disk_gap, start) 2930216532891176188
+disk.h:type(struct disk_homes_busy, programs) 8013988249191381639
+disk.h:type(struct disk_homes_key, key) 8297014472822945881
+disk.h:type(struct disk_homes_request, device) 6361241788491730656
+disk.h:type(struct disk_homes_request, password) 4799345108417283483
+disk.h:type(struct disk_homes_request, reserved) 4228560087959233995
+disk.h:type(struct disk_homes_status, data_bytes) 2930216532891176188
+disk.h:type(struct disk_homes_status, device) 6361241788491730656
+disk.h:type(struct disk_homes_status, flags) 4228560087959233995
+disk.h:type(struct disk_homes_status, iterations) 4228560087959233995
+disk.h:type(struct disk_homes_status, slots_max) 4228560087959233995
+disk.h:type(struct disk_homes_status, slots_used) 4228560087959233995
+disk.h:type(struct disk_homes_status, where) 1936117769192265618
+disk.h:type(struct disk_homes_status, with_key) 1936117769192265618
+disk.h:type(struct disk_homes_status, without_key) 1936117769192265618
+disk.h:type(struct disk_info, bus) 4228560087959233995
+disk.h:type(struct disk_info, first_usable) 2930216532891176188
+disk.h:type(struct disk_info, flags) 4228560087959233995
+disk.h:type(struct disk_info, gap_count) 4228560087959233995
+disk.h:type(struct disk_info, guid) 3463841761744328645
+disk.h:type(struct disk_info, max_entries) 4228560087959233995
+disk.h:type(struct disk_info, mbr_signature) 4228560087959233995
+disk.h:type(struct disk_info, model) 8297014472822945881
+disk.h:type(struct disk_info, name) 6361241788491730656
+disk.h:type(struct disk_info, note) 5432924390356187490
+disk.h:type(struct disk_info, partition_count) 4228560087959233995
+disk.h:type(struct disk_info, read_only_reason) 8297014472822945881
+disk.h:type(struct disk_info, sector_size) 4228560087959233995
+disk.h:type(struct disk_info, sectors) 2930216532891176188
+disk.h:type(struct disk_info, state) 4228560087959233995
+disk.h:type(struct disk_info, table) 4228560087959233995
+disk.h:type(struct disk_info, unwritten_bytes) 2930216532891176188
+disk.h:type(struct disk_info, usable_end) 2930216532891176188
+disk.h:type(struct disk_info, used_entries) 4228560087959233995
+disk.h:type(struct disk_io, bus) 4228560087959233995
+disk.h:type(struct disk_io, flags) 4228560087959233995
+disk.h:type(struct disk_io, io_errors) 2930216532891176188
+disk.h:type(struct disk_io, name) 6361241788491730656
+disk.h:type(struct disk_io, reserved) 5525899683097942828
+disk.h:type(struct disk_io, sectors) 2930216532891176188
+disk.h:type(struct disk_io, sectors_read) 2930216532891176188
+disk.h:type(struct disk_io, sectors_written) 2930216532891176188
+disk.h:type(struct disk_job, device) 6361241788491730656
+disk.h:type(struct disk_job, disk) 6361241788491730656
+disk.h:type(struct disk_job, flags) 4228560087959233995
+disk.h:type(struct disk_job, id) 2930216532891176188
+disk.h:type(struct disk_job, message) 1936117769192265618
+disk.h:type(struct disk_job, mount) 7006638621408375791
+disk.h:type(struct disk_job, op) 4228560087959233995
+disk.h:type(struct disk_job, phase) 7006638621408375791
+disk.h:type(struct disk_job, progress) 4228560087959233995
+disk.h:type(struct disk_job, reserved) 4228560087959233995
+disk.h:type(struct disk_job, result) 3143511548502526014
+disk.h:type(struct disk_job, state) 4228560087959233995
+disk.h:type(struct disk_keep_info, device) 6361241788491730656
+disk.h:type(struct disk_keep_info, disk) 6361241788491730656
+disk.h:type(struct disk_keep_info, disk_sectors) 2930216532891176188
+disk.h:type(struct disk_keep_info, existing_sectors) 2930216532891176188
+disk.h:type(struct disk_keep_info, existing_what) 8297014472822945881
+disk.h:type(struct disk_keep_info, flags) 4228560087959233995
+disk.h:type(struct disk_keep_info, free_sectors) 2930216532891176188
+disk.h:type(struct disk_keep_info, free_start) 2930216532891176188
+disk.h:type(struct disk_keep_info, min_sectors) 2930216532891176188
+disk.h:type(struct disk_keep_info, state) 4228560087959233995
+disk.h:type(struct disk_keep_info, why) 7921906454666490366
+disk.h:type(struct disk_keep_request, password) 4799345108417283483
+disk.h:type(struct disk_keep_request, reserved) 4228560087959233995
+disk.h:type(struct disk_keep_request, sectors) 2930216532891176188
+disk.h:type(struct disk_keep_request, use_existing) 4228560087959233995
+disk.h:type(struct disk_keep_status, device) 6361241788491730656
+disk.h:type(struct disk_keep_status, message) 1936117769192265618
+disk.h:type(struct disk_keep_status, moved) 4228560087959233995
+disk.h:type(struct disk_keep_status, phase) 5432924390356187490
+disk.h:type(struct disk_keep_status, recovery_key) 8297014472822945881
+disk.h:type(struct disk_keep_status, result) 3143511548502526014
+disk.h:type(struct disk_keep_status, state) 4228560087959233995
+disk.h:type(struct disk_keep_status, step) 4228560087959233995
+disk.h:type(struct disk_layout, gaps) 1307206514943888980
+disk.h:type(struct disk_layout, info) 1930026257607009110
+disk.h:type(struct disk_layout, parts) 7674589641580166416
+disk.h:type(struct disk_part, attributes) 2930216532891176188
+disk.h:type(struct disk_part, cluster_size) 4228560087959233995
+disk.h:type(struct disk_part, device) 6361241788491730656
+disk.h:type(struct disk_part, flags) 4228560087959233995
+disk.h:type(struct disk_part, fs) 4228560087959233995
+disk.h:type(struct disk_part, fs_bytes) 2930216532891176188
+disk.h:type(struct disk_part, fs_free) 2930216532891176188
+disk.h:type(struct disk_part, fs_max_sectors) 2930216532891176188
+disk.h:type(struct disk_part, label) 5170446506201295014
+disk.h:type(struct disk_part, mbr_type) 4228560087959233995
+disk.h:type(struct disk_part, mount) 7006638621408375791
+disk.h:type(struct disk_part, name) 7659498939255803394
+disk.h:type(struct disk_part, number) 4228560087959233995
+disk.h:type(struct disk_part, reserved) 4228560087959233995
+disk.h:type(struct disk_part, sectors) 2930216532891176188
+disk.h:type(struct disk_part, start) 2930216532891176188
+disk.h:type(struct disk_part, type_guid) 3463841761744328645
+disk.h:type(struct disk_part, type_name) 5166505856526543690
+disk.h:type(struct disk_part, unique_guid) 3463841761744328645
+disk.h:type(struct disk_part, why_protected) 8297014472822945881
+disk.h:type(struct disk_request, confirm) 6361241788491730656
+disk.h:type(struct disk_request, disk) 6361241788491730656
+disk.h:type(struct disk_request, expect_sectors) 2930216532891176188
+disk.h:type(struct disk_request, expect_start) 2930216532891176188
+disk.h:type(struct disk_request, flags) 4228560087959233995
+disk.h:type(struct disk_request, label) 6357582613793801348
+disk.h:type(struct disk_request, mbr_type) 4228560087959233995
+disk.h:type(struct disk_request, name) 7659498939255803394
+disk.h:type(struct disk_request, number) 4228560087959233995
+disk.h:type(struct disk_request, number2) 4228560087959233995
+disk.h:type(struct disk_request, op) 4228560087959233995
+disk.h:type(struct disk_request, reply) 7921906454666490366
+disk.h:type(struct disk_request, sectors) 2930216532891176188
+disk.h:type(struct disk_request, start) 2930216532891176188
+disk.h:type(struct disk_request, table) 4228560087959233995
+disk.h:type(struct disk_request, type_guid) 3463841761744328645
+disk.h:type(struct disk_status, disks) 4228560087959233995
+disk.h:type(struct disk_status, generation) 2930216532891176188
+disk.h:type(struct disk_status, job) 2930216532891176188
+disk.h:type(struct disk_status, refreshing) 4228560087959233995
+disk.h:type(struct disk_status, serial) 2930216532891176188
+hwinfo.h:HWINFO_ACPI 2
+hwinfo.h:HWINFO_ACPI_TABLES_MAX 64
+hwinfo.h:HWINFO_ACPI_V1_SIZE 3104
+hwinfo.h:HWINFO_ACT_AHCI_BYTES 3
+hwinfo.h:HWINFO_ACT_AHCI_COMMANDS 2
+hwinfo.h:HWINFO_ACT_AUDIO_PERIODS 8
+hwinfo.h:HWINFO_ACT_KINDS 9
+hwinfo.h:HWINFO_ACT_MAX 16
+hwinfo.h:HWINFO_ACT_NVME_BYTES 1
+hwinfo.h:HWINFO_ACT_NVME_COMMANDS 0
+hwinfo.h:HWINFO_ACT_USB_BYTES 5
+hwinfo.h:HWINFO_ACT_USB_TRANSFERS 4
+hwinfo.h:HWINFO_ACT_WIFI_RX 7
+hwinfo.h:HWINFO_ACT_WIFI_TX 6
+hwinfo.h:HWINFO_AML_FAILED 3
+hwinfo.h:HWINFO_AML_NOT_STARTED 0
+hwinfo.h:HWINFO_AML_NO_TABLES 2
+hwinfo.h:HWINFO_AML_OFF 1
+hwinfo.h:HWINFO_AML_RUNNING 4
+hwinfo.h:HWINFO_APPS_MAX 128
+hwinfo.h:HWINFO_APP_ENERGY 17
+hwinfo.h:HWINFO_APP_ENERGY_ON 1
+hwinfo.h:HWINFO_ASPM_L0S 1
+hwinfo.h:HWINFO_ASPM_L1 2
+hwinfo.h:HWINFO_BACKLIGHT_CURRENT 4
+hwinfo.h:HWINFO_BACKLIGHT_LEVELS 2
+hwinfo.h:HWINFO_BACKLIGHT_LEVELS_MAX 128
+hwinfo.h:HWINFO_BACKLIGHT_PRESENT 1
+hwinfo.h:HWINFO_BACKLIGHT_TRUNCATED 8
+hwinfo.h:HWINFO_BAR_64BIT 2
+hwinfo.h:HWINFO_BAR_IO 1
+hwinfo.h:HWINFO_BAR_PREFETCH 4
+hwinfo.h:HWINFO_BATTERIES_MAX 2
+hwinfo.h:HWINFO_BAT_BELOW_LOW 128
+hwinfo.h:HWINFO_BAT_BIF 32
+hwinfo.h:HWINFO_BAT_BIX 16
+hwinfo.h:HWINFO_BAT_CHARGING 4
+hwinfo.h:HWINFO_BAT_CRITICAL 8
+hwinfo.h:HWINFO_BAT_DISCHARGING 2
+hwinfo.h:HWINFO_BAT_PRESENT 1
+hwinfo.h:HWINFO_BAT_READ_FAILED 256
+hwinfo.h:HWINFO_BAT_UNIT_MA 64
+hwinfo.h:HWINFO_BL_ACPI 3
+hwinfo.h:HWINFO_BL_INTEL 2
+hwinfo.h:HWINFO_BL_NONE 1
+hwinfo.h:HWINFO_BL_PANEL_ON 2
+hwinfo.h:HWINFO_BL_PWM_ON 4
+hwinfo.h:HWINFO_BL_READ 1
+hwinfo.h:HWINFO_BL_SET 8
+hwinfo.h:HWINFO_BL_UNDECIDED 0
+hwinfo.h:HWINFO_BMETER_CAPACITY 8
+hwinfo.h:HWINFO_BMETER_DISCHARGING 2
+hwinfo.h:HWINFO_BMETER_PRESENT 1
+hwinfo.h:HWINFO_BMETER_RATE 4
+hwinfo.h:HWINFO_BOOT_CHECK 21
+hwinfo.h:HWINFO_BOOT_CHECK_FILES 16
+hwinfo.h:HWINFO_BOOT_CLASS_FATAL 1
+hwinfo.h:HWINFO_BOOT_CLASS_OPTIONAL 3
+hwinfo.h:HWINFO_BOOT_CLASS_RECOVERABLE 2
+hwinfo.h:HWINFO_BOOT_FILE_CHANGED 1
+hwinfo.h:HWINFO_BOOT_FILE_NOT_LOADED 3
+hwinfo.h:HWINFO_BOOT_FILE_UNLISTED 2
+hwinfo.h:HWINFO_BOOT_HASH_FAILED 2
+hwinfo.h:HWINFO_BOOT_HASH_NONE 0
+hwinfo.h:HWINFO_BOOT_HASH_OK 1
+hwinfo.h:HWINFO_BOOT_LIST_ABSENT 0
+hwinfo.h:HWINFO_BOOT_LIST_DAMAGED 2
+hwinfo.h:HWINFO_BOOT_LIST_EMPTY 1
+hwinfo.h:HWINFO_BOOT_LIST_FOREIGN 3
+hwinfo.h:HWINFO_BOOT_LIST_VALID 4
+hwinfo.h:HWINFO_BOOT_NAME 16
+hwinfo.h:HWINFO_BOOT_OPTIONS_MAX 256
+hwinfo.h:HWINFO_BOOT_OUTCOMES 7
+hwinfo.h:HWINFO_BOOT_OUTCOME_ABANDONED 4
+hwinfo.h:HWINFO_BOOT_OUTCOME_FINISHED_LATE 5
+hwinfo.h:HWINFO_BOOT_OUTCOME_IN_TIME 2
+hwinfo.h:HWINFO_BOOT_OUTCOME_NOT_RUN 0
+hwinfo.h:HWINFO_BOOT_OUTCOME_OVERRAN 3
+hwinfo.h:HWINFO_BOOT_OUTCOME_RECOVERY 6
+hwinfo.h:HWINFO_BOOT_OUTCOME_RUNNING 1
+hwinfo.h:HWINFO_BOOT_POLICY_DEVELOPMENT 1
+hwinfo.h:HWINFO_BOOT_POLICY_RELEASE 2
+hwinfo.h:HWINFO_BOOT_PROBLEM 96
+hwinfo.h:HWINFO_BOOT_STAGES 18
+hwinfo.h:HWINFO_BOOT_STAGES_MAX 16
+hwinfo.h:HWINFO_BOOT_STAGE_CONTAINED 2
+hwinfo.h:HWINFO_BOOT_STAGE_FAILED 1
+hwinfo.h:HWINFO_BOOT_STAGE_WATCHDOG 4
+hwinfo.h:HWINFO_BOOT_STEPS 8
+hwinfo.h:HWINFO_BOOT_STEP_DESKTOP_FRAME 4
+hwinfo.h:HWINFO_BOOT_STEP_DESKTOP_READY 5
+hwinfo.h:HWINFO_BOOT_STEP_DESKTOP_STARTED 3
+hwinfo.h:HWINFO_BOOT_STEP_KERNEL_READY 0
+hwinfo.h:HWINFO_BOOT_STEP_LOGIN_SHOWN 1
+hwinfo.h:HWINFO_BOOT_STEP_PASSWORD_ACCEPTED 2
+hwinfo.h:HWINFO_BOOT_VERDICT_DEGRADED 2
+hwinfo.h:HWINFO_BOOT_VERDICT_MET 1
+hwinfo.h:HWINFO_BOOT_VERDICT_RESCUE 4
+hwinfo.h:HWINFO_BOOT_VERDICT_UNCHECKED 3
+hwinfo.h:HWINFO_BOOT_WORKERS_MAX 16
+hwinfo.h:HWINFO_CORE_ANSWERED 16
+hwinfo.h:HWINFO_CORE_APERF_MPERF 2
+hwinfo.h:HWINFO_CORE_C3 32
+hwinfo.h:HWINFO_CORE_C6 64
+hwinfo.h:HWINFO_CORE_C7 128
+hwinfo.h:HWINFO_CORE_CSTATES 8
+hwinfo.h:HWINFO_CORE_PERF_STATUS 4
+hwinfo.h:HWINFO_CORE_THERM 1
+hwinfo.h:HWINFO_CORE_TYPE_EFFICIENT 2
+hwinfo.h:HWINFO_CORE_TYPE_OTHER 3
+hwinfo.h:HWINFO_CORE_TYPE_PERFORMANCE 1
+hwinfo.h:HWINFO_CORE_TYPE_SAME 0
+hwinfo.h:HWINFO_CPU 0
+hwinfo.h:HWINFO_CPUPM_ARAT 64
+hwinfo.h:HWINFO_CPUPM_EPB 16
+hwinfo.h:HWINFO_CPUPM_EPP 8
+hwinfo.h:HWINFO_CPUPM_HWP 1
+hwinfo.h:HWINFO_CPUPM_HWP_FIRMWARE 4
+hwinfo.h:HWINFO_CPUPM_HWP_ON 2
+hwinfo.h:HWINFO_CPUPM_IDLE_HALT 256
+hwinfo.h:HWINFO_CPUPM_IDLE_KEPT 8192
+hwinfo.h:HWINFO_CPUPM_MWAIT 32
+hwinfo.h:HWINFO_CPUPM_NOHWP 128
+hwinfo.h:HWINFO_CPUPM_NOHZ_OFF 4096
+hwinfo.h:HWINFO_CPUPM_ON_BATTERY 512
+hwinfo.h:HWINFO_CPUPM_OSC 1024
+hwinfo.h:HWINFO_CPUPM_TICKLESS 2048
+hwinfo.h:HWINFO_CPUS_MAX 64
+hwinfo.h:HWINFO_CPU_IDLE_STOPPED 2
+hwinfo.h:HWINFO_CPU_IDLE_TICKLESS 1
+hwinfo.h:HWINFO_CPU_POWER_SIZE 384
+hwinfo.h:HWINFO_CSTATES_MAX 8
+hwinfo.h:HWINFO_CSTATE_HLT 4294967295
+hwinfo.h:HWINFO_DEVICE_POWER 15
+hwinfo.h:HWINFO_DEVPOWER_DGPU_OFF 1
+hwinfo.h:HWINFO_DEVPOWER_GONE 2
+hwinfo.h:HWINFO_DEVPOWER_READ 0
+hwinfo.h:HWINFO_DEVPOWER_SKIPPED 1
+hwinfo.h:HWINFO_DRIVERS 10
+hwinfo.h:HWINFO_DRIVERS_MAX 32
+hwinfo.h:HWINFO_DRIVER_BUS 6
+hwinfo.h:HWINFO_DRIVER_CAMERA 9
+hwinfo.h:HWINFO_DRIVER_DEVICES_MAX 4
+hwinfo.h:HWINFO_DRIVER_DISPLAY 5
+hwinfo.h:HWINFO_DRIVER_FAILED 2
+hwinfo.h:HWINFO_DRIVER_FILE_SYSTEM 8
+hwinfo.h:HWINFO_DRIVER_INPUT 2
+hwinfo.h:HWINFO_DRIVER_NETWORK 3
+hwinfo.h:HWINFO_DRIVER_OFF 3
+hwinfo.h:HWINFO_DRIVER_RUNNING 1
+hwinfo.h:HWINFO_DRIVER_SOUND 4
+hwinfo.h:HWINFO_DRIVER_STORAGE 1
+hwinfo.h:HWINFO_DRIVER_SYSTEM 7
+hwinfo.h:HWINFO_DRIVER_UNUSED 0
+hwinfo.h:HWINFO_EDOMS 5
+hwinfo.h:HWINFO_EDOM_CORES 1
+hwinfo.h:HWINFO_EDOM_DRAM 3
+hwinfo.h:HWINFO_EDOM_GAP 8
+hwinfo.h:HWINFO_EDOM_GFX 2
+hwinfo.h:HWINFO_EDOM_PKG 0
+hwinfo.h:HWINFO_EDOM_PSYS 4
+hwinfo.h:HWINFO_EDOM_TRIED 1
+hwinfo.h:HWINFO_EDOM_VALID 2
+hwinfo.h:HWINFO_EDOM_ZERO 4
+hwinfo.h:HWINFO_ENERGY 14
+hwinfo.h:HWINFO_ENERGY_ATTRIBUTION 8
+hwinfo.h:HWINFO_ENERGY_COARSE 2
+hwinfo.h:HWINFO_ENERGY_CST_CONFIG 4
+hwinfo.h:HWINFO_ENERGY_DECODED_CST 32
+hwinfo.h:HWINFO_ENERGY_FRESH_BATTERY 1
+hwinfo.h:HWINFO_ENERGY_HYPERVISOR 16
+hwinfo.h:HWINFO_ENERGY_RAPL 1
+hwinfo.h:HWINFO_FEATURE_AVX 128
+hwinfo.h:HWINFO_FEATURE_AVX2 256
+hwinfo.h:HWINFO_FEATURE_AVX512F 512
+hwinfo.h:HWINFO_FEATURE_XSAVE 524288
+hwinfo.h:HWINFO_FIRMWARE 13
+hwinfo.h:HWINFO_FIRMWARE_BIOS 1
+hwinfo.h:HWINFO_FIRMWARE_UEFI 2
+hwinfo.h:HWINFO_FLAG_COARSE 4
+hwinfo.h:HWINFO_FLAG_MASKED 1
+hwinfo.h:HWINFO_FLAG_TRUNCATED 2
+hwinfo.h:HWINFO_FPU_NOXSAVE 8
+hwinfo.h:HWINFO_FPU_REPORTED 1
+hwinfo.h:HWINFO_FPU_XSAVE 2
+hwinfo.h:HWINFO_FPU_XSAVEOPT 4
+hwinfo.h:HWINFO_FW_DEVICES_MAX 48
+hwinfo.h:HWINFO_FW_DEVICES_READ 1
+hwinfo.h:HWINFO_FW_DEVICES_TRUNCATED 2
+hwinfo.h:HWINFO_FW_EVENTS_MAX 32
+hwinfo.h:HWINFO_FW_EVENT_BUTTON 2
+hwinfo.h:HWINFO_FW_EVENT_EC_QUERY 4
+hwinfo.h:HWINFO_FW_EVENT_GPE_OFF 3
+hwinfo.h:HWINFO_FW_EVENT_NOTIFY 1
+hwinfo.h:HWINFO_GROUPS_MAX 32
+hwinfo.h:HWINFO_IDLE_CPUID 1
+hwinfo.h:HWINFO_IDLE_CST 2
+hwinfo.h:HWINFO_IDLE_HLT 0
+hwinfo.h:HWINFO_IDLE_KEPT_MS 1000
+hwinfo.h:HWINFO_INTERRUPTS 6
+hwinfo.h:HWINFO_INTERRUPTS_COARSE 16
+hwinfo.h:HWINFO_INTERRUPTS_V1_SIZE 1696
+hwinfo.h:HWINFO_INTERRUPTS_V2_SIZE 4776
+hwinfo.h:HWINFO_INTERRUPTS_V3_SIZE 7336
+hwinfo.h:HWINFO_INTX_NO_DRIVER 0
+hwinfo.h:HWINFO_INTX_ON 2
+hwinfo.h:HWINFO_INTX_POLLED 1
+hwinfo.h:HWINFO_IRQ_LEGACY 1
+hwinfo.h:HWINFO_IRQ_MSI 2
+hwinfo.h:HWINFO_IRQ_MSIX 3
+hwinfo.h:HWINFO_IRQ_OTHER 4
+hwinfo.h:HWINFO_IRQ_SOURCES_MAX 64
+hwinfo.h:HWINFO_LID_NOTHING 1
+hwinfo.h:HWINFO_LID_SHUT_DOWN 0
+hwinfo.h:HWINFO_LINK_ACTIVE 8
+hwinfo.h:HWINFO_LINK_ACTIVE_CAP 16
+hwinfo.h:HWINFO_LINK_CLKPM_CAP 2
+hwinfo.h:HWINFO_LINK_CLKPM_ON 4
+hwinfo.h:HWINFO_LINK_PCIE 1
+hwinfo.h:HWINFO_LOG 8
+hwinfo.h:HWINFO_LOG_DETAIL 4
+hwinfo.h:HWINFO_LOG_ENTRIES 19
+hwinfo.h:HWINFO_LOG_ENTRIES_MAX 64
+hwinfo.h:HWINFO_LOG_ENTRY_BOOT 2
+hwinfo.h:HWINFO_LOG_ENTRY_CUT 1
+hwinfo.h:HWINFO_LOG_FAIL 3
+hwinfo.h:HWINFO_LOG_INFO 1
+hwinfo.h:HWINFO_LOG_MAX 163840
+hwinfo.h:HWINFO_LOG_OK 0
+hwinfo.h:HWINFO_LOG_SOURCE 32
+hwinfo.h:HWINFO_LOG_TEXT 160
+hwinfo.h:HWINFO_LOG_WARN 2
+hwinfo.h:HWINFO_MEMORY_MAX 16
+hwinfo.h:HWINFO_MSR_APERF_MPERF 64
+hwinfo.h:HWINFO_MSR_CORE_CSTATES 65536
+hwinfo.h:HWINFO_MSR_DRAM_ENERGY 4096
+hwinfo.h:HWINFO_MSR_MICROCODE 1
+hwinfo.h:HWINFO_MSR_MISC_ENABLE 262144
+hwinfo.h:HWINFO_MSR_PERF_LIMITS 131072
+hwinfo.h:HWINFO_MSR_PERF_STATUS 128
+hwinfo.h:HWINFO_MSR_PKG_CSTATES 32768
+hwinfo.h:HWINFO_MSR_PKG_CST_CONFIG 1048576
+hwinfo.h:HWINFO_MSR_PKG_ENERGY 512
+hwinfo.h:HWINFO_MSR_PKG_POWER_INFO 16384
+hwinfo.h:HWINFO_MSR_PKG_POWER_LIMIT 8192
+hwinfo.h:HWINFO_MSR_PKG_THERM 32
+hwinfo.h:HWINFO_MSR_PLATFORM_INFO 2
+hwinfo.h:HWINFO_MSR_PP0_ENERGY 1024
+hwinfo.h:HWINFO_MSR_PP1_ENERGY 2048
+hwinfo.h:HWINFO_MSR_PSYS_ENERGY 524288
+hwinfo.h:HWINFO_MSR_RAPL_UNIT 256
+hwinfo.h:HWINFO_MSR_TEMP_TARGET 8
+hwinfo.h:HWINFO_MSR_THERM_STATUS 16
+hwinfo.h:HWINFO_MSR_TURBO_RATIOS 4
+hwinfo.h:HWINFO_NVME 5
+hwinfo.h:HWINFO_NVME_DEAD 8
+hwinfo.h:HWINFO_NVME_ERRLOG 4
+hwinfo.h:HWINFO_NVME_HEALTH 2
+hwinfo.h:HWINFO_NVME_READ_ONLY 1
+hwinfo.h:HWINFO_NVME_WARN_BACKUP 16
+hwinfo.h:HWINFO_NVME_WARN_PMR 32
+hwinfo.h:HWINFO_NVME_WARN_READ_ONLY 8
+hwinfo.h:HWINFO_NVME_WARN_RELIABILITY 4
+hwinfo.h:HWINFO_NVME_WARN_SPARE 1
+hwinfo.h:HWINFO_NVME_WARN_TEMP 2
+hwinfo.h:HWINFO_OP_COUNT 22
+hwinfo.h:HWINFO_PCI 3
+hwinfo.h:HWINFO_PCI_MAX 128
+hwinfo.h:HWINFO_PC_LIMIT_UNKNOWN 255
+hwinfo.h:HWINFO_PM_CAP 1
+hwinfo.h:HWINFO_PM_D1 2
+hwinfo.h:HWINFO_PM_D2 4
+hwinfo.h:HWINFO_PM_NO_SOFT_RESET 16
+hwinfo.h:HWINFO_PM_PME_D3COLD 8
+hwinfo.h:HWINFO_PM_PME_ENABLED 32
+hwinfo.h:HWINFO_PM_PME_STATUS 64
+hwinfo.h:HWINFO_POWER 11
+hwinfo.h:HWINFO_POWER_AC_ONLINE 4
+hwinfo.h:HWINFO_POWER_AC_PRESENT 2
+hwinfo.h:HWINFO_POWER_BUTTON_ASKING 1
+hwinfo.h:HWINFO_POWER_BUTTON_NONE 0
+hwinfo.h:HWINFO_POWER_LID_OPEN 16
+hwinfo.h:HWINFO_POWER_LID_PRESENT 8
+hwinfo.h:HWINFO_POWER_REASON_BATTERY 1
+hwinfo.h:HWINFO_POWER_REASON_BUTTON 3
+hwinfo.h:HWINFO_POWER_REASON_LID 2
+hwinfo.h:HWINFO_POWER_REASON_NONE 0
+hwinfo.h:HWINFO_POWER_REASON_THERMAL 4
+hwinfo.h:HWINFO_POWER_SERVICE 1
+hwinfo.h:HWINFO_POWER_SHUTTING_DOWN 32
+hwinfo.h:HWINFO_POWER_STATE_CHARGING 2
+hwinfo.h:HWINFO_POWER_STATE_DISCHARGING 1
+hwinfo.h:HWINFO_POWER_STATE_FULL 3
+hwinfo.h:HWINFO_POWER_STATE_IDLE 4
+hwinfo.h:HWINFO_POWER_STATE_NONE 0
+hwinfo.h:HWINFO_POWER_UNKNOWN 4294967295
+hwinfo.h:HWINFO_POWER_V1_SIZE 512
+hwinfo.h:HWINFO_POWER_V2_SIZE 896
+hwinfo.h:HWINFO_POWER_WARN_EMPTY 3
+hwinfo.h:HWINFO_POWER_WARN_LOW 1
+hwinfo.h:HWINFO_POWER_WARN_NONE 0
+hwinfo.h:HWINFO_POWER_WARN_VERY_LOW 2
+hwinfo.h:HWINFO_PROFILE_BALANCED 1
+hwinfo.h:HWINFO_PROFILE_COUNT 3
+hwinfo.h:HWINFO_PROFILE_PERFORMANCE 2
+hwinfo.h:HWINFO_PROFILE_SAVER 0
+hwinfo.h:HWINFO_RANDOM 20
+hwinfo.h:HWINFO_RANDOM_COARSE 64
+hwinfo.h:HWINFO_RANDOM_CPU_BROKEN 8
+hwinfo.h:HWINFO_RANDOM_CPU_COUNTED 2
+hwinfo.h:HWINFO_RANDOM_CPU_NONE 0
+hwinfo.h:HWINFO_RANDOM_CPU_RDRAND 2
+hwinfo.h:HWINFO_RANDOM_CPU_RDSEED 1
+hwinfo.h:HWINFO_RANDOM_CPU_UNTRUSTED 4
+hwinfo.h:HWINFO_RANDOM_HEALTH_FAILED 1
+hwinfo.h:HWINFO_RANDOM_HEALTH_GOOD 0
+hwinfo.h:HWINFO_RANDOM_JITTER_UNTRUSTED 128
+hwinfo.h:HWINFO_RANDOM_READY 1
+hwinfo.h:HWINFO_RANDOM_READY_BITS 256
+hwinfo.h:HWINFO_RANDOM_SEED_COUNTED 2
+hwinfo.h:HWINFO_RANDOM_SEED_DAMAGED 7
+hwinfo.h:HWINFO_RANDOM_SEED_NONE 1
+hwinfo.h:HWINFO_RANDOM_SEED_NOT_CLEAN 3
+hwinfo.h:HWINFO_RANDOM_SEED_NOT_REPLACED 6
+hwinfo.h:HWINFO_RANDOM_SEED_NOT_YET 0
+hwinfo.h:HWINFO_RANDOM_SEED_OTHER_MACHINE 4
+hwinfo.h:HWINFO_RANDOM_SEED_READ_ONLY 9
+hwinfo.h:HWINFO_RANDOM_SEED_SEEN_BEFORE 5
+hwinfo.h:HWINFO_RANDOM_SEED_STATES 10
+hwinfo.h:HWINFO_RANDOM_SEED_TRUSTED 32
+hwinfo.h:HWINFO_RANDOM_SEED_UNREADABLE 8
+hwinfo.h:HWINFO_RANDOM_SEED_USED 16
+hwinfo.h:HWINFO_RANDOM_SOURCES_MAX 4
+hwinfo.h:HWINFO_RANDOM_VERDICTS 8
+hwinfo.h:HWINFO_RANDOM_VERDICT_CAPPED 6
+hwinfo.h:HWINFO_RANDOM_VERDICT_EARNED 0
+hwinfo.h:HWINFO_RANDOM_VERDICT_FIRST 1
+hwinfo.h:HWINFO_RANDOM_VERDICT_REGULAR 4
+hwinfo.h:HWINFO_RANDOM_VERDICT_SAME 2
+hwinfo.h:HWINFO_RANDOM_VERDICT_STUCK 3
+hwinfo.h:HWINFO_RANDOM_VERDICT_UNHEALTHY 5
+hwinfo.h:HWINFO_SECURE_BOOT_NOT_UEFI 1
+hwinfo.h:HWINFO_SECURE_BOOT_OFF 2
+hwinfo.h:HWINFO_SECURE_BOOT_ON 3
+hwinfo.h:HWINFO_SECURE_BOOT_SETUP_MODE 4
+hwinfo.h:HWINFO_SECURE_BOOT_UNKNOWN 0
+hwinfo.h:HWINFO_SHORT 32
+hwinfo.h:HWINFO_SMBIOS 1
+hwinfo.h:HWINFO_SMBIOS_64BIT 2
+hwinfo.h:HWINFO_SMBIOS_BATTERY 4
+hwinfo.h:HWINFO_SMBIOS_DAMAGED 8
+hwinfo.h:HWINFO_SMBIOS_PRESENT 1
+hwinfo.h:HWINFO_SPEC_EIBRS 8
+hwinfo.h:HWINFO_SPEC_GAP_BHI 256
+hwinfo.h:HWINFO_SPEC_GAP_CLEAR 2048
+hwinfo.h:HWINFO_SPEC_GAP_GDS 1024
+hwinfo.h:HWINFO_SPEC_GAP_SMT 512
+hwinfo.h:HWINFO_SPEC_HAS_ARCH_CAPS 2
+hwinfo.h:HWINFO_SPEC_HAS_MD_CLEAR 4
+hwinfo.h:HWINFO_SPEC_HAS_SPEC_CTRL 1
+hwinfo.h:HWINFO_SPEC_IBPB 16
+hwinfo.h:HWINFO_SPEC_NOT_AFFECTED 64
+hwinfo.h:HWINFO_SPEC_SWAPGS_FENCE 128
+hwinfo.h:HWINFO_SPEC_VERW 32
+hwinfo.h:HWINFO_SYSTEM 7
+hwinfo.h:HWINFO_SYSTEM_V1_SIZE 3040
+hwinfo.h:HWINFO_SYSTEM_V2_SIZE 3232
+hwinfo.h:HWINFO_SYSTEM_V3_SIZE 3488
+hwinfo.h:HWINFO_SYSTEM_V4_SIZE 3552
+hwinfo.h:HWINFO_TEXT 64
+hwinfo.h:HWINFO_THERMAL 12
+hwinfo.h:HWINFO_THERMAL_BAD_VALUE 8
+hwinfo.h:HWINFO_THERMAL_CRITICAL 128
+hwinfo.h:HWINFO_THERMAL_FAILED 4
+hwinfo.h:HWINFO_THERMAL_HAS_CRT 32
+hwinfo.h:HWINFO_THERMAL_HOT 64
+hwinfo.h:HWINFO_THERMAL_INT3403 2
+hwinfo.h:HWINFO_THERMAL_MAX 16
+hwinfo.h:HWINFO_THERMAL_MAX_DK 3982
+hwinfo.h:HWINFO_THERMAL_MIN_DK 2232
+hwinfo.h:HWINFO_THERMAL_NAMED 16
+hwinfo.h:HWINFO_THERMAL_NO_TMP 2
+hwinfo.h:HWINFO_THERMAL_POLL_MS 2000
+hwinfo.h:HWINFO_THERMAL_SERVICE 1
+hwinfo.h:HWINFO_THERMAL_TRUNCATED 2
+hwinfo.h:HWINFO_THERMAL_VALID 1
+hwinfo.h:HWINFO_THERMAL_ZONE 1
+hwinfo.h:HWINFO_TOPOLOGY_ALONE 4
+hwinfo.h:HWINFO_TOPOLOGY_LEAF_0B 2
+hwinfo.h:HWINFO_TOPOLOGY_LEAF_1F 1
+hwinfo.h:HWINFO_TOPOLOGY_LEGACY 3
+hwinfo.h:HWINFO_TOPOLOGY_UNKNOWN 0
+hwinfo.h:HWINFO_TSC_CORRECTED 2
+hwinfo.h:HWINFO_TSC_FAILED 3
+hwinfo.h:HWINFO_TSC_IN_STEP 1
+hwinfo.h:HWINFO_TSC_NOT_RUN 0
+hwinfo.h:HWINFO_USB 4
+hwinfo.h:HWINFO_USB_CAMERA 16
+hwinfo.h:HWINFO_USB_HID_OTHER 8
+hwinfo.h:HWINFO_USB_KEYBOARD 1
+hwinfo.h:HWINFO_USB_MAX 64
+hwinfo.h:HWINFO_USB_MOUSE 2
+hwinfo.h:HWINFO_USB_STORAGE 4
+hwinfo.h:HWINFO_WAKEUPS 16
+hwinfo.h:HWINFO_WAKEUP_THREADS_MAX 256
+hwinfo.h:HWINFO_WAKE_COARSE 2
+hwinfo.h:HWINFO_WAKE_KERNEL 1
+hwinfo.h:HWINFO_WATCHDOG 9
+hwinfo.h:HWINFO_WD_ACTIVE(1) 2
+hwinfo.h:HWINFO_WD_ACTIVE(9) 512
+hwinfo.h:HWINFO_WD_BANKS_MAX 32
+hwinfo.h:HWINFO_WD_EVENTS_MAX 64
+hwinfo.h:HWINFO_WD_HUNG 4
+hwinfo.h:HWINFO_WD_KINDS 8
+hwinfo.h:HWINFO_WD_LOCKUP 3
+hwinfo.h:HWINFO_WD_MCE 2
+hwinfo.h:HWINFO_WD_NO_CPU 4294967295
+hwinfo.h:HWINFO_WD_NVME 6
+hwinfo.h:HWINFO_WD_STORM 5
+hwinfo.h:HWINFO_WD_SUPPRESSED 7
+hwinfo.h:HWINFO_WD_THROTTLE 1
+hwinfo.h:HWINFO_WIFI_PS_OFF 1
+hwinfo.h:HWINFO_WIFI_PS_ON 2
+hwinfo.h:HWINFO_WIFI_PS_UNKNOWN 0
+hwinfo.h:alignof(struct hwinfo_acpi) 8
+hwinfo.h:alignof(struct hwinfo_acpi_table) 8
+hwinfo.h:alignof(struct hwinfo_app_energy) 8
+hwinfo.h:alignof(struct hwinfo_app_energy_entry) 8
+hwinfo.h:alignof(struct hwinfo_battery) 8
+hwinfo.h:alignof(struct hwinfo_battery_meter) 8
+hwinfo.h:alignof(struct hwinfo_boot_check) 4
+hwinfo.h:alignof(struct hwinfo_boot_check_file) 4
+hwinfo.h:alignof(struct hwinfo_boot_stage) 8
+hwinfo.h:alignof(struct hwinfo_boot_stages) 8
+hwinfo.h:alignof(struct hwinfo_boot_worker) 8
+hwinfo.h:alignof(struct hwinfo_core) 8
+hwinfo.h:alignof(struct hwinfo_cpu) 8
+hwinfo.h:alignof(struct hwinfo_cpu_idle) 8
+hwinfo.h:alignof(struct hwinfo_cpu_interrupts) 8
+hwinfo.h:alignof(struct hwinfo_cpu_power) 8
+hwinfo.h:alignof(struct hwinfo_cstate) 8
+hwinfo.h:alignof(struct hwinfo_device_power) 4
+hwinfo.h:alignof(struct hwinfo_devpower_fn) 2
+hwinfo.h:alignof(struct hwinfo_driver) 8
+hwinfo.h:alignof(struct hwinfo_drivers) 8
+hwinfo.h:alignof(struct hwinfo_energy) 8
+hwinfo.h:alignof(struct hwinfo_energy_domain) 8
+hwinfo.h:alignof(struct hwinfo_firmware) 8
+hwinfo.h:alignof(struct hwinfo_fw_device) 1
+hwinfo.h:alignof(struct hwinfo_fw_event) 8
+hwinfo.h:alignof(struct hwinfo_group_energy) 8
+hwinfo.h:alignof(struct hwinfo_header) 4
+hwinfo.h:alignof(struct hwinfo_interrupts) 8
+hwinfo.h:alignof(struct hwinfo_irq_source) 8
+hwinfo.h:alignof(struct hwinfo_log_entries) 8
+hwinfo.h:alignof(struct hwinfo_log_entry) 8
+hwinfo.h:alignof(struct hwinfo_memory_device) 4
+hwinfo.h:alignof(struct hwinfo_nvme) 8
+hwinfo.h:alignof(struct hwinfo_pci) 8
+hwinfo.h:alignof(struct hwinfo_pci_bar) 8
+hwinfo.h:alignof(struct hwinfo_pci_device) 8
+hwinfo.h:alignof(struct hwinfo_power) 8
+hwinfo.h:alignof(struct hwinfo_random) 8
+hwinfo.h:alignof(struct hwinfo_random_source) 8
+hwinfo.h:alignof(struct hwinfo_smbios) 4
+hwinfo.h:alignof(struct hwinfo_system) 8
+hwinfo.h:alignof(struct hwinfo_thermal) 8
+hwinfo.h:alignof(struct hwinfo_thermal_sensor) 8
+hwinfo.h:alignof(struct hwinfo_tsc_sync) 8
+hwinfo.h:alignof(struct hwinfo_usb) 4
+hwinfo.h:alignof(struct hwinfo_usb_device) 4
+hwinfo.h:alignof(struct hwinfo_wakeup_cpu) 8
+hwinfo.h:alignof(struct hwinfo_wakeup_thread) 8
+hwinfo.h:alignof(struct hwinfo_wakeups) 8
+hwinfo.h:alignof(struct hwinfo_watchdog) 8
+hwinfo.h:alignof(struct hwinfo_wd_event) 8
+hwinfo.h:offsetof(struct hwinfo_acpi, aml_errors) 3128
+hwinfo.h:offsetof(struct hwinfo_acpi, aml_methods) 3120
+hwinfo.h:offsetof(struct hwinfo_acpi, aml_objects) 3112
+hwinfo.h:offsetof(struct hwinfo_acpi, aml_state) 3104
+hwinfo.h:offsetof(struct hwinfo_acpi, aml_version) 3108
+hwinfo.h:offsetof(struct hwinfo_acpi, count) 16
+hwinfo.h:offsetof(struct hwinfo_acpi, h) 0
+hwinfo.h:offsetof(struct hwinfo_acpi, reserved) 21
+hwinfo.h:offsetof(struct hwinfo_acpi, rsdp_oem) 24
+hwinfo.h:offsetof(struct hwinfo_acpi, rsdp_revision) 20
+hwinfo.h:offsetof(struct hwinfo_acpi, tables) 32
+hwinfo.h:offsetof(struct hwinfo_acpi_table, address) 40
+hwinfo.h:offsetof(struct hwinfo_acpi_table, checksum_ok) 37
+hwinfo.h:offsetof(struct hwinfo_acpi_table, creator) 4
+hwinfo.h:offsetof(struct hwinfo_acpi_table, creator_revision) 32
+hwinfo.h:offsetof(struct hwinfo_acpi_table, length) 24
+hwinfo.h:offsetof(struct hwinfo_acpi_table, oem_id) 8
+hwinfo.h:offsetof(struct hwinfo_acpi_table, oem_revision) 28
+hwinfo.h:offsetof(struct hwinfo_acpi_table, oem_table_id) 16
+hwinfo.h:offsetof(struct hwinfo_acpi_table, reserved) 38
+hwinfo.h:offsetof(struct hwinfo_acpi_table, revision) 36
+hwinfo.h:offsetof(struct hwinfo_acpi_table, signature) 0
+hwinfo.h:offsetof(struct hwinfo_app_energy, apps) 144
+hwinfo.h:offsetof(struct hwinfo_app_energy, count) 20
+hwinfo.h:offsetof(struct hwinfo_app_energy, flags) 16
+hwinfo.h:offsetof(struct hwinfo_app_energy, group_count) 28
+hwinfo.h:offsetof(struct hwinfo_app_energy, groups) 15504
+hwinfo.h:offsetof(struct hwinfo_app_energy, h) 0
+hwinfo.h:offsetof(struct hwinfo_app_energy, kernel_uj) 40
+hwinfo.h:offsetof(struct hwinfo_app_energy, others_cpu_ns) 64
+hwinfo.h:offsetof(struct hwinfo_app_energy, others_uj) 56
+hwinfo.h:offsetof(struct hwinfo_app_energy, others_wakeups) 72
+hwinfo.h:offsetof(struct hwinfo_app_energy, rounds) 32
+hwinfo.h:offsetof(struct hwinfo_app_energy, total) 24
+hwinfo.h:offsetof(struct hwinfo_app_energy, unattributed_uj) 48
+hwinfo.h:offsetof(struct hwinfo_app_energy, why) 80
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, cpu_ns) 88
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, energy_uj) 96
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, group) 56
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, group_id) 16
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, name) 24
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, pid) 0
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, threads) 12
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, timer_wakeups) 112
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, uid) 8
+hwinfo.h:offsetof(struct hwinfo_app_energy_entry, wakeups) 104
+hwinfo.h:offsetof(struct hwinfo_battery, cycles) 52
+hwinfo.h:offsetof(struct hwinfo_battery, design_mwh) 24
+hwinfo.h:offsetof(struct hwinfo_battery, design_voltage_mv) 44
+hwinfo.h:offsetof(struct hwinfo_battery, flags) 0
+hwinfo.h:offsetof(struct hwinfo_battery, full_mwh) 20
+hwinfo.h:offsetof(struct hwinfo_battery, low_mwh) 32
+hwinfo.h:offsetof(struct hwinfo_battery, manufacturer) 176
+hwinfo.h:offsetof(struct hwinfo_battery, minutes) 12
+hwinfo.h:offsetof(struct hwinfo_battery, model) 112
+hwinfo.h:offsetof(struct hwinfo_battery, path) 72
+hwinfo.h:offsetof(struct hwinfo_battery, percent) 8
+hwinfo.h:offsetof(struct hwinfo_battery, rate_mw) 36
+hwinfo.h:offsetof(struct hwinfo_battery, raw_state) 56
+hwinfo.h:offsetof(struct hwinfo_battery, remaining_mwh) 16
+hwinfo.h:offsetof(struct hwinfo_battery, reserved) 60
+hwinfo.h:offsetof(struct hwinfo_battery, serial) 136
+hwinfo.h:offsetof(struct hwinfo_battery, state) 4
+hwinfo.h:offsetof(struct hwinfo_battery, technology) 160
+hwinfo.h:offsetof(struct hwinfo_battery, updated_ms) 64
+hwinfo.h:offsetof(struct hwinfo_battery, voltage_mv) 40
+hwinfo.h:offsetof(struct hwinfo_battery, warning_mwh) 28
+hwinfo.h:offsetof(struct hwinfo_battery, wear) 48
+hwinfo.h:offsetof(struct hwinfo_battery_meter, capacity_drop_mwh) 40
+hwinfo.h:offsetof(struct hwinfo_battery_meter, capacity_ms) 48
+hwinfo.h:offsetof(struct hwinfo_battery_meter, flags) 0
+hwinfo.h:offsetof(struct hwinfo_battery_meter, integrated_ms) 32
+hwinfo.h:offsetof(struct hwinfo_battery_meter, integrated_uwh) 24
+hwinfo.h:offsetof(struct hwinfo_battery_meter, poll_ms) 68
+hwinfo.h:offsetof(struct hwinfo_battery_meter, rate_max_mw) 60
+hwinfo.h:offsetof(struct hwinfo_battery_meter, rate_min_mw) 56
+hwinfo.h:offsetof(struct hwinfo_battery_meter, rate_mw) 4
+hwinfo.h:offsetof(struct hwinfo_battery_meter, remaining_mwh) 64
+hwinfo.h:offsetof(struct hwinfo_battery_meter, sample_ms) 8
+hwinfo.h:offsetof(struct hwinfo_battery_meter, samples) 16
+hwinfo.h:offsetof(struct hwinfo_boot_check, changed) 24
+hwinfo.h:offsetof(struct hwinfo_boot_check, checked) 20
+hwinfo.h:offsetof(struct hwinfo_boot_check, critical_not_loaded) 36
+hwinfo.h:offsetof(struct hwinfo_boot_check, fails_closed) 44
+hwinfo.h:offsetof(struct hwinfo_boot_check, files) 208
+hwinfo.h:offsetof(struct hwinfo_boot_check, h) 0
+hwinfo.h:offsetof(struct hwinfo_boot_check, list) 16
+hwinfo.h:offsetof(struct hwinfo_boot_check, not_loaded) 32
+hwinfo.h:offsetof(struct hwinfo_boot_check, policy_reason) 48
+hwinfo.h:offsetof(struct hwinfo_boot_check, reported) 40
+hwinfo.h:offsetof(struct hwinfo_boot_check, unlisted) 28
+hwinfo.h:offsetof(struct hwinfo_boot_check_file, critical) 68
+hwinfo.h:offsetof(struct hwinfo_boot_check_file, outcome) 64
+hwinfo.h:offsetof(struct hwinfo_boot_check_file, path) 0
+hwinfo.h:offsetof(struct hwinfo_boot_stage, class) 40
+hwinfo.h:offsetof(struct hwinfo_boot_stage, deadline_ms) 32
+hwinfo.h:offsetof(struct hwinfo_boot_stage, end_ms) 24
+hwinfo.h:offsetof(struct hwinfo_boot_stage, flags) 44
+hwinfo.h:offsetof(struct hwinfo_boot_stage, name) 0
+hwinfo.h:offsetof(struct hwinfo_boot_stage, outcome) 36
+hwinfo.h:offsetof(struct hwinfo_boot_stage, problem) 48
+hwinfo.h:offsetof(struct hwinfo_boot_stage, start_ms) 16
+hwinfo.h:offsetof(struct hwinfo_boot_stages, h) 0
+hwinfo.h:offsetof(struct hwinfo_boot_stages, reserved) 36
+hwinfo.h:offsetof(struct hwinfo_boot_stages, stage_count) 16
+hwinfo.h:offsetof(struct hwinfo_boot_stages, stages) 40
+hwinfo.h:offsetof(struct hwinfo_boot_stages, timed) 32
+hwinfo.h:offsetof(struct hwinfo_boot_stages, total_ms) 24
+hwinfo.h:offsetof(struct hwinfo_boot_stages, worker_count) 20
+hwinfo.h:offsetof(struct hwinfo_boot_stages, workers) 2344
+hwinfo.h:offsetof(struct hwinfo_boot_worker, deadline_ms) 24
+hwinfo.h:offsetof(struct hwinfo_boot_worker, end_ms) 40
+hwinfo.h:offsetof(struct hwinfo_boot_worker, name) 0
+hwinfo.h:offsetof(struct hwinfo_boot_worker, outcome) 20
+hwinfo.h:offsetof(struct hwinfo_boot_worker, reserved) 28
+hwinfo.h:offsetof(struct hwinfo_boot_worker, stage) 16
+hwinfo.h:offsetof(struct hwinfo_boot_worker, start_ms) 32
+hwinfo.h:offsetof(struct hwinfo_core, aperf) 32
+hwinfo.h:offsetof(struct hwinfo_core, apic_id) 4
+hwinfo.h:offsetof(struct hwinfo_core, core) 90
+hwinfo.h:offsetof(struct hwinfo_core, core_c3) 56
+hwinfo.h:offsetof(struct hwinfo_core, core_c6) 64
+hwinfo.h:offsetof(struct hwinfo_core, core_c7) 72
+hwinfo.h:offsetof(struct hwinfo_core, core_type) 93
+hwinfo.h:offsetof(struct hwinfo_core, index) 0
+hwinfo.h:offsetof(struct hwinfo_core, mperf) 40
+hwinfo.h:offsetof(struct hwinfo_core, package) 88
+hwinfo.h:offsetof(struct hwinfo_core, perf_status) 24
+hwinfo.h:offsetof(struct hwinfo_core, read_ms) 80
+hwinfo.h:offsetof(struct hwinfo_core, reserved) 12
+hwinfo.h:offsetof(struct hwinfo_core, reserved2) 96
+hwinfo.h:offsetof(struct hwinfo_core, reserved3) 95
+hwinfo.h:offsetof(struct hwinfo_core, therm_status) 16
+hwinfo.h:offsetof(struct hwinfo_core, thread) 92
+hwinfo.h:offsetof(struct hwinfo_core, topology) 94
+hwinfo.h:offsetof(struct hwinfo_core, tsc) 48
+hwinfo.h:offsetof(struct hwinfo_core, valid) 8
+hwinfo.h:offsetof(struct hwinfo_cpu, answered) 356
+hwinfo.h:offsetof(struct hwinfo_cpu, arch_capabilities) 400
+hwinfo.h:offsetof(struct hwinfo_cpu, brand) 32
+hwinfo.h:offsetof(struct hwinfo_cpu, core_count) 352
+hwinfo.h:offsetof(struct hwinfo_cpu, cores) 408
+hwinfo.h:offsetof(struct hwinfo_cpu, cpuid1_ecx) 140
+hwinfo.h:offsetof(struct hwinfo_cpu, cpuid6_eax) 132
+hwinfo.h:offsetof(struct hwinfo_cpu, cpuid6_ecx) 136
+hwinfo.h:offsetof(struct hwinfo_cpu, cpus) 124
+hwinfo.h:offsetof(struct hwinfo_cpu, dram_energy) 256
+hwinfo.h:offsetof(struct hwinfo_cpu, efficient_cores) 372
+hwinfo.h:offsetof(struct hwinfo_cpu, family) 112
+hwinfo.h:offsetof(struct hwinfo_cpu, features) 128
+hwinfo.h:offsetof(struct hwinfo_cpu, fpu_flags) 388
+hwinfo.h:offsetof(struct hwinfo_cpu, fpu_state_size) 384
+hwinfo.h:offsetof(struct hwinfo_cpu, fpu_thread_cost) 392
+hwinfo.h:offsetof(struct hwinfo_cpu, h) 0
+hwinfo.h:offsetof(struct hwinfo_cpu, hypervisor) 96
+hwinfo.h:offsetof(struct hwinfo_cpu, microcode) 168
+hwinfo.h:offsetof(struct hwinfo_cpu, misc_enable) 328
+hwinfo.h:offsetof(struct hwinfo_cpu, model) 116
+hwinfo.h:offsetof(struct hwinfo_cpu, msr_tried) 144
+hwinfo.h:offsetof(struct hwinfo_cpu, msr_valid) 152
+hwinfo.h:offsetof(struct hwinfo_cpu, package_ms) 344
+hwinfo.h:offsetof(struct hwinfo_cpu, package_therm) 200
+hwinfo.h:offsetof(struct hwinfo_cpu, package_tsc) 336
+hwinfo.h:offsetof(struct hwinfo_cpu, packages) 364
+hwinfo.h:offsetof(struct hwinfo_cpu, perf_limit_reasons) 320
+hwinfo.h:offsetof(struct hwinfo_cpu, performance_cores) 368
+hwinfo.h:offsetof(struct hwinfo_cpu, physical_cores) 360
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_c10) 312
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_c2) 264
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_c3) 272
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_c6) 280
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_c7) 288
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_c8) 296
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_c9) 304
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_energy) 232
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_power_info) 224
+hwinfo.h:offsetof(struct hwinfo_cpu, pkg_power_limit) 216
+hwinfo.h:offsetof(struct hwinfo_cpu, platform_info) 176
+hwinfo.h:offsetof(struct hwinfo_cpu, pp0_energy) 240
+hwinfo.h:offsetof(struct hwinfo_cpu, pp1_energy) 248
+hwinfo.h:offsetof(struct hwinfo_cpu, rapl_unit) 208
+hwinfo.h:offsetof(struct hwinfo_cpu, spec_flags) 396
+hwinfo.h:offsetof(struct hwinfo_cpu, stepping) 120
+hwinfo.h:offsetof(struct hwinfo_cpu, temperature_target) 192
+hwinfo.h:offsetof(struct hwinfo_cpu, tsc_hz) 160
+hwinfo.h:offsetof(struct hwinfo_cpu, turbo_ratio_limit) 184
+hwinfo.h:offsetof(struct hwinfo_cpu, vendor) 16
+hwinfo.h:offsetof(struct hwinfo_cpu, xcr0) 376
+hwinfo.h:offsetof(struct hwinfo_cpu_idle, flags) 32
+hwinfo.h:offsetof(struct hwinfo_cpu_idle, index) 36
+hwinfo.h:offsetof(struct hwinfo_cpu_idle, sleep_us) 16
+hwinfo.h:offsetof(struct hwinfo_cpu_idle, sleeps) 8
+hwinfo.h:offsetof(struct hwinfo_cpu_idle, tickless_us) 24
+hwinfo.h:offsetof(struct hwinfo_cpu_idle, ticks) 0
+hwinfo.h:offsetof(struct hwinfo_cpu_interrupts, ipis) 8
+hwinfo.h:offsetof(struct hwinfo_cpu_interrupts, shootdowns) 16
+hwinfo.h:offsetof(struct hwinfo_cpu_interrupts, timer_ticks) 0
+hwinfo.h:offsetof(struct hwinfo_cpu_power, cpus_applied) 36
+hwinfo.h:offsetof(struct hwinfo_cpu_power, cpus_online) 40
+hwinfo.h:offsetof(struct hwinfo_cpu_power, cstate_count) 20
+hwinfo.h:offsetof(struct hwinfo_cpu_power, cstates) 64
+hwinfo.h:offsetof(struct hwinfo_cpu_power, epb) 32
+hwinfo.h:offsetof(struct hwinfo_cpu_power, flags) 0
+hwinfo.h:offsetof(struct hwinfo_cpu_power, hwp_efficient) 26
+hwinfo.h:offsetof(struct hwinfo_cpu_power, hwp_guaranteed) 25
+hwinfo.h:offsetof(struct hwinfo_cpu_power, hwp_highest) 24
+hwinfo.h:offsetof(struct hwinfo_cpu_power, hwp_lowest) 27
+hwinfo.h:offsetof(struct hwinfo_cpu_power, idle_entries) 56
+hwinfo.h:offsetof(struct hwinfo_cpu_power, idle_source) 16
+hwinfo.h:offsetof(struct hwinfo_cpu_power, msr_faults) 48
+hwinfo.h:offsetof(struct hwinfo_cpu_power, msr_refused) 44
+hwinfo.h:offsetof(struct hwinfo_cpu_power, profile) 4
+hwinfo.h:offsetof(struct hwinfo_cpu_power, profile_chosen) 8
+hwinfo.h:offsetof(struct hwinfo_cpu_power, req_desired) 30
+hwinfo.h:offsetof(struct hwinfo_cpu_power, req_epp) 31
+hwinfo.h:offsetof(struct hwinfo_cpu_power, req_max) 29
+hwinfo.h:offsetof(struct hwinfo_cpu_power, req_min) 28
+hwinfo.h:offsetof(struct hwinfo_cpu_power, saver_on_battery) 12
+hwinfo.h:offsetof(struct hwinfo_cpu_power, tickless_max_ms) 52
+hwinfo.h:offsetof(struct hwinfo_cstate, latency_us) 12
+hwinfo.h:offsetof(struct hwinfo_cstate, mwait_hint) 8
+hwinfo.h:offsetof(struct hwinfo_cstate, name) 0
+hwinfo.h:offsetof(struct hwinfo_cstate, reserved) 20
+hwinfo.h:offsetof(struct hwinfo_cstate, residency_us) 32
+hwinfo.h:offsetof(struct hwinfo_cstate, target_us) 16
+hwinfo.h:offsetof(struct hwinfo_cstate, usage) 24
+hwinfo.h:offsetof(struct hwinfo_device_power, count) 16
+hwinfo.h:offsetof(struct hwinfo_device_power, flags) 20
+hwinfo.h:offsetof(struct hwinfo_device_power, fns) 24
+hwinfo.h:offsetof(struct hwinfo_device_power, h) 0
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, aspm_control) 15
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, aspm_support) 14
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, bus) 0
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, class_code) 8
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, d_state) 10
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, device) 6
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, driver) 20
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, function) 2
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, link_flags) 12
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, link_speed) 16
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, link_width) 17
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, max_speed) 18
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, max_width) 19
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, pcie_type) 13
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, pm_flags) 11
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, slot) 1
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, status) 3
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, subclass) 9
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, vendor) 4
+hwinfo.h:offsetof(struct hwinfo_devpower_fn, why) 36
+hwinfo.h:offsetof(struct hwinfo_driver, device) 80
+hwinfo.h:offsetof(struct hwinfo_driver, devices) 66
+hwinfo.h:offsetof(struct hwinfo_driver, failures) 68
+hwinfo.h:offsetof(struct hwinfo_driver, kind) 64
+hwinfo.h:offsetof(struct hwinfo_driver, message) 176
+hwinfo.h:offsetof(struct hwinfo_driver, name) 0
+hwinfo.h:offsetof(struct hwinfo_driver, since_ms) 72
+hwinfo.h:offsetof(struct hwinfo_driver, state) 65
+hwinfo.h:offsetof(struct hwinfo_driver, what) 16
+hwinfo.h:offsetof(struct hwinfo_drivers, count) 16
+hwinfo.h:offsetof(struct hwinfo_drivers, drivers) 24
+hwinfo.h:offsetof(struct hwinfo_drivers, h) 0
+hwinfo.h:offsetof(struct hwinfo_drivers, reserved) 20
+hwinfo.h:offsetof(struct hwinfo_energy, activity) 336
+hwinfo.h:offsetof(struct hwinfo_energy, activity_kinds) 328
+hwinfo.h:offsetof(struct hwinfo_energy, attributed_apps_uj) 296
+hwinfo.h:offsetof(struct hwinfo_energy, attributed_kernel_uj) 304
+hwinfo.h:offsetof(struct hwinfo_energy, attribution_rounds) 320
+hwinfo.h:offsetof(struct hwinfo_energy, audio_flags) 488
+hwinfo.h:offsetof(struct hwinfo_energy, audio_streams) 484
+hwinfo.h:offsetof(struct hwinfo_energy, backlight_duty) 476
+hwinfo.h:offsetof(struct hwinfo_energy, backlight_flags) 468
+hwinfo.h:offsetof(struct hwinfo_energy, backlight_frequency) 480
+hwinfo.h:offsetof(struct hwinfo_energy, backlight_percent) 472
+hwinfo.h:offsetof(struct hwinfo_energy, backlight_way) 464
+hwinfo.h:offsetof(struct hwinfo_energy, battery) 208
+hwinfo.h:offsetof(struct hwinfo_energy, cst_limit) 288
+hwinfo.h:offsetof(struct hwinfo_energy, cst_locked) 292
+hwinfo.h:offsetof(struct hwinfo_energy, domains) 48
+hwinfo.h:offsetof(struct hwinfo_energy, energy_unit_shift) 44
+hwinfo.h:offsetof(struct hwinfo_energy, flags) 40
+hwinfo.h:offsetof(struct hwinfo_energy, h) 0
+hwinfo.h:offsetof(struct hwinfo_energy, max_gap_ms) 32
+hwinfo.h:offsetof(struct hwinfo_energy, now_ms) 16
+hwinfo.h:offsetof(struct hwinfo_energy, pkg_cst_config) 280
+hwinfo.h:offsetof(struct hwinfo_energy, polls) 24
+hwinfo.h:offsetof(struct hwinfo_energy, reserved) 496
+hwinfo.h:offsetof(struct hwinfo_energy, reserved32) 492
+hwinfo.h:offsetof(struct hwinfo_energy, unattributed_uj) 312
+hwinfo.h:offsetof(struct hwinfo_energy, wifi_power_save) 332
+hwinfo.h:offsetof(struct hwinfo_energy_domain, energy_uj) 0
+hwinfo.h:offsetof(struct hwinfo_energy_domain, flags) 16
+hwinfo.h:offsetof(struct hwinfo_energy_domain, raw) 8
+hwinfo.h:offsetof(struct hwinfo_energy_domain, read_ms) 24
+hwinfo.h:offsetof(struct hwinfo_energy_domain, wraps) 20
+hwinfo.h:offsetof(struct hwinfo_firmware, aml_state) 16
+hwinfo.h:offsetof(struct hwinfo_firmware, aml_version) 20
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_ac) 5664
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_age_ms) 5684
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_battery) 5668
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_count) 5660
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_current) 5680
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_flags) 5656
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_levels) 5736
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_max) 5676
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_min) 5672
+hwinfo.h:offsetof(struct hwinfo_firmware, backlight_path) 5688
+hwinfo.h:offsetof(struct hwinfo_firmware, device_count) 264
+hwinfo.h:offsetof(struct hwinfo_firmware, devices) 280
+hwinfo.h:offsetof(struct hwinfo_firmware, ec) 168
+hwinfo.h:offsetof(struct hwinfo_firmware, ec_timeouts) 80
+hwinfo.h:offsetof(struct hwinfo_firmware, errors) 40
+hwinfo.h:offsetof(struct hwinfo_firmware, event_count) 268
+hwinfo.h:offsetof(struct hwinfo_firmware, event_sequence) 272
+hwinfo.h:offsetof(struct hwinfo_firmware, events) 3352
+hwinfo.h:offsetof(struct hwinfo_firmware, flags) 100
+hwinfo.h:offsetof(struct hwinfo_firmware, gpes) 64
+hwinfo.h:offsetof(struct hwinfo_firmware, h) 0
+hwinfo.h:offsetof(struct hwinfo_firmware, init_ms) 88
+hwinfo.h:offsetof(struct hwinfo_firmware, methods) 32
+hwinfo.h:offsetof(struct hwinfo_firmware, notifies) 72
+hwinfo.h:offsetof(struct hwinfo_firmware, objects) 24
+hwinfo.h:offsetof(struct hwinfo_firmware, sci) 56
+hwinfo.h:offsetof(struct hwinfo_firmware, sci_irq) 96
+hwinfo.h:offsetof(struct hwinfo_firmware, warnings) 48
+hwinfo.h:offsetof(struct hwinfo_firmware, why) 104
+hwinfo.h:offsetof(struct hwinfo_fw_device, kind) 0
+hwinfo.h:offsetof(struct hwinfo_fw_device, path) 24
+hwinfo.h:offsetof(struct hwinfo_fw_event, kind) 16
+hwinfo.h:offsetof(struct hwinfo_fw_event, path) 24
+hwinfo.h:offsetof(struct hwinfo_fw_event, sequence) 0
+hwinfo.h:offsetof(struct hwinfo_fw_event, uptime_ms) 8
+hwinfo.h:offsetof(struct hwinfo_fw_event, value) 20
+hwinfo.h:offsetof(struct hwinfo_group_energy, cpu_ns) 48
+hwinfo.h:offsetof(struct hwinfo_group_energy, energy_uj) 40
+hwinfo.h:offsetof(struct hwinfo_group_energy, id) 0
+hwinfo.h:offsetof(struct hwinfo_group_energy, members) 56
+hwinfo.h:offsetof(struct hwinfo_group_energy, name) 8
+hwinfo.h:offsetof(struct hwinfo_group_energy, reserved) 60
+hwinfo.h:offsetof(struct hwinfo_header, flags) 8
+hwinfo.h:offsetof(struct hwinfo_header, reserved) 12
+hwinfo.h:offsetof(struct hwinfo_header, size) 0
+hwinfo.h:offsetof(struct hwinfo_header, version) 4
+hwinfo.h:offsetof(struct hwinfo_interrupts, cpu_count) 156
+hwinfo.h:offsetof(struct hwinfo_interrupts, cpu_idle) 4776
+hwinfo.h:offsetof(struct hwinfo_interrupts, cpus) 160
+hwinfo.h:offsetof(struct hwinfo_interrupts, h) 0
+hwinfo.h:offsetof(struct hwinfo_interrupts, handled_mask) 152
+hwinfo.h:offsetof(struct hwinfo_interrupts, idle_sampled_us) 7336
+hwinfo.h:offsetof(struct hwinfo_interrupts, irq) 16
+hwinfo.h:offsetof(struct hwinfo_interrupts, source_count) 1696
+hwinfo.h:offsetof(struct hwinfo_interrupts, source_total) 1700
+hwinfo.h:offsetof(struct hwinfo_interrupts, sources) 1704
+hwinfo.h:offsetof(struct hwinfo_interrupts, spurious) 144
+hwinfo.h:offsetof(struct hwinfo_irq_source, count) 40
+hwinfo.h:offsetof(struct hwinfo_irq_source, cpu) 36
+hwinfo.h:offsetof(struct hwinfo_irq_source, kind) 32
+hwinfo.h:offsetof(struct hwinfo_irq_source, line) 34
+hwinfo.h:offsetof(struct hwinfo_irq_source, name) 0
+hwinfo.h:offsetof(struct hwinfo_irq_source, reserved0) 35
+hwinfo.h:offsetof(struct hwinfo_irq_source, vector) 33
+hwinfo.h:offsetof(struct hwinfo_log_entries, boot_lost) 32
+hwinfo.h:offsetof(struct hwinfo_log_entries, count) 40
+hwinfo.h:offsetof(struct hwinfo_log_entries, entries) 48
+hwinfo.h:offsetof(struct hwinfo_log_entries, first_kept) 16
+hwinfo.h:offsetof(struct hwinfo_log_entries, h) 0
+hwinfo.h:offsetof(struct hwinfo_log_entries, next) 24
+hwinfo.h:offsetof(struct hwinfo_log_entries, reserved) 44
+hwinfo.h:offsetof(struct hwinfo_log_entry, flags) 17
+hwinfo.h:offsetof(struct hwinfo_log_entry, level) 16
+hwinfo.h:offsetof(struct hwinfo_log_entry, reserved) 18
+hwinfo.h:offsetof(struct hwinfo_log_entry, sequence) 0
+hwinfo.h:offsetof(struct hwinfo_log_entry, source) 24
+hwinfo.h:offsetof(struct hwinfo_log_entry, text) 56
+hwinfo.h:offsetof(struct hwinfo_log_entry, time_ms) 8
+hwinfo.h:offsetof(struct hwinfo_memory_device, bank) 32
+hwinfo.h:offsetof(struct hwinfo_memory_device, configured_mts) 166
+hwinfo.h:offsetof(struct hwinfo_memory_device, configured_mv) 178
+hwinfo.h:offsetof(struct hwinfo_memory_device, data_width) 170
+hwinfo.h:offsetof(struct hwinfo_memory_device, form_factor) 169
+hwinfo.h:offsetof(struct hwinfo_memory_device, locator) 0
+hwinfo.h:offsetof(struct hwinfo_memory_device, manufacturer) 64
+hwinfo.h:offsetof(struct hwinfo_memory_device, max_mv) 176
+hwinfo.h:offsetof(struct hwinfo_memory_device, memory_type) 168
+hwinfo.h:offsetof(struct hwinfo_memory_device, min_mv) 174
+hwinfo.h:offsetof(struct hwinfo_memory_device, part_number) 96
+hwinfo.h:offsetof(struct hwinfo_memory_device, reserved) 180
+hwinfo.h:offsetof(struct hwinfo_memory_device, reserved2) 182
+hwinfo.h:offsetof(struct hwinfo_memory_device, serial) 128
+hwinfo.h:offsetof(struct hwinfo_memory_device, size_mb) 160
+hwinfo.h:offsetof(struct hwinfo_memory_device, speed_mts) 164
+hwinfo.h:offsetof(struct hwinfo_memory_device, total_width) 172
+hwinfo.h:offsetof(struct hwinfo_nvme, available_spare) 161
+hwinfo.h:offsetof(struct hwinfo_nvme, busy_minutes) 224
+hwinfo.h:offsetof(struct hwinfo_nvme, composite_temp_k) 164
+hwinfo.h:offsetof(struct hwinfo_nvme, critical_temp_k) 158
+hwinfo.h:offsetof(struct hwinfo_nvme, critical_temp_minutes) 188
+hwinfo.h:offsetof(struct hwinfo_nvme, critical_warning) 160
+hwinfo.h:offsetof(struct hwinfo_nvme, data_units_read) 192
+hwinfo.h:offsetof(struct hwinfo_nvme, data_units_written) 200
+hwinfo.h:offsetof(struct hwinfo_nvme, error_count_latest) 272
+hwinfo.h:offsetof(struct hwinfo_nvme, error_log_entries) 264
+hwinfo.h:offsetof(struct hwinfo_nvme, firmware) 104
+hwinfo.h:offsetof(struct hwinfo_nvme, flags) 152
+hwinfo.h:offsetof(struct hwinfo_nvme, h) 0
+hwinfo.h:offsetof(struct hwinfo_nvme, health_ms) 280
+hwinfo.h:offsetof(struct hwinfo_nvme, health_status) 288
+hwinfo.h:offsetof(struct hwinfo_nvme, host_reads) 208
+hwinfo.h:offsetof(struct hwinfo_nvme, host_writes) 216
+hwinfo.h:offsetof(struct hwinfo_nvme, media_errors) 256
+hwinfo.h:offsetof(struct hwinfo_nvme, model) 32
+hwinfo.h:offsetof(struct hwinfo_nvme, name) 16
+hwinfo.h:offsetof(struct hwinfo_nvme, pci) 120
+hwinfo.h:offsetof(struct hwinfo_nvme, pci_vendor) 136
+hwinfo.h:offsetof(struct hwinfo_nvme, percentage_used) 163
+hwinfo.h:offsetof(struct hwinfo_nvme, power_cycles) 232
+hwinfo.h:offsetof(struct hwinfo_nvme, power_on_hours) 240
+hwinfo.h:offsetof(struct hwinfo_nvme, reserved0) 182
+hwinfo.h:offsetof(struct hwinfo_nvme, reserved1) 292
+hwinfo.h:offsetof(struct hwinfo_nvme, serial) 80
+hwinfo.h:offsetof(struct hwinfo_nvme, size_bytes) 144
+hwinfo.h:offsetof(struct hwinfo_nvme, spare_threshold) 162
+hwinfo.h:offsetof(struct hwinfo_nvme, subsystem_vendor) 138
+hwinfo.h:offsetof(struct hwinfo_nvme, temp_sensor_k) 166
+hwinfo.h:offsetof(struct hwinfo_nvme, unsafe_shutdowns) 248
+hwinfo.h:offsetof(struct hwinfo_nvme, version) 140
+hwinfo.h:offsetof(struct hwinfo_nvme, warning_temp_k) 156
+hwinfo.h:offsetof(struct hwinfo_nvme, warning_temp_minutes) 184
+hwinfo.h:offsetof(struct hwinfo_pci, count) 16
+hwinfo.h:offsetof(struct hwinfo_pci, devices) 24
+hwinfo.h:offsetof(struct hwinfo_pci, h) 0
+hwinfo.h:offsetof(struct hwinfo_pci, reserved) 20
+hwinfo.h:offsetof(struct hwinfo_pci_bar, address) 0
+hwinfo.h:offsetof(struct hwinfo_pci_bar, flags) 16
+hwinfo.h:offsetof(struct hwinfo_pci_bar, reserved) 20
+hwinfo.h:offsetof(struct hwinfo_pci_bar, size) 8
+hwinfo.h:offsetof(struct hwinfo_pci_device, bars) 136
+hwinfo.h:offsetof(struct hwinfo_pci_device, bus) 0
+hwinfo.h:offsetof(struct hwinfo_pci_device, bus_master) 19
+hwinfo.h:offsetof(struct hwinfo_pci_device, class_code) 12
+hwinfo.h:offsetof(struct hwinfo_pci_device, class_name) 24
+hwinfo.h:offsetof(struct hwinfo_pci_device, device) 6
+hwinfo.h:offsetof(struct hwinfo_pci_device, driver) 88
+hwinfo.h:offsetof(struct hwinfo_pci_device, enabled_by) 104
+hwinfo.h:offsetof(struct hwinfo_pci_device, function) 2
+hwinfo.h:offsetof(struct hwinfo_pci_device, header_type) 3
+hwinfo.h:offsetof(struct hwinfo_pci_device, intx) 18
+hwinfo.h:offsetof(struct hwinfo_pci_device, iommu) 20
+hwinfo.h:offsetof(struct hwinfo_pci_device, irq_line) 16
+hwinfo.h:offsetof(struct hwinfo_pci_device, irq_pin) 17
+hwinfo.h:offsetof(struct hwinfo_pci_device, prog_if) 14
+hwinfo.h:offsetof(struct hwinfo_pci_device, reserved) 21
+hwinfo.h:offsetof(struct hwinfo_pci_device, revision) 15
+hwinfo.h:offsetof(struct hwinfo_pci_device, slot) 1
+hwinfo.h:offsetof(struct hwinfo_pci_device, subclass) 13
+hwinfo.h:offsetof(struct hwinfo_pci_device, subsystem_device) 10
+hwinfo.h:offsetof(struct hwinfo_pci_device, subsystem_vendor) 8
+hwinfo.h:offsetof(struct hwinfo_pci_device, vendor) 4
+hwinfo.h:offsetof(struct hwinfo_pci_device, vendor_name) 56
+hwinfo.h:offsetof(struct hwinfo_power, batteries) 112
+hwinfo.h:offsetof(struct hwinfo_power, battery_count) 28
+hwinfo.h:offsetof(struct hwinfo_power, button) 68
+hwinfo.h:offsetof(struct hwinfo_power, button_seconds) 80
+hwinfo.h:offsetof(struct hwinfo_power, button_sequence) 72
+hwinfo.h:offsetof(struct hwinfo_power, cpu) 512
+hwinfo.h:offsetof(struct hwinfo_power, cpu_idle_sampled_us) 896
+hwinfo.h:offsetof(struct hwinfo_power, events) 104
+hwinfo.h:offsetof(struct hwinfo_power, flags) 24
+hwinfo.h:offsetof(struct hwinfo_power, generation) 16
+hwinfo.h:offsetof(struct hwinfo_power, h) 0
+hwinfo.h:offsetof(struct hwinfo_power, lid_action) 84
+hwinfo.h:offsetof(struct hwinfo_power, lid_closes) 88
+hwinfo.h:offsetof(struct hwinfo_power, minutes) 40
+hwinfo.h:offsetof(struct hwinfo_power, percent) 36
+hwinfo.h:offsetof(struct hwinfo_power, refreshes) 96
+hwinfo.h:offsetof(struct hwinfo_power, shutdown_at) 64
+hwinfo.h:offsetof(struct hwinfo_power, shutdown_reason) 92
+hwinfo.h:offsetof(struct hwinfo_power, state) 32
+hwinfo.h:offsetof(struct hwinfo_power, warn_low) 56
+hwinfo.h:offsetof(struct hwinfo_power, warn_very_low) 60
+hwinfo.h:offsetof(struct hwinfo_power, warning) 44
+hwinfo.h:offsetof(struct hwinfo_power, warning_sequence) 48
+hwinfo.h:offsetof(struct hwinfo_random, cpu_bits) 48
+hwinfo.h:offsetof(struct hwinfo_random, cpu_source) 20
+hwinfo.h:offsetof(struct hwinfo_random, credited_bits) 24
+hwinfo.h:offsetof(struct hwinfo_random, flags) 16
+hwinfo.h:offsetof(struct hwinfo_random, folds) 64
+hwinfo.h:offsetof(struct hwinfo_random, h) 0
+hwinfo.h:offsetof(struct hwinfo_random, input_bits) 56
+hwinfo.h:offsetof(struct hwinfo_random, jitter_bits) 52
+hwinfo.h:offsetof(struct hwinfo_random, last_fold_ms) 72
+hwinfo.h:offsetof(struct hwinfo_random, ready_bits) 28
+hwinfo.h:offsetof(struct hwinfo_random, ready_ms) 32
+hwinfo.h:offsetof(struct hwinfo_random, reseeds) 40
+hwinfo.h:offsetof(struct hwinfo_random, seed_bits) 60
+hwinfo.h:offsetof(struct hwinfo_random, seed_error) 96
+hwinfo.h:offsetof(struct hwinfo_random, seed_saved_ms) 88
+hwinfo.h:offsetof(struct hwinfo_random, seed_saves) 84
+hwinfo.h:offsetof(struct hwinfo_random, seed_state) 80
+hwinfo.h:offsetof(struct hwinfo_random, source_count) 100
+hwinfo.h:offsetof(struct hwinfo_random, sources) 104
+hwinfo.h:offsetof(struct hwinfo_random_source, cap_bits_per_s) 108
+hwinfo.h:offsetof(struct hwinfo_random_source, earned_eighths) 24
+hwinfo.h:offsetof(struct hwinfo_random_source, events) 16
+hwinfo.h:offsetof(struct hwinfo_random_source, health) 104
+hwinfo.h:offsetof(struct hwinfo_random_source, health_failures) 96
+hwinfo.h:offsetof(struct hwinfo_random_source, name) 0
+hwinfo.h:offsetof(struct hwinfo_random_source, verdicts) 32
+hwinfo.h:offsetof(struct hwinfo_smbios, battery_chemistry) 1260
+hwinfo.h:offsetof(struct hwinfo_smbios, battery_design_mv) 1296
+hwinfo.h:offsetof(struct hwinfo_smbios, battery_design_mwh) 1292
+hwinfo.h:offsetof(struct hwinfo_smbios, battery_manufacturer) 1228
+hwinfo.h:offsetof(struct hwinfo_smbios, battery_name) 1196
+hwinfo.h:offsetof(struct hwinfo_smbios, bios_date) 224
+hwinfo.h:offsetof(struct hwinfo_smbios, bios_major) 260
+hwinfo.h:offsetof(struct hwinfo_smbios, bios_minor) 261
+hwinfo.h:offsetof(struct hwinfo_smbios, bios_rom_kb) 256
+hwinfo.h:offsetof(struct hwinfo_smbios, bios_vendor) 96
+hwinfo.h:offsetof(struct hwinfo_smbios, bios_version) 160
+hwinfo.h:offsetof(struct hwinfo_smbios, board_manufacturer) 664
+hwinfo.h:offsetof(struct hwinfo_smbios, board_product) 728
+hwinfo.h:offsetof(struct hwinfo_smbios, board_serial) 856
+hwinfo.h:offsetof(struct hwinfo_smbios, board_version) 792
+hwinfo.h:offsetof(struct hwinfo_smbios, chassis_manufacturer) 920
+hwinfo.h:offsetof(struct hwinfo_smbios, chassis_serial) 984
+hwinfo.h:offsetof(struct hwinfo_smbios, chassis_type) 1048
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_cores) 1190
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_current_mhz) 1186
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_enabled_cores) 1191
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_external_mhz) 1188
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_manufacturer) 1088
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_max_mhz) 1184
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_socket) 1056
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_threads) 1192
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_version) 1120
+hwinfo.h:offsetof(struct hwinfo_smbios, cpu_voltage_raw) 1193
+hwinfo.h:offsetof(struct hwinfo_smbios, ec_major) 262
+hwinfo.h:offsetof(struct hwinfo_smbios, ec_minor) 263
+hwinfo.h:offsetof(struct hwinfo_smbios, flags) 16
+hwinfo.h:offsetof(struct hwinfo_smbios, h) 0
+hwinfo.h:offsetof(struct hwinfo_smbios, major) 20
+hwinfo.h:offsetof(struct hwinfo_smbios, memory) 1308
+hwinfo.h:offsetof(struct hwinfo_smbios, memory_count) 1300
+hwinfo.h:offsetof(struct hwinfo_smbios, memory_slots) 1304
+hwinfo.h:offsetof(struct hwinfo_smbios, minor) 21
+hwinfo.h:offsetof(struct hwinfo_smbios, problem) 32
+hwinfo.h:offsetof(struct hwinfo_smbios, reserved0) 28
+hwinfo.h:offsetof(struct hwinfo_smbios, reserved1) 1049
+hwinfo.h:offsetof(struct hwinfo_smbios, reserved2) 1194
+hwinfo.h:offsetof(struct hwinfo_smbios, reserved3) 1298
+hwinfo.h:offsetof(struct hwinfo_smbios, structures) 22
+hwinfo.h:offsetof(struct hwinfo_smbios, system_family) 584
+hwinfo.h:offsetof(struct hwinfo_smbios, system_manufacturer) 264
+hwinfo.h:offsetof(struct hwinfo_smbios, system_product) 328
+hwinfo.h:offsetof(struct hwinfo_smbios, system_serial) 456
+hwinfo.h:offsetof(struct hwinfo_smbios, system_sku) 520
+hwinfo.h:offsetof(struct hwinfo_smbios, system_uuid) 648
+hwinfo.h:offsetof(struct hwinfo_smbios, system_version) 392
+hwinfo.h:offsetof(struct hwinfo_smbios, table_length) 24
+hwinfo.h:offsetof(struct hwinfo_system, boot_critical_problems) 3212
+hwinfo.h:offsetof(struct hwinfo_system, boot_files_checked) 3052
+hwinfo.h:offsetof(struct hwinfo_system, boot_files_left_out) 3216
+hwinfo.h:offsetof(struct hwinfo_system, boot_files_mismatched) 3056
+hwinfo.h:offsetof(struct hwinfo_system, boot_files_missing) 3208
+hwinfo.h:offsetof(struct hwinfo_system, boot_files_unlisted) 3060
+hwinfo.h:offsetof(struct hwinfo_system, boot_first_problem) 3136
+hwinfo.h:offsetof(struct hwinfo_system, boot_hashes) 3048
+hwinfo.h:offsetof(struct hwinfo_system, boot_kernel_checked) 3064
+hwinfo.h:offsetof(struct hwinfo_system, boot_options) 3232
+hwinfo.h:offsetof(struct hwinfo_system, boot_policy) 3068
+hwinfo.h:offsetof(struct hwinfo_system, boot_policy_built) 3204
+hwinfo.h:offsetof(struct hwinfo_system, boot_policy_verdict) 3200
+hwinfo.h:offsetof(struct hwinfo_system, boot_step_ms) 3488
+hwinfo.h:offsetof(struct hwinfo_system, boot_would_rescue) 3220
+hwinfo.h:offsetof(struct hwinfo_system, bootloader) 80
+hwinfo.h:offsetof(struct hwinfo_system, bootloader_version) 112
+hwinfo.h:offsetof(struct hwinfo_system, build_commit) 3552
+hwinfo.h:offsetof(struct hwinfo_system, build_date) 48
+hwinfo.h:offsetof(struct hwinfo_system, clock) 144
+hwinfo.h:offsetof(struct hwinfo_system, cpus) 252
+hwinfo.h:offsetof(struct hwinfo_system, firmware) 248
+hwinfo.h:offsetof(struct hwinfo_system, framebuffer_height) 268
+hwinfo.h:offsetof(struct hwinfo_system, framebuffer_physical) 256
+hwinfo.h:offsetof(struct hwinfo_system, framebuffer_pitch) 272
+hwinfo.h:offsetof(struct hwinfo_system, framebuffer_present) 276
+hwinfo.h:offsetof(struct hwinfo_system, framebuffer_width) 264
+hwinfo.h:offsetof(struct hwinfo_system, h) 0
+hwinfo.h:offsetof(struct hwinfo_system, iommu_active) 280
+hwinfo.h:offsetof(struct hwinfo_system, iommu_blocked) 296
+hwinfo.h:offsetof(struct hwinfo_system, iommu_faults) 312
+hwinfo.h:offsetof(struct hwinfo_system, iommu_faults_not_logged) 320
+hwinfo.h:offsetof(struct hwinfo_system, iommu_has_fault) 339
+hwinfo.h:offsetof(struct hwinfo_system, iommu_last_fault_address) 328
+hwinfo.h:offsetof(struct hwinfo_system, iommu_last_fault_bus) 336
+hwinfo.h:offsetof(struct hwinfo_system, iommu_last_fault_devfn) 337
+hwinfo.h:offsetof(struct hwinfo_system, iommu_last_fault_reason) 338
+hwinfo.h:offsetof(struct hwinfo_system, iommu_last_fault_text) 344
+hwinfo.h:offsetof(struct hwinfo_system, iommu_passthrough) 300
+hwinfo.h:offsetof(struct hwinfo_system, iommu_private) 292
+hwinfo.h:offsetof(struct hwinfo_system, iommu_translating) 288
+hwinfo.h:offsetof(struct hwinfo_system, iommu_units) 284
+hwinfo.h:offsetof(struct hwinfo_system, iommu_untranslated) 304
+hwinfo.h:offsetof(struct hwinfo_system, kernel_name) 16
+hwinfo.h:offsetof(struct hwinfo_system, memory_reported) 408
+hwinfo.h:offsetof(struct hwinfo_system, reserved0) 308
+hwinfo.h:offsetof(struct hwinfo_system, reserved1) 340
+hwinfo.h:offsetof(struct hwinfo_system, reserved2) 416
+hwinfo.h:offsetof(struct hwinfo_system, reserved3) 476
+hwinfo.h:offsetof(struct hwinfo_system, reserved5) 3224
+hwinfo.h:offsetof(struct hwinfo_system, secure_boot) 3040
+hwinfo.h:offsetof(struct hwinfo_system, secure_boot_note) 3072
+hwinfo.h:offsetof(struct hwinfo_system, shim_validation) 3044
+hwinfo.h:offsetof(struct hwinfo_system, tsc) 480
+hwinfo.h:offsetof(struct hwinfo_system, tsc_count) 472
+hwinfo.h:offsetof(struct hwinfo_system, tsc_hz) 240
+hwinfo.h:offsetof(struct hwinfo_system, tsc_source) 176
+hwinfo.h:offsetof(struct hwinfo_thermal, count) 28
+hwinfo.h:offsetof(struct hwinfo_thermal, flags) 24
+hwinfo.h:offsetof(struct hwinfo_thermal, generation) 16
+hwinfo.h:offsetof(struct hwinfo_thermal, h) 0
+hwinfo.h:offsetof(struct hwinfo_thermal, passes) 40
+hwinfo.h:offsetof(struct hwinfo_thermal, poll_ms) 32
+hwinfo.h:offsetof(struct hwinfo_thermal, reserved) 36
+hwinfo.h:offsetof(struct hwinfo_thermal, reserved2) 48
+hwinfo.h:offsetof(struct hwinfo_thermal, sensors) 64
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, critical_dk) 20
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, current_dk) 8
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, failures) 28
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, flags) 0
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, kind) 4
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, max_dk) 16
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, min_dk) 12
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, name) 96
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, path) 48
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, raw) 24
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, reads) 32
+hwinfo.h:offsetof(struct hwinfo_thermal_sensor, updated_ms) 40
+hwinfo.h:offsetof(struct hwinfo_tsc_sync, adjust_choice) 36
+hwinfo.h:offsetof(struct hwinfo_tsc_sync, adjusted) 16
+hwinfo.h:offsetof(struct hwinfo_tsc_sync, error) 8
+hwinfo.h:offsetof(struct hwinfo_tsc_sync, offset) 0
+hwinfo.h:offsetof(struct hwinfo_tsc_sync, repairs) 24
+hwinfo.h:offsetof(struct hwinfo_tsc_sync, state) 32
+hwinfo.h:offsetof(struct hwinfo_usb, controllers) 20
+hwinfo.h:offsetof(struct hwinfo_usb, count) 16
+hwinfo.h:offsetof(struct hwinfo_usb, devices) 24
+hwinfo.h:offsetof(struct hwinfo_usb, h) 0
+hwinfo.h:offsetof(struct hwinfo_usb_device, controller) 0
+hwinfo.h:offsetof(struct hwinfo_usb_device, controller_pci) 40
+hwinfo.h:offsetof(struct hwinfo_usb_device, device_class) 3
+hwinfo.h:offsetof(struct hwinfo_usb_device, device_protocol) 5
+hwinfo.h:offsetof(struct hwinfo_usb_device, device_subclass) 4
+hwinfo.h:offsetof(struct hwinfo_usb_device, device_version) 12
+hwinfo.h:offsetof(struct hwinfo_usb_device, disk) 24
+hwinfo.h:offsetof(struct hwinfo_usb_device, kinds) 16
+hwinfo.h:offsetof(struct hwinfo_usb_device, port) 1
+hwinfo.h:offsetof(struct hwinfo_usb_device, product) 8
+hwinfo.h:offsetof(struct hwinfo_usb_device, reserved) 21
+hwinfo.h:offsetof(struct hwinfo_usb_device, reserved0) 14
+hwinfo.h:offsetof(struct hwinfo_usb_device, slot) 20
+hwinfo.h:offsetof(struct hwinfo_usb_device, speed) 2
+hwinfo.h:offsetof(struct hwinfo_usb_device, usb_version) 10
+hwinfo.h:offsetof(struct hwinfo_usb_device, vendor) 6
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, idle_sleeps) 48
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, index) 0
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, lazy_tlb_flushes) 40
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, resched_ipis) 16
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, reserved) 4
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, shootdowns) 32
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, timer_interrupts) 8
+hwinfo.h:offsetof(struct hwinfo_wakeup_cpu, tlb_ipis) 24
+hwinfo.h:offsetof(struct hwinfo_wakeup_thread, flags) 20
+hwinfo.h:offsetof(struct hwinfo_wakeup_thread, name) 40
+hwinfo.h:offsetof(struct hwinfo_wakeup_thread, pid) 8
+hwinfo.h:offsetof(struct hwinfo_wakeup_thread, tid) 0
+hwinfo.h:offsetof(struct hwinfo_wakeup_thread, timer_wakeups) 32
+hwinfo.h:offsetof(struct hwinfo_wakeup_thread, uid) 16
+hwinfo.h:offsetof(struct hwinfo_wakeup_thread, wakeups) 24
+hwinfo.h:offsetof(struct hwinfo_wakeups, cpu_count) 16
+hwinfo.h:offsetof(struct hwinfo_wakeups, cpus) 48
+hwinfo.h:offsetof(struct hwinfo_wakeups, h) 0
+hwinfo.h:offsetof(struct hwinfo_wakeups, hidden_timer_wakeups) 40
+hwinfo.h:offsetof(struct hwinfo_wakeups, hidden_wakeups) 32
+hwinfo.h:offsetof(struct hwinfo_wakeups, reserved) 28
+hwinfo.h:offsetof(struct hwinfo_wakeups, thread_count) 20
+hwinfo.h:offsetof(struct hwinfo_wakeups, thread_total) 24
+hwinfo.h:offsetof(struct hwinfo_wakeups, threads) 3632
+hwinfo.h:offsetof(struct hwinfo_watchdog, active) 32
+hwinfo.h:offsetof(struct hwinfo_watchdog, counts) 40
+hwinfo.h:offsetof(struct hwinfo_watchdog, event_count) 36
+hwinfo.h:offsetof(struct hwinfo_watchdog, events) 424
+hwinfo.h:offsetof(struct hwinfo_watchdog, h) 0
+hwinfo.h:offsetof(struct hwinfo_watchdog, hung_s) 376
+hwinfo.h:offsetof(struct hwinfo_watchdog, lockup_s) 372
+hwinfo.h:offsetof(struct hwinfo_watchdog, log_per_min) 384
+hwinfo.h:offsetof(struct hwinfo_watchdog, mca_banks) 104
+hwinfo.h:offsetof(struct hwinfo_watchdog, mca_corrected) 112
+hwinfo.h:offsetof(struct hwinfo_watchdog, period_ms) 368
+hwinfo.h:offsetof(struct hwinfo_watchdog, reserved0) 388
+hwinfo.h:offsetof(struct hwinfo_watchdog, reserved1) 392
+hwinfo.h:offsetof(struct hwinfo_watchdog, rounds) 24
+hwinfo.h:offsetof(struct hwinfo_watchdog, storm_per_s) 380
+hwinfo.h:offsetof(struct hwinfo_watchdog, throttle_active) 108
+hwinfo.h:offsetof(struct hwinfo_watchdog, total) 16
+hwinfo.h:offsetof(struct hwinfo_wd_event, cpu) 20
+hwinfo.h:offsetof(struct hwinfo_wd_event, kind) 16
+hwinfo.h:offsetof(struct hwinfo_wd_event, seq) 0
+hwinfo.h:offsetof(struct hwinfo_wd_event, text) 32
+hwinfo.h:offsetof(struct hwinfo_wd_event, uptime_ms) 8
+hwinfo.h:offsetof(struct hwinfo_wd_event, value) 24
+hwinfo.h:sizeof(struct hwinfo_acpi) 3136
+hwinfo.h:sizeof(struct hwinfo_acpi_table) 48
+hwinfo.h:sizeof(struct hwinfo_app_energy) 17552
+hwinfo.h:sizeof(struct hwinfo_app_energy_entry) 120
+hwinfo.h:sizeof(struct hwinfo_battery) 200
+hwinfo.h:sizeof(struct hwinfo_battery_meter) 72
+hwinfo.h:sizeof(struct hwinfo_boot_check) 1360
+hwinfo.h:sizeof(struct hwinfo_boot_check_file) 72
+hwinfo.h:sizeof(struct hwinfo_boot_stage) 144
+hwinfo.h:sizeof(struct hwinfo_boot_stages) 3112
+hwinfo.h:sizeof(struct hwinfo_boot_worker) 48
+hwinfo.h:sizeof(struct hwinfo_core) 112
+hwinfo.h:sizeof(struct hwinfo_cpu) 7576
+hwinfo.h:sizeof(struct hwinfo_cpu_idle) 40
+hwinfo.h:sizeof(struct hwinfo_cpu_interrupts) 24
+hwinfo.h:sizeof(struct hwinfo_cpu_power) 384
+hwinfo.h:sizeof(struct hwinfo_cstate) 40
+hwinfo.h:sizeof(struct hwinfo_device_power) 8728
+hwinfo.h:sizeof(struct hwinfo_devpower_fn) 68
+hwinfo.h:sizeof(struct hwinfo_driver) 272
+hwinfo.h:sizeof(struct hwinfo_drivers) 8728
+hwinfo.h:sizeof(struct hwinfo_energy) 560
+hwinfo.h:sizeof(struct hwinfo_energy_domain) 32
+hwinfo.h:sizeof(struct hwinfo_firmware) 5992
+hwinfo.h:sizeof(struct hwinfo_fw_device) 64
+hwinfo.h:sizeof(struct hwinfo_fw_event) 72
+hwinfo.h:sizeof(struct hwinfo_group_energy) 64
+hwinfo.h:sizeof(struct hwinfo_header) 16
+hwinfo.h:sizeof(struct hwinfo_interrupts) 7344
+hwinfo.h:sizeof(struct hwinfo_irq_source) 48
+hwinfo.h:sizeof(struct hwinfo_log_entries) 13872
+hwinfo.h:sizeof(struct hwinfo_log_entry) 216
+hwinfo.h:sizeof(struct hwinfo_memory_device) 184
+hwinfo.h:sizeof(struct hwinfo_nvme) 296
+hwinfo.h:sizeof(struct hwinfo_pci) 35864
+hwinfo.h:sizeof(struct hwinfo_pci_bar) 24
+hwinfo.h:sizeof(struct hwinfo_pci_device) 280
+hwinfo.h:sizeof(struct hwinfo_power) 904
+hwinfo.h:sizeof(struct hwinfo_random) 552
+hwinfo.h:sizeof(struct hwinfo_random_source) 112
+hwinfo.h:sizeof(struct hwinfo_smbios) 4252
+hwinfo.h:sizeof(struct hwinfo_system) 3568
+hwinfo.h:sizeof(struct hwinfo_thermal) 2112
+hwinfo.h:sizeof(struct hwinfo_thermal_sensor) 128
+hwinfo.h:sizeof(struct hwinfo_tsc_sync) 40
+hwinfo.h:sizeof(struct hwinfo_usb) 3608
+hwinfo.h:sizeof(struct hwinfo_usb_device) 56
+hwinfo.h:sizeof(struct hwinfo_wakeup_cpu) 56
+hwinfo.h:sizeof(struct hwinfo_wakeup_thread) 72
+hwinfo.h:sizeof(struct hwinfo_wakeups) 22064
+hwinfo.h:sizeof(struct hwinfo_watchdog) 8616
+hwinfo.h:sizeof(struct hwinfo_wd_event) 128
+hwinfo.h:type(struct hwinfo_acpi, aml_errors) 2930216532891176188
+hwinfo.h:type(struct hwinfo_acpi, aml_methods) 2930216532891176188
+hwinfo.h:type(struct hwinfo_acpi, aml_objects) 2930216532891176188
+hwinfo.h:type(struct hwinfo_acpi, aml_state) 4228560087959233995
+hwinfo.h:type(struct hwinfo_acpi, aml_version) 4228560087959233995
+hwinfo.h:type(struct hwinfo_acpi, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_acpi, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_acpi, reserved) 6624670985826754953
+hwinfo.h:type(struct hwinfo_acpi, rsdp_oem) 6421111040228639321
+hwinfo.h:type(struct hwinfo_acpi, rsdp_revision) 8770437006160779238
+hwinfo.h:type(struct hwinfo_acpi, tables) 5702495848419339636
+hwinfo.h:type(struct hwinfo_acpi_table, address) 2930216532891176188
+hwinfo.h:type(struct hwinfo_acpi_table, checksum_ok) 8770437006160779238
+hwinfo.h:type(struct hwinfo_acpi_table, creator) 6417170390553887997
+hwinfo.h:type(struct hwinfo_acpi_table, creator_revision) 4228560087959233995
+hwinfo.h:type(struct hwinfo_acpi_table, length) 4228560087959233995
+hwinfo.h:type(struct hwinfo_acpi_table, oem_id) 6421111040228639321
+hwinfo.h:type(struct hwinfo_acpi_table, oem_revision) 4228560087959233995
+hwinfo.h:type(struct hwinfo_acpi_table, oem_table_id) 6421111040228639321
+hwinfo.h:type(struct hwinfo_acpi_table, reserved) 6625511012710518932
+hwinfo.h:type(struct hwinfo_acpi_table, revision) 8770437006160779238
+hwinfo.h:type(struct hwinfo_acpi_table, signature) 6417170390553887997
+hwinfo.h:type(struct hwinfo_app_energy, apps) 7849435723069834578
+hwinfo.h:type(struct hwinfo_app_energy, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_app_energy, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_app_energy, group_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_app_energy, groups) 7581782920845280417
+hwinfo.h:type(struct hwinfo_app_energy, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_app_energy, kernel_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy, others_cpu_ns) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy, others_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy, others_wakeups) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy, rounds) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy, total) 4228560087959233995
+hwinfo.h:type(struct hwinfo_app_energy, unattributed_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy, why) 7006638621408375791
+hwinfo.h:type(struct hwinfo_app_energy_entry, cpu_ns) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy_entry, energy_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy_entry, group) 5166505856526543690
+hwinfo.h:type(struct hwinfo_app_energy_entry, group_id) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy_entry, name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_app_energy_entry, pid) 5613958682276620083
+hwinfo.h:type(struct hwinfo_app_energy_entry, threads) 4228560087959233995
+hwinfo.h:type(struct hwinfo_app_energy_entry, timer_wakeups) 2930216532891176188
+hwinfo.h:type(struct hwinfo_app_energy_entry, uid) 4228560087959233995
+hwinfo.h:type(struct hwinfo_app_energy_entry, wakeups) 2930216532891176188
+hwinfo.h:type(struct hwinfo_battery, cycles) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, design_mwh) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, design_voltage_mv) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, full_mwh) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, low_mwh) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, manufacturer) 4517445450865456403
+hwinfo.h:type(struct hwinfo_battery, minutes) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, model) 4517445450865456403
+hwinfo.h:type(struct hwinfo_battery, path) 8289414648450265249
+hwinfo.h:type(struct hwinfo_battery, percent) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, rate_mw) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, raw_state) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, remaining_mwh) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, serial) 4517445450865456403
+hwinfo.h:type(struct hwinfo_battery, state) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, technology) 6361241788491730656
+hwinfo.h:type(struct hwinfo_battery, updated_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_battery, voltage_mv) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, warning_mwh) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery, wear) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery_meter, capacity_drop_mwh) 2930216532891176188
+hwinfo.h:type(struct hwinfo_battery_meter, capacity_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_battery_meter, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery_meter, integrated_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_battery_meter, integrated_uwh) 2930216532891176188
+hwinfo.h:type(struct hwinfo_battery_meter, poll_ms) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery_meter, rate_max_mw) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery_meter, rate_min_mw) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery_meter, rate_mw) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery_meter, remaining_mwh) 4228560087959233995
+hwinfo.h:type(struct hwinfo_battery_meter, sample_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_battery_meter, samples) 2930216532891176188
+hwinfo.h:type(struct hwinfo_boot_check, changed) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check, checked) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check, critical_not_loaded) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check, fails_closed) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check, files) 8977353056661183409
+hwinfo.h:type(struct hwinfo_boot_check, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_boot_check, list) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check, not_loaded) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check, policy_reason) 7921906454666490366
+hwinfo.h:type(struct hwinfo_boot_check, reported) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check, unlisted) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check_file, critical) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check_file, outcome) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_check_file, path) 7006638621408375791
+hwinfo.h:type(struct hwinfo_boot_stage, class) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stage, deadline_ms) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stage, end_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_boot_stage, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stage, name) 6361241788491730656
+hwinfo.h:type(struct hwinfo_boot_stage, outcome) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stage, problem) 2192606180170627464
+hwinfo.h:type(struct hwinfo_boot_stage, start_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_boot_stages, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_boot_stages, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stages, stage_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stages, stages) 4156109938518819246
+hwinfo.h:type(struct hwinfo_boot_stages, timed) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stages, total_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_boot_stages, worker_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_stages, workers) 7876605586097238232
+hwinfo.h:type(struct hwinfo_boot_worker, deadline_ms) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_worker, end_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_boot_worker, name) 6361241788491730656
+hwinfo.h:type(struct hwinfo_boot_worker, outcome) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_worker, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_worker, stage) 4228560087959233995
+hwinfo.h:type(struct hwinfo_boot_worker, start_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, aperf) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, apic_id) 4228560087959233995
+hwinfo.h:type(struct hwinfo_core, core) 2856468399610700180
+hwinfo.h:type(struct hwinfo_core, core_c3) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, core_c6) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, core_c7) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, core_type) 8770437006160779238
+hwinfo.h:type(struct hwinfo_core, index) 4228560087959233995
+hwinfo.h:type(struct hwinfo_core, mperf) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, package) 2856468399610700180
+hwinfo.h:type(struct hwinfo_core, perf_status) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, read_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_core, reserved2) 5525899683097942828
+hwinfo.h:type(struct hwinfo_core, reserved3) 8770437006160779238
+hwinfo.h:type(struct hwinfo_core, therm_status) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, thread) 8770437006160779238
+hwinfo.h:type(struct hwinfo_core, topology) 8770437006160779238
+hwinfo.h:type(struct hwinfo_core, tsc) 2930216532891176188
+hwinfo.h:type(struct hwinfo_core, valid) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, answered) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, arch_capabilities) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, brand) 7006638621408375791
+hwinfo.h:type(struct hwinfo_cpu, core_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, cores) 5754800509702111987
+hwinfo.h:type(struct hwinfo_cpu, cpuid1_ecx) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, cpuid6_eax) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, cpuid6_ecx) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, cpus) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, dram_energy) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, efficient_cores) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, family) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, features) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, fpu_flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, fpu_state_size) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, fpu_thread_cost) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_cpu, hypervisor) 6361241788491730656
+hwinfo.h:type(struct hwinfo_cpu, microcode) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, misc_enable) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, model) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, msr_tried) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, msr_valid) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, package_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, package_therm) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, package_tsc) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, packages) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, perf_limit_reasons) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, performance_cores) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, physical_cores) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, pkg_c10) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_c2) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_c3) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_c6) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_c7) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_c8) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_c9) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_energy) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_power_info) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pkg_power_limit) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, platform_info) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pp0_energy) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, pp1_energy) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, rapl_unit) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, spec_flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, stepping) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu, temperature_target) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, tsc_hz) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, turbo_ratio_limit) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu, vendor) 6361241788491730656
+hwinfo.h:type(struct hwinfo_cpu, xcr0) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_idle, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_idle, index) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_idle, sleep_us) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_idle, sleeps) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_idle, tickless_us) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_idle, ticks) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_interrupts, ipis) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_interrupts, shootdowns) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_interrupts, timer_ticks) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_power, cpus_applied) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, cpus_online) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, cstate_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, cstates) 8130700499564994162
+hwinfo.h:type(struct hwinfo_cpu_power, epb) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, hwp_efficient) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, hwp_guaranteed) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, hwp_highest) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, hwp_lowest) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, idle_entries) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cpu_power, idle_source) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, msr_faults) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, msr_refused) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, profile) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, profile_chosen) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, req_desired) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, req_epp) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, req_max) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, req_min) 8770437006160779238
+hwinfo.h:type(struct hwinfo_cpu_power, saver_on_battery) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cpu_power, tickless_max_ms) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cstate, latency_us) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cstate, mwait_hint) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cstate, name) 6421111040228639321
+hwinfo.h:type(struct hwinfo_cstate, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cstate, residency_us) 2930216532891176188
+hwinfo.h:type(struct hwinfo_cstate, target_us) 4228560087959233995
+hwinfo.h:type(struct hwinfo_cstate, usage) 2930216532891176188
+hwinfo.h:type(struct hwinfo_device_power, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_device_power, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_device_power, fns) 6615748961473113852
+hwinfo.h:type(struct hwinfo_device_power, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_devpower_fn, aspm_control) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, aspm_support) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, bus) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, class_code) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, d_state) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, device) 2856468399610700180
+hwinfo.h:type(struct hwinfo_devpower_fn, driver) 6361241788491730656
+hwinfo.h:type(struct hwinfo_devpower_fn, function) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, link_flags) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, link_speed) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, link_width) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, max_speed) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, max_width) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, pcie_type) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, pm_flags) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, slot) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, status) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, subclass) 8770437006160779238
+hwinfo.h:type(struct hwinfo_devpower_fn, vendor) 2856468399610700180
+hwinfo.h:type(struct hwinfo_devpower_fn, why) 5166505856526543690
+hwinfo.h:type(struct hwinfo_driver, device) 7285378905989353555
+hwinfo.h:type(struct hwinfo_driver, devices) 2856468399610700180
+hwinfo.h:type(struct hwinfo_driver, failures) 4228560087959233995
+hwinfo.h:type(struct hwinfo_driver, kind) 8770437006160779238
+hwinfo.h:type(struct hwinfo_driver, message) 2192606180170627464
+hwinfo.h:type(struct hwinfo_driver, name) 6361241788491730656
+hwinfo.h:type(struct hwinfo_driver, since_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_driver, state) 8770437006160779238
+hwinfo.h:type(struct hwinfo_driver, what) 8297014472822945881
+hwinfo.h:type(struct hwinfo_drivers, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_drivers, drivers) 9119990695815293515
+hwinfo.h:type(struct hwinfo_drivers, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_drivers, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, activity) 3824572772376140493
+hwinfo.h:type(struct hwinfo_energy, activity_kinds) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, attributed_apps_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, attributed_kernel_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, attribution_rounds) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, audio_flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, audio_streams) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, backlight_duty) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, backlight_flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, backlight_frequency) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, backlight_percent) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, backlight_way) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, battery) 3501063535117317969
+hwinfo.h:type(struct hwinfo_energy, cst_limit) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, cst_locked) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, domains) 5056082868886760506
+hwinfo.h:type(struct hwinfo_energy, energy_unit_shift) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_energy, max_gap_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, now_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, pkg_cst_config) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, polls) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, reserved) 5531815055656582658
+hwinfo.h:type(struct hwinfo_energy, reserved32) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy, unattributed_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy, wifi_power_save) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy_domain, energy_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy_domain, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_energy_domain, raw) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy_domain, read_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_energy_domain, wraps) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, aml_state) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, aml_version) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_ac) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_age_ms) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_battery) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_current) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_levels) 150883836534377038
+hwinfo.h:type(struct hwinfo_firmware, backlight_max) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_min) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, backlight_path) 8297014472822945881
+hwinfo.h:type(struct hwinfo_firmware, device_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, devices) 8209770581253145960
+hwinfo.h:type(struct hwinfo_firmware, ec) 2192606180170627464
+hwinfo.h:type(struct hwinfo_firmware, ec_timeouts) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, errors) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, event_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, event_sequence) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, events) 7391357257634195633
+hwinfo.h:type(struct hwinfo_firmware, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_firmware, gpes) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_firmware, init_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, methods) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, notifies) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, objects) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, sci) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, sci_irq) 3143511548502526014
+hwinfo.h:type(struct hwinfo_firmware, warnings) 2930216532891176188
+hwinfo.h:type(struct hwinfo_firmware, why) 7006638621408375791
+hwinfo.h:type(struct hwinfo_fw_device, kind) 4517445450865456403
+hwinfo.h:type(struct hwinfo_fw_device, path) 8289414648450265249
+hwinfo.h:type(struct hwinfo_fw_event, kind) 4228560087959233995
+hwinfo.h:type(struct hwinfo_fw_event, path) 8297014472822945881
+hwinfo.h:type(struct hwinfo_fw_event, sequence) 2930216532891176188
+hwinfo.h:type(struct hwinfo_fw_event, uptime_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_fw_event, value) 4228560087959233995
+hwinfo.h:type(struct hwinfo_group_energy, cpu_ns) 2930216532891176188
+hwinfo.h:type(struct hwinfo_group_energy, energy_uj) 2930216532891176188
+hwinfo.h:type(struct hwinfo_group_energy, id) 2930216532891176188
+hwinfo.h:type(struct hwinfo_group_energy, members) 4228560087959233995
+hwinfo.h:type(struct hwinfo_group_energy, name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_group_energy, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_header, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_header, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_header, size) 4228560087959233995
+hwinfo.h:type(struct hwinfo_header, version) 4228560087959233995
+hwinfo.h:type(struct hwinfo_interrupts, cpu_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_interrupts, cpu_idle) 1911612972574598101
+hwinfo.h:type(struct hwinfo_interrupts, cpus) 6396909903871923891
+hwinfo.h:type(struct hwinfo_interrupts, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_interrupts, handled_mask) 4228560087959233995
+hwinfo.h:type(struct hwinfo_interrupts, idle_sampled_us) 2930216532891176188
+hwinfo.h:type(struct hwinfo_interrupts, irq) 3824572772376140493
+hwinfo.h:type(struct hwinfo_interrupts, source_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_interrupts, source_total) 4228560087959233995
+hwinfo.h:type(struct hwinfo_interrupts, sources) 5477131037479794654
+hwinfo.h:type(struct hwinfo_interrupts, spurious) 2930216532891176188
+hwinfo.h:type(struct hwinfo_irq_source, count) 2930216532891176188
+hwinfo.h:type(struct hwinfo_irq_source, cpu) 4228560087959233995
+hwinfo.h:type(struct hwinfo_irq_source, kind) 8770437006160779238
+hwinfo.h:type(struct hwinfo_irq_source, line) 8770437006160779238
+hwinfo.h:type(struct hwinfo_irq_source, name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_irq_source, reserved0) 8770437006160779238
+hwinfo.h:type(struct hwinfo_irq_source, vector) 8770437006160779238
+hwinfo.h:type(struct hwinfo_log_entries, boot_lost) 2930216532891176188
+hwinfo.h:type(struct hwinfo_log_entries, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_log_entries, entries) 8578736939323478145
+hwinfo.h:type(struct hwinfo_log_entries, first_kept) 2930216532891176188
+hwinfo.h:type(struct hwinfo_log_entries, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_log_entries, next) 2930216532891176188
+hwinfo.h:type(struct hwinfo_log_entries, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_log_entry, flags) 8770437006160779238
+hwinfo.h:type(struct hwinfo_log_entry, level) 8770437006160779238
+hwinfo.h:type(struct hwinfo_log_entry, reserved) 6629451662385270256
+hwinfo.h:type(struct hwinfo_log_entry, sequence) 2930216532891176188
+hwinfo.h:type(struct hwinfo_log_entry, source) 5166505856526543690
+hwinfo.h:type(struct hwinfo_log_entry, text) 7921906454666490366
+hwinfo.h:type(struct hwinfo_log_entry, time_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_memory_device, bank) 5166505856526543690
+hwinfo.h:type(struct hwinfo_memory_device, configured_mts) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, configured_mv) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, data_width) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, form_factor) 8770437006160779238
+hwinfo.h:type(struct hwinfo_memory_device, locator) 5166505856526543690
+hwinfo.h:type(struct hwinfo_memory_device, manufacturer) 5166505856526543690
+hwinfo.h:type(struct hwinfo_memory_device, max_mv) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, memory_type) 8770437006160779238
+hwinfo.h:type(struct hwinfo_memory_device, min_mv) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, part_number) 5166505856526543690
+hwinfo.h:type(struct hwinfo_memory_device, reserved) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, reserved2) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, serial) 5166505856526543690
+hwinfo.h:type(struct hwinfo_memory_device, size_mb) 4228560087959233995
+hwinfo.h:type(struct hwinfo_memory_device, speed_mts) 2856468399610700180
+hwinfo.h:type(struct hwinfo_memory_device, total_width) 2856468399610700180
+hwinfo.h:type(struct hwinfo_nvme, available_spare) 8770437006160779238
+hwinfo.h:type(struct hwinfo_nvme, busy_minutes) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, composite_temp_k) 2856468399610700180
+hwinfo.h:type(struct hwinfo_nvme, critical_temp_k) 2856468399610700180
+hwinfo.h:type(struct hwinfo_nvme, critical_temp_minutes) 4228560087959233995
+hwinfo.h:type(struct hwinfo_nvme, critical_warning) 8770437006160779238
+hwinfo.h:type(struct hwinfo_nvme, data_units_read) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, data_units_written) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, error_count_latest) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, error_log_entries) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, firmware) 6361241788491730656
+hwinfo.h:type(struct hwinfo_nvme, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_nvme, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_nvme, health_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, health_status) 3143511548502526014
+hwinfo.h:type(struct hwinfo_nvme, host_reads) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, host_writes) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, media_errors) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, model) 8297014472822945881
+hwinfo.h:type(struct hwinfo_nvme, name) 6361241788491730656
+hwinfo.h:type(struct hwinfo_nvme, pci) 6361241788491730656
+hwinfo.h:type(struct hwinfo_nvme, pci_vendor) 2856468399610700180
+hwinfo.h:type(struct hwinfo_nvme, percentage_used) 8770437006160779238
+hwinfo.h:type(struct hwinfo_nvme, power_cycles) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, power_on_hours) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, reserved0) 2856468399610700180
+hwinfo.h:type(struct hwinfo_nvme, reserved1) 4228560087959233995
+hwinfo.h:type(struct hwinfo_nvme, serial) 4517445450865456403
+hwinfo.h:type(struct hwinfo_nvme, size_bytes) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, spare_threshold) 8770437006160779238
+hwinfo.h:type(struct hwinfo_nvme, subsystem_vendor) 2856468399610700180
+hwinfo.h:type(struct hwinfo_nvme, temp_sensor_k) 6736032915588754565
+hwinfo.h:type(struct hwinfo_nvme, unsafe_shutdowns) 2930216532891176188
+hwinfo.h:type(struct hwinfo_nvme, version) 4228560087959233995
+hwinfo.h:type(struct hwinfo_nvme, warning_temp_k) 2856468399610700180
+hwinfo.h:type(struct hwinfo_nvme, warning_temp_minutes) 4228560087959233995
+hwinfo.h:type(struct hwinfo_pci, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_pci, devices) 6126232776274896238
+hwinfo.h:type(struct hwinfo_pci, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_pci, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_pci_bar, address) 2930216532891176188
+hwinfo.h:type(struct hwinfo_pci_bar, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_pci_bar, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_pci_bar, size) 2930216532891176188
+hwinfo.h:type(struct hwinfo_pci_device, bars) 245547638824274844
+hwinfo.h:type(struct hwinfo_pci_device, bus) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, bus_master) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, class_code) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, class_name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_pci_device, device) 2856468399610700180
+hwinfo.h:type(struct hwinfo_pci_device, driver) 6361241788491730656
+hwinfo.h:type(struct hwinfo_pci_device, enabled_by) 5166505856526543690
+hwinfo.h:type(struct hwinfo_pci_device, function) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, header_type) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, intx) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, iommu) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, irq_line) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, irq_pin) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, prog_if) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, reserved) 6624670985826754953
+hwinfo.h:type(struct hwinfo_pci_device, revision) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, slot) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, subclass) 8770437006160779238
+hwinfo.h:type(struct hwinfo_pci_device, subsystem_device) 2856468399610700180
+hwinfo.h:type(struct hwinfo_pci_device, subsystem_vendor) 2856468399610700180
+hwinfo.h:type(struct hwinfo_pci_device, vendor) 2856468399610700180
+hwinfo.h:type(struct hwinfo_pci_device, vendor_name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_power, batteries) 6357140231022527109
+hwinfo.h:type(struct hwinfo_power, battery_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, button) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, button_seconds) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, button_sequence) 2930216532891176188
+hwinfo.h:type(struct hwinfo_power, cpu) 5568373157297122422
+hwinfo.h:type(struct hwinfo_power, cpu_idle_sampled_us) 2930216532891176188
+hwinfo.h:type(struct hwinfo_power, events) 2930216532891176188
+hwinfo.h:type(struct hwinfo_power, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, generation) 2930216532891176188
+hwinfo.h:type(struct hwinfo_power, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_power, lid_action) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, lid_closes) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, minutes) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, percent) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, refreshes) 2930216532891176188
+hwinfo.h:type(struct hwinfo_power, shutdown_at) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, shutdown_reason) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, state) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, warn_low) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, warn_very_low) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, warning) 4228560087959233995
+hwinfo.h:type(struct hwinfo_power, warning_sequence) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random, cpu_bits) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, cpu_source) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, credited_bits) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, folds) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_random, input_bits) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, jitter_bits) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, last_fold_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random, ready_bits) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, ready_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random, reseeds) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random, seed_bits) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, seed_error) 3143511548502526014
+hwinfo.h:type(struct hwinfo_random, seed_saved_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random, seed_saves) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, seed_state) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, source_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random, sources) 8762137639844754583
+hwinfo.h:type(struct hwinfo_random_source, cap_bits_per_s) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random_source, earned_eighths) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random_source, events) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random_source, health) 4228560087959233995
+hwinfo.h:type(struct hwinfo_random_source, health_failures) 2930216532891176188
+hwinfo.h:type(struct hwinfo_random_source, name) 6361241788491730656
+hwinfo.h:type(struct hwinfo_random_source, verdicts) 5531815055656582658
+hwinfo.h:type(struct hwinfo_smbios, battery_chemistry) 5166505856526543690
+hwinfo.h:type(struct hwinfo_smbios, battery_design_mv) 2856468399610700180
+hwinfo.h:type(struct hwinfo_smbios, battery_design_mwh) 4228560087959233995
+hwinfo.h:type(struct hwinfo_smbios, battery_manufacturer) 5166505856526543690
+hwinfo.h:type(struct hwinfo_smbios, battery_name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_smbios, bios_date) 5166505856526543690
+hwinfo.h:type(struct hwinfo_smbios, bios_major) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, bios_minor) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, bios_rom_kb) 4228560087959233995
+hwinfo.h:type(struct hwinfo_smbios, bios_vendor) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, bios_version) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, board_manufacturer) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, board_product) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, board_serial) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, board_version) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, chassis_manufacturer) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, chassis_serial) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, chassis_type) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, cpu_cores) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, cpu_current_mhz) 2856468399610700180
+hwinfo.h:type(struct hwinfo_smbios, cpu_enabled_cores) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, cpu_external_mhz) 2856468399610700180
+hwinfo.h:type(struct hwinfo_smbios, cpu_manufacturer) 5166505856526543690
+hwinfo.h:type(struct hwinfo_smbios, cpu_max_mhz) 2856468399610700180
+hwinfo.h:type(struct hwinfo_smbios, cpu_socket) 5166505856526543690
+hwinfo.h:type(struct hwinfo_smbios, cpu_threads) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, cpu_version) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, cpu_voltage_raw) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, ec_major) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, ec_minor) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_smbios, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_smbios, major) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, memory) 1794778144538437433
+hwinfo.h:type(struct hwinfo_smbios, memory_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_smbios, memory_slots) 4228560087959233995
+hwinfo.h:type(struct hwinfo_smbios, minor) 8770437006160779238
+hwinfo.h:type(struct hwinfo_smbios, problem) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, reserved0) 4228560087959233995
+hwinfo.h:type(struct hwinfo_smbios, reserved1) 6628330160524684261
+hwinfo.h:type(struct hwinfo_smbios, reserved2) 6625511012710518932
+hwinfo.h:type(struct hwinfo_smbios, reserved3) 2856468399610700180
+hwinfo.h:type(struct hwinfo_smbios, structures) 2856468399610700180
+hwinfo.h:type(struct hwinfo_smbios, system_family) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, system_manufacturer) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, system_product) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, system_serial) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, system_sku) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, system_uuid) 3463841761744328645
+hwinfo.h:type(struct hwinfo_smbios, system_version) 7006638621408375791
+hwinfo.h:type(struct hwinfo_smbios, table_length) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_critical_problems) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_files_checked) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_files_left_out) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_files_mismatched) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_files_missing) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_files_unlisted) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_first_problem) 7006638621408375791
+hwinfo.h:type(struct hwinfo_system, boot_hashes) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_kernel_checked) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_options) 1936117769192265618
+hwinfo.h:type(struct hwinfo_system, boot_policy) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_policy_built) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_policy_verdict) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, boot_step_ms) 5531815055656582658
+hwinfo.h:type(struct hwinfo_system, boot_would_rescue) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, bootloader) 5166505856526543690
+hwinfo.h:type(struct hwinfo_system, bootloader_version) 5166505856526543690
+hwinfo.h:type(struct hwinfo_system, build_commit) 6361241788491730656
+hwinfo.h:type(struct hwinfo_system, build_date) 5166505856526543690
+hwinfo.h:type(struct hwinfo_system, clock) 5166505856526543690
+hwinfo.h:type(struct hwinfo_system, cpus) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, firmware) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, framebuffer_height) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, framebuffer_physical) 2930216532891176188
+hwinfo.h:type(struct hwinfo_system, framebuffer_pitch) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, framebuffer_present) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, framebuffer_width) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_system, iommu_active) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, iommu_blocked) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, iommu_faults) 2930216532891176188
+hwinfo.h:type(struct hwinfo_system, iommu_faults_not_logged) 2930216532891176188
+hwinfo.h:type(struct hwinfo_system, iommu_has_fault) 8770437006160779238
+hwinfo.h:type(struct hwinfo_system, iommu_last_fault_address) 2930216532891176188
+hwinfo.h:type(struct hwinfo_system, iommu_last_fault_bus) 8770437006160779238
+hwinfo.h:type(struct hwinfo_system, iommu_last_fault_devfn) 8770437006160779238
+hwinfo.h:type(struct hwinfo_system, iommu_last_fault_reason) 8770437006160779238
+hwinfo.h:type(struct hwinfo_system, iommu_last_fault_text) 7006638621408375791
+hwinfo.h:type(struct hwinfo_system, iommu_passthrough) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, iommu_private) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, iommu_translating) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, iommu_units) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, iommu_untranslated) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, kernel_name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_system, memory_reported) 2930216532891176188
+hwinfo.h:type(struct hwinfo_system, reserved0) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, reserved1) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, reserved2) 5528929937144724669
+hwinfo.h:type(struct hwinfo_system, reserved3) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, reserved5) 2930216532891176188
+hwinfo.h:type(struct hwinfo_system, secure_boot) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, secure_boot_note) 7006638621408375791
+hwinfo.h:type(struct hwinfo_system, shim_validation) 3143511548502526014
+hwinfo.h:type(struct hwinfo_system, tsc) 6893568501109114384
+hwinfo.h:type(struct hwinfo_system, tsc_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_system, tsc_hz) 2930216532891176188
+hwinfo.h:type(struct hwinfo_system, tsc_source) 7006638621408375791
+hwinfo.h:type(struct hwinfo_thermal, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal, generation) 2930216532891176188
+hwinfo.h:type(struct hwinfo_thermal, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_thermal, passes) 2930216532891176188
+hwinfo.h:type(struct hwinfo_thermal, poll_ms) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal, reserved2) 5525899683097942828
+hwinfo.h:type(struct hwinfo_thermal, sensors) 699579881546306509
+hwinfo.h:type(struct hwinfo_thermal_sensor, critical_dk) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, current_dk) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, failures) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, kind) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, max_dk) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, min_dk) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_thermal_sensor, path) 8297014472822945881
+hwinfo.h:type(struct hwinfo_thermal_sensor, raw) 4228560087959233995
+hwinfo.h:type(struct hwinfo_thermal_sensor, reads) 2930216532891176188
+hwinfo.h:type(struct hwinfo_thermal_sensor, updated_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_tsc_sync, adjust_choice) 4228560087959233995
+hwinfo.h:type(struct hwinfo_tsc_sync, adjusted) 5613958682276620083
+hwinfo.h:type(struct hwinfo_tsc_sync, error) 2930216532891176188
+hwinfo.h:type(struct hwinfo_tsc_sync, offset) 5613958682276620083
+hwinfo.h:type(struct hwinfo_tsc_sync, repairs) 2930216532891176188
+hwinfo.h:type(struct hwinfo_tsc_sync, state) 4228560087959233995
+hwinfo.h:type(struct hwinfo_usb, controllers) 4228560087959233995
+hwinfo.h:type(struct hwinfo_usb, count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_usb, devices) 4050902429858239401
+hwinfo.h:type(struct hwinfo_usb, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_usb_device, controller) 8770437006160779238
+hwinfo.h:type(struct hwinfo_usb_device, controller_pci) 6361241788491730656
+hwinfo.h:type(struct hwinfo_usb_device, device_class) 8770437006160779238
+hwinfo.h:type(struct hwinfo_usb_device, device_protocol) 8770437006160779238
+hwinfo.h:type(struct hwinfo_usb_device, device_subclass) 8770437006160779238
+hwinfo.h:type(struct hwinfo_usb_device, device_version) 2856468399610700180
+hwinfo.h:type(struct hwinfo_usb_device, disk) 6361241788491730656
+hwinfo.h:type(struct hwinfo_usb_device, kinds) 4228560087959233995
+hwinfo.h:type(struct hwinfo_usb_device, port) 8770437006160779238
+hwinfo.h:type(struct hwinfo_usb_device, product) 2856468399610700180
+hwinfo.h:type(struct hwinfo_usb_device, reserved) 6624670985826754953
+hwinfo.h:type(struct hwinfo_usb_device, reserved0) 2856468399610700180
+hwinfo.h:type(struct hwinfo_usb_device, slot) 8770437006160779238
+hwinfo.h:type(struct hwinfo_usb_device, speed) 8770437006160779238
+hwinfo.h:type(struct hwinfo_usb_device, usb_version) 2856468399610700180
+hwinfo.h:type(struct hwinfo_usb_device, vendor) 2856468399610700180
+hwinfo.h:type(struct hwinfo_wakeup_cpu, idle_sleeps) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_cpu, index) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeup_cpu, lazy_tlb_flushes) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_cpu, resched_ipis) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_cpu, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeup_cpu, shootdowns) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_cpu, timer_interrupts) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_cpu, tlb_ipis) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_thread, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeup_thread, name) 5166505856526543690
+hwinfo.h:type(struct hwinfo_wakeup_thread, pid) 5613958682276620083
+hwinfo.h:type(struct hwinfo_wakeup_thread, tid) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_thread, timer_wakeups) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeup_thread, uid) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeup_thread, wakeups) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeups, cpu_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeups, cpus) 7751545198622676536
+hwinfo.h:type(struct hwinfo_wakeups, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_wakeups, hidden_timer_wakeups) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeups, hidden_wakeups) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wakeups, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeups, thread_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeups, thread_total) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wakeups, threads) 6264563548898652437
+hwinfo.h:type(struct hwinfo_watchdog, active) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, counts) 5531815055656582658
+hwinfo.h:type(struct hwinfo_watchdog, event_count) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, events) 6813172659077509748
+hwinfo.h:type(struct hwinfo_watchdog, h) 2530738377950121111
+hwinfo.h:type(struct hwinfo_watchdog, hung_s) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, lockup_s) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, log_per_min) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, mca_banks) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, mca_corrected) 5126409933000911347
+hwinfo.h:type(struct hwinfo_watchdog, period_ms) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, reserved0) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, reserved1) 5527804037237625830
+hwinfo.h:type(struct hwinfo_watchdog, rounds) 2930216532891176188
+hwinfo.h:type(struct hwinfo_watchdog, storm_per_s) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, throttle_active) 4228560087959233995
+hwinfo.h:type(struct hwinfo_watchdog, total) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wd_event, cpu) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wd_event, kind) 4228560087959233995
+hwinfo.h:type(struct hwinfo_wd_event, seq) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wd_event, text) 2192606180170627464
+hwinfo.h:type(struct hwinfo_wd_event, uptime_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_wd_event, value) 2930216532891176188
+program.h:KOVALEN_NOTE_MINOR 2
+session.h:SESSION_CONSOLE 6
+session.h:SESSION_CONSOLE_CONTINUE 2
+session.h:SESSION_CONSOLE_DESKTOP 1
+session.h:SESSION_CONSOLE_LOGGED_OUT 0
+session.h:SESSION_CONSOLE_LOGIN 1
+session.h:SESSION_CONSOLE_RUNNING 32
+session.h:SESSION_CONSOLE_WAIT 3
+session.h:SESSION_DESKTOP 4
+session.h:SESSION_DESKTOP_READY 8
+session.h:SESSION_DESKTOP_RUNNING 4
+session.h:SESSION_INFO 1
+session.h:SESSION_LOGGED_IN 1
+session.h:SESSION_LOGIN_RESULT 3
+session.h:SESSION_LOGIN_RUNNING 2
+session.h:SESSION_LOGIN_SCREEN 2
+session.h:SESSION_LOGIN_SHOWN 128
+session.h:SESSION_LOGOUT 5
+session.h:SESSION_LOGOUT_REQUESTED 16
+session.h:SESSION_MESSAGE_MAX 256
+session.h:SESSION_RESCUE 64
+session.h:SESSION_TEXT_MAX 128
+session.h:alignof(struct session_info) 8
+session.h:offsetof(struct session_info, console_reason) 64
+session.h:offsetof(struct session_info, desktop_pid) 16
+session.h:offsetof(struct session_info, desktop_problem) 192
+session.h:offsetof(struct session_info, desktop_ready_ms) 24
+session.h:offsetof(struct session_info, flags) 0
+session.h:offsetof(struct session_info, login_pid) 8
+session.h:offsetof(struct session_info, uid) 4
+session.h:offsetof(struct session_info, user) 32
+session.h:sizeof(struct session_info) 320
+session.h:type(struct session_info, console_reason) 5432924390356187490
+session.h:type(struct session_info, desktop_pid) 5613958682276620083
+session.h:type(struct session_info, desktop_problem) 5432924390356187490
+session.h:type(struct session_info, desktop_ready_ms) 2930216532891176188
+session.h:type(struct session_info, flags) 4228560087959233995
+session.h:type(struct session_info, login_pid) 5613958682276620083
+session.h:type(struct session_info, uid) 4228560087959233995
+session.h:type(struct session_info, user) 5166505856526543690
+stats.h:KERNEL_THREADS_MAX 512
+stats.h:KERNEL_THREAD_COARSE 2
+stats.h:KERNEL_THREAD_IDLE_WAIT 1
+stats.h:KERNEL_THREAD_NAME_MAX 32
+stats.h:KERNEL_THREAD_READY 0
+stats.h:KERNEL_THREAD_RUNNING 1
+stats.h:KERNEL_THREAD_WAITING 2
+stats.h:PROCESS_DETAIL_AGENT 128
+stats.h:PROCESS_DETAIL_BAND_MASK 768
+stats.h:PROCESS_DETAIL_BAND_SHIFT 8
+stats.h:PROCESS_DETAIL_CUT 16
+stats.h:PROCESS_DETAIL_CWD_HIDDEN 8
+stats.h:PROCESS_DETAIL_FINISHED 1
+stats.h:PROCESS_DETAIL_IO_HIDDEN 32
+stats.h:PROCESS_DETAIL_ROOT_TASK 64
+stats.h:PROCESS_DETAIL_SYSTEM 2
+stats.h:PROCESS_DETAIL_TERMINAL 4
+stats.h:PROCESS_DETAIL_TEXT_MAX 256
+stats.h:STATS_ACPI_BACKLIGHT 5
+stats.h:STATS_ACPI_DEVICES 2
+stats.h:STATS_ACPI_EVAL 3
+stats.h:STATS_ACPI_EVENTS 4
+stats.h:STATS_ACPI_PATH_MAX 208
+stats.h:STATS_ACPI_REPORT 9
+stats.h:STATS_ACPI_REPORT_MAX 8388608
+stats.h:STATS_ACPI_SUMMARY 0
+stats.h:STATS_ACPI_TREE 1
+stats.h:STATS_COMPRESSED 10
+stats.h:STATS_COMPRESSED_PROCESSES 256
+stats.h:STATS_MAP_ACPI_NVS 3
+stats.h:STATS_MAP_ACPI_RECLAIMABLE 2
+stats.h:STATS_MAP_BAD 4
+stats.h:STATS_MAP_BOOTLOADER 5
+stats.h:STATS_MAP_ENTRIES 256
+stats.h:STATS_MAP_FRAMEBUFFER 7
+stats.h:STATS_MAP_KERNEL 6
+stats.h:STATS_MAP_RESERVED 1
+stats.h:STATS_MAP_UNKNOWN 8
+stats.h:STATS_MAP_USABLE 0
+stats.h:STATS_MEMORY 0
+stats.h:STATS_MEMORY_CHECK 6
+stats.h:STATS_MEMORY_MAP 5
+stats.h:STATS_MEMTEST 7
+stats.h:STATS_MEMTEST_BAD_MAX 16
+stats.h:STATS_MEMTEST_CHECKER 1
+stats.h:STATS_MEMTEST_CHECKER_INVERTED 2
+stats.h:STATS_MEMTEST_OWN_ADDRESS 0
+stats.h:STATS_MEMTEST_PATTERNS 5
+stats.h:STATS_MEMTEST_RANDOM 4
+stats.h:STATS_MEMTEST_WALKING_ONES 3
+stats.h:STATS_PAGING_GLOBAL 4
+stats.h:STATS_PAGING_NX 1
+stats.h:STATS_PAGING_PAT 2
+stats.h:STATS_PROCESS 2
+stats.h:STATS_PROFILE 4
+stats.h:STATS_PROFILE_SECONDS_MAX 60
+stats.h:STATS_PROFILE_TOP 16
+stats.h:STATS_REPORT 8
+stats.h:STATS_REPORT_LOCKS 1
+stats.h:STATS_REPORT_MAX 16384
+stats.h:STATS_REPORT_TLB 0
+stats.h:STATS_SCHED 1
+stats.h:STATS_THREADS 3
+stats.h:alignof(struct kernel_thread_entry) 8
+stats.h:alignof(struct memory_stats) 8
+stats.h:alignof(struct process_details) 8
+stats.h:alignof(struct sched_summary) 8
+stats.h:alignof(struct stats_acpi_request) 8
+stats.h:alignof(struct stats_compressed) 8
+stats.h:alignof(struct stats_compressed_process) 8
+stats.h:alignof(struct stats_map_entry) 8
+stats.h:alignof(struct stats_memory_check) 4
+stats.h:alignof(struct stats_memory_map) 8
+stats.h:alignof(struct stats_memtest) 8
+stats.h:alignof(struct stats_memtest_bad) 8
+stats.h:alignof(struct stats_profile) 8
+stats.h:alignof(struct stats_profile_entry) 8
+stats.h:offsetof(struct kernel_thread_entry, cpu) 48
+stats.h:offsetof(struct kernel_thread_entry, cpu_ns) 40
+stats.h:offsetof(struct kernel_thread_entry, flags) 53
+stats.h:offsetof(struct kernel_thread_entry, id) 0
+stats.h:offsetof(struct kernel_thread_entry, name) 8
+stats.h:offsetof(struct kernel_thread_entry, reserved) 54
+stats.h:offsetof(struct kernel_thread_entry, state) 52
+stats.h:offsetof(struct memory_stats, available) 16
+stats.h:offsetof(struct memory_stats, failed_allocations) 104
+stats.h:offsetof(struct memory_stats, file_cache) 64
+stats.h:offsetof(struct memory_stats, file_cache_dirty) 72
+stats.h:offsetof(struct memory_stats, kernel_heap) 80
+stats.h:offsetof(struct memory_stats, kernel_heap_used) 88
+stats.h:offsetof(struct memory_stats, largest_free) 40
+stats.h:offsetof(struct memory_stats, managed) 8
+stats.h:offsetof(struct memory_stats, not_managed) 24
+stats.h:offsetof(struct memory_stats, page_cache) 120
+stats.h:offsetof(struct memory_stats, page_tables) 96
+stats.h:offsetof(struct memory_stats, peak_used) 32
+stats.h:offsetof(struct memory_stats, programs) 48
+stats.h:offsetof(struct memory_stats, promised) 112
+stats.h:offsetof(struct memory_stats, reclaim_high) 136
+stats.h:offsetof(struct memory_stats, reclaim_low) 128
+stats.h:offsetof(struct memory_stats, reclaimed_background) 144
+stats.h:offsetof(struct memory_stats, reclaimed_direct) 152
+stats.h:offsetof(struct memory_stats, reported) 0
+stats.h:offsetof(struct memory_stats, shared) 56
+stats.h:offsetof(struct process_details, children) 820
+stats.h:offsetof(struct process_details, command_line) 272
+stats.h:offsetof(struct process_details, cwd) 528
+stats.h:offsetof(struct process_details, ended_by) 824
+stats.h:offsetof(struct process_details, file_read_bytes) 832
+stats.h:offsetof(struct process_details, file_written_bytes) 840
+stats.h:offsetof(struct process_details, flags) 816
+stats.h:offsetof(struct process_details, gid) 812
+stats.h:offsetof(struct process_details, net_received_bytes) 848
+stats.h:offsetof(struct process_details, net_sent_bytes) 856
+stats.h:offsetof(struct process_details, parent_pid) 8
+stats.h:offsetof(struct process_details, path) 16
+stats.h:offsetof(struct process_details, pid) 0
+stats.h:offsetof(struct process_details, private_bytes) 784
+stats.h:offsetof(struct process_details, regions) 800
+stats.h:offsetof(struct process_details, shared_bytes) 792
+stats.h:offsetof(struct process_details, uid) 808
+stats.h:offsetof(struct sched_summary, context_switches) 0
+stats.h:offsetof(struct sched_summary, cpus) 32
+stats.h:offsetof(struct sched_summary, ipis) 16
+stats.h:offsetof(struct sched_summary, reserved) 40
+stats.h:offsetof(struct sched_summary, threads) 8
+stats.h:offsetof(struct sched_summary, timer_hz) 36
+stats.h:offsetof(struct sched_summary, tlb_shootdowns) 24
+stats.h:offsetof(struct stats_acpi_request, part) 0
+stats.h:offsetof(struct stats_acpi_request, path) 16
+stats.h:offsetof(struct stats_acpi_request, reserved) 4
+stats.h:offsetof(struct stats_acpi_request, size) 8
+stats.h:offsetof(struct stats_compressed, cap_bytes) 40
+stats.h:offsetof(struct stats_compressed, counted_bytes) 32
+stats.h:offsetof(struct stats_compressed, loaded_total) 56
+stats.h:offsetof(struct stats_compressed, pages_bytes) 0
+stats.h:offsetof(struct stats_compressed, pool_bytes) 16
+stats.h:offsetof(struct stats_compressed, process) 112
+stats.h:offsetof(struct stats_compressed, processes) 76
+stats.h:offsetof(struct stats_compressed, refused_total) 64
+stats.h:offsetof(struct stats_compressed, reserved) 80
+stats.h:offsetof(struct stats_compressed, stored_bytes) 8
+stats.h:offsetof(struct stats_compressed, stored_total) 48
+stats.h:offsetof(struct stats_compressed, strict) 72
+stats.h:offsetof(struct stats_compressed, zero_bytes) 24
+stats.h:offsetof(struct stats_compressed_process, bytes) 8
+stats.h:offsetof(struct stats_compressed_process, pid) 0
+stats.h:offsetof(struct stats_map_entry, base) 0
+stats.h:offsetof(struct stats_map_entry, length) 8
+stats.h:offsetof(struct stats_map_entry, type) 16
+stats.h:offsetof(struct stats_map_entry, type_name) 20
+stats.h:offsetof(struct stats_memory_check, heap_ok) 4
+stats.h:offsetof(struct stats_memory_check, heap_problem) 200
+stats.h:offsetof(struct stats_memory_check, pages_ok) 0
+stats.h:offsetof(struct stats_memory_check, pages_problem) 8
+stats.h:offsetof(struct stats_memory_map, count) 0
+stats.h:offsetof(struct stats_memory_map, dropped) 8
+stats.h:offsetof(struct stats_memory_map, entries) 64
+stats.h:offsetof(struct stats_memory_map, kva_allocations) 48
+stats.h:offsetof(struct stats_memory_map, kva_device_mappings) 56
+stats.h:offsetof(struct stats_memory_map, kva_total_pages) 40
+stats.h:offsetof(struct stats_memory_map, kva_used_pages) 32
+stats.h:offsetof(struct stats_memory_map, lost_pages) 16
+stats.h:offsetof(struct stats_memory_map, paging) 24
+stats.h:offsetof(struct stats_memory_map, reserved) 28
+stats.h:offsetof(struct stats_memory_map, shown) 4
+stats.h:offsetof(struct stats_memtest, bad) 80
+stats.h:offsetof(struct stats_memtest, bad_count) 72
+stats.h:offsetof(struct stats_memtest, free_mib) 40
+stats.h:offsetof(struct stats_memtest, kept_mib) 48
+stats.h:offsetof(struct stats_memtest, mib) 0
+stats.h:offsetof(struct stats_memtest, ms) 64
+stats.h:offsetof(struct stats_memtest, pattern) 8
+stats.h:offsetof(struct stats_memtest, reserved) 12
+stats.h:offsetof(struct stats_memtest, reserved2) 76
+stats.h:offsetof(struct stats_memtest, seed) 16
+stats.h:offsetof(struct stats_memtest, spare_mib) 32
+stats.h:offsetof(struct stats_memtest, tested_mib) 24
+stats.h:offsetof(struct stats_memtest, wrong) 56
+stats.h:offsetof(struct stats_memtest_bad, actual) 16
+stats.h:offsetof(struct stats_memtest_bad, expected) 8
+stats.h:offsetof(struct stats_memtest_bad, more) 24
+stats.h:offsetof(struct stats_memtest_bad, phys) 0
+stats.h:offsetof(struct stats_profile, cpus) 48
+stats.h:offsetof(struct stats_profile, dropped) 32
+stats.h:offsetof(struct stats_profile, idle) 8
+stats.h:offsetof(struct stats_profile, kernel) 16
+stats.h:offsetof(struct stats_profile, kernel_count) 52
+stats.h:offsetof(struct stats_profile, kernel_top) 64
+stats.h:offsetof(struct stats_profile, ms) 40
+stats.h:offsetof(struct stats_profile, reserved) 60
+stats.h:offsetof(struct stats_profile, samples) 0
+stats.h:offsetof(struct stats_profile, user) 24
+stats.h:offsetof(struct stats_profile, user_count) 56
+stats.h:offsetof(struct stats_profile, user_top) 960
+stats.h:offsetof(struct stats_profile_entry, name) 0
+stats.h:offsetof(struct stats_profile_entry, samples) 48
+stats.h:sizeof(struct kernel_thread_entry) 56
+stats.h:sizeof(struct memory_stats) 160
+stats.h:sizeof(struct process_details) 864
+stats.h:sizeof(struct sched_summary) 72
+stats.h:sizeof(struct stats_acpi_request) 224
+stats.h:sizeof(struct stats_compressed) 4208
+stats.h:sizeof(struct stats_compressed_process) 16
+stats.h:sizeof(struct stats_map_entry) 48
+stats.h:sizeof(struct stats_memory_check) 392
+stats.h:sizeof(struct stats_memory_map) 12352
+stats.h:sizeof(struct stats_memtest) 592
+stats.h:sizeof(struct stats_memtest_bad) 32
+stats.h:sizeof(struct stats_profile) 1856
+stats.h:sizeof(struct stats_profile_entry) 56
+stats.h:type(struct kernel_thread_entry, cpu) 3143511548502526014
+stats.h:type(struct kernel_thread_entry, cpu_ns) 2930216532891176188
+stats.h:type(struct kernel_thread_entry, flags) 8770437006160779238
+stats.h:type(struct kernel_thread_entry, id) 2930216532891176188
+stats.h:type(struct kernel_thread_entry, name) 5166505856526543690
+stats.h:type(struct kernel_thread_entry, reserved) 2856468399610700180
+stats.h:type(struct kernel_thread_entry, state) 8770437006160779238
+stats.h:type(struct memory_stats, available) 2930216532891176188
+stats.h:type(struct memory_stats, failed_allocations) 2930216532891176188
+stats.h:type(struct memory_stats, file_cache) 2930216532891176188
+stats.h:type(struct memory_stats, file_cache_dirty) 2930216532891176188
+stats.h:type(struct memory_stats, kernel_heap) 2930216532891176188
+stats.h:type(struct memory_stats, kernel_heap_used) 2930216532891176188
+stats.h:type(struct memory_stats, largest_free) 2930216532891176188
+stats.h:type(struct memory_stats, managed) 2930216532891176188
+stats.h:type(struct memory_stats, not_managed) 2930216532891176188
+stats.h:type(struct memory_stats, page_cache) 2930216532891176188
+stats.h:type(struct memory_stats, page_tables) 2930216532891176188
+stats.h:type(struct memory_stats, peak_used) 2930216532891176188
+stats.h:type(struct memory_stats, programs) 2930216532891176188
+stats.h:type(struct memory_stats, promised) 2930216532891176188
+stats.h:type(struct memory_stats, reclaim_high) 2930216532891176188
+stats.h:type(struct memory_stats, reclaim_low) 2930216532891176188
+stats.h:type(struct memory_stats, reclaimed_background) 2930216532891176188
+stats.h:type(struct memory_stats, reclaimed_direct) 2930216532891176188
+stats.h:type(struct memory_stats, reported) 2930216532891176188
+stats.h:type(struct memory_stats, shared) 2930216532891176188
+stats.h:type(struct process_details, children) 4228560087959233995
+stats.h:type(struct process_details, command_line) 1936117769192265618
+stats.h:type(struct process_details, cwd) 1936117769192265618
+stats.h:type(struct process_details, ended_by) 5613958682276620083
+stats.h:type(struct process_details, file_read_bytes) 2930216532891176188
+stats.h:type(struct process_details, file_written_bytes) 2930216532891176188
+stats.h:type(struct process_details, flags) 4228560087959233995
+stats.h:type(struct process_details, gid) 4228560087959233995
+stats.h:type(struct process_details, net_received_bytes) 2930216532891176188
+stats.h:type(struct process_details, net_sent_bytes) 2930216532891176188
+stats.h:type(struct process_details, parent_pid) 5613958682276620083
+stats.h:type(struct process_details, path) 1936117769192265618
+stats.h:type(struct process_details, pid) 5613958682276620083
+stats.h:type(struct process_details, private_bytes) 2930216532891176188
+stats.h:type(struct process_details, regions) 2930216532891176188
+stats.h:type(struct process_details, shared_bytes) 2930216532891176188
+stats.h:type(struct process_details, uid) 4228560087959233995
+stats.h:type(struct sched_summary, context_switches) 2930216532891176188
+stats.h:type(struct sched_summary, cpus) 4228560087959233995
+stats.h:type(struct sched_summary, ipis) 2930216532891176188
+stats.h:type(struct sched_summary, reserved) 5527804037237625830
+stats.h:type(struct sched_summary, threads) 2930216532891176188
+stats.h:type(struct sched_summary, timer_hz) 4228560087959233995
+stats.h:type(struct sched_summary, tlb_shootdowns) 2930216532891176188
+stats.h:type(struct stats_acpi_request, part) 4228560087959233995
+stats.h:type(struct stats_acpi_request, path) 8021588073564062271
+stats.h:type(struct stats_acpi_request, reserved) 4228560087959233995
+stats.h:type(struct stats_acpi_request, size) 2930216532891176188
+stats.h:type(struct stats_compressed, cap_bytes) 2930216532891176188
+stats.h:type(struct stats_compressed, counted_bytes) 2930216532891176188
+stats.h:type(struct stats_compressed, loaded_total) 2930216532891176188
+stats.h:type(struct stats_compressed, pages_bytes) 2930216532891176188
+stats.h:type(struct stats_compressed, pool_bytes) 2930216532891176188
+stats.h:type(struct stats_compressed, process) 3418205317742571172
+stats.h:type(struct stats_compressed, processes) 4228560087959233995
+stats.h:type(struct stats_compressed, refused_total) 2930216532891176188
+stats.h:type(struct stats_compressed, reserved) 5527804037237625830
+stats.h:type(struct stats_compressed, stored_bytes) 2930216532891176188
+stats.h:type(struct stats_compressed, stored_total) 2930216532891176188
+stats.h:type(struct stats_compressed, strict) 4228560087959233995
+stats.h:type(struct stats_compressed, zero_bytes) 2930216532891176188
+stats.h:type(struct stats_compressed_process, bytes) 2930216532891176188
+stats.h:type(struct stats_compressed_process, pid) 5613958682276620083
+stats.h:type(struct stats_map_entry, base) 2930216532891176188
+stats.h:type(struct stats_map_entry, length) 2930216532891176188
+stats.h:type(struct stats_map_entry, type) 4228560087959233995
+stats.h:type(struct stats_map_entry, type_name) 4521315731796002223
+stats.h:type(struct stats_memory_check, heap_ok) 4228560087959233995
+stats.h:type(struct stats_memory_check, heap_problem) 7876546101246443281
+stats.h:type(struct stats_memory_check, pages_ok) 4228560087959233995
+stats.h:type(struct stats_memory_check, pages_problem) 7876546101246443281
+stats.h:type(struct stats_memory_map, count) 4228560087959233995
+stats.h:type(struct stats_memory_map, dropped) 2930216532891176188
+stats.h:type(struct stats_memory_map, entries) 6304210963869357326
+stats.h:type(struct stats_memory_map, kva_allocations) 2930216532891176188
+stats.h:type(struct stats_memory_map, kva_device_mappings) 2930216532891176188
+stats.h:type(struct stats_memory_map, kva_total_pages) 2930216532891176188
+stats.h:type(struct stats_memory_map, kva_used_pages) 2930216532891176188
+stats.h:type(struct stats_memory_map, lost_pages) 2930216532891176188
+stats.h:type(struct stats_memory_map, paging) 4228560087959233995
+stats.h:type(struct stats_memory_map, reserved) 4228560087959233995
+stats.h:type(struct stats_memory_map, shown) 4228560087959233995
+stats.h:type(struct stats_memtest, bad) 2202361794721339060
+stats.h:type(struct stats_memtest, bad_count) 4228560087959233995
+stats.h:type(struct stats_memtest, free_mib) 2930216532891176188
+stats.h:type(struct stats_memtest, kept_mib) 2930216532891176188
+stats.h:type(struct stats_memtest, mib) 2930216532891176188
+stats.h:type(struct stats_memtest, ms) 2930216532891176188
+stats.h:type(struct stats_memtest, pattern) 4228560087959233995
+stats.h:type(struct stats_memtest, reserved) 4228560087959233995
+stats.h:type(struct stats_memtest, reserved2) 4228560087959233995
+stats.h:type(struct stats_memtest, seed) 2930216532891176188
+stats.h:type(struct stats_memtest, spare_mib) 2930216532891176188
+stats.h:type(struct stats_memtest, tested_mib) 2930216532891176188
+stats.h:type(struct stats_memtest, wrong) 2930216532891176188
+stats.h:type(struct stats_memtest_bad, actual) 2930216532891176188
+stats.h:type(struct stats_memtest_bad, expected) 2930216532891176188
+stats.h:type(struct stats_memtest_bad, more) 2930216532891176188
+stats.h:type(struct stats_memtest_bad, phys) 2930216532891176188
+stats.h:type(struct stats_profile, cpus) 4228560087959233995
+stats.h:type(struct stats_profile, dropped) 2930216532891176188
+stats.h:type(struct stats_profile, idle) 2930216532891176188
+stats.h:type(struct stats_profile, kernel) 2930216532891176188
+stats.h:type(struct stats_profile, kernel_count) 4228560087959233995
+stats.h:type(struct stats_profile, kernel_top) 699345369635672287
+stats.h:type(struct stats_profile, ms) 2930216532891176188
+stats.h:type(struct stats_profile, reserved) 4228560087959233995
+stats.h:type(struct stats_profile, samples) 2930216532891176188
+stats.h:type(struct stats_profile, user) 2930216532891176188
+stats.h:type(struct stats_profile, user_count) 4228560087959233995
+stats.h:type(struct stats_profile, user_top) 699345369635672287
+stats.h:type(struct stats_profile_entry, name) 8297014472822945881
+stats.h:type(struct stats_profile_entry, samples) 2930216532891176188
+volume.h:DISK_SVC_ATTACH 64
+volume.h:DISK_SVC_MOUNT 66
+volume.h:DISK_SVC_PLACE_MAX 33
+volume.h:DISK_SVC_READ_ONLY 1
+volume.h:DISK_SVC_RULES 67
+volume.h:DISK_SVC_RULES_MAX 8192
+volume.h:DISK_SVC_WAIT 65
+volume.h:VOLUME_EJECT 1
+volume.h:VOLUME_EJECTED 8
+volume.h:VOLUME_LIST 0
+volume.h:VOLUME_MOUNT 2
+volume.h:VOLUME_MOUNTED 1
+volume.h:VOLUME_MOUNTS 3
+volume.h:VOLUME_MOUNT_AT 4
+volume.h:VOLUME_MOUNT_BIND 1
+volume.h:VOLUME_READ_ONLY 4
+volume.h:VOLUME_REMOVABLE 2
+volume.h:VOLUME_UNMOUNT 5
+volume.h:alignof(struct disk_svc_mount) 8
+volume.h:alignof(struct volume_device) 8
+volume.h:alignof(struct volume_mount) 4
+volume.h:offsetof(struct disk_svc_mount, device) 0
+volume.h:offsetof(struct disk_svc_mount, flags) 60
+volume.h:offsetof(struct disk_svc_mount, place) 24
+volume.h:offsetof(struct disk_svc_mount, plug) 16
+volume.h:offsetof(struct volume_device, bytes) 344
+volume.h:offsetof(struct volume_device, flags) 336
+volume.h:offsetof(struct volume_device, kind) 64
+volume.h:offsetof(struct volume_device, model) 16
+volume.h:offsetof(struct volume_device, name) 0
+volume.h:offsetof(struct volume_device, path) 80
+volume.h:offsetof(struct volume_device, plug) 352
+volume.h:offsetof(struct volume_device, serial) 340
+volume.h:offsetof(struct volume_mount, device) 512
+volume.h:offsetof(struct volume_mount, flags) 528
+volume.h:offsetof(struct volume_mount, path) 0
+volume.h:offsetof(struct volume_mount, reserved) 532
+volume.h:offsetof(struct volume_mount, shows) 256
+volume.h:sizeof(struct disk_svc_mount) 64
+volume.h:sizeof(struct volume_device) 360
+volume.h:sizeof(struct volume_mount) 536
+volume.h:type(struct disk_svc_mount, device) 6361241788491730656
+volume.h:type(struct disk_svc_mount, flags) 4228560087959233995
+volume.h:type(struct disk_svc_mount, place) 5172412432992157832
+volume.h:type(struct disk_svc_mount, plug) 2930216532891176188
+volume.h:type(struct volume_device, bytes) 2930216532891176188
+volume.h:type(struct volume_device, flags) 4228560087959233995
+volume.h:type(struct volume_device, kind) 6361241788491730656
+volume.h:type(struct volume_device, model) 8297014472822945881
+volume.h:type(struct volume_device, name) 6361241788491730656
+volume.h:type(struct volume_device, path) 1936117769192265618
+volume.h:type(struct volume_device, plug) 2930216532891176188
+volume.h:type(struct volume_device, serial) 4228560087959233995
+volume.h:type(struct volume_mount, device) 6361241788491730656
+volume.h:type(struct volume_mount, flags) 4228560087959233995
+volume.h:type(struct volume_mount, path) 1936117769192265618
+volume.h:type(struct volume_mount, reserved) 4228560087959233995
+volume.h:type(struct volume_mount, shows) 1936117769192265618

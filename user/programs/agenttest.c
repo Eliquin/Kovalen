@@ -13,6 +13,20 @@
  *                                         again until the handle is taken
  *                                         away (a revocation): 0, or 1
  *                                         after 20 s
+ *   agenttest parkhold FILE               park FILE's handle in its own
+ *                                         port and take it back at once,
+ *                                         then read it as hold does (K889:
+ *                                         a revocation between the
+ *                                         receive's check and install):
+ *                                         0 taken away, 3 refused at the
+ *                                         receive, 1 after 20 s
+ *   agenttest accepthold PORT             listen on 127.0.0.1:PORT, accept
+ *                                         one connection and hold it as
+ *                                         hold does (K889: a revocation
+ *                                         between accept's check and the
+ *                                         handle's install): 0 taken
+ *                                         away, 3 refused at the accept,
+ *                                         1 after 20 s, 2 error
  *   agenttest map FILE                    map FILE (private, read-only),
  *                                         close its handle, read the
  *                                         mapping once, then wait until
@@ -237,6 +251,86 @@ static int hold(const char *file)
     return 1;
 }
 
+/* Audit 6: a file handle parked in a port queue while a revocation runs
+ * must not come back: the receive gets the message without it. */
+static int park(const char *file)
+{
+    int h = file_open(file, FILE_READ);
+    if (h < 0) {
+        printf("agenttest park: %s: %s\n", file, error_name(h));
+        return 2;
+    }
+    int port = port_create();
+    if (port < 0 || port_send(port, "x", 1, h, RIGHT_READ | RIGHT_TRANSFER) < 0) {
+        printf("agenttest park: can't park the handle\n");
+        return 2;
+    }
+    handle_close(h);                    /* only the queue holds it now */
+    sleep_ms(1500);                     /* the grant is taken back meanwhile */
+    char byte;
+    struct port_message_info info;
+    long n = port_receive(port, &byte, 1, &info, 0);
+    if (n != 1) {
+        printf("agenttest park: the message is gone (%ld)\n", n);
+        return 2;
+    }
+    return info.handle == NO_HANDLE ? 0 : 1;
+}
+
+static int parkhold(const char *file)
+{
+    int h = file_open(file, FILE_READ);
+    if (h < 0) {
+        printf("agenttest parkhold: %s: %s\n", file, error_name(h));
+        return 2;
+    }
+    int port = port_create();
+    if (port < 0 || port_send(port, "x", 1, h, RIGHT_READ | RIGHT_TRANSFER) < 0) {
+        printf("agenttest parkhold: can't park the handle\n");
+        return 2;
+    }
+    handle_close(h);
+    char byte;
+    struct port_message_info info;
+    long n = port_receive(port, &byte, 1, &info, 0);
+    if (n != 1) {
+        printf("agenttest parkhold: the message is gone (%ld)\n", n);
+        return 2;
+    }
+    if (info.handle == NO_HANDLE)
+        return 3;                       /* refused at the receive */
+    for (int i = 0; i < 2000; i++) {
+        if (file_read(info.handle, &byte, 1) == -EBADF)
+            return 0;                   /* taken away */
+        file_seek(info.handle, 0, SEEK_SET);
+        sleep_ms(10);
+    }
+    return 1;
+}
+
+static int accepthold(uint16_t port)
+{
+    int l = socket_create(SOCKET_STREAM, 0);
+    if (l < 0 || socket_bind(l, 0x7F000001u, port) < 0 || socket_listen(l, 4) < 0) {
+        printf("agenttest accepthold: can't listen on port %u (%d)\n", port, l);
+        return 2;
+    }
+    int c = socket_accept(l, NULL);
+    if (c == -EACCES)
+        return 3;                       /* refused at the accept */
+    if (c < 0) {
+        printf("agenttest accepthold: accept: %s\n", error_name(c));
+        return 2;
+    }
+    struct socket_address a;
+    for (int i = 0; i < 2000; i++) {
+        if (socket_name(c, true, &a) == -EBADF)
+            return 0;                   /* taken away */
+        sleep_ms(10);
+    }
+    return 1;
+}
+
 static int map(const char *file)
 {
     int h = file_open(file, FILE_READ);
@@ -326,7 +420,13 @@ int main(int argc, char **argv)
         return hold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "map") == 0)
         return map(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "parkhold") == 0)
+        return parkhold(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "park") == 0)
+        return park(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "accepthold") == 0)
+        return accepthold((uint16_t)number(argv[2]));
     printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE | "
-           "port UID\n");
+           "park FILE | parkhold FILE | accepthold PORT | port UID\n");
     return 2;
 }

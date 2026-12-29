@@ -66,7 +66,8 @@ bool net_service_check_address(const struct net_svc_address *a, uint64_t now_ms,
     out->dns_count = a->dns_count;
     memcpy(out->dns_servers, a->dns, a->dns_count * sizeof a->dns[0]);
     out->dns = a->dns_count > 0 ? a->dns[0] : 0;
-    memcpy(out->domain, a->domain, sizeof out->domain);
+    /* The name only: bytes after its '\0' stay 0 (K889; out was cleared). */
+    memcpy(out->domain, a->domain, strnlen(a->domain, sizeof a->domain));
     out->from_dhcp = true;
     /* 0xFFFFFFFF is "forever" (RFC 2131 3.3), kept as 0. Otherwise the
      * end saturates: lease_s * 1000 fits (< 2^42), but now_ms is the

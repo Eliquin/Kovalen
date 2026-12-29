@@ -183,3 +183,40 @@ KTEST(irq_vectors_spread_over_the_processors)
     irq_vector_free(vector);
     KCHECK(arrived);
 }
+
+/*
+ * K876: a freed vector rests before it is handed out again. A message its
+ * old device sent just before it was switched off can arrive after the
+ * free; given at once to the next driver, the vector ran the NEW handler
+ * for it. Here the "late message" is an IPI to the freed vector right
+ * after the next allocation: it must be a counted stray, and the new
+ * owner's handler must not run. (Resting slots go only when nothing else
+ * is free, which irq_vector_pool_runs_out_and_comes_back covers.)
+ */
+static uint64_t old_owner_calls, new_owner_calls;
+
+KTEST(a_freed_vector_is_not_handed_straight_to_the_next_driver)
+{
+    const char *reason;
+    if (!irq_vector_usable(&reason))
+        return;
+    uint8_t first, second;
+    uint32_t cpu, apic_id, cpu2, apic_id2;
+    old_owner_calls = new_owner_calls = 0;
+    KCHECK_EQ(irq_vector_alloc("old owner", IRQ_KIND_OTHER, count_call, &old_owner_calls, 0,
+                               &first, &cpu, &apic_id), 0);
+    irq_vector_free(first);
+    KCHECK_EQ(irq_vector_alloc("new owner", IRQ_KIND_OTHER, count_call, &new_owner_calls, 0,
+                               &second, &cpu2, &apic_id2), 0);
+    KCHECK(second != first);
+    uint64_t strays = irq_vector_stray_count();
+    lapic_send_ipi(apic_id, first);                 /* the old device's late message */
+    uint64_t deadline = timer_uptime_ms() + 1000;
+    while (irq_vector_stray_count() == strays && __atomic_load_n(&new_owner_calls,
+           __ATOMIC_RELAXED) == 0 && timer_uptime_ms() < deadline)
+        thread_sleep_ms(1);
+    KCHECK_EQ(irq_vector_stray_count(), strays + 1);
+    KCHECK_EQ(new_owner_calls, 0);
+    KCHECK_EQ(old_owner_calls, 0);
+    irq_vector_free(second);
+}

@@ -74,7 +74,7 @@ void iommu_init(void);
 
 /* Boot, after every driver had its chance to claim its device: block the
  * devices nobody claimed (unless "iommu=lax"). */
-void iommu_lockdown(void);
+size_t iommu_lockdown(void);  /* how many devices could NOT be blocked */
 
 /* True if at least one unit translates DMA. */
 bool iommu_active(void);
@@ -135,6 +135,12 @@ bool iommu_device_stopped(const struct pci_device *dev);
 uint32_t iommu_test_quarantine_limit(uint32_t per_second);
 int  iommu_test_fail_closed(const struct pci_device *dev);
 int  iommu_test_release(const struct pci_device *dev);
+/* Tests only (K882): the lockdown's failure path. The next `devices`
+ * devices iommu_lockdown tries to block fail as if out of memory; and a
+ * blocked device without a driver (no RMRR, not a display) put back in
+ * pass-through, as it was before the lockdown (0, or -EINVAL). */
+void iommu_test_fail_lockdown(unsigned devices);
+int  iommu_test_passthrough(const struct pci_device *dev);
 
 /* One refused DMA access or interrupt, as the IOMMU recorded it. */
 struct iommu_fault {

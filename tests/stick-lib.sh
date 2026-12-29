@@ -222,6 +222,11 @@ run_case() {
         line="${rest%% && *}"
         [ "$line" = "$rest" ] && rest="" || rest="${rest#* && }"
         line=$(trim "$line")
+        if [ "${line#NOT }" != "$line" ]; then  # "NOT text": must not appear
+            ! grep -aqF -- "${line#NOT }" "$log" ||
+                verdict="FAIL: a line \"${line#NOT }\" - $(grep -a -m1 -F -- "${line#NOT }" "$log" | cut -c1-120)"
+            continue
+        fi
         [ -z "$first" ] && first="$line"
         grep -aqF -- "$line" "$log" || verdict="FAIL: no line \"$line\""
     done

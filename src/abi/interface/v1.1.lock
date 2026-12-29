@@ -1,0 +1,2264 @@
+# Kovalen app interface v1, additions frozen as v1.1 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+audio.h:AUDIO_CAPTURE_BUFFER_MS_DEFAULT 1000
+audio.h:AUDIO_CAPTURE_BUFFER_MS_MAX 2000
+audio.h:AUDIO_CAPTURE_BUFFER_MS_MIN 100
+audio.h:AUDIO_CAPTURE_FLAG_BROKEN 8
+audio.h:AUDIO_CAPTURE_FLAG_JACK 16
+audio.h:AUDIO_CAPTURE_FLAG_MUTED 2
+audio.h:AUDIO_CAPTURE_FLAG_RUNNING 1
+audio.h:AUDIO_CAPTURE_FLAG_STOPPED 4
+audio.h:AUDIO_CAPTURE_LIST 18
+audio.h:AUDIO_CAPTURE_LIST_MAX 16
+audio.h:AUDIO_CAPTURE_OPEN 15
+audio.h:AUDIO_CAPTURE_PER_PROGRAM 2
+audio.h:AUDIO_CAPTURE_RATE_MAX 48000
+audio.h:AUDIO_CAPTURE_RATE_MIN 8000
+audio.h:AUDIO_CAPTURE_READ 16
+audio.h:AUDIO_CAPTURE_RECENT_MS 3000
+audio.h:AUDIO_CAPTURE_STATUS 17
+audio.h:AUDIO_CAPTURE_STOP 19
+audio.h:AUDIO_CAPTURE_STREAMS_MAX 8
+audio.h:AUDIO_MIC_ACCESS_ALLOWED 1
+audio.h:AUDIO_MIC_ACCESS_ASKING 4
+audio.h:AUDIO_MIC_ACCESS_DENIED 2
+audio.h:AUDIO_MIC_ACCESS_NOT_ASKED 3
+audio.h:AUDIO_MIC_ACCESS_QUIET 5
+audio.h:AUDIO_MIC_ACCESS_REFUSED 6
+audio.h:AUDIO_MIC_ALLOW 1
+audio.h:AUDIO_MIC_ANSWER 24
+audio.h:AUDIO_MIC_APPS 25
+audio.h:AUDIO_MIC_APPS_MAX 64
+audio.h:AUDIO_MIC_APPS_PER_ACCOUNT 16
+audio.h:AUDIO_MIC_APP_ALLOWED 1
+audio.h:AUDIO_MIC_APP_IN_USE 2
+audio.h:AUDIO_MIC_ASK 22
+audio.h:AUDIO_MIC_ASK_BUDGET 3
+audio.h:AUDIO_MIC_ASK_QUIET_MS 30000
+audio.h:AUDIO_MIC_ASK_WAIT_MS 120000
+audio.h:AUDIO_MIC_BROKEN 16
+audio.h:AUDIO_MIC_DENY 0
+audio.h:AUDIO_MIC_INFO 20
+audio.h:AUDIO_MIC_IN_USE 8
+audio.h:AUDIO_MIC_JACK 4
+audio.h:AUDIO_MIC_MUTE 21
+audio.h:AUDIO_MIC_MUTED 2
+audio.h:AUDIO_MIC_NOT_NOW 2
+audio.h:AUDIO_MIC_PRESENT 1
+audio.h:AUDIO_MIC_QUESTIONS 23
+audio.h:AUDIO_MIC_QUESTIONS_MAX 8
+audio.h:AUDIO_MIC_QUESTIONS_PER_ACCOUNT 2
+audio.h:AUDIO_MIC_QUESTION_WAITING 1
+audio.h:AUDIO_MIC_SET 26
+audio.h:AUDIO_MIC_SHOW 28
+audio.h:AUDIO_MIC_SUBJECT_MAX 48
+audio.h:AUDIO_OP_END 29
+audio.h:AUDIO_READ_WAIT 1
+audio.h:AUDIO_REPORT 27
+audio.h:AUDIO_REPORT_MAX 65536
+audio.h:alignof(struct audio_capture_config) 4
+audio.h:alignof(struct audio_capture_entry) 8
+audio.h:alignof(struct audio_capture_status) 8
+audio.h:alignof(struct audio_mic_app) 8
+audio.h:alignof(struct audio_mic_info) 8
+audio.h:alignof(struct audio_mic_question) 8
+audio.h:offsetof(struct audio_capture_config, buffer_ms) 4
+audio.h:offsetof(struct audio_capture_config, channels) 0
+audio.h:offsetof(struct audio_capture_config, flags) 8
+audio.h:offsetof(struct audio_capture_config, rate) 12
+audio.h:offsetof(struct audio_capture_config, reserved) 16
+audio.h:offsetof(struct audio_capture_entry, name) 24
+audio.h:offsetof(struct audio_capture_entry, pid) 0
+audio.h:offsetof(struct audio_capture_entry, since_ns) 16
+audio.h:offsetof(struct audio_capture_entry, streams) 12
+audio.h:offsetof(struct audio_capture_entry, subject) 64
+audio.h:offsetof(struct audio_capture_entry, uid) 8
+audio.h:offsetof(struct audio_capture_status, buffer_frames) 36
+audio.h:offsetof(struct audio_capture_status, captured_frames) 0
+audio.h:offsetof(struct audio_capture_status, channels) 44
+audio.h:offsetof(struct audio_capture_status, flags) 40
+audio.h:offsetof(struct audio_capture_status, lost_frames) 16
+audio.h:offsetof(struct audio_capture_status, peak) 52
+audio.h:offsetof(struct audio_capture_status, queued_frames) 32
+audio.h:offsetof(struct audio_capture_status, rate) 48
+audio.h:offsetof(struct audio_capture_status, read_frames) 8
+audio.h:offsetof(struct audio_capture_status, reserved) 88
+audio.h:offsetof(struct audio_capture_status, source) 56
+audio.h:offsetof(struct audio_capture_status, time_ns) 24
+audio.h:offsetof(struct audio_mic_app, flags) 4
+audio.h:offsetof(struct audio_mic_app, reserved) 8
+audio.h:offsetof(struct audio_mic_app, subject) 16
+audio.h:offsetof(struct audio_mic_app, uid) 0
+audio.h:offsetof(struct audio_mic_info, access) 4
+audio.h:offsetof(struct audio_mic_info, flags) 0
+audio.h:offsetof(struct audio_mic_info, last_ns) 200
+audio.h:offsetof(struct audio_mic_info, opened) 192
+audio.h:offsetof(struct audio_mic_info, quiet_ms) 12
+audio.h:offsetof(struct audio_mic_info, reserved) 196
+audio.h:offsetof(struct audio_mic_info, rule) 96
+audio.h:offsetof(struct audio_mic_info, source) 16
+audio.h:offsetof(struct audio_mic_info, streams) 8
+audio.h:offsetof(struct audio_mic_info, subject) 48
+audio.h:offsetof(struct audio_mic_question, asked_ns) 16
+audio.h:offsetof(struct audio_mic_question, id) 0
+audio.h:offsetof(struct audio_mic_question, pid) 8
+audio.h:offsetof(struct audio_mic_question, program) 80
+audio.h:offsetof(struct audio_mic_question, reserved) 28
+audio.h:offsetof(struct audio_mic_question, state) 24
+audio.h:offsetof(struct audio_mic_question, subject) 32
+audio.h:offsetof(struct audio_mic_question, uid) 4
+audio.h:sizeof(struct audio_capture_config) 32
+audio.h:sizeof(struct audio_capture_entry) 112
+audio.h:sizeof(struct audio_capture_status) 112
+audio.h:sizeof(struct audio_mic_app) 64
+audio.h:sizeof(struct audio_mic_info) 208
+audio.h:sizeof(struct audio_mic_question) 120
+audio.h:type(struct audio_capture_config, buffer_ms) 4228560087959233995
+audio.h:type(struct audio_capture_config, channels) 4228560087959233995
+audio.h:type(struct audio_capture_config, flags) 4228560087959233995
+audio.h:type(struct audio_capture_config, rate) 4228560087959233995
+audio.h:type(struct audio_capture_config, reserved) 4643883675340363303
+audio.h:type(struct audio_capture_entry, name) 8289414648450265249
+audio.h:type(struct audio_capture_entry, pid) 5613958682276620083
+audio.h:type(struct audio_capture_entry, since_ns) 2930216532891176188
+audio.h:type(struct audio_capture_entry, streams) 4228560087959233995
+audio.h:type(struct audio_capture_entry, subject) 8297014472822945881
+audio.h:type(struct audio_capture_entry, uid) 4228560087959233995
+audio.h:type(struct audio_capture_status, buffer_frames) 4228560087959233995
+audio.h:type(struct audio_capture_status, captured_frames) 2930216532891176188
+audio.h:type(struct audio_capture_status, channels) 4228560087959233995
+audio.h:type(struct audio_capture_status, flags) 4228560087959233995
+audio.h:type(struct audio_capture_status, lost_frames) 2930216532891176188
+audio.h:type(struct audio_capture_status, peak) 4228560087959233995
+audio.h:type(struct audio_capture_status, queued_frames) 4228560087959233995
+audio.h:type(struct audio_capture_status, rate) 4228560087959233995
+audio.h:type(struct audio_capture_status, read_frames) 2930216532891176188
+audio.h:type(struct audio_capture_status, reserved) 4645788029480046305
+audio.h:type(struct audio_capture_status, source) 5166505856526543690
+audio.h:type(struct audio_capture_status, time_ns) 2930216532891176188
+audio.h:type(struct audio_info, bits) 2856468399610700180
+audio.h:type(struct audio_info, buffer_bytes) 4228560087959233995
+audio.h:type(struct audio_info, channels) 2856468399610700180
+audio.h:type(struct audio_info, flags) 4228560087959233995
+audio.h:type(struct audio_info, name) 8297014472822945881
+audio.h:type(struct audio_info, output) 5166505856526543690
+audio.h:type(struct audio_info, played_bytes) 2930216532891176188
+audio.h:type(struct audio_info, queued_bytes) 4228560087959233995
+audio.h:type(struct audio_info, reserved) 4650568706038561608
+audio.h:type(struct audio_info, sample_rate) 4228560087959233995
+audio.h:type(struct audio_info, volume) 4228560087959233995
+audio.h:type(struct audio_info, volume_steps) 4228560087959233995
+audio.h:type(struct audio_mic_app, flags) 4228560087959233995
+audio.h:type(struct audio_mic_app, reserved) 2930216532891176188
+audio.h:type(struct audio_mic_app, subject) 8297014472822945881
+audio.h:type(struct audio_mic_app, uid) 4228560087959233995
+audio.h:type(struct audio_mic_info, access) 4228560087959233995
+audio.h:type(struct audio_mic_info, flags) 4228560087959233995
+audio.h:type(struct audio_mic_info, last_ns) 2930216532891176188
+audio.h:type(struct audio_mic_info, opened) 4228560087959233995
+audio.h:type(struct audio_mic_info, quiet_ms) 4228560087959233995
+audio.h:type(struct audio_mic_info, reserved) 4228560087959233995
+audio.h:type(struct audio_mic_info, rule) 2192606180170627464
+audio.h:type(struct audio_mic_info, source) 5166505856526543690
+audio.h:type(struct audio_mic_info, streams) 4228560087959233995
+audio.h:type(struct audio_mic_info, subject) 8297014472822945881
+audio.h:type(struct audio_mic_question, asked_ns) 2930216532891176188
+audio.h:type(struct audio_mic_question, id) 4228560087959233995
+audio.h:type(struct audio_mic_question, pid) 5613958682276620083
+audio.h:type(struct audio_mic_question, program) 8289414648450265249
+audio.h:type(struct audio_mic_question, reserved) 4228560087959233995
+audio.h:type(struct audio_mic_question, state) 4228560087959233995
+audio.h:type(struct audio_mic_question, subject) 8297014472822945881
+audio.h:type(struct audio_mic_question, uid) 4228560087959233995
+audio.h:type(struct audio_program, flags) 4228560087959233995
+audio.h:type(struct audio_program, name) 8289414648450265249
+audio.h:type(struct audio_program, pid) 5613958682276620083
+audio.h:type(struct audio_program, reserved) 4228560087959233995
+audio.h:type(struct audio_program, streams) 4228560087959233995
+audio.h:type(struct audio_program, volume) 4228560087959233995
+audio.h:type(struct audio_stream_config, buffer_ms) 4228560087959233995
+audio.h:type(struct audio_stream_config, channels) 4228560087959233995
+audio.h:type(struct audio_stream_config, flags) 4228560087959233995
+audio.h:type(struct audio_stream_config, format) 4228560087959233995
+audio.h:type(struct audio_stream_config, rate) 4228560087959233995
+audio.h:type(struct audio_stream_config, reserved) 4649728679154797629
+audio.h:type(struct audio_stream_config, volume) 4228560087959233995
+audio.h:type(struct audio_stream_status, buffer_frames) 4228560087959233995
+audio.h:type(struct audio_stream_status, dropped_frames) 2930216532891176188
+audio.h:type(struct audio_stream_status, flags) 4228560087959233995
+audio.h:type(struct audio_stream_status, latency_ns) 2930216532891176188
+audio.h:type(struct audio_stream_status, played_frames) 2930216532891176188
+audio.h:type(struct audio_stream_status, queued_frames) 4228560087959233995
+audio.h:type(struct audio_stream_status, rate) 4228560087959233995
+audio.h:type(struct audio_stream_status, reserved) 4646698425108015788
+audio.h:type(struct audio_stream_status, room_frames) 4228560087959233995
+audio.h:type(struct audio_stream_status, time_ns) 2930216532891176188
+audio.h:type(struct audio_stream_status, underruns) 4228560087959233995
+audio.h:type(struct audio_stream_status, volume) 4228560087959233995
+audio.h:type(struct audio_stream_status, written_frames) 2930216532891176188
+camera.h:CAMERA_ACCESS_ALLOWED 1
+camera.h:CAMERA_ACCESS_ASKING 4
+camera.h:CAMERA_ACCESS_DENIED 2
+camera.h:CAMERA_ACCESS_NOT_ASKED 3
+camera.h:CAMERA_ACCESS_QUIET 5
+camera.h:CAMERA_ACCESS_REFUSED 6
+camera.h:CAMERA_ALLOW 1
+camera.h:CAMERA_ANSWER 10
+camera.h:CAMERA_APPS 11
+camera.h:CAMERA_APPS_MAX 64
+camera.h:CAMERA_APPS_PER_ACCOUNT 16
+camera.h:CAMERA_APP_ALLOWED 1
+camera.h:CAMERA_APP_IN_USE 2
+camera.h:CAMERA_ASK 8
+camera.h:CAMERA_ASK_BUDGET 3
+camera.h:CAMERA_ASK_QUIET_MS 30000
+camera.h:CAMERA_ASK_WAIT_MS 120000
+camera.h:CAMERA_BROKEN 8
+camera.h:CAMERA_BUFFER 2
+camera.h:CAMERA_DENY 0
+camera.h:CAMERA_FORMATS_KNOWN 7
+camera.h:CAMERA_FORMAT_MJPEG 4
+camera.h:CAMERA_FORMAT_NV12 2
+camera.h:CAMERA_FORMAT_YUY2 1
+camera.h:CAMERA_FRAME 3
+camera.h:CAMERA_FRAME_MAX_BYTES 8388608
+camera.h:CAMERA_FRAME_WAIT_MAX_MS 5000
+camera.h:CAMERA_HEIGHT_MAX 4096
+camera.h:CAMERA_INFO 0
+camera.h:CAMERA_IN_USE 2
+camera.h:CAMERA_LIST 5
+camera.h:CAMERA_LIST_MAX 8
+camera.h:CAMERA_NOT_NOW 2
+camera.h:CAMERA_OFF 4
+camera.h:CAMERA_OPEN 1
+camera.h:CAMERA_OP_END 15
+camera.h:CAMERA_PRESENT 1
+camera.h:CAMERA_QUESTIONS 9
+camera.h:CAMERA_QUESTIONS_MAX 8
+camera.h:CAMERA_QUESTIONS_PER_ACCOUNT 2
+camera.h:CAMERA_QUESTION_WAITING 1
+camera.h:CAMERA_RECENT_MS 3000
+camera.h:CAMERA_REPORT 14
+camera.h:CAMERA_REPORT_MAX 65536
+camera.h:CAMERA_SET 12
+camera.h:CAMERA_SHOW 13
+camera.h:CAMERA_SHUTTER 16
+camera.h:CAMERA_SLOTS 3
+camera.h:CAMERA_STATUS 4
+camera.h:CAMERA_STOP 6
+camera.h:CAMERA_STREAM_BROKEN 4
+camera.h:CAMERA_STREAM_GONE 8
+camera.h:CAMERA_STREAM_RUNNING 1
+camera.h:CAMERA_STREAM_STOPPED 2
+camera.h:CAMERA_SUBJECT_MAX 48
+camera.h:CAMERA_SWITCH 7
+camera.h:CAMERA_SWITCH_UNREAD 32
+camera.h:CAMERA_WIDTH_MAX 4096
+camera.h:alignof(struct camera_app) 8
+camera.h:alignof(struct camera_config) 4
+camera.h:alignof(struct camera_entry) 8
+camera.h:alignof(struct camera_frame) 8
+camera.h:alignof(struct camera_info) 8
+camera.h:alignof(struct camera_question) 8
+camera.h:alignof(struct camera_status) 8
+camera.h:offsetof(struct camera_app, flags) 4
+camera.h:offsetof(struct camera_app, reserved) 8
+camera.h:offsetof(struct camera_app, subject) 16
+camera.h:offsetof(struct camera_app, uid) 0
+camera.h:offsetof(struct camera_config, flags) 16
+camera.h:offsetof(struct camera_config, formats) 12
+camera.h:offsetof(struct camera_config, fps) 8
+camera.h:offsetof(struct camera_config, height) 4
+camera.h:offsetof(struct camera_config, reserved) 20
+camera.h:offsetof(struct camera_config, width) 0
+camera.h:offsetof(struct camera_entry, name) 24
+camera.h:offsetof(struct camera_entry, pid) 0
+camera.h:offsetof(struct camera_entry, since_ns) 16
+camera.h:offsetof(struct camera_entry, streams) 12
+camera.h:offsetof(struct camera_entry, subject) 64
+camera.h:offsetof(struct camera_entry, uid) 8
+camera.h:offsetof(struct camera_frame, bytes) 24
+camera.h:offsetof(struct camera_frame, format) 28
+camera.h:offsetof(struct camera_frame, height) 36
+camera.h:offsetof(struct camera_frame, offset) 20
+camera.h:offsetof(struct camera_frame, reserved) 48
+camera.h:offsetof(struct camera_frame, sequence) 0
+camera.h:offsetof(struct camera_frame, skipped) 44
+camera.h:offsetof(struct camera_frame, slot) 16
+camera.h:offsetof(struct camera_frame, stride) 40
+camera.h:offsetof(struct camera_frame, time_ns) 8
+camera.h:offsetof(struct camera_frame, width) 32
+camera.h:offsetof(struct camera_info, access) 4
+camera.h:offsetof(struct camera_info, device) 16
+camera.h:offsetof(struct camera_info, flags) 0
+camera.h:offsetof(struct camera_info, last_ns) 256
+camera.h:offsetof(struct camera_info, opened) 248
+camera.h:offsetof(struct camera_info, product) 254
+camera.h:offsetof(struct camera_info, quiet_ms) 12
+camera.h:offsetof(struct camera_info, rule) 112
+camera.h:offsetof(struct camera_info, streams) 8
+camera.h:offsetof(struct camera_info, subject) 64
+camera.h:offsetof(struct camera_info, user) 208
+camera.h:offsetof(struct camera_info, vendor) 252
+camera.h:offsetof(struct camera_question, asked_ns) 16
+camera.h:offsetof(struct camera_question, id) 0
+camera.h:offsetof(struct camera_question, pid) 8
+camera.h:offsetof(struct camera_question, program) 80
+camera.h:offsetof(struct camera_question, reserved) 28
+camera.h:offsetof(struct camera_question, state) 24
+camera.h:offsetof(struct camera_question, subject) 32
+camera.h:offsetof(struct camera_question, uid) 4
+camera.h:offsetof(struct camera_status, damaged) 24
+camera.h:offsetof(struct camera_status, device) 72
+camera.h:offsetof(struct camera_status, flags) 40
+camera.h:offsetof(struct camera_status, format) 44
+camera.h:offsetof(struct camera_status, fps_x100) 60
+camera.h:offsetof(struct camera_status, frames) 0
+camera.h:offsetof(struct camera_status, given) 8
+camera.h:offsetof(struct camera_status, height) 52
+camera.h:offsetof(struct camera_status, interval_100ns) 56
+camera.h:offsetof(struct camera_status, reserved) 120
+camera.h:offsetof(struct camera_status, skipped) 16
+camera.h:offsetof(struct camera_status, slot_bytes) 64
+camera.h:offsetof(struct camera_status, slots) 68
+camera.h:offsetof(struct camera_status, time_ns) 32
+camera.h:offsetof(struct camera_status, width) 48
+camera.h:sizeof(struct camera_app) 64
+camera.h:sizeof(struct camera_config) 32
+camera.h:sizeof(struct camera_entry) 112
+camera.h:sizeof(struct camera_frame) 64
+camera.h:sizeof(struct camera_info) 264
+camera.h:sizeof(struct camera_question) 120
+camera.h:sizeof(struct camera_status) 144
+camera.h:type(struct camera_app, flags) 4228560087959233995
+camera.h:type(struct camera_app, reserved) 2930216532891176188
+camera.h:type(struct camera_app, subject) 8297014472822945881
+camera.h:type(struct camera_app, uid) 4228560087959233995
+camera.h:type(struct camera_config, flags) 4228560087959233995
+camera.h:type(struct camera_config, formats) 4228560087959233995
+camera.h:type(struct camera_config, fps) 4228560087959233995
+camera.h:type(struct camera_config, height) 4228560087959233995
+camera.h:type(struct camera_config, reserved) 4650568706038561608
+camera.h:type(struct camera_config, width) 4228560087959233995
+camera.h:type(struct camera_entry, name) 8289414648450265249
+camera.h:type(struct camera_entry, pid) 5613958682276620083
+camera.h:type(struct camera_entry, since_ns) 2930216532891176188
+camera.h:type(struct camera_entry, streams) 4228560087959233995
+camera.h:type(struct camera_entry, subject) 8297014472822945881
+camera.h:type(struct camera_entry, uid) 4228560087959233995
+camera.h:type(struct camera_frame, bytes) 4228560087959233995
+camera.h:type(struct camera_frame, format) 4228560087959233995
+camera.h:type(struct camera_frame, height) 4228560087959233995
+camera.h:type(struct camera_frame, offset) 4228560087959233995
+camera.h:type(struct camera_frame, reserved) 4643883675340363303
+camera.h:type(struct camera_frame, sequence) 2930216532891176188
+camera.h:type(struct camera_frame, skipped) 4228560087959233995
+camera.h:type(struct camera_frame, slot) 4228560087959233995
+camera.h:type(struct camera_frame, stride) 4228560087959233995
+camera.h:type(struct camera_frame, time_ns) 2930216532891176188
+camera.h:type(struct camera_frame, width) 4228560087959233995
+camera.h:type(struct camera_info, access) 4228560087959233995
+camera.h:type(struct camera_info, device) 8297014472822945881
+camera.h:type(struct camera_info, flags) 4228560087959233995
+camera.h:type(struct camera_info, last_ns) 2930216532891176188
+camera.h:type(struct camera_info, opened) 4228560087959233995
+camera.h:type(struct camera_info, product) 2856468399610700180
+camera.h:type(struct camera_info, quiet_ms) 4228560087959233995
+camera.h:type(struct camera_info, rule) 2192606180170627464
+camera.h:type(struct camera_info, streams) 4228560087959233995
+camera.h:type(struct camera_info, subject) 8297014472822945881
+camera.h:type(struct camera_info, user) 8289414648450265249
+camera.h:type(struct camera_info, vendor) 2856468399610700180
+camera.h:type(struct camera_question, asked_ns) 2930216532891176188
+camera.h:type(struct camera_question, id) 4228560087959233995
+camera.h:type(struct camera_question, pid) 5613958682276620083
+camera.h:type(struct camera_question, program) 8289414648450265249
+camera.h:type(struct camera_question, reserved) 4228560087959233995
+camera.h:type(struct camera_question, state) 4228560087959233995
+camera.h:type(struct camera_question, subject) 8297014472822945881
+camera.h:type(struct camera_question, uid) 4228560087959233995
+camera.h:type(struct camera_status, damaged) 2930216532891176188
+camera.h:type(struct camera_status, device) 8297014472822945881
+camera.h:type(struct camera_status, flags) 4228560087959233995
+camera.h:type(struct camera_status, format) 4228560087959233995
+camera.h:type(struct camera_status, fps_x100) 4228560087959233995
+camera.h:type(struct camera_status, frames) 2930216532891176188
+camera.h:type(struct camera_status, given) 2930216532891176188
+camera.h:type(struct camera_status, height) 4228560087959233995
+camera.h:type(struct camera_status, interval_100ns) 4228560087959233995
+camera.h:type(struct camera_status, reserved) 4645788029480046305
+camera.h:type(struct camera_status, skipped) 2930216532891176188
+camera.h:type(struct camera_status, slot_bytes) 4228560087959233995
+camera.h:type(struct camera_status, slots) 4228560087959233995
+camera.h:type(struct camera_status, time_ns) 2930216532891176188
+camera.h:type(struct camera_status, width) 4228560087959233995
+clipboard.h:CLIPBOARD_ITEM_LIMIT 67108864
+clipboard.h:CLIPBOARD_TOTAL_LIMIT 134217728
+clipboard.h:type(struct clipboard_info, flags) 4228560087959233995
+clipboard.h:type(struct clipboard_info, formats) 4228560087959233995
+clipboard.h:type(struct clipboard_info, owner_pid) 5613958682276620083
+clipboard.h:type(struct clipboard_info, owner_uid) 4228560087959233995
+clipboard.h:type(struct clipboard_info, reserved) 4228560087959233995
+clipboard.h:type(struct clipboard_info, sequence) 2930216532891176188
+clipboard.h:type(struct clipboard_info, size) 5527804037237625830
+clipboard.h:type(struct clipboard_item, data) 2930216532891176188
+clipboard.h:type(struct clipboard_item, format) 4228560087959233995
+clipboard.h:type(struct clipboard_item, reserved) 4228560087959233995
+clipboard.h:type(struct clipboard_item, size) 2930216532891176188
+clock.h:type(struct clock_zone, flags) 4228560087959233995
+clock.h:type(struct clock_zone, name) 8297014472822945881
+clock.h:type(struct clock_zone, offset_minutes) 3143511548502526014
+clock.h:type(struct clock_zone, reserved) 2930216532891176188
+display.h:type(struct display_frame, height) 4228560087959233995
+display.h:type(struct display_frame, pixels) 848325426962464800
+display.h:type(struct display_frame, reserved) 4228560087959233995
+display.h:type(struct display_frame, stride) 4228560087959233995
+display.h:type(struct display_frame, width) 4228560087959233995
+display.h:type(struct display_info, format) 4228560087959233995
+display.h:type(struct display_info, height) 4228560087959233995
+display.h:type(struct display_info, refresh_mhz) 4228560087959233995
+display.h:type(struct display_info, width) 4228560087959233995
+display.h:type(struct display_rect, h) 3143511548502526014
+display.h:type(struct display_rect, w) 3143511548502526014
+display.h:type(struct display_rect, x) 3143511548502526014
+display.h:type(struct display_rect, y) 3143511548502526014
+errno.h:EDQUOT 122
+errno.h:ENOTREADY 141
+errno.h:ENOTTY 25
+file.h:FILE_BENEATH_CHMOD 10
+file.h:FILE_BENEATH_DETAILS 11
+file.h:FILE_BENEATH_MKDIR 3
+file.h:FILE_BENEATH_OPEN 1
+file.h:FILE_BENEATH_READLINK 9
+file.h:FILE_BENEATH_RENAME 6
+file.h:FILE_BENEATH_REPLACE 7
+file.h:FILE_BENEATH_RMDIR 5
+file.h:FILE_BENEATH_STAT 2
+file.h:FILE_BENEATH_SYMLINK 8
+file.h:FILE_BENEATH_UNLINK 4
+file.h:FILE_FROM_MEDIA 512
+file.h:FILE_LOCK_OFFSET_MAX 9223372036854775807
+file.h:FILE_LOCK_PROCESS 1
+file.h:FILE_NO_LINKS 1024
+file.h:FILE_OPEN_FLAGS 2047
+file.h:FILE_REPLACE_EXPECT 2
+file.h:FILE_REPLACE_KNOWN 3
+file.h:FILE_REPLACE_NOFOLLOW 1
+file.h:FILE_SAME_AS 2048
+file.h:FILE_TIMES_FGET 1
+file.h:FILE_TIMES_FSET 3
+file.h:FILE_TIMES_FSTAT 5
+file.h:FILE_TIMES_GET 0
+file.h:FILE_TIMES_NOFOLLOW 1
+file.h:FILE_TIMES_SET 2
+file.h:FILE_TIMES_STAT 4
+file.h:FILE_TIME_ACCESSED 1
+file.h:FILE_TIME_CHANGED 4
+file.h:FILE_TIME_CREATED 8
+file.h:FILE_TIME_MODIFIED 2
+file.h:FILE_TIME_NOW 1073741823
+file.h:FILE_TIME_OMIT 1073741822
+file.h:FILE_UNNAMED 256
+file.h:alignof(struct file_details) 8
+file.h:alignof(struct file_replace_expect) 8
+file.h:alignof(struct file_times) 8
+file.h:offsetof(struct file_details, info) 0
+file.h:offsetof(struct file_details, times) 48
+file.h:offsetof(struct file_replace_expect, modified) 8
+file.h:offsetof(struct file_replace_expect, modified_ns) 16
+file.h:offsetof(struct file_replace_expect, reserved) 20
+file.h:offsetof(struct file_replace_expect, size) 0
+file.h:offsetof(struct file_times, accessed) 0
+file.h:offsetof(struct file_times, accessed_ns) 32
+file.h:offsetof(struct file_times, changed) 16
+file.h:offsetof(struct file_times, changed_ns) 40
+file.h:offsetof(struct file_times, created) 24
+file.h:offsetof(struct file_times, created_ns) 44
+file.h:offsetof(struct file_times, kept) 48
+file.h:offsetof(struct file_times, modified) 8
+file.h:offsetof(struct file_times, modified_ns) 36
+file.h:offsetof(struct file_times, reserved) 52
+file.h:sizeof(struct file_details) 104
+file.h:sizeof(struct file_replace_expect) 24
+file.h:sizeof(struct file_times) 56
+file.h:type(struct file_details, info) 7176625116486757999
+file.h:type(struct file_details, times) 1218349603616056035
+file.h:type(struct file_entry, attributes) 4228560087959233995
+file.h:type(struct file_entry, gid) 4228560087959233995
+file.h:type(struct file_entry, mode) 4228560087959233995
+file.h:type(struct file_entry, modified) 5613958682276620083
+file.h:type(struct file_entry, name) 1936117769192265618
+file.h:type(struct file_entry, reserved) 4228560087959233995
+file.h:type(struct file_entry, size) 2930216532891176188
+file.h:type(struct file_entry, type) 4228560087959233995
+file.h:type(struct file_entry, uid) 4228560087959233995
+file.h:type(struct file_info, attributes) 4228560087959233995
+file.h:type(struct file_info, created) 5613958682276620083
+file.h:type(struct file_info, gid) 4228560087959233995
+file.h:type(struct file_info, links) 4228560087959233995
+file.h:type(struct file_info, mode) 4228560087959233995
+file.h:type(struct file_info, modified) 5613958682276620083
+file.h:type(struct file_info, size) 2930216532891176188
+file.h:type(struct file_info, type) 4228560087959233995
+file.h:type(struct file_info, uid) 4228560087959233995
+file.h:type(struct file_lock, length) 2930216532891176188
+file.h:type(struct file_lock, pid) 5613958682276620083
+file.h:type(struct file_lock, reserved) 4228560087959233995
+file.h:type(struct file_lock, start) 2930216532891176188
+file.h:type(struct file_lock, type) 4228560087959233995
+file.h:type(struct file_replace_expect, modified) 5613958682276620083
+file.h:type(struct file_replace_expect, modified_ns) 4228560087959233995
+file.h:type(struct file_replace_expect, reserved) 4228560087959233995
+file.h:type(struct file_replace_expect, size) 2930216532891176188
+file.h:type(struct file_times, accessed) 5613958682276620083
+file.h:type(struct file_times, accessed_ns) 4228560087959233995
+file.h:type(struct file_times, changed) 5613958682276620083
+file.h:type(struct file_times, changed_ns) 4228560087959233995
+file.h:type(struct file_times, created) 5613958682276620083
+file.h:type(struct file_times, created_ns) 4228560087959233995
+file.h:type(struct file_times, kept) 4228560087959233995
+file.h:type(struct file_times, modified) 5613958682276620083
+file.h:type(struct file_times, modified_ns) 4228560087959233995
+file.h:type(struct file_times, reserved) 4228560087959233995
+file.h:type(struct fs_info, block_size) 4228560087959233995
+file.h:type(struct fs_info, device) 6361241788491730656
+file.h:type(struct fs_info, free_bytes) 2930216532891176188
+file.h:type(struct fs_info, label) 5166505856526543690
+file.h:type(struct fs_info, read_only) 4228560087959233995
+file.h:type(struct fs_info, total_bytes) 2930216532891176188
+file.h:type(struct fs_info, type) 6361241788491730656
+input.h:INPUT_CONFIG_EXPLAIN 4
+input.h:INPUT_CONFIG_GET_OWNER 3
+input.h:INPUT_EXPLAIN_CONFIGURE 3
+input.h:INPUT_EXPLAIN_OPEN 1
+input.h:INPUT_EXPLAIN_OPEN_SECURE 2
+input.h:INPUT_EXPLAIN_SET_LAYOUT 4
+input.h:INPUT_EXPLAIN_TEXT_MAX 160
+input.h:INPUT_EXPLAIN_VERSION 1
+input.h:INPUT_OPEN_MEDIA_KEYS 2
+input.h:INPUT_OWNER_BARRED 8
+input.h:INPUT_OWNER_GRAB 1
+input.h:INPUT_OWNER_HOLD 4
+input.h:INPUT_OWNER_NAME_MAX 64
+input.h:INPUT_OWNER_SECURE 2
+input.h:INPUT_OWNER_VERSION 1
+input.h:INPUT_REASON_ALLOWED 0
+input.h:INPUT_REASON_BARRED 2
+input.h:INPUT_REASON_NOBODY_LOGGED_IN 6
+input.h:INPUT_REASON_NOT_FOREGROUND 1
+input.h:INPUT_REASON_NOT_SECURE_SCREEN 3
+input.h:INPUT_REASON_OTHER_ACCOUNT 7
+input.h:INPUT_REASON_SECURE_OR_LOCKED 5
+input.h:INPUT_REASON_TAKEN 4
+input.h:INPUT_REPEAT_CHANGE_BURST 4
+input.h:INPUT_REPEAT_CHANGE_REFILL_MS 1000
+input.h:KEY_CODE_END 113
+input.h:KEY_MEDIA_NEXT 107
+input.h:KEY_MEDIA_PLAY_PAUSE 106
+input.h:KEY_MEDIA_PREVIOUS 108
+input.h:KEY_MEDIA_STOP 109
+input.h:KEY_VOLUME_DOWN 112
+input.h:KEY_VOLUME_MUTE 110
+input.h:KEY_VOLUME_UP 111
+input.h:alignof(struct input_explain) 4
+input.h:alignof(struct input_owner) 8
+input.h:offsetof(struct input_explain, question) 8
+input.h:offsetof(struct input_explain, reason) 20
+input.h:offsetof(struct input_explain, reserved) 12
+input.h:offsetof(struct input_explain, result) 16
+input.h:offsetof(struct input_explain, size) 4
+input.h:offsetof(struct input_explain, text) 24
+input.h:offsetof(struct input_explain, version) 0
+input.h:offsetof(struct input_owner, agent) 12
+input.h:offsetof(struct input_owner, barred_pid) 24
+input.h:offsetof(struct input_owner, console_dropped) 32
+input.h:offsetof(struct input_owner, flags) 8
+input.h:offsetof(struct input_owner, name) 40
+input.h:offsetof(struct input_owner, pid) 16
+input.h:offsetof(struct input_owner, size) 4
+input.h:offsetof(struct input_owner, version) 0
+input.h:sizeof(struct input_explain) 184
+input.h:sizeof(struct input_owner) 104
+input.h:type(struct input_config, flags) 4228560087959233995
+input.h:type(struct input_config, pointer_speed) 4228560087959233995
+input.h:type(struct input_config, repeat_delay_ms) 2856468399610700180
+input.h:type(struct input_config, repeat_rate) 2856468399610700180
+input.h:type(struct input_config, reserved) 4228560087959233995
+input.h:type(struct input_event, accent) 4228560087959233995
+input.h:type(struct input_event, action) 2856468399610700180
+input.h:type(struct input_event, buttons) 4228560087959233995
+input.h:type(struct input_event, changed) 4228560087959233995
+input.h:type(struct input_event, codepoint) 4228560087959233995
+input.h:type(struct input_event, dx) 3143511548502526014
+input.h:type(struct input_event, dy) 3143511548502526014
+input.h:type(struct input_event, hwheel) 3143511548502526014
+input.h:type(struct input_event, key) 2856468399610700180
+input.h:type(struct input_event, modifiers) 2856468399610700180
+input.h:type(struct input_event, time_ms) 2930216532891176188
+input.h:type(struct input_event, type) 2856468399610700180
+input.h:type(struct input_event, wheel) 3143511548502526014
+input.h:type(struct input_event, x) 3143511548502526014
+input.h:type(struct input_event, y) 3143511548502526014
+input.h:type(struct input_explain, question) 4228560087959233995
+input.h:type(struct input_explain, reason) 4228560087959233995
+input.h:type(struct input_explain, reserved) 4228560087959233995
+input.h:type(struct input_explain, result) 3143511548502526014
+input.h:type(struct input_explain, size) 4228560087959233995
+input.h:type(struct input_explain, text) 7921906454666490366
+input.h:type(struct input_explain, version) 4228560087959233995
+input.h:type(struct input_owner, agent) 4228560087959233995
+input.h:type(struct input_owner, barred_pid) 5613958682276620083
+input.h:type(struct input_owner, console_dropped) 2930216532891176188
+input.h:type(struct input_owner, flags) 4228560087959233995
+input.h:type(struct input_owner, name) 7006638621408375791
+input.h:type(struct input_owner, pid) 5613958682276620083
+input.h:type(struct input_owner, size) 4228560087959233995
+input.h:type(struct input_owner, version) 4228560087959233995
+input.h:type(struct input_state, buttons) 4228560087959233995
+input.h:type(struct input_state, devices) 4228560087959233995
+input.h:type(struct input_state, dropped_events) 2930216532891176188
+input.h:type(struct input_state, grabbed) 4228560087959233995
+input.h:type(struct input_state, key_events) 2930216532891176188
+input.h:type(struct input_state, keys_down) 5525899683097942828
+input.h:type(struct input_state, layout) 6361241788491730656
+input.h:type(struct input_state, modifiers) 4228560087959233995
+input.h:type(struct input_state, pointer_events) 2930216532891176188
+input.h:type(struct input_state, screen_height) 4228560087959233995
+input.h:type(struct input_state, screen_width) 4228560087959233995
+input.h:type(struct input_state, x) 3143511548502526014
+input.h:type(struct input_state, y) 3143511548502526014
+log.h:LOG_PATH_MAX 256
+log.h:LOG_PREVIOUS_PATH 3
+log.h:type(struct log_record, group) 5613958682276620083
+log.h:type(struct log_record, level) 8770437006160779238
+log.h:type(struct log_record, name) 5166505856526543690
+log.h:type(struct log_record, pid) 5613958682276620083
+log.h:type(struct log_record, reserved) 6624670985826754953
+log.h:type(struct log_record, sequence) 2930216532891176188
+log.h:type(struct log_record, text) 8021588073564062271
+log.h:type(struct log_record, time_ms) 2930216532891176188
+log.h:type(struct log_record, uid) 4228560087959233995
+memory.h:MEMORY_MAP_FLAGS 63
+memory.h:MEMORY_ON_TOUCH 32
+memory.h:MEMORY_POLICY 6
+memory.h:MEMORY_POLICY_STRICT_GET 0
+memory.h:MEMORY_POLICY_STRICT_SET 1
+memory.h:MEMORY_SHM_SIZE 5
+memory.h:type(struct memory_map_request, address) 2930216532891176188
+memory.h:type(struct memory_map_request, flags) 4228560087959233995
+memory.h:type(struct memory_map_request, handle) 5613958682276620083
+memory.h:type(struct memory_map_request, length) 2930216532891176188
+memory.h:type(struct memory_map_request, offset) 2930216532891176188
+memory.h:type(struct memory_map_request, protection) 4228560087959233995
+net.h:NET_APP_CAP 101
+net.h:NET_APP_CAPPED 4
+net.h:NET_APP_CAP_MIN 4096
+net.h:NET_APP_FIRST 100
+net.h:NET_APP_HOUR_MS 3600000
+net.h:NET_APP_LAST 103
+net.h:NET_APP_NAME_MAX 40
+net.h:NET_APP_OTHERS 2
+net.h:NET_APP_OVER_CAP 8
+net.h:NET_APP_SYSTEM 1
+net.h:NET_APP_SYSTEM_NAME#text 2757528182464703901
+net.h:NET_APP_USAGE 100
+net.h:NET_CONN_LISTEN 2
+net.h:NET_CONN_LIVE 1
+net.h:NET_CONN_LOG 82
+net.h:NET_CONN_LOG2 83
+net.h:NET_CONN_LOG2_WRITE_MAX 2048
+net.h:NET_CONN_LOG_MAX 256
+net.h:NET_CONN_LOOPBACK 8
+net.h:NET_CONN_OTHER_PEERS 32
+net.h:NET_CONN_PEER 16
+net.h:NET_CONN_PEERS_MAX 64
+net.h:NET_CONN_PEERS_UNTRACKED 64
+net.h:NET_CONN_UNCONNECTED 4
+net.h:NET_FW_ALLOW 1
+net.h:NET_FW_APP_NAME_MAX 32
+net.h:NET_FW_BLOCK 2
+net.h:NET_FW_BOTH 3
+net.h:NET_FW_DURATION_MAX 604800
+net.h:NET_FW_EXPLAIN 59
+net.h:NET_FW_EXPLAIN_REPLY 1
+net.h:NET_FW_FORCED 32
+net.h:NET_FW_IN 1
+net.h:NET_FW_NETWORKS 61
+net.h:NET_FW_NETWORKS_MAX 16
+net.h:NET_FW_NETWORK_CURRENT 1
+net.h:NET_FW_NETWORK_MAC_HIDDEN 4
+net.h:NET_FW_NETWORK_PENDING 64
+net.h:NET_FW_NETWORK_SET 60
+net.h:NET_FW_NETWORK_SSID_HIDDEN 8
+net.h:NET_FW_NETWORK_UNKNOWN 16
+net.h:NET_FW_NETWORK_WIRELESS 2
+net.h:NET_FW_OPT_STRICT 3
+net.h:NET_FW_OUT 2
+net.h:NET_FW_PROFILE_ALL 3
+net.h:NET_FW_PROFILE_HOME 1
+net.h:NET_FW_PROFILE_PUBLIC 2
+net.h:NET_FW_PROTO_ANY 0
+net.h:NET_FW_REASON_AGENT 14
+net.h:NET_FW_REASON_ALLOW_RULE 2
+net.h:NET_FW_REASON_APP_NOT_LISTED 11
+net.h:NET_FW_REASON_APP_NO_RULES 10
+net.h:NET_FW_REASON_BLOCK_RULE 1
+net.h:NET_FW_REASON_DEFAULT_IN 3
+net.h:NET_FW_REASON_GUARD 13
+net.h:NET_FW_REASON_OFF 4
+net.h:NET_FW_REASON_PING_OFF 7
+net.h:NET_FW_REASON_PING_ON 8
+net.h:NET_FW_REASON_PING_PUBLIC 6
+net.h:NET_FW_REASON_REPLY 5
+net.h:NET_FW_REASON_STRICT 12
+net.h:NET_FW_REASON_SYSTEM 9
+net.h:NET_FW_REPORT 58
+net.h:NET_FW_REPORT_REDACTED 128
+net.h:NET_FW_REPORT_SIZE_V1 256
+net.h:NET_FW_REPORT_SIZE_V2 584
+net.h:NET_FW_REPORT_VERSION 2
+net.h:NET_FW_RESTORED 256
+net.h:NET_FW_RULE2_TEXT_MAX 128
+net.h:NET_FW_RULES2_MAX 256
+net.h:NET_FW_RULE_ADD 56
+net.h:NET_FW_RULE_REMOVE 57
+net.h:NET_FW_RULE_TEMPORARY 1
+net.h:NET_FW_RULE_TIMED 2
+net.h:NET_FW_STRICT 16
+net.h:NET_FW_SUBJECT_AGENT 2
+net.h:NET_FW_SUBJECT_ANY 0
+net.h:NET_FW_SUBJECT_APP 1
+net.h:NET_FW_SUBJECT_MAX 40
+net.h:NET_FW_VERDICT_ALLOW 1
+net.h:NET_FW_VERDICT_BLOCK 2
+net.h:NET_GUARD_ALLOW_MAX 16
+net.h:NET_GUARD_FIRST 96
+net.h:NET_GUARD_FLOOD 2
+net.h:NET_GUARD_LAST 99
+net.h:NET_GUARD_LIST 96
+net.h:NET_GUARD_SCAN 1
+net.h:NET_GUARD_SET 99
+net.h:NET_GUARD_SET_ALLOW_ADD 3
+net.h:NET_GUARD_SET_ALLOW_REMOVE 4
+net.h:NET_GUARD_SET_OFF 2
+net.h:NET_GUARD_SET_ON 1
+net.h:NET_GUARD_STATUS 97
+net.h:NET_GUARD_STATUS_OFF 1
+net.h:NET_GUARD_STATUS_SIZE_V1 128
+net.h:NET_GUARD_STATUS_SIZE_V3 272
+net.h:NET_GUARD_STATUS_VERSION 3
+net.h:NET_GUARD_UNBLOCK 98
+net.h:NET_NONE 4294967295
+net.h:NET_OFF 81
+net.h:NET_REPORT 80
+net.h:NET_REPORT_FIREWALL_ON 8
+net.h:NET_REPORT_OFF 1
+net.h:NET_REPORT_SIZE_V1 560
+net.h:NET_REPORT_SIZE_V2 616
+net.h:NET_REPORT_SSID_HIDDEN 4
+net.h:NET_REPORT_VERSION 2
+net.h:NET_REPORT_WIFI_PRESENT 2
+net.h:NET_WIFI_FLAG_POWER_SAVE 64
+net.h:NET_WIFI_FLAG_POWER_SAVE_OFF 128
+net.h:NET_WIFI_KNOWN_FLAGS 3843
+net.h:NET_WIFI_KNOWN_PRIORITY(1) 0
+net.h:NET_WIFI_KNOWN_PRIORITY(9) 0
+net.h:NET_WIFI_POWER_SAVE 42
+net.h:alignof(struct net_app_usage) 8
+net.h:alignof(struct net_conn_record) 8
+net.h:alignof(struct net_conn_record_v2) 8
+net.h:alignof(struct net_fw_adapter_profile) 8
+net.h:alignof(struct net_fw_explain) 8
+net.h:alignof(struct net_fw_network) 4
+net.h:alignof(struct net_fw_report) 8
+net.h:alignof(struct net_fw_rule2) 8
+net.h:alignof(struct net_guard_allow) 4
+net.h:alignof(struct net_guard_change) 4
+net.h:alignof(struct net_guard_entry) 8
+net.h:alignof(struct net_guard_status) 8
+net.h:alignof(struct net_report) 8
+net.h:alignof(struct net_report_adapter) 8
+net.h:offsetof(struct net_app_usage, app) 0
+net.h:offsetof(struct net_app_usage, bytes_in) 48
+net.h:offsetof(struct net_app_usage, bytes_out) 56
+net.h:offsetof(struct net_app_usage, cap_bytes) 80
+net.h:offsetof(struct net_app_usage, flags) 40
+net.h:offsetof(struct net_app_usage, hour_left_ms) 96
+net.h:offsetof(struct net_app_usage, hour_used) 88
+net.h:offsetof(struct net_app_usage, local_in) 64
+net.h:offsetof(struct net_app_usage, local_out) 72
+net.h:offsetof(struct net_app_usage, reserved) 44
+net.h:offsetof(struct net_app_usage, sends_refused) 104
+net.h:offsetof(struct net_conn_record, app) 104
+net.h:offsetof(struct net_conn_record, bytes_in) 40
+net.h:offsetof(struct net_conn_record, bytes_out) 48
+net.h:offsetof(struct net_conn_record, end_ms) 64
+net.h:offsetof(struct net_conn_record, flags) 12
+net.h:offsetof(struct net_conn_record, local_address) 20
+net.h:offsetof(struct net_conn_record, local_port) 28
+net.h:offsetof(struct net_conn_record, pid) 0
+net.h:offsetof(struct net_conn_record, program) 72
+net.h:offsetof(struct net_conn_record, protocol) 16
+net.h:offsetof(struct net_conn_record, remote_address) 24
+net.h:offsetof(struct net_conn_record, remote_port) 30
+net.h:offsetof(struct net_conn_record, reserved) 32
+net.h:offsetof(struct net_conn_record, start_ms) 56
+net.h:offsetof(struct net_conn_record, uid) 8
+net.h:offsetof(struct net_conn_record_v2, c) 0
+net.h:offsetof(struct net_conn_record_v2, datagrams_in) 144
+net.h:offsetof(struct net_conn_record_v2, datagrams_out) 152
+net.h:offsetof(struct net_conn_record_v2, last_ms) 160
+net.h:offsetof(struct net_conn_record_v2, reserved2) 168
+net.h:offsetof(struct net_fw_adapter_profile, adapter) 8
+net.h:offsetof(struct net_fw_adapter_profile, ifname) 0
+net.h:offsetof(struct net_fw_adapter_profile, network) 24
+net.h:offsetof(struct net_fw_adapter_profile, profile) 12
+net.h:offsetof(struct net_fw_adapter_profile, profile_since_ms) 16
+net.h:offsetof(struct net_fw_explain, app) 16
+net.h:offsetof(struct net_fw_explain, direction) 0
+net.h:offsetof(struct net_fw_explain, flags) 8
+net.h:offsetof(struct net_fw_explain, peer) 4
+net.h:offsetof(struct net_fw_explain, port) 2
+net.h:offsetof(struct net_fw_explain, profile) 64
+net.h:offsetof(struct net_fw_explain, protocol) 1
+net.h:offsetof(struct net_fw_explain, reason) 60
+net.h:offsetof(struct net_fw_explain, reserved) 12
+net.h:offsetof(struct net_fw_explain, rule) 72
+net.h:offsetof(struct net_fw_explain, rule_id) 68
+net.h:offsetof(struct net_fw_explain, text) 184
+net.h:offsetof(struct net_fw_explain, verdict) 56
+net.h:offsetof(struct net_fw_network, flags) 40
+net.h:offsetof(struct net_fw_network, gateway) 44
+net.h:offsetof(struct net_fw_network, gateway_mac) 0
+net.h:offsetof(struct net_fw_network, profile) 7
+net.h:offsetof(struct net_fw_network, reserved) 48
+net.h:offsetof(struct net_fw_network, ssid) 8
+net.h:offsetof(struct net_fw_network, ssid_len) 6
+net.h:offsetof(struct net_fw_report, adapter_count) 256
+net.h:offsetof(struct net_fw_report, adapters) 264
+net.h:offsetof(struct net_fw_report, allowed) 144
+net.h:offsetof(struct net_fw_report, app_refused) 168
+net.h:offsetof(struct net_fw_report, blocked_in) 152
+net.h:offsetof(struct net_fw_report, blocked_out) 160
+net.h:offsetof(struct net_fw_report, dropped_icmp) 136
+net.h:offsetof(struct net_fw_report, dropped_tcp) 120
+net.h:offsetof(struct net_fw_report, dropped_udp) 128
+net.h:offsetof(struct net_fw_report, flags) 8
+net.h:offsetof(struct net_fw_report, generation) 40
+net.h:offsetof(struct net_fw_report, network) 64
+net.h:offsetof(struct net_fw_report, networks_known) 32
+net.h:offsetof(struct net_fw_report, networks_up) 36
+net.h:offsetof(struct net_fw_report, profile) 12
+net.h:offsetof(struct net_fw_report, profile_changes) 56
+net.h:offsetof(struct net_fw_report, profile_since_ms) 48
+net.h:offsetof(struct net_fw_report, reserved) 192
+net.h:offsetof(struct net_fw_report, reserved2) 260
+net.h:offsetof(struct net_fw_report, rule_count) 16
+net.h:offsetof(struct net_fw_report, rule_offset) 28
+net.h:offsetof(struct net_fw_report, rule_size) 24
+net.h:offsetof(struct net_fw_report, rules_ended) 176
+net.h:offsetof(struct net_fw_report, rules_written) 20
+net.h:offsetof(struct net_fw_report, size) 4
+net.h:offsetof(struct net_fw_report, uptime_ms) 184
+net.h:offsetof(struct net_fw_report, version) 0
+net.h:offsetof(struct net_fw_rule2, action) 4
+net.h:offsetof(struct net_fw_rule2, created_ms) 32
+net.h:offsetof(struct net_fw_rule2, direction) 5
+net.h:offsetof(struct net_fw_rule2, duration_s) 20
+net.h:offsetof(struct net_fw_rule2, expires_ms) 24
+net.h:offsetof(struct net_fw_rule2, flags) 18
+net.h:offsetof(struct net_fw_rule2, hits) 40
+net.h:offsetof(struct net_fw_rule2, id) 0
+net.h:offsetof(struct net_fw_rule2, last_used_ms) 48
+net.h:offsetof(struct net_fw_rule2, peer) 12
+net.h:offsetof(struct net_fw_rule2, port_first) 8
+net.h:offsetof(struct net_fw_rule2, port_last) 10
+net.h:offsetof(struct net_fw_rule2, prefix) 7
+net.h:offsetof(struct net_fw_rule2, profiles) 16
+net.h:offsetof(struct net_fw_rule2, protocol) 6
+net.h:offsetof(struct net_fw_rule2, reserved) 96
+net.h:offsetof(struct net_fw_rule2, subject) 56
+net.h:offsetof(struct net_fw_rule2, subject_kind) 17
+net.h:offsetof(struct net_guard_allow, address) 0
+net.h:offsetof(struct net_guard_allow, prefix) 4
+net.h:offsetof(struct net_guard_allow, reserved) 5
+net.h:offsetof(struct net_guard_change, allow) 8
+net.h:offsetof(struct net_guard_change, op) 0
+net.h:offsetof(struct net_guard_change, reserved) 4
+net.h:offsetof(struct net_guard_entry, address) 0
+net.h:offsetof(struct net_guard_entry, dropped) 40
+net.h:offsetof(struct net_guard_entry, left_ms) 32
+net.h:offsetof(struct net_guard_entry, ports) 12
+net.h:offsetof(struct net_guard_entry, reason) 4
+net.h:offsetof(struct net_guard_entry, since_ms) 16
+net.h:offsetof(struct net_guard_entry, strikes) 8
+net.h:offsetof(struct net_guard_entry, until_ms) 24
+net.h:offsetof(struct net_guard_status, allow) 136
+net.h:offsetof(struct net_guard_status, allow_count) 132
+net.h:offsetof(struct net_guard_status, allowed) 264
+net.h:offsetof(struct net_guard_status, audit_suppressed) 72
+net.h:offsetof(struct net_guard_status, block_first_ms) 88
+net.h:offsetof(struct net_guard_status, block_max_ms) 92
+net.h:offsetof(struct net_guard_status, blocked_now) 8
+net.h:offsetof(struct net_guard_status, blocks_started) 24
+net.h:offsetof(struct net_guard_status, dropped_blocked) 48
+net.h:offsetof(struct net_guard_status, dropped_limited) 56
+net.h:offsetof(struct net_guard_status, flags) 128
+net.h:offsetof(struct net_guard_status, floods) 40
+net.h:offsetof(struct net_guard_status, reserved) 20
+net.h:offsetof(struct net_guard_status, scan_ports) 80
+net.h:offsetof(struct net_guard_status, scan_window_ms) 84
+net.h:offsetof(struct net_guard_status, scans) 32
+net.h:offsetof(struct net_guard_status, size) 4
+net.h:offsetof(struct net_guard_status, stragglers) 120
+net.h:offsetof(struct net_guard_status, table_size) 16
+net.h:offsetof(struct net_guard_status, tcp_burst) 100
+net.h:offsetof(struct net_guard_status, tcp_per_s) 96
+net.h:offsetof(struct net_guard_status, tracked) 12
+net.h:offsetof(struct net_guard_status, udp_burst) 108
+net.h:offsetof(struct net_guard_status, udp_per_s) 104
+net.h:offsetof(struct net_guard_status, untracked) 64
+net.h:offsetof(struct net_guard_status, uptime_ms) 112
+net.h:offsetof(struct net_guard_status, version) 0
+net.h:offsetof(struct net_report, adapter_count) 16
+net.h:offsetof(struct net_report, adapters) 24
+net.h:offsetof(struct net_report, apps_undeclared) 472
+net.h:offsetof(struct net_report, dns_count) 280
+net.h:offsetof(struct net_report, dns_servers) 284
+net.h:offsetof(struct net_report, domain) 296
+net.h:offsetof(struct net_report, firewall_dropped_icmp) 448
+net.h:offsetof(struct net_report, firewall_dropped_tcp) 432
+net.h:offsetof(struct net_report, firewall_dropped_udp) 440
+net.h:offsetof(struct net_report, firewall_rules) 424
+net.h:offsetof(struct net_report, flags) 8
+net.h:offsetof(struct net_report, generation) 480
+net.h:offsetof(struct net_report, guard_blocked_now) 560
+net.h:offsetof(struct net_report, guard_blocks_started) 568
+net.h:offsetof(struct net_report, guard_dropped_blocked) 592
+net.h:offsetof(struct net_report, guard_dropped_limited) 600
+net.h:offsetof(struct net_report, guard_floods) 584
+net.h:offsetof(struct net_report, guard_scans) 576
+net.h:offsetof(struct net_report, guard_tracked) 564
+net.h:offsetof(struct net_report, guard_untracked) 608
+net.h:offsetof(struct net_report, off_since_ms) 456
+net.h:offsetof(struct net_report, primary) 20
+net.h:offsetof(struct net_report, reserved) 428
+net.h:offsetof(struct net_report, reserved2) 496
+net.h:offsetof(struct net_report, size) 4
+net.h:offsetof(struct net_report, sockets_refused) 464
+net.h:offsetof(struct net_report, state) 12
+net.h:offsetof(struct net_report, uptime_ms) 488
+net.h:offsetof(struct net_report, version) 0
+net.h:offsetof(struct net_report, wifi_channel) 372
+net.h:offsetof(struct net_report, wifi_quality) 368
+net.h:offsetof(struct net_report, wifi_signal_dbm) 364
+net.h:offsetof(struct net_report, wifi_ssid) 380
+net.h:offsetof(struct net_report, wifi_ssid_len) 376
+net.h:offsetof(struct net_report, wifi_state) 360
+net.h:offsetof(struct net_report_adapter, flags) 8
+net.h:offsetof(struct net_report_adapter, gateway) 24
+net.h:offsetof(struct net_report_adapter, ifname) 0
+net.h:offsetof(struct net_report_adapter, ipv4) 16
+net.h:offsetof(struct net_report_adapter, lease_seconds) 28
+net.h:offsetof(struct net_report_adapter, netmask) 20
+net.h:offsetof(struct net_report_adapter, rx_bytes) 32
+net.h:offsetof(struct net_report_adapter, rx_dropped) 48
+net.h:offsetof(struct net_report_adapter, speed_mbps) 12
+net.h:offsetof(struct net_report_adapter, tx_bytes) 40
+net.h:offsetof(struct net_report_adapter, tx_dropped) 56
+net.h:sizeof(struct net_app_usage) 112
+net.h:sizeof(struct net_conn_record) 144
+net.h:sizeof(struct net_conn_record_v2) 176
+net.h:sizeof(struct net_fw_adapter_profile) 80
+net.h:sizeof(struct net_fw_explain) 376
+net.h:sizeof(struct net_fw_network) 56
+net.h:sizeof(struct net_fw_report) 584
+net.h:sizeof(struct net_fw_rule2) 112
+net.h:sizeof(struct net_guard_allow) 8
+net.h:sizeof(struct net_guard_change) 16
+net.h:sizeof(struct net_guard_entry) 48
+net.h:sizeof(struct net_guard_status) 272
+net.h:sizeof(struct net_report) 616
+net.h:sizeof(struct net_report_adapter) 64
+net.h:type(struct net_adapter_info, dns) 4228560087959233995
+net.h:type(struct net_adapter_info, driver) 6361241788491730656
+net.h:type(struct net_adapter_info, flags) 4228560087959233995
+net.h:type(struct net_adapter_info, gateway) 4228560087959233995
+net.h:type(struct net_adapter_info, ifname) 6421111040228639321
+net.h:type(struct net_adapter_info, index) 4228560087959233995
+net.h:type(struct net_adapter_info, ipv4) 4228560087959233995
+net.h:type(struct net_adapter_info, lease_seconds) 4228560087959233995
+net.h:type(struct net_adapter_info, link_changes) 2930216532891176188
+net.h:type(struct net_adapter_info, location) 6361241788491730656
+net.h:type(struct net_adapter_info, mac) 6629451662385270256
+net.h:type(struct net_adapter_info, name) 8297014472822945881
+net.h:type(struct net_adapter_info, netmask) 4228560087959233995
+net.h:type(struct net_adapter_info, reserved) 6625511012710518932
+net.h:type(struct net_adapter_info, rx_bytes) 2930216532891176188
+net.h:type(struct net_adapter_info, rx_dropped) 2930216532891176188
+net.h:type(struct net_adapter_info, rx_errors) 2930216532891176188
+net.h:type(struct net_adapter_info, rx_packets) 2930216532891176188
+net.h:type(struct net_adapter_info, speed_mbps) 4228560087959233995
+net.h:type(struct net_adapter_info, tx_bytes) 2930216532891176188
+net.h:type(struct net_adapter_info, tx_dropped) 2930216532891176188
+net.h:type(struct net_adapter_info, tx_packets) 2930216532891176188
+net.h:type(struct net_app_usage, app) 8289414648450265249
+net.h:type(struct net_app_usage, bytes_in) 2930216532891176188
+net.h:type(struct net_app_usage, bytes_out) 2930216532891176188
+net.h:type(struct net_app_usage, cap_bytes) 2930216532891176188
+net.h:type(struct net_app_usage, flags) 4228560087959233995
+net.h:type(struct net_app_usage, hour_left_ms) 2930216532891176188
+net.h:type(struct net_app_usage, hour_used) 2930216532891176188
+net.h:type(struct net_app_usage, local_in) 2930216532891176188
+net.h:type(struct net_app_usage, local_out) 2930216532891176188
+net.h:type(struct net_app_usage, reserved) 4228560087959233995
+net.h:type(struct net_app_usage, sends_refused) 2930216532891176188
+net.h:type(struct net_conn_record, app) 8289414648450265249
+net.h:type(struct net_conn_record, bytes_in) 2930216532891176188
+net.h:type(struct net_conn_record, bytes_out) 2930216532891176188
+net.h:type(struct net_conn_record, end_ms) 2930216532891176188
+net.h:type(struct net_conn_record, flags) 4228560087959233995
+net.h:type(struct net_conn_record, local_address) 4228560087959233995
+net.h:type(struct net_conn_record, local_port) 2856468399610700180
+net.h:type(struct net_conn_record, pid) 5613958682276620083
+net.h:type(struct net_conn_record, program) 5166505856526543690
+net.h:type(struct net_conn_record, protocol) 4228560087959233995
+net.h:type(struct net_conn_record, remote_address) 4228560087959233995
+net.h:type(struct net_conn_record, remote_port) 2856468399610700180
+net.h:type(struct net_conn_record, reserved) 4649728679154797629
+net.h:type(struct net_conn_record, start_ms) 2930216532891176188
+net.h:type(struct net_conn_record, uid) 4228560087959233995
+net.h:type(struct net_conn_record_v2, c) 140824596726213838
+net.h:type(struct net_conn_record_v2, datagrams_in) 2930216532891176188
+net.h:type(struct net_conn_record_v2, datagrams_out) 2930216532891176188
+net.h:type(struct net_conn_record_v2, last_ms) 2930216532891176188
+net.h:type(struct net_conn_record_v2, reserved2) 4649728679154797629
+net.h:type(struct net_dns_info, adapter) 4228560087959233995
+net.h:type(struct net_dns_info, count) 4228560087959233995
+net.h:type(struct net_dns_info, domain) 7006638621408375791
+net.h:type(struct net_dns_info, reserved) 4228560087959233995
+net.h:type(struct net_dns_info, servers) 4650568706038561608
+net.h:type(struct net_fw_adapter_profile, adapter) 4228560087959233995
+net.h:type(struct net_fw_adapter_profile, ifname) 6421111040228639321
+net.h:type(struct net_fw_adapter_profile, network) 6374508653229055426
+net.h:type(struct net_fw_adapter_profile, profile) 4228560087959233995
+net.h:type(struct net_fw_adapter_profile, profile_since_ms) 2930216532891176188
+net.h:type(struct net_fw_drop, count) 4228560087959233995
+net.h:type(struct net_fw_drop, destination) 4228560087959233995
+net.h:type(struct net_fw_drop, destination_port) 2856468399610700180
+net.h:type(struct net_fw_drop, protocol) 8770437006160779238
+net.h:type(struct net_fw_drop, reserved) 6624670985826754953
+net.h:type(struct net_fw_drop, reserved2) 4228560087959233995
+net.h:type(struct net_fw_drop, source) 4228560087959233995
+net.h:type(struct net_fw_drop, source_port) 2856468399610700180
+net.h:type(struct net_fw_drop, uptime_ms) 2930216532891176188
+net.h:type(struct net_fw_explain, app) 8289414648450265249
+net.h:type(struct net_fw_explain, direction) 8770437006160779238
+net.h:type(struct net_fw_explain, flags) 4228560087959233995
+net.h:type(struct net_fw_explain, peer) 4228560087959233995
+net.h:type(struct net_fw_explain, port) 2856468399610700180
+net.h:type(struct net_fw_explain, profile) 4228560087959233995
+net.h:type(struct net_fw_explain, protocol) 8770437006160779238
+net.h:type(struct net_fw_explain, reason) 4228560087959233995
+net.h:type(struct net_fw_explain, reserved) 4228560087959233995
+net.h:type(struct net_fw_explain, rule) 8800827262321771392
+net.h:type(struct net_fw_explain, rule_id) 4228560087959233995
+net.h:type(struct net_fw_explain, text) 7876546101246443281
+net.h:type(struct net_fw_explain, verdict) 4228560087959233995
+net.h:type(struct net_fw_network, flags) 4228560087959233995
+net.h:type(struct net_fw_network, gateway) 4228560087959233995
+net.h:type(struct net_fw_network, gateway_mac) 6629451662385270256
+net.h:type(struct net_fw_network, profile) 8770437006160779238
+net.h:type(struct net_fw_network, reserved) 6615945261546975482
+net.h:type(struct net_fw_network, ssid) 4765749291113305003
+net.h:type(struct net_fw_network, ssid_len) 8770437006160779238
+net.h:type(struct net_fw_report, adapter_count) 4228560087959233995
+net.h:type(struct net_fw_report, adapters) 2502527862078042361
+net.h:type(struct net_fw_report, allowed) 2930216532891176188
+net.h:type(struct net_fw_report, app_refused) 2930216532891176188
+net.h:type(struct net_fw_report, blocked_in) 2930216532891176188
+net.h:type(struct net_fw_report, blocked_out) 2930216532891176188
+net.h:type(struct net_fw_report, dropped_icmp) 2930216532891176188
+net.h:type(struct net_fw_report, dropped_tcp) 2930216532891176188
+net.h:type(struct net_fw_report, dropped_udp) 2930216532891176188
+net.h:type(struct net_fw_report, flags) 4228560087959233995
+net.h:type(struct net_fw_report, generation) 2930216532891176188
+net.h:type(struct net_fw_report, network) 6374508653229055426
+net.h:type(struct net_fw_report, networks_known) 4228560087959233995
+net.h:type(struct net_fw_report, networks_up) 4228560087959233995
+net.h:type(struct net_fw_report, profile) 4228560087959233995
+net.h:type(struct net_fw_report, profile_changes) 2930216532891176188
+net.h:type(struct net_fw_report, profile_since_ms) 2930216532891176188
+net.h:type(struct net_fw_report, reserved) 7884651462664582578
+net.h:type(struct net_fw_report, reserved2) 4228560087959233995
+net.h:type(struct net_fw_report, rule_count) 4228560087959233995
+net.h:type(struct net_fw_report, rule_offset) 4228560087959233995
+net.h:type(struct net_fw_report, rule_size) 4228560087959233995
+net.h:type(struct net_fw_report, rules_ended) 2930216532891176188
+net.h:type(struct net_fw_report, rules_written) 4228560087959233995
+net.h:type(struct net_fw_report, size) 4228560087959233995
+net.h:type(struct net_fw_report, uptime_ms) 2930216532891176188
+net.h:type(struct net_fw_report, version) 4228560087959233995
+net.h:type(struct net_fw_rule, port_first) 2856468399610700180
+net.h:type(struct net_fw_rule, port_last) 2856468399610700180
+net.h:type(struct net_fw_rule, prefix) 8770437006160779238
+net.h:type(struct net_fw_rule, protocol) 8770437006160779238
+net.h:type(struct net_fw_rule, reserved) 2856468399610700180
+net.h:type(struct net_fw_rule, reserved2) 4228560087959233995
+net.h:type(struct net_fw_rule, source) 4228560087959233995
+net.h:type(struct net_fw_rule2, action) 8770437006160779238
+net.h:type(struct net_fw_rule2, created_ms) 2930216532891176188
+net.h:type(struct net_fw_rule2, direction) 8770437006160779238
+net.h:type(struct net_fw_rule2, duration_s) 4228560087959233995
+net.h:type(struct net_fw_rule2, expires_ms) 2930216532891176188
+net.h:type(struct net_fw_rule2, flags) 2856468399610700180
+net.h:type(struct net_fw_rule2, hits) 2930216532891176188
+net.h:type(struct net_fw_rule2, id) 4228560087959233995
+net.h:type(struct net_fw_rule2, last_used_ms) 2930216532891176188
+net.h:type(struct net_fw_rule2, peer) 4228560087959233995
+net.h:type(struct net_fw_rule2, port_first) 2856468399610700180
+net.h:type(struct net_fw_rule2, port_last) 2856468399610700180
+net.h:type(struct net_fw_rule2, prefix) 8770437006160779238
+net.h:type(struct net_fw_rule2, profiles) 8770437006160779238
+net.h:type(struct net_fw_rule2, protocol) 8770437006160779238
+net.h:type(struct net_fw_rule2, reserved) 3463841761744328645
+net.h:type(struct net_fw_rule2, subject) 8289414648450265249
+net.h:type(struct net_fw_rule2, subject_kind) 8770437006160779238
+net.h:type(struct net_fw_status, allowed) 2930216532891176188
+net.h:type(struct net_fw_status, dropped_icmp) 2930216532891176188
+net.h:type(struct net_fw_status, dropped_tcp) 2930216532891176188
+net.h:type(struct net_fw_status, dropped_udp) 2930216532891176188
+net.h:type(struct net_fw_status, flags) 4228560087959233995
+net.h:type(struct net_fw_status, generation) 2930216532891176188
+net.h:type(struct net_fw_status, rules) 4228560087959233995
+net.h:type(struct net_fw_status, store) 7006638621408375791
+net.h:type(struct net_guard_allow, address) 4228560087959233995
+net.h:type(struct net_guard_allow, prefix) 8770437006160779238
+net.h:type(struct net_guard_allow, reserved) 6624670985826754953
+net.h:type(struct net_guard_change, allow) 6527835211314381271
+net.h:type(struct net_guard_change, op) 4228560087959233995
+net.h:type(struct net_guard_change, reserved) 4228560087959233995
+net.h:type(struct net_guard_entry, address) 4228560087959233995
+net.h:type(struct net_guard_entry, dropped) 2930216532891176188
+net.h:type(struct net_guard_entry, left_ms) 2930216532891176188
+net.h:type(struct net_guard_entry, ports) 4228560087959233995
+net.h:type(struct net_guard_entry, reason) 4228560087959233995
+net.h:type(struct net_guard_entry, since_ms) 2930216532891176188
+net.h:type(struct net_guard_entry, strikes) 4228560087959233995
+net.h:type(struct net_guard_entry, until_ms) 2930216532891176188
+net.h:type(struct net_guard_status, allow) 6466179428018472914
+net.h:type(struct net_guard_status, allow_count) 4228560087959233995
+net.h:type(struct net_guard_status, allowed) 2930216532891176188
+net.h:type(struct net_guard_status, audit_suppressed) 2930216532891176188
+net.h:type(struct net_guard_status, block_first_ms) 4228560087959233995
+net.h:type(struct net_guard_status, block_max_ms) 4228560087959233995
+net.h:type(struct net_guard_status, blocked_now) 4228560087959233995
+net.h:type(struct net_guard_status, blocks_started) 2930216532891176188
+net.h:type(struct net_guard_status, dropped_blocked) 2930216532891176188
+net.h:type(struct net_guard_status, dropped_limited) 2930216532891176188
+net.h:type(struct net_guard_status, flags) 4228560087959233995
+net.h:type(struct net_guard_status, floods) 2930216532891176188
+net.h:type(struct net_guard_status, reserved) 4228560087959233995
+net.h:type(struct net_guard_status, scan_ports) 4228560087959233995
+net.h:type(struct net_guard_status, scan_window_ms) 4228560087959233995
+net.h:type(struct net_guard_status, scans) 2930216532891176188
+net.h:type(struct net_guard_status, size) 4228560087959233995
+net.h:type(struct net_guard_status, stragglers) 2930216532891176188
+net.h:type(struct net_guard_status, table_size) 4228560087959233995
+net.h:type(struct net_guard_status, tcp_burst) 4228560087959233995
+net.h:type(struct net_guard_status, tcp_per_s) 4228560087959233995
+net.h:type(struct net_guard_status, tracked) 4228560087959233995
+net.h:type(struct net_guard_status, udp_burst) 4228560087959233995
+net.h:type(struct net_guard_status, udp_per_s) 4228560087959233995
+net.h:type(struct net_guard_status, untracked) 2930216532891176188
+net.h:type(struct net_guard_status, uptime_ms) 2930216532891176188
+net.h:type(struct net_guard_status, version) 4228560087959233995
+net.h:type(struct net_ping_result, address) 4228560087959233995
+net.h:type(struct net_ping_result, bytes) 4228560087959233995
+net.h:type(struct net_ping_result, reserved) 4650568706038561608
+net.h:type(struct net_ping_result, rtt_ms) 4228560087959233995
+net.h:type(struct net_ping_result, sequence) 4228560087959233995
+net.h:type(struct net_ping_result, ttl) 4228560087959233995
+net.h:type(struct net_report, adapter_count) 4228560087959233995
+net.h:type(struct net_report, adapters) 1337122091175057896
+net.h:type(struct net_report, apps_undeclared) 2930216532891176188
+net.h:type(struct net_report, dns_count) 4228560087959233995
+net.h:type(struct net_report, dns_servers) 4650568706038561608
+net.h:type(struct net_report, domain) 7006638621408375791
+net.h:type(struct net_report, firewall_dropped_icmp) 2930216532891176188
+net.h:type(struct net_report, firewall_dropped_tcp) 2930216532891176188
+net.h:type(struct net_report, firewall_dropped_udp) 2930216532891176188
+net.h:type(struct net_report, firewall_rules) 4228560087959233995
+net.h:type(struct net_report, flags) 4228560087959233995
+net.h:type(struct net_report, generation) 2930216532891176188
+net.h:type(struct net_report, guard_blocked_now) 4228560087959233995
+net.h:type(struct net_report, guard_blocks_started) 2930216532891176188
+net.h:type(struct net_report, guard_dropped_blocked) 2930216532891176188
+net.h:type(struct net_report, guard_dropped_limited) 2930216532891176188
+net.h:type(struct net_report, guard_floods) 2930216532891176188
+net.h:type(struct net_report, guard_scans) 2930216532891176188
+net.h:type(struct net_report, guard_tracked) 4228560087959233995
+net.h:type(struct net_report, guard_untracked) 2930216532891176188
+net.h:type(struct net_report, off_since_ms) 2930216532891176188
+net.h:type(struct net_report, primary) 4228560087959233995
+net.h:type(struct net_report, reserved) 4228560087959233995
+net.h:type(struct net_report, reserved2) 7884651462664582578
+net.h:type(struct net_report, size) 4228560087959233995
+net.h:type(struct net_report, sockets_refused) 2930216532891176188
+net.h:type(struct net_report, state) 4228560087959233995
+net.h:type(struct net_report, uptime_ms) 2930216532891176188
+net.h:type(struct net_report, version) 4228560087959233995
+net.h:type(struct net_report, wifi_channel) 4228560087959233995
+net.h:type(struct net_report, wifi_quality) 4228560087959233995
+net.h:type(struct net_report, wifi_signal_dbm) 3143511548502526014
+net.h:type(struct net_report, wifi_ssid) 8293073823148194557
+net.h:type(struct net_report, wifi_ssid_len) 4228560087959233995
+net.h:type(struct net_report, wifi_state) 4228560087959233995
+net.h:type(struct net_report_adapter, flags) 4228560087959233995
+net.h:type(struct net_report_adapter, gateway) 4228560087959233995
+net.h:type(struct net_report_adapter, ifname) 6421111040228639321
+net.h:type(struct net_report_adapter, ipv4) 4228560087959233995
+net.h:type(struct net_report_adapter, lease_seconds) 4228560087959233995
+net.h:type(struct net_report_adapter, netmask) 4228560087959233995
+net.h:type(struct net_report_adapter, rx_bytes) 2930216532891176188
+net.h:type(struct net_report_adapter, rx_dropped) 2930216532891176188
+net.h:type(struct net_report_adapter, speed_mbps) 4228560087959233995
+net.h:type(struct net_report_adapter, tx_bytes) 2930216532891176188
+net.h:type(struct net_report_adapter, tx_dropped) 2930216532891176188
+net.h:type(struct net_status, adapters) 4228560087959233995
+net.h:type(struct net_status, flags) 4228560087959233995
+net.h:type(struct net_status, gateway) 4228560087959233995
+net.h:type(struct net_status, generation) 2930216532891176188
+net.h:type(struct net_status, ipv4) 4228560087959233995
+net.h:type(struct net_status, links_up) 4228560087959233995
+net.h:type(struct net_status, primary) 4228560087959233995
+net.h:type(struct net_status, reserved) 4228560087959233995
+net.h:type(struct net_status, speed_mbps) 4228560087959233995
+net.h:type(struct net_status, state) 4228560087959233995
+net.h:type(struct net_status, unsupported) 4228560087959233995
+net.h:type(struct net_status, unsupported_name) 8297014472822945881
+net.h:type(struct net_wifi_bss, age_ms) 4228560087959233995
+net.h:type(struct net_wifi_bss, bssid) 6629451662385270256
+net.h:type(struct net_wifi_bss, channel) 2856468399610700180
+net.h:type(struct net_wifi_bss, flags) 8770437006160779238
+net.h:type(struct net_wifi_bss, frequency_mhz) 4228560087959233995
+net.h:type(struct net_wifi_bss, security) 4228560087959233995
+net.h:type(struct net_wifi_bss, signal_dbm) 8543703739977026901
+net.h:type(struct net_wifi_bss, ssid) 8289414648450265249
+net.h:type(struct net_wifi_bss, ssid_len) 8770437006160779238
+net.h:type(struct net_wifi_connect, flags) 4228560087959233995
+net.h:type(struct net_wifi_connect, passphrase) 7663158113953732702
+net.h:type(struct net_wifi_connect, reserved) 6615945261546975482
+net.h:type(struct net_wifi_connect, ssid) 8289414648450265249
+net.h:type(struct net_wifi_connect, ssid_len) 4228560087959233995
+net.h:type(struct net_wifi_known, flags) 4228560087959233995
+net.h:type(struct net_wifi_known, ssid) 8289414648450265249
+net.h:type(struct net_wifi_known, ssid_len) 4228560087959233995
+net.h:type(struct net_wifi_status, adapter) 4228560087959233995
+net.h:type(struct net_wifi_status, bssid) 6629451662385270256
+net.h:type(struct net_wifi_status, channel) 4228560087959233995
+net.h:type(struct net_wifi_status, device) 8297014472822945881
+net.h:type(struct net_wifi_status, flags) 4228560087959233995
+net.h:type(struct net_wifi_status, generation) 2930216532891176188
+net.h:type(struct net_wifi_status, message) 1562694869022678453
+net.h:type(struct net_wifi_status, quality) 8770437006160779238
+net.h:type(struct net_wifi_status, reason) 4228560087959233995
+net.h:type(struct net_wifi_status, reserved) 4765749291113305003
+net.h:type(struct net_wifi_status, results) 4228560087959233995
+net.h:type(struct net_wifi_status, security) 4228560087959233995
+net.h:type(struct net_wifi_status, signal_dbm) 3143511548502526014
+net.h:type(struct net_wifi_status, ssid) 8297014472822945881
+net.h:type(struct net_wifi_status, ssid_len) 8770437006160779238
+net.h:type(struct net_wifi_status, state) 4228560087959233995
+pipe.h:type(struct pipe_spawn, argc) 2930216532891176188
+pipe.h:type(struct pipe_spawn, argv) 2930216532891176188
+pipe.h:type(struct pipe_spawn, flags) 4228560087959233995
+pipe.h:type(struct pipe_spawn, program) 2930216532891176188
+pipe.h:type(struct pipe_spawn, std) 642070777687889677
+process.h:MEMORY_BAND_APPS 2
+process.h:MEMORY_BAND_BACKGROUND 3
+process.h:MEMORY_BAND_FRONT 1
+process.h:MEMORY_BAND_SYSTEM 0
+process.h:PROCESS_MEMORY_BAND 12
+process.h:PROCESS_RGROUP_CPU_MAX 1000
+process.h:PROCESS_RGROUP_CREATE 6
+process.h:PROCESS_RGROUP_KILL 10
+process.h:PROCESS_RGROUP_LIMITS 7
+process.h:PROCESS_RGROUP_NAME_MAX 32
+process.h:PROCESS_RGROUP_SPAWN 9
+process.h:PROCESS_RGROUP_STATS 8
+process.h:PROCESS_SET_FRONT 13
+process.h:PROCESS_SPAWN_AS 11
+process.h:PROCESS_SPAWN_AS_NAME_MAX 32
+process.h:PROCESS_SPAWN_AS_PASSWORD_MAX 129
+process.h:PROCESS_SPAWN_FLAGS 255
+process.h:PROCESS_SPAWN_SAME_ACCOUNT 4294967295
+process.h:alignof(struct process_rgroup_limits) 8
+process.h:alignof(struct process_rgroup_stats) 8
+process.h:alignof(struct process_spawn_as) 8
+process.h:offsetof(struct process_rgroup_limits, cpu_permille) 8
+process.h:offsetof(struct process_rgroup_limits, memory_bytes) 0
+process.h:offsetof(struct process_rgroup_limits, name) 16
+process.h:offsetof(struct process_rgroup_limits, reserved) 12
+process.h:offsetof(struct process_rgroup_stats, capped_periods) 40
+process.h:offsetof(struct process_rgroup_stats, committed_bytes) 16
+process.h:offsetof(struct process_rgroup_stats, cpu_ns) 32
+process.h:offsetof(struct process_rgroup_stats, cpu_permille) 24
+process.h:offsetof(struct process_rgroup_stats, disk_read_bytes) 80
+process.h:offsetof(struct process_rgroup_stats, disk_written_bytes) 88
+process.h:offsetof(struct process_rgroup_stats, id) 0
+process.h:offsetof(struct process_rgroup_stats, memory_limit_bytes) 8
+process.h:offsetof(struct process_rgroup_stats, name) 48
+process.h:offsetof(struct process_rgroup_stats, processes) 28
+process.h:offsetof(struct process_spawn_as, account) 56
+process.h:offsetof(struct process_spawn_as, password) 88
+process.h:offsetof(struct process_spawn_as, reserved) 217
+process.h:offsetof(struct process_spawn_as, spawn) 0
+process.h:sizeof(struct process_rgroup_limits) 48
+process.h:sizeof(struct process_rgroup_stats) 96
+process.h:sizeof(struct process_spawn_as) 224
+process.h:type(struct process_rgroup_limits, cpu_permille) 4228560087959233995
+process.h:type(struct process_rgroup_limits, memory_bytes) 2930216532891176188
+process.h:type(struct process_rgroup_limits, name) 5166505856526543690
+process.h:type(struct process_rgroup_limits, reserved) 4228560087959233995
+process.h:type(struct process_rgroup_stats, capped_periods) 2930216532891176188
+process.h:type(struct process_rgroup_stats, committed_bytes) 2930216532891176188
+process.h:type(struct process_rgroup_stats, cpu_ns) 2930216532891176188
+process.h:type(struct process_rgroup_stats, cpu_permille) 4228560087959233995
+process.h:type(struct process_rgroup_stats, disk_read_bytes) 2930216532891176188
+process.h:type(struct process_rgroup_stats, disk_written_bytes) 2930216532891176188
+process.h:type(struct process_rgroup_stats, id) 2930216532891176188
+process.h:type(struct process_rgroup_stats, memory_limit_bytes) 2930216532891176188
+process.h:type(struct process_rgroup_stats, name) 5166505856526543690
+process.h:type(struct process_rgroup_stats, processes) 4228560087959233995
+process.h:type(struct process_spawn, argc) 2930216532891176188
+process.h:type(struct process_spawn, argv) 2930216532891176188
+process.h:type(struct process_spawn, cwd) 2930216532891176188
+process.h:type(struct process_spawn, flags) 4228560087959233995
+process.h:type(struct process_spawn, gid) 4228560087959233995
+process.h:type(struct process_spawn, program) 2930216532891176188
+process.h:type(struct process_spawn, std) 642070777687889677
+process.h:type(struct process_spawn, uid) 4228560087959233995
+process.h:type(struct process_spawn_as, account) 5166505856526543690
+process.h:type(struct process_spawn_as, password) 5432075567379397823
+process.h:type(struct process_spawn_as, reserved) 6628330160524684261
+process.h:type(struct process_spawn_as, spawn) 1938208289534270821
+process.h:type(struct process_spawn_env, envc) 2930216532891176188
+process.h:type(struct process_spawn_env, envp) 2930216532891176188
+process.h:type(struct process_spawn_env, spawn) 1938208289534270821
+process.h:type(struct process_spawned, group) 5613958682276620083
+process.h:type(struct process_spawned, handle) 3143511548502526014
+process.h:type(struct process_spawned, pid) 5613958682276620083
+process.h:type(struct process_spawned, reserved) 4228560087959233995
+process.h:type(struct process_status, end_ms) 2930216532891176188
+process.h:type(struct process_status, ended_by) 5613958682276620083
+process.h:type(struct process_status, exit_code) 3143511548502526014
+process.h:type(struct process_status, gid) 4228560087959233995
+process.h:type(struct process_status, group) 5613958682276620083
+process.h:type(struct process_status, parent_pid) 5613958682276620083
+process.h:type(struct process_status, pid) 5613958682276620083
+process.h:type(struct process_status, start_ms) 2930216532891176188
+process.h:type(struct process_status, state) 4228560087959233995
+process.h:type(struct process_status, uid) 4228560087959233995
+program.h:AT_KOVALEN_STACK 19286
+program.h:KOVALEN_NOTE_NAME#text 1502500672434157637
+protocol.h:WM_ACCOUNT_SCREENS 12
+protocol.h:WM_CHANGE_LIST_AGAIN 10
+protocol.h:WM_CHOOSE 26
+protocol.h:WM_CHOOSE_FOLDER 3
+protocol.h:WM_CHOOSE_NAME_MAX 96
+protocol.h:WM_CHOOSE_OPEN 1
+protocol.h:WM_CHOOSE_OPEN_MAX 2
+protocol.h:WM_CHOOSE_PATH 25
+protocol.h:WM_CHOOSE_ROOT 4
+protocol.h:WM_CHOOSE_SAVE 2
+protocol.h:WM_CHOOSE_TOTAL_MAX 8
+protocol.h:WM_CHOOSE_TYPES_MAX 64
+protocol.h:WM_DOCK 34
+protocol.h:WM_DRAG_SHARED_BYTES_MAX 8388608
+protocol.h:WM_DRAG_SHARED_PATHS_MAX 65536
+protocol.h:WM_DRAG_START_SHARED 23
+protocol.h:WM_EV_CHOSEN 128
+protocol.h:WM_EV_CHOSEN_PATH 127
+protocol.h:WM_EV_KEY_TARGET 133
+protocol.h:WM_EV_MAGNIFIER 134
+protocol.h:WM_EV_MENUBAR 131
+protocol.h:WM_EV_MENU_OPEN 132
+protocol.h:WM_EV_PORTAL_FINISH 130
+protocol.h:WM_EV_SAVED 129
+protocol.h:WM_EV_SETTINGS 126
+protocol.h:WM_EV_SNIP 135
+protocol.h:WM_EV_TRANSFER_PORT 136
+protocol.h:WM_EV_WINDOW_LIST_OVERFLOW 125
+protocol.h:WM_FLAGS_ALL 7
+protocol.h:WM_FLAG_NO_FOCUS 4
+protocol.h:WM_INPUT_FROM_DEVICE 0
+protocol.h:WM_INPUT_FROM_KEYBOARD 1
+protocol.h:WM_KEYBOARD_ASK_MS 2000
+protocol.h:WM_KEYBOARD_AS_SAVED 0
+protocol.h:WM_KEYBOARD_DOCKED 1
+protocol.h:WM_KEYBOARD_FLOATING 2
+protocol.h:WM_KEYBOARD_PROGRAM#text 9007195129005225723
+protocol.h:WM_KEYBOARD_START 35
+protocol.h:WM_KEYBOARD_START_GAP_MS 1000
+protocol.h:WM_KEYS_BAD_KEY 10
+protocol.h:WM_KEYS_BURST 32
+protocol.h:WM_KEYS_DESKTOP 6
+protocol.h:WM_KEYS_JUST_SHOWN 13
+protocol.h:WM_KEYS_LOCKED 11
+protocol.h:WM_KEYS_NOT_KEYBOARD 1
+protocol.h:WM_KEYS_NOT_PERSON 2
+protocol.h:WM_KEYS_NOT_PRESENT 4
+protocol.h:WM_KEYS_NO_TARGET 5
+protocol.h:WM_KEYS_NO_WINDOW 3
+protocol.h:WM_KEYS_ON 0
+protocol.h:WM_KEYS_OTHER_ACCOUNT 12
+protocol.h:WM_KEYS_PASSWORD 8
+protocol.h:WM_KEYS_PER_SECOND 40
+protocol.h:WM_KEYS_POINTER_GRACE_MS 750
+protocol.h:WM_KEYS_REASON_COUNT 14
+protocol.h:WM_KEYS_SETTLE_MS 500
+protocol.h:WM_KEYS_SYSTEM 7
+protocol.h:WM_KEYS_TEXT_MAX 96
+protocol.h:WM_KEYS_TOO_FAST 9
+protocol.h:WM_KEY_SEND 33
+protocol.h:WM_MAGNIFIER_PROGRAM#text 8900205098929276026
+protocol.h:WM_MAGNIFY 36
+protocol.h:WM_MAG_BAD_SIZE 3
+protocol.h:WM_MAG_HEIGHT_MAX 900
+protocol.h:WM_MAG_HEIGHT_MIN 60
+protocol.h:WM_MAG_NOT_MAGNIFIER 1
+protocol.h:WM_MAG_NOT_PERSON 2
+protocol.h:WM_MAG_NO_MEMORY 4
+protocol.h:WM_MAG_OK 0
+protocol.h:WM_MAG_PERSON_OFF 5
+protocol.h:WM_MAG_REASON_COUNT 6
+protocol.h:WM_MAG_TEXT_MAX 96
+protocol.h:WM_MAG_WIDTH_MAX 1200
+protocol.h:WM_MAG_WIDTH_MIN 100
+protocol.h:WM_MAG_ZOOM_MAX 3200
+protocol.h:WM_MAG_ZOOM_MIN 100
+protocol.h:WM_MENUBAR 32
+protocol.h:WM_MENUBAR_MAX 10
+protocol.h:WM_MENU_ENABLED 1
+protocol.h:WM_MENU_FLAGS_KNOWN 7
+protocol.h:WM_MENU_FOCUSED 4
+protocol.h:WM_MENU_NO_ACCESS 255
+protocol.h:WM_MENU_OPEN 2
+protocol.h:WM_MENU_TEXT_MAX 20
+protocol.h:WM_PATH_PIECE 232
+protocol.h:WM_PORTAL_ANSWER 29
+protocol.h:WM_PORTAL_PATH 28
+protocol.h:WM_PORTAL_PORT 30
+protocol.h:WM_PORTAL_SAVED 31
+protocol.h:WM_PORT_NAME#text 9092848677147697027
+protocol.h:WM_PROGRAM_SCREENS 8
+protocol.h:WM_ROOT_CREATE_ACCOUNT 3
+protocol.h:WM_ROOT_DELETE_ACCOUNT 4
+protocol.h:WM_ROOT_INSTALL_APP 1
+protocol.h:WM_ROOT_OPTION_DELETE 1
+protocol.h:WM_ROOT_RUN_PROGRAM 5
+protocol.h:WM_ROOT_UNINSTALL_APP 2
+protocol.h:WM_SAVE_FINISH 27
+protocol.h:WM_SET_SIZE 24
+protocol.h:WM_SNIP 37
+protocol.h:WM_SNIP_BAD_REQUEST 6
+protocol.h:WM_SNIP_BUSY 4
+protocol.h:WM_SNIP_CANCELLED 1
+protocol.h:WM_SNIP_DELAY_MAX 10
+protocol.h:WM_SNIP_LOCKED 5
+protocol.h:WM_SNIP_MODE_COUNT 3
+protocol.h:WM_SNIP_NOT_PERSON 3
+protocol.h:WM_SNIP_NOT_SNIP 2
+protocol.h:WM_SNIP_NO_MEMORY 7
+protocol.h:WM_SNIP_OK 0
+protocol.h:WM_SNIP_PROGRAM#text 8139618531336002214
+protocol.h:WM_SNIP_RECTANGLE 0
+protocol.h:WM_SNIP_RESULT_COUNT 8
+protocol.h:WM_SNIP_SCREEN 2
+protocol.h:WM_SNIP_TEXT_MAX 96
+protocol.h:WM_SNIP_WINDOW 1
+protocol.h:WM_TRANSFER_CONNECT 39
+protocol.h:WM_TRANSFER_PORT 38
+protocol.h:WM_TRANSFER_PROGRAM#text 698173390920535850
+protocol.h:WM_TRANSFER_SHOW 40
+protocol.h:alignof(struct system_choices) 4
+protocol.h:alignof(struct wm_choose) 4
+protocol.h:alignof(struct wm_dock) 4
+protocol.h:alignof(struct wm_ev_chosen) 4
+protocol.h:alignof(struct wm_ev_input_from) 8
+protocol.h:alignof(struct wm_ev_key_target) 4
+protocol.h:alignof(struct wm_ev_magnifier) 4
+protocol.h:alignof(struct wm_ev_menu_open) 4
+protocol.h:alignof(struct wm_ev_menubar) 4
+protocol.h:alignof(struct wm_ev_saved) 4
+protocol.h:alignof(struct wm_ev_settings) 4
+protocol.h:alignof(struct wm_ev_snip) 4
+protocol.h:alignof(struct wm_ev_transfer_port) 4
+protocol.h:alignof(struct wm_ev_window_list_overflow) 4
+protocol.h:alignof(struct wm_key_send) 4
+protocol.h:alignof(struct wm_keyboard_start) 4
+protocol.h:alignof(struct wm_magnify) 4
+protocol.h:alignof(struct wm_menu_title) 1
+protocol.h:alignof(struct wm_menubar) 4
+protocol.h:alignof(struct wm_path_piece) 4
+protocol.h:alignof(struct wm_portal_answer) 4
+protocol.h:alignof(struct wm_portal_finish) 4
+protocol.h:alignof(struct wm_portal_port) 4
+protocol.h:alignof(struct wm_portal_saved) 4
+protocol.h:alignof(struct wm_save_finish) 4
+protocol.h:alignof(struct wm_set_size) 4
+protocol.h:alignof(struct wm_snip) 4
+protocol.h:alignof(struct wm_transfer_connect) 4
+protocol.h:alignof(struct wm_transfer_port) 4
+protocol.h:offsetof(struct system_choices, accent) 5
+protocol.h:offsetof(struct system_choices, agent_requests) 15
+protocol.h:offsetof(struct system_choices, dark) 4
+protocol.h:offsetof(struct system_choices, date_format) 13
+protocol.h:offsetof(struct system_choices, focus_always) 11
+protocol.h:offsetof(struct system_choices, high_contrast) 16
+protocol.h:offsetof(struct system_choices, reduce_motion) 10
+protocol.h:offsetof(struct system_choices, reserved) 17
+protocol.h:offsetof(struct system_choices, scale) 6
+protocol.h:offsetof(struct system_choices, serial) 0
+protocol.h:offsetof(struct system_choices, temperature) 14
+protocol.h:offsetof(struct system_choices, text_size) 8
+protocol.h:offsetof(struct system_choices, week_start) 12
+protocol.h:offsetof(struct wm_choose, action) 13
+protocol.h:offsetof(struct wm_choose, header) 0
+protocol.h:offsetof(struct wm_choose, mode) 12
+protocol.h:offsetof(struct wm_choose, name) 20
+protocol.h:offsetof(struct wm_choose, option) 14
+protocol.h:offsetof(struct wm_choose, path_length) 16
+protocol.h:offsetof(struct wm_choose, request) 8
+protocol.h:offsetof(struct wm_choose, reserved) 15
+protocol.h:offsetof(struct wm_choose, types) 116
+protocol.h:offsetof(struct wm_dock, header) 0
+protocol.h:offsetof(struct wm_dock, height) 8
+protocol.h:offsetof(struct wm_dock, reserved) 12
+protocol.h:offsetof(struct wm_ev_chosen, header) 0
+protocol.h:offsetof(struct wm_ev_chosen, mode) 16
+protocol.h:offsetof(struct wm_ev_chosen, path_length) 20
+protocol.h:offsetof(struct wm_ev_chosen, request) 8
+protocol.h:offsetof(struct wm_ev_chosen, reserved) 17
+protocol.h:offsetof(struct wm_ev_chosen, status) 12
+protocol.h:offsetof(struct wm_ev_input_from, input) 0
+protocol.h:offsetof(struct wm_ev_input_from, origin) 64
+protocol.h:offsetof(struct wm_ev_input_from, reserved) 68
+protocol.h:offsetof(struct wm_ev_key_target, dock_height) 20
+protocol.h:offsetof(struct wm_ev_key_target, header) 0
+protocol.h:offsetof(struct wm_ev_key_target, modifiers) 12
+protocol.h:offsetof(struct wm_ev_key_target, reason) 8
+protocol.h:offsetof(struct wm_ev_key_target, refused_key) 16
+protocol.h:offsetof(struct wm_ev_key_target, text) 88
+protocol.h:offsetof(struct wm_ev_key_target, title) 24
+protocol.h:offsetof(struct wm_ev_magnifier, header) 0
+protocol.h:offsetof(struct wm_ev_magnifier, height) 20
+protocol.h:offsetof(struct wm_ev_magnifier, on) 8
+protocol.h:offsetof(struct wm_ev_magnifier, reason) 12
+protocol.h:offsetof(struct wm_ev_magnifier, reserved) 28
+protocol.h:offsetof(struct wm_ev_magnifier, text) 32
+protocol.h:offsetof(struct wm_ev_magnifier, width) 16
+protocol.h:offsetof(struct wm_ev_magnifier, zoom_pct) 24
+protocol.h:offsetof(struct wm_ev_menu_open, header) 0
+protocol.h:offsetof(struct wm_ev_menu_open, index) 8
+protocol.h:offsetof(struct wm_ev_menu_open, reserved) 12
+protocol.h:offsetof(struct wm_ev_menubar, count) 8
+protocol.h:offsetof(struct wm_ev_menubar, header) 0
+protocol.h:offsetof(struct wm_ev_menubar, top) 12
+protocol.h:offsetof(struct wm_ev_menubar, x) 16
+protocol.h:offsetof(struct wm_ev_saved, header) 0
+protocol.h:offsetof(struct wm_ev_saved, request) 8
+protocol.h:offsetof(struct wm_ev_saved, status) 12
+protocol.h:offsetof(struct wm_ev_settings, choices) 8
+protocol.h:offsetof(struct wm_ev_settings, header) 0
+protocol.h:offsetof(struct wm_ev_snip, header) 0
+protocol.h:offsetof(struct wm_ev_snip, height) 20
+protocol.h:offsetof(struct wm_ev_snip, mode) 12
+protocol.h:offsetof(struct wm_ev_snip, reserved) 24
+protocol.h:offsetof(struct wm_ev_snip, result) 8
+protocol.h:offsetof(struct wm_ev_snip, text) 32
+protocol.h:offsetof(struct wm_ev_snip, width) 16
+protocol.h:offsetof(struct wm_ev_transfer_port, header) 0
+protocol.h:offsetof(struct wm_ev_transfer_port, status) 8
+protocol.h:offsetof(struct wm_ev_transfer_port, version) 12
+protocol.h:offsetof(struct wm_ev_window_list_overflow, header) 0
+protocol.h:offsetof(struct wm_ev_window_list_overflow, lost) 8
+protocol.h:offsetof(struct wm_ev_window_list_overflow, reserved) 12
+protocol.h:offsetof(struct wm_key_send, action) 12
+protocol.h:offsetof(struct wm_key_send, header) 0
+protocol.h:offsetof(struct wm_key_send, key) 8
+protocol.h:offsetof(struct wm_keyboard_start, header) 0
+protocol.h:offsetof(struct wm_keyboard_start, how) 8
+protocol.h:offsetof(struct wm_keyboard_start, reserved) 12
+protocol.h:offsetof(struct wm_magnify, header) 0
+protocol.h:offsetof(struct wm_magnify, height) 16
+protocol.h:offsetof(struct wm_magnify, on) 8
+protocol.h:offsetof(struct wm_magnify, width) 12
+protocol.h:offsetof(struct wm_magnify, zoom_pct) 20
+protocol.h:offsetof(struct wm_menu_title, access_at) 21
+protocol.h:offsetof(struct wm_menu_title, flags) 20
+protocol.h:offsetof(struct wm_menu_title, reserved) 22
+protocol.h:offsetof(struct wm_menu_title, text) 0
+protocol.h:offsetof(struct wm_menubar, count) 8
+protocol.h:offsetof(struct wm_menubar, header) 0
+protocol.h:offsetof(struct wm_menubar, reserved) 12
+protocol.h:offsetof(struct wm_menubar, titles) 16
+protocol.h:offsetof(struct wm_path_piece, bytes) 16
+protocol.h:offsetof(struct wm_path_piece, header) 0
+protocol.h:offsetof(struct wm_path_piece, length) 14
+protocol.h:offsetof(struct wm_path_piece, offset) 12
+protocol.h:offsetof(struct wm_path_piece, request) 8
+protocol.h:offsetof(struct wm_portal_answer, header) 0
+protocol.h:offsetof(struct wm_portal_answer, path_length) 16
+protocol.h:offsetof(struct wm_portal_answer, reserved) 20
+protocol.h:offsetof(struct wm_portal_answer, status) 12
+protocol.h:offsetof(struct wm_portal_answer, ticket) 8
+protocol.h:offsetof(struct wm_portal_finish, commit) 12
+protocol.h:offsetof(struct wm_portal_finish, header) 0
+protocol.h:offsetof(struct wm_portal_finish, ticket) 8
+protocol.h:offsetof(struct wm_portal_port, header) 0
+protocol.h:offsetof(struct wm_portal_port, reserved) 12
+protocol.h:offsetof(struct wm_portal_port, ticket) 8
+protocol.h:offsetof(struct wm_portal_saved, header) 0
+protocol.h:offsetof(struct wm_portal_saved, status) 12
+protocol.h:offsetof(struct wm_portal_saved, ticket) 8
+protocol.h:offsetof(struct wm_save_finish, commit) 12
+protocol.h:offsetof(struct wm_save_finish, header) 0
+protocol.h:offsetof(struct wm_save_finish, request) 8
+protocol.h:offsetof(struct wm_set_size, header) 0
+protocol.h:offsetof(struct wm_set_size, height) 12
+protocol.h:offsetof(struct wm_set_size, width) 8
+protocol.h:offsetof(struct wm_snip, delay_s) 12
+protocol.h:offsetof(struct wm_snip, header) 0
+protocol.h:offsetof(struct wm_snip, mode) 8
+protocol.h:offsetof(struct wm_transfer_connect, header) 0
+protocol.h:offsetof(struct wm_transfer_connect, reserved) 8
+protocol.h:offsetof(struct wm_transfer_port, header) 0
+protocol.h:offsetof(struct wm_transfer_port, reserved) 12
+protocol.h:offsetof(struct wm_transfer_port, version) 8
+protocol.h:sizeof(struct system_choices) 20
+protocol.h:sizeof(struct wm_choose) 180
+protocol.h:sizeof(struct wm_dock) 16
+protocol.h:sizeof(struct wm_ev_chosen) 24
+protocol.h:sizeof(struct wm_ev_input_from) 72
+protocol.h:sizeof(struct wm_ev_key_target) 184
+protocol.h:sizeof(struct wm_ev_magnifier) 128
+protocol.h:sizeof(struct wm_ev_menu_open) 16
+protocol.h:sizeof(struct wm_ev_menubar) 56
+protocol.h:sizeof(struct wm_ev_saved) 16
+protocol.h:sizeof(struct wm_ev_settings) 28
+protocol.h:sizeof(struct wm_ev_snip) 128
+protocol.h:sizeof(struct wm_ev_transfer_port) 16
+protocol.h:sizeof(struct wm_ev_window_list_overflow) 16
+protocol.h:sizeof(struct wm_key_send) 16
+protocol.h:sizeof(struct wm_keyboard_start) 16
+protocol.h:sizeof(struct wm_magnify) 24
+protocol.h:sizeof(struct wm_menu_title) 24
+protocol.h:sizeof(struct wm_menubar) 256
+protocol.h:sizeof(struct wm_path_piece) 248
+protocol.h:sizeof(struct wm_portal_answer) 24
+protocol.h:sizeof(struct wm_portal_finish) 16
+protocol.h:sizeof(struct wm_portal_port) 16
+protocol.h:sizeof(struct wm_portal_saved) 16
+protocol.h:sizeof(struct wm_save_finish) 16
+protocol.h:sizeof(struct wm_set_size) 16
+protocol.h:sizeof(struct wm_snip) 16
+protocol.h:sizeof(struct wm_transfer_connect) 16
+protocol.h:sizeof(struct wm_transfer_port) 16
+protocol.h:type(struct system_choices, accent) 8770437006160779238
+protocol.h:type(struct system_choices, agent_requests) 8770437006160779238
+protocol.h:type(struct system_choices, dark) 8770437006160779238
+protocol.h:type(struct system_choices, date_format) 8770437006160779238
+protocol.h:type(struct system_choices, focus_always) 8770437006160779238
+protocol.h:type(struct system_choices, high_contrast) 8770437006160779238
+protocol.h:type(struct system_choices, reduce_motion) 8770437006160779238
+protocol.h:type(struct system_choices, reserved) 6624670985826754953
+protocol.h:type(struct system_choices, scale) 2856468399610700180
+protocol.h:type(struct system_choices, serial) 4228560087959233995
+protocol.h:type(struct system_choices, temperature) 8770437006160779238
+protocol.h:type(struct system_choices, text_size) 2856468399610700180
+protocol.h:type(struct system_choices, week_start) 8770437006160779238
+protocol.h:type(struct wm_choose, action) 8770437006160779238
+protocol.h:type(struct wm_choose, header) 810741221391130928
+protocol.h:type(struct wm_choose, mode) 8770437006160779238
+protocol.h:type(struct wm_choose, name) 2192606180170627464
+protocol.h:type(struct wm_choose, option) 8770437006160779238
+protocol.h:type(struct wm_choose, path_length) 4228560087959233995
+protocol.h:type(struct wm_choose, request) 4228560087959233995
+protocol.h:type(struct wm_choose, reserved) 8770437006160779238
+protocol.h:type(struct wm_choose, types) 7006638621408375791
+protocol.h:type(struct wm_create, flags) 4228560087959233995
+protocol.h:type(struct wm_create, header) 810741221391130928
+protocol.h:type(struct wm_create, height) 3143511548502526014
+protocol.h:type(struct wm_create, icon) 8297014472822945881
+protocol.h:type(struct wm_create, request) 4228560087959233995
+protocol.h:type(struct wm_create, title) 7006638621408375791
+protocol.h:type(struct wm_create, width) 3143511548502526014
+protocol.h:type(struct wm_dock, header) 810741221391130928
+protocol.h:type(struct wm_dock, height) 3143511548502526014
+protocol.h:type(struct wm_dock, reserved) 4228560087959233995
+protocol.h:type(struct wm_drag_answer, action) 4228560087959233995
+protocol.h:type(struct wm_drag_answer, drag) 4228560087959233995
+protocol.h:type(struct wm_drag_answer, header) 810741221391130928
+protocol.h:type(struct wm_drag_cancel, drag) 4228560087959233995
+protocol.h:type(struct wm_drag_cancel, header) 810741221391130928
+protocol.h:type(struct wm_drag_cancel, reserved) 4228560087959233995
+protocol.h:type(struct wm_drag_data, data) 96191712496537185
+protocol.h:type(struct wm_drag_data, header) 810741221391130928
+protocol.h:type(struct wm_drag_data, length) 4228560087959233995
+protocol.h:type(struct wm_drag_data, offset) 4228560087959233995
+protocol.h:type(struct wm_drag_data, request) 4228560087959233995
+protocol.h:type(struct wm_drag_data, reserved) 4228560087959233995
+protocol.h:type(struct wm_drag_start, actions) 4228560087959233995
+protocol.h:type(struct wm_drag_start, bytes) 4228560087959233995
+protocol.h:type(struct wm_drag_start, count) 4228560087959233995
+protocol.h:type(struct wm_drag_start, header) 810741221391130928
+protocol.h:type(struct wm_drag_start, request) 4228560087959233995
+protocol.h:type(struct wm_ev_action_done, error) 3143511548502526014
+protocol.h:type(struct wm_ev_action_done, header) 810741221391130928
+protocol.h:type(struct wm_ev_action_done, request) 4228560087959233995
+protocol.h:type(struct wm_ev_chosen, header) 810741221391130928
+protocol.h:type(struct wm_ev_chosen, mode) 8770437006160779238
+protocol.h:type(struct wm_ev_chosen, path_length) 4228560087959233995
+protocol.h:type(struct wm_ev_chosen, request) 4228560087959233995
+protocol.h:type(struct wm_ev_chosen, reserved) 6624670985826754953
+protocol.h:type(struct wm_ev_chosen, status) 3143511548502526014
+protocol.h:type(struct wm_ev_created, header) 810741221391130928
+protocol.h:type(struct wm_ev_created, height) 3143511548502526014
+protocol.h:type(struct wm_ev_created, request) 4228560087959233995
+protocol.h:type(struct wm_ev_created, serial) 4228560087959233995
+protocol.h:type(struct wm_ev_created, stride) 4228560087959233995
+protocol.h:type(struct wm_ev_created, width) 3143511548502526014
+protocol.h:type(struct wm_ev_drag, action) 4228560087959233995
+protocol.h:type(struct wm_ev_drag, actions) 4228560087959233995
+protocol.h:type(struct wm_ev_drag, bytes) 4228560087959233995
+protocol.h:type(struct wm_ev_drag, count) 4228560087959233995
+protocol.h:type(struct wm_ev_drag, drag) 4228560087959233995
+protocol.h:type(struct wm_ev_drag, header) 810741221391130928
+protocol.h:type(struct wm_ev_drag, modifiers) 4228560087959233995
+protocol.h:type(struct wm_ev_drag, x) 3143511548502526014
+protocol.h:type(struct wm_ev_drag, y) 3143511548502526014
+protocol.h:type(struct wm_ev_drag_done, action) 4228560087959233995
+protocol.h:type(struct wm_ev_drag_done, drag) 4228560087959233995
+protocol.h:type(struct wm_ev_drag_done, header) 810741221391130928
+protocol.h:type(struct wm_ev_drag_done, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_drag_done, result) 4228560087959233995
+protocol.h:type(struct wm_ev_drag_started, drag) 4228560087959233995
+protocol.h:type(struct wm_ev_drag_started, error) 3143511548502526014
+protocol.h:type(struct wm_ev_drag_started, header) 810741221391130928
+protocol.h:type(struct wm_ev_drag_started, request) 4228560087959233995
+protocol.h:type(struct wm_ev_drag_started, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_failed, error) 3143511548502526014
+protocol.h:type(struct wm_ev_failed, header) 810741221391130928
+protocol.h:type(struct wm_ev_failed, request) 4228560087959233995
+protocol.h:type(struct wm_ev_frame, frame) 2930216532891176188
+protocol.h:type(struct wm_ev_frame, header) 810741221391130928
+protocol.h:type(struct wm_ev_frame, next_ns) 2930216532891176188
+protocol.h:type(struct wm_ev_frame, period_ns) 2930216532891176188
+protocol.h:type(struct wm_ev_frame, time_ns) 2930216532891176188
+protocol.h:type(struct wm_ev_input, event) 6614104272659518043
+protocol.h:type(struct wm_ev_input, header) 810741221391130928
+protocol.h:type(struct wm_ev_input_from, input) 4827331669629867829
+protocol.h:type(struct wm_ev_input_from, origin) 4228560087959233995
+protocol.h:type(struct wm_ev_input_from, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_key_target, dock_height) 3143511548502526014
+protocol.h:type(struct wm_ev_key_target, header) 810741221391130928
+protocol.h:type(struct wm_ev_key_target, modifiers) 4228560087959233995
+protocol.h:type(struct wm_ev_key_target, reason) 4228560087959233995
+protocol.h:type(struct wm_ev_key_target, refused_key) 4228560087959233995
+protocol.h:type(struct wm_ev_key_target, text) 2192606180170627464
+protocol.h:type(struct wm_ev_key_target, title) 7006638621408375791
+protocol.h:type(struct wm_ev_magnifier, header) 810741221391130928
+protocol.h:type(struct wm_ev_magnifier, height) 3143511548502526014
+protocol.h:type(struct wm_ev_magnifier, on) 4228560087959233995
+protocol.h:type(struct wm_ev_magnifier, reason) 4228560087959233995
+protocol.h:type(struct wm_ev_magnifier, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_magnifier, text) 2192606180170627464
+protocol.h:type(struct wm_ev_magnifier, width) 3143511548502526014
+protocol.h:type(struct wm_ev_magnifier, zoom_pct) 4228560087959233995
+protocol.h:type(struct wm_ev_menu_open, header) 810741221391130928
+protocol.h:type(struct wm_ev_menu_open, index) 3143511548502526014
+protocol.h:type(struct wm_ev_menu_open, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_menubar, count) 4228560087959233995
+protocol.h:type(struct wm_ev_menubar, header) 810741221391130928
+protocol.h:type(struct wm_ev_menubar, top) 3143511548502526014
+protocol.h:type(struct wm_ev_menubar, x) 5867056887799903515
+protocol.h:type(struct wm_ev_presented, header) 810741221391130928
+protocol.h:type(struct wm_ev_presented, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_presented, serial) 4228560087959233995
+protocol.h:type(struct wm_ev_resize, header) 810741221391130928
+protocol.h:type(struct wm_ev_resize, height) 3143511548502526014
+protocol.h:type(struct wm_ev_resize, serial) 4228560087959233995
+protocol.h:type(struct wm_ev_resize, stride) 4228560087959233995
+protocol.h:type(struct wm_ev_resize, width) 3143511548502526014
+protocol.h:type(struct wm_ev_saved, header) 810741221391130928
+protocol.h:type(struct wm_ev_saved, request) 4228560087959233995
+protocol.h:type(struct wm_ev_saved, status) 3143511548502526014
+protocol.h:type(struct wm_ev_settings, choices) 7228881062485142270
+protocol.h:type(struct wm_ev_settings, header) 810741221391130928
+protocol.h:type(struct wm_ev_snip, header) 810741221391130928
+protocol.h:type(struct wm_ev_snip, height) 3143511548502526014
+protocol.h:type(struct wm_ev_snip, mode) 4228560087959233995
+protocol.h:type(struct wm_ev_snip, reserved) 4649728679154797629
+protocol.h:type(struct wm_ev_snip, result) 4228560087959233995
+protocol.h:type(struct wm_ev_snip, text) 2192606180170627464
+protocol.h:type(struct wm_ev_snip, width) 3143511548502526014
+protocol.h:type(struct wm_ev_state, header) 810741221391130928
+protocol.h:type(struct wm_ev_state, on) 4228560087959233995
+protocol.h:type(struct wm_ev_state, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_stats, callbacks) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, compose_ns_avg) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, compose_ns_max) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, copy_ns_avg) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, frames) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, header) 810741221391130928
+protocol.h:type(struct wm_ev_stats, last_frame) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, last_pixels) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, last_time_ns) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, late_ns_max) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, missed) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, period_ns) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, pixels) 2930216532891176188
+protocol.h:type(struct wm_ev_stats, refresh_mhz) 4228560087959233995
+protocol.h:type(struct wm_ev_stats, request) 4228560087959233995
+protocol.h:type(struct wm_ev_stats, screen_pixels) 2930216532891176188
+protocol.h:type(struct wm_ev_summon, header) 810741221391130928
+protocol.h:type(struct wm_ev_summon, reason) 4228560087959233995
+protocol.h:type(struct wm_ev_summon, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_transfer_port, header) 810741221391130928
+protocol.h:type(struct wm_ev_transfer_port, status) 3143511548502526014
+protocol.h:type(struct wm_ev_transfer_port, version) 4228560087959233995
+protocol.h:type(struct wm_ev_tray, button) 4228560087959233995
+protocol.h:type(struct wm_ev_tray, header) 810741221391130928
+protocol.h:type(struct wm_ev_tray, id) 4228560087959233995
+protocol.h:type(struct wm_ev_tray_menu, header) 810741221391130928
+protocol.h:type(struct wm_ev_tray_menu, id) 4228560087959233995
+protocol.h:type(struct wm_ev_tray_menu, item) 4228560087959233995
+protocol.h:type(struct wm_ev_welcome, header) 810741221391130928
+protocol.h:type(struct wm_ev_welcome, refresh_mhz) 4228560087959233995
+protocol.h:type(struct wm_ev_welcome, screen_height) 3143511548502526014
+protocol.h:type(struct wm_ev_welcome, screen_width) 3143511548502526014
+protocol.h:type(struct wm_ev_welcome, version) 4228560087959233995
+protocol.h:type(struct wm_ev_welcome, work_height) 3143511548502526014
+protocol.h:type(struct wm_ev_window, change) 4228560087959233995
+protocol.h:type(struct wm_ev_window, entry) 4565876424570570510
+protocol.h:type(struct wm_ev_window, header) 810741221391130928
+protocol.h:type(struct wm_ev_window, request) 4228560087959233995
+protocol.h:type(struct wm_ev_window_list_end, count) 4228560087959233995
+protocol.h:type(struct wm_ev_window_list_end, header) 810741221391130928
+protocol.h:type(struct wm_ev_window_list_end, more) 4228560087959233995
+protocol.h:type(struct wm_ev_window_list_end, request) 4228560087959233995
+protocol.h:type(struct wm_ev_window_list_end, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_window_list_overflow, header) 810741221391130928
+protocol.h:type(struct wm_ev_window_list_overflow, lost) 4228560087959233995
+protocol.h:type(struct wm_ev_window_list_overflow, reserved) 4228560087959233995
+protocol.h:type(struct wm_flip, frame) 4228560087959233995
+protocol.h:type(struct wm_flip, header) 810741221391130928
+protocol.h:type(struct wm_flip, serial) 4228560087959233995
+protocol.h:type(struct wm_fullscreen, header) 810741221391130928
+protocol.h:type(struct wm_fullscreen, on) 4228560087959233995
+protocol.h:type(struct wm_fullscreen, reserved) 4228560087959233995
+protocol.h:type(struct wm_get_stats, header) 810741221391130928
+protocol.h:type(struct wm_get_stats, request) 4228560087959233995
+protocol.h:type(struct wm_get_stats, reserved) 4228560087959233995
+protocol.h:type(struct wm_header, type) 4228560087959233995
+protocol.h:type(struct wm_header, window) 4228560087959233995
+protocol.h:type(struct wm_hello, header) 810741221391130928
+protocol.h:type(struct wm_hello, reserved) 4228560087959233995
+protocol.h:type(struct wm_hello, version) 4228560087959233995
+protocol.h:type(struct wm_key_send, action) 4228560087959233995
+protocol.h:type(struct wm_key_send, header) 810741221391130928
+protocol.h:type(struct wm_key_send, key) 4228560087959233995
+protocol.h:type(struct wm_keyboard_start, header) 810741221391130928
+protocol.h:type(struct wm_keyboard_start, how) 4228560087959233995
+protocol.h:type(struct wm_keyboard_start, reserved) 4228560087959233995
+protocol.h:type(struct wm_list_windows, after) 4228560087959233995
+protocol.h:type(struct wm_list_windows, header) 810741221391130928
+protocol.h:type(struct wm_list_windows, request) 4228560087959233995
+protocol.h:type(struct wm_magnify, header) 810741221391130928
+protocol.h:type(struct wm_magnify, height) 3143511548502526014
+protocol.h:type(struct wm_magnify, on) 4228560087959233995
+protocol.h:type(struct wm_magnify, width) 3143511548502526014
+protocol.h:type(struct wm_magnify, zoom_pct) 4228560087959233995
+protocol.h:type(struct wm_menu_title, access_at) 8770437006160779238
+protocol.h:type(struct wm_menu_title, flags) 8770437006160779238
+protocol.h:type(struct wm_menu_title, reserved) 6625511012710518932
+protocol.h:type(struct wm_menu_title, text) 4513786276167527095
+protocol.h:type(struct wm_menubar, count) 4228560087959233995
+protocol.h:type(struct wm_menubar, header) 810741221391130928
+protocol.h:type(struct wm_menubar, reserved) 4228560087959233995
+protocol.h:type(struct wm_menubar, titles) 6098564156320663904
+protocol.h:type(struct wm_notify, body) 6082121135459172941
+protocol.h:type(struct wm_notify, header) 810741221391130928
+protocol.h:type(struct wm_notify, icon) 8297014472822945881
+protocol.h:type(struct wm_notify, title) 8297014472822945881
+protocol.h:type(struct wm_path_piece, bytes) 756854164856236244
+protocol.h:type(struct wm_path_piece, header) 810741221391130928
+protocol.h:type(struct wm_path_piece, length) 2856468399610700180
+protocol.h:type(struct wm_path_piece, offset) 2856468399610700180
+protocol.h:type(struct wm_path_piece, request) 4228560087959233995
+protocol.h:type(struct wm_portal_answer, header) 810741221391130928
+protocol.h:type(struct wm_portal_answer, path_length) 4228560087959233995
+protocol.h:type(struct wm_portal_answer, reserved) 4228560087959233995
+protocol.h:type(struct wm_portal_answer, status) 3143511548502526014
+protocol.h:type(struct wm_portal_answer, ticket) 4228560087959233995
+protocol.h:type(struct wm_portal_finish, commit) 4228560087959233995
+protocol.h:type(struct wm_portal_finish, header) 810741221391130928
+protocol.h:type(struct wm_portal_finish, ticket) 4228560087959233995
+protocol.h:type(struct wm_portal_port, header) 810741221391130928
+protocol.h:type(struct wm_portal_port, reserved) 4228560087959233995
+protocol.h:type(struct wm_portal_port, ticket) 4228560087959233995
+protocol.h:type(struct wm_portal_saved, header) 810741221391130928
+protocol.h:type(struct wm_portal_saved, status) 3143511548502526014
+protocol.h:type(struct wm_portal_saved, ticket) 4228560087959233995
+protocol.h:type(struct wm_present, count) 4228560087959233995
+protocol.h:type(struct wm_present, header) 810741221391130928
+protocol.h:type(struct wm_present, rects) 1286133567758264596
+protocol.h:type(struct wm_present, serial) 4228560087959233995
+protocol.h:type(struct wm_rect, h) 3143511548502526014
+protocol.h:type(struct wm_rect, w) 3143511548502526014
+protocol.h:type(struct wm_rect, x) 3143511548502526014
+protocol.h:type(struct wm_rect, y) 3143511548502526014
+protocol.h:type(struct wm_save_finish, commit) 4228560087959233995
+protocol.h:type(struct wm_save_finish, header) 810741221391130928
+protocol.h:type(struct wm_save_finish, request) 4228560087959233995
+protocol.h:type(struct wm_set_cursor, cursor) 4228560087959233995
+protocol.h:type(struct wm_set_cursor, header) 810741221391130928
+protocol.h:type(struct wm_set_cursor, reserved) 4228560087959233995
+protocol.h:type(struct wm_set_size, header) 810741221391130928
+protocol.h:type(struct wm_set_size, height) 3143511548502526014
+protocol.h:type(struct wm_set_size, width) 3143511548502526014
+protocol.h:type(struct wm_set_title, header) 810741221391130928
+protocol.h:type(struct wm_set_title, title) 7006638621408375791
+protocol.h:type(struct wm_snip, delay_s) 4228560087959233995
+protocol.h:type(struct wm_snip, header) 810741221391130928
+protocol.h:type(struct wm_snip, mode) 4228560087959233995
+protocol.h:type(struct wm_transfer_connect, header) 810741221391130928
+protocol.h:type(struct wm_transfer_connect, reserved) 4649728679154797629
+protocol.h:type(struct wm_transfer_port, header) 810741221391130928
+protocol.h:type(struct wm_transfer_port, reserved) 4228560087959233995
+protocol.h:type(struct wm_transfer_port, version) 4228560087959233995
+protocol.h:type(struct wm_tray_menu, count) 4228560087959233995
+protocol.h:type(struct wm_tray_menu, header) 810741221391130928
+protocol.h:type(struct wm_tray_menu, id) 4228560087959233995
+protocol.h:type(struct wm_tray_menu, items) 7540381852619943079
+protocol.h:type(struct wm_tray_menu_item, flags) 8770437006160779238
+protocol.h:type(struct wm_tray_menu_item, label) 5175231580806323161
+protocol.h:type(struct wm_tray_remove, header) 810741221391130928
+protocol.h:type(struct wm_tray_remove, id) 4228560087959233995
+protocol.h:type(struct wm_tray_set, header) 810741221391130928
+protocol.h:type(struct wm_tray_set, icon) 8297014472822945881
+protocol.h:type(struct wm_tray_set, id) 4228560087959233995
+protocol.h:type(struct wm_tray_set, tooltip) 2192606180170627464
+protocol.h:type(struct wm_watch_windows, header) 810741221391130928
+protocol.h:type(struct wm_watch_windows, on) 4228560087959233995
+protocol.h:type(struct wm_watch_windows, reserved) 4228560087959233995
+protocol.h:type(struct wm_window_action, action) 4228560087959233995
+protocol.h:type(struct wm_window_action, header) 810741221391130928
+protocol.h:type(struct wm_window_action, request) 4228560087959233995
+protocol.h:type(struct wm_window_entry, app) 5166505856526543690
+protocol.h:type(struct wm_window_entry, icon) 8297014472822945881
+protocol.h:type(struct wm_window_entry, id) 4228560087959233995
+protocol.h:type(struct wm_window_entry, pid) 5613958682276620083
+protocol.h:type(struct wm_window_entry, program) 5166505856526543690
+protocol.h:type(struct wm_window_entry, state) 4228560087959233995
+protocol.h:type(struct wm_window_entry, title) 7006638621408375791
+protocol.h:type(struct wm_window_entry, uid) 4228560087959233995
+protocol.h:type(struct wm_window_entry, workspace) 4228560087959233995
+signal.h:EXIT_IS_SIGNAL(-1105) 0
+signal.h:EXIT_IS_SIGNAL(-1205) 1
+signal.h:EXIT_IS_SIGNAL(1) 0
+signal.h:EXIT_IS_SIGNAL(9) 0
+signal.h:EXIT_SIGNALED(-1105) -95
+signal.h:EXIT_SIGNALED(-1205) 5
+signal.h:EXIT_SIGNALED(1) -1201
+signal.h:EXIT_SIGNALED(9) -1209
+signal.h:EXIT_SIGNAL_NUMBER(-1105) -95
+signal.h:EXIT_SIGNAL_NUMBER(-1205) 5
+signal.h:EXIT_SIGNAL_NUMBER(1) -1201
+signal.h:EXIT_SIGNAL_NUMBER(9) -1209
+signal.h:SIGMEMORY 23
+signal.h:SIGNAL_BIT(1) 1
+signal.h:SIGNAL_BIT(9) 256
+signal.h:SIGNAL_FLAGS 15
+signal.h:SIGNAL_FPU_MAGIC 1481655883
+signal.h:SIGNAL_FRAME_MAGIC 5428610300130182990
+signal.h:type(struct signal_action, flags) 4228560087959233995
+signal.h:type(struct signal_action, handler) 2930216532891176188
+signal.h:type(struct signal_action, mask) 2930216532891176188
+signal.h:type(struct signal_action, reserved) 4228560087959233995
+signal.h:type(struct signal_action, restorer) 2930216532891176188
+signal.h:type(struct signal_context, blocked) 2930216532891176188
+signal.h:type(struct signal_context, fpu) 6744861408283076158
+signal.h:type(struct signal_context, magic) 2930216532891176188
+signal.h:type(struct signal_context, r10) 2930216532891176188
+signal.h:type(struct signal_context, r11) 2930216532891176188
+signal.h:type(struct signal_context, r12) 2930216532891176188
+signal.h:type(struct signal_context, r13) 2930216532891176188
+signal.h:type(struct signal_context, r14) 2930216532891176188
+signal.h:type(struct signal_context, r15) 2930216532891176188
+signal.h:type(struct signal_context, r8) 2930216532891176188
+signal.h:type(struct signal_context, r9) 2930216532891176188
+signal.h:type(struct signal_context, rax) 2930216532891176188
+signal.h:type(struct signal_context, rbp) 2930216532891176188
+signal.h:type(struct signal_context, rbx) 2930216532891176188
+signal.h:type(struct signal_context, rcx) 2930216532891176188
+signal.h:type(struct signal_context, rdi) 2930216532891176188
+signal.h:type(struct signal_context, rdx) 2930216532891176188
+signal.h:type(struct signal_context, rflags) 2930216532891176188
+signal.h:type(struct signal_context, rip) 2930216532891176188
+signal.h:type(struct signal_context, rsi) 2930216532891176188
+signal.h:type(struct signal_context, rsp) 2930216532891176188
+signal.h:type(struct signal_fpu_info, features) 2930216532891176188
+signal.h:type(struct signal_fpu_info, format) 4228560087959233995
+signal.h:type(struct signal_fpu_info, magic) 4228560087959233995
+signal.h:type(struct signal_fpu_info, reserved) 4646698425108015788
+signal.h:type(struct signal_fpu_info, size) 4228560087959233995
+signal.h:type(struct signal_frame, context) 8926756461820861624
+signal.h:type(struct signal_frame, info) 170523986773453897
+signal.h:type(struct signal_frame, return_address) 2930216532891176188
+signal.h:type(struct signal_info, code) 3143511548502526014
+signal.h:type(struct signal_info, sender_pid) 5613958682276620083
+signal.h:type(struct signal_info, sender_uid) 4228560087959233995
+signal.h:type(struct signal_info, signal) 3143511548502526014
+signal.h:type(struct signal_info, status) 3143511548502526014
+signal.h:type(struct signal_stack, base) 2930216532891176188
+signal.h:type(struct signal_stack, flags) 4228560087959233995
+signal.h:type(struct signal_stack, reserved) 4228560087959233995
+signal.h:type(struct signal_stack, size) 2930216532891176188
+socket.h:SOCKET_DATAGRAM_TRUNCATED 1
+socket.h:SOCKET_RECV_DATAGRAM 16
+socket.h:alignof(struct socket_datagram) 8
+socket.h:offsetof(struct socket_datagram, flags) 12
+socket.h:offsetof(struct socket_datagram, from) 0
+socket.h:offsetof(struct socket_datagram, length) 8
+socket.h:offsetof(struct socket_datagram, reserved) 16
+socket.h:sizeof(struct socket_datagram) 24
+socket.h:type(struct socket_address, address) 4228560087959233995
+socket.h:type(struct socket_address, port) 2856468399610700180
+socket.h:type(struct socket_address, reserved) 2856468399610700180
+socket.h:type(struct socket_datagram, flags) 4228560087959233995
+socket.h:type(struct socket_datagram, from) 1722226742044860906
+socket.h:type(struct socket_datagram, length) 4228560087959233995
+socket.h:type(struct socket_datagram, reserved) 2930216532891176188
+socket.h:type(struct socket_info, bytes_received) 2930216532891176188
+socket.h:type(struct socket_info, bytes_sent) 2930216532891176188
+socket.h:type(struct socket_info, cwnd) 4228560087959233995
+socket.h:type(struct socket_info, flags) 4228560087959233995
+socket.h:type(struct socket_info, local) 1722226742044860906
+socket.h:type(struct socket_info, pid) 5613958682276620083
+socket.h:type(struct socket_info, receive_queue) 4228560087959233995
+socket.h:type(struct socket_info, remote) 1722226742044860906
+socket.h:type(struct socket_info, reserved) 4228560087959233995
+socket.h:type(struct socket_info, retransmits) 4228560087959233995
+socket.h:type(struct socket_info, rtt_ms) 4228560087959233995
+socket.h:type(struct socket_info, send_queue) 4228560087959233995
+socket.h:type(struct socket_info, state) 4228560087959233995
+socket.h:type(struct socket_info, type) 4228560087959233995
+socket.h:type(struct socket_info, uid) 4228560087959233995
+syscall.h:ACCOUNT_CREATE 1
+syscall.h:ACCOUNT_DELETE 2
+syscall.h:ACCOUNT_DELETE_HOME 1
+syscall.h:ACCOUNT_REQUEST_PASSWORD_MAX 129
+syscall.h:ACCOUNT_SET_PASSWORD 3
+syscall.h:ACCOUNT_STATUS 4
+syscall.h:ACCOUNT_STATUS_HOMES_KEPT 2
+syscall.h:ACCOUNT_STATUS_HOME_LATER 1
+syscall.h:ACCOUNT_STATUS_PERSISTENT 1
+syscall.h:ACCOUNT_STATUS_ROOT_DEFAULT 4
+syscall.h:CONSOLE_FOREGROUND_SET 4
+syscall.h:CONSOLE_FOREGROUND_SIGNAL 6
+syscall.h:CONSOLE_INTERRUPTS 5
+syscall.h:CONSOLE_MODE_FLAGS 15
+syscall.h:EXIT_CRASHED(-1105) 5
+syscall.h:EXIT_CRASHED(-1205) 105
+syscall.h:EXIT_CRASHED(1) -1101
+syscall.h:EXIT_CRASHED(9) -1109
+syscall.h:EXIT_CRASH_VECTOR(-1105) 5
+syscall.h:EXIT_CRASH_VECTOR(-1205) 105
+syscall.h:EXIT_CRASH_VECTOR(1) -1101
+syscall.h:EXIT_CRASH_VECTOR(9) -1109
+syscall.h:EXIT_IS_CRASH(-1105) 1
+syscall.h:EXIT_IS_CRASH(-1205) 0
+syscall.h:EXIT_IS_CRASH(1) 0
+syscall.h:EXIT_IS_CRASH(9) 0
+syscall.h:HANDLE_WAIT_SET_MASK 1
+syscall.h:LOGIN_FLAG_ACCOUNTS_DAMAGED 32
+syscall.h:LOGIN_FLAG_ACCOUNTS_UNREADABLE 64
+syscall.h:LOGIN_FLAG_NO_SETTINGS 16
+syscall.h:LOGIN_PASSWORD 10
+syscall.h:LOGIN_ROOT2_ARGS_MAX 8
+syscall.h:LOGIN_ROOT2_PROGRAM_MAX 64
+syscall.h:LOGIN_ROOT_ARGS_MAX 4
+syscall.h:LOGIN_ROOT_DIALOG 11
+syscall.h:LOGIN_ROOT_JOB_LIST 1
+syscall.h:LOGIN_ROOT_JOB_PROGRAM 2
+syscall.h:LOGIN_ROOT_JOB_REFUSED 3
+syscall.h:LOGIN_ROOT_RUN 9
+syscall.h:LOGIN_ROOT_RUN_VERSION 1
+syscall.h:LOGIN_ROOT_RUN_VERSION2 2
+syscall.h:LOGIN_ROOT_TOOL_NOTE#text 4805941077639241266
+syscall.h:POWER_POLICY_BACKLIGHT 5
+syscall.h:PROCESS_ENTRY_PRIORITY(1) 0
+syscall.h:PROCESS_ENTRY_PRIORITY(9) 0
+syscall.h:RIGHTS_KNOWN 31
+syscall.h:SYS_ACCOUNT 95
+syscall.h:SYS_CAMERA 97
+syscall.h:SYS_FILE_BENEATH 99
+syscall.h:SYS_FILE_PREAD 93
+syscall.h:SYS_FILE_PWRITE 94
+syscall.h:SYS_FILE_TIMES 96
+syscall.h:SYS_PORT_RECEIVE_WHO 98
+syscall.h:alignof(struct account_deleted) 4
+syscall.h:alignof(struct account_request) 4
+syscall.h:alignof(struct account_status) 4
+syscall.h:alignof(struct handle_wait_signals) 8
+syscall.h:alignof(struct login_root_run) 4
+syscall.h:alignof(struct login_root_run2) 4
+syscall.h:alignof(struct port_message_who) 8
+syscall.h:offsetof(struct account_deleted, home_error) 0
+syscall.h:offsetof(struct account_deleted, kept) 8
+syscall.h:offsetof(struct account_deleted, reserved) 4
+syscall.h:offsetof(struct account_request, flags) 164
+syscall.h:offsetof(struct account_request, name) 0
+syscall.h:offsetof(struct account_request, password) 32
+syscall.h:offsetof(struct account_request, reserved) 161
+syscall.h:offsetof(struct account_status, flags) 0
+syscall.h:offsetof(struct account_status, homes) 8
+syscall.h:offsetof(struct account_status, reserved) 4
+syscall.h:offsetof(struct handle_wait_signals, flags) 24
+syscall.h:offsetof(struct handle_wait_signals, mask) 0
+syscall.h:offsetof(struct handle_wait_signals, pending) 16
+syscall.h:offsetof(struct handle_wait_signals, reserved) 28
+syscall.h:offsetof(struct handle_wait_signals, watch) 8
+syscall.h:offsetof(struct login_root_run, argc) 4
+syscall.h:offsetof(struct login_root_run, args) 169
+syscall.h:offsetof(struct login_root_run, password) 24
+syscall.h:offsetof(struct login_root_run, program) 153
+syscall.h:offsetof(struct login_root_run, reserved) 20
+syscall.h:offsetof(struct login_root_run, std) 8
+syscall.h:offsetof(struct login_root_run, version) 0
+syscall.h:offsetof(struct login_root_run2, argc) 8
+syscall.h:offsetof(struct login_root_run2, args) 221
+syscall.h:offsetof(struct login_root_run2, job) 4
+syscall.h:offsetof(struct login_root_run2, password) 28
+syscall.h:offsetof(struct login_root_run2, program) 157
+syscall.h:offsetof(struct login_root_run2, reserved) 24
+syscall.h:offsetof(struct login_root_run2, std) 12
+syscall.h:offsetof(struct login_root_run2, version) 0
+syscall.h:offsetof(struct port_message_who, handle) 8
+syscall.h:offsetof(struct port_message_who, sender_agent) 20
+syscall.h:offsetof(struct port_message_who, sender_pid) 0
+syscall.h:offsetof(struct port_message_who, sender_uid) 16
+syscall.h:offsetof(struct port_message_who, size) 12
+syscall.h:sizeof(struct account_deleted) 264
+syscall.h:sizeof(struct account_request) 168
+syscall.h:sizeof(struct account_status) 264
+syscall.h:sizeof(struct handle_wait_signals) 32
+syscall.h:sizeof(struct login_root_run) 1196
+syscall.h:sizeof(struct login_root_run2) 2272
+syscall.h:sizeof(struct port_message_who) 24
+syscall.h:type(struct account_deleted, home_error) 3143511548502526014
+syscall.h:type(struct account_deleted, kept) 1936117769192265618
+syscall.h:type(struct account_deleted, reserved) 4228560087959233995
+syscall.h:type(struct account_entry, description) 7006638621408375791
+syscall.h:type(struct account_entry, gid) 4228560087959233995
+syscall.h:type(struct account_entry, group) 5166505856526543690
+syscall.h:type(struct account_entry, name) 5166505856526543690
+syscall.h:type(struct account_entry, uid) 4228560087959233995
+syscall.h:type(struct account_request, flags) 4228560087959233995
+syscall.h:type(struct account_request, name) 5166505856526543690
+syscall.h:type(struct account_request, password) 5432075567379397823
+syscall.h:type(struct account_request, reserved) 6624670985826754953
+syscall.h:type(struct account_status, flags) 4228560087959233995
+syscall.h:type(struct account_status, homes) 1936117769192265618
+syscall.h:type(struct account_status, reserved) 4228560087959233995
+syscall.h:type(struct console_info, columns) 4228560087959233995
+syscall.h:type(struct console_info, flags) 4228560087959233995
+syscall.h:type(struct console_info, modes) 4228560087959233995
+syscall.h:type(struct console_info, rows) 4228560087959233995
+syscall.h:type(struct console_mode, depth) 8770437006160779238
+syscall.h:type(struct console_mode, flags) 4228560087959233995
+syscall.h:type(struct console_mode, min) 8770437006160779238
+syscall.h:type(struct console_mode, reserved) 8770437006160779238
+syscall.h:type(struct console_mode, time) 8770437006160779238
+syscall.h:type(struct cpu_stats, apic_id) 4228560087959233995
+syscall.h:type(struct cpu_stats, idle_ticks) 2930216532891176188
+syscall.h:type(struct cpu_stats, index) 4228560087959233995
+syscall.h:type(struct cpu_stats, online_ms) 2930216532891176188
+syscall.h:type(struct cpu_stats, reserved) 4228560087959233995
+syscall.h:type(struct cpu_stats, ticks_per_second) 4228560087959233995
+syscall.h:type(struct cpu_stats, total_ticks) 2930216532891176188
+syscall.h:type(struct handle_wait, handle) 3143511548502526014
+syscall.h:type(struct handle_wait, ready) 4228560087959233995
+syscall.h:type(struct handle_wait, reserved) 4228560087959233995
+syscall.h:type(struct handle_wait, wanted) 4228560087959233995
+syscall.h:type(struct handle_wait_signals, flags) 4228560087959233995
+syscall.h:type(struct handle_wait_signals, mask) 2930216532891176188
+syscall.h:type(struct handle_wait_signals, pending) 2930216532891176188
+syscall.h:type(struct handle_wait_signals, reserved) 4228560087959233995
+syscall.h:type(struct handle_wait_signals, watch) 2930216532891176188
+syscall.h:type(struct login_info, accounts) 4228560087959233995
+syscall.h:type(struct login_info, flags) 4228560087959233995
+syscall.h:type(struct login_info, last_name) 5166505856526543690
+syscall.h:type(struct login_info, reserved) 4517445450865456403
+syscall.h:type(struct login_root_run, argc) 4228560087959233995
+syscall.h:type(struct login_root_run, args) 8293341551945132626
+syscall.h:type(struct login_root_run, password) 5432075567379397823
+syscall.h:type(struct login_root_run, program) 6361241788491730656
+syscall.h:type(struct login_root_run, reserved) 4228560087959233995
+syscall.h:type(struct login_root_run, std) 642070777687889677
+syscall.h:type(struct login_root_run, version) 4228560087959233995
+syscall.h:type(struct login_root_run2, argc) 4228560087959233995
+syscall.h:type(struct login_root_run2, args) 5520885386098568718
+syscall.h:type(struct login_root_run2, job) 4228560087959233995
+syscall.h:type(struct login_root_run2, password) 5432075567379397823
+syscall.h:type(struct login_root_run2, program) 7006638621408375791
+syscall.h:type(struct login_root_run2, reserved) 4228560087959233995
+syscall.h:type(struct login_root_run2, std) 642070777687889677
+syscall.h:type(struct login_root_run2, version) 4228560087959233995
+syscall.h:type(struct port_message_info, handle) 3143511548502526014
+syscall.h:type(struct port_message_info, sender_pid) 5613958682276620083
+syscall.h:type(struct port_message_info, size) 4228560087959233995
+syscall.h:type(struct port_message_who, handle) 3143511548502526014
+syscall.h:type(struct port_message_who, sender_agent) 4228560087959233995
+syscall.h:type(struct port_message_who, sender_pid) 5613958682276620083
+syscall.h:type(struct port_message_who, sender_uid) 4228560087959233995
+syscall.h:type(struct port_message_who, size) 4228560087959233995
+syscall.h:type(struct process_entry, cpu_time_ms) 2930216532891176188
+syscall.h:type(struct process_entry, exit_code) 3143511548502526014
+syscall.h:type(struct process_entry, flags) 4228560087959233995
+syscall.h:type(struct process_entry, handles) 4228560087959233995
+syscall.h:type(struct process_entry, memory_bytes) 2930216532891176188
+syscall.h:type(struct process_entry, name) 7006638621408375791
+syscall.h:type(struct process_entry, parent_pid) 5613958682276620083
+syscall.h:type(struct process_entry, pid) 5613958682276620083
+syscall.h:type(struct process_entry, start_ms) 2930216532891176188
+syscall.h:type(struct process_entry, state) 4228560087959233995
+syscall.h:type(struct process_entry, threads) 4228560087959233995
+syscall.h:type(struct process_entry, uid) 4228560087959233995
+syscall.h:type(struct system_info, kernel_heap) 2930216532891176188
+syscall.h:type(struct system_info, kernel_heap_peak) 2930216532891176188
+syscall.h:type(struct system_info, log_failures) 4228560087959233995
+syscall.h:type(struct system_info, log_warnings) 4228560087959233995
+syscall.h:type(struct system_info, own_memory) 2930216532891176188
+syscall.h:type(struct system_info, processes) 4228560087959233995
+syscall.h:type(struct system_info, ram_available) 2930216532891176188
+syscall.h:type(struct system_info, ram_managed) 2930216532891176188
+syscall.h:type(struct system_info, ram_peak_used) 2930216532891176188
+syscall.h:type(struct system_info, ram_reported) 2930216532891176188
+syscall.h:type(struct system_info, ram_reserved) 2930216532891176188
+syscall.h:type(struct system_info, reserved) 4228560087959233995
+syscall.h:type(struct system_info, uptime_ms) 2930216532891176188
+thread.h:THREAD_GET_NAME 10
+thread.h:THREAD_NAME_LENGTH_MAX 31
+thread.h:THREAD_SET_NAME 9
+thread.h:type(struct thread_create, argument) 2930216532891176188
+thread.h:type(struct thread_create, clear_id) 2930216532891176188
+thread.h:type(struct thread_create, entry) 2930216532891176188
+thread.h:type(struct thread_create, flags) 4228560087959233995
+thread.h:type(struct thread_create, reserved) 4228560087959233995
+thread.h:type(struct thread_create, set_id) 2930216532891176188
+thread.h:type(struct thread_create, stack_top) 2930216532891176188
+thread.h:type(struct thread_create, tls) 2930216532891176188

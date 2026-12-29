@@ -80,6 +80,17 @@ bool rwsem_write_held_by_me(const struct rwsem *s)
 
 /* ------------------------------------------------------- granting -- */
 
+/* One more reader (s->lock held). The count can't reach the limit while
+ * the kernel has at most THREADS_MAX_TOTAL threads, each holding a given
+ * rwsem once (held_slot), but the rwsem keeps its own invariant: a wrap
+ * would let a writer in beside readers, so it stops loudly instead (the
+ * outside review of src/sync). */
+static void add_reader_locked(struct rwsem *s)
+{
+    KASSERT(s->readers < UINT32_MAX);
+    s->readers++;
+}
+
 /* The lock may have come free (s->lock held): grant it to the head of the
  * queue - a writer alone, or every reader up to the next writer. */
 static void grant_locked(struct rwsem *s)
@@ -97,7 +108,7 @@ static void grant_locked(struct rwsem *s)
         }
         if (s->writer != NULL)
             return;
-        s->readers++;
+        add_reader_locked(s);
         list_remove(&w->node);
         w->granted = true;
         wait_queue_wake_all(&w->queue);
@@ -128,7 +139,7 @@ void rwsem_read_lock(struct rwsem *s)
     uint64_t flags = spin_lock_irqsave(&s->lock);
     /* Not past anyone waiting (FAIRNESS): a writer may be first in line. */
     if (s->writer == NULL && list_empty(&s->waiters)) {
-        s->readers++;
+        add_reader_locked(s);
         spin_unlock_irqrestore(&s->lock, flags);
     } else {
         wait_for_grant(s, self, false, flags);
@@ -146,7 +157,7 @@ bool rwsem_try_read_lock(struct rwsem *s)
     uint64_t flags = spin_lock_irqsave(&s->lock);
     bool taken = s->writer == NULL && list_empty(&s->waiters);
     if (taken)
-        s->readers++;
+        add_reader_locked(s);
     spin_unlock_irqrestore(&s->lock, flags);
     if (taken)
         note_held(self, s);

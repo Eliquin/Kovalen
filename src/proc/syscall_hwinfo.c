@@ -188,7 +188,11 @@ static void random_answer(struct hwinfo_random *r)
         r->flags |= HWINFO_RANDOM_JITTER_UNTRUSTED;
     if (st->cpu_broken)
         r->flags |= HWINFO_RANDOM_CPU_BROKEN;
-    uint64_t credited = (uint64_t)st->credited_bits + st->pending_input_bits;
+    /* Not ready: the progress READY waits for - the pool's credit (READY
+     * comes from one reseed of 256 bits in it) - not the sum since boot,
+     * which counts bits earlier small reseeds already used. */
+    uint64_t credited = (uint64_t)(st->ready ? st->credited_bits : st->pool_bits) +
+                        st->pending_input_bits;
     r->credited_bits = credited > UINT32_MAX / 2 ? UINT32_MAX / 2 : (uint32_t)credited;
     r->ready_bits = HWINFO_RANDOM_READY_BITS;
     r->ready_ms = st->ready_ms;

@@ -46,6 +46,40 @@ name, so a firewall rule can name either).
 any person. An agent may make, start or change no agent - not even
 itself. The kernel checks this, not the `agents` program.
 
+**An agent ends with its person (K889).** When its owner's account is
+deleted, its agents are stopped and removed (`agents_owner_gone`, from
+`account_delete`): an agent acts for one person only, and the uid may be
+given to someone else later. Their log files stay. The uid is marked
+gone before the agents are looked for, under the lock `agent_create`
+checks the account under, so an AGENT_CREATE racing the deletion is
+either found and removed or refused (`-EINVAL`); a new account given the
+uid clears the mark.
+
+**One agent can't take its person's room (K861, K889 review).** A
+person's account holds at most 128 processes and 1024 threads (the last
+32 and 256 of the machine stay for root and the services); within that,
+one agent's programs at most 32 processes and 256 threads
+(`AGENT_PROCESS_MAX`, `-EAGAIN` past it), so a looping agent leaves its
+person room for the desktop, the session and their restarts.
+
+**A reason it gives** (AGENT_ASK) must be well-formed UTF-8, decoded
+strictly (no overlong forms, surrogates, nothing past U+10FFFF), with no
+character a person can't see as written: controls, line separators,
+characters that show nothing (zero widths, soft hyphen, fillers,
+variation selectors, tags, invisible operators, the BOM), the marks that
+turn text around, and the noncharacters (`agent_reason_ok`, abi/agent.h).
+
+**Its programs start no higher than NORMAL (K859)**, even when a service
+running higher starts one for it, and an agent's "lower only" priority
+check is made in one step with the change.
+
+**Logs say which agent acted (K889).** A security event made in an
+agent's program carries the agent's id (`struct security_event.agent`,
+`agent=N` in security.log); a program log line from one is tagged
+`name[pid] uid U agent N` in the kernel log. (LOG_READ's record has no
+agent field yet: `struct log_record` is in the frozen app interface v1.1,
+so that waits for its next version - PLAN.md K889.)
+
 ## 2. Grants: default nothing
 
 An agent starts with **no grant at all**. Each right is given separately,
@@ -219,6 +253,24 @@ Root's rules about an agent are rules about what goes out only (an agent
 listening for the network gets nothing in by a rule of its own). They
 are saved with the firewall's rules (`agent NAME` in firewall.conf).
 
+**What comes in (K889).** Root's firewall decides what reaches the
+machine at all; then what reaches an agent's program is bound to its
+grants as well. A connection it accepts, a datagram it receives, and a
+connected socket handed to it are let through only from a peer that one
+of its network grants - or one of root's `allow out ... agent NAME`
+rules - covers: the peer's address in the grant's network, and either
+the peer's port (the answers of a service it talks to: a DNS server's
+from port 53) or the agent's own port (a peer that may reach what it
+serves) in the grant's ports. So `net tcp to 10.0.0.5 port 8080` lets
+10.0.0.5 connect to the agent's port 8080, and nobody else. Loopback is
+no exception: an agent serving on 127.0.0.1 needs a grant naming
+127.0.0.1. A connection from anyone else is reset before the agent sees
+it, a datagram dropped unread (`src/net/socket.c`, `incoming_allowed`);
+each is counted on the socket and recorded (rule `net-incoming`) at the
+1st, 2nd, 4th, 8th... refusal on that socket, so a peer flooding an
+agent's port can't flood its log. Another program reading the same
+socket is judged by its own rules, not the agent's.
+
 ### 2.3 Revocation
 
 Taking a grant back (`agents revoke`, a timed grant ending, `agents
@@ -241,6 +293,31 @@ the person handed it there; one on another volume, or of the boot image
 read-only, stays, and so does the program's own image (running code).
 The program's next touch of an ended mapping faults, as at any address
 nothing maps. Each closing and unmapping is a record.
+
+**No handle slips past a revocation (K889).** The closing scans each of
+the agent's programs under its `agent_map_lock`; FILE_OPEN,
+FILE_BENEATH's open, SOCKET_ACCEPT and PORT_RECEIVE install their handle
+under the same lock. A receive checks and installs in one step; an open,
+which can wait on a disk, and an accept, which can wait for a caller,
+note the agent's revocation count first and, under the lock, look again
+if a grant was taken back in between (`agent_open_recheck`; for an
+accept the peer, as INCOMING judges it): refused unless the grants left
+cover it (an accepted connection is reset, the call says `-EACCES`).
+The closing judges a connection as INCOMING does - by the peer's port or
+its own - so taking back the grant that let a caller in ends the
+connection; and a file by what its handle may do (the write right and a
+file open for writing both needed), as the receive check does.
+
+**Handles an agent may receive** (PORT_RECEIVE, K889): an allow list -
+shared memory, ports and pipes (nothing a grant names), a file its
+folder grants cover (for writing only if it was sent with the write
+right), a socket with a network grant and, if connected, to a peer its
+grants cover. Any other kind - a terminal (it would type into a person's
+shell), the keyboard, the screen, sound, the microphone, the camera,
+another program's process, thread or resource group - is refused with a
+record (rule `handle-kind`); the message arrives without it. A program
+started as an agent gets as standard handles only pipes and files (the
+person's choice, as before).
 
 Honest limits: an operation already inside the kernel on that handle
 finishes; a socket closed this way ends with a normal close (data already
@@ -387,7 +464,7 @@ holds. Design agreed with the owner; not built yet.
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,
-as typed records (`struct agent_record`, version 1):
+as typed records (`struct agent_record`, version 2):
 
 | Field | |
 |---|---|
@@ -399,9 +476,16 @@ as typed records (`struct agent_record`, version 1):
 | `target` | the path (as volume:path), the address, the call |
 | `result` | 0, or the error the program got |
 | `approval` | none for most; a question's records say required, granted or denied (section 2.4), and a grant made by a person's answer says granted |
-| `grant`, `detail` | the grant it was about, and which rule decided, in words |
+| `grant`, `detail` | the grant it was about, and which rule decided, in words (60 bytes from version 2) |
+| `rule` | version 2 (K889): which rule decided, as a code (`AGENT_RULE_*`, abi/agent.h): `removed`, `folder-outside`, `folder-read-only`, `net-no-grant`, `net-not-covered`, `net-block-rule`, `net-incoming`, `call-not-in-lot`, `console`, `handle-not-covered`, `handle-kind`, `not-an-agents`, `other-program`, `grant-gone`; 0 (`none`) where nothing was refused. It takes the last 4 bytes that were `detail`'s, so the record stays 256 bytes and a version 1 reader still reads a whole string in `detail` |
 
-**Every refusal by an agent's grants is recorded.** Successful operations
+**Every refusal by an agent's grants is recorded** - and, since K889,
+every refused reach for more: AGENT_CREATE, AGENT_GRANT, AGENT_REVOKE,
+AGENT_SPAWN, AGENT_PAUSE/RESUME/STOP/REMOVE, AGENT_ANSWER and
+AGENT_STOP_KEY by an agent (rule `not-an-agents`), reading another
+agent's grants or records, and a signal, priority, suspend, memory band
+or end for a program that is not the same agent's (rule
+`other-program`). They still answer `-EPERM` as before. Successful operations
 are counted per grant (`uses`), not recorded one by one: a record per
 file read would cost every read and flood the log; FR-18's "every
 tool-mediated action" comes with tools.
@@ -413,8 +497,12 @@ tool-mediated action" comes with tools.
 (`securityk`) like the security log - one line per record:
 
 ```
-2026-12-15 10:41:07 v1 seq=12 agent=helper id=33 uid=1000 pid=57 kind=file right=read result=-13 approval=none grant=0 detail="refused: outside its folder grants" target="ext4:/home/alice/secret.txt" chain=5c1e...a07b
+2026-12-15 10:41:07 v2 boot=3f0c9a51d2e48b07 seq=12 agent=helper id=33 uid=1000 pid=57 kind=file right=read result=-13 rule=folder-outside approval=none grant=0 detail="refused: outside its folder grants" target="ext4:/home/alice/secret.txt" chain=5c1e...a07b
 ```
+
+`boot=` (K889) is a random tag fixed for the boot: ids and `seq` start
+again at every boot, and an agent of the same name and person writes to
+the same file in each, so the tag is what tells their lines apart.
 
 Append-only (the store's guard lets only the service change it), synced
 after each append, and rotated at 256 KiB keeping `SECURITY_LOG_KEEP` (4)
@@ -595,8 +683,10 @@ entry has the numbers.
   (the next write attests them as an interrupted write's, and verify
   names each such place; after a clean stop they break the chain, K440 -
   unless the same hand also removed the store's `logs-closed` file).
-- **Agents and incoming connections**: an agent may listen, but only
-  root's rules for any program let the network in.
+- **Root's rules for what comes in to an agent**: an agent's incoming
+  peers are bound to its grants and root's `allow out ... agent NAME`
+  rules (section 2.2, K889); there is no `allow in ... agent NAME` rule
+  of its own.
 - **Energy, CPU and memory budgets per agent** (FR-13): resource groups
   (G1, G2) can hold an agent's programs (`PROCESS_RGROUP_*` are in its
   lot); a group per agent made by `agents start` is a next step.

@@ -220,6 +220,37 @@ static int rawmode(void)
 }
 
 /* termtest kosh (above). */
+/* `termtest keysfull` (audit 6): keys sent while the shell is busy and
+ * its input is full are not taken - and the call says so, so the window
+ * can send them later. Before, all were reported taken and most dropped. */
+static int keysfull(void)
+{
+    int h = terminal_open("/");
+    if (h < 0) {
+        printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+        return 1;
+    }
+    if (!expect(h, "kovalen"))
+        fail("no prompt");
+    type(h, "sleep 3\n");              /* busy: nobody reads the input */
+    sleep_ms(500);
+    static struct input_event keys[3000];
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        keys[i].type = INPUT_EVENT_KEY;
+        keys[i].action = KEY_ACTION_PRESS;
+        keys[i].key = KEY_A;
+        keys[i].codepoint = 'a';
+    }
+    long n = terminal_write(h, keys, sizeof keys, TERMINAL_INPUT_KEYS);
+    printf("termtest keysfull: %ld of %zu bytes taken\n", n, sizeof keys);
+    if (n <= 0 || n >= (long)sizeof keys)
+        fail("a full input took every key (or none)");
+    if (n % (long)sizeof keys[0] != 0)
+        fail("a short count that is not whole events");
+    handle_close(h);
+    return failures;
+}
+
 static int kosh_mode(void)
 {
     int h = terminal_open("/bin");
@@ -353,6 +384,8 @@ int main(int argc, char **argv)
         return rawmode();
     if (argc > 1 && strcmp(argv[1], "kosh") == 0)
         return kosh_mode();
+    if (argc > 1 && strcmp(argv[1], "keysfull") == 0)
+        return keysfull();
     int h = terminal_open("/bin");
     if (h < 0) {
         printf("termtest FAILED: terminal_open: %s\n", error_name(h));

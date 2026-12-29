@@ -590,10 +590,61 @@ int sock_listen(struct sock *s, uint32_t backlog)
     return err;
 }
 
+/*
+ * K889: what comes in to an agent's program. inet_lock held: is the
+ * datagram or connection from `peer`:`peer_port` to `local_port` one
+ * agent `agent`'s grants cover (security/agents.c, INCOMING)? If not, the
+ * refusal is counted on `s` and *note says whether to record it (the 1st,
+ * 2nd, 4th, 8th... on the socket: a peer flooding an agent's socket
+ * can't flood its log, and the count still grows in the records).
+ */
+static bool incoming_allowed(struct sock *s, uint32_t agent, uint32_t peer, uint16_t peer_port,
+                             bool *note)
+{
+    *note = false;
+    uint8_t protocol = s->type == SOCKET_STREAM ? NET_FW_PROTO_TCP : NET_FW_PROTO_UDP;
+    if (agent == 0 ||
+        agent_net_incoming_ok(agent, s->fw_adapter, protocol, peer, peer_port, s->local_port))
+        return true;
+    if (s->agent_refused < UINT32_MAX)
+        s->agent_refused++;
+    *note = (s->agent_refused & (s->agent_refused - 1)) == 0;     /* a power of two */
+    return false;
+}
+
+/* The record of a refusal incoming_allowed asked for (no lock held). */
+struct incoming_note {
+    bool     due;
+    uint32_t peer, count;
+    uint16_t peer_port, local_port;
+};
+
+static void incoming_note_take(struct sock *s, struct incoming_note *n, uint32_t peer,
+                               uint16_t peer_port)
+{
+    n->due = true;
+    n->peer = peer;
+    n->peer_port = peer_port;
+    n->local_port = s->local_port;
+    n->count = s->agent_refused;
+}
+
+static void incoming_note_record(struct sock *s, uint32_t agent, struct incoming_note *n)
+{
+    if (!n->due)
+        return;
+    n->due = false;
+    agent_net_incoming_refused(agent, s->type == SOCKET_STREAM ? NET_FW_PROTO_TCP
+                                                               : NET_FW_PROTO_UDP,
+                               n->peer, n->peer_port, n->local_port, n->count);
+}
+
 int sock_accept(struct sock *s, struct sock **out)
 {
     if (s->type != SOCKET_STREAM)
         return -EINVAL;
+    uint32_t agent = agent_current();
+    struct incoming_note note = { 0 };
     uint64_t deadline = deadline_for(s->recv_timeout);
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     int err;
@@ -609,6 +660,22 @@ int sock_accept(struct sock *s, struct sock **out)
             c->ready_count--;
             child->tcp.parent = NULL;
             child->tcp.t_accept = 0;
+            /* An agent's program accepts only peers its grants cover
+             * (K889); another is reset, never seen, and the next one is
+             * looked at. */
+            bool record_it;
+            if (!incoming_allowed(s, agent, child->remote_address, child->remote_port,
+                                  &record_it)) {
+                if (record_it)
+                    incoming_note_take(s, &note, child->remote_address, child->remote_port);
+                tcp_abort(child, 0);
+                if (note.due) {
+                    spin_unlock_irqrestore(&inet_lock, flags);
+                    incoming_note_record(s, agent, &note);
+                    flags = spin_lock_irqsave(&inet_lock);
+                }
+                continue;
+            }
             /* Now it is the account's, and gets its full buffers. */
             if (!user_charge(child->uid)) {
                 tcp_abort(child, 0);
@@ -914,14 +981,31 @@ static long recv_tcp(struct sock *s, uint8_t *buffer, size_t size)
     }
 }
 
+/* inet_lock held, and dropped and taken again only to record a refusal
+ * (`*flags`: the saved interrupt state). An agent's program (`agent`)
+ * gets only datagrams from peers its grants cover (K889); the others are
+ * dropped unseen. */
 static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *address,
-                     uint16_t *port, size_t *whole)
+                     uint16_t *port, size_t *whole, uint32_t agent, uint64_t *flags)
 {
     uint64_t deadline = deadline_for(s->recv_timeout);
+    struct incoming_note note = { 0 };
     for (;;) {
         struct list_node *node = list_pop_front(&s->udp_queue);
         if (node != NULL) {
             struct udp_datagram *d = list_entry(node, struct udp_datagram, node);
+            bool record_it;
+            if (!incoming_allowed(s, agent, d->source, d->port, &record_it)) {
+                if (record_it)
+                    incoming_note_take(s, &note, d->source, d->port);
+                udp_datagram_free(s, d);
+                if (note.due) {
+                    spin_unlock_irqrestore(&inet_lock, *flags);
+                    incoming_note_record(s, agent, &note);
+                    *flags = spin_lock_irqsave(&inet_lock);
+                }
+                continue;
+            }
             size_t n = size < d->length ? size : d->length;
             memcpy(buffer, d->data, n);
             if (address != NULL)
@@ -945,10 +1029,11 @@ static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *add
 
 long sock_recvfrom(struct sock *s, void *buffer, size_t size, uint32_t *address, uint16_t *port)
 {
+    uint32_t agent = s->type == SOCKET_DATAGRAM ? agent_current() : 0;
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     long result;
     if (s->type == SOCKET_DATAGRAM) {
-        result = recv_udp(s, buffer, size, address, port, NULL);
+        result = recv_udp(s, buffer, size, address, port, NULL, agent, &flags);
     } else {
         result = size == 0 ? 0 : recv_tcp(s, buffer, size);
         if (result >= 0 && address != NULL) {
@@ -1191,17 +1276,54 @@ static int64_t sys_create(uint64_t type, uint64_t flags)
     return h;
 }
 
+/* The tests' window between accept's check and the handle's install
+ * (agents_reach_test.c): called with agent_map_lock held. */
+static void (*agent_accept_hook)(void);
+
+void sock_test_agent_accept_hook(void (*hook)(void))
+{
+    __atomic_store_n(&agent_accept_hook, hook, __ATOMIC_RELEASE);
+}
+
 static int64_t sys_accept(struct sock *s, uint64_t peer)
 {
     /* Prove `peer` writable first: a connection must not be taken and
      * then lost for a bad pointer. */
     if (peer != 0 && write_address(peer, 0, 0) < 0)
         return -EFAULT;
+    /* An agent's program (K889 review): sock_accept checked the peer
+     * against its grants under inet_lock; a grant taken back between
+     * that check and the install would leave it a live connection the
+     * revocation's closing never saw (recv_tcp checks nothing). So, as
+     * FILE_OPEN does: the agent's revocation count before, and the
+     * install under agent_map_lock - the closing scans the table under
+     * it - with the peer looked at again if a grant went meanwhile. */
+    struct process *me = process_current();
+    uint32_t agent = agent_current();
+    uint64_t revocations = agent != 0 ? agent_revocations(agent) : 0;
     struct sock *child;
     int err = sock_accept(s, &child);
     if (err < 0)
         return err;
+    if (agent != 0) {
+        mutex_lock(&me->agent_map_lock);
+        void (*hook)(void) = __atomic_load_n(&agent_accept_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL)
+            hook();                     /* the tests' window: checked, not installed */
+        if (agent_revocations(agent) != revocations &&
+            !agent_net_incoming_ok(agent, child->fw_adapter, NET_FW_PROTO_TCP,
+                                   child->remote_address, child->remote_port,
+                                   child->local_port)) {
+            mutex_unlock(&me->agent_map_lock);
+            agent_net_incoming_refused(agent, NET_FW_PROTO_TCP, child->remote_address,
+                                       child->remote_port, child->local_port, 1);
+            sock_close(child);                  /* reset, never seen (its reference) */
+            return -EACCES;
+        }
+    }
     int64_t h = install(child);
+    if (agent != 0)
+        mutex_unlock(&me->agent_map_lock);
     if (h < 0) {
         sock_close(child);                      /* no room: reset it */
         return h;
@@ -1293,8 +1415,9 @@ long sock_recv_datagram(struct sock *s, void *buffer, size_t size, uint32_t *add
 {
     if (s->type != SOCKET_DATAGRAM)
         return -EINVAL;
+    uint32_t agent = agent_current();
     uint64_t flags = spin_lock_irqsave(&inet_lock);
-    long result = recv_udp(s, buffer, size, address, port, whole);
+    long result = recv_udp(s, buffer, size, address, port, whole, agent, &flags);
     spin_unlock_irqrestore(&inet_lock, flags);
     return result;
 }

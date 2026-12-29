@@ -95,7 +95,8 @@ const char *boot_policy_name(enum boot_policy policy);   /* "development", "rele
  * iommu=off, iommu=lax, intremap=off, securityk=off (and securityd=off,
  * service.securityk=off - the same switch by its other names),
  * execpolicy=off, reset-root-password, test-keep-default-password.
- * NULL-terminated. A RELEASE kernel ignores each and says so in the log:
+ * NULL-terminated. Beside the list, every service.NAME=off (initk's
+ * switch for any service) counts as weakening too. A RELEASE kernel ignores each and says so in the log:
  * typed at the boot menu by whoever sits at the laptop, none should turn
  * a protection off. A development kernel takes them as before.
  *

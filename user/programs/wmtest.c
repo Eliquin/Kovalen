@@ -77,6 +77,7 @@
 #include "kovalen.h"
 #include "wm/protocol.h"
 #include "wm/wm.h"
+#include "wm/cursor.h"
 #include "gfx/gfx.h"
 #include "system_prefs.h"
 #include "security.h"
@@ -1108,8 +1109,9 @@ static int list_flood_mode(void)
     CHECK(wm_watch_windows(true) == 0);
 
     /* Deaf: change things, read nothing. A title the desktop's full
-     * queue refuses is simply lost, so go at its pace (and pause before
-     * the two changes that must arrive). */
+     * queue refuses is kept by the library and sent from the next
+     * wm_wait_event (title-kept tests that); go at its pace here all the
+     * same, and pause before the two changes that must arrive. */
     char title[WM_TITLE_MAX];
     for (int i = 0; i < FLOOD_TITLES; i++) {
         snprintf(title, sizeof title, "flood %d", i);
@@ -1226,6 +1228,47 @@ static long raw_list(struct wm_window_entry *list, long max)
 /* The same by hand, to count exactly: every change is either seen or
  * counted in the one marker's `lost`, and the marker comes after all
  * that was waiting (here: after every change, all made before we read). */
+/* A title (and a cursor) the desktop's full queue refused must still
+ * arrive: the library keeps the newest and sends it from wm_wait_event.
+ * Before, it was dropped while the caller was told 0 - a playing video
+ * kept "Video Player" as its title and its pointer never hid. Titles
+ * are sent as fast as the loop goes, far faster than the desktop takes
+ * them, so the last ones meet a full queue; then nothing more is sent by
+ * hand and the list must show the last. */
+#define KEPT_TITLES 4000
+#define KEPT_LAST   "title kept: the last"
+static int title_kept_mode(void)
+{
+    struct wm_window *a = plain_window("title kept", 200, 120);
+    if (a == NULL)
+        return 1;
+    uint32_t ida = wm_window_id(a);
+    sleep_ms(100);
+    char title[WM_TITLE_MAX];
+    for (int i = 0; i < KEPT_TITLES; i++) {
+        snprintf(title, sizeof title, "title kept %d", i);
+        CHECK(wm_window_set_title(a, title) == 0);
+        CHECK(wm_window_set_cursor(a, (i & 1) ? WM_CURSOR_TEXT : WM_CURSOR_ARROW) == 0);
+    }
+    CHECK(wm_window_set_title(a, KEPT_LAST) == 0);
+    CHECK(wm_window_set_cursor(a, WM_CURSOR_NONE) == 0);
+    /* Only the library's own loop from here: it sends what was kept. */
+    struct wm_event e;
+    uint64_t deadline = uptime_ms() + 1500;
+    while (uptime_ms() < deadline)
+        if (wm_wait_event(&e, deadline - uptime_ms()) < 0)
+            break;
+    static struct wm_window_entry list[64];
+    long n = wm_list_windows(list, 64);
+    const struct wm_window_entry *me = entry_in(list, n, ida);
+    CHECK(me != NULL);
+    if (me != NULL && strcmp(me->title, KEPT_LAST) != 0)
+        printf("wmtest title-kept: the desktop shows \"%s\"\n", me->title);
+    CHECK(me != NULL && strcmp(me->title, KEPT_LAST) == 0);
+    wm_window_close(a);
+    return failures == 0 ? 0 : 1;
+}
+
 static int list_flood_raw_mode(void)
 {
     server = port_lookup(WM_PORT_NAME);
@@ -2813,6 +2856,8 @@ int main(int argc, char **argv)
         r = list_flood_mode();
     else if (argc == 2 && strcmp(argv[1], "list-flood-raw") == 0)
         r = list_flood_raw_mode();
+    else if (argc == 2 && strcmp(argv[1], "title-kept") == 0)
+        r = title_kept_mode();
     else if (argc == 2 && strcmp(argv[1], "perm-target") == 0)
         r = perm_target_mode();
     else if (argc == 2 && strcmp(argv[1], "perm-other") == 0)

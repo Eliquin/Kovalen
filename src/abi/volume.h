@@ -145,4 +145,9 @@ struct volume_device {
                                          * another stick                     */
 };
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct disk_svc_mount) == 64, "ABI");
+_Static_assert(sizeof(struct volume_device) == 360, "ABI");
+
 #endif

@@ -105,22 +105,22 @@ KTEST(pbkdf2_sha1_rfc6070)
     uint8_t d[25];
     char h[2 * sizeof d + 1];
 
-    pbkdf2_sha1("password", 8, "salt", 4, 1, d, 20);
+    KCHECK_EQ(pbkdf2_sha1("password", 8, "salt", 4, 1, d, 20), 0);
     hex(d, 20, h);
     KCHECK_STR_EQ(h, "0c60c80f961f0e71f3a9b524af6012062fe037a6");
 
-    pbkdf2_sha1("password", 8, "salt", 4, 2, d, 20);
+    KCHECK_EQ(pbkdf2_sha1("password", 8, "salt", 4, 2, d, 20), 0);
     hex(d, 20, h);
     KCHECK_STR_EQ(h, "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
 
-    pbkdf2_sha1("password", 8, "salt", 4, 4096, d, 20);
+    KCHECK_EQ(pbkdf2_sha1("password", 8, "salt", 4, 4096, d, 20), 0);
     hex(d, 20, h);
     KCHECK_STR_EQ(h, "4b007901b765489abead49d926f721d065a429c1");
 
     /* More than one block of output. */
     const char *p = "passwordPASSWORDpassword";
     const char *s = "saltSALTsaltSALTsaltSALTsaltSALTsalt";
-    pbkdf2_sha1(p, strlen(p), s, strlen(s), 4096, d, 25);
+    KCHECK_EQ(pbkdf2_sha1(p, strlen(p), s, strlen(s), 4096, d, 25), 0);
     hex(d, 25, h);
     KCHECK_STR_EQ(h, "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038");
 }

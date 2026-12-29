@@ -40,6 +40,14 @@ section .note.kovalen note alloc noexec nowrite align=4
     dd 1                    ; type: KOVALEN_NOTE_PROGRAM
     db "Kovalen", 0
     dd 1                    ; the ABI: KOVALEN_NOTE_ABI
+    ; The additions it was built with (K889): the loader refuses it on a
+    ; kernel whose KOVALEN_NOTE_ABI_MINOR is lower. Raised with it
+    ; (tools/app_interface.py check says when).
+    dd 8                    ; namesz
+    dd 4                    ; descsz
+    dd 2                    ; type: KOVALEN_NOTE_MINOR
+    db "Kovalen", 0
+    dd 2                    ; KOVALEN_NOTE_ABI_MINOR (v1.2)
 
 ; Tell the linker this code doesn't need an executable stack (it never
 ; gets one anyway: the kernel maps stacks no-execute).
