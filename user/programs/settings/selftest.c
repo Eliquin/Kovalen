@@ -537,6 +537,7 @@ static void test_system_prefs(void)
     CHECK(system_name_check("   ", name) == NULL && name[0] == '\0');
     CHECK(system_name_check("\xC3\xA9t\xC3\xA9 \xE2\x98\x85", name) == NULL);   /* "été ★" */
     CHECK(system_name_check("12345678901234567890123456789012", name) == NULL);
+    CHECK(system_name_check("e\xCC\x81\xCC\x81 ok", name) == NULL);   /* two marks: kept */
     static const char *const bad_names[] = {
         "123456789012345678901234567890123",        /* 33 bytes */
         "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
@@ -545,6 +546,12 @@ static void test_system_prefs(void)
         "evil\xE2\x80\xAE" "txt", "zero\xE2\x80\x8Bwidth", "\xEF\xBB\xBF" "bom", "\xE2\x81\xA6iso",
         "a/b", "a\\b", "<b>", "say \"hi\"", "a|b",
         "\xC3", "\xC0\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xFF",
+        /* the fresh review's: a lead past 0xF4 (once read as 3 bytes),
+         * overlong 3 and 4 bytes, then the hidden and look-alike ones */
+        "a\xF5\x80\x80", "\xF8\x88\x80\x80", "\xE0\x80\xAF", "\xF0\x80\x80\xAF",
+        "x\xD8\x9C" "y", "line\xE2\x80\xA8" "sep", "par\xE2\x80\xA9" "sep", "soft\xC2\xAD" "hy",
+        "mongol\xE1\xA0\x8E", "vs\xEF\xB8\x8F", "hangul\xE3\x85\xA4", "half\xEF\xBE\xA0",
+        "tag\xF3\xA0\x80\x81", "e\xCC\x81\xCC\x81\xCC\x81",
     };
     for (size_t i = 0; i < sizeof bad_names / sizeof bad_names[0]; i++) {
         checks++;
@@ -1962,31 +1969,84 @@ static void test_defaults(void)
     strlcpy(c.value, "no-such-app", sizeof c.value);
     CHECK_EQ(default_app_check(&c, why, sizeof why), -ENOENT);
     c.kind = DC_PATH;
-    strlcpy(c.value, "/bin/notepad", sizeof c.value);  /* a whole path to a program */
-    CHECK_EQ(default_app_check(&c, why, sizeof why), 0);
+    /* /bin by its place: refused (the list has its apps, by name; the
+     * fresh review: a text file could have been opened by the shell) */
+    strlcpy(c.value, "/bin/notepad", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
+    CHECK(text_contains(why, "list"));
+    strlcpy(c.value, "/bin/kosh", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
     strlcpy(c.value, "/res/licenses/INDEX.txt", sizeof c.value);
     CHECK_EQ(default_app_check(&c, why, sizeof why), -ENOEXEC);
     strlcpy(c.value, "/bin", sizeof c.value);
     CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
     strlcpy(c.value, "/tmp/no-such-program", sizeof c.value);
     CHECK_EQ(default_app_check(&c, why, sizeof why), -ENOENT);
-    /* an ELF file in /tmp: not a trusted place, so refused with why */
-    static const char fake[] = "/tmp/settings-default-fake";
-    int h = file_open(fake, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    /* The checks on a chosen program, each where it can be seen: a test
+     * kernel's /home and /config are FAT (no modes to change, no links),
+     * and /tmp is everyone's (1777), so the folder check refuses all in
+     * it - after the file's own checks, which come first.
+     *   on FAT    an ELF file there passes the file's and the folders'
+     *             checks: execution control refuses it (not a trusted
+     *             place), and says so;
+     *   in /tmp   writable by others: refused for the file; else for its
+     *             folder (fresh review: the folders on the way were not
+     *             looked at); a link to the shell: refused as a link; a
+     *             folder that is a link to /bin: refused (here for /tmp,
+     *             else as a link - never run). */
+    char fat_dir[64], fat_prog[96];
+    {
+        struct file_info top;
+        const char *base = file_lstat("/home", &top) == 0 && top.type == FILE_TYPE_DIR &&
+                                   top.uid == 0 && (top.mode & 022) == 0
+                               ? "/home" : "/config";
+        snprintf(fat_dir, sizeof fat_dir, "%s/settings-default-progs", base);
+        snprintf(fat_prog, sizeof fat_prog, "%s/fake", fat_dir);
+    }
+    static const char progs[] = "/tmp/settings-default-progs";
+    static const char fake[] = "/tmp/settings-default-progs/fake";
+    static const char to_shell[] = "/tmp/settings-default-progs/shell";
+    static const char to_bin[] = "/tmp/settings-default-progs/bin";
+    (void)dir_create(fat_dir);
+    int h = file_open(fat_prog, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
     CHECK(h >= 0);
     if (h >= 0) {
         CHECK_EQ(file_write(h, "\x7f" "ELF....", 8), 8);
         handle_close(h);
-        CHECK_EQ(file_chmod(fake, 0755), 0);
+        (void)file_chmod(fat_prog, 0755);
+        strlcpy(c.value, fat_prog, sizeof c.value);
+        CHECK_EQ(default_app_check(&c, why, sizeof why), -EUNTRUSTED);
+        CHECK(text_contains(why, "trusted"));
+        file_delete(fat_prog);
+    }
+    dir_delete(fat_dir);
+    (void)dir_create(progs);
+    CHECK_EQ(file_chmod(progs, 0755), 0);
+    h = file_open(fake, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    if (h >= 0) {
+        CHECK_EQ(file_write(h, "\x7f" "ELF....", 8), 8);
+        handle_close(h);
         strlcpy(c.value, fake, sizeof c.value);
-        CHECK(default_app_check(&c, why, sizeof why) < 0);
-        CHECK(why[0] != '\0');
-        /* writable by others: refused for that, whatever the place */
         CHECK_EQ(file_chmod(fake, 0777), 0);
         CHECK_EQ(default_app_check(&c, why, sizeof why), -EPERM);
-        CHECK(text_contains(why, "change"));
+        CHECK(text_contains(why, "change") && !text_contains(why, "folder"));
+        CHECK_EQ(file_chmod(fake, 0755), 0);
+        CHECK_EQ(default_app_check(&c, why, sizeof why), -EPERM);
+        CHECK(text_contains(why, "folder"));
         file_delete(fake);
     }
+    CHECK_EQ(file_symlink("/bin/kosh", to_shell), 0);
+    strlcpy(c.value, to_shell, sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
+    CHECK(text_contains(why, "link"));
+    CHECK_EQ(file_symlink("/bin", to_bin), 0);
+    strlcpy(c.value, "/tmp/settings-default-progs/bin/kosh", sizeof c.value);
+    CHECK(default_app_check(&c, why, sizeof why) < 0);
+    CHECK(text_contains(why, "folder"));
+    file_delete(to_shell);
+    file_delete(to_bin);
+    dir_delete(progs);
 
     /* written, read back, used, refused, reset - in a folder of its own */
     static const char folder[] = "/tmp/settings-defaults-test";

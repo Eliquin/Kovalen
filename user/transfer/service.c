@@ -1473,7 +1473,8 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
 {
     uint32_t rq = m->header.request;
     if (m->op < TJ_COPY || m->op > TJ_CHECK || m->conflict > TJ_SKIP ||
-        (m->flags & ~TJ_FLAGS_KNOWN) != 0 || m->reserved != 0 || m->named > 1 ||
+        (m->flags & ~TJ_FLAGS_KNOWN) != 0 || (m->flags & TJ_SWEEP) != 0 ||
+        m->reserved != 0 || m->named > 1 ||
         (m->named && m->op == TJ_DELETE) || (!m->named && (m->flags & TJ_RESTORE))) {
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown operation, rule or option.");
         return;
@@ -1662,9 +1663,12 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
 /* The Trash's auto-delete (Settings > Storage > Trash; docs/TRANSFERS.md
  * section 17): transferk's own sweep found `names` in the Trash older than
  * the person's limit. They become one Empty-Trash job (TJ_DELETE with
- * TJ_TRASH), made exactly as a program's would be and journaled before it
- * is listed, so a power cut midway resumes it at the next start, and the
- * Transfers window shows it like any other. Each name must be a plain
+ * TJ_TRASH, and TJ_SWEEP: transferk's own), journaled before it is
+ * listed, and the Transfers window shows it like any other. A restart
+ * drops it unfinished (load): a delete never goes on by itself after a
+ * restart, and a paused one would hold up every later sweep and, resumed
+ * at last, could delete a newer item of the same name (fresh review) -
+ * the next sweep reads the dates again instead. Each name must be a plain
  * file name (no "/", "." or ".."): the paths are built here, directly in
  * the person's Trash, so nothing outside it can be named. */
 int ts_trash_expire(struct ts_service *s, const char *const *names, uint32_t count,
@@ -1687,7 +1691,7 @@ int ts_trash_expire(struct ts_service *s, const char *const *names, uint32_t cou
         return -EBUSY;
     struct tj_job built;
     uint64_t id = next_free_id(s);
-    int err = tj_init(&built, TJ_DELETE, TJ_ASK, TJ_TRASH, id, "/", true);
+    int err = tj_init(&built, TJ_DELETE, TJ_ASK, TJ_TRASH | TJ_SWEEP, id, "/", true);
     if (err < 0)
         return err;
     err = tj_set_who(&built, s->uid, 0);
@@ -2830,6 +2834,19 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
     if (!journal_rules_ok(s, &job->job)) {
         job_free(s, job);
         return -EINVAL;
+    }
+    /* The Trash's auto-delete, cut short: dropped, not paused (see
+     * ts_trash_expire). What it deleted is gone; its stale notes go with
+     * the next Trash delete (trash_tidy), and what is left is looked at
+     * again - by its date, now - at the next sweep. */
+    if (job->job.ended == 0 && (job->job.flags & TJ_SWEEP)) {
+        if (paused)
+            s->os->mark_paused(s->os->ctx, id, false);
+        (void)s->os->journal_remove(s->os->ctx, id);
+        if (id >= s->next_id)
+            s->next_id = id + 1;        /* its number is not given again */
+        job_free(s, job);
+        return 0;
     }
     job->job.recording = true;
     err = job_describe(s, job);

@@ -122,6 +122,44 @@ static const struct app_catalog_app *installed_app(const char *name)
     return app_catalog_find(&installed, name);
 }
 
+/* Every folder on the way to `path` ("/" aside): a real folder, not a
+ * link, owned by the person or root and changeable by nobody else - so
+ * only they or root could swap the program between this check and its
+ * start (fresh review: the folders were not looked at). */
+static int check_folders(const char *path, uint32_t uid, char *why, size_t size)
+{
+    char folder[DEFAULT_APP_PATH_MAX];
+    size_t n = strlen(path);
+    if (n >= sizeof folder) {
+        say(why, size, "The program's path is too long.");
+        return -ENAMETOOLONG;
+    }
+    for (size_t i = 1; i < n; i++) {
+        if (path[i] != '/')
+            continue;
+        memcpy(folder, path, i);
+        folder[i] = '\0';
+        struct file_info fi;
+        int err = file_lstat(folder, &fi);
+        if (err < 0) {
+            say(why, size, "A folder on the way to that program can't be looked at.");
+            return err;
+        }
+        if (fi.type != FILE_TYPE_DIR) {
+            say(why, size, "A folder on the way to that program is a link: choose the "
+                           "program at its real place.");
+            return -EINVAL;
+        }
+        if ((fi.uid != uid && fi.uid != 0) ||
+            (fi.mode & (FILE_MODE_GROUP_W | FILE_MODE_OTHER_W)) != 0) {
+            say(why, size, "Other accounts may change a folder on the way to that program, "
+                           "so it isn't used to open your files.");
+            return -EPERM;
+        }
+    }
+    return 0;
+}
+
 static int check_place(const char *path, char *why, size_t size)
 {
     const char *problem = default_path_problem(path);
@@ -129,12 +167,23 @@ static int check_place(const char *path, char *why, size_t size)
         say(why, size, problem);
         return -EINVAL;
     }
+    struct account_entry me;
+    if (identity(&me) < 0) {
+        say(why, size, "Who you are couldn't be found out.");
+        return -EIO;
+    }
+    /* The file itself, not a link (a link's target is another place, one
+     * the person didn't choose: /bin's shell, say). */
     struct file_info info;
-    int err = file_stat(path, &info);
+    int err = file_lstat(path, &info);
     if (err < 0) {
         say(why, size, err == -ENOENT ? "There is no file at that place any more."
                                       : "The file at that place can't be looked at.");
         return err;
+    }
+    if (info.type == FILE_TYPE_LINK) {
+        say(why, size, "That is a link: choose the program it leads to instead.");
+        return -EINVAL;
     }
     if (info.type != FILE_TYPE_FILE) {
         say(why, size, "That is not a file.");
@@ -144,11 +193,6 @@ static int check_place(const char *path, char *why, size_t size)
         say(why, size, "That file is not a program Kovalen can run (it doesn't start like "
                        "an ELF program).");
         return -ENOEXEC;
-    }
-    struct account_entry me;
-    if (identity(&me) < 0) {
-        say(why, size, "Who you are couldn't be found out.");
-        return -EIO;
     }
     /* Somebody else could put another program in its place. */
     if (info.uid != me.uid && info.uid != 0) {
@@ -165,6 +209,11 @@ static int check_place(const char *path, char *why, size_t size)
         say(why, size, "You may not run that program.");
         return -EACCES;
     }
+    /* Then the folders on the way (after the file's own checks, so the
+     * answer names the file's problem first), then execution control. */
+    err = check_folders(path, me.uid, why, size);
+    if (err < 0)
+        return err;
     err = security_check_exec(path);
     if (err < 0) {
         say(why, size, err == -EUNTRUSTED

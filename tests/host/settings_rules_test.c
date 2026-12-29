@@ -73,6 +73,15 @@ static void default_apps(void)
     CHECK(default_path_problem("/a/b") == NULL);
     CHECK(default_path_problem("a/b") != NULL);
     CHECK(default_path_problem("/a/./b") != NULL);
+    /* Kovalen's own programs and the installed apps: by name only */
+    CHECK(default_path_problem("/bin/kosh") != NULL);
+    CHECK(default_path_problem("/BIN/rm") != NULL);
+    CHECK(default_path_problem("/bin") != NULL);
+    CHECK(default_path_problem("/InstalledApps/game/game") != NULL);
+    CHECK(default_path_problem("/installedapps/game/game") != NULL);
+    CHECK(default_path_problem("/binaries/tool") == NULL);
+    CHECK(default_path_problem("/home/a/bin/tool") == NULL);
+    CHECK(default_choice_parse("path:/bin/sh", &c) == -EINVAL);
     /* a round trip of every good choice */
     c.kind = DC_PATH;
     strcpy(c.value, "/apps/x/run");

@@ -8,7 +8,9 @@
  * installed app, "bin:NAME" a program of the system's own, "path:/..."
  * anything else). A program can't pass for an installed app by naming
  * its file so: the kernel decides from the image, by the manifest it
- * verified. The desktop's own notifications (a drive plugged in, a
+ * verified. A sender gone before it could be named is refused (no switch
+ * can be asked about it); wm_notify waits for the desktop's word that it
+ * was named (wm/protocol.h WM_NOTIFY). The desktop's own notifications (a drive plugged in, a
  * battery warning) come from no program and are never switched off here.
  *
  * THE SWITCHES: the "notifications" settings domain, section [apps], one

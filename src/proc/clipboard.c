@@ -684,6 +684,20 @@ void clipboard_history_logout(uint32_t uid)
         (void)clipboard_history_clear(uid, false);
 }
 
+void clipboard_history_login(uint32_t uid)
+{
+    mutex_lock(&clip_lock);
+    hist_owner = uid;
+    mutex_unlock(&clip_lock);
+    /* Another person's items - pinned, or kept because they said "don't
+     * clear at log-out" - are forgotten now, not when (or if) this person
+     * turns the history on: CONFIG_GET shows a newcomer the defaults, so
+     * a desktop whose choice is the defaults never calls CONFIG_SET, and
+     * the first person's clips stayed in memory through the whole session
+     * (fresh review). The same person back keeps theirs. */
+    clear_others(uid);
+}
+
 uint64_t clipboard_history_bytes(void)
 {
     mutex_lock(&clip_lock);

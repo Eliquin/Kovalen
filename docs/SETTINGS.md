@@ -56,7 +56,10 @@ Privacy & Security.
   archives, app packages, the rest). A choice is a built-in program
   (`bin:NAME`), an installed app (`app:NAME`) or a program chosen with
   the file chooser (`path:/...`): that one must be a regular ELF file,
-  owned by the person or root, writable by nobody else, executable, and
+  not a link, outside /bin and /InstalledApps (those are chosen from the
+  lists, by name: a text file is never opened by the shell), in folders
+  that are real folders owned by the person or root and changeable by
+  nobody else, owned by the person or root, writable by nobody else, executable, and
   allowed by the kernel's execution control (security_check_exec) -
   anything else is refused with the rule that decided. Stored in the
   `defaultapps` domain, `[open]`; read by Files, the desktop, the Run
@@ -84,10 +87,13 @@ Privacy & Security.
   the last time), each with a switch (`notifications` domain, `[apps]`,
   keyed by notify_key of the sender's kernel-checked subject:
   STATS_SUBJECT). Off, the desktop drops its notifications and counts
-  them. The switches are person-only. Rules: `user/include/notify_rules.h`.
+  them. A sender gone before it could be named is refused (wm_notify
+  waits for the desktop's word that it was named, so `notify` in a
+  script is named "bin:notify"). The switches are person-only. Rules: `user/include/notify_rules.h`.
 - **About**: the Kovalen name (`[about] name`, system domain; the rule
-  is system_name_check: 32 bytes, no control, invisible or bidi
-  characters, none of `< > " / \ |`), shown in About's hero, in Copy
+  is system_name_check: 32 bytes, proper UTF-8, no control, invisible,
+  look-alike-space, tag or bidi characters, at most 2 combining marks in
+  a row, none of `< > " / \ |`), shown in About's hero, in Copy
   Details and in the desktop's About box; it is the account's (K898).
   **Software > Installed**: when Keep files set the stick up (the
   encrypted volume's creation time), else "Not recorded" (K899).

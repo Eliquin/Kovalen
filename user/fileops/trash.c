@@ -495,10 +495,11 @@ bool trash_note_date(const char *text, size_t size, int64_t *when)
     return false;
 }
 
-int trash_expired(const char *trash, int64_t now, uint32_t age,
-                  bool (*found)(void *arg, const char *name), void *arg)
+int trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
+                  uint32_t notes_max, bool (*found)(void *arg, const char *name), void *arg)
 {
-    if (trash == NULL || found == NULL || age == 0 || now <= 0)
+    if (trash == NULL || found == NULL || from == NULL || age == 0 || now <= 0 ||
+        notes_max == 0)
         return -EINVAL;
     char info[FILE_PATH_MAX];
     int err = part(trash, "info", NULL, NULL, info);
@@ -509,9 +510,17 @@ int trash_expired(const char *trash, int64_t now, uint32_t age,
         return dir;
     const size_t suffix = sizeof INFO_SUFFIX - 1;
     struct file_entry entry;
-    int scanned = 0, matched = 0;
-    long r;
-    while ((r = dir_read(dir, &entry)) == 1 && scanned < TRASH_SWEEP_NOTES_MAX) {
+    uint32_t scanned = 0, skipped = 0;
+    int matched = 0;
+    long r = 1;
+    /* Where the last look stopped (fresh review: every look started at
+     * the top, so notes that never expire could use up the budget and
+     * keep the old items after them from ever being reached). Skipping
+     * reads names only, no note. */
+    while (skipped < *from && (r = dir_read(dir, &entry)) == 1)
+        skipped++;
+    bool stopped = false;
+    while (r == 1 && scanned < notes_max && (r = dir_read(dir, &entry)) == 1) {
         scanned++;
         size_t n = strlen(entry.name);
         if (n <= suffix || strcmp(entry.name + n - suffix, INFO_SUFFIX) != 0)
@@ -546,11 +555,21 @@ int trash_expired(const char *trash, int64_t now, uint32_t age,
         if (part(trash, "files", name, NULL, item) < 0 || file_stat(item, &fi) < 0)
             continue;
         matched++;
-        if (!found(arg, name))
+        if (!found(arg, name)) {
+            stopped = true;
             break;
+        }
     }
     handle_close(dir);
     if (r < 0)
         return (int)r;
+    /* The end of the folder: the next look starts at the top again. Else
+     * after what was read - less the items found, whose notes go with
+     * them, so what followed moves up. (Names that move about between
+     * looks are met again at the next round: nothing is missed for good.) */
+    if (r == 0 && !stopped)
+        *from = 0;
+    else
+        *from = skipped + scanned - (uint32_t)matched;
     return matched;
 }

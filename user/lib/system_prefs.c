@@ -69,7 +69,9 @@ static int32_t utf8_at(const unsigned char *s, size_t *len)
         *len = 1;
         return c;
     }
-    int n = c >= 0xF0 && c <= 0xF4 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 && c < 0xE0 ? 2 : 0;
+    /* 0xC0, 0xC1 (overlong) and 0xF5-0xFF (past U+10FFFF) never lead
+     * (fresh review: 0xF5-0xFF were read as 3-byte leads). */
+    int n = c >= 0xF0 && c <= 0xF4 ? 4 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xC2 && c < 0xE0 ? 2 : 0;
     if (n == 0)
         return -1;
     int32_t cp = c & (0x7F >> n);
@@ -85,6 +87,29 @@ static int32_t utf8_at(const unsigned char *s, size_t *len)
     return cp;
 }
 
+/* Characters a name never holds: controls (C0, C1), the ones that can't
+ * be seen or that look like a space without being one, and the ones
+ * that turn text around or tag it - so a name can't pass for another
+ * one or hide a word. (Fresh review: U+061C, U+00AD, U+180E, U+2028/9,
+ * the variation selectors, the Hangul fillers and the tags added.) */
+static bool name_char_hidden(int32_t cp)
+{
+    return cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x00AD || cp == 0x061C ||
+           cp == 0x115F || cp == 0x1160 || cp == 0x180E || (cp >= 0x200B && cp <= 0x200F) ||
+           cp == 0x2028 || cp == 0x2029 || (cp >= 0x202A && cp <= 0x202E) ||
+           (cp >= 0x2060 && cp <= 0x206F) || cp == 0x3164 || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+           cp == 0xFEFF || cp == 0xFFA0 || (cp >= 0xFFF9 && cp <= 0xFFFB) ||
+           (cp >= 0xE0000 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+/* The combining marks' main blocks (accents drawn on the letter before). */
+static bool name_char_combining(int32_t cp)
+{
+    return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+           (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+           (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
 const char *system_name_check(const char *in, char out[SYSTEM_NAME_MAX + 1])
 {
     out[0] = '\0';
@@ -93,6 +118,7 @@ const char *system_name_check(const char *in, char out[SYSTEM_NAME_MAX + 1])
     char tmp[SYSTEM_NAME_MAX + 1];
     size_t o = 0;
     bool space = false;
+    unsigned marks = 0;
     const unsigned char *p = (const unsigned char *)in;
     while (*p == ' ')
         p++;
@@ -101,9 +127,12 @@ const char *system_name_check(const char *in, char out[SYSTEM_NAME_MAX + 1])
         int32_t cp = utf8_at(p + i, &len);
         if (cp < 0)
             return "It isn't proper text (UTF-8).";
-        if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || (cp >= 0x200B && cp <= 0x200F) ||
-            (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x2069) || cp == 0xFEFF)
+        if (name_char_hidden(cp))
             return "It has a character that can't be seen or that turns text around.";
+        /* A pile of combining marks draws over the text around it. */
+        marks = name_char_combining(cp) ? marks + 1 : 0;
+        if (marks > SYSTEM_NAME_MARKS_MAX)
+            return "It has too many accents on one letter.";
         if (cp == '<' || cp == '>' || cp == '"' || cp == '/' || cp == '\\' || cp == '|')
             return "It can't have < > \" / \\ or |.";
         if (cp == ' ') {

@@ -119,6 +119,9 @@ int64_t clipboard_history_clear(uint32_t uid, bool pinned_too);
 /* The session of `uid` ends: the history is switched off, and its
  * unpinned items are forgotten if the person chose so. */
 void    clipboard_history_logout(uint32_t uid);
+/* `uid`'s session begins (session.c): every item that isn't theirs is
+ * forgotten, pinned ones too. */
+void    clipboard_history_login(uint32_t uid);
 /* Bytes the history's items hold (tests, `clip`). */
 uint64_t clipboard_history_bytes(void);
 

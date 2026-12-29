@@ -61,9 +61,10 @@
  *   [files]         trash_auto_delete  never | 1h | 24h | 7d | 30d: what
  *                                  has been in the Trash longer than
  *                                  this is deleted for good by transferk
- *                                  (a journaled delete job, so a power
- *                                  cut midway resumes; docs/TRANSFERS.md
- *                                  17)                        (never)
+ *                                  (a journaled delete job; a power cut
+ *                                  midway drops it and the next sweep
+ *                                  looks again; docs/TRANSFERS.md 17)
+ *                                                             (never)
  *   [clipboard]     history        yes | no: keep the last items copied,
  *                                  for paste-again (the kernel keeps them,
  *                                  only for this account; proc/clipboard.h
@@ -145,6 +146,7 @@ static const uint32_t system_clip_history_sizes[] = { 10, 25, 50, 100 };
 #define SYSTEM_CLIP_HISTORY_DEFAULT    25
 /* [about] name: at most this many bytes (UTF-8). */
 #define SYSTEM_NAME_MAX                32
+#define SYSTEM_NAME_MARKS_MAX 2     /* combining marks in a row, at most */
 
 /* The person's choices as configured (what the file says, made valid). */
 struct system_prefs {
@@ -177,10 +179,14 @@ struct system_prefs {
  * spaces at its ends dropped and runs of spaces made one, into
  * out[SYSTEM_NAME_MAX + 1]. NULL if it may be used ("" clears it), else
  * why not, in words for the person: longer than SYSTEM_NAME_MAX bytes;
- * not UTF-8; a control character, or one that draws as nothing or turns
- * text around (U+200B-U+200F, U+202A-U+202E, U+2060-U+2069, U+FEFF) - a
- * name must look like what it is; or one of < > " / \ | (it is pasted
- * into reports and file names). out is "" on a refusal. */
+ * not UTF-8 (overlong forms, surrogates and leads 0xF5-0xFF included);
+ * a control character, or one that draws as nothing, looks like a space,
+ * tags text or turns it around (system_prefs.c name_char_hidden has the
+ * list: U+00AD, U+061C, U+180E, U+200B-U+200F, U+2028-U+202E,
+ * U+2060-U+206F, U+3164, U+FE00-U+FE0F, U+FEFF, U+FFA0, U+E0000-U+E007F
+ * and more) - a name must look like what it is; more than
+ * SYSTEM_NAME_MARKS_MAX combining marks in a row; or one of < > " / \ |
+ * (it is pasted into reports and file names). out is "" on a refusal. */
 const char *system_name_check(const char *in, char out[SYSTEM_NAME_MAX + 1]);
 
 /* The index of `name` in `names` (count of them), or -1. */

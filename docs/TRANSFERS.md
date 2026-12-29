@@ -1315,16 +1315,24 @@ Settings > Storage > Trash offers "Delete items in the Trash after": never
 (the default), 1 hour, 24 hours, 7 days or 30 days (`[files]
 trash_auto_delete` in the system domain, system_prefs.h). transferk, the
 Trash's only writer, carries it out, so a deletion is a job like any
-other: journaled before it starts, shown in Transfers, surviving a power
-cut (the journal resumes it), and recorded in the history.
+other: journaled before it starts, shown in Transfers and recorded in the
+history. Its job carries TJ_SWEEP (transferk's own; a program asking for
+it is refused): a restart drops it unfinished (fresh review: it came back
+paused, as any delete does, held up every later sweep without a word,
+and resumed at last it could have deleted a newer item of the same
+name). What it deleted is gone; the rest is judged by its date again at
+the next look.
 
 - **When.** transferk looks 30 seconds after it starts (SWEEP_FIRST_MS)
   and then every 5 minutes (SWEEP_EVERY_MS), reading the choice afresh
   each time, so a change counts at the next look and nothing is kept
   running while the choice is "never".
 - **What.** `trash_expired` (fileops/trash.c) reads each note in
-  `info/` (at most TRASH_SWEEP_NOTES_MAX = 4096 per look; a note larger
-  than a path and its keys is skipped): an item is old enough when its
+  `info/` (at most TRASH_SWEEP_NOTES_MAX = 4096 per look, each look going
+  on where the last one stopped and back to the top after the folder's
+  end - notes that never expire can't keep the rest from being reached,
+  a fresh review's point; a note larger than a path and its keys is
+  skipped): an item is old enough when its
   `DeletionDate` (exactly `YYYY-MM-DDTHH:MM:SS`, the clock's time as
   trash_note writes it) is at least the chosen age before now, and its
   file in `files/` exists. A note with no date, a date before 2020 (the
@@ -1339,7 +1347,9 @@ cut (the journal resumes it), and recorded in the history.
   an Empty Trash) is queued or running: the next look tries again. The
   log says "auto-delete: N items older than the Trash's limit (job J)".
 - **Tests.** transfer_service_test (host: test_trash_expire, the -EBUSY
-  rule mutation-checked), transferk --selftest (the dates and ages: 30
-  days, 1 hour, never, the unknown and malformed dates kept), and the
+  rule, TJ_SWEEP refused from a program and dropped at a restart, each
+  mutation-checked), transferk --selftest (the dates and ages: 30
+  days, 1 hour, never, the unknown and malformed dates kept; two notes a
+  look reach every old item), and the
   Settings self-test (the page's choice, Empty Trash through a transferk
   of its own).

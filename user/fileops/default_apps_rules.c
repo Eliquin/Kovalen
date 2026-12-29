@@ -106,6 +106,23 @@ bool default_name_ok(const char *name)
     return true;
 }
 
+/* Is `path` the folder `top` or inside it (letters in either case)? */
+static bool under_folder(const char *path, const char *top)
+{
+    size_t n = strlen(top);
+    for (size_t i = 0; i < n; i++) {
+        char c = path[i];
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        char t = top[i];
+        if (t >= 'A' && t <= 'Z')
+            t = (char)(t - 'A' + 'a');
+        if (c != t)
+            return false;
+    }
+    return path[n] == '\0' || path[n] == '/';
+}
+
 const char *default_path_problem(const char *path)
 {
     if (path == NULL || path[0] != '/')
@@ -129,6 +146,13 @@ const char *default_path_problem(const char *path)
             break;
         p = end + 1;
     }
+    /* Kovalen's own programs (/bin: the shell, rm ... beside the apps)
+     * and the installed apps are chosen from the lists, by name, never
+     * by their place: a text file is never opened by a shell (fresh
+     * review). Letter case aside, as a disk may not keep it. */
+    if (under_folder(path, "/bin") || under_folder(path, "/InstalledApps"))
+        return "Kovalen's own programs and the installed apps are chosen from the list, "
+               "not by their place.";
     return NULL;
 }
 

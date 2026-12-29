@@ -241,6 +241,14 @@ struct wm_set_title {
  * (PORT_MESSAGE_MAX bytes). */
 #define WM_NOTIFY_TITLE_MAX 48
 #define WM_NOTIFY_BODY_MAX  152
+/* WM_NOTIFY may carry a port (RIGHT_SEND): once the desktop has named
+ * the sender (by the subject the kernel checked: Settings > Notifications
+ * switches per app), it sends one bare header back on it (type
+ * WM_NOTIFY) and closes it. wm_notify waits for that, up to
+ * WM_NOTIFY_ANSWER_MS, so a program that ends right after notifying is
+ * still named; a sender that is gone before it could be named is refused
+ * (it could be a switched-off app's child slipping past its switch). */
+#define WM_NOTIFY_ANSWER_MS 2000
 struct wm_notify {
     struct wm_header header;        /* window = 0                            */
     char title[WM_NOTIFY_TITLE_MAX];

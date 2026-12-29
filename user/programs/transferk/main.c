@@ -519,6 +519,12 @@ static bool sweep_found(void *arg, const char *name)
     return l->count < SWEEP_ITEMS_MAX;
 }
 
+/* Where the next sweep reads the Trash's notes from (trash_expired):
+ * kept only when a sweep's job was made, or nothing was found - a sweep
+ * refused (-EBUSY) reads the same notes again next time. */
+static uint32_t sweep_from;
+static uint32_t sweep_notes_max = TRASH_SWEEP_NOTES_MAX;    /* (the self-test lowers it) */
+
 /* One sweep with age `age` seconds at `now`: the job's number in *job
  * (0 if nothing was old enough). 0, or why not (-EBUSY: another Trash
  * job waits; the next sweep tries again). */
@@ -529,15 +535,20 @@ static int sweep_trash(struct ts_service *s, uint32_t age, int64_t now, uint64_t
         return 0;
     static char names[SWEEP_ITEMS_MAX][FILE_NAME_MAX];     /* (main thread only) */
     struct sweep_list l = { .names = names, .count = 0 };
-    int found = trash_expired(st.trash, now, age, sweep_found, &l);
+    uint32_t from = sweep_from;
+    int found = trash_expired(st.trash, now, age, &from, sweep_notes_max, sweep_found, &l);
     if (found < 0)
         return found == -ENOENT ? 0 : found;
-    if (l.count == 0)
+    if (l.count == 0) {
+        sweep_from = from;
         return 0;
+    }
     const char *list[SWEEP_ITEMS_MAX];
     for (uint32_t i = 0; i < l.count; i++)
         list[i] = names[i];
     int err = ts_trash_expire(s, list, l.count, job);
+    if (err == 0)
+        sweep_from = from;
     if (err == 0)
         program_log(LOG_INFO, "transferk: auto-delete: %u item%s older than the Trash's "
                     "limit (job %llu)", l.count, l.count == 1 ? "" : "s",
@@ -956,7 +967,40 @@ static int selftest(void)
           selftest_reaches(&s, svc, mine, sj, TX_FINISHED), "1 h");
     CHECK(trash_count(trash) == 2, "unknown.txt and odd.txt kept for ever");
     CHECK(sweep_trash(&s, 0, now, &sj) == 0 && sj == 0, "never: nothing");
-    CHECK(trash_expired(trash, 0, 3600, sweep_found, NULL) == -EINVAL, "no clock: refused");
+    uint32_t at = 0;
+    CHECK(trash_expired(trash, 0, 3600, &at, 8, sweep_found, NULL) == -EINVAL, "no clock: refused");
+    CHECK(trash_expired(trash, now, 3600, NULL, 8, sweep_found, NULL) == -EINVAL, "no place");
+
+    /* A few notes at a time, as a big Trash would be read (fresh review:
+     * every look started at the top, so notes that never expire, first
+     * in the folder, kept the old items after them from being reached).
+     * Here: unknown.txt and odd.txt never expire, and three old items
+     * come after them; read two notes per look, every old one is reached
+     * within a few looks, then the place wraps to the top. */
+    for (int i = 0; i < 3; i++) {
+        char name[32], note[FILE_PATH_MAX];
+        snprintf(name, sizeof name, "late%d.txt", i);
+        snprintf(p, sizeof p, "%s/%s", trash_files, name);
+        snprintf(note, sizeof note, "%s/info/%s.trashinfo", trash, name);
+        CHECK(write_file(p, "x") == 0 &&
+                  write_file(note, "[Trash Info]\nPath=/x/l.txt\n"
+                                   "DeletionDate=2026-11-01T10:00:00\n") == 0,
+              "planted late");
+    }
+    sweep_notes_max = 2;
+    sweep_from = 0;
+    int looks = 0;
+    for (; looks < 12 && trash_count(trash) > 2; looks++) {
+        CHECK(sweep_trash(&s, 30u * 86400, now, &sj) == 0, "a small look");
+        if (sj != 0)
+            CHECK(selftest_reaches(&s, svc, mine, sj, TX_FINISHED), "a small look's job ran");
+    }
+    CHECK(trash_count(trash) == 2, "every old item reached in a few looks");
+    CHECK(sweep_trash(&s, 30u * 86400, now, &sj) == 0 && sj == 0, "nothing old is left");
+    for (int i = 0; i < 4 && sweep_from != 0; i++)
+        (void)sweep_trash(&s, 30u * 86400, now, &sj);
+    CHECK(sweep_from == 0 && sj == 0, "the place back at the top, nothing more");
+    sweep_notes_max = TRASH_SWEEP_NOTES_MAX;
 
     ts_stop(&s);
     handle_close(svc);

@@ -87,7 +87,8 @@ int  default_choice_format(const struct default_choice *c, char *out, size_t siz
 bool default_name_ok(const char *name);
 /* Why `path` can't be stored as a program's place, before the disk is
  * asked (NULL: it can): not absolute, too long, an empty, "." or ".."
- * part, a control character, or a '/' at the end. */
+ * part, a control character, a '/' at the end, or a place in /bin or
+ * /InstalledApps (those are chosen from the lists, by name). */
 const char *default_path_problem(const char *path);
 
 #endif

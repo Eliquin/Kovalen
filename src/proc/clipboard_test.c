@@ -442,6 +442,31 @@ KTEST(clipboard_history_ends_with_the_session)
     clipboard_clear(0);
 }
 
+/* A person who kept their history at log-out ("clear at log-out: no",
+ * and a pin): the next person's login forgets it all, though they never
+ * touch the history's settings (fresh review: CONFIG_GET shows them the
+ * defaults, so their desktop never sends CONFIG_SET, and the first
+ * person's clips stayed in memory). The same person back keeps theirs. */
+KTEST(clipboard_history_is_forgotten_when_another_person_logs_in)
+{
+    struct clipboard_history_entry list[8];
+    KCHECK_EQ(history_on(1000, 10, false), 0);
+    put_text_as("pinned", 1000, 0);
+    put_text_as("kept", 1000, 0);
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 2);
+    KCHECK_EQ(clipboard_history_pin(list[1].id, true, 1000), 0);
+    clipboard_history_logout(1000);
+    clipboard_history_login(1000);                      /* the same one back */
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 2);
+    clipboard_history_logout(1000);
+    KCHECK(clipboard_history_bytes() > 0);
+    clipboard_history_login(1001);                      /* someone else */
+    KCHECK_EQ(clipboard_history_list(list, 8, 1000), 0);
+    KCHECK_EQ(clipboard_history_bytes(), 0);
+    clipboard_history_logout(1001);
+    clipboard_clear(0);
+}
+
 /* Root is uid 0: before anyone configured the history (and after a
  * log-out), its CONFIG_GET reads the defaults - which CONFIG_SET takes
  * back - not a zeroed config (uid 0 once meant "nobody"). */

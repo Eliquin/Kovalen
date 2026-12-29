@@ -413,14 +413,17 @@ bool trash_has_items(const char *trash);
 bool trash_note_date(const char *text, size_t size, int64_t *when);
 /* Every item whose note says it has been in the Trash `age` seconds or
  * longer at `now`: `found` gets its name in the files folder (return
- * false to stop). Items without a readable note, with a date ahead of
- * `now`, or whose note is bigger than trash_note writes, are left. At
- * most TRASH_SWEEP_NOTES_MAX notes are read per call (the rest wait for
- * the next sweep). The count found, or a negative errno (-EINVAL for
- * age 0 or an unknown clock). */
+ * false to stop: that one is taken). Items without a readable note, with
+ * a date ahead of `now`, or whose note is bigger than trash_note writes,
+ * are left. At most `notes_max` entries of info/ are read per call
+ * (transferk: TRASH_SWEEP_NOTES_MAX), starting after the first *from
+ * (names only, skipped); *from is set to where the next call starts (0
+ * after the folder's end), so every note is reached in turn. The count
+ * found, or a negative errno (-EINVAL for age 0, an unknown clock or no
+ * `from`). */
 #define TRASH_SWEEP_NOTES_MAX 4096
-int  trash_expired(const char *trash, int64_t now, uint32_t age,
-                   bool (*found)(void *arg, const char *name), void *arg);
+int  trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
+                   uint32_t notes_max, bool (*found)(void *arg, const char *name), void *arg);
 
 /* ================================================== homes (trash.c) */
 

@@ -1897,8 +1897,55 @@ static void test_trash_expire(void)
     CHECK(exists(TRASH_FILES "/new.txt") && noted("new.txt"));
     struct tx_job_record rec;
     CHECK(state_of(&p, job, &rec) == TX_FINISHED && rec.op == TJ_DELETE &&
-          (rec.flags & TJ_TRASH) != 0);
+          (rec.flags & (TJ_TRASH | TJ_SWEEP)) == (TJ_TRASH | TJ_SWEEP));
+    /* A program can't ask for TJ_SWEEP (transferk's own). */
+    const char *gone[] = { TRASH_FILES "/new.txt" };
+    uint64_t asked = 0;
+    CHECK(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_TRASH | TJ_SWEEP, "/", gone, NULL, 1, 0, &asked) ==
+              -EINVAL &&
+          last.rule == TX_RULE_BAD_MESSAGE);
+    CHECK(exists(TRASH_FILES "/new.txt"));
     ts_stop(&s);
+    answer(&p, 0);
+
+    /* Cut short by a restart (fresh review: it came back paused, held up
+     * every later sweep, and resumed it could delete a newer item of the
+     * same name): dropped at the start, its journal removed, the item
+     * left for the next sweep; the person's own Empty Trash still waits,
+     * paused, as before. */
+    trash_svc_world();
+    put_file(TRASH_FILES "/new.txt", "new", 1);
+    put_file(NOTES "/new.txt.trashinfo", "Path=/src/new.txt", 1);
+    struct tj_job j;
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_TRASH | TJ_SWEEP, 40, "/", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, TRASH_FILES "/new.txt") == 0);
+    plant(40, &j, false);
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_TRASH | TJ_SWEEP, 41, "/", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, TRASH_FILES "/new.txt") == 0);
+    plant(41, &j, true);                    /* paused by the person first */
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_TRASH, 42, "/", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, TRASH_FILES "/new.txt") == 0);
+    plant(42, &j, false);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(s.refused == 0);
+    CHECK(state_of(&p, 40, NULL) == 0 && state_of(&p, 41, NULL) == 0);
+    CHECK(journal_bytes(40) == 0 && journal_bytes(41) == 0);
+    CHECK(state_of(&p, 42, NULL) == TX_PAUSED);
+    CHECK(exists(TRASH_FILES "/new.txt"));
+    /* ... and the next sweep is not held up by them */
+    CHECK(control(&p, TX_CANCEL, 42) == 0 && reaches(&p, 42, TX_CANCELLED));
+    const char *again[] = { "new.txt" };
+    uint64_t next = 0;
+    CHECK(ts_trash_expire(&s, again, 1, &next) == 0 && next > 42);
+    CHECK(reaches(&p, next, TX_FINISHED) && !exists(TRASH_FILES "/new.txt"));
+    ts_stop(&s);
+    answer(&p, 0);
+    /* tj_init: TJ_SWEEP only on a delete in the Trash */
+    CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, TJ_SWEEP, 43, "/", true) == -EINVAL);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH | TJ_SWEEP, 43, TRASH_FILES, true) ==
+          -EINVAL);
 }
 
 /* TX_FILTER_TOPS while the job runs (the mirror's names at the

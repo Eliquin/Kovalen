@@ -32,8 +32,11 @@
  * every NOTIFY_RECORD_SAVE_MS): Settings lists every sender from it, and
  * nothing is dropped without a trace. A path too long for a subject is
  * named by its end ("path:/…/build/tool"). A sender that ended before it
- * could be asked about can't be named: its notification is shown (the
- * `notify` command ends at once) and not counted (PLAN.md K897). The
+ * could be asked about can't be named, and its notification is refused
+ * and counted apart (fresh review: shown, it let a switched-off app's
+ * child slip past the switch); wm_notify waits for the desktop's word
+ * that it was named (protocol.h, WM_NOTIFY), so a program that ends at
+ * once, like the `notify` command, is named all the same (K897). The
  * desktop's own notifications (drives, the battery) come from no program
  * and are never switched off.
  */
@@ -148,7 +151,7 @@ static struct {
     struct notify_record rec;
     bool                 opened;
     uint64_t             saved_at;
-    uint64_t             unnamed;       /* shown, sender gone before naming  */
+    uint64_t             unnamed;       /* refused: sender gone before naming */
 } pa;
 
 static void per_app_open(void)
@@ -196,9 +199,13 @@ bool notify_from_subject(const char *subject, const char *title, const char *bod
     int64_t now = 0;
     desktop_unix_time(&now);
     if (subject == NULL) {
+        /* No switch can be asked about a sender nobody can name: refused,
+         * and counted, so nothing is dropped without a trace. */
         pa.unnamed++;
-        notify(title, body, icon);
-        return true;
+        (void)title;
+        (void)body;
+        (void)icon;
+        return false;
     }
     if (pa.switches != NULL)
         (void)settings_refresh(pa.switches);   /* a switch counts at once */
@@ -286,8 +293,12 @@ void notify_selftest(const char *root)
     CHECK(nt.count == before, "not in the bell's list");
     CHECK(notify_from_subject("bin:files", "Copied", "3 files", "files"), "shown");
     CHECK(nt.count == before + 1 && strcmp(nt.history[0].title, "Copied") == 0, "in the list");
-    CHECK(notify_from_subject(NULL, "Ended", "x", "info"), "an unnamed sender shown");
+    /* a sender nobody can name (gone already): refused, counted apart
+     * (the fresh review: shown, it slipped past its parent's switch) */
+    CHECK(!notify_from_subject(NULL, "Ended", "x", "info"), "an unnamed sender refused");
     CHECK(pa.unnamed == 1, "and counted apart");
+    notify_from(999999, "Gone", "y", "info");
+    CHECK(pa.unnamed == 2 && nt.count == before + 1, "a gone sender's: refused too");
     /* switched back on: counts at once */
     CHECK(settings_set_bool(other, NOTIFY_SECTION_APPS, key, true) == 0 &&
               settings_save(other) == 0, "switched on");

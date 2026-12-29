@@ -543,20 +543,29 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     /* transferk's port, and programs asking for it (transfers.c). */
     if (transfers_message(pid, data, size, handle))
         return;
-    /* Only hello, a big drag's start and the portal's carry a handle. */
+    /* Only hello, a big drag's start, a notification (its answer port)
+     * and the portal's carry a handle. */
     int list = -1;
     if (handle >= 0 && h->type == WM_DRAG_START_SHARED)
         list = handle;                  /* dnd_start_shared takes it */
-    else if (handle >= 0)
+    else if (handle >= 0 && h->type != WM_NOTIFY)
         handle_close(handle);
     if (h->type == WM_NOTIFY) {
-        /* From any program of the session, connected or not. */
+        /* From any program of the session, connected or not. Named
+         * first, then told so on its port (protocol.h, WM_NOTIFY): it
+         * waits for that before it may end. Never waited on: a port
+         * that is full or gone loses the word, not the desktop's time. */
         struct wm_notify *m = data;
         if (size == sizeof *m) {
             terminate(m->title, sizeof m->title);
             terminate(m->body, sizeof m->body);
             terminate(m->icon, sizeof m->icon);
             notify_from(pid, m->title, m->body, m->icon);   /* the person's switch */
+        }
+        if (handle >= 0) {
+            struct wm_header done = { .type = WM_NOTIFY, .window = 0 };
+            (void)port_send(handle, &done, sizeof done, NO_HANDLE, 0);
+            handle_close(handle);
         }
         return;
     }
