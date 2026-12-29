@@ -640,6 +640,8 @@ KTEST(a_freed_compressed_page_leaves_nothing_behind)
 KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
 {
     /* Three pages of one class, so three slots of one pool page: 0, 1, 2. */
+    struct compressed_stats st_before, st_after;
+    compressed_get_stats(&st_before);
     phys_addr_t f[3];
     uint8_t *pg[3];
     uint64_t h[3] = { 0, 0, 0 };
@@ -677,10 +679,14 @@ KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
         if (pg[i] != NULL)
             pmm_free_page(f[i]);
     }
+    compressed_get_stats(&st_after);
     KCHECK(laid_out);
     KCHECK_EQ(neighbour, 0);
     KCHECK_EQ(big_header, -EIO);
     KCHECK_EQ(after, 0);
+    /* The damage left the byte count right for the tests after this one
+     * (the review of K854: it drifted, and could wrap). */
+    KCHECK_EQ(st_after.bytes, st_before.bytes);
 }
 
 /* Review K851-3: securityk and the account service are never compressed;

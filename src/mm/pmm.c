@@ -777,8 +777,9 @@ static inline unsigned next_middle_run(uint64_t *middle, unsigned *length)
  * and a mixed word by its runs (word_runs): with interrupts off, on a
  * 16 GiB machine that is at most 65536 words instead of 4 million bits.
  * The bits past page_count are always set, so every word is whole.
- * [from, to) is a range of whole words (multiples of 64; `to` may be
- * page_count): the whole bitmap, or a test's block. Caller holds pmm_lock.
+ * [from, to): `from` a multiple of 64, `to` any page count (a partial
+ * last word is masked at `to`, K855): the whole bitmap, a limit, or a
+ * test's block. Caller holds pmm_lock.
  */
 static uint64_t first_fit_locked(uint64_t count, uint64_t from, uint64_t to)
 {
@@ -855,8 +856,8 @@ static uint64_t largest_run_locked(uint64_t from, uint64_t to)
     return best;
 }
 
-/* A run of `count` in [0, to) of the bitmap (`to`: whole words, or
- * page_count). */
+/* A run of `count` in [0, to) of the bitmap (`to`: any page count up
+ * to page_count). */
 static phys_addr_t alloc_pages_once(size_t count, bool count_failure, uint64_t to)
 {
     uint64_t flags = spin_lock_irqsave(&pmm_lock);

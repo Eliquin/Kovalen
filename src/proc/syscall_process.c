@@ -536,13 +536,14 @@ static int apply_limits(struct rgroup *g, const struct process_rgroup_limits *l)
 
 static int64_t rgroup_create_op(uint64_t user_in)
 {
-    /* A program in a group with a limit stays in it (K858): a group of its
-     * own would leave its caps and its counters behind - an agent's tool
-     * run among them. Groups don't nest; whoever set the limit can give it
-     * a handle to another group if it should have one. */
-    const struct rgroup *mine = process_current()->rgroup;
-    if (mine != NULL && (__atomic_load_n(&mine->memory_limit_pages, __ATOMIC_RELAXED) != 0 ||
-                         __atomic_load_n(&mine->cpu_cap_permille, __ATOMIC_RELAXED) != 0))
+    /* A program in a group stays in it (K858): a group of its own would
+     * leave its caps, its counters and its kill boundary behind - an
+     * agent's tool run among them. Any group, limited or not yet: limits
+     * may come later, and a group kept for counting or for ending a tool
+     * "with whatever it started" is escaped just the same (the review of
+     * K858). Groups don't nest; whoever placed it can give it a handle to
+     * another group if it should have one. */
+    if (process_current()->rgroup != NULL)
         return -EPERM;
     struct process_rgroup_limits l;
     int err = read_limits(user_in, true, &l);

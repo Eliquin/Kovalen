@@ -1669,14 +1669,27 @@ static void test_rgroups(void)
     EXPECT(code, EXIT_KILLED);
     handle_close(sp.handle);
     EXPECT(rgroup_kill(g), 0);                           /* nobody left */
-    /* K858: a program in a group with limits can't make a group of its
-     * own to leave them (syscalltest rgroupcreate exits 0 when refused). */
+    /* K858: a program in a group can't make a group of its own to leave
+     * it (syscalltest rgroupcreate exits 0 when refused) - with limits,
+     * and without any yet: limits may come later, and the group is also
+     * the counters and the kill boundary (the review of K858). */
     const char *escape[] = { "syscalltest", "rgroupcreate" };
-    pid = spawn_in(g, escape, 2, &sp);
-    CHECK(pid > 0);
-    EXPECT(wait_child(pid, &code), pid);
-    EXPECT(code, 0);
-    handle_close(sp.handle);
+    for (int limited = 1; limited >= 0; limited--) {
+        struct process_rgroup_limits now;
+        memset(&now, 0, sizeof now);
+        now.memory_bytes = limited ? 64ull << 20 : 0;
+        now.cpu_permille = limited ? 500 : 0;
+        EXPECT(rgroup_set_limits(g, &now), 0);
+        pid = spawn_in(g, escape, 2, &sp);
+        CHECK(pid > 0);
+        EXPECT(wait_child(pid, &code), pid);
+        EXPECT(code, 0);
+        handle_close(sp.handle);
+    }
+    memset(&l, 0, sizeof l);
+    l.memory_bytes = 64ull << 20;
+    l.cpu_permille = 500;
+    EXPECT(rgroup_set_limits(g, &l), 0);
     /* Unused means 0: envp without PROCESS_SPAWN_ENVIRONMENT. */
     struct process_spawn_env r;
     memset(&r, 0, sizeof r);
@@ -1819,7 +1832,7 @@ int main(int argc, char **argv)
         strlcpy(free_group.name, "escape", sizeof free_group.name);
         int r = rgroup_create(&free_group);
         if (r >= 0)
-            printf("syscalltest rgroupcreate: a group inside a limited one was made\n");
+            printf("syscalltest rgroupcreate: a group was made from inside a group\n");
         return r == -EPERM ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "taskman") == 0) {

@@ -23,6 +23,7 @@
 #include "arch/x86_64/paging.h"
 #include "boot/boot_info.h"
 #include "lib/errno.h"
+#include "lib/klog.h"
 #include "lib/list.h"
 #include "lib/panic.h"
 #include "lib/string.h"
@@ -249,7 +250,8 @@ void compressed_free(uint64_t handle)
      * slot, only for the byte count. */
     const uint8_t *s = slot_at(pp, slot);
     size_t len = (size_t)s[0] | ((size_t)s[1] << 8);
-    if (len + LENGTH_BYTES > pp->size)
+    bool damaged = len + LENGTH_BYTES > pp->size;
+    if (damaged)
         len = pp->size - LENGTH_BYTES;
     memset(slot_at(pp, slot), 0, pp->size);
     bool was_full = pp->used_count == pp->slots;
@@ -268,7 +270,15 @@ void compressed_free(uint64_t handle)
     if (give_back != PHYS_NULL)
         pmm_free_page(give_back);
     __atomic_sub_fetch(&stat_pages, 1, __ATOMIC_RELAXED);
-    __atomic_sub_fetch(&stat_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+    /* A damaged length isn't what was counted in: the count is off from
+     * here on, never below zero (it can't wrap to a huge number). */
+    uint64_t have = __atomic_load_n(&stat_bytes, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&stat_bytes, &have, have > len ? have - len : 0, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    if (damaged)
+        klog_warn("compressed: a stored page's length was damaged (freed; the byte count "
+                  "is approximate from now on)");
 }
 
 uint64_t compressed_pool_pages(void)
@@ -352,6 +362,12 @@ void compressed_set_length_for_tests(uint64_t handle, uint16_t len)
     struct pool_page *pp = decode(handle, &slot);
     KASSERT(pp != NULL);
     uint8_t *s = slot_at(pp, slot);
+    /* The byte count follows what compressed_free will take off for the
+     * new length (clamped as it clamps), so a test's damage leaves the
+     * pool's statistics right for the tests after it. */
+    size_t was = (size_t)s[0] | ((size_t)s[1] << 8);
+    size_t will = len + LENGTH_BYTES > pp->size ? pp->size - LENGTH_BYTES : len;
+    __atomic_add_fetch(&stat_bytes, (uint64_t)will - (uint64_t)was, __ATOMIC_RELAXED);
     s[0] = (uint8_t)len;
     s[1] = (uint8_t)(len >> 8);
 }

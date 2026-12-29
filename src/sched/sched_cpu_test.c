@@ -789,9 +789,11 @@ KTEST(the_clock_can_be_set_and_given_a_time_zone)
     KCHECK_EQ(clock_set_zone(&bad), -EINVAL);
     bad.offset_minutes = 15 * 60;                       /* past +14:00 */
     KCHECK_EQ(clock_set_zone(&bad), -EINVAL);
-    /* K860: a zone whose file can't be saved changes nothing - not the
-     * clock chip either (it once moved first, and the failure was hidden:
-     * after a restart the clock was off by the change). */
+    /* K860: a zone whose file can't be saved is refused and changes
+     * nothing (the RTC once moved first, the zone stayed in memory and the
+     * failure was hidden: after a restart the clock was off by the change).
+     * The refusal and the unchanged zone prove it; the time can't, as the
+     * zone in memory converts it back. */
     struct clock_zone tokyo = { .offset_minutes = 9 * 60 };
     strlcpy(tokyo.name, "Tokyo", sizeof tokyo.name);
     clock_zone_save_fails_for_tests(true);
@@ -800,7 +802,7 @@ KTEST(the_clock_can_be_set_and_given_a_time_zone)
     KCHECK(time_now(&later));
     clock_zone_save_fails_for_tests(false);
     KCHECK(refused < 0);
-    KCHECK(later >= before && later <= before + 2);     /* the chip didn't move */
+    KCHECK(later >= before && later <= before + 2);     /* the time is unchanged */
     clock_get_zone(&z);
     KCHECK_EQ(z.offset_minutes, 60);                    /* still Berlin */
     struct clock_zone utc = { .offset_minutes = 0 };

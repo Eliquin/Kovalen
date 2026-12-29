@@ -335,9 +335,11 @@ int clock_set_zone(const struct clock_zone *in)
      * in the file. (A power cut between the two still leaves the clock
      * off by the change: noted in K860.) */
     struct clock_zone old = zone;
-    int err = zone_save(&z);
-    int64_t now;
-    if (err == 0 && delta_minutes != 0 && time_now(&now)) {
+    int64_t now = 0;
+    /* Without the time the RTC can't be moved: refuse before anything is
+     * saved (the review of K860: it once saved the zone and left the RTC). */
+    int err = delta_minutes != 0 && !time_now(&now) ? -EIO : zone_save(&z);
+    if (err == 0 && delta_minutes != 0) {
         err = rtc_set(now + (int64_t)delta_minutes * 60);
         if (err != 0 && zone_save(&old) != 0)
             klog_warn("Clock: the RTC refused the new zone and the old one could not be "
