@@ -78,17 +78,34 @@ DAV1D_OPTIONS := --buildtype release --default-library static -Dbitdepths=8,16 \
 # and the parts: the containers and codecs of films and series, their
 # parsers and bitstream filters, subtitles, and files as the only protocol.
 # configure adds what these need (h263 for mpeg4/msmpeg4v3, vp3 for theora).
+# The second set of each (December 2026, the Video Player's maturing): the
+# Windows Media, RealMedia, QuickTime-era, studio (ProRes, DNxHD, DV, FFV1),
+# lossless audio (APE, WavPack, TTA, TAK) and text-subtitle formats. All are
+# LGPL 2.1+ like the rest: without --enable-gpl configure refuses any GPL-only
+# part, and the build checks configure's own "License:" line; a name
+# configure doesn't know stops the build (it would only warn).
 FFMPEG_CONFIGURE := \
     --enable-static --disable-shared --disable-programs --disable-doc \
     --disable-avdevice --disable-avfilter --disable-network --disable-autodetect \
     --disable-hwaccels --disable-debug --enable-pthreads --enable-x86asm --x86asmexe=nasm \
     --disable-everything --enable-libdav1d --enable-protocol=file \
     --enable-demuxer=matroska,mov,avi,mpegts,mpegps,mpegvideo,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf \
+    --enable-demuxer=h264,hevc,vvc,m4v,obu,ivf,mxf,nut,rm,yuv4mpegpipe,dv,wtv,vc1,vc1t,h261,h263 \
+    --enable-demuxer=caf,aiff,ape,tta,wv,dts,truehd,eac3,ac3,mlp,w64,amr,mpc,mpc8,xwma \
+    --enable-demuxer=microdvd,subviewer,subviewer1,sami,mpl2,realtext,pjs,jacosub,vplayer,stl \
     --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v3,theora,mjpeg \
+    --enable-decoder=vvc,vc1,wmv1,wmv2,wmv3,msmpeg4v1,msmpeg4v2,h263,h263i,h263p,h261,flv \
+    --enable-decoder=vp6,vp6f,vp6a,vp7,prores,dnxhd,dvvideo,ffv1,huffyuv,ffvhuff,utvideo \
+    --enable-decoder=rv10,rv20,rv30,rv40,cinepak,indeo3,indeo4,indeo5,svq1,svq3,mjpegb,qtrle,rawvideo \
     --enable-decoder=aac,aac_latm,ac3,eac3,dca,mp3,mp2,opus,vorbis,flac,alac,truehd,wmav2,'pcm_*' \
+    --enable-decoder=cook,ra_144,ra_288,sipr,atrac3,atrac3p,wmav1,wmapro,wmalossless,amrnb,amrwb \
+    --enable-decoder=ape,wavpack,tta,tak,mp1,gsm,adpcm_ms,adpcm_ima_wav,speex,mlp \
     --enable-decoder=subrip,srt,ass,ssa,movtext,webvtt,dvdsub,pgssub \
+    --enable-decoder=dvbsub,text,microdvd,subviewer,subviewer1,sami,xsub,mpl2,realtext,pjs \
+    --enable-decoder=jacosub,vplayer,stl,ccaption \
     --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,vp3,aac,aac_latm,ac3,dca \
     --enable-parser=mpegaudio,opus,vorbis,flac,mlp,dvdsub \
+    --enable-parser=vvc,vc1,h263,h261,dnxhd,prores,dvbsub,cook,rv34,sipr,gsm,amr,tak,ffv1 \
     --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe_split \
     --enable-bsf=extract_extradata,av1_frame_split
 
@@ -144,6 +161,8 @@ define build_ffmpeg
 	        > configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 	@grep -q '^License: LGPL version 2.1 or later' $(1)/configure.log || \
 	    { echo "ffmpeg.mk: FFmpeg's configure no longer says LGPL 2.1"; exit 1; }
+	@! grep 'did not match anything' $(1)/configure.log || \
+	    { echo "ffmpeg.mk: a part named above is unknown to FFmpeg $(FFMPEG_VERSION)"; exit 1; }
 	@$(MAKE) -C $(1) install > $(1)/build.log 2>&1 || { tail -30 $(1)/build.log; exit 1; }
 endef
 
