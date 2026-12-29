@@ -616,23 +616,31 @@ KTEST(beneath_makes_folders_and_renames_only_inside)
     teardown(base);
 }
 
+/* Set only `path`'s modified time (SET takes nothing else but the
+ * access time, left as it is). */
+static int set_modified(const char *path, int64_t seconds, uint32_t ns)
+{
+    struct file_times t = { 0 };
+    t.accessed_ns = FILE_TIME_OMIT;
+    t.modified = seconds;
+    t.modified_ns = ns;
+    return vfs_set_times(path, false, &t);
+}
+
 /* K820: between the walk and the act, the file is written again (the
- * same size; its time a second on), as a program would between an undo's
- * check and its removal. */
+ * same size; a time of its own each time, never one the test expects:
+ * RAM file system times may repeat within a clock tick), as a program
+ * would between an undo's check and its removal. */
+static int rewrites;
+
 static void rewrite_hook(void *arg)
 {
     int *state = arg;
     if (state[0]++ != 0)
         return;
-    struct file_times t;
     state[1] = put(BOX "/made/k", "CHANGE");
     if (state[1] == 0)
-        state[1] = vfs_get_times(BOX "/made/k", false, &t);
-    if (state[1] == 0) {
-        t.modified += 1;
-        t.kept = 0;
-        state[1] = vfs_set_times(BOX "/made/k", false, &t);
-    }
+        state[1] = set_modified(BOX "/made/k", 1500000000 + ++rewrites * 1000, 0);
 }
 
 KTEST(beneath_known_removes_and_renames_only_the_file_checked)
@@ -675,7 +683,7 @@ KTEST(beneath_known_removes_and_renames_only_the_file_checked)
     KCHECK_EQ(vfs_get_times(BOX "/made/k", false, &t), 0);
     right = (struct file_replace_expect){ 6, t.modified, t.modified_ns, 0 };
     KCHECK_EQ(put(BOX "/made/k", "copied"), 0);         /* back to the first text */
-    KCHECK_EQ(vfs_set_times(BOX "/made/k", false, &t), 0);
+    KCHECK_EQ(set_modified(BOX "/made/k", t.modified, t.modified_ns), 0);
     state[0] = state[1] = 0;
     vfs_beneath_set_test_hook(rewrite_hook, state);
     err = vfs_rename_beneath_known(base, "made/k", "made/k2", &right);
