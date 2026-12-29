@@ -338,11 +338,12 @@ KTEST(line_edit_ctrl_r_searches_the_history)
     type_full("\x12" "zzz", line, sizeof line, &history, &screen);
     KCHECK(strstr(screen.text, "(failed search)'zzz': ") != NULL);
     /* K887: malformed UTF-8 never joins the search text - an overlong
-     * '/', a surrogate, an F5 lead, a cut-short sequence. */
+     * '/', a surrogate, an F5 lead, a cut-short sequence. (The newest
+     * line with "echo" is "echo one" now: the steps above took it.) */
     type_full("\x12" "ec\xC0\xAF" "h\xED\xA0\x80" "o\xF5\x80\xE2\x82" "\n", line,
               sizeof line, &history, &screen);
-    KCHECK(strstr(screen.text, "(search)'echo': echo two") != NULL);
-    KCHECK_STR_EQ(line, "echo two");
+    KCHECK(strstr(screen.text, "(search)'echo': echo one") != NULL);
+    KCHECK_STR_EQ(line, "echo one");
     /* No history: Ctrl+R is only a bell. */
     type_full("\x12" "a\n", line, sizeof line, NULL, &screen);
     KCHECK_STR_EQ(line, "a");
