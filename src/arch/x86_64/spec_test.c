@@ -78,16 +78,6 @@ KTEST(speculation_protections_are_on_as_decided)
 
 KTEST(an_ibpb_comes_only_when_the_account_or_agent_changes)
 {
-    if (!(spec_flags() & SPEC_IBPB)) {
-        /* No IBPB on this CPU: switching never issues one. */
-        static struct process none;
-        uint64_t flags = irq_save();
-        uint64_t before = spec_ibpb_count();
-        spec_switch_to(&none);
-        KCHECK_EQ(spec_ibpb_count(), before);
-        irq_restore(flags);
-        return;
-    }
     static struct process person, again, other, agent;
     memset(&person, 0, sizeof person);
     person.cred.uid = 1000;
@@ -96,20 +86,26 @@ KTEST(an_ibpb_comes_only_when_the_account_or_agent_changes)
     other.cred.uid = 1001;
     agent = person;
     agent.cred.agent = 7;
-    /* With interrupts off, so no real switch comes in between. */
+    /* The rule, whatever this CPU has. */
+    uint64_t last = SPEC_NO_DOMAIN;
+    KCHECK(!spec_domain_step(&last, spec_domain_of(&person)));  /* the first */
+    KCHECK(!spec_domain_step(&last, spec_domain_of(&again)));   /* same both */
+    KCHECK(spec_domain_step(&last, spec_domain_of(&other)));    /* account */
+    KCHECK(spec_domain_step(&last, spec_domain_of(&agent)));    /* agent */
+    KCHECK(!spec_domain_step(&last, spec_domain_of(&agent)));
+    /* And through the scheduler's call on this CPU: IBPBs as the rule
+     * says where the CPU has IBPB, none where it hasn't. Interrupts off,
+     * so no real switch comes in between. */
+    bool has = (spec_flags() & SPEC_IBPB) != 0;
     uint64_t flags = irq_save();
     spec_switch_to(&person);
     uint64_t base = spec_ibpb_count();
-    spec_switch_to(&again);                 /* same account, same agent */
-    uint64_t same = spec_ibpb_count() - base;
-    spec_switch_to(&other);                 /* another account */
-    uint64_t account = spec_ibpb_count() - base;
-    spec_switch_to(&agent);                 /* the person's agent */
-    uint64_t by_agent = spec_ibpb_count() - base;
+    spec_switch_to(&again);
+    spec_switch_to(&other);
+    spec_switch_to(&agent);
+    uint64_t issued = spec_ibpb_count() - base;
     irq_restore(flags);
-    KCHECK_EQ(same, 0);
-    KCHECK_EQ(account, 1);
-    KCHECK_EQ(by_agent, 2);
+    KCHECK_EQ(issued, has ? 2u : 0u);
 }
 
 /* The VERW path of the return to a program (interrupts.asm, user_entry.asm)

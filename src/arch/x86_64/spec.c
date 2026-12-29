@@ -56,7 +56,7 @@ _Static_assert(SPEC_HAS_SPEC_CTRL == HWINFO_SPEC_HAS_SPEC_CTRL && SPEC_HAS_ARCH_
 #define ARCH_CAP_FB_CLEAR      (1ull << 17)
 
 /* No program has run on a CPU yet (no account and agent are these). */
-#define NO_DOMAIN UINT64_MAX
+#define NO_DOMAIN SPEC_NO_DOMAIN
 
 static uint32_t flags;
 static uint64_t arch_caps;
@@ -144,20 +144,30 @@ uint64_t spec_arch_capabilities(void)
     return arch_caps;
 }
 
+uint64_t spec_domain_of(const struct process *p)
+{
+    return (uint64_t)p->cred.uid << 32 | p->cred.agent;
+}
+
+bool spec_domain_step(uint64_t *last, uint64_t next)
+{
+    /* The first program on a CPU needs none: nothing before it was a
+     * program's. After that, one per change of account or agent. */
+    if (*last == next)
+        return false;
+    bool ibpb = *last != NO_DOMAIN;
+    *last = next;
+    return ibpb;
+}
+
 void spec_switch_to(const struct process *p)
 {
     if (!(flags & SPEC_IBPB) || p == NULL)
         return;
-    uint64_t domain = (uint64_t)p->cred.uid << 32 | p->cred.agent;
     struct cpu *c = this_cpu();
-    /* The first program on a CPU needs none: nothing before it was a
-     * program's. After that, one per change of account or agent. */
-    if (c->spec_domain != domain) {
-        if (c->spec_domain != NO_DOMAIN) {
-            wrmsr(MSR_PRED_CMD, PRED_CMD_IBPB);
-            c->spec_ibpbs++;
-        }
-        c->spec_domain = domain;
+    if (spec_domain_step(&c->spec_domain, spec_domain_of(p))) {
+        wrmsr(MSR_PRED_CMD, PRED_CMD_IBPB);
+        c->spec_ibpbs++;
     }
 }
 

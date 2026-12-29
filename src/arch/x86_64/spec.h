@@ -63,6 +63,12 @@ void spec_switch_to(const struct process *p);
  * doesn't need it (VERW is a valid instruction everywhere), so the entry
  * code's path runs under QEMU; false puts back what spec_init chose. */
 void spec_force_verw_for_tests(bool on);
+/* The rule spec_switch_to applies, apart (a test checks it): `last` is
+ * the CPU's last account and agent (SPEC_NO_DOMAIN: none yet); true when
+ * the switch to `next` needs an IBPB. Updates `last`. */
+#define SPEC_NO_DOMAIN UINT64_MAX
+bool spec_domain_step(uint64_t *last, uint64_t next);
+uint64_t spec_domain_of(const struct process *p);
 /* How many IBPBs this CPU issued (the tests, the benchmarks). */
 uint64_t spec_ibpb_count(void);
 
