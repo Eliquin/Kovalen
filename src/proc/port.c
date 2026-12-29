@@ -212,10 +212,16 @@ void port_message_return(struct port *port, struct port_message *message)
     if (!dead) {
         list_push_front(&port->queue, &message->node);
         port->queued++;
+        /* The send's one wake went to the receiver that gives it back; a
+         * second receiving thread would sleep on to its time-out (review
+         * of K889). */
+        wait_queue_wake_one(&port->receivers);
     }
     spin_unlock_irqrestore(&port->lock, flags);
     if (dead)
         port_message_free(message);
+    else
+        poll_notify(&port->object);     /* and one in SYS_HANDLE_WAIT */
 }
 
 bool port_name_reserved(const char *name)

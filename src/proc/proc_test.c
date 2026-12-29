@@ -461,6 +461,60 @@ KTEST(two_processes_talk_through_ports_and_shared_memory)
     KCHECK_EQ(RUN("ipctest"), 0);
 }
 
+/* A message put back in the queue (port_message_return: the receiver's
+ * buffer faulted) wakes a receiver already sleeping on the port: the
+ * send's one wake went to the receiver that failed, and without its own
+ * wake a second receiving thread slept until its time-out (review of
+ * K889). */
+struct port_return_waiter {
+    struct port *port;
+    int          result;
+    uint64_t     waited_ms;
+};
+
+static int port_return_receiver(void *arg)
+{
+    struct port_return_waiter *w = arg;
+    uint64_t start = timer_uptime_ms();
+    struct port_message *m = NULL;
+    w->result = port_receive(w->port, &m, timer_deadline_ms(4000));
+    w->waited_ms = timer_uptime_ms() - start;
+    if (w->result == 0)
+        port_message_free(m);
+    return 0;
+}
+
+KTEST(a_message_put_back_wakes_a_waiting_receiver)
+{
+    struct port *port = port_create();
+    KCHECK(port != NULL);
+    if (port == NULL)
+        return;
+    char byte = 'r';
+    KCHECK_EQ(port_send(port, &byte, 1, 5, NULL, 0), 0);
+    struct port_message *taken = NULL;
+    KCHECK_EQ(port_receive(port, &taken, timer_ticks()), 0);   /* the first receiver */
+    struct port_return_waiter w = { .port = port, .result = 1 };
+    struct thread *t = thread_create("port return", port_return_receiver, &w);
+    KCHECK(t != NULL);
+    /* Until the second receiver sleeps on the port (at most 2 s). */
+    for (int i = 0; i < 200; i++) {
+        uint64_t flags = spin_lock_irqsave(&port->lock);
+        bool waiting = !list_empty(&port->receivers.waiters);
+        spin_unlock_irqrestore(&port->lock, flags);
+        if (waiting)
+            break;
+        thread_sleep_ms(10);
+    }
+    if (taken != NULL)
+        port_message_return(port, taken);   /* the first one's buffer faulted */
+    if (t != NULL)
+        thread_join(t);
+    KCHECK_EQ(w.result, 0);
+    KCHECK(w.waited_ms < 3000);
+    kobject_put(&port->object);
+}
+
 /* One sender may fill half a port's queue, never all of it; the kernel's
  * own messages get in even when it is full (review fix 2). */
 KTEST(one_sender_cannot_fill_a_port_for_everyone)
