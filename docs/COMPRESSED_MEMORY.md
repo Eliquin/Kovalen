@@ -80,8 +80,13 @@ All-zero pages are stored as a mark alone, with no pool space.
   decompression (the pool's memory was damaged) ends that program alone
   with a line in the log; the kernel goes on.
 - **The pool** (mm/compressed.c). Size classes of 64 bytes up to 3072
-  bytes; each pool page holds slots of one class, with a small header
-  in the page itself. A handle names the pool page and the slot. Empty
+  bytes; each pool page holds slots of one class and nothing else. What
+  the pool knows about a pool page (class, used slots, lists) is in a
+  descriptor in the kernel's own memory, and a handle names the
+  descriptor and the slot (K877): damage to a pool page spoils only the
+  pages stored in it - each load fails and ends its program - and the
+  programs' teardown frees them normally; no handle makes the kernel read
+  a frame the pool doesn't own. Empty
   pool pages go back at once. The pool is capped at a quarter of RAM.
 - **Unmapping and exit.** Unmapping a range frees its parked pages, and
   so does destroying an address space.

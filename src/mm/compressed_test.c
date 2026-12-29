@@ -18,7 +18,6 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 
-#define SLOT_AREA_FOR_TESTS 4064    /* compressed.c SLOT_AREA: no class has it (K854) */
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "lib/errno.h"
@@ -448,6 +447,40 @@ KTEST(compressing_a_program_keeps_its_memory_intact_and_gives_its_ram_back)
     KCHECK_EQ(after.pool_pages, before.pool_pages);
 }
 
+/* K877 (outside review): the whole life of a page whose pool page was
+ * overwritten - every byte, where its header used to be too. The fault
+ * fails and ends the program; its address space's teardown then frees the
+ * parked handle, and the kernel goes on (it panicked there before). */
+KTEST(a_scribbled_pool_page_ends_its_program_and_its_teardown_frees)
+{
+    struct compressed_stats before, after;
+    compressed_get_stats(&before);
+    struct cold_run run = { 0 };
+    cold_start(&run, "64");
+    size_t freed = 0;
+    enum vmm_park_state state = VMM_NOT_PARKED;
+    if (run.ready) {
+        process_compress_cold(run.p, SIZE_MAX, false);
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        freed = process_compress_cold(run.p, SIZE_MAX, false);
+        uint64_t handle = 0;
+        state = vmm_park_state(run.p->space, run.buffer + PAGE_SIZE, &handle);
+        if (state == VMM_PARKED_COMPRESSED && handle != COMPRESSED_ZERO)
+            compressed_scribble_pool_page_for_tests(handle, 0xa5);
+    }
+    int code = cold_finish(&run);           /* the touch, the end, the teardown */
+    compressed_get_stats(&after);
+    kprintf("    the program ended with %d\n", code);
+    KCHECK_EQ(run.spawned, 0);
+    KCHECK(run.ready);
+    KCHECK(freed > 0);
+    KCHECK_EQ(state, VMM_PARKED_COMPRESSED);
+    KCHECK(code != 0 && code != 3 && code != -99999);
+    /* Every handle of the program was freed, the pool page with them. */
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+}
+
 KTEST(a_damaged_compressed_page_ends_only_its_program)
 {
     struct compressed_stats before, after;
@@ -633,10 +666,11 @@ KTEST(a_freed_compressed_page_leaves_nothing_behind)
     KCHECK_EQ(nonzero, 0);
 }
 
-/* K854 (outside review): damaged pool metadata. A slot's stored length
- * that reaches past it doesn't make freeing it wipe its neighbour; a
- * header whose slot size is no class is refused (the load fails) rather
- * than trusted. */
+/* K854 and K877 (outside reviews): damaged pool memory. A slot's stored
+ * length that reaches past it doesn't make freeing it wipe its neighbour;
+ * a whole pool page overwritten (where its header used to be, too) fails
+ * every load in it, and every free still goes through - the free a
+ * program's teardown does after its load failed panicked before (K877). */
 KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
 {
     /* Three pages of one class, so three slots of one pool page: 0, 1, 2. */
@@ -655,7 +689,7 @@ KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
     bool laid_out = s[0] == 0 && s[1] == 0 && s[2] == 0 &&
                     (h[0] >> 6) == (h[1] >> 6) && (h[1] >> 6) == (h[2] >> 6) &&
                     (h[0] & 63) == 0 && (h[1] & 63) == 1 && (h[2] & 63) == 2;
-    int neighbour = -1, big_header = 0, after = -1;
+    int neighbour = -1, scribbled0 = 0, scribbled2 = 0;
     bool count_right = false;
     if (laid_out) {
         /* Slot 1's length runs 100 bytes into slot 2; freeing slot 1
@@ -672,13 +706,11 @@ KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
         compressed_get_stats(&st_after);
         count_right = st_after.bytes == mid.bytes - real;
         neighbour = compressed_load(h[2], pg[2]);
-        /* The header's slot size made bigger than its class: slot 0 (whose
-         * place doesn't move with the size) would load, so only the
-         * geometry check refuses it. */
-        uint16_t was = compressed_set_slot_size_for_tests(h[0], SLOT_AREA_FOR_TESTS);
-        big_header = compressed_load(h[0], pg[0]);
-        compressed_set_slot_size_for_tests(h[0], was);
-        after = compressed_load(h[0], pg[0]);
+        /* The whole page overwritten, nothing put back: both loads fail,
+         * and the frees below (as a teardown's) go through. */
+        compressed_scribble_pool_page_for_tests(h[0], 0xff);
+        scribbled0 = compressed_load(h[0], pg[0]);
+        scribbled2 = compressed_load(h[2], pg[2]);
     }
     for (int i = 0; i < 3; i++) {
         if (s[i] == 0 && h[i] != 0)
@@ -689,11 +721,13 @@ KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
     compressed_get_stats(&st_after);
     KCHECK(laid_out);
     KCHECK_EQ(neighbour, 0);
-    KCHECK_EQ(big_header, -EIO);
-    KCHECK_EQ(after, 0);
-    /* The damage left the byte count right for the tests after this one
-     * (the review of K854: it drifted, and could wrap). */
+    KCHECK_EQ(scribbled0, -EIO);
+    KCHECK_EQ(scribbled2, -EIO);
+    /* The pool page went back with its last slot (the frees trusted the
+     * descriptor, not the page), and the counts are as before. */
     KCHECK_EQ(st_after.bytes, st_before.bytes);
+    KCHECK_EQ(st_after.pool_pages, st_before.pool_pages);
+    KCHECK_EQ(st_after.pages, st_before.pages);
     KCHECK(count_right);
 }
 
