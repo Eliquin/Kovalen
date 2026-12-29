@@ -76,8 +76,8 @@ def newer_minor(program):
 
 
 def second_note_newer_minor(program):
-    """The program with a second PT_NOTE segment (its PT_GNU_STACK header
-    turned into one, pointing at bytes added at the end) holding a mark and
+    """The program with a second PT_NOTE segment (one more program header,
+    pointing at bytes added at the end) holding a mark and
     a minor note saying v1.99, while its own first segment stays fine: the
     loader and the installer read every note segment (review of K889)."""
     import struct
@@ -90,13 +90,18 @@ def second_note_newer_minor(program):
         out.append(0)
     at = len(out)
     out += notes
-    for i in range(phnum):
-        h = phoff + i * phentsize
-        if struct.unpack_from("<I", out, h)[0] == 0x6474e551:    # PT_GNU_STACK
-            # p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
-            struct.pack_into("<IIQQQQQQ", out, h, 4, 4, at, 0, 0, len(notes), len(notes), 4)
-            return bytes(out)
-    raise AssertionError("no PT_GNU_STACK header in the sample program to turn into a note")
+    # One more program header after the table: the bytes there must be
+    # unused (zero, before the first segment's data).
+    h = phoff + phnum * phentsize
+    first = min(struct.unpack_from("<Q", out, phoff + i * phentsize + 8)[0]
+                for i in range(phnum)
+                if struct.unpack_from("<Q", out, phoff + i * phentsize + 32)[0] > 0)
+    assert h + phentsize <= first and not any(out[h:h + phentsize]), \
+        "no room for one more program header in the sample program"
+    # p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
+    struct.pack_into("<IIQQQQQQ", out, h, 4, 4, at, 0, 0, len(notes), len(notes), 4)
+    struct.pack_into("<H", out, 56, phnum + 1)
+    return bytes(out)
 
 
 def main():
