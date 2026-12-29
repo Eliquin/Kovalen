@@ -502,12 +502,22 @@ static bool nmi_unclaimed_is_harmless(void)
  * Interrupts are switched off while we are in here (interrupt gate, see
  * above), so we do not have to worry about being interrupted again.
  */
+_Static_assert(sizeof(struct interrupt_frame) % 16 == 0,
+               "the interrupt frame keeps the stack 16-aligned for C");
+
 void interrupt_handler(struct interrupt_frame *frame)
 {
     /* FIRST: a CPU woken from a lazy sleep forgets the translations that
      * changed meanwhile, before this handler touches anything that may
      * have been unmapped (tlb.h, LAZY CPUS). One load when it wasn't. */
     tlb_lazy_leave();
+
+    /* The C calling rules want RSP 16-aligned at the call. The CPU aligns
+     * the stack before pushing an interrupt frame in 64-bit mode (Intel
+     * SDM vol. 3, 6.14.2), and interrupts.asm then pushes the frame below,
+     * a multiple of 16; the frame starts at RSP. A stub that ever pushes
+     * an odd count stops here, loudly (the outside review of src/arch). */
+    KASSERT(((uintptr_t)frame & 15) == 0);
 
     uint64_t n = frame->vector;
 

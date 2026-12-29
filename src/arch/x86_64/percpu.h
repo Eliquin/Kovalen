@@ -92,6 +92,7 @@ struct cpu {
 
     /* Start-up hand-shake (smp.c). */
     volatile bool      parked;          /* reached the kernel, waiting         */
+    const char *volatile start_refused; /* why it stopped instead of running   */
     volatile bool      go;              /* the boot CPU says: start            */
     volatile bool      online;          /* scheduling threads                  */
     uint64_t           online_since;    /* timer tick it began scheduling      */

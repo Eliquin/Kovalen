@@ -62,6 +62,7 @@
 #include "arch/x86_64/tlb.h"
 #include "arch/x86_64/tsc.h"
 #include "arch/x86_64/user_mode.h"
+#include "arch/x86_64/fpu.h"
 #include "sched/thread.h"
 #include "sched/preempt.h"
 #include "sync/mutex.h"
@@ -69,6 +70,7 @@
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "lib/panic.h"
+#include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/bits.h"
@@ -201,6 +203,16 @@ void ap_main(struct cpu *c)
      * our time-stamp counter with its (tsc.c). Nothing on this CPU may
      * read the clock before. */
     tsc_sync_ap(c);
+
+    /* Can it use what the boot CPU chose for the FPU? A CPU that can't
+     * (another core type, a mixed machine) would fault on XSETBV or save
+     * state in a form the others can't read: it stops here, and the boot
+     * goes on without it, saying why. */
+    const char *fpu_problem = fpu_check_this_cpu();
+    if (fpu_problem != NULL) {
+        __atomic_store_n(&c->start_refused, fpu_problem, __ATOMIC_RELEASE);
+        cpu_halt_forever();
+    }
 
     /* FPU, SMEP/SMAP/UMIP, the syscall MSRs - only now: the CPUs are
      * parked early in the boot, long before the boot CPU's
@@ -345,7 +357,8 @@ uint32_t smp_start_others(const char **problem)
     for (;;) {
         bool waiting = false;
         for (uint32_t i = 1; i < MAX_CPUS && !waiting; i++)
-            waiting = released[i] && !__atomic_load_n(&cpu_at(i)->online, __ATOMIC_ACQUIRE);
+            waiting = released[i] && !__atomic_load_n(&cpu_at(i)->online, __ATOMIC_ACQUIRE) &&
+                      __atomic_load_n(&cpu_at(i)->start_refused, __ATOMIC_ACQUIRE) == NULL;
         if (!waiting || timer_uptime_ms() >= deadline)
             break;
         thread_sleep_ms(1);
@@ -355,9 +368,14 @@ uint32_t smp_start_others(const char **problem)
         if (!released[i])
             continue;
         struct cpu *c = cpu_at(i);
+        const char *refused = __atomic_load_n(&c->start_refused, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&c->online, __ATOMIC_ACQUIRE)) {
             online++;
             timer_cpu_events_log(c->index);
+        } else if (refused != NULL) {
+            klog_warn("SMP: processor %u (APIC %u) is not used: %s", c->index, c->apic_id,
+                      refused);
+            *problem = "a processor could not use the boot processor's FPU settings";
         } else {
             *problem = "a processor did not come online in time";
         }

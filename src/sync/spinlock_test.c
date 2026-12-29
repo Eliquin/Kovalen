@@ -125,6 +125,7 @@ KTEST(spinlock_deadlock_report_names_holder_wait_and_case)
     KCHECK(strstr(t, "waited 5004 ms") != NULL);
     KCHECK(strstr(t, "123456 spins") != NULL);
     KCHECK(strstr(t, "this very CPU") == NULL);
+    KCHECK(strncmp(t, "likely deadlock:", 16) == 0);  /* a timeout: not certain */
 
     spinlock_stuck_describe(t, sizeof t, "disk queue", 0, 0, 6000, 99, SPIN_STUCK_TIME, 5);
     KCHECK(strstr(t, "holder not recorded (changing hands)") != NULL);
@@ -135,18 +136,21 @@ KTEST(spinlock_deadlock_report_names_holder_wait_and_case)
     KCHECK(strstr(t, "taken twice") != NULL);
     KCHECK(strstr(t, "waited 1 ms") != NULL);
     KCHECK(strstr(t, "spinlock_timeout") == NULL);  /* not a timeout */
+    KCHECK(strncmp(t, "deadlock:", 9) == 0);         /* certain */
 
     spinlock_stuck_describe(t, sizeof t, "console", 1, 0, 40, 16781312,
                             SPIN_STUCK_SINGLE_CPU, 5);
     KCHECK(strstr(t, "only one CPU runs") != NULL);
     KCHECK(strstr(t, "held by this very CPU 0") != NULL);
     KCHECK(strstr(t, "16781312 spins") != NULL);
+    KCHECK(strncmp(t, "deadlock:", 9) == 0);
     KCHECK(strstr(t, "spinlock_timeout") == NULL);
 
     spinlock_stuck_describe(t, sizeof t, NULL, 5, 0, 2, 1ull << 34, SPIN_STUCK_SPINS, 30);
     KCHECK(strstr(t, "'(unnamed)'") != NULL);
     KCHECK(strstr(t, "held by CPU 4") != NULL);
     KCHECK(strstr(t, "timer stuck") != NULL);
+    KCHECK(strncmp(t, "likely deadlock:", 16) == 0);
     KCHECK(strstr(t, "spinlock_timeout=30 s") != NULL);
 
     /* Cut to fit, always terminated; the length kept comes back. */

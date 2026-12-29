@@ -184,6 +184,9 @@ size_t spinlock_stuck_describe(char *out, size_t size, const char *name, uint32_
      *  - an interrupt handler uses a lock taken WITHOUT spin_lock_irqsave()
      *  - two CPUs take two locks in opposite orders ("ABBA")
      */
+    /* "deadlock" only where it is certain: one CPU, or the holder is the
+     * waiting CPU. With several CPUs the watchdog only knows the wait went
+     * on too long, so it says "likely" (the outside review of src/sync). */
     size_t n;
     switch (why) {
     case SPIN_STUCK_SINGLE_CPU:
@@ -200,15 +203,16 @@ size_t spinlock_stuck_describe(char *out, size_t size, const char *name, uint32_
         break;
     case SPIN_STUCK_SPINS:
         n = ksnprintf(out, size,
-                      "deadlock: spinlock '%s' %s; %lu spins while the clock showed only "
+                      "likely deadlock: spinlock '%s' %s; %lu spins while the clock showed only "
                       "%lu ms (is the timer stuck?); spinlock_timeout=%u s",
                       name, who, spins, waited_ms, limit_s);
         break;
     case SPIN_STUCK_TIME:
     default:
         n = ksnprintf(out, size,
-                      "deadlock: spinlock '%s' %s for over spinlock_timeout=%u s, with "
-                      "several CPUs; waited %lu ms, %lu spins",
+                      "likely deadlock: spinlock '%s' %s for over spinlock_timeout=%u s, "
+                      "with several CPUs (a holder this slow is a bug too); waited %lu ms, "
+                      "%lu spins",
                       name, who, limit_s, waited_ms, spins);
         break;
     }

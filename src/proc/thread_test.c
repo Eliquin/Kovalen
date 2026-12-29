@@ -167,6 +167,30 @@ KTEST(a_futex_sleeper_requeued_across_buckets_from_every_cpu_wakes_once)
 }
 
 /*
+ * The outside review of src/sync: a requeue between two words in ONE
+ * bucket (one lock; the waiter goes to the back of the list being
+ * walked) moves the sleeper exactly once and loses nobody
+ * (threadtest requeuebucket). From the kernel's side: some moves did
+ * stay in their bucket, and no waiter is left.
+ */
+KTEST(a_futex_sleeper_requeued_within_one_bucket_moves_once)
+{
+    struct sync_stats s0, s1;
+    sync_stats_get(&s0);
+    uint32_t waiters = futex_waiters();
+    const char *argv[] = { "threadtest", "requeuebucket" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 2, &user), 0);
+    sync_stats_get(&s1);
+    uint64_t moves = s1.total.futex_requeue_moves - s0.total.futex_requeue_moves;
+    uint64_t cross = s1.total.futex_requeue_cross - s0.total.futex_requeue_cross;
+    kprintf("(%lu moves, %lu within one bucket) ", moves, moves - cross);
+    KCHECK(moves >= 4095);
+    KCHECK(moves > cross);
+    KCHECK_EQ(futex_waiters(), waiters);
+}
+
+/*
  * K44: a crash in a thread made by SYS_THREAD lists the thread's callers
  * up to its start function, and the list ends there cleanly (the start
  * function's frame has rbp = 0 and a zero return address).

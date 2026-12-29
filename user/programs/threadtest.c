@@ -7,6 +7,8 @@
  *   threadtest           all the checks below, then "threadtest: ok"
  *   threadtest many N    create and join N threads, 32 at a time
  *   threadtest pthreadcalls   only the checks of the calls below
+ *   threadtest requeuebucket  one sleeper hopped through scrambled words,
+ *                        some hops within one bucket
  *   threadtest futexmany  many futexes at once in the shared buckets of
  *                        the kernel's futex table (K363): every wake
  *                        reaches only its own futex's sleepers, and as
@@ -1236,6 +1238,71 @@ static void check_futex_requeue_onto_itself(void)
     CHECK(rq_woken == 2);
 }
 
+/* ------------------------- requeues within one bucket (outside review) -- */
+/*
+ * One sleeper hopped by FUTEX_REQUEUE through RB_HOPS words picked in a
+ * scrambled order from RB_WORDS. Neighbouring words never share a bucket
+ * (Fibonacci hashing spreads them), but words picked at random do about
+ * once in 256 hops, so among 4095 some hop is within one bucket (the
+ * kernel test checks the counts: a move that did not cross). Such a move
+ * takes one lock and puts the waiter at the back of the list it is
+ * walking. Each hop must move exactly it; the last word's wake must wake
+ * it once, and nobody may be left on any word.
+ */
+#define RB_WORDS 4096
+static uint32_t rb_words[RB_WORDS];
+static int rb_result = 99;
+
+static int rb_sleeper(void *argument)
+{
+    (void)argument;
+    rb_result = (int)syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&rb_words[0], 0,
+                              60000000000ull, 0);
+    return 0;
+}
+
+static int mode_requeuebucket(void)
+{
+    thread_t t;
+    CHECK(thread_create(&t, rb_sleeper, NULL) == 0);
+    /* Until it sleeps: a move of nobody returns 0. */
+    for (int i = 0; i < 2000; i++) {
+        long r = syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rb_words[0], 0 | (1ull << 32),
+                          (uint64_t)&rb_words[0], 0);
+        if (r == 1)
+            break;
+        sleep_ms(1);
+    }
+    uint32_t at = 0, x = 0x2545f491u;
+    for (int hop = 0; hop < RB_WORDS - 1; hop++) {
+        uint32_t next;
+        do {                            /* xorshift: a scrambled next word */
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            next = x % RB_WORDS;
+        } while (next == at);
+        long r = syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rb_words[at], 0 | (1ull << 32),
+                          (uint64_t)&rb_words[next], 0);
+        if (r != 1) {
+            printf("threadtest requeuebucket: hop %d (%u -> %u) moved %ld\n", hop, at, next, r);
+            failures++;
+            break;
+        }
+        at = next;
+    }
+    CHECK(futex_wake(&rb_words[at], UINT32_MAX) == 1);
+    int code = -1;
+    CHECK(thread_join(t, &code) == 0 && code == 0);
+    CHECK(rb_result == 0);
+    for (int i = 0; i < RB_WORDS; i++)
+        if (futex_wake(&rb_words[i], UINT32_MAX) != 0) {
+            printf("threadtest requeuebucket: someone left on word %d\n", i);
+            failures++;
+            break;
+        }
+    printf("threadtest requeuebucket: %d failure(s)\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 /* ------------------------------------- many futexes at once (K363) -- */
 /*
  * FUTEX_SLEEPERS threads sleep each on a word of its own and GROUP_SLEEPERS
@@ -1516,6 +1583,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(mode, "futexmany") == 0)
         return mode_futexmany();
+    if (strcmp(mode, "requeuebucket") == 0)
+        return mode_requeuebucket();
     if (strcmp(mode, "clearid") == 0)
         return mode_clearid();
     if (strcmp(mode, "clearidshared") == 0)
