@@ -292,10 +292,13 @@ static void test_firewall(void)
     EXPECT(known == -EPERM || known >= 0, 1);
     if (known >= 0)
         EXPECT(firewall_networks((struct net_fw_network *)KERNEL_ADDRESS, 2), -EFAULT);
-    /* Unused numbers of the firewall's range. */
-    EXPECT(syscall2(SYS_NET, 62, &st), -EINVAL);
-    EXPECT(syscall2(SYS_NET, 63, &st), -EINVAL);
+    /* Unused numbers around the firewall's range (48-63, all used since
+     * K807's ARP pins took 62 and 63): 43-47 below it, 71-79 between the
+     * network service's numbers and the network record's. */
+    EXPECT(syscall2(SYS_NET, 43, &st), -EINVAL);
     EXPECT(syscall2(SYS_NET, 47, &st), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 71, &st), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 79, &st), -EINVAL);
 
     /* A socket asks whether the network can reach it. */
     int s = socket_create(SOCKET_STREAM, 0);

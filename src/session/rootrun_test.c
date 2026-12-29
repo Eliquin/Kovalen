@@ -691,6 +691,19 @@ static void end_held(struct process *p)
     process_put(p);
 }
 
+/* End a program the test started itself with SPAWN_HOLD and no parent:
+ * the held reference goes (process_put) and so does the creator's handle
+ * (process_release), which only the test can give up. end_held's put
+ * alone left an ended program counted against its account for the rest
+ * of the boot: `an_account_cannot_fill_the_process_table` found 127
+ * threads for 128 programs (the full test run, 29 December 2026, K936). */
+static void end_spawned(struct process *p)
+{
+    end_held(p);
+    if (p != NULL)
+        process_release(p);
+}
+
 /* K539 final review (owner, 25 December 2026): the root dialog's program
  * and everything under it keep to the dialog's allow-list. A root task
  * starting a shell is refused and logged whole, with the rule; an allowed
@@ -761,7 +774,7 @@ KTEST(root_task_mark_leaves_ordinary_root_alone)
     KCHECK_EQ(process_get_details(process_pid(plain), &root, &d), 0);
     KCHECK((d.flags & PROCESS_DETAIL_ROOT_TASK) == 0);
     end_held(child);
-    end_held(plain);
+    end_spawned(plain);
 }
 
 /* K539 final review: a refusal is logged whole - the rule, the program,
@@ -943,6 +956,8 @@ KTEST(root_dialog_refused_job_uses_up_the_naming)
     const char *argv[] = { "spin", "sleep" };
     struct cred person = { 1000, 1000, 0 };
     struct process *p = NULL;
+    uint32_t before = 0, threads = 0, after = 0;
+    process_account_use(1000, &before, &threads);
     KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &person, &p), 0);
     if (p == NULL)
         return;
@@ -961,5 +976,8 @@ KTEST(root_dialog_refused_job_uses_up_the_naming)
     /* What a second LOGIN_ROOT_RUN from it meets (caller_check): */
     KCHECK_EQ(rootrun_dialog_named(process_pid(p), rootrun_test_named(), 0, 40), -EPERM);
     rootrun_test_name(0, 0);
-    end_held(p);
+    end_spawned(p);
+    /* Nothing of it is left counted against the account (K936). */
+    process_account_use(1000, &after, &threads);
+    KCHECK_EQ(after, before);
 }

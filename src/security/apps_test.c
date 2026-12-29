@@ -167,9 +167,36 @@ struct saved {
     char mount[FILE_PATH_MAX], folder[FILE_PATH_MAX];
 };
 
-static struct filesystem *setup(struct saved *s)
+/* The store to give back at the tear-down. A test that failed before its
+ * own tear-down (a KCHECK returns at once) leaves the store on TOP, which
+ * the next setup unmounts and frees: saved as it was, the tear-down then
+ * attached a freed file system, and the kernel crashed in the next mutex
+ * of it (the full test run, 29 December 2026, K937). Such a store is taken
+ * off first, and the real one, seen by an earlier setup, given back. */
+static struct saved real_store;
+static bool real_store_seen;
+
+static void save_store(struct saved *s)
 {
     security_store_test_get(&s->fs, s->mount, s->folder);
+    size_t top = strlen(TOP);
+    bool ours = s->fs != NULL && strncmp(s->mount, TOP, top) == 0 &&
+                (s->mount[top] == '\0' || s->mount[top] == '/');
+    if (!ours) {
+        real_store = *s;
+        real_store_seen = true;
+        return;
+    }
+    security_store_detach();
+    if (real_store_seen)
+        *s = real_store;
+    else
+        s->fs = NULL;                   /* none known: detached at the end */
+}
+
+static struct filesystem *setup(struct saved *s)
+{
+    save_store(s);
     exec_policy_test_open(false);
     struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
     if (fs == NULL)
@@ -199,6 +226,44 @@ static void tear_down(const struct saved *s)
     /* The RAM file system goes with everything in it. */
     vfs_unmount(TOP);
     vfs_rmdir(TOP);
+}
+
+/* An earlier test that failed before its tear-down left the store on its
+ * RAM file system at TOP: the next setup takes it off and gives back the
+ * real store at its tear-down, never the file system it unmounted (K937). */
+KTEST(apps_setup_gives_back_the_real_store_after_a_failed_test)
+{
+    struct saved first;
+    KCHECK(setup(&first) != NULL);      /* learns the real store */
+    tear_down(&first);
+    struct filesystem *real = NULL;
+    static char mount[FILE_PATH_MAX], folder[FILE_PATH_MAX];
+    security_store_test_get(&real, mount, folder);
+    /* What a failed test leaves: its RAM file system mounted, the store on it. */
+    struct filesystem *left = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(left != NULL);
+    vfs_mkdir(TOP);
+    KCHECK_EQ(vfs_mount(TOP, left), 0);
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    security_store_attach(left, TOP, "Kovalen/System");
+    struct saved s;
+    bool set = setup(&s) != NULL;       /* unmounts `left` */
+    bool given_back = s.fs == real && strcmp(s.mount, mount) == 0 &&
+                      strcmp(s.folder, folder) == 0;
+    if (!given_back)                    /* never attach what was freed */
+        s = (struct saved){ .fs = real };
+    if (!given_back) {
+        strlcpy(s.mount, mount, sizeof s.mount);
+        strlcpy(s.folder, folder, sizeof s.folder);
+    }
+    tear_down(&s);
+    struct filesystem *now = NULL;
+    static char now_mount[FILE_PATH_MAX], now_folder[FILE_PATH_MAX];
+    security_store_test_get(&now, now_mount, now_folder);
+    KCHECK(set);
+    KCHECK(given_back);
+    KCHECK(now == real && strcmp(now_mount, mount) == 0);
 }
 
 KTEST(apps_list_is_parsed_strictly)
@@ -872,7 +937,7 @@ static struct filesystem *attach_ext4(void)
 
 static struct filesystem *setup_ext4(struct saved *s)
 {
-    security_store_test_get(&s->fs, s->mount, s->folder);
+    save_store(s);
     exec_policy_test_open(false);
     apps_disk = ramdisk_create("ktapps", (24u << 20) / SECTOR_SIZE);
     if (apps_disk == NULL)

@@ -512,8 +512,13 @@ static void test_beneath(void)
     EXPECT(file_symlink_beneath(base, "d/l", (const char *)8), -EFAULT);
     EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_MKDIR, (uint64_t)base, (uint64_t)"e", 1, 0),
            -EINVAL);
+    /* RENAME's b is what `path` must be (K820): a bad address is -EFAULT,
+     * a malformed expectation (nanoseconds past a second) -EINVAL. */
     EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_RENAME, (uint64_t)base, (uint64_t)"d/x",
-                    (uint64_t)"d/z", 1), -EINVAL);
+                    (uint64_t)"d/z", 1), -EFAULT);
+    struct file_replace_expect malformed = { 0, 0, 1000000000u, 0 };
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_RENAME, (uint64_t)base, (uint64_t)"d/x",
+                    (uint64_t)"d/z", (uint64_t)&malformed), -EINVAL);
     EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_STAT, (uint64_t)base, (uint64_t)"d/x",
                     (uint64_t)&info, 2), -EINVAL);
     EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_OPEN, (uint64_t)base, (uint64_t)"d/x", 0, 0),

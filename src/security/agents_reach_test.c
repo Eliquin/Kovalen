@@ -631,6 +631,16 @@ KTEST(an_accounts_entry_is_not_reused_while_its_threads_leave)
  * wait, never one the watchdog reports as hung after 120 s. */
 KTEST(agent_grant_expiry_waits_idle_without_a_timed_grant)
 {
+    /* The thread starts with the first agent: one made (and removed)
+     * here, so the test needs no agent test before it. */
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    int made = agent_create("ktreach-idle", f.uid, UID_ROOT, &id);
+    if (made == 0)
+        agent_remove(id, UID_ROOT);
+    teardown();
+    KCHECK_EQ(made, 0);
     static struct thread_wait_info w[256];
     bool seen = false, idle = false;
     for (int round = 0; round < 50 && !seen; round++) {
@@ -666,16 +676,27 @@ KTEST(an_account_cannot_fill_the_process_table)
             break;
         started++;
     }
-    KCHECK_EQ(err, -EAGAIN);
+    /* Checked without returning: the held programs go below whatever
+     * this finds. (A KCHECK returns at once; once it left up to 128 held
+     * programs behind, and every later program of the account answered
+     * -EAGAIN - the apps tests, and a crash after them: the full test run,
+     * 29 December 2026, K937.) */
     uint32_t now = 0;
     process_account_use(UID_USER, &now, &threads);
-    KCHECK_EQ(now, (uint32_t)ACCOUNT_PROCESS_MAX);
-    KCHECK_EQ(before + started, (size_t)ACCOUNT_PROCESS_MAX);
-    KCHECK(threads >= now);
+    if (err != -EAGAIN)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "the start past the limit: %d, not -EAGAIN",
+                   err);
+    if (now != ACCOUNT_PROCESS_MAX || before + started != ACCOUNT_PROCESS_MAX)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "%u programs counted (%u before, %zu "
+                   "started), not %u", now, before, started, (uint32_t)ACCOUNT_PROCESS_MAX);
+    if (threads < now)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "%u threads for %u programs", threads, now);
     /* Root (and the services initk restarts) are not held back by it. */
     struct cred root = CRED_ROOT;
     struct process *r = NULL;
-    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &root, &r), 0);
+    err = process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &root, &r);
+    if (err != 0)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "root's start at the limit: %d", err);
     if (r != NULL) {
         process_put(r);
         process_kill(r);
