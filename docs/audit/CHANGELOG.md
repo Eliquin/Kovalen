@@ -449,3 +449,20 @@ Outside review of src/mm (owner, 29 December 2026), checked against the code:
 Tests: 130/130 mm tests twice on 1 CPU, 36/36 compressed/cold/reclaim twice on 4 CPUs. Mutation (decode trusting the page's stored length): caught.
 
 Cost (tools/bench_ab.sh, 5 alternated boots, mm_compressed and mm_fault): 2 better, 0 worse, 12 the same - load_text_page 5124 -> 2432 ns, store_free_text_page 9532 -> 7744 ns (QEMU; why the load halved is not measured apart: the classes are 32 bytes wider, and no pool page's header is read).
+
+### Fresh review of K877 (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No race a correct caller can hit; the fault-kill-teardown path no longer panics | true | - |
+| 1 A stale or doubly freed handle comes back bit for bit (LIFO reuse, slot 0 first) and names the next owner's slot | true | 8-bit generation in each handle; test; mutation caught |
+| 2 A damaged parked page-table entry still panics at teardown | true | the generation catches most; page tables are kernel memory: open in K877 |
+| 3 Descriptor pages outside the cap and the promise | true | counted (meta_pages); the round-trip test checks; mutation caught |
+| 4 Descriptor fields read without the lock (formal race; a bad handle could see a new frame with an old class) | true, low | frame published last with release, read with acquire; used atomic; slot bounded to the page |
+| 5 The scribble hook hits other programs' slots in a shared pool page | true (test only) | compressed_fresh_pages_for_tests: the test's pages are its own |
+| 6 The test hooks decode without the lock | true (test only) | under pool_lock |
+| 7 Free slots stay dirty after a scribble | true, harmless | only used slots are scribbled |
+| 8 The full-path test: teardown frees the scribbled handle; the kill code isn't checked exactly | true | stated; the teardown free that panicked is exercised |
+| 9 Header comments misplaced | true | fixed |
+
+After the fixes: mm tests 132/132 twice on 1 CPU; compressed, cold, reclaim and camera race 40/40 twice on 4 CPUs.
