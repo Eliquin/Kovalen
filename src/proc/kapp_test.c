@@ -211,7 +211,8 @@ KTEST(apps_kapp_install_update_uninstall_end_to_end)
     static const char *const bad[] = {
         "slip", "absolute", "backslash", "link", "noconf", "conf", "noprogram", "badname",
         "sysname", "terminal", "terminalname", "twice", "bomb", "crc", "tar",
-        "requiresnew", "requireszero", "nomark", "marknewer", "minornewer", "selftest",
+        "requiresnew", "requireszero", "nomark", "marknewer", "minornewer", "minorsecond",
+        "selftest",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         char path[FILE_PATH_MAX];

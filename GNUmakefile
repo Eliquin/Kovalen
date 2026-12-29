@@ -144,7 +144,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/keymap.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
-                    build/user/lib/blake2b.o \
+                    build/user/lib/blake2b.o build/user/lib/program_note.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \

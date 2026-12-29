@@ -3,6 +3,7 @@
  * (Field names follow the ELF specification, so they can be looked up.)
  */
 #include "proc/elf.h"
+#include "lib/program_note.h"
 #include "proc/process.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
@@ -210,57 +211,36 @@ bool elf_note_is_kovalen(const void *notes, size_t size)
 
 bool elf_note_mark(const void *notes, size_t size, uint32_t *abi_out, uint32_t *minor_out)
 {
-    const uint8_t *p = notes;
-    size_t at = 0;
-    bool have_abi = false;
-    uint32_t abi = 0, minor = 0;
-    /* Every note of the segment is looked at: the minor note (K889) may
-     * come before or after the mark. A malformed one ends it (false). */
-    while (size - at >= 12) {
-        uint32_t header[3];                 /* namesz, descsz, type */
-        memcpy(header, p + at, sizeof header);
-        at += 12;
-        uint64_t name_room = ((uint64_t)header[0] + 3) & ~3ull;
-        uint64_t desc_room = ((uint64_t)header[1] + 3) & ~3ull;
-        if (name_room > size - at || desc_room > size - at - name_room)
-            return false;                   /* runs past the segment */
-        const uint8_t *name = p + at, *desc = p + at + name_room;
-        bool ours = header[0] == KOVALEN_NOTE_NAME_SIZE && header[1] == 4 &&
-                    memcmp(name, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0;
-        if (ours && header[2] == KOVALEN_NOTE_PROGRAM && !have_abi) {
-            memcpy(&abi, desc, sizeof abi);
-            have_abi = true;
-        } else if (ours && header[2] == KOVALEN_NOTE_MINOR) {
-            memcpy(&minor, desc, sizeof minor);
-        }
-        at += (size_t)(name_room + desc_room);
-    }
+    /* The rules are lib/program_note.c's, shared with the installer. */
+    struct program_note_scan scan;
+    program_note_scan_start(&scan);
+    program_note_scan_segment(&scan, notes, size);
     if (abi_out != NULL)
-        *abi_out = abi;
+        *abi_out = scan.abi;
     if (minor_out != NULL)
-        *minor_out = minor;
-    return have_abi && elf_abi_runs(abi, minor);
+        *minor_out = scan.minor;
+    return program_note_scan_runs(&scan);
 }
 
 bool elf_abi_runs(uint32_t abi, uint32_t minor)
 {
-    if (abi < KOVALEN_NOTE_ABI_MIN || abi > KOVALEN_NOTE_ABI)
-        return false;
-    /* An older version is frozen whole; the newest only up to the
-     * additions this kernel has (a program without the note: 0). */
-    return abi < KOVALEN_NOTE_ABI || minor <= KOVALEN_NOTE_ABI_MINOR;
+    return program_abi_runs(abi, minor);
 }
 
 bool elf_marked(const void *image, size_t size, const struct elf_info *info)
 {
+    /* Every note segment counts (review of K889): a refused mark or a
+     * newer minor in one is not outvoted by a bare mark in another. */
+    struct program_note_scan scan;
+    program_note_scan_start(&scan);
     for (size_t i = 0; i < info->note_count; i++) {
         const struct elf_note *n = &info->notes[i];
         if (n->file_offset > size || n->file_size > size - n->file_offset)
             continue;                       /* (elf_check made sure) */
-        if (elf_note_is_kovalen((const uint8_t *)image + n->file_offset, (size_t)n->file_size))
-            return true;
+        program_note_scan_segment(&scan, (const uint8_t *)image + n->file_offset,
+                                  (size_t)n->file_size);
     }
-    return false;
+    return program_note_scan_runs(&scan);
 }
 
 int elf_check(const void *image, size_t size, struct elf_info *info)

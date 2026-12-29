@@ -870,6 +870,54 @@ static bool program_mark(const char *path, uint32_t *abi, uint32_t *minor)
     return marked;
 }
 
+/* Review of K889: the notes are read the same way by the loader and the
+ * installer (lib/program_note.c). A malformed note after the mark ends the
+ * walk and refuses nothing (a toolchain's note; the loader always stopped
+ * at the mark); every note segment counts, so a newer minor or a second
+ * version in one is not outvoted by a fine mark in another. */
+KTEST(elf_notes_after_the_mark_and_in_other_segments_count_alike)
+{
+    static uint8_t image[256];
+    memset(image, 0, sizeof image);
+    uint32_t abi = 0, minor = 0;
+    /* Mark, then a note whose name runs past the segment: runs. */
+    put_note(image, KOVALEN_NOTE_PROGRAM, KOVALEN_NOTE_ABI);
+    uint32_t bad[3] = { 0x1000, 4, 1 };
+    memcpy(image + 24, bad, 12);
+    KCHECK(elf_note_mark(image, 48, &abi, &minor));
+    KCHECK_EQ(abi, KOVALEN_NOTE_ABI);
+    /* ... and a minor note before the bad one still counts. */
+    put_note(image + 24, KOVALEN_NOTE_MINOR, KOVALEN_NOTE_ABI_MINOR + 1);
+    memcpy(image + 48, bad, 12);
+    KCHECK(!elf_note_mark(image, 72, &abi, &minor));
+    /* A bad note before any mark: no mark. */
+    memcpy(image, bad, 12);
+    KCHECK(!elf_note_mark(image, 72, &abi, &minor));
+
+    /* Two segments: [0, 24) a fine mark, [128, 176) a mark and v1.99. */
+    memset(image, 0, sizeof image);
+    put_note(image, KOVALEN_NOTE_PROGRAM, KOVALEN_NOTE_ABI);
+    put_note(image + 128, KOVALEN_NOTE_PROGRAM, KOVALEN_NOTE_ABI);
+    put_note(image + 152, KOVALEN_NOTE_MINOR, KOVALEN_NOTE_ABI_MINOR + 1);
+    static struct elf_info info;
+    memset(&info, 0, sizeof info);
+    info.note_count = 2;
+    info.notes[0].file_offset = 0;
+    info.notes[0].file_size = 24;
+    info.notes[1].file_offset = 128;
+    info.notes[1].file_size = 48;
+    KCHECK(!elf_marked(image, sizeof image, &info));
+    /* The same with this kernel's minor: runs. */
+    put_note(image + 152, KOVALEN_NOTE_MINOR, KOVALEN_NOTE_ABI_MINOR);
+    KCHECK(elf_marked(image, sizeof image, &info));
+    /* A mark of another version in the second: refused. */
+    put_note(image + 128, KOVALEN_NOTE_PROGRAM, KOVALEN_NOTE_ABI + 1);
+    KCHECK(!elf_marked(image, sizeof image, &info));
+    /* A second segment that is all junk refuses nothing. */
+    memset(image + 128, 0xff, 48);
+    KCHECK(elf_marked(image, sizeof image, &info));
+}
+
 KTEST(elf_minor_note_refuses_additions_this_kernel_lacks)
 {
     uint8_t notes[48];

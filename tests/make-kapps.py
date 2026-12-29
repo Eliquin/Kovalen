@@ -75,6 +75,30 @@ def newer_minor(program):
     return program[:at + 20] + b"\x63" + program[at + 21:]
 
 
+def second_note_newer_minor(program):
+    """The program with a second PT_NOTE segment (its PT_GNU_STACK header
+    turned into one, pointing at bytes added at the end) holding a mark and
+    a minor note saying v1.99, while its own first segment stays fine: the
+    loader and the installer read every note segment (review of K889)."""
+    import struct
+    phoff, = struct.unpack_from("<Q", program, 32)
+    phentsize, phnum = struct.unpack_from("<HH", program, 54)
+    notes = (b"\x08\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00Kovalen\x00\x01\x00\x00\x00"
+             b"\x08\x00\x00\x00\x04\x00\x00\x00\x02\x00\x00\x00Kovalen\x00\x63\x00\x00\x00")
+    out = bytearray(program)
+    while len(out) % 4:
+        out.append(0)
+    at = len(out)
+    out += notes
+    for i in range(phnum):
+        h = phoff + i * phentsize
+        if struct.unpack_from("<I", out, h)[0] == 0x6474e551:    # PT_GNU_STACK
+            # p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
+            struct.pack_into("<IIQQQQQQ", out, h, 4, 4, at, 0, 0, len(notes), len(notes), 4)
+            return bytes(out)
+    raise AssertionError("no PT_GNU_STACK header in the sample program to turn into a note")
+
+
 def main():
     out, program_path, app_dir, icon_path = sys.argv[1:5]
     os.makedirs(out, exist_ok=True)
@@ -123,6 +147,9 @@ def main():
         "marknewer": [app()[0], ("hello-window", newer_mark(program), 0o100755)] + app()[2:],
         # Built for later additions (v1.99) than this Kovalen has (K889).
         "minornewer": [app()[0], ("hello-window", newer_minor(program), 0o100755)] + app()[2:],
+        # The same in a second note segment, the first one fine (review of K889).
+        "minorsecond": [app()[0], ("hello-window", second_note_newer_minor(program), 0o100755)]
+                       + app()[2:],
         # selftest = ...: the same rules as terminal.
         "selftest": [("app.conf", conf(extra="").replace(b"selftest = hello-window --selftest",
                                                           b"selftest = reboot"), 0o100644)]
