@@ -62,13 +62,22 @@ struct pool_desc {
     uint16_t         size;      /* bytes per slot (length included)     */
     uint8_t          slots;     /* slots in this page                   */
     uint8_t          used_count;
+    uint8_t          gen;       /* bumped each time it is freed         */
 };
 #define DESC_PER_PAGE   (PAGE_SIZE / sizeof(struct pool_desc))
 #define DIR_ENTRIES     (PAGE_SIZE / sizeof(struct pool_desc *))
 #define TOP_ENTRIES     1024
 /* Index 0 is never used: handle 0 and COMPRESSED_ZERO (1) are slots of it. */
 #define DESC_MAX        ((uint64_t)TOP_ENTRIES * DIR_ENTRIES * DESC_PER_PAGE)
-_Static_assert((DESC_MAX << 6) <= COMPRESSED_HANDLE_MAX, "handles fit a parked entry");
+/* A handle: generation (8 bits) << 32 | index << 6 | slot. The
+ * generation makes a stale handle (freed, its descriptor reused) or a
+ * damaged one fail decode instead of naming another's slot (review of
+ * K877): reuse is LIFO and slots go lowest-first, so without it the same
+ * handle came back bit for bit. */
+#define HANDLE_GEN_SHIFT 32
+_Static_assert(DESC_MAX <= (1ull << (HANDLE_GEN_SHIFT - 6)), "an index fits below the generation");
+_Static_assert((0xffull << HANDLE_GEN_SHIFT | ((1ull << HANDLE_GEN_SHIFT) - 1)) <= COMPRESSED_HANDLE_MAX,
+               "handles fit a parked entry");
 
 static struct spinlock pool_lock = SPINLOCK_INIT("compressed pool");
 static struct list_node partial[MAX_SLOTS + 1];   /* by slots per page */
@@ -78,6 +87,13 @@ static bool lists_ready;
 static struct pool_desc **top[TOP_ENTRIES];
 static uint32_t desc_next = 1;          /* never handed out yet from here */
 static uint32_t desc_free;              /* 0: none freed to reuse */
+/* Pages the descriptors and the table take (kept at the pool's high
+ * point): counted with the pool, in its cap and in the promise. */
+static uint64_t stat_meta;
+/* Tests: every store opens a pool page of its own class run (never one
+ * with room left by others), so a test can damage a page that holds only
+ * its own slots. */
+static bool fresh_pages;
 
 static struct spinlock scratch_lock = SPINLOCK_INIT("compressed scratch");
 static LZ4_stream_t lz4_state;
@@ -157,6 +173,7 @@ static uint32_t desc_new_locked(void)
         phys_addr_t f = pmm_alloc_page_zeroed();
         if (f == PHYS_NULL)
             return 0;
+        __atomic_add_fetch(&stat_meta, 1, __ATOMIC_RELAXED);
         __atomic_store_n(slot_top, (struct pool_desc **)phys_to_virt(f), __ATOMIC_RELEASE);
     }
     struct pool_desc **slot_dir = &(*slot_top)[(i / DESC_PER_PAGE) % DIR_ENTRIES];
@@ -164,6 +181,7 @@ static uint32_t desc_new_locked(void)
         phys_addr_t f = pmm_alloc_page_zeroed();
         if (f == PHYS_NULL)
             return 0;
+        __atomic_add_fetch(&stat_meta, 1, __ATOMIC_RELAXED);
         __atomic_store_n(slot_dir, (struct pool_desc *)phys_to_virt(f), __ATOMIC_RELEASE);
     }
     desc_next = (uint32_t)i + 1;
@@ -173,7 +191,8 @@ static uint32_t desc_new_locked(void)
 static void desc_put_locked(uint32_t i)
 {
     struct pool_desc *d = desc_at(i);
-    d->frame = PHYS_NULL;
+    __atomic_store_n(&d->frame, PHYS_NULL, __ATOMIC_RELEASE);
+    d->gen++;
     d->used = 0;
     d->used_count = 0;
     d->next_free = desc_free;
@@ -190,10 +209,10 @@ static int place_locked(unsigned n, const void *data, size_t len, uint64_t *hand
         lists_ready = true;
     }
     struct pool_desc *d;
-    if (!list_empty(&partial[n])) {
+    if (!list_empty(&partial[n]) && !__atomic_load_n(&fresh_pages, __ATOMIC_RELAXED)) {
         d = list_entry(partial[n].next, struct pool_desc, node);
     } else {
-        if (stat_pool >= cap_pages())
+        if (stat_pool + __atomic_load_n(&stat_meta, __ATOMIC_RELAXED) >= cap_pages())
             return -ENOSPC;
         uint32_t i = desc_new_locked();
         if (i == 0)
@@ -210,14 +229,20 @@ static int place_locked(unsigned n, const void *data, size_t len, uint64_t *hand
         d->size = class_size(n);
         d->slots = (uint8_t)n;
         d->used_count = 0;
-        d->frame = frame;
-        list_push_back(&partial[n], &d->node);
+        /* Last, with release: a decode that sees the frame sees the class
+         * that goes with it (review of K877). */
+        __atomic_store_n(&d->frame, frame, __ATOMIC_RELEASE);
+        /* (A test's fresh page goes first: its next stores fill it.) */
+        if (__atomic_load_n(&fresh_pages, __ATOMIC_RELAXED))
+            list_push_front(&partial[n], &d->node);
+        else
+            list_push_back(&partial[n], &d->node);
         __atomic_add_fetch(&stat_pool, 1, __ATOMIC_RELAXED);
     }
     KASSERT(d->used_count < d->slots);
     unsigned slot = (unsigned)__builtin_ctzll(~d->used);
     KASSERT(slot < d->slots);
-    d->used |= 1ull << slot;
+    __atomic_store_n(&d->used, d->used | 1ull << slot, __ATOMIC_RELAXED);
     d->used_count++;
     if (d->used_count == d->slots)
         list_remove(&d->node);              /* full: no room to offer   */
@@ -225,7 +250,7 @@ static int place_locked(unsigned n, const void *data, size_t len, uint64_t *hand
     s[0] = (uint8_t)(len & 0xff);
     s[1] = (uint8_t)(len >> 8);
     memcpy(s + LENGTH_BYTES, data, len);
-    *handle = ((uint64_t)d->index << 6) | slot;
+    *handle = (uint64_t)d->gen << HANDLE_GEN_SHIFT | ((uint64_t)d->index << 6) | slot;
     KASSERT(*handle <= COMPRESSED_HANDLE_MAX);
     return 0;
 }
@@ -272,10 +297,17 @@ static struct pool_desc *decode(uint64_t handle, unsigned *slot_out)
 {
     if (handle == 0 || handle == COMPRESSED_ZERO || handle > COMPRESSED_HANDLE_MAX)
         return NULL;
-    uint64_t i = handle >> 6;
+    uint64_t i = (handle & ((1ull << HANDLE_GEN_SHIFT) - 1)) >> 6;
     unsigned slot = (unsigned)(handle & 63);
     struct pool_desc *d = desc_at(i);
-    if (d == NULL || d->frame == PHYS_NULL || slot >= d->slots || !(d->used & (1ull << slot)))
+    if (d == NULL || __atomic_load_n(&d->frame, __ATOMIC_ACQUIRE) == PHYS_NULL)
+        return NULL;
+    /* Its generation, slot and used bit; and the slot inside the page
+     * whatever the descriptor says (it can't, but a bad handle read
+     * without the lock must not reach past the frame). */
+    if (d->gen != (uint8_t)(handle >> HANDLE_GEN_SHIFT) || slot >= d->slots ||
+        (size_t)(slot + 1) * d->size > PAGE_SIZE ||
+        !(__atomic_load_n(&d->used, __ATOMIC_RELAXED) & (1ull << slot)))
         return NULL;
     *slot_out = slot;
     return d;
@@ -332,7 +364,7 @@ void compressed_free(uint64_t handle)
         len = d->size - LENGTH_BYTES;
     memset(slot_at(d, slot), 0, d->size);
     bool was_full = d->used_count == d->slots;
-    d->used &= ~(1ull << slot);
+    __atomic_store_n(&d->used, d->used & ~(1ull << slot), __ATOMIC_RELAXED);
     d->used_count--;
     if (d->used_count == 0) {
         if (!was_full)
@@ -389,7 +421,9 @@ uint64_t compressed_counted_pages(void)
      * keeps the promise exactly as it was (strict). Half the saving on
      * top lets more be promised (the default). */
     uint64_t pages = __atomic_load_n(&stat_pages, __ATOMIC_RELAXED);
-    uint64_t pool = __atomic_load_n(&stat_pool, __ATOMIC_RELAXED);
+    /* The descriptors' pages are the pool's RAM too (review of K877). */
+    uint64_t pool = __atomic_load_n(&stat_pool, __ATOMIC_RELAXED) +
+                    __atomic_load_n(&stat_meta, __ATOMIC_RELAXED);
     if (compressed_strict() || pages <= pool)
         return pool;
     return pool + (pages - pool) / 2;
@@ -400,6 +434,7 @@ void compressed_get_stats(struct compressed_stats *st)
     st->pages = __atomic_load_n(&stat_pages, __ATOMIC_RELAXED);
     st->zero_pages = __atomic_load_n(&stat_zero, __ATOMIC_RELAXED);
     st->pool_pages = __atomic_load_n(&stat_pool, __ATOMIC_RELAXED);
+    st->meta_pages = __atomic_load_n(&stat_meta, __ATOMIC_RELAXED);
     st->bytes = __atomic_load_n(&stat_bytes, __ATOMIC_RELAXED);
     st->counted = compressed_counted_pages();
     st->stored_total = __atomic_load_n(&stat_stored, __ATOMIC_RELAXED);
@@ -416,39 +451,52 @@ void compressed_set_cap_for_tests(uint64_t pages)
 
 const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes)
 {
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
     unsigned slot;
     struct pool_desc *d = decode(handle, &slot);
     KASSERT(d != NULL);
     *bytes = d->size;
-    return slot_at(d, slot);
+    const uint8_t *s = slot_at(d, slot);
+    spin_unlock_irqrestore(&pool_lock, flags);
+    return s;
+}
+
+void compressed_fresh_pages_for_tests(bool on)
+{
+    __atomic_store_n(&fresh_pages, on, __ATOMIC_RELAXED);
 }
 
 void compressed_scribble_pool_page_for_tests(uint64_t handle, uint8_t byte)
 {
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
     unsigned slot;
     struct pool_desc *d = decode(handle, &slot);
     KASSERT(d != NULL);
-    /* Every byte of the pool page - every slot's length and data, where
-     * the header used to be too - as a stray write or bad RAM might. The
-     * byte count follows what each slot's free will take off (as
-     * compressed_set_length_for_tests does), so the tests after stay right. */
-    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    /* Every used slot of the pool page - its length and its data, where
+     * the header used to be too - as a stray write or bad RAM might. (Its
+     * free slots stay as they are: the slots a later store fills there
+     * are all zero past their data, as a test checks.) The byte count
+     * follows what each slot's free will take off (as
+     * compressed_set_length_for_tests does), so the tests after stay
+     * right. Only for a page whose slots are all the test's own
+     * (compressed_fresh_pages_for_tests): the pool's pages are shared. */
     size_t will = (size_t)byte | ((size_t)byte << 8);
     if (will + LENGTH_BYTES > d->size)
         will = d->size - LENGTH_BYTES;
     for (unsigned s = 0; s < d->slots; s++) {
         if (!(d->used & (1ull << s)))
             continue;
-        const uint8_t *p = slot_at(d, s);
+        uint8_t *p = slot_at(d, s);
         size_t was = (size_t)p[0] | ((size_t)p[1] << 8);
         __atomic_add_fetch(&stat_bytes, (uint64_t)will - (uint64_t)was, __ATOMIC_RELAXED);
+        memset(p, byte, d->size);
     }
-    memset(phys_to_virt(d->frame), byte, PAGE_SIZE);
     spin_unlock_irqrestore(&pool_lock, flags);
 }
 
 uint16_t compressed_set_length_for_tests(uint64_t handle, uint16_t len)
 {
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
     unsigned slot;
     struct pool_desc *d = decode(handle, &slot);
     KASSERT(d != NULL);
@@ -461,11 +509,13 @@ uint16_t compressed_set_length_for_tests(uint64_t handle, uint16_t len)
     __atomic_add_fetch(&stat_bytes, (uint64_t)will - (uint64_t)was, __ATOMIC_RELAXED);
     s[0] = (uint8_t)len;
     s[1] = (uint8_t)(len >> 8);
+    spin_unlock_irqrestore(&pool_lock, flags);
     return (uint16_t)was;
 }
 
 void compressed_damage_for_tests(uint64_t handle)
 {
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
     unsigned slot;
     struct pool_desc *d = decode(handle, &slot);
     KASSERT(d != NULL);
@@ -475,4 +525,5 @@ void compressed_damage_for_tests(uint64_t handle)
      * must notice and refuse. */
     for (size_t i = 0; i < len && i < 16; i++)
         s[LENGTH_BYTES + i] = 0xff;
+    spin_unlock_irqrestore(&pool_lock, flags);
 }

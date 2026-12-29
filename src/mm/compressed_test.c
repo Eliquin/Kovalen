@@ -114,7 +114,8 @@ KTEST(compressed_pool_stores_brings_back_and_gives_back_its_pages)
 
     /* The cap holds: one more pool page, then -ENOSPC. */
     compressed_get_stats(&after);
-    compressed_set_cap_for_tests(after.pool_pages + 1);
+    /* (The cap counts the descriptor pages too: review of K877.) */
+    compressed_set_cap_for_tests(after.pool_pages + after.meta_pages + 1);
     size_t capped = 0;
     int last = 0;
     for (unsigned i = 0; i < MANY && last == 0; i++) {
@@ -141,9 +142,12 @@ KTEST(compressed_pool_stores_brings_back_and_gives_back_its_pages)
     KCHECK_EQ(wrong, 0);
     KCHECK(full.pool_pages > before.pool_pages);
     KCHECK(full.pool_pages - before.pool_pages < MANY / 4);    /* > 4 per pool page */
-    /* The owner's rule: the pool pages, plus half the saving by default. */
-    KCHECK_EQ(counted_strict, full.pool_pages);
-    KCHECK_EQ(counted_default, full.pool_pages + (full.pages - full.pool_pages) / 2);
+    /* The owner's rule: the pool's pages (its descriptor pages with them,
+     * review of K877), plus half the saving by default. */
+    uint64_t pool_ram = full.pool_pages + full.meta_pages;
+    KCHECK(full.meta_pages > 0);
+    KCHECK_EQ(counted_strict, pool_ram);
+    KCHECK_EQ(counted_default, pool_ram + (full.pages - pool_ram) / 2);
     KCHECK_EQ(damaged_stored, 0);
     KCHECK_EQ(damaged_loaded, -EIO);
     KCHECK_EQ(last, -ENOSPC);
@@ -462,7 +466,11 @@ KTEST(a_scribbled_pool_page_ends_its_program_and_its_teardown_frees)
     if (run.ready) {
         process_compress_cold(run.p, SIZE_MAX, false);
         thread_sleep_ms(PROCESS_COLD_MS + 50);
+        /* Its pages in pool pages of their own: the scribble hits no one
+         * else's (the pool's pages are shared). */
+        compressed_fresh_pages_for_tests(true);
         freed = process_compress_cold(run.p, SIZE_MAX, false);
+        compressed_fresh_pages_for_tests(false);
         uint64_t handle = 0;
         state = vmm_park_state(run.p->space, run.buffer + PAGE_SIZE, &handle);
         if (state == VMM_PARKED_COMPRESSED && handle != COMPRESSED_ZERO)
@@ -680,14 +688,18 @@ KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
     uint8_t *pg[3];
     uint64_t h[3] = { 0, 0, 0 };
     int s[3];
+    /* The first in a pool page of its own, the next two after it (so
+     * the page holds only this test's three). */
     for (int i = 0; i < 3; i++) {
         pg[i] = test_page(&f[i]);
         KCHECK(pg[i] != NULL);
         text_page(pg[i], 11);
+        compressed_fresh_pages_for_tests(i == 0);
         s[i] = compressed_store(pg[i], &h[i]);
     }
+    compressed_fresh_pages_for_tests(false);
     bool laid_out = s[0] == 0 && s[1] == 0 && s[2] == 0 &&
-                    (h[0] >> 6) == (h[1] >> 6) && (h[1] >> 6) == (h[2] >> 6) &&
+                    (h[0] >> 6) == (h[1] >> 6) && (h[1] >> 6) == (h[2] >> 6) &&   /* gen, index */
                     (h[0] & 63) == 0 && (h[1] & 63) == 1 && (h[2] & 63) == 2;
     int neighbour = -1, scribbled0 = 0, scribbled2 = 0;
     bool count_right = false;
@@ -791,3 +803,43 @@ KTEST(a_page_brought_back_the_moment_it_is_compressed_keeps_the_count)
     KCHECK_EQ(compressed_after, 0);     /* each came back at once */
     KCHECK_EQ(code, 0);
 }
+
+/* Review of K877: a freed descriptor is reused first and slot 0 first, so
+ * without its generation a stale handle came back bit for bit and named
+ * the new owner's page. Now it is refused. */
+KTEST(a_stale_compressed_handle_never_names_the_next_owners_page)
+{
+    phys_addr_t fa, fb;
+    uint8_t *a = test_page(&fa), *b = test_page(&fb);
+    KCHECK(a != NULL && b != NULL);
+    uint64_t ha = 0, hb = 0;
+    int sa = -1, sb = -1, stale = 0, owner = -1;
+    if (a != NULL && b != NULL) {
+        text_page(a, 21);
+        text_page(b, 21);
+        compressed_fresh_pages_for_tests(true);     /* its own page: freed whole */
+        sa = compressed_store(a, &ha);
+        if (sa == 0)
+            compressed_free(ha);                    /* page and descriptor back */
+        sb = compressed_store(b, &hb);              /* reuses that descriptor */
+        compressed_fresh_pages_for_tests(false);
+        if (sa == 0 && sb == 0) {
+            stale = compressed_load(ha, a);
+            owner = compressed_load(hb, b);
+        }
+        if (sb == 0)
+            compressed_free(hb);
+    }
+    if (a != NULL)
+        pmm_free_page(fa);
+    if (b != NULL)
+        pmm_free_page(fb);
+    KCHECK_EQ(sa, 0);
+    KCHECK_EQ(sb, 0);
+    /* The same descriptor and slot, another generation. */
+    KCHECK_EQ(ha & 0xffffffffull, hb & 0xffffffffull);
+    KCHECK(ha != hb);
+    KCHECK_EQ(stale, -EIO);
+    KCHECK_EQ(owner, 0);
+}
+
