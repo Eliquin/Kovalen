@@ -545,3 +545,11 @@ and a headless server. Each claim checked against the code.
 Recorded as K883 (speed, to be measured on the Legion before changing)
 and K884 (headless server, part of K869). Its "works without a display"
 findings were checked and are true.
+
+Tests: the boot kernel tests (cmdline, graphics mode, boot_*, policy,
+verified, iommu, spinlock, signaltest) 87/87 on 4 CPUs and 87/87 on 1;
+boot-stage cases stages-clean, stall-network, stall-ahci, stall-storage
+(new), hang-security, hang-devices: all passed. Mutations, each caught:
+pitch*height unchecked; control characters kept; only securityk
+filtered; the stall applied to every contained stage (stall-storage
+failed with the network stage's stall, as before the fix).
