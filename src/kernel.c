@@ -391,10 +391,14 @@ static int hang_rescue_thread(void *argument)
  * services. */
 static void boot_stage_hang_answer(enum boot_stage stage, const char *why)
 {
-    if (boot_stage_info(stage)->class == BOOT_STAGE_FATAL)
+    switch (boot_stage_hang_choose(stage, __atomic_load_n(&rescue_possible, __ATOMIC_ACQUIRE))) {
+    case BOOT_HANG_STOP_FATAL:
         panic("%s", why);
-    if (!__atomic_load_n(&rescue_possible, __ATOMIC_ACQUIRE))
+    case BOOT_HANG_STOP_TOO_EARLY:
         panic("%s; too early for the rescue console (no file system yet)", why);
+    case BOOT_HANG_RESCUE:
+        break;
+    }
     klog_fail("Boot stage: %s. The rescue console opens; no services start", why);
     strlcpy(hang_reason, why, sizeof hang_reason);
     struct thread *t = thread_create("rescue console", hang_rescue_thread, hang_reason);
