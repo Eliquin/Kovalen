@@ -162,6 +162,23 @@ enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length, uin
 
 /* ---------------------------------------------------------- EFI map -- */
 
+const char *boot_framebuffer_problem(uint64_t address, uint64_t width, uint64_t height,
+                                     uint64_t pitch, uint64_t hhdm_offset, uint64_t limit)
+{
+    limit = limit_in_force(limit);
+    if (width == 0 || height == 0)
+        return "a graphics mode with no size";
+    if (width > UINT64_MAX / 4 || pitch < width * 4)
+        return "a graphics mode whose rows are shorter than their pixels";
+    if (address < hhdm_offset)
+        return "a graphics mode outside the direct map";
+    uint64_t physical = address - hhdm_offset;
+    /* pitch * height fits below the limit, and so does the frame's end. */
+    if (pitch > limit / height || physical >= limit || pitch * height > limit - physical)
+        return "a graphics mode reaching past physical memory";
+    return NULL;
+}
+
 const char *boot_efi_region_problem(uint64_t physical, uint64_t pages, uint64_t limit)
 {
     limit = limit_in_force(limit);
@@ -201,11 +218,25 @@ size_t boot_cmdline_copy(char *out, size_t size, const char *in)
 {
     if (size == 0)
         return 0;
-    size_t length = strlcpy(out, in, size);
-    if (length < size)
+    /* Every control character becomes a space (the outside audit of
+     * src/boot): words are split on spaces here, in the boot policy's
+     * filter and in initk, which also splits on tabs and line breaks - so
+     * "quiet<TAB>service.securityk=off" was one harmless word to the
+     * kernel and two to initk, past the release filter. And none reaches
+     * the console when the line is logged. The source is read only as far
+     * as fits (plus one byte to tell a cut word). */
+    size_t length = 0;
+    while (length < size - 1 && in[length] != '\0') {
+        unsigned char c = (unsigned char)in[length];
+        out[length] = c < 0x20 || c == 0x7F ? ' ' : (char)c;
+        length++;
+    }
+    out[length] = '\0';
+    if (in[length] == '\0')
         return length;                      /* it all fitted */
-    size_t kept = size - 1;
-    if (in[kept] != ' ') {                  /* the cut is inside a word */
+    size_t kept = length;
+    unsigned char next = (unsigned char)in[kept];
+    if (next != ' ' && next >= 0x20 && next != 0x7F) {   /* the cut is inside a word */
         while (kept > 0 && out[kept - 1] != ' ')
             kept--;
     }

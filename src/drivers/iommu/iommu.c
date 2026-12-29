@@ -1918,10 +1918,10 @@ void iommu_init(void)
         klog_detail("iommu=lax: devices without a driver will keep reaching all memory");
 }
 
-void iommu_lockdown(void)
+size_t iommu_lockdown(void)
 {
     if (!active || boot_weakening_option("iommu=lax"))
-        return;
+        return 0;
     mutex_lock(&lock);
     size_t blocked = 0, kept = 0, failed = 0;
     for (size_t i = 0; i < device_count; i++) {
@@ -1960,4 +1960,5 @@ void iommu_lockdown(void)
     if (failed > 0)
         klog_warn("IOMMU: %zu device(s) could not be blocked (out of memory); they keep "
                   "reaching all memory", failed);
+    return failed;
 }

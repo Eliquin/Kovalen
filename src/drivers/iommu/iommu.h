@@ -74,7 +74,7 @@ void iommu_init(void);
 
 /* Boot, after every driver had its chance to claim its device: block the
  * devices nobody claimed (unless "iommu=lax"). */
-void iommu_lockdown(void);
+size_t iommu_lockdown(void);  /* how many devices could NOT be blocked */
 
 /* True if at least one unit translates DMA. */
 bool iommu_active(void);

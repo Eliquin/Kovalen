@@ -654,8 +654,14 @@ static void step_mount_disks(void)
 static void step_dma_lockdown(void)
 {
     /* Every driver has had its chance to claim its device: the devices
-     * nobody claimed lose their access to memory. */
-    iommu_lockdown();
+     * nobody claimed lose their access to memory. One that could not be
+     * blocked keeps reaching all of it: the security stage failed, and
+     * its answer is the rescue console, not the services beside an open
+     * device (the outside audit of src/boot: this only warned). */
+    size_t open_devices = iommu_lockdown();
+    if (open_devices > 0)
+        boot_stage_fail("%zu device(s) without a driver could not be blocked from memory",
+                        open_devices);
 }
 
 static const struct {

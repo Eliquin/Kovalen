@@ -54,6 +54,20 @@ KTEST(cmdline_copy_never_cuts_a_word_in_half)
 
     /* A zero-sized buffer is left alone. */
     KCHECK_EQ(boot_cmdline_copy(out, 0, "x"), 0);
+
+    /* The outside audit of src/boot: control characters become spaces,
+     * so a tab splits words for the kernel as it does for initk (and the
+     * release filter sees the option), and none reaches the console. */
+    char line[64];
+    boot_cmdline_copy(line, sizeof line, "quiet\tservice.securityk=off\x1b[2J");
+    KCHECK(boot_cmdline_contains(line, "service.securityk=off"));
+    KCHECK(strchr(line, '\t') == NULL && strchr(line, 0x1b) == NULL);
+    char filtered[64];
+    boot_policy_options_in_effect(BOOT_POLICY_RELEASE, line, filtered, sizeof filtered);
+    KCHECK(!boot_cmdline_contains(filtered, "service.securityk=off"));
+    /* A tab just past the cut ends the word before it: kept whole. */
+    KCHECK_EQ(boot_cmdline_copy(out, 9, "selftest\tx"), 8);
+    KCHECK(strcmp(out, "selftest") == 0);
 }
 
 /* The kernel's name (PLAN.md, "Versioning"): an element of the periodic
@@ -523,4 +537,31 @@ KTEST(efi_runtime_region_checks_at_the_edges)
     KCHECK(boot_efi_region_problem(UINT64_MAX & ~0xfffull, 1, 0) != NULL);
     /* This boot's regions (UEFI in QEMU): none was refused. */
     KCHECK_EQ(boot_info()->efi_runtime_invalid, 0u);
+}
+
+/* The outside audit of src/boot: one rule for a graphics mode, used by
+ * the boot's screen and by the early-fault report (which once drew to a
+ * mode the boot had refused, through the direct map over RAM). */
+KTEST(a_graphics_mode_is_checked_without_overflow_by_one_rule)
+{
+    const uint64_t hhdm = 0xffff800000000000ull, limit = 1ull << 39;
+    const uint64_t fb = hhdm + 0x80000000ull;
+    /* A real mode: 1920x1080, 7680 bytes per row. */
+    KCHECK(boot_framebuffer_problem(fb, 1920, 1080, 7680, hhdm, limit) == NULL);
+    /* No size; a row shorter than its pixels; width*4 overflowing. */
+    KCHECK(boot_framebuffer_problem(fb, 0, 1080, 7680, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1920, 0, 7680, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1920, 1080, 7676, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1ull << 62, 1, UINT64_MAX, hhdm, limit) != NULL);
+    /* The review's case: a garbage height, pitch * height past memory
+     * (and past 2^64). */
+    KCHECK(boot_framebuffer_problem(fb, 1024, 1ull << 40, 4096, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(fb, 1024, 1ull << 61, 4096, hhdm, limit) != NULL);
+    /* Below the direct map; reaching past the limit by one row. */
+    KCHECK(boot_framebuffer_problem(0x80000000ull, 1920, 1080, 7680, hhdm, limit) != NULL);
+    KCHECK(boot_framebuffer_problem(hhdm + limit - 7680ull * 1080, 1920, 1080, 7680, hhdm,
+                                    limit) == NULL);
+    KCHECK(boot_framebuffer_problem(hhdm + limit - 7680ull * 1079, 1920, 1080, 7680, hhdm,
+                                    limit) != NULL);
+    KCHECK(boot_framebuffer_problem(hhdm + limit, 1, 1, 4, hhdm, limit) != NULL);
 }

@@ -132,6 +132,16 @@ bool boot_module_add(struct boot_module *modules, size_t *count, uint64_t *dropp
 const char *boot_module_location(uint64_t address, uint64_t size, uint64_t hhdm_offset,
                                  uint64_t limit, uint64_t *physical);
 
+/* NULL if a graphics mode Limine describes - direct-map `address`,
+ * `width` x `height` pixels, `pitch` bytes per row - can be drawn to,
+ * else why not: no size, a row shorter than its pixels, a frame below the
+ * direct map or reaching past `limit` (checked by division and
+ * subtraction, so no product wraps). The boot's own screen and the
+ * early-fault report use this one rule (the outside audit of src/boot:
+ * the early report once drew to a mode the boot had refused). */
+const char *boot_framebuffer_problem(uint64_t address, uint64_t width, uint64_t height,
+                                     uint64_t pitch, uint64_t hhdm_offset, uint64_t limit);
+
 /* A memory map entry, checked once when it is copied: */
 enum boot_region_fix {
     BOOT_REGION_KEPT,           /* as it was                              */

@@ -396,7 +396,14 @@ const char *boot_info_collect(void)
     struct limine_memmap_response *map = memmap_request.response;
     for (uint64_t i = 0; i < map->entry_count; i++) {
         if (info.memory_count == BOOT_MAX_MEMORY_REGIONS) {
-            info.memory_dropped++;
+            /* The rest are counted, not walked: a damaged count near 2^64
+             * would otherwise spin here for ever, with no fault to report
+             * (the outside audit of src/boot). */
+            info.memory_dropped += map->entry_count - i;
+            break;
+        }
+        if (map->entries[i] == NULL) {
+            info.memory_invalid++;
             continue;
         }
         uint64_t base = map->entries[i]->base, length = map->entries[i]->length;
@@ -436,14 +443,12 @@ const char *boot_info_collect(void)
                       "only 32-bit RGB is supported",
                       fb->width, fb->height, (unsigned)fb->bpp,
                       fb->bpp == 32 ? " in another colour order" : "");
-        } else if (fb->width == 0 || fb->height == 0 || fb->width > UINT64_MAX / 4 ||
-                   fb->pitch < fb->width * 4 || fb->pitch > UINT64_MAX / fb->height ||
-                   (uint64_t)fb->address < info.hhdm_offset ||
-                   fb->pitch * fb->height > PMM_PHYS_LIMIT ||
-                   (uint64_t)fb->address - info.hhdm_offset >
-                       PMM_PHYS_LIMIT - fb->pitch * fb->height) {
+        } else if (boot_framebuffer_problem((uint64_t)fb->address, fb->width, fb->height,
+                                            fb->pitch, info.hhdm_offset,
+                                            info.physical_limit) != NULL) {
             /* Checked without overflowing: width*4 and pitch*height must
-             * fit, and the whole screen must lie in addressable memory. */
+             * fit, and the whole screen must lie in memory the processor
+             * can address. */
             ksnprintf(info.framebuffer_problem, sizeof info.framebuffer_problem,
                       "the graphics mode's size is impossible (%lux%lu, %lu bytes per row)",
                       fb->width, fb->height, fb->pitch);
@@ -619,7 +624,10 @@ void boot_info_set_screen_problem(const char *problem)
  */
 bool boot_info_early_screen(void)
 {
-    uint64_t response = 0, count = 0, list = 0, fb = 0;
+    /* The boot already looked at this mode and refused it: no screen. */
+    if (info.framebuffer_problem[0] != '\0')
+        return false;
+    uint64_t response = 0, count = 0, list = 0, fb = 0, hhdm_response = 0, hhdm = 0;
     if (!peek((const uint8_t *)&framebuffer_request.response, &response) || response == 0)
         return false;
     const struct limine_framebuffer_response *r = (const void *)response;
@@ -636,6 +644,14 @@ bool boot_info_early_screen(void)
         !peek((const uint8_t *)&f->bpp, &bpp_word))
         return false;
     if ((bpp_word & 0xffff) != 32 || address == 0)
+        return false;
+    /* The boot's own rule (above), with the direct map's offset read the
+     * same careful way; the processor's limit may not be known yet, so
+     * the widest one any x86-64 processor has. */
+    if (!peek((const uint8_t *)&hhdm_request.response, &hhdm_response) || hhdm_response == 0 ||
+        !peek((const uint8_t *)&((const struct limine_hhdm_response *)hhdm_response)->offset,
+              &hhdm) ||
+        boot_framebuffer_problem(address, width, height, pitch, hhdm, PMM_PHYS_LIMIT) != NULL)
         return false;
     return screen_init((void *)address, width, height, pitch);
 }

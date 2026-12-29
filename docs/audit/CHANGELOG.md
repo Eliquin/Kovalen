@@ -494,3 +494,54 @@ got the signed release ISO of 13e46ee (sbverify: signature OK).
 
 Tests: the chosen kernel tests (fpu, spinlock, rwsem, futex, signaltest,
 requeue, smp, cpu, interrupt, nmi) 111/111 on 1 CPU and 111/111 on 4.
+
+## Audit 4: src/boot and kernel.c, round 1 (29 December 2026)
+
+Four fresh reviews (code only, no project notes): verified boot and
+policy; stages and kernel.c; boot-loader data as hostile input; speed
+and a headless server. Each claim checked against the code.
+
+### Boot-loader data (review 3)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 The early-fault screen skips every framebuffer check and draws to a mode the boot refused | true | one rule, boot_framebuffer_problem; the early report refuses a refused mode; test |
+| 2 A huge memory map count spins for ever | true | entries past the table counted, not walked |
+| 3 NULL entries and unbounded strlcpy of the command line | true, low | NULL map entries skipped; the command line read only as far as fits |
+| 4 Framebuffer checked against 2^52, not the processor's limit; not against the map | true | the processor's limit now; the map's types: K882 |
+| 5 RSDP/SMBIOS/EFI table not checked against the limit | true, low | K882 |
+| 6 Modules not checked against map types | true, low | K882 |
+| 7 Control characters of the command line reach the console | true | turned into spaces when copied |
+| 8 Overlapping map entries panic in pmm | true (safe) | K882 |
+
+### Verified boot and policy (review 1)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 The kernel splits words on spaces, initk on tabs too: a release filter bypass | true (needs the command line: Secure Boot off) | control characters become spaces; test |
+| 2 Release filters only service.securityk=off | true | every service.NAME=off on release; dev keeps them; test |
+| 3 Secure Boot off: the whole set can be replaced; no anti-rollback | true (design) | K885 |
+| 4 GetVariable decoding untested | true | K882 |
+| 5 Leaving out a bad file is not KTESTed | true (secureboot-test.sh covers it end to end) | K882 |
+| 6 The policy test checks 6 of 9 words | true | all nine now |
+| 7 secure_boot_unknown test passes a case for another reason | true | K882 |
+
+### Stages and kernel.c (review 2)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 The recoverable stages are never failed by real errors; a failed IOMMU lockdown only warned | true | the lockdown's failure fails the security stage; no test (K882) |
+| 2 contained_stall_ms is never reset | true (test option) | only its own stage; boot-stage-test stall-storage |
+| 3 hang_acted set after the unlock: services and rescue together | true | set under the lock |
+| 4 No hang guard before the scheduler | true (design) | K882 |
+| 5 A hung optional stage panics a release build | true (design) | K882 |
+| 6 current written plainly | true, harmless | release store |
+| 7 options_read published first | true, harmless today | set last, release |
+| 8 Report mixes snapshot and live | true, cosmetic | K882 |
+| 9-11 Test gaps | true | K882 |
+
+### Speed and server (review 4)
+
+Recorded as K883 (speed, to be measured on the Legion before changing)
+and K884 (headless server, part of K869). Its "works without a display"
+findings were checked and are true.

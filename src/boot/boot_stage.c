@@ -317,7 +317,6 @@ void boot_stage_clock_ready(void)
 
 static void read_options(void)
 {
-    options_read = true;
     const char *cmdline = boot_info()->cmdline;
     fail_stage = boot_stage_from_option(cmdline, "fail");
     stall_stage = boot_stage_from_option(cmdline, "stall");
@@ -332,6 +331,9 @@ static void read_options(void)
                   "build does not test its boot");
         fail_stage = stall_stage = BOOT_STAGES;
     }
+    /* Last, with release: the watchdog thread reads the options once it
+     * sees this (the outside audit of src/boot). */
+    __atomic_store_n(&options_read, true, __ATOMIC_RELEASE);
 }
 
 /* Does this build act on a hung stage (or only report it)? */
@@ -364,7 +366,7 @@ void boot_stage_begin(enum boot_stage stage)
         records[stage].start_tsc = t;
         records[stage].start_ms = clock_is_known() ? timer_uptime_ms() : 0;
     }
-    current = stage;
+    __atomic_store_n(&current, stage, __ATOMIC_RELEASE);   /* boot_stage_now reads it bare */
     spin_unlock_irqrestore(&lock, flags);
     if (ended < BOOT_STAGES)
         log_ended(ended);
@@ -658,9 +660,12 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
     /* A stalled stage with nothing to start (no such device) still
      * stalls, in one empty worker: its answer can be tested anywhere. */
     static const struct boot_stage_work nothing = { NULL, NULL, NULL, NULL, 0 };
+    /* bootstage.stall's length, for the stage it names only (it once
+     * stalled every contained stage after it too). */
+    uint32_t stall_ms = s == stall_stage ? contained_stall_ms : 0;
     bool empty = count == 0;
     if (empty) {
-        if (contained_stall_ms == 0)
+        if (stall_ms == 0)
             return 0;
         works = &nothing;
         count = 1;
@@ -682,7 +687,7 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
         run->work = works[i].work;
         run->argument = works[i].argument;
         run->deadline_ms = deadline;
-        run->stall_ms = contained_stall_ms != 0 ? contained_stall_ms
+        run->stall_ms = stall_ms != 0 ? stall_ms
                                                 : worker_stall_ms(works[i].option, deadline);
         uint64_t flags = spin_lock_irqsave(&lock);
         memset(&run->record, 0, sizeof run->record);
@@ -876,7 +881,8 @@ bool boot_stage_hang_acted(void)
 
 void boot_stage_watch_hang(uint64_t now_ms, const char *boot_thread_wait)
 {
-    if (!options_read || !acts_on_hang() || hang_handler == NULL || boot_stage_hang_acted())
+    if (!__atomic_load_n(&options_read, __ATOMIC_ACQUIRE) || !acts_on_hang() ||
+        hang_handler == NULL || boot_stage_hang_acted())
         return;
     uint64_t flags = spin_lock_irqsave(&lock);
     enum boot_stage s = current;
@@ -887,11 +893,16 @@ void boot_stage_watch_hang(uint64_t now_ms, const char *boot_thread_wait)
         records[s].failed = true;
         records[s].recovered = true;
         ksnprintf(records[s].problem, sizeof records[s].problem, "hung: %lu s", ran_ms / 1000);
+        /* Decided under the lock the boot thread takes to leave its last
+         * stage (boot_stage_begin): either it left first, and this stage
+         * is not current, or it sees this as it leaves and starts no
+         * services beside the rescue console (the outside audit of
+         * src/boot: set after the unlock, both could run). */
+        __atomic_store_n(&hang_acted, true, __ATOMIC_RELEASE);
     }
     spin_unlock_irqrestore(&lock, flags);
     if (!hung)
         return;
-    __atomic_store_n(&hang_acted, true, __ATOMIC_RELEASE);
     char why[160];
     if (boot_thread_wait != NULL && boot_thread_wait[0] != '\0')
         ksnprintf(why, sizeof why, "boot stage '%s' did not finish in %lu s (deadline %u s); "
