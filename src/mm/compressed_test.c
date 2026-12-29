@@ -17,6 +17,8 @@
 #include "fs/vfs.h"
 #include "proc/process.h"
 #include "proc/cred.h"
+
+#define SLOT_AREA_FOR_TESTS 4064    /* compressed.c SLOT_AREA: no class has it (K854) */
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "lib/errno.h"
@@ -629,6 +631,70 @@ KTEST(a_freed_compressed_page_leaves_nothing_behind)
     KCHECK_EQ(sb, 0);
     KCHECK(before > 0);
     KCHECK_EQ(nonzero, 0);
+}
+
+/* K854 (outside review): damaged pool metadata. A slot's stored length
+ * that reaches past it doesn't make freeing it wipe its neighbour; a
+ * header whose slot size is no class is refused (the load fails) rather
+ * than trusted. */
+KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
+{
+    /* Three pages of one class, so three slots of one pool page: 0, 1, 2. */
+    struct compressed_stats st_before, st_after;
+    compressed_get_stats(&st_before);
+    phys_addr_t f[3];
+    uint8_t *pg[3];
+    uint64_t h[3] = { 0, 0, 0 };
+    int s[3];
+    for (int i = 0; i < 3; i++) {
+        pg[i] = test_page(&f[i]);
+        KCHECK(pg[i] != NULL);
+        text_page(pg[i], 11);
+        s[i] = compressed_store(pg[i], &h[i]);
+    }
+    bool laid_out = s[0] == 0 && s[1] == 0 && s[2] == 0 &&
+                    (h[0] >> 6) == (h[1] >> 6) && (h[1] >> 6) == (h[2] >> 6) &&
+                    (h[0] & 63) == 0 && (h[1] & 63) == 1 && (h[2] & 63) == 2;
+    int neighbour = -1, big_header = 0, after = -1;
+    bool count_right = false;
+    if (laid_out) {
+        /* Slot 1's length runs 100 bytes into slot 2; freeing slot 1
+         * must leave slot 2 whole. */
+        size_t bytes = 0;
+        (void)compressed_slot_for_tests(h[1], &bytes);
+        struct compressed_stats mid;
+        compressed_get_stats(&mid);
+        uint16_t real = compressed_set_length_for_tests(h[1], (uint16_t)(bytes + 100));
+        compressed_free(h[1]);
+        h[1] = 0;
+        /* The count lost the real length, not the damaged one (slots 0
+         * and 2 still stored, so it can't hide at zero). */
+        compressed_get_stats(&st_after);
+        count_right = st_after.bytes == mid.bytes - real;
+        neighbour = compressed_load(h[2], pg[2]);
+        /* The header's slot size made bigger than its class: slot 0 (whose
+         * place doesn't move with the size) would load, so only the
+         * geometry check refuses it. */
+        uint16_t was = compressed_set_slot_size_for_tests(h[0], SLOT_AREA_FOR_TESTS);
+        big_header = compressed_load(h[0], pg[0]);
+        compressed_set_slot_size_for_tests(h[0], was);
+        after = compressed_load(h[0], pg[0]);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (s[i] == 0 && h[i] != 0)
+            compressed_free(h[i]);
+        if (pg[i] != NULL)
+            pmm_free_page(f[i]);
+    }
+    compressed_get_stats(&st_after);
+    KCHECK(laid_out);
+    KCHECK_EQ(neighbour, 0);
+    KCHECK_EQ(big_header, -EIO);
+    KCHECK_EQ(after, 0);
+    /* The damage left the byte count right for the tests after this one
+     * (the review of K854: it drifted, and could wrap). */
+    KCHECK_EQ(st_after.bytes, st_before.bytes);
+    KCHECK(count_right);
 }
 
 /* Review K851-3: securityk and the account service are never compressed;

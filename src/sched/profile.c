@@ -131,7 +131,12 @@ int profile_run(uint64_t ms, struct profile_result *out)
     uint64_t start = timer_uptime_ms();
     __atomic_store_n(&active, true, __ATOMIC_RELEASE);
     thread_sleep_ms(ms);
-    __atomic_store_n(&active, false, __ATOMIC_RELEASE);
+    /* Sequentially consistent, with the load of `sampling` below: the
+     * clear must not be ordered after that load (a store-then-load
+     * reorder, which x86 allows for plain release/acquire), or a sampler
+     * could enter after the check saw 0 (K868; it held only because
+     * sched_get_stats happens to take a lock in between). */
+    __atomic_store_n(&active, false, __ATOMIC_SEQ_CST);
     sched_get_stats(&after);
     uint64_t ran_ms = timer_uptime_ms() - start;
     /* A timer interrupt that saw `active` just before may still be
@@ -141,7 +146,7 @@ int profile_run(uint64_t ms, struct profile_result *out)
      * than freed under it. */
     quiet = false;
     for (int waited = 0; waited < 1000 && !quiet; waited++) {
-        quiet = __atomic_load_n(&sampling, __ATOMIC_ACQUIRE) == 0;
+        quiet = __atomic_load_n(&sampling, __ATOMIC_SEQ_CST) == 0;
         if (!quiet)
             thread_sleep_ms(1);
     }

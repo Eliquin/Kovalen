@@ -479,6 +479,21 @@ In short:
   reviews done, findings K856-K868 (K856 and K857 high); the owner's
   Kovalen Server idea is K869, and each folder's audit notes what a
   server needs.
+- **Helium-847** (29 December 2026, merged to `Development` from
+  wip/audit-sync): audit 2 (`src/sync`, `src/sched`) round 1 and the
+  outside mm review: K854 (compressed pool metadata checked, slots wiped by
+  class), K855 (the partial last bitmap word), K856 (futex requeue onto
+  itself), K857 (a restart deadline kept with its call), K858 (no group of
+  one's own from inside a group), K859 (agents only lower priorities), K860
+  (the zone saved before the RTC moves; refused when it can't be saved),
+  K868 in part. Every fix mutation-checked; a fresh agent reviewed them,
+  its confirmed points fixed with tests. Full `make test` on b64505b passed
+  in one run: plain 1748/1748, IOMMU 724/724, no-AML 311/311, C# 20/20,
+  Secure Boot, every end-to-end test, the fuzzers. Not on the Legion yet.
+  Open: K859/K860 remainders, K861-K867, K868 rest. Next: audit 3
+  (`src/arch`) - four reviews done (x2APIC IPI fence, the panicking CPU
+  halted by NMI, #DF from ring 3, the 0x80 syscall marker, no mitigations;
+  owner questions: MSRs PAT and TSC_ADJUST, mitigation MSRs).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

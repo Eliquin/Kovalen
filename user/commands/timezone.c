@@ -160,6 +160,9 @@ int main(int argc, char **argv)
     else if (err == -EINVAL)
         command_error(&c, err, "the name must be plain text (at most %d characters)",
                       CLOCK_ZONE_NAME_MAX - 1);
+    else if (err == -ENOENT || err == -EIO || err == -EROFS || err == -ENOSPC)
+        command_error(&c, err, "the time zone could not be saved (%s); nothing changed",
+                      error_name(err));
     else if (err < 0)
         command_error(&c, err, "%s", error_name(err));
     else {

@@ -205,6 +205,8 @@ static int64_t sys_sleep(uint64_t milliseconds, uint64_t a2, uint64_t a3,
     uint64_t deadline;
     if (!signal_restart_deadline(&deadline))
         deadline = timer_deadline_ms(milliseconds);
+    if (deadline == WAIT_FOREVER)
+        return -EINVAL;                 /* no queue and no end: never (K857) */
     uint64_t flags = irq_save();
     int result;
     do {

@@ -465,8 +465,11 @@ int64_t sys_sched(uint64_t op, uint64_t pid_in, uint64_t a, uint64_t a4, uint64_
         result = process_priority(target);         /* anyone may look */
         break;
     case SCHED_SET_PRIORITY:
+        /* Above NORMAL: a root person only. An agent only lowers (K859):
+         * a priority the person lowered for its program stays lowered. */
         if (!may_control(&caller, target) ||
-            (a > SCHED_PRIORITY_NORMAL && !cred_is_root(&caller)))
+            (a > SCHED_PRIORITY_NORMAL && (!cred_is_root(&caller) || caller.agent != 0)) ||
+            (caller.agent != 0 && a > process_priority(target)))
             result = -EPERM;
         else
             result = process_set_priority(target, (uint8_t)a);

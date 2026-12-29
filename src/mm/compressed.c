@@ -23,6 +23,7 @@
 #include "arch/x86_64/paging.h"
 #include "boot/boot_info.h"
 #include "lib/errno.h"
+#include "lib/klog.h"
 #include "lib/list.h"
 #include "lib/panic.h"
 #include "lib/string.h"
@@ -196,6 +197,11 @@ static struct pool_page *decode(uint64_t handle, unsigned *slot_out)
     struct pool_page *pp = header_of(frame);
     if (pp->magic != POOL_MAGIC || slot >= pp->slots || !(pp->used & (1ull << slot)))
         return NULL;
+    /* Its geometry too (outside review, K854): slot_at and the slot's
+     * length are trusted only for a header that is one of the classes. */
+    if (pp->slots < MIN_SLOTS || pp->slots > MAX_SLOTS || pp->size != class_size(pp->slots) ||
+        pp->used_count == 0 || pp->used_count > pp->slots)
+        return NULL;
     *slot_out = slot;
     return pp;
 }
@@ -237,11 +243,17 @@ void compressed_free(uint64_t handle)
      * (or memory damage) that must not pass quietly. */
     if (pp == NULL)
         panic("compressed_free: handle %lx is not a stored page", (unsigned long)handle);
-    uint8_t *s = (uint8_t *)slot_at(pp, slot);
-    size_t len = (size_t)s[0] | ((size_t)s[1] << 8);
     /* No compressed copy outlives its page (review K851-3): a program's
-     * secrets don't stay behind in the pool. */
-    memset(s, 0, 2 + len);
+     * secrets don't stay behind in the pool. The whole slot, whatever its
+     * stored length says (K854: a damaged length must not reach past it;
+     * decode checked the header's geometry). Its length, kept within the
+     * slot, only for the byte count. */
+    const uint8_t *s = slot_at(pp, slot);
+    size_t len = (size_t)s[0] | ((size_t)s[1] << 8);
+    bool damaged = len + LENGTH_BYTES > pp->size;
+    if (damaged)
+        len = pp->size - LENGTH_BYTES;
+    memset(slot_at(pp, slot), 0, pp->size);
     bool was_full = pp->used_count == pp->slots;
     pp->used &= ~(1ull << slot);
     pp->used_count--;
@@ -258,7 +270,15 @@ void compressed_free(uint64_t handle)
     if (give_back != PHYS_NULL)
         pmm_free_page(give_back);
     __atomic_sub_fetch(&stat_pages, 1, __ATOMIC_RELAXED);
-    __atomic_sub_fetch(&stat_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+    /* A damaged length isn't what was counted in: the count is off from
+     * here on, never below zero (it can't wrap to a huge number). */
+    uint64_t have = __atomic_load_n(&stat_bytes, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&stat_bytes, &have, have > len ? have - len : 0, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    if (damaged)
+        klog_warn("compressed: a stored page's length was damaged (freed; the byte count "
+                  "is approximate from now on)");
 }
 
 uint64_t compressed_pool_pages(void)
@@ -324,6 +344,33 @@ const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes)
     KASSERT(pp != NULL);
     *bytes = class_size(pp->slots);
     return slot_at(pp, slot);
+}
+
+uint16_t compressed_set_slot_size_for_tests(uint64_t handle, uint16_t size)
+{
+    phys_addr_t frame = (phys_addr_t)(handle >> 6) << 12;
+    struct pool_page *pp = header_of(frame);
+    KASSERT(pp->magic == POOL_MAGIC);
+    uint16_t was = pp->size;
+    pp->size = size;
+    return was;
+}
+
+uint16_t compressed_set_length_for_tests(uint64_t handle, uint16_t len)
+{
+    unsigned slot;
+    struct pool_page *pp = decode(handle, &slot);
+    KASSERT(pp != NULL);
+    uint8_t *s = slot_at(pp, slot);
+    /* The byte count follows what compressed_free will take off for the
+     * new length (clamped as it clamps), so a test's damage leaves the
+     * pool's statistics right for the tests after it. */
+    size_t was = (size_t)s[0] | ((size_t)s[1] << 8);
+    size_t will = len + LENGTH_BYTES > pp->size ? pp->size - LENGTH_BYTES : len;
+    __atomic_add_fetch(&stat_bytes, (uint64_t)will - (uint64_t)was, __ATOMIC_RELAXED);
+    s[0] = (uint8_t)len;
+    s[1] = (uint8_t)(len >> 8);
+    return (uint16_t)was;
 }
 
 void compressed_damage_for_tests(uint64_t handle)

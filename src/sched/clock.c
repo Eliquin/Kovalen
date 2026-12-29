@@ -289,8 +289,17 @@ int clock_zone_write(const char *path, const struct clock_zone *z)
 }
 
 /* Under zone_lock. */
+static bool zone_save_fails;            /* tests only (K860) */
+
+void clock_zone_save_fails_for_tests(bool fail)
+{
+    __atomic_store_n(&zone_save_fails, fail, __ATOMIC_RELAXED);
+}
+
 static int zone_save(const struct clock_zone *z)
 {
+    if (__atomic_load_n(&zone_save_fails, __ATOMIC_RELAXED))
+        return -EIO;
     struct cred saved = cred_begin_system_work();
     struct file_info info;
     int err = 0;
@@ -319,18 +328,31 @@ int clock_set_zone(const struct clock_zone *in)
     mutex_lock(&zone_lock);
     zone_load();
     int32_t delta_minutes = z.offset_minutes - zone.offset_minutes;
-    int err = 0;
-    int64_t now;
-    if (delta_minutes != 0 && time_now(&now))
+    /* The zone file first, then the RTC (K860): the RTC keeps local time,
+     * so a zone moved on the RTC but not saved left the clock off by the
+     * change after a restart - and the error was not reported. A failed
+     * save now changes nothing; a failed RTC write puts the old zone back
+     * in the file. (A power cut between the two still leaves the clock
+     * off by the change: noted in K860.) */
+    struct clock_zone old = zone;
+    int64_t now = 0;
+    /* Without the time the RTC can't be moved: refuse before anything is
+     * saved (the review of K860: it once saved the zone and left the RTC). */
+    int err = delta_minutes != 0 && !time_now(&now) ? -EIO : zone_save(&z);
+    if (err == 0 && delta_minutes != 0) {
         err = rtc_set(now + (int64_t)delta_minutes * 60);
+        if (err != 0 && zone_save(&old) != 0)
+            klog_warn("Clock: the RTC refused the new zone and the old one could not be "
+                      "saved back; the zone file and the clock disagree");
+    }
     if (err == 0) {
         zone = z;
         zone_loaded = true;
-        int saved = zone_save(&z);
-        klog_info("Clock: time zone UTC%c%02d:%02d (%s)%s", z.offset_minutes < 0 ? '-' : '+',
+        klog_info("Clock: time zone UTC%c%02d:%02d (%s)", z.offset_minutes < 0 ? '-' : '+',
                   (z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes) / 60,
-                  (z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes) % 60, z.name,
-                  saved == 0 ? "" : "; not saved");
+                  (z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes) % 60, z.name);
+    } else {
+        klog_warn("Clock: time zone not changed (error %d)", err);
     }
     mutex_unlock(&zone_lock);
     return err;
@@ -390,6 +412,8 @@ int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         struct cred me = process_cred(process_current());
         if (!cred_is_root(&me))
             return -EPERM;
+        if (me.agent != 0)
+            return -EACCES;             /* K860: the clock is the person's (as the diagnostics) */
         int err = rtc_set((int64_t)b);
         if (err == 0)
             klog_info("Clock: set by root (process %ld)", (long)process_pid(process_current()));
@@ -413,6 +437,8 @@ int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         struct cred me = process_cred(process_current());
         if (!cred_is_root(&me))
             return -EPERM;
+        if (me.agent != 0)
+            return -EACCES;             /* K860: the clock is the person's (as the diagnostics) */
         return clock_set_zone(&z);
     }
     default:

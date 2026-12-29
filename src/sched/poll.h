@@ -41,8 +41,9 @@
 uint64_t poll_mask(const void *key);
 
 /* `key` changed state: wake the pollers interested in it. NULL: wake all
- * pollers. Safe in interrupt handlers and while holding any spinlock (it
- * takes only its own, innermost lock). */
+ * pollers. Safe in interrupt handlers and while holding any lock that
+ * ranks above the scheduler's: it takes its own lock, then (to wake)
+ * sched_wait_lock and a run queue's lock - never call it holding those. */
 void poll_notify(const void *key);
 
 /* The current generation (step 1). */
