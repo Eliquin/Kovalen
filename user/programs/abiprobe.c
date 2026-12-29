@@ -265,7 +265,8 @@ static void check_system_and_people(void)
     CHECK(syscall4(SYS_LOG, LOG_WRITE, 9, "x", 1) == -EINVAL);
     /* A '\0' ends the text: nothing after it is read (K889), so text that
      * ends just before a no-access page is taken whole, not -EFAULT. */
-    char *two = memory_map_ex(NULL, 8192, MEMORY_READ | MEMORY_WRITE, 0, -1, 0, NULL);
+    char *two = memory_map_ex(NULL, 8192, MEMORY_READ | MEMORY_WRITE,
+                              MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, NULL);
     CHECK(two != NULL);
     if (two != NULL) {
         CHECK(memory_protect(two + 4096, 4096, MEMORY_NONE) == 0);
