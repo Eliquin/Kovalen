@@ -484,9 +484,22 @@ static void stream_end(struct camera_stream *s)
     mutex_unlock(&cam.lock);
 }
 
+/* Tests: run inside the window a closing stream is in - no reference
+ * left, still `current` - so the race test meets it on every close, not
+ * only when the scheduler happens to (it depended on code layout). */
+static void (*destroy_hook)(void);
+
+void camera_test_set_destroy_hook(void (*hook)(void))
+{
+    __atomic_store_n(&destroy_hook, hook, __ATOMIC_RELEASE);
+}
+
 static void stream_destroy(struct kobject *object)
 {
     struct camera_stream *s = stream_of(object);
+    void (*hook)(void) = __atomic_load_n(&destroy_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL)
+        hook();
     stream_end(s);
     s->dev->ops->put(s->dev);
     kobject_put(&s->sink.shm->object);
