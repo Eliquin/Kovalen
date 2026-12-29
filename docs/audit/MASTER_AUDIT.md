@@ -80,7 +80,7 @@ read are done and its findings have verdicts.
 - [x] 2. src/sync, src/sched
 - [x] 3. src/arch
 - [x] 4. src/boot, src/kernel.c
-- [ ] 5. src/lib
+- [x] 5. src/lib
 - [ ] 6. src/abi
 - [ ] 7. src/proc
 - [ ] 8. src/security, src/session
