@@ -1011,10 +1011,44 @@ static int mode_reserved(void)
     return failures;
 }
 
+/* "porthandle": the kernel test has made this program's next receive of
+ * a handle fail to say which handle it is (K889). The receive must answer
+ * -EFAULT with nothing left behind - the number not taken, the message
+ * still queued with its handle - and the next receive get it all. */
+static int mode_porthandle(void)
+{
+    int port = (int)syscall0(SYS_PORT_CREATE);
+    int shm = (int)syscall1(SYS_SHM_CREATE, 4096);
+    char name[PORT_NAME_MAX];
+    snprintf(name, sizeof name, "abiprobe-ph-%ld", (long)syscall0(SYS_GETPID));
+    CHECK(port >= 0 && shm >= 0 && syscall2(SYS_PORT_PUBLISH, port, name) == 0);
+    int send = (int)syscall1(SYS_PORT_LOOKUP, name);
+    CHECK(send >= 0);
+    /* The lowest free handle number: the one an install takes. */
+    int probe = (int)syscall0(SYS_PORT_CREATE);
+    CHECK(probe >= 0 && syscall1(SYS_HANDLE_CLOSE, probe) == 0);
+    CHECK(SC5(SYS_PORT_SEND, send, "pong", 4, shm, RIGHT_READ) == 0);
+    char buf[16];
+    struct port_message_info info;
+    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == -EFAULT);
+    CHECK(syscall1(SYS_HANDLE_CLOSE, probe) == -EBADF);     /* not left in the table */
+    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == 4);
+    CHECK(memcmp(buf, "pong", 4) == 0 && info.handle == probe);
+    CHECK(SC5(SYS_PORT_RECEIVE, port, buf, sizeof buf, &info, 0) == -ETIMEDOUT);
+    if (info.handle >= 0)
+        CHECK(syscall1(SYS_HANDLE_CLOSE, info.handle) == 0);
+    syscall1(SYS_HANDLE_CLOSE, send);
+    syscall1(SYS_HANDLE_CLOSE, shm);
+    syscall1(SYS_HANDLE_CLOSE, port);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "reserved") == 0)
         return mode_reserved();
+    if (argc > 1 && strcmp(argv[1], "porthandle") == 0)
+        return mode_porthandle();
     /* Processes and time. */
     CHECK(getpid() > 0);
     uint64_t t0 = uptime_ns();

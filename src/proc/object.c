@@ -117,6 +117,24 @@ int handle_get(struct handle_table *table, int h, enum kobject_type type,
     return result;
 }
 
+int handle_take_back(struct handle_table *table, int h, const struct kobject *expected)
+{
+    if (h < 0 || h >= HANDLE_TABLE_SIZE || expected == NULL)
+        return -EBADF;
+    h = (int)spec_index((uint64_t)h, HANDLE_TABLE_SIZE);   /* as in handle_get */
+    uint64_t flags = spin_lock_irqsave(&table->lock);
+    struct kobject *object = table->slots[h].object;
+    if (object == expected) {
+        table->slots[h].object = NULL;
+        table->slots[h].rights = 0;
+    }
+    spin_unlock_irqrestore(&table->lock, flags);
+    if (object != expected)
+        return -EBADF;
+    kobject_put(object);                /* the table's; the caller still holds one */
+    return 0;
+}
+
 int handle_close(struct handle_table *table, int h)
 {
     return handle_close_if(table, h, NULL);

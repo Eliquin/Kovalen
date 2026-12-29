@@ -66,6 +66,7 @@
 #include "mm/pmm.h"
 #include "arch/x86_64/percpu.h"
 #include "lib/panic.h"
+#include "test/ktest.h"
 #include "security/agents.h"
 
 typedef int64_t (*syscall_function)(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -755,6 +756,17 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
     return err;
 }
 
+/* Tests only (K889): the next receive by a program named "abiprobe" that
+ * installs an attached handle fails the info copy after the install, as a
+ * second thread unmapping `info_out` would make it. */
+static bool fail_attached_info_copy;
+
+void port_test_fail_attached_info_copy(bool fail)
+{
+    KASSERT(ktest_is_running());
+    __atomic_store_n(&fail_attached_info_copy, fail, __ATOMIC_RELEASE);
+}
+
 /* SYS_PORT_RECEIVE and SYS_PORT_RECEIVE_WHO: `who` picks the info struct
  * (16 bytes, or 24 with the sender's account and agent). */
 static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t capacity,
@@ -822,7 +834,21 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
         int h = handle_install(&me->handles, message->attached, message->attached_rights);
         if (h >= 0) {
             info.handle = h;
-            copy_to_user((void *)info_out, &info, info_size);
+            bool fail = strcmp(me->name, "abiprobe") == 0 &&
+                        __atomic_exchange_n(&fail_attached_info_copy, false, __ATOMIC_ACQ_REL);
+            if (fail || copy_to_user((void *)info_out, &info, info_size) < 0) {
+                /* The program can't be told its handle (another thread
+                 * unmapped `info_out`): take it back, unseen, and put the
+                 * message back, handle and all - as for a bad buffer
+                 * above (K889: the handle stayed, never told). If the
+                 * program closed the number meanwhile, it had it: the
+                 * message is then delivered as it stands. */
+                if (handle_take_back(&me->handles, h, message->attached) == 0) {
+                    port_message_return(port, message);
+                    kobject_put(object);
+                    return -EFAULT;
+                }
+            }
         }
     }
     int64_t size = message->size;

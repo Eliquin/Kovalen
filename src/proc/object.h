@@ -129,6 +129,13 @@ int  handle_close(struct handle_table *table, int h);
  * which mustn't be closed under it (audit 2). The caller keeps its own
  * reference to `expected` until then, so its address can't be reused. */
 int  handle_close_if(struct handle_table *table, int h, const struct kobject *expected);
+/* Take back a handle just installed, as if it never was (K889): only if
+ * `h` still holds `expected`, and WITHOUT the close callbacks - the object
+ * goes on (a socket stays open, a port's receiver stays) because its
+ * owner, here a port message put back in its queue, still holds it. Drops
+ * the table's reference. 0 or -EBADF (closed or reused meanwhile: then
+ * the program had it, and its close already ran). */
+int  handle_take_back(struct handle_table *table, int h, const struct kobject *expected);
 
 /* A handle number as a system call passed it (64 bits). Anything above
  * INT32_MAX becomes -1 - an invalid handle - instead of being cut down to

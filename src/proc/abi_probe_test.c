@@ -57,6 +57,16 @@ KTEST(abi_v1_reserved_fields_and_unused_arguments_are_refused)
     KCHECK_EQ(run_probe("reserved", &root), 0);
 }
 
+/* K889: a handle PORT_RECEIVE installed but could not tell the program
+ * about is taken back and the message stays queued (abiprobe porthandle). */
+KTEST(port_receive_takes_back_a_handle_it_could_not_report)
+{
+    port_test_fail_attached_info_copy(true);
+    int failed = run_probe("porthandle", NULL);
+    port_test_fail_attached_info_copy(false);
+    KCHECK_EQ(failed, 0);
+}
+
 /*
  * The old-binary check: two programs built from tests/abi-v1/'s pinned
  * sources, which include nothing of today's tree - the numbers, layouts,
