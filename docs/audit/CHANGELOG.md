@@ -696,3 +696,24 @@ Every new host-test case fails with the old tool and passes with the new.
 | 7 nothing proves a person answered | true (design) | K889 |
 | 8 securityk's result not range-checked | true | K889 |
 | 9-13 versioning, lifetime, display filtering, budgets, errno notes | true, low | K889 |
+
+## Debt batch B: arch, sched, sync, mm (wip/debt50-b, 29 December 2026)
+
+Rows K872, K876 (in part), K868 (in part) and K843. Each fix was run with
+its test on 4 and 1 CPUs (QEMU), then taken out again to see the test
+fail ("mutation check"). Not on the Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K872 syscall at the top of user space | syscall_dispatch refuses a call whose return address is USER_SPACE_END | a_system_call_at_the_end_of_user_space_ends_only_its_program | yes |
+| K872 faulting iretq on the user's GS | one iretq into programs (iretq_to_user); GS swapped back, the fault becomes the program's | a_faulting_iretq_into_a_program_becomes_the_programs_fault (bad SS: QEMU lets an iretq to a non-canonical address through) | yes (kernel panic) |
+| K876 boot IST stacks unguarded | vmm_alloc stacks with guard pages, set up after vmm_init | every_cpus_emergency_stacks_have_guard_pages | yes |
+| K876 nested NMI reuses the IST stack | a second NMI stack per CPU, the TSS slot swapped while the first is in use | an_nmi_nested_after_a_fixed_up_fault_gets_a_stack_of_its_own || yes (CPU 0 locked up) |
+| K876 firmware's CR4 bits | FSGSBASE, PCE, PKE, PKS, CET cleared on every CPU | cr4_bits_kovalen_does_not_use_are_off_on_every_cpu | yes |
+| K876 xAPIC IPI written after its timeout | not written; lapic_send_ipi returns false, the shootdown panics with the reason | an_ipi_is_not_written_over_a_busy_icr | yes |
+| K876 stale MSI on a reused vector | a freed vector rests 100 ms | a_freed_vector_is_not_handed_straight_to_the_next_driver | yes |
+| K876 irq_register's check outside its lock | irq_try_register checks and claims under one hold | an_irq_line_is_exclusive_or_shared_never_both, two_drivers_asking_for_one_irq_line_at_once_never_both_get_it | yes, with the old check-then-claim's gap widened (437 of 4000 rounds both won); the bare gap is a few instructions and rarely lost on QEMU |
+| K876 context_switch.asm header | rewritten | - | - |
+| K868 futex_wake_name after reuse | futex keys carry the shared object's serial | a_clear_id_wake_never_reaches_a_stranger_on_a_reused_object | yes |
+| K868 IPIs with need_resched set | no interrupt when the flag was set already; sched_stats.kicks_saved | a_cpu_told_to_switch_is_not_interrupted_again_for_it | yes |
+| K843 batched unmap keeps empty tables | unlinked at the unmap, freed after the flush | vmm_a_batched_unmap_frees_the_tables_it_empties_at_the_flush, vmm_a_batch_full_of_emptied_tables_flushes_early_and_keeps_none | yes |

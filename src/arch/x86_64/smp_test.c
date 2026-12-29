@@ -382,16 +382,17 @@ KTEST(an_ipi_is_not_written_over_a_busy_icr)
         irq_restore(flags);             /* a written IPI arrives now */
         uint64_t arrived = (this_cpu()->ipis_received - before) + ipis_here_after(5000);
         quiet_refusal = !sent && arrived == 0 && lapic_ipi_timeouts() == timeouts + 1;
-        KCHECK(!sent);
         preempt_enable();
+        KCHECK(!sent);                  /* (a failed check returns: preemption on first) */
     }
     KCHECK(quiet_refusal);
     /* And with the ICR free it is sent and arrives. */
     preempt_disable();
     uint64_t before = this_cpu()->ipis_received;
-    KCHECK(lapic_send_ipi(lapic_id(), VECTOR_RESCHEDULE));
-    for (int i = 0; i < 100 && !delivered; i++)
+    bool sent = lapic_send_ipi(lapic_id(), VECTOR_RESCHEDULE);
+    for (int i = 0; i < 100 && sent && !delivered; i++)
         delivered = this_cpu()->ipis_received != before || ipis_here_after(1000) > 0;
     preempt_enable();
+    KCHECK(sent);
     KCHECK(delivered);
 }
