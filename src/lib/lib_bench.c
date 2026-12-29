@@ -251,7 +251,8 @@ KBENCH(lib)
     for (size_t i = 0; i < sizeof key; i++)
         key[i] = (uint8_t)(i * 13 + 1);
     bool had = aes_hardware_test_use(false);
-    aes_xts_init(&xts_keys, key);
+    if (aes_xts_init(&xts_keys, key) != 0)
+        xts_failed = true;
     aes128_init(&aes128_key, key);
     kbench_time(kb, "aes_xts_4k_encrypt_software", bench_xts_encrypt, NULL);
     kbench_time(kb, "aes_xts_4k_decrypt_software", bench_xts_decrypt, NULL);
@@ -260,14 +261,15 @@ KBENCH(lib)
     bool hardware = aes_hardware();
     kbench_value(kb, "aes_ni", "present", hardware ? 1 : 0);
     if (hardware) {
-        aes_xts_init(&xts_keys, key);
+        if (aes_xts_init(&xts_keys, key) != 0)
+            xts_failed = true;
         kbench_time(kb, "aes_xts_4k_encrypt_aesni", bench_xts_encrypt, NULL);
         kbench_time(kb, "aes_xts_4k_decrypt_aesni", bench_xts_decrypt, NULL);
     }
     aes_hardware_test_use(had);
     aes_xts_wipe(&xts_keys);
     if (xts_failed)
-        kbench_fail(kb, "aes_xts refused a 4 KiB unit");
+        kbench_fail(kb, "aes_xts refused its key or a 4 KiB unit");
     secure_zero(&aes128_key, sizeof aes128_key);
     secure_zero(key, sizeof key);
 

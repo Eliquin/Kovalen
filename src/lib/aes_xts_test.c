@@ -6,6 +6,14 @@
  * 2^32 and two sectors in one call, checked by their SHA-256). Each runs
  * in software and, when the processor has AES-NI, with it too.
  *
+ * K887: IEEE 1619-2007 Annex B vectors 11-14 too (the same key and text
+ * as vector 10; data unit numbers 0xffff, 0xffffff, 0xffffffff and
+ * 0xffffffffff: the tweak's higher bytes). Their ciphertexts are checked
+ * by their first 16 bytes and their SHA-256, taken from Botan's copy of
+ * the standard's vectors (src/tests/data/modes/xts.vec, "IEEE 1619-2007
+ * VECTOR 11".."14") and cross-checked with OpenSSL 3.0's AES-256-XTS. Key
+ * halves that are equal are refused (IEEE 1619 5.1).
+ *
  * G8c: the shared bitsliced S-box checked for all 256 bytes against the
  * S-box computed from its definition, in groups of every size; the
  * software path's four-blocks-at-once against block-by-block AES for
@@ -20,6 +28,7 @@
 #include "lib/klog.h"
 #include "mm/kheap.h"
 #include "drivers/timer.h"
+#include "sched/thread.h"
 
 static const uint8_t vector10_key[64] = {
     0x27, 0x18, 0x28, 0x18, 0x28, 0x45, 0x90, 0x45, 0x23, 0x53, 0x60, 0x28,
@@ -88,6 +97,26 @@ static void hex(const uint8_t *bytes, size_t n, char *out)
 /* Every aes_xts_ call of a test returned 0 (each test sets it first). */
 static bool calls_ok;
 
+/* IEEE 1619-2007 vectors 11-14 (see the top). */
+static const struct {
+    uint64_t unit;
+    uint8_t  first[16];
+    const char *sha256;
+} ieee1619_11_to_14[] = {
+    { 0xffffull, { 0x77, 0xa3, 0x12, 0x51, 0x61, 0x8a, 0x15, 0xe6, 0xb9, 0x2d, 0x1d, 0x66,
+                   0xdf, 0xfe, 0x7b, 0x50 },
+      "def4fad29e95dfe1a24b1ad4620f86d7be094cced5b19e0b121aa82d9e6baf98" },
+    { 0xffffffull, { 0xe3, 0x87, 0xaa, 0xa5, 0x8b, 0xa4, 0x83, 0xaf, 0xa7, 0xe8, 0xeb, 0x46,
+                     0x97, 0x78, 0x31, 0x7e },
+      "8bf44861a081dd660d91ce615b5cdfb4d5df9d72c3025c12e67cc0ae097fa5d5" },
+    { 0xffffffffull, { 0xbf, 0x53, 0xd2, 0xda, 0xde, 0x78, 0xe8, 0x22, 0xa4, 0xd9, 0x49, 0xa9,
+                       0xbc, 0x67, 0x66, 0xb0 },
+      "c706140a11affda7402234f5e6331eacbfeb687d8e80d83962691823bb3636f0" },
+    { 0xffffffffffull, { 0x64, 0x49, 0x7e, 0x5a, 0x83, 0x1e, 0x4a, 0x93, 0x2c, 0x09, 0xbe, 0x3e,
+                         0x53, 0x93, 0x37, 0x6d },
+      "afba71abc4e95b186d89a63a5437c1bafcfd1a18ca273970c534aba4f8d05282" },
+};
+
 static void fips197_c3(struct ktest_context *ktest_ctx)
 {
     uint8_t key[32], block[16], back[16];
@@ -118,7 +147,7 @@ static void ieee1619_vector10(struct ktest_context *ktest_ctx)
     }
     for (int i = 0; i < 512; i++)
         plain[i] = (uint8_t)i;
-    aes_xts_init(x, vector10_key);
+    calls_ok = aes_xts_init(x, vector10_key) == 0 && calls_ok;
     calls_ok = aes_xts_encrypt(x, 0xff, 512, 1, plain, data) == 0 && calls_ok;
     bool encrypted = memcmp(data, vector10_cipher, 512) == 0;
     calls_ok = aes_xts_decrypt(x, 0xff, 512, 1, data, data) == 0 && calls_ok;
@@ -129,6 +158,43 @@ static void ieee1619_vector10(struct ktest_context *ktest_ctx)
     kfree(data);
     KCHECK(encrypted);
     KCHECK(decrypted);
+}
+
+static void ieee1619_vectors_11_to_14(struct ktest_context *ktest_ctx)
+{
+    uint8_t *plain = kmalloc(512), *data = kmalloc(512);
+    struct aes_xts *x = kmalloc(sizeof *x);
+    if (plain == NULL || data == NULL || x == NULL) {
+        kfree(plain);
+        kfree(data);
+        kfree(x);
+        KCHECK(false);
+    }
+    for (int i = 0; i < 512; i++)
+        plain[i] = (uint8_t)i;
+    calls_ok = aes_xts_init(x, vector10_key) == 0 && calls_ok;
+    bool all_right = true;
+    for (size_t v = 0; v < sizeof ieee1619_11_to_14 / sizeof ieee1619_11_to_14[0]; v++) {
+        uint8_t digest[32];
+        char text[65];
+        calls_ok = aes_xts_encrypt(x, ieee1619_11_to_14[v].unit, 512, 1, plain, data) == 0 &&
+                   calls_ok;
+        sha256(data, 512, digest);
+        hex(digest, 32, text);
+        bool right = memcmp(data, ieee1619_11_to_14[v].first, 16) == 0 &&
+                     strcmp(text, ieee1619_11_to_14[v].sha256) == 0;
+        calls_ok = aes_xts_decrypt(x, ieee1619_11_to_14[v].unit, 512, 1, data, data) == 0 &&
+                   calls_ok;
+        right = right && memcmp(data, plain, 512) == 0;
+        if (!right)
+            klog_warn("aes_xts test: IEEE 1619 vector %zu is wrong", v + 11);
+        all_right = all_right && right;
+    }
+    aes_xts_wipe(x);
+    kfree(x);
+    kfree(plain);
+    kfree(data);
+    KCHECK(all_right);
 }
 
 static void openssl_sectors(struct ktest_context *ktest_ctx)
@@ -147,7 +213,7 @@ static void openssl_sectors(struct ktest_context *ktest_ctx)
     }
     for (int i = 0; i < 512; i++)
         plain[i] = plain[512 + i] = (uint8_t)(i * 7 + 3);
-    aes_xts_init(x, key);
+    calls_ok = aes_xts_init(x, key) == 0 && calls_ok;
     calls_ok = aes_xts_encrypt(x, 0x123456789aull, 512, 1, plain, data) == 0 && calls_ok;
     sha256(data, 512, digest);
     hex(digest, 32, first);
@@ -176,6 +242,8 @@ KTEST(aes_xts_known_answers_in_software)
     if (!ktest_ctx->failed)
         ieee1619_vector10(ktest_ctx);
     if (!ktest_ctx->failed)
+        ieee1619_vectors_11_to_14(ktest_ctx);
+    if (!ktest_ctx->failed)
         openssl_sectors(ktest_ctx);
     aes_hardware_test_use(was);
     KCHECK(calls_ok);
@@ -193,6 +261,8 @@ KTEST(aes_xts_known_answers_with_aes_ni)
     fips197_c3(ktest_ctx);
     if (!ktest_ctx->failed)
         ieee1619_vector10(ktest_ctx);
+    if (!ktest_ctx->failed)
+        ieee1619_vectors_11_to_14(ktest_ctx);
     if (!ktest_ctx->failed)
         openssl_sectors(ktest_ctx);
     aes_hardware_test_use(was);
@@ -218,7 +288,7 @@ KTEST(aes_xts_software_and_aes_ni_agree)
         plain[i] = (uint8_t)(i ^ (i >> 8));
     calls_ok = true;
     bool was = aes_hardware_test_use(false);
-    aes_xts_init(x, key);
+    calls_ok = aes_xts_init(x, key) == 0 && calls_ok;
     uint64_t start = timer_uptime_ms();
     for (int round = 0; round < 64; round++)
         calls_ok = aes_xts_encrypt(x, 1000, 512, 8, plain, a) == 0 && calls_ok;
@@ -321,7 +391,7 @@ KTEST(aes_xts_four_blocks_at_once_matches_one_at_a_time)
     bool same = true, back = true;
     calls_ok = true;
     if (x != NULL && plain != NULL && fast != NULL && slow != NULL) {
-        aes_xts_init(x, key);
+        calls_ok = aes_xts_init(x, key) == 0 && calls_ok;
         for (size_t blocks = 1; blocks <= 9; blocks++) {
             size_t unit = blocks * 16;
             for (size_t i = 0; i < unit; i++)
@@ -379,7 +449,7 @@ KTEST(aes_xts_refuses_bad_sizes)
         kfree(buffer);
         KCHECK(false);
     }
-    aes_xts_init(x, key);
+    int init = aes_xts_init(x, key);
     memset(buffer, 0x5a, 2048);
     int bad_unit = aes_xts_encrypt(x, 0, 500, 1, buffer, buffer);
     int zero_unit = aes_xts_encrypt(x, 0, 0, 1, buffer, buffer);
@@ -404,4 +474,57 @@ KTEST(aes_xts_refuses_bad_sizes)
     KCHECK(untouched);
     KCHECK_EQ(nothing, 0);
     KCHECK_EQ(last, 0);                 /* the very last unit number is fine */
+    KCHECK_EQ(init, 0);
+}
+
+/* K887: software AES asked for by a test or benchmark is that thread's
+ * choice alone: another thread meanwhile still gets AES-NI when the
+ * processor has it. (Only telling on a processor with AES-NI: KVM, the
+ * Legion, TEST_CPU=max; on QEMU's default one both are software.) */
+static bool other_thread_hardware;
+static int aes_choice_other(void *arg)
+{
+    (void)arg;
+    other_thread_hardware = aes_hardware();
+    return 0;
+}
+
+KTEST(aes_software_choice_is_the_calling_threads_own)
+{
+    bool was = aes_hardware_test_use(true);
+    bool processor_has = aes_hardware();
+    aes_hardware_test_use(false);
+    KCHECK(!aes_hardware());
+    other_thread_hardware = !processor_has;
+    struct thread *t = thread_create("aes choice", aes_choice_other, NULL);
+    KCHECK(t != NULL);
+    if (t != NULL)
+        thread_join(t);
+    KCHECK_EQ(other_thread_hardware, processor_has);
+    aes_hardware_test_use(was);
+    KCHECK_EQ(aes_hardware(), was);
+}
+
+/* K887: IEEE 1619 5.1 - a key whose two halves are equal is refused, and
+ * the context is wiped rather than left half made. */
+KTEST(aes_xts_refuses_equal_key_halves)
+{
+    uint8_t key[AES_XTS_KEY];
+    for (int i = 0; i < AES256_KEY; i++)
+        key[i] = key[AES256_KEY + i] = (uint8_t)(i * 7 + 1);
+    struct aes_xts *x = kmalloc(sizeof *x);
+    KCHECK(x != NULL);
+    memset(x, 0x5a, sizeof *x);
+    int equal = aes_xts_init(x, key);
+    bool wiped = true;
+    for (size_t i = 0; i < sizeof *x; i++)
+        wiped = wiped && ((const uint8_t *)x)[i] == 0;
+    key[AES_XTS_KEY - 1] ^= 1;          /* one bit apart: fine */
+    int differ = aes_xts_init(x, key);
+    aes_xts_wipe(x);
+    kfree(x);
+    secure_zero(key, sizeof key);
+    KCHECK_EQ(equal, -EINVAL);
+    KCHECK(wiped);
+    KCHECK_EQ(differ, 0);
 }

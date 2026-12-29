@@ -33,6 +33,12 @@
  */
 #include "lib/aes.h"
 #include "lib/sha256.h"                 /* secure_zero, constant_time_equal */
+
+/* The software paths' dead frames wiped before they return (K887): the
+ * bitsliced S-box's intermediates are scalars the compiler spills where
+ * no named buffer's wipe reaches. Larger than the deepest software call
+ * chain's frames (checked with objdump when it was set). */
+#define STACK_SCRUB_BYTES 1536
 #include "lib/string.h"
 #ifndef __SSE2__
 /* The kernel (compiled without SSE): AES-NI only between aes_ni_begin and
@@ -382,7 +388,9 @@ static void inv_mix_columns(uint8_t s[16])
     }
 }
 
-static void sw_encrypt(const struct aes128 *aes, uint8_t s[16])
+/* noinline: its frame (and its spills) lies below the caller, which
+ * wipes it with secure_stack_scrub before returning (K887). */
+__attribute__((noinline)) static void sw_encrypt(const struct aes128 *aes, uint8_t s[16])
 {
     add_round_key(s, aes->round_keys[0]);
     for (int round = 1; round <= 10; round++) {
@@ -394,7 +402,9 @@ static void sw_encrypt(const struct aes128 *aes, uint8_t s[16])
     }
 }
 
-static void sw_decrypt(const struct aes128 *aes, uint8_t s[16])
+/* noinline: its frame (and its spills) lies below the caller, which
+ * wipes it with secure_stack_scrub before returning (K887). */
+__attribute__((noinline)) static void sw_decrypt(const struct aes128 *aes, uint8_t s[16])
 {
     add_round_key(s, aes->round_keys[10]);
     for (int round = 9; round >= 0; round--) {
@@ -520,6 +530,7 @@ void aes128_init(struct aes128 *aes, const uint8_t key[AES128_KEY])
         memcpy(aes->dec_keys[i], aes->round_keys[10 - i], AES_BLOCK);
         inv_mix_columns(aes->dec_keys[i]);
     }
+    secure_stack_scrub(STACK_SCRUB_BYTES);  /* the S-box's spills (K887) */
 }
 
 void aes128_encrypt(const struct aes128 *aes, const uint8_t in[AES_BLOCK],
@@ -533,6 +544,8 @@ void aes128_encrypt(const struct aes128 *aes, const uint8_t in[AES_BLOCK],
         sw_encrypt(aes, s);
     memcpy(out, s, 16);
     secure_zero(s, sizeof s);
+    if (!use_hardware())
+        secure_stack_scrub(STACK_SCRUB_BYTES);
 }
 
 void aes128_decrypt(const struct aes128 *aes, const uint8_t in[AES_BLOCK],
@@ -546,6 +559,8 @@ void aes128_decrypt(const struct aes128 *aes, const uint8_t in[AES_BLOCK],
         sw_decrypt(aes, s);
     memcpy(out, s, 16);
     secure_zero(s, sizeof s);
+    if (!use_hardware())
+        secure_stack_scrub(STACK_SCRUB_BYTES);
 }
 
 /* ------------------------------------------------------------- runs -- */
@@ -629,6 +644,7 @@ void aes128_run_encrypt(const struct aes128_run *run, const struct aes128 *aes,
         sw_encrypt(aes, s);
         memcpy(out, s, 16);
         secure_zero(s, sizeof s);
+        secure_stack_scrub(STACK_SCRUB_BYTES);
         return;
     }
     if (out != in)

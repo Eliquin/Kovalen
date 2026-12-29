@@ -59,7 +59,10 @@ void aes256_init(struct aes256 *aes, const uint8_t key[AES256_KEY]);
 void aes256_encrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[16]);
 void aes256_decrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[16]);
 
-void aes_xts_init(struct aes_xts *x, const uint8_t key[AES_XTS_KEY]);
+/* 0, or -EINVAL (and *x wiped) when the key's two halves are equal,
+ * which IEEE 1619 forbids (K887). */
+int aes_xts_init(struct aes_xts *x, const uint8_t key[AES_XTS_KEY])
+    __attribute__((warn_unused_result));
 /* Overwrite the keys. */
 void aes_xts_wipe(struct aes_xts *x);
 

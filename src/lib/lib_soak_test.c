@@ -177,7 +177,8 @@ static bool round_crypto(struct soak_worker *w, uint64_t n)
     for (size_t i = 0; i < sizeof key; i++)
         key[i] = (uint8_t)(i + 1 + (uint8_t)w->id);
     struct aes_xts x;
-    aes_xts_init(&x, key);
+    if (aes_xts_init(&x, key) != 0)
+        return false;
     bool ok = aes_xts_encrypt(&x, n, 512, BUF_SIZE / 512, w->buf, w->other) == 0 &&
               memcmp(w->other, w->buf, BUF_SIZE) != 0 &&
               aes_xts_decrypt(&x, n, 512, BUF_SIZE / 512, w->other, w->back) == 0 &&

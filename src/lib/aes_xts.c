@@ -26,6 +26,16 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/fpu.h"            /* fpu_save_legacy / fpu_restore_legacy */
 #include "sched/preempt.h"
+#include "sched/thread.h"           /* aes_software_only: a thread's choice */
+#include "arch/x86_64/idt.h"            /* in_interrupt */
+#include "lib/panic.h"
+
+/* The software paths' dead frames wiped before they return (K887): the
+ * bitsliced S-box's intermediates and the MixColumns temporaries are
+ * locals the compiler keeps in registers and spills where no named
+ * buffer's wipe reaches. Larger than the deepest software call chain's
+ * frames (checked with objdump when it was set). */
+#define STACK_SCRUB_BYTES 1536
 
 static inline uint8_t xtime(uint8_t a)
 {
@@ -44,7 +54,7 @@ static bool cpu_has_aesni(void)
     return (c >> 25) & 1;
 }
 
-bool aes_hardware(void)
+static bool cpu_aesni(void)
 {
     int h = __atomic_load_n(&hardware, __ATOMIC_RELAXED);
     if (h < 0) {
@@ -54,10 +64,31 @@ bool aes_hardware(void)
     return h == 1;
 }
 
+/*
+ * AES-NI if the processor has it - unless a test or benchmark asked for
+ * software on THIS thread (aes_hardware_test_use). The choice is the
+ * thread's own (K887: it used to switch AES-NI off for the whole kernel
+ * while a benchmark ran, slowing every disk and Wi-Fi user meanwhile).
+ * An interrupt handler runs on whatever thread it interrupted: it never
+ * takes that thread's choice.
+ */
+bool aes_hardware(void)
+{
+    if (!cpu_aesni())
+        return false;
+    if (sched_started() && !in_interrupt()) {
+        const struct thread *t = thread_current();
+        if (t != NULL && t->aes_software_only)
+            return false;
+    }
+    return true;
+}
+
 bool aes_hardware_test_use(bool use)
 {
+    KASSERT(sched_started() && !in_interrupt());
     bool was = aes_hardware();
-    __atomic_store_n(&hardware, use && cpu_has_aesni() ? 1 : 0, __ATOMIC_RELAXED);
+    thread_current()->aes_software_only = !use;
     return was;
 }
 
@@ -210,7 +241,9 @@ static void add_round_key(uint8_t s[16], const uint8_t k[16])
 }
 
 /* `blocks` (1..SW_BLOCKS) blocks at s[0..16*blocks) in place, together. */
-static void sw_encrypt(const struct aes256 *aes, uint8_t *s, unsigned blocks)
+/* noinline: its frame (and its spills) lies below the caller, which
+ * wipes it with secure_stack_scrub before returning (K887). */
+__attribute__((noinline)) static void sw_encrypt(const struct aes256 *aes, uint8_t *s, unsigned blocks)
 {
     size_t n = (size_t)blocks * 16;
     for (unsigned b = 0; b < blocks; b++)
@@ -226,7 +259,9 @@ static void sw_encrypt(const struct aes256 *aes, uint8_t *s, unsigned blocks)
     }
 }
 
-static void sw_decrypt(const struct aes256 *aes, uint8_t *s, unsigned blocks)
+/* noinline: its frame (and its spills) lies below the caller, which
+ * wipes it with secure_stack_scrub before returning (K887). */
+__attribute__((noinline)) static void sw_decrypt(const struct aes256 *aes, uint8_t *s, unsigned blocks)
 {
     size_t n = (size_t)blocks * 16;
     for (unsigned b = 0; b < blocks; b++)
@@ -274,6 +309,7 @@ void aes256_init(struct aes256 *aes, const uint8_t key[AES256_KEY])
         ni_decryption_keys(aes);
     else
         memset(aes->dec, 0, sizeof aes->dec);
+    secure_stack_scrub(STACK_SCRUB_BYTES);  /* the S-box's spills (K887) */
 }
 
 void aes256_encrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[16])
@@ -287,6 +323,7 @@ void aes256_encrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[
         aes_ni_end(&f);
     } else {
         sw_encrypt(aes, s, 1);
+        secure_stack_scrub(STACK_SCRUB_BYTES);
     }
     memcpy(out, s, 16);
     secure_zero(s, sizeof s);
@@ -314,6 +351,7 @@ void aes256_decrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[
             secure_zero(&copy, sizeof copy);
     } else {
         sw_decrypt(aes, s, 1);
+        secure_stack_scrub(STACK_SCRUB_BYTES);
     }
     memcpy(out, s, 16);
     secure_zero(s, sizeof s);
@@ -321,10 +359,18 @@ void aes256_decrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[
 
 /* ---------------------------------------------------------------- XTS -- */
 
-void aes_xts_init(struct aes_xts *x, const uint8_t key[AES_XTS_KEY])
+int aes_xts_init(struct aes_xts *x, const uint8_t key[AES_XTS_KEY])
 {
+    /* IEEE 1619-2018 5.1 / SP 800-38E: the two halves must differ (equal
+     * ones make the tweak the data key's own output, which weakens XTS).
+     * Compared without an early exit: the key is secret (K887). */
+    if (constant_time_equal(key, key + AES256_KEY, AES256_KEY)) {
+        secure_zero(x, sizeof *x);
+        return -EINVAL;
+    }
     aes256_init(&x->data, key);
     aes256_init(&x->tweak, key + AES256_KEY);
+    return 0;
 }
 
 void aes_xts_wipe(struct aes_xts *x)
@@ -547,7 +593,9 @@ static void planes_decrypt(const struct planes_keys *k, uint8_t s[AES_SBOX_LANES
 
 /* One unit in software, SW_BLOCKS blocks at a time: their tweaks first
  * (T, T*a, T*a^2, ...), then the blocks through AES together. */
-static void sw_unit(const struct planes_keys *keys, uint8_t t[16], size_t unit_size,
+/* noinline: its frame (and its spills) lies below the caller, which
+ * wipes it with secure_stack_scrub before returning (K887). */
+__attribute__((noinline)) static void sw_unit(const struct planes_keys *keys, uint8_t t[16], size_t unit_size,
                     const uint8_t *src, uint8_t *dst, bool decrypt)
 {
     uint8_t b[SW_BLOCKS * 16], tw[SW_BLOCKS * 16];
@@ -620,10 +668,12 @@ static int xts(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t
             times_alpha(t);
         }
     }
-    if (hw)
+    if (hw) {
         aes_ni_end(&f);
-    else
+    } else {
         secure_zero(&keys, sizeof keys);
+        secure_stack_scrub(STACK_SCRUB_BYTES);  /* sw_unit's and the S-box's (K887) */
+    }
     secure_zero(t, sizeof t);
     secure_zero(b, sizeof b);
     if (data == &dec_copy)
