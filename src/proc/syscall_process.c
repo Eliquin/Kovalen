@@ -13,6 +13,7 @@
  * poll key.
  */
 #include "proc/syscall_process.h"
+#include "proc/program_log.h"
 #include "proc/process.h"
 #include "proc/syscall_display.h"
 #include "fs/storage.h"
@@ -685,20 +686,24 @@ static int64_t log_op(uint64_t level, uint64_t text, uint64_t length)
     if (level >= sizeof levels / sizeof levels[0] || length == 0 || length > INIT_LOG_LINE_MAX)
         return -EINVAL;
     char line[INIT_LOG_LINE_MAX + 1];
-    if (copy_from_user(line, (const void *)text, length) < 0)
+    long got = copy_text_from_user(line, (const char *)text, length);
+    if (got < 0)
         return -EFAULT;
-    line[length] = '\0';
-    /* One line, printable: a service's output can't forge a second log
-     * entry or move the cursor. A '\0' ends it early. */
-    for (size_t i = 0; i < length; i++) {
-        unsigned char ch = (unsigned char)line[i];
-        if (ch == '\0')
-            break;
-        if (ch < 0x20 || ch == 0x7f)
-            line[i] = '?';
-    }
+    init_log_text(line, (size_t)got);
     klog(levels[level], "%s", line);
     return 0;
+}
+
+size_t init_log_text(char *line, size_t length)
+{
+    /* One line, printable: a service's output can't forge a second log
+     * entry or move the cursor. The same rule as every program's SYS_LOG
+     * line (K889: INIT_LOG let the C1 controls, 0x80-0x9f - which some
+     * terminals read as escape sequences - and malformed UTF-8 through).
+     * A '\0' ends it early. */
+    size_t n = program_log_clean(line, length);
+    line[n] = '\0';
+    return n;
 }
 
 static int64_t boot_options_op(uint64_t out, uint64_t capacity)

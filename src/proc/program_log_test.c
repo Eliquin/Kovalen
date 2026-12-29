@@ -16,6 +16,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "proc/syscall_process.h"
 
 /* ------------------------------------------------------- on their own -- */
 
@@ -73,6 +74,20 @@ KTEST(a_program_log_line_is_one_safe_line)
     KCHECK_STR_EQ(b, "?????");
     KCHECK_EQ(clean(b, sizeof b, "\xe2\x80\x8a\xe2\x81\xa5\xef\xbb\xbe", 9), 9);
     KCHECK_STR_EQ(b, "\xe2\x80\x8a\xe2\x81\xa5\xef\xbb\xbe"); /* U+200A, U+2065, U+FEFE */
+}
+
+/* K889: initk's INIT_LOG lines follow the same rule as every program's:
+ * C1 controls (here CSI, 0x9b, a terminal's escape) and malformed UTF-8
+ * become '?', a '\0' ends the line. */
+KTEST(an_init_log_line_is_one_safe_line_too)
+{
+    char line[64] = "svc \xc2\x9b" "2J\x9b" "0m \xe2\x82\xac \xc0\xaf\n end";
+    size_t n = init_log_text(line, strlen(line));
+    KCHECK_STR_EQ(line, "svc ??2J?0m \xe2\x82\xac ??? end");
+    KCHECK_EQ(n, strlen(line));
+    char cut[16] = "ok\0hidden";
+    KCHECK_EQ(init_log_text(cut, 9), 2);
+    KCHECK_STR_EQ(cut, "ok");
 }
 
 KTEST(the_program_log_bucket_gives_a_burst_then_a_steady_rate)
