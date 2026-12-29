@@ -101,9 +101,16 @@ bool lapic_timer_pending(void);
 void lapic_eoi(void);
 
 /* Send `vector` to the CPU with APIC ID `apic_id` (interrupts may be on
- * or off). An NMI ignores the vector and can't be blocked by `cli`. */
-void lapic_send_ipi(uint32_t apic_id, uint8_t vector);
-void lapic_send_nmi(uint32_t apic_id);
+ * or off). An NMI ignores the vector and can't be blocked by `cli`.
+ * false: not sent - in xAPIC mode the previous IPI never left the ICR
+ * (its "pending" bit stayed set for 2^24 polls); writing over a command
+ * still being sent could garble both (K876), so nothing is written and
+ * the time-out is counted (lapic_ipi_timeouts). */
+bool lapic_send_ipi(uint32_t apic_id, uint8_t vector);
+bool lapic_send_nmi(uint32_t apic_id);
+uint64_t lapic_ipi_timeouts(void);
+/* For the tests: this CPU's ICR reads as still busy (true) or as it is. */
+void lapic_test_icr_busy(bool busy);
 /* Can lapic_id() be read yet (the registers are mapped, or x2APIC)? A
  * panic before that has no local APIC to name its CPU by. */
 bool lapic_ready(void);

@@ -1005,6 +1005,8 @@ void kmain(void)
     STEP(16, "Setting up virtual memory");
     vmm_init();
     boot_log_virtual_memory();
+    /* The boot CPU's emergency stacks, behind guard pages now (K876). */
+    gdt_guard_boot_stacks();
 
     /* The firmware's runtime regions: now a fault in reading them is
      * caught, and memory outside the direct map can be mapped (K139: on

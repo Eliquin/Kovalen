@@ -24,6 +24,7 @@
 #include "proc/terminal.h"
 #include "proc/console_mode.h"     /* SYS_CONSOLE_MODE */
 #include "mm/memory.h"
+#include "mm/vmm.h"                 /* USER_SPACE_END */
 #include "lib/klog.h"
 #include "mm/mem_stats.h"
 #include "proc/uaccess.h"
@@ -943,9 +944,37 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FILE_BENEATH]    = sys_file_beneath,    /* proc/syscall_file.c */
 };
 
+/*
+ * K872: a `syscall` in the last two bytes of user space leaves its return
+ * address in RCX as USER_SPACE_END - not canonical, and an iretq there
+ * faults in ring 0 (idt.c catches that too, as a last net). Such a call
+ * is never run: the program ends as for any other impossible jump. (No
+ * program can get there today - nothing executable is mapped above the
+ * image - but executable mappings, a JIT's, would make it possible.)
+ * Counted for the tests.
+ */
+static uint64_t calls_from_the_edge;
+
+uint64_t syscall_refused_at_the_edge(void)
+{
+    return __atomic_load_n(&calls_from_the_edge, __ATOMIC_RELAXED);
+}
+
+__attribute__((noreturn)) static void syscall_from_the_edge(void)
+{
+    __atomic_add_fetch(&calls_from_the_edge, 1, __ATOMIC_RELAXED);
+    struct process *p = process_current();
+    klog_warn("'%s' (process %ld): a system call at the very end of user space, which "
+              "can't return: ended", p->name, process_pid(p));
+    process_exit(EXIT_SIGNALED(SIGSEGV));
+}
+
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */
 void syscall_dispatch(struct interrupt_frame *frame)
 {
+    /* The return address first (K872, above): one compare. */
+    if (__builtin_expect(frame->rip >= USER_SPACE_END, 0))
+        syscall_from_the_edge();
     uint64_t number = frame->rax;
     int64_t result;
     signal_syscall_enter(frame);        /* which call, for restarting it */

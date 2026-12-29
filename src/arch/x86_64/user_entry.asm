@@ -17,13 +17,18 @@ bits 64
 
 extern syscall_dispatch         ; syscall.c
 extern interrupt_return         ; interrupts.asm: restore registers + iretq
-extern spec_verw_on_return      ; spec.c
-extern verw_selector            ; spec.c
 
 ; Fields of this CPU's struct cpu (percpu.h), reached through GS.
 %define PERCPU_SYSCALL_STACK 8  ; top of the running thread's kernel stack
                                 ; (updated by the scheduler on every switch)
 %define PERCPU_USER_RSP      16 ; scratch: the program's rsp during entry
+
+section .data
+; user_enter's test hook (below): no thread starts at a non-canonical
+; address, so by default it matches none.
+global user_enter_test_bad_ss_at
+align 8
+user_enter_test_bad_ss_at: dq 0xFFFFFFFFFFFFFFFF
 
 section .text
 
@@ -116,51 +121,67 @@ syscall_entry:
 ; selector), and that clears the FS base on Intel CPUs - so the thread's
 ; FS base (its thread-local storage pointer, fs_base) is written AFTER it,
 ; straight into the FS_BASE register (MSR 0xC0000100).
+;
+; The last step is not an iretq of its own: the frame built here is a
+; whole struct interrupt_frame (idt.h), and the jump goes to
+; interrupt_return, which empties the CPU's buffers where needed (spec.c),
+; swaps GS and leaves through iretq_to_user - the one iretq into a
+; program, whose fault is caught (K872: a start address that isn't
+; canonical ends the program instead of faulting in ring 0 on its GS).
 ; -----------------------------------------------------------------------------
 global user_enter
 user_enter:
     cli
-    push USER_DATA_SELECTOR     ; ss
-    push rsi                    ; rsp
-    push 0x202                  ; rflags: interrupts ON (bit 9) + bit 1 (always 1)
-    push USER_CODE_SELECTOR     ; cs
-    push rdi                    ; rip = program entry point
-
-    mov rdi, rdx                ; first argument  (argc)
-    mov rsi, rcx                ; second argument (argv)
-
     mov ax, USER_DATA_SELECTOR
     mov ds, ax
     mov es, ax
     xor eax, eax
     mov fs, ax
+    mov r9, rdx                 ; argc (wrmsr takes edx)
+    mov r10, rcx                ; argv (and ecx)
     mov ecx, 0xC0000100         ; MSR_FS_BASE
     mov rax, r8
     mov rdx, r8
     shr rdx, 32
     wrmsr                       ; FS base = edx:eax
 
-    xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor ebp, ebp
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
-    ; A program's first run: its buffers emptied too, as on every return
-    ; (interrupt_return; spec.c).
-    cmp byte [rel spec_verw_on_return], 0
-    je .no_verw
-    verw [rel verw_selector]
-.no_verw:
-    swapgs
-    iretq
+    ; The tests' way to make this iretq fault (user_return_test.c): a
+    ; thread starting at exactly user_enter_test_bad_ss_at gets the kernel
+    ; code selector as its SS, which iretq refuses with #GP. (A start
+    ; address that isn't canonical faults the same way on Intel CPUs, but
+    ; QEMU's emulator lets that iretq through and faults at the fetch.)
+    mov eax, USER_DATA_SELECTOR
+    cmp rdi, [rel user_enter_test_bad_ss_at]
+    jne .ss_chosen
+    mov eax, 0x08 | 3           ; kernel code, RPL 3: not a stack segment
+.ss_chosen:
+    ; What the CPU would push for an interrupt from ring 3:
+    push rax                    ; ss
+    push rsi                    ; rsp
+    push 0x202                  ; rflags: interrupts ON (bit 9) + bit 1 (always 1)
+    push USER_CODE_SELECTOR     ; cs
+    push rdi                    ; rip = program entry point
+    push 0                      ; error code
+    push 0                      ; vector (not looked at on the way out)
+    ; The registers, in interrupt_common's order. Every one is 0 - the
+    ; program must not see leftovers of kernel data (secrets, kernel
+    ; addresses) - but its two arguments.
+    push 0                      ; rax
+    push 0                      ; rbx
+    push 0                      ; rcx
+    push 0                      ; rdx
+    push r10                    ; rsi: second argument (argv)
+    push r9                     ; rdi: first argument  (argc)
+    push 0                      ; rbp
+    push 0                      ; r8
+    push 0                      ; r9
+    push 0                      ; r10
+    push 0                      ; r11
+    push 0                      ; r12
+    push 0                      ; r13
+    push 0                      ; r14
+    push 0                      ; r15
+    jmp interrupt_return        ; pops them all, swapgs, iretq_to_user
 
 ; -----------------------------------------------------------------------------
 ; Copying to or from user memory. The C wrappers (proc/uaccess.c) check

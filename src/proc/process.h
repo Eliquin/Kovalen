@@ -760,6 +760,10 @@ bool process_last_crash(int64_t pid, char *trace, size_t size);
 struct interrupt_frame;
 void process_return_to_user_check(struct interrupt_frame *frame);
 
+/* System calls made from the last two bytes of user space, which can't
+ * return there and end the program instead (syscall.c, K872). */
+uint64_t syscall_refused_at_the_edge(void);
+
 /* --- threads (SYS_THREAD; see abi/thread.h) --- */
 
 /* Make another thread in `p` (the caller's process) that will start at

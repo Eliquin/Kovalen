@@ -159,7 +159,23 @@ interrupt_common:
     test byte [rsp + 24], 3
     jz .from_kernel
     swapgs
+    jmp .gs_settled
 .from_kernel:
+    ; Ring 0 - but one ring-0 place runs on the PROGRAM's GS: the iretq
+    ; back to a program, after interrupt_return's swapgs. If THAT iretq
+    ; faults (a non-canonical return address, K872), the fault arrives
+    ; here with a kernel CS and the program's GS: take the kernel's, and
+    ; idt.c turns the fault into the program's own (idt_bad_iret_fixups).
+    ; (Linux's error_entry compares the fault RIP with its iretq the same
+    ; way.) rax is the only register used, and given back before the
+    ; frame is built; pop leaves the flags of the compare alone.
+    push rax
+    lea rax, [rel iretq_to_user]
+    cmp [rsp + 24], rax         ; the saved RIP (one word deeper now)
+    pop rax
+    jne .gs_settled
+    swapgs
+.gs_settled:
     ; Both ways join here: nothing below may be guessed before the test
     ; above is settled, or a load through GS could run speculatively with
     ; the wrong GS (SWAPGS speculation, CVE-2019-1125; spec.h).
@@ -226,7 +242,7 @@ interrupt_return:
     ; Back to a user program? Then give it its GS back. (The saved CS is
     ; now at rsp + 8, above the saved rip.)
     test byte [rsp + 8], 3
-    jz .to_kernel
+    jz iretq_to_kernel
     ; Empty the CPU's buffers before a program runs again, where it is
     ; affected by MDS or MMIO stale data (spec.c decides; the registers are
     ; all the program's already, so only flags are touched - and iretq
@@ -236,8 +252,17 @@ interrupt_return:
     verw [rel verw_selector]
 .no_verw:
     swapgs
-.to_kernel:
-    ; Return to the interrupted code. iretq pops rip, cs, rflags, rsp, ss.
+    ; Return to the program. iretq pops rip, cs, rflags, rsp, ss. Every
+    ; return to a program passes this one iretq (user_enter's first jump
+    ; and system calls too), and it runs on the program's GS: a fault on
+    ; it is recognised by its address (interrupt_common, K872). (The
+    ; paranoid exit below returns only to where an NMI found a program
+    ; running - an address the CPU was executing, canonical by nature.)
+global iretq_to_user
+iretq_to_user:
+    iretq
+iretq_to_kernel:
+    ; Return to interrupted kernel code (kernel GS all along).
     iretq
 
 ; -----------------------------------------------------------------------------

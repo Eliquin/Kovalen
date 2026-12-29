@@ -19,6 +19,11 @@
 #include "lib/panic.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
+#include "sched/preempt.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/gdt.h"
+#include "mm/vmm.h"
+#include "lib/kprintf.h"
 
 KTEST(an_nmi_nobody_claims_is_counted_and_let_go)
 {
@@ -60,3 +65,71 @@ KTEST(an_nmi_is_a_hardware_error_only_when_its_cause_is_enabled)
     KCHECK(idt_nmi_reason_is_error(0x40 | 0x04));   /* IOCHK on, SERR's off */
 }
 
+
+/* K876: every CPU's emergency stacks - the boot CPU's too, which began on
+ * stacks in the kernel image - and its second NMI stack lie behind an
+ * unmapped guard page, and the TSS names the guarded ones. */
+static bool guarded(uint64_t top)
+{
+    uintptr_t bottom = (uintptr_t)top - IST_STACK_SIZE;
+    return vmm_query(vmm_kernel_space(), bottom, NULL, NULL) &&
+           vmm_query(vmm_kernel_space(), top - PAGE_SIZE, NULL, NULL) &&
+           !vmm_query(vmm_kernel_space(), bottom - PAGE_SIZE, NULL, NULL) &&
+           vmm_is_guard_page(bottom - PAGE_SIZE);
+}
+
+KTEST(every_cpus_emergency_stacks_have_guard_pages)
+{
+    uint32_t checked = 0;
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || (i != 0 && !c->online))
+            continue;
+        for (int s = 0; s < 3; s++)
+            if (!guarded(c->ist_tops[s]))
+                ktest_fail(ktest_ctx, __FILE__, __LINE__, "CPU %u: IST stack %d (top %#lx) unguarded",
+                           i, s + 1, c->ist_tops[s]);
+        if (!guarded(c->nmi_nested_top))
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "CPU %u: second NMI stack unguarded", i);
+        KCHECK_EQ(c->tss.ist[IST_DOUBLE_FAULT - 1], c->ist_tops[0]);
+        KCHECK_EQ(c->tss.ist[IST_NMI - 1], c->ist_tops[1]);       /* no NMI running */
+        KCHECK_EQ(c->tss.ist[IST_MACHINE_CHECK - 1], c->ist_tops[2]);
+        KCHECK_EQ(c->nmi_depth, 0);
+        checked++;
+    }
+    KCHECK_EQ(checked, cpu_count());
+}
+
+/*
+ * K876: an NMI let in by a fault fixed up inside another NMI's handling
+ * (its iretq unblocks NMIs) runs on the second NMI stack, not on top of
+ * the first one's frame. The test NMI (idt_nmi_nest_test) makes such a
+ * fault, then sends itself an NMI and waits for it: the two frames must
+ * be on the two different stacks, and the machine must go on.
+ */
+static bool on_stack(uintptr_t at, uint64_t top)
+{
+    return at < top && at >= top - IST_STACK_SIZE;
+}
+
+KTEST(an_nmi_nested_after_a_fixed_up_fault_gets_a_stack_of_its_own)
+{
+    KCHECK(lapic_ready());
+    for (int round = 0; round < 3; round++) {
+        uint64_t nested = idt_nested_nmis();
+        preempt_disable();              /* this CPU's stacks, read on this CPU */
+        uintptr_t outer, inner;
+        idt_nmi_nest_test(&outer, &inner);
+        struct cpu *c = this_cpu();
+        uint64_t first = c->ist_tops[1], second = c->nmi_nested_top;
+        uint64_t slot = c->tss.ist[IST_NMI - 1];
+        preempt_enable();
+        if (inner == outer)
+            kprintf("[the nested NMI's frame overwrote the first one's at %#lx] ", outer);
+        KCHECK(outer != 0 && inner != 0);
+        KCHECK(on_stack(outer, first));
+        KCHECK(on_stack(inner, second));
+        KCHECK_EQ(slot, first);         /* put back when the NMI ended */
+        KCHECK(idt_nested_nmis() >= nested + 1);
+    }
+}

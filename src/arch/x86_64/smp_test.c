@@ -19,6 +19,9 @@
 #include "drivers/timer.h"
 #include "mm/vmm.h"
 #include "test/ktest.h"
+#include "arch/x86_64/lapic.h"
+#include "arch/x86_64/vectors.h"
+#include "lib/kprintf.h"
 
 /* How many CPUs schedule threads right now. */
 static uint32_t online_cpus(void)
@@ -339,4 +342,56 @@ KTEST(smp_kick_reaches_every_cpu_the_boot_cpu_too)
     }
     KCHECK(all);
     KCHECK(cpu_at(0)->online);
+}
+
+/*
+ * K876: in xAPIC mode an IPI waits for the previous one to leave the ICR
+ * (its "pending" bit). If it never does, the old code wrote the ICR all
+ * the same after its time-out, over a command still being sent. Now
+ * nothing is written: the send says false and the time-out is counted.
+ * The test makes this CPU's ICR look busy, sends itself a reschedule
+ * interrupt (which must NOT arrive), then sends one with the ICR free
+ * (which must). Another CPU may kick this one in the moment the test
+ * waits, so a round with an unexplained interrupt is tried again; the
+ * old code delivered the refused one in every round.
+ */
+static uint64_t ipis_here_after(uint32_t wait_us)
+{
+    uint64_t before = this_cpu()->ipis_received;
+    uint64_t end = timer_uptime_ns() + wait_us * 1000ull;
+    while (timer_uptime_ns() < end)
+        cpu_relax();
+    return this_cpu()->ipis_received - before;
+}
+
+KTEST(an_ipi_is_not_written_over_a_busy_icr)
+{
+    if (lapic_x2apic_mode()) {
+        kprintf("(x2APIC: the ICR has no busy bit) ");
+        return;
+    }
+    bool quiet_refusal = false, delivered = false;
+    for (int round = 0; round < 5 && !quiet_refusal; round++) {
+        preempt_disable();              /* this CPU throughout */
+        uint64_t timeouts = lapic_ipi_timeouts();
+        uint64_t flags = irq_save();
+        uint64_t before = this_cpu()->ipis_received;
+        lapic_test_icr_busy(true);
+        bool sent = lapic_send_ipi(lapic_id(), VECTOR_RESCHEDULE);
+        lapic_test_icr_busy(false);
+        irq_restore(flags);             /* a written IPI arrives now */
+        uint64_t arrived = (this_cpu()->ipis_received - before) + ipis_here_after(5000);
+        quiet_refusal = !sent && arrived == 0 && lapic_ipi_timeouts() == timeouts + 1;
+        KCHECK(!sent);
+        preempt_enable();
+    }
+    KCHECK(quiet_refusal);
+    /* And with the ICR free it is sent and arrives. */
+    preempt_disable();
+    uint64_t before = this_cpu()->ipis_received;
+    KCHECK(lapic_send_ipi(lapic_id(), VECTOR_RESCHEDULE));
+    for (int i = 0; i < 100 && !delivered; i++)
+        delivered = this_cpu()->ipis_received != before || ipis_here_after(1000) > 0;
+    preempt_enable();
+    KCHECK(delivered);
 }

@@ -54,9 +54,17 @@ void idt_load(void);
 /*
  * Ask for `handler` to be called whenever hardware IRQ number `irq` fires.
  * Each IRQ can have only one handler. The handler runs with interrupts
- * disabled and must be quick.
+ * disabled and must be quick. irq_register stops the kernel if the line
+ * is taken (two drivers fighting over a line is a configuration bug);
+ * irq_try_register returns -EBUSY instead (an exclusive handler, or any
+ * shared one, is there). The check and the claim are one step under the
+ * handlers' lock (K876: a shared registration in between used to slip
+ * through). irq_unregister removes it again and masks the line; when it
+ * returns, no CPU is inside the handler any more.
  */
 void irq_register(int irq, irq_handler_t handler);
+int  irq_try_register(int irq, irq_handler_t handler);
+void irq_unregister(int irq, irq_handler_t handler);
 
 /*
  * SHARED interrupt lines. PCI devices often share one IRQ line: when it
@@ -86,6 +94,16 @@ bool in_interrupt(void);
 uint64_t idt_unclaimed_nmis(void);
 /* How many of them came while a program ran (the paranoid return to it). */
 uint64_t idt_user_nmis(void);
+/* How many returns to a program faulted on their iretq and became the
+ * program's own fault (K872: a return address that isn't canonical). */
+uint64_t idt_bad_iret_fixups(void);
+/* How many NMIs came in the middle of another's handling and were only
+ * counted (idt.c, NESTED NMIS; K876). */
+uint64_t idt_nested_nmis(void);
+/* For the tests: an NMI to this CPU whose handling makes a fixed-up fault
+ * and sends itself another NMI; the addresses of the first one's frame
+ * and the nested one's (0: it never came). */
+void idt_nmi_nest_test(uintptr_t *outer, uintptr_t *inner);
 /* Does port 0x61's value name a hardware error as an NMI's cause (SERR or
  * IOCHK, each only while its NMI is enabled)? */
 bool idt_nmi_reason_is_error(uint8_t reason);

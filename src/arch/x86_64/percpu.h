@@ -89,6 +89,13 @@ struct cpu {
     uint8_t           *boot_stack;
     size_t             boot_stack_pages;
     uint64_t           ist_tops[3];
+    /* A second NMI stack (K876): while an NMI is handled, the TSS's NMI
+     * slot names this one, so an NMI that comes in the middle - a fault
+     * fixed up inside the first one ends with iretq, which lets NMIs in
+     * again - doesn't land on the first one's frame (idt.c, NESTED NMIS).
+     * nmi_depth: NMIs being handled on this CPU now (only it writes). */
+    uint64_t           nmi_nested_top;
+    uint32_t           nmi_depth;
 
     /* Start-up hand-shake (smp.c). */
     volatile bool      parked;          /* reached the kernel, waiting         */

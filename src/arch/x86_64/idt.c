@@ -82,6 +82,9 @@ static struct {
     void                *context;
 } shared_handlers[16][SHARED_PER_LINE];
 static uint32_t unclaimed_streak[16];
+/* CPUs inside a line's exclusive handler now (it runs outside the lock):
+ * irq_unregister waits for 0. */
+static uint32_t exclusive_running[16];
 
 /* Registering, unregistering and running the handlers of a line can
  * happen on different CPUs at once (the PIC's interrupts arrive on the
@@ -235,18 +238,43 @@ void idt_irq_counts(uint64_t counts[16], uint64_t *spurious, uint32_t *handled_m
     *handled_mask = mask;
 }
 
-void irq_register(int irq, irq_handler_t handler)
+int irq_try_register(int irq, irq_handler_t handler)
 {
     KASSERT(irq >= 0 && irq < 16);
     KASSERT(handler != NULL);
-    /* Two drivers fighting over one IRQ line is a configuration bug. */
-    KASSERT(irq_handlers[irq] == NULL);
-    for (int i = 0; i < SHARED_PER_LINE; i++)
-        KASSERT(shared_handlers[irq][i].handler == NULL);
-
+    /* Looked at and taken in one hold of the lock: irq_register_shared
+     * checks the exclusive slot under it too, so of two at once exactly
+     * one wins (K876). */
     uint64_t flags = spin_lock_irqsave(&handlers_lock);
-    irq_handlers[irq] = handler;
+    bool available = irq_handlers[irq] == NULL;
+    for (int i = 0; i < SHARED_PER_LINE; i++)
+        available = available && shared_handlers[irq][i].handler == NULL;
+    if (available)
+        irq_handlers[irq] = handler;
     spin_unlock_irqrestore(&handlers_lock, flags);
+    return available ? 0 : -EBUSY;
+}
+
+void irq_register(int irq, irq_handler_t handler)
+{
+    /* Two drivers fighting over one IRQ line is a configuration bug. */
+    if (irq_try_register(irq, handler) != 0)
+        panic("IRQ %d: a second driver asked for a line that is taken", irq);
+}
+
+void irq_unregister(int irq, irq_handler_t handler)
+{
+    KASSERT(irq >= 0 && irq < 16);
+    KASSERT(!in_interrupt());
+    uint64_t flags = spin_lock_irqsave(&handlers_lock);
+    KASSERT(irq_handlers[irq] == handler);
+    irq_handlers[irq] = NULL;
+    pic_mask(irq);
+    spin_unlock_irqrestore(&handlers_lock, flags);
+    /* A CPU that read the handler before it was cleared may still be in
+     * it (it runs outside the lock): wait until it is out. */
+    while (__atomic_load_n(&exclusive_running[irq], __ATOMIC_ACQUIRE) != 0)
+        cpu_relax();
 }
 
 int irq_register_shared(int irq, shared_irq_handler_t handler, void *context)
@@ -496,16 +524,57 @@ static bool nmi_unclaimed_is_harmless(void)
 }
 
 
+/*
+ * K872: the iretq back to a program faulted (interrupts.asm,
+ * iretq_to_user). It can: a return address outside the canonical lower
+ * half is a #GP on the iretq itself, in ring 0, with the program's GS
+ * already loaded (interrupt_common took the kernel's back). The program
+ * is at fault, not the kernel, so the fault becomes the program's: the
+ * iretq's own frame - still on this stack, where the fault's saved RSP
+ * points - replaces the hardware part of this one, whose registers are
+ * already the program's (interrupt_return had popped them). From here it
+ * is an ordinary fault in ring 3 at that address: a SIGSEGV handler, or
+ * the program ends. (Linux's fixup_bad_iret does the same.) Nothing makes
+ * such a return address today: a system call refuses to return to one
+ * (syscall_dispatch), a signal handler's or restored context's is checked
+ * (signal.c), a thread's start too (syscall_thread.c); this is the net
+ * under all of them.
+ */
+extern const char iretq_to_user[];      /* interrupts.asm */
+static uint64_t bad_iret_fixups;
+
+uint64_t idt_bad_iret_fixups(void)
+{
+    return __atomic_load_n(&bad_iret_fixups, __ATOMIC_RELAXED);
+}
+
+static void bad_iret_becomes_the_programs(struct interrupt_frame *frame)
+{
+    const uint64_t *iret = (const uint64_t *)frame->rsp;   /* rip cs rflags rsp ss */
+    frame->rip = iret[0];
+    frame->cs = iret[1];
+    frame->rflags = iret[2];
+    frame->rsp = iret[3];
+    frame->ss = iret[4];
+    KASSERT((frame->cs & 3) == 3);
+    /* The selectors are the kernel's own, never the program's: the right
+     * ones from here on, so a later return (to a crash handler of the
+     * program's) can't fault on them again. */
+    frame->cs = USER_CODE_SELECTOR;
+    frame->ss = USER_DATA_SELECTOR;
+    __atomic_add_fetch(&bad_iret_fixups, 1, __ATOMIC_RELAXED);
+}
 
 /*
- * Called from interrupts.asm for EVERY interrupt.
- * Interrupts are switched off while we are in here (interrupt gate, see
- * above), so we do not have to worry about being interrupted again.
+ * Every interrupt but the NMI (and the NMI's own handling, through
+ * handle_nmi below). Interrupts are switched off while we are in here
+ * (interrupt gate, see above), so we do not have to worry about being
+ * interrupted again.
  */
 _Static_assert(sizeof(struct interrupt_frame) % 16 == 0,
                "the interrupt frame keeps the stack 16-aligned for C");
 
-void interrupt_handler(struct interrupt_frame *frame)
+static void handle_interrupt(struct interrupt_frame *frame)
 {
     /* FIRST: a CPU woken from a lazy sleep forgets the translations that
      * changed meanwhile, before this handler touches anything that may
@@ -520,6 +589,17 @@ void interrupt_handler(struct interrupt_frame *frame)
     KASSERT(((uintptr_t)frame & 15) == 0);
 
     uint64_t n = frame->vector;
+
+    /* The iretq back to a program faulted (K872, above). Only the
+     * ordinary entry looks for it (interrupt_common): the paranoid
+     * vectors arrive with GS as it was, and an NMI just before that
+     * iretq is a normal NMI. Ordinary interrupts are off there. */
+    if ((frame->cs & 3) == 0 && frame->rip == (uint64_t)iretq_to_user &&
+        n != EXCEPTION_NMI && n != EXCEPTION_DOUBLE_FAULT && n != EXCEPTION_MACHINE_CHECK) {
+        if (n >= 32)
+            panic("interrupt %lu with interrupts on at the return to a program", n);
+        bad_iret_becomes_the_programs(frame);
+    }
 
     if (n < 32) {
         /* A panic on another CPU stops this one with an NMI (smp.c): halt
@@ -644,11 +724,15 @@ void interrupt_handler(struct interrupt_frame *frame)
         irq_handler_t handler = irq_handlers[irq];
         if (handler == NULL)
             dispatch_shared(irq);
+        else
+            __atomic_add_fetch(&exclusive_running[irq], 1, __ATOMIC_ACQUIRE);
         raw_spin_unlock(&handlers_lock);
-        /* An exclusive handler is never unregistered, so it runs outside
-         * the lock (it may take others, e.g. the scheduler's). */
-        if (handler != NULL)
+        /* An exclusive handler runs outside the lock (it may take others,
+         * e.g. the scheduler's); irq_unregister waits for it to finish. */
+        if (handler != NULL) {
             handler(frame);
+            __atomic_sub_fetch(&exclusive_running[irq], 1, __ATOMIC_RELEASE);
+        }
 
         /* Tell the interrupt controller we are done (see pic.c). This
          * must happen BEFORE a possible thread switch below: the other
@@ -712,4 +796,110 @@ void interrupt_handler(struct interrupt_frame *frame)
     /* Only the vectors of vectors.h have entries, so this can't happen
      * unless the IDT or the assembly stubs are broken. */
     panic("interrupt with impossible vector %lu", n);
+}
+
+/*
+ * NESTED NMIS (K876). The CPU takes no new NMI until the handler of the
+ * current one ends with iretq - but ANY iretq counts: a fault fixed up
+ * inside the NMI's handling (a probe while a panic report is printed, a
+ * code byte that can't be read) returns with iretq too, and from then on
+ * the next NMI - the HPET watchdog's, once a second - is let in. Its
+ * stack is the TSS's NMI slot, the same top the first NMI started from:
+ * its frame would land on the first one's frames, and the report being
+ * printed returns into garbage.
+ *
+ * So while an NMI is handled, the slot names this CPU's second NMI stack
+ * (percpu.h nmi_nested_top). An NMI that comes in the middle runs there
+ * and does only what needs no fixup: during a panic it halts this CPU or
+ * returns (as the first one would), otherwise it is counted and let go
+ * (idt_nested_nmis). It ends with iretq before a third can come, so the
+ * second stack is free again for the next. (Linux solves the same with a
+ * copy of the frame and a "nested" flag on the NMI stack; one more stack
+ * per CPU is simpler here.)
+ */
+static uint64_t nested_nmis;
+
+uint64_t idt_nested_nmis(void)
+{
+    return __atomic_load_n(&nested_nmis, __ATOMIC_RELAXED);
+}
+
+/* The test of the above (idt_nmi_nest_test): armed for one CPU, its NMI
+ * makes a fixed-up fault and sends itself a second NMI; both frames'
+ * addresses are noted. 0: not armed; else the CPU's index + 1. */
+static uint32_t nest_test_cpu;
+static uintptr_t nest_outer, nest_inner;
+
+static void nested_nmi(struct interrupt_frame *frame)
+{
+    if (panic_in_progress()) {
+        if (panic_here())
+            return;
+        cpu_halt_forever();
+    }
+    __atomic_add_fetch(&nested_nmis, 1, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&nest_outer, __ATOMIC_ACQUIRE) != 0)
+        __atomic_store_n(&nest_inner, (uintptr_t)frame, __ATOMIC_RELEASE);
+}
+
+/* The armed test's first NMI: a fault fixed up (iretq: NMIs are let in
+ * again), then an NMI to itself, which arrives nested; wait for it. */
+static bool nest_test_outer(struct interrupt_frame *frame)
+{
+    uint32_t me = this_cpu_index() + 1;
+    if (__atomic_load_n(&nest_test_cpu, __ATOMIC_ACQUIRE) != me)
+        return false;
+    __atomic_store_n(&nest_test_cpu, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&nest_outer, (uintptr_t)frame, __ATOMIC_RELEASE);
+    uint64_t ignored;
+    (void)probe_read_u64((const void *)USER_SPACE_END, &ignored);   /* #GP, fixed up */
+    lapic_send_nmi(lapic_id());
+    for (uint64_t spins = 0; spins < (1ull << 26) &&
+                             __atomic_load_n(&nest_inner, __ATOMIC_ACQUIRE) == 0; spins++)
+        cpu_relax();
+    return true;
+}
+
+static void handle_nmi(struct interrupt_frame *frame)
+{
+    /* GS is the kernel's here: interrupt_paranoid made sure. Only this
+     * CPU writes its depth and its TSS slot, and the CPU reads the slot
+     * in program order with its own stores when the next NMI comes. */
+    struct cpu *c = this_cpu();
+    if (++c->nmi_depth > 1) {
+        nested_nmi(frame);
+        c->nmi_depth--;
+        return;
+    }
+    c->tss.ist[IST_NMI - 1] = c->nmi_nested_top;
+    if (!nest_test_outer(frame))
+        handle_interrupt(frame);
+    c->tss.ist[IST_NMI - 1] = c->ist_tops[1];
+    c->nmi_depth--;
+}
+
+void idt_nmi_nest_test(uintptr_t *outer, uintptr_t *inner)
+{
+    __atomic_store_n(&nest_outer, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&nest_inner, 0, __ATOMIC_RELAXED);
+    uint64_t flags = irq_save();        /* stay on this CPU */
+    __atomic_store_n(&nest_test_cpu, this_cpu_index() + 1, __ATOMIC_RELEASE);
+    lapic_send_nmi(lapic_id());
+    for (uint64_t spins = 0; spins < (1ull << 26) &&
+                             __atomic_load_n(&nest_outer, __ATOMIC_ACQUIRE) == 0; spins++)
+        cpu_relax();
+    __atomic_store_n(&nest_test_cpu, 0, __ATOMIC_RELAXED);
+    irq_restore(flags);
+    *outer = __atomic_load_n(&nest_outer, __ATOMIC_ACQUIRE);
+    *inner = __atomic_load_n(&nest_inner, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&nest_outer, 0, __ATOMIC_RELEASE);
+}
+
+/* Called from interrupts.asm for EVERY interrupt. */
+void interrupt_handler(struct interrupt_frame *frame)
+{
+    if (frame->vector == EXCEPTION_NMI)
+        handle_nmi(frame);
+    else
+        handle_interrupt(frame);
 }

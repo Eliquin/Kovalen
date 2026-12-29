@@ -63,18 +63,24 @@
 #include "arch/x86_64/cpu.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "lib/klog.h"
+#include "mm/vmm.h"
 
 /* ------------------------------------------------------------- the TSS -- */
 
 STATIC_ASSERT(sizeof(struct tss) == 104, "the CPU requires a 104-byte TSS");
 
-/* The BOOT CPU's emergency stacks. (The other CPUs get theirs from
- * vmm_alloc, with guard pages, when they are started: see smp.c.) 16 KiB
- * each is plenty for printing an error report; 16-byte alignment is
- * required by the calling convention. */
+/* The BOOT CPU's first emergency stacks, in the kernel image: the GDT
+ * and TSS are loaded before any memory allocator exists. Nothing guards
+ * their ends, so as soon as vmm_alloc works the boot CPU moves to stacks
+ * behind guard pages like every other CPU's (gdt_guard_boot_stacks, K876);
+ * these stay only if that allocation fails. 16 KiB each is plenty for
+ * printing an error report; 16-byte alignment is required by the calling
+ * convention. The fourth is the second NMI stack (percpu.h). */
 static uint8_t double_fault_stack[IST_STACK_SIZE]  __attribute__((aligned(16)));
 static uint8_t nmi_stack[IST_STACK_SIZE]           __attribute__((aligned(16)));
 static uint8_t machine_check_stack[IST_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t nmi_nested_stack[IST_STACK_SIZE]    __attribute__((aligned(16)));
 
 /* ------------------------------------------------------------- the GDT -- */
 
@@ -207,10 +213,40 @@ void gdt_init_cpu(struct cpu *c, const uint64_t ist_tops[3])
 
 void gdt_init(void)
 {
-    const uint64_t ist_tops[3] = {
-        (uint64_t)(double_fault_stack + IST_STACK_SIZE),
-        (uint64_t)(nmi_stack + IST_STACK_SIZE),
-        (uint64_t)(machine_check_stack + IST_STACK_SIZE),
-    };
-    gdt_init_cpu(&boot_cpu, ist_tops);
+    boot_cpu.ist_tops[0] = (uint64_t)(double_fault_stack + IST_STACK_SIZE);
+    boot_cpu.ist_tops[1] = (uint64_t)(nmi_stack + IST_STACK_SIZE);
+    boot_cpu.ist_tops[2] = (uint64_t)(machine_check_stack + IST_STACK_SIZE);
+    boot_cpu.nmi_nested_top = (uint64_t)(nmi_nested_stack + IST_STACK_SIZE);
+    gdt_init_cpu(&boot_cpu, boot_cpu.ist_tops);
+}
+
+uint8_t *gdt_alloc_ist_stack(void)
+{
+    return vmm_alloc(IST_STACK_SIZE / PAGE_SIZE, VMM_WRITE);
+}
+
+void gdt_guard_boot_stacks(void)
+{
+    uint8_t *stacks[4];
+    for (int i = 0; i < 4; i++) {
+        stacks[i] = gdt_alloc_ist_stack();
+        if (stacks[i] == NULL) {
+            for (int j = 0; j < i; j++)
+                vmm_free(stacks[j], IST_STACK_SIZE / PAGE_SIZE);
+            klog_warn("boot CPU: no memory for guarded emergency stacks; "
+                      "it keeps the unguarded ones in the kernel image");
+            return;
+        }
+    }
+    /* The CPU reads a slot when the interrupt comes, so each switch is one
+     * store. Interrupts are off meanwhile, and no NMI source is armed this
+     * early in the boot. */
+    uint64_t flags = irq_save();
+    for (int i = 0; i < 3; i++)
+        boot_cpu.ist_tops[i] = (uint64_t)(stacks[i] + IST_STACK_SIZE);
+    boot_cpu.nmi_nested_top = (uint64_t)(stacks[3] + IST_STACK_SIZE);
+    boot_cpu.tss.ist[IST_DOUBLE_FAULT - 1]  = boot_cpu.ist_tops[0];
+    boot_cpu.tss.ist[IST_NMI - 1]           = boot_cpu.ist_tops[1];
+    boot_cpu.tss.ist[IST_MACHINE_CHECK - 1] = boot_cpu.ist_tops[2];
+    irq_restore(flags);
 }
