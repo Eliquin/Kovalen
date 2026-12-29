@@ -394,5 +394,36 @@ Related tests on 1 and 4 CPUs, twice each: 50/50 and 52/52.
 | TSC-deadline and EOI WRMSRs also unfenced | true, no data handed over | noted (K876) |
 | Tests: the owner rule only, not idt.c's call | true | stated; a panic can't run in a KTEST |
 
-After the fixes: the related tests on 1 and 4 CPUs, twice each, 48/48.
+After the fixes: the related tests on 1 CPU, twice, 48/48. (Correction, 29 December 2026: the run called "4 CPUs" had TEST_SMP=1, which is one CPU - TEST_SMP is a count. Rerun on 4 CPUs with the panic tests added: 58/58.)
 
+## K870: the speculation protections (wip/audit-arch, 29 December 2026)
+
+Owner, 29 December 2026: SPEC_CTRL (0x48) and PRED_CMD (0x49) may be written, with their cost measured.
+
+| What | Where | Test (mutation) |
+|---|---|---|
+| The decision rule from CPUID 7, ARCH_CAPABILITIES, AMD's leaf, SMT, GDS | spec.c spec_decide | speculation_protections_follow_what_the_cpu_says (VERW on MD_CLEAR with MDS_NO: caught; eIBRS without IBRS_ALL: caught) |
+| Enhanced IBRS on every CPU, read back | spec.c apply_here | speculation_protections_are_on_as_decided (checks each CPU) |
+| IBPB on a change of account or agent | spec.c spec_domain_step | an_ibpb_comes_only_when_the_account_or_agent_changes (IBPB on every switch: caught) |
+| VERW on interrupt_return and user_enter | interrupts.asm, user_entry.asm | programs_run_with_verw_on_every_return (ud2 in its place: caught) |
+| VERW on the NMI (paranoid) return to a program | interrupts.asm | an_nmi_in_a_program_returns_through_verw, 4 CPUs (ud2: caught) |
+| lfence after the conditional swapgs | interrupts.asm | none possible in QEMU (no speculation to observe) |
+| spec_index on the syscall table, handle tables, agent gate | syscall.c, object.c | a_table_index_is_masked_past_the_end (wrong mask: caught) |
+| The report for programs | abi/hwinfo.h, cpu_sensors.c | static assert that the flags agree |
+
+Cost (tools/bench_ab.sh, 5 alternated boots each, proc_syscall, arch_irq, sched_switch): 0 better, 0 worse, 19 the same within the noise. Under QEMU only the fence and the masks run; IBRS, IBPB and VERW need the Legion's numbers (K870).
+
+### Fresh review of K870 (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| F1 the paranoid (NMI) return to a program has no VERW | true | VERW added; counted; test with NMIs to busy programs; mutation caught |
+| F2 VERW on MD_CLEAR with MDS_NO clears nothing for MMIO; MMIO alone needs no clear on return | true (Intel: FB_CLEAR; Linux clears for MMIO alone only on VM entry) | VERW for MDS or TAA with MD_CLEAR; SPEC_GAP_CLEAR without it; the Legion's class needs none |
+| F3 "Enhanced IBRS on" overclaims: Branch History Injection; GDS, TAA unreported | true | SPEC_GAP_BHI, SPEC_GAP_GDS reported; TAA in the rule; the BHI clear sequence open (K870) |
+| F4 Hyper-Threading: sibling not covered, not reported | true | SPEC_GAP_SMT (CPUID 0xB); STIBP open (K870) |
+| F5 edge cases: TAA, FB_CLEAR, AMD, no allow-list, idle | TAA and AMD true, fixed; the rest true but harmless | written in spec.c |
+| F6 the handle table's lookup is not masked | true | spec_index in handle_get and handle_close_if; the agent gate gets the masked number |
+| F7 no spec_index test; one CPU checked; the IBPB test leaves a fake domain | true | tests added; each CPU's SPEC_CTRL read back; the real domain put back |
+| F8 the flags stay writable after boot; the test hook ships | true, low | open (K870) |
+
+After the fixes: the speculation, NMI, handle, signal and system call tests, twice, 42/42 on 1 CPU and 48/48 on 4 CPUs.
