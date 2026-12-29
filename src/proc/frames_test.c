@@ -340,6 +340,20 @@ KTEST(desktop_tells_a_busy_watcher_to_list_again)
     KCHECK(!screen_console_detached());
 }
 
+/* A title the desktop's full queue refused is sent again by the wm
+ * library, not lost (the Video Player's title, its hidden pointer). */
+KTEST(a_title_the_busy_desktop_refused_still_arrives)
+{
+    if (screen_width() == 0)
+        return;
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    int r = run_wmtest("title-kept", 60000);
+    stop_desktop(desktop);
+    KCHECK_EQ(r, 0);
+    KCHECK(!screen_console_detached());
+}
+
 /* The same programs, twice more: the second round must leave the kernel
  * exactly as the first did (the first warms the caches). 0, or which
  * part failed; the desktop is always stopped. */
