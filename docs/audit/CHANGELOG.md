@@ -466,3 +466,31 @@ Cost (tools/bench_ab.sh, 5 alternated boots, mm_compressed and mm_fault): 2 bett
 | 9 Header comments misplaced | true | fixed |
 
 After the fixes: mm tests 132/132 twice on 1 CPU; compressed, cold, reclaim and camera race 40/40 twice on 4 CPUs.
+
+## Helium-848 merged; the outside reviews of src/arch and src/sync (29 December 2026)
+
+Helium-848 (wip/audit-arch at 8a8395a) went to `Development` after the
+kernel parts passed on it: plain 1759/1759, IOMMU 724/724, no-AML
+311/311, C# 20/20 (every other part had passed on d45713c). The owner
+got the signed release ISO of 13e46ee (sbverify: signature OK).
+
+### Outside review of src/arch (K878)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 interrupt_common and the paranoid path call C without realigning RSP | wrong | in 64-bit mode the CPU aligns RSP to 16 before the frame (SDM vol. 3, 6.14.2); every entry pushes 22 qwords. Now asserted in interrupt_handler, frame size checked statically |
+| 2 Every CPU applies the boot CPU's XCR0 without checking it can | true | fpu_check_this_cpu before each further CPU's FPU set-up; a CPU that can't is left out, the log says why; test on the pure rule; mutations caught |
+| Qualification campaign (interrupt storms, CPU start, TLB under pressure, TSC, FPU across migration) | agreed | K880 |
+| "i5-10500H" | not checked | the owner's machine is the Legion 5 15IMH6 |
+
+### Outside review of src/sync (K879)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 rwsem's reader count has no overflow guard | true but harmless | bounded by THREADS_MAX_TOTAL; checked now (KASSERT in add_reader_locked; no test can reach it) |
+| 2 Futex requeue lifecycle needs more tests | partly true | timeout after requeue, requeue onto itself and the cross-CPU storm existed; added: a requeued sleeper interrupted by a signal, and requeues within one bucket (13 and 22 of 4095 hops stayed in their bucket on 1 and 4 CPUs); mutation caught |
+| 3 The watchdog's multi-CPU timeout calls a suspected stall a deadlock | true | "likely deadlock" for the timeout and spin-count cases; one-CPU and same-CPU stay "deadlock"; test checks each; mutation caught |
+| 4 More failure injection | agreed | K880 |
+
+Tests: the chosen kernel tests (fpu, spinlock, rwsem, futex, signaltest,
+requeue, smp, cpu, interrupt, nmi) 111/111 on 1 CPU and 111/111 on 4.
