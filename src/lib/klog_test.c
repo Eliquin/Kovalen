@@ -4,6 +4,7 @@
  * stream; and (G8c) the log as records - also through SYS_HWINFO - and
  * the stream under load from every CPU.
  */
+#include "lib/kprintf.h"
 #include "test/ktest.h"
 #include "lib/klog.h"
 #include "lib/string.h"
@@ -372,4 +373,40 @@ KTEST(klog_stream_stress_from_every_cpu)
         cpus++;
     klog_info("klog stress: %u line(s) read, %lu byte(s) lost, on %u CPU(s)", r.seen,
               r.lost, cpus);
+}
+
+/* The outside audit of src/lib: a message logged while klog_entries reads
+ * a full ring took the ring's oldest slot with the newest sequence; the
+ * reader then moved its order check to it and dropped every older entry
+ * after it. Now that one waits for the next read and the rest come. */
+static void log_once_mid_read(size_t i)
+{
+    if (i == 0)
+        klog_info("KtestMid: logged during a read");
+}
+
+KTEST(klog_entries_keep_the_ring_when_a_line_lands_mid_read)
+{
+    for (int i = 0; i < 400; i++)       /* more than the ring holds: wrapped */
+        klog_detail("KtestFill: line %d", i);
+    static struct klog_entry got[400];
+    struct klog_entries_info info;
+    size_t plain = klog_entries(0, got, 400, &info);
+    klog_test_between_entries(log_once_mid_read);
+    size_t n = klog_entries(0, got, 400, &info);
+    klog_test_between_entries(NULL);
+    kprintf("  quiet read %zu entries, with a line mid-read %zu\n", plain, n);
+    KCHECK(plain > 100);
+    KCHECK(n + 1 >= plain);             /* at most the overwritten oldest lost */
+    for (size_t i = 1; i < n; i++)
+        KCHECK(got[i].sequence > got[i - 1].sequence);
+    if (n > 0)
+        KCHECK(got[n - 1].sequence < info.next);
+    /* The line from mid-read comes at the next read from where it left. */
+    size_t more = klog_entries(n > 0 ? got[n - 1].sequence + 1 : 0, got, 400, &info);
+    bool seen = false;
+    for (size_t i = 0; i < more; i++)
+        if (strcmp(got[i].source, "KtestMid") == 0)
+            seen = true;
+    KCHECK(seen);
 }

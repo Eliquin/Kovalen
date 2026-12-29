@@ -37,8 +37,10 @@ bool utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t size)
             bytes[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
             bytes[3] = (uint8_t)(0x80 | (cp & 0x3F)); length = 4;
         }
-        if (n + length >= size)
+        if (n + length >= size) {
+            out[0] = '\0';             /* false: an empty string, never a cut-off one */
             return false;
+        }
         memcpy(out + n, bytes, length);
         n += length;
     }

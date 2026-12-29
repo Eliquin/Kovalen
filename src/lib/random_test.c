@@ -34,6 +34,7 @@ KTEST(random_source_health_checks)
     KCHECK(!random_jitter_sample_ok(9, 7, 5));     /* +2, +2: a counter */
     KCHECK(random_jitter_sample_ok(10, 7, 5));
     KCHECK(random_jitter_sample_ok(3, 7, 5));
+    KCHECK(!random_jitter_sample_ok(120, 124, 120));   /* period two */
     /* The CPU's words: the same value twice in a row is a broken source. */
     KCHECK(random_cpu_value_repeats(0x1234, 0x1234));
     KCHECK(!random_cpu_value_repeats(0x1234, 0x1235));
@@ -165,4 +166,47 @@ KTEST(random_output_looks_random)
     memset(odd, 0, sizeof odd);
     random_bytes(odd, sizeof odd);
     KCHECK(memcmp(odd + 64, "\0\0\0\0\0\0\0\0\0\0\0\0\0", 13) != 0);
+}
+
+/* The outside audit of src/lib: before READY, the generator makes a new
+ * key only from a pool holding READY_BITS credited bits, and becomes READY
+ * from that one reseed. Credit added up over small reseeds once made it
+ * READY (each small reseed's few new bits can be guessed against the
+ * output given out between them), and a fold every second emptied the
+ * pool so it might never get there. */
+static bool no_cpu_word(uint64_t *out)
+{
+    (void)out;
+    return false;                       /* a failed read: nothing credited */
+}
+
+KTEST(random_becomes_ready_only_from_one_full_reseed)
+{
+    struct random_test_saved saved;
+    random_test_unready(&saved);
+    random_cpu_test_source before = random_set_cpu_test_source(no_cpu_word);
+    random_test_fold_unlimited(true);
+    struct random_stats s0, s1;
+    random_get_stats(&s0);
+    /* Three counted seeds of 16 bytes: 64 bits each, 192 in all. */
+    uint8_t seed[16];
+    for (int i = 0; i < 3; i++) {
+        memset(seed, 0x30 + i, sizeof seed);
+        random_add_seed(seed, sizeof seed, true);
+    }
+    KCHECK_EQ(random_fold_now(), 0);    /* the person asks: still not enough */
+    random_get_stats(&s1);
+    KCHECK(!s1.ready);
+    KCHECK_EQ(s1.reseeds, s0.reseeds);  /* no key from a short pool */
+    KCHECK(s1.credited_bits >= 192);
+    /* The fourth makes 256 in the one pool: one reseed, and READY. */
+    memset(seed, 0x40, sizeof seed);
+    random_add_seed(seed, sizeof seed, true);
+    random_get_stats(&s1);
+    KCHECK(s1.ready);
+    KCHECK_EQ(s1.reseeds, s0.reseeds + 1);
+    random_test_fold_unlimited(false);
+    random_set_cpu_test_source(before);
+    random_test_restore(&saved);
+    KCHECK(random_ready());
 }

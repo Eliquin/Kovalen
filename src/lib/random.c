@@ -117,6 +117,12 @@ bool random_jitter_sample_ok(uint64_t delta, uint64_t previous, uint64_t before)
      * second difference), is a counter that is stuck or too coarse. */
     if (delta == 0 || delta == previous)
         return false;
+    /* A delta equal to the one before last: a pattern of period two (120,
+     * 124, 120, 124 ...) passes the step test - the steps alternate in
+     * sign - and the health tests, yet carries nothing (the outside audit
+     * of src/lib; a coarse or emulated TSC gives such patterns). */
+    if (delta == before)
+        return false;
     return delta - previous != previous - before;
 }
 
@@ -294,7 +300,12 @@ static void reseed_locked(void)
     secure_zero(digest, sizeof digest);
     blake2b_init(&pool);
     reseeded_ms = timer_uptime_ms();
-    if (!__atomic_load_n(&ready, __ATOMIC_RELAXED) && credited_total >= READY_BITS) {
+    /* READY from ONE reseed that folded READY_BITS credited bits - not
+     * from credit added up over many small ones, each of which an attacker
+     * who knew the state before could follow by guessing its few new bits
+     * against the output given out between them (the "catastrophic
+     * reseed"; the outside audit of src/lib). */
+    if (!__atomic_load_n(&ready, __ATOMIC_RELAXED) && pool_bits >= READY_BITS) {
         ready_ms = reseeded_ms > 0 ? reseeded_ms : 1;
         __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
     }
@@ -309,7 +320,7 @@ static void maybe_reseed_locked(void)
     bool is_ready = __atomic_load_n(&ready, __ATOMIC_RELAXED);
     events_into_pool_locked();
     if (!is_ready) {
-        if (credited_total >= READY_BITS)
+        if (pool_bits >= READY_BITS)
             reseed_locked();
         return;
     }
@@ -432,7 +443,12 @@ int random_fold_now(void)
     uint32_t got = cpu_into_pool_locked(4);
     if (trust_cpu)
         credit_locked(got * 64, &credited_cpu);
-    reseed_locked();
+    /* Not ready yet: a new key only from a pool that holds enough (see
+     * reseed_locked). Folding sooner would also empty the pool, so a fold
+     * every second could keep the generator from ever being ready. */
+    bool keyed = random_ready() || pool_bits >= READY_BITS;
+    if (keyed)
+        reseed_locked();
     folds++;
     last_fold_ms = now;
     folded = true;
@@ -443,8 +459,10 @@ int random_fold_now(void)
     if (broken_news)
         say_broken();
     if (!unlimited)                     /* (the stress test folds thousands of times) */
-        klog_info("Random: a new key was made from the pool at the person's request "
-                  "(fold %lu)%s", n, now_ready ? "" : "; still not ready");
+        klog_info(keyed ? "Random: a new key was made from the pool at the person's request "
+                          "(fold %lu)%s"
+                        : "Random: the pool keeps gathering - not enough in it for a new key yet "
+                          "(fold %lu)%s", n, now_ready ? "" : "; still not ready");
     return 0;
 }
 
@@ -474,6 +492,7 @@ void random_test_unready(struct random_test_saved *saved)
     saved->credited_cpu = credited_cpu;
     __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
     credited_total = 0;
+    pool_bits = 0;
     cpu_broken = false;
     cpu_words = 0;                      /* (the repeat check starts afresh) */
     spin_unlock_irqrestore(&random_lock, flags);
@@ -526,7 +545,10 @@ void random_add_seed(const void *seed, size_t size, bool count)
         seeds_counted++;
     }
     events_into_pool_locked();
-    reseed_locked();                    /* in the key now, not at the next reseed */
+    /* In the key now, not at the next reseed - once the generator is
+     * ready, or this pool is enough to make it so (reseed_locked). */
+    if (random_ready() || pool_bits >= READY_BITS)
+        reseed_locked();
     spin_unlock_irqrestore(&random_lock, flags);
 }
 
@@ -629,7 +651,7 @@ void random_init(void)
     const char *source = trust_cpu && words > 0 ? (has(CPU_FEATURE_RDSEED) ? "RDSEED" : "RDRAND")
                                                 : NULL;
     flags = spin_lock_irqsave(&random_lock);
-    bool short_of_bits = credited_total < READY_BITS;
+    bool short_of_bits = pool_bits < READY_BITS;
     spin_unlock_irqrestore(&random_lock, flags);
     uint32_t jitter = 0;
     uint64_t jitter_ms = 0, refused = 0;

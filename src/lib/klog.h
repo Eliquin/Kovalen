@@ -133,6 +133,9 @@ struct klog_entries_info {
 };
 size_t klog_entries(uint64_t from, struct klog_entry *out, size_t max,
                     struct klog_entries_info *info);
+/* The kernel tests only (KASSERTed): called before klog_entries looks at
+ * its i-th entry, to log in the middle of a read. NULL: none. */
+void klog_test_between_entries(void (*hook)(size_t i));
 
 /* The source of a message (see above): its length in `text`, 0 if none.
  * Shared with the tests. */

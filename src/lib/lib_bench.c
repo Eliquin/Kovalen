@@ -259,9 +259,10 @@ KBENCH(lib)
     secure_zero(&aes128_key, sizeof aes128_key);
     secure_zero(key, sizeof key);
 
-    /* An address inside a function in the middle of the kernel: the
-     * lookup's cost does not depend on where (today a walk over every
-     * symbol), the value says how many there are. */
+    /* An address inside a function in the middle of the kernel: a
+     * binary search over the sorted table (G8c), so the cost grows with
+     * the log of the count, the value below. One hot address, repeated:
+     * the warm-cache cost, not a cold lookup's. */
     kbench_value(kb, "kernel_symbols", "functions", kernel_symbol_count());
     kbench_time(kb, "symbol_lookup", bench_symbol,
                 (void *)((uintptr_t)(void *)bench_memmove + 4));

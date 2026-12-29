@@ -9,6 +9,8 @@
 #include "drivers/screen.h"
 #include "drivers/timer.h"
 #include "sync/spinlock.h"
+#include "lib/panic.h"
+#include "test/ktest.h"
 
 /* --------------------------------------------------------- the look -- */
 
@@ -579,6 +581,14 @@ size_t klog_history_text(char *out, size_t size)
 
 /* ------------------------------------------------- the log as records -- */
 
+static void (*between_entries)(size_t i);
+
+void klog_test_between_entries(void (*hook)(size_t i))
+{
+    KASSERT(hook == NULL || ktest_is_running());
+    between_entries = hook;
+}
+
 size_t klog_entries(uint64_t from, struct klog_entry *out, size_t max,
                     struct klog_entries_info *info)
 {
@@ -596,17 +606,22 @@ size_t klog_entries(uint64_t from, struct klog_entry *out, size_t max,
     /* In order: the boot's entries (kept for good), then the ring of the
      * later ones from its oldest. Each entry is looked at under the lock
      * on its own (printing and copying out must not hold up klog): a
-     * message logged meanwhile may replace the ring's oldest, which then
-     * shows a larger sequence than its place - the order check skips it
-     * rather than give it twice. */
+     * message logged meanwhile replaces the ring's oldest, which then
+     * holds a sequence logged after the snapshot (>= info->next). That
+     * one is skipped WITHOUT moving `last`: the reader gets it at its next
+     * call. (Moving `last` to it dropped every older entry after it - one
+     * message during a read hid most of the ring; outside audit of
+     * src/lib.) The order check still keeps any entry from coming twice. */
     size_t n = 0;
     uint64_t last = 0;
     for (size_t i = 0; i < total && n < max; i++) {
         size_t index = i < boot || runtime < slots ? i : boot + (next + (i - boot)) % slots;
         struct history_entry e;
+        if (between_entries != NULL)
+            between_entries(i);
         flags = spin_lock_irqsave(&history_lock);
         uint64_t sequence = history[index].sequence;
-        bool wanted = sequence >= from && sequence > last;
+        bool wanted = sequence >= from && sequence > last && sequence < info->next;
         if (wanted)
             e = history[index];
         spin_unlock_irqrestore(&history_lock, flags);

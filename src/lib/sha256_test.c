@@ -4,6 +4,7 @@
  */
 #include <stdint.h>
 #include "lib/sha256.h"
+#include "lib/crc32.h"
 #include "lib/string.h"
 #include "test/ktest.h"
 #include "mm/vmm.h"
@@ -159,4 +160,34 @@ KTEST(secure_zero_clears_exactly_its_range_about_as_fast_as_memset)
             best_secure / 1000);
     KCHECK(zero);
     KCHECK(best_secure <= 4 * best_memset + 50000);   /* + 50 us: timer grain */
+}
+
+/* The padding's edges: 55 bytes (the length still fits the block), 56
+ * (it does not), 63 and 64 (a whole block, padding in a block of its own).
+ * Expected values from an independent implementation (Python hashlib). */
+KTEST(sha256_padding_edges)
+{
+    static const char *want[4] = {
+        "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+        "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+    };
+    static const size_t sizes[4] = { 55, 56, 63, 64 };
+    char a[64];
+    memset(a, 'a', sizeof a);
+    uint8_t d[SHA256_SIZE];
+    char h[2 * SHA256_SIZE + 1];
+    for (int i = 0; i < 4; i++) {
+        sha256(a, sizes[i], d);
+        hex(d, sizeof d, h);
+        KCHECK_STR_EQ(h, want[i]);
+    }
+}
+
+/* CRC-32C's published check value (iSCSI, RFC 3720 B.4's polynomial):
+ * "123456789" gives 0xE3069283. */
+KTEST(crc32c_check_value)
+{
+    KCHECK_EQ(~crc32c_raw(~0u, "123456789", 9), 0xE3069283u);
 }
