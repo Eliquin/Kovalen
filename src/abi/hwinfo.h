@@ -387,8 +387,8 @@ struct hwinfo_cpu {
     uint32_t fpu_state_size;    /* bytes of one thread's save image            */
     uint32_t fpu_flags;         /* HWINFO_FPU_*                                */
     uint32_t fpu_thread_cost;   /* heap bytes per program thread               */
-    uint32_t reserved32;
-    uint64_t reserved[1];
+    uint32_t spec_flags;        /* HWINFO_SPEC_*: speculation protections on    */
+    uint64_t arch_capabilities; /* IA32_ARCH_CAPABILITIES raw (0: none)        */
     struct hwinfo_core cores[HWINFO_CPUS_MAX];
 };
 _Static_assert(sizeof(struct hwinfo_cpu) == 7576, "struct hwinfo_cpu is ABI");
@@ -397,6 +397,16 @@ _Static_assert(sizeof(struct hwinfo_cpu) == 7576, "struct hwinfo_cpu is ABI");
 #define HWINFO_FPU_XSAVE      (1u << 1)     /* XSAVE on: AVX usable if in XCR0 */
 #define HWINFO_FPU_XSAVEOPT   (1u << 2)     /* ... saved with xsaveopt         */
 #define HWINFO_FPU_NOXSAVE    (1u << 3)     /* boot option noxsave turned it off */
+/* hwinfo_cpu.spec_flags: the speculative-execution protections the kernel
+ * found and turned on (arch/x86_64/spec.h, same values). */
+#define HWINFO_SPEC_HAS_SPEC_CTRL  (1u << 0)   /* the CPU has IBRS/IBPB         */
+#define HWINFO_SPEC_HAS_ARCH_CAPS  (1u << 1)   /* arch_capabilities is real     */
+#define HWINFO_SPEC_HAS_MD_CLEAR   (1u << 2)   /* VERW empties the buffers      */
+#define HWINFO_SPEC_EIBRS          (1u << 3)   /* Enhanced IBRS on              */
+#define HWINFO_SPEC_IBPB           (1u << 4)   /* IBPB between accounts/agents  */
+#define HWINFO_SPEC_VERW           (1u << 5)   /* VERW on each return to programs */
+#define HWINFO_SPEC_NOT_AFFECTED   (1u << 6)   /* not hit by MDS/MMIO stale data */
+#define HWINFO_SPEC_SWAPGS_FENCE   (1u << 7)   /* lfence after swapgs           */
 /* hwinfo_cpu.features: a few of the kernel's cpu_feature bits by name
  * (what the processor has; usable by programs only if XCR0 has their
  * state too). */

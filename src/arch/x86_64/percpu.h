@@ -138,6 +138,11 @@ struct cpu {
      * SMAP, UMIP) it really has on. For the tests and crash reports. */
     uint64_t           cr4;
 
+    /* Speculation (spec.c): the account and agent of the last program run
+     * here (uid << 32 | agent; UINT64_MAX none yet), and IBPBs issued. */
+    uint64_t           spec_domain;
+    uint64_t           spec_ibpbs;
+
     /* Its own segment tables (gdt.c): the TSS holds this CPU's kernel stack
      * for interrupts from user mode and its emergency stacks, and every
      * CPU's GDT needs its own TSS entry (loading a TSS marks the entry

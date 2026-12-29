@@ -66,6 +66,7 @@
  * reader copies, checks the number did not change and was even, else
  * tries again.
  */
+#include "arch/x86_64/spec.h"
 #include "drivers/sensors/sensors.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
@@ -372,6 +373,8 @@ void cpu_sensors_read(struct hwinfo_cpu *out)
     out->cpuid6_ecx = identity.cpuid6_ecx;
     out->cpuid1_ecx = identity.cpuid1_ecx;
     out->tsc_hz = timer_tsc_hz();
+    out->spec_flags = spec_flags();
+    out->arch_capabilities = spec_arch_capabilities();
     out->xcr0 = fpu_xcr0();
     out->fpu_state_size = (uint32_t)fpu_state_size();
     out->fpu_thread_cost = (uint32_t)fpu_state_cost();

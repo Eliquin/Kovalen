@@ -46,6 +46,7 @@ bits 64
 extern smap_enabled            ; user_mode.c: true once SMAP is on
 
 extern interrupt_handler        ; the C function in idt.c
+extern spec_verw_on_return      ; spec.c: VERW on the way back to a program
 
 %define MSR_GS_BASE 0xC0000101
 %define VECTOR_STUB_COUNT 240  ; vectors.h
@@ -158,6 +159,10 @@ interrupt_common:
     jz .from_kernel
     swapgs
 .from_kernel:
+    ; Both ways join here: nothing below may be guessed before the test
+    ; above is settled, or a load through GS could run speculatively with
+    ; the wrong GS (SWAPGS speculation, CVE-2019-1125; spec.h).
+    lfence
     ; Save every general-purpose register. The order here must match
     ; "struct interrupt_frame" in idt.h (reversed, because the stack grows
     ; downwards: r15 is pushed last, so it ends up FIRST in the struct).
@@ -221,6 +226,14 @@ interrupt_return:
     ; now at rsp + 8, above the saved rip.)
     test byte [rsp + 8], 3
     jz .to_kernel
+    ; Empty the CPU's buffers before a program runs again, where it is
+    ; affected by MDS or MMIO stale data (spec.c decides; the registers are
+    ; all the program's already, so only flags are touched - and iretq
+    ; puts those back).
+    cmp byte [rel spec_verw_on_return], 0
+    je .no_verw
+    verw [rel verw_selector]
+.no_verw:
     swapgs
 .to_kernel:
     ; Return to the interrupted code. iretq pops rip, cs, rflags, rsp, ss.
@@ -258,6 +271,7 @@ interrupt_paranoid:
     swapgs
     mov r12d, 1
 .kernel_gs:
+    lfence                      ; as in interrupt_common: the test settled first
     cmp byte [rel smap_enabled], 0
     je .ac_clear
     clac
@@ -293,6 +307,11 @@ interrupt_paranoid:
 ; a simple loop instead of writing one line per vector.
 ; -----------------------------------------------------------------------------
 section .rodata
+; VERW's operand: any valid selector will do for emptying the buffers
+; (MD_CLEAR); the kernel's data segment, as Intel's guidance shows.
+global verw_selector
+verw_selector: dw 0x10          ; KERNEL_DATA_SELECTOR (gdt.h)
+align 8
 global isr_stub_table
 isr_stub_table:
 %assign i 0
