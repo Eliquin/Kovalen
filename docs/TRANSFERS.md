@@ -947,6 +947,47 @@ fix has a test that fails without it.
    transferk had gone. True, unlikely (32 ended jobs are kept). The
    batch notes it and goes on. Checked by reading.
 
+### 14c. The desktop's copy box (29 December 2026)
+
+The owner asked for more in the box a copy, move or Delete on the
+desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
+
+- **The action and the item worked on**: "Copying report.pdf", "Moving
+  ...", "Moving to the Trash ...". The name is transferk's: the batch
+  library's `on_current` (batch.c `tell_current`) looks up the item
+  `tx_progress.current` names with `TX_FILES` (`TX_FILTER_LEFT`, the first
+  page; the record marked `current`) when it changes, at most four times
+  a second, on the worker's own connection. While transferk still lists
+  the items, or the item isn't on that page, the box says the first item
+  given "and the rest" - what the person picked, not a guess. Names are
+  outside text: the box shows them through `gfx_text_safe` (controls,
+  direction and invisible characters become U+FFFD) and kui cuts a long
+  line with "..."; the meaning tree has the whole line.
+- **A bar**: by bytes once transferk's totals are whole (`counted`: an
+  item is being worked on or done, so its walk is over), by items when
+  there are no bytes; before that it is empty and named "Progress: not
+  known yet" - never a made-up share. One desktop job can be more than
+  one transferk job (one per group, batch.c); the counts then grow when
+  the next job starts.
+- **"3 of 12 items - 1.2 MB of 4.0 MB"** under it, and Cancel as before.
+- **A small Transfers button** right of the bar: the panel's Transfers
+  mark (kui 1.12 `KUI_MARK_TRANSFERS`), named and with the tooltip "Open
+  Transfers", reachable with Tab; it opens the Transfers window as the
+  panel's item does. Person-only, as `WM_TRANSFER_SHOW` (14b, 7).
+- A Delete's box is titled "Moving to the Trash" (it said "Moving to the
+  desktop").
+
+Files shows its progress in its status bar, not in this box, so it
+didn't change (K930). Tests: the dialogs' self-test (the meaning tree,
+the bar's value, the button's place, pointer and keys, an agent refused,
+names made safe, Ctrl+C) and pictures (dark, light, high contrast, a long
+name, waiting); the icons' self-test (`selftest_job_box`: every line and
+share for known progress) and a folder of 1,500 small files copied
+against the test's transferk (about a second in QEMU), every name seen
+being one of its items and the totals whole. A copy shorter than about
+half a second may end before its first name is looked up; its box (600
+ms) wouldn't have shown either.
+
 ## 15. History, undo and checksum lists (TR5)
 
 Verify itself came earlier: the design review moved it into TR1 and TR2

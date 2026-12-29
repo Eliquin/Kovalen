@@ -21,6 +21,8 @@
 #define FOLLOW_STEP_MS  100             /* a look at the port, and at cancel */
 #define RECORD_EVERY_MS 1000            /* the job's record, in case an     */
                                         /* event was lost (a full port)     */
+#define NAME_EVERY_MS   250             /* the current file's name, looked  */
+                                        /* up at most this often (on_current) */
 
 static bool asked_to_stop(const struct tb_batch *b)
 {
@@ -41,13 +43,55 @@ struct follow {
     uint64_t id;                        /* 0 until transferk answered      */
     uint64_t before_bytes;
     uint32_t before_items;
+    uint32_t current;                   /* transferk's item worked on now   */
+    uint32_t named;                     /* ... the one on_current was told  */
+    uint64_t next_name;                 /* uptime: the next lookup allowed  */
 };
 
 static void on_progress(void *arg, const struct tx_progress *p)
 {
     struct follow *f = arg;
-    if (f->id != 0 && p->job == f->id && f->b->on_progress != NULL)
+    if (f->id == 0 || p->job != f->id)
+        return;
+    f->current = p->current;
+    if (f->b->on_progress != NULL)
         f->b->on_progress(f->b->arg, p, f->before_bytes, f->before_items);
+}
+
+/*
+ * The name of the item transferk works on now, for on_current. The item
+ * index alone (tx_progress.current) has no name; TX_FILES does: the
+ * items still to do (TX_FILTER_LEFT) in order, the one worked on marked
+ * `current`. Items are done in order, so it is near the top of that list:
+ * the first page is read (a handful of folders still open above it, or
+ * files the person sent to the end, come before it). Not on the page, or
+ * the lookup refused: "" - the caller says something truer than a guess.
+ * The record's name is cut to its buffer (transferk is trusted no further
+ * than its bounds).
+ */
+static void tell_current(struct tc_client *c, struct follow *f)
+{
+    uint32_t want = f->current;
+    f->named = want;
+    f->next_name = uptime_ms() + NAME_EVERY_MS;
+    char name[TJ_NAME_MAX] = "";
+    if (want != TJ_NONE) {
+        struct tx_files_head head;
+        struct tx_file_record *recs = NULL;
+        uint32_t next = 0;
+        struct tx_reply r;
+        if (tc_files(c, f->id, 0, TX_FILTER_LEFT, &head, &recs, &next, &r) == 0) {
+            for (uint32_t k = 0; k < head.count; k++)
+                if (recs[k].item == want || (name[0] == '\0' && recs[k].current)) {
+                    snprintf(name, sizeof name, "%.*s", (int)sizeof recs[k].name - 1,
+                             recs[k].name);
+                    if (recs[k].item == want)
+                        break;
+                }
+            free(recs);
+        }
+    }
+    f->b->on_current(f->b->arg, want, name);
 }
 
 /* Has the job ended, or does it wait for the person (Transfers)? */
@@ -95,6 +139,8 @@ static int follow_job(struct tc_client *c, struct follow *f, struct tx_job_recor
         if (err < 0 && err != -ETIMEDOUT)
             return err;                 /* transferk has gone */
         uint64_t now = uptime_ms();
+        if (f->b->on_current != NULL && f->current != f->named && now >= f->next_name)
+            tell_current(c, f);
         if (now < next_look)
             continue;
         next_look = now + RECORD_EVERY_MS;
@@ -134,7 +180,8 @@ static int run_job(struct tc_client *c, struct tb_batch *b, struct tb_item **at,
         names[k] = at[k]->name != NULL ? at[k]->name : "";
         named |= names[k][0] != '\0';
     }
-    struct follow f = { .b = b, .before_bytes = b->bytes, .before_items = b->items_done };
+    struct follow f = { .b = b, .before_bytes = b->bytes, .before_items = b->items_done,
+                        .current = TJ_NONE, .named = TJ_NONE };
     c->on_progress = on_progress;
     c->progress_arg = &f;
     struct tx_reply r;

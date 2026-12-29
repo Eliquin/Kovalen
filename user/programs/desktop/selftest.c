@@ -540,6 +540,74 @@ static void jobs_checks(const char *root, const char *service)
     jobs_add(move, 1, dest, true, false, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && there(dest, "f6.txt") && !there(src, "f6.txt"), "moved");
+    /* The box's line comes from transferk: while a folder of many small
+     * files copies, the name the job reports is a file (or the folder)
+     * transferk works on, never another; and its totals, once whole, are
+     * the folder's. Many files, not big ones: the test machine has 256 MB
+     * and transferk names an item at most four times a second, so the
+     * copy must last; each file costs transferk a journal record. (Watched
+     * every 2 ms; how often a name was seen and how long the copy took
+     * are printed.) */
+    enum { MANY = 1500 };
+    char many[FILE_PATH_MAX];
+    path_join(src, "many", many);
+    CHECK(dir_create(many) == 0, "made %s", many);
+    for (int i = 0; i < MANY; i++) {
+        char item[24], path[FILE_PATH_MAX];
+        snprintf(item, sizeof item, "item-%04d.txt", i);
+        path_join(many, item, path);
+        int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+        if (h < 0) {
+            CHECK(false, "made %s", path);
+            break;
+        }
+        (void)file_write(h, "12345678", 8);
+        handle_close(h);
+    }
+    const char *manys[] = { many };
+    uint64_t began = uptime_ms();
+    struct desk_job *bj = jobs_add(manys, 1, dest, false, false, false);
+    unsigned seen = 0, wrong = 0, names = 0;
+    bool whole = false;
+    char name[FILE_NAME_MAX], last[FILE_NAME_MAX] = "", bad[FILE_NAME_MAX] = "";
+    for (uint64_t until = began + 60000;
+         bj != NULL && !__atomic_load_n(&bj->finished, __ATOMIC_ACQUIRE) && uptime_ms() < until;
+         sleep_ms(2)) {
+        jobs_current_name(bj, name, sizeof name);
+        if (name[0] != '\0') {
+            /* "many", or "item-NNNN.txt" with NNNN below MANY */
+            bool known = strcmp(name, "many") == 0;
+            if (strlen(name) == 13 && strncmp(name, "item-", 5) == 0 &&
+                strcmp(name + 9, ".txt") == 0) {
+                int number = 0;
+                bool digits = true;
+                for (int k = 5; k < 9; k++) {
+                    digits &= name[k] >= '0' && name[k] <= '9';
+                    number = number * 10 + (name[k] - '0');
+                }
+                known |= digits && number < MANY;
+            }
+            seen++;
+            if (strcmp(name, last) != 0) {
+                names++;
+                strlcpy(last, name, sizeof last);
+            }
+            if (!known) {
+                wrong++;
+                strlcpy(bad, name, sizeof bad);
+            }
+        }
+        if (__atomic_load_n(&bj->counted, __ATOMIC_ACQUIRE))
+            whole |= __atomic_load_n(&bj->bytes_total, __ATOMIC_ACQUIRE) == 8ull * MANY &&
+                     __atomic_load_n(&bj->items_total, __ATOMIC_ACQUIRE) == MANY + 1;
+    }
+    printf("desktop selftest: %d files copied in %llu ms; a current name seen %u times (%u "
+           "names)\n", MANY, (unsigned long long)(uptime_ms() - began), seen, names);
+    CHECK(bj != NULL && seen > 0 && wrong == 0, "the box names what transferk copies "
+          "(%u seen, %u wrong: \"%s\")", seen, wrong, bad);
+    CHECK(whole, "its totals, once whole: %d items of 8 bytes and the folder", MANY);
+    n = hand_back(h, 8);
+    CHECK(n == 1 && h[0].items == 1 && there(dest, "many"), "the folder copied");
     /* Delete: a transferk Trash job (the Trash's only writer, TR4
      * review), started at once even while copies wait their turn. */
     jobs_hold(true);

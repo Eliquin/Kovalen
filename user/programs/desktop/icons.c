@@ -561,25 +561,79 @@ static void job_finish(struct desk_job *j)
     reload();
 }
 
-/* What a job's box says. */
-static void job_text(const struct desk_job *j, char *text, size_t size)
+/* A job's box: what it does now, its bar and its counts (dialogs.c
+ * draws them; progress_set makes the names safe to show).
+ *   line    the action and the item worked on: the file or folder
+ *           transferk names (jobs_current_name, from its TX_FILES list);
+ *           while it can't be told (transferk is still listing the items,
+ *           or the name wasn't on its first page), the first item given
+ *           "and the rest" - what the person picked, never a guess at a
+ *           file.
+ *   bar     by bytes once transferk knows them all (`counted`: its walk
+ *           is over), else by items; before that not known (an empty
+ *           bar, said so), never a made-up share.
+ *   detail  "3 of 12 items - 1.2 MB of 4.0 MB".
+ * A waiting job says it waits, with an empty bar. */
+struct job_box {
+    char line[PROGRESS_LINE_MAX];
+    char detail[160];
+    struct progress_info info;
+};
+
+static void job_info(struct desk_job *j, struct job_box *b)
 {
-    if (j->started) {
-        uint32_t done = __atomic_load_n(&j->items_done, __ATOMIC_ACQUIRE);
-        uint32_t total = __atomic_load_n(&j->items_total, __ATOMIC_ACQUIRE);
-        if (total == 0)
-            snprintf(text, size, "%s %.120s%s ...\n\nCancel stops it.",
-                     job_doing(j), path_name(j->paths[0]),
-                     j->count > 1 ? " and the rest" : "");
+    b->info = (struct progress_info){ .line = b->line, .detail = b->detail, .permille = -1 };
+    if (!j->started) {
+        size_t ahead = jobs_waiting_before(j);
+        snprintf(b->line, sizeof b->line, "Waiting for its turn");
+        if (ahead == 0)
+            snprintf(b->detail, sizeof b->detail, "Another copy to the desktop goes first");
         else
-            snprintf(text, size, "%s: %u of %u items done.\n\nCancel stops it.",
-                     job_doing(j), done, total);
+            snprintf(b->detail, sizeof b->detail, "Another copy goes first, and %lu more "
+                     "wait%s", (unsigned long)ahead, ahead == 1 ? "s" : "");
         return;
     }
-    size_t ahead = jobs_waiting_before(j);
-    snprintf(text, size, "Waiting for its turn: another copy to the desktop is going on, %lu "
-             "more wait before this one.\n\nCancel takes it off the list.",
-             (unsigned long)ahead);
+    char name[FILE_NAME_MAX];
+    jobs_current_name(j, name, sizeof name);
+    if (name[0] != '\0')
+        snprintf(b->line, sizeof b->line, "%s %s", job_doing(j), name);
+    else
+        snprintf(b->line, sizeof b->line, "%s %s%s", job_doing(j), path_name(j->paths[0]),
+                 j->count > 1 ? " and the rest" : "");
+    uint32_t done = __atomic_load_n(&j->items_done, __ATOMIC_ACQUIRE);
+    uint32_t total = __atomic_load_n(&j->items_total, __ATOMIC_ACQUIRE);
+    uint64_t bytes = __atomic_load_n(&j->bytes_done, __ATOMIC_ACQUIRE);
+    uint64_t bytes_total = __atomic_load_n(&j->bytes_total, __ATOMIC_ACQUIRE);
+    bool counted = __atomic_load_n(&j->counted, __ATOMIC_ACQUIRE) != 0;
+    if (!counted || total == 0) {
+        snprintf(b->detail, sizeof b->detail, total == 0 ? "Getting the list of items ready"
+                 : "Getting the list of items ready: %u so far", total);
+        return;
+    }
+    if (done > total)
+        done = total;                   /* (transferk's counts: never trusted past this) */
+    if (bytes_total > 0) {
+        if (bytes > bytes_total)
+            bytes = bytes_total;
+        /* (bytes * 1000 can't overflow below 2^54 bytes; above, by the share) */
+        b->info.permille = bytes_total < (1ull << 54)
+                           ? (int32_t)(bytes * 1000 / bytes_total)
+                           : (int32_t)(bytes / (bytes_total / 1000));
+        char have[32], all[32];
+        format_size(bytes, have, sizeof have);
+        format_size(bytes_total, all, sizeof all);
+        snprintf(b->detail, sizeof b->detail, "%u of %u items - %s of %s", done, total,
+                 have, all);
+    } else {
+        b->info.permille = (int32_t)((uint64_t)done * 1000 / total);
+        snprintf(b->detail, sizeof b->detail, "%u of %u items", done, total);
+    }
+}
+
+static const char *job_box_title(const struct desk_job *j)
+{
+    return j->trash ? "Moving to the Trash" : j->move ? "Moving to the desktop"
+                                                     : "Copying to the desktop";
 }
 
 /* Finished jobs are handed back; each running or waiting job gets its box
@@ -595,17 +649,17 @@ static void job_tick(void)
     for (struct desk_job *j = jobs_first(); j != NULL; j = j->next) {
         if (j->box == UINT32_MAX)
             continue;                   /* closed: it is stopping          */
-        char text[240];
-        job_text(j, text, sizeof text);
+        if (j->box == 0 && desktop.now - j->added < JOB_BOX_MS)
+            continue;
+        struct job_box b;
+        job_info(j, &b);
         if (j->box == 0) {
-            if (desktop.now - j->added >= JOB_BOX_MS)
-                j->box = progress_box_open(j->move ? "Moving to the desktop"
-                                                   : "Copying to the desktop", text);
+            j->box = progress_box_open(job_box_title(j), &b.info);
         } else if (window_find(j->box) == NULL) {
             jobs_cancel(j);             /* closed: stop                    */
             j->box = UINT32_MAX;
         } else {
-            progress_box_update(j->box, text);
+            progress_box_update(j->box, &b.info);
         }
     }
 }
@@ -2250,6 +2304,64 @@ static void selftest_shortcut_badge(void)
     CHECK(b == 6 && (small[15 * 16 + 1] & 0xFFFFFF) != 0, "a 6-pixel mark on 16 pixels");
 }
 
+/* What a job's box says (job_info) for known progress: the line from
+ * transferk's current name or, without one, the first item "and the
+ * rest"; the bar by bytes, by items without bytes, not known while
+ * transferk still lists the items; counts past the whole held to it;
+ * a waiting job; and each box's title. */
+static void selftest_job_box(void)
+{
+    static char paths[2][FILE_PATH_MAX] = { "/home/a/Desktop/photos", "/home/a/notes.txt" };
+    struct desk_job j = { .started = true, .paths = paths, .count = 2 };
+    struct job_box b;
+    job_info(&j, &b);
+    CHECK(strcmp(b.line, "Copying photos and the rest") == 0 && b.info.permille == -1 &&
+          strcmp(b.detail, "Getting the list of items ready") == 0,
+          "listing, no name yet: \"%s\" / \"%s\" / %d", b.line, b.detail, (int)b.info.permille);
+    j.items_total = 40;
+    job_info(&j, &b);
+    CHECK(b.info.permille == -1 && strstr(b.detail, "40 so far") != NULL,
+          "still listing: no share, the count so far (%s)", b.detail);
+    j.counted = 1;
+    j.items_done = 10;
+    j.bytes_total = 4000000;
+    j.bytes_done = 2000000;
+    strlcpy(j.current, "IMG_0042.jpg", sizeof j.current);
+    job_info(&j, &b);
+    CHECK(strcmp(b.line, "Copying IMG_0042.jpg") == 0 && b.info.permille == 500 &&
+          strncmp(b.detail, "10 of 40 items - ", 17) == 0,
+          "by bytes, transferk's name: \"%s\" / \"%s\" / %d", b.line, b.detail,
+          (int)b.info.permille);
+    j.bytes_total = 0;
+    job_info(&j, &b);
+    CHECK(b.info.permille == 250 && strcmp(b.detail, "10 of 40 items") == 0,
+          "no bytes: by items (%d, %s)", (int)b.info.permille, b.detail);
+    j.items_done = 90;
+    j.bytes_total = 10;
+    j.bytes_done = 1u << 30;
+    job_info(&j, &b);
+    CHECK(b.info.permille == 1000 && strncmp(b.detail, "40 of 40 items", 14) == 0,
+          "counts past the whole held to it (%d, %s)", (int)b.info.permille, b.detail);
+    j.bytes_total = 1ull << 60;
+    j.bytes_done = 1ull << 59;
+    job_info(&j, &b);
+    CHECK(b.info.permille == 500, "huge sizes don't overflow: %d", (int)b.info.permille);
+    j.move = true;
+    j.trash = true;
+    job_info(&j, &b);
+    CHECK(strcmp(b.line, "Moving to the Trash IMG_0042.jpg") == 0 &&
+          strcmp(job_box_title(&j), "Moving to the Trash") == 0,
+          "a Delete's box: \"%s\", \"%s\"", b.line, job_box_title(&j));
+    j.trash = false;
+    CHECK(strcmp(job_box_title(&j), "Moving to the desktop") == 0, "a move's title");
+    j.move = false;
+    CHECK(strcmp(job_box_title(&j), "Copying to the desktop") == 0, "a copy's title");
+    j.started = false;
+    job_info(&j, &b);
+    CHECK(strcmp(b.line, "Waiting for its turn") == 0 && b.info.permille == -1,
+          "waiting: says so, no share");
+}
+
 int icons_selftest(const char *only)
 {
     char root[FILE_PATH_MAX];
@@ -2265,8 +2377,10 @@ int icons_selftest(const char *only)
     }
     if (all || strcmp(only, "places") == 0)
         places_selftest(root);
-    if (all || strcmp(only, "jobs") == 0)
+    if (all || strcmp(only, "jobs") == 0) {
+        selftest_job_box();
         jobs_selftest(root);
+    }
     if (all) {
         micpill_selftest();
         selftest_shortcut_badge();

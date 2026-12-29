@@ -12,6 +12,13 @@ window (`struct window`'s `bare`, `windows.c`): no title bar or border;
 it draws its own rounded edge, its corners are see-through and take no
 clicks, and the desktop draws a soft shadow under the box and the card.
 
+The field is bare (kui 1.12 `KUI_FIELD_BARE`; owner, 29 December 2026:
+"the textbox is like not there, but it really is"): no face, edge or
+focus line of its own, at rest or focused - its text, placeholder, caret
+and selection sit on the box's own ground, and a click anywhere in it
+gives it the keys. In high contrast it keeps only the yellow focus ring
+while it has the keys (TK9: the focus ring always shows there).
+
 Holding the box's body - anywhere but the field and the button - and
 dragging moves it, as a title bar would (`window_ops.grab`). The card
 closes for the move; the next key opens it again.

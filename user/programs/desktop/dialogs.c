@@ -69,6 +69,7 @@
 #define ABOUT_PT_W     480
 #define ABOUT_BANNER   84
 #define ABOUT_ROW      24
+#define PROGRESS_GAP   6                /* between a copy box's three rows  */
 
 enum dialog_kind { DIALOG_MESSAGE, DIALOG_RUN, DIALOG_ABOUT, DIALOG_POWER_QUESTION };
 
@@ -79,6 +80,7 @@ enum {
     MSG_KEYS,                           /* keys no control used             */
     MSG_REFRESH,                        /* the state changed outside update */
     MSG_PICK,                           /* a suggestion clicked (.value: row) */
+    MSG_TRANSFERS,                      /* a progress box's Transfers button */
 };
 
 /* The About box's facts: read when it opens, or the reference pictures'
@@ -100,6 +102,10 @@ struct dialog {
     int              button_count;
     bool             quiet;             /* closed by the desktop itself    */
     bool             progress;          /* a copy's box (progress_box_open) */
+    char             line[PROGRESS_LINE_MAX];   /* ... its action and item */
+    char             detail[160];       /* ... "3 of 12 items ..."         */
+    int32_t          permille;          /* ... its bar, -1 not known       */
+    bool             open_transfers;    /* its Transfers button, pressed   */
     struct window   *w;
     /* The toolkit's side; app NULL: drawn plainly (no memory for it). */
     kui_app         *app;
@@ -150,6 +156,7 @@ static struct {
     bool no_kui;                        /* act as if kui_app_create failed */
     int  closed, cancelled, power;      /* power: POWER_OFF/RESTART + 1    */
     int  launch_result;                 /* what "starting" returns         */
+    int  transfers_opened;              /* the Transfers button's opens    */
     char launched[TEXT_MAX];
     char copied[1024];
 } test;
@@ -722,6 +729,41 @@ static void view_message(kui_ui *ui, const struct dialog *d)
     view_footer(ui, d, NULL);
 }
 
+/* A copy's box: the action and the item worked on (one line, cut with
+ * "..." when long - the whole line is its meaning-tree name), the bar
+ * with the small Transfers button to its right (the panel's Transfers
+ * mark; it opens the Transfers window, as the panel's item does), and
+ * how many items and bytes are done. Cancel in the footer. */
+static void view_progress(kui_ui *ui, const struct dialog *d)
+{
+    kui_row(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW, .gap = ICON_GAP,
+            .pad = KUI_EDGES_XY(PAD, PAD)) {
+        kui_image(ui, KUI_KEY("icon"), .image = icon_picture(d, d->icon),
+                  .width = KUI_FIXED(ICON_PT), .height = KUI_FIXED(ICON_PT));
+        kui_column(ui, KUI_KEY("status"), .width = KUI_GROW, .gap = PROGRESS_GAP) {
+            kui_text(ui, d->line, KUI_KEY("item"), .width = KUI_GROW,
+                     .height = KUI_FIXED(d->sz.row), .name = d->line);
+            kui_row(ui, KUI_KEY("bar-row"), .width = KUI_GROW, .height = KUI_FIXED(d->sz.button),
+                    .gap = 8, .align_y = KUI_CENTER) {
+                bool known = d->permille >= 0;
+                kui_progress(ui, KUI_KEY("bar"), .width = KUI_GROW, .height = KUI_FIXED(8),
+                             .min = 0, .max = 1000, .value = known ? d->permille : 0,
+                             .name = known ? "Progress" : "Progress: not known yet");
+                kui_button(ui, "", KUI_KEY("transfers"), .msg = MSG_TRANSFERS,
+                           .variant = KUI_BUTTON_ICON, .mark = KUI_MARK_TRANSFERS,
+                           .name = "Open Transfers", .tooltip = "Open Transfers",
+                           /* as WM_TRANSFER_SHOW: an agent can't open the
+                            * window (TRANSFERS.md 14b, 7) */
+                           .flags = KUI_PERSON_ONLY);
+            }
+            kui_text(ui, d->detail, KUI_KEY("detail"), .width = KUI_GROW,
+                     .height = KUI_FIXED(d->sz.caption), .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_2), .name = d->detail);
+        }
+    }
+    view_footer(ui, d, NULL);
+}
+
 /* The box: the icon (holding it moves the box: dialog_grab), the field
  * and the Run button. */
 static void view_run_box(kui_ui *ui, const struct dialog *d)
@@ -732,8 +774,11 @@ static void view_run_box(kui_ui *ui, const struct dialog *d)
             .radius = RUN_RADIUS) {
         kui_image(ui, KUI_KEY("icon"), .image = icon_picture(d, icon_get("run")),
                   .width = KUI_FIXED(ICON_PT), .height = KUI_FIXED(ICON_PT));
+        /* Bare (kui 1.12; owner, 29 December 2026): the field has no face
+         * or edge of its own, the box's ground under its text - "like not
+         * there, but it really is". */
         kui_field(ui, d->command, KUI_KEY("command"), .msg = MSG_COMMAND,
-                  .placeholder = "Type a program, folder or file to open",
+                  .variant = KUI_FIELD_BARE, .placeholder = "Type a program, folder or file to open",
                   .max_length = TEXT_MAX - 1, .width = KUI_GROW, .height = KUI_FIXED(d->sz.field),
                   .name = "Program, folder or file to open",
                   /* Only the person types what the person then starts:
@@ -866,6 +911,8 @@ static void dialog_view(kui_ui *ui, const void *state, void *user)
             view_run(ui, d);
         else if (d->kind == DIALOG_ABOUT)
             view_about(ui, d);
+        else if (d->progress)
+            view_progress(ui, d);
         else
             view_message(ui, d);
     }
@@ -966,6 +1013,13 @@ static void dialog_update(kui_app *app, void *state, const struct kui_msg *m, vo
         }
         return;
     }
+    case MSG_TRANSFERS:
+        /* The person's alone, as the panel's Show Transfers (an agent
+         * opening windows is a nuisance; TRANSFERS.md 14b, 7): kui
+         * refuses an agent already, checked again here. */
+        if (d->progress && m->source != KUI_SOURCE_AGENT)
+            d->open_transfers = true;
+        return;
     case MSG_PICK:
         /* A suggestion clicked: it runs (person-only; checked again). */
         if (d->kind != DIALOG_RUN || m->source == KUI_SOURCE_AGENT || m->value < 0 ||
@@ -1438,9 +1492,19 @@ static void act(struct dialog *d)
 {
     if (d->copy_asked) {
         d->copy_asked = false;
-        char text[sizeof d->title + sizeof d->text + 4];
-        snprintf(text, sizeof text, "%s\n\n%s", d->title, d->text);
+        char text[sizeof d->title + sizeof d->line + sizeof d->detail + 8];
+        if (d->progress)            /* the whole line, not the text's cut one */
+            snprintf(text, sizeof text, "%s\n\n%s\n%s", d->title, d->line, d->detail);
+        else
+            snprintf(text, sizeof text, "%s\n\n%s", d->title, d->text);
         copy_text(text);
+    }
+    if (d->open_transfers) {
+        d->open_transfers = false;
+        if (test.on)
+            test.transfers_opened++;
+        else
+            transfers_open_window();
     }
     if (d->close_asked) {
         d->close_asked = false;
@@ -1719,9 +1783,11 @@ static void size_points(struct dialog *d, int32_t *width, int32_t *height)
     default: {
         *width = MESSAGE_PT_W;
         int32_t text_w = MESSAGE_PT_W - 2 * PAD - ICON_PT - ICON_GAP;
-        /* A progress box: room for three lines; its text changes, the box
-         * doesn't. The question: its seconds change, never its lines. */
-        d->text_pt = d->progress ? text_points(d, KUI_F_BODY, "1\n2\n3", text_w)
+        /* A progress box: its line, the bar's row and the counts; its
+         * text changes, the box doesn't. The question: its seconds
+         * change, never its lines. */
+        d->text_pt = d->progress ? d->sz.row + PROGRESS_GAP + d->sz.button + PROGRESS_GAP +
+                                   d->sz.caption
                                  : text_points(d, KUI_F_BODY, d->text, text_w);
         if (d->text_pt < ICON_PT)
             d->text_pt = ICON_PT;
@@ -2007,12 +2073,37 @@ void dialog_close_id(uint32_t id)
 /* A long copy's box (icons.c): its text changes as the copy goes on; its
  * one button, Cancel - or X, or Esc - closes it, which is how the copy
  * learns it should stop (progress_box_open's caller watches the id). */
-uint32_t progress_box_open(const char *title, const char *text)
+/* A progress box's contents. The line and the detail are made safe to
+ * show (gfx_text_safe: controls, direction and invisible characters
+ * become U+FFFD, so a hostile file name can't hide or reorder what the
+ * person reads); the text (Ctrl+C, the plain fallback) is both lines.
+ * True if anything changed. */
+static bool progress_set(struct dialog *d, const struct progress_info *p)
+{
+    char line[sizeof d->line], detail[sizeof d->detail];
+    gfx_text_safe(p->line != NULL ? p->line : "", sizeof d->line, line, sizeof line);
+    gfx_text_safe(p->detail != NULL ? p->detail : "", sizeof d->detail, detail, sizeof detail);
+    int32_t permille = p->permille < 0 ? -1 : p->permille > 1000 ? 1000 : p->permille;
+    if (strcmp(line, d->line) == 0 && strcmp(detail, d->detail) == 0 &&
+        permille == d->permille)
+        return false;
+    strlcpy(d->line, line, sizeof d->line);
+    strlcpy(d->detail, detail, sizeof d->detail);
+    d->permille = permille;
+    /* (cut whole characters only: gfx_text_safe never cuts inside one) */
+    gfx_text_safe(d->line, sizeof d->line, d->text, sizeof d->text - sizeof d->detail - 1);
+    size_t n = strlen(d->text);
+    snprintf(d->text + n, sizeof d->text - n, "\n%s", d->detail);
+    return true;
+}
+
+uint32_t progress_box_open(const char *title, const struct progress_info *p)
 {
     struct dialog *d = dialog_new(DIALOG_MESSAGE);
     if (d == NULL)
         return 0;
-    strlcpy(d->text, text, sizeof d->text);
+    d->permille = -1;
+    (void)progress_set(d, p);
     d->icon = icon_get("folder");
     d->progress = true;
     d->buttons[0] = "Cancel";
@@ -2029,11 +2120,11 @@ static void set_text(struct dialog *d, const char *text)
     refresh(d);
 }
 
-void progress_box_update(uint32_t id, const char *text)
+void progress_box_update(uint32_t id, const struct progress_info *p)
 {
     struct dialog *d = dialog_of(id);
-    if (d != NULL && d->kind == DIALOG_MESSAGE)
-        set_text(d, text);
+    if (d != NULL && d->kind == DIALOG_MESSAGE && d->progress && progress_set(d, p))
+        refresh(d);
 }
 
 static struct dialog *question;         /* the power button's, or NULL */
@@ -2466,14 +2557,89 @@ static void dialogs_checks(const char *root)
     click_button(d, 0);
     CHECK(!d->used, "OK closes About");
 
-    /* A progress box: its text changes in place; Cancel closes it. */
-    uint32_t id = progress_box_open("Copying", "Copying 1 of 3 items");
+    /* A progress box (a copy's): its line, bar and counts change in
+     * place; the bar shows the share given, "not known" as empty; names
+     * are made safe; the Transfers button is named, reachable by keys and
+     * opens Transfers; Cancel closes it. */
+    struct progress_info pi = { .line = "Copying report.pdf", .detail = "1 of 3 items",
+                                .permille = -1 };
+    uint32_t id = progress_box_open("Copying to the desktop", &pi);
     d = last_open();
-    CHECK(id == 0 && d != NULL && d->progress, "a progress box opens (no window id headless)");
-    set_text(d, "Copying 2 of 3 items");
-    CHECK(strcmp(d->text, "Copying 2 of 3 items") == 0, "its text changes");
+    CHECK(id == 0 && d != NULL && d->progress && d->app != NULL,
+          "a progress box opens (no window id headless)");
+    static const char *const bar_path[] = { "body", "status", "bar-row", "bar" };
+    static const char *const tx_path[] = { "body", "status", "bar-row", "transfers" };
+    static const char *const item_path[] = { "body", "status", "item" };
+    kui_ui *pui = d != NULL && d->app != NULL ? kui_app_ui(d->app) : NULL;
+    char meaning[4096] = "";
+    if (pui != NULL)
+        kui_meaning(pui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "Copying report.pdf") != NULL &&
+          strstr(meaning, "Progress: not known yet") != NULL &&
+          strstr(meaning, "value=0/0-1000") != NULL &&
+          strstr(meaning, "Open Transfers") != NULL && strstr(meaning, "1 of 3 items") != NULL,
+          "its meaning tree: the line, the bar not known yet, Open Transfers, the counts");
+    struct gfx_rect bar_r = { 0 }, tx_r = { 0 }, item_r = { 0 };
+    bool placed = pui != NULL && kui_rect_of(pui, element_id(bar_path, 4), &bar_r) &&
+                  kui_rect_of(pui, element_id(tx_path, 4), &tx_r) &&
+                  kui_rect_of(pui, element_id(item_path, 3), &item_r);
+    CHECK(placed && tx_r.x >= bar_r.x + bar_r.w && tx_r.y < bar_r.y + bar_r.h &&
+          tx_r.y + tx_r.h > bar_r.y && bar_r.y > item_r.y && bar_r.w > 200,
+          "the Transfers button sits right of the bar, the bar under the line");
+    pi = (struct progress_info){ .line = "Copying holiday \xe2\x80\xae" "fdp.exe\x07",
+                                 .detail = "2 of 3 items - 1 MB of 4 MB", .permille = 250 };
+    progress_box_update(id, &pi);         /* (id 0 headless: refused, nothing) */
+    CHECK(d->permille == -1, "an update for no window changes nothing");
+    CHECK(progress_set(d, &pi) && !progress_set(d, &pi), "changed once, then the same");
+    refresh(d);
+    CHECK(d->permille == 250 && strstr(d->line, "\xe2\x80\xae") == NULL &&
+          strchr(d->line, '\a') == NULL && strstr(d->line, "\xef\xbf\xbd" "fdp.exe") != NULL,
+          "a name's direction and control characters are shown as U+FFFD: %s", d->line);
+    meaning[0] = '\0';
+    kui_meaning(pui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "value=250/0-1000") != NULL,
+          "the bar's value is the share given (250 of 1000)");
+    pi.permille = 4000;
+    (void)progress_set(d, &pi);
+    CHECK(d->permille == 1000, "a share over the whole is the whole");
+    /* the button: the pointer, then the keys (Shift+Tab from Cancel) */
+    test.transfers_opened = 0;
+    struct input_event in = { .x = tx_r.x + tx_r.w / 2, .y = tx_r.y + tx_r.h / 2,
+                              .time_ms = 6000 };
+    dialog_pointer(d->w, &in);
+    in.changed = in.buttons = BUTTON_LEFT;
+    dialog_pointer(d->w, &in);
+    in.buttons = 0;
+    dialog_pointer(d->w, &in);
+    CHECK(test.transfers_opened == 1 && d->used, "its Transfers button opens Transfers; the "
+          "box stays (%d)", test.transfers_opened);
+    /* (the click gave it the keys: back to Cancel, where the box opens) */
+    static const char *const cancel_path[] = { "footer", "button-0" };
+    (void)kui_act(pui, element_id(cancel_path, 2), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
+    send_key(d, KUI_KEY_TAB, KUI_MOD_SHIFT);
+    send_key(d, KUI_KEY_ENTER, 0);
+    CHECK(test.transfers_opened == 2 && d->used, "... and from the keys (%d)",
+          test.transfers_opened);
+    if (!d->used) {
+        close_all();
+        return;                         /* (the rest needs the box) */
+    }
+    CHECK(kui_act(pui, element_id(tx_path, 4), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 0) < 0,
+          "an agent can't press it (as Show Transfers)");
+    settle(d);
+    CHECK(test.transfers_opened == 2, "... and nothing opened");
+    send_key(d, 'c', KUI_MOD_CTRL);
+    CHECK(strstr(test.copied, "Copying to the desktop") != NULL &&
+          strstr(test.copied, "2 of 3 items") != NULL, "Ctrl+C copies the box's words");
+    send_key(d, KUI_KEY_TAB, 0);
     send_key(d, KUI_KEY_ENTER, 0);
     CHECK(!d->used, "Cancel (Enter) closes it");
+    /* a plain message's view has none of it */
+    message_box("Notepad", "Notepad has stopped working.", "info");
+    d = last_open();
+    CHECK(d != NULL && !kui_rect_of(kui_app_ui(d->app), element_id(tx_path, 4), &tx_r),
+          "a message has no Transfers button");
+    close_all();
 
     /* No memory for the toolkit: a message and the question still show,
      * drawn plainly; Run says why it can't open. */
@@ -2517,9 +2683,12 @@ static void dialogs_checks(const char *root)
 /* Each dialog's picture (golden.h), with fixed facts. */
 struct dialog_picture { const char *name; uint64_t expected; };
 static const struct dialog_picture dialog_pictures[] = {
-    { "message", 0x41dbda1d6980f862ull }, { "message-long", 0xc97b0ed63f91d75full }, { "run", 0x0af2b187a4bc8c83ull }, { "run-list", 0x11c78fdacad30ca1ull }, { "run-above", 0x4417190ef3509c34ull },
-    { "run-typing", 0xce09b52980cc09cbull }, { "run-light", 0xda219f13fe6df1bdull }, { "run-contrast", 0xa9f6df04b2ab0db6ull },
-    { "about", 0xf241487cdc5a951bull }, { "power", 0x2bb2c1b112dffd32ull }, { "progress", 0x7a7fbfa0d9ace4c3ull },
+    { "message", 0x41dbda1d6980f862ull }, { "message-long", 0xc97b0ed63f91d75full }, { "run", 0xb31bf53433744cdfull }, { "run-list", 0x7cc4c4d5ff3c0987ull }, { "run-above", 0xd7f6a11e8ffaea92ull },
+    { "run-typing", 0xc03ceef501b1b7bdull }, { "run-light", 0xb44ecab72c91e158ull }, { "run-contrast", 0xfef8a9a2d0314e06ull },
+    { "about", 0xf241487cdc5a951bull }, { "power", 0x2bb2c1b112dffd32ull }, { "progress", 0x210608d03fd6af49ull },
+    { "progress-light", 0x3e8548eabc76474dull }, { "progress-contrast", 0x8ad08607b243d831ull },
+    { "progress-long", 0x5fc62f56fee25e59ull },
+    { "progress-waiting", 0xeff7e7df9c0c028eull },
     { "message-light", 0x1917e95095b29ee3ull }, { "message-plain", 0xc5fd4d606e5c0425ull },
 };
 
@@ -2577,8 +2746,25 @@ static int dialogs_pictures(void)
         } else if (strcmp(name, "power") == 0) {
             power_question_show(30);
         } else {
-            progress_box_open("Copying", "Copying 3 of 12 items to Documents: report.pdf "
-                              "(1.2 MB of 4.0 MB)");
+            /* A copy's box: dark, light and high contrast; a long name cut
+             * to the box; a job still waiting for its turn. */
+            if (strcmp(name, "progress-light") == 0)
+                desktop.choices.dark = 0;
+            if (strcmp(name, "progress-contrast") == 0)
+                desktop.choices.high_contrast = true;
+            struct progress_info p = { .line = "Copying report.pdf",
+                                       .detail = "3 of 12 items - 1.2 MB of 4.0 MB",
+                                       .permille = 300 };
+            if (strcmp(name, "progress-long") == 0)
+                p = (struct progress_info){
+                    .line = "Moving The quarterly report for the board meeting, final version "
+                            "with all the appendices (2).pdf",
+                    .detail = "7 of 40 items - 61.5 MB of 102 MB", .permille = 603 };
+            if (strcmp(name, "progress-waiting") == 0)
+                p = (struct progress_info){
+                    .line = "Waiting for its turn",
+                    .detail = "Another copy goes first, and 1 more waits", .permille = -1 };
+            progress_box_open("Copying to the desktop", &p);
         }
         struct dialog *d = last_open();
         if (d == NULL || d->w == NULL) {

@@ -319,13 +319,13 @@ Busy: a turning arc.
 
 ### field
 
-A one-line text box (search: a magnifier, Esc clears).
+A one-line text box (search: a magnifier, Esc clears; bare: no face or edge).
 
 - Role in the meaning tree: `textbox`
 - Holds: text (its label)
 - In layout files: yes
 - A control (a template draws it); takes input
-- Variants: plain search
+- Variants: plain search bare
 - Sends (its msg, with .what):
   - `PRESS`: each edit; Enter; .value KUI_EDIT_CHANGED, or KUI_EDIT_SUBMIT on Enter; .text the text (text_len bytes)
 - States: hot focused disabled over empty away

@@ -626,6 +626,13 @@ static bool line_icon(struct gfx_surface *s, float cx, float cy, uint32_t which,
         pl(&p, 2.0f, -7.0f, 2.0f, -4.0f);
         pl(&p, 2.0f, -4.0f, 5.0f, -4.0f);
         return true;
+    case KUI_MARK_TRANSFERS:
+        /* the panel's Transfers glyph (desktop/panel.c, look/glyphs.c) */
+        pl(&p, -6.0f, -3.0f, 5.0f, -3.0f);
+        pl(&p, 2.0f, -6.0f, 5.0f, -3.0f);
+        pl(&p, -6.0f, 3.5f, 5.0f, 3.5f);
+        pl(&p, -3.0f, 6.5f, -6.0f, 3.5f);
+        return true;
     default:
         return false;
     }

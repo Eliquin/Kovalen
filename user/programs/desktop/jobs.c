@@ -43,9 +43,10 @@
  *
  * WHAT THE WORKERS SHARE
  * Nothing: each job has its own paths, report, results and connection;
- * the main thread reads `items_done`, `items_total` and `finished` with
- * atomics, and writes only `cancel`. The results are read only after
- * `finished`.
+ * the main thread reads `items_done`, `items_total`, `bytes_done`,
+ * `bytes_total`, `counted` and `finished` with atomics and the current
+ * file's name under `current_lock` (jobs_current_name), and writes only
+ * `cancel`. The results are read only after `finished`.
  */
 #include "desktop.h"
 #include "fileops/fileops.h"
@@ -76,9 +77,33 @@ static void job_progress(void *arg, const struct tx_progress *p, uint64_t before
                          uint32_t before_items)
 {
     struct desk_job *j = arg;
-    (void)before_bytes;
     __atomic_store_n(&j->items_done, before_items + p->items_done, __ATOMIC_RELEASE);
     __atomic_store_n(&j->items_total, before_items + p->items_total, __ATOMIC_RELEASE);
+    __atomic_store_n(&j->bytes_done, before_bytes + p->bytes_done, __ATOMIC_RELEASE);
+    __atomic_store_n(&j->bytes_total, before_bytes + p->bytes_total, __ATOMIC_RELEASE);
+    /* transferk lists every item first (its walk: the totals still grow,
+     * nothing is worked on yet); once an item is worked on or done, the
+     * totals are the job's whole. */
+    if (p->current != TJ_NONE || p->items_done > 0)
+        __atomic_store_n(&j->counted, 1, __ATOMIC_RELEASE);
+}
+
+/* The name of the file or folder transferk works on now (batch.c looks
+ * it up): for the box; "" when it can't be told. */
+static void job_current(void *arg, uint32_t item, const char *name)
+{
+    struct desk_job *j = arg;
+    (void)item;
+    mutex_lock(&j->current_lock);
+    strlcpy(j->current, name, sizeof j->current);
+    mutex_unlock(&j->current_lock);
+}
+
+void jobs_current_name(struct desk_job *j, char *out, size_t size)
+{
+    mutex_lock(&j->current_lock);
+    strlcpy(out, j->current, size);
+    mutex_unlock(&j->current_lock);
 }
 
 static void job_note(void *arg, const char *what, const char *why)
@@ -131,7 +156,7 @@ static void work(struct desk_job *j)
         }
     }
     struct tb_batch b = { .items = items, .count = j->count, .on_progress = job_progress,
-                          .cancelled = job_cancelled, .note = job_note, .arg = j };
+                          .on_current = job_current, .cancelled = job_cancelled, .note = job_note, .arg = j };
     err = tb_run(&c, &b);
     if (err == -ENOMEM) {
         j->report.failures++;
