@@ -2831,6 +2831,7 @@ bool command_enabled(enum command c)
      * (an editor, a viewer, Kondensar, Settings' install): off. Open stays
      * (a folder opens here; a file's program is refused with the reason). */
     if (app.root_task && (c == CMD_OPEN_NOTEPAD || c == CMD_OPEN_IMGVIEW ||
+                          c == CMD_OPEN_DEFAULT || c == CMD_CHOOSE_DEFAULT ||
                           c == CMD_OPEN_PAINT || c == CMD_OPEN_MUSIC || c == CMD_OPEN_VIDEO ||
                           c == CMD_EXTRACT_HERE || c == CMD_EXTRACT_TO || c == CMD_COMPRESS ||
                           c == CMD_INSTALL_APP || c == CMD_TERMINAL))
@@ -2842,6 +2843,9 @@ bool command_enabled(enum command c)
     case CMD_OPEN_PAINT:    return app.selected == 1 && kind == KIND_IMAGE && !app.in_trash;
     case CMD_OPEN_MUSIC:    return app.selected == 1 && kind == KIND_AUDIO && !app.in_trash;
     case CMD_OPEN_VIDEO:    return app.selected == 1 && kind == KIND_VIDEO && !app.in_trash;
+    case CMD_OPEN_DEFAULT:  return app.selected == 1 && kind != KIND_FOLDER &&
+                                   kind != KIND_SHORTCUT && kind != KIND_PROGRAM && !app.in_trash;
+    case CMD_CHOOSE_DEFAULT: return !files_standalone();
     case CMD_OPEN_WINDOW:   return app.selected == 1 && kind == KIND_FOLDER && !files_standalone();
     case CMD_OPEN_LOCATION: return app.selected == 1 && app.list.virtual_view;
     case CMD_NEW_FOLDER:
@@ -2948,6 +2952,12 @@ bool command_run(enum command c)
                    : c == CMD_OPEN_MUSIC ? "music" : c == CMD_OPEN_VIDEO ? "video" : "imgview",
                    path, path_name(path));
         }
+        break;
+    case CMD_OPEN_DEFAULT:
+        open_selected();                /* one file: with its default app */
+        break;
+    case CMD_CHOOSE_DEFAULT:
+        launch("settings", "apps/defaults", "Settings");
         break;
     case CMD_OPEN_WINDOW:
         if (primary_path(path))
@@ -3114,7 +3124,7 @@ static struct menu_item marked(enum command c, const char *shortcut, uint8_t mar
 }
 
 /* Submenus must outlive menu_show(): they live here. */
-static struct menu_item open_with_items[5], sort_items[6], view_items[2], new_items[2];
+static struct menu_item open_with_items[8], sort_items[6], view_items[2], new_items[2];
 
 static int fill_sort_menu(void)
 {
@@ -3180,16 +3190,44 @@ void open_context_menu(int32_t x, int32_t y)
         if (kind == KIND_FOLDER) {
             items[n++] = marked(CMD_OPEN_WINDOW, NULL, KUI_MARK_LIST);
         } else {
+            /* The person's default app for the type first (Settings >
+             * Apps > Default apps), the built-in ones that open the kind
+             * (the default's own entry not twice), then a way to choose. */
             int k = 0;
-            open_with_items[k++] = command_item(CMD_OPEN_NOTEPAD, NULL);
-            if (kind == KIND_IMAGE) {
-                open_with_items[k++] = command_item(CMD_OPEN_IMGVIEW, NULL);
-                open_with_items[k++] = command_item(CMD_OPEN_PAINT, NULL);
+            static char default_label[96];
+            char default_program[FILE_PATH_MAX] = "";
+            char path[FILE_PATH_MAX];
+            if (command_enabled(CMD_OPEN_DEFAULT) && primary_path(path)) {
+                struct open_command cmd;
+                open_command_for(path, kind, &cmd);
+                if (!cmd.runs_itself) {
+                    struct default_choice choice;
+                    default_app_read(cmd.type, &choice);
+                    if (cmd.fell_back)
+                        choice.kind = DC_BUILTIN;
+                    char title[64];
+                    default_choice_title(cmd.type, &choice, title, sizeof title);
+                    snprintf(default_label, sizeof default_label, "%s (default)", title);
+                    strlcpy(default_program, cmd.program, sizeof default_program);
+                    open_with_items[k] = command_item(CMD_OPEN_DEFAULT, NULL);
+                    open_with_items[k++].label = default_label;
+                }
             }
-            if (kind == KIND_AUDIO)
-                open_with_items[k++] = command_item(CMD_OPEN_MUSIC, NULL);
-            if (kind == KIND_VIDEO)
-                open_with_items[k++] = command_item(CMD_OPEN_VIDEO, NULL);
+            static const struct { enum command c; const char *program; } builtins[] = {
+                { CMD_OPEN_NOTEPAD, "notepad" }, { CMD_OPEN_IMGVIEW, "imgview" },
+                { CMD_OPEN_PAINT, "paint" }, { CMD_OPEN_MUSIC, "music" },
+                { CMD_OPEN_VIDEO, "video" },
+            };
+            for (size_t b = 0; b < sizeof builtins / sizeof builtins[0]; b++) {
+                bool fits = builtins[b].c == CMD_OPEN_NOTEPAD ||
+                            ((builtins[b].c == CMD_OPEN_IMGVIEW || builtins[b].c == CMD_OPEN_PAINT) &&
+                             kind == KIND_IMAGE) ||
+                            (builtins[b].c == CMD_OPEN_MUSIC && kind == KIND_AUDIO) ||
+                            (builtins[b].c == CMD_OPEN_VIDEO && kind == KIND_VIDEO);
+                if (fits && strcmp(builtins[b].program, default_program) != 0)
+                    open_with_items[k++] = command_item(builtins[b].c, NULL);
+            }
+            open_with_items[k++] = command_item(CMD_CHOOSE_DEFAULT, NULL);
             items[n] = marked(CMD_OPEN_NOTEPAD, NULL, KUI_MARK_LIST);
             items[n].label = "Open with";
             items[n].enabled = app.selected == 1;

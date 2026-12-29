@@ -539,6 +539,7 @@ int      selftest_failures(void);
  * and the copy queue (jobs.c). */
 void     places_selftest(const char *root);
 void     micpill_selftest(void);
+void     notify_selftest(const char *root);
 void     jobs_selftest(const char *root);
 
 /* --------------------------------------------------------- places.c -- */
@@ -1025,6 +1026,19 @@ bool power_question_open(void);
 
 /* Notifications (notify.c): toasts, and the bell's list. */
 void notify(const char *title, const char *body, const char *icon);
+/* A program's notification (WM_NOTIFY from `pid`): shown unless the
+ * person switched its sender off; counted either way (notify.c "PER
+ * APP"). notify_from_subject is the same for a sender already named (NULL:
+ * one that couldn't be): true if it was shown. */
+void notify_from(int64_t pid, const char *title, const char *body, const char *icon);
+bool notify_from_subject(const char *subject, const char *title, const char *body,
+                         const char *icon);
+/* The checked subject of a sender (process_subject, or its path's end). */
+int notify_sender_subject(int64_t pid, char out[48]);
+/* The record (for the self-test) and its save now. */
+struct notify_record;
+const struct notify_record *notify_record_now(uint64_t *unnamed);
+void notify_record_flush(void);
 void notify_draw(struct gfx_surface *s);
 /* The microphone and camera indicators (micpill.c): a pill over every
  * window while any program records, another while any has the camera

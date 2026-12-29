@@ -447,3 +447,110 @@ size_t trash_count(const char *trash)
     handle_close(dir);
     return n;
 }
+
+/* ------------------------------------------------- auto-delete (sweep) -- */
+
+/* Two digits at `p` into *out; false if either isn't a digit. */
+static bool two_digits(const char *p, unsigned *out)
+{
+    if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9')
+        return false;
+    *out = (unsigned)(p[0] - '0') * 10u + (unsigned)(p[1] - '0');
+    return true;
+}
+
+bool trash_note_date(const char *text, size_t size, int64_t *when)
+{
+    static const char key[] = "DeletionDate=";
+    const size_t key_len = sizeof key - 1;
+    for (size_t at = 0; at < size;) {
+        const char *line = text + at;
+        const char *nl = memchr(line, '\n', size - at);
+        size_t len = nl != NULL ? (size_t)(nl - line) : size - at;
+        at += len + 1;
+        if (len < key_len || memcmp(line, key, key_len) != 0)
+            continue;
+        /* Exactly YYYY-MM-DDTHH:MM:SS (what trash_note writes; another
+         * program's note with a zone or fractions is not guessed at). */
+        const char *v = line + key_len;
+        if (len - key_len != 19 || v[4] != '-' || v[7] != '-' || v[10] != 'T' ||
+            v[13] != ':' || v[16] != ':')
+            return false;
+        unsigned hi, lo, mo, d, h, mi, sec;
+        if (!two_digits(v, &hi) || !two_digits(v + 2, &lo) || !two_digits(v + 5, &mo) ||
+            !two_digits(v + 8, &d) || !two_digits(v + 11, &h) || !two_digits(v + 14, &mi) ||
+            !two_digits(v + 17, &sec))
+            return false;
+        struct date_time dt = { .year = (int32_t)(hi * 100u + lo), .month = (uint8_t)mo,
+                                .day = (uint8_t)d, .hour = (uint8_t)h, .minute = (uint8_t)mi,
+                                .second = (uint8_t)sec };
+        /* Before 2020 means the clock wasn't known when it was trashed
+         * (trash_note writes 1970 then): its age is unknown, so it is
+         * never auto-deleted. */
+        if (!time_is_valid(&dt) || dt.year < 2020)
+            return false;
+        *when = time_to_unix(&dt);
+        return true;
+    }
+    return false;
+}
+
+int trash_expired(const char *trash, int64_t now, uint32_t age,
+                  bool (*found)(void *arg, const char *name), void *arg)
+{
+    if (trash == NULL || found == NULL || age == 0 || now <= 0)
+        return -EINVAL;
+    char info[FILE_PATH_MAX];
+    int err = part(trash, "info", NULL, NULL, info);
+    if (err < 0)
+        return err;
+    int dir = file_open(info, FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return dir;
+    const size_t suffix = sizeof INFO_SUFFIX - 1;
+    struct file_entry entry;
+    int scanned = 0, matched = 0;
+    long r;
+    while ((r = dir_read(dir, &entry)) == 1 && scanned < TRASH_SWEEP_NOTES_MAX) {
+        scanned++;
+        size_t n = strlen(entry.name);
+        if (n <= suffix || strcmp(entry.name + n - suffix, INFO_SUFFIX) != 0)
+            continue;
+        char name[FILE_NAME_MAX];
+        if (n - suffix >= sizeof name)
+            continue;
+        memcpy(name, entry.name, n - suffix);
+        name[n - suffix] = '\0';
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strchr(name, '/') != NULL)
+            continue;
+        /* The note, bounded: a note bigger than any trash_note writes is
+         * not one of ours and is left alone. */
+        char path[FILE_PATH_MAX];
+        if (path_join(info, entry.name, path) < 0)
+            continue;
+        int h = file_open(path, FILE_READ);
+        if (h < 0)
+            continue;
+        char text[FILE_PATH_MAX + 128];
+        long got = file_read(h, text, sizeof text);
+        handle_close(h);
+        int64_t when;
+        if (got <= 0 || (size_t)got >= sizeof text || !trash_note_date(text, (size_t)got, &when))
+            continue;
+        /* A date ahead of the clock (the clock was set back): not yet. */
+        if (when > now || now - when < (int64_t)age)
+            continue;
+        /* Only items that are there: an orphan note is trash_tidy's. */
+        char item[FILE_PATH_MAX];
+        struct file_info fi;
+        if (part(trash, "files", name, NULL, item) < 0 || file_stat(item, &fi) < 0)
+            continue;
+        matched++;
+        if (!found(arg, name))
+            break;
+    }
+    handle_close(dir);
+    if (r < 0)
+        return (int)r;
+    return matched;
+}

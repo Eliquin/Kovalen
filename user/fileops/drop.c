@@ -196,23 +196,3 @@ const char *kind_icon_name(enum item_kind kind)
     }
     return "file";
 }
-
-void open_program_for(const char *path, enum item_kind kind, char *out)
-{
-    const char *name = path_name(path);
-    const char *program;
-    if (kind == KIND_PROGRAM || is_program_file(path))
-        program = path;
-    else if (kind != KIND_IMAGE && kind != KIND_AUDIO && kind != KIND_VIDEO &&
-             name_is_archive(name))
-        program = KONDENSAR_APP;
-    else if (kind == KIND_IMAGE)
-        program = "imgview";
-    else if (kind == KIND_AUDIO)
-        program = "music";
-    else if (kind == KIND_VIDEO)
-        program = "video";
-    else
-        program = "notepad";
-    strlcpy(out, program, FILE_PATH_MAX);
-}

@@ -21,6 +21,13 @@
  * configuration folder), N.paused beside a job the person paused (kept
  * across restarts). Replaced files go to the person's Trash.
  *
+ * THE TRASH'S AUTO-DELETE (docs/TRANSFERS.md section 17). Every few
+ * minutes, when the person chose an age in Settings > Storage > Trash
+ * ([files] trash_auto_delete), the notes in the Trash are read and what
+ * has been there longer becomes one Empty-Trash job (ts_trash_expire):
+ * journaled before it starts, so a power cut midway resumes it, shown in
+ * Transfers like any job.
+ *
  * Usage:
  *   transferk                       as the desktop starts it
  *   transferk --test-port NAME [--config DIR] [--trash DIR]
@@ -43,6 +50,10 @@
 #define TICK_MS             (1000u / TX_PROGRESS_HZ)
 #define JOURNAL_FILE_MAX    (256u * 1024 * 1024)    /* a hostile one is refused */
 #define CONFIG_DEFAULT      "/config/transfers"
+#define SWEEP_FIRST_MS      (30u * 1000)        /* after start: let the session settle */
+#define SWEEP_EVERY_MS      (5u * 60 * 1000)    /* then every 5 minutes; 1 h is the
+                                                 * shortest age, so at most 5 min late */
+#define SWEEP_ITEMS_MAX     256u                /* per job; the rest the next sweep */
 
 struct os_state {
     char    dir[FILE_PATH_MAX];         /* the journals                     */
@@ -492,6 +503,61 @@ static int serve_one(struct ts_service *s, int port, uint64_t ms)
     return 1;
 }
 
+/* ----------------------------------------------- the Trash's auto-delete -- */
+
+struct sweep_list {
+    char (*names)[FILE_NAME_MAX];
+    uint32_t count;
+};
+
+static bool sweep_found(void *arg, const char *name)
+{
+    struct sweep_list *l = arg;
+    if (l->count >= SWEEP_ITEMS_MAX)
+        return false;
+    snprintf(l->names[l->count++], FILE_NAME_MAX, "%s", name);
+    return l->count < SWEEP_ITEMS_MAX;
+}
+
+/* One sweep with age `age` seconds at `now`: the job's number in *job
+ * (0 if nothing was old enough). 0, or why not (-EBUSY: another Trash
+ * job waits; the next sweep tries again). */
+static int sweep_trash(struct ts_service *s, uint32_t age, int64_t now, uint64_t *job)
+{
+    *job = 0;
+    if (st.trash[0] == '\0' || s->trash_files[0] == '\0' || age == 0)
+        return 0;
+    static char names[SWEEP_ITEMS_MAX][FILE_NAME_MAX];     /* (main thread only) */
+    struct sweep_list l = { .names = names, .count = 0 };
+    int found = trash_expired(st.trash, now, age, sweep_found, &l);
+    if (found < 0)
+        return found == -ENOENT ? 0 : found;
+    if (l.count == 0)
+        return 0;
+    const char *list[SWEEP_ITEMS_MAX];
+    for (uint32_t i = 0; i < l.count; i++)
+        list[i] = names[i];
+    int err = ts_trash_expire(s, list, l.count, job);
+    if (err == 0)
+        program_log(LOG_INFO, "transferk: auto-delete: %u item%s older than the Trash's "
+                    "limit (job %llu)", l.count, l.count == 1 ? "" : "s",
+                    (unsigned long long)*job);
+    return err;
+}
+
+/* The sweep as the loop runs it: the person's setting, read now. */
+static void sweep_now(struct ts_service *s)
+{
+    uint32_t age = system_trash_age_load();
+    int64_t now = 0;
+    if (age == 0 || unix_time(&now) < 0 || now <= 0)
+        return;                         /* never, or the clock is unknown */
+    uint64_t job;
+    int err = sweep_trash(s, age, now, &job);
+    if (err < 0 && err != -EBUSY)
+        program_log(LOG_PROBLEM, "transferk: auto-delete: %s", error_name(err));
+}
+
 /* The message loop, until the desktop that started us is gone (`desktop`
  * its port, or -1 in test mode): then the session is over, and the jobs
  * wait in their journals for the next one. The desktop's port is watched
@@ -503,6 +569,7 @@ static int serve_one(struct ts_service *s, int port, uint64_t ms)
 static int serve(struct ts_service *s, int port, int desktop)
 {
     uint64_t next_tick = uptime_ms() + TICK_MS;
+    uint64_t next_sweep = uptime_ms() + SWEEP_FIRST_MS;
     for (;;) {
         uint64_t now = uptime_ms();
         struct handle_wait w[2] = {
@@ -532,6 +599,10 @@ static int serve(struct ts_service *s, int port, int desktop)
         if (uptime_ms() >= next_tick) {
             ts_tick(s);
             next_tick = uptime_ms() + TICK_MS;
+        }
+        if (uptime_ms() >= next_sweep) {
+            sweep_now(s);
+            next_sweep = uptime_ms() + SWEEP_EVERY_MS;
         }
     }
 }
@@ -846,6 +917,46 @@ static int selftest(void)
     CHECK(selftest_job(&s, svc, mine, 25, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, dst, outside, own,
                        1, &tj) == -EINVAL && last_reply.rule == TX_RULE_TRASH,
           "a restore from outside the Trash refused");
+
+    /* The auto-delete (section 17): two items, one put there "40 days
+     * ago", one now; a note with a date before the clock was known and a
+     * malformed one are never taken. */
+    const char *const notes[][2] = {
+        { "old.txt", "[Trash Info]\nPath=/x/old.txt\nDeletionDate=2026-11-01T10:00:00\n" },
+        { "new.txt", "[Trash Info]\nPath=/x/new.txt\nDeletionDate=2026-12-11T08:59:59\n" },
+        { "unknown.txt", "[Trash Info]\nPath=/x/u.txt\nDeletionDate=1970-01-01T00:00:00\n" },
+        { "odd.txt", "[Trash Info]\nPath=/x/o.txt\nDeletionDate=2026-13-01T00:00:00\n" },
+    };
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "%s/%s", trash_files, notes[i][0]);
+        char note[FILE_PATH_MAX];
+        snprintf(note, sizeof note, "%s/info/%s.trashinfo", trash, notes[i][0]);
+        CHECK(write_file(p, "x") == 0 && write_file(note, notes[i][1]) == 0, "planted");
+    }
+    int64_t when = 0;
+    CHECK(trash_note_date(notes[0][1], strlen(notes[0][1]), &when) && when == 1793527200,
+          "a note's date read");
+    CHECK(!trash_note_date(notes[2][1], strlen(notes[2][1]), &when) &&
+          !trash_note_date(notes[3][1], strlen(notes[3][1]), &when) &&
+          !trash_note_date("DeletionDate=2026-12-01T10:00:00Z", 33, &when) &&
+          !trash_note_date("DeletionDate=2026-12-01 10:00:00", 32, &when) &&
+          !trash_note_date("Path=/a", 7, &when), "odd dates refused");
+    /* 2026-12-11T10:00:00 UTC, as if now; 30 days: only old.txt. */
+    const int64_t now = 1796983200;
+    uint64_t sj = 0;
+    CHECK(sweep_trash(&s, 30u * 86400, now, &sj) == 0 && sj != 0, "a sweep job");
+    CHECK(selftest_reaches(&s, svc, mine, sj, TX_FINISHED), "the sweep ran");
+    snprintf(p, sizeof p, "%s/old.txt", trash_files);
+    CHECK(file_stat(p, &info) == -ENOENT && trash_origin(trash, "old.txt", origin) < 0,
+          "old.txt deleted, its note too");
+    CHECK(trash_count(trash) == 3, "the rest kept");
+    /* Nothing more at 30 days; at 1 h new.txt (one hour and a second old). */
+    CHECK(sweep_trash(&s, 30u * 86400, now, &sj) == 0 && sj == 0, "nothing more to do");
+    CHECK(sweep_trash(&s, 3600, now, &sj) == 0 && sj != 0 &&
+          selftest_reaches(&s, svc, mine, sj, TX_FINISHED), "1 h");
+    CHECK(trash_count(trash) == 2, "unknown.txt and odd.txt kept for ever");
+    CHECK(sweep_trash(&s, 0, now, &sj) == 0 && sj == 0, "never: nothing");
+    CHECK(trash_expired(trash, 0, 3600, sweep_found, NULL) == -EINVAL, "no clock: refused");
 
     ts_stop(&s);
     handle_close(svc);

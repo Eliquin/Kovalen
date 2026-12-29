@@ -1853,6 +1853,54 @@ static void test_trash_jobs_in_service(void)
     ts_stop(&s);
 }
 
+/* The Trash's auto-delete (ts_trash_expire): transferk's own sweep makes
+ * an Empty-Trash job of plain names; it is journaled, runs like any, and
+ * takes its notes with it. Paths and odd names are refused, and so is a
+ * sweep while another Trash job waits. */
+static void test_trash_expire(void)
+{
+    trash_svc_world();
+    put_file(TRASH_FILES "/old.txt", "old", 1);
+    put_file(NOTES "/old.txt.trashinfo", "Path=/src/old.txt", 1);
+    put_file(TRASH_FILES "/new.txt", "new", 1);
+    put_file(NOTES "/new.txt.trashinfo", "Path=/src/new.txt", 1);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, NULL) == 0);
+    const char *one[] = { "old.txt" };
+    CHECK(ts_trash_expire(&s, one, 1, NULL) == -ENOENT);        /* no Trash */
+    ts_stop(&s);
+    os_reset();
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    const char *bad[][1] = { { "a/b" }, { ".." }, { "." }, { "" }, { "/dst/files/old.txt" } };
+    for (int i = 0; i < 5; i++)
+        CHECK(ts_trash_expire(&s, bad[i], 1, NULL) == -EINVAL);
+    CHECK(ts_trash_expire(&s, one, 0, NULL) == -EINVAL);
+    CHECK(ts_trash_expire(&s, NULL, 1, NULL) == -EINVAL);
+    CHECK(s.job_count == 0);
+    /* A Restore that pauses (a file in the way): the sweep waits. */
+    const char *back[] = { TRASH_FILES "/new.txt" };
+    const char *own[] = { "" };
+    uint64_t blocked;
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src/x.txt/deeper", back, own, 1, 0,
+                    &blocked) == 0);
+    CHECK(reaches(&p, blocked, TX_PAUSED));
+    CHECK(ts_trash_expire(&s, one, 1, NULL) == -EBUSY);
+    CHECK(control(&p, TX_CANCEL, blocked) == 0 && reaches(&p, blocked, TX_CANCELLED));
+    /* Now it is made, journaled, and deletes only what it names. */
+    uint64_t job = 0;
+    CHECK(ts_trash_expire(&s, one, 1, &job) == 0 && job != 0);
+    CHECK(journal_bytes(job) > 0);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(!exists(TRASH_FILES "/old.txt") && !noted("old.txt"));
+    CHECK(exists(TRASH_FILES "/new.txt") && noted("new.txt"));
+    struct tx_job_record rec;
+    CHECK(state_of(&p, job, &rec) == TX_FINISHED && rec.op == TJ_DELETE &&
+          (rec.flags & TJ_TRASH) != 0);
+    ts_stop(&s);
+}
+
 /* TX_FILTER_TOPS while the job runs (the mirror's names at the
  * destination, a kept-both one too), and paged. */
 /* TR4 review: a journal read back at start meets the rules a request
@@ -2800,6 +2848,7 @@ int main(void)
     test_file_act_waits_for_the_walk();
     test_trash_rules_in_service();
     test_trash_jobs_in_service();
+    test_trash_expire();
     test_tops_live_and_paged();
     test_connections_of_one_program();
     test_connection_limits();

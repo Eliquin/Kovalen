@@ -1659,6 +1659,56 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
     ts_tick(s);                                 /* start it now if it may  */
 }
 
+/* The Trash's auto-delete (Settings > Storage > Trash; docs/TRANSFERS.md
+ * section 17): transferk's own sweep found `names` in the Trash older than
+ * the person's limit. They become one Empty-Trash job (TJ_DELETE with
+ * TJ_TRASH), made exactly as a program's would be and journaled before it
+ * is listed, so a power cut midway resumes it at the next start, and the
+ * Transfers window shows it like any other. Each name must be a plain
+ * file name (no "/", "." or ".."): the paths are built here, directly in
+ * the person's Trash, so nothing outside it can be named. */
+int ts_trash_expire(struct ts_service *s, const char *const *names, uint32_t count,
+                    uint64_t *job_id)
+{
+    if (s == NULL || names == NULL || count == 0 || count > TJ_SOURCES_MAX)
+        return -EINVAL;
+    if (s->trash_files[0] == '\0')
+        return -ENOENT;
+    for (uint32_t i = 0; i < count; i++)
+        if (names[i] == NULL || !tj_name_ok(names[i]))
+            return -EINVAL;
+    /* One Trash job at a time is the Trash's rule anyway (trash_class);
+     * a sweep while one waits would list the same items twice, or race a
+     * Restore the person has just asked for. The next sweep tries again. */
+    for (uint32_t i = 0; i < s->job_count; i++)
+        if (!ended(s->jobs[i]) && trash_class(s->jobs[i]))
+            return -EBUSY;
+    if (!make_room(s, false))
+        return -EBUSY;
+    struct tj_job built;
+    uint64_t id = next_free_id(s);
+    int err = tj_init(&built, TJ_DELETE, TJ_ASK, TJ_TRASH, id, "/", true);
+    if (err < 0)
+        return err;
+    err = tj_set_who(&built, s->uid, 0);
+    char path[TJ_PATH_MAX];
+    for (uint32_t i = 0; err == 0 && i < count; i++) {
+        int n = snprintf(path, sizeof path, "%s/%s", s->trash_files, names[i]);
+        err = n < 0 || (size_t)n >= sizeof path ? -ENAMETOOLONG : tj_add_source(&built, path);
+    }
+    if (err < 0) {
+        tj_free(&built);
+        return err;
+    }
+    err = queue_built(s, &built);           /* frees `built` either way */
+    if (err < 0)
+        return err;
+    if (job_id != NULL)
+        *job_id = id;
+    ts_tick(s);                             /* start it now if it may   */
+    return 0;
+}
+
 /* The person's answer to an agent's job (TX_ALLOW, TX_DENY). */
 static void do_answer(struct ts_service *s, struct ts_client *c, uint16_t type,
                       const struct tx_job_ref *m, struct ts_job *job)

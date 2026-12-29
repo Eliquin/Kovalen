@@ -845,14 +845,27 @@ static void open_index(long index)
         const char *argv[] = { "files", path };
         err = program_launch_argv("files", argv, 2);
     } else {
-        char program[FILE_PATH_MAX];
-        open_program_for(path, kind, program);
-        if (strcmp(program, path) == 0) {
+        /* the person's default app for the type (fileops' default_apps.c) */
+        struct open_command cmd;
+        open_command_for(path, kind, &cmd);
+        if (cmd.runs_itself) {
             const char *argv[] = { path_name(path) };
             err = program_launch_argv(path, argv, 1);
+        } else if (cmd.flag != NULL) {
+            const char *argv[] = { cmd.program, cmd.flag, path };
+            err = program_launch_argv(cmd.program, argv, 3);
         } else {
-            const char *argv[] = { program, path };
-            err = program_launch_argv(program, argv, 2);
+            const char *argv[] = { cmd.program, path };
+            err = program_launch_argv(cmd.program, argv, 2);
+        }
+        if (err == 0 && cmd.fell_back) {
+            const struct default_type_info *t = default_type_info(cmd.type);
+            char text[200];
+            snprintf(text, sizeof text, "Your default app for %s can't be used now, so it "
+                     "was opened with %s. Settings > Apps > Default apps says why.",
+                     t != NULL ? t->title : "this file",
+                     t != NULL ? t->builtin_title : "Notepad");
+            message_box("Default app", text, "info");
         }
     }
     if (err < 0) {
@@ -1169,7 +1182,7 @@ static void shortcuts_of_selected(void)
  * and the shortcut and terminal items. What `chosen` gets: */
 enum { IM_NONE, IM_CUT, IM_COPY, IM_PASTE_INTO, IM_RENAME, IM_TRASH, IM_OPEN, IM_OPEN_WINDOW,
        IM_COMPRESS, IM_COPY_PATH, IM_PROPERTIES, IM_SHORTCUT, IM_TARGET, IM_TERMINAL,
-       IM_WITH = 100 };
+       IM_WITH_DEFAULT, IM_CHOOSE_DEFAULT, IM_WITH = 100 };
 
 /* Open with: the built-in programs that open this kind, as Files offers. */
 static const char *const with_programs[] = { "notepad", "imgview", "paint", "music", "video" };
@@ -1310,6 +1323,16 @@ static void icon_menu_chosen(int id, void *context)
     case IM_PROPERTIES: properties_of(icons.focus); break;
     case IM_SHORTCUT:   shortcuts_of_selected(); break;
     case IM_TARGET:     open_target_location(icons.focus); break;
+    case IM_WITH_DEFAULT:
+        if (icons.focus >= 0)
+            open_index(icons.focus);    /* opens with the default (open_command_for) */
+        break;
+    case IM_CHOOSE_DEFAULT: {
+        const char *argv[] = { "settings", "apps/defaults" };
+        if (program_launch_argv("settings", argv, 2) < 0)
+            message_box("Open with", "Settings couldn't be started.", "info");
+        break;
+    }
     case IM_TERMINAL:
         if (icons.focus >= 0 && path_of(icons.focus, path) == 0)
             app_launch(app_index_of("terminal"), path);
@@ -1333,10 +1356,36 @@ static void open_icon_menu(int32_t x, int32_t y)
                                          !clipboard_has(CLIPBOARD_FILES), IM_PASTE_INTO };
     tools[t++] = (struct menu_tool){ KUI_MARK_RENAME, "Rename", !one || f < 0, IM_RENAME };
     tools[t++] = (struct menu_tool){ KUI_MARK_TRASH, "Move to Trash", false, IM_TRASH };
-    static struct menu_item with[WITH_COUNT];
+    /* Open with: the person's default app for the type first (Settings >
+     * Apps > Default apps; default_apps.c), the built-in programs that
+     * open the kind, and a way to choose another default. */
+    static struct menu_item with[WITH_COUNT + 2];
+    static char default_label[96];
     int w = 0;
+    char default_program[FILE_PATH_MAX] = "";
+    if (one && f >= 0 && !folder && !shortcut) {
+        char path[FILE_PATH_MAX];
+        if (path_of(f, path) == 0) {
+            struct open_command cmd;
+            open_command_for(path, kind, &cmd);
+            if (!cmd.runs_itself) {
+                struct default_choice c;
+                default_app_read(cmd.type, &c);
+                if (cmd.fell_back)
+                    c.kind = DC_BUILTIN;
+                char title[64];
+                default_choice_title(cmd.type, &c, title, sizeof title);
+                snprintf(default_label, sizeof default_label, "%s (default)", title);
+                strlcpy(default_program, cmd.program, sizeof default_program);
+                int app = app_index_of(cmd.program);
+                with[w++] = (struct menu_item){ .label = default_label,
+                                                .icon = app >= 0 ? apps[app].icon : NULL,
+                                                .id = IM_WITH_DEFAULT };
+            }
+        }
+    }
     for (size_t k = 0; k < WITH_COUNT && one; k++)
-        if (with_fits(k, kind)) {
+        if (with_fits(k, kind) && strcmp(with_programs[k], default_program) != 0) {
             int app = app_index_of(with_programs[k]);
             with[w++] = (struct menu_item){ .label = app >= 0 ? apps[app].name : with_programs[k],
                                             .icon = app >= 0 ? apps[app].icon : NULL,
@@ -1352,9 +1401,12 @@ static void open_icon_menu(int32_t x, int32_t y)
     else if (shortcut)
         items[n++] = (struct menu_item){ .label = "Open target location",
                                          .mark = KUI_MARK_FOLDER, .id = IM_TARGET };
-    else if (w > 0)
+    else if (w > 0) {
+        with[w++] = (struct menu_item){ .label = "Choose the default app...",
+                                        .id = IM_CHOOSE_DEFAULT };
         items[n++] = (struct menu_item){ .label = "Open with", .mark = KUI_MARK_LIST,
                                          .sub = with, .sub_count = w };
+    }
     if (!shortcut)
         items[n++] = (struct menu_item){ .label = "Compress...", .mark = KUI_MARK_ARCHIVE,
                                          .id = IM_COMPRESS };
@@ -2218,6 +2270,7 @@ int icons_selftest(const char *only)
     if (all) {
         micpill_selftest();
         selftest_shortcut_badge();
+        notify_selftest(root);
     }
 
     /* Cleaning up, whatever happened. */

@@ -30,6 +30,7 @@
  *   - an attached handle we didn't ask for is closed at once, so a
  *     program can't fill our handle table.
  */
+#include "clipboard.h"
 #include "desktop.h"
 #include "fileops/fileops.h"
 #include "app_catalog.h"
@@ -345,10 +346,33 @@ static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
  * welcome. The file is read again only when the settings library says
  * it changed; the hour is looked at on each pass (every SETTINGS_MS).
  */
+/* The clipboard's history ([clipboard] in the system domain; Settings >
+ * Clipboard) is the kernel's, switched off at every log-out: the desktop
+ * hands it the person's choice at login and whenever the file changes,
+ * so nothing is recorded before the person's session starts or after
+ * they turn it off. A refusal is logged once per change, not per pass. */
+static void clipboard_history_apply(const struct system_prefs *p)
+{
+    struct clipboard_history_config want = {
+        .enabled = p->clip_history, .max_items = p->clip_history_size,
+        .clear_at_logout = p->clip_clear_at_logout,
+    }, now;
+    if (clipboard_history_config(&now) == 0 && memcmp(&now, &want, sizeof now) == 0)
+        return;
+    int err = clipboard_history_configure(&want);
+    /* -EPERM: this desktop's account is not the session's person (a
+     * test's desktop as root): the clipboard isn't ours to set */
+    if (err < 0 && err != -EPERM)
+        program_log(LOG_PROBLEM, "desktop: the clipboard's history can't be set: %s",
+                    error_name(err));
+}
+
 void system_choices_refresh(bool file_changed)
 {
-    if (file_changed)
+    if (file_changed) {
         system_prefs_read(desktop.system, &desktop.system_prefs);
+        clipboard_history_apply(&desktop.system_prefs);
+    }
     int64_t now = 0;
     unsigned hour = 12;
     if (unix_time(&now) == 0) {
@@ -532,7 +556,7 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             terminate(m->title, sizeof m->title);
             terminate(m->body, sizeof m->body);
             terminate(m->icon, sizeof m->icon);
-            notify(m->title, m->body, m->icon);
+            notify_from(pid, m->title, m->body, m->icon);   /* the person's switch */
         }
         return;
     }
@@ -1433,6 +1457,7 @@ static int start_up(void)
 static void shut_down(void)
 {
     transfers_stop();
+    notify_record_flush();              /* what was counted since the last save */
     /* Dropping every program: they see our port hang up and get
      * WM_EVENT_GONE; the wm library then gives up its windows. */
     for (int i = 0; i < MAX_CLIENTS; i++)

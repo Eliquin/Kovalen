@@ -164,6 +164,7 @@ const char *command_label(enum command c)
         [CMD_SHORTCUT_DESKTOP] = "Add shortcut to desktop",
         [CMD_SHORTCUT_TARGET] = "Open target location",
         [CMD_PASTE_INTO] = "Paste into folder",
+        [CMD_OPEN_DEFAULT] = "Default app", [CMD_CHOOSE_DEFAULT] = "Choose the default app...",
     };
     return c < CMD_COUNT && labels[c] != NULL ? labels[c] : "";
 }
