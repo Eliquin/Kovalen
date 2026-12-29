@@ -1,6 +1,6 @@
 /*
  * arppin.h - pinned ARP entries per network (K807; abi/net.h
- * NET_ARP_PIN_SET).
+ * NET_FW_ARP_PIN_SET).
  *
  * WHY. ARP believes whoever answers. net.c already keeps a fresh entry
  * against another MAC and asks the old MAC before handing an address on
@@ -27,8 +27,15 @@
  * own answers refresh the cache as usual. A wired pin is honest about
  * what it can't know: another wired network whose gateway has the same
  * address (192.168.1.1 is everywhere) looks like an impostor, and is
- * refused - the refusals and NET_ARP_PINS show it, and root takes the
+ * refused - the refusals and NET_FW_ARP_PINS show it, and root takes the
  * pin off (or never pins a wired network the machine leaves).
+ *
+ * WHAT A PIN CAN'T DO (a limit of the design, K921): the network is told
+ * apart by the gateway's address the DHCP answer gives. A rogue DHCP
+ * server that answers first with another gateway address (its own) makes
+ * it another network to the pin, which then simply doesn't hold - the
+ * impostor needs no ARP lie at all. Pinning the DHCP server, or keeping
+ * the address the pin saw, is K921.
  *
  * WHO. Changes are root's and never an agent's (firewall.c checks before
  * calling here, audits them and saves the pins in firewall.conf; a pin
@@ -61,12 +68,12 @@ const uint8_t *arppin_mac_locked(struct netdev *dev, uint32_t address);
  * another MAC. Counted, noted, logged at powers of two. */
 void arppin_refused_locked(struct netdev *dev, uint32_t address, const uint8_t *mac);
 
-/* NET_ARP_PIN_SET's work (the caller checked who asks): add or take off
+/* NET_FW_ARP_PIN_SET's work (the caller checked who asks): add or take off
  * a pin. `done` (may be NULL): the pin as stored or taken off, with its
  * network filled in. Takes the net lock. */
 int arppin_set(const struct net_arp_pin *in, struct net_arp_pin *done);
 
-/* NET_ARP_PINS: every pin with where it holds now and its counters (up to
+/* NET_FW_ARP_PINS: every pin with where it holds now and its counters (up to
  * `max`); returns how many there are. Takes the net lock. */
 size_t arppin_list(struct net_arp_pin *out, size_t max);
 

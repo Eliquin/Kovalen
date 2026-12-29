@@ -386,13 +386,13 @@ int firewall_app_cap(const char *app, uint64_t bytes);
 /* K807, pinned ARP entries (arppin.h): is `p` one that may be stored and
  * saved - its network (a gateway address; a name exactly when WIRELESS),
  * its address and its MAC all ones a machine can have, nothing else set?
- * The kernel's NET_ARP_PIN_SET and firewall.conf's reader both ask
+ * The kernel's NET_FW_ARP_PIN_SET and firewall.conf's reader both ask
  * (firewall_conf.c: no locks, built for the fuzzer too). */
 bool firewall_arp_pin_valid(const struct net_arp_pin *p);
-/* NET_ARP_PIN_SET's rule: 0 for root, -EPERM for anyone else and for any
+/* NET_FW_ARP_PIN_SET's rule: 0 for root, -EPERM for anyone else and for any
  * agent (refusals recorded). */
 int firewall_arp_pin_allowed(void);
-/* NET_ARP_PIN_SET once allowed: arppin_set, then logged, audited and
+/* NET_FW_ARP_PIN_SET once allowed: arppin_set, then logged, audited and
  * saved with the rules by the firewall thread. 0 or arppin_set's error. */
 int firewall_arp_pin(const struct net_arp_pin *in);
 

@@ -1,7 +1,7 @@
 /*
  * arppin.c - pinned ARP entries per network (K807). See arppin.h for what
  * a pin is, which network it holds on and who may set one; net.c asks
- * here from its ARP code, firewall.c from NET_ARP_PIN_SET / NET_ARP_PINS
+ * here from its ARP code, firewall.c from NET_FW_ARP_PIN_SET / NET_FW_ARP_PINS
  * and when it loads and saves firewall.conf.
  *
  * Everything is under net.c's net_lock (arppin.h LOCKS). The table is a
@@ -97,6 +97,19 @@ void arppin_refused_locked(struct netdev *dev, uint32_t address, const uint8_t *
                    dev->ifname, MAC_ARGS(mac), (unsigned long)p->refused);
 }
 
+/* Net lock held: on every adapter where `p` holds, the cache's entry for
+ * its address with another MAC is dropped (net_arp_drop_other_locked). */
+static void drop_others_locked(const struct net_arp_pin *p)
+{
+    uint8_t name[NET_WIFI_SSID_MAX], name_len = 0;
+    int name_state = 0;
+    for (size_t d = 0; d < netdev_count(); d++) {
+        struct netdev *dev = netdev_at(d);
+        if (holds_on(p, dev, name, &name_len, &name_state))
+            net_arp_drop_other_locked(dev, p->address, p->mac);
+    }
+}
+
 /* Net lock held: the adapter whose index is `index`, up with an address. */
 static struct netdev *adapter_up(uint32_t index)
 {
@@ -114,7 +127,7 @@ int arppin_set(const struct net_arp_pin *in, struct net_arp_pin *done)
         in->reserved0 != 0 || in->ssid_len > sizeof in->ssid ||
         in->refused != 0 || in->last_refused_ms != 0)
         return -EINVAL;
-    /* What only NET_ARP_PINS fills in, and the reserved bytes: 0. */
+    /* What only NET_FW_ARP_PINS fills in, and the reserved bytes: 0. */
     for (size_t i = 0; i < sizeof in->reserved; i++)
         if (in->reserved[i] != 0)
             return -EINVAL;
@@ -196,6 +209,12 @@ int arppin_set(const struct net_arp_pin *in, struct net_arp_pin *done)
             err = -ENOSPC;
         else
             pins[pin_count++] = p;
+        /* What ARP learned for that address before, with another MAC (an
+         * impostor who answered first), is forgotten where the pin holds:
+         * unused while it holds, it must not come back when the pin is
+         * taken off (fresh review). */
+        if (err == 0)
+            drop_others_locked(&pins[pin_count - 1]);
     }
     spin_unlock_irqrestore(&net_lock, flags);
     if (err == 0 && done != NULL) {

@@ -158,7 +158,7 @@
  *       The networks marked Home. Root and the person logged in only
  *       (-EPERM): where this machine is at home is private; the MAC
  *       addresses for root only (zeros and NET_FW_NETWORK_MAC_HIDDEN).
- *   SYS_NET(NET_ARP_PIN_SET, const struct net_arp_pin *pin)       -> 0
+ *   SYS_NET(NET_FW_ARP_PIN_SET, const struct net_arp_pin *pin)       -> 0
  *       Root, never an agent (-EPERM, audited; K807): pin an address's
  *       MAC on one network - the gateway's above all, so that an impostor
  *       who answers ARP first, or later, is never believed there. A
@@ -178,7 +178,7 @@
  *       address's MAC is the pin's: used without asking, never expiring,
  *       and every claim by another MAC refused, counted and recorded in
  *       the security log (at the 1st, 2nd, 4th, 8th... refusal).
- *   SYS_NET(NET_ARP_PINS, struct net_arp_pin *out, size_t max)    -> n
+ *   SYS_NET(NET_FW_ARP_PINS, struct net_arp_pin *out, size_t max)    -> n
  *       Every pin, with where it holds now (NET_ARP_PIN_ACTIVE, `adapter`)
  *       and the claims it refused. Root and the person logged in only
  *       (-EPERM, as NET_FW_NETWORKS); the MACs for root only (zeros and
@@ -283,8 +283,8 @@
 #define NET_FW_EXPLAIN      59u
 #define NET_FW_NETWORK_SET  60u
 #define NET_FW_NETWORKS     61u
-#define NET_ARP_PIN_SET     62u     /* K807: pinned ARP entries per network */
-#define NET_ARP_PINS        63u
+#define NET_FW_ARP_PIN_SET     62u     /* K807: pinned ARP entries per network */
+#define NET_FW_ARP_PINS        63u
 
 /* (64-70 are the network service's, abi/netservice.h.) */
 #define NET_REPORT          80u
@@ -852,7 +852,7 @@ struct net_fw_network {
 };
 _Static_assert(sizeof(struct net_fw_network) == 56, "struct net_fw_network is ABI");
 
-/* A pinned ARP entry (K807; NET_ARP_PIN_SET above). The network is named
+/* A pinned ARP entry (K807; NET_FW_ARP_PIN_SET above). The network is named
  * as a Home network is, but by its gateway's IPv4 address instead of its
  * MAC (the MAC is what is pinned): `gateway` and, on Wi-Fi, the name. */
 #define NET_ARP_PINS_MAX        16      /* pins, at most                       */

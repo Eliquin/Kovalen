@@ -254,7 +254,7 @@ listening for the network gets nothing in by a rule of its own). They
 are saved with the firewall's rules (`agent NAME` in firewall.conf).
 
 An agent never pins or unpins an ARP entry (K807: `firewall pin`,
-NET_ARP_PIN_SET), even an agent of root: which MAC this machine trusts
+NET_FW_ARP_PIN_SET), even an agent of root: which MAC this machine trusts
 for its gateway is the person's choice, refused (`-EPERM`) and recorded.
 
 **What comes in (K889).** Root's firewall decides what reaches the

@@ -23,6 +23,7 @@
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "proc/cred.h"
+#include "proc/process.h"
 #include "proc/accounts.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
@@ -51,8 +52,8 @@ static struct netdev pin_dev = {
 static const uint8_t real_mac[ETH_ALEN] = { 0x02, 0, 0, 0x11, 0x11, 0x11 };
 static const uint8_t fake_mac[ETH_ALEN] = { 0x02, 0, 0, 0x66, 0x66, 0x66 };
 
-/* An ARP reply to us from `mac` saying it has `sender`. */
-static void reply_in(const uint8_t *mac, uint32_t sender)
+/* An ARP reply to `dev` from `mac` saying it has `sender`. */
+static void reply_on(struct netdev *dev, const uint8_t *mac, uint32_t sender)
 {
     uint8_t arp[28];
     put_be16(arp, 1);
@@ -62,9 +63,15 @@ static void reply_in(const uint8_t *mac, uint32_t sender)
     put_be16(arp + 6, 2);
     memcpy(arp + 8, mac, ETH_ALEN);
     put_be32(arp + 14, sender);
-    memcpy(arp + 18, pin_dev.mac, ETH_ALEN);
-    put_be32(arp + 24, PIN_ME);
-    net_test_arp_input(&pin_dev, arp, sizeof arp);
+    memcpy(arp + 18, dev->mac, ETH_ALEN);
+    put_be32(arp + 24, dev->ip.address);
+    net_test_arp_input(dev, arp, sizeof arp);
+}
+
+/* The same to the test adapter. */
+static void reply_in(const uint8_t *mac, uint32_t sender)
+{
+    reply_on(&pin_dev, mac, sender);
 }
 
 static bool holds(uint32_t address, const uint8_t *mac)
@@ -166,6 +173,30 @@ KTEST(arp_pin_keeps_the_gateway_against_any_other_mac)
     KCHECK(real_ok);
     KCHECK_EQ(removed, 0);
     KCHECK(ordinary);
+}
+
+/* The impostor who answered first is not kept behind a pin: unpinned
+ * again at once, the address is unknown (asked afresh), not the
+ * impostor's (fresh review of K807). And ping finds the pinned MAC as
+ * every other packet does (net_ping used the cache's entry). */
+KTEST(arp_pin_forgets_what_was_learned_before_it)
+{
+    pins_begin();
+    reply_in(fake_mac, PIN_GATEWAY);
+    bool impostor_first = holds(PIN_GATEWAY, fake_mac);
+    struct net_arp_pin p = wired_pin(PIN_GATEWAY, 0, real_mac);
+    int set = arppin_set(&p, NULL);
+    bool pinned = holds(PIN_GATEWAY, real_mac);
+    struct net_arp_pin off = wired_pin(PIN_GATEWAY, 0, NULL);
+    off.flags = NET_ARP_PIN_REMOVE;
+    int removed = arppin_set(&off, NULL);
+    bool forgotten = holds(PIN_GATEWAY, NULL);
+    pins_end();
+    KCHECK(impostor_first);
+    KCHECK_EQ(set, 0);
+    KCHECK(pinned);
+    KCHECK_EQ(removed, 0);
+    KCHECK(forgotten);
 }
 
 KTEST(arp_pin_holds_only_on_its_own_network)
@@ -297,20 +328,20 @@ KTEST(arp_pin_changes_are_roots_and_never_an_agents)
     struct net_arp_pin p = wired_pin(PIN_GATEWAY, 0, real_mac);
     KCHECK_EQ(arppin_set(&p, NULL), 0);
     struct cred old = cred_set_current(CRED_USER);
-    int64_t as_user = firewall_syscall(NET_ARP_PIN_SET, 0, 0, 0);
+    int64_t as_user = firewall_syscall(NET_FW_ARP_PIN_SET, 0, 0, 0);
     cred_set_current(old);
     struct cred agent = CRED_ROOT;
     agent.agent = 7;
     old = cred_set_current(agent);
-    int64_t as_agent = firewall_syscall(NET_ARP_PIN_SET, 0, 0, 0);
+    int64_t as_agent = firewall_syscall(NET_FW_ARP_PIN_SET, 0, 0, 0);
     cred_set_current(old);
-    int64_t as_root = firewall_syscall(NET_ARP_PIN_SET, 0, 0, 0);
+    int64_t as_root = firewall_syscall(NET_FW_ARP_PIN_SET, 0, 0, 0);
     /* Someone who is neither root nor the person logged in sees nothing. */
     struct cred stranger = { 4242, 4242, 0 };
     old = cred_set_current(stranger);
-    int64_t stranger_list = firewall_syscall(NET_ARP_PINS, 0, 0, 0);
+    int64_t stranger_list = firewall_syscall(NET_FW_ARP_PINS, 0, 0, 0);
     cred_set_current(old);
-    int64_t root_count = firewall_syscall(NET_ARP_PINS, 0, 0, 0);
+    int64_t root_count = firewall_syscall(NET_FW_ARP_PINS, 0, 0, 0);
     pins_end();
     KCHECK_EQ(as_user, -EPERM);
     KCHECK_EQ(as_agent, -EPERM);
@@ -358,7 +389,24 @@ KTEST_WITH_NETK(arp_pin_current_pins_the_gateway_learned_now)
     p.flags = NET_ARP_PIN_CURRENT | NET_ARP_PIN_REMOVE;
     p.adapter = dev->index;
     int removed = arppin_set(&p, NULL);
+    /* Ping goes by the pin too (fresh review: it read the cache). Nobody
+     * on QEMU's network answers ARP for 10.0.2.77, so without the pin a
+     * ping stops there (-EHOSTUNREACH); pinned to the gateway's MAC, the
+     * echo request goes out and the ping ends some other way. */
+    memset(&p, 0, sizeof p);
+    p.flags = NET_ARP_PIN_CURRENT;
+    p.adapter = dev->index;
+    p.address = NET_IPV4(10, 0, 2, 77);
+    memcpy(p.mac, learned, ETH_ALEN);
+    int set77 = known ? arppin_set(&p, NULL) : -1;
+    int ping77 = net_ping(NET_IPV4(10, 0, 2, 77), 1500, &r);
+    p.flags |= NET_ARP_PIN_REMOVE;
+    memset(p.mac, 0, ETH_ALEN);
+    int removed77 = arppin_set(&p, NULL);
     pins_end();
+    KCHECK_EQ(set77, 0);
+    KCHECK(ping77 != -EHOSTUNREACH);
+    KCHECK_EQ(removed77, 0);
     KCHECK_EQ(pinged, 0);           /* the gateway answered: ARP knows it */
     KCHECK(known);
     KCHECK_EQ(set, 0);
@@ -465,4 +513,93 @@ KTEST(arp_pins_are_kept_across_a_reload)
     KCHECK(back);
     KCHECK_EQ(removed, 0);
     KCHECK_EQ(after, found_count);
+}
+
+/* The `firewall` command's pins, pin and unpin (user/programs/firewall.c)
+ * on the e1000's network: root pins a static entry and the gateway, the
+ * list says so, a bad MAC and another account are refused, unpin takes
+ * them off by their number. */
+static int run_firewall(struct cred who, const char *const *argv, size_t argc)
+{
+    struct process *proc;
+    int err = process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &who, &proc);
+    if (err < 0)
+        return err;
+    int code = -1;
+    process_wait(proc, &code, false, timer_deadline_ms(20000));
+    process_release(proc);
+    return code;
+}
+
+#define FIREWALL(who, ...) ({                                               \
+    const char *fw_argv_[] = { "firewall", __VA_ARGS__ };                   \
+    run_firewall(who, fw_argv_, sizeof fw_argv_ / sizeof fw_argv_[0]);      \
+})
+
+KTEST_WITH_NETK(the_firewall_command_pins_and_unpins)
+{
+    struct netdev *dev = NULL;
+    for (size_t i = 0; i < netdev_count() && dev == NULL; i++)
+        if (strcmp(netdev_at(i)->driver, "e1000") == 0)
+            dev = netdev_at(i);
+    if (dev == NULL) {
+        kprintf("      (skipped - no e1000 network card in this machine)\n");
+        return;
+    }
+    pins_begin();
+    for (int waited = 0; waited < 15000 && (dev->ip.address == 0 || dev->ip.gateway == 0);
+         waited += 50)
+        thread_sleep_ms(50);
+    struct net_ping_result r;
+    int pinged = net_ping(dev->ip.gateway, 3000, &r);     /* ARP learns it */
+    const char *ifname = dev->ifname;
+    int listed_empty = FIREWALL(CRED_ROOT, "pins");
+    /* An impostor answered for 10.0.2.50 first; pinning it to another MAC
+     * forgets his entry at once (fresh review: it stayed in the cache,
+     * unused while pinned, and came back when the pin was taken off). */
+    static const uint8_t impostor[ETH_ALEN] = { 0x02, 0, 0, 0x66, 0x66, 0x50 };
+    uint8_t cached[ETH_ALEN];
+    reply_on(dev, impostor, NET_IPV4(10, 0, 2, 50));
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    bool impostor_cached = net_arp_confirmed_locked(dev, NET_IPV4(10, 0, 2, 50), cached) &&
+                           memcmp(cached, impostor, ETH_ALEN) == 0;
+    spin_unlock_irqrestore(&net_lock, flags);
+    int pin_static = FIREWALL(CRED_ROOT, "pin", "10.0.2.50", "02:00:00:12:34:56", ifname);
+    flags = spin_lock_irqsave(&net_lock);
+    bool impostor_kept = net_arp_confirmed_locked(dev, NET_IPV4(10, 0, 2, 50), cached);
+    spin_unlock_irqrestore(&net_lock, flags);
+    int bad_mac = FIREWALL(CRED_ROOT, "pin", "10.0.2.51", "01:00:5e:00:00:01", ifname);
+    int as_user = FIREWALL(CRED_USER, "pin", "10.0.2.52", "02:00:00:12:34:57", ifname);
+    int pin_gateway = FIREWALL(CRED_ROOT, "pin", "gateway", ifname);
+    int twice = FIREWALL(CRED_ROOT, "pin", "gateway", ifname);
+    static struct net_arp_pin list[NET_ARP_PINS_MAX];
+    size_t n = arppin_list(list, NET_ARP_PINS_MAX);
+    bool static_there = n == 2 && list[0].address == NET_IPV4(10, 0, 2, 50) &&
+                        list[0].gateway == dev->ip.gateway && list[0].mac[5] == 0x56 &&
+                        (list[0].flags & NET_ARP_PIN_ACTIVE);
+    bool gateway_there = n == 2 && list[1].address == dev->ip.gateway;
+    int listed = FIREWALL(CRED_ROOT, "pins");
+    int unpin_user = FIREWALL(CRED_USER, "unpin", "1");
+    int unpin_first = FIREWALL(CRED_ROOT, "unpin", "1");
+    int unpin_again = FIREWALL(CRED_ROOT, "unpin", "1");
+    int unpin_none = FIREWALL(CRED_ROOT, "unpin", "1");
+    size_t left = arppin_list(NULL, 0);
+    pins_end();
+    KCHECK_EQ(pinged, 0);
+    KCHECK_EQ(listed_empty, 0);
+    KCHECK(impostor_cached);
+    KCHECK_EQ(pin_static, 0);
+    KCHECK(!impostor_kept);
+    KCHECK(bad_mac != 0);
+    KCHECK(as_user != 0);
+    KCHECK_EQ(pin_gateway, 0);
+    KCHECK(twice != 0);
+    KCHECK(static_there);
+    KCHECK(gateway_there);
+    KCHECK_EQ(listed, 0);
+    KCHECK(unpin_user != 0);
+    KCHECK_EQ(unpin_first, 0);
+    KCHECK_EQ(unpin_again, 0);
+    KCHECK(unpin_none != 0);
+    KCHECK_EQ(left, 0u);
 }

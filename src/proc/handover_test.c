@@ -8,6 +8,9 @@
  *   keyboard_comes_back_when_su_hands_over_too_late      su's hand-over
  *       refused (its kosh had handed it on first), then su taking it for
  *       itself: it comes back to the first kosh (K892)
+ *   keyboard_skips_a_program_that_ended_before_its_child   a program
+ *       that handed the keyboard on and ended first is left out when its
+ *       child ends (fresh review of K892)
  */
 #include "test/ktest.h"
 #include "proc/handover.h"
@@ -89,6 +92,24 @@ KTEST(keyboard_comes_back_when_su_hands_over_too_late)
     KCHECK_EQ(h.depth, 0u);
     /* In front already: still nothing changes (the first test's case). */
     handover_give(&h, &fg, 10, 10);
+    KCHECK_EQ(fg, 10);
+    KCHECK_EQ(h.depth, 0u);
+}
+
+/* kosh (10) hands the keyboard to a program (20), which hands it to its
+ * child (30) and ends while 30 is in front. When 30 ends the keyboard
+ * must go to kosh, not to 20, which is gone. */
+KTEST(keyboard_skips_a_program_that_ended_before_its_child)
+{
+    struct handover h = { .depth = 0 };
+    int64_t fg = 0;
+    handover_give(&h, &fg, 10, 0);
+    handover_give(&h, &fg, 20, 10);
+    handover_give(&h, &fg, 30, 20);
+    KCHECK_EQ(handover_ended(&h, &fg, 20), 0);  /* not in front: fg stays */
+    KCHECK_EQ(fg, 30);
+    KCHECK_EQ(handover_top(&h), 10);
+    KCHECK_EQ(handover_ended(&h, &fg, 30), 10);
     KCHECK_EQ(fg, 10);
     KCHECK_EQ(h.depth, 0u);
 }

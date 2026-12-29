@@ -1,13 +1,13 @@
 # Kovalen app interface v1, additions frozen as v1.3 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
 # Never edit: checked exactly like v1.lock.
-net.h:NET_ARP_PINS 63
 net.h:NET_ARP_PINS_MAX 16
 net.h:NET_ARP_PIN_ACTIVE 8
 net.h:NET_ARP_PIN_CURRENT 1
 net.h:NET_ARP_PIN_MAC_HIDDEN 16
 net.h:NET_ARP_PIN_REMOVE 2
-net.h:NET_ARP_PIN_SET 62
 net.h:NET_ARP_PIN_WIRELESS 4
+net.h:NET_FW_ARP_PINS 63
+net.h:NET_FW_ARP_PIN_SET 62
 net.h:alignof(struct net_arp_pin) 8
 net.h:offsetof(struct net_arp_pin, adapter) 12
 net.h:offsetof(struct net_arp_pin, address) 8

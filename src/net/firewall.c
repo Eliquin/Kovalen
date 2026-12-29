@@ -3061,7 +3061,7 @@ static int64_t report_syscall(uint64_t user, uint64_t size)
     return result;
 }
 
-/* NET_ARP_PIN_SET (K807, arppin.h): root's and never an agent's -
+/* NET_FW_ARP_PIN_SET (K807, arppin.h): root's and never an agent's -
  * checked before the pointer is touched, refusals audited; a change is
  * logged, audited and saved in firewall.conf (marked unsaved after the
  * pins changed, as the caps are: store_save reads them after the
@@ -3104,7 +3104,7 @@ int firewall_arp_pin(const struct net_arp_pin *in)
     return 0;
 }
 
-/* NET_ARP_PIN_SET: who may, before the pointer is read. */
+/* NET_FW_ARP_PIN_SET: who may, before the pointer is read. */
 static int64_t arp_pin_set_syscall(uint64_t address)
 {
     int err = firewall_arp_pin_allowed();
@@ -3225,9 +3225,9 @@ int64_t firewall_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
             return -EFAULT;
         return firewall_network_set(&n, true);
     }
-    case NET_ARP_PIN_SET:
+    case NET_FW_ARP_PIN_SET:
         return arp_pin_set_syscall(a1);
-    case NET_ARP_PINS: {
+    case NET_FW_ARP_PINS: {
         /* Where this machine has been and which machines it trusts there
          * are private, as the Home networks are: root and the person
          * logged in; the MACs root's only. */

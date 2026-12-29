@@ -78,10 +78,23 @@ static inline void handover_give(struct handover *h, int64_t *foreground, int64_
 }
 
 /* `pid` ended: if it was in front, the keyboard goes back one step.
- * Returns the pid it went to, or 0 (nothing changed). */
+ * Returns the pid it went to, or 0 (nothing changed). Not in front, it
+ * leaves the chain all the same: a program that handed the keyboard to
+ * its child and then ended first must not get it back when the child
+ * ends - nobody would have it, and the one below (kosh) would wait for
+ * it forever (fresh review of K892). The keyboard then goes to the one
+ * that handed it to the ended program. */
 static inline int64_t handover_ended(struct handover *h, int64_t *foreground, int64_t pid)
 {
-    if (*foreground != pid || h->depth == 0)
+    if (*foreground != pid) {
+        unsigned kept = 0;
+        for (unsigned i = 0; i < h->depth; i++)
+            if (h->by[i] != pid)
+                h->by[kept++] = h->by[i];
+        h->depth = kept;
+        return 0;
+    }
+    if (h->depth == 0)
         return 0;
     int64_t to = h->by[--h->depth];
     *foreground = to;

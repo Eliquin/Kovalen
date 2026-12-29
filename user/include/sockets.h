@@ -82,11 +82,11 @@ static inline int firewall_network_set(const struct net_fw_network *n)
 { return (int)syscall2(SYS_NET, NET_FW_NETWORK_SET, n); }
 static inline int firewall_networks(struct net_fw_network *out, size_t max)
 { return (int)syscall3(SYS_NET, NET_FW_NETWORKS, out, max); }
-/* Pinned ARP entries per network (K807; abi/net.h NET_ARP_PIN_SET). */
+/* Pinned ARP entries per network (K807; abi/net.h NET_FW_ARP_PIN_SET). */
 static inline int arp_pin_set(const struct net_arp_pin *pin)
-{ return (int)syscall2(SYS_NET, NET_ARP_PIN_SET, pin); }
+{ return (int)syscall2(SYS_NET, NET_FW_ARP_PIN_SET, pin); }
 static inline int arp_pins(struct net_arp_pin *out, size_t max)
-{ return (int)syscall3(SYS_NET, NET_ARP_PINS, out, max); }
+{ return (int)syscall3(SYS_NET, NET_FW_ARP_PINS, out, max); }
 
 /* For a server that just bound or started listening on socket `s`: if
  * the firewall keeps the network from reaching it, print why and how to

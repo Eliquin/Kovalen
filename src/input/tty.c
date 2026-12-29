@@ -405,6 +405,12 @@ uint64_t tty_interrupt_count(void)
     return __atomic_load_n(&interrupt_presses, __ATOMIC_ACQUIRE);
 }
 
+bool tty_interrupt_is_a_byte(void)
+{
+    return !(__atomic_load_n(&key_modes, __ATOMIC_ACQUIRE) & CONSOLE_SIGNALS) &&
+           !__atomic_load_n(&force_signals, __ATOMIC_ACQUIRE);
+}
+
 int64_t tty_interrupt_holder(void)
 {
     return __atomic_load_n(&interrupt_holder, __ATOMIC_RELAXED);
