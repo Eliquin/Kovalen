@@ -85,5 +85,9 @@ void compressed_set_cap_for_tests(uint64_t pages);
  * stays readable while another slot keeps its pool page). */
 const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes);
 void compressed_damage_for_tests(uint64_t handle);
+/* Tests only (K854): damage a pool page's header (its slot size; the old
+ * one returned) or a slot's stored length. */
+uint16_t compressed_set_slot_size_for_tests(uint64_t handle, uint16_t size);
+void compressed_set_length_for_tests(uint64_t handle, uint16_t len);
 
 #endif

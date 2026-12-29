@@ -310,6 +310,39 @@ static thread_t poke_main(struct poke *poke)
     return t;
 }
 
+/* K857: a handler that turns the restarted call into another one. The
+ * kernel kept the first call's deadline and handed it to whatever call
+ * came back from that place: a futex wait forever's "no deadline" given
+ * to SYS_SLEEP stopped the kernel (an assertion). Now the deadline goes
+ * only to the same call: the sleep takes its own 50 ms. */
+static void sleep_instead_handler(int sig, struct signal_info *info,
+                                  struct signal_context *context)
+{
+    (void)info;
+    handled[sig]++;
+    context->rax = SYS_SLEEP;
+    context->rdi = 50;
+}
+
+static void test_restart_as_another_call(void)
+{
+    static volatile uint32_t word;
+    word = 0;
+    handled[SIGUSR1] = 0;
+    CHECK(signal_handle(SIGUSR1, sleep_instead_handler, SIGNAL_RESTART) == 0, "signal_handle");
+    struct poke poke = { .delay_ms = 50, .sig = SIGUSR1, .futex = NULL, .pipe_write = -1 };
+    thread_t t = poke_main(&poke);
+    uint64_t start = uptime_ms();
+    int r = futex_wait(&word, 0, TIMEOUT_FOREVER);
+    uint64_t took = uptime_ms() - start;
+    thread_join(t, NULL);
+    CHECK(r == 0, "the futex wait made again as a sleep gave %d", r);
+    CHECK(took >= 90 && took < 3000, "it took %lu ms (50 ms, then the 50 ms sleep)",
+          (unsigned long)took);
+    CHECK(handled[SIGUSR1] == 1, "the handler ran %d times", handled[SIGUSR1]);
+    CHECK(signal_default(SIGUSR1) == 0, "signal_default");
+}
+
 static void test_eintr_and_restart(void)
 {
     main_thread = thread_self();
@@ -1120,6 +1153,7 @@ int main(int argc, char **argv)
     test_forged_fpu_image();
     test_mask();
     test_eintr_and_restart();
+    test_restart_as_another_call();
     test_children();
     test_refusals();
     test_faults();

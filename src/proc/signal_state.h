@@ -41,6 +41,11 @@ struct thread_signals {
      * restart waits only the rest. Valid while restart_deadline_set. */
     uint64_t restart_deadline;
     bool     restart_deadline_set;
+    /* ... and the call that noted it (K857): a handler may change the call
+     * that comes back (rax in its context), and another call must not take
+     * this one's deadline - its units may differ, and "forever" given to
+     * SYS_SLEEP stopped the kernel. */
+    int64_t  restart_call;
     /* A call to be made again (set by delivery): the `syscall` instruction
      * at restart_rip with rsp restart_rsp. The handler's own calls come
      * first; SIGNAL_RETURN back to that place (or no handler at all) ARMS

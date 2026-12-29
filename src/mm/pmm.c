@@ -635,8 +635,9 @@ static phys_addr_t alloc_pages_once(size_t count, bool count_failure, uint64_t t
 phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit)
 {
     KASSERT(initialized);
-    uint64_t to = limit / PAGE_SIZE;
-    to -= to % 64;                      /* whole bitmap words (below the limit) */
+    uint64_t to = limit / PAGE_SIZE;    /* any page below; the last bitmap word in
+                                         * part (K855: it once rounded down to a
+                                         * whole word, losing up to 63 pages) */
     if (to > page_count)
         to = page_count;
     if (count == 0 || count > to)
@@ -784,6 +785,9 @@ static uint64_t first_fit_locked(uint64_t count, uint64_t from, uint64_t to)
     uint64_t run_start = 0, run_length = 0;
     for (uint64_t page = from; page < to; page += 64) {
         uint64_t word = bitmap[page / 64];
+        if (to - page < 64)                     /* the last word, in part:  */
+            word |= ~0ull << (to - page);       /* pages from `to` on count */
+                                                /* as taken (K855)          */
         if (word == WORD_FULL) {                /* breaks any run */
             run_length = 0;
             continue;

@@ -703,6 +703,8 @@ bool signal_restart_deadline(uint64_t *deadline)
     if (!t->signals.restart_active || !t->signals.restart_deadline_set)
         return false;
     t->signals.restart_deadline_set = false;
+    if (t->signals.restart_call != t->signals.syscall)
+        return false;                   /* another call came back (K857) */
     *deadline = t->signals.restart_deadline;
     return true;
 }
@@ -712,6 +714,7 @@ void signal_note_restart_deadline(uint64_t deadline)
     struct thread *t = thread_current();
     t->signals.restart_deadline = deadline;
     t->signals.restart_deadline_set = true;
+    t->signals.restart_call = t->signals.syscall;
 }
 
 /* May this call be made again after a handler with SIGNAL_RESTART? Not

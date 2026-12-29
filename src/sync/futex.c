@@ -513,6 +513,21 @@ int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
         uint64_t all = (uint64_t)wake + requeue;
         result = wake_locked(ba, &a.key, all > UINT32_MAX ? UINT32_MAX : (uint32_t)all,
                              FUTEX_BITSET_ALL);
+    } else if (same_key(&a.key, &z.key)) {
+        /* Onto itself (K856): its sleepers stay where they are, counted
+         * once each (as Linux's FUTEX_CMP_REQUEUE answers). Moving them
+         * would put each at the back of this very list, where the walk
+         * below meets it again - until a user's 32-bit count ran out, with
+         * interrupts off. */
+        result = wake_locked(ba, &a.key, wake, FUTEX_BITSET_ALL);
+        uint32_t stay = 0;
+        list_for_each(node, &ba->waiters) {
+            if (stay >= requeue)
+                break;
+            if (same_key(&list_entry(node, struct futex_waiter, node)->key, &a.key))
+                stay++;
+        }
+        result += (int)stay;
     } else {
         result = wake_locked(ba, &a.key, wake, FUTEX_BITSET_ALL);
         uint32_t moved = 0;

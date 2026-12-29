@@ -536,14 +536,18 @@ KTEST(pages_below_a_limit_are_found_there_one_page_too)
     pmm_free_pages(big, 127);
     pmm_free_pages(a, 2);                       /* two pages: back to the bitmap */
     pmm_free_pages(high, 1);                    /* one: into a stash */
-    /* One page, below a limit just above that place: first fit, so at
-     * or below it - wherever the stashes' pages are. */
+    /* One page, then (given back) two, below a limit just above that
+     * place: first fit, so at or below it - wherever the stashes' pages
+     * are. Each with a's two pages free again (taking both at once could
+     * leave no second run below the limit: the test then failed by
+     * itself, 2 runs in 5). */
     phys_addr_t one = pmm_alloc_pages_below(1, limit);
-    phys_addr_t two = pmm_alloc_pages_below(2, limit);
     KCHECK(one != PHYS_NULL && one <= a);
-    KCHECK(two != PHYS_NULL && two + 2 * PAGE_SIZE <= limit);
     if (one != PHYS_NULL)
         pmm_free_pages(one, 1);
+    pmm_drain_cpu_caches();             /* (a one-page free goes to a stash) */
+    phys_addr_t two = pmm_alloc_pages_below(2, limit);
+    KCHECK(two != PHYS_NULL && two <= a);
     if (two != PHYS_NULL)
         pmm_free_pages(two, 2);
     /* Nothing fits below one page (page 0 is never given), nor more pages
@@ -551,6 +555,30 @@ KTEST(pages_below_a_limit_are_found_there_one_page_too)
     KCHECK_EQ(pmm_alloc_pages_below(1, PAGE_SIZE), PHYS_NULL);
     KCHECK_EQ(pmm_alloc_pages_below(65, 64 * PAGE_SIZE), PHYS_NULL);
     KCHECK_EQ(pmm_alloc_pages_below(0, 1ull << 32), PHYS_NULL);
+
+    /* K855: a limit that is no multiple of 64 pages still offers every
+     * page below it. The lowest free page whose index is not the last of
+     * its bitmap word (those we hold meanwhile), then a limit one page
+     * above it: the page itself must come back. */
+    phys_addr_t held[8];
+    size_t n_held = 0;
+    phys_addr_t low = pmm_alloc_pages_below(1, 1ull << 32);
+    while (low != PHYS_NULL && (low / PAGE_SIZE) % 64 == 63 && n_held < 8) {
+        held[n_held++] = low;
+        low = pmm_alloc_pages_below(1, 1ull << 32);
+    }
+    KCHECK(low != PHYS_NULL && (low / PAGE_SIZE) % 64 != 63);
+    phys_addr_t again = PHYS_NULL;
+    if (low != PHYS_NULL) {
+        pmm_free_pages(low, 1);         /* back to the bitmap (one page: a stash?) */
+        pmm_drain_cpu_caches();
+        again = pmm_alloc_pages_below(1, low + PAGE_SIZE);
+        if (again != PHYS_NULL)
+            pmm_free_pages(again, 1);
+    }
+    for (size_t i = 0; i < n_held; i++)
+        pmm_free_pages(held[i], 1);
+    KCHECK(again != PHYS_NULL && again <= low);
 }
 
 /*

@@ -196,6 +196,11 @@ static struct pool_page *decode(uint64_t handle, unsigned *slot_out)
     struct pool_page *pp = header_of(frame);
     if (pp->magic != POOL_MAGIC || slot >= pp->slots || !(pp->used & (1ull << slot)))
         return NULL;
+    /* Its geometry too (outside review, K854): slot_at and the slot's
+     * length are trusted only for a header that is one of the classes. */
+    if (pp->slots < MIN_SLOTS || pp->slots > MAX_SLOTS || pp->size != class_size(pp->slots) ||
+        pp->used_count == 0 || pp->used_count > pp->slots)
+        return NULL;
     *slot_out = slot;
     return pp;
 }
@@ -237,11 +242,16 @@ void compressed_free(uint64_t handle)
      * (or memory damage) that must not pass quietly. */
     if (pp == NULL)
         panic("compressed_free: handle %lx is not a stored page", (unsigned long)handle);
-    uint8_t *s = (uint8_t *)slot_at(pp, slot);
-    size_t len = (size_t)s[0] | ((size_t)s[1] << 8);
     /* No compressed copy outlives its page (review K851-3): a program's
-     * secrets don't stay behind in the pool. */
-    memset(s, 0, 2 + len);
+     * secrets don't stay behind in the pool. The whole slot, whatever its
+     * stored length says (K854: a damaged length must not reach past it;
+     * decode checked the header's geometry). Its length, kept within the
+     * slot, only for the byte count. */
+    const uint8_t *s = slot_at(pp, slot);
+    size_t len = (size_t)s[0] | ((size_t)s[1] << 8);
+    if (len + LENGTH_BYTES > pp->size)
+        len = pp->size - LENGTH_BYTES;
+    memset(slot_at(pp, slot), 0, pp->size);
     bool was_full = pp->used_count == pp->slots;
     pp->used &= ~(1ull << slot);
     pp->used_count--;
@@ -324,6 +334,26 @@ const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes)
     KASSERT(pp != NULL);
     *bytes = class_size(pp->slots);
     return slot_at(pp, slot);
+}
+
+uint16_t compressed_set_slot_size_for_tests(uint64_t handle, uint16_t size)
+{
+    phys_addr_t frame = (phys_addr_t)(handle >> 6) << 12;
+    struct pool_page *pp = header_of(frame);
+    KASSERT(pp->magic == POOL_MAGIC);
+    uint16_t was = pp->size;
+    pp->size = size;
+    return was;
+}
+
+void compressed_set_length_for_tests(uint64_t handle, uint16_t len)
+{
+    unsigned slot;
+    struct pool_page *pp = decode(handle, &slot);
+    KASSERT(pp != NULL);
+    uint8_t *s = slot_at(pp, slot);
+    s[0] = (uint8_t)len;
+    s[1] = (uint8_t)(len >> 8);
 }
 
 void compressed_damage_for_tests(uint64_t handle)

@@ -17,6 +17,8 @@
 #include "fs/vfs.h"
 #include "proc/process.h"
 #include "proc/cred.h"
+
+#define SLOT_AREA_FOR_TESTS 4064    /* compressed.c SLOT_AREA: no class has it (K854) */
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "lib/errno.h"
@@ -629,6 +631,49 @@ KTEST(a_freed_compressed_page_leaves_nothing_behind)
     KCHECK_EQ(sb, 0);
     KCHECK(before > 0);
     KCHECK_EQ(nonzero, 0);
+}
+
+/* K854 (outside review): damaged pool metadata. A slot's stored length
+ * that reaches past it doesn't make freeing it wipe its neighbour; a
+ * header whose slot size is no class is refused (the load fails) rather
+ * than trusted. */
+KTEST(damaged_pool_metadata_is_refused_and_never_written_past)
+{
+    phys_addr_t fa, fb;
+    uint8_t *a = test_page(&fa), *b = test_page(&fb);
+    KCHECK(a != NULL && b != NULL);
+    text_page(a, 11);
+    text_page(b, 12);
+    uint64_t ha = 0, hb = 0;
+    int sa = compressed_store(a, &ha), sb = compressed_store(b, &hb);
+    bool same_page = sa == 0 && sb == 0 && (ha >> 6) == (hb >> 6);
+    int neighbour = -1, big_header = 0, after = -1;
+    if (same_page) {
+        /* The lower slot's length runs 100 bytes into the next slot. */
+        uint64_t low = (ha & 63) < (hb & 63) ? ha : hb, high = low == ha ? hb : ha;
+        size_t bytes = 0;
+        (void)compressed_slot_for_tests(low, &bytes);
+        compressed_set_length_for_tests(low, (uint16_t)(bytes + 100));
+        compressed_free(low);
+        neighbour = compressed_load(high, b);    /* untouched by that free */
+        /* The header's slot size made bigger than its class. */
+        uint16_t was = compressed_set_slot_size_for_tests(high, SLOT_AREA_FOR_TESTS);
+        big_header = compressed_load(high, b);
+        compressed_set_slot_size_for_tests(high, was);
+        after = compressed_load(high, b);
+        compressed_free(high);
+    } else {
+        if (sa == 0)
+            compressed_free(ha);
+        if (sb == 0)
+            compressed_free(hb);
+    }
+    pmm_free_page(fa);
+    pmm_free_page(fb);
+    KCHECK(same_page);
+    KCHECK_EQ(neighbour, 0);
+    KCHECK_EQ(big_header, -EIO);
+    KCHECK_EQ(after, 0);
 }
 
 /* Review K851-3: securityk and the account service are never compressed;

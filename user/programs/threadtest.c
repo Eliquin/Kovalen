@@ -1207,6 +1207,35 @@ static void check_futex_requeue_timeout(void)
     CHECK(futex_wake(&rq_to, 100) == 0);   /* nobody left behind */
 }
 
+/* K856: a requeue onto the very word it moves from (from == to) with a
+ * huge count. The kernel once moved each sleeper to the back of the same
+ * list, met it again and went on until the count ran out - with
+ * interrupts off. Now the sleepers stay where they are and are counted
+ * once each; the call returns at once. */
+static void check_futex_requeue_onto_itself(void)
+{
+    rq_from = 0;
+    rq_woken = 0;
+    thread_t t[2];
+    for (int i = 0; i < 2; i++)
+        CHECK(thread_create(&t[i], rq_sleeper, NULL) == 0);
+    let_them_sleep();
+    uint64_t started = uptime_ms();
+    long r = syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rq_from, 0 | (1000000ull << 32),
+                      (uint64_t)&rq_from, 0);
+    uint64_t took = uptime_ms() - started;
+    if (r != 2 || took > 1000)
+        printf("threadtest: requeue onto itself gave %ld in %lu ms\n", r, (unsigned long)took);
+    CHECK(r == 2);
+    CHECK(took <= 1000);
+    CHECK(futex_wake(&rq_from, 10) == 2);  /* still there, once each */
+    for (int i = 0; i < 2; i++) {
+        int code = -1;
+        CHECK(thread_join(t[i], &code) == 0 && code == 0);
+    }
+    CHECK(rq_woken == 2);
+}
+
 /* ------------------------------------- many futexes at once (K363) -- */
 /*
  * FUTEX_SLEEPERS threads sleep each on a word of its own and GROUP_SLEEPERS
@@ -1480,6 +1509,7 @@ int main(int argc, char **argv)
         check_futex_ns_and_bitset();
         check_futex_requeue();
         check_futex_requeue_timeout();
+        check_futex_requeue_onto_itself();
         check_thread_names();
         printf("threadtest pthreadcalls: %d failure(s)\n", failures);
         return failures != 0;
@@ -1502,6 +1532,7 @@ int main(int argc, char **argv)
     check_futex_ns_and_bitset();
     check_futex_requeue();
     check_futex_requeue_timeout();
+    check_futex_requeue_onto_itself();
     check_thread_names();
     check_mutex();
     check_condvar();
