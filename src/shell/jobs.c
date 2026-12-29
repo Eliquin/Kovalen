@@ -100,12 +100,25 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
         process_set_foreground(process_pid(p));
     }
     /* Check for Ctrl+C (or a closed window) 20 times a second. Each
-     * Ctrl+C sends SIGINT to the program and everything it started (K3):
-     * one with no handler ends, as it always did; one that handles it
-     * decides for itself. The third press in a row kills it outright, so
-     * a program that ignores SIGINT can't hold the shell forever. A
-     * closed window kills at once: nobody is left to see it. */
+     * Ctrl+C sends SIGINT to the program that had the keyboard when it
+     * was pressed and everything that program started (K3): one with no
+     * handler ends, as it always did; one that handles it decides for
+     * itself. The third press in a row on the same program kills it
+     * outright, so a program that ignores SIGINT can't hold the shell
+     * forever. A closed window kills ours at once: nobody is left to see
+     * it.
+     *
+     * Which program (K892): the one with the keyboard AT THE PRESS
+     * (terminal_interrupt_holder), not ours and its whole tree as found
+     * up to 50 ms later. Ours may be kosh, which handed the keyboard to a
+     * program of its own: the press is for that program (kosh signals it
+     * too); kosh's background jobs and kosh (which ignores SIGINT) are
+     * not the press's, and by the time we look the program may have
+     * ended and kosh started the next job - which a Ctrl+C meant for the
+     * last one used to kill. A holder outside our tree, or gone, gets
+     * nothing. */
     unsigned presses = 0;
+    int64_t pressed_on = -1;
     while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
         if (!killed && still_ok != NULL && !still_ok(argument)) {
             process_kill(p);
@@ -116,12 +129,36 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
         interrupts = shell_break_mark();
         struct terminal *window = shell_session()->terminal;
         kprintf("^C\n");
-        if (++presses >= 3 || (window != NULL && terminal_hung_up(window))) {
+        if (window != NULL && terminal_hung_up(window)) {
             process_kill(p);
             killed = true;
-        } else {
-            signal_send_tree(p, SIGINT);
+            continue;
         }
+        int64_t holder = window != NULL ? terminal_interrupt_holder(window)
+                                        : tty_interrupt_holder();
+        struct process *target = NULL;
+        if (holder == 0 || holder == process_pid(p)) {
+            target = p;                 /* ours, or before it had the keyboard */
+            holder = process_pid(p);
+        } else {
+            target = process_find(holder);
+            if (target != NULL && !process_descends_from(target, process_pid(p))) {
+                process_put(target);
+                target = NULL;
+            }
+        }
+        presses = holder == pressed_on ? presses + 1 : 1;
+        pressed_on = holder;
+        if (target == NULL)
+            continue;                   /* it ended already: nothing to stop */
+        if (presses >= 3) {
+            process_kill(target);
+            killed = target == p;
+        } else {
+            signal_send_tree(target, SIGINT);
+        }
+        if (target != p)
+            process_put(target);
     }
     /* The shell gets it back. */
     if (terminal != NULL)

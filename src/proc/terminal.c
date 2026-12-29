@@ -59,6 +59,11 @@ struct terminal {
     struct wait_queue foreground_waiters;
 
     uint64_t          interrupts;       /* Ctrl+C presses                 */
+    /* Who had the keyboard at the last press (0: the shell; K892): the
+     * kernel's shell may look up to 50 ms later, when that program may
+     * have ended and the keyboard gone back to kosh - whose background
+     * jobs a Ctrl+C was never meant for. */
+    int64_t           interrupt_holder;
     int64_t           foreground;       /* pid, 0: the shell              */
     struct handover   handed;           /* who gave it with SYS_CONSOLE_MODE's
                                            CONSOLE_FOREGROUND_SET, a chain
@@ -342,6 +347,14 @@ uint64_t terminal_interrupts(struct terminal *t)
     uint64_t n = t->interrupts;
     spin_unlock_irqrestore(&t->lock, flags);
     return n;
+}
+
+int64_t terminal_interrupt_holder(struct terminal *t)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    int64_t pid = t->interrupt_holder;
+    spin_unlock_irqrestore(&t->lock, flags);
+    return pid;
 }
 
 bool terminal_hung_up(struct terminal *t)
@@ -643,8 +656,10 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
             size_t n = tty_translate_mode(&event, bytes, &interrupt, modes);
             uint64_t flags = spin_lock_irqsave(&t->lock);
             bool put = true;
-            if (interrupt)
+            if (interrupt) {
                 t->interrupts++;
+                t->interrupt_holder = t->foreground;
+            }
             else if (n > 0)
                 put = put_input_locked(t, bytes, n);
             spin_unlock_irqrestore(&t->lock, flags);

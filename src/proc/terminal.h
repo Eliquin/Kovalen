@@ -90,6 +90,9 @@ struct console_state *terminal_console(struct terminal *t);
 
 /* Ctrl+C presses so far, and whether the window is gone. */
 uint64_t terminal_interrupts(struct terminal *t);
+/* The program that had the keyboard when Ctrl+C was last pressed (0: the
+ * shell itself, or never pressed; K892). */
+int64_t  terminal_interrupt_holder(struct terminal *t);
 bool     terminal_hung_up(struct terminal *t);
 
 /* The program the shell waits for (0: the shell itself). */

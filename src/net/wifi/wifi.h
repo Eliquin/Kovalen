@@ -166,6 +166,10 @@ void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,
 bool     wifi_present(void);                /* a device is attached         */
 int      wifi_netdev_index(void);           /* its netdev index, or -1      */
 void     wifi_get_status(struct net_wifi_status *out);
+/* The name of the network the station is connected to (true), or false
+ * when it is not connected. Only wifi.c's own lock: callable with the
+ * net lock held (net/arppin.c, K807), as sending is. */
+bool     wifi_connected_name(uint8_t ssid[NET_WIFI_SSID_MAX], uint8_t *length);
 int      wifi_scan(void);
 size_t   wifi_results(struct net_wifi_bss *out, size_t max);
 /* Connect; `passphrase` may be NULL or "" (open network, or saved). */

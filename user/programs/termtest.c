@@ -294,23 +294,33 @@ static int kosh_mode(void)
     if (strstr(output, "\"half\"") != NULL)
         fail("kosh: Ctrl+C did not forget the line");
 
-    /* Ctrl+C while a program runs stops it; kosh stays. */
+    /* A background job, started first: a Ctrl+C for the program in
+     * front must not reach it (K892). */
+    type(h, "spin sleep &\n");
+    if (!expect(h, "[1] "))
+        fail("kosh: a background job's number");
+
+    /* Ctrl+C while a program runs stops it; kosh stays. Both shells say
+     * "^C" when they act on the press - kosh, and the terminal's shell
+     * that runs kosh - so after the second one neither will act on it
+     * again. The terminal's shell used to send SIGINT to all of kosh's
+     * programs, the background job too (K892: when it looked late, the
+     * job started after the press). */
     type(h, "spin\n");
     sleep_ms(500);
     press_ctrl_c(h);
-    if (!expect(h, "^C"))
+    if (!expect(h, "^C") || !expect(h, "^C"))
         fail("kosh: Ctrl+C while a program runs");
     type(h, "hello still-here\n");
     if (!expect(h, "\"still-here\""))
         fail("kosh: the prompt after Ctrl+C stopped a program");
 
-    /* A background job: listed, then ended with kosh. */
-    type(h, "spin sleep &\n");
-    if (!expect(h, "[1] "))
-        fail("kosh: a background job's number");
+    /* The background job still runs: listed ("[1] process N: ..."; an
+     * ended one is reported "[1] spin sleep: ..." instead), then ended
+     * with kosh. */
     type(h, "jobs\n");
-    if (!expect(h, "spin sleep"))
-        fail("kosh: jobs");
+    if (!expect(h, "[1] process ") || !expect(h, "spin sleep"))
+        fail("kosh: jobs (the Ctrl+C for the program in front ended the background job)");
     type(h, "exit\n");
     if (!expect(h, "Ending 1 background job."))
         fail("kosh: exit ends the background job");

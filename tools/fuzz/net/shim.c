@@ -411,6 +411,12 @@ int wifi_connect(const uint8_t *ssid, size_t len, const char *pass, bool save)
     return -ENODEV;
 }
 int wifi_disconnect(void) { return -ENODEV; }
+bool wifi_connected_name(uint8_t ssid[NET_WIFI_SSID_MAX], uint8_t *length)
+{
+    (void)ssid;
+    *length = 0;
+    return false;                       /* no Wi-Fi here: no pin of one holds */
+}
 int wifi_forget(const uint8_t *ssid, size_t len) { (void)ssid; (void)len; return -ENOENT; }
 size_t wifi_known(struct net_wifi_known *out, size_t max) { (void)out; (void)max; return 0; }
 int wifi_known_set(const uint8_t *ssid, size_t len, uint32_t flags)

@@ -61,6 +61,7 @@
 #include "lib/kprintf.h"
 #include "drivers/screen.h"
 #include "abi/syscall.h"
+#include "proc/process.h"
 
 #define TTY_BUFFER_SIZE 256
 
@@ -71,6 +72,9 @@ static struct wait_queue readers = WAIT_QUEUE_INIT(readers, "console input");
 /* Atomics (relaxed: counters; each one stands alone): Ctrl+C presses,
  * and whole key sequences dropped for want of room. */
 static uint64_t interrupt_presses;
+/* Who had the keyboard at the last press (tty_interrupt_holder). Written
+ * before the count, read after it (release/acquire). */
+static int64_t interrupt_holder;
 static uint64_t dropped_sequences;
 /* The real console's CONSOLE_* mode flags (tty_set_modes). */
 static volatile uint32_t key_modes = CONSOLE_MODE_DEFAULT;
@@ -317,7 +321,8 @@ void tty_deliver(const struct input_event *event)
     if ((n > 0 || interrupt) && screen_scrollback_offset() > 0)
         console_scroll(INT64_MIN);
     if (interrupt) {
-        __atomic_add_fetch(&interrupt_presses, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&interrupt_holder, process_foreground(NULL), __ATOMIC_RELAXED);
+        __atomic_add_fetch(&interrupt_presses, 1, __ATOMIC_RELEASE);
         return;
     }
     if (n == 0)
@@ -397,7 +402,12 @@ void tty_discard_input(void)
 
 uint64_t tty_interrupt_count(void)
 {
-    return __atomic_load_n(&interrupt_presses, __ATOMIC_RELAXED);
+    return __atomic_load_n(&interrupt_presses, __ATOMIC_ACQUIRE);
+}
+
+int64_t tty_interrupt_holder(void)
+{
+    return __atomic_load_n(&interrupt_holder, __ATOMIC_RELAXED);
 }
 
 uint64_t tty_dropped_count(void)

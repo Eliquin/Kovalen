@@ -80,7 +80,10 @@
  * Drivers report from interrupt handlers, readers run in threads; one
  * spinlock, always taken with interrupts off, protects everything here.
  * Drawing the pointer (slow) and lighting LEDs happen AFTER the lock is
- * dropped. Lock order: input_lock, then the console's input lock (tty.c).
+ * dropped. Lock order: input_lock, then the console's input lock (tty.c);
+ * input_lock, then process_lock (tty.c notes who had the keyboard at a
+ * Ctrl+C, K892) - so nothing may take input_lock while holding
+ * process_lock (process.c calls into input only after dropping it).
  */
 #include "input/input.h"
 #include "sched/poll.h"
