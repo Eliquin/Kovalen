@@ -76,9 +76,9 @@ The kernel, by folder:
 The checklist. A folder is ticked only when all four reviews and the lead's
 read are done and its findings have verdicts.
 
-- [ ] 1. src/mm
-- [ ] 2. src/sync, src/sched
-- [ ] 3. src/arch
+- [x] 1. src/mm
+- [x] 2. src/sync, src/sched
+- [x] 3. src/arch
 - [ ] 4. src/boot, src/kernel.c
 - [ ] 5. src/lib
 - [ ] 6. src/abi
