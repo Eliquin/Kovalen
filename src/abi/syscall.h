@@ -72,7 +72,9 @@ enum syscall_number {
     SYS_FILE_DELETE   = 30, /* (const char *path)                          -> 0 (files) */
     SYS_DIR_DELETE    = 31, /* (const char *path)                          -> 0 (empty directories) */
     SYS_RENAME        = 32, /* (const char *from, const char *to)          -> 0 (same filesystem) */
-    SYS_FS_SYNC       = 33, /* ()                                          -> 0 (write all cached data) */
+    SYS_FS_SYNC       = 33, /* (path or 0) -> 0 / -errno. 0: write all cached data to every disk.
+                             * A path: only the filesystem it is on, -EIO when its data did not
+                             * all reach the disk (fs_sync_path; K889: was not said here) */
     SYS_FS_INFO       = 34, /* (const char *path, struct fs_info *out)     -> 0 */
     SYS_CHDIR         = 35, /* (const char *path)                          -> 0 */
     SYS_GETCWD        = 36, /* (char *buffer, size_t capacity)             -> length */
@@ -86,7 +88,9 @@ enum syscall_number {
      * foreground over (INPUT_CONFIG_GET_OWNER's barred_pid says which;
      * INPUT_CONFIG_EXPLAIN says which rule refused, in words). */
     SYS_INPUT_OPEN    = 37, /* (unsigned flags = 0)                        -> handle (READ); -EBUSY if taken */
-    SYS_INPUT_READ    = 38, /* (int handle, struct input_event *out, size_t max, uint64_t timeout_ms) -> count (0 = timeout) */
+    SYS_INPUT_READ    = 38, /* (int handle, struct input_event *out, size_t max, uint64_t timeout_ms) -> count (0 = timeout);
+                             * max 0 -> 0 at once; -EFAULT when max is over 1048576 or `out`
+                             * cannot hold max events (checked before the handle) */
     SYS_INPUT_STATE   = 39, /* (struct input_state *out)                   -> 0 */
     /* The screen, for graphical programs (abi/display.h). Only the
      * foreground program may open it, one at a time; the console steps
@@ -308,7 +312,10 @@ enum syscall_number {
 #define LINK_READ     1u    /* (path, char *buffer, size_t capacity): the
                              * target text of the link at path, with a '\0'
                              * -> its length; -EINVAL if path is not a
-                             * link, -ERANGE if capacity is too small     */
+                             * link or capacity is 0, -ERANGE if capacity
+                             * is too small for the text and its '\0'
+                             * (K889: capacity 0 was said to be -ERANGE;
+                             * version 1 programs see -EINVAL, kept)      */
 #define LINK_HARD     2u    /* (existing, path): a second name for a file
                              * (existing is followed if it is a link) -> 0 */
 #define LINK_LSTAT    3u    /* (path, struct file_info *out): like

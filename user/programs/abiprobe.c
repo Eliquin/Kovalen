@@ -195,6 +195,7 @@ static void check_files_and_folders(void)
     CHECK(syscall4(SYS_LINK, LINK_SYMLINK, "b", FAMILY_DIR "/l", 0) == 0);
     CHECK(syscall4(SYS_LINK, LINK_READ, FAMILY_DIR "/l", buf, sizeof buf) == 1 && buf[0] == 'b');
     CHECK(syscall4(SYS_LINK, LINK_READ, FAMILY_DIR "/l", buf, 1) == -ERANGE);
+    CHECK(syscall4(SYS_LINK, LINK_READ, FAMILY_DIR "/l", buf, 0) == -EINVAL);  /* as documented */
     CHECK(syscall4(SYS_LINK, LINK_LSTAT, FAMILY_DIR "/l", &fi, 0) == 0 &&
           fi.type == FILE_TYPE_LINK);
     CHECK(syscall2(SYS_FILE_STAT, FAMILY_DIR "/l", &fi) == 0 && fi.type == FILE_TYPE_FILE);
@@ -286,6 +287,10 @@ static void check_devices(void)
     CHECK(ie.result == -EPERM && ie.reason == INPUT_REASON_NOT_SECURE_SCREEN);
     CHECK(strstr(ie.text, "secure screen") != NULL);
     CHECK(syscall1(SYS_INPUT_OPEN, INPUT_OPEN_SECURE) == -EPERM);
+    /* SYS_INPUT_READ's count, checked before the handle (syscall.h). */
+    struct input_event ev;
+    CHECK(syscall4(SYS_INPUT_READ, -1, &ev, 0, 0) == 0);
+    CHECK(syscall4(SYS_INPUT_READ, -1, &ev, (1u << 20) + 1, 0) == -EFAULT);
     CHECK(input_explain(77, &ie) == -EINVAL);
     struct display_info di;
     int64_t r = syscall1(SYS_DISPLAY_INFO, &di);
