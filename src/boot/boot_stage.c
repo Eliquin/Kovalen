@@ -366,7 +366,7 @@ void boot_stage_begin(enum boot_stage stage)
         records[stage].start_tsc = t;
         records[stage].start_ms = clock_is_known() ? timer_uptime_ms() : 0;
     }
-    __atomic_store_n(&current, stage, __ATOMIC_RELEASE);   /* boot_stage_now reads it bare */
+    __atomic_store_n(&current, stage, __ATOMIC_RELEASE);   /* boot_stage_now: acquire */
     spin_unlock_irqrestore(&lock, flags);
     if (ended < BOOT_STAGES)
         log_ended(ended);

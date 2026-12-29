@@ -49,6 +49,9 @@ struct boot_memory_region {
  * /res) a memory map entry of its own, so this grows with the programs:
  * 128 overflowed at about 55 files; it is twice BOOT_MAX_MODULES. */
 #define BOOT_MAX_MEMORY_REGIONS 1024
+/* The most memory map entries ever walked (a real map has a few hundred at
+ * most; UEFI maps of 8192 entries are far past any machine seen). */
+#define BOOT_MEMMAP_WALK_MAX    8192
 #define BOOT_CMDLINE_MAX        256
 /* Files the bootloader may load (the GNUmakefile's make_conf refuses a
  * limine.conf with more). Past it a file is dropped, counted in

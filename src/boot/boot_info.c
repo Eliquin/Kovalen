@@ -394,12 +394,23 @@ const char *boot_info_collect(void)
     if (memmap_request.response == NULL)
         return "the bootloader did not provide a memory map";
     struct limine_memmap_response *map = memmap_request.response;
-    for (uint64_t i = 0; i < map->entry_count; i++) {
+    if (map->entries == NULL && map->entry_count > 0)
+        return "the bootloader's memory map has no entries";
+    /* Never more entries walked than BOOT_MEMMAP_WALK_MAX: a damaged count
+     * whose entries past the real array read as NULL or refused would
+     * otherwise walk (and fault) far past it - the table's own limit
+     * below only counts the entries kept (the fresh review of audit 4). */
+    uint64_t walk = map->entry_count;
+    if (walk > BOOT_MEMMAP_WALK_MAX) {
+        info.memory_dropped += walk - BOOT_MEMMAP_WALK_MAX;
+        walk = BOOT_MEMMAP_WALK_MAX;
+    }
+    for (uint64_t i = 0; i < walk; i++) {
         if (info.memory_count == BOOT_MAX_MEMORY_REGIONS) {
             /* The rest are counted, not walked: a damaged count near 2^64
              * would otherwise spin here for ever, with no fault to report
              * (the outside audit of src/boot). */
-            info.memory_dropped += map->entry_count - i;
+            info.memory_dropped += walk - i;
             break;
         }
         if (map->entries[i] == NULL) {

@@ -553,3 +553,16 @@ boot-stage cases stages-clean, stall-network, stall-ahci, stall-storage
 pitch*height unchecked; control characters kept; only securityk
 filtered; the stall applied to every contained stage (stall-storage
 failed with the network stage's stall, as before the fix).
+
+### Fresh review of the audit 4 fixes (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| Claims 1, 3-7 correct; no window left in the stage race; no deadlock | true | - |
+| 1 The map walk is not bounded when the entries past the array are NULL or refused | true | the walk itself capped at BOOT_MEMMAP_WALK_MAX (8192); entries == NULL refused |
+| 2 Devices on a failed or non-translating unit are skipped by the lockdown, uncounted | partly wrong | a failed unit stops its devices (unit_fail, fail closed); translating is never set back to false; a unit that never translated is reported at the start - fail closed for it is an owner question (K882) |
+| 3 An RMRR device whose domain fails now sends every boot to rescue | true (a choice) | owner question (K882) |
+| 4 Stale comment | true | fixed |
+| 5 Early screen checked against 2^52 before the CPU's limit is known | true, harmless | stated |
+
+After the fixes: boot, cmdline, graphics mode and iommu tests 74/74 on 4 CPUs.
