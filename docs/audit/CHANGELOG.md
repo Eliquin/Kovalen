@@ -354,3 +354,17 @@ Found on the way: the K824 below-limit test failed by itself 2 runs in 5
 (on Development too): it assumed a second free run below the limit. Each
 allocation is now checked with the known free run back; 8/8.
 
+### Fresh review of the round 1 fixes (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| K856, K857 correct, tests catch | true | - |
+| A: stat_bytes drifts or wraps on a damaged length (the test caused it) | true | hook keeps the count; saturating; test checks mid-way (first check hid at zero: mutation survived, then reworked, caught) |
+| B: pmm comments say whole words | true | fixed |
+| C/D: K858 escapable from an unlimited group | true | any group refused; mutation caught |
+| E: a zone that can't be saved is refused now | true (by design) | kept, reason shown by `timezone`; noted for the owner |
+| F: time_now failure saved the zone and left the RTC | true | refused before the save |
+| Priority check/set race; service-started programs | plausible, not shown | open in K859 |
+| Test layout and pmm refill races could fail a test spuriously | plausible | watched in the full run |
+| Nested restart overwrites the outer one | true but pre-existing, low | noted |
+
