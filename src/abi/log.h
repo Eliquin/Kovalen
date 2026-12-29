@@ -13,8 +13,9 @@
  *   LOG_WRITE (unsigned level, const char *text, size_t length) -> bytes kept
  *       One line into the kernel log at LOG_INFO, LOG_WARNING or
  *       LOG_PROBLEM ([ INFO ], [ WARN ], [FAILED]). The KERNEL puts who
- *       wrote it in front - the program's name, its pid and its account,
- *       never anything the caller says:
+ *       wrote it in front - the program's name, its pid and its account
+ *       (and the agent it runs as, "agent N", K889), never anything the
+ *       caller says:
  *
  *           [FAILED] files[12] uid 1000: can't list /disk/photos: I/O error
  *

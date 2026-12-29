@@ -33,6 +33,7 @@
  * with its own lock held: the directory lock is the last of any).
  */
 #include "proc/accounts.h"
+#include "security/agents.h"
 #include "session/vault.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
@@ -707,10 +708,17 @@ int account_delete(const char *name)
      * instead (G8): open the homes (log in), then delete. */
     if (vault_scan() && !vault_is_open())
         return -EBUSY;
+    struct account_entry gone;
+    bool known = account_by_name(name, &gone);
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_DELETE, name, NULL, NULL, &a);
-    if (result == 0)
+    if (result == 0) {
         vault_account_deleted(name);
+        /* Its agents go with it (K889): they act for this person only,
+         * and the uid may be given to someone else later. */
+        if (known)
+            agents_owner_gone(gone.uid, cred_current().uid);
+    }
     return result == -ENAMETOOLONG ? -ENOENT : (int)result;
 }
 

@@ -73,6 +73,7 @@
 #include "mm/page_cache.h"
 #include "mm/memory.h"
 #include "lib/time.h"
+#include "lib/random.h"
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
@@ -117,6 +118,10 @@ struct agent {
     uint32_t next_grant;
     uint32_t net_grants;            /* of grant_count, network ones       */
     uint32_t timed;                 /* of grant_count, ending ones        */
+    /* Grants taken back so far (revoked, ended, removed): an open that
+     * read it before its check and finds it moved at its handle's
+     * install looks again (agent_open_recheck, K889). */
+    uint64_t revocations;
     /* The records: made counts all ever made, written those in the file;
      * ring[n % AGENT_RECORDS_KEPT] is the n-th. */
     struct agent_record ring[AGENT_RECORDS_KEPT];
@@ -236,16 +241,18 @@ static int64_t current_pid(void)
 }
 
 /* A record for agent `id`, taking the lock (and waking the log writer). */
-static void record(uint32_t id, uint32_t kind, uint32_t right, int32_t result, uint32_t grant,
-                   uint32_t uid, const char *target, const char *detail)
+static void record(uint32_t id, uint32_t kind, uint32_t right, int32_t result, uint32_t rule,
+                   uint32_t grant, uint32_t uid, const char *target, const char *detail)
 {
     uint64_t up;
     int64_t when = clock_now(&up);
     int64_t pid = current_pid();
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = slots[id & (AGENTS_MAX - 1)];
-    if (a != NULL && a->id == id)
+    if (a != NULL && a->id == id) {
         record_locked(a, kind, right, result, grant, pid, uid, target, detail, when, up);
+        a->ring[(a->made - 1) % AGENT_RECORDS_KEPT].rule = rule;
+    }
     spin_unlock_irqrestore(&agents_lock, flags);
     security_service_kick();
 }
@@ -337,6 +344,8 @@ int agent_file_check(const struct cred *c, struct filesystem *fs, const char *re
     char target[sizeof ((struct agent_record *)0)->target];
     ksnprintf(target, sizeof target, "%s:/%s", fs->type != NULL ? fs->type : "?", relative);
     record(c->agent, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES,
+           a == NULL ? AGENT_RULE_REMOVED
+           : read_only ? AGENT_RULE_FOLDER_READ_ONLY : AGENT_RULE_FOLDER_OUTSIDE,
            0, c->uid, target,
            a == NULL ? "refused: no such agent (removed)"
            : read_only ? "refused: its grant here is read-only"
@@ -355,20 +364,81 @@ static bool file_covered_locked(struct agent *a, const struct filesystem *fs, ui
     return folder_grant_locked(a, fs, serial, relative, write, now, &read_only) >= 0;
 }
 
-/* proc/syscall.c, at PORT_RECEIVE into a program of agent `id`: is the
- * attached object covered by its grants now? A file by its folder grants
- * (as the revocation's closing decides), a socket by a network grant;
- * other objects (ports, pipes, memory) carry nothing a grant names. */
-int agent_received_handle_check(uint32_t id, struct kobject *object)
+/* proc/syscall.c, at PORT_RECEIVE into a program of agent `id`, with
+ * the rights it was sent with: may the agent hold it NOW? An ALLOW LIST
+ * (K889 review): shared memory, ports and pipes carry nothing a grant
+ * names; a file only if its folder grants cover it (for writing only if
+ * it was sent with the write right: the handle can do no more); a socket
+ * only with a network grant, and a connected one only from a peer its
+ * grants cover (agent_net_incoming_ok). Every other kind - a terminal (it
+ * would type into a person's shell), the keyboard, the screen, sound,
+ * the microphone, the camera, another program's process, thread or
+ * resource group - is never an agent's: refused, recorded. */
+static int file_check_now(uint32_t id, struct vfs_file *f, bool write, const char *detail);
+
+int agent_received_handle_check(uint32_t id, struct kobject *object, uint32_t rights)
 {
-    if (object->type == KOBJECT_SOCKET)
-        return agent_net_socket(id, "a socket received through a port");
-    if (object->type != KOBJECT_FILE)
+    struct cred c = cred_current();
+    char target[sizeof ((struct agent_record *)0)->target];
+    switch (object->type) {
+    case KOBJECT_SHM:
+    case KOBJECT_PORT:
+    case KOBJECT_PIPE:
         return 0;
-    struct vfs_file *f = vfs_file_from_object(object);
+    case KOBJECT_SOCKET: {
+        int refused = agent_net_socket(id, "a socket received through a port");
+        if (refused < 0)
+            return refused;
+        struct sock *sk = (struct sock *)object;        /* the kobject comes first */
+        uint32_t peer = __atomic_load_n(&sk->remote_address, __ATOMIC_RELAXED);
+        uint16_t peer_port = __atomic_load_n(&sk->remote_port, __ATOMIC_RELAXED);
+        uint16_t local_port = __atomic_load_n(&sk->local_port, __ATOMIC_RELAXED);
+        uint8_t protocol = sk->type == SOCKET_STREAM ? NET_FW_PROTO_TCP : NET_FW_PROTO_UDP;
+        if (peer == 0 || agent_net_incoming_ok(id, sk->fw_adapter, protocol, peer, peer_port,
+                                               local_port))
+            return 0;                   /* unconnected: each receive is checked */
+        ksnprintf(target, sizeof target, "socket %u.%u.%u.%u:%u", (peer >> 24) & 0xFF,
+                  (peer >> 16) & 0xFF, (peer >> 8) & 0xFF, peer & 0xFF, peer_port);
+        record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, AGENT_RULE_HANDLE_NOT_COVERED, 0,
+               c.uid, target, "refused: a received socket to a peer no grant covers");
+        return -EACCES;
+    }
+    case KOBJECT_FILE:
+        break;
+    default:
+        ksnprintf(target, sizeof target, "a handle of kind %u", (unsigned)object->type);
+        record(id, AGENT_RECORD_CALL, AGENT_RIGHT_CALL, -EACCES, AGENT_RULE_HANDLE_KIND, 0,
+               c.uid, target, "refused: a kind of handle agents never hold");
+        return -EACCES;
+    }
+    return file_check_now(id, vfs_file_from_object(object), (rights & RIGHT_WRITE) != 0,
+                          "refused: a received handle no grant covers");
+}
+
+int agent_open_recheck(uint32_t id, uint64_t before, struct vfs_file *f, bool write)
+{
+    if (agent_revocations(id) == before)
+        return 0;                       /* no grant was taken back meanwhile */
+    return file_check_now(id, f, write, "refused: its grant was taken back as it opened");
+}
+
+uint64_t agent_revocations(uint32_t id)
+{
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    struct agent *a = lookup_locked(id);
+    uint64_t n = a != NULL ? a->revocations : UINT64_MAX;
+    spin_unlock_irqrestore(&agents_lock, flags);
+    return n;
+}
+
+/* Is the open file `f` covered by agent `id`'s grants now (for writing,
+ * with `write`)? 0, or -EACCES recorded with `detail`. */
+static int file_check_now(uint32_t id, struct vfs_file *f, bool write, const char *detail)
+{
+    struct cred c = cred_current();
+    char target[sizeof ((struct agent_record *)0)->target];
     char relative[FILE_PATH_MAX];
     uint64_t serial;
-    bool write = (f->flags & (FILE_WRITE | FILE_APPEND | FILE_TRUNCATE)) != 0;
     bool covered = false;
     if (vfs_file_place(f, relative, &serial) == 0) {  /* place unknown: refused */
         uint64_t flags = spin_lock_irqsave(&agents_lock);
@@ -383,11 +453,9 @@ int agent_received_handle_check(uint32_t id, struct kobject *object)
     }
     if (covered)
         return 0;
-    char target[sizeof ((struct agent_record *)0)->target];
     ksnprintf(target, sizeof target, "file %s", f->path != NULL ? f->path : "?");
-    struct cred c = cred_current();
-    record(id, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES, 0,
-           c.uid, target, "refused: a received handle no grant covers");
+    record(id, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES,
+           AGENT_RULE_HANDLE_NOT_COVERED, 0, c.uid, target, detail);
     return -EACCES;
 }
 
@@ -442,14 +510,14 @@ static const char *protocol_name(uint8_t protocol)
 }
 
 void agent_net_refused(uint32_t id, uint8_t protocol, uint32_t destination, uint16_t port,
-                       const char *why)
+                       uint32_t rule, const char *why)
 {
     char target[64];
     ksnprintf(target, sizeof target, "%s %u.%u.%u.%u:%u", protocol_name(protocol),
               (destination >> 24) & 0xFF, (destination >> 16) & 0xFF, (destination >> 8) & 0xFF,
               destination & 0xFF, port);
     struct cred c = cred_current();
-    record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, 0, c.uid, target, why);
+    record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, rule, 0, c.uid, target, why);
 }
 
 int agent_net_socket(uint32_t id, const char *what)
@@ -465,9 +533,51 @@ int agent_net_socket(uint32_t id, const char *what)
     if (any || (a != NULL && firewall_agent_has_rules(name)))
         return 0;
     struct cred c = cred_current();
-    record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, 0, c.uid, what,
+    record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES,
+           a == NULL ? AGENT_RULE_REMOVED : AGENT_RULE_NET_NO_GRANT, 0, c.uid, what,
            a == NULL ? "refused: no such agent (removed)" : "refused: it has no network grant");
     return -EACCES;
+}
+
+/*
+ * INCOMING (K889). A grant names peers - an address or network, a
+ * protocol and ports. What comes in to an agent's program (a connection
+ * it accepts, a datagram it receives, a connected socket handed to it) is
+ * let through only from a peer one of its grants - or one of root's
+ * "allow out ... agent NAME" rules - covers: the peer's address in the
+ * grant's network, and either the peer's port (the answers of a service
+ * it talks to: a DNS server's from port 53) or the agent's own port (a
+ * peer that may reach what the agent serves) in the grant's ports. A
+ * grant "net tcp to 10.0.0.5 port 8080" so lets 10.0.0.5 connect to the
+ * agent's port 8080, and nobody else. Loopback is no exception: an agent
+ * serving on 127.0.0.1 needs a grant naming 127.0.0.1, like any peer.
+ * Lock: agents_lock and fw_lock, both leaves - the caller may hold
+ * inet_lock. Nothing recorded here (agent_net_incoming_refused).
+ */
+bool agent_net_incoming_ok(uint32_t id, uint8_t adapter, uint8_t protocol, uint32_t peer,
+                           uint16_t peer_port, uint16_t local_port)
+{
+    if (net_granted(id, protocol, peer, peer_port, true) ||
+        net_granted(id, protocol, peer, local_port, true))
+        return true;
+    char name[AGENT_NAME_MAX];
+    if (!agent_name_of(id, name))
+        return false;                   /* removed: nothing comes in */
+    return firewall_agent_allowed(adapter, name, protocol, peer, peer_port) ||
+           firewall_agent_allowed(adapter, name, protocol, peer, local_port);
+}
+
+void agent_net_incoming_refused(uint32_t id, uint8_t protocol, uint32_t peer, uint16_t peer_port,
+                                uint16_t local_port, uint32_t count)
+{
+    char target[64], detail[60];
+    ksnprintf(target, sizeof target, "in %s from %u.%u.%u.%u:%u to port %u",
+              protocol_name(protocol), (peer >> 24) & 0xFF, (peer >> 16) & 0xFF,
+              (peer >> 8) & 0xFF, peer & 0xFF, peer_port, local_port);
+    ksnprintf(detail, sizeof detail, "refused: no grant covers the peer (%u so far)", count);
+    struct cred c = cred_current();
+    record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, AGENT_RULE_NET_INCOMING, 0, c.uid,
+           target, detail);
 }
 
 /* ------------------------------------------------- the system call gate -- */
@@ -630,12 +740,15 @@ static const char *console_refusal(uint64_t number, uint64_t op)
 int agent_syscall_gate(uint32_t id, uint64_t number, uint64_t a1)
 {
     bool network;
+    uint32_t rule = AGENT_RULE_CALL_NOT_IN_LOT;
     const char *console = console_refusal(number, a1);
     bool allowed = console == NULL && call_allowed(number, a1, &network);
     const char *why = console != NULL ? console
                                       : "refused: not in an agent's lot (no tool grant)";
-    if (console != NULL)
+    if (console != NULL) {
         network = false;
+        rule = AGENT_RULE_CONSOLE;
+    }
     if (allowed && network) {
         uint64_t flags = spin_lock_irqsave(&agents_lock);
         struct agent *a = lookup_locked(id);
@@ -646,6 +759,7 @@ int agent_syscall_gate(uint32_t id, uint64_t number, uint64_t a1)
         spin_unlock_irqrestore(&agents_lock, flags);
         allowed = any || (a != NULL && firewall_agent_has_rules(name));
         why = "refused: it has no network grant";
+        rule = AGENT_RULE_NET_NO_GRANT;
     }
     if (allowed)
         return 0;
@@ -653,8 +767,29 @@ int agent_syscall_gate(uint32_t id, uint64_t number, uint64_t a1)
     ksnprintf(target, sizeof target, "%s (call %lu, op %lu)", call_name(number),
               (unsigned long)number, (unsigned long)a1);
     struct cred c = cred_current();
-    record(id, AGENT_RECORD_CALL, AGENT_RIGHT_CALL, -EACCES, 0, c.uid, target, why);
+    record(id, AGENT_RECORD_CALL, AGENT_RIGHT_CALL, -EACCES, rule, 0, c.uid, target, why);
     return -EACCES;
+}
+
+/* ------------------------------------------- refusals of other calls -- */
+
+void agent_control_refused(uint32_t id, uint32_t rule, const char *target, const char *detail)
+{
+    if (id == 0)
+        return;
+    struct cred c = cred_current();
+    record(id, AGENT_RECORD_CALL, AGENT_RIGHT_CONTROL, -EPERM, rule, 0, c.uid, target, detail);
+}
+
+void agent_touch_refused(const struct cred *caller, int64_t target_pid, const char *what)
+{
+    if (caller->agent == 0)
+        return;
+    char target[64];
+    ksnprintf(target, sizeof target, "%s, process %ld", what, (long)target_pid);
+    record(caller->agent, AGENT_RECORD_CALL, AGENT_RIGHT_CONTROL, -EPERM,
+           AGENT_RULE_OTHER_PROGRAM, 0, caller->uid, target,
+           "refused: not a program of the same agent");
 }
 
 /* ------------------------------------------------------------- spawning -- */
@@ -824,7 +959,8 @@ static void close_mappings(struct process *p, struct close_pass *pass, uint64_t 
                           fs->type != NULL ? fs->type : "?",
                           relative != NULL ? relative : "(a file)");
                 pass->closed++;
-                record(pass->id, AGENT_RECORD_CLOSED, AGENT_RIGHT_READ, 0, 0,
+                record(pass->id, AGENT_RECORD_CLOSED, AGENT_RIGHT_READ, 0,
+                       AGENT_RULE_GRANT_GONE, 0,
                        process_cred(p).uid, what, "unmapped: no grant covers it any more");
             }
             page_cache_put(maps[i].cache);
@@ -886,7 +1022,7 @@ static void close_in(struct process *p, void *arg)
             pass->closed++;
             record(pass->id, AGENT_RECORD_CLOSED, object->type == KOBJECT_SOCKET
                                                       ? AGENT_RIGHT_NET : AGENT_RIGHT_READ,
-                   0, 0, process_cred(p).uid, what, "closed: no grant covers it any more");
+                   0, AGENT_RULE_GRANT_GONE, 0, process_cred(p).uid, what, "closed: no grant covers it any more");
         }
         kobject_put(object);
     }
@@ -1204,6 +1340,7 @@ int agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by)
         agent_grant_format(&a->grants[i].g, text, sizeof text);
         pass->taken[pass->count++] = a->grants[i];
         drop_grant_locked(a, i);
+        a->revocations++;
         strlcpy(name, a->name, sizeof name);
         record_locked(a, AGENT_RECORD_REVOKED, AGENT_RIGHT_CONTROL, 0, grant_id, current_pid(),
                       by, text, "taken back", when, up);
@@ -1471,6 +1608,7 @@ int agent_remove(uint32_t id, uint32_t by)
                       "removed: its grants are gone", when, up);
         a->grant_count = a->net_grants = a->timed = 0;
         a->removed = true;
+        a->revocations++;
         /* Kept until its records are in its file - unless there is no
          * file to write them to. */
         gone = reclaim_locked(a, !store);
@@ -1486,11 +1624,33 @@ int agent_remove(uint32_t id, uint32_t by)
     return 0;
 }
 
+size_t agents_owner_gone(uint32_t owner, uint32_t by)
+{
+    uint32_t ids[AGENTS_MAX];
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    for (int i = 0; i < AGENTS_MAX; i++) {
+        struct agent *a = slots[i];
+        if (a != NULL && !a->removed && a->owner == owner)
+            ids[count++] = a->id;
+    }
+    spin_unlock_irqrestore(&agents_lock, flags);
+    size_t removed = 0;
+    for (size_t i = 0; i < count; i++)
+        if (agent_remove(ids[i], by) == 0)  /* (-ESRCH: removed meanwhile) */
+            removed++;
+    if (removed > 0)
+        klog_info("Agents: account %u was deleted: its %lu agent(s) were stopped and removed",
+                  owner, (unsigned long)removed);
+    return removed;
+}
+
 void agent_started(uint32_t id, int64_t pid, const char *path, uint32_t by)
 {
     char detail[48];
     ksnprintf(detail, sizeof detail, "program %ld started as it", (long)pid);
-    record(id, AGENT_RECORD_STARTED, AGENT_RIGHT_CONTROL, 0, 0, by, path, detail);
+    record(id, AGENT_RECORD_STARTED, AGENT_RIGHT_CONTROL, 0, AGENT_RULE_NONE, 0, by, path,
+           detail);
     char name[AGENT_NAME_MAX];
     if (agent_name_of(id, name))
         security_event(SECURITY_EVENT_AGENT, by, pid, name, "started %s (process %ld)", path,
@@ -1551,6 +1711,7 @@ static void end_grants(uint64_t now)
                 pass->taken[pass->count++] = *k;
                 drop_grant_locked(a, j);
                 ended++;
+                a->revocations++;
             }
             id = a->id;
             strlcpy(name, a->name, sizeof name);
@@ -1612,6 +1773,25 @@ static void expiry_thread_start(void)
 
 /* ----------------------------------------------------- records to disk -- */
 
+uint64_t agents_boot_tag(void)
+{
+    static uint64_t tag;                /* 0 until the first asks; then fixed */
+    uint64_t t = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
+    if (t != 0)
+        return t;
+    /* Uniqueness, not secrecy: the generator's bytes, even before it is
+     * fully seeded, with the uptime folded in; never 0. */
+    random_bytes(&t, sizeof t);
+    t ^= timer_uptime_ms() * 0x9E3779B97F4A7C15ull;
+    if (t == 0)
+        t = 1;
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(&tag, &expected, t, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        t = expected;                   /* another CPU's came first */
+    return t;
+}
+
 size_t agent_record_format(const struct agent_record *r, const char *name, char *out, size_t size)
 {
     char when[TIME_STRING_SIZE] = "(clock unknown)";
@@ -1623,12 +1803,18 @@ size_t agent_record_format(const struct agent_record *r, const char *name, char 
     const char *approval = r->approval == AGENT_APPROVAL_NONE ? "none"
                          : r->approval == AGENT_APPROVAL_REQUIRED ? "required"
                          : r->approval == AGENT_APPROVAL_GRANTED ? "granted" : "denied";
+    /* boot= (K889): ids and seqs start again at each boot, and one
+     * person's agent of the same name writes to the same file in every
+     * boot - the boot's own random tag tells their lines apart. rule=:
+     * the rule that decided, as a code (version 2). */
     return (size_t)ksnprintf(out, size,
-                             "%s v%u seq=%lu agent=%s id=%u uid=%u pid=%ld kind=%s right=%s "
-                             "result=%d approval=%s grant=%u detail=\"%s\" target=\"%s\"\n",
-                             when, r->version, (unsigned long)r->seq, name, r->agent, r->uid,
-                             (long)r->pid, agent_record_kind_name(r->kind), right_name(r->right),
-                             r->result, approval, r->grant, r->detail, r->target);
+                             "%s v%u boot=%016lx seq=%lu agent=%s id=%u uid=%u pid=%ld kind=%s "
+                             "right=%s result=%d rule=%s approval=%s grant=%u detail=\"%s\" "
+                             "target=\"%s\"\n",
+                             when, r->version, (unsigned long)agents_boot_tag(),
+                             (unsigned long)r->seq, name, r->agent, r->uid, (long)r->pid,
+                             agent_record_kind_name(r->kind), right_name(r->right), r->result,
+                             agent_rule_name(r->rule), approval, r->grant, r->detail, r->target);
 }
 
 size_t agents_records_pending(char *out, size_t size, char *name, size_t name_size,
@@ -1972,8 +2158,13 @@ static int may_read(const struct cred *me, uint32_t id)
     uint32_t owner;
     if (!agent_owner(id, &owner))
         return -ESRCH;
-    if (me->agent != 0)
-        return me->agent == id ? 0 : -EPERM;
+    if (me->agent != 0) {
+        if (me->agent == id)
+            return 0;
+        agent_control_refused(me->agent, AGENT_RULE_NOT_AN_AGENTS, "another agent's grants or records",
+                              "refused: an agent reads only its own");
+        return -EPERM;
+    }
     return cred_is_root(me) || me->uid == owner ? 0 : -EPERM;
 }
 
@@ -2051,11 +2242,41 @@ static int64_t spawn(const struct cred *me, uint32_t id, uint64_t user_spawn)
     return pid;
 }
 
+/* What an agent may never do through SYS_SECURITY's AGENT_* operations:
+ * make, change, start, stop or answer for agents, itself included, nor
+ * watch the stop key (abi/agent.h, WHO MAY). Its words, or NULL. */
+static const char *escalation(uint64_t op)
+{
+    switch (op) {
+    case AGENT_CREATE:   return "AGENT_CREATE (making an agent)";
+    case AGENT_REMOVE:   return "AGENT_REMOVE (removing an agent)";
+    case AGENT_GRANT:    return "AGENT_GRANT (giving a grant)";
+    case AGENT_REVOKE:   return "AGENT_REVOKE (taking a grant back)";
+    case AGENT_SPAWN:    return "AGENT_SPAWN (starting a program as an agent)";
+    case AGENT_PAUSE:    return "AGENT_PAUSE";
+    case AGENT_RESUME:   return "AGENT_RESUME";
+    case AGENT_STOP:     return "AGENT_STOP";
+    case AGENT_ANSWER:   return "AGENT_ANSWER (answering a question)";
+    case AGENT_STOP_KEY: return "AGENT_STOP_KEY (the person's stop key)";
+    default:             return NULL;
+    }
+}
+
 int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     struct cred me = caller_cred();
     uint32_t id = (uint32_t)a;
     int err;
+    /* An agent's program trying what only a person or root may (K889):
+     * refused as before, -EPERM, and now its own record says so - an
+     * agent reaching for more power is what its person most needs to
+     * see. */
+    const char *reach = me.agent != 0 ? escalation(op) : NULL;
+    if (reach != NULL) {
+        agent_control_refused(me.agent, AGENT_RULE_NOT_AN_AGENTS, reach,
+                              "refused: an agent never makes, changes or answers for agents");
+        return -EPERM;
+    }
     if (op != AGENT_CREATE && op != AGENT_LIST && op != AGENT_SELF && op != AGENT_ASK &&
         op != AGENT_QUESTIONS && op != AGENT_STOP_KEY && a > UINT32_MAX)
         return -ESRCH;

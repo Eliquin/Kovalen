@@ -133,6 +133,13 @@ int session_delete_account(const char *name, bool delete_home, char *kept, size_
  * switch the keyboard layout; proc/syscall_input.c.) */
 bool session_is_login_screen(int64_t pid);
 
+/* May `c` (process `pid`) learn that root still has the built-in password
+ * (SECURITY_STATUS, LOGIN_INFO; K889)? It tells anyone the way to root,
+ * so only those who must act on it: root, the login screen (its hint),
+ * the person logged in (Settings' warning, which leads them to change
+ * it); never an agent, a service account or another account's program. */
+bool session_may_know_root_default(const struct cred *c, int64_t pid);
+
 /* The session's desktop process, or 0. */
 int64_t session_desktop_pid(void);
 /* The credentials the session's programs get: the logged-in person's,

@@ -128,9 +128,13 @@ static int show_records(uint32_t id, long count)
             time_from_unix(r->time, &dt);
             time_format(&dt, when);
         }
-        printf("%s #%lu %-8s pid %-4ld %s%s%s%s\n", when, (unsigned long)r->seq,
+        /* Version 2 records say the rule as a code too (K889). */
+        char rule[40] = "";
+        if (r->version >= 2 && r->rule != AGENT_RULE_NONE)
+            snprintf(rule, sizeof rule, " (rule %s)", agent_rule_name(r->rule));
+        printf("%s #%lu %-8s pid %-4ld %s%s%s%s%s\n", when, (unsigned long)r->seq,
                agent_record_kind_name(r->kind), (long)r->pid, r->target, r->target[0] ? ": " : "", r->detail,
-               r->result < 0 ? " [refused]" : "");
+               rule, r->result < 0 ? " [refused]" : "");
     }
     if (n == 0)
         printf("(no records in memory)\n");

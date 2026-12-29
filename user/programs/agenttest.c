@@ -13,6 +13,13 @@
  *                                         again until the handle is taken
  *                                         away (a revocation): 0, or 1
  *                                         after 20 s
+ *   agenttest parkhold FILE               park FILE's handle in its own
+ *                                         port and take it back at once,
+ *                                         then read it as hold does (K889:
+ *                                         a revocation between the
+ *                                         receive's check and install):
+ *                                         0 taken away, 3 refused at the
+ *                                         receive, 1 after 20 s
  *   agenttest map FILE                    map FILE (private, read-only),
  *                                         close its handle, read the
  *                                         mapping once, then wait until
@@ -263,6 +270,37 @@ static int park(const char *file)
     return info.handle == NO_HANDLE ? 0 : 1;
 }
 
+static int parkhold(const char *file)
+{
+    int h = file_open(file, FILE_READ);
+    if (h < 0) {
+        printf("agenttest parkhold: %s: %s\n", file, error_name(h));
+        return 2;
+    }
+    int port = port_create();
+    if (port < 0 || port_send(port, "x", 1, h, RIGHT_READ | RIGHT_TRANSFER) < 0) {
+        printf("agenttest parkhold: can't park the handle\n");
+        return 2;
+    }
+    handle_close(h);
+    char byte;
+    struct port_message_info info;
+    long n = port_receive(port, &byte, 1, &info, 0);
+    if (n != 1) {
+        printf("agenttest parkhold: the message is gone (%ld)\n", n);
+        return 2;
+    }
+    if (info.handle == NO_HANDLE)
+        return 3;                       /* refused at the receive */
+    for (int i = 0; i < 2000; i++) {
+        if (file_read(info.handle, &byte, 1) == -EBADF)
+            return 0;                   /* taken away */
+        file_seek(info.handle, 0, SEEK_SET);
+        sleep_ms(10);
+    }
+    return 1;
+}
+
 static int map(const char *file)
 {
     int h = file_open(file, FILE_READ);
@@ -352,6 +390,8 @@ int main(int argc, char **argv)
         return hold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "map") == 0)
         return map(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "parkhold") == 0)
+        return parkhold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "park") == 0)
         return park(argv[2]);
     printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE | "

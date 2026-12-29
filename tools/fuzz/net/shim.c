@@ -297,8 +297,15 @@ bool agent_name_of(uint32_t agent, char out[AGENT_NAME_MAX]) { (void)agent; out[
 bool agent_net_granted(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port)
 { (void)agent; (void)protocol; (void)destination; (void)port; return false; }
 void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port,
-                       const char *why)
-{ (void)agent; (void)protocol; (void)destination; (void)port; (void)why; }
+                       uint32_t rule, const char *why)
+{ (void)agent; (void)protocol; (void)destination; (void)port; (void)rule; (void)why; }
+/* What comes in to an agent (K889): no agent here, so every peer may. */
+bool agent_net_incoming_ok(uint32_t agent, uint8_t adapter, uint8_t protocol, uint32_t peer,
+                           uint16_t peer_port, uint16_t local_port)
+{ (void)agent; (void)adapter; (void)protocol; (void)peer; (void)peer_port; (void)local_port; return true; }
+void agent_net_incoming_refused(uint32_t agent, uint8_t protocol, uint32_t peer,
+                                uint16_t peer_port, uint16_t local_port, uint32_t count)
+{ (void)agent; (void)protocol; (void)peer; (void)peer_port; (void)local_port; (void)count; }
 void netlog_socket_owned(struct sock *s) { (void)s; }
 /* Each app's network cap (netlog.c, kept in firewall.conf by firewall.c,
  * K412): the fuzzer has no apps; firewall.c's calls only link. */

@@ -144,7 +144,11 @@ static void make_tag(struct process *p, char *name, size_t name_size, char *tag,
     size_t n = program_log_clean(name, strlen(name));
     name[n] = '\0';
     struct cred cred = process_cred(p);
-    ksnprintf(tag, tag_size, "%s[%ld] uid %u", name, (long)p->pid, cred.uid);
+    if (cred.agent != 0)                /* K889: an agent's line says so */
+        ksnprintf(tag, tag_size, "%s[%ld] uid %u agent %u", name, (long)p->pid, cred.uid,
+                  cred.agent);
+    else
+        ksnprintf(tag, tag_size, "%s[%ld] uid %u", name, (long)p->pid, cred.uid);
 }
 
 static void keep_record(struct process *p, unsigned level, const char *name, const char *text,
@@ -168,7 +172,7 @@ static void keep_record(struct process *p, unsigned level, const char *name, con
 /* "N lines dropped", into the log and the records. */
 static void report_dropped(struct process *p, uint32_t dropped, const char *when)
 {
-    char name[PROGRAM_NAME_MAX], tag[PROGRAM_NAME_MAX + 48], text[96];
+    char name[PROGRAM_NAME_MAX], tag[PROGRAM_NAME_MAX + 64], text[96];
     make_tag(p, name, sizeof name, tag, sizeof tag);
     ksnprintf(text, sizeof text, "%u line%s dropped (more than %u at once)%s", dropped,
               dropped == 1 ? "" : "s", LOG_BURST, when);
@@ -207,7 +211,7 @@ static int64_t write_op(uint64_t level, uint64_t user_text, uint64_t length)
 
     if (dropped > 0)
         report_dropped(p, dropped, "");
-    char name[PROGRAM_NAME_MAX], tag[PROGRAM_NAME_MAX + 48];
+    char name[PROGRAM_NAME_MAX], tag[PROGRAM_NAME_MAX + 64];
     make_tag(p, name, sizeof name, tag, sizeof tag);
     /* The tag is the record's source as it is (K444): a name the "Name: "
      * rule can't read (a '(' or a '+' in it, longer than a source) would

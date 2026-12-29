@@ -95,6 +95,8 @@
  *                          uint64_t timeout_ms)   the protected service only
  *                        -> 1 with a request in *out, 0 = timed out
  *   SECURITY_SERVICE_DONE (uint64_t request_id, int64_t result)  the service only
+ *                        result: 0 or -1..-4095 (an error number); anything
+ *                        else -EINVAL (K889)
  *
  * THE RANDOM GENERATOR (lib/random.h; what it is built on: HWINFO_RANDOM)
  *   SECURITY_RANDOM_FOLD ()            root, or the person at the computer
@@ -204,7 +206,12 @@ _Static_assert(sizeof(struct security_app) == 448, "struct security_app is ABI")
 #define SECURITY_STATUS_STORE            (1u << 3)  /* a system disk keeps the
                                                      * accounts, policy, log */
 #define SECURITY_STATUS_DEFAULT_ROOT     (1u << 4)  /* root's password is the
-                                                     * built-in one         */
+                                                     * built-in one - told
+                                                     * only to root and the
+                                                     * person logged in
+                                                     * (K889): never set for
+                                                     * an agent or another
+                                                     * account's program   */
 struct security_status {
     uint32_t flags;
     uint32_t places;                /* allowed places (besides /bin)    */
@@ -270,9 +277,16 @@ struct security_event {
     uint32_t uid;                   /* who did it (or tried)            */
     int64_t  pid;                   /* the program, 0 for the kernel    */
     char     subject[32];           /* account or program name          */
-    char     detail[96];            /* what happened                    */
+    char     detail[92];            /* what happened; '\0'-ended         */
+    /* K889: the agent that acted (0: none) - the event happened in a
+     * program running as that agent. These 4 bytes were detail's last;
+     * detail always ended before them, so an older reader still reads a
+     * whole string there. */
+    uint32_t agent;
 };
 _Static_assert(sizeof(struct security_event) == 160, "struct security_event is ABI");
+_Static_assert(__builtin_offsetof(struct security_event, agent) == 156,
+               "agent takes detail's last 4 bytes");
 
 /*
  * What the kernel asks the security service to do (SECURITY_SERVICE_WAIT).

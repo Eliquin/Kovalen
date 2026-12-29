@@ -118,4 +118,9 @@ bool port_name_reserved(const char *name);
 int port_publish(struct port *port, const char *name);
 struct port *port_lookup(const char *name);
 
+/* Tests only (security/agents_test.c; proc/syscall.c has it): called in
+ * an agent's PORT_RECEIVE after the attached handle's check, before its
+ * install, with agent_map_lock held; NULL to stop. */
+void port_test_agent_receive_hook(void (*hook)(void));
+
 #endif

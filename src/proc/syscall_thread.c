@@ -459,6 +459,7 @@ int64_t sys_sched(uint64_t op, uint64_t pid_in, uint64_t a, uint64_t a4, uint64_
     if (target == NULL)
         return -ESRCH;
     struct cred caller = process_cred(self);
+    struct cred them = process_cred(target);
     int64_t result;
     switch (op) {
     case SCHED_GET_PRIORITY:
@@ -468,11 +469,10 @@ int64_t sys_sched(uint64_t op, uint64_t pid_in, uint64_t a, uint64_t a4, uint64_
         /* Above NORMAL: a root person only. An agent only lowers (K859):
          * a priority the person lowered for its program stays lowered. */
         if (!may_control(&caller, target) ||
-            (a > SCHED_PRIORITY_NORMAL && (!cred_is_root(&caller) || caller.agent != 0)) ||
-            (caller.agent != 0 && a > process_priority(target)))
+            (a > SCHED_PRIORITY_NORMAL && (!cred_is_root(&caller) || caller.agent != 0)))
             result = -EPERM;
-        else
-            result = process_set_priority(target, (uint8_t)a);
+        else    /* an agent: "lower only" checked with the change, one step */
+            result = process_set_priority_checked(target, (uint8_t)a, caller.agent != 0);
         break;
     default:                        /* SCHED_SUSPEND, SCHED_RESUME */
         if (!may_control(&caller, target))
@@ -483,6 +483,10 @@ int64_t sys_sched(uint64_t op, uint64_t pid_in, uint64_t a, uint64_t a4, uint64_
             result = process_set_suspended(target, op == SCHED_SUSPEND);
         break;
     }
+    /* An agent's program reaching for a program not its agent's (K889):
+     * recorded in its log. */
+    if (result == -EPERM && op != SCHED_GET_PRIORITY && !agent_may_touch(&caller, &them))
+        agent_touch_refused(&caller, pid, op == SCHED_SET_PRIORITY ? "a priority" : "a suspend");
     process_put(target);
     return result;
 }

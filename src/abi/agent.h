@@ -172,7 +172,11 @@
  * says how much of the structure the kernel filled in). */
 #define AGENT_INFO_VERSION   1u
 #define AGENT_GRANT_VERSION  1u
-#define AGENT_RECORD_VERSION 1u
+/* Version 2 (K889): the record says which rule decided as a code too
+ * (`rule`, AGENT_RULE_*), in the last 4 bytes that were detail's; the
+ * size stays 256 and detail stays '\0'-ended within its 60 bytes, so a
+ * version 1 reader still reads a whole string there. */
+#define AGENT_RECORD_VERSION 2u
 
 /* An agent's state. */
 #define AGENT_STATE_ACTIVE   1u         /* its programs run (or may be started) */
@@ -295,9 +299,56 @@ struct agent_record {
     uint32_t approval;          /* AGENT_APPROVAL_*                             */
     uint32_t grant;             /* the grant it was about (0: none)             */
     char     target[128];       /* the path, the address, the call; '\0'-ended  */
-    char     detail[64];        /* which rule decided, in words                 */
+    char     detail[60];        /* which rule decided, in words                 */
+    uint32_t rule;              /* version 2: which rule decided (AGENT_RULE_*);
+                                   0 for what no rule decided (a grant given) */
 };
 _Static_assert(sizeof(struct agent_record) == 256, "struct agent_record is ABI");
+_Static_assert(__builtin_offsetof(struct agent_record, rule) == 252,
+               "rule takes detail's last 4 bytes of version 1");
+
+/* `rule`: which rule decided a refusal (or a closing), as a code a
+ * program can act on without reading the words (docs/AI.md 3.1). New
+ * codes are only ever added. */
+#define AGENT_RULE_NONE             0u  /* nothing refused                       */
+#define AGENT_RULE_REMOVED          1u  /* the agent is gone (removed)           */
+#define AGENT_RULE_FOLDER_OUTSIDE   2u  /* outside its folder grants             */
+#define AGENT_RULE_FOLDER_READ_ONLY 3u  /* its grant there is read-only          */
+#define AGENT_RULE_NET_NO_GRANT     4u  /* no network grant (nor rule) at all    */
+#define AGENT_RULE_NET_NOT_COVERED  5u  /* no grant or root's rule covers the peer */
+#define AGENT_RULE_NET_BLOCK_RULE   6u  /* a block rule of root's                */
+#define AGENT_RULE_NET_INCOMING     7u  /* an incoming peer no grant covers      */
+#define AGENT_RULE_CALL_NOT_IN_LOT  8u  /* a call outside an agent's lot         */
+#define AGENT_RULE_CONSOLE          9u  /* the console or a terminal: the person's */
+#define AGENT_RULE_HANDLE_NOT_COVERED 10u /* a received handle no grant covers   */
+#define AGENT_RULE_HANDLE_KIND      11u /* a received handle of a kind agents never hold */
+#define AGENT_RULE_NOT_AN_AGENTS    12u /* an agent tried to make, change, start or
+                                           answer for agents (itself included)  */
+#define AGENT_RULE_OTHER_PROGRAM    13u /* a signal, priority or end for a program
+                                           that is not the same agent's        */
+#define AGENT_RULE_GRANT_GONE       14u /* closed: no grant covers it any more   */
+
+static inline const char *agent_rule_name(uint32_t rule)
+{
+    switch (rule) {
+    case AGENT_RULE_NONE:               return "none";
+    case AGENT_RULE_REMOVED:            return "removed";
+    case AGENT_RULE_FOLDER_OUTSIDE:     return "folder-outside";
+    case AGENT_RULE_FOLDER_READ_ONLY:   return "folder-read-only";
+    case AGENT_RULE_NET_NO_GRANT:       return "net-no-grant";
+    case AGENT_RULE_NET_NOT_COVERED:    return "net-not-covered";
+    case AGENT_RULE_NET_BLOCK_RULE:     return "net-block-rule";
+    case AGENT_RULE_NET_INCOMING:       return "net-incoming";
+    case AGENT_RULE_CALL_NOT_IN_LOT:    return "call-not-in-lot";
+    case AGENT_RULE_CONSOLE:            return "console";
+    case AGENT_RULE_HANDLE_NOT_COVERED: return "handle-not-covered";
+    case AGENT_RULE_HANDLE_KIND:        return "handle-kind";
+    case AGENT_RULE_NOT_AN_AGENTS:      return "not-an-agents";
+    case AGENT_RULE_OTHER_PROGRAM:      return "other-program";
+    case AGENT_RULE_GRANT_GONE:         return "grant-gone";
+    default:                            return "?";
+    }
+}
 
 /* ---- the stop key (G8b, K434) --------------------------------------------- */
 
@@ -369,9 +420,15 @@ static inline const char *agent_question_state_name(uint32_t state)
     }
 }
 
-/* A reason the kernel takes: '\0'-ended within AGENT_REASON_MAX, no
- * control characters (it is shown to a person, and written to a log),
- * not empty. */
+/* A reason the kernel takes: '\0'-ended within AGENT_REASON_MAX, not
+ * empty, and nothing a person can't see as written (it is shown to a
+ * person, and written to a log): no control characters - C0, DEL, and
+ * the C1 controls U+0080..U+009F (UTF-8 C2 80..C2 9F) -, no line or
+ * paragraph separator (U+2028/9: a second line in a log reader), no
+ * invisible characters (zero width U+200B-D, the word joiner U+2060,
+ * U+FEFF), and none of the marks that turn text around (U+061C,
+ * U+200E/F, U+202A-E, U+2066-9) should a renderer ever honour them
+ * (K889). */
 static inline bool agent_reason_ok(const char *reason)
 {
     size_t n = 0;
@@ -379,13 +436,19 @@ static inline bool agent_reason_ok(const char *reason)
         const unsigned char *u = (const unsigned char *)reason + n;
         if (u[0] < 0x20 || u[0] == 0x7f)
             return false;
-        /* Nor the marks that turn text around (U+200E/F, U+202A-E,
-         * U+2066-9): the person must read the reason as it is written,
-         * should a renderer ever honour them. */
+        if (u[0] == 0xC2 && n + 1 < AGENT_REASON_MAX && u[1] >= 0x80 && u[1] <= 0x9F)
+            return false;                       /* C1 */
+        if (u[0] == 0xD8 && n + 1 < AGENT_REASON_MAX && u[1] == 0x9C)
+            return false;                       /* U+061C */
         if (u[0] == 0xE2 && n + 2 < AGENT_REASON_MAX &&
-            ((u[1] == 0x80 && (u[2] == 0x8E || u[2] == 0x8F || (u[2] >= 0xAA && u[2] <= 0xAE))) ||
-             (u[1] == 0x81 && u[2] >= 0xA6 && u[2] <= 0xA9)))
+            ((u[1] == 0x80 && ((u[2] >= 0x8B && u[2] <= 0x8F) ||      /* 200B-200F */
+                               u[2] == 0xA8 || u[2] == 0xA9 ||        /* 2028, 2029 */
+                               (u[2] >= 0xAA && u[2] <= 0xAE))) ||    /* 202A-202E */
+             (u[1] == 0x81 && (u[2] == 0xA0 ||                        /* 2060 */
+                               (u[2] >= 0xA6 && u[2] <= 0xA9)))))     /* 2066-2069 */
             return false;
+        if (u[0] == 0xEF && n + 2 < AGENT_REASON_MAX && u[1] == 0xBB && u[2] == 0xBF)
+            return false;                       /* U+FEFF */
         n++;
     }
     return n > 0 && n < AGENT_REASON_MAX;
