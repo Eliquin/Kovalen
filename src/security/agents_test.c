@@ -432,6 +432,52 @@ KTEST(agent_revocation_closes_open_files)
     teardown();
 }
 
+/* Audit 6: a file handle the agent parked in its own port's queue during
+ * the revocation (no handle table held it) is refused at the receive. */
+KTEST(agent_revocation_reaches_a_handle_parked_in_a_port)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-park", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "read " IN);
+    KCHECK(g > 0);
+    const char *argv[] = { "agenttest", "park", IN "/a" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    thread_sleep_ms(500);                       /* parked by now */
+    KCHECK_EQ(agent_revoke(id, (uint32_t)g, UID_ROOT), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), 0);         /* 0: received without the handle */
+    KCHECK(has_record(id, AGENT_RECORD_FILE, -EACCES));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* Audit 6: a second name is a way to write a file, so an agent needs a
+ * write grant on the file itself - read ~/Documents plus write ~/Scratch
+ * once let it link a document into Scratch and change it there. */
+KTEST(agent_hard_link_needs_a_write_grant_on_the_file)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-link", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "read " IN) > 0);
+    KCHECK(grant_text(id, "write " OUT) > 0);
+    struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    KCHECK_EQ(vfs_link(IN "/a", OUT "/hard"), -EACCES);
+    cred_set_current(saved);
+    KCHECK(grant_text(id, "write " IN) > 0);
+    saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    KCHECK_EQ(vfs_link(IN "/a", OUT "/hard"), 0);   /* both writable: allowed */
+    KCHECK_EQ(vfs_unlink(OUT "/hard"), 0);
+    cred_set_current(saved);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
 /* K430: a file the agent mapped (its handle closed: the mapping alone
  * holds it) stays mapped while a grant left covers it - here when another
  * grant on the same volume is taken back - and is unmapped, with a

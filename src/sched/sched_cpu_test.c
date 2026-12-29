@@ -789,6 +789,9 @@ KTEST(the_clock_can_be_set_and_given_a_time_zone)
     KCHECK_EQ(clock_set_zone(&bad), -EINVAL);
     bad.offset_minutes = 15 * 60;                       /* past +14:00 */
     KCHECK_EQ(clock_set_zone(&bad), -EINVAL);
+    bad = berlin;
+    bad.flags = CLOCK_ZONE_CHOSEN | 2u;                 /* an unknown flag (audit 6) */
+    KCHECK_EQ(clock_set_zone(&bad), -EINVAL);
     /* K860: a zone whose file can't be saved is refused and changes
      * nothing (the RTC once moved first, the zone stayed in memory and the
      * failure was hidden: after a restart the clock was off by the change).

@@ -72,6 +72,11 @@ int  agent_file_check(const struct cred *c, struct filesystem *fs, const char *r
  * `agent` holds no network grant and no rule of root's names it
  * (recorded, with `what`). */
 int  agent_net_socket(uint32_t agent, const char *what);
+/* proc/syscall.c, PORT_RECEIVE into a program of `agent`: 0 if the
+ * attached object is covered by its grants now, or -EACCES (recorded) -
+ * a handle parked in a port queue must not outlive a revocation. */
+struct kobject;
+int  agent_received_handle_check(uint32_t agent, struct kobject *object);
 /* net/firewall.c, after root's rules for the agent said nothing: does a
  * network grant of `agent` allow it? Counted as the grant's use.
  * `name_out` (AGENT_NAME_MAX, may be NULL): the agent's name, for the

@@ -355,6 +355,42 @@ static bool file_covered_locked(struct agent *a, const struct filesystem *fs, ui
     return folder_grant_locked(a, fs, serial, relative, write, now, &read_only) >= 0;
 }
 
+/* proc/syscall.c, at PORT_RECEIVE into a program of agent `id`: is the
+ * attached object covered by its grants now? A file by its folder grants
+ * (as the revocation's closing decides), a socket by a network grant;
+ * other objects (ports, pipes, memory) carry nothing a grant names. */
+int agent_received_handle_check(uint32_t id, struct kobject *object)
+{
+    if (object->type == KOBJECT_SOCKET)
+        return agent_net_socket(id, "a socket received through a port");
+    if (object->type != KOBJECT_FILE)
+        return 0;
+    struct vfs_file *f = vfs_file_from_object(object);
+    char relative[FILE_PATH_MAX];
+    uint64_t serial;
+    bool write = (f->flags & (FILE_WRITE | FILE_APPEND | FILE_TRUNCATE)) != 0;
+    bool covered = false;
+    if (vfs_file_place(f, relative, &serial) == 0) {  /* place unknown: refused */
+        uint64_t flags = spin_lock_irqsave(&agents_lock);
+        struct agent *a = lookup_locked(id);
+        bool timed = a != NULL && a->timed > 0;
+        spin_unlock_irqrestore(&agents_lock, flags);
+        uint64_t now = timed ? timer_uptime_ms() : 0;
+        flags = spin_lock_irqsave(&agents_lock);
+        a = lookup_locked(id);
+        covered = a != NULL && file_covered_locked(a, f->fs, serial, relative, write, now);
+        spin_unlock_irqrestore(&agents_lock, flags);
+    }
+    if (covered)
+        return 0;
+    char target[sizeof ((struct agent_record *)0)->target];
+    ksnprintf(target, sizeof target, "file %s", f->path != NULL ? f->path : "?");
+    struct cred c = cred_current();
+    record(id, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES, 0,
+           c.uid, target, "refused: a received handle no grant covers");
+    return -EACCES;
+}
+
 /* ------------------------------------------------------------- network -- */
 
 bool agent_name_of(uint32_t id, char out[AGENT_NAME_MAX])

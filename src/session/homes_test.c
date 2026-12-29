@@ -343,6 +343,44 @@ KTEST(homes_on_fat_are_private_whatever_the_path)
     volume_down();
 }
 
+/* Audit 6: hidden entries (other people's homes) must leave nothing in the
+ * entry the next visible one is listed in - bob's "ktbob" came after
+ * alice's longer "ktalice", whose tail showed past his name's end. */
+static void bob_sees_no_tail(struct ktest_context *ktest_ctx)
+{
+    struct vfs_file *d;
+    KCHECK_EQ(vfs_open(HOMES, FILE_READ | FILE_DIRECTORY, &d), 0);
+    if (d == NULL)
+        return;
+    struct file_entry e;
+    int n, seen = 0;
+    for (;;) {
+        memset(&e, 0, sizeof e);
+        if ((n = vfs_readdir(d, &e)) != 1)
+            break;
+        seen++;
+        size_t len = strnlen(e.name, sizeof e.name);
+        bool clean = true;
+        for (size_t i = len; i < sizeof e.name; i++)
+            if (e.name[i] != 0)
+                clean = false;
+        KCHECK(clean);
+        KCHECK(strcmp(e.name, "ktalice") != 0 && strcmp(e.name, "ktalexandra") != 0);
+    }
+    KCHECK_EQ(n, 0);
+    KCHECK(seen >= 1);
+    vfs_close(d);
+}
+
+KTEST(a_hidden_home_leaves_nothing_in_the_next_entry)
+{
+    int err = volume_up();
+    KCHECK_EQ(err, 0);
+    if (err == 0)
+        AS(as_bob, bob_sees_no_tail);
+    volume_down();
+}
+
 /* The same through /home, on whatever /home is on this machine. */
 static void ktuser_in_home(struct ktest_context *ktest_ctx)
 {

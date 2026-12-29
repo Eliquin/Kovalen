@@ -237,6 +237,32 @@ static int hold(const char *file)
     return 1;
 }
 
+/* Audit 6: a file handle parked in a port queue while a revocation runs
+ * must not come back: the receive gets the message without it. */
+static int park(const char *file)
+{
+    int h = file_open(file, FILE_READ);
+    if (h < 0) {
+        printf("agenttest park: %s: %s\n", file, error_name(h));
+        return 2;
+    }
+    int port = port_create();
+    if (port < 0 || port_send(port, "x", 1, h, RIGHT_READ | RIGHT_TRANSFER) < 0) {
+        printf("agenttest park: can't park the handle\n");
+        return 2;
+    }
+    handle_close(h);                    /* only the queue holds it now */
+    sleep_ms(1500);                     /* the grant is taken back meanwhile */
+    char byte;
+    struct port_message_info info;
+    long n = port_receive(port, &byte, 1, &info, 0);
+    if (n != 1) {
+        printf("agenttest park: the message is gone (%ld)\n", n);
+        return 2;
+    }
+    return info.handle == NO_HANDLE ? 0 : 1;
+}
+
 static int map(const char *file)
 {
     int h = file_open(file, FILE_READ);
@@ -326,7 +352,9 @@ int main(int argc, char **argv)
         return hold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "map") == 0)
         return map(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "park") == 0)
+        return park(argv[2]);
     printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE | "
-           "port UID\n");
+           "park FILE | port UID\n");
     return 2;
 }

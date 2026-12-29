@@ -1674,8 +1674,10 @@ int vfs_readdir(struct vfs_file *file, struct file_entry *out)
     if (file->private_listing) {
         /* Someone else's entry in a private folder: not shown. */
         struct cred me = cred_current();
-        while (result == 1 && !cred_is_root(&me) && out->uid != me.uid)
+        while (result == 1 && !cred_is_root(&me) && out->uid != me.uid) {
+            memset(out, 0, sizeof *out);    /* nothing of the hidden one stays */
             result = file->fs->ops->readdir(file, &file->position, out);
+        }
     }
     mutex_unlock(&file->fs->lock);
     mutex_unlock(&file->lock);
@@ -2477,6 +2479,12 @@ static int check_link(struct filesystem *fs, const char *existing, const char *p
 {
     struct file_info info;
     int err = cred_is_root(c) ? 0 : check_traverse(fs, existing, c);
+    /* An agent: a second name is a way to write the file (open it there),
+     * so it needs a WRITE grant on the file itself, not only where the
+     * new name goes (audit 6: read ~/Documents plus write ~/Scratch let it
+     * link a document into Scratch and change it). */
+    if (err == 0)
+        err = agent_check(fs, existing, c, true);
     if (err == 0)
         err = fs->ops->stat(fs, existing, &info);
     if (err < 0)

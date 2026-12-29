@@ -657,7 +657,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         if ((err = user_path(a, path)) < 0)
             return err;
         if (op == SECURITY_ALLOW)
-            return exec_policy_allow(path, (uint32_t)b);
+            return b > UINT32_MAX ? -EINVAL     /* not cut to 32 bits (audit 6) */
+                                  : exec_policy_allow(path, (uint32_t)b);
         return exec_policy_disallow(path);
     case SECURITY_CHECK_EXEC:
         if ((err = user_path(a, path)) < 0)

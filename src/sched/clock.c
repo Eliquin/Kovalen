@@ -322,6 +322,10 @@ void clock_get_zone(struct clock_zone *out)
 int clock_set_zone(const struct clock_zone *in)
 {
     struct clock_zone z = *in;
+    /* Unknown flag bits are refused (abi/clock.h), checked before CHOSEN
+     * is set below - which once hid them from zone_valid (audit 6). */
+    if (z.flags & ~CLOCK_ZONE_CHOSEN)
+        return -EINVAL;
     z.flags = CLOCK_ZONE_CHOSEN;
     if (!zone_valid(&z))
         return -EINVAL;

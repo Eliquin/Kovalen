@@ -2398,6 +2398,10 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
         s.pos = v->list_pos;
     struct fat_owner owner;
     for (;;) {
+        /* Cleared for each entry: a hidden one's longer name must not
+         * show past the end of the visible one after it (audit 6: other
+         * people's home folder names leaked through out->name's tail). */
+        memset(out->name, 0, sizeof out->name);
         int r = scan_entry(&s, &e, out->name);
         v->list_dir = r < 0 ? 0 : dir;  /* never keep a failed walk */
         v->list_pos = s.pos;

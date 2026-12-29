@@ -641,3 +641,58 @@ switched on are reported and the boot goes on (unchanged code).
 
 After: random, urandom, devfs, hwinfo and seed tests 49/49 on 4 CPUs and
 on 1; the boot reached READY from timing jitter with the period-two rule.
+
+## Audit 6: src/abi, round 1 (29 December 2026)
+
+Four fresh reviews (layouts and leaks; handler validation; the stability
+machinery; errors and agents). Fixed: K888; open: K889.
+
+### Layouts and leaks (review 1)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| F1 FAT readdir leaks hidden home names through file_entry.name's tail | true | fixed (name cleared per entry; vfs private loop clears too); test |
+| F2 agent_spawn uses raw pointers, no size assertion | true, low | K889 |
+| F3 many system-only structs without size checks; net_svc_handshake's 4-byte hole | true; the hole doesn't leak (zeroed) | K889 |
+| F4 bytes after '\0' relayed (DNS domain from netk, zone name from root) | true, harmless (not kernel memory) | K889 |
+
+### Handler validation (review 2)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 TERMINAL_INPUT_KEYS drops keys past a full input, reports all taken | true | fixed; test |
+| 2 SYS_LOGIN cuts its op to 32 bits | true | fixed; abiprobe row |
+| 3 CLOCK_OP_SET_ZONE accepts unknown flags | true (root) | fixed; test |
+| 4 FUTEX ignores stray compare / a5 | true | K889 (version 2: refusing could break v1 programs) |
+| 5 SECURITY_ALLOW cuts flags to 32 bits | true (root) | fixed; abiprobe row |
+| 6 SYS_FS_SYNC's argument undocumented | true | K889 |
+| 7 signal_stack.reserved never checked | true | K889 |
+| 8 unused arguments ignored in many calls | true | K889 (version 2) |
+| 9 error-code nits, LOG_WRITE copy, receive info copy, INIT_LOG C1 | true, low | K889 |
+
+### Stability machinery (review 3)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 nothing added since v1.lock is protected | true | fixed: v1.1.lock, freeze-additions, release check |
+| 2 hex #defines never captured | true (`is_integer_expression('0x7FFu')` was False) | fixed |
+| 3 string, multi-line, function-like macros skipped | true | fixed (hash; joined lines; samples) |
+| 4 field types not locked | true | fixed (type hash) |
+| 5 camera.h and kovalen.h's system headers outside the lock | true | camera.h added; the rest K889 |
+| 6 behaviour tests narrow | true | K889 |
+
+Every new host-test case fails with the old tool and passes with the new.
+
+### Errors and agents (review 4)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 a hard link turns a read grant into write access | true | fixed; test |
+| 2 a handle parked in a port queue survives revocation | true | fixed at receive; test |
+| 3 incoming network traffic not covered by grants | true | K889 (a design change to the firewall's agent rules) |
+| 4 escalation attempts refused without a record | true | K889 |
+| 5 EACCES doesn't name the rule; no agent field in logs | true | K889 |
+| 6 SECURITY_STATUS shows the default root password to all | true | K889 |
+| 7 nothing proves a person answered | true (design) | K889 |
+| 8 securityk's result not range-checked | true | K889 |
+| 9-13 versioning, lifetime, display filtering, budgets, errno notes | true, low | K889 |

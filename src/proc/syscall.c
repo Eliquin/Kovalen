@@ -452,6 +452,10 @@ static int64_t sys_login(uint64_t op, uint64_t name, uint64_t password, uint64_t
                          uint64_t a5)
 {
     (void)a5;
+    /* An op with high bits set must not alias a real one (audit 6; as
+     * SYS_ACCOUNT below). */
+    if (op > UINT32_MAX)
+        return -EINVAL;
     return session_sys_login((uint32_t)op, (const char *)name, (const char *)password,
                              (struct login_info *)info);
 }
@@ -806,6 +810,14 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
 
     /* Then the attached handle, into OUR table. If the table is full, the
      * object is dropped and the program sees NO_HANDLE. */
+    if (message->attached != NULL && me->cred.agent != 0 &&
+        agent_received_handle_check(me->cred.agent, message->attached) < 0) {
+        /* An agent gets a handle only if its grants cover it NOW: a file
+         * parked in a port queue during a revocation must not come back
+         * (audit 6). Refused (recorded): the message without it. */
+        kobject_put(message->attached);
+        message->attached = NULL;
+    }
     if (message->attached != NULL) {
         int h = handle_install(&me->handles, message->attached, message->attached_rights);
         if (h >= 0) {

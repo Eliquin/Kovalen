@@ -634,21 +634,28 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
         spin_unlock_irqrestore(&t->lock, flags);
         result = (int64_t)n;
     } else {
-        size_t count = size / sizeof(struct input_event);
-        for (size_t i = 0; i < count; i++) {
+        size_t count = size / sizeof(struct input_event), taken = 0;
+        for (; taken < count; taken++) {
             struct input_event event;
-            memcpy(&event, copy + i * sizeof event, sizeof event);
+            memcpy(&event, copy + taken * sizeof event, sizeof event);
             char bytes[TTY_SEQUENCE_MAX];
             bool interrupt;
             size_t n = tty_translate_mode(&event, bytes, &interrupt, modes);
             uint64_t flags = spin_lock_irqsave(&t->lock);
+            bool put = true;
             if (interrupt)
                 t->interrupts++;
             else if (n > 0)
-                put_input_locked(t, bytes, n);
+                put = put_input_locked(t, bytes, n);
             spin_unlock_irqrestore(&t->lock, flags);
+            /* The input is full: stop at this key and say how much was
+             * taken, so the window can send the rest later (audit 6:
+             * the keys past a full buffer were dropped, all reported
+             * taken). */
+            if (!put)
+                break;
         }
-        result = (int64_t)(count * sizeof(struct input_event));
+        result = (int64_t)(taken * sizeof(struct input_event));
     }
     kobject_put(object);
     return result;

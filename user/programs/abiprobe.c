@@ -713,6 +713,11 @@ static const struct zero_case zero_cases[] = {
     ZA("CLOCK_OP_ZONE d", SYS_CLOCK, 4, 0, CLOCK_OP_ZONE, P(z_out), 0, 0, 1),
     /* abi/security.h; no controls: the mended call would trust /tmp */
     ZA_NOCTL("SECURITY_ALLOW flags", SYS_SECURITY, 2, 0, SECURITY_ALLOW, P("/tmp"), 1u << 5),
+    /* Audit 6: high bits were cut off, not refused */
+    ZA_NOCTL("SECURITY_ALLOW flags high bits", SYS_SECURITY, 2, 0, SECURITY_ALLOW, P("/tmp"),
+             1ull << 32),
+    ZA("LOGIN_INFO op high bits", SYS_LOGIN, 0, LOGIN_INFO,
+       LOGIN_INFO | (1ull << 32), 0, 0, P(z_out)),
     /* K461; the mended call would fold the person's randomness in */
     ZA_NOCTL("SECURITY_RANDOM_FOLD d", SYS_SECURITY, 4, 0, SECURITY_RANDOM_FOLD, 0, 0, 0, 1),
 };
