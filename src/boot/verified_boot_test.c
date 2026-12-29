@@ -206,6 +206,99 @@ KTEST(secure_boot_unknown_never_counts_as_checked)
     }
 }
 
+/* K882: the firmware's answers in words (efi_secure_boot_decode), every
+ * case without a firmware. */
+#define EFI_OK        0ull
+#define EFI_ABSENT    0x800000000000000Eull         /* EFI_NOT_FOUND */
+#define EFI_TOO_SMALL 0x8000000000000005ull         /* EFI_BUFFER_TOO_SMALL */
+#define EFI_FAULT     0xFFFFFFFFFFFFFFFFull         /* EFI_CALL_FAULTED */
+
+static struct efi_secure_boot_answers answers(uint64_t sb_status, uint8_t sb,
+                                              uint64_t setup_status, uint8_t setup,
+                                              uint64_t mok_status, uint8_t mok)
+{
+    struct efi_secure_boot_answers a = {
+        .secure_boot_status = sb_status, .setup_status = setup_status, .mok_status = mok_status,
+        .secure_boot_size = 1, .setup_size = 1, .mok_size = 1,
+        .secure_boot = sb, .setup_mode = setup, .mok_state = mok,
+        .fault_vector = 14, .fault_rip = 0x1234,
+    };
+    return a;
+}
+
+KTEST(efi_secure_boot_answers_decode_every_case)
+{
+    struct efi_secure_boot sb;
+    struct efi_secure_boot_answers a;
+    /* On, shim's checks on (MokSBStateRT absent): the checked chain. */
+    a = answers(EFI_OK, 1, EFI_OK, 0, EFI_ABSENT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_ON);
+    KCHECK_EQ(sb.shim_validation, 1);
+    KCHECK_EQ(sb.setup_mode, 0);
+    KCHECK(!sb.firmware_faulted);
+    KCHECK(verified_boot_signed_chain(&sb));
+    /* mokutil --disable-validation: MokSBStateRT = 1. */
+    a = answers(EFI_OK, 1, EFI_OK, 0, EFI_OK, 1);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_ON);
+    KCHECK_EQ(sb.shim_validation, 0);
+    KCHECK(!verified_boot_signed_chain(&sb));
+    a = answers(EFI_OK, 1, EFI_OK, 0, EFI_OK, 0);           /* present, 0: on */
+    efi_secure_boot_decode(&a, &sb);
+    KCHECK_EQ(sb.shim_validation, 1);
+    /* MokSBStateRT empty, refused, or the firmware faulted on it: not
+     * known, never counted as checked. */
+    a = answers(EFI_OK, 1, EFI_OK, 0, EFI_OK, 0);
+    a.mok_size = 0;
+    efi_secure_boot_decode(&a, &sb);
+    KCHECK_EQ(sb.shim_validation, -1);
+    KCHECK(!verified_boot_signed_chain(&sb));
+    a = answers(EFI_OK, 1, EFI_OK, 0, EFI_TOO_SMALL, 0);
+    efi_secure_boot_decode(&a, &sb);
+    KCHECK_EQ(sb.shim_validation, -1);
+    a = answers(EFI_OK, 1, EFI_OK, 0, EFI_FAULT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_ON);
+    KCHECK(sb.firmware_faulted);
+    KCHECK_EQ(sb.shim_validation, -1);
+    KCHECK(strstr(sb.problem, "exception 14") != NULL);
+    KCHECK(!verified_boot_signed_chain(&sb));
+    /* Off; off in setup mode. */
+    a = answers(EFI_OK, 0, EFI_OK, 0, EFI_ABSENT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_OFF);
+    a = answers(EFI_OK, 0, EFI_OK, 1, EFI_ABSENT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_SETUP_MODE);
+    KCHECK_EQ(sb.setup_mode, 1);
+    /* A SetupMode of the wrong size is not known: plain off. */
+    a = answers(EFI_OK, 0, EFI_OK, 1, EFI_ABSENT, 0);
+    a.setup_size = 2;
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_OFF);
+    KCHECK_EQ(sb.setup_mode, -1);
+    /* No SecureBoot variable at all: a firmware without it, off. */
+    a = answers(EFI_ABSENT, 0, EFI_ABSENT, 0, EFI_ABSENT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_OFF);
+    KCHECK(strstr(sb.problem, "no Secure Boot") != NULL);
+    /* SecureBoot of the wrong size, another status, or a fault on it:
+     * unknown - never on, whatever its byte says. */
+    a = answers(EFI_OK, 1, EFI_OK, 0, EFI_ABSENT, 0);
+    a.secure_boot_size = 8;
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_UNKNOWN);
+    KCHECK(strstr(sb.problem, "8 bytes") != NULL);
+    a = answers(EFI_TOO_SMALL, 1, EFI_OK, 0, EFI_ABSENT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_UNKNOWN);
+    KCHECK(strstr(sb.problem, "0x8000000000000005") != NULL);
+    a = answers(EFI_FAULT, 1, EFI_FAULT, 0, EFI_FAULT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_UNKNOWN);
+    KCHECK(sb.firmware_faulted);
+    KCHECK_EQ(sb.shim_validation, -1);
+    KCHECK(!verified_boot_signed_chain(&sb));
+    /* Decoding starts from nothing: a struct full of stale values. */
+    memset(&sb, 0x7f, sizeof sb);
+    a = answers(EFI_OK, 0, EFI_FAULT, 0, EFI_FAULT, 0);
+    KCHECK_EQ(efi_secure_boot_decode(&a, &sb), SECURE_BOOT_OFF);
+    KCHECK_EQ(sb.setup_mode, -1);
+    KCHECK_EQ(sb.shim_validation, -1);
+    KCHECK(sb.firmware_faulted);
+}
+
 /* ------------------------------------------- the firmware's regions -- */
 
 #define EFI_TYPE_RESERVED  0u
