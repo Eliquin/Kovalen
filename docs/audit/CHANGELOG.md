@@ -368,3 +368,15 @@ allocation is now checked with the known free run back; 8/8.
 | Test layout and pmm refill races could fail a test spuriously | plausible | watched in the full run |
 | Nested restart overwrites the outer one | true but pre-existing, low | noted |
 
+## Audit 3, round 1 fixes (wip/audit-arch, 29 December 2026)
+
+| Fix | Test | Mutation |
+|---|---|---|
+| x2APIC ICR fence | none can fail in QEMU (TCG doesn't reorder); Legion | - |
+| Panic owner: NMIs halt only other CPUs | an_nmi_during_a_panic_stops_only_the_other_cpus (the rule) | caught |
+| Unclaimed NMI let go and reported | an_nmi_nobody_claims_is_counted_and_let_go | caught (the kernel panicked) |
+| #DF never a program's fault | none (needs a real double fault) | - |
+| Syscall frame mark 0x100 | static assert | caught (the build stops) |
+
+Related tests on 1 and 4 CPUs, twice each: 50/50 and 52/52.
+
