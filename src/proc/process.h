@@ -315,6 +315,13 @@ struct process {
     struct mutex       agent_map_lock;
     struct list_node   regions;
     struct region_tree region_tree; /* the same regions, by address      */
+    /* Set (for good) when its first shared region is added - a shared
+     * memory object or a shared file mapping (add_region, memory_lock
+     * written). Until then every word of its memory is private, and a
+     * futex key needs no look at the regions and no memory_lock: an mmap
+     * or munmap in progress doesn't stall the program's unlocks (K865).
+     * Read without a lock (acquire, against add_region's release). */
+    bool               had_shared_memory;
     /* Pages that have RAM right now: its own (private_pages), and all
      * mapped ones, shared memory and file cache pages included
      * (mapped_pages). Atomic: the page cache changes them too, when it

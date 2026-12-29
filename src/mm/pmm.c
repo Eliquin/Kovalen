@@ -656,37 +656,132 @@ phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit)
     return first;
 }
 
-/* The first free run of `count` pages at a multiple of `count` (a power
- * of two, at most 64): an all-zero field of the bitmap word. Caller holds
- * pmm_lock. */
-static uint64_t aligned_fit_locked(uint64_t count)
+/*
+ * ALIGNED RUNS (K838, K842): `count` pages (a power of two, 2-64) at a
+ * multiple of `count` - the heap's medium slabs, 8 pages at 32 KiB. Such a
+ * run is an all-free field of one bitmap word, found without looking at
+ * each field (aligned_field). Where the search looks:
+ *  - HIGH MEMORY FIRST: memory above 4 GiB, then below. Long-lived slabs
+ *    don't settle where 32-bit DMA engines need room (pmm_alloc_pages_below).
+ *  - FROM A HINT per zone: the word of the last run found there, around to
+ *    the start. A first fit from word 0 walked every full word of low
+ *    memory at every slab made.
+ *  - AT MOST ALIGNED_CHUNK_WORDS words per hold of pmm_lock (interrupts
+ *    off), then the lock is let go and taken again: a search of a full,
+ *    fragmented bitmap no longer runs with interrupts off from end to end
+ *    (the audit's MM-8 pattern). The zone's range and starting word are
+ *    fixed when its search begins, so a word is looked at once even if
+ *    the hint moves meanwhile; a run freed behind the search is missed,
+ *    as a run freed after any search is.
+ * aligned_step is the whole search, without the lock: the allocator calls
+ * it under pmm_lock, the tests on bitmaps of their own.
+ */
+#define ALIGNED_HIGH_WORD   (0x100000000ull / PAGE_SIZE / 64)   /* 4 GiB */
+#define ALIGNED_CHUNK_WORDS 256     /* 16,384 pages looked at per lock hold */
+
+static uint64_t aligned_hints[2];   /* pmm_lock: [0] high memory, [1] low */
+
+/* The first all-free field of `count` bits (2-64, a power of two) at a
+ * multiple of `count` in `word` (a set bit is a used page): its first bit,
+ * or 64 if none. After the folds, bit i of `free` says bits i..i+count-1
+ * are all free (the zeros shifted in at the top count as used, so no field
+ * runs off the word); then only the field starts are kept. */
+static inline unsigned aligned_field(uint64_t word, unsigned count)
 {
-    uint64_t mask = count == 64 ? ~0ull : (1ull << count) - 1;
-    for (uint64_t page = 0; page < page_count; page += 64) {
-        uint64_t word = bitmap[page / 64];
-        if (word == WORD_FULL)
-            continue;
-        for (uint64_t shift = 0; shift < 64; shift += count)
-            if (((word >> shift) & mask) == 0)
-                return page + shift;    /* bits past page_count are set */
+    uint64_t free = ~word;
+    for (unsigned width = 1; width < count; width <<= 1)
+        free &= free >> width;
+    uint64_t field = count == 64 ? ~0ull : (1ull << count) - 1;
+    free &= ~0ull / field;          /* bits 0, count, 2 * count, ... */
+    return free != 0 ? (unsigned)__builtin_ctzll(free) : 64;
+}
+
+struct aligned_search {
+    int      zone;                  /* 0 high memory, 1 low, 2 finished   */
+    bool     begun;                 /* this zone's range is fixed         */
+    uint64_t lo, hi, start;         /* its words [lo, hi), the first look */
+    uint64_t done;                  /* words of it looked at so far       */
+};
+
+/*
+ * Go on with search `s` (zeroed to begin) over map[0, words) for at most
+ * `budget` words. True when it is over: *page is the run's first page,
+ * hints[] updated, or UINT64_MAX (none anywhere). False: the budget ran
+ * out; call again (the map may have changed in between).
+ */
+static bool aligned_step(struct aligned_search *s, const uint64_t *map, uint64_t words,
+                         uint64_t high_word, uint64_t *hints, unsigned count,
+                         uint64_t budget, uint64_t *page)
+{
+    while (s->zone < 2) {
+        if (!s->begun) {
+            uint64_t split = high_word < words ? high_word : words;
+            s->lo = s->zone == 0 ? split : 0;
+            s->hi = s->zone == 0 ? words : split;
+            uint64_t hint = hints[s->zone];
+            s->start = hint >= s->lo && hint < s->hi ? hint : s->lo;
+            s->done = 0;
+            s->begun = true;
+        }
+        uint64_t span = s->hi - s->lo;
+        while (s->done < span) {
+            if (budget == 0)
+                return false;
+            budget--;
+            uint64_t w = s->start + s->done++;
+            if (w >= s->hi)
+                w -= span;              /* around to the zone's start */
+            if (map[w] == WORD_FULL)
+                continue;
+            unsigned bit = aligned_field(map[w], count);
+            if (bit < 64) {
+                hints[s->zone] = w;
+                *page = w * 64 + bit;
+                return true;
+            }
+        }
+        s->zone++;
+        s->begun = false;
     }
-    return UINT64_MAX;
+    *page = UINT64_MAX;
+    return true;
+}
+
+uint64_t pmm_aligned_search_for_tests(const uint64_t *map, uint64_t words, uint64_t high_word,
+                                      uint64_t *hints, unsigned count, uint64_t budget)
+{
+    struct aligned_search s = { 0 };
+    uint64_t page = UINT64_MAX;
+    if (budget == 0)
+        return UINT64_MAX;
+    while (!aligned_step(&s, map, words, high_word, hints, count, budget, &page))
+        ;
+    return page;
 }
 
 static phys_addr_t alloc_aligned_once(size_t count, bool count_failure)
 {
-    uint64_t flags = spin_lock_irqsave(&pmm_lock);
-    uint64_t first = count <= free_pages ? aligned_fit_locked(count) : UINT64_MAX;
-    if (first == UINT64_MAX) {
-        failed_requests += count_failure;
+    struct aligned_search s = { 0 };
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&pmm_lock);
+        uint64_t first = UINT64_MAX;
+        bool over = count > free_pages ||
+                    aligned_step(&s, bitmap, ALIGN_UP(page_count, 64) / 64, ALIGNED_HIGH_WORD,
+                                 aligned_hints, (unsigned)count, ALIGNED_CHUNK_WORDS, &first);
+        if (over && first != UINT64_MAX) {
+            mark_pages(first, count, true);     /* bits past page_count are set */
+            free_pages -= count;
+            note_low_water();
+            spin_unlock_irqrestore(&pmm_lock, flags);
+            return first * PAGE_SIZE;
+        }
+        if (over)
+            failed_requests += count_failure;
         spin_unlock_irqrestore(&pmm_lock, flags);
-        return PHYS_NULL;
+        if (over)
+            return PHYS_NULL;
+        /* Interrupts may come in here, between two chunks. */
     }
-    mark_pages(first, count, true);
-    free_pages -= count;
-    note_low_water();
-    spin_unlock_irqrestore(&pmm_lock, flags);
-    return first * PAGE_SIZE;
 }
 
 phys_addr_t pmm_alloc_pages_aligned(size_t count)

@@ -634,3 +634,82 @@ KTEST(kheap_medium_sizes_fall_back_when_no_span_can_be_had)
     KCHECK(usable);
     KCHECK(consistent);
 }
+
+/*
+ * K841: the bytes of a slab slot after the size asked for are poison
+ * until the block is freed; writing one is an overflow, caught by
+ * kheap_check, ksize/krealloc/kfree (which panic) and the consistency
+ * walk. In every slab class, medium ones included. krealloc moves the
+ * tail with the size. (The panics themselves aren't run: the checks they
+ * act on are.)
+ */
+KTEST(writing_past_a_slab_blocks_end_is_caught)
+{
+    static const size_t sizes[] = { 10, 100, 1000, 1500, 3000, 6000 };
+    char problem[200];
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        uint8_t *p = kmalloc(sizes[i]);
+        KCHECK(p != NULL);
+        if (p == NULL)
+            continue;
+        KCHECK(ksize(p) > sizes[i]);        /* a tail to check */
+        memset(p, 0xA5, sizes[i]);          /* every byte asked for is the caller's */
+        KCHECK_EQ(kheap_check(p), KHEAP_OK);
+        uint8_t was = p[sizes[i]];
+        p[sizes[i]] = 0x00;                 /* one byte too far */
+        KCHECK_EQ(kheap_check(p), KHEAP_CORRUPT);
+        bool walk_ok = kheap_check_consistency(problem, sizeof problem);
+        KCHECK(!walk_ok);
+        KCHECK(strstr(problem, "past its end") != NULL);
+        p[sizes[i]] = was;                  /* repaired: whole again */
+        KCHECK_EQ(kheap_check(p), KHEAP_OK);
+        /* Shrunk in place: the bytes given up are the tail now. */
+        uint8_t *q = krealloc(p, sizes[i] / 2);
+        KCHECK(q == p);
+        KCHECK_EQ(kheap_check(q), KHEAP_OK);
+        q[sizes[i] / 2] = 0x00;
+        KCHECK_EQ(kheap_check(q), KHEAP_CORRUPT);
+        q[sizes[i] / 2] = was;
+        /* Grown back in place: the new bytes are the caller's. */
+        q = krealloc(q, sizes[i]);
+        KCHECK(q == p);
+        memset(q, 0x5A, sizes[i]);
+        KCHECK_EQ(kheap_check(q), KHEAP_OK);
+        kfree(q);
+    }
+    KCHECK(kheap_check_consistency(problem, sizeof problem));
+}
+
+/* K841: with `kheap_guard`, a block of 1025-8192 bytes is a large block,
+ * ending at a page's end with nothing mapped right behind it (the next
+ * block's guard page, or no block). */
+KTEST(kheap_guard_puts_medium_blocks_behind_guard_pages)
+{
+    bool was = kheap_medium_guard();
+    kheap_set_medium_guard(true);
+    uint8_t *p = kmalloc(4096), *small = kmalloc(512);
+    kheap_set_medium_guard(was);
+    KCHECK(p != NULL && small != NULL);
+    if (p != NULL) {
+        KCHECK(vmm_in_kernel_area((uintptr_t)p));       /* a large block */
+        size_t usable = ksize(p);
+        uintptr_t after = ALIGN_UP((uintptr_t)p + usable, PAGE_SIZE);
+        uint64_t beyond;
+        KCHECK(usable >= 4096);
+        KCHECK_EQ(after, (uintptr_t)p + usable);         /* it ends at a page's end */
+        KCHECK(probe_read_u64((const void *)after, &beyond) < 0);   /* nothing there */
+        memset(p, 1, 4096);
+        kfree(p);
+    }
+    if (small != NULL) {
+        KCHECK(!vmm_in_kernel_area((uintptr_t)small));  /* small ones stay slabs */
+        kfree(small);
+    }
+    /* Off again: a medium block is a slab slot. */
+    uint8_t *m = kmalloc(4096);
+    KCHECK(m != NULL);
+    if (m != NULL) {
+        KCHECK(!vmm_in_kernel_area((uintptr_t)m) || was);
+        kfree(m);
+    }
+}

@@ -299,12 +299,7 @@ static inline struct run_queue *this_rq(void)
  * scheduler lock. */
 static bool rq_trylock(struct run_queue *rq)
 {
-    if (__atomic_load_n(&rq->lock.locked, __ATOMIC_RELAXED) == 0 &&
-        __atomic_exchange_n(&rq->lock.locked, 1, __ATOMIC_ACQUIRE) == 0) {
-        spin_set_taker(&rq->lock);
-        return true;
-    }
-    return false;
+    return raw_spin_trylock(&rq->lock);
 }
 
 static inline uint32_t weight_of(const struct thread *t)

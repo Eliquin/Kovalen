@@ -76,6 +76,7 @@
 #include "lib/bits.h"
 #include "drivers/sensors/sensors.h"   /* cpu_sensors_tick */
 #include "arch/x86_64/cpu_power.h"       /* cpu_power_tick */
+#include "arch/x86_64/mce.h"             /* mce_init_cpu */
 
 /* "Start the other CPUs for us" - Limine fills in the response. No flags:
  * we don't ask for x2APIC mode, but cope if the firmware chose it. */
@@ -220,6 +221,7 @@ void ap_main(struct cpu *c)
      * while parked, they copied "none", and only the boot CPU was
      * protected. */
     user_mode_init_cpu();
+    mce_init_cpu();                 /* CR4.MCE (K873) */
 
     timer_lapic_cpu_start(true);    /* its local APIC, tick and events */
     sched_enter_cpu(c);             /* never returns */
