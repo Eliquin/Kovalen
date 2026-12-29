@@ -212,11 +212,14 @@ struct thread {
      * the kernel zeroes and futex-wakes when the thread ends (0: none). */
     uint64_t           user_clear_id;
     /* ... and, if that word was in shared memory when it was set, the
-     * futex's object and offset then (K464; sync/futex.h struct
-     * futex_name, no reference held): the wake still reaches a sleeper
-     * keyed by the object after the word was unmapped. NULL: private. */
+     * futex's object, offset and the object's serial then (K464, K868;
+     * sync/futex.h struct futex_name, no reference held): the wake still
+     * reaches a sleeper keyed by the object after the word was unmapped,
+     * and never one of another object made later at the same address.
+     * NULL: private. */
     const void        *user_clear_object;
     uint64_t           user_clear_offset;
+    uint64_t           user_clear_serial;
 };
 
 /*
@@ -432,8 +435,14 @@ struct sched_stats {
     uint32_t cpus;              /* CPUs scheduling threads */
     uint64_t idle_ms;           /* CPU time with nothing to do, all CPUs */
     uint64_t total_ms;          /* CPU time since each CPU started, all CPUs */
+    uint64_t kicks_saved;       /* interrupts not sent: the CPU had been
+                                   told to switch already (K868)        */
 };
 void sched_get_stats(struct sched_stats *out);
+uint64_t sched_kicks_saved(void);
+/* For the tests: tell CPU `index` (another one) to switch, as a wake-up
+ * onto its queue does (the interrupt only if it wasn't told already). */
+void sched_test_kick_to_switch(uint32_t index);
 /*
  * Thread descriptors that exist right now, counting threads that have
  * finished but are not completely cleaned up yet (stack and descriptor

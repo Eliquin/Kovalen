@@ -131,6 +131,8 @@ int  page_cache_get(struct vfs_file *file, struct page_cache **out);
 /* The cache of that file if one exists (a new reference), else NULL. */
 struct page_cache *page_cache_find(struct vfs_file *file);
 void page_cache_hold(struct page_cache *pc);
+/* Its serial, a futex's name for it (sync/futex.h); the caller holds it. */
+uint64_t page_cache_serial(const struct page_cache *pc);
 void page_cache_put(struct page_cache *pc);
 /* Where the cache's file is: its file system, and the path inside it its
  * reader was opened by (NULL: not known; another link to the same file

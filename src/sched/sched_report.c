@@ -205,6 +205,7 @@ void sched_get_stats(struct sched_stats *out)
     out->threads = sched_thread_count;
     raw_spin_unlock(&sched_threads_lock);
     out->context_switches = __atomic_load_n(&sched_context_switches, __ATOMIC_RELAXED);
+    out->kicks_saved = sched_kicks_saved();
 
     /* Idle and total time summed over the CPUs that schedule threads:
      * with 4 CPUs, one second of uptime is 4 seconds of CPU time. */

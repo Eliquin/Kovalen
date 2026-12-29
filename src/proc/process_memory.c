@@ -1571,6 +1571,15 @@ enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
     return kind;
 }
 
+uint64_t process_futex_key_serial(enum futex_key_kind kind, const void *key_object)
+{
+    if (kind == FUTEX_KEY_SHM)
+        return ((const struct shm *)key_object)->serial;
+    if (kind == FUTEX_KEY_FILE)
+        return page_cache_serial(key_object);
+    return 0;
+}
+
 void process_futex_key_put(enum futex_key_kind kind, void *key_object)
 {
     if (kind == FUTEX_KEY_SHM)

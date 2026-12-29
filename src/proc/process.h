@@ -969,6 +969,8 @@ enum futex_key_kind { FUTEX_KEY_PRIVATE, FUTEX_KEY_SHM, FUTEX_KEY_FILE };
 enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
                                       void **key_object, uint64_t *key_offset);
 void process_futex_key_put(enum futex_key_kind kind, void *key_object);
+/* The serial of a shared key's object (sync/futex.h; the caller holds it). */
+uint64_t process_futex_key_serial(enum futex_key_kind kind, const void *key_object);
 
 /* For the page cache: pages of p that got (+) or lost (-) RAM. */
 void process_memory_account(struct process *p, int64_t private_delta, int64_t mapped_delta);

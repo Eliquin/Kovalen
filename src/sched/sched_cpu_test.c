@@ -19,6 +19,8 @@
 #include "sched/wait.h"
 #include "sched/clock.h"
 #include "sched/sched_internal.h"
+#include "sched/preempt.h"
+#include "arch/x86_64/percpu.h"
 #include "drivers/timer.h"
 #include "drivers/rtc.h"
 #include "arch/x86_64/smp.h"
@@ -815,4 +817,65 @@ KTEST(the_clock_can_be_set_and_given_a_time_zone)
     KCHECK(time_now(&later));
     KCHECK(later >= before - 3601 && later <= before - 3598);
     clock_forget_zone();
+}
+
+/*
+ * K868: a CPU told to switch (need_resched) gets ONE interrupt for it, not
+ * one per wake-up while it hasn't acted yet. A thread holds a CPU with
+ * preemption off for 150 ms (the interrupt arrives, but the switch must
+ * wait); meanwhile it is told to switch 20 times, as 20 wake-ups onto its
+ * queue would. Before, each sent its own interrupt.
+ */
+static volatile int32_t holder_cpu;
+static volatile bool holder_go;
+
+static int hold_a_cpu(void *argument)
+{
+    (void)argument;
+    preempt_disable();
+    __atomic_store_n(&holder_cpu, (int32_t)this_cpu_index(), __ATOMIC_RELEASE);
+    uint64_t end = timer_uptime_ns() + 150000000ull;
+    while (timer_uptime_ns() < end && !__atomic_load_n(&holder_go, __ATOMIC_ACQUIRE))
+        cpu_relax();
+    preempt_enable();                   /* the switch it was told of, now */
+    return 0;
+}
+
+KTEST(a_cpu_told_to_switch_is_not_interrupted_again_for_it)
+{
+    if (online_count() < 2) {
+        kprintf("(one CPU: nothing to kick) ");
+        return;
+    }
+    holder_cpu = -1;
+    holder_go = false;
+    struct thread *t = thread_create("cpu holder", hold_a_cpu, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    while (__atomic_load_n(&holder_cpu, __ATOMIC_ACQUIRE) < 0)
+        thread_yield();
+    uint32_t target = (uint32_t)holder_cpu;
+    struct cpu *c = cpu_at(target);
+    KCHECK(target != this_cpu_index());   /* it can't run here: it holds its CPU */
+    uint64_t kicks = c->kicks_received;
+    uint64_t saved = sched_kicks_saved();
+    for (int i = 0; i < 20; i++) {
+        preempt_disable();              /* not moved onto the target meanwhile */
+        if (this_cpu_index() != target)
+            sched_test_kick_to_switch(target);
+        preempt_enable();
+        uint64_t until = timer_uptime_ns() + 1000000ull;     /* 1 ms apart */
+        while (timer_uptime_ns() < until)
+            cpu_relax();
+    }
+    uint64_t kicked = c->kicks_received - kicks;
+    uint64_t skipped = sched_kicks_saved() - saved;
+    __atomic_store_n(&holder_go, true, __ATOMIC_RELEASE);
+    thread_join(t);
+    kprintf("(%lu interrupts, %lu saved) ", kicked, skipped);
+    /* One for the first; other kicks of that CPU (a wake-up, the timer's
+     * watchdog) may add a few in 20 ms, never one per call. */
+    KCHECK(kicked <= 4);
+    KCHECK(skipped >= 16);
 }

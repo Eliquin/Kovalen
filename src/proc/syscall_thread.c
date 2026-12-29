@@ -158,6 +158,7 @@ static void clear_id_set(struct process *p, struct thread *t, uint64_t address)
     t->user_clear_id = address;
     t->user_clear_object = name.shared ? name.object : NULL;
     t->user_clear_offset = name.shared ? name.offset : 0;
+    t->user_clear_serial = name.shared ? name.serial : 0;
 }
 
 /* THREAD_CREATE_EX (abi/thread.h): a thread without a handle. */
@@ -208,10 +209,12 @@ static void clear_id_at_exit(struct process *p)
     if (address == 0)
         return;
     struct futex_name then = { .object = t->user_clear_object, .offset = t->user_clear_offset,
+                               .serial = t->user_clear_serial,
                                .shared = t->user_clear_object != NULL };
     t->user_clear_id = 0;
     t->user_clear_object = NULL;
     t->user_clear_offset = 0;
+    t->user_clear_serial = 0;
     uint32_t zero = 0;
     if (copy_to_user((void *)address, &zero, sizeof zero) != 0 &&
         !__atomic_exchange_n(&p->clear_id_logged, true, __ATOMIC_ACQ_REL))
@@ -232,7 +235,8 @@ static void clear_id_at_exit(struct process *p)
     if (then.shared) {
         struct futex_name now;
         futex_name_of(space, (uintptr_t)address, &now);
-        if (!now.shared || now.object != then.object || now.offset != then.offset)
+        if (!now.shared || now.object != then.object || now.offset != then.offset ||
+            now.serial != then.serial)
             futex_wake_name(&then, 1);
     }
 }
