@@ -81,7 +81,7 @@ page allocator and the heap afterwards, as the test runner does.
 
 | Suite | File | Measures |
 |---|---|---|
-| `mm.pmm` | `src/mm/mm_bench.c` | one page, a zeroed page, runs of 8-256 pages; in fragmented memory a run and its worst-case search (interrupts off), an aligned 8-page run (the heap's medium slabs) and its search's latency (K842), single pages filling holes |
+| `mm.pmm` | `src/mm/mm_bench.c` | one page, a zeroed page, runs of 8-256 pages; in fragmented memory a run and its worst-case search (interrupts off), an aligned 8-page run (the heap's medium slabs) and its search's latency (K842), and a search that finds nothing on a 16 GiB bitmap (the heap's worst stretch with interrupts off, K912), single pages filling holes |
 | `mm.kheap` | | every slab class, large blocks kept for reuse and mapped ones, a burst of 256, `krealloc` growing to 64 KiB |
 | `mm.vmm` | | kernel blocks of 1 and 16 pages (with their share of the batched TLB flush, K355), a user page mapped and unmapped, a lookup, an address space made and destroyed |
 | `mm.dma` | | a coherent buffer of 4 and 64 KiB |

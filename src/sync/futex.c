@@ -296,7 +296,10 @@ static void bucket_add(struct futex_bucket *b, struct futex_waiter *w)
 static bool bucket_may_have_waiters(const struct futex_bucket *b)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    return __atomic_load_n(&b->requeuing, __ATOMIC_RELAXED) != 0 ||
+    /* Acquire: a requeue that has finished (its release store of
+     * `requeuing`) has its moved waiters counted in `length` for the load
+     * after this one. */
+    return __atomic_load_n(&b->requeuing, __ATOMIC_ACQUIRE) != 0 ||
            __atomic_load_n(&b->length, __ATOMIC_RELAXED) != 0;
 }
 

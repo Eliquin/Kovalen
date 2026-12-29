@@ -46,7 +46,22 @@
  * the line: an NMI that came while its CPU waited for lock L, and that
  * waited for L too, would stand behind its own CPU's ticket forever.
  * Kovalen's NMI paths take no locks (idt.c, watchdog_nmi, hpet_nmi) and
- * must stay that way; spin_trylock draws no ticket and is safe anywhere.
+ * must stay that way; nor may the panic path wait for a spinlock (it can
+ * run from an NMI, a machine check or a CPU already in line: panic.c and
+ * the crash report print with kprintf_unlocked and read the memory
+ * statistics and the log without their locks once panic_in_progress()). spin_trylock draws
+ * no ticket and is safe anywhere.
+ *
+ * A WAITER IS NOT INTERRUPTED. A CPU waiting in line for lock M keeps
+ * interrupts off until M is its own, even when spin_lock was called with
+ * them on (spin_lock_contended). Otherwise tickets add a deadlock that
+ * test-and-set did not have: CPU A in line for M takes an interrupt whose
+ * handler waits for lock N; CPU B holds N (irqsave) and waits for M
+ * behind A's ticket. With test-and-set B would simply have taken M.
+ * Holding M with interrupts on while a handler takes N, and B nesting M
+ * inside N, is still a deadlock in either mode (the classic rule: a lock
+ * nested inside an irq-safe lock must itself be taken irqsave
+ * everywhere); no checker enforces that yet (K911).
  *
  * INTERRUPTS
  * On one CPU, a plain spinlock is not enough: if code holding the lock is

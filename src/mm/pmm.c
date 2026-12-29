@@ -666,10 +666,16 @@ phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit)
  *  - FROM A HINT per zone: the word of the last run found there, around to
  *    the start. A first fit from word 0 walked every full word of low
  *    memory at every slab made.
- *  - AT MOST ALIGNED_CHUNK_WORDS words per hold of pmm_lock (interrupts
- *    off), then the lock is let go and taken again: a search of a full,
- *    fragmented bitmap no longer runs with interrupts off from end to end
- *    (the audit's MM-8 pattern). The zone's range and starting word are
+ *  - AT MOST ALIGNED_CHUNK_WORDS words per hold of pmm_lock, then the
+ *    lock is let go and taken again: other CPUs waiting for pmm_lock get
+ *    in between chunks, and a caller that has interrupts on gets them
+ *    back there too (the audit's MM-8 pattern). The heap, the one caller
+ *    today, calls with interrupts already off (its per-CPU cache lock,
+ *    kheap.c cache_refill -> slab_create), so for it the whole search is
+ *    one stretch with interrupts off: a search that finds nothing on a
+ *    16 GiB machine's bitmap measured 1.0 ms (p50; 1.25 ms
+ *    at most; mm.pmm/aligned_8_search_miss_16gib, QEMU TCG); letting the heap refill with
+ *    interrupts on is K912. The zone's range and starting word are
  *    fixed when its search begins, so a word is looked at once even if
  *    the hint moves meanwhile; a run freed behind the search is missed,
  *    as a run freed after any search is.

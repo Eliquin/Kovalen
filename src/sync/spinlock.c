@@ -67,20 +67,43 @@ static uint64_t multi_cpu_spin_limit(uint32_t seconds)
     return MULTI_CPU_SPINS_PER_5_S * (fives > 0 ? fives : 1);
 }
 
+static void spin_wait_turn(struct spinlock *lock, uint32_t ticket);
+
 /* Tickets unless spinlock_mode_configure finds a hypervisor (spinlock.h). */
 bool spin_tickets = true;
 
 /* Is the wait over: our ticket served, or (test-and-set) the lock free and
  * taken? The acquire load that sees our ticket pairs with the last
- * holder's release store of `owner`. */
-static inline bool spin_turn(struct spinlock *lock, uint32_t ticket)
+ * holder's release store of `owner`. A test-and-set waiter re-reads the
+ * mode on every spin: once the tests switch to tickets, newcomers queue
+ * and the lock would only be free between two of them, so it could wait
+ * for ever; it draws a ticket then and waits in line like them. */
+static inline bool spin_turn(struct spinlock *lock, uint32_t *ticket)
 {
-    if (ticket != SPIN_NO_TICKET)
-        return __atomic_load_n(&lock->owner, __ATOMIC_ACQUIRE) == (uint16_t)ticket;
+    if (*ticket != SPIN_NO_TICKET)
+        return __atomic_load_n(&lock->owner, __ATOMIC_ACQUIRE) == (uint16_t)*ticket;
+    if (__builtin_expect(__atomic_load_n(&spin_tickets, __ATOMIC_RELAXED), 0)) {
+        uint32_t old = __atomic_fetch_add(&lock->word, SPIN_TICKET_ONE, __ATOMIC_ACQUIRE);
+        if (spin_word_free(old))
+            return true;
+        *ticket = old >> 16;
+        return false;
+    }
     return spin_try_take(lock);
 }
 
 void spin_lock_contended(struct spinlock *lock, uint32_t ticket)
+{
+    /* Wait with interrupts off (spinlock.h, A WAITER IS NOT INTERRUPTED):
+     * a ticket in line must not be held by an interrupt handler that
+     * itself waits for a lock whose holder waits behind that ticket. Put
+     * back as they were once the lock is ours. */
+    uint64_t irq = irq_save();
+    spin_wait_turn(lock, ticket);
+    irq_restore(irq);
+}
+
+static void spin_wait_turn(struct spinlock *lock, uint32_t ticket)
 {
     uint64_t spins = 0;
     uint64_t started = 0;
@@ -98,7 +121,7 @@ void spin_lock_contended(struct spinlock *lock, uint32_t ticket)
     /* Wait for our turn, reading only (spinlock.h, A TICKET LOCK), or
      * for the lock to be free (test-and-set: the read comes first). */
     {
-        while (!spin_turn(lock, ticket)) {
+        while (!spin_turn(lock, &ticket)) {
             cpu_relax();
             smp_service_requests();         /* see "SEVERAL CPUS" in spinlock.h */
             spins++;

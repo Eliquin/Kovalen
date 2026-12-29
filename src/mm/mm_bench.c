@@ -136,6 +136,37 @@ KBENCH(mm_pmm)
             kbench_record(kb, took);
         }
         kbench_latency_end(kb, "aligned_8_search_fragmented");
+        /* The heap calls the aligned search with interrupts already off
+         * (its cache lock), so for it a whole search is one stretch with
+         * interrupts off, however often pmm_lock is let go. Its worst case
+         * is a search that finds nothing: here over the bitmap of a 16 GiB
+         * machine (the Legion's size) with every other page used, so no
+         * word has an aligned 8-page field. */
+        {
+            const uint64_t words = (16ull << 30) / PAGE_SIZE / 64;
+            uint64_t *map = kmalloc(words * sizeof *map);
+            if (map == NULL)
+                kbench_fail(kb, "no memory for the 16 GiB bitmap");
+            else {
+                for (uint64_t w = 0; w < words; w++)
+                    map[w] = 0x5555555555555555ull;
+                kbench_latency_begin(kb);
+                for (int i = 0; i < 50; i++) {
+                    uint64_t hints[2] = { 0, 0 };
+                    uint64_t start = kbench_now_ns();
+                    uint64_t found = pmm_aligned_search_for_tests(
+                        map, words, (0x100000000ull / PAGE_SIZE / 64), hints, 8, 256);
+                    uint64_t took = kbench_now_ns() - start;
+                    if (found != UINT64_MAX) {
+                        kbench_fail(kb, "the full bitmap had an aligned run");
+                        break;
+                    }
+                    kbench_record(kb, took);
+                }
+                kbench_latency_end(kb, "aligned_8_search_miss_16gib");
+                kfree(map);
+            }
+        }
         /* Single pages, one by one, while the holes fill: the hint and
          * the word scan. */
         kbench_latency_begin(kb);

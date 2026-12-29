@@ -257,6 +257,102 @@ KTEST(spinlock_waiters_are_served_first_come_first_served)
     KCHECK(!spin_is_locked(&fair_lock));
 }
 
+/* K864 (review): a test-and-set waiter caught by a switch to tickets
+ * draws a ticket and waits in line. Without that it waited for the lock
+ * to be free, which with tickets it is only between two queued holders:
+ * under steady use it starved and tripped the deadlock report. The test
+ * holds the lock in test-and-set mode, lets waiter A start its wait,
+ * switches to tickets and expects A in line (spin_waiters 1) within the
+ * time limit; then lets go and A gets the lock. Needs two CPUs. */
+KTEST(spinlock_a_test_and_set_waiter_queues_after_a_switch_to_tickets)
+{
+    if (!smp_active() || cpu_count() < 2) {
+        kprintf("  (one CPU: the mode switch is checked on 4)\n");
+        return;
+    }
+    bool was = spinlock_set_tickets_for_tests(false);
+    fair_go[0] = fair_go[1] = 0;
+    fair_served = 0;
+    struct thread *a = thread_create("switch A", fair_waiter, (void *)(uintptr_t)0);
+    KCHECK(a != NULL);
+    if (a == NULL) {
+        spinlock_set_tickets_for_tests(was);
+        return;
+    }
+    spin_lock(&fair_lock);
+    __atomic_store_n(&fair_go[0], 1, __ATOMIC_RELEASE);
+    /* Give A time to reach its test-and-set wait (it draws no ticket, so
+     * spin_waiters stays 0 meanwhile). */
+    uint64_t settle = timer_uptime_ns() + 50 * 1000000ull;
+    while (timer_uptime_ns() < settle)
+        cpu_relax();
+    KCHECK_EQ(spin_waiters(&fair_lock), 0u);
+    spinlock_set_tickets_for_tests(true);
+    bool lined = fair_wait_for_line(1);
+    spin_unlock(&fair_lock);
+    thread_join(a);
+    spinlock_set_tickets_for_tests(was);
+    KCHECK(lined);
+    KCHECK_EQ(fair_served, 1u);
+    KCHECK(!spin_is_locked(&fair_lock));
+}
+
+/* K864 (review): a waiter in line keeps interrupts off until the lock is
+ * its own, even when spin_lock was called with them on (spinlock.h, A
+ * WAITER IS NOT INTERRUPTED). The waiter counts its CPU's local timer
+ * interrupts across a 100 ms wait: at 1000 Hz dozens arrive if interrupts
+ * are on; with them off at most the one held pending comes in as they go
+ * back on. Needs two CPUs. */
+static volatile uint64_t quiet_ticks = UINT64_MAX;
+static volatile bool quiet_irqs_on;
+
+static int quiet_waiter(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&fair_go[0], __ATOMIC_ACQUIRE))
+        thread_yield();
+    preempt_disable();                      /* the same CPU's count throughout */
+    quiet_irqs_on = interrupts_enabled();
+    uint64_t before = this_cpu()->timer_ticks;
+    spin_lock(&fair_lock);
+    uint64_t after = this_cpu()->timer_ticks;
+    spin_unlock(&fair_lock);
+    preempt_enable();
+    __atomic_store_n(&quiet_ticks, after - before, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(spinlock_a_waiter_in_line_takes_no_interrupts)
+{
+    if (!smp_active() || cpu_count() < 2) {
+        kprintf("  (one CPU: checked on 4)\n");
+        return;
+    }
+    bool was = spinlock_set_tickets_for_tests(true);
+    fair_go[0] = 0;
+    quiet_ticks = UINT64_MAX;
+    struct thread *w = thread_create("quiet waiter", quiet_waiter, NULL);
+    KCHECK(w != NULL);
+    if (w == NULL) {
+        spinlock_set_tickets_for_tests(was);
+        return;
+    }
+    spin_lock(&fair_lock);
+    __atomic_store_n(&fair_go[0], 1, __ATOMIC_RELEASE);
+    bool lined = fair_wait_for_line(1);
+    uint64_t until = timer_uptime_ns() + 100 * 1000000ull;
+    while (lined && timer_uptime_ns() < until)
+        cpu_relax();
+    spin_unlock(&fair_lock);
+    thread_join(w);
+    spinlock_set_tickets_for_tests(was);
+    KCHECK(lined);
+    KCHECK(quiet_irqs_on);                  /* it called spin_lock with them on */
+    uint64_t ticks = __atomic_load_n(&quiet_ticks, __ATOMIC_ACQUIRE);
+    kprintf("  (timer interrupts taken while in line: %lu)\n", (unsigned long)ticks);
+    KCHECK(ticks <= 1);
+}
+
 /* K864: the ticket word's edges - a trylock draws no ticket and fails on
  * a held lock, the halves wrap past 0xFFFF without touching each other,
  * and zeroed memory is a free lock. */

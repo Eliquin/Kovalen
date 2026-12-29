@@ -163,8 +163,10 @@ phys_addr_t pmm_alloc_pages_below(size_t count, phys_addr_t limit);
  * `count` pages - 8 pages at a 32 KiB boundary - from the bitmap, with
  * the same retries as pmm_alloc_pages. For the kernel heap's medium slabs
  * (mm/kheap.c), found from any address inside by rounding it down.
- * Memory above 4 GiB first, from where the last run was found, with
- * interrupts off for a bounded stretch at a time (pmm.c, ALIGNED RUNS). */
+ * Memory above 4 GiB first, from where the last run was found, holding
+ * pmm_lock for a bounded stretch at a time (pmm.c, ALIGNED RUNS);
+ * interrupts come in between stretches only if the caller has them on,
+ * which the heap does not. */
 phys_addr_t pmm_alloc_pages_aligned(size_t count);
 
 /* Pages the bitmap covers: every page index is below this (fixed after
