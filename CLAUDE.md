@@ -211,8 +211,13 @@ In short:
 - Power and platform MSR writes only to 0x770, 0x774 and 0x1B0. The
   architectural timer and interrupt-controller MSRs the kernel already
   writes (TSC deadline 0x6E0, x2APIC 0x800-0x8FF) are allowed (owner, 15
-  December 2026); no others (no performance counters). Service names end
-  in `k`. No Linux ABI in the kernel.
+  December 2026). Also allowed (owner, 29 December 2026, K870/K871):
+  IA32_PAT 0x277 (cache types, once at boot), IA32_TSC_ADJUST 0x3B (the
+  CPUs' time counters kept in step), the architectural CPU set-up (EFER,
+  STAR, LSTAR, FMASK, FS/GS/KERNEL_GS base), and the speculation controls
+  SPEC_CTRL 0x48 and PRED_CMD 0x49 (with their cost measured); no others
+  (no performance counters). Reading an MSR is not covered by this rule.
+  Service names end in `k`. No Linux ABI in the kernel.
 - If a permission check refuses something, ask the owner. Don't route
   around it.
 
