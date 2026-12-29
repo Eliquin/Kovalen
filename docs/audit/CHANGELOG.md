@@ -338,3 +338,19 @@ boot menu, GPT stick, secure screen, hardware faults, service kill,
 scrollback, battery, Rust and C# checks, the quick fuzzers, early fault,
 no-AML 311/311 and C# 20/20 all passed. QEMU only.
 
+## Audit 2, round 1 fixes (wip/audit-sync, 29 December 2026)
+
+| Item | Fix | Test | Mutation |
+|---|---|---|---|
+| K856 futex requeue onto itself | equal keys stay, counted once | threadtest pthreadcalls: requeue onto itself | caught (gave 1000000) |
+| K857 restart as another call | deadline kept with its call; SYS_SLEEP refuses no deadline | signaltest: restart as another call | caught (-EINVAL from the second wall) |
+| K854 pool metadata | header geometry checked; slot wiped by class size | damaged_pool_metadata_is_refused_and_never_written_past | both caught (the header part after the test moved to slot 0) |
+| K855 unaligned low limit | last bitmap word in part | pages_below_a_limit_are_found_there_one_page_too | caught |
+| K858 group escape | no group creation in a limited group | syscalltest rgroupcreate | caught |
+| K859 agent raises priority | agents only lower | an_agent_only_lowers_its_programs_priority | caught |
+| K860 zone order, agents | save first, report failure; agents -EACCES | the_clock_can_be_set_and_given_a_time_zone | caught (order) |
+
+Found on the way: the K824 below-limit test failed by itself 2 runs in 5
+(on Development too): it assumed a second free run below the limit. Each
+allocation is now checked with the known free run back; 8/8.
+
