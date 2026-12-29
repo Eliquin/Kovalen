@@ -499,6 +499,21 @@ In short:
   (`src/arch`) - four reviews done (x2APIC IPI fence, the panicking CPU
   halted by NMI, #DF from ring 3, the 0x80 syscall marker, no mitigations;
   owner questions: MSRs PAT and TSC_ADJUST, mitigation MSRs).
+- **Helium-848** (29 December 2026, merged to `Development` from
+  wip/audit-arch): audit 3 (`src/arch`) round 1 and K870 (owner: keep PAT,
+  TSC_ADJUST and the set-up MSRs; allow SPEC_CTRL and PRED_CMD): enhanced
+  IBRS, IBPB when the account or agent changes, VERW on every return to
+  a program (the NMI path too) where MDS/TAA apply, lfence after swapgs,
+  masked table indexes, the gaps logged and in hwinfo; K877 (the
+  compressed pool's bookkeeping in kernel descriptors, handles with a
+  generation: a scribbled pool page ends only its program; faster loads);
+  the camera race test made deterministic. Fresh reviews of K870 and K877,
+  findings fixed with tests; every fix mutation-checked. Tests: full
+  `make test` on d45713c passed all parts but the camera race test (fixed);
+  on the final 8a8395a the kernel parts again: plain 1759/1759, IOMMU
+  724/724, no-AML 311/311, C# 20/20 (owner's rule: rerun what failed).
+  Not on the Legion yet: K870's cost and gap flags. Open: K871-K876,
+  the outside arch and sync reviews' fixes (next branch).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

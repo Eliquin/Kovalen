@@ -21,20 +21,30 @@
  * a second byte, not watched again, must bring none). */
 #define READY "/tmp/kuitodo.ready"
 #define WT_TITLE "To do - window test"
+/* Set in setup, before the window exists: the window must open with it
+ * (kui_run once opened with def's title and counted this one as sent -
+ * the Video Player kept "Video Player" for a film it was started with). */
+#define WT_START_TITLE "To do - from setup"
 enum { WT_CHECK = 9000, WT_PIPE };
 static struct todo wt_state;
-static bool wt_ready, wt_added, wt_undone, wt_titled;
+static bool wt_ready, wt_added, wt_undone, wt_titled, wt_start_titled;
 static int wt_timer, wt_checks, wt_pipe[2] = { -1, -1 }, wt_readies;
 
-/* Whether the desktop lists our window under the new title. */
-static bool wt_title_shown(void)
+/* Whether the desktop lists our window under `title`. */
+static bool wt_title_shown(const char *title)
 {
     static struct wm_window_entry list[32];
     long n = wm_list_windows(list, 32);
     for (long i = 0; i < n; i++)
-        if (list[i].pid == getpid() && strcmp(list[i].title, WT_TITLE) == 0)
+        if (list[i].pid == getpid() && strcmp(list[i].title, title) == 0)
             return true;
     return false;
+}
+
+static int wt_setup(struct kui_app *app, void *user)
+{
+    (void)user;
+    return kui_set_title(app, WT_START_TITLE);
 }
 
 static void wt_view(kui_ui *ui, const void *state, void *user)
@@ -46,6 +56,8 @@ static void wt_view(kui_ui *ui, const void *state, void *user)
     if (wt_added && s->count == 0 && strcmp(s->draft, "milk") == 0)
         wt_undone = true;               /* Ctrl+Z took the Add back */
     if (!wt_ready) {
+        /* the first frame, before any message: the title set in setup */
+        wt_start_titled = wt_title_shown(WT_START_TITLE);
         int f = file_open(READY, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
         if (f >= 0)
             handle_close(f);
@@ -57,8 +69,8 @@ static void wt_update(kui_app *app, void *state, const struct kui_msg *m, void *
 {
     if (m->msg == WT_CHECK) {
         if (!wt_titled)
-            wt_titled = wt_title_shown();
-        if (wt_undone && wt_titled && wt_readies == 1 && wt_checks >= 5)
+            wt_titled = wt_title_shown(WT_TITLE);
+        if (wt_undone && wt_titled && wt_start_titled && wt_readies == 1 && wt_checks >= 5)
             kui_quit(app, 0);           /* half a second after the READY: no second */
         else if (++wt_checks > 200)
             kui_quit(app, 1);
@@ -92,10 +104,12 @@ int main(int argc, char **argv)
         todo_start(&wt_state);
         struct kui_app_def def = { .size = sizeof def, .title = "To do", .state = &wt_state,
                                    .state_size = sizeof wt_state, .view = wt_view,
-                                   .update = wt_update, .width = 420, .height = 480 };
+                                   .update = wt_update, .setup = wt_setup,
+                                   .width = 420, .height = 480 };
         int code = kui_run_app(&def);
-        printf("kuitodo: window test %s (added %d, undone %d, titled %d, readies %d, code %d)\n",
-               code == 0 ? "passed" : "failed", wt_added, wt_undone, wt_titled, wt_readies, code);
+        printf("kuitodo: window test %s (added %d, undone %d, titled %d, start title %d, "
+               "readies %d, code %d)\n", code == 0 ? "passed" : "failed", wt_added, wt_undone,
+               wt_titled, wt_start_titled, wt_readies, code);
         return code == 0 ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0) {

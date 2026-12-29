@@ -79,6 +79,14 @@ struct wm_window {
     bool               rearm;           /* ask for the next frame on the
                                            next wm_wait_event              */
     uint32_t           cursor;          /* the last WM_SET_CURSOR sent      */
+    /* A title or cursor the desktop's full queue refused (-EAGAIN): sent
+     * again from wm_wait_event until it goes, newest wins. Before this
+     * they were dropped, and the caller (told 0) never sent them again:
+     * a playing video's title and its hidden pointer were lost. */
+    bool               title_pending;
+    char               title_wanted[WM_TITLE_MAX];
+    bool               cursor_pending;
+    uint32_t           cursor_wanted;
     struct wm_menubar  menubar;         /* the last WM_MENUBAR sent         */
     bool               menubar_sent;
     struct wm_menubar_info menubar_in;  /* the last WM_EV_MENUBAR's places  */
@@ -1421,19 +1429,27 @@ int wm_window_present(struct wm_window *w, const struct gfx_rect *rects, size_t 
     return flush(w);
 }
 
+static int send_title(struct wm_window *w, const char *title)
+{
+    struct wm_set_title t;
+    memset(&t, 0, sizeof t);
+    t.header.type = WM_SET_TITLE;
+    t.header.window = w->id;
+    copy_text(t.title, title, sizeof t.title);
+    return port_send(wm.server, &t, sizeof t, NO_HANDLE, 0);
+}
+
 int wm_window_set_title(struct wm_window *w, const char *title)
 {
     if (w == NULL || !w->used)
         return -EINVAL;
     if (wm.mode != ON_DESKTOP)
         return 0;                       /* no title bar to show it in */
-    struct wm_set_title t;
-    memset(&t, 0, sizeof t);
-    t.header.type = WM_SET_TITLE;
-    t.header.window = w->id;
-    copy_text(t.title, title, sizeof t.title);
-    int err = port_send(wm.server, &t, sizeof t, NO_HANDLE, 0);
-    return err == -EAGAIN ? 0 : err;    /* a lost title is not worth failing for */
+    int err = send_title(w, title);
+    w->title_pending = err == -EAGAIN;  /* the desktop is busy: kept, sent later */
+    if (w->title_pending)
+        copy_text(w->title_wanted, title, sizeof w->title_wanted);
+    return err == -EAGAIN ? 0 : err;
 }
 
 int wm_window_set_menubar(struct wm_window *w, const struct wm_menu_title *titles,
@@ -1607,12 +1623,8 @@ int wm_tray_menu(uint32_t id, const struct wm_tray_menu_item *items, size_t coun
     return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
 }
 
-int wm_window_set_cursor(struct wm_window *w, uint32_t cursor)
+static int send_cursor(struct wm_window *w, uint32_t cursor)
 {
-    if (w == NULL || !w->used)
-        return -EINVAL;
-    if (wm.mode != ON_DESKTOP || w->cursor == cursor)
-        return 0;                       /* standalone: the library draws an arrow */
     struct wm_set_cursor m;
     memset(&m, 0, sizeof m);
     m.header.type = WM_SET_CURSOR;
@@ -1621,7 +1633,36 @@ int wm_window_set_cursor(struct wm_window *w, uint32_t cursor)
     int err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
     if (err == 0)
         w->cursor = cursor;
+    return err;
+}
+
+int wm_window_set_cursor(struct wm_window *w, uint32_t cursor)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return 0;                       /* standalone: the library draws an arrow */
+    if (w->cursor == cursor) {
+        w->cursor_pending = false;      /* back to what the desktop has */
+        return 0;
+    }
+    int err = send_cursor(w, cursor);
+    w->cursor_pending = err == -EAGAIN; /* kept, sent from wm_wait_event */
+    w->cursor_wanted = cursor;
     return err == -EAGAIN ? 0 : err;
+}
+
+/* What a full queue refused: sent again, from wm_wait_event. Returns true
+ * while something still waits (the wait is kept short then). */
+static bool send_kept(struct wm_window *w)
+{
+    if (!w->used)
+        return false;
+    if (w->title_pending && send_title(w, w->title_wanted) != -EAGAIN)
+        w->title_pending = false;       /* sent, or failed for good */
+    if (w->cursor_pending && send_cursor(w, w->cursor_wanted) != -EAGAIN)
+        w->cursor_pending = false;
+    return w->title_pending || w->cursor_pending;
 }
 
 int wm_lock_screen(void)
@@ -1870,6 +1911,8 @@ int wm_wait_event_any(struct wm_event *out, uint64_t timeout_ms, const int *extr
              * sleep long. */
             for (int i = 0; i < WM_WINDOWS_PER_PROGRAM; i++) {
                 struct wm_window *w = &wm.windows[i];
+                if (send_kept(w) && wait > RETRY_MS)
+                    wait = RETRY_MS;
                 if (flush(w) == 0 && w->used && !gfx_damage_empty(&w->pending)) {
                     uint64_t retry = w->in_flight ? PRESENT_TIMEOUT_MS : RETRY_MS;
                     if (wait > retry)
