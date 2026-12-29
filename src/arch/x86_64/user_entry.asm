@@ -18,7 +18,7 @@ bits 64
 extern syscall_dispatch         ; syscall.c
 extern interrupt_return         ; interrupts.asm: restore registers + iretq
 extern spec_verw_on_return      ; spec.c
-extern verw_selector            ; interrupts.asm
+extern verw_selector            ; spec.c
 
 ; Fields of this CPU's struct cpu (percpu.h), reached through GS.
 %define PERCPU_SYSCALL_STACK 8  ; top of the running thread's kernel stack

@@ -30,6 +30,7 @@
 #include "proc/process.h"
 #include "lib/klog.h"
 #include "abi/hwinfo.h"
+#include "arch/x86_64/gdt.h"
 
 _Static_assert(SPEC_HAS_SPEC_CTRL == HWINFO_SPEC_HAS_SPEC_CTRL && SPEC_HAS_ARCH_CAPS ==
                HWINFO_SPEC_HAS_ARCH_CAPS && SPEC_HAS_MD_CLEAR == HWINFO_SPEC_HAS_MD_CLEAR &&
@@ -61,6 +62,10 @@ _Static_assert(SPEC_HAS_SPEC_CTRL == HWINFO_SPEC_HAS_SPEC_CTRL && SPEC_HAS_ARCH_
 static uint32_t flags;
 static uint64_t arch_caps;
 uint8_t spec_verw_on_return;
+/* VERW's operand (interrupts.asm, user_entry.asm): any valid selector
+ * empties the buffers with MD_CLEAR; the kernel's data segment, as Intel's
+ * guidance shows. */
+const uint16_t verw_selector = KERNEL_DATA_SELECTOR;
 
 uint32_t spec_decide(uint32_t edx, uint64_t caps)
 {

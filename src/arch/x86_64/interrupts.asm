@@ -47,6 +47,7 @@ extern smap_enabled            ; user_mode.c: true once SMAP is on
 
 extern interrupt_handler        ; the C function in idt.c
 extern spec_verw_on_return      ; spec.c: VERW on the way back to a program
+extern verw_selector            ; spec.c: its operand
 
 %define MSR_GS_BASE 0xC0000101
 %define VECTOR_STUB_COUNT 240  ; vectors.h
@@ -307,11 +308,6 @@ interrupt_paranoid:
 ; a simple loop instead of writing one line per vector.
 ; -----------------------------------------------------------------------------
 section .rodata
-; VERW's operand: any valid selector will do for emptying the buffers
-; (MD_CLEAR); the kernel's data segment, as Intel's guidance shows.
-global verw_selector
-verw_selector: dw 0x10          ; KERNEL_DATA_SELECTOR (gdt.h)
-align 8
 global isr_stub_table
 isr_stub_table:
 %assign i 0
