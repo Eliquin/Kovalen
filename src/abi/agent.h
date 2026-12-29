@@ -656,4 +656,8 @@ static inline bool agent_grant_net_fits(const struct agent_grant *g, uint8_t pro
     return g->protocol == protocol && port >= g->port_first && port <= g->port_last;
 }
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct agent_spawn) == 32, "ABI");
+
 #endif
