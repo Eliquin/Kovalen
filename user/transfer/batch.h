@@ -68,6 +68,11 @@ struct tb_batch {
      * jobs' sums, so a caller can show the whole batch. */
     void          (*on_progress)(void *arg, const struct tx_progress *p,
                                  uint64_t before_bytes, uint32_t before_items);
+    /* The file or folder transferk works on now, by name, for a copy box:
+     * looked up (TX_FILES) when the item changes, at most four times a
+     * second; `item` transferk's index (TJ_NONE: none now), `name` "" when
+     * it can't be told (the caller then says less, never a guess). */
+    void          (*on_current)(void *arg, uint32_t item, const char *name);
     bool          (*cancelled)(void *arg);              /* asked to stop?  */
     void          (*note)(void *arg, const char *what, const char *why);
     /* Each job transferk took, with the items it holds (at[0..n-1]). */

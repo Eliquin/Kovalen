@@ -4498,6 +4498,109 @@ static void test_system_prefs(void)
     CHECK(strcmp(t, "21 De") == 0, "cut to the buffer: %s", t);
 }
 
+/* 1.12: the bare text box (the Run box; owner, 29 December 2026): only the
+ * parent's ground under it, at rest and focused (the plain one beside it
+ * has a face); typing still works; high contrast rings it while focused
+ * (TK9: the focus ring always shows); and KUI_MARK_TRANSFERS draws. */
+static void bare_scene(kui_ui *ui, bool focus_bare)
+{
+    kui_begin(ui, 300, 120);
+    kui_column(ui, KUI_KEY("col"), .width = KUI_GROW, .height = KUI_GROW, .gap = 10,
+               .pad = KUI_EDGES(10), .background = KUI_TOKEN(KUI_C_DIALOG)) {
+        kui_field(ui, "", KUI_KEY("bare"), .variant = KUI_FIELD_BARE, .msg = 1,
+                  .width = KUI_FIXED(200), .name = "Bare");
+        kui_field(ui, "", KUI_KEY("plain"), .msg = 2, .width = KUI_FIXED(200), .name = "Plain");
+        kui_button(ui, "", KUI_KEY("tx"), .variant = KUI_BUTTON_ICON,
+                   .mark = KUI_MARK_TRANSFERS, .name = "Open Transfers");
+    }
+    CHECK(kui_end(ui) == 0, "the bare field's scene");
+    kui_id col = kui_child_id(root_id(), kui_key("col"));
+    if (focus_bare)
+        CHECK(kui_act(ui, kui_child_id(col, kui_key("bare")), KUI_ACT_FOCUS,
+                      KUI_SOURCE_PROGRAM, 0) == 0, "the bare field takes the focus");
+}
+
+/* Pixels of r (and `margin` round it) that aren't `ground`, leaving out
+ * the caret's columns (x 8-15 from r's left). */
+static int off_ground(struct canvas *c, struct gfx_rect r, int32_t margin, uint32_t ground)
+{
+    int n = 0;
+    for (int32_t y = r.y - margin; y < r.y + r.h + margin; y++)
+        for (int32_t x = r.x - margin; x < r.x + r.w + margin; x++) {
+            if (x >= r.x + 8 && x < r.x + 16 && y >= r.y && y < r.y + r.h)
+                continue;
+            if (x >= 0 && y >= 0 && x < c->s.width && y < c->s.height &&
+                c->pixels[y * c->s.width + x] != ground)
+                n++;
+        }
+    return n;
+}
+
+static void test_bare_field(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    CHECK(kui_version_minor() >= 12, "1.12");
+    CHECK(kui__template_check(kui_template_builtin(KUI_FIELD, KUI_FIELD_BARE)) == NULL &&
+          kui_template_builtin(KUI_FIELD, KUI_FIELD_BARE) !=
+              kui_template_builtin(KUI_FIELD, KUI_FIELD_PLAIN), "its own template, well formed");
+    const struct kui_theme *themes[2] = { dark, light };
+    for (int t = 0; t < 2; t++)
+        for (int focus = 0; focus < 2; focus++) {
+            kui_ui *ui = new_ui();
+            kui_set_theme(ui, themes[t]);
+            bare_scene(ui, focus);
+            bare_scene(ui, focus);      /* the focus shown in the frame */
+            kui_id col = kui_child_id(root_id(), kui_key("col"));
+            struct gfx_rect bare = rect_of(ui, kui_child_id(col, kui_key("bare")));
+            struct gfx_rect plain = rect_of(ui, kui_child_id(col, kui_key("plain")));
+            struct canvas c;
+            canvas_init(&c, 300, 120);
+            kui_paint(ui, &c.s, true);
+            uint32_t ground = gfx_premultiply(themes[t]->color[KUI_C_DIALOG]);
+            CHECK(bare.w == 200 && bare.h > 20, "bare: placed " RECT_FMT, RECT_ARGS(bare));
+            int off = off_ground(&c, bare, 3, ground);
+            CHECK(off == 0, "%s, %s: nothing but the ground round and under the bare field "
+                  "(%d pixels differ)", t ? "light" : "dark", focus ? "focused" : "at rest", off);
+            CHECK(off_ground(&c, plain, 0, ground) > 100, "the plain one has its face");
+            if (focus) {
+                struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = "ok",
+                                       .text_len = 2, .time_ms = 10 };
+                kui_event(ui, &e);
+                struct kui_msg m;
+                bool typed = false;
+                while (kui_message(ui, &m))
+                    typed |= m.msg == 1 && m.text_len == 2 && memcmp(m.text, "ok", 2) == 0;
+                CHECK(typed, "typing into the bare field sends its text");
+            }
+            free(c.pixels);
+            kui_destroy(ui);
+        }
+    /* high contrast: the ring while focused, nothing at rest */
+    for (int focus = 0; focus < 2; focus++) {
+        kui_ui *ui = new_ui();
+        struct kui_choices ch = *kui_get_choices(NULL);
+        ch.high_contrast = true;
+        CHECK(kui_set_choices(ui, &ch) == 0, "high contrast on");
+        bare_scene(ui, focus);
+        bare_scene(ui, focus);
+        kui_id col = kui_child_id(root_id(), kui_key("col"));
+        struct gfx_rect bare = rect_of(ui, kui_child_id(col, kui_key("bare")));
+        struct canvas c;
+        canvas_init(&c, 300, 120);
+        kui_paint(ui, &c.s, true);
+        uint32_t ground = gfx_premultiply(kui_get_theme(ui)->color[KUI_C_DIALOG]);
+        int off = off_ground(&c, bare, 4, ground);
+        CHECK(focus ? off > 100 : off == 0, "high contrast %s: %d pixels off the ground",
+              focus ? "focused: the ring" : "at rest: nothing", off);
+        if (!focus) {
+            /* the Transfers mark: the text colour in the icon button */
+            struct gfx_rect tx = rect_of(ui, kui_child_id(col, kui_key("tx")));
+            CHECK(off_ground(&c, tx, 0, ground) > 10, "the Transfers mark draws");
+        }
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+}
+
 static void test_tool_button(const struct kui_theme *dark)
 {
     static uint32_t px[16 * 16];
@@ -6947,6 +7050,7 @@ int main(int argc, char **argv)
     test_share_input(&dark);
     test_share_paint(&dark);
     test_tool_button(&dark);
+    test_bare_field(&dark, &light);
     test_style_refusals();
     test_focus_always(&dark);
     test_follow(&dark, &light);

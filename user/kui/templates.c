@@ -39,6 +39,7 @@
  *            look's pill on hover; the track is kui_segmented's.
  *   spinner  a faint 3-point ring with a turning accent arc, 24 points.
  * TK2c (DEFAULT_LOOK batches 1, 5, 6):
+ *   bare text box (1.12) the text alone on its parent's ground: the Run box.
  *   text box the decided B box: 32 points, 4-point corners, a faint face
  *            with an edge and a stronger bottom hairline; hover a step
  *            lighter; focused the face darkens and a 2-point accent line
@@ -572,6 +573,19 @@ static const struct kui_setter over_face[] = {
 
 static const struct kui_part field_parts[] = {
     BOX_ROOT(200), BOX_ROW(0), BOX_EDITOR(2), BOX_LINES,
+};
+/* 1.12, bare (the Run box; owner, 29 December 2026: "the textbox is like
+ * not there, but it really is"): the editor alone on the parent's ground
+ * - no face, no edge, no lines, at rest, hovered or focused; the caret,
+ * the text, the placeholder and the selection still show, and a click
+ * anywhere in its box focuses it. NO_RING: no ring of its own, but high
+ * contrast rings it while focused (TK9: the focus ring always shows). */
+static const struct kui_part field_bare_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_NO_RING,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_BORDER) | B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_SIZED(KUI_S_BOX_HEIGHT),
+                     .min_width = 200) },
+    BOX_ROW(0), BOX_EDITOR(2),
 };
 static const struct kui_part search_parts[] = {
     BOX_ROOT(200), BOX_ROW(8),
@@ -1142,6 +1156,7 @@ static const struct kui_template builtin[] = {
     TEMPLATE("day", day_parts),                        /* 39 */
     TEMPLATE("swatch", swatch_parts),                  /* 40 */
     TEMPLATE("button-tool", button_tool_parts),        /* 41 */
+    TEMPLATE("field-bare", field_bare_parts),          /* 42 (1.12) */
 };
 
 const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant)
@@ -1164,7 +1179,7 @@ const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t vari
     case KUI_SPINNER:
         return &builtin[17];
     case KUI_FIELD:
-        return &builtin[variant == KUI_FIELD_SEARCH ? 19 : 18];
+        return &builtin[variant == KUI_FIELD_SEARCH ? 19 : variant == KUI_FIELD_BARE ? 42 : 18];
     case KUI_PASSWORD:
         return &builtin[20];
     case KUI_TEXTAREA:
