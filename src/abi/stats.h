@@ -409,4 +409,10 @@ struct stats_acpi_request {
 };
 _Static_assert(sizeof(struct stats_acpi_request) == 224, "struct stats_acpi_request is ABI");
 
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct stats_compressed_process) == 16, "ABI");
+_Static_assert(sizeof(struct stats_memtest_bad) == 32, "ABI");
+_Static_assert(sizeof(struct stats_profile_entry) == 56, "ABI");
+
 #endif

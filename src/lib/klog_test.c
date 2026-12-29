@@ -4,6 +4,7 @@
  * stream; and (G8c) the log as records - also through SYS_HWINFO - and
  * the stream under load from every CPU.
  */
+#include "lib/kprintf.h"
 #include "test/ktest.h"
 #include "lib/klog.h"
 #include "lib/string.h"
@@ -34,6 +35,29 @@ KTEST(klog_tags_and_indents)
     /* An unknown level is shown as INFO rather than read out of bounds. */
     klog_render((enum klog_level)99, "x", 0, false, out, sizeof out);
     KCHECK_STR_EQ(out, "[ INFO ] x");
+}
+
+/* K887: the crash report renders a history slot whose writer an NMI may
+ * have stopped mid-copy, so its text may have no '\0'. The render reads
+ * at most the slot, never what lies behind it. */
+KTEST(klog_crash_render_of_an_unterminated_slot_stays_in_the_slot)
+{
+    char text[KLOG_TEXT_MAX + 40];
+    memset(text, 'a', KLOG_TEXT_MAX);                    /* the slot: no '\0' */
+    memset(text + KLOG_TEXT_MAX, 'Z', 39);               /* the next slot */
+    text[sizeof text - 1] = '\0';
+    char out[400];
+    klog_render_bounded(KLOG_INFO, text, KLOG_TEXT_MAX, out, sizeof out);
+    KCHECK(strchr(out, 'Z') == NULL);
+    size_t as = 0;
+    for (const char *p = out; *p != '\0'; p++)
+        as += *p == 'a';
+    KCHECK_EQ(as, KLOG_TEXT_MAX - 1);                    /* as a kept text */
+    /* A terminated text renders as klog_render does. */
+    klog_render_bounded(KLOG_WARN, "disk  gone", KLOG_TEXT_MAX, out, sizeof out);
+    KCHECK_STR_EQ(out, "[ WARN ] disk gone");
+    klog_render_bounded(KLOG_OK, "abcdef", 3, out, sizeof out);
+    KCHECK_STR_EQ(out, "[  OK  ] abc");
 }
 
 KTEST(klog_word_wrap)
@@ -372,4 +396,61 @@ KTEST(klog_stream_stress_from_every_cpu)
         cpus++;
     klog_info("klog stress: %u line(s) read, %lu byte(s) lost, on %u CPU(s)", r.seen,
               r.lost, cpus);
+}
+
+/* The outside audit of src/lib: a message logged while klog_entries reads
+ * a full ring took the ring's oldest slot with the newest sequence; the
+ * reader then moved its order check to it and dropped every older entry
+ * after it. Now that one waits for the next read and the rest come. */
+static void log_once_mid_read(size_t i)
+{
+    if (i == 0)
+        klog_info("KtestMid: logged during a read");
+}
+
+KTEST(klog_entries_keep_the_ring_when_a_line_lands_mid_read)
+{
+    for (int i = 0; i < 400; i++)       /* more than the ring holds: wrapped */
+        klog_detail("KtestFill: line %d", i);
+    static struct klog_entry got[400];
+    struct klog_entries_info info;
+    size_t plain = klog_entries(0, got, 400, &info);
+    klog_test_between_entries(log_once_mid_read);
+    size_t n = klog_entries(0, got, 400, &info);
+    klog_test_between_entries(NULL);
+    kprintf("  quiet read %zu entries, with a line mid-read %zu\n", plain, n);
+    KCHECK(plain > 100);
+    KCHECK(n + 1 >= plain);             /* at most the overwritten oldest lost */
+    for (size_t i = 1; i < n; i++)
+        KCHECK(got[i].sequence > got[i - 1].sequence);
+    if (n > 0)
+        KCHECK(got[n - 1].sequence < info.next);
+    /* The line from mid-read comes at the next read from where it left. */
+    size_t more = klog_entries(n > 0 ? got[n - 1].sequence + 1 : 0, got, 400, &info);
+    bool seen = false;
+    for (size_t i = 0; i < more; i++)
+        if (strcmp(got[i].source, "KtestMid") == 0)
+            seen = true;
+    KCHECK(seen);
+}
+
+/* K887: the lib benchmark records its lines into a log book of its own:
+ * the kernel's history and stream are exactly as they were. */
+KTEST(klog_benchmark_book_leaves_the_kernels_log_alone)
+{
+    struct klog_entries_info before, after;
+    struct klog_entry one;
+    (void)klog_entries(UINT64_MAX, &one, 1, &before);
+    uint64_t stream_before = klog_stream_position();
+    struct klog_book *book = klog_bench_book_new();
+    KCHECK(book != NULL);
+    if (book == NULL)
+        return;
+    for (unsigned i = 0; i < 1000; i++)
+        klog_bench_line(book, KLOG_INFO, "Bench: one log line, number %u", i);
+    klog_bench_book_free(book);
+    (void)klog_entries(UINT64_MAX, &one, 1, &after);
+    KCHECK_EQ(after.next, before.next);
+    KCHECK_EQ(after.first_kept, before.first_kept);
+    KCHECK_EQ(klog_stream_position(), stream_before);
 }

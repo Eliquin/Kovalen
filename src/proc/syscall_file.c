@@ -29,6 +29,7 @@
 #include "lib/sha256.h"                 /* secure_zero */
 #include "arch/x86_64/percpu.h"         /* this_cpu_current */
 #include "sched/thread.h"
+#include "security/agents.h"
 
 #define BOUNCE_SIZE  (16u * 1024)          /* bytes moved per step             */
 #define IO_MAX       (64u << 20)           /* largest single read/write        */
@@ -184,6 +185,32 @@ static int get_file(uint64_t handle, uint32_t rights, struct vfs_file **out)
     return err;
 }
 
+/* The tests' way into FILE_OPEN's window between an agent's open and its
+ * handle's install (agents_test.c): NULL in normal running. */
+static void (*agent_open_hook)(void);
+
+/* An open file into `me`'s table (FILE_OPEN, FILE_BENEATH_OPEN). For an
+ * agent's program (`agent`), under agent_map_lock and only if no grant
+ * was taken back since `revocations` (read before the open), or the
+ * grants left still cover the file (security/agents.h,
+ * agent_open_recheck). The handle, or the error. */
+static int install_opened(struct process *me, struct vfs_file *file, unsigned flags,
+                          uint32_t rights, uint32_t agent, uint64_t revocations)
+{
+    if (agent == 0)
+        return handle_install(&me->handles, &file->object, rights);
+    void (*hook)(void) = __atomic_load_n(&agent_open_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL)
+        hook();
+    mutex_lock(&me->agent_map_lock);
+    int handle = agent_open_recheck(agent, revocations, file,
+                                    (flags & (FILE_WRITE | FILE_APPEND | FILE_TRUNCATE)) != 0);
+    if (handle == 0)
+        handle = handle_install(&me->handles, &file->object, rights);
+    mutex_unlock(&me->agent_map_lock);
+    return handle;
+}
+
 FILE_SYSCALL(sys_file_open)
 {
     UNUSED3(a3, a4, a5);
@@ -196,15 +223,28 @@ FILE_SYSCALL(sys_file_open)
     int err = user_path(a1, path);
     if (err < 0)
         return err;
+    /* An agent's program (K889): a grant taken back between the open's
+     * check and the handle's install must not leave it the handle - the
+     * revocation's closing (security/agents.c, close_in) scans the table
+     * under agent_map_lock, so the install happens under it too, and a
+     * revocation that came in between is seen and looked at again. */
+    struct process *me = self();
+    uint32_t agent = process_cred(me).agent;
+    uint64_t revocations = agent != 0 ? agent_revocations(agent) : 0;
     struct vfs_file *file = NULL;
     err = vfs_open(path, flags, &file);
     if (err < 0)
         return err;
     uint32_t rights = RIGHT_TRANSFER | ((flags & FILE_READ) ? RIGHT_READ : 0) |
                       ((flags & FILE_WRITE) ? RIGHT_WRITE : 0);
-    int handle = handle_install(&self()->handles, &file->object, rights);
+    int handle = install_opened(me, file, flags, rights, agent, revocations);
     vfs_close(file);                        /* the handle has its own reference */
     return handle;
+}
+
+void file_test_agent_open_hook(void (*hook)(void))
+{
+    __atomic_store_n(&agent_open_hook, hook, __ATOMIC_RELEASE);
 }
 
 FILE_SYSCALL(sys_file_read)
@@ -492,6 +532,8 @@ FILE_SYSCALL(sys_file_beneath)
         case FILE_BENEATH_OPEN: {
             struct vfs_file *file = NULL;
             unsigned flags = (unsigned)a4 & ~FILE_SAME_AS;
+            uint32_t agent = process_cred(self()).agent;     /* K889, as FILE_OPEN */
+            uint64_t revocations = agent != 0 ? agent_revocations(agent) : 0;
             result = vfs_open_beneath(base, path, flags, &file);
             if (result == 0 && same_as) {
                 /* K811: the file reached must be the one the caller holds
@@ -513,7 +555,7 @@ FILE_SYSCALL(sys_file_beneath)
             if (result == 0) {
                 uint32_t rights = RIGHT_TRANSFER | ((flags & FILE_READ) ? RIGHT_READ : 0) |
                                   ((flags & FILE_WRITE) ? RIGHT_WRITE : 0);
-                result = handle_install(&self()->handles, &file->object, rights);
+                result = install_opened(self(), file, flags, rights, agent, revocations);
                 vfs_close(file);
             }
             break;

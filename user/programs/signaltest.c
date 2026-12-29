@@ -324,6 +324,46 @@ static void sleep_instead_handler(int sig, struct signal_info *info,
     context->rdi = 50;
 }
 
+/* The outside review of src/sync: a futex sleeper moved by FUTEX_REQUEUE
+ * and then interrupted by a signal leaves from the futex it was moved to
+ * (its bucket changed under it): -EINTR, the handler ran, and nobody is
+ * left on either word. */
+static volatile uint32_t rq_a, rq_b;
+static volatile long rq_moved;
+
+static int requeue_then_signal(void *argument)
+{
+    (void)argument;
+    sleep_ms(50);
+    rq_moved = syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rq_a, 0 | (1ull << 32),
+                        (uint64_t)&rq_b, 0);
+    sleep_ms(20);
+    signal_send_thread(main_thread, SIGUSR1);
+    return 0;
+}
+
+static void test_requeued_wait_interrupted(void)
+{
+    main_thread = thread_self();
+    CHECK(signal_handle(SIGUSR1, counting_handler, 0) == 0, "signal_handle");
+    for (int round = 0; round < 3; round++) {
+        rq_a = 0;
+        rq_b = 0;
+        rq_moved = -1;
+        handled[SIGUSR1] = 0;
+        thread_t t = -1;
+        CHECK(thread_create(&t, requeue_then_signal, NULL) == 0, "thread_create");
+        int r = futex_wait(&rq_a, 0, 5000);
+        thread_join(t, NULL);
+        CHECK(rq_moved == 1, "the requeue moved %ld", rq_moved);
+        CHECK(r == -EINTR, "the requeued futex_wait gave %d", r);
+        CHECK(handled[SIGUSR1] == 1, "the handler ran %d times", handled[SIGUSR1]);
+        CHECK(futex_wake(&rq_b, 10) == 0, "a waiter was left on the target");
+        CHECK(futex_wake(&rq_a, 10) == 0, "a waiter was left on the source");
+    }
+    CHECK(signal_default(SIGUSR1) == 0, "back to the default");
+}
+
 static void test_restart_as_another_call(void)
 {
     static volatile uint32_t word;
@@ -1153,6 +1193,7 @@ int main(int argc, char **argv)
     test_forged_fpu_image();
     test_mask();
     test_eintr_and_restart();
+    test_requeued_wait_interrupted();
     test_restart_as_another_call();
     test_children();
     test_refusals();

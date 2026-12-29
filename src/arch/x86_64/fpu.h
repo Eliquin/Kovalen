@@ -45,6 +45,18 @@ enum fpu_mode {
 void fpu_init_boot(void);
 /* Every further CPU, after fpu_init_boot: the same settings. */
 void fpu_init_cpu(void);
+/* Every further CPU, before fpu_init_cpu: NULL if it can use the boot
+ * CPU's choice (XSAVE, the components in XCR0, the save area fitting the
+ * size every thread's area has), or why not - then it must not run
+ * threads (the outside review of src/arch: hybrid and mixed machines). */
+const char *fpu_check_this_cpu(void);
+/* The rule fpu_check_this_cpu applies, apart (a test checks it): a CPU
+ * with XSAVE (`has_xsave`), `supported` components (CPUID 0Dh) and, once
+ * XCR0 is set, a save area of `area` bytes, against the boot CPU's mode,
+ * XCR0 and per-thread size. */
+const char *fpu_cpu_mismatch(enum fpu_mode mode, uint64_t xcr0, size_t state_size,
+                             bool has_xsave, uint64_t supported, bool has_xsaveopt,
+                             size_t area);
 
 enum fpu_mode fpu_mode(void);
 const char *fpu_mode_name(void);            /* "xsaveopt", "xsave", "fxsave" */

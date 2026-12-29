@@ -284,6 +284,10 @@ struct sock {
     /* Connections or datagrams from the network the firewall kept from
      * this socket (a listener on a port nobody allowed): SOCKET_OPT_FIREWALL. */
     uint32_t firewall_drops;
+    /* K889: connections and datagrams an agent's program was not given
+     * because no grant of its covers the peer (security/agents.c,
+     * INCOMING). inet_lock. */
+    uint32_t agent_refused;
     /* K420: a TCP connection this machine started (sock_connect), and for
      * whom the outgoing check decided: SOCK_OUT_PROGRAM (a system program
      * or an app: its app's list) or SOCK_OUT_AGENT (an agent's program:
@@ -313,6 +317,9 @@ struct sock {
  * (timeouts, non-blocking). */
 int  sock_create(uint32_t type, struct sock **out);
 void sock_close(struct sock *s);                /* the creator's reference */
+/* Tests only (agents_reach_test.c): called in SOCKET_ACCEPT between the
+ * agent check and the install, with agent_map_lock held. NULL: none. */
+void sock_test_agent_accept_hook(void (*hook)(void));
 int  sock_bind(struct sock *s, uint32_t address, uint16_t port);
 int  sock_listen(struct sock *s, uint32_t backlog);
 int  sock_accept(struct sock *s, struct sock **out);

@@ -44,7 +44,10 @@ bool wpa_passphrase_to_pmk(const char *passphrase, const uint8_t *ssid, size_t s
     for (size_t i = 0; i < n; i++)
         if (passphrase[i] < 32 || passphrase[i] > 126)
             return false;
-    pbkdf2_sha1(passphrase, n, ssid, ssid_len, 4096, pmk, WPA_PMK_LEN);
+    if (pbkdf2_sha1(passphrase, n, ssid, ssid_len, 4096, pmk, WPA_PMK_LEN) != 0) {
+        secure_zero(pmk, WPA_PMK_LEN);
+        return false;
+    }
     return true;
 }
 

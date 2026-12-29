@@ -13,6 +13,7 @@
 #include "mm/kheap.h"
 #include "mm/memory.h"
 #include "lib/string.h"
+#include "lib/format.h"
 #include "sched/thread.h"
 
 /* A failed check with its own message. */
@@ -164,9 +165,15 @@ KTEST(boot_stage_workers_run_side_by_side)
     }
 }
 
+/* Long beside the 150 ms deadline below: the test asks only that the wait
+ * ended well before this work did, so a loaded host that wakes the test
+ * hundreds of milliseconds late still passes (K882: a 500 ms bound on the
+ * wait failed past 450 ms of host delay, the code being right). */
+#define HANG_WORK_MS 2500
+
 static void hang_work(void *argument)
 {
-    thread_sleep_ms(600);                   /* a controller that won't answer */
+    thread_sleep_ms(HANG_WORK_MS);          /* a controller that won't answer */
     __atomic_store_n((int *)argument, 1, __ATOMIC_RELEASE);
 }
 
@@ -195,7 +202,10 @@ KTEST(boot_stage_hung_worker_holds_up_no_other)
     uint64_t start = timer_uptime_ms();
     KCHECK_EQ(boot_stage_contain_all(runs, 2), 1u);
     uint64_t took = timer_uptime_ms() - start;
-    KCHECK_SAYS(took < 500, "waited %lu ms for a 150 ms deadline", took);
+    /* The boot stopped waiting at the hung one's deadline, not at its end
+     * (HANG_WORK_MS); its unfinished state below says the same. */
+    KCHECK_SAYS(took >= 150 && took < HANG_WORK_MS - 300,
+                "waited %lu ms for a 150 ms deadline", took);
     struct boot_stage_worker_record hung, ok;
     boot_stage_contained_record(&runs[0], &hung);
     boot_stage_contained_record(&runs[1], &ok);
@@ -206,7 +216,7 @@ KTEST(boot_stage_hung_worker_holds_up_no_other)
     KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 0);
 
     /* It finishes on its own: finished late, its end time recorded. */
-    KCHECK_EQ(semaphore_down_timeout(&runs[0].done, 5000), 0);
+    KCHECK_EQ(semaphore_down_timeout(&runs[0].done, HANG_WORK_MS + 5000), 0);
     boot_stage_contained_record(&runs[0], &hung);
     KCHECK_EQ(boot_stage_worker_outcome(&hung), BOOT_WORKER_FINISHED_LATE);
     KCHECK(hung.finished && hung.abandoned && hung.end_tsc > hung.start_tsc);
@@ -519,4 +529,53 @@ KTEST(boot_stage_argument_on_a_kernel_stack_is_recognised)
     KCHECK(!boot_stage_on_stack(memory, self->stack, bytes));
     KCHECK(heap == NULL || !boot_stage_on_stack(heap, self->stack, bytes));
     kfree(heap);
+}
+
+/* K882: the hang answer's path, which the boot never takes in a test run.
+ * A stage hung past its deadline and the grace is marked once - a second
+ * round (or a second watchdog) changes nothing - with the sentence that
+ * names the stage and what the boot thread waits for; the answer stops
+ * with the report for a fatal stage or before the file system is up, and
+ * opens the rescue console otherwise. */
+KTEST(boot_stage_hang_answer_acts_once_and_chooses_by_class)
+{
+    struct boot_stage_record r;
+    memset(&r, 0, sizeof r);
+    r.start_ms = 1000;
+    bool acted = false;
+    uint64_t ran = 77;
+    uint32_t limit = boot_stage_info(BOOT_STAGE_SECURITY)->deadline_ms + BOOT_STAGE_HANG_GRACE_MS;
+    /* Not hung yet: at the limit exactly. */
+    KCHECK(!boot_stage_hang_mark(BOOT_STAGE_SECURITY, &r, 1000 + limit, &acted, &ran));
+    KCHECK(!acted && !r.failed && !r.recovered && ran == 0);
+    /* Hung: marked, once. */
+    KCHECK(boot_stage_hang_mark(BOOT_STAGE_SECURITY, &r, 1000 + limit + 2000, &acted, &ran));
+    KCHECK(acted && r.failed && r.recovered);
+    KCHECK_EQ(ran, (uint64_t)limit + 2000);
+    char expect[32];
+    ksnprintf(expect, sizeof expect, "hung: %lu s", ran / 1000);
+    KCHECK_STR_EQ(r.problem, expect);
+    r.failed = false;
+    KCHECK(!boot_stage_hang_mark(BOOT_STAGE_SECURITY, &r, 1000 + limit + 9000, &acted, &ran));
+    KCHECK(!r.failed && ran == 0);
+    /* Another stage, the answer already given: nothing either. */
+    struct boot_stage_record other;
+    memset(&other, 0, sizeof other);
+    KCHECK(!boot_stage_hang_mark(BOOT_STAGE_STORAGE, &other, ~0ull / 2, &acted, &ran));
+    KCHECK(!other.failed);
+
+    char why[160];
+    boot_stage_hang_why(BOOT_STAGE_SECURITY, 20500, "a mutex (\"accounts\")", why, sizeof why);
+    KCHECK_STR_EQ(why, "boot stage 'security' did not finish in 20 s (deadline 5 s); the boot "
+                       "thread waits for a mutex (\"accounts\")");
+    boot_stage_hang_why(BOOT_STAGE_SECURITY, 20500, NULL, why, sizeof why);
+    KCHECK_STR_EQ(why, "boot stage 'security' did not finish in 20 s (deadline 5 s); the boot "
+                       "thread is running");
+
+    KCHECK_EQ(boot_stage_hang_choose(BOOT_STAGE_MEMORY, true), BOOT_HANG_STOP_FATAL);
+    KCHECK_EQ(boot_stage_hang_choose(BOOT_STAGE_SCHEDULER, false), BOOT_HANG_STOP_FATAL);
+    KCHECK_EQ(boot_stage_hang_choose(BOOT_STAGE_STORAGE, false), BOOT_HANG_STOP_TOO_EARLY);
+    KCHECK_EQ(boot_stage_hang_choose(BOOT_STAGE_STORAGE, true), BOOT_HANG_RESCUE);
+    KCHECK_EQ(boot_stage_hang_choose(BOOT_STAGE_SECURITY, true), BOOT_HANG_RESCUE);
+    KCHECK_EQ(boot_stage_hang_choose(BOOT_STAGES, true), BOOT_HANG_STOP_FATAL);
 }

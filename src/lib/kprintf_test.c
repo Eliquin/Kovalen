@@ -363,3 +363,17 @@ KTEST(kprintf_capture_stays_inside_its_buffer_and_ends_with_its_thread)
     KCHECK_STR_EQ(after, "after\n");
     KCHECK_STR_EQ(left_behind, "");
 }
+
+/* The outside audit of src/lib: %n (which -Wformat accepts) consumed
+ * nothing, so its pointer was taken as the next conversion's argument. */
+KTEST(ksnprintf_takes_n_off_the_list_and_never_writes_it)
+{
+    char buf[32];
+    int target = 7;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat"
+    ksnprintf(buf, sizeof buf, "%n|%d|%s", &target, 42, "ok");
+#pragma GCC diagnostic pop
+    KCHECK_STR_EQ(buf, "%n|42|ok");
+    KCHECK_EQ(target, 7);
+}

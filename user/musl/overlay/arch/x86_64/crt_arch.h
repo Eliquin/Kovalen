@@ -30,5 +30,10 @@ START ": \n"
 "	.long 1 \n"              /* KOVALEN_NOTE_PROGRAM            */
 "	.asciz \"Kovalen\" \n"
 "	.long 1 \n"              /* KOVALEN_NOTE_ABI                */
+"	.long 8 \n"              /* the minor note (K889): namesz   */
+"	.long 4 \n"              /* descsz                          */
+"	.long 2 \n"              /* KOVALEN_NOTE_MINOR              */
+"	.asciz \"Kovalen\" \n"
+"	.long 2 \n"              /* KOVALEN_NOTE_ABI_MINOR (v1.2)   */
 ".text \n"
 );

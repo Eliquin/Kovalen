@@ -89,9 +89,17 @@ struct cpu {
     uint8_t           *boot_stack;
     size_t             boot_stack_pages;
     uint64_t           ist_tops[3];
+    /* A second NMI stack (K876): while an NMI is handled, the TSS's NMI
+     * slot names this one, so an NMI that comes in the middle - a fault
+     * fixed up inside the first one ends with iretq, which lets NMIs in
+     * again - doesn't land on the first one's frame (idt.c, NESTED NMIS).
+     * nmi_depth: NMIs being handled on this CPU now (only it writes). */
+    uint64_t           nmi_nested_top;
+    uint32_t           nmi_depth;
 
     /* Start-up hand-shake (smp.c). */
     volatile bool      parked;          /* reached the kernel, waiting         */
+    const char *volatile start_refused; /* why it stopped instead of running   */
     volatile bool      go;              /* the boot CPU says: start            */
     volatile bool      online;          /* scheduling threads                  */
     uint64_t           online_since;    /* timer tick it began scheduling      */
@@ -100,6 +108,10 @@ struct cpu {
     volatile uint64_t  timer_ticks;     /* local timer interrupts              */
     volatile uint64_t  ipis_received;   /* inter-processor interrupts          */
     volatile uint64_t  kicks_received;  /* of them, reschedule IPIs (smp_kick) */
+    volatile uint8_t   kick_owed;       /* a reschedule IPI to this CPU could
+                                           not be sent (its sender's ICR stayed
+                                           busy): the next kick sends one even
+                                           if need_resched is set (sched.c)  */
     volatile uint64_t  shootdowns;      /* TLB invalidation requests served    */
     volatile uint64_t  tlb_lazy_flushes;/* whole-TLB flushes on waking from a
                                            lazy sleep (tlb.h, LAZY CPUS)       */

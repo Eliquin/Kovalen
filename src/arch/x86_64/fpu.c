@@ -390,6 +390,52 @@ void fpu_init_boot(void)
     fpu_state_free(raw);
 }
 
+const char *fpu_cpu_mismatch(enum fpu_mode m, uint64_t want, size_t size, bool has_xsave,
+                             uint64_t supported, bool has_xsaveopt, size_t area)
+{
+    if (m == FPU_MODE_FXSAVE)
+        return NULL;                    /* fxsave: every x86-64 CPU has it */
+    if (!has_xsave)
+        return "it has no XSAVE, which the boot processor uses";
+    if ((supported & want) != want)
+        return "it lacks state components the boot processor saves (XCR0)";
+    if (m == FPU_MODE_XSAVEOPT && !has_xsaveopt)
+        return "it has no XSAVEOPT, which the boot processor uses";
+    if (area > size)
+        return "its save area is larger than every thread's";
+    return NULL;
+}
+
+const char *fpu_check_this_cpu(void)
+{
+    KASSERT(decided);
+    if (mode == FPU_MODE_FXSAVE)
+        return NULL;
+    uint32_t a, b, c, d;
+    cpuid(0, &a, &b, &c, &d);
+    uint32_t max_basic = a;
+    cpuid(1, &a, &b, &c, &d);
+    bool has_xsave = (c & (1u << 26)) && max_basic >= 0xD;
+    uint64_t supported = 0;
+    bool has_xsaveopt = false;
+    if (has_xsave) {
+        cpuid_count(0xD, 0, &a, &b, &c, &d);
+        supported = ((uint64_t)d << 32) | a;
+        cpuid_count(0xD, 1, &a, &b, &c, &d);
+        has_xsaveopt = (a & 1u) != 0;
+    }
+    const char *why = fpu_cpu_mismatch(mode, xcr0, state_size, has_xsave, supported,
+                                       has_xsaveopt, 0);
+    if (why != NULL)
+        return why;
+    /* Its area for these components: only known once XCR0 is set (safe
+     * now: it has them all). */
+    write_cr4(read_cr4() | CR4_OSXSAVE);
+    xsetbv(0, xcr0);
+    cpuid_count(0xD, 0, &a, &b, &c, &d);
+    return fpu_cpu_mismatch(mode, xcr0, state_size, true, supported, has_xsaveopt, b);
+}
+
 void fpu_init_cpu(void)
 {
     KASSERT(decided);

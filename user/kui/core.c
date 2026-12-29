@@ -574,8 +574,11 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         n->p.align_y = KUI_START;
     if (n->p.text_align > KUI_END)
         n->p.text_align = KUI_START;
-    if (n->p.cursor > KUI_CURSOR_RESIZE_UD)
-        n->p.cursor = KUI_CURSOR_ARROW;   /* 1.1: an unknown shape is the toolkit's */
+    /* 1.1: an unknown shape is the toolkit's. The last known one is
+     * KUI_CURSOR_NONE (1.2): this said RESIZE_UD until December 2026, so
+     * a film's hidden pointer became an arrow again here. */
+    if (n->p.cursor > KUI_CURSOR_NONE)
+        n->p.cursor = KUI_CURSOR_ARROW;
     /* the most a kind has (kui.h): a layer's styles, a day's bits, else 4
      * (each kind's own range: kui_template_builtin) */
     if (n->p.variant > (n->kind == KUI_LAYER ? KUI_LAYER_TOAST

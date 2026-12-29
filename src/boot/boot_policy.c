@@ -60,6 +60,17 @@ const char *const boot_policy_weakening[] = {
 
 static bool is_weakening(const char *word, size_t length)
 {
+    /* Any service turned off by initk's boot option (service.NAME=off),
+     * not only securityk: the accounts, sessions or disks service off is
+     * no less a protection gone, and initk takes the option before it
+     * looks at which services are required (the outside audit of
+     * src/boot). A development kernel still takes it: the boot policy
+     * test turns sessionk off on purpose. */
+    static const char prefix[] = "service.", suffix[] = "=off";
+    size_t p = sizeof prefix - 1, s = sizeof suffix - 1;
+    if (length > p + s && strncmp(word, prefix, p) == 0 &&
+        strncmp(word + length - s, suffix, s) == 0)
+        return true;
     for (size_t i = 0; boot_policy_weakening[i] != NULL; i++)
         if (strlen(boot_policy_weakening[i]) == length &&
             strncmp(boot_policy_weakening[i], word, length) == 0)

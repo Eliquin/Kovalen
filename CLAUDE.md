@@ -514,6 +514,33 @@ In short:
   724/724, no-AML 311/311, C# 20/20 (owner's rule: rerun what failed).
   Not on the Legion yet: K870's cost and gap flags. Open: K871-K876,
   the outside arch and sync reviews' fixes (next branch).
+- **Helium-849** (29 December 2026, merged to `Development` from
+  wip/debt50): audits 4-6 (`src/boot` and kernel.c, `src/lib`, `src/abi`)
+  round 1 and the outside arch/sync reviews (K878-K889); a staleness sweep
+  of the debt list (docs/audit/DEBT_SWEEP_2026-12-29.md); 49 debt items in
+  three batches by agents (A: agent security - incoming traffic bound to
+  grants, revocation rechecked at every install, an allow-list of handle
+  kinds, reasons refused when a person can't see them, agents' own process
+  limits; B: arch and sched - the iretq fault fixup, guarded IST and two
+  NMI stacks with the exit stretch covered, IPI and MSI vector fixes, CR4,
+  futex keys, kicks, batched page-table freeing; C: lib, boot, abi - nested
+  crashes, PBKDF2/XTS checks, stack scrubbing, the program note's minor
+  version, v1.2.lock, the memory map trimmed), each batch reviewed by a
+  fresh agent and its findings fixed with tests; the account usage table's
+  slot reuse (found by the full run: every later start failed) and the
+  grant-expiry thread's idle wait; the Video Player's codecs (K890: Windows
+  Media, RealMedia, studio and lossless formats, ten subtitle formats) and
+  kui's window title and hidden pointer (K891); the Redox survey and K630,
+  K631. Tests: full `make test` on 0bc8783 failed in the plain kernel tests
+  (the slot bug: 10 tests, one crash); after the fix the 10 passed and every
+  later part passed (IOMMU 725/725, host checks, Secure Boot, boot policy,
+  boot stages, recovery, boot menu, GPT stick, secure screen, hw faults,
+  service kill, scrollback, battery, Rust and C# checks, the quick fuzzers,
+  early fault, no-AML 312/312, C# 20/20; owner's rule: rerun what failed or
+  didn't run); with the codecs and kui fixes merged, the kui and window
+  tests 35/35 on 1 CPU and 34/35 on 4 (the su-in-a-terminal flake, K889).
+  Not on the Legion yet. Kovalen-apps `wip/video-mature` goes to its
+  Development with this. Open: K878-K892 remainders, K892 (kosh flake).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

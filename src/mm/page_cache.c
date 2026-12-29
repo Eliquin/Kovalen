@@ -93,6 +93,7 @@
 #include "arch/x86_64/percpu.h"
 #include "abi/memory.h"
 #include "sync/mutex.h"
+#include "sync/futex.h"              /* futex_object_serial */
 #include "lib/list.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -125,6 +126,7 @@ struct cache_page {
 };
 
 struct page_cache {
+    uint64_t           serial;      /* its futexes' name (sync/futex.h)  */
     struct list_node   registry_node;
     struct list_node   idle_node;   /* in idle_list while idle           */
     struct filesystem *fs;          /* the identity: (fs, id)            */
@@ -825,6 +827,7 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
     fresh->fs = file->fs;
     fresh->id = vfs_file_identity(file);
     fresh->references = 1;
+    fresh->serial = futex_object_serial();
     mutex_init(&fresh->lock, "page cache");
     list_init(&fresh->lru);
     fresh->last_read_end = UINT64_MAX;
@@ -900,6 +903,11 @@ struct filesystem *page_cache_place(const struct page_cache *pc, const char **re
 {
     *relative_out = pc->relative;
     return pc->fs;
+}
+
+uint64_t page_cache_serial(const struct page_cache *pc)
+{
+    return pc->serial;              /* fixed from its making on */
 }
 
 void page_cache_hold(struct page_cache *pc)

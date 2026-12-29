@@ -44,6 +44,48 @@ static bool is_continuation(char c)
     return ((unsigned char)c & 0xC0) == 0x80;
 }
 
+/* The length of the UTF-8 character a byte starts: 1-4, or 0 for a byte
+ * that can't start one - a continuation, C0/C1 (always overlong) and
+ * F5-FF (past U+10FFFF) (K887). */
+static unsigned utf8_needed(unsigned char lead)
+{
+    if (lead < 0x80)
+        return 1;
+    if (lead >= 0xC2 && lead <= 0xDF)
+        return 2;
+    if ((lead & 0xF0) == 0xE0)
+        return 3;
+    if (lead >= 0xF0 && lead <= 0xF4)
+        return 4;
+    return 0;
+}
+
+/* Is s[0..n) one well-formed UTF-8 character: no overlong form, no
+ * surrogate (U+D800-DFFF), nothing past U+10FFFF (K887)? The line is
+ * kept as valid UTF-8, so nothing reading it later must cope with less.
+ * (Unicode 15, table 3-7: the second byte's range depends on the lead.) */
+static bool utf8_whole_char_ok(const char *s, size_t n)
+{
+    unsigned char lead = (unsigned char)s[0];
+    if (n == 0 || n != utf8_needed(lead))
+        return false;
+    for (size_t i = 1; i < n; i++)
+        if (!is_continuation(s[i]))
+            return false;
+    if (n < 3)
+        return true;                    /* C2-DF: never overlong */
+    unsigned char second = (unsigned char)s[1];
+    if (lead == 0xE0 && second < 0xA0)
+        return false;                   /* overlong (below U+0800) */
+    if (lead == 0xED && second > 0x9F)
+        return false;                   /* a surrogate */
+    if (lead == 0xF0 && second < 0x90)
+        return false;                   /* overlong (below U+10000) */
+    if (lead == 0xF4 && second > 0x8F)
+        return false;                   /* past U+10FFFF */
+    return true;
+}
+
 /* Characters (screen cells) in buffer[from, to). */
 static size_t cells(const struct line_editor *e, size_t from, size_t to)
 {
@@ -586,20 +628,41 @@ static bool search_feed(struct line_editor *e, unsigned char c)
         break;
     }
     if (c >= 0x20 && c != 0x7F) {
-        /* Part of the search text (UTF-8 too: bytes simply collect). */
+        /* Part of the search text (UTF-8, checked below). */
         if (e->search_length + 1 >= LINE_SEARCH_MAX)
             return true;
-        e->search[e->search_length++] = (char)c;
-        /* Search (and show) only whole characters: wait for the rest of
-         * a multi-byte one. */
-        size_t lead = e->search_length - 1;
-        while (lead > 0 && is_continuation(e->search[lead]))
-            lead--;
-        unsigned char first = (unsigned char)e->search[lead];
-        size_t needed = first < 0x80 ? 1 : (first & 0xE0) == 0xC0 ? 2
-                      : (first & 0xF0) == 0xE0 ? 3 : 4;
-        if (e->search_length - lead < needed)
+        /* Search (and show) only whole characters: a multi-byte one
+         * waits for its rest. A byte that can't go on (or start) one, and
+         * a finished one that is malformed (overlong, a surrogate, past
+         * U+10FFFF), is dropped with what it belonged to (K887). */
+        size_t start = e->search_length;        /* an unfinished one's lead */
+        for (size_t back = 1; back <= 3 && back <= e->search_length; back++) {
+            unsigned char b = (unsigned char)e->search[e->search_length - back];
+            if (!is_continuation((char)b)) {
+                if (utf8_needed(b) > back)
+                    start = e->search_length - back;
+                break;
+            }
+        }
+        if (start < e->search_length && !is_continuation((char)c)) {
+            e->search_length = start;           /* cut short: drop it */
+            bell(e);
+            start = e->search_length;
+        }
+        if (start == e->search_length && utf8_needed((unsigned char)c) == 0) {
+            bell(e);                            /* can start nothing */
             return true;
+        }
+        e->search[e->search_length++] = (char)c;
+        size_t have = e->search_length - start;
+        size_t needed = utf8_needed((unsigned char)e->search[start]);
+        if (have < needed)
+            return true;
+        if (!utf8_whole_char_ok(e->search + start, have)) {
+            e->search_length = start;
+            bell(e);
+            return true;
+        }
         int hit = search_from(e, e->search_hit >= 0 ? (unsigned)e->search_hit : 0);
         if (hit >= 0)
             e->search_hit = hit;
@@ -731,15 +794,18 @@ enum line_edit_result line_edit_feed(struct line_editor *e, char byte)
             e->pending[e->pending_length++] = (char)c;
             if (e->pending_length == e->pending_needed) {
                 e->pending_needed = 0;
-                insert(e, e->pending, e->pending_length);
+                /* Overlong, a surrogate, past U+10FFFF: dropped (K887). */
+                if (utf8_whole_char_ok(e->pending, e->pending_length))
+                    insert(e, e->pending, e->pending_length);
+                else
+                    bell(e);
             }
             return LINE_EDIT_CONTINUE;
         }
         e->pending_needed = 0;          /* broken: drop it, go on */
     }
     if (c >= 0x80) {
-        unsigned needed = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
-                        : (c & 0xF8) == 0xF0 ? 4 : 0;
+        unsigned needed = utf8_needed((unsigned char)c);
         if (needed != 0) {
             e->pending[0] = (char)c;
             e->pending_length = 1;

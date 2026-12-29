@@ -123,6 +123,47 @@ bool boot_stage_hung(enum boot_stage stage, uint64_t start_ms, uint64_t now_ms)
     return now_ms - start_ms > (uint64_t)stages[stage].deadline_ms + BOOT_STAGE_HANG_GRACE_MS;
 }
 
+bool boot_stage_hang_mark(enum boot_stage stage, struct boot_stage_record *r,
+                          uint64_t now_ms, bool *acted, uint64_t *ran_ms)
+{
+    *ran_ms = 0;
+    if (*acted || !boot_stage_hung(stage, r->start_ms, now_ms))
+        return false;
+    *ran_ms = now_ms - r->start_ms;
+    r->failed = true;
+    r->recovered = true;
+    ksnprintf(r->problem, sizeof r->problem, "hung: %lu s", *ran_ms / 1000);
+    *acted = true;
+    return true;
+}
+
+void boot_stage_hang_why(enum boot_stage stage, uint64_t ran_ms, const char *boot_thread_wait,
+                         char *out, size_t size)
+{
+    if ((unsigned)stage >= BOOT_STAGES) {
+        if (size > 0)
+            out[0] = '\0';
+        return;
+    }
+    if (boot_thread_wait != NULL && boot_thread_wait[0] != '\0')
+        ksnprintf(out, size, "boot stage '%s' did not finish in %lu s (deadline %u s); "
+                  "the boot thread waits for %s", stages[stage].name, ran_ms / 1000,
+                  stages[stage].deadline_ms / 1000, boot_thread_wait);
+    else
+        ksnprintf(out, size, "boot stage '%s' did not finish in %lu s (deadline %u s); "
+                  "the boot thread is running", stages[stage].name, ran_ms / 1000,
+                  stages[stage].deadline_ms / 1000);
+}
+
+enum boot_stage_hang_choice boot_stage_hang_choose(enum boot_stage stage, bool rescue_possible)
+{
+    if ((unsigned)stage >= BOOT_STAGES || stages[stage].class == BOOT_STAGE_FATAL)
+        return BOOT_HANG_STOP_FATAL;
+    if (!rescue_possible)
+        return BOOT_HANG_STOP_TOO_EARLY;
+    return BOOT_HANG_RESCUE;
+}
+
 bool boot_stage_ended_late(enum boot_stage stage, uint64_t took_ms, bool waits_cut,
                            uint64_t before_waits_ms)
 {
@@ -317,7 +358,6 @@ void boot_stage_clock_ready(void)
 
 static void read_options(void)
 {
-    options_read = true;
     const char *cmdline = boot_info()->cmdline;
     fail_stage = boot_stage_from_option(cmdline, "fail");
     stall_stage = boot_stage_from_option(cmdline, "stall");
@@ -332,6 +372,9 @@ static void read_options(void)
                   "build does not test its boot");
         fail_stage = stall_stage = BOOT_STAGES;
     }
+    /* Last, with release: the watchdog thread reads the options once it
+     * sees this (the outside audit of src/boot). */
+    __atomic_store_n(&options_read, true, __ATOMIC_RELEASE);
 }
 
 /* Does this build act on a hung stage (or only report it)? */
@@ -364,7 +407,7 @@ void boot_stage_begin(enum boot_stage stage)
         records[stage].start_tsc = t;
         records[stage].start_ms = clock_is_known() ? timer_uptime_ms() : 0;
     }
-    current = stage;
+    __atomic_store_n(&current, stage, __ATOMIC_RELEASE);   /* boot_stage_now: acquire */
     spin_unlock_irqrestore(&lock, flags);
     if (ended < BOOT_STAGES)
         log_ended(ended);
@@ -658,9 +701,12 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
     /* A stalled stage with nothing to start (no such device) still
      * stalls, in one empty worker: its answer can be tested anywhere. */
     static const struct boot_stage_work nothing = { NULL, NULL, NULL, NULL, 0 };
+    /* bootstage.stall's length, for the stage it names only (it once
+     * stalled every contained stage after it too). */
+    uint32_t stall_ms = s == stall_stage ? contained_stall_ms : 0;
     bool empty = count == 0;
     if (empty) {
-        if (contained_stall_ms == 0)
+        if (stall_ms == 0)
             return 0;
         works = &nothing;
         count = 1;
@@ -682,7 +728,7 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
         run->work = works[i].work;
         run->argument = works[i].argument;
         run->deadline_ms = deadline;
-        run->stall_ms = contained_stall_ms != 0 ? contained_stall_ms
+        run->stall_ms = stall_ms != 0 ? stall_ms
                                                 : worker_stall_ms(works[i].option, deadline);
         uint64_t flags = spin_lock_irqsave(&lock);
         memset(&run->record, 0, sizeof run->record);
@@ -876,30 +922,27 @@ bool boot_stage_hang_acted(void)
 
 void boot_stage_watch_hang(uint64_t now_ms, const char *boot_thread_wait)
 {
-    if (!options_read || !acts_on_hang() || hang_handler == NULL || boot_stage_hang_acted())
+    if (!__atomic_load_n(&options_read, __ATOMIC_ACQUIRE) || !acts_on_hang() ||
+        hang_handler == NULL || boot_stage_hang_acted())
         return;
     uint64_t flags = spin_lock_irqsave(&lock);
     enum boot_stage s = current;
+    uint64_t ran_ms = 0;
+    /* Decided under the lock the boot thread takes to leave its last
+     * stage (boot_stage_begin): either it left first, and this stage is
+     * not current, or it sees hang_acted as it leaves and starts no
+     * services beside the rescue console (the outside audit of src/boot:
+     * set after the unlock, both could run). Marked once only
+     * (boot_stage_hang_mark: a second hung round finds `acted`). */
+    bool acted = __atomic_load_n(&hang_acted, __ATOMIC_ACQUIRE);
     bool hung = s < BOOT_STAGES && clock_is_known() &&
-                boot_stage_hung(s, records[s].start_ms, now_ms);
-    uint64_t ran_ms = hung ? now_ms - records[s].start_ms : 0;
-    if (hung) {
-        records[s].failed = true;
-        records[s].recovered = true;
-        ksnprintf(records[s].problem, sizeof records[s].problem, "hung: %lu s", ran_ms / 1000);
-    }
+                boot_stage_hang_mark(s, &records[s], now_ms, &acted, &ran_ms);
+    if (hung)
+        __atomic_store_n(&hang_acted, true, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&lock, flags);
     if (!hung)
         return;
-    __atomic_store_n(&hang_acted, true, __ATOMIC_RELEASE);
     char why[160];
-    if (boot_thread_wait != NULL && boot_thread_wait[0] != '\0')
-        ksnprintf(why, sizeof why, "boot stage '%s' did not finish in %lu s (deadline %u s); "
-                  "the boot thread waits for %s", stages[s].name, ran_ms / 1000,
-                  stages[s].deadline_ms / 1000, boot_thread_wait);
-    else
-        ksnprintf(why, sizeof why, "boot stage '%s' did not finish in %lu s (deadline %u s); "
-                  "the boot thread is running", stages[s].name, ran_ms / 1000,
-                  stages[s].deadline_ms / 1000);
+    boot_stage_hang_why(s, ran_ms, boot_thread_wait, why, sizeof why);
     hang_handler(s, why);
 }

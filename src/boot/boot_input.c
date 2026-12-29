@@ -162,6 +162,23 @@ enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length, uin
 
 /* ---------------------------------------------------------- EFI map -- */
 
+const char *boot_framebuffer_problem(uint64_t address, uint64_t width, uint64_t height,
+                                     uint64_t pitch, uint64_t hhdm_offset, uint64_t limit)
+{
+    limit = limit_in_force(limit);
+    if (width == 0 || height == 0)
+        return "a graphics mode with no size";
+    if (width > UINT64_MAX / 4 || pitch < width * 4)
+        return "a graphics mode whose rows are shorter than their pixels";
+    if (address < hhdm_offset)
+        return "a graphics mode outside the direct map";
+    uint64_t physical = address - hhdm_offset;
+    /* pitch * height fits below the limit, and so does the frame's end. */
+    if (pitch > limit / height || physical >= limit || pitch * height > limit - physical)
+        return "a graphics mode reaching past physical memory";
+    return NULL;
+}
+
 const char *boot_efi_region_problem(uint64_t physical, uint64_t pages, uint64_t limit)
 {
     limit = limit_in_force(limit);
@@ -188,6 +205,99 @@ const char *boot_efi_map_problem(uint64_t physical, uint64_t size, uint64_t limi
     return NULL;
 }
 
+/* How firmly an entry's memory is someone's: free RAM is given out now,
+ * the bootloader's after the boot, every other type never. */
+static int map_rank(enum boot_memory_type type)
+{
+    if (type == BOOT_MEMORY_USABLE)
+        return 0;
+    if (type == BOOT_MEMORY_BOOTLOADER_RECLAIMABLE)
+        return 1;
+    return 2;
+}
+
+size_t boot_memory_map_trim(struct boot_memory_region *map, size_t *count, size_t max,
+                            uint64_t *lost)
+{
+    size_t trimmed = 0;
+    *lost = 0;
+    /* `n` grows when a cut leaves two pieces: the new piece is looked at
+     * too (it may overlap another stricter entry). */
+    for (size_t i = 0; i < *count; i++) {
+        struct boot_memory_region *r = &map[i];
+        if (map_rank(r->type) == 2)
+            continue;
+        for (size_t j = 0; j < *count && r->length > 0; j++) {
+            const struct boot_memory_region *s = &map[j];
+            if (j == i || map_rank(s->type) <= map_rank(r->type))
+                continue;
+            uint64_t r_end = r->base + r->length, s_end = s->base + s->length;
+            if (s_end <= r->base || s->base >= r_end)
+                continue;
+            trimmed++;
+            uint64_t before = s->base > r->base ? s->base - r->base : 0;
+            uint64_t after = s_end < r_end ? r_end - s_end : 0;
+            if (before > 0 && after > 0) {
+                /* The stricter entry sits inside: two pieces. */
+                if (*count < max) {
+                    map[*count] = (struct boot_memory_region){ s_end, after, r->type };
+                    (*count)++;
+                    r = &map[i];        /* (map[] itself never moves) */
+                } else {
+                    *lost += after;     /* no room: the part after is not used */
+                }
+                r->length = before;
+            } else if (before > 0) {
+                r->length = before;
+            } else if (after > 0) {
+                r->base = s_end;
+                r->length = after;
+            } else {
+                r->length = 0;          /* wholly inside the stricter one */
+            }
+        }
+    }
+    /* Drop what was cut to nothing; keep the map sorted by address. */
+    size_t kept = 0;
+    for (size_t i = 0; i < *count; i++)
+        if (map[i].length > 0)
+            map[kept++] = map[i];
+    *count = kept;
+    for (size_t i = 1; i < kept; i++) {
+        struct boot_memory_region x = map[i];
+        size_t k = i;
+        while (k > 0 && map[k - 1].base > x.base) {
+            map[k] = map[k - 1];
+            k--;
+        }
+        map[k] = x;
+    }
+    return trimmed;
+}
+
+const char *boot_range_map_problem(const struct boot_memory_region *map, size_t count,
+                                   uint64_t physical, uint64_t size, uint64_t limit)
+{
+    limit = limit_in_force(limit);
+    if (size == 0)
+        size = 1;                       /* an address alone: its first byte */
+    if (physical >= limit || size > limit - physical)
+        return "beyond the processor's physical addresses";
+    uint64_t end = physical + size;     /* fits: checked just above */
+    for (size_t i = 0; i < count; i++) {
+        const struct boot_memory_region *r = &map[i];
+        /* Every kept entry ends at or below the limit (boot_memory_region_fix). */
+        bool overlaps = physical < r->base + r->length && r->base < end;
+        if (!overlaps)
+            continue;
+        if (r->type == BOOT_MEMORY_USABLE)
+            return "in memory the memory map calls free (the kernel would hand it out)";
+        if (r->type == BOOT_MEMORY_BAD)
+            return "in memory the memory map calls bad";
+    }
+    return NULL;
+}
+
 /* ------------------------------------------------------ command line -- */
 
 /*
@@ -201,11 +311,25 @@ size_t boot_cmdline_copy(char *out, size_t size, const char *in)
 {
     if (size == 0)
         return 0;
-    size_t length = strlcpy(out, in, size);
-    if (length < size)
+    /* Every control character becomes a space (the outside audit of
+     * src/boot): words are split on spaces here, in the boot policy's
+     * filter and in initk, which also splits on tabs and line breaks - so
+     * "quiet<TAB>service.securityk=off" was one harmless word to the
+     * kernel and two to initk, past the release filter. And none reaches
+     * the console when the line is logged. The source is read only as far
+     * as fits (plus one byte to tell a cut word). */
+    size_t length = 0;
+    while (length < size - 1 && in[length] != '\0') {
+        unsigned char c = (unsigned char)in[length];
+        out[length] = c < 0x20 || c == 0x7F ? ' ' : (char)c;
+        length++;
+    }
+    out[length] = '\0';
+    if (in[length] == '\0')
         return length;                      /* it all fitted */
-    size_t kept = size - 1;
-    if (in[kept] != ' ') {                  /* the cut is inside a word */
+    size_t kept = length;
+    unsigned char next = (unsigned char)in[kept];
+    if (next != ' ' && next >= 0x20 && next != 0x7F) {   /* the cut is inside a word */
         while (kept > 0 && out[kept - 1] != ' ')
             kept--;
     }

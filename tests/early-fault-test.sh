@@ -9,9 +9,15 @@
 # Legion's black screen came from. The early interrupt table
 # (idt_init_early) must catch it and say what and where on the serial
 # port. Checked under BIOS and, when OVMF is installed, UEFI.
+#
+# The second ISO boots with "selftest nested_crash_test" (K887): a panic
+# whose report faults on purpose. The crash inside the crash must still
+# end with one line, the end marker and the test runner's QEMU exit (35),
+# never a silent halt that leaves `make test` waiting out its hang guard.
 # =============================================================================
 set -u
 ISO="$1"
+NESTED_ISO="${2:-}"
 OVMF="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OUT=build/early-fault
 mkdir -p "$OUT"
@@ -55,6 +61,23 @@ if [ -r "$OVMF" ]; then
     check uefi -drive "if=pflash,format=raw,readonly=on,file=$OVMF"
 else
     echo "  (UEFI case skipped: no $OVMF)"
+fi
+if [ -n "$NESTED_ISO" ]; then
+    log="$OUT/nested.log"
+    : > "$log"
+    start=$SECONDS
+    timeout -k 5 "$LIMIT" qemu-system-x86_64 -M q35 -m 256M -cdrom "$NESTED_ISO" \
+        -display none -serial "file:$log" -no-reboot \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 >/dev/null 2>&1
+    code=$?
+    if [ $code = 35 ] && grep -aq "nested crash test: this report faults on purpose" "$log" &&
+       grep -aq "another fault while the crash report was printed" "$log" &&
+       grep -aq "=== END OF CRASH REPORT ===" "$log"; then
+        echo "  PASS crash inside a crash ended with the marker and the exit ($((SECONDS - start)) s)"
+    else
+        echo "  FAIL crash inside a crash: QEMU exit $code (35 wanted), see $log"
+        status=1
+    fi
 fi
 [ $status = 0 ] && echo "EARLY FAULT TEST PASSED" || echo "EARLY FAULT TEST FAILED"
 exit $status

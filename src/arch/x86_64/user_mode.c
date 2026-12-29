@@ -60,8 +60,34 @@ bool cpu_has_smep(void) { return smep_enabled; }
 bool cpu_has_smap(void) { return smap_enabled; }
 bool cpu_has_umip(void) { return umip_enabled; }
 
+/*
+ * CR4 BITS THE FIRMWARE MAY LEAVE ON (K876). Kovalen sets the CR4 bits it
+ * uses and keeps the rest as the boot loader handed them over - but some
+ * it does not use must be OFF, or a program gets powers nobody gave it:
+ *   FSGSBASE  wrgsbase in ring 3 could set GS to a kernel-looking address,
+ *             and interrupt_paranoid takes such a GS for the kernel's -
+ *             an NMI would then run on the program's GS
+ *   PCE       rdpmc in ring 3: the performance counters, a timing side
+ *             channel (Kovalen programs none)
+ *   PKE, PKS  protection keys: wrpkru in ring 3 changes access the page
+ *             tables don't know of; PKS is the kernel's version (its key
+ *             register is never set up here)
+ *   CET       control-flow enforcement, set up by nothing in Kovalen
+ * (CR4 is a control register, not an MSR: the MSR rule doesn't apply.)
+ */
+#define CR4_UNUSED (CR4_FSGSBASE | CR4_PCE | CR4_PKE | CR4_PKS | CR4_CET)
+
+void user_mode_drop_unused_cr4(void)
+{
+    uint64_t cr4 = read_cr4();
+    if (cr4 & CR4_UNUSED)
+        write_cr4(cr4 & ~CR4_UNUSED);
+    this_cpu()->cr4 = read_cr4();
+}
+
 static void protections_setup(void)
 {
+    user_mode_drop_unused_cr4();
     uint32_t eax, ebx, ecx, edx;
     cpuid(0, &eax, &ebx, &ecx, &edx);
     if (eax < 7)
@@ -120,6 +146,7 @@ void user_mode_init_cpu(void)
      * clean FPU image, XCR0, and whether SMEP/SMAP/UMIP are in use (every
      * CPU of a machine has the same features). */
     fpu_init_cpu();
+    user_mode_drop_unused_cr4();
     uint64_t cr4 = read_cr4();
     if (smep_enabled)
         cr4 |= CR4_SMEP;

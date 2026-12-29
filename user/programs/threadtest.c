@@ -7,6 +7,8 @@
  *   threadtest           all the checks below, then "threadtest: ok"
  *   threadtest many N    create and join N threads, 32 at a time
  *   threadtest pthreadcalls   only the checks of the calls below
+ *   threadtest requeuebucket  one sleeper hopped through scrambled words,
+ *                        some hops within one bucket
  *   threadtest futexmany  many futexes at once in the shared buckets of
  *                        the kernel's futex table (K363): every wake
  *                        reaches only its own futex's sleepers, and as
@@ -23,6 +25,9 @@
  *                        unmapped while the joiner sleeps on it: the
  *                        joiner's futex is named by the object, and the
  *                        wake still reaches it (K464)
+ *   threadtest clearidstranger the word's shared object freed before the
+ *                        thread ends: a sleeper on a new object at the
+ *                        same place is not woken by its end (K868)
  *
  * Also the calls C libraries build pthreads on: THREAD_CREATE_EX and
  * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE,
@@ -1082,6 +1087,91 @@ static int mode_clearidshared(void)
     return failures != 0;
 }
 
+/*
+ * K868: a thread's clear-ID word was in shared memory object X, which is
+ * then unmapped and freed (its last handle closed) before the thread
+ * ends. The kernel remembers X's futex name; a new object Y made right
+ * after may get X's very address in the kernel's heap. A sleeper on Y at
+ * the same offset is a stranger to the thread: its end must not wake it.
+ * (Before, the name was only X's address and the offset, and the wake
+ * reached the stranger once.) X's old user address is mapped over with
+ * private memory at once, so the wake by address can't reach Y either.
+ * Several rounds, as the heap may not hand X's place to Y every time;
+ * the stranger waits 1.5 s and must time out every round.
+ */
+static volatile uint32_t *stranger_word;
+static volatile int64_t stranger_result;
+
+static int stranger_sleeper(void *argument)
+{
+    (void)argument;
+    stranger_result = syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)(uintptr_t)stranger_word,
+                               1, 1500000000ull, 0);
+    return 0;
+}
+
+static int mode_clearidstranger(void)
+{
+    int woken = 0, rounds = 0;
+    for (int round = 0; round < 8; round++) {
+        int error = 0;
+        int x = shm_create(4096);
+        uint8_t *x_page = x >= 0 ? shm_map(x, MAP_READ | MAP_WRITE, &error) : NULL;
+        void *stack = malloc(RAW_STACK);
+        CHECK(x_page != NULL && stack != NULL);
+        if (x_page == NULL || stack == NULL)
+            return 1;
+        volatile uint32_t *x_word = (volatile uint32_t *)(x_page + 64);
+        *x_word = 1;
+        static struct raw_start s;
+        memset(&s, 0, sizeof s);
+        struct thread_create r = {
+            .entry = (uint64_t)(uintptr_t)raw_entry, .argument = (uint64_t)(uintptr_t)&s,
+            .stack_top = ((uint64_t)(uintptr_t)stack + RAW_STACK) & ~15ull,
+            .clear_id = (uint64_t)(uintptr_t)x_word,
+        };
+        CHECK(syscall2(SYS_THREAD, THREAD_CREATE_EX, &r) > 0);
+        /* X goes: unmapped, its address taken by private memory, its
+         * handle closed - nothing holds it any more. */
+        CHECK(memory_unmap(x_page) == 0);
+        uint8_t *cover = memory_map_ex(x_page, 4096, MEMORY_READ | MEMORY_WRITE,
+                                       MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_FIXED, -1, 0,
+                                       &error);
+        CHECK(cover == x_page);
+        CHECK(handle_close(x) == 0);
+        /* Y, made at once, and a stranger asleep on it at the same offset. */
+        int y = shm_create(4096);
+        uint8_t *y_page = y >= 0 ? shm_map(y, MAP_READ | MAP_WRITE, &error) : NULL;
+        CHECK(y_page != NULL);
+        if (y_page == NULL)
+            return 1;
+        stranger_word = (volatile uint32_t *)(y_page + 64);
+        *stranger_word = 1;
+        stranger_result = 1;
+        thread_t sleeper;
+        CHECK(thread_create(&sleeper, stranger_sleeper, NULL) == 0);
+        let_them_sleep();
+        raw_release(&s);                    /* the thread ends: its clear-ID wake */
+        CHECK(thread_join(sleeper, NULL) == 0);
+        rounds++;
+        if (stranger_result == 0)
+            woken++;
+        else
+            CHECK(stranger_result == -ETIMEDOUT);
+        struct process_entry e;
+        for (int i = 0; i < 500 && !(find_entry(getpid(), &e) && e.threads == 1); i++)
+            sleep_ms(10);
+        free(stack);
+        CHECK(memory_unmap(cover) == 0);
+        CHECK(memory_unmap(y_page) == 0);
+        CHECK(handle_close(y) == 0);
+    }
+    CHECK(woken == 0);
+    printf("threadtest clearidstranger: %d rounds, the stranger woken in %d, %d failure(s)\n",
+           rounds, woken, failures);
+    return failures != 0;
+}
+
 static int mode_clearid(void)
 {
     static const char *const names[] = { "normal", "unmapped", "read-only" };
@@ -1234,6 +1324,71 @@ static void check_futex_requeue_onto_itself(void)
         CHECK(thread_join(t[i], &code) == 0 && code == 0);
     }
     CHECK(rq_woken == 2);
+}
+
+/* ------------------------- requeues within one bucket (outside review) -- */
+/*
+ * One sleeper hopped by FUTEX_REQUEUE through RB_HOPS words picked in a
+ * scrambled order from RB_WORDS. Neighbouring words never share a bucket
+ * (Fibonacci hashing spreads them), but words picked at random do about
+ * once in 256 hops, so among 4095 some hop is within one bucket (the
+ * kernel test checks the counts: a move that did not cross). Such a move
+ * takes one lock and puts the waiter at the back of the list it is
+ * walking. Each hop must move exactly it; the last word's wake must wake
+ * it once, and nobody may be left on any word.
+ */
+#define RB_WORDS 4096
+static uint32_t rb_words[RB_WORDS];
+static int rb_result = 99;
+
+static int rb_sleeper(void *argument)
+{
+    (void)argument;
+    rb_result = (int)syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&rb_words[0], 0,
+                              60000000000ull, 0);
+    return 0;
+}
+
+static int mode_requeuebucket(void)
+{
+    thread_t t;
+    CHECK(thread_create(&t, rb_sleeper, NULL) == 0);
+    /* Until it sleeps: a move of nobody returns 0. */
+    for (int i = 0; i < 2000; i++) {
+        long r = syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rb_words[0], 0 | (1ull << 32),
+                          (uint64_t)&rb_words[0], 0);
+        if (r == 1)
+            break;
+        sleep_ms(1);
+    }
+    uint32_t at = 0, x = 0x2545f491u;
+    for (int hop = 0; hop < RB_WORDS - 1; hop++) {
+        uint32_t next;
+        do {                            /* xorshift: a scrambled next word */
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            next = x % RB_WORDS;
+        } while (next == at);
+        long r = syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rb_words[at], 0 | (1ull << 32),
+                          (uint64_t)&rb_words[next], 0);
+        if (r != 1) {
+            printf("threadtest requeuebucket: hop %d (%u -> %u) moved %ld\n", hop, at, next, r);
+            failures++;
+            break;
+        }
+        at = next;
+    }
+    CHECK(futex_wake(&rb_words[at], UINT32_MAX) == 1);
+    int code = -1;
+    CHECK(thread_join(t, &code) == 0 && code == 0);
+    CHECK(rb_result == 0);
+    for (int i = 0; i < RB_WORDS; i++)
+        if (futex_wake(&rb_words[i], UINT32_MAX) != 0) {
+            printf("threadtest requeuebucket: someone left on word %d\n", i);
+            failures++;
+            break;
+        }
+    printf("threadtest requeuebucket: %d failure(s)\n", failures);
+    return failures == 0 ? 0 : 1;
 }
 
 /* ------------------------------------- many futexes at once (K363) -- */
@@ -1516,10 +1671,14 @@ int main(int argc, char **argv)
     }
     if (strcmp(mode, "futexmany") == 0)
         return mode_futexmany();
+    if (strcmp(mode, "requeuebucket") == 0)
+        return mode_requeuebucket();
     if (strcmp(mode, "clearid") == 0)
         return mode_clearid();
     if (strcmp(mode, "clearidshared") == 0)
         return mode_clearidshared();
+    if (strcmp(mode, "clearidstranger") == 0)
+        return mode_clearidstranger();
     if (strcmp(mode, "requeuestorm") == 0)
         return mode_requeuestorm((uint64_t)parse_or(argc > 2 ? argv[2] : NULL, 1000));
     if (strcmp(mode, "many") == 0)

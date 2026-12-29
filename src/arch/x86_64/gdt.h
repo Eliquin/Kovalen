@@ -42,6 +42,14 @@ struct cpu;
  * (no memory allocator exists yet). */
 void gdt_init(void);
 
+/* Once vmm_alloc works: the boot CPU's emergency stacks (and its second
+ * NMI stack) move to ones behind guard pages, as the other CPUs' are
+ * (K876). On no memory it keeps the image's, and the log says so. */
+void gdt_guard_boot_stacks(void);
+
+/* One emergency stack (IST_STACK_SIZE) behind a guard page, or NULL. */
+uint8_t *gdt_alloc_ist_stack(void);
+
 /*
  * Any CPU: build and load `c`'s own GDT and TSS. ist_tops[i] is the top of
  * the emergency stack for IST slot i + 1 (double fault, NMI, machine

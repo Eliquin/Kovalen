@@ -16,6 +16,9 @@
 #   stall-network        contained (its work in a worker): the boot stops
 #                        waiting at the deadline, the stage is recorded as
 #                        "did not finish", the boot goes on, login screen
+#   stall-storage        contained, the storage stage stalled: it fails
+#                        late, and the network stage after it does NOT
+#                        stall too (the outside audit of src/boot)
 #   stall-ahci           one contained WORKER stalled (bootstage.stall=ahci,
 #                        an AHCI controller and an NVMe disk attached): the
 #                        boot stops waiting for it at its deadline, the NVMe
@@ -56,6 +59,7 @@ CASES=(
 "stall-network    |dev    |boot:Boot stage: network had a problem - did not finish within its deadline of 10000 ms|Boot stage: its worker stalls"
 "stall-ahci       |dev    |boot:Boot stage: storage: worker 'ahci' finished late|Boot stage: storage had a problem - did not finish within its deadline of 30000 ms (ahci) && SSD at && its worker 'ahci' did not finish within its deadline of 30000 ms"
 "stall-net0       |dev    |boot:Boot stage: network: worker 'net0|Boot stage: network had a problem - did not finish within its deadline of 10000 ms (net0 && eth1, MAC 52:54:00:12:34:57 && eth0, MAC 52:54:00:12:34:56"
+"stall-storage    |dev    |boot:Boot stage: storage had a problem - did not finish within its deadline of 30000 ms|NOT Boot stage: network had a problem && NOT (bootstage.stall): network"
 "stall-devices    |dev    |boot:Watchdog: boot stage 'devices' late|over its deadline of 10000 ms"
 "hang-security    |dev    |rescue:boot stage 'security' did not finish in|The rescue console opens; no services start"
 "hang-devices     |dev    |crash:boot stage 'devices' did not finish in"
@@ -74,6 +78,7 @@ prepare() {
     stall-network)    option "$s" bootstage.stall=network ;;
     stall-ahci)       option "$s" bootstage.stall=ahci ;;
     stall-net0)       option "$s" bootstage.stall=net0 ;;
+    stall-storage)    option "$s" bootstage.stall=storage ;;
     stall-devices)    option "$s" bootstage.stall=devices ;;
     hang-security)    option "$s" "bootstage.stall=security bootstage.hang=act" ;;
     hang-devices)     option "$s" "bootstage.stall=devices bootstage.hang=act" ;;

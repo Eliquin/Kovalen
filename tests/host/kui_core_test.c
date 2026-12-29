@@ -5461,10 +5461,11 @@ static void test_window_asks(void)
 
     /* the pointer's shape an element asks for; an unknown one is the toolkit's */
     kui_ui *ui = new_ui();
-    kui_begin(ui, 300, 120);
+    kui_begin(ui, 300, 200);
     kui_column(ui, KUI_KEY("col")) {
         kui_button(ui, "Painted field", KUI_KEY("b"), .msg = 1, .cursor = KUI_CURSOR_TEXT);
         kui_button(ui, "Odd", KUI_KEY("odd"), .msg = 2, .cursor = 200);
+        kui_button(ui, "Film", KUI_KEY("film"), .msg = 3, .cursor = KUI_CURSOR_NONE);
     }
     CHECK(kui_end(ui) == 0, "cursor frame");
     struct gfx_rect b = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("b")));
@@ -5473,6 +5474,11 @@ static void test_window_asks(void)
     struct gfx_rect o = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("odd")));
     pointer(ui, KUI_EV_POINTER_MOVE, o.x + 4, o.y + 4);
     CHECK(kui_cursor(ui) == KUI_CURSOR_ARROW, "an unknown shape: the arrow");
+    /* 1.2's hidden pointer is a known shape (it was taken for an unknown
+     * one until December 2026: a playing film's pointer never hid) */
+    struct gfx_rect fl = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("film")));
+    pointer(ui, KUI_EV_POINTER_MOVE, fl.x + 4, fl.y + 4);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_NONE, "no pointer over the film: %d", (int)kui_cursor(ui));
     kui_destroy(ui);
 }
 

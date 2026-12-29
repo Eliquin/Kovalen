@@ -33,6 +33,22 @@ struct efi_secure_boot {
  * yet; it switches page tables for the moment of the call. */
 enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out);
 
+/*
+ * What the firmware answered, as efi_read_secure_boot got it: each
+ * GetVariable's status (an EFI status, or EFI_CALL_FAULTED), the size it
+ * reported and the variable's first byte; and where it faulted, if it
+ * did. efi_secure_boot_decode turns that into *out - pure, so every case
+ * is tested without a firmware (K882).
+ */
+struct efi_secure_boot_answers {
+    uint64_t secure_boot_status, setup_status, mok_status;
+    uint64_t secure_boot_size, setup_size, mok_size;
+    uint8_t  secure_boot, setup_mode, mok_state;
+    uint64_t fault_vector, fault_rip;
+};
+enum secure_boot_state efi_secure_boot_decode(const struct efi_secure_boot_answers *answers,
+                                              struct efi_secure_boot *out);
+
 struct boot_efi_region;
 struct boot_info;
 

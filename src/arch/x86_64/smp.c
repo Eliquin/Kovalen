@@ -62,6 +62,7 @@
 #include "arch/x86_64/tlb.h"
 #include "arch/x86_64/tsc.h"
 #include "arch/x86_64/user_mode.h"
+#include "arch/x86_64/fpu.h"
 #include "sched/thread.h"
 #include "sched/preempt.h"
 #include "sync/mutex.h"
@@ -69,6 +70,7 @@
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "lib/panic.h"
+#include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/bits.h"
@@ -202,6 +204,16 @@ void ap_main(struct cpu *c)
      * read the clock before. */
     tsc_sync_ap(c);
 
+    /* Can it use what the boot CPU chose for the FPU? A CPU that can't
+     * (another core type, a mixed machine) would fault on XSETBV or save
+     * state in a form the others can't read: it stops here, and the boot
+     * goes on without it, saying why. */
+    const char *fpu_problem = fpu_check_this_cpu();
+    if (fpu_problem != NULL) {
+        __atomic_store_n(&c->start_refused, fpu_problem, __ATOMIC_RELEASE);
+        cpu_halt_forever();
+    }
+
     /* FPU, SMEP/SMAP/UMIP, the syscall MSRs - only now: the CPUs are
      * parked early in the boot, long before the boot CPU's
      * user_mode_init() decides which protections the machine has. Done
@@ -214,9 +226,10 @@ void ap_main(struct cpu *c)
 }
 
 /* Memory for one more CPU: its struct, its start-up stack (which becomes
- * its idle thread's stack) and its three emergency stacks, each behind a
- * guard page (vmm_alloc). Nothing is freed on failure: a CPU we can't set
- * up is simply not used, and the memory is a few pages. */
+ * its idle thread's stack), its three emergency stacks and its second NMI
+ * stack, each behind a guard page (vmm_alloc). Nothing is freed on
+ * failure: a CPU we can't set up is simply not used, and the memory is a
+ * few pages. */
 static struct cpu *prepare_cpu(uint32_t index, uint32_t apic_id)
 {
     size_t struct_pages = (sizeof(struct cpu) + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -232,11 +245,15 @@ static struct cpu *prepare_cpu(uint32_t index, uint32_t apic_id)
         return NULL;
     c->boot_stack_top = (uint64_t)(c->boot_stack + c->boot_stack_pages * PAGE_SIZE);
     for (int i = 0; i < 3; i++) {
-        uint8_t *ist = vmm_alloc(IST_STACK_SIZE / PAGE_SIZE, VMM_WRITE);
+        uint8_t *ist = gdt_alloc_ist_stack();
         if (ist == NULL)
             return NULL;
         c->ist_tops[i] = (uint64_t)(ist + IST_STACK_SIZE);
     }
+    uint8_t *nested = gdt_alloc_ist_stack();    /* the second NMI stack */
+    if (nested == NULL)
+        return NULL;
+    c->nmi_nested_top = (uint64_t)(nested + IST_STACK_SIZE);
     return c;
 }
 
@@ -345,7 +362,8 @@ uint32_t smp_start_others(const char **problem)
     for (;;) {
         bool waiting = false;
         for (uint32_t i = 1; i < MAX_CPUS && !waiting; i++)
-            waiting = released[i] && !__atomic_load_n(&cpu_at(i)->online, __ATOMIC_ACQUIRE);
+            waiting = released[i] && !__atomic_load_n(&cpu_at(i)->online, __ATOMIC_ACQUIRE) &&
+                      __atomic_load_n(&cpu_at(i)->start_refused, __ATOMIC_ACQUIRE) == NULL;
         if (!waiting || timer_uptime_ms() >= deadline)
             break;
         thread_sleep_ms(1);
@@ -355,9 +373,14 @@ uint32_t smp_start_others(const char **problem)
         if (!released[i])
             continue;
         struct cpu *c = cpu_at(i);
+        const char *refused = __atomic_load_n(&c->start_refused, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&c->online, __ATOMIC_ACQUIRE)) {
             online++;
             timer_cpu_events_log(c->index);
+        } else if (refused != NULL) {
+            klog_warn("SMP: processor %u (APIC %u) is not used: %s", c->index, c->apic_id,
+                      refused);
+            *problem = "a processor could not use the boot processor's FPU settings";
         } else {
             *problem = "a processor did not come online in time";
         }
@@ -387,12 +410,12 @@ void smp_cpu_online(struct cpu *c)
 
 /* ------------------------------------------------------ the IPI vectors -- */
 
-void smp_kick(uint32_t index)
+bool smp_kick(uint32_t index)
 {
     struct cpu *c = cpu_at(index);
     if (c == NULL || !c->online || index == this_cpu_index())
-        return;
-    lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
+        return true;
+    return lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
 }
 
 void smp_timer_interrupt(const struct interrupt_frame *frame)
@@ -508,8 +531,13 @@ static void post_and_wait(uint64_t targets)
 {
     __atomic_store_n(&smp_requests_pending, targets, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < MAX_CPUS; i++) {
-        if (targets & (1ull << i))
-            lapic_send_ipi(cpu_at(i)->apic_id, VECTOR_TLB_SHOOTDOWN);
+        /* Not sent (this CPU's APIC never finished its last IPI, K876):
+         * no answer can come, and waiting would only end in the panic
+         * below naming the wrong cause. */
+        if ((targets & (1ull << i)) &&
+            !lapic_send_ipi(cpu_at(i)->apic_id, VECTOR_TLB_SHOOTDOWN) && !panic_in_progress())
+            panic("TLB shootdown: this CPU's local APIC never finished sending its last "
+                  "interrupt (CPU %u not asked)", i);
     }
     uint64_t spins = 0;
     uint64_t pending;

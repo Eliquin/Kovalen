@@ -466,3 +466,263 @@ Cost (tools/bench_ab.sh, 5 alternated boots, mm_compressed and mm_fault): 2 bett
 | 9 Header comments misplaced | true | fixed |
 
 After the fixes: mm tests 132/132 twice on 1 CPU; compressed, cold, reclaim and camera race 40/40 twice on 4 CPUs.
+
+## Helium-848 merged; the outside reviews of src/arch and src/sync (29 December 2026)
+
+Helium-848 (wip/audit-arch at 8a8395a) went to `Development` after the
+kernel parts passed on it: plain 1759/1759, IOMMU 724/724, no-AML
+311/311, C# 20/20 (every other part had passed on d45713c). The owner
+got the signed release ISO of 13e46ee (sbverify: signature OK).
+
+### Outside review of src/arch (K878)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 interrupt_common and the paranoid path call C without realigning RSP | wrong | in 64-bit mode the CPU aligns RSP to 16 before the frame (SDM vol. 3, 6.14.2); every entry pushes 22 qwords. Now asserted in interrupt_handler, frame size checked statically |
+| 2 Every CPU applies the boot CPU's XCR0 without checking it can | true | fpu_check_this_cpu before each further CPU's FPU set-up; a CPU that can't is left out, the log says why; test on the pure rule; mutations caught |
+| Qualification campaign (interrupt storms, CPU start, TLB under pressure, TSC, FPU across migration) | agreed | K880 |
+| "i5-10500H" | not checked | the owner's machine is the Legion 5 15IMH6 |
+
+### Outside review of src/sync (K879)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 rwsem's reader count has no overflow guard | true but harmless | bounded by THREADS_MAX_TOTAL; checked now (KASSERT in add_reader_locked; no test can reach it) |
+| 2 Futex requeue lifecycle needs more tests | partly true | timeout after requeue, requeue onto itself and the cross-CPU storm existed; added: a requeued sleeper interrupted by a signal, and requeues within one bucket (13 and 22 of 4095 hops stayed in their bucket on 1 and 4 CPUs); mutation caught |
+| 3 The watchdog's multi-CPU timeout calls a suspected stall a deadlock | true | "likely deadlock" for the timeout and spin-count cases; one-CPU and same-CPU stay "deadlock"; test checks each; mutation caught |
+| 4 More failure injection | agreed | K880 |
+
+Tests: the chosen kernel tests (fpu, spinlock, rwsem, futex, signaltest,
+requeue, smp, cpu, interrupt, nmi) 111/111 on 1 CPU and 111/111 on 4.
+
+## Audit 4: src/boot and kernel.c, round 1 (29 December 2026)
+
+Four fresh reviews (code only, no project notes): verified boot and
+policy; stages and kernel.c; boot-loader data as hostile input; speed
+and a headless server. Each claim checked against the code.
+
+### Boot-loader data (review 3)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 The early-fault screen skips every framebuffer check and draws to a mode the boot refused | true | one rule, boot_framebuffer_problem; the early report refuses a refused mode; test |
+| 2 A huge memory map count spins for ever | true | entries past the table counted, not walked |
+| 3 NULL entries and unbounded strlcpy of the command line | true, low | NULL map entries skipped; the command line read only as far as fits |
+| 4 Framebuffer checked against 2^52, not the processor's limit; not against the map | true | the processor's limit now; the map's types: K882 |
+| 5 RSDP/SMBIOS/EFI table not checked against the limit | true, low | K882 |
+| 6 Modules not checked against map types | true, low | K882 |
+| 7 Control characters of the command line reach the console | true | turned into spaces when copied |
+| 8 Overlapping map entries panic in pmm | true (safe) | K882 |
+
+### Verified boot and policy (review 1)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 The kernel splits words on spaces, initk on tabs too: a release filter bypass | true (needs the command line: Secure Boot off) | control characters become spaces; test |
+| 2 Release filters only service.securityk=off | true | every service.NAME=off on release; dev keeps them; test |
+| 3 Secure Boot off: the whole set can be replaced; no anti-rollback | true (design) | K885 |
+| 4 GetVariable decoding untested | true | K882 |
+| 5 Leaving out a bad file is not KTESTed | true (secureboot-test.sh covers it end to end) | K882 |
+| 6 The policy test checks 6 of 9 words | true | all nine now |
+| 7 secure_boot_unknown test passes a case for another reason | true | K882 |
+
+### Stages and kernel.c (review 2)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 The recoverable stages are never failed by real errors; a failed IOMMU lockdown only warned | true | the lockdown's failure fails the security stage; no test (K882) |
+| 2 contained_stall_ms is never reset | true (test option) | only its own stage; boot-stage-test stall-storage |
+| 3 hang_acted set after the unlock: services and rescue together | true | set under the lock |
+| 4 No hang guard before the scheduler | true (design) | K882 |
+| 5 A hung optional stage panics a release build | true (design) | K882 |
+| 6 current written plainly | true, harmless | release store |
+| 7 options_read published first | true, harmless today | set last, release |
+| 8 Report mixes snapshot and live | true, cosmetic | K882 |
+| 9-11 Test gaps | true | K882 |
+
+### Speed and server (review 4)
+
+Recorded as K883 (speed, to be measured on the Legion before changing)
+and K884 (headless server, part of K869). Its "works without a display"
+findings were checked and are true.
+
+Tests: the boot kernel tests (cmdline, graphics mode, boot_*, policy,
+verified, iommu, spinlock, signaltest) 87/87 on 4 CPUs and 87/87 on 1;
+boot-stage cases stages-clean, stall-network, stall-ahci, stall-storage
+(new), hang-security, hang-devices: all passed. Mutations, each caught:
+pitch*height unchecked; control characters kept; only securityk
+filtered; the stall applied to every contained stage (stall-storage
+failed with the network stage's stall, as before the fix).
+
+### Fresh review of the audit 4 fixes (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| Claims 1, 3-7 correct; no window left in the stage race; no deadlock | true | - |
+| 1 The map walk is not bounded when the entries past the array are NULL or refused | true | the walk itself capped at BOOT_MEMMAP_WALK_MAX (8192); entries == NULL refused |
+| 2 Devices on a failed or non-translating unit are skipped by the lockdown, uncounted | partly wrong | a failed unit stops its devices (unit_fail, fail closed); translating is never set back to false; a unit that never translated is reported at the start - fail closed for it is an owner question (K882) |
+| 3 An RMRR device whose domain fails now sends every boot to rescue | true (a choice) | owner question (K882) |
+| 4 Stale comment | true | fixed |
+| 5 Early screen checked against 2^52 before the CPU's limit is known | true, harmless | stated |
+
+After the fixes: boot, cmdline, graphics mode and iommu tests 74/74 on 4 CPUs.
+
+## Audit 5: src/lib, round 1 (29 December 2026)
+
+Four fresh reviews (crypto; the random generator; strings and
+formatting; logging, panic and the parsers), none of which had read the
+plan. Each claim checked against the code. Fixed: K886; open: K887.
+
+### Crypto (review 1)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No correctness bug in AES, XTS, SHA-1/256, HMAC, PBKDF2, BLAKE2b, ChaCha20 | true as far as read | - |
+| 1 aes_xts_init doesn't refuse equal key halves (IEEE 1619) | true, harmless | the one caller (crypt.c) uses a random 512-bit key; K887 |
+| 2 No ciphertext stealing | true, harmless | refused cleanly (units are multiples of 16) |
+| 3 PBKDF2 takes 0 iterations, and an output size wrapping the block counter | true, harmless | every caller bounds both (crypt, accountk, WPA's 4096); K887 |
+| 4 SHA working variables and AES planes not wiped | true, low | K887 |
+| 5 memcmp on key material | true, harmless | a test-only path |
+| Gaps: SHA at the padding edges, CRC-32C check value, XTS vectors 11-14 | true | first two added (sha256_padding_edges, crc32c_check_value); XTS 11-14 in K887 |
+
+### Random generator (review 2)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 READY counts credit since boot, not entropy in one reseed (catastrophic reseed) | true | fixed: a new key before READY only from a pool with 256 credited bits; READY from that reseed (random_becomes_ready_only_from_one_full_reseed) |
+| 2 The jitter's stuck test passes period-two patterns | true | fixed: a delta equal to the one before last earns nothing |
+| 3 A counted saved seed can be forged by whoever writes the disk offline | true, inherent | K887 |
+| 4 Stack canary on the boot TSC alone without RDRAND | true, low (the Legion has RDRAND) | K887 |
+| 5 Every random_bytes takes the global lock and rehashes the events | true (speed) | K887 |
+
+### Strings and formatting (review 3)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No high or medium bug; kprintf locking deadlock-free | true as far as read | - |
+| 1 The line editor accepts invalid UTF-8 | true, low | K887 |
+| 2 format.c's comment: an unknown letter consumes nothing, so %n shifts every later argument | true | fixed: %n's pointer consumed, never written (ksnprintf_takes_n_off_the_list_and_never_writes_it); comment corrected |
+| 3 utf16_to_utf8 leaves its output part-written on false | true, harmless today | fixed: an empty string (utf16_to_utf8_that_does_not_fit_leaves_an_empty_string) |
+| 4 path_join checks no names | true, by design | stated in K887 |
+
+### Logging, panic and parsers (review 4)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| dns.c, elf_symbols.c, log_chain.c sound against hostile input; panic path's locking sound | true as far as read | - |
+| 1 One line logged during klog_entries hides most of the ring | true | fixed: an entry logged after the snapshot waits for the next read (klog_entries_keep_the_ring_when_a_line_lands_mid_read) |
+| 2 A crash inside a crash halts with no end marker and no test exit | true, low | K887 (needs a bounded wait so a second CPU's panic can't cut the owner's report) |
+| 3 A torn slot rendered without a bound on the crash path | true, low | K887 |
+| 4 Stream order may differ from sequence order | true, harmless | lines never torn; K887 |
+| 5 The klog_line benchmark overwrites the log and measures the console | true | K887 |
+| 6 The software-AES benchmark turns AES-NI off kernel-wide | true, harmless | K887 |
+| 7 Stale symbol-lookup benchmark comment | true | fixed |
+
+Tests: random, devfs and klog tests 47/47 on 4 CPUs and 47/47 on 1;
+kprintf, unicode, sha1/sha256, crc32c and aes_xts tests 18/18 on 4 and
+on 1.
+Mutations, each caught: a fold keying a short pool; every counted seed
+reseeding; period-two jitter passing; a mid-read entry moving the order
+check; %n consuming nothing; utf16_to_utf8 leaving no terminator.
+
+Owner (29 December 2026, K882): devices behind an IOMMU unit that never
+switched on are reported and the boot goes on (unchanged code).
+
+### Fresh review of the audit 5 fixes (29 December 2026)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| No path gives secure bytes before a full 256-bit reseed; READY always reachable; locking sound; jitter, klog, %n, UTF-16 changes correct | true as far as read | - |
+| 1 random_init still reseeds a short pool, throwing a short boot's CPU and jitter credit away | true | fixed: reseeds only with 256 bits in the pool; the boot log's figure is the pool's while not ready. Boot-only: no KTEST can rerun random_init (stated) |
+| 2 HWINFO, login and Settings show credit since boot, not what READY needs | true | fixed: random_stats.pool_bits; HWINFO's credited_bits is the pool's (plus pending input) while not ready; hwinfo.h comment corrected |
+| 3 The new KTEST leaves the generator not ready if a check fails | true | fixed: values recorded, state restored, then checked |
+| 4 The KTEST doesn't cover reseed_locked's condition, maybe_reseed or random_init | true | the fold and seed guards are covered (mutations caught); the rest is recorded in K887 |
+| 5 Restore keeps READY from known test seeds | true, test-only | as the stress test does already; recorded |
+
+After: random, urandom, devfs, hwinfo and seed tests 49/49 on 4 CPUs and
+on 1; the boot reached READY from timing jitter with the period-two rule.
+
+## Audit 6: src/abi, round 1 (29 December 2026)
+
+Four fresh reviews (layouts and leaks; handler validation; the stability
+machinery; errors and agents). Fixed: K888; open: K889.
+
+### Layouts and leaks (review 1)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| F1 FAT readdir leaks hidden home names through file_entry.name's tail | true | fixed (name cleared per entry; vfs private loop clears too); test |
+| F2 agent_spawn uses raw pointers, no size assertion | true, low | K889 |
+| F3 many system-only structs without size checks; net_svc_handshake's 4-byte hole | true; the hole doesn't leak (zeroed) | K889 |
+| F4 bytes after '\0' relayed (DNS domain from netk, zone name from root) | true, harmless (not kernel memory) | K889 |
+
+### Handler validation (review 2)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 TERMINAL_INPUT_KEYS drops keys past a full input, reports all taken | true | fixed; test |
+| 2 SYS_LOGIN cuts its op to 32 bits | true | fixed; abiprobe row |
+| 3 CLOCK_OP_SET_ZONE accepts unknown flags | true (root) | fixed; test |
+| 4 FUTEX ignores stray compare / a5 | true | K889 (version 2: refusing could break v1 programs) |
+| 5 SECURITY_ALLOW cuts flags to 32 bits | true (root) | fixed; abiprobe row |
+| 6 SYS_FS_SYNC's argument undocumented | true | K889 |
+| 7 signal_stack.reserved never checked | true | K889 |
+| 8 unused arguments ignored in many calls | true | K889 (version 2) |
+| 9 error-code nits, LOG_WRITE copy, receive info copy, INIT_LOG C1 | true, low | K889 |
+
+### Stability machinery (review 3)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 nothing added since v1.lock is protected | true | fixed: v1.1.lock, freeze-additions, release check |
+| 2 hex #defines never captured | true (`is_integer_expression('0x7FFu')` was False) | fixed |
+| 3 string, multi-line, function-like macros skipped | true | fixed (hash; joined lines; samples) |
+| 4 field types not locked | true | fixed (type hash) |
+| 5 camera.h and kovalen.h's system headers outside the lock | true | camera.h added; the rest K889 |
+| 6 behaviour tests narrow | true | K889 |
+
+Every new host-test case fails with the old tool and passes with the new.
+
+### Errors and agents (review 4)
+
+| Claim | Verdict | Action |
+|---|---|---|
+| 1 a hard link turns a read grant into write access | true | fixed; test |
+| 2 a handle parked in a port queue survives revocation | true | fixed at receive; test |
+| 3 incoming network traffic not covered by grants | true | K889 (a design change to the firewall's agent rules) |
+| 4 escalation attempts refused without a record | true | K889 |
+| 5 EACCES doesn't name the rule; no agent field in logs | true | K889 |
+| 6 SECURITY_STATUS shows the default root password to all | true | K889 |
+| 7 nothing proves a person answered | true (design) | K889 |
+| 8 securityk's result not range-checked | true | K889 |
+| 9-13 versioning, lifetime, display filtering, budgets, errno notes | true, low | K889 |
+
+## Debt batch B: arch, sched, sync, mm (wip/debt50-b, 29 December 2026)
+
+Rows K872, K876 (in part), K868 (in part) and K843. Each fix was run with
+its test on 4 and 1 CPUs (QEMU), then taken out again to see the test
+fail ("mutation check"). Not on the Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K872 syscall at the top of user space | syscall_dispatch refuses a call whose return address is USER_SPACE_END | a_system_call_at_the_end_of_user_space_ends_only_its_program | yes |
+| K872 faulting iretq on the user's GS | one iretq into programs (iretq_to_user); GS swapped back, the fault becomes the program's | a_faulting_iretq_into_a_program_becomes_the_programs_fault (bad SS: QEMU lets an iretq to a non-canonical address through) | yes (kernel panic) |
+| K876 boot IST stacks unguarded | vmm_alloc stacks with guard pages, set up after vmm_init | every_cpus_emergency_stacks_have_guard_pages | yes |
+| K876 nested NMI reuses the IST stack | a second NMI stack per CPU, the TSS slot swapped while the first is in use | an_nmi_nested_after_a_fixed_up_fault_gets_a_stack_of_its_own || yes (CPU 0 locked up) |
+| K876 firmware's CR4 bits | FSGSBASE, PCE, PKE, PKS, CET cleared on every CPU | cr4_bits_kovalen_does_not_use_are_off_on_every_cpu | yes |
+| K876 xAPIC IPI written after its timeout | not written; lapic_send_ipi returns false, the shootdown panics with the reason | an_ipi_is_not_written_over_a_busy_icr | yes |
+| K876 stale MSI on a reused vector | a freed vector rests 100 ms | a_freed_vector_is_not_handed_straight_to_the_next_driver | yes |
+| K876 irq_register's check outside its lock | irq_try_register checks and claims under one hold | an_irq_line_is_exclusive_or_shared_never_both, two_drivers_asking_for_one_irq_line_at_once_never_both_get_it | yes, with the old check-then-claim's gap widened (437 of 4000 rounds both won); the bare gap is a few instructions and rarely lost on QEMU |
+| K876 context_switch.asm header | rewritten | - | - |
+| K868 futex_wake_name after reuse | futex keys carry the shared object's serial | a_clear_id_wake_never_reaches_a_stranger_on_a_reused_object | yes |
+| K868 IPIs with need_resched set | no interrupt when the flag was set already; sched_stats.kicks_saved | a_cpu_told_to_switch_is_not_interrupted_again_for_it | yes |
+| K843 batched unmap keeps empty tables | unlinked at the unmap, freed after the flush | vmm_a_batched_unmap_frees_the_tables_it_empties_at_the_flush, vmm_a_batch_full_of_emptied_tables_flushes_early_and_keeps_none | yes |
+
+### Debt batch B: the fresh review of wip/debt50-b (f02a632)
+
+| Claim | Verdict | Action | Test | Fails without the fix |
+|---|---|---|---|---|
+| 1 the NMI slot was put back and nmi_depth dropped before the pops and iretq: an NMI let in there landed on the first one's frame | true | the two NMI stacks take turns (no put-back); the asm drops nmi_depth; an NMI in nmi_exit_window..nmi_exit_window_end is a nested one | an_nmi_in_the_first_ones_exit_stays_off_its_frame | yes |
+| 2 a kick lost to a busy ICR left need_resched set, every later kick skipped | true | smp_kick returns the result; the CPU owes a kick (kick_owed) and the next kick sends it | a_kick_that_could_not_be_sent_is_sent_by_the_next | yes |
+| 3 a nested NMI is only counted, a second real one lost | true, by design | written down (idt.c, PLAN.md K876) | - | - |
+| 4 irq_unregister masks a line irq_register never unmasked | true, harmless | documented: drivers unmask; with no handler masked is the safe state | - | - |

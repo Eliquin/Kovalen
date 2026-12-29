@@ -172,7 +172,11 @@
  * says how much of the structure the kernel filled in). */
 #define AGENT_INFO_VERSION   1u
 #define AGENT_GRANT_VERSION  1u
-#define AGENT_RECORD_VERSION 1u
+/* Version 2 (K889): the record says which rule decided as a code too
+ * (`rule`, AGENT_RULE_*), in the last 4 bytes that were detail's; the
+ * size stays 256 and detail stays '\0'-ended within its 60 bytes, so a
+ * version 1 reader still reads a whole string there. */
+#define AGENT_RECORD_VERSION 2u
 
 /* An agent's state. */
 #define AGENT_STATE_ACTIVE   1u         /* its programs run (or may be started) */
@@ -295,9 +299,56 @@ struct agent_record {
     uint32_t approval;          /* AGENT_APPROVAL_*                             */
     uint32_t grant;             /* the grant it was about (0: none)             */
     char     target[128];       /* the path, the address, the call; '\0'-ended  */
-    char     detail[64];        /* which rule decided, in words                 */
+    char     detail[60];        /* which rule decided, in words                 */
+    uint32_t rule;              /* version 2: which rule decided (AGENT_RULE_*);
+                                   0 for what no rule decided (a grant given) */
 };
 _Static_assert(sizeof(struct agent_record) == 256, "struct agent_record is ABI");
+_Static_assert(__builtin_offsetof(struct agent_record, rule) == 252,
+               "rule takes detail's last 4 bytes of version 1");
+
+/* `rule`: which rule decided a refusal (or a closing), as a code a
+ * program can act on without reading the words (docs/AI.md 3.1). New
+ * codes are only ever added. */
+#define AGENT_RULE_NONE             0u  /* nothing refused                       */
+#define AGENT_RULE_REMOVED          1u  /* the agent is gone (removed)           */
+#define AGENT_RULE_FOLDER_OUTSIDE   2u  /* outside its folder grants             */
+#define AGENT_RULE_FOLDER_READ_ONLY 3u  /* its grant there is read-only          */
+#define AGENT_RULE_NET_NO_GRANT     4u  /* no network grant (nor rule) at all    */
+#define AGENT_RULE_NET_NOT_COVERED  5u  /* no grant or root's rule covers the peer */
+#define AGENT_RULE_NET_BLOCK_RULE   6u  /* a block rule of root's                */
+#define AGENT_RULE_NET_INCOMING     7u  /* an incoming peer no grant covers      */
+#define AGENT_RULE_CALL_NOT_IN_LOT  8u  /* a call outside an agent's lot         */
+#define AGENT_RULE_CONSOLE          9u  /* the console or a terminal: the person's */
+#define AGENT_RULE_HANDLE_NOT_COVERED 10u /* a received handle no grant covers   */
+#define AGENT_RULE_HANDLE_KIND      11u /* a received handle of a kind agents never hold */
+#define AGENT_RULE_NOT_AN_AGENTS    12u /* an agent tried to make, change, start or
+                                           answer for agents (itself included)  */
+#define AGENT_RULE_OTHER_PROGRAM    13u /* a signal, priority or end for a program
+                                           that is not the same agent's        */
+#define AGENT_RULE_GRANT_GONE       14u /* closed: no grant covers it any more   */
+
+static inline const char *agent_rule_name(uint32_t rule)
+{
+    switch (rule) {
+    case AGENT_RULE_NONE:               return "none";
+    case AGENT_RULE_REMOVED:            return "removed";
+    case AGENT_RULE_FOLDER_OUTSIDE:     return "folder-outside";
+    case AGENT_RULE_FOLDER_READ_ONLY:   return "folder-read-only";
+    case AGENT_RULE_NET_NO_GRANT:       return "net-no-grant";
+    case AGENT_RULE_NET_NOT_COVERED:    return "net-not-covered";
+    case AGENT_RULE_NET_BLOCK_RULE:     return "net-block-rule";
+    case AGENT_RULE_NET_INCOMING:       return "net-incoming";
+    case AGENT_RULE_CALL_NOT_IN_LOT:    return "call-not-in-lot";
+    case AGENT_RULE_CONSOLE:            return "console";
+    case AGENT_RULE_HANDLE_NOT_COVERED: return "handle-not-covered";
+    case AGENT_RULE_HANDLE_KIND:        return "handle-kind";
+    case AGENT_RULE_NOT_AN_AGENTS:      return "not-an-agents";
+    case AGENT_RULE_OTHER_PROGRAM:      return "other-program";
+    case AGENT_RULE_GRANT_GONE:         return "grant-gone";
+    default:                            return "?";
+    }
+}
 
 /* ---- the stop key (G8b, K434) --------------------------------------------- */
 
@@ -369,24 +420,80 @@ static inline const char *agent_question_state_name(uint32_t state)
     }
 }
 
-/* A reason the kernel takes: '\0'-ended within AGENT_REASON_MAX, no
- * control characters (it is shown to a person, and written to a log),
- * not empty. */
+/* A code point a person can't see as written (K889; agent_reason_ok):
+ * controls (C0, DEL, C1), line and paragraph separators, characters that
+ * show nothing (soft hyphen, the grapheme joiner, the Hangul and Khmer
+ * fillers, the Mongolian selectors, zero widths, the invisible operators,
+ * variation selectors, the BOM, tags, the musical format marks), the
+ * marks that turn text around (U+061C, U+200E/F, U+202A-E, U+2066-9 and
+ * the deprecated U+206A-F), the interlinear annotation marks and the
+ * specials U+FFF0-FFFB, and the noncharacters. */
+static inline bool agent_reason_hidden(uint32_t c)
+{
+    if (c < 0x20 || (c >= 0x7F && c <= 0x9F))
+        return true;                                    /* C0, DEL, C1 */
+    if ((c & 0xFFFE) == 0xFFFE || (c >= 0xFDD0 && c <= 0xFDEF))
+        return true;                                    /* noncharacters */
+    return c == 0x00AD || c == 0x034F || c == 0x061C ||
+           c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 ||
+           (c >= 0x180B && c <= 0x180F) ||
+           (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) ||
+           (c >= 0x2060 && c <= 0x206F) || c == 0x3164 ||
+           (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || c == 0xFFA0 ||
+           (c >= 0xFFF0 && c <= 0xFFFB) ||
+           (c >= 0x1D173 && c <= 0x1D17A) ||
+           (c >= 0xE0000 && c <= 0xE007F) || (c >= 0xE0100 && c <= 0xE01EF);
+}
+
+/* A reason the kernel takes: '\0'-ended within AGENT_REASON_MAX, not
+ * empty, well-formed UTF-8 decoded strictly (no overlong forms - C0 8A,
+ * F0 82 80 AE would hide a newline or a U+202E -, no surrogates, nothing
+ * past U+10FFFF, no stray or missing continuation bytes), and no code
+ * point agent_reason_hidden names: it is shown to a person and written
+ * to a log, so it must read as it is (K889, and its review). */
 static inline bool agent_reason_ok(const char *reason)
 {
+    const unsigned char *u = (const unsigned char *)reason;
     size_t n = 0;
-    while (n < AGENT_REASON_MAX && reason[n] != '\0') {
-        const unsigned char *u = (const unsigned char *)reason + n;
-        if (u[0] < 0x20 || u[0] == 0x7f)
+    while (n < AGENT_REASON_MAX && u[n] != '\0') {
+        unsigned char b = u[n];
+        uint32_t c;
+        size_t length;
+        unsigned char low = 0x80, high = 0xBF;          /* the second byte's range */
+        if (b < 0x80) {
+            c = b;
+            length = 1;
+        } else if (b >= 0xC2 && b <= 0xDF) {            /* C0, C1: overlong */
+            c = b & 0x1Fu;
+            length = 2;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            c = b & 0x0Fu;
+            length = 3;
+            if (b == 0xE0)
+                low = 0xA0;                             /* overlong below U+0800 */
+            else if (b == 0xED)
+                high = 0x9F;                            /* U+D800-DFFF: surrogates */
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            c = b & 0x07u;
+            length = 4;
+            if (b == 0xF0)
+                low = 0x90;                             /* overlong below U+10000 */
+            else if (b == 0xF4)
+                high = 0x8F;                            /* past U+10FFFF */
+        } else {
+            return false;                               /* a stray continuation, F5-FF */
+        }
+        for (size_t k = 1; k < length; k++) {
+            if (n + k >= AGENT_REASON_MAX)
+                return false;
+            unsigned char t = u[n + k];                 /* '\0' fails the range too */
+            if (t < (k == 1 ? low : 0x80) || t > (k == 1 ? high : 0xBF))
+                return false;
+            c = (c << 6) | (t & 0x3Fu);
+        }
+        if (agent_reason_hidden(c))
             return false;
-        /* Nor the marks that turn text around (U+200E/F, U+202A-E,
-         * U+2066-9): the person must read the reason as it is written,
-         * should a renderer ever honour them. */
-        if (u[0] == 0xE2 && n + 2 < AGENT_REASON_MAX &&
-            ((u[1] == 0x80 && (u[2] == 0x8E || u[2] == 0x8F || (u[2] >= 0xAA && u[2] <= 0xAE))) ||
-             (u[1] == 0x81 && u[2] >= 0xA6 && u[2] <= 0xA9)))
-            return false;
-        n++;
+        n += length;
     }
     return n > 0 && n < AGENT_REASON_MAX;
 }
@@ -655,5 +762,9 @@ static inline bool agent_grant_net_fits(const struct agent_grant *g, uint8_t pro
         return true;
     return g->protocol == protocol && port >= g->port_first && port <= g->port_last;
 }
+
+/* Sizes fixed (K889: these had no size check; a field added or a
+ * padding change must be a deliberate interface change). */
+_Static_assert(sizeof(struct agent_spawn) == 32, "ABI");
 
 #endif

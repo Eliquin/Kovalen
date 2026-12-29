@@ -165,7 +165,8 @@ KTEST(boot_policy_release_ignores_the_options_that_weaken)
 {
     static const char *const weakening[] = {
         "iommu=off", "iommu=lax", "intremap=off", "securityk=off", "securityd=off",
-        "service.securityk=off",
+        "service.securityk=off", "execpolicy=off", "reset-root-password",
+        "test-keep-default-password",
     };
     char line[96];
     bool ignored;
@@ -210,6 +211,17 @@ KTEST(boot_policy_release_ignores_the_options_that_weaken)
     boot_policy_options_in_effect(BOOT_POLICY_DEVELOPMENT, given, out, sizeof out);
     KCHECK_STR_EQ(out, "quiet iommu=off nvme=rw intremap=off msi=off usbdisk=rw "
                        "securityk=off securityd=off service.securityk=off iommu=lax");
+    /* The outside audit of src/boot: every service turned off by initk's
+     * option, not only securityk, is left out of a release build's
+     * options; a development build keeps it (the boot policy test turns
+     * sessionk off on purpose). Look-alikes stay. */
+    const char *services = "service.accountk=off service.sessionk=off service.diskk=off "
+                           "service.netk=off service.=off service.netk=on xservice.netk=off";
+    boot_policy_options_in_effect(BOOT_POLICY_RELEASE, services, out, sizeof out);
+    KCHECK_STR_EQ(out, "service.=off service.netk=on xservice.netk=off");
+    boot_policy_options_in_effect(BOOT_POLICY_DEVELOPMENT, services, out, sizeof out);
+    KCHECK_STR_EQ(out, services);
+
     /* A whole word only: "iommu=offx" is not iommu=off (and not dropped). */
     boot_policy_options_in_effect(BOOT_POLICY_RELEASE, "iommu=offx", out, sizeof out);
     KCHECK_STR_EQ(out, "iommu=offx");

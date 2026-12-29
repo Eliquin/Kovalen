@@ -53,4 +53,13 @@ int copy_from_user_atomic(void *kernel_destination, const void *user_source, siz
 long copy_string_from_user(char *kernel_destination, const char *user_source,
                            size_t capacity);
 
+/*
+ * Copy text of at most `size` bytes that a '\0' may end early (K889:
+ * LOG_WRITE copied `size` bytes past a '\0', so text ending just before
+ * an unmapped page failed with -EFAULT). Nothing after the '\0' is read.
+ * Returns the bytes before the '\0' (or `size` without one), or -EFAULT.
+ * Not terminated: the caller adds its own '\0' at the returned length.
+ */
+long copy_text_from_user(char *kernel_destination, const char *user_source, size_t size);
+
 #endif

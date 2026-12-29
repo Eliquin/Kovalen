@@ -33,3 +33,14 @@ KTEST(utf16_to_utf8_with_size_0_writes_nothing)
     KCHECK_EQ(units, 3);
     KCHECK_EQ(utf8_to_utf16("\xC0\xAF", 2, back, 4, &units), -EINVAL);
 }
+
+/* The outside audit of src/lib: on false the output was left part-written
+ * and without its terminator. Now it is an empty string. */
+KTEST(utf16_to_utf8_that_does_not_fit_leaves_an_empty_string)
+{
+    static const uint16_t long_name[6] = { 'a', 'b', 'c', 'd', 'e', 'f' };
+    char out[4];
+    memset(out, 'x', sizeof out);
+    KCHECK(!utf16_to_utf8(long_name, 6, out, sizeof out));
+    KCHECK_EQ(out[0], '\0');
+}

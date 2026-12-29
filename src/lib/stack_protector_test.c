@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include "test/ktest.h"
 #include "lib/stack_protector.h"
+#include "lib/klog.h"
 
 KTEST(stack_canary_is_random_and_starts_with_a_zero_byte)
 {
@@ -34,4 +35,28 @@ KTEST(stack_protected_functions_run_normally)
     char last = 0;
     KCHECK_EQ(fill_array(&last, 32), 32);
     KCHECK_EQ(last, 31);
+}
+
+/* K887: the canary takes RDSEED and RDRAND when the processor has them,
+ * not the time counter alone. (Telling only on a processor with them:
+ * the Legion, KVM, TEST_CPU=max; QEMU's default one has neither.) */
+KTEST(stack_canary_uses_rdseed_and_rdrand_when_there)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    bool rdrand = (c & (1u << 30)) != 0;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    bool rdseed = false;
+    if (a >= 7) {
+        __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+        rdseed = (b & (1u << 18)) != 0;
+    }
+    unsigned sources = stack_protector_sources();
+    KCHECK(sources & STACK_CANARY_TSC);
+    /* (Ten tries each: a source that has it and still never answered
+     * would be a broken processor, worth a failed test.) */
+    KCHECK_EQ((sources & STACK_CANARY_RDRAND) != 0, rdrand);
+    KCHECK_EQ((sources & STACK_CANARY_RDSEED) != 0, rdseed);
+    klog_info("stack canary test: made from the TSC%s%s", rdrand ? ", RDRAND" : "",
+              rdseed ? ", RDSEED" : "");
 }

@@ -23,6 +23,7 @@
 #include "drivers/timer.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "proc/port.h"
 #include "abi/agent.h"
 
 /* Run abiprobe with `mode` (NULL: the default checks) as `cred` (NULL: the kernel's own, root); its exit
@@ -57,6 +58,18 @@ KTEST(abi_v1_reserved_fields_and_unused_arguments_are_refused)
     KCHECK_EQ(run_probe("reserved", &root), 0);
 }
 
+/* K889: a handle PORT_RECEIVE installed but could not tell the program
+ * about is closed again the normal way and the message consumed, nothing
+ * left behind (abiprobe porthandle; the undo's own rules:
+ * handle_table_test.c). */
+KTEST(port_receive_closes_a_handle_it_could_not_report)
+{
+    port_test_fail_attached_info_copy(true);
+    int failed = run_probe("porthandle", NULL);
+    port_test_fail_attached_info_copy(false);
+    KCHECK_EQ(failed, 0);
+}
+
 /*
  * The old-binary check: two programs built from tests/abi-v1/'s pinned
  * sources, which include nothing of today's tree - the numbers, layouts,
@@ -66,7 +79,7 @@ KTEST(abi_v1_reserved_fields_and_unused_arguments_are_refused)
  */
 KTEST(abi_v1_old_binaries_still_run)
 {
-    static const char *const programs[] = { "abiv1basic", "abiv1threads" };
+    static const char *const programs[] = { "abiv1basic", "abiv1threads", "abiv1more" };
     struct cred user = CRED_USER;
     for (size_t i = 0; i < sizeof programs / sizeof programs[0]; i++) {
         const char *argv[] = { programs[i] };

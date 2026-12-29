@@ -46,6 +46,13 @@ KTEST(a_terminal_reads_raw_and_no_echo_and_puts_the_mode_back)
     KCHECK_EQ(RUN("termtest", "rawmode"), 0);
 }
 
+/* Audit 6: keys past a full input are refused with a short count, not
+ * dropped and reported taken. */
+KTEST(a_terminal_full_of_keys_says_how_many_it_took)
+{
+    KCHECK_EQ(RUN("termtest", "keysfull"), 0);
+}
+
 /* kosh, the shell as a program (G8d): its own checks, then driven in a
  * terminal window (termtest kosh, above). */
 KTEST(kosh_passes_its_selftest)
