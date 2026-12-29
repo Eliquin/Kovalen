@@ -33,10 +33,21 @@ built before it never use. A change that must break something is a new
 version: a new lock, KOVALEN_NOTE_ABI raised, and the kernel decides how
 long it still runs the old one (KOVALEN_NOTE_ABI_MIN).
 
-The system-only headers (the service channels, Disks, the System
-Monitor's) are not in it: those programs ship in the image with the
-kernel and change with it. Their system call NUMBERS are still locked
-(syscall.h is in the set): a number is never given to another call.
+The headers <kovalen.h> pulls into every program are all in it (K889):
+volume.h, disk.h, stats.h, hwinfo.h and session.h too, since an app can
+use them whether or not they were meant for it. Only the service
+channels (accountservice.h, netservice.h, security.h, agent.h, init.h)
+stay out: their programs ship in the image with the kernel and change
+with it. Their system call NUMBERS are still locked (syscall.h is in the
+set): a number is never given to another call.
+
+THE MINOR NUMBER (K889). KOVALEN_NOTE_ABI_MINOR in abi/program.h is the
+newest vN.M of the newest version this kernel runs, and every program
+carries the M it was built with in a second note (KOVALEN_NOTE_MINOR).
+The loader refuses a program of version N whose M is newer than the
+kernel's - an app built for additions an older kernel lacks - instead of
+letting its new calls fail one by one. `check` makes sure the number
+matches the newest lock; freeze-additions says when to raise it.
 """
 import os
 import re
@@ -54,10 +65,14 @@ APP_HEADERS = [
     "src/abi/clipboard.h", "src/abi/log.h", "src/abi/exceptions.h",
     "src/abi/camera.h",                 # syscall.h's SYS_CAMERA (audit 6)
     "user/wm/protocol.h",
+    # What <kovalen.h> pulls into every program as well (K889: until then
+    # unlocked, so an app using them could break unseen).
+    "src/abi/volume.h", "src/abi/disk.h", "src/abi/stats.h",
+    "src/abi/hwinfo.h", "src/abi/session.h",
 ]
 
 # The interface's own numbers: raising them is how a version is added.
-UNLOCKED = {"KOVALEN_NOTE_ABI", "KOVALEN_NOTE_ABI_MIN"}
+UNLOCKED = {"KOVALEN_NOTE_ABI", "KOVALEN_NOTE_ABI_MIN", "KOVALEN_NOTE_ABI_MINOR"}
 
 # What the headers hold is read by the compiler, not guessed from the
 # text: clang's syntax tree gives every enum constant (with or without an
@@ -265,6 +280,16 @@ def newest_abi():
     return int(re.search(r"#define KOVALEN_NOTE_ABI\s+(\d+)", text).group(1))
 
 
+def kernel_minor():
+    text = open(os.path.join(ROOT, "src/abi/program.h")).read()
+    m = re.search(r"#define KOVALEN_NOTE_ABI_MINOR\s+(\d+)", text)
+    return int(m.group(1)) if m else None
+
+
+def newest_minor(versions, newest):
+    return max([v[1] for v, _ in versions if v[0] == newest] + [0])
+
+
 # Counts that only say how many there are now: an app never passes them,
 # so they may GROW (an addition: new system calls), never shrink. And
 # limits the system gives a program, which may only be raised: a program
@@ -273,6 +298,19 @@ def newest_abi():
 # being refused at it (docs/APPS-SDK.md section 1). WM_WINDOWS_PER_PROGRAM
 # went from 8 to 32 by the owner's decision (25 December 2026).
 GROWS = {"syscall.h:SYS_COUNT", "protocol.h:WM_WINDOWS_PER_PROGRAM"}
+
+# Structures that grow by the hwinfo rule (abi/hwinfo.h, "GROWING WITHOUT
+# BREAKING"; docs/APPS-SDK.md section 1, "Structures that grow"): fields
+# only ever appended, the caller's size decides what it gets. Their size
+# may grow; every field's offset and type stays locked.
+GROWS_SIZE_IN = {"hwinfo.h"}
+
+
+def may_grow(key):
+    if key in GROWS:
+        return True
+    header, _, name = key.partition(":")
+    return header in GROWS_SIZE_IN and name.startswith("sizeof(")
 
 
 def unfrozen(now, versions):
@@ -295,10 +333,17 @@ def check(release=False):
         for key, value in sorted(read_lock(path).items()):
             if key not in now:
                 bad.append("%s: %s (%d) is gone" % (name, key, value))
-            elif key in GROWS and now[key] > value:
+            elif may_grow(key) and now[key] > value:
                 continue
             elif now[key] != value:
                 bad.append("%s: %s was %d, is %d" % (name, key, value, now[key]))
+    minor = kernel_minor()
+    if versions and minor != newest_minor(versions, newest):
+        bad.append("KOVALEN_NOTE_ABI_MINOR (abi/program.h) is %s, the newest lock is %s: "
+                   "set it to %d, and the start files' minor note with it (user/lib/crt0.asm, "
+                   "user/musl/overlay/arch/x86_64/crt_arch.h)"
+                   % (minor, lock_name((newest, newest_minor(versions, newest))),
+                      newest_minor(versions, newest)))
     added = unfrozen(now, versions)
     if added:
         # An addition is fine while it is being made; what a release ships
@@ -341,6 +386,8 @@ def main():
             out.write("# Never edit: checked exactly like v%d.lock.\n" % newest)
             write_lock({k: now[k] for k in added}, out)
         print("wrote", path, "(%d entries)" % len(added))
+        print("now set KOVALEN_NOTE_ABI_MINOR to %d in src/abi/program.h, and the minor note "
+              "in user/lib/crt0.asm and user/musl/overlay/arch/x86_64/crt_arch.h" % minor)
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "show":
         write_lock(current(), sys.stdout)

@@ -84,10 +84,20 @@ int elf_check_parts(const void *header, size_t header_size, const void *table,
                     size_t table_size, uint64_t file_size, struct elf_info *info);
 
 /* Do these note bytes (one PT_NOTE segment's contents) hold the Kovalen
- * mark - "Kovalen", KOVALEN_NOTE_PROGRAM, an ABI number from 1 to
- * KOVALEN_NOTE_ABI (abi/program.h)? Every note's sizes are checked; a
+ * mark - "Kovalen", KOVALEN_NOTE_PROGRAM, an ABI number this kernel
+ * runs, with additions it has (abi/program.h)? Every note's sizes are checked; a
  * malformed one ends the search (false). */
 bool elf_note_is_kovalen(const void *notes, size_t size);
+
+/* The same, also giving the mark's ABI number and the minor note's M (0
+ * without one; both 0 without a mark), from every note of the segment.
+ * True only if this kernel runs that version and its additions (K889):
+ * a program of the newest version with M above KOVALEN_NOTE_ABI_MINOR is
+ * not. Either pointer may be NULL. */
+bool elf_note_mark(const void *notes, size_t size, uint32_t *abi_out, uint32_t *minor_out);
+
+/* Does this kernel run programs of version `abi`, additions `minor`? */
+bool elf_abi_runs(uint32_t abi, uint32_t minor);
 
 /* Is the checked file `image` (info from elf_check) a Kovalen program? */
 bool elf_marked(const void *image, size_t size, const struct elf_info *info);

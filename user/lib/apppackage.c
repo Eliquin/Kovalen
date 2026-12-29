@@ -115,13 +115,15 @@ int kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
 }
 
 /* The ABI number in an ELF program's Kovalen mark (abi/program.h), from
- * the first n bytes of the file; 0 if there is none. *need gets how many
- * bytes from the start would hold all the notes, when n is too few (the
- * user library's linker script puts the note after .rodata, musl's crt1
- * at the start). */
-static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need)
+ * the first n bytes of the file; 0 if there is none. *minor gets the
+ * minor note's M from the same segment (0 without one: K889). *need gets
+ * how many bytes from the start would hold all the notes, when n is too
+ * few (the user library's linker script puts the note after .rodata,
+ * musl's crt1 at the start). */
+static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need, uint32_t *minor)
 {
     *need = 0;
+    *minor = 0;
     if (n < 64 || memcmp(f, "\x7f" "ELF", 4) != 0 || f[4] != 2 || f[5] != 1)
         return 0;
     uint64_t phoff;
@@ -148,21 +150,27 @@ static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need)
             continue;
         }
         /* Each note: namesz, descsz, type, the name and the description,
-         * each padded to 4 bytes. */
+         * each padded to 4 bytes. The whole segment: the minor note may
+         * come before or after the mark. */
+        uint32_t abi = 0, m = 0;
         for (uint64_t p = offset; p + 12 <= offset + size;) {
             uint32_t h[3];
             memcpy(h, f + p, 12);
-            uint64_t name_end = p + 12 + ((h[0] + 3u) & ~3u);
-            uint64_t next = name_end + ((h[1] + 3u) & ~3u);
+            uint64_t name_end = p + 12 + (((uint64_t)h[0] + 3u) & ~3ull);
+            uint64_t next = name_end + (((uint64_t)h[1] + 3u) & ~3ull);
             if (next > offset + size)
                 break;
-            if (h[0] == KOVALEN_NOTE_NAME_SIZE && h[1] == 4 && h[2] == KOVALEN_NOTE_PROGRAM &&
-                memcmp(f + p + 12, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0) {
-                uint32_t abi;
+            bool ours = h[0] == KOVALEN_NOTE_NAME_SIZE && h[1] == 4 &&
+                        memcmp(f + p + 12, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0;
+            if (ours && h[2] == KOVALEN_NOTE_PROGRAM && abi == 0)
                 memcpy(&abi, f + name_end, 4);
-                return abi;
-            }
+            else if (ours && h[2] == KOVALEN_NOTE_MINOR)
+                memcpy(&m, f + name_end, 4);
             p = next;
+        }
+        if (abi != 0) {
+            *minor = m;
+            return abi;
         }
     }
     return 0;
@@ -183,7 +191,8 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
                          * always comes before unpacking, refuses it and says
                          * exactly what is wrong */
     uint64_t need = 0;
-    uint32_t built = mark_abi(head, length, &need);
+    uint32_t minor = 0;
+    uint32_t built = mark_abi(head, length, &need, &minor);
     if (built == 0 && need > length && need <= kz_entry_at(archive, program)->size &&
         need <= KAPP_MAX_BYTES) {
         /* The note is further in: read up to its end. */
@@ -196,7 +205,7 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
         int status = kz_read_entry(archive, program, more, (size_t)need, true, &got, &r);
         if (status == KZ_OK) {
             uint64_t again;
-            built = mark_abi(more, got, &again);
+            built = mark_abi(more, got, &again, &minor);
         }
         free(more);
         if (status != KZ_OK)
@@ -225,6 +234,12 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
     if (needs > KOVALEN_NOTE_ABI) {
         snprintf(why, why_size, "it needs Kovalen's app interface %u, and this Kovalen has %u: "
                  "update Kovalen first", (unsigned)needs, (unsigned)KOVALEN_NOTE_ABI);
+        return -1;
+    }
+    if (built == KOVALEN_NOTE_ABI && minor > KOVALEN_NOTE_ABI_MINOR) {
+        snprintf(why, why_size, "it is built for app interface %u.%u, and this Kovalen has "
+                 "%u.%u: update Kovalen first", (unsigned)built, (unsigned)minor,
+                 (unsigned)KOVALEN_NOTE_ABI, (unsigned)KOVALEN_NOTE_ABI_MINOR);
         return -1;
     }
     if (needs < KOVALEN_NOTE_ABI_MIN) {

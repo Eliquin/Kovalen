@@ -35,6 +35,23 @@
  * raised past it (and the installer then says to update those apps). The mark is a promise by the build, not a signature: what
  * may RUN is still decided by execution control (S3) and verified boot.
  *
+ * THE MINOR NUMBER: WHICH ADDITIONS (K889)
+ * Additions to version N are frozen as vN.1, vN.2 ... (the locks beside
+ * vN.lock). A program also carries, in the same PT_NOTE segment, a second
+ * note
+ *
+ *     namesz = 8, descsz = 4, type = KOVALEN_NOTE_MINOR
+ *     name   = "Kovalen\0"
+ *     desc   = the M of the newest vN.M its start files were built with
+ *
+ * and the loader refuses (-ENOEXEC) a program of the kernel's newest
+ * version N whose M is above KOVALEN_NOTE_ABI_MINOR: built for additions
+ * this kernel doesn't have, it would otherwise start and see its new
+ * calls fail one by one. A program of an older version runs whatever its
+ * M (all of that version is frozen). A program with no minor note - every
+ * one built before it existed - counts as M = 0 and runs as before. The
+ * installer says "update Kovalen first" for the same case.
+ *
  * THE INITIAL STACK (the System V ABI's, as on every Unix)
  *
  *   rsp ->  argc                                 (16-byte aligned)
@@ -88,6 +105,9 @@
 #define KOVALEN_NOTE_ABI        1u          /* the newest ABI this kernel runs */
 #define KOVALEN_NOTE_ABI_MIN    1u          /* the oldest it still runs        */
 #define KOVALEN_NOTE_SIZE       24u         /* header 12 + name 8 + desc 4   */
+#define KOVALEN_NOTE_MINOR      2u          /* the second note's type        */
+#define KOVALEN_NOTE_ABI_MINOR  2u          /* the newest vN.M (of KOVALEN_NOTE_ABI)
+                                             * this kernel runs (K889)         */
 
 /* Auxiliary vector types (System V ABI / Linux numbering). */
 #define AT_NULL         0

@@ -785,3 +785,78 @@ KTEST(programs_without_the_kovalen_mark_are_refused)
     KCHECK(!elf_note_is_kovalen(two, 20));      /* only the first */
     kfree(elf_copy);
 }
+
+/* K889: the minor note. A program built for additions this kernel lacks
+ * (the newest version, M above KOVALEN_NOTE_ABI_MINOR) is refused; one
+ * without the note (every program built before it) and one at or below
+ * the kernel's M run; the note counts wherever it is in the segment. */
+static size_t put_note(uint8_t *at, uint32_t type, uint32_t value)
+{
+    uint32_t h[3] = { KOVALEN_NOTE_NAME_SIZE, 4, type };
+    memcpy(at, h, 12);
+    memcpy(at + 12, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE);
+    memcpy(at + 20, &value, 4);
+    return 24;
+}
+
+/* The mark and minor note of a real program in /bin, from its file. */
+static bool program_mark(const char *path, uint32_t *abi, uint32_t *minor)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(path, 64u << 20, &data, &size) != 0)
+        return false;
+    struct elf_info info;
+    bool ok = elf_check(data, size, &info) == 0;
+    bool marked = false;
+    for (size_t i = 0; ok && i < info.note_count && !marked; i++)
+        marked = elf_note_mark((const uint8_t *)data + info.notes[i].file_offset,
+                               (size_t)info.notes[i].file_size, abi, minor);
+    kfree(data);
+    return marked;
+}
+
+KTEST(elf_minor_note_refuses_additions_this_kernel_lacks)
+{
+    uint8_t notes[48];
+    uint32_t abi = 7, minor = 7;
+    /* The mark alone: M = 0, runs. */
+    size_t n = put_note(notes, KOVALEN_NOTE_PROGRAM, KOVALEN_NOTE_ABI);
+    KCHECK(elf_note_mark(notes, n, &abi, &minor));
+    KCHECK_EQ(abi, KOVALEN_NOTE_ABI);
+    KCHECK_EQ(minor, 0);
+    /* With this kernel's M, after or before the mark: runs. */
+    put_note(notes + 24, KOVALEN_NOTE_MINOR, KOVALEN_NOTE_ABI_MINOR);
+    KCHECK(elf_note_mark(notes, 48, &abi, &minor));
+    KCHECK_EQ(minor, KOVALEN_NOTE_ABI_MINOR);
+    put_note(notes, KOVALEN_NOTE_MINOR, KOVALEN_NOTE_ABI_MINOR + 1);
+    put_note(notes + 24, KOVALEN_NOTE_PROGRAM, KOVALEN_NOTE_ABI);
+    /* One addition past this kernel's: refused, before or after. */
+    KCHECK(!elf_note_mark(notes, 48, &abi, &minor));
+    KCHECK_EQ(minor, KOVALEN_NOTE_ABI_MINOR + 1);
+    KCHECK(!elf_note_is_kovalen(notes, 48));
+    put_note(notes, KOVALEN_NOTE_PROGRAM, KOVALEN_NOTE_ABI);
+    put_note(notes + 24, KOVALEN_NOTE_MINOR, 0xFFFFFFFFu);
+    KCHECK(!elf_note_is_kovalen(notes, 48));
+    /* The minor note alone is no mark. */
+    KCHECK(!elf_note_is_kovalen(notes + 24, 24));
+    KCHECK(elf_abi_runs(KOVALEN_NOTE_ABI, KOVALEN_NOTE_ABI_MINOR));
+    KCHECK(!elf_abi_runs(KOVALEN_NOTE_ABI, KOVALEN_NOTE_ABI_MINOR + 1));
+    KCHECK(!elf_abi_runs(KOVALEN_NOTE_ABI + 1, 0));
+    KCHECK(!elf_abi_runs(KOVALEN_NOTE_ABI_MIN - 1, 0));
+
+    /* Today's start files carry today's M: the user library's crt0
+     * (hello) and Kovalen's musl crt1 (muslhello). A start file left
+     * behind when KOVALEN_NOTE_ABI_MINOR is raised fails here. */
+    static const char *const programs[] = { "/bin/hello", "/bin/muslhello" };
+    for (size_t i = 0; i < sizeof programs / sizeof programs[0]; i++) {
+        abi = minor = 0;
+        bool marked = program_mark(programs[i], &abi, &minor);
+        if (!marked || abi != KOVALEN_NOTE_ABI || minor != KOVALEN_NOTE_ABI_MINOR)
+            kprintf("%s: built as %u.%u (marked: %d), the kernel is %u.%u ", programs[i],
+                    abi, minor, (int)marked, KOVALEN_NOTE_ABI, KOVALEN_NOTE_ABI_MINOR);
+        KCHECK(marked);
+        KCHECK_EQ(abi, KOVALEN_NOTE_ABI);
+        KCHECK_EQ(minor, KOVALEN_NOTE_ABI_MINOR);
+    }
+}

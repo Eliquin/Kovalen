@@ -66,6 +66,15 @@ def newer_mark(program):
     return program[:at + 20] + b"\x02" + program[at + 21:]
 
 
+def newer_minor(program):
+    """The program with its minor note (K889; abi/program.h) saying v1.99:
+    additions this Kovalen does not have."""
+    note = b"\x08\x00\x00\x00\x04\x00\x00\x00\x02\x00\x00\x00Kovalen\x00"
+    at = program.find(note)
+    assert at >= 0, "no minor note in the sample program"
+    return program[:at + 20] + b"\x63" + program[at + 21:]
+
+
 def main():
     out, program_path, app_dir, icon_path = sys.argv[1:5]
     os.makedirs(out, exist_ok=True)
@@ -112,6 +121,8 @@ def main():
         "requireszero": [("app.conf", conf(requires="0"), 0o100644)] + app()[1:],
         "nomark": [("app.conf", conf(program="message.txt"), 0o100644)] + app()[1:],
         "marknewer": [app()[0], ("hello-window", newer_mark(program), 0o100755)] + app()[2:],
+        # Built for later additions (v1.99) than this Kovalen has (K889).
+        "minornewer": [app()[0], ("hello-window", newer_minor(program), 0o100755)] + app()[2:],
         # selftest = ...: the same rules as terminal.
         "selftest": [("app.conf", conf(extra="").replace(b"selftest = hello-window --selftest",
                                                           b"selftest = reboot"), 0o100644)]

@@ -205,8 +205,17 @@ static int check_segments(const void *header, const uint8_t *table, uint64_t siz
 
 bool elf_note_is_kovalen(const void *notes, size_t size)
 {
+    return elf_note_mark(notes, size, NULL, NULL);
+}
+
+bool elf_note_mark(const void *notes, size_t size, uint32_t *abi_out, uint32_t *minor_out)
+{
     const uint8_t *p = notes;
     size_t at = 0;
+    bool have_abi = false;
+    uint32_t abi = 0, minor = 0;
+    /* Every note of the segment is looked at: the minor note (K889) may
+     * come before or after the mark. A malformed one ends it (false). */
     while (size - at >= 12) {
         uint32_t header[3];                 /* namesz, descsz, type */
         memcpy(header, p + at, sizeof header);
@@ -216,16 +225,30 @@ bool elf_note_is_kovalen(const void *notes, size_t size)
         if (name_room > size - at || desc_room > size - at - name_room)
             return false;                   /* runs past the segment */
         const uint8_t *name = p + at, *desc = p + at + name_room;
-        if (header[0] == KOVALEN_NOTE_NAME_SIZE && header[1] == 4 &&
-            header[2] == KOVALEN_NOTE_PROGRAM &&
-            memcmp(name, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0) {
-            uint32_t abi;
+        bool ours = header[0] == KOVALEN_NOTE_NAME_SIZE && header[1] == 4 &&
+                    memcmp(name, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0;
+        if (ours && header[2] == KOVALEN_NOTE_PROGRAM && !have_abi) {
             memcpy(&abi, desc, sizeof abi);
-            return abi >= KOVALEN_NOTE_ABI_MIN && abi <= KOVALEN_NOTE_ABI;
+            have_abi = true;
+        } else if (ours && header[2] == KOVALEN_NOTE_MINOR) {
+            memcpy(&minor, desc, sizeof minor);
         }
         at += (size_t)(name_room + desc_room);
     }
-    return false;
+    if (abi_out != NULL)
+        *abi_out = abi;
+    if (minor_out != NULL)
+        *minor_out = minor;
+    return have_abi && elf_abi_runs(abi, minor);
+}
+
+bool elf_abi_runs(uint32_t abi, uint32_t minor)
+{
+    if (abi < KOVALEN_NOTE_ABI_MIN || abi > KOVALEN_NOTE_ABI)
+        return false;
+    /* An older version is frozen whole; the newest only up to the
+     * additions this kernel has (a program without the note: 0). */
+    return abi < KOVALEN_NOTE_ABI || minor <= KOVALEN_NOTE_ABI_MINOR;
 }
 
 bool elf_marked(const void *image, size_t size, const struct elf_info *info)
