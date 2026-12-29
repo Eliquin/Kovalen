@@ -1115,6 +1115,19 @@ transfer-host-test: build/host/transfer_test
 	@printf '==> host check: '; build/host/transfer_test
 host-tests: transfer-host-test
 
+# transferk's seal on its journals (user/transfer/seal.c, K814): sealed
+# piece by piece, opened, planted or changed ones refused, tails dropped.
+build/host/transfer_seal_test: tests/host/transfer_seal_test.c user/transfer/seal.c \
+                               user/transfer/seal.h src/lib/sha256.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -iquote user -Wall -Wextra -Werror -DTRANSFER_HOST \
+	    $(HOST_SANITIZE) tests/host/transfer_seal_test.c user/transfer/seal.c src/lib/sha256.c -o $@
+.PHONY: transfer-seal-host-test
+transfer-seal-host-test: build/host/transfer_seal_test
+	@printf '==> host check: '; build/host/transfer_seal_test
+host-tests: transfer-seal-host-test
+
 # The transfer engine itself (engine.c, pipeline.c) on an in-memory disk
 # that fails on demand: every rule of docs/TRANSFERS.md sections 3, 4 and
 # 10, with and without the reader thread, and a crash at every journal

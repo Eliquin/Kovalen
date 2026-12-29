@@ -473,6 +473,43 @@ static void test_resume(void)
     wipe(dst);
 }
 
+/* K812: a volume's identity carries its own serial number (the one
+ * VOLUME_LIST shows), so two sticks of one make, label and size differ. */
+static void test_volume_serial(const char *place)
+{
+    struct fs_info info;
+    CHECK(fs_info(place, &info) == 0);
+    char device[sizeof info.device + 1];
+    snprintf(device, sizeof device, "%.*s", (int)sizeof info.device, info.device);
+    if (device[0] == '\0')
+        return;                         /* a volume in memory has none */
+    static struct volume_device list[64];
+    long n = volume_list(list, 64);
+    uint32_t serial = 0;
+    bool found = false;
+    for (long i = 0; i < n && i < 64; i++)
+        if (strncmp(list[i].name, device, sizeof list[i].name) == 0) {
+            serial = list[i].serial;
+            found = true;
+        }
+    CHECK(found && serial != 0);
+    struct te_kovalen k;
+    char journal[FILE_PATH_MAX];
+    p(journal, root, "vol.ktj");
+    CHECK(te_kovalen_init(&k, journal, NULL) == 0);
+    int base = -1;
+    struct te_volume v;
+    CHECK(k.fs.open_base(k.fs.ctx, place, &base) == 0);
+    CHECK(base >= 0 && k.fs.volume(k.fs.ctx, base, &v) == 0);
+    char tail[16];
+    snprintf(tail, sizeof tail, ":%08x", (unsigned)serial);
+    size_t a = strlen(v.id), b = strlen(tail);
+    CHECK(a > b && strcmp(v.id + a - b, tail) == 0);
+    if (base >= 0)
+        handle_close(base);
+    te_kovalen_free(&k);
+}
+
 /* A delete job. */
 static void test_delete(void)
 {
@@ -762,6 +799,7 @@ int main(int argc, char **argv)
         test_move(argv[i], root);
         test_trash(argv[i]);
         test_big(argv[i]);
+        test_volume_serial(argv[i]);
     }
     wipe(root);
     if (failures == 0)

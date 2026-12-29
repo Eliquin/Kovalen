@@ -41,7 +41,8 @@
 #include <stdint.h>
 #include "transfer/journal.h"
 
-#define TX_VERSION          2u      /* 2: tx_header.conn (TR4)          */
+#define TX_VERSION          3u      /* 2: tx_header.conn (TR4); 3: seen_kind
+                                       in tx_item_record (K815)          */
 #define TX_CLIENTS_MAX      32
 #define TX_CONNS_PER_PROGRAM 8          /* connections of one program        */
 #define TX_CONNS_PER_AGENT  2           /* ... of one agent's program        */
@@ -352,6 +353,8 @@ struct tx_item_record {
     int64_t  mtime;
     uint64_t seen_size;             /* a conflict: what is there         */
     int64_t  seen_mtime;
+    uint8_t  seen_kind;             /* ... its kind; 0 not known (K815)  */
+    uint8_t  reserved[7];           /* 0                                 */
     char     path[TJ_PATH_MAX];     /* where it is (its source path)     */
 };
 
@@ -397,6 +400,9 @@ struct tx_file_record {
     int16_t  error;                 /* positive errno, 0                 */
     uint8_t  later;                 /* sent to the end of the queue      */
     uint8_t  current;               /* the one worked on now             */
+    uint8_t  seen_kind;             /* set aside for a conflict: the kind
+                                       at the destination, 0 not known (K815) */
+    uint8_t  reserved[3];           /* 0                                 */
     uint64_t size;
     char     name[TJ_NAME_MAX];
 };

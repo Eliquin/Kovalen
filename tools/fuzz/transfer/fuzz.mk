@@ -15,7 +15,9 @@
 #                          an agent, on fake ports (fuzz_service.c);
 #   fuzz-transfer-sumlist  a checksum list (sumlist.c, TR5 step 4): each
 #                          line parsed, and the whole a check job's list
-#                          on the in-memory disk (fuzz_sumlist.c).
+#                          on the in-memory disk (fuzz_sumlist.c);
+#   fuzz-transfer-seal     transferk's journal seal (seal.c, K814): what
+#                          opens is what was sealed (fuzz_seal.c).
 # Included by the GNUmakefile after the storage fuzzers, whose FUZZ_*
 # settings and tools/fuzz/driver.c it uses.
 #
@@ -70,6 +72,24 @@ $(FUZZ_DIR)/fuzz-transfer-sumlist: $(FUZZ_TRANSFER_SRC)/fuzz_sumlist.c $(FUZZ_TR
 	    $(FUZZ_TRANSFER_SRC)/fuzz_sumlist.c $(FUZZ_TRANSFER_LIB) \
 	    $(FUZZ_DIR)/obj/driver.o -o $@
 
+$(FUZZ_DIR)/fuzz-transfer-seal: $(FUZZ_TRANSFER_SRC)/fuzz_seal.c user/transfer/seal.c \
+                                user/transfer/seal.h src/lib/sha256.c $(FUZZ_DIR)/obj/driver.o
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) $(FUZZ_TRANSFER_CFLAGS) \
+	    $(FUZZ_TRANSFER_SRC)/fuzz_seal.c user/transfer/seal.c src/lib/sha256.c \
+	    $(FUZZ_DIR)/obj/driver.o -o $@
+
+# The seal fuzzer's seeds: a sealed journal can't be written by hand (its
+# seal is a MAC), so the seeds are records with a seal line of the right
+# shape and a wrong tag, and a cut one; the fuzzer seals its own as well.
+$(FUZZ_DIR)/seeds-transfer-seal/.done: $(FUZZ_TRANSFER_SRC)/fuzz.mk
+	@echo "  GEN  $(FUZZ_DIR)/seeds-transfer-seal"
+	@mkdir -p $(dir $@)
+	@printf 'KTJ 1\njob 1 0 0 42 /d\nwho 1000 0\nsrc /s\nseal %s\n' $(FUZZ_SUMLIST_HEX) > $(dir $@)wrong
+	@printf 'KTJ 1\nseal 00\nwalked\n' > $(dir $@)short
+	@touch $@
+
 # The list fuzzer's seeds: lists as b2sum writes them, plain and tagged,
 # escaped, from Windows, and one with a line out of the folder.
 FUZZ_SUMLIST_HEX := 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
@@ -116,8 +136,9 @@ $(FUZZ_DIR)/seeds-transfer/.done: $(FUZZ_DIR)/make-transfer-seeds
 fuzz-transfer: $(FUZZ_DIR)/fuzz-transfer-journal $(FUZZ_DIR)/fuzz-transfer-resume \
                $(FUZZ_DIR)/fuzz-transfer-service $(FUZZ_DIR)/fuzz-transfer-sumlist \
                $(FUZZ_DIR)/seeds-transfer/.done $(FUZZ_DIR)/seeds-transfer-service/.done \
-               $(FUZZ_DIR)/seeds-transfer-sumlist/.done
-	@for t in journal resume service sumlist; do \
+               $(FUZZ_DIR)/seeds-transfer-sumlist/.done \
+               $(FUZZ_DIR)/fuzz-transfer-seal $(FUZZ_DIR)/seeds-transfer-seal/.done
+	@for t in journal resume service sumlist seal; do \
 	    mkdir -p $(FUZZ_DIR)/corpus/transfer-$$t $(FUZZ_DIR)/crashes/transfer-$$t; \
 	    $(FUZZ_DIR)/fuzz-transfer-$$t -corpus $(FUZZ_DIR)/seeds-transfer-$$t \
 	        -corpus $(FUZZ_DIR)/corpus/transfer-$$t -save $(FUZZ_DIR)/corpus/transfer-$$t \
@@ -130,8 +151,9 @@ ifeq ($(FUZZ_HAVE),yes)
 fuzz-transfer-quick: $(FUZZ_DIR)/fuzz-transfer-journal $(FUZZ_DIR)/fuzz-transfer-resume \
                      $(FUZZ_DIR)/fuzz-transfer-service $(FUZZ_DIR)/fuzz-transfer-sumlist \
                      $(FUZZ_DIR)/seeds-transfer/.done $(FUZZ_DIR)/seeds-transfer-service/.done \
-                     $(FUZZ_DIR)/seeds-transfer-sumlist/.done
-	@for t in journal resume service sumlist; do \
+                     $(FUZZ_DIR)/seeds-transfer-sumlist/.done \
+                     $(FUZZ_DIR)/fuzz-transfer-seal $(FUZZ_DIR)/seeds-transfer-seal/.done
+	@for t in journal resume service sumlist seal; do \
 	    mkdir -p $(FUZZ_DIR)/crashes/transfer-$$t; \
 	    printf '  FUZZ transfer-%-8s' $$t; \
 	    $(FUZZ_DIR)/fuzz-transfer-$$t -quiet -corpus $(FUZZ_DIR)/seeds-transfer-$$t -seed 1 \

@@ -1,0 +1,4 @@
+# Kovalen app interface v1, additions frozen as v1.3 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+process.h:PROCESS_PROGRAM_KEY 14
+process.h:PROGRAM_KEY_BYTES 32

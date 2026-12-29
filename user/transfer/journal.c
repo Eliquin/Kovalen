@@ -468,9 +468,15 @@ int tj_set_moved(struct tj_job *j, uint32_t id)
 int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
                  uint64_t seen_size, int64_t seen_mtime)
 {
+    return tj_set_aside_seen(j, id, reason, error, seen_size, seen_mtime, 0);
+}
+
+int tj_set_aside_seen(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
+                      uint64_t seen_size, int64_t seen_mtime, uint8_t seen_kind)
+{
     if (id >= j->count || j->items[id].state != TJ_WAITING || reason < TJ_REASON_CONFLICT ||
         reason > TJ_REASON_MAX || reason == TJ_REASON_DIFFERS || error < 0 ||
-        error > ERROR_MAX || seen_size > INT64_MAX)
+        error > ERROR_MAX || seen_size > INT64_MAX || seen_kind > TJ_LINK)
         return -EINVAL;
     struct tj_item *it = &j->items[id];
     move_state(j, it, TJ_ASIDE);
@@ -479,6 +485,7 @@ int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error
     it->decision = TJ_DECIDE_NONE;
     it->seen_size = seen_size;
     it->seen_mtime = seen_mtime;
+    it->seen_kind = seen_kind;
     struct line l = { .size = 0 };
     put_word(&l, "aside");
     put_u64(&l, id);
@@ -486,6 +493,7 @@ int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error
     put_u64(&l, (uint64_t)error);
     put_u64(&l, seen_size);
     put_i64(&l, seen_mtime);
+    put_u64(&l, seen_kind);
     emit(j, &l);
     changed(j, id);
     return 0;
@@ -870,6 +878,7 @@ static void record_state(struct tj_job *j, uint32_t id)
         put_u64(&l, (uint64_t)(it->error >= 0 ? it->error : 0));
         put_u64(&l, it->seen_size);
         put_i64(&l, it->seen_mtime);
+        put_u64(&l, it->seen_kind);
         emit(j, &l);
     }
     if (it->decision != TJ_DECIDE_NONE) {
@@ -1144,11 +1153,14 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         return tj_set_moved(j, (uint32_t)a);
     }
     if (strcmp(w[0], "aside") == 0) {
-        if (n != 6 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_REASON_MAX, &b) ||
-            !read_u64(w[3], ERROR_MAX, &c) || !read_u64(w[4], INT64_MAX, &d) ||
-            !read_i64(w[5], &t))
+        /* 7 fields; 6 in a journal written before K815 (kind not known). */
+        uint64_t kind = 0;
+        if ((n != 6 && n != 7) || !read_u64(w[1], UINT32_MAX, &a) ||
+            !read_u64(w[2], TJ_REASON_MAX, &b) || !read_u64(w[3], ERROR_MAX, &c) ||
+            !read_u64(w[4], INT64_MAX, &d) || !read_i64(w[5], &t) ||
+            (n == 7 && !read_u64(w[6], TJ_LINK, &kind)))
             return -EINVAL;
-        return tj_set_aside(j, (uint32_t)a, (enum tj_reason)b, (int)c, d, t);
+        return tj_set_aside_seen(j, (uint32_t)a, (enum tj_reason)b, (int)c, d, t, (uint8_t)kind);
     }
     if (strcmp(w[0], "decide") == 0) {
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_DECIDE_MAX, &b))

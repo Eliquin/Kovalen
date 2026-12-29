@@ -106,7 +106,7 @@
 #define KOVALEN_NOTE_ABI_MIN    1u          /* the oldest it still runs        */
 #define KOVALEN_NOTE_SIZE       24u         /* header 12 + name 8 + desc 4   */
 #define KOVALEN_NOTE_MINOR      2u          /* the second note's type        */
-#define KOVALEN_NOTE_ABI_MINOR  2u          /* the newest vN.M (of KOVALEN_NOTE_ABI)
+#define KOVALEN_NOTE_ABI_MINOR  3u          /* the newest vN.M (of KOVALEN_NOTE_ABI)
                                              * this kernel runs (K889)         */
 
 /* Auxiliary vector types (System V ABI / Linux numbering). */

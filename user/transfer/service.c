@@ -58,6 +58,7 @@ struct ts_file {
     uint8_t  state, kind, done, reason;
     int16_t  error;
     uint8_t  later;                     /* sent to the end (main thread)   */
+    uint8_t  seen_kind;                 /* set aside: what is there (K815) */
     uint8_t  seen;                      /* filled in                       */
     uint32_t top;                       /* its source                      */
     uint32_t dest;                      /* a top item's name at the
@@ -303,6 +304,7 @@ static void mirror_change(void *arg, uint32_t id)
     struct ts_file file = {
         .size = it->size, .parent = it->parent, .state = it->state, .kind = it->kind,
         .done = it->done, .reason = it->reason, .error = (int16_t)it->error, .top = it->top,
+        .seen_kind = it->state == TJ_ASIDE ? it->seen_kind : 0,
     };
     const char *name = tj_name(&job->job, id);
     struct tx_item_record rec = { 0 };
@@ -316,6 +318,7 @@ static void mirror_change(void *arg, uint32_t id)
         rec.mtime = it->mtime;
         rec.seen_size = it->seen_size;
         rec.seen_mtime = it->seen_mtime;
+        rec.seen_kind = it->seen_kind;
         if (tj_source_path(&job->job, id, rec.path, sizeof rec.path) < 0)
             copy_text(rec.path, sizeof rec.path, tj_name(&job->job, id));
     }
@@ -1951,8 +1954,8 @@ static void decisions_made(struct ts_service *s, struct ts_job *job)
 static bool allowed(const struct tx_item_record *r, uint8_t decision)
 {
     return decision >= TJ_DECIDE_RETRY && decision <= TJ_DECIDE_MAX &&
-           tp_decision_allowed((enum tj_reason)r->reason, r->kind, r->kind,
-                               (enum tj_decision)decision);
+           tp_decision_allowed((enum tj_reason)r->reason, r->kind,
+                               tp_seen_kind(r->seen_kind, r->kind), (enum tj_decision)decision);
 }
 
 static void do_decide(struct ts_service *s, struct ts_client *c, const struct tx_decide *m,
@@ -2110,6 +2113,7 @@ static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_
         o->error = f->error;
         o->later = f->later && f->state == TJ_WAITING;
         o->current = !kept && id == now;
+        o->seen_kind = f->seen_kind;
         o->size = f->size;
         copy_text(o->name, sizeof o->name,
                   names + (tops && f->dest != UINT32_MAX ? f->dest : f->name));
@@ -2635,6 +2639,36 @@ out:
 /* The person can pause or stop an agent (`agents pause`, Ctrl+Alt+Pause):
  * its programs stop in the kernel, and its jobs here with them, a few
  * times a second (TR6). A held job waits for the person to resume it. */
+/* K818: do the agent's grants, as they are now, still cover its job by
+ * name - every source (written, for a move or a delete), the destination
+ * written (a check's list read)? The rule agent_grants_cover applies at
+ * the ask, the yes and a resume, without its lookups (those cost a
+ * system call per path, and run here a few times a second): a grant
+ * taken away or narrowed is what this catches; a path's links and disks
+ * were judged when the job was allowed. */
+static bool grants_cover_by_name(const struct ts_job *job, const struct ts_grant *g,
+                                 size_t count)
+{
+    /* (The job's own copies of its paths: the worker never changes them.) */
+    bool goes = job->op == TJ_MOVE || job->op == TJ_DELETE;
+    for (uint32_t i = 0; i < job->source_count; i++)
+        if (!covered_by_any(g, count, job->sources[i], goes))
+            return false;
+    if (job->op == TJ_DELETE)
+        return true;
+    if (job->op != TJ_CHECK)
+        return covered_by_any(g, count, job->dest, true);
+    char folder[TJ_PATH_MAX];
+    folder_of(job->dest, folder, sizeof folder);
+    return covered_by_any(g, count, folder, false) || covered_by_any(g, count, job->dest, false);
+}
+
+/* The person can pause or stop an agent (`agents pause`, Ctrl+Alt+Pause):
+ * its programs stop in the kernel, and its jobs here with them, a few
+ * times a second (TR6). A held job waits for the person to resume it.
+ * So does one whose grants no longer cover it (K818): the person took a
+ * grant back while the job ran - the job stops at its next file, never
+ * waiting for its end. */
 static void hold_agents_jobs(struct ts_service *s)
 {
     if (s->os->agent_folders == NULL)
@@ -2646,8 +2680,13 @@ static void hold_agents_jobs(struct ts_service *s)
             continue;
         static struct ts_grant grants[TS_GRANTS_MAX];   /* (main thread only) */
         size_t count = 0;
-        if (s->os->agent_folders(s->os->ctx, job->agent, grants, TS_GRANTS_MAX, &count) < 0 &&
-            pause_job(s, job, "Paused: its agent was paused or stopped."))
+        int err = s->os->agent_folders(s->os->ctx, job->agent, grants, TS_GRANTS_MAX, &count);
+        if (count > TS_GRANTS_MAX)
+            count = TS_GRANTS_MAX;
+        const char *why = err < 0 ? "Paused: its agent was paused or stopped."
+                        : job->sources == NULL || grants_cover_by_name(job, grants, count) ? NULL
+                        : "Paused: the agent's grants no longer cover this job.";
+        if (why != NULL && pause_job(s, job, why))
             job->person_paused = true;
     }
 }

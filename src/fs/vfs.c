@@ -2232,7 +2232,7 @@ struct replace_opts {
 static int rename_once(const char *from, const char *to, const struct replace_opts *replace);
 static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
                      const struct replace_opts *replace, const struct beneath *ba,
-                     const struct beneath *bb);
+                     const struct beneath *bb, const struct file_replace_expect *from_expect);
 
 int vfs_rename(const char *from, const char *to)
 {
@@ -2307,6 +2307,33 @@ static int same_name_locked(struct filesystem *fs, const char *path,
     return (opts->flags & FILE_REPLACE_EXPECT) ? expect_matches(fs, path, &info, opts->expect) : 0;
 }
 
+/* Lock held: K820 - is `path` still the file `expect` describes (a file,
+ * never followed, with its size and modified time to the nanosecond)?
+ * An undo checks a file, then removes or moves it back; with this check
+ * under the same lock as the change, a file changed in between is never
+ * acted on. 0, -ESTALE (changed or gone), -ELOOP (a link), -EISDIR. */
+static int still_expected_locked(struct filesystem *fs, const char *path,
+                                 const struct file_replace_expect *expect)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, path, &info);
+    if (err == -ENOENT)
+        return -ESTALE;
+    if (err < 0)
+        return err;
+    if (info.type == FILE_TYPE_LINK)
+        return -ELOOP;
+    if (info.type != FILE_TYPE_FILE)
+        return info.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    return expect_matches(fs, path, &info, expect);
+}
+
+/* An expectation a program passed: reserved 0, nanoseconds in range. */
+static bool expect_valid(const struct file_replace_expect *expect)
+{
+    return expect == NULL || (expect->reserved == 0 && expect->modified_ns < 1000000000u);
+}
+
 static int replace_locked(struct filesystem *fs, const char *from, const char *to,
                           const struct cred *c, const struct replace_opts *opts)
 {
@@ -2373,7 +2400,7 @@ static int rename_once(const char *from, const char *to, const struct replace_op
         release(fa);
         return err;
     }
-    err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, NULL, NULL);
+    err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, NULL, NULL, NULL);
     release(fb);
     release(fa);
     return err;
@@ -2385,7 +2412,7 @@ static int rename_once(const char *from, const char *to, const struct replace_op
  * checked under the lock. */
 static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
                      const struct replace_opts *replace, const struct beneath *ba,
-                     const struct beneath *bb)
+                     const struct beneath *bb, const struct file_replace_expect *from_expect)
 {
     int err = 0;
     bool same = false;
@@ -2420,6 +2447,10 @@ static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b
             err = security_store_guard(fa, rel_a);
         if (err == 0)
             err = security_store_guard(fa, rel_b);
+        /* K820: the file being moved must still be the one the caller
+         * checked, judged under this lock with the rename. */
+        if (err == 0 && from_expect != NULL)
+            err = still_expected_locked(fa, rel_a, from_expect);
         if (err == 0)
             err = same               ? same_name_locked(fa, rel_a, replace)
                 : replace != NULL    ? replace_locked(fa, rel_a, rel_b, &cred, replace)
@@ -3080,7 +3111,7 @@ int vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
  * itself is never removed here (-EBUSY: it is open).
  */
 static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir,
-                               bool *busy_retry)
+                               const struct file_replace_expect *expect, bool *busy_retry)
 {
     struct beneath *b = kmalloc(sizeof *b);
     char *global = kmalloc(FILE_PATH_MAX);
@@ -3109,6 +3140,9 @@ static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir
                 err = -EBUSY;
             if (err == 0)
                 err = CALLER_MAY(check_remove(fs, relative, &cred));
+            /* K820: only the file the caller checked, under this lock. */
+            if (err == 0 && expect != NULL)
+                err = still_expected_locked(fs, relative, expect);
             if (err == 0)
                 err = dir ? fs->ops->rmdir(fs, relative) : fs->ops->unlink(fs, relative);
             mutex_unlock(&fs->lock);
@@ -3124,23 +3158,32 @@ static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir
     return err;
 }
 
-static int remove_beneath(struct vfs_file *base, const char *path, bool dir)
+static int remove_beneath(struct vfs_file *base, const char *path, bool dir,
+                          const struct file_replace_expect *expect)
 {
+    if (!expect_valid(expect))
+        return -EINVAL;
     bool again = false;
-    int err = remove_beneath_once(base, path, dir, &again);
+    int err = remove_beneath_once(base, path, dir, expect, &again);
     if (err == -EBUSY && again)
-        err = remove_beneath_once(base, path, dir, NULL);
+        err = remove_beneath_once(base, path, dir, expect, NULL);
     return err;
 }
 
 int vfs_unlink_beneath(struct vfs_file *base, const char *path)
 {
-    return remove_beneath(base, path, false);
+    return remove_beneath(base, path, false, NULL);
+}
+
+int vfs_unlink_beneath_known(struct vfs_file *base, const char *path,
+                             const struct file_replace_expect *expect)
+{
+    return remove_beneath(base, path, false, expect);
 }
 
 int vfs_rmdir_beneath(struct vfs_file *base, const char *path)
 {
-    return remove_beneath(base, path, true);
+    return remove_beneath(base, path, true, NULL);
 }
 
 int vfs_mkdir_beneath(struct vfs_file *base, const char *path)
@@ -3264,7 +3307,8 @@ int vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode)
 
 /* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */
 static int rename_beneath_once(struct vfs_file *base, const char *from, const char *to,
-                               const struct replace_opts *replace, bool *busy_retry)
+                               const struct replace_opts *replace,
+                               const struct file_replace_expect *from_expect, bool *busy_retry)
 {
     struct beneath *ba = kmalloc(sizeof *ba), *bb = kmalloc(sizeof *bb);
     char *ga = kmalloc(FILE_PATH_MAX), *gb = kmalloc(FILE_PATH_MAX);
@@ -3296,7 +3340,7 @@ static int rename_beneath_once(struct vfs_file *base, const char *from, const ch
         if (err == 0) {
             err = resolve(gb, &fb, &rel_b);
             if (err == 0) {
-                err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, ba, bb);
+                err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, ba, bb, from_expect);
                 release(fb);
             }
             release(fa);
@@ -3324,9 +3368,21 @@ int vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
     };
     const struct replace_opts *r = replace ? &opts : NULL;
     bool again = false;
-    int err = rename_beneath_once(base, from, to, r, &again);
+    int err = rename_beneath_once(base, from, to, r, NULL, &again);
     if (err == -EBUSY && again)
-        err = rename_beneath_once(base, from, to, r, NULL);
+        err = rename_beneath_once(base, from, to, r, NULL, NULL);
+    return err;
+}
+
+int vfs_rename_beneath_known(struct vfs_file *base, const char *from, const char *to,
+                             const struct file_replace_expect *from_expect)
+{
+    if (from_expect == NULL || !expect_valid(from_expect))
+        return -EINVAL;
+    bool again = false;
+    int err = rename_beneath_once(base, from, to, NULL, from_expect, &again);
+    if (err == -EBUSY && again)
+        err = rename_beneath_once(base, from, to, NULL, from_expect, NULL);
     return err;
 }
 

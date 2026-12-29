@@ -41,7 +41,6 @@
 #define AGENTS_LISTED       32          /* = the kernel's AGENTS_MAX       */
 
 #define TICK_MS             (1000u / TX_PROGRESS_HZ)
-#define JOURNAL_FILE_MAX    (256u * 1024 * 1024)    /* a hostile one is refused */
 #define CONFIG_DEFAULT      "/config/transfers"
 
 struct os_state {
@@ -49,6 +48,9 @@ struct os_state {
     char    trash[FILE_PATH_MAX];       /* "" without one                   */
     mutex_t lock;
     int     instance;                   /* test mode: the folder's .lock, held for life; else -1 */
+    /* K814: our program key (PROCESS_PROGRAM_KEY): every journal is sealed
+     * with it, and only a journal that opens with it is ours. */
+    uint8_t key[TS_SEAL_KEY_SIZE];
 };
 
 static struct os_state st;
@@ -167,6 +169,9 @@ static int os_journals(void *ctx, uint64_t *ids, bool *paused, size_t max, size_
     return r < 0 ? r : 0;
 }
 
+/* A journal is ours only if it opens with our seal (K814; transfer/seal.h):
+ * one planted, changed or from before the seal is refused (-EPROTO), and
+ * the service leaves it alone and counts it. */
 static int os_journal_read(void *ctx, uint64_t id, char **data, size_t *size)
 {
     (void)ctx;
@@ -176,34 +181,12 @@ static int os_journal_read(void *ctx, uint64_t id, char **data, size_t *size)
     int err = journal_path(id, "ktj", path);
     if (err < 0)
         return err;
-    int h = file_open(path, FILE_READ | FILE_NOFOLLOW);
-    if (h < 0)
-        return h;
-    struct file_info info;
-    err = file_fstat(h, &info);
-    if (err == 0 && (info.type != FILE_TYPE_FILE || info.size > JOURNAL_FILE_MAX))
-        err = -EFBIG;
-    char *buf = err == 0 ? malloc(info.size > 0 ? info.size : 1) : NULL;
-    if (err == 0 && buf == NULL)
-        err = -ENOMEM;
-    size_t got = 0;
-    while (err == 0 && got < info.size) {
-        long n = file_read(h, buf + got, info.size - got);
-        if (n < 0)
-            err = (int)n;
-        else if (n == 0)
-            break;                      /* shorter than it said: read what is there */
-        else
-            got += (size_t)n;
-    }
-    handle_close(h);
-    if (err < 0) {
-        free(buf);
-        return err;
-    }
-    *data = buf;
-    *size = got;
-    return 0;
+    err = te_kovalen_read_sealed(path, st.key, id, data, size);
+    if (err == -EPROTO)
+        program_log(LOG_WARNING, "transferk: journal %llu is not sealed by this service "
+                    "(planted, changed, or from before K814): left alone",
+                    (unsigned long long)id);
+    return err;
 }
 
 static int os_journal_remove(void *ctx, uint64_t id)
@@ -247,6 +230,8 @@ static int os_job_fs(void *ctx, uint64_t id, const struct te_fs **fs, void **own
     if (k == NULL)
         return -ENOMEM;
     err = te_kovalen_init(k, path, st.trash[0] ? st.trash : NULL);
+    if (err == 0)
+        err = te_kovalen_seal(k, st.key, id);
     if (err < 0) {
         free(k);
         return err;
@@ -435,10 +420,33 @@ static bool another_transferk(uint32_t uid)
 
 /* `file_lock`: the folder's .lock held for life (test mode and the
  * selftest, each on a folder of its own); else the process rule above. */
+/* Our program key (K814): asked again while the kernel says "not yet"
+ * (the random generator before its first key; the store busy), up to
+ * KEY_WAIT_MS. Without it nothing can be sealed or opened: no service. */
+#define KEY_WAIT_MS   30000u
+#define KEY_PAUSE_MS  250u
+
+static int get_key(void)
+{
+    uint64_t until = uptime_ms() + KEY_WAIT_MS;
+    for (;;) {
+        int err = program_key(st.key);
+        if (err != -EAGAIN || uptime_ms() >= until)
+            return err;
+        sleep_ms(KEY_PAUSE_MS);
+    }
+}
+
 static int set_up(const char *dir, const char *trash, bool file_lock)
 {
     memset(&st, 0, sizeof st);         /* an all-zero mutex is unlocked */
     st.instance = -1;
+    int key_err = get_key();
+    if (key_err < 0) {
+        program_log(LOG_PROBLEM, "transferk: no program key to seal its journals with: %s",
+                    error_name(key_err));
+        return key_err;
+    }
     if (strlen(dir) >= sizeof st.dir || dir[0] != '/')
         return -EINVAL;
     snprintf(st.dir, sizeof st.dir, "%s", dir);
@@ -847,6 +855,41 @@ static int selftest(void)
                        1, &tj) == -EINVAL && last_reply.rule == TX_RULE_TRASH,
           "a restore from outside the Trash refused");
 
+    /* K814: only a journal sealed with our key is ours. The last job's
+     * journal opens; the same records without the seal (planted, or from
+     * before K814) are refused at the next start; sealed again, taken. */
+    uint32_t listed = s.job_count;
+    ts_stop(&s);
+    uint64_t ids[TX_JOBS_MAX], kept = 0;
+    bool marks[TX_JOBS_MAX];
+    size_t journals = 0;
+    CHECK(os_journals(NULL, ids, marks, TX_JOBS_MAX, &journals, &kept) == 0 &&
+          journals == listed, "every journal was listed");
+    char kp[FILE_PATH_MAX];
+    snprintf(kp, sizeof kp, "%s/%llu.ktj", cfg, (unsigned long long)kept);
+    char *records = NULL;
+    size_t records_size = 0;
+    CHECK(kept != 0 && te_kovalen_read_sealed(kp, st.key, kept, &records, &records_size) == 0 &&
+          records_size > 0, "the journal opens with our seal");
+    CHECK(records != NULL && file_save_atomic(kp, records, records_size) == 0, "planted plain");
+    CHECK(ts_init(&s, &the_os, me.uid, trash_files) == 0 && s.refused == 1 &&
+          s.job_count == listed - 1, "a journal without our seal is refused");
+    ts_stop(&s);
+    if (records != NULL) {
+        struct ts_seal seal;
+        char line[TS_SEAL_LINE_SIZE];
+        ts_seal_init(&seal, st.key, kept);
+        ts_seal_add(&seal, records, records_size);
+        ts_seal_line(&seal, line);
+        ts_seal_wipe(&seal);
+        int h = file_open(kp, FILE_WRITE | FILE_APPEND | FILE_NOFOLLOW);
+        CHECK(h >= 0 && file_write(h, line, sizeof line) == (long)sizeof line, "sealed again");
+        if (h >= 0)
+            handle_close(h);
+    }
+    free(records);
+    CHECK(ts_init(&s, &the_os, me.uid, trash_files) == 0 && s.refused == 0 &&
+          s.job_count == listed, "sealed again, it is taken");
     ts_stop(&s);
     handle_close(svc);
     handle_close(mine);

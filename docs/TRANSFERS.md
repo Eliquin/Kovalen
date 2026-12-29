@@ -232,8 +232,9 @@ file system and the FAT32 test disk.
   grants cover (docs/AGENTS.md), and every agent's job waits for the
   person's yes before anything is done (section 16). Each agent's job
   is marked with the agent in the window. The person can pause or stop
-  it; the agent can't resume what the person paused. Action records in
-  the kernel's agent log are later (K818).
+  it; the agent can't resume what the person paused, and a job whose
+  grants are taken back is held at once (K818). Action records in the
+  kernel's agent log are later (K818's remainder).
 - **Clear refusals.** A refused job or file says which rule refused it.
 - **Undo** (section 4).
 
@@ -254,6 +255,17 @@ file system and the FAT32 test disk.
   itself. A volume is never moved. Every `paste_problem` rule stays.
 - The protocol and the journal get fuzzers. TR2 is reviewed by a fresh
   agent (security and concurrency).
+- **Sealed journals (K814).** The journals sit in the person's settings
+  folder, which their programs - and an agent with a write grant there -
+  can write. Every journal write ends with a seal line, an HMAC-SHA-256
+  under a key only transferk holds, so a journal planted or edited by
+  anything else is refused at start (section 12).
+- **Undo acts only on the file it checked (K820).** An undo's removal or
+  move back carries what the check saw (size and modified time to the
+  nanosecond) to the kernel, which judges it under the volume's lock with
+  the change itself (`FILE_BENEATH_UNLINK`/`RENAME` with an expectation);
+  a move's source is deleted the same way. A file written after the check
+  is kept and reported as changed.
 
 ## 8. Tests
 
@@ -373,8 +385,9 @@ against the code:
   `.kpart` files of a resumed job (removed when it finishes). Debt
   (needs file identity in the kernel): the verify read the copy back
   by name, not by the handle it wrote (K811, fixed with `FILE_SAME_AS`);
-  and two identical sticks (same label and size) look like one volume
-  (K812).
+  and two identical sticks (same label and size) looked like one volume
+  (K812, fixed: the volume's identity carries its serial number, the
+  FAT/exFAT volume id or ext4 UUID's word that `VOLUME_LIST` reports).
 
 Each fix has a host test (736 checks) and the kernel tests ran on 1 and
 4 CPUs.
@@ -540,8 +553,29 @@ job, has no `who` line, names another account or says an agent asked
 (agents can't start jobs before TR6) is left alone and counted. A new
 job never takes the number of any journal file there, loaded or not, so
 nothing is appended to a file it didn't make. The folder is the person's
-own settings folder, which their programs can write; a folder only
-transferk can write is debt (K814).
+own settings folder, which their programs can write.
+
+**Sealed journals (K814).** So that a journal there can't be planted or
+edited by another program of the person's (an agent with a write grant
+on Settings, above all), every write to a journal ends with a line
+`seal <64 hex>`: HMAC-SHA-256, under the job's key, of every byte of the
+journal before it except earlier seal lines. The job's key is
+HMAC-SHA-256(program key, "Kovalen transferk journal 1\0" + the job's
+number), so a journal can't be moved to another number. The program key
+is the kernel's `PROCESS_PROGRAM_KEY`: HMAC-SHA-256 of a 32-byte secret
+kept in the security store (`program-key`, made once, carried over from
+the boot's own when the store first comes) with the account and the
+program's path - given only to a program started from `/bin` (the
+read-only boot image), never to an agent. Another program of the person
+gets another key, or none. On reading, what follows the last good seal
+(a write cut by a power cut) is dropped; a seal that doesn't match, a
+malformed one, or a journal with none is refused and counted, and the
+file left alone (a journal from before K814 too: its job is not resumed).
+Before writing to a journal with such a tail, transferk cuts the tail
+away (a safe replace). What a seal can't stop: a journal deleted, or
+replaced by an older sealed one of the same job (K900); `N.paused` marks
+aren't sealed either (a mark removed resumes a paused job, which runs as
+the person did ask it to).
 
 **Cancel** stops the job between files and keeps what is done. Removing
 what the job made, and undo, come with TR5.
@@ -571,8 +605,11 @@ fix (host test 292 checks, ASan/UBSan and ThreadSanitizer):
    and an existing file is never appended to.
 6. The decision inbox had no limit. Now bounded (above).
 7. The decision check passed the item's own kind as the destination's.
-   Harmless (the engine refuses a file over a folder at placing); the
-   journal doesn't record what it found at the destination yet: K815.
+   Harmless (the engine refuses a file over a folder at placing). K815,
+   fixed: the journal's aside record keeps what was found there (a 7th
+   field, the kind; old 6-field records read as unknown), transferk and
+   the window judge decisions by it (a folder in the way: Keep both or
+   Skip, never Replace), and `TX_VERSION` 3 carries it.
 8. A pause or cancel for a job whose thread had ended but wasn't reaped
    was answered as if it ran. Now reaped first.
 9. Decisions for a job that wasn't running stayed in memory until it
@@ -1180,7 +1217,7 @@ differ or are missing listed, with progress and pause like any other job.
    | 4 | `tu_item_path` stops at 64 levels, but a job may have 128: the deepest files drop silently out of checksum lists and put-backs | True | The chain is as deep as the journal allows (`TJ_DEPTH_MAX`, shared now); a deeper one is refused loudly. Host test at 120 levels |
    | 5 | Cancel-and-remove of a move across disks leaves a copy made just before the cancel | True, narrow: only a file between its copy and the deletion of its source, or a source that couldn't be deleted | Fixed (K819): the undo of a move also takes those copies, and removes each, checked, while its original is still there as copied |
    | 6 | An undo across disks of a file with no checksum (made before sums) moves it back unchecked | True | Without a sum, the size and time are checked; a changed file is left as CHANGED. Host test |
-   | 7 | Between the check and the delete or move back, a program can still change the file | True, low: the same window as any check-then-act on a file system without file identity | Debt K820 (with K4's identity work) |
+   | 7 | Between the check and the delete or move back, a program can still change the file | True, low: the same window as any check-then-act on a file system without file identity | Fixed (K820): the kernel judges the checked size and time with the removal or rename itself |
    | 8 | An agent reading `TX_SUMS` / `TX_LEFT` of a big job costs the service time | True but harmless: both are paged (`TX_ITEMS_PER_CALL`) and read-only | Noted here |
    | 9 | The window's Undo and "Remove what it made" act on the job chosen when pressed, which may not be the one the question was about | True | They act only on the job asked about; otherwise "the question was about another job. Ask again." (`-ESTALE`). Window self-test |
    | 10 | The `undone` mark on a job is kept in memory only | True but harmless: the undo's own journal names the job it undoes, so a restart finds it again | Noted here |
@@ -1249,8 +1286,10 @@ the person's: what an agent did stays on record, with its undo, until
 the person forgets it. What the person paused, the agent can't resume.
 Every few seconds transferk holds (pauses) the running or queued jobs
 of an agent that is no longer running (stopped, or no longer the
-person's); only the person resumes those. A grant taken away from a
-running agent is caught at the yes, not mid-job (K818). A journal of an agent's job read back after
+person's); only the person resumes those. At the same ticks it checks
+each running or queued agent's job against the agent's grants as they
+are now, by name (K818): a grant taken back or narrowed to reading holds
+the job at its next file, and only the person resumes it. A journal of an agent's job read back after
 a restart loads paused ("an agent's job waits for you after a
 restart"), and no agent may control it, or an ended one, any more
 (agent numbers come again after a boot). If a file with an asking job's
@@ -1258,7 +1297,10 @@ number appears in the transfers folder before the yes, Allow refuses
 and leaves the file alone.
 
 **What is left for later.** transferk checks the paths when the agent
-asks and again at the yes, then works as the person. The stronger form
+asks, at the yes and a few times a second while the job runs (by name:
+a link or another disk put on the way after the yes isn't judged again
+until a resume), then works as the person; a file being copied when a
+grant goes is finished. The stronger form
 - the worker acting as the agent, so the kernel judges every path as
 it does for the agent itself - needs handles passed between processes
 (K818). transferk doesn't write the kernel's action records yet (a
