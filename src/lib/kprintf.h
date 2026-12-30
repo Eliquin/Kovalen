@@ -85,6 +85,10 @@ bool console_worker_runs(void);
  * setting. And the starved limit in ms; the old one. */
 bool console_worker_pause_for_tests(bool paused);
 uint64_t console_starved_ms_for_tests(uint64_t ms);
+/* How many times the console worker has woken to look for work. */
+uint64_t console_worker_passes_for_tests(void);
+/* How many times handlers found the worker starved (and printed). */
+uint64_t console_starved_count_for_tests(void);
 /* Tests: bytes parked now, not yet printed. */
 size_t console_parked_bytes(void);
 

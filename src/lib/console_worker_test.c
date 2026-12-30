@@ -120,3 +120,72 @@ KTEST(a_scroll_from_an_interrupt_handler_is_drawn_by_the_worker)
     console_catch_up();
     KCHECK_EQ(screen_scrollback_offset(), 0);
 }
+
+/* ---- fresh review (30 December 2026), K1067 ---- */
+
+/* One line parked as a handler would; the bytes parked right after. */
+static size_t park_a_line_as_a_handler(unsigned n)
+{
+    uint64_t flags = irq_save();
+    this_cpu_irq_enter();
+    kprintf("k1067e %04u: a steady stream of interrupt-time text\n", n);
+    size_t parked = console_parked_bytes();
+    this_cpu_irq_exit();
+    irq_restore(flags);
+    return parked;
+}
+
+struct busy_console {
+    size_t parked;
+    uint64_t passes;
+};
+
+/* Runs with the console lock held: park text as a handler (the worker is
+ * woken, on another CPU when there is one), then keep the console for a
+ * while, as a long print does, and count the worker's passes meanwhile. */
+static void hold_the_console(void *context)
+{
+    struct busy_console *busy = context;
+    busy->parked = print_as_a_handler("k1067f");
+    uint64_t before = console_worker_passes_for_tests();
+    uint64_t end = timer_uptime_ns() + 30ull * 1000000ull;
+    while (timer_uptime_ns() < end)
+        cpu_relax();
+    busy->passes = console_worker_passes_for_tests() - before;
+}
+
+KTEST(a_busy_console_does_not_make_the_console_worker_spin)
+{
+    /* Before the fix the worker looked again at once while another CPU
+     * held the console: thousands of passes in 30 ms, a CPU burnt. Now
+     * it sleeps 2 ms (or until a handler's wake) between looks. On one
+     * CPU the worker can't run meanwhile at all; the check still holds. */
+    struct busy_console busy = { 0, 0 };
+    console_locked(hold_the_console, &busy);
+    KCHECK(busy.parked > 0);
+    KCHECK(busy.passes <= 40);
+    KCHECK(parked_drained_within(2000));   /* printed after, by someone */
+}
+
+KTEST(a_steady_stream_the_worker_keeps_up_with_is_not_starved)
+{
+    /* Handlers keep the parking area topped up, so it is never empty, but
+     * the worker prints all along. Before the fix the starved clock ran
+     * from the area's last empty moment, so after the limit handlers fell
+     * back to printing in their interrupt although the worker kept up. */
+    uint64_t limit = console_starved_ms_for_tests(40);
+    uint64_t starved_before = console_starved_count_for_tests();
+    uint64_t end = timer_uptime_ms() + 400;
+    unsigned lines = 0;
+    while (timer_uptime_ms() < end) {
+        if (console_parked_bytes() < 512)
+            (void)park_a_line_as_a_handler(lines++);
+        else
+            thread_yield();
+    }
+    uint64_t starved = console_starved_count_for_tests() - starved_before;
+    console_starved_ms_for_tests(limit);
+    KCHECK(lines > 0);
+    KCHECK_EQ(starved, 0);
+    KCHECK(parked_drained_within(2000));
+}

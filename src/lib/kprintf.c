@@ -114,6 +114,7 @@ static uint64_t starved_ms = CONSOLE_STARVED_MS;   /* tests change it      */
  * the worker next gets to run, handlers print themselves, as before the
  * worker - not only the line that noticed it. */
 static bool worker_starved;
+static uint64_t starved_count;          /* atomic: times it was set       */
 
 static inline size_t parked_length_now(void)
 {
@@ -161,6 +162,13 @@ static void print_parked_locked(void)
         if (length == 0) {
             parked_lost = 0;
             parked_since_ns = 0;
+        } else if (count > 0) {
+            /* Progress: the starved clock measures how long NOBODY has
+             * printed, not how long the area was never empty - under a
+             * steady stream it never empties although the worker keeps
+             * up, and handlers must not fall back to printing in their
+             * interrupt then (fresh review, K1067). */
+            parked_since_ns = timer_uptime_ns() | 1;
         }
         spin_unlock_irqrestore(&parked_lock, flags);
 
@@ -208,9 +216,11 @@ static bool worker_takes_it(void)
 /* parked_lock held: has parked text waited too long for the worker? */
 static bool parked_starved_locked(void)
 {
-    if (parked_length_now() > 0 && parked_since_ns != 0 &&
-        timer_uptime_ns() - parked_since_ns > starved_ms * 1000000ull)
+    if (!worker_starved && parked_length_now() > 0 && parked_since_ns != 0 &&
+        timer_uptime_ns() - parked_since_ns > starved_ms * 1000000ull) {
         worker_starved = true;
+        __atomic_add_fetch(&starved_count, 1, __ATOMIC_RELAXED);
+    }
     return worker_starved;
 }
 
@@ -244,8 +254,10 @@ static void catch_up_in_handler(void)
     spin_unlock(&console_lock);
 }
 
-/* Do what interrupt handlers left for us, if the console is free. */
-void console_catch_up(void)
+/* Do what interrupt handlers left for us, if the console is free.
+ * False when it stopped because another holds the console (that holder
+ * prints the rest when it lets go, console_unlock). */
+static bool catch_up(void)
 {
     /*
      * A full fence first. A handler parks its text (under parked_lock),
@@ -260,11 +272,11 @@ void console_catch_up(void)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (worker_takes_it()) {
         catch_up_in_handler();
-        return;
+        return true;
     }
     while (work_waiting()) {
         if (!spin_trylock(&console_lock))
-            return;                     /* the holder will do it */
+            return false;               /* the holder will do it */
         screen_update_begin();
         print_parked_locked();
         screen_update_end();
@@ -288,7 +300,18 @@ void console_catch_up(void)
         spin_unlock(&console_lock);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);    /* as at the top */
     }
+    return true;
 }
+
+void console_catch_up(void)
+{
+    (void)catch_up();
+}
+
+/* While another thread holds the console, the worker waits this long
+ * (or for a handler's next wake) before it looks again. */
+#define CONSOLE_BUSY_RETRY_MS 2
+static uint64_t worker_passes;          /* atomic; for the tests          */
 
 /* The console worker (K1067, the top): prints what handlers parked and
  * draws their scrolls, with interrupts on. Sleeps until a handler wakes
@@ -307,9 +330,33 @@ static int console_worker(void *unused)
             wait_queue_wait_idle(&worker_queue, &parked_lock, WAIT_FOREVER);
         }
         spin_unlock_irqrestore(&parked_lock, flags);
-        console_catch_up();             /* not in a handler: prints it all */
+        __atomic_add_fetch(&worker_passes, 1, __ATOMIC_RELAXED);
+        if (catch_up())                 /* not in a handler: prints it all */
+            continue;
+        /*
+         * Another CPU holds the console: it prints the parked text when it
+         * lets go (console_unlock). Looking again at once would spin for
+         * as long as it prints - milliseconds of a CPU (fresh review,
+         * K1067). So sleep a little, or until a handler's next wake, and
+         * look again then: the timed retry covers a holder that leaves
+         * work behind (a starved handler prints text, not a scroll).
+         */
+        flags = spin_lock_irqsave(&parked_lock);
+        wait_queue_wait_idle(&worker_queue, &parked_lock,
+                             timer_deadline_ms(CONSOLE_BUSY_RETRY_MS));
+        spin_unlock_irqrestore(&parked_lock, flags);
     }
     return 0;
+}
+
+uint64_t console_worker_passes_for_tests(void)
+{
+    return __atomic_load_n(&worker_passes, __ATOMIC_RELAXED);
+}
+
+uint64_t console_starved_count_for_tests(void)
+{
+    return __atomic_load_n(&starved_count, __ATOMIC_RELAXED);
 }
 
 void console_worker_start(void)

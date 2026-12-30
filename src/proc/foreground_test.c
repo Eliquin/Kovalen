@@ -231,3 +231,61 @@ KTEST(a_terminals_background_job_and_stale_reader_get_no_keys)
     end_it(shell);
     terminal_put(t);
 }
+
+/* A reference of our own on a child (its creator's handle is its
+ * parent's, given up when the parent ends). */
+static struct process *hold(struct process *child)
+{
+    return child != NULL ? process_find(process_pid(child)) : NULL;
+}
+
+/* End a child held by hold() whose parent has ended. */
+static void end_held(struct process *p)
+{
+    if (p == NULL)
+        return;
+    process_kill(p);
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (!process_has_ended(p) && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    process_put(p);
+}
+
+/* Fresh review (30 December 2026), K1066: a parent that ends moves the
+ * screen's reading gate only when who may read changes - its children
+ * were in front through it. Any other exit left every waiting screen
+ * reader with a spurious -ESTALE. */
+KTEST(a_foreground_gate_moves_only_when_an_exit_changes_who_may_read)
+{
+    struct process *shell = start("sleep", NULL, 0);
+    KCHECK(shell != NULL);
+    if (shell == NULL)
+        return;
+    process_set_foreground(process_pid(shell));
+    /* Out of the foreground: a parent and its child. */
+    struct process *other = start("sleep", NULL, 0);
+    struct process *other_child = hold(other != NULL ? start("sleep", other, 0) : NULL);
+    /* In front: the shell's child, and its child (in front through it). */
+    struct process *middle = start("sleep", shell, 0);
+    struct process *leaf = hold(middle != NULL ? start("sleep", middle, 0) : NULL);
+    KCHECK(other_child != NULL);
+    KCHECK(leaf != NULL);
+    if (other_child != NULL && leaf != NULL) {
+        KCHECK(process_in_foreground(leaf));
+        KCHECK(!process_in_foreground(other_child));
+        uint64_t before = tty_gate_generation();
+        end_it(other);                  /* had a child, never in front */
+        other = NULL;
+        KCHECK_EQ(tty_gate_generation(), before);
+        end_it(middle);                 /* the leaf leaves the foreground */
+        middle = NULL;
+        KCHECK(tty_gate_generation() != before);
+        KCHECK(!process_in_foreground(leaf));
+    }
+    process_set_foreground(0);
+    end_held(leaf);
+    end_held(other_child);
+    end_it(middle);
+    end_it(other);
+    end_it(shell);
+}
