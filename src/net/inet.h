@@ -115,9 +115,13 @@ void tcp_timer_hint(uint64_t when);
 /* K1071: an adapter's address `address` went (released: `error`
  * -ENETDOWN; replaced by another: -EADDRNOTAVAIL). Called by
  * net_set_address with net_lock held; the inet thread ends the TCP
- * connections on it soon after (tcp_address_gone) - unless the address
- * is ours again by then. */
+ * connections on it (tcp_address_gone) - a replaced one's at once, a
+ * released one's after ip_address_grace_ms if it is still not ours (ip.c,
+ * ADDRESSES THAT WENT). ip_address_back: it is an adapter's again (also
+ * net_set_address): its note goes. */
 void ip_address_gone(uint32_t address, int error);
+void ip_address_back(uint32_t address);
+extern uint32_t ip_address_grace_ms;    /* 60 s; the tests shorten it */
 /* Is `address` still one a connection may use: ours, or the test link's
  * while a test has it? */
 bool ip_address_still_usable(uint32_t address);
