@@ -1374,6 +1374,21 @@ panel-items-host-test: build/host/panel_items_test
 	@printf '==> host check: '; build/host/panel_items_test
 host-tests: panel-items-host-test
 
+# The Applications launcher's settings and snug size (user/lib/
+# launcher_prefs.c, K1030-K1033): defaults, hostile values, the safe
+# minimum of Lock and Power, sizes for few and many apps, random rooms.
+build/host/launcher_prefs_test: tests/host/launcher_prefs_test.c user/lib/launcher_prefs.c \
+                                user/include/launcher_prefs.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DLAUNCHER_PREFS_HOST -Iuser/include -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/launcher_prefs_test.c user/lib/launcher_prefs.c -o $@
+.PHONY: launcher-prefs-host-test
+launcher-prefs-host-test: build/host/launcher_prefs_test
+	@printf '==> host check: '; build/host/launcher_prefs_test
+host-tests: launcher-prefs-host-test
+
 # The power kit's model (src/drivers/power/power_model.c): known answers
 # and a million random inputs through the fuzzer's checks, strict warnings
 # and the sanitizers (G6).

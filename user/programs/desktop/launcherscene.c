@@ -1,0 +1,344 @@
+/*
+ * launcherscene.c - the Applications launcher's settings checked without
+ * a screen (K1030-K1033; part of `desktop --selftest shell`, shellscene.c
+ * calls it with a scratch settings folder):
+ *
+ *   - each toolbar button hidden alone and shown again, taken while the
+ *     launcher is open (live, as the desktop's two-second settings read
+ *     does it);
+ *   - every button hidden: none drawn while the panel shows its power
+ *     menu; with that hidden too, Lock and Power stay (the safe minimum);
+ *   - hostile values in the settings file, pulled into range, the window
+ *     still on the screen;
+ *   - the window's size following the grid: few apps (narrow, one row),
+ *     today's catalog (snug, no band below), many apps (as tall as the
+ *     room, then the grid scrolls by the wheel), tighter spacing (smaller);
+ *   - the panel at each edge: the window on the screen and off the panel;
+ *   - reference pictures of a launcher with two buttons hidden and
+ *     tighter spacing, in the dark, light and high-contrast looks.
+ *
+ * The default look is shellscene.c's own pictures (shell-launcher and the
+ * edges); this file only adds pictures of settings a person changed.
+ */
+#include "desktop.h"
+#include "golden.h"
+#include "launcher_prefs.h"
+
+#define LCHECK(condition, ...) do {                                             \
+        if (!(condition)) {                                                     \
+            printf("desktop shell scene: launcher: " __VA_ARGS__);              \
+            printf("\n");                                                       \
+            failures++;                                                         \
+        }                                                                       \
+    } while (0)
+
+static int failures;
+
+/* Add `word` to the words in `out` (a space between). */
+static void add_word(char *out, size_t size, const char *word)
+{
+    size_t n = strlen(out);
+    snprintf(out + n, size - n, "%s%s", n > 0 ? " " : "", word);
+}
+
+/* Write [launcher]'s keys (NULL / -1: removed, the default) and tell the
+ * desktop, as its settings read does when the file changed. */
+static void set_prefs(const char *hidden, int64_t columns, int64_t column, int64_t row,
+                      int64_t margin)
+{
+    struct settings *s = desktop.settings;
+    if (hidden != NULL)
+        LCHECK(settings_set_string(s, "launcher", "hidden_shortcuts", hidden) == 0, "set hidden");
+    else
+        settings_remove(s, "launcher", "hidden_shortcuts");
+    static const char *const keys[4] = { "columns", "column_spacing", "row_spacing", "margin" };
+    int64_t v[4] = { columns, column, row, margin };
+    for (int i = 0; i < 4; i++) {
+        if (v[i] == -1)
+            settings_remove(s, "launcher", keys[i]);
+        else
+            LCHECK(settings_set_int(s, "launcher", keys[i], v[i]) == 0, "set %s", keys[i]);
+    }
+    launcher_settings_changed();
+}
+
+static void open_launcher(void)
+{
+    popup_close();
+    panel_open_part("apps");
+    LCHECK(popup.kind == POPUP_LAUNCHER, "it opens");
+}
+
+/* The buttons drawn, as their names ("home search ..."). */
+static void tools_now(char *out, size_t size)
+{
+    int t[LAUNCHER_TOOL_COUNT];
+    int n = launcher_shown_tools(t, LAUNCHER_TOOL_COUNT);
+    out[0] = '\0';
+    for (int i = 0; i < n; i++) {
+        add_word(out, size, launcher_tool_info(t[i])->name);
+    }
+}
+
+static void tools_are(const char *want, const char *why)
+{
+    char got[96];
+    tools_now(got, sizeof got);
+    LCHECK(strcmp(got, want) == 0, "%s: buttons \"%s\", expected \"%s\"", why, got, want);
+}
+
+static bool on_screen(struct gfx_rect r)
+{
+    return r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0 && r.x + r.w <= desktop.width &&
+           r.y + r.h <= desktop.height;
+}
+
+/* The tiles the top of the launcher holds now (stacks, the apps in none). */
+static int top_tiles(void)
+{
+    int n = app_stack_count;
+    for (int i = 0; i < app_count; i++)
+        if (stack_of(i) < 0)
+            n++;
+    return n;
+}
+
+static void buttons(void)
+{
+    set_prefs(NULL, -1, -1, -1, -1);
+    open_launcher();
+    tools_are("home search settings lock power", "by default");
+    /* each alone, live: the launcher stays open and redraws */
+    for (int t = 0; t < LAUNCHER_TOOL_COUNT; t++) {
+        const char *name = launcher_tool_info(t)->name;
+        set_prefs(name, -1, -1, -1, -1);
+        LCHECK(popup.kind == POPUP_LAUNCHER, "still open after hiding %s", name);
+        char want[96] = "";
+        for (int o = 0; o < LAUNCHER_TOOL_COUNT; o++)
+            if (o != t) {
+                add_word(want, sizeof want, launcher_tool_info(o)->name);
+            }
+        tools_are(want, name);
+        set_prefs("", -1, -1, -1, -1);
+        tools_are("home search settings lock power", "shown again");
+    }
+    /* all hidden: none while the panel has its power menu ... */
+    int32_t full_w = popup.rect.w;
+    set_prefs("home search settings lock power", -1, -1, -1, -1);
+    tools_are("", "all hidden, the panel's power menu shown");
+    LCHECK(popup.rect.w <= full_w, "fewer buttons never widen it");
+    /* ... and Lock and Power kept when the panel's power menu is hidden */
+    struct panel_items items;
+    panel_items_default(&items);
+    LCHECK(panel_items_set_hidden(&items, PANEL_ITEM_POWER, true) == 0, "hide the power item");
+    panel_items_use(&items);
+    launcher_settings_changed();
+    tools_are("lock power", "all hidden, no power menu on the panel");
+    /* (and a fresh open the same) */
+    open_launcher();
+    tools_are("lock power", "opened again");
+    panel_items_default(&items);
+    panel_items_use(&items);
+    launcher_settings_changed();
+    tools_are("", "the panel's power menu back");
+    set_prefs(NULL, -1, -1, -1, -1);
+    popup_close();
+}
+
+/* Hand-edited values: pulled into range; the launcher on the screen. */
+static void hostile(void)
+{
+    static const struct { int64_t columns, column, row, margin; } bad[] = {
+        { -40, -7, 99999, -1 },
+        { 1000000, 1000000, -1000000, 1000000 },
+        { INT64_MAX, INT64_MIN, 0, 61 },
+        { 0, 79, 91, 0 },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        set_prefs("power,,  junk\tlock lock", bad[i].columns, bad[i].column, bad[i].row,
+                  bad[i].margin);
+        open_launcher();
+        int c, vis, total, scroll;
+        launcher_grid_facts(&c, &vis, &total, &scroll);
+        LCHECK(c >= LAUNCHER_COLUMNS_MIN && c <= LAUNCHER_COLUMNS_MAX,
+               "hostile set %zu: %d columns", i, c);
+        LCHECK(on_screen(popup.rect), "hostile set %zu: off the screen (%d,%d %dx%d)", i,
+               popup.rect.x, popup.rect.y, popup.rect.w, popup.rect.h);
+        LCHECK(vis >= 1, "hostile set %zu: no row shown", i);
+        tools_are("home search settings", "hostile names");
+    }
+    /* words where numbers go: the defaults */
+    LCHECK(settings_set_string(desktop.settings, "launcher", "columns", "banana") == 0 &&
+           settings_set_string(desktop.settings, "launcher", "row_spacing", "12px") == 0,
+           "set words");
+    settings_remove(desktop.settings, "launcher", "column_spacing");
+    settings_remove(desktop.settings, "launcher", "margin");
+    settings_remove(desktop.settings, "launcher", "hidden_shortcuts");
+    launcher_settings_changed();
+    open_launcher();
+    int c, vis, total, scroll;
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(c == LAUNCHER_COLUMNS_DEFAULT || c == top_tiles(), "words: %d columns", c);
+    set_prefs(NULL, -1, -1, -1, -1);
+    popup_close();
+}
+
+/* The size follows the grid. */
+static void sizes(void)
+{
+    int real_count = app_count;
+    set_prefs(NULL, -1, -1, -1, -1);
+    /* today's catalog: snug, every row shown, no band below */
+    open_launcher();
+    int c, vis, total, scroll;
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    int tiles = top_tiles();
+    int want_c = tiles < LAUNCHER_COLUMNS_DEFAULT ? tiles : LAUNCHER_COLUMNS_DEFAULT;
+    int rows = (tiles + want_c - 1) / want_c;
+    int32_t want_h = LAUNCHER_HEADER_H + LAUNCHER_SEARCH_ROW + rows * LAUNCHER_ROW_DEFAULT +
+                     LAUNCHER_BOTTOM;
+    if (want_h > panel_flyout_room())
+        want_h = panel_flyout_room();
+    LCHECK(c == want_c && popup.rect.h == want_h,
+           "the catalog (%d tiles): %d columns, %d px tall, expected %d and %d", tiles, c,
+           popup.rect.h, want_c, want_h);
+    LCHECK(want_h < panel_flyout_room() ? vis == total : vis < total,
+           "the catalog: %d of %d rows shown", vis, total);
+    int32_t default_w = popup.rect.w, default_h = popup.rect.h;
+    /* tighter spacing: smaller both ways */
+    set_prefs(NULL, -1, 84, 94, 6);
+    LCHECK(popup.rect.w < default_w && popup.rect.h <= default_h,
+           "tighter spacing: %dx%d, not smaller than %dx%d", popup.rect.w, popup.rect.h,
+           default_w, default_h);
+    set_prefs(NULL, -1, -1, -1, -1);
+    LCHECK(popup.rect.w == default_w && popup.rect.h == default_h, "back to the defaults");
+
+    /* few apps: three, no stack (its apps aren't among them) - one row,
+     * three columns, as wide as the toolbar needs at least */
+    app_count = 3;
+    stacks_forget();
+    stacks_load();
+    open_launcher();
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(app_stack_count == 0, "no stack among three apps");
+    struct gfx_rect r = popup.rect;
+    int32_t left = 3 * LAUNCHER_COLUMN_DEFAULT + 2 * LAUNCHER_MARGIN_DEFAULT;
+    LCHECK(c == 3 && total == 1 && vis == 1, "three apps: %d columns, %d rows", c, total);
+    LCHECK(r.h == LAUNCHER_HEADER_H + LAUNCHER_SEARCH_ROW + LAUNCHER_ROW_DEFAULT +
+                  LAUNCHER_BOTTOM, "three apps: %d px tall", r.h);
+    LCHECK(r.w == left + LAUNCHER_PINNED_W, "three apps: %d px wide, expected %d", r.w,
+           left + LAUNCHER_PINNED_W);
+
+    /* many apps: the catalog filled to its limit with copies */
+    for (int i = 3; i < APPS_CATALOG_MAX; i++)
+        apps[i] = apps[i % 3];
+    app_count = APPS_CATALOG_MAX;
+    stacks_forget();
+    stacks_load();
+    open_launcher();
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(popup.rect.h == panel_flyout_room(), "many apps: %d px tall, the room is %d",
+           popup.rect.h, panel_flyout_room());
+    LCHECK(c == LAUNCHER_COLUMNS_DEFAULT && vis < total && scroll == 0,
+           "many apps: %d columns, %d of %d rows", c, vis, total);
+    /* the wheel scrolls the grid, and stops at the last row */
+    struct input_event wheel = { .type = INPUT_EVENT_POINTER, .x = popup.rect.x + 100,
+                                 .y = popup.rect.y + 300, .wheel = -1 };
+    popup.pointer(&wheel);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 3, "the wheel scrolls three rows: %d", scroll);
+    for (int i = 0; i < 20; i++)
+        popup.pointer(&wheel);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == total - vis, "the wheel stops at the end: %d of %d", scroll, total - vis);
+    /* the keys bring the chosen tile into sight */
+    wheel.wheel = 100;
+    popup.pointer(&wheel);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 0, "back at the top: %d", scroll);
+    struct input_event down = { .type = INPUT_EVENT_KEY, .key = KEY_DOWN,
+                                .action = KEY_ACTION_PRESS };
+    for (int i = 0; i < vis + 2; i++)
+        popup.key(&down);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll >= 2, "the arrows scroll the grid: %d", scroll);
+
+    /* the panel at each edge: on the screen, off the panel, with the
+     * defaults and with tight spacing */
+    static const char *const edges[] = { "bottom", "left", "right", "top" };
+    for (int tight = 0; tight < 2; tight++) {
+        if (tight)
+            set_prefs("search", 8, 80, 92, 0);
+        for (size_t e = 0; e < sizeof edges / sizeof edges[0]; e++) {
+            struct panel_shape sh;
+            panel_shape_read(&sh, edges[e], 28, 56, true, false, 4);
+            panel_shape_use(&sh);
+            desktop.work = panel_work_area();
+            open_launcher();
+            struct gfx_rect p = popup.rect, bar = panel_rect();
+            LCHECK(on_screen(p), "%s edge%s: off the screen (%d,%d %dx%d)", edges[e],
+                   tight ? ", tight" : "", p.x, p.y, p.w, p.h);
+            LCHECK(gfx_rect_empty(gfx_rect_intersect(p, bar)),
+                   "%s edge%s: over the panel", edges[e], tight ? ", tight" : "");
+        }
+    }
+    set_prefs(NULL, -1, -1, -1, -1);
+    popup_close();
+    app_count = real_count;
+    apps_catalog_init();                /* the copies go */
+    stacks_load();
+}
+
+/* Two buttons hidden and tighter spacing, in each look. */
+static void pictures(struct gfx_surface *screen)
+{
+    static const uint64_t want[3] = {
+        0xceea768e3e8e3badull, 0x10042d62bc63c406ull, 0x2346fa1cef355112ull,
+    };
+    static const char *const names[3] = {
+        "shell-launcher-tight", "shell-launcher-tight-light", "shell-launcher-tight-contrast",
+    };
+    set_prefs("search settings", 6, 90, 96, 12);
+    for (int l = 0; l < 3; l++) {
+        desktop.choices.dark = l != 1;
+        desktop.choices.high_contrast = l == 2;
+        shell_look_refresh();
+        open_launcher();
+        gfx_reset_clip(screen);
+        compose_scene(screen);
+        if (golden_check("desktop", names[l], screen, want[l]) < 0)
+            failures++;
+    }
+    desktop.choices.dark = 1;
+    desktop.choices.high_contrast = 0;
+    shell_look_refresh();
+    set_prefs(NULL, -1, -1, -1, -1);
+    popup_close();
+}
+
+int launcher_scene(struct gfx_surface *screen, const char *folder)
+{
+    failures = 0;
+    struct settings *saved = desktop.settings;
+    struct gfx_rect saved_work = desktop.work;
+    desktop.settings = settings_open_in(folder, "desktop");
+    LCHECK(desktop.settings != NULL, "a settings file in %s", folder);
+    if (desktop.settings != NULL) {
+        stacks_forget();                /* this file's (none: the defaults) */
+        stacks_load();
+        buttons();
+        hostile();
+        pictures(screen);
+        sizes();
+        settings_close(desktop.settings);
+    }
+    desktop.settings = saved;
+    struct panel_shape top;
+    panel_shape_read(&top, "top", 28, 56, true, false, 4);
+    panel_shape_use(&top);
+    desktop.work = saved_work;
+    stacks_forget();
+    stacks_load();
+    popup_close();
+    return failures;
+}

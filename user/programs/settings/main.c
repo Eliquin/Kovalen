@@ -934,7 +934,8 @@ void settings_headless_end(kui_app *a)
 
 int settings_scene(int which, struct gfx_surface *out)
 {
-    static const struct { const char *page, *search; int32_t w, h; } scenes[SETTINGS_SCENE_COUNT] = {
+    static const struct { const char *page, *search; int32_t w, h; const char *anchor; }
+        scenes[SETTINGS_SCENE_COUNT] = {
         [SETTINGS_SCENE_APPEARANCE]    = { "personalisation", "", 900, 620 },
         [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", "", 900, 620 },
         [SETTINGS_SCENE_REGION]        = { "time/region", "", 900, 620 },
@@ -948,6 +949,17 @@ int settings_scene(int which, struct gfx_surface *out)
         [SETTINGS_SCENE_PANEL_CONTRAST] = { "personalisation/panel", "", 900, 620 },
         [SETTINGS_SCENE_PANEL_LIGHT]    = { "personalisation/panel", "", 900, 620 },
         [SETTINGS_SCENE_DEFAULTS]       = { "apps/defaults", "", 900, 900 },
+        /* (K1030-K1033) the panel page scrolled to its end, where the
+         * launcher's section is (kui_reveal brings the last card, Start
+         * again, into sight at the bottom), with settings that can be
+         * saved (in memory) so its controls are live: Search hidden, the
+         * icons 96 px apart */
+        [SETTINGS_SCENE_LAUNCHER]          = { "personalisation/panel", "", 900, 900,
+                                               "Usual arrangement" },
+        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "personalisation/panel", "", 900, 900,
+                                               "Usual arrangement" },
+        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "personalisation/panel", "", 900, 900,
+                                               "Usual arrangement" },
     };
     memset(out, 0, sizeof *out);
     if (which < 0 || which >= SETTINGS_SCENE_COUNT)
@@ -957,8 +969,22 @@ int settings_scene(int which, struct gfx_surface *out)
         return -ENOMEM;
     kui_app *a = NULL;
     scene_high_contrast = which == SETTINGS_SCENE_ACCESSIBILITY_CONTRAST ||
-                          which == SETTINGS_SCENE_PANEL_CONTRAST;
-    bool light = which == SETTINGS_SCENE_PANEL_LIGHT;
+                          which == SETTINGS_SCENE_PANEL_CONTRAST ||
+                          which == SETTINGS_SCENE_LAUNCHER_CONTRAST;
+    bool light = which == SETTINGS_SCENE_PANEL_LIGHT || which == SETTINGS_SCENE_LAUNCHER_LIGHT;
+    struct settings *saved_desktop = app.desktop;
+    if (scenes[which].anchor != NULL) {
+        /* desktop settings kept in memory only (the folder doesn't exist) */
+        app.desktop = settings_open_in("/settings-scene-no-such-folder", "desktop");
+        if (app.desktop == NULL) {
+            app.desktop = saved_desktop;
+            gfx_surface_free(out);
+            memset(out, 0, sizeof *out);
+            return -ENOMEM;
+        }
+        (void)settings_set_string(app.desktop, "launcher", "hidden_shortcuts", "search");
+        (void)settings_set_int(app.desktop, "launcher", "column_spacing", 96);
+    }
     int r = settings_headless_start(scenes[which].page, w, h, &a);
     if (r == 0 && (scene_high_contrast || light)) {
         /* what the runner does when the desktop says high contrast is on
@@ -978,12 +1004,22 @@ int settings_scene(int which, struct gfx_surface *out)
                                .text_len = (uint32_t)strlen(q), .time_ms = st.now };
         kui_app_event(a, &e);
     }
+    if (r == 0 && scenes[which].anchor != NULL) {
+        kui_id row = parts_anchor(scenes[which].anchor);
+        r = row != 0 ? kui_reveal(kui_app_ui(a), row) : -ENOENT;
+        if (r == 0)
+            r = kui_app_frame(a, w, h);
+    }
     if (r == 0)
         r = settings_headless_settle(a, w, h, 6);
     if (r == 0)
         kui_paint(kui_app_ui(a), out, true);
     if (a != NULL)
         settings_headless_end(a);
+    if (scenes[which].anchor != NULL) {
+        settings_close(app.desktop);
+        app.desktop = saved_desktop;
+    }
     scene_high_contrast = false;
     if (r < 0) {
         gfx_surface_free(out);

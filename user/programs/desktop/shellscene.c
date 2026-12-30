@@ -92,7 +92,7 @@ struct shot {
     uint64_t contrast;                  /* high contrast's (TK9)             */
 };
 static const struct shot shots[] = {
-    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x4b31017f5f209b6cull, 0xa472f4a45da1cb05ull, 0x5ce8554513408c4bull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
+    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0xa94817469c442d53ull, 0x102ac5832ba1bd27ull, 0x6201133529f96c6aull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
     { "shell-calendar", 0x6cf09bb4a341b94full, 0xf3015a4729602abeull, 0x19af1cd6eb5777ffull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull, 0x66fa9501b0ffc025ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull, 0x566c3034d5d000caull },
     { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull, 0x6d26a4a2bff10bc0ull }, { "shell-volume", 0x2b4b3575d319c157ull, 0xe4c3e8e1403156b7ull, 0xbfa355d034b9fe95ull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull, 0xf44c46de7ca7ad81ull },
 };
@@ -852,6 +852,7 @@ int shell_scene(void)
     snprintf(folder, sizeof folder, "/tmp/desktop-shell-%lld", (long long)getpid());
     if (dir_create(folder) == 0) {
         failures += volume_scene(&screen, folder);
+        failures += launcher_scene(&screen, folder);    /* K1030-K1033 */
         struct op_report r;
         report_init(&r);
         delete_tree(folder, &r, NULL);
@@ -921,13 +922,13 @@ int shell_scene(void)
         int32_t gap;
         uint64_t expected;
     } shape_shots[] = {
-        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x2eab229075093e77ull },
-        { "shell-left", "apps", "left", 56, false, 4, 0xc10b11a0813e505eull },
+        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x0fb0ad7c552a1a71ull },
+        { "shell-left", "apps", "left", 56, false, 4, 0xb5d1440751396c2cull },
         { "shell-left-calendar", "clock", "left", 56, false, 4, 0xd962c62ce4e48a0bull },
         { "shell-right", "windows", "right", 56, false, 4, 0x5cf2d2978f1c5515ull },
         { "shell-right-wide", "windows", "right", 200, false, 4, 0xc0ae7f5620f5a223ull },
         { "shell-top-thick", "power", "top", 48, false, 4, 0x72494bdf07dd5209ull },
-        { "shell-gap0", "apps", "top", 28, false, 0, 0xc716147459d457e0ull },
+        { "shell-gap0", "apps", "top", 28, false, 0, 0x987e67890ceb2cfeull },
         { "shell-autohide", NULL, "top", 28, true, 4, 0x4744ba7c5cbed732ull },
     };
     for (size_t i = 0; i < sizeof shape_shots / sizeof shape_shots[0]; i++) {

@@ -165,6 +165,7 @@ struct stack {
 extern struct stack app_stacks[STACK_MAX];
 extern int app_stack_count;
 void stacks_load(void);
+void stacks_forget(void);               /* read again when next asked (K1037) */
 bool app_pinned(int app);
 bool app_pinnable(int app);             /* a program, not a desktop window */
 void app_set_pinned(int app, bool on);
@@ -727,6 +728,9 @@ bool desktop_cal_now(struct cal_date *today, int *minute_of_day, int64_t *second
 /* `desktop --selftest shell` (shellscene.c): the Pantheon screen, its
  * panel and each drop-down, as pictures. The number that differ. */
 int shell_scene(void);
+/* The launcher's settings (launcherscene.c, K1030-K1033): checks and
+ * pictures with a scratch settings file in `folder`; failures counted. */
+int launcher_scene(struct gfx_surface *screen, const char *folder);
 /* Open a panel part's drop-down by its name ("apps", "clock" ...;
  * panel.c). False for an unknown name. */
 bool panel_open_part(const char *name);
@@ -748,6 +752,7 @@ struct gfx_rect panel_work_area(void);
  * goes along a top or bottom panel. */
 struct gfx_rect panel_flyout(struct gfx_rect anchor, int32_t x, int32_t w, int32_t h);
 int32_t panel_flyout_room(void);
+int32_t panel_flyout_room_across(void);   /* the widest a drop-down may be */
 void panel_autohide_pointer(int32_t x, int32_t y);
 bool panel_resizing(void);
 void panel_resize_pointer(const struct input_event *e);
@@ -914,6 +919,14 @@ void brightness_load(void);
 /* -------------------------------------------------------- launcher.c -- */
 
 void launcher_toggle(void);
+/* The settings changed: an open launcher takes the new buttons, spacing
+ * and size (K1030-K1033). */
+void launcher_settings_changed(void);
+/* The scene's and selftest's view of the open launcher: its toolbar
+ * buttons (launcher_prefs.h ids, left to right; returns how many), its
+ * grid's columns, rows shown, rows in all and rows scrolled past. */
+int launcher_shown_tools(int *out, int max);
+void launcher_grid_facts(int *columns, int *rows_visible, int *rows_total, int *scroll);
 
 /* ------------------------------------------------------------ pop-ups -- */
 

@@ -459,8 +459,14 @@ enum { SETTINGS_SCENE_APPEARANCE, SETTINGS_SCENE_ACCESSIBILITY, SETTINGS_SCENE_R
        SETTINGS_SCENE_NOTIFICATIONS, SETTINGS_SCENE_SHORT, SETTINGS_SCENE_SEARCH,
        SETTINGS_SCENE_PANEL, SETTINGS_SCENE_ACCESSIBILITY_CONTRAST,
        SETTINGS_SCENE_PANEL_CONTRAST, SETTINGS_SCENE_PANEL_LIGHT, SETTINGS_SCENE_DEFAULTS,
+       SETTINGS_SCENE_LAUNCHER, SETTINGS_SCENE_LAUNCHER_LIGHT, SETTINGS_SCENE_LAUNCHER_CONTRAST,
        SETTINGS_SCENE_COUNT };
 int settings_scene(int which, struct gfx_surface *out);
+/* page_panel.c, for the self-test (K1030-K1033): send the launcher
+ * section's control `what` ("tool", "columns", "column", "row", "margin",
+ * "reset") the message a person's (or another source's) change would,
+ * with `choice` (a tool's id) and `value`. -EINVAL for an unknown name. */
+int panel_launcher_test_send(const char *what, int choice, int64_t value, uint32_t source);
 /* main.c, for the self-tests: the window without a screen, on `page`,
  * w x h pixels (0, or an error; *out is the app to end in any case if
  * not NULL); time passing; the end. */
@@ -651,6 +657,10 @@ void part_row_open(kui_ui *ui, const char *label, const char *detail);
  * app_catalog.h); `version` changes when its pixels do. */
 void part_row_open_picture(kui_ui *ui, const char *label, const char *detail,
                            const struct gfx_surface *picture, uint64_t version);
+/* The same with a 20-point drawn picture (K1030: the launcher's own
+ * toolbar icons, in the theme's text colour). */
+void part_row_open_painted(kui_ui *ui, const char *label, const char *detail,
+                           const struct kui_painter *painter);
 /* For the selftest (K681): Settings > Sound shows these programs and a
  * sound device, not the computer's (NULL: the computer's again). */
 void sound_test_programs(const struct audio_program *list, size_t count);

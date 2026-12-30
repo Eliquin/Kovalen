@@ -206,6 +206,29 @@ void part_row_open_picture(kui_ui *ui, const char *label, const char *detail,
     }
 }
 
+void part_row_open_painted(kui_ui *ui, const char *label, const char *detail,
+                           const struct kui_painter *painter)
+{
+    uint64_t key = fresh_key("row", label);
+    if (p.depth <= DEPTH_MAX)
+        anchor_add(label, kui_child_id(parent_id(), key));
+    bool lit = same_name(label, p.flash);
+    open_tracked(ui, KUI_ROW, (struct kui_props){
+        .key = key, .width = KUI_GROW, .min_height = 44, .gap = 12,
+        .align_y = KUI_CENTER, .pad = { .left = 14, .right = 14, .top = 6, .bottom = 6 },
+        .radius = 6, .name = label,
+        .background = lit ? KUI_TOKEN(KUI_C_ROW_SELECTED) : (struct kui_color){ 0 } });
+    if (painter != NULL)
+        kui_custom(ui, .key = kui_key("picture"), .painter = painter,
+                   .width = KUI_FIXED(20), .height = KUI_FIXED(20));
+    kui_column(ui, .key = kui_key("words"), .width = KUI_GROW, .gap = 1) {
+        kui_text(ui, label, .flags = KUI_WRAP, .width = KUI_GROW);
+        if (detail != NULL && detail[0] != '\0')
+            kui_text(ui, detail, .flags = KUI_WRAP, .width = KUI_GROW,
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+    }
+}
+
 void part_line(kui_ui *ui)
 {
     kui_row(ui, .key = fresh_key("line", ""), .width = KUI_GROW,
