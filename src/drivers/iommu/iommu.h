@@ -112,9 +112,16 @@ int  iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages);
  * (UNIT_FAILED: the unit fails closed, translation stays on). Display
  * devices are never stopped (the screen is scanned out by them). Its
  * driver is told through the function it registered, from the IOMMU's
- * thread, without the IOMMU's lock: it should give up the device (free
- * its DMA memory, report the device as failed). New DMA mappings for a
- * stopped device fail with -EIO.
+ * thread, without the IOMMU's lock (K1050: every DMA driver registers
+ * one - NVMe, AHCI, xHCI, HD Audio, e1000, rtl8168, iwlwifi). The
+ * function gives the device up at once: it marks the device stopped or
+ * dead with an atomic flag, wakes every thread waiting for the device
+ * (so their waits end now, not at their time limit), and reports it with
+ * iommu_report_stop. It must not wait for the driver's own locks (a
+ * command may hold one for its whole time limit) and frees no DMA
+ * memory (a driver thread may still be using it; the memory stays, as
+ * after a time-out). New DMA mappings for a stopped device fail with
+ * -EIO.
  */
 enum iommu_stop_reason {
     IOMMU_STOP_QUARANTINE = 1,  /* too many refused accesses in a second    */
@@ -126,6 +133,18 @@ typedef void (*iommu_stop_fn)(const struct pci_device *dev, enum iommu_stop_reas
  * 0, or -ENODEV for a device the IOMMU does not know. */
 int  iommu_on_stop(const struct pci_device *dev, iommu_stop_fn fn, void *context);
 bool iommu_device_stopped(const struct pci_device *dev);
+/* "too many refused DMA accesses in a second" / "its IOMMU unit failed". */
+const char *iommu_stop_reason_text(enum iommu_stop_reason why);
+/*
+ * A stop function's report (any thread, no locks held): the log line
+ * "NAME (00:1d.0): stopped by the IOMMU (REASON); its driver gave it up",
+ * and in the driver list (driver_list.h) the device detached and the
+ * driver's message saying the same - the machine-readable state the
+ * System Monitor and an agent read. `driver` is an enum driver_id; pci
+ * NULL (pretend hardware in the tests): the log line only.
+ */
+void iommu_report_stop(int driver, const struct pci_device *pci, const char *name,
+                       enum iommu_stop_reason why);
 
 /* Tests: the quarantine's limit per second (0: the default 32), returns
  * the old one; stop dev as a failed unit stops its devices (0, -ENODEV
@@ -133,6 +152,8 @@ bool iommu_device_stopped(const struct pci_device *dev);
  * lift a stop (0, -EINVAL if it was not stopped) - the caller switches
  * bus mastering on again. */
 uint32_t iommu_test_quarantine_limit(uint32_t per_second);
+/* Tests (K1050): the stop function registered for dev, or NULL. */
+iommu_stop_fn iommu_test_stop_fn(const struct pci_device *dev);
 int  iommu_test_fail_closed(const struct pci_device *dev);
 int  iommu_test_release(const struct pci_device *dev);
 /* Tests only (K882): the lockdown's failure path. The next `devices`

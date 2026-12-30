@@ -106,6 +106,8 @@ struct mutex *xhci_test_fake_lock(struct xhci *x);
 struct hwinfo_usb;
 void xhci_test_fake_describe(struct xhci *x, struct hwinfo_usb *out);
 void xhci_test_fake_stop(struct xhci *x);
+/* What the IOMMU does when it stops the controller (K1050). */
+void xhci_test_fake_iommu_stop(struct xhci *x);
 
 /*
  * Pretend hardware for cameras (uvc_test.c): a USB Video Class device on

@@ -269,6 +269,11 @@ struct iwl {
     bool        alive;
     bool        dead;           /* a firmware error: needs a restart     */
     bool        fw_error;       /* ... asked for; done on the next poll  */
+    /* 0, or the enum iommu_stop_reason the IOMMU stopped the card's DMA
+     * for (atomic; iwl_iommu_stopped, K1050): given up for this boot, no
+     * restart, no start. */
+    int         iommu_stop;
+    bool        iommu_stop_seen;    /* op_poll told the station layer    */
     struct iwl_restart_log restarts;
     unsigned    restarts_total; /* since boot, for the log               */
     uint32_t    lmac_error_table, umac_error_table;
@@ -488,6 +493,9 @@ void     iwl_restart_log_clear(struct iwl_restart_log *log);
 /* Forget everything the firmware knew (MAC, link, PHY, station, scan,
  * waits): after a stop the new firmware knows none of it. */
 void     iwl_forget_contexts(struct iwl *d);
+/* Tests (iwl_pcie.c, K1050): a card on RAM "registers" whose DMA the
+ * IOMMU stopped is not started again (NULL, or what went wrong). */
+const char *iwl_test_iommu_stop(volatile uint8_t *regs);
 /* Tests (iwl_pcie.c): the firmware load on RAM "registers". */
 const char *iwl_test_boot(volatile uint8_t *regs, const struct iwl_fw *fw, size_t *pages_used,
                           bool *ctxt_ok);

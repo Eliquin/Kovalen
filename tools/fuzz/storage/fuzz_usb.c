@@ -66,6 +66,26 @@ struct thread *thread_create(const char *name, int (*fn)(void *), void *arg)
     return NULL;
 }
 void thread_detach(struct thread *t) { (void)t; }
+/* The controller's wake-up (xhci_defaults): one thread, no interrupts. */
+#include "sync/semaphore.h"
+void semaphore_init(struct semaphore *s, uint64_t count, const char *name)
+{
+    (void)name;
+    s->count = count;
+}
+/* No IOMMU here (K1050): nothing ever stops the controller. */
+#include "drivers/iommu/iommu.h"
+#include "lib/errno.h"
+int iommu_on_stop(const struct pci_device *dev, iommu_stop_fn fn, void *context)
+{
+    (void)dev; (void)fn; (void)context;
+    return -ENODEV;                                     /* not guarded */
+}
+void iommu_report_stop(int driver, const struct pci_device *pci, const char *name,
+                       enum iommu_stop_reason why)
+{
+    (void)driver; (void)pci; (void)name; (void)why;
+}
 void input_devices_add(uint32_t devices) { (void)devices; }
 void input_report_key(uint16_t key, bool pressed) { (void)key; (void)pressed; }
 void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
