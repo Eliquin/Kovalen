@@ -184,7 +184,9 @@ table. `struct page` (settingsapp.h):
   keys a container with `part_anchor_key(name)`;
 - `enter` (shown), `view` (describe it: kui re-runs it after every
   message and diffs, so a page never asks for a redraw), `update(id,
-  choice, msg)`, `tick` (once a second), `work` (one short background
+  choice, msg)` (`choice` is the byte the control's PMC(id, choice)
+  carries - a segment's index, 0 for PM(id); a switch's, slider's or
+  spin box's new value is `msg->value`, never `choice`: K1042), `tick` (once a second), `work` (one short background
   step; returns when to be called again), `leave` (close dialogs, wipe
   what was typed);
 - `person_only`: see below.

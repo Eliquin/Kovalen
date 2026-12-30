@@ -203,6 +203,15 @@ static void view_drops(kui_ui *ui)
     part_close(ui);
 }
 
+/* The examples the "Other rules" note gives, without "firewall ": the
+ * selftest parses each with net_fw_rule2_parse, as the firewall command
+ * does, so a rule it refuses can't be shown again (K1044: the note said
+ * "block in with 10.0.0.5", but "with" is for both directions). */
+const char *const firewall_rule_examples[2] = {
+    "block with 10.0.0.5",
+    "allow out tcp 443 app mail",
+};
+
 /* The rules, the guard's blocks and "Why?" from plain values (the page
  * fills them from the kernel; the self-test from fixed ones). */
 void firewall_model_section(kui_ui *ui, const struct fw_model_view *v)
@@ -228,12 +237,13 @@ void firewall_model_section(kui_ui *ui, const struct fw_model_view *v)
                    "Everything not allowed above stays out; programs here may go out", NULL);
     }
     part_close(ui);
-    char note[240];
+    char note[320];
     snprintf(note, sizeof note, "%s%sA block rule wins over every allow rule. New block, "
              "outgoing, app and timed rules are made with the 'firewall' command, as root "
-             "('firewall block in with 10.0.0.5', 'firewall allow out tcp 443 app mail').",
+             "('firewall %s', 'firewall %s').",
              v->rule_more > 0 ? "More rules than shown here: 'firewall rules' lists all. " : "",
-             v->redacted ? "How much an app's rules were used is root's to see. " : "");
+             v->redacted ? "How much an app's rules were used is root's to see. " : "",
+             firewall_rule_examples[0], firewall_rule_examples[1]);
     part_note(ui, note);
 
     part_heading(ui, "Blocked by the scan guard");

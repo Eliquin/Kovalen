@@ -2459,6 +2459,117 @@ static void test_launcher_section(void)
     (void)delete_tree(folder, &rep, NULL);
 }
 
+/* K1042: Settings > Storage, Copying and moving. The owner clicked
+ * "Verify copies" and "Notify me when all transfers are done" on the
+ * Legion and neither moved: update() read the message's choice byte
+ * (always 0 for a switch) instead of its value, so every click wrote
+ * "off". Each switch is clicked here as the person, through kui, the
+ * way a mouse does: it flips, the drawn switch says so, the file on disk
+ * says so (opened afresh), and a second click turns it back. "When a
+ * name is taken" (a segmented choice) the same way. In a settings folder
+ * of its own. */
+static bool control_line(kui_ui *ui, kui_id id, char *line, size_t size)
+{
+    static char text[262144];
+    size_t n = kui_meaning(ui, text, sizeof text);
+    CHECK(n < sizeof text);
+    char want[32];
+    snprintf(want, sizeof want, " id=%016llx", (unsigned long long)id);
+    const char *at = strstr(text, want);
+    if (at == NULL)
+        return false;
+    const char *start = at, *end = strchr(at, '\n');
+    while (start > text && start[-1] != '\n')
+        start--;
+    size_t len = end != NULL ? (size_t)(end - start) : strlen(start);
+    if (len >= size)
+        len = size - 1;
+    memcpy(line, start, len);
+    line[len] = '\0';
+    return true;
+}
+
+static bool storage_on_disk(const char *folder, const char *key)
+{
+    struct settings *fresh = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+    CHECK(fresh != NULL);
+    bool on = fresh != NULL && settings_get_bool(fresh, "files", key, false);
+    settings_close(fresh);
+    return on;
+}
+
+static void test_storage_switches(void)
+{
+    char folder[64];
+    snprintf(folder, sizeof folder, "/tmp/settings-storage-%ld", (long)getpid());
+    struct op_report rep = { 0 };
+    (void)delete_tree(folder, &rep, NULL);
+    CHECK_EQ(dir_create(folder), 0);
+    struct settings *saved = app.system;
+    app.system = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+    CHECK(app.system != NULL);
+    if (app.system == NULL) {
+        app.system = saved;
+        return;
+    }
+    static const struct { const char *row, *key; } sw[] = {
+        { "Verify copies", "verify_copies" },
+        { "Notify me when all transfers are done", "notify_done" },
+    };
+    kui_app *a = NULL;
+    int r = settings_headless_start("storage", 900, 2400, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0) {
+        kui_ui *ui = kui_app_ui(a);
+        CHECK_EQ(settings_headless_settle(a, 900, 2400, 4), 0);
+        for (size_t i = 0; i < sizeof sw / sizeof sw[0]; i++) {
+            for (int click = 0; click < 2; click++) {
+                bool want = click == 0;     /* on, then off again */
+                kui_id id = parts_anchor_control(sw[i].row);
+                CHECK(id != 0);
+                CHECK_EQ(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+                CHECK_EQ(settings_headless_settle(a, 900, 2400, 4), 0);
+                struct system_prefs p;
+                app_system_prefs(&p);
+                bool held = i == 0 ? p.verify_copies : p.notify_done;
+                char line[512];
+                bool drawn = control_line(ui, id, line, sizeof line) &&
+                             (strstr(line, "checked") != NULL);
+                bool disk = storage_on_disk(folder, sw[i].key);
+                checks++;
+                if (held != want || drawn != want || disk != want) {
+                    failures++;
+                    printf("settings selftest: FAILED: storage switch \"%s\" click %d: "
+                           "read %d, drawn %d, on disk %d (wanted %d)\n", sw[i].row,
+                           click + 1, held, drawn, disk, want);
+                }
+                /* the other switch is left as it was (off) */
+                CHECK(!storage_on_disk(folder, sw[1 - i].key));
+            }
+        }
+        /* When a name is taken: Rename, then Ask me again */
+        kui_id clash = parts_anchor_control("When a name is taken");
+        CHECK(clash != 0);
+        static const char *const names[] = { "ask", "rename" };
+        for (int pick = 1; pick >= 0; pick--) {
+            CHECK_EQ(kui_act(ui, kui_child_id(clash, kui_key_n("seg", (uint64_t)pick)),
+                             KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+            CHECK_EQ(settings_headless_settle(a, 900, 2400, 4), 0);
+            struct settings *fresh = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+            CHECK(fresh != NULL);
+            if (fresh != NULL)
+                CHECK_STR(settings_get_string(fresh, "files", "name_clash", ""), names[pick]);
+            settings_close(fresh);
+        }
+        settings_headless_end(a);
+    }
+    settings_remove_all(app.system);
+    settings_save(app.system);
+    settings_close(app.system);
+    app.system = saved;
+    (void)delete_tree(folder, &rep, NULL);
+}
+
 /* ------------------------------------------- the firewall and router -- */
 
 /*
@@ -2469,9 +2580,9 @@ static void test_launcher_section(void)
  * high-contrast themes (a change of look changes a hash: the picture is
  * looked at, then the number made again).
  */
-#define GOLDEN_FIREWALL_DARK      0xe896482bd39b0ff1ull
-#define GOLDEN_FIREWALL_LIGHT     0x698b86515e8e5975ull
-#define GOLDEN_FIREWALL_CONTRAST  0x1887b646f648a384ull
+#define GOLDEN_FIREWALL_DARK      0x5b8b017be78885e3ull
+#define GOLDEN_FIREWALL_LIGHT     0x81c8f75ac74cb3e8ull
+#define GOLDEN_FIREWALL_CONTRAST  0x489c87cd56fe2ea2ull
 #define GOLDEN_ROUTER_DARK        0xff38e8b676873566ull
 #define GOLDEN_ROUTER_LIGHT       0x3b5c5e74e43b4bedull
 #define GOLDEN_ROUTER_CONTRAST    0xd0f8c6c45965ad5dull
@@ -2533,6 +2644,23 @@ static int draw_section_picture(const char *name, int theme, int32_t w, int32_t 
 
 static void test_firewall_view(void)
 {
+    /* K1044: the note's examples are rules the firewall command takes
+     * (the same parser); "block in with" is not one ("with" is both). */
+    for (size_t i = 0; i < 2; i++) {
+        struct net_fw_rule2 ex;
+        checks++;
+        if (!net_fw_rule2_parse(firewall_rule_examples[i], &ex)) {
+            failures++;
+            printf("settings selftest: FAILED: firewall example '%s' is refused\n",
+                   firewall_rule_examples[i]);
+        }
+    }
+    {
+        struct net_fw_rule2 ex;
+        CHECK(!net_fw_rule2_parse("block in with 10.0.0.5", &ex));  /* the old one */
+        CHECK(net_fw_rule2_parse(firewall_rule_examples[0], &ex) &&
+              ex.action == NET_FW_BLOCK && ex.direction == NET_FW_BOTH && ex.prefix == 32);
+    }
     /* Which rules are the "Allowed ports" (the kernel's is_v1). */
     struct net_fw_rule2 port = { .action = NET_FW_ALLOW, .direction = NET_FW_IN,
                                  .protocol = NET_FW_PROTO_TCP, .port_first = 22,
@@ -2775,6 +2903,7 @@ int selftest_run(void)
     test_sound_names();
     test_sidebar();
     test_launcher_section();
+    test_storage_switches();
     test_defaults();
     test_trash();
     test_clipboard();
