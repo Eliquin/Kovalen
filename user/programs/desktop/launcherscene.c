@@ -14,8 +14,13 @@
  *     today's catalog (snug, no band below), many apps (as tall as the
  *     room, then the grid scrolls by the wheel), tighter spacing (smaller);
  *   - the panel at each edge: the window on the screen and off the panel;
+ *   - (K1043) the person's most height: few apps unchanged, many apps
+ *     cut to it and scrolled by the wheel and the arrows, a stack still
+ *     showing a row at the least height, hostile values pulled into
+ *     range, the panel at each edge, live while open;
  *   - reference pictures of a launcher with two buttons hidden and
- *     tighter spacing, in the dark, light and high-contrast looks.
+ *     tighter spacing, and of a short launcher scrolled, in the dark,
+ *     light and high-contrast looks.
  *
  * The default look is shellscene.c's own pictures (shell-launcher and the
  * edges); this file only adds pictures of settings a person changed.
@@ -59,6 +64,17 @@ static void set_prefs(const char *hidden, int64_t columns, int64_t column, int64
         else
             LCHECK(settings_set_int(s, "launcher", keys[i], v[i]) == 0, "set %s", keys[i]);
     }
+    launcher_settings_changed();
+}
+
+/* (K1043) [launcher] max_height (-1: removed, the default: no limit). */
+static void set_max_height(int64_t v)
+{
+    if (v == -1)
+        settings_remove(desktop.settings, "launcher", "max_height");
+    else
+        LCHECK(settings_set_int(desktop.settings, "launcher", "max_height", v) == 0,
+               "set max_height");
     launcher_settings_changed();
 }
 
@@ -212,6 +228,22 @@ static void sizes(void)
            default_w, default_h);
     set_prefs(NULL, -1, -1, -1, -1);
     LCHECK(popup.rect.w == default_w && popup.rect.h == default_h, "back to the defaults");
+    /* (K1043) the least height, in a stack (its title row too): still a
+     * whole row of its apps. Enter with nothing chosen opens the first
+     * tile, and stacks come first. */
+    set_max_height(LAUNCHER_MAX_HEIGHT_MIN);
+    open_launcher();
+    LCHECK(popup.rect.h == LAUNCHER_MAX_HEIGHT_MIN + LAUNCHER_ROW_DEFAULT - LAUNCHER_ROW_MIN,
+           "the least height: %d px", popup.rect.h);
+    LCHECK(app_stack_count > 0, "a stack in today's catalog");
+    struct input_event enter = { .type = INPUT_EVENT_KEY, .key = KEY_ENTER,
+                                 .action = KEY_ACTION_PRESS };
+    popup.key(&enter);
+    LCHECK(popup.kind == POPUP_LAUNCHER, "a stack opens");
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(vis >= 1, "the least height in a stack: %d rows shown", vis);
+    set_max_height(-1);
+    popup_close();
 
     /* few apps: three, no stack (its apps aren't among them) - one row,
      * three columns, as wide as the toolbar needs at least */
@@ -228,6 +260,11 @@ static void sizes(void)
                   LAUNCHER_BOTTOM, "three apps: %d px tall", r.h);
     LCHECK(r.w == left + LAUNCHER_PINNED_W, "three apps: %d px wide, expected %d", r.w,
            left + LAUNCHER_PINNED_W);
+    /* (K1043) a limit above what they need changes nothing */
+    set_max_height(400);
+    LCHECK(popup.rect.h == r.h && popup.rect.w == r.w, "three apps, max height 400: %dx%d",
+           popup.rect.w, popup.rect.h);
+    set_max_height(-1);
 
     /* many apps: the catalog filled to its limit with copies */
     for (int i = 3; i < APPS_CATALOG_MAX; i++)
@@ -263,12 +300,60 @@ static void sizes(void)
     launcher_grid_facts(&c, &vis, &total, &scroll);
     LCHECK(scroll >= 2, "the arrows scroll the grid: %d", scroll);
 
+    /* (K1043) a most height: taken live while open, cut to it, the
+     * same width, the wheel and the arrows scroll the rest */
+    int32_t full_w = popup.rect.w;
+    set_max_height(330);
+    LCHECK(popup.kind == POPUP_LAUNCHER && popup.rect.h == 330 && popup.rect.w == full_w,
+           "max height 330: %dx%d (was %d wide)", popup.rect.w, popup.rect.h, full_w);
+    LCHECK(on_screen(popup.rect), "max height 330: off the screen");
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(vis == 1 && total > vis, "max height 330: %d of %d rows", vis, total);
+    wheel.y = popup.rect.y + 200;
+    wheel.wheel = -1;
+    popup.pointer(&wheel);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 3, "max height 330: the wheel scrolls three rows: %d", scroll);
+    for (int i = 0; i < 100; i++)
+        popup.pointer(&wheel);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == total - vis, "max height 330: the wheel stops at the end: %d of %d",
+           scroll, total - vis);
+    open_launcher();
+    for (int i = 0; i < 3; i++)
+        popup.key(&down);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll >= 2 && popup.rect.h == 330, "max height 330: the arrows scroll: %d",
+           scroll);
+    /* hostile values: pulled into range, a row always shown */
+    static const struct { int64_t v; int32_t want; } odd[] = {
+        { -5, 0 }, { INT64_MIN, 0 }, { 7, -1 }, { INT64_MAX, 0 }, { 99999, 0 },
+    };
+    for (size_t i = 0; i < sizeof odd / sizeof odd[0]; i++) {
+        set_max_height(odd[i].v);
+        open_launcher();
+        launcher_grid_facts(&c, &vis, &total, &scroll);
+        int32_t want = odd[i].want == 0 ? panel_flyout_room()
+                     : LAUNCHER_HEADER_H + LAUNCHER_SEARCH_ROW + LAUNCHER_TITLE_H +
+                       LAUNCHER_ROW_DEFAULT + LAUNCHER_BOTTOM;
+        LCHECK(popup.rect.h == want && vis >= 1 && on_screen(popup.rect),
+               "max height %lld: %d px tall, %d rows shown (expected %d px)",
+               (long long)odd[i].v, popup.rect.h, vis, want);
+    }
+    set_max_height(-1);
+    open_launcher();
+    LCHECK(popup.rect.h == panel_flyout_room(), "no limit again: %d px", popup.rect.h);
+
     /* the panel at each edge: on the screen, off the panel, with the
      * defaults and with tight spacing */
     static const char *const edges[] = { "bottom", "left", "right", "top" };
-    for (int tight = 0; tight < 2; tight++) {
-        if (tight)
+    for (int tight = 0; tight < 3; tight++) {
+        if (tight == 1)
             set_prefs("search", 8, 80, 92, 0);
+        if (tight == 2) {
+            set_prefs(NULL, -1, -1, -1, -1);
+            set_max_height(300);        /* (K1043) a short one at each edge */
+        }
         for (size_t e = 0; e < sizeof edges / sizeof edges[0]; e++) {
             struct panel_shape sh;
             panel_shape_read(&sh, edges[e], 28, 56, true, false, 4);
@@ -280,9 +365,14 @@ static void sizes(void)
                    tight ? ", tight" : "", p.x, p.y, p.w, p.h);
             LCHECK(gfx_rect_empty(gfx_rect_intersect(p, bar)),
                    "%s edge%s: over the panel", edges[e], tight ? ", tight" : "");
+            if (tight == 2) {
+                int32_t want = panel_flyout_room() < 300 ? panel_flyout_room() : 300;
+                LCHECK(p.h == want, "%s edge, max height 300: %d px tall", edges[e], p.h);
+            }
         }
     }
     set_prefs(NULL, -1, -1, -1, -1);
+    set_max_height(-1);
     popup_close();
     app_count = real_count;
     apps_catalog_init();                /* the copies go */
@@ -309,6 +399,34 @@ static void pictures(struct gfx_surface *screen)
         if (golden_check("desktop", names[l], screen, want[l]) < 0)
             failures++;
     }
+    /* (K1043) a short launcher: today's catalog under a 300-pixel
+     * limit, scrolled down by the wheel (the thumb shows where) */
+    static const uint64_t short_want[3] = {
+        0xfac47686e6b95fdaull, 0x0b1d58023858183cull, 0xe1ec98a899990e8dull,
+    };
+    static const char *const short_names[3] = {
+        "shell-launcher-short", "shell-launcher-short-light", "shell-launcher-short-contrast",
+    };
+    set_prefs(NULL, -1, -1, -1, -1);
+    set_max_height(300);
+    for (int l = 0; l < 3; l++) {
+        desktop.choices.dark = l != 1;
+        desktop.choices.high_contrast = l == 2;
+        shell_look_refresh();
+        open_launcher();
+        struct input_event wheel = { .type = INPUT_EVENT_POINTER, .x = popup.rect.x + 100,
+                                     .y = popup.rect.y + 200, .wheel = -1 };
+        popup.pointer(&wheel);
+        int c, vis, total, scroll;
+        launcher_grid_facts(&c, &vis, &total, &scroll);
+        LCHECK(popup.rect.h == 300 && scroll > 0, "the short picture: %d px, scrolled %d",
+               popup.rect.h, scroll);
+        gfx_reset_clip(screen);
+        compose_scene(screen);
+        if (golden_check("desktop", short_names[l], screen, short_want[l]) < 0)
+            failures++;
+    }
+    set_max_height(-1);
     desktop.choices.dark = 1;
     desktop.choices.high_contrast = 0;
     shell_look_refresh();

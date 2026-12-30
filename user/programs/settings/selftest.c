@@ -1058,6 +1058,7 @@ static void test_anchors(void)
         { "personalisation/panel", "Power", -EACCES },
         { "personalisation/panel", "Spacing across", -EACCES },
         { "personalisation/panel", "Margin", -EACCES },
+        { "personalisation/panel", "Limit the height", -EACCES },
         /* TK9: only High contrast is the person's (docs/AI.md 3.1; the
          * owner, 23 December 2026); the rest stays open to agents */
         { "accessibility", "High contrast", -EACCES },
@@ -2277,8 +2278,10 @@ hostile:
  * with the panel's power menu hidden, Lock and Power shown on and greyed
  * (the safe minimum) while the rest can still go; the grid's numbers
  * pulled into range however they arrive; Reset to defaults, greyed when
- * there is nothing to reset; hand-edited junk in the file drawn without
- * harm. In a settings folder of its own. */
+ * there is nothing to reset; (K1043) the height limit: off by default,
+ * the person turns it on and sets it, an agent refused, values pulled
+ * into range, Reset takes it away; hand-edited junk in the file drawn
+ * without harm. In a settings folder of its own. */
 static bool meaning_line(kui_ui *ui, const char *name, char *line, size_t size)
 {
     static char text[262144];
@@ -2419,6 +2422,59 @@ static void test_launcher_section(void)
         CHECK_EQ(panel_launcher_test_send("margin", 0, 40, KUI_SOURCE_AGENT), 0);
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "margin", -1), 12);
         CHECK_EQ(panel_launcher_test_send("nonsense", 0, 0, KUI_SOURCE_PERSON), -EINVAL);
+        /* (K1043) the most height: off by default, its spin box greyed */
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
+        kui_id limit = parts_anchor_control("Limit the height");
+        kui_id most = parts_anchor_control("Maximum height");
+        CHECK(limit != 0 && most != 0);
+        CHECK_EQ(kui_act(ui, most, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0), -EPERM);
+        CHECK_EQ(panel_launcher_test_send("max_height", 0, 350, KUI_SOURCE_PERSON), 0);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);  /* stale */
+        /* an agent may not turn it on */
+        CHECK_EQ(kui_act(ui, limit, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7), -EACCES);
+        CHECK_EQ(panel_launcher_test_send("limit", 0, 1, KUI_SOURCE_AGENT), 0);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
+        /* the person: on (480 to start), the switch drawn on, the box free */
+        CHECK_EQ(kui_act(ui, limit, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+        launcher_redescribe(a);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 480);
+        char line[512];
+        CHECK(meaning_line(ui, "Limit the launcher's height", line, sizeof line) &&
+              strstr(line, "checked") != NULL);
+        CHECK_EQ(kui_act(ui, most, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0), 0);
+        CHECK_EQ(kui_act_value(ui, most, 500, KUI_SOURCE_PERSON, 0), 0);
+        launcher_redescribe(a);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 500);
+        CHECK_EQ(kui_act_value(ui, most, 300, KUI_SOURCE_AGENT, 7), -EACCES);
+        static const struct { int64_t value, want; } heights[] = {
+            { 350, 350 }, { 5, 260 }, { 0, 260 }, { -9, 260 }, { (int64_t)1 << 40, 4000 },
+            { 4001, 4000 }, { 1000, 1000 },
+        };
+        for (size_t i = 0; i < sizeof heights / sizeof heights[0]; i++) {
+            CHECK_EQ(panel_launcher_test_send("max_height", 0, heights[i].value,
+                                              KUI_SOURCE_PERSON), 0);
+            int64_t got = settings_get_int(app.desktop, "launcher", "max_height", -999);
+            checks++;
+            if (got != heights[i].want) {
+                failures++;
+                printf("settings selftest: FAILED: launcher max height %lld kept as %lld, "
+                       "wanted %lld\n", (long long)heights[i].value, (long long)got,
+                       (long long)heights[i].want);
+            }
+        }
+        CHECK_EQ(panel_launcher_test_send("max_height", 0, 700, KUI_SOURCE_AGENT), 0);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 1000);
+        /* off by the person: no limit, the box greyed again; on again */
+        CHECK_EQ(kui_act(ui, limit, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+        launcher_redescribe(a);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
+        CHECK(meaning_line(ui, "Limit the launcher's height", line, sizeof line) &&
+              strstr(line, "checked") == NULL);
+        CHECK_EQ(kui_act(ui, most, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0), -EPERM);
+        CHECK_EQ(panel_launcher_test_send("limit", 0, 1, KUI_SOURCE_PERSON), 0);
+        CHECK_EQ(panel_launcher_test_send("limit", 0, 1, KUI_SOURCE_PERSON), 0);  /* stale */
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 480);
+        CHECK_EQ(panel_launcher_test_send("max_height", 0, 320, KUI_SOURCE_PERSON), 0);
         /* Reset: live now, then the defaults (the keys gone), the
          * buttons left as they were */
         CHECK_EQ(panel_launcher_test_send("tool", 1, 0, KUI_SOURCE_PERSON), 0);
@@ -2430,8 +2486,8 @@ static void test_launcher_section(void)
         /* (the user's keys gone: /res/defaults/desktop.conf's values, which
          * are launcher_prefs.h's defaults) */
         static const char *const grid_keys[] = { "columns", "column_spacing", "row_spacing",
-                                                 "margin" };
-        for (size_t i = 0; i < 4; i++) {
+                                                 "margin", "max_height" };
+        for (size_t i = 0; i < 5; i++) {
             enum settings_source from = SETTINGS_FROM_USER;
             (void)settings_type_of(app.desktop, "launcher", grid_keys[i], &from);
             CHECK(from != SETTINGS_FROM_USER);
@@ -2440,6 +2496,7 @@ static void test_launcher_section(void)
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "column_spacing", -1), 110);
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "row_spacing", -1), 104);
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "margin", -1), 25);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
         CHECK_STR(launcher_hidden_now(), "search");
         CHECK_EQ(kui_act(ui, parts_anchor_control("Reset to defaults"), KUI_ACT_FOCUS,
                          KUI_SOURCE_PERSON, 0), -EPERM);
@@ -2448,7 +2505,10 @@ static void test_launcher_section(void)
                                      "lock,,\tpower power HOME zzzzzzzzzzzzzzzzzzzzzzzz"), 0);
         CHECK_EQ(settings_set_int(app.desktop, "launcher", "columns", INT64_MIN), 0);
         CHECK_EQ(settings_set_string(app.desktop, "launcher", "row_spacing", "wide"), 0);
+        CHECK_EQ(settings_set_int(app.desktop, "launcher", "max_height", INT64_MAX), 0);
         launcher_redescribe(a);
+        CHECK(meaning_line(ui, "Limit the launcher's height", line, sizeof line) &&
+              strstr(line, "checked") != NULL);
         launcher_switch_is(ui, "Lock", false, false);
         launcher_switch_is(ui, "Power", false, false);
         launcher_switch_is(ui, "Home folder", true, false);
@@ -2832,17 +2892,17 @@ static void test_pictures(void)
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xafd90f319f3705dfull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x54ac8dfad09be412ull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
-        [SETTINGS_SCENE_PANEL]         = { "panel", 0x986d887eb485a8afull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0xa0f60052b136557full },
         [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x13b03784ad069b20ull },
-        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0x114a18d1347de3d9ull },
-        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0x3a0f073c6841a17dull },
+        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0xe48fe33b1f45e039ull },
+        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0xac199243dd0a4aadull },
         [SETTINGS_SCENE_DEFAULTS]       = { "defaults", 0x6c44dd20ac410daeull },
         [SETTINGS_SCENE_DESKTOP_ICONS]          = { "desktop-icons", 0x4c2e19e8c7d0973cull },
         [SETTINGS_SCENE_DESKTOP_ICONS_LIGHT]    = { "desktop-icons-light", 0xba3491f2a3a39807ull },
         [SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST] = { "desktop-icons-contrast", 0xb4ac21cacd5da728ull },
-        [SETTINGS_SCENE_LAUNCHER]          = { "launcher", 0xd051ba977d6b8c72ull },
-        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "launcher-light", 0x3b47b2853b6c9b08ull },
-        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "launcher-contrast", 0x0476f30ccd20856bull },
+        [SETTINGS_SCENE_LAUNCHER]          = { "launcher", 0xa1ed46eac2603bc7ull },
+        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "launcher-light", 0xad4cba9ef2c97bd7ull },
+        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "launcher-contrast", 0xd233aac007bf6351ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;

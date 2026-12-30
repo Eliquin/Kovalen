@@ -147,6 +147,11 @@ values with `panel --json`, key `launcher`):
   as tall as the taller of the two views, up to the room the panel's
   edge leaves; then the grid scrolls. The Pinned column and the header
   keep their layout; the window stays where the panel opens it.
+  **Limit the height** (K1043): off by default (the window grows to
+  the screen as above); on, **Maximum height** (260-4000 px, starting
+  at 480) caps the window and the icons scroll inside it. One whole row
+  always shows, in a stack too (with larger row spacing the least is
+  higher). Reset to defaults takes the limit away too.
 
 The keys, in `desktop.conf` `[launcher]` (defaults in
 /res/defaults/desktop.conf, read by user/lib/launcher_prefs.c: unknown
@@ -159,6 +164,7 @@ names skipped, numbers pulled into range, junk read as the default):
 | `column_spacing` | 110 | 80-200 |
 | `row_spacing` | 104 | 92-200 |
 | `margin` | 25 | 0-60 |
+| `max_height` | 0 (no limit) | 260-4000; 0 or less is no limit |
 
 These are desktop settings, not part of the app interface: nothing was
 added to src/abi/interface.

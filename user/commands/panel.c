@@ -22,10 +22,11 @@
  *     the top). Keys may be added within version 1.
  *     (K1034) "launcher": the Applications launcher's settings -
  *       {"show_pinned":true,"view":"grid","columns":5,"column_spacing":110,
- *        "row_spacing":104,"margin":25,
+ *        "row_spacing":104,"margin":25,"max_height":0,
  *        "buttons":[{"name":"home","title":"Home folder","shown":true,
  *                    "hidden_by_person":false,"kept":false}, ...]}
- *     "shown" is what the launcher draws; "kept" says the person hid it
+ *     "max_height" is the most pixels it may be tall, 0 for no limit
+ *     (K1043). "shown" is what the launcher draws; "kept" says the person hid it
  *     but it stays (Lock and Power, while the panel's power menu is
  *     hidden: launcher_prefs.h "THE SAFE MINIMUM").
  *
@@ -79,7 +80,8 @@ static void read_state(struct settings *s, struct state *st)
                         settings_get_int(s, "launcher", "column_spacing",
                                          LAUNCHER_COLUMN_DEFAULT),
                         settings_get_int(s, "launcher", "row_spacing", LAUNCHER_ROW_DEFAULT),
-                        settings_get_int(s, "launcher", "margin", LAUNCHER_MARGIN_DEFAULT));
+                        settings_get_int(s, "launcher", "margin", LAUNCHER_MARGIN_DEFAULT),
+                        settings_get_int(s, "launcher", "max_height", 0));
     st->pinned = settings_get_bool(s, "launcher", "show_pinned", true);
     st->list = strcmp(settings_get_string(s, "launcher", "view", "grid"), "list") == 0;
 }
@@ -131,6 +133,7 @@ static void print_json(const struct state *st)
     json_int(&c, "column_spacing", lp->column);
     json_int(&c, "row_spacing", lp->row);
     json_int(&c, "margin", lp->margin);
+    json_int(&c, "max_height", lp->max_height);
     json_array(&c, "buttons");
     for (int t = 0; t < LAUNCHER_TOOL_COUNT; t++) {
         json_object(&c, NULL);
@@ -192,9 +195,15 @@ static void print_words(const struct state *st)
                           launcher_tool_kept(lp, t, power) ? " (kept: no power menu on the panel)"
                                                            : "");
     command_print(&c, "%s\n", shown == 0 ? "(none)" : "");
+    char height[48];
+    if (lp->max_height > 0)
+        snprintf(height, sizeof height, "at most %d px tall", (int)lp->max_height);
+    else
+        snprintf(height, sizeof height, "no height limit");
     command_print(&c, "Launcher grid: up to %d columns, %d px across, %d px down, %d px "
-                      "margin%s\n", (int)lp->columns, (int)lp->column, (int)lp->row,
-                  (int)lp->margin, launcher_prefs_spacing_default(lp) ? " (the defaults)" : "");
+                      "margin, %s%s\n", (int)lp->columns, (int)lp->column, (int)lp->row,
+                  (int)lp->margin, height,
+                  launcher_prefs_spacing_default(lp) ? " (the defaults)" : "");
     command_print(&c, "Change it in Settings > Personalisation > Panel, or right-click the "
                       "panel.\n");
 }
@@ -215,6 +224,7 @@ static int selftest(void)
                             command_contains(out, "\"changed_by\":\"person\"") &&
                             command_contains(out, "\"launcher\":{") &&
                             command_contains(out, "\"column_spacing\":") &&
+                            command_contains(out, "\"max_height\":") &&
                             command_contains(out, "\"hidden_by_person\":") &&
                             command_contains(out, "\"ok\":true"), "--json keys");
     /* The panel's items come before "launcher", whose buttons reuse

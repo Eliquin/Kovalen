@@ -28,8 +28,9 @@
  * launcher's toolbar buttons show (Home folder, Search, Settings, Lock,
  * Power; each with its icon, drawn by the same look/glyphs.c code the
  * launcher uses), and its grid - the most columns, the spacing across
- * and down, the margin beside it - with Reset to defaults. The launcher
- * fits its window to that grid. [launcher] in desktop.conf, through
+ * and down, the margin beside it, and (K1043) its most height, off by
+ * default - with Reset to defaults. The launcher fits its window to that
+ * grid and the icons scroll past the height limit. [launcher] in desktop.conf, through
  * launcher_prefs.h (the desktop reads it with the same code). Lock and
  * Power can be hidden only while the panel shows its power menu; while
  * it is hidden, their switches show on and greyed, with the reason
@@ -47,7 +48,8 @@
 
 enum { ID_EARLIER = 1, ID_LATER, ID_ZONE, ID_SHOW, ID_RESET,
        ID_EDGE, ID_SIZE, ID_LOCK, ID_AUTOHIDE, ID_GAP, ID_LOOK,
-       ID_TOOL, ID_COLUMNS, ID_COLUMN, ID_ROW, ID_MARGIN, ID_LAUNCHER_RESET };
+       ID_TOOL, ID_COLUMNS, ID_COLUMN, ID_ROW, ID_MARGIN, ID_LAUNCHER_RESET,
+       ID_MAX_LIMIT, ID_MAX_HEIGHT };
 
 /* (shell stage 3) Where the panel is and how it behaves. */
 static void shape_now(struct panel_shape *sh)
@@ -169,7 +171,8 @@ static void launcher_now(struct launcher_prefs *lp)
                         settings_get_int(app.desktop, "launcher", "row_spacing",
                                          LAUNCHER_ROW_DEFAULT),
                         settings_get_int(app.desktop, "launcher", "margin",
-                                         LAUNCHER_MARGIN_DEFAULT));
+                                         LAUNCHER_MARGIN_DEFAULT),
+                        settings_get_int(app.desktop, "launcher", "max_height", 0));
 }
 
 /* A toolbar button's icon, as the launcher draws it, in the text colour
@@ -257,16 +260,31 @@ static void launcher_rows(kui_ui *ui, const struct panel_items *items, bool can_
              "Launcher margin", ID_MARGIN, lp.margin, LAUNCHER_MARGIN_MIN, LAUNCHER_MARGIN_MAX,
              1, person);
     part_line(ui);
+    /* (K1043) the most height: off is today's launcher (up to the
+     * screen); on, the spin box sets it and the icons scroll inside */
+    bool limited = lp.max_height > 0;
+    part_row_open(ui, "Limit the height", limited ? "The icons scroll inside it"
+                                                  : "Off, it grows to fit its icons, up to "
+                                                    "the screen");
+    kui_switch(ui, "", .key = kui_key("ctl"), .name = "Limit the launcher's height",
+               .checked = limited, .msg = PM(ID_MAX_LIMIT), .flags = person);
+    part_close(ui);
+    part_line(ui);
+    grid_row(ui, "Maximum height", "Pixels, 260 to 4000; one row of icons always shows",
+             "Launcher maximum height", ID_MAX_HEIGHT,
+             limited ? lp.max_height : LAUNCHER_MAX_HEIGHT_START, LAUNCHER_MAX_HEIGHT_MIN,
+             LAUNCHER_MAX_HEIGHT_MAX, 10, person | (limited ? 0 : KUI_DISABLED));
+    part_line(ui);
     bool usual = launcher_prefs_spacing_default(&lp);
     part_row_open(ui, "Reset to defaults", usual ? "The grid is as Kovalen sets it"
                                                  : "5 columns, 110 and 104 pixels apart, a "
-                                                   "25-pixel margin");
+                                                   "25-pixel margin, no height limit");
     kui_button(ui, "Reset", .key = kui_key("ctl"), .name = "Reset the launcher grid",
                .msg = PM(ID_LAUNCHER_RESET), .flags = person | (usual ? KUI_DISABLED : 0));
     part_close(ui);
     part_close(ui);
-    part_note(ui, "The launcher's window fits its icons: it grows up to the screen, then "
-                  "scrolls. Only in the Pantheon layout.");
+    part_note(ui, "The launcher's window fits its icons: it grows up to the screen, or the "
+                  "height set here, then scrolls. Only in the Pantheon layout.");
 }
 
 /* Write a launcher setting and save. */
@@ -299,10 +317,25 @@ static void launcher_save(int id, int choice, int64_t value)
     case ID_MARGIN:
         e = settings_set_int(app.desktop, "launcher", "margin", launcher_clamp_margin(value));
         break;
+    case ID_MAX_LIMIT:
+        if ((value != 0) == (lp.max_height > 0))
+            return;                     /* as it is already: a stale click */
+        e = settings_set_int(app.desktop, "launcher", "max_height",
+                             value != 0 ? LAUNCHER_MAX_HEIGHT_START : 0);
+        break;
+    case ID_MAX_HEIGHT:
+        if (lp.max_height == 0)
+            return;                     /* greyed: a stale change */
+        /* below the range (a 0 typed) is the least, never "off": the
+         * switch turns the limit off */
+        e = settings_set_int(app.desktop, "launcher", "max_height",
+                             value < LAUNCHER_MAX_HEIGHT_MIN ? LAUNCHER_MAX_HEIGHT_MIN
+                                                             : launcher_clamp_max_height(value));
+        break;
     case ID_LAUNCHER_RESET: {
         /* the defaults again: the keys go (the buttons stay as they are) */
         static const char *const keys[] = { "columns", "column_spacing", "row_spacing",
-                                            "margin" };
+                                            "margin", "max_height" };
         for (size_t i = 0; i < sizeof keys / sizeof keys[0] && e == 0; i++)
             e = settings_remove(app.desktop, "launcher", keys[i]);
         break;
@@ -491,6 +524,7 @@ int panel_launcher_test_send(const char *what, int choice, int64_t value, uint32
     static const struct { const char *name; int id; } ids[] = {
         { "tool", ID_TOOL }, { "columns", ID_COLUMNS }, { "column", ID_COLUMN },
         { "row", ID_ROW }, { "margin", ID_MARGIN }, { "reset", ID_LAUNCHER_RESET },
+        { "limit", ID_MAX_LIMIT }, { "max_height", ID_MAX_HEIGHT },
     };
     for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
         if (strcmp(ids[i].name, what) == 0) {
@@ -521,6 +555,8 @@ const struct page page_panel = {
                 "Power button=Applications launcher|Shortcuts=Applications launcher|"
                 "Launcher grid|Icon spacing=Launcher grid|Columns=Launcher grid|"
                 "Spacing across|Spacing down|Margin=Launcher grid|"
+                "Limit the height|Maximum height|Launcher height=Maximum height|"
+                "Start menu height=Maximum height|"
                 "Reset launcher=Reset to defaults",
     .icon = ICON_APPEARANCE,
     .view = view,
