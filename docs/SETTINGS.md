@@ -25,6 +25,7 @@ category really has parts of its own.
 | Personalisation | `personalisation` | `appearance` |
 | - Wallpaper | `personalisation/wallpaper` | `wallpaper`, `background` |
 | - Panel | `personalisation/panel` | `panel`, `taskbar` |
+| - Desktop icons | `personalisation/desktop-icons` | `desktop-icons`, `icons`, `desktop` |
 | Apps | `apps` | |
 | - Startup apps | `apps/startup` | `startup`, `autostart`, `login-apps` |
 | - Default apps | `apps/defaults` | `defaults`, `default-apps`, `open-with` |
@@ -97,6 +98,24 @@ Privacy & Security.
   Details and in the desktop's About box; it is the account's (K898).
   **Software > Installed**: when Keep files set the stick up (the
   encrypted volume's creation time), else "Not recorded" (K899).
+- **Desktop icons** (`personalisation/desktop-icons`, 30 December 2026,
+  K1023): the icon size (small, medium, large, extra large: 32, 48, 64,
+  96 px, times the system scale), the corner the icons start from, the
+  distances from that corner's two edges (0-200 px; the panel is not
+  counted, the icons never go under it), the gaps between the columns
+  and the rows (0-100 px, the same between every two), Auto arrange or
+  placed by you, and Align icons to grid (placed icons snap to a cell,
+  or stay exactly where they are dropped); a preview of the screen with
+  the grid and "N columns, M rows", and Reset. Stored in the desktop
+  domain, `[desktop-icons]` (res/defaults/desktop.conf lists the keys
+  and the defaults: medium, top left, 10 px, no gaps, placed, aligned -
+  the grid of before). The desktop follows within two seconds; its
+  wallpaper menu's View has the size, both switches and "Icon layout..."
+  (this page). The size, corner, distances and gaps may be changed by an
+  agent, as the theme and accent may; Auto arrange, Align and Reset are
+  person-only (they move the icons the person placed), refused by kui
+  and again by the page. Rules: `user/include/desk_icons.h` (the grid's
+  maths, host check `make desk-icons-host-test`).
 - **The sidebar's sub-pages** (the owner's choice, 29 December 2026: D's
   bar with E's dots): an expanded section's sub-pages hang from a thin
   accent bar at the parent icon's centre line; each has a small dot

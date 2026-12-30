@@ -26,6 +26,7 @@
 #include "transfer/client.h"
 #include "clipboard.h"
 #include "notify_rules.h"
+#include "desk_icons.h"
 
 static int failures;
 static int checks;
@@ -1579,7 +1580,7 @@ static void test_sidebar(void)
     static const char *const piece[] = { "line", "bar", "piece" };
     int parent = category_find("personalisation");
     int first = category_find("personalisation/wallpaper");
-    int last = category_find("personalisation/panel");
+    int last = category_find("personalisation/desktop-icons");  /* the last, K1023 */
     CHECK(parent >= 0 && first == parent + 1 && last > first);
     for (int contrast = 0; contrast < 2; contrast++) {
         kui_app *a = NULL;
@@ -2121,6 +2122,116 @@ static void test_defaults(void)
     dir_delete(folder);
 }
 
+/* K1023: Personalisation > Desktop icons, on a desktop.conf of the
+ * test's own: every row and heading drawn (the search's anchors), an
+ * assistant may change a distance (appearance, as the theme) but not
+ * the arrangement or Reset (-EACCES from kui, and update() refuses a
+ * forged message too); the person can; Align is greyed under Auto
+ * arrange; the margin rows name the side the icons start from; Reset
+ * removes the keys; hostile values in the file read as the defaults or
+ * pulled into range. */
+static void test_desktop_icons(void)
+{
+    const char *folder = "/tmp/settings-desk-icons";
+    (void)dir_create(folder);
+    struct settings *was = app.desktop;
+    app.desktop = settings_open_in(folder, "desktop");
+    CHECK(app.desktop != NULL);
+    struct desk_icon_prefs p;
+    kui_app *a = NULL;
+    int r = settings_headless_start("personalisation/desktop-icons", 900, 1600, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0) {
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        static const char *const anchors[] = { "Preview", "Icons", "Distances", "Arrangement",
+                                               "Start again" };
+        for (size_t i = 0; i < sizeof anchors / sizeof anchors[0]; i++)
+            CHECK(parts_anchor(anchors[i]) != 0);
+        static const char *const rows[] = { "Icon size", "Start from", "From the left edge",
+                                            "From the top edge", "Gap between columns",
+                                            "Gap between rows", "Auto arrange icons",
+                                            "Align icons to grid", "Usual layout" };
+        for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++)
+            CHECK(parts_anchor_control(rows[i]) != 0);
+        kui_ui *ui = kui_app_ui(a);
+        CHECK_EQ(kui_set_agents(ui, KUI_AGENTS_ON), 0);
+        /* an assistant: a distance yes ... */
+        CHECK_EQ(kui_act_value(ui, parts_anchor_control("From the left edge"), 40,
+                               KUI_SOURCE_AGENT, 7), 0);
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        desk_icon_prefs_load(app.desktop, &p);
+        CHECK_EQ(p.margin_x, 40);
+        CHECK_EQ(kui_act_value(ui, parts_anchor_control("Gap between rows"), 5000,
+                               KUI_SOURCE_PERSON, 0), 0);    /* typed past the end */
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        desk_icon_prefs_load(app.desktop, &p);
+        CHECK_EQ(p.gap_y, DESK_GAP_MAX);
+        /* ... the arrangement and Reset no */
+        kui_id au = parts_anchor_control("Auto arrange icons");
+        CHECK_EQ(kui_act(ui, au, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7), -EACCES);
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Align icons to grid"), KUI_ACT_PRESS,
+                         KUI_SOURCE_AGENT, 7), -EACCES);
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Usual layout"), KUI_ACT_PRESS,
+                         KUI_SOURCE_AGENT, 7), -EACCES);
+        struct kui_msg forged = { .source = KUI_SOURCE_AGENT, .value = 1 };
+        page_desktop_icons.update(7 /* ID_AUTO */, 0, &forged);
+        desk_icon_prefs_load(app.desktop, &p);
+        CHECK(p.arrange == DESK_ARRANGE_FREE);
+        CHECK(strstr(app_toast_text(), "Only the person") != NULL);
+        /* the person: Auto arrange on, and Align greyed */
+        CHECK_EQ(kui_act(ui, au, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        desk_icon_prefs_load(app.desktop, &p);
+        CHECK(p.arrange == DESK_ARRANGE_AUTO);
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Align icons to grid"), KUI_ACT_PRESS,
+                         KUI_SOURCE_PERSON, 0), -EPERM);
+        /* from the bottom right: the rows say so */
+        p.start = DESK_START_BOTTOM_RIGHT;
+        CHECK_EQ(desk_icon_prefs_write(app.desktop, &p), 0);
+        CHECK_EQ(settings_save(app.desktop), 0);
+        settings_headless_end(a);           /* the page opened again on it */
+        a = NULL;
+        r = settings_headless_start("personalisation/desktop-icons", 900, 1600, &a);
+        CHECK_EQ(r, 0);
+        if (r < 0)
+            goto hostile;
+        ui = kui_app_ui(a);
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        CHECK(parts_anchor("From the right edge") != 0);
+        CHECK(parts_anchor("From the bottom edge") != 0);
+        CHECK(parts_anchor("From the left edge") == 0);
+        /* Reset by the person: the keys go, the defaults are back */
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Usual layout"), KUI_ACT_PRESS,
+                         KUI_SOURCE_PERSON, 0), 0);
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        CHECK(settings_get_string(app.desktop, DESK_ICONS_SECTION, "start", NULL) == NULL);
+        struct desk_icon_prefs d;
+        desk_icon_prefs_load(app.desktop, &p);
+        desk_icon_prefs_default(&d);
+        CHECK(desk_icon_prefs_same(&p, &d));
+        settings_headless_end(a);
+    }
+hostile:
+    /* Hostile values written by hand. */
+    settings_set_string(app.desktop, DESK_ICONS_SECTION, "size", "gigantic");
+    settings_set_int(app.desktop, DESK_ICONS_SECTION, "margin_x", 1000000);
+    settings_set_int(app.desktop, DESK_ICONS_SECTION, "margin_y", -3);
+    settings_set_string(app.desktop, DESK_ICONS_SECTION, "gap_x", "wide");
+    settings_set_bool(app.desktop, DESK_ICONS_SECTION, "arrange", true);
+    settings_set_int(app.desktop, DESK_ICONS_SECTION, "snap", 3);
+    desk_icon_prefs_load(app.desktop, &p);
+    CHECK(p.size == DESK_ICON_MEDIUM && p.margin_x == DESK_MARGIN_MAX && p.margin_y == 0 &&
+          p.gap_x == DESK_GAP_DEFAULT && p.arrange == DESK_ARRANGE_FREE && p.snap);
+    settings_remove_all(app.desktop);
+    settings_save(app.desktop);
+    settings_close(app.desktop);
+    app.desktop = was;
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/desktop.conf", folder);
+    file_delete(path);
+    dir_delete(folder);
+}
+
 /* The window drawn headless (main.c's scenes), its pixels hashed: the
  * pictures Settings keeps when it moves to kui (TK7). A changed hash is
  * printed with the new number; the picture is looked at (--golden-out)
@@ -2128,17 +2239,20 @@ static void test_defaults(void)
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
-        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xa82ef60a40887c28ull },
+        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xe0de35634ced3563ull },
         [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x7c93a8f633b2e56dull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x315c7a8a71b5abceull },
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xafd90f319f3705dfull },
-        [SETTINGS_SCENE_SHORT]         = { "short", 0x46c318b804ef5cd4ull },
+        [SETTINGS_SCENE_SHORT]         = { "short", 0x54ac8dfad09be412ull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
-        [SETTINGS_SCENE_PANEL]         = { "panel", 0x587d4461ea705277ull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0xb837bfa3504ae30full },
         [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x13b03784ad069b20ull },
-        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0xb7b6c7c0801eefa8ull },
-        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0x9c4b8c3debdbf523ull },
+        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0xfb110c43b9a2d899ull },
+        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0xf5885a7dc45d48edull },
         [SETTINGS_SCENE_DEFAULTS]       = { "defaults", 0x6c44dd20ac410daeull },
+        [SETTINGS_SCENE_DESKTOP_ICONS]          = { "desktop-icons", 0x4c2e19e8c7d0973cull },
+        [SETTINGS_SCENE_DESKTOP_ICONS_LIGHT]    = { "desktop-icons-light", 0xba3491f2a3a39807ull },
+        [SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST] = { "desktop-icons-contrast", 0xb4ac21cacd5da728ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;
@@ -2204,6 +2318,7 @@ int selftest_run(void)
     test_notifications();
     test_about_name();
     test_randomness();
+    test_desktop_icons();
     test_pictures();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;

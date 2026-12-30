@@ -459,6 +459,8 @@ enum { SETTINGS_SCENE_APPEARANCE, SETTINGS_SCENE_ACCESSIBILITY, SETTINGS_SCENE_R
        SETTINGS_SCENE_NOTIFICATIONS, SETTINGS_SCENE_SHORT, SETTINGS_SCENE_SEARCH,
        SETTINGS_SCENE_PANEL, SETTINGS_SCENE_ACCESSIBILITY_CONTRAST,
        SETTINGS_SCENE_PANEL_CONTRAST, SETTINGS_SCENE_PANEL_LIGHT, SETTINGS_SCENE_DEFAULTS,
+       SETTINGS_SCENE_DESKTOP_ICONS, SETTINGS_SCENE_DESKTOP_ICONS_LIGHT,
+       SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST,      /* K1023 */
        SETTINGS_SCENE_COUNT };
 int settings_scene(int which, struct gfx_surface *out);
 /* main.c, for the self-tests: the window without a screen, on `page`,
@@ -758,6 +760,7 @@ extern const struct page page_appearance, page_wallpaper, page_panel, page_displ
                          page_accessibility, page_region, page_agents,
                          page_microphone, page_camera, page_defaults, page_trash,
                          page_clipboard;
+extern const struct page page_desktop_icons;   /* K1023 */
 
 /* categories.c: the sidebar's tree, in order. */
 struct category {
