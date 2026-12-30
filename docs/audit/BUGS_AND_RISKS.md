@@ -492,3 +492,13 @@ server; K999's store limits next.
 
 ### Audit 8: the fresh review of wip/audit-sec
 
+No in-session agent tool was available to start a separate reviewer, so
+the review ran as the `/code-review` skill's forked reviewer (high effort)
+on origin/wip/audit-proc..039947c; it had not seen the plan.
+
+| Claim | Verdict | Action | Test | Fails without the fix |
+|---|---|---|---|---|
+| With the pause off control_mutex (K991), a stop and the owner's new start during a pause's walk leave an ACTIVE agent with a program held for ever (its resume answers "not paused") | true (K991 made it possible) | process_set_agent_held holds only while the agent reads PAUSED, under the process lock, as spawn decides | agent_pause_holds_against_sched_resume (a late hold on an active agent: -EALREADY, not held) | yes |
+| account_change_password answers -EROFS before the old password is checked; LOGIN_CHANGE's unsaved_change takes -EROFS as "saved failed after the check" and logs root in: any old password logged a must-change root in while the homes were released | true, important (introduced by K986) | the old password is checked first while released; -EROFS only after it | homes_release_lets_the_encrypted_disk_be_repartitioned (an unknown name's change: -EACCES, not -EROFS) | yes |
+| agent_stop and agent_remove still take control_mutex, which a revocation holds while it waits on an agent's agent_map_lock | true, older than this branch | agent_stop takes pause_mutex instead (K991); agent_remove's own registry step keeps control_mutex after its stop has ended the programs (K999) | agent_pause_never_waits_on_a_lock_the_agent_holds (the stop completes while the revocation waits) | yes |
+

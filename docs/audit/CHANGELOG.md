@@ -789,6 +789,9 @@ Not on the Legion yet.
 | K993 password checks waited for `homes setup` | `setting_up`: checks go on without the vault | vault_setup_moves_the_homes_and_logins_open_them | yes |
 | K994 a place trusted before saved | skipped until saved | security_programs_run_only_from_trusted_places | yes |
 | K996 session_name, logged_in, manager takeover | under their locks; compare-and-set | by reading | - |
+| review 1: a late pause walk held an active agent's program | held only while PAUSED (process lock) | agent_pause_holds_against_sched_resume | yes |
+| review 2: -EROFS before the old password logged a must-change root in | old password checked first | homes_release_lets_the_encrypted_disk_be_repartitioned | yes |
+| review 3: the stop waited on an agent's lock | agent_stop on pause_mutex | agent_pause_never_waits_on_a_lock_the_agent_holds | yes |
 
 Tests run: the 13 new and changed tests 13/13 on 4 CPUs and 13/13 on 1
 CPU; every agent, security, root, account, vault, session, homes, secure
@@ -799,4 +802,7 @@ which fails the same way on wip/audit-proc's code when run after the
 microphone tests (a test-order dependency outside this folder) and passes
 alone 2/2. The mutation runs took the fixes out in four builds; every
 listed test failed and passed again with the fixes back. `make
-host-tests` passed.
+host-tests` passed. After the fresh review's fixes: the agent pause,
+stop, removal, grant, revocation and ASK tests and the homes-release test
+17/17 on 4 CPUs and 17/17 on 1 CPU; each of the three fixes taken out
+alone failed its test.
