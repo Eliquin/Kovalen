@@ -1082,6 +1082,8 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     }
     KCHECK_EQ(err, 0);
     KCHECK_EQ(put(HOME_PATH "/root/kept.txt", "kept through the release"), 0);
+    uint32_t bob = 0;
+    KCHECK_EQ(account_create("ktvrelbob", "bob password 1", &bob), 0);
 
     /* In use: its disk can't be repartitioned. */
     KCHECK_EQ(second_partition("ktvrel", 20, 8), -EBUSY);
@@ -1100,6 +1102,16 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     /* A password check (sudo) works and doesn't open it again. */
     KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
     KCHECK(!vault_is_open());
+    /* K986: the accounts can't change while released - the change would
+     * be in memory only, and the account (its key slot and home too)
+     * back as it was at the next login. Refused, nothing changed. */
+    KCHECK_EQ(account_delete("ktvrelbob"), -EROFS);
+    KCHECK_EQ(account_set_password("ktvrelbob", "bob password 2"), -EROFS);
+    KCHECK_EQ(account_create("ktvrelcarl", "carl password 1", NULL), -EROFS);
+    KCHECK_EQ(account_change_password("ktvrelbob", "bob password 1", "bob password 3"), -EROFS);
+    struct account_entry still;
+    KCHECK(account_by_name("ktvrelbob", &still));
+    KCHECK(!account_by_name("ktvrelcarl", &still));
 
     /* Now the disk can change. */
     KCHECK_EQ(second_partition("ktvrel", 20, 8), 0);
@@ -1114,6 +1126,9 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     KCHECK_STR_EQ(where, VAULT_PATH "/" HOMES_DISK_FOLDER);
     KCHECK(has(HOME_PATH "/root/kept.txt", "kept through the release"));
     KCHECK_EQ(homes_reattach(), -EALREADY);
+    /* Attached again: the accounts change as ever. */
+    KCHECK_EQ(account_check_password("ktvrelbob", "bob password 1", NULL), 0);
+    KCHECK_EQ(account_delete("ktvrelbob"), 0);
 
     /* A file open there: refused, nothing changed. */
     struct vfs_file *f;
@@ -1161,6 +1176,30 @@ KTEST(vault_recovery_key_login_reminds_root_until_changed)
     /* Root's password forgotten: the recovery key opens it, and is root's
      * password now - reminded. */
     KCHECK_EQ(restart(), 0);
+    /* K985: the recovery slot's own name typed as a login name opens
+     * nothing (before, it went straight to that slot: a guessing budget
+     * of its own, and no recovery record or reset of root's password). */
+    KCHECK_EQ(account_check_password(CRYPT_RECOVERY, recovery, NULL), -EACCES);
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password("ro\x02ot", ROOT_PW, NULL), -EACCES);
+    KCHECK(!vault_is_open());
+    /* K987: a typed name no account has is logged as "(unknown name)",
+     * never as typed (often a password in the wrong field). */
+    uint64_t before = security_events_last();
+    KCHECK_EQ(account_check_password("hunter2secret", "not it", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("root", "not it either", NULL), -EACCES);
+    static struct security_event events[64];
+    size_t n = security_events_copy(events, 64, before);
+    bool unknown = false, root = false, typed = false;
+    for (size_t i = 0; i < n; i++) {
+        if (events[i].kind != SECURITY_EVENT_LOGIN_FAILED)
+            continue;
+        unknown |= strcmp(events[i].subject, "(unknown name)") == 0;
+        root |= strcmp(events[i].subject, "root") == 0;
+        typed |= strstr(events[i].subject, "hunter2") != NULL ||
+                 strstr(events[i].detail, "hunter2") != NULL;
+    }
+    KCHECK(unknown && root && !typed);
     KCHECK_EQ(account_check_password("root", recovery, NULL), 0);
     KCHECK(vault_is_open());
     KCHECK(vault_root_password_is_recovery_key());

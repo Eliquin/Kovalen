@@ -454,3 +454,56 @@ KTEST(secure_attention_hold_hides_the_release_of_a_key_pressed_under_it)
     with_clients(ktest_ctx, key_across_the_hold_body);
     session_test_forget();
 }
+
+/* Audit 8 (K983): logout's stop_screen read the secure screen without a
+ * reference while the thread's tick, seeing it ended, dropped both of its
+ * own: the kill then looked at a freed descriptor (a poisoned one panics
+ * on its magic). Here the tick frees it exactly inside that window. */
+static void let_the_tick_collect(void)
+{
+    session_secure_test_pause(false);
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (session_secure_test_screen_pid() != 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(10);
+}
+
+static void stop_screen_holds_body(struct ktest_context *ktest_ctx, struct clients *c)
+{
+    static const char *const quick[] = { "spin", "50" };     /* ends by itself */
+    session_test_forget();
+    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER, 0 });
+    session_secure_test_program(quick, 2);
+    session_secure_start();
+    saved_handler = input_set_attention_handler(count_attention);
+    KCHECK_EQ(input_grab(c->desktop), 0);
+    session_secure_test_lock();
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (session_secure_test_screen_pid() == 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(10);
+    int64_t pid = session_secure_test_screen_pid();
+    KCHECK(pid != 0);
+    session_secure_test_pause(true);    /* the tick may not collect it yet */
+    c->paused = true;
+    struct process *p = process_find(pid);
+    if (p != NULL) {
+        end = timer_uptime_ms() + 5000;
+        while (!process_has_ended(p) && timer_uptime_ms() < end)
+            thread_sleep_ms(10);
+        bool ended = process_has_ended(p);
+        process_put(p);
+        KCHECK(ended);
+    }
+    session_secure_test_stop_hook(let_the_tick_collect);
+    c->paused = false;                  /* the hook lets it go */
+    session_secure_logged_out();        /* logout's half: no panic */
+    session_secure_test_stop_hook(NULL);
+    KCHECK_EQ(session_secure_test_screen_pid(), 0);
+    KCHECK(!session_locked());
+}
+
+KTEST(logout_holds_the_secure_screen_it_stops)
+{
+    with_clients(ktest_ctx, stop_screen_holds_body);
+    session_secure_test_program(NULL, 0);
+    session_test_forget();
+}

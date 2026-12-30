@@ -97,7 +97,8 @@ bool account_name_valid(const char *name);
  * answer, after the same time), or -EAGAIN (that name must wait after
  * wrong passwords; account_wait_ms says how long), -EHOSTDOWN (no account
  * service), -ETIMEDOUT (it didn't answer). Every wrong one is in the
- * security log. `out` may be NULL.
+ * security log. `out` may be NULL. A name with a control byte is refused
+ * at once, before the encrypted homes are tried (K985). 
  */
 int  account_check_password(const char *name, const char *password, struct cred *out);
 /* Milliseconds `name` must still wait before it may be tried (0: now,
@@ -117,7 +118,9 @@ int  account_change_password(const char *name, const char *old_password,
 
 /* Root only (the callers check). 0 or -EINVAL (bad name or password),
  * -EEXIST, -ENOSPC (ACCOUNT_LIST_MAX accounts), -EHOSTDOWN; the store's
- * write error if the change could not be saved (then it didn't happen). */
+ * write error if the change could not be saved (then it didn't happen).
+ * -EROFS while `homes release` has the homes in memory (K986): the change
+ * could not be kept, so none is made (account_change_password too). */
 int  account_create(const char *name, const char *password, uint32_t *uid_out);
 int  account_delete(const char *name);                  /* not root */
 int  account_set_password(const char *name, const char *password);

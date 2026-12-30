@@ -425,6 +425,41 @@ int agent_received_handle_check(uint32_t id, struct kobject *object, uint32_t ri
                           "refused: a received handle no grant covers");
 }
 
+int agent_inherited_handle_check(uint32_t id, bool counted, uint64_t before,
+                                 struct kobject *object, uint32_t rights)
+{
+    if (counted && agent_revocations(id) == before)
+        return 0;                       /* no grant was taken back meanwhile */
+    struct cred c = cred_current();
+    char target[sizeof ((struct agent_record *)0)->target];
+    switch (object->type) {
+    case KOBJECT_FILE:
+        return file_check_now(id, vfs_file_from_object(object),
+                              file_handle_writes(vfs_file_from_object(object), rights),
+                              "refused: its grant was taken back as the program started");
+    case KOBJECT_SOCKET: {
+        int refused = agent_net_socket(id, "a socket handed on at a start");
+        if (refused < 0)
+            return refused;
+        struct sock *sk = (struct sock *)object;
+        uint32_t peer = __atomic_load_n(&sk->remote_address, __ATOMIC_RELAXED);
+        uint16_t peer_port = __atomic_load_n(&sk->remote_port, __ATOMIC_RELAXED);
+        uint16_t local_port = __atomic_load_n(&sk->local_port, __ATOMIC_RELAXED);
+        uint8_t protocol = sk->type == SOCKET_STREAM ? NET_FW_PROTO_TCP : NET_FW_PROTO_UDP;
+        if (peer == 0 || agent_net_incoming_ok(id, sk->fw_adapter, protocol, peer, peer_port,
+                                               local_port))
+            return 0;
+        ksnprintf(target, sizeof target, "socket %u.%u.%u.%u:%u", (peer >> 24) & 0xFF,
+                  (peer >> 16) & 0xFF, (peer >> 8) & 0xFF, peer & 0xFF, peer_port);
+        record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, AGENT_RULE_HANDLE_NOT_COVERED, 0,
+               c.uid, target, "refused: a socket to a peer no grant covers now");
+        return -EACCES;
+    }
+    default:
+        return 0;   /* pipes, terminals, ports: no revocation closes them */
+    }
+}
+
 int agent_open_recheck(uint32_t id, uint64_t before, struct vfs_file *f, bool write)
 {
     if (agent_revocations(id) == before)
@@ -849,9 +884,12 @@ static size_t for_each_program(uint32_t id, void (*fn)(struct process *p, void *
     }
 }
 
+/* The agent's pause is a hold of its own (K980): SCHED_RESUME, which
+ * any program of the same agent or account may call, clears only
+ * `suspended`, never this. */
 static void suspend_one(struct process *p, void *arg)
 {
-    process_set_suspended(p, *(bool *)arg);
+    process_set_agent_held(p, *(bool *)arg);
 }
 
 static void kill_one(struct process *p, void *arg)
@@ -1646,11 +1684,21 @@ long agent_stop(uint32_t id, uint32_t by)
     return (long)n;
 }
 
+static void (*remove_test_hook)(uint32_t id);    /* tests: between the stop and the removal */
+
+void agents_test_remove_hook(void (*hook)(uint32_t id))
+{
+    __atomic_store_n(&remove_test_hook, hook, __ATOMIC_RELEASE);
+}
+
 int agent_remove(uint32_t id, uint32_t by)
 {
     long stopped = agent_stop(id, by);
     if (stopped < 0)
         return (int)stopped;
+    void (*hook)(uint32_t) = __atomic_exchange_n(&remove_test_hook, NULL, __ATOMIC_ACQ_REL);
+    if (hook != NULL)
+        hook(id);
     uint64_t up;
     int64_t when = clock_now(&up);
     char folder[FILE_PATH_MAX];
@@ -1674,6 +1722,13 @@ int agent_remove(uint32_t id, uint32_t by)
         gone = reclaim_locked(a, !store);
     }
     spin_unlock_irqrestore(&agents_lock, flags);
+    /* Audit 8 (K982): its owner's AGENT_SPAWN between the stop above and
+     * the removal made it active again and started a program the stop
+     * never saw. Removed now, nothing more starts (spawn's check reads
+     * the registry under the process lock, and a program that passed it
+     * is in the process list by then): this walk ends every one left. */
+    if (a != NULL)
+        for_each_program(id, kill_one, NULL);
     mutex_unlock(&control_mutex);
     if (a == NULL)
         return -ESRCH;
@@ -1809,23 +1864,48 @@ static void end_grants(uint64_t now)
     security_service_kick();
 }
 
+/* Kicks counted under expiry_lock (audit 8, K981): the thread reads the
+ * count before it looks for the next end and waits only if no kick came
+ * in between. Before, a timed grant added between next_end() and the
+ * wait found nobody to wake, and the thread slept on the stale end -
+ * for ever when there had been none - so what the grant covered was
+ * never closed when it ended. */
+static uint64_t expiry_kicks;           /* expiry_lock */
+static void (*expiry_test_hook)(void);  /* tests: between the look and the wait */
+
+void agents_test_expiry_hook(void (*hook)(void))
+{
+    __atomic_store_n(&expiry_test_hook, hook, __ATOMIC_RELEASE);
+}
+
 __attribute__((noreturn)) static int expiry_thread(void *argument)
 {
     (void)argument;
     cred_set_current(CRED_ROOT);
     for (;;) {
-        uint64_t end = next_end();
         uint64_t flags = spin_lock_irqsave(&expiry_lock);
+        uint64_t kicks = expiry_kicks;
+        spin_unlock_irqrestore(&expiry_lock, flags);
+        uint64_t end = next_end();
+        void (*hook)(void) = __atomic_exchange_n(&expiry_test_hook, NULL, __ATOMIC_ACQ_REL);
+        if (hook != NULL)
+            hook();
+        flags = spin_lock_irqsave(&expiry_lock);
         /* With no timed grant it waits for work: an idle wait (K126), or
          * the watchdog took the thread for hung after 120 s without a
-         * timed grant (found by the full test run, 29 December 2026). */
-        if (end == UINT64_MAX)
-            wait_queue_wait_idle(&expiry_queue, &expiry_lock, WAIT_FOREVER);
-        else if (timer_uptime_ms() < end)
-            wait_queue_wait(&expiry_queue, &expiry_lock,
-                            timer_deadline_ms(end - timer_uptime_ms()));
-        spin_unlock_irqrestore(&expiry_lock, flags);
+         * timed grant (found by the full test run, 29 December 2026).
+         * The clock is read once: read twice, a millisecond ticking over
+         * between the test and the subtraction wrapped it into a wait of
+         * centuries. */
         uint64_t now = timer_uptime_ms();
+        if (kicks != expiry_kicks)
+            ;                           /* a kick came: look again */
+        else if (end == UINT64_MAX)
+            wait_queue_wait_idle(&expiry_queue, &expiry_lock, WAIT_FOREVER);
+        else if (now < end)
+            wait_queue_wait(&expiry_queue, &expiry_lock, timer_deadline_ms(end - now));
+        spin_unlock_irqrestore(&expiry_lock, flags);
+        now = timer_uptime_ms();
         if (end != UINT64_MAX && now >= end)
             end_grants(now);
     }
@@ -1834,6 +1914,7 @@ __attribute__((noreturn)) static int expiry_thread(void *argument)
 static void expiry_kick(void)
 {
     uint64_t flags = spin_lock_irqsave(&expiry_lock);
+    expiry_kicks++;
     wait_queue_wake_all(&expiry_queue);
     spin_unlock_irqrestore(&expiry_lock, flags);
 }
@@ -1909,6 +1990,26 @@ size_t agent_record_format(const struct agent_record *r, const char *name, char 
                              agent_rule_name(r->rule), approval, r->grant, r->detail, r->target);
 }
 
+/* The "records lost" line at the start of `out` (`size` > 1); its length.
+ * ksnprintf answers the length it wanted, and the notice with a long name
+ * is longer than the 96 bytes the caller checks for: the length is held
+ * to what was written (audit 8, K989) - before, `used` passed `size` and
+ * the next `size - used` wrapped round. A cut notice still ends in '\n'. */
+static size_t lost_notice(char *out, size_t size, uint64_t lost, const char *name)
+{
+    size_t want = (size_t)ksnprintf(out, size, "(%lu record(s) of %s were lost before they "
+                                    "could be written: its own flood)\n",
+                                    (unsigned long)lost, name);
+    size_t used = want < size ? want : size - 1;
+    out[used - 1] = '\n';
+    return used;
+}
+
+size_t agents_test_lost_notice(char *out, size_t size, uint64_t lost, const char *name)
+{
+    return lost_notice(out, size, lost, name);
+}
+
 size_t agents_records_pending(char *out, size_t size, char *name, size_t name_size,
                               uint32_t *agent_out, uint64_t *last_out)
 {
@@ -1925,9 +2026,7 @@ size_t agents_records_pending(char *out, size_t size, char *name, size_t name_si
         uint64_t n = a->written;
         uint64_t oldest = a->made > AGENT_RECORDS_KEPT ? a->made - AGENT_RECORDS_KEPT : 0;
         if (n < oldest && size > 96) {
-            used += (size_t)ksnprintf(out, size, "(%lu record(s) of %s were lost before they "
-                                      "could be written: its own flood)\n",
-                                      (unsigned long)(oldest - n), a->name);
+            used = lost_notice(out, size, oldest - n, a->name);
             n = oldest;
         }
         for (; n < a->made; n++) {
@@ -2010,6 +2109,11 @@ int64_t agent_ask(const struct cred *me, const struct agent_ask *in)
         return -EPERM;                  /* only an agent asks for itself */
     if (in->version != AGENT_ASK_VERSION || in->reserved != 0 ||
         !agent_grant_valid(&in->grant) || !agent_reason_ok(in->reason))
+        return -EINVAL;
+    /* The folder is shown to the person to allow: it must read as it is
+     * (K988) - no zero-width or direction marks, no broken UTF-8. */
+    if (in->grant.kind == AGENT_GRANT_FOLDER &&
+        !agent_shown_text_ok(in->grant.path, sizeof in->grant.path))
         return -EINVAL;
     uint64_t up;
     int64_t when = clock_now(&up);
@@ -2289,6 +2393,17 @@ static int64_t list(const struct cred *me, uint64_t out, uint64_t max_in)
     return err < 0 ? err : (int64_t)n;
 }
 
+void agent_may_run_again(uint32_t id)
+{
+    /* It may run again: a stopped agent becomes active (a paused one
+     * stays paused: its new program starts held). */
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    struct agent *a = lookup_locked(id);
+    if (a != NULL && a->state == AGENT_STATE_STOPPED)
+        a->state = AGENT_STATE_ACTIVE;
+    spin_unlock_irqrestore(&agents_lock, flags);
+}
+
 static int64_t spawn(const struct cred *me, uint32_t id, uint64_t user_spawn)
 {
     struct agent_spawn s;
@@ -2316,13 +2431,7 @@ static int64_t spawn(const struct cred *me, uint32_t id, uint64_t user_spawn)
     struct account_entry account;
     if (!account_by_uid(owner, &account))
         return -ESRCH;
-    /* It may run again: a stopped agent becomes active (a paused one
-     * stays paused: its new program starts held). */
-    uint64_t flags = spin_lock_irqsave(&agents_lock);
-    struct agent *a = lookup_locked(id);
-    if (a != NULL && a->state == AGENT_STATE_STOPPED)
-        a->state = AGENT_STATE_ACTIVE;
-    spin_unlock_irqrestore(&agents_lock, flags);
+    agent_may_run_again(id);
     struct cred cred = { account.uid, account.gid, id };
     struct process *child = NULL;
     int64_t pid = spawn_from_user_agent((uint64_t)s.program, (uint64_t)s.argv, s.argc, cwd,

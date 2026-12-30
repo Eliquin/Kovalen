@@ -445,8 +445,22 @@ uint64_t vault_wait_ms(const char *name)
     return wait;
 }
 
-/* The wait after a wrong password for `name`. */
-static void wrong_password(const char *name)
+/* The name to write in the security log for a typed `name` (audit 8,
+ * K987): an account's name - root, or one with a key slot on `dev` (the
+ * volume's own list of names, readable while it is locked) - or
+ * "(unknown name)", as accountk writes it. What is typed as a name is
+ * often a password typed into the wrong field, and the log is read by
+ * root and, without encrypted homes, kept on a plain disk. */
+static const char *logged_name(const char *name, struct block_device *dev)
+{
+    if (strcmp(name, "root") == 0 || (dev != NULL && crypt_probe_slot(dev, name) == 1))
+        return name;
+    return "(unknown name)";
+}
+
+/* The wait after a wrong password for `name` (`shown`: its name in the
+ * log, logged_name). */
+static void wrong_password(const char *name, const char *shown)
 {
     mutex_lock(&state_lock);
     uint64_t now = timer_uptime_ms();
@@ -461,7 +475,7 @@ static void wrong_password(const char *name)
     uint32_t count = r->failures;
     failures++;
     mutex_unlock(&state_lock);
-    security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
+    security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, shown,
                    "a wrong password for the encrypted homes (%u in a row)", count);
 }
 
@@ -505,7 +519,7 @@ int vault_before_password_check(const char *name, const char *password)
          * same as none at boot, unless another disk holds the homes now. */
         mutex_unlock(&work_lock);
         if (still_known || vault_scan()) {
-            security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, name,
+            security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, logged_name(name, NULL),
                            "the encrypted homes can't be read right now");
             return -EAGAIN;
         }
@@ -516,9 +530,10 @@ int vault_before_password_check(const char *name, const char *password)
         return 0;                       /* open already */
     }
     if (wait) {
+        const char *shown = logged_name(name, dev);
         block_put(dev);
         mutex_unlock(&work_lock);
-        security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, name,
+        security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, shown,
                        "the encrypted homes: tried again during the wait");
         return -EAGAIN;
     }
@@ -536,10 +551,11 @@ int vault_before_password_check(const char *name, const char *password)
     if (err < 0 && err != -EACCES)
         klog_fail("Homes: can't open the encrypted homes on %s (%s)", dev->name,
                   error_name(err));
+    const char *shown = err == -EACCES ? logged_name(name, dev) : name;
     block_put(dev);
     if (err == -EACCES) {
         mutex_unlock(&work_lock);
-        wrong_password(name);
+        wrong_password(name, shown);
         return -EACCES;
     }
     if (err < 0) {
@@ -639,7 +655,7 @@ int vault_recovery_key_check(const char *password)
     mutex_unlock(&work_lock);
     secure_zero(key, sizeof key);
     if (err == -EACCES)
-        wrong_password("root");
+        wrong_password("root", "root");
     else if (err == 0)
         right_password("root");
     return err;

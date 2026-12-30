@@ -668,6 +668,8 @@ static size_t holders(struct filesystem *fs, char *out, size_t size)
                 int n = ksnprintf(out + used, size - used, "%s%s (%ld)", found > 1 ? ", " : "",
                                   list[i].name, list[i].pid);
                 used += n > 0 ? (size_t)n : 0;
+                if (used >= size)
+                    used = size;        /* cut: ksnprintf answers what it wanted (K989) */
             }
         }
         if (count < 64)

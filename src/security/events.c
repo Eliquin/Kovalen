@@ -314,6 +314,23 @@ static size_t format_line(const struct security_event *e, char *out, size_t size
 
 /* The lines of `r` not yet in its file (whole lines, at most `size`
  * bytes); *last_out = the seq of the last one in it. */
+/* The "lost" line at the start of `out` (`size` > 1); its length. Held
+ * to what was written (audit 8, K989): ksnprintf answers the length it
+ * wanted, which passes the 80 bytes the caller checks for. */
+static size_t lost_notice(char *out, size_t size, uint64_t lost, const char *what)
+{
+    size_t want = (size_t)ksnprintf(out, size, "(%lu %s were lost before they could be "
+                                    "written: the ring was full)\n", (unsigned long)lost, what);
+    size_t used = want < size ? want : size - 1;
+    out[used - 1] = '\n';
+    return used;
+}
+
+size_t security_events_test_lost_notice(char *out, size_t size, uint64_t lost, const char *what)
+{
+    return lost_notice(out, size, lost, what);
+}
+
 static size_t pending_text(struct event_ring *r, const char *what, char *out, size_t size,
                            uint64_t *last_out)
 {
@@ -326,8 +343,7 @@ static size_t pending_text(struct event_ring *r, const char *what, char *out, si
         uint64_t lost = oldest_locked(r) - i;
         i = oldest_locked(r);
         if (size > 80) {
-            used += (size_t)ksnprintf(out, size, "(%lu %s were lost before they could be "
-                                      "written: the ring was full)\n", lost, what);
+            used = lost_notice(out, size, lost, what);
             /* (written up to just before the oldest kept one) */
             last = r->e[i % r->size].seq - 1;
         }

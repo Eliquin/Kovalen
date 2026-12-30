@@ -298,6 +298,10 @@ void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *
  * Returns the bytes (0: nothing new). */
 size_t security_events_pending_text(char *out, size_t size, uint64_t *last_out);
 void   security_events_written(uint64_t last);
+/* For tests (K989): the "lost" line pending_text starts with, into `size`
+ * (> 1) bytes; its length (< size). */
+size_t security_events_test_lost_notice(char *out, size_t size, uint64_t lost,
+                                        const char *what);
 /* SECURITY_REPORT: a budget per account and a limit over all (abi/
  * security.h). 0 or -EAGAIN. */
 int    security_events_report(uint32_t uid, int64_t pid, const char *program,
