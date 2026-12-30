@@ -11,15 +11,22 @@
 size_t nvme_init(void);
 
 /*
- * For the System Monitor (SYS_HWINFO): disk `index` (0, 1, ... in the
- * order they were set up): identity from Identify, and its health from
- * the SMART / Health log page (0x02) and the newest Error Information
- * entry (0x01) - both read-only admin commands, sent at most once a
- * second per disk (a newer call gets the kept answer). -ENODEV past the
- * last disk. May sleep.
+ * For the System Monitor (SYS_HWINFO) and the watchdog: disk `index` (0,
+ * 1, ... in the order they were set up): identity from Identify, and its
+ * health from the SMART / Health log page (0x02) and the newest Error
+ * Information entry (0x01) - both read-only admin commands, read by the
+ * disk's own health thread at most once a second (K1049). This never
+ * waits for the disk: it copies the last reading, and when that is older
+ * than a second asks for a new one and waits for it at most `wait_ms`
+ * (0: not at all - the watchdog). health_ms says when the copy was read
+ * (0: never yet); health_status is 0, an NVMe status, or -ETIMEDOUT
+ * (not answered: the next query waits five minutes, and no reset is
+ * made for it), -EIO (dead), -ENOMEM. -ENODEV past the last disk. With
+ * wait_ms > 0 it may sleep, never longer than that.
  */
 struct hwinfo_nvme;
-int nvme_describe(size_t index, struct hwinfo_nvme *out);
+#define NVME_DESCRIBE_WAIT_MS 2000          /* SYS_HWINFO's wait at most   */
+int nvme_describe(size_t index, struct hwinfo_nvme *out, uint32_t wait_ms);
 
 /* The SMART / Health page (512 bytes) into `out`'s health fields. Pure,
  * for the kernel tests and the host fuzzer. */
@@ -123,10 +130,25 @@ struct nvme_fake_state {
     uint32_t kept_allocations;      /* memory kept by resets (6 each)      */
     bool     apst_on;
     uint64_t apst[NVME_APST_ENTRIES];
+    uint64_t health_queries;        /* GET LOG PAGE commands sent          */
+    uint32_t health_lost;           /* health pages left to the controller */
 };
 struct nvme *nvme_test_fake_start(volatile uint8_t *regs, size_t size, uint32_t timeout_ms);
 struct block_device *nvme_test_fake_device(struct nvme *n);     /* its block ops */
 void nvme_test_fake_state(struct nvme *n, struct nvme_fake_state *out);
 void nvme_test_fake_stop(struct nvme *n);
+/* List the pretend disk for nvme_describe (and so the watchdog) just
+ * after the real disks (in place of one a failed test left), or take it
+ * off: its index, or -EBUSY (it was not listed). nvme_test_fake_stop
+ * takes it off. */
+int  nvme_test_fake_list(struct nvme *n, bool on);
+/* Its health query's limit, and the pause after one not answered (the
+ * pause starts again from now). */
+void nvme_test_fake_health_limits(struct nvme *n, uint32_t timeout_ms, uint32_t backoff_ms);
+/* What the IOMMU does when it stops the device (K1050). */
+void nvme_test_fake_iommu_stop(struct nvme *n);
+/* nvme_shutdown on it: its lock stays taken, so afterwards only
+ * nvme_describe and nvme_test_fake_stop may be used on it. */
+int  nvme_test_fake_shutdown(struct nvme *n);
 
 #endif

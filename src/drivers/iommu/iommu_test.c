@@ -27,6 +27,7 @@
 #include "sched/thread.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 #include "lib/klog.h"
 
 /* ---- building DMAR tables ---------------------------------------------------- */
@@ -540,6 +541,43 @@ static uint64_t faults_now(void)
 /* Faults these tests made on purpose (another may run first, or this one
  * again with ktest.repeat). */
 static uint64_t faults_by_tests;
+
+/* K1050: every DMA driver asks to be told when the IOMMU stops its device
+ * (iommu_on_stop) - NVMe, AHCI, xHCI, HD Audio and the network cards. A
+ * driver that forgets would keep waiting on a device that can no longer
+ * reach its memory, up to its own long time limits. Checked for each such
+ * device this machine has whose DMA the IOMMU translates (PRIVATE: its
+ * driver mapped memory for it). The drivers' own tests show what each
+ * does when told (nvme_test.c, ahci_test.c, xhci_test.c, netdev_test.c,
+ * iwl_test.c). */
+static bool dma_driver_class(const struct pci_device *d)
+{
+    return d->class_code == 0x02 ||                                 /* network     */
+           (d->class_code == 0x0C && d->subclass == 0x03 && d->prog_if == 0x30) || /* xHCI */
+           (d->class_code == 0x01 && d->subclass == 0x08) ||        /* NVMe        */
+           (d->class_code == 0x01 && d->subclass == 0x06) ||        /* AHCI        */
+           (d->class_code == 0x04 && d->subclass == 0x03);          /* HD Audio    */
+}
+
+KTEST(iommu_every_dma_driver_is_told_when_its_device_is_stopped)
+{
+    if (!iommu_active())
+        return;                         /* nothing can stop a device */
+    unsigned checked = 0;
+    for (size_t i = 0; i < pci_device_count(); i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (!dma_driver_class(d) || iommu_device_state(d) != IOMMU_DEVICE_PRIVATE)
+            continue;
+        if (iommu_test_stop_fn(d) == NULL)
+            kprintf("    %02x:%02x.%u [%04x:%04x] class %02x%02x: no stop callback\n", d->bus,
+                    d->slot, d->function, d->vendor_id, d->device_id, d->class_code,
+                    d->subclass);
+        KCHECK(iommu_test_stop_fn(d) != NULL);
+        checked++;
+    }
+    /* The test machine has at least a network card, xHCI and the NVMe. */
+    KCHECK(checked >= 3);
+}
 
 KTEST(iommu_stops_a_device_writing_outside_its_memory)
 {

@@ -26,6 +26,9 @@
 #include "mm/dma.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "abi/hwinfo.h"
+#include "drivers/sensors/watchdog.h"
+#include "lib/kprintf.h"
 
 #define FAKE_SIZE       0x2000
 #define FAKE_BLOCKS     2048u           /* 1 MiB of 512-byte blocks      */
@@ -75,11 +78,13 @@ struct fake_ssd {
     volatile uint32_t drop_io;          /* swallow this many: no answer  */
     volatile bool fail_on_io;           /* set CSTS.CFS instead          */
     volatile bool gone_on_io;           /* "unplugged": registers all 1s */
+    volatile uint32_t drop_log;         /* swallow this many GET LOG PAGE */
     bool advertise_apst;
     /* What it saw. */
     volatile uint32_t disables;         /* CC.EN 1 -> 0                  */
     volatile uint32_t io_commands;
     volatile uint32_t apst_sets;
+    volatile uint32_t logs;             /* GET LOG PAGE commands seen    */
     uint64_t apst[32];
 };
 
@@ -206,6 +211,11 @@ static void admin_command(struct fake_ssd *f, const struct fake_command *c)
         }
         break;
     case 0x02:                                          /* Get Log Page  */
+        f->logs++;
+        if (f->drop_log > 0) {
+            f->drop_log--;
+            return;                                     /* never answered */
+        }
         memset(page, 0, sizeof page);
         copy_out(c, page, 512);
         break;
@@ -578,4 +588,269 @@ KTEST(nvme_identify_namespace_refuses_what_the_driver_cannot_use)
     memcpy(page, &blocks, 8);
     KCHECK_EQ(nvme_parse_identify_namespace(page, &ns), -ENODEV);
     kfree(page);
+}
+
+/* ---- health queries never hold anyone up (K1049) ------------------------ */
+
+/*
+ * The tests below run their checks in a body that returns what failed
+ * (WANT) instead of KCHECK's early return: the pretend SSD's thread, the
+ * driver's health thread and the watchdog's limits are always put back
+ * first, so one failure cannot leave a thread on a dead stack frame or a
+ * changed limit for the tests after it.
+ */
+#define WANT_STR2(x) #x
+#define WANT_STR(x)  WANT_STR2(x)
+#define WANT(c) do { if (!(c)) return "nvme_test.c:" WANT_STR(__LINE__) ": " #c; } while (0)
+
+typedef const char *(*fake_body)(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d);
+
+/* Start a pretend SSD and its driver (command limit `timeout_ms`), run
+ * `body`, stop both: NULL, or what failed. */
+static const char *with_fake_ssd(uint32_t timeout_ms, fake_body body)
+{
+    struct fake_ssd f;
+    if (!fake_ssd_start(&f, false))
+        return "the pretend SSD did not start";
+    struct nvme *n = nvme_test_fake_start(f.regs, FAKE_SIZE, timeout_ms);
+    struct hwinfo_nvme *d = kzalloc(sizeof *d);
+    const char *problem = n == NULL ? "the driver did not start on the pretend SSD"
+                        : d == NULL ? "no memory" : body(&f, n, d);
+    if (n != NULL)
+        nvme_test_fake_stop(n);
+    fake_ssd_stop(&f);
+    kfree(d);
+    return problem;
+}
+
+static void say_problem(const char *problem)
+{
+    if (problem != NULL)
+        kprintf("    %s\n", problem);
+}
+
+/* A reader of the pretend disk on a thread of its own (K1050's test). */
+struct stuck_read {
+    struct block_device *dev;
+    int result;
+    uint64_t ended_ms;
+};
+
+static int stuck_read_main(void *argument)
+{
+    struct stuck_read *r = argument;
+    uint8_t sector[512];
+    r->result = r->dev->ops->read(r->dev, 0, 1, sector);
+    r->ended_ms = timer_uptime_ms();
+    return 0;
+}
+
+static const char *stalled_body_quick(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d,
+                                      int index)
+{
+    uint64_t rounds_before = watchdog_rounds();
+    uint64_t start = timer_uptime_ms(), slowest_round = 0, slowest_describe = 0;
+    uint32_t looks = 0;
+    while (timer_uptime_ms() - start < 4500) {
+        uint64_t t = timer_uptime_ms();
+        watchdog_check_now();
+        uint64_t took = timer_uptime_ms() - t;
+        slowest_round = took > slowest_round ? took : slowest_round;
+        t = timer_uptime_ms();
+        WANT(nvme_describe((size_t)index, d, 0) == 0);
+        took = timer_uptime_ms() - t;
+        slowest_describe = took > slowest_describe ? took : slowest_describe;
+        looks++;
+        thread_sleep_ms(150);
+    }
+    kprintf("    %u looks; slowest round %lu ms, slowest describe %lu ms\n", looks,
+            slowest_round, slowest_describe);
+    WANT(f->logs >= 1);                                 /* it was asked  */
+    WANT(slowest_round < 500);
+    WANT(slowest_describe < 100);
+    WANT(watchdog_rounds() >= rounds_before + looks);   /* every one counted */
+    (void)n;
+    return NULL;
+}
+
+static const char *stalled_body(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d)
+{
+    f->drop_log = 1000;
+    int index = nvme_test_fake_list(n, true);
+    WANT(index >= 0);
+    struct watchdog_limits saved = watchdog_get_limits(), quick = saved;
+    quick.nvme_period_s = 1;
+    watchdog_set_limits(&quick);
+    const char *problem = stalled_body_quick(f, n, d, index);
+    watchdog_set_limits(&saved);
+    if (problem != NULL)
+        return problem;
+
+    /* The query ran out (3 s) and the health says so; nothing was reset,
+     * the disk is not dead, and the page it may still answer into was
+     * left to it. */
+    WANT(nvme_describe((size_t)index, d, 0) == 0);
+    WANT(d->health_status == -ETIMEDOUT);
+    WANT(!(d->flags & HWINFO_NVME_HEALTH));
+    WANT(!(d->flags & HWINFO_NVME_DEAD));
+    struct nvme_fake_state s;
+    nvme_test_fake_state(n, &s);
+    WANT(s.resets == 0u);
+    WANT(!s.dead);
+    WANT(s.health_lost == 1u);
+    WANT(f->disables == 0u);
+    int w, r;
+    WANT(round_trip(nvme_test_fake_device(n), 40, &w, &r));
+    WANT(w == 0);
+    WANT(r == 0);
+    /* It waits five minutes before the next query: asking again sends
+     * nothing. */
+    uint32_t logs = f->logs;
+    WANT(nvme_describe((size_t)index, d, 500) == 0);
+    WANT(f->logs == logs);
+    return NULL;
+}
+
+/*
+ * The SSD never answers a health query (GET LOG PAGE), with a limit of
+ * 3 s: the watchdog's rounds go on all the while, each one quick - the
+ * round only copies the disk's last reading; the disk's health thread is
+ * the one that waits. Before K1049 the round waited inside nvme_describe
+ * (60 s on a real disk, then a reset), the round count stood still, and
+ * the HPET NMI watchdog reset a release machine. Afterwards: the health
+ * says "timed out", no reset was made, and reads still work.
+ */
+KTEST(nvme_stalled_health_query_never_holds_up_the_watchdog)
+{
+    const char *problem = with_fake_ssd(3000, stalled_body);
+    say_problem(problem);
+    KCHECK(problem == NULL);
+}
+
+static const char *budget_body(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d)
+{
+    nvme_test_fake_health_limits(n, 200, 0);            /* no pause after one */
+    int index = nvme_test_fake_list(n, true);
+    WANT(index >= 0);
+
+    /* First a reading that works. */
+    WANT(nvme_describe((size_t)index, d, 2000) == 0);
+    WANT(d->health_status == 0);
+    WANT(d->flags & HWINFO_NVME_HEALTH);
+    WANT(d->health_ms != 0);
+
+    f->drop_log = 1000;
+    for (int i = 0; i < 5; i++) {
+        thread_sleep_ms(1100);                          /* the copy is old */
+        WANT(nvme_describe((size_t)index, d, 2000) == 0);
+        WANT(d->health_status == -ETIMEDOUT);
+        WANT(!(d->flags & HWINFO_NVME_DEAD));
+    }
+    struct nvme_fake_state s;
+    nvme_test_fake_state(n, &s);
+    WANT(s.resets == 0u);
+    WANT(!s.dead);
+    WANT(s.health_lost == 4u);                          /* then: not asked */
+    WANT(f->logs == 2u + 4u);                           /* 2 good, 4 lost  */
+    WANT(f->disables == 0u);
+    int w, r;
+    WANT(round_trip(nvme_test_fake_device(n), 80, &w, &r));
+    WANT(w == 0);
+    WANT(r == 0);
+    return NULL;
+}
+
+/*
+ * Health queries that are never answered spend nothing of the disk's
+ * reset budget (three a minute, then the disk is dead): a System Monitor
+ * left open, or a program asking SYS_HWINFO in a loop, must not retire a
+ * disk whose reads and writes work. After HEALTH_LOST_MAX (4) of them the
+ * health is not asked for again.
+ */
+KTEST(nvme_health_queries_never_spend_the_reset_budget)
+{
+    const char *problem = with_fake_ssd(FAKE_TIMEOUT_MS, budget_body);
+    say_problem(problem);
+    KCHECK(problem == NULL);
+}
+
+static const char *shut_down_body(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d)
+{
+    (void)f;
+    int index = nvme_test_fake_list(n, true);
+    WANT(index >= 0);
+    WANT(nvme_describe((size_t)index, d, 2000) == 0);
+    WANT(d->flags & HWINFO_NVME_HEALTH);
+    /* The pretend SSD ignores the shutdown notice (CC.SHN): -ETIMEDOUT
+     * after its limit, as a real disk that never confirms; either way
+     * the driver keeps the lock from now on. */
+    int down = nvme_test_fake_shutdown(n);
+    WANT(down == 0 || down == -ETIMEDOUT);
+    thread_sleep_ms(1100);                              /* the copy is old */
+    uint64_t t = timer_uptime_ms();
+    WANT(nvme_describe((size_t)index, d, 2000) == 0);
+    WANT(timer_uptime_ms() - t < 100);
+    WANT(d->flags & HWINFO_NVME_DEAD);
+    WANT(d->health_status == -EIO);
+    return NULL;
+}
+
+/* nvme_shutdown keeps the disk's lock for good; nvme_describe still
+ * answers at once (from the copy, saying dead) - before K1049 it waited
+ * for that lock for ever. */
+KTEST(nvme_describe_answers_after_the_disk_is_shut_down)
+{
+    const char *problem = with_fake_ssd(FAKE_TIMEOUT_MS, shut_down_body);
+    say_problem(problem);
+    KCHECK(problem == NULL);
+}
+
+/* ---- stopped by the IOMMU (K1050) --------------------------------------- */
+
+static const char *stopped_body(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d)
+{
+    f->drop_io = 1000;
+    struct stuck_read reader = { .dev = nvme_test_fake_device(n), .result = 1 };
+    struct thread *t = thread_create("nvme stuck read", stuck_read_main, &reader);
+    WANT(t != NULL);
+    uint64_t deadline = timer_uptime_ms() + 2000;
+    while (f->io_commands == 0 && timer_uptime_ms() < deadline)
+        thread_sleep_ms(5);
+    bool waiting = f->io_commands > 0;
+    thread_sleep_ms(100);
+    uint64_t stopped = timer_uptime_ms();
+    nvme_test_fake_iommu_stop(n);
+    thread_join(t);                     /* (before any check can return) */
+    WANT(waiting);
+    WANT(reader.result == -EIO);
+    kprintf("    the read ended %lu ms after the stop\n",
+            (unsigned long)(reader.ended_ms - stopped));
+    WANT(reader.ended_ms - stopped < 1000);
+    struct nvme_fake_state s;
+    nvme_test_fake_state(n, &s);
+    WANT(s.dead);
+    WANT(s.resets == 0u);
+    WANT(f->disables == 0u);
+    int index = nvme_test_fake_list(n, true);
+    WANT(index >= 0);
+    WANT(nvme_describe((size_t)index, d, 0) == 0);
+    WANT(d->flags & HWINFO_NVME_DEAD);
+    WANT(d->health_status == -EIO);
+    uint8_t sector[512];
+    uint32_t seen = f->io_commands;
+    WANT(reader.dev->ops->read(reader.dev, 0, 1, sector) == -EIO);
+    WANT(f->io_commands == seen);                       /* not even sent */
+    return NULL;
+}
+
+/*
+ * A read waits for an SSD that never answers (limit 20 s); the IOMMU
+ * stops the device. The read ends within a second - not after its 20 s
+ * and a reset - and the disk is dead, with no reset spent, and says so.
+ */
+KTEST(nvme_stopped_by_the_iommu_ends_its_waits_at_once)
+{
+    const char *problem = with_fake_ssd(20000, stopped_body);
+    say_problem(problem);
+    KCHECK(problem == NULL);
 }
