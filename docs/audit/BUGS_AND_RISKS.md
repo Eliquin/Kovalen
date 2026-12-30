@@ -496,3 +496,16 @@ Decisions made for the owner (asleep; delegated):
 Server lens (K869): K1017 (the per-volume lock and the lookup cost) is
 the first wall a file or build server hits, then K1018's fsync and
 write-back, then K1019's quotas and change notification.
+
+### Audit 9: the fresh review of wip/audit-fs
+
+No in-session agent tool was available to start a separate reviewer, so
+the review ran as the `/code-review` skill's forked reviewer (high effort)
+on origin/wip/audit-proc..wip/audit-fs; it had not seen the plan.
+
+| Claim | Verdict | Action | Test |
+|---|---|---|---|
+| A grow whose step committed ends as "failed", without its checkpoint and backups, when the system zone can't be rebuilt (no memory) | true | the old zone kept with a warning; the grow goes on | by reading (needs an allocation failure at that point) |
+| The replay check compares the journal's inode number, not inode 8's map: a hostile log could move the journal | true, older than this audit | K1016 (f) | - |
+| ramfs charges a file's pages to its owner, not to whoever writes them; chown moves charges past a limit | true but intended: quotas charge the owner (as Linux's); a file anyone may write is its owner's choice; chown is root's | none | - |
+| Only 64 accounts could hold things in one ramfs; the 65th was refused outright | true | the records grow (16, doubled, up to 4096) | ramfs_many_accounts_each_keep_their_share (fails with a fixed 64: kept 64 of 100) |

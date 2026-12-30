@@ -149,12 +149,16 @@ struct ramfs {
     /* What each account holds here, for the per-account limits (audit 9,
      * K1012: one account could take /tmp's or /dev/shm's whole share of
      * the RAM, or every inode, from everybody else). Root is not counted.
-     * A slot is free when it holds nothing. */
+     * A slot is free when it holds nothing. The table grows as more
+     * accounts hold things at once (16, doubled, up to
+     * RAMFS_ACCOUNT_SLOTS): a fixed table would refuse every account past
+     * its size outright (fresh review of audit 9). */
     struct ram_account {
         uint32_t uid;
         uint32_t inodes;
         uint64_t pages;
-    } accounts[RAMFS_ACCOUNT_SLOTS];
+    } *accounts;
+    uint32_t account_slots;
     /* Fault injection for the tests (ramfs_fail_allocations): allocations
      * still allowed before one fails (-1: never fail). */
     int64_t          fail_after;
@@ -174,13 +178,29 @@ static struct ram_account *account_of(struct ramfs *r, uint32_t uid, bool make)
     if (uid == UID_ROOT || !accounting(r))
         return NULL;
     struct ram_account *free_slot = NULL;
-    for (size_t i = 0; i < RAMFS_ACCOUNT_SLOTS; i++) {
+    for (size_t i = 0; i < r->account_slots; i++) {
         struct ram_account *a = &r->accounts[i];
         bool empty = a->inodes == 0 && a->pages == 0;
         if (!empty && a->uid == uid)
             return a;
         if (empty && free_slot == NULL)
             free_slot = a;
+    }
+    if (make && free_slot == NULL && r->account_slots < RAMFS_ACCOUNT_SLOTS) {
+        /* Every slot holds something: a table twice the size. The callers
+         * hold the file system's mutex (they may sleep), never a spinlock. */
+        uint32_t slots = r->account_slots ? r->account_slots * 2 : 16;
+        if (slots > RAMFS_ACCOUNT_SLOTS)
+            slots = RAMFS_ACCOUNT_SLOTS;
+        struct ram_account *bigger = kzalloc(slots * sizeof *bigger);
+        if (bigger != NULL) {
+            if (r->account_slots != 0)
+                memcpy(bigger, r->accounts, r->account_slots * sizeof *bigger);
+            free_slot = &bigger[r->account_slots];
+            kfree(r->accounts);
+            r->accounts = bigger;
+            r->account_slots = slots;
+        }
     }
     if (make && free_slot != NULL)
         free_slot->uid = uid;
@@ -194,7 +214,8 @@ static bool account_may(struct ramfs *r, uint32_t uid, uint32_t inodes, uint64_t
         return true;
     struct ram_account *a = account_of(r, uid, true);
     if (a == NULL)
-        return false;                   /* 64 accounts hold things here already */
+        return false;                   /* no memory for its record, or the table's
+                                         * most accounts hold things already */
     if (r->limits.account_inodes != 0 && a->inodes + inodes > r->limits.account_inodes)
         return false;
     if (r->limits.account_pages != 0 && a->pages + pages > r->limits.account_pages)
@@ -1120,6 +1141,7 @@ static void ramfs_unmount(struct filesystem *fs)
 {
     struct ramfs *r = ramfs_of(fs);
     destroy_tree(r, r->root);
+    kfree(r->accounts);
     kfree(r);
 }
 

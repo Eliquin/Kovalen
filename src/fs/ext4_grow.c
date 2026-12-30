@@ -524,9 +524,13 @@ static int grow_mounted(struct volume *v, uint64_t sectors, char *why, size_t wh
         if (err == 0)
             err = ext4_commit(v);
         /* The new groups' bitmaps and tables join the system zone before
-         * anything is allocated in them (K1002). */
-        if (err == 0)
-            err = ext4_system_zone_build(v);
+         * anything is allocated in them (K1002). The step is committed: a
+         * failed rebuild (no memory) keeps the old zone - the new groups'
+         * bitmaps are ours, just written - and must not end the grow
+         * before its checkpoint and backups (fresh review of audit 9). */
+        if (err == 0 && ext4_system_zone_build(v) < 0)
+            klog_warn("ext4: %s: no memory to add the new groups to the damage guard "
+                      "(system zone); they join it at the next mount", v->dev->name);
         if (err == 0)
             err = ext4_checkpoint(v);
     }

@@ -1005,3 +1005,55 @@ KTEST(ramfs_one_account_takes_only_its_share)
     KCHECK_EQ(vfs_unmount("/tmp/rdshare"), 0);
     vfs_rmdir("/tmp/rdshare");
 }
+
+/* Fresh review of audit 9: the per-account records were a fixed table of
+ * 64, and a 65th account holding something was refused outright. The
+ * table grows now: 100 accounts each keep a file, and each is still held
+ * to its own share. */
+KTEST(ramfs_many_accounts_each_keep_their_share)
+{
+    KCHECK_EQ(vfs_mkdir("/tmp/rdmany"), 0);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 01777);
+    KCHECK(fs != NULL);
+    if (fs == NULL || vfs_mount("/tmp/rdmany", fs) < 0) {
+        if (fs != NULL) {
+            fs->ops->unmount(fs);
+            kfree(fs);
+        }
+        vfs_rmdir("/tmp/rdmany");
+        return;
+    }
+    struct ramfs_limits limits = { .max_pages = 4096, .max_inodes = 1000, .max_entries = 1000,
+                                   .account_pages = 2, .account_inodes = 2 };
+    KCHECK_EQ(ramfs_set_limits(fs, &limits), 0);
+    char path[64];
+    int kept = 0, held = 0;
+    for (uint32_t u = 0; u < 100; u++) {
+        struct cred old = cred_set_current((struct cred){ 2000 + u, 2000 + u, 0 });
+        ksnprintf(path, sizeof path, "/tmp/rdmany/u%u", 2000 + u);
+        if (write_pages(path, 1) == 4096)
+            kept++;
+        /* Its share is still its own: a third inode is refused. */
+        ksnprintf(path, sizeof path, "/tmp/rdmany/v%u", 2000 + u);
+        struct vfs_file *f;
+        if (vfs_open(path, FILE_WRITE | FILE_CREATE, &f) == 0)
+            vfs_close(f);
+        ksnprintf(path, sizeof path, "/tmp/rdmany/w%u", 2000 + u);
+        if (vfs_open(path, FILE_WRITE | FILE_CREATE, &f) == 0)
+            vfs_close(f);
+        else
+            held++;
+        cred_set_current(old);
+    }
+    KCHECK_EQ(kept, 100);
+    KCHECK_EQ(held, 100);
+    for (uint32_t u = 0; u < 100; u++) {
+        static const char prefix[] = "uvw";
+        for (int k = 0; k < 3; k++) {
+            ksnprintf(path, sizeof path, "/tmp/rdmany/%c%u", prefix[k], 2000 + u);
+            vfs_unlink(path);
+        }
+    }
+    KCHECK_EQ(vfs_unmount("/tmp/rdmany"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/rdmany"), 0);
+}

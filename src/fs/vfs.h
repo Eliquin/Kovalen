@@ -616,7 +616,7 @@ struct ramfs_limits {
     uint64_t account_pages;
     uint32_t account_inodes;
 };
-#define RAMFS_ACCOUNT_SLOTS 64
+#define RAMFS_ACCOUNT_SLOTS 4096
 /* RAM a ramfs never takes: whatever its limits, a file system in RAM
  * leaves the last 4 MiB to the kernel (a test that starves the RAM on
  * purpose and still needs to create a file leaves at least this). */
