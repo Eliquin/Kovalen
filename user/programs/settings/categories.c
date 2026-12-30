@@ -21,6 +21,7 @@
  *   Clipboard          what is on it, its history
  *   Personalisation    theme, accent, size, layout
  *     Wallpaper, Panel   the panel's items: where, shown or hidden
+ *     Desktop icons      size, corner, distances, arrangement (K1023)
  *   Apps               installed apps
  *     Startup apps, Default apps
  *   Accounts
@@ -58,25 +59,26 @@ const struct category categories[] = {
     { &page_appearance, -1 },       /* 10: Personalisation */
     { &page_wallpaper, 10 },
     { &page_panel, 10 },
-    { &page_apps, -1 },             /* 13 */
-    { &page_startup, 13 },
-    { &page_defaults, 13 },
-    { &page_users, -1 },            /* 16: Accounts */
-    { &page_lock, 16 },
-    { &page_datetime, -1 },         /* 18: Time & Language */
-    { &page_region, 18 },
-    { &page_accessibility, -1 },    /* 20 */
-    { &page_security, -1 },         /* 21: Privacy & Security */
-    { &page_firewall, 21 },
-    { &page_agents, 21 },
-    { &page_microphone, 21 },
-    { &page_camera, 21 },
-    { &page_power, -1 },            /* 26 */
-    { &page_storage, -1 },          /* 27 */
-    { &page_trash, 27 },
-    { &page_about, -1 },            /* 29 */
-    { &page_software, 29 },
-    { &page_hardware, 29 },
+    { &page_desktop_icons, 10 },
+    { &page_apps, -1 },             /* 14 */
+    { &page_startup, 14 },
+    { &page_defaults, 14 },
+    { &page_users, -1 },            /* 17: Accounts */
+    { &page_lock, 17 },
+    { &page_datetime, -1 },         /* 19: Time & Language */
+    { &page_region, 19 },
+    { &page_accessibility, -1 },    /* 21 */
+    { &page_security, -1 },         /* 22: Privacy & Security */
+    { &page_firewall, 22 },
+    { &page_agents, 22 },
+    { &page_microphone, 22 },
+    { &page_camera, 22 },
+    { &page_power, -1 },            /* 27 */
+    { &page_storage, -1 },          /* 28 */
+    { &page_trash, 28 },
+    { &page_about, -1 },            /* 30 */
+    { &page_software, 30 },
+    { &page_hardware, 30 },
 };
 const int category_count = (int)(sizeof categories / sizeof categories[0]);
 

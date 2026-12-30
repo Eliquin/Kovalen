@@ -1374,6 +1374,21 @@ panel-items-host-test: build/host/panel_items_test
 	@printf '==> host check: '; build/host/panel_items_test
 host-tests: panel-items-host-test
 
+# The desktop icons' layout (user/lib/desk_icons.c, K1023): the defaults
+# are the old grid, hostile values, the uniform grid from each corner with
+# the panel at each edge, the scale, free placement over random layouts.
+build/host/desk_icons_test: tests/host/desk_icons_test.c user/lib/desk_icons.c \
+                            user/include/desk_icons.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DDESK_ICONS_HOST -Iuser/include -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/desk_icons_test.c user/lib/desk_icons.c -o $@
+.PHONY: desk-icons-host-test
+desk-icons-host-test: build/host/desk_icons_test
+	@printf '==> host check: '; build/host/desk_icons_test
+host-tests: desk-icons-host-test
+
 # The power kit's model (src/drivers/power/power_model.c): known answers
 # and a million random inputs through the fuzzer's checks, strict warnings
 # and the sanitizers (G6).

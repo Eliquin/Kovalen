@@ -60,11 +60,12 @@
  *   window.width/height
  */
 #include "settingsapp.h"
+#include "desk_icons.h"
 #include "golden.h"
 
 struct app_state app;
 
-#define CAT_MAX          32
+#define CAT_MAX          48      /* the pages (33 with Desktop icons, K1023) */
 #define SIDEBAR_W        220             /* points */
 #define SIDEBAR_W_NARROW 176
 #define COLUMN_MAX       680
@@ -948,6 +949,13 @@ int settings_scene(int which, struct gfx_surface *out)
         [SETTINGS_SCENE_PANEL_CONTRAST] = { "personalisation/panel", "", 900, 620 },
         [SETTINGS_SCENE_PANEL_LIGHT]    = { "personalisation/panel", "", 900, 620 },
         [SETTINGS_SCENE_DEFAULTS]       = { "apps/defaults", "", 900, 900 },
+        /* K1023: Desktop icons - changed choices in the dark theme, the
+         * usual ones in the light, Auto arrange in high contrast */
+#define DESK_ICONS_SCENE { "personalisation/desktop-icons", "", 900, 1300 }
+        [SETTINGS_SCENE_DESKTOP_ICONS]          = DESK_ICONS_SCENE,
+        [SETTINGS_SCENE_DESKTOP_ICONS_LIGHT]    = DESK_ICONS_SCENE,
+        [SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST] = DESK_ICONS_SCENE,
+#undef DESK_ICONS_SCENE
     };
     memset(out, 0, sizeof *out);
     if (which < 0 || which >= SETTINGS_SCENE_COUNT)
@@ -957,8 +965,31 @@ int settings_scene(int which, struct gfx_surface *out)
         return -ENOMEM;
     kui_app *a = NULL;
     scene_high_contrast = which == SETTINGS_SCENE_ACCESSIBILITY_CONTRAST ||
-                          which == SETTINGS_SCENE_PANEL_CONTRAST;
-    bool light = which == SETTINGS_SCENE_PANEL_LIGHT;
+                          which == SETTINGS_SCENE_PANEL_CONTRAST ||
+                          which == SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST;
+    bool light = which == SETTINGS_SCENE_PANEL_LIGHT ||
+                 which == SETTINGS_SCENE_DESKTOP_ICONS_LIGHT;
+    /* The desktop icons' pictures: a desktop.conf and a screen of their
+     * own (1280 x 800, the panel at the top), whatever the machine's. */
+    bool icons_scene = which >= SETTINGS_SCENE_DESKTOP_ICONS &&
+                       which <= SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST;
+    struct settings *was_desktop = app.desktop;
+    int32_t was_w = app.screen_w, was_h = app.screen_h;
+    if (icons_scene) {
+        (void)dir_create("/tmp/settings-scene-icons");
+        app.desktop = settings_open_in("/tmp/settings-scene-icons", "desktop");
+        settings_remove_all(app.desktop);
+        struct desk_icon_prefs ip;
+        desk_icon_prefs_default(&ip);
+        if (which == SETTINGS_SCENE_DESKTOP_ICONS)
+            desk_icon_prefs_read(&ip, "large", "top-right", 40, 30, 12, 8, "free", false);
+        else if (which == SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST)
+            ip.arrange = DESK_ARRANGE_AUTO;
+        if (which != SETTINGS_SCENE_DESKTOP_ICONS_LIGHT)
+            (void)desk_icon_prefs_write(app.desktop, &ip);
+        app.screen_w = 1280;
+        app.screen_h = 800;
+    }
     int r = settings_headless_start(scenes[which].page, w, h, &a);
     if (r == 0 && (scene_high_contrast || light)) {
         /* what the runner does when the desktop says high contrast is on
@@ -985,6 +1016,13 @@ int settings_scene(int which, struct gfx_surface *out)
     if (a != NULL)
         settings_headless_end(a);
     scene_high_contrast = false;
+    if (icons_scene) {
+        settings_close(app.desktop);    /* never saved: nothing to clean up */
+        (void)dir_delete("/tmp/settings-scene-icons");
+        app.desktop = was_desktop;
+        app.screen_w = was_w;
+        app.screen_h = was_h;
+    }
     if (r < 0) {
         gfx_surface_free(out);
         memset(out, 0, sizeof *out);

@@ -757,6 +757,97 @@ out:
     return failures;
 }
 
+/* K1023: the icons' layouts on the wallpaper (every window minimized):
+ * large icons from the top right with margins and gaps; small ones from
+ * the bottom left with the panel at the left; medium ones placed freely,
+ * one at a pixel off the grid. A folder of the scene's own with eight
+ * kinds of item, and a desktop.conf of its own. */
+static int icons_layout_scene(struct gfx_surface *screen, const char *folder)
+{
+    int failures = 0;
+    char desk[FILE_PATH_MAX], path[FILE_PATH_MAX];
+    snprintf(desk, sizeof desk, "%s/Desk", folder);
+    (void)dir_create(desk);
+    static const char *const items[] = { "Holiday photos", "Projects", "budget.csv",
+                                         "notes.txt", "photo.png", "Report.pdf", "song.mp3",
+                                         "trip.mp4" };
+    for (size_t i = 0; i < sizeof items / sizeof items[0]; i++) {
+        snprintf(path, sizeof path, "%s/%s", desk, items[i]);
+        if (i < 2) {
+            (void)dir_create(path);
+            continue;
+        }
+        int h = file_open(path, FILE_WRITE | FILE_CREATE);
+        if (h >= 0)
+            handle_close(h);
+    }
+    struct settings *saved = desktop.settings;
+    desktop.settings = settings_open_in(folder, "desktop");
+    /* every window out of sight (the scene's are the desktop's own,
+     * with no minimize button: set by hand, as for Music above) */
+    for (int n = 0; n < 32; n++) {
+        struct window *w = NULL;
+        for (int32_t y = 40; y < desktop.height && w == NULL; y += 40)
+            for (int32_t x = 20; x < desktop.width && w == NULL; x += 40)
+                w = window_at(x, y);
+        if (w == NULL)
+            break;
+        w->minimized = true;
+        winlist_changed(w, WM_CHANGE_MINIMIZED);
+    }
+    static const struct {
+        const char *name, *size, *start, *edge;
+        int32_t mx, my, gx, gy;
+        bool snap;
+        uint64_t expected;
+    } shots[] = {
+        { "shell-icons-large-right", "large", "top-right", "top", 40, 30, 12, 8, true,
+          0x63d52173101d2708ull },
+        { "shell-icons-small-bottom", "small", "bottom-left", "left", 0, 20, 4, 4, true,
+          0xf4fae3dffc9d718cull },
+        { "shell-icons-free", "medium", "top-left", "top", 10, 10, 0, 0, false,
+          0xb0f6642394ed7369ull },
+    };
+    for (size_t i = 0; i < sizeof shots / sizeof shots[0]; i++) {
+        struct panel_shape sh;
+        panel_shape_read(&sh, shots[i].edge, 28, 56, true, false, 4);
+        panel_shape_use(&sh);
+        desktop.work = panel_work_area();
+        struct desk_icon_prefs p;
+        desk_icon_prefs_read(&p, shots[i].size, shots[i].start, shots[i].mx, shots[i].my,
+                             shots[i].gx, shots[i].gy, "free", shots[i].snap);
+        settings_remove_all(desktop.settings);
+        (void)desk_icon_prefs_write(desktop.settings, &p);
+        if (!shots[i].snap) {
+            /* notes.txt at a pixel: 300 px in, 140 down */
+            const char *names[] = { "notes.txt" };
+            struct icon_cell at[1] = { { .column = 3, .row = 1, .free = true, .x = 300,
+                                         .y = 140 } };
+            (void)places_store(desktop.settings, names, at, 1, true);
+        }
+        icons_scene_at(desk);
+        gfx_reset_clip(screen);
+        compose_scene(screen);
+        if (golden_check("desktop", shots[i].name, screen, shots[i].expected) < 0)
+            failures++;
+    }
+    icons_scene_at(NULL);
+    struct panel_shape top;
+    panel_shape_read(&top, "top", 28, 56, true, false, 4);
+    panel_shape_use(&top);
+    desktop.work = panel_work_area();
+    settings_remove_all(desktop.settings);
+    (void)settings_save(desktop.settings);
+    settings_close(desktop.settings);
+    desktop.settings = saved;
+    struct op_report r;
+    report_init(&r);
+    delete_tree(desk, &r, NULL);
+    snprintf(path, sizeof path, "%s/desktop.conf", folder);
+    file_delete(path);
+    return failures;
+}
+
 int shell_scene(void)
 {
     desktop.width = 1280;
@@ -1006,6 +1097,19 @@ int shell_scene(void)
         window_destroy(dock);
     }
     failures += menu_scene(&screen);
+    /* K1023: the icons' layouts, in a folder of their own */
+    char icons_folder_path[64];
+    snprintf(icons_folder_path, sizeof icons_folder_path, "/tmp/desktop-icons-%lld",
+             (long long)getpid());
+    if (dir_create(icons_folder_path) == 0) {
+        failures += icons_layout_scene(&screen, icons_folder_path);
+        struct op_report r;
+        report_init(&r);
+        delete_tree(icons_folder_path, &r, NULL);
+    } else {
+        printf("desktop shell scene: couldn't make %s\n", icons_folder_path);
+        failures++;
+    }
     printf("desktop shell scene: %s\n", failures == 0 ? "all pictures as expected" : "FAILED");
     return failures > 100 ? 100 : failures;
 }
