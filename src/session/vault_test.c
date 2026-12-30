@@ -1209,6 +1209,11 @@ KTEST(vault_recovery_key_login_reminds_root_until_changed)
     /* K985: the recovery slot's own name typed as a login name opens
      * nothing (before, it went straight to that slot: a guessing budget
      * of its own, and no recovery record or reset of root's password). */
+    char slot_key[40];
+    KCHECK(crypt_recovery_normalize(recovery, slot_key, sizeof slot_key));
+    KCHECK_EQ(account_check_password(CRYPT_RECOVERY, slot_key, NULL), -EACCES);
+    secure_zero(slot_key, sizeof slot_key);
+    KCHECK(!vault_is_open());
     KCHECK_EQ(account_check_password(CRYPT_RECOVERY, recovery, NULL), -EACCES);
     KCHECK(!vault_is_open());
     KCHECK_EQ(account_check_password("ro\x02ot", ROOT_PW, NULL), -EACCES);

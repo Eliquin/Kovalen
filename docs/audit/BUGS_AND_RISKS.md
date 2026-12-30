@@ -431,3 +431,64 @@ branch's owner (listed in the report).
 | One program can fill its account's whole queued-message share (128 ports x 64), and then every other program of the person (the desktop, transferk) gets -EAGAIN | true | a count per sending program: at most 1024 queued, and a reserve of 64 past a full share | one_program_cannot_fill_its_accounts_port_share_or_silence_the_rest | see CHANGELOG |
 | K974's check still reads the holder and unbars in two steps, so a stale check can lift the barrier after a newer check kept it | true | the read, decision and unbar under one mutex | by reading (the interleaving can't be forced from a test) | - |
 
+
+## 8. src/security, src/session (30 December 2026)
+
+Four fresh reviews (correctness, security, maturity and performance,
+concurrency), none of which saw PLAN.md or docs/. Every claim was checked
+against the code on wip/audit-proc; fixes on wip/audit-sec. Claims found by
+more than one review are listed once.
+
+| Claim | Found by | Verdict | Action |
+|---|---|---|---|
+| PORT_RECEIVE's -EFAULT path keeps the agent's `agent_map_lock` (panic or a hung revocation) | concurrency (C1) | already fixed | K960 (audit 7) |
+| An agent's programs resume each other with SCHED_RESUME: AGENT_PAUSE and Ctrl+Alt+Pause don't hold, while every view says PAUSED | security (H1) | confirmed, high | K980 fixed: the agent's pause is a hold of its own that only the agent's resume lifts |
+| Logout's stop_screen reads the secure screen while the secure thread drops its last references (use after free) | correctness (M1), concurrency (C2) | confirmed | K983 fixed |
+| The recovery slot ("\x01recovery") opens through the ordinary password path | correctness (LM1) | confirmed | K985 fixed: names with control bytes refused before the vault |
+| A program started between agent_remove's stop and its removal outlives it; `spawn` turns STOPPED into ACTIVE outside control_mutex | correctness (L1), concurrency (C9) | confirmed | K982 fixed: the removal ends the agent's programs again after the mark (spawn's check under the process lock makes that complete) |
+| The "lost" notices at the start of a log batch can push `used` past `size` | correctness (L2, L3) | true, not reachable today (16 KiB buffers) | K989 fixed |
+| close_mappings compares a mapping with the live `fs->serial` | correctness (L4) | wrong | the page cache holds a vfs_file reference (the volume can't go under it) and the serial is the cache's futex name, not a mount number |
+| exec_policy_allow trusts a place before it is saved | correctness (L5) | confirmed (root only) | K994 fixed |
+| random_seed tells volumes apart by their struct pointer | correctness (L6), concurrency (C10) | true but harmless: only the seed's generation number suffers; a fix by mount serial was tried and taken out (a remount would reload the seed and count its credit twice) | K999 (by volume identity) |
+| homes_session_begin writes `session_name` before homes_lock | correctness (L7) | confirmed | K996 fixed |
+| LOGIN_LOGOUT reads `logged_in` outside state_lock; two managers both take over; session_desktop_unavailable's static buffer | correctness (L8) | first two confirmed, the buffer true but harmless (the same bytes) | K996 fixed |
+| session_unlock isn't re-checked after the slow password check; count_failure without its lock | correctness (L9), concurrency (C8) | confirmed | K984 fixed |
+| An account deleted, made or given a password during `homes release` comes back at the next login | security (M1) | confirmed | K986 fixed: -EROFS while released |
+| Typed login names go verbatim into the security and kernel logs | security (L1) | confirmed | K987 fixed: "(unknown name)" unless root or a slot on the volume |
+| AGENT_ASK folder paths accept invisible and direction characters | security (L2) | confirmed | K988 fixed |
+| The lock and login screens' only brute-force brake is a wait capped at 30-60 s | security (L3), maturity (7) | true, by the owner's rule S10 ("never locked out") | kept; K997 (2) proposes a longer cap after many failures for the owner |
+| A FAT32 stick inserted at the login screen (no encrypted homes) becomes the accounts store | security (L4) | true (physical access) | K998 (3) |
+| Microphone and camera consent per /bin program and per path | security (L5), maturity (6) | true | K998 (2) |
+| Key slots survive where the code can't reach them; the volume key never changes | security (L6), maturity (4) | true | K997 (4) |
+| The grant-expiry thread can miss a kick (a new timed grant waits for the stale end, for ever if none) | concurrency (C3) | confirmed (not fixed on wip/debt51) | K981 fixed |
+| Standard handles handed to a new program escape a revocation between take and install | concurrency (C4) | confirmed | K990 fixed |
+| The stop key waits on control_mutex, which a revocation holds while it waits on an agent's agent_map_lock | concurrency (C5) | confirmed | K991 fixed: pause_mutex |
+| A home's delete runs under homes_lock (every login and SYS_SESSION waits) | concurrency (C6) | confirmed | K992 fixed: renamed aside under the lock, deleted after |
+| `homes setup` holds work_lock for the whole copy: every password check waits | concurrency (C7) | confirmed | K993 fixed: checks go on without the vault during a setup; vault_get_status still waits (K999) |
+| The security service's waits can miss a kick | concurrency (C10) | true but harmless (5 s poll) | K999 |
+| LOGIN_TRY's `pending` checked before the slow check | concurrency (C10) | true but harmless: both creds verified, the caller is the trusted login screen | none |
+| apps_commit holds apps_mutex across the store write and the staging delete | concurrency (C10), maturity (12) | true (root only) | K999 |
+| device_access re-reads an unreadable store on every call | concurrency (C10) | true | K999 |
+| vault_test_forget reads `volume` before crypt_close | concurrency (C10) | true, test path only | none |
+| No groups or roles; no MFA; one seat, no remote login; the audit trail stays on the box | maturity (1, 7, 8, 9) | confirmed (design gaps) | K995 |
+| 4-character passwords, 30k-round account hashes; no TPM or unattended unlock | maturity (2, 3) | confirmed | K997 |
+| Files are open to every app of the person | maturity (5) | confirmed | K998 (1) |
+| agents_lock twice per check, the work_lock across the first login's KDF, the app start's re-hash under apps_mutex, the store's single request and whole-file rewrite, refusals not coalesced, the secure thread's 5 Hz wake, no package signatures | maturity (10-16) | confirmed by reading; not measured | K999 |
+
+Decisions made for the owner (asleep; delegated): the agent's pause is
+the kernel's hold, not the program's suspended flag (a person's or agent's
+SCHED_RESUME no longer lifts it; Task Manager shows both as suspended).
+Account changes during `homes release` are refused (-EROFS), not queued:
+a queued revocation that fails later is a silent one. The owner's S10 rule
+is kept for the lock screen (a longer cap is proposed in K997). A home that
+can't be moved aside is deleted in place as before (FAT keeps files open
+by name). The password-policy and KDF upgrade (K997) is its own step:
+accountk's store, its self-tests and the forced-change flow move together.
+
+Server lens (K869): K995 (groups and an admin role, MFA, remote login, logs
+shipped off the box) and K997 (3) (TPM-sealed unattended unlock, a system
+data volume that doesn't lock at logout) are the blockers for a headless
+server; K999's store limits next.
+
+### Audit 8: the fresh review of wip/audit-sec
+
