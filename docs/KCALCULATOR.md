@@ -78,8 +78,14 @@ gcd, lcm, the comma and the polar form. **CNST**: 31 constants (below).
 **CONV**: unit conversions in groups (length, area, volume, mass, speed,
 pressure, energy, power, temperature). **STAT**: a list of x values or x,
 y pairs (up to 200): n, mean, Σx, Σx², sample and population deviations,
-min, max, and for pairs Σxy, the line y = a + bx and the correlation r;
-a statistic pressed goes into the expression as its value.
+min, max, and for pairs Σy, Σy², Σxy and a regression chosen in the
+dialog's drop-down - linear y = a + bx, quadratic y = a + bx + cx²,
+logarithmic y = a + b·ln x, e exponential y = a·e^(bx), ab exponential
+y = a·b^x, power y = a·x^b and inverse y = a + b/x (as Casio's
+calculators) - with its a, b (c) and r (R² for the quadratic) listed
+first. A rule the data break (x > 0 for ln x, y > 0 for ln y, no x = 0
+for 1/x, two or three different x) is said in words under the drop-down.
+A statistic pressed goes into the expression at 20 digits.
 
 ## The keyboard
 
@@ -102,7 +108,7 @@ every function with its branch cuts as in C99's `<complex.h>`),
 `calculus.c` (∫ by tanh-sinh quadrature, d/dx by Richardson-extrapolated
 central differences, lim by extrapolation from both sides, SOLVE by
 Illinois regula falsi with a bracket search and Newton as a fallback),
-`numfmt.c` (the display forms) and `consts.c`.
+`numfmt.c` (the display forms), `consts.c` and `stat.c` (STAT).
 
 - Numbers carry **256 bits** (about 77 decimal digits) and a 32-bit guard,
   and are shown with up to 20 significant digits (the (i) flyout: 40).
@@ -123,9 +129,13 @@ Illinois regula falsi with a bracket search and Newton as a fallback),
   grouped digits), the exponent form, D°M′S, a b/c and d/c (denominators
   up to 10⁹), recurring decimals (0.1(6), 0.(142857)), the bases 2, 8, 10
   and 16 in the chosen word size (two's complement), and polar r∠θ.
-- STAT works in double precision (about 15 digits; the statistics dialog
-  says so) with Welford's method, so data far from zero lose nothing to
-  cancellation (K941).
+- STAT (stat.c) works on the same 256-bit numbers: the means first, then
+  the squared deviations from them, so data far from zero (1E15 + 1, 2, 3)
+  keep their spread. The five regressions after the quadratic are the line
+  through ln x, ln y or 1/x (r is that of the transformed data); the
+  quadratic solves its normal equations on x centred on its mean. Every
+  statistic is worked out once after each change, not per frame. No
+  frequency column yet (K941's rest).
 - Constants: CODATA 2022 (NIST, https://physics.nist.gov/cuu/Constants/):
   the exact SI ones (c, h, ħ, e, k, NA, R, F, σ ...) and the measured ones
   with their standard uncertainty shown beside them in the CNST list.
@@ -156,7 +166,8 @@ from the menu.
 - tests/host/kcalc_engine_test.c: known values, precedence, implied
   multiplication, domain errors, overflow, complex branches, angles, the
   display forms, the CODATA values, the calculus and the plain text read
-  back to the same tokens.
+  back to the same tokens, and STAT: each regression's coefficients from
+  data on a known curve, to 20 digits, and every refusal by its words.
 - tools/fuzz/kcalc: the reader, the editor, the evaluator and the
   formatter with hostile text and key sequences (`make fuzz-kcalc`;
   `fuzz-kcalc-quick` is part of `make test`).

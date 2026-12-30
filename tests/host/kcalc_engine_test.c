@@ -8,6 +8,10 @@
  * refusal is checked by its kind, so a wrong answer can't pass for a
  * refusal or the other way round.
  *
+ * STAT's statistics and regressions (stat.c) are checked against exact
+ * answers: data made from a known curve give its coefficients back to the
+ * 20 digits shown, which doubles (about 15) could not.
+ *
  *   kcalc_engine_test        prints one line per failure and the count
  */
 #include <stdio.h>
@@ -17,6 +21,7 @@
 #include "numfmt.h"
 #include "consts.h"
 #include "expr.h"
+#include "sci.h"
 
 /* How a case is worked out and shown. */
 enum {
@@ -191,6 +196,163 @@ static void test_editor(void)
     }
 }
 
+/* ------------------------------------------------------------- STAT -- */
+
+static struct sci stat_sci;
+
+/* A value from an expression ("e^2"), worked out in degrees. */
+static bool value_of(const char *text, kc_num *out)
+{
+    struct kc_expr e;
+    size_t bad = 0;
+    if (!kc_expr_from_text(&e, text, strlen(text), &bad))
+        return false;
+    return kc_evaluate(&stat_sci.env, &e, out).err == KC_OK;
+}
+
+/* Clear STAT and enter pairs "x,y;x,y;..." (or x values without commas). */
+static bool stat_data(const char *list)
+{
+    sci_stat_clear(&stat_sci);
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", list);
+    kc_num x, y;
+    kc_num_init(&x);
+    kc_num_init(&y);
+    bool ok = true;
+    for (char *save = NULL, *item = strtok_r(buf, ";", &save); item != NULL && ok;
+         item = strtok_r(NULL, ";", &save)) {
+        char *comma = strchr(item, ',');
+        if (comma != NULL)
+            *comma = '\0';
+        ok = value_of(item, &x) && (comma == NULL || value_of(comma + 1, &y)) &&
+             sci_stat_add(&stat_sci, &x, comma != NULL ? &y : NULL);
+    }
+    kc_num_free(&x);
+    kc_num_free(&y);
+    if (!ok) {
+        printf("kcalc engine FAILED: STAT data \"%s\" not taken\n", list);
+        failures++;
+    }
+    return ok;
+}
+
+/* Statistic `which` shown plain at 20 digits is `want` (NULL: not there). */
+static void stat_is(const char *what, enum sci_stat which, const char *want)
+{
+    const kc_num *v = sci_stat_value(&stat_sci, which);
+    char text[KC_NUM_TEXT_MAX] = "(none)";
+    if (v != NULL) {
+        struct kc_view_opts o = { { KC_NORM, 20, false }, KC_SHOW_DECIMAL, 10, 64, KC_DEG };
+        const char *why = NULL;
+        kc_format_num(v, &o, true, text, sizeof text, &why);
+    }
+    if ((want == NULL) != (v == NULL) || (want != NULL && strcmp(text, want) != 0)) {
+        printf("kcalc engine FAILED: STAT %s: %s = %s, wanted %s (why: %s)\n", what,
+               sci_stat_name(which), text, want != NULL ? want : "(none)",
+               stat_sci.stat_why != NULL ? stat_sci.stat_why : "-");
+        failures++;
+    }
+}
+
+static void stat_fit(enum sci_fit fit, const char *data, const char *a, const char *b,
+                     const char *c, const char *r)
+{
+    sci_stat_set_fit(&stat_sci, fit);
+    if (!stat_data(data))
+        return;
+    stat_is(sci_fit_name(fit), STAT_A, a);
+    stat_is(sci_fit_name(fit), STAT_B, b);
+    stat_is(sci_fit_name(fit), STAT_C, c);
+    stat_is(sci_fit_name(fit), fit == FIT_QUADRATIC ? STAT_R2 : STAT_R, r);
+}
+
+static void stat_refused(enum sci_fit fit, const char *data, const char *why_part)
+{
+    sci_stat_set_fit(&stat_sci, fit);
+    if (!stat_data(data))
+        return;
+    if (sci_stat_value(&stat_sci, STAT_A) != NULL || stat_sci.stat_why == NULL ||
+        strstr(stat_sci.stat_why, why_part) == NULL) {
+        printf("kcalc engine FAILED: STAT %s of \"%s\" not refused with \"%s\" (%s)\n",
+               sci_fit_name(fit), data, why_part,
+               stat_sci.stat_why != NULL ? stat_sci.stat_why : "no reason");
+        failures++;
+    }
+}
+
+static void test_stat(void)
+{
+    sci_init(&stat_sci);
+    /* one variable: 2, 4, 6 */
+    stat_data("2;4;6");
+    stat_is("x", STAT_N, "3");
+    stat_is("x", STAT_MEAN_X, "4");
+    stat_is("x", STAT_SUM_X2, "56");
+    stat_is("x", STAT_SX, "2");
+    stat_is("x", STAT_SIGMA_X, "1.6329931618554520655");
+    stat_is("x", STAT_MIN_X, "2");
+    stat_is("x", STAT_MAX_X, "6");
+    stat_is("x", STAT_A, NULL);                  /* no pairs: no regression */
+    /* far from zero: 1E15 + 1, 2, 3 keep their spread (doubles lose it) */
+    stat_data("1E15+1;1E15+2;1E15+3");
+    stat_is("far", STAT_SX, "1");
+    stat_is("far", STAT_MEAN_X, "1000000000000002");
+    /* one value: no sample deviation */
+    stat_data("5");
+    stat_is("one", STAT_SX, NULL);
+    stat_is("one", STAT_SIGMA_X, "0");
+    /* the regressions, each from data on its own curve */
+    stat_fit(FIT_LINEAR, "1,3;2,5;3,7", "1", "2", NULL, "1");
+    stat_fit(FIT_LINEAR, "1,2;2,4;3,5", "0.66666666666666666667", "1.5", NULL,
+             "0.9819805060619657157");
+    stat_fit(FIT_QUADRATIC, "0,1;1,6;2,17;3,34", "1", "2", "3", "1");
+    stat_fit(FIT_QUADRATIC, "-1,1;0,0;1,1;2,4.5", "-0.075", "0.025", "1.125",
+             "0.99893048128342245989");
+    stat_fit(FIT_LOG, "1,2;e,5;e^2,8", "2", "3", NULL, "1");
+    stat_fit(FIT_EXP_E, "0,2;2,2e;4,2e^2", "2", "0.5", NULL, "1");
+    stat_fit(FIT_EXP_AB, "0,3;1,6;2,12;3,24", "3", "2", NULL, "1");
+    stat_fit(FIT_POWER, "1,5;2,20;3,45", "5", "2", NULL, "1");
+    stat_fit(FIT_INVERSE, "1,7;2,4;3,3", "1", "6", NULL, "1");
+    stat_fit(FIT_LINEAR, "1,1;2,2.5;3,2", "0.83333333333333333333", "0.5", NULL,
+             "0.6546536707079771438");
+    /* refusals, with the rule that decided */
+    stat_refused(FIT_LOG, "0,1;1,2;2,3", "every x must be above 0");
+    stat_refused(FIT_EXP_E, "1,1;2,-2;3,3", "every y must be above 0");
+    stat_refused(FIT_POWER, "1,1;-2,2;3,3", "every x and y");
+    stat_refused(FIT_INVERSE, "0,1;1,2;2,3", "no x may be 0");
+    stat_refused(FIT_LINEAR, "2,1;2,2;2,3", "two different x");
+    stat_refused(FIT_QUADRATIC, "1,1;1,2;2,3", "three different x");
+    stat_refused(FIT_QUADRATIC, "1,1;2,2", "three points");
+    stat_refused(FIT_LINEAR, "1,1", "two points");
+    /* every y the same: a fit (b = 0) but no r */
+    stat_fit(FIT_LINEAR, "1,4;2,4;3,4", "4", "0", NULL, NULL);
+    /* the list's own rules */
+    sci_stat_clear(&stat_sci);
+    kc_num v;
+    kc_num_init(&v);
+    kc_set_si(&v, 1);
+    bool ok = sci_stat_add(&stat_sci, &v, NULL) && !sci_stat_add(&stat_sci, &v, &v);
+    sci_stat_clear(&stat_sci);
+    for (int i = 0; i < SCI_STAT_MAX && ok; i++)
+        ok = sci_stat_add(&stat_sci, &v, &v);
+    ok = ok && !sci_stat_add(&stat_sci, &v, &v) && stat_sci.stat_count == SCI_STAT_MAX;
+    sci_stat_remove(&stat_sci, 0);
+    sci_stat_remove(&stat_sci, -1);
+    sci_stat_remove(&stat_sci, SCI_STAT_MAX);
+    ok = ok && stat_sci.stat_count == SCI_STAT_MAX - 1;
+    kc_num c;
+    kc_num_init(&c);
+    ok = ok && value_of("2+3i", &c) && !sci_stat_add(&stat_sci, &c, &v);
+    kc_num_free(&c);
+    kc_num_free(&v);
+    if (!ok) {
+        printf("kcalc engine FAILED: STAT's list rules (mixing, 200 at most, complex)\n");
+        failures++;
+    }
+    sci_end(&stat_sci);
+}
+
 int main(void)
 {
     kc_math_init();
@@ -201,8 +363,9 @@ int main(void)
         run_case(&env, &cases[i]);
     test_round_trip();
     test_editor();
+    test_stat();
     kc_env_free(&env);
     kc_math_end();
-    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 2, failures);
+    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 3, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -42,8 +42,12 @@
 #define GOLDEN_SCI_FORMAT          0x138e4951aa0d5410ull
 #define GOLDEN_SCI_OTHER           0xe7bb4833803cededull
 #define GOLDEN_SCI_VARIABLES       0x4122700e2bb2bd03ull
-#define GOLDEN_SCI_STAT            0xdd05d410055e6f7eull
-#define GOLDEN_SCI_INFO            0x49d2c402879ae727ull
+#define GOLDEN_SCI_STAT            0xd4da419a017ac2dcull
+#define GOLDEN_SCI_STAT_FITS       0xeb39aa9c133da329ull
+#define GOLDEN_SCI_STAT_QUAD_DARK  0xd79fc002eb1d0035ull
+#define GOLDEN_SCI_STAT_QUAD_LIGHT 0x2d2de91839d658a4ull
+#define GOLDEN_SCI_STAT_QUAD_HC    0xb2ae5e1bde92aecbull
+#define GOLDEN_SCI_INFO            0xbbed8dbaf34e4a7dull
 
 static int failures, checks;
 static kcalc_picture_fn picture_fn;
@@ -446,18 +450,73 @@ static void test_window(void)
         }
     }
     CHECK(a.sci.stat_count == 3);
-    double mean = 0;
-    CHECK(sci_stat_value(&a.sci, STAT_MEAN_X, &mean) && mean == 4.0);
+    const kc_num *mean = sci_stat_value(&a.sci, STAT_MEAN_X);
+    CHECK(mean != NULL && kc_to_double(mean) == 4.0);
     picture(app, "sci-stat", SW, SH, GOLDEN_SCI_STAT);
     kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_LAYER },
               NULL);
     step(app, SW, SH);
+    /* STAT's regressions (K941): pairs on y = 1 + 2x + 3x², the drop-down
+     * over the dialog, Quadratic chosen as a person does */
+    sci_stat_clear(&a.sci);
+    {
+        static const int px[4] = { 0, 1, 2, 3 }, py[4] = { 1, 6, 17, 34 };
+        kc_num x, y;
+        kc_num_init(&x);
+        kc_num_init(&y);
+        for (int i = 0; i < 4; i++) {
+            kc_set_si(&x, px[i]);
+            kc_set_si(&y, py[i]);
+            CHECK(sci_stat_add(&a.sci, &x, &y));
+        }
+        kc_num_free(&x);
+        kc_num_free(&y);
+    }
+    sci_press(&a.sci, SK_AC);
+    a.sci.shift = true;
+    CHECK(kui_act(ui, SCI_KEY(SK_DMS), KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_STAT && a.sci.stat_fit == FIT_LINEAR);
+    CHECK(kui_act(ui, layer_part(&a, "stat", (const char *const[]){ "panes", "results", "fit" },
+                                 (const uint64_t[]){ UINT64_MAX, UINT64_MAX, UINT64_MAX }, 3),
+                  KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(a.stat_fit_open && a.layer == L_STAT);
+    picture(app, "sci-stat-fits", SW, SH, GOLDEN_SCI_STAT_FITS);
+    CHECK(kui_act(ui, layer_part(&a, "fits", (const char *const[]){ "fit" },
+                                 (const uint64_t[]){ FIT_QUADRATIC }, 1),
+                  KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(!a.stat_fit_open && a.layer == L_STAT && a.sci.stat_fit == FIT_QUADRATIC);
+    {
+        const kc_num *c = sci_stat_value(&a.sci, STAT_C);
+        CHECK(c != NULL && kc_to_double(c) == 3.0);
+    }
+    picture(app, "sci-stat-quadratic", SW, SH, GOLDEN_SCI_STAT_QUAD_DARK);
+    follow(app, LOOK_LIGHT);
+    picture(app, "sci-stat-quadratic-light", SW, SH, GOLDEN_SCI_STAT_QUAD_LIGHT);
+    follow(app, LOOK_HC);
+    picture(app, "sci-stat-quadratic-hc", SW, SH, GOLDEN_SCI_STAT_QUAD_HC);
+    follow(app, LOOK_DARK);
+    /* c inserted into the expression: 3 */
+    CHECK(kui_act(ui, layer_part(&a, "stat", (const char *const[]){ "panes", "results",
+                                                                     "results-list", "stat" },
+                                 (const uint64_t[]){ UINT64_MAX, UINT64_MAX, UINT64_MAX, STAT_C },
+                                 4),
+                  KUI_ACT_PRESS, KUI_SOURCE_AGENT, true) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_NONE);
+    sci_press(&a.sci, SK_EQUALS);
+    CHECK(result_is(&a.sci, "3"));
+    sci_stat_set_fit(&a.sci, FIT_LINEAR);
+    sci_stat_clear(&a.sci);
     /* the result's details */
     sci_press(&a.sci, SK_AC);
     sci_press(&a.sci, SK_1);
     sci_press(&a.sci, SK_DIV);
     sci_press(&a.sci, SK_7);
     sci_press(&a.sci, SK_EQUALS);
+    follow(app, LOOK_DARK);             /* the state changed outside kui: a new frame */
     step(app, SW, SH);
     CHECK(kui_act(ui, PART("window", "main", "calculator", "body", "display-stack",
                            "display-top", "info"),

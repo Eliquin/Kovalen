@@ -53,6 +53,25 @@ enum sci_phase { SP_EDIT, SP_RESULT, SP_ERROR };
 #define SCI_HIST_TEXT    KC_TEXT_MAX
 #define SCI_STAT_MAX     200
 
+/* STAT's statistics and regressions (stat.c has the formulas). */
+enum sci_stat {
+    STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2, STAT_SX, STAT_SIGMA_X,
+    STAT_MIN_X, STAT_MAX_X,
+    STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2, STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
+    STAT_A, STAT_B, STAT_C, STAT_R, STAT_R2,
+    STAT_COUNT
+};
+enum sci_fit {
+    FIT_LINEAR,                         /* y = a + bx                         */
+    FIT_QUADRATIC,                      /* y = a + bx + cx²                   */
+    FIT_LOG,                            /* y = a + b·ln x                     */
+    FIT_EXP_E,                          /* y = a·e^(bx)                       */
+    FIT_EXP_AB,                         /* y = a·b^x                          */
+    FIT_POWER,                          /* y = a·x^b                          */
+    FIT_INVERSE,                        /* y = a + b/x                        */
+    FIT_COUNT
+};
+
 struct sci_history_entry {
     char expression[SCI_HIST_TEXT];     /* plain: read back on recall        */
     char shown[SCI_HIST_TEXT];          /* how it looked                      */
@@ -87,10 +106,16 @@ struct sci {
     int history_count;
     uint32_t history_generation;
 
-    /* STAT: data pairs (y is used for regression when has_y) */
-    double stat_x[SCI_STAT_MAX], stat_y[SCI_STAT_MAX];
+    /* STAT (stat.c): x values or x, y pairs on 256-bit numbers, and the
+     * statistics worked out after every change */
+    kc_num stat_x[SCI_STAT_MAX], stat_y[SCI_STAT_MAX];
     int stat_count;
     bool stat_has_y;
+    enum sci_fit stat_fit;              /* the regression chosen              */
+    kc_num stat_value[STAT_COUNT];
+    uint32_t stat_have;                 /* bit per enum sci_stat: in stat_value */
+    const char *stat_why;               /* why the regression can't be made   */
+    uint32_t stat_generation;           /* a new one after every change       */
 };
 
 /* Set up (call kc_math_init and consts_install first) / give back. */
@@ -138,24 +163,26 @@ bool sci_paste(struct sci *s, const char *text, size_t length);
 /* A variable's value shown ('X', 'Y', 'M', 'A' for Ans). */
 void sci_variable_text(const struct sci *s, char which, char *out, size_t cap);
 
-/* STAT: add the result (x, or x and y when y != NULL), remove entry i,
- * clear. The statistics (n, mean, sums, standard deviations, the
- * regression y = a + bx and r) as numbers; false when there aren't
- * enough data for that statistic. */
-enum sci_stat {
-    STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2, STAT_SX, STAT_SIGMA_X,
-    STAT_MIN_X, STAT_MAX_X,
-    STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2, STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
-    STAT_A, STAT_B, STAT_R,
-    STAT_COUNT
-};
-bool sci_stat_add(struct sci *s, double x, const double *y);
+/* STAT (stat.c). Add a value (x, or x and y when y != NULL; real numbers
+ * only) or the result (pair: X as x and the result as y), remove entry i,
+ * clear, choose the regression. Every change works the statistics out
+ * again; sci_stat_value gives one (NULL when there aren't the data for it:
+ * fewer than two values for sx, a regression whose rule the data break -
+ * sci->stat_why says which). */
+void sci_stat_init(struct sci *s);
+void sci_stat_free(struct sci *s);
+bool sci_stat_add(struct sci *s, const kc_num *x, const kc_num *y);
+bool sci_stat_add_result(struct sci *s, bool pair);
 void sci_stat_remove(struct sci *s, int index);
 void sci_stat_clear(struct sci *s);
-bool sci_stat_value(const struct sci *s, enum sci_stat which, double *out);
+void sci_stat_set_fit(struct sci *s, enum sci_fit fit);
+const kc_num *sci_stat_value(const struct sci *s, enum sci_stat which);
 const char *sci_stat_name(enum sci_stat which);
+/* "Quadratic" and "y = a + bx + cx²". */
+const char *sci_fit_name(enum sci_fit fit);
+const char *sci_fit_formula(enum sci_fit fit);
 
-/* The current result as a double, for STAT (false if none or complex). */
-bool sci_result_double(const struct sci *s, double *out);
+/* Is there a real result now (STAT takes it)? */
+bool sci_has_real_result(const struct sci *s);
 
 #endif

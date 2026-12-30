@@ -475,18 +475,78 @@ static void format_dialog(kui_ui *ui, const struct kc_app *a)
     kui_close(ui);
 }
 
+/* STAT's shown texts, made again only when the data, the regression or
+ * the number format changed (formatting 200 numbers is not per-frame
+ * work). */
+static struct {
+    uint32_t generation;
+    struct kc_format format;
+    bool valid;
+    char data[SCI_STAT_MAX][2 * 64 + 8];
+    char values[STAT_COUNT][64];
+} stat_texts;
+
+static void stat_format(const struct sci *s, const kc_num *v, char *out, size_t cap)
+{
+    /* the person's format, at 12 digits at most: the lists are half a
+     * dialog wide (a value pressed goes in at the 20 digits) */
+    struct kc_view_opts o = { s->format, KC_SHOW_DECIMAL, 10, s->word_bits, s->env.m.angle };
+    if (o.format.notation != KC_FIX && o.format.digits > 12)
+        o.format.digits = 12;
+    const char *why = NULL;
+    char text[KC_NUM_TEXT_MAX];
+    kc_format_num(v, &o, false, text, sizeof text, &why);
+    if (strlen(text) >= cap) {
+        /* too long for the list (40 grouped digits): fewer digits */
+        o.format = (struct kc_format){ KC_SCI, 12, false };
+        kc_format_num(v, &o, false, text, sizeof text, &why);
+    }
+    snprintf(out, cap, "%s", text);
+}
+
+static void stat_texts_make(const struct sci *s)
+{
+    if (stat_texts.valid && stat_texts.generation == s->stat_generation &&
+        memcmp(&stat_texts.format, &s->format, sizeof s->format) == 0)
+        return;
+    for (int i = 0; i < s->stat_count; i++) {
+        char x[64], y[64];
+        stat_format(s, &s->stat_x[i], x, sizeof x);
+        if (s->stat_has_y) {
+            stat_format(s, &s->stat_y[i], y, sizeof y);
+            snprintf(stat_texts.data[i], sizeof stat_texts.data[i], "%s,  %s", x, y);
+        } else {
+            snprintf(stat_texts.data[i], sizeof stat_texts.data[i], "%s", x);
+        }
+    }
+    for (int i = 0; i < STAT_COUNT; i++) {
+        const kc_num *v = sci_stat_value(s, (enum sci_stat)i);
+        if (v != NULL)
+            stat_format(s, v, stat_texts.values[i], sizeof stat_texts.values[i]);
+    }
+    stat_texts.generation = s->stat_generation;
+    stat_texts.format = s->format;
+    stat_texts.valid = true;
+}
+
+/* The order of the statistics in the list: with pairs, the regression's
+ * a, b, c, r and R² first (what a person came for), then the rest. */
+static const enum sci_stat stat_order_pairs[STAT_COUNT] = {
+    STAT_A, STAT_B, STAT_C, STAT_R, STAT_R2, STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2,
+    STAT_SX, STAT_SIGMA_X, STAT_MIN_X, STAT_MAX_X, STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2,
+    STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
+};
+
 static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
 {
     const struct sci *s = &a->sci;
     int32_t dw = w - 40 < 560 ? w - 40 : 560, dh = h - 60 < 620 ? h - 60 : 620;
+    stat_texts_make(s);
     kui_dialog_open(ui, KUI_P(.key = layer_key(a, "stat"), .msg = MSG_LAYER,
                               .width = KUI_FIXED(dw), .height = KUI_FIXED(dh),
                               .name = "Statistics"),
                     "Statistics");
-    static char values[STAT_COUNT][48];
-    static char data[SCI_STAT_MAX][64];
-    double result = 0;
-    bool have = sci_result_double(s, &result);
+    bool have = sci_has_real_result(s);
     kui_row(ui, KUI_KEY("add"), .width = KUI_GROW, .gap = 6) {
         kui_button(ui, "Add result as x", KUI_KEY("add-x"), .msg = MSG_STAT_ADD,
                    .flags = have && !s->stat_has_y ? 0 : KUI_DISABLED,
@@ -508,38 +568,52 @@ static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h
             snprintf(head, sizeof head, "Data (%d)", s->stat_count);
             kui_text(ui, head, KUI_KEY("data-title"), .font = KUI_FONT(KUI_F_STRONG));
             kui_scroll(ui, KUI_KEY("data-list"), .width = KUI_GROW, .height = KUI_GROW, .gap = 1) {
-                for (int i = 0; i < s->stat_count; i++) {
-                    if (s->stat_has_y)
-                        snprintf(data[i], sizeof data[i], "%.15g,  %.15g", s->stat_x[i],
-                                 s->stat_y[i]);
-                    else
-                        snprintf(data[i], sizeof data[i], "%.15g", s->stat_x[i]);
-                    pick(ui, kui_key_n("datum", (uint64_t)i), data[i], NULL, "\xC3\x97",
+                for (int i = 0; i < s->stat_count; i++)
+                    pick(ui, kui_key_n("datum", (uint64_t)i), stat_texts.data[i], NULL, "\xC3\x97",
                          MSG_STAT_REMOVE + (uint32_t)i, "Remove this value");
-                }
             }
         }
         kui_column(ui, KUI_KEY("results"), .width = KUI_GROW, .height = KUI_GROW) {
             kui_text(ui, "Statistics (click to insert)", KUI_KEY("results-title"),
                      .font = KUI_FONT(KUI_F_STRONG));
+            if (s->stat_has_y) {
+                kui_dropdown(ui, sci_fit_name(s->stat_fit), KUI_KEY("fit"), .width = KUI_GROW,
+                             .height = KUI_FIXED(30), .msg = MSG_STAT_FIT_OPEN,
+                             .checked = a->stat_fit_open, .name = "Regression",
+                             .tooltip = "The curve fitted to the x, y pairs");
+                kui_text(ui, s->stat_why != NULL ? s->stat_why : sci_fit_formula(s->stat_fit),
+                         KUI_KEY("fit-why"), .width = KUI_GROW, .flags = KUI_WRAP,
+                         .color = KUI_TOKEN(s->stat_why != NULL ? KUI_C_WARNING : KUI_C_TEXT_2),
+                         .pad = { .left = 4, .top = 4, .bottom = 4 });
+            }
             kui_scroll(ui, KUI_KEY("results-list"), .width = KUI_GROW, .height = KUI_GROW,
                        .gap = 1) {
-                for (int i = 0; i < STAT_COUNT; i++) {
-                    double v;
-                    if (!sci_stat_value(s, (enum sci_stat)i, &v))
+                for (int k = 0; k < STAT_COUNT; k++) {
+                    enum sci_stat i = s->stat_has_y ? stat_order_pairs[k] : (enum sci_stat)k;
+                    if (sci_stat_value(s, i) == NULL)
                         continue;
-                    snprintf(values[i], sizeof values[i], "%.15g", v);
-                    pick(ui, kui_key_n("stat", (uint64_t)i), sci_stat_name((enum sci_stat)i),
-                         NULL, values[i], MSG_STAT_INSERT + (uint32_t)i,
-                         sci_stat_name((enum sci_stat)i));
+                    pick(ui, kui_key_n("stat", (uint64_t)i), sci_stat_name(i), NULL,
+                         stat_texts.values[i], MSG_STAT_INSERT + (uint32_t)i, sci_stat_name(i));
                 }
             }
         }
     }
-    kui_text(ui, "STAT works in double precision (about 15 digits).", KUI_KEY("note"),
+    kui_text(ui, "Worked out with 256 bits (about 77 digits), as every result.", KUI_KEY("note"),
              .color = KUI_TOKEN(KUI_C_TEXT_3), .pad = { .top = 6 });
     dialog_foot(ui, "Close");
     kui_close(ui);
+    if (a->stat_fit_open && s->stat_has_y) {
+        /* the regressions' list, over the dialog, under its drop-down */
+        kui_layer(ui, .key = layer_key(a, "fits"), .variant = KUI_LAYER_LIST,
+                  .placement = KUI_PLACE_BELOW,
+                  .anchor = a->stat_fit_anchor, .msg = MSG_STAT_FIT_CLOSE, .name = "Regression") {
+            for (int f = 0; f < FIT_COUNT; f++)
+                kui_menu_item(ui, sci_fit_name((enum sci_fit)f), KUI_KEY_N("fit", (uint64_t)f),
+                              .variant = KUI_MENU_ITEM_CHOICE,
+                              .checked = s->stat_fit == (enum sci_fit)f,
+                              .msg = MSG_STAT_FIT + (uint32_t)f);
+        }
+    }
 }
 
 static const char about_text[] =
@@ -701,6 +775,7 @@ static void open_layer(struct kc_app *a, enum kc_layer layer, kui_id anchor)
     a->anchor = anchor;
     a->generation++;
     a->about = NULL;
+    a->stat_fit_open = false;
 }
 
 static void copy_text(const char *text)
@@ -967,14 +1042,24 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         return;
     }
     if (msg >= MSG_STAT_INSERT && msg < MSG_STAT_INSERT + STAT_COUNT) {
-        double v;
-        if (sci_stat_value(&a->sci, (enum sci_stat)(msg - MSG_STAT_INSERT), &v)) {
-            char text[48];
-            snprintf(text, sizeof text, "%.15g", v);
-            if (!sci_paste(&a->sci, text, strlen(text)))
+        /* the value at the 20 digits shown, as text that reads back */
+        const kc_num *v = sci_stat_value(&a->sci, (enum sci_stat)(msg - MSG_STAT_INSERT));
+        if (v != NULL) {
+            char text[KC_NUM_TEXT_MAX];
+            struct kc_view_opts o = { { KC_NORM, KC_DIGITS_MAX, false }, KC_SHOW_DECIMAL, 10, 64,
+                                      a->sci.env.m.angle };
+            const char *why = NULL;
+            if (!kc_format_num(v, &o, true, text, sizeof text, &why) ||
+                !sci_paste(&a->sci, text, strlen(text)))
                 a->sci.message = "This value can't be inserted.";
             a->layer = L_NONE;
+            a->stat_fit_open = false;
         }
+        return;
+    }
+    if (msg >= MSG_STAT_FIT && msg < MSG_STAT_FIT + FIT_COUNT) {
+        sci_stat_set_fit(&a->sci, (enum sci_fit)(msg - MSG_STAT_FIT));
+        a->stat_fit_open = false;
         return;
     }
     if (msg >= MSG_FORMAT_NOTATION && msg < MSG_FORMAT_NOTATION + 4) {
@@ -1028,6 +1113,7 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
     case MSG_LAYER:
         a->layer = L_NONE;
         a->about = NULL;
+        a->stat_fit_open = false;
         break;
     case MSG_INFO:
         if (a->sci.phase == SP_RESULT)
@@ -1070,18 +1156,19 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         }
         a->layer = L_NONE;
         break;
-    case MSG_STAT_ADD: {
-        double v;
-        if (sci_result_double(&a->sci, &v))
-            sci_stat_add(&a->sci, v, NULL);
+    case MSG_STAT_ADD:
+        sci_stat_add_result(&a->sci, false);
         break;
-    }
-    case MSG_STAT_ADD_XY: {
-        double y, x = kc_to_double(&a->sci.env.x);
-        if (sci_result_double(&a->sci, &y))
-            sci_stat_add(&a->sci, x, &y);
+    case MSG_STAT_ADD_XY:
+        sci_stat_add_result(&a->sci, true);
         break;
-    }
+    case MSG_STAT_FIT_OPEN:
+        a->stat_fit_open = !a->stat_fit_open;
+        a->stat_fit_anchor = m->element;
+        break;
+    case MSG_STAT_FIT_CLOSE:
+        a->stat_fit_open = false;
+        break;
     case MSG_STAT_CLEAR:
         sci_stat_clear(&a->sci);
         break;

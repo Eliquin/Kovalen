@@ -2,7 +2,7 @@
  * sci.c - the Scientific view's machine (sci.h says what it does). Each
  * key's two meanings are in sci_press(); the rest are the steps they share:
  * starting afresh or from Ans after a result, templates, evaluating and
- * formatting, memory, the history and STAT.
+ * formatting, memory and the history. STAT is stat.c.
  */
 #include "sci.h"
 #include <math.h>
@@ -46,10 +46,12 @@ void sci_init(struct sci *s)
     s->base = 10;
     s->word_bits = 32;
     s->phase = SP_EDIT;
+    sci_stat_init(s);
 }
 
 void sci_end(struct sci *s)
 {
+    sci_stat_free(s);
     kc_num_free(&s->result);
     kc_env_free(&s->env);
 }
@@ -419,15 +421,9 @@ void sci_variable_text(const struct sci *s, char which, char *out, size_t cap)
     kc_format_num(v, &o, false, out, cap, &why);
 }
 
-bool sci_result_double(const struct sci *s, double *out)
+bool sci_has_real_result(const struct sci *s)
 {
-    if (s->phase != SP_RESULT || !s->has_result || !kc_is_real(&s->result))
-        return false;
-    double d = kc_to_double(&s->result);
-    if (!isfinite(d))
-        return false;
-    *out = d;
-    return true;
+    return s->phase == SP_RESULT && s->has_result && kc_is_real(&s->result);
 }
 
 /* ------------------------------------------------------------ keys -- */
@@ -670,133 +666,4 @@ enum sci_open sci_press(struct sci *s, enum sci_key key)
     default:
         return SO_NONE;
     }
-}
-
-/* ------------------------------------------------------------ STAT -- */
-
-bool sci_stat_add(struct sci *s, double x, const double *y)
-{
-    if (s->stat_count < 0 || s->stat_count >= SCI_STAT_MAX || !isfinite(x) ||
-        (y != NULL && !isfinite(*y))) {
-        s->message = s->stat_count >= SCI_STAT_MAX ? "STAT holds 200 values at most."
-                                                   : "Only real numbers go into STAT.";
-        return false;
-    }
-    if (y != NULL && s->stat_count > 0 && !s->stat_has_y) {
-        s->message = "This list has x values only: clear it to enter x, y pairs.";
-        return false;
-    }
-    if (y == NULL && s->stat_count > 0 && s->stat_has_y) {
-        s->message = "This list has x, y pairs: add a pair, or clear it.";
-        return false;
-    }
-    if (s->stat_count == 0)
-        s->stat_has_y = y != NULL;
-    s->stat_x[s->stat_count] = x;
-    s->stat_y[s->stat_count] = y != NULL ? *y : 0;
-    s->stat_count++;
-    return true;
-}
-
-void sci_stat_remove(struct sci *s, int index)
-{
-    if (index < 0 || index >= s->stat_count)
-        return;
-    memmove(&s->stat_x[index], &s->stat_x[index + 1],
-            (size_t)(s->stat_count - index - 1) * sizeof s->stat_x[0]);
-    memmove(&s->stat_y[index], &s->stat_y[index + 1],
-            (size_t)(s->stat_count - index - 1) * sizeof s->stat_y[0]);
-    s->stat_count--;
-    if (s->stat_count == 0)
-        s->stat_has_y = false;
-}
-
-void sci_stat_clear(struct sci *s)
-{
-    s->stat_count = 0;
-    s->stat_has_y = false;
-}
-
-const char *sci_stat_name(enum sci_stat which)
-{
-    static const char *const names[STAT_COUNT] = {
-        "n", "mean x", "\xCE\xA3x", "\xCE\xA3x\xC2\xB2", "sx", "\xCF\x83x", "min x",
-        "max x", "mean y", "\xCE\xA3y", "\xCE\xA3y\xC2\xB2", "\xCE\xA3xy", "sy",
-        "\xCF\x83y", "a", "b", "r",
-    };
-    return (unsigned)which < STAT_COUNT ? names[which] : "?";
-}
-
-/* Means and the sums of squared deviations by Welford's method: no
- * cancellation when the data sit far from zero (1E9 + small spreads). */
-struct moments {
-    double n, mx, my, sxx, syy, sxy, sum_x, sum_y, sum_x2, sum_y2, sum_xy, min, max;
-};
-
-static void moments(const struct sci *s, struct moments *m)
-{
-    memset(m, 0, sizeof *m);
-    for (int i = 0; i < s->stat_count; i++) {
-        double x = s->stat_x[i], y = s->stat_y[i];
-        m->n += 1;
-        double dx = x - m->mx, dy = y - m->my;
-        m->mx += dx / m->n;
-        m->my += dy / m->n;
-        m->sxx += dx * (x - m->mx);
-        m->syy += dy * (y - m->my);
-        m->sxy += dx * (y - m->my);
-        m->sum_x += x;
-        m->sum_y += y;
-        m->sum_x2 += x * x;
-        m->sum_y2 += y * y;
-        m->sum_xy += x * y;
-        if (i == 0 || x < m->min)
-            m->min = x;
-        if (i == 0 || x > m->max)
-            m->max = x;
-    }
-}
-
-bool sci_stat_value(const struct sci *s, enum sci_stat which, double *out)
-{
-    struct moments m;
-    moments(s, &m);
-    bool pairs = s->stat_has_y;
-    double v = 0;
-    switch (which) {
-    case STAT_N: v = m.n; break;
-    case STAT_MEAN_X: if (m.n < 1) return false; v = m.mx; break;
-    case STAT_SUM_X: v = m.sum_x; break;
-    case STAT_SUM_X2: v = m.sum_x2; break;
-    case STAT_SX: if (m.n < 2) return false; v = sqrt(m.sxx / (m.n - 1)); break;
-    case STAT_SIGMA_X: if (m.n < 1) return false; v = sqrt(m.sxx / m.n); break;
-    case STAT_MIN_X: if (m.n < 1) return false; v = m.min; break;
-    case STAT_MAX_X: if (m.n < 1) return false; v = m.max; break;
-    case STAT_MEAN_Y: if (!pairs || m.n < 1) return false; v = m.my; break;
-    case STAT_SUM_Y: if (!pairs) return false; v = m.sum_y; break;
-    case STAT_SUM_Y2: if (!pairs) return false; v = m.sum_y2; break;
-    case STAT_SUM_XY: if (!pairs) return false; v = m.sum_xy; break;
-    case STAT_SY: if (!pairs || m.n < 2) return false; v = sqrt(m.syy / (m.n - 1)); break;
-    case STAT_SIGMA_Y: if (!pairs || m.n < 1) return false; v = sqrt(m.syy / m.n); break;
-    case STAT_B:
-    case STAT_A:
-        /* y = a + b x by least squares: needs two different x */
-        if (!pairs || m.n < 2 || m.sxx <= 0)
-            return false;
-        v = m.sxy / m.sxx;
-        if (which == STAT_A)
-            v = m.my - v * m.mx;
-        break;
-    case STAT_R:
-        if (!pairs || m.n < 2 || m.sxx <= 0 || m.syy <= 0)
-            return false;
-        v = m.sxy / sqrt(m.sxx * m.syy);
-        break;
-    default:
-        return false;
-    }
-    if (!isfinite(v))
-        return false;
-    *out = v;
-    return true;
 }

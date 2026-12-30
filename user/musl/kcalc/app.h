@@ -9,7 +9,8 @@
  *   calculus.c ∫, d/dx, lim, SOLVE
  *   numfmt.c   how numbers are written
  *   consts.c   CODATA 2022 constants, unit conversions
- *   sci.c      the Scientific view's machine (keys, modes, memory, STAT)
+ *   sci.c      the Scientific view's machine (keys, modes, memory)
+ *   stat.c     STAT: the statistics and regressions, 256-bit
  *   look.c     colours, signs and labels both views draw
  *   basic.c    the Basic view: today's Calculator (its engine is
  *              user/programs/calc/engine.c, compiled in)
@@ -62,6 +63,8 @@ enum {
     MSG_FORMAT_DONE,                /* value 1 OK, 0 Cancel                 */
     MSG_STAT_ADD, MSG_STAT_ADD_XY, MSG_STAT_CLEAR,
     MSG_INFO_COPY,
+    MSG_STAT_FIT_OPEN,              /* the regression drop-down             */
+    MSG_STAT_FIT_CLOSE,             /* its list dismissed                   */
     MSG_FORMAT_NOTATION = 60,       /* + enum kc_notation                   */
     MSG_BASIC_KEY = 100,            /* + enum calc_key                      */
     MSG_BASIC_TYPED = 150,          /* + enum calc_key (flashes)            */
@@ -71,6 +74,7 @@ enum {
     MSG_SCI_HISTORY = 500,          /* + index                              */
     MSG_STAT_REMOVE = 600,          /* + index                              */
     MSG_STAT_INSERT = 900,          /* + enum sci_stat                      */
+    MSG_STAT_FIT = 950,             /* + enum sci_fit: a regression chosen  */
     MSG_PICK = 1000,                /* + enum kc_pick: a menu's item        */
 };
 
@@ -109,6 +113,10 @@ struct kc_app {
     bool history_hidden;            /* landscape: the panel put away        */
     int32_t view_w[2], view_h[2];   /* each view's last window size, points
                                        (0: not shown yet in this run)       */
+
+    /* STAT's regression list, open over its dialog, and its drop-down */
+    bool stat_fit_open;
+    kui_id stat_fit_anchor;
 
     /* the format dialog's choice while it is open */
     struct kc_format format_draft;
