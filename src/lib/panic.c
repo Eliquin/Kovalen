@@ -157,6 +157,10 @@ void panic_begin(void)
      * on it, and nobody can scroll a halted machine anyway. */
     screen_scrollback_stop();
     screen_use_whole_screen();
+    /* The crash may have come in the middle of a program's output: the
+     * report is the kernel's text, with the kernel's own decoder (a
+     * half-written escape of the program's must not eat it; K1072). */
+    screen_text_source(SCREEN_TEXT_KERNEL);
     screen_set_color(COLOR_RED);
 }
 

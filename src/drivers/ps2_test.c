@@ -3,7 +3,8 @@
  * byte lost on the way (the mouse back in step at the next packet, the
  * keyboard at the next scancode, and no key pressed that nobody pressed),
  * a mouse packet that looks like a reset (0xAA 0x00) but isn't, and a
- * controller stuck with its buffer full (an interrupt storm).
+ * controller stuck with its buffer full (an interrupt storm), and its
+ * recovery after a back-off, bounded (K1072).
  *
  * The streams are made up here with their real timing: a byte about a
  * millisecond after the one before inside a packet or scancode, packets
@@ -342,4 +343,78 @@ KTEST(ps2_interrupt_storm_with_output_full_stuck_is_stopped)
         thread_sleep_ms(1);
     }
     KCHECK(now_count != before);
+}
+
+/* Did a key report reach the hub within 500 ms of injecting `byte`? */
+static bool keyboard_answers(uint8_t byte)
+{
+    uint64_t before, now_count;
+    keyboard_last_report_ns(&before);
+    if (!ps2_inject(PS2_KEYBOARD, byte))
+        return false;
+    uint64_t deadline = timer_deadline_ms(500);
+    now_count = before;
+    while (now_count == before && timer_ticks() < deadline) {
+        keyboard_last_report_ns(&now_count);
+        thread_sleep_ms(1);
+    }
+    return now_count != before;
+}
+
+/* Make the controller stuck: the storm, with the made-up ports. */
+static bool storm(void)
+{
+    ps2_test_use_ports(stuck_in, stuck_out);
+    for (int i = 0; i < 200; i++)
+        ps2_test_interrupt();
+    return ps2_test_stuck();
+}
+
+/*
+ * K1072: the "stuck" verdict is no longer for good. While the controller
+ * still reports without end, each look fails and counts, and after five
+ * the verdict stays (bounded: no endless retrying). Once it is quiet, the
+ * recovery thread finds it so after its back-off (1 s, then 2 s ...) and
+ * gives the keyboard and mouse their interrupts back.
+ */
+KTEST(ps2_stuck_controller_recovers_after_a_back_off_and_gives_up_bounded)
+{
+    if (!ps2_port_exists(PS2_KEYBOARD))
+        return;                             /* no controller to pretend with */
+    void (*keyboard)(uint8_t) = ps2_handler(PS2_KEYBOARD);
+    ps2_set_handler(PS2_KEYBOARD, count_byte);
+
+    /* Still reporting: every look fails, the fifth gives up. */
+    bool stuck = storm();
+    bool looks_failed = true;
+    for (unsigned i = 0; i < 5; i++)
+        looks_failed = looks_failed && !ps2_test_recover_now();
+    bool given_up = ps2_recovery_given_up();
+    bool still_stuck = ps2_test_stuck();
+    ps2_test_use_ports(NULL, NULL);
+    ps2_test_unstick();
+    KCHECK(stuck);
+    KCHECK(looks_failed);
+    KCHECK(given_up);
+    KCHECK(still_stuck);
+    KCHECK(!ps2_recovery_given_up());       /* unstick gave the tries back */
+
+    /* Stuck again, then the controller goes quiet (the real ports back):
+     * the thread recovers it by itself, within its back-off. */
+    uint64_t recovered_before = ps2_recoveries();
+    stuck = storm();
+    ps2_test_use_ports(NULL, NULL);
+    ps2_set_handler(PS2_KEYBOARD, keyboard);
+    uint64_t deadline = timer_deadline_ms(8000);   /* 1 s, or 1 + 2 s after a failed look */
+    while (ps2_test_stuck() && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool recovered = !ps2_test_stuck();
+    uint64_t recovered_after = ps2_recoveries();
+    bool answers = recovered && keyboard_answers(0xAA);  /* Left Shift up: harmless */
+    ps2_test_unstick();                     /* whatever happened: as it was */
+    KCHECK(stuck);
+    KCHECK(recovered);
+    KCHECK(recovered_after > recovered_before);
+    KCHECK(answers);
+    KCHECK(!ps2_test_stuck());
 }

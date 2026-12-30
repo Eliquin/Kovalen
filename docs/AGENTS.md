@@ -134,7 +134,11 @@ details are not its to see). Enough to tell the person why it can't act
 
 **Never allowed, whatever it holds** (no "tool" grant exists yet, PLAN.md
 debt): the screen, the keyboard and mouse (but for the owner record
-above), the clipboard, sound, disks
+above; `SYS_INPUT_STATE` too - the keys held now and the pointer: its
+root exception in `src/proc/syscall_input.c` asks no agent question, and
+needs none, because this call gate refuses the call with `-EACCES` before
+it runs, and an agent never has root's uid; K1072, pinned by
+`agent_calls_outside_its_lot_are_refused`), the clipboard, sound, disks
 and volumes, the session, accounts, logging in, the machine's power and
 clock, the list of programs and their details, the list of every
 program's sockets and the connection log (`SOCKET_LIST`, netstat;

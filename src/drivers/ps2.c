@@ -41,6 +41,20 @@
  * its interrupts are masked, the log says so once, and its bytes are no
  * longer passed on. (A real stream never comes close: QEMU's queue holds
  * 16 bytes, a mouse packet repeats a byte three times at most.)
+ *
+ * ... AND ITS RECOVERY (K1072). The verdict used to be for good: one bad
+ * moment of the firmware's emulation (an embedded controller busy with a
+ * battery event, a glitch at resume) left the PS/2 keyboard and touchpad
+ * dead until the next boot. Now a kernel thread ("ps2 recovery", asleep
+ * until a verdict) waits a back-off - 1, 2, 4, 8, 16 s - and then empties
+ * the controller's buffer with both interrupts still masked. If "output
+ * full" is gone, the controller is quiet again: the counters start
+ * afresh, its interrupts are unmasked and the log says so. If not, the
+ * next, longer wait. After PS2_RECOVERY_TRIES failed tries it gives up for
+ * good and says that too (bounded: at most five looks, about 31 s, per
+ * episode). A controller that sticks again within PS2_RECOVERY_EPISODE_MS
+ * of a recovery continues the same episode - its tries are not given
+ * back - so one that flaps can't make a storm of recoveries.
  */
 #include "drivers/ps2.h"
 #include "drivers/timer.h"
@@ -49,6 +63,8 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/pic.h"
 #include "sync/spinlock.h"
+#include "sched/thread.h"
+#include "sched/wait.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "lib/errno.h"
@@ -96,6 +112,12 @@
 #define CONFIG_RESERVED    0x88     /* bits 3 and 7: always 0 */
 
 #define STUCK_READS        64
+/* A STUCK CONTROLLER ... AND ITS RECOVERY: tries per episode, the first
+ * wait (doubled each try), and how long after a recovery a new verdict
+ * still belongs to the same episode. */
+#define PS2_RECOVERY_TRIES       5u
+#define PS2_RECOVERY_FIRST_MS    1000u
+#define PS2_RECOVERY_EPISODE_MS  60000u
 
 /* The two I/O ports, through functions the tests can replace
  * (ps2_test_use_ports): a stuck controller can't be made in QEMU. */
@@ -359,24 +381,149 @@ static void dispatch(int port, uint8_t byte)
  * a mouse byte fed to the keyboard decoder becomes a phantom keypress,
  * and a lost one desynchronises the mouse's 3-byte packets.
  */
-static bool stuck;                  /* A STUCK CONTROLLER: given up      */
+/*
+ * `stuck` is set by the interrupt handler and cleared by the recovery
+ * thread (on any CPU), so it is atomic. stuck_reads and last_byte belong
+ * to the handler while the controller is not stuck, and to the recovery
+ * (both interrupts masked) while it is: never to both at once.
+ */
+static bool stuck;                  /* A STUCK CONTROLLER (atomic)       */
 static unsigned stuck_reads;        /* same byte, still full, in a row   */
 static uint8_t last_byte;
+/* Which legacy interrupts ps2_start unmasked: the ones a recovery gives
+ * back. */
+static bool irq_used[3];
 
-/* A STUCK CONTROLLER (the top): mask both interrupts, say it once.
- * Interrupt context. */
+/* ... AND ITS RECOVERY (the top). Under recovery_lock, taken with
+ * interrupts off (the handler marks a verdict under it too). */
+static struct spinlock recovery_lock = SPINLOCK_INIT("ps2 recovery");
+static struct wait_queue recovery_queue = WAIT_QUEUE_INIT(recovery_queue, "ps2 recovery");
+static unsigned recovery_tries;     /* failed looks in this episode      */
+static bool recovery_given_up;      /* PS2_RECOVERY_TRIES failed: for good */
+static bool recovery_waiting;       /* a verdict the thread hasn't taken */
+static uint64_t recovered_at_ms;    /* the last recovery (0: none)       */
+static uint64_t recoveries;         /* since boot (ps2_recoveries)       */
+
+static inline bool is_stuck(void)
+{
+    return __atomic_load_n(&stuck, __ATOMIC_ACQUIRE);
+}
+
+/* A STUCK CONTROLLER (the top): mask both interrupts, say it once, and
+ * wake the recovery thread. Interrupt context. */
 static void controller_stuck(uint8_t byte)
 {
-    stuck = true;
+    __atomic_store_n(&stuck, true, __ATOMIC_RELEASE);
     pic_mask(1);
     pic_mask(12);
-    klog_warn("PS/2: the controller keeps reporting byte 0x%02x without end; its interrupts "
-              "are off (keyboard and mouse on PS/2 stop working)", byte);
+    spin_lock(&recovery_lock);          /* interrupts are off already */
+    uint64_t now = timer_uptime_ms();
+    /* Long quiet since the last recovery: a new episode, a full set of
+     * tries. Soon after one: the same episode goes on. */
+    if (recovered_at_ms == 0 || now - recovered_at_ms >= PS2_RECOVERY_EPISODE_MS)
+        recovery_tries = 0;
+    bool retry = !recovery_given_up && recovery_tries < PS2_RECOVERY_TRIES;
+    unsigned wait_ms = retry ? PS2_RECOVERY_FIRST_MS << recovery_tries : 0;
+    if (retry)
+        recovery_waiting = true;
+    spin_unlock(&recovery_lock);
+    if (retry) {
+        wait_queue_wake_all(&recovery_queue);
+        klog_warn("PS/2: the controller keeps reporting byte 0x%02x without end; its "
+                  "interrupts are off (keyboard and mouse on PS/2 stop) - trying again "
+                  "in %u ms", byte, wait_ms);
+    } else {
+        klog_warn("PS/2: the controller keeps reporting byte 0x%02x without end; its "
+                  "interrupts are off for good (keyboard and mouse on PS/2 stop working)",
+                  byte);
+    }
+}
+
+/*
+ * One look (... AND ITS RECOVERY): empty the buffer with both interrupts
+ * masked; quiet afterwards means recovered - counters afresh, interrupts
+ * back. Returns true when recovered. Only while stuck; serialised with
+ * every other controller access by ps2_lock.
+ */
+static bool recovery_attempt(void)
+{
+    uint64_t flags = spin_lock_irqsave(&ps2_lock);
+    bool recovered;
+    if (!is_stuck()) {
+        spin_unlock_irqrestore(&ps2_lock, flags);
+        return true;                    /* nothing to recover (no try used) */
+    }
+    drain_output();
+    recovered = (port_in(STATUS_PORT) & STATUS_OUTPUT_FULL) == 0;
+    if (recovered) {
+        stuck_reads = 0;
+        last_byte = 0;
+        __atomic_store_n(&stuck, false, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&ps2_lock, flags);
+
+    flags = spin_lock_irqsave(&recovery_lock);
+    unsigned tries;
+    bool give_up = false;
+    if (recovered) {
+        recovered_at_ms = timer_uptime_ms() | 1;    /* 0 means "never" */
+        recoveries++;
+        recovery_waiting = false;
+        tries = recovery_tries + 1;
+    } else {
+        tries = ++recovery_tries;
+        if (recovery_tries >= PS2_RECOVERY_TRIES) {
+            recovery_given_up = true;
+            recovery_waiting = false;
+            give_up = true;
+        }
+    }
+    spin_unlock_irqrestore(&recovery_lock, flags);
+
+    if (recovered) {
+        if (irq_used[PS2_KEYBOARD])
+            pic_unmask(1);
+        if (irq_used[PS2_MOUSE])
+            pic_unmask(12);
+        klog_info("PS/2: the controller is quiet again (try %u of %u); keyboard and mouse "
+                  "on PS/2 work again", tries, PS2_RECOVERY_TRIES);
+    } else if (give_up) {
+        klog_warn("PS/2: the controller still reports without end after %u tries; its "
+                  "interrupts stay off for good (keyboard and mouse on PS/2 stop working "
+                  "until the next boot)", PS2_RECOVERY_TRIES);
+    }
+    return recovered;
+}
+
+/* The recovery thread: asleep until a verdict, then the back-off and a
+ * look, as often as the episode allows. */
+static int recovery_thread(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&recovery_lock);
+        /* Idle (K509): a verdict may never come; the watchdog's
+         * hung-thread check must leave it out. */
+        while (!recovery_waiting)
+            wait_queue_wait_idle(&recovery_queue, &recovery_lock, WAIT_FOREVER);
+        unsigned tries = recovery_tries;
+        spin_unlock_irqrestore(&recovery_lock, flags);
+        thread_sleep_ms(PS2_RECOVERY_FIRST_MS << (tries < PS2_RECOVERY_TRIES ? tries : 0));
+        if (!is_stuck()) {
+            /* Unstuck meanwhile (a test's ps2_test_unstick): nothing to do. */
+            flags = spin_lock_irqsave(&recovery_lock);
+            recovery_waiting = false;
+            spin_unlock_irqrestore(&recovery_lock, flags);
+            continue;
+        }
+        (void)recovery_attempt();
+    }
+    return 0;
 }
 
 static void irq_read(void)
 {
-    if (stuck)
+    if (is_stuck())
         return;
     uint8_t status = port_in(STATUS_PORT);
     if (!(status & STATUS_OUTPUT_FULL))
@@ -423,6 +570,19 @@ void ps2_start(void)
         irq_register(1, irq1);
     if (mouse)
         irq_register(12, irq12);
+    irq_used[PS2_KEYBOARD] = keyboard;
+    irq_used[PS2_MOUSE] = mouse;
+    /* A STUCK CONTROLLER ... AND ITS RECOVERY: its thread, asleep until a
+     * verdict. Without one the verdict stays for good, as before - said
+     * now, not when it happens. */
+    if (keyboard || mouse) {
+        struct thread *t = thread_create("ps2 recovery", recovery_thread, NULL);
+        if (t != NULL)
+            thread_detach(t);
+        else
+            klog_warn("PS/2: no thread to recover a stuck controller; one would stay off "
+                      "until the next boot");
+    }
 
     uint64_t flags = irq_save();
     spin_lock(&ps2_lock);
@@ -560,21 +720,48 @@ void ps2_test_interrupt(void)
 
 bool ps2_test_stuck(void)
 {
-    return stuck;
+    return is_stuck();
 }
 
 void ps2_test_unstick(void)
 {
-    uint64_t flags = irq_save();
-    bool was = stuck;
-    stuck = false;
+    uint64_t flags = spin_lock_irqsave(&ps2_lock);
+    bool was = is_stuck();
     stuck_reads = 0;
     last_byte = 0;
-    irq_restore(flags);
-    if (was && handlers[PS2_KEYBOARD] != NULL && port_present[PS2_KEYBOARD])
+    __atomic_store_n(&stuck, false, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&ps2_lock, flags);
+    flags = spin_lock_irqsave(&recovery_lock);
+    recovery_tries = 0;
+    recovery_given_up = false;
+    recovery_waiting = false;
+    recovered_at_ms = 0;
+    spin_unlock_irqrestore(&recovery_lock, flags);
+    if (was && irq_used[PS2_KEYBOARD])
         pic_unmask(1);
-    if (was && handlers[PS2_MOUSE] != NULL && port_present[PS2_MOUSE])
+    if (was && irq_used[PS2_MOUSE])
         pic_unmask(12);
+}
+
+bool ps2_test_recover_now(void)
+{
+    return recovery_attempt();
+}
+
+bool ps2_recovery_given_up(void)
+{
+    uint64_t flags = spin_lock_irqsave(&recovery_lock);
+    bool given_up = recovery_given_up;
+    spin_unlock_irqrestore(&recovery_lock, flags);
+    return given_up;
+}
+
+uint64_t ps2_recoveries(void)
+{
+    uint64_t flags = spin_lock_irqsave(&recovery_lock);
+    uint64_t n = recoveries;
+    spin_unlock_irqrestore(&recovery_lock, flags);
+    return n;
 }
 
 void (*ps2_handler(int port))(uint8_t byte)

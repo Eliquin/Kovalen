@@ -33,8 +33,8 @@ void scrollback_clear(struct scrollback *sb)
     sb->next = 0;
 }
 
-void scrollback_push(struct scrollback *sb, const struct sb_cell *line, uint32_t n,
-                     struct sb_cell blank)
+void scrollback_push_flags(struct scrollback *sb, const struct sb_cell *line, uint32_t n,
+                           struct sb_cell blank, uint32_t flags)
 {
     if (sb->capacity == 0 || sb->width == 0)
         return;
@@ -44,9 +44,45 @@ void scrollback_push(struct scrollback *sb, const struct sb_cell *line, uint32_t
     memcpy(slot, line, (size_t)n * sizeof *slot);
     for (uint32_t i = n; i < sb->width; i++)
         slot[i] = blank;
+    /* LINE FLAGS (scrollback.h): in the first cell's spare top byte; the
+     * copied cells' own top bytes are cleared, so a flag never comes from
+     * the line's text. */
+    for (uint32_t i = 0; i < sb->width; i++)
+        slot[i].bg &= 0xFFFFFF;
+    slot[0].bg |= (flags & 0xFFu) << 24;
     sb->next = (sb->next + 1) % sb->capacity;
     if (sb->count < sb->capacity)
         sb->count++;
+}
+
+void scrollback_push(struct scrollback *sb, const struct sb_cell *line, uint32_t n,
+                     struct sb_cell blank)
+{
+    scrollback_push_flags(sb, line, n, blank, 0);
+}
+
+void scrollback_keep_flagged(struct scrollback *sb, uint32_t flags)
+{
+    if (sb->capacity == 0 || sb->width == 0)
+        return;
+    /* Walk from the oldest line to the newest; a kept line moves down to
+     * the next free place in that order. That place is never ahead of
+     * the line read (kept <= i), so nothing is overwritten before it is
+     * read, and two different slots never overlap. */
+    uint32_t oldest = (sb->next + sb->capacity - sb->count) % sb->capacity;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < sb->count; i++) {
+        uint32_t from = (oldest + i) % sb->capacity;
+        const struct sb_cell *line = sb->cells + (size_t)from * sb->width;
+        if ((sb_line_flags(line) & flags) != flags)
+            continue;
+        uint32_t to = (oldest + kept) % sb->capacity;
+        if (to != from)
+            memcpy(sb->cells + (size_t)to * sb->width, line, (size_t)sb->width * sizeof *line);
+        kept++;
+    }
+    sb->count = kept;
+    sb->next = (oldest + kept) % sb->capacity;
 }
 
 const struct sb_cell *scrollback_line(const struct scrollback *sb, uint32_t back)

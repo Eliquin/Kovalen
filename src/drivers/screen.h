@@ -31,6 +31,15 @@ void screen_putc(char c);
 /* Quiet: text is not drawn (the serial port still gets it). For the
  * shutdown screen, which must stay as it is drawn. A panic undoes it. */
 void screen_set_quiet(bool on);
+
+/* Whose text screen_putc draws (screen.c, KERNEL MESSAGES SURVIVE, K1072):
+ * the kernel's (the default) or a program's. Each has its own escape and
+ * UTF-8 decoder and colours; a program's text or erase never wipes a row
+ * of kernel text without keeping it in the scrollback first. Console lock
+ * held (lib/kprintf.c sets it around a program's output). */
+enum screen_text_source { SCREEN_TEXT_KERNEL = 0, SCREEN_TEXT_PROGRAM = 1 };
+void screen_text_source(enum screen_text_source source);
+enum screen_text_source screen_text_source_now(void);
 void screen_set_color(uint32_t foreground);
 /* The background for text (and for "reset" escape codes); used by text
  * drawn from now on. screen_reset() paints the whole screen with it. */

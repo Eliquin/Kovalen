@@ -168,7 +168,12 @@ struct input_event {
     uint32_t buttons;           /* BUTTON_* held down after this event      */
     uint32_t changed;           /* BUTTON_* that went down or up            */
     int32_t  x, y;              /* pointer position, in screen pixels       */
-    int32_t  dx, dy;            /* how far it moved, in pixels              */
+    /* How far it moved, in pixels. For a relative mouse (PS/2, USB):
+     * its movement at the configured speed, whole - also where the
+     * screen's edge keeps x and y from changing (K1072), so a program
+     * that turns or scrolls by dx (a game, a 3D view) keeps getting it.
+     * For VMware's absolute pointer: the change of x and y. */
+    int32_t  dx, dy;
     int32_t  wheel;             /* scroll steps: + = up (away from you)     */
     int32_t  hwheel;            /* horizontal steps: + = right              */
 };
