@@ -23,7 +23,9 @@
  *   3. SYN in a synchronized state, in the window or not: also a
  *      challenge ACK (RFC 5961 4) - checked before step 1, as RFC 5961
  *      4.2 says; challenge ACKs are limited per connection (see
- *      challenge_allowed for why not system-wide);
+ *      challenge_allowed for why not system-wide); in TIME_WAIT a
+ *      provably new SYN for a listener may end it instead (K1060,
+ *      below);
  *   4. ACK: frees acknowledged data, measures the round trip, grows the
  *      congestion window - or counts duplicates (3 = a segment was
  *      lost: fast retransmit, NewReno fast recovery, RFC 6582); an ACK
@@ -93,11 +95,21 @@
  * the SYN goes to the listener, whose new connection starts its
  * sequence numbers beyond the old ones (the old snd_nxt + 65537, as
  * Linux's tcp_timewait_state_process does: no old duplicate of ours can
- * fall into the new window). Any other SYN still gets a challenge ACK
- * (RFC 5961 4.2) - which is also what keeps a blind attacker from ending
- * TIME_WAIT. Before K1060 every SYN did, and the client's answer, a
- * reset, was ignored (RFC 1337): the port could not be used again for
- * 60 s.
+ * fall into the new window). With timestamps on both sides the TSval
+ * alone decides (RFC 6191 2): an equal one is not newer, whatever the
+ * sequence number. Any other SYN still gets a challenge ACK (RFC 5961
+ * 4.2). Before K1060 every SYN did, and the client's answer, a reset,
+ * was ignored (RFC 1337): the port could not be used again for 60 s.
+ *
+ * The sequence test alone holds for half of the sequence space, so it
+ * does NOT keep a blind attacker out: a spoofed SYN with a random number
+ * passes it about one time in two. What bounds the harm (fresh review of
+ * K1060): TIME_WAIT ends only when a listener is there to take the SYN
+ * and the firewall and the scan guard let it through as a new
+ * connection - as Linux's tcp_v4_rcv ends a timewait entry (TCP_TW_SYN)
+ * only when it finds a listener. A client's TIME_WAIT (an ephemeral
+ * port, no listener) is never ended by a SYN, and a SYN the firewall
+ * drops leaves TIME_WAIT as it was.
  *
  * WHAT A CHILD COSTS (K154). Half-open: no buffers, a few hundred bytes,
  * and nothing against the listener's account - SOCKETS_PER_USER counts
@@ -284,10 +296,11 @@ static bool syn_ends_time_wait(bool ts_ok, uint32_t ts_recent, uint32_t rcv_nxt,
 {
     if ((seg->flags & (TCP_SYN | TCP_RST | TCP_ACK | TCP_FIN)) != TCP_SYN)
         return false;
-    bool stamped = ts_ok && seg->ts;
-    if (stamped && (int32_t)(seg->tsval - ts_recent) < 0)
-        return false;                           /* PAWS: an old duplicate */
-    return SEQ_GT(seg->seq, rcv_nxt) || (stamped && (int32_t)(seg->tsval - ts_recent) > 0);
+    /* With timestamps on both sides, the TSval alone (RFC 6191 2): older
+     * is an old duplicate (PAWS), equal is not provably new. */
+    if (ts_ok && seg->ts)
+        return (int32_t)(seg->tsval - ts_recent) > 0;
+    return SEQ_GT(seg->seq, rcv_nxt);
 }
 
 /* K1059: `s`, in TIME_WAIT and let go of by its program, becomes a
@@ -1402,31 +1415,36 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
     struct sock *s = sock_lookup_tcp(destination, seg.destination_port, source,
                                      seg.source_port);
     /* TIME_WAIT (K1059, K1060): a record when no socket has the four
-     * numbers; a SYN that is provably newer ends TIME_WAIT - a record's
-     * or a socket's still held by its program - and goes on as a SYN for
-     * the listener (if there is none: a reset, as for nobody). */
-    struct tcp_tw *tw = NULL;
+     * numbers. A SYN that is provably newer, for a port with a listener,
+     * is judged below as a SYN for that listener; only once the firewall
+     * and the guard let it through does TIME_WAIT end - a record's, or
+     * a socket's still held by its program (ending_sock / ending_tw).
+     * With no listener, or refused, TIME_WAIT stays (fresh review of
+     * K1060: before, a spoofed SYN ended it first, and a client's
+     * TIME_WAIT on a port nobody listens on went with it). */
+    struct tcp_tw *tw = NULL, *ending_tw = NULL;
+    struct sock *ending_sock = NULL;
     uint32_t isn_floor = 0;
     bool reopened = false;
     if (s != NULL && s->tcp.state == SOCKET_STATE_TIME_WAIT &&
         syn_ends_time_wait(s->tcp.ts_ok, s->tcp.ts_recent, s->tcp.rcv_nxt, &seg)) {
-        isn_floor = s->tcp.snd_nxt + 65537;
-        reopened = true;
-        kobject_get(&s->object);
-        tcp_enter_closed(s, 0);
-        kobject_put(&s->object);
-        s = sock_lookup_tcp(destination, seg.destination_port, source, seg.source_port);
+        struct sock *l = sock_lookup_tcp_listener(destination, seg.destination_port);
+        if (l != NULL) {
+            isn_floor = s->tcp.snd_nxt + 65537;
+            reopened = true;
+            ending_sock = s;
+            s = l;
+        }
     } else if (s == NULL || s->tcp.state == SOCKET_STATE_LISTEN) {
         tw = tcp_tw_lookup(destination, seg.destination_port, source, seg.source_port);
-        if (tw != NULL && syn_ends_time_wait(tw->ts_ok, tw->ts_recent, tw->rcv_nxt, &seg)) {
+        if (tw != NULL && s != NULL &&          /* (s: the listener) */
+            syn_ends_time_wait(tw->ts_ok, tw->ts_recent, tw->rcv_nxt, &seg)) {
             isn_floor = tw->snd_nxt + 65537;
             reopened = true;
-            tcp_tw_remove(tw);
+            ending_tw = tw;
             tw = NULL;
         }
     }
-    if (reopened)
-        tcp_stats.time_wait_reopened++;
     /* THE FIREWALL (firewall.h): a segment of an existing connection
      * passes, unless root blocked its peer (G7b: one load while nobody
      * is); one for a listener, or for nobody, only as the rules say -
@@ -1463,6 +1481,17 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
                          seg.destination_port);
         return;
     }
+    /* K1060: the firewall and the guard passed the SYN for the listener -
+     * now TIME_WAIT ends, and the listener takes it. */
+    if (ending_sock != NULL) {
+        kobject_get(&ending_sock->object);
+        tcp_enter_closed(ending_sock, 0);
+        kobject_put(&ending_sock->object);
+    } else if (ending_tw != NULL) {
+        tcp_tw_remove(ending_tw);
+    }
+    if (reopened)
+        tcp_stats.time_wait_reopened++;
     if (tw != NULL) {
         tw_input(tw, &seg);                     /* (may restart or keep it) */
         spin_unlock_irqrestore(&inet_lock, flags);

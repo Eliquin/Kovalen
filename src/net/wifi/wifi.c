@@ -83,10 +83,12 @@
 /* K1065: a handshake that failed after netk answered message 1 is no
  * proof of a wrong password - a forged deauthentication or an impostor
  * AP with the network's name ends one just the same. "Wrong password"
- * only after PASSWORD_STRIKES such failures in a row on one access point
- * (each the AP's silence, or its deauthentication with a reason that
- * means the handshake failed); an AP whose handshake failed is passed
- * over for SKIP_BSS_MS when another of the network's is in range. */
+ * only after PASSWORD_STRIKES such failures in a row (each the AP's
+ * silence, or its deauthentication with a reason that means the
+ * handshake failed) - on the network, for a first attempt; on one access
+ * point, once a connection worked (handshake_failed says why). An AP
+ * whose handshake failed is passed over for SKIP_BSS_MS when another of
+ * the network's is in range. */
 #define PASSWORD_STRIKES    2
 #define SKIP_BSS_MS         60000
 /* A connection that worked and was lost (owner, 30 December 2026): try
@@ -251,8 +253,9 @@ static struct {
      * installs them, and the kernel still refuses a key reinstallation
      * (KRACK) and a replay counter that doesn't move on. */
     bool secure, msg2_sent, ptk_installed, gtk_installed;
-    /* K1065: handshake failures in a row on strike_bssid (cleared by a
-     * connection, a new connect request, or another AP), and the AP to
+    /* K1065: handshake failures in a row - on the network for a first
+     * attempt, on strike_bssid once a connection worked (cleared by a
+     * connection, a new connect request, or then another AP) - and the AP to
      * pass over until skip_until (bss_best). The thread's own; bss_best
      * reads skip_* under sta.lock, which every write takes too. */
     uint8_t strike_bssid[6], skip_bssid[6];
@@ -1367,6 +1370,9 @@ static void scan_finished(bool aborted)
             sta.want_connected = true;
             sta.was_connected = false;
             sta.reconnects = 0;
+            /* K1065: a first attempt counts strikes for the network, so
+             * none may come from an earlier attempt on another one. */
+            strikes_clear();
             sta.save_on_success = false;
             wifi_log(KLOG_INFO, "saved network %s is in range: connecting", target_name());
             join(&best);
@@ -1457,10 +1463,24 @@ static bool netk_answered(void)
  * our MIC sends. Any other reason (3 "leaving", 1 "unspecified" ...) in
  * the middle of a handshake is no evidence about the password: the
  * failure is NET_WIFI_FAIL_HANDSHAKE, tried again. PASSWORD_STRIKES in a
- * row on the same AP - and only then - is NET_WIFI_FAIL_PASSWORD. Each
- * failure passes the AP over for SKIP_BSS_MS when the network has
- * another in range (bss_best), so an impostor that is louder than the
- * real AP is left behind after one try.
+ * row - and only then - is NET_WIFI_FAIL_PASSWORD. Each failure passes
+ * the AP over for SKIP_BSS_MS when the network has another in range
+ * (bss_best), so an impostor that is louder than the real AP is left
+ * behind after one try.
+ *
+ * Where the strikes are counted (fresh review of K1065). A FIRST attempt
+ * (no connection to the network has worked yet) counts them for the
+ * network, whichever of its APs failed: counted per AP, a network of two
+ * APs and a wrong password went AP 1 (one strike), AP 2 (passed over to,
+ * one strike again), AP 1 - and the first attempt's two retries ran out
+ * on "did not finish the key handshake", never "wrong password". Every
+ * AP of the network refusing our MIC is the evidence a wrong password
+ * gives; an impostor's silence costs one strike, and the real AP then
+ * either lets us in (the password was right) or adds the second. ONCE A
+ * CONNECTION WORKED the password was right minutes ago, so strikes count
+ * per AP, as before: strikes from different APs then point at forged
+ * frames or an impostor more than at the password (and fail() tries a
+ * lost connection RECONNECT_TRIES times whatever the reason).
  *
  * What stays possible: an attacker who forges a reason-15 frame at each
  * try still reaches "wrong password" after PASSWORD_STRIKES tries; only
@@ -1476,7 +1496,8 @@ static void handshake_failed(uint16_t rx_reason)
     memcpy(sta.skip_bssid, sta.ap.bssid, 6);
     sta.skip_until = timer_uptime_ms() + SKIP_BSS_MS;
     if (strike) {
-        if (sta.strikes == 0 || memcmp(sta.strike_bssid, sta.ap.bssid, 6) != 0) {
+        if (sta.strikes == 0 ||
+            (sta.was_connected && memcmp(sta.strike_bssid, sta.ap.bssid, 6) != 0)) {
             memcpy(sta.strike_bssid, sta.ap.bssid, 6);
             sta.strikes = 0;
         }
@@ -2228,6 +2249,11 @@ static void handle_requests(void)
         sta.reconnects = 0;
         sta.scan_for_auto = false;
         strikes_clear();                        /* K1065: perhaps a new password */
+        /* A new request has failed in nothing yet: the status must not
+         * go on saying the last attempt's reason (a wrong password, say)
+         * while this one runs (fresh review of K1065: found when a test
+         * after a wrong-password test read the old reason). */
+        sta.fail_reason = NET_WIFI_FAIL_NONE;
         wifi_log(KLOG_INFO, "connecting to %s (asked to%s)", target_name(),
                  has_pmk ? ", with a key" : "");
         begin_connect();

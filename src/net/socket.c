@@ -47,7 +47,11 @@
  *     the table to root, so the system's own services (netk's DHCP,
  *     root's tools) still get a socket when the accounts have taken the
  *     rest; a non-root listener's children are made within the same
- *     limit (past it: SYN cookies, which take no socket).
+ *     limit (past it: SYN cookies, which take no socket), and their
+ *     small buffers too, before the accept (nonroot_unaccepted; past
+ *     it: a reset at the handshake's end). The check is a 64-bit sum
+ *     against the fixed bound on every path, the accept's included, so
+ *     the accounts' total can never pass it (fresh review).
  * Refused with the errors there were (-ENOBUFS; a child: a cookie, or a
  * reset at the handshake's end), and once in ten seconds a line in the
  * kernel log says which rule refused whom (refused_note).
@@ -87,6 +91,21 @@ static struct spinlock uids_lock = SPINLOCK_INIT("socket uids");
  * (K1061, SOCKET_MEMORY_PER_USER), charged only while count > 0. */
 static struct { uint32_t uid, count, memory; } user_sockets[USER_SLOTS];
 static uint32_t nonroot_memory;         /* every account but root's, uids_lock */
+/* The buffers of non-root listeners' children nobody accepted yet: no
+ * account's (they move to the listener's account at accept), but they
+ * leave root's reserve alone too (uids_lock; fresh review of K1061). */
+static uint32_t nonroot_unaccepted;
+
+/* K1061 (fresh review): would `bytes` more of the accounts' buffers cut
+ * into root's reserve? Summed in 64 bits and compared with the fixed
+ * bound, so nothing can wrap: before, `MAX - RESERVE - nonroot_memory`
+ * in 32 bits wrapped once the accept path had pushed nonroot_memory past
+ * MAX - RESERVE, and from then on every account's charge passed. */
+static bool into_root_reserve(uint32_t bytes)
+{
+    return (uint64_t)nonroot_memory + nonroot_unaccepted + bytes >
+           SOCKET_MEMORY_MAX - SOCKET_MEMORY_ROOT_RESERVE;
+}
 
 #define COPY_CHUNK      (64u * 1024)    /* user memory is copied this much at a time */
 
@@ -132,13 +151,19 @@ static int user_slot(uint32_t uid)
 }
 
 /* One more socket for `uid`, holding `memory` bytes of buffers already
- * (a child at accept; else 0). False: over SOCKETS_PER_USER, out of
- * slots, or over the account's memory share. */
+ * (a child at accept, counted in nonroot_unaccepted until now when the
+ * listener is not root's; else 0). False: over SOCKETS_PER_USER, out of
+ * slots, or over the account's memory share. The child's buffers move
+ * from nonroot_unaccepted to the account, so the reserve check holds
+ * for them already; it is made again all the same, so no path can ever
+ * add to nonroot_memory past root's reserve (fresh review of K1061). */
 static bool user_charge(uint32_t uid, uint32_t memory)
 {
     if (uid == UID_ROOT)
         return true;
     uint64_t flags = spin_lock_irqsave(&uids_lock);
+    KASSERT(nonroot_unaccepted >= memory);
+    nonroot_unaccepted -= memory;               /* (put back if refused) */
     int slot = user_slot(uid);
     const char *refused = NULL;
     if (slot < 0) {
@@ -154,12 +179,16 @@ static bool user_charge(uint32_t uid, uint32_t memory)
         refused = "too many accounts hold sockets at once";
     else if (user_sockets[slot].count >= SOCKETS_PER_USER)
         refused = "its sockets are at the account limit (SOCKETS_PER_USER)";
-    else if (memory > SOCKET_MEMORY_PER_USER - user_sockets[slot].memory)
+    else if ((uint64_t)user_sockets[slot].memory + memory > SOCKET_MEMORY_PER_USER)
         refused = "its buffers are at the account's share (SOCKET_MEMORY_PER_USER)";
+    else if (into_root_reserve(memory))
+        refused = "the accounts' buffers reached root's reserve (SOCKET_MEMORY_ROOT_RESERVE)";
     if (refused == NULL) {
         user_sockets[slot].count++;
         user_sockets[slot].memory += memory;
         nonroot_memory += memory;
+    } else {
+        nonroot_unaccepted += memory;           /* still the child's, unaccepted */
     }
     spin_unlock_irqrestore(&uids_lock, flags);
     if (refused != NULL)
@@ -183,18 +212,31 @@ static void user_uncharge(uint32_t uid)
 /* K1061: `bytes` more of buffers for the account of `s` - only a socket
  * counted against an account (uid_charged), and never root's. False:
  * over the account's share, or every account together would cut into
- * root's reserve. */
+ * root's reserve. A non-root listener's child not accepted yet (not
+ * uid_charged) is held to root's reserve only: it is no account's yet
+ * (fresh review of K1061: before, up to SOCKETS_MAX of them, 8 KiB
+ * each, came out of the reserve). */
 static bool user_memory_charge(const struct sock *s, uint32_t bytes)
 {
-    if (!s->uid_charged || s->uid == UID_ROOT || bytes == 0)
+    if (s->uid == UID_ROOT || bytes == 0)
         return true;
     uint64_t flags = spin_lock_irqsave(&uids_lock);
+    const char *refused = NULL;
+    if (!s->uid_charged) {
+        if (into_root_reserve(bytes))
+            refused = "the accounts' buffers reached root's reserve (SOCKET_MEMORY_ROOT_RESERVE)";
+        else
+            nonroot_unaccepted += bytes;
+        spin_unlock_irqrestore(&uids_lock, flags);
+        if (refused != NULL)
+            refused_note(s->uid, refused);
+        return refused == NULL;
+    }
     int slot = user_slot(s->uid);
     KASSERT(slot >= 0);                         /* uid_charged: it holds one */
-    const char *refused = NULL;
-    if (bytes > SOCKET_MEMORY_PER_USER - user_sockets[slot].memory)
+    if ((uint64_t)user_sockets[slot].memory + bytes > SOCKET_MEMORY_PER_USER)
         refused = "its buffers are at the account's share (SOCKET_MEMORY_PER_USER)";
-    else if (bytes > SOCKET_MEMORY_MAX - SOCKET_MEMORY_ROOT_RESERVE - nonroot_memory)
+    else if (into_root_reserve(bytes))
         refused = "the accounts' buffers reached root's reserve (SOCKET_MEMORY_ROOT_RESERVE)";
     if (refused == NULL) {
         user_sockets[slot].memory += bytes;
@@ -208,9 +250,15 @@ static bool user_memory_charge(const struct sock *s, uint32_t bytes)
 
 static void user_memory_uncharge(const struct sock *s, uint32_t bytes)
 {
-    if (!s->uid_charged || s->uid == UID_ROOT || bytes == 0)
+    if (s->uid == UID_ROOT || bytes == 0)
         return;
     uint64_t flags = spin_lock_irqsave(&uids_lock);
+    if (!s->uid_charged) {                      /* a child nobody accepted */
+        KASSERT(nonroot_unaccepted >= bytes);
+        nonroot_unaccepted -= bytes;
+        spin_unlock_irqrestore(&uids_lock, flags);
+        return;
+    }
     int slot = user_slot(s->uid);
     KASSERT(slot >= 0 && user_sockets[slot].memory >= bytes && nonroot_memory >= bytes);
     user_sockets[slot].memory -= bytes;
@@ -365,6 +413,24 @@ struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remot
                    s->remote_address == remote && s->remote_port == remote_port) {
             return s;
         }
+    }
+    return listener;
+}
+
+/* The listener a new connection to `local`:`local_port` would reach
+ * (inet_lock held), NULL if none - as sock_lookup_tcp picks it, but past
+ * a connection with the same four numbers (K1060, fresh review: a SYN
+ * ends TIME_WAIT only when a listener is there to take it). */
+struct sock *sock_lookup_tcp_listener(uint32_t local, uint16_t local_port)
+{
+    struct sock *listener = NULL;
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s->type != SOCKET_STREAM || s->local_port != local_port ||
+            s->tcp.state != SOCKET_STATE_LISTEN || !address_overlaps(s->local_address, local))
+            continue;
+        if (listener == NULL || (listener->local_address == 0 && s->local_address != 0))
+            listener = s;
     }
     return listener;
 }

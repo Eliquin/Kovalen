@@ -1582,6 +1582,66 @@ KTEST_WITH_NETK(wifi_sim_ap_impostor_is_passed_over_for_the_real_ap)
 }
 
 /*
+ * K1065, fresh review: a really wrong password on a network of two APs
+ * (the impostor stands in for the second: it rejects every handshake, by
+ * its silence). A first attempt counts the strikes for the network, so
+ * the louder AP's silence and then the other AP's rejection of our MIC
+ * read as "wrong password". Before, counted per AP, each AP passed over
+ * to started the count again, and the first attempt's two retries ran
+ * out on "did not finish the key handshake".
+ */
+KTEST_WITH_NETK(wifi_sim_ap_wrong_password_on_two_aps_says_wrong_password)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    sim.impostor_on = true;
+    sim.ignore_eapol = false;
+    sim.forge_before_msg3 = false;
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= SIM_APS, 3000));
+
+    unsigned impostor = sim.impostor_msg2, mic = sim.mic_failures;
+    KCHECK(connect_by_name("Kovalen-Test", "not the password", false));
+    /* Both APs tried (each a strike), then the verdict. The time: the
+     * impostor's HANDSHAKE_MS of silence, a 1 s pause, the real AP's
+     * rejection; 25 s leaves room for the old count's third attempt. */
+    bool verdict = WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_PASSWORD ||
+                              (status_now().state == NET_WIFI_DISCONNECTED &&
+                               (status_now().flags & NET_WIFI_FLAG_FAILED) &&
+                               status_now().reason == NET_WIFI_FAIL_HANDSHAKE &&
+                               strstr(status_now().message, "did not finish") != NULL &&
+                               sim.impostor_msg2 >= impostor + 2), 25000);
+    struct net_wifi_status st = status_now();
+    bool tried_both = sim.impostor_msg2 > impostor && sim.mic_failures > mic;
+    /* No more tries by itself after the verdict. */
+    unsigned auths = sim.auth_rx;
+    bool quiet = !WAIT_UNTIL(sim.auth_rx != auths, 4000);
+
+    /* (Cleaned up before the checks, as above.) */
+    wifi_disconnect();
+    WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000);
+    sim.impostor_on = false;
+    wifi_detach(&sim.hw);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+    KCHECK(verdict);
+    KCHECK_EQ(st.reason, NET_WIFI_FAIL_PASSWORD);
+    KCHECK(strstr(st.message, "did not accept the password") != NULL);
+    KCHECK(tried_both);
+    KCHECK(quiet);
+    KCHECK(!wifi_present());
+}
+
+/*
  * CCMP's packet number never wraps (wpa_crypto.h; wifi.c, renew_keys).
  * The station's last numbers under a key are 2^48 - 2 and 2^48 - 1, with
  * new keys fetched (by connecting again) as soon as the end is near; a
