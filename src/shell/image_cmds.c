@@ -6,20 +6,32 @@
  * copy that was stopped and tries the bad parts once more.
  *
  * The source is only ever READ (block_read_uncached: straight from the
- * driver, around the cache, never a write). How it is read:
+ * driver, around the cache, never a write - not even of the cache's own
+ * unwritten data for it: audit 13; a source with such data is imaged as
+ * the disk holds it, and that is said). How it is read - GNU ddrescue's
+ * order, so that what reads easily is safe before the disk is worn on
+ * what doesn't (THE ORDER, below):
  *
- *   1. In big pieces (1 MiB) while all goes well.
- *   2. A piece that fails is read again in 4 KiB blocks (what every disk
- *      can read, also those whose own sectors are 4 KiB), each tried twice.
- *   3. A block that still fails is read sector by sector, each tried
- *      twice. A sector that can't be read becomes 512 zeros in FILE and a
- *      bad range in FILE.map.
+ *   1. copying: big pieces (1 MiB); one that fails is marked "not
+ *      trimmed" and the copy skips ahead, more after each failure in a
+ *      row; 2. sweeping: what was skipped, big pieces again; 3. trimming:
+ *      each failed piece read from both ends inwards up to its first bad
+ *      sector from each side; 4. scraping: what is between, in 4 KiB
+ *      pieces, sector by sector where one fails. A sector that can't be
+ *      read becomes 512 zeros in FILE and a bad range in FILE.map.
+ *
+ * Each read is made by a reader thread of the run while the console
+ * looks at Ctrl+C: a read that hangs on a dying disk never holds the
+ * console (THE READER).
  *
  * FILE.map is a ddrescue map (GNU ddrescue's mapfile format, so its tools
- * can read it): byte ranges marked "+" (copied), "-" (unreadable: zeros in
- * the image) or "?" (not tried yet: Ctrl+C stopped the copy). It is saved
- * every 30 seconds - after the image's data is on the disk - and at the
- * end. Its comment lines (which ddrescue skips) also say which disk it is
+ * can read it, and a ddrescue run can be continued here and back): byte
+ * ranges marked "+" (copied), "-" (unreadable: zeros in the image), "?"
+ * (not tried yet), "*" (not trimmed) and "/" (not scraped) - each kept
+ * as it is. It is saved every 30 seconds - after the image's data is on
+ * the disk - and at the end, written in pieces and put in place by the
+ * file system's atomic replace; any size is read back (no limit). Its
+ * comment lines (which ddrescue skips) also say which disk it is
  * a copy of: size, model, the partition's place on its disk, the disk's
  * id (from its partition table) and the volume's serial number.
  *
@@ -39,7 +51,8 @@
  *     end is copied again (never called complete as zeros);
  *   - each verified chunk is read back from FILE and checked against
  *     FILE.sums: one that differs now is copied again.
- * Then it copies the "?" ranges and tries each "-" range once more.
+ * Then it goes through the order above for what is not finished, and
+ * tries each "-" range once more.
  * A copy made in one run with no unreadable sector also gets FILE.sha256
  * (sha256sum's format) over the whole image.
  *
@@ -49,7 +62,8 @@
  * source disappeared; destination failure; verification failed.
  *
  * Refused, before anything is read: an account that isn't root; FILE on
- * the same disk as the source (any partition of it: a dying disk is never
+ * the same physical disk as the source (any partition of it, or an
+ * encrypted volume on it - block_physical_disk: a dying disk is never
  * written); FILE on a read-only volume or one without room for the whole
  * image; FILE on FAT32 when the image is 4 GiB or more (exFAT holds it);
  * an existing FILE without --resume. Reading the boot stick is allowed; a
@@ -65,6 +79,9 @@
 #include "security/security.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
+#include "sched/thread.h"
+#include "sync/semaphore.h"
+#include "lib/panic.h"
 #include "lib/sha256.h"
 #include "lib/string.h"
 #include "lib/format.h"
@@ -76,14 +93,13 @@
 #define ATTEMPTS     2                  /* a failed read is tried once more        */
 #define PROGRESS_MS  3000
 #define MAP_SAVE_MS  30000
-#define MAP_MAX      (16u << 20)        /* the largest map --resume reads          */
-#define SUMS_MAX     (16u << 20)        /* the largest FILE.sums --resume reads    */
 #define SUMS_LINES   65536u             /* chunks are made big enough for this     */
 #define FAT32_LIMIT  (4ull << 30)       /* FAT32 files are smaller than 4 GiB      */
 #define SOURCE_TAG   "# source:"
 
 /* A range of sectors and what is known of it: '+' copied, '-' bad, '?' not
- * tried. The ranges are sorted, don't overlap and cover the whole source. */
+ * tried, '*' not trimmed, '/' not scraped. The ranges are sorted, don't
+ * overlap and cover the whole source. */
 struct range {
     uint64_t start, count;
     char     status;
@@ -105,6 +121,9 @@ struct source_id {
     char     disk_id[40];               /* "gpt:...", "mbr:...", "": none  */
 };
 
+struct map_block;
+struct reader;
+
 struct image_job {
     struct block_device *src;
     uint64_t sectors;                   /* of the source                   */
@@ -112,15 +131,20 @@ struct image_job {
     const char *device, *typed;
     char    *file, *map_path, *map_new, *sums_path, *sums_new;
     struct vfs_file *out;
-    struct range *ranges;
-    size_t   count, capacity;
+    struct map_block **blocks;          /* the map (THE MAP)                */
+    size_t   block_count, block_capacity, count;
+    uint64_t totals[5];                 /* sectors of each status (statuses) */
+    struct reader *reader;              /* THE READER                      */
+    const char *phase;                  /* for the progress line           */
     uint8_t *buffer;                    /* BIG sectors                     */
     uint64_t mark;
     bool     stopped;
     int      fatal;                     /* FILE can't be written: stop      */
     bool     gone;                      /* the source disappeared           */
     uint64_t started, last_progress, last_save;
-    uint64_t todo, done;                /* sectors this run means to read, has read */
+    uint64_t todo;                      /* sectors this run means to read  */
+    uint64_t unfinished_at_start;       /* '?', '*' and '/' at the start    */
+    uint64_t retried;                   /* bad sectors read once more       */
     struct source_id id, map_id;
     /* The hash of the whole image: only for a copy written in order from 0. */
     bool     hashing;
@@ -164,10 +188,20 @@ static void hex_text(const uint8_t *bytes, size_t n, char *out)
 
 /* ------------------------------------------------------ the source -- */
 
-/* The whole disk a device is on. */
+/* The whole disk a device is on (its partition table, its model). */
 static struct block_device *disk_of(struct block_device *dev)
 {
     return dev->parent != NULL ? dev->parent : dev;
+}
+
+/* Text from a disk or a map (a model, an id), made safe to show and to
+ * write into the map: no quote, no control character (a hostile USB
+ * device's model or a crafted map can't drive the terminal). */
+static void tame(char *text)
+{
+    for (unsigned char *p = (unsigned char *)text; *p; p++)
+        if (*p == '"' || *p < ' ' || *p == 0x7F || *p >= 0x80)
+            *p = '\'';
 }
 
 static uint32_t le32(const uint8_t *p)
@@ -188,9 +222,7 @@ static void identify(struct block_device *src, struct source_id *id)
     id->start = src->parent != NULL ? src->start : 0;
     id->disk_sectors = disk->sectors;
     strlcpy(id->model, disk->model, sizeof id->model);
-    for (char *p = id->model; *p; p++)
-        if (*p == '"' || *p < ' ')
-            *p = '\'';
+    tame(id->model);
     uint8_t *b = kmalloc(PIECE * SECTOR_SIZE);
     if (b != NULL && disk->sectors >= PIECE && block_read_uncached(disk, 0, PIECE, b) == 0 &&
         b[510] == 0x55 && b[511] == 0xAA) {
@@ -258,6 +290,7 @@ static bool parse_id(const char *line, struct source_id *id)
                 n++;
             memcpy(id->disk_id, p, n);
             id->disk_id[n] = '\0';
+            tame(id->disk_id);
             if (strcmp(id->disk_id, "-") == 0)
                 id->disk_id[0] = '\0';
             p += n;
@@ -272,6 +305,7 @@ static bool parse_id(const char *line, struct source_id *id)
                 n++;
             memcpy(id->model, p, n);
             id->model[n] = '\0';
+            tame(id->model);
             p += n;
             if (*p == '"')
                 p++;
@@ -336,41 +370,202 @@ static int compare_ids(const struct source_id *map, const struct source_id *now,
 
 /* ------------------------------------------------------------- the map -- */
 
-static int map_reserve(struct image_job *j, size_t more)
+/*
+ * The ranges, sorted, in blocks of MAP_BLOCK: a block-sorted list. A
+ * badly damaged disk has many ranges (every other sector bad makes one
+ * per sector), and each sector the trimming or scraping marks splits or
+ * joins one: finding a range takes a halving over the blocks, then over
+ * one block (O(log n)); a split or a join moves at most one block's
+ * entries, or the block pointers when a block is made or freed - never
+ * the whole list (audit 13: the flat array made a damaged disk's copy
+ * O(n^2)). The sectors of each status are counted as they change, so
+ * map_count is O(1).
+ */
+#define MAP_BLOCK 128
+
+struct map_block {
+    size_t       n;
+    struct range r[MAP_BLOCK];
+};
+
+/* A place in the list: block b, entry i. */
+struct map_pos {
+    size_t b, i;
+};
+
+static const char statuses[] = "?*/-+";
+
+static int status_index(char status)
 {
-    if (j->count + more <= j->capacity)
-        return 0;
-    size_t capacity = j->capacity ? j->capacity * 2 : 64;
-    while (capacity < j->count + more)
-        capacity *= 2;
-    struct range *grown = krealloc(j->ranges, capacity * sizeof *grown);
-    if (grown == NULL)
+    const char *at = strchr(statuses, status);
+    KASSERT(status != '\0' && at != NULL);
+    return (int)(at - statuses);
+}
+
+static struct range *map_at(struct image_job *j, struct map_pos p)
+{
+    return &j->blocks[p.b]->r[p.i];
+}
+
+static bool map_next(const struct image_job *j, struct map_pos *p)
+{
+    if (++p->i < j->blocks[p->b]->n)
+        return true;
+    p->i = 0;
+    return ++p->b < j->block_count;
+}
+
+static bool map_prev(const struct image_job *j, struct map_pos *p)
+{
+    if (p->i > 0) {
+        p->i--;
+        return true;
+    }
+    if (p->b == 0)
+        return false;
+    p->b--;
+    p->i = j->blocks[p->b]->n - 1;
+    return true;
+}
+
+/* The range holding `sector` (< j->sectors; the ranges cover them all). */
+static struct map_pos map_find(const struct image_job *j, uint64_t sector)
+{
+    size_t low = 0, high = j->block_count;          /* the last block starting <= sector */
+    while (high - low > 1) {
+        size_t mid = low + (high - low) / 2;
+        if (j->blocks[mid]->r[0].start <= sector)
+            low = mid;
+        else
+            high = mid;
+    }
+    const struct map_block *k = j->blocks[low];
+    size_t a = 0, z = k->n;                         /* the last entry starting <= sector */
+    while (z - a > 1) {
+        size_t mid = a + (z - a) / 2;
+        if (k->r[mid].start <= sector)
+            a = mid;
+        else
+            z = mid;
+    }
+    KASSERT(k->r[a].start <= sector && sector < k->r[a].start + k->r[a].count);
+    return (struct map_pos){ low, a };
+}
+
+static void map_free(struct image_job *j)
+{
+    for (size_t b = 0; b < j->block_count; b++)
+        kfree(j->blocks[b]);
+    kfree(j->blocks);
+    j->blocks = NULL;
+    j->block_count = j->block_capacity = 0;
+    j->count = 0;
+    memset(j->totals, 0, sizeof j->totals);
+}
+
+/* A new empty block at index `b` of the block list. */
+static int map_new_block(struct image_job *j, size_t b)
+{
+    if (j->block_count == j->block_capacity) {
+        size_t capacity = j->block_capacity ? j->block_capacity * 2 : 16;
+        struct map_block **grown = krealloc(j->blocks, capacity * sizeof *grown);
+        if (grown == NULL)
+            return -ENOMEM;
+        j->blocks = grown;
+        j->block_capacity = capacity;
+    }
+    struct map_block *k = kmalloc(sizeof *k);
+    if (k == NULL)
         return -ENOMEM;
-    j->ranges = grown;
-    j->capacity = capacity;
+    k->n = 0;
+    memmove(&j->blocks[b + 1], &j->blocks[b], (j->block_count - b) * sizeof *j->blocks);
+    j->blocks[b] = k;
+    j->block_count++;
     return 0;
+}
+
+/* Put `r` right after the range at `p` (or first, into an empty list). */
+static int map_insert_after(struct image_job *j, struct map_pos p, struct range r)
+{
+    if (j->block_count == 0) {
+        int err = map_new_block(j, 0);
+        if (err < 0)
+            return err;
+        j->blocks[0]->r[0] = r;
+        j->blocks[0]->n = 1;
+    } else {
+        struct map_block *k = j->blocks[p.b];
+        size_t at = p.i + 1;
+        if (k->n == MAP_BLOCK) {
+            /* Full: its upper half into a new block after it. */
+            int err = map_new_block(j, p.b + 1);
+            if (err < 0)
+                return err;
+            struct map_block *upper = j->blocks[p.b + 1];
+            size_t half = MAP_BLOCK / 2;
+            memcpy(upper->r, &k->r[half], (MAP_BLOCK - half) * sizeof *k->r);
+            upper->n = MAP_BLOCK - half;
+            k->n = half;
+            if (at > half) {
+                k = upper;
+                at -= half;
+            }
+        }
+        memmove(&k->r[at + 1], &k->r[at], (k->n - at) * sizeof *k->r);
+        k->r[at] = r;
+        k->n++;
+    }
+    j->count++;
+    j->totals[status_index(r.status)] += r.count;
+    return 0;
+}
+
+/* Take the range at `p` out (its sectors are counted again by the caller). */
+static void map_remove(struct image_job *j, struct map_pos p)
+{
+    struct map_block *k = j->blocks[p.b];
+    j->totals[status_index(k->r[p.i].status)] -= k->r[p.i].count;
+    memmove(&k->r[p.i], &k->r[p.i + 1], (k->n - p.i - 1) * sizeof *k->r);
+    k->n--;
+    j->count--;
+    if (k->n == 0) {
+        kfree(k);
+        memmove(&j->blocks[p.b], &j->blocks[p.b + 1],
+                (j->block_count - p.b - 1) * sizeof *j->blocks);
+        j->block_count--;
+    }
+}
+
+/* The whole source, one range of `status`. */
+static int map_start(struct image_job *j, char status)
+{
+    map_free(j);
+    return map_insert_after(j, (struct map_pos){ 0, 0 },
+                            (struct range){ 0, j->sectors, status });
+}
+
+/* A range after all the others (loading a map, in order). */
+static int map_append(struct image_job *j, struct range r)
+{
+    if (j->block_count == 0)
+        return map_insert_after(j, (struct map_pos){ 0, 0 }, r);
+    struct map_pos last = { j->block_count - 1, j->blocks[j->block_count - 1]->n - 1 };
+    return map_insert_after(j, last, r);
 }
 
 /* Make `at` the start of a range (it may be the end of the device). */
 static int map_split(struct image_job *j, uint64_t at)
 {
-    for (size_t i = 0; i < j->count; i++) {
-        struct range *r = &j->ranges[i];
-        if (r->start == at)
-            return 0;
-        if (r->start < at && at < r->start + r->count) {
-            int err = map_reserve(j, 1);
-            if (err < 0)
-                return err;
-            r = &j->ranges[i];
-            memmove(r + 2, r + 1, (j->count - i - 1) * sizeof *r);
-            r[1] = (struct range){ at, r->start + r->count - at, r->status };
-            r->count = at - r->start;
-            j->count++;
-            return 0;
-        }
-    }
-    return 0;                           /* the end of the device */
+    if (at >= j->sectors)
+        return 0;
+    struct map_pos p = map_find(j, at);
+    struct range *r = map_at(j, p);
+    if (r->start == at)
+        return 0;
+    struct range upper = { at, r->start + r->count - at, r->status };
+    r->count = at - r->start;
+    j->totals[status_index(upper.status)] -= upper.count;     /* counted again below */
+    return map_insert_after(j, p, upper);
 }
 
 /* Sectors start .. start+count-1 are now `status`. */
@@ -383,54 +578,83 @@ static int map_set(struct image_job *j, uint64_t start, uint64_t count, char sta
         err = map_split(j, start + count);
     if (err < 0)
         return err;
-    size_t a = 0;
-    while (j->ranges[a].start != start)
-        a++;
-    size_t b = a;
-    while (b < j->count && j->ranges[b].start < start + count)
-        b++;
-    j->ranges[a] = (struct range){ start, count, status };
-    memmove(&j->ranges[a + 1], &j->ranges[b], (j->count - b) * sizeof *j->ranges);
-    j->count -= b - a - 1;
-    /* Joined with the neighbours that say the same. */
-    if (a + 1 < j->count && j->ranges[a + 1].status == status) {
-        j->ranges[a].count += j->ranges[a + 1].count;
-        memmove(&j->ranges[a + 1], &j->ranges[a + 2], (j->count - a - 2) * sizeof *j->ranges);
-        j->count--;
+    /* The first range of the stretch takes it all; the others go. */
+    struct map_pos p = map_find(j, start);
+    struct range *r = map_at(j, p);
+    j->totals[status_index(r->status)] -= r->count;
+    r->count = count;
+    r->status = status;
+    j->totals[status_index(status)] += count;
+    for (;;) {
+        struct map_pos q = p;
+        if (!map_next(j, &q) || map_at(j, q)->start >= start + count)
+            break;
+        map_remove(j, q);                           /* p stays where it is */
     }
-    if (a > 0 && j->ranges[a - 1].status == status) {
-        j->ranges[a - 1].count += j->ranges[a].count;
-        memmove(&j->ranges[a], &j->ranges[a + 1], (j->count - a - 1) * sizeof *j->ranges);
-        j->count--;
+    /* Joined with the neighbours that say the same. */
+    struct map_pos q = p;
+    if (map_next(j, &q) && map_at(j, q)->status == status) {
+        uint64_t more = map_at(j, q)->count;
+        map_remove(j, q);
+        p = map_find(j, start);
+        map_at(j, p)->count += more;
+        j->totals[status_index(status)] += more;
+    }
+    q = p;
+    if (map_prev(j, &q) && map_at(j, q)->status == status) {
+        uint64_t more = map_at(j, p)->count;
+        map_remove(j, p);
+        q = map_find(j, start - 1);
+        map_at(j, q)->count += more;
+        j->totals[status_index(status)] += more;
     }
     return 0;
 }
 
 static uint64_t map_count(const struct image_job *j, char status)
 {
-    uint64_t n = 0;
-    for (size_t i = 0; i < j->count; i++)
-        if (j->ranges[i].status == status)
-            n += j->ranges[i].count;
-    return n;
+    return j->totals[status_index(status)];
 }
 
-/* Is all of start .. start+count-1 `status`? (The ranges are sorted: the
- * first one that reaches `start` is found by halving.) */
-static bool map_all(const struct image_job *j, uint64_t start, uint64_t count, char status)
+/* Not finished yet: not tried, not trimmed, not scraped. */
+static uint64_t map_unfinished(const struct image_job *j)
 {
-    size_t low = 0, high = j->count;
-    while (low < high) {
-        size_t mid = low + (high - low) / 2;
-        if (j->ranges[mid].start + j->ranges[mid].count <= start)
-            low = mid + 1;
-        else
-            high = mid;
-    }
-    for (size_t i = low; i < j->count && j->ranges[i].start < start + count; i++)
-        if (j->ranges[i].status != status)
+    return map_count(j, '?') + map_count(j, '*') + map_count(j, '/');
+}
+
+/* Is all of start .. start+count-1 `status`? */
+static bool map_all(struct image_job *j, uint64_t start, uint64_t count, char status)
+{
+    if (count == 0 || start >= j->sectors)
+        return true;
+    struct map_pos p = map_find(j, start);
+    do {
+        const struct range *r = map_at(j, p);
+        if (r->start >= start + count)
+            break;
+        if (r->status != status)
             return false;
+    } while (map_next(j, &p));
     return true;
+}
+
+/* The first range of `status` at or after sector `from` (clipped to start
+ * there): true and the range, or false. */
+static bool map_next_with(struct image_job *j, uint64_t from, char status, uint64_t *start,
+                          uint64_t *count)
+{
+    if (from >= j->sectors)
+        return false;
+    struct map_pos p = map_find(j, from);
+    do {
+        const struct range *r = map_at(j, p);
+        if (r->status == status) {
+            *start = r->start > from ? r->start : from;
+            *count = r->start + r->count - *start;
+            return true;
+        }
+    } while (map_next(j, &p));
+    return false;
 }
 
 static bool hex_number(const char **p, uint64_t *out)
@@ -457,32 +681,99 @@ static bool hex_number(const char **p, uint64_t *out)
     return digits > 0;
 }
 
+/*
+ * A text file read line by line, in pieces (no limit on its size: a map
+ * of half a million ranges is read as easily as one of three). A line
+ * longer than LINE_MAX is damage: -EINVAL.
+ */
+#define LINE_MAX     512
+#define READ_PIECE   (64u * 1024)
+
+struct line_reader {
+    struct vfs_file *f;
+    char    *buffer;                    /* READ_PIECE + LINE_MAX + 1        */
+    size_t   have, at;
+    uint64_t offset;
+    bool     end;
+};
+
+static int lines_open(struct line_reader *lr, const char *path)
+{
+    memset(lr, 0, sizeof *lr);
+    lr->buffer = kmalloc(READ_PIECE + LINE_MAX + 1);
+    if (lr->buffer == NULL)
+        return -ENOMEM;
+    int err = vfs_open(path, FILE_READ, &lr->f);
+    if (err < 0) {
+        kfree(lr->buffer);
+        lr->buffer = NULL;
+    }
+    return err;
+}
+
+static void lines_close(struct line_reader *lr)
+{
+    if (lr->f != NULL)
+        vfs_close(lr->f);
+    kfree(lr->buffer);
+}
+
+/* The next line (its '\n' taken away) in *line: 1, 0 at the end, or an
+ * error. The line lives until the next call. */
+static int lines_next(struct line_reader *lr, char **line)
+{
+    for (;;) {
+        char *start = lr->buffer + lr->at;
+        char *nl = memchr(start, '\n', lr->have - lr->at);
+        if (nl != NULL) {
+            *nl = '\0';
+            *line = start;
+            lr->at = (size_t)(nl - lr->buffer) + 1;
+            return 1;
+        }
+        size_t rest = lr->have - lr->at;
+        if (lr->end) {
+            if (rest == 0)
+                return 0;
+            start[rest] = '\0';                     /* the last line, without '\n' */
+            *line = start;
+            lr->at = lr->have;
+            return 1;
+        }
+        if (rest > LINE_MAX)
+            return -EINVAL;
+        memmove(lr->buffer, start, rest);
+        lr->have = rest;
+        lr->at = 0;
+        long n = vfs_pread(lr->f, lr->offset, lr->buffer + rest, READ_PIECE);
+        if (n < 0)
+            return (int)n;
+        lr->offset += (uint64_t)n;
+        lr->have += (size_t)n;
+        lr->end = n == 0;
+    }
+}
+
 /* Read FILE.map (or the FILE.map.new a crash left): 0, or why not. Its
- * source line goes to j->map_id. */
+ * source line goes to j->map_id. Every ddrescue status is kept as it is:
+ * '?' not tried, '*' not trimmed, '/' not scraped, '-' bad, '+' copied
+ * (audit 13: '*' and '/' were read as '-', and a ddrescue run continued
+ * here then lost its phases). */
 static int map_load(struct image_job *j)
 {
-    void *data;
-    size_t size;
-    int err = vfs_read_whole(j->map_path, MAP_MAX, &data, &size);
+    struct line_reader lr;
+    int err = lines_open(&lr, j->map_path);
     if (err == -ENOENT)
-        err = vfs_read_whole(j->map_new, MAP_MAX, &data, &size);
+        err = lines_open(&lr, j->map_new);
     if (err < 0)
         return err;
-    char *text = krealloc(data, size + 1);
-    if (text == NULL) {
-        kfree(data);
-        return -ENOMEM;
-    }
-    text[size] = '\0';
-    j->count = 0;
+    map_free(j);
     memset(&j->map_id, 0, sizeof j->map_id);
     bool status_line = true;            /* ddrescue's "current_pos" line first */
     uint64_t next = 0;
-    err = 0;
-    for (char *line = text; err == 0 && line != NULL && *line != '\0';) {
-        char *end = strchr(line, '\n');
-        if (end != NULL)
-            *end = '\0';
+    char *line;
+    int got;
+    while (err == 0 && (got = lines_next(&lr, &line)) == 1) {
         const char *p = line;
         while (*p == ' ' || *p == '\t' || *p == '\r')
             p++;
@@ -499,86 +790,144 @@ static int map_load(struct image_job *j)
             } else {
                 while (*p == ' ' || *p == '\t')
                     p++;
-                char status = *p == '+' ? '+' : *p == '?' ? '?' :
-                              *p == '-' || *p == '*' || *p == '/' ? '-' : 0;
+                char status = *p != '\0' && strchr(statuses, *p) != NULL ? *p : 0;
                 if (status == 0 || pos != next || pos % SECTOR_SIZE ||
                     length % SECTOR_SIZE || length == 0 || length / SECTOR_SIZE > j->sectors ||
                     pos / SECTOR_SIZE > j->sectors - length / SECTOR_SIZE)
                     err = -EINVAL;
-                else if ((err = map_reserve(j, 1)) == 0)
-                    j->ranges[j->count++] = (struct range){ pos / SECTOR_SIZE,
-                                                            length / SECTOR_SIZE, status };
+                else
+                    err = map_append(j, (struct range){ pos / SECTOR_SIZE,
+                                                        length / SECTOR_SIZE, status });
                 next = pos + length;
             }
         }
-        line = end != NULL ? end + 1 : NULL;
     }
-    kfree(text);
+    if (err == 0 && got < 0)
+        err = got;
+    lines_close(&lr);
     if (err == 0 && next != j->sectors * SECTOR_SIZE)
         err = -EINVAL;                  /* not this device's size */
+    if (err < 0)
+        map_free(j);
     return err;
 }
 
-/* Write `text` (written by `fill`, in pieces) whole to NEW, onto the disk,
- * then put it in place of PATH. */
-static int save_replacing(const char *path, const char *new_path, const char *text, size_t used)
-{
+/*
+ * A text file written in pieces to NEW, onto the disk, then put in place
+ * of PATH by the file system's atomic replace (docs/SAFE_SAVING.md: after
+ * a power cut PATH is the old text or the new one). The text is never
+ * whole in memory: a map of many ranges costs a small buffer, not an
+ * allocation of all of it every 30 s that could end the run (audit 13).
+ */
+struct text_writer {
     struct vfs_file *f;
-    int err = vfs_open(new_path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
-    if (err == 0) {
-        long n = vfs_write(f, text, used);
-        vfs_close(f);
-        err = n == (long)used ? vfs_sync_path(new_path) : n < 0 ? (int)n : -ENOSPC;
+    char  *buffer;
+    size_t used;
+    int    err;
+};
+
+#define WRITE_PIECE (16u * 1024)
+
+static void text_put(struct text_writer *w, const char *format, ...)
+    KPRINTF_FORMAT(2, 3);
+
+static void text_flush(struct text_writer *w)
+{
+    if (w->err == 0 && w->used > 0) {
+        long n = vfs_write(w->f, w->buffer, w->used);
+        if (n != (long)w->used)
+            w->err = n < 0 ? (int)n : -ENOSPC;
     }
-    if (err == 0) {
-        struct file_info info;
-        /* (The deletion on the disk before the rename: FAT frees the
-         * clusters in a sector written before the directory's.) */
-        if (vfs_stat(path, &info) == 0 && (err = vfs_unlink(path)) == 0)
-            vfs_sync_path(new_path);
-        if (err == 0)
-            err = vfs_rename(new_path, path);
+    w->used = 0;
+}
+
+static void text_put(struct text_writer *w, const char *format, ...)
+{
+    if (w->err != 0)
+        return;
+    if (WRITE_PIECE - w->used < LINE_MAX)
+        text_flush(w);
+    va_list args;
+    va_start(args, format);
+    size_t n = kvsnprintf(w->buffer + w->used, WRITE_PIECE - w->used, format, args);
+    va_end(args);
+    if (n >= WRITE_PIECE - w->used)
+        w->err = -EINVAL;               /* a line longer than LINE_MAX: a bug */
+    else
+        w->used += n;
+}
+
+static int text_begin(struct text_writer *w, const char *new_path)
+{
+    memset(w, 0, sizeof *w);
+    w->buffer = kmalloc(WRITE_PIECE);
+    if (w->buffer == NULL)
+        return -ENOMEM;
+    int err = vfs_open(new_path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &w->f);
+    if (err < 0) {
+        kfree(w->buffer);
+        w->buffer = NULL;
     }
     return err;
 }
 
-/* FILE.map, written whole to FILE.map.new, then put in place. The data it
- * calls copied must be on the disk first: the caller syncs FILE before. */
+static int text_end(struct text_writer *w, const char *path, const char *new_path)
+{
+    text_flush(w);
+    int err = w->err;
+    if (err == 0)
+        err = vfs_file_sync(w->f);
+    vfs_close(w->f);
+    kfree(w->buffer);
+    if (err == 0)
+        err = vfs_replace(new_path, path);
+    return err;
+}
+
+/* The first range of the earliest unfinished phase: ddrescue's
+ * current_pos and current_status. */
+static void map_current(struct image_job *j, uint64_t *pos, char *status)
+{
+    for (const char *s = "?*/"; *s != '\0'; s++) {
+        uint64_t start, count;
+        if (map_count(j, *s) > 0 && map_next_with(j, 0, *s, &start, &count)) {
+            *pos = start;
+            *status = *s;
+            return;
+        }
+    }
+    *pos = 0;
+    *status = '+';
+}
+
+/* FILE.map, written to FILE.map.new, then put in place. The data it calls
+ * copied must be on the disk first: the caller syncs FILE before. */
 static int map_save(struct image_job *j)
 {
-    size_t room = 1024 + j->count * 48;
-    char *text = kmalloc(room);
-    if (text == NULL)
-        return -ENOMEM;
-    bool finished = map_count(j, '?') == 0;
-    uint64_t pos = 0;
-    for (size_t i = 0; i < j->count && !finished; i++)
-        if (j->ranges[i].status == '?') {
-            pos = j->ranges[i].start;
-            break;
+    struct text_writer w;
+    int err = text_begin(&w, j->map_new);
+    if (err < 0)
+        return err;
+    uint64_t pos;
+    char status;
+    map_current(j, &pos, &status);
+    char id[LINE_MAX];
+    if (id_line(&j->id, id, sizeof id) >= sizeof id)
+        w.err = -EINVAL;
+    text_put(&w, "# Mapfile. Created by Kovalen's image command\n"
+                 "# Device: %s, %lu sectors of 512 bytes\n", j->device, (unsigned long)j->sectors);
+    text_put(&w, "%s", id);
+    text_put(&w, "# current_pos  current_status  current_pass\n"
+                 "0x%08lX     %c               1\n"
+                 "#      pos        size  status\n",
+             (unsigned long)(pos * SECTOR_SIZE), status);
+    for (size_t b = 0; b < j->block_count && w.err == 0; b++)
+        for (size_t i = 0; i < j->blocks[b]->n; i++) {
+            const struct range *r = &j->blocks[b]->r[i];
+            text_put(&w, "0x%08lX  0x%08lX  %c\n", (unsigned long)(r->start * SECTOR_SIZE),
+                     (unsigned long)(r->count * SECTOR_SIZE), r->status);
         }
-    size_t used = ksnprintf(text, room,
-                            "# Mapfile. Created by Kovalen's image command\n"
-                            "# Device: %s, %lu sectors of 512 bytes\n",
-                            j->device, (unsigned long)j->sectors);
-    /* Each part only while there is room (a cut-off text is never
-     * saved): room - used never wraps around. */
-    if (used < room)
-        used += id_line(&j->id, text + used, room - used);
-    if (used < room)
-        used += ksnprintf(text + used, room - used,
-                          "# current_pos  current_status  current_pass\n"
-                          "0x%08lX     %c               1\n"
-                          "#      pos        size  status\n",
-                          (unsigned long)(pos * SECTOR_SIZE), finished ? '+' : '?');
-    for (size_t i = 0; i < j->count && used < room; i++)
-        used += ksnprintf(text + used, room - used, "0x%08lX  0x%08lX  %c\n",
-                          (unsigned long)(j->ranges[i].start * SECTOR_SIZE),
-                          (unsigned long)(j->ranges[i].count * SECTOR_SIZE),
-                          j->ranges[i].status);
-    int err = used < room ? save_replacing(j->map_path, j->map_new, text, used) : -ENOMEM;
-    kfree(text);
-    return err;
+    return text_end(&w, j->map_path, j->map_new);
 }
 
 /* ------------------------------------------------------------ the sums -- */
@@ -617,83 +966,78 @@ static uint64_t verified_sectors(const struct image_job *j)
     return n;
 }
 
+/* FILE.sums, written in pieces to FILE.sums.new and put in place. */
 static int sums_save(struct image_job *j)
 {
     sums_prune(j);
     if (!j->sums_dirty)
         return 0;
-    size_t room = 256 + j->sum_count * (40 + SHA256_SIZE * 2);
-    char *text = kmalloc(room);
-    if (text == NULL)
-        return -ENOMEM;
-    size_t used = ksnprintf(text, room,
-                            "# SHA-256 of ranges of the image, as read from %s and read back "
-                            "from the image\n#      pos        size  sha256\n", j->device);
+    struct text_writer w;
+    int err = text_begin(&w, j->sums_new);
+    if (err < 0)
+        return err;
+    text_put(&w, "# SHA-256 of ranges of the image, as read from %s and read back "
+                 "from the image\n#      pos        size  sha256\n", j->device);
     char hex[SHA256_SIZE * 2 + 1];
-    for (size_t i = 0; i < j->sum_count && used < room; i++) {
+    for (size_t i = 0; i < j->sum_count && w.err == 0; i++) {
         hex_text(j->sums[i].digest, SHA256_SIZE, hex);
-        used += ksnprintf(text + used, room - used, "0x%08lX  0x%08lX  %s\n",
-                          (unsigned long)(j->sums[i].start * SECTOR_SIZE),
-                          (unsigned long)(j->sums[i].count * SECTOR_SIZE), hex);
+        text_put(&w, "0x%08lX  0x%08lX  %s\n", (unsigned long)(j->sums[i].start * SECTOR_SIZE),
+                 (unsigned long)(j->sums[i].count * SECTOR_SIZE), hex);
     }
-    int err = used < room ? save_replacing(j->sums_path, j->sums_new, text, used) : -ENOMEM;
-    kfree(text);
+    err = text_end(&w, j->sums_path, j->sums_new);
     if (err == 0)
         j->sums_dirty = false;
     return err;
 }
 
-/* FILE.sums, for --resume: lines it doesn't understand are counted. */
+/* FILE.sums, for --resume: lines it doesn't understand are counted. More
+ * lines than the image has chunks (twice over) are damage too: counted,
+ * not kept (a hostile file can't make it take all memory). */
 static int sums_load(struct image_job *j)
 {
-    void *data;
-    size_t size;
-    int err = vfs_read_whole(j->sums_path, SUMS_MAX, &data, &size);
+    struct line_reader lr;
+    int err = lines_open(&lr, j->sums_path);
     if (err == -ENOENT)
-        err = vfs_read_whole(j->sums_new, SUMS_MAX, &data, &size);
+        err = lines_open(&lr, j->sums_new);
     if (err == -ENOENT)
         return 0;
     if (err < 0)
         return err;
-    char *text = krealloc(data, size + 1);
-    if (text == NULL) {
-        kfree(data);
-        return -ENOMEM;
-    }
-    text[size] = '\0';
-    for (char *line = text; err == 0 && line != NULL && *line != '\0';) {
-        char *end = strchr(line, '\n');
-        if (end != NULL)
-            *end = '\0';
+    size_t most = 2 * (size_t)(j->sectors / j->chunk + 1);
+    char *line;
+    int got;
+    while (err == 0 && (got = lines_next(&lr, &line)) == 1) {
         const char *p = line;
-        if (*p != '#' && *p != '\0') {
-            uint64_t pos, length;
-            struct sum s;
-            bool ok = hex_number(&p, &pos) && hex_number(&p, &length) && pos % SECTOR_SIZE == 0 &&
-                      length % SECTOR_SIZE == 0 && length > 0 &&
-                      pos / SECTOR_SIZE + length / SECTOR_SIZE <= j->sectors;
-            while (ok && (*p == ' ' || *p == '\t'))
-                p++;
-            for (size_t i = 0; ok && i < SHA256_SIZE; i++) {
-                int hi = p[0] >= '0' && p[0] <= '9' ? p[0] - '0' : p[0] >= 'a' && p[0] <= 'f' ?
-                         p[0] - 'a' + 10 : -1;
-                int lo = p[1] >= '0' && p[1] <= '9' ? p[1] - '0' : p[1] >= 'a' && p[1] <= 'f' ?
-                         p[1] - 'a' + 10 : -1;
-                ok = hi >= 0 && lo >= 0;
-                s.digest[i] = (uint8_t)(hi * 16 + lo);
-                p += 2;
-            }
-            if (ok) {
-                s.start = pos / SECTOR_SIZE;
-                s.count = length / SECTOR_SIZE;
-                err = sums_add(&j->sums, &j->sum_count, &j->sum_capacity, &s);
-            } else {
-                j->damaged_sums++;
-            }
+        if (*p == '#' || *p == '\0')
+            continue;
+        uint64_t pos, length;
+        struct sum s;
+        bool ok = j->sum_count < most && hex_number(&p, &pos) && hex_number(&p, &length) &&
+                  pos % SECTOR_SIZE == 0 && length % SECTOR_SIZE == 0 && length > 0 &&
+                  pos / SECTOR_SIZE <= j->sectors &&
+                  length / SECTOR_SIZE <= j->sectors - pos / SECTOR_SIZE;
+        while (ok && (*p == ' ' || *p == '\t'))
+            p++;
+        for (size_t i = 0; ok && i < SHA256_SIZE; i++) {
+            int hi = p[0] >= '0' && p[0] <= '9' ? p[0] - '0' : p[0] >= 'a' && p[0] <= 'f' ?
+                     p[0] - 'a' + 10 : -1;
+            int lo = hi < 0 ? -1 : p[1] >= '0' && p[1] <= '9' ? p[1] - '0' :
+                     p[1] >= 'a' && p[1] <= 'f' ? p[1] - 'a' + 10 : -1;
+            ok = hi >= 0 && lo >= 0;
+            s.digest[i] = (uint8_t)(hi * 16 + lo);
+            p += 2;
         }
-        line = end != NULL ? end + 1 : NULL;
+        if (ok) {
+            s.start = pos / SECTOR_SIZE;
+            s.count = length / SECTOR_SIZE;
+            err = sums_add(&j->sums, &j->sum_count, &j->sum_capacity, &s);
+        } else {
+            j->damaged_sums++;
+        }
     }
-    kfree(text);
+    if (err == 0 && got < 0)
+        err = got;
+    lines_close(&lr);
     return err;
 }
 
@@ -824,9 +1168,117 @@ static bool interrupted(struct image_job *j)
 {
     if (!j->stopped && shell_break_pressed(j->mark))
         j->stopped = true;
-    if (j->src->unregistered || disk_of(j->src)->detached)
+    if (j->src->unregistered || block_physical_disk(j->src)->detached)
         j->gone = true;
     return j->stopped || j->fatal != 0 || j->gone;
+}
+
+/*
+ * THE READER. A dying disk's read can hang for as long as its driver's
+ * time-outs and resets allow (tens of seconds, more for a USB bridge).
+ * Each read of the source is made by a kernel thread of the run's own,
+ * while the console waits for it in steps of READ_WAIT_MS, looking at
+ * Ctrl+C (and the disk pulled out) in between: Ctrl+C stops the run at
+ * once, whatever the read does (audit 13). The read then left running
+ * finishes on its own - into the reader's own buffer, with its own
+ * reference to the device - and the reader frees itself after it. Never
+ * a write: block_read_uncached reads around the cache.
+ */
+#define READ_WAIT_MS 100
+
+struct reader {
+    struct semaphore go, done;
+    struct block_device *dev;           /* a reference of the reader's own  */
+    uint8_t *buffer;                    /* BIG sectors, the reader's own    */
+    uint64_t sector;
+    size_t   count;
+    int      result;
+    bool     quit;                      /* the run has ended (atomic)       */
+    int      refs;                      /* the run's and the thread's (atomic) */
+};
+
+static void reader_put(struct reader *r)
+{
+    if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) != 0)
+        return;
+    block_put(r->dev);
+    kfree(r->buffer);
+    kfree(r);
+}
+
+static int reader_main(void *argument)
+{
+    struct reader *r = argument;
+    for (;;) {
+        semaphore_down(&r->go);
+        if (__atomic_load_n(&r->quit, __ATOMIC_ACQUIRE))
+            break;
+        r->result = block_read_uncached(r->dev, r->sector, r->count, r->buffer);
+        semaphore_up(&r->done);
+    }
+    reader_put(r);
+    return 0;
+}
+
+static int reader_start(struct image_job *j)
+{
+    struct reader *r = kzalloc(sizeof *r);
+    uint8_t *buffer = kmalloc(BIG * SECTOR_SIZE);
+    if (r == NULL || buffer == NULL) {
+        kfree(r);
+        kfree(buffer);
+        return -ENOMEM;
+    }
+    semaphore_init(&r->go, 0, "image reader go");
+    semaphore_init(&r->done, 0, "image reader done");
+    block_hold(j->src);
+    r->dev = j->src;
+    r->buffer = buffer;
+    r->refs = 2;
+    struct thread *t = thread_create("image reader", reader_main, r);
+    if (t == NULL) {
+        block_put(r->dev);
+        kfree(buffer);
+        kfree(r);
+        return -ENOMEM;
+    }
+    thread_detach(t);
+    j->reader = r;
+    return 0;
+}
+
+/* The run is done with the reader (a read may still be under way). */
+static void reader_stop(struct image_job *j)
+{
+    struct reader *r = j->reader;
+    if (r == NULL)
+        return;
+    j->reader = NULL;
+    __atomic_store_n(&r->quit, true, __ATOMIC_RELEASE);
+    semaphore_up(&r->go);
+    reader_put(r);
+}
+
+/* Sectors sector .. sector+count-1 of the source into j->buffer: 0, the
+ * read's error, or -EINTR (Ctrl+C, the source gone, while it was read:
+ * the run stops, the read is left to the reader). */
+static int source_read(struct image_job *j, uint64_t sector, uint64_t count)
+{
+    struct reader *r = j->reader;
+    if (r == NULL || interrupted(j))
+        return -EINTR;
+    r->sector = sector;
+    r->count = count;
+    semaphore_up(&r->go);
+    while (semaphore_down_timeout(&r->done, READ_WAIT_MS) != 0) {
+        if (interrupted(j)) {
+            reader_stop(j);
+            return -EINTR;
+        }
+    }
+    if (r->result == 0)
+        memcpy(j->buffer, r->buffer, count * SECTOR_SIZE);
+    return r->result;
 }
 
 static void progress(struct image_job *j, bool force)
@@ -835,16 +1287,21 @@ static void progress(struct image_job *j, bool force)
     if (!force && now - j->last_progress < PROGRESS_MS)
         return;
     j->last_progress = now;
-    char done[24], total[24], rate[24];
-    size_text(j->done * SECTOR_SIZE, done, sizeof done);
+    /* What is done comes from the map (never more than really changed). */
+    uint64_t left = map_unfinished(j), done = j->retried;
+    done += j->unfinished_at_start > left ? j->unfinished_at_start - left : 0;
+    if (done > j->todo)
+        done = j->todo;
+    char done_text[24], total[24], rate[24];
+    size_text(done * SECTOR_SIZE, done_text, sizeof done_text);
     size_text(j->todo * SECTOR_SIZE, total, sizeof total);
     uint64_t ms = now - j->started;
-    uint64_t per_second = ms > 0 ? j->done * SECTOR_SIZE * 1000 / ms : 0;
+    uint64_t per_second = ms > 0 ? done * SECTOR_SIZE * 1000 / ms : 0;
     size_text(per_second, rate, sizeof rate);
-    unsigned percent = j->todo > 0 ? (unsigned)(j->done * 100 / j->todo) : 100;
+    unsigned percent = j->todo > 0 ? (unsigned)(done * 100 / j->todo) : 100;
     char eta[32] = "";
-    if (per_second > 0 && j->done < j->todo) {
-        uint64_t s = (j->todo - j->done) * SECTOR_SIZE / per_second;
+    if (per_second > 0 && done < j->todo) {
+        uint64_t s = (j->todo - done) * SECTOR_SIZE / per_second;
         if (s >= 3600)
             ksnprintf(eta, sizeof eta, "  %lu h %lu min left", (unsigned long)(s / 3600),
                       (unsigned long)(s % 3600 / 60));
@@ -852,9 +1309,8 @@ static void progress(struct image_job *j, bool force)
             ksnprintf(eta, sizeof eta, "  %lu min %lu s left", (unsigned long)(s / 60),
                       (unsigned long)(s % 60));
     }
-    uint64_t bad = map_count(j, '-');
-    kprintf("  %3u%%  %s of %s  %s/s%s  bad sectors: %lu\n", percent, done, total, rate, eta,
-            (unsigned long)bad);
+    kprintf("  %3u%%  %s of %s  %s/s%s  %s  bad sectors: %lu\n", percent, done_text, total, rate,
+            eta, j->phase, (unsigned long)map_count(j, '-'));
 }
 
 /* Put sectors into FILE (data, or NULL: zeros) at their place. */
@@ -879,18 +1335,31 @@ static void put(struct image_job *j, uint64_t sector, uint64_t count, const uint
         j->fatal = n < 0 ? (int)n : -ENOSPC;
 }
 
-static bool read_tries(struct image_job *j, uint64_t sector, uint64_t count, int attempts)
-{
-    for (int i = 0; i < attempts && !interrupted(j); i++)
-        if (block_read_uncached(j->src, sector, count, j->buffer) == 0)
-            return true;
-    return false;
-}
-
 static void record(struct image_job *j, uint64_t sector, uint64_t count, char status)
 {
     if (j->fatal == 0 && map_set(j, sector, count, status) < 0)
         j->fatal = -ENOMEM;
+}
+
+/* Read and keep: 0 and copied ('+'); or the read's error, nothing
+ * recorded (the caller says what the sectors are); -EINTR: stopped. */
+static int take(struct image_job *j, uint64_t sector, uint64_t count)
+{
+    int err = source_read(j, sector, count);
+    if (err == 0) {
+        put(j, sector, count, j->buffer);
+        record(j, sector, count, '+');
+    } else if (interrupted(j)) {
+        err = -EINTR;                   /* the disk went away: not bad sectors */
+    }
+    return err;
+}
+
+/* One sector that can't be read: zeros in FILE, '-' in the map. */
+static void bad(struct image_job *j, uint64_t sector)
+{
+    put(j, sector, 1, NULL);
+    record(j, sector, 1, '-');
 }
 
 /* Every so often: the image's data onto the disk, read back what is new,
@@ -912,75 +1381,189 @@ static void checkpoint(struct image_job *j, bool force)
         j->fatal = err;
 }
 
-/* The careful way, for what failed in a big read or was bad before: 4 KiB
- * blocks (aligned on the disk), then single sectors. A disk that went
- * away meanwhile is not taken for bad sectors: nothing is recorded. */
-static void rescue(struct image_job *j, uint64_t start, uint64_t count, int attempts)
+static void step_done(struct image_job *j)
+{
+    progress(j, false);
+    checkpoint(j, false);
+}
+
+/*
+ * THE ORDER, GNU ddrescue's (audit 13: what can be read easily is safe
+ * before the disk is worn on what can't):
+ *
+ *   1. Copying: big reads over what was not tried ('?'). A read that
+ *      fails marks its block not trimmed ('*') and the copy skips ahead:
+ *      BIG more after the first failure in a row, twice as much after
+ *      each further one (up to a hundredth of the source), the skipped
+ *      part left '?'. A good read starts the skipping afresh.
+ *   2. Sweeping: the same over what is still '?', without skipping.
+ *   3. Trimming: each '*' block read from both ends inwards, in 4 KiB
+ *      pieces (sector by sector inside a piece that fails), up to the
+ *      first sector that can't be read from each side - those are bad
+ *      ('-'); what is between is not scraped ('/').
+ *   4. Scraping: '/' in 4 KiB pieces, sector by sector where one fails.
+ *   5. --resume only: each bad sector read once more (retrying).
+ * Each read is tried once: a dying disk retries inside itself already,
+ * and each retry wears it; --resume is the explicit retry.
+ */
+static void copy_pass(struct image_job *j, bool skipping)
+{
+    uint64_t pos = 0, skip = 0, start, count;
+    uint64_t skip_max = j->sectors / 100 / BIG * BIG;
+    if (skip_max < BIG)
+        skip_max = BIG;
+    while (!interrupted(j) && map_next_with(j, pos, '?', &start, &count)) {
+        uint64_t n = BIG - (j->first_sector + start) % BIG;
+        if (n > count)
+            n = count;
+        int err = take(j, start, n);
+        if (err == -EINTR)
+            break;
+        pos = start + n;
+        if (err == 0) {
+            skip = 0;
+        } else {
+            record(j, start, n, '*');
+            if (skipping) {
+                skip = skip == 0 ? BIG : skip * 2 < skip_max ? skip * 2 : skip_max;
+                pos += skip;
+            }
+        }
+        step_done(j);
+    }
+}
+
+/* Sectors one by one, from `from` up (step +1) or down (-1), `n` of them:
+ * the first that can't be read is marked bad and ends it. Returns how
+ * many were read before it (n: none failed), or -1 when stopped. */
+static int64_t one_by_one(struct image_job *j, uint64_t from, uint64_t n, int step)
+{
+    for (uint64_t k = 0; k < n; k++) {
+        uint64_t s = step > 0 ? from + k : from - k;
+        int err = take(j, s, 1);
+        if (err == -EINTR)
+            return -1;
+        if (err != 0) {
+            bad(j, s);
+            return (int64_t)k;
+        }
+    }
+    return (int64_t)n;
+}
+
+/* One '*' block [start, end): trimmed (3. above). */
+static void trim(struct image_job *j, uint64_t start, uint64_t end)
+{
+    uint64_t front = start, back = end;
+    bool hit = false;
+    while (front < back && !hit && !interrupted(j)) {      /* from the front */
+        uint64_t n = PIECE - (j->first_sector + front) % PIECE;
+        if (n > back - front)
+            n = back - front;
+        int err = take(j, front, n);
+        if (err == -EINTR)
+            return;
+        if (err == 0) {
+            front += n;
+            continue;
+        }
+        int64_t read = one_by_one(j, front, n, 1);
+        if (read < 0)
+            return;
+        front += (uint64_t)read + ((uint64_t)read < n ? 1 : 0);
+        hit = (uint64_t)read < n;
+        step_done(j);
+    }
+    hit = false;
+    while (back > front && !hit && !interrupted(j)) {      /* from the back */
+        uint64_t n = (j->first_sector + back) % PIECE;
+        if (n == 0)
+            n = PIECE;
+        if (n > back - front)
+            n = back - front;
+        int err = take(j, back - n, n);
+        if (err == -EINTR)
+            return;
+        if (err == 0) {
+            back -= n;
+            continue;
+        }
+        int64_t read = one_by_one(j, back - 1, n, -1);
+        if (read < 0)
+            return;
+        back -= (uint64_t)read + ((uint64_t)read < n ? 1 : 0);
+        hit = (uint64_t)read < n;
+        step_done(j);
+    }
+    if (front < back && !interrupted(j))
+        record(j, front, back - front, '/');
+    step_done(j);
+}
+
+/* [start, start+count): 4 KiB pieces, sector by sector in one that fails,
+ * each sector that can't be read marked bad (4. and 5. above). */
+static void scrape(struct image_job *j, uint64_t start, uint64_t count, bool retrying)
 {
     uint64_t end = start + count;
     for (uint64_t pos = start; pos < end && !interrupted(j);) {
         uint64_t n = PIECE - (j->first_sector + pos) % PIECE;
         if (n > end - pos)
             n = end - pos;
-        if (read_tries(j, pos, n, attempts)) {
-            put(j, pos, n, j->buffer);
-            record(j, pos, n, '+');
-        } else {
-            for (uint64_t s = pos; s < pos + n && !interrupted(j); s++) {
-                bool ok = n > 1 && read_tries(j, s, 1, attempts);
-                if (interrupted(j))
-                    break;
-                put(j, s, 1, ok ? j->buffer : NULL);
-                record(j, s, 1, ok ? '+' : '-');
-            }
+        int err = take(j, pos, n);
+        if (err == -EINTR)
+            return;
+        for (uint64_t s = pos; err != 0 && s < pos + n; s++) {
+            int one = n > 1 ? take(j, s, 1) : err;
+            if (one == -EINTR)
+                return;
+            if (one != 0)
+                bad(j, s);
         }
-        j->done += n;
+        if (retrying)
+            j->retried += n;
         pos += n;
-        progress(j, false);
-        checkpoint(j, false);
+        step_done(j);
     }
 }
 
-/* A range not tried yet: big reads, the careful way where they fail. */
-static void copy(struct image_job *j, uint64_t start, uint64_t count)
+/* Every range of `status`, in order, through `work`. */
+static void each(struct image_job *j, char status, const char *phase,
+                 void (*work)(struct image_job *j, uint64_t start, uint64_t count))
 {
-    uint64_t end = start + count;
-    for (uint64_t pos = start; pos < end && !interrupted(j);) {
-        uint64_t n = BIG - (j->first_sector + pos) % BIG;
-        if (n > end - pos)
-            n = end - pos;
-        if (block_read_uncached(j->src, pos, n, j->buffer) == 0) {
-            put(j, pos, n, j->buffer);
-            record(j, pos, n, '+');
-            j->done += n;
-        } else if (!interrupted(j)) {
-            rescue(j, pos, n, ATTEMPTS);
-        }
-        pos += n;
-        progress(j, false);
-        checkpoint(j, false);
-    }
-}
-
-/* Every range of `status`, in order: copied ('?') or retried once ('-'). */
-static void pass(struct image_job *j, char status)
-{
-    uint64_t pos = 0;
-    while (pos < j->sectors && !interrupted(j)) {
-        /* The range at pos (the map changes as ranges are worked on, but
-         * only inside the range being worked on). */
-        size_t i = 0;
-        while (i + 1 < j->count && j->ranges[i].start + j->ranges[i].count <= pos)
-            i++;
-        uint64_t start = j->ranges[i].start, count = j->ranges[i].count;
-        if (j->ranges[i].status == status) {
-            if (status == '?')
-                copy(j, start, count);
-            else
-                rescue(j, start, count, 1);
-        }
+    j->phase = phase;
+    uint64_t pos = 0, start, count;
+    while (!interrupted(j) && map_next_with(j, pos, status, &start, &count)) {
+        work(j, start, count);
         pos = start + count;
     }
+}
+
+static void trim_range(struct image_job *j, uint64_t start, uint64_t count)
+{
+    trim(j, start, start + count);
+}
+
+static void scrape_range(struct image_job *j, uint64_t start, uint64_t count)
+{
+    scrape(j, start, count, false);
+}
+
+static void retry_range(struct image_job *j, uint64_t start, uint64_t count)
+{
+    scrape(j, start, count, true);
+}
+
+/* The whole order (above): what a run does. */
+static void rescue_all(struct image_job *j, bool resume)
+{
+    j->phase = "copying";
+    copy_pass(j, true);
+    j->phase = "sweeping";
+    copy_pass(j, false);
+    each(j, '*', "trimming", trim_range);
+    each(j, '/', "scraping", scrape_range);
+    if (resume)
+        each(j, '-', "retrying", retry_range);
 }
 
 /* ------------------------------------------------------- the command -- */
@@ -994,6 +1577,24 @@ static void usage(void)
             "                                    continue although the map can't show\n"
             "                                    that DEVICE is the disk it is a copy of\n"
             "  'disks' lists the devices. FILE.map lists what could not be read.\n");
+}
+
+/* Does the cache hold data for the source's physical disk, or for a device
+ * stacked on it (an encrypted volume), that the disk does not have yet?
+ * (Written back, it would be a write to the disk being rescued.) */
+static bool source_has_unwritten(struct block_device *src)
+{
+    struct block_device *disk = block_physical_disk(src);
+    if (block_has_unwritten(disk))
+        return true;
+    struct block_device *all[64];
+    size_t n = block_get_all(all, sizeof all / sizeof all[0]);
+    bool unwritten = false;
+    for (size_t i = 0; i < n && !unwritten; i++)
+        unwritten = all[i] != disk && all[i]->parent == NULL &&
+                    block_physical_disk(all[i]) == disk && block_has_unwritten(all[i]);
+    block_put_all(all, n);
+    return unwritten;
 }
 
 /* Everything that must be true before a byte is read. Prints why not. */
@@ -1025,13 +1626,14 @@ static bool checks_pass(struct image_job *j, bool resume, uint64_t *existing)
         goto out;
     }
     if (dst.device[0] != '\0') {
+        /* The physical disks: an encrypted volume is the disk under it. */
         struct block_device *d = block_get(dst.device);
-        bool same = d != NULL && disk_of(d) == disk_of(j->src);
+        bool same = d != NULL && block_physical_disk(d) == block_physical_disk(j->src);
         block_put(d);
         if (same) {
             kprintf("image: %s is on %s, the disk being copied: a disk being rescued is "
                     "never written. Copy onto another disk.\n", j->file,
-                    disk_of(j->src)->name);
+                    block_physical_disk(j->src)->name);
             goto out;
         }
     }
@@ -1104,22 +1706,17 @@ static bool resume_checks(struct image_job *j, bool force_source)
     return true;
 }
 
-/* What the map calls copied must be in FILE: past its end is copied again. */
+/* What the map calls copied must be in FILE: past its end is copied
+ * again. One walk from FILE's end (each '+' range past it, in order). */
 static int cover_check(struct image_job *j, uint64_t size)
 {
-    uint64_t have = size / SECTOR_SIZE;
-    for (size_t i = 0; i < j->count;) {
-        struct range r = j->ranges[i];
-        if (r.status != '+' || r.start + r.count <= have) {
-            i++;
-            continue;
-        }
-        uint64_t from = r.start > have ? r.start : have;
-        j->short_sectors += r.start + r.count - from;
-        int err = map_set(j, from, r.start + r.count - from, '?');
+    uint64_t pos = size / SECTOR_SIZE, start, count;
+    while (map_next_with(j, pos, '+', &start, &count)) {
+        j->short_sectors += count;
+        int err = map_set(j, start, count, '?');
         if (err < 0)
             return err;
-        i = 0;                          /* the list changed: look again */
+        pos = start + count;
     }
     return 0;
 }
@@ -1157,6 +1754,11 @@ static void say_how_it_ended(struct image_job *j, uint64_t bad, uint64_t left,
     if (left > 0) {
         size_text(left * SECTOR_SIZE, text, sizeof text);
         kprintf(", %s not copied yet", text);
+        uint64_t trim = map_count(j, '*') + map_count(j, '/');
+        if (trim > 0) {
+            size_text(trim * SECTOR_SIZE, part, sizeof part);
+            kprintf(" (%s of it in pieces that failed, to be trimmed or scraped)", part);
+        }
     }
     if (j->failed_verify > 0) {
         size_text(j->failed_verify * SECTOR_SIZE, text, sizeof text);
@@ -1241,6 +1843,7 @@ void cmd_image(const char *args)
         kprintf("image: out of memory\n");
         return;
     }
+    j->phase = "copying";
     j->file = kmalloc(FILE_PATH_MAX);
     j->map_path = kmalloc(FILE_PATH_MAX);
     j->map_new = kmalloc(FILE_PATH_MAX);
@@ -1289,8 +1892,8 @@ void cmd_image(const char *args)
         }
         if (!resume_checks(j, force_source))
             goto out;
-    } else if ((err = map_reserve(j, 1)) == 0) {
-        j->ranges[j->count++] = (struct range){ 0, j->sectors, '?' };
+    } else {
+        err = map_start(j, '?');
     }
     struct file_info map_info;
     if (!resume && (vfs_stat(j->map_path, &map_info) == 0 ||
@@ -1322,10 +1925,11 @@ void cmd_image(const char *args)
     }
 
     /* Ready. What it is, and what to know about it. */
-    char size[24];
+    char size[24], what[BLOCK_MODEL_MAX];
     size_text(j->sectors * SECTOR_SIZE, size, sizeof size);
-    kprintf("Copying %s (%s, %s) into %s\n", device, size,
-            j->src->parent ? j->src->partition_type : j->src->model, j->file);
+    strlcpy(what, j->src->parent ? j->src->partition_type : j->src->model, sizeof what);
+    tame(what);                         /* a USB device names its own model */
+    kprintf("Copying %s (%s, %s) into %s\n", device, size, what, j->file);
     if (storage_is_bitlocker(j->src))
         kprintf("  %s is BitLocker-protected: the image is a copy of the encrypted bytes and "
                 "stays encrypted.\n", device);
@@ -1336,7 +1940,11 @@ void cmd_image(const char *args)
         kprintf("  %s has no disk id or volume serial number, so the map can't show which "
                 "disk it is of:\n  continuing later takes 'image --resume --force-source'.\n",
                 device);
-    block_sync(j->src);                 /* what the cache holds, onto the disk first */
+    if (source_has_unwritten(j->src))
+        kprintf("  The cache holds data for %s that is not on it yet (it is mounted, or was):\n"
+                "  the image is the disk as it is, without that data - a disk being rescued\n"
+                "  is never written. Unmount it first for an image with it (that writes it).\n",
+                device);
     if (resume) {
         if (j->short_sectors > 0) {
             size_text(j->short_sectors * SECTOR_SIZE, size, sizeof size);
@@ -1352,10 +1960,14 @@ void cmd_image(const char *args)
                     j->sums_path);
         }
         char bad[24];
-        size_text(map_count(j, '?') * SECTOR_SIZE, size, sizeof size);
+        size_text(map_unfinished(j) * SECTOR_SIZE, size, sizeof size);
         size_text(map_count(j, '-') * SECTOR_SIZE, bad, sizeof bad);
         kprintf("  Continuing: %s not copied yet, %s unreadable before (tried once more).\n",
                 size, bad);
+    }
+    if ((err = reader_start(j)) < 0) {
+        kprintf("image: can't start reading %s: %s\n", device, error_name(err));
+        goto out;
     }
     err = vfs_open(j->file, resume ? FILE_WRITE : FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE,
                    &j->out);
@@ -1371,13 +1983,13 @@ void cmd_image(const char *args)
             typed);
     j->mark = shell_break_mark();
     j->started = j->last_progress = j->last_save = timer_uptime_ms();
-    j->todo = map_count(j, '?') + map_count(j, '-');
+    j->unfinished_at_start = map_unfinished(j);
+    j->todo = j->unfinished_at_start + (resume ? map_count(j, '-') : 0);
     j->hashing = !resume;
     sha256_init(&j->hash);
 
-    pass(j, '?');
-    if (resume)
-        pass(j, '-');
+    rescue_all(j, resume);
+    reader_stop(j);
     vfs_close(j->out);
     j->out = NULL;
     checkpoint(j, true);
@@ -1392,7 +2004,7 @@ void cmd_image(const char *args)
     progress(j, true);
 
     /* What happened. */
-    uint64_t bad = map_count(j, '-'), left = map_count(j, '?');
+    uint64_t bad = map_count(j, '-'), left = map_unfinished(j);
     const char *how;
     say_how_it_ended(j, bad, left, &how);
     if (!j->fatal && left == 0 && bad == 0 && j->hashing && j->hashed == j->sectors)
@@ -1403,10 +2015,11 @@ void cmd_image(const char *args)
                    (unsigned long)(j->sectors - bad - left), (unsigned long)verified_sectors(j),
                    (unsigned long)bad, (unsigned long)left);
 out:
+    reader_stop(j);
     if (j->out != NULL)
         vfs_close(j->out);
     block_put(j->src);
-    kfree(j->ranges);
+    map_free(j);
     kfree(j->pending);
     kfree(j->sums);
     kfree(j->buffer);
