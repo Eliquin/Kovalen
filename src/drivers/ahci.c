@@ -50,6 +50,24 @@
  * then STANDBY IMMEDIATE, so a hard disk parks its heads and a solid
  * state disk records a clean power-off instead of an emergency one.
  * Neither command writes the media.
+ *
+ * A DISK THAT IS GONE (K1051): pulled from a hot-swap or eSATA bay, its
+ * link dead, the controller off the bus (registers reading all ones), or
+ * the controller's DMA stopped by the IOMMU (K1050). Before K1051 nothing
+ * noticed: every read waited out its 10 s limit, twice, and shutdown's
+ * flush and standby each did too. Now:
+ *   - every command first checks the link (PxSSTS.DET = 3: a device is
+ *     there and the PHY is up), and the wait for a command checks it at
+ *     every wake (each millisecond), with the IOMMU's stop flag;
+ *   - a command that ends without a link, or fails, is followed by the
+ *     port's recovery (a COMRESET waits up to 1 s for the link); with no
+ *     link after it the port is GONE;
+ *   - a gone port refuses every command at once (-EIO to the block
+ *     layer, no retry), its block device is marked detached (so `recover`
+ *     and `image` tell a gone disk from bad sectors), the log and the
+ *     driver list say why, and shutdown skips its flush and standby.
+ * The disk stays registered (with its mounts): taking it off the list and
+ * finding a disk plugged in later (hot-plug proper) is K1054.
  */
 #include "security/random_seed.h"
 #include "drivers/ahci.h"
@@ -72,6 +90,7 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "drivers/power/power_activity.h"
+#include "drivers/iommu/iommu.h"
 #include "boot/boot_info.h"
 
 /* ---- global HBA registers ---- */
@@ -123,6 +142,10 @@
                         (1u << 26) | (1u << 24) | (1u << 23))
 #define IS_TFES        (1u << 30)       /* the disk reported an error  */
 
+#define SSTS_DET       0xFu             /* device detection            */
+#define DET_PRESENT    3u               /* a device, PHY communication up */
+#define ALL_ONES       0xFFFFFFFFu      /* off the bus                 */
+
 #define SIG_ATA        0x00000101u      /* a hard disk                 */
 #define SIG_ATAPI      0xEB140101u      /* a CD/DVD drive              */
 
@@ -167,6 +190,10 @@ struct ahci_port {
      * be working on the old command table), so every request fails fast
      * instead of hanging. */
     bool                    disabled;
+    /* Set once (atomically) when the disk is gone (see A DISK THAT IS
+     * GONE): every command is refused from then on. */
+    bool                    gone;
+    bool                    pretend;        /* the tests' (port_write)     */
 };
 
 struct ahci_controller {
@@ -182,6 +209,9 @@ struct ahci_controller {
      * it can be freed. */
     struct spinlock          ports_lock;
     struct ahci_port        *ports[32];
+    /* 0, or the enum iommu_stop_reason the IOMMU stopped its DMA for
+     * (atomic; ahci_iommu_stopped). */
+    int                      iommu_stop;
 };
 
 static int disk_counter;
@@ -210,7 +240,14 @@ static inline uint32_t port_read(struct ahci_port *p, uint32_t reg)
 }
 static inline void port_write(struct ahci_port *p, uint32_t reg, uint32_t value)
 {
-    *(volatile uint32_t *)(p->regs + reg) = value;
+    volatile uint32_t *at = (volatile uint32_t *)(p->regs + reg);
+    /* PxIS and PxSERR are write-1-to-clear. A pretend port's registers
+     * are plain RAM (the kernel tests): it clears them the same way. */
+    if (__builtin_expect(p->pretend, 0) && (reg == PORT_IS || reg == PORT_SERR)) {
+        *at &= ~value;
+        return;
+    }
+    *at = value;
 }
 
 /* Wait (sleeping 1 ms at a time) until (register & mask) == value. */
@@ -228,6 +265,35 @@ static bool wait_reg(volatile uint8_t *base, uint32_t reg, uint32_t mask, uint32
 }
 
 /* -------------------------------------------------------- port control -- */
+
+/* Is the disk there, with its link up? False also when the controller
+ * is off the bus (all ones). */
+static bool link_up(struct ahci_port *p)
+{
+    uint32_t ssts = port_read(p, PORT_SSTS);
+    return ssts != ALL_ONES && (ssts & SSTS_DET) == DET_PRESENT;
+}
+
+static bool iommu_stopped(struct ahci_port *p)
+{
+    return p->hba != NULL && __atomic_load_n(&p->hba->iommu_stop, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* The disk is gone (see A DISK THAT IS GONE): once, with the reason in
+ * the log and the driver list. Port lock held. */
+static void port_gone(struct ahci_port *p, const char *why)
+{
+    if (__atomic_exchange_n(&p->gone, true, __ATOMIC_ACQ_REL))
+        return;
+    p->device.detached = true;
+    klog_fail("%s: %s; the disk is no longer used", p->device.name, why);
+    if (p->hba != NULL && p->hba->pci != NULL) {
+        char where[16], text[96];
+        driver_pci_name(p->hba->pci, where);
+        ksnprintf(text, sizeof text, "%s (port %d) gone: %s", p->device.name, p->index, why);
+        driver_fail(DRIVER_AHCI, where, text);
+    }
+}
 
 static bool port_stop(struct ahci_port *p)
 {
@@ -345,8 +411,23 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
     uint8_t *table = p->memory + 2048;              /* 128-byte aligned     */
     phys_addr_t table_phys = p->memory_phys + 2048;
 
-    if (p->disabled)
-        return -EIO;
+    if (p->disabled || __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE))
+        return -ENODEV;
+    if (iommu_stopped(p)) {
+        port_gone(p, "the controller was stopped by the IOMMU");
+        return -ENODEV;
+    }
+    /* Still there? One register read, against a command's milliseconds.
+     * A link that is down gets one COMRESET (up to 1 s) to come back -
+     * the disk may have dropped it for a moment. */
+    if (!link_up(p)) {
+        if (port_read(p, PORT_SSTS) == ALL_ONES || !port_comreset(p)) {
+            port_gone(p, port_read(p, PORT_SSTS) == ALL_ONES
+                             ? "the controller is gone from the bus (its registers read all ones)"
+                             : "no link to the disk (removed, or its link died)");
+            return -ENODEV;
+        }
+    }
     /* The disk must be idle before a new command. */
     if (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ)) {
         port_recover(p);
@@ -420,6 +501,12 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
             result = -EIO;
             break;
         }
+        /* The link went down, or the IOMMU stopped the controller: no
+         * answer is coming - end the wait now, not at the limit. */
+        if (!link_up(p) || iommu_stopped(p)) {
+            result = -ENODEV;
+            break;
+        }
         if (timer_ticks() >= give_up) {
             result = -ETIMEDOUT;
             break;
@@ -433,15 +520,30 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
     if (result == 0 && (port_read(p, PORT_TFD) & TFD_ERR))
         result = -EIO;
     if (result < 0) {
+        /* Off the bus, or stopped by the IOMMU: nothing to recover. */
+        if (port_read(p, PORT_SSTS) == ALL_ONES) {
+            port_gone(p, "the controller is gone from the bus (its registers read all ones)");
+            return -ENODEV;
+        }
+        if (iommu_stopped(p)) {
+            port_gone(p, "the controller was stopped by the IOMMU");
+            return -ENODEV;
+        }
         if (result == -ETIMEDOUT)
             p->timeouts++;
         else
             p->errors++;
         klog_warn("%s: command 0x%x at sector %lu failed (%s, TFD 0x%x); "
                 "resetting the port", p->device.name, command, lba,
-                result == -ETIMEDOUT ? "timeout" : "disk error",
+                result == -ETIMEDOUT ? "timeout" : result == -ENODEV ? "the link went down"
+                                                                     : "disk error",
                 port_read(p, PORT_TFD));
         port_recover(p);
+        /* The recovery's COMRESET waited up to 1 s for the link. */
+        if (!link_up(p)) {
+            port_gone(p, "no link to the disk after a port reset (removed, or its link died)");
+            return -ENODEV;
+        }
         return -EIO;
     }
     return 0;
@@ -465,8 +567,8 @@ static int ahci_transfer(struct block_device *dev, uint64_t lba, size_t count,
         for (int attempt = 0; attempt < IO_ATTEMPTS; attempt++) {
             err = run_command(p, write ? ATA_WRITE_DMA_EXT : ATA_READ_DMA_EXT,
                               lba + done, (uint16_t)chunk, bytes, write);
-            if (err == 0)
-                break;
+            if (err == 0 || err == -ENODEV)
+                break;                      /* (gone: no second try) */
         }
         if (err == 0 && !write)
             memcpy((uint8_t *)read_buffer + done * SECTOR_SIZE, p->dma, bytes);
@@ -475,7 +577,9 @@ static int ahci_transfer(struct block_device *dev, uint64_t lba, size_t count,
         done += chunk;
     }
     mutex_unlock(&p->lock);
-    return err;
+    /* The block layer knows -EIO; that the disk is gone it reads in
+     * dev->detached. */
+    return err == -ENODEV ? -EIO : err;
 }
 
 static int ahci_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
@@ -501,7 +605,7 @@ static int ahci_flush(struct block_device *dev)
     mutex_lock(&p->lock);
     int err = run_command(p, ATA_FLUSH_CACHE_EXT, 0, 0, 0, false);
     mutex_unlock(&p->lock);
-    return err;
+    return err == -ENODEV ? -EIO : err;
 }
 
 /*
@@ -518,13 +622,21 @@ static int ahci_shutdown(struct block_device *dev)
 {
     struct ahci_port *p = dev->driver_data;
     mutex_lock(&p->lock);
+    if (__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) {
+        /* Nothing to flush or park: no time-outs at power-off. */
+        p->disabled = true;
+        kprintf("[warn] %s: the disk is gone; nothing to flush\n", dev->name);
+        return -EIO;
+    }
     int flushed = run_command(p, ATA_FLUSH_CACHE_EXT, 0, 0, 0, false);
-    int standby = run_command(p, ATA_STANDBY_IMMEDIATE, 0, 0, 0, false);
+    int standby = flushed == -ENODEV ? -ENODEV
+                                     : run_command(p, ATA_STANDBY_IMMEDIATE, 0, 0, 0, false);
     p->disabled = true;                     /* no more commands; lock kept */
     if (flushed < 0 || standby < 0)
         kprintf("[warn] %s: the disk did not confirm the power-off (%s)\n", dev->name,
                 flushed < 0 ? "cache flush" : "standby");
-    return flushed < 0 ? flushed : standby;
+    int err = flushed < 0 ? flushed : standby;
+    return err == -ENODEV ? -EIO : err;
 }
 
 static const struct block_ops ahci_ops = {
@@ -585,6 +697,91 @@ static void drop_port(struct ahci_controller *h, struct ahci_port *p)
         h->ports[p->index] = NULL;
     spin_unlock_irqrestore(&h->ports_lock, flags);
     release_port(p);
+    kfree(p);
+}
+
+/*
+ * The IOMMU stopped the controller's DMA (K1050; iommu.h STOPPED DEVICES):
+ * its thread, without its lock. Flag it and wake every port's waiter -
+ * their commands end at once (run_command sees the flag) and the ports
+ * are gone. Not the ports' locks: a command may hold one for 10 s.
+ */
+static void ahci_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                               void *context)
+{
+    struct ahci_controller *h = context;
+    __atomic_store_n(&h->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    uint64_t flags = spin_lock_irqsave(&h->ports_lock);
+    for (int i = 0; i < 32; i++) {
+        struct ahci_port *p = h->ports[i];
+        if (p == NULL)
+            continue;
+        spin_lock(&p->irq_lock);
+        wait_queue_wake_all(&p->waiters);
+        spin_unlock(&p->irq_lock);
+    }
+    spin_unlock_irqrestore(&h->ports_lock, flags);
+    iommu_report_stop(DRIVER_AHCI, pci, "AHCI", why);
+}
+
+/* ---- pretend ports, for the kernel tests (ahci.h) ---------------------- */
+
+struct block_device *ahci_test_fake_disk(volatile uint8_t *regs)
+{
+    struct ahci_controller *h = kzalloc(sizeof *h);
+    struct ahci_port *p = kzalloc(sizeof *p);
+    if (h == NULL || p == NULL) {
+        kfree(h);
+        kfree(p);
+        return NULL;
+    }
+    h->ports_lock = (struct spinlock)SPINLOCK_INIT("ahci ports");
+    h->irq = -1;
+    p->hba = h;
+    p->index = 0;
+    p->regs = regs;
+    p->pretend = true;
+    mutex_init(&p->lock, "ahci port");
+    p->irq_lock = (struct spinlock)SPINLOCK_INIT("ahci irq");
+    wait_queue_init(&p->waiters, "ahci");
+    p->memory = dma_alloc_coherent(NULL, PAGE_SIZE, 0, &p->memory_phys);
+    p->dma = dma_alloc_coherent(NULL, DMA_BYTES, 0, &p->dma_phys);
+    if (p->memory == NULL || p->dma == NULL) {
+        dma_free_coherent(p->memory, PAGE_SIZE);
+        dma_free_coherent(p->dma, DMA_BYTES);
+        kfree(p);
+        kfree(h);
+        return NULL;
+    }
+    h->ports[0] = p;
+    strlcpy(p->device.name, "sata-fake", sizeof p->device.name);
+    p->device.sectors = 2048;
+    p->device.ops = &ahci_ops;
+    p->device.driver_data = p;
+    p->device.read_only = false;            /* pretend hardware: writable */
+    return &p->device;
+}
+
+bool ahci_test_fake_gone(struct block_device *dev)
+{
+    struct ahci_port *p = dev->driver_data;
+    return __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE);
+}
+
+void ahci_test_fake_iommu_stop(struct block_device *dev)
+{
+    struct ahci_port *p = dev->driver_data;
+    ahci_iommu_stopped(NULL, IOMMU_STOP_QUARANTINE, p->hba);
+}
+
+void ahci_test_fake_free(struct block_device *dev)
+{
+    /* Pretend hardware never wrote the buffers; nothing holds the lock
+     * unless the test shut the disk down (then it is simply dropped). */
+    struct ahci_port *p = dev->driver_data;
+    dma_free_coherent(p->memory, PAGE_SIZE);
+    dma_free_coherent(p->dma, DMA_BYTES);
+    kfree(p->hba);
     kfree(p);
 }
 
@@ -789,6 +986,9 @@ static bool setup_controller(const struct pci_device *pci)
         return false;
     }
     hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_AE);
+    /* From here on h lives for good: told at once if the IOMMU stops the
+     * controller's DMA (K1050; -ENODEV: no IOMMU guards it). */
+    (void)iommu_on_stop(pci, ahci_iommu_stopped, h);
 
     uint32_t cap = hba_read(h, HBA_CAP);
     h->s64a = (cap & CAP_S64A) != 0;
