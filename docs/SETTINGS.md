@@ -25,6 +25,7 @@ category really has parts of its own.
 | Personalisation | `personalisation` | `appearance` |
 | - Wallpaper | `personalisation/wallpaper` | `wallpaper`, `background` |
 | - Panel | `personalisation/panel` | `panel`, `taskbar` |
+| - Desktop icons | `personalisation/desktop-icons` | `desktop-icons`, `icons`, `desktop` |
 | Apps | `apps` | |
 | - Startup apps | `apps/startup` | `startup`, `autostart`, `login-apps` |
 | - Default apps | `apps/defaults` | `defaults`, `default-apps`, `open-with` |
@@ -71,8 +72,11 @@ Privacy & Security.
   entries), Open Trash (Files), Empty Trash after a question (transferk
   jobs: journaled, with Transfers' progress; refused in a program run as
   administrator), and auto-delete after 1 hour, 24 hours, 7 days or 30
-  days (`[files] trash_auto_delete`, system domain) - carried out by
-  transferk itself (docs/TRANSFERS.md section 17).
+  days (`[files] trash_auto_delete`, system domain), empty when the
+  disk's free space is under 5, 10 or 20 per cent (`trash_when_low`)
+  and keep the Trash under 1, 5, 10 or 50 GB (`trash_max_size`), the
+  oldest items first (K895; all three off by default) - carried out by
+  transferk itself (docs/TRANSFERS.md sections 17 and 17a).
 - **Clipboard** (`clipboard`, person-only): what is on the clipboard now,
   Clear, and the history (abi/clipboard.h "THE HISTORY"): off unless
   turned on; 10/25/50/100 items plus up to 25 pinned; clear at log-out;
@@ -97,10 +101,73 @@ Privacy & Security.
   Details and in the desktop's About box; it is the account's (K898).
   **Software > Installed**: when Keep files set the stick up (the
   encrypted volume's creation time), else "Not recorded" (K899).
+- **Desktop icons** (`personalisation/desktop-icons`, 30 December 2026,
+  K1023): the icon size (small, medium, large, extra large: 32, 48, 64,
+  96 px, times the system scale), the corner the icons start from, the
+  distances from that corner's two edges (0-200 px; the panel is not
+  counted, the icons never go under it), the gaps between the columns
+  and the rows (0-100 px, the same between every two), Auto arrange or
+  placed by you, and Align icons to grid (placed icons snap to a cell,
+  or stay exactly where they are dropped); a preview of the screen with
+  the grid and "N columns, M rows", and Reset. Stored in the desktop
+  domain, `[desktop-icons]` (res/defaults/desktop.conf lists the keys
+  and the defaults: medium, top left, 10 px, no gaps, placed, aligned -
+  the grid of before). The desktop follows within two seconds; its
+  wallpaper menu's View has the size, both switches and "Icon layout..."
+  (this page). The size, corner, distances and gaps may be changed by an
+  agent, as the theme and accent may; Auto arrange, Align and Reset are
+  person-only (they move the icons the person placed), refused by kui
+  and again by the page. Rules: `user/include/desk_icons.h` (the grid's
+  maths, host check `make desk-icons-host-test`).
 - **The sidebar's sub-pages** (the owner's choice, 29 December 2026: D's
   bar with E's dots): an expanded section's sub-pages hang from a thin
   accent bar at the parent icon's centre line; each has a small dot
   (the accent when it is the page shown) and dimmer text, no icon.
+
+### The Applications launcher (30 December 2026, wip/start-menu; K1030-K1034)
+
+On the Panel page (`personalisation/panel`), before "Start again", two
+sections, every control person-only like the rest of the page (an agent
+reads them, its changes are refused with -EACCES; it reads the same
+values with `panel --json`, key `launcher`):
+
+- **Applications launcher**: a switch per toolbar button of the
+  launcher - Home folder, Search, Settings, Lock, Power - each with the
+  launcher's own icon (look/glyphs.c). Applied at once, also to an open
+  launcher. **The safe minimum (K1031):** Lock and Power can be hidden
+  only while the panel shows its own power menu; with that hidden they
+  stay in the launcher, and their switches show on and greyed with the
+  reason, so the person always has a visible way to lock and power off
+  (Super+L locks regardless).
+- **Launcher grid**: Columns (the most, 1-12), Spacing across (80-200
+  px, icon to icon), Spacing down (92-200 px), Margin (0-60 px, beside
+  the grid on both sides), and Reset to defaults (removes those four
+  keys; the buttons are left as they are). The window fits the grid
+  (K1033): as wide as its columns - fewer when there are fewer apps - and
+  as tall as the taller of the two views, up to the room the panel's
+  edge leaves; then the grid scrolls. The Pinned column and the header
+  keep their layout; the window stays where the panel opens it.
+  **Limit the height** (K1043): off by default (the window grows to
+  the screen as above); on, **Maximum height** (260-4000 px, starting
+  at 480) caps the window and the icons scroll inside it. One whole row
+  always shows, in a stack too (with larger row spacing the least is
+  higher). Reset to defaults takes the limit away too.
+
+The keys, in `desktop.conf` `[launcher]` (defaults in
+/res/defaults/desktop.conf, read by user/lib/launcher_prefs.c: unknown
+names skipped, numbers pulled into range, junk read as the default):
+
+| Key | Default | Range |
+|---|---|---|
+| `hidden_shortcuts` | empty | names from `home search settings lock power`, spaces or commas |
+| `columns` | 5 | 1-12 |
+| `column_spacing` | 110 | 80-200 |
+| `row_spacing` | 104 | 92-200 |
+| `margin` | 25 | 0-60 |
+| `max_height` | 0 (no limit) | 260-4000; 0 or less is no limit |
+
+These are desktop settings, not part of the app interface: nothing was
+added to src/abi/interface.
 
 A key is stable: `settings network/wifi` opens that page, the page shown
 last is remembered by key (`settings.conf`, `view.page`), and an agent
@@ -123,7 +190,9 @@ table. `struct page` (settingsapp.h):
   keys a container with `part_anchor_key(name)`;
 - `enter` (shown), `view` (describe it: kui re-runs it after every
   message and diffs, so a page never asks for a redraw), `update(id,
-  choice, msg)`, `tick` (once a second), `work` (one short background
+  choice, msg)` (`choice` is the byte the control's PMC(id, choice)
+  carries - a segment's index, 0 for PM(id); a switch's, slider's or
+  spin box's new value is `msg->value`, never `choice`: K1042), `tick` (once a second), `work` (one short background
   step; returns when to be called again), `leave` (close dialogs, wipe
   what was typed);
 - `person_only`: see below.
@@ -142,7 +211,21 @@ they all look alike and a change of look is made once. A dialog is a
   Wi-Fi's goes only into the kernel's call.
 - **Root's work** goes through the system's root dialog (`kui_ask_root`,
   rootwork.c): the person types root's password in the system's window,
-  never in Settings, and the page hears only the status.
+  never in Settings, and the page hears only the status. A page whose
+  changes are root's alone in the kernel (Firewall; Network's router
+  card) shows everything read-only to anyone else and offers "Open as
+  Administrator": `settings KEY` started as root by the root dialog
+  (`WM_ROOT_RUN_PROGRAM`, the kernel's list of root jobs; K418, K920).
+- **The firewall and the router** (K418, K920): Firewall shows the
+  allowed ports, the other rules of G7b's model (block, outgoing, app,
+  agent and timed rules, with their use and end; root may remove one),
+  strict mode, the scan guard's blocks (root may lift one) and "Why?",
+  the kernel's NET_FW_EXPLAIN answer for a question the person asks.
+  Adding block, outgoing, app and timed rules is still the `firewall`
+  command's (PLAN.md K1041). Network's router card trusts the router's
+  MAC on the network it is on (a pinned ARP entry, K807): asked once, in
+  a dialog showing the MAC; forgotten only by the person; refused claims
+  by another MAC shown, with what to do.
 - **Person-only pages.** Now that Settings is a kui app, an agent can
   read every page's meaning tree. The pages that widen what agents may
   do or weaken the computer's defences are the person's alone

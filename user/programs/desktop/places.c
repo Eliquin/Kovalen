@@ -32,6 +32,14 @@
  *   [icons]
  *   p1f0c9a3be4d27781 = "3,1,Holiday photos"
  *
+ * K1023: with "Align icons to grid" off (desk_icons.h), an icon put
+ * somewhere stays at that pixel; its entry is then "@X,Y,NAME", X and Y
+ * its logical offset from the start corner at 100 % scale (so the place
+ * mirrors with the start corner and keeps its look at another scale).
+ * A cell entry stands at that cell's pixel while the grid is off, and a
+ * free one snaps to its nearest cell while it is on. An older desktop
+ * reads a free entry as damaged and arranges that icon as in 2.
+ *
  * The key is "p" and a 64-bit FNV-1a hash of the name in hex (section
  * and key names may only hold letters, digits, '_', '-' and '.', file
  * names anything); the value is "COLUMN,ROW,NAME", and the name in it
@@ -70,7 +78,7 @@ size_t places_arrange(const struct place_want *want, size_t count, int32_t colum
     bool overflow = (long)count > cells;
     *more = overflow;
     for (size_t i = 0; i < count; i++)
-        out[i].column = out[i].row = -1;
+        out[i] = (struct icon_cell){ .column = -1, .row = -1 };
     bool *taken = calloc((size_t)cells, sizeof *taken);
     if (overflow && taken != NULL)
         taken[cells - 1] = true;        /* the "more" cell                  */
@@ -166,38 +174,10 @@ bool places_move(struct icon_cell *cells, size_t count, const bool *moving, size
         taken[cell_index(column, row, rows)] = true;
         cells[i].column = (int16_t)column;
         cells[i].row = (int16_t)row;
+        cells[i].free = false;          /* moved onto a cell               */
     }
     free(taken);
     return true;
-}
-
-void places_align(struct icon_cell *cells, size_t count, int32_t columns, int32_t rows)
-{
-    if (columns < 1 || rows < 1)
-        return;
-    /* The shown icons in reading order of their cells, then into the
-     * first cells in that order: the gaps close, the order stays. */
-    size_t *order = malloc((count + 1) * sizeof *order);
-    if (order == NULL)
-        return;
-    size_t n = 0;
-    for (size_t i = 0; i < count; i++)
-        if (cells[i].column >= 0)
-            order[n++] = i;
-    for (size_t a = 1; a < n; a++) {
-        size_t v = order[a], b = a;
-        long key = cell_index(cells[v].column, cells[v].row, rows);
-        while (b > 0 && cell_index(cells[order[b - 1]].column, cells[order[b - 1]].row, rows) > key) {
-            order[b] = order[b - 1];
-            b--;
-        }
-        order[b] = v;
-    }
-    for (size_t k = 0; k < n; k++) {
-        cells[order[k]].column = (int16_t)((long)k / rows);
-        cells[order[k]].row = (int16_t)((long)k % rows);
-    }
-    free(order);
 }
 
 /* ------------------------------------------------------ the saved places -- */
@@ -214,8 +194,8 @@ static void place_key(const char *name, char key[PLACE_KEY_SIZE])
     snprintf(key, PLACE_KEY_SIZE, "p%016llx", (unsigned long long)h);
 }
 
-/* A non-negative number up to PLACES_FAR, then `stop`. */
-static bool parse_part(const char **text, char stop, int32_t *out)
+/* A non-negative number up to `far`, then `stop`. */
+static bool parse_part(const char **text, char stop, int32_t *out, int32_t far)
 {
     const char *p = *text;
     int32_t n = 0;
@@ -223,7 +203,7 @@ static bool parse_part(const char **text, char stop, int32_t *out)
         return false;
     while (*p >= '0' && *p <= '9') {
         n = n * 10 + (*p++ - '0');
-        if (n > PLACES_FAR)
+        if (n > far)
             return false;
     }
     if (*p++ != stop)
@@ -233,21 +213,59 @@ static bool parse_part(const char **text, char stop, int32_t *out)
     return true;
 }
 
-/* "COLUMN,ROW,NAME": the cell, and where the name starts. */
-static const char *parse_place(const char *value, int32_t *column, int32_t *row)
+/* "COLUMN,ROW,NAME" (a cell) or "@X,Y,NAME" (K1023: a free place, each
+ * number up to DESK_FREE_FAR): the numbers, and where the name starts. */
+static const char *parse_place_any(const char *value, bool *is_free, int32_t *a, int32_t *b)
 {
-    if (value == NULL || !parse_part(&value, ',', column) || !parse_part(&value, ',', row))
+    if (value == NULL)
+        return NULL;
+    *is_free = value[0] == '@';
+    if (*is_free)
+        value++;
+    int32_t far = *is_free ? DESK_FREE_FAR : PLACES_FAR;
+    if (!parse_part(&value, ',', a, far) || !parse_part(&value, ',', b, far))
         return NULL;
     return value;
 }
 
+/* Either kind: the name, for pruning. */
+static const char *parse_place(const char *value, int32_t *a, int32_t *b)
+{
+    bool is_free;
+    return parse_place_any(value, &is_free, a, b);
+}
+
 bool places_get(struct settings *s, const char *name, int32_t *column, int32_t *row)
 {
+    struct place_want w;
+    places_want(s, name, &w);
+    if (!w.saved || w.free)
+        return false;
+    *column = w.column;
+    *row = w.row;
+    return true;
+}
+
+void places_want(struct settings *s, const char *name, struct place_want *want)
+{
+    *want = (struct place_want){ 0 };
     char key[PLACE_KEY_SIZE];
     place_key(name, key);
-    const char *saved = parse_place(settings_get_string(s, PLACES_SECTION, key, NULL), column,
-                                    row);
-    return saved != NULL && strcmp(saved, name) == 0;
+    bool is_free = false;
+    int32_t a = 0, b = 0;
+    const char *saved = parse_place_any(settings_get_string(s, PLACES_SECTION, key, NULL),
+                                        &is_free, &a, &b);
+    if (saved == NULL || strcmp(saved, name) != 0)
+        return;
+    want->saved = true;
+    want->free = is_free;
+    if (is_free) {
+        want->x = a;
+        want->y = b;
+    } else {
+        want->column = a;
+        want->row = b;
+    }
 }
 
 /* Every key in [icons], copied (they change as entries are set and
@@ -290,14 +308,16 @@ static bool key_known(const struct key_list *l, const char *key)
  * value with every byte escaped at worst, the newline. */
 static size_t entry_bytes(const char *name)
 {
-    return PLACE_KEY_SIZE + 3 + 2 + 8 + 2 * strlen(name) + 1;
+    return PLACE_KEY_SIZE + 3 + 2 + 14 + 2 * strlen(name) + 1;   /* "@32767,32767," */
 }
 
-static int set_place(struct settings *s, const char *key, const char *name, int32_t column,
-                     int32_t row)
+static int set_place(struct settings *s, const char *key, const char *name, bool is_free,
+                     int32_t a, int32_t b)
 {
-    char value[FILE_NAME_MAX + 16];
-    snprintf(value, sizeof value, "%d,%d,%s", (int)column, (int)row, name);
+    char value[FILE_NAME_MAX + 32];
+    if (is_free && (a < 0 || b < 0 || a > DESK_FREE_FAR || b > DESK_FREE_FAR))
+        return 0;                       /* can't be read back: not saved   */
+    snprintf(value, sizeof value, "%s%d,%d,%s", is_free ? "@" : "", (int)a, (int)b, name);
     const char *now = settings_get_string(s, PLACES_SECTION, key, NULL);
     if (now != NULL && strcmp(now, value) == 0)
         return 0;                       /* already so: no change to save  */
@@ -346,7 +366,8 @@ int places_store(struct settings *s, const char *const *names, const struct icon
             entries++;
             l.bytes += entry_bytes(names[i]);
         }
-        err = set_place(s, key, names[i], cells[i].column, cells[i].row);
+        err = cells[i].free ? set_place(s, key, names[i], true, cells[i].x, cells[i].y)
+                            : set_place(s, key, names[i], false, cells[i].column, cells[i].row);
         if (err == -E2BIG)
             err = 0;                    /* a line too long: not saved     */
     }
@@ -357,14 +378,18 @@ int places_store(struct settings *s, const char *const *names, const struct icon
 
 int places_rename(struct settings *s, const char *from, const char *to)
 {
-    int32_t column, row;
-    if (s == NULL || !places_get(s, from, &column, &row))
+    struct place_want w;
+    if (s == NULL)
+        return 0;
+    places_want(s, from, &w);
+    if (!w.saved)
         return 0;
     char key[PLACE_KEY_SIZE];
     place_key(from, key);
     settings_remove(s, PLACES_SECTION, key);
     place_key(to, key);
-    int err = set_place(s, key, to, column, row);
+    int err = w.free ? set_place(s, key, to, true, w.x, w.y)
+                     : set_place(s, key, to, false, w.column, w.row);
     int saved = settings_save(s);
     return err < 0 ? err : saved;
 }

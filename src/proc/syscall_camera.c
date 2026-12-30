@@ -184,6 +184,8 @@ static int64_t info_call(uint64_t out)
     } else {
         info.access = cam_access(who.uid, who.subject, &info.quiet_ms, info.rule,
                                  sizeof info.rule);
+        if (info.access == CAMERA_ACCESS_NOT_ASKED)
+            privacy_not_asked_rule(who.uid, info.rule, sizeof info.rule);
     }
     strlcpy(info.subject, who.subject, sizeof info.subject);
     return copy_to_user((void *)out, &info, sizeof info) < 0 ? -EFAULT : 0;
@@ -200,6 +202,11 @@ static int64_t ask_call(void)
     camera_state(&info);
     if (!(info.flags & CAMERA_PRESENT))
         return -ENODEV;
+    /* Nobody could see the question (K699, as the microphone's K663):
+     * refused now, not after CAMERA_ASK_WAIT_MS of waiting. */
+    int reach = privacy_question_can_ask(who.uid, NULL, 0);
+    if (reach < 0)
+        return reach;
     return cam_ask(who.uid, who.subject, who.pid, who.name);
 }
 

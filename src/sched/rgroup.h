@@ -17,7 +17,8 @@
  *  - a CPU CAP: in each RGROUP_PERIOD_NS, its threads together may run at
  *    most cap/1000 of the time of all processors (300 = 30 % of the
  *    machine). A group that used its share waits, in user mode, until the
- *    next period begins; its threads never stop inside the kernel (they
+ *    next period begins (what it ran past the share - up to a tick per
+ *    processor - is taken from the next period: rgroup.c, K387); its threads never stop inside the kernel (they
  *    hold no lock and finish what they do first). Everyone else runs as
  *    before. This is what keeps a background job - however low its
  *    priority - from keeping every processor busy, hot and drawing the

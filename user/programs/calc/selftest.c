@@ -359,6 +359,16 @@ static void test_history(void)
     calc_recall_history(&c, 99);    /* out of range: nothing happens */
     calc_recall_history(&c, -1);
     expect_text("recall out of range", "", "16", c.display);
+    /* calc_recall: a value and line kept elsewhere (KCalculator); not a
+     * finite value: nothing changes. history_serial counts additions. */
+    uint32_t serial = c.history_serial;
+    calc_recall(&c, 2.5, "1 + 1.5 =");
+    expect_text("recall a value", "", "2.5", c.display);
+    expect_text("recall its line", "", "1 + 1.5 =", c.expression);
+    calc_recall(&c, 1.0 / 0.0, "x =");
+    expect_text("recall infinity: nothing", "", "2.5", c.display);
+    type_keys(&c, "* 2 =");
+    expect_true("history serial", "one more", c.history_serial == serial + 1);
     for (int i = 0; i < 50; i++)
         type_keys(&c, "1 + 1 =");
     expect_true("history bounded", "", c.history_count == CALC_HISTORY_MAX);

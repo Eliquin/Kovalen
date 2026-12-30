@@ -70,6 +70,7 @@
 #include "settings.h"
 #include "system_prefs.h"
 #include "panel_items.h"
+#include "desk_icons.h"
 #include "clipboard.h"
 #include "app_catalog.h"
 #include "wm/cursor.h"
@@ -165,6 +166,7 @@ struct stack {
 extern struct stack app_stacks[STACK_MAX];
 extern int app_stack_count;
 void stacks_load(void);
+void stacks_forget(void);               /* read again when next asked (K1037) */
 bool app_pinned(int app);
 bool app_pinnable(int app);             /* a program, not a desktop window */
 void app_set_pinned(int app, bool on);
@@ -219,6 +221,18 @@ struct outgoing {                       /* a message a program couldn't take yet
     uint32_t rights;                    /* ... passing on these rights     */
 };
 
+/* K193: where one of a program's windows was when it closed (windows.c,
+ * PLACES BACK). A window it opens later with the same title comes back
+ * there - Search out of the tray, a settings window opened again. */
+#define WINDOW_PLACES 4
+struct window_place {
+    bool            used;
+    char            title[WM_TITLE_MAX];
+    struct gfx_rect frame;              /* not maximized: its outer edge    */
+    bool            maximized;
+    uint64_t        when;               /* the oldest is replaced first     */
+};
+
 struct client {
     bool     used;
     int64_t  pid;
@@ -236,6 +250,7 @@ struct client {
                                            told (WM_EV_WINDOW_LIST_OVERFLOW) */
     bool     budget_told;               /* its window budget's refusal is in
                                            the log (once per program)      */
+    struct window_place places[WINDOW_PLACES];  /* K193, windows.c         */
 };
 
 /* Every connected program (main.c); unused slots have used = false. */
@@ -340,6 +355,17 @@ extern struct window *stack[MAX_WINDOWS];
 extern int stack_count;
 
 struct window *window_find(uint32_t id);
+/* K193, PLACES BACK (windows.c): keep where window w of program c is as
+ * it closes (`now`: for replacing the oldest); and the place for a new
+ * window `title` of c, `frame` its outer edge at the size asked: true
+ * with `frame` moved there (fitted into `work`) and `maximized` set if
+ * it closed maximized - then `frame` is the place to restore to, at the
+ * size it had. False: nothing kept for that title. */
+void window_place_keep(struct client *c, const struct window *w, uint64_t now);
+bool window_place_recall(const struct client *c, const char *title, struct gfx_rect work,
+                         struct gfx_rect *frame, bool *maximized);
+/* `desktop --selftest windows`: the places kept and given back. */
+int  windows_selftest(void);
 /* A new window (not yet shown): contents width x height. NULL if full. */
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
                           uint32_t flags, const char *icon);
@@ -451,6 +477,11 @@ void windows_focus_desktop(void);
  * a drag takes the press over (dnd.c). */
 struct window *windows_content_press(void);
 void windows_content_press_end(void);
+/* K786, WM_MOVE_START: move w with the pointer from the press that holds
+ * the left button now - only a press in w's contents, w neither full
+ * screen nor docked. The window gets the button's release first. False:
+ * ignored. */
+bool windows_move_start(struct window *w);
 
 /* ------------------------------------------------------------ dnd.c -- */
 
@@ -519,8 +550,15 @@ enum sort_key icons_sort_key(void);
 /* The desktop's folder (/home/NAME/Desktop), or NULL without icons. */
 const char *icons_folder(void);
 void icons_scene(bool on);              /* the shell scene's empty Desktop */
-void     icons_align(void);
-/* desktop.conf was changed by someone else: the saved places again. */
+void icons_scene_at(const char *folder);    /* ... its icons' layouts (K1023) */
+/* K1023: the View menu's switches (written to desktop.conf's
+ * [desktop-icons] and applied at once), and what they are now. */
+void     icons_set_arrange(bool automatic);
+void     icons_set_snap(bool snap);
+void     icons_set_size(enum desk_icon_size size);
+const struct desk_icon_prefs *icons_prefs(void);
+/* desktop.conf was changed by someone else (Settings, `config`): the
+ * layout settings ([desktop-icons]) and the saved places again. */
 void     icons_settings_changed(void);
 /* `desktop --selftest [trash-rename | places | jobs]`: the icons' rules
  * in a folder of /tmp (`only` NULL: all of them; "trash-rename": a drop
@@ -550,11 +588,18 @@ void     jobs_selftest(const char *root);
  * desktop.conf's [icons]. See places.c.
  */
 struct icon_cell {
-    int16_t column, row;                /* -1: not shown (no room)         */
+    int16_t column, row;                /* -1: not shown (no room); for a
+                                           free one the nearest cell (its
+                                           place in the reading order)     */
+    bool    free;                       /* K1023: at a pixel, not a cell:  */
+    int32_t x, y;                       /* its logical offset at 100 %
+                                           (desk_icons.h), saved as such   */
 };
 struct place_want {
     bool    saved;                      /* a saved place, at:              */
     int32_t column, row;
+    bool    free;                       /* K1023: saved at a pixel, x, y   */
+    int32_t x, y;                       /* (logical, 100 %) instead        */
 };
 #define PLACE_KEY_SIZE 18               /* "p" + 16 hex digits + '\0'      */
 /* Put `count` icons (in name order) into the grid: saved places first
@@ -569,13 +614,15 @@ size_t places_arrange(const struct place_want *want, size_t count, int32_t colum
  * The others stay. False if nothing moved (no offset, no memory). */
 bool   places_move(struct icon_cell *cells, size_t count, const bool *moving, size_t first,
                    int32_t dc, int32_t dr, int32_t columns, int32_t rows, bool more);
-/* Close the gaps: the shown icons, in reading order of their cells, into
- * the first cells. */
-void   places_align(struct icon_cell *cells, size_t count, int32_t columns, int32_t rows);
-/* The saved place of `name`, if there is one. */
+/* The saved cell of `name`, if there is one (a free place is not a cell:
+ * false). */
 bool   places_get(struct settings *s, const char *name, int32_t *column, int32_t *row);
-/* Save the shown icons' cells (`all`: every one, and entries of names not
- * in `names` go; else only names with no entry yet) and save the file.
+/* The saved place of `name`, a cell or (K1023) a free one: want->saved
+ * says if there is one. */
+void   places_want(struct settings *s, const char *name, struct place_want *want);
+/* Save the shown icons' places - cells, or free ones as "@X,Y,NAME"
+ * (`all`: every one, and entries of names not in `names` go; else only
+ * names with no entry yet) and save the file.
  * At most PLACES_MAX entries are kept. 0 or the save's error. */
 int    places_store(struct settings *s, const char *const *names,
                     const struct icon_cell *cells, size_t count, bool all);
@@ -727,6 +774,9 @@ bool desktop_cal_now(struct cal_date *today, int *minute_of_day, int64_t *second
 /* `desktop --selftest shell` (shellscene.c): the Pantheon screen, its
  * panel and each drop-down, as pictures. The number that differ. */
 int shell_scene(void);
+/* The launcher's settings (launcherscene.c, K1030-K1033): checks and
+ * pictures with a scratch settings file in `folder`; failures counted. */
+int launcher_scene(struct gfx_surface *screen, const char *folder);
 /* Open a panel part's drop-down by its name ("apps", "clock" ...;
  * panel.c). False for an unknown name. */
 bool panel_open_part(const char *name);
@@ -748,6 +798,7 @@ struct gfx_rect panel_work_area(void);
  * goes along a top or bottom panel. */
 struct gfx_rect panel_flyout(struct gfx_rect anchor, int32_t x, int32_t w, int32_t h);
 int32_t panel_flyout_room(void);
+int32_t panel_flyout_room_across(void);   /* the widest a drop-down may be */
 void panel_autohide_pointer(int32_t x, int32_t y);
 bool panel_resizing(void);
 void panel_resize_pointer(const struct input_event *e);
@@ -914,6 +965,14 @@ void brightness_load(void);
 /* -------------------------------------------------------- launcher.c -- */
 
 void launcher_toggle(void);
+/* The settings changed: an open launcher takes the new buttons, spacing
+ * and size (K1030-K1033). */
+void launcher_settings_changed(void);
+/* The scene's and selftest's view of the open launcher: its toolbar
+ * buttons (launcher_prefs.h ids, left to right; returns how many), its
+ * grid's columns, rows shown, rows in all and rows scrolled past. */
+int launcher_shown_tools(int *out, int max);
+void launcher_grid_facts(int *columns, int *rows_visible, int *rows_total, int *scroll);
 
 /* ------------------------------------------------------------ pop-ups -- */
 
@@ -1180,6 +1239,11 @@ struct magnify_state {
 void magnify_request(struct client *c, const struct wm_magnify *m);
 void magnify_client_gone(struct client *c);
 bool magnify_person_off(void);
+/* K792: the person's keys while the lens is on - the zoom a step up
+ * (dir > 0) or down, the lens dw x dh pixels bigger (or smaller). True
+ * when the key was the lens's (it is on), even at a limit. */
+bool magnify_person_zoom(int dir);
+bool magnify_person_size(int32_t dw, int32_t dh);
 bool magnify_active(void);
 bool magnify_drawing(void);
 void magnify_frame_start(struct gfx_damage *d);

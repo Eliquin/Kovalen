@@ -1537,6 +1537,22 @@ static void test_per_file_buttons(void)
     CHECK(file_act(&p, job3, files_got[at[0]].item, TX_FILE_LAST) == 0);
     snprintf(second_name, sizeof second_name, "src/%s", files_got[at[0]].name);
     snprintf(third_path, sizeof third_path, "/b/dst2/src/%s", files_got[at[1]].name);
+    /* ... and kept across another restart (K816: in the journal, synced
+     * before the answer as the job doesn't run), shown as sent to the
+     * end, and still honoured below. */
+    uint32_t sent_last = files_got[at[0]].item;
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, job3, NULL) == TX_PAUSED);
+    CHECK(files(&p, job3, 0, TX_FILTER_ALL) == 0);
+    bool shown_last = false;
+    for (uint32_t i = 0; i < files_head.count; i++)
+        if (files_got[i].item == sent_last)
+            shown_last = files_got[i].later == 1;
+    CHECK(shown_last);
     gate(second_name);
     CHECK(control(&p, TX_RESUME, job3) == 0);
     for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {
@@ -1588,8 +1604,63 @@ static void test_files_pages(void)
     CHECK(files(&p, job, 0, TX_FILTER_LEFT) == 0 && files_head.left == 300);
     uint32_t second = files_got[1].item;
     CHECK(files(&p, job, 1, TX_FILTER_LEFT) == 0 && files_got[0].item == second);
+    /* One item by its number (K931): the first file, held, marked as
+     * worked on; another, not; no such item, no record. */
+    uint32_t held = TJ_NONE;
+    CHECK(files(&p, job, 0, TX_FILTER_LEFT) == 0 && files_got[0].current);
+    held = files_got[0].item;
+    CHECK(files(&p, job, held, TX_FILTER_ITEM) == 0 && files_head.count == 1 &&
+          files_got[0].item == held && files_got[0].current && files_head.left == 300 &&
+          last.next == 0);
+    CHECK(files(&p, job, second, TX_FILTER_ITEM) == 0 && files_head.count == 1 &&
+          files_got[0].item == second && !files_got[0].current);
+    CHECK(files(&p, job, 301, TX_FILTER_ITEM) == 0 && files_head.count == 0);
+    CHECK(files(&p, job, UINT32_MAX, TX_FILTER_ITEM) == 0 && files_head.count == 0);
+    /* More than a page of files sent to the end come before the one
+     * worked on: TX_FILTER_LEFT's first page doesn't hold it, ITEM
+     * does (the copy box's name, K931). The job pauses after the held
+     * file (so the choices are taken at once, not queued); the first
+     * 278 files left go to the end, and it is held again at the file
+     * of row 288. */
+    CHECK(control(&p, TX_PAUSE, job) == 0);
+    gate("nothing-is-called-this");             /* (lets the held file go) */
+    CHECK(reaches(&p, job, TX_PAUSED));
+    CHECK(files(&p, job, 256, TX_FILTER_LEFT) == 0 && files_head.left >= 299);
+    char at288[TJ_NAME_MAX + 8];
+    snprintf(at288, sizeof at288, "many/%s", files_got[288 - 256].name);
+    uint32_t item288 = files_got[288 - 256].item;
+    uint32_t rest[22];
+    for (uint32_t i = 0; i < 22; i++)
+        rest[i] = files_got[i].item;
+    CHECK(files(&p, job, 0, TX_FILTER_LEFT) == 0 && files_head.count == TX_FILES_PER_CALL);
+    uint32_t firsts[TX_FILES_PER_CALL];
+    for (uint32_t i = 0; i < TX_FILES_PER_CALL; i++)
+        firsts[i] = files_got[i].item;
+    int sent = 0;
+    for (uint32_t i = 0; i < TX_FILES_PER_CALL; i++)
+        sent += file_act(&p, job, firsts[i], TX_FILE_LAST) == 0;
+    for (uint32_t i = 0; i < 22; i++)
+        sent += file_act(&p, job, rest[i], TX_FILE_LAST) == 0;
+    CHECK(sent == 278);
+    gate(at288);
+    CHECK(control(&p, TX_RESUME, job) == 0);
+    for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {
+        now += 50;
+        ts_tick(&s);
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE));
+    CHECK(files(&p, job, 0, TX_FILTER_LEFT) == 0 && files_head.count == TX_FILES_PER_CALL);
+    bool on_page = false;
+    for (uint32_t i = 0; i < files_head.count; i++)
+        on_page |= files_got[i].current != 0;
+    CHECK(!on_page);                            /* (the old way found nothing) */
+    CHECK(files(&p, job, item288, TX_FILTER_ITEM) == 0 && files_head.count == 1 &&
+          files_got[0].item == item288 && files_got[0].current);
     __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
     CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(files(&p, job, item288, TX_FILTER_ITEM) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
     ts_stop(&s);
     answer(&p, 0);
     CHECK(shms_open() == 0);

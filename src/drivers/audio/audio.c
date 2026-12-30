@@ -707,9 +707,11 @@ static struct sound_program *caller_program(bool create)
 }
 
 /* Programs that have ended: their AUDIO_PLAY stream fades out, and the
- * record goes once no stream of theirs is left. */
-static void forget_ended_programs(void)
+ * record goes once no stream of theirs is left. Returns how many records
+ * of ended programs are still kept (streams still closing). */
+static unsigned forget_ended_programs(void)
 {
+    unsigned kept = 0;
     for (unsigned i = 0; i < AUDIO_PROGRAMS_MAX; i++) {
         struct sound_program *a = &audio.programs[i];
         if (!a->used || a->pid == 0)
@@ -729,7 +731,10 @@ static void forget_ended_programs(void)
         }
         if (a->streams == 0)
             a->used = false;
+        else
+            kept++;
     }
+    return kept;
 }
 
 /* ------------------------------------------------- the stream object -- */
@@ -1354,8 +1359,7 @@ void audio_test_settle(uint32_t timeout_ms)
 {
     for (uint32_t waited = 0;; waited += 5) {
         mutex_lock(&audio.lock);
-        forget_ended_programs();
-        bool closing = false;
+        bool closing = forget_ended_programs() > 0;     /* K1020: their records too */
         list_for_each(node, &audio.mixer.streams) {
             if (list_entry(node, struct mixer_stream, node)->closing)
                 closing = true;

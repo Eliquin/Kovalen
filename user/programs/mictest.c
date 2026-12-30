@@ -17,6 +17,13 @@
  *                         says "not asked" and why, opening is -EACCES,
  *                         asking puts a question up (its own account's
  *                         list shows it)
+ *   mictest nodesk        as an account never asked, while no desktop of
+ *                         its own can show a question (nobody logged in,
+ *                         a text console session, another account's
+ *                         desktop; K663): the info says "not asked, and
+ *                         can't be" and why, asking is refused at once
+ *                         (-EHOSTDOWN, every time: no quiet time) and no
+ *                         question waits
  *   mictest record MS CH  records MS milliseconds of CH (1 or 2) channels
  *                         and checks the counts add up; prints the peak
  *   mictest hold          records until the stream is ended: exits 7 on
@@ -178,10 +185,11 @@ static void test_arguments(void)
     /* Muting: anyone. Un-muting: the person's own (Settings, portalk) -
      * with nobody logged in, nobody's (the test un-mutes in the kernel).
      * Stop follows the volume rule: in the kernel's tests nobody is
-     * logged in, so any program may. */
+     * logged in, so only root may (K976); an account's program is
+     * refused before the pid is looked at. */
     EXPECT(audio_mic_mute(true), 0);
     EXPECT(audio_mic_mute(false), -EPERM);
-    EXPECT(audio_capture_stop(1), -ESRCH);          /* pid 1 records nothing */
+    EXPECT(audio_capture_stop(1), root ? -ESRCH : -EPERM);     /* pid 1 records nothing */
 }
 
 /* As the person logged in, from a program that is not one of the two
@@ -237,6 +245,29 @@ static int refused(void)
         mine |= strcmp(q[i].subject, "bin:mictest") == 0 && q[i].pid == getpid();
     }
     CHECK(mine);
+    return failures;
+}
+
+static int nodesk(void)
+{
+    struct audio_mic_info info;
+    EXPECT(audio_mic_info(&info), 0);
+    if (!(info.flags & AUDIO_MIC_PRESENT)) {
+        EXPECT(audio_mic_ask(), -ENODEV);       /* the device decides first */
+        return failures;
+    }
+    EXPECT(info.access, AUDIO_MIC_ACCESS_NOT_ASKED);
+    CHECK(strstr(info.rule, "not asked, and can't be") != NULL);
+    EXPECT(audio_mic_ask(), -EHOSTDOWN);
+    EXPECT(audio_mic_ask(), -EHOSTDOWN);        /* again: refused, not quiet */
+    EXPECT(audio_mic_info(&info), 0);
+    EXPECT(info.access, AUDIO_MIC_ACCESS_NOT_ASKED);
+    EXPECT(info.quiet_ms, 0);
+    struct audio_mic_question q[AUDIO_MIC_QUESTIONS_MAX];
+    long n = audio_mic_questions(q, AUDIO_MIC_QUESTIONS_MAX);
+    CHECK(n >= 0);
+    for (long i = 0; i < n && i < (long)AUDIO_MIC_QUESTIONS_MAX; i++)
+        CHECK(strcmp(q[i].subject, "bin:mictest") != 0);   /* nothing waits */
     return failures;
 }
 
@@ -375,12 +406,14 @@ int main(int argc, char **argv)
         return person();
     if (argc == 2 && strcmp(argv[1], "refused") == 0)
         return refused();
+    if (argc == 2 && strcmp(argv[1], "nodesk") == 0)
+        return nodesk();
     if (argc == 4 && strcmp(argv[1], "record") == 0)
         return record(number(argv[2]), number(argv[3]));
     if (argc == 2 && strcmp(argv[1], "hold") == 0)
         return hold();
     if (argc == 2 && strcmp(argv[1], "tone") == 0)
         return tone();
-    printf("usage: mictest args | refused | record MS CHANNELS | hold | tone\n");
+    printf("usage: mictest args | person | refused | nodesk | record MS CHANNELS | hold | tone\n");
     return 2;
 }

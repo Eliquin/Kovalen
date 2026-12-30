@@ -221,8 +221,8 @@ file system and the FAT32 test disk.
   in the SDK with TR4): start a job, watch it, decide, pause, cancel.
   The same calls are bound for Lua, C# and Rust like kui's.
 - **Settings > Storage > Copying and moving** (TR4, TR6; section 16):
-  what a taken name does, and "Verify copies". "When all jobs are done:
-  notify" is left out on purpose (K821).
+  what a taken name does, "Verify copies", and "Notify me when all
+  transfers are done" (K821, below in section 16).
 
 ## 6. A home for people and AI (docs/AI.md 3.1)
 
@@ -659,9 +659,12 @@ sidebar, under the sections.
   Stop that ends as skipped.
 - **Undo**: takes back a Skip while the job hasn't ended (journal line
   `unskip ID`, files and links only).
-- **Last**: a waiting file goes after all the others. **In memory only**:
-  a restarted transferk forgets it (the journal keeps what was done, not
-  the person's order; K816).
+- **Last**: a waiting file goes after all the others. It is in the
+  job's journal (`later ID`, K816, 30 December 2026): a restarted
+  transferk (a crash, a new session) sends it to the end again and the
+  window shows it so. In a running job the record goes out with the
+  next item's; for a job that doesn't run it is written and synced
+  before the window hears "done".
 
 Folders have no buttons (their files do). The filter shows All, Left to
 do (not done) or Set aside. The buttons are refused ("still finding its
@@ -687,7 +690,8 @@ before stage 2's test this lost the Skip).
 
 **What the window reads.** `TX_FILES` (agents may read it) returns up to
 256 rows of the chosen filter from a row index (the window asks for the
-rows in sight), with how many pass each filter; transferk keeps a
+rows in sight), with how many pass each filter (`TX_FILTER_ITEM`, K931:
+one item by its number instead, `from` being the item); transferk keeps a
 compact mirror of every job's files (size, parent, name, state, the Last
 mark) for it. `TX_FILE_ACT` is the person's Stop, Skip, Last and Undo;
 agents are refused (rule "agents may only look", until TR6). Every
@@ -1009,12 +1013,15 @@ desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
 
 - **The action and the item worked on**: "Copying report.pdf", "Moving
   ...", "Moving to the Trash ...". The name is transferk's: the batch
-  library's `on_current` (batch.c `tell_current`) looks up the item
-  `tx_progress.current` names with `TX_FILES` (`TX_FILTER_LEFT`, the first
-  page; the record marked `current`) when it changes, at most four times
-  a second, on the worker's own connection. While transferk still lists
-  the items, or the item isn't on that page, the box says the first item
-  given "and the rest" - what the person picked, not a guess. Names are
+  library's `on_current` (batch.c `tb_current_name`) looks up the item
+  `tx_progress.current` names with `TX_FILES` when it changes, at most
+  four times a second, on the worker's own connection: by its number
+  (`TX_FILTER_ITEM`, one record, K931, 30 December 2026), so the name is
+  found whatever comes before it in the list (until then it read
+  `TX_FILTER_LEFT`'s first page, which more than 256 open folders or
+  files the person sent to the end could fill). While transferk still
+  lists the items, or can't name it, the box says the first item given
+  "and the rest" - what the person picked, not a guess. Names are
   outside text: the box shows them through `gfx_text_safe` (controls,
   direction and invisible characters become U+FFFD) and kui cuts a long
   line with "..."; the meaning tree has the whole line.
@@ -1026,7 +1033,8 @@ desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
   the next job starts.
 - **"3 of 12 items - 1.2 MB of 4.0 MB"** under it, and Cancel as before.
 - **A small Transfers button** right of the bar: the panel's Transfers
-  mark (kui 1.12 `KUI_MARK_TRANSFERS`), named and with the tooltip "Open
+  mark (kui 1.12 `KUI_MARK_TRANSFERS`; the panel itself draws it with
+  `kui_mark_draw` since K932, one drawing), named and with the tooltip "Open
   Transfers", reachable with Tab; it opens the Transfers window as the
   panel's item does. Person-only, as `WM_TRANSFER_SHOW` (14b, 7).
 - A Delete's box is titled "Moving to the Trash" (it said "Moving to the
@@ -1388,9 +1396,19 @@ Each fix but 5 has a test that fails without it (mutation-checked).
   desktop read each copy back and compare its BLAKE2b with the
   original's. The `transfer` command keeps its own `--verify`, so a
   script does the same on every machine.
-"When all jobs are done: nothing / notify" from section 5 is left out
-on purpose: the panel badge and the window already show it, and
-Kovalen has no notification centre yet (K821).
+- "Notify me when all transfers are done" (`[files] notify_done`, off
+  by default: section 2, decision 3, "nothing pops up while the person
+  is away"; K821, 30 December 2026, now that the desktop has its
+  notifications and the bell's list): the desktop, which already
+  watches every job's state for the panel (TX_WATCH_STATES), posts its
+  own notification once no job is active any more and one was, or ended,
+  since the last time none was: "3 transfers finished." or "2 finished,
+  1 failed. Open Transfers to see why." (transfer_jobs.c
+  `tjobs_all_done`, `tjobs_done_text`; a job whose last word was lost
+  and that a complete watch no longer lists counts as "ended"). A job
+  paused, waiting for the person or asking for a yes is still active:
+  the badge shows those. Do Not Disturb keeps it in the bell's list.
+  transferk ending clears the panel's list without a notification.
 
 **Tests.** Host: the service's agent rules (68 checks: grants, write
 rights, links on the destination and on a source, a prefix that isn't
@@ -1454,3 +1472,49 @@ the next look.
   look reach every old item), and the
   Settings self-test (the page's choice, Empty Trash through a transferk
   of its own).
+
+### 17a. When the disk is low, and a size limit (K895, 30 December 2026)
+
+Two more choices on the same page, as Windows' Storage Sense ("when disk
+space is low") and the Recycle Bin's maximum size: "Empty when free space
+is under" never (the default), 5, 10 or 20 per cent (`[files]
+trash_when_low`), and "Keep the Trash under" no limit (the default), 1,
+5, 10 or 50 GB (`[files] trash_max_size`). Both are person-only, like
+the age (an agent can read them, not change them: each deletes files for
+good). Nothing changes for a person who doesn't choose them.
+
+- **When.** At the age rule's looks (30 s after start, then every 5
+  minutes), after it; the choices are read afresh each time. After a
+  limit's job the next look comes in 30 s (SWEEP_AGAIN_MS): a job may not
+  have freed enough (another job of the Trash's was waiting, an item's
+  size was not all counted, hard links).
+- **How much.** The shortfall (`limits_shortfall`, transferk): for "low",
+  the chosen share of the Trash's volume (fs_info) less its free space;
+  for the size, the Trash's bytes (`trash_tree_bytes` over files/, at
+  most 1 000 000 entries; a Trash that couldn't all be counted is judged
+  by what was - at least that big - so nothing goes on a guess) less the
+  limit. The larger of the two.
+- **What.** `trash_oldest` (fileops/trash.c) reads up to 16 384 notes a
+  look (LIMIT_NOTES_MAX) and keeps the 256 oldest, oldest first (ties by
+  name). Only items with a known date (the age rule's: dated, 2020 or
+  later, not ahead of the clock) whose file is there: an item whose age
+  is unknown is never chosen, by any rule. Taken in that order, each
+  item's bytes counted (`trash_tree_bytes`, at most 100 000 entries; an
+  item not all counted ends the look after it), until they cover the
+  shortfall. With more notes than a look reads, the oldest of those read
+  go first, and the log says so.
+- **The job and the log.** The same TJ_SWEEP Empty-Trash job as the age
+  rule's (journaled, in Transfers, dropped at a restart, -EBUSY while
+  another Trash job waits). Before it, the log names the rule and every
+  item with its date in the Trash and its size ("auto-delete (free space
+  under 10%): 2 items, 5000 bytes, oldest first (job J)" and a line per
+  item).
+- **Tests.** transferk --selftest: `trash_oldest` (the oldest three in
+  order, no undated item, "more notes than read" said), `trash_tree_bytes`
+  (a folder's bytes; a walk past its budget says so), both limits off
+  (nothing), over the size (the two oldest go, notes too), enough free
+  space (nothing), low on space (the oldest left goes), no space at all
+  (every dated item goes, the undated two stay), nothing dated left
+  (nothing). Settings' self-test: the choices written and read back,
+  hand-edited values read as off, out-of-range ones refused, both rows
+  refusing an agent, and the page's picture (golden "trash").

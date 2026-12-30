@@ -486,7 +486,8 @@ static long write_slow(int fd, const void *data, unsigned long size)
 			return -KE_BADF;
 		return rw_err(KVB3(SYS_FILE_WRITE, h, data, size));
 	case KV_FD_SOCKET:
-		return rw_err(KVB4(SYS_SOCKET, SOCKET_SEND, h, data, size));
+		/* write() has no MSG_NOSIGNAL: -EPIPE raises SIGPIPE (K465). */
+		return __kv_send_result(rw_err(KVB4(SYS_SOCKET, SOCKET_SEND, h, data, size)), 0);
 	case KV_FD_OBJ:
 		return __kv_obj_write(h, data, size, KV_FD_FLAGS(e));
 	case KV_FD_DIR:

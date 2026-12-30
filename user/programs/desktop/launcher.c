@@ -14,7 +14,10 @@
  *
  * THE TOOLBAR: who is logged in (the round picture and the name), then
  * the person's home folder (Files), Search, Settings, Lock and the power
- * button (a menu: Shut down, Restart, Log off).
+ * button (a menu: Shut down, Restart, Log off). Settings > Personalisation
+ * > Panel hides any of them ([launcher] hidden_shortcuts, K1030), but Lock
+ * and Power stay while the panel's own power menu is hidden: a mouse
+ * always has a way to lock and shut down (launcher_prefs.h, K1031).
  *
  * THE LEFT SIDE: every program in the catalog, either as a grid of big
  * icons with stacks first - folders of apps (stacks.c), drawn as their
@@ -29,6 +32,15 @@
  * THE RIGHT SIDE: the pinned apps, as a list (the same pins the panel
  * shows). Settings > Appearance hides it ([launcher] show_pinned).
  *
+ * THE SIZE (K1032, K1033): snug to the icons. The grid's spacing, its
+ * margin and its most columns are the person's ([launcher] columns,
+ * column_spacing, row_spacing, margin); the window is as wide as those
+ * columns (fewer when there are fewer tiles) and as tall as the tallest
+ * view - the top, or a stack with its title - up to the room the panel's
+ * edge leaves; past that the grid scrolls (the wheel, the arrows, a thin
+ * bar shows where). launcher_fit() (user/lib/launcher_prefs.c) works it
+ * out; the panel's flyout code keeps it on the screen at any edge.
+ *
  * Typing searches every app at once (names and descriptions, stacks or
  * not); the arrows move through the grid or the list, Enter starts the
  * chosen one, Esc clears the search or closes. When nothing matches,
@@ -37,19 +49,18 @@
  */
 #include "desktop.h"
 
-#define LEFT_W      600                 /* the apps' side                  */
-#define PINNED_W    232                 /* the pinned list's side          */
-#define LAUNCHER_H  604
-#define HEADER_H    64                  /* the toolbar                     */
-#define TILE_W      110
-#define TILE_H      104
+#include "launcher_prefs.h"
+
+/* The fixed parts' sizes are launcher_prefs.h's (launcher_fit uses them). */
+#define PINNED_W    LAUNCHER_PINNED_W   /* the pinned list's side          */
+#define HEADER_H    LAUNCHER_HEADER_H   /* the toolbar                     */
 #define ROW_H       36                  /* a row of the list view          */
 #define PIN_ROW     40                  /* a row of the pinned list        */
 #define SEARCH_H    32
 #define SEARCH_W    420                 /* at most; the toggle is left of it */
-#define TOOL_W      36                  /* a toolbar button                */
-#define MARGIN      18
-#define TITLE_H     34                  /* "<  Stack name" in a stack      */
+#define TOOL_W      LAUNCHER_TOOL_W     /* a toolbar button                */
+#define MARGIN      LAUNCHER_EDGE       /* the toolbar's and search's edge */
+#define TITLE_H     LAUNCHER_TITLE_H    /* "<  Stack name" in a stack      */
 #define DRAG_START  6                   /* pixels before a press drags     */
 
 /* A tile: an app, or (app < 0) a stack. */
@@ -58,8 +69,12 @@ struct tile {
     int stack;
 };
 
-/* The toolbar's buttons, left to right. */
-enum tool { TOOL_HOME, TOOL_SEARCH, TOOL_SETTINGS, TOOL_LOCK, TOOL_POWER, TOOL_COUNT };
+/* The toolbar's buttons, left to right (launcher_prefs.h names them). */
+enum tool {
+    TOOL_HOME = LAUNCHER_TOOL_HOME, TOOL_SEARCH = LAUNCHER_TOOL_SEARCH,
+    TOOL_SETTINGS = LAUNCHER_TOOL_SETTINGS, TOOL_LOCK = LAUNCHER_TOOL_LOCK,
+    TOOL_POWER = LAUNCHER_TOOL_POWER, TOOL_COUNT = LAUNCHER_TOOL_COUNT
+};
 static const char *const tool_names[TOOL_COUNT] = {
     "Home folder", "Search", "Settings", "Lock", "Shut down or restart",
 };
@@ -82,8 +97,14 @@ static struct {
     int             pressed;
     int             selected;           /* tile under the keyboard          */
     bool            list;               /* the list view (else the grid)   */
-    bool            show_pinned;        /* the right side                  */
-    int             scroll;             /* the list view: rows above       */
+    bool            show_pinned;        /* the right side, shown           */
+    bool            pinned_wanted;      /* ... as [launcher] show_pinned says */
+    int             scroll;             /* rows above (the list or the grid) */
+    struct launcher_prefs prefs;        /* [launcher], read at each open   */
+    bool            panel_power;        /* the panel shows its power menu  */
+    int             columns;            /* the grid's (launcher_fit)       */
+    int             tools[TOOL_COUNT];  /* the buttons drawn, left to right */
+    int             tool_count;
     int             pins[APPS_CATALOG_MAX]; /* the pinned apps shown       */
     int             pin_count;
     enum target     over, held;         /* the toolbar, toggle, pins       */
@@ -123,12 +144,23 @@ static struct gfx_rect search_rect(void)
     return gfx_rect_make(x, t.y, w < SEARCH_W ? w : SEARCH_W, SEARCH_H);
 }
 
+/* The k-th button drawn (lc.tools[k] says which). */
 static struct gfx_rect tool_rect(int k)
 {
     struct gfx_rect p = popup.rect;
-    int32_t right = p.x + p.w - 14;
-    return gfx_rect_make(right - (TOOL_COUNT - k) * (TOOL_W + 4) + 4,
+    int32_t right = p.x + p.w - LAUNCHER_TOOL_RIGHT;
+    return gfx_rect_make(right - (lc.tool_count - k) * LAUNCHER_TOOL_STEP +
+                         (LAUNCHER_TOOL_STEP - TOOL_W),
                          p.y + (HEADER_H - TOOL_W) / 2, TOOL_W, TOOL_W);
+}
+
+/* The place among the drawn buttons of button `tool`, or -1. */
+static int tool_place(int tool)
+{
+    for (int k = 0; k < lc.tool_count; k++)
+        if (lc.tools[k] == tool)
+            return k;
+    return -1;
 }
 
 static struct gfx_rect pin_row(int i)
@@ -163,15 +195,27 @@ static int columns(void)
 {
     if (lc.list)
         return 1;
-    int c = (left_w() - 2 * MARGIN) / TILE_W;
-    return c > 0 ? c : 1;
+    return lc.columns > 0 ? lc.columns : 1;
 }
 
-/* The list rows that fit. */
+/* A row's height: the list's, or the grid's spacing. */
+static int32_t row_h(void)
+{
+    return lc.list ? ROW_H : lc.prefs.row;
+}
+
+/* The whole rows that fit (a part row is not drawn). */
 static int visible_rows(void)
 {
-    int n = (tiles_bottom() - tiles_top()) / ROW_H;
+    int n = (tiles_bottom() - tiles_top()) / row_h();
     return n > 0 ? n : 0;
+}
+
+/* The rows the shown tiles take. */
+static int total_rows(void)
+{
+    int c = columns();
+    return (lc.count + c - 1) / c;
 }
 
 static struct gfx_rect tile_rect(int i)
@@ -182,14 +226,16 @@ static struct gfx_rect tile_rect(int i)
         return gfx_rect_make(b.x + MARGIN - 4, top + (i - lc.scroll) * ROW_H,
                              b.w - 2 * MARGIN + 8, ROW_H);
     int c = columns();
-    int32_t lead = b.x + (b.w - c * TILE_W) / 2;
-    return gfx_rect_make(lead + (i % c) * TILE_W, top + (i / c) * TILE_H, TILE_W, TILE_H);
+    int32_t w = lc.prefs.column, h = lc.prefs.row;
+    int32_t lead = b.x + (b.w - c * w) / 2;     /* centred: the margin either side */
+    return gfx_rect_make(lead + (i % c) * w, top + (i / c - lc.scroll) * h, w, h);
 }
 
-/* Is tile i where it can be seen (the list scrolls)? */
+/* Is tile i where it can be seen (the list and the grid scroll by rows)? */
 static bool tile_shown(int i)
 {
-    return !lc.list || (i >= lc.scroll && i < lc.scroll + visible_rows());
+    int row = i / columns();
+    return row >= lc.scroll && row < lc.scroll + visible_rows();
 }
 
 /* --------------------------------------------------------------- what -- */
@@ -230,11 +276,8 @@ static void filter(void)
     lc.scroll = 0;
     if (lc.stack >= app_stack_count || lc.list)
         lc.stack = -1;
-    int max = (int)(sizeof lc.shown / sizeof lc.shown[0]);
-    int rows = (tiles_bottom() - tiles_top()) / TILE_H;
-    int fit = lc.list ? max : (rows > 0 ? rows : 0) * columns();
-    if (fit > max)
-        fit = max;
+    /* Every tile: what doesn't fit is scrolled to (K1033). */
+    int fit = (int)(sizeof lc.shown / sizeof lc.shown[0]);
     if (lc.list) {
         for (int i = 0; i < app_count && lc.count < fit; i++)
             if (lc.search.length == 0 || matches(i))
@@ -269,21 +312,22 @@ static void filter(void)
         lc.selected = -1;           /* nothing chosen until the arrows are used */
 }
 
-/* The list view: scroll so that row i can be seen. */
+/* Scroll so that tile i's row can be seen. */
 static void reveal(int i)
 {
-    if (!lc.list || i < 0)
+    if (i < 0)
         return;
+    int row = i / columns();
     int n = visible_rows();
-    if (i < lc.scroll)
-        lc.scroll = i;
-    else if (n > 0 && i >= lc.scroll + n)
-        lc.scroll = i - n + 1;
+    if (row < lc.scroll)
+        lc.scroll = row;
+    else if (n > 0 && row >= lc.scroll + n)
+        lc.scroll = row - n + 1;
 }
 
 static void scroll_by(int rows)
 {
-    int most = lc.count - visible_rows();
+    int most = total_rows() - visible_rows();
     lc.scroll += rows;
     if (lc.scroll > most)
         lc.scroll = most;
@@ -341,29 +385,6 @@ static void draw_toggle(struct gfx_surface *s)
     }
 }
 
-/* A house: the roof and the walls, with a door. */
-static void draw_house(struct gfx_surface *s, float cx, float cy, uint32_t color)
-{
-    gfx_draw_line_smooth(s, cx - 8.0f, cy - 0.5f, cx, cy - 8.0f, 1.8f, color);
-    gfx_draw_line_smooth(s, cx, cy - 8.0f, cx + 8.0f, cy - 0.5f, 1.8f, color);
-    gfx_draw_line_smooth(s, cx - 5.5f, cy - 2.5f, cx - 5.5f, cy + 7.0f, 1.8f, color);
-    gfx_draw_line_smooth(s, cx + 5.5f, cy - 2.5f, cx + 5.5f, cy + 7.0f, 1.8f, color);
-    gfx_draw_line_smooth(s, cx - 5.5f, cy + 7.0f, cx + 5.5f, cy + 7.0f, 1.8f, color);
-    gfx_fill_rect(s, gfx_rect_make((int32_t)cx - 1, (int32_t)cy + 2, 3, 5), color);
-}
-
-/* A gear: a ring with eight teeth around a hole. */
-static void draw_gear(struct gfx_surface *s, float cx, float cy, uint32_t color)
-{
-    const float tau = 6.2831853f;
-    gfx_draw_circle(s, cx, cy, 5.2f, 2.4f, color);
-    for (int k = 0; k < 8; k++) {
-        float a = tau * (float)k / 8.0f;
-        gfx_draw_line_smooth(s, cx + 6.0f * gfx_cos(a), cy + 6.0f * gfx_sin(a),
-                             cx + 8.6f * gfx_cos(a), cy + 8.6f * gfx_sin(a), 2.6f, color);
-    }
-}
-
 static void draw_toolbar(struct gfx_surface *s)
 {
     struct gfx_rect p = popup.rect;
@@ -380,29 +401,32 @@ static void draw_toolbar(struct gfx_surface *s)
     if (me.name[0] == '\0' && identity(&me) < 0)
         strlcpy(me.name, "Kovalen", sizeof me.name);
     int32_t tx = p.x + MARGIN + 50;
-    struct gfx_rect first = tool_rect(0);
+    /* the first button drawn (with none: the name runs to the edge) */
+    struct gfx_rect first = lc.tool_count > 0 ? tool_rect(0)
+                          : gfx_rect_make(p.x + p.w - LAUNCHER_TOOL_RIGHT, p.y, 0, 0);
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(tx, p.y, first.x - tx - 8, HEADER_H),
                      me.name, GFX_ALIGN_LEFT, FLAT_TEXT);
     /* The buttons; the one under the pointer says what it does. */
-    for (int k = 0; k < TOOL_COUNT; k++) {
+    for (int k = 0; k < lc.tool_count; k++) {
         struct gfx_rect r = tool_rect(k);
         bool hot = lc.over == T_TOOL && lc.over_index == k;
         if (hot)
             draw_flat_hover(s, r, 8, lc.held == T_TOOL && lc.held_index == k);
         float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
-        switch (k) {
-        case TOOL_HOME:     draw_house(s, cx, cy, FLAT_TEXT); break;
+        switch (lc.tools[k]) {
+        case TOOL_HOME:     glyph_home(s, cx, cy, 1.0f, FLAT_TEXT); break;
         case TOOL_SEARCH:   draw_magnifier(s, cx, cy, FLAT_TEXT); break;
-        case TOOL_SETTINGS: draw_gear(s, cx, cy, FLAT_TEXT); break;
+        case TOOL_SETTINGS: glyph_gear(s, cx, cy, 1.0f, FLAT_TEXT); break;
         case TOOL_LOCK:     draw_padlock(s, cx, cy + 1.0f, FLAT_TEXT); break;
         default:            draw_power_glyph(s, cx, cy + 1.0f, FLAT_TEXT); break;
         }
     }
-    if (lc.over == T_TOOL && lc.over_index >= 0 && lc.over_index < TOOL_COUNT) {
-        int32_t w = gfx_text_width(desktop.font_small, tool_names[lc.over_index]);
+    if (lc.over == T_TOOL && lc.over_index >= 0 && lc.over_index < lc.tool_count) {
+        const char *what = tool_names[lc.tools[lc.over_index]];
+        int32_t w = gfx_text_width(desktop.font_small, what);
         gfx_draw_text_in(s, desktop.font_small,
                          gfx_rect_make(first.x - w - 10, p.y, w, HEADER_H),
-                         tool_names[lc.over_index], GFX_ALIGN_RIGHT, FLAT_TEXT_DIM);
+                         what, GFX_ALIGN_RIGHT, FLAT_TEXT_DIM);
     }
     gfx_draw_hline(s, p.x + 1, p.y + HEADER_H - 1, p.w - 2, shell_line(0x18));
 }
@@ -530,12 +554,12 @@ static void launcher_draw(struct gfx_surface *s)
                          name, GFX_ALIGN_CENTER, FLAT_TEXT);
     }
     s->clip = saved;
-    if (lc.list && lc.count > visible_rows() && visible_rows() > 0) {
-        /* where the list is: a thin bar at the right of the rows */
+    if (total_rows() > visible_rows() && visible_rows() > 0) {
+        /* where the list or the grid is: a thin bar at the right of the rows */
         int32_t top = tiles_top(), h = tiles_bottom() - top;
-        int32_t bar = h * visible_rows() / lc.count;
+        int32_t bar = h * visible_rows() / total_rows();
         int32_t y = top + (int32_t)((int64_t)(h - bar) * lc.scroll /
-                                    (lc.count - visible_rows()));
+                                    (total_rows() - visible_rows()));
         gfx_fill_round_rect(s, gfx_rect_make(b.x + b.w - 8, y, 3, bar > 12 ? bar : 12), 1,
                             look.high_contrast ? look.text : shell_tint(0x40));  /* the thumb */
     }
@@ -667,7 +691,10 @@ static void tool_pressed(int k)
         return;
     case TOOL_POWER: {
         /* a menu, not at once: one more click keeps work from going */
-        struct gfx_rect r = tool_rect(TOOL_POWER);
+        int place = tool_place(TOOL_POWER);
+        if (place < 0)
+            return;                     /* not drawn: not pressed */
+        struct gfx_rect r = tool_rect(place);
         static const struct menu_item items[PM_COUNT] = {
             [PM_SHUT_DOWN] = { .label = "Shut down", .disabled = false, .bold = true },
             [PM_RESTART]   = { .label = "Restart", .disabled = false, .bold = false },
@@ -685,7 +712,7 @@ static void tool_pressed(int k)
 static enum target target_at(int32_t x, int32_t y, int *index)
 {
     *index = -1;
-    for (int k = 0; k < TOOL_COUNT; k++)
+    for (int k = 0; k < lc.tool_count; k++)
         if (gfx_rect_contains(tool_rect(k), x, y)) {
             *index = k;
             return T_TOOL;
@@ -866,7 +893,7 @@ static bool launcher_pointer(const struct input_event *e)
     bool down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
     bool right_up = (e->changed & BUTTON_RIGHT) && !(e->buttons & BUTTON_RIGHT);
-    if (lc.list && e->wheel != 0 && !lc.dragging) {
+    if (e->wheel != 0 && !lc.dragging) {
         scroll_by(-e->wheel * 3);       /* + is up: earlier rows */
         lc.hover = tile_at(e->x, e->y);
         damage(popup.rect);
@@ -897,7 +924,7 @@ static bool launcher_pointer(const struct input_event *e)
             if (!same)
                 return true;
             if (t == T_TOOL)
-                tool_pressed(index);
+                tool_pressed(lc.tools[index]);
             else if (t == T_TOGGLE)
                 set_list(!lc.list);
             else if (t == T_PIN) {
@@ -1037,33 +1064,76 @@ static void launcher_closed(void)
     damage(bar_rect());
 }
 
+/* [launcher] and the panel's power menu, as they are now (K1030-K1033).
+ * True if anything the launcher draws differs from what it had. */
+static bool read_prefs(void)
+{
+    struct settings *st = desktop.settings;
+    struct launcher_prefs p;
+    launcher_prefs_read(&p, settings_get_string(st, "launcher", "hidden_shortcuts", ""),
+                        settings_get_int(st, "launcher", "columns", LAUNCHER_COLUMNS_DEFAULT),
+                        settings_get_int(st, "launcher", "column_spacing",
+                                         LAUNCHER_COLUMN_DEFAULT),
+                        settings_get_int(st, "launcher", "row_spacing", LAUNCHER_ROW_DEFAULT),
+                        settings_get_int(st, "launcher", "margin", LAUNCHER_MARGIN_DEFAULT),
+                        settings_get_int(st, "launcher", "max_height", 0));
+    bool power = panel_items_shown(panel_arrangement(), PANEL_ITEM_POWER);
+    bool pinned = settings_get_bool(st, "launcher", "show_pinned", true);
+    bool changed = memcmp(&p, &lc.prefs, sizeof p) != 0 || power != lc.panel_power ||
+                   pinned != lc.pinned_wanted;
+    lc.prefs = p;
+    lc.panel_power = power;
+    lc.pinned_wanted = pinned;
+    lc.show_pinned = pinned;            /* place() drops it on a narrow screen */
+    lc.tool_count = 0;
+    for (int t = 0; t < TOOL_COUNT; t++)
+        if (launcher_tool_shown(&p, t, power))
+            lc.tools[lc.tool_count++] = t;
+    return changed;
+}
+
+/* The tiles the views hold: the top's, and the biggest stack's. */
+static void count_tiles(int *top, int *biggest)
+{
+    *top = app_stack_count;
+    *biggest = 0;
+    for (int i = 0; i < app_count; i++)
+        if (stack_of(i) < 0)
+            (*top)++;
+    for (int k = 0; k < app_stack_count; k++)
+        if (app_stacks[k].count > *biggest)
+            *biggest = app_stacks[k].count;
+}
+
+/* Where it goes and how big: snug to the grid (launcher_fit), beside the
+ * panel's Applications item, on the screen. Sets lc.columns and
+ * lc.show_pinned (dropped on a narrow screen). The same size while
+ * searching: the box doesn't jump as results come and go. */
+static struct gfx_rect place(void)
+{
+    struct launcher_fit_in in = { .pinned = lc.show_pinned, .tools = lc.tool_count,
+                                  .room_w = panel_flyout_room_across(),
+                                  .room_h = panel_flyout_room() };
+    count_tiles(&in.top_tiles, &in.stack_tiles);
+    struct launcher_box box;
+    launcher_fit(&lc.prefs, &in, &box);
+    lc.columns = box.columns;
+    lc.show_pinned = box.pinned;
+    return panel_flyout(panel_item_rect(PANEL_ITEM_APPS),
+                        panel_anchor_x(PANEL_ITEM_APPS, box.w), box.w, box.h);
+}
+
 /* Open it showing `stack` (-1: the top), typing its name if `rename`. */
 static void launcher_open(int stack, bool rename)
 {
     stacks_load();
-    lc.show_pinned = settings_get_bool(desktop.settings, "launcher", "show_pinned", true);
+    (void)read_prefs();
     lc.list = strcmp(settings_get_string(desktop.settings, "launcher", "view", "grid"),
                      "list") == 0;
     lc.over = lc.held = T_NONE;
-    int32_t want = LEFT_W + (lc.show_pinned ? PINNED_W : 0);
-    if (lc.show_pinned && want > desktop.width - 8)
-        lc.show_pinned = false;         /* a small screen: the apps first */
-    want = LEFT_W + (lc.show_pinned ? PINNED_W : 0);
-    int32_t w = want < desktop.width - 8 ? want : desktop.width - 8;
-    /* Tall enough for the whole catalog (at most LAUNCHER_H), and that
-     * size while searching too: the box doesn't jump as results go. */
-    int c = (w - (lc.show_pinned ? PINNED_W : 0) - 2 * MARGIN) / TILE_W;
-    if (c < 1)
-        c = 1;
-    int rows = (app_count + c - 1) / c;
-    int32_t h = HEADER_H + 14 + SEARCH_H + 16 + TITLE_H + rows * TILE_H + 12;
-    if (h > LAUNCHER_H)
-        h = LAUNCHER_H;
-    if (h > panel_flyout_room())
-        h = panel_flyout_room();
     struct popup p = {
         .kind = POPUP_LAUNCHER,
-        .rect = panel_flyout(panel_item_rect(PANEL_ITEM_APPS), panel_anchor_x(PANEL_ITEM_APPS, w), w, h),
+        .rect = place(),
         .draw = launcher_draw,
         .pointer = launcher_pointer,
         .key = launcher_key,
@@ -1077,6 +1147,28 @@ static void launcher_open(int stack, bool rename)
     damage(bar_rect());
 }
 
+/* Settings changed (the desktop reads them every two seconds, and the
+ * panel's arrangement with them): an open launcher takes the new buttons
+ * and size at once, keeping what was typed - unless the person is in the
+ * middle of a drag or a rename; then the next open shows them. */
+void launcher_settings_changed(void)
+{
+    if (!lc.dragging && !lc.renaming)
+        stacks_forget();                /* [apps] and [stacks] may have changed too */
+    if (popup.kind != POPUP_LAUNCHER || lc.dragging || lc.renaming)
+        return;
+    stacks_load();
+    bool shown = lc.show_pinned;
+    if (!read_prefs()) {
+        lc.show_pinned = shown;         /* nothing new: as it was placed */
+        return;
+    }
+    lc.over = lc.held = T_NONE;
+    popup_resize(place());
+    filter();
+    damage(popup.rect);
+}
+
 void launcher_toggle(void)
 {
     if (popup.kind == POPUP_LAUNCHER) {
@@ -1084,4 +1176,20 @@ void launcher_toggle(void)
         return;
     }
     launcher_open(-1, false);
+}
+
+int launcher_shown_tools(int *out, int max)
+{
+    int n = 0;
+    for (int k = 0; k < lc.tool_count && n < max; k++)
+        out[n++] = lc.tools[k];
+    return n;
+}
+
+void launcher_grid_facts(int *columns_out, int *rows_visible, int *rows_total, int *scroll)
+{
+    *scroll = lc.scroll;
+    *columns_out = columns();
+    *rows_visible = visible_rows();
+    *rows_total = total_rows();
 }

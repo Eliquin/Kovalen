@@ -24,6 +24,7 @@
 #include "session/session.h"
 #include "net/netaccess.h"
 #include "security/security.h"
+#include "security/device_access.h"
 #include "sched/thread.h"
 #include "fs/vfs.h"
 #include "mm/kheap.h"
@@ -636,13 +637,75 @@ KTEST(microphone_system_calls_check_every_argument)
     mic_test_reset(false);
 }
 
+/* A question can be shown: the person is logged in at a desktop (made
+ * up here: a desktop pid nobody else checks in these calls). */
+#define FAKE_DESKTOP_PID 0x7ffffff0
+
 KTEST(microphone_refuses_a_program_never_asked_and_asks)
 {
     mic_test_reset(false);
     struct cred user = CRED_USER;
+    session_test_forget();
+    session_test_login("ktuser", user);
+    session_test_desktop_pid(FAKE_DESKTOP_PID);
     KCHECK_EQ(RUN(&user, "mictest", "refused"), 0);
     if (have_mic())
         KCHECK(question_for(UID_USER, "bin:mictest") != 0);
+    session_test_forget();
+    mic_test_reset(false);
+}
+
+/*
+ * K663 (and the camera's K699, the same rule): a question nobody can see
+ * is refused at once (-EHOSTDOWN) - nobody logged in, a text console
+ * session (logged in, no desktop), or a desktop of another account - not
+ * put up to run out after AUDIO_MIC_ASK_WAIT_MS with a quiet time on top.
+ * Root and service accounts keep their fixed rules (no question either
+ * way: devaccess_ask's -EPERM).
+ */
+KTEST(microphone_question_nobody_can_see_is_refused_at_once)
+{
+    char why[96];
+    /* The rule itself, fact by fact. */
+    KCHECK_EQ(devaccess_can_ask(1000, true, 1000, 40, why, sizeof why), 0);
+    KCHECK_EQ(devaccess_can_ask(1000, false, 0, 40, why, sizeof why), -EHOSTDOWN);
+    KCHECK(strstr(why, "nobody is logged in") != NULL);
+    KCHECK_EQ(devaccess_can_ask(1000, true, 1000, 0, why, sizeof why), -EHOSTDOWN);
+    KCHECK(strstr(why, "text console") != NULL);
+    KCHECK_EQ(devaccess_can_ask(1001, true, 1000, 40, why, sizeof why), -EHOSTDOWN);
+    KCHECK(strstr(why, "another account") != NULL);
+    KCHECK_EQ(devaccess_can_ask(1000, false, 0, 0, NULL, 0), -EHOSTDOWN);
+    KCHECK_EQ(devaccess_can_ask(0, false, 0, 0, NULL, 0), 0);      /* root: its rules */
+    KCHECK_EQ(devaccess_can_ask(5, false, 0, 0, NULL, 0), 0);      /* a service: its rules */
+
+    /* With the session's facts, as both system calls ask it. */
+    struct cred user = CRED_USER, other = { UID_USER + 1, UID_USER + 1, 0 };
+    session_test_forget();
+    KCHECK_EQ(privacy_question_can_ask(UID_USER, NULL, 0), -EHOSTDOWN);
+    session_test_login("ktuser", user);
+    KCHECK_EQ(privacy_question_can_ask(UID_USER, NULL, 0), -EHOSTDOWN);   /* console */
+    session_test_desktop_pid(FAKE_DESKTOP_PID);
+    KCHECK_EQ(privacy_question_can_ask(UID_USER, NULL, 0), 0);
+    KCHECK_EQ(privacy_question_can_ask(UID_USER + 1, NULL, 0), -EHOSTDOWN);
+    KCHECK_EQ(privacy_question_can_ask(0, NULL, 0), 0);
+
+    /* Through the system call, from a program, in each of the three. */
+    for (int state = 0; state < 3; state++) {
+        mic_test_reset(false);
+        session_test_forget();
+        if (state >= 1)
+            session_test_login(state == 2 ? "ktother" : "ktuser", state == 2 ? other : user);
+        if (state == 2)
+            session_test_desktop_pid(FAKE_DESKTOP_PID);
+        KCHECK_EQ(RUN(&user, "mictest", "nodesk"), 0);
+        KCHECK_EQ(question_for(UID_USER, "bin:mictest"), 0);
+        uint32_t quiet = 1;
+        char rule[96];
+        KCHECK_EQ(mic_access(UID_USER, "bin:mictest", &quiet, rule, sizeof rule),
+                  AUDIO_MIC_ACCESS_NOT_ASKED);
+        KCHECK_EQ(quiet, 0);                        /* no quiet time earned */
+    }
+    session_test_forget();
     mic_test_reset(false);
 }
 

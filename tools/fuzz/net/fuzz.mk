@@ -11,6 +11,13 @@
 #   make fuzz-net         every target for FUZZ_NET_SECONDS (default 300)
 #   build/fuzz-net/netfuzz-dns crash-dns.bin     replay one input
 #
+# The harnesses keep the stack's state between inputs (K37), so a crash
+# may need the inputs before it: if its file runs cleanly alone, replay
+# the whole sequence with the line the crash message gives (-seed=N
+# -runs=M, the same seeds), or run the target with -fork=1 (each input in
+# a fresh child process) to find one that crashes alone. driver.c says
+# more; tests/host/fuzz-driver-test.sh checks both.
+#
 # The targets and what they feed:
 #   frames  Ethernet, ARP, IPv4 with fragments, ICMP, UDP (fuzz_frames.c)
 #   tcp     sequences of segments and socket calls into TCP (fuzz_tcp.c)

@@ -7,13 +7,25 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "proc/cred.h"
 
 int64_t sys_audio(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5);
 
-/* May a program running as `who` change the volume or mute? (The rule is
- * in abi/audio.h; here so the tests check exactly what programs get.) */
+/* May the calling program, running as `who`, change the volume or mute?
+ * Root; the logged-in person's programs; with nobody logged in, only the
+ * session's login screen (K976). (The rule is in abi/audio.h; here so the
+ * tests check exactly what programs get.) */
 bool audio_may_change_volume(const struct cred *who);
+
+/* May a microphone or camera question for account `uid` be asked now
+ * (K663, K699)? devaccess_can_ask with the session's facts: 0, or
+ * -EHOSTDOWN with the rule in `why` (may be NULL). */
+int privacy_question_can_ask(uint32_t uid, char *why, size_t why_size);
+/* For a NOT_ASKED answer of AUDIO_MIC_INFO / CAMERA_INFO: where no
+ * question can be asked, `rule` says so and why ("not asked, and can't
+ * be: ..."); otherwise it is left as it is. */
+void privacy_not_asked_rule(uint32_t uid, char *rule, size_t size);
 
 /* THE PERSON'S OWN programs (syscall_audio.c): un-muting the microphone
  * and forgetting or denying another program's answer are taken only from

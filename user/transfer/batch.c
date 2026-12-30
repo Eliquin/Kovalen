@@ -60,37 +60,50 @@ static void on_progress(void *arg, const struct tx_progress *p)
 
 /*
  * The name of the item transferk works on now, for on_current. The item
- * index alone (tx_progress.current) has no name; TX_FILES does: the
- * items still to do (TX_FILTER_LEFT) in order, the one worked on marked
- * `current`. Items are done in order, so it is near the top of that list:
- * the first page is read (a handful of folders still open above it, or
- * files the person sent to the end, come before it). Not on the page, or
- * the lookup refused: "" - the caller says something truer than a guess.
- * The record's name is cut to its buffer (transferk is trusted no further
+ * index alone (tx_progress.current) has no name; TX_FILES does: asked
+ * with TX_FILTER_ITEM for that item it gives its one record, whatever
+ * comes before it in the list (K931: TX_FILTER_LEFT's first page, read
+ * until then, didn't hold it when more than 256 folders still open or
+ * files the person sent to the end came before it). A transferk from
+ * before K931 refuses the filter as unknown: then the first page of the
+ * items left is searched, as before. Nothing found, or the lookup
+ * refused: "" - the caller says something truer than a guess. The
+ * record's name is cut to its buffer (transferk is trusted no further
  * than its bounds).
  */
+void tb_current_name(struct tc_client *c, uint64_t job, uint32_t want, char *name,
+                     size_t size)
+{
+    if (size == 0)
+        return;
+    name[0] = '\0';
+    if (want == TJ_NONE)
+        return;
+    struct tx_files_head head;
+    struct tx_file_record *recs = NULL;
+    uint32_t next = 0;
+    struct tx_reply r;
+    int err = tc_files(c, job, want, TX_FILTER_ITEM, &head, &recs, &next, &r);
+    if (err == -EINVAL && r.rule == TX_RULE_BAD_MESSAGE)
+        err = tc_files(c, job, 0, TX_FILTER_LEFT, &head, &recs, &next, &r);
+    if (err < 0)
+        return;
+    for (uint32_t k = 0; k < head.count; k++)
+        if (recs[k].item == want || (name[0] == '\0' && recs[k].current)) {
+            snprintf(name, size, "%.*s", (int)sizeof recs[k].name - 1, recs[k].name);
+            if (recs[k].item == want)
+                break;
+        }
+    free(recs);
+}
+
 static void tell_current(struct tc_client *c, struct follow *f)
 {
     uint32_t want = f->current;
     f->named = want;
     f->next_name = uptime_ms() + NAME_EVERY_MS;
-    char name[TJ_NAME_MAX] = "";
-    if (want != TJ_NONE) {
-        struct tx_files_head head;
-        struct tx_file_record *recs = NULL;
-        uint32_t next = 0;
-        struct tx_reply r;
-        if (tc_files(c, f->id, 0, TX_FILTER_LEFT, &head, &recs, &next, &r) == 0) {
-            for (uint32_t k = 0; k < head.count; k++)
-                if (recs[k].item == want || (name[0] == '\0' && recs[k].current)) {
-                    snprintf(name, sizeof name, "%.*s", (int)sizeof recs[k].name - 1,
-                             recs[k].name);
-                    if (recs[k].item == want)
-                        break;
-                }
-            free(recs);
-        }
-    }
+    char name[TJ_NAME_MAX];
+    tb_current_name(c, f->id, want, name, sizeof name);
     f->b->on_current(f->b->arg, want, name);
 }
 

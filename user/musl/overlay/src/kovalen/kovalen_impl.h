@@ -174,6 +174,8 @@ hidden long __kv_listen(long fd, long backlog);
 hidden long __kv_accept4(long fd, void *addr, unsigned *lenp, long flags);
 hidden long __kv_shutdown(long fd, long how);
 hidden long __kv_sockname(long fd, void *addr, unsigned *lenp, int peer);
+/* K465: -EPIPE from a socket send also raises SIGPIPE unless nosignal. */
+hidden long __kv_send_result(long r, int nosignal);
 hidden long __kv_sendto(long fd, const void *data, long size, long flags, const void *addr,
                         long alen);
 hidden long __kv_recvfrom(long fd, void *buffer, long size, long flags, void *addr,

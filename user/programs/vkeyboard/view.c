@@ -18,8 +18,18 @@
  * comes from the desktop (WM_EV_KEY_TARGET, KUI_WHAT_KEY_TARGET), never
  * from a guess here.
  *
+ * MOVING AND SIZING (K786). The floating keyboard moves by its title bar,
+ * and also by the grip at the strip's left and by the gaps between the
+ * keys: a drag that starts there is handed to the desktop (kui_begin_move,
+ * WM_MOVE_START) - a press on a key always types. The docked keyboard
+ * has an edge along its top: dragging it makes the keyboard taller or
+ * shorter, within VK_DOCK_MIN_PX .. VK_DOCK_MAX_PX (and the desktop's
+ * half of the screen), and the height is kept. Both are the person's
+ * pointer only.
+ *
  * SETTINGS ("vkeyboard": /config/vkeyboard.conf in the person's home):
- *   [board]  numpad, docked, sticky       [window] width, height (points)
+ *   [board]  numpad, docked, sticky,      [window] width, height (points)
+ *            dock_height (pixels, K786)
  *   [hover]  on, ms                       [repeat] on
  *
  * HOVER TO TYPE NEVER COMES ON FROM THE FILE. Any program of the
@@ -52,6 +62,9 @@ void vk_app_init(struct vk_app *a, struct settings *prefs, bool headless)
     a->dwell_ms = ms < VK_DWELL_MIN_MS ? VK_DWELL_MIN_MS
                 : ms > VK_DWELL_MAX_MS ? VK_DWELL_MAX_MS : (uint32_t)ms;
     a->repeat_on = settings_get_bool(prefs, "repeat", "on", true);
+    int64_t dock = settings_get_int(prefs, "board", "dock_height", 0);
+    if (dock >= VK_DOCK_MIN_PX && dock <= VK_DOCK_MAX_PX)
+        a->dock_kept_px = (int32_t)dock;    /* else the screen's share */
     int64_t w = settings_get_int(prefs, "window", "width", 0);
     int64_t h = settings_get_int(prefs, "window", "height", 0);
     /* a size kept from before, if it is one a window can be */
@@ -70,6 +83,10 @@ void vk_app_init(struct vk_app *a, struct settings *prefs, bool headless)
     }
     a->status_painter.paint = vk_paint_status;
     a->status_painter.user = a;
+    a->grip_painter.paint = vk_paint_grip;
+    a->grip_painter.user = a;
+    a->edge_painter.paint = vk_paint_edge;
+    a->edge_painter.user = a;
 }
 
 void vk_save(struct vk_app *a)
@@ -82,6 +99,8 @@ void vk_save(struct vk_app *a)
     settings_set_bool(a->prefs, "hover", "on", a->dwell_on || a->dwell_offer);
     settings_set_int(a->prefs, "hover", "ms", a->dwell_ms);
     settings_set_bool(a->prefs, "repeat", "on", a->repeat_on);
+    if (a->dock_kept_px > 0)
+        settings_set_int(a->prefs, "board", "dock_height", a->dock_kept_px);
     if (a->float_w > 0 && a->float_h > 0) {
         settings_set_int(a->prefs, "window", "width", a->float_w);
         settings_set_int(a->prefs, "window", "height", a->float_h);
@@ -108,6 +127,32 @@ int32_t vk_dock_points(uint32_t screen_h, uint32_t scale)
     if (scale < 100)
         scale = 100;
     return (int32_t)(px * 100 / scale);
+}
+
+/* Points for px pixels at scale (at least 100%), and back. */
+static int32_t px_to_pt(int64_t px, uint32_t scale)
+{
+    return (int32_t)(px * 100 / (scale < 100 ? 100 : scale));
+}
+
+static int32_t pt_to_px(int64_t pt, uint32_t scale)
+{
+    return (int32_t)(pt * (scale < 100 ? 100 : scale) / 100);
+}
+
+int32_t vk_dock_height(const struct vk_app *a, uint32_t screen_h, uint32_t scale)
+{
+    if (a->dock_kept_px >= VK_DOCK_MIN_PX && a->dock_kept_px <= VK_DOCK_MAX_PX)
+        return px_to_pt(a->dock_kept_px, scale);
+    return vk_dock_points(screen_h, scale);
+}
+
+int32_t vk_dock_drag(int32_t frame_h, int32_t grab_y, int32_t y, uint32_t scale)
+{
+    /* the edge follows the pointer: as much taller as it went up */
+    int64_t h = (int64_t)frame_h - ((int64_t)y - grab_y);
+    int32_t lo = px_to_pt(VK_DOCK_MIN_PX, scale), hi = px_to_pt(VK_DOCK_MAX_PX, scale);
+    return h < lo ? lo : h > hi ? hi : (int32_t)h;
 }
 
 /* --------------------------------------------------------------- the keys -- */
@@ -278,7 +323,8 @@ int vk_setup(kui_app *app, void *user)
     if (a->docked) {
         struct input_state st;
         uint32_t h = !a->headless && input_state(&st) == 0 ? st.screen_height : 1080;
-        r = kui_dock(app, vk_dock_points(h, kui_get_choices(kui_app_ui(app))->scale));
+        a->dock_asked_pt = vk_dock_height(a, h, kui_get_choices(kui_app_ui(app))->scale);
+        r = kui_dock(app, a->dock_asked_pt);
         if (r < 0)
             return r;
     }
@@ -307,7 +353,13 @@ static uint32_t describe(kui_ui *ui, const struct vk_app *a, uint32_t at, bool a
         return at + 1;
     }
     case VK_N_GAP:
-        kui_box(ui, KUI_KEY_N("gap", at), .width = width, .height = height);
+        /* floating: a place to hold the window by (K786) */
+        if (a->docked)
+            kui_box(ui, KUI_KEY_N("gap", at), .width = width, .height = height);
+        else
+            kui_custom(ui, KUI_KEY_N("gap", at), .width = width, .height = height,
+                       .msg = MSG_GRIP, .flags = KUI_TRACK | KUI_PERSON_ONLY,
+                       .name = "Move the keyboard");
         return at + 1;
     default: {
         bool row = n->type == VK_N_ROW;
@@ -341,6 +393,13 @@ static void strip(kui_ui *ui, const struct vk_app *a)
 {
     kui_row(ui, KUI_KEY("strip"), .width = KUI_GROW, .height = KUI_FIXED(VK_STRIP_PT - 8),
             .gap = 8, .align_y = KUI_CENTER) {
+        if (!a->docked)
+            kui_custom(ui, KUI_KEY("grip"), .width = KUI_FIXED(VK_GRIP_PT), .height = KUI_GROW,
+                       .msg = MSG_GRIP, .flags = KUI_TRACK | KUI_PERSON_ONLY,
+                       .name = "Move the keyboard",
+                       .tooltip = "Drag to move the keyboard (the gaps between the keys "
+                                  "move it too)",
+                       .painter = &a->grip_painter);
         kui_custom(ui, KUI_KEY("status"), .width = KUI_GROW, .height = KUI_GROW,
                    .name = a->status_name, .tooltip = a->status_name,
                    .painter = &a->status_painter);
@@ -408,9 +467,11 @@ void vk_view(kui_ui *ui, const void *state, void *user)
     int32_t fw, fh;
     kui_frame_points(ui, &fw, &fh);
     int32_t pad_x = VK_PAD_PT, pad_y = a->docked ? 8 : VK_PAD_PT;
+    /* the docked edge takes the top padding's place, and a little more */
+    int32_t top = a->docked ? 0 : pad_y - 4, edge = a->docked ? VK_EDGE_PT : 0;
     /* the keys keep about their shape: at most a fifth wider or taller
      * than the board's own proportions, centred in the room */
-    int32_t room_w = fw - 2 * pad_x, room_h = fh - 2 * pad_y - VK_STRIP_PT;
+    int32_t room_w = fw - 2 * pad_x, room_h = fh - top - pad_y - 4 - edge - VK_STRIP_PT;
     int32_t max_w = room_w, max_h = room_h;
     if (a->board.height_q > 0 && a->board.width_q > 0 && room_w > 0 && room_h > 0) {
         int64_t wide = (int64_t)room_h * a->board.width_q * 6 / (a->board.height_q * 5);
@@ -425,26 +486,41 @@ void vk_view(kui_ui *ui, const void *state, void *user)
     if (max_h < 1)
         max_h = 1;
     kui_column(ui, KUI_KEY("window"), .width = KUI_GROW, .height = KUI_GROW,
-               .pad = { .left = pad_x, .top = pad_y - 4, .right = pad_x, .bottom = pad_y },
-               .gap = 4, .flags = KUI_PERSON_ONLY,
+               .pad = { .left = a->docked ? 0 : pad_x, .top = top,
+                        .right = a->docked ? 0 : pad_x, .bottom = pad_y },
+               .gap = a->docked ? 0 : 4, .flags = KUI_PERSON_ONLY,
                .background = KUI_TOKEN(KUI_C_WINDOW)) {
-        strip(ui, a);
-        if (a->options) {
-            options(ui, a);
-        } else {
-            kui_row(ui, KUI_KEY("room"), .width = KUI_GROW, .height = KUI_GROW,
-                    .align_x = KUI_CENTER, .align_y = KUI_CENTER) {
-                kui_open(ui, KUI_ROW,
-                         KUI_P(KUI_KEY("keys"), .width = KUI_GROW, .height = KUI_GROW,
-                               .max_width = (uint16_t)(max_w > 65535 ? 65535 : max_w),
-                               .max_height = (uint16_t)(max_h > 65535 ? 65535 : max_h),
-                               .name = a->docked ? "Keys, docked" : "Keys"));
-                /* the board's root row's children */
-                const struct vk_node *root = &a->board.nodes[0];
-                uint32_t c = 1;
-                for (uint32_t i = 0; i < root->children && c < a->board.node_count; i++)
-                    c = describe(ui, a, c, true);
-                kui_close(ui);
+        if (a->docked) {
+            char edge_name[64];
+            snprintf(edge_name, sizeof edge_name, "Keyboard height, %d points",
+                     (int)(fh > 0 ? fh : 0));
+            kui_custom(ui, KUI_KEY("edge"), .width = KUI_GROW, .height = KUI_FIXED(VK_EDGE_PT),
+                       .msg = MSG_DOCK_EDGE, .flags = KUI_TRACK | KUI_PERSON_ONLY,
+                       .cursor = KUI_CURSOR_RESIZE_UD, .name = edge_name,
+                       .tooltip = "Drag to make the keyboard taller or shorter",
+                       .painter = &a->edge_painter);
+        }
+        kui_column(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW, .gap = 4,
+                   .pad = { .left = a->docked ? pad_x : 0, .top = a->docked ? 4 : 0,
+                            .right = a->docked ? pad_x : 0 }) {
+            strip(ui, a);
+            if (a->options) {
+                options(ui, a);
+            } else {
+                kui_row(ui, KUI_KEY("room"), .width = KUI_GROW, .height = KUI_GROW,
+                        .align_x = KUI_CENTER, .align_y = KUI_CENTER) {
+                    kui_open(ui, KUI_ROW,
+                             KUI_P(KUI_KEY("keys"), .width = KUI_GROW, .height = KUI_GROW,
+                                   .max_width = (uint16_t)(max_w > 65535 ? 65535 : max_w),
+                                   .max_height = (uint16_t)(max_h > 65535 ? 65535 : max_h),
+                                   .name = a->docked ? "Keys, docked" : "Keys"));
+                    /* the board's root row's children */
+                    const struct vk_node *root = &a->board.nodes[0];
+                    uint32_t c = 1;
+                    for (uint32_t i = 0; i < root->children && c < a->board.node_count; i++)
+                        c = describe(ui, a, c, true);
+                    kui_close(ui);
+                }
             }
         }
     }
@@ -582,6 +658,69 @@ static void target_message(struct vk_app *a, const struct kui_msg *m)
     look_at_system(a);
 }
 
+/* K786: a drag on the grip or a gap moves the window - handed to the
+ * desktop once per press, as soon as it moves (a press there types
+ * nothing either way). The person's left button only. */
+static void grip_message(struct vk_app *a, const struct kui_msg *m)
+{
+    if (m->source != KUI_SOURCE_PERSON || a->docked)
+        return;
+    switch (m->what) {
+    case KUI_WHAT_DOWN:
+        a->moving = false;
+        break;
+    case KUI_WHAT_DRAG:
+        if (!a->moving && m->button == 1 && kui_begin_move(a->app, 0) == 0)
+            a->moving = true;
+        break;
+    case KUI_WHAT_UP:
+        a->moving = false;
+        break;
+    default:
+        break;
+    }
+}
+
+/* K786: the docked keyboard's edge held and dragged: the dock follows
+ * the pointer within the limits; the height is kept when it is let go. */
+static void edge_message(struct vk_app *a, const struct kui_msg *m)
+{
+    if (m->source != KUI_SOURCE_PERSON || !a->docked)
+        return;
+    uint32_t scale = kui_get_choices(kui_app_ui(a->app))->scale;
+    switch (m->what) {
+    case KUI_WHAT_DOWN:
+        if (m->button != 1)
+            return;
+        a->sizing = true;
+        a->size_grab_y = m->y;
+        break;
+    case KUI_WHAT_DRAG: {
+        if (!a->sizing)
+            return;
+        int32_t fw, fh;
+        kui_frame_points(kui_app_ui(a->app), &fw, &fh);
+        int32_t want = vk_dock_drag(fh, a->size_grab_y, m->y, scale);
+        if (want != a->dock_asked_pt && kui_dock(a->app, want) == 0)
+            a->dock_asked_pt = want;
+        break;
+    }
+    case KUI_WHAT_UP:
+        if (!a->sizing)
+            return;
+        a->sizing = false;
+        if (a->dock_asked_pt > 0) {
+            int32_t px = pt_to_px(a->dock_asked_pt, scale);
+            a->dock_kept_px = px < VK_DOCK_MIN_PX ? VK_DOCK_MIN_PX
+                            : px > VK_DOCK_MAX_PX ? VK_DOCK_MAX_PX : px;
+            vk_save(a);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 /* The window's size now, in points, kept as the floating size. */
 static void remember_size(struct vk_app *a)
 {
@@ -644,9 +783,11 @@ void vk_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         if (a->docked) {
             struct input_state st;
             uint32_t h = !a->headless && input_state(&st) == 0 ? st.screen_height : 1080;
-            height = vk_dock_points(h, kui_get_choices(kui_app_ui(app))->scale);
+            height = vk_dock_height(a, h, kui_get_choices(kui_app_ui(app))->scale);
         }
         (void)kui_dock(app, height);
+        a->dock_asked_pt = height;
+        a->sizing = a->moving = false;
         vk_save(a);
         break;
     }
@@ -686,6 +827,12 @@ void vk_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
             look_at_system(a);          /* the desktop tells us of a new layout (K788) */
             target_message(a, m);
         }
+        break;
+    case MSG_GRIP:
+        grip_message(a, m);
+        break;
+    case MSG_DOCK_EDGE:
+        edge_message(a, m);
         break;
     case MSG_DWELL_TICK:
         dwell_tick(a);

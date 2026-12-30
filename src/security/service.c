@@ -38,6 +38,7 @@
  * security_process_protected() - see PLAN.md. The kernel itself may still
  * stop it (shutdown; an unresponsive service), never a program.
  */
+#include <stddef.h>
 #include "security/security.h"
 #include "session/session.h"
 #include "security/apps.h"
@@ -237,6 +238,13 @@ int security_service_request(uint32_t kind, const char *path, const void *data, 
 
 /* Fill a log APPEND request in `out` (a kernel buffer), if events are
  * waiting and there is a store. True if it did. */
+/* The most log bytes in one APPEND: as before K224 made the request's
+ * data hold 64 KiB for the apps list - a log's lines are sealed and
+ * written a piece at a time either way, and a smaller batch keeps each
+ * request's copy small. */
+#define LOG_BATCH_MAX 16384u
+_Static_assert(LOG_BATCH_MAX <= SECURITY_REQUEST_DATA_MAX, "a log batch fits a request");
+
 static bool make_log_request(struct security_request *out)
 {
     char folder[FILE_PATH_MAX];
@@ -250,7 +258,7 @@ static bool make_log_request(struct security_request *out)
     /* The next lines of whichever log has some: the events, the
      * reports, an agent's records (security_logs_pending). */
     struct security_log_batch batch;
-    size_t n = security_logs_pending((char *)out->data, sizeof out->data, &batch);
+    size_t n = security_logs_pending((char *)out->data, LOG_BATCH_MAX, &batch);
     if (n == 0)
         return false;
     /* The file's path before anything is claimed: a store folder too
@@ -296,7 +304,11 @@ int64_t security_service_wait(struct security_request *user_out, uint64_t timeou
                                                        : timer_deadline_ms(timeout_ms);
     int64_t result = 0;
     for (;;) {
-        memset(req, 0, sizeof *req);
+        /* Only the fields before the data are cleared, and only the
+         * request's `size` bytes of data are filled and copied out
+         * (K224: the data holds 64 KiB, most requests a few hundred
+         * bytes); nothing else of the buffer leaves the kernel. */
+        memset(req, 0, offsetof(struct security_request, data));
         uint64_t flags = spin_lock_irqsave(&service_lock);
         if (slot.active && !slot.taken) {
             slot.taken = true;
@@ -335,7 +347,8 @@ int64_t security_service_wait(struct security_request *user_out, uint64_t timeou
             break;
         }
     }
-    if (result == 1 && copy_to_user(user_out, req, sizeof *req) < 0) {
+    if (result == 1 &&
+        copy_to_user(user_out, req, offsetof(struct security_request, data) + req->size) < 0) {
         /* (user_range_ok passed, so only an unmapped page gets here.) The
          * request goes back to wait for the next ask. */
         uint64_t flags = spin_lock_irqsave(&service_lock);

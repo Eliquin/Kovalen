@@ -442,6 +442,16 @@ KTEST(musl_resolver_answers_localhost_names_itself)
     run_checks(ktest_ctx, "muslnet", argv, 1);
 }
 
+/* K465: a send on a shut stream is EPIPE and, as on Linux, SIGPIPE in
+ * the sending thread unless MSG_NOSIGNAL (send, sendto, sendmsg, write,
+ * writev; ignored, blocked and at its default, which ends the program).
+ * Before K465 no signal came at all. */
+KTEST(musl_socket_send_after_shutdown_raises_sigpipe_unless_nosignal)
+{
+    const char *argv[] = { "muslnet", "sigpipe" };
+    run_checks(ktest_ctx, "muslnet", argv, 2);
+}
+
 /* K720: musl asks the person's own name servers ([dns] of
  * /config/network.conf, here muslnet's own server on 127.0.0.1:53, which
  * is why it runs as root), with a new random id for every question; set

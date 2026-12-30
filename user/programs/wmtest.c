@@ -2731,6 +2731,57 @@ static int keys_start_mode(bool now)
  * keyboard" (WM_EVENT_KEY_TARGET), the window keeping no dock. Exit 0:
  * all so; 3: no window could be opened at all (an agent can't reach the
  * desktop; the kernel test says which it expects). */
+/*
+ * `wmtest move-body` (K786, WM_MOVE_START; src/proc/desktop_dnd_test.c):
+ * a window in MOVE_BODY_COLOR asks to be moved with no press at all
+ * (ignored: the test sees it stay), says it is ready, and on the
+ * person's press in it asks again - then the desktop moves it with the
+ * test's pointer, and the window gets the button's release at once
+ * (buttons 0) and no pointer events of the drag after it. Stays until
+ * the test's done file appears.
+ */
+#define MOVE_BODY_READY "/tmp/wmtest-move.ready"
+#define MOVE_BODY_DONE  "/tmp/wmtest-move.done"
+static int move_body_mode(void)
+{
+    int err = 0;
+    struct wm_window *w = wm_window_open("wmtest move", 240, 160, WM_FLAG_RESIZABLE, "app", &err);
+    CHECK(w != NULL);
+    if (w == NULL)
+        return 1;
+    gfx_clear(wm_window_surface(w), gfx_rgb(0x12, 0xAB, 0x34));
+    CHECK(wm_window_present(w, NULL, 0) == 0);
+    sleep_ms(300);
+    CHECK(wm_window_move_start(w) == 0);       /* no press: the desktop ignores it */
+    CHECK(wm_window_move_start(NULL) == -EINVAL);
+    write_file(MOVE_BODY_READY, "ready");
+    bool pressed = false, released = false;
+    uint32_t after = 0;                         /* pointer events after the release */
+    uint64_t deadline = uptime_ms() + 30000;
+    while (uptime_ms() < deadline && !exists(MOVE_BODY_DONE)) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1 || e.type != WM_EVENT_POINTER || e.window != w)
+            continue;
+        const struct input_event *in = &e.input;
+        if (!pressed && (in->changed & BUTTON_LEFT) && (in->buttons & BUTTON_LEFT)) {
+            pressed = true;
+            CHECK(wm_window_move_start(w) == 0);
+        } else if (pressed && !released && !(in->buttons & BUTTON_LEFT)) {
+            released = true;
+        } else if (released && in->buttons != 0) {
+            after++;                            /* the drag's moves are not ours */
+        }
+    }
+    CHECK(pressed);
+    CHECK(released);
+    CHECK(after == 0);
+    if (!pressed || !released || after != 0)
+        printf("wmtest move-body: pressed %d, released %d, %u events after\n", pressed,
+               released, after);
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
 static int keys_stranger_mode(void)
 {
     int err = 0;
@@ -2936,6 +2987,8 @@ int main(int argc, char **argv)
         r = keys_start_mode(true);
     else if (argc == 2 && strcmp(argv[1], "keys-stranger") == 0)
         r = keys_stranger_mode();
+    else if (argc == 2 && strcmp(argv[1], "move-body") == 0)
+        r = move_body_mode();
     else if (argc == 2 && strcmp(argv[1], "mag-stranger") == 0)
         r = mag_stranger_mode();
     else if (argc == 2 && strcmp(argv[1], "snip-stranger") == 0)
@@ -2951,7 +3004,8 @@ int main(int argc, char **argv)
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
                "              choose-gone | choose-full | fill N | fill-big N |\n"
-               "              keys-target [NAME] | keys-start [now] | keys-stranger | mag-stranger | snip-stranger]\n"
+               "              keys-target [NAME] | keys-start [now] | keys-stranger | move-body |\n"
+               "              mag-stranger | snip-stranger]\n"
                "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");

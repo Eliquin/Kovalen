@@ -60,11 +60,12 @@
  *   window.width/height
  */
 #include "settingsapp.h"
+#include "desk_icons.h"
 #include "golden.h"
 
 struct app_state app;
 
-#define CAT_MAX          32
+#define CAT_MAX          48      /* the pages (33 with Desktop icons, K1023) */
 #define SIDEBAR_W        220             /* points */
 #define SIDEBAR_W_NARROW 176
 #define COLUMN_MAX       680
@@ -934,7 +935,8 @@ void settings_headless_end(kui_app *a)
 
 int settings_scene(int which, struct gfx_surface *out)
 {
-    static const struct { const char *page, *search; int32_t w, h; } scenes[SETTINGS_SCENE_COUNT] = {
+    static const struct { const char *page, *search; int32_t w, h; const char *anchor; }
+        scenes[SETTINGS_SCENE_COUNT] = {
         [SETTINGS_SCENE_APPEARANCE]    = { "personalisation", "", 900, 620 },
         [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", "", 900, 620 },
         [SETTINGS_SCENE_REGION]        = { "time/region", "", 900, 620 },
@@ -948,6 +950,24 @@ int settings_scene(int which, struct gfx_surface *out)
         [SETTINGS_SCENE_PANEL_CONTRAST] = { "personalisation/panel", "", 900, 620 },
         [SETTINGS_SCENE_PANEL_LIGHT]    = { "personalisation/panel", "", 900, 620 },
         [SETTINGS_SCENE_DEFAULTS]       = { "apps/defaults", "", 900, 900 },
+        /* K1023: Desktop icons - changed choices in the dark theme, the
+         * usual ones in the light, Auto arrange in high contrast */
+#define DESK_ICONS_SCENE { "personalisation/desktop-icons", "", 900, 1300 }
+        [SETTINGS_SCENE_DESKTOP_ICONS]          = DESK_ICONS_SCENE,
+        [SETTINGS_SCENE_DESKTOP_ICONS_LIGHT]    = DESK_ICONS_SCENE,
+        [SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST] = DESK_ICONS_SCENE,
+#undef DESK_ICONS_SCENE
+        /* (K1030-K1033) the panel page scrolled to its end, where the
+         * launcher's section is (kui_reveal brings the last card, Start
+         * again, into sight at the bottom), with settings that can be
+         * saved (in memory) so its controls are live: Search hidden, the
+         * icons 96 px apart */
+        [SETTINGS_SCENE_LAUNCHER]          = { "personalisation/panel", "", 900, 900,
+                                               "Usual arrangement" },
+        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "personalisation/panel", "", 900, 900,
+                                               "Usual arrangement" },
+        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "personalisation/panel", "", 900, 900,
+                                               "Usual arrangement" },
     };
     memset(out, 0, sizeof *out);
     if (which < 0 || which >= SETTINGS_SCENE_COUNT)
@@ -957,8 +977,53 @@ int settings_scene(int which, struct gfx_surface *out)
         return -ENOMEM;
     kui_app *a = NULL;
     scene_high_contrast = which == SETTINGS_SCENE_ACCESSIBILITY_CONTRAST ||
-                          which == SETTINGS_SCENE_PANEL_CONTRAST;
-    bool light = which == SETTINGS_SCENE_PANEL_LIGHT;
+                          which == SETTINGS_SCENE_PANEL_CONTRAST ||
+                          which == SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST ||
+                          which == SETTINGS_SCENE_LAUNCHER_CONTRAST;
+    bool light = which == SETTINGS_SCENE_PANEL_LIGHT ||
+                 which == SETTINGS_SCENE_DESKTOP_ICONS_LIGHT ||
+                 which == SETTINGS_SCENE_LAUNCHER_LIGHT;
+    /* The desktop icons' pictures: a desktop.conf and a screen of their
+     * own (1280 x 800, the panel at the top), whatever the machine's. */
+    bool icons_scene = which >= SETTINGS_SCENE_DESKTOP_ICONS &&
+                       which <= SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST;
+    struct settings *was_desktop = app.desktop;
+    int32_t was_w = app.screen_w, was_h = app.screen_h;
+    if (icons_scene) {
+        (void)dir_create("/tmp/settings-scene-icons");
+        app.desktop = settings_open_in("/tmp/settings-scene-icons", "desktop");
+        if (app.desktop == NULL) {
+            app.desktop = was_desktop;
+            (void)dir_delete("/tmp/settings-scene-icons");
+            gfx_surface_free(out);
+            memset(out, 0, sizeof *out);
+            return -ENOMEM;
+        }
+        settings_remove_all(app.desktop);
+        struct desk_icon_prefs ip;
+        desk_icon_prefs_default(&ip);
+        if (which == SETTINGS_SCENE_DESKTOP_ICONS)
+            desk_icon_prefs_read(&ip, "large", "top-right", 40, 30, 12, 8, "free", false);
+        else if (which == SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST)
+            ip.arrange = DESK_ARRANGE_AUTO;
+        if (which != SETTINGS_SCENE_DESKTOP_ICONS_LIGHT)
+            (void)desk_icon_prefs_write(app.desktop, &ip);
+        app.screen_w = 1280;
+        app.screen_h = 800;
+    }
+    struct settings *saved_desktop = app.desktop;
+    if (scenes[which].anchor != NULL) {
+        /* desktop settings kept in memory only (the folder doesn't exist) */
+        app.desktop = settings_open_in("/settings-scene-no-such-folder", "desktop");
+        if (app.desktop == NULL) {
+            app.desktop = saved_desktop;
+            gfx_surface_free(out);
+            memset(out, 0, sizeof *out);
+            return -ENOMEM;
+        }
+        (void)settings_set_string(app.desktop, "launcher", "hidden_shortcuts", "search");
+        (void)settings_set_int(app.desktop, "launcher", "column_spacing", 96);
+    }
     int r = settings_headless_start(scenes[which].page, w, h, &a);
     if (r == 0 && (scene_high_contrast || light)) {
         /* what the runner does when the desktop says high contrast is on
@@ -978,13 +1043,30 @@ int settings_scene(int which, struct gfx_surface *out)
                                .text_len = (uint32_t)strlen(q), .time_ms = st.now };
         kui_app_event(a, &e);
     }
+    if (r == 0 && scenes[which].anchor != NULL) {
+        kui_id row = parts_anchor(scenes[which].anchor);
+        r = row != 0 ? kui_reveal(kui_app_ui(a), row) : -ENOENT;
+        if (r == 0)
+            r = kui_app_frame(a, w, h);
+    }
     if (r == 0)
         r = settings_headless_settle(a, w, h, 6);
     if (r == 0)
         kui_paint(kui_app_ui(a), out, true);
     if (a != NULL)
         settings_headless_end(a);
+    if (scenes[which].anchor != NULL) {
+        settings_close(app.desktop);
+        app.desktop = saved_desktop;
+    }
     scene_high_contrast = false;
+    if (icons_scene) {
+        settings_close(app.desktop);    /* never saved: nothing to clean up */
+        (void)dir_delete("/tmp/settings-scene-icons");
+        app.desktop = was_desktop;
+        app.screen_w = was_w;
+        app.screen_h = was_h;
+    }
     if (r < 0) {
         gfx_surface_free(out);
         memset(out, 0, sizeof *out);

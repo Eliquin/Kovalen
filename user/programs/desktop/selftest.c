@@ -26,6 +26,7 @@
  */
 #include "desktop.h"
 #include "transfer/client.h"
+#include "transfer/batch.h"
 
 #define CHECK SELFTEST_CHECK
 
@@ -53,8 +54,8 @@ static void arrange_rules(void)
           cells[4].row);
 
     /* Saved places first, the rest in the free cells around them. */
-    want[0] = (struct place_want){ true, 2, 3 };
-    want[3] = (struct place_want){ true, 0, 1 };
+    want[0] = (struct place_want){ .saved = true, .column = 2, .row = 3 };
+    want[3] = (struct place_want){ .saved = true, .column = 0, .row = 1 };
     places_arrange(want, 5, 3, 4, cells, &more);
     CHECK(at(&cells[0], 2, 3) && at(&cells[3], 0, 1), "the saved ones where they were saved");
     CHECK(at(&cells[1], 0, 0) && at(&cells[2], 0, 2) && at(&cells[4], 0, 3),
@@ -63,8 +64,8 @@ static void arrange_rules(void)
 
     /* Two names saved on one cell: the first in name order keeps it. */
     memset(want, 0, sizeof want);
-    want[1] = (struct place_want){ true, 1, 1 };
-    want[2] = (struct place_want){ true, 1, 1 };
+    want[1] = (struct place_want){ .saved = true, .column = 1, .row = 1 };
+    want[2] = (struct place_want){ .saved = true, .column = 1, .row = 1 };
     places_arrange(want, 3, 3, 4, cells, &more);
     CHECK(at(&cells[1], 1, 1), "the first keeps the cell");
     CHECK(at(&cells[0], 0, 0) && at(&cells[2], 0, 1), "the other takes a free one: (%d,%d)",
@@ -73,7 +74,7 @@ static void arrange_rules(void)
     /* A cell off a smaller grid (a smaller screen): placed elsewhere; the
      * same want on the big grid puts it back. */
     memset(want, 0, sizeof want);
-    want[0] = (struct place_want){ true, 5, 0 };
+    want[0] = (struct place_want){ .saved = true, .column = 5, .row = 0 };
     places_arrange(want, 2, 3, 4, cells, &more);
     CHECK(at(&cells[0], 0, 0) && at(&cells[1], 0, 1), "off the grid: the first free cell");
     places_arrange(want, 2, 8, 4, cells, &more);
@@ -83,7 +84,7 @@ static void arrange_rules(void)
      * last ones in name order are not shown - also when one was saved on
      * the "more" cell. */
     memset(want, 0, sizeof want);
-    want[1] = (struct place_want){ true, 2, 1 };
+    want[1] = (struct place_want){ .saved = true, .column = 2, .row = 1 };
     shown = places_arrange(want, 8, 3, 2, cells, &more);
     CHECK(more && shown == 5, "eight in six cells: five shown and \"more\" (%lu)",
           (unsigned long)shown);
@@ -98,11 +99,12 @@ static void arrange_rules(void)
     CHECK(!more && shown == 6, "six in six cells: all of them");
 }
 
-/* places_move and places_align. */
+/* places_move. */
 static void move_rules(void)
 {
     /* 4 x 3 cells; icons at (0,0) (0,1) (0,2). */
-    struct icon_cell start[3] = { { 0, 0 }, { 0, 1 }, { 0, 2 } }, cells[3];
+    struct icon_cell start[3] = { { .column = 0, .row = 0 }, { .column = 0, .row = 1 },
+                                  { .column = 0, .row = 2 } }, cells[3];
     bool moving[3] = { true, true, false };
     memcpy(cells, start, sizeof cells);
     CHECK(places_move(cells, 3, moving, 0, 2, 0, 4, 3, false), "moved");
@@ -142,12 +144,6 @@ static void move_rules(void)
     memcpy(cells, start, sizeof cells);
     CHECK(!places_move(cells, 3, one, 0, 0, 0, 4, 3, false), "no offset: not moved");
 
-    /* Align: the gaps close, the reading order stays. */
-    struct icon_cell spread[3] = { { 2, 1 }, { 0, 2 }, { 3, 0 } };
-    places_align(spread, 3, 4, 3);
-    CHECK(at(&spread[1], 0, 0) && at(&spread[0], 0, 1) && at(&spread[2], 0, 2),
-          "aligned in reading order: (%d,%d) (%d,%d) (%d,%d)", spread[0].column,
-          spread[0].row, spread[1].column, spread[1].row, spread[2].column, spread[2].row);
 }
 
 /* Does `path`'s text contain `part`? */
@@ -174,7 +170,8 @@ static void settings_round_trip(const char *root)
     memset(long_name, 'q', 200);
     long_name[200] = '\0';
     const char *names[] = { "a.txt", "Folder", "odd \"name\", with, commas = [and] \\", long_name };
-    struct icon_cell cells[4] = { { 3, 1 }, { 0, 0 }, { 7, 2 }, { 1, 4 } };
+    struct icon_cell cells[4] = { { .column = 3, .row = 1 }, { .column = 0, .row = 0 },
+                                  { .column = 7, .row = 2 }, { .column = 1, .row = 4 } };
 
     struct settings *s = settings_open_in(root, "desktop");
     CHECK(s != NULL, "opened the settings in %s", root);
@@ -195,7 +192,7 @@ static void settings_round_trip(const char *root)
 
     /* Only new names (a screen change, new icons): the old entries stay. */
     const char *more_names[] = { "a.txt", "new.txt" };
-    struct icon_cell moved[2] = { { 0, 3 }, { 2, 2 } };
+    struct icon_cell moved[2] = { { .column = 0, .row = 3 }, { .column = 2, .row = 2 } };
     places_store(s, more_names, moved, 2, false);
     CHECK(places_get(s, "a.txt", &column, &row) && column == 3 && row == 1,
           "a saved place is not overwritten: (%d,%d)", (int)column, (int)row);
@@ -211,7 +208,7 @@ static void settings_round_trip(const char *root)
           "names gone are forgotten: %lu left", (unsigned long)places_count(s));
 
     /* Not shown (no room): its entry stays as it is. */
-    struct icon_cell hidden[2] = { { -1, -1 }, { 2, 2 } };
+    struct icon_cell hidden[2] = { { .column = -1, .row = -1 }, { .column = 2, .row = 2 } };
     places_store(s, more_names, hidden, 2, true);
     CHECK(places_get(s, "a.txt", &column, &row) && column == 0 && row == 3,
           "a hidden icon keeps its saved place");
@@ -265,6 +262,46 @@ static void settings_round_trip(const char *root)
     file_delete(path);
 }
 
+/* K1023: free places ("@X,Y,NAME") beside cells, written and read back;
+ * a rename keeps a free place; a cell store over a free one replaces it. */
+static void free_round_trip(const char *root)
+{
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/desktop.conf", root);
+    const char *names[] = { "free.txt", "cell.txt", "far.txt" };
+    struct icon_cell cells[3] = {
+        { .column = 3, .row = 2, .free = true, .x = 333, .y = 211 },
+        { .column = 1, .row = 4 },
+        { .column = 0, .row = 0, .free = true, .x = 99999, .y = 5 },    /* can't be read back */
+    };
+    struct settings *s = settings_open_in(root, "desktop");
+    CHECK(s != NULL && places_store(s, names, cells, 3, true) == 0, "free places saved");
+    settings_close(s);
+    CHECK(file_says(path, "\"@333,211,free.txt\"") && file_says(path, "\"1,4,cell.txt\""),
+          "written as @X,Y and as a cell");
+    s = settings_open_in(root, "desktop");
+    struct place_want w;
+    places_want(s, "free.txt", &w);
+    CHECK(w.saved && w.free && w.x == 333 && w.y == 211, "a free place read back");
+    int32_t column, row;
+    CHECK(!places_get(s, "free.txt", &column, &row), "a free place is not a cell");
+    places_want(s, "cell.txt", &w);
+    CHECK(w.saved && !w.free && w.column == 1 && w.row == 4, "a cell read back");
+    places_want(s, "far.txt", &w);
+    CHECK(!w.saved, "a place too far to read back is not saved");
+    places_rename(s, "free.txt", "moved.txt");
+    places_want(s, "moved.txt", &w);
+    CHECK(w.saved && w.free && w.x == 333 && w.y == 211, "renamed: the free place goes with it");
+    struct icon_cell snapped[1] = { { .column = 2, .row = 2 } };
+    const char *one[] = { "moved.txt" };
+    places_store(s, one, snapped, 1, true);
+    places_want(s, "moved.txt", &w);
+    CHECK(w.saved && !w.free && w.column == 2 && w.row == 2, "snapped: saved as a cell");
+    places_forget(s);
+    settings_close(s);
+    file_delete(path);
+}
+
 /* ------------------------------------------------- the microphone pill -- */
 
 void micpill_selftest(void)
@@ -315,6 +352,7 @@ void places_selftest(const char *root)
     arrange_rules();
     move_rules();
     settings_round_trip(root);
+    free_round_trip(root);
 }
 
 /* ------------------------------------------------------------- the jobs -- */
@@ -608,6 +646,123 @@ static void jobs_checks(const char *root, const char *service)
     CHECK(whole, "its totals, once whole: %d items of 8 bytes and the folder", MANY);
     n = hand_back(h, 8);
     CHECK(n == 1 && h[0].items == 1 && there(dest, "many"), "the folder copied");
+    /* The box's name when more than a page of files comes before the
+     * one copied (K931): the folder is copied again; once the job has
+     * listed its files it is paused (so the choices are taken at once,
+     * however fast the copy runs - on one CPU it outran them), the 500
+     * files from row 200 of those left are sent to the end (Last), and
+     * it resumes; once the copy is past them the item worked on has
+     * hundreds of rows before it among those left. The box's own lookup
+     * (tb_current_name) must name it all the same; with TX_FILTER_LEFT's
+     * first page it said nothing. (Paused, the box's job may end as
+     * paused: the transferk job is followed here to its end.) */
+    {
+        char later_dest[FILE_PATH_MAX];
+        path_join(root, "jobs-later", later_dest);
+        CHECK(dir_create(later_dest) == 0, "made %s", later_dest);
+        struct tc_client lc;
+        bool connected = tc_connect_name(&lc, service) == 0;
+        CHECK(connected, "connect to send files to the end");
+        struct desk_job *lj = jobs_add(manys, 1, later_dest, false, false, false);
+        uint64_t tx = 0;
+        unsigned landed = 0, looked = 0, named = 0;
+        uint32_t last_sent = 0;
+        bool sent = false, ended = false;
+        char unnamed_why[64] = "";
+        static uint32_t ids[2 * TX_FILES_PER_CALL];
+        for (uint64_t until = uptime_ms() + 60000; connected && lj != NULL && !ended &&
+                 uptime_ms() < until;
+             sleep_ms(1)) {
+            struct tx_job_record *all = NULL, rec;
+            memset(&rec, 0, sizeof rec);
+            uint32_t count = 0;
+            struct tx_reply r;
+            bool found = false;
+            if (tc_list(&lc, &all, &count, &r) == 0)
+                for (uint32_t i = 0; i < count; i++)
+                    if (strcmp(all[i].dest, later_dest) == 0 &&
+                        (tx == 0 || all[i].job == tx)) {
+                        rec = all[i];
+                        found = true;
+                    }
+            free(all);
+            if (!found)
+                continue;
+            tx = rec.job;
+            ended = rec.state == TX_FINISHED || rec.state == TX_FAILED ||
+                    rec.state == TX_CANCELLED;
+            if (!sent) {
+                /* Listed yet? (Until then Last is refused, -EAGAIN.) */
+                struct tx_files_head head;
+                struct tx_file_record *recs = NULL;
+                uint32_t next = 0;
+                if (tc_files(&lc, tx, 200, TX_FILTER_LEFT, &head, &recs, &next, &r) < 0)
+                    continue;
+                uint32_t probe = head.count > 0 ? recs[0].item : TJ_NONE;
+                free(recs);
+                if (probe == TJ_NONE || tc_file_act(&lc, tx, probe, TX_FILE_LAST, &r) < 0)
+                    continue;
+                sent = true;
+                CHECK(tc_control(&lc, TX_PAUSE, tx, &r) == 0, "paused: %s", r.text);
+                for (int k = 0; k < 5000; k++) {
+                    struct tx_job_record *list = NULL;
+                    uint32_t c2 = 0;
+                    bool paused = false;
+                    if (tc_list(&lc, &list, &c2, &r) == 0)
+                        for (uint32_t i = 0; i < c2; i++)
+                            paused |= list[i].job == tx && list[i].state == TX_PAUSED;
+                    free(list);
+                    if (paused)
+                        break;
+                    sleep_ms(1);
+                }
+                uint32_t got = 0;
+                for (uint32_t from = 200; from < 700 && got < 2 * TX_FILES_PER_CALL;) {
+                    if (tc_files(&lc, tx, from, TX_FILTER_LEFT, &head, &recs, &next, &r) < 0)
+                        break;
+                    for (uint32_t k = 0; k < head.count && from + k < 700 &&
+                                         got < 2 * TX_FILES_PER_CALL; k++)
+                        ids[got++] = recs[k].item;
+                    free(recs);
+                    recs = NULL;
+                    if (head.count == 0)
+                        break;
+                    from += head.count;
+                }
+                for (uint32_t k = 0; k < got; k++)
+                    if (tc_file_act(&lc, tx, ids[k], TX_FILE_LAST, &r) == 0) {
+                        landed++;
+                        if (ids[k] > last_sent)
+                            last_sent = ids[k];
+                    }
+                CHECK(tc_control(&lc, TX_RESUME, tx, &r) == 0, "resumed: %s", r.text);
+                continue;
+            }
+            /* Past the files sent to the end, and they still wait: the
+             * item worked on has `landed` rows before it. */
+            if (rec.state != TX_RUNNING || rec.current == TJ_NONE || rec.current <= last_sent ||
+                landed <= TX_FILES_PER_CALL)
+                continue;
+            char name[FILE_NAME_MAX];
+            tb_current_name(&lc, tx, rec.current, name, sizeof name);
+            looked++;
+            if (name[0] != '\0')
+                named++;
+            else
+                snprintf(unnamed_why, sizeof unnamed_why, "item %u", rec.current);
+        }
+        printf("desktop selftest: %u files sent to the end; the item worked on after them "
+               "looked up %u times, named %u\n", landed, looked, named);
+        CHECK(ended, "the job ended");
+        CHECK(landed > TX_FILES_PER_CALL, "more than a page sent to the end (%u)", landed);
+        CHECK(looked > 0 && named == looked,
+              "the box names the item worked on behind %u files sent to the end (%u of %u; "
+              "%s)", landed, named, looked, unnamed_why);
+        if (connected)
+            tc_close(&lc);
+        n = hand_back(h, 8);
+        CHECK(n == 1 && there(later_dest, "many"), "copied again");
+    }
     /* Delete: a transferk Trash job (the Trash's only writer, TR4
      * review), started at once even while copies wait their turn. */
     jobs_hold(true);

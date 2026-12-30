@@ -223,7 +223,9 @@ KTEST(audio_volume_belongs_to_the_person_logged_in)
         /* Skipped: someone is logged in. */
         return;
     }
-    KCHECK(audio_may_change_volume(&user));         /* nobody to protect */
+    /* Nobody logged in: root and the login screen only (K976), never
+     * an account's program (this test thread is no login screen). */
+    KCHECK(!audio_may_change_volume(&user));
 }
 
 /* ------------------------------------------------ the real driver -- */

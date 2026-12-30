@@ -554,14 +554,18 @@ static void paint_history_entry(void *user, struct gfx_surface *s, struct gfx_re
     int32_t pad = kui_scaled(10, scale);
     const struct gfx_font *small = kcalc_sans_pick(kui_scaled(12, scale));
     char top[SCI_HIST_TEXT + 8];
-    snprintf(top, sizeof top, "%s %s", e->shown, e->approximate ? "\xE2\x89\x88" : "=");
+    if (e->basic)
+        snprintf(top, sizeof top, "%s", e->shown);      /* "5 + 3 =" has its = */
+    else
+        snprintf(top, sizeof top, "%s %s", e->shown, e->approximate ? "\xE2\x89\x88" : "=");
+    bool off = (state & KUI_ST_DISABLED) != 0;
     int32_t room = r.w - 2 * pad;
     size_t len = strlen(top);
     int32_t w = kc_text_width(small, top, len);
     struct gfx_rect old = s->clip;
     s->clip = gfx_rect_intersect(old, gfx_rect_make(r.x + pad, r.y, room, r.h));
     kc_text_draw(s, small, w > room ? r.x + pad : r.x + r.w - pad - w, r.y + kui_scaled(6, scale),
-                 top, len, theme->color[KUI_C_TEXT_2]);
+                 top, len, theme->color[off ? KUI_C_DISABLED : KUI_C_TEXT_2]);
     const struct gfx_font *big = kcalc_sans_pick(kui_scaled(19, scale));
     len = strlen(e->result);
     w = kc_text_width(big, e->result, len);
@@ -571,7 +575,7 @@ static void paint_history_entry(void *user, struct gfx_surface *s, struct gfx_re
     }
     kc_text_draw(s, big, w > room ? r.x + pad : r.x + r.w - pad - w,
                  r.y + r.h - kui_scaled(6, scale) - big->line_height, e->result, len,
-                 theme->color[KUI_C_TEXT]);
+                 theme->color[off ? KUI_C_DISABLED : KUI_C_TEXT]);
     s->clip = old;
 }
 
@@ -586,7 +590,7 @@ static void paint_bin(void *user, struct gfx_surface *s, struct gfx_rect r,
                 theme->color[(state & KUI_ST_DISABLED) ? KUI_C_DISABLED : KUI_C_TEXT_2]);
 }
 
-void sci_history_list(kui_ui *ui, const struct kc_app *a)
+void sci_history_list(kui_ui *ui, const struct kc_app *a, bool for_basic)
 {
     const struct sci *s = &a->sci;
     if (s->history_count == 0) {
@@ -598,15 +602,20 @@ void sci_history_list(kui_ui *ui, const struct kc_app *a)
     kui_scroll(ui, KUI_KEY_N("entries", s->history_generation), .width = KUI_GROW,
                .height = KUI_GROW, .pad = { .left = 6, .right = 6 }, .gap = 2) {
         for (int i = 0; i < s->history_count; i++) {
-            history_refs[i].e = &s->history[i];
+            const struct sci_history_entry *e = &s->history[i];
+            /* the Basic view can't take every line: greyed, with why */
+            const char *refusal = for_basic ? sci_history_basic_refusal(e, NULL) : NULL;
+            history_refs[i].e = e;
             struct kui_painter painter = {
                 .paint_state = paint_history_entry, .user = &history_refs[i],
-                .version = kc_hash(kc_hash(0, s->history[i].shown), s->history[i].result),
+                .version = kc_hash(kc_hash(0, e->shown), e->result) ^ (refusal != NULL),
             };
             kui_custom(ui, KUI_KEY_N("entry", (uint64_t)i), .width = KUI_GROW,
                        .height = KUI_FIXED(58), .painter = &painter,
-                       .msg = MSG_SCI_HISTORY + i, .flags = KUI_FOCUSABLE,
-                       .name = s->history[i].result, .tooltip = s->history[i].expression);
+                       .msg = (for_basic ? MSG_BASIC_HISTORY : MSG_SCI_HISTORY) + i,
+                       .flags = refusal != NULL ? KUI_DISABLED : KUI_FOCUSABLE,
+                       .name = e->result,
+                       .tooltip = refusal != NULL ? refusal : e->expression);
         }
     }
 }
@@ -620,7 +629,7 @@ static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width)
             kui_text(ui, "History", KUI_KEY("title"), .width = KUI_GROW,
                      .font = KUI_FONT(KUI_F_STRONG));
         }
-        sci_history_list(ui, a);
+        sci_history_list(ui, a, false);
         kui_row(ui, KUI_KEY("history-foot"), .width = KUI_GROW, .height = KUI_FIXED(40),
                 .pad = { .right = 10, .bottom = 6 }, .align_y = KUI_CENTER) {
             kui_box(ui, .width = KUI_GROW);

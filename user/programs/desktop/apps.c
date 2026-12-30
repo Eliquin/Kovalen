@@ -68,6 +68,8 @@ static void rebuild(void)
                             false, NULL, a->category };
     }
     app_count = count;
+    stacks_forget();                    /* the pins and stacks name apps by key:
+                                           mapped to the new indexes (K1037) */
 }
 
 /* The installed apps (security/apps.h): looked at again every few

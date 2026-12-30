@@ -44,6 +44,7 @@
 #include "security.h"
 #include "settings.h"
 #include "system_prefs.h"
+#include "lib/time.h"
 
 #define AGENTS_LISTED       32          /* = the kernel's AGENTS_MAX       */
 
@@ -53,6 +54,7 @@
 #define SWEEP_EVERY_MS      (5u * 60 * 1000)    /* then every 5 minutes; 1 h is the
                                                  * shortest age, so at most 5 min late */
 #define SWEEP_ITEMS_MAX     256u                /* per job; the rest the next sweep */
+#define SWEEP_AGAIN_MS      (30u * 1000)        /* after a limit's job: look again soon */
 
 struct os_state {
     char    dir[FILE_PATH_MAX];         /* the journals                     */
@@ -685,17 +687,148 @@ static int sweep_trash(struct ts_service *s, uint32_t age, int64_t now, uint64_t
     return err;
 }
 
-/* The sweep as the loop runs it: the person's setting, read now. */
-static void sweep_now(struct ts_service *s)
+/*
+ * THE TRASH'S LIMITS (K895; docs/TRANSFERS.md 17): "when the disk is low"
+ * (as Windows' Storage Sense) and a size limit (as the Recycle Bin's).
+ * Both off unless the person chose them in Settings > Storage > Trash
+ * (person-only). When the Trash's volume has less free space than the
+ * chosen share, or the Trash holds more than the chosen size, the items
+ * with the oldest notes go first, one job of at most SWEEP_ITEMS_MAX
+ * items, until what they hold covers the shortfall. Only items whose
+ * date in the Trash is known are ever chosen (trash_oldest), so nothing
+ * the age rule keeps for ever goes here either. Every item is logged
+ * with its date and size before its job is made; the Transfers window
+ * shows the job like the age rule's.
+ */
+#define LIMIT_NOTES_MAX     16384u      /* notes read per look (oldest of these)  */
+#define LIMIT_WALK_ENTRIES  1000000u    /* entries counted for the Trash's size   */
+#define LIMIT_ITEM_ENTRIES  100000u     /* ... and for one item, per look         */
+
+struct trash_limits {
+    uint32_t low_percent;               /* 0: never                               */
+    uint64_t max_bytes;                 /* 0: no limit                            */
+    uint64_t volume_total, volume_free; /* the Trash's volume (fs_info)           */
+};
+
+static uint32_t limit_notes_max = LIMIT_NOTES_MAX;     /* (the self-test lowers it) */
+
+/* How many bytes the limits want freed now (0: none), and why, in words
+ * for the log. A Trash whose size couldn't all be counted is judged by
+ * what was counted: it is at least that big, so nothing is deleted on a
+ * guess. */
+static uint64_t limits_shortfall(const struct trash_limits *l, const char *files,
+                                 char *why, size_t why_size)
+{
+    uint64_t need = 0;
+    why[0] = '\0';
+    if (l->low_percent != 0 && l->volume_total != 0) {
+        uint64_t want = l->volume_total / 100 * l->low_percent;
+        if (l->volume_free < want) {
+            need = want - l->volume_free;
+            snprintf(why, why_size, "free space under %u%%", l->low_percent);
+        }
+    }
+    if (l->max_bytes != 0) {
+        uint64_t size = 0;
+        uint32_t budget = LIMIT_WALK_ENTRIES;
+        bool partial = false;
+        if (trash_tree_bytes(files, &budget, &size, &partial) == 0 && size > l->max_bytes &&
+            size - l->max_bytes > need) {
+            need = size - l->max_bytes;
+            snprintf(why, why_size, "the Trash over its limit of %llu MB",
+                     (unsigned long long)(l->max_bytes >> 20));
+        }
+    }
+    return need;
+}
+
+/* One look with limits `l` at `now`: the job's number in *job (0 if
+ * nothing had to go). 0, or why not (-EBUSY: another Trash job waits; the
+ * next look tries again). */
+static int limit_sweep(struct ts_service *s, const struct trash_limits *l, int64_t now,
+                       uint64_t *job)
+{
+    *job = 0;
+    if (st.trash[0] == '\0' || s->trash_files[0] == '\0' ||
+        (l->low_percent == 0 && l->max_bytes == 0) || now <= 0)
+        return 0;
+    char why[64];
+    uint64_t need = limits_shortfall(l, s->trash_files, why, sizeof why);
+    if (need == 0)
+        return 0;
+    static struct trash_aged aged[SWEEP_ITEMS_MAX];             /* (main thread only) */
+    bool partial = false;
+    int found = trash_oldest(st.trash, now, aged, SWEEP_ITEMS_MAX, limit_notes_max, &partial);
+    if (found < 0)
+        return found == -ENOENT ? 0 : found;
+    /* Oldest first until what they hold covers the shortfall. An item
+     * whose size could not all be counted holds at least what was: it is
+     * taken, and the look stops there (the next one measures again). */
+    const char *list[SWEEP_ITEMS_MAX];
+    uint64_t sizes[SWEEP_ITEMS_MAX];
+    uint32_t count = 0;
+    uint64_t freed = 0;
+    for (int i = 0; i < found && freed < need; i++) {
+        char item[FILE_PATH_MAX];
+        if (path_join(s->trash_files, aged[i].name, item) < 0)
+            continue;
+        uint64_t bytes = 0;
+        uint32_t budget = LIMIT_ITEM_ENTRIES;
+        bool cut = false;
+        if (trash_tree_bytes(item, &budget, &bytes, &cut) < 0)
+            continue;                   /* gone meanwhile */
+        list[count] = aged[i].name;
+        sizes[count++] = bytes;
+        freed += bytes;
+        if (cut)
+            break;
+    }
+    if (count == 0)
+        return 0;                       /* nothing with a known date to take */
+    int err = ts_trash_expire(s, list, count, job);
+    if (err < 0)
+        return err;
+    program_log(LOG_INFO, "transferk: auto-delete (%s): %u item%s, %llu bytes, oldest first "
+                "(job %llu)%s", why, count, count == 1 ? "" : "s", (unsigned long long)freed,
+                (unsigned long long)*job, partial ? "; more notes than one look reads" : "");
+    for (uint32_t i = 0; i < count; i++) {
+        struct date_time dt;
+        time_from_unix(aged[i].when, &dt);
+        program_log(LOG_INFO, "transferk: auto-delete: %s (in the Trash since "
+                    "%04d-%02u-%02u %02u:%02u UTC, %llu bytes)", list[i], (int)dt.year,
+                    dt.month, dt.day, dt.hour, dt.minute, (unsigned long long)sizes[i]);
+    }
+    return 0;
+}
+
+/* The sweep as the loop runs it: the person's settings, read now. True
+ * when a limit's job was made (the loop looks again sooner: the job may
+ * not have freed enough). */
+static bool sweep_now(struct ts_service *s)
 {
     uint32_t age = system_trash_age_load();
+    struct trash_limits l = { 0 };
+    system_trash_limits_load(&l.low_percent, &l.max_bytes);
     int64_t now = 0;
-    if (age == 0 || unix_time(&now) < 0 || now <= 0)
-        return;                         /* never, or the clock is unknown */
+    if ((age == 0 && l.low_percent == 0 && l.max_bytes == 0) || unix_time(&now) < 0 || now <= 0)
+        return false;                   /* never, or the clock is unknown */
     uint64_t job;
-    int err = sweep_trash(s, age, now, &job);
+    int err = age != 0 ? sweep_trash(s, age, now, &job) : 0;
     if (err < 0 && err != -EBUSY)
         program_log(LOG_PROBLEM, "transferk: auto-delete: %s", error_name(err));
+    if (l.low_percent == 0 && l.max_bytes == 0)
+        return false;
+    if (l.low_percent != 0) {
+        struct fs_info fi;
+        if (fs_info(st.trash, &fi) < 0)
+            l.low_percent = 0;          /* free space unknown: that rule waits */
+        else
+            l.volume_total = fi.total_bytes, l.volume_free = fi.free_bytes;
+    }
+    err = limit_sweep(s, &l, now, &job);
+    if (err < 0 && err != -EBUSY)
+        program_log(LOG_PROBLEM, "transferk: auto-delete (limits): %s", error_name(err));
+    return err == 0 && job != 0;
 }
 
 /* The message loop, until the desktop that started us is gone (`desktop`
@@ -741,8 +874,8 @@ static int serve(struct ts_service *s, int port, int desktop)
             next_tick = uptime_ms() + TICK_MS;
         }
         if (uptime_ms() >= next_sweep) {
-            sweep_now(s);
-            next_sweep = uptime_ms() + SWEEP_EVERY_MS;
+            bool more = sweep_now(s);
+            next_sweep = uptime_ms() + (more ? SWEEP_AGAIN_MS : SWEEP_EVERY_MS);
         }
     }
 }
@@ -1243,6 +1376,86 @@ static int selftest(void)
         (void)sweep_trash(&s, 30u * 86400, now, &sj);
     CHECK(sweep_from == 0 && sj == 0, "the place back at the top, nothing more");
     sweep_notes_max = TRASH_SWEEP_NOTES_MAX;
+
+    /* K895: the Trash's limits. Left from above: unknown.txt and odd.txt
+     * (1 byte each, no date: never taken). Planted: a1.txt 3000 bytes
+     * (1 November), a2.txt 2000 (15 November), the folder a3 with two
+     * files of 1000 (1 December), a4.txt 500 (10 December) - 7502 bytes. */
+    static char filler[3001];
+    memset(filler, 'a', sizeof filler - 1);
+    const struct { const char *name, *date; size_t size; } aged[] = {
+        { "a1.txt", "2026-11-01T10:00:00", 3000 }, { "a2.txt", "2026-11-15T10:00:00", 2000 },
+        { "a3", "2026-12-01T10:00:00", 0 }, { "a4.txt", "2026-12-10T10:00:00", 500 },
+    };
+    for (int i = 0; i < 4; i++) {
+        char note[FILE_PATH_MAX], text[160];
+        snprintf(p, sizeof p, "%s/%s", trash_files, aged[i].name);
+        if (aged[i].size == 0) {
+            char inner[FILE_PATH_MAX];
+            bool made = dir_create(p) == 0;
+            for (int k = 0; k < 2 && made; k++) {
+                snprintf(inner, sizeof inner, "%s/part%d", p, k);
+                made = file_save_atomic(inner, filler, 1000) == 0;
+            }
+            CHECK(made, "planted the folder a3");
+        } else {
+            CHECK(file_save_atomic(p, filler, aged[i].size) == 0, "planted a dated item");
+        }
+        snprintf(note, sizeof note, "%s/info/%s.trashinfo", trash, aged[i].name);
+        snprintf(text, sizeof text, "[Trash Info]\nPath=/x/%s\nDeletionDate=%s\n",
+                 aged[i].name, aged[i].date);
+        CHECK(write_file(note, text) == 0, "its note");
+    }
+    struct trash_aged oldest[3];
+    bool cut = true;
+    CHECK(trash_oldest(trash, now, oldest, 3, 64, &cut) == 3 && !cut &&
+              strcmp(oldest[0].name, "a1.txt") == 0 && strcmp(oldest[1].name, "a2.txt") == 0 &&
+              strcmp(oldest[2].name, "a3") == 0,
+          "the oldest three, oldest first; no undated one");
+    CHECK(trash_oldest(trash, now, oldest, 3, 2, &cut) >= 0 && cut, "more notes than read: said");
+    uint64_t tree = 0;
+    uint32_t budget = 1000;
+    cut = false;                        /* (set by trash_tree_bytes, never cleared) */
+    snprintf(p, sizeof p, "%s/a3", trash_files);
+    CHECK(trash_tree_bytes(p, &budget, &tree, &cut) == 0 && tree == 2000 && !cut,
+          "a folder's bytes, everything in it");
+    tree = 0;
+    budget = 1;
+    cut = false;
+    CHECK(trash_tree_bytes(p, &budget, &tree, &cut) == 0 && cut && tree <= 1000,
+          "a walk past its budget says so");
+    /* Off (the default): nothing, whatever the numbers. */
+    struct trash_limits lim = { .volume_total = 100000, .volume_free = 1000 };
+    CHECK(limit_sweep(&s, &lim, now, &sj) == 0 && sj == 0 && trash_count(trash) == 6,
+          "both limits off: nothing deleted");
+    /* The size: at most 4000 of 7502: a1 (3000) and a2 (2000) go. */
+    lim.max_bytes = 4000;
+    CHECK(limit_sweep(&s, &lim, now, &sj) == 0 && sj != 0 &&
+          selftest_reaches(&s, svc, mine, sj, TX_FINISHED), "over the size: a job");
+    snprintf(p, sizeof p, "%s/a1.txt", trash_files);
+    char p2[FILE_PATH_MAX];
+    snprintf(p2, sizeof p2, "%s/a3", trash_files);
+    CHECK(file_stat(p, &info) == -ENOENT && trash_origin(trash, "a1.txt", origin) < 0 &&
+              trash_origin(trash, "a2.txt", origin) < 0 && file_stat(p2, &info) == 0 &&
+              trash_count(trash) == 4,
+          "the two oldest deleted, notes too; the rest kept");
+    CHECK(limit_sweep(&s, &lim, now, &sj) == 0 && sj == 0, "under the size: nothing more");
+    /* Low space: 10 % of 100000 wanted, 9000 free: a3 (2000) covers it. */
+    lim.max_bytes = 0;
+    lim.low_percent = 10;
+    lim.volume_free = 20000;
+    CHECK(limit_sweep(&s, &lim, now, &sj) == 0 && sj == 0, "enough free space: nothing");
+    lim.volume_free = 9000;
+    CHECK(limit_sweep(&s, &lim, now, &sj) == 0 && sj != 0 &&
+          selftest_reaches(&s, svc, mine, sj, TX_FINISHED), "low on space: a job");
+    CHECK(file_stat(p2, &info) == -ENOENT && trash_count(trash) == 3,
+          "the oldest left (the folder a3) deleted, a4.txt kept");
+    /* Never an item without a known date, however short the space. */
+    lim.volume_free = 0;
+    CHECK(limit_sweep(&s, &lim, now, &sj) == 0 && sj != 0 &&
+          selftest_reaches(&s, svc, mine, sj, TX_FINISHED), "no space: a job");
+    CHECK(trash_count(trash) == 2, "a4.txt went; unknown.txt and odd.txt kept (no date)");
+    CHECK(limit_sweep(&s, &lim, now, &sj) == 0 && sj == 0, "nothing dated left: nothing");
 
     /* K814: only a journal sealed with our key is ours. The last job's
      * journal opens; the same records without the seal (planted, or from

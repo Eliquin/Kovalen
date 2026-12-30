@@ -563,6 +563,29 @@ In short:
   on the Legion yet. Kovalen-apps needs a rebuild; its wip/video-view
   (view toggles, double-click, resume at a keyframe) goes with this.
   Open: K1020, K1021, the USB twin flake (K937), K997.
+- **Helium-851** (30 December 2026, merged to `Development` from
+  wip/int-851): desktop icon settings (size, margins, gap, auto arrange or
+  free placement; K1023-K1029) and Start menu settings (a switch per
+  top-right button, icon spacing, a snug window, a maximum height with
+  scrolling; K1030-K1039, K1043), owner: both looks "keep as built";
+  debt batches 52a-c and 53a-d (K976 the login screen's sound and power
+  rule, K816, K821, K931-K933, K941, K945, K946 (KCalculator history kept
+  after closing: off, owner), K948, K193 windows reopen where they closed,
+  K792, K786 (kui 1.13, app interface v1.4 lock), K465 SIGPIPE, K418 the
+  firewall page's other rules, K920, K895, K37, K463, K41, K71, K207,
+  K224, K387 and more); K1040, K1042 (the Storage switches), K1044 (the
+  firewall example), the boot-path fuzzer's check fixed. Tests: full
+  `make test` on 72a5a92: plain 1920/1920, IOMMU 750/750, host checks,
+  Secure Boot and every end-to-end test; it stopped at the boot-path
+  fuzzer (the fuzzer's own stale check, fixed and mutation-checked), then
+  every part after it passed (the fuzzers, Rust and C# checks, early
+  fault, no-AML 315/315, C# 20/20; owner's rule: rerun what didn't run).
+  The fix branch (K1042-K1044) after it: host checks and the Settings and
+  desktop tests 41/41 on 1 and 4 CPUs. The owner checked ISO 72a5a92 on
+  the Legion: K787, K790, K796, K804, K1029, K208, K213, K117, K694, K668,
+  K664, K667, K438, K474, K392, K345 closed; K527 traced to the boot log.
+  Kovalen-apps needs a rebuild (ABI minor 4). Open: K1041, K1045-K1047,
+  K817, K799, K548, K702.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

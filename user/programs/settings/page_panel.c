@@ -24,6 +24,18 @@
  * lock (unlocked, the panel's inner edge resizes it by dragging), auto-
  * hide, and the gap between the panel and its drop-downs (0-32 px).
  *
+ * (K1030-K1033) The section "Applications launcher": which of the
+ * launcher's toolbar buttons show (Home folder, Search, Settings, Lock,
+ * Power; each with its icon, drawn by the same look/glyphs.c code the
+ * launcher uses), and its grid - the most columns, the spacing across
+ * and down, the margin beside it, and (K1043) its most height, off by
+ * default - with Reset to defaults. The launcher fits its window to that
+ * grid and the icons scroll past the height limit. [launcher] in desktop.conf, through
+ * launcher_prefs.h (the desktop reads it with the same code). Lock and
+ * Power can be hidden only while the panel shows its power menu; while
+ * it is hidden, their switches show on and greyed, with the reason
+ * (launcher_prefs.h "THE SAFE MINIMUM").
+ *
  * Agents may read this page (the meaning tree names every control) but
  * not change it: the panel is the person's (docs/AI.md 3.1; shell stage
  * 4 is the rest of the AI side). Every control here is KUI_PERSON_ONLY,
@@ -31,9 +43,13 @@
  */
 #include "settingsapp.h"
 #include "panel_items.h"
+#include "launcher_prefs.h"
+#include "look/glyphs.h"
 
 enum { ID_EARLIER = 1, ID_LATER, ID_ZONE, ID_SHOW, ID_RESET,
-       ID_EDGE, ID_SIZE, ID_LOCK, ID_AUTOHIDE, ID_GAP, ID_LOOK };
+       ID_EDGE, ID_SIZE, ID_LOCK, ID_AUTOHIDE, ID_GAP, ID_LOOK,
+       ID_TOOL, ID_COLUMNS, ID_COLUMN, ID_ROW, ID_MARGIN, ID_LAUNCHER_RESET,
+       ID_MAX_LIMIT, ID_MAX_HEIGHT };
 
 /* (shell stage 3) Where the panel is and how it behaves. */
 static void shape_now(struct panel_shape *sh)
@@ -143,6 +159,197 @@ static void shape_save(int id, int64_t value)
     app_save_desktop();
 }
 
+/* ------------------------------------- the Applications launcher -- */
+
+static void launcher_now(struct launcher_prefs *lp)
+{
+    launcher_prefs_read(lp, settings_get_string(app.desktop, "launcher", "hidden_shortcuts", ""),
+                        settings_get_int(app.desktop, "launcher", "columns",
+                                         LAUNCHER_COLUMNS_DEFAULT),
+                        settings_get_int(app.desktop, "launcher", "column_spacing",
+                                         LAUNCHER_COLUMN_DEFAULT),
+                        settings_get_int(app.desktop, "launcher", "row_spacing",
+                                         LAUNCHER_ROW_DEFAULT),
+                        settings_get_int(app.desktop, "launcher", "margin",
+                                         LAUNCHER_MARGIN_DEFAULT),
+                        settings_get_int(app.desktop, "launcher", "max_height", 0));
+}
+
+/* A toolbar button's icon, as the launcher draws it, in the text colour
+ * (user: the launcher_tool id). */
+static void paint_tool(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
+{
+    (void)scale;
+    uint32_t color = kui_theme_color(theme, KUI_C_TEXT);
+    float k = (float)r.w / 20.0f;       /* the glyphs are 20 px at k = 1 */
+    float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
+    switch ((int)(uintptr_t)user) {
+    case LAUNCHER_TOOL_HOME:     glyph_home(s, cx, cy, k, color); break;
+    case LAUNCHER_TOOL_SEARCH:   glyph_search(s, cx, cy, k, color); break;
+    case LAUNCHER_TOOL_SETTINGS: glyph_gear(s, cx, cy, k, color); break;
+    case LAUNCHER_TOOL_LOCK:     glyph_padlock(s, cx, cy + k, k, color); break;
+    default:                     glyph_power(s, cx, cy + k, k, color); break;
+    }
+}
+
+static const struct kui_painter tool_painters[LAUNCHER_TOOL_COUNT] = {
+    [LAUNCHER_TOOL_HOME]     = { .paint = paint_tool, .user = (void *)LAUNCHER_TOOL_HOME, .version = 1 },
+    [LAUNCHER_TOOL_SEARCH]   = { .paint = paint_tool, .user = (void *)LAUNCHER_TOOL_SEARCH, .version = 1 },
+    [LAUNCHER_TOOL_SETTINGS] = { .paint = paint_tool, .user = (void *)LAUNCHER_TOOL_SETTINGS, .version = 1 },
+    [LAUNCHER_TOOL_LOCK]     = { .paint = paint_tool, .user = (void *)LAUNCHER_TOOL_LOCK, .version = 1 },
+    [LAUNCHER_TOOL_POWER]    = { .paint = paint_tool, .user = (void *)LAUNCHER_TOOL_POWER, .version = 1 },
+};
+
+/* A number of the grid: a row with a spin box (the panel's own sizes'
+ * control). */
+static void grid_row(kui_ui *ui, const char *label, const char *detail, const char *name,
+                     int id, int32_t value, int32_t min, int32_t max, int32_t step,
+                     uint32_t person)
+{
+    part_row_open(ui, label, detail);
+    kui_spinbox(ui, .key = kui_key("ctl"), .name = name, .value = value, .min = min, .max = max,
+                .step = step, .msg = PM(id), .flags = person);
+    part_close(ui);
+}
+
+static void launcher_rows(kui_ui *ui, const struct panel_items *items, bool can_save)
+{
+    struct launcher_prefs lp;
+    launcher_now(&lp);
+    bool power = panel_items_shown(items, PANEL_ITEM_POWER);
+    uint32_t person = KUI_PERSON_ONLY | (can_save ? 0 : KUI_DISABLED);
+
+    part_heading(ui, "Applications launcher");
+    part_card_open(ui, "launcher-buttons");
+    for (int t = 0; t < LAUNCHER_TOOL_COUNT; t++) {
+        const struct launcher_tool_info *in = launcher_tool_info(t);
+        bool kept = launcher_tool_kept(&lp, t, power);
+        char detail[160];
+        snprintf(detail, sizeof detail, "%s%s", in->about,
+                 kept ? ". Kept: the panel's power menu is hidden, and there must be a way "
+                        "to lock and shut down"
+                 : in->safe ? ". Can be hidden while the panel shows its power menu" : "");
+        if (t > 0)
+            part_line(ui);
+        part_row_open_painted(ui, in->title, detail, &tool_painters[t]);
+        char name[64];
+        snprintf(name, sizeof name, "Show %s in the launcher", in->title);
+        kui_switch(ui, "", .key = kui_key("ctl"), .name = name,
+                   .checked = launcher_tool_shown(&lp, t, power), .msg = PMC(ID_TOOL, t),
+                   .flags = person | (kept ? KUI_DISABLED : 0));
+        part_close(ui);
+    }
+    part_close(ui);
+
+    part_heading(ui, "Launcher grid");
+    part_card_open(ui, "launcher-grid");
+    grid_row(ui, "Columns", "The most app icons in a row (1 to 12); with fewer apps the "
+                            "launcher is narrower", "Launcher columns", ID_COLUMNS, lp.columns,
+             LAUNCHER_COLUMNS_MIN, LAUNCHER_COLUMNS_MAX, 1, person);
+    part_line(ui);
+    grid_row(ui, "Spacing across", "Pixels from one icon to the next (80 to 200)",
+             "Launcher spacing across", ID_COLUMN, lp.column, LAUNCHER_COLUMN_MIN,
+             LAUNCHER_COLUMN_MAX, 2, person);
+    part_line(ui);
+    grid_row(ui, "Spacing down", "Pixels from one row of icons to the next (92 to 200)",
+             "Launcher spacing down", ID_ROW, lp.row, LAUNCHER_ROW_MIN, LAUNCHER_ROW_MAX, 2,
+             person);
+    part_line(ui);
+    grid_row(ui, "Margin", "Pixels beside the icons, left and right (0 to 60)",
+             "Launcher margin", ID_MARGIN, lp.margin, LAUNCHER_MARGIN_MIN, LAUNCHER_MARGIN_MAX,
+             1, person);
+    part_line(ui);
+    /* (K1043) the most height: off is today's launcher (up to the
+     * screen); on, the spin box sets it and the icons scroll inside */
+    bool limited = lp.max_height > 0;
+    part_row_open(ui, "Limit the height", limited ? "The icons scroll inside it"
+                                                  : "Off, it grows to fit its icons, up to "
+                                                    "the screen");
+    kui_switch(ui, "", .key = kui_key("ctl"), .name = "Limit the launcher's height",
+               .checked = limited, .msg = PM(ID_MAX_LIMIT), .flags = person);
+    part_close(ui);
+    part_line(ui);
+    grid_row(ui, "Maximum height", "Pixels, 260 to 4000; one row of icons always shows",
+             "Launcher maximum height", ID_MAX_HEIGHT,
+             limited ? lp.max_height : LAUNCHER_MAX_HEIGHT_START, LAUNCHER_MAX_HEIGHT_MIN,
+             LAUNCHER_MAX_HEIGHT_MAX, 10, person | (limited ? 0 : KUI_DISABLED));
+    part_line(ui);
+    bool usual = launcher_prefs_spacing_default(&lp);
+    part_row_open(ui, "Reset to defaults", usual ? "The grid is as Kovalen sets it"
+                                                 : "5 columns, 110 and 104 pixels apart, a "
+                                                   "25-pixel margin, no height limit");
+    kui_button(ui, "Reset", .key = kui_key("ctl"), .name = "Reset the launcher grid",
+               .msg = PM(ID_LAUNCHER_RESET), .flags = person | (usual ? KUI_DISABLED : 0));
+    part_close(ui);
+    part_close(ui);
+    part_note(ui, "The launcher's window fits its icons: it grows up to the screen, or the "
+                  "height set here, then scrolls. Only in the Pantheon layout.");
+}
+
+/* Write a launcher setting and save. */
+static void launcher_save(int id, int choice, int64_t value)
+{
+    struct launcher_prefs lp;
+    launcher_now(&lp);
+    int e = 0;
+    switch (id) {
+    case ID_TOOL: {
+        if (choice < 0 || choice >= LAUNCHER_TOOL_COUNT)
+            return;
+        lp.hidden[choice] = value == 0;
+        char list[96];
+        e = launcher_prefs_format_hidden(&lp, list, sizeof list);
+        if (e == 0)
+            e = settings_set_string(app.desktop, "launcher", "hidden_shortcuts", list);
+        break;
+    }
+    case ID_COLUMNS:
+        e = settings_set_int(app.desktop, "launcher", "columns", launcher_clamp_columns(value));
+        break;
+    case ID_COLUMN:
+        e = settings_set_int(app.desktop, "launcher", "column_spacing",
+                             launcher_clamp_column(value));
+        break;
+    case ID_ROW:
+        e = settings_set_int(app.desktop, "launcher", "row_spacing", launcher_clamp_row(value));
+        break;
+    case ID_MARGIN:
+        e = settings_set_int(app.desktop, "launcher", "margin", launcher_clamp_margin(value));
+        break;
+    case ID_MAX_LIMIT:
+        if ((value != 0) == (lp.max_height > 0))
+            return;                     /* as it is already: a stale click */
+        e = settings_set_int(app.desktop, "launcher", "max_height",
+                             value != 0 ? LAUNCHER_MAX_HEIGHT_START : 0);
+        break;
+    case ID_MAX_HEIGHT:
+        if (lp.max_height == 0)
+            return;                     /* greyed: a stale change */
+        /* below the range (a 0 typed) is the least, never "off": the
+         * switch turns the limit off */
+        e = settings_set_int(app.desktop, "launcher", "max_height",
+                             value < LAUNCHER_MAX_HEIGHT_MIN ? LAUNCHER_MAX_HEIGHT_MIN
+                                                             : launcher_clamp_max_height(value));
+        break;
+    case ID_LAUNCHER_RESET: {
+        /* the defaults again: the keys go (the buttons stay as they are) */
+        static const char *const keys[] = { "columns", "column_spacing", "row_spacing",
+                                            "margin", "max_height" };
+        for (size_t i = 0; i < sizeof keys / sizeof keys[0] && e == 0; i++)
+            e = settings_remove(app.desktop, "launcher", keys[i]);
+        break;
+    }
+    default:
+        return;
+    }
+    if (e < 0) {
+        app_toast(true, "The launcher's setting could not be written.");
+        return;
+    }
+    app_save_desktop();
+}
+
 /* The three parts' names: along the top or bottom, or down a side. */
 static const char *const zone_across[PANEL_ZONES] = { "Left", "Centre", "Right" };
 static const char *const zone_down[PANEL_ZONES] = { "Top", "Middle", "Bottom" };
@@ -243,6 +450,8 @@ static void view(kui_ui *ui)
         part_close(ui);
     }
 
+    launcher_rows(ui, &p, can_save);
+
     part_heading(ui, "Start again");
     part_card_open(ui, "reset");
     part_row_open(ui, "Usual arrangement", "Every item shown, where Kovalen puts it");
@@ -263,6 +472,10 @@ static void update(int id, int choice, const struct kui_msg *m)
     }
     if (app.desktop == NULL)
         return;
+    if (id >= ID_TOOL) {
+        launcher_save(id, choice, m->value);
+        return;
+    }
     if (id >= ID_EDGE) {
         shape_save(id, id == ID_EDGE ? choice : m->value);
         return;
@@ -306,6 +519,24 @@ static void update(int id, int choice, const struct kui_msg *m)
         save(&p);
 }
 
+int panel_launcher_test_send(const char *what, int choice, int64_t value, uint32_t source)
+{
+    static const struct { const char *name; int id; } ids[] = {
+        { "tool", ID_TOOL }, { "columns", ID_COLUMNS }, { "column", ID_COLUMN },
+        { "row", ID_ROW }, { "margin", ID_MARGIN }, { "reset", ID_LAUNCHER_RESET },
+        { "limit", ID_MAX_LIMIT }, { "max_height", ID_MAX_HEIGHT },
+    };
+    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
+        if (strcmp(ids[i].name, what) == 0) {
+            struct kui_msg m = { .size = sizeof m, .msg = PMC(ids[i].id, choice),
+                                 .source = source, .agent = source == KUI_SOURCE_AGENT ? 7 : 0,
+                                 .value = value };
+            update(ids[i].id, choice, &m);
+            return 0;
+        }
+    return -EINVAL;
+}
+
 const struct page page_panel = {
     .name = "Panel",
     .key = "personalisation/panel",
@@ -318,7 +549,15 @@ const struct page page_panel = {
                 "Position=Position and size|Taskbar position=Position and size|"
                 "Auto-hide=Position and size|Autohide=Position and size|"
                 "Lock taskbar=Position and size|Panel size=Position and size|"
-                "Menu gap=Position and size|Flyout gap=Position and size",
+                "Menu gap=Position and size|Flyout gap=Position and size|"
+                "Start menu=Applications launcher|Launcher buttons=Applications launcher|"
+                "Home folder=Applications launcher|Lock button=Applications launcher|"
+                "Power button=Applications launcher|Shortcuts=Applications launcher|"
+                "Launcher grid|Icon spacing=Launcher grid|Columns=Launcher grid|"
+                "Spacing across|Spacing down|Margin=Launcher grid|"
+                "Limit the height|Maximum height|Launcher height=Maximum height|"
+                "Start menu height=Maximum height|"
+                "Reset launcher=Reset to defaults",
     .icon = ICON_APPEARANCE,
     .view = view,
     .update = update,

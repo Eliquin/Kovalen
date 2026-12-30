@@ -1,7 +1,7 @@
 /*
  * fuzz_kosh_parse.c - kosh's command-line parser (user/programs/kosh/
- * parse.c) with random lines (closes K71: the old kernel shell's split
- * was never fuzzed). The input is the line, cut at KOSH_LINE_MAX + 8 so
+ * parse.c) with random lines (the rescue console's own splitter, which
+ * K71 said was never fuzzed, is fuzz_shell_split.c's). The input is the line, cut at KOSH_LINE_MAX + 8 so
  * both sides of the length limit are reached. A line is refused with a
  * message, or gives a script whose every part is checked here: words lie
  * inside script.text and end there, every command has a word, commands

@@ -272,3 +272,26 @@ void vk_paint_status(void *user, struct gfx_surface *s, struct gfx_rect r,
         gfx_draw_text_fit(s, bold, x, r.y + (r.h - bold->line_height) / 2, what, right - x,
                           C(TEXT));
 }
+
+/* K786: six dots, two columns of three, in the middle of the grip. */
+void vk_paint_grip(void *user, struct gfx_surface *s, struct gfx_rect r,
+                   const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    float dot = kui_scaled(3, scale) / 2.0f, step = (float)kui_scaled(6, scale);
+    float cx = r.x + r.w / 2.0f, cy = r.y + r.h / 2.0f;
+    uint32_t c = high_contrast(theme) ? C(TEXT) : C(TEXT_3);
+    for (int col = 0; col < 2; col++)
+        for (int row = -1; row <= 1; row++)
+            gfx_fill_circle(s, cx + (col == 0 ? -step / 2 : step / 2), cy + row * step, dot, c);
+}
+
+/* K786: a short rounded bar across the middle of the docked edge. */
+void vk_paint_edge(void *user, struct gfx_surface *s, struct gfx_rect r,
+                   const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    int32_t w = kui_scaled(40, scale), h = kui_scaled(4, scale);
+    struct gfx_rect bar = gfx_rect_make(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h);
+    gfx_fill_round_rect(s, bar, h / 2, high_contrast(theme) ? C(TEXT) : C(TEXT_3));
+}

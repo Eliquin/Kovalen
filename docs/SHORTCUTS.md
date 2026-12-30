@@ -89,6 +89,13 @@ first target behind in the result; fixed the same day, with a test.
 
 - K799: a moved or renamed target is not followed (Windows tracks link
   targets by an object id); the shortcut says it is broken instead.
+  Checked 30 December 2026: programs get no stable file id (file_info has
+  no inode; musl's st_ino hashes the path), only ext4 and the RAM file
+  system have one inside the kernel (not FAT, exFAT, NTFS), and a safe
+  save (file_save_atomic) makes a new file each time, so even ext4's
+  inode changes at every edit. Following a target needs a lasting
+  (volume, file id) that survives a replace - an ABI and on-disk
+  decision, written down in PLAN.md K799.
 - K800: no "Add to desktop" for apps from the Applications menu yet, and
   the file chooser (portalk) shows a shortcut as a file rather than
   following it.

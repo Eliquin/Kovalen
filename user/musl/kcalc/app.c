@@ -49,6 +49,7 @@ void kc_app_init(struct kc_app *a, bool standalone, bool selftest)
     a->standalone = standalone;
     a->selftest = selftest;
     a->flash = -1;
+    a->keep_folder = SETTINGS_FOLDER;
 }
 
 void kc_app_end(struct kc_app *a)
@@ -114,7 +115,60 @@ void kc_prefs_load(struct kc_app *a)
     load_variable(a, st, "Y", &s->env.y);
     load_variable(a, st, "M", &s->env.mem);
     load_variable(a, st, "Ans", &s->env.ans);
+    a->keep = settings_get_bool(st, "history", "keep", false);
+    if (a->keep) {
+        kc_keep_state_load(a, settings_get_string(st, "state", "expression", NULL),
+                           settings_get_string(st, "state", "basic_value", NULL),
+                           settings_get_string(st, "state", "basic_line", NULL));
+        /* a line recalled from Scientific: drawn in KCalculator's font */
+        a->basic.line_from_sci = settings_get_bool(st, "state", "basic_line_sci", false);
+        int err = kc_keep_load(a);
+        if (err < 0)
+            printf("kcalc: the kept history can't be read (%s); it starts empty, and the "
+                   "file is replaced at the next save\n", error_name(err));
+    }
     settings_close(st);
+    a->kept_generation = a->sci.history_generation;
+    a->kept_state = kc_keep_state_hash(a);
+}
+
+/* The expressions kept (K946), from the settings: each checked, and one
+ * that doesn't read is passed over (the view starts empty). */
+void kc_keep_state_load(struct kc_app *a, const char *expression, const char *basic_value,
+                        const char *basic_line)
+{
+    struct kc_expr e;
+    size_t bad = 0;
+    if (expression != NULL && expression[0] != '\0' && strlen(expression) < SCI_HIST_TEXT &&
+        kc_expr_from_text(&e, expression, strlen(expression), &bad)) {
+        a->sci.expr = e;
+        a->sci.expr.cursor = e.count;
+    }
+    if (basic_value == NULL || basic_value[0] == '\0' || strlen(basic_value) > 40)
+        return;
+    char *end = NULL;
+    double v = strtod(basic_value, &end);
+    if (end == NULL || *end != '\0')
+        return;
+    const char *line = basic_line != NULL ? basic_line : "";
+    if (strlen(line) >= CALC_EXPRESSION_MAX)
+        line = "";
+    for (const char *p = line; *p != '\0'; p++)
+        if ((unsigned char)*p < 0x20 || *p == 0x7F)
+            line = "";                  /* no control characters on screen */
+    calc_recall(&a->basic.calc, v, line);
+}
+
+/* What the kept expressions are now, as a number that changes when they
+ * do: a save is due when it differs from the one saved. */
+uint64_t kc_keep_state_hash(const struct kc_app *a)
+{
+    char text[SCI_HIST_TEXT];
+    kc_expr_text(&a->sci.expr, true, text, sizeof text, NULL);
+    const struct calc *c = &a->basic.calc;
+    char value[48];
+    snprintf(value, sizeof value, "%.17g", c->value);
+    return kc_hash(kc_hash(kc_hash(0, text), value), c->expression);
 }
 
 /* A variable as it is saved (app.h): plain text at the full 40 digits, so
@@ -153,6 +207,29 @@ void kc_prefs_save(const struct kc_app *a)
     save_variable(st, "Y", &s->env.y);
     save_variable(st, "M", &s->env.mem);
     save_variable(st, "Ans", &s->env.ans);
+    settings_set_bool(st, "history", "keep", a->keep);
+    if (a->keep) {
+        char text[SCI_HIST_TEXT];
+        kc_expr_text(&s->expr, true, text, sizeof text, NULL);
+        settings_set_string(st, "state", "expression", text);
+        const struct calc *c = &a->basic.calc;
+        char value[48];
+        if (c->error == CALC_OK && snprintf(value, sizeof value, "%.17g", c->value) > 0) {
+            settings_set_string(st, "state", "basic_value", value);
+            settings_set_string(st, "state", "basic_line", c->expression);
+            settings_set_bool(st, "state", "basic_line_sci", a->basic.line_from_sci);
+        } else {
+            settings_remove(st, "state", "basic_value");    /* an error isn't kept */
+            settings_remove(st, "state", "basic_line");
+            settings_remove(st, "state", "basic_line_sci");
+        }
+    } else {
+        /* off: nothing of what was worked on stays in the file */
+        settings_remove(st, "state", "expression");
+        settings_remove(st, "state", "basic_value");
+        settings_remove(st, "state", "basic_line");
+        settings_remove(st, "state", "basic_line_sci");
+    }
     int err = settings_save(st);
     if (err < 0)
         printf("kcalc: can't save the settings: %s\n", error_name(err));
@@ -281,6 +358,8 @@ static void more_menu(kui_ui *ui, const struct kc_app *a)
                           .msg = MSG_PICK + PICK_CLEAR_VARIABLES);
         kui_menu_item(ui, "Clear history", KUI_KEY("clear-history"),
                       .msg = MSG_PICK + PICK_CLEAR_HISTORY);
+        kui_menu_item(ui, "Keep history after closing", KUI_KEY("keep-history"),
+                      .checked = a->keep, .msg = MSG_PICK + PICK_KEEP);
         kui_menu_separator(ui);
         kui_menu_item(ui, "About KCalculator", KUI_KEY("about"), .msg = MSG_PICK + PICK_ABOUT);
     }
@@ -371,24 +450,11 @@ static void history_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_
     kui_dialog_open(ui, KUI_P(.key = layer_key(a, "history"), .msg = MSG_LAYER,
                               .width = KUI_FIXED(dw), .height = KUI_FIXED(dh), .name = "History"),
                     "History");
-    if (a->view == KC_VIEW_SCIENTIFIC) {
-        sci_history_list(ui, a);
-    } else {
-        const struct calc *c = &a->basic.calc;
-        if (c->history_count == 0)
-            kui_text(ui, "There's no history yet", KUI_KEY("empty"),
-                     .color = KUI_TOKEN(KUI_C_TEXT_2));
-        kui_scroll(ui, KUI_KEY_N("entries", a->basic.history_generation), .width = KUI_GROW,
-                   .height = KUI_GROW, .gap = 2) {
-            for (int i = 0; i < c->history_count; i++)
-                pick(ui, kui_key_n("entry", (uint64_t)i), c->history[i].result, NULL,
-                     c->history[i].expression, MSG_BASIC_HISTORY + (uint32_t)i,
-                     c->history[i].result);
-        }
-    }
+    /* one history for both views (K945): the Basic view greys the lines
+     * it can't take */
+    sci_history_list(ui, a, a->view == KC_VIEW_BASIC);
     kui_row(ui, KUI_KEY("foot"), .width = KUI_GROW, .pad = { .top = 10 }, .gap = 8) {
-        bool any = a->view == KC_VIEW_SCIENTIFIC ? a->sci.history_count > 0
-                                                 : a->basic.calc.history_count > 0;
+        bool any = a->sci.history_count > 0;
         kui_button(ui, "Clear history", KUI_KEY("clear"), .msg = MSG_CLEAR_HISTORY,
                    .flags = any ? 0 : KUI_DISABLED);
         kui_box(ui, .width = KUI_GROW);
@@ -475,18 +541,78 @@ static void format_dialog(kui_ui *ui, const struct kc_app *a)
     kui_close(ui);
 }
 
+/* STAT's shown texts, made again only when the data, the regression or
+ * the number format changed (formatting 200 numbers is not per-frame
+ * work). */
+static struct {
+    uint32_t generation;
+    struct kc_format format;
+    bool valid;
+    char data[SCI_STAT_MAX][2 * 64 + 8];
+    char values[STAT_COUNT][64];
+} stat_texts;
+
+static void stat_format(const struct sci *s, const kc_num *v, char *out, size_t cap)
+{
+    /* the person's format, at 12 digits at most: the lists are half a
+     * dialog wide (a value pressed goes in at the 20 digits) */
+    struct kc_view_opts o = { s->format, KC_SHOW_DECIMAL, 10, s->word_bits, s->env.m.angle };
+    if (o.format.notation != KC_FIX && o.format.digits > 12)
+        o.format.digits = 12;
+    const char *why = NULL;
+    char text[KC_NUM_TEXT_MAX];
+    kc_format_num(v, &o, false, text, sizeof text, &why);
+    if (strlen(text) >= cap) {
+        /* too long for the list (40 grouped digits): fewer digits */
+        o.format = (struct kc_format){ KC_SCI, 12, false };
+        kc_format_num(v, &o, false, text, sizeof text, &why);
+    }
+    snprintf(out, cap, "%s", text);
+}
+
+static void stat_texts_make(const struct sci *s)
+{
+    if (stat_texts.valid && stat_texts.generation == s->stat_generation &&
+        memcmp(&stat_texts.format, &s->format, sizeof s->format) == 0)
+        return;
+    for (int i = 0; i < s->stat_count; i++) {
+        char x[64], y[64];
+        stat_format(s, &s->stat_x[i], x, sizeof x);
+        if (s->stat_has_y) {
+            stat_format(s, &s->stat_y[i], y, sizeof y);
+            snprintf(stat_texts.data[i], sizeof stat_texts.data[i], "%s,  %s", x, y);
+        } else {
+            snprintf(stat_texts.data[i], sizeof stat_texts.data[i], "%s", x);
+        }
+    }
+    for (int i = 0; i < STAT_COUNT; i++) {
+        const kc_num *v = sci_stat_value(s, (enum sci_stat)i);
+        if (v != NULL)
+            stat_format(s, v, stat_texts.values[i], sizeof stat_texts.values[i]);
+    }
+    stat_texts.generation = s->stat_generation;
+    stat_texts.format = s->format;
+    stat_texts.valid = true;
+}
+
+/* The order of the statistics in the list: with pairs, the regression's
+ * a, b, c, r and R² first (what a person came for), then the rest. */
+static const enum sci_stat stat_order_pairs[STAT_COUNT] = {
+    STAT_A, STAT_B, STAT_C, STAT_R, STAT_R2, STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2,
+    STAT_SX, STAT_SIGMA_X, STAT_MIN_X, STAT_MAX_X, STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2,
+    STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
+};
+
 static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
 {
     const struct sci *s = &a->sci;
     int32_t dw = w - 40 < 560 ? w - 40 : 560, dh = h - 60 < 620 ? h - 60 : 620;
+    stat_texts_make(s);
     kui_dialog_open(ui, KUI_P(.key = layer_key(a, "stat"), .msg = MSG_LAYER,
                               .width = KUI_FIXED(dw), .height = KUI_FIXED(dh),
                               .name = "Statistics"),
                     "Statistics");
-    static char values[STAT_COUNT][48];
-    static char data[SCI_STAT_MAX][64];
-    double result = 0;
-    bool have = sci_result_double(s, &result);
+    bool have = sci_has_real_result(s);
     kui_row(ui, KUI_KEY("add"), .width = KUI_GROW, .gap = 6) {
         kui_button(ui, "Add result as x", KUI_KEY("add-x"), .msg = MSG_STAT_ADD,
                    .flags = have && !s->stat_has_y ? 0 : KUI_DISABLED,
@@ -508,37 +634,131 @@ static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h
             snprintf(head, sizeof head, "Data (%d)", s->stat_count);
             kui_text(ui, head, KUI_KEY("data-title"), .font = KUI_FONT(KUI_F_STRONG));
             kui_scroll(ui, KUI_KEY("data-list"), .width = KUI_GROW, .height = KUI_GROW, .gap = 1) {
-                for (int i = 0; i < s->stat_count; i++) {
-                    if (s->stat_has_y)
-                        snprintf(data[i], sizeof data[i], "%.15g,  %.15g", s->stat_x[i],
-                                 s->stat_y[i]);
-                    else
-                        snprintf(data[i], sizeof data[i], "%.15g", s->stat_x[i]);
-                    pick(ui, kui_key_n("datum", (uint64_t)i), data[i], NULL, "\xC3\x97",
+                for (int i = 0; i < s->stat_count; i++)
+                    pick(ui, kui_key_n("datum", (uint64_t)i), stat_texts.data[i], NULL, "\xC3\x97",
                          MSG_STAT_REMOVE + (uint32_t)i, "Remove this value");
-                }
             }
         }
         kui_column(ui, KUI_KEY("results"), .width = KUI_GROW, .height = KUI_GROW) {
             kui_text(ui, "Statistics (click to insert)", KUI_KEY("results-title"),
                      .font = KUI_FONT(KUI_F_STRONG));
+            if (s->stat_has_y) {
+                kui_dropdown(ui, sci_fit_name(s->stat_fit), KUI_KEY("fit"), .width = KUI_GROW,
+                             .height = KUI_FIXED(30), .msg = MSG_STAT_FIT_OPEN,
+                             .checked = a->stat_fit_open, .name = "Regression",
+                             .tooltip = "The curve fitted to the x, y pairs");
+                kui_text(ui, s->stat_why != NULL ? s->stat_why : sci_fit_formula(s->stat_fit),
+                         KUI_KEY("fit-why"), .width = KUI_GROW, .flags = KUI_WRAP,
+                         .color = KUI_TOKEN(s->stat_why != NULL ? KUI_C_WARNING : KUI_C_TEXT_2),
+                         .pad = { .left = 4, .top = 4, .bottom = 4 });
+            }
             kui_scroll(ui, KUI_KEY("results-list"), .width = KUI_GROW, .height = KUI_GROW,
                        .gap = 1) {
-                for (int i = 0; i < STAT_COUNT; i++) {
-                    double v;
-                    if (!sci_stat_value(s, (enum sci_stat)i, &v))
+                for (int k = 0; k < STAT_COUNT; k++) {
+                    enum sci_stat i = s->stat_has_y ? stat_order_pairs[k] : (enum sci_stat)k;
+                    if (sci_stat_value(s, i) == NULL)
                         continue;
-                    snprintf(values[i], sizeof values[i], "%.15g", v);
-                    pick(ui, kui_key_n("stat", (uint64_t)i), sci_stat_name((enum sci_stat)i),
-                         NULL, values[i], MSG_STAT_INSERT + (uint32_t)i,
-                         sci_stat_name((enum sci_stat)i));
+                    pick(ui, kui_key_n("stat", (uint64_t)i), sci_stat_name(i), NULL,
+                         stat_texts.values[i], MSG_STAT_INSERT + (uint32_t)i, sci_stat_name(i));
                 }
             }
         }
     }
-    kui_text(ui, "STAT works in double precision (about 15 digits).", KUI_KEY("note"),
+    kui_text(ui, "Worked out with 256 bits (about 77 digits), as every result.", KUI_KEY("note"),
              .color = KUI_TOKEN(KUI_C_TEXT_3), .pad = { .top = 6 });
     dialog_foot(ui, "Close");
+    kui_close(ui);
+    if (a->stat_fit_open && s->stat_has_y) {
+        /* the regressions' list, over the dialog, under its drop-down */
+        kui_layer(ui, .key = layer_key(a, "fits"), .variant = KUI_LAYER_LIST,
+                  .placement = KUI_PLACE_BELOW,
+                  .anchor = a->stat_fit_anchor, .msg = MSG_STAT_FIT_CLOSE, .name = "Regression") {
+            for (int f = 0; f < FIT_COUNT; f++)
+                kui_menu_item(ui, sci_fit_name((enum sci_fit)f), KUI_KEY_N("fit", (uint64_t)f),
+                              .variant = KUI_MENU_ITEM_CHOICE,
+                              .checked = s->stat_fit == (enum sci_fit)f,
+                              .msg = MSG_STAT_FIT + (uint32_t)f);
+        }
+    }
+}
+
+/* A line of text with the signs only KCalculator's fonts have (the
+ * function in TABLE's dialog), left-aligned, cut at the right. */
+static void paint_label(void *user, struct gfx_surface *s, struct gfx_rect r,
+                        const struct kui_theme *theme, uint32_t scale, uint32_t state)
+{
+    (void)state;
+    const char *text = user;
+    const struct gfx_font *f = kcalc_sans_pick(kui_scaled(15, scale));
+    struct gfx_rect old = s->clip;
+    s->clip = gfx_rect_intersect(old, r);
+    kc_text_draw(s, f, r.x, r.y + (r.h - f->line_height) / 2, text, strlen(text),
+                 theme->color[KUI_C_TEXT]);
+    s->clip = old;
+}
+
+static void table_field(kui_ui *ui, const char *label, const char *text, const char *key,
+                        uint32_t msg)
+{
+    kui_column(ui, .key = kui_key(key), .width = KUI_GROW, .gap = 2) {
+        kui_text(ui, label, KUI_KEY("label"), .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_field(ui, text, KUI_KEY("field"), .width = KUI_GROW, .msg = msg,
+                  .max_length = SCI_TABLE_FIELD - 1, .name = label);
+    }
+}
+
+static void table_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
+{
+    const struct sci *s = &a->sci;
+    const struct sci_table *t = &s->table;
+    int32_t dw = w - 40 < 480 ? w - 40 : 480, dh = h - 60 < 640 ? h - 60 : 640;
+    kui_dialog_open(ui, KUI_P(.key = layer_key(a, "table"), .msg = MSG_LAYER,
+                              .width = KUI_FIXED(dw), .height = KUI_FIXED(dh), .name = "Table"),
+                    "Table");
+    static char function[KC_TEXT_MAX + 16];
+    char shown[KC_TEXT_MAX];
+    kc_expr_text(&t->func, false, shown, sizeof shown, NULL);
+    snprintf(function, sizeof function, "f(X) = %s", shown);
+    char plain[KC_TEXT_MAX];
+    kc_expr_text(&t->func, true, plain, sizeof plain, NULL);
+    struct kui_painter label = { .paint_state = paint_label, .user = function,
+                                 .version = kc_hash(0, function) };
+    kui_custom(ui, KUI_KEY("function"), .width = KUI_GROW, .height = KUI_FIXED(28),
+               .painter = &label, .name = plain, .tooltip = "The expression when TABLE was pressed");
+    kui_row(ui, KUI_KEY("bounds"), .width = KUI_GROW, .gap = 8, .pad = { .top = 6 },
+            .align_y = KUI_END) {
+        table_field(ui, "Start", t->start, "start", MSG_TABLE_START);
+        table_field(ui, "End", t->end, "end", MSG_TABLE_END);
+        table_field(ui, "Step", t->step, "step", MSG_TABLE_STEP);
+        kui_button(ui, "Make table", KUI_KEY("make"), .variant = KUI_BUTTON_PRIMARY,
+                   .msg = MSG_TABLE_MAKE, .tooltip = "Work f(X) out for each X (Enter)");
+    }
+    if (t->why != NULL)
+        kui_text(ui, t->why, KUI_KEY("why"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .color = KUI_TOKEN(KUI_C_WARNING), .pad = { .top = 6 });
+    kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .pad = { .left = 10, .top = 8, .right = 10 }) {
+        kui_text(ui, "X", KUI_KEY("x"), .width = KUI_GROW, .font = KUI_FONT(KUI_F_STRONG));
+        kui_text(ui, "f(X)  (click to insert)", KUI_KEY("fx"), .font = KUI_FONT(KUI_F_STRONG));
+    }
+    static char fx[SCI_TABLE_MAX][SCI_TABLE_CELL + 8];
+    kui_scroll(ui, KUI_KEY_N("rows", t->generation), .width = KUI_GROW, .height = KUI_GROW,
+               .gap = 1) {
+        for (int i = 0; i < t->count; i++) {
+            const struct sci_table_row *row = &t->rows[i];
+            snprintf(fx[i], sizeof fx[i], "%s%s", row->approximate ? "\xE2\x89\x88 " : "",
+                     row->fx);
+            pick(ui, kui_key_n("row", (uint64_t)i), row->x, NULL, fx[i],
+                 row->error ? 0 : MSG_TABLE_INSERT + (uint32_t)i,
+                 row->error ? row->fx : row->fx_plain);
+        }
+    }
+    kui_row(ui, KUI_KEY("foot"), .width = KUI_GROW, .pad = { .top = 10 }, .gap = 8) {
+        kui_button(ui, "Copy table", KUI_KEY("copy"), .msg = MSG_TABLE_COPY,
+                   .flags = t->count > 0 ? 0 : KUI_DISABLED,
+                   .tooltip = "X and f(X), tab-separated, one row a line");
+        kui_box(ui, .width = KUI_GROW);
+        kui_button(ui, "Close", KUI_KEY("close"), .msg = MSG_LAYER, .min_width = 90);
+    }
     kui_close(ui);
 }
 
@@ -620,6 +840,7 @@ static void layers(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
     case L_CONSTANTS: constants_dialog(ui, a, w, h); break;
     case L_CONVERSIONS: conversions_dialog(ui, a, w, h); break;
     case L_STAT: stat_dialog(ui, a, w, h); break;
+    case L_TABLE: table_dialog(ui, a, w, h); break;
     case L_INFO:
         if (a->about != NULL)
             about_dialog(ui, a);
@@ -701,6 +922,7 @@ static void open_layer(struct kc_app *a, enum kc_layer layer, kui_id anchor)
     a->anchor = anchor;
     a->generation++;
     a->about = NULL;
+    a->stat_fit_open = false;
 }
 
 static void copy_text(const char *text)
@@ -742,6 +964,49 @@ static void paste(struct kc_app *a)
     free(text);
 }
 
+/* Clear history: the one both views show, and the Basic engine's own. */
+static void clear_history(struct kc_app *a)
+{
+    calc_clear_history(&a->basic.calc);
+    sci_clear_history(&a->sci);
+    kc_keep_now(a);                     /* no history: no file, at once */
+}
+
+/* K946: keep what is to be kept now - the history's file (removed when
+ * the history is empty or keeping is off) and the expressions with the
+ * settings. Called by the debounced timer, Clear history and at exit. */
+void kc_keep_now(struct kc_app *a)
+{
+    if (a->selftest)
+        return;
+    int err = 0;
+    if (!a->keep || a->sci.history_count == 0)
+        err = kc_keep_forget(a);
+    else if (a->kept_generation != a->sci.history_generation)
+        err = kc_keep_save(a);
+    if (err < 0)
+        printf("kcalc: can't keep the history: %s\n", error_name(err));
+    else
+        a->kept_generation = a->sci.history_generation;
+    uint64_t state = kc_keep_state_hash(a);
+    if (state != a->kept_state || !a->keep) {
+        kc_prefs_save(a);
+        a->kept_state = state;
+    }
+}
+
+/* After every message: a change to the history or the expressions saves
+ * them KC_KEEP_MS later (one save for a burst of keys, not one per key). */
+static void keep_soon(kui_app *app, struct kc_app *a)
+{
+    if (!a->keep || a->selftest || a->keep_timer != 0)
+        return;
+    if (a->kept_generation == a->sci.history_generation && a->kept_state == kc_keep_state_hash(a))
+        return;
+    int id = kui_timer_start(app, MSG_KEEP_SAVE, KC_KEEP_MS, false);
+    a->keep_timer = id > 0 ? id : 0;
+}
+
 static void flash(kui_app *app, struct kc_app *a, int msg)
 {
     if (a->flash_timer != 0)
@@ -758,7 +1023,7 @@ static void sci_key(struct kc_app *a, enum sci_key key, kui_id anchor)
         [SO_NONE] = L_NONE, [SO_MENU] = L_MENU, [SO_DRG_MARKS] = L_DRG, [SO_FORMAT] = L_FORMAT,
         [SO_VARIABLES] = L_VARIABLES, [SO_HISTORY] = L_HISTORY, [SO_CONSTANTS] = L_CONSTANTS,
         [SO_CONVERSIONS] = L_CONVERSIONS, [SO_OTHER] = L_OTHER, [SO_SI] = L_SI,
-        [SO_COMPARE] = L_COMPARE, [SO_STAT] = L_STAT,
+        [SO_COMPARE] = L_COMPARE, [SO_STAT] = L_STAT, [SO_TABLE] = L_TABLE,
     };
     if (open == SO_NONE)
         return;
@@ -890,12 +1155,14 @@ static void picked(kui_app *app, struct kc_app *a, int p)
         sci_clear_variables(s);
         kc_prefs_save(a);
     } else if (p == PICK_CLEAR_HISTORY) {
-        if (a->view == KC_VIEW_BASIC) {
-            calc_clear_history(&a->basic.calc);
-            a->basic.history_generation++;
-        } else {
-            sci_clear_history(s);
-        }
+        clear_history(a);
+    } else if (p == PICK_KEEP) {
+        /* on: kept from now (saved at once); off: the file and the kept
+         * expressions removed at once */
+        a->keep = !a->keep;
+        a->kept_generation = a->sci.history_generation - 1;
+        a->kept_state = 0;
+        kc_keep_now(a);                 /* saves the settings too */
     } else if (p == PICK_ABOUT) {
         open_layer(a, L_INFO, a->anchor);
         a->about = about_text;
@@ -931,10 +1198,17 @@ static void picked(kui_app *app, struct kc_app *a, int p)
     }
 }
 
+static void update(kui_app *app, struct kc_app *a, const struct kui_msg *m);
+
 void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
 {
     (void)user;
-    struct kc_app *a = state;
+    update(app, state, m);
+    keep_soon(app, state);
+}
+
+static void update(kui_app *app, struct kc_app *a, const struct kui_msg *m)
+{
     uint32_t msg = m->msg;
     if (msg >= MSG_BASIC_KEY && msg < MSG_BASIC_KEY + CALC_KEY_COUNT) {
         basic_press(a, (enum calc_key)(msg - MSG_BASIC_KEY));
@@ -945,8 +1219,8 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         flash(app, a, (int)msg);
         return;
     }
-    if (msg >= MSG_BASIC_HISTORY && msg < MSG_BASIC_HISTORY + CALC_HISTORY_MAX) {
-        calc_recall_history(&a->basic.calc, (int)(msg - MSG_BASIC_HISTORY));
+    if (msg >= MSG_BASIC_HISTORY && msg < MSG_BASIC_HISTORY + SCI_HISTORY_MAX) {
+        basic_recall(a, (int)(msg - MSG_BASIC_HISTORY));
         a->layer = L_NONE;
         return;
     }
@@ -967,14 +1241,35 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         return;
     }
     if (msg >= MSG_STAT_INSERT && msg < MSG_STAT_INSERT + STAT_COUNT) {
-        double v;
-        if (sci_stat_value(&a->sci, (enum sci_stat)(msg - MSG_STAT_INSERT), &v)) {
-            char text[48];
-            snprintf(text, sizeof text, "%.15g", v);
+        /* the value at the 20 digits shown, as text that reads back */
+        const kc_num *v = sci_stat_value(&a->sci, (enum sci_stat)(msg - MSG_STAT_INSERT));
+        if (v != NULL) {
+            char text[KC_NUM_TEXT_MAX];
+            struct kc_view_opts o = { { KC_NORM, KC_DIGITS_MAX, false }, KC_SHOW_DECIMAL, 10, 64,
+                                      a->sci.env.m.angle };
+            const char *why = NULL;
+            if (!kc_format_num(v, &o, true, text, sizeof text, &why) ||
+                !sci_paste(&a->sci, text, strlen(text)))
+                a->sci.message = "This value can't be inserted.";
+            a->layer = L_NONE;
+            a->stat_fit_open = false;
+        }
+        return;
+    }
+    if (msg >= MSG_TABLE_INSERT && msg < MSG_TABLE_INSERT + SCI_TABLE_MAX) {
+        int i = (int)(msg - MSG_TABLE_INSERT);
+        const struct sci_table *t = &a->sci.table;
+        if (i < t->count && !t->rows[i].error) {
+            const char *text = t->rows[i].fx_plain;
             if (!sci_paste(&a->sci, text, strlen(text)))
                 a->sci.message = "This value can't be inserted.";
             a->layer = L_NONE;
         }
+        return;
+    }
+    if (msg >= MSG_STAT_FIT && msg < MSG_STAT_FIT + FIT_COUNT) {
+        sci_stat_set_fit(&a->sci, (enum sci_fit)(msg - MSG_STAT_FIT));
+        a->stat_fit_open = false;
         return;
     }
     if (msg >= MSG_FORMAT_NOTATION && msg < MSG_FORMAT_NOTATION + 4) {
@@ -992,6 +1287,12 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
     case MSG_KEYS:
         if (a->layer == L_NONE)
             typed(app, a, m);
+        break;
+    case MSG_KEEP_SAVE:
+        if (m->value == a->keep_timer) {
+            a->keep_timer = 0;
+            kc_keep_now(a);
+        }
         break;
     case MSG_FLASH_END:
         if (m->value == a->flash_timer) {
@@ -1028,6 +1329,7 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
     case MSG_LAYER:
         a->layer = L_NONE;
         a->about = NULL;
+        a->stat_fit_open = false;
         break;
     case MSG_INFO:
         if (a->sci.phase == SP_RESULT)
@@ -1050,12 +1352,7 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         paste(a);
         break;
     case MSG_CLEAR_HISTORY:
-        if (a->view == KC_VIEW_BASIC) {
-            calc_clear_history(&a->basic.calc);
-            a->basic.history_generation++;
-        } else {
-            sci_clear_history(&a->sci);
-        }
+        clear_history(a);
         break;
     case MSG_FORMAT_DIGITS:
         a->format_draft.digits = (int)m->value;
@@ -1070,16 +1367,40 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         }
         a->layer = L_NONE;
         break;
-    case MSG_STAT_ADD: {
-        double v;
-        if (sci_result_double(&a->sci, &v))
-            sci_stat_add(&a->sci, v, NULL);
+    case MSG_STAT_ADD:
+        sci_stat_add_result(&a->sci, false);
         break;
-    }
-    case MSG_STAT_ADD_XY: {
-        double y, x = kc_to_double(&a->sci.env.x);
-        if (sci_result_double(&a->sci, &y))
-            sci_stat_add(&a->sci, x, &y);
+    case MSG_STAT_ADD_XY:
+        sci_stat_add_result(&a->sci, true);
+        break;
+    case MSG_STAT_FIT_OPEN:
+        a->stat_fit_open = !a->stat_fit_open;
+        a->stat_fit_anchor = m->element;
+        break;
+    case MSG_STAT_FIT_CLOSE:
+        a->stat_fit_open = false;
+        break;
+    case MSG_TABLE_START:
+    case MSG_TABLE_END:
+    case MSG_TABLE_STEP:
+        sci_table_set_text(&a->sci, (int)(msg - MSG_TABLE_START), m->text, m->text_len);
+        if (m->value == KUI_EDIT_SUBMIT)
+            sci_table_make(&a->sci);
+        break;
+    case MSG_TABLE_MAKE:
+        sci_table_make(&a->sci);
+        break;
+    case MSG_TABLE_COPY: {
+        /* 200 rows of two 20-digit numbers fit with room to spare */
+        size_t cap = (size_t)SCI_TABLE_MAX * (2 * SCI_TABLE_CELL + 2) + KC_TEXT_MAX + 8;
+        char *text = malloc(cap);
+        if (text == NULL) {
+            a->sci.table.why = "No memory to copy the table.";
+            break;
+        }
+        sci_table_text(&a->sci, text, cap);
+        copy_text(text);
+        free(text);
         break;
     }
     case MSG_STAT_CLEAR:

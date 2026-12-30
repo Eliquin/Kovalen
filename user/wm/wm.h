@@ -420,6 +420,11 @@ int wm_drag_answer(struct wm_window *window, uint32_t drag_id, uint32_t action);
  * show it), WM_KEYBOARD_AS_SAVED / _DOCKED / _FLOATING. Needs no window:
  * 0, -EINVAL, or -ENOENT when there is no desktop.
  */
+/* MOVING BY THE BODY (protocol.h, WM_MOVE_START; K786): the desktop moves
+ * `window` with the person's pointer while the left button stays held -
+ * only when the press that holds it was in this window's contents (else
+ * ignored, with no answer). 0 when sent, -EINVAL, -ENOSYS, -EPIPE. */
+int wm_window_move_start(struct wm_window *window);
 int wm_key_send(struct wm_window *window, uint32_t key, uint32_t action);
 int wm_window_dock(struct wm_window *window, int32_t height);
 int wm_keyboard_start(uint32_t how);

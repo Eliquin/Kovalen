@@ -184,7 +184,8 @@
  *
  * WHO MAY CHANGE THE VOLUME: root, and any program of the person logged in
  * (the uid of the session, session/session.h). While nobody is logged in
- * (the console before a login, the kernel tests) every program may. A
+ * (before a login, after a logout, a text console before its login) only
+ * root and the session's login screen may (K976). A
  * program of ANOTHER account - say a background job some other user left
  * running - gets -EPERM: it must not be able to blast or silence the
  * speakers of whoever sits at the computer now. The same rule covers a
@@ -236,9 +237,14 @@
  *     AUDIO_MIC_QUESTIONS_PER_ACCOUNT questions of one account wait at
  *     once (-EBUSY), so one account can't keep another's from being
  *     asked. A program of a service account (uid 1-999) has no person to
- *     ask: refused. ROOT'S PROGRAMS (uid 0) RECORD WITHOUT A QUESTION
- *     (root can read every recording on the disk anyway); only the
- *     indicator shows them. An AGENT (abi/agent.h) never records:
+ *     ask: refused. NOBODY TO SEE THE QUESTION (K663): only the
+ *     session's desktop shows it, to the person logged in there; with
+ *     nobody logged in, in a text console session (no desktop), or for
+ *     another account than the person's, AUDIO_MIC_ASK is -EHOSTDOWN at
+ *     once (no question, no quiet time), and AUDIO_MIC_INFO's rule says
+ *     "not asked, and can't be: " and why. ROOT'S PROGRAMS (uid 0)
+ *     RECORD WITHOUT A QUESTION (root can read every recording on the
+ *     disk anyway); only the indicator shows them. An AGENT (abi/agent.h) never records:
  *     SYS_AUDIO is not in its lot at all (-EACCES for every op).
  *   - AUDIO_MIC_ANSWER is taken only from the system's question window:
  *     /bin/portalk from the boot image, started by the session's desktop,

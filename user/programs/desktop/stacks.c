@@ -161,6 +161,14 @@ void stacks_load(void)
     load();
 }
 
+/* The catalog changed (an app installed or removed moves the installed
+ * apps' indexes) or the settings file did: read the lists again when
+ * next asked (K1037). Lazy, so it is safe before the settings are open. */
+void stacks_forget(void)
+{
+    loaded = false;
+}
+
 bool app_pinned(int a)
 {
     load();

@@ -502,6 +502,7 @@ static void add_history(struct calc *c, const char *expression, double value)
     calc_format(value, e->result, sizeof e->result, CALC_FORMAT_GROUP);
     e->value = value;
     c->history_count = keep + 1;
+    c->history_serial++;
 }
 
 static void press_equals(struct calc *c)
@@ -707,10 +708,19 @@ void calc_recall_history(struct calc *c, int index)
         return;
     /* Copy first: reset() doesn't touch the history, but be explicit. */
     struct calc_history_entry e = c->history[index];
+    calc_recall(c, e.value, e.expression);
+}
+
+void calc_recall(struct calc *c, double value, const char *expression)
+{
+    if (!calc_is_finite(value))
+        return;
+    char line[CALC_EXPRESSION_MAX];
+    strlcpy(line, expression != NULL ? expression : "", sizeof line);
     reset(c);
-    c->value = no_negative_zero(e.value);
+    c->value = no_negative_zero(value);
     c->after_equals = true;
-    strlcpy(c->expression, e.expression, sizeof c->expression);
+    strlcpy(c->expression, line, sizeof c->expression);
     refresh(c);
 }
 

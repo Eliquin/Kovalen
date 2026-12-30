@@ -404,9 +404,9 @@ int kapp_read_conf(const char *path, struct appconf *conf, char *why, size_t why
 void kapp_installed_version(const char *name, char *out, size_t size)
 {
     out[0] = '\0';
-    static struct security_app list[64];
-    long n = security_apps(list, 64);
-    for (long i = 0; i < n && i < 64; i++) {
+    static struct security_app list[SECURITY_APPS_MAX];
+    long n = security_apps(list, SECURITY_APPS_MAX);
+    for (long i = 0; i < n && i < SECURITY_APPS_MAX; i++) {
         if (strcmp(list[i].name, name) != 0)
             continue;
         char path[FILE_PATH_MAX];

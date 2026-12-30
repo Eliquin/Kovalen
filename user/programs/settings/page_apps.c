@@ -43,7 +43,7 @@ enum {
     ID_DELETE_DATA, ID_CANCEL, ID_OK,
 };
 
-#define APPS_SHOWN   64
+#define APPS_SHOWN   SECURITY_APPS_MAX   /* every app the kernel can list */
 #define LOOK_MS      3000           /* the list looked at again          */
 #define SIZE_DEPTH   12             /* folders deep, when adding up      */
 

@@ -1,6 +1,7 @@
 # tools/fuzz/kcalc/fuzz.mk - host-side fuzzing of KCalculator's engine
 # (user/musl/kcalc): expressions pasted from the clipboard, typed by an
-# agent or put together by the keys are hostile input. Included by the
+# agent or put together by the keys are hostile input, and so are the
+# history file, TABLE's fields and STAT's data. Included by the
 # GNUmakefile after the storage fuzzers, whose FUZZ_* settings and
 # tools/fuzz/driver.c it uses, and after user/musl/musl.mk (LibBF's
 # unpacked source).
@@ -14,7 +15,8 @@
 # build/fuzz/crashes/kcalc.
 
 FUZZ_KCALC_SRC    := tools/fuzz/kcalc
-FUZZ_KCALC_ENGINE := $(addprefix user/musl/kcalc/,kcmath.c expr.c eval.c calculus.c numfmt.c consts.c)
+FUZZ_KCALC_ENGINE := $(addprefix user/musl/kcalc/,kcmath.c expr.c eval.c calculus.c numfmt.c consts.c \
+                       sci.c stat.c table.c history.c)
 
 $(FUZZ_DIR)/obj/kcalc-libbf.o $(FUZZ_DIR)/obj/kcalc-cutils.o: $(FUZZ_DIR)/obj/kcalc-%.o: $(LIBBF_DIR)/.unpacked
 	@mkdir -p $(dir $@)

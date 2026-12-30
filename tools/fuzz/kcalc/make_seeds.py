@@ -40,6 +40,23 @@ def main():
     for i, k in enumerate(keys):
         with open(os.path.join(out, f"keys-{i}"), "wb") as f:
             f.write(k)
+    # the Scientific machine's outside data (first byte 0x80 | part << 1)
+    history = ("# a comment\nkcalc-history 1\nS\t0\t2*3\t6\t6\n"
+               "B\t0\t1 \u00f7 3 =\t0.3333333333333333\t0.33333333333333331\n"
+               "S\t1\tintegral(X^2,0,3)\t9\t9\nS\t0\t3>2\tTrue\t\n"
+               "S\t0\tsqrt(-4)\t2i\t2i\n")
+    parts = {
+        "history-0": bytes([0x80]) + history.encode("utf-8"),
+        "history-1": bytes([0xC0]) + history.encode("utf-8"),
+        "table-0": bytes([0x82]) + b"X^2+1\x001\x0010\x001",
+        "table-1": bytes([0x82]) + b"sin(X)\x000\x00pi\x00pi/12",
+        "table-2": bytes([0x82]) + b"1/X\x00-1\x001\x000.5",
+        "stat-0": bytes([0x84, 1, 2, 0, 0, 2, 4, 0, 0, 3, 7, 0, 0, 4, 9, 0, 0]),
+        "stat-1": bytes([0x84, 1, 10, 0, 1, 2, 30, 0, 1, 3, 55, 0, 1]),
+    }
+    for name, body in parts.items():
+        with open(os.path.join(out, name), "wb") as f:
+            f.write(body)
 
 
 if __name__ == "__main__":

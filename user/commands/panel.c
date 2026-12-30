@@ -20,6 +20,15 @@
  *     the computer has one. "kovalen_look" is the setting (K570);
  *     "kovalen_look_in_use" says it takes effect (it needs the panel at
  *     the top). Keys may be added within version 1.
+ *     (K1034) "launcher": the Applications launcher's settings -
+ *       {"show_pinned":true,"view":"grid","columns":5,"column_spacing":110,
+ *        "row_spacing":104,"margin":25,"max_height":0,
+ *        "buttons":[{"name":"home","title":"Home folder","shown":true,
+ *                    "hidden_by_person":false,"kept":false}, ...]}
+ *     "max_height" is the most pixels it may be tall, 0 for no limit
+ *     (K1043). "shown" is what the launcher draws; "kept" says the person hid it
+ *     but it stays (Lock and Power, while the panel's power menu is
+ *     hidden: launcher_prefs.h "THE SAFE MINIMUM").
  *
  * Read only, on purpose: the panel is the person's. It is changed in
  * Settings > Personalisation > Panel (every control there person-only,
@@ -33,6 +42,7 @@
 #include "command.h"
 #include "settings.h"
 #include "panel_items.h"
+#include "launcher_prefs.h"
 
 static struct command c = {
     .name = "panel",
@@ -47,6 +57,8 @@ struct state {
     bool                classic;
     struct panel_shape  shape;
     struct panel_items  items;
+    struct launcher_prefs launcher;     /* K1034 */
+    bool                pinned, list;
 };
 
 static void read_state(struct settings *s, struct state *st)
@@ -63,6 +75,15 @@ static void read_state(struct settings *s, struct state *st)
                      settings_get_string(s, "panel", "centre", NULL),
                      settings_get_string(s, "panel", "end", NULL),
                      settings_get_string(s, "panel", "hidden", ""));
+    launcher_prefs_read(&st->launcher, settings_get_string(s, "launcher", "hidden_shortcuts", ""),
+                        settings_get_int(s, "launcher", "columns", LAUNCHER_COLUMNS_DEFAULT),
+                        settings_get_int(s, "launcher", "column_spacing",
+                                         LAUNCHER_COLUMN_DEFAULT),
+                        settings_get_int(s, "launcher", "row_spacing", LAUNCHER_ROW_DEFAULT),
+                        settings_get_int(s, "launcher", "margin", LAUNCHER_MARGIN_DEFAULT),
+                        settings_get_int(s, "launcher", "max_height", 0));
+    st->pinned = settings_get_bool(s, "launcher", "show_pinned", true);
+    st->list = strcmp(settings_get_string(s, "launcher", "view", "grid"), "list") == 0;
 }
 
 static bool needs_device(int item)
@@ -103,6 +124,28 @@ static void print_json(const struct state *st)
         json_end_object(&c);
     }
     json_end_array(&c);
+    const struct launcher_prefs *lp = &st->launcher;
+    bool power = panel_items_shown(&st->items, PANEL_ITEM_POWER);
+    json_object(&c, "launcher");
+    json_bool(&c, "show_pinned", st->pinned);
+    json_string(&c, "view", st->list ? "list" : "grid");
+    json_int(&c, "columns", lp->columns);
+    json_int(&c, "column_spacing", lp->column);
+    json_int(&c, "row_spacing", lp->row);
+    json_int(&c, "margin", lp->margin);
+    json_int(&c, "max_height", lp->max_height);
+    json_array(&c, "buttons");
+    for (int t = 0; t < LAUNCHER_TOOL_COUNT; t++) {
+        json_object(&c, NULL);
+        json_string(&c, "name", launcher_tool_info(t)->name);
+        json_string(&c, "title", launcher_tool_info(t)->title);
+        json_bool(&c, "shown", launcher_tool_shown(lp, t, power));
+        json_bool(&c, "hidden_by_person", lp->hidden[t]);
+        json_bool(&c, "kept", launcher_tool_kept(lp, t, power));
+        json_end_object(&c);
+    }
+    json_end_array(&c);
+    json_end_object(&c);
     json_string(&c, "changed_by", "person");
     json_string(&c, "change_in", "settings personalisation/panel");
 }
@@ -141,6 +184,26 @@ static void print_words(const struct state *st)
         if (!panel_items_shown(&st->items, item))
             command_print(&c, "%s%s", hidden++ > 0 ? ", " : "", panel_item_info(item)->title);
     command_print(&c, "%s\n", hidden == 0 ? "(nothing)" : "");
+    /* (K1034) the Applications launcher */
+    const struct launcher_prefs *lp = &st->launcher;
+    bool power = panel_items_shown(&st->items, PANEL_ITEM_POWER);
+    command_print(&c, "Launcher buttons: ");
+    int shown = 0;
+    for (int t = 0; t < LAUNCHER_TOOL_COUNT; t++)
+        if (launcher_tool_shown(lp, t, power))
+            command_print(&c, "%s%s%s", shown++ > 0 ? ", " : "", launcher_tool_info(t)->title,
+                          launcher_tool_kept(lp, t, power) ? " (kept: no power menu on the panel)"
+                                                           : "");
+    command_print(&c, "%s\n", shown == 0 ? "(none)" : "");
+    char height[48];
+    if (lp->max_height > 0)
+        snprintf(height, sizeof height, "at most %d px tall", (int)lp->max_height);
+    else
+        snprintf(height, sizeof height, "no height limit");
+    command_print(&c, "Launcher grid: up to %d columns, %d px across, %d px down, %d px "
+                      "margin, %s%s\n", (int)lp->columns, (int)lp->column, (int)lp->row,
+                  (int)lp->margin, height,
+                  launcher_prefs_spacing_default(lp) ? " (the defaults)" : "");
     command_print(&c, "Change it in Settings > Personalisation > Panel, or right-click the "
                       "panel.\n");
 }
@@ -159,18 +222,38 @@ static int selftest(void)
                             command_contains(out, "\"kovalen_look\":") &&
                             command_contains(out, "\"kovalen_look_in_use\":") &&
                             command_contains(out, "\"changed_by\":\"person\"") &&
+                            command_contains(out, "\"launcher\":{") &&
+                            command_contains(out, "\"column_spacing\":") &&
+                            command_contains(out, "\"max_height\":") &&
+                            command_contains(out, "\"hidden_by_person\":") &&
                             command_contains(out, "\"ok\":true"), "--json keys");
+    /* The panel's items come before "launcher", whose buttons reuse
+     * two names (search, power): look for each item only before it. */
+    static char items[8192];
+    snprintf(items, sizeof items, "%s", out);
+    char *launcher = strstr(items, "\"launcher\":{");
+    if (launcher != NULL)
+        *launcher = '\0';
     for (int item = 0; item < PANEL_ITEM_COUNT; item++) {
         char key[48];
         snprintf(key, sizeof key, "\"name\":\"%s\"", panel_item_info(item)->name);
-        const char *first = strstr(out, key);
+        const char *first = strstr(items, key);
         COMMAND_CHECK(failures, first != NULL && strstr(first + 1, key) == NULL,
                       "each item once in --json");
+    }
+    for (int t = 0; t < LAUNCHER_TOOL_COUNT; t++) {
+        char key[96];
+        snprintf(key, sizeof key, "\"name\":\"%s\",\"title\":\"%s\",\"shown\":",
+                 launcher_tool_info(t)->name, launcher_tool_info(t)->title);
+        const char *first = strstr(out, key);
+        COMMAND_CHECK(failures, first != NULL && strstr(first + 1, key) == NULL,
+                      "each launcher button once in --json");
     }
     const char *plain[] = { "panel" };
     COMMAND_CHECK(failures, command_run_capture(plain, 1, out, sizeof out) == 0 &&
                             strncmp(out, "Panel at the ", 13) == 0 &&
-                            command_contains(out, "Settings > Personalisation > Panel"),
+                            command_contains(out, "Settings > Personalisation > Panel") &&
+                            command_contains(out, "Launcher grid: "),
                   "in words");
     const char *extra[] = { "panel", "top" };
     COMMAND_CHECK(failures, command_run_capture(extra, 2, out, sizeof out) == COMMAND_USAGE_EXIT,

@@ -1271,6 +1271,18 @@ is"). **`KUI_MARK_TRANSFERS`** (40), the panel's Transfers glyph (two
 arrows, one each way), "transfers" in the catalogue; the copy box's
 Transfers button shows it. Additions only; `kui_version_minor()` is 12.
 
+1.13 (30 December 2026, K786, the Virtual Keyboard moved by its body):
+**`kui_begin_move(app, window)`**: from the update of the person's
+left-button press or drag (`.button` 1, DOWN or DRAG) on an element of
+that window, the window follows the pointer as if its title bar had
+been grabbed, until the button is let go (`WM_MOVE_START`, 41, in
+wm/protocol.h "MOVING BY THE BODY"). The element gets the release at
+once and none of the move. -EPERM from anything else: an agent's or a
+program's own message, the right button, a hover; the desktop checks
+the press again itself. **`kui_app_move_asked(app, &window)`** is the
+serial of the last ask (for tests). Additions only; `kui_version_minor()`
+is 13.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 

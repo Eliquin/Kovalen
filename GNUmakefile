@@ -208,8 +208,15 @@ CSHARP_PROGRAMS := cshello cstests cscounter
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
 ABI_V1_PROGRAMS := abiv1basic abiv1threads abiv1more
+# K463: abiprobe built from the last commit whose interface was v1 alone,
+# by that tree's own rules (tests/abi-v1/era.sh) - when this repository's
+# history holds it, or KOVALEN_ABI_V1_FETCH=1 lets the script fetch that
+# one commit. Else it is left out with a note, and its kernel test says so.
+KOVALEN_ABI_V1_FETCH ?= 0
+ABI_V1_ERA_PROGRAMS := $(if $(filter yes,$(shell KOVALEN_ABI_V1_FETCH=$(KOVALEN_ABI_V1_FETCH) \
+                         tests/abi-v1/era.sh --can-build)),abiv1era)
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(COMMAND_PROGRAMS) \
-                       $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
+                       $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS) $(ABI_V1_ERA_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
@@ -271,7 +278,8 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest transfertest wmtest \
-                      $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
+                      $(ABI_V1_PROGRAMS) $(ABI_V1_ERA_PROGRAMS) \
+                      $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
 .PHONY: all release test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
@@ -518,6 +526,13 @@ build/abi-v1/.made: $(wildcard tests/abi-v1/*)
 $(addprefix build/user/bin/,$(ABI_V1_PROGRAMS)): build/user/bin/%: build/abi-v1/.made
 	@mkdir -p $(dir $@)
 	@cp build/abi-v1/$* $@
+# K463: the v1-era abiprobe (its sources are a fixed commit: built once).
+build/abi-v1-era/abiv1era: tests/abi-v1/era.sh
+	@KOVALEN_ABI_V1_FETCH=$(KOVALEN_ABI_V1_FETCH) tests/abi-v1/era.sh build/abi-v1-era
+	@test -f $@ || { cat build/abi-v1-era/abiv1era.skipped; exit 1; }
+build/user/bin/abiv1era: build/abi-v1-era/abiv1era
+	@mkdir -p $(dir $@)
+	@cp $< $@
 
 # A folder program: every .c file in its folder, linked together.
 define folder_program
@@ -1086,6 +1101,17 @@ kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
 
+# The fuzz drivers themselves (K37): a crash that needs the inputs before
+# it, replayed from the seed and run number the crash message gives, and
+# -fork's fresh process per input (tests/host/fuzz-driver-test.sh).
+.PHONY: fuzz-driver-host-test
+fuzz-driver-host-test:
+	@mkdir -p build/host
+	@printf '==> host check: '; tests/host/fuzz-driver-test.sh build/host/fuzz-driver \
+	    > build/host/fuzz-driver.log 2>&1 && tail -n 1 build/host/fuzz-driver.log || \
+	    { cat build/host/fuzz-driver.log; exit 1; }
+host-tests: fuzz-driver-host-test
+
 # A shortcut file's text (user/fileops/shortcut_text.c) with the
 # sanitizers: the format, every refusal of hostile bytes, and writing
 # then reading back.
@@ -1212,7 +1238,7 @@ build/host/transfer_jobs_test: tests/host/transfer_jobs_test.c \
                                user/transfer/protocol.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
-	@gcc -std=gnu11 -O1 -g -iquote user -iquote user/programs/desktop \
+	@gcc -std=gnu11 -O1 -g -DTRANSFER_JOBS_HOST -iquote user -iquote user/programs/desktop \
 	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/transfer_jobs_test.c \
 	    user/programs/desktop/transfer_jobs.c -o $@
 .PHONY: transfer-jobs-host-test
@@ -1373,6 +1399,32 @@ build/host/panel_items_test: tests/host/panel_items_test.c user/lib/panel_items.
 panel-items-host-test: build/host/panel_items_test
 	@printf '==> host check: '; build/host/panel_items_test
 host-tests: panel-items-host-test
+
+# The desktop icons' layout (user/lib/desk_icons.c, K1023): the defaults
+# are the old grid, hostile values, the uniform grid from each corner with
+# the panel at each edge, the scale, free placement over random layouts.
+build/host/desk_icons_test: tests/host/desk_icons_test.c user/lib/desk_icons.c \
+                            user/include/desk_icons.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DDESK_ICONS_HOST -Iuser/include -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/desk_icons_test.c user/lib/desk_icons.c -o $@
+.PHONY: desk-icons-host-test
+desk-icons-host-test: build/host/desk_icons_test
+	@printf '==> host check: '; build/host/desk_icons_test
+host-tests: desk-icons-host-test
+# The Applications launcher's settings and snug size (user/lib/
+# launcher_prefs.c, K1030-K1033): defaults, hostile values, the safe
+# minimum of Lock and Power, sizes for few and many apps, random rooms.
+build/host/launcher_prefs_test: tests/host/launcher_prefs_test.c user/lib/launcher_prefs.c \
+                                user/include/launcher_prefs.h GNUmakefile
+	@gcc -std=gnu11 -O1 -g -DLAUNCHER_PREFS_HOST -Iuser/include -Wall -Wextra -Werror \
+	    tests/host/launcher_prefs_test.c user/lib/launcher_prefs.c -o $@
+.PHONY: launcher-prefs-host-test
+launcher-prefs-host-test: build/host/launcher_prefs_test
+	@printf '==> host check: '; build/host/launcher_prefs_test
+host-tests: launcher-prefs-host-test
 
 # The power kit's model (src/drivers/power/power_model.c): known answers
 # and a million random inputs through the fuzzer's checks, strict warnings
@@ -1688,8 +1740,8 @@ host-tests: contacts-host-test
 # headless (tests/host/kcalc_test.c), the pictures' hashes the same as on
 # Kovalen. LibBF is built with AddressSanitizer only: its own code is not
 # ours to change, and UBSan stops at its memcpy of zero bytes from NULL.
-KCALC_HOST_ENGINE := $(addprefix user/musl/kcalc/,kcmath.c expr.c eval.c calculus.c numfmt.c consts.c sci.c)
-KCALC_HOST_UI     := $(addprefix user/musl/kcalc/,look.c basic.c sciview.c app.c selftest.c) \
+KCALC_HOST_ENGINE := $(addprefix user/musl/kcalc/,kcmath.c expr.c eval.c calculus.c numfmt.c consts.c sci.c stat.c table.c history.c)
+KCALC_HOST_UI     := $(addprefix user/musl/kcalc/,look.c basic.c sciview.c app.c keep.c selftest.c) \
                      user/programs/calc/engine.c user/programs/calc/number.c \
                      user/programs/calc/display_font.c
 build/host/kcalc-libbf.o build/host/kcalc-cutils.o: build/host/kcalc-%.o: $(LIBBF_DIR)/.unpacked

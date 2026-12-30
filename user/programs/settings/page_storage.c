@@ -40,6 +40,9 @@
  * wait in Transfers, the rest are copied) or rename ("name (2)" at once).
  * Verify copies ([files] verify_copies, TR6): each copy is read back and
  * compared with the original (moves always are; the owner's TR5 choice).
+ * Notify me when all transfers are done ([files] notify_done, K821; off:
+ * "nothing pops up while you are away"): the desktop's notification once
+ * the last of the person's transfers has ended, saying how they ended.
  *
  * DISKS
  * Volumes are what is ON the disks. The disks themselves - partitions,
@@ -50,7 +53,8 @@
 #define MAX_VOLUMES 12
 #define REFRESH_MS  3000
 
-enum { ID_DISKS = 1, ID_KEEP, ID_KEEP_ASK_AGAIN, ID_NAME_CLASH, ID_VERIFY_COPIES };
+enum { ID_DISKS = 1, ID_KEEP, ID_KEEP_ASK_AGAIN, ID_NAME_CLASH, ID_VERIFY_COPIES,
+       ID_NOTIFY_DONE };
 
 struct volume {
     char           path[FILE_PATH_MAX];
@@ -354,6 +358,11 @@ static void view(kui_ui *ui)
     part_switch(ui, "Verify copies",
                 "Read each copy back and compare it with the original (slower; moves "
                 "are always verified)", ID_VERIFY_COPIES, p.verify_copies, true);
+    part_line(ui);
+    part_switch(ui, "Notify me when all transfers are done",
+                "A notification once the last copy, move or delete has ended, saying how "
+                "they ended (Do Not Disturb keeps it in the bell's list)",
+                ID_NOTIFY_DONE, p.notify_done, true);
     part_close(ui);
 
     /* The disks themselves: the Disks app. */
@@ -366,7 +375,12 @@ static void view(kui_ui *ui)
 
 static void update(int id, int value, const struct kui_msg *m)
 {
-    (void)m;
+    /* A switch's state comes in m->value: `value` is the CHOICE byte of
+     * its message (page_msg), always 0 for a switch's PM(id). Reading
+     * `value` here wrote "off" at every click, so the switches never
+     * moved (K1042). A self-test may call with m NULL and the state in
+     * `value` (as the Clipboard page allows). */
+    bool on = m != NULL ? m->value != 0 : value != 0;
     if (id == ID_NAME_CLASH && value >= SYSTEM_CLASH_ASK && value <= SYSTEM_CLASH_RENAME) {
         struct system_prefs p;
         app_system_prefs(&p);
@@ -379,8 +393,17 @@ static void update(int id, int value, const struct kui_msg *m)
     if (id == ID_VERIFY_COPIES) {
         struct system_prefs p;
         app_system_prefs(&p);
-        if (p.verify_copies != (value != 0)) {
-            p.verify_copies = value != 0;
+        if (p.verify_copies != on) {
+            p.verify_copies = on;
+            app_save_system(&p);
+        }
+        return;
+    }
+    if (id == ID_NOTIFY_DONE) {
+        struct system_prefs p;
+        app_system_prefs(&p);
+        if (p.notify_done != on) {
+            p.notify_done = on;
             app_save_system(&p);
         }
         return;
@@ -410,7 +433,10 @@ const struct page page_storage = {
                 "Memory disk=Volumes|tmp=Volumes|Open Disks|Partitions=Open Disks|"
                 "Format=Open Disks|Disks=Open Disks|When a name is taken|"
                 "Name clash=When a name is taken|Replace=When a name is taken|"
-                "Keep both=When a name is taken|Copying and moving=When a name is taken",
+                "Keep both=When a name is taken|Copying and moving=When a name is taken|"
+                "Verify copies|Checksums=Verify copies|"
+                "Notify me when all transfers are done|"
+                "Transfers done=Notify me when all transfers are done",
     .icon = ICON_STORAGE,
     .enter = enter,
     .view = view,

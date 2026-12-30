@@ -424,6 +424,27 @@ bool trash_note_date(const char *text, size_t size, int64_t *when);
 #define TRASH_SWEEP_NOTES_MAX 4096
 int  trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
                    uint32_t notes_max, bool (*found)(void *arg, const char *name), void *arg);
+/* The Trash's limits (K895: "when the disk is low" and the size limit;
+ * transferk sweeps). The `max` items whose notes are oldest, oldest
+ * first (ties by name), into out[]: their names in the files folder and
+ * the notes' dates. Only items with a dated note (trash_note_date) not
+ * ahead of `now` and whose file is there - an item whose age is unknown
+ * is never chosen. At most `notes_max` entries of info/ are read; with
+ * more, *partial says so and the oldest of those read are given. The
+ * count, or a negative errno. */
+struct trash_aged {
+    char    name[FILE_NAME_MAX];
+    int64_t when;
+};
+int  trash_oldest(const char *trash, int64_t now, struct trash_aged *out, uint32_t max,
+                  uint32_t notes_max, bool *partial);
+/* The bytes of `path` - a file, a link (its own size, never followed) or a
+ * folder with everything in it - added to *bytes, reading at most *budget
+ * entries (lowered by those read). *partial is set when something was
+ * left out: the budget ran out, folders deeper than 24, or a folder that
+ * can't be read - *bytes is then at least what was counted. 0, or the
+ * path's own error. */
+int  trash_tree_bytes(const char *path, uint32_t *budget, uint64_t *bytes, bool *partial);
 
 /* ================================================== homes (trash.c) */
 

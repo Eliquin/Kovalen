@@ -663,6 +663,25 @@ bool devaccess_allowed_now(struct devaccess *a, uint32_t uid, const char *subjec
     return allowed;
 }
 
+int devaccess_can_ask(uint32_t uid, bool logged_in, uint32_t person_uid, int64_t desktop_pid,
+                      char *why, size_t why_size)
+{
+    const char *rule = NULL;
+    if (uid < UID_USER)
+        return 0;                       /* root, a service account: fixed_rule decides */
+    if (!logged_in)
+        rule = "nobody is logged in at the desktop to answer the question";
+    else if (desktop_pid <= 0)
+        rule = "a text console session has no desktop to show the question";
+    else if (person_uid != uid)
+        rule = "the question would go to the desktop of another account";
+    if (rule == NULL)
+        return 0;
+    if (why != NULL && why_size > 0)
+        strlcpy(why, rule, why_size);
+    return -EHOSTDOWN;
+}
+
 int devaccess_ask(struct devaccess *a, uint32_t uid, const char *subject, int64_t pid,
                   const char *program)
 {

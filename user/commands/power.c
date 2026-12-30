@@ -17,15 +17,25 @@
  * are not in any answer, so the rates here are what the system calls say.
  *
  * Who may change it: the kernel decides (SYS_POWER_POLICY: root or the
- * person logged in; never an agent, docs/AGENTS.md). A profile set here
- * holds until it is set again; the desktop hands the one in Settings >
- * Power to the kernel at each login. Only a profile goes in: no register
- * can be named.
+ * person logged in; never an agent, docs/AGENTS.md). Only a profile goes
+ * in: no register can be named.
+ *
+ * KEPT (K207): once the kernel has taken a change, it is saved where
+ * Settings > Power and the battery flyout save it - [power] profile and
+ * saver_on_battery in /config/desktop.conf, which the desktop hands to
+ * the kernel at each login (and at once, when it sees the file change).
+ * Only into the caller's own settings: /config must belong to the
+ * account running the command (the person logged in, or root logged in
+ * as root). Root through sudo in someone else's session changes the
+ * running profile but does not write that person's file (it would leave
+ * a file of root's among theirs); with nobody logged in there is no
+ * /config. Both are said, and --json has "kept": false and why.
  *
  * `power report [seconds] [file]`: the power kit's recorder (docs/POWER.md),
  * in power_report.h.
  */
 #include "command.h"
+#include "settings.h"
 
 static struct command c = {
     .name = "power",
@@ -387,6 +397,60 @@ static int set(uint32_t op, uint32_t value, const char *what)
     return 0;
 }
 
+/* The words desktop.conf's [power] profile takes (user/programs/settings/
+ * page_power.c, desktop/battery.c read the same). */
+static const char *const profile_keys[HWINFO_PROFILE_COUNT] = {
+    [HWINFO_PROFILE_SAVER] = "saver",
+    [HWINFO_PROFILE_BALANCED] = "balanced",
+    [HWINFO_PROFILE_PERFORMANCE] = "performance",
+};
+
+/* Save what the kernel has just taken in the caller's own settings
+ * (see KEPT at the top). 0 when kept or rightly not kept (said); 1 when
+ * the save failed. */
+static int keep(uint32_t op, uint32_t value)
+{
+    const char *why = NULL;
+    struct file_info config;
+    struct account_entry me;
+    int err = file_stat(SETTINGS_FOLDER, &config);
+    if (err == -ENOENT)
+        why = "nobody is logged in, so there are no settings to keep it in";
+    else if (err < 0)
+        why = "the settings folder can't be read";
+    else if (identity(&me) < 0 || me.uid != config.uid)
+        why = "the settings in " SETTINGS_FOLDER " are another account's; choose it in "
+              "Settings > Power to keep it";
+    if (why == NULL) {
+        struct settings *s = settings_open("desktop");
+        if (s == NULL) {
+            err = -ENOMEM;
+        } else {
+            err = op == POWER_POLICY_CPU_PROFILE
+                      ? settings_set_string(s, "power", "profile", profile_keys[value])
+                      : settings_set_bool(s, "power", "saver_on_battery", value != 0);
+            if (err == 0)
+                err = settings_save(s);
+            settings_close(s);
+        }
+        if (err < 0) {
+            command_error(&c, err, "set, but not kept for the next login: can't save the "
+                                   "desktop's settings");
+            if (c.json)
+                json_bool(&c, "kept", false);
+            return 1;
+        }
+    }
+    if (c.json) {
+        json_bool(&c, "kept", why == NULL);
+        if (why != NULL)
+            json_string(&c, "not_kept", why);
+    } else if (why != NULL) {
+        command_print(&c, "Not kept for the next login: %s.\n", why);
+    }
+    return 0;
+}
+
 /* --------------------------------------------------------- selftest -- */
 
 static int selftest(void)
@@ -471,15 +535,18 @@ int main(int argc, char **argv)
             (p == HWINFO_PROFILE_SAVER && strcmp(argv[1], "power-saver") == 0)) {
             char what[48];
             snprintf(what, sizeof what, "the profile to %s", profile_names[p]);
-            set(POWER_POLICY_CPU_PROFILE, p, what);
+            if (set(POWER_POLICY_CPU_PROFILE, p, what) == 0 && !c.preview)
+                keep(POWER_POLICY_CPU_PROFILE, p);
             return command_end(&c);
         }
     }
     if (argc == 3 && strcmp(argv[1], "battery-saver") == 0 &&
         (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "off") == 0)) {
         bool on = strcmp(argv[2], "on") == 0;
-        set(POWER_POLICY_SAVER_ON_BATTERY, on, on ? "Power saver on battery: on"
-                                                  : "Power saver on battery: off");
+        if (set(POWER_POLICY_SAVER_ON_BATTERY, on, on ? "Power saver on battery: on"
+                                                      : "Power saver on battery: off") == 0 &&
+            !c.preview)
+            keep(POWER_POLICY_SAVER_ON_BATTERY, on);
         return command_end(&c);
     }
     return command_usage(&c, "no such setting");

@@ -6,9 +6,9 @@ which stays as it is: the owner's plan (29 December 2026) is to make
 KCalculator the default calculator later (K950). It has two views,
 switched by the drop-down in its header:
 
-- **Basic**: the Calculator, cloned: the same keys, memory row, history
-  and exact decimal engine (user/programs/calc/engine.c and number.c are
-  compiled in, not copied), in KCalculator's window.
+- **Basic**: the Calculator, cloned: the same keys, memory row and exact
+  decimal engine (user/programs/calc/engine.c and number.c are compiled
+  in, not copied), in KCalculator's window.
 - **Scientific**: an expression calculator with 256-bit numbers (LibBF),
   complex numbers, physical constants, unit conversions, statistics,
   integrals, derivatives, limits, sums, products and an equation solver.
@@ -16,8 +16,49 @@ switched by the drop-down in its header:
 The view, the angle unit, complex results, the number format, the word
 size, the History panel's state and the variables X, Y, M and Ans are
 kept in the `kcalc` settings (Settings' store, docs/SETTINGS.md) and come
-back at the next start. The expression and the history are not kept
-(K946).
+back at the next start.
+
+The history and the expressions being worked on are kept too, but only
+while **Keep history after closing** is on (the ⋯ menu, off until the
+person turns it on: a history may hold what they don't want kept). Then:
+
+- the history is the file /config/kcalc-history.txt, in the person's own
+  settings folder, which no other account reads. It is written whole in
+  one step (file_save_atomic: after a power cut it is the old file or the
+  new one, docs/SAFE_SAVING.md), 1.5 s after a change (one save for a
+  burst of keys) and at closing;
+- the Scientific expression and the Basic view's number with its line go
+  in the `kcalc` settings ([state]);
+- Clear history removes the file at once; turning the switch off removes
+  the file and the kept expressions at once.
+
+The file is read as hostile (keep.c, history.c): at most 128 KiB, a
+magic line with its version ("kcalc-history 1", a file without it is
+left alone and not loaded), at most 40 lines, each with its five fields
+checked: UTF-8 with no control characters, the expression must read, a
+value must be a plain number (a Basic one a finite double), and what was
+shown is made again from the expression, not taken from the file. A
+damaged line is passed over. Nothing in the file is worked out at start:
+a result shown is the text that was saved.
+
+## One history
+
+Both views show one history (history.c, the newest 40 lines): a line
+worked out in either view is there in both. A line is recalled as each
+view can take it:
+
+- In Scientific, a Scientific line puts its expression back to edit; a
+  Basic line puts its value in (as the Basic view showed it, 16 digits),
+  not its expression line: "2 + 3 × 4 =" is worked left to right there
+  (20), and read as an expression it would give 14.
+- In Basic, a Basic line comes back as the Calculator's own history did
+  (the exact value, its line above the display); a Scientific line puts
+  its value in, with its expression above, drawn in KCalculator's font. A
+  line the Basic engine can't hold (a complex number, True or False, a
+  number beyond 1.8E308) is greyed, and its tooltip and its name in the
+  meaning tree say why.
+
+Clear history (the menu, the bin, Ctrl+Shift+Delete) clears it for both.
 
 ## The look
 
@@ -55,7 +96,7 @@ meaning tree say both ("sin (Shift: sin⁻¹)").
 |---|---|---|---|
 | DRG (angle marks ° ′ ″ ʳ ᵍ) | →DRG (convert the result) | x⇔E (FSE: number format) | FSE |
 | MTRX | - (K947) | Σ (sum) | Π (product) |
-| ∫dx | d/dx | SOLVE | TABLE (K948) |
+| ∫dx | d/dx | SOLVE | TABLE |
 | π | hyp | sin cos tan | sin⁻¹ cos⁻¹ tan⁻¹ |
 | i | ∠ (polar r∠θ) | e | logₓy |
 | x⁻¹ | lim | x² | x³ |
@@ -78,8 +119,26 @@ gcd, lcm, the comma and the polar form. **CNST**: 31 constants (below).
 **CONV**: unit conversions in groups (length, area, volume, mass, speed,
 pressure, energy, power, temperature). **STAT**: a list of x values or x,
 y pairs (up to 200): n, mean, Σx, Σx², sample and population deviations,
-min, max, and for pairs Σxy, the line y = a + bx and the correlation r;
-a statistic pressed goes into the expression as its value.
+min, max, and for pairs Σy, Σy², Σxy and a regression chosen in the
+dialog's drop-down - linear y = a + bx, quadratic y = a + bx + cx²,
+logarithmic y = a + b·ln x, e exponential y = a·e^(bx), ab exponential
+y = a·b^x, power y = a·x^b and inverse y = a + b/x (as Casio's
+calculators) - with its a, b (c) and r (R² for the quadratic) listed
+first. A rule the data break (x > 0 for ln x, y > 0 for ln y, no x = 0
+for 1/x, two or three different x) is said in words under the drop-down.
+A statistic pressed goes into the expression at 20 digits.
+**TABLE** (SHIFT SOLVE): the expression in the display becomes f(X) and
+is worked out for X from Start to End by Step (typed, and read as
+expressions: π/4 works; 1 to 5 by 1 the first time). At most 200 rows,
+counted on the 256-bit numbers (0 to 1 by 0.1 is 11 rows, the last X is
+1 exactly: X is start + i·step, not a running sum). A step of 0, one that
+goes away from the end, too many rows or a bound that isn't a real
+number are refused in words; a row whose f(X) is refused (ln of a
+negative X) shows the refusal's title and the table goes on; a slow f(X)
+stops the table at twice one calculation's work, with the rows done and
+the reason. A row pressed puts its f(X) into the expression at the
+cursor; Copy table puts X and f(X) on the clipboard, tab-separated, one
+row a line (a spreadsheet reads it).
 
 ## The keyboard
 
@@ -102,7 +161,8 @@ every function with its branch cuts as in C99's `<complex.h>`),
 `calculus.c` (∫ by tanh-sinh quadrature, d/dx by Richardson-extrapolated
 central differences, lim by extrapolation from both sides, SOLVE by
 Illinois regula falsi with a bracket search and Newton as a fallback),
-`numfmt.c` (the display forms) and `consts.c`.
+`numfmt.c` (the display forms), `consts.c`, `stat.c` (STAT) and
+`table.c` (TABLE).
 
 - Numbers carry **256 bits** (about 77 decimal digits) and a 32-bit guard,
   and are shown with up to 20 significant digits (the (i) flyout: 40).
@@ -123,9 +183,13 @@ Illinois regula falsi with a bracket search and Newton as a fallback),
   grouped digits), the exponent form, D°M′S, a b/c and d/c (denominators
   up to 10⁹), recurring decimals (0.1(6), 0.(142857)), the bases 2, 8, 10
   and 16 in the chosen word size (two's complement), and polar r∠θ.
-- STAT works in double precision (about 15 digits; the statistics dialog
-  says so) with Welford's method, so data far from zero lose nothing to
-  cancellation (K941).
+- STAT (stat.c) works on the same 256-bit numbers: the means first, then
+  the squared deviations from them, so data far from zero (1E15 + 1, 2, 3)
+  keep their spread. The five regressions after the quadratic are the line
+  through ln x, ln y or 1/x (r is that of the transformed data); the
+  quadratic solves its normal equations on x centred on its mean. Every
+  statistic is worked out once after each change, not per frame. No
+  frequency column yet (K941's rest).
 - Constants: CODATA 2022 (NIST, https://physics.nist.gov/cuu/Constants/):
   the exact SI ones (c, h, ħ, e, k, NA, R, F, σ ...) and the measured ones
   with their standard uncertainty shown beside them in the CNST list.
@@ -146,20 +210,32 @@ from the menu.
 
 - `kcalc --selftest` (user/musl/kcalc/selftest.c): the Scientific machine
   key by key and the whole window headless, both views, pressed as a
-  person and as an agent, the pop-ups, and 20 reference pictures (Basic
+  person and as an agent, the pop-ups, the shared history, the kept
+  history's file (a round trip in /tmp, removed after; a file not ours and
+  one too long refused) and the kept expressions, and 30
+  reference pictures (Basic, its history panel with Scientific lines,
   and Scientific; dark, light and high contrast; portrait and landscape;
   SHIFT on; the error, the constants, the menu, the number format, OTHER,
-  the variables, STAT and the info flyout). The KTEST
+  the variables, STAT with its regression list and a quadratic fit in
+  three themes, TABLE in three themes, and the info flyout). The KTEST
   `kcalculator_passes_its_selftest` runs it on Kovalen
   (src/proc/kcalc_test.c); `make host-tests` runs it on the build machine
   under ASan and UBSan (tests/host/kcalc_test.c), with the same hashes.
 - tests/host/kcalc_engine_test.c: known values, precedence, implied
   multiplication, domain errors, overflow, complex branches, angles, the
   display forms, the CODATA values, the calculus and the plain text read
-  back to the same tokens.
+  back to the same tokens, and STAT: each regression's coefficients from
+  data on a known curve, to 20 digits, and every refusal by its words;
+  TABLE: row counts (0 to 1 by 0.1, downwards, 200 exactly), each limit
+  and refusal, a refused row inside a table, the work budget, the
+  clipboard's text and the fields' bounds; the history file: a round
+  trip, a cut file never written, and hostile files (no magic line,
+  another version, too long, 23 kinds of damaged line, more than 40
+  lines, the shown text never taken).
 - tools/fuzz/kcalc: the reader, the editor, the evaluator and the
-  formatter with hostile text and key sequences (`make fuzz-kcalc`;
-  `fuzz-kcalc-quick` is part of `make test`).
+  formatter with hostile text and key sequences, and the history file
+  (every line taken writes back the same), TABLE's fields and STAT's
+  data (`make fuzz-kcalc`; `fuzz-kcalc-quick` is part of `make test`).
 
 ## LibBF
 
@@ -178,5 +254,4 @@ parser made.
 
 ## What it doesn't do yet
 
-Matrices (MTRX, K947), the TABLE of values (K948), a history kept across
-restarts (K946), Basic and Scientific sharing one history (K945).
+Matrices (MTRX, K947).

@@ -990,8 +990,8 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         e.type = WM_EVENT_MAGNIFIER;
         e.window = NULL;
         e.magnifier.on = m->on != 0;
-        e.magnifier.reason = m->reason < WM_MAG_REASON_COUNT ? m->reason
-                                                             : WM_MAG_NOT_MAGNIFIER;
+        e.magnifier.reason = m->reason < WM_MAG_REASON_COUNT || m->reason == WM_MAG_PERSON_KEYS
+                                 ? m->reason : WM_MAG_NOT_MAGNIFIER;
         e.magnifier.width = m->width;
         e.magnifier.height = m->height;
         e.magnifier.zoom_pct = m->zoom_pct;
@@ -1735,6 +1735,18 @@ int wm_window_dock(struct wm_window *w, int32_t height)
     m.header.type = WM_DOCK;
     m.header.window = w->id;
     m.height = height;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_window_move_start(struct wm_window *w)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_header m = { WM_MOVE_START, w->id };
     return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
 }
 

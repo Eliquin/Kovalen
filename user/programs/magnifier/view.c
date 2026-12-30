@@ -61,7 +61,8 @@ void mag_view(kui_ui *ui, const void *state, void *user)
                      .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_WARNING),
                      .flags = KUI_WRAP);
         else
-            kui_text(ui, "Zoom from 1x to 32x. Super+Esc turns it off.", KUI_KEY("hint"),
+            kui_text(ui, "Zoom from 1x to 32x. Anywhere: Super+Plus and Super+Minus zoom, "
+                     "Super+Alt+arrows size the lens, Super+Esc turns it off.", KUI_KEY("hint"),
                      .width = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
                      .color = KUI_TOKEN(KUI_C_TEXT_3), .flags = KUI_WRAP);
     }
@@ -92,7 +93,10 @@ void mag_update(kui_app *app, void *state, const struct kui_msg *msg, void *user
         if (msg->source == KUI_SOURCE_PROGRAM && msg->what == KUI_WHAT_MAGNIFIER &&
             msg->raw != NULL && msg->raw_size == sizeof(struct wm_magnifier_info)) {
             const struct wm_magnifier_info *i = msg->raw;
-            mag_answer(m, i->on != 0, i->reason, i->text);
+            if (i->reason == WM_MAG_PERSON_KEYS)
+                mag_person_keys(m, i->on != 0, i->width, i->height, i->zoom_pct);
+            else
+                mag_answer(m, i->on != 0, i->reason, i->text);
         }
         break;
     case MSG_CLOSE:

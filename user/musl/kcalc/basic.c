@@ -31,6 +31,7 @@
  * (kui shares GROW room so since TK4).
  */
 #include "app.h"
+#include "kcalc_font.h"
 #include "../../programs/calc/display_font.h"
 
 enum key_style { STYLE_DIGIT, STYLE_FUNCTION, STYLE_EQUALS, STYLE_MEMORY, STYLE_COUNT };
@@ -463,6 +464,27 @@ static void draw_rich_right(struct gfx_surface *s, const struct gfx_font *f, str
     draw_rich(s, f, x, y, p, (size_t)(end - p), color);
 }
 
+/* A line from the Scientific view (a history line, a recalled expression)
+ * right-aligned in r in KCalculator's own font, which has its signs (∫,
+ * ⁻¹, ×10ⁿ) that the shared fonts may lack; too wide, its start is cut. */
+static void draw_sci_right(struct gfx_surface *s, int32_t pixels, struct gfx_rect r,
+                           const char *text, uint32_t color)
+{
+    const struct gfx_font *f = kcalc_sans_pick(pixels);
+    size_t length = strlen(text);
+    int32_t w = kc_text_width(f, text, length);
+    const char *p = text, *end = text + length;
+    while (w > r.w && p < end) {
+        gfx_utf8_next(&p, end);
+        w = kc_text_width(f, p, (size_t)(end - p));
+    }
+    struct gfx_rect old = s->clip;
+    s->clip = gfx_rect_intersect(old, r);
+    kc_text_draw(s, f, r.x + r.w - w, r.y + (r.h - f->line_height) / 2, p, (size_t)(end - p),
+                 color);
+    s->clip = old;
+}
+
 /* A version number for a painter: changes when what it draws does. */
 static uint64_t hash_text(uint64_t h, const char *text)
 {
@@ -478,15 +500,19 @@ static uint64_t hash_text(uint64_t h, const char *text)
 static void paint_display(void *user, struct gfx_surface *s, struct gfx_rect box,
                           const struct kui_theme *theme, uint32_t scale)
 {
-    const struct calc *c = &((const struct kc_app *)user)->basic.calc;
+    const struct kc_app *app = user;
+    const struct calc *c = &app->basic.calc;
     int32_t px = (int32_t)scale;
 #define P(v) ((v) * px / 100)
     gfx_fill_round_rect(s, box, P(10), palette->display);
     gfx_draw_round_rect(s, box, P(10), 1, theme->color[KUI_C_CARD_BORDER]);
     struct gfx_rect expression = gfx_rect_make(box.x + P(14), box.y + P(6), box.w - P(28),
                                                P(EXPRESSION_HEIGHT));
-    draw_rich_right(s, font(GFX_FONT_SANS, 16, scale), expression, c->expression,
-                    theme->color[KUI_C_TEXT_2]);
+    if (app->basic.line_from_sci)
+        draw_sci_right(s, P(16), expression, c->expression, theme->color[KUI_C_TEXT_2]);
+    else
+        draw_rich_right(s, font(GFX_FONT_SANS, 16, scale), expression, c->expression,
+                        theme->color[KUI_C_TEXT_2]);
     struct gfx_rect display = gfx_rect_make(expression.x, expression.y + expression.h,
                                             expression.w, box.h - P(38));
     /* room for the memory badge (drawn last, once the number's line is
@@ -538,7 +564,7 @@ struct paint_ref {
     int index;                          /* a grid key, a history entry */
 };
 static struct paint_ref key_refs[GRID_ROWS * GRID_COLUMNS];
-static struct paint_ref history_refs[CALC_HISTORY_MAX];
+static struct paint_ref history_refs[SCI_HISTORY_MAX];
 
 /* The √x and ⌫ keys: a function key's face by state, and the sign. */
 static void paint_sign_key(void *user, struct gfx_surface *s, struct gfx_rect r,
@@ -568,15 +594,19 @@ static void paint_sign_key(void *user, struct gfx_surface *s, struct gfx_rect r,
     gfx_draw_text(s, f, x + root_width(f), y, "x", color);
 }
 
-/* A history entry: the hover pill, the expression, the result. */
+/* A history line (the history both views share, K945): the hover pill,
+ * the expression, the result. A line from the Scientific view is drawn in
+ * KCalculator's font (its signs); one the Basic view can't take is grey. */
 static void paint_entry(void *user, struct gfx_surface *s, struct gfx_rect r,
                         const struct kui_theme *theme, uint32_t scale, uint32_t state)
 {
     const struct paint_ref *ref = user;
-    const struct calc *c = &ref->app->basic.calc;
-    if (ref->index >= c->history_count)
+    const struct sci *sc = &ref->app->sci;
+    if (ref->index >= sc->history_count)
         return;
-    if (state & KUI_ST_HOT)
+    const struct sci_history_entry *e = &sc->history[ref->index];
+    bool off = (state & KUI_ST_DISABLED) != 0;
+    if ((state & KUI_ST_HOT) && !off)
         gfx_fill_round_rect(s, r, RADIUS * (int32_t)scale / 100,
                             theme->color[(state & KUI_ST_PRESSED) ? KUI_C_PRESSED : KUI_C_HOVER]);
     /* the theme's body and title fonts: they grow with the text size */
@@ -585,12 +615,30 @@ static void paint_entry(void *user, struct gfx_surface *s, struct gfx_rect r,
     int32_t pad = 10 * (int32_t)scale / 100;
     struct gfx_rect text = gfx_rect_make(r.x + pad, r.y + 8 * (int32_t)scale / 100, r.w - 2 * pad,
                                          small->line_height);
-    draw_rich_right(s, small, text, c->history[ref->index].expression,
-                    theme->color[KUI_C_TEXT_2]);
     struct gfx_rect result = gfx_rect_make(r.x + pad, text.y + text.h + 4 * (int32_t)scale / 100,
                                            r.w - 2 * pad, big->line_height);
-    gfx_draw_text_in(s, big, result, c->history[ref->index].result, GFX_ALIGN_RIGHT,
-                     theme->color[KUI_C_TEXT]);
+    uint32_t c2 = theme->color[off ? KUI_C_DISABLED : KUI_C_TEXT_2];
+    uint32_t c1 = theme->color[off ? KUI_C_DISABLED : KUI_C_TEXT];
+    if (e->basic) {
+        draw_rich_right(s, small, text, e->expression, c2);
+        gfx_draw_text_in(s, big, result, e->result, GFX_ALIGN_RIGHT, c1);
+        return;
+    }
+    char top[SCI_HIST_TEXT + 8];
+    snprintf(top, sizeof top, "%s %s", e->shown, e->approximate ? "\xE2\x89\x88" : "=");
+    draw_sci_right(s, small->size, text, top, c2);
+    /* a long result (1/7 at 20 digits): the body's size, then its end cut,
+     * as the Scientific view's list does - never its first digits */
+    const struct gfx_font *f = kcalc_sans_pick(big->size);
+    size_t len = strlen(e->result);
+    if (kc_text_width(f, e->result, len) > result.w)
+        f = kcalc_sans_pick(small->size);
+    int32_t w = kc_text_width(f, e->result, len);
+    struct gfx_rect old = s->clip;
+    s->clip = gfx_rect_intersect(old, result);
+    kc_text_draw(s, f, w > result.w ? result.x : result.x + result.w - w,
+                 result.y + (result.h - f->line_height) / 2, e->result, len, c1);
+    s->clip = old;
 }
 
 static void paint_bin(void *user, struct gfx_surface *s, struct gfx_rect r,
@@ -640,7 +688,7 @@ static void grid_key(kui_ui *ui, const struct kc_app *a, int i, int32_t h)
 
 static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width, int32_t height)
 {
-    const struct calc *c = &a->basic.calc;
+    const struct sci *sc = &a->sci;          /* the history both views share */
     kui_row(ui, KUI_KEY("history"), .width = KUI_FIXED(width), .height = KUI_FIXED(height),
             .background = KUI_TOKEN(KUI_C_SIDEBAR)) {
         kui_box(ui, .width = KUI_FIXED(1), .height = KUI_GROW, .background = KUI_ARGB(palette->panel_line));
@@ -650,7 +698,7 @@ static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width, int
                      .height = KUI_FIXED(HEADER_HEIGHT), .pad = { .left = 8, .right = 38 },
                      .font = KUI_FONT(KUI_F_SUBTITLE));
             kui_box(ui, .height = KUI_FIXED(4));
-            if (c->history_count == 0) {
+            if (sc->history_count == 0) {
                 kui_text(ui, "There's no history yet", KUI_KEY("none"), .width = KUI_GROW,
                          .height = KUI_FIXED(44), .pad = { .left = 8, .top = 4, .right = 8 },
                          .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
@@ -663,18 +711,23 @@ static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width, int
                 int32_t item_h = small->line_height + big->line_height + 22;
                 /* a new generation after "=": a new list, scrolled to the
                  * top, where the newest entry is */
-                kui_scroll(ui, KUI_KEY_N("entries", a->basic.history_generation), .width = KUI_GROW,
+                kui_scroll(ui, KUI_KEY_N("entries", sc->history_generation), .width = KUI_GROW,
                            .height = KUI_GROW, .gap = 4, .pad = { .bottom = 4 }) {
-                    for (int i = 0; i < c->history_count; i++) {
+                    for (int i = 0; i < sc->history_count; i++) {
+                        const struct sci_history_entry *e = &sc->history[i];
+                        const char *refusal = sci_history_basic_refusal(e, NULL);
                         history_refs[i] = (struct paint_ref){ a, i };
                         struct kui_painter painter = {
                             .paint_state = paint_entry, .user = &history_refs[i],
-                            .version = hash_text(hash_text(0, c->history[i].expression),
-                                                 c->history[i].result),
+                            .version = hash_text(hash_text((uint64_t)e->basic << 1 |
+                                                           (refusal != NULL), e->shown),
+                                                 e->result),
                         };
                         kui_custom(ui, KUI_KEY_N("entry", (uint64_t)i), .width = KUI_GROW,
                                    .height = KUI_FIXED(item_h - 4), .painter = &painter,
-                                   .msg = MSG_BASIC_HISTORY + i, .name = c->history[i].result);
+                                   .msg = MSG_BASIC_HISTORY + i,
+                                   .flags = refusal != NULL ? KUI_DISABLED : 0,
+                                   .tooltip = refusal, .name = e->result);
                     }
                 }
             }
@@ -684,7 +737,7 @@ static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width, int
                 static const struct kui_painter bin = { .paint_state = paint_bin };
                 kui_custom(ui, KUI_KEY("clear"), .width = KUI_FIXED(36), .height = KUI_FIXED(36),
                            .painter = &bin, .name = "Clear history",
-                           .msg = c->history_count > 0 ? MSG_CLEAR_HISTORY : 0,
+                           .msg = sc->history_count > 0 ? MSG_CLEAR_HISTORY : 0,
                            .tooltip = "Clear the history (Ctrl+Shift+D)");
             }
         }
@@ -721,7 +774,8 @@ void basic_view(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
                     .pad = { .left = MARGIN, .right = MARGIN }) {
                 struct kui_painter display = {
                     .paint = paint_display, .user = (void *)a,
-                    .version = kc_hash(kc_hash((uint64_t)c->has_memory << 8 | c->error,
+                    .version = kc_hash(kc_hash((uint64_t)c->has_memory << 8 | c->error |
+                                               (uint64_t)a->basic.line_from_sci << 16,
                                                c->expression), c->display) ^ (uint64_t)look,
                 };
                 kui_custom(ui, KUI_KEY("display"), .width = KUI_GROW,
@@ -768,9 +822,33 @@ void basic_view(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
 
 void basic_press(struct kc_app *a, enum calc_key key)
 {
-    calc_press(&a->basic.calc, key);
-    if (key == CALC_KEY_EQUALS)
-        a->basic.history_generation++;  /* the newest entry, at the top: shown */
+    struct calc *c = &a->basic.calc;
+    uint32_t serial = c->history_serial;
+    calc_press(c, key);
+    a->basic.line_from_sci = false;     /* the line is the engine's own again */
+    /* a new line: into the history both views share (K945) */
+    if (c->history_serial != serial && c->history_count > 0)
+        sci_history_add_basic(&a->sci, c->history[0].expression, c->history[0].value,
+                              c->history[0].result);
+}
+
+void basic_recall(struct kc_app *a, int index)
+{
+    if (index < 0 || index >= a->sci.history_count)
+        return;
+    const struct sci_history_entry *e = &a->sci.history[index];
+    double v = 0;
+    if (sci_history_basic_refusal(e, &v) != NULL)
+        return;                         /* greyed in the list: not pressed */
+    a->basic.line_from_sci = !e->basic;
+    if (e->basic) {
+        calc_recall(&a->basic.calc, v, e->expression);
+    } else {
+        /* a Scientific result: its value, the line it came from above */
+        char line[CALC_EXPRESSION_MAX];
+        snprintf(line, sizeof line, "%s %s", e->shown, e->approximate ? "\xE2\x89\x88" : "=");
+        calc_recall(&a->basic.calc, v, line);
+    }
 }
 
 /* The calculator key a key that no element used means, or CALC_KEY_COUNT. */

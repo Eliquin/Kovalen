@@ -230,13 +230,27 @@ static void fuzz_path(const uint8_t *data, size_t size)
     if (boot_module_add(modules, &count, &dropped, path, 0, 0, NULL))
         __builtin_trap();
 
-    /* The command line copy never cuts a word in half. */
+    /* The command line copy never cuts a word in half. Every control
+     * character becomes a space in the copy (boot_input.c: initk splits
+     * words on tabs and line breaks too), so the copy is compared with the
+     * path read the same way, and a control character ends a word as a
+     * space does. */
     char out[32];
     size_t copied = boot_cmdline_copy(out, sizeof out, path);
-    if (copied >= sizeof out || strlen(out) != copied || strncmp(out, path, copied) != 0 ||
-        (copied < strlen(path) && copied > 0 && out[copied - 1] != ' ' &&
-         path[copied] != ' '))
+    size_t path_len = strlen(path);
+    if (copied >= sizeof out || strlen(out) != copied || copied > path_len)
         __builtin_trap();
+    for (size_t i = 0; i < copied; i++) {
+        unsigned char c = (unsigned char)path[i];
+        char want = c < 0x20 || c == 0x7F ? ' ' : (char)c;
+        if (out[i] != want)
+            __builtin_trap();
+    }
+    if (copied < path_len && copied > 0 && out[copied - 1] != ' ') {
+        unsigned char next = (unsigned char)path[copied];
+        if (next != ' ' && next >= 0x20 && next != 0x7F)
+            __builtin_trap();
+    }
     free(path);
 }
 

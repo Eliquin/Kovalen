@@ -9,7 +9,11 @@
  *   calculus.c ∫, d/dx, lim, SOLVE
  *   numfmt.c   how numbers are written
  *   consts.c   CODATA 2022 constants, unit conversions
- *   sci.c      the Scientific view's machine (keys, modes, memory, STAT)
+ *   sci.c      the Scientific view's machine (keys, modes, memory)
+ *   stat.c     STAT: the statistics and regressions, 256-bit
+ *   table.c    TABLE: f(X) from a start to an end by a step
+ *   history.c  the one history both views share (and its file's form)
+ *   keep.c     the history and expressions kept across restarts
  *   look.c     colours, signs and labels both views draw
  *   basic.c    the Basic view: today's Calculator (its engine is
  *              user/programs/calc/engine.c, compiled in)
@@ -42,13 +46,14 @@ enum kc_view { KC_VIEW_BASIC, KC_VIEW_SCIENTIFIC };
 /* What pop-up is open (one at a time). */
 enum kc_layer {
     L_NONE, L_VIEWS, L_MENU, L_DRG, L_FORMAT, L_VARIABLES, L_HISTORY, L_CONSTANTS,
-    L_CONVERSIONS, L_OTHER, L_SI, L_COMPARE, L_STAT, L_INFO, L_WORD,
+    L_CONVERSIONS, L_OTHER, L_SI, L_COMPARE, L_STAT, L_INFO, L_WORD, L_TABLE,
 };
 
 /* Messages (kui_msg.msg). */
 enum {
     MSG_KEYS = 1,                   /* typing no element used               */
     MSG_FLASH_END,
+    MSG_KEEP_SAVE,                      /* keep.c's debounced save          */
     MSG_VIEW_OPEN,                  /* the drop-down                        */
     MSG_HISTORY_BUTTON,
     MSG_MORE,                       /* ⋯                                     */
@@ -62,16 +67,25 @@ enum {
     MSG_FORMAT_DONE,                /* value 1 OK, 0 Cancel                 */
     MSG_STAT_ADD, MSG_STAT_ADD_XY, MSG_STAT_CLEAR,
     MSG_INFO_COPY,
+    MSG_STAT_FIT_OPEN,              /* the regression drop-down             */
+    MSG_STAT_FIT_CLOSE,             /* its list dismissed                   */
+    MSG_TABLE_START,                /* TABLE's fields: start, end, step     */
+    MSG_TABLE_END,
+    MSG_TABLE_STEP,
+    MSG_TABLE_MAKE,
+    MSG_TABLE_COPY,
     MSG_FORMAT_NOTATION = 60,       /* + enum kc_notation                   */
     MSG_BASIC_KEY = 100,            /* + enum calc_key                      */
     MSG_BASIC_TYPED = 150,          /* + enum calc_key (flashes)            */
-    MSG_BASIC_HISTORY = 200,        /* + index                              */
+    MSG_BASIC_HISTORY = 200,        /* + index in the shared history        */
     MSG_SCI_KEY = 300,              /* + enum sci_key                       */
     MSG_SCI_TYPED = 400,            /* + enum sci_key (flashes)             */
     MSG_SCI_HISTORY = 500,          /* + index                              */
     MSG_STAT_REMOVE = 600,          /* + index                              */
     MSG_STAT_INSERT = 900,          /* + enum sci_stat                      */
+    MSG_STAT_FIT = 950,             /* + enum sci_fit: a regression chosen  */
     MSG_PICK = 1000,                /* + enum kc_pick: a menu's item        */
+    MSG_TABLE_INSERT = 2000,        /* + row: its f(X) into the expression  */
 };
 
 /* What a menu item does (MSG_PICK + this). Ranges hold an index. */
@@ -80,7 +94,7 @@ enum kc_pick {
     PICK_ANGLE = 10,                /* + enum kc_angle                      */
     PICK_COMPLEX = 20,
     PICK_FORMAT, PICK_WORD_MENU, PICK_COPY, PICK_PASTE,
-    PICK_CLEAR_VARIABLES, PICK_CLEAR_HISTORY, PICK_ABOUT,
+    PICK_CLEAR_VARIABLES, PICK_CLEAR_HISTORY, PICK_ABOUT, PICK_KEEP,
     PICK_WORD = 40,                 /* + bits / 8 (1, 2, 4, 8)              */
     PICK_MARK = 60,                 /* 0 °, 1 ʳ, 2 ᵍ (→DRG)                 */
     PICK_STORE = 70,                /* 0 X, 1 Y, 2 M                        */
@@ -94,8 +108,11 @@ enum kc_pick {
 };
 
 struct basic_state {
-    struct calc calc;
-    uint32_t history_generation;
+    struct calc calc;                   /* its own history is not shown: both
+                                           views show sci's (K945)            */
+    bool line_from_sci;                 /* the expression line was recalled
+                                           from a Scientific line: drawn in
+                                           KCalculator's font                 */
 };
 
 struct kc_app {
@@ -110,13 +127,24 @@ struct kc_app {
     int32_t view_w[2], view_h[2];   /* each view's last window size, points
                                        (0: not shown yet in this run)       */
 
+    /* STAT's regression list, open over its dialog, and its drop-down */
+    bool stat_fit_open;
+    kui_id stat_fit_anchor;
+
     /* the format dialog's choice while it is open */
     struct kc_format format_draft;
 
     int flash;                      /* a typed key shown pressed: MSG_ id   */
     int flash_timer;
     bool standalone;                /* no desktop: our own close button     */
-    bool selftest;                  /* nothing is saved                     */
+    bool selftest;                  /* nothing is saved (but keep.c's own
+                                       round trip, in keep_folder)          */
+    /* K946: the history and the expressions kept after closing (keep.c) */
+    bool keep;                      /* "Keep history after closing"         */
+    const char *keep_folder;        /* SETTINGS_FOLDER; the selftest's own  */
+    int keep_timer;                 /* a save soon (debounced)              */
+    uint32_t kept_generation;       /* the history as last saved            */
+    uint64_t kept_state;            /* a hash of the expressions saved      */
     const char *about;              /* the About text, when it is shown     */
 };
 
@@ -129,6 +157,21 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user);
 /* The remembered settings (domain "kcalc"): the view, the modes, the
  * format, X, Y, M and Ans. */
 void kc_prefs_load(struct kc_app *a);
+/* keep.c (K946): the history's file, KC_KEEP_FILE in a->keep_folder.
+ * Load: 0 (also when there is none), or -errno and the history unchanged
+ * (-EFBIG, -EINVAL for a file that is not ours). Save: written whole, in one
+ * step (file_save_atomic). Forget: the file removed (none is fine). */
+#define KC_KEEP_FILE  "kcalc-history.txt"
+#define KC_KEEP_MS    1500              /* a save this long after a change */
+int kc_keep_load(struct kc_app *a);
+int kc_keep_save(const struct kc_app *a);
+int kc_keep_forget(const struct kc_app *a);
+/* app.c: keep everything due now; the kept expressions read back (each
+ * checked); the hash that tells them changed */
+void     kc_keep_now(struct kc_app *a);
+void     kc_keep_state_load(struct kc_app *a, const char *expression, const char *basic_value,
+                            const char *basic_line);
+uint64_t kc_keep_state_hash(const struct kc_app *a);
 void kc_prefs_save(const struct kc_app *a);
 /* How X, Y, M and Ans are kept: kc_variable_text writes the plain 40-digit
  * text; kc_variable_from_text reads it back, refusing anything but a
@@ -186,6 +229,9 @@ void kc_header(kui_ui *ui, const struct kc_app *a, bool history_button);
 int  basic_templates(kui_ui *ui);
 void basic_view(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h);
 void basic_press(struct kc_app *a, enum calc_key key);
+/* Recall line `index` of the shared history in the Basic view (a line it
+ * can't take does nothing: the list greys it). */
+void basic_recall(struct kc_app *a, int index);
 /* The Basic key a key typed means (CALC_KEY_COUNT: none). */
 enum calc_key basic_key_for_key(int64_t key, int64_t mods);
 enum calc_key basic_key_for_char(char ch);
@@ -193,7 +239,7 @@ enum calc_key basic_key_for_char(char ch);
 /* --- sciview.c ---------------------------------------------------------- */
 void sci_view(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h);
 /* The history's entries (the landscape panel, the portrait dialog). */
-void sci_history_list(kui_ui *ui, const struct kc_app *a);
+void sci_history_list(kui_ui *ui, const struct kc_app *a, bool for_basic);
 /* The label (with markup) and the person's name of a key, plain and
  * shifted. */
 const char *sci_key_label(enum sci_key k, bool shifted);

@@ -16,10 +16,12 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "session/session.h"
+#include "proc/syscall_audio.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
 #include "mm/leakcheck.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 #include "lib/errno.h"
 
 static struct kobject *open_stream(uint32_t format, uint32_t channels, uint32_t rate,
@@ -288,12 +290,32 @@ static bool settled(unsigned streams, size_t programs)
             return true;
         thread_sleep_ms(10);
     }
+    /* Say what is left, so a failure names it. */
+    struct audio_program list[8];
+    size_t n = audio_list_programs(list, 8);
+    kprintf("    not settled: %u streams (want %u), %zu programs (want %zu)\n",
+            audio_stream_count(), streams, n, programs);
+    for (size_t i = 0; i < n && i < 8; i++)
+        kprintf("      pid %ld %s: %u streams, flags %#x\n", (long)list[i].pid, list[i].name,
+                list[i].streams, list[i].flags);
     return false;
 }
 
+/*
+ * K1020: the counts at the start are taken once the sound of programs
+ * that ended before the test has played out and their records are gone
+ * (audio_test_settle). They used to be taken at once: right after a test
+ * whose programs played the legacy sound, the starting count
+ * held their fading records, which went away during the test - and every
+ * later "settled" failed. A program that plays and ends just before (the
+ * legacy sound, as root) makes that the case here, every run.
+ */
 KTEST(audio_program_ending_mid_stream_frees_everything)
 {
     const char *argv[] = { "audiotest", "exit-playing" };
+    const char *before_argv[] = { "audiotest", "legacy" };
+    KCHECK_EQ(run("audiotest", before_argv, 2), 1);     /* root: played, not refused */
+    audio_test_settle(5000);
     unsigned streams = audio_stream_count();
     size_t programs = audio_list_programs(NULL, 0);
     struct mem_snapshot idle, before, after;
@@ -401,4 +423,58 @@ KTEST(another_accounts_program_cannot_stop_the_persons_sound)
     session_test_forget();
     KCHECK_EQ(codes[0], 0);             /* all refused */
     KCHECK_EQ(codes[1], 1);             /* none refused */
+}
+
+/* Run audiotest MODE as `who`; its exit code (-1 if it didn't run). With
+ * `login_screen`, its pid becomes the session's login screen once it has
+ * started (sessionk's record of it, as session_test_login_pid makes it). */
+static int run_person_only(const char *mode, const struct cred *who, bool login_screen)
+{
+    const char *argv[] = { "audiotest", mode };
+    struct process *p = NULL;
+    if (process_spawn_as("audiotest", argv, 2, NULL, "/", 0, who, &p) < 0)
+        return -1;
+    if (login_screen)
+        session_test_login_pid(process_pid(p));
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(30000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -1;
+    }
+    process_release(p);
+    if (login_screen)
+        session_test_login_pid(0);
+    return code;
+}
+
+/*
+ * K976 (audit 7): with nobody logged in, the volume, the legacy sound,
+ * stopping a microphone or camera stream and the power policy are root's
+ * and the login screen's only - no longer every account's (a service, or
+ * a program of the last person that ignored the logout's end). With a
+ * person logged in: theirs and root's, never another account's.
+ */
+KTEST(nobody_logged_in_leaves_sound_and_power_to_root_and_the_login_screen)
+{
+    struct cred person = { UID_USER, GID_USERS, 0 };
+    struct cred other = { UID_USER + 1, GID_USERS, 0 };
+    struct cred service = { 5, 5, 0 };
+    struct cred root = CRED_ROOT;
+    session_test_forget();
+    KCHECK(!audio_may_change_volume(&person));      /* (the test thread: no login screen) */
+    KCHECK(audio_may_change_volume(&root));
+    KCHECK_EQ(run_person_only("person-only", &person, false), 0);   /* all refused */
+    KCHECK_EQ(run_person_only("person-only", &service, false), 0);
+    KCHECK_EQ(run_person_only("person-only", &root, false), 1);     /* none refused */
+    /* The login screen (sessionk's own program, its pid on record). */
+    KCHECK_EQ(run_person_only("person-only-wait", &person, true), 1);
+    /* Someone logged in: the person and root, not another account. */
+    session_test_login("ktsoundowner", person);
+    KCHECK_EQ(run_person_only("person-only", &person, false), 1);
+    KCHECK_EQ(run_person_only("person-only", &other, false), 0);
+    KCHECK_EQ(run_person_only("person-only", &root, false), 1);
+    session_test_forget();
+    audio_forget_volumes();             /* PROGRAM_VOLUME 100 forgets anyway (K116) */
+    audio_test_settle(5000);            /* their legacy sound played out (K1020) */
 }

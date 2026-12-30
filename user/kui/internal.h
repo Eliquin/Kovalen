@@ -399,6 +399,11 @@ bool     kui__app_ready(kui_app *app, int handle, uint32_t ready);
 /* A tray icon was clicked (what KUI_WHAT_TRAY, value the button 1-3) or
  * its menu's item chosen (KUI_WHAT_TRAY_MENU, value the index). */
 bool     kui__app_tray_event(kui_app *app, uint32_t id, uint32_t what, int64_t value);
+/* K792: the person changed the lens with their keys (the desktop said so):
+ * what kui_magnify last asked becomes that, without asking again - so
+ * the app asking for the old values later is sent, not taken as "as asked
+ * already". Values out of range are ignored. */
+void     kui__app_magnify_now(kui_app *app, int32_t width, int32_t height, uint32_t zoom_pct);
 /* The person summoned the program: true if update took summon_msg (then
  * the app decides), false if there is none (kui_run fronts the window). */
 bool     kui__app_summon(kui_app *app);

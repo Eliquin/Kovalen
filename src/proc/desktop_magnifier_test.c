@@ -19,6 +19,11 @@
  *   Super+Esc  takes the lens away at once; the Magnifier keeps running
  *              (its switch shows off - its self-test checks the words);
  *   its end    the lens goes when the program that showed it ends.
+ *   the keys   (K792) Super+Alt+Right and Super+Alt+Up resize the outline
+ *              on the screen by 50 px; Super+=, Super+- and the number
+ *              pad's + step the zoom; Alt+F4 closes the Magnifier and its
+ *              settings file holds the new width, height and zoom (so the
+ *              app adopted them).
  * The app's own rules (agents can't turn it on, the steps, the settings)
  * are in `magnifier --selftest` (magnifier_test.c); the lens's geometry
  * and drawing in the host check tests/host/lens_test.c.
@@ -68,6 +73,26 @@ static bool outline_at(int32_t px, int32_t py)
            pixel_at(px, y0 + FRAME_H - 1) == ACCENT;
 }
 
+/* K792: the outline of a lens of frame fw x fh around (px, py). */
+static bool outline_sized(int32_t px, int32_t py, int32_t fw, int32_t fh)
+{
+    int32_t x0 = px - fw / 2, y0 = py - fh / 2;
+    return pixel_at(x0, py) == ACCENT && pixel_at(x0 + 1, py) == ACCENT &&
+           pixel_at(x0 - 1, py) != ACCENT && pixel_at(px, y0) == ACCENT &&
+           pixel_at(px, y0 - 1) != ACCENT && pixel_at(x0 + fw - 1, py) == ACCENT &&
+           pixel_at(px, y0 + fh - 1) == ACCENT;
+}
+
+static bool wait_sized(int32_t px, int32_t py, int32_t fw, int32_t fh, uint64_t ms)
+{
+    for (uint64_t waited = 0; waited < ms; waited += 50) {
+        if (outline_sized(px, py, fw, fh))
+            return true;
+        thread_sleep_ms(50);
+    }
+    return false;
+}
+
 static bool any_outline_at(int32_t px, int32_t py)
 {
     int32_t x0 = px - FRAME_W / 2, y0 = py - FRAME_H / 2;
@@ -108,6 +133,38 @@ static void with_super(uint16_t code)
     tap(code);
     input_report_key(KEY_LEFT_SUPER, false);
     thread_sleep_ms(200);
+}
+
+/* Super and Alt held, `code` tapped (K792's lens size keys). */
+static void with_super_alt(uint16_t code)
+{
+    input_report_key(KEY_LEFT_SUPER, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    thread_sleep_ms(20);
+    tap(code);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_SUPER, false);
+    thread_sleep_ms(200);
+}
+
+/* `key = value` (spaces allowed) in a settings file's text. */
+static bool conf_has(const char *text, const char *key, const char *value)
+{
+    size_t kn = strlen(key), vn = strlen(value);
+    for (const char *at = text; (at = strstr(at, key)) != NULL; at += kn) {
+        if (at != text && at[-1] != '\n')
+            continue;
+        const char *p = at + kn;
+        while (*p == ' ')
+            p++;
+        if (*p++ != '=')
+            continue;
+        while (*p == ' ')
+            p++;
+        if (strncmp(p, value, vn) == 0 && (p[vn] == '\n' || p[vn] == '\0'))
+            return true;
+    }
+    return false;
 }
 
 static void type(const char *text)
@@ -274,6 +331,46 @@ KTEST(desktop_shows_the_magnifiers_lens_and_refuses_everyone_else)
     KCHECK(wait_outline(600, 350, true, 3000));
     kill_named("magnifier");
     KCHECK(wait_outline(600, 350, false, 3000));
+
+    /* K792: the person's keys from anywhere while the lens is on -
+     * Super+Alt+Right wider, Super+Alt+Up shorter (50 px each), Super+Plus
+     * a zoom step (4x -> 5x), Super+Minus and Super+Plus again - and the
+     * Magnifier keeps what they made (its settings, written as it
+     * closes with Alt+F4). */
+    KCHECK(start_magnifier());
+    pointer_at(601, 380);
+    pointer_at(600, 380);
+    KCHECK(wait_outline(600, 380, true, 3000));
+    with_super_alt(KEY_RIGHT);
+    KCHECK(wait_sized(600, 380, FRAME_W + 50, FRAME_H, 3000));
+    with_super_alt(KEY_UP);
+    KCHECK(wait_sized(600, 380, FRAME_W + 50, FRAME_H - 50, 3000));
+    with_super(KEY_EQUAL);
+    with_super(KEY_MINUS);
+    with_super(KEY_KP_PLUS);
+    thread_sleep_ms(500);               /* the Magnifier hears of each */
+    input_report_key(KEY_LEFT_ALT, true);
+    thread_sleep_ms(20);
+    tap(KEY_F4);
+    input_report_key(KEY_LEFT_ALT, false);
+    KCHECK(wait_running("magnifier", false, 5000));
+    KCHECK(wait_outline(600, 380, false, 3000));
+    void *conf = NULL;
+    size_t conf_size = 0;
+    KCHECK_EQ(vfs_read_whole(MAGNIFIER_CONF, 4096, &conf, &conf_size), 0);
+    if (conf != NULL) {
+        char text[4097];
+        size_t n = conf_size < 4096 ? conf_size : 4096;
+        memcpy(text, conf, n);
+        text[n] = '\0';
+        kfree(conf);
+        KCHECK(conf_has(text, "width", "450"));
+        KCHECK(conf_has(text, "height", "200"));
+        KCHECK(conf_has(text, "zoom", "500"));
+        if (!conf_has(text, "zoom", "500"))
+            kprintf("    magnifier.conf: %s\n", text);
+    }
+    kill_named("magnifier");
 
     stop_desktop(desktop);
     session_test_desktop_pid(0);
