@@ -522,6 +522,42 @@ KTEST(agent_revocation_during_a_receive_closes_it)
     teardown();
 }
 
+/* Audit 7, K960: PORT_RECEIVE's path where the handle is installed but
+ * the program can't be told which (another thread unmapped `info_out`)
+ * returned with the agent's map lock held. The agent's next open then
+ * panicked on the recursive lock, and a revocation - which takes that
+ * lock to close what the grant no longer covers - hung for good, holding
+ * the control mutex every agent operation needs. Now: the receive fails,
+ * the agent opens the file again (the lock is free), and the revocation
+ * completes and takes the new handle away (0). */
+KTEST(agent_receive_that_cannot_tell_its_handle_gives_the_lock_back)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-lost", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "read " IN);
+    KCHECK(g > 0);
+    port_test_fail_attached_info_copy_for("agenttest", true);
+    const char *argv[] = { "agenttest", "losthold", IN "/a" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    /* The failed receive used the flag up; then the second open: two
+     * handles (the port, the file) - or the program already ended. */
+    bool holding = p != NULL &&
+        WAIT_UNTIL(p->state != PROCESS_ALIVE ||
+                   (!port_test_fail_attached_info_copy_pending() &&
+                    handle_count(&p->handles) >= 2), 10000);
+    KCHECK(holding);
+    KCHECK_EQ(agent_revoke(id, (uint32_t)g, UID_ROOT), 0);     /* completes */
+    port_test_fail_attached_info_copy_for("agenttest", false);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), 0);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
 /* ------------------------------------------------- the rest of K889 -- */
 
 KTEST(root_default_password_is_told_only_to_who_acts)

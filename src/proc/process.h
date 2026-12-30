@@ -75,6 +75,7 @@
 struct interrupt_frame;
 struct thread;
 struct shm;
+struct port_charge;
 
 #define USER_IMAGE_START   0x0000000000010000ull  /* lowest address for a program */
 #define USER_MAP_START     0x0000100000000000ull  /* SYS_MEMORY_MAP area          */
@@ -313,6 +314,7 @@ struct process {
      * before it closed, its mapping added after the look). Only agents'
      * programs take it; before memory_lock. */
     struct mutex       agent_map_lock;
+    struct port_charge *port_charge;    /* its queued port messages (port.c) */
     struct list_node   regions;
     struct region_tree region_tree; /* the same regions, by address      */
     /* Set (for good) when its first shared region is added - a shared
@@ -822,6 +824,7 @@ int  process_thread_join(struct process *p, struct thread *t, int *exit_code,
  * now (0, 0 for root and the system accounts: not counted). */
 void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads);
 bool process_test_use_entry_kept(void);    /* tests only (K861) */
+bool process_test_use_table_full_refuses(void);    /* tests only (K966) */
 /* The same for agent `agent`'s programs (AGENT_PROCESS_MAX). */
 void process_agent_use(uint32_t agent, uint32_t *processes, uint32_t *threads);
 

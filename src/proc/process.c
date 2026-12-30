@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "proc/port.h"
 #include "fs/lock.h"
 #include "proc/syscall_input.h"
 #include "net/netaccess.h"
@@ -86,7 +87,11 @@ static bool account_counted(uint32_t uid)
 }
 
 /* process_lock held: `key`'s entry in `table`, or a free one taken for it
- * (its counts 0) - never none (one entry per live process at most). */
+ * (its counts 0), or -1 if every entry is held. Normally there is always
+ * one (one entry per live process at most), but entries whose processes
+ * have gone linger while a thread of theirs is still leaving, so a full
+ * table is refused (-EAGAIN for the spawn), never asserted (audit 7,
+ * K966: a hostile load must not reach a KASSERT). */
 static int use_slot_locked(struct use *table, uint32_t key)
 {
     int free_slot = -1;
@@ -105,7 +110,8 @@ static int use_slot_locked(struct use *table, uint32_t key)
             return i;
         }
     }
-    KASSERT(free_slot >= 0);
+    if (free_slot < 0)
+        return -1;
     table[free_slot].key = key;
     table[free_slot].threads = 0;
     return free_slot;
@@ -124,13 +130,13 @@ static int account_may_spawn_locked(uint32_t uid, uint32_t agent, int *account_s
         total_threads >= THREADS_MAX_TOTAL - THREADS_RESERVE)
         return -EAGAIN;                 /* the rest is root's and the services' */
     int a = use_slot_locked(account_uses, uid);
-    if (account_uses[a].processes >= ACCOUNT_PROCESS_MAX ||
+    if (a < 0 || account_uses[a].processes >= ACCOUNT_PROCESS_MAX ||
         account_uses[a].threads >= ACCOUNT_THREADS_MAX)
         return -EAGAIN;
     int g = -1;
     if (agent != 0) {
         g = use_slot_locked(agent_uses, agent);
-        if (agent_uses[g].processes >= AGENT_PROCESS_MAX ||
+        if (g < 0 || agent_uses[g].processes >= AGENT_PROCESS_MAX ||
             agent_uses[g].threads >= AGENT_THREADS_MAX)
             return -EAGAIN;             /* (a taken entry stays free: counts 0) */
     }
@@ -200,6 +206,21 @@ bool process_test_use_entry_kept(void)
     bool kept = a != b && t[a].key == 5001 && use_slot_locked(t, 5001) == a;
     t[a].threads--;                     /* the late thread leaves */
     return kept && t[b].threads == 1 && t[a].threads == 0 && use_slot_locked(t, 5003) == a;
+}
+
+/* Tests only (audit 7, K966): a table whose every entry is held (each by
+ * a thread still leaving) refuses a new key instead of asserting; a key
+ * it holds is still found. */
+bool process_test_use_table_full_refuses(void)
+{
+    KASSERT(ktest_is_running());
+    static struct use t[PROCESS_MAX_TOTAL];
+    memset(t, 0, sizeof t);
+    for (int i = 0; i < PROCESS_MAX_TOTAL; i++) {
+        t[i].key = 7000 + (uint32_t)i;
+        t[i].threads = 1;               /* process gone, a thread leaving */
+    }
+    return use_slot_locked(t, 6999) == -1 && use_slot_locked(t, 7005) == 5;
 }
 
 void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads)
@@ -317,6 +338,7 @@ static void free_process(struct process *p)
         terminal_put(p->terminal);
     security_unprotect(p);      /* S4: no stale "protected" pointer */
     signal_process_free(p);     /* K98: signals still queued for it */
+    port_charge_release(&p->port_charge);  /* its count; messages keep theirs */
     env_free(&p->environment);
     if (p->rgroup != NULL) {    /* its promises were taken back with its memory */
         rgroup_member_leave(p->rgroup);
@@ -1146,36 +1168,81 @@ int process_kill_because(struct process *p, int code)
  * (user_entry.asm, SYSCALL_VECTOR). */
 #define FRAME_SYSCALL_VECTOR INTERRUPT_FRAME_SYSCALL
 
+/* One thread's state as process_report_threads takes it under the lock. */
+struct thread_report {
+    uint64_t          id;
+    char              name[THREAD_NAME_MAX];
+    char              waiting_on[32];
+    enum thread_state state;
+    uint64_t          vector, rax, rdi, rsi, rdx, rip;
+    uint64_t          rbp;              /* 0: running, no trace */
+};
+
+/*
+ * Copied under process_lock, printed after it (audit 7, K973): up to 256
+ * threads' lines and stack traces went to the screen with the global lock
+ * held and interrupts off, every other CPU spinning on it meanwhile.
+ * The traces are walked afterwards from the saved frame pointers with
+ * the fault-safe probes (stacktrace.c), so a thread that ran or ended
+ * meanwhile gives a stale trace, never a fault.
+ */
 void process_report_threads(struct process *p)
 {
     check_process(p);
+    struct thread_report *r = kmalloc(PROCESS_MAX_THREADS * sizeof *r);
+    if (r == NULL) {
+        kprintf("Threads of process %ld (%s): no memory for the report\n", (long)p->pid,
+                p->name);
+        return;
+    }
+    size_t n = 0;
     uint64_t flags = spin_lock_irqsave(&process_lock);
-    kprintf_unlocked("Threads of process %ld (%s), %u of them:\n", (long)p->pid, p->name,
-                     p->thread_count);
+    uint32_t total = p->thread_count;
     list_for_each(node, &p->threads) {
+        if (n == PROCESS_MAX_THREADS)
+            break;
         struct thread *t = list_entry(node, struct thread, process_node);
+        struct thread_report *e = &r[n++];
         struct wait_queue *queue = __atomic_load_n(&t->waiting_on, __ATOMIC_RELAXED);
-        enum thread_state state = __atomic_load_n(&t->state, __ATOMIC_RELAXED);
-        kprintf_unlocked("  thread %lu '%s': %s%s%s\n", t->id, t->name,
-                         thread_state_name(state), queue != NULL ? ", waiting on " : "",
-                         queue != NULL && queue->name != NULL ? queue->name : "");
+        e->id = t->id;
+        strlcpy(e->name, t->name, sizeof e->name);
+        e->waiting_on[0] = '\0';
+        if (queue != NULL && queue->name != NULL)
+            strlcpy(e->waiting_on, queue->name, sizeof e->waiting_on);
+        e->state = __atomic_load_n(&t->state, __ATOMIC_RELAXED);
         /* The frame at the top of its kernel stack is the program's, from
          * its last entry into the kernel (user_entry.asm builds it). */
         const struct interrupt_frame *frame =
             (const struct interrupt_frame *)(t->stack + t->stack_pages * PAGE_SIZE) - 1;
-        if (frame->vector == FRAME_SYSCALL_VECTOR)
-            kprintf_unlocked("    in system call %lu (%#lx, %#lx, %#lx), from %#lx\n",
-                             frame->rax, frame->rdi, frame->rsi, frame->rdx, frame->rip);
-        else
-            kprintf_unlocked("    last entry: vector %lu at %#lx\n", frame->vector, frame->rip);
-        if (state != THREAD_RUNNING) {
-            /* context_switch saved r15..r12, rbx, rbp, rflags: rbp is
-             * the sixth word from where its stack pointer stopped. */
-            const uint64_t *saved = (const uint64_t *)t->saved_rsp;
-            stacktrace_print(saved[5]);
-        }
+        e->vector = frame->vector;
+        e->rax = frame->rax;
+        e->rdi = frame->rdi;
+        e->rsi = frame->rsi;
+        e->rdx = frame->rdx;
+        e->rip = frame->rip;
+        /* context_switch saved r15..r12, rbx, rbp, rflags: rbp is the
+         * sixth word from where its stack pointer stopped. */
+        e->rbp = 0;
+        if (e->state != THREAD_RUNNING &&
+            probe_read_u64((const uint64_t *)t->saved_rsp + 5, &e->rbp) != 0)
+            e->rbp = 0;
     }
     spin_unlock_irqrestore(&process_lock, flags);
+
+    kprintf("Threads of process %ld (%s), %u of them:\n", (long)p->pid, p->name, total);
+    for (size_t i = 0; i < n; i++) {
+        const struct thread_report *e = &r[i];
+        kprintf("  thread %lu '%s': %s%s%s\n", e->id, e->name, thread_state_name(e->state),
+                e->waiting_on[0] != '\0' ? ", waiting on " : "", e->waiting_on);
+        if (e->vector == FRAME_SYSCALL_VECTOR)
+            kprintf("    in system call %lu (%#lx, %#lx, %#lx), from %#lx\n",
+                    e->rax, e->rdi, e->rsi, e->rdx, e->rip);
+        else
+            kprintf("    last entry: vector %lu at %#lx\n", e->vector, e->rip);
+        if (e->rbp != 0)
+            stacktrace_print(e->rbp);
+    }
+    kfree(r);
 }
 
 /* Is `p`, or one of its ancestors, the foreground process? (Below.) */
@@ -1195,8 +1262,9 @@ int process_end(struct process *caller, int64_t pid)
 
     uint64_t flags = spin_lock_irqsave(&process_lock);
     int result = 0;
-    if (target->state != PROCESS_ALIVE)
-        result = -ESRCH;                /* finished, exit code not collected */
+    if (target->state != PROCESS_ALIVE || target->exiting)
+        result = -ESRCH;                /* finished (exit code not collected),
+                                         * or ending already (audit 7, K968) */
     else if (__atomic_load_n(&target->thread, __ATOMIC_ACQUIRE) == NULL)
         result = -EAGAIN;               /* process_spawn hasn't set it yet */
     else if (caller != NULL && !cred_is_root(&caller->cred) &&
@@ -1765,6 +1833,10 @@ void process_thread_abandon(struct process *p, struct thread *t)
     p->thread_count--;
     total_threads--;
     account_thread_left_locked(p);
+    /* Signals queued for it alone go with it (audit 7, K967: a record
+     * keyed by the freed descriptor stayed, charged, until the program
+     * ended - and a later thread at the same address inherited it). */
+    signal_thread_left_locked(p, t);
     wait_queue_wake_all(&p->threads_changed);   /* an exiter may be counting */
     spin_unlock_irqrestore(&process_lock, flags);
     thread_discard_prepared(t);
@@ -2241,12 +2313,16 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
             continue;
         out->pid = p->pid;
         out->parent_pid = p->parent ? p->parent->pid : 0;
-        /* path and command_line never change after the spawn. */
-        strlcpy(out->path, p->path, sizeof out->path);
-        strlcpy(out->command_line, p->command_line, sizeof out->command_line);
-        /* The cwd only for its own account (or root); copied under its
-         * own lock (a leaf lock: nothing is taken inside it). */
+        /* The path, the command line and the cwd only for its own
+         * account (or root): the arguments can name files in a person's
+         * home, or carry a token (audit 7, K965: they were everyone's,
+         * while the cwd was hidden). The name, the account and the
+         * numbers stay visible to all, as in PROCESS_LIST. path and
+         * command_line never change after the spawn; the cwd is copied
+         * under its own lock (a leaf lock: nothing is taken inside it). */
         if (asker->uid == UID_ROOT || asker->uid == p->cred.uid) {
+            strlcpy(out->path, p->path, sizeof out->path);
+            strlcpy(out->command_line, p->command_line, sizeof out->command_line);
             STATIC_ASSERT(sizeof out->cwd == FILE_PATH_MAX, "process_get_cwd copies a path");
             process_get_cwd((struct process *)p, out->cwd);
             out->file_read_bytes = __atomic_load_n(&p->io_bytes[PROCESS_IO_FILE_READ], __ATOMIC_RELAXED);
@@ -2254,7 +2330,8 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
             out->net_received_bytes = __atomic_load_n(&p->io_bytes[PROCESS_IO_NET_RECEIVED], __ATOMIC_RELAXED);
             out->net_sent_bytes = __atomic_load_n(&p->io_bytes[PROCESS_IO_NET_SENT], __ATOMIC_RELAXED);
         } else {
-            out->flags |= PROCESS_DETAIL_CWD_HIDDEN | PROCESS_DETAIL_IO_HIDDEN;
+            out->flags |= PROCESS_DETAIL_CWD_HIDDEN | PROCESS_DETAIL_IO_HIDDEN |
+                          PROCESS_DETAIL_COMMAND_HIDDEN;
         }
         /* Word-sized counters read without the memory mutex (we can't
          * sleep under a spinlock): a moment old at worst. */
@@ -2270,7 +2347,8 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
                       (p->system_program ? PROCESS_DETAIL_SYSTEM : 0) |
                       (p->terminal != NULL ? PROCESS_DETAIL_TERMINAL : 0) |
                       (p->root_task ? PROCESS_DETAIL_ROOT_TASK : 0) |
-                      (p->command_line_cut ? PROCESS_DETAIL_CUT : 0) |
+                      (p->command_line_cut && out->command_line[0] != '\0'
+                           ? PROCESS_DETAIL_CUT : 0) |
                       (p->cred.agent != 0 ? PROCESS_DETAIL_AGENT : 0) |
                       (band_locked(p) << PROCESS_DETAIL_BAND_SHIFT);
         out->children = p->child_count;

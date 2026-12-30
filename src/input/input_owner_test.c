@@ -141,6 +141,11 @@ static void barrier_body(struct ktest_context *ktest_ctx, struct barrier_fixture
      * person's hand-over. */
     process_set_foreground(b);
     KCHECK_EQ(input_barrier(NULL), a);
+    /* A late check of an earlier hand-over to someone else (two racing)
+     * doesn't lift it while the barred family holds the foreground: the
+     * check reads the holder now (audit 7, K974). */
+    input_foreground_handed_over(INT64_MAX);
+    KCHECK_EQ(input_barrier(NULL), a);
     /* The shell taking it back is. */
     process_set_foreground(0);
     KCHECK_EQ(input_barrier(NULL), 0);

@@ -5,6 +5,9 @@
  *   gfxtest hold     own the screen and keep presenting until the user
  *                    (or the kernel test) presses Ctrl+Alt+Backspace;
  *                    exit 0 if that was noticed (-EPIPE), 1 if not
+ *   gfxtest untouched present from memory never touched (each page
+ *                    comes in during the present; audit 7, K962: with
+ *                    the display lock dropped); exit code = failures
  *
  * The kernel's test suite runs both (src/proc/proc_test.c). The library
  * tests check results pixel by pixel - blending arithmetic, clipping,
@@ -840,6 +843,42 @@ static void test_display(void)
     gfx_surface_free(&frame);
 }
 
+/* Present from a fresh mapping nobody has touched: every page is
+ * brought in during the present itself (the kernel test checks the
+ * display lock is free meanwhile). The whole frame, then rectangles,
+ * then more than 32 small ones (the many-rectangles path). */
+static int untouched(void)
+{
+    struct display_info info;
+    int handle = open_display(&info);
+    if (handle < 0) {
+        printf("gfxtest untouched: can't open the display: %s\n", error_name(-handle));
+        return 1;
+    }
+    size_t bytes = (size_t)info.width * info.height * 4;
+    int err = 0;
+    uint32_t *pixels = memory_map(bytes, &err);
+    EXPECT(pixels != NULL && err == 0, 1);
+    if (pixels != NULL) {
+        struct display_frame f = { pixels, info.width, info.height, info.width, 0 };
+        EXPECT(display_present(handle, &f, NULL, 0), 0);
+        memory_unmap(pixels);
+    }
+    pixels = memory_map(bytes, &err);
+    EXPECT(pixels != NULL && err == 0, 1);
+    if (pixels != NULL) {
+        struct display_frame f = { pixels, info.width, info.height, info.width, 0 };
+        struct display_rect rects[40];
+        for (int i = 0; i < 40; i++)
+            rects[i] = (struct display_rect){ (int32_t)(i * 7 % info.width), i * 9, 5, 5 };
+        EXPECT(display_present(handle, &f, rects, 3), 0);
+        EXPECT(display_present(handle, &f, rects, 40), 0);
+        memory_unmap(pixels);
+    }
+    handle_close(handle);
+    return failures;
+}
+
 /* Own the screen until the user takes it back. */
 static int hold(void)
 {
@@ -873,6 +912,8 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "hold") == 0)
         return hold();
+    if (argc > 1 && strcmp(argv[1], "untouched") == 0)
+        return untouched();
     test_font_fallback();               /* first: before any font is loaded */
     test_colours();
     test_rects();

@@ -264,9 +264,24 @@ static int64_t give_list(uint64_t out, uint64_t max, size_t size, size_t limit,
     return result;
 }
 
+/* Who records: everything for root and the logged-in person (the
+ * indicator must show every recording, whoever's); another account's
+ * program sees only its own account's - which programs of the person's
+ * record is none of its business (audit 7, K969). */
 static size_t fill_captures(void *list, size_t max)
 {
-    return capture_list(list, max);
+    (void)max;                          /* give_list cuts to it */
+    struct cred me = process_cred(process_current());
+    size_t count = capture_list(list, AUDIO_CAPTURE_LIST_MAX);
+    if (audio_may_change_volume(&me))
+        return count;
+    struct audio_capture_entry *e = list;
+    size_t seen = count < AUDIO_CAPTURE_LIST_MAX ? count : AUDIO_CAPTURE_LIST_MAX, kept = 0;
+    for (size_t i = 0; i < seen; i++)
+        if (e[i].uid == me.uid)
+            e[kept++] = e[i];
+    memset(&e[kept], 0, (seen - kept) * sizeof *e);
+    return kept;
 }
 
 static size_t fill_questions(void *list, size_t max)
@@ -576,14 +591,23 @@ int64_t sys_audio(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
             return -EINVAL;
         if (b > 0 && !user_range_ok(a, b))
             return -EFAULT;
+        /* The one shared legacy sound: the person's (or root's), as the
+         * volume - another account's program can't cut it or play over
+         * it (audit 7, K969). */
+        if (!audio_may_change_volume(&me))
+            return -EPERM;
         return audio_play((const void *)a, (size_t)b, true);
     case AUDIO_STOP:
         if (a != 0 || b != 0 || c != 0 || d != 0)
             return -EINVAL;
+        if (!audio_may_change_volume(&me))
+            return -EPERM;
         return audio_stop();
     case AUDIO_FADE_OUT:
         if (b != 0 || c != 0 || d != 0 || a > AUDIO_FADE_MAX_MS)
             return -EINVAL;
+        if (!audio_may_change_volume(&me))
+            return -EPERM;
         return audio_fade_out((unsigned)a);
     case AUDIO_STREAM_OPEN:
         if (b != 0 || c != 0 || d != 0)

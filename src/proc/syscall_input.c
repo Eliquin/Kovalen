@@ -175,20 +175,40 @@ int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, uint
     return 0;
 }
 
+static struct mutex handover_check_mutex = MUTEX_INIT(handover_check_mutex, "input hand-over check");
+
 void input_foreground_handed_over(int64_t pid)
 {
     int64_t barred = input_barrier(NULL);
     if (barred == 0)
         return;
+    /* Decided by who holds the foreground NOW, not by `pid`, whom this
+     * caller handed it to: this runs after the hand-over's lock, so two
+     * hand-overs racing could check in the other order - one to the
+     * barred program's own child, then a late check of an earlier one
+     * to an outsider lifting the barrier while the barred family holds
+     * the foreground (audit 7, K974). The last check reads the last
+     * holder. */
+    (void)pid;
+    /* And the read, the decision and the unbar are one step against
+     * other checks (fresh review of audit 7): otherwise a check could
+     * read an old holder, a later hand-over's check keep the barrier,
+     * and the first one lift it after. Checks run outside every
+     * spinlock (after the hand-over's process_lock), so a mutex. */
+    mutex_lock(&handover_check_mutex);
+    pid = process_foreground(NULL);
     if (pid != 0) {
         struct process *p = process_find(pid);
         bool keep = p != NULL && process_in_input_family(p, barred);
         if (p != NULL)
             process_put(p);
-        if (keep)
+        if (keep) {
+            mutex_unlock(&handover_check_mutex);
             return;                     /* still the barred program's own */
+        }
     }
     input_unbar(barred);
+    mutex_unlock(&handover_check_mutex);
 }
 
 /* Serialises SYS_INPUT_OPEN's family mark ... settle (K437 review). */

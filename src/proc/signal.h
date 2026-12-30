@@ -124,6 +124,8 @@ void signal_thread_left_locked(struct process *p, struct thread *gone);
 /* K98, for the tests: deliveries queued behind a pending bit, for `p`
  * and for all the programs of user `uid`. */
 size_t signal_queued_count(struct process *p);
+/* Tests only (audit 7, K967): SIGNAL_SEND_THREAD_VALUE to thread `tid`. */
+int signal_test_send_thread(struct process *p, uint64_t tid, int sig, uint64_t value);
 size_t signal_queued_user_count(uint32_t uid);
 
 /* On the way back to the program (process_return_to_user_check), with

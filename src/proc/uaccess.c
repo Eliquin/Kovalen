@@ -9,6 +9,7 @@
 #include "lib/elf_symbols.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
+#include "sched/preempt.h"
 
 /* In user_entry.asm: the copies that may fault. */
 long user_copy_raw(void *destination, const void *source, size_t count);
@@ -82,6 +83,41 @@ int copy_from_user_atomic(void *kernel_destination, const void *user_source, siz
     long result = user_copy_raw(kernel_destination, user_source, size);
     user_access_end();
     return (int)result;
+}
+
+int copy_from_user_nosleep(void *kernel_destination, const void *user_source, size_t size)
+{
+    if (!user_range_ok((uintptr_t)user_source, size) ||
+        range_has_no_access_page((uintptr_t)user_source, size))
+        return -EFAULT;
+    /* With preemption off, the fault handler refuses to sleep and fails
+     * the copy instead (mm/fault.c), whatever lock the caller holds. */
+    preempt_disable();
+    user_access_begin();
+    long result = user_copy_raw(kernel_destination, user_source, size);
+    user_access_end();
+    preempt_enable();
+    return (int)result;
+}
+
+int user_fault_in_readable(const void *user_source, size_t size)
+{
+    uintptr_t address = (uintptr_t)user_source;
+    if (!user_range_ok(address, size))
+        return -EFAULT;
+    if (size == 0)
+        return 0;
+    uintptr_t end = address + size;     /* user_range_ok: no wrap */
+    /* One byte of each page: the first one's own byte, then each next
+     * page's first. copy_from_user faults it in (or refuses a no-access
+     * page, K93). */
+    for (uintptr_t at = address; at < end;
+         at = (at & ~(uintptr_t)(PAGE_SIZE - 1)) + PAGE_SIZE) {
+        uint8_t byte;
+        if (copy_from_user(&byte, (const void *)at, 1) < 0)
+            return -EFAULT;
+    }
+    return 0;
 }
 
 int copy_from_user(void *kernel_destination, const void *user_source, size_t size)

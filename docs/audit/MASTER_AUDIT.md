@@ -81,8 +81,8 @@ read are done and its findings have verdicts.
 - [x] 3. src/arch
 - [x] 4. src/boot, src/kernel.c
 - [x] 5. src/lib
-- [ ] 6. src/abi
-- [ ] 7. src/proc
+- [x] 6. src/abi
+- [x] 7. src/proc
 - [ ] 8. src/security, src/session
 - [ ] 9. src/block, src/fs
 - [ ] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
@@ -96,7 +96,23 @@ read are done and its findings have verdicts.
 
 ## Verdicts by folder
 
-(filled in as each folder is finished)
+(filled in as each folder is finished; folders 1-5 are in BUGS_AND_RISKS.md
+and PLAN.md's K-rows of their audits)
+
+- **6. src/abi** (29 December 2026, K888/K889): four fresh reviews, round 1
+  fixed and reviewed again (agents' hard links, a file parked in a port
+  past a revocation, hidden home names in FAT listings, a terminal's lost
+  keys, ops and flags cut to 32 bits, the app interface checker's gaps);
+  the rest in K888's open items. FUNCTIONAL BUT INCOMPLETE: the contract
+  is frozen and checked (v1.lock .. v1.3.lock, abiprobe, old binaries).
+- **7. src/proc** (29 December 2026, K960-K979; BUGS_AND_RISKS.md section
+  7): four fresh reviews, 39 claims (23 once duplicates are merged), all
+  checked against the code: 15 confirmed and fixed with tests (one
+  critical: an agent could panic the machine and wedge every revocation
+  through a leaked lock, K960), 5 true and written down as debt (K975,
+  K976 and the maturity rows K977-K979), 3 true but harmless or intended,
+  none wrong. FUNCTIONAL BUT INCOMPLETE: sound for a desktop; servers and a
+  POSIX shell need K977-K979.
 
 ## Cross-cutting weaknesses
 

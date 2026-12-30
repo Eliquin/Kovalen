@@ -247,6 +247,9 @@ _Static_assert(sizeof(struct sched_summary) == 72, "struct sched_summary is ABI"
 /* Bits 8-9: its memory band (MEMORY_BAND_* in abi/process.h; K835). */
 #define PROCESS_DETAIL_BAND_SHIFT   8
 #define PROCESS_DETAIL_BAND_MASK    (3u << PROCESS_DETAIL_BAND_SHIFT)
+/* Another account's program (audit 7, K965): path and command_line are
+ * left empty, as the cwd is (root and its own account see them). */
+#define PROCESS_DETAIL_COMMAND_HIDDEN (1u << 10)
 
 struct process_details {
     int64_t  pid;

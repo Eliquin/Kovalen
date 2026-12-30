@@ -107,3 +107,26 @@ measurable next to a fault. The noise was wider than in earlier runs (a
 kernel build ran on the host beside part of it), so a small cost would
 not have shown; the change is about which pages go, which the tests
 check. Not measured on the Legion.
+
+## 7. src/proc (29 December 2026)
+
+Estimates from reading the code (review 4 and the concurrency review);
+nothing measured in this round. `proc_bench.c` has proc.syscall and
+proc.spawn only; the benchmarks K978 lists come first (port round trip,
+thread create/join, spawn under load, group kill, process_list latency and
+the longest irq-off hold of process_lock, pipe throughput, handle churn).
+
+| ID | Cost | When paid | Fix |
+| --- | --- | --- | --- |
+| P7-1 | one global irq-off `process_lock` | every get/put, thread start/exit, priority read, wait; stats walks over all processes and threads | per-process locks, atomic refcounts (K978) |
+| P7-2 | process_find walks the list | every kill/stat by pid | pid index (K978) |
+| P7-3 | kill(0/-1), signal_send_tree: O(N^2), ~770 lock trips at N=256 | Ctrl+C on a job, logout | one pass collecting references (K978) |
+| P7-4 | wake-everyone on join, child exit and every pipe read/write | thread pools, builds, pipelines | per-thread join waits, zombie sublist, threshold wakeups (K978) |
+| P7-5 | ports: user-stack-kmalloc-user copies, no hand-off | the desktop's WM traffic, services' requests | port_call with direct hand-off, small-message slab (K978) |
+| P7-6 | handle_count scans 128 slots per process under process_lock | every PROCESS_LIST | a live count (K977) |
+
+The audit's own changes: K962 adds one preempt_disable/enable pair per
+copied row of a present (cheap next to a row's copy) and a fault-in round
+only for pages not in RAM; K971 one short-table lookup under its own lock
+per message sent and freed by a person's program (64 entries at most);
+K965/K973 change nothing on hot paths.

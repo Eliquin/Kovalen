@@ -27,6 +27,12 @@ bool display_owned_by(int64_t pid);
  * it. May block: not from interrupts. */
 bool display_take_back(const char *why);
 
+/* Tests only (audit 7, K962): `hook` runs while a present brings pixels
+ * in with display_lock dropped; display_test_lock_is_free says whether
+ * the lock can be taken at that moment. */
+void display_test_present_fault_hook(void (*hook)(void));
+bool display_test_lock_is_free(void);
+
 /* A locked session (session/secure.c): the owner's frames are dropped and
  * the console stays away even while no secure screen runs. Off: the
  * owner is seen again (or the console, if there is none). */

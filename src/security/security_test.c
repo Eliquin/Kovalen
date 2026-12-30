@@ -664,7 +664,9 @@ KTEST(security_service_is_protected_and_writes_the_store)
     const char *sched_argv[] = { "syscalltest", "sched", pid_text };
     KCHECK_EQ(run_as(CRED_ROOT, sched_argv, 3, 0), EPERM);
     const char *sched_control_argv[] = { "syscalltest", "sched", victim_text };
-    KCHECK_EQ(run_as(CRED_ROOT, sched_control_argv, 3, 0), 0);
+    /* (From the foreground: suspending follows signals' foreground rule,
+     * audit 7 K970.) */
+    KCHECK_EQ(run_as(CRED_ROOT, sched_control_argv, 3, SPAWN_FOREGROUND), 0);
     KCHECK_EQ(run_as(CRED_ROOT, control_argv, 3, SPAWN_FOREGROUND), 0);
     process_wait(victim, NULL, false, timer_deadline_ms(2000));
     process_release(victim);

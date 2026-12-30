@@ -167,9 +167,15 @@ static int64_t stats_subject(uint64_t pid, uint64_t out_address)
         return -ESRCH;
     char subject[DEVACCESS_SUBJECT_MAX];
     int err = devaccess_subject_of(p, subject);   /* path and net_app never change */
+    struct cred me = process_cred(process_current()), them = process_cred(p);
     process_put(p);
     if (err < 0)
         return err;
+    /* "app:NAME" and "bin:NAME" say no more than the program's name in
+     * PROCESS_LIST; a "path:/..." of another account's program is its
+     * path, hidden as in STATS_PROCESS (audit 7, K965). */
+    if (me.uid != UID_ROOT && me.uid != them.uid && strncmp(subject, "path:", 5) == 0)
+        return -EPERM;
     char out[STATS_SUBJECT_MAX];
     memset(out, 0, sizeof out);           /* no stale kernel bytes after the '\0' */
     strlcpy(out, subject, sizeof out);

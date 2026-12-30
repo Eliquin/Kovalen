@@ -726,3 +726,40 @@ fail ("mutation check"). Not on the Legion yet.
 | 2 a kick lost to a busy ICR left need_resched set, every later kick skipped | true | smp_kick returns the result; the CPU owes a kick (kick_owed) and the next kick sends it | a_kick_that_could_not_be_sent_is_sent_by_the_next | yes |
 | 3 a nested NMI is only counted, a second real one lost | true, by design | written down (idt.c, PLAN.md K876) | - | - |
 | 4 irq_unregister masks a line irq_register never unmasked | true, harmless | documented: drivers unmask; with no handler masked is the safe state | - | - |
+
+## src/proc, round 1 (wip/audit-proc, 29-30 December 2026)
+
+Audit 7's confirmed findings (BUGS_AND_RISKS.md section 7), K960-K974.
+Each fix was run with its test on 4 and 1 CPUs (QEMU, `make test-one`),
+then taken out again to see the test fail ("mutation check"). Not on the
+Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K960 an agent's receive that can't report its handle kept agent_map_lock | one exit that unlocks | agent_receive_that_cannot_tell_its_handle_gives_the_lock_back | yes (kernel panic: "mutex 'agent map' locked twice") |
+| K961 a left thread loading a freed address space | switch_hardware: sched_thread_loads_program_space | a_thread_that_left_its_program_never_loads_its_space | yes |
+| K962 display_lock held over sleeping user copies | rects before the lock; rows copied with copy_from_user_nosleep; pages faulted in with the lock dropped | display_present_brings_pixels_in_without_the_display_lock | yes |
+| K963 unkillable kernel print into a full terminal | killable wait; the shell's end wakes writers | a_kernel_print_waiting_on_a_full_terminal_ends_when_stopped | yes |
+| K964 any desktop app could take the screen's foreground for its child | only the holder hands it on | only_the_holder_hands_the_screens_foreground_on | yes |
+| K965 other accounts read command lines and paths | hidden, PROCESS_DETAIL_COMMAND_HIDDEN; STATS_SUBJECT path: refused | process_details_tell_path_command_line_and_cwd | yes |
+| K966 a full use table was a KASSERT | -EAGAIN | a_full_account_use_table_refuses_instead_of_asserting | yes (kernel panic: the assertion) |
+| K967 tid 0 and abandoned threads' signals | skipped; dropped at abandon | signals_for_a_thread_never_started_go_with_it | yes |
+| K968 a polite stop of an ending program kept it | refused (-ESRCH) | a_polite_stop_of_an_ending_program_is_not_kept | yes |
+| K969 the legacy sound and recordings list open to every account | the volume's rule; list filtered | another_accounts_program_cannot_stop_the_persons_sound | yes |
+| K970 SCHED_SUSPEND skipped the foreground rule | refused outside it (resume open) | suspending_follows_the_foreground_rule_of_signals | yes |
+| K971 queued port messages uncounted | counted per account and agent | queued_port_messages_are_counted_per_account_and_agent | yes |
+| K971 review: one program filling the share | a count per program, a reserve | one_program_cannot_fill_its_accounts_port_share_or_silence_the_rest | yes |
+| K972 an agent's shared memory | a quarter of the person's share | shared_memory_an_agent_takes_only_its_part_of_the_persons_share | yes |
+| K973 the thread report printed under process_lock | snapshot, print after | - (diagnostic) | - |
+| K974 the input barrier decided on a stale pid | the holder now, as one step | input_ctrl_alt_backspace_bars_the_program_until_a_hand_over | yes |
+
+Tests run (QEMU, `make test-one`, three batches of 8, 10 and 10 tests: the
+new tests and the existing signal, security, agent, port, display,
+input-barrier and app-interface tests): 28/28 on 4 CPUs and 28/28 on 1 CPU.
+The mutation runs took the fixes out in four builds (most together, K960,
+K966 and K971 alone since they panic or share code); every listed test
+failed, and passed again with the fixes back. `make host-tests` passed;
+the transferk host check under ThreadSanitizer failed its timing twice
+while the machine was loaded with other runs and passed on the third
+(that code is not touched here).
+
