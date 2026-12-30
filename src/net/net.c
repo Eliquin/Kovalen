@@ -25,6 +25,16 @@
  *      the gateway's MAC is logged each time it happens. What this can't
  *      tell: who was right first (a cache poisoned before the real
  *      machine ever answered keeps the impostor, who answers the check).
+ *      So (K1063) a NEW pair is learned only from a reply to a question
+ *      of ours (or a pin, below): a request or reply nobody asked for may
+ *      refresh a pair we have, never make one. Before K1063 a request
+ *      aimed at us made one - so after the cache was emptied (a link or
+ *      address change, which a forged deauthentication can force) the
+ *      first claim for the gateway won, was kept fresh by its sender's
+ *      claims every second, and the real router's answer was refused as
+ *      the impostor. Now the first packet to the gateway asks for it, and
+ *      the answer to that question is what is learned (an attacker must
+ *      win the race to answer each question, as on any ARP network).
  *      For that, root pins an address's MAC per network (K807,
  *      arppin.h): where a pin holds, its MAC is used at once and is the
  *      only one believed, before any of the rules above.
@@ -48,6 +58,8 @@
 #include "drivers/net/netdev.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
+#include "proc/process.h"
+#include "session/session.h"
 #include "mm/kheap.h"
 #include "lib/sha256.h"
 #include "lib/random.h"
@@ -80,7 +92,6 @@ static struct wait_queue net_events = WAIT_QUEUE_INIT(net_events, "net events");
 
 /* Frames are built here (net lock held) and copied out by the driver. */
 static uint8_t frame[ETH_FRAME_MAX];
-static uint16_t ip_identification;
 
 static const uint8_t broadcast_mac[ETH_ALEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
@@ -104,6 +115,18 @@ struct arp_entry {
     int64_t challenge_ms;
 };
 static struct arp_entry arp_cache[ARP_ENTRIES];
+
+/* K1063: the questions we asked ("who has X?") in the last ARP_ASKED_MS -
+ * only a reply about one of them makes a new entry (arp_input). The
+ * oldest is forgotten first; net lock. */
+#define ARP_ASKED_SLOTS     16
+#define ARP_ASKED_MS        3000        /* as long as ip.c waits for an answer */
+static struct {
+    struct netdev *dev;
+    uint32_t address;
+    int64_t asked_ms;                   /* 0: unused */
+} arp_asked[ARP_ASKED_SLOTS];
+static uint64_t arp_unasked;            /* replies nobody asked for, not learned */
 
 struct ping_slot {
     bool used, answered;
@@ -202,7 +225,7 @@ static int send_ipv4(struct netdev *dev, const uint8_t *destination_mac, uint32_
     ip[0] = 0x45;                               /* version 4, 5 x 4 header bytes */
     ip[1] = 0;
     put_be16(ip + 2, (uint16_t)(20 + payload));
-    put_be16(ip + 4, ++ip_identification);
+    put_be16(ip + 4, ip_next_id(source, destination, protocol));    /* K1062: ip.c */
     put_be16(ip + 6, 0);                        /* no fragments */
     ip[8] = IP_TTL;
     ip[9] = protocol;
@@ -213,9 +236,41 @@ static int send_ipv4(struct netdev *dev, const uint8_t *destination_mac, uint32_
     return send_ethernet(dev, destination_mac, ETHERTYPE_IPV4, 20 + payload);
 }
 
+/* K1063: we asked for `address` on `dev` (net lock held). */
+static void arp_note_asked(struct netdev *dev, uint32_t address)
+{
+    int64_t now = (int64_t)timer_uptime_ms();
+    size_t slot = 0;
+    for (size_t i = 0; i < ARP_ASKED_SLOTS; i++) {
+        if (arp_asked[i].asked_ms != 0 && arp_asked[i].dev == dev &&
+            arp_asked[i].address == address) {
+            slot = i;                           /* asked again: the newer time */
+            break;
+        }
+        if (arp_asked[i].asked_ms < arp_asked[slot].asked_ms)
+            slot = i;                           /* the oldest (or an unused one) */
+    }
+    arp_asked[slot].dev = dev;
+    arp_asked[slot].address = address;
+    arp_asked[slot].asked_ms = now != 0 ? now : 1;
+}
+
+/* K1063: did we ask for `address` on `dev` lately (net lock held)? */
+static bool arp_was_asked(struct netdev *dev, uint32_t address)
+{
+    int64_t now = (int64_t)timer_uptime_ms();
+    for (size_t i = 0; i < ARP_ASKED_SLOTS; i++)
+        if (arp_asked[i].asked_ms != 0 && arp_asked[i].dev == dev &&
+            arp_asked[i].address == address && now - arp_asked[i].asked_ms <= ARP_ASKED_MS)
+            return true;
+    return false;
+}
+
 static int send_arp(struct netdev *dev, uint16_t operation, const uint8_t *target_mac,
                     uint32_t target, const uint8_t *destination_mac)
 {
+    if (operation == 1)
+        arp_note_asked(dev, target);            /* its answer may make an entry (K1063) */
     uint8_t *arp = frame + ETH_HEADER;
     put_be16(arp, 1);                           /* hardware: Ethernet */
     put_be16(arp + 2, ETHERTYPE_IPV4);          /* protocol: IPv4     */
@@ -445,9 +500,18 @@ static void arp_input(struct netdev *dev, const uint8_t *arp, size_t length)
         return;
     }
     bool for_us = dev->ip.address != 0 && target == dev->ip.address;
-    /* RFC 826: refresh what we know; learn new pairs only when asked
-     * ourselves (so a busy network doesn't flush the cache). */
-    arp_learn(dev, sender, sender_mac, for_us);
+    /* RFC 826: refresh what we know (arp_learn, with K30's rules for a
+     * pair we hold). A NEW pair only from a reply to us about an address
+     * we asked for (K1063: never from a request, nor from a reply nobody
+     * asked for - the first claim after the cache was emptied would stick)
+     * - and so a busy network doesn't flush the cache either. A pin
+     * (arp_learn) still makes its own pair from any packet. */
+    bool answer = for_us && operation == 2 && arp_was_asked(dev, sender);
+    if (for_us && !answer && arp_slot(dev, sender) == NULL &&
+        arppin_mac_locked(dev, sender) == NULL)
+        arp_unasked++;
+    arp_learn(dev, sender, sender_mac,
+              answer || (for_us && arppin_mac_locked(dev, sender) != NULL));
     if (for_us && operation == 1)
         send_arp(dev, 2, sender_mac, sender, sender_mac);
 }
@@ -844,6 +908,21 @@ void net_test_arp_age(struct netdev *dev, uint64_t ms)
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
+void net_test_arp_ask(struct netdev *dev, uint32_t address)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    net_arp_request(dev, address);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+uint64_t net_test_arp_unasked(void)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    uint64_t n = arp_unasked;
+    spin_unlock_irqrestore(&net_lock, flags);
+    return n;
+}
+
 uint64_t net_test_arp_refused(void)
 {
     uint64_t flags = spin_lock_irqsave(&net_lock);
@@ -858,6 +937,9 @@ void net_test_arp_forget(struct netdev *dev)
     for (size_t i = 0; i < ARP_ENTRIES; i++)
         if (arp_cache[i].dev == dev)
             arp_cache[i].used = false;
+    for (size_t i = 0; i < ARP_ASKED_SLOTS; i++)
+        if (arp_asked[i].dev == dev)
+            arp_asked[i].asked_ms = 0;
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
@@ -956,6 +1038,80 @@ static bool may_change_wifi(void)
     return c.uid == UID_ROOT || c.uid == account_session_uid();
 }
 
+/*
+ * K1064: who may SEE the Wi-Fi - the networks heard (their BSSIDs and
+ * signals locate the machine to within metres through the public Wi-Fi
+ * maps), the saved networks (where the person has been), the joined
+ * network's name and access point, and starting a scan. The code's own
+ * K109 rule, as NET_WIFI_LOG and NET_REPORT's network name already have
+ * it: root and the person logged in. Not another account's programs (a
+ * second user, a service account); agents never reach these calls at
+ * all (security/agents.c allows them NET_STATUS, NET_DNS and NET_PING
+ * only). The calls refuse others with -EPERM (abi/net.h names this
+ * rule); NET_WIFI_STATUS still says how the Wi-Fi is - its state,
+ * signal and failure reason - but without the names
+ * (NET_WIFI_FLAG_NAMES_HIDDEN), as NET_REPORT does.
+ *
+ * One more may read the status whole: the session's login screen while
+ * nobody is logged in (it runs as `nobody` and shows the network like
+ * the panel does: whoever sits at the machine sees it on the screen
+ * anyway). As K770's layout rule: only the process sessionk started as
+ * the login screen, as `nobody`, never an agent.
+ */
+bool net_wifi_visible_to(const struct cred *c, bool login_screen)
+{
+    if (c->agent != 0)
+        return false;               /* (refused at the edge already; no grant covers it) */
+    if (c->uid == UID_ROOT || c->uid == account_session_uid())
+        return true;
+    return login_screen && c->uid == UID_NOBODY && c->agent == 0;
+}
+
+bool net_may_see_wifi(void)
+{
+    struct cred c = cred_current();
+    struct process *p = process_current();
+    return net_wifi_visible_to(&c, p != NULL && session_is_login_screen(process_pid(p)));
+}
+
+/* SCAN, RESULTS and KNOWN: root and the person logged in. */
+static bool may_see_wifi_names(void)
+{
+    struct cred c = cred_current();
+    return net_wifi_visible_to(&c, false);
+}
+
+/* The state's own words, without a network's name (net_wifi_status_hide). */
+static const char *wifi_state_words(uint32_t state)
+{
+    switch (state) {
+    case NET_WIFI_DISCONNECTED: return "Not connected";
+    case NET_WIFI_CONNECTING:   return "Connecting";
+    case NET_WIFI_HANDSHAKE:    return "Checking the password";
+    case NET_WIFI_CONNECTED:    return "Connected";
+    default:                    return NULL;    /* (those messages name no network) */
+    }
+}
+
+void net_wifi_status_hide(struct net_wifi_status *s)
+{
+    memset(s->bssid, 0, sizeof s->bssid);
+    s->ssid_len = 0;
+    memset(s->ssid, 0, sizeof s->ssid);
+    /* The message may name the network ("Connected to Home", or the last
+     * failure's "Home did not accept the password"): the state's words,
+     * or the failure's kind, instead. */
+    const char *words = wifi_state_words(s->state);
+    if (s->flags & NET_WIFI_FLAG_FAILED)
+        words = "The last attempt to connect failed";
+    if (words != NULL) {
+        memset(s->message, 0, sizeof s->message);
+        strlcpy(s->message, words, sizeof s->message);
+    }
+    /* Said, so a program can tell "hidden from you" from "no network". */
+    s->flags |= NET_WIFI_FLAG_NAMES_HIDDEN;
+}
+
 static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     /* The network-off switch (netaccess.h): nothing joined, looked for or
@@ -967,11 +1123,17 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
     case NET_WIFI_STATUS: {
         struct net_wifi_status status;
         wifi_get_status(&status);
+        if (!net_may_see_wifi())
+            net_wifi_status_hide(&status);      /* K1064: the state, not the names */
         return copy_to_user((void *)a1, &status, sizeof status) < 0 ? -EFAULT : 0;
     }
     case NET_WIFI_SCAN:
-        return wifi_scan();
+        /* K1064: a scan is the way to the networks heard, and costs the
+         * radio's power: as RESULTS. */
+        return may_see_wifi_names() ? wifi_scan() : -EPERM;
     case NET_WIFI_RESULTS: {
+        if (!may_see_wifi_names())
+            return -EPERM;                      /* K1064: they locate the machine */
         uint64_t max = a2 > NET_WIFI_RESULTS_MAX ? NET_WIFI_RESULTS_MAX : a2;
         if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_wifi_bss)))
             return -EFAULT;
@@ -1021,6 +1183,8 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         return wifi_forget(ssid, a2);
     }
     case NET_WIFI_KNOWN: {
+        if (!may_see_wifi_names())
+            return -EPERM;                      /* K1064: where the person has been */
         uint64_t max = a2 > NET_WIFI_KNOWN_MAX ? NET_WIFI_KNOWN_MAX : a2;
         if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_wifi_known)))
             return -EFAULT;

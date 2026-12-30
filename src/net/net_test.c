@@ -12,7 +12,8 @@
  * never registered (its frames go nowhere), fed ARP packets through
  * net_test_arp_input: a fresh entry is not overwritten by another MAC,
  * a stale one is, the gateway's change is logged, odd packets are
- * ignored and the cache stays bounded with the gateway kept.
+ * ignored and the cache stays bounded with the gateway kept; a new entry
+ * comes only from the answer to a question of ours (K1063).
  */
 #include "test/ktest.h"
 #include "net/netk_ktest.h"
@@ -21,6 +22,7 @@
 #include "drivers/timer.h"
 #include "proc/process.h"
 #include "proc/cred.h"
+#include "proc/accounts.h"
 #include "sched/thread.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -88,6 +90,79 @@ KTEST(net_syscall_checks_its_arguments)
     process_wait(p, &code, false, WAIT_FOREVER);
     process_release(p);
     KCHECK_EQ(code, 0);
+}
+
+/* K1064: the Wi-Fi's names - the networks heard (they locate the
+ * machine), the saved ones, the joined one's name and access point - and
+ * starting a scan follow the K109 rule NET_WIFI_LOG and NET_REPORT keep:
+ * root and the person logged in; the status, without the names, is
+ * anyone's; the session's login screen (`nobody`) may read it whole. */
+KTEST(wifi_names_and_scans_are_for_root_and_the_person_logged_in)
+{
+    struct cred root = CRED_ROOT, person = CRED_USER, nobody = CRED_NOBODY;
+    struct cred other = { 4243, 4243, 0 };
+    struct cred agent = CRED_USER;
+    agent.agent = 1;
+    uint32_t was = account_session_uid();
+    account_session_set(UID_USER);
+    KCHECK(net_wifi_visible_to(&root, false));
+    KCHECK(net_wifi_visible_to(&person, false));
+    KCHECK(!net_wifi_visible_to(&other, false));
+    KCHECK(!net_wifi_visible_to(&other, true));     /* not `nobody`: no login screen */
+    KCHECK(!net_wifi_visible_to(&nobody, false));
+    KCHECK(net_wifi_visible_to(&nobody, true));
+    KCHECK(!net_wifi_visible_to(&agent, false));    /* an agent: never, even the person's */
+    KCHECK(!net_wifi_visible_to(&agent, true));
+
+    /* Through the system call: another account is refused the list, the
+     * saved networks and a scan; root is not (the counts, max 0). */
+    struct cred old = cred_set_current(other);
+    int64_t results = net_syscall(NET_WIFI_RESULTS, 0, 0, 0, 0);
+    int64_t known = net_syscall(NET_WIFI_KNOWN, 0, 0, 0, 0);
+    int64_t scan = net_syscall(NET_WIFI_SCAN, 0, 0, 0, 0);
+    cred_set_current(root);
+    int64_t root_results = net_syscall(NET_WIFI_RESULTS, 0, 0, 0, 0);
+    int64_t root_known = net_syscall(NET_WIFI_KNOWN, 0, 0, 0, 0);
+    cred_set_current(old);
+    account_session_set(was);
+    KCHECK_EQ(results, -EPERM);
+    KCHECK_EQ(known, -EPERM);
+    KCHECK(scan == -EPERM || scan == -ENETDOWN);    /* (the network-off switch first) */
+    KCHECK(root_results >= 0);
+    KCHECK(root_known >= 0);
+
+    /* The status for others: the state stays, the names go, and it says so. */
+    struct net_wifi_status s;
+    memset(&s, 0, sizeof s);
+    s.state = NET_WIFI_CONNECTED;
+    s.signal_dbm = -50;
+    s.quality = 80;
+    s.ssid_len = 4;
+    strlcpy(s.ssid, "Home", sizeof s.ssid);
+    for (int i = 0; i < 6; i++)
+        s.bssid[i] = (uint8_t)(0x10 + i);
+    strlcpy(s.message, "Connected to Home", sizeof s.message);
+    net_wifi_status_hide(&s);
+    KCHECK_EQ(s.state, NET_WIFI_CONNECTED);
+    KCHECK_EQ(s.signal_dbm, -50);
+    KCHECK_EQ(s.quality, 80);
+    KCHECK_EQ(s.ssid_len, 0);
+    KCHECK_EQ(s.ssid[0], 0);
+    for (int i = 0; i < 6; i++)
+        KCHECK_EQ(s.bssid[i], 0);
+    KCHECK(strstr(s.message, "Home") == NULL);
+    KCHECK_EQ(strcmp(s.message, "Connected"), 0);
+    KCHECK(s.flags & NET_WIFI_FLAG_NAMES_HIDDEN);
+    /* A failure's words may name the network too. */
+    memset(&s, 0, sizeof s);
+    s.state = NET_WIFI_DISCONNECTED;
+    s.flags = NET_WIFI_FLAG_FAILED;
+    s.reason = NET_WIFI_FAIL_PASSWORD;
+    strlcpy(s.message, "Home did not accept the password", sizeof s.message);
+    net_wifi_status_hide(&s);
+    KCHECK(strstr(s.message, "Home") == NULL);
+    KCHECK_EQ(s.reason, NET_WIFI_FAIL_PASSWORD);
+    KCHECK(s.flags & NET_WIFI_FLAG_FAILED);
 }
 
 KTEST(e1000_is_found_with_qemus_mac_and_a_link)
@@ -230,6 +305,14 @@ static void arp_send_in(uint16_t operation, const uint8_t *mac, uint32_t sender,
     net_test_arp_input(&arp_dev, arp, sizeof arp);
 }
 
+/* The same as the answer to a question of ours (K1063: only such an
+ * answer makes a new entry). */
+static void arp_answer_in(const uint8_t *mac, uint32_t sender)
+{
+    net_test_arp_ask(&arp_dev, sender);
+    arp_send_in(2, mac, sender, ARP_ME);
+}
+
 /* The MAC ARP holds for `address` on the test adapter, or NULL. */
 static bool arp_holds(uint32_t address, const uint8_t *mac)
 {
@@ -251,7 +334,7 @@ KTEST(arp_keeps_a_fresh_entry_against_another_mac)
 {
     arp_setup();
     /* The gateway answers us: learned. */
-    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    arp_answer_in(mac_a, ARP_GATEWAY);
     KCHECK(arp_holds(ARP_GATEWAY, mac_a));
     uint64_t refused = net_test_arp_refused();
     /* Someone else answers for it, unasked, a moment later: kept. */
@@ -276,7 +359,7 @@ KTEST(arp_takes_a_new_mac_once_the_entry_is_not_fresh)
     /* Entries are made older by moving the time they were confirmed
      * back (net_test_arp_age), even to before the boot. */
     arp_setup();
-    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    arp_answer_in(mac_a, ARP_GATEWAY);
     KCHECK(arp_holds(ARP_GATEWAY, mac_a));
     /* Confirmed just under the limit ago: still fresh, still kept. */
     net_test_arp_age(&arp_dev, NET_ARP_FRESH_MS - 1000);
@@ -324,7 +407,7 @@ KTEST(arp_takes_a_new_mac_once_the_entry_is_not_fresh)
 KTEST(arp_keeps_a_machine_that_still_answers_against_a_claim)
 {
     arp_setup();
-    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    arp_answer_in(mac_a, ARP_GATEWAY);
     net_test_arp_age(&arp_dev, NET_ARP_FRESH_MS + 1000);
     uint64_t refused = net_test_arp_refused();
     size_t sent = arp_sent_count;
@@ -358,6 +441,8 @@ KTEST(arp_ignores_odd_packets)
     arp_setup();
     static const uint8_t zero[ETH_ALEN], multicast[ETH_ALEN] = { 0x01, 0, 0x5E, 0, 0, 1 };
     uint32_t peer = NET_IPV4(10, 98, 0, 5);
+    /* Asked for: only the packets' own faults keep them out (K1063). */
+    net_test_arp_ask(&arp_dev, peer);
     uint8_t arp[28];
     put_be16(arp, 1);
     put_be16(arp + 2, ETHERTYPE_IPV4);
@@ -414,14 +499,28 @@ KTEST(arp_ignores_odd_packets)
 KTEST(arp_cache_is_bounded_and_keeps_the_gateway)
 {
     arp_setup();
-    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
-    /* A flood of requests to us from made-up machines, three times what
-     * the cache holds: each is learned (they asked us), the oldest go,
-     * the gateway stays. */
+    arp_answer_in(mac_a, ARP_GATEWAY);
+    /* A flood of requests to us from made-up machines: answered, never
+     * learned (K1063: we did not ask about them). */
+    uint64_t unasked = net_test_arp_unasked();
+    for (size_t i = 0; i < NET_ARP_ENTRIES; i++) {
+        uint8_t mac[ETH_ALEN] = { 0x02, 0, 0, 0x22, 0, (uint8_t)i };
+        arp_send_in(1, mac, NET_IPV4(10, 98, 1, 10 + i), ARP_ME);
+    }
+    size_t from_requests = 0;
+    for (size_t i = 0; i < NET_ARP_ENTRIES; i++) {
+        uint64_t flags = spin_lock_irqsave(&net_lock);
+        from_requests += net_arp_lookup(&arp_dev, NET_IPV4(10, 98, 1, 10 + i)) != NULL;
+        spin_unlock_irqrestore(&net_lock, flags);
+    }
+    KCHECK_EQ(from_requests, 0);
+    KCHECK_EQ(net_test_arp_unasked() - unasked, NET_ARP_ENTRIES);
+    /* Answers to our own questions about three times what the cache
+     * holds: each is learned, the oldest go, the gateway stays. */
     size_t flood = 3 * NET_ARP_ENTRIES;
     for (size_t i = 0; i < flood; i++) {
         uint8_t mac[ETH_ALEN] = { 0x02, 0, 0, 0x11, 0, (uint8_t)i };
-        arp_send_in(1, mac, NET_IPV4(10, 98, 0, 10 + i), ARP_ME);
+        arp_answer_in(mac, NET_IPV4(10, 98, 0, 10 + i));
     }
     size_t known = 0;
     for (size_t i = 0; i < flood; i++) {
@@ -438,4 +537,50 @@ KTEST(arp_cache_is_bounded_and_keeps_the_gateway)
     KCHECK(known >= 1);
     KCHECK(newest);
     KCHECK(gateway);
+}
+
+/* K1063: after the cache is emptied (a link or address change - which a
+ * forged deauthentication can force), an attacker's request "who has us?
+ * tell <gateway> at <attacker's MAC>", sent before and after, must not
+ * make the gateway's entry: the first packet to the gateway asks for it,
+ * and the real router's answer is learned. Before K1063 the claim made
+ * the entry, its sender kept it fresh, and the real answer was refused
+ * as the impostor. K30's rules still guard the entry once it is learned. */
+KTEST(arp_after_a_clear_the_real_gateway_wins_over_an_early_claim)
+{
+    arp_setup();
+    static const uint8_t attacker[ETH_ALEN] = { 0x02, 0, 0, 0x66, 0x66, 0x66 };
+    static const uint8_t router[ETH_ALEN] = { 0x02, 0, 0, 0x77, 0x77, 0x77 };
+    /* The claim, unasked, twice (its sender repeats it every second). */
+    arp_send_in(1, attacker, ARP_GATEWAY, ARP_ME);
+    bool not_made = arp_holds(ARP_GATEWAY, NULL);
+    arp_send_in(1, attacker, ARP_GATEWAY, ARP_ME);
+    /* An unasked REPLY makes nothing either. */
+    arp_send_in(2, attacker, ARP_GATEWAY, ARP_ME);
+    bool still_not = arp_holds(ARP_GATEWAY, NULL);
+    /* We ask (the first packet to the gateway does); the router answers. */
+    arp_answer_in(router, ARP_GATEWAY);
+    bool router_won = arp_holds(ARP_GATEWAY, router);
+    /* The attacker's next claims: the router's pair is fresh - refused. */
+    uint64_t refused = net_test_arp_refused();
+    arp_send_in(1, attacker, ARP_GATEWAY, ARP_ME);
+    arp_send_in(2, attacker, ARP_GATEWAY, ARP_ME);
+    bool kept = arp_holds(ARP_GATEWAY, router);
+    uint64_t refusals = net_test_arp_refused() - refused;
+    /* Later, not fresh: K30 asks the router, it answers, it stays. */
+    net_test_arp_age(&arp_dev, NET_ARP_FRESH_MS + 1000);
+    size_t sent = arp_sent_count;
+    arp_send_in(1, attacker, ARP_GATEWAY, ARP_GATEWAY);    /* a "gratuitous" claim */
+    bool challenged = arp_sent_count == sent + 1 && memcmp(arp_sent, router, ETH_ALEN) == 0;
+    arp_send_in(2, router, ARP_GATEWAY, ARP_ME);
+    net_test_arp_age(&arp_dev, 2000);
+    bool kept_again = arp_holds(ARP_GATEWAY, router);
+    net_test_arp_forget(&arp_dev);
+    KCHECK(not_made);
+    KCHECK(still_not);
+    KCHECK(router_won);
+    KCHECK(kept);
+    KCHECK_EQ(refusals, 2);
+    KCHECK(challenged);
+    KCHECK(kept_again);
 }

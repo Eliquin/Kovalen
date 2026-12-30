@@ -146,19 +146,22 @@ static void test_wifi(void)
     EXPECT(wifi_status((struct net_wifi_status *)KERNEL_ADDRESS), -EFAULT);
     EXPECT(wifi_status((struct net_wifi_status *)CODE), -EFAULT);
 
-    /* Reading is for everyone: the scan list, the saved names, the log. */
+    /* The state is anyone's, the names are not (K1064, the K109 rule:
+     * root and the person logged in - this test runs as another account):
+     * the status says the names are hidden, and the networks heard (they
+     * locate the machine), a scan and the saved networks are refused. */
+    EXPECT((s.flags & NET_WIFI_FLAG_NAMES_HIDDEN) != 0, 1);
+    EXPECT(s.ssid_len, 0);
+    EXPECT(s.ssid[0], 0);
+    EXPECT(s.bssid[0] | s.bssid[1] | s.bssid[2] | s.bssid[3] | s.bssid[4] | s.bssid[5], 0);
     static struct net_wifi_bss list[NET_WIFI_RESULTS_MAX + 2];
-    int n = wifi_results(list, NET_WIFI_RESULTS_MAX + 2);
-    EXPECT(n >= 3, 1);
-    EXPECT(wifi_results(NULL, 0), n);
-    EXPECT(wifi_results((struct net_wifi_bss *)KERNEL_ADDRESS, 1), -EFAULT);
-    for (int i = 0; i < n && i < NET_WIFI_RESULTS_MAX; i++) {
-        EXPECT(list[i].ssid[sizeof list[i].ssid - 1], 0);
-        EXPECT(list[i].ssid_len <= NET_WIFI_SSID_MAX, 1);
-    }
+    EXPECT(wifi_results(list, NET_WIFI_RESULTS_MAX + 2), -EPERM);
+    EXPECT(wifi_results(NULL, 0), -EPERM);
+    EXPECT(wifi_results((struct net_wifi_bss *)KERNEL_ADDRESS, 1), -EPERM);
+    EXPECT(wifi_scan(), -EPERM);
     struct net_wifi_known known[4];
-    EXPECT(wifi_known(known, 4) >= 0, 1);
-    EXPECT(wifi_known((struct net_wifi_known *)KERNEL_ADDRESS, 1), -EFAULT);
+    EXPECT(wifi_known(known, 4), -EPERM);
+    EXPECT(wifi_known((struct net_wifi_known *)KERNEL_ADDRESS, 1), -EPERM);
     /* The Wi-Fi log names this machine's MAC address and the networks it
      * joined: only for root and the person logged in, as changes are
      * (audit 2) - this test runs as some other account. (Its contents are
