@@ -23,6 +23,8 @@
 #   Lua              the notice at the end of src/lua.h (Lua's tarball
 #                    has no licence file; its readme.html points there)
 #   SQLite           the public-domain blessing at the top of sqlite3.c
+#   LibBF            the MIT notice at the top of libbf.c (its tarball has
+#                    no licence file; readme.txt says "MIT license")
 #   Mbed TLS         LICENSE in the release tarball (Apache-2.0, chosen
 #                    from its Apache/GPL dual licence)
 #   Mozilla's roots  the notice at the top of the PEM file itself (MPL-2.0;
@@ -62,7 +64,7 @@ SHIM_DIR="${SHIM_DIR:-shim}"
 FIRMWARE_DIR="${FIRMWARE_DIR:-firmware}"
 EXTERNAL_DIR="${EXTERNAL_DIR:-external}"
 LIMINE_VERSION="${LIMINE_VERSION:-$(sed -n 's/^LIMINE_VERSION := *//p' GNUmakefile)}"
-MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua}"
+MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua kcalc}"
 WHERE="/res/licenses"
 
 # A variable's value in a fetch script: NAME="value".
@@ -92,6 +94,8 @@ SQLITE_NUMBER="$(script_value fetch_sqlite.sh VERSION)"
 SQLITE_SHA="$(script_value fetch_sqlite.sh SHA256)"
 MBEDTLS_VERSION="$(script_value fetch_mbedtls.sh VERSION)"
 MBEDTLS_SHA="$(script_value fetch_mbedtls.sh SHA256)"
+LIBBF_VERSION="$(script_value fetch_libbf.sh VERSION)"
+LIBBF_SHA="$(script_value fetch_libbf.sh SHA256)"
 CACERTS_DATE="$(script_value fetch_cacerts.sh DATE)"
 CACERTS_SHA="$(script_value fetch_cacerts.sh SHA256)"
 # TinyCC: the commit Kovalen-apps' tcc/fetch_tcc.sh fetches.
@@ -116,6 +120,8 @@ need "$MUSL_TAR" "tools/fetch_musl.sh fetches it"
 need "$LUA_TAR" "tools/fetch_lua.sh fetches it"
 need "$ZLIB_TAR" "tools/fetch_zlib.sh fetches it"
 need "$SQLITE_TAR" "tools/fetch_sqlite.sh fetches it"
+LIBBF_TAR="$EXTERNAL_DIR/libbf-$LIBBF_VERSION.tar.gz"
+need "$LIBBF_TAR" "tools/fetch_libbf.sh fetches it"
 MBEDTLS_TAR="$EXTERNAL_DIR/mbedtls-$MBEDTLS_VERSION.tar.bz2"
 CACERTS_PEM="$EXTERNAL_DIR/cacert-$CACERTS_DATE.pem"
 need "$MBEDTLS_TAR" "tools/fetch_mbedtls.sh fetches it"
@@ -255,6 +261,15 @@ component zlib "zlib" "$ZLIB_VERSION" "zlib License" \
     "/bin/minigzip (zlib's own example program), built unchanged with musl" \
     "https://github.com/madler/zlib/releases/download/v$ZLIB_VERSION/zlib-$ZLIB_VERSION.tar.gz, SHA-256 $ZLIB_SHA (tools/fetch_zlib.sh)" \
     < "$work/zlib.in"
+# LibBF's notice: the opening comment of libbf.c, from its copyright line
+# to the end of the MIT text.
+tar -xzOf "$LIBBF_TAR" "libbf-$LIBBF_VERSION/libbf.c" |
+    sed -n '/^ \* Copyright (c) .* Fabrice Bellard/,/^ \*\//p' | sed '$d' |
+    sed 's/^ \* \{0,1\}//' > "$work/libbf.in"
+component libbf "LibBF" "$LIBBF_VERSION" "MIT" \
+    "/bin/kcalc (KCalculator): libbf.c and cutils.c, built with musl and two memory-leak fixes (tools/libbf/)" \
+    "https://bellard.org/libbf/libbf-$LIBBF_VERSION.tar.gz, SHA-256 $LIBBF_SHA (tools/fetch_libbf.sh); the text is the notice at the top of libbf.c" \
+    < "$work/libbf.in"
 # SQLite's blessing: sqliteInt.h's opening comment inside sqlite3.c, from
 # "The author disclaims" to its last "May you" line (only the first of
 # its many copies: every file of the amalgamation repeats it).

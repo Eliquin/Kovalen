@@ -252,9 +252,54 @@ $(MUSL_DIR)/bin/kui-lua: $(wildcard user/musl/kuilua/*.c user/musl/kuilua/*.h) \
                          $(LUA_DIR)/src/liblua.a $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@ (with the bridge and Lua $(LUA_VERSION))"
 	@mkdir -p $(dir $@)
-	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -idirafter $(abspath $(LUA_DIR)/src) \
+	@$(MUSL_CC) -O2 -Wl,--strip-debug -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -idirafter $(abspath $(LUA_DIR)/src) \
 	    -o $@ user/musl/kuilua/main.c user/musl/kuilua/binding.c \
 	    $(abspath $(LUA_DIR)/src/liblua.a) $(KOVALEN_MUSL_LIBS)
+
+# KCalculator (user/musl/kcalc, docs/KCALCULATOR.md): the scientific
+# calculator beside the Calculator, through the bridge, with LibBF
+# (Fabrice Bellard, MIT) for its numbers. LibBF's release tarball is
+# fetched by tools/fetch_libbf.sh (SHA-256 checked, never committed) and
+# unpacked into build/musl/libbf with our fixes (tools/libbf/*.patch: two
+# memory leaks our fuzzer found, offered upstream; PLAN.md K940). libbf.c
+# and cutils.c are built without -Werror (third-party code: its own
+# warnings are its own), everything of ours with it. The Basic view is
+# the Calculator's own engine, compiled from user/programs/calc. Linked
+# without debug sections (--strip-debug): boot files stay in RAM, and the
+# debug sections took 3.3 MB of the program's 4.7; its symbols stay, for
+# crash reports.
+LIBBF_VERSION := 2025-06-03
+LIBBF_TARBALL := external/libbf-$(LIBBF_VERSION).tar.gz
+LIBBF_DIR     := $(MUSL_DIR)/libbf
+$(LIBBF_TARBALL): tools/fetch_libbf.sh
+	tools/fetch_libbf.sh
+	@touch $@
+LIBBF_PATCHES := $(sort $(wildcard tools/libbf/*.patch))
+$(LIBBF_DIR)/.unpacked: $(LIBBF_TARBALL) $(LIBBF_PATCHES)
+	@echo "  LIBBF unpack $(LIBBF_VERSION), with $(words $(LIBBF_PATCHES)) fix(es) of ours"
+	@mkdir -p $(LIBBF_DIR)
+	@tar -xzf $(LIBBF_TARBALL) -C $(LIBBF_DIR) --strip-components=1
+	@for f in $(LIBBF_PATCHES); do patch -s -p1 -d $(LIBBF_DIR) < $$f || exit 1; done
+	@touch $@
+$(LIBBF_DIR)/%.o: $(LIBBF_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $(LIBBF_DIR)/$*.c (LibBF $(LIBBF_VERSION))"
+	@$(MUSL_CC) -O2 -std=gnu11 -w -c $(LIBBF_DIR)/$*.c -o $@
+KCALC_SOURCES := $(filter-out user/musl/kcalc/kcalc_font.c,$(wildcard user/musl/kcalc/*.c)) \
+                 user/programs/calc/engine.c user/programs/calc/number.c \
+                 user/programs/calc/display_font.c
+$(MUSL_DIR)/kcalc/kcalc_font.o: user/musl/kcalc/kcalc_font.c user/musl/kcalc/kcalc_font.h \
+                                $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $< (KCalculator's fonts)"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O1 -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+$(MUSL_DIR)/bin/kcalc: $(KCALC_SOURCES) $(wildcard user/musl/kcalc/*.h user/programs/calc/*.h) \
+                       $(MUSL_DIR)/kcalc/kcalc_font.o $(LIBBF_DIR)/libbf.o $(LIBBF_DIR)/cutils.o \
+                       $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@ (with the bridge and LibBF $(LIBBF_VERSION))"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O2 -Wl,--strip-debug -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -idirafter $(abspath $(LIBBF_DIR)) \
+	    -o $@ $(KCALC_SOURCES) $(MUSL_DIR)/kcalc/kcalc_font.o \
+	    $(LIBBF_DIR)/libbf.o $(LIBBF_DIR)/cutils.o $(KOVALEN_MUSL_LIBS)
 
 # minigzip, zlib 1.3.1's own small gzip (docs/MUSL.md section 8): the
 # release tarball (tools/fetch_zlib.sh, SHA-256 checked) unpacked into

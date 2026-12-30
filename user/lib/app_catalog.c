@@ -28,6 +28,8 @@ static const struct app_catalog_builtin builtins[] = {
       "(Super+Shift+S)", "snip", false, NULL, APP_CATEGORY_ACCESSORIES },
     { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
       "calc", false, NULL, APP_CATEGORY_OFFICE },
+    { "kcalc", "KCalculator", "A scientific calculator: functions, complex numbers, constants, "
+      "units, statistics, integrals and equations", "kcalc", false, NULL, APP_CATEGORY_OFFICE },
     { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",
       "terminal", true, NULL, APP_CATEGORY_SYSTEM },
     { "calendar", "Calendar", "Your events by month, week or day, with reminders",

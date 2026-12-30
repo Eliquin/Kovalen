@@ -35,6 +35,7 @@ PARTS = {
     "Lua": "Permission is hereby granted",
     "zlib": "This software is provided 'as-is'",
     "SQLite": "The author disclaims copyright",
+    "LibBF": "Permission is hereby granted",  # KCalculator's numbers
     "Mbed TLS": "Apache License",
     "LZ4": "Redistribution and use in source and binary forms",   # compressed memory (K851)
     "Mozilla's root certificates": "Mozilla Public License 2.0",
