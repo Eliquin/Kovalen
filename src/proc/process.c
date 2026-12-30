@@ -2065,7 +2065,14 @@ int process_set_agent_held(struct process *p, bool held)
     check_process(p);
     uint64_t flags = spin_lock_irqsave(&process_lock);
     int result = -ESRCH;
-    if (p->state == PROCESS_ALIVE) {
+    /* A hold only while its agent still reads PAUSED, decided under the
+     * process lock as spawn decides (audit 8 review): the pause walks the
+     * programs outside the agent's state lock, so a stop and a new start
+     * in between leave an ACTIVE agent whose program the walk would
+     * otherwise hold for ever (its resume answers "not paused"). */
+    if (held && p->state == PROCESS_ALIVE && !agent_paused(p->cred.agent))
+        result = -EALREADY;
+    else if (p->state == PROCESS_ALIVE) {
         __atomic_store_n(&p->agent_held, held, __ATOMIC_RELEASE);
         if (held) {
             list_for_each(node, &p->threads)

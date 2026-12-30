@@ -683,9 +683,16 @@ int account_change_password(const char *name, const char *old_password,
         return -EINVAL;
     if (!login_name_shape(name))
         return -EACCES;
+    /* Released: the old password is still checked first, so -EROFS keeps
+     * its meaning for the forced change at the login screen (session.c
+     * unsaved_change: "the old password was checked by then"). Answered
+     * before the check, it let any old password log root in (audit 8
+     * review). */
     int err = changes_refused();
-    if (err < 0)
-        return err;
+    if (err < 0) {
+        int checked = account_check_password(name, old_password, NULL);
+        return checked < 0 ? checked : err;
+    }
     int locked = vault_before_password_check(name, old_password);
     if (locked < 0)
         return locked == -EAGAIN ? -EAGAIN : -EACCES;

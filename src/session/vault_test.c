@@ -1139,6 +1139,9 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     KCHECK_EQ(account_set_password("ktvrelbob", "bob password 2"), -EROFS);
     KCHECK_EQ(account_create("ktvrelcarl", "carl password 1", NULL), -EROFS);
     KCHECK_EQ(account_change_password("ktvrelbob", "bob password 1", "bob password 3"), -EROFS);
+    /* -EROFS only once the old password was checked: the login screen's
+     * forced change logs in on it (session.c unsaved_change). */
+    KCHECK_EQ(account_change_password("ktvrelnone", "any old one", "bob password 3"), -EACCES);
     struct account_entry still;
     KCHECK(account_by_name("ktvrelbob", &still));
     KCHECK(!account_by_name("ktvrelcarl", &still));

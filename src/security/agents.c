@@ -153,7 +153,7 @@ static struct mutex    control_mutex = MUTEX_INIT(control_mutex, "agent control"
  * waiting for control_mutex, waited on the agent it was meant to stop.
  * The pause takes no lock an agent can hold: only this, agents_lock and
  * the process lock. */
-static struct mutex    pause_mutex = MUTEX_INIT(pause_mutex, "agent pause");
+static struct mutex    pause_mutex = MUTEX_INIT(pause_mutex, "agent pause"); /* pause, resume, stop (K991) */
 /* The thread that ends timed grants. */
 static struct wait_queue expiry_queue = WAIT_QUEUE_INIT(expiry_queue, "agent grants ending");
 static bool            expiry_started;
@@ -1657,7 +1657,7 @@ long agent_stop(uint32_t id, uint32_t by)
 {
     uint64_t up;
     int64_t when = clock_now(&up);
-    mutex_lock(&control_mutex);
+    mutex_lock(&pause_mutex);         /* never a lock an agent can hold (K991) */
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(id);
     if (a != NULL) {
@@ -1673,7 +1673,7 @@ long agent_stop(uint32_t id, uint32_t by)
         strlcpy(name, a->name, sizeof name);
     spin_unlock_irqrestore(&agents_lock, flags);
     if (a == NULL) {
-        mutex_unlock(&control_mutex);
+        mutex_unlock(&pause_mutex);
         return -ESRCH;
     }
     /* Ended whatever they are doing, suspended ones included (a kill
@@ -1687,7 +1687,7 @@ long agent_stop(uint32_t id, uint32_t by)
         record_locked(a, AGENT_RECORD_STOPPED, AGENT_RIGHT_CONTROL, (int32_t)0, 0, current_pid(),
                       by, count, "its programs ended", when, up);
     spin_unlock_irqrestore(&agents_lock, flags);
-    mutex_unlock(&control_mutex);
+    mutex_unlock(&pause_mutex);
     security_service_kick();
     security_event(SECURITY_EVENT_AGENT, by, current_pid(), name, "stopped: %s ended", count);
     return (long)n;

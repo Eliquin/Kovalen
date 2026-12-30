@@ -879,6 +879,10 @@ KTEST(agent_pause_holds_against_sched_resume)
         /* The person's resume does. */
         KCHECK_EQ(agent_set_paused(id, false, UID_ROOT), 0);
         KCHECK(!process_is_suspended(one));
+        /* A pause's walk that comes late (the agent stopped and started
+         * again meanwhile) holds nothing once it isn't paused. */
+        KCHECK_EQ(process_set_agent_held(one, true), -EALREADY);
+        KCHECK(!process_is_suspended(one));
         before = process_cpu_time_ns(one);
         thread_sleep_ms(300);
         KCHECK(process_cpu_time_ns(one) - before > 20ull * 1000 * 1000);
@@ -1077,6 +1081,14 @@ static int stall_pause(void *argument)
     return 0;
 }
 
+static int stall_stop(void *argument)
+{
+    struct stall *s = argument;
+    s->result = (int)agent_stop(s->id, UID_ROOT);
+    __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static bool done_within(struct stall *s, uint64_t ms)
 {
     for (uint64_t i = 0; i < ms / 10 && !__atomic_load_n(&s->done, __ATOMIC_ACQUIRE); i++)
@@ -1098,16 +1110,23 @@ KTEST(agent_pause_never_waits_on_a_lock_the_agent_holds)
                                   NULL, id, &one), 0);
     if (one != NULL && g > 0) {
         struct stall revoke = { id, (uint32_t)g, 1, false }, pause = { id, 0, 1, false };
+        struct stall stop = { id, 0, -1, false };
         mutex_lock(&one->agent_map_lock);          /* the agent, in a slow file map */
         struct thread *r = thread_create("kt-stall-revoke", stall_revoke, &revoke);
-        struct thread *p = NULL;
-        bool paused = false;
+        struct thread *p = NULL, *s = NULL;
+        bool paused = false, held = false, stopped = false;
         if (r != NULL) {
             thread_sleep_ms(200);                   /* the closing waits on the lock */
             p = thread_create("kt-stall-pause", stall_pause, &pause);
             paused = p != NULL && done_within(&pause, 3000);
+            held = process_is_suspended(one);
+            /* The stop neither (audit 8 review: it took control_mutex). */
+            s = thread_create("kt-stall-stop", stall_stop, &stop);
+            stopped = s != NULL && done_within(&stop, 3000);
         }
         mutex_unlock(&one->agent_map_lock);
+        if (s != NULL)
+            thread_join(s);
         if (r != NULL)
             thread_join(r);
         if (p != NULL)
@@ -1115,8 +1134,10 @@ KTEST(agent_pause_never_waits_on_a_lock_the_agent_holds)
         KCHECK(r != NULL && p != NULL);
         KCHECK(paused);                             /* while the revocation still waited */
         KCHECK_EQ(pause.result, 0);
+        KCHECK(held);
+        KCHECK(stopped);
+        KCHECK_EQ(stop.result, 1);                  /* its one program */
         KCHECK_EQ(revoke.result, 0);
-        KCHECK(process_is_suspended(one));
     }
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     if (one != NULL) {
