@@ -18,6 +18,9 @@
 #include "consts.h"
 #include "selftest.h"
 #include "clipboard.h"
+#include "settings.h"
+#include <errno.h>
+#include <stdio.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,7 +45,7 @@
 #define GOLDEN_SCI_WIDE_HC         0xb09ce146d6e4ea21ull
 #define GOLDEN_SCI_ERROR           0x452d9ed759fc1bffull
 #define GOLDEN_SCI_CONSTANTS       0x8efb8d4474ebee97ull
-#define GOLDEN_SCI_MENU            0x3b2dfb5498a0d4f5ull
+#define GOLDEN_SCI_MENU            0x08fa35a60925e82aull
 #define GOLDEN_SCI_FORMAT          0x138e4951aa0d5410ull
 #define GOLDEN_SCI_OTHER           0xe7bb4833803cededull
 #define GOLDEN_SCI_VARIABLES       0x4122700e2bb2bd03ull
@@ -670,6 +673,76 @@ static void test_window(void)
     kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
                                           .msg = MSG_CLEAR_HISTORY }, NULL);
     CHECK(a.sci.history_count == 0 && a.basic.calc.history_count == 0);
+
+    /* K946: the menu's switch, then keep.c's file in a folder of the
+     * test's own: a round trip, removal, and files that are refused */
+    CHECK(!a.keep);                                 /* off until turned on */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_KEEP }, NULL);
+    CHECK(a.keep && a.keep_timer == 0);             /* the selftest never saves */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_MORE },
+              NULL);
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "Keep history after closing") != NULL);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_LAYER },
+              NULL);
+    a.keep_folder = "/tmp";
+    static const char kept[] = "/tmp/" KC_KEEP_FILE;
+    remove(kept);
+    CHECK(kc_keep_load(&a) == 0 && a.sci.history_count == 0);  /* none: fine */
+    static const enum sci_key six[] = { SK_AC, SK_2, SK_MUL, SK_3, SK_EQUALS };
+    for (size_t i = 0; i < sizeof six / sizeof six[0]; i++)
+        sci_press(&a.sci, six[i]);
+    basic_press(&a, CALC_KEY_7);
+    basic_press(&a, CALC_KEY_EQUALS);
+    CHECK(a.sci.history_count == 2);
+    CHECK(kc_keep_save(&a) == 0);
+    sci_clear_history(&a.sci);
+    CHECK(kc_keep_load(&a) == 0 && a.sci.history_count == 2 && a.sci.history[0].basic &&
+          strcmp(a.sci.history[1].expression, "2*3") == 0 &&
+          strcmp(a.sci.history[1].result, "6") == 0);
+    CHECK(kc_keep_forget(&a) == 0 && kc_keep_forget(&a) == 0);
+    FILE *f = fopen(kept, "rb");
+    CHECK(f == NULL);
+    if (f != NULL)
+        fclose(f);
+    /* not ours: refused, the history as it was; too long: refused */
+    f = fopen(kept, "wb");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fputs("a file of someone else's\nS\t0\t1\t1\t1\n", f);
+        fclose(f);
+    }
+    CHECK(kc_keep_load(&a) == -EINVAL && a.sci.history_count == 2);
+    f = fopen(kept, "wb");
+    if (f != NULL) {
+        static char big[SCI_HISTORY_FILE_MAX + 1];
+        memset(big, '#', sizeof big);
+        CHECK(fwrite(big, 1, sizeof big, f) == sizeof big);
+        fclose(f);
+    }
+    CHECK(kc_keep_load(&a) == -EFBIG && a.sci.history_count == 2);
+    CHECK(kc_keep_forget(&a) == 0);                 /* /tmp left as found */
+    a.keep_folder = SETTINGS_FOLDER;
+    /* the kept expressions: what doesn't read is passed over */
+    sci_press(&a.sci, SK_AC);
+    CHECK(strcmp(a.basic.calc.display, "8") == 0);  /* 7 "=" repeats the +1 */
+    kc_keep_state_load(&a, "@@@", "nan", "1 + 1 =");
+    CHECK(a.sci.expr.count == 0 && strcmp(a.basic.calc.display, "8") == 0);
+    kc_keep_state_load(&a, "sin(30)+1", "12.5", "10 + 2.5 =\x01");
+    CHECK(a.sci.expr.count > 0 && a.sci.expr.cursor == a.sci.expr.count);
+    CHECK(strcmp(a.basic.calc.display, "12.5") == 0 && a.basic.calc.expression[0] == '\0');
+    kc_keep_state_load(&a, NULL, "1e400", NULL);
+    kc_keep_state_load(&a, NULL, "3abc", NULL);
+    CHECK(strcmp(a.basic.calc.display, "12.5") == 0);
+    uint64_t h = kc_keep_state_hash(&a);
+    sci_press(&a.sci, SK_1);
+    CHECK(kc_keep_state_hash(&a) != h);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_KEEP }, NULL);
+    CHECK(!a.keep);
 
     kui_app_destroy(app);
     kc_app_end(&a);

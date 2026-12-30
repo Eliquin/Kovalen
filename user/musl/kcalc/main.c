@@ -57,7 +57,8 @@ int main(int argc, char **argv)
         .setup = setup,
     };
     int r = kui_run_app(&def);
-    kc_prefs_save(&state);
+    state.kept_state = 0;               /* the expressions saved once more */
+    kc_keep_now(&state);                /* saves the settings too */
     kc_app_end(&state);
     kc_math_end();
     if (r < 0) {

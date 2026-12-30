@@ -12,7 +12,8 @@
  *   sci.c      the Scientific view's machine (keys, modes, memory)
  *   stat.c     STAT: the statistics and regressions, 256-bit
  *   table.c    TABLE: f(X) from a start to an end by a step
- *   history.c  the one history both views share (and its file)
+ *   history.c  the one history both views share (and its file's form)
+ *   keep.c     the history and expressions kept across restarts
  *   look.c     colours, signs and labels both views draw
  *   basic.c    the Basic view: today's Calculator (its engine is
  *              user/programs/calc/engine.c, compiled in)
@@ -52,6 +53,7 @@ enum kc_layer {
 enum {
     MSG_KEYS = 1,                   /* typing no element used               */
     MSG_FLASH_END,
+    MSG_KEEP_SAVE,                      /* keep.c's debounced save          */
     MSG_VIEW_OPEN,                  /* the drop-down                        */
     MSG_HISTORY_BUTTON,
     MSG_MORE,                       /* ⋯                                     */
@@ -92,7 +94,7 @@ enum kc_pick {
     PICK_ANGLE = 10,                /* + enum kc_angle                      */
     PICK_COMPLEX = 20,
     PICK_FORMAT, PICK_WORD_MENU, PICK_COPY, PICK_PASTE,
-    PICK_CLEAR_VARIABLES, PICK_CLEAR_HISTORY, PICK_ABOUT,
+    PICK_CLEAR_VARIABLES, PICK_CLEAR_HISTORY, PICK_ABOUT, PICK_KEEP,
     PICK_WORD = 40,                 /* + bits / 8 (1, 2, 4, 8)              */
     PICK_MARK = 60,                 /* 0 °, 1 ʳ, 2 ᵍ (→DRG)                 */
     PICK_STORE = 70,                /* 0 X, 1 Y, 2 M                        */
@@ -135,7 +137,14 @@ struct kc_app {
     int flash;                      /* a typed key shown pressed: MSG_ id   */
     int flash_timer;
     bool standalone;                /* no desktop: our own close button     */
-    bool selftest;                  /* nothing is saved                     */
+    bool selftest;                  /* nothing is saved (but keep.c's own
+                                       round trip, in keep_folder)          */
+    /* K946: the history and the expressions kept after closing (keep.c) */
+    bool keep;                      /* "Keep history after closing"         */
+    const char *keep_folder;        /* SETTINGS_FOLDER; the selftest's own  */
+    int keep_timer;                 /* a save soon (debounced)              */
+    uint32_t kept_generation;       /* the history as last saved            */
+    uint64_t kept_state;            /* a hash of the expressions saved      */
     const char *about;              /* the About text, when it is shown     */
 };
 
@@ -148,6 +157,21 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user);
 /* The remembered settings (domain "kcalc"): the view, the modes, the
  * format, X, Y, M and Ans. */
 void kc_prefs_load(struct kc_app *a);
+/* keep.c (K946): the history's file, KC_KEEP_FILE in a->keep_folder.
+ * Load: 0 (also when there is none), or -errno and the history unchanged
+ * (-EFBIG, -EINVAL for a file that is not ours). Save: written whole, in one
+ * step (file_save_atomic). Forget: the file removed (none is fine). */
+#define KC_KEEP_FILE  "kcalc-history.txt"
+#define KC_KEEP_MS    1500              /* a save this long after a change */
+int kc_keep_load(struct kc_app *a);
+int kc_keep_save(const struct kc_app *a);
+int kc_keep_forget(const struct kc_app *a);
+/* app.c: keep everything due now; the kept expressions read back (each
+ * checked); the hash that tells them changed */
+void     kc_keep_now(struct kc_app *a);
+void     kc_keep_state_load(struct kc_app *a, const char *expression, const char *basic_value,
+                            const char *basic_line);
+uint64_t kc_keep_state_hash(const struct kc_app *a);
 void kc_prefs_save(const struct kc_app *a);
 /* How X, Y, M and Ans are kept: kc_variable_text writes the plain 40-digit
  * text; kc_variable_from_text reads it back, refusing anything but a

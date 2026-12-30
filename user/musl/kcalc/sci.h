@@ -194,6 +194,23 @@ void sci_history_add_basic(struct sci *s, const char *expression, double value,
                            const char *result);
 void sci_recall(struct sci *s, int index);
 void sci_clear_history(struct sci *s);
+/* The history's file (K946; app.c keeps it in the person's own settings
+ * folder while "Keep history after closing" is on). To text: comments, the
+ * magic line, then one line per entry ("S|B <tab> approx <tab> expression
+ * <tab> result <tab> value"); 0 when cap is too small (never a cut file;
+ * SCI_HISTORY_FILE_MAX always does). From text: the entries replace the
+ * history; a damaged line is passed over, every value is checked (the
+ * expression must read, the value must be a plain number, the text UTF-8
+ * without control characters), at most SCI_HISTORY_MAX; the lines taken,
+ * or -1 (and nothing changes) for text over SCI_HISTORY_FILE_MAX or
+ * without the magic line. */
+#define SCI_HISTORY_MAGIC    "kcalc-history 1"
+#define SCI_HISTORY_FILE_MAX (128 * 1024)
+size_t sci_history_to_text(const struct sci *s, char *out, size_t cap);
+int    sci_history_from_text(struct sci *s, const char *text, size_t length);
+/* Is text a plain number and nothing else (digits, point, EXP, signs, i)? */
+bool   sci_plain_number(const char *text);
+
 /* Can the Basic view take entry e (a real number its engine holds)? NULL,
  * or the reason in words; *value is the number when it can. */
 const char *sci_history_basic_refusal(const struct sci_history_entry *e, double *value);

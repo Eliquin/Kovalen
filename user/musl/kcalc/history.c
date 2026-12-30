@@ -149,3 +149,166 @@ void sci_clear_history(struct sci *s)
     s->history_count = 0;
     s->history_generation++;
 }
+
+/* ------------------------------------------------- the file (K946) -- */
+
+/* Is text a number and nothing else, in the plain form Copy writes
+ * ("-1.5E-7", "2+3i", "0.3")? Digits, the point, EXP, signs, i and
+ * brackets only: never a variable, a function or a constant, so a file
+ * someone edited can't make KCalculator compute anything at start. */
+bool sci_plain_number(const char *text)
+{
+    if (text == NULL || text[0] == '\0' || strlen(text) >= KC_NUM_TEXT_MAX)
+        return false;
+    struct kc_expr e;
+    size_t bad = 0;
+    if (!kc_expr_from_text(&e, text, strlen(text), &bad) || e.count == 0)
+        return false;
+    for (int i = 0; i < e.count; i++) {
+        enum kc_tok k = e.tok[i].kind;
+        if (!(kc_tok_class(k) == TC_DIGIT || kc_tok_class(k) == TC_NUMBER_PART ||
+              k == T_ADD || k == T_SUB || k == T_MUL || k == T_I || k == T_NEG ||
+              k == T_OPEN || k == T_CLOSE))
+            return false;
+    }
+    return true;
+}
+
+/* Text a line may hold: UTF-8 without control characters (no tab, no
+ * line break: the file's separators), shorter than cap. */
+static bool clean_text(const char *p, size_t n, size_t cap)
+{
+    if (n >= cap)
+        return false;
+    for (size_t i = 0; i < n;) {
+        unsigned char c = (unsigned char)p[i];
+        if (c < 0x20 || c == 0x7F)
+            return false;
+        size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                   : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (len == 0 || i + len > n)
+            return false;
+        uint32_t cp = len == 1 ? c : len == 2 ? (c & 0x1Fu) : len == 3 ? (c & 0x0Fu) : (c & 0x07u);
+        for (size_t k = 1; k < len; k++) {
+            unsigned char d = (unsigned char)p[i + k];
+            if ((d & 0xC0) != 0x80)
+                return false;
+            cp = cp << 6 | (d & 0x3Fu);
+        }
+        /* no overlong forms, no surrogates, nothing past U+10FFFF */
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF || (cp >= 0x80 && cp < 0xA0))
+            return false;
+        i += len;
+    }
+    return true;
+}
+
+static const char history_header[] =
+    "# KCalculator's history, newest first (kept while \"Keep history after closing\"\n"
+    "# is on; Clear history or turning it off removes this file).\n"
+    SCI_HISTORY_MAGIC "\n";
+
+size_t sci_history_to_text(const struct sci *s, char *out, size_t cap)
+{
+    size_t used = 0;
+    int w = snprintf(out, cap, "%s", history_header);
+    if (w < 0 || (size_t)w >= cap)
+        return 0;
+    used = (size_t)w;
+    for (int i = 0; i < s->history_count; i++) {
+        const struct sci_history_entry *e = &s->history[i];
+        /* a line that wouldn't read back as it is is left out, not bent */
+        if (!clean_text(e->expression, strlen(e->expression), SCI_HIST_TEXT) ||
+            !clean_text(e->result, strlen(e->result), KC_NUM_TEXT_MAX) ||
+            !clean_text(e->value, strlen(e->value), KC_NUM_TEXT_MAX))
+            continue;
+        w = snprintf(out + used, cap - used, "%c\t%d\t%s\t%s\t%s\n", e->basic ? 'B' : 'S',
+                     e->approximate ? 1 : 0, e->expression, e->result, e->value);
+        if (w < 0 || (size_t)w >= cap - used)
+            return 0;                   /* too small: never a cut file */
+        used += (size_t)w;
+    }
+    return used;
+}
+
+/* One line of the file into e; false if anything in it is wrong. */
+static bool read_line(const char *p, size_t n, struct sci_history_entry *e)
+{
+    const char *field[5];
+    size_t len[5];
+    int count = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= n; i++) {
+        if (i == n || p[i] == '\t') {
+            if (count == 5)
+                return false;           /* more fields than a line has */
+            field[count] = p + start;
+            len[count] = i - start;
+            count++;
+            start = i + 1;
+        }
+    }
+    if (count != 5 || len[0] != 1 || (field[0][0] != 'S' && field[0][0] != 'B') ||
+        len[1] != 1 || (field[1][0] != '0' && field[1][0] != '1'))
+        return false;
+    memset(e, 0, sizeof *e);
+    e->basic = field[0][0] == 'B';
+    e->approximate = field[1][0] == '1';
+    if (!clean_text(field[2], len[2], e->basic ? 256 : SCI_HIST_TEXT) || len[2] == 0 ||
+        !clean_text(field[3], len[3], KC_NUM_TEXT_MAX) || len[3] == 0 ||
+        !clean_text(field[4], len[4], KC_NUM_TEXT_MAX))
+        return false;
+    memcpy(e->expression, field[2], len[2]);
+    memcpy(e->result, field[3], len[3]);
+    memcpy(e->value, field[4], len[4]);
+    if (e->basic) {
+        double v = 0;
+        if (e->approximate || !plain_double(e->value, &v))
+            return false;
+        memcpy(e->shown, e->expression, len[2]);
+        return true;
+    }
+    /* Scientific: the expression must read; what was shown is made from
+     * it again (not taken from the file), and the value is a number */
+    struct kc_expr ex;
+    size_t bad = 0;
+    if (!kc_expr_from_text(&ex, e->expression, len[2], &bad) || ex.count == 0)
+        return false;
+    kc_expr_text(&ex, false, e->shown, sizeof e->shown, NULL);
+    return e->value[0] == '\0' || sci_plain_number(e->value);
+}
+
+int sci_history_from_text(struct sci *s, const char *text, size_t length)
+{
+    if (text == NULL || length > SCI_HISTORY_FILE_MAX)
+        return -1;
+    static struct sci_history_entry taken[SCI_HISTORY_MAX];
+    int count = 0;
+    bool header = false;
+    size_t i = 0;
+    while (i < length && count < SCI_HISTORY_MAX) {
+        size_t end = i;
+        while (end < length && text[end] != '\n')
+            end++;
+        size_t n = end - i;
+        const char *line = text + i;
+        i = end + 1;
+        if (n == 0 || line[0] == '#')
+            continue;
+        if (!header) {
+            if (n != sizeof SCI_HISTORY_MAGIC - 1 || memcmp(line, SCI_HISTORY_MAGIC, n) != 0)
+                return -1;              /* not our file, or another version */
+            header = true;
+            continue;
+        }
+        if (read_line(line, n, &taken[count]))
+            count++;                    /* a damaged line is passed over */
+    }
+    if (!header)
+        return -1;
+    memcpy(s->history, taken, (size_t)count * sizeof taken[0]);
+    s->history_count = count;
+    s->history_generation++;
+    return count;
+}

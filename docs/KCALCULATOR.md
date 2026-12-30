@@ -16,8 +16,30 @@ switched by the drop-down in its header:
 The view, the angle unit, complex results, the number format, the word
 size, the History panel's state and the variables X, Y, M and Ans are
 kept in the `kcalc` settings (Settings' store, docs/SETTINGS.md) and come
-back at the next start. The expression and the history are not kept
-(K946).
+back at the next start.
+
+The history and the expressions being worked on are kept too, but only
+while **Keep history after closing** is on (the ⋯ menu, off until the
+person turns it on: a history may hold what they don't want kept). Then:
+
+- the history is the file /config/kcalc-history.txt, in the person's own
+  settings folder, which no other account reads. It is written whole in
+  one step (file_save_atomic: after a power cut it is the old file or the
+  new one, docs/SAFE_SAVING.md), 1.5 s after a change (one save for a
+  burst of keys) and at closing;
+- the Scientific expression and the Basic view's number with its line go
+  in the `kcalc` settings ([state]);
+- Clear history removes the file at once; turning the switch off removes
+  the file and the kept expressions at once.
+
+The file is read as hostile (keep.c, history.c): at most 128 KiB, a
+magic line with its version ("kcalc-history 1", a file without it is
+left alone and not loaded), at most 40 lines, each with its five fields
+checked: UTF-8 with no control characters, the expression must read, a
+value must be a plain number (a Basic one a finite double), and what was
+shown is made again from the expression, not taken from the file. A
+damaged line is passed over. Nothing in the file is worked out at start:
+a result shown is the text that was saved.
 
 ## One history
 
@@ -188,7 +210,9 @@ from the menu.
 
 - `kcalc --selftest` (user/musl/kcalc/selftest.c): the Scientific machine
   key by key and the whole window headless, both views, pressed as a
-  person and as an agent, the pop-ups, the shared history, and 30
+  person and as an agent, the pop-ups, the shared history, the kept
+  history's file (a round trip in /tmp, removed after; a file not ours and
+  one too long refused) and the kept expressions, and 30
   reference pictures (Basic, its history panel with Scientific lines,
   and Scientific; dark, light and high contrast; portrait and landscape;
   SHIFT on; the error, the constants, the menu, the number format, OTHER,
@@ -204,10 +228,14 @@ from the menu.
   data on a known curve, to 20 digits, and every refusal by its words;
   TABLE: row counts (0 to 1 by 0.1, downwards, 200 exactly), each limit
   and refusal, a refused row inside a table, the work budget, the
-  clipboard's text and the fields' bounds.
+  clipboard's text and the fields' bounds; the history file: a round
+  trip, a cut file never written, and hostile files (no magic line,
+  another version, too long, 23 kinds of damaged line, more than 40
+  lines, the shown text never taken).
 - tools/fuzz/kcalc: the reader, the editor, the evaluator and the
-  formatter with hostile text and key sequences (`make fuzz-kcalc`;
-  `fuzz-kcalc-quick` is part of `make test`).
+  formatter with hostile text and key sequences, and the history file
+  (every line taken writes back the same), TABLE's fields and STAT's
+  data (`make fuzz-kcalc`; `fuzz-kcalc-quick` is part of `make test`).
 
 ## LibBF
 
@@ -226,5 +254,4 @@ parser made.
 
 ## What it doesn't do yet
 
-Matrices (MTRX, K947), a history kept across
-restarts (K946).
+Matrices (MTRX, K947).

@@ -487,6 +487,131 @@ static void test_table(void)
     sci_end(s);
 }
 
+/* K946: the history's file form - a round trip, then hostile files:
+ * nothing in one may crash, be taken unchecked, or replace the history
+ * when it isn't ours. */
+static struct sci hist_a, hist_b;
+static char hist_text[SCI_HISTORY_FILE_MAX + 64];
+
+static void hist_expect(bool ok, const char *what)
+{
+    if (!ok) {
+        printf("kcalc engine FAILED: history file: %s\n", what);
+        failures++;
+    }
+}
+
+static int hist_load(const char *body)
+{
+    int n = snprintf(hist_text, sizeof hist_text, "%s\n%s", SCI_HISTORY_MAGIC, body);
+    return sci_history_from_text(&hist_b, hist_text, (size_t)n);
+}
+
+static void test_history_file(void)
+{
+    struct sci *a = &hist_a, *b = &hist_b;
+    sci_init(a);
+    sci_init(b);
+    static const enum sci_key sum[] = { SK_2, SK_ADD, SK_3, SK_EQUALS };
+    for (size_t i = 0; i < sizeof sum / sizeof sum[0]; i++)
+        sci_press(a, sum[i]);
+    sci_history_add_basic(a, "1 \xC3\xB7 3 =", 1.0 / 3.0, "0.3333333333333333");
+    static const enum sci_key root[] = { SK_AC, SK_SQRT, SK_OPEN, SK_SUB, SK_4, SK_CLOSE,
+                                         SK_EQUALS };
+    sci_set_complex(a, true);
+    for (size_t i = 0; i < sizeof root / sizeof root[0]; i++)
+        sci_press(a, root[i]);
+    hist_expect(a->history_count == 3, "the three lines weren't made");
+    size_t n = sci_history_to_text(a, hist_text, sizeof hist_text);
+    hist_expect(n > 0 && strstr(hist_text, SCI_HISTORY_MAGIC "\n") != NULL, "not written");
+    hist_expect(sci_history_from_text(b, hist_text, n) == 3, "the round trip lost lines");
+    for (int i = 0; i < 3 && b->history_count == 3; i++) {
+        const struct sci_history_entry *x = &a->history[i], *y = &b->history[i];
+        hist_expect(x->basic == y->basic && x->approximate == y->approximate &&
+                    strcmp(x->expression, y->expression) == 0 &&
+                    strcmp(x->shown, y->shown) == 0 && strcmp(x->result, y->result) == 0 &&
+                    strcmp(x->value, y->value) == 0, "a line came back different");
+    }
+    hist_expect(b->history[0].value[0] != '\0' && sci_history_basic_refusal(&b->history[0], NULL),
+                "the complex line isn't refused in Basic after the round trip");
+    /* too small to hold it: nothing, never a cut file */
+    hist_expect(sci_history_to_text(a, hist_text, n - 1) == 0, "a cut file was written");
+    hist_expect(sci_history_to_text(a, hist_text, 10) == 0, "a cut header was written");
+
+    /* not ours, another version, too long: refused, the history unchanged */
+    uint32_t generation = b->history_generation;
+    hist_expect(sci_history_from_text(b, "S\t0\t1+1\t2\t2\n", 12) == -1, "no magic line taken");
+    hist_expect(sci_history_from_text(b, "kcalc-history 2\nS\t0\t1\t1\t1\n", 27) == -1,
+                "another version taken");
+    hist_expect(sci_history_from_text(b, hist_text, SCI_HISTORY_FILE_MAX + 1) == -1,
+                "an over-long file taken");
+    hist_expect(sci_history_from_text(b, NULL, 0) == -1, "NULL taken");
+    hist_expect(sci_history_from_text(b, "# only a comment\n", 17) == -1 &&
+                sci_history_from_text(b, "", 0) == -1, "a file without the magic line taken");
+    hist_expect(b->history_count == 3 && b->history_generation == generation,
+                "a refused file changed the history");
+
+    /* damaged lines are passed over, good ones around them taken */
+    static const char *const bad[] = {
+        "S\t0\t1+1\t2",                         /* four fields */
+        "S\t0\t1+1\t2\t2\tmore",                /* six */
+        "X\t0\t1+1\t2\t2",                      /* not S or B */
+        "S\t2\t1+1\t2\t2",                      /* approx not 0/1 */
+        "SS\t0\t1+1\t2\t2",
+        "S\t0\t\t2\t2",                         /* no expression */
+        "S\t0\t1+1\t\t2",                       /* no result */
+        "S\t0\t1\x01+1\t2\t2",                  /* a control character */
+        "S\t0\t1+1\t2\x7F\t2",
+        "S\t0\t1+1\t\xC0\xB2\t2",               /* overlong UTF-8 */
+        "S\t0\t1+1\t\xED\xA0\x80\t2",           /* a surrogate */
+        "S\t0\t1+1\t\xE2\x82\t2",               /* cut UTF-8 */
+        "S\t0\t1+1\t\xF4\x90\x80\x80\t2",       /* past U+10FFFF */
+        "S\t0\t@@@\t2\t2",                      /* doesn't read */
+        "S\t0\t1+1\t2\tX+1",                    /* the value not a number */
+        "S\t0\t1+1\t2\tsin(1)",
+        "S\t0\t1+1\t2\tpi",
+        "B\t0\t1 + 1 =\t2\tnan",                /* Basic: not a finite double */
+        "B\t0\t1 + 1 =\t2\tinf",
+        "B\t0\t1 + 1 =\t2\t0x10",
+        "B\t0\t1 + 1 =\t2\t1e999",
+        "B\t1\t1 + 1 =\t2\t2",                  /* Basic is never approximate */
+        "B\t0\t1 + 1 =\t2\t",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char body[256];
+        snprintf(body, sizeof body, "# a comment\nS\t0\t3*3\t9\t9\n%s\nB\t0\t4 + 4 =\t8\t8\n",
+                 bad[i]);
+        if (hist_load(body) != 2) {
+            printf("kcalc engine FAILED: history file: damaged line %zu taken\n", i);
+            failures++;
+        }
+    }
+    /* what was shown is made again from the expression, not taken */
+    hist_expect(hist_load("S\t0\t2*3\tsix\t6\n") == 1 &&
+                strstr(b->history[0].shown, "six") == NULL &&
+                strstr(b->history[0].shown, "2") != NULL, "the shown text was taken from the file");
+    /* at most SCI_HISTORY_MAX lines */
+    size_t used = (size_t)snprintf(hist_text, sizeof hist_text, "%s\n", SCI_HISTORY_MAGIC);
+    for (int i = 0; i < 100; i++)
+        used += (size_t)snprintf(hist_text + used, sizeof hist_text - used,
+                                 "S\t0\t%d\t%d\t%d\n", i, i, i);
+    hist_expect(sci_history_from_text(b, hist_text, used) == SCI_HISTORY_MAX &&
+                b->history_count == SCI_HISTORY_MAX, "more than the most lines taken");
+    /* an empty history, CR line ends, no newline at the end */
+    hist_expect(sci_history_from_text(b, SCI_HISTORY_MAGIC, sizeof SCI_HISTORY_MAGIC - 1) == 0 &&
+                b->history_count == 0, "an empty history wasn't empty");
+    hist_expect(hist_load("S\t0\t1+1\t2\t2\r\n") == 0, "a CR line end taken as text");
+    hist_expect(hist_load("S\t0\t1+1\t2\t2") == 1, "a last line without a newline lost");
+
+    hist_expect(sci_plain_number("-1.5E-7") && sci_plain_number("2+3i") &&
+                sci_plain_number("0.3") && sci_plain_number("-2i"), "a plain number refused");
+    hist_expect(!sci_plain_number("X") && !sci_plain_number("sin(1)") && !sci_plain_number("pi") &&
+                !sci_plain_number("") && !sci_plain_number(NULL) && !sci_plain_number("Ans+1"),
+                "something else taken as a plain number");
+    sci_end(a);
+    sci_end(b);
+}
+
 int main(void)
 {
     kc_math_init();
@@ -499,8 +624,9 @@ int main(void)
     test_editor();
     test_stat();
     test_table();
+    test_history_file();
     kc_env_free(&env);
     kc_math_end();
-    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 4, failures);
+    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 5, failures);
     return failures == 0 ? 0 : 1;
 }

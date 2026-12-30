@@ -49,6 +49,7 @@ void kc_app_init(struct kc_app *a, bool standalone, bool selftest)
     a->standalone = standalone;
     a->selftest = selftest;
     a->flash = -1;
+    a->keep_folder = SETTINGS_FOLDER;
 }
 
 void kc_app_end(struct kc_app *a)
@@ -114,7 +115,60 @@ void kc_prefs_load(struct kc_app *a)
     load_variable(a, st, "Y", &s->env.y);
     load_variable(a, st, "M", &s->env.mem);
     load_variable(a, st, "Ans", &s->env.ans);
+    a->keep = settings_get_bool(st, "history", "keep", false);
+    if (a->keep) {
+        kc_keep_state_load(a, settings_get_string(st, "state", "expression", NULL),
+                           settings_get_string(st, "state", "basic_value", NULL),
+                           settings_get_string(st, "state", "basic_line", NULL));
+        /* a line recalled from Scientific: drawn in KCalculator's font */
+        a->basic.line_from_sci = settings_get_bool(st, "state", "basic_line_sci", false);
+        int err = kc_keep_load(a);
+        if (err < 0)
+            printf("kcalc: the kept history can't be read (%s); it starts empty, and the "
+                   "file is replaced at the next save\n", error_name(err));
+    }
     settings_close(st);
+    a->kept_generation = a->sci.history_generation;
+    a->kept_state = kc_keep_state_hash(a);
+}
+
+/* The expressions kept (K946), from the settings: each checked, and one
+ * that doesn't read is passed over (the view starts empty). */
+void kc_keep_state_load(struct kc_app *a, const char *expression, const char *basic_value,
+                        const char *basic_line)
+{
+    struct kc_expr e;
+    size_t bad = 0;
+    if (expression != NULL && expression[0] != '\0' && strlen(expression) < SCI_HIST_TEXT &&
+        kc_expr_from_text(&e, expression, strlen(expression), &bad)) {
+        a->sci.expr = e;
+        a->sci.expr.cursor = e.count;
+    }
+    if (basic_value == NULL || basic_value[0] == '\0' || strlen(basic_value) > 40)
+        return;
+    char *end = NULL;
+    double v = strtod(basic_value, &end);
+    if (end == NULL || *end != '\0')
+        return;
+    const char *line = basic_line != NULL ? basic_line : "";
+    if (strlen(line) >= CALC_EXPRESSION_MAX)
+        line = "";
+    for (const char *p = line; *p != '\0'; p++)
+        if ((unsigned char)*p < 0x20 || *p == 0x7F)
+            line = "";                  /* no control characters on screen */
+    calc_recall(&a->basic.calc, v, line);
+}
+
+/* What the kept expressions are now, as a number that changes when they
+ * do: a save is due when it differs from the one saved. */
+uint64_t kc_keep_state_hash(const struct kc_app *a)
+{
+    char text[SCI_HIST_TEXT];
+    kc_expr_text(&a->sci.expr, true, text, sizeof text, NULL);
+    const struct calc *c = &a->basic.calc;
+    char value[48];
+    snprintf(value, sizeof value, "%.17g", c->value);
+    return kc_hash(kc_hash(kc_hash(0, text), value), c->expression);
 }
 
 /* A variable as it is saved (app.h): plain text at the full 40 digits, so
@@ -153,6 +207,29 @@ void kc_prefs_save(const struct kc_app *a)
     save_variable(st, "Y", &s->env.y);
     save_variable(st, "M", &s->env.mem);
     save_variable(st, "Ans", &s->env.ans);
+    settings_set_bool(st, "history", "keep", a->keep);
+    if (a->keep) {
+        char text[SCI_HIST_TEXT];
+        kc_expr_text(&s->expr, true, text, sizeof text, NULL);
+        settings_set_string(st, "state", "expression", text);
+        const struct calc *c = &a->basic.calc;
+        char value[48];
+        if (c->error == CALC_OK && snprintf(value, sizeof value, "%.17g", c->value) > 0) {
+            settings_set_string(st, "state", "basic_value", value);
+            settings_set_string(st, "state", "basic_line", c->expression);
+            settings_set_bool(st, "state", "basic_line_sci", a->basic.line_from_sci);
+        } else {
+            settings_remove(st, "state", "basic_value");    /* an error isn't kept */
+            settings_remove(st, "state", "basic_line");
+            settings_remove(st, "state", "basic_line_sci");
+        }
+    } else {
+        /* off: nothing of what was worked on stays in the file */
+        settings_remove(st, "state", "expression");
+        settings_remove(st, "state", "basic_value");
+        settings_remove(st, "state", "basic_line");
+        settings_remove(st, "state", "basic_line_sci");
+    }
     int err = settings_save(st);
     if (err < 0)
         printf("kcalc: can't save the settings: %s\n", error_name(err));
@@ -281,6 +358,8 @@ static void more_menu(kui_ui *ui, const struct kc_app *a)
                           .msg = MSG_PICK + PICK_CLEAR_VARIABLES);
         kui_menu_item(ui, "Clear history", KUI_KEY("clear-history"),
                       .msg = MSG_PICK + PICK_CLEAR_HISTORY);
+        kui_menu_item(ui, "Keep history after closing", KUI_KEY("keep-history"),
+                      .checked = a->keep, .msg = MSG_PICK + PICK_KEEP);
         kui_menu_separator(ui);
         kui_menu_item(ui, "About KCalculator", KUI_KEY("about"), .msg = MSG_PICK + PICK_ABOUT);
     }
@@ -890,6 +969,42 @@ static void clear_history(struct kc_app *a)
 {
     calc_clear_history(&a->basic.calc);
     sci_clear_history(&a->sci);
+    kc_keep_now(a);                     /* no history: no file, at once */
+}
+
+/* K946: keep what is to be kept now - the history's file (removed when
+ * the history is empty or keeping is off) and the expressions with the
+ * settings. Called by the debounced timer, Clear history and at exit. */
+void kc_keep_now(struct kc_app *a)
+{
+    if (a->selftest)
+        return;
+    int err = 0;
+    if (!a->keep || a->sci.history_count == 0)
+        err = kc_keep_forget(a);
+    else if (a->kept_generation != a->sci.history_generation)
+        err = kc_keep_save(a);
+    if (err < 0)
+        printf("kcalc: can't keep the history: %s\n", error_name(err));
+    else
+        a->kept_generation = a->sci.history_generation;
+    uint64_t state = kc_keep_state_hash(a);
+    if (state != a->kept_state || !a->keep) {
+        kc_prefs_save(a);
+        a->kept_state = state;
+    }
+}
+
+/* After every message: a change to the history or the expressions saves
+ * them KC_KEEP_MS later (one save for a burst of keys, not one per key). */
+static void keep_soon(kui_app *app, struct kc_app *a)
+{
+    if (!a->keep || a->selftest || a->keep_timer != 0)
+        return;
+    if (a->kept_generation == a->sci.history_generation && a->kept_state == kc_keep_state_hash(a))
+        return;
+    int id = kui_timer_start(app, MSG_KEEP_SAVE, KC_KEEP_MS, false);
+    a->keep_timer = id > 0 ? id : 0;
 }
 
 static void flash(kui_app *app, struct kc_app *a, int msg)
@@ -1041,6 +1156,13 @@ static void picked(kui_app *app, struct kc_app *a, int p)
         kc_prefs_save(a);
     } else if (p == PICK_CLEAR_HISTORY) {
         clear_history(a);
+    } else if (p == PICK_KEEP) {
+        /* on: kept from now (saved at once); off: the file and the kept
+         * expressions removed at once */
+        a->keep = !a->keep;
+        a->kept_generation = a->sci.history_generation - 1;
+        a->kept_state = 0;
+        kc_keep_now(a);                 /* saves the settings too */
     } else if (p == PICK_ABOUT) {
         open_layer(a, L_INFO, a->anchor);
         a->about = about_text;
@@ -1076,10 +1198,17 @@ static void picked(kui_app *app, struct kc_app *a, int p)
     }
 }
 
+static void update(kui_app *app, struct kc_app *a, const struct kui_msg *m);
+
 void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
 {
     (void)user;
-    struct kc_app *a = state;
+    update(app, state, m);
+    keep_soon(app, state);
+}
+
+static void update(kui_app *app, struct kc_app *a, const struct kui_msg *m)
+{
     uint32_t msg = m->msg;
     if (msg >= MSG_BASIC_KEY && msg < MSG_BASIC_KEY + CALC_KEY_COUNT) {
         basic_press(a, (enum calc_key)(msg - MSG_BASIC_KEY));
@@ -1158,6 +1287,12 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
     case MSG_KEYS:
         if (a->layer == L_NONE)
             typed(app, a, m);
+        break;
+    case MSG_KEEP_SAVE:
+        if (m->value == a->keep_timer) {
+            a->keep_timer = 0;
+            kc_keep_now(a);
+        }
         break;
     case MSG_FLASH_END:
         if (m->value == a->flash_timer) {

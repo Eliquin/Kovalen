@@ -4,10 +4,14 @@
  * clipboard (in memory, so copy and paste can be checked) and the
  * settings (none stored: settings_open gives NULL, which the real
  * library also gives when there is no settings folder, and every getter
- * then returns its fallback). The self-test never saves (kc_app's
- * selftest flag), so nothing here pretends to keep a file.
+ * then returns its fallback). The self-test never saves its settings
+ * (kc_app's selftest flag). file_save_atomic is the one file call: keep.c's
+ * round trip in the self-test writes the history file with it, here with
+ * stdio (a temporary file renamed over the old, as the real one does).
  */
 #include <stdbool.h>
+#include <errno.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,3 +67,22 @@ int settings_set_int(struct settings *s, const char *section, const char *key, i
 int settings_set_bool(struct settings *s, const char *section, const char *key, bool value)
 { (void)s; (void)section; (void)key; (void)value; return -22; }
 int settings_save(struct settings *s) { (void)s; return -22; }
+int settings_remove(struct settings *s, const char *section, const char *key)
+{ (void)s; (void)section; (void)key; return -22; }
+
+int file_save_atomic(const char *path, const void *data, size_t size)
+{
+    char temp[512];
+    if (snprintf(temp, sizeof temp, "%s.new", path) >= (int)sizeof temp)
+        return -ENAMETOOLONG;
+    FILE *f = fopen(temp, "wb");
+    if (f == NULL)
+        return -errno;
+    bool ok = fwrite(data, 1, size, f) == size;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(temp, path) != 0) {
+        remove(temp);
+        return -EIO;
+    }
+    return 0;
+}
