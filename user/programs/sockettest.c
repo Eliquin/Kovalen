@@ -38,7 +38,8 @@
  * The checks: hostile arguments (bad handles, pointers, options), TCP
  * through a listening socket with data both ways and a clean close, a
  * megabyte with a checksum, refused connections, timeouts and
- * non-blocking mode, handle_wait on sockets, UDP with port-unreachable
+ * non-blocking mode, an accept with no handle slot left (a reset, K1071),
+ * handle_wait on sockets, UDP with port-unreachable
  * errors, the port rules (in use, below 1024), the sockets list, and
  * the BSD-style helpers in sockets.h.
  */
@@ -275,6 +276,38 @@ static void test_tcp_errors(void)
     EXPECT(socket_recv(k, b, sizeof b), -ECONNRESET);
     CHECK(socket_poll(k) & HANDLE_HUNG_UP);
     EXPECT(socket_send(k, "x", 1), -EPIPE);
+    handle_close(k);
+    handle_close(l);
+}
+
+/* K1071: an accept that can't give the program a handle (its table is
+ * full) refuses the connection with a reset - the peer must not take a
+ * FIN for "the server read nothing and said goodbye". */
+static void test_accept_without_room(void)
+{
+    int l = tcp_listen(0, 4);
+    CHECK(l >= 0);
+    struct socket_address where;
+    socket_name(l, false, &where);
+    int k = tcp_connect_address(LOOPBACK, where.port, 2000);
+    CHECK(k >= 0);
+    /* Fill the handle table (unconnected sockets are cheap). */
+    enum { FILL_MAX = 256 };
+    static int filler[FILL_MAX];
+    int filled = 0;
+    int64_t last = 0;
+    while (filled < FILL_MAX && (last = socket_create(SOCKET_DATAGRAM, 0)) >= 0)
+        filler[filled++] = (int)last;
+    EXPECT(last, -EMFILE);
+    socket_setopt(l, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    EXPECT(socket_accept(l, NULL), -EMFILE);
+    if (filled > 0)
+        handle_close(filler[--filled]);
+    char b[8];
+    socket_setopt(k, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    EXPECT(socket_recv(k, b, sizeof b), -ECONNRESET);   /* not 0: a FIN */
+    while (filled > 0)
+        handle_close(filler[--filled]);
     handle_close(k);
     handle_close(l);
 }
@@ -595,6 +628,7 @@ int main(int argc, char **argv)
     test_arguments();
     test_tcp_stream();
     test_tcp_errors();
+    test_accept_without_room();
     test_many_connections();
     test_udp();
     test_list_and_dns();

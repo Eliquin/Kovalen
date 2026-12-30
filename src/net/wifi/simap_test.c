@@ -1582,6 +1582,125 @@ KTEST_WITH_NETK(wifi_sim_ap_impostor_is_passed_over_for_the_real_ap)
 }
 
 /*
+ * K1071: beacons that name the AP we are joined to but are not its own -
+ * anyone in radio range can send them - change nothing in its scan entry
+ * (name, security, signal, channel), and a flood of beacons from made-up
+ * BSSIDs does not push its entry out of the full list. The real AP's
+ * beacons are held back meanwhile (beacons_off), so a forged change would
+ * stay visible instead of being overwritten 100 ms later.
+ */
+static bool entry_of(const uint8_t bssid[6], struct net_wifi_bss *out)
+{
+    struct net_wifi_bss *list = kcalloc(NET_WIFI_RESULTS_MAX, sizeof *list);
+    if (list == NULL)
+        return false;
+    size_t n = wifi_results(list, NET_WIFI_RESULTS_MAX);
+    bool found = false;
+    for (size_t i = 0; i < n && !found; i++)
+        if (memcmp(list[i].bssid, bssid, 6) == 0) {
+            *out = list[i];
+            found = true;
+        }
+    kfree(list);
+    return found;
+}
+
+static bool entry_is_the_real_ap(void)
+{
+    struct net_wifi_bss e;
+    return entry_of(ap_bssid[0], &e) && e.ssid_len == strlen(ap_ssid[0]) &&
+           memcmp(e.ssid, ap_ssid[0], e.ssid_len) == 0 &&
+           e.security == NET_WIFI_SEC_WPA2_PSK && e.channel == ap_channel[0] &&
+           e.signal_dbm == ap_signal[0];
+}
+
+static void forged_beacons_body(struct ktest_context *ktest_ctx)
+{
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= 3, 3000));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000));
+    sim.beacons_off = true;
+    thread_sleep_ms(150);                       /* (one may be in the air) */
+    KCHECK(entry_is_the_real_ap());
+    uint64_t forged = wifi_test_forged_beacons();
+    static const uint8_t stranger[6] = { 0x02, 0xEE, 0xEE, 0xEE, 0xEE, 0x01 };
+    uint8_t f[300];
+    size_t n;
+    const size_t ssid_at = WLAN_HDR_LEN + 12 + 2;
+
+    /* Our BSSID, another name (same length). */
+    n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
+    memcpy(f + ssid_at, "Kovalen-Evil", 12);
+    wifi_hw_rx(&sim.hw, f, n, ap_signal[0], ap_channel[0]);
+    /* Our BSSID and name, but open (no RSN element, no privacy bit):
+     * what a downgrade would look like. */
+    n = beacon(0, WLAN_MGMT_BEACON, NULL, f) - sizeof rsn_psk;
+    le16_put(f + WLAN_HDR_LEN + 10, WLAN_CAP_ESS);
+    wifi_hw_rx(&sim.hw, f, n, ap_signal[0], ap_channel[0]);
+    /* Everything ours, but sent by another station, louder. */
+    n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
+    memcpy(f + 10, stranger, 6);
+    wifi_hw_rx(&sim.hw, f, n, -20, ap_channel[0]);
+    /* Everything ours, on another channel (its DS element says 11). */
+    n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
+    for (size_t i = WLAN_HDR_LEN + 12; i + 2 < n; i += 2 + f[i + 1])
+        if (f[i] == WLAN_EID_DS_PARAMS)
+            f[i + 2] = 11;
+    wifi_hw_rx(&sim.hw, f, n, ap_signal[0], 11);
+    KCHECK(WAIT_UNTIL(wifi_test_forged_beacons() >= forged + 4, 2000));
+    KCHECK(entry_is_the_real_ap());
+    KCHECK_EQ(status_now().signal_dbm, ap_signal[0]);
+    KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
+
+    /* A flood from NET_WIFI_RESULTS_MAX + 12 made-up BSSIDs, louder than
+     * ours: the list fills and turns over, our AP's entry stays. */
+    uint8_t last[6] = { 0 };
+    uint64_t dropped = wifi_test_rx_dropped();
+    for (unsigned i = 0; i < NET_WIFI_RESULTS_MAX + 12; i++) {
+        n = beacon(1, WLAN_MGMT_BEACON, NULL, f);
+        uint8_t made_up[6] = { 0x02, 0xBB, 0x00, 0x00, (uint8_t)(i >> 8), (uint8_t)i };
+        memcpy(f + 10, made_up, 6);
+        memcpy(f + 16, made_up, 6);
+        memcpy(last, made_up, 6);
+        wifi_hw_rx(&sim.hw, f, n, -30, ap_channel[1]);
+        if (i % 16 == 15)
+            thread_sleep_ms(30);                /* (the ring holds 64) */
+    }
+    struct net_wifi_bss e;
+    KCHECK(WAIT_UNTIL(entry_of(last, &e), 2000));
+    KCHECK(entry_is_the_real_ap());
+    KCHECK_EQ(wifi_test_rx_dropped(), dropped);   /* (every one was looked at) */
+    sim.beacons_off = false;
+    /* The real AP's own beacons are still believed. */
+    KCHECK(WAIT_UNTIL(entry_is_the_real_ap(), 1000));
+    KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
+}
+
+KTEST_WITH_NETK(wifi_sim_ap_forged_beacons_leave_the_joined_aps_entry)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    forged_beacons_body(ktest_ctx);
+    sim.beacons_off = false;
+    wifi_disconnect();
+    WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000);
+    wifi_detach(&sim.hw);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+    KCHECK(!wifi_present());
+}
+
+/*
  * K1065, fresh review: a really wrong password on a network of two APs
  * (the impostor stands in for the second: it rejects every handshake, by
  * its silence). A first attempt counts the strikes for the network, so

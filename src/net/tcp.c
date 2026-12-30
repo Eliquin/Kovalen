@@ -360,6 +360,51 @@ void tcp_abort(struct sock *s, int error)
     tcp_enter_closed(s, error);
 }
 
+/* K1071: the connections of an address that went (ip.c, ADDRESSES THAT
+ * WENT). Ended without a reset: the address is not ours any more, and a
+ * segment from it would speak for whoever holds it next (the network
+ * may give it to another machine at once). The peer finds out as for any
+ * machine that left the network: its own retransmissions run out, or
+ * the address's next holder answers with a reset. Listeners stay - one
+ * bound to the address just hears nothing until it comes back, as with
+ * the network switched off (netaccess.c) - and so does TIME_WAIT, which
+ * has no program waiting and ends by itself. */
+size_t tcp_address_gone(uint32_t address, int error)
+{
+    /* Back already (a link that blinked, the same lease again): its
+     * connections live on. Looked at under net_lock, which every address
+     * change holds: a change made of several steps in one hold (released
+     * and set again) is seen whole. (It is let go before inet_lock is
+     * taken: the two are never held together here.) */
+    if (address != 0) {
+        uint64_t net_flags = spin_lock_irqsave(&net_lock);
+        bool back = ip_is_local(address);
+        spin_unlock_irqrestore(&net_lock, net_flags);
+        if (back)
+            return 0;
+    }
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each_safe(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        uint32_t state = s->tcp.state;
+        if (s->type != SOCKET_STREAM || state == SOCKET_STATE_CLOSED ||
+            state == SOCKET_STATE_LISTEN || state == SOCKET_STATE_TIME_WAIT ||
+            s->local_address == 0)
+            continue;
+        if (address != 0 ? s->local_address != address
+                         : ip_address_still_usable(s->local_address))
+            continue;
+        kobject_get(&s->object);
+        tcp_stats.address_gone++;
+        tcp_enter_closed(s, error);
+        kobject_put(&s->object);
+        n++;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return n;
+}
+
 void tcp_shutdown_write(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
@@ -1536,14 +1581,38 @@ void tcp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
     }
     struct tcp_conn *c = &s->tcp;
     kobject_get(&s->object);
-    if (error == -EMSGSIZE && mtu >= 68 + IP_HEADER) {
-        /* Path MTU discovery: a router can't pass segments this big. */
+    if (error == -EMSGSIZE) {
+        /* PATH MTU (RFC 1191; K1071). A router can't pass segments this
+         * big. Never below TCP_PMTU_MIN, whatever the message says: RFC
+         * 791's 68 bytes would let one forged ICMP (it only has to quote
+         * a sequence number in flight) cut a connection to segments of a
+         * few dozen bytes - each with 40 of headers and an ACK - for as
+         * long as it lasts. Linux holds the same floor (ip_rt_min_pmtu,
+         * 552). Below it, or 0 (a router older than RFC 1191), the
+         * connection sends floor-sized segments without "don't fragment"
+         * (as Linux does when it clamps): a link that really is smaller
+         * fragments them instead of losing every one. */
+        bool floored = mtu < TCP_PMTU_MIN;
+        if (floored)
+            mtu = TCP_PMTU_MIN;
         uint32_t mss = mtu - IP_HEADER - TCP_HEADER;
         /* (K401: the timestamps' 12 bytes come out of the data.) */
         uint32_t data = c->ts_ok ? mss - TCP_TS_OPTION : mss;
-        if (data < c->mss && mss >= 88) {
-            c->mss = (uint16_t)data;
-            c->path_mss = (uint16_t)mss;
+        bool lower = data < c->mss;
+        if (lower || (floored && !c->pmtu_may_fragment)) {
+            if (lower) {
+                c->mss = (uint16_t)data;
+                c->path_mss = (uint16_t)min32(mss, c->path_mss);
+            }
+            if (floored) {
+                c->pmtu_may_fragment = true;
+                tcp_stats.pmtu_floored++;
+            }
+            /* The time since the last lowering decides when the route's
+             * own size is tried again (tcp_out.c, pmtu_raise). */
+            c->pmtu_lowered = true;
+            c->pmtu_lowered_at = tcp_now();
+            tcp_stats.pmtu_lowered++;
             c->snd_nxt = c->snd_una;
             tcp_output(s);
         }
