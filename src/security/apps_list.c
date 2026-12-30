@@ -187,7 +187,8 @@ static const char list_comment[] =
  * write (security_store_replace: at most SECURITY_REQUEST_DATA_MAX bytes)
  * - so the limit APPS_MAX promises must fit, or the 26th app's install
  * would fail at the save (G8: with 8192 bytes only 25 longest lines fit,
- * and APPS_MAX said 32; the request now holds 16384). */
+ * and APPS_MAX said 32; the request then held 16384, and from K224 65536
+ * for 128 apps). */
 #define APPS_LIST_WORST (sizeof list_comment - 1 + sizeof APPS_LIST_HEADER + \
                          (size_t)APPS_MAX * APPS_LIST_LINE_MAX + sizeof APPS_LIST_END)
 _Static_assert(APPS_LIST_WORST <= SECURITY_REQUEST_DATA_MAX,

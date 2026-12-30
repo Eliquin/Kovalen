@@ -73,8 +73,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define APPS_MAX              32          /* the list fits SECURITY_REQUEST_DATA_MAX:
-                                           * apps_list.c checks it at compile time */
+#include "abi/security.h"
+#define APPS_MAX              SECURITY_APPS_MAX   /* (K224: 32 before) the list fits
+                                           * SECURITY_REQUEST_DATA_MAX: apps_list.c
+                                           * checks it at compile time */
 #define APPS_NAME_MAX         32          /* bytes, without the '\0'           */
 #define APPS_PROGRAM_MAX      127
 #define APPS_GEN_DIGITS       16

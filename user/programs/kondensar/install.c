@@ -568,8 +568,8 @@ static int cmd_apps(int argc, char **argv)
         printf("Usage: apps [check NAME]\n");
         return EXIT_BAD_USAGE;
     }
-    static struct security_app list[64];
-    long n = security_apps(list, 64);
+    static struct security_app list[SECURITY_APPS_MAX];
+    long n = security_apps(list, SECURITY_APPS_MAX);
     if (n == -ENODEV) {
         printf("No apps can be installed here: your files are not kept on this stick.\n");
         return EXIT_DONE;
@@ -580,7 +580,7 @@ static int cmd_apps(int argc, char **argv)
     }
     if (n == 0)
         printf("No apps installed. Install one with: install FILE.kapp\n");
-    for (long i = 0; i < n && i < 64; i++) {
+    for (long i = 0; i < n && i < SECURITY_APPS_MAX; i++) {
         char conf_path[FILE_PATH_MAX], program[FILE_PATH_MAX];
         snprintf(conf_path, sizeof conf_path, "%s/app.conf", list[i].path);
         snprintf(program, sizeof program, "%s/%s", list[i].path, list[i].program);

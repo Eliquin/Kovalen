@@ -94,8 +94,9 @@ struct app_catalog_builtin {
 /* The built-in table, in the Start menu's order; its length. */
 size_t app_catalog_builtins(const struct app_catalog_builtin **out);
 
-/* The installed apps the kernel's list can hold (security/apps.h). */
-#define APP_CATALOG_INSTALLED_MAX 32
+/* The installed apps the kernel's list can hold (abi/security.h; K224:
+ * 32 before). */
+#define APP_CATALOG_INSTALLED_MAX SECURITY_APPS_MAX
 
 struct app_catalog_app {
     char name[APPCONF_NAME_MAX + 1];            /* its folder: the identity */

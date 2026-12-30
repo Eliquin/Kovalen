@@ -16,8 +16,19 @@
  * new one, with nothing used.
  *
  * How exact: a member stops within one tick (1 ms) of the budget running
- * out, on each processor it runs on - at most a few percent of a 100 ms
- * period on the Legion's 12 processors, measured by the tests.
+ * out, on each processor it runs on, so a period can run past its budget
+ * by up to a tick per processor - and by more in a virtual machine whose
+ * host holds a processor back, as the next tick then charges the time it
+ * was away. That overrun is CARRIED into the next period (K387), up to
+ * one budget: the next period starts with it already used. Measured
+ * over a second, before K387 a 300 permille cap on 4 processors gave
+ * 304-315 permille (a tick's overrun in every period, more under host
+ * load); with the carry the share over any run of periods is the cap,
+ * give or take one period's overrun. More than a whole budget of overrun
+ * (a processor held back for longer than the budget) is not carried:
+ * one period without running pays at most one budget. A period that
+ * ended a whole period ago without anyone charging (the group ran
+ * nothing for that long) owes nothing.
  */
 #include "sched/rgroup.h"
 #include "sched/thread.h"
@@ -160,20 +171,6 @@ static uint64_t budget_ns(uint32_t cap)
     return RGROUP_PERIOD_NS * cpus * cap / RGROUP_CPU_CAP_MAX;
 }
 
-/* Start a new period if this one is over (g->lock held). A `now` from
- * before the period's start (another CPU read the clock just before this
- * period began, then took the lock after) belongs to this period: once it
- * started a new one, dropping what was charged and lifting the throttle
- * (K868). */
-static void roll_period(struct rgroup *g, uint64_t now)
-{
-    if (now < g->period_start_ns || now - g->period_start_ns < RGROUP_PERIOD_NS)
-        return;
-    g->period_start_ns = now;
-    g->period_used_ns = 0;
-    __atomic_store_n(&g->throttled, false, __ATOMIC_RELEASE);
-}
-
 /* Has the period's budget run out with `extra` ns more? Marks it (lock). */
 static bool use_up(struct rgroup *g, uint32_t cap, uint64_t extra)
 {
@@ -185,6 +182,29 @@ static bool use_up(struct rgroup *g, uint32_t cap, uint64_t extra)
         __atomic_add_fetch(&g->capped_periods, 1, __ATOMIC_RELAXED);
     }
     return true;
+}
+
+/* Start a new period if this one is over (g->lock held; `cap` > 0, read
+ * under the lock). A `now` from before the period's start (another CPU
+ * read the clock just before this period began, then took the lock after)
+ * belongs to this period: once it started a new one, dropping what was
+ * charged and lifting the throttle (K868). What the period ran past its
+ * budget is carried into the next, up to one budget (K387, see the top):
+ * a carried whole budget keeps the group throttled for the new period. */
+static void roll_period(struct rgroup *g, uint64_t now, uint32_t cap)
+{
+    if (now < g->period_start_ns || now - g->period_start_ns < RGROUP_PERIOD_NS)
+        return;
+    uint64_t budget = budget_ns(cap), owed = 0;
+    if (now - g->period_start_ns < 2 * RGROUP_PERIOD_NS && g->period_used_ns > budget) {
+        owed = g->period_used_ns - budget;
+        if (owed > budget)
+            owed = budget;
+    }
+    g->period_start_ns = now;
+    g->period_used_ns = owed;
+    __atomic_store_n(&g->throttled, false, __ATOMIC_RELEASE);
+    use_up(g, cap, 0);
 }
 
 void rgroup_charge(struct rgroup *g, uint64_t ns, uint64_t now)
@@ -204,7 +224,7 @@ void rgroup_charge(struct rgroup *g, uint64_t ns, uint64_t now)
      * to a period for a cap that no longer existed. */
     uint32_t cap = __atomic_load_n(&g->cpu_cap_permille, __ATOMIC_RELAXED);
     if (cap != 0) {
-        roll_period(g, now);
+        roll_period(g, now, cap);
         g->period_used_ns += ns;
         use_up(g, cap, 0);
     }
@@ -221,8 +241,12 @@ void rgroup_wait_for_period(struct rgroup *g)
         uint64_t now = timer_uptime_ns();
         uint64_t flags = irq_save();
         raw_spin_lock(&g->lock);
-        roll_period(g, now);
-        bool throttled = g->throttled;
+        /* The cap under the lock: lifted (0), nothing holds the group
+         * (rgroup_set_cpu_cap clears the mark under this lock). */
+        uint32_t cap = __atomic_load_n(&g->cpu_cap_permille, __ATOMIC_RELAXED);
+        if (cap != 0)
+            roll_period(g, now, cap);
+        bool throttled = cap != 0 && g->throttled;
         uint64_t end = g->period_start_ns + RGROUP_PERIOD_NS;
         raw_spin_unlock(&g->lock);
         if (!throttled || self->stop_requested) {

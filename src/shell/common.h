@@ -12,6 +12,7 @@
 #include "fs/vfs.h"
 #include "proc/cred.h"
 #include "lib/line_edit.h"
+#include "shell/split.h"
 
 #define SHELL_LINE_MAX 256
 #define SHELL_SU_DEPTH 8        /* nested `su`s that `exit` can undo   */
@@ -56,14 +57,7 @@ struct shell_session *shell_console_session(void);
  */
 bool shell_window_may_act(const char *command);
 
-/* Split `line` in place into words separated by spaces or tabs; 'single'
- * and "double quotes" and \ keep spaces inside one word (the rules are
- * in common.c, kosh's without variables). Returns the number of words,
- * or -1 if there are more than `max` or a quote isn't closed. */
-int  shell_split(char *line, const char **words, int max);
-/* The same, and *last_plain (if not NULL) says whether the last word had
- * no quote and no \ in it (false when there are no words or on -1). */
-int  shell_split_plain(char *line, const char **words, int max, bool *last_plain);
+/* shell_split, shell_split_plain: shell/split.h (included above). */
 
 /* The shell's working directory ("/" at start). */
 const char *shell_cwd(void);
