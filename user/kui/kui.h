@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 11            /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 12            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -190,7 +190,8 @@ enum kui_kind {
        sends .msg with the new text, and the toolkit keeps the caret and the
        selection (kui_msg's text, value KUI_EDIT_...) */
     KUI_FIELD,          /* one line; .variant KUI_FIELD_SEARCH: a magnifier,
-                           Esc clears; .placeholder; .max_length            */
+                           Esc clears; KUI_FIELD_BARE (1.12): no face or
+                           edge; .placeholder; .max_length                  */
     KUI_PASSWORD,       /* one line of dots and a hold-to-show eye. System-
                            owned: never restyled, never in the meaning tree,
                            never copied out, wiped after use; agents can't
@@ -391,6 +392,10 @@ enum kui_spin_style {                   /* KUI_SPINBOX's .variant              *
 enum kui_field_style {                  /* KUI_FIELD's .variant                */
     KUI_FIELD_PLAIN = 0,
     KUI_FIELD_SEARCH,                   /* a magnifier at the left; Esc clears */
+    KUI_FIELD_BARE,                     /* 1.12: no face, no edge, no lines -
+                                           the text on its parent's ground (the
+                                           Run box); high contrast still rings
+                                           it while focused                  */
 };
 enum kui_badge_style {                  /* KUI_BADGE's .variant                */
     KUI_BADGE_COUNT = 0,                /* the label in an accent pill        */
@@ -576,6 +581,8 @@ enum kui_mark {
     KUI_MARK_TERMINAL,                  /* a window with a prompt             */
     KUI_MARK_FOLDER,                    /* a folder's outline                 */
     KUI_MARK_FILE,                      /* a page with a turned corner        */
+    KUI_MARK_TRANSFERS,                 /* 1.12: two arrows, one each way (the
+                                           panel's Transfers item)            */
     KUI_MARK_COUNT
 };
 

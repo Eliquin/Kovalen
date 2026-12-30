@@ -51,5 +51,10 @@ bool session_secure_test_gave_up(void);
  * in first) until false - what the interrupt alone does, then the thread,
  * in an order the test chooses instead of the scheduler. */
 void session_secure_test_pause(bool pause);
+/* Tests (audit 8, K983): a one-shot hook stop_screen calls between
+ * reading the screen and ending it; the running secure screen's pid (0:
+ * none). */
+void session_secure_test_stop_hook(void (*hook)(void));
+int64_t session_secure_test_screen_pid(void);
 
 #endif

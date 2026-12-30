@@ -323,6 +323,14 @@ static inline int dir_delete_beneath(int base, const char *path)
 { return KV_BENEATH(FILE_BENEATH_RMDIR, base, path, 0, 0); }
 static inline int file_rename_beneath(int base, const char *from, const char *to)
 { return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, 0); }
+/* K820: delete or rename `path` only while it is still the file `expect`
+ * describes, judged by the kernel with the change (-ESTALE: it changed). */
+static inline int file_delete_beneath_known(int base, const char *path,
+                                            const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, (uintptr_t)expect); }
+static inline int file_rename_beneath_known(int base, const char *from, const char *to,
+                                            const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, (uintptr_t)expect); }
 static inline int file_replace_beneath(int base, const char *from, const char *to,
                                        const struct file_replace_expect *expect)
 { return KV_BENEATH(FILE_BENEATH_REPLACE, base, from, (uintptr_t)to, (uintptr_t)expect); }
@@ -469,6 +477,10 @@ static inline int clipboard_info(struct clipboard_info *out)
 { return (int)syscall1(SYS_CLIPBOARD_INFO, out); }
 static inline int clipboard_clear_raw(uint64_t expected_sequence)
 { return (int)syscall1(SYS_CLIPBOARD_CLEAR, expected_sequence); }
+/* The clipboard's history (abi/clipboard.h "THE HISTORY"; clipboard.h has
+ * the easy functions). */
+static inline long clipboard_history_raw(uint32_t op, uint64_t a, uint64_t b)
+{ return syscall3(SYS_CLIPBOARD_HISTORY, op, a, b); }
 
 /* The computer's accounts, up to `max` (ACCOUNT_LIST_MAX gets them all).
  * Returns how many were written. */
@@ -656,6 +668,11 @@ static inline int memory_set_strict(int strict)
 /* -ESRCH: no such program (any more). */
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
+/* Who program `pid` is, as the kernel checked it: "app:NAME", "bin:NAME"
+ * or "path:/..." (abi/stats.h STATS_SUBJECT). 0, -ESRCH, -ENAMETOOLONG,
+ * or -EPERM for another account's "path:" (its path is hidden; K965). */
+static inline int process_subject(int64_t pid, char out[STATS_SUBJECT_MAX])
+{ return (int)syscall3(SYS_STATS, STATS_SUBJECT, pid, out); }
 /* K539: was this program run as administrator by the root dialog, or
  * started by one that was (a "root task")? Such a program may start only
  * the dialog's allow-list (the kernel refuses the rest), so its apps hide
@@ -1440,6 +1457,12 @@ static inline long rgroup_kill(int group)
  * (PROCESS_DETAIL_BAND_MASK, abi/stats.h). */
 static inline int64_t process_memory_band(int64_t pid, unsigned band)
 { return syscall3(SYS_PROCESS, PROCESS_MEMORY_BAND, pid, band); }
+/* K814 (abi/process.h PROCESS_PROGRAM_KEY): this boot program's own
+ * secret key for its account, for sealing what it keeps in the person's
+ * folders. 0, -EPERM (not from /bin), -EACCES (an agent), -EAGAIN (ask
+ * again a moment later). */
+static inline int program_key(uint8_t out[PROGRAM_KEY_BYTES])
+{ return (int)syscall2(SYS_PROCESS, PROCESS_PROGRAM_KEY, out); }
 /* Collect any ended child (pid -1): its pid and *code, -ECHILD (none),
  * -EAGAIN (WAIT_NO_HANG: none ended yet). */
 static inline int64_t wait_any(int *code, unsigned flags)

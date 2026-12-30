@@ -1103,7 +1103,19 @@ def ext4_with_journal(image, damage=None, csum=True):
     magic_block = struct.pack(">I", JBD2_MAGIC) + bytes(range(256)) * 3 + bytes(bs - 4 - 768)
     second_target = blocks_count + 9 if damage == "target" else free
     transaction(sequence, [(gdt, copy(gdt)), (bitmap, copy(bitmap))])
-    transaction(sequence + 1, [(itable, copy(itable)), (second_target, magic_block)])
+    if damage == "superblock":
+        # audit 9, K1000: the log rewrites the superblock with twice the
+        # inode size (checksum right); the replay must refuse the new shape.
+        # (The superblock already says "needs recovery": set it first.)
+        struct.pack_into("<I", img, sb + 0x60, incompat | 0x4)
+        sblock = bytearray(copy(1))
+        inode_size, = struct.unpack_from("<H", sblock, 0x58)
+        struct.pack_into("<H", sblock, 0x58, min(inode_size * 2, bs))
+        if struct.unpack_from("<I", sblock, 0x64)[0] & 0x400:
+            struct.pack_into("<I", sblock, 0x3FC, crc32c_raw(0xFFFFFFFF, bytes(sblock[:0x3FC])))
+        transaction(sequence + 1, [(itable, copy(itable)), (1, bytes(sblock))])
+    else:
+        transaction(sequence + 1, [(itable, copy(itable)), (second_target, magic_block)])
     revoke(sequence + 2, [free])
     transaction(sequence + 2, [(gdt, copy(gdt))])
     transaction(sequence + 3, [(bitmap, copy(bitmap))], commit=False)
@@ -1162,7 +1174,8 @@ def ext4_seeds(out):
                     # The journal replayed: committed transactions, with
                     # and without checksums, and one damaged.
                     for suffix, damage, csum in (("", None, True), ("-nocsum", None, False),
-                                                 ("-damaged", "target", True)):
+                                                 ("-damaged", "target", True),
+                                                 ("-superblock", "superblock", True)):
                         crashed = ext4_with_journal(data, damage, csum)
                         if crashed is not None:
                             write(out, "seed-ext4-journal" + suffix, sparse(crashed))

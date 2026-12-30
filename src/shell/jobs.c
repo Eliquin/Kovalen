@@ -35,6 +35,8 @@
 #include "security/security.h"
 #include "security/apps.h"
 #include "proc/signal.h"
+#include "proc/console_mode.h"
+#include "shell/presses.h"
 
 #define MAX_JOBS SHELL_MAX_JOBS
 
@@ -100,28 +102,74 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
         process_set_foreground(process_pid(p));
     }
     /* Check for Ctrl+C (or a closed window) 20 times a second. Each
-     * Ctrl+C sends SIGINT to the program and everything it started (K3):
-     * one with no handler ends, as it always did; one that handles it
-     * decides for itself. The third press in a row kills it outright, so
-     * a program that ignores SIGINT can't hold the shell forever. A
-     * closed window kills at once: nobody is left to see it. */
-    unsigned presses = 0;
+     * Ctrl+C sends SIGINT to the program that had the keyboard when it
+     * was pressed and everything that program started (K3): one with no
+     * handler ends, as it always did; one that handles it decides for
+     * itself. The third press in a row on the same program kills it
+     * outright, and the third since the keyboard was last at rest kills
+     * ours (shell/presses.h), so a program that ignores SIGINT can't hold
+     * the shell forever. A closed window kills ours at once: nobody is
+     * left to see it.
+     *
+     * Which program (K892): the one with the keyboard AT THE PRESS
+     * (terminal_interrupt_holder), not ours and its whole tree as found
+     * up to 50 ms later. Ours may be kosh, which handed the keyboard to a
+     * program of its own: the press is for that program (kosh signals it
+     * too); kosh's background jobs and kosh (which ignores SIGINT) are
+     * not the press's, and by the time we look the program may have
+     * ended and kosh started the next job - which a Ctrl+C meant for the
+     * last one used to kill. A holder outside our tree, or gone, gets
+     * nothing. */
+    struct press_count presses;
+    press_count_start(&presses);
     while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
         if (!killed && still_ok != NULL && !still_ok(argument)) {
             process_kill(p);
             killed = true;
         }
-        if (killed || !shell_break_pressed(interrupts))
+        if (killed)
             continue;
-        interrupts = shell_break_mark();
         struct terminal *window = shell_session()->terminal;
+        if (!shell_break_pressed(interrupts)) {
+            int64_t front = window != NULL ? terminal_foreground(window, NULL)
+                                           : process_foreground(NULL);
+            bool byte = window != NULL
+                ? !(console_mode_flags(terminal_console(window)) & CONSOLE_SIGNALS)
+                : tty_interrupt_is_a_byte();
+            press_count_poll(&presses, front == process_pid(p) || byte);
+            continue;
+        }
+        interrupts = shell_break_mark();
         kprintf("^C\n");
-        if (++presses >= 3 || (window != NULL && terminal_hung_up(window))) {
+        if (window != NULL && terminal_hung_up(window)) {
             process_kill(p);
             killed = true;
-        } else {
-            signal_send_tree(p, SIGINT);
+            continue;
         }
+        int64_t holder = window != NULL ? terminal_interrupt_holder(window)
+                                        : tty_interrupt_holder();
+        struct process *target = NULL;
+        if (holder == 0 || holder == process_pid(p)) {
+            target = p;                 /* ours, or before it had the keyboard */
+            holder = process_pid(p);
+        } else {
+            target = process_find(holder);
+            if (target != NULL && !process_descends_from(target, process_pid(p))) {
+                process_put(target);
+                target = NULL;
+            }
+        }
+        enum press_action action = press_count_press(&presses, holder, process_pid(p));
+        if (action == PRESS_KILL_OURS) {
+            process_kill(p);            /* whatever had the keyboard */
+            killed = true;
+        } else if (target != NULL && action == PRESS_KILL_HOLDER) {
+            process_kill(target);
+        } else if (target != NULL) {
+            signal_send_tree(target, SIGINT);
+        }                               /* (no target: it ended already) */
+        if (target != NULL && target != p)
+            process_put(target);
     }
     /* The shell gets it back. */
     if (terminal != NULL)

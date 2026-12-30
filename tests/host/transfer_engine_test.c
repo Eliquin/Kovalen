@@ -115,6 +115,12 @@ static bool swap_before_verify;     /* K811: the copy's temporary name gets an
 static uint64_t swapped_serial;     /* ... that file */
 static const char *touch_after_media_read;  /* K819: this file's time changes
                                      * right after a read from the disk */
+static const char *edit_before_act; /* K820: this file is written (the same
+                                     * size, a new time) just before the
+                                     * next unlink or rename of it */
+static int known_calls;             /* unlink_known/rename_known made */
+static const char *edit_on_open;    /* K820: ... or just before it is opened
+                                     * to be read (not from the disk) */
 
 static void fs_reset(void)
 {
@@ -135,6 +141,31 @@ static void fs_reset(void)
     grows_on_read = NULL;
     swap_before_verify = false;
     touch_after_media_read = NULL;
+    edit_before_act = NULL;
+    edit_on_open = NULL;
+    known_calls = 0;
+}
+
+static struct node *find(const char *path);
+
+/* K820's race: another program writes the file between the engine's
+ * check and its act (fs_mutex held). */
+static void edit_if_asked(const char *path)
+{
+    struct node *n;
+    if (edit_before_act == NULL || strcmp(path, edit_before_act) != 0 ||
+        (n = find(path)) == NULL || n->kind != TJ_FILE)
+        return;
+    edit_before_act = NULL;
+    if (n->size > 0)
+        n->data[0] ^= 0x20;
+    n->mtime += 7;
+}
+
+static bool as_expected(const struct node *n, const struct te_stat *expect)
+{
+    return n->kind == TJ_FILE && n->size == expect->size && n->mtime == expect->mtime &&
+           n->ns == expect->mtime_ns;
 }
 
 static void add_volume(const char *prefix, const char *id)
@@ -417,6 +448,11 @@ static int m_open_read_(int base, const char *rel, bool media, int *out)
         err = fault(F_OPEN_READ, p);
     if (err < 0)
         return err;
+    if (!media && edit_on_open != NULL && strcmp(p, edit_on_open) == 0) {
+        edit_before_act = edit_on_open;
+        edit_on_open = NULL;
+        edit_if_asked(p);
+    }
     struct node *n = find(p);
     if (media && swap_before_verify && n != NULL) {
         /* Someone with write access to the folder puts their own file,
@@ -679,6 +715,7 @@ static int m_rename_(int base, const char *from, const char *to)
         err = fault(F_RENAME, b);
     if (err < 0)
         return err;
+    edit_if_asked(a);
     struct node *n = find(a);
     if (n == NULL)
         return -ENOENT;
@@ -695,6 +732,28 @@ static int m_rename_(int base, const char *from, const char *to)
     return 0;
 }
 static int m_rename(void *c, int b, const char *f, const char *t) { (void)c; return LOCKED(m_rename_(b, f, t)); }
+
+/* As the kernel's FILE_BENEATH_RENAME with an expectation: judged with
+ * the rename, under the same lock. */
+static int m_rename_known_(int base, const char *from, const char *to, const struct te_stat *x)
+{
+    char a[TJ_PATH_MAX];
+    int err = full(base, from, a);
+    if (err < 0)
+        return err;
+    known_calls++;
+    edit_if_asked(a);
+    struct node *n = find(a);
+    if (n == NULL)
+        return -ESTALE;
+    if (n->kind == TJ_LINK)
+        return -ELOOP;
+    if (!as_expected(n, x))
+        return -ESTALE;
+    return m_rename_(base, from, to);
+}
+static int m_rename_known(void *c, int b, const char *f, const char *t, const struct te_stat *x)
+{ (void)c; return LOCKED(m_rename_known_(b, f, t, x)); }
 
 static void drop(struct node *n)
 {
@@ -748,6 +807,7 @@ static int m_unlink_(int base, const char *rel)
         err = fault(F_UNLINK, p);
     if (err < 0)
         return err;
+    edit_if_asked(p);
     struct node *n = find(p);
     if (n == NULL)
         return -ENOENT;
@@ -757,6 +817,29 @@ static int m_unlink_(int base, const char *rel)
     return 0;
 }
 static int m_unlink(void *c, int b, const char *r) { (void)c; return LOCKED(m_unlink_(b, r)); }
+
+/* As the kernel's FILE_BENEATH_UNLINK with an expectation. */
+static int m_unlink_known_(int base, const char *rel, const struct te_stat *x)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err < 0)
+        return err;
+    known_calls++;
+    edit_if_asked(p);
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ESTALE;
+    if (n->kind == TJ_LINK)
+        return -ELOOP;
+    if (n->kind == TJ_DIR)
+        return -EISDIR;
+    if (!as_expected(n, x))
+        return -ESTALE;
+    return m_unlink_(base, rel);
+}
+static int m_unlink_known(void *c, int b, const char *r, const struct te_stat *x)
+{ (void)c; return LOCKED(m_unlink_known_(b, r, x)); }
 
 static int m_rmdir_(int base, const char *rel)
 {
@@ -1056,6 +1139,7 @@ static struct te_fs memfs = {
     .open_dir = m_open_dir, .read_dir = m_read_dir, .read = m_read, .write = m_write,
     .sync = m_sync, .fstat = m_fstat, .set_mtime = m_set_mtime, .close = m_close,
     .mkdir = m_mkdir, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
+    .unlink_known = m_unlink_known, .rename_known = m_rename_known,
     .rmdir = m_rmdir, .symlink = m_symlink, .readlink = m_readlink, .chmod = m_chmod,
     .volume = m_volume, .trash = m_trash, .trash_note = m_trash_note,
     .trash_unnote = m_trash_unnote, .trash_tidy = m_trash_tidy, .journal_write = m_journal_write,
@@ -1609,6 +1693,38 @@ static void test_cancel_and_pause(const struct te_fs *fs)
     te_request_pause(&r.e);
     CHECK(te_run(&r.e) == TE_PAUSED && r.e.pause_error == 0);
     CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+}
+
+/* The byte reports made while one big file is copied carry the job's
+ * item counts (the owner saw "0 of 0 items" and an empty copy box on the
+ * Legion until the file ended): every report in the middle of the file
+ * says 1 item, none done. */
+struct mid_counts { unsigned reports, wrong; };
+
+static void on_progress_counts(void *arg, const struct te_progress *p)
+{
+    struct mid_counts *m = arg;
+    if (p->bytes_done == 0 || p->bytes_done >= p->bytes_total)
+        return;                         /* only the reports inside the file */
+    m->reports++;
+    if (p->items_total != 1 || p->items_done != 0)
+        m->wrong++;
+}
+
+static void test_counts_while_a_big_file_copies(const struct te_fs *fs)
+{
+    world(true);
+    put_big("/src/big", 3 * TE_PIPE_CHUNK);
+    const char *const big[] = { "/src/big", NULL };
+    struct run r;
+    struct mid_counts m = { 0, 0 };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, big, fs) == 0);
+    r.e.on_progress = on_progress_counts;
+    r.e.progress_arg = &m;
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(m.reports > 0);
+    CHECK(m.wrong == 0);
     finish(&r);
 }
 
@@ -3036,6 +3152,65 @@ static void test_history(const struct te_fs *fs)
     CHECK(u.job.items[0].reason == TJ_REASON_CHANGED);
     finish(&u);
     finish(&r);
+
+    /* K820: a file written after the undo checked it, just before the
+     * act, is never acted on - the act itself carries what was checked.
+     * Undo of a copy (the removal): */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    edit_before_act = "/dst/x.txt";
+    CHECK(start_undo(&u, &r.job, NULL, fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(edit_before_act == NULL && exists("/dst/x.txt") && !text_is("/dst/x.txt", "x-text"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED && known_calls > 0);
+    finish(&u);
+    finish(&r);
+    /* ... of a move on one volume (the rename back): */
+    world(false);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    edit_before_act = "/dst/x.txt";
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(edit_before_act == NULL && exists("/dst/x.txt") && !exists("/src/x.txt"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED && u.job.aside == 0);
+    finish(&u);
+    finish(&r);
+    /* ... of a move across volumes (the copy back, then its source's
+     * deletion): the person's edit stays where it was made. */
+    world(true);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    edit_before_act = "/dst/x.txt";
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(edit_before_act == NULL && exists("/dst/x.txt") && !text_is("/dst/x.txt", "x-text"));
+    CHECK(u.e.kept_sources == 1);
+    finish(&u);
+    finish(&r);
+    /* ... and without a sum (by size and time), written between the
+     * check and the copy back: the copy is judged on what it opened. */
+    world(true);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    r.job.items[0].sum = TJ_NONE;
+    edit_on_open = "/dst/x.txt";
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(edit_on_open == NULL && exists("/dst/x.txt") && !exists("/src/x.txt"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED && count_temp() == 0);
+    finish(&u);
+    finish(&r);
+    /* ... and a plain move across volumes keeps a source written just
+     * before its deletion. */
+    world(true);
+    edit_before_act = "/src/x.txt";
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(edit_before_act == NULL && exists("/src/x.txt") && text_is("/dst/x.txt", "x-text"));
+    CHECK(r.e.kept_sources == 1);
+    finish(&r);
     CHECK(open_handles() == 0);
 }
 
@@ -3520,6 +3695,8 @@ int main(void)
     test_review_limits();
     test_check(&memfs);
     test_check(&memfs_threads);
+    test_counts_while_a_big_file_copies(&memfs);
+    test_counts_while_a_big_file_copies(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

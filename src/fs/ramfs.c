@@ -146,10 +146,91 @@ struct ramfs {
      * or nameless and still open). */
     struct ramfs_limits limits;
     uint64_t         inodes;
+    /* What each account holds here, for the per-account limits (audit 9,
+     * K1012: one account could take /tmp's or /dev/shm's whole share of
+     * the RAM, or every inode, from everybody else). Root is not counted.
+     * A slot is free when it holds nothing. The table grows as more
+     * accounts hold things at once (16, doubled, up to
+     * RAMFS_ACCOUNT_SLOTS): a fixed table would refuse every account past
+     * its size outright (fresh review of audit 9). */
+    struct ram_account {
+        uint32_t uid;
+        uint32_t inodes;
+        uint64_t pages;
+    } *accounts;
+    uint32_t account_slots;
     /* Fault injection for the tests (ramfs_fail_allocations): allocations
      * still allowed before one fails (-1: never fail). */
     int64_t          fail_after;
 };
+
+/* ------------------------------------------------- per-account limits -- */
+
+static bool accounting(const struct ramfs *r)
+{
+    return r->limits.account_pages != 0 || r->limits.account_inodes != 0;
+}
+
+/* The slot of `uid` (with `make`, a free one taken for it); NULL for root,
+ * with no per-account limits, or when every slot is taken by others. */
+static struct ram_account *account_of(struct ramfs *r, uint32_t uid, bool make)
+{
+    if (uid == UID_ROOT || !accounting(r))
+        return NULL;
+    struct ram_account *free_slot = NULL;
+    for (size_t i = 0; i < r->account_slots; i++) {
+        struct ram_account *a = &r->accounts[i];
+        bool empty = a->inodes == 0 && a->pages == 0;
+        if (!empty && a->uid == uid)
+            return a;
+        if (empty && free_slot == NULL)
+            free_slot = a;
+    }
+    if (make && free_slot == NULL && r->account_slots < RAMFS_ACCOUNT_SLOTS) {
+        /* Every slot holds something: a table twice the size. The callers
+         * hold the file system's mutex (they may sleep), never a spinlock. */
+        uint32_t slots = r->account_slots ? r->account_slots * 2 : 16;
+        if (slots > RAMFS_ACCOUNT_SLOTS)
+            slots = RAMFS_ACCOUNT_SLOTS;
+        struct ram_account *bigger = kzalloc(slots * sizeof *bigger);
+        if (bigger != NULL) {
+            if (r->account_slots != 0)
+                memcpy(bigger, r->accounts, r->account_slots * sizeof *bigger);
+            free_slot = &bigger[r->account_slots];
+            kfree(r->accounts);
+            r->accounts = bigger;
+            r->account_slots = slots;
+        }
+    }
+    if (make && free_slot != NULL)
+        free_slot->uid = uid;
+    return make ? free_slot : NULL;
+}
+
+/* May `uid` have one more inode / `pages` more data pages here? */
+static bool account_may(struct ramfs *r, uint32_t uid, uint32_t inodes, uint64_t pages)
+{
+    if (uid == UID_ROOT || !accounting(r))
+        return true;
+    struct ram_account *a = account_of(r, uid, true);
+    if (a == NULL)
+        return false;                   /* no memory for its record, or the table's
+                                         * most accounts hold things already */
+    if (r->limits.account_inodes != 0 && a->inodes + inodes > r->limits.account_inodes)
+        return false;
+    if (r->limits.account_pages != 0 && a->pages + pages > r->limits.account_pages)
+        return false;
+    return true;
+}
+
+static void account_change(struct ramfs *r, uint32_t uid, int inodes, int64_t pages)
+{
+    struct ram_account *a = account_of(r, uid, inodes > 0 || pages > 0);
+    if (a == NULL)
+        return;
+    a->inodes = inodes < 0 && a->inodes < (uint32_t)-inodes ? 0 : a->inodes + (uint32_t)inodes;
+    a->pages = pages < 0 && a->pages < (uint64_t)-pages ? 0 : a->pages + (uint64_t)pages;
+}
 
 /* Should this allocation fail (ramfs_fail_allocations)? */
 static bool injected_failure(struct ramfs *r)
@@ -362,6 +443,9 @@ static struct ram_inode *new_inode(struct ramfs *r, uint32_t type)
 {
     if (r->inodes >= r->limits.max_inodes)
         return NULL;
+    struct cred me = cred_current();
+    if (!account_may(r, me.uid, 1, 0))
+        return NULL;
     struct ram_inode *inode = ram_alloc(r, sizeof *inode);
     if (inode == NULL)
         return NULL;
@@ -384,10 +468,12 @@ static struct ram_node *new_node(struct ramfs *r, const char *name, uint32_t typ
     if (inode == NULL)
         return NULL;
     struct ram_node *n = new_name(r, name, inode, parent);
-    if (n == NULL)
+    if (n == NULL) {
         kfree(inode);
-    else
+    } else {
         r->inodes++;
+        account_change(r, inode->uid, 1, 0);
+    }
     return n;
 }
 
@@ -400,6 +486,7 @@ static void free_pages_from(struct ramfs *r, struct ram_inode *n, size_t first_p
             pmm_free_page(n->pages[i]);
             n->pages[i] = PHYS_NULL;
             r->pages_used--;
+            account_change(r, n->uid, 0, -1);
         }
     }
 }
@@ -410,6 +497,7 @@ static void inode_maybe_free(struct ramfs *r, struct ram_inode *inode)
     if (inode->links > 0 || inode->open_count > 0)
         return;
     free_pages_from(r, inode, 0);
+    account_change(r, inode->uid, -1, 0);
     kfree(inode->pages);
     kfree(inode->target);
     kfree(inode);
@@ -549,6 +637,7 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
             return -ENOSPC;
         inode->mode = 0600u;            /* (it has no name to share by) */
         r->inodes++;
+        account_change(r, inode->uid, 1, 0);
         inode->open_count = 1;
         file->node = inode;
         file->type = FILE_TYPE_FILE;
@@ -614,10 +703,12 @@ static long ramfs_read(struct vfs_file *file, uint64_t offset, void *buffer, siz
 }
 
 /* May the file system take one more page of data? */
-static bool can_take_data_page(struct ramfs *r)
+static bool can_take_data_page(struct ramfs *r, const struct ram_inode *n)
 {
     if (r->limits.max_pages != 0 && r->pages_used >= r->limits.max_pages)
         return false;
+    if (!account_may(r, n->uid, 0, 1))
+        return false;                   /* the owner's share is full (K1012) */
     return !injected_failure(r) && can_take_pages(1);
 }
 
@@ -711,11 +802,12 @@ static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buff
         if (chunk > size - done)
             chunk = size - done;
         if (n->pages[page] == PHYS_NULL) {
-            phys_addr_t fresh = can_take_data_page(r) ? pmm_alloc_page_zeroed() : PHYS_NULL;
+            phys_addr_t fresh = can_take_data_page(r, n) ? pmm_alloc_page_zeroed() : PHYS_NULL;
             if (fresh == PHYS_NULL)
                 break;                              /* RAM is "full" */
             n->pages[page] = fresh;
             r->pages_used++;
+            account_change(r, n->uid, 0, 1);
         }
         memcpy((uint8_t *)phys_to_virt(n->pages[page]) + in_page, in + done, chunk);
         done += chunk;
@@ -1020,17 +1112,36 @@ static int ramfs_statfs(struct filesystem *fs, struct fs_info *out)
     return 0;
 }
 
-static void destroy_tree(struct ramfs *r, struct ram_node *n)
+/*
+ * Free the tree under (and with) `top`, without recursion: renames can
+ * build a folder chain of any depth with short paths (mkdir A; mkdir B;
+ * rename A -> B/A; mkdir A; rename B -> A/B; ...), only RAM bounds it, and
+ * one stack frame per level overflowed the kernel stack at unmount (audit
+ * 9, K1003). Down to a leaf by the first child, free it (free_node takes
+ * it out of its parent), back up by the parent pointer: O(nodes), no
+ * memory beyond the tree's own links.
+ */
+static void destroy_tree(struct ramfs *r, struct ram_node *top)
 {
-    list_for_each_safe(node, &n->children)
-        destroy_tree(r, list_entry(node, struct ram_node, sibling));
-    free_node(r, n);
+    struct ram_node *n = top;
+    for (;;) {
+        if (!list_empty(&n->children)) {
+            n = list_entry(n->children.next, struct ram_node, sibling);
+            continue;
+        }
+        struct ram_node *parent = n == top ? NULL : n->parent;
+        free_node(r, n);
+        if (parent == NULL)
+            return;
+        n = parent;
+    }
 }
 
 static void ramfs_unmount(struct filesystem *fs)
 {
     struct ramfs *r = ramfs_of(fs);
     destroy_tree(r, r->root);
+    kfree(r->accounts);
     kfree(r);
 }
 
@@ -1055,6 +1166,12 @@ static int ramfs_chown(struct filesystem *fs, const char *path, uint32_t uid, ui
     struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
     if (n == NULL)
         return err;
+    /* Root gives the file away: what it holds moves to the new owner. */
+    uint64_t pages = 0;
+    for (size_t i = 0; i < n->inode->page_slots; i++)
+        pages += n->inode->pages[i] != PHYS_NULL;
+    account_change(ramfs_of(fs), n->inode->uid, -1, -(int64_t)pages);
+    account_change(ramfs_of(fs), uid, 1, (int64_t)pages);
     n->inode->uid = uid;
     n->inode->gid = gid;
     n->inode->changed = now();

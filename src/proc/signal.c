@@ -23,6 +23,7 @@
 #include "lib/panic.h"
 #include "lib/string.h"
 #include "security/agents.h"
+#include "test/ktest.h"
 
 /* user_entry.asm marks a system call's frame with this "vector". */
 #define SYSCALL_FRAME_VECTOR  INTERRUPT_FRAME_SYSCALL
@@ -558,7 +559,10 @@ static void send_to_thread_locked(struct process *p, void *context)
         return;
     list_for_each(node, &p->threads) {
         struct thread *t = list_entry(node, struct thread, process_node);
-        if (t->id != r->thread_id)
+        /* id 0: a thread added but not started yet (THREAD_CREATE between
+         * its add and its start) - not there for the program (audit 7,
+         * K967). */
+        if (t->id == 0 || t->id != r->thread_id)
             continue;
         r->result = 0;
         if (r->info.signal != 0) {
@@ -569,6 +573,17 @@ static void send_to_thread_locked(struct process *p, void *context)
         }
         return;
     }
+}
+
+/* Tests only (audit 7, K967): SIGNAL_SEND_THREAD_VALUE's path, from the
+ * kernel, to thread `tid` of `p`. */
+int signal_test_send_thread(struct process *p, uint64_t tid, int sig, uint64_t value)
+{
+    KASSERT(ktest_is_running());
+    struct thread_send_request r = { .thread_id = tid, .result = -ESRCH };
+    r.info = (struct signal_info){ .signal = sig, .code = SIGNAL_FROM_QUEUE, .value = value };
+    process_with_lock(p, send_to_thread_locked, &r);
+    return r.result;
 }
 
 /* --------------------------------------------------- polite stops (End) -- */
@@ -628,6 +643,15 @@ int signal_polite_stop(struct process *p, int64_t sender_pid)
     if (process_is_init(p))
         return -EPERM;                  /* process 1 (process.h) */
     uint64_t flags = spin_lock_irqsave(&end_lock);
+    /* Ending already (process_exit sets `exiting` before it takes this
+     * lock to leave the list): not put on it again - it would pin the
+     * finished descriptor, and its account's count, for the whole grace
+     * period (audit 7, K968; process_end checks this too, but it drops
+     * process_lock before calling here). */
+    if (__atomic_load_n(&p->exiting, __ATOMIC_ACQUIRE)) {
+        spin_unlock_irqrestore(&end_lock, flags);
+        return -ESRCH;
+    }
     if (!list_node_linked(&p->signals.end_node)) {
         process_get(p);                 /* the list's reference */
         p->signals.end_deadline = timer_uptime_ms() + SIGNAL_GRACE_MS;

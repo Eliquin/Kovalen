@@ -70,6 +70,12 @@
 static struct spinlock policy_lock = SPINLOCK_INIT("exec policy");
 static struct security_place places[SECURITY_PLACES_MAX];
 static size_t   place_count;
+/* The place exec_policy_allow added and is saving: not trusted until its
+ * save is done (audit 8, K994). Before, programs ran from it in the
+ * window, and for good if the save failed and it was taken out again.
+ * SIZE_MAX: none. Under policy_lock. */
+static size_t   place_unsaved = SIZE_MAX;
+static void   (*allow_test_hook)(void);     /* tests: between the add and the save */
 static uint32_t refused_total;
 static uint64_t refusal_second;
 static uint32_t refusal_count;
@@ -131,13 +137,16 @@ enum trust {
 /* The verdict for a program at `path` (normalised) on file system `fs`. */
 static enum trust trusted(const char *path, const struct filesystem *fs)
 {
-    if (strcmp(fs->type, "bootfs") == 0 && fs->read_only && is_under(path, "/bin"))
+    if (fs->type != NULL && strcmp(fs->type, "bootfs") == 0 && fs->read_only &&
+        is_under(path, "/bin"))
         return TRUST_BIN;
     char device[16];
     device_of(fs, device);
     enum trust verdict = TRUST_NONE;
     uint64_t flags = spin_lock_irqsave(&policy_lock);
     for (size_t i = 0; i < place_count && verdict == TRUST_NONE; i++) {
+        if (i == place_unsaved)
+            continue;                   /* not saved yet (K994) */
         const struct security_place *p = &places[i];
         if (!is_under(path, p->path) || strcmp(p->device, device) != 0)
             continue;
@@ -506,6 +515,11 @@ static int save_locked(void)
     return err == -ENOENT ? 0 : err;     /* no store: kept in memory only */
 }
 
+void exec_policy_test_allow_hook(void (*hook)(void))
+{
+    __atomic_store_n(&allow_test_hook, hook, __ATOMIC_RELEASE);
+}
+
 int exec_policy_allow(const char *path, uint32_t flags)
 {
     if (flags & ~SECURITY_ALLOW_FLAGS)
@@ -545,15 +559,19 @@ int exec_policy_allow(const char *path, uint32_t flags)
         strlcpy(p->device, fs.device, sizeof p->device);
         p->flags = flags;
         p->volume = volume;
+        place_unsaved = place_count - 1;
     }
     spin_unlock_irqrestore(&policy_lock, lock_flags);
     if (err == 0) {
+        void (*hook)(void) = __atomic_exchange_n(&allow_test_hook, NULL, __ATOMIC_ACQ_REL);
+        if (hook != NULL)
+            hook();
         err = save_locked();
-        if (err < 0) {                  /* not kept: not done either */
-            lock_flags = spin_lock_irqsave(&policy_lock);
+        lock_flags = spin_lock_irqsave(&policy_lock);
+        if (err < 0)                    /* not kept: not done either */
             place_count--;
-            spin_unlock_irqrestore(&policy_lock, lock_flags);
-        }
+        place_unsaved = SIZE_MAX;       /* saved: trusted from now on */
+        spin_unlock_irqrestore(&policy_lock, lock_flags);
     }
     mutex_unlock(&change_mutex);
     if (err == 0) {

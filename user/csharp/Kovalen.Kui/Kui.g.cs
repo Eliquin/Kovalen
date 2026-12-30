@@ -4,7 +4,7 @@
 // headers (`make kui-cs-binding`); never edited by hand. The host check
 // (`make kui-cs-binding-test`) fails when this file differs from what the
 // generator writes, so the binding always matches the catalogue.
-// kui 1.11: 62 elements (56 offered to a binding), 66 properties.
+// kui 1.12: 62 elements (56 offered to a binding), 66 properties.
 // </auto-generated>
 #nullable enable
 using System.Runtime.InteropServices;
@@ -91,7 +91,7 @@ namespace Kovalen.Kui
     internal static class K
     {
         public const int KUI_VERSION = 1;
-        public const int KUI_VERSION_MINOR = 11;
+        public const int KUI_VERSION_MINOR = 12;
         public const int KUI_ELEMENT_LEAF = 0;
         public const int KUI_ELEMENT_OPEN = 1;
         public const int KUI_ELEMENT_SHUT = 2;
@@ -159,6 +159,7 @@ namespace Kovalen.Kui
         Terminal,
         Folder,
         File,
+        Transfers,
     }
 
     internal static partial class Words
@@ -205,6 +206,7 @@ namespace Kovalen.Kui
             Mark.Terminal => "terminal",
             Mark.Folder => "folder",
             Mark.File => "file",
+            Mark.Transfers => "transfers",
             _ => throw new System.ArgumentOutOfRangeException(nameof(v), v, "not a Mark"),
         };
     }
@@ -453,6 +455,7 @@ namespace Kovalen.Kui
     {
         Plain,
         Search,
+        Bare,
     }
 
     internal static partial class Words
@@ -461,6 +464,7 @@ namespace Kovalen.Kui
         {
             FieldVariant.Plain => "plain",
             FieldVariant.Search => "search",
+            FieldVariant.Bare => "bare",
             _ => throw new System.ArgumentOutOfRangeException(nameof(v), v, "not a FieldVariant"),
         };
     }
@@ -651,7 +655,7 @@ namespace Kovalen.Kui
     public static class KuiCatalog
     {
         public const int Version = 1;
-        public const int VersionMinor = 11;
+        public const int VersionMinor = 12;
         /// <summary>The elements this binding describes, by their catalogue names.</summary>
         public static readonly string[] Offered =
         {
@@ -2148,7 +2152,7 @@ namespace Kovalen.Kui
         internal readonly string? MessageName => null;
     }
 
-    /// <summary>The properties of field: a one-line text box (search: a magnifier, Esc clears)</summary>
+    /// <summary>The properties of field: a one-line text box (search: a magnifier, Esc clears; bare: no face or edge)</summary>
     public struct FieldProps
     {
         /// <summary>names the element among its siblings: its state (the pointer, the focus, a scroll) follows the name, not the place</summary>
@@ -4694,7 +4698,7 @@ namespace Kovalen.Kui
             return Describe("spinner"u8, ref w, props.MessageName, null, null);
         }
 
-        /// <summary>a one-line text box (search: a magnifier, Esc clears)</summary>
+        /// <summary>a one-line text box (search: a magnifier, Esc clears; bare: no face or edge)</summary>
         public ElementId Field(string text, in FieldProps props = default)
         {
             var w = Begin();

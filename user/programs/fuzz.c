@@ -422,7 +422,7 @@ static void remove_new_in_tmp(void)
  * call must be looked at here first: can it wait, end the run, or touch
  * something outside the program? Give it its rule in main()'s switch,
  * then raise this number. */
-_Static_assert(SYS_COUNT == 100, "a new system call: give it its rule in main() first");
+_Static_assert(SYS_COUNT == 101, "a new system call: give it its rule in main() first");
 
 int main(int argc, char **argv)
 {
@@ -479,6 +479,10 @@ int main(int argc, char **argv)
                 a[0] = NET_WIFI_STATUS;
             break;
         case SYS_VOLUME:         a[0] = VOLUME_LIST; break;  /* never eject the test disk */
+        case SYS_CLIPBOARD_HISTORY:                  /* looking only: never the person's
+                                                        history changed or cleared */
+            a[0] = below(2) == 0 ? CLIPBOARD_HISTORY_CONFIG_GET : CLIPBOARD_HISTORY_LIST;
+            break;
         case SYS_POWER_POLICY:   a[0] = POWER_POLICY_BUTTON_CANCEL; break; /* never the lid */
         case SYS_INPUT_CONFIG:   a[0] = INPUT_CONFIG_GET; break; /* never swap the buttons */
         case SYS_CONSOLE_MODE:                       /* looking only: a SET waits */

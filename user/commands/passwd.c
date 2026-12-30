@@ -146,6 +146,9 @@ int main(int argc, char **argv)
                                "(or root, anyone's)");
     else if (err == -EHOSTDOWN || err == -ETIMEDOUT)
         command_error(&c, err, "the account service isn't answering; try again");
+    else if (err == -EROFS)
+        command_error(&c, err, "the accounts can't be saved now (the homes are released - "
+                               "'sudo homes attach' or log in again); nothing was changed");
     else
         command_error(&c, err, "can't change the password of %s", name);
     return command_end(&c);

@@ -47,6 +47,23 @@ int copy_to_user(void *user_destination, const void *kernel_source, size_t size)
 int copy_from_user_atomic(void *kernel_destination, const void *user_source, size_t size);
 
 /*
+ * For a reader holding a MUTEX that others must get quickly (the
+ * display's present: Ctrl+Alt+Backspace waits on its lock; audit 7,
+ * K962). Never sleeps: a page not present yet fails the copy (-EFAULT),
+ * as does a bad address or a no-access page (K93, checked as
+ * copy_from_user does). On -EFAULT drop the mutex, call
+ * user_fault_in_readable on the same bytes (it brings the pages in,
+ * sleeping as needed, or says the address is really bad), take the mutex
+ * again, check what may have changed meanwhile, and try again.
+ * Preemption is off only for the copy itself: keep `size` small (a row).
+ */
+int copy_from_user_nosleep(void *kernel_destination, const void *user_source, size_t size);
+
+/* Fault every page of [user_source, user_source + size) in for reading;
+ * may sleep. 0, or -EFAULT where the program has no readable memory. */
+int user_fault_in_readable(const void *user_source, size_t size);
+
+/*
  * Copy a '\0'-terminated string of at most capacity - 1 characters.
  * Returns its length, -EFAULT, or -ENAMETOOLONG if it doesn't fit.
  */

@@ -870,31 +870,37 @@ static int tx_index(struct transaction *tx)
     return 0;
 }
 
-/* A new buffer for `block` in the transaction (not there yet). */
-static int tx_add(struct volume *v, uint64_t block, struct tx_buffer **out)
+/* A new buffer for `block` in the transaction (not there yet), holding
+ * `data` (one block, kmalloc'd: the transaction owns it from now on, or
+ * it is freed here on failure). */
+static int tx_add_data(struct volume *v, uint64_t block, uint8_t *data, struct tx_buffer **out)
 {
     struct transaction *tx = &v->tx;
+    int err = 0;
     if (v->failed)
-        return -EIO;
-    if (!v->writable || !v->journal.present)
-        return -EROFS;
-    if (tx->count >= TX_BUFFERS_MAX) {
+        err = -EIO;
+    else if (!v->writable || !v->journal.present)
+        err = -EROFS;
+    else if (tx->count >= TX_BUFFERS_MAX) {
         ext4_fail(v, "a change grew too big for the journal");
-        return -EIO;
+        err = -EIO;
     }
-    if (tx->count == tx->capacity) {
+    if (err == 0 && tx->count == tx->capacity) {
         uint32_t capacity = tx->capacity ? tx->capacity * 2 : 64;
         struct tx_buffer *buffers = krealloc(tx->buffers, capacity * sizeof *buffers);
-        if (buffers == NULL)
-            return -ENOMEM;
-        tx->buffers = buffers;
-        tx->capacity = capacity;
+        if (buffers == NULL) {
+            err = -ENOMEM;
+        } else {
+            tx->buffers = buffers;
+            tx->capacity = capacity;
+        }
     }
-    if (tx->slot_count < tx->capacity * 2 && tx_index(tx) < 0)
-        return -ENOMEM;
-    uint8_t *data = kmalloc(v->block_size);
-    if (data == NULL)
-        return -ENOMEM;
+    if (err == 0 && tx->slot_count < tx->capacity * 2 && tx_index(tx) < 0)
+        err = -ENOMEM;
+    if (err < 0) {
+        kfree(data);
+        return err;
+    }
     struct tx_buffer *b = &tx->buffers[tx->count];
     b->block = block;
     b->data = data;
@@ -904,6 +910,14 @@ static int tx_add(struct volume *v, uint64_t block, struct tx_buffer **out)
     tx->slots[s] = ++tx->count;
     *out = b;
     return 0;
+}
+
+static int tx_add(struct volume *v, uint64_t block, struct tx_buffer **out)
+{
+    uint8_t *data = kmalloc(v->block_size);
+    if (data == NULL)
+        return -ENOMEM;
+    return tx_add_data(v, block, data, out);
 }
 
 int ext4_meta_read(struct volume *v, uint64_t block, void *out)
@@ -927,18 +941,25 @@ int ext4_meta_write(struct volume *v, uint64_t block, uint8_t **out)
     }
     if (b != NULL)
         return -EIO;                    /* freed in this transaction: a bug or damage */
-    int err = tx_add(v, block, &b);
-    if (err < 0)
-        return err;
-    err = ext4_read_blocks(v, block, 1, b->data);
+    /* Read first, then join the transaction: a block that can't be read
+     * never enters it, so there is nothing to undo (the old undo rebuilt
+     * the index and, when that failed for memory, left a slot pointing at
+     * the freed buffer: audit 9, K1006). */
+    if (v->failed)
+        return -EIO;
+    if (!v->writable || !v->journal.present)
+        return -EROFS;
+    uint8_t *data = kmalloc(v->block_size);
+    if (data == NULL)
+        return -ENOMEM;
+    int err = ext4_read_blocks(v, block, 1, data);
     if (err < 0) {
-        /* Keep the buffer, as zeros: it must not be written. Undo it. */
-        struct transaction *tx = &v->tx;
-        kfree(b->data);
-        tx->count--;
-        tx_index(tx);
+        kfree(data);
         return err;
     }
+    err = tx_add_data(v, block, data, &b);
+    if (err < 0)
+        return err;
     *out = b->data;
     return 0;
 }

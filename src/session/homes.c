@@ -39,6 +39,7 @@ static struct filesystem *ram;
 static struct filesystem *disk;
 static char disk_mount[FILE_PATH_MAX];  /* "/disk"                       */
 static bool store_on_vault;             /* the accounts on /vault, /home not (K822) */
+static bool disk_refused;               /* a disk took no writes (fall_back_locked) */
 static bool in_session;
 static bool ready;                      /* homes_init() ran           */
 static bool config_bound;               /* something is mounted at /config */
@@ -94,6 +95,8 @@ static bool rescue(void)
     return boot_cmdline_has("rescue") || session_rescue_active();
 }
 
+static char test_only_disk[FILE_PATH_MAX];  /* homes_test_only_disk (homes_lock) */
+
 static struct filesystem *find_disk(char *path_out)
 {
     char path[FILE_PATH_MAX], home[FILE_PATH_MAX];
@@ -108,6 +111,8 @@ static struct filesystem *find_disk(char *path_out)
     }
     for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
         bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
+        if (test_only_disk[0] != '\0' && strcmp(path, test_only_disk) != 0)
+            continue;                   /* (a test's own disk alone) */
         if (disk_path && rescue()) {
             if (path_join(home, sizeof home, "%s/" HOMES_DISK_FOLDER, path) < 0 ||
                 !exists(home))
@@ -351,6 +356,7 @@ static int use_disk(struct filesystem *fs, const char *mount)
         return err;
     }
     disk = fs;
+    disk_refused = false;
     strlcpy(disk_mount, mount, sizeof disk_mount);
     klog_ok("Homes: /home is %s", folder);
     /* The apps' folder before the store: reading the list finishes an
@@ -479,6 +485,30 @@ static int use_ram(void)
     return 0;
 }
 
+/*
+ * homes_lock held: use_disk() failed on the disk find_disk() gave (`fs`;
+ * NULL: there was none), with `err`: /home goes into memory. A disk that
+ * takes no writes - it went read-only (its writes kept failing: the block
+ * cache keeps them), it is full - is not "no disk" for the accounts
+ * (K1022): told plainly, every change to them is refused as unsaved
+ * rather than reported done and forgotten at the next start (a password
+ * changed at the login screen would come back as the old one). The
+ * accounts on the encrypted homes (store_on_vault) stay where they are.
+ */
+static void fall_back_locked(struct filesystem *fs, int err)
+{
+    use_ram();
+    if (store_on_vault)
+        return;
+    bool refused = fs != NULL && (err == -EROFS || err == -EIO || err == -ENOSPC);
+    bool news = refused && !disk_refused;   /* (said once, not at each login) */
+    disk_refused = refused;
+    if (news)
+        klog_fail("Homes: the system disk takes no writes (%s): no change to the accounts "
+                  "can be saved until it does (Disks, `disk retry`)", error_name(err));
+    accounts_store_refused(refused);
+}
+
 /* homes_lock held: a disk if there is one now (and nobody is logged in).
  * Encrypted homes that opened replace a FAT32 disk or RAM. */
 static int leave_locked(void);
@@ -501,9 +531,10 @@ static void choose_locked(void)
         return;
     char mount[FILE_PATH_MAX];
     struct filesystem *fs = find_disk(mount);
-    if (fs != NULL && use_disk(fs, mount) == 0)
+    int err = fs != NULL ? use_disk(fs, mount) : -ENOENT;
+    if (err == 0)
         return;
-    use_ram();
+    fall_back_locked(fs, err);
 }
 
 /* homes_lock held: /home leaves where it is (the disk's binds, or the RAM
@@ -668,6 +699,8 @@ static size_t holders(struct filesystem *fs, char *out, size_t size)
                 int n = ksnprintf(out + used, size - used, "%s%s (%ld)", found > 1 ? ", " : "",
                                   list[i].name, list[i].pid);
                 used += n > 0 ? (size_t)n : 0;
+                if (used >= size)
+                    used = size;        /* cut: ksnprintf answers what it wanted (K989) */
             }
         }
         if (count < 64)
@@ -764,7 +797,7 @@ int homes_reattach(void)
             if (err == 0)
                 err = use_disk(fs, mount);
             if (err < 0 && disk == NULL)
-                use_ram();
+                fall_back_locked(fs, err);
             if (session_name[0] != '\0')
                 homes_create_locked_name(session_name);
             rebind_config_locked();
@@ -839,6 +872,13 @@ void homes_test_choose(void)
     if (on_disk)
         accounts_reload();
     restore(switched, old);
+}
+
+void homes_test_only_disk(const char *mount)
+{
+    mutex_lock(&homes_lock);
+    strlcpy(test_only_disk, mount != NULL ? mount : "", sizeof test_only_disk);
+    mutex_unlock(&homes_lock);
 }
 
 void homes_init(void)
@@ -928,6 +968,13 @@ int homes_create(const char *name, uint32_t uid)
     return err;
 }
 
+static void (*retire_test_hook)(void);  /* tests (K992): as the deleting starts */
+
+void homes_test_retire_hook(void (*hook)(void))
+{
+    __atomic_store_n(&retire_test_hook, hook, __ATOMIC_RELEASE);
+}
+
 int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size)
 {
     char path[FILE_PATH_MAX];
@@ -939,10 +986,29 @@ int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size
     struct cred old = become_root(&switched);
     mutex_lock(&homes_lock);
     int err = 0;
+    char doomed[FILE_PATH_MAX];
+    doomed[0] = '\0';
     if (!exists(path)) {
         err = 0;
     } else if (delete_files) {
-        err = tree_delete(path, NULL);
+        /* Out of the way first, deleted after (audit 8, K992): a whole
+         * home can take minutes, and homes_lock held all that time kept
+         * the next login (and with it every SYS_SESSION call) waiting.
+         * The new name can never be an account's ('.' isn't allowed), so
+         * what a failed delete leaves is root's and nobody's home - even
+         * on FAT32, where a home's owner comes from its folder's name. */
+        err = -EEXIST;
+        for (int n = 1; n < 100 && err == -EEXIST; n++) {
+            int made = n == 1 ? path_join(doomed, sizeof doomed, "%s.deleting", path)
+                              : path_join(doomed, sizeof doomed, "%s.deleting%d", path, n);
+            err = made < 0 ? made : exists(doomed) ? -EEXIST : vfs_rename(path, doomed);
+        }
+        if (err == 0) {
+            give(doomed, UID_ROOT);
+        } else {
+            doomed[0] = '\0';
+            err = tree_delete(path, NULL);  /* can't be moved (open on FAT): here */
+        }
     } else {
         /* "NAME.old" can never be an account's name ('.' isn't allowed),
          * so the files stay root's - even if NAME is made again later. */
@@ -960,13 +1026,21 @@ int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size
         }
     }
     mutex_unlock(&homes_lock);
+    if (doomed[0] != '\0') {
+        void (*hook)(void) = __atomic_exchange_n(&retire_test_hook, NULL, __ATOMIC_ACQ_REL);
+        if (hook != NULL)
+            hook();
+        err = tree_delete(doomed, NULL);
+    }
     restore(switched, old);
     return err;
 }
 
 int homes_session_begin(const char *name, uint32_t uid, char *home_out)
 {
+    mutex_lock(&homes_lock);            /* its readers hold it (audit 8, K996) */
     strlcpy(session_name, name, sizeof session_name);
+    mutex_unlock(&homes_lock);
     char settings[FILE_PATH_MAX];
     if (path_join(home_out, FILE_PATH_MAX, HOME_PATH "/%s", name) < 0 ||
         path_join(settings, sizeof settings, "%s/" HOME_SETTINGS, home_out) < 0)

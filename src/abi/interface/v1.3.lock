@@ -1,0 +1,88 @@
+# Kovalen app interface v1, additions frozen as v1.3 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+clipboard.h:CLIPBOARD_FLAGS_KNOWN 3
+clipboard.h:CLIPBOARD_HISTORY_BYTES_MAX 67108864
+clipboard.h:CLIPBOARD_HISTORY_CLEAR 6
+clipboard.h:CLIPBOARD_HISTORY_CONFIG_GET 0
+clipboard.h:CLIPBOARD_HISTORY_CONFIG_SET 1
+clipboard.h:CLIPBOARD_HISTORY_DELETE 5
+clipboard.h:CLIPBOARD_HISTORY_ITEM_MAX 4194304
+clipboard.h:CLIPBOARD_HISTORY_LIST 2
+clipboard.h:CLIPBOARD_HISTORY_MAX 100
+clipboard.h:CLIPBOARD_HISTORY_OP_COUNT 7
+clipboard.h:CLIPBOARD_HISTORY_PIN 4
+clipboard.h:CLIPBOARD_HISTORY_PINS_MAX 25
+clipboard.h:CLIPBOARD_HISTORY_PREVIEW 128
+clipboard.h:CLIPBOARD_HISTORY_RESTORE 3
+clipboard.h:CLIPBOARD_PRIVATE 2
+clipboard.h:alignof(struct clipboard_history_config) 4
+clipboard.h:alignof(struct clipboard_history_entry) 8
+clipboard.h:offsetof(struct clipboard_history_config, clear_at_logout) 8
+clipboard.h:offsetof(struct clipboard_history_config, enabled) 0
+clipboard.h:offsetof(struct clipboard_history_config, max_items) 4
+clipboard.h:offsetof(struct clipboard_history_config, reserved) 12
+clipboard.h:offsetof(struct clipboard_history_entry, copied) 8
+clipboard.h:offsetof(struct clipboard_history_entry, flags) 52
+clipboard.h:offsetof(struct clipboard_history_entry, formats) 48
+clipboard.h:offsetof(struct clipboard_history_entry, id) 0
+clipboard.h:offsetof(struct clipboard_history_entry, pinned) 56
+clipboard.h:offsetof(struct clipboard_history_entry, preview) 64
+clipboard.h:offsetof(struct clipboard_history_entry, reserved) 60
+clipboard.h:offsetof(struct clipboard_history_entry, size) 16
+clipboard.h:sizeof(struct clipboard_history_config) 16
+clipboard.h:sizeof(struct clipboard_history_entry) 192
+clipboard.h:type(struct clipboard_history_config, clear_at_logout) 4228560087959233995
+clipboard.h:type(struct clipboard_history_config, enabled) 4228560087959233995
+clipboard.h:type(struct clipboard_history_config, max_items) 4228560087959233995
+clipboard.h:type(struct clipboard_history_config, reserved) 4228560087959233995
+clipboard.h:type(struct clipboard_history_entry, copied) 5613958682276620083
+clipboard.h:type(struct clipboard_history_entry, flags) 4228560087959233995
+clipboard.h:type(struct clipboard_history_entry, formats) 4228560087959233995
+clipboard.h:type(struct clipboard_history_entry, id) 2930216532891176188
+clipboard.h:type(struct clipboard_history_entry, pinned) 4228560087959233995
+clipboard.h:type(struct clipboard_history_entry, preview) 5432924390356187490
+clipboard.h:type(struct clipboard_history_entry, reserved) 4228560087959233995
+clipboard.h:type(struct clipboard_history_entry, size) 5527804037237625830
+file.h:FILE_OPEN_FLAGS_ALL 6143
+file.h:FILE_PRIVATE 4096
+net.h:NET_ARP_PINS_MAX 16
+net.h:NET_ARP_PIN_ACTIVE 8
+net.h:NET_ARP_PIN_CURRENT 1
+net.h:NET_ARP_PIN_MAC_HIDDEN 16
+net.h:NET_ARP_PIN_REMOVE 2
+net.h:NET_ARP_PIN_WIRELESS 4
+net.h:NET_FW_ARP_PINS 63
+net.h:NET_FW_ARP_PIN_SET 62
+net.h:alignof(struct net_arp_pin) 8
+net.h:offsetof(struct net_arp_pin, adapter) 12
+net.h:offsetof(struct net_arp_pin, address) 8
+net.h:offsetof(struct net_arp_pin, flags) 0
+net.h:offsetof(struct net_arp_pin, gateway) 4
+net.h:offsetof(struct net_arp_pin, last_claimant) 72
+net.h:offsetof(struct net_arp_pin, last_refused_ms) 64
+net.h:offsetof(struct net_arp_pin, mac) 16
+net.h:offsetof(struct net_arp_pin, refused) 56
+net.h:offsetof(struct net_arp_pin, reserved) 78
+net.h:offsetof(struct net_arp_pin, reserved0) 23
+net.h:offsetof(struct net_arp_pin, ssid) 24
+net.h:offsetof(struct net_arp_pin, ssid_len) 22
+net.h:sizeof(struct net_arp_pin) 80
+net.h:type(struct net_arp_pin, adapter) 4228560087959233995
+net.h:type(struct net_arp_pin, address) 4228560087959233995
+net.h:type(struct net_arp_pin, flags) 4228560087959233995
+net.h:type(struct net_arp_pin, gateway) 4228560087959233995
+net.h:type(struct net_arp_pin, last_claimant) 6629451662385270256
+net.h:type(struct net_arp_pin, last_refused_ms) 2930216532891176188
+net.h:type(struct net_arp_pin, mac) 6629451662385270256
+net.h:type(struct net_arp_pin, refused) 2930216532891176188
+net.h:type(struct net_arp_pin, reserved) 6625511012710518932
+net.h:type(struct net_arp_pin, reserved0) 8770437006160779238
+net.h:type(struct net_arp_pin, ssid) 4765749291113305003
+net.h:type(struct net_arp_pin, ssid_len) 8770437006160779238
+process.h:PROCESS_PROGRAM_KEY 14
+process.h:PROGRAM_KEY_BYTES 32
+protocol.h:WM_NOTIFY_ANSWER_MS 2000
+stats.h:PROCESS_DETAIL_COMMAND_HIDDEN 1024
+stats.h:STATS_SUBJECT 11
+stats.h:STATS_SUBJECT_MAX 48
+syscall.h:SYS_CLIPBOARD_HISTORY 100

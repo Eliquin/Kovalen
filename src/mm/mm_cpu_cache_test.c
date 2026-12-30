@@ -704,8 +704,20 @@ static int shared_checker_main(void *argument)
 
 KTEST(mm_cpu_cache_several_cpus_free_each_others_memory_and_counts_stay_exact)
 {
-    kheap_trim();
-    struct pmm_stats before = pmm_now();
+    /* Counted at rest, as the leak tests count (mm/leakcheck.h; K846):
+     * the raw free-page count this test compared before moved with
+     * everything else the kernel does - slab and kernel-table pages
+     * placed differently, page and block caches filled by services still
+     * starting (it failed once, 5 pages short, as the first test after
+     * boot on one CPU). The snapshot counts those pages as in use, waits
+     * for ended threads and earlier tests' work, and leaves the block
+     * cache out (this test does no disk work); the heap's objects are
+     * still counted one by one, so a lost block or page still shows. The
+     * memory keeper is held still, as in the test above, so it can't
+     * empty a cache inside the window. */
+    reclaim_hold_keeper_for_tests(true);
+    struct mem_snapshot mem_before, mem_after;
+    mem_snapshot_now(&mem_before);
     struct kheap_stats heap_before = heap_now();
 
     struct shared_tables *t = kzalloc(sizeof *t);
@@ -742,19 +754,20 @@ KTEST(mm_cpu_cache_several_cpus_free_each_others_memory_and_counts_stay_exact)
     kfree(t);
     kfree(w);
 
-    /* As mm_stress: other kernel work may hold a few blocks or pages for
-     * a moment; give it up to 2 s to settle. A leak never does. */
-    struct pmm_stats after;
-    struct kheap_stats heap_after;
-    for (int tries = 0;; tries++) {
-        kheap_trim();
-        pmm_get_stats(&after);
-        kheap_get_stats(&heap_after);
-        if ((after.free_pages == before.free_pages &&
-             heap_after.live_allocations == heap_before.live_allocations) || tries == 40)
-            break;
-        thread_sleep_ms(50);
-    }
+    bool rested = mem_settle_like_apart_from_disk_cache(&mem_before, 2000, &mem_after);
+    kheap_trim();                       /* the CPUs' caches given back, as before */
+    struct kheap_stats heap_after = heap_now();
+    if (mem_pages_apart_from_disk_cache(&mem_after) != mem_pages_apart_from_disk_cache(&mem_before) ||
+        mem_heap_apart_from_disk_cache(&mem_after) != mem_heap_apart_from_disk_cache(&mem_before))
+        kprintf("    pages %lu before, %lu after (free %lu/%lu, kernel tables %lu/%lu, cache "
+                "pages %lu/%lu); heap objects %lu/%lu\n    ",
+                mem_pages_apart_from_disk_cache(&mem_before),
+                mem_pages_apart_from_disk_cache(&mem_after), mem_before.free_pages,
+                mem_after.free_pages, mem_before.kernel_tables, mem_after.kernel_tables,
+                mem_before.cache_pages, mem_after.cache_pages,
+                mem_heap_apart_from_disk_cache(&mem_before),
+                mem_heap_apart_from_disk_cache(&mem_after));
+    reclaim_hold_keeper_for_tests(false);
     kprintf("    %d consistency checks ran meanwhile\n    ", checks);
 
     KCHECK(started);
@@ -762,8 +775,16 @@ KTEST(mm_cpu_cache_several_cpus_free_each_others_memory_and_counts_stay_exact)
     KCHECK_EQ(refused, 0);
     KCHECK_EQ(inconsistent, 0);
     KCHECK(checks > 0);
-    KCHECK_EQ(heap_after.live_allocations, heap_before.live_allocations);
-    KCHECK_EQ(heap_after.live_requested, heap_before.live_requested);
+    KCHECK(rested);
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&mem_after),
+              mem_pages_apart_from_disk_cache(&mem_before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&mem_after),
+              mem_heap_apart_from_disk_cache(&mem_before));
+    /* The bytes asked for too, when no cache record came or went in the
+     * window (each is a heap block of its own; their count is above). */
+    if (mem_after.cache_pages == mem_before.cache_pages &&
+        mem_after.disk_cache_blocks == mem_before.disk_cache_blocks &&
+        heap_after.live_allocations == heap_before.live_allocations)
+        KCHECK_EQ(heap_after.live_requested, heap_before.live_requested);
     KCHECK_EQ(heap_after.cpu_cached_objects, 0);
-    KCHECK_EQ(after.free_pages, before.free_pages);
 }

@@ -286,8 +286,13 @@ static bool read_groups(struct transfers *t)
             while (g < t->group_count && t->groups[g].reason != reason)
                 g++;
             if (g == t->group_count)
-                t->groups[t->group_count++] = (struct tw_group){ reason, items[i].kind, 0 };
+                t->groups[t->group_count++] = (struct tw_group){ reason, 0, 0 };
             t->groups[g].count++;
+            for (uint8_t d = TJ_DECIDE_RETRY; d <= TJ_DECIDE_MAX; d++)
+                if (tp_decision_allowed((enum tj_reason)reason, items[i].kind,
+                                        tp_seen_kind(items[i].seen_kind, items[i].kind),
+                                        (enum tj_decision)d))
+                    t->groups[g].allowed |= (uint8_t)(1u << d);
         }
         free(items);
         if (next == 0)
@@ -980,7 +985,8 @@ int tw_row_decisions(const struct tx_file_record *f, uint8_t *out, int max)
     if (f->state != TJ_ASIDE)
         return 0;
     for (size_t i = 0; i < TW_DECISIONS && n < max; i++)
-        if (tp_decision_allowed((enum tj_reason)f->reason, f->kind, f->kind,
+        if (tp_decision_allowed((enum tj_reason)f->reason, f->kind,
+                                tp_seen_kind(f->seen_kind, f->kind),
                                 (enum tj_decision)order[i]))
             out[n++] = order[i];
     return n;

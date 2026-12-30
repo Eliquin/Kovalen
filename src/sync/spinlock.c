@@ -10,6 +10,8 @@
 #include "lib/format.h"
 #include "lib/klog.h"
 #include "lib/panic.h"
+#include "lib/string.h"
+#include "arch/x86_64/cpu.h"
 
 /*
  * HOW LONG IS "STUCK"?
@@ -40,8 +42,8 @@
  * for every 5 s of the time limit - still ends the wait with a report.
  *
  * The holder can read 0 for a moment while the lock changes hands: it is
- * written right AFTER the exchange that wins the lock and cleared right
- * BEFORE the store that frees it. The report says so; it never reads 0 as
+ * written right AFTER the ticket comes up and cleared right BEFORE the
+ * store that serves the next one. The report says so; it never reads 0 as
  * "free" (spinlock.h, struct spinlock).
  */
 #define SINGLE_CPU_SPIN_LIMIT   (1ull << 24)
@@ -65,7 +67,43 @@ static uint64_t multi_cpu_spin_limit(uint32_t seconds)
     return MULTI_CPU_SPINS_PER_5_S * (fives > 0 ? fives : 1);
 }
 
-void spin_lock_contended(struct spinlock *lock)
+static void spin_wait_turn(struct spinlock *lock, uint32_t ticket);
+
+/* Tickets unless spinlock_mode_configure finds a hypervisor (spinlock.h). */
+bool spin_tickets = true;
+
+/* Is the wait over: our ticket served, or (test-and-set) the lock free and
+ * taken? The acquire load that sees our ticket pairs with the last
+ * holder's release store of `owner`. A test-and-set waiter re-reads the
+ * mode on every spin: once the tests switch to tickets, newcomers queue
+ * and the lock would only be free between two of them, so it could wait
+ * for ever; it draws a ticket then and waits in line like them. */
+static inline bool spin_turn(struct spinlock *lock, uint32_t *ticket)
+{
+    if (*ticket != SPIN_NO_TICKET)
+        return __atomic_load_n(&lock->owner, __ATOMIC_ACQUIRE) == (uint16_t)*ticket;
+    if (__builtin_expect(__atomic_load_n(&spin_tickets, __ATOMIC_RELAXED), 0)) {
+        uint32_t old = __atomic_fetch_add(&lock->word, SPIN_TICKET_ONE, __ATOMIC_ACQUIRE);
+        if (spin_word_free(old))
+            return true;
+        *ticket = old >> 16;
+        return false;
+    }
+    return spin_try_take(lock);
+}
+
+void spin_lock_contended(struct spinlock *lock, uint32_t ticket)
+{
+    /* Wait with interrupts off (spinlock.h, A WAITER IS NOT INTERRUPTED):
+     * a ticket in line must not be held by an interrupt handler that
+     * itself waits for a lock whose holder waits behind that ticket. Put
+     * back as they were once the lock is ours. */
+    uint64_t irq = irq_save();
+    spin_wait_turn(lock, ticket);
+    irq_restore(irq);
+}
+
+static void spin_wait_turn(struct spinlock *lock, uint32_t ticket)
 {
     uint64_t spins = 0;
     uint64_t started = 0;
@@ -80,10 +118,10 @@ void spin_lock_contended(struct spinlock *lock)
     uint32_t holder = __atomic_load_n(&lock->holder, __ATOMIC_RELAXED);
     const void *taken_at = __atomic_load_n(&lock->taken_at, __ATOMIC_RELAXED);
     uint64_t long_from = 0;
-    do {
-        /* Spin on a plain read until it LOOKS free, then retry the
-         * exchange. Cheaper for the caches than exchanging in a loop. */
-        while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
+    /* Wait for our turn, reading only (spinlock.h, A TICKET LOCK), or
+     * for the lock to be free (test-and-set: the read comes first). */
+    {
+        while (!spin_turn(lock, &ticket)) {
             cpu_relax();
             smp_service_requests();         /* see "SEVERAL CPUS" in spinlock.h */
             spins++;
@@ -108,7 +146,7 @@ void spin_lock_contended(struct spinlock *lock)
             if (spins > multi_cpu_spin_limit(limit_s))
                 spinlock_stuck(lock, waited, spins, SPIN_STUCK_SPINS);
         }
-    } while (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) != 0);
+    }
     if (!timed && long_from == 0)
         return;                             /* short and untimed: done */
     uint64_t waited_tsc = tsc_read_raw() - (timed ? tsc_start : long_from);
@@ -118,6 +156,47 @@ void spin_lock_contended(struct spinlock *lock)
         this_cpu_max_u64(sync.spin_wait_tsc_max, waited_tsc);
     }
     sync_note_spin_wait(lock->name, waited_tsc, __builtin_return_address(0), holder, taken_at);
+}
+
+/* ------------------------------------------------------------- the mode -- */
+
+bool spinlock_mode_parse(const char *value, bool *tickets)
+{
+    if (value != NULL && strcmp(value, "ticket") == 0) {
+        *tickets = true;
+        return true;
+    }
+    if (value != NULL && strcmp(value, "tas") == 0) {
+        *tickets = false;
+        return true;
+    }
+    return false;
+}
+
+bool spinlock_mode_configure(const char *value)
+{
+    uint32_t a, b, c, d;
+    cpuid(1, &a, &b, &c, &d);
+    bool hypervisor = (c & (1u << 31)) != 0;
+    bool tickets = !hypervisor;
+    const char *why = hypervisor ? "a hypervisor runs us: test-and-set"
+                                 : "real hardware: tickets, first come first served";
+    bool chosen;
+    if (value != NULL && spinlock_mode_parse(value, &chosen)) {
+        tickets = chosen;
+        why = chosen ? "spinlock=ticket" : "spinlock=tas";
+    } else if (value != NULL) {
+        klog_warn("Spinlocks: \"spinlock=%s\" refused (ticket or tas); choosing by the "
+                  "processor", value);
+    }
+    __atomic_store_n(&spin_tickets, tickets, __ATOMIC_RELAXED);
+    klog_info("Spinlocks: %s", why);
+    return tickets;
+}
+
+bool spinlock_set_tickets_for_tests(bool tickets)
+{
+    return __atomic_exchange_n(&spin_tickets, tickets, __ATOMIC_RELAXED);
 }
 
 /* ------------------------------------------------------------ the option -- */

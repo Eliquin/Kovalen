@@ -21,6 +21,7 @@
 #include "lib/format.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "sched/thread.h"
 
 #define VOL     "/tmp/kthome"
 
@@ -500,4 +501,134 @@ KTEST(config_not_shown_is_read_only_and_said)
     KCHECK_EQ(put(CONFIG_PATH "/ktcfg-test", "x"), 0);
     KCHECK_EQ(vfs_unlink(CONFIG_PATH "/ktcfg-test"), 0);
     KCHECK_EQ(tree_delete(HOME_PATH "/ktcfg", NULL), 0);
+}
+
+/* Audit 8 (K992): deleting a whole home happens with homes_lock free -
+ * moved out of the way under it (to NAME.deleting, a name no account can
+ * have), deleted after. Before, the next login and every SYS_SESSION call
+ * waited for the whole delete. The hook runs as the deleting starts: the
+ * lock must be free then. */
+static bool retire_lock_free;
+static bool retire_moved;
+
+static int retire_probe(void *argument)
+{
+    (void)argument;
+    (void)homes_released();             /* takes homes_lock */
+    __atomic_store_n(&retire_lock_free, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void retire_hook(void)
+{
+    retire_moved = stat_of(HOME_PATH "/ktretire") == -ENOENT &&
+                   stat_of(HOME_PATH "/ktretire.deleting") == 0;
+    struct thread *t = thread_create("kt-retire-probe", retire_probe, NULL);
+    if (t == NULL)
+        return;
+    for (int i = 0; i < 200 && !__atomic_load_n(&retire_lock_free, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(10);
+    thread_detach(t);                   /* (it ends by itself once the lock is free) */
+}
+
+KTEST(a_home_is_deleted_without_holding_the_homes_lock)
+{
+    struct cred saved = cred_set_current(CRED_ROOT);
+    vfs_mkdir(HOME_PATH "/ktretire");
+    vfs_mkdir(HOME_PATH "/ktretire/Documents");
+    char path[FILE_PATH_MAX];
+    for (int i = 0; i < 20; i++) {
+        ksnprintf(path, sizeof path, HOME_PATH "/ktretire/Documents/f%d.txt", i);
+        put(path, "a file of the home being deleted");
+    }
+    cred_set_current(saved);
+    retire_lock_free = retire_moved = false;
+    homes_test_retire_hook(retire_hook);
+    char kept[FILE_PATH_MAX];
+    int err = homes_retire("ktretire", true, kept, sizeof kept);
+    homes_test_retire_hook(NULL);
+    KCHECK_EQ(err, 0);
+    KCHECK(retire_moved);
+    KCHECK(__atomic_load_n(&retire_lock_free, __ATOMIC_ACQUIRE));
+    KCHECK_EQ(stat_of(HOME_PATH "/ktretire"), -ENOENT);
+    KCHECK_EQ(stat_of(HOME_PATH "/ktretire.deleting"), -ENOENT);
+}
+
+/*
+ * K1022: the system disk is there but takes no writes - it went read-only
+ * (the hardware-fault test's dying disk: its writes kept failing after
+ * the first cache flush, and the block cache holds them). The homes
+ * can't be laid out on it, so /home goes into memory; the accounts must
+ * NOT then act as if there were no disk, taking a new password as done
+ * and losing it at the next start: every change is refused as unsaved
+ * (-EROFS, which the login screen reports as "could not be saved"),
+ * while the passwords in memory keep working and root is not locked.
+ * Until K1022 audit 9's FAT barriers (K1008) made the layout fail on
+ * such a disk, homes fell back to "no disk", and the change was reported
+ * saved.
+ */
+#define RODISK "/disk42"
+
+KTEST(a_system_disk_that_takes_no_writes_refuses_account_changes)
+{
+    accounts_test_mode(true);
+    char where[FILE_PATH_MAX];
+    bool was_on_disk = homes_where(where, sizeof where);
+    if (was_on_disk)
+        KCHECK_EQ(homes_to_memory(), 0);
+    account_delete("ktrefuse");
+    uint32_t uid = 0;
+    KCHECK_EQ(account_create("ktrefuse", "refuse pw 1", &uid), 0);
+
+    struct block_device *ro = ramdisk_create("ktrodisk", 40u * 2048);
+    KCHECK(ro != NULL);
+    struct cred saved = cred_begin_system_work();
+    int err = ro != NULL ? block_register(ro) : -ENOMEM;
+    if (err == 0)
+        err = fat_format(ro, "KTRODISK");
+    if (err == 0)
+        err = storage_mount(ro, RODISK, NULL);
+    if (err == 0)
+        err = block_sync(ro);
+    cred_end_system_work(saved);
+    KCHECK_EQ(err, 0);
+    if (err == 0) {
+        /* Its writes failed for good: the block layer holds it read-only
+         * (as quarantine_locked does), its volume still mounted. */
+        __atomic_store_n(&ro->read_only, true, __ATOMIC_RELEASE);
+        homes_test_only_disk(RODISK);
+        homes_test_choose();
+        homes_test_only_disk(NULL);
+
+        KCHECK(!homes_where(where, sizeof where));      /* /home in memory */
+        KCHECK(!accounts_persistent());
+        /* The change is refused as not saved; nothing changed. */
+        KCHECK_EQ(account_change_password("ktrefuse", "refuse pw 1", "refuse pw 2"), -EROFS);
+        struct cred who;
+        KCHECK_EQ(account_check_password("ktrefuse", "refuse pw 1", &who), 0);
+        KCHECK_EQ(account_check_password("ktrefuse", "refuse pw 2", &who), -EACCES);
+        /* Not locked for a disk's fault: root and the rest still log in. */
+        KCHECK_EQ(account_store_locked(), 0u);
+        KCHECK_EQ(account_create("ktrefuse2", "refuse pw 3", &uid), -EROFS);
+
+        __atomic_store_n(&ro->read_only, false, __ATOMIC_RELEASE);
+    }
+    /* Back as it was (the disk gone: the refusal ends with it). */
+    saved = cred_begin_system_work();
+    if (err == 0 || ro != NULL) {
+        storage_unmount(RODISK);
+        vfs_rmdir(RODISK);
+    }
+    cred_end_system_work(saved);
+    if (ro != NULL) {
+        block_unregister(ro);
+        ramdisk_destroy(ro);
+    }
+    homes_test_choose();
+    if (!was_on_disk)
+        KCHECK_EQ(account_change_password("ktrefuse", "refuse pw 1", "refuse pw 2"), 0);
+    account_delete("ktrefuse");
+    account_delete("ktrefuse2");
+    if (was_on_disk)
+        KCHECK(homes_where(where, sizeof where));
 }

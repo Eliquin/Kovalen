@@ -1522,14 +1522,36 @@ int wm_notify(const char *title, const char *body, const char *icon)
     copy_text(n.body, body != NULL ? body : "", sizeof n.body);
     copy_text(n.icon, icon != NULL ? icon : "", sizeof n.icon);
     /* Connected: the line we have. Otherwise a one-off message to the
-     * desktop's port - no hello needed for this. */
-    if (wm.mode == ON_DESKTOP)
-        return port_send(wm.server, &n, sizeof n, NO_HANDLE, 0);
-    int server = port_lookup(WM_PORT_NAME);
+     * desktop's port - no hello needed for this. With it, a port for the
+     * desktop's word that we were named (protocol.h, WM_NOTIFY): a
+     * program that ends right after this is still named, not refused. */
+    int server = wm.mode == ON_DESKTOP ? wm.server : port_lookup(WM_PORT_NAME);
     if (server < 0)
         return server;
-    int err = port_send(server, &n, sizeof n, NO_HANDLE, 0);
-    handle_close(server);
+    int answer = port_create();
+    int err = answer < 0 ? answer
+            : port_send(server, &n, sizeof n, answer, RIGHT_SEND | RIGHT_TRANSFER);
+    if (server != wm.server)
+        handle_close(server);
+    if (answer < 0)
+        return err;
+    if (err == 0) {
+        /* The word, or the time-out (an older desktop never answers):
+         * the notification was sent either way. */
+        uint64_t deadline = uptime_ms() + WM_NOTIFY_ANSWER_MS;
+        struct wm_header done;
+        struct port_message_info info;
+        for (;;) {
+            uint64_t now = uptime_ms();
+            long got = port_receive(answer, &done, sizeof done, &info,
+                                    now < deadline ? deadline - now : 0);
+            if (got >= 0 && info.handle >= 0)
+                handle_close(info.handle);
+            if (got != -EINTR || now >= deadline)
+                break;
+        }
+    }
+    handle_close(answer);
     return err;
 }
 

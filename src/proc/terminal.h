@@ -68,8 +68,9 @@ struct terminal *terminal_test_make(void);
 /* Output. Waits while the output ring is full (the window will make
  * room), unless the terminal is hung up (the text is then dropped) or
  * the caller may not sleep (holding a spinlock: what doesn't fit is
- * dropped). Interruptible waits end with -EINTR (a killed program).
- * Returns the bytes taken. */
+ * dropped). Interruptible waits end with -EINTR (a killed program or a
+ * signal); the others (kernel prints) only when the thread is asked to
+ * stop (audit 7, K963). Returns the bytes taken. */
 long terminal_write(struct terminal *t, const char *data, size_t length, bool interruptible);
 /* kprintf into a terminal. */
 void terminal_vprintf(struct terminal *t, const char *format, va_list args);
@@ -90,6 +91,9 @@ struct console_state *terminal_console(struct terminal *t);
 
 /* Ctrl+C presses so far, and whether the window is gone. */
 uint64_t terminal_interrupts(struct terminal *t);
+/* The program that had the keyboard when Ctrl+C was last pressed (0: the
+ * shell itself, or never pressed; K892). */
+int64_t  terminal_interrupt_holder(struct terminal *t);
 bool     terminal_hung_up(struct terminal *t);
 
 /* The program the shell waits for (0: the shell itself). */

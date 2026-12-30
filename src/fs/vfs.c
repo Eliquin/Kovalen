@@ -19,6 +19,7 @@
 #include "security/security.h"
 #include "security/agents.h"
 #include "mm/kheap.h"
+#include "mm/pmm.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
@@ -336,9 +337,12 @@ static bool hidden_private(struct filesystem *fs, const char *relative, const st
     memcpy(entry, relative, length);
     entry[length] = '\0';
     struct file_info info;
-    if (fs->ops->stat(fs, entry, &info) < 0)
+    int err = fs->ops->stat(fs, entry, &info);
+    if (err == -ENOENT || err == -ENOTDIR)
         return false;                   /* not there: the operation says so */
-    return info.uid != c->uid;
+    /* Any other failure (memory, the disk) can't tell whose it is: hidden,
+     * failing closed (audit 9, K1005). */
+    return err < 0 || info.uid != c->uid;
 }
 
 /*
@@ -367,8 +371,11 @@ static int check_traverse(struct filesystem *fs, const char *relative, const str
         memcpy(prefix, relative, n);
         prefix[n] = '\0';
         struct file_info info;
-        if (fs->ops->stat(fs, prefix, &info) < 0)
-            return 0;
+        int err = fs->ops->stat(fs, prefix, &info);
+        if (err == -ENOENT || err == -ENOTDIR)
+            return 0;                   /* missing: the operation says so */
+        if (err < 0)
+            return err;                 /* can't check: refused (K1005) */
         if (info.type == FILE_TYPE_DIR && cred_check(c, &info, ACCESS_EXEC) < 0)
             return -EACCES;
         const char *slash = strchr(relative + (n > 0 ? n + 1 : 0), '/');
@@ -437,13 +444,39 @@ static int check_open(struct filesystem *fs, const char *relative, unsigned flag
     err = fs->ops->stat(fs, relative, &info);
     if (err == -ENOENT)
         return (flags & FILE_CREATE) ? check_create(fs, relative, c) : 0;
+    if (err == -ENOTDIR)
+        return 0;                       /* the driver says so */
     if (err < 0)
-        return 0;
+        return err;                     /* the rights can't be read: refused, never
+                                         * waved through (audit 9, K1005) */
     if ((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE))
         return 0;                       /* the driver says -EEXIST */
     unsigned want = ((flags & FILE_READ) ? ACCESS_READ : 0) |
                     ((flags & (FILE_WRITE | FILE_TRUNCATE | FILE_APPEND)) ? ACCESS_WRITE : 0);
     return want ? cred_check(c, &info, want) : 0;
+}
+
+/*
+ * Lock held. "Protected regular files" (Linux's fs.protected_regular=1;
+ * audit 9, K1014): an open that may create (FILE_CREATE without
+ * FILE_EXCLUSIVE) finds the file there already, in a sticky folder anyone
+ * may write (/tmp, /dev/shm), owned by another account than the caller
+ * and than the folder: someone planted it under a name the caller meant
+ * to make. Refused (-EACCES), root included - root's careless "create
+ * /tmp/x" is exactly what a planted file aims at.
+ */
+static int check_planted(struct filesystem *fs, const char *relative,
+                         const struct file_info *file, const struct cred *c)
+{
+    if (file->type != FILE_TYPE_FILE || file->uid == c->uid)
+        return 0;
+    char parent[FILE_PATH_MAX];
+    parent_of(relative, parent);
+    struct file_info dir;
+    if (fs->ops->stat(fs, parent, &dir) < 0)
+        return 0;                       /* the open says what is wrong */
+    bool open_sticky = (dir.mode & 01000) && (dir.mode & 0002);
+    return open_sticky && file->uid != dir.uid ? -EACCES : 0;
 }
 
 /* Lock held. May `c` make a FILE_UNNAMED file in the folder `relative`?
@@ -757,6 +790,10 @@ int vfs_bind(const char *path, const char *target)
     return err;
 }
 
+/* Bumped whenever an entry leaves the mount table (the ones after it move
+ * down): a walk by index that let mount_lock go starts again (K1016). */
+static uint64_t mounts_removed;
+
 /* Remove mount i (mount_lock held, no users). Returns the filesystem. */
 static struct filesystem *remove_mount(size_t i)
 {
@@ -764,6 +801,7 @@ static struct filesystem *remove_mount(size_t i)
     for (size_t j = i; j + 1 < mount_count; j++)
         mounts[j] = mounts[j + 1];
     mount_count--;
+    mounts_removed++;
     return fs;
 }
 
@@ -1011,51 +1049,93 @@ int vfs_unmount_all(void)
  * number of programs running from it. Files are told apart like the page
  * cache does (fs, node: every open of a FAT, exFAT, ramfs or bootfs file
  * has the same node; NTFS is read-only and never listed).
+ *
+ * Entries are made as needed and hashed by (fs, node) (audit 9, K1004).
+ * Until then a fixed table of 256 served the whole machine: one account
+ * holding 256 files open for writing (two programs' handles) made every
+ * other open for writing - other people's saves, the security store, the
+ * logs - and every start of an installed app fail. Now there is no shared
+ * limit to fill: each entry stands for at least one open handle or one
+ * running program, so what an account can take is bounded by its own
+ * process and handle limits (proc: 128 processes of 128 handles), and an
+ * entry is a few dozen bytes. Only a real shortage of memory refuses.
  */
-#define WRITE_ACCESS_MAX 256
+#define WRITE_ACCESS_BUCKETS 256
 
-static struct write_access {
-    struct filesystem *fs;
-    void              *node;
-    int32_t            count;
-} write_access[WRITE_ACCESS_MAX];
+struct write_access {
+    struct write_access *next;
+    struct filesystem   *fs;
+    void                *node;
+    int32_t              count;
+};
+static struct write_access *write_access_table[WRITE_ACCESS_BUCKETS];
+static uint64_t write_access_entries;       /* for the tests */
 static struct spinlock write_access_lock = SPINLOCK_INIT("write access");
 
-/* The entry for (fs, node), or a free one if `make`; NULL if none. Lock held. */
-static struct write_access *write_access_find(struct filesystem *fs, void *node, bool make)
+static struct write_access **write_access_bucket(struct filesystem *fs, void *node)
 {
-    struct write_access *free_entry = NULL;
-    for (size_t i = 0; i < WRITE_ACCESS_MAX; i++) {
-        struct write_access *w = &write_access[i];
-        if (w->count != 0 && w->fs == fs && w->node == node)
+    uint64_t h = ((uintptr_t)fs >> 4) * 0x9E3779B97F4A7C15ull ^ (uintptr_t)node >> 4;
+    h *= 0xC2B2AE3D27D4EB4Full;
+    return &write_access_table[(h >> 32) % WRITE_ACCESS_BUCKETS];
+}
+
+/* The entry for (fs, node), or NULL. Lock held. */
+static struct write_access *write_access_find(struct filesystem *fs, void *node)
+{
+    for (struct write_access *w = *write_access_bucket(fs, node); w != NULL; w = w->next)
+        if (w->fs == fs && w->node == node)
             return w;
-        if (w->count == 0 && free_entry == NULL)
-            free_entry = w;
-    }
-    if (!make || free_entry == NULL)
-        return NULL;
-    free_entry->fs = fs;
-    free_entry->node = node;
-    return free_entry;
+    return NULL;
 }
 
 /* +1 (an open that writes) or -1 (a running program); -ETXTBSY if the
- * other kind holds the file, -ENOMEM if the table is full. */
+ * other kind holds the file, -ENOMEM if there is no memory for an entry. */
 static int write_access_add(struct vfs_file *file, int delta)
 {
     if (file->fs->read_only || file->type != FILE_TYPE_FILE)
         return 0;
-    spin_lock(&write_access_lock);
-    struct write_access *w = write_access_find(file->fs, file->node, true);
-    int err = 0;
-    if (w == NULL)
-        err = -ENOMEM;
-    else if ((delta > 0 && w->count < 0) || (delta < 0 && w->count > 0))
-        err = -ETXTBSY;
-    else
-        w->count += delta;
-    spin_unlock(&write_access_lock);
-    return err;
+    struct write_access *fresh = NULL;
+    for (;;) {
+        spin_lock(&write_access_lock);
+        struct write_access *w = write_access_find(file->fs, file->node);
+        if (w == NULL && fresh != NULL) {
+            /* Made outside the lock (no allocation under a spinlock). */
+            struct write_access **bucket = write_access_bucket(file->fs, file->node);
+            fresh->fs = file->fs;
+            fresh->node = file->node;
+            fresh->count = 0;
+            fresh->next = *bucket;
+            *bucket = fresh;
+            write_access_entries++;
+            w = fresh;
+            fresh = NULL;
+        }
+        if (w != NULL) {
+            int err = 0;
+            if ((delta > 0 && w->count < 0) || (delta < 0 && w->count > 0))
+                err = -ETXTBSY;
+            else
+                w->count += delta;
+            /* A refused first use leaves no empty entry behind. */
+            bool drop = w->count == 0;
+            if (drop) {
+                struct write_access **at = write_access_bucket(file->fs, file->node);
+                while (*at != w)
+                    at = &(*at)->next;
+                *at = w->next;
+                write_access_entries--;
+            }
+            spin_unlock(&write_access_lock);
+            kfree(fresh);                   /* someone else made it first */
+            if (drop)
+                kfree(w);
+            return err;
+        }
+        spin_unlock(&write_access_lock);
+        fresh = kmalloc(sizeof *fresh);
+        if (fresh == NULL)
+            return -ENOMEM;
+    }
 }
 
 static void write_access_drop(struct vfs_file *file, int delta)
@@ -1063,11 +1143,31 @@ static void write_access_drop(struct vfs_file *file, int delta)
     if (file->fs->read_only || file->type != FILE_TYPE_FILE)
         return;
     spin_lock(&write_access_lock);
-    struct write_access *w = write_access_find(file->fs, file->node, false);
+    struct write_access *w = write_access_find(file->fs, file->node);
     KASSERT(w != NULL && (delta > 0 ? w->count > 0 : w->count < 0));
-    if (w != NULL)
+    bool drop = false;
+    if (w != NULL) {
         w->count -= delta;
+        drop = w->count == 0;
+        if (drop) {
+            struct write_access **at = write_access_bucket(file->fs, file->node);
+            while (*at != w)
+                at = &(*at)->next;
+            *at = w->next;
+            write_access_entries--;
+        }
+    }
     spin_unlock(&write_access_lock);
+    if (drop)
+        kfree(w);
+}
+
+uint64_t vfs_write_access_entries(void)
+{
+    spin_lock(&write_access_lock);
+    uint64_t n = write_access_entries;
+    spin_unlock(&write_access_lock);
+    return n;
 }
 
 int vfs_deny_write(struct vfs_file *file)
@@ -1158,9 +1258,11 @@ static int beneath_check_locked(struct filesystem *fs, const char *relative,
 static int open_at(const char *path, unsigned flags, const struct beneath *b,
                    struct vfs_file **out)
 {
-    if (flags & ~FILE_OPEN_FLAGS)
+    if (flags & ~FILE_OPEN_FLAGS_ALL)
         return -EINVAL;
     if ((flags & (FILE_TRUNCATE | FILE_APPEND)) && !(flags & FILE_WRITE))
+        return -EINVAL;
+    if ((flags & FILE_PRIVATE) && !(flags & FILE_CREATE))
         return -EINVAL;
     if ((flags & FILE_EXCLUSIVE) && !(flags & FILE_CREATE))
         return -EINVAL;
@@ -1255,8 +1357,32 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
     }
     if (err == 0 && (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE)))
         err = security_store_guard(fs, relative);   /* root included (S4) */
+    /* Will this open make the file? (For FILE_PRIVATE and the planted-file
+     * rule; under the lock, so the answer holds until the open.) */
+    bool creating = false;
+    if (err == 0 && (flags & FILE_CREATE) && !(flags & FILE_UNNAMED)) {
+        struct file_info there;
+        int s = fs->ops->stat(fs, relative, &there);
+        creating = s == -ENOENT;
+        if (s == 0 && !(flags & FILE_EXCLUSIVE))
+            err = check_planted(fs, relative, &there, &cred);
+    }
     if (err == 0)
         err = fs->ops->open(fs, relative, driver_flags, file);
+    if (err == 0 && creating && (flags & FILE_PRIVATE) && fs->ops->chmod != NULL &&
+        file->type == FILE_TYPE_FILE) {
+        /* Still under the lock that made it: nobody else has opened it.
+         * If its mode can't be set it goes again - never left wider than
+         * asked (K1013). FAT and exFAT keep no rights per file: their
+         * chmod takes only the read-only bit, which 0600 leaves off. */
+        int m = fs->ops->chmod(fs, relative, 0600);
+        if (m < 0 && m != -ENOSYS) {
+            fs->ops->close(file);
+            if (fs->ops->unlink != NULL)
+                fs->ops->unlink(fs, relative);
+            err = m;
+        }
+    }
     if (err == 0) {
         fs->open_files++;
         bool is_dir = file->type == FILE_TYPE_DIR;
@@ -1741,7 +1867,7 @@ bool vfs_file_has_writers(struct vfs_file *file)
     if (file->fs->read_only || file->type != FILE_TYPE_FILE)
         return false;
     spin_lock(&write_access_lock);
-    struct write_access *w = write_access_find(file->fs, file->node, false);
+    struct write_access *w = write_access_find(file->fs, file->node);
     bool writers = w != NULL && w->count > 0;
     spin_unlock(&write_access_lock);
     return writers;
@@ -2202,26 +2328,36 @@ int vfs_statfs(const char *path, struct fs_info *out)
     return NAME_OP(path, FOLLOW, false, statfs_checked(fs, relative, out));
 }
 
-static int serial_of(struct filesystem *fs, uint32_t *out)
+/* A volume's serial and plug number name the device: an agent learns
+ * them only for a place its grants cover, as for statfs (audit 9, K1010). */
+static int serial_of(struct filesystem *fs, const char *relative, uint32_t *out)
 {
+    struct cred cred = cred_current();
+    int err = agent_check(fs, relative, &cred, false);
+    if (err < 0)
+        return err;
     *out = fs->volume_serial;
     return 0;
 }
 
 int vfs_volume_serial(const char *path, uint32_t *out)
 {
-    return NAME_OP(path, FOLLOW, false, serial_of(fs, out));
+    return NAME_OP(path, FOLLOW, false, serial_of(fs, relative, out));
 }
 
-static int plug_of(struct filesystem *fs, uint64_t *out)
+static int plug_of(struct filesystem *fs, const char *relative, uint64_t *out)
 {
+    struct cred cred = cred_current();
+    int err = agent_check(fs, relative, &cred, false);
+    if (err < 0)
+        return err;
     *out = fs->device != NULL ? fs->device->plug : 0;
     return 0;
 }
 
 int vfs_volume_plug(const char *path, uint64_t *out)
 {
-    return NAME_OP(path, FOLLOW, false, plug_of(fs, out));
+    return NAME_OP(path, FOLLOW, false, plug_of(fs, relative, out));
 }
 
 /* What a replace asks beyond a rename (NULL: a rename). */
@@ -2232,7 +2368,7 @@ struct replace_opts {
 static int rename_once(const char *from, const char *to, const struct replace_opts *replace);
 static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
                      const struct replace_opts *replace, const struct beneath *ba,
-                     const struct beneath *bb);
+                     const struct beneath *bb, const struct file_replace_expect *from_expect);
 
 int vfs_rename(const char *from, const char *to)
 {
@@ -2307,6 +2443,33 @@ static int same_name_locked(struct filesystem *fs, const char *path,
     return (opts->flags & FILE_REPLACE_EXPECT) ? expect_matches(fs, path, &info, opts->expect) : 0;
 }
 
+/* Lock held: K820 - is `path` still the file `expect` describes (a file,
+ * never followed, with its size and modified time to the nanosecond)?
+ * An undo checks a file, then removes or moves it back; with this check
+ * under the same lock as the change, a file changed in between is never
+ * acted on. 0, -ESTALE (changed or gone), -ELOOP (a link), -EISDIR. */
+static int still_expected_locked(struct filesystem *fs, const char *path,
+                                 const struct file_replace_expect *expect)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, path, &info);
+    if (err == -ENOENT)
+        return -ESTALE;
+    if (err < 0)
+        return err;
+    if (info.type == FILE_TYPE_LINK)
+        return -ELOOP;
+    if (info.type != FILE_TYPE_FILE)
+        return info.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    return expect_matches(fs, path, &info, expect);
+}
+
+/* An expectation a program passed: reserved 0, nanoseconds in range. */
+static bool expect_valid(const struct file_replace_expect *expect)
+{
+    return expect == NULL || (expect->reserved == 0 && expect->modified_ns < 1000000000u);
+}
+
 static int replace_locked(struct filesystem *fs, const char *from, const char *to,
                           const struct cred *c, const struct replace_opts *opts)
 {
@@ -2373,7 +2536,7 @@ static int rename_once(const char *from, const char *to, const struct replace_op
         release(fa);
         return err;
     }
-    err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, NULL, NULL);
+    err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, NULL, NULL, NULL);
     release(fb);
     release(fa);
     return err;
@@ -2383,9 +2546,31 @@ static int rename_once(const char *from, const char *to, const struct replace_op
  * rename or replace. With `ba` and `bb` (a confined rename,
  * vfs_rename_beneath), each name must still be where its walk meant,
  * checked under the lock. */
+/*
+ * Lock held. A FOLDER moved to another parent has its ".." rewritten, so
+ * POSIX asks for write permission on the folder itself too (audit 9,
+ * K1015): otherwise someone else's folder in a folder you may write (not
+ * sticky) could be moved under one of yours. Renamed in place: nothing
+ * more to ask.
+ */
+static int check_folder_move(struct filesystem *fs, const char *from, const char *to,
+                             const struct cred *c)
+{
+    char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
+    parent_of(from, a);
+    parent_of(to, b);
+    if (strcmp(a, b) == 0)
+        return 0;
+    struct file_info info;
+    int err = fs->ops->stat(fs, from, &info);
+    if (err < 0 || info.type != FILE_TYPE_DIR)
+        return 0;                       /* the rename says what is wrong */
+    return cred_check(c, &info, ACCESS_WRITE);
+}
+
 static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b,
                      const struct replace_opts *replace, const struct beneath *ba,
-                     const struct beneath *bb)
+                     const struct beneath *bb, const struct file_replace_expect *from_expect)
 {
     int err = 0;
     bool same = false;
@@ -2415,11 +2600,17 @@ static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b
             err = check_remove(fa, rel_a, &cred);           /* taken from here */
             if (err == 0)
                 err = check_create(fa, rel_b, &cred);       /* put there       */
+            if (err == 0)
+                err = check_folder_move(fa, rel_a, rel_b, &cred);
         }
         if (err == 0)                       /* neither side in the store (S4) */
             err = security_store_guard(fa, rel_a);
         if (err == 0)
             err = security_store_guard(fa, rel_b);
+        /* K820: the file being moved must still be the one the caller
+         * checked, judged under this lock with the rename. */
+        if (err == 0 && from_expect != NULL)
+            err = still_expected_locked(fa, rel_a, from_expect);
         if (err == 0)
             err = same               ? same_name_locked(fa, rel_a, replace)
                 : replace != NULL    ? replace_locked(fa, rel_a, rel_b, &cred, replace)
@@ -2556,8 +2747,23 @@ static int sync_mounted(bool background)
     /* First what mapped files changed in their page caches: those pages
      * become ordinary file writes, which the loop below then flushes. */
     int result = page_cache_sync_except(background ? on_waiting_disk : NULL);
+    /* By index, mount_lock let go between volumes: an unmount meanwhile
+     * moves the entries after it down, and the one after it would be
+     * skipped - a sync saying "done" with a volume not synced (audit 9
+     * review 3, K1016). So a removal starts the walk again (a volume
+     * synced twice costs little: nothing is left to write); at most a few
+     * times, so endless unmounting can't keep a sync going. */
+    uint64_t seen = 0;
+    unsigned restarts = 0;
     for (size_t i = 0;; i++) {
         mutex_lock(&mount_lock);
+        if (i == 0)
+            seen = mounts_removed;
+        else if (mounts_removed != seen && restarts < 8) {
+            restarts++;
+            seen = mounts_removed;
+            i = 0;
+        }
         if (i >= mount_count) {
             mutex_unlock(&mount_lock);
             break;
@@ -3015,7 +3221,7 @@ int vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
                      struct vfs_file **out)
 {
     /* (FILE_UNNAMED only by path: memfd_create has no folder handle.) */
-    if (flags & ~(FILE_OPEN_FLAGS & ~FILE_UNNAMED))
+    if (flags & ~(FILE_OPEN_FLAGS_ALL & ~FILE_UNNAMED))
         return -EINVAL;
     bool follow = !(flags & FILE_NOFOLLOW) &&
                   !((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE));
@@ -3080,7 +3286,7 @@ int vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
  * itself is never removed here (-EBUSY: it is open).
  */
 static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir,
-                               bool *busy_retry)
+                               const struct file_replace_expect *expect, bool *busy_retry)
 {
     struct beneath *b = kmalloc(sizeof *b);
     char *global = kmalloc(FILE_PATH_MAX);
@@ -3109,6 +3315,9 @@ static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir
                 err = -EBUSY;
             if (err == 0)
                 err = CALLER_MAY(check_remove(fs, relative, &cred));
+            /* K820: only the file the caller checked, under this lock. */
+            if (err == 0 && expect != NULL)
+                err = still_expected_locked(fs, relative, expect);
             if (err == 0)
                 err = dir ? fs->ops->rmdir(fs, relative) : fs->ops->unlink(fs, relative);
             mutex_unlock(&fs->lock);
@@ -3124,23 +3333,32 @@ static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir
     return err;
 }
 
-static int remove_beneath(struct vfs_file *base, const char *path, bool dir)
+static int remove_beneath(struct vfs_file *base, const char *path, bool dir,
+                          const struct file_replace_expect *expect)
 {
+    if (!expect_valid(expect))
+        return -EINVAL;
     bool again = false;
-    int err = remove_beneath_once(base, path, dir, &again);
+    int err = remove_beneath_once(base, path, dir, expect, &again);
     if (err == -EBUSY && again)
-        err = remove_beneath_once(base, path, dir, NULL);
+        err = remove_beneath_once(base, path, dir, expect, NULL);
     return err;
 }
 
 int vfs_unlink_beneath(struct vfs_file *base, const char *path)
 {
-    return remove_beneath(base, path, false);
+    return remove_beneath(base, path, false, NULL);
+}
+
+int vfs_unlink_beneath_known(struct vfs_file *base, const char *path,
+                             const struct file_replace_expect *expect)
+{
+    return remove_beneath(base, path, false, expect);
 }
 
 int vfs_rmdir_beneath(struct vfs_file *base, const char *path)
 {
-    return remove_beneath(base, path, true);
+    return remove_beneath(base, path, true, NULL);
 }
 
 int vfs_mkdir_beneath(struct vfs_file *base, const char *path)
@@ -3264,7 +3482,8 @@ int vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode)
 
 /* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */
 static int rename_beneath_once(struct vfs_file *base, const char *from, const char *to,
-                               const struct replace_opts *replace, bool *busy_retry)
+                               const struct replace_opts *replace,
+                               const struct file_replace_expect *from_expect, bool *busy_retry)
 {
     struct beneath *ba = kmalloc(sizeof *ba), *bb = kmalloc(sizeof *bb);
     char *ga = kmalloc(FILE_PATH_MAX), *gb = kmalloc(FILE_PATH_MAX);
@@ -3296,7 +3515,7 @@ static int rename_beneath_once(struct vfs_file *base, const char *from, const ch
         if (err == 0) {
             err = resolve(gb, &fb, &rel_b);
             if (err == 0) {
-                err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, ba, bb);
+                err = fa != fb ? -EXDEV : rename_in(fa, rel_a, rel_b, replace, ba, bb, from_expect);
                 release(fb);
             }
             release(fa);
@@ -3324,9 +3543,21 @@ int vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
     };
     const struct replace_opts *r = replace ? &opts : NULL;
     bool again = false;
-    int err = rename_beneath_once(base, from, to, r, &again);
+    int err = rename_beneath_once(base, from, to, r, NULL, &again);
     if (err == -EBUSY && again)
-        err = rename_beneath_once(base, from, to, r, NULL);
+        err = rename_beneath_once(base, from, to, r, NULL, NULL);
+    return err;
+}
+
+int vfs_rename_beneath_known(struct vfs_file *base, const char *from, const char *to,
+                             const struct file_replace_expect *from_expect)
+{
+    if (from_expect == NULL || !expect_valid(from_expect))
+        return -EINVAL;
+    bool again = false;
+    int err = rename_beneath_once(base, from, to, NULL, from_expect, &again);
+    if (err == -EBUSY && again)
+        err = rename_beneath_once(base, from, to, NULL, from_expect, NULL);
     return err;
 }
 
@@ -3405,6 +3636,18 @@ void vfs_init(void)
     if (root == NULL || tmp == NULL || bin == NULL || res == NULL || dev == NULL || shm == NULL)
         panic("vfs_init: out of memory");
     ramfs_unlink_open(shm);
+    /* Their sizes (audit 9, K1012; decided for the owner): each may hold
+     * at most half the RAM in files (Linux's tmpfs default), one account
+     * other than root a quarter of it (the same quarter its shared memory
+     * gets), and half the inodes - so no account can take /tmp or
+     * /dev/shm, or the RAM through them, from everybody else. */
+    uint64_t ram = pmm_total_pages();
+    struct ramfs_limits shared = {
+        .max_pages = ram / 2, .max_inodes = 1u << 20, .max_entries = 1u << 20,
+        .account_pages = ram / 4, .account_inodes = 1u << 19,
+    };
+    if (ramfs_set_limits(tmp, &shared) < 0 || ramfs_set_limits(shm, &shared) < 0)
+        panic("vfs_init: can't set /tmp's limits");
     if (vfs_mount("/", root) < 0 || vfs_mkdir("/bin") < 0 || vfs_mkdir("/res") < 0 ||
         vfs_mkdir("/tmp") < 0 || vfs_mount("/bin", bin) < 0 || vfs_mount("/res", res) < 0 ||
         vfs_mount("/tmp", tmp) < 0 || vfs_mkdir("/dev") < 0 || vfs_mount("/dev", dev) < 0 ||

@@ -22,6 +22,10 @@
 #include "app_catalog.h"
 #include "desktop_prefs.h"
 #include "golden.h"
+#include "fileops/fileops.h"
+#include "transfer/client.h"
+#include "clipboard.h"
+#include "notify_rules.h"
 
 static int failures;
 static int checks;
@@ -142,25 +146,25 @@ static void test_calendar(void)
 static void test_sizes(void)
 {
     char text[48];
-    format_size(0, text, sizeof text);
+    size_words(0, text, sizeof text);
     CHECK_STR(text, "0 bytes");
-    format_size(1023, text, sizeof text);
+    size_words(1023, text, sizeof text);
     CHECK_STR(text, "1023 bytes");
-    format_size(1024, text, sizeof text);
+    size_words(1024, text, sizeof text);
     CHECK_STR(text, "1 KB");
-    format_size(1536, text, sizeof text);
+    size_words(1536, text, sizeof text);
     CHECK_STR(text, "1.5 KB");
-    format_size(1048575, text, sizeof text);        /* 1023.999 KB */
+    size_words(1048575, text, sizeof text);        /* 1023.999 KB */
     CHECK_STR(text, "1 MB");
-    format_size(10u * 1024 * 1024, text, sizeof text);
+    size_words(10u * 1024 * 1024, text, sizeof text);
     CHECK_STR(text, "10 MB");
-    format_size(268435456, text, sizeof text);
+    size_words(268435456, text, sizeof text);
     CHECK_STR(text, "256 MB");
-    format_size(1610612736ull, text, sizeof text);
+    size_words(1610612736ull, text, sizeof text);
     CHECK_STR(text, "1.5 GB");
-    format_size(2ull << 40, text, sizeof text);
+    size_words(2ull << 40, text, sizeof text);
     CHECK_STR(text, "2 TB");
-    format_size(UINT64_MAX, text, sizeof text);     /* doesn't overflow */
+    size_words(UINT64_MAX, text, sizeof text);     /* doesn't overflow */
     CHECK_STR(text, "16777216 TB");
 
     format_duration(0, text, sizeof text);
@@ -457,6 +461,12 @@ static void test_system_prefs(void)
     p.name_clash = SYSTEM_CLASH_RENAME;
     CHECK(!p.verify_copies);                        /* (copies opt-in) */
     p.verify_copies = true;
+    CHECK(p.trash_auto_delete == SYSTEM_TRASH_NEVER);   /* off unless chosen */
+    p.trash_auto_delete = SYSTEM_TRASH_7D;
+    CHECK(!p.clip_history && p.clip_history_size == 25 && p.clip_clear_at_logout);
+    p.clip_history = true;
+    p.clip_history_size = 100;
+    p.clip_clear_at_logout = false;
     CHECK_EQ(system_prefs_write(st, &p), 0);
     system_prefs_read(st, &back);
     CHECK(memcmp(&p, &back, sizeof p) == 0);
@@ -464,10 +474,27 @@ static void test_system_prefs(void)
     CHECK(strcmp(settings_get_string(st, "regional", "week_start", ""), "sunday") == 0);
     CHECK(strcmp(settings_get_string(st, "files", "name_clash", ""), "rename") == 0);
     CHECK(settings_get_bool(st, "files", "verify_copies", false));
+    CHECK(strcmp(settings_get_string(st, "files", "trash_auto_delete", ""), "7d") == 0);
+    CHECK(settings_get_bool(st, "clipboard", "history", false));
+    CHECK_EQ(settings_get_int(st, "clipboard", "history_size", 0), 100);
+    CHECK(!settings_get_bool(st, "clipboard", "clear_at_logout", true));
+    CHECK_EQ(system_trash_age_seconds[SYSTEM_TRASH_1H], 3600);
+    CHECK_EQ(system_trash_age_seconds[SYSTEM_TRASH_30D], 30 * 86400);
+    /* hand-edited values out of range read as the defaults */
+    struct settings *odd = settings_open_in("/selftest-no-such-folder", SYSTEM_PREFS_DOMAIN);
+    CHECK(odd != NULL);
+    if (odd != NULL) {
+        settings_set_string(odd, "files", "trash_auto_delete", "2h");
+        settings_set_int(odd, "clipboard", "history_size", 1000000);
+        struct system_prefs o;
+        system_prefs_read(odd, &o);
+        CHECK(o.trash_auto_delete == SYSTEM_TRASH_NEVER && o.clip_history_size == 25);
+        settings_close(odd);
+    }
 
     /* each bad field refused, and nothing of it written */
-    struct system_prefs bad[9];
-    for (int i = 0; i < 9; i++)
+    struct system_prefs bad[11];
+    for (int i = 0; i < 11; i++)
         bad[i] = d;
     bad[0].theme = 3;
     bad[1].light_from = 24;
@@ -478,7 +505,9 @@ static void test_system_prefs(void)
     bad[6].date_format = 3;
     bad[7].agent_requests = 2;
     bad[8].name_clash = 2;
-    for (int i = 0; i < 9; i++) {
+    bad[9].trash_auto_delete = SYSTEM_TRASH_AGE_COUNT;
+    bad[10].clip_history_size = 26;
+    for (int i = 0; i < 11; i++) {
         CHECK_EQ(system_prefs_write(st, &bad[i]), -EINVAL);
         system_prefs_read(st, &back);
         CHECK(memcmp(&p, &back, sizeof p) == 0);
@@ -499,7 +528,80 @@ static void test_system_prefs(void)
     CHECK(!system_choices_same(&hc, &c));
     system_prefs_resolve(&back, 12, &c);
     CHECK(!c.dark && system_choices_valid(&c));
+
+    /* the Kovalen name: tidied, checked, written and read back */
+    char name[SYSTEM_NAME_MAX + 1];
+    CHECK(system_name_check("  Ana's   Kovalen  ", name) == NULL);
+    CHECK_STR(name, "Ana's Kovalen");
+    CHECK(system_name_check("", name) == NULL && name[0] == '\0');
+    CHECK(system_name_check("   ", name) == NULL && name[0] == '\0');
+    CHECK(system_name_check("\xC3\xA9t\xC3\xA9 \xE2\x98\x85", name) == NULL);   /* "été ★" */
+    CHECK(system_name_check("12345678901234567890123456789012", name) == NULL);
+    CHECK(system_name_check("e\xCC\x81\xCC\x81 ok", name) == NULL);   /* two marks: kept */
+    static const char *const bad_names[] = {
+        "123456789012345678901234567890123",        /* 33 bytes */
+        "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+        "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9",                   /* 34 bytes */
+        "a\x01b", "tab\there", "line\nbreak", "\x7f", "\xC2\x85",
+        "evil\xE2\x80\xAE" "txt", "zero\xE2\x80\x8Bwidth", "\xEF\xBB\xBF" "bom", "\xE2\x81\xA6iso",
+        "a/b", "a\\b", "<b>", "say \"hi\"", "a|b",
+        "\xC3", "\xC0\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xFF",
+        /* the fresh review's: a lead past 0xF4 (once read as 3 bytes),
+         * overlong 3 and 4 bytes, then the hidden and look-alike ones */
+        "a\xF5\x80\x80", "\xF8\x88\x80\x80", "\xE0\x80\xAF", "\xF0\x80\x80\xAF",
+        "x\xD8\x9C" "y", "line\xE2\x80\xA8" "sep", "par\xE2\x80\xA9" "sep", "soft\xC2\xAD" "hy",
+        "mongol\xE1\xA0\x8E", "vs\xEF\xB8\x8F", "hangul\xE3\x85\xA4", "half\xEF\xBE\xA0",
+        "tag\xF3\xA0\x80\x81", "e\xCC\x81\xCC\x81\xCC\x81",
+    };
+    for (size_t i = 0; i < sizeof bad_names / sizeof bad_names[0]; i++) {
+        checks++;
+        if (system_name_check(bad_names[i], name) == NULL || name[0] != '\0') {
+            failures++;
+            printf("settings selftest: FAILED: name %zu was taken\n", i);
+        }
+    }
+    struct system_prefs named = back;
+    strlcpy(named.name, "Studio PC", sizeof named.name);
+    CHECK_EQ(system_prefs_write(st, &named), 0);
+    struct system_prefs read_name;
+    system_prefs_read(st, &read_name);
+    CHECK_STR(read_name.name, "Studio PC");
+    strlcpy(named.name, " untidy", sizeof named.name);  /* not as the check gives it */
+    CHECK_EQ(system_prefs_write(st, &named), -EINVAL);
+    strlcpy(named.name, "a/b", sizeof named.name);
+    CHECK_EQ(system_prefs_write(st, &named), -EINVAL);
+    CHECK_EQ(settings_set_string(st, "about", "name", "hand\x01" "edited"), 0);
+    system_prefs_read(st, &read_name);
+    CHECK_STR(read_name.name, "");                      /* a bad one reads as none */
+    named.name[0] = '\0';
+    CHECK_EQ(system_prefs_write(st, &named), 0);        /* "" removes it: the default's "" */
+    CHECK_STR(settings_get_string(st, "about", "name", "gone"), "");
+    system_prefs_read(st, &read_name);
+    CHECK_STR(read_name.name, "");
     settings_close(st);
+}
+
+/* About: the name box (no settings file in a self-test: refused, saying
+ * so; a bad name refused with the rule's words), and the install date
+ * honest on a machine without kept files. */
+static void test_about_name(void)
+{
+    char words[96];
+    about_installed_words(words, sizeof words);
+    /* the test machine's homes are in memory: no kept-files volume */
+    CHECK(strncmp(words, "Not recorded", 12) == 0);
+    struct kui_msg m = { .size = sizeof m, .value = KUI_EDIT_SUBMIT };
+    m.text = "bad/name";
+    m.text_len = 8;
+    page_about.update(4, 0, &m);                        /* ID_NAME_TEXT */
+    CHECK(text_contains(app_toast_text(), "can't be used"));
+    m.text = "Studio PC";
+    m.text_len = 9;
+    page_about.update(4, 0, &m);
+    CHECK(text_contains(app_toast_text(), "could not be saved"));
+    struct system_prefs p;
+    app_system_prefs(&p);
+    CHECK_STR(p.name, "");
 }
 
 /* The Wi-Fi page's arithmetic: bars, names, the passphrase rule the kernel
@@ -919,6 +1021,13 @@ static void test_anchors(void)
         { "security/agents", "Agents may ask you", -EACCES },
         { "accounts/lock", "Lock Now", -EACCES },
         { "notifications", "Do Not Disturb", 0 },
+        { "apps/defaults", "Pictures", -EACCES },
+        { "apps/defaults", "Reset to Kovalen's apps", -EACCES },
+        { "storage/trash", "Delete items in the Trash after", -EACCES },
+        { "storage/trash", "Empty Trash", -EACCES },
+        { "clipboard", "Clipboard history", -EACCES },
+        { "clipboard", "Clear the clipboard", -EACCES },
+        { "about", "Kovalen name", -EACCES },
         { "personalisation/panel", "Clock", -EACCES },
         { "personalisation/panel", "Usual arrangement", -EACCES },
         { "personalisation/panel", "Position", -EACCES },
@@ -969,6 +1078,8 @@ static void test_anchors(void)
         { "firewall", "security/firewall" }, { "startup", "apps/startup" },
         { "battery", "power" }, { "panel", "personalisation/panel" },
         { "taskbar", "personalisation/panel" },
+        { "defaults", "apps/defaults" }, { "default-apps", "apps/defaults" },
+        { "trash", "storage/trash" }, { "recycle-bin", "storage/trash" },
     };
     for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
         int c = category_find(aliases[i].old);
@@ -1456,6 +1567,560 @@ static void test_install(void)
     CHECK(text_contains(replaces, "same version, 2.0"));
 }
 
+/* The sidebar's sub-pages (the owner's choice, 29 December 2026: option
+ * D's bar with option E's dots): a sub-page has a dot and a piece of the
+ * accent bar and no icon; the bar's pieces join from the first sub-page
+ * to the last, under the parent's icon; a top-level page keeps its icon
+ * and has no dot. In the dark and the high-contrast theme. */
+static void test_sidebar(void)
+{
+    static const char *const icon[] = { "line", "icon" };
+    static const char *const dot[] = { "line", "dot" };
+    static const char *const piece[] = { "line", "bar", "piece" };
+    int parent = category_find("personalisation");
+    int first = category_find("personalisation/wallpaper");
+    int last = category_find("personalisation/panel");
+    CHECK(parent >= 0 && first == parent + 1 && last > first);
+    for (int contrast = 0; contrast < 2; contrast++) {
+        kui_app *a = NULL;
+        int r = settings_headless_start("personalisation/panel", 900, 900, &a);
+        CHECK_EQ(r, 0);
+        if (r == 0 && contrast) {
+            struct kui_choices k = *kui_get_choices(kui_app_ui(a));
+            k.high_contrast = true;
+            int f = kui_app_follow(a, &k, NULL);
+            r = f < 0 ? f : 0;
+            CHECK_EQ(r, 0);
+        }
+        if (r == 0)
+            r = settings_headless_settle(a, 900, 900, 4);
+        CHECK_EQ(r, 0);
+        struct gfx_rect p_icon, p_dot, s_icon, s_dot, s_piece, l_piece, l_dot;
+        CHECK(settings_sidebar_rect(a, parent, icon, 2, &p_icon) && p_icon.w > 0);
+        CHECK(!settings_sidebar_rect(a, parent, dot, 2, &p_dot));    /* no dot on top */
+        CHECK(!settings_sidebar_rect(a, first, icon, 2, &s_icon));   /* no icon below */
+        CHECK(settings_sidebar_rect(a, first, dot, 2, &s_dot) && s_dot.w > 0 &&
+              s_dot.w == s_dot.h);
+        CHECK(settings_sidebar_rect(a, first, piece, 3, &s_piece) && s_piece.w > 0);
+        CHECK(settings_sidebar_rect(a, last, piece, 3, &l_piece));
+        CHECK(settings_sidebar_rect(a, last, dot, 2, &l_dot));
+        /* the bar: under the parent's icon (its middle within 2 pixels
+         * at any scale: kui_px(2)), thin, its pieces in one line, the
+         * dot after it, the first piece below the parent's row */
+        int32_t two = kui_px(kui_app_ui(a), 2);
+        int32_t bar_mid = s_piece.x + s_piece.w / 2, icon_mid = p_icon.x + p_icon.w / 2;
+        CHECK(bar_mid - icon_mid <= two && icon_mid - bar_mid <= two);
+        CHECK(s_piece.w <= kui_px(kui_app_ui(a), 4));
+        CHECK(l_piece.x == s_piece.x && l_piece.w == s_piece.w);
+        CHECK(s_dot.x > s_piece.x + s_piece.w && l_dot.x == s_dot.x);
+        CHECK(s_piece.y > p_icon.y + p_icon.h / 2);
+        CHECK(l_piece.y > s_piece.y);
+        /* every top-level icon in one column, with sub-pages or without
+         * (a page without them was 2 points left of one with them) */
+        struct gfx_rect leaf_icon;
+        CHECK(settings_sidebar_rect(a, category_find("display"), icon, 2, &leaf_icon) &&
+              leaf_icon.x == p_icon.x && leaf_icon.w == p_icon.w);
+        settings_headless_end(a);
+    }
+}
+
+/* Settings > Storage > Trash: the numbers walked step by step (folders
+ * counted inside), Empty Trash only after the yes in its dialog, done by a
+ * transferk of the test's own (as Files' selftest starts one), refused
+ * when run as administrator. In a Trash of its own, never the person's. */
+static void trash_plant(const char *root, const char *name, const char *text)
+{
+    char path[FILE_PATH_MAX], note[FILE_PATH_MAX], body[200];
+    snprintf(path, sizeof path, "%s/files/%s", root, name);
+    snprintf(note, sizeof note, "%s/info/%s.trashinfo", root, name);
+    snprintf(body, sizeof body, "[Trash Info]\nPath=/tmp/%s\nDeletionDate=2026-12-01T10:00:00\n",
+             name);
+    CHECK_EQ(file_save_atomic(path, text, strlen(text)), 0);
+    CHECK_EQ(file_save_atomic(note, body, strlen(body)), 0);
+}
+
+static void trash_walk(void)
+{
+    page_trash.enter();
+    for (int i = 0; i < 1000 && page_trash.work(uptime_ms()) != UINT64_MAX; i++)
+        ;
+}
+
+static void test_trash(void)
+{
+    static const char root[] = "/tmp/settings-trash-test";
+    char path[FILE_PATH_MAX];
+    struct op_report rep = { 0 };
+    (void)delete_tree(root, &rep, NULL);
+    CHECK_EQ(dir_create(root), 0);
+    CHECK_EQ(trash_prepare(root), 0);
+    trash_page_use(NULL, root);
+    uint64_t items, files, bytes;
+    bool busy;
+    trash_walk();
+    CHECK(!trash_page_state(&items, &files, &bytes, &busy));
+    CHECK(!busy && items == 0 && files == 0 && bytes == 0);
+    /* two items: a 5-byte file and a folder of a 3- and a 4-byte file */
+    trash_plant(root, "a.txt", "hello");
+    snprintf(path, sizeof path, "%s/files/dir", root);
+    CHECK_EQ(dir_create(path), 0);
+    snprintf(path, sizeof path, "%s/files/dir/x", root);
+    CHECK_EQ(file_save_atomic(path, "abc", 3), 0);
+    snprintf(path, sizeof path, "%s/files/dir/y", root);
+    CHECK_EQ(file_save_atomic(path, "abcd", 4), 0);
+    trash_walk();
+    trash_page_state(&items, &files, &bytes, &busy);
+    CHECK(!busy && items == 2 && files == 3 && bytes == 12);
+
+    /* Empty Trash: nothing before the yes; Cancel closes */
+    page_trash.update(3, 0, NULL);                      /* ID_EMPTY      */
+    CHECK(trash_page_state(&items, &files, &bytes, &busy));
+    page_trash.update(5, 0, NULL);                      /* ID_CANCEL     */
+    CHECK(!trash_page_state(&items, &files, &bytes, &busy));
+    CHECK_EQ(trash_count(root), 2);
+    /* as administrator: refused, saying why */
+    app_test_root_task(true);
+    page_trash.update(3, 0, NULL);
+    page_trash.update(4, 0, NULL);                      /* ID_EMPTY_YES  */
+    CHECK(text_contains(app_toast_text(), "administrator"));
+    CHECK_EQ(trash_count(root), 2);
+    app_test_root_task(false);
+
+    /* a transferk of our own, on this Trash */
+    char name[48], config[FILE_PATH_MAX];
+    snprintf(name, sizeof name, "settings-selftest-%ld", (long)getpid());
+    snprintf(config, sizeof config, "%s-journals", root);
+    (void)delete_tree(config, &rep, NULL);
+    const char *argv[] = { "/bin/transferk", "--test-port", name, "--config", config,
+                           "--trash", root };
+    int64_t pid = spawn("/bin/transferk", argv, 7);
+    CHECK(pid > 0);
+    bool up = false;
+    for (uint64_t until = uptime_ms() + 5000; pid > 0 && uptime_ms() < until;) {
+        struct tc_client c;
+        if (tc_connect_name(&c, name) == 0) {
+            tc_close(&c);
+            up = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+    CHECK(up);
+    if (up) {
+        trash_page_use(name, root);
+        trash_walk();
+        page_trash.update(3, 0, NULL);
+        page_trash.update(4, 0, NULL);
+        CHECK(!trash_page_state(&items, &files, &bytes, &busy));     /* dialog closed */
+        for (uint64_t until = uptime_ms() + 10000; uptime_ms() < until;) {
+            page_trash.tick();
+            trash_page_state(&items, &files, &bytes, &busy);
+            if (!busy && trash_count(root) == 0)
+                break;
+            sleep_ms(20);
+        }
+        CHECK_EQ(trash_count(root), 0);
+        CHECK(text_contains(app_toast_text(), "2 items"));
+        /* their notes went with them */
+        char origin[FILE_PATH_MAX];
+        CHECK(trash_origin(root, "a.txt", origin) < 0);
+        trash_walk();
+        trash_page_state(&items, &files, &bytes, &busy);
+        CHECK(items == 0 && bytes == 0);
+    }
+    if (pid > 0) {
+        (void)kill(pid);
+        int code;
+        (void)wait_child(pid, &code);
+    }
+    trash_page_use(NULL, NULL);
+    (void)delete_tree(config, &rep, NULL);
+    (void)delete_tree(root, &rep, NULL);
+}
+
+/* Settings > Apps > Default apps (fileops' default_apps.c): the types,
+ * the stored choice read as hostile text, the checks on a program, the
+ * choice written, read back and used to open a file, a choice that no
+ * longer works falling back, and the reset. In a folder of its own, so
+ * the person's choices are never touched. */
+/* Settings > Clipboard on the kernel's history: what it lists (nothing
+ * private), Paste again, pins, Delete and Clear history; a save refused
+ * leaves the kernel as it was; the items' text is in no meaning tree. */
+static void put(const char *t)
+{
+    CHECK_EQ(clipboard_put_text(t, strlen(t)), 0);
+}
+
+static void test_clipboard(void)
+{
+    enum { ID_HISTORY = 1, ID_PASTE = 4, ID_PIN, ID_DELETE, ID_CLEAR };
+    struct clipboard_history_config was, on = { 1, 10, 1, 0 }, now;
+    CHECK_EQ(clipboard_history_config(&was), 0);
+    CHECK_EQ(clipboard_history_configure(&on), 0);
+    CHECK(clipboard_history_clear(true) >= 0);
+    put("the first clip");
+    CHECK_EQ(clipboard_put_text_private("hunter2 secret", 14), 0);
+    put("the second clip");
+    page_clipboard.enter();
+    CHECK_EQ(clipboard_page_items(), 2);                /* never the private one */
+
+    /* the drawn rows: their names say what, never the text */
+    kui_app *a = NULL;
+    int r = settings_headless_start("clipboard", 900, 1400, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0)
+        r = settings_headless_settle(a, 900, 1400, 4);
+    static char text[64 * 1024];
+    size_t n = r == 0 ? kui_meaning(kui_app_ui(a), text, sizeof text) : 0;
+    CHECK(n > 0 && n < sizeof text);
+    if (n > 0 && n < sizeof text) {
+        CHECK(strstr(text, "Clipboard item 1: Text, 15 bytes") != NULL);
+        CHECK(strstr(text, "Paste item 2 again") != NULL);
+        CHECK(strstr(text, "second clip") == NULL && strstr(text, "first clip") == NULL);
+        CHECK(strstr(text, "hunter2") == NULL);
+    }
+    if (a != NULL)
+        settings_headless_end(a);
+
+    /* Paste again: the older item is the clip once more, and on top */
+    page_clipboard.update(ID_PASTE, 1, NULL);
+    CHECK(text_contains(app_toast_text(), "again"));
+    size_t len = 0;
+    int err = 0;
+    char *got = clipboard_get_text(&len, &err);
+    CHECK(got != NULL && len == 14 && memcmp(got, "the first clip", 14) == 0);
+    free(got);
+    struct clipboard_history_entry e[4];
+    CHECK_EQ(clipboard_history_list(e, 4), 2);
+    CHECK(strcmp(e[0].preview, "the first clip") == 0);
+    /* pin it; Clear history keeps it */
+    page_clipboard.update(ID_PIN, 0, NULL);
+    page_clipboard.update(ID_CLEAR, 0, NULL);
+    CHECK(text_contains(app_toast_text(), "1 item forgotten"));
+    CHECK_EQ(clipboard_page_items(), 1);
+    CHECK_EQ(clipboard_history_list(e, 4), 1);
+    CHECK(e[0].pinned == 1 && strcmp(e[0].preview, "the first clip") == 0);
+    /* an index from a stale view does nothing */
+    page_clipboard.update(ID_DELETE, 5, NULL);
+    page_clipboard.update(ID_PASTE, -1, NULL);
+    CHECK_EQ(clipboard_page_items(), 1);
+    page_clipboard.update(ID_DELETE, 0, NULL);
+    CHECK_EQ(clipboard_page_items(), 0);
+    /* no settings file to save to (the selftest has none): refused, and
+     * the kernel keeps what it had */
+    page_clipboard.update(ID_HISTORY, 1, NULL);          /* the defaults say off */
+    CHECK(text_contains(app_toast_text(), "could not be saved"));
+    CHECK_EQ(clipboard_history_config(&now), 0);
+    CHECK(now.enabled == 1 && now.max_items == 10);
+
+    (void)clipboard_history_clear(true);
+    CHECK_EQ(clipboard_history_configure(&was), 0);
+    (void)clipboard_clear(0);
+}
+
+/* Settings > Notifications > Apps, on a record and switches of its own:
+ * every sender listed newest first, a switch off written where the
+ * desktop reads it, a switched-off sender the record let go kept in view,
+ * switched back on, a stale index ignored, the switches the person's. */
+static void write_record(const char *folder, const struct notify_record *r)
+{
+    struct settings *f = settings_open_in(folder, NOTIFY_RECORD_DOMAIN);
+    CHECK(f != NULL);
+    if (f == NULL)
+        return;
+    CHECK_EQ(settings_remove_all(f), 0);
+    CHECK_EQ(notify_record_store(f, r), 0);
+    CHECK_EQ(settings_save(f), 0);
+    settings_close(f);
+}
+
+static bool allowed_on_disk(const char *folder, const char *subject)
+{
+    struct settings *s = settings_open_in(folder, NOTIFY_DOMAIN);
+    bool on = notify_app_allowed(s, subject);
+    settings_close(s);
+    return on;
+}
+
+static void test_notifications(void)
+{
+    static const char folder[] = "/tmp/settings-notify-test";
+    struct op_report rep = { 0 };
+    (void)delete_tree(folder, &rep, NULL);
+    CHECK_EQ(dir_create(folder), 0);
+    static struct notify_record r;
+    memset(&r, 0, sizeof r);
+    CHECK_EQ(notify_record_note(&r, "app:chatty", false, 100), 0);
+    CHECK_EQ(notify_record_note(&r, "bin:files", true, 200), 0);
+    CHECK_EQ(notify_record_note(&r, "bin:files", true, 200), 0);
+    write_record(folder, &r);
+    notifications_page_use(folder);
+    page_notifications.enter();
+    CHECK_EQ(notifications_page_senders(), 2);
+    /* newest first: Files is row 0; switched off, on disk for the desktop */
+    page_notifications.update(4 + 0, 0, NULL);              /* ID_APP + 0, off */
+    CHECK(!allowed_on_disk(folder, "bin:files"));
+    CHECK(allowed_on_disk(folder, "app:chatty"));
+    /* the record forgets Files: still listed, to be switched on again */
+    memset(&r, 0, sizeof r);
+    CHECK_EQ(notify_record_note(&r, "app:chatty", false, 300), 0);
+    write_record(folder, &r);
+    page_notifications.enter();
+    CHECK_EQ(notifications_page_senders(), 2);
+
+    /* the page as an agent sees it: the switches are the person's */
+    kui_app *a = NULL;
+    int rr = settings_headless_start("notifications", 900, 1600, &a);
+    CHECK_EQ(rr, 0);
+    if (rr == 0) {
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        kui_ui *ui = kui_app_ui(a);
+        CHECK_EQ(kui_set_agents(ui, KUI_AGENTS_ON), 0);
+        kui_id id = parts_anchor_control("Files");
+        CHECK(id != 0);
+        CHECK_EQ(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7), -EACCES);
+        CHECK(!allowed_on_disk(folder, "bin:files"));
+        settings_headless_end(a);
+    }
+    page_notifications.enter();
+    /* chatty (last 300) first, then Files (put back, no time) */
+    page_notifications.update(4 + 1, 1, NULL);              /* Files on again */
+    CHECK(allowed_on_disk(folder, "bin:files"));
+    page_notifications.enter();
+    CHECK_EQ(notifications_page_senders(), 1);              /* the record's only */
+    page_notifications.update(4 + 40, 0, NULL);             /* no such row */
+    CHECK(allowed_on_disk(folder, "app:chatty"));
+    notifications_page_use(NULL);
+    (void)delete_tree(folder, &rep, NULL);
+}
+
+static void test_defaults(void)
+{
+    struct default_choice c;
+    char text[300];
+    /* the stored text */
+    CHECK_EQ(default_choice_parse(NULL, &c), 0);
+    CHECK(c.kind == DC_BUILTIN);
+    CHECK_EQ(default_choice_parse("", &c), 0);
+    CHECK_EQ(default_choice_parse("bin:paint", &c), 0);
+    CHECK(c.kind == DC_SYSTEM && strcmp(c.value, "paint") == 0);
+    CHECK_EQ(default_choice_parse("app:video", &c), 0);
+    CHECK(c.kind == DC_APP);
+    CHECK_EQ(default_choice_parse("path:/home/a/b", &c), 0);
+    CHECK(c.kind == DC_PATH && strcmp(c.value, "/home/a/b") == 0);
+    static const char *const hostile[] = {
+        "paint", "bin:", "bin:/bin/paint", "bin:a b", "bin:..", "bin:-x", "app:a/b",
+        "path:", "path:relative", "path:/a/../b", "path:/a//b", "path:/a/./b", "path:/a/",
+        "path:/", "path:/a\nb", "BIN:paint", " bin:paint", "bin:paint\x01",
+        "bin:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    for (size_t i = 0; i < sizeof hostile / sizeof hostile[0]; i++) {
+        CHECK_EQ(default_choice_parse(hostile[i], &c), -EINVAL);
+        CHECK(c.kind == DC_BUILTIN && c.value[0] == '\0');
+    }
+    char longpath[300];
+    memset(longpath, 'a', sizeof longpath);
+    memcpy(longpath, "path:/", 6);
+    longpath[sizeof longpath - 1] = '\0';
+    CHECK_EQ(default_choice_parse(longpath, &c), -EINVAL);
+    c.kind = DC_PATH;
+    strlcpy(c.value, "/home/x/my tool", sizeof c.value);
+    CHECK_EQ(default_choice_format(&c, text, sizeof text), 0);
+    CHECK_STR(text, "path:/home/x/my tool");
+    CHECK_EQ(default_choice_format(&c, text, 8), -ENAMETOOLONG);
+    CHECK_STR(text, "");
+    c.kind = DC_BUILTIN;
+    CHECK_EQ(default_choice_format(&c, text, sizeof text), -EINVAL);
+    c.kind = DC_SYSTEM;
+    strlcpy(c.value, "a/b", sizeof c.value);
+    CHECK_EQ(default_choice_format(&c, text, sizeof text), -EINVAL);
+    /* the types */
+    CHECK(default_type_by_name("a.kapp") == DT_PACKAGES);
+    CHECK(default_type_by_name("A.KAPP") == DT_COUNT);  /* spelled so, as `install` wants */
+    CHECK(default_type_by_name(".kapp") == DT_COUNT);
+    CHECK(default_type_by_name("x.tar.gz") == DT_ARCHIVES);
+    CHECK(default_type_by_name("X.ZIP") == DT_ARCHIVES);
+    CHECK(default_type_by_name("r.PDF") == DT_PDF);
+    CHECK(default_type_by_name("r.docx") == DT_DOCUMENTS);
+    CHECK(default_type_by_name(".pdf") == DT_COUNT);
+    CHECK(default_type_of("/a/p.png", KIND_IMAGE) == DT_PICTURES);
+    CHECK(default_type_of("/a/s.mp3", KIND_AUDIO) == DT_MUSIC);
+    CHECK(default_type_of("/a/f.mkv", KIND_VIDEO) == DT_VIDEO);
+    CHECK(default_type_of("/a/n.txt", KIND_TEXT) == DT_TEXT);
+    CHECK(default_type_of("/a/n.zip", KIND_FILE) == DT_ARCHIVES);
+    CHECK(default_type_of("/a/n.bin", KIND_FILE) == DT_OTHER);
+    CHECK(default_type_of("/a", KIND_FOLDER) == DT_COUNT);
+    CHECK(default_type_by_key("pictures") == DT_PICTURES && default_type_by_key("x") == DT_COUNT);
+    for (int t = 0; t < DT_COUNT; t++) {
+        const struct default_type_info *info = default_type_info((enum default_type)t);
+        CHECK(info != NULL && (int)default_type_by_key(info->key) == t);
+    }
+    CHECK(default_type_info(DT_COUNT) == NULL);
+
+    /* the checks on a program */
+    char why[200];
+    c.kind = DC_SYSTEM;
+    strlcpy(c.value, "paint", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), 0);
+    strlcpy(c.value, "kosh", sizeof c.value);          /* in /bin, not an app */
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
+    CHECK(why[0] != '\0');
+    c.kind = DC_APP;
+    strlcpy(c.value, "no-such-app", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -ENOENT);
+    c.kind = DC_PATH;
+    /* /bin by its place: refused (the list has its apps, by name; the
+     * fresh review: a text file could have been opened by the shell) */
+    strlcpy(c.value, "/bin/notepad", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
+    CHECK(text_contains(why, "list"));
+    strlcpy(c.value, "/bin/kosh", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
+    strlcpy(c.value, "/res/licenses/INDEX.txt", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -ENOEXEC);
+    strlcpy(c.value, "/bin", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
+    strlcpy(c.value, "/tmp/no-such-program", sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -ENOENT);
+    /* The checks on a chosen program, each where it can be seen: a test
+     * kernel's /home and /config are FAT (no modes to change, no links),
+     * and /tmp is everyone's (1777), so the folder check refuses all in
+     * it - after the file's own checks, which come first.
+     *   on FAT    an ELF file there passes the file's and the folders'
+     *             checks: execution control refuses it (not a trusted
+     *             place), and says so;
+     *   in /tmp   writable by others: refused for the file; else for its
+     *             folder (fresh review: the folders on the way were not
+     *             looked at); a link to the shell: refused as a link; a
+     *             folder that is a link to /bin: refused (here for /tmp,
+     *             else as a link - never run). */
+    char fat_dir[64], fat_prog[96];
+    {
+        struct file_info top;
+        const char *base = file_lstat("/home", &top) == 0 && top.type == FILE_TYPE_DIR &&
+                                   top.uid == 0 && (top.mode & 022) == 0
+                               ? "/home" : "/config";
+        snprintf(fat_dir, sizeof fat_dir, "%s/settings-default-progs", base);
+        snprintf(fat_prog, sizeof fat_prog, "%s/fake", fat_dir);
+    }
+    static const char progs[] = "/tmp/settings-default-progs";
+    static const char fake[] = "/tmp/settings-default-progs/fake";
+    static const char to_shell[] = "/tmp/settings-default-progs/shell";
+    static const char to_bin[] = "/tmp/settings-default-progs/bin";
+    (void)dir_create(fat_dir);
+    int h = file_open(fat_prog, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    if (h >= 0) {
+        CHECK_EQ(file_write(h, "\x7f" "ELF....", 8), 8);
+        handle_close(h);
+        (void)file_chmod(fat_prog, 0755);
+        strlcpy(c.value, fat_prog, sizeof c.value);
+        CHECK_EQ(default_app_check(&c, why, sizeof why), -EUNTRUSTED);
+        CHECK(text_contains(why, "trusted"));
+        file_delete(fat_prog);
+    }
+    dir_delete(fat_dir);
+    (void)dir_create(progs);
+    CHECK_EQ(file_chmod(progs, 0755), 0);
+    h = file_open(fake, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    if (h >= 0) {
+        CHECK_EQ(file_write(h, "\x7f" "ELF....", 8), 8);
+        handle_close(h);
+        strlcpy(c.value, fake, sizeof c.value);
+        CHECK_EQ(file_chmod(fake, 0777), 0);
+        CHECK_EQ(default_app_check(&c, why, sizeof why), -EPERM);
+        CHECK(text_contains(why, "change") && !text_contains(why, "folder"));
+        CHECK_EQ(file_chmod(fake, 0755), 0);
+        CHECK_EQ(default_app_check(&c, why, sizeof why), -EPERM);
+        CHECK(text_contains(why, "folder"));
+        file_delete(fake);
+    }
+    CHECK_EQ(file_symlink("/bin/kosh", to_shell), 0);
+    strlcpy(c.value, to_shell, sizeof c.value);
+    CHECK_EQ(default_app_check(&c, why, sizeof why), -EINVAL);
+    CHECK(text_contains(why, "link"));
+    CHECK_EQ(file_symlink("/bin", to_bin), 0);
+    strlcpy(c.value, "/tmp/settings-default-progs/bin/kosh", sizeof c.value);
+    CHECK(default_app_check(&c, why, sizeof why) < 0);
+    CHECK(text_contains(why, "folder"));
+    file_delete(to_shell);
+    file_delete(to_bin);
+    dir_delete(progs);
+
+    /* written, read back, used, refused, reset - in a folder of its own */
+    static const char folder[] = "/tmp/settings-defaults-test";
+    dir_create(folder);
+    default_apps_test_folder(folder);
+    CHECK_EQ(default_apps_reset(), 0);
+    struct open_command cmd;
+    open_command_for("/tmp/x.png", KIND_IMAGE, &cmd);
+    CHECK_STR(cmd.program, "imgview");
+    CHECK(cmd.flag == NULL && !cmd.runs_itself && !cmd.fell_back && cmd.type == DT_PICTURES);
+    open_command_for("/tmp/x.kapp", KIND_FILE, &cmd);
+    CHECK_STR(cmd.program, "settings");
+    CHECK(cmd.flag != NULL && strcmp(cmd.flag, "--install-app") == 0);
+    open_command_for("/bin/paint", KIND_PROGRAM, &cmd);
+    CHECK(cmd.runs_itself && strcmp(cmd.program, "/bin/paint") == 0);
+    c.kind = DC_SYSTEM;
+    strlcpy(c.value, "paint", sizeof c.value);
+    CHECK_EQ(default_app_write(DT_PICTURES, &c, why, sizeof why), 0);
+    struct default_choice back;
+    default_app_read(DT_PICTURES, &back);
+    CHECK(back.kind == DC_SYSTEM && strcmp(back.value, "paint") == 0);
+    open_command_for("/tmp/x.png", KIND_IMAGE, &cmd);
+    CHECK_STR(cmd.program, "paint");
+    CHECK(!cmd.fell_back);
+    char title[64];
+    default_choice_title(DT_PICTURES, &back, title, sizeof title);
+    CHECK_STR(title, "Paint");
+    /* a refused choice is not written */
+    strlcpy(c.value, "kosh", sizeof c.value);
+    CHECK(default_app_write(DT_PICTURES, &c, why, sizeof why) < 0);
+    default_app_read(DT_PICTURES, &back);
+    CHECK(strcmp(back.value, "paint") == 0);
+    /* a choice that stopped working (written by hand): the built-in, said */
+    struct settings *raw = settings_open_in(folder, DEFAULT_APPS_DOMAIN);
+    CHECK(raw != NULL);
+    CHECK_EQ(settings_set_string(raw, DEFAULT_APPS_SECTION, "text", "path:/tmp/gone"), 0);
+    CHECK_EQ(settings_set_string(raw, DEFAULT_APPS_SECTION, "music", "rm -rf /"), 0);
+    CHECK_EQ(settings_save(raw), 0);
+    settings_close(raw);
+    open_command_for("/tmp/n.txt", KIND_TEXT, &cmd);
+    CHECK_STR(cmd.program, "notepad");
+    CHECK(cmd.fell_back);
+    open_command_for("/tmp/s.mp3", KIND_AUDIO, &cmd);
+    CHECK_STR(cmd.program, "music");                /* not understood: the built-in */
+    default_app_read(DT_MUSIC, &back);
+    CHECK(back.kind == DC_BUILTIN);
+    /* the page: every type listed, the agent kept off */
+    kui_app *a = NULL;
+    int r = settings_headless_start("apps/defaults", 900, 2000, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0) {
+        CHECK_EQ(settings_headless_settle(a, 900, 2000, 4), 0);
+        for (int t = 0; t < DT_COUNT; t++)
+            CHECK(parts_anchor(default_type_info((enum default_type)t)->title) != 0);
+        kui_ui *ui = kui_app_ui(a);
+        CHECK_EQ(kui_set_agents(ui, KUI_AGENTS_ON), 0);
+        kui_id id = parts_anchor_control("Pictures");
+        CHECK(id != 0);
+        CHECK_EQ(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7), -EACCES);
+        settings_headless_end(a);
+    }
+    CHECK_EQ(default_apps_reset(), 0);
+    default_app_read(DT_PICTURES, &back);
+    CHECK(back.kind == DC_BUILTIN);
+    default_apps_test_folder(NULL);
+    struct settings *gone = settings_open_in(folder, DEFAULT_APPS_DOMAIN);
+    if (gone != NULL) {
+        settings_remove_all(gone);
+        settings_save(gone);
+        settings_close(gone);
+    }
+    dir_delete(folder);
+}
+
 /* The window drawn headless (main.c's scenes), its pixels hashed: the
  * pictures Settings keeps when it moves to kui (TK7). A changed hash is
  * printed with the new number; the picture is looked at (--golden-out)
@@ -1463,14 +2128,17 @@ static void test_install(void)
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
-        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xd1c5fa016a32da6eull },
-        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0xee7024fc99a6a641ull },
-        [SETTINGS_SCENE_REGION]        = { "region", 0x409aea4d74c5e29bull },
-        [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
-        [SETTINGS_SCENE_SHORT]         = { "short", 0x4db651b7f73fa49aull },
+        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xa82ef60a40887c28ull },
+        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x7c93a8f633b2e56dull },
+        [SETTINGS_SCENE_REGION]        = { "region", 0x315c7a8a71b5abceull },
+        [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xafd90f319f3705dfull },
+        [SETTINGS_SCENE_SHORT]         = { "short", 0x46c318b804ef5cd4ull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
-        [SETTINGS_SCENE_PANEL]         = { "panel", 0x6e4defd27dbb70ecull },
-        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x85b61674215f31a8ull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0x587d4461ea705277ull },
+        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x13b03784ad069b20ull },
+        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0xb7b6c7c0801eefa8ull },
+        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0x9c4b8c3debdbf523ull },
+        [SETTINGS_SCENE_DEFAULTS]       = { "defaults", 0x6c44dd20ac410daeull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;
@@ -1529,6 +2197,12 @@ int selftest_run(void)
     test_licences();
     test_anchors();
     test_sound_names();
+    test_sidebar();
+    test_defaults();
+    test_trash();
+    test_clipboard();
+    test_notifications();
+    test_about_name();
     test_randomness();
     test_pictures();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);

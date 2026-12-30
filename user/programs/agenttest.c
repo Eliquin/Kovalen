@@ -20,6 +20,15 @@
  *                                         receive's check and install):
  *                                         0 taken away, 3 refused at the
  *                                         receive, 1 after 20 s
+ *   agenttest losthold FILE               park FILE's handle in its own
+ *                                         port; the kernel test makes the
+ *                                         receive fail to tell the handle
+ *                                         (-EFAULT, audit 7 K960: that
+ *                                         path once kept the agent's map
+ *                                         lock); then open FILE again and
+ *                                         hold it as hold does: 0 taken
+ *                                         away, 4 the receive didn't fail,
+ *                                         2 error, 1 after 20 s
  *   agenttest accepthold PORT             listen on 127.0.0.1:PORT, accept
  *                                         one connection and hold it as
  *                                         hold does (K889: a revocation
@@ -308,6 +317,30 @@ static int parkhold(const char *file)
     return 1;
 }
 
+static int losthold(const char *file)
+{
+    int h = file_open(file, FILE_READ);
+    if (h < 0) {
+        printf("agenttest losthold: %s: %s\n", file, error_name(h));
+        return 2;
+    }
+    int port = port_create();
+    if (port < 0 || port_send(port, "x", 1, h, RIGHT_READ | RIGHT_TRANSFER) < 0) {
+        printf("agenttest losthold: can't park the handle\n");
+        return 2;
+    }
+    handle_close(h);
+    char byte;
+    struct port_message_info info;
+    long n = port_receive(port, &byte, 1, &info, 0);
+    if (n != -EFAULT) {
+        printf("agenttest losthold: the receive answered %ld\n", n);
+        return 4;
+    }
+    /* The open takes the agent's map lock again: it must be free. */
+    return hold(file);
+}
+
 static int accepthold(uint16_t port)
 {
     int l = socket_create(SOCKET_STREAM, 0);
@@ -424,9 +457,11 @@ int main(int argc, char **argv)
         return parkhold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "park") == 0)
         return park(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "losthold") == 0)
+        return losthold(argv[2]);
     if (argc == 3 && strcmp(argv[1], "accepthold") == 0)
         return accepthold((uint16_t)number(argv[2]));
     printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE | "
-           "park FILE | parkhold FILE | accepthold PORT | port UID\n");
+           "park FILE | parkhold FILE | losthold FILE | accepthold PORT | port UID\n");
     return 2;
 }

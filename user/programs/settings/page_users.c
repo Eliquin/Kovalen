@@ -269,6 +269,9 @@ static bool job_text(char *text, size_t size)
         }
         if (r == -EBUSY)
             snprintf(text, size, "'%s' is logged in now.", n);
+        else if (r == -EROFS)
+            snprintf(text, size, "'%s' was not deleted: the homes are released (attach them "
+                     "or log in again first).", n);
         else
             snprintf(text, size, "'%s' could not be deleted: %s.", n, error_name((int)r));
         return false;
@@ -727,6 +730,9 @@ int users_account_cli(int argc, char **argv)
         int err = account_remove(argv[2], home ? ACCOUNT_DELETE_HOME : 0, &done);
         if (err == -EBUSY)
             printf("'%s' is logged in now; nothing was changed.\n", argv[2]);
+        else if (err == -EROFS)
+            printf("'%s' was not deleted: the homes are released (attach them or log in "
+                   "again first).\n", argv[2]);
         else if (err < 0)
             printf("'%s' could not be deleted: %s.\n", argv[2], error_name(err));
         else if (done.home_error != 0)

@@ -777,6 +777,65 @@ static int64_t desktop_pid_of(void)
     return 0;
 }
 
+/*
+ * frames_mode step 4: a 20 x 20 square presented, a frame asked for, and
+ * the pixels repainted counted over EVERY frame composed from just
+ * before the present up to the one that answered the request - not the
+ * answering frame alone. K844: the desktop composes as soon as damage
+ * comes to an idle slot, so the present can be shown by one frame and
+ * the request (which reaches it a moment later, or after a preemption on
+ * one CPU) answered by the next, which repainted 0 pixels; reading only
+ * that frame's count failed now and then. With `shown_first` the test
+ * makes that order on purpose: it waits until the desktop's frame count
+ * has moved past the present before asking for the frame.
+ *
+ * Other things can change meanwhile (the panel's clock), so a few tries
+ * are allowed; one must be clean (400-2000 pixels). A present that was
+ * never repainted counts 0 every time and fails.
+ */
+static bool square_repaint_is_clean(struct wm_window *w, bool shown_first)
+{
+    for (int attempt = 0; attempt < 10; attempt++) {
+        sleep_ms(50);
+        struct wm_ev_stats a, st;
+        if (wm_desktop_stats(&a) != 0)
+            continue;
+        struct gfx_surface *s = wm_window_surface(w);
+        struct gfx_rect r = gfx_rect_make(30, 40, 20, 20);
+        gfx_fill_rect(s, r, gfx_rgb(0xFF, (uint8_t)(attempt * 20), shown_first ? 0x80 : 0));
+        CHECK(wm_window_present(w, &r, 1) == 0);
+        if (shown_first) {
+            /* The present's own frame first (ANSWER_MS at most). */
+            uint64_t start = uptime_ms();
+            bool shown = false;
+            while (!shown && uptime_ms() - start < ANSWER_MS) {
+                if (wm_desktop_stats(&st) == 0 && st.frames > a.frames)
+                    shown = true;
+                else
+                    sleep_ms(5);
+            }
+            if (!shown)
+                continue;
+        }
+        CHECK(wm_window_request_frame(w) == 0);
+        struct wm_frame_info f;
+        if (!next_frame(w, &f, ANSWER_MS))
+            continue;
+        if (wm_desktop_stats(&st) != 0 || st.last_frame != f.frame)
+            continue;                   /* a later frame came in between */
+        uint64_t repainted = st.pixels - a.pixels;
+        printf("wmtest frames: a 20x20 change%s -> %lu pixels repainted over %lu frame(s), "
+               "%lu in the answering one (screen %lu)\n",
+               shown_first ? " shown before the request" : "", (unsigned long)repainted,
+               (unsigned long)(st.frames - a.frames), (unsigned long)st.last_pixels,
+               (unsigned long)st.screen_pixels);
+        CHECK(repainted >= 400);
+        if (repainted <= 2000)
+            return true;
+    }
+    return false;
+}
+
 static int frames_mode(void)
 {
     struct wm_window *w = plain_window("wmtest frames", 240, 160);
@@ -857,29 +916,13 @@ static int frames_mode(void)
     CHECK(wm_window_control(wm_window_id(w), WM_ACTION_ACTIVATE) == 0);
     CHECK(next_frame(w, &f, ANSWER_MS));
 
-    /* 4. Only the change is repainted and copied: a 20 x 20 square, and
-     *    the frame that showed it covered about that many pixels. (Other
-     *    things can change in the same frame - the panel's clock - so a
-     *    few tries are allowed; one must be clean.) */
-    bool clean = false;
-    for (int attempt = 0; attempt < 10 && !clean; attempt++) {
-        sleep_ms(50);
-        struct gfx_surface *s = wm_window_surface(w);
-        struct gfx_rect r = gfx_rect_make(30, 40, 20, 20);
-        gfx_fill_rect(s, r, gfx_rgb(0xFF, (uint8_t)(attempt * 20), 0));
-        CHECK(wm_window_present(w, &r, 1) == 0);
-        CHECK(wm_window_request_frame(w) == 0);
-        if (!next_frame(w, &f, ANSWER_MS))
-            continue;
-        struct wm_ev_stats st;
-        if (wm_desktop_stats(&st) != 0 || st.last_frame != f.frame)
-            continue;
-        printf("wmtest frames: a 20x20 change -> %lu pixels repainted (screen %lu)\n",
-               (unsigned long)st.last_pixels, (unsigned long)st.screen_pixels);
-        CHECK(st.last_pixels >= 400);
-        clean = st.last_pixels <= 2000;
-    }
-    CHECK(clean);
+    /* 4. Only the change is repainted and copied: a 20 x 20 square. Both
+     *    ways the frames can fall (K844): the present and the frame
+     *    request in the same frame, and the present shown first by a
+     *    frame of its own (an idle desktop composes at once) with the
+     *    callback answered by a later frame that repainted nothing. */
+    CHECK(square_repaint_is_clean(w, false));
+    CHECK(square_repaint_is_clean(w, true));
 
     /* 5. A program that stops reading holds nobody up: wmtest stall asks
      *    for frames, then sleeps; ours keep coming at the rate. */

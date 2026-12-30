@@ -394,6 +394,13 @@ struct volume {
     struct journal journal;
     struct transaction tx;
     struct node *nodes;                 /* every node in use              */
+    /* The "system zone" (audit 9, K1002): the blocks the volume's own
+     * bookkeeping lives in - superblocks and descriptor copies, bitmaps,
+     * inode tables, the journal - sorted and merged, built when the
+     * volume is mounted for writing. A bitmap that offers one of them as
+     * free is damage: the allocator refuses it. NULL on read-only mounts. */
+    struct block_range *zone;
+    uint32_t zone_count;
 };
 
 struct node {
@@ -471,6 +478,14 @@ static inline bool is_file(const struct node *n) { return (n->mode & S_IFMT) == 
 /* ------------------------------------------------------------ ext4.c -- */
 int  ext4_read_blocks(struct volume *v, uint64_t block, uint64_t count, void *buffer);
 bool ext4_block_ok(const struct volume *v, uint64_t block, uint64_t count);
+/* The system zone (ext4_alloc.c): (re)built from the group descriptors and
+ * the journal; does [start, start + count) touch it? */
+int  ext4_system_zone_build(struct volume *v);
+/* Take "system.data" out of the attributes kept in the inode `raw`, every
+ * entry checked first (ext4_write.c; -EIO and nothing changed if damaged;
+ * check_only: only the check). */
+int  ext4_inline_attribute_remove(const struct volume *v, uint8_t *raw, bool check_only);
+bool ext4_system_zone_hits(const struct volume *v, uint64_t start, uint64_t count);
 uint16_t ext4_crc16(uint16_t crc, const void *data, size_t length);
 uint32_t ext4_inode_seed(const struct volume *v, uint32_t ino, uint32_t generation);
 uint32_t ext4_inode_csum(const struct volume *v, uint32_t ino, const uint8_t *raw);

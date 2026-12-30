@@ -74,6 +74,8 @@
 #include "boot/boot_info.h"
 #include "session/session.h"
 #include "session/secure.h"
+#include "test/ktest.h"
+#include "lib/panic.h"
 
 /* Rectangles copied in from the program per batch (on the kernel stack). */
 #define RECT_CHUNK 32
@@ -487,15 +489,86 @@ DISPLAY_SYSCALL(sys_display_open)
     return result;
 }
 
-/* Copy rectangle r (already cut to the screen) from the program's frame
- * to the framebuffer. 0 or -EFAULT. */
-static int copy_rect(const struct display_frame *frame, struct display_rect r)
+/* Where a present stands, display_lock held: 0 go on, -EPIPE the handle
+ * lost the screen, 1 covered now (stop; the frame is dropped), -EINTR the
+ * caller is being killed. */
+static int present_state(const struct display_handle *handle)
+{
+    if (handle->revoked || (owner != handle && cover != handle))
+        return -EPIPE;
+    if ((cover != NULL || hold) && cover != handle)
+        return 1;
+    if (thread_current()->stop_requested)
+        return -EINTR;
+    return 0;
+}
+
+/* Tests only (audit 7): called while a present brings its pixels in,
+ * with display_lock NOT held. */
+static void (*present_fault_hook)(void);
+
+void display_test_present_fault_hook(void (*hook)(void))
+{
+    KASSERT(ktest_is_running());
+    __atomic_store_n(&present_fault_hook, hook, __ATOMIC_RELEASE);
+}
+
+bool display_test_lock_is_free(void)
+{
+    if (!mutex_trylock(&display_lock))
+        return false;
+    mutex_unlock(&display_lock);
+    return true;
+}
+
+/*
+ * One row piece of the program's frame to the screen, display_lock held.
+ * The copy never sleeps under the lock (audit 7, K962): a page not in RAM
+ * yet - on-touch memory, a compressed page, a file mapping on a slow or
+ * pulled stick - is brought in with the lock DROPPED, so the emergency
+ * exit (revoke_thread, Ctrl+Alt+Backspace) and every other display call
+ * go on meanwhile; then whatever may have changed is checked again. A
+ * page that keeps going away between the fault-in and the copy (memory
+ * that short) fails the present after a few rounds rather than loop.
+ */
+#define PRESENT_FAULT_TRIES 4
+
+static int present_row(struct display_handle *handle, const struct display_frame *frame,
+                       int32_t y, int32_t x, int32_t w)
+{
+    const uint32_t *from = frame->pixels + (size_t)y * frame->stride + (size_t)x;
+    size_t bytes = (size_t)w * 4;
+    for (int tries = 0; ; tries++) {
+        uint32_t *to = screen_framebuffer_row((uint64_t)y);
+        if (to == NULL)
+            return -EFAULT;
+        if (copy_from_user_nosleep(to + x, from, bytes) == 0)
+            return 0;
+        if (tries == PRESENT_FAULT_TRIES)
+            return -EFAULT;
+        mutex_unlock(&display_lock);
+        void (*hook)(void) = __atomic_load_n(&present_fault_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL)
+            hook();
+        int err = user_fault_in_readable(from, bytes);
+        mutex_lock(&display_lock);
+        if (err < 0)
+            return err;                 /* really not the program's memory */
+        int stop = present_state(handle);
+        if (stop != 0)
+            return stop;
+    }
+}
+
+/* Rectangle r (already cut to the screen), row by row. 0, 1 (covered
+ * meanwhile) or an error. */
+static int copy_rect(struct display_handle *handle, const struct display_frame *frame,
+                     struct display_rect r)
 {
     for (int32_t y = r.y; y < r.y + r.h; y++) {
-        uint32_t *to = screen_framebuffer_row((uint64_t)y);
-        const uint32_t *from = frame->pixels + (size_t)y * frame->stride + (size_t)r.x;
-        if (to == NULL || copy_from_user(to + r.x, from, (size_t)r.w * 4) < 0)
-            return -EFAULT;
+        int err = present_row(handle, frame, y, r.x, r.w);
+        if (err != 0)
+            return err;
     }
     return 0;
 }
@@ -510,23 +583,13 @@ struct sweep_context {
 static int sweep_copy_row(void *context, int32_t y, int32_t x, int32_t w)
 {
     const struct sweep_context *c = context;
-    uint32_t *to = screen_framebuffer_row((uint64_t)y);
-    const uint32_t *from = c->frame->pixels + (size_t)y * c->frame->stride + (size_t)x;
-    if (to == NULL || copy_from_user(to + x, from, (size_t)w * 4) < 0)
-        return -EFAULT;
-    return 0;
+    return present_row(c->handle, c->frame, y, x, w);
 }
 
 static int sweep_check(void *context)
 {
     const struct sweep_context *c = context;
-    if (c->handle->revoked || (owner != c->handle && cover != c->handle))
-        return -EPIPE;
-    if ((cover != NULL || hold) && cover != c->handle)
-        return 1;                       /* covered now: stop, dropped */
-    if (thread_current()->stop_requested)
-        return -EINTR;
-    return 0;
+    return present_state(c->handle);
 }
 
 /* r cut to the screen (w = 0 if nothing is left). 64-bit: no overflow. */
@@ -577,93 +640,70 @@ DISPLAY_SYSCALL(sys_display_present)
         return err;
     struct display_handle *handle = (struct display_handle *)object;
 
-    const struct display_rect *user_rects = (const struct display_rect *)a3;
-    struct display_rect rects[RECT_CHUNK];
+    /* The rectangles are read BEFORE the lock (audit 7, K962): no copy
+     * from the program sleeps with display_lock held. The desktop's few
+     * on the stack; more (at most 256, 4 KiB) on the heap. */
+    struct display_rect stack_rects[RECT_CHUNK];
+    struct display_rect *rects = stack_rects;
+    if (count > RECT_CHUNK) {
+        rects = kmalloc(count * sizeof *rects);
+        if (rects == NULL) {
+            kobject_put(object);
+            return -ENOMEM;
+        }
+    }
+    if (count > 0 && copy_from_user(rects, (const void *)a3, count * sizeof *rects) < 0) {
+        if (rects != stack_rects)
+            kfree(rects);
+        kobject_put(object);
+        return -EFAULT;
+    }
+    /* Cut to the screen; empty ones dropped; the area counted. */
+    size_t kept = 0;
+    uint64_t area = 0, screen_area = (uint64_t)width * height;
+    for (size_t i = 0; i < count; i++) {
+        struct display_rect r = clip_rect(rects[i], width, height);
+        if (r.w <= 0)
+            continue;
+        area += (uint64_t)r.w * (uint64_t)r.h;
+        rects[kept++] = r;
+    }
+    struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
     int result = 0;
     mutex_lock(&display_lock);
     bool covered = false;
-    if (handle->revoked || (owner != handle && cover != handle)) {
+    int state = present_state(handle);
+    if (state == -EPIPE) {
         result = -EPIPE;
-    } else if ((cover != NULL || hold) && cover != handle) {
+    } else if (state == 1) {
         /* Under the secure screen: accepted and dropped - the owner keeps
          * running and draws everything again when it is uncovered. */
         covered = true;
-    } else if (count == 0) {
-        struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
-        result = copy_rect(&frame, all);
-    } else if (count <= RECT_CHUNK) {
+    } else if (count == 0 || area > screen_area) {
+        /* All of it - or, bounded work under the lock: 256 rectangles
+         * could each cover the whole screen, so over one screen's worth
+         * of area it is ONE full-screen copy instead, which shows exactly
+         * the same picture. */
+        result = copy_rect(handle, &frame, all);
+    } else if (kept <= RECT_CHUNK) {
         /* The desktop's case: one downward sweep over all of them (see
-         * TEARING above). Over a screen's worth of area: one full copy,
-         * as below. */
-        size_t kept = 0;
-        uint64_t area = 0, screen_area = (uint64_t)width * height;
-        if (copy_from_user(rects, user_rects, count * sizeof rects[0]) < 0) {
-            result = -EFAULT;
-        } else {
-            for (size_t i = 0; i < count; i++) {
-                struct display_rect r = clip_rect(rects[i], width, height);
-                if (r.w <= 0)
-                    continue;
-                area += (uint64_t)r.w * (uint64_t)r.h;
-                rects[kept++] = r;
-            }
-            if (area > screen_area) {
-                struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
-                result = copy_rect(&frame, all);
-            } else {
-                struct sweep_context context = { &frame, handle };
-                result = display_sweep(rects, kept, sweep_copy_row, sweep_check, &context);
-                if (result == 1)
-                    result = 0;         /* covered meanwhile: dropped */
-            }
-        }
+         * TEARING above). */
+        struct sweep_context context = { &frame, handle };
+        result = display_sweep(rects, kept, sweep_copy_row, sweep_check, &context);
     } else {
-        /*
-         * Bounded work under the lock: 256 rectangles could each cover the
-         * whole screen - 256 full-screen copies with display_lock held
-         * (every other display call, and the console, waiting behind it).
-         * So the copied area is counted; once it would pass one screen's
-         * worth, the rest is done as ONE full-screen copy instead, which
-         * shows exactly the same picture. At most ~2 screens per call.
-         * Between chunks, stop early if the handle was revoked or the
-         * caller is being killed.
-         */
-        uint64_t screen_area = (uint64_t)width * height, area = 0;
-        bool whole_screen = false;
-        for (size_t done = 0; done < count && result == 0 && !whole_screen; ) {
-            if (handle->revoked || (owner != handle && cover != handle)) {
-                result = -EPIPE;
-                break;
-            }
-            if ((cover != NULL || hold) && cover != handle)
-                break;                  /* covered meanwhile: dropped */
-            if (thread_current()->stop_requested) {
-                result = -EINTR;
-                break;
-            }
-            size_t n = count - done < RECT_CHUNK ? count - done : RECT_CHUNK;
-            if (copy_from_user(rects, user_rects + done, n * sizeof rects[0]) < 0) {
-                result = -EFAULT;
-                break;
-            }
-            for (size_t i = 0; i < n && result == 0; i++) {
-                struct display_rect r = clip_rect(rects[i], width, height);
-                if (r.w <= 0)
-                    continue;
-                area += (uint64_t)r.w * (uint64_t)r.h;
-                if (area > screen_area) {
-                    whole_screen = true;
-                    break;
-                }
-                result = copy_rect(&frame, r);
-            }
-            done += n;
-        }
-        if (result == 0 && whole_screen) {
-            struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
-            result = copy_rect(&frame, all);
+        /* Many small ones: each in turn, checking between them whether
+         * the handle was revoked or the caller is being killed. */
+        for (size_t i = 0; i < kept && result == 0; i++) {
+            if ((i % RECT_CHUNK) == 0)
+                result = present_state(handle);
+            if (result == 0)
+                result = copy_rect(handle, &frame, rects[i]);
         }
     }
+    if (result == 1)
+        result = 0;                     /* covered meanwhile: dropped */
+    if (rects != stack_rects)
+        kfree(rects);
     mutex_unlock(&display_lock);
     kobject_put(object);
     /* The login screen's and the desktop's first frames are boot steps

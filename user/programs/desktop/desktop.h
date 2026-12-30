@@ -539,6 +539,7 @@ int      selftest_failures(void);
  * and the copy queue (jobs.c). */
 void     places_selftest(const char *root);
 void     micpill_selftest(void);
+void     notify_selftest(const char *root);
 void     jobs_selftest(const char *root);
 
 /* --------------------------------------------------------- places.c -- */
@@ -611,6 +612,12 @@ struct desk_job {
     volatile uint32_t finished;         /* worker -> main thread           */
     volatile uint32_t items_done;       /* transferk's count, every level  */
     volatile uint32_t items_total;
+    volatile uint64_t bytes_done;       /* ... and its bytes               */
+    volatile uint64_t bytes_total;
+    volatile uint32_t counted;          /* the totals are whole (the walk  */
+                                        /* is over): the box's bar may use them */
+    mutex_t           current_lock;     /* guards `current`                */
+    char              current[FILE_NAME_MAX];  /* worked on now ("": unknown) */
     bool              rename_clashes;   /* [files] name_clash = rename     */
     bool              verify_copies;    /* [files] verify_copies (TR6)     */
     uint32_t          waiting;          /* results: set aside for the      */
@@ -645,6 +652,9 @@ struct desk_job *jobs_first(void);
 bool   jobs_busy(void);
 /* How many waiting jobs are ahead of `j`. */
 size_t jobs_waiting_before(const struct desk_job *j);
+/* The name of the file or folder `j` works on now, from transferk ("":
+ * not known, or none now). Into out (cut to size). */
+void   jobs_current_name(struct desk_job *j, char *out, size_t size);
 /* The self-test: workers wait before their first file while held. */
 void   jobs_hold(bool hold);
 /* The self-test: jobs go to the transferk published as `name`. */
@@ -1009,11 +1019,22 @@ void log_off(void);
  * could be opened), and closing it by that id. */
 uint32_t message_box_kept(const char *title, const char *text, const char *icon);
 void dialog_close_id(uint32_t id);
-/* A box for a long copy or move: its id (0: none), a new text for it, and
- * dialog_close_id when done. The person closing it (Cancel, X, Esc)
- * means "stop": window_find(id) is NULL then. */
-uint32_t progress_box_open(const char *title, const char *text);
-void progress_box_update(uint32_t id, const char *text);
+/* A box for a long copy, move or Delete (icons.c): its id (0: none), new
+ * contents for it, and dialog_close_id when done. The person closing it
+ * (Cancel, X, Esc) means "stop": window_find(id) is NULL then. Its small
+ * Transfers button opens the Transfers window (transfers_open_window). */
+struct progress_info {
+    const char *line;                   /* "Copying report.pdf": the action
+                                           and the item worked on (made safe
+                                           to show here: names are outside
+                                           text)                            */
+    const char *detail;                 /* "3 of 12 items - 1.2 MB of 4 MB" */
+    int32_t     permille;               /* the bar, 0-1000; -1: not known
+                                           yet (an empty bar, said so)      */
+};
+#define PROGRESS_LINE_MAX 840           /* room for the line, made safe    */
+uint32_t progress_box_open(const char *title, const struct progress_info *p);
+void progress_box_update(uint32_t id, const struct progress_info *p);
 /* The power button's question (battery.c asks): "Shut down?" with Shut
  * down / Restart / Cancel and the seconds the kernel still waits; opens
  * it or updates the seconds. Closing it by hand (X, Esc, Cancel) tells
@@ -1025,6 +1046,19 @@ bool power_question_open(void);
 
 /* Notifications (notify.c): toasts, and the bell's list. */
 void notify(const char *title, const char *body, const char *icon);
+/* A program's notification (WM_NOTIFY from `pid`): shown unless the
+ * person switched its sender off; counted either way (notify.c "PER
+ * APP"). notify_from_subject is the same for a sender already named (NULL:
+ * one that couldn't be): true if it was shown. */
+void notify_from(int64_t pid, const char *title, const char *body, const char *icon);
+bool notify_from_subject(const char *subject, const char *title, const char *body,
+                         const char *icon);
+/* The checked subject of a sender (process_subject, or its path's end). */
+int notify_sender_subject(int64_t pid, char out[48]);
+/* The record (for the self-test) and its save now. */
+struct notify_record;
+const struct notify_record *notify_record_now(uint64_t *unnamed);
+void notify_record_flush(void);
 void notify_draw(struct gfx_surface *s);
 /* The microphone and camera indicators (micpill.c): a pill over every
  * window while any program records, another while any has the camera

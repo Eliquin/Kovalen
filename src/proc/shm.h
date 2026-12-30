@@ -30,6 +30,14 @@
 /* The biggest shared memory object: room for a 4K screen's pixels. */
 #define SHM_MAX_BYTES (64ull * 1024 * 1024)
 
+/* Audit 7, K972: an agent's shared memory, all its objects together, may
+ * be at most this fraction (1/N) of its person's share - so an agent
+ * can't use up the share the person's own windows draw from. */
+#define SHM_AGENT_SHARE_DIVISOR 4
+
+/* Pages of shared memory agent `agent` holds now (tests). */
+size_t shm_agent_pages(uint32_t agent);
+
 struct shm {
     struct kobject object;      /* must be first */
     size_t         pages;
@@ -39,6 +47,7 @@ struct shm {
     size_t         resident;    /* frames taken (atomic)               */
     size_t         committed;   /* the machine's promise: `pages`      */
     uint32_t       owner;       /* the account it is counted against   */
+    uint32_t       agent;       /* and the agent (0: none; K972)       */
     uint64_t       serial;      /* its futexes' name (sync/futex.h)    */
 };
 

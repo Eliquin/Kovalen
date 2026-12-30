@@ -324,7 +324,7 @@ static void test_catalogue(const char *doc_path)
         { "menu-item", KUI_MENU_ITEM_CHOICE + 1 }, { "disclosure", KUI_DISCLOSURE_HEADER + 1 },
         { "splitter", KUI_SPLIT_ROWS + 1 }, { "crumb", KUI_CRUMB_EDIT + 1 },
         { "tab", KUI_TAB_PAGE + 1 }, { "list", KUI_LIST_TILES + 1 },
-        { "spinbox", KUI_SPIN_TIME + 1 }, { "field", KUI_FIELD_SEARCH + 1 },
+        { "spinbox", KUI_SPIN_TIME + 1 }, { "field", KUI_FIELD_BARE + 1 },
         { "badge", KUI_BADGE_QUESTION + 1 }, { "header", 2 },
         { "share", KUI_SHARE_FREE + 1 },
     };

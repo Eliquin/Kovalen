@@ -107,3 +107,71 @@ measurable next to a fault. The noise was wider than in earlier runs (a
 kernel build ran on the host beside part of it), so a small cost would
 not have shown; the change is about which pages go, which the tests
 check. Not measured on the Legion.
+
+## 7. src/proc (29 December 2026)
+
+Estimates from reading the code (review 4 and the concurrency review);
+nothing measured in this round. `proc_bench.c` has proc.syscall and
+proc.spawn only; the benchmarks K978 lists come first (port round trip,
+thread create/join, spawn under load, group kill, process_list latency and
+the longest irq-off hold of process_lock, pipe throughput, handle churn).
+
+| ID | Cost | When paid | Fix |
+| --- | --- | --- | --- |
+| P7-1 | one global irq-off `process_lock` | every get/put, thread start/exit, priority read, wait; stats walks over all processes and threads | per-process locks, atomic refcounts (K978) |
+| P7-2 | process_find walks the list | every kill/stat by pid | pid index (K978) |
+| P7-3 | kill(0/-1), signal_send_tree: O(N^2), ~770 lock trips at N=256 | Ctrl+C on a job, logout | one pass collecting references (K978) |
+| P7-4 | wake-everyone on join, child exit and every pipe read/write | thread pools, builds, pipelines | per-thread join waits, zombie sublist, threshold wakeups (K978) |
+| P7-5 | ports: user-stack-kmalloc-user copies, no hand-off | the desktop's WM traffic, services' requests | port_call with direct hand-off, small-message slab (K978) |
+| P7-6 | handle_count scans 128 slots per process under process_lock | every PROCESS_LIST | a live count (K977) |
+
+The audit's own changes: K962 adds one preempt_disable/enable pair per
+copied row of a present (cheap next to a row's copy) and a fault-in round
+only for pages not in RAM; K971 one short-table lookup under its own lock
+per message sent and freed by a person's program (64 entries at most);
+K965/K973 change nothing on hot paths.
+
+## 8. src/security, src/session (30 December 2026)
+
+Estimates from reading the code (the maturity and concurrency reviews);
+nothing measured in this round, and no benchmark exists for these paths
+yet (K999 lists the ones to add first: agent_file_check per open, login
+time to desktop, app start's verdict, a store write on a slow stick).
+
+| ID | Cost | When paid | Fix |
+| --- | --- | --- | --- |
+| P8-1 | agent_file_check and net_granted take the global irq-off agents_lock twice and write shared counters | every open and connect of an agent's program | per-agent read-mostly tables, per-CPU counters (K999) |
+| P8-2 | work_lock across the first login's 600k-round PBKDF2 and the mount, then accountk's own KDF | each login and unlock | narrower lock, one KDF (K999) |
+| P8-3 | each app start re-hashes every file of the app under apps_mutex; verdicts lost at logout | app starts | signed persisted verdicts, tree stamps (K999) |
+| P8-4 | the store: one request at a time, whole-file rewrite and fsync per change | settings and grants on slow sticks | an append log, batching (K999) |
+| P8-5 | the secure screen thread wakes 5 times a second | always (battery) | wait on the screen's end (K999) |
+
+The audit's own changes: K991 one more mutex per pause; K990 one count read
+and, only when a revocation happened during a start, a grant check per
+standard handle; K992 one rename per deleted home; K981 one counter under
+expiry_lock per kick. None is on a hot path.
+## 9. src/block, src/fs (30 December 2026)
+
+Read, not measured in this round (review 4; the harness is in
+docs/BENCHMARKS.md, suites src/fs/fs_bench.c and src/block/block_bench.c).
+
+| # | Cost | Where it bites | Direction (debt) |
+|---|---|---|---|
+| P9-1 | each path costs O(depth^2) driver lookups (realpath, check_traverse, check_open, the driver's walk); no dentry cache, ext4 nodes die at refs 0 | every open/stat; builds, file servers | dentry and negative cache, one checked walk (K1017) |
+| P9-2 | one fs->lock per volume, held across ext4 commits and FAT's settling syncs | one program's fsync loop stalls every other on the same volume | read/write locks, commit I/O outside the lock (K1017) |
+| P9-3 | a listing is one system call, two locks and a mount scan per entry | Files, `ls -l` of large folders | a batched dir_read (K1017) |
+| P9-4 | synchronous block I/O, one command per thread, 64 KiB read-ahead with one hint per disk | NVMe throughput, two readers | queues and per-file read-ahead (K1018) |
+| P9-5 | an ext4 commit flushes the disk twice; fsync commits the whole volume | saves during a big copy | FUA commit block, range syncs (K1018) |
+| P9-6 | write-back under pressure 4 KiB at a time in the writer; no dirty limits | large copies | background write-back, throttling (K1018) |
+| P9-7 | 64 MiB block cache; file data cached twice (page cache and block cache) | RAM use, cold reads | sized from pressure, data straight into the page cache (K1018) |
+
+The audit's own changes on hot paths: K1004 makes each first open for
+writing one kmalloc (outside the spinlock) and a hash lookup instead of a
+256-entry scan (cheaper when many files are open); K1002 adds a binary
+search over the merged system zone per ext4 allocation and free (a few
+dozen ranges); K1012 one 64-entry account lookup per ramfs page and inode
+taken or given back (only on /tmp and /dev/shm); K1014 one stat of the
+parent when an open that may create finds the file there and owned by
+another account; K1008 one write barrier per FAT/exFAT truncate that
+frees clusters, folder made and exFAT delete (a disk flush: the cost of
+the order, as remove_entry already paid). None measured.

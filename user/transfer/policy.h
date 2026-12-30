@@ -80,6 +80,13 @@ bool tp_newer(int64_t a, int64_t b, uint32_t step);
  * window offers only these. */
 bool tp_decision_allowed(enum tj_reason reason, uint8_t kind, uint8_t seen_kind,
                          enum tj_decision decision);
+/* The seen kind to judge by (K815): the journal's, or - not known (a
+ * journal from before K815, a program built before it) - the item's own,
+ * as before; the engine still refuses a file over a folder at placing. */
+static inline uint8_t tp_seen_kind(uint8_t seen_kind, uint8_t kind)
+{
+    return seen_kind != 0 ? seen_kind : kind;
+}
 
 /* Are two items set aside "similar" - one choice may be applied to both
  * ("Replace all 12")? Same reason, same kind, and the same error. */

@@ -472,6 +472,26 @@ static void test_the_store(void)
     CHECK(listed("ktdave") != NULL, "memory only");
 }
 
+/* K1022: a system disk that takes no writes (the kernel's store calls
+ * answer -EROFS). The accounts stay in memory, usable and unlocked, and
+ * every change is refused - never taken as done like "no disk". */
+static void test_a_disk_that_takes_no_writes(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "kept here", NULL), 0);
+    store_size = -EROFS;
+    store_replace_answer = -EROFS;
+    accounts_reload(true);
+    CHECK_EQ(check("ktcarol", "kept here"), 0);
+    CHECK(listed("root") != NULL && listed("ktcarol") != NULL, "not locked");
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktcarol", "other one", NULL), -EROFS);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -EROFS);
+    CHECK_EQ(check("ktcarol", "kept here"), 0);
+    CHECK(listed("ktdave") == NULL, "nothing changed");
+    store_replace_answer = 0;
+    store_size = -ENOENT;
+}
+
 static void test_reset_root(void)
 {
     start(0);
@@ -1215,6 +1235,7 @@ int accountk_selftest(void)
     test_root_and_the_directory();
     test_create_check_change_delete();
     test_the_store();
+    test_a_disk_that_takes_no_writes();
     test_reset_root();
     test_the_file_is_read_strictly();
     test_uids_are_never_given_twice();

@@ -117,7 +117,7 @@ int  calendar_rows(int32_t year, int month);
 void month_step(int32_t *year, int *month, int delta);
 
 /* "1.5 GB", "512 MB", "12 KB" (powers of 1024, one decimal under 10). */
-void format_size(uint64_t bytes, char *out, size_t size);
+void size_words(uint64_t bytes, char *out, size_t size);
 /* "3 days, 4 hours", "2 hours, 5 minutes", "45 seconds". */
 void format_duration(uint64_t ms, char *out, size_t size);
 /* Used share of a volume in tenths of a percent (0-1000). */
@@ -457,7 +457,9 @@ int selftest_run(void);
  * headless; selftest.c hashes them). */
 enum { SETTINGS_SCENE_APPEARANCE, SETTINGS_SCENE_ACCESSIBILITY, SETTINGS_SCENE_REGION,
        SETTINGS_SCENE_NOTIFICATIONS, SETTINGS_SCENE_SHORT, SETTINGS_SCENE_SEARCH,
-       SETTINGS_SCENE_PANEL, SETTINGS_SCENE_ACCESSIBILITY_CONTRAST, SETTINGS_SCENE_COUNT };
+       SETTINGS_SCENE_PANEL, SETTINGS_SCENE_ACCESSIBILITY_CONTRAST,
+       SETTINGS_SCENE_PANEL_CONTRAST, SETTINGS_SCENE_PANEL_LIGHT, SETTINGS_SCENE_DEFAULTS,
+       SETTINGS_SCENE_COUNT };
 int settings_scene(int which, struct gfx_surface *out);
 /* main.c, for the self-tests: the window without a screen, on `page`,
  * w x h pixels (0, or an error; *out is the app to end in any case if
@@ -466,6 +468,10 @@ struct kui_app;
 int  settings_headless_start(const char *page, int32_t w, int32_t h, struct kui_app **out);
 int  settings_headless_settle(struct kui_app *a, int32_t w, int32_t h, uint32_t ms);
 void settings_headless_end(struct kui_app *a);
+/* main.c, for the self-test: where the element at keys[0..count) of
+ * category c's sidebar entry was drawn (the tree; false if not shown). */
+bool settings_sidebar_rect(struct kui_app *a, int c, const char *const *keys, int count,
+                           struct gfx_rect *out);
 
 /* ------------------------------------------------------------- shell.c -- */
 
@@ -571,6 +577,7 @@ enum icon_kind {
     ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI, ICON_POWER, ICON_APPS,
     ICON_ACCESSIBILITY, ICON_REGION, ICON_AGENTS, ICON_ETHERNET, ICON_DEVICES,
     ICON_STARTUP, ICON_SOFTWARE, ICON_HARDWARE, ICON_FIREWALL, ICON_CAMERA,
+    ICON_CLIPBOARD, ICON_TRASH,
     ICON_COUNT
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
@@ -749,7 +756,8 @@ extern const struct page page_appearance, page_wallpaper, page_panel, page_displ
                          page_firewall, page_power, page_datetime, page_storage, page_apps,
                          page_startup, page_about, page_software, page_hardware,
                          page_accessibility, page_region, page_agents,
-                         page_microphone, page_camera;
+                         page_microphone, page_camera, page_defaults, page_trash,
+                         page_clipboard;
 
 /* categories.c: the sidebar's tree, in order. */
 struct category {
@@ -811,6 +819,20 @@ const char *app_toast_text(void);
  * answer comes to the page's update as its `id` with KUI_WHAT_CHOSEN.
  * The request (> 0) or an error. */
 int app_choose(int id, unsigned mode, const char *start, const char *types);
+/* page_trash.c, for the selftest: use this transferk (its published test
+ * name; NULL: the desktop's) and this Trash (NULL: the person's); the
+ * numbers shown, whether work is going on, and whether the Empty Trash
+ * dialog is open. */
+void trash_page_use(const char *service, const char *trash);
+bool trash_page_state(uint64_t *items, uint64_t *files, uint64_t *bytes, bool *busy);
+/* page_clipboard.c, for the selftest: the history items the page shows. */
+int clipboard_page_items(void);
+/* page_notifications.c, for the selftest: the switches and the record in
+ * `folder` (NULL: /config); how many senders the Apps list shows. */
+void notifications_page_use(const char *folder);
+int notifications_page_senders(void);
+/* page_about.c: when this stick was set up to keep files, in words. */
+void about_installed_words(char *out, size_t size);
 /* Is the window being drawn without a screen (a self-test's scene)? */
 bool app_headless(void);
 

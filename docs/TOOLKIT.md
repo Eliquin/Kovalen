@@ -1259,6 +1259,18 @@ column (the menu-check slot); **`kui_mark_draw(surface, box, mark, color,
 scale)`** draws one outside kui (the desktop's own menus). Additions only;
 `kui_version_minor()` is 11.
 
+1.12 (29 December 2026, for the desktop's copy box and the Run box):
+**`KUI_FIELD_BARE`** (2), a text box with no face, edge or lines at rest,
+hovered or focused - only its text, placeholder, caret and selection on
+its parent's ground; a click anywhere in it focuses it, and its name and
+text are in the meaning tree as any field's. It has no ring of its own,
+but high contrast rings it while focused (TK9: the focus ring always
+shows). "bare" in the catalogue, the template "field-bare". The Run box's
+field uses it (owner: "the textbox is like not there, but it really
+is"). **`KUI_MARK_TRANSFERS`** (40), the panel's Transfers glyph (two
+arrows, one each way), "transfers" in the catalogue; the copy box's
+Transfers button shows it. Additions only; `kui_version_minor()` is 12.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 

@@ -541,6 +541,28 @@ In short:
   tests 35/35 on 1 CPU and 34/35 on 4 (the su-in-a-terminal flake, K889).
   Not on the Legion yet. Kovalen-apps `wip/video-mature` goes to its
   Development with this. Open: K878-K892 remainders, K892 (kosh flake).
+- **Helium-850** (30 December 2026, merged to `Development` from
+  wip/int-850, which holds wip/debt51, wip/audit-proc, wip/kcalc,
+  wip/audit-sec, wip/audit-fs and wip/hwfix): the Settings upgrade (owner
+  on the Legion: approved), the copy box and Run box, debt batches A-C,
+  K934, the full-test fixes K935-K939; KCalculator (a scientific
+  calculator beside Calculator, Basic and Scientific views; libbf pinned,
+  K940-K950; becomes the default later, K950); audits 7-9 (`src/proc`;
+  `src/security` and `src/session`; `src/block` and `src/fs`) round 1,
+  K960-K1019 (each with four reviews and a fresh review, findings fixed
+  with tests); K1022 (a system disk that refuses writes at boot refuses
+  account changes as unsaved, never memory-only - found by the hw-fault
+  test); K1040 (a race test's sizing); app interface v1.3 (86 entries).
+  Tests: full `make test` on f6b188a and later: plain 1907/1910 (two
+  golden hashes and the suspend selftest, fixed, reruns 4/4 on 1 and 4
+  CPUs), IOMMU 748/748, host checks, Secure Boot, boot policy 19/19, boot
+  stages 14/14, recovery, boot menu, GPT stick, secure screen, hw faults
+  (the dying case failed: K1022, fixed, all three cases pass), service
+  kill, scrollback, battery, Rust and C# checks, the fuzzers, early
+  fault, no-AML 313/313, C# 20/20 (owner's rule: rerun what failed). Not
+  on the Legion yet. Kovalen-apps needs a rebuild; its wip/video-view
+  (view toggles, double-click, resume at a keyframe) goes with this.
+  Open: K1020, K1021, the USB twin flake (K937), K997.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

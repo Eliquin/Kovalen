@@ -86,6 +86,13 @@
  * the one last seen there makes the guard forget the sources that came in
  * on it - only on it (fwguard_forget_adapter).
  *
+ * PINNED ARP ENTRIES (K807, net/arppin.h): root (never an agent) pins
+ * the gateway's MAC - or any address's, a static entry - on a network it
+ * knows, named by the gateway's IPv4 address and, on Wi-Fi, the name.
+ * Where a pin holds, ARP believes no other MAC for that address. The
+ * pins are kept in firewall.conf (version 6) with the rules, changes are
+ * audited as firewall changes, refused claims as firewall refusals.
+ *
  * TIMED RULES end by themselves: a packet never matches an ended rule (the
  * check compares the time), and firewall_tick - on the net thread's
  * deadline, netdev_stack_timer, no thread of its own - takes them out and
@@ -376,6 +383,19 @@ int firewall_guard_set(const struct net_guard_change *change);
  * netlog_app_cap's results. */
 int firewall_app_cap(const char *app, uint64_t bytes);
 
+/* K807, pinned ARP entries (arppin.h): is `p` one that may be stored and
+ * saved - its network (a gateway address; a name exactly when WIRELESS),
+ * its address and its MAC all ones a machine can have, nothing else set?
+ * The kernel's NET_FW_ARP_PIN_SET and firewall.conf's reader both ask
+ * (firewall_conf.c: no locks, built for the fuzzer too). */
+bool firewall_arp_pin_valid(const struct net_arp_pin *p);
+/* NET_FW_ARP_PIN_SET's rule: 0 for root, -EPERM for anyone else and for any
+ * agent (refusals recorded). */
+int firewall_arp_pin_allowed(void);
+/* NET_FW_ARP_PIN_SET once allowed: arppin_set, then logged, audited and
+ * saved with the rules by the firewall thread. 0 or arppin_set's error. */
+int firewall_arp_pin(const struct net_arp_pin *in);
+
 /*
  * firewall.conf as text, and back (firewall_conf.c; exposed for the tests
  * and the fuzzer: no locks, no files).
@@ -393,6 +413,8 @@ struct firewall_conf {
     struct net_fw_network networks[NET_FW_NETWORKS_MAX];
     size_t cap_count;                   /* each app's network cap (K412)     */
     struct netlog_cap caps[NETLOG_CAPS_MAX];
+    size_t pin_count;                   /* pinned ARP entries (version 6, K807) */
+    struct net_arp_pin pins[NET_ARP_PINS_MAX];
 };
 /* format: the bytes wanted (>= size: cut off; always '\0'-terminated). Only
  * rules that may be saved (not timed, not temporary) - the caller's job. */
@@ -429,9 +451,12 @@ struct firewall_saved {
 };
 /* K419: add to `conf` every block rule of `good` (a whole, undamaged
  * copy) that `conf` does not hold, while there is room; how many were
- * added (*no_room: how many did not fit; may be NULL). Only BLOCK rules:
- * the damaged file's allow rules, options and lists stay as failing safe
- * left them - a block rule given back only closes more. */
+ * added (*no_room: how many did not fit; may be NULL). Only BLOCK rules -
+ * and (K807) pinned ARP entries the damaged file lost, which likewise
+ * only close more (a MAC not believed): the damaged file's allow rules,
+ * options and lists stay as failing safe left them. A pin of the copy
+ * whose network and address the file pins to another MAC is not added
+ * (the file's stays: root's newer choice, damaged or not). */
 size_t firewall_restore_blocks(struct firewall_conf *conf, const struct firewall_conf *good,
                                size_t *no_room);
 

@@ -21,7 +21,7 @@ made at test time (nothing binary is committed):
     liar.zip            2 MiB inflated from an entry that says 1000 bytes
     many.zip            2000 entries
     big4g.zip           one file of 4 GiB + 1 MiB (ZIP64, 4 MiB on disk)
-    nospace.zip         one file of 1024 MiB (more than the 512 MiB test disk holds)
+    nospace.zip         one file of 1024 MiB (more than the 768 MiB test disk holds)
     fatnames.zip        names FAT can't hold: what?.txt, CON.txt, "trail."
     cp437.zip           a CP437 name (caf\\x82.txt is "cafe" with an e-acute)
     utf8.zip            a UTF-8 name (flag bit 11)

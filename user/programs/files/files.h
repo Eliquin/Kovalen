@@ -621,6 +621,8 @@ enum command {
     CMD_SHORTCUT_DESKTOP,       /* on the desktop,                       */
     CMD_SHORTCUT_TARGET,        /* and where a shortcut's target is      */
     CMD_PASTE_INTO,             /* paste into the one selected folder (K803) */
+    CMD_OPEN_DEFAULT,           /* Open with > the default app (default_apps.c) */
+    CMD_CHOOSE_DEFAULT,         /* Open with > Settings' Default apps page */
     CMD_COUNT
 };
 

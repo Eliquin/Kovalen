@@ -232,8 +232,9 @@ file system and the FAT32 test disk.
   grants cover (docs/AGENTS.md), and every agent's job waits for the
   person's yes before anything is done (section 16). Each agent's job
   is marked with the agent in the window. The person can pause or stop
-  it; the agent can't resume what the person paused. Action records in
-  the kernel's agent log are later (K818).
+  it; the agent can't resume what the person paused, and a job whose
+  grants are taken back is held at once (K818). Action records in the
+  kernel's agent log are later (K818's remainder).
 - **Clear refusals.** A refused job or file says which rule refused it.
 - **Undo** (section 4).
 
@@ -254,6 +255,17 @@ file system and the FAT32 test disk.
   itself. A volume is never moved. Every `paste_problem` rule stays.
 - The protocol and the journal get fuzzers. TR2 is reviewed by a fresh
   agent (security and concurrency).
+- **Sealed journals (K814).** The journals sit in the person's settings
+  folder, which their programs - and an agent with a write grant there -
+  can write. Every journal write ends with a seal line, an HMAC-SHA-256
+  under a key only transferk holds, so a journal planted or edited by
+  anything else is refused at start (section 12).
+- **Undo acts only on the file it checked (K820).** An undo's removal or
+  move back carries what the check saw (size and modified time to the
+  nanosecond) to the kernel, which judges it under the volume's lock with
+  the change itself (`FILE_BENEATH_UNLINK`/`RENAME` with an expectation);
+  a move's source is deleted the same way. A file written after the check
+  is kept and reported as changed.
 
 ## 8. Tests
 
@@ -373,8 +385,9 @@ against the code:
   `.kpart` files of a resumed job (removed when it finishes). Debt
   (needs file identity in the kernel): the verify read the copy back
   by name, not by the handle it wrote (K811, fixed with `FILE_SAME_AS`);
-  and two identical sticks (same label and size) look like one volume
-  (K812).
+  and two identical sticks (same label and size) looked like one volume
+  (K812, fixed: the volume's identity carries its serial number, the
+  FAT/exFAT volume id or ext4 UUID's word that `VOLUME_LIST` reports).
 
 Each fix has a host test (736 checks) and the kernel tests ran on 1 and
 4 CPUs.
@@ -540,8 +553,47 @@ job, has no `who` line, names another account or says an agent asked
 (agents can't start jobs before TR6) is left alone and counted. A new
 job never takes the number of any journal file there, loaded or not, so
 nothing is appended to a file it didn't make. The folder is the person's
-own settings folder, which their programs can write; a folder only
-transferk can write is debt (K814).
+own settings folder, which their programs can write.
+
+**Sealed journals (K814).** So that a journal there can't be planted or
+edited by another program of the person's (an agent with a write grant
+on Settings, above all), every write to a journal ends with a line
+`seal <64 hex>`: HMAC-SHA-256, under the job's key, of every byte of the
+journal before it except earlier seal lines. The job's key is
+HMAC-SHA-256(program key, "Kovalen transferk journal 2\0" + scope +
+"\0" + the job's number), so a journal can't be moved to another number,
+and the scope - "real:/config/transfers", or "test:" and the folder for
+`--config` and the selftest - keeps a test's journal from opening in the
+real folder (review of K814). The program key
+is the kernel's `PROCESS_PROGRAM_KEY`: HMAC-SHA-256 of a 32-byte secret
+kept in the security store (`program-key`, made once, carried over from
+the boot's own when the store first comes) with the account and the
+program's path - given only to a program started from `/bin` (the
+read-only boot image), never to an agent. Another program of the person
+gets another key, or none. On reading, what follows the last good seal
+(a write cut by a power cut) is dropped - also when the last seal itself
+is bad but no seal follows it: a torn last write (a complete line whose
+bytes didn't all reach the disk, as FAT's block order or delayed
+allocation can leave) goes back to the seal before it, no worse than a
+rollback. A bad seal with another seal after it, a journal with none,
+or one whose first write is torn is refused and counted, and the file
+left alone (a journal from before K814 too: its job is not resumed).
+Before writing to a journal with such a tail, transferk cuts the tail
+away (a safe replace). transferk keeps each job's last seal line as it
+read or wrote it (its mark): a sealed append goes on only from that very
+file - one put back to an older sealed copy while transferk runs is
+refused, as is a file at a new job's number or a journal gone. The
+program key can change during a session (the encrypted homes opened
+under a session bring a store with a master of its own); transferk asks
+for it again at most once a second while a job writes, and on a change
+seals the journal afresh with the new key, so the next start opens it
+(a save that fails keeps the old seal; it is tried again). A one-off
+read error of the saved master is refused (asked again next time), never
+taken for damage. What a seal can't stop across a restart: a journal
+deleted, or replaced by an older sealed one of the same job, or a
+finished job's sealed journal put back while its number is free (K900);
+`N.paused` marks aren't sealed either (a mark removed resumes a paused
+job, which runs as the person did ask it to).
 
 **Cancel** stops the job between files and keeps what is done. Removing
 what the job made, and undo, come with TR5.
@@ -571,8 +623,11 @@ fix (host test 292 checks, ASan/UBSan and ThreadSanitizer):
    and an existing file is never appended to.
 6. The decision inbox had no limit. Now bounded (above).
 7. The decision check passed the item's own kind as the destination's.
-   Harmless (the engine refuses a file over a folder at placing); the
-   journal doesn't record what it found at the destination yet: K815.
+   Harmless (the engine refuses a file over a folder at placing). K815,
+   fixed: the journal's aside record keeps what was found there (a 7th
+   field, the kind; old 6-field records read as unknown), transferk and
+   the window judge decisions by it (a folder in the way: Keep both or
+   Skip, never Replace), and `TX_VERSION` 3 carries it.
 8. A pause or cancel for a job whose thread had ended but wasn't reaped
    was answered as if it ran. Now reaped first.
 9. Decisions for a job that wasn't running stayed in memory until it
@@ -947,6 +1002,47 @@ fix has a test that fails without it.
    transferk had gone. True, unlikely (32 ended jobs are kept). The
    batch notes it and goes on. Checked by reading.
 
+### 14c. The desktop's copy box (29 December 2026)
+
+The owner asked for more in the box a copy, move or Delete on the
+desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
+
+- **The action and the item worked on**: "Copying report.pdf", "Moving
+  ...", "Moving to the Trash ...". The name is transferk's: the batch
+  library's `on_current` (batch.c `tell_current`) looks up the item
+  `tx_progress.current` names with `TX_FILES` (`TX_FILTER_LEFT`, the first
+  page; the record marked `current`) when it changes, at most four times
+  a second, on the worker's own connection. While transferk still lists
+  the items, or the item isn't on that page, the box says the first item
+  given "and the rest" - what the person picked, not a guess. Names are
+  outside text: the box shows them through `gfx_text_safe` (controls,
+  direction and invisible characters become U+FFFD) and kui cuts a long
+  line with "..."; the meaning tree has the whole line.
+- **A bar**: by bytes once transferk's totals are whole (`counted`: an
+  item is being worked on or done, so its walk is over), by items when
+  there are no bytes; before that it is empty and named "Progress: not
+  known yet" - never a made-up share. One desktop job can be more than
+  one transferk job (one per group, batch.c); the counts then grow when
+  the next job starts.
+- **"3 of 12 items - 1.2 MB of 4.0 MB"** under it, and Cancel as before.
+- **A small Transfers button** right of the bar: the panel's Transfers
+  mark (kui 1.12 `KUI_MARK_TRANSFERS`), named and with the tooltip "Open
+  Transfers", reachable with Tab; it opens the Transfers window as the
+  panel's item does. Person-only, as `WM_TRANSFER_SHOW` (14b, 7).
+- A Delete's box is titled "Moving to the Trash" (it said "Moving to the
+  desktop").
+
+Files shows its progress in its status bar, not in this box, so it
+didn't change (K930). Tests: the dialogs' self-test (the meaning tree,
+the bar's value, the button's place, pointer and keys, an agent refused,
+names made safe, Ctrl+C) and pictures (dark, light, high contrast, a long
+name, waiting); the icons' self-test (`selftest_job_box`: every line and
+share for known progress) and a folder of 1,500 small files copied
+against the test's transferk (about a second in QEMU), every name seen
+being one of its items and the totals whole. A copy shorter than about
+half a second may end before its first name is looked up; its box (600
+ms) wouldn't have shown either.
+
 ## 15. History, undo and checksum lists (TR5)
 
 Verify itself came earlier: the design review moved it into TR1 and TR2
@@ -1180,7 +1276,7 @@ differ or are missing listed, with progress and pause like any other job.
    | 4 | `tu_item_path` stops at 64 levels, but a job may have 128: the deepest files drop silently out of checksum lists and put-backs | True | The chain is as deep as the journal allows (`TJ_DEPTH_MAX`, shared now); a deeper one is refused loudly. Host test at 120 levels |
    | 5 | Cancel-and-remove of a move across disks leaves a copy made just before the cancel | True, narrow: only a file between its copy and the deletion of its source, or a source that couldn't be deleted | Fixed (K819): the undo of a move also takes those copies, and removes each, checked, while its original is still there as copied |
    | 6 | An undo across disks of a file with no checksum (made before sums) moves it back unchecked | True | Without a sum, the size and time are checked; a changed file is left as CHANGED. Host test |
-   | 7 | Between the check and the delete or move back, a program can still change the file | True, low: the same window as any check-then-act on a file system without file identity | Debt K820 (with K4's identity work) |
+   | 7 | Between the check and the delete or move back, a program can still change the file | True, low: the same window as any check-then-act on a file system without file identity | Fixed (K820): the kernel judges the checked size and time with the removal or rename itself |
    | 8 | An agent reading `TX_SUMS` / `TX_LEFT` of a big job costs the service time | True but harmless: both are paged (`TX_ITEMS_PER_CALL`) and read-only | Noted here |
    | 9 | The window's Undo and "Remove what it made" act on the job chosen when pressed, which may not be the one the question was about | True | They act only on the job asked about; otherwise "the question was about another job. Ask again." (`-ESTALE`). Window self-test |
    | 10 | The `undone` mark on a job is kept in memory only | True but harmless: the undo's own journal names the job it undoes, so a restart finds it again | Noted here |
@@ -1249,8 +1345,10 @@ the person's: what an agent did stays on record, with its undo, until
 the person forgets it. What the person paused, the agent can't resume.
 Every few seconds transferk holds (pauses) the running or queued jobs
 of an agent that is no longer running (stopped, or no longer the
-person's); only the person resumes those. A grant taken away from a
-running agent is caught at the yes, not mid-job (K818). A journal of an agent's job read back after
+person's); only the person resumes those. At the same ticks it checks
+each running or queued agent's job against the agent's grants as they
+are now, by name (K818): a grant taken back or narrowed to reading holds
+the job at its next file, and only the person resumes it. A journal of an agent's job read back after
 a restart loads paused ("an agent's job waits for you after a
 restart"), and no agent may control it, or an ended one, any more
 (agent numbers come again after a boot). If a file with an asking job's
@@ -1258,7 +1356,10 @@ number appears in the transfers folder before the yes, Allow refuses
 and leaves the file alone.
 
 **What is left for later.** transferk checks the paths when the agent
-asks and again at the yes, then works as the person. The stronger form
+asks, at the yes and a few times a second while the job runs (by name:
+a link or another disk put on the way after the yes isn't judged again
+until a resume), then works as the person; a file being copied when a
+grant goes is finished. The stronger form
 - the worker acting as the agent, so the kernel judges every path as
 it does for the agent itself - needs handles passed between processes
 (K818). transferk doesn't write the kernel's action records yet (a
@@ -1308,3 +1409,48 @@ transferk end to end (no agent can reach it yet, above); the rules are the servi
 the host with a fake system, and transferk's hooks (AGENT_LIST,
 AGENT_GRANTS, the links check, the setting) are new code that only the
 build checks.
+
+## 17. The Trash's auto-delete (29 December 2026)
+
+Settings > Storage > Trash offers "Delete items in the Trash after": never
+(the default), 1 hour, 24 hours, 7 days or 30 days (`[files]
+trash_auto_delete` in the system domain, system_prefs.h). transferk, the
+Trash's only writer, carries it out, so a deletion is a job like any
+other: journaled before it starts, shown in Transfers and recorded in the
+history. Its job carries TJ_SWEEP (transferk's own; a program asking for
+it is refused): a restart drops it unfinished (fresh review: it came back
+paused, as any delete does, held up every later sweep without a word,
+and resumed at last it could have deleted a newer item of the same
+name). What it deleted is gone; the rest is judged by its date again at
+the next look.
+
+- **When.** transferk looks 30 seconds after it starts (SWEEP_FIRST_MS)
+  and then every 5 minutes (SWEEP_EVERY_MS), reading the choice afresh
+  each time, so a change counts at the next look and nothing is kept
+  running while the choice is "never".
+- **What.** `trash_expired` (fileops/trash.c) reads each note in
+  `info/` (at most TRASH_SWEEP_NOTES_MAX = 4096 per look, each look going
+  on where the last one stopped and back to the top after the folder's
+  end - notes that never expire can't keep the rest from being reached,
+  a fresh review's point; a note larger than a path and its keys is
+  skipped): an item is old enough when its
+  `DeletionDate` (exactly `YYYY-MM-DDTHH:MM:SS`, the clock's time as
+  trash_note writes it) is at least the chosen age before now, and its
+  file in `files/` exists. A note with no date, a date before 2020 (the
+  clock was not set: trash_note writes 1970 then) or a date in the future
+  is never deleted by age - only Empty Trash or a delete by hand removes
+  such an item. Without a known clock, transferk doesn't look at all.
+- **How.** At most SWEEP_ITEMS_MAX = 256 items per look go into one job:
+  `ts_trash_expire` (service.c) makes a TJ_DELETE job with the TRASH flag
+  for the person's uid - the same rules as a delete from Files' Trash
+  view (each source must be directly in the Trash's files/, its note goes
+  with it). It is refused with -EBUSY while another Trash job (a restore,
+  an Empty Trash) is queued or running: the next look tries again. The
+  log says "auto-delete: N items older than the Trash's limit (job J)".
+- **Tests.** transfer_service_test (host: test_trash_expire, the -EBUSY
+  rule, TJ_SWEEP refused from a program and dropped at a restart, each
+  mutation-checked), transferk --selftest (the dates and ages: 30
+  days, 1 hour, never, the unknown and malformed dates kept; two notes a
+  look reach every old item), and the
+  Settings self-test (the page's choice, Empty Trash through a transferk
+  of its own).

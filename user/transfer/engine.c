@@ -200,12 +200,21 @@ static bool own_stop(const struct te_engine *e, uint32_t id)
            __atomic_load_n(&e->item_now, __ATOMIC_ACQUIRE) == id;
 }
 
-static void tell(struct te_engine *e)
+/* The job's item counts into the progress record. The byte reports made
+ * while a file is copied (pipeline.c) send the record as it stands, so the
+ * counts are set as each item starts too: a job of one big file used to
+ * show "0 of 0 items" until that file ended (owner, on the Legion). */
+static void count_items(struct te_engine *e)
 {
     struct tj_job *j = e->job;
     e->progress.items_total = j->count;
     e->progress.items_done = j->done;
     e->progress.items_aside = j->aside;
+}
+
+static void tell(struct te_engine *e)
+{
+    count_items(e);
     if (e->on_progress != NULL)
         e->on_progress(e->progress_arg, &e->progress);
 }
@@ -328,6 +337,16 @@ static int set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int e
     if (j->flags & TJ_UNDO)
         return tj_set_left(j, id, reason, error);
     return tj_set_aside(j, id, reason, error, seen_size, seen_mtime);
+}
+
+/* A conflict's: with what is at the destination (K815: its kind too). */
+static int set_aside_seen(struct tj_job *j, uint32_t id, enum tj_reason reason,
+                          const struct tp_seen *seen)
+{
+    if (j->flags & TJ_UNDO)
+        return tj_set_left(j, id, reason, 0);
+    return tj_set_aside_seen(j, id, reason, 0, seen->size, seen->mtime < 0 ? 0 : seen->mtime,
+                             seen->kind);
 }
 
 static enum step item_failed(struct te_engine *e, uint32_t id, int err, bool at_dest)
@@ -1437,8 +1456,7 @@ static enum step set_aside_conflict(struct te_engine *e, uint32_t id, const char
         e->retry_at[id] = now(e) + tp_retry_delay_ms(e->retry_base_ms, it->tries);
         return STEP_ON;
     }
-    return journal_ok(e, set_aside(e->job, id, TJ_REASON_CONFLICT, 0, seen.size,
-                                      seen.mtime < 0 ? 0 : seen.mtime));
+    return journal_ok(e, set_aside_seen(e->job, id, TJ_REASON_CONFLICT, &seen));
 }
 
 /* After a file is in place in a move across volumes (C1): the folder
@@ -1503,8 +1521,17 @@ static enum step finish_move(struct te_engine *e, uint32_t id, const struct te_s
         e->retry_at[id] = UINT64_MAX;
         return STEP_ON;
     }
+    /* K820: a file goes only while it is still what was copied, judged
+     * with the deletion itself (a write after the look above is caught). */
     if (err == 0)
-        err = fs->unlink(fs->ctx, e->src_base[it->top], srel);
+        err = before != NULL && before->kind == TJ_FILE
+                  ? fs->unlink_known(fs->ctx, e->src_base[it->top], srel, before)
+                  : fs->unlink(fs->ctx, e->src_base[it->top], srel);
+    if (err == -ESTALE) {
+        e->kept_sources++;              /* changed just now: kept */
+        e->retry_at[id] = UINT64_MAX;
+        return STEP_ON;
+    }
     if (err < 0)
         return move_kept(e, id, err);
     if ((err = tj_set_moved(j, id)) < 0)
@@ -1613,13 +1640,18 @@ static int history(struct te_engine *e, uint32_t id, const uint8_t *sum)
 /* An undo (TJ_UNDO): is the file at `rel` still what the job made? Its
  * checksum read from the disk itself, when the job kept one; else its
  * kind, size and time (a move by rename never read it). 0 yes, 1 it
- * changed, or a negative errno (-ENOENT: gone). */
-static int undo_unchanged(struct te_engine *e, int base, const char *rel, uint32_t id)
+ * changed, or a negative errno (-ENOENT: gone). *checked: what was seen
+ * before the file was read - the undo acts with it as the expectation
+ * (K820), so a write during or after the check is caught. */
+static int undo_unchanged(struct te_engine *e, int base, const char *rel, uint32_t id,
+                          struct te_stat *checked)
 {
     const struct tj_job *j = e->job;
     const struct tj_item *it = &j->items[id];
     struct te_stat st;
     int err = e->fs->lstat(e->fs->ctx, base, rel, &st);
+    if (err == 0)
+        *checked = st;
     if (err < 0)
         return err;
     if (st.kind != it->kind)
@@ -1639,12 +1671,13 @@ static int undo_unchanged(struct te_engine *e, int base, const char *rel, uint32
     return size == it->size && memcmp(got, sum, TE_HASH_SIZE) == 0 ? 0 : 1;
 }
 
-/* The undo check's answer, for an item: on (0), or what was done with it. */
+/* The undo check's answer, for an item: on (0), or what was done with it.
+ * *checked as undo_unchanged's, when *go. */
 static enum step undo_check(struct te_engine *e, uint32_t id, int base, const char *rel,
-                            bool *go)
+                            bool *go, struct te_stat *checked)
 {
     *go = false;
-    int r = undo_unchanged(e, base, rel, id);
+    int r = undo_unchanged(e, base, rel, id, checked);
     if (r == 0) {
         *go = true;
         return STEP_ON;
@@ -1729,6 +1762,16 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
     const uint8_t *expect = (j->flags & TJ_UNDO) ? tj_sum(j, id) : NULL;
     if (err == 0 && expect != NULL &&
         (before.size != j->items[id].size || memcmp(expect, want, TE_HASH_SIZE) != 0)) {
+        fs->close(fs->ctx, out);
+        fs->unlink(fs->ctx, e->dest_base, trel);
+        e->progress.bytes_done = bytes_before;
+        return journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
+    }
+    /* Without a sum, by size and time as undo_check judged it - on the
+     * very file copied (K820: a change between that check and this open
+     * is caught; one after it, by finish_move's deletion). */
+    if (err == 0 && (j->flags & TJ_UNDO) && expect == NULL &&
+        (before.size != j->items[id].size || before.mtime != j->items[id].mtime)) {
         fs->close(fs->ctx, out);
         fs->unlink(fs->ctx, e->dest_base, trel);
         e->progress.bytes_done = bytes_before;
@@ -1853,6 +1896,10 @@ static enum step move_rename(struct te_engine *e, uint32_t id, enum tp_action ac
         err = join(from, sizeof from, e->move_from[it->top], srel);
     if (err == 0)
         err = join(to, sizeof to, e->move_to[it->top], drel);
+    /* What undo_check saw of this item, if it is an undo's file. */
+    bool known = e->undo_known && e->undo_known_id == id && action != TP_REPLACE;
+    struct te_stat checked = e->undo_known_stat;
+    e->undo_known = false;
     if (err < 0)
         return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
     if (action == TP_REPLACE) {
@@ -1865,10 +1912,16 @@ static enum step move_rename(struct te_engine *e, uint32_t id, enum tp_action ac
         enum step s = flush_or_pause(e, true);
         if (s != STEP_ON)
             return s;
-        err = fs->rename(fs->ctx, e->move_base[it->top], from, to);
+        /* K820: an undo moves back only the file it checked. */
+        if (known)
+            err = fs->rename_known(fs->ctx, e->move_base[it->top], from, to, &checked);
+        else
+            err = fs->rename(fs->ctx, e->move_base[it->top], from, to);
     }
     if (e->pause_error != 0 || e->error != 0)
         return e->error != 0 ? STEP_FAIL : STEP_PAUSE;
+    if (known && err == -ESTALE)        /* changed since the check: left */
+        return journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
     if (err == -EEXIST || err == -ESTALE || err == -ELOOP)
         return set_aside_conflict(e, id, drel);
     if (err == -EXDEV)
@@ -1915,15 +1968,12 @@ static bool left_copy(struct te_engine *e, uint32_t id, const char *drel, enum s
         return true;
     }
     bool go;
-    *step = undo_check(e, id, e->src_base[it->top], srel, &go);
+    struct te_stat before;
+    /* `before`: the copy as undo_check saw it before hashing it, so
+     * finish_move deletes it only while it is still that (K820). */
+    *step = undo_check(e, id, e->src_base[it->top], srel, &go, &before);
     if (!go)
         return true;
-    struct te_stat before;
-    err = e->fs->lstat(e->fs->ctx, e->src_base[it->top], srel, &before);
-    if (err < 0) {
-        *step = item_failed(e, id, err, false);
-        return true;
-    }
     /* The original once more, just before its copy goes: still the file
      * that was hashed (the fresh review: changed or deleted meanwhile,
      * the copy may be the only one left). Not: the copy stays, left. */
@@ -1951,6 +2001,7 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
 {
     struct tj_job *j = e->job;
     struct tj_item *it = &j->items[id];
+    e->undo_known = false;              /* (set below, for this item only) */
     /* Skip, decided: whatever the reason was (a folder that couldn't be
      * listed, an error, a name), and whatever is there now. */
     if (it->decision == TJ_DECIDE_SKIP)
@@ -2010,8 +2061,7 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
                                         decision, it->tried, ours,
                                         e->dest_vol.time_step ? e->dest_vol.time_step : 1);
     if (ours && action == TP_ASIDE)
-        return journal_ok(e, set_aside(j, id, TJ_REASON_SAME_NAME, 0, seen.size,
-                                          seen.mtime < 0 ? 0 : seen.mtime));
+        return journal_ok(e, set_aside_seen(j, id, TJ_REASON_SAME_NAME, &seen));
     if (action == TP_KEEP_BOTH) {
         char fresh[TJ_NAME_MAX];
         err = free_name(e, id, false, fresh);
@@ -2069,8 +2119,7 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
         }
         return journal_ok(e, tj_set_done(j, id, TJ_DONE_FOUND));
     case TP_ASIDE:
-        return journal_ok(e, set_aside(j, id, TJ_REASON_CONFLICT, 0, seen.size,
-                                          seen.mtime < 0 ? 0 : seen.mtime));
+        return journal_ok(e, set_aside_seen(j, id, TJ_REASON_CONFLICT, &seen));
     case TP_MERGE:
         return journal_ok(e, tj_set_done(j, id, TJ_DONE_MERGED));
     case TP_GO:
@@ -2097,9 +2146,14 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
         if (rel_path(j, id, false, srel, sizeof srel) < 0)
             return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
         bool go;
-        enum step s = undo_check(e, id, e->src_base[it->top], srel, &go);
+        struct te_stat checked;
+        enum step s = undo_check(e, id, e->src_base[it->top], srel, &go, &checked);
         if (!go)
             return s;
+        /* By rename, the rename itself checks it once more (K820). */
+        e->undo_known = true;
+        e->undo_known_id = id;
+        e->undo_known_stat = checked;
     }
     /* (A folder an undo keeps was there before the job: it is made again
      * here and its contents go back one by one; renamed away whole, it
@@ -2175,9 +2229,21 @@ static enum step delete_item(struct te_engine *e, uint32_t id)
     if (j->flags & TJ_UNDO) {
         /* Undoing a copy: only what is still the job's own copy goes. */
         bool go;
-        enum step s = undo_check(e, id, e->src_base[j->items[id].top], rel, &go);
+        struct te_stat checked;
+        enum step s = undo_check(e, id, e->src_base[j->items[id].top], rel, &go, &checked);
         if (!go)
             return s;
+        /* K820: removed only while it is still the file checked, judged
+         * with the removal itself. */
+        if (checked.kind == TJ_FILE) {
+            err = e->fs->unlink_known(e->fs->ctx, e->src_base[j->items[id].top], rel, &checked);
+            if (err == -ESTALE)
+                return journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
+            if (err < 0 && err != -ENOENT)
+                return item_failed(e, id, err, true);
+            dest_ok(e);
+            return journal_ok(e, tj_set_done(j, id, TJ_DONE_DELETED));
+        }
     }
     err = e->fs->unlink(e->fs->ctx, e->src_base[j->items[id].top], rel);
     if (err < 0 && err != -ENOENT)
@@ -2521,6 +2587,7 @@ enum te_result te_run(struct te_engine *e)
             e->progress.current = id;
             e->progress.current_size = it->kind == TJ_FILE ? it->size : 0;
             e->progress.current_base = e->progress.bytes_done;
+            count_items(e);
             if (r == DONE_WITH_PARENT) {
                 if ((flags & TJ_DONE_MOVED) && it->kind == TJ_FILE)
                     e->progress.bytes_done += it->size;     /* went with its folder */

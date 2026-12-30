@@ -63,6 +63,7 @@ static struct spinlock store_lock = SPINLOCK_INIT("security store");
 static struct filesystem *store_fs;            /* NULL: no store          */
 static char store_mount[FILE_PATH_MAX];        /* "/disk"                 */
 static char store_folder[FILE_PATH_MAX];       /* "Kovalen/System"        */
+static uint64_t store_generation;              /* +1 at every attach and detach */
 
 /* The kernel writing the store itself: one write at a time, and the
  * thread doing it is let through by the guard. */
@@ -85,6 +86,14 @@ bool security_store_path(char *out)
                 path_join(out, FILE_PATH_MAX, "%s/%s", store_mount, store_folder) == 0;
     spin_unlock_irqrestore(&store_lock, flags);
     return have;
+}
+
+uint64_t security_store_generation(void)
+{
+    uint64_t flags = spin_lock_irqsave(&store_lock);
+    uint64_t g = store_generation;
+    spin_unlock_irqrestore(&store_lock, flags);
+    return g;
 }
 
 bool security_store_writable(const void **volume_out)
@@ -1331,6 +1340,7 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
     }
     uint64_t flags = spin_lock_irqsave(&store_lock);
     store_fs = fs;
+    store_generation++;
     strlcpy(store_mount, mount, sizeof store_mount);
     strlcpy(store_folder, folder, sizeof store_folder);
     spin_unlock_irqrestore(&store_lock, flags);
@@ -1373,6 +1383,7 @@ void security_store_detach(void)
     uint64_t flags = spin_lock_irqsave(&store_lock);
     bool had = store_fs != NULL;
     store_fs = NULL;
+    store_generation++;
     store_mount[0] = store_folder[0] = '\0';
     spin_unlock_irqrestore(&store_lock, flags);
     if (had)

@@ -176,11 +176,39 @@ static void drop_disk(struct block_device **dev)
 struct heard {
     int lines;
     bool switched;
+    bool probe;                 /* K993: check a password during the copy */
+    bool checked_during_copy;
 };
+
+/* K993: a password check during the setup's copy answers at once (it
+ * waited for the whole copy on work_lock before: an unlock of the lock
+ * screen could not happen until a setup ended). Static: a check that
+ * still waits when the setup gives up on it ends later. */
+static int  copy_check_result = 1;
+static bool copy_check_done;
+
+static int check_during_copy(void *argument)
+{
+    (void)argument;
+    copy_check_result = account_check_password("ktvalice", "alice pw", NULL);
+    __atomic_store_n(&copy_check_done, true, __ATOMIC_RELEASE);
+    return 0;
+}
 
 static void hear(const char *line, void *arg)
 {
     struct heard *h = arg;
+    if (h->probe && strncmp(line, "Copying", 7) == 0) {
+        copy_check_done = false;
+        struct thread *t = thread_create("kt-vault-check", check_during_copy, NULL);
+        for (int i = 0; t != NULL && i < 300 &&
+                        !__atomic_load_n(&copy_check_done, __ATOMIC_ACQUIRE); i++)
+            thread_sleep_ms(10);
+        h->checked_during_copy = __atomic_load_n(&copy_check_done, __ATOMIC_ACQUIRE) &&
+                                 copy_check_result == 0;
+        if (t != NULL)
+            thread_detach(t);
+    }
     h->lines++;
     if (strncmp(line, "Done.", 5) == 0)
         h->switched = true;
@@ -270,6 +298,7 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     /* Not root's password; then the real thing. */
     KCHECK_EQ(vault_test_setup("ktvault", "wrong", NULL, recovery, hear, &heard), -EACCES);
     uint64_t start = timer_uptime_ms();
+    heard.probe = true;
     int err = vault_test_setup("ktvault", ROOT_PW, NULL, recovery, hear, &heard);
     klog_info("vault test: set up in %lu ms, %d lines of progress", timer_uptime_ms() - start,
               heard.lines);
@@ -279,6 +308,7 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
         drop_disk(&disk);
     KCHECK_EQ(err, 0);
     KCHECK(heard.switched && heard.lines >= 5);
+    KCHECK(heard.checked_during_copy);
     KCHECK_EQ(strlen(recovery), 39u);
     KCHECK_EQ(vault_test_setup("ktvault", ROOT_PW, NULL, recovery, NULL, NULL), -EEXIST);
 
@@ -1082,6 +1112,8 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     }
     KCHECK_EQ(err, 0);
     KCHECK_EQ(put(HOME_PATH "/root/kept.txt", "kept through the release"), 0);
+    uint32_t bob = 0;
+    KCHECK_EQ(account_create("ktvrelbob", "bob password 1", &bob), 0);
 
     /* In use: its disk can't be repartitioned. */
     KCHECK_EQ(second_partition("ktvrel", 20, 8), -EBUSY);
@@ -1100,6 +1132,19 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     /* A password check (sudo) works and doesn't open it again. */
     KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
     KCHECK(!vault_is_open());
+    /* K986: the accounts can't change while released - the change would
+     * be in memory only, and the account (its key slot and home too)
+     * back as it was at the next login. Refused, nothing changed. */
+    KCHECK_EQ(account_delete("ktvrelbob"), -EROFS);
+    KCHECK_EQ(account_set_password("ktvrelbob", "bob password 2"), -EROFS);
+    KCHECK_EQ(account_create("ktvrelcarl", "carl password 1", NULL), -EROFS);
+    KCHECK_EQ(account_change_password("ktvrelbob", "bob password 1", "bob password 3"), -EROFS);
+    /* -EROFS only once the old password was checked: the login screen's
+     * forced change logs in on it (session.c unsaved_change). */
+    KCHECK_EQ(account_change_password("ktvrelnone", "any old one", "bob password 3"), -EACCES);
+    struct account_entry still;
+    KCHECK(account_by_name("ktvrelbob", &still));
+    KCHECK(!account_by_name("ktvrelcarl", &still));
 
     /* Now the disk can change. */
     KCHECK_EQ(second_partition("ktvrel", 20, 8), 0);
@@ -1114,6 +1159,9 @@ KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
     KCHECK_STR_EQ(where, VAULT_PATH "/" HOMES_DISK_FOLDER);
     KCHECK(has(HOME_PATH "/root/kept.txt", "kept through the release"));
     KCHECK_EQ(homes_reattach(), -EALREADY);
+    /* Attached again: the accounts change as ever. */
+    KCHECK_EQ(account_check_password("ktvrelbob", "bob password 1", NULL), 0);
+    KCHECK_EQ(account_delete("ktvrelbob"), 0);
 
     /* A file open there: refused, nothing changed. */
     struct vfs_file *f;
@@ -1161,6 +1209,35 @@ KTEST(vault_recovery_key_login_reminds_root_until_changed)
     /* Root's password forgotten: the recovery key opens it, and is root's
      * password now - reminded. */
     KCHECK_EQ(restart(), 0);
+    /* K985: the recovery slot's own name typed as a login name opens
+     * nothing (before, it went straight to that slot: a guessing budget
+     * of its own, and no recovery record or reset of root's password). */
+    char slot_key[40];
+    KCHECK(crypt_recovery_normalize(recovery, slot_key, sizeof slot_key));
+    KCHECK_EQ(account_check_password(CRYPT_RECOVERY, slot_key, NULL), -EACCES);
+    secure_zero(slot_key, sizeof slot_key);
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password(CRYPT_RECOVERY, recovery, NULL), -EACCES);
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password("ro\x02ot", ROOT_PW, NULL), -EACCES);
+    KCHECK(!vault_is_open());
+    /* K987: a typed name no account has is logged as "(unknown name)",
+     * never as typed (often a password in the wrong field). */
+    uint64_t before = security_events_last();
+    KCHECK_EQ(account_check_password("hunter2secret", "not it", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("root", "not it either", NULL), -EACCES);
+    static struct security_event events[64];
+    size_t n = security_events_copy(events, 64, before);
+    bool unknown = false, root = false, typed = false;
+    for (size_t i = 0; i < n; i++) {
+        if (events[i].kind != SECURITY_EVENT_LOGIN_FAILED)
+            continue;
+        unknown |= strcmp(events[i].subject, "(unknown name)") == 0;
+        root |= strcmp(events[i].subject, "root") == 0;
+        typed |= strstr(events[i].subject, "hunter2") != NULL ||
+                 strstr(events[i].detail, "hunter2") != NULL;
+    }
+    KCHECK(unknown && root && !typed);
     KCHECK_EQ(account_check_password("root", recovery, NULL), 0);
     KCHECK(vault_is_open());
     KCHECK(vault_root_password_is_recovery_key());

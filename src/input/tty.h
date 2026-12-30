@@ -65,5 +65,10 @@ uint64_t tty_dropped_count(void);
  * only in a mode without CONSOLE_SIGNALS; otherwise the shell watches
  * this count to stop the foreground program. */
 uint64_t tty_interrupt_count(void);
+/* The program that had the console's keyboard (process_foreground) when
+ * Ctrl+C was last pressed (0: the shell itself, or never pressed; K892). */
+int64_t tty_interrupt_holder(void);
+/* Is Ctrl+C a plain byte now (no CONSOLE_SIGNALS, not forced on)? */
+bool tty_interrupt_is_a_byte(void);
 
 #endif

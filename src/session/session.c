@@ -241,7 +241,8 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         struct cred caller = me != NULL ? process_cred(me) : cred_current();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         bool secure_screen = me != NULL && session_is_secure_screen(process_pid(me));
-        bool person = caller.uid == user_cred.uid;
+        bool in = logged_in;            /* read with user_cred (audit 8, K996) */
+        bool person = in && caller.uid == user_cred.uid;
         spin_unlock_irqrestore(&state_lock, flags);
         /* The person's programs only from the foreground (G8d stage 4):
          * a program in the background must not end everyone's work, as
@@ -252,7 +253,7 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
          * agent never (also refused by its gate). Outside the lock: the
          * process lock is taken by process_at_keyboard. */
         int err = caller.agent != 0 ? -EACCES
-                : !logged_in ? -ENOENT
+                : !in ? -ENOENT
                 : cred_is_root(&caller) || secure_screen ? 0
                 : person && me != NULL && process_at_keyboard(me) ? 0
                 : -EPERM;
@@ -830,6 +831,7 @@ static void logout(void)
     size_t left;
     bool gone = end_all_programs(&left);
     jobs_release_all();
+    clipboard_history_logout(account_session_uid());   /* before the uid goes */
     clipboard_clear(0);
     empty_tmp(gone, left);
     if (someone)
@@ -867,6 +869,7 @@ static void session_begin(void)
         strlcpy(home, "/", sizeof home);
     }
     account_session_set(who.uid);
+    clipboard_history_login(who.uid);   /* nobody else's clips kept through it */
     uint64_t flags = spin_lock_irqsave(&state_lock);
     strlcpy(user_home, home, sizeof user_home);
     spin_unlock_irqrestore(&state_lock, flags);
@@ -1180,9 +1183,16 @@ static int manager_check(struct process *me)
         return 0;
     if (alive(current))
         return -EBUSY;
+    /* Taken over only from the one seen dead (audit 8, K996): two root
+     * managers that both saw it dead don't both become it. */
     flags = spin_lock_irqsave(&state_lock);
-    manager_pid = process_pid(me);
+    bool taken = manager_pid == current;
+    if (taken)
+        manager_pid = process_pid(me);
+    int64_t now = manager_pid;
     spin_unlock_irqrestore(&state_lock, flags);
+    if (!taken)
+        return now == process_pid(me) ? 0 : -EBUSY;
     if (current != 0)
         klog_info("Session: process %ld is the session manager now (was %ld)",
                   process_pid(me), current);

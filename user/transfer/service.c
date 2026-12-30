@@ -58,6 +58,7 @@ struct ts_file {
     uint8_t  state, kind, done, reason;
     int16_t  error;
     uint8_t  later;                     /* sent to the end (main thread)   */
+    uint8_t  seen_kind;                 /* set aside: what is there (K815) */
     uint8_t  seen;                      /* filled in                       */
     uint32_t top;                       /* its source                      */
     uint32_t dest;                      /* a top item's name at the
@@ -303,6 +304,7 @@ static void mirror_change(void *arg, uint32_t id)
     struct ts_file file = {
         .size = it->size, .parent = it->parent, .state = it->state, .kind = it->kind,
         .done = it->done, .reason = it->reason, .error = (int16_t)it->error, .top = it->top,
+        .seen_kind = it->state == TJ_ASIDE ? it->seen_kind : 0,
     };
     const char *name = tj_name(&job->job, id);
     struct tx_item_record rec = { 0 };
@@ -316,6 +318,7 @@ static void mirror_change(void *arg, uint32_t id)
         rec.mtime = it->mtime;
         rec.seen_size = it->seen_size;
         rec.seen_mtime = it->seen_mtime;
+        rec.seen_kind = it->seen_kind;
         if (tj_source_path(&job->job, id, rec.path, sizeof rec.path) < 0)
             copy_text(rec.path, sizeof rec.path, tj_name(&job->job, id));
     }
@@ -1473,7 +1476,8 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
 {
     uint32_t rq = m->header.request;
     if (m->op < TJ_COPY || m->op > TJ_CHECK || m->conflict > TJ_SKIP ||
-        (m->flags & ~TJ_FLAGS_KNOWN) != 0 || m->reserved != 0 || m->named > 1 ||
+        (m->flags & ~TJ_FLAGS_KNOWN) != 0 || (m->flags & TJ_SWEEP) != 0 ||
+        m->reserved != 0 || m->named > 1 ||
         (m->named && m->op == TJ_DELETE) || (!m->named && (m->flags & TJ_RESTORE))) {
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown operation, rule or option.");
         return;
@@ -1657,6 +1661,59 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
     s->next_id++;
     reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
     ts_tick(s);                                 /* start it now if it may  */
+}
+
+/* The Trash's auto-delete (Settings > Storage > Trash; docs/TRANSFERS.md
+ * section 17): transferk's own sweep found `names` in the Trash older than
+ * the person's limit. They become one Empty-Trash job (TJ_DELETE with
+ * TJ_TRASH, and TJ_SWEEP: transferk's own), journaled before it is
+ * listed, and the Transfers window shows it like any other. A restart
+ * drops it unfinished (load): a delete never goes on by itself after a
+ * restart, and a paused one would hold up every later sweep and, resumed
+ * at last, could delete a newer item of the same name (fresh review) -
+ * the next sweep reads the dates again instead. Each name must be a plain
+ * file name (no "/", "." or ".."): the paths are built here, directly in
+ * the person's Trash, so nothing outside it can be named. */
+int ts_trash_expire(struct ts_service *s, const char *const *names, uint32_t count,
+                    uint64_t *job_id)
+{
+    if (s == NULL || names == NULL || count == 0 || count > TJ_SOURCES_MAX)
+        return -EINVAL;
+    if (s->trash_files[0] == '\0')
+        return -ENOENT;
+    for (uint32_t i = 0; i < count; i++)
+        if (names[i] == NULL || !tj_name_ok(names[i]))
+            return -EINVAL;
+    /* One Trash job at a time is the Trash's rule anyway (trash_class);
+     * a sweep while one waits would list the same items twice, or race a
+     * Restore the person has just asked for. The next sweep tries again. */
+    for (uint32_t i = 0; i < s->job_count; i++)
+        if (!ended(s->jobs[i]) && trash_class(s->jobs[i]))
+            return -EBUSY;
+    if (!make_room(s, false))
+        return -EBUSY;
+    struct tj_job built;
+    uint64_t id = next_free_id(s);
+    int err = tj_init(&built, TJ_DELETE, TJ_ASK, TJ_TRASH | TJ_SWEEP, id, "/", true);
+    if (err < 0)
+        return err;
+    err = tj_set_who(&built, s->uid, 0);
+    char path[TJ_PATH_MAX];
+    for (uint32_t i = 0; err == 0 && i < count; i++) {
+        int n = snprintf(path, sizeof path, "%s/%s", s->trash_files, names[i]);
+        err = n < 0 || (size_t)n >= sizeof path ? -ENAMETOOLONG : tj_add_source(&built, path);
+    }
+    if (err < 0) {
+        tj_free(&built);
+        return err;
+    }
+    err = queue_built(s, &built);           /* frees `built` either way */
+    if (err < 0)
+        return err;
+    if (job_id != NULL)
+        *job_id = id;
+    ts_tick(s);                             /* start it now if it may   */
+    return 0;
 }
 
 /* The person's answer to an agent's job (TX_ALLOW, TX_DENY). */
@@ -1951,8 +2008,8 @@ static void decisions_made(struct ts_service *s, struct ts_job *job)
 static bool allowed(const struct tx_item_record *r, uint8_t decision)
 {
     return decision >= TJ_DECIDE_RETRY && decision <= TJ_DECIDE_MAX &&
-           tp_decision_allowed((enum tj_reason)r->reason, r->kind, r->kind,
-                               (enum tj_decision)decision);
+           tp_decision_allowed((enum tj_reason)r->reason, r->kind,
+                               tp_seen_kind(r->seen_kind, r->kind), (enum tj_decision)decision);
 }
 
 static void do_decide(struct ts_service *s, struct ts_client *c, const struct tx_decide *m,
@@ -2110,6 +2167,7 @@ static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_
         o->error = f->error;
         o->later = f->later && f->state == TJ_WAITING;
         o->current = !kept && id == now;
+        o->seen_kind = f->seen_kind;
         o->size = f->size;
         copy_text(o->name, sizeof o->name,
                   names + (tops && f->dest != UINT32_MAX ? f->dest : f->name));
@@ -2635,6 +2693,36 @@ out:
 /* The person can pause or stop an agent (`agents pause`, Ctrl+Alt+Pause):
  * its programs stop in the kernel, and its jobs here with them, a few
  * times a second (TR6). A held job waits for the person to resume it. */
+/* K818: do the agent's grants, as they are now, still cover its job by
+ * name - every source (written, for a move or a delete), the destination
+ * written (a check's list read)? The rule agent_grants_cover applies at
+ * the ask, the yes and a resume, without its lookups (those cost a
+ * system call per path, and run here a few times a second): a grant
+ * taken away or narrowed is what this catches; a path's links and disks
+ * were judged when the job was allowed. */
+static bool grants_cover_by_name(const struct ts_job *job, const struct ts_grant *g,
+                                 size_t count)
+{
+    /* (The job's own copies of its paths: the worker never changes them.) */
+    bool goes = job->op == TJ_MOVE || job->op == TJ_DELETE;
+    for (uint32_t i = 0; i < job->source_count; i++)
+        if (!covered_by_any(g, count, job->sources[i], goes))
+            return false;
+    if (job->op == TJ_DELETE)
+        return true;
+    if (job->op != TJ_CHECK)
+        return covered_by_any(g, count, job->dest, true);
+    char folder[TJ_PATH_MAX];
+    folder_of(job->dest, folder, sizeof folder);
+    return covered_by_any(g, count, folder, false) || covered_by_any(g, count, job->dest, false);
+}
+
+/* The person can pause or stop an agent (`agents pause`, Ctrl+Alt+Pause):
+ * its programs stop in the kernel, and its jobs here with them, a few
+ * times a second (TR6). A held job waits for the person to resume it.
+ * So does one whose grants no longer cover it (K818): the person took a
+ * grant back while the job ran - the job stops at its next file, never
+ * waiting for its end. */
 static void hold_agents_jobs(struct ts_service *s)
 {
     if (s->os->agent_folders == NULL)
@@ -2646,8 +2734,13 @@ static void hold_agents_jobs(struct ts_service *s)
             continue;
         static struct ts_grant grants[TS_GRANTS_MAX];   /* (main thread only) */
         size_t count = 0;
-        if (s->os->agent_folders(s->os->ctx, job->agent, grants, TS_GRANTS_MAX, &count) < 0 &&
-            pause_job(s, job, "Paused: its agent was paused or stopped."))
+        int err = s->os->agent_folders(s->os->ctx, job->agent, grants, TS_GRANTS_MAX, &count);
+        if (count > TS_GRANTS_MAX)
+            count = TS_GRANTS_MAX;
+        const char *why = err < 0 ? "Paused: its agent was paused or stopped."
+                        : job->sources == NULL || grants_cover_by_name(job, grants, count) ? NULL
+                        : "Paused: the agent's grants no longer cover this job.";
+        if (why != NULL && pause_job(s, job, why))
             job->person_paused = true;
     }
 }
@@ -2780,6 +2873,19 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
     if (!journal_rules_ok(s, &job->job)) {
         job_free(s, job);
         return -EINVAL;
+    }
+    /* The Trash's auto-delete, cut short: dropped, not paused (see
+     * ts_trash_expire). What it deleted is gone; its stale notes go with
+     * the next Trash delete (trash_tidy), and what is left is looked at
+     * again - by its date, now - at the next sweep. */
+    if (job->job.ended == 0 && (job->job.flags & TJ_SWEEP)) {
+        if (paused)
+            s->os->mark_paused(s->os->ctx, id, false);
+        (void)s->os->journal_remove(s->os->ctx, id);
+        if (id >= s->next_id)
+            s->next_id = id + 1;        /* its number is not given again */
+        job_free(s, job);
+        return 0;
     }
     job->job.recording = true;
     err = job_describe(s, job);

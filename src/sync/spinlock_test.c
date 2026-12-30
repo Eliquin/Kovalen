@@ -1,12 +1,17 @@
 /*
  * spinlock_test.c - tests for sync/spinlock.h: locking, interrupts, and
- * the deadlock watchdog's option and report (G2c).
+ * the deadlock watchdog's option and report (G2c), and first come, first
+ * served (the ticket lock, K864).
  */
 #include "sync/spinlock.h"
 #include "arch/x86_64/cpu.h"
 #include "boot/boot_info.h"
 #include "lib/format.h"
 #include "lib/string.h"
+#include "sched/thread.h"
+#include "arch/x86_64/smp.h"
+#include "drivers/timer.h"
+#include "lib/kprintf.h"
 #include "test/ktest.h"
 
 KTEST(spinlock_lock_and_unlock)
@@ -159,4 +164,288 @@ KTEST(spinlock_deadlock_report_names_holder_wait_and_case)
                                        SPIN_STUCK_TIME, 5);
     KCHECK_EQ(n, sizeof small - 1);
     KCHECK_EQ(strlen(small), sizeof small - 1);
+}
+
+/* ------------------------------------------- first come, first served -- */
+
+/*
+ * K864: waiters are served in the order they drew their tickets. The
+ * test holds a lock; waiter A lines up (spin_waiters shows 1), then
+ * waiter B (2); then the test lets go. A must get it before B - every
+ * round. The old test-and-test-and-set lock gave it to whichever CPU won
+ * the race, so over FAIR_ROUNDS rounds B came first in about half.
+ * Needs three CPUs: the holder and both waiters spin at once (a waiter
+ * spins with preemption off, so two on one CPU would wait for each other).
+ */
+#define FAIR_ROUNDS     20
+#define FAIR_WAIT_MS    5000
+
+static struct spinlock fair_lock = SPINLOCK_INIT("fairness test");
+static volatile uint32_t fair_go[2];        /* the test lets waiter i line up */
+static uint32_t fair_order[2];              /* who got it first, second     */
+static uint32_t fair_served;                /* fair_lock                     */
+
+static int fair_waiter(void *arg)
+{
+    uint32_t me = (uint32_t)(uintptr_t)arg;
+    while (!__atomic_load_n(&fair_go[me], __ATOMIC_ACQUIRE))
+        thread_yield();
+    spin_lock(&fair_lock);
+    fair_order[fair_served++] = me;
+    spin_unlock(&fair_lock);
+    return 0;
+}
+
+/* Spin (holding fair_lock, preemption off) until `n` wait in line. */
+static bool fair_wait_for_line(uint32_t n)
+{
+    uint64_t until = timer_uptime_ns() + FAIR_WAIT_MS * 1000000ull;
+    while (spin_waiters(&fair_lock) < n) {
+        if (timer_uptime_ns() > until)
+            return false;
+        cpu_relax();
+    }
+    return true;
+}
+
+KTEST(spinlock_waiters_are_served_first_come_first_served)
+{
+    if (!smp_active() || cpu_count() < 3) {
+        kprintf("  (fewer than 3 CPUs: the ticket order is checked on 4)\n");
+        return;
+    }
+    /* Tickets for this test, whatever the boot chose (under QEMU the
+     * default is test-and-set: spinlock.h, UNDER A HYPERVISOR). */
+    bool was = spinlock_set_tickets_for_tests(true);
+    uint32_t in_order = 0;
+    for (int round = 0; round < FAIR_ROUNDS; round++) {
+        fair_go[0] = fair_go[1] = 0;
+        fair_served = 0;
+        struct thread *a = thread_create("fair A", fair_waiter, (void *)(uintptr_t)0);
+        struct thread *b = thread_create("fair B", fair_waiter, (void *)(uintptr_t)1);
+        KCHECK(a != NULL && b != NULL);
+        if (a == NULL || b == NULL) {
+            __atomic_store_n(&fair_go[0], 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&fair_go[1], 1, __ATOMIC_RELEASE);
+            if (a != NULL)
+                thread_join(a);
+            if (b != NULL)
+                thread_join(b);
+            spinlock_set_tickets_for_tests(was);
+            return;
+        }
+        spin_lock(&fair_lock);
+        KCHECK(spin_is_locked(&fair_lock));
+        KCHECK_EQ(spin_waiters(&fair_lock), 0u);
+        __atomic_store_n(&fair_go[0], 1, __ATOMIC_RELEASE);
+        bool lined_a = fair_wait_for_line(1);
+        __atomic_store_n(&fair_go[1], 1, __ATOMIC_RELEASE);
+        bool lined_b = lined_a && fair_wait_for_line(2);
+        spin_unlock(&fair_lock);
+        thread_join(a);
+        thread_join(b);
+        KCHECK(lined_a && lined_b);
+        KCHECK_EQ(fair_served, 2u);
+        if (!lined_a || !lined_b) {
+            spinlock_set_tickets_for_tests(was);
+            return;
+        }
+        in_order += fair_order[0] == 0 && fair_order[1] == 1;
+    }
+    spinlock_set_tickets_for_tests(was);
+    KCHECK_EQ(in_order, (uint32_t)FAIR_ROUNDS);
+    KCHECK(!spin_is_locked(&fair_lock));
+}
+
+/* K864 (review): a test-and-set waiter caught by a switch to tickets
+ * draws a ticket and waits in line. Without that it waited for the lock
+ * to be free, which with tickets it is only between two queued holders:
+ * under steady use it starved and tripped the deadlock report. The test
+ * holds the lock in test-and-set mode, lets waiter A start its wait,
+ * switches to tickets and expects A in line (spin_waiters 1) within the
+ * time limit; then lets go and A gets the lock. Needs two CPUs. */
+KTEST(spinlock_a_test_and_set_waiter_queues_after_a_switch_to_tickets)
+{
+    if (!smp_active() || cpu_count() < 2) {
+        kprintf("  (one CPU: the mode switch is checked on 4)\n");
+        return;
+    }
+    bool was = spinlock_set_tickets_for_tests(false);
+    fair_go[0] = fair_go[1] = 0;
+    fair_served = 0;
+    struct thread *a = thread_create("switch A", fair_waiter, (void *)(uintptr_t)0);
+    KCHECK(a != NULL);
+    if (a == NULL) {
+        spinlock_set_tickets_for_tests(was);
+        return;
+    }
+    spin_lock(&fair_lock);
+    __atomic_store_n(&fair_go[0], 1, __ATOMIC_RELEASE);
+    /* Give A time to reach its test-and-set wait (it draws no ticket, so
+     * spin_waiters stays 0 meanwhile). */
+    uint64_t settle = timer_uptime_ns() + 50 * 1000000ull;
+    while (timer_uptime_ns() < settle)
+        cpu_relax();
+    KCHECK_EQ(spin_waiters(&fair_lock), 0u);
+    spinlock_set_tickets_for_tests(true);
+    bool lined = fair_wait_for_line(1);
+    spin_unlock(&fair_lock);
+    thread_join(a);
+    spinlock_set_tickets_for_tests(was);
+    KCHECK(lined);
+    KCHECK_EQ(fair_served, 1u);
+    KCHECK(!spin_is_locked(&fair_lock));
+}
+
+/* K864 (review): a waiter in line keeps interrupts off until the lock is
+ * its own, even when spin_lock was called with them on (spinlock.h, A
+ * WAITER IS NOT INTERRUPTED). The waiter counts its CPU's local timer
+ * interrupts across a 100 ms wait: at 1000 Hz dozens arrive if interrupts
+ * are on; with them off at most the one held pending comes in as they go
+ * back on. Needs two CPUs. */
+static volatile uint64_t quiet_ticks = UINT64_MAX;
+static volatile bool quiet_irqs_on;
+
+static int quiet_waiter(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&fair_go[0], __ATOMIC_ACQUIRE))
+        thread_yield();
+    preempt_disable();                      /* the same CPU's count throughout */
+    quiet_irqs_on = interrupts_enabled();
+    uint64_t before = this_cpu()->timer_ticks;
+    spin_lock(&fair_lock);
+    uint64_t after = this_cpu()->timer_ticks;
+    spin_unlock(&fair_lock);
+    preempt_enable();
+    __atomic_store_n(&quiet_ticks, after - before, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(spinlock_a_waiter_in_line_takes_no_interrupts)
+{
+    if (!smp_active() || cpu_count() < 2) {
+        kprintf("  (one CPU: checked on 4)\n");
+        return;
+    }
+    bool was = spinlock_set_tickets_for_tests(true);
+    fair_go[0] = 0;
+    quiet_ticks = UINT64_MAX;
+    struct thread *w = thread_create("quiet waiter", quiet_waiter, NULL);
+    KCHECK(w != NULL);
+    if (w == NULL) {
+        spinlock_set_tickets_for_tests(was);
+        return;
+    }
+    spin_lock(&fair_lock);
+    __atomic_store_n(&fair_go[0], 1, __ATOMIC_RELEASE);
+    bool lined = fair_wait_for_line(1);
+    uint64_t until = timer_uptime_ns() + 100 * 1000000ull;
+    while (lined && timer_uptime_ns() < until)
+        cpu_relax();
+    spin_unlock(&fair_lock);
+    thread_join(w);
+    spinlock_set_tickets_for_tests(was);
+    KCHECK(lined);
+    KCHECK(quiet_irqs_on);                  /* it called spin_lock with them on */
+    uint64_t ticks = __atomic_load_n(&quiet_ticks, __ATOMIC_ACQUIRE);
+    kprintf("  (timer interrupts taken while in line: %lu)\n", (unsigned long)ticks);
+    KCHECK(ticks <= 1);
+}
+
+/* K864: the ticket word's edges - a trylock draws no ticket and fails on
+ * a held lock, the halves wrap past 0xFFFF without touching each other,
+ * and zeroed memory is a free lock. */
+KTEST(spinlock_tickets_wrap_and_trylock_draws_none)
+{
+    struct spinlock lock = SPINLOCK_INIT("ticket edges");
+    KCHECK(spin_trylock(&lock));
+    KCHECK(!spin_trylock(&lock));           /* held: refused, nothing drawn */
+    KCHECK_EQ(lock.next, 1u);
+    KCHECK_EQ(spin_waiters(&lock), 0u);
+    spin_unlock(&lock);
+    KCHECK(!spin_is_locked(&lock));
+    /* Just before the wrap: owner == next == 0xFFFF. */
+    lock.word = 0xFFFFu | (0xFFFFu << 16);
+    KCHECK(!spin_is_locked(&lock));
+    spin_lock(&lock);
+    KCHECK(spin_is_locked(&lock));
+    KCHECK_EQ(lock.next, 0u);               /* wrapped, owner untouched */
+    KCHECK_EQ(lock.owner, 0xFFFFu);
+    spin_unlock(&lock);
+    KCHECK_EQ(lock.owner, 0u);
+    KCHECK(!spin_is_locked(&lock));
+    KCHECK(spin_trylock(&lock));            /* and again across the wrap */
+    spin_unlock(&lock);
+    struct spinlock zeroed;
+    memset(&zeroed, 0, sizeof zeroed);
+    KCHECK(!spin_is_locked(&zeroed));
+    KCHECK(spin_trylock(&zeroed));
+    spin_unlock(&zeroed);
+}
+
+/* K864: the two modes (spinlock.h, UNDER A HYPERVISOR) exclude each other
+ * even mixed: threads count under one lock while the test flips the mode
+ * back and forth; not one increment may be lost. And the boot option's
+ * words. */
+#define MIX_THREADS 3
+#define MIX_ROUNDS  200000
+
+static struct spinlock mix_lock = SPINLOCK_INIT("mixed modes test");
+static uint64_t mix_count;                  /* mix_lock, plain on purpose */
+static volatile uint32_t mix_done;
+
+static int mix_counter(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < MIX_ROUNDS; i++) {
+        spin_lock(&mix_lock);
+        uint64_t v = mix_count;             /* read, then write: a lost one shows */
+        cpu_relax();
+        mix_count = v + 1;
+        spin_unlock(&mix_lock);
+    }
+    __atomic_add_fetch(&mix_done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(spinlock_tickets_and_test_and_set_exclude_each_other_mixed)
+{
+    bool was = spin_tickets;
+    mix_count = 0;
+    mix_done = 0;
+    struct thread *t[MIX_THREADS];
+    int started = 0;
+    for (int i = 0; i < MIX_THREADS; i++) {
+        t[i] = thread_create("mixed modes", mix_counter, NULL);
+        started += t[i] != NULL;
+    }
+    KCHECK_EQ(started, MIX_THREADS);
+    for (uint32_t flips = 0; __atomic_load_n(&mix_done, __ATOMIC_ACQUIRE) < (uint32_t)started;
+         flips++) {
+        spinlock_set_tickets_for_tests((flips & 1) != 0);
+        thread_yield();
+    }
+    spinlock_set_tickets_for_tests(was);
+    for (int i = 0; i < MIX_THREADS; i++)
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    KCHECK_EQ(mix_count, (uint64_t)started * MIX_ROUNDS);
+    KCHECK(!spin_is_locked(&mix_lock));
+
+    /* The option: "ticket", "tas", anything else refused (then by CPUID). */
+    bool m = false;
+    KCHECK(spinlock_mode_parse("ticket", &m) && m);
+    KCHECK(spinlock_mode_parse("tas", &m) && !m);
+    m = true;
+    KCHECK(!spinlock_mode_parse("fair", &m) && m);
+    KCHECK(!spinlock_mode_parse("", &m) && !spinlock_mode_parse("Ticket", &m));
+    KCHECK(!spinlock_mode_parse(NULL, &m) && m);
+    KCHECK(spinlock_mode_configure("ticket"));
+    KCHECK(!spinlock_mode_configure("tas"));
+    uint32_t a, b, c, d;
+    cpuid(1, &a, &b, &c, &d);
+    KCHECK_EQ(spinlock_mode_configure("fair"), (c & (1u << 31)) == 0);
+    KCHECK_EQ(spinlock_mode_configure(NULL), (c & (1u << 31)) == 0);
+    spinlock_set_tickets_for_tests(was);
 }

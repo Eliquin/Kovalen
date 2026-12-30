@@ -83,6 +83,24 @@
  * happens only in a bucket that holds two futexes, the case the counter
  * exists to find. A bucket of one futex (the usual) never walks.
  *
+ * AN EMPTY WAKE (K865)
+ * Most wakes find nobody asleep (a program's unlock wakes whenever the
+ * word said "maybe contended"). Such a wake looks at the bucket's length
+ * WITHOUT its lock and returns 0 when it is 0: no lock, no walk. Why no
+ * wake-up is lost (Linux's futex_hb_waiters_pending does the same):
+ *   waiter: takes the lock, joins the list - an atomic add to `length`,
+ *           a full barrier on x86 - and only THEN reads the word;
+ *   waker:  the program stored the new word; a full fence; then reads
+ *           `length`.
+ * Each side's write comes before its read, so they can't both miss each
+ * other: either the waker sees length > 0 and takes the lock as before,
+ * or the waiter's read comes after the program's store and it sees the
+ * new value (-EAGAIN). A requeue moving waiters to a bucket raises its
+ * `requeuing` (atomically, before it reads the word it compares) and
+ * lowers it after the moves; a waker reads `requeuing` before `length`,
+ * so it sees one of the two, or the requeue's compare sees the waker's
+ * store - as if the waker had taken the lock first, as before K865.
+ *
  * BITSETS
  * Each sleeper has a 32-bit mask (all ones for FUTEX_WAIT); a wake with a
  * mask wakes only sleepers whose mask shares a bit with it (Linux's
@@ -98,6 +116,7 @@
 #include "drivers/timer.h"
 #include "lib/list.h"
 #include "lib/errno.h"
+#include "lib/panic.h"
 
 #define FUTEX_BUCKET_BITS 8
 #define FUTEX_BUCKETS     (1u << FUTEX_BUCKET_BITS)   /* 256: see the top */
@@ -155,11 +174,19 @@ struct key_holder {
 struct futex_bucket {
     struct spinlock  lock;
     struct list_node waiters;
-    uint32_t         length;    /* waiters in the list (lock): the counters */
-    uint32_t         lead_count;/* of them, with `lead` (see the top, K458) */
+    uint32_t         length;    /* waiters in the list: changed under the
+                                   lock, read without it by a wake (AN
+                                   EMPTY WAKE, K865)                       */
+    uint16_t         lead_count;/* of them, with `lead` (see the top, K458;
+                                   at most THREADS_MAX_TOTAL)              */
+    uint16_t         requeuing; /* requeues moving waiters here now (lock;
+                                   read without it by a wake, K865)        */
     struct futex_lead lead;     /* some waiter's key (lock); any when empty */
 } __attribute__((aligned(FUTEX_CACHE_LINE)));
 
+_Static_assert(THREADS_MAX_TOTAL < 65536 && MAX_CPUS < 65536,
+               "lead_count and requeuing are 16 bits: every thread asleep in one "
+               "bucket, every CPU requeuing onto one");
 _Static_assert(sizeof(struct futex_bucket) == FUTEX_CACHE_LINE,
                "a futex bucket must fill exactly one cache line");
 
@@ -187,6 +214,7 @@ static struct futex_bucket *bucket_for(const struct futex_key *key)
                 list_init(&buckets[i].waiters);
                 buckets[i].length = 0;
                 buckets[i].lead_count = 0;
+                buckets[i].requeuing = 0;
             }
             __atomic_store_n(&buckets_ready, true, __ATOMIC_RELEASE);
         }
@@ -247,7 +275,9 @@ static bool bucket_has_other(const struct futex_bucket *b, const struct futex_ke
     return !same_lead(&b->lead, key) || b->length > b->lead_count;
 }
 
-/* w joins b's list (its lock held), keeping the lead's count. */
+/* w joins b's list (its lock held), keeping the lead's count. The length
+ * goes up by an atomic add - a full barrier - before the caller reads the
+ * word (AN EMPTY WAKE). */
 static void bucket_add(struct futex_bucket *b, struct futex_waiter *w)
 {
     if (b->length == 0) {
@@ -257,7 +287,20 @@ static void bucket_add(struct futex_bucket *b, struct futex_waiter *w)
         b->lead_count++;
     }
     list_push_back(&b->waiters, &w->node);
-    b->length++;
+    __atomic_add_fetch(&b->length, 1, __ATOMIC_SEQ_CST);
+}
+
+/* May b hold a waiter? Without its lock (AN EMPTY WAKE): false only when
+ * no waiter can be missed. The fence orders the program's store to the
+ * word (before the system call) and our caller's stores before the reads. */
+static bool bucket_may_have_waiters(const struct futex_bucket *b)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* Acquire: a requeue that has finished (its release store of
+     * `requeuing`) has its moved waiters counted in `length` for the load
+     * after this one. */
+    return __atomic_load_n(&b->requeuing, __ATOMIC_ACQUIRE) != 0 ||
+           __atomic_load_n(&b->length, __ATOMIC_RELAXED) != 0;
 }
 
 /* The lead's last waiter went but others remain: the first one's key
@@ -279,7 +322,7 @@ static void lead_elect(struct futex_bucket *b)
 static void bucket_remove(struct futex_bucket *b, struct futex_waiter *w)
 {
     list_remove(&w->node);
-    b->length--;
+    __atomic_store_n(&b->length, b->length - 1, __ATOMIC_RELAXED);  /* (lock held) */
     if (same_lead(&b->lead, &w->key)) {
         b->lead_count--;
         if (b->lead_count == 0 && b->length > 0)
@@ -299,6 +342,7 @@ int futex_collision_model(const int *ops, size_t n)
     list_init(&b.waiters);
     b.length = 0;
     b.lead_count = 0;
+    b.requeuing = 0;
     for (size_t i = 0; i < n; i++) {
         int k = ops[i];
         if (k > 0) {
@@ -339,14 +383,16 @@ int futex_collision_model(const int *ops, size_t n)
     return collisions;
 }
 
-/* A waiter is about to join b (its lock held): count it, a collision,
- * and the bucket's length (sync_stats.h). */
+/* A waiter has just joined b (its lock held) and stays: count it, a
+ * collision, and the bucket's length (sync_stats.h). The rule gives the
+ * same answer with the newcomer in the list as before it joined: newest,
+ * it leads only a bucket that was empty (length == lead_count == 1). */
 static void count_queued(struct futex_bucket *b, const struct futex_key *key)
 {
     this_cpu_add_u64(sync.futex_waits, 1);
     if (bucket_has_other(b, key))
         this_cpu_add_u64(sync.futex_collisions, 1);
-    this_cpu_max_u64(sync.futex_bucket_max, (uint64_t)b->length + 1);
+    this_cpu_max_u64(sync.futex_bucket_max, (uint64_t)b->length);
 }
 
 /* Take the lock of w's current bucket (w->bucket may change while we
@@ -382,8 +428,13 @@ int futex_wait_ns(struct address_space *space, uintptr_t address, uint32_t expec
     int result = -EAGAIN;
     for (int tries = 0;; tries++) {
         flags = spin_lock_irqsave(&b->lock);
+        /* In the list BEFORE the word is read (AN EMPTY WAKE): a wake that
+         * finds the bucket empty without the lock then can't be one this
+         * read missed. No waker sees us before we let go of the lock. */
+        bucket_add(b, &w);
         if (copy_from_user_atomic(&value, (const void *)address, sizeof value) == 0)
             break;                      /* read under the lock: go on */
+        bucket_remove(b, &w);
         spin_unlock_irqrestore(&b->lock, flags);
         /* Not present, or a bad address: find out without the lock. */
         if (copy_from_user(&value, (const void *)address, sizeof value) < 0) {
@@ -396,12 +447,12 @@ int futex_wait_ns(struct address_space *space, uintptr_t address, uint32_t expec
         }
     }
     if (value != expected) {
+        bucket_remove(b, &w);
         spin_unlock_irqrestore(&b->lock, flags);
         key_release(&holder);
         return -EAGAIN;
     }
     count_queued(b, &w.key);
-    bucket_add(b, &w);
     __atomic_add_fetch(&waiting, 1, __ATOMIC_RELAXED);
     result = 0;
     while (!w.woken) {
@@ -462,6 +513,10 @@ int futex_wake_mask(struct address_space *space, uintptr_t address, uint32_t cou
     struct key_holder holder;
     key_find(space, address, &holder);
     struct futex_bucket *b = bucket_for(&holder.key);
+    if (!bucket_may_have_waiters(b)) {
+        key_release(&holder);
+        return 0;                       /* nobody asleep (AN EMPTY WAKE) */
+    }
     uint64_t flags = spin_lock_irqsave(&b->lock);
     int woken = wake_locked(b, &holder.key, count, mask);
     spin_unlock_irqrestore(&b->lock, flags);
@@ -501,6 +556,8 @@ int futex_wake_name(const struct futex_name *name, uint32_t count)
     struct futex_key key = { .object = name->object, .offset = name->offset,
                              .serial = name->serial };
     struct futex_bucket *b = bucket_for(&key);
+    if (!bucket_may_have_waiters(b))
+        return 0;
     uint64_t flags = spin_lock_irqsave(&b->lock);
     int woken = wake_locked(b, &key, count, FUTEX_BITSET_ALL);
     spin_unlock_irqrestore(&b->lock, flags);
@@ -525,8 +582,12 @@ int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
         flags = spin_lock_irqsave(&first->lock);
         if (second != first)
             spin_lock(&second->lock);
+        /* Raised before the compare, lowered after the moves (AN EMPTY
+         * WAKE): an atomic add, a full barrier before the read. */
+        __atomic_add_fetch(&bz->requeuing, 1, __ATOMIC_SEQ_CST);
         if (!compare || copy_from_user_atomic(&value, (const void *)from, sizeof value) == 0)
             break;                      /* (read under the locks) */
+        __atomic_store_n(&bz->requeuing, (uint16_t)(bz->requeuing - 1), __ATOMIC_RELAXED);
         if (second != first)
             spin_unlock(&second->lock);
         spin_unlock_irqrestore(&first->lock, flags);
@@ -587,12 +648,32 @@ int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
             this_cpu_max_u64(sync.futex_bucket_max, bz->length);
         }
     }
+    /* After the moves: a wake that reads 0 here reads their length. */
+    __atomic_store_n(&bz->requeuing, (uint16_t)(bz->requeuing - 1), __ATOMIC_RELEASE);
     if (second != first)
         spin_unlock(&second->lock);
     spin_unlock_irqrestore(&first->lock, flags);
     key_release(&a);
     key_release(&z);
     return result;
+}
+
+void futex_hold_bucket_for_tests(struct address_space *space, uintptr_t address, bool hold)
+{
+    static uint64_t held_flags;
+    static struct futex_bucket *held;
+    if (hold) {
+        KASSERT(held == NULL);
+        struct futex_key key = { .object = space, .offset = address, .serial = 0 };
+        struct futex_bucket *b = bucket_for(&key);
+        held_flags = spin_lock_irqsave(&b->lock);
+        held = b;
+    } else {
+        KASSERT(held != NULL);
+        struct futex_bucket *b = held;
+        held = NULL;
+        spin_unlock_irqrestore(&b->lock, held_flags);
+    }
 }
 
 uint32_t futex_waiters(void)

@@ -675,6 +675,14 @@ void accounts_reload(bool keep)
         if (size == -ENODEV) {
             persistent = false;
             accountk_log("no system disk: the accounts are kept in memory only");
+        } else if (size == -EROFS) {
+            /* A system disk that takes no writes (K1022): what is in
+             * memory stays as it is, and every change is refused as
+             * unsaved (commit: STORE_REPLACE answers -EROFS) - never
+             * reported done and lost at the next start, and never root
+             * locked out for a disk's fault. */
+            accountk_log("the system disk takes no writes: the accounts are in memory, and no "
+                         "change to them can be saved until it does");
         } else if (size == -ENOENT && state == STORE_WHOLE) {
             /* A new system disk: what is in memory goes onto it. */
             struct accountk_account copy[ACCOUNT_LIST_MAX];

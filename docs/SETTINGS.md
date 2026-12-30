@@ -21,10 +21,13 @@ category really has parts of its own.
 | Display | `display` | |
 | Sound | `sound` | |
 | Notifications | `notifications` | |
+| Clipboard | `clipboard` | `clipboard-history`, `paste` |
 | Personalisation | `personalisation` | `appearance` |
 | - Wallpaper | `personalisation/wallpaper` | `wallpaper`, `background` |
+| - Panel | `personalisation/panel` | `panel`, `taskbar` |
 | Apps | `apps` | |
 | - Startup apps | `apps/startup` | `startup`, `autostart`, `login-apps` |
+| - Default apps | `apps/defaults` | `defaults`, `default-apps`, `open-with` |
 | Accounts | `accounts` | `users`, `user`, `account` |
 | - Sign-in & Lock | `accounts/lock` | `lock`, `sign-in`, `signin` |
 | Time & Language | `time` | `datetime`, `date`, `clock` |
@@ -37,13 +40,67 @@ category really has parts of its own.
 | - Camera | `privacy/camera` | `camera`, `webcam` |
 | Power & Battery | `power` | `battery` |
 | Storage | `storage` | |
+| - Trash | `storage/trash` | `trash`, `bin`, `recycle-bin`, `recyclebin` |
 | About | `about` | `system`, `info` |
 | - Software | `about/software` | `software`, `licences`, `licenses` |
 | - Hardware | `about/hardware` | `hardware`, `specs` |
 
 Places kept for later, named in `categories.c`: VPN and Proxy under
-Network, Bluetooth and Printers under Devices, Default apps under Apps,
-App permissions under Privacy & Security.
+Network, Bluetooth and Printers under Devices, App permissions under
+Privacy & Security.
+
+### The pages added on 29 December 2026 (wip/settings-up)
+
+- **Default apps** (`apps/defaults`, person-only): which app opens each
+  of nine types of file (pictures, music, video, text, documents, PDF,
+  archives, app packages, the rest). A choice is a built-in program
+  (`bin:NAME`), an installed app (`app:NAME`) or a program chosen with
+  the file chooser (`path:/...`): that one must be a regular ELF file,
+  not a link, outside /bin and /InstalledApps (those are chosen from the
+  lists, by name: a text file is never opened by the shell), in folders
+  that are real folders owned by the person or root and changeable by
+  nobody else, owned by the person or root, writable by nobody else, executable, and
+  allowed by the kernel's execution control (security_check_exec) -
+  anything else is refused with the rule that decided. Stored in the
+  `defaultapps` domain, `[open]`; read by Files, the desktop, the Run
+  box and both Open with menus (`open_command_for`, fileops); a choice
+  that no longer passes falls back to the built-in app and says so. Reset
+  puts every type back. Links: K893. Rules: `user/fileops/default_apps*`.
+- **Trash** (`storage/trash`, person-only): the space and item count
+  (walked in steps, links not followed, "at least" past 1 000 000
+  entries), Open Trash (Files), Empty Trash after a question (transferk
+  jobs: journaled, with Transfers' progress; refused in a program run as
+  administrator), and auto-delete after 1 hour, 24 hours, 7 days or 30
+  days (`[files] trash_auto_delete`, system domain) - carried out by
+  transferk itself (docs/TRANSFERS.md section 17).
+- **Clipboard** (`clipboard`, person-only): what is on the clipboard now,
+  Clear, and the history (abi/clipboard.h "THE HISTORY"): off unless
+  turned on; 10/25/50/100 items plus up to 25 pinned; clear at log-out;
+  Paste Again, Pin, Delete, Clear History. Never kept: what a program
+  marks private (CLIPBOARD_PRIVATE) and nothing from password boxes;
+  agents are refused by the kernel's gate; the items' text is drawn by a
+  painter, so it is in no meaning tree (the rows say what each item is,
+  not what it says). `[clipboard]` in the system domain; the desktop
+  hands it to the kernel at login and on every change.
+- **Notifications > Apps**: every program that has sent a notification
+  (the desktop's record, `notifyrecord` domain: shown and blocked counts,
+  the last time), each with a switch (`notifications` domain, `[apps]`,
+  keyed by notify_key of the sender's kernel-checked subject:
+  STATS_SUBJECT). Off, the desktop drops its notifications and counts
+  them. A sender gone before it could be named is refused (wm_notify
+  waits for the desktop's word that it was named, so `notify` in a
+  script is named "bin:notify"). The switches are person-only. Rules: `user/include/notify_rules.h`.
+- **About**: the Kovalen name (`[about] name`, system domain; the rule
+  is system_name_check: 32 bytes, proper UTF-8, no control, invisible,
+  look-alike-space, tag or bidi characters, at most 2 combining marks in
+  a row, none of `< > " / \ |`), shown in About's hero, in Copy
+  Details and in the desktop's About box; it is the account's (K898).
+  **Software > Installed**: when Keep files set the stick up (the
+  encrypted volume's creation time), else "Not recorded" (K899).
+- **The sidebar's sub-pages** (the owner's choice, 29 December 2026: D's
+  bar with E's dots): an expanded section's sub-pages hang from a thin
+  accent bar at the parent icon's centre line; each has a small dot
+  (the accent when it is the page shown) and dimmer text, no icon.
 
 A key is stable: `settings network/wifi` opens that page, the page shown
 last is remembered by key (`settings.conf`, `view.page`), and an agent
@@ -92,7 +149,8 @@ they all look alike and a change of look is made once. A dialog is a
   (`KUI_PERSON_ONLY` on the page's column and on its dialogs, as a
   dialog's parent is the window): AI and agents, Firewall, Privacy &
   Security, Microphone, Camera, Accounts, Sign-in & Lock, Apps, Startup apps, Network and
-  Wi-Fi. An agent's action there is refused with "the element is for the
+  Wi-Fi; and (29 December 2026) Default apps, Trash and Clipboard, plus
+  the per-app notification switches and the Kovalen name. An agent's action there is refused with "the element is for the
   person only"; everywhere else (display, sound, personalisation ...)
   agents act as the person would.
 - **Hostile input.** Counts and strings from the kernel are clamped to

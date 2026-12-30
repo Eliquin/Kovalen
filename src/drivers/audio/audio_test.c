@@ -14,6 +14,8 @@
 #include "drivers/timer.h"
 #include "proc/object.h"
 #include "proc/process.h"
+#include "proc/cred.h"
+#include "session/session.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
 #include "mm/leakcheck.h"
@@ -375,4 +377,28 @@ done:
     while (audio_stream_count() > streams_before && timer_ticks() < deadline)
         thread_sleep_ms(5);
     KCHECK(audio_stream_count() <= streams_before);
+}
+
+/* Audit 7, K969: the one shared legacy sound (AUDIO_PLAY, AUDIO_STOP,
+ * AUDIO_FADE_OUT) follows the volume's rule - root and the logged-in
+ * person; another account's program (one left over, say) can't cut the
+ * person's sound or play over it. */
+KTEST(another_accounts_program_cannot_stop_the_persons_sound)
+{
+    struct cred person = { UID_USER, GID_USERS, 0 };
+    struct cred other = { UID_USER + 1, GID_USERS, 0 };
+    session_test_login("ktsoundowner", person);
+    const char *argv[] = { "audiotest", "legacy" };
+    int codes[2] = { -1, -1 };
+    const struct cred *who[2] = { &other, &person };
+    for (int i = 0; i < 2; i++) {
+        struct process *p = NULL;
+        if (process_spawn_as("audiotest", argv, 2, NULL, "/", 0, who[i], &p) < 0)
+            continue;
+        process_wait(p, &codes[i], false, timer_deadline_ms(30000));
+        process_release(p);
+    }
+    session_test_forget();
+    KCHECK_EQ(codes[0], 0);             /* all refused */
+    KCHECK_EQ(codes[1], 1);             /* none refused */
 }

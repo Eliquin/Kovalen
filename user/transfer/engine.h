@@ -71,7 +71,8 @@ struct te_stat {
 
 /* What a volume is and can hold. */
 struct te_volume {
-    char     id[TJ_VOLUME_MAX];             /* its identity (device, label, size) */
+    char     id[TJ_VOLUME_MAX];             /* its identity (device, kind, label, size,
+                                             * serial number: K812) */
     uint64_t free_bytes;
     uint64_t max_file;                      /* the largest file (FAT: 4 GiB - 1) */
     uint32_t time_step;                     /* seconds its times keep (2 on FAT) */
@@ -118,6 +119,15 @@ struct te_fs {
     int  (*replace)(void *ctx, int base, const char *from, const char *to,
                     const struct te_stat *expect);
     int  (*unlink)(void *ctx, int base, const char *rel);
+    /* K820: unlink, and rename (never replacing), of a file that must
+     * still have expect's size and time, judged with the change itself
+     * (the kernel's FILE_BENEATH_UNLINK/RENAME with an expectation):
+     * -ESTALE when it changed or is gone, -ELOOP for a link. What an undo
+     * and a move's source deletion use, so a file changed after it was
+     * checked is never acted on. */
+    int  (*unlink_known)(void *ctx, int base, const char *rel, const struct te_stat *expect);
+    int  (*rename_known)(void *ctx, int base, const char *from, const char *to,
+                         const struct te_stat *expect);
     int  (*rmdir)(void *ctx, int base, const char *rel);
     int  (*symlink)(void *ctx, int base, const char *rel, const char *target);
     /* The target, with its '\0': its length. */
@@ -212,6 +222,9 @@ struct te_engine {
     uint32_t warnings;                      /* times or permissions not kept */
     char     replaced_name[TJ_NAME_MAX];    /* the last Replace's old file, in
                                              * the Trash ("": none) - its `old` */
+    bool     undo_known;                    /* K820: an undo's move back by    */
+    uint32_t undo_known_id;                 /* rename of this item renames only */
+    struct te_stat undo_known_stat;         /* the file checked, as it was     */
     uint64_t last_sync_ms;
     unsigned unsynced;
     uint32_t retry_base_ms;                 /* TP_RETRY_BASE_MS; tests: less */

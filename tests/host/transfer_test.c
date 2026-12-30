@@ -147,7 +147,7 @@ static bool same_job(const struct tj_job *a, const struct tj_job *b)
             x->done != y->done || x->reason != y->reason || x->decision != y->decision ||
             x->error != y->error || x->tried != y->tried || x->keep != y->keep ||
             x->seen_size != y->seen_size ||
-            x->seen_mtime != y->seen_mtime || strcmp(tj_name(a, i), tj_name(b, i)) != 0 ||
+            x->seen_mtime != y->seen_mtime || x->seen_kind != y->seen_kind || strcmp(tj_name(a, i), tj_name(b, i)) != 0 ||
             strcmp(tj_dest_name(a, i), tj_dest_name(b, i)) != 0)
             return false;
         const uint8_t *sa = tj_sum(a, i), *sb = tj_sum(b, i);
@@ -166,7 +166,10 @@ static void test_round_trip(void)
     build(&j, true);
     CHECK(tj_set_dest_name(&j, 1, "x (2).txt") == 0);
     CHECK(tj_set_done(&j, 1, TJ_DONE_CREATED) == 0);
-    CHECK(tj_set_aside(&j, 2, TJ_REASON_CONFLICT, 0, 5, 99) == 0);
+    /* K815: a conflict with a folder at the destination keeps its kind. */
+    CHECK(tj_set_aside_seen(&j, 2, TJ_REASON_CONFLICT, 0, 5, 99, TJ_LINK + 1) == -EINVAL);
+    CHECK(tj_set_aside_seen(&j, 2, TJ_REASON_CONFLICT, 0, 5, 99, TJ_DIR) == 0);
+    CHECK(j.items[2].seen_kind == TJ_DIR);
     CHECK(tj_set_aside(&j, 3, TJ_REASON_ERROR, EACCES, 0, 0) == 0);
     CHECK(tj_set_decision(&j, 3, TJ_DECIDE_RETRY) == 0);
     CHECK(tj_set_tried(&j, 4) == 0);
@@ -180,6 +183,7 @@ static void test_round_trip(void)
     uint32_t bad;
     CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
     CHECK(!truncated && same_job(&j, &back));
+    CHECK(back.items[2].seen_kind == TJ_DIR);
     tj_free(&back);
 
     /* ... and the whole job written at once (a journal made smaller). */
@@ -272,6 +276,32 @@ static void test_hostile(void)
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndecide 0 1\n", head);
     refuse(buf, 5);                                         /* not aside    */
+    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 1 0 0 0 4\n", head);
+    refuse(buf, 5);                                         /* no kind 4 (K815) */
+    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 1 0 0 0 2 9\n", head);
+    refuse(buf, 5);                                         /* an 8th field */
+    {
+        /* K815: a journal from before it (6 fields) still reads; the kind
+         * there is not known (0), the new form gives it. */
+        struct tj_job j;
+        bool t;
+        uint32_t bad;
+        snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 1 0 3 7\n", head);
+        int r = replay_copy(buf, strlen(buf), &j, &t, &bad);
+        CHECK(r == 0);
+        if (r == 0) {
+            CHECK(j.count == 1 && j.items[0].state == TJ_ASIDE && j.items[0].seen_kind == 0 &&
+                  j.items[0].seen_size == 3);
+            tj_free(&j);
+        }
+        snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 1 0 3 7 2\n", head);
+        r = replay_copy(buf, strlen(buf), &j, &t, &bad);
+        CHECK(r == 0);
+        if (r == 0) {
+            CHECK(j.count == 1 && j.items[0].seen_kind == TJ_DIR);
+            tj_free(&j);
+        }
+    }
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\nfrob 0\n", head);
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a b\n", head);

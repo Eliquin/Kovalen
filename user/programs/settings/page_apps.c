@@ -499,7 +499,7 @@ static void view(kui_ui *ui)
             all_known &= rows[i].size_known;
         }
         char size[24];
-        format_size(total, size, sizeof size);
+        size_words(total, size, sizeof size);
         snprintf(text, sizeof text, "%d app%s%s%s", row_count, row_count == 1 ? "" : "s",
                  all_known ? ", " : "", all_known ? size : "");
         kui_row(ui, .key = kui_key("tools"), .width = KUI_GROW, .gap = 10,
@@ -521,7 +521,7 @@ static void view(kui_ui *ui)
                 part_line(ui);
             char sz[24] = "";
             if (r->size_known)
-                format_size(r->size, sz, sizeof sz);
+                size_words(r->size, sz, sizeof sz);
             snprintf(text, sizeof text, "%s%s%s, %s, %s%s", r->name, r->version[0] ? " " : "",
                      r->version, r->size_known ? sz : "adding up...", r->path,
                      r->running ? ", open now" : "");

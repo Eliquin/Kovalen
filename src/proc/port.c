@@ -3,6 +3,9 @@
  */
 #include "proc/port.h"
 #include "proc/cred.h"
+#include "abi/accountservice.h"
+#include "test/ktest.h"
+#include "proc/process.h"     /* ACCOUNT_SVC_PEOPLE_* */
 #include "sched/poll.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -23,10 +26,142 @@ static void unpublish(struct port *port)
         kobject_put(&port->object);      /* the registry's reference */
 }
 
+/*
+ * K971: queued messages per account and per agent. A short table each
+ * (as pipe.c's): an account or agent with nothing queued has no entry;
+ * when more have messages waiting at once than the table holds, the next
+ * one's send is refused (-EAGAIN), never let through uncounted.
+ */
+#define PORT_QUEUERS 64
+struct queuer { uint32_t key; uint32_t count; };
+static struct queuer account_queued[PORT_QUEUERS], agent_queued[PORT_QUEUERS];
+static struct spinlock queued_lock = SPINLOCK_INIT("port queued");
+
+/* Is this sender counted? A person's account (or an agent of one). */
+static bool counted_sender(uint32_t uid)
+{
+    return uid >= ACCOUNT_SVC_PEOPLE_FIRST && uid <= ACCOUNT_SVC_PEOPLE_LAST;
+}
+
+/* queued_lock held: key's entry (or a free one for it), -1 if full. */
+static int queuer_slot(struct queuer *table, uint32_t key)
+{
+    int free_slot = -1;
+    for (int i = 0; i < PORT_QUEUERS; i++) {
+        if (table[i].count > 0 && table[i].key == key)
+            return i;
+        if (table[i].count == 0 && free_slot < 0)
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+        table[free_slot].key = key;
+    return free_slot;
+}
+
+/* queued_lock held: drop one reference to a program's count. */
+static void charge_put_locked(struct port_charge *program)
+{
+    KASSERT(program->refs > 0);
+    if (--program->refs == 0) {
+        KASSERT(program->queued == 0);
+        kfree(program);         /* safe under a spinlock, interrupts off */
+    }
+}
+
+/* `program` (or NULL for a sender that is no program of its own here)
+ * gets a reference for the message when the charge is taken. */
+static bool charge(uint32_t uid, uint32_t agent, struct port_charge *program)
+{
+    uint64_t flags = spin_lock_irqsave(&queued_lock);
+    int a = queuer_slot(account_queued, uid);
+    int g = agent != 0 ? queuer_slot(agent_queued, agent) : -1;
+    /* Within its reserve a program may pass a full account share; never
+     * past its own limit, and an agent never past its share. */
+    bool reserve = program != NULL && program->queued < PORT_QUEUED_RESERVE;
+    bool ok = a >= 0 && (account_queued[a].count < PORT_QUEUED_PER_ACCOUNT || reserve) &&
+              (program == NULL || program->queued < PORT_QUEUED_PER_PROCESS) &&
+              (agent == 0 || (g >= 0 && agent_queued[g].count < PORT_QUEUED_PER_AGENT));
+    if (ok) {
+        account_queued[a].count++;
+        if (agent != 0)
+            agent_queued[g].count++;
+        if (program != NULL) {
+            program->queued++;
+            program->refs++;
+        }
+    }
+    spin_unlock_irqrestore(&queued_lock, flags);
+    return ok;
+}
+
+static void uncharge(uint32_t uid, uint32_t agent, struct port_charge *program)
+{
+    uint64_t flags = spin_lock_irqsave(&queued_lock);
+    if (program != NULL) {
+        KASSERT(program->queued > 0);
+        program->queued--;
+        charge_put_locked(program);
+    }
+    int a = queuer_slot(account_queued, uid);
+    KASSERT(a >= 0 && account_queued[a].count > 0);
+    account_queued[a].count--;
+    if (agent != 0) {
+        int g = queuer_slot(agent_queued, agent);
+        KASSERT(g >= 0 && agent_queued[g].count > 0);
+        agent_queued[g].count--;
+    }
+    spin_unlock_irqrestore(&queued_lock, flags);
+}
+
+void port_charge_release(struct port_charge **holder)
+{
+    uint64_t flags = spin_lock_irqsave(&queued_lock);
+    struct port_charge *program = *holder;
+    *holder = NULL;
+    if (program != NULL)
+        charge_put_locked(program);
+    spin_unlock_irqrestore(&queued_lock, flags);
+}
+
+/* The program's count, made on its first counted send (NULL: no memory,
+ * the send is refused). The holder is the program's own field, written
+ * once; two of its threads racing keep one and free the other. */
+static struct port_charge *charge_of(struct port_charge **holder)
+{
+    struct port_charge *program = __atomic_load_n(holder, __ATOMIC_ACQUIRE);
+    if (program != NULL)
+        return program;
+    struct port_charge *made = kzalloc(sizeof *made);
+    if (made == NULL)
+        return NULL;
+    made->refs = 1;                     /* the program's own */
+    struct port_charge *expected = NULL;
+    if (__atomic_compare_exchange_n(holder, &expected, made, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+        return made;
+    kfree(made);
+    return expected;
+}
+
+uint32_t port_queued_by(uint32_t uid, uint32_t agent)
+{
+    uint32_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&queued_lock);
+    const struct queuer *table = agent != 0 ? agent_queued : account_queued;
+    uint32_t key = agent != 0 ? agent : uid;
+    for (int i = 0; i < PORT_QUEUERS; i++)
+        if (table[i].count > 0 && table[i].key == key)
+            count = table[i].count;
+    spin_unlock_irqrestore(&queued_lock, flags);
+    return count;
+}
+
 void port_message_free(struct port_message *message)
 {
     if (message->attached != NULL)
         kobject_put(message->attached);
+    if (message->charged)
+        uncharge(message->sender_uid, message->sender_agent, message->program);
     kfree(message);
 }
 
@@ -135,9 +270,32 @@ int port_send(struct port *port, const void *data, size_t size, int64_t sender_p
                         attached_rights);
 }
 
+static int send_common(struct port *port, const void *data, size_t size, int64_t sender_pid,
+                       uint32_t sender_uid, uint32_t sender_agent, struct kobject *attached,
+                       uint32_t attached_rights, struct port_charge **holder);
+
 int port_send_as(struct port *port, const void *data, size_t size, int64_t sender_pid,
                  uint32_t sender_uid, uint32_t sender_agent, struct kobject *attached,
                  uint32_t attached_rights)
+{
+    /* The sending program's own count, when the sender is the program
+     * running (SYS_PORT_SEND); a kernel caller naming a pid has none. */
+    struct process *me = process_current();
+    struct port_charge **holder = me != NULL && me->pid == sender_pid ? &me->port_charge : NULL;
+    return send_common(port, data, size, sender_pid, sender_uid, sender_agent, attached,
+                       attached_rights, holder);
+}
+
+int port_send_held(struct port *port, const void *data, size_t size, int64_t sender_pid,
+                   uint32_t sender_uid, uint32_t sender_agent, struct port_charge **holder)
+{
+    KASSERT(ktest_is_running());
+    return send_common(port, data, size, sender_pid, sender_uid, sender_agent, NULL, 0, holder);
+}
+
+static int send_common(struct port *port, const void *data, size_t size, int64_t sender_pid,
+                       uint32_t sender_uid, uint32_t sender_agent, struct kobject *attached,
+                       uint32_t attached_rights, struct port_charge **holder)
 {
     if (size > PORT_MESSAGE_MAX)
         return -EMSGSIZE;
@@ -153,7 +311,24 @@ int port_send_as(struct port *port, const void *data, size_t size, int64_t sende
     message->attached = NULL;
     message->attached_rights = attached_rights;
     message->size = (uint32_t)size;
+    message->charged = false;
+    message->program = NULL;
     memcpy(message->data, data, size);
+    /* Counted against the sender's account (and agent) while it waits
+     * (K971). Before the port's lock: a refused charge is undone below. */
+    if (sender_pid > 0 && counted_sender(sender_uid)) {
+        struct port_charge *program = holder != NULL ? charge_of(holder) : NULL;
+        if (holder != NULL && program == NULL) {
+            kfree(message);
+            return -ENOMEM;
+        }
+        if (!charge(sender_uid, sender_agent, program)) {
+            kfree(message);
+            return -EAGAIN;
+        }
+        message->charged = true;
+        message->program = program;
+    }
 
     uint64_t flags = spin_lock_irqsave(&port->lock);
     int result = 0;
@@ -175,8 +350,10 @@ int port_send_as(struct port *port, const void *data, size_t size, int64_t sende
     }
     spin_unlock_irqrestore(&port->lock, flags);
 
-    if (result != 0)
-        kfree(message);         /* attached stays with the caller */
+    if (result != 0) {
+        message->attached = NULL;       /* attached stays with the caller */
+        port_message_free(message);     /* (and its charge goes) */
+    }
     else
         poll_notify(&port->object);     /* a receiver may be in SYS_HANDLE_WAIT */
     return result;

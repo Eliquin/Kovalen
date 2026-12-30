@@ -53,6 +53,20 @@
  *    out again the poison must be intact, else someone wrote to memory
  *    after freeing it ("use after free").
  *  - Running off the end of a large block hits the next guard page.
+ *  - Running off the end of a SLAB block (K841): a slot is handed out
+ *    poisoned whole, and only the size asked for is the caller's, so the
+ *    bytes after it - up to the slot's end - must still be poison when
+ *    the block is freed, krealloc'd, ksize'd, checked (kheap_check) or
+ *    walked (kheap_check_consistency); damage there is an overflow,
+ *    reported with its byte. Free of cost: kfree poisons only the part
+ *    asked for instead of the whole slot. It misses an overflow that
+ *    writes the poison byte itself, and a block asked for at exactly its
+ *    class's size (4096 in a 4096 slot) has no tail: an overflow off it
+ *    lands in the next slot - caught by that slot's poison if it is free,
+ *    not if it is in use. Medium blocks (1025-8192 bytes) once had a
+ *    guard page behind them (before K838); the boot option `kheap_guard`
+ *    gives them one again, as large blocks - slower, for chasing an
+ *    overflow (kheap_set_medium_guard).
  *  - kheap_check_consistency() walks EVERYTHING: every slab, every free
  *    list, every poison byte, every large block against the registry.
  *
@@ -915,6 +929,10 @@ static enum kheap_status find_block(const void *ptr, struct block *b, const char
         *why = "the slot's recorded size is larger than the slot";
         return KHEAP_CORRUPT;
     }
+    if (poison_damage(s, (const uint8_t *)p, requested) >= 0) {
+        *why = "the bytes after the size asked for were written (buffer overflow)";
+        return KHEAP_CORRUPT;
+    }
     b->large = false;
     b->slab = s;
     b->index = index;
@@ -1069,6 +1087,19 @@ void kheap_refuse_medium_slabs_for_tests(bool refuse)
     __atomic_store_n(&medium_refused_for_tests, refuse, __ATOMIC_RELAXED);
 }
 
+/* `kheap_guard` (K841): medium sizes as large blocks, behind guard pages. */
+static bool medium_guarded;
+
+void kheap_set_medium_guard(bool on)
+{
+    __atomic_store_n(&medium_guarded, on, __ATOMIC_RELAXED);
+}
+
+bool kheap_medium_guard(void)
+{
+    return __atomic_load_n(&medium_guarded, __ATOMIC_RELAXED);
+}
+
 static void cache_refill(struct cpu_cache *c, int ci)
 {
     if (class_is_medium(ci) && __atomic_load_n(&medium_refused_for_tests, __ATOMIC_RELAXED))
@@ -1215,7 +1246,7 @@ static void *kmalloc_untracked(size_t size)
     }
 
     int ci = class_for_size(size);
-    if (ci < 0)
+    if (ci < 0 || (class_is_medium(ci) && __atomic_load_n(&medium_guarded, __ATOMIC_RELAXED)))
         return alloc_large(size);
 
     uint64_t flags;
@@ -1335,8 +1366,16 @@ static void free_small(void *ptr)
         panic("kfree(%p): %s", ptr, kheap_status_name(status));
     }
 
+    /* The tail after the size asked for is still the poison it was handed
+     * out with, or the block was overrun (K841). */
+    int overrun = poison_damage(s, ptr, requested);
+    if (overrun >= 0) {
+        spin_unlock_irqrestore(&c->lock, flags);
+        panic("kfree(%p): written past its end (buffer overflow): byte %d of a block of %u "
+              "bytes asked for, in a %u-byte slot", ptr, overrun, requested, s->slot_size);
+    }
     int ci = (int)s->class_index;
-    poison_slot(ptr, s->slot_size, 0);
+    poison_slot(ptr, requested, 0);         /* the tail is poison already */
     c->requested -= requested;
     if (c->count[ci] == cache_limit(ci)) {
         /* Full: half of it goes back to the slabs. */
@@ -1430,6 +1469,11 @@ void *krealloc(void *ptr, size_t new_size)
             h->requested = new_size;
             h->seal = large_seal(b.record->base, b.record->pages, new_size);
         } else {
+            /* Shrunk: the bytes given up become the tail, poisoned
+             * (K841). Grown: the tail was poison and stays so past
+             * new_size. */
+            if (new_size < b.requested)
+                memset((uint8_t *)ptr + new_size, POISON_BYTE, b.requested - new_size);
             /* (Swapped, not stored: a racing kfree of this block - a bug
              * of the caller - must still find a size, or none.) */
             requested_swap(b.slab, b.index, (uint16_t)new_size);
@@ -1513,7 +1557,7 @@ static void unlock_everything(uint32_t cpus, uint64_t flags)
     preempt_check_resched();
 }
 
-/* A recorded size no real block has (sizes are at most 1024): the
+/* A recorded size no real block has (sizes are at most 8192): the
  * consistency check marks the stashed slots it has seen with it. */
 #define SEEN_MARK 0xFFFF
 STATIC_ASSERT(LARGEST_CLASS < SEEN_MARK, "SEEN_MARK must not be a real size");
@@ -1591,6 +1635,10 @@ bool kheap_check_consistency(char *problem, size_t size)
             }
             if (r > s->slot_size)
                 FAIL("slab %p slot %u: recorded size %u is impossible", (void *)s, i, r);
+            int overrun = poison_damage(s, slot_address(s, i), r);
+            if (overrun >= 0)
+                FAIL("block %p was written past its end (byte %d of %u asked for)",
+                     (void *)slot_address(s, i), overrun, r);
             requested += r;
         }
     }

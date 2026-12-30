@@ -83,6 +83,7 @@
 #include "mm/reclaim.h"
 #include "mm/vmm.h"
 #include "mm/kheap.h"
+#include "arch/x86_64/mce.h"
 #include "session/session.h"
 #include "lib/errno.h"
 #include "lib/format.h"
@@ -475,6 +476,11 @@ static void step_kernel_heap(void)
 {
     kheap_init();
     klog_ok("Kernel heap (kmalloc) ready");
+    if (boot_cmdline_has("kheap_guard")) {
+        kheap_set_medium_guard(true);
+        klog_warn("Kernel heap: kheap_guard - blocks of 1-8 KiB get a guard page each "
+                  "(slower; for chasing an overflow)");
+    }
     klog_detail("Small objects share pages (slabs); big ones get whole pages");
 }
 
@@ -501,6 +507,11 @@ static void step_interrupt_controller_and_timer(void)
     spinlock_watchdog_configure(boot_cmdline_value(boot_info()->cmdline, "spinlock_timeout",
                                                    spin_limit, sizeof spin_limit)
                                 ? spin_limit : NULL);
+    /* Tickets or test-and-set (K864, sync/spinlock.h): before any other
+     * CPU starts. */
+    char spin_mode[16];
+    spinlock_mode_configure(boot_cmdline_value(boot_info()->cmdline, "spinlock", spin_mode,
+                                               sizeof spin_mode) ? spin_mode : NULL);
     boot_stage_clock_ready();           /* the stages so far get their times */
 }
 
@@ -510,6 +521,8 @@ static void step_user_mode(void)
      * protections against the kernel touching user memory by accident. */
     user_mode_init();
     klog_ok("User mode: system calls ready");
+    /* Machine checks reported instead of a silent reset (K873). */
+    mce_init_boot();
     /* The programs' FPU/vector registers (arch/x86_64/fpu.c). */
     char fpu[160];
     fpu_describe(fpu, sizeof fpu);

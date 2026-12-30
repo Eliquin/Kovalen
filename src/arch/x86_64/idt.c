@@ -38,6 +38,7 @@
 #include "lib/panic.h"
 #include "lib/elf_symbols.h"
 #include "lib/crash_report.h"
+#include "arch/x86_64/mce.h"
 
 /*
  * One IDT entry is 16 bytes. The handler address is split into three parts
@@ -447,6 +448,11 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
         break;
     case EXCEPTION_DOUBLE_FAULT:
         kprintf_unlocked("  (often caused by a stack overflow or a corrupted stack pointer)\n");
+        break;
+    case EXCEPTION_MACHINE_CHECK:
+        /* The processor's own error report (K873): MCG_STATUS and the
+         * banks, read only. */
+        mce_print_report();
         break;
     default:
         break;

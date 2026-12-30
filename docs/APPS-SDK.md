@@ -25,7 +25,12 @@ Version 1 is today's.
 14 December 2026 (1,717 entries), `v1.1.lock` what was added since
 (2,262 entries, 29 December 2026, audit 6), and `v1.2.lock` the headers
 `<kovalen.h>` also pulls into every program and the minor note (2,779
-entries, 29 December 2026, K889): every enum value and
+entries, 29 December 2026, K889), and `v1.3.lock` the clipboard's history
+(SYS_CLIPBOARD_HISTORY, abi/clipboard.h), STATS_SUBJECT, PROCESS_PROGRAM_KEY
+(K814), the pinned ARP entries' calls and structure (K807), the hidden
+command line's flag PROCESS_DETAIL_COMMAND_HIDDEN (K965) and the private
+create FILE_PRIVATE with FILE_OPEN_FLAGS_ALL (K1013): 86 entries, 29-30
+December 2026, merged from five branches (Helium-850): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
@@ -69,7 +74,7 @@ locked, since a number is never reused.
 
 **The minor number (K889).** Additions are frozen as `v1.1`, `v1.2` ...,
 and `KOVALEN_NOTE_ABI_MINOR` in `src/abi/program.h` is the newest of them
-this kernel runs (2 now). Every program carries the one its start files
+this kernel runs (3 now). Every program carries the one its start files
 were built with in a second note beside the mark (`KOVALEN_NOTE_MINOR`;
 crt0 and Kovalen's musl crt1 write it, so C, Lua, Rust and C# apps all
 get it by being rebuilt). The loader refuses a program of the newest

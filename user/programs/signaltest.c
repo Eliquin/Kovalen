@@ -44,6 +44,15 @@
  *   reaporder N N rounds of: SIGCHLD blocked, start a child, wait for it,
  *               unblock - its SIGCHLD must come right then (K280); exit
  *               code = the rounds where it did not
+ *   fghand      run as the screen's foreground (SPAWN_FOREGROUND): a
+ *               child of it may not hand the foreground on (only the
+ *               holder does; audit 7, K964), the holder itself may, and
+ *               takes it back; exit code = failed checks
+ *   fgchild     fghand's child: try to hand the foreground to a child of
+ *               its own; exit 0 if refused (-EPERM)
+ *   suspendother PID  outside the foreground and not PID's ancestor:
+ *               SCHED_SUSPEND of PID is refused as SIGNAL_SEND would be
+ *               (audit 7, K970); exit 0 if so
  */
 #include "kovalen.h"
 
@@ -921,6 +930,50 @@ static int reap_order(const char *rounds_text)
 static int helper(int argc, char **argv)
 {
     const char *mode = argv[1];
+    if (strcmp(mode, "fgchild") == 0) {
+        static const char *const sleeper[] = { "spin", "sleep" };
+        int64_t g = spawn("spin", sleeper, 2);
+        if (g < 0)
+            return 2;
+        int64_t r = syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)g, 0);
+        int ignored = 0;
+        kill(g);
+        wait_child(g, &ignored);
+        return r == -EPERM ? 0 : 1;
+    }
+    if (strcmp(mode, "fghand") == 0) {
+        int wrong = 0;
+        static const char *const child[] = { "signaltest", "fgchild" };
+        int64_t c = spawn("signaltest", child, 2);
+        int code = -1;
+        if (c < 0 || wait_child(c, &code) < 0 || code != 0) {
+            printf("signaltest fghand: a child handed the foreground on (%d)\n", code);
+            wrong++;
+        }
+        static const char *const sleeper[] = { "spin", "sleep" };
+        int64_t g = spawn("spin", sleeper, 2);
+        if (g < 0)
+            return wrong + 1;
+        if (syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)g, 0) != 0) {
+            printf("signaltest fghand: the holder couldn't hand it on\n");
+            wrong++;
+        }
+        if (syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)getpid(), 0) != 0) {
+            printf("signaltest fghand: couldn't take it back\n");
+            wrong++;
+        }
+        kill(g);
+        wait_child(g, &code);
+        return wrong;
+    }
+    if (strcmp(mode, "suspendother") == 0 && argc > 2) {
+        int64_t pid = 0;
+        parse_int(argv[2], &pid);
+        int64_t r = syscall3(SYS_SCHED, SCHED_SUSPEND, (uint64_t)pid, 0);
+        if (r == 0)
+            syscall3(SYS_SCHED, SCHED_RESUME, (uint64_t)pid, 0);
+        return r == -EPERM ? 0 : 1;
+    }
     if (strcmp(mode, "killme") == 0) {
         struct signal_action a = {
             .handler = (uint64_t)(uintptr_t)counting_handler,

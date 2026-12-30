@@ -1,0 +1,182 @@
+# KCalculator
+
+KCalculator (`/bin/kcalc`, Applications > KCalculator) is Kovalen's
+scientific calculator. It lives beside the Calculator (`/bin/calc`),
+which stays as it is: the owner's plan (29 December 2026) is to make
+KCalculator the default calculator later (K950). It has two views,
+switched by the drop-down in its header:
+
+- **Basic**: the Calculator, cloned: the same keys, memory row, history
+  and exact decimal engine (user/programs/calc/engine.c and number.c are
+  compiled in, not copied), in KCalculator's window.
+- **Scientific**: an expression calculator with 256-bit numbers (LibBF),
+  complex numbers, physical constants, unit conversions, statistics,
+  integrals, derivatives, limits, sums, products and an equation solver.
+
+The view, the angle unit, complex results, the number format, the word
+size, the History panel's state and the variables X, Y, M and Ans are
+kept in the `kcalc` settings (Settings' store, docs/SETTINGS.md) and come
+back at the next start. The expression and the history are not kept
+(K946).
+
+## The look
+
+The design is the owner's (the approved mockup, 29 December 2026), in
+Kovalen's style, not the reference picture's:
+
+- The header: the view drop-down where the mockup shows "Scientific",
+  the History button (a clock) and the menu (⋯).
+- The display: chips for SHIFT, hyp, the angle unit, CPLX, the number
+  format, the display form, M and STAT; the expression with its caret;
+  the result right-aligned in a large font, with "=" or "≈" (≈ for a
+  numerical answer: ∫, d/dx, lim, SOLVE). An error shows its title at the
+  bottom right and the reason, in words, above it. The (i) button opens
+  the result at 40 digits, as a fraction when it is one, and the error
+  estimate of a numerical answer.
+- SHIFT follows the person's accent colour (Settings > Appearance): accent
+  text when off, filled accent when on, and it changes at once with the
+  accent. AC and backspace use the theme's warning colour; X, XY,M, MR and
+  x→M accent text. A key's second meaning is written small above it; the
+  base conversions (→BIN, →OCT, →DEC, →HEX) are small pills. The confirm
+  key is "=", filled with the accent.
+- Two window shapes, by width: **portrait** (the keys only; History opens
+  as a dialog) and **landscape** from 760 pixels wide (the scientific keys
+  and the number pad side by side, the History panel beside them; the
+  clock button hides or shows the panel).
+- Dark, light and high contrast themes, like every kui app. In the light
+  theme the function keys keep the Calculator's palette.
+
+## The keys (Scientific)
+
+Each key has a second meaning on SHIFT; its tooltip and its name in the
+meaning tree say both ("sin (Shift: sin⁻¹)").
+
+| Key | SHIFT | Key | SHIFT |
+|---|---|---|---|
+| DRG (angle marks ° ′ ″ ʳ ᵍ) | →DRG (convert the result) | x⇔E (FSE: number format) | FSE |
+| MTRX | - (K947) | Σ (sum) | Π (product) |
+| ∫dx | d/dx | SOLVE | TABLE (K948) |
+| π | hyp | sin cos tan | sin⁻¹ cos⁻¹ tan⁻¹ |
+| i | ∠ (polar r∠θ) | e | logₓy |
+| x⁻¹ | lim | x² | x³ |
+| √x | ³√x | xʸ | ˣ√y |
+| log₁₀ | 10ˣ | ln | eˣ |
+| D°M′S | STAT | a b/c | d/c |
+| X | Y | XY,M (store) | HISTORY |
+| MR | M+ | x→M | M− |
+| 7 8 9 | CPLX, ∞, recurring | ( ) | %, mod |
+| 4 5 6 | n!, nCr, nPr | × ÷ | →BIN, →OCT |
+| 1 2 3 | CNST, CONV, abs | + − | →DEC, →HEX |
+| 0 . +/− | OTHER, Ran#, Ans | EXP | EXP SI |
+| = | comparisons =, <, > | | |
+
+**MENU** (and ⋯): the angle unit (degrees, radians, grads), complex
+results on or off, the number format, the word size of the base forms (8,
+16, 32 or 64 bits), Copy, Paste, Clear variables, Clear history, About.
+**OTHER**: Re, Im, arg, conj, abs, sign, floor, ceil, round, int, frac,
+gcd, lcm, the comma and the polar form. **CNST**: 31 constants (below).
+**CONV**: unit conversions in groups (length, area, volume, mass, speed,
+pressure, energy, power, temperature). **STAT**: a list of x values or x,
+y pairs (up to 200): n, mean, Σx, Σx², sample and population deviations,
+min, max, and for pairs Σxy, the line y = a + bx and the correlation r;
+a statistic pressed goes into the expression as its value.
+
+## The keyboard
+
+Typed by character, so every keyboard layout works. Scientific: digits,
+`.` and `,` (the point), `+ - * / ^ ( )`, `%`, `!`, `=` or Enter (equals),
+`p` π, `e`, `i`, `s` sin, `c` cos, `t` tan, `l` ln, `g` log, `r` √, `x`
+X, `y` Y, `m` MR, `E` EXP, `n` +/−, `a` Ans; Backspace, Esc or Delete
+(AC), the arrows (move the caret), F2 (SHIFT), F9 (+/−). Basic: as the
+Calculator. In both: Ctrl+C copies the result (plain text, as many
+digits as shown), Ctrl+V pastes an expression or a number, Ctrl+H shows
+the history, Ctrl+Shift+Delete clears it.
+
+## The engine and its precision
+
+`user/musl/kcalc`: `expr.c` (the tokens and the editor, and reading
+plain text), `eval.c` (our own parser: precedence, implied
+multiplication "2π", prefix √, postfix ! % ² ° and SI prefixes; a tree of
+at most 512 nodes and 64 levels), `kcmath.c` (complex numbers on LibBF:
+every function with its branch cuts as in C99's `<complex.h>`),
+`calculus.c` (∫ by tanh-sinh quadrature, d/dx by Richardson-extrapolated
+central differences, lim by extrapolation from both sides, SOLVE by
+Illinois regula falsi with a bracket search and Newton as a fallback),
+`numfmt.c` (the display forms) and `consts.c`.
+
+- Numbers carry **256 bits** (about 77 decimal digits) and a 32-bit guard,
+  and are shown with up to 20 significant digits (the (i) flyout: 40).
+  Results are rounded once, when shown, so 0.1 + 0.2 shows 0.3, and 1/3 ×
+  3 shows 1.
+- Limits: |x| < 1E10000 (beyond that: "Overflow"), n! up to 3248!, an
+  expression of 240 keys and 1024 bytes of text, and 400 000 steps of work
+  per evaluation (∫ Σ Π lim SOLVE count each function value; a longer run
+  is refused as "Too long", never left hanging).
+- Every refusal says why, in words: syntax (with the caret at the place),
+  maths error, division by zero, overflow, not real (with CPLX off),
+  wrong argument, memory, too deep, too long, no root, not built yet.
+- ∫, d/dx, lim and SOLVE are numerical: the result shows ≈ and the (i)
+  flyout gives the estimated error. ∫ takes infinite limits and
+  end-point singularities (∫₀¹ 1/√x = 2); a non-integrable singularity is
+  refused.
+- Display forms: decimal (Normal, Fixed, Scientific, Engineering;
+  grouped digits), the exponent form, D°M′S, a b/c and d/c (denominators
+  up to 10⁹), recurring decimals (0.1(6), 0.(142857)), the bases 2, 8, 10
+  and 16 in the chosen word size (two's complement), and polar r∠θ.
+- STAT works in double precision (about 15 digits; the statistics dialog
+  says so) with Welford's method, so data far from zero lose nothing to
+  cancellation (K941).
+- Constants: CODATA 2022 (NIST, https://physics.nist.gov/cuu/Constants/):
+  the exact SI ones (c, h, ħ, e, k, NA, R, F, σ ...) and the measured ones
+  with their standard uncertainty shown beside them in the CNST list.
+
+## For agents (docs/AI.md 3.1)
+
+Every key is a named control: `window > main > calculator > body >
+scientific > row R > key K` and `... > pad > row R > key K`, named by
+what it does now ("sine", or "inverse sine" while SHIFT is on); the
+display's name is the expression and the result, or the error and its
+reason, in words. An agent presses keys with `kui_act` or types text, and
+reads the honest state from the meaning tree: the angle unit, complex
+results and the format are chips with names. Nothing KCalculator does is
+destructive beyond its own history and variables, which the person clears
+from the menu.
+
+## Tests
+
+- `kcalc --selftest` (user/musl/kcalc/selftest.c): the Scientific machine
+  key by key and the whole window headless, both views, pressed as a
+  person and as an agent, the pop-ups, and 20 reference pictures (Basic
+  and Scientific; dark, light and high contrast; portrait and landscape;
+  SHIFT on; the error, the constants, the menu, the number format, OTHER,
+  the variables, STAT and the info flyout). The KTEST
+  `kcalculator_passes_its_selftest` runs it on Kovalen
+  (src/proc/kcalc_test.c); `make host-tests` runs it on the build machine
+  under ASan and UBSan (tests/host/kcalc_test.c), with the same hashes.
+- tests/host/kcalc_engine_test.c: known values, precedence, implied
+  multiplication, domain errors, overflow, complex branches, angles, the
+  display forms, the CODATA values, the calculus and the plain text read
+  back to the same tokens.
+- tools/fuzz/kcalc: the reader, the editor, the evaluator and the
+  formatter with hostile text and key sequences (`make fuzz-kcalc`;
+  `fuzz-kcalc-quick` is part of `make test`).
+
+## LibBF
+
+KCalculator's numbers are **LibBF** by Fabrice Bellard
+(https://bellard.org/libbf/), version 2025-06-03, under the MIT licence:
+"Copyright (c) 2017-2021 Fabrice Bellard". It is fetched at build time by
+`tools/fetch_libbf.sh` and checked by SHA-256 (PLAN.md section 7); its
+source is never committed. Two memory leaks the fuzzer found in it (a
+decimal number whose exponent overflows; a power with a fractional binary
+part, 9^0.5) are fixed by tools/libbf/0001-memory-leaks.patch, applied
+when the tarball is unpacked, and offered upstream (K940). Its licence text is in the shipped licences
+(tools/make_licenses.sh). LibBF has one maintainer and rare releases, with
+no security advisories (K940); it reads no outside data here (the
+expression parser is ours), only does arithmetic on numbers that our
+parser made.
+
+## What it doesn't do yet
+
+Matrices (MTRX, K947), the TABLE of values (K948), a history kept across
+restarts (K946), Basic and Scientific sharing one history (K945).

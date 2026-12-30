@@ -581,6 +581,72 @@ static int64_t sys_clipboard_clear(uint64_t expected, uint64_t a2, uint64_t a3, 
     return clipboard_clear(expected);
 }
 
+/* SYS_CLIPBOARD_HISTORY (abi/clipboard.h "THE HISTORY"): the person's
+ * own items only. Agents never get here (the agent gate refuses the call
+ * by default). Unused arguments must be 0. */
+static int64_t sys_clipboard_history(uint64_t op, uint64_t a, uint64_t b, uint64_t a4,
+                                     uint64_t a5)
+{
+    if (a4 != 0 || a5 != 0 || op >= CLIPBOARD_HISTORY_OP_COUNT)
+        return -EINVAL;
+    struct process *me = self();
+    uint32_t uid = process_cred(me).uid;
+    if (!clipboard_may_use(uid))
+        return -EPERM;
+    switch (op) {
+    case CLIPBOARD_HISTORY_CONFIG_GET: {
+        if (b != 0)
+            return -EINVAL;
+        struct clipboard_history_config c;
+        clipboard_history_config_get(&c, uid);
+        return copy_to_user((void *)a, &c, sizeof c) < 0 ? -EFAULT : 0;
+    }
+    case CLIPBOARD_HISTORY_CONFIG_SET: {
+        if (b != 0)
+            return -EINVAL;
+        struct clipboard_history_config c;
+        if (copy_from_user(&c, (const void *)a, sizeof c) < 0)
+            return -EFAULT;
+        return clipboard_history_config_set(&c, uid);
+    }
+    case CLIPBOARD_HISTORY_LIST: {
+        size_t max = b > CLIPBOARD_HISTORY_MAX + CLIPBOARD_HISTORY_PINS_MAX + 1
+                         ? CLIPBOARD_HISTORY_MAX + CLIPBOARD_HISTORY_PINS_MAX + 1
+                         : (size_t)b;
+        if (max > 0 && !user_range_ok(a, max * sizeof(struct clipboard_history_entry)))
+            return -EFAULT;
+        struct clipboard_history_entry *list = NULL;
+        if (max > 0) {
+            list = kmalloc(max * sizeof *list);
+            if (list == NULL)
+                return -ENOMEM;
+        }
+        int64_t n = clipboard_history_list(list, max, uid);
+        size_t copy = (size_t)n < max ? (size_t)n : max;
+        if (copy > 0 && copy_to_user((void *)a, list, copy * sizeof *list) < 0)
+            n = -EFAULT;
+        kfree(list);
+        return n;
+    }
+    case CLIPBOARD_HISTORY_RESTORE:
+        if (b != 0)
+            return -EINVAL;
+        return clipboard_history_restore(a, me->pid, uid);
+    case CLIPBOARD_HISTORY_PIN:
+        if (b > 1)
+            return -EINVAL;
+        return clipboard_history_pin(a, b != 0, uid);
+    case CLIPBOARD_HISTORY_DELETE:
+        if (b != 0)
+            return -EINVAL;
+        return clipboard_history_delete(a, uid);
+    default:                            /* CLIPBOARD_HISTORY_CLEAR */
+        if (a > 1 || b != 0)
+            return -EINVAL;
+        return clipboard_history_clear(uid, a != 0);
+    }
+}
+
 /* --------------------------------------------------------------- memory -- */
 
 static int64_t sys_memory_map(uint64_t bytes, uint64_t a2, uint64_t a3,
@@ -757,15 +823,30 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
     return err;
 }
 
-/* Tests only (K889): the next receive by a program named "abiprobe" that
+/* Tests only (K889): the next receive by a program of the chosen name
+ * ("abiprobe", or another for port_test_fail_attached_info_copy_for) that
  * installs an attached handle fails the info copy after the install, as a
- * second thread unmapping `info_out` would make it. */
+ * second thread unmapping `info_out` would make it. The name is set only
+ * while the flag is clear, before the program starts. */
 static bool fail_attached_info_copy;
+static char fail_attached_program[PROGRAM_NAME_MAX] = "abiprobe";
+
+void port_test_fail_attached_info_copy_for(const char *program, bool fail)
+{
+    KASSERT(ktest_is_running());
+    if (fail)
+        strlcpy(fail_attached_program, program, sizeof fail_attached_program);
+    __atomic_store_n(&fail_attached_info_copy, fail, __ATOMIC_RELEASE);
+}
 
 void port_test_fail_attached_info_copy(bool fail)
 {
-    KASSERT(ktest_is_running());
-    __atomic_store_n(&fail_attached_info_copy, fail, __ATOMIC_RELEASE);
+    port_test_fail_attached_info_copy_for("abiprobe", fail);
+}
+
+bool port_test_fail_attached_info_copy_pending(void)
+{
+    return __atomic_load_n(&fail_attached_info_copy, __ATOMIC_ACQUIRE);
 }
 
 /* SYS_PORT_RECEIVE and SYS_PORT_RECEIVE_WHO: `who` picks the info struct
@@ -839,6 +920,7 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
      * a revocation (K889 review): its closing scans the table under
      * agent_map_lock, so a grant taken back after the check finds the
      * handle installed and closes it. */
+    int64_t result = message->size;
     bool agent = message->attached != NULL && me->cred.agent != 0;
     if (agent) {
         mutex_lock(&me->agent_map_lock);
@@ -857,7 +939,8 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
                                       message->attached_rights, &generation);
         if (h >= 0) {
             info.handle = h;
-            bool fail = strcmp(me->name, "abiprobe") == 0 &&
+            bool fail = __atomic_load_n(&fail_attached_info_copy, __ATOMIC_ACQUIRE) &&
+                        strcmp(me->name, fail_attached_program) == 0 &&
                         __atomic_exchange_n(&fail_attached_info_copy, false, __ATOMIC_ACQ_REL);
             if (fail || copy_to_user((void *)info_out, &info, info_size) < 0) {
                 /* The program can't be told its handle (another thread
@@ -873,18 +956,18 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
                  * program closed and got filled again, even with the same
                  * object, is its own now (review of K889). */
                 handle_close_installed(&me->handles, h, message->attached, generation);
-                port_message_free(message);
-                kobject_put(object);
-                return -EFAULT;
+                result = -EFAULT;
             }
         }
     }
+    /* One way out, so the agent's map lock is always given back (audit 7,
+     * K960: this path once returned with it held - the agent's next open
+     * panicked on the recursive lock and every revocation hung). */
     if (agent)
         mutex_unlock(&me->agent_map_lock);
-    int64_t size = message->size;
     port_message_free(message);
     kobject_put(object);
-    return size;
+    return result;
 }
 
 static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capacity,
@@ -997,6 +1080,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CAMERA]          = sys_camera,          /* proc/syscall_camera.c */
     [SYS_PORT_RECEIVE_WHO] = sys_port_receive_who,
     [SYS_FILE_BENEATH]    = sys_file_beneath,    /* proc/syscall_file.c */
+    [SYS_CLIPBOARD_HISTORY] = sys_clipboard_history,
 };
 
 /*

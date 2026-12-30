@@ -81,10 +81,10 @@ read are done and its findings have verdicts.
 - [x] 3. src/arch
 - [x] 4. src/boot, src/kernel.c
 - [x] 5. src/lib
-- [ ] 6. src/abi
-- [ ] 7. src/proc
-- [ ] 8. src/security, src/session
-- [ ] 9. src/block, src/fs
+- [x] 6. src/abi
+- [x] 7. src/proc
+- [x] 8. src/security, src/session
+- [x] 9. src/block, src/fs
 - [ ] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
 - [ ] 11. src/net
 - [ ] 12. src/input
@@ -96,7 +96,41 @@ read are done and its findings have verdicts.
 
 ## Verdicts by folder
 
-(filled in as each folder is finished)
+(filled in as each folder is finished; folders 1-5 are in BUGS_AND_RISKS.md
+and PLAN.md's K-rows of their audits)
+
+- **6. src/abi** (29 December 2026, K888/K889): four fresh reviews, round 1
+  fixed and reviewed again (agents' hard links, a file parked in a port
+  past a revocation, hidden home names in FAT listings, a terminal's lost
+  keys, ops and flags cut to 32 bits, the app interface checker's gaps);
+  the rest in K888's open items. FUNCTIONAL BUT INCOMPLETE: the contract
+  is frozen and checked (v1.lock .. v1.3.lock, abiprobe, old binaries).
+- **7. src/proc** (29 December 2026, K960-K979; BUGS_AND_RISKS.md section
+  7): four fresh reviews, 39 claims (23 once duplicates are merged), all
+  checked against the code: 15 confirmed and fixed with tests (one
+  critical: an agent could panic the machine and wedge every revocation
+  through a leaked lock, K960), 5 true and written down as debt (K975,
+  K976 and the maturity rows K977-K979), 3 true but harmless or intended,
+  none wrong. FUNCTIONAL BUT INCOMPLETE: sound for a desktop; servers and a
+  POSIX shell need K977-K979.
+- **8. src/security, src/session** (30 December 2026, K980-K999;
+  BUGS_AND_RISKS.md section 8): four fresh reviews, 50 claims (33 once
+  duplicates are merged), all checked against the code: 17 confirmed and
+  fixed with tests (one high: an agent's programs resumed each other
+  through SCHED_RESUME, so the person's pause and stop key did not hold,
+  K980), 1 already fixed (K960), 10 true and written down as debt
+  (K995-K999, with the server's needs), 4 true but harmless, 1 wrong.
+  FUNCTIONAL BUT INCOMPLETE: sound for one person's desktop; shared
+  machines and servers need K995 and K997.
+- **9. src/block, src/fs** (30 December 2026, K1000-K1019; BUGS_AND_RISKS.md
+  section 9): four fresh reviews, 41 claims (39 once duplicates are merged),
+  all checked against the code: 22 confirmed and fixed with tests (two
+  high: a journal replay or an inode's attributes overflowing the heap
+  from a hostile stick, K1000/K1001; one high denial of service: the
+  machine-wide 256-entry write-access table, K1004), 18 true and written
+  down as debt (K1016-K1019, the maturity rows), 1 true but not reachable
+  (K1016 d), none wrong. FUNCTIONAL BUT INCOMPLETE: safe on hostile disks
+  and power cuts; speed and server features are K1017-K1019.
 
 ## Cross-cutting weaknesses
 

@@ -10,7 +10,8 @@
  *   mm.pmm      one page, a zeroed page, runs of 8-256 pages, and the
  *               worst case of a run search in fragmented memory (it runs
  *               with interrupts off: its latency is the interrupt latency
- *               it causes).
+ *               it causes); the same for an aligned 8-page run (the
+ *               heap's medium slabs, K842).
  *   mm.kheap    every slab class, the large blocks kept for reuse and the
  *               ones that are not, a burst that makes and frees slabs,
  *               krealloc growing a buffer.
@@ -63,6 +64,16 @@ static void pmm_run(void *arg, uint64_t n)
     }
 }
 
+static void pmm_aligned(void *arg, uint64_t n)
+{
+    size_t pages = (size_t)(uintptr_t)arg;
+    for (uint64_t i = 0; i < n; i++) {
+        phys_addr_t p = pmm_alloc_pages_aligned(pages);
+        if (p != PHYS_NULL)
+            pmm_free_pages(p, pages);
+    }
+}
+
 /* Fragment FRAG_PAGES pages of memory: take them one by one, give back
  * every other one. The run searches then meet thousands of single holes
  * before memory where a run fits. */
@@ -109,6 +120,53 @@ KBENCH(mm_pmm)
             kbench_record(kb, took);
         }
         kbench_latency_end(kb, "run_256_search_fragmented");
+        /* The heap's medium slabs (K838): 8 pages at a multiple of 32 KiB,
+         * one search at a time with interrupts off (K842). */
+        kbench_time(kb, "alloc_free_aligned_8_fragmented", pmm_aligned, (void *)(uintptr_t)8);
+        kbench_latency_begin(kb);
+        for (int i = 0; i < 2000; i++) {
+            uint64_t start = kbench_now_ns();
+            phys_addr_t p = pmm_alloc_pages_aligned(8);
+            uint64_t took = kbench_now_ns() - start;
+            if (p == PHYS_NULL) {
+                kbench_fail(kb, "an aligned 8-page run was refused");
+                break;
+            }
+            pmm_free_pages(p, 8);
+            kbench_record(kb, took);
+        }
+        kbench_latency_end(kb, "aligned_8_search_fragmented");
+        /* The heap calls the aligned search with interrupts already off
+         * (its cache lock), so for it a whole search is one stretch with
+         * interrupts off, however often pmm_lock is let go. Its worst case
+         * is a search that finds nothing: here over the bitmap of a 16 GiB
+         * machine (the Legion's size) with every other page used, so no
+         * word has an aligned 8-page field. */
+        {
+            const uint64_t words = (16ull << 30) / PAGE_SIZE / 64;
+            uint64_t *map = kmalloc(words * sizeof *map);
+            if (map == NULL)
+                kbench_fail(kb, "no memory for the 16 GiB bitmap");
+            else {
+                for (uint64_t w = 0; w < words; w++)
+                    map[w] = 0x5555555555555555ull;
+                kbench_latency_begin(kb);
+                for (int i = 0; i < 50; i++) {
+                    uint64_t hints[2] = { 0, 0 };
+                    uint64_t start = kbench_now_ns();
+                    uint64_t found = pmm_aligned_search_for_tests(
+                        map, words, (0x100000000ull / PAGE_SIZE / 64), hints, 8, 256);
+                    uint64_t took = kbench_now_ns() - start;
+                    if (found != UINT64_MAX) {
+                        kbench_fail(kb, "the full bitmap had an aligned run");
+                        break;
+                    }
+                    kbench_record(kb, took);
+                }
+                kbench_latency_end(kb, "aligned_8_search_miss_16gib");
+                kfree(map);
+            }
+        }
         /* Single pages, one by one, while the holes fill: the hint and
          * the word scan. */
         kbench_latency_begin(kb);

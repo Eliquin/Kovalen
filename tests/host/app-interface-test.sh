@@ -92,8 +92,12 @@ grep -q '(-1300 - (int)(signal))' "$WORK/src/abi/signal.h" || fail "test setup: 
 expect fail "a one-argument macro changed" EXIT_SIGNALED
 
 fresh
-sed -i '141s/^    int64_t  modified; /    uint64_t modified; /' "$WORK/src/abi/file.h"
-sed -n 141p "$WORK/src/abi/file.h" | grep -q 'uint64_t modified;' || fail "test setup: file_info.modified not found"
+# struct file_info's own field: the first "int64_t  modified;" with its
+# comment (found by text, not line number: additions above it move it).
+line=$(grep -n '^    int64_t  modified;  *\/\* seconds since 1970' "$WORK/src/abi/file.h" | head -1 | cut -d: -f1)
+[ -n "$line" ] || fail "test setup: file_info.modified not found"
+sed -i "${line}s/^    int64_t  modified; /    uint64_t modified; /" "$WORK/src/abi/file.h"
+sed -n "${line}p" "$WORK/src/abi/file.h" | grep -q 'uint64_t modified;' || fail "test setup: file_info.modified not found"
 expect fail "a field's type changed (same size)" "type(struct file_info, modified)"
 
 # An addition no lock holds: fine while it is made, refused for a release,
@@ -104,14 +108,18 @@ expect pass "an addition not yet frozen"
 rc=0; out=$(cd "$WORK" && python3 tools/app_interface.py check --release 2>&1) || rc=$?
 [ $rc -ne 0 ] || fail "an unfrozen addition passed a release check"
 grep -qF SOCKET_LATER_ADDITION <<<"$out" || fail "the release check didn't name the addition ($out)"
+# (today's minor number read from program.h: the next lock is one above)
+minor=$(sed -n 's/^#define KOVALEN_NOTE_ABI_MINOR  \([0-9]*\)u.*/\1/p' "$WORK/src/abi/program.h")
+[ -n "$minor" ] || fail "test setup: KOVALEN_NOTE_ABI_MINOR not found"
+next=$((minor + 1))
 (cd "$WORK" && python3 tools/app_interface.py freeze-additions >/dev/null)
-ls "$WORK/src/abi/interface/" | grep -q '^v1\.3\.lock$' || fail "freeze-additions didn't write v1.3.lock"
-# K889: the new lock is v1.3, so the kernel's minor number must follow.
+ls "$WORK/src/abi/interface/" | grep -q "^v1\.$next\.lock\$" || fail "freeze-additions didn't write v1.$next.lock"
+# K889: the new lock is v1.$next, so the kernel's minor number must follow.
 rc=0; out=$(cd "$WORK" && python3 tools/app_interface.py check --release 2>&1) || rc=$?
 [ $rc -ne 0 ] || fail "a new lock passed with KOVALEN_NOTE_ABI_MINOR left behind"
 grep -qF KOVALEN_NOTE_ABI_MINOR <<<"$out" || fail "the check didn't name KOVALEN_NOTE_ABI_MINOR ($out)"
-sed -i 's/^#define KOVALEN_NOTE_ABI_MINOR  2u/#define KOVALEN_NOTE_ABI_MINOR  3u/' "$WORK/src/abi/program.h"
-grep -q 'KOVALEN_NOTE_ABI_MINOR  3u' "$WORK/src/abi/program.h" || fail "test setup: KOVALEN_NOTE_ABI_MINOR not found"
+sed -i "s/^#define KOVALEN_NOTE_ABI_MINOR  ${minor}u/#define KOVALEN_NOTE_ABI_MINOR  ${next}u/" "$WORK/src/abi/program.h"
+grep -q "KOVALEN_NOTE_ABI_MINOR  ${next}u" "$WORK/src/abi/program.h" || fail "test setup: KOVALEN_NOTE_ABI_MINOR not found"
 rc=0; (cd "$WORK" && python3 tools/app_interface.py check --release >/dev/null 2>&1) || rc=$?
 [ $rc -eq 0 ] || fail "the release check failed after freezing"
 sed -i 's/^#define SOCKET_LATER_ADDITION 7u/#define SOCKET_LATER_ADDITION 8u/' "$WORK/src/abi/socket.h"
@@ -123,7 +131,7 @@ sed -i 's/^#define DISK_ALIGN /#define DISK_ALIGN 4096 \/\/ /' "$WORK/src/abi/di
 grep -q '^#define DISK_ALIGN 4096' "$WORK/src/abi/disk.h" || fail "test setup: DISK_ALIGN not found"
 expect fail "a number in a header kovalen.h pulls in changed" DISK_ALIGN
 fresh
-sed -i 's/^#define KOVALEN_NOTE_ABI_MINOR  2u/#define KOVALEN_NOTE_ABI_MINOR  1u/' "$WORK/src/abi/program.h"
+sed -i "s/^#define KOVALEN_NOTE_ABI_MINOR  ${minor}u/#define KOVALEN_NOTE_ABI_MINOR  $((minor - 1))u/" "$WORK/src/abi/program.h"
 expect fail "the minor number below the newest lock" KOVALEN_NOTE_ABI_MINOR
 # hwinfo's answers grow by appending (abi/hwinfo.h): a size may grow; a
 # field may not move.

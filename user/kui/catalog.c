@@ -26,7 +26,7 @@
 #define MARKS  "none check dot chevron-down chevron-right cross ring arc chevron-up " \
                "search eye grip chevron-left calendar halo plus clock cut copy paste rename trash " \
                "open list archive path properties shortcut desktop star grid sort refresh undo " \
-               "new apps gear terminal folder file"
+               "new apps gear terminal folder file transfers"
 #define FONTS  "caption body strong subtitle title display mono"
 #define STATES "hot pressed focused disabled checked warning danger over empty away " \
                "today outside marked weekend"
@@ -461,9 +461,9 @@ static const struct kui_cat_element elements[] = {
       "one part of a segmented control"),
     E("spinner", KUI_SPINNER, KUI_CAT_EMPTY, CTL | FILE_, "busy", NULL, NULL,
       ID | SIZE | STYLED | B(TEMPLATE) | CLOOK | B(VALUE), 0, "busy: a turning arc"),
-    E("field", KUI_FIELD, KUI_CAT_LABEL, CTL | INP | FILE_, "textbox", "plain search",
+    E("field", KUI_FIELD, KUI_CAT_LABEL, CTL | INP | FILE_, "textbox", "plain search bare",
       "each edit: the new text", CTRL | B(TEXT) | B(VARIANT) | B(PLACEHOLDER) | B(MAX_LENGTH),
-      ST_TEXT, "a one-line text box (search: a magnifier, Esc clears)"),
+      ST_TEXT, "a one-line text box (search: a magnifier, Esc clears; bare: no face or edge)"),
     E("password", KUI_PASSWORD, KUI_CAT_LABEL, CTL | INP | FILE_, "password", NULL,
       "each edit: the new text", ID | SIZE | B(MSG) | B(TEXT) | B(PLACEHOLDER) | B(MAX_LENGTH),
       ST_TEXT, "the system's password box: never restyled, never read by agents"),

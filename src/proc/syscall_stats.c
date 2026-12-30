@@ -49,6 +49,7 @@
 #include "sync/mutex.h"
 #include "proc/signal.h"
 #include "mm/compressed.h"
+#include "security/device_access.h"
 #include <stdarg.h>
 
 /*
@@ -151,6 +152,34 @@ static int64_t stats_process(uint64_t pid, uint64_t b)
         err = -EFAULT;
     kfree(details);
     return err;
+}
+
+/* STATS_SUBJECT (abi/stats.h): the checked subject of a program. */
+static int64_t stats_subject(uint64_t pid, uint64_t out_address)
+{
+    _Static_assert(STATS_SUBJECT_MAX == DEVACCESS_SUBJECT_MAX, "one subject size");
+    if (!user_range_ok(out_address, STATS_SUBJECT_MAX))
+        return -EFAULT;
+    if ((int64_t)pid <= 0)
+        return -ESRCH;
+    struct process *p = process_find((int64_t)pid);
+    if (p == NULL)
+        return -ESRCH;
+    char subject[DEVACCESS_SUBJECT_MAX];
+    int err = devaccess_subject_of(p, subject);   /* path and net_app never change */
+    struct cred me = process_cred(process_current()), them = process_cred(p);
+    process_put(p);
+    if (err < 0)
+        return err;
+    /* "app:NAME" and "bin:NAME" say no more than the program's name in
+     * PROCESS_LIST; a "path:/..." of another account's program is its
+     * path, hidden as in STATS_PROCESS (audit 7, K965). */
+    if (me.uid != UID_ROOT && me.uid != them.uid && strncmp(subject, "path:", 5) == 0)
+        return -EPERM;
+    char out[STATS_SUBJECT_MAX];
+    memset(out, 0, sizeof out);           /* no stale kernel bytes after the '\0' */
+    strlcpy(out, subject, sizeof out);
+    return copy_to_user((void *)out_address, out, sizeof out) < 0 ? -EFAULT : 0;
 }
 
 #define COARSE_NS   (100ull * 1000 * 1000)  /* KERNEL_THREAD_COARSE: 100 ms */
@@ -517,6 +546,8 @@ int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         return stats_acpi_report(a, b);
     case STATS_COMPRESSED:
         return b != 0 ? -EINVAL : stats_compressed(a);
+    case STATS_SUBJECT:
+        return stats_subject(a, b);
     default:
         return -EINVAL;
     }

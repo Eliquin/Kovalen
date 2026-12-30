@@ -522,6 +522,42 @@ KTEST(agent_revocation_during_a_receive_closes_it)
     teardown();
 }
 
+/* Audit 7, K960: PORT_RECEIVE's path where the handle is installed but
+ * the program can't be told which (another thread unmapped `info_out`)
+ * returned with the agent's map lock held. The agent's next open then
+ * panicked on the recursive lock, and a revocation - which takes that
+ * lock to close what the grant no longer covers - hung for good, holding
+ * the control mutex every agent operation needs. Now: the receive fails,
+ * the agent opens the file again (the lock is free), and the revocation
+ * completes and takes the new handle away (0). */
+KTEST(agent_receive_that_cannot_tell_its_handle_gives_the_lock_back)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-lost", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "read " IN);
+    KCHECK(g > 0);
+    port_test_fail_attached_info_copy_for("agenttest", true);
+    const char *argv[] = { "agenttest", "losthold", IN "/a" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    /* The failed receive used the flag up; then the second open: two
+     * handles (the port, the file) - or the program already ended. */
+    bool holding = p != NULL &&
+        WAIT_UNTIL(p->state != PROCESS_ALIVE ||
+                   (!port_test_fail_attached_info_copy_pending() &&
+                    handle_count(&p->handles) >= 2), 10000);
+    KCHECK(holding);
+    KCHECK_EQ(agent_revoke(id, (uint32_t)g, UID_ROOT), 0);     /* completes */
+    port_test_fail_attached_info_copy_for("agenttest", false);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), 0);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
 /* ------------------------------------------------- the rest of K889 -- */
 
 KTEST(root_default_password_is_told_only_to_who_acts)
@@ -595,6 +631,16 @@ KTEST(an_accounts_entry_is_not_reused_while_its_threads_leave)
  * wait, never one the watchdog reports as hung after 120 s. */
 KTEST(agent_grant_expiry_waits_idle_without_a_timed_grant)
 {
+    /* The thread starts with the first agent: one made (and removed)
+     * here, so the test needs no agent test before it. */
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    int made = agent_create("ktreach-idle", f.uid, UID_ROOT, &id);
+    if (made == 0)
+        agent_remove(id, UID_ROOT);
+    teardown();
+    KCHECK_EQ(made, 0);
     static struct thread_wait_info w[256];
     bool seen = false, idle = false;
     for (int round = 0; round < 50 && !seen; round++) {
@@ -630,16 +676,27 @@ KTEST(an_account_cannot_fill_the_process_table)
             break;
         started++;
     }
-    KCHECK_EQ(err, -EAGAIN);
+    /* Checked without returning: the held programs go below whatever
+     * this finds. (A KCHECK returns at once; once it left up to 128 held
+     * programs behind, and every later program of the account answered
+     * -EAGAIN - the apps tests, and a crash after them: the full test run,
+     * 29 December 2026, K937.) */
     uint32_t now = 0;
     process_account_use(UID_USER, &now, &threads);
-    KCHECK_EQ(now, (uint32_t)ACCOUNT_PROCESS_MAX);
-    KCHECK_EQ(before + started, (size_t)ACCOUNT_PROCESS_MAX);
-    KCHECK(threads >= now);
+    if (err != -EAGAIN)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "the start past the limit: %d, not -EAGAIN",
+                   err);
+    if (now != ACCOUNT_PROCESS_MAX || before + started != ACCOUNT_PROCESS_MAX)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "%u programs counted (%u before, %zu "
+                   "started), not %u", now, before, started, (uint32_t)ACCOUNT_PROCESS_MAX);
+    if (threads < now)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "%u threads for %u programs", threads, now);
     /* Root (and the services initk restarts) are not held back by it. */
     struct cred root = CRED_ROOT;
     struct process *r = NULL;
-    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &root, &r), 0);
+    err = process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &root, &r);
+    if (err != 0)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "root's start at the limit: %d", err);
     if (r != NULL) {
         process_put(r);
         process_kill(r);
@@ -651,7 +708,15 @@ KTEST(an_account_cannot_fill_the_process_table)
         finish(held[i], 5000);
     }
     kfree(held);
-    process_account_use(UID_USER, &now, &threads);
+    /* Each leaves the count when its last reference goes - on several
+     * CPUs a moment after the wait saw it end: waited for, bounded. */
+    uint64_t until = timer_uptime_ms() + 2000;
+    for (;;) {
+        process_account_use(UID_USER, &now, &threads);
+        if (now == before || timer_uptime_ms() >= until)
+            break;
+        thread_sleep_ms(5);
+    }
     KCHECK_EQ(now, before);
 }
 
@@ -919,5 +984,29 @@ KTEST(no_agent_is_made_for_an_account_being_deleted)
     KCHECK_EQ(agent_create("ktreach-late", f.uid, UID_ROOT, &id), 0);
     if (id != 0)
         KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* Audit 9 (K1010): a volume's serial and plug numbers name the person's
+ * devices; an agent learns them only for places its grants cover (as
+ * statfs). VOLUME_EJECT/MOUNT refuse agents outright (syscall_volume.c). */
+KTEST(agent_volume_serial_needs_a_grant_covering_the_place)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-serial", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "read " IN) > 0);
+    struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    uint32_t serial = 0;
+    uint64_t plug = 0;
+    KCHECK_EQ(vfs_volume_serial(IN, &serial), 0);
+    KCHECK_EQ(vfs_volume_plug(IN, &plug), 0);
+    KCHECK_EQ(vfs_volume_serial("/tmp", &serial), -EACCES);
+    KCHECK_EQ(vfs_volume_plug("/tmp", &plug), -EACCES);
+    cred_set_current(f.owner);
+    KCHECK_EQ(vfs_volume_serial("/tmp", &serial), 0);
+    cred_set_current(saved);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
 }

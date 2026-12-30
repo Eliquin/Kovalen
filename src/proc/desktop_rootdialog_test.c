@@ -85,6 +85,57 @@ static int portals_alive(void)
     return alive;
 }
 
+/* The pid of the live dialog (portalk), 0 when none. */
+static int64_t portal_pid(void)
+{
+    static struct process_info list[256];
+    size_t n = process_snapshot(list, 256);
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(list[i].name, "portalk") == 0 && list[i].state == PROCESS_ALIVE)
+            return list[i].pid;
+    return 0;
+}
+
+/*
+ * The security log followed step by step (K810). The ring keeps the last
+ * 128 events, and one refusal alone writes several (its header, its rule,
+ * the program and each argument, K539); read once at the end, a test
+ * lost its first refusal to the ring when other work logged meanwhile
+ * (2 of 3 found, once, after 11 other tests). So the events are read
+ * after each step, and every seq must follow the last one read: the two
+ * rings share one counter, so a gap means events were dropped before
+ * they were read - `cut`, which fails the test loudly instead of
+ * counting short. Only the root dialog's events are kept.
+ */
+#define FOLLOW_KEPT 96
+struct event_follow {
+    uint64_t after;                     /* the last seq read           */
+    bool cut;                           /* a gap, or more than kept    */
+    size_t count;
+    struct security_event kept[FOLLOW_KEPT];
+};
+
+static void follow_events(struct event_follow *f)
+{
+    static struct security_event chunk[32];
+    for (;;) {
+        size_t n = security_events_copy(chunk, 32, f->after);
+        for (size_t i = 0; i < n; i++) {
+            if (chunk[i].seq != f->after + 1)
+                f->cut = true;
+            f->after = chunk[i].seq;
+            if (chunk[i].kind != SECURITY_EVENT_ROOT_DIALOG)
+                continue;
+            if (f->count < FOLLOW_KEPT)
+                f->kept[f->count++] = chunk[i];
+            else
+                f->cut = true;
+        }
+        if (n < 32)
+            return;
+    }
+}
+
 /* The dialog is up and has had time to draw and give its field the keys. */
 static bool dialog_up(void)
 {
@@ -326,7 +377,9 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     char home[FILE_PATH_MAX];
     KCHECK_EQ(homes_session_begin("ktuser", UID_USER, home), 0);
     session_test_login("ktuser", CRED_USER);
-    uint64_t events_before = security_events_last();
+    static struct event_follow followed;
+    memset(&followed, 0, sizeof followed);
+    followed.after = security_events_last();
     bool toor_before = account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, NULL) == 0;
     /* Put back at the end whenever this test changed it (not only when it
      * was the built-in one): see the test above. */
@@ -346,15 +399,18 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     int refused_code[3] = { -1, -1, -1 };
     size_t refused_started[3] = { 99, 99, 99 };
     bool refused_shown[3] = { false, false, false };
+    int64_t refused_by[3] = { 0, 0, 0 };    /* the dialog that logged each */
     for (size_t i = 0; i < 3 && desktop != NULL; i++) {
         struct process *asking = ask("5", refused[i], false);
         refused_shown[i] = asking != NULL && dialog_up();
+        refused_by[i] = portal_pid();
         type(ROOT_TEST_PASSWORD);
         tap(KEY_ENTER);
         thread_sleep_ms(1500);
         tap(KEY_ESCAPE);
         refused_code[i] = finish(asking, 10000);
         refused_started[i] = root_started(pids, 16);
+        follow_events(&followed);
     }
 
     /* Allowed: started as root, detached; the program hears 0 when it has
@@ -388,6 +444,7 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
         tap(KEY_ESCAPE);
         code = finish(asking, 10000);
         after = root_started(pids, 16);   /* runs on after the dialog */
+        follow_events(&followed);
     }
     kill_root_started();
     for (int i = 0; i < 50 && portals_alive() > 0; i++)
@@ -401,16 +458,18 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     /* The security log: each refusal whole (the dialog hands it to the
      * kernel, LOGIN_ROOT_JOB_REFUSED, which logs it with its rule - the
      * argument's refusal too, K539 final review) and the start. */
-    static struct security_event events[128];
-    size_t count = security_events_copy(events, 128, events_before);
-    int refusals = 0, starts = 0;
+    follow_events(&followed);
+    int refusals = 0, starts = 0, refusals_of[3] = { 0, 0, 0 };
     bool trick = false, switch_logged = false, switch_rule = false, as_try = false;
-    for (size_t i = 0; i < count; i++) {
-        if (events[i].kind != SECURITY_EVENT_ROOT_DIALOG)
-            continue;
-        const char *d = events[i].detail;
-        if (strstr(d, "refused a root task, ") == d)
+    for (size_t i = 0; i < followed.count; i++) {
+        const struct security_event *e = &followed.kept[i];
+        const char *d = e->detail;
+        if (strstr(d, "refused a root task, ") == d) {
             refusals++;
+            for (size_t k = 0; k < 3; k++)
+                if (refused_by[k] != 0 && e->pid == refused_by[k])
+                    refusals_of[k]++;
+        }
         /* Not a command line the dialog reads (".."): the whole line. */
         if (strstr(d, "refused argument 1: /bin/../tmp/x") != NULL)
             trick = true;
@@ -443,7 +502,14 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     KCHECK_EQ(portals, 0);
     KCHECK_EQ(put_back, 0);
     KCHECK(!toor_before || toor_after);  /* left as found */
+    if (followed.cut)
+        kprintf("    the security log dropped events before they were read (K810)\n    ");
+    KCHECK(!followed.cut);
     KCHECK_EQ(refusals, 3);
+    for (size_t k = 0; k < 3; k++) {
+        KCHECK(refused_by[k] != 0);
+        KCHECK_EQ(refusals_of[k], 1);   /* each dialog logged its own */
+    }
     KCHECK(trick && switch_logged && switch_rule);
     KCHECK(!as_try);                    /* an up-front refusal is no password try */
     KCHECK_EQ(starts, 1);

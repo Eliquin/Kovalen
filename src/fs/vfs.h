@@ -338,6 +338,12 @@ int  vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_
  * do, the place decided as for vfs_open_beneath and the last part never
  * followed (a link goes itself). The base itself: -EBUSY. */
 int  vfs_unlink_beneath(struct vfs_file *base, const char *path);
+/* K820: vfs_unlink_beneath of a file that must still be the one `expect`
+ * describes (size, modified time to the nanosecond), judged under the
+ * volume's lock with the removal: else -ESTALE (also when gone), -ELOOP
+ * for a link, -EISDIR for a folder, and nothing changes. */
+int  vfs_unlink_beneath_known(struct vfs_file *base, const char *path,
+                              const struct file_replace_expect *expect);
 int  vfs_rmdir_beneath(struct vfs_file *base, const char *path);
 /* A folder made below `base` (K3), as vfs_mkdir does (the last part is
  * never followed: a link there is -EEXIST). */
@@ -359,6 +365,10 @@ int  vfs_readlink_beneath(struct vfs_file *base, const char *path, char *out);
 int  vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode);
 int  vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
                         bool replace, const struct file_replace_expect *expect);
+/* K820: a rename (never a replace) whose `from` must still be the file
+ * `from_expect` describes, judged as vfs_unlink_beneath_known does. */
+int  vfs_rename_beneath_known(struct vfs_file *base, const char *from, const char *to,
+                              const struct file_replace_expect *from_expect);
 /* For the tests: `fn(arg)` runs inside every confined lookup between its
  * walk and its operation, with no lock held (NULL: none) - to race it. */
 void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);
@@ -370,10 +380,13 @@ void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);
  * file as such - -ETXTBSY if it is open for writing now - and while it is
  * marked, opening it for writing fails with -ETXTBSY (root included).
  * Every deny is undone by one vfs_allow_write. Read-only file systems
- * need nothing (0). -ENOMEM if the table is full.
+ * need nothing (0). -ENOMEM only if memory for its entry runs out: there
+ * is no shared table to fill (K1004).
  */
 int  vfs_deny_write(struct vfs_file *file);
 void vfs_allow_write(struct vfs_file *file);
+/* Files open for writing or running, machine-wide (for the tests). */
+uint64_t vfs_write_access_entries(void);
 long vfs_read(struct vfs_file *file, void *buffer, size_t size);
 long vfs_write(struct vfs_file *file, const void *buffer, size_t size);
 /* At an explicit offset, without moving the position. */
@@ -597,7 +610,13 @@ struct ramfs_limits {
     uint64_t max_pages;             /* data pages of all its files      */
     uint64_t max_inodes;            /* files, folders and links         */
     uint32_t max_entries;           /* names in one folder              */
+    /* Per account (K1012; 0: none): what one account other than root may
+     * hold here - data pages, inodes. Counted for what is made while they
+     * are set; at most RAMFS_ACCOUNT_SLOTS accounts hold things at once. */
+    uint64_t account_pages;
+    uint32_t account_inodes;
 };
+#define RAMFS_ACCOUNT_SLOTS 4096
 /* RAM a ramfs never takes: whatever its limits, a file system in RAM
  * leaves the last 4 MiB to the kernel (a test that starves the RAM on
  * purpose and still needs to create a file leaves at least this). */

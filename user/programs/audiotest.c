@@ -12,6 +12,11 @@
  *                            AUDIO_PLAY too, and ends without closing
  *                            anything (audio_test.c checks that every
  *                            byte comes back)
+ *   audiotest legacy         AUDIO_STOP, AUDIO_FADE_OUT and AUDIO_PLAY:
+ *                            exit 0 if all three were refused (-EPERM;
+ *                            another account's program while a person is
+ *                            logged in, audit 7 K969), 1 if all three
+ *                            were not, 2 mixed
  *
  * It leaves the volume and mute as it found them.
  */
@@ -293,10 +298,21 @@ static int own_volume(bool set, unsigned volume)
     return 0;
 }
 
+static int legacy_refused(void)
+{
+    static const uint8_t silence[AUDIO_FRAME_BYTES];
+    int refused = (syscall1(SYS_AUDIO, AUDIO_STOP) == -EPERM) +
+                  (syscall2(SYS_AUDIO, AUDIO_FADE_OUT, 0) == -EPERM) +
+                  (syscall3(SYS_AUDIO, AUDIO_PLAY, silence, sizeof silence) == -EPERM);
+    return refused == 3 ? 0 : refused == 0 ? 1 : 2;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "exit-playing") == 0)
         return exit_playing();
+    if (argc > 1 && strcmp(argv[1], "legacy") == 0)
+        return legacy_refused();
     int64_t n;
     if (argc > 2 && parse_int(argv[2], &n) && n >= 0 && n <= AUDIO_VOLUME_MAX) {
         if (strcmp(argv[1], "set-volume") == 0)

@@ -35,10 +35,14 @@
  *       file, -ESTALE without one but with a damaged one kept aside
  *       (STORE_SET_ASIDE: the accounts are still damaged - not a new
  *       disk), -ENODEV without a system disk (accounts in memory only),
- *       -EFBIG if it doesn't fit in `size`, or the disk's error.
+ *       -EROFS with a system disk that takes no writes (K1022: keep the
+ *       accounts in memory, every change refused as unsaved; the other
+ *       STORE_ calls answer -EROFS then too), -EFBIG if it doesn't fit in
+ *       `size`, or the disk's error.
  *   ACCOUNT_SVC_STORE_REPLACE (const void *data, size)
  *       Write the whole file (through the security service, as every
- *       store file). -ENODEV without a system disk.
+ *       store file). -ENODEV without a system disk, -EROFS with one that
+ *       takes no writes.
  *   ACCOUNT_SVC_EVENT (const struct account_svc_event *event)
  *       A line for the security log, about request `request_id` (who
  *       asked is taken from it; 0: accountk itself).

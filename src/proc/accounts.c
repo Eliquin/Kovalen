@@ -35,6 +35,7 @@
 #include "proc/accounts.h"
 #include "security/agents.h"
 #include "session/vault.h"
+#include "session/homes.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "sched/thread.h"
@@ -68,6 +69,10 @@ static bool     test_mode;
 
 static struct mutex store_lock = MUTEX_INIT(store_lock, "accounts store");
 static char         store_folder[FILE_PATH_MAX];    /* "": memory only */
+/* A system disk was found but takes no writes (accounts_store_refused,
+ * K1022): no store folder, yet not "no disk" either - accountk keeps
+ * the accounts in memory and every change is refused as unsaved. */
+static bool         store_refused;
 
 static const struct {
     const char *name;
@@ -590,8 +595,31 @@ static int recover_with_key(const char *password)
     return err < 0 ? -EACCES : 0;
 }
 
+/* Could `name` be an account's login name at all: printable, no control
+ * byte, within the size? Checked before any vault step (audit 8, K985):
+ * the encrypted homes' recovery slot is named "\x01recovery" (block/
+ * crypt.h), so a typed name of exactly those bytes went straight to that
+ * slot with a guessing budget of its own, and opened the volume without
+ * the recovery's record and its forced reset of root's password. A name
+ * no account can have is refused before anything is tried (with the
+ * same answer and wait as a wrong password). */
+static int changes_refused(void);
+
+static bool login_name_shape(const char *name)
+{
+    size_t n = strnlen(name, ACCOUNT_NAME_MAX);
+    if (n == 0 || n >= ACCOUNT_NAME_MAX)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)name[i] < 0x20 || name[i] == 0x7f)
+            return false;
+    return true;
+}
+
 int account_check_password(const char *name, const char *password, struct cred *out)
 {
+    if (!login_name_shape(name))
+        return -EACCES;
     /* Encrypted homes not open yet: this password opens them first (the
      * accounts are inside; session/vault.h). */
     int locked = vault_before_password_check(name, password);
@@ -657,6 +685,18 @@ int account_change_password(const char *name, const char *old_password,
 {
     if (!account_new_password_acceptable(new_password))
         return -EINVAL;
+    if (!login_name_shape(name))
+        return -EACCES;
+    /* Released: the old password is still checked first, so -EROFS keeps
+     * its meaning for the forced change at the login screen (session.c
+     * unsaved_change: "the old password was checked by then"). Answered
+     * before the check, it let any old password log root in (audit 8
+     * review). */
+    int err = changes_refused();
+    if (err < 0) {
+        int checked = account_check_password(name, old_password, NULL);
+        return checked < 0 ? checked : err;
+    }
     int locked = vault_before_password_check(name, old_password);
     if (locked < 0)
         return locked == -EAGAIN ? -EAGAIN : -EACCES;
@@ -678,12 +718,28 @@ static bool caller_is_root(void)
     return cred_is_root(&me);
 }
 
+/* While `homes release` has /home and /config in memory (audit 8, K986),
+ * accountk keeps the accounts in memory only, and the encrypted homes
+ * are locked and hidden: an account made, deleted or given a new password
+ * then was told "done" and came back as it was at the next login - a
+ * deleted person's account, home and key slot included. Refused instead,
+ * with -EROFS ("the accounts can't be saved now"): `homes attach` or the
+ * next login first. (Decision for the owner: refuse rather than queue the
+ * change - a queued revocation that fails later is a silent one.) */
+static int changes_refused(void)
+{
+    return homes_released() ? -EROFS : 0;
+}
+
 int account_create(const char *name, const char *password, uint32_t *uid_out)
 {
     if (!caller_is_root())
         return -EPERM;
     if (!account_name_valid(name) || !password_valid(password))
         return -EINVAL;
+    int err = changes_refused();
+    if (err < 0)
+        return err;
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_CREATE, name, password, NULL, &a);
     if (result == 0) {
@@ -711,6 +767,9 @@ int account_delete(const char *name)
      * instead (G8): open the homes (log in), then delete. */
     if (vault_scan() && !vault_is_open())
         return -EBUSY;
+    int refused = changes_refused();
+    if (refused < 0)
+        return refused;
     struct account_entry gone;
     bool known = account_by_name(name, &gone);
     struct account_svc_answer a;
@@ -729,6 +788,9 @@ int account_set_password(const char *name, const char *password)
 {
     if (!password_valid(password))
         return -EINVAL;
+    int refused = changes_refused();
+    if (refused < 0)
+        return refused;
     if (!caller_is_root()) {
         struct account_svc_entry e;
         struct cred me = cred_current();
@@ -757,10 +819,33 @@ int accounts_set_store(const char *folder)
 {
     mutex_lock(&store_lock);
     strlcpy(store_folder, folder != NULL ? folder : "", sizeof store_folder);
+    store_refused = false;
     mutex_unlock(&store_lock);
     if (!accounts_service_attached())
         return 0;                       /* it hears at its attach */
     return reload(folder != NULL);
+}
+
+int accounts_store_refused(bool refused)
+{
+    mutex_lock(&store_lock);
+    bool changed = store_folder[0] != '\0' || store_refused != refused;
+    store_folder[0] = '\0';
+    store_refused = refused;
+    mutex_unlock(&store_lock);
+    if (!changed || !accounts_service_attached())
+        return 0;                       /* (it hears at its attach) */
+    return reload(refused);
+}
+
+/* Whether accountk may use the store now: 0 (a store folder), -EROFS (a
+ * system disk that takes no writes: K1022) or -ENODEV (memory only). */
+static int store_gate(void)
+{
+    mutex_lock(&store_lock);
+    int gate = store_folder[0] != '\0' ? 0 : store_refused ? -EROFS : -ENODEV;
+    mutex_unlock(&store_lock);
+    return gate;
 }
 
 int accounts_reload(void)
@@ -796,7 +881,7 @@ static int64_t attach(struct process *me, uint64_t user_out)
         return -EFAULT;
     struct account_svc_boot boot;
     memset(&boot, 0, sizeof boot);
-    if (accounts_persistent())
+    if (store_gate() != -ENODEV)        /* (a refusing disk too: K1022) */
         boot.flags |= ACCOUNT_SVC_BOOT_STORE;
     if (__atomic_load_n(&test_mode, __ATOMIC_ACQUIRE))
         boot.flags |= ACCOUNT_SVC_BOOT_TEST;
@@ -1018,8 +1103,9 @@ static int64_t publish(uint64_t user_list, uint64_t count)
 
 static int64_t store_read(uint64_t user_out, uint64_t size)
 {
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     if (!user_range_ok(user_out, size))
         return -EFAULT;
     void *data = NULL;
@@ -1048,8 +1134,9 @@ static int64_t store_replace(uint64_t user_data, uint64_t size)
 {
     if (size > ACCOUNT_SVC_FILE_MAX)
         return -EFBIG;
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     char *text = kmalloc(size > 0 ? size : 1);
     if (text == NULL)
         return -ENOMEM;
@@ -1070,8 +1157,9 @@ static int64_t store_replace(uint64_t user_data, uint64_t size)
  * accounts.damaged-N, never written over (G8). */
 static int64_t store_set_aside(void)
 {
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     unsigned number = 0;
     int err = security_store_set_aside(ACCOUNTS_FILE, &number);
     if (err == -ENOENT && !accounts_persistent())
@@ -1090,8 +1178,9 @@ static int64_t store_settle(uint64_t whole)
 {
     if (whole > 1)
         return -EINVAL;
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     unsigned number = 0;
     /* K498 (owner, 27 December 2026: fail closed): a cut first save is
      * damage, kept aside as accounts.damaged-N - root locked until a
@@ -1110,8 +1199,9 @@ static int64_t store_settle(uint64_t whole)
  * a read, abi/accountservice.h). Bounded like STORE_READ; wiped. */
 static int64_t store_read_aside(uint64_t user_out, uint64_t size)
 {
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     if (!user_range_ok(user_out, size))
         return -EFAULT;
     void *data = NULL;

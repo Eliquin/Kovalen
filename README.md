@@ -151,7 +151,10 @@ laptop.
   UTF-8 kept byte for byte; a save that can't lose the old file, and
   unsaved text kept in a recovery file and offered back after a crash),
   **Calculator** (memory,
-  history, exact decimal display), **Paint** (the classic bitmap editor:
+  history, exact decimal display), **KCalculator** (the Calculator's
+  Basic view and a Scientific view on 256-bit numbers: complex numbers,
+  CODATA constants, unit conversions, statistics, integrals, derivatives,
+  limits and an equation solver; docs/KCALCULATOR.md), **Paint** (the classic bitmap editor:
   pencil, brushes, airbrush, marker, twelve shapes that stay adjustable
   until you click away, text, fill, colour picker and magnifier; a
   selection to move, copy, resize, rotate, flip, crop and paste; zoom
@@ -1062,6 +1065,7 @@ Read the files in the order the computer runs them:
 | 185 | `user/wm/protocol.h` (SNIP), `user/programs/desktop/snip.c`, `user/programs/snip/model.c`, `view.c`, `user/lib/kondensar/kz_png.c` | **Snip** (docs/SNIP.md): the desktop freezes its own scene without Snip's windows, dims it with a shift per pixel of what changed, and hands only the part the person chose to the system's Snip as read-only shared memory; Copy as a BMP, Save as a PNG through the Save dialog |
 | 186 | `user/fileops/shortcut_text.c`, `shortcut.c`, `shortcut_badge.c`, `user/programs/files/commands.c` (shortcuts) | **Shortcuts** (docs/SHORTCUTS.md): a small `.kshortcut` file naming an absolute path, read as hostile input; it opens its target through the target's own gates, never a command line, never another shortcut; the mark drawn once for Files and the desktop |
 | 187 | `user/programs/desktop/dialogs.c` (Run suggestions, `run_layout`), `windows.c` (bare windows) | **The Run box** (docs/RUN.md): suggestions built from the history, the catalogue, /bin and the folder of a typed path, with bounded reads; a frameless window that grows below or above its box without moving it; person-only rows |
+| 188 | `user/musl/kcalc/eval.c`, `kcmath.c`, `calculus.c`, `numfmt.c` | **KCalculator:** a real expression parser with precedence and implied multiplication; complex numbers on LibBF with C99's branch cuts; tanh-sinh integrals, Richardson derivatives and a bracketing solver, each with a step budget (docs/KCALCULATOR.md) |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
@@ -1496,7 +1500,10 @@ resize`, `disk create` or the Disks app may change that disk. It is
 refused, naming the programs, while some have files open there. What
 you save in `/home` or `/config` meanwhile is in memory only and is gone
 at the next login; `homes attach` puts the homes back during the
-session (root's password reopens an encrypted volume).
+session (root's password reopens an encrypted volume). Accounts can't
+be made, deleted or given a new password meanwhile (K986): the change
+would be undone at the next login, so it is refused ("the homes are
+released: attach them or log in again first").
 
 **Where programs may come from.** A program starts only from `/bin` (the
 boot image, which nothing can change while Kovalen runs) or from a place
@@ -2322,6 +2329,10 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 - [Lua](https://www.lua.org/) 5.4.7 by Lua.org, PUC-Rio (MIT license),
   built unchanged as a test of the musl port; fetched with its SHA-256 by
   `tools/fetch_lua.sh`, never committed.
+- [LibBF](https://bellard.org/libbf/) 2025-06-03 by Fabrice Bellard
+  (MIT license): KCalculator's 256-bit numbers (docs/KCALCULATOR.md),
+  with two memory-leak fixes of ours (tools/libbf/); fetched with its SHA-256 by `tools/fetch_libbf.sh`,
+  never committed.
 - [zlib](https://zlib.net/) 1.3.1 by Jean-loup Gailly and Mark Adler
   (zlib license): its own `minigzip`, built unchanged with musl; fetched
   with its SHA-256 by `tools/fetch_zlib.sh`, never committed.
@@ -2378,7 +2389,7 @@ Kovalen is released under the [MIT License](LICENSE). The parts listed
 under Credits keep their own licenses: the Limine bootloader (BSD), shim
 and MokManager (BSD-2-Clause), the fonts (public domain, SIL OFL 1.1,
 Apache 2.0), miniz (MIT), ACPICA (BSD-3-Clause, chosen from its BSD/GPL
-dual licence). musl, libc-test and Lua (all MIT), zlib (zlib license),
+dual licence). musl, libc-test, Lua and LibBF (all MIT), zlib (zlib license),
 SQLite (public domain) and TinyCC (LGPL 2.1) are downloaded when you
 build, not kept here. Intel's Wi-Fi firmware is not part of this
 repository: `tools/fetch_firmware.sh` downloads it, with Intel's own

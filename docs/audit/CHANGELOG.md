@@ -726,3 +726,112 @@ fail ("mutation check"). Not on the Legion yet.
 | 2 a kick lost to a busy ICR left need_resched set, every later kick skipped | true | smp_kick returns the result; the CPU owes a kick (kick_owed) and the next kick sends it | a_kick_that_could_not_be_sent_is_sent_by_the_next | yes |
 | 3 a nested NMI is only counted, a second real one lost | true, by design | written down (idt.c, PLAN.md K876) | - | - |
 | 4 irq_unregister masks a line irq_register never unmasked | true, harmless | documented: drivers unmask; with no handler masked is the safe state | - | - |
+
+## src/proc, round 1 (wip/audit-proc, 29-30 December 2026)
+
+Audit 7's confirmed findings (BUGS_AND_RISKS.md section 7), K960-K974.
+Each fix was run with its test on 4 and 1 CPUs (QEMU, `make test-one`),
+then taken out again to see the test fail ("mutation check"). Not on the
+Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K960 an agent's receive that can't report its handle kept agent_map_lock | one exit that unlocks | agent_receive_that_cannot_tell_its_handle_gives_the_lock_back | yes (kernel panic: "mutex 'agent map' locked twice") |
+| K961 a left thread loading a freed address space | switch_hardware: sched_thread_loads_program_space | a_thread_that_left_its_program_never_loads_its_space | yes |
+| K962 display_lock held over sleeping user copies | rects before the lock; rows copied with copy_from_user_nosleep; pages faulted in with the lock dropped | display_present_brings_pixels_in_without_the_display_lock | yes |
+| K963 unkillable kernel print into a full terminal | killable wait; the shell's end wakes writers | a_kernel_print_waiting_on_a_full_terminal_ends_when_stopped | yes |
+| K964 any desktop app could take the screen's foreground for its child | only the holder hands it on | only_the_holder_hands_the_screens_foreground_on | yes |
+| K965 other accounts read command lines and paths | hidden, PROCESS_DETAIL_COMMAND_HIDDEN; STATS_SUBJECT path: refused | process_details_tell_path_command_line_and_cwd | yes |
+| K966 a full use table was a KASSERT | -EAGAIN | a_full_account_use_table_refuses_instead_of_asserting | yes (kernel panic: the assertion) |
+| K967 tid 0 and abandoned threads' signals | skipped; dropped at abandon | signals_for_a_thread_never_started_go_with_it | yes |
+| K968 a polite stop of an ending program kept it | refused (-ESRCH) | a_polite_stop_of_an_ending_program_is_not_kept | yes |
+| K969 the legacy sound and recordings list open to every account | the volume's rule; list filtered | another_accounts_program_cannot_stop_the_persons_sound | yes |
+| K970 SCHED_SUSPEND skipped the foreground rule | refused outside it (resume open) | suspending_follows_the_foreground_rule_of_signals | yes |
+| K971 queued port messages uncounted | counted per account and agent | queued_port_messages_are_counted_per_account_and_agent | yes |
+| K971 review: one program filling the share | a count per program, a reserve | one_program_cannot_fill_its_accounts_port_share_or_silence_the_rest | yes |
+| K972 an agent's shared memory | a quarter of the person's share | shared_memory_an_agent_takes_only_its_part_of_the_persons_share | yes |
+| K973 the thread report printed under process_lock | snapshot, print after | - (diagnostic) | - |
+| K974 the input barrier decided on a stale pid | the holder now, as one step | input_ctrl_alt_backspace_bars_the_program_until_a_hand_over | yes |
+
+Tests run (QEMU, `make test-one`, three batches of 8, 10 and 10 tests: the
+new tests and the existing signal, security, agent, port, display,
+input-barrier and app-interface tests): 28/28 on 4 CPUs and 28/28 on 1 CPU.
+The mutation runs took the fixes out in four builds (most together, K960,
+K966 and K971 alone since they panic or share code); every listed test
+failed, and passed again with the fixes back. `make host-tests` passed;
+the transferk host check under ThreadSanitizer failed its timing twice
+while the machine was loaded with other runs and passed on the third
+(that code is not touched here).
+
+
+## src/security, src/session, round 1 (wip/audit-sec, 30 December 2026)
+
+Audit 8's confirmed findings (BUGS_AND_RISKS.md section 8), K980-K994 and
+K996. Each fix was run with its test on 4 and 1 CPUs (QEMU, `make
+test-one`), then taken out again to see the test fail ("mutation check").
+Not on the Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K980 an agent's programs resumed each other past its pause | `agent_held`, the agent's own hold | agent_pause_holds_against_sched_resume | yes |
+| K981 the expiry thread missed a kick | kicks counted, compared before the wait; one clock read | agent_grant_added_while_the_expiry_thread_looks_still_ends | yes |
+| K982 a program started during agent_remove's stop outlived it | the agent's programs ended again after the mark | agent_removed_ends_a_program_started_during_its_stop | yes |
+| K983 logout's stop_screen used a freed secure screen | a reference across the kill | logout_holds_the_secure_screen_it_stops | yes (kernel panic: "process descriptor ... is corrupted") |
+| K984 unlock decided on a stale session | logout round, screen pid and uid re-checked; count_failure under its lock | by reading (two KDFs on cue) | - |
+| K985 the recovery slot through the password path | names with control bytes refused first | vault_recovery_key_login_reminds_root_until_changed | yes (after the test was made to use the slot's own key form: its first version passed without the fix, since the raw key failed for its dashes) |
+| K986 account changes during `homes release` came back | -EROFS; the commands and Settings say why | homes_release_lets_the_encrypted_disk_be_repartitioned | yes |
+| K987 typed names in the security log | "(unknown name)" unless root or a slot on the volume | vault_recovery_key_login_reminds_root_until_changed | yes |
+| K988 invisible characters in an asked folder | agent_shown_text_ok | agent_asks_and_only_its_person_answers | yes |
+| K989 lost notices past their room | held to what was written | log_batch_lost_notices_stay_within_their_room | yes |
+| K990 std handles escaped a revocation at start | revocation count before the take, check under the child's agent_map_lock | agent_start_handles_taken_back_by_a_revocation_meanwhile | yes |
+| K991 the stop key waited on an agent's lock | pause_mutex | agent_pause_never_waits_on_a_lock_the_agent_holds | yes |
+| K992 a home's delete under homes_lock | renamed aside under it, deleted after | a_home_is_deleted_without_holding_the_homes_lock | yes |
+| K993 password checks waited for `homes setup` | `setting_up`: checks go on without the vault | vault_setup_moves_the_homes_and_logins_open_them | yes |
+| K994 a place trusted before saved | skipped until saved | security_programs_run_only_from_trusted_places | yes |
+| K996 session_name, logged_in, manager takeover | under their locks; compare-and-set | by reading | - |
+| review 1: a late pause walk held an active agent's program | held only while PAUSED (process lock) | agent_pause_holds_against_sched_resume | yes |
+| review 2: -EROFS before the old password logged a must-change root in | old password checked first | homes_release_lets_the_encrypted_disk_be_repartitioned | yes |
+| review 3: the stop waited on an agent's lock | agent_stop on pause_mutex | agent_pause_never_waits_on_a_lock_the_agent_holds | yes |
+
+Tests run: the 13 new and changed tests 13/13 on 4 CPUs and 13/13 on 1
+CPU; every agent, security, root, account, vault, session, homes, secure
+screen, login, logout, su, keepfiles, apps and policy test (397 matched)
+396/397 on 4 CPUs and on 1 CPU - the one failure is
+audio_program_ending_mid_stream_frees_everything, matched by "program",
+which fails the same way on wip/audit-proc's code when run after the
+microphone tests (a test-order dependency outside this folder) and passes
+alone 2/2. The mutation runs took the fixes out in four builds; every
+listed test failed and passed again with the fixes back. `make
+host-tests` passed. After the fresh review's fixes: the agent pause,
+stop, removal, grant, revocation and ASK tests and the homes-release test
+17/17 on 4 CPUs and 17/17 on 1 CPU; each of the three fixes taken out
+alone failed its test. After merging wip/debt51 (6454d4b, the same
+expiry fix; one kept): every agent, root-run and run-as test, the memory
+fault test it changed, and audit 8's vault, homes, secure screen and
+policy tests, 73/73 on 4 CPUs and 73/73 on 1 CPU.
+## Audit 9: src/block, src/fs, round 1 (wip/audit-fs, 30 December 2026)
+
+Audit 9's confirmed findings (BUGS_AND_RISKS.md section 9), K1000-K1016.
+Each fix was run with its test on 4 and 1 CPUs (QEMU, `make test-one`),
+then taken out again to see the test fail ("mutation check"). Not on the
+Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K1000 a journal replay changing the superblock's shape overflowed the volume's buffers | the shape kept or the volume refused | ext4_journal_replay_that_changes_the_inode_size_is_refused; fuzzer seed ext4-journal-superblock | yes (kernel crash: the heap overwritten) |
+| K1001 the in-inode attribute walk unchecked (heap overflow) | every entry checked before anything changes | ext4_inline_attribute_removal_checks_every_entry | yes |
+| K1002 bitmaps offering metadata; linked inodes reused | the system zone; linked inodes refused; the volume failed | ext4_bitmap_offering_metadata_fails_the_volume | yes (the inode table overwritten) |
+| K1003 ramfs unmount recursion | iterative | ramfs_unmount_frees_a_tree_deeper_than_the_stack | yes (double fault: stack overflow) |
+| K1004 one 256-entry write-access table | entries made as needed, hashed | files_open_for_writing_have_no_shared_limit_to_fill | yes |
+| K1005 checks open on stat errors | fail closed | open_refuses_when_the_rights_cant_be_read | yes |
+| K1006 meta_write's dangling index entry | read first, then join | - (needs an allocation failure at one point) | - |
+| K1007 stale FAT entries after a run over the end marker | the slot after marked END | fat_new_name_over_the_end_marker_keeps_stale_entries_hidden | yes |
+| K1008 FAT/exFAT frees and folders without barriers | barriers | powercut_every_write_* operations overwrite and mkdir2, judged before the repair | FAT truncate yes; FAT mkdir and exFAT not caught (by reading) |
+| K1009 extent truncate trusted the leaf order | checked; damage fails the volume | - (by reading; the zone part by K1002's test) | - |
+| K1010 agents and drives, serials | refused / zeroed / grant-checked | agent_volume_serial_needs_a_grant_covering_the_place | yes |
+| K1011 no reserve on the FAT system disk | 1%, 2-64 MiB, for root and services | fat_system_disk_keeps_its_last_clusters_for_root | yes |
+| K1012 /tmp and /dev/shm unlimited | half the RAM, a quarter per account | ramfs_one_account_takes_only_its_share | yes |
+| K1013 no private creation | FILE_PRIVATE (app interface addition), musl's open uses it | private_creation_and_planted_files_in_tmp | yes |
+| K1014 planted files in sticky folders | protected regular files | private_creation_and_planted_files_in_tmp | yes |
+| K1015 a folder moved without write on it | checked | moving_someone_elses_folder_needs_write_on_it | yes |
+| K1016 (c) sync skipped a volume during an unmount | the walk restarts | - (by reading) | - |

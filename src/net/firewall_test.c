@@ -186,7 +186,7 @@ KTEST(firewall_conf_cut_short_anywhere_is_never_more_open)
     KCHECK(text != NULL);
     size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
     KCHECK(n < FIREWALL_STORE_MAX);
-    const char *version = strstr(text, "version = 5\n");
+    const char *version = strstr(text, "version = 6\n");
     KCHECK(version != NULL);
     size_t version_end = (size_t)(version - text) + 12;
     bool bad = false;

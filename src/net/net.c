@@ -25,6 +25,9 @@
  *      the gateway's MAC is logged each time it happens. What this can't
  *      tell: who was right first (a cache poisoned before the real
  *      machine ever answered keeps the impostor, who answers the check).
+ *      For that, root pins an address's MAC per network (K807,
+ *      arppin.h): where a pin holds, its MAC is used at once and is the
+ *      only one believed, before any of the rules above.
  *   3. The echo request; then wait until the receiving side marks our
  *      "ping slot" as answered, or the time is up.
  * The waits sleep on one wait queue, woken by every ARP answer and every
@@ -41,6 +44,7 @@
 #include "net/fwguard.h"
 #include "net/service.h"
 #include "net/netaccess.h"
+#include "net/arppin.h"
 #include "drivers/net/netdev.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -320,7 +324,22 @@ static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, 
 {
     uint64_t now = timer_uptime_ms();
     struct arp_entry *e = arp_slot(dev, address);
-    if (e == NULL) {
+    /* A pin on this network (K807, arppin.h) decides before K30's rules:
+     * another MAC is refused whatever the entry's age; the pinned one is
+     * simply confirmed (nothing to challenge). */
+    const uint8_t *pinned = arppin_mac_locked(dev, address);
+    if (pinned != NULL && memcmp(pinned, mac, ETH_ALEN) != 0) {
+        arppin_refused_locked(dev, address, mac);
+        return;
+    }
+    if (pinned != NULL) {
+        if (e == NULL) {
+            if (!create)
+                return;
+            e = arp_victim(now);
+        }
+        e->challenged = false;
+    } else if (e == NULL) {
         if (!create)
             return;
         e = arp_victim(now);
@@ -699,15 +718,21 @@ int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out)
     random_bytes(&id, sizeof id);
     *p = (struct ping_slot){ .used = true, .id = id, .sequence = sequence, .address = address };
 
-    /* Find the next machine's MAC, asking by ARP every second. */
+    /* Find the next machine's MAC, asking by ARP every second - as every
+     * other packet finds it (net_arp_lookup: a pin first, K807; a lost
+     * K30 challenge), never the cache's raw entry. */
     struct netdev *dev;
     uint32_t next_hop;
     uint64_t next_ask = 0;
+    uint8_t hop_mac[ETH_ALEN];
     for (;;) {
         if ((err = route(address, &dev, &next_hop)) < 0)
             goto out;
-        if (arp_find(dev, next_hop) != NULL)
+        const uint8_t *known = net_arp_lookup(dev, next_hop);
+        if (known != NULL) {
+            memcpy(hop_mac, known, ETH_ALEN);
             break;
+        }
         if (timer_ticks() >= next_ask) {
             static const uint8_t unknown[ETH_ALEN];
             send_arp(dev, 1, unknown, next_hop, broadcast_mac);
@@ -727,7 +752,7 @@ int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out)
 
     /* Send the echo request and wait for its reply. */
     uint64_t sent_ms = timer_uptime_ms();
-    if ((err = send_echo(dev, arp_find(dev, next_hop)->mac, address, p)) < 0)
+    if ((err = send_echo(dev, hop_mac, address, p)) < 0)
         goto out;
     if (timeout_ms == 0) {
         err = -ETIMEDOUT;                       /* sent; not waiting */
@@ -757,8 +782,34 @@ int net_route(uint32_t destination, struct netdev **dev, uint32_t *next_hop)
     return route(destination, dev, next_hop);
 }
 
+void net_arp_drop_other_locked(struct netdev *dev, uint32_t address,
+                               const uint8_t mac[ETH_ALEN])
+{
+    struct arp_entry *e = arp_slot(dev, address);
+    if (e != NULL && memcmp(e->mac, mac, ETH_ALEN) != 0)
+        e->used = false;
+}
+
+bool net_arp_confirmed_locked(struct netdev *dev, uint32_t address, uint8_t mac[ETH_ALEN])
+{
+    struct arp_entry *e = arp_find(dev, address);
+    if (e == NULL || e->challenged)
+        return false;
+    memcpy(mac, e->mac, ETH_ALEN);
+    return true;
+}
+
 const uint8_t *net_arp_lookup(struct netdev *dev, uint32_t address)
 {
+    /* A pin on this network (K807): its MAC, at once and for good. */
+    const uint8_t *pinned = arppin_mac_locked(dev, address);
+    if (pinned != NULL) {
+        /* An entry learned before the pin with another MAC goes now (the
+         * pin also drops it when set, on the adapters registered then):
+         * it must not come back when the pin is taken off. */
+        net_arp_drop_other_locked(dev, address, pinned);
+        return pinned;
+    }
     /* A challenge the old MAC let pass: the challenger has it now (K30),
      * also when nobody says so again before the next packet goes. */
     struct arp_entry *slot = arp_slot(dev, address);

@@ -47,7 +47,7 @@ section .note.kovalen note alloc noexec nowrite align=4
     dd 4                    ; descsz
     dd 2                    ; type: KOVALEN_NOTE_MINOR
     db "Kovalen", 0
-    dd 2                    ; KOVALEN_NOTE_ABI_MINOR (v1.2)
+    dd 3                    ; KOVALEN_NOTE_ABI_MINOR (v1.3)
 
 ; Tell the linker this code doesn't need an executable stack (it never
 ; gets one anyway: the kernel maps stacks no-execute).

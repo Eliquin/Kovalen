@@ -143,7 +143,10 @@ struct tw_io {
 /* The files waiting for a decision, by reason. */
 struct tw_group {
     uint8_t  reason;                        /* enum tj_reason                */
-    uint8_t  kind;                          /* of the first such file        */
+    uint8_t  allowed;                       /* bit d: decision d works for at
+                                             * least one of them (K815: by its
+                                             * kind and the kind at its
+                                             * destination)                 */
     uint32_t count;
 };
 

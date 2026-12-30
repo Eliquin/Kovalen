@@ -17,6 +17,7 @@
 #include "mm/memory.h"
 #include "mm/leakcheck.h"
 #include "mm/kheap.h"
+#include "mm/compressed.h"
 #include "fs/vfs.h"
 #include "sync/futex.h"
 #include "proc/shm.h"
@@ -203,11 +204,17 @@ static int commit_race_thread(void *argument)
 KTEST(commit_accounting_holds_when_promises_race)
 {
     uint64_t promised_before = user_memory_promised_pages();
-    uint64_t takeable = free_pages() + page_cache_clean_pages();
+    /* What can be promised, counted as user_memory_commit counts it: the
+     * compressed pool's credit too (K851). */
+    uint64_t takeable = free_pages() + page_cache_clean_pages() + compressed_counted_pages();
     KCHECK(takeable > USER_MEMORY_RESERVE_PAGES + promised_before + 64);
-    /* More than half of what can still be promised: one fits, two don't. */
+    /* Three quarters of what can still be promised: one fits, two would
+     * need half as much again. Not "half plus a little": the free RAM and
+     * the clean cache move while the threads run (the boot's own reads,
+     * K1040), and a small rise let two fit, so the check below failed
+     * without any accounting fault. */
     struct commit_race race = {
-        .pages = (takeable - USER_MEMORY_RESERVE_PAGES - promised_before) / 2 + 16,
+        .pages = (takeable - USER_MEMORY_RESERVE_PAGES - promised_before) / 4 * 3,
     };
     struct thread *threads[4];
     for (int i = 0; i < 4; i++)
@@ -1443,11 +1450,17 @@ KTEST(faults_of_one_program_run_side_by_side)
  * touching the region that went.
  */
 static uintptr_t read_hook_address;
+static struct process *read_hook_process;
 static volatile int read_hook_calls, read_hook_unmapped = 1;
 static volatile bool read_hook_unmaps;
 
 static void unmap_during_read(struct process *p)
 {
+    /* Only the test's program: the hook is the kernel's, and on several
+     * CPUs other programs read their own pages back meanwhile (the cache
+     * was just emptied) - counted, they made 2 of 1 (K937). */
+    if (p != read_hook_process)
+        return;
     if (__atomic_add_fetch(&read_hook_calls, 1, __ATOMIC_SEQ_CST) == 1 && read_hook_unmaps)
         read_hook_unmapped = process_unmap(p, read_hook_address);
 }
@@ -1466,6 +1479,12 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
         vfs_unlink(CACHE_FILE);
         return;
     }
+    /* The program held still: the reclaim below takes its own code pages
+     * too, and on several CPUs its thread read them back during the
+     * checks - unlocked reads of its own, 2 of 1 (K937). Suspended, it
+     * stops before its next instruction (given a moment to get there). */
+    bool held = process_set_suspended(p, true) == 0;
+    thread_sleep_ms(50);
     struct memory_map_request rq = {
         .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
         .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
@@ -1476,6 +1495,7 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
     uint64_t frame = 0;
     bool cached_before = page_cache_frame_for_tests(f, 3, &frame);
     read_hook_address = at;
+    read_hook_process = p;
     process_memory_set_unlocked_read_hook_for_tests(unmap_during_read);
     /* First an ordinary read: one unlocked read, one look again, the
      * file's bytes mapped. */
@@ -1494,11 +1514,14 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
     int fault = mapped == 0 ? process_handle_fault(p, at + 3 * PAGE_SIZE, false, false) : 0;
     process_memory_set_unlocked_read_hook_for_tests(NULL);
     bool present = mapped == 0 && vmm_query(p->space, at + 3 * PAGE_SIZE, NULL, NULL);
+    if (held)
+        (void)process_set_suspended(p, false);
     process_kill(p);
     finish(p, 10000);
     vfs_close(f);
     vfs_unlink(CACHE_FILE);
     KCHECK_EQ(mapped, 0);
+    KCHECK(held);
     KCHECK(!cached_before);
     KCHECK_EQ(plain, 0);
     KCHECK_EQ(plain_calls, 1);
@@ -1769,4 +1792,83 @@ KTEST(a_ram_file_is_not_read_ahead)
     KCHECK_EQ(failed, 0);
     KCHECK(right);
     KCHECK_EQ(counted_reads, CACHE_PAGES);
+}
+
+/*
+ * K865: a futex key in a program that never mapped shared memory needs no
+ * look at its regions and no memory lock - an mmap or munmap in progress
+ * (the lock written) doesn't stall the program's futex calls. Once a
+ * shared mapping is added the key looks again (and finds it shared).
+ */
+static struct process *key_process;
+static uintptr_t key_address;
+static volatile int key_kind = -1;
+
+static int key_beside(void *argument)
+{
+    (void)argument;
+    void *object = NULL;
+    uint64_t offset = 0;
+    enum futex_key_kind kind = process_futex_key(key_process, key_address, &object, &offset);
+    process_futex_key_put(kind, object);
+    __atomic_store_n(&key_kind, (int)kind, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* The key of `address` found by another thread while this one holds the
+ * memory lock written for up to 1 s: its kind, or -1 if it had to wait. */
+static int key_while_written(struct process *p, uintptr_t address, int *after)
+{
+    key_process = p;
+    key_address = address;
+    key_kind = -1;
+    rwsem_write_lock(&p->memory_lock);          /* "an mmap in progress" */
+    struct thread *t = thread_create("futex key beside", key_beside, NULL);
+    uint64_t give_up = timer_uptime_ms() + 1000;
+    while (t != NULL && __atomic_load_n(&key_kind, __ATOMIC_SEQ_CST) == -1 &&
+           timer_uptime_ms() < give_up)
+        thread_sleep_ms(1);
+    int during = __atomic_load_n(&key_kind, __ATOMIC_SEQ_CST);
+    rwsem_write_unlock(&p->memory_lock);
+    if (t != NULL)
+        thread_join(t);
+    *after = key_kind;
+    return during;
+}
+
+KTEST(a_futex_key_in_private_only_memory_takes_no_memory_lock)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    struct memory_map_request rq = {
+        .address = 0, .length = PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS, .handle = -1,
+    };
+    uintptr_t priv = 0, shared = 0;
+    int mapped = process_map(p, &rq, NULL, 0, &priv);
+    bool none_shared = !__atomic_load_n(&p->had_shared_memory, __ATOMIC_ACQUIRE);
+    int after = -2, during = -2, shared_during = -2, shared_after = -2;
+    if (mapped == 0)
+        during = key_while_written(p, priv, &after);
+    struct memory_map_request srq = {
+        .address = 0, .length = PAGE_SIZE, .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
+    };
+    int mapped_shared = process_map(p, &srq, NULL, 0, &shared);
+    bool flagged = __atomic_load_n(&p->had_shared_memory, __ATOMIC_ACQUIRE);
+    if (mapped_shared == 0)
+        shared_during = key_while_written(p, shared, &shared_after);
+    process_kill(p);
+    finish(p, 10000);
+    KCHECK_EQ(mapped, 0);
+    KCHECK(none_shared);                        /* the program maps none itself */
+    KCHECK_EQ(during, FUTEX_KEY_PRIVATE);       /* found while the lock was held */
+    KCHECK_EQ(after, FUTEX_KEY_PRIVATE);
+    KCHECK_EQ(mapped_shared, 0);
+    KCHECK(flagged);
+    KCHECK_EQ(shared_during, -1);               /* now it looks: waits for the lock */
+    KCHECK_EQ(shared_after, FUTEX_KEY_SHM);
 }

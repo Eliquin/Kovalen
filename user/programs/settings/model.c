@@ -148,7 +148,7 @@ void month_step(int32_t *year, int *month, int delta)
 
 /* -------------------------------------------------------------- sizes -- */
 
-void format_size(uint64_t bytes, char *out, size_t size)
+void size_words(uint64_t bytes, char *out, size_t size)
 {
     static const char *const units[] = { "bytes", "KB", "MB", "GB", "TB" };
     int unit = 0;

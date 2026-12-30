@@ -75,6 +75,7 @@
 struct interrupt_frame;
 struct thread;
 struct shm;
+struct port_charge;
 
 #define USER_IMAGE_START   0x0000000000010000ull  /* lowest address for a program */
 #define USER_MAP_START     0x0000100000000000ull  /* SYS_MEMORY_MAP area          */
@@ -302,6 +303,11 @@ struct process {
      * and whether it is suspended. Changed under the process lock. */
     uint8_t            priority;
     bool               suspended;
+    /* Held by its agent's pause (audit 8, K980): a state of its own, so
+     * SCHED_RESUME (which clears `suspended`) can't undo the person's
+     * pause; only the agent's resume (agents.c set_paused) clears it.
+     * Changed under the process lock. */
+    bool               agent_held;
     struct wait_queue  resume_waiters;  /* its threads while suspended      */
 
     struct rwsem       memory_lock; /* the regions and the counts: faults
@@ -313,8 +319,16 @@ struct process {
      * before it closed, its mapping added after the look). Only agents'
      * programs take it; before memory_lock. */
     struct mutex       agent_map_lock;
+    struct port_charge *port_charge;    /* its queued port messages (port.c) */
     struct list_node   regions;
     struct region_tree region_tree; /* the same regions, by address      */
+    /* Set (for good) when its first shared region is added - a shared
+     * memory object or a shared file mapping (add_region, memory_lock
+     * written). Until then every word of its memory is private, and a
+     * futex key needs no look at the regions and no memory_lock: an mmap
+     * or munmap in progress doesn't stall the program's unlocks (K865).
+     * Read without a lock (acquire, against add_region's release). */
+    bool               had_shared_memory;
     /* Pages that have RAM right now: its own (private_pages), and all
      * mapped ones, shared memory and file cache pages included
      * (mapped_pages). Atomic: the page cache changes them too, when it
@@ -591,6 +605,15 @@ bool process_std_inheritable(const struct process *p, int slot, const struct kob
 struct spawn_std {
     struct kobject *object[3];
     uint32_t        rights[3];
+    /* K990: for a caller that is an agent's program, its agent and how
+     * many of its grants had been taken back BEFORE the objects were
+     * taken from its table (pipe_spawn_std_get). A revocation in between
+     * closed them in the caller's table but never saw the child's, so
+     * the child's copies are judged again before it starts. Without
+     * `counted` (made elsewhere) an agent child's are always judged. */
+    bool            counted;
+    uint32_t        agent;
+    uint64_t        revocations;
 };
 int  process_spawn_with(const char *program, const char *const *argv, size_t argc,
                         struct process *parent, const char *cwd, unsigned flags,
@@ -621,6 +644,9 @@ int  process_spawn_grouped(const char *program, const char *const *argv, size_t 
  * agent; -EPERM: `cred` is not its owner's account; -ECANCELED: it was
  * stopped. A paused agent's new program starts suspended.
  */
+/* For tests (K990): a one-shot hook a new agent program's start calls
+ * after its standard handles were taken and before they are installed. */
+void process_test_std_hook(void (*hook)(void));
 #define AGENT_INHERIT 0u
 int  process_spawn_agent(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
@@ -815,6 +841,7 @@ int  process_thread_join(struct process *p, struct thread *t, int *exit_code,
  * now (0, 0 for root and the system accounts: not counted). */
 void process_account_use(uint32_t uid, uint32_t *processes, uint32_t *threads);
 bool process_test_use_entry_kept(void);    /* tests only (K861) */
+bool process_test_use_table_full_refuses(void);    /* tests only (K966) */
 /* The same for agent `agent`'s programs (AGENT_PROCESS_MAX). */
 void process_agent_use(uint32_t agent, uint32_t *processes, uint32_t *threads);
 
@@ -829,9 +856,14 @@ int  process_set_priority_checked(struct process *p, uint8_t priority, bool only
 /* The priority a new program starts at: its parent's, but never above
  * NORMAL for a program of an agent (`agent` != 0; K859). */
 uint8_t process_start_priority(uint8_t parent_priority, uint32_t agent);
-/* Suspend or resume `p`. -ESRCH if it has finished. */
+/* Suspend or resume `p`. -ESRCH if it has finished. A resume clears only
+ * this suspension: a program held by its agent's pause stays held. */
 int  process_set_suspended(struct process *p, bool suspended);
-/* Is `p` suspended (for tests and the task manager list)? */
+/* Hold or release `p` for its agent's pause (security/agents.c only, under
+ * its control mutex; K980). -ESRCH if it has finished. */
+int  process_set_agent_held(struct process *p, bool held);
+/* Is `p` suspended or held by its agent's pause (for tests and the task
+ * manager list)? */
 bool process_is_suspended(struct process *p);
 
 /* Name thread `tid` of p (0: the calling thread, which must be p's) with

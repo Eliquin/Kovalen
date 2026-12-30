@@ -278,9 +278,15 @@ static size_t collect_facts(const struct subject *s, struct fact *f)
              (r->flags & PROCESS_ENTRY_FOREGROUND) ? " - has the keyboard" : "");
     }
     FACT("User", "%s (uid %u)", r->user != NULL && r->user[0] ? r->user : "?", r->uid);
-    FACT("File", "%s", d != NULL && d->path[0] ? d->path : "unknown");
-    FACT("Command line", "%s%s", d != NULL ? d->command_line : "unknown",
-         d != NULL && (d->flags & PROCESS_DETAIL_CUT) ? " ..." : "");
+    if (d != NULL && (d->flags & PROCESS_DETAIL_COMMAND_HIDDEN)) {
+        /* Another account's program (K965): the kernel keeps these. */
+        FACT("File", "(another account's - only it and root may see)");
+        FACT("Command line", "(another account's - only it and root may see)");
+    } else {
+        FACT("File", "%s", d != NULL && d->path[0] ? d->path : "unknown");
+        FACT("Command line", "%s%s", d != NULL ? d->command_line : "unknown",
+             d != NULL && (d->flags & PROCESS_DETAIL_CUT) ? " ..." : "");
+    }
     if (d != NULL && (d->flags & PROCESS_DETAIL_CWD_HIDDEN))
         FACT("Working folder", "(another account's - only it and root may see)");
     else

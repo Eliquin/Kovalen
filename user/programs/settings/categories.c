@@ -17,11 +17,12 @@
  *     Wi-Fi, Ethernet                         (later: VPN, Proxy)
  *   Devices            what is connected
  *     Keyboard, Mouse & Touchpad              (later: Bluetooth, Printers)
- *   Display, Sound, Notifications
+ *   Display, Sound, Notifications (which apps may send them)
+ *   Clipboard          what is on it, its history
  *   Personalisation    theme, accent, size, layout
  *     Wallpaper, Panel   the panel's items: where, shown or hidden
  *   Apps               installed apps
- *     Startup apps                            (later: Default apps)
+ *     Startup apps, Default apps
  *   Accounts
  *     Sign-in & Lock
  *   Time & Language
@@ -29,7 +30,9 @@
  *   Accessibility
  *   Privacy & Security trusted places, randomness
  *     Firewall, AI and agents, Microphone, Camera   (later: Location)
- *   Power & Battery, Storage
+ *   Power & Battery
+ *   Storage            volumes, copying, the disks
+ *     Trash            what it holds, auto-delete, Empty Trash
  *   About              the summary of both
  *     Software, Hardware
  *
@@ -51,26 +54,29 @@ const struct category categories[] = {
     { &page_display, -1 },          /*  6 */
     { &page_sound, -1 },
     { &page_notifications, -1 },
-    { &page_appearance, -1 },       /*  9: Personalisation */
-    { &page_wallpaper, 9 },
-    { &page_panel, 9 },
-    { &page_apps, -1 },             /* 12 */
-    { &page_startup, 12 },
-    { &page_users, -1 },            /* 14: Accounts */
-    { &page_lock, 14 },
-    { &page_datetime, -1 },         /* 16: Time & Language */
-    { &page_region, 16 },
-    { &page_accessibility, -1 },    /* 18 */
-    { &page_security, -1 },         /* 19: Privacy & Security */
-    { &page_firewall, 19 },
-    { &page_agents, 19 },
-    { &page_microphone, 19 },
-    { &page_camera, 19 },
-    { &page_power, -1 },            /* 24 */
-    { &page_storage, -1 },
-    { &page_about, -1 },            /* 26 */
-    { &page_software, 26 },
-    { &page_hardware, 26 },
+    { &page_clipboard, -1 },
+    { &page_appearance, -1 },       /* 10: Personalisation */
+    { &page_wallpaper, 10 },
+    { &page_panel, 10 },
+    { &page_apps, -1 },             /* 13 */
+    { &page_startup, 13 },
+    { &page_defaults, 13 },
+    { &page_users, -1 },            /* 16: Accounts */
+    { &page_lock, 16 },
+    { &page_datetime, -1 },         /* 18: Time & Language */
+    { &page_region, 18 },
+    { &page_accessibility, -1 },    /* 20 */
+    { &page_security, -1 },         /* 21: Privacy & Security */
+    { &page_firewall, 21 },
+    { &page_agents, 21 },
+    { &page_microphone, 21 },
+    { &page_camera, 21 },
+    { &page_power, -1 },            /* 26 */
+    { &page_storage, -1 },          /* 27 */
+    { &page_trash, 27 },
+    { &page_about, -1 },            /* 29 */
+    { &page_software, 29 },
+    { &page_hardware, 29 },
 };
 const int category_count = (int)(sizeof categories / sizeof categories[0]);
 
