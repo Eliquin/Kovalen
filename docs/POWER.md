@@ -177,6 +177,11 @@ kit"). The kernel side is `src/drivers/power/`.
 - **The display, Wi-Fi and sound** (`HWINFO_ENERGY`):
   - the backlight's way (the Intel PWM, ACPI, or software), the last level
     set, and for the Intel PWM the live duty, frequency and panel power;
+    the System Monitor's "Display backlight" card shows these first (the
+    level Kovalen set and how, the duty as a fraction of the period) and
+    the firmware's `_BQC` after them as the firmware's view only: dimming
+    through the Intel PWM never reaches it, so on the Legion it stays at
+    100 (K1048);
   - Wi-Fi power save, as the driver chose it;
   - the number of open sound streams.
 

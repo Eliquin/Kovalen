@@ -180,6 +180,28 @@ int32_t desk_icon_px(enum desk_icon_size size)
     return (unsigned)size < DESK_ICON_SIZES ? size_px[size] : size_px[DESK_ICON_MEDIUM];
 }
 
+/* K1024: the names' font. The base sizes at 100 % (a large picture keeps
+ * the old 13 px there: 14 rounds to it, and grows with the scale), then
+ * the nearest size the Sans font file holds. */
+static const int16_t label_base[DESK_ICON_SIZES] = { 13, 13, 14, 16 };
+static const int16_t label_sizes[] = { 13, 16, 20, 28 };
+
+int32_t desk_label_px(enum desk_icon_size size, uint32_t scale)
+{
+    int64_t s = clamp64(scale, DESK_SCALE_MIN, DESK_SCALE_MAX);
+    int64_t base = (unsigned)size < DESK_ICON_SIZES ? label_base[size]
+                                                   : label_base[DESK_ICON_MEDIUM];
+    int64_t want = mul_div_round(base, s, 100);
+    int32_t best = label_sizes[0];
+    for (size_t i = 1; i < sizeof label_sizes / sizeof label_sizes[0]; i++) {
+        int64_t d_best = want > best ? want - best : best - want;
+        int64_t d = want > label_sizes[i] ? want - label_sizes[i] : label_sizes[i] - want;
+        if (d < d_best)                 /* (equal: the smaller stays) */
+            best = label_sizes[i];
+    }
+    return best;
+}
+
 /* ------------------------------------------------------------- the grid -- */
 
 /* How many cells of `cell` with `gap` between fit in `room` (at least
@@ -208,12 +230,18 @@ void desk_grid_make(struct desk_grid *g, const struct desk_icon_prefs *p, int32_
     g->pad_top = (int32_t)mul_div_round(4, s, 100);
     g->label_top = g->pad_top + g->icon + (int32_t)mul_div_round(4, s, 100);
     /* The name's room: as wide as two lines of it need beside the
-     * picture (86 for the 48 px icon, the width of before K1023). The
-     * desktop's font doesn't scale, so this part doesn't either - nor
+     * picture (86 for the 48 px icon, the width of before K1023), and
      * the floor of 80 that keeps a small icon's name such as
-     * "Report.pdf" on one line instead of broken in the word. */
-    g->cell_w = g->icon + 38 < DESK_NAME_MIN_W ? DESK_NAME_MIN_W : g->icon + 38;
-    g->cell_h = g->label_top + (label_h > 0 ? label_h : DESK_LABEL_H);
+     * "Report.pdf" on one line instead of broken in the word. Both are
+     * lengths of the name's font, so they grow with it (K1024: 13 px at
+     * the defaults, the old cell exactly). */
+    g->label_px = desk_label_px(p->size, (uint32_t)s);
+    int32_t beside = (int32_t)mul_div_round(38, g->label_px, DESK_LABEL_PX);
+    int32_t floor_w = (int32_t)mul_div_round(DESK_NAME_MIN_W, g->label_px, DESK_LABEL_PX);
+    g->cell_w = g->icon + beside < floor_w ? floor_w : g->icon + beside;
+    g->cell_h = g->label_top +
+                (label_h > 0 ? label_h
+                             : (int32_t)mul_div_round(DESK_LABEL_H, g->label_px, DESK_LABEL_PX));
     g->margin_x = (int32_t)mul_div_round(desk_margin_clamp(p->margin_x), s, 100);
     g->margin_y = (int32_t)mul_div_round(desk_margin_clamp(p->margin_y), s, 100);
     g->gap_x = (int32_t)mul_div_round(desk_gap_clamp(p->gap_x), s, 100);
@@ -236,7 +264,7 @@ bool desk_grid_same(const struct desk_grid *a, const struct desk_grid *b)
 {
     return a->area_x == b->area_x && a->area_y == b->area_y && a->area_w == b->area_w &&
            a->area_h == b->area_h && a->icon == b->icon && a->cell_w == b->cell_w &&
-           a->cell_h == b->cell_h && a->label_top == b->label_top &&
+           a->cell_h == b->cell_h && a->label_top == b->label_top && a->label_px == b->label_px &&
            a->margin_x == b->margin_x && a->margin_y == b->margin_y && a->gap_x == b->gap_x &&
            a->gap_y == b->gap_y && a->columns == b->columns && a->rows == b->rows &&
            a->right == b->right && a->bottom == b->bottom && a->scale == b->scale;

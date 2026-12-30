@@ -195,6 +195,14 @@ void firewall_init(void);
 /* Wake the firewall thread: something it keeps waits to be written (the
  * network switch, netaccess.h K409). Any context. */
 void firewall_kick(void);
+/* K1079: shutdown, before the volumes are unmounted (storage_shutdown):
+ * the thread starts no more file work, the load or save it is doing is
+ * waited for (up to timeout_ms), and a change still unsaved - the rules,
+ * the network switch - is written now, so the disk is free to unmount and
+ * the last change is kept. Filtering goes on; nothing more is written.
+ * Thread context (it sleeps). */
+void firewall_shutdown(uint32_t timeout_ms);
+#define FIREWALL_SHUTDOWN_MS 3000
 
 /* May a new connection / datagram of `protocol` from `source`, come in on
  * `adapter`, reach `port`, whose socket belongs to `app` (its installed
@@ -341,6 +349,10 @@ void firewall_test_networks(const struct net_fw_network *n, const uint8_t *adapt
  * background, which a test measuring the whole system's memory must not
  * see half done. */
 void firewall_test_settle(uint32_t timeout_ms);
+/* Tests (K1079): undo firewall_shutdown (the thread may write again, and
+ * is woken), and read its state: shut down, and in file work now. */
+void firewall_test_resume(void);
+void firewall_test_file_work(bool *stopped, bool *working);
 /* Tests: read firewall.conf again, as at boot or when /home moves (the
  * thread does it; firewall_test_settle waits for it). */
 void firewall_test_reload(void);

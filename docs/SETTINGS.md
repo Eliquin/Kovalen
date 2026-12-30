@@ -118,7 +118,18 @@ Privacy & Security.
   agent, as the theme and accent may; Auto arrange, Align and Reset are
   person-only (they move the icons the person placed), refused by kui
   and again by the page. Rules: `user/include/desk_icons.h` (the grid's
-  maths, host check `make desk-icons-host-test`).
+  maths, host check `make desk-icons-host-test`). The icons' names grow
+  with the size and the system scale (K1024): 13 px for small, medium
+  and large at 100 % (the look of before), 16 px for extra large, and
+  those times the scale, always one of the font's sizes (13, 16, 20, 28;
+  `desk_label_px`); the cells' name room grows with them, so the
+  preview counts what the desktop shows. Under Auto arrange an icon
+  dragged onto the wallpaper takes the place in the order nearest the
+  drop and the rest shift along, as on Windows (K1028); that order is
+  the person's own, kept in `desktop.conf` (`[icon-order] by = custom`
+  and `[icon-sequence]`, one "RANK,NAME" per icon) until a Sort by is
+  chosen; icons new since then follow, in name order, and the menu's
+  Sort by shows no dot while it holds.
 - **The sidebar's sub-pages** (the owner's choice, 29 December 2026: D's
   bar with E's dots): an expanded section's sub-pages hang from a thin
   accent bar at the parent icon's centre line; each has a small dot
@@ -151,7 +162,11 @@ values with `panel --json`, key `launcher`):
   the screen as above); on, **Maximum height** (260-4000 px, starting
   at 480) caps the window and the icons scroll inside it. One whole row
   always shows, in a stack too (with larger row spacing the least is
-  higher). Reset to defaults takes the limit away too.
+  higher). Reset to defaults takes the limit away too. While an app is
+  dragged (to make or fill a stack), the grid scrolls by itself when the
+  pointer is near the top or bottom edge of its rows (K1035: a row at a
+  time, faster nearer the edge, at most one row every 150 ms, stopping
+  at the first and last rows), and the wheel scrolls it too.
 
 The keys, in `desktop.conf` `[launcher]` (defaults in
 /res/defaults/desktop.conf, read by user/lib/launcher_prefs.c: unknown

@@ -346,11 +346,44 @@ static void drag_rules(void)
     CHECK(wm_drag_may_see(0, 0), "root to root");
 }
 
+/* K1028: Auto arrange's reorder (places_reorder). */
+static bool order_is(const size_t *out, const char *want)
+{
+    for (size_t i = 0; want[i] != '\0'; i++)
+        if (out[i] != (size_t)(want[i] - '0'))
+            return false;
+    return true;
+}
+
+static void reorder_rules(void)
+{
+    size_t out[8];
+    bool none[8] = { false }, two[8] = { false };
+    CHECK(places_reorder(6, none, 0, 3, out) && order_is(out, "123045"),
+          "forward: the first takes place 3, the ones between shift back");
+    CHECK(places_reorder(6, none, 5, 1, out) && order_is(out, "051234"),
+          "backward: the last takes place 1, the rest shift on");
+    CHECK(!places_reorder(6, none, 2, 2, out) && order_is(out, "012345"), "onto itself: no change");
+    CHECK(places_reorder(6, none, 0, 99, out) && order_is(out, "123450"), "past the end: the end");
+    CHECK(places_reorder(6, none, 4, -7, out) && order_is(out, "401235"),
+          "before the start: first");
+    two[1] = two[4] = true;             /* 1 and 4 selected, 4 pressed     */
+    CHECK(places_reorder(6, two, 4, 3, out) && order_is(out, "021435"),
+          "a block of two in its order, the pressed one at place 3");
+    CHECK(places_reorder(6, two, 4, 0, out) && order_is(out, "140235"),
+          "the block at the start: the pressed one as near as it goes");
+    CHECK(places_reorder(6, two, 1, 5, out) && order_is(out, "023514"), "the block at the end");
+    CHECK(!places_reorder(0, none, 0, 0, out) && !places_reorder(3, none, 3, 0, out),
+          "nothing, or a pressed one out of range: no change");
+    CHECK(!places_reorder(1, none, 0, 0, out) && out[0] == 0, "one icon: stays");
+}
+
 void places_selftest(const char *root)
 {
     drag_rules();
     arrange_rules();
     move_rules();
+    reorder_rules();
     settings_round_trip(root);
     free_round_trip(root);
 }

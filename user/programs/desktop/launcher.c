@@ -38,8 +38,12 @@
  * columns (fewer when there are fewer tiles) and as tall as the tallest
  * view - the top, or a stack with its title - up to the room the panel's
  * edge leaves; past that the grid scrolls (the wheel, the arrows, a thin
- * bar shows where). launcher_fit() (user/lib/launcher_prefs.c) works it
- * out; the panel's flyout code keeps it on the screen at any edge.
+ * bar shows where; K1035: an app dragged near the top or bottom edge of
+ * the rows scrolls them by itself, a row at a time - faster nearer the
+ * edge, at most one row every AUTOSCROLL_FAST ms - and the wheel works
+ * mid-drag, so an app can be dropped on a tile out of view).
+ * launcher_fit() (user/lib/launcher_prefs.c) works it out; the panel's
+ * flyout code keeps it on the screen at any edge.
  *
  * Typing searches every app at once (names and descriptions, stacks or
  * not); the arrows move through the grid or the list, Enter starts the
@@ -62,6 +66,12 @@
 #define MARGIN      LAUNCHER_EDGE       /* the toolbar's and search's edge */
 #define TITLE_H     LAUNCHER_TITLE_H    /* "<  Stack name" in a stack      */
 #define DRAG_START  6                   /* pixels before a press drags     */
+/* K1035: an app dragged near the grid's top or bottom edge scrolls it, a
+ * row at a time: every AUTOSCROLL_SLOW ms just inside the band, faster
+ * the nearer the edge, at most one row every AUTOSCROLL_FAST ms. */
+#define AUTOSCROLL_BAND 36              /* pixels from the edge            */
+#define AUTOSCROLL_SLOW 450
+#define AUTOSCROLL_FAST 150
 
 /* A tile: an app, or (app < 0) a stack. */
 struct tile {
@@ -93,6 +103,7 @@ static struct {
     bool            dragging;           /* an app tile follows the pointer */
     int             drag_app;
     int32_t         drag_x, drag_y;
+    uint64_t        autoscroll_at;      /* K1035: the next row's time, 0: none */
     int             hover;              /* tile under the pointer, or -1   */
     int             pressed;
     int             selected;           /* tile under the keyboard          */
@@ -333,6 +344,70 @@ static void scroll_by(int rows)
         lc.scroll = most;
     if (lc.scroll < 0)
         lc.scroll = 0;
+}
+
+/*
+ * K1035: while an app is dragged in the grid, is the pointer in the band
+ * along the top or the bottom of the rows shown, with rows to scroll to
+ * that way? -1 up, +1 down, 0 neither; *every: the time between rows
+ * there (AUTOSCROLL_SLOW at the band's inner side down to AUTOSCROLL_FAST
+ * at the edge and past it). Only over the grid's side (not the pinned
+ * list), and not above the rows (the search box, a stack's "<" row:
+ * dropping there means something). Pure geometry: the self-test drives
+ * it through launcher_tick.
+ */
+static int autoscroll_direction(int32_t x, int32_t y, uint64_t *every)
+{
+    struct gfx_rect b = body_rect();
+    int vis = visible_rows();
+    if (!lc.dragging || lc.list || vis <= 0 || x < b.x || x >= b.x + b.w)
+        return 0;
+    int32_t top = tiles_top(), bottom = top + vis * row_h();
+    int32_t band = AUTOSCROLL_BAND < row_h() / 2 ? AUTOSCROLL_BAND : row_h() / 2;
+    if (band < 1)
+        return 0;
+    int32_t depth;                      /* 0..band: how far into the band  */
+    int direction;
+    if (y >= top && y < top + band && lc.scroll > 0) {
+        direction = -1;
+        depth = top + band - y;
+    } else if (y >= bottom - band && lc.scroll < total_rows() - vis) {
+        direction = 1;
+        depth = y >= bottom ? band : y - (bottom - band);
+    } else {
+        return 0;
+    }
+    *every = AUTOSCROLL_SLOW -
+             (uint64_t)(AUTOSCROLL_SLOW - AUTOSCROLL_FAST) * (uint64_t)depth / (uint64_t)band;
+    return direction;
+}
+
+uint64_t launcher_tick(void)
+{
+    uint64_t every = 0;
+    int direction = popup.kind == POPUP_LAUNCHER
+                  ? autoscroll_direction(lc.drag_x, lc.drag_y, &every) : 0;
+    if (direction == 0) {
+        lc.autoscroll_at = 0;           /* left the band, or at the end   */
+        return UINT64_MAX;
+    }
+    if (lc.autoscroll_at == 0) {
+        /* Just in the band: the first row after a moment, so a drag that
+         * only passes through doesn't jump. */
+        lc.autoscroll_at = desktop.now + every;
+    } else if (desktop.now >= lc.autoscroll_at) {
+        scroll_by(direction);
+        lc.hover = -1;
+        damage(popup.rect);
+        /* From now, not from when it was due: a late pass never makes
+         * up rows (the speed stays bounded). */
+        lc.autoscroll_at = desktop.now + every;
+        if (autoscroll_direction(lc.drag_x, lc.drag_y, &every) == 0) {
+            lc.autoscroll_at = 0;       /* that was the last row          */
+            return UINT64_MAX;
+        }
+    }
+    return lc.autoscroll_at > desktop.now ? lc.autoscroll_at - desktop.now : 0;
 }
 
 /* ------------------------------------------------------------ drawing -- */
@@ -893,9 +968,13 @@ static bool launcher_pointer(const struct input_event *e)
     bool down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
     bool right_up = (e->changed & BUTTON_RIGHT) && !(e->buttons & BUTTON_RIGHT);
-    if (e->wheel != 0 && !lc.dragging) {
+    if (e->wheel != 0) {
         scroll_by(-e->wheel * 3);       /* + is up: earlier rows */
         lc.hover = tile_at(e->x, e->y);
+        if (lc.dragging) {              /* K1035: the wheel works mid-drag */
+            lc.drag_x = e->x;
+            lc.drag_y = e->y;
+        }
         damage(popup.rect);
         return true;
     }
@@ -988,6 +1067,7 @@ static bool launcher_pointer(const struct input_event *e)
             lc.drag_app = lc.shown[lc.pressed].app;
             lc.drag_x = e->x;
             lc.drag_y = e->y;
+            lc.autoscroll_at = 0;
             damage(popup.rect);
         }
     }
@@ -1184,6 +1264,13 @@ int launcher_shown_tools(int *out, int max)
     for (int k = 0; k < lc.tool_count && n < max; k++)
         out[n++] = lc.tools[k];
     return n;
+}
+
+struct gfx_rect launcher_tile_box(int i)
+{
+    if (i < 0 || i >= lc.count || lc.shown[i].app < 0)
+        return gfx_rect_make(0, 0, 0, 0);
+    return tile_rect(i);
 }
 
 void launcher_grid_facts(int *columns_out, int *rows_visible, int *rows_total, int *scroll)

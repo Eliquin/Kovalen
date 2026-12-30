@@ -931,6 +931,7 @@ void desktop_menu_open(int32_t x, int32_t y)
 {
     bool icons = icons_available();
     enum sort_key by = icons_sort_key();
+    bool own_order = icons_order_custom();      /* K1028: no sort chosen */
     /* K1023: as Windows' View menu - the size, Auto arrange and Align to
      * grid (both check marks; Align is greyed while Auto arrange decides),
      * then the rest of the layout in Settings. */
@@ -956,11 +957,14 @@ void desktop_menu_open(int32_t x, int32_t y)
           .id = DM_SHOW_DESKTOP },
     };
     const struct menu_item sort[] = {
-        { .label = "Name", .chosen = by == SORT_NAME, .disabled = !icons, .id = DM_SORT_NAME },
-        { .label = "Date modified", .chosen = by == SORT_DATE, .disabled = !icons,
+        { .label = "Name", .chosen = !own_order && by == SORT_NAME, .disabled = !icons,
+          .id = DM_SORT_NAME },
+        { .label = "Date modified", .chosen = !own_order && by == SORT_DATE, .disabled = !icons,
           .id = DM_SORT_DATE },
-        { .label = "Type", .chosen = by == SORT_TYPE, .disabled = !icons, .id = DM_SORT_TYPE },
-        { .label = "Size", .chosen = by == SORT_SIZE, .disabled = !icons, .id = DM_SORT_SIZE },
+        { .label = "Type", .chosen = !own_order && by == SORT_TYPE, .disabled = !icons,
+          .id = DM_SORT_TYPE },
+        { .label = "Size", .chosen = !own_order && by == SORT_SIZE, .disabled = !icons,
+          .id = DM_SORT_SIZE },
     };
     const struct menu_item fresh[] = {
         { .label = "Folder", .mark = KUI_MARK_FOLDER, .keys = "Ctrl+Shift+N", .disabled = !icons,
@@ -1685,6 +1689,9 @@ int main(int argc, char **argv)
         if (t < timeout)
             timeout = t;
         t = transfers_tick();
+        if (t < timeout)
+            timeout = t;
+        t = launcher_tick();            /* K1035: a drag's edge scrolling */
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {

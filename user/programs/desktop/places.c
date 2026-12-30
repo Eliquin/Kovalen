@@ -54,6 +54,7 @@
 #define PLACES_MAX      300             /* entries kept in desktop.conf    */
 #define PLACES_BYTES    (24 * 1024)     /* ... and about this much text    */
 #define PLACES_FAR      999             /* columns and rows beyond: refused */
+#define SEQUENCE_SECTION "icon-sequence" /* K1028: Auto arrange's own order */
 
 /* ------------------------------------------------------------- the grid -- */
 
@@ -274,13 +275,15 @@ struct key_list {
     char  (*keys)[PLACE_KEY_SIZE];
     size_t count, capacity;
     size_t bytes;                       /* the entries' text, about        */
+    const char *section;                /* NULL: PLACES_SECTION            */
 };
 
 static void collect_key(void *context, const char *section, const char *key, const char *text,
                         enum settings_type type, enum settings_source source)
 {
     struct key_list *l = context;
-    if (strcmp(section, PLACES_SECTION) != 0 || source != SETTINGS_FROM_USER ||
+    const char *wanted = l->section != NULL ? l->section : PLACES_SECTION;
+    if (strcmp(section, wanted) != 0 || source != SETTINGS_FROM_USER ||
         strlen(key) >= PLACE_KEY_SIZE)
         return;
     (void)type;
@@ -409,6 +412,157 @@ int places_forget(struct settings *s)
 size_t places_count(struct settings *s)
 {
     struct key_list l = { 0 };
+    settings_each(s, collect_key, &l);
+    free(l.keys);
+    return l.count;
+}
+
+/* ------------------------------------------- Auto arrange's own order -- */
+/*
+ * K1028: with Auto arrange on, an icon dragged onto the wallpaper is not
+ * refused but takes the place in the sequence nearest the drop, and the
+ * rest shift along (as Windows does). The sequence the person made is
+ * kept in desktop.conf beside the sort key ([icon-order] by = custom):
+ *
+ *   [icon-sequence]
+ *   p1f0c9a3be4d27781 = "4,Holiday photos"
+ *
+ * The key is the name's hash, as for [icons]; the value "RANK,NAME", the
+ * name matching (two names with one hash never take each other's rank).
+ * Ranks are 0..PLACES_FAR; the same limits as the places (PLACES_MAX
+ * entries, about PLACES_BYTES): icons past them have no rank and follow
+ * the ranked ones in name order, as icons new since the drag do.
+ */
+
+/* (count, moving, first, target): the new sequence. `out` gets the
+ * indexes 0..count-1 (the sequence now) in their new order: those not
+ * moving keep their order; the moving ones (in their order) are put back
+ * as one block placed so that `first` lands at position `target`
+ * (pulled into 0..count-1), or as near it as the block allows. Returns
+ * whether anything changed. Pure: the self-test checks it. */
+bool places_reorder(size_t count, const bool *moving, size_t first, long target, size_t *out)
+{
+    if (count == 0 || first >= count)
+        return false;
+    if (target < 0)
+        target = 0;
+    if ((size_t)target >= count)
+        target = (long)count - 1;
+    size_t block = 0, before_first = 0;
+    for (size_t i = 0; i < count; i++)
+        if (moving[i] || i == first) {
+            if (i < first)
+                before_first++;
+            block++;
+        }
+    size_t rest = count - block;
+    long at = target - (long)before_first;  /* where the block starts in the rest */
+    if (at < 0)
+        at = 0;
+    if ((size_t)at > rest)
+        at = (long)rest;
+    size_t k = 0, placed = 0;           /* placed: of the rest, so far     */
+    bool block_in = false;
+    for (size_t i = 0; i <= count; i++) {
+        bool in_block = i < count && (moving[i] || i == first);
+        if (in_block)
+            continue;
+        if (!block_in && (placed == (size_t)at || i == count)) {
+            for (size_t j = 0; j < count; j++)
+                if (moving[j] || j == first)
+                    out[k++] = j;
+            block_in = true;
+        }
+        if (i == count)
+            break;
+        out[k++] = i;
+        placed++;
+    }
+    bool changed = false;
+    for (size_t i = 0; i < count; i++)
+        changed |= out[i] != i;
+    return changed;
+}
+
+/* "RANK,NAME": the rank, and where the name starts. */
+static const char *parse_rank(const char *value, int32_t *rank)
+{
+    if (value == NULL || !parse_part(&value, ',', rank, PLACES_FAR))
+        return NULL;
+    return value;
+}
+
+bool sequence_rank(struct settings *s, const char *name, int32_t *rank)
+{
+    char key[PLACE_KEY_SIZE];
+    place_key(name, key);
+    int32_t r = 0;
+    const char *saved = parse_rank(settings_get_string(s, SEQUENCE_SECTION, key, NULL), &r);
+    if (saved == NULL || strcmp(saved, name) != 0)
+        return false;
+    *rank = r;
+    return true;
+}
+
+/* Every entry of [icon-sequence] removed (not saved). */
+static void sequence_clear(struct settings *s)
+{
+    struct key_list l = { .section = SEQUENCE_SECTION };
+    settings_each(s, collect_key, &l);
+    for (size_t k = 0; k < l.count; k++)
+        settings_remove(s, SEQUENCE_SECTION, l.keys[k]);
+    free(l.keys);
+}
+
+int sequence_store(struct settings *s, const char *const *names, size_t count)
+{
+    if (s == NULL)
+        return -EINVAL;
+    sequence_clear(s);
+    size_t bytes = 0;
+    int err = 0;
+    for (size_t i = 0; i < count && i <= PLACES_FAR && i < PLACES_MAX && err >= 0; i++) {
+        size_t more = PLACE_KEY_SIZE + 3 + 2 + 5 + 2 * strlen(names[i]) + 1;
+        if (bytes + more > PLACES_BYTES)
+            break;                      /* full: the rest follow by name   */
+        bytes += more;
+        char key[PLACE_KEY_SIZE], value[FILE_NAME_MAX + 8];
+        place_key(names[i], key);
+        snprintf(value, sizeof value, "%d,%s", (int)i, names[i]);
+        err = settings_set_string(s, SEQUENCE_SECTION, key, value);
+        if (err == -E2BIG)
+            err = 0;                    /* a line too long: no rank        */
+    }
+    int saved = settings_save(s);
+    return err < 0 ? err : saved;
+}
+
+int sequence_rename(struct settings *s, const char *from, const char *to)
+{
+    int32_t rank;
+    if (s == NULL || !sequence_rank(s, from, &rank))
+        return 0;
+    char key[PLACE_KEY_SIZE], value[FILE_NAME_MAX + 8];
+    place_key(from, key);
+    settings_remove(s, SEQUENCE_SECTION, key);
+    place_key(to, key);
+    snprintf(value, sizeof value, "%d,%s", (int)rank, to);
+    int err = settings_set_string(s, SEQUENCE_SECTION, key, value);
+    int saved = settings_save(s);
+    return err < 0 && err != -E2BIG ? err : saved;
+}
+
+int sequence_forget(struct settings *s)
+{
+    if (s == NULL)
+        return -EINVAL;
+    sequence_clear(s);
+    return settings_save(s);
+}
+
+size_t sequence_count(struct settings *s)
+{
+    struct key_list l = { .section = SEQUENCE_SECTION };
     settings_each(s, collect_key, &l);
     free(l.keys);
     return l.count;

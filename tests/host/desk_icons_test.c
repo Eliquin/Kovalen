@@ -56,6 +56,7 @@ static void defaults_are_the_old_grid(void)
         struct desk_grid g;
         desk_grid_make(&g, &p, areas[a][0], areas[a][1], areas[a][2], areas[a][3], 100, 0);
         CHECK(g.icon == 48 && g.cell_w == 86 && g.cell_h == 92 && g.label_top == 56 &&
+              g.label_px == 13 &&
               g.pad_top == 4);
         CHECK(g.columns == (areas[a][2] - 20) / 86 && g.rows == (areas[a][3] - 20) / 92);
         for (int32_t c = 0; c < g.columns; c += 3)
@@ -69,6 +70,54 @@ static void defaults_are_the_old_grid(void)
     struct desk_grid g;
     desk_grid_make(&g, &p, 0, 0, 1280, 720, 100, 40);
     CHECK(g.cell_h == 96);
+}
+
+/* K1024: the names' font grows with the picture and the scale - 13 px
+ * (the old cell exactly) at the defaults - and the cell's name room, its
+ * floor and the label height grow with it. */
+static void the_names_grow(void)
+{
+    CHECK(desk_label_px(DESK_ICON_SMALL, 100) == 13 && desk_label_px(DESK_ICON_MEDIUM, 100) == 13 &&
+          desk_label_px(DESK_ICON_LARGE, 100) == 13 && desk_label_px(DESK_ICON_XLARGE, 100) == 16);
+    CHECK(desk_label_px(DESK_ICON_MEDIUM, 125) == 16 &&
+          desk_label_px(DESK_ICON_MEDIUM, 150) == 20 &&
+          desk_label_px(DESK_ICON_MEDIUM, 200) == 28 && desk_label_px(DESK_ICON_XLARGE, 200) == 28);
+    CHECK(desk_label_px(DESK_ICON_XLARGE, 125) == 20 && desk_label_px(DESK_ICON_LARGE, 200) == 28);
+    /* nonsense in: medium, the scale pulled into range */
+    CHECK(desk_label_px((enum desk_icon_size)99, 100) == 13 &&
+          desk_label_px(DESK_ICON_MEDIUM, 7) == 13 && desk_label_px(DESK_ICON_SMALL, 100000) == 28);
+    /* every answer a size the font file holds */
+    for (int z = 0; z < DESK_ICON_SIZES; z++)
+        for (uint32_t sc = 50; sc <= 450; sc += 5) {
+            int32_t px = desk_label_px((enum desk_icon_size)z, sc);
+            CHECK(px == 13 || px == 16 || px == 20 || px == 28);
+        }
+    struct desk_icon_prefs p;
+    struct desk_grid g;
+    /* extra large at 200 %: a 28 px name, its room and the cell grown in
+     * step (38 * 28 / 13 beside the picture, 36 * 28 / 13 under it) */
+    desk_icon_prefs_read(&p, "extra-large", "top-left", 10, 10, 0, 0, "free", true);
+    desk_grid_make(&g, &p, 0, 0, 3840, 2160, 200, 0);
+    CHECK(g.label_px == 28 && g.icon == 192 && g.cell_w == 192 + 82 &&
+          g.cell_h == g.label_top + 78);
+    /* small at 200 %: the floor of 80 grows too (80 * 28 / 13) */
+    desk_icon_prefs_read(&p, "small", "top-left", 10, 10, 0, 0, "free", true);
+    desk_grid_make(&g, &p, 0, 0, 3840, 2160, 200, 0);
+    CHECK(g.label_px == 28 && g.icon == 64 && g.cell_w == 172);
+    /* the caller's measured room wins */
+    desk_grid_make(&g, &p, 0, 0, 3840, 2160, 200, 70);
+    CHECK(g.cell_h == g.label_top + 70);
+    /* large at 100 %: the cell of before (102 x 108) */
+    desk_icon_prefs_read(&p, "large", "top-left", 10, 10, 0, 0, "free", true);
+    desk_grid_make(&g, &p, 0, 0, 1280, 720, 100, 0);
+    CHECK(g.label_px == 13 && g.cell_w == 102 && g.cell_h == 108);
+    /* a grid with another name size is another layout */
+    struct desk_grid a, b;
+    desk_icon_prefs_default(&p);
+    desk_grid_make(&a, &p, 0, 0, 1920, 1080, 100, 0);
+    b = a;
+    b.label_px = 16;
+    CHECK(!desk_grid_same(&a, &b));
 }
 
 static void reading_is_forgiving(void)
@@ -428,6 +477,7 @@ static void free_placement(void)
 int main(void)
 {
     defaults_are_the_old_grid();
+    the_names_grow();
     reading_is_forgiving();
     the_grid();
     scaling_round_trips();

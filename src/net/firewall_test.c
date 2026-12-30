@@ -32,6 +32,10 @@
  *      K412: a cap set as NET_APP_CAP sets it is written by the firewall
  *      thread, comes back when the file is read again as at boot, and is
  *      gone from the file when taken away
+ *  firewall_shutdown_keeps_the_last_change_and_then_writes_nothing
+ *      K1079: firewall_shutdown waits for the thread's save, writes what
+ *      is still unsaved itself, and from then on the thread opens no
+ *      file (the volumes are being unmounted)
  *  firewall_conf_checksum_tells_bit_rot_from_the_file_written
  *      K404: one bit flipped anywhere in the text the kernel writes - in
  *      a rule that still reads as a rule too - is damage that may have
@@ -619,6 +623,41 @@ KTEST(firewall_app_caps_are_kept_across_a_reload)
     firewall_test_settle(5000);
     KCHECK_EQ(cap_in_memory("ktcapkeep"), 0u);
     KCHECK_EQ(cap_in_file("ktcapkeep"), 0);
+}
+
+/*
+ * K1079: shutdown. A change made just before it is kept, and once it has
+ * begun the thread opens no file (the volumes are being unmounted: a
+ * save half done kept /home's disk busy and lost the change). The cap
+ * path is a change the thread saves in the background, as a rule is.
+ */
+KTEST(firewall_shutdown_keeps_the_last_change_and_then_writes_nothing)
+{
+    firewall_test_settle(5000);
+    KCHECK_EQ(firewall_app_cap("ktshutcap", 222222), 0);   /* the thread is kicked */
+    firewall_shutdown(FIREWALL_SHUTDOWN_MS);
+    bool stopped = false, working = true;
+    firewall_test_file_work(&stopped, &working);
+    KCHECK(stopped && !working);
+    KCHECK_EQ(cap_in_file("ktshutcap"), 222222);           /* kept, by one or the other */
+    /* After it: a change waits in memory, the thread doesn't write it,
+     * however long it is given. */
+    KCHECK_EQ(firewall_app_cap("ktshutcap", 333333), 0);
+    thread_sleep_ms(300);
+    firewall_test_file_work(&stopped, &working);
+    KCHECK(stopped && !working);
+    KCHECK_EQ(cap_in_file("ktshutcap"), 222222);
+    /* A shutdown with the thread already out of file work writes what is
+     * unsaved itself. */
+    firewall_shutdown(FIREWALL_SHUTDOWN_MS);
+    KCHECK_EQ(cap_in_file("ktshutcap"), 333333);
+    /* Back to normal for the tests after this one. */
+    firewall_test_resume();
+    KCHECK_EQ(firewall_app_cap("ktshutcap", 0), 0);
+    firewall_test_settle(5000);
+    firewall_test_file_work(&stopped, &working);
+    KCHECK(!stopped);
+    KCHECK_EQ(cap_in_file("ktshutcap"), 0);
 }
 
 KTEST(firewall_rule_text_reads_back_what_it_writes)

@@ -23,8 +23,13 @@
  * first, then "file2" before "file10".
  * Two ways, as on Windows:
  *   Auto arrange    the icons always fill the grid in the sort order
- *                   (the menu's Sort by), nothing is saved, a drag onto
- *                   the wallpaper is refused (K1028: Windows reorders);
+ *                   (the menu's Sort by), no places are saved; an icon
+ *                   dragged onto the wallpaper takes the place in that
+ *                   sequence nearest the drop and the rest shift along
+ *                   (K1028, as Windows does) - the person's own order,
+ *                   saved in desktop.conf ([icon-order] by = custom and
+ *                   [icon-sequence], places.c) until a Sort by is chosen;
+ *                   icons new since then follow, in name order;
  *   placed by you   (the default) an icon dragged onto the wallpaper
  *                   itself (not onto a folder icon or a window) MOVES
  *                   THERE - with "Align icons to grid" (the default)
@@ -109,6 +114,9 @@
 #define JOB_BOX_MS      600         /* a copy this long gets its box      */
 #define DOUBLE_CLICK_MS 500
 #define DRAG_PIXELS     6           /* a press moved this far is a drag   */
+/* The chosen order (icons_sort): by = name, date, type, size, or custom
+ * (K1028: the person's own, from drags under Auto arrange). */
+#define ICON_ORDER_SECTION "icon-order"
 
 static struct {
     bool            available;          /* there is a Desktop folder       */
@@ -149,6 +157,7 @@ static struct {
     struct desk_icon_prefs prefs;
     bool            prefs_read;
     struct desk_grid grid;
+    const struct gfx_font *label_font;  /* the names' font in this grid    */
     /* Where each icon stands (places.c), in step with list.items. */
     struct icon_cell *cells;            /* column -1: not shown (no room)  */
     struct gfx_rect *at;                /* each shown one's box on screen  */
@@ -166,12 +175,26 @@ static struct {
 
 /* ------------------------------------------------------------- grid -- */
 
+/* K1024: the names' font for the person's icon size at the system scale
+ * now (desk_label_px: 13 px at the defaults, the desktop's UI font), and
+ * the room two lines of it take under the picture. */
+static const struct gfx_font *label_font(int32_t *label_h)
+{
+    const struct gfx_font *f =
+        gfx_font_get(GFX_FONT_SANS, desk_label_px(icons.prefs.size, desktop.choices.scale));
+    if (label_h != NULL)
+        *label_h = 2 * f->line_height + 2;      /* 36 at 13 px: DESK_LABEL_H */
+    return f;
+}
+
 /* The grid for the work area, the person's choices and the system
  * scale now. */
 static void grid_now(struct desk_grid *g)
 {
     struct gfx_rect w = work_area();
-    desk_grid_make(g, &icons.prefs, w.x, w.y, w.w, w.h, desktop.choices.scale, 0);
+    int32_t label_h;
+    (void)label_font(&label_h);
+    desk_grid_make(g, &icons.prefs, w.x, w.y, w.w, w.h, desktop.choices.scale, label_h);
 }
 
 static struct gfx_rect cell_at(int32_t column, int32_t row)
@@ -458,6 +481,7 @@ static void relayout(bool save_new)
     icons.shown = 0;
     icons.more = false;
     grid_now(&icons.grid);
+    icons.label_font = label_font(NULL);
     icons.columns = icons.grid.columns;
     icons.rows = icons.grid.rows;
     size_t n = icons.list.count;
@@ -552,6 +576,33 @@ static void store_and_relayout(const struct icon_cell *cells)
     relayout(false);                    /* of the session, not saved       */
 }
 
+/* K1028: a listing (sorted by name) put into the person's own order:
+ * the icons with a saved rank first, by rank, then the rest in the
+ * order they have (name: icons new since the last drag go at the end).
+ * No memory: left by name, shown all the same. */
+static void sequence_apply(struct listing *l)
+{
+    if (l->count < 2 || desktop.settings == NULL)
+        return;
+    /* The reading order's sort, reused: the rank as the "column", the
+     * listing's index breaking ties (stable). */
+    struct rank *r = malloc(2 * l->count * sizeof *r);
+    struct item *sorted = malloc(l->count * sizeof *sorted);
+    if (r != NULL && sorted != NULL) {
+        for (size_t i = 0; i < l->count; i++) {
+            int32_t rank;
+            bool has = sequence_rank(desktop.settings, item_name(l, &l->items[i]), &rank);
+            r[i] = (struct rank){ .index = (long)i, .column = has ? rank : INT32_MAX };
+        }
+        ranks_sort(r, r + l->count, l->count);
+        for (size_t i = 0; i < l->count; i++)
+            sorted[i] = l->items[r[i].index];
+        memcpy(l->items, sorted, l->count * sizeof *sorted);
+    }
+    free(r);
+    free(sorted);
+}
+
 /* Read the folder again, keeping the selection, the focus and a rename
  * by name. */
 static void reload(void)
@@ -575,6 +626,8 @@ static void reload(void)
         enum sort_key by = icons.prefs.arrange == DESK_ARRANGE_AUTO ? icons_sort_key()
                                                                     : SORT_NAME;
         listing_sort(&fresh, by, by == SORT_DATE || by == SORT_SIZE);
+        if (icons.prefs.arrange == DESK_ARRANGE_AUTO && icons_order_custom())
+            sequence_apply(&fresh);     /* K1028: the person's own order   */
     }
     /* Carry the selection over by name. */
     for (size_t i = 0; i < fresh.count; i++) {
@@ -1052,7 +1105,7 @@ static void draw_picture(struct gfx_surface *s, const struct app_icon *a, int32_
 
 static void draw_label(struct gfx_surface *s, long index, struct gfx_rect cell)
 {
-    const struct gfx_font *font = desktop.font;
+    const struct gfx_font *font = icons.label_font != NULL ? icons.label_font : desktop.font;
     const char *name = name_of(index);
     char shown[FILE_NAME_MAX];
     if (icons.list.items[index].kind == KIND_SHORTCUT) {
@@ -1109,11 +1162,12 @@ static void draw_more(struct gfx_surface *s)
              (long)icons.list.count - icons.shown);
     strlcpy(lines[1], "open in Files", sizeof lines[1]);
     int32_t y = cell.y + g->label_top;
-    for (int i = 0; i < 2; i++, y += desktop.font->line_height) {
-        int32_t w = gfx_text_width(desktop.font, lines[i]);
+    const struct gfx_font *font = icons.label_font != NULL ? icons.label_font : desktop.font;
+    for (int i = 0; i < 2; i++, y += font->line_height) {
+        int32_t w = gfx_text_width(font, lines[i]);
         int32_t x = cell.x + (g->cell_w - w) / 2;
-        gfx_draw_text(s, desktop.font, x + 1, y + 1, lines[i], gfx_rgba(0, 0, 0, 0xC0));
-        gfx_draw_text(s, desktop.font, x, y, lines[i], TEXT_LIGHT);
+        gfx_draw_text(s, font, x + 1, y + 1, lines[i], gfx_rgba(0, 0, 0, 0xC0));
+        gfx_draw_text(s, font, x, y, lines[i], TEXT_LIGHT);
     }
 }
 
@@ -1436,6 +1490,7 @@ static bool rename_commit(void)
     rename_stop();
     if (changes) {
         places_rename(desktop.settings, icons.rename_from, name);   /* it stays put */
+        sequence_rename(desktop.settings, icons.rename_from, name); /* K1028: its rank too */
         strlcpy(icons.select_after, name, sizeof icons.select_after);
         reload();
     }
@@ -2164,16 +2219,11 @@ static void drop_highlight(long index)
 
 /* Is a drag of our own icons, with these keys, over the wallpaper (no
  * folder icon: index -1) a move of the icons on it? Ctrl makes it a copy,
- * as in Windows. With Auto arrange on (K1023) they can't be put anywhere:
- * no move (the drop is refused; Windows reorders them - K1028). */
+ * as in Windows. With Auto arrange on it reorders them instead (K1028:
+ * reorder_to). */
 static bool is_reposition(long index, uint32_t modifiers)
 {
     return icons.own_drag && index < 0 && !(modifiers & MOD_CTRL) && is_shown(icons.drag_index);
-}
-
-static bool reposition_allowed(void)
-{
-    return icons.prefs.arrange == DESK_ARRANGE_FREE;
 }
 
 /* Free placement's drop (K1023, "Align icons to grid" off): every
@@ -2262,6 +2312,67 @@ static void reposition(int32_t x, int32_t y)
     free(moving);
 }
 
+/* K1028: Auto arrange's drop. The icons dropped at (x, y) - the one
+ * pressed and the other selected ones, in their order - take the place
+ * in the sequence (the reading order) of the cell nearest where the
+ * pressed one's picture was dropped (the grab's offset kept, as for a
+ * free drop); the rest shift along. The new sequence is the person's own
+ * order: saved ([icon-order] by = custom, [icon-sequence]) and used. */
+static void reorder_to(int32_t x, int32_t y)
+{
+    long first = icons.drag_index;
+    size_t n = icons.list.count;
+    struct gfx_rect from = cell_rect(first);
+    int32_t lx, ly, column, row;
+    desk_grid_from_screen(&icons.grid, from.x + (x - icons.drag_x), from.y + (y - icons.drag_y),
+                          &lx, &ly);
+    desk_grid_nearest(&icons.grid, lx, ly, &column, &row);
+    /* Under Auto arrange icon i of the listing stands in cell i of the
+     * reading order (none is saved anywhere), so the cell's number is
+     * the place in the sequence; the "N more" cell or one past the last
+     * icon means the end. */
+    long target = (long)column * icons.rows + row;
+    if (target >= icons.shown)
+        target = icons.shown - 1;
+    bool *moving = calloc(n + 1, sizeof *moving);
+    size_t *order = malloc((n + 1) * sizeof *order);
+    const char **names = malloc((n + 1) * sizeof *names);
+    if (moving != NULL && order != NULL && names != NULL) {
+        for (size_t i = 0; i < n; i++)
+            moving[i] = icons.list.items[i].selected && is_shown((long)i);
+        if (places_reorder(n, moving, (size_t)first, target, order)) {
+            for (size_t i = 0; i < n; i++)
+                names[i] = name_of((long)order[i]);
+            int err = settings_set_string(desktop.settings, ICON_ORDER_SECTION, "by", "custom");
+            if (err == 0)
+                err = sequence_store(desktop.settings, names, n);
+            if (err < 0) {
+                /* Not kept (a full or read-only disk): shown so all the
+                 * same until the folder is read again, and said. */
+                notify("Desktop", "The icons' new order couldn't be saved.", "info");
+            }
+            /* The listing in its new order now, so it shows at once,
+             * saved or not (a reread of a saved order sorts the same). */
+            struct item *sorted = malloc(n * sizeof *sorted);
+            if (sorted != NULL) {
+                for (size_t i = 0; i < n; i++)
+                    sorted[i] = icons.list.items[order[i]];
+                memcpy(icons.list.items, sorted, n * sizeof *sorted);
+                free(sorted);
+                icons.focus = icons.anchor = -1;
+                for (size_t i = 0; i < n; i++)
+                    if (strcmp(name_of((long)i), icons.drag_name) == 0)
+                        icons.focus = icons.anchor = (long)i;
+                icons.drag_index = icons.focus;
+                relayout(false);
+            }
+        }
+    }
+    free(moving);
+    free(order);
+    free(names);
+}
+
 uint32_t icons_drag_over(const char *const *paths, size_t count, int32_t x, int32_t y,
                          uint32_t modifiers, uint32_t allowed)
 {
@@ -2273,7 +2384,7 @@ uint32_t icons_drag_over(const char *const *paths, size_t count, int32_t x, int3
     long index = drop_target(paths, count, x, y, dest);
     drop_highlight(index);
     if (is_reposition(index, modifiers))   /* "Move": the icons, on the wallpaper */
-        return reposition_allowed() ? allowed & DROP_MOVE : 0;
+        return allowed & DROP_MOVE;
     /* The decision stats the files: only again when something changed. */
     if (icons.drop_known && strcmp(dest, icons.drop_dest) == 0 &&
         modifiers == icons.drop_modifiers)
@@ -2299,7 +2410,9 @@ void icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y, ui
     char dest[FILE_PATH_MAX];
     long index = drop_target(paths, count, x, y, dest);
     if (action == DROP_MOVE && is_reposition(index, 0)) {   /* (Ctrl: a copy) */
-        if (reposition_allowed())
+        if (icons.prefs.arrange == DESK_ARRANGE_AUTO)
+            reorder_to(x, y);           /* K1028: a new order              */
+        else
             reposition(x, y);           /* no file moves: the icons do     */
         return;
     }
@@ -2323,8 +2436,14 @@ void icons_drag_done(bool dropped, uint32_t action)
  * ("icon-order" by = name, date, type or size) so the menu's dot is
  * right after a restart. Name and type go A to Z; date and size newest
  * and largest first, as people look for what they just saved. */
-#define ICON_ORDER_SECTION "icon-order"
 static const char *const sort_words[] = { "name", "date", "type", "size" };
+
+bool icons_order_custom(void)
+{
+    const char *by = desktop.settings != NULL
+                   ? settings_get_string(desktop.settings, ICON_ORDER_SECTION, "by", NULL) : NULL;
+    return by != NULL && strcmp(by, "custom") == 0;
+}
 
 enum sort_key icons_sort_key(void)
 {
@@ -2342,6 +2461,10 @@ void icons_sort(enum sort_key key)
         return;
     bool saved = settings_set_string(desktop.settings, ICON_ORDER_SECTION, "by",
                                      sort_words[key]) == 0;
+    /* K1028: a sort chosen replaces the person's own order. (Saved with
+     * the key below; if the key can't be set, the order stays too.) */
+    if (saved)
+        (void)sequence_forget(desktop.settings);
     if (icons.prefs.arrange == DESK_ARRANGE_AUTO) {
         /* K1023: Auto arrange keeps the order itself; the places the person
          * had (unused while it is on) are left alone. */
@@ -2578,6 +2701,78 @@ static void layout_drop(long index, int32_t dx, int32_t dy)
     icons.drag_index = -1;
 }
 
+/* K1028's drop under Auto arrange, as dnd.c gives it: `name` pressed
+ * (its picture grabbed 5 px in), dropped with the pointer at (x, y). The
+ * answer the drag got over the wallpaper. `keep`: the selection as it is
+ * (the pressed one added), else only the pressed one selected. */
+static uint32_t layout_reorder_with(const char *name, int32_t x, int32_t y, bool keep)
+{
+    long index = index_of(name);
+    if (!is_shown(index))
+        return 0;
+    for (size_t i = 0; i < icons.list.count && !keep; i++)
+        icons.list.items[i].selected = false;
+    icons.list.items[index].selected = true;
+    struct gfx_rect a = icons.at[index];
+    const char *none[] = { "x" };
+    icons.own_drag = true;
+    icons.drag_index = index;
+    strlcpy(icons.drag_name, name, sizeof icons.drag_name);
+    icons.drag_x = a.x + 5;
+    icons.drag_y = a.y + 5;
+    uint32_t answer = icons_drag_over(none, 1, x, y, 0, DROP_COPY | DROP_MOVE);
+    icons_drop(none, 1, x, y, DROP_MOVE);
+    icons.own_drag = false;
+    icons.drag_index = -1;
+    return answer;
+}
+
+static uint32_t layout_reorder(const char *name, int32_t x, int32_t y)
+{
+    return layout_reorder_with(name, x, y, false);
+}
+
+static uint32_t layout_reorder_keep(const char *name, int32_t x, int32_t y)
+{
+    return layout_reorder_with(name, x, y, true);
+}
+
+/* Do the shown icons stand in this reading order ("f01 f00 ...", the
+ * names without ".txt")? */
+static bool layout_sequence(const char *names)
+{
+    char want[FILE_NAME_MAX + 8];
+    const char *p = names;
+    for (long k = 0; k < icons.shown; k++) {
+        size_t n = 0;
+        while (p[n] != '\0' && p[n] != ' ')
+            n++;
+        if (n == 0 || n + 5 > sizeof want)
+            return false;
+        memcpy(want, p, n);
+        strlcpy(want + n, ".txt", sizeof want - n);
+        if (strcmp(name_of(icons.order[k]), want) != 0)
+            return false;
+        p += n;
+        p += *p == ' ';
+    }
+    return *p == '\0';
+}
+
+static bool file_has(const char *path, const char *part)
+{
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    static char text[SETTINGS_FILE_MAX + 1];
+    long n = file_read(h, text, SETTINGS_FILE_MAX);
+    handle_close(h);
+    if (n < 0)
+        return false;
+    text[n] = '\0';
+    return strstr(text, part) != NULL;
+}
+
 /*
  * The icons laid out with the person's choices, on a folder and a
  * desktop.conf of the test's own: the defaults are the old grid; a large
@@ -2586,8 +2781,9 @@ static void layout_drop(long index, int32_t dx, int32_t dy)
  * back; a drop onto another icon moved aside; a smaller screen and
  * another scale (on the area, nothing overlapping, the saved place kept);
  * Auto arrange and back (the places kept as they stand); Align to grid
- * turned on (snapped and saved); a drop refused under Auto arrange; and
- * hostile values in the file.
+ * turned on (snapped and saved); a drop under Auto arrange reordering
+ * (K1028: kept, new icons at the end, a block of several, a sort chosen
+ * ends it); and hostile values in the file.
  */
 static void selftest_layout(const char *root)
 {
@@ -2708,21 +2904,88 @@ static void selftest_layout(const char *root)
     desk_icon_prefs_read(&p, "extra-large", "top-left", 10, 10, 0, 0, "free", false);
     layout_use(&p);
     CHECK(layout_sound(desktop.work), "extra large: nothing overlapping");
+    /* K1024: the names grow with the picture and the scale - the font the
+     * labels are drawn in is the one laid out for, its two lines the
+     * room under the picture; at the defaults the old 13 px. */
+    desktop.choices.scale = 200;
+    grid_check();
+    CHECK(icons.label_font != NULL && icons.label_font->size == 28 &&
+          icons.grid.label_px == 28 &&
+          icons.grid.cell_h - icons.grid.label_top == 2 * icons.label_font->line_height + 2 &&
+          layout_sound(desktop.work), "extra large at 200 %%: names in %d px, %d px under",
+          icons.label_font != NULL ? icons.label_font->size : -1,
+          icons.grid.cell_h - icons.grid.label_top);
+    desktop.choices.scale = 100;
+    desk_icon_prefs_read(&p, "medium", "top-left", 10, 10, 0, 0, "free", false);
+    layout_use(&p);                     /* (not snapped: the free place stays) */
+    CHECK(icons.label_font != NULL && icons.label_font->size == 13 && icons.grid.cell_h == 92,
+          "medium at 100 %%: names in 13 px, cells 92 high");
 
-    /* Auto arrange: they flow in order, a drop is refused, the old places
-     * stay in the file unused. */
+    /* Auto arrange: they flow in order, the old places stay in the file
+     * unused. */
     desk_icon_prefs_read(&p, "medium", "top-left", 10, 10, 0, 0, "auto", false);
     layout_use(&p);
     CHECK(layout_flows() && layout_sound(desktop.work), "auto arrange: in order");
     places_want(desktop.settings, "f00.txt", &w);
     CHECK(w.free && w.x == 343, "the free place left in the file");
-    icons.own_drag = true;
-    icons.drag_index = index_of("f03.txt");
-    const char *none[] = { "x" };
-    CHECK(icons_drag_over(none, 1, 700, 400, 0, DROP_COPY | DROP_MOVE) == 0,
-          "a drop on the wallpaper is refused while auto arrange decides");
-    icons.own_drag = false;
-    icons.drag_index = -1;
+    /* K1028: a drop on the wallpaper reorders - the icon takes the place
+     * nearest the drop, the rest shift along - and the person's own order
+     * is kept (desktop.conf), across a reread and a restart. */
+    struct gfx_rect cell5 = icons.at[index_of("f05.txt")];
+    CHECK(layout_reorder("f00.txt", cell5.x + 20, cell5.y + 30) == DROP_MOVE,
+          "a drop on the wallpaper is a move under auto arrange");
+    CHECK(layout_sequence("f01 f02 f03 f04 f05 f00 f06 f07 f08 f09 f10 f11") &&
+          icons.at[index_of("f00.txt")].x == cell5.x &&
+          icons.at[index_of("f00.txt")].y == cell5.y && layout_sound(desktop.work),
+          "f00 dropped on f05's cell takes it, the rest shift: at (%d,%d)",
+          icons.at[index_of("f00.txt")].x, icons.at[index_of("f00.txt")].y);
+    snprintf(path, sizeof path, "%s/desktop.conf", root);
+    CHECK(icons_order_custom() && file_has(path, "custom") && file_has(path, "[icon-sequence]") &&
+          file_has(path, "\"5,f00.txt\""), "the own order saved in desktop.conf");
+    reload();
+    CHECK(layout_sequence("f01 f02 f03 f04 f05 f00 f06 f07 f08 f09 f10 f11"), "kept on a reread");
+    settings_close(desktop.settings);
+    desktop.settings = settings_open_in(root, "desktop");
+    icons_settings_changed();
+    reload();
+    CHECK(layout_sequence("f01 f02 f03 f04 f05 f00 f06 f07 f08 f09 f10 f11") &&
+          icons.prefs.arrange == DESK_ARRANGE_AUTO, "kept after a restart");
+    /* A new icon follows the ordered ones (in name order). */
+    snprintf(path, sizeof path, "%s/a-new.txt", desk);
+    int nh = file_open(path, FILE_WRITE | FILE_CREATE);
+    CHECK(nh >= 0, "made %s", path);
+    if (nh >= 0)
+        handle_close(nh);
+    reload();
+    CHECK(layout_sequence("f01 f02 f03 f04 f05 f00 f06 f07 f08 f09 f10 f11 a-new"),
+          "a new icon goes at the end");
+    file_delete(path);
+    reload();
+    /* Several selected: they go as one block, the pressed one at the drop. */
+    for (size_t i = 0; i < icons.list.count; i++)
+        icons.list.items[i].selected = strcmp(name_of((long)i), "f10.txt") == 0 ||
+                                       strcmp(name_of((long)i), "f11.txt") == 0;
+    struct gfx_rect cell0 = icons.at[icons.order[0]];
+    CHECK(layout_reorder_keep("f11.txt", cell0.x + 4, cell0.y + 4) == DROP_MOVE &&
+          layout_sequence("f10 f11 f01 f02 f03 f04 f05 f00 f06 f07 f08 f09"),
+          "two selected, f11 pressed onto the first cell: as a block, f11 as near as it goes");
+    /* Dropped past the last icon: the end. */
+    CHECK(layout_reorder("f10.txt", 1200, 650) == DROP_MOVE &&
+          layout_sequence("f11 f01 f02 f03 f04 f05 f00 f06 f07 f08 f09 f10"),
+          "dropped past the last icon: at the end");
+    /* A renamed icon keeps its rank. */
+    CHECK(sequence_rename(desktop.settings, "f00.txt", "g00.txt") == 0, "renamed");
+    {
+        int32_t rank = -1;
+        CHECK(sequence_rank(desktop.settings, "g00.txt", &rank) && rank == 6 &&
+              !sequence_rank(desktop.settings, "f00.txt", &rank), "the rank goes with the name");
+        CHECK(sequence_rename(desktop.settings, "g00.txt", "f00.txt") == 0, "renamed back");
+    }
+    /* A sort chosen ends the own order. */
+    icons_sort(SORT_NAME);
+    CHECK(!icons_order_custom() && sequence_count(desktop.settings) == 0 &&
+          layout_sequence("f00 f01 f02 f03 f04 f05 f06 f07 f08 f09 f10 f11"),
+          "Sort by name: the own order forgotten, by name again");
     /* ... and back: they stay as auto arrange put them, saved so. */
     p.arrange = DESK_ARRANGE_FREE;
     layout_use(&p);

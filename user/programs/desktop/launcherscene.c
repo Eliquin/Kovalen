@@ -199,6 +199,101 @@ static void hostile(void)
     popup_close();
 }
 
+/* K1035: an app dragged near the grid's bottom edge scrolls it by itself,
+ * a row at a time at a bounded speed, to the last row and no further; in
+ * the middle it doesn't; near the top it scrolls back; the wheel works
+ * mid-drag; let go over the search row, nothing changes. The launcher is
+ * open with many apps (more rows than shown). */
+static void edge_scroll(void)
+{
+    uint64_t was_now = desktop.now;
+    int c, vis, total, scroll;
+    struct input_event wheel = { .type = INPUT_EVENT_POINTER, .x = popup.rect.x + 100,
+                                 .y = popup.rect.y + 300, .wheel = 100 };
+    popup.pointer(&wheel);              /* to the top */
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    struct gfx_rect box = { 0 };
+    for (int i = 0; i < c * vis && box.w == 0; i++)
+        box = launcher_tile_box(i);
+    LCHECK(scroll == 0 && box.w > 0 && vis < total, "edge scroll: an app tile to drag");
+    if (box.w == 0)
+        return;
+    int stacks = app_stack_count;
+    int32_t x = box.x + box.w / 2, y = box.y + box.h / 2;
+    struct input_event e = { .type = INPUT_EVENT_POINTER, .x = x, .y = y,
+                             .buttons = BUTTON_LEFT, .changed = BUTTON_LEFT };
+    popup.pointer(&e);                  /* press */
+    e.changed = 0;
+    e.y = y + 12;
+    popup.pointer(&e);                  /* past the drag threshold */
+    desktop.now = 1000000;
+    LCHECK(launcher_tick() == UINT64_MAX, "edge scroll: nothing in the middle");
+    e.y = popup.rect.y + popup.rect.h - 9;      /* the very bottom edge */
+    popup.pointer(&e);
+    uint64_t first = launcher_tick();
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 0 && first > 0 && first < 450,
+           "edge scroll: a moment before the first row (%llu ms), none yet (%d)",
+           (unsigned long long)first, scroll);
+    desktop.now += first;
+    (void)launcher_tick();
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 1, "edge scroll: one row when due: %d", scroll);
+    (void)launcher_tick();
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 1, "edge scroll: never two rows at one time: %d", scroll);
+    /* late passes never make up rows: one per pass at most, then stop */
+    int passes = 0, last = scroll;
+    bool bounded = true;
+    while (passes++ < 4 * total) {
+        desktop.now += 5000;
+        uint64_t next = launcher_tick();
+        launcher_grid_facts(&c, &vis, &total, &scroll);
+        bounded &= scroll - last <= 1;
+        last = scroll;
+        if (next == UINT64_MAX)
+            break;
+    }
+    LCHECK(bounded && scroll == total - vis, "edge scroll: a row a pass, to the end: %d of %d",
+           scroll, total - vis);
+    desktop.now += 5000;
+    LCHECK(launcher_tick() == UINT64_MAX, "edge scroll: stops at the end");
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == total - vis, "edge scroll: no further than the end: %d", scroll);
+    /* near the top: back up, to the first row */
+    struct gfx_rect top_box = { 0 };
+    for (int i = scroll * c; i < (scroll + 1) * c && top_box.w == 0; i++)
+        top_box = launcher_tile_box(i);
+    LCHECK(top_box.w > 0, "edge scroll: a tile in the first row shown");
+    e.y = top_box.y + 2;
+    popup.pointer(&e);
+    for (passes = 0; passes < 4 * total; passes++) {
+        desktop.now += 5000;
+        if (launcher_tick() == UINT64_MAX)
+            break;
+    }
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 0, "edge scroll: near the top, back to the first row: %d", scroll);
+    /* the wheel works mid-drag */
+    e.y = y;
+    popup.pointer(&e);
+    struct input_event w2 = e;
+    w2.wheel = -1;
+    popup.pointer(&w2);
+    launcher_grid_facts(&c, &vis, &total, &scroll);
+    LCHECK(scroll == 3, "edge scroll: the wheel mid-drag: %d", scroll);
+    /* let go over the search row: no stack made, the drag over */
+    e.y = popup.rect.y + LAUNCHER_HEADER_H + 10;
+    popup.pointer(&e);
+    e.buttons = 0;
+    e.changed = BUTTON_LEFT;
+    popup.pointer(&e);
+    desktop.now += 5000;
+    LCHECK(app_stack_count == stacks && launcher_tick() == UINT64_MAX,
+           "edge scroll: let go over the search row, nothing changed");
+    desktop.now = was_now;
+}
+
 /* The size follows the grid. */
 static void sizes(void)
 {
@@ -299,6 +394,7 @@ static void sizes(void)
         popup.key(&down);
     launcher_grid_facts(&c, &vis, &total, &scroll);
     LCHECK(scroll >= 2, "the arrows scroll the grid: %d", scroll);
+    edge_scroll();
 
     /* (K1043) a most height: taken live while open, cut to it, the
      * same width, the wheel and the arrows scroll the rest */
