@@ -65,9 +65,18 @@ static int selftest(void)
     if (pid <= 0)
         return 1;
     snprintf(pid_text, sizeof pid_text, "%ld", (long)pid);
+    /* The sleeper is our child, suspend's sibling: not suspend's own
+     * child, and suspend runs here outside the foreground - the kernel's
+     * rule (audit 7, K970: freezing follows SIGNAL_SEND's foreground
+     * rule) refuses, and suspend must say which rule. Run from the
+     * foreground it is suspended. Either way the answer is clear, as in
+     * kill's self-test. */
     const char *act_argv[] = { "suspend", pid_text };
-    COMMAND_CHECK(failures, command_run_capture(act_argv, 2, out, sizeof out) == 0 &&
-                            command_contains(out, "is suspended"), "suspends it");
+    int r = command_run_capture(act_argv, 2, out, sizeof out);
+    COMMAND_CHECK(failures, (r == 0 && command_contains(out, "is suspended")) ||
+                            (r == 1 && command_contains(out, "foreground")),
+                  "suspends it, or names the rule that refused");
+    /* Resuming stays open to the sleeper's parent either way. */
     COMMAND_CHECK(failures, process_resume(pid) == 0, "resume it");
     const char *self[] = { "suspend", "suspend" };
     COMMAND_CHECK(failures, command_run_capture(self, 2, out, sizeof out) == 1,
