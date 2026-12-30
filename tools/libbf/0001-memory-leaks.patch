@@ -1,0 +1,36 @@
+0001-memory-leaks.patch - two memory leaks in LibBF 2025-06-03, found by
+KCalculator's fuzzer (tools/fuzz/kcalc) with LeakSanitizer. Applied by
+user/musl/musl.mk when the tarball is unpacked; offered upstream to
+Fabrice Bellard (PLAN.md K940).
+
+1. bf_atof: a decimal number whose exponent overflows ("99E99999999999999999")
+   returned through "goto done" without freeing the temporary a_s it parses
+   the digits into (the other error paths free it).
+2. check_exact_power2n (used by bf_pow for a power with a fractional binary
+   part, 9^0.5): the temporary T was never freed, on either return.
+
+--- a/libbf.c
++++ b/libbf.c
+@@ -3091,6 +3091,8 @@
+                     bf_set_inf(r, is_neg);
+                     ret = BF_ST_OVERFLOW | BF_ST_INEXACT;
+                 }
++                if (a != r)
++                    bf_delete(a);
+                 goto done;
+             }
+             p++;
+@@ -4642,9 +4644,12 @@
+     for(i = 0; i < n; i++) {
+         if (i != 0)
+             bf_set(T, r);
+-        if (bf_sqrtrem(r, NULL, T) != 0)
++        if (bf_sqrtrem(r, NULL, T) != 0) {
++            bf_delete(T);
+             return FALSE;
++        }
+     }
++    bf_delete(T);
+     r->expn += er;
+     return TRUE;
+ }
