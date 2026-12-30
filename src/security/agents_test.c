@@ -646,6 +646,52 @@ KTEST(agent_timed_grant_taken_back_lets_the_expiry_thread_rest)
     KCHECK(rested_again);               /* the agent removed with it */
 }
 
+/* Review of K938: a timed grant added while the expiry thread is between
+ * its look for the next end and its wait is not missed. The hook adds it
+ * there, once; before, the thread went to its idle wait with the kick
+ * already spent, and the grant's end waited for some later kick. */
+static uint32_t gap_agent;
+static bool gap_armed;
+static volatile int64_t gap_grant;
+
+static void grant_in_the_gap(void)
+{
+    if (__atomic_exchange_n(&gap_armed, false, __ATOMIC_ACQ_REL))
+        gap_grant = grant_text(gap_agent, "read " IN " for 1h");
+}
+
+KTEST(agent_timed_grant_added_between_look_and_wait_is_not_missed)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-gap", f.uid, UID_ROOT, &id), 0);
+    int64_t first = grant_text(id, "read " IN " for 1h");
+    bool timed = first > 0 && expiry_waits(true, 2000);
+    gap_agent = id;
+    gap_grant = 0;
+    __atomic_store_n(&gap_armed, true, __ATOMIC_RELEASE);
+    agents_set_expiry_gap_hook_for_tests(grant_in_the_gap);
+    /* Taken back: the thread wakes, finds nothing timed, and the hook
+     * adds the second grant before it waits. */
+    bool revoked = first > 0 && agent_revoke(id, (uint32_t)first, UID_ROOT) == 0;
+    uint64_t until = timer_uptime_ms() + 2000;
+    while (__atomic_load_n(&gap_armed, __ATOMIC_ACQUIRE) && timer_uptime_ms() < until)
+        thread_sleep_ms(5);
+    bool hooked = !__atomic_load_n(&gap_armed, __ATOMIC_ACQUIRE);
+    agents_set_expiry_gap_hook_for_tests(NULL);
+    __atomic_store_n(&gap_armed, false, __ATOMIC_RELEASE);
+    bool seen = expiry_waits(true, 2000);       /* it waits for the new grant's end */
+    bool removed = agent_remove(id, UID_ROOT) == 0;
+    teardown();
+    KCHECK(timed);
+    KCHECK(revoked);
+    KCHECK(removed);
+    KCHECK(hooked);
+    KCHECK(gap_grant > 0);
+    KCHECK(seen);
+}
+
 /* ------------------------------------------------------------- network -- */
 
 KTEST(agent_network_needs_a_grant_or_a_rule)
@@ -932,16 +978,17 @@ KTEST(agent_removed_ends_a_program_started_during_its_stop)
     teardown();
 }
 
-/* Audit 8 (K981): a timed grant added while the expiry thread was between
- * looking for the next end and waiting: before, its kick found no waiter
- * and the thread slept on towards the old end (an hour here), so the new
- * grant's end closed nothing. */
+/* Audit 8 (K981; the same fix as the review of K938 above, which covers
+ * the idle wait): here the thread already waits for an end an hour away,
+ * and a 1 s grant added between its look and its wait must still end. */
 static uint32_t expiry_hook_agent;
 static int64_t  expiry_hook_grant;
+static bool     expiry_hook_armed;
 
 static void expiry_hook(void)
 {
-    expiry_hook_grant = grant_text(expiry_hook_agent, "read " IN " for 1s");
+    if (__atomic_exchange_n(&expiry_hook_armed, false, __ATOMIC_ACQ_REL))
+        expiry_hook_grant = grant_text(expiry_hook_agent, "read " IN " for 1s");
 }
 
 KTEST(agent_grant_added_while_the_expiry_thread_looks_still_ends)
@@ -952,12 +999,13 @@ KTEST(agent_grant_added_while_the_expiry_thread_looks_still_ends)
     KCHECK_EQ(agent_create("ktag-kick", f.uid, UID_ROOT, &id), 0);
     expiry_hook_agent = id;
     expiry_hook_grant = 0;
-    agents_test_expiry_hook(expiry_hook);
+    __atomic_store_n(&expiry_hook_armed, true, __ATOMIC_RELEASE);
+    agents_set_expiry_gap_hook_for_tests(expiry_hook);
     int64_t far = grant_text(id, "write " OUT " for 1h");   /* kicks the thread */
     KCHECK(far > 0);
     for (int i = 0; i < 100 && expiry_hook_grant == 0; i++)
         thread_sleep_ms(10);
-    agents_test_expiry_hook(NULL);
+    agents_set_expiry_gap_hook_for_tests(NULL);
     KCHECK(expiry_hook_grant > 0);
     struct agent_info info;
     for (int i = 0; i < 60 && agent_info_get(id, &info) == 0 && info.grants > 1; i++)

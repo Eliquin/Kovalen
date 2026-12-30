@@ -158,6 +158,12 @@ static struct mutex    pause_mutex = MUTEX_INIT(pause_mutex, "agent pause"); /* 
 static struct wait_queue expiry_queue = WAIT_QUEUE_INIT(expiry_queue, "agent grants ending");
 static bool            expiry_started;
 static struct spinlock expiry_lock = SPINLOCK_INIT("agent grants ending");
+/* Raised by every kick (expiry_lock): the thread reads it before it looks
+ * for the next end and waits only if no kick came meanwhile - a grant
+ * added between its look and its wait is never missed (review of K938). */
+static uint64_t        expiry_seq;
+/* Test hook: called by the thread between its look and its wait. */
+static void (*expiry_gap_hook)(void);
 /* Questions to the person (TK5b): their ids, and how long they wait. */
 static uint32_t        next_question = 1;
 uint64_t agents_ask_wait_ms = AGENT_ASK_WAIT_MS;
@@ -1873,41 +1879,29 @@ static void end_grants(uint64_t now)
     security_service_kick();
 }
 
-/* Kicks counted under expiry_lock (audit 8, K981): the thread reads the
- * count before it looks for the next end and waits only if no kick came
- * in between. Before, a timed grant added between next_end() and the
- * wait found nobody to wake, and the thread slept on the stale end -
- * for ever when there had been none - so what the grant covered was
- * never closed when it ended. */
-static uint64_t expiry_kicks;           /* expiry_lock */
-static void (*expiry_test_hook)(void);  /* tests: between the look and the wait */
-
-void agents_test_expiry_hook(void (*hook)(void))
-{
-    __atomic_store_n(&expiry_test_hook, hook, __ATOMIC_RELEASE);
-}
-
 __attribute__((noreturn)) static int expiry_thread(void *argument)
 {
     (void)argument;
     cred_set_current(CRED_ROOT);
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&expiry_lock);
-        uint64_t kicks = expiry_kicks;
+        uint64_t seen = expiry_seq;
         spin_unlock_irqrestore(&expiry_lock, flags);
         uint64_t end = next_end();
-        void (*hook)(void) = __atomic_exchange_n(&expiry_test_hook, NULL, __ATOMIC_ACQ_REL);
+        void (*hook)(void) = __atomic_load_n(&expiry_gap_hook, __ATOMIC_ACQUIRE);
         if (hook != NULL)
             hook();
         flags = spin_lock_irqsave(&expiry_lock);
         /* With no timed grant it waits for work: an idle wait (K126), or
          * the watchdog took the thread for hung after 120 s without a
          * timed grant (found by the full test run, 29 December 2026).
-         * The clock is read once: read twice, a millisecond ticking over
-         * between the test and the subtraction wrapped it into a wait of
+         * A kick since its look: it looks again first. The clock is read
+         * once (audit 8): read twice, a millisecond ticking over between
+         * the test and the subtraction wrapped it into a wait of
          * centuries. */
+        bool kicked = expiry_seq != seen;
         uint64_t now = timer_uptime_ms();
-        if (kicks != expiry_kicks)
+        if (kicked)
             ;                           /* a kick came: look again */
         else if (end == UINT64_MAX)
             wait_queue_wait_idle(&expiry_queue, &expiry_lock, WAIT_FOREVER);
@@ -1920,10 +1914,15 @@ __attribute__((noreturn)) static int expiry_thread(void *argument)
     }
 }
 
+void agents_set_expiry_gap_hook_for_tests(void (*hook)(void))
+{
+    __atomic_store_n(&expiry_gap_hook, hook, __ATOMIC_RELEASE);
+}
+
 static void expiry_kick(void)
 {
     uint64_t flags = spin_lock_irqsave(&expiry_lock);
-    expiry_kicks++;
+    expiry_seq++;
     wait_queue_wake_all(&expiry_queue);
     spin_unlock_irqrestore(&expiry_lock, flags);
 }

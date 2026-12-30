@@ -460,7 +460,7 @@ more than one review are listed once.
 | A FAT32 stick inserted at the login screen (no encrypted homes) becomes the accounts store | security (L4) | true (physical access) | K998 (3) |
 | Microphone and camera consent per /bin program and per path | security (L5), maturity (6) | true | K998 (2) |
 | Key slots survive where the code can't reach them; the volume key never changes | security (L6), maturity (4) | true | K997 (4) |
-| The grant-expiry thread can miss a kick (a new timed grant waits for the stale end, for ever if none) | concurrency (C3) | confirmed (not fixed on wip/debt51) | K981 fixed |
+| The grant-expiry thread can miss a kick (a new timed grant waits for the stale end, for ever if none) | concurrency (C3) | confirmed (fixed the same way on wip/debt51 in 6454d4b at the same time; merged, one fix kept) | K981 fixed (plus the clock read once) |
 | Standard handles handed to a new program escape a revocation between take and install | concurrency (C4) | confirmed | K990 fixed |
 | The stop key waits on control_mutex, which a revocation holds while it waits on an agent's agent_map_lock | concurrency (C5) | confirmed | K991 fixed: pause_mutex |
 | A home's delete runs under homes_lock (every login and SYS_SESSION waits) | concurrency (C6) | confirmed | K992 fixed: renamed aside under the lock, deleted after |

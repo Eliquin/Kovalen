@@ -207,13 +207,14 @@ size_t agent_record_format(const struct agent_record *r, const char *name, char 
  * paused one stays paused). */
 void agent_may_run_again(uint32_t id);
 
-/* For tests (audit 8): a one-shot hook the grant-expiry thread calls
- * between looking for the next end and waiting (K981), and one
- * agent_remove calls between its stop and its removal (K982). */
-void agents_test_expiry_hook(void (*hook)(void));
+/* For tests (audit 8, K982): a one-shot hook agent_remove calls between
+ * its stop and its removal. */
 void agents_test_remove_hook(void (*hook)(uint32_t id));
 /* For tests (K989): the "records lost" notice agents_records_pending
  * starts with, into `size` (> 1) bytes; its length (< size). */
 size_t agents_test_lost_notice(char *out, size_t size, uint64_t lost, const char *name);
+/* For tests: called by the expiry thread between its look for the next
+ * grant to end and its wait (NULL: none). */
+void agents_set_expiry_gap_hook_for_tests(void (*hook)(void));
 
 #endif
