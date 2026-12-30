@@ -248,8 +248,10 @@ safe when that is not known (K711: the owner may choose to refuse such
 a stick instead). A sync that comes while another sync's flush of the
 same disk is still on its way waits for that flush and takes its
 result. While a disk is away, the background flusher and the cache's
-room-making pass it by, so the other disks' saves are not held up, and
-a shutdown does not wait for it: a drop during shutdown loses the kept
+room-making pass it by, so the other disks' saves are not held up - a
+drop in the middle of the flusher's own write to it makes that write
+wait, but a spare flusher thread takes the rounds on meanwhile (K1142) -
+and a shutdown does not wait for it: a drop during shutdown loses the kept
 data at once. What no check can catch: an exact clone of the stick put
 in while it waits, with nothing unflushed to tell them apart.
 

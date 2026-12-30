@@ -95,6 +95,27 @@ void ktest_fail(struct ktest_context *ctx, const char *file, int line,
     } while (0)
 
 /*
+ * CLEAN-UP THAT A FAILED CHECK CAN'T SKIP (K1141). A failed KCHECK
+ * returns from the test at once, before its own tear-down (K937). What
+ * must not outlive the test - a pretend controller's thread working on
+ * the test's memory, a device registered from it - is handed to the
+ * runner instead: ktest_at_end(fn, arg) has fn(arg) run right after the
+ * test function returns, pass or fail, the last registered first. A
+ * test (or helper) that tears down itself first takes it back with
+ * ktest_at_end_cancel. arg must outlive the test function (static or
+ * heap memory, never the test's own stack frame: that is gone when fn
+ * runs). At most KTEST_AT_END_MAX at once; false when full (the caller
+ * then cleans up itself). Outside a test both say false and do nothing.
+ */
+#define KTEST_AT_END_MAX 8
+bool ktest_at_end(void (*fn)(void *arg), void *arg);
+void ktest_at_end_cancel(void (*fn)(void *arg), void *arg);
+/* Tests of that: body(ctx) run as a test of its own inside the running
+ * one - what it hands to ktest_at_end runs when it returns. True if it
+ * failed (its CHECK FAILED lines are printed as for any test). */
+bool ktest_run_inner(void (*body)(struct ktest_context *ctx));
+
+/*
  * Run every registered test, print a summary, then (in QEMU) exit with the
  * result. Returns true if all passed (when not running under QEMU).
  */

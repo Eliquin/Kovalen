@@ -583,6 +583,15 @@ bool   block_waiting(const struct block_device *dev);
  * holds one on the device below it, so the result lives as long as the
  * caller's reference to `dev`. NULL for NULL. */
 struct block_device *block_physical_disk(struct block_device *dev);
+/* A driver is about to wait for its disk to come back (msc.c: a command
+ * met the loss, or the disk is away). If the thread is the flusher on
+ * duty, it hands its rounds to a spare flusher thread first (block.c,
+ * THE FLUSHER HANDS ITS ROUNDS ON, K1142): a disk that dropped in the
+ * middle of the flusher's write must not hold up the other disks'
+ * writeback. Any other thread: nothing. Thread context, no spinlock
+ * held. block_test_flusher_handovers counts the hand-overs (tests). */
+void     block_will_wait(void);
+uint64_t block_test_flusher_handovers(void);
 /* Data the disk took may be lost, and nobody can say which (K711: a USB
  * disk back from a drop with writes from before it that could not all
  * be checked): counted in lost_writes as `blocks` (at least 1), like data

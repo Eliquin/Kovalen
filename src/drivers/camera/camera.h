@@ -109,7 +109,9 @@ void camera_who_of(const struct process *p, struct camera_who *out);
 
 /* CAMERA_OPEN: 0 and a kobject (KOBJECT_CAMERA), or -EINVAL, -EACCES
  * (the person's rule or the switch), -ENODEV, -EBUSY (another program
- * has it), -ENOSYS, -EIO, -ENOMEM. */
+ * has it; a stream that is ending is waited for first, at most 10 s:
+ * camera.c, AN OPEN WHILE A STREAM ENDS), -EINTR, -ENOSYS, -EIO,
+ * -ENOMEM. */
 int     camera_open(const struct camera_who *who, const struct camera_config *config,
                     struct kobject **out);
 /* CAMERA_BUFFER: the stream's shared memory (a reference). */
