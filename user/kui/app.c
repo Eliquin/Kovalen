@@ -123,6 +123,8 @@ struct kui_app {
     uint32_t dock_serial;
     int32_t  size_w, size_h;
     uint32_t size_serial;
+    /* 1.13: kui_begin_move, as last asked (K786) */
+    uint32_t move_window, move_serial;
     /* 1.9: the Magnifier's lens, as last asked, with its serial */
     uint32_t magnifier_msg;
     bool     mag_on;
@@ -961,6 +963,32 @@ size_t kui_app_keys_take(kui_app *app, struct kui_key_sent *out, size_t max)
         app->key_count--;
     }
     return n;
+}
+
+static struct window *window_of(const kui_app *app, uint32_t id);
+
+int kui_begin_move(kui_app *app, uint32_t window)
+{
+    if (app == NULL || (window != 0 && window_of(app, window) == NULL))
+        return -EINVAL;
+    /* Only during the person's own left button on an element of that
+     * window: what the desktop needs anyway, said here plainly. */
+    const struct kui_msg *m = app->current;
+    if (m == NULL || m->source != KUI_SOURCE_PERSON || m->button != 1 || m->window != window ||
+        (m->what != KUI_WHAT_DOWN && m->what != KUI_WHAT_DRAG))
+        return -EPERM;
+    app->move_window = window;
+    app->move_serial++;
+    if (app->move_serial == 0)
+        app->move_serial = 1;
+    return 0;
+}
+
+uint32_t kui_app_move_asked(const kui_app *app, uint32_t *window)
+{
+    if (window != NULL)
+        *window = app != NULL ? app->move_window : 0;
+    return app != NULL ? app->move_serial : 0;
 }
 
 int kui_dock(kui_app *app, int32_t height_points)

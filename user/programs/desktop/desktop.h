@@ -475,6 +475,11 @@ void windows_focus_desktop(void);
  * a drag takes the press over (dnd.c). */
 struct window *windows_content_press(void);
 void windows_content_press_end(void);
+/* K786, WM_MOVE_START: move w with the pointer from the press that holds
+ * the left button now - only a press in w's contents, w neither full
+ * screen nor docked. The window gets the button's release first. False:
+ * ignored. */
+bool windows_move_start(struct window *w);
 
 /* ------------------------------------------------------------ dnd.c -- */
 

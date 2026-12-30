@@ -5452,6 +5452,62 @@ static void test_keyboard_asks(void)
     kui_app_destroy(app);
 }
 
+/* 1.13 (K786): kui_begin_move - only while update handles the person's
+ * own left button on an element (DOWN or DRAG) of that window. */
+static int begin_move_result;
+static void move_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_custom(ui, KUI_KEY("grip"), .width = KUI_FIXED(40), .height = KUI_FIXED(20), .msg = 5,
+               .flags = KUI_TRACK);
+}
+static void move_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)state;
+    (void)user;
+    begin_move_result = kui_begin_move(app, m->window);
+}
+static void test_begin_move(void)
+{
+    static int st;
+    struct kui_app_def def = { .size = sizeof def, .title = "Keys", .state = &st,
+                               .view = move_view, .update = move_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "move: kui_app_create");
+    kui_app_frame(app, 200, 100);
+    CHECK(kui_version_minor() >= 13, "1.13");
+    uint32_t window = 9;
+    CHECK(kui_app_move_asked(app, &window) == 0 && window == 0, "nothing asked yet");
+    CHECK(kui_begin_move(app, 0) == -EPERM, "outside update: refused");
+    CHECK(kui_begin_move(app, 3) == -EINVAL && kui_begin_move(NULL, 0) == -EINVAL,
+          "no such window");
+    struct kui_msg m = { .size = sizeof m, .msg = 5, .source = KUI_SOURCE_PERSON,
+                         .what = KUI_WHAT_DRAG, .button = 1 };
+    CHECK(kui_app_deliver(app, &m) && begin_move_result == 0 &&
+          kui_app_move_asked(app, &window) == 1 && window == 0,
+          "the person's left drag: asked (%d)", begin_move_result);
+    m.what = KUI_WHAT_DOWN;
+    CHECK(kui_app_deliver(app, &m) && begin_move_result == 0 &&
+          kui_app_move_asked(app, NULL) == 2, "a press too, asked again");
+    struct kui_msg refused[] = {
+        { .size = sizeof m, .msg = 5, .source = KUI_SOURCE_AGENT, .agent = 3,
+          .what = KUI_WHAT_DRAG, .button = 1 },
+        { .size = sizeof m, .msg = 5, .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_DRAG,
+          .button = 1 },
+        { .size = sizeof m, .msg = 5, .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_DRAG,
+          .button = 3 },
+        { .size = sizeof m, .msg = 5, .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_UP,
+          .button = 1 },
+        { .size = sizeof m, .msg = 5, .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_HOVER },
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
+        CHECK(kui_app_deliver(app, &refused[i]) && begin_move_result == -EPERM &&
+              kui_app_move_asked(app, NULL) == 2,
+              "not the person's left button held (%zu): refused, nothing asked", i);
+    kui_app_destroy(app);
+}
+
 static void test_window_asks(void)
 {
     static struct asks_state s;
@@ -7010,6 +7066,7 @@ int main(int argc, char **argv)
     test_segment_template_owns_hairline();
     test_window_asks();
     test_keyboard_asks();
+    test_begin_move();
     test_several_windows();
     test_search_needs();
     test_notepad_needs();

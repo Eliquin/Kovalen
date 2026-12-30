@@ -46,6 +46,7 @@
 #include "input/input.h"
 #include "fs/vfs.h"
 #include "lib/format.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 #include "test/ktest.h"
 
@@ -399,6 +400,76 @@ KTEST(desktop_drags_files_between_windows)
     KCHECK_EQ(source_code, 0);
     KCHECK_EQ(raw_result, 0);
     KCHECK_EQ(target_code, 0);
+    KCHECK(!screen_console_detached());
+}
+
+/* ------------------------------------------------ moving by the body -- */
+
+#define MOVE_BODY_READY "/tmp/wmtest-move.ready"
+#define MOVE_BODY_DONE  "/tmp/wmtest-move.done"
+#define MOVE_BODY_COLOR 0x12AB34u       /* 0x00RRGGBB, as the framebuffer */
+
+/* The top left pixel of MOVE_BODY_COLOR on the screen (false: none). */
+static bool find_color(int32_t *x, int32_t *y)
+{
+    for (uint64_t row = 0; row < screen_height(); row++) {
+        uint32_t *p = screen_framebuffer_row(row);
+        for (uint64_t col = 0; p != NULL && col < screen_width(); col++)
+            if ((p[col] & 0xFFFFFFu) == MOVE_BODY_COLOR) {
+                *x = (int32_t)col;
+                *y = (int32_t)row;
+                return true;
+            }
+    }
+    return false;
+}
+
+/*
+ * K786, WM_MOVE_START (wm/protocol.h, MOVING BY THE BODY): `wmtest
+ * move-body` asks to be moved with no press - its window stays where it
+ * is - then asks again on this test's press in its contents: dragged
+ * 150 x 90 pixels with the button held, the window lands exactly that
+ * far away, the program got the release at once and none of the drag.
+ */
+KTEST(desktop_moves_a_window_by_its_body_only_while_the_person_holds_it)
+{
+    if (screen_width() < 800 || screen_height() < 600)
+        return;
+    vfs_unlink(MOVE_BODY_READY);
+    vfs_unlink(MOVE_BODY_DONE);
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *mover = start("wmtest", "move-body");
+    bool ready = mover != NULL && wait_file(MOVE_BODY_READY, 20000);
+    KCHECK(ready);
+    thread_sleep_ms(500);
+    int32_t x0 = -1, y0 = -1, x1 = -1, y1 = -1, x2 = -1, y2 = -1;
+    bool seen = ready && find_color(&x0, &y0);
+    KCHECK(seen);
+    if (seen) {
+        thread_sleep_ms(400);
+        KCHECK(find_color(&x1, &y1) && x1 == x0 && y1 == y0);   /* no press: not moved */
+        int32_t px = x0 + 100, py = y0 + 60;
+        pointer_at(px, py);
+        thread_sleep_ms(100);
+        buttons(px, py, BUTTON_LEFT);
+        thread_sleep_ms(300);           /* the program sees it and asks */
+        glide(px, py, px + 150, py + 90);
+        thread_sleep_ms(100);
+        buttons(px + 150, py + 90, 0);
+        thread_sleep_ms(400);
+        KCHECK(find_color(&x2, &y2));
+        kprintf("    the window: at (%d, %d), moved to (%d, %d)\n", x0, y0, x2, y2);
+        KCHECK_EQ(x2, x0 + 150);
+        KCHECK_EQ(y2, y0 + 90);
+    }
+    struct vfs_file *f;
+    if (vfs_open(MOVE_BODY_DONE, FILE_WRITE | FILE_CREATE, &f) == 0)
+        vfs_close(f);
+    KCHECK_EQ(finish(mover, 20000), 0);
+    stop_desktop(desktop);
+    vfs_unlink(MOVE_BODY_READY);
+    vfs_unlink(MOVE_BODY_DONE);
     KCHECK(!screen_console_detached());
 }
 

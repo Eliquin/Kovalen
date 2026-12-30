@@ -675,6 +675,14 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         if (size == sizeof(struct wm_dock))
             vkeys_dock(c, data);
         break;
+    case WM_MOVE_START: {
+        /* K786: only its own window, only while the person's press in it
+         * holds the button (windows.c checks). */
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *h && w != NULL)
+            (void)windows_move_start(w);
+        break;
+    }
     case WM_MAGNIFY:
         if (size == sizeof(struct wm_magnify))
             magnify_request(c, data);

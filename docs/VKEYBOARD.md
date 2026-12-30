@@ -48,12 +48,23 @@ is open; there is one at a time, and only one is ever being started.
   on. Any program of the person's can write their settings file, so the
   file alone can't make resting the pointer type.
 - The window can be resized; the keys grow and shrink with it and keep
-  about their shape. It follows the theme (dark, light, high contrast),
+  about their shape.
+- **Moving it by its body and sizing the dock** (K786): floating, the
+  keyboard moves by its title bar as before and also by a grip (six
+  dots at the strip's left) or any gap between the keys: a press there
+  and a drag move the window as the title bar would (kui 1.13's
+  `kui_begin_move`); a press on a key still types, and a drag that starts
+  on a key never moves the window. Docked, a bar on the top edge
+  ("Keyboard height, N points", the up-down pointer) drags the dock's
+  height between 240 and 420 pixels; the height is kept
+  (`[board] dock_height`) and used the next time it docks. Only the
+  person's own left button does either; an agent's or a program's press
+  is refused. It follows the theme (dark, light, high contrast),
   the scale and the text size.
 
 What is kept (`vkeyboard.conf` in the person's settings): the number
 pad, docked or not, sticky keys, hover on (as an offer, above) and its
-time, repeat, and the floating window's size.
+time, repeat, the floating window's size and the docked height.
 
 **Caps Lock, Num Lock and Scroll Lock** on the screen are the on-screen
 keyboard's own: turned on there, they change what its keys type and show
@@ -142,7 +153,10 @@ and the toggles' states.
   settings round trip and bad values refused; an agent's press refused;
   hover to type from the file only offered, turned on only by the
   person's click (not an agent's, not the program's own), and "Hover to
-  type is on" shown while on;
+  type is on" shown while on; a drag on the grip asks to move the
+  window once, a drag from a key never, an agent's press refused; the
+  dock's edge dragged makes it shorter, held to 240, kept and used again
+  (K786);
   seven golden images (normal with the number pad, Shift held, Caps
   Lock, docked, high contrast, light, 150%).
 - `make vkeyboard-host-test` (in `make host-tests`): the boards'
@@ -161,14 +175,18 @@ and the toggles' states.
   back when the keyboard is killed. `process_details_say_which_processes_run_for_an_agent`
   and `keymap_levels_give_each_keys_printed_characters` test the two
   kernel-side pieces.
-- kui 1.8's calls: `test_keyboard_asks` in kui_core_test.c.
+- kui 1.8's calls: `test_keyboard_asks` in kui_core_test.c; kui 1.13's
+  `test_begin_move`.
+- The kernel test `desktop_moves_a_window_by_its_body_only_while_the_person_holds_it`
+  (K786): `wmtest move-body` asks to be moved with no press (nothing
+  moves), then on the kernel pointer's press in its contents; the drag
+  moves it by exactly the pointer's distance.
 
 ## 5. Not yet
 
 PLAN.md K780-K789: no click sound (K780), no keyboard on the lock and
 login screens (K781), the on-screen locks are its own (K782), no desktop
 shortcuts from it (K783), the docked keyboard is not kept on top (K784),
-no word suggestions (K785), no dragging by the board or dock handle
-(K786), the Legion check (K787), the layout polled every two seconds
+no word suggestions (K785), the Legion check (K787), the layout polled every two seconds
 (K788), and no typing into system windows such as the file chooser
 (K789).

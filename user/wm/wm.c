@@ -1738,6 +1738,18 @@ int wm_window_dock(struct wm_window *w, int32_t height)
     return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
 }
 
+int wm_window_move_start(struct wm_window *w)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_header m = { WM_MOVE_START, w->id };
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
 int wm_keyboard_start(uint32_t how)
 {
     if (how > WM_KEYBOARD_FLOATING)

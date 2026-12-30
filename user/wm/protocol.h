@@ -39,6 +39,9 @@
  *     and draws straight into the one the desktop is not showing, then
  *     flips: no copy in the program, no half-drawn frame. Below, at
  *     WM_FLIP.
+ *   - MOVING BY THE BODY (WM_MOVE_START; December 2026): a program asks
+ *     the desktop to move its window with the person's pointer while
+ *     they hold the button in it. Below, at "MOVING BY THE BODY".
  *   - THE ON-SCREEN KEYBOARD (WM_FLAG_NO_FOCUS, WM_KEY_SEND, WM_DOCK,
  *     WM_KEYBOARD_START; December 2026): a window that never takes the
  *     keys, and the one program - the system's /bin/vkeyboard, started
@@ -207,7 +210,29 @@ enum wm_request {
     WM_TRANSFER_SHOW,   /* 40: open the Transfers window, or bring it to
                            the front (struct wm_transfer_connect; no hello
                            needed; TR4)                                    */
+    /* Moving a window by its body (December 2026, K786; below, at
+     * "MOVING BY THE BODY"). */
+    WM_MOVE_START,      /* 41: move our window with the person's pointer
+                           from here (a bare header; window = ours)        */
 };
+
+/*
+ * MOVING BY THE BODY (K786). A window moves by its title bar; a program
+ * whose window has other places to hold it by - the Virtual Keyboard's
+ * gaps and grip, a window that draws its own title bar - sends
+ * WM_MOVE_START while the person's LEFT button is held after a press in
+ * that window's contents (the program saw the press and the pointer
+ * move: its own threshold). The desktop then moves the window with the
+ * pointer exactly as a drag of the title bar would - from where the press
+ * was, so the window catches up with the pointer; snapping and pulling a
+ * maximized window off included - until the button is let go. The window
+ * first gets the button's release (a pointer event, buttons 0) at once:
+ * the rest of the drag is the desktop's. At any other time - no press,
+ * the press in another window or on a frame, the button already up, the
+ * window full screen or docked, someone else's window - the message is
+ * ignored: there is no answer either way, and nothing a program can
+ * move without the person's hand on the pointer.
+ */
 
 struct wm_hello {
     struct wm_header header;

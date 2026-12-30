@@ -959,6 +959,29 @@ struct window *windows_content_press(void)
     return drag.kind == DRAG_CONTENT ? drag.w : NULL;
 }
 
+bool windows_move_start(struct window *w)
+{
+    if (w == NULL || drag.kind != DRAG_CONTENT || drag.w != w || w->fullscreen || w->docked ||
+        !(desktop.buttons & BUTTON_LEFT))
+        return false;
+    /* The window's part of the drag ends here: it gets the release. */
+    struct input_event up;
+    memset(&up, 0, sizeof up);
+    up.type = INPUT_EVENT_POINTER;
+    up.time_ms = desktop.now;
+    up.modifiers = desktop.modifiers;
+    up.changed = desktop.buttons;
+    up.buttons = 0;
+    up.x = desktop.pointer_x;
+    up.y = desktop.pointer_y;
+    window_send_pointer(w, &up);
+    /* From the press: the window catches up with the pointer. */
+    drag.kind = DRAG_MOVE;
+    drag.part = PART_TITLE;
+    drag.moved = false;
+    return true;
+}
+
 void windows_content_press_end(void)
 {
     if (drag.kind == DRAG_CONTENT)
@@ -1846,6 +1869,11 @@ bool windows_pointer(const struct input_event *e)
         if (any_down) {
             drag.kind = DRAG_CONTENT;
             drag.w = w;
+            drag.start_x = x;           /* for WM_MOVE_START (K786) */
+            drag.start_y = y;
+            drag.start_frame = w->frame;
+            drag.moved = false;
+            drag.snap = gfx_rect_make(0, 0, 0, 0);
         }
         return true;
     }

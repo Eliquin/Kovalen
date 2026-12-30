@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 12            /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 13            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -2017,6 +2017,21 @@ int32_t  kui_app_dock(const kui_app *app, uint32_t *serial);
 int      kui_resize(kui_app *app, int32_t width_points, int32_t height_points);
 uint32_t kui_app_resize_asked(const kui_app *app, int32_t *width_points,
                               int32_t *height_points);
+
+/* 1.13: MOVING BY THE BODY (December 2026, K786; wm/protocol.h
+ * WM_MOVE_START). kui_begin_move: from a KUI_TRACK element's DOWN or DRAG
+ * message of the person's left button, ask the desktop to move window
+ * `window` (0 the main one) with the pointer from where the press was,
+ * as its title bar would, until the button is let go; the element gets
+ * its UP (value 0) at once and nothing more of that drag. Sent on
+ * kui_run's next turn; the desktop ignores it unless the person's press
+ * in that window still holds the button. 0, -EINVAL (no such window), or
+ * -EPERM when the message being handled is not the person's own left
+ * button on an element (agents and the program can't move windows).
+ * Headless nothing is sent: kui_app_move_asked says the window and the
+ * serial (0: never asked). Not an element: no agent action reaches it. */
+int      kui_begin_move(kui_app *app, uint32_t window);
+uint32_t kui_app_move_asked(const kui_app *app, uint32_t *window);
 
 /* 1.9: THE MAGNIFIER'S LENS (December 2026; the Magnifier app,
  * user/programs/magnifier; wm/protocol.h "THE MAGNIFIER").
