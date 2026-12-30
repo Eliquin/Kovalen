@@ -27,6 +27,8 @@
 #include "drivers/net/iwl/iwl.h"
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
+#include "drivers/iommu/iommu.h"
+#include "drivers/driver_list.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/vmm.h"
@@ -86,6 +88,17 @@ int iwl_start_device(struct iwl *d)
 {
     char why[96] = "";
     char problem[128];
+    /* Stopped by the IOMMU (K1050), or its bus mastering forbidden: not
+     * started again this boot - switching bus mastering back on below
+     * would go around the IOMMU's stop. */
+    if (__atomic_load_n(&d->iommu_stop, __ATOMIC_ACQUIRE) != 0 ||
+        (d->pci != NULL && pci_dma_forbidden(d->pci))) {
+        d->dead = true;
+        wifi_hw_status(&d->hw, true, false,
+                       "The Wi-Fi card was stopped by the IOMMU (DMA isolation) for this "
+                       "boot; restart the computer to use it again");
+        return -EIO;
+    }
     d->dead = false;
     d->alive = false;
     d->scanning = false;
@@ -269,6 +282,41 @@ const char *iwl_test_start(volatile uint8_t *regs)
     return why[0] ? why : "failed";
 }
 
+/* The IOMMU stopped the card's DMA (iommu.h STOPPED DEVICES): its
+ * thread, no locks. Flag it and kick the wifi thread: a command or wait
+ * in progress ends at its next look, and op_poll gives the card up. */
+static void iwl_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                              void *context)
+{
+    struct iwl *d = context;
+    __atomic_store_n(&d->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    wifi_hw_kick(&d->hw);
+    iommu_report_stop(DRIVER_IWLWIFI, pci, "Intel Wi-Fi", why);
+}
+
+const char *iwl_test_iommu_stop(volatile uint8_t *regs)
+{
+    struct iwl *d = kzalloc(sizeof *d);
+    if (d == NULL)
+        return "no memory";
+    d->regs = regs;
+    d->regs_size = 0x6000;
+    d->test = true;
+    iwl_iommu_stopped(NULL, IOMMU_STOP_QUARANTINE, d);
+    const char *problem = NULL;
+    uint64_t start = timer_uptime_ms();
+    if (iwl_start_device(d) != -EIO)
+        problem = "a card the IOMMU stopped was started again";
+    else if (!d->dead)
+        problem = "the card was not marked dead";
+    else if (timer_uptime_ms() - start > 50)
+        problem = "the refusal took too long";
+    else if (d->dma_pages != 0)
+        problem = "DMA memory was taken";
+    kfree(d);
+    return problem;
+}
+
 /* For iwl_test.c: run iwl_trans_start_fw with `fw` on RAM registers. */
 const char *iwl_test_boot(volatile uint8_t *regs, const struct iwl_fw *fw, size_t *pages_used,
                           bool *ctxt_ok)
@@ -382,5 +430,8 @@ int iwl_probe(const struct pci_device *pci)
         kfree(d);
         return 0;
     }
+    /* Attached: d lives for good. Told at once if the IOMMU stops the card
+     * (K1050; -ENODEV: no IOMMU guards it). */
+    (void)iommu_on_stop(pci, iwl_iommu_stopped, d);
     return 1;
 }

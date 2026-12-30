@@ -1417,6 +1417,26 @@ static void card_gone(struct iwl *d)
 static void op_poll(struct wifi_hw *hw)
 {
     struct iwl *d = dev_of(hw);
+    if (__atomic_load_n(&d->iommu_stop, __ATOMIC_ACQUIRE) != 0) {
+        /* The IOMMU stopped the card's DMA (K1050): given up for this
+         * boot - no firmware restart (it could not reach its memory). */
+        if (!d->iommu_stop_seen) {
+            d->iommu_stop_seen = true;
+            d->fw_error = false;
+            d->dead = true;
+            wifi_log(KLOG_FAIL, "iwl: the card's DMA was stopped by the IOMMU; Wi-Fi is off "
+                     "for this boot");
+            wifi_hw_status(&d->hw, true, false,
+                           "The Wi-Fi card was stopped by the IOMMU (DMA isolation) for this "
+                           "boot; restart the computer to use it again");
+            if (d->scanning) {
+                d->scanning = false;
+                wifi_hw_scan_done(&d->hw, true);
+            }
+            wifi_hw_lost(&d->hw);
+        }
+        return;
+    }
     if (d->fw_error) {
         /* Here, on the wifi thread between two rounds of its loop, with
          * no command waiting and no lock held - not inside the command

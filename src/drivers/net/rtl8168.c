@@ -51,6 +51,8 @@
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
 #include "drivers/pci_msi.h"
+#include "drivers/iommu/iommu.h"
+#include "drivers/driver_list.h"
 #include "drivers/timer.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
@@ -182,6 +184,8 @@ struct rtl {
     const struct family *family;        /* NULL: a version we don't know       */
     uint32_t xid;
     bool dead;
+    int  iommu_stop;                    /* 0, or the IOMMU's reason (atomic;
+                                         * rtl_iommu_stopped)                 */
     struct desc *rx, *tx;
     uint8_t *rx_buffers, *tx_buffers;
     phys_addr_t rx_phys, tx_phys, rx_buffers_phys, tx_buffers_phys;
@@ -324,7 +328,7 @@ static const char *phy_power_up(struct rtl *r)
 static int rtl_transmit(struct netdev *dev, const void *frame, size_t length)
 {
     struct rtl *r = dev->driver_data;
-    if (r->dead)
+    if (r->dead || __atomic_load_n(&r->iommu_stop, __ATOMIC_ACQUIRE) != 0)
         return -EIO;
     if (!dev->link_up)
         return -ENETDOWN;
@@ -438,6 +442,13 @@ static void rtl_poll(struct netdev *dev)
     struct rtl *r = dev->driver_data;
     if (r->dead)
         return;
+    /* The IOMMU stopped its DMA (K1050): given up at once - link down,
+     * no restart (bus mastering is forbidden for this boot). */
+    if (__atomic_load_n(&r->iommu_stop, __ATOMIC_ACQUIRE) != 0) {
+        r->dead = true;
+        netdev_set_link(&r->dev, false, 0, false);
+        return;
+    }
     update_link(r);
     if (r->dead || !rtl_check(r) || r->dead)
         return;
@@ -719,6 +730,59 @@ static void rtl_cleanup(struct rtl *r)
     r->rx_phys = r->tx_phys = r->rx_buffers_phys = r->tx_buffers_phys = 0;
 }
 
+/* The IOMMU stopped the chip's DMA (iommu.h STOPPED DEVICES): its
+ * thread, no locks. Flag it and wake the net thread, whose next poll
+ * gives the chip up; sends are refused from now on. */
+static void rtl_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                              void *context)
+{
+    struct rtl *r = context;
+    __atomic_store_n(&r->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    netdev_kick();
+    iommu_report_stop(DRIVER_RTL8168, pci,
+                      r->dev.ifname[0] != '\0' ? r->dev.ifname : "rtl8168", why);
+}
+
+const char *rtl8168_test_iommu_stop(void)
+{
+    struct rtl *r = kzalloc(sizeof *r);
+    uint8_t *regs = kzalloc(0x100);
+    /* A receive ring the card owns (nothing received), so that a poll
+     * which missed the stop reads nothing instead of a NULL ring. */
+    struct desc *rx = kzalloc(RX_COUNT * sizeof *rx);
+    if (r == NULL || regs == NULL || rx == NULL) {
+        kfree(r);
+        kfree(regs);
+        kfree(rx);
+        return "no memory";
+    }
+    for (int i = 0; i < RX_COUNT; i++)
+        rx[i].opts1 = DESC_OWN;
+    r->rx = rx;
+    /* Registers that are RAM saying "link up, 1000 Mbit/s, full duplex". */
+    regs[REG_PHYSTATUS] = PHY_LINK | PHY_FULL_DUPLEX | 0x10;
+    r->regs = regs;
+    r->tx_lock = (struct spinlock)SPINLOCK_INIT("rtl8168 test");
+    strlcpy(r->dev.ifname, "rtltest", sizeof r->dev.ifname);
+    r->dev.ops = &rtl_ops;
+    r->dev.driver_data = r;
+    update_link(r);
+    const char *problem = r->dev.link_up ? NULL : "the pretend link is not up";
+    uint8_t frame[64] = { 0 };
+    rtl_iommu_stopped(NULL, IOMMU_STOP_QUARANTINE, r);
+    if (problem == NULL && rtl_transmit(&r->dev, frame, sizeof frame) != -EIO)
+        problem = "a send after the stop was not refused";
+    rtl_poll(&r->dev);
+    if (problem == NULL && !r->dead)
+        problem = "the chip was not given up";
+    else if (problem == NULL && r->dev.link_up)
+        problem = "the link stayed up";
+    kfree(rx);
+    kfree(regs);
+    kfree(r);
+    return problem;
+}
+
 const char *rtl8168_test_start(volatile uint8_t *regs)
 {
     struct rtl r;
@@ -818,6 +882,8 @@ int rtl8168_probe(const struct pci_device *pci)
         dev->driver_data = r;
         if (netdev_register(dev) < 0)
             problem = "too many network adapters";
+        else    /* r lives for good: told at once if the IOMMU stops it (K1050) */
+            (void)iommu_on_stop(pci, rtl_iommu_stopped, r);
     }
     if (problem != NULL) {
         klog_warn("Realtek network chip at %02x:%02x.%u: %s; not used", pci->bus, pci->slot,

@@ -509,6 +509,17 @@ later one opens the rescue console in a thread of its own, with that
 reason, and no services start. The chipset's hardware watchdog, for a
 hang the watchdog thread can't see, is K371 (G6).
 
+The watchdog thread's own rounds never wait on a device (K1049): its
+look at the NVMe disks' health copies a snapshot that each disk's
+`nvmeN health` thread keeps (at most once a second, a 5 s limit per
+query, a 5 minute pause after one goes unanswered, never a controller
+reset), so a stalled disk cannot make the HPET NMI watchdog judge the
+watchdog thread stalled and restart the machine. When that watchdog does
+restart a release kernel, it uses the same chain as `power restart`
+(K1052, `drivers/platform_reset.c`): the FADT's reset register, then the
+keyboard controller, then port 0xCF9, then a triple fault - no locks, so
+it works from the NMI.
+
 When the kernel's part ends, one line says where the time went:
 `Boot complete in 854 ms from the kernel's first instruction (timer:
 294 ms); slowest: core drivers 310 ms, ...` (the three slowest stages).

@@ -5,6 +5,7 @@
 #include "shell/jobs.h"
 #include "fs/storage.h"
 #include "drivers/acpi.h"
+#include "drivers/platform_reset.h"
 #include "block/block.h"
 #include "drivers/audio/audio.h"
 #include "net/wifi/wifi.h"
@@ -130,41 +131,9 @@ _Noreturn void power_restart_now(void)
     __atomic_store_n(&shutting_down, true, __ATOMIC_RELAXED);
     save_everything("Restarting...");
     kprintf("Restarting...\n");
-    interrupts_disable();
-    /*
-     * Several ways to reset a PC, most standard first; each returns (or
-     * falls through) only if it did not work:
-     *  1. the ACPI reset register from the FADT (what modern firmware and
-     *     VMware advertise; usually port 0xCF9);
-     *  2. the keyboard controller pulsing the CPU's reset line: command
-     *     0xFE on port 0x64. Strange but true, and it works on almost
-     *     every PC and virtual machine - but machines without an 8042
-     *     (many recent laptops, some VM configurations) ignore it;
-     *  3. the chipset's reset control register, port 0xCF9: 0x02 selects
-     *     a hard reset, then 0x06 also sets "go";
-     *  4. a TRIPLE FAULT: an empty interrupt table, then an exception.
-     *     The CPU cannot report the fault, nor the fault while reporting
-     *     it, and shuts down - which every board turns into a reset.
-     */
-    acpi_reset();
-    for (int i = 0; i < 100000 && (inb(0x64) & 2); i++)
-        cpu_relax();
-    outb(0x64, 0xFE);
-    for (volatile uint32_t i = 0; i < 10000000u; i++)
-        ;
-    outb(0xCF9, 0x02);
-    for (volatile uint32_t i = 0; i < 1000u; i++)
-        ;
-    outb(0xCF9, 0x06);
-    for (volatile uint32_t i = 0; i < 10000000u; i++)
-        ;
-    static const struct __attribute__((packed)) {
-        uint16_t limit;
-        uint64_t base;
-    } no_idt = { 0, 0 };
-    __asm__ volatile ("lidt %0; int3" :: "m"(no_idt) : "memory");
-    for (;;)
-        cpu_halt();
+    /* Every way a PC offers, in one chain shared with the NMI watchdog
+     * (drivers/platform_reset.c, K1052). */
+    platform_reset_now();
 }
 
 static int power_thread(void *argument)

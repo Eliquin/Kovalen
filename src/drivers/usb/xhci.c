@@ -65,6 +65,12 @@
  *    again with new ones as at boot, and its ports scanned: keyboards,
  *    mice and disks come back by themselves. At most three resets; then,
  *    or when it is gone, the controller is left alone.
+ *  - The IOMMU stopped the controller's DMA (K1050; iommu.h): its stop
+ *    function flags it and wakes every wait; the next look at the
+ *    controller (controller_check, at every sleep of every wait) finds it
+ *    failed, and its thread gives it up as if gone - every device
+ *    forgotten (a disk reads as unplugged), no reset (its bus mastering
+ *    is forbidden for this boot).
  *  - A keyboard or mouse report that ends in an error (a STALL, a
  *    transaction error) gets its endpoint recovered and the next report
  *    queued again; more than ten errors in a second and the endpoint is
@@ -184,6 +190,7 @@
 #include "sync/spinlock.h"
 #include "abi/hwinfo.h"
 #include "drivers/power/power_activity.h"
+#include "drivers/iommu/iommu.h"
 
 /* ------------------------------------------------------- registers -- */
 
@@ -489,6 +496,9 @@ struct xhci {
     bool     gone;                      /* off the bus, or past its resets:
                                            its registers are not touched  */
     uint32_t resets;
+    /* 0, or the enum iommu_stop_reason the IOMMU stopped its DMA for
+     * (atomic, set without `lock`: xhci_iommu_stopped). */
+    int      iommu_stop;
     uint32_t command_timeout_ms, abort_timeout_ms;
     /* Pages the controller may still write, kept for good: remembered
      * (up to KEPT_LIST_MAX; the rest only counted) so the tests' pretend
@@ -1072,6 +1082,13 @@ static bool controller_check(struct xhci *x)
 {
     if (x->failed || x->gone)
         return false;
+    if (__atomic_load_n(&x->iommu_stop, __ATOMIC_ACQUIRE) != 0) {
+        /* Failed, to be given up by its thread (controller_restart) -
+         * which then forgets its devices. Not `gone` here: a thread
+         * that finds a controller gone leaves it alone. */
+        x->failed = true;
+        return false;
+    }
     uint32_t sts = rd32(x->op, OP_USBSTS);
     if (sts == STS_GONE) {
         x->failed = x->gone = true;
@@ -2829,6 +2846,9 @@ static void xhci_defaults(struct xhci *x)
     x->command_timeout_ms = COMMAND_TIMEOUT_MS;
     x->abort_timeout_ms = ABORT_TIMEOUT_MS;
     x->summary_lock = (struct spinlock)SPINLOCK_INIT("usb summary");
+    /* Here, not in interrupts_setup: xhci_iommu_stopped (K1050) ups it
+     * whether or not interrupts came, a fake controller's too. */
+    semaphore_init(&x->wake, 0, "usb");
 }
 
 /*
@@ -3029,7 +3049,6 @@ static void interrupts_setup(struct xhci *x)
     char name[24];
     ksnprintf(name, sizeof name, "xHCI %02x:%02x.%u", x->pci->bus, x->pci->slot,
               x->pci->function);
-    semaphore_init(&x->wake, 0, "usb");
     struct pci_msi_request r = {
         .name = name, .vectors = 1, .min_vectors = 1,
         .allow_msix = true, .allow_msi = true,
@@ -3181,6 +3200,10 @@ static void keep_controller_pages(struct xhci *x)
  */
 static bool controller_restart(struct xhci *x)
 {
+    /* Stopped by the IOMMU: never reset (its DMA is forbidden), given up
+     * like one gone from the bus - its devices forgotten below. */
+    if (__atomic_load_n(&x->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+        x->gone = true;
     /* Its devices first, whatever comes next: a disk on it reads as
      * unplugged (unmounted), no key stays pressed. */
     for (uint32_t port = 1; port <= x->max_ports; port++) {
@@ -3255,6 +3278,22 @@ static bool controller_restart(struct xhci *x)
 static struct xhci *running[CONTROLLERS_MAX];
 static volatile uint32_t running_count;
 
+/*
+ * The IOMMU stopped the controller (iommu.h STOPPED DEVICES): its thread,
+ * without its lock. Flag it and wake the waits (the controller's thread
+ * and a disk's read share the semaphore: twice). Not `lock` - a disk
+ * command may hold it for 20 s.
+ */
+static void xhci_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                               void *context)
+{
+    struct xhci *x = context;
+    __atomic_store_n(&x->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    semaphore_up(&x->wake);
+    semaphore_up(&x->wake);
+    iommu_report_stop(DRIVER_XHCI, pci, "USB controller", why);
+}
+
 static int xhci_thread(void *argument)
 {
     struct xhci *x = argument;
@@ -3270,6 +3309,9 @@ static int xhci_thread(void *argument)
         return 1;
     }
     driver_attach(DRIVER_XHCI, where);
+    /* x lives for good from here: told at once if the IOMMU stops it
+     * (K1050; -ENODEV: no IOMMU guards it). */
+    (void)iommu_on_stop(x->pci, xhci_iommu_stopped, x);
     uint32_t slot = __atomic_fetch_add(&running_count, 1, __ATOMIC_ACQ_REL);
     if (slot < CONTROLLERS_MAX)
         __atomic_store_n(&running[slot], x, __ATOMIC_RELEASE);
@@ -3294,7 +3336,8 @@ static int xhci_thread(void *argument)
         recover_video(x);
         if (!x->failed)
             retire_broken(x);
-        if (timer_ticks() >= next_scan || x->failed) {
+        if (timer_ticks() >= next_scan || x->failed ||
+            __atomic_load_n(&x->iommu_stop, __ATOMIC_ACQUIRE) != 0) {
             if (controller_check(x) || (controller_restart(x) && !x->failed))
                 scan_ports(x);
             next_scan = timer_deadline_ms(250);
@@ -3559,6 +3602,11 @@ void xhci_test_fake_status(struct xhci *x, struct xhci_fake_status *out)
     out->kept_pages = x->kept_total;
     out->port_failed = x->port_failed[1];
     mutex_unlock(&x->lock);
+}
+
+void xhci_test_fake_iommu_stop(struct xhci *x)
+{
+    xhci_iommu_stopped(NULL, IOMMU_STOP_QUARANTINE, x);
 }
 
 struct mutex *xhci_test_fake_lock(struct xhci *x)

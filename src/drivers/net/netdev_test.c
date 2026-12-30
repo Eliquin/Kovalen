@@ -20,6 +20,7 @@
 #include "mm/pmm.h"
 #include "mm/dma.h"
 #include "mm/kheap.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
@@ -71,6 +72,21 @@ KTEST(nic_drivers_give_up_on_cards_that_dont_answer)
      * count is the machine's, which other work moves by a page or two. */
     KCHECK(free_pages() + 2 >= pages);
     kfree(regs);
+}
+
+/* K1050: a card whose DMA the IOMMU stopped is given up at its next poll
+ * - link down, sends refused - instead of waiting for its send watchdog
+ * (2 s) and restarting it in vain. */
+KTEST(nic_drivers_give_up_a_card_the_iommu_stopped)
+{
+    const char *problem = e1000_test_iommu_stop();
+    if (problem != NULL)
+        kprintf("    e1000: %s\n", problem);
+    KCHECK(problem == NULL);
+    problem = rtl8168_test_iommu_stop();
+    if (problem != NULL)
+        kprintf("    rtl8168: %s\n", problem);
+    KCHECK(problem == NULL);
 }
 
 KTEST(rtl8168_knows_its_chip_versions)

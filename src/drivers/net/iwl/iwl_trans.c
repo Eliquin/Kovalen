@@ -746,6 +746,8 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
         iwl_rx_poll(d);
         if (d->got_answer)
             break;
+        if (__atomic_load_n(&d->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+            d->dead = true;             /* stopped by the IOMMU: no answer comes */
         if (d->dead) {
             d->waiting = false;
             return -EIO;                /* the RX queue showed a firmware error */
@@ -792,6 +794,8 @@ int iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms
         iwl_rx_poll(d);
         if (d->got_notif)
             return 0;
+        if (__atomic_load_n(&d->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+            d->dead = true;             /* stopped by the IOMMU: none comes */
         if (d->dead) {
             d->wait_notif = 0;
             return -EIO;

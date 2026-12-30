@@ -20,6 +20,7 @@
 #include "net/wifi/ieee80211.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
+#include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -427,6 +428,19 @@ KTEST(iwl_start_gives_up_on_a_card_that_doesnt_answer)
         KCHECK(timer_uptime_ms() - start < 1000);
     }
     KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);
+    kfree(regs);
+}
+
+/* K1050: a card the IOMMU stopped is refused at its next start at once -
+ * marked dead, no DMA memory taken, bus mastering left off. */
+KTEST(iwl_card_stopped_by_the_iommu_is_not_started_again)
+{
+    uint8_t *regs = kzalloc(FAKE_SIZE);
+    KCHECK(regs != NULL);
+    const char *problem = iwl_test_iommu_stop(regs);
+    if (problem != NULL)
+        kprintf("    %s\n", problem);
+    KCHECK(problem == NULL);
     kfree(regs);
 }
 

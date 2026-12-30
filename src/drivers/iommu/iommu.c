@@ -985,6 +985,40 @@ bool iommu_device_stopped(const struct pci_device *dev)
     return stopped;
 }
 
+const char *iommu_stop_reason_text(enum iommu_stop_reason why)
+{
+    switch (why) {
+    case IOMMU_STOP_QUARANTINE:  return "too many refused DMA accesses in a second";
+    case IOMMU_STOP_UNIT_FAILED: return "its IOMMU unit failed";
+    }
+    return "for an unknown reason";
+}
+
+void iommu_report_stop(int driver, const struct pci_device *pci, const char *name,
+                       enum iommu_stop_reason why)
+{
+    char where[16] = "pretend";
+    if (pci != NULL)
+        driver_pci_name(pci, where);
+    char text[96];
+    ksnprintf(text, sizeof text, "stopped by the IOMMU (%s); its driver gave it up",
+              iommu_stop_reason_text(why));
+    klog_fail("%s (%s): %s", name != NULL ? name : "a device", where, text);
+    if (pci == NULL)
+        return;
+    driver_detach((enum driver_id)driver, where);
+    driver_fail((enum driver_id)driver, where, text);
+}
+
+iommu_stop_fn iommu_test_stop_fn(const struct pci_device *dev)
+{
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    iommu_stop_fn fn = d != NULL ? d->on_stop : NULL;
+    mutex_unlock(&lock);
+    return fn;
+}
+
 uint32_t iommu_test_quarantine_limit(uint32_t per_second)
 {
     uint64_t flags = spin_lock_irqsave(&fault_lock);

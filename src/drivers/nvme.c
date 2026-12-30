@@ -54,6 +54,31 @@
  *     instead: an SSD that keeps failing is not used any more.
  * Before G6 a single time-out made the disk dead until the next boot.
  *
+ * STOPPED BY THE IOMMU (K1050): when the IOMMU stops the SSD's DMA (too
+ * many refused accesses, or its IOMMU unit failed: iommu.h), it calls
+ * nvme_iommu_stopped from its own thread. That marks the disk stopped
+ * and wakes every waiting command, which then ends at once (no reset: a
+ * reset cannot bring back a device whose bus mastering is forbidden) and
+ * makes the disk dead. The log, the driver list and the health answer
+ * say "stopped by the IOMMU" - not a time-out 30 s later.
+ *
+ * HEALTH (K1049): the SMART page and the error count are read by a
+ * thread of the disk's own ("nvme0 health"), never by the caller:
+ * nvme_describe only copies the last reading (under a spinlock) and asks
+ * for a new one when it is older than a second. So the watchdog's round,
+ * which reads the health every minute, can never wait for the disk - a
+ * round that waited for a stalled SSD (60 s admin limit, then a reset)
+ * stopped the round counter, and the HPET NMI watchdog reset a release
+ * machine (hpet_nmi.c). A health query is optional, so it is also kept
+ * from hurting the disk: it uses a page of its own (not the bounce
+ * buffer), a short limit (HEALTH_TIMEOUT_MS), and when it is not
+ * answered it never resets the controller and never counts against the
+ * reset budget - the page is left to the controller (it may still answer
+ * into it), the health reads "timed out", and the next query waits
+ * HEALTH_BACKOFF_MS. Only reads, writes and flushes decide a reset.
+ * After HEALTH_LOST_MAX unanswered queries the disk's health is not
+ * asked for again this boot.
+ *
  * POWER (G6, K381): if the controller supports Autonomous Power State
  * Transitions (Identify: APSTA), the driver gives it a table built from
  * its own power states (nvme_apst_table): after a while idle it drops by
@@ -95,6 +120,9 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "drivers/power/power_activity.h"
+#include "drivers/iommu/iommu.h"
+#include "sync/spinlock.h"
+#include "sched/wait.h"
 #include "lib/panic.h"
 
 /* Controller registers. */
@@ -149,10 +177,19 @@
 #define KEPT_MAX          (KEPT_PER_RESET * RESETS_MAX)
 #define APST_MAX_LATENCY_US 100000
 
+/* Health (see HEALTH at the top). A healthy SSD answers GET LOG PAGE
+ * within milliseconds; 5 s is generous and still far below the HPET
+ * watchdog's 30 s (and the reads it holds up wait at most this long). */
+#define HEALTH_TIMEOUT_MS  5000
+#define HEALTH_BACKOFF_MS  300000           /* after one that was not answered */
+#define HEALTH_FRESH_MS    1000             /* a reading is new for this long */
+#define HEALTH_LOST_MAX    4                /* pages left to the controller   */
+
 /* submit()'s answers besides an NVMe status (>= 0). */
 #define SUBMIT_TIMEOUT    (-1)              /* no answer within the limit   */
 #define SUBMIT_FAILED     (-2)              /* CSTS.CFS: the controller failed */
 #define SUBMIT_GONE       (-3)              /* CSTS all ones: not on the bus */
+#define SUBMIT_STOPPED    (-4)              /* the IOMMU stopped its DMA    */
 
 /* An I/O helper's answer: the controller was reset, the command was not
  * done - do the whole transfer again (its data is in a new bounce buffer). */
@@ -201,10 +238,17 @@ struct nvme {
     uint32_t ready_timeout_ms;              /* CAP.TO: becoming (not) ready */
     uint32_t io_timeout_ms, admin_timeout_ms;
     struct queue admin, io;
-    /* One command at a time. Taken by every block operation, by
-     * nvme_describe (a health query) and for good by nvme_shutdown. */
+    /* One command at a time. Taken by every block operation, by the
+     * health thread (a health query) and for good by nvme_shutdown -
+     * never by nvme_describe. */
     struct mutex lock;
-    bool     dead;                          /* no more commands (see top)  */
+    bool     dead;                          /* no more commands (see top);
+                                               written under `lock`, read
+                                               atomically by nvme_describe */
+    /* Set (atomically, without `lock`) by nvme_iommu_stopped: the IOMMU
+     * stopped the device's DMA; 0, or an enum iommu_stop_reason. */
+    int      iommu_stop;
+    bool     shut_down;                     /* nvme_shutdown began (atomic) */
     uint8_t    *bounce;                     /* BOUNCE_BYTES, physically contiguous */
     phys_addr_t bounce_phys;
     uint64_t   *prp_list;                   /* one page */
@@ -237,13 +281,36 @@ struct nvme {
     uint16_t vendor, subsystem_vendor;
     uint16_t warning_temp_k, critical_temp_k;
     uint32_t version;
-    /* The last health reading (log pages 0x02 and 0x01), under `lock`. */
+    /* The last health reading (log pages 0x02 and 0x01): the snapshot
+     * nvme_describe copies, under health_lock (see HEALTH at the top). */
     uint8_t  smart[512];
     uint64_t error_count;
     bool     smart_valid, errlog_valid;
     int32_t  health_status;
     uint64_t health_ms;                     /* uptime of the last try; 0 never */
+    bool     health_wanted;                 /* a reading was asked for     */
+    bool     health_running;                /* the thread is reading       */
+    bool     health_off;                    /* HEALTH_LOST_MAX reached     */
+    bool     health_stop;                   /* the thread is to end (tests) */
+    uint64_t health_retry_ms;               /* no new query before this    */
+    uint64_t health_queries;                /* sent, for the tests         */
+    struct thread *health_thread;           /* NULL: none (no memory)      */
+    /* The health thread's own, under `lock`: */
+    uint32_t health_timeout_ms, health_backoff_ms;
+    uint8_t    *health_page;                /* GET LOG answers land here   */
+    phys_addr_t health_page_phys;
+    uint8_t    *health_lost[HEALTH_LOST_MAX];   /* left to the controller */
+    uint32_t    health_lost_count;
 };
+
+/*
+ * The health snapshots of every disk, the disks' listing for tests (the
+ * fake one) and the health threads' requests: one spinlock. Held only to
+ * copy a snapshot or flip a flag - never across a command.
+ */
+static struct spinlock health_lock = SPINLOCK_INIT("nvme health");
+/* Woken on every request and every finished reading (health_lock). */
+static struct wait_queue health_queue = WAIT_QUEUE_INIT(health_queue, "nvme health");
 
 static struct nvme *first_disk;             /* for the tests              */
 
@@ -253,6 +320,8 @@ static size_t disk_count;
 #define NVME_DISKS_MAX 8
 static struct nvme *disks[NVME_DISKS_MAX];
 static size_t disks_listed;
+/* A pretend disk a test listed after the real ones (health_lock). */
+static struct nvme *test_listed;
 
 static inline uint32_t rd32(struct nvme *n, uint32_t offset)
 {
@@ -314,10 +383,12 @@ static bool queue_memory(struct nvme *n, struct queue *q, uint16_t id)
     return true;
 }
 
-/* Has the controller failed or left the bus? SUBMIT_GONE, SUBMIT_FAILED
- * or 0. */
+/* Has the controller failed or left the bus, or did the IOMMU stop it?
+ * SUBMIT_STOPPED, SUBMIT_GONE, SUBMIT_FAILED or 0. */
 static int controller_trouble(struct nvme *n)
 {
+    if (__atomic_load_n(&n->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+        return SUBMIT_STOPPED;
     uint32_t csts = rd32(n, REG_CSTS);
     if (csts == CSTS_GONE)
         return SUBMIT_GONE;
@@ -326,12 +397,12 @@ static int controller_trouble(struct nvme *n)
     return 0;
 }
 
-/* Submit one command and wait for its answer. Returns the status (0 =
- * success), or SUBMIT_TIMEOUT / SUBMIT_FAILED / SUBMIT_GONE. Lock held
- * (or setup). */
-static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *result)
+/* Submit one command and wait for its answer, at most `limit_ms`.
+ * Returns the status (0 = success), or SUBMIT_TIMEOUT / SUBMIT_FAILED /
+ * SUBMIT_GONE / SUBMIT_STOPPED. Lock held (or setup). */
+static int submit_within(struct nvme *n, struct queue *q, struct command *c, uint32_t *result,
+                         uint32_t limit_ms)
 {
-    uint32_t limit_ms = q == &n->admin ? n->admin_timeout_ms : n->io_timeout_ms;
     c->id = ++q->next_command;
     volatile struct command *slot = &q->sq[q->tail];
     memcpy((void *)slot, c, sizeof *c);
@@ -385,10 +456,11 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
             cpu_relax();
             continue;
         }
-        /* About to sleep: is the controller still there and well? A
-         * failed one never answers; waiting out the limit would only hold
-         * the lock. (Once per sleep: a register read is a round trip over
-         * PCIe, too slow for every spin.) */
+        /* About to sleep: is the controller still there and well, and
+         * not stopped by the IOMMU? A failed or stopped one never
+         * answers; waiting out the limit would only hold the lock. (Once
+         * per sleep: a register read is a round trip over PCIe, too slow
+         * for every spin. nvme_iommu_stopped wakes the sleep below.) */
         int trouble = controller_trouble(n);
         if (trouble < 0)
             return trouble;
@@ -400,6 +472,13 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
             thread_sleep_ms(1);
         }
     }
+}
+
+/* submit_within with the queue's usual limit (see the time limits). */
+static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *result)
+{
+    return submit_within(n, q, c, result,
+                         q == &n->admin ? n->admin_timeout_ms : n->io_timeout_ms);
 }
 
 /* ---- interrupts ------------------------------------------------------- */
@@ -434,7 +513,7 @@ static bool prove_admin(void *context)
      * bounce buffer the next command uses - during setup the disk is
      * simply not used (audit 2). */
     if (status < 0)
-        n->dead = true;
+        __atomic_store_n(&n->dead, true, __ATOMIC_RELEASE);
     return status == 0;
 }
 
@@ -592,7 +671,7 @@ static bool controller_reset(struct nvme *n, const char *why)
         n->resets_in_window = 0;
     }
     if (n->resets >= RESETS_MAX || n->resets_in_window >= RESETS_PER_WINDOW) {
-        n->dead = true;
+        __atomic_store_n(&n->dead, true, __ATOMIC_RELEASE);
         klog_fail("%s: %s again (%u resets so far); the SSD is no longer used",
                   n->device.name, why, n->resets);
         return false;
@@ -629,7 +708,7 @@ static bool controller_reset(struct nvme *n, const char *why)
         }
     }
     if (!ok) {
-        n->dead = true;
+        __atomic_store_n(&n->dead, true, __ATOMIC_RELEASE);
         klog_fail("%s: the controller did not start again; the SSD is no longer used",
                   n->device.name);
         return false;
@@ -644,8 +723,14 @@ static bool controller_reset(struct nvme *n, const char *why)
  */
 static int command_trouble(struct nvme *n, int failure, const char *what)
 {
+    if (failure == SUBMIT_STOPPED) {
+        /* Bus mastering is forbidden for the rest of the boot: a reset
+         * would only time out. nvme_iommu_stopped said why already. */
+        __atomic_store_n(&n->dead, true, __ATOMIC_RELEASE);
+        return -EIO;
+    }
     if (failure == SUBMIT_GONE) {
-        n->dead = true;
+        __atomic_store_n(&n->dead, true, __ATOMIC_RELEASE);
         klog_fail("%s: the SSD is gone from the bus (its registers read all ones); "
                   "it is no longer used", n->device.name);
         return -EIO;
@@ -806,8 +891,11 @@ static int nvme_flush(struct block_device *dev)
 static int nvme_shutdown(struct block_device *dev)
 {
     struct nvme *n = dev->driver_data;
+    /* First, before the lock: the health thread asks for no reading
+     * from now on, and nvme_describe answers from the snapshot. */
+    __atomic_store_n(&n->shut_down, true, __ATOMIC_RELEASE);
     mutex_lock(&n->lock);
-    n->dead = true;                         /* no more commands */
+    __atomic_store_n(&n->dead, true, __ATOMIC_RELEASE);     /* no more commands */
     uint32_t cc = rd32(n, REG_CC);
     if (cc == 0xFFFFFFFFu || !(cc & CC_ENABLE))
         return -EIO;
@@ -970,6 +1058,10 @@ static void free_memory(struct nvme *n)
     n->prp_list = NULL;
 }
 
+static bool health_start(struct nvme *n);
+static void nvme_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                               void *context);
+
 static bool setup(const struct pci_device *pci)
 {
     const struct pci_bar *bar = &pci->bars[0];
@@ -985,6 +1077,9 @@ static bool setup(const struct pci_device *pci)
     struct nvme *n = nvme_new(pci, regs, bar->size, label);
     if (n == NULL)
         return false;                       /* (the mapping stays: a few pages) */
+    /* Told at once if the IOMMU stops its DMA (K1050). -ENODEV: no IOMMU
+     * guards it - nothing to hear of. */
+    (void)iommu_on_stop(pci, nvme_iommu_stopped, n);
 
     /* Turn it off, give it the admin queues, turn it on. (MSI-X on but
      * held back first: see pci_msi_prepare.) */
@@ -1047,12 +1142,16 @@ static bool setup(const struct pci_device *pci)
     disk_count++;
     uint32_t version = rd32(n, REG_VS);
     n->version = version;
+    (void)health_start(n);                  /* (without: health says -ENOMEM) */
     /* Published last: nvme_describe (the watchdog, on another CPU) reads
-     * disks[i] only below disks_listed. */
-    if (disks_listed < NVME_DISKS_MAX) {
+     * disks[i] only below disks_listed. Under health_lock: a pretend
+     * disk listed by a test sits just past the real ones. */
+    uint64_t flags = spin_lock_irqsave(&health_lock);
+    if (disks_listed < NVME_DISKS_MAX && test_listed == NULL) {
         disks[disks_listed] = n;
         __atomic_store_n(&disks_listed, disks_listed + 1, __ATOMIC_RELEASE);
     }
+    spin_unlock_irqrestore(&health_lock, flags);
     char size[16];
     format_size(d->sectors * SECTOR_SIZE, size, sizeof size);
     klog_ok("NVMe %u.%u SSD at %02x:%02x.%u: %s \"%s\", %s%s", version >> 16,
@@ -1077,6 +1176,7 @@ fail:
      * controller had their addresses and may not have stopped). The
      * interrupts go first: the vectors' handlers point into n. */
     kfree(id);
+    (void)iommu_on_stop(pci, NULL, NULL);
     n->admin.irq = n->io.irq = false;
     pci_msi_disable(&n->msi);
     pci_msi_unprepare(pci);
@@ -1087,71 +1187,238 @@ fail:
 /* ----------------------------------------------------- health (read) -- */
 
 /*
- * GET LOG PAGE (admin opcode 0x02): read-only by definition - it changes
- * nothing on the disk (the "retain asynchronous event" bit is left 0,
- * which only matters for event logs we never read). `dwords` - 1 goes in
- * NUMDL. Lock held. Returns 0, an NVMe status, or a SUBMIT_* failure.
+ * GET LOG PAGE (admin opcode 0x02), one page of it into the health page
+ * (`bytes` <= 4096: one PRP), with the short health limit. Read-only by
+ * definition - it changes nothing on the disk (the "retain asynchronous
+ * event" bit is left 0, which only matters for event logs we never read).
+ * `dwords` - 1 goes in NUMDL. Lock held. Returns 0, an NVMe status, or a
+ * SUBMIT_* failure.
  */
-static int admin_get_log(struct nvme *n, uint8_t page, uint32_t bytes)
+static int health_get_log(struct nvme *n, uint8_t page, uint32_t bytes)
 {
     struct command c;
     memset(&c, 0, sizeof c);
     c.opcode = ADMIN_GET_LOG;
     c.nsid = 0xFFFFFFFFu;                   /* the whole controller */
     c.cdw10 = ((bytes / 4 - 1) & 0xFFFF) << 16 | page;
-    set_data(n, &c, bytes);
-    return submit(n, &n->admin, &c, NULL);
+    c.prp1 = n->health_page_phys;
+    c.prp2 = 0;
+    __atomic_add_fetch(&n->health_queries, 1, __ATOMIC_RELAXED);
+    return submit_within(n, &n->admin, &c, NULL, n->health_timeout_ms);
 }
 
-/* Read the two health pages, at most once a second. Lock held. */
-static void refresh_health(struct nvme *n)
+/* What one health query found, published by health_publish. */
+struct health_reading {
+    uint8_t  smart[512];
+    uint64_t error_count;
+    bool     smart_valid, errlog_valid;
+    int32_t  status;
+    bool     back_off;                      /* not answered: wait before the next */
+    bool     give_up;                       /* ... and HEALTH_LOST_MAX reached    */
+};
+
+/*
+ * A health query that failed without an NVMe status: decide, WITHOUT a
+ * reset (see HEALTH at the top). Gone or stopped: the disk is dead, as
+ * for any command (that spends no reset either). Otherwise - no answer,
+ * or the controller reports a failure - the page may still be written by
+ * the controller: it is left to it, and the next query waits.
+ */
+static void health_trouble(struct nvme *n, int failure, struct health_reading *r)
+{
+    r->smart_valid = r->errlog_valid = false;
+    if (failure == SUBMIT_GONE || failure == SUBMIT_STOPPED) {
+        (void)command_trouble(n, failure, "a health query");
+        r->status = -EIO;
+        return;
+    }
+    r->status = failure == SUBMIT_TIMEOUT ? -ETIMEDOUT : -EIO;
+    r->back_off = true;
+    KASSERT(n->health_lost_count < HEALTH_LOST_MAX);    /* health_off stops before */
+    n->health_lost[n->health_lost_count++] = n->health_page;
+    n->health_page = NULL;
+    r->give_up = n->health_lost_count >= HEALTH_LOST_MAX;
+    klog_warn("%s: %s a health query within %u ms; health is %s (no reset: only reads "
+              "and writes decide one)", n->device.name,
+              failure == SUBMIT_TIMEOUT ? "no answer to" : "the controller failed during",
+              n->health_timeout_ms, r->give_up ? "not read again this boot"
+                                               : "read again after a pause");
+}
+
+/* Read the two health pages into `r`. Lock held (the health thread). */
+static void health_read(struct nvme *n, struct health_reading *r)
+{
+    memset(r, 0, sizeof *r);
+    if (n->dead) {
+        r->status = -EIO;
+        return;
+    }
+    if (n->health_page == NULL) {
+        n->health_page = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &n->health_page_phys);
+        if (n->health_page == NULL) {
+            r->status = -ENOMEM;
+            return;
+        }
+    }
+    int status = health_get_log(n, 0x02, 512);
+    if (status < 0) {
+        health_trouble(n, status, r);
+        return;
+    }
+    r->status = status;
+    r->smart_valid = status == 0;
+    if (status == 0)
+        memcpy(r->smart, n->health_page, sizeof r->smart);
+    /* The newest error log entry: its first 8 bytes are the error count. */
+    status = health_get_log(n, 0x01, 64);
+    if (status < 0) {
+        /* The SMART page did arrive (already copied out); only the
+         * error count is lost, and the status says why. */
+        bool smart = r->smart_valid;
+        health_trouble(n, status, r);
+        r->smart_valid = smart;
+        return;
+    }
+    r->errlog_valid = status == 0;
+    if (status == 0)
+        memcpy(&r->error_count, n->health_page, 8);
+}
+
+/* The reading becomes the snapshot. */
+static void health_publish(struct nvme *n, const struct health_reading *r)
 {
     uint64_t now = timer_uptime_ms();
-    if (n->health_ms != 0 && now - n->health_ms < 1000)
-        return;
+    uint64_t flags = spin_lock_irqsave(&health_lock);
+    if (r->smart_valid)
+        memcpy(n->smart, r->smart, sizeof n->smart);
+    n->smart_valid = r->smart_valid;
+    if (r->errlog_valid)
+        n->error_count = r->error_count;
+    n->errlog_valid = r->errlog_valid;
+    n->health_status = r->status;
     n->health_ms = now ? now : 1;
-    if (n->dead) {
-        n->health_status = -EIO;
-        return;
-    }
-    int status = admin_get_log(n, 0x02, 512);
-    if (status < 0) {
-        /* As for any command: the controller is reset (or the disk is
-         * dead); this reading is lost, the next one may work. */
-        n->smart_valid = n->errlog_valid = false;
-        n->health_status = -ETIMEDOUT;
-        (void)command_trouble(n, status, "a health query");
-        return;
-    }
-    n->health_status = status;
-    n->smart_valid = status == 0;
-    if (status == 0)
-        memcpy(n->smart, n->bounce, sizeof n->smart);
-    /* The newest error log entry: its first 8 bytes are the error count. */
-    status = admin_get_log(n, 0x01, 64);
-    if (status < 0) {
-        n->errlog_valid = false;
-        (void)command_trouble(n, status, "a health query");
-        return;
-    }
-    n->errlog_valid = status == 0;
-    if (status == 0)
-        memcpy(&n->error_count, n->bounce, 8);
+    if (r->back_off)
+        n->health_retry_ms = now + n->health_backoff_ms;
+    if (r->give_up)
+        n->health_off = true;
+    n->health_running = false;
+    wait_queue_wake_all(&health_queue);
+    spin_unlock_irqrestore(&health_lock, flags);
 }
 
-int nvme_describe(size_t index, struct hwinfo_nvme *out)
+/*
+ * The disk's health thread: sleeps (idle: not a hung thread) until a
+ * reading is asked for, then reads it under the disk's lock - waiting
+ * there behind a long read or a reset is fine: nobody waits for this
+ * thread (nvme_describe answers from the snapshot meanwhile).
+ */
+static int health_main(void *argument)
 {
-    if (index >= __atomic_load_n(&disks_listed, __ATOMIC_ACQUIRE))
+    struct nvme *n = argument;
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&health_lock);
+        while (!n->health_wanted && !n->health_stop)
+            wait_queue_wait_idle(&health_queue, &health_lock, WAIT_FOREVER);
+        bool stop = n->health_stop;
+        n->health_wanted = false;
+        spin_unlock_irqrestore(&health_lock, flags);
+        if (stop)
+            break;
+        struct health_reading *r = kmalloc(sizeof *r);
+        if (r == NULL) {
+            static const struct health_reading none = { .status = -ENOMEM };
+            health_publish(n, &none);
+            continue;
+        }
+        if (__atomic_load_n(&n->shut_down, __ATOMIC_ACQUIRE)) {
+            /* nvme_shutdown keeps the lock for good: no reading now. */
+            memset(r, 0, sizeof *r);
+            r->status = -EIO;               /* (it is dead from now on) */
+        } else {
+            mutex_lock(&n->lock);
+            health_read(n, r);
+            mutex_unlock(&n->lock);
+        }
+        health_publish(n, r);
+        kfree(r);
+    }
+    return 0;
+}
+
+/* Start a disk's health thread (setup, or a pretend disk). False: none
+ * (no memory) - nvme_describe then says -ENOMEM for its health. */
+static bool health_start(struct nvme *n)
+{
+    n->health_timeout_ms = HEALTH_TIMEOUT_MS;
+    n->health_backoff_ms = HEALTH_BACKOFF_MS;
+    char name[32];
+    ksnprintf(name, sizeof name, "%s health", n->device.name);
+    n->health_thread = thread_create(name, health_main, n);
+    if (n->health_thread == NULL) {
+        klog_warn("%s: no health thread (out of memory); its health is not read",
+                  n->device.name);
+        n->health_status = -ENOMEM;
+        return false;
+    }
+    return true;
+}
+
+/* Disk `index` of the listing, or NULL. health_lock held. */
+static struct nvme *listed(size_t index)
+{
+    size_t real = __atomic_load_n(&disks_listed, __ATOMIC_ACQUIRE);
+    if (index < real)
+        return disks[index];
+    if (index == real)
+        return test_listed;
+    return NULL;
+}
+
+/* Does the snapshot need a new reading now? health_lock held. */
+static bool health_due(struct nvme *n, uint64_t now)
+{
+    if (n->health_thread == NULL || n->health_off || n->health_running || n->health_wanted ||
+        __atomic_load_n(&n->shut_down, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&n->dead, __ATOMIC_ACQUIRE))
+        return false;
+    if (now < n->health_retry_ms)
+        return false;
+    return n->health_ms == 0 || now - n->health_ms >= HEALTH_FRESH_MS;
+}
+
+int nvme_describe(size_t index, struct hwinfo_nvme *out, uint32_t wait_ms)
+{
+    uint64_t deadline = timer_deadline_ms(wait_ms);
+    uint64_t flags = spin_lock_irqsave(&health_lock);
+    struct nvme *n = listed(index);
+    if (n == NULL) {
+        spin_unlock_irqrestore(&health_lock, flags);
         return -ENODEV;
-    struct nvme *n = disks[index];
-    mutex_lock(&n->lock);
-    refresh_health(n);
+    }
+    uint64_t now = timer_uptime_ms();
+    if (health_due(n, now)) {
+        n->health_wanted = true;
+        n->health_running = true;
+        wait_queue_wake_all(&health_queue);
+        /* A caller that may wait (SYS_HWINFO) gets this very reading,
+         * if it comes within wait_ms; the watchdog (0) never waits. */
+        while (wait_ms > 0 && n->health_running) {
+            if (wait_queue_wait(&health_queue, &health_lock, deadline) == -ETIMEDOUT)
+                break;
+            /* (Still listed: only nvme_test_fake_stop unlists, and it
+             * is never called while a test describes the same disk.) */
+        }
+    }
+    /* Identity: set once at setup, never changed. */
     strlcpy(out->name, n->device.name, sizeof out->name);
     strlcpy(out->model, n->device.model, sizeof out->model);
     strlcpy(out->serial, n->serial, sizeof out->serial);
     strlcpy(out->firmware, n->firmware, sizeof out->firmware);
-    ksnprintf(out->pci, sizeof out->pci, "%02x:%02x.%u", n->pci->bus, n->pci->slot,
-              n->pci->function);
+    if (n->pci != NULL)
+        ksnprintf(out->pci, sizeof out->pci, "%02x:%02x.%u", n->pci->bus, n->pci->slot,
+                  n->pci->function);
+    else
+        strlcpy(out->pci, "pretend", sizeof out->pci);
     out->pci_vendor = n->vendor;
     out->subsystem_vendor = n->subsystem_vendor;
     out->version = n->version;
@@ -1161,7 +1428,9 @@ int nvme_describe(size_t index, struct hwinfo_nvme *out)
     out->flags = 0;
     if (n->device.read_only)
         out->flags |= HWINFO_NVME_READ_ONLY;
-    if (n->dead)
+    bool dead = __atomic_load_n(&n->dead, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&n->iommu_stop, __ATOMIC_ACQUIRE) != 0;
+    if (dead)
         out->flags |= HWINFO_NVME_DEAD;
     if (n->smart_valid) {
         out->flags |= HWINFO_NVME_HEALTH;
@@ -1172,9 +1441,26 @@ int nvme_describe(size_t index, struct hwinfo_nvme *out)
         out->error_count_latest = n->error_count;
     }
     out->health_ms = n->health_ms;
-    out->health_status = n->health_status;
-    mutex_unlock(&n->lock);
+    /* A dead or stopped disk says so even before a reading noticed. */
+    out->health_status = dead && n->health_status >= 0 ? -EIO : n->health_status;
+    spin_unlock_irqrestore(&health_lock, flags);
     return 0;
+}
+
+/* ---- stopped by the IOMMU (K1050) ------------------------------------- */
+
+/* The IOMMU's thread, without its lock (iommu.h STOPPED DEVICES): mark
+ * the disk stopped and wake every wait - not `lock`, which a command may
+ * hold for its whole limit. The waiting command ends and makes the disk
+ * dead (command_trouble). The DMA memory stays: a thread may be using it. */
+static void nvme_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                               void *context)
+{
+    struct nvme *n = context;
+    __atomic_store_n(&n->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    semaphore_up(&n->admin.done);
+    semaphore_up(&n->io.done);
+    iommu_report_stop(DRIVER_NVME, pci, n->device.name, why);
 }
 
 void nvme_test_interrupt_info(struct nvme_interrupt_info *out)
@@ -1249,7 +1535,53 @@ struct nvme *nvme_test_fake_start(volatile uint8_t *regs, size_t size, uint32_t 
     n->device.ops = &nvme_ops;
     n->device.driver_data = n;
     n->device.read_only = false;            /* pretend hardware: writable */
+    if (!health_start(n)) {
+        nvme_test_fake_stop(n);
+        return NULL;
+    }
+    /* As short as its other limits, never longer than a real disk's. */
+    n->health_timeout_ms = timeout_ms < HEALTH_TIMEOUT_MS ? timeout_ms : HEALTH_TIMEOUT_MS;
     return n;
+}
+
+int nvme_test_fake_list(struct nvme *n, bool on)
+{
+    uint64_t flags = spin_lock_irqsave(&health_lock);
+    int err = 0;
+    /* A listed fake that a failed test left behind (it returned before
+     * nvme_test_fake_stop, which unlists before it frees) is still
+     * alive: replacing it is safe, and keeps one failure from failing
+     * every later test. */
+    if (on)
+        test_listed = n;
+    else if (!on && test_listed == n)
+        test_listed = NULL;
+    else
+        err = -EBUSY;
+    size_t index = __atomic_load_n(&disks_listed, __ATOMIC_ACQUIRE);
+    spin_unlock_irqrestore(&health_lock, flags);
+    return err < 0 ? err : (int)index;
+}
+
+void nvme_test_fake_health_limits(struct nvme *n, uint32_t timeout_ms, uint32_t backoff_ms)
+{
+    mutex_lock(&n->lock);
+    n->health_timeout_ms = timeout_ms;
+    uint64_t flags = spin_lock_irqsave(&health_lock);
+    n->health_backoff_ms = backoff_ms;
+    n->health_retry_ms = 0;
+    spin_unlock_irqrestore(&health_lock, flags);
+    mutex_unlock(&n->lock);
+}
+
+void nvme_test_fake_iommu_stop(struct nvme *n)
+{
+    nvme_iommu_stopped(NULL, IOMMU_STOP_QUARANTINE, n);
+}
+
+int nvme_test_fake_shutdown(struct nvme *n)
+{
+    return nvme_shutdown(&n->device);
 }
 
 struct block_device *nvme_test_fake_device(struct nvme *n)
@@ -1265,17 +1597,33 @@ void nvme_test_fake_state(struct nvme *n, struct nvme_fake_state *out)
     out->kept_allocations = n->kept_count;
     out->apst_on = n->apst_on;
     memcpy(out->apst, n->apst, sizeof out->apst);
+    out->health_queries = __atomic_load_n(&n->health_queries, __ATOMIC_RELAXED);
+    out->health_lost = n->health_lost_count;
     mutex_unlock(&n->lock);
 }
 
 void nvme_test_fake_stop(struct nvme *n)
 {
-    /* Pretend hardware never writes anything: what a reset kept may go
-     * back too. The controller is switched off first, as setup's failure
-     * path does. */
+    /* No longer listed, then its health thread ends (after a reading in
+     * progress: bounded by the health limit). A disk that was shut down
+     * keeps `lock`: the thread never takes it then (shut_down). */
+    (void)nvme_test_fake_list(n, false);
+    if (n->health_thread != NULL) {
+        uint64_t flags = spin_lock_irqsave(&health_lock);
+        n->health_stop = true;
+        wait_queue_wake_all(&health_queue);
+        spin_unlock_irqrestore(&health_lock, flags);
+        thread_join(n->health_thread);
+    }
+    /* Pretend hardware never writes anything: what a reset or a health
+     * query kept may go back too. The controller is switched off first,
+     * as setup's failure path does. */
     wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
     for (uint32_t i = 0; i < n->kept_count; i++)
         dma_free_coherent(n->kept[i].virt, n->kept[i].bytes);
+    for (uint32_t i = 0; i < n->health_lost_count; i++)
+        dma_free_coherent(n->health_lost[i], PAGE_SIZE);
+    dma_free_coherent(n->health_page, PAGE_SIZE);
     free_memory(n);
     kfree(n);
 }

@@ -59,6 +59,8 @@
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
 #include "drivers/pci_msi.h"
+#include "drivers/iommu/iommu.h"
+#include "drivers/driver_list.h"
 #include "drivers/timer.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
@@ -180,6 +182,8 @@ struct e1000 {
     size_t regs_size;
     bool e1000e;
     bool dead;                          /* the card stopped answering          */
+    int  iommu_stop;                    /* 0, or the IOMMU's reason (atomic;
+                                         * e1000_iommu_stopped)               */
     struct rx_desc *rx;
     struct tx_desc *tx;
     uint8_t *rx_buffers, *tx_buffers;
@@ -283,7 +287,7 @@ static uint32_t tx_reclaim_locked(struct e1000 *e)
 static int e1000_transmit(struct netdev *dev, const void *frame, size_t length)
 {
     struct e1000 *e = dev->driver_data;
-    if (e->dead)
+    if (e->dead || __atomic_load_n(&e->iommu_stop, __ATOMIC_ACQUIRE) != 0)
         return -EIO;
     if (!dev->link_up)
         return -ENETDOWN;
@@ -364,6 +368,13 @@ static void e1000_poll(struct netdev *dev)
     struct e1000 *e = dev->driver_data;
     if (e->dead)
         return;
+    /* The IOMMU stopped its DMA (K1050): given up at once - link down,
+     * no restart (bus mastering is forbidden for this boot). */
+    if (__atomic_load_n(&e->iommu_stop, __ATOMIC_ACQUIRE) != 0) {
+        e->dead = true;
+        netdev_set_link(&e->dev, false, 0, false);
+        return;
+    }
     update_link(e);
     if (e->dead || !tx_check(e) || e->dead)
         return;
@@ -659,6 +670,62 @@ void e1000_test_stop_sending(struct netdev *dev)
     wr(e, REG_TCTL, 0);
 }
 
+/* The IOMMU stopped the card's DMA (iommu.h STOPPED DEVICES): its
+ * thread, no locks. Flag it and wake the net thread, whose next poll
+ * gives the card up; sends are refused from now on. */
+static void e1000_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                                void *context)
+{
+    struct e1000 *e = context;
+    __atomic_store_n(&e->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    netdev_kick();
+    iommu_report_stop(DRIVER_E1000, pci,
+                      e->dev.ifname[0] != '\0' ? e->dev.ifname : "e1000", why);
+}
+
+const char *e1000_test_iommu_stop(void)
+{
+    struct e1000 *e = kzalloc(sizeof *e);
+    if (e == NULL)
+        return "no memory";
+    /* Registers that are RAM saying "link up, 1000 Mbit/s". Nothing
+     * else is touched: the card is given up before. */
+    uint8_t *regs = kzalloc(0x20000);
+    /* An empty receive ring (no descriptor done), so that a poll which
+     * missed the stop reads nothing instead of a NULL ring. */
+    struct rx_desc *rx = kzalloc(RX_COUNT * sizeof *rx);
+    if (regs == NULL || rx == NULL) {
+        kfree(regs);
+        kfree(rx);
+        kfree(e);
+        return "no memory";
+    }
+    *(volatile uint32_t *)(regs + REG_STATUS) = STATUS_LU | 2u << 6 | STATUS_FD;
+    e->regs = regs;
+    e->rx = rx;
+    e->tx_lock = (struct spinlock)SPINLOCK_INIT("e1000 test");
+    strlcpy(e->dev.ifname, "e1000test", sizeof e->dev.ifname);
+    e->dev.ops = &e1000_ops;
+    e->dev.driver_data = e;
+    update_link(e);
+    const char *problem = NULL;
+    uint8_t frame[64] = { 0 };
+    if (!e->dev.link_up)
+        problem = "the pretend link is not up";
+    e1000_iommu_stopped(NULL, IOMMU_STOP_QUARANTINE, e);
+    if (problem == NULL && e1000_transmit(&e->dev, frame, sizeof frame) != -EIO)
+        problem = "a send after the stop was not refused";
+    e1000_poll(&e->dev);
+    if (problem == NULL && !e->dead)
+        problem = "the card was not given up";
+    else if (problem == NULL && e->dev.link_up)
+        problem = "the link stayed up";
+    kfree(rx);
+    kfree(regs);
+    kfree(e);
+    return problem;
+}
+
 /* For the tests: start a "card" whose registers are `regs` (RAM). */
 const char *e1000_test_start(volatile uint8_t *regs, bool e1000e)
 {
@@ -740,6 +807,9 @@ int e1000_probe(const struct pci_device *pci)
         kfree(e);
         return -1;
     }
+    /* Registered: e lives for good. Told at once if the IOMMU stops the
+     * card (K1050; -ENODEV: no IOMMU guards it). */
+    (void)iommu_on_stop(pci, e1000_iommu_stopped, e);
 
     /* Interrupts: by message, else the legacy line, shared - and polling
      * in any case. */

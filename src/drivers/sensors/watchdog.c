@@ -98,17 +98,22 @@
  *                   An event of kind LOCKUP.
  *
  *   NVMe            The SMART critical_warning byte of each NVMe disk,
- *                   through nvme_describe() (read-only Get Log Page, kept
- *                   for a second), every nvme_period_s: reported when it
- *                   changes, and at the first look if it is not 0. The
- *                   answer buffer is static: nothing on the heap while a
- *                   round sleeps in the disk's admin queue.
+ *                   through nvme_describe() every nvme_period_s:
+ *                   reported when it changes, and at the first look if
+ *                   it is not 0. The round never waits for a disk
+ *                   (K1049): nvme_describe copies the disk's last
+ *                   reading and asks its health thread for a new one,
+ *                   which the next look sees. A round that waited for a
+ *                   stalled SSD (up to a minute, then a reset) stopped
+ *                   the round count, and the HPET NMI watchdog reset a
+ *                   release machine for it.
  *
  * COSTS
  * Every tick: one compare. Once a second per CPU: a few rdmsr (one
  * thermal register, the MCA banks: ten on the Legion). Once a second on
  * the thread: a walk over the blocked threads with interrupts off, the
- * interrupt table, one rdmsr. Every nvme_period_s: one health read.
+ * interrupt table, one rdmsr. Every nvme_period_s: one health read per
+ * disk, done by the disk's health thread.
  *
  * LOCKS
  * The ring is behind an interrupt-safe spinlock (the tick records
@@ -168,9 +173,9 @@ static struct watchdog_limits limits = {
     .hung_s        = 120,       /* as Linux's hung task detector            */
     .storm_per_s   = 100000,    /* a busy NVMe SSD stays below; a stuck
                                    level-triggered line goes far above      */
-    .nvme_period_s = 60,        /* a health read is two admin commands, and
-                                   one that times out retires the disk
-                                   (nvme.c): rarely, warnings change rarely */
+    .nvme_period_s = 60,        /* a health read is two admin commands (on
+                                   the disk's own thread, nvme.c): warnings
+                                   change rarely                            */
     .log_per_min   = 10,        /* per kind; the rest is counted, and one
                                    "N not logged" event says so             */
 };
@@ -269,6 +274,8 @@ static uint64_t sources_ms;     /* when the counts above were taken         */
 #define NVME_MAX 8
 static int16_t nvme_warning[NVME_MAX];          /* -1: not read yet         */
 static uint64_t nvme_next_ms;
+static bool nvme_follow_up;                     /* the next look is the short one */
+#define NVME_FOLLOW_UP_MS 2000                  /* after asking for new readings  */
 static uint32_t nvme_disks;
 
 /* ---------------------------------------------------------------- ring -- */
@@ -892,16 +899,20 @@ static void check_nvme(uint64_t now_ms)
     /* Until a disk is there (the watchdog starts before the drivers),
      * look again in a few seconds, not a whole period later. */
     nvme_next_ms = now_ms + (nvme_disks > 0 ? (uint64_t)limits.nvme_period_s * 1000 : 5000);
-    /* Not on the heap: a round may sleep inside nvme_describe, and the
-     * kernel tests count live allocations while it does. */
-    static struct hwinfo_nvme answer;   /* round_lock */
+    /* Static (round_lock): too big for the stack, and nothing on the
+     * heap - the kernel tests count live allocations. */
+    static struct hwinfo_nvme answer;
     struct hwinfo_nvme *n = &answer;
     uint32_t disks = 0;
+    bool stale = false;
     for (uint32_t i = 0; i < NVME_MAX; i++) {
         memset(n, 0, sizeof *n);
-        if (nvme_describe(i, n) < 0)
+        /* Never waits (0): see "NVMe" at the top. */
+        if (nvme_describe(i, n, 0) < 0)
             break;
         disks++;
+        if (n->health_ms == 0 || n->health_ms + NVME_FOLLOW_UP_MS < now_ms)
+            stale = true;
         if (!(n->flags & HWINFO_NVME_HEALTH))
             continue;
         int16_t now = n->critical_warning;
@@ -922,6 +933,15 @@ static void check_nvme(uint64_t now_ms)
                used ? " " : "", words, before < 0 ? " at the first look" : "");
     }
     nvme_disks = disks;
+    /* A copy older than this look asked for a new reading: look once
+     * more shortly, to see it (not a whole period late). Once - a disk
+     * that pauses its health (nvme.c) is not looked at every 2 s. */
+    if (stale && !nvme_follow_up) {
+        nvme_follow_up = true;
+        nvme_next_ms = now_ms + NVME_FOLLOW_UP_MS;
+    } else {
+        nvme_follow_up = false;
+    }
     if (disks > 0)
         __atomic_or_fetch(&active, HWINFO_WD_ACTIVE(HWINFO_WD_NVME), __ATOMIC_RELAXED);
 }
@@ -1071,6 +1091,7 @@ void watchdog_set_limits(const struct watchdog_limits *l)
     limits = *l;
     if (limits.period_ms == 0)
         limits.period_ms = 1000;
+    nvme_next_ms = 0;               /* a new NVMe period starts now        */
     mutex_unlock(&round_lock);
 }
 
