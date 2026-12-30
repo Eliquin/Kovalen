@@ -393,7 +393,7 @@ against the code on wip/debt51 (42f966b); fixes on wip/audit-proc. Verdicts
 | process_report_threads prints with process_lock held, interrupts off | concurrency (low) | confirmed (diagnostic only) | K973 fixed: copied under the lock, printed after |
 | Two concurrent hand-overs can lift the input barrier in the wrong order | concurrency (low) | confirmed | K974 fixed: decided by the holder now, as one step |
 | su/sudo's "at the keyboard" holds for any terminal window, not only the one in front | security (low) | true | K975 (needs the desktop's window focus in the kernel) |
-| With nobody logged in, power and volume calls are open to every account | security (low) | true but low: logout ends every program of the person (session.c end_all_programs), so only services and programs that ignored the end remain | K976 |
+| With nobody logged in, power and volume calls are open to every account | security (low) | true but low: logout ends every program of the person (session.c end_all_programs), so only services and programs that ignored the end remain | K976 (fixed 30 December 2026: root and the login screen only) |
 | The process table (256), threads (256/2048), handles (128, linear scan), spawn arguments (32 / 4 KiB) | maturity | confirmed | K977 |
 | One global irq-off `process_lock`; linear process_find; kill(0/-1) O(N^2); wake-everyone joins, waits and pipes; ports: three copies, no call/reply | maturity, concurrency (low) | confirmed by reading; costs not measured | K978 |
 | No process groups/sessions/job control, `#!`, exec, rusage, crash records, debugger, subreaper | maturity | confirmed | K979 |

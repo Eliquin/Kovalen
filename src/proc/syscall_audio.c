@@ -19,11 +19,18 @@
  * The volume belongs to the person at the computer, so: root, and every
  * program running as the logged-in account - the desktop's panel, a
  * terminal's `volume` command, a media player alike. A program of another
- * account cannot (-EPERM). With nobody logged in (the console before a
- * login, the kernel's tests) there is nobody to protect, and any program
- * may. Unlike SYS_POWER this is not tied to the foreground: the panel is
- * a background part of the desktop, and turning the sound down must work
- * whatever window is in front.
+ * account cannot (-EPERM). With nobody logged in (before a login, after
+ * a logout, a text console before its login) only root and the session's
+ * login screen may (K976: it used to be anyone - the services, and a
+ * program of the last person that ignored the logout's end, could turn
+ * the sound, the backlight and the power policy as they liked). The same
+ * rule decides the power policy (SYS_POWER_POLICY), the one legacy sound
+ * (AUDIO_PLAY, STOP, FADE_OUT), stopping another program's microphone or
+ * camera stream, whose recordings a program sees in the list, the exact
+ * randomness figures (HWINFO_RANDOM) and SECURITY_RANDOM_FOLD. Unlike
+ * SYS_POWER this is not tied to the foreground: the panel is a background
+ * part of the desktop, and turning the sound down must work whatever
+ * window is in front.
  *
  * THE MICROPHONE (abi/audio.h; drivers/audio/capture.c, mic_access.c):
  *   - CAPTURE_OPEN is decided by the person's answer for the caller's
@@ -67,14 +74,20 @@
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "security/security.h"
+#include "security/device_access.h"
+#include "lib/kprintf.h"
 
 bool audio_may_change_volume(const struct cred *who)
 {
     if (cred_is_root(who))
         return true;
     struct cred session;
-    if (!session_user(NULL, 0, &session))
-        return true;                            /* nobody is logged in */
+    if (!session_user(NULL, 0, &session)) {
+        /* Nobody logged in (K976): the login screen alone, besides root.
+         * `who` is the calling program's (every caller passes its own). */
+        struct process *me = process_current();
+        return me != NULL && session_is_login_screen(me->pid);
+    }
     return session.uid == who->uid;
 }
 
@@ -296,6 +309,21 @@ static size_t fill_apps(void *list, size_t max)
     return mic_apps(cred_is_root(&me) ? 0 : me.uid, list, max, capture_in_use);
 }
 
+int privacy_question_can_ask(uint32_t uid, char *why, size_t why_size)
+{
+    struct cred person;
+    bool logged_in = session_user(NULL, 0, &person);
+    return devaccess_can_ask(uid, logged_in, logged_in ? person.uid : 0,
+                             session_desktop_pid(), why, why_size);
+}
+
+void privacy_not_asked_rule(uint32_t uid, char *rule, size_t size)
+{
+    char why[96];
+    if (privacy_question_can_ask(uid, why, sizeof why) < 0)
+        ksnprintf(rule, size, "not asked, and can't be: %s", why);
+}
+
 static int64_t mic_info_call(uint64_t out)
 {
     if (!user_range_ok(out, sizeof(struct audio_mic_info)))
@@ -316,6 +344,8 @@ static int64_t mic_info_call(uint64_t out)
     } else {
         info.access = mic_access(who.uid, who.subject, &info.quiet_ms, info.rule,
                                  sizeof info.rule);
+        if (info.access == AUDIO_MIC_ACCESS_NOT_ASKED)
+            privacy_not_asked_rule(who.uid, info.rule, sizeof info.rule);
     }
     strlcpy(info.subject, who.subject, sizeof info.subject);
     return copy_to_user((void *)out, &info, sizeof info) < 0 ? -EFAULT : 0;
@@ -332,6 +362,11 @@ static int64_t mic_ask_call(void)
     capture_mic_state(&flags, &streams, source, sizeof source);
     if (!(flags & AUDIO_MIC_PRESENT))
         return -ENODEV;
+    /* Nobody could see the question (K663): refused now, not after
+     * AUDIO_MIC_ASK_WAIT_MS of waiting and a quiet time on top. */
+    int reach = privacy_question_can_ask(who.uid, NULL, 0);
+    if (reach < 0)
+        return reach;
     return mic_ask(who.uid, who.subject, who.pid, who.name);
 }
 

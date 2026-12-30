@@ -112,7 +112,8 @@
  *                        and again with little new input each time is
  *                        what would let someone who once learnt the state
  *                        keep up with it. Who: root, and programs of the
- *                        logged-in account (nobody logged in: anyone), as
+ *                        logged-in account (nobody logged in: the login
+ *                        screen only, K976), as
  *                        for the volume (abi/audio.h); others -EPERM. An
  *                        AGENT may not (docs/AGENTS.md: refused by its
  *                        lot, -EACCES, with a record): it is the person's

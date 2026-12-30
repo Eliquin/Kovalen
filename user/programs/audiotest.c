@@ -17,6 +17,17 @@
  *                            another account's program while a person is
  *                            logged in, audit 7 K969), 1 if all three
  *                            were not, 2 mixed
+ *   audiotest person-only    every call the volume's rule decides (K976):
+ *                            SET_VOLUME and SET_MUTE (to what they are),
+ *                            AUDIO_STOP, AUDIO_FADE_OUT, AUDIO_PLAY,
+ *                            AUDIO_PROGRAM_VOLUME, AUDIO_CAPTURE_STOP,
+ *                            CAMERA_STOP and SYS_POWER_POLICY's
+ *                            BUTTON_CANCEL: exit 0 if all were refused
+ *                            (-EPERM), 1 if none was, 2 mixed (each named)
+ *   audiotest person-only-wait  the same, once it is allowed (it looks
+ *                            every 10 ms for up to 10 s; 3 if it never
+ *                            is): for the login screen, whose pid the
+ *                            test names after the start
  *
  * It leaves the volume and mute as it found them.
  */
@@ -307,12 +318,65 @@ static int legacy_refused(void)
     return refused == 3 ? 0 : refused == 0 ? 1 : 2;
 }
 
+/* The calls the volume's rule decides, each harmless when allowed (it
+ * sets what is there, stops nothing of anyone else's that matters to the
+ * tests, and BUTTON_CANCEL without a question is -EALREADY or -ENODEV).
+ * How many of `count` were refused (-EPERM). */
+static int person_calls_refused(int *count, bool quiet)
+{
+    static const uint8_t silence[AUDIO_FRAME_BYTES];
+    struct audio_info info;
+    bool have = audio_info(&info) == 0;
+    long got[9] = {
+        audio_set_volume(have ? info.volume : 50),
+        audio_set_mute(have && (info.flags & AUDIO_FLAG_MUTED)),
+        syscall1(SYS_AUDIO, AUDIO_STOP),
+        syscall2(SYS_AUDIO, AUDIO_FADE_OUT, 0),
+        syscall3(SYS_AUDIO, AUDIO_PLAY, silence, sizeof silence),
+        syscall4(SYS_AUDIO, AUDIO_PROGRAM_VOLUME, getpid(), 100, 0),
+        audio_capture_stop(getpid()),
+        camera_stop(getpid()),
+        power_policy(POWER_POLICY_BUTTON_CANCEL, 0),
+    };
+    static const char *const names[9] = {
+        "SET_VOLUME", "SET_MUTE", "STOP", "FADE_OUT", "PLAY", "PROGRAM_VOLUME",
+        "CAPTURE_STOP", "CAMERA_STOP", "POWER_POLICY",
+    };
+    int refused = 0;
+    for (int i = 0; i < 9; i++) {
+        refused += got[i] == -EPERM;
+        if (!quiet)
+            printf("audiotest: %s = %ld\n", names[i], got[i]);
+    }
+    *count = 9;
+    return refused;
+}
+
+static int person_only(bool wait)
+{
+    if (wait) {
+        uint64_t until = uptime_ms() + 10000;
+        while (syscall2(SYS_AUDIO, AUDIO_FADE_OUT, 0) == -EPERM) {
+            if (uptime_ms() > until)
+                return 3;
+            sleep_ms(10);
+        }
+    }
+    int count;
+    int refused = person_calls_refused(&count, false);
+    return refused == count ? 0 : refused == 0 ? 1 : 2;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "exit-playing") == 0)
         return exit_playing();
     if (argc > 1 && strcmp(argv[1], "legacy") == 0)
         return legacy_refused();
+    if (argc > 1 && strcmp(argv[1], "person-only") == 0)
+        return person_only(false);
+    if (argc > 1 && strcmp(argv[1], "person-only-wait") == 0)
+        return person_only(true);
     int64_t n;
     if (argc > 2 && parse_int(argv[2], &n) && n >= 0 && n <= AUDIO_VOLUME_MAX) {
         if (strcmp(argv[1], "set-volume") == 0)

@@ -209,6 +209,11 @@ once a second, K669):
   docs/AUDIO.md, K670) with Allow (live after a second in front) and
   Don't allow. Root's programs need no question (root can read every
   picture on the disk anyway); the indicator still shows them.
+- **No desktop to ask: refused at once** (K699, as the microphone's
+  K663, 30 December 2026): with nobody logged in, in a text console
+  session or for another account than the person's at the desktop,
+  CAMERA_ASK says `-EHOSTDOWN` at once and CAMERA_INFO's rule says why
+  ("not asked, and can't be: ..."); nothing waits 120 s.
 - **Agents never get the camera**: SYS_CAMERA is not in an agent's lot,
   every op says `-EACCES`. The Camera app's meaning tree names the
   picture and its size, never its pixels.

@@ -992,8 +992,8 @@ _Static_assert(sizeof(struct handle_wait_signals) == 32, "struct handle_wait_sig
 
 /*
  * SYS_POWER_POLICY operations (src/drivers/acpi/battery.h). Who may:
- * root, and the programs of the person logged in (with nobody logged in -
- * the console, the kernel's tests - anyone); others get -EPERM. -ENODEV:
+ * root, and the programs of the person logged in (with nobody logged in,
+ * only the session's login screen: K976); others get -EPERM. -ENODEV:
  * the power service doesn't run (no AML interpreter); -EINVAL: an unknown
  * op or value.
  *
