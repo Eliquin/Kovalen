@@ -1537,6 +1537,22 @@ static void test_per_file_buttons(void)
     CHECK(file_act(&p, job3, files_got[at[0]].item, TX_FILE_LAST) == 0);
     snprintf(second_name, sizeof second_name, "src/%s", files_got[at[0]].name);
     snprintf(third_path, sizeof third_path, "/b/dst2/src/%s", files_got[at[1]].name);
+    /* ... and kept across another restart (K816: in the journal, synced
+     * before the answer as the job doesn't run), shown as sent to the
+     * end, and still honoured below. */
+    uint32_t sent_last = files_got[at[0]].item;
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, job3, NULL) == TX_PAUSED);
+    CHECK(files(&p, job3, 0, TX_FILTER_ALL) == 0);
+    bool shown_last = false;
+    for (uint32_t i = 0; i < files_head.count; i++)
+        if (files_got[i].item == sent_last)
+            shown_last = files_got[i].later == 1;
+    CHECK(shown_last);
     gate(second_name);
     CHECK(control(&p, TX_RESUME, job3) == 0);
     for (int i = 0; i < 5000 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++) {

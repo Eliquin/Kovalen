@@ -292,8 +292,9 @@ void te_request_actions(struct te_engine *e);
  * come too late for it (te_request_stop it). */
 uint32_t te_item_now(const struct te_engine *e);
 /* In te_run's thread (from at_pass) or while it doesn't run: send a
- * waiting file to the end of the queue. 0, -EINVAL (no such waiting
- * file or link), -ENOMEM. */
+ * waiting file to the end of the queue, and record it in the journal
+ * (tj_set_later, K816: te_open sends it there again after a restart).
+ * 0, -EINVAL (no such waiting file or link), -ENOMEM. */
 int  te_set_later(struct te_engine *e, uint32_t id);
 
 /* The temporary name of item `id` of job `job_id` (".kt-JOB-ITEM.kpart"). */

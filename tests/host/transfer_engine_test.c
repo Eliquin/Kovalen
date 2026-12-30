@@ -2387,6 +2387,7 @@ struct per_file {
     uint32_t skip_id, undo_id, later_id; /* applied by at_pass (TJ_NONE: no) */
     uint32_t dir_id;                    /* a folder: "Last" must refuse it   */
     uint32_t late_skip;                 /* asked once the first item has begun */
+    bool pause_first;                   /* pause once the first item has begun */
     unsigned passes;
     uint32_t order[64];                 /* items in the order they were begun */
     unsigned begun;
@@ -2403,6 +2404,10 @@ static void per_file_progress(void *arg, const struct te_progress *p)
         CHECK(p->current_size == 3 * TE_PIPE_CHUNK);
         te_request_stop(f->e, f->stop_id, f->stop_skip);
         f->stopped = true;
+    }
+    if (f->pause_first && f->begun >= 1) {
+        f->pause_first = false;
+        te_request_pause(f->e);
     }
     if (f->late_skip != TJ_NONE && f->begun >= 1) {
         f->skip_id = f->late_skip;
@@ -2573,6 +2578,76 @@ static void test_per_file_actions(const struct te_fs *fs)
     CHECK(back.items[a].done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU));
     tj_free(&back);
     finish(&r);
+
+    /* Last survives a restart (K816): x.txt, first in the job, is sent
+     * to the end; the job stops after its next item (a crash: the engine
+     * is simply dropped); read back from the journal and opened afresh,
+     * with nobody choosing anything, x.txt still runs after all the
+     * others - and a journal written whole keeps it too. */
+    {
+        static const char *const x_first[] = { "/src/x.txt", "/src/photos", NULL };
+        world(true);
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, x_first, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED);     /* (only to learn the ids) */
+        uint32_t xid = item_named(&r.job, "x.txt");
+        finish(&r);
+        CHECK(xid == 0);
+        world(true);
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, x_first, fs) == 0);
+        struct per_file k = { .e = &r.e, .job = &r.job, .stop_id = TJ_NONE,
+                              .skip_id = TJ_NONE, .undo_id = TJ_NONE, .later_id = xid,
+                              .dir_id = TJ_NONE, .late_skip = TJ_NONE };
+        r.e.on_progress = per_file_progress;
+        r.e.progress_arg = &k;
+        r.e.at_pass = per_file_pass;
+        r.e.pass_arg = &k;
+        k.pause_first = true;                   /* stopped after its first item */
+        CHECK(te_run(&r.e) == TE_PAUSED && k.later_id == TJ_NONE && k.begun == 1 &&
+              k.order[0] != xid);
+        te_close(&r.e);                         /* the crash */
+        struct tj_job back;
+        CHECK(replay(&back, journal_size) == 0);
+        CHECK(back.count > 2 && back.items[xid].later && back.items[xid].state == TJ_WAITING);
+        /* Written whole (a cut last line, a new journal): kept. */
+        CHECK(tj_write_all(&back) == 0);
+        struct tj_job whole;
+        bool cut;
+        uint32_t bad_line;
+        CHECK(tj_replay(&whole, back.out.data, back.out.size, &cut, &bad_line) == 0 &&
+              whole.items[xid].later);
+        tj_free(&whole);
+        tj_out_clear(&back);
+        struct te_engine e2;
+        struct per_file k2 = { .e = &e2, .job = &back, .stop_id = TJ_NONE,
+                               .skip_id = TJ_NONE, .undo_id = TJ_NONE, .later_id = TJ_NONE,
+                               .dir_id = TJ_NONE, .late_skip = TJ_NONE };
+        CHECK(te_open(&e2, &back, fs) == 0);
+        e2.retry_base_ms = 1000;
+        e2.on_progress = per_file_progress;
+        e2.progress_arg = &k2;
+        CHECK(te_run(&e2) == TE_FINISHED);
+        CHECK(k2.begun >= 2 && k2.order[k2.begun - 1] == xid);    /* x.txt still last */
+        CHECK(exists("/dst/x.txt") && exists("/dst/photos/a.jpg"));
+        te_close(&e2);
+        tj_free(&back);
+        tj_free(&r.job);
+        /* Only a waiting file of a job that hasn't ended; once each. */
+        struct tj_job j;
+        uint32_t d, f1;
+        CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 6, "/dst", true) == 0);
+        CHECK(tj_add_source(&j, "/src/photos") == 0);
+        CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_DIR, 0, 0, "photos", &d) == 0);
+        CHECK(tj_add_item(&j, d, 0, TJ_FILE, 4, 0, "a", &f1) == 0);
+        CHECK(tj_set_later(&j, d) == -EINVAL);                  /* a folder */
+        CHECK(tj_set_later(&j, 9) == -EINVAL);                  /* no such item */
+        size_t before = j.out.size;
+        CHECK(tj_set_later(&j, f1) == 0 && j.out.size > before);
+        before = j.out.size;
+        CHECK(tj_set_later(&j, f1) == 0 && j.out.size == before);   /* one record */
+        CHECK(tj_set_done(&j, f1, TJ_DONE_CREATED) == 0);
+        CHECK(tj_set_later(&j, f1) == -EINVAL);                 /* done */
+        tj_free(&j);
+    }
 
     /* A Skip asked while the job runs takes effect before the next file,
      * not only at the next pass: x.txt is never copied. */

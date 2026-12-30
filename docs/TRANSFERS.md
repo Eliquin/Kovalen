@@ -659,9 +659,12 @@ sidebar, under the sections.
   Stop that ends as skipped.
 - **Undo**: takes back a Skip while the job hasn't ended (journal line
   `unskip ID`, files and links only).
-- **Last**: a waiting file goes after all the others. **In memory only**:
-  a restarted transferk forgets it (the journal keeps what was done, not
-  the person's order; K816).
+- **Last**: a waiting file goes after all the others. It is in the
+  job's journal (`later ID`, K816, 30 December 2026): a restarted
+  transferk (a crash, a new session) sends it to the end again and the
+  window shows it so. In a running job the record goes out with the
+  next item's; for a job that doesn't run it is written and synced
+  before the window hears "done".
 
 Folders have no buttons (their files do). The filter shows All, Left to
 do (not done) or Set aside. The buttons are refused ("still finding its

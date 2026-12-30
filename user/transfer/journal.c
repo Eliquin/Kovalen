@@ -538,6 +538,21 @@ int tj_unskip(struct tj_job *j, uint32_t id)
     return 0;
 }
 
+int tj_set_later(struct tj_job *j, uint32_t id)
+{
+    if (j->ended != 0 || id >= j->count || j->items[id].state != TJ_WAITING ||
+        j->items[id].kind == TJ_DIR)
+        return -EINVAL;
+    if (j->items[id].later)
+        return 0;                       /* (sent before: one record is enough) */
+    j->items[id].later = true;
+    struct line l = { .size = 0 };
+    put_word(&l, "later");
+    put_u64(&l, id);
+    emit(j, &l);
+    return 0;
+}
+
 int tj_set_source_name(struct tj_job *j, uint32_t index, const char *name)
 {
     if (j->op == TJ_DELETE || j->op == TJ_CHECK || j->count > 0 || j->walked ||
@@ -891,6 +906,13 @@ static void record_state(struct tj_job *j, uint32_t id)
         put_u64(&l, it->decision);
         emit(j, &l);
     }
+    /* Last: only a file still to do (replay takes it from no other). */
+    if (it->later && it->state == TJ_WAITING) {
+        l.size = 0;
+        put_word(&l, "later");
+        put_u64(&l, id);
+        emit(j, &l);
+    }
 }
 
 int tj_write_all(struct tj_job *j)
@@ -1174,6 +1196,11 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         if (n != 2 || !read_u64(w[1], UINT32_MAX, &a))
             return -EINVAL;
         return tj_unskip(j, (uint32_t)a);
+    }
+    if (strcmp(w[0], "later") == 0) {
+        if (n != 2 || !read_u64(w[1], UINT32_MAX, &a))
+            return -EINVAL;
+        return tj_set_later(j, (uint32_t)a);
     }
     if (strcmp(w[0], "name") == 0) {
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_text(w[2], text, TJ_NAME_MAX))

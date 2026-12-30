@@ -412,7 +412,8 @@ struct tx_file_record {
  *   STOP  the file being copied: its partial copy goes, it is set aside
  *         as "stopped by you" (Retry or Skip it with TX_DECIDE).
  *   SKIP  the file being copied, or one still to do: never copied.
- *   LAST  one still to do: to the end of the queue (until a restart).
+ *   LAST  one still to do: to the end of the queue (in the journal:
+ *         after a restart too, K816).
  *   UNDO  a file skipped by you, while the job runs or waits: to do again.
  * A file that waits for you is decided with TX_DECIDE instead. */
 enum tx_file_action {
