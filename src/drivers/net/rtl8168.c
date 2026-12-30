@@ -714,11 +714,47 @@ static void rtl_restart(struct rtl *r, const char *why)
     update_link(r);
 }
 
-static void rtl_cleanup(struct rtl *r)
+/*
+ * Stop the chip, then free its rings and buffers - only once its DMA is
+ * known to have stopped (K1070). Writing "receive and send off" is a
+ * request the chip carries out in its own time, and a frame it is
+ * receiving at that moment is still written into the ring; freed memory
+ * written by a card is someone else's memory corrupted (behind an IOMMU,
+ * a stream of refused accesses at best). So: off, then a reset - which
+ * stops both DMA engines; the chip says it is done by clearing the reset
+ * bit, within RESET_TIMEOUT_MS (Linux's r8169 also ends with a reset,
+ * rtl8169_cleanup) - then bus mastering off, read back. If the chip does
+ * not confirm (it does not answer, never leaves its reset, or the command
+ * register keeps bus mastering on), the memory is KEPT, never reused this
+ * boot, and the log says so: a few pages lost beat memory a card may
+ * still write. True if freed (or there was nothing to free).
+ */
+static bool rtl_cleanup(struct rtl *r)
 {
-    if (r->regs != NULL && r32(r, REG_TXCONFIG) != 0xFFFFFFFFu) {
+    bool answers = r->regs != NULL && r32(r, REG_TXCONFIG) != 0xFFFFFFFFu;
+    if (answers) {
         w16(r, REG_INTRMASK, 0);
         w8(r, REG_CHIPCMD, 0);                  /* receive and send off */
+    }
+    if (r->rx == NULL && r->tx == NULL && r->rx_buffers == NULL && r->tx_buffers == NULL)
+        return true;                            /* nothing the chip could write */
+    bool stopped = false;
+    if (answers) {
+        w8(r, REG_CHIPCMD, CMD_RESET);
+        stopped = wait_reset(r);
+    }
+    if (r->pci != NULL) {
+        pci_stop_dma(r->pci);
+        stopped = stopped && !pci_bus_master(r->pci);
+    }
+    if (!stopped) {
+        klog_warn("%s: the chip did not confirm that its DMA stopped (%s); its rings and "
+                  "buffers (%u KiB) are kept, unused, until the next boot",
+                  r->dev.ifname[0] != '\0' ? r->dev.ifname : "rtl8168",
+                  !answers ? "it does not answer" : "it did not leave its reset, or kept "
+                  "bus mastering on",
+                  (unsigned)((2 * PAGE_SIZE + (RX_COUNT + TX_COUNT) * BUFFER_SIZE) / 1024));
+        return false;
     }
     dma_free_coherent(r->rx, PAGE_SIZE);
     dma_free_coherent(r->tx, PAGE_SIZE);
@@ -728,6 +764,7 @@ static void rtl_cleanup(struct rtl *r)
     r->tx = NULL;
     r->rx_buffers = r->tx_buffers = NULL;
     r->rx_phys = r->tx_phys = r->rx_buffers_phys = r->tx_buffers_phys = 0;
+    return true;
 }
 
 /* The IOMMU stopped the chip's DMA (iommu.h STOPPED DEVICES): its
@@ -816,6 +853,67 @@ const char *rtl8168_test_restart_gives_up(volatile uint8_t *regs)
     else if (r->restarts.count != 1)
         problem = "the restart was not counted";
     rtl_cleanup(r);
+    kfree(r);
+    return problem;
+}
+
+/* For the tests (K1070): the chip, played by a thread - it clears the
+ * reset bit once the driver sets it, as a chip leaving its reset does.
+ * Gives up after a second (the driver's own limit is 100 ms). */
+static int rtl_test_chip(void *argument)
+{
+    volatile uint8_t *regs = argument;
+    uint64_t deadline = timer_uptime_ms() + 1000;
+    while (timer_uptime_ms() < deadline) {
+        uint8_t cmd = regs[REG_CHIPCMD];
+        if (cmd & CMD_RESET) {
+            regs[REG_CHIPCMD] = (uint8_t)(cmd & ~CMD_RESET);
+            return 0;
+        }
+        thread_sleep_ms(1);
+    }
+    return -1;
+}
+
+const char *rtl8168_test_cleanup(volatile uint8_t *regs, bool chip_resets)
+{
+    struct rtl *r = kzalloc(sizeof *r);
+    if (r == NULL)
+        return "no memory";
+    r->regs = regs;
+    strlcpy(r->dev.ifname, "rtltest", sizeof r->dev.ifname);
+    r->rx = dma_alloc_coherent(NULL, PAGE_SIZE, 0, &r->rx_phys);
+    r->tx = dma_alloc_coherent(NULL, PAGE_SIZE, 0, &r->tx_phys);
+    r->rx_buffers = dma_alloc_coherent(NULL, RX_COUNT * BUFFER_SIZE, 0, &r->rx_buffers_phys);
+    r->tx_buffers = dma_alloc_coherent(NULL, TX_COUNT * BUFFER_SIZE, 0, &r->tx_buffers_phys);
+    const char *problem = NULL;
+    struct thread *chip = NULL;
+    if (!r->rx || !r->tx || !r->rx_buffers || !r->tx_buffers)
+        problem = "no memory for the rings";
+    else if (chip_resets && (chip = thread_create("rtl test chip", rtl_test_chip,
+                                                   (void *)regs)) == NULL)
+        problem = "no thread to play the chip";
+    if (problem == NULL) {
+        bool freed = rtl_cleanup(r);
+        int chip_result = chip != NULL ? thread_join(chip) : 0;
+        if (chip_resets && chip_result != 0)
+            problem = "the driver never asked the chip to reset";
+        else if (chip_resets && !freed)
+            problem = "the rings were kept though the chip left its reset";
+        else if (chip_resets && r->rx != NULL)
+            problem = "the rings were said freed but are still there";
+        else if (!chip_resets && freed)
+            problem = "the rings were freed while the chip was still in its reset";
+        else if (!chip_resets && !(regs[REG_CHIPCMD] & CMD_RESET))
+            problem = "the driver did not ask the chip to reset";
+        else if (regs[REG_INTRMASK] != 0 || regs[REG_INTRMASK + 1] != 0)
+            problem = "its interrupts were left on";
+    }
+    /* Kept by the driver (or never handed to it): the test owns them. */
+    dma_free_coherent(r->rx, PAGE_SIZE);
+    dma_free_coherent(r->tx, PAGE_SIZE);
+    dma_free_coherent(r->rx_buffers, RX_COUNT * BUFFER_SIZE);
+    dma_free_coherent(r->tx_buffers, TX_COUNT * BUFFER_SIZE);
     kfree(r);
     return problem;
 }

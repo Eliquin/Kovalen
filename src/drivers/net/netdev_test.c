@@ -38,7 +38,8 @@ static uint64_t free_pages(void)
     return s.free_pages;
 }
 
-#define FAKE_SIZE 0x6000                /* past the last register we touch */
+#define FAKE_SIZE 0x6000
+#define REG_TEST_INTRMASK 0x3C          /* rtl8168.c's REG_INTRMASK */                /* past the last register we touch */
 
 KTEST(nic_drivers_give_up_on_cards_that_dont_answer)
 {
@@ -220,6 +221,30 @@ KTEST(rtl8168_restart_gives_up_a_chip_stuck_in_reset)
         if (problem != NULL)
             ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s", problem);
     }
+    kfree(regs);
+}
+
+/* K1070: a probe that fails after the rings were made (too many
+ * adapters, for one) frees them only once the chip's DMA has stopped -
+ * the chip reset and out of it again - and keeps them if it never comes
+ * out. Before K1070 they were freed right after "receive and send off",
+ * which a chip finishes in its own time. */
+KTEST(rtl8168_frees_its_rings_only_once_the_chip_stopped)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    KCHECK(regs != NULL);
+    if (regs == NULL)
+        return;
+    uint64_t pages = free_pages();
+    for (int resets = 0; resets < 2; resets++) {
+        memset(regs, 0x00, FAKE_SIZE);
+        regs[REG_TEST_INTRMASK] = 0xFF;             /* interrupts on, as a running chip's */
+        const char *problem = rtl8168_test_cleanup(regs, resets != 0);
+        if (problem != NULL)
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s (chip %s)", problem,
+                       resets ? "resets" : "stuck in its reset");
+    }
+    KCHECK(free_pages() + 2 >= pages);              /* the test gave back what was kept */
     kfree(regs);
 }
 

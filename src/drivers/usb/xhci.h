@@ -91,6 +91,8 @@ struct xhci_fake_status {
     uint64_t kept_pages;                /* never reused                   */
     uint32_t port_failed;               /* port 1's failed attaches (3: given
                                            up until a replug)             */
+    bool     port_resting;              /* port 1 flapped too often (K1070) */
+    uint64_t attaches;                  /* attaches tried by port scans   */
 };
 struct xhci *xhci_test_fake_running(volatile uint8_t *regs, size_t size, uint32_t timeout_ms);
 int  xhci_test_fake_device(struct xhci *x, bool keyboard);
@@ -151,6 +153,12 @@ void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out);
  * `no_pointer`, no TRB at all), as a controller may report a TRB Error. */
 int  xhci_test_fake_iso_link(struct xhci *x, uint32_t code, bool no_pointer);
 void xhci_test_fake_unplug(struct xhci *x);
+/* K1070: one scan of the ports, as the controller's thread makes on a
+ * port change; and the flapping port's limits (re-plugs per window, the
+ * still time that ends a rest), shortened for a test. */
+void xhci_test_fake_scan(struct xhci *x);
+void xhci_test_fake_replug_limits(struct xhci *x, uint32_t max, uint32_t window_ms,
+                                  uint32_t quiet_ms);
 /* The camera's device breaks (its control endpoint can't be recovered)
  * and the controller's thread retires it, as recover_endpoint's failure
  * would lead to. */

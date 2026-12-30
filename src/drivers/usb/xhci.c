@@ -88,6 +88,14 @@
  *    thread, at most three times in ten seconds; a STALL, or more bad
  *    intervals than good ones over a whole second, and the stream is
  *    given up (the camera layer says -EIO to its reader).
+ *  - A port whose device keeps connecting and disconnecting (a bad
+ *    cable, a device that resets itself, a hostile one making the driver
+ *    parse its descriptors again and again) is attached at most
+ *    REPLUGS_MAX times in REPLUG_WINDOW_MS (K1070; before, every connect
+ *    change started the attach tries afresh, without limit). Past that the
+ *    port is RESTING: left alone, the log says why, until it has been
+ *    still for REPLUG_QUIET_MS - then the device there is tried again by
+ *    itself (unplugging it and waiting does the same).
  *  - xhci_describe (the System Monitor) reads a copy of the device list
  *    kept under a spinlock: a disk command holds the controller's lock
  *    for up to 20 s, and the System Monitor must not wait for it.
@@ -242,6 +250,7 @@
 #define PORT_SPEED(v)   (((v) >> 10) & 0xF)
 #define PORT_RESET_DONE (1u << 21)
 #define PORT_CHANGES    0x00FE0000u                     /* the "...C" bits, write 1 to clear */
+#define PORT_CONNECT_CHANGE (1u << 17)                  /* CSC: plugged in or out */
 /* Writing PORTSC: keep these bits as they are; every other bit either
  * does something when written as 1 (PED: disable the port!) or is a
  * change bit. (Linux: xhci_port_state_to_neutral.) */
@@ -481,6 +490,14 @@ struct xhci {
     uint32_t camera_ports_off;          /* camera_port_off (tests)               */
     struct usb_device *port_device[MAX_PORTS + 1];
     uint8_t  port_failed[MAX_PORTS + 1]; /* attempts that failed */
+    /* Re-plugs (connect changes) per port in their window, and the port
+     * resting after too many (K1070, port_replug_allowed). */
+    uint8_t  port_replugs[MAX_PORTS + 1];
+    bool     port_resting[MAX_PORTS + 1];
+    uint64_t port_window_start[MAX_PORTS + 1];
+    uint64_t port_last_replug[MAX_PORTS + 1];
+    uint32_t replugs_max, replug_window_ms, replug_quiet_ms;   /* (tests shorten) */
+    uint64_t attaches;                  /* attach() calls from port scans  */
     bool     unsupported;               /* attach(): a device we can't use */
     struct usb_device devices[MAX_DEVICES];
     uint32_t keyboards, mice;
@@ -2610,7 +2627,59 @@ static void detach(struct xhci *x, uint32_t port)
 
 #define ATTACH_TRIES    3
 
+/* A flapping port (K1070; WHEN THINGS GO WRONG): more than REPLUGS_MAX
+ * connect changes within REPLUG_WINDOW_MS and it rests until it has been
+ * still for REPLUG_QUIET_MS. A person plugging a stick in and out a few
+ * times stays well inside the limit. */
+#define REPLUGS_MAX         8
+#define REPLUG_WINDOW_MS    60000
+#define REPLUG_QUIET_MS     15000
+
 static void publish_devices(struct xhci *x);
+
+/*
+ * May `port` be tried now? `replugged`: a connect change was seen at this
+ * scan. Each re-plug outside a resting time starts the attach tries
+ * afresh (port_failed 0), as before K1070 - but only REPLUGS_MAX of them
+ * in a window; one more and the port rests, its log line saying why and
+ * how it comes back. A resting port is not tried; every connect change
+ * while it rests pushes its end back; once still for replug_quiet_ms, it
+ * is tried again with fresh counts. Lock held.
+ */
+static bool port_replug_allowed(struct xhci *x, uint32_t port, bool replugged, uint64_t now)
+{
+    if (x->port_resting[port]) {
+        if (replugged) {
+            x->port_last_replug[port] = now;
+            return false;
+        }
+        if (now - x->port_last_replug[port] < x->replug_quiet_ms)
+            return false;
+        x->port_resting[port] = false;
+        x->port_replugs[port] = 0;
+        x->port_failed[port] = 0;
+        klog_info("USB: port %u: still for %u s; the device there is tried again", port,
+                  x->replug_quiet_ms / 1000);
+        return true;
+    }
+    if (!replugged)
+        return true;
+    x->port_last_replug[port] = now;
+    if (x->port_replugs[port] == 0 || now - x->port_window_start[port] >= x->replug_window_ms) {
+        x->port_window_start[port] = now;
+        x->port_replugs[port] = 0;
+    }
+    if (++x->port_replugs[port] > x->replugs_max) {
+        x->port_resting[port] = true;
+        klog_warn("USB: port %u: the device there connected or disconnected more than %u times "
+                  "in %u s; the port is left alone until it stays still for %u s (unplug it "
+                  "and wait - it is tried again by itself then)", port, x->replugs_max,
+                  x->replug_window_ms / 1000, x->replug_quiet_ms / 1000);
+        return false;
+    }
+    x->port_failed[port] = 0;
+    return true;
+}
 
 static void scan_ports(struct xhci *x)
 {
@@ -2619,16 +2688,22 @@ static void scan_ports(struct xhci *x)
         bool changed = (v & PORT_CHANGES) != 0;
         port_clear_changes(x, port);
         bool connected = (v & PORT_CONNECTED) != 0;
-        if (!connected || changed) {
-            if (x->port_device[port] != NULL && (!connected || (v & (1u << 17))))
-                detach(x, port);
+        bool replugged = (v & PORT_CONNECT_CHANGE) != 0;
+        if ((!connected || changed) && x->port_device[port] != NULL && (!connected || replugged))
+            detach(x, port);
+        /* Only a re-plug (or an empty port) starts the tries afresh, and
+         * re-plugs are counted (port_replug_allowed): a port reset's or an
+         * error's change bit is not a new device. */
+        bool allowed = port_replug_allowed(x, port, replugged, timer_uptime_ms());
+        if (!connected && !x->port_resting[port])
             x->port_failed[port] = 0;
-        }
-        if (connected && x->port_device[port] == NULL && x->port_failed[port] < ATTACH_TRIES) {
+        if (allowed && connected && x->port_device[port] == NULL &&
+            x->port_failed[port] < ATTACH_TRIES) {
             thread_sleep_ms(100);           /* let the plug settle (debounce) */
             if (!(port_read(x, port) & PORT_CONNECTED))
                 continue;
             x->unsupported = false;
+            x->attaches++;
             if (!attach(x, port) && x->unsupported)
                 x->port_failed[port] = ATTACH_TRIES;        /* no point trying again */
             else if (x->port_device[port] == NULL &&
@@ -2845,6 +2920,9 @@ static void xhci_defaults(struct xhci *x)
 {
     x->command_timeout_ms = COMMAND_TIMEOUT_MS;
     x->abort_timeout_ms = ABORT_TIMEOUT_MS;
+    x->replugs_max = REPLUGS_MAX;
+    x->replug_window_ms = REPLUG_WINDOW_MS;
+    x->replug_quiet_ms = REPLUG_QUIET_MS;
     x->summary_lock = (struct spinlock)SPINLOCK_INIT("usb summary");
     /* Here, not in interrupts_setup: xhci_iommu_stopped (K1050) ups it
      * whether or not interrupts came, a fake controller's too. */
@@ -3601,6 +3679,8 @@ void xhci_test_fake_status(struct xhci *x, struct xhci_fake_status *out)
     out->resets = x->resets;
     out->kept_pages = x->kept_total;
     out->port_failed = x->port_failed[1];
+    out->port_resting = x->port_resting[1];
+    out->attaches = x->attaches;
     mutex_unlock(&x->lock);
 }
 
@@ -3827,6 +3907,23 @@ void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32])
         if (d->stream.dci != 0 && d->stream.ring.trbs != NULL)
             phys[d->stream.dci & 31] = d->stream.ring.phys;
     }
+    mutex_unlock(&x->lock);
+}
+
+void xhci_test_fake_scan(struct xhci *x)
+{
+    mutex_lock(&x->lock);
+    scan_ports(x);
+    mutex_unlock(&x->lock);
+}
+
+void xhci_test_fake_replug_limits(struct xhci *x, uint32_t max, uint32_t window_ms,
+                                  uint32_t quiet_ms)
+{
+    mutex_lock(&x->lock);
+    x->replugs_max = max;
+    x->replug_window_ms = window_ms;
+    x->replug_quiet_ms = quiet_ms;
     mutex_unlock(&x->lock);
 }
 

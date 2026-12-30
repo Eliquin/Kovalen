@@ -24,6 +24,8 @@
 
 #define MAX_TABLE_SIZE  (4u << 20)      /* refuse absurd lengths (a DSDT is ~10-200 KiB) */
 #define SLP_EN          (1u << 13)
+#define SLP_TYP_MASK    (7u << 10)
+#define GBL_RLS         (1u << 2)       /* write-only: a 1 raises an SMI */
 #define SCI_EN          (1u << 0)
 
 struct acpi_header {
@@ -607,6 +609,26 @@ bool acpi_can_power_off(void)
     return power.ready || acpi_aml_s5(&a, &b);
 }
 
+/*
+ * Read-modify-write, as the ACPI specification asks of PM1 control (6.5,
+ * section 4.8.3.2.1: software preserves the bits it does not mean to
+ * change) and as ACPICA does it (hwsleep.c, AcpiHwLegacySleep; we read it,
+ * no code is taken). Writing only SLP_TYP | SLP_EN, as this file once did,
+ * wrote 0 over SCI_EN - handing the chipset back to the firmware's legacy
+ * mode in the middle of the sleep request - and over BM_RLD and the
+ * reserved bits. The write-only bits read back as nothing meaningful:
+ * GBL_RLS must not be written as 1 (it signals the firmware), SLP_EN is
+ * added only by the second write.
+ */
+uint16_t acpi_pm1_sleep_control(uint16_t now, uint16_t type, bool enable)
+{
+    uint16_t value = (uint16_t)(now & ~(SLP_TYP_MASK | SLP_EN | GBL_RLS));
+    value |= (uint16_t)((type & 7u) << 10);
+    if (enable)
+        value |= SLP_EN;
+    return value;
+}
+
 void acpi_power_off(void)
 {
     /* With the AML interpreter running, ACPICA does it (\_S5 evaluated
@@ -626,9 +648,17 @@ void acpi_power_off(void)
             cpu_relax();
     }
     interrupts_disable();
-    outw(power.pm1a_control, (uint16_t)((power.sleep_type_a << 10) | SLP_EN));
+    /* ACPICA's two writes: the sleep type into both blocks first, then
+     * the same with SLP_EN (a chipset may take SLP_TYP only from a write
+     * without SLP_EN). */
+    uint16_t now_a = inw(power.pm1a_control);
+    uint16_t now_b = power.pm1b_control != 0 ? inw(power.pm1b_control) : 0;
+    outw(power.pm1a_control, acpi_pm1_sleep_control(now_a, power.sleep_type_a, false));
     if (power.pm1b_control != 0)
-        outw(power.pm1b_control, (uint16_t)((power.sleep_type_b << 10) | SLP_EN));
+        outw(power.pm1b_control, acpi_pm1_sleep_control(now_b, power.sleep_type_b, false));
+    outw(power.pm1a_control, acpi_pm1_sleep_control(now_a, power.sleep_type_a, true));
+    if (power.pm1b_control != 0)
+        outw(power.pm1b_control, acpi_pm1_sleep_control(now_b, power.sleep_type_b, true));
     /* The power should be gone within microseconds. Give it a moment. */
     for (volatile uint64_t i = 0; i < 100000000ull; i++)
         ;

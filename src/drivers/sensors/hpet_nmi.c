@@ -323,6 +323,10 @@ static void refuse(const char *why)
     klog_info("HPET NMI watchdog: off - %s", why);
 }
 
+/* Why program_message last failed: iommu_ir_map_hpet_nmi's error, or 0
+ * when the boot CPU can't be named by a plain message. */
+static int message_error;
+
 /* The message: plain (to the boot CPU, NMI), or through an IRTE. */
 static bool program_message(void)
 {
@@ -337,6 +341,7 @@ static bool program_message(void)
         data = MSI_DELIVERY_NMI | 2;    /* (the vector is ignored for an NMI) */
         remapped = false;
     } else {
+        message_error = r;
         return false;
     }
     wr64(HPET_TIMER_FSB(timer), (uint64_t)address << 32 | data);
@@ -456,7 +461,11 @@ void hpet_nmi_remapping_on(void)
     wr64(HPET_TIMER_CONFIG(timer), tconfig & ~TN_INT_ENABLE);
     if (!program_message()) {
         __atomic_store_n(&armed, false, __ATOMIC_RELEASE);
-        refuse("interrupt remapping is on and the firmware names no HPET for it (DMAR)");
+        refuse(message_error == -EIO
+                   ? "interrupt remapping is on and the IOMMU did not confirm the HPET's entry"
+                   : message_error == -ENOSPC
+                   ? "interrupt remapping is on and its entry table is full"
+                   : "interrupt remapping is on and the firmware names no HPET for it (DMAR)");
         return;
     }
     wr64(HPET_TIMER_CONFIG(timer), tconfig | TN_INT_ENABLE);
