@@ -1376,6 +1376,18 @@ struct wm_ev_key_target {
  * after the unlock. `on` and the sizes are what is shown now; `reason` is
  * WM_MAG_OK or the rule that refused, with `text` in the person's words.
  * The lens also goes when the program that turned it on ends.
+ *
+ * THE PERSON'S KEYS (K792). While the lens is shown, the desktop takes
+ * these keys whatever window has them (and they reach no window):
+ *   Super+Plus / Super+Minus (= and -, or the keypad's + and -), and
+ *   Super+wheel: the zoom one step up or down (the Magnifier's own steps,
+ *   user/include/magnifier_zoom.h);
+ *   Super+Alt+Right / Left: the lens WM_MAG_KEY_STEP pixels wider /
+ *   narrower; Super+Alt+Down / Up: taller / shorter (within the limits).
+ * It changes the lens at once and tells the Magnifier with a
+ * WM_EV_MAGNIFIER whose reason is WM_MAG_PERSON_KEYS and whose sizes and
+ * zoom are the new ones, so its sliders follow and it keeps them. While
+ * the lens is off these keys are not the desktop's.
  */
 #define WM_MAGNIFIER_PROGRAM   "/bin/magnifier"
 #define WM_MAG_ZOOM_MIN        100u
@@ -1403,6 +1415,12 @@ enum wm_mag_reason {
     WM_MAG_PERSON_OFF,              /* the person took it away (Super+Esc)   */
     WM_MAG_REASON_COUNT
 };
+
+/* K792 (after the enum, whose WM_MAG_REASON_COUNT v1.1 froze at 6): the
+ * lens is shown as the person just changed it with their keys (THE
+ * PERSON'S KEYS above) - not a refusal. */
+#define WM_MAG_PERSON_KEYS     6u
+#define WM_MAG_KEY_STEP        50    /* pixels a size key adds or takes      */
 
 struct wm_ev_magnifier {
     struct wm_header header;        /* window = 0                            */

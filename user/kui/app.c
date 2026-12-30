@@ -1037,6 +1037,18 @@ int kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t z
     return 0;
 }
 
+void kui__app_magnify_now(kui_app *app, int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    if (app == NULL || app->mag_serial == 0 || !app->mag_on || width < KUI_MAG_WIDTH_MIN ||
+        width > KUI_MAG_WIDTH_MAX || height < KUI_MAG_HEIGHT_MIN ||
+        height > KUI_MAG_HEIGHT_MAX || zoom_pct < KUI_MAG_ZOOM_MIN ||
+        zoom_pct > KUI_MAG_ZOOM_MAX)
+        return;
+    app->mag_w = width;
+    app->mag_h = height;
+    app->mag_zoom = zoom_pct;
+}
+
 uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int32_t *height,
                                uint32_t *zoom_pct)
 {

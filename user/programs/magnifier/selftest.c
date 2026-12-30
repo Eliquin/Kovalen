@@ -66,6 +66,15 @@ static void test_steps(void)
     CHECK(strcmp(w, "4x") == 0);
     mag_zoom_words(3200, w, sizeof w);
     CHECK(strcmp(w, "32x") == 0);
+    /* K792: the desktop's steps (magnifier_zoom.h) are the slider's. */
+    for (int i = 0; i < MAG_ZOOM_STEPS; i++) {
+        uint32_t z = mag_zoom_steps[i];
+        CHECK(mag_zoom_next(z, +1) == mag_zoom_steps[i + 1 < MAG_ZOOM_STEPS ? i + 1 : i]);
+        CHECK(mag_zoom_next(z, -1) == mag_zoom_steps[i > 0 ? i - 1 : 0]);
+        CHECK(mag_zoom_next(z, 0) == z);
+    }
+    CHECK(mag_zoom_next(410, +1) == 500 && mag_zoom_next(410, -1) == 400);
+    CHECK(mag_zoom_next(0, -1) == 100 && mag_zoom_next(UINT32_MAX, +1) == 3200);
 }
 
 /* --------------------------------------------------------------- model -- */
@@ -147,6 +156,19 @@ static void test_model(void)
     CHECK_HAS(m.notice, "Can't show the lens: only the system's Magnifier");
     mag_answer(&m, false, WM_MAG_NOT_PERSON, "");
     CHECK_HAS(m.notice, "no reason given");
+
+    /* K792: the person's keys changed the lens (the desktop's
+     * WM_MAG_PERSON_KEYS): the sliders follow, it is kept, and nothing is
+     * asked again; values off the steps are held to them. */
+    mag_set_on(&m, true);
+    mag_answer(&m, true, WM_MAG_OK, "");
+    m.dirty = false;
+    uint32_t before = kui_app_magnify_asked(a, NULL, NULL, NULL, NULL);
+    mag_person_keys(&m, true, 450, 300, 500);
+    CHECK(m.shown && m.width == 450 && m.height == 300 && m.zoom_pct == 500 && m.dirty);
+    CHECK(kui_app_magnify_asked(a, NULL, NULL, NULL, NULL) == before);
+    mag_person_keys(&m, true, 5000, 1, 410);
+    CHECK(m.width == KUI_MAG_WIDTH_MAX && m.height == KUI_MAG_HEIGHT_MIN && m.zoom_pct == 400);
     kui_app_destroy(a);
     m.app = NULL;
 }
@@ -231,6 +253,18 @@ static void test_window(void)
     step(a);
     kui_meaning(ui, meaning, sizeof meaning);
     CHECK_HAS(meaning, "Zoom, 8x");
+    /* K792: the person's keys, as the runner delivers the desktop's word:
+     * the sliders show the lens as it is now. */
+    struct wm_magnifier_info keys = { .on = 1, .reason = WM_MAG_PERSON_KEYS, .width = 450,
+                                      .height = 300, .zoom_pct = 1000 };
+    msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_LENS, .what = KUI_WHAT_MAGNIFIER,
+                            .source = KUI_SOURCE_PROGRAM, .raw = &keys, .raw_size = sizeof keys };
+    CHECK(kui_app_deliver(a, &msg));
+    step(a);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK_HAS(meaning, "Zoom, 10x");
+    CHECK_HAS(meaning, "Lens width, 450 pixels");
+    CHECK_HAS(meaning, "Lens height, 300 pixels");
     /* The desktop's answer counts only from the program's side. */
     struct wm_magnifier_info info = { .on = 0, .reason = WM_MAG_PERSON_OFF };
     strlcpy(info.text, "faked", sizeof info.text);
@@ -286,12 +320,12 @@ static void test_settings(void)
 
 /* ------------------------------------------------------------ pictures -- */
 
-#define GOLDEN_ON           0x3af01452df503adfull
+#define GOLDEN_ON           0x963150ce3e335df5ull
 #define GOLDEN_REFUSED      0xfb3112170229f8ceull
 #define GOLDEN_PERSON_OFF   0x81c2f10398ca238bull
-#define GOLDEN_LIGHT        0xe0bbbc601ba5f138ull
-#define GOLDEN_CONTRAST     0xe5b421249462b821ull
-#define GOLDEN_150          0xf0bdf70e634d846bull
+#define GOLDEN_LIGHT        0x3d28e9f7512754fcull
+#define GOLDEN_CONTRAST     0x696fea139154428aull
+#define GOLDEN_150          0x618a721522f88c1aull
 
 static void picture(const char *name, struct mag *m, const struct kui_choices *ch,
                     uint64_t expected)

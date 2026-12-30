@@ -983,6 +983,14 @@ static void on_pointer(const struct input_event *e)
     }
     desktop.closed_by_press = POPUP_NONE;
 
+    /* Super+wheel steps the Magnifier's zoom while its lens is on (K792):
+     * that wheel reaches no window. */
+    if (e->wheel != 0 && (desktop.modifiers & MOD_SUPER) && e->changed == 0 &&
+        magnify_person_zoom(e->wheel > 0 ? +1 : -1)) {
+        super_alone = false;            /* not a Start menu on its release */
+        return;
+    }
+
     /* Snip's capture screen takes all of the pointer until it ends. */
     if (snip_pointer(e)) {
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
@@ -1055,6 +1063,30 @@ cursor:
     cursor_update(e->x, e->y);
 }
 
+/* Super+Plus / Super+Minus and Super+Alt+arrows while the lens is on
+ * (K792): true when the key was the lens's. With the lens off, nothing
+ * here: the keys are the windows' as always. */
+static bool magnify_key(const struct input_event *e)
+{
+    bool alt = (e->modifiers & MOD_ALT) != 0, ctrl = (e->modifiers & MOD_CTRL) != 0;
+    if (ctrl)
+        return false;
+    if (!alt) {
+        if (e->key == KEY_EQUAL || e->key == KEY_KP_PLUS)
+            return magnify_person_zoom(+1);
+        if (e->key == KEY_MINUS || e->key == KEY_KP_MINUS)
+            return magnify_person_zoom(-1);
+        return false;
+    }
+    switch (e->key) {
+    case KEY_RIGHT: return magnify_person_size(WM_MAG_KEY_STEP, 0);
+    case KEY_LEFT:  return magnify_person_size(-WM_MAG_KEY_STEP, 0);
+    case KEY_DOWN:  return magnify_person_size(0, WM_MAG_KEY_STEP);
+    case KEY_UP:    return magnify_person_size(0, -WM_MAG_KEY_STEP);
+    default:        return false;
+    }
+}
+
 static bool is_super(uint16_t key)
 {
     return key == KEY_LEFT_SUPER || key == KEY_RIGHT_SUPER;
@@ -1117,6 +1149,10 @@ static void on_key(const struct input_event *e)
         return;
     }
     /* Win+key shortcuts. */
+    /* The Magnifier's zoom and size while its lens is on (K792; protocol.h,
+     * THE PERSON'S KEYS): held keys repeat. */
+    if ((e->modifiers & MOD_SUPER) && press && magnify_key(e))
+        return;
     if ((e->modifiers & MOD_SUPER) && e->action == KEY_ACTION_PRESS) {
         struct window *w = window_active();
         switch (e->key) {

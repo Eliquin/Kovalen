@@ -990,8 +990,8 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         e.type = WM_EVENT_MAGNIFIER;
         e.window = NULL;
         e.magnifier.on = m->on != 0;
-        e.magnifier.reason = m->reason < WM_MAG_REASON_COUNT ? m->reason
-                                                             : WM_MAG_NOT_MAGNIFIER;
+        e.magnifier.reason = m->reason < WM_MAG_REASON_COUNT || m->reason == WM_MAG_PERSON_KEYS
+                                 ? m->reason : WM_MAG_NOT_MAGNIFIER;
         e.magnifier.width = m->width;
         e.magnifier.height = m->height;
         e.magnifier.zoom_pct = m->zoom_pct;

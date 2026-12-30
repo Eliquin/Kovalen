@@ -6,9 +6,7 @@
 #include "magnifier.h"
 #include "wm/protocol.h"
 
-const uint32_t mag_zoom_steps[MAG_ZOOM_STEPS] = {
-    100, 125, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1200, 1600, 2000, 2400, 3200,
-};
+const uint32_t mag_zoom_steps[MAG_ZOOM_STEPS] = MAG_ZOOM_STEP_LIST;
 
 _Static_assert(KUI_MAG_ZOOM_MIN == 100u && KUI_MAG_ZOOM_MAX == 3200u, "the steps' ends");
 
@@ -147,4 +145,20 @@ void mag_answer(struct mag *m, bool on, uint32_t reason, const char *text)
     else
         snprintf(m->notice, sizeof m->notice, "Can't show the lens: %s.",
                  text != NULL && text[0] != '\0' ? text : "no reason given");
+}
+
+void mag_person_keys(struct mag *m, bool on, int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    m->answered = true;
+    m->shown = on;
+    m->notice[0] = '\0';
+    int32_t w = stepped(width, KUI_MAG_WIDTH_MIN, KUI_MAG_WIDTH_MAX);
+    int32_t h = stepped(height, KUI_MAG_HEIGHT_MIN, KUI_MAG_HEIGHT_MAX);
+    uint32_t z = mag_zoom_steps[mag_zoom_index(zoom_pct)];
+    if (w != m->width || h != m->height || z != m->zoom_pct) {
+        m->width = w;
+        m->height = h;
+        m->zoom_pct = z;
+        m->dirty = true;
+    }
 }

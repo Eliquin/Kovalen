@@ -28,6 +28,18 @@ the zoom shown in the lens's corner**.
 - **Super+Esc** takes the lens away at once, wherever the keys are. The
   switch then shows "off", and a line says it was turned off with
   Super+Esc.
+- **Keys that work anywhere while the lens is on** (K792): Super+Plus
+  (Super+= or the number pad's +) and Super+Minus step the zoom up and
+  down through the same 16 steps, and so does Super with the wheel;
+  Super+Alt+Right / Left make the lens 50 pixels wider / narrower,
+  Super+Alt+Down / Up 50 pixels taller / shorter, held to the sliders'
+  ranges. Only the person's own keys and wheel (the desktop reads them
+  from the kernel's input; nothing a program sends counts). They don't
+  start the Magnifier: with the lens off they do nothing, and Win+Plus is
+  no other shortcut on the desktop. The desktop tells the app with
+  `WM_EV_MAGNIFIER` reason `WM_MAG_PERSON_KEYS` (6); the app moves its
+  sliders and keeps the new values (`mag_person_keys`), so they survive
+  a restart.
 - The lens comes on when the app starts, and goes when it ends. The
   sizes and zoom are kept (`/config/magnifier.conf`, section `[lens]`).
 
@@ -107,7 +119,8 @@ the lens away. The library: `wm_magnify()` and `WM_EVENT_MAGNIFIER`
   the zoom steps and their words, what is asked of the desktop and only
   when it changes, the desktop's answers, an agent refused turning the
   lens on but allowed off and the sizes, a faked answer from an agent
-  ignored, the settings kept and held to range, and six golden images
+  ignored, the settings kept and held to range, the person's keys
+  adopted without a new request (K792), and six golden images
   (on, light, high contrast, 150%, turned off by Super+Esc, refused).
 - `make lens-host-test`: the lens's placing at every edge and corner and
   for every size and zoom, the magnified picture at 1x, 2x and 32x, the
@@ -116,10 +129,12 @@ the lens away. The library: `wm_magnify()` and `WM_EVENT_MAGNIFIER`
   on the real desktop, a stranger and an agent refused with nothing on
   the screen; the real Magnifier started from the Run box shows the
   accent outline around the pointer in the framebuffer, follows it,
-  goes with Super+Esc, and goes when the program ends.
+  goes with Super+Esc, and goes when the program ends; Super+Alt+arrows
+  resize the outline on the screen, Super+=, Super+- and the number
+  pad's + change the zoom, and the app keeps all three in its settings
+  (K792).
 
 ## Not done (PLAN.md)
 
 K790-K794: the Legion check, other kinds of magnifier (full screen,
-docked, smoothing, colour inversion), global zoom keys and the wheel,
-following the keyboard focus, and the lock and login screens.
+docked, smoothing, colour inversion), following the keyboard focus, and the lock and login screens.

@@ -25,9 +25,15 @@
  * request (pids are never reused). The lens goes when that program ends,
  * and Super+Esc always takes it away at once (the person in control:
  * docs/AI.md 3.1).
+ *
+ * The person's keys (K792; protocol.h, THE PERSON'S KEYS): while the lens
+ * is on, Super+Plus / Super+Minus and Super+wheel step the zoom and
+ * Super+Alt+arrows size the lens, from any window; the Magnifier is told
+ * (WM_MAG_PERSON_KEYS) so its sliders follow and it keeps the change.
  */
 #include "desktop.h"
 #include "lens.h"
+#include "magnifier_zoom.h"
 
 _Static_assert(WM_MAG_ZOOM_MIN == 100u && WM_MAG_ZOOM_MAX == 3200u, "lens.c's zoom range");
 
@@ -55,6 +61,11 @@ static const char *const reason_words[WM_MAG_REASON_COUNT] = {
     [WM_MAG_PERSON_OFF]    = "you turned it off with Super+Esc",
 };
 
+static const char *reason_text(uint32_t reason)
+{
+    return reason < WM_MAG_REASON_COUNT ? reason_words[reason] : "";
+}
+
 /* Rules 1 and 2 (protocol.h): the system's Magnifier, run by the person. */
 static uint32_t sender_rule(const struct client *c)
 {
@@ -77,11 +88,12 @@ static void answer(struct client *c, uint32_t reason)
     memset(&m, 0, sizeof m);
     m.header.type = WM_EV_MAGNIFIER;
     m.on = mag.on ? 1u : 0u;
-    m.reason = reason < WM_MAG_REASON_COUNT ? reason : WM_MAG_NOT_MAGNIFIER;
+    m.reason = reason < WM_MAG_REASON_COUNT || reason == WM_MAG_PERSON_KEYS
+                   ? reason : WM_MAG_NOT_MAGNIFIER;
     m.width = mag.width;
     m.height = mag.height;
     m.zoom_pct = mag.zoom_pct;
-    strlcpy(m.text, reason_words[m.reason], sizeof m.text);
+    strlcpy(m.text, reason_text(m.reason), sizeof m.text);
     client_send(c, &m, sizeof m, -1);
 }
 
@@ -141,6 +153,58 @@ void magnify_request(struct client *c, const struct wm_magnify *m)
     if (mag.shown)
         damage(mag.place.frame);        /* redrawn at once, new size or zoom */
     answer(c, WM_MAG_OK);
+}
+
+/* The lens at a new size or zoom, from the person's keys (K792): checked
+ * against the limits, its copy made big enough first (as it stays when
+ * that fails), and the Magnifier told. False: nothing changed. */
+static bool person_change(int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    if (!mag.on)
+        return false;
+    struct wm_magnify want = { .on = 1, .width = width, .height = height, .zoom_pct = zoom_pct };
+    if (!size_ok(&want) ||
+        (width == mag.width && height == mag.height && zoom_pct == mag.zoom_pct))
+        return false;
+    uint64_t need = lens_source_pixels(width, height, zoom_pct);
+    if (need > mag.copy_pixels) {
+        uint32_t *copy = malloc((size_t)need * sizeof *copy);
+        if (copy == NULL)
+            return false;
+        free(mag.copy);
+        mag.copy = copy;
+        mag.copy_pixels = need;
+    }
+    mag.width = width;
+    mag.height = height;
+    mag.zoom_pct = zoom_pct;
+    if (mag.shown)
+        damage(mag.place.frame);
+    answer(client_of(mag.owner_pid), WM_MAG_PERSON_KEYS);
+    return true;
+}
+
+static int32_t held_to(int32_t v, int32_t lo, int32_t hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+bool magnify_person_zoom(int dir)
+{
+    if (!mag.on)
+        return false;
+    (void)person_change(mag.width, mag.height, mag_zoom_next(mag.zoom_pct, dir));
+    return true;                        /* the key is the lens's, at an end too */
+}
+
+bool magnify_person_size(int32_t dw, int32_t dh)
+{
+    if (!mag.on)
+        return false;
+    (void)person_change(held_to(mag.width + dw, WM_MAG_WIDTH_MIN, WM_MAG_WIDTH_MAX),
+                        held_to(mag.height + dh, WM_MAG_HEIGHT_MIN, WM_MAG_HEIGHT_MAX),
+                        mag.zoom_pct);
+    return true;                        /* the key is the lens's, at a limit too */
 }
 
 void magnify_client_gone(struct client *c)

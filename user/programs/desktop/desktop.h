@@ -1204,6 +1204,11 @@ struct magnify_state {
 void magnify_request(struct client *c, const struct wm_magnify *m);
 void magnify_client_gone(struct client *c);
 bool magnify_person_off(void);
+/* K792: the person's keys while the lens is on - the zoom a step up
+ * (dir > 0) or down, the lens dw x dh pixels bigger (or smaller). True
+ * when the key was the lens's (it is on), even at a limit. */
+bool magnify_person_zoom(int dir);
+bool magnify_person_size(int32_t dw, int32_t dh);
 bool magnify_active(void);
 bool magnify_drawing(void);
 void magnify_frame_start(struct gfx_damage *d);

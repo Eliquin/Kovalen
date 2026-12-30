@@ -1174,6 +1174,9 @@ int kui_run_app(const struct kui_app_def *def)
             (void)kui__app_tray_event(r.app, ev.tray_id, KUI_WHAT_TRAY_MENU, ev.item);
             break;
         case WM_EVENT_MAGNIFIER:
+            if (ev.magnifier.reason == WM_MAG_PERSON_KEYS)  /* K792: as the person made it */
+                kui__app_magnify_now(r.app, ev.magnifier.width, ev.magnifier.height,
+                                     ev.magnifier.zoom_pct);
             if (kui_app_magnifier(r.app) != 0) {
                 /* 1.9: the lens as the desktop shows it, or why not */
                 struct kui_msg m = { .size = sizeof m, .msg = kui_app_magnifier(r.app),
