@@ -2680,15 +2680,18 @@ static void dialogs_checks(const char *root)
     close_all();
 }
 
-/* Each dialog's picture (golden.h), with fixed facts. */
+/* Each dialog's picture (golden.h), with fixed facts. The progress
+ * boxes' Transfers button changed by a hair on 30 December 2026 (K932:
+ * the mark is the panel's one drawing, its 1.5-pixel line; only its
+ * 14x16 pixels differ, looked at side by side). */
 struct dialog_picture { const char *name; uint64_t expected; };
 static const struct dialog_picture dialog_pictures[] = {
     { "message", 0x41dbda1d6980f862ull }, { "message-long", 0xc97b0ed63f91d75full }, { "run", 0xb31bf53433744cdfull }, { "run-list", 0xfc738c30a4fa93c7ull }, { "run-above", 0x1e2cfc13e643be94ull },
     { "run-typing", 0xc03ceef501b1b7bdull }, { "run-light", 0x0db177a13fd20af8ull }, { "run-contrast", 0x0f78781a5dc4a3e6ull },
-    { "about", 0xf241487cdc5a951bull }, { "power", 0x2bb2c1b112dffd32ull }, { "progress", 0x210608d03fd6af49ull },
-    { "progress-light", 0x3e8548eabc76474dull }, { "progress-contrast", 0x8ad08607b243d831ull },
-    { "progress-long", 0x5fc62f56fee25e59ull },
-    { "progress-waiting", 0xeff7e7df9c0c028eull },
+    { "about", 0xf241487cdc5a951bull }, { "power", 0x2bb2c1b112dffd32ull }, { "progress", 0xaf043ea9d9beca7dull },
+    { "progress-light", 0x9c122c31d51ee2baull }, { "progress-contrast", 0x8597a25a25f4f63full },
+    { "progress-long", 0x567ffba45488dff5ull },
+    { "progress-waiting", 0x9757177b69e9ef26ull },
     { "message-light", 0x1917e95095b29ee3ull }, { "message-plain", 0xc5fd4d606e5c0425ull },
 };
 

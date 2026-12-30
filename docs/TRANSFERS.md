@@ -1029,7 +1029,8 @@ desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
   the next job starts.
 - **"3 of 12 items - 1.2 MB of 4.0 MB"** under it, and Cancel as before.
 - **A small Transfers button** right of the bar: the panel's Transfers
-  mark (kui 1.12 `KUI_MARK_TRANSFERS`), named and with the tooltip "Open
+  mark (kui 1.12 `KUI_MARK_TRANSFERS`; the panel itself draws it with
+  `kui_mark_draw` since K932, one drawing), named and with the tooltip "Open
   Transfers", reachable with Tab; it opens the Transfers window as the
   panel's item does. Person-only, as `WM_TRANSFER_SHOW` (14b, 7).
 - A Delete's box is titled "Moving to the Trash" (it said "Moving to the
