@@ -85,7 +85,11 @@ static int show_status(void)
         return 0;
     }
     printf("%s: %s\n", s.device, state_name(s.state));
-    if (s.state >= NET_WIFI_CONNECTING) {
+    if (s.state >= NET_WIFI_CONNECTING && (s.flags & NET_WIFI_FLAG_NAMES_HIDDEN)) {
+        /* K1064: the kernel tells names and access points only to root
+         * and the person logged in. */
+        printf("  network  (not shown: only root and the person logged in see Wi-Fi names)\n");
+    } else if (s.state >= NET_WIFI_CONNECTING) {
         printf("  network  %s (%s), channel %u\n", s.ssid, security_name(s.security), s.channel);
         printf("  AP       %02x:%02x:%02x:%02x:%02x:%02x  signal %d dBm %s\n", s.bssid[0],
                s.bssid[1], s.bssid[2], s.bssid[3], s.bssid[4], s.bssid[5], s.signal_dbm,

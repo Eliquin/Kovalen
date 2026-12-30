@@ -153,7 +153,12 @@ Then try:
   password needed now: the network was saved);
 - restart Kovalen: it reconnects to the saved network by itself;
 - `wifi forget "Network name"`;
-- in the flyout, a wrong password: it should say the password was wrong;
+- in the flyout, a wrong password: it should say the password was wrong
+  - after a few seconds, as Kovalen tries a second time by itself first:
+  one failed handshake is no proof (a forged frame or an impostor access
+  point ends one just the same), two in a row on the same access point
+  are (PLAN.md K1065); in between it says "the secure connection could
+  not be set up (trying again)";
 - walking away from the router: *"the network is out of reach"*, then it
   reconnects when you come back.
 

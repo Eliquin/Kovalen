@@ -130,13 +130,13 @@ void udp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
     }
     uint32_t cost = UDP_DATAGRAM_COST(data_length);
     if (s->udp_queued + data_length > s->rcvbuf_size || s->udp_count >= UDP_QUEUE_DATAGRAMS ||
-        !sock_charge(cost)) {
+        !sock_charge_for(s, cost)) {            /* (K1061: the account's share too) */
         spin_unlock_irqrestore(&inet_lock, flags);
         return;                                 /* full: dropped */
     }
     struct udp_datagram *d = kmalloc(sizeof *d + data_length);
     if (d == NULL) {
-        sock_uncharge(cost);
+        sock_uncharge_for(s, cost);
     } else {
         d->source = source;
         d->port = source_port;
@@ -210,7 +210,7 @@ void udp_datagram_free(struct sock *s, struct udp_datagram *d)
     s->udp_queued -= d->length;
     s->udp_count--;
     s->udp_charged -= cost;
-    sock_uncharge(cost);
+    sock_uncharge_for(s, cost);
     kfree(d);
 }
 

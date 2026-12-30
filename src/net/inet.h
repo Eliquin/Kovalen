@@ -377,6 +377,16 @@ uint32_t sock_memory_used(void);       /* buffer bytes charged now (the tests) *
 #define SOCKETS_PER_USER        256     /* one account: half the system's; root
                                          * is limited by SOCKETS_MAX only   */
 #define SOCKET_MEMORY_MAX       (32u * 1024 * 1024)    /* all buffers together */
+/* K1061 (socket.c, EACH ACCOUNT'S SHARE): one account other than root at
+ * most half the buffers; all of them together leave root a reserve of
+ * memory and of the table. */
+#define SOCKET_MEMORY_PER_USER  (SOCKET_MEMORY_MAX / 2)
+#define SOCKET_MEMORY_ROOT_RESERVE (4u * 1024 * 1024)
+#define SOCKETS_ROOT_RESERVE    32
+bool sock_charge_for(struct sock *s, uint32_t bytes);  /* system + account */
+void sock_uncharge_for(struct sock *s, uint32_t bytes);
+uint32_t sock_user_memory(uint32_t uid);        /* the tests */
+uint64_t sock_refusals(void);                   /* K1061 refusals so far */
 #define SOCKET_BUFFER_DEFAULT   (128u * 1024)
 /* Every socket (struct sock.node), inet_lock held: walk it with
  * list_for_each_safe. */
@@ -473,6 +483,41 @@ void tcp_enter_time_wait(struct sock *s);
 void tcp_end_time_wait_for_tests(void);
 bool tcp_has_unsent_fin(struct sock *s);
 
+/* TIME_WAIT records (K1059; tcp_timewait.c says why): a connection in
+ * TIME_WAIT that no program holds is kept as one of these, and its
+ * socket freed. inet_lock for all of it. */
+struct tcp_tw {
+    uint32_t local, remote;
+    uint16_t local_port, remote_port;
+    uint32_t snd_nxt, rcv_nxt;          /* what our last ACK said          */
+    uint32_t ts_offset, ts_recent;      /* RFC 7323, when ts_ok            */
+    uint32_t uid;                       /* whose it was: listing only - no
+                                         * account is charged for it       */
+    uint16_t window;                    /* the window field we last sent   */
+    bool     ts_ok, used;
+    uint8_t  fw_adapter;                /* K422, for the firewall's profile */
+    uint64_t expires;                   /* tcp_now() at the end of 2 x MSL */
+    uint64_t challenge_start, oow_start;    /* the per-connection limits of */
+    uint32_t challenges, oow_acks;          /* tcp.c, kept here too        */
+    uint16_t bucket;
+    int16_t  hash_next, older, newer;   /* the hash chain, the age list    */
+};
+#define TCP_TIME_WAIT_MAX   2048        /* records; the oldest gives way    */
+struct tcp_tw *tcp_tw_add(const struct tcp_tw *from);
+struct tcp_tw *tcp_tw_lookup(uint32_t local, uint16_t local_port, uint32_t remote,
+                             uint16_t remote_port);
+void tcp_tw_remove(struct tcp_tw *tw);
+void tcp_tw_restart(struct tcp_tw *tw, uint64_t expires);
+uint64_t tcp_tw_expire(uint64_t now);           /* the next expiry, or UINT64_MAX */
+void tcp_tw_clear(void);
+size_t tcp_tw_count(void);
+void tcp_tw_rebase(uint64_t was, uint64_t now);
+bool tcp_tw_port_used(uint32_t address, uint16_t port);
+size_t tcp_tw_list(struct socket_info *out, size_t max, bool root, uint32_t uid);
+void tcp_tw_send_ack(const struct tcp_tw *tw);  /* tcp_out.c */
+uint16_t tcp_window_field_now(struct sock *s);  /* tcp_out.c: as an ACK would say */
+size_t tcp_time_wait_records(void);             /* the tests (takes inet_lock) */
+
 /* Tunables (the tests shorten some). */
 extern uint32_t tcp_msl_ms;             /* TIME_WAIT lasts 2 x MSL          */
 extern uint32_t tcp_keepalive_idle_ms;
@@ -513,6 +558,9 @@ struct tcp_stats {
              cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts,
              random_not_ready, cookies_unready,
              paws_dropped, ts_missing_dropped;  /* K401: RFC 7323 5.3 R1, 3.2 */
+    uint64_t time_wait_records,         /* K1059: sockets turned into records  */
+             time_wait_evicted,         /* ... the oldest given way, table full */
+             time_wait_reopened;        /* K1060: ended by a newer SYN          */
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;

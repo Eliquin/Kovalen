@@ -78,6 +78,27 @@
  * finds the queue full makes the oldest half-open connection give way
  * (its listener's, or any listener's when the system is out of sockets).
  *
+ * TIME_WAIT WITHOUT A PROGRAM (K1059). A connection in TIME_WAIT that
+ * its program let go of (or lets go of then) becomes a small record in
+ * a table of its own (tcp_timewait.c says why) and its socket is freed:
+ * the socket table's slot and the account's charge come back at once,
+ * not a minute later. tw_input answers for the record as the socket
+ * would: the repeated FIN ACKed again (and the 2 x MSL started again),
+ * PAWS, RFC 1337, RFC 5961.
+ *
+ * A NEW SYN FOR A TIME_WAIT CONNECTION (K1060; RFC 6191, and RFC 1122
+ * 4.2.2.13 before it). A SYN whose sequence number is beyond what the
+ * old connection used - or, when both ends use timestamps, whose TSval
+ * is newer - cannot belong to the old connection: TIME_WAIT ends and
+ * the SYN goes to the listener, whose new connection starts its
+ * sequence numbers beyond the old ones (the old snd_nxt + 65537, as
+ * Linux's tcp_timewait_state_process does: no old duplicate of ours can
+ * fall into the new window). Any other SYN still gets a challenge ACK
+ * (RFC 5961 4.2) - which is also what keeps a blind attacker from ending
+ * TIME_WAIT. Before K1060 every SYN did, and the client's answer, a
+ * reset, was ignored (RFC 1337): the port could not be used again for
+ * 60 s.
+ *
  * WHAT A CHILD COSTS (K154). Half-open: no buffers, a few hundred bytes,
  * and nothing against the listener's account - SOCKETS_PER_USER counts
  * it only once accepted, so a flood can't use up the account's sockets.
@@ -95,6 +116,7 @@
 #include "lib/random.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/panic.h"
 
 #define TCP_FIN     0x01
 #define TCP_SYN     0x02
@@ -248,7 +270,62 @@ void tcp_end_time_wait_for_tests(void)
         tcp_enter_closed(s, 0);
         kobject_put(&s->object);
     }
+    tcp_tw_clear();                             /* K1059: and the records */
     spin_unlock_irqrestore(&inet_lock, flags);
+}
+
+/* K1060 (RFC 6191; Linux's tcp_timewait_state_process does the same):
+ * is `seg` a SYN that can only start a NEW connection with the four
+ * numbers of one in TIME_WAIT - its sequence number beyond the old
+ * connection's (rcv_nxt), or, with timestamps on both sides, a newer
+ * TSval - and not an old duplicate PAWS would refuse? */
+static bool syn_ends_time_wait(bool ts_ok, uint32_t ts_recent, uint32_t rcv_nxt,
+                               const struct segment *seg)
+{
+    if ((seg->flags & (TCP_SYN | TCP_RST | TCP_ACK | TCP_FIN)) != TCP_SYN)
+        return false;
+    bool stamped = ts_ok && seg->ts;
+    if (stamped && (int32_t)(seg->tsval - ts_recent) < 0)
+        return false;                           /* PAWS: an old duplicate */
+    return SEQ_GT(seg->seq, rcv_nxt) || (stamped && (int32_t)(seg->tsval - ts_recent) > 0);
+}
+
+/* K1059: `s`, in TIME_WAIT and let go of by its program, becomes a
+ * record (tcp_timewait.c) and leaves the table - which frees it, with
+ * its slot and its account's charge. An ACK still owed is sent first.
+ * The caller holds a reference. */
+static void time_wait_to_record(struct sock *s)
+{
+    struct tcp_conn *c = &s->tcp;
+    KASSERT(c->state == SOCKET_STATE_TIME_WAIT && s->user_closed);
+    if (c->ack_now || c->t_delack != 0)
+        tcp_send_ack(s);
+    struct tcp_tw tw;
+    memset(&tw, 0, sizeof tw);
+    tw.local = s->local_address;
+    tw.remote = s->remote_address;
+    tw.local_port = s->local_port;
+    tw.remote_port = s->remote_port;
+    tw.snd_nxt = c->snd_nxt;
+    tw.rcv_nxt = c->rcv_nxt;
+    tw.ts_ok = c->ts_ok;
+    tw.ts_offset = c->ts_offset;
+    tw.ts_recent = c->ts_recent;
+    tw.uid = s->uid;
+    tw.window = tcp_window_field_now(s);
+    tw.fw_adapter = s->fw_adapter;
+    tw.expires = c->t_2msl != 0 ? c->t_2msl : tcp_now() + 2ull * tcp_msl_ms;
+    tcp_tw_add(&tw);
+    tcp_stats.time_wait_records++;
+    tcp_enter_closed(s, 0);
+}
+
+size_t tcp_time_wait_records(void)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    size_t n = tcp_tw_count();
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return n;
 }
 
 static bool synchronized(uint32_t state)
@@ -317,7 +394,7 @@ void tcp_user_close(struct sock *s)
         tcp_set_timer(s, &c->t_2msl, TCP_FIN_WAIT2_MS);
         break;
     case SOCKET_STATE_TIME_WAIT:
-        sock_free_buffers(s);
+        time_wait_to_record(s);                 /* K1059: the socket goes now */
         break;
     default:                                    /* FIN_WAIT_1, CLOSING, LAST_ACK */
         break;
@@ -490,6 +567,7 @@ static bool cookie_valid(const struct segment *seg, uint16_t *mss)
 }
 
 static void synchronized_input(struct sock *s, const struct segment *seg);
+static void listen_input(struct sock *l, const struct segment *seg, const uint32_t *isn_floor);
 
 /* A cookie came back: the connection its SYN would have made is made
  * now and handed the ACK (which may carry data). False: not a cookie. */
@@ -575,7 +653,9 @@ static bool cookie_ack(struct sock *l, const struct segment *seg)
 /* A segment to a listener. A SYN makes a half-open child, answered with
  * SYN-ACK - or, with no room for one, gets a SYN cookie; an ACK may be a
  * cookie coming back. */
-static void listen_input(struct sock *l, const struct segment *seg)
+/* `isn_floor` (K1060): the SYN ended a TIME_WAIT connection, whose
+ * sequence numbers the new one must start beyond; NULL: none. */
+static void listen_input(struct sock *l, const struct segment *seg, const uint32_t *isn_floor)
 {
     struct tcp_conn *lc = &l->tcp;
     if (seg->flags & TCP_RST)
@@ -623,6 +703,12 @@ static void listen_input(struct sock *l, const struct segment *seg)
         tcp_stats.syn_dropped++;
         kobject_put(&child->object);
         return;
+    }
+    if (isn_floor != NULL && SEQ_LT(c->iss, *isn_floor)) {
+        c->iss = *isn_floor;                    /* K1060: beyond the old one's */
+        c->snd_una = c->snd_nxt = c->snd_max = c->iss;
+        c->sbuf_seq = c->iss + 1;
+        c->recover = c->iss;
     }
     c->irs = seg->seq;
     c->rcv_nxt = seg->seq + 1;
@@ -1228,6 +1314,76 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
         tcp_output(s);
 }
 
+/* Rate limits of a record: as challenge_allowed and out_of_window_ack. */
+static void tw_challenge_ack(struct tcp_tw *tw)
+{
+    uint64_t now = tcp_now();
+    if (tw->challenge_start == 0 || now - tw->challenge_start >= 1000) {
+        tw->challenge_start = now;
+        tw->challenges = 0;
+    }
+    if (++tw->challenges <= CHALLENGES_PER_SECOND) {
+        tcp_stats.challenge_acks++;
+        tcp_tw_send_ack(tw);
+    }
+}
+
+static void tw_ack(struct tcp_tw *tw)
+{
+    uint64_t now = tcp_now();
+    if (tw->oow_start == 0 || now - tw->oow_start >= 1000) {
+        tw->oow_start = now;
+        tw->oow_acks = 0;
+    }
+    if (++tw->oow_acks > TCP_ACKS_PER_S) {
+        tcp_stats.acks_limited++;
+        return;
+    }
+    tcp_tw_send_ack(tw);
+}
+
+/* A segment for a TIME_WAIT record (K1059), with the rules the socket
+ * followed in synchronized_input (a SYN that ends TIME_WAIT never gets
+ * here: tcp_input handed it to the listener, K1060). */
+static void tw_input(struct tcp_tw *tw, const struct segment *seg)
+{
+    if (tw->ts_ok && !(seg->flags & TCP_RST)) {
+        if (!seg->ts) {
+            tcp_stats.ts_missing_dropped++;     /* RFC 7323 3.2 */
+            return;
+        }
+        if ((int32_t)(seg->tsval - tw->ts_recent) < 0) {
+            tcp_stats.paws_dropped++;           /* 5.3 R1: an ACK, then dropped */
+            tw_ack(tw);
+            return;
+        }
+    }
+    if (seg->flags & TCP_RST) {
+        tcp_stats.resets_in++;
+        if (seg->seq != tw->rcv_nxt)
+            tw_challenge_ack(tw);               /* RFC 5961 3.2 */
+        return;                                 /* exact: RFC 1337, ignored */
+    }
+    if (seg->flags & TCP_SYN) {
+        tw_challenge_ack(tw);                   /* RFC 5961 4.2 */
+        return;
+    }
+    if (!(seg->flags & TCP_ACK))
+        return;
+    if (seg->flags & TCP_FIN) {
+        /* The peer's FIN again: our ACK of it was lost. ACK it again and
+         * wait 2 x MSL from now (RFC 9293 3.10.7.4). */
+        tcp_tw_restart(tw, tcp_now() + 2ull * tcp_msl_ms);
+        tw_ack(tw);
+        return;
+    }
+    /* Data, or a sequence number that isn't where the connection ended:
+     * answered with an ACK, rate limited. A bare ACK at rcv_nxt needs no
+     * answer (it would start an ACK loop). */
+    if (seg->length > 0 || seg->seq != tw->rcv_nxt)
+        tw_ack(tw);
+}
+
 void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const uint8_t *tcp,
                size_t length)
 {
@@ -1245,13 +1401,39 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     struct sock *s = sock_lookup_tcp(destination, seg.destination_port, source,
                                      seg.source_port);
+    /* TIME_WAIT (K1059, K1060): a record when no socket has the four
+     * numbers; a SYN that is provably newer ends TIME_WAIT - a record's
+     * or a socket's still held by its program - and goes on as a SYN for
+     * the listener (if there is none: a reset, as for nobody). */
+    struct tcp_tw *tw = NULL;
+    uint32_t isn_floor = 0;
+    bool reopened = false;
+    if (s != NULL && s->tcp.state == SOCKET_STATE_TIME_WAIT &&
+        syn_ends_time_wait(s->tcp.ts_ok, s->tcp.ts_recent, s->tcp.rcv_nxt, &seg)) {
+        isn_floor = s->tcp.snd_nxt + 65537;
+        reopened = true;
+        kobject_get(&s->object);
+        tcp_enter_closed(s, 0);
+        kobject_put(&s->object);
+        s = sock_lookup_tcp(destination, seg.destination_port, source, seg.source_port);
+    } else if (s == NULL || s->tcp.state == SOCKET_STATE_LISTEN) {
+        tw = tcp_tw_lookup(destination, seg.destination_port, source, seg.source_port);
+        if (tw != NULL && syn_ends_time_wait(tw->ts_ok, tw->ts_recent, tw->rcv_nxt, &seg)) {
+            isn_floor = tw->snd_nxt + 65537;
+            reopened = true;
+            tcp_tw_remove(tw);
+            tw = NULL;
+        }
+    }
+    if (reopened)
+        tcp_stats.time_wait_reopened++;
     /* THE FIREWALL (firewall.h): a segment of an existing connection
      * passes, unless root blocked its peer (G7b: one load while nobody
      * is); one for a listener, or for nobody, only as the rules say -
      * which may name the listening program's app. The rest is dropped
      * without a word - not even a reset. In the profile of the adapter
      * it came in on (K422). */
-    bool new_one = s == NULL || s->tcp.state == SOCKET_STATE_LISTEN;
+    bool new_one = tw == NULL && (s == NULL || s->tcp.state == SOCKET_STATE_LISTEN);
     bool fresh = new_one && from_network;
     /* G7b: the scan and flood guard (fwguard.h), on this path only - a
      * blocked source first (before the rules), then probes and new SYNs. */
@@ -1281,6 +1463,11 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
                          seg.destination_port);
         return;
     }
+    if (tw != NULL) {
+        tw_input(tw, &seg);                     /* (may restart or keep it) */
+        spin_unlock_irqrestore(&inet_lock, flags);
+        return;
+    }
     if (s == NULL) {
         spin_unlock_irqrestore(&inet_lock, flags);
         tcp_send_reset(source, destination, tcp, length);    /* nobody here */
@@ -1289,7 +1476,7 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
     kobject_get(&s->object);                    /* it may leave the table */
     switch (s->tcp.state) {
     case SOCKET_STATE_LISTEN:
-        listen_input(s, &seg);
+        listen_input(s, &seg, reopened ? &isn_floor : NULL);
         break;
     case SOCKET_STATE_SYN_SENT:
         syn_sent_input(s, &seg);
@@ -1298,6 +1485,9 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
         synchronized_input(s, &seg);
         break;
     }
+    /* K1059: it reached TIME_WAIT, and no program holds it: a record. */
+    if (s->tcp.state == SOCKET_STATE_TIME_WAIT && s->user_closed && s->in_table)
+        time_wait_to_record(s);
     kobject_put(&s->object);
     spin_unlock_irqrestore(&inet_lock, flags);
 }
@@ -1472,6 +1662,9 @@ uint64_t tcp_timers(uint64_t now_ms)
             next = earliest(&s->tcp, next);
         kobject_put(&s->object);
     }
+    uint64_t records = tcp_tw_expire(now_ms);   /* K1059 */
+    if (records < next)
+        next = records;
     spin_unlock_irqrestore(&inet_lock, flags);
     return next;
 }
@@ -1525,6 +1718,7 @@ void tcp_test_clock_stop(void)
             c->ts_recent_at = age < now ? now - age : 1;
         }
     }
+    tcp_tw_rebase(was, now);                    /* K1059: the records, as the sockets */
     __atomic_store_n(&test_now, 0, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&inet_lock, flags);
     ip_kick();

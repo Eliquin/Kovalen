@@ -59,7 +59,10 @@
  *                    counts. Root sees every socket in the system,
  *                    another account only its own account's (as
  *                    NET_CONN_LOG, abi/net.h); an agent may not ask
- *                    (-EACCES, docs/AGENTS.md).
+ *                    (-EACCES, docs/AGENTS.md). Connections in TIME_WAIT
+ *                    that no program holds are listed too (K1059: kept
+ *                    as small records, flag SOCKET_INFO_ORPHAN, pid 0);
+ *                    max is capped at 2560.
  *   SOCKET_RANDOM    (void *out, size)                   -> 0
  *                    up to SOCKET_RANDOM_MAX unpredictable bytes from the
  *                    kernel's generator: network protocols need numbers
@@ -93,7 +96,11 @@
  *                  unless MSG_NOSIGNAL, K465)
  *   -EMSGSIZE      a datagram bigger than the network can carry
  *   -ENETUNREACH / -EHOSTUNREACH / -ENETDOWN   no way there
- *   -ENOBUFS       the system's socket memory is used up
+ *   -ENOBUFS       the system's socket memory or sockets are used up,
+ *                  or the account's share of them (K1061: 256 sockets and
+ *                  16 MiB of buffers for an account other than root;
+ *                  the last 32 sockets and 4 MiB are root's); the kernel
+ *                  log says which rule refused
  *
  * ADDRESSES are host-order numbers, as in abi/net.h: 10.0.2.2 port 80 is
  * { NET_IPV4(10, 0, 2, 2), 80 }. 127.0.0.1 is this machine (loopback).

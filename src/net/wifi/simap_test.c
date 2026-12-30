@@ -15,6 +15,9 @@
  *                    DHCP server and answers ARP and ping
  *   "Kovalen-Open"   an open network, channel 36 (5 GHz)
  *   "Kovalen-WPA3"   WPA3-only (SAE): Kovalen must refuse it, clearly
+ *   an impostor      "Kovalen-Test" again, louder, on the air only when a
+ *                    test switches it on (K1065): it knows no password,
+ *                    so it sends message 1 and never a message 3
  *
  * The access point's side of the handshake is written here independently
  * of the station's code (netk's eapol.c): the frames are built byte by byte from
@@ -60,14 +63,18 @@
 #define SIM_STORE       "/tmp/wifi-test-networks"
 #define QUEUE_MAX       48
 
-static const uint8_t ap_bssid[3][6] = {
+#define SIM_APS         4
+#define IMPOSTOR        3               /* the fourth AP: see the top */
+static const uint8_t ap_bssid[SIM_APS][6] = {
     { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 },
     { 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 },
     { 0x02, 0x11, 0x22, 0x33, 0x44, 0x03 },
+    { 0x02, 0x66, 0x66, 0x66, 0x66, 0x04 },
 };
-static const char *const ap_ssid[3] = { "Kovalen-Test", "Kovalen-Open", "Kovalen-WPA3" };
-static const uint8_t ap_channel[3] = { 6, 36, 11 };
-static const int ap_signal[3] = { -48, -63, -70 };
+static const char *const ap_ssid[SIM_APS] = { "Kovalen-Test", "Kovalen-Open", "Kovalen-WPA3",
+                                              "Kovalen-Test" };
+static const uint8_t ap_channel[SIM_APS] = { 6, 36, 11, 6 };
+static const int ap_signal[SIM_APS] = { -48, -63, -70, -30 };
 static const uint8_t router_mac[6] = { 0x02, 0x77, 0x77, 0x77, 0x77, 0x01 };
 
 /* The AP's RSN element: CCMP/CCMP/PSK (and for the WPA3 one: SAE, MFPR). */
@@ -106,6 +113,8 @@ static struct sim {
     unsigned ignore_eapol_count;        /* ... and the AP doesn't hear the answer to it */
     unsigned forged_msg1_sent;
     bool lose_now;                      /* the driver says "network lost" (firmware restart) */
+    bool impostor_on;                   /* the impostor AP is on the air (K1065) */
+    unsigned impostor_msg2;             /* message 2s the station sent it        */
     /* Load (K170): frames handed to the station at every poll, ahead of
      * the beacon - `flood` prepared ones (CCMP, 1500 bytes), then `junk`
      * cheap ones (unprotected data, refused once the keys are in). */
@@ -142,7 +151,7 @@ static void air(const uint8_t *frame, size_t length, unsigned delay_ms)
     q->length = length;
     memcpy(q->frame, frame, length);
     int which = sim.joined >= 0 ? sim.joined : 0;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < SIM_APS; i++)
         if (memcmp(frame + 10, ap_bssid[i], 6) == 0)
             which = i;
     q->channel = ap_channel[which];
@@ -195,7 +204,7 @@ static size_t beacon(int ap, uint8_t subtype, const uint8_t *to, uint8_t *f)
     f[n++] = 2;                         /* DTIM period */
     f[n++] = 0;
     f[n++] = 0;
-    if (ap == 0) {
+    if (ap == 0 || ap == IMPOSTOR) {
         memcpy(f + n, rsn_psk, sizeof rsn_psk);
         n += sizeof rsn_psk;
     } else if (ap == 2) {
@@ -238,8 +247,9 @@ static void ap_data(const uint8_t *dest, const uint8_t *source, uint16_t type,
     uint8_t f[1600], plain[1600];
     bool group = dest[0] & 1;
     bool protect = sim.keys_ready;
+    const uint8_t *bssid = ap_bssid[sim.joined == IMPOSTOR ? IMPOSTOR : 0];
     header(f, qos ? WLAN_QOS_DATA : WLAN_DATA, WLAN_FC1_FROM_DS | (protect ? WLAN_FC1_PROTECTED : 0),
-           dest, ap_bssid[0], source);
+           dest, bssid, source);
     size_t h = WLAN_HDR_LEN;
     if (qos) {
         f[24] = 0;                      /* TID 0 */
@@ -299,7 +309,8 @@ static void send_msg1(void)
     uint8_t e[128];
     random_bytes(sim.anonce, 32);
     size_t n = ap_eapol(e, 0x008A, ++sim.replay, sim.anonce, NULL, 0);
-    ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, e, n, false);
+    ap_data(sim.sta_mac, ap_bssid[sim.joined == IMPOSTOR ? IMPOSTOR : 0], ETHERTYPE_EAPOL, e, n,
+            false);
     sim.msg1_sent++;
 }
 
@@ -570,7 +581,7 @@ static int sim_scan(struct wifi_hw *hw, const uint8_t *ssid, size_t ssid_len)
     (void)hw;
     uint64_t flags = spin_lock_irqsave(&sim.lock);
     uint8_t f[300];
-    for (int ap = 0; ap < 3; ap++) {
+    for (int ap = 0; ap < (sim.impostor_on ? SIM_APS : 3); ap++) {
         size_t n = beacon(ap, WLAN_MGMT_BEACON, NULL, f);
         air(f, n, 5 + 3 * (unsigned)ap);
         if (ssid_len == 0 || (ssid_len == strlen(ap_ssid[ap]) &&
@@ -595,7 +606,7 @@ static int sim_join(struct wifi_hw *hw, const struct wifi_bss *bss)
 {
     (void)hw;
     sim.joined = -1;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < SIM_APS; i++)
         if (memcmp(bss->bssid, ap_bssid[i], 6) == 0)
             sim.joined = i;
     return sim.joined >= 0 ? 0 : -EIO;
@@ -666,7 +677,7 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
             sim.mic_failures = 0;
             sim.replay = 0;
             sim.tx_pn = 0;
-            if (ap == 0)
+            if (ap == 0 || ap == IMPOSTOR)
                 send_msg1();
         }
     } else if (type == WLAN_FC_TYPE_MGMT && (subtype == WLAN_MGMT_DEAUTH ||
@@ -705,8 +716,15 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
         }
         if (body_length < 8)
             return 0;
-        sim.data_rx++;
         uint16_t ethertype = (uint16_t)(body[6] << 8 | body[7]);
+        if (ap == IMPOSTOR) {
+            /* Without the password it can't check message 2 or make a
+             * message 3: it says nothing more. */
+            if (ethertype == ETHERTYPE_EAPOL)
+                sim.impostor_msg2++;
+            return 0;
+        }
+        sim.data_rx++;
         if (ethertype == ETHERTYPE_EAPOL)
             ap_eapol_rx(body + 8, body_length - 8);
         else
@@ -817,6 +835,8 @@ static bool sim_attach(bool fail_start)
     sim.flood_count = sim.flood_next = sim.flood_per_poll = 0;
     sim.junk_per_poll = 0;
     sim.ps_on = sim.ps_fail = false;
+    sim.impostor_on = false;
+    sim.impostor_msg2 = 0;
     memset(&sim.hw, 0, sizeof sim.hw);
     strlcpy(sim.hw.name, "Simulated Wi-Fi (tests)", sizeof sim.hw.name);
     strlcpy(sim.hw.driver, "simap", sizeof sim.hw.driver);
@@ -1380,6 +1400,125 @@ KTEST_WITH_NETK(wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password)
     vfs_unlink(SIM_STORE);
     wifi_set_store_path(WIFI_STORE_PATH);
     cred_set_current(old);
+}
+
+/*
+ * K1065: a deauthentication in the middle of the handshake, after netk
+ * answered message 1, is no proof of a wrong password: anyone in radio
+ * range can forge one (no PMF). Before K1065 the station said "wrong
+ * password" and stopped trying; now reason 3 ("leaving") is a handshake
+ * failure, tried again, and the station gets in by itself.
+ */
+KTEST_WITH_NETK(wifi_sim_ap_forged_deauth_mid_handshake_is_not_a_wrong_password)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= 3, 3000));
+
+    /* The AP doesn't hear message 2; the "attacker" deauthenticates the
+     * station, in the AP's name, while it waits for message 3. */
+    unsigned sent = sim.eapol_tx;
+    sim.ignore_eapol = true;
+    sim.forge_before_msg3 = false;
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(sim.eapol_tx > sent, 3000));     /* netk answered message 1 */
+    KCHECK_EQ(status_now().state, NET_WIFI_HANDSHAKE);
+    uint64_t flags = spin_lock_irqsave(&sim.lock);
+    deauth(WLAN_REASON_DEAUTH_LEAVING);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    bool failed = WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_HANDSHAKE ||
+                             status_now().reason == NET_WIFI_FAIL_PASSWORD, 3000);
+    struct net_wifi_status after = status_now();
+
+    /* The attacker stops; the station tries again and gets in. */
+    sim.ignore_eapol = false;
+    bool back = WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000);
+    bool keys = sim.keys_ready;
+
+    /* (Cleaned up before the checks: a failed one must not leave the
+     * simulated card for the next tests.) */
+    wifi_disconnect();
+    WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000);
+    wifi_detach(&sim.hw);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+    KCHECK(failed);
+    KCHECK_EQ(after.reason, NET_WIFI_FAIL_HANDSHAKE);
+    KCHECK(strstr(after.message, "password") == NULL);
+    KCHECK(back);
+    KCHECK(keys);
+    KCHECK(!wifi_present());
+}
+
+/*
+ * K1065: an impostor with the network's name and a louder signal (it
+ * knows no password: message 1, then silence). The station picks it
+ * first, its handshake runs out - and that must not end in "wrong
+ * password": the impostor is passed over and the real AP is joined, on
+ * the station's own retry, with no word from the person.
+ */
+KTEST_WITH_NETK(wifi_sim_ap_impostor_is_passed_over_for_the_real_ap)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    sim.impostor_on = true;
+    sim.ignore_eapol = false;
+    sim.forge_before_msg3 = false;
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= SIM_APS, 3000));
+
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    /* The louder one first: netk answers its message 1. */
+    KCHECK(WAIT_UNTIL(sim.impostor_msg2 > 0, 3000));
+    /* Until connected, never "wrong password" (checked every 10 ms). */
+    bool said_password = false, connected = false;
+    uint64_t end = timer_uptime_ms() + 20000;
+    while (timer_uptime_ms() < end) {
+        struct net_wifi_status st = status_now();
+        if (st.reason == NET_WIFI_FAIL_PASSWORD)
+            said_password = true;
+        if (st.state == NET_WIFI_CONNECTED) {
+            connected = true;
+            break;
+        }
+        thread_sleep_ms(10);
+    }
+    int joined = sim.joined;
+    bool real_bssid = memcmp(status_now().bssid, ap_bssid[0], 6) == 0;
+    bool keys = sim.keys_ready;
+
+    /* (Cleaned up before the checks, as above.) */
+    wifi_disconnect();
+    WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000);
+    sim.impostor_on = false;
+    wifi_detach(&sim.hw);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+    KCHECK(!said_password);
+    KCHECK(connected);
+    KCHECK_EQ(joined, 0);                               /* the real one */
+    KCHECK(real_bssid);
+    KCHECK(keys);
+    KCHECK(!wifi_present());
 }
 
 /*

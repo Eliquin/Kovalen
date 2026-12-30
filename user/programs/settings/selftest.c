@@ -752,6 +752,9 @@ static void test_wifi(void)
     for (int i = 0; i < WIFI_PRIORITY_CHOICES; i++)
         CHECK(wifi_priority_values[i] <= NET_WIFI_PRIORITY_MAX);
     CHECK(text_contains(wifi_fail_text(NET_WIFI_FAIL_PASSWORD), "password"));
+    /* K1065: a handshake that did not finish is no wrong password. */
+    CHECK(!text_contains(wifi_fail_text(NET_WIFI_FAIL_HANDSHAKE), "password"));
+    CHECK(text_contains(wifi_fail_text(NET_WIFI_FAIL_HANDSHAKE), "trying again"));
 
     /* Your own DNS servers. */
     uint32_t servers[NET_DNS_SERVERS_MAX];

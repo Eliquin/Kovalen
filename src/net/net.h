@@ -52,6 +52,18 @@ void net_get_status(struct net_status *out);
 bool net_get_adapter(size_t index, struct net_adapter_info *out);
 
 /* The system call (proc/syscall.c's table points here). */
+/* K1064 (net.c): may the caller see the Wi-Fi's names - networks heard,
+ * saved networks, the joined one's name and access point? Root, the
+ * person logged in, and (the status only) the session's login screen.
+ * net_wifi_status_hide takes the names out of a status for anyone else
+ * and sets NET_WIFI_FLAG_NAMES_HIDDEN. */
+bool net_may_see_wifi(void);
+/* The rule itself: `c`, which is (true) or is not the session's login
+ * screen - for the status only; the other calls take may_change_wifi's
+ * rule (root, the person logged in). */
+struct cred;
+bool net_wifi_visible_to(const struct cred *c, bool login_screen);
+void net_wifi_status_hide(struct net_wifi_status *s);
 int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 
 /* --- inside the stack (net.c, service.c) --- */
@@ -71,6 +83,15 @@ static inline void put_be32(uint8_t *p, uint32_t v)
 /* The Internet checksum (RFC 1071) over `length` bytes, folded and
  * inverted: put it into a header whose checksum field was 0. */
 uint16_t net_checksum(const void *data, size_t length);
+
+/* K1062 (ip.c): the Identification for the next IPv4 header from `source`
+ * to `destination` with `protocol` - a counter per destination (a keyed
+ * hash picks it), so the IDs one machine sees say nothing about what we
+ * send to others. Every header we build takes it from here. Lock-free:
+ * any lock may be held. */
+uint16_t ip_next_id(uint32_t source, uint32_t destination, uint8_t protocol);
+/* SipHash-2-4 of `data` under the 16-byte `key` (exposed for its test). */
+uint64_t ip_siphash24(const uint8_t key[16], const void *data, size_t length);
 
 /* Send a UDP datagram from `dev` (net lock held). `source` may be 0
  * (DHCP before there is an address); `destination` IPV4_BROADCAST goes to
@@ -115,12 +136,19 @@ void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, s
 /* For the kernel's tests and benchmarks (net_test.c, ip_bench.c), on an
  * adapter of their own that was never registered: an ARP packet (`arp`,
  * without the Ethernet header) as if `dev` had received it, and every ARP
- * entry of `dev` forgotten - the test's adapter must leave nothing behind
+ * entry of `dev` (and every question asked on it, K1063) forgotten - the test's adapter must leave nothing behind
  * that points at it. Both take the net lock. */
 void net_test_arp_input(struct netdev *dev, const uint8_t *arp, size_t length);
 void net_test_arp_forget(struct netdev *dev);
 /* How many times a fresh ARP entry was kept against another MAC. */
 uint64_t net_test_arp_refused(void);
+/* K1063: ARP packets to us about an address we hold no entry for and did
+ * not ask for - not learned. */
+uint64_t net_test_arp_unasked(void);
+/* K1063: ask for `address` on `dev` as the stack does (a broadcast "who
+ * has?"), so the reply a test then feeds in answers a question of ours.
+ * Takes the net lock. */
+void net_test_arp_ask(struct netdev *dev, uint32_t address);
 /* Make `dev`'s ARP entries look `ms` older (confirmed that much earlier). */
 void net_test_arp_age(struct netdev *dev, uint64_t ms);
 /* ARP's limits (net.c): entries, how long one is used, and how long one

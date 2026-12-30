@@ -112,6 +112,7 @@
 #define WLAN_REASON_4WAY_TIMEOUT        15
 #define WLAN_REASON_IE_MISMATCH         17
 #define WLAN_REASON_MIC_FAILURE         14
+#define WLAN_REASON_8021X_FAILED        23      /* IEEE 802.1X authentication failed */
 
 /* RSN: the 00-0F-AC "organization" of IEEE 802.11 and its suites. */
 #define RSN_SUITE(type)         (0x000FAC00u | (type))

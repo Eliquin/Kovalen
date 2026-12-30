@@ -37,12 +37,18 @@
  *       is it doing: scanning, connecting, connected to which network,
  *       how strong the signal is, and why the last attempt failed.
  *       Works without an adapter too (state NET_WIFI_NO_DEVICE).
+ *       The network's name and access point only for root, the person
+ *       logged in and the session's login screen (K1064, the K109 rule):
+ *       for anyone else they are zero, the message says only the state,
+ *       and NET_WIFI_FLAG_NAMES_HIDDEN is set.
  *   SYS_NET(NET_WIFI_SCAN)                                       -> 0
  *       Start looking for networks (a few seconds); the results come in
  *       as they are heard. -ENODEV no usable adapter, -EBUSY connecting.
+ *       Root or the person logged in (-EPERM, K1064: the networks heard
+ *       locate the machine, and a scan costs the radio's power).
  *   SYS_NET(NET_WIFI_RESULTS, struct net_wifi_bss *out, size_t max) -> n
  *       The networks heard recently, strongest first (up to `max`
- *       written; returns how many there are).
+ *       written; returns how many there are). -EPERM as NET_WIFI_SCAN.
  *   SYS_NET(NET_WIFI_CONNECT, const struct net_wifi_connect *request) -> 0
  *       Connect to a network by name, with its passphrase (or none for an
  *       open network or one already saved). Returns at once; the status
@@ -54,7 +60,8 @@
  *   SYS_NET(NET_WIFI_FORGET, const char *ssid, size_t length)    -> 0
  *       Delete a saved network. -ENOENT if not saved; -EPERM as above.
  *   SYS_NET(NET_WIFI_KNOWN, struct net_wifi_known *out, size_t max) -> n
- *       The saved networks (names only - never the keys).
+ *       The saved networks (names only - never the keys). -EPERM as
+ *       NET_WIFI_SCAN (K1064: they tell where the person has been).
  *   SYS_NET(NET_WIFI_ENABLE, uint64_t on)                        -> 0
  *       Switch the Wi-Fi radio on or off. -EPERM as above. A system-wide
  *       setting: kept in the saved-networks file (root only), so a radio
@@ -420,6 +427,10 @@ _Static_assert(sizeof(struct net_dns_info) == 88, "struct net_dns_info is ABI");
 #define NET_WIFI_FLAG_POWER_SAVE (1u << 6)  /* connected, the radio may doze    */
 #define NET_WIFI_FLAG_POWER_SAVE_OFF (1u << 7) /* power saving switched off
                                              * (NET_WIFI_POWER_SAVE, wifips=off) */
+#define NET_WIFI_FLAG_NAMES_HIDDEN (1u << 8) /* K1064: the caller may not see
+                                             * the network's name and access
+                                             * point (bssid, ssid zero; the
+                                             * message in plain words) */
 
 /* Why the last attempt failed (`reason`), for programs; `message` says
  * it in words. */
@@ -433,6 +444,10 @@ _Static_assert(sizeof(struct net_dns_info) == 88, "struct net_dns_info is ABI");
 #define NET_WIFI_FAIL_DEVICE        7u      /* the adapter failed              */
 #define NET_WIFI_FAIL_LOST          8u      /* connected, then the AP was gone */
 #define NET_WIFI_FAIL_KICKED        9u      /* the AP disconnected us          */
+#define NET_WIFI_FAIL_HANDSHAKE     10u     /* the key handshake did not finish:
+                                             * no proof of a wrong password (a
+                                             * forged frame, interference, an
+                                             * impostor AP); tried again (K1065) */
 
 /* Security of a network. */
 #define NET_WIFI_SEC_OPEN           0u

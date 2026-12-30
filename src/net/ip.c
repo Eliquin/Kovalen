@@ -57,6 +57,8 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
+#include "lib/random.h"
+#include "lib/sha256.h"
 
 #define IP_TTL              64
 #define ARP_QUEUE_MAX       64          /* frames waiting for ARP, in all */
@@ -69,7 +71,119 @@
 static struct ip_stats stats;
 #define COUNT(field) __atomic_fetch_add(&stats.field, 1, __ATOMIC_RELAXED)
 
-static uint16_t identification;
+/* ------------------------------------------------- the identification --
+ *
+ * K1062: every IPv4 header we send (this file's and net.c's ICMP and DHCP)
+ * takes its 16-bit Identification from ip_next_id. Until K1062 there were
+ * two plain counters, one +1 per packet for the whole machine: anyone who
+ * read our IDs twice (a ping, a SYN-ACK from any open port) learned how
+ * many packets we had sent to EVERYONE in between - the off-path side
+ * channel of "global IPID" attacks (a guessed TCP segment that lands makes
+ * us answer the real peer, and the count shows it), the very channel
+ * tcp.c's per-connection challenge-ACK limit was chosen to close.
+ *
+ * Now, as RFC 7739 section 5.1 suggests and Linux's ip_idents does
+ * (net/ipv4/route.c; we do the same idea, not its code): a keyed hash of
+ * (source, destination, protocol) picks one of IP_ID_BUCKETS counters,
+ * and the hash's upper bits are added to it as an offset of that
+ * destination's own. So a destination sees its own IDs go up by one per
+ * packet sent TO IT (unique while a fragment may live, which reassembly
+ * needs - our UDP goes without DF), and nothing about packets to anyone
+ * else, unless the two share a bucket (1 in IP_ID_BUCKETS, and the
+ * attacker can't choose: the key is secret). The hash is SipHash-2-4
+ * (Aumasson and Bernstein, 2012, written here from the paper): a keyed
+ * PRF fast enough for every packet, which HMAC-SHA256 is not.
+ *
+ * The key comes from random_bytes: before the generator is READY that
+ * is the best there is, and the key is made again once it is READY (one
+ * jump in every destination's sequence, once, at boot). No lock: a CPU
+ * reading the key while another replaces it just gets another bucket,
+ * which costs nothing but that one ID's place in its sequence. */
+#define IP_ID_BUCKETS       2048        /* a power of two */
+
+static uint16_t id_counters[IP_ID_BUCKETS];
+static uint64_t id_key[2];                      /* atomic words */
+static uint8_t  id_key_state;                   /* 0 none, 1 early, 2 from READY */
+
+static uint64_t rotl64(uint64_t x, unsigned b)
+{
+    return (x << b) | (x >> (64 - b));
+}
+
+#define SIPROUND(v0, v1, v2, v3)                                                  \
+    do {                                                                          \
+        v0 += v1; v1 = rotl64(v1, 13); v1 ^= v0; v0 = rotl64(v0, 32);             \
+        v2 += v3; v3 = rotl64(v3, 16); v3 ^= v2;                                  \
+        v0 += v3; v3 = rotl64(v3, 21); v3 ^= v0;                                  \
+        v2 += v1; v1 = rotl64(v1, 17); v1 ^= v2; v2 = rotl64(v2, 32);             \
+    } while (0)
+
+static uint64_t le64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--)
+        v = v << 8 | p[i];
+    return v;
+}
+
+static uint64_t siphash24_words(uint64_t k0, uint64_t k1, const uint8_t *data, size_t length)
+{
+    uint64_t v0 = k0 ^ 0x736f6d6570736575ull, v1 = k1 ^ 0x646f72616e646f6dull;
+    uint64_t v2 = k0 ^ 0x6c7967656e657261ull, v3 = k1 ^ 0x7465646279746573ull;
+    size_t whole = length & ~(size_t)7;
+    for (size_t i = 0; i < whole; i += 8) {
+        uint64_t m = le64(data + i);
+        v3 ^= m;
+        SIPROUND(v0, v1, v2, v3);
+        SIPROUND(v0, v1, v2, v3);
+        v0 ^= m;
+    }
+    uint64_t b = (uint64_t)length << 56;
+    for (size_t i = 0; i < (length & 7); i++)
+        b |= (uint64_t)data[whole + i] << (8 * i);
+    v3 ^= b;
+    SIPROUND(v0, v1, v2, v3);
+    SIPROUND(v0, v1, v2, v3);
+    v0 ^= b;
+    v2 ^= 0xff;
+    for (int i = 0; i < 4; i++)
+        SIPROUND(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+uint64_t ip_siphash24(const uint8_t key[16], const void *data, size_t length)
+{
+    return siphash24_words(le64(key), le64(key + 8), data, length);
+}
+
+static void id_key_refresh(void)
+{
+    uint8_t state = __atomic_load_n(&id_key_state, __ATOMIC_ACQUIRE);
+    if (state == 2 || (state == 1 && !random_ready()))
+        return;
+    bool ready = random_ready();                /* before the bytes: never claims more */
+    uint64_t key[2];
+    random_bytes(key, sizeof key);
+    __atomic_store_n(&id_key[0], key[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&id_key[1], key[1], __ATOMIC_RELAXED);
+    __atomic_store_n(&id_key_state, ready ? 2 : 1, __ATOMIC_RELEASE);
+    secure_zero(key, sizeof key);
+}
+
+uint16_t ip_next_id(uint32_t source, uint32_t destination, uint8_t protocol)
+{
+    id_key_refresh();
+    uint8_t message[9];
+    put_be32(message, source);
+    put_be32(message + 4, destination);
+    message[8] = protocol;
+    uint64_t hash = siphash24_words(__atomic_load_n(&id_key[0], __ATOMIC_RELAXED),
+                                    __atomic_load_n(&id_key[1], __ATOMIC_RELAXED), message,
+                                    sizeof message);
+    uint16_t count = __atomic_add_fetch(&id_counters[hash & (IP_ID_BUCKETS - 1)], 1,
+                                        __ATOMIC_RELAXED);
+    return (uint16_t)(count + (uint16_t)(hash >> 48));
+}
 
 /* ------------------------------------------------------------ checksums -- */
 
@@ -99,7 +213,7 @@ static void put_ip_header(uint8_t *ip, uint32_t source, uint32_t destination,
     ip[0] = 0x45;
     ip[1] = 0;
     put_be16(ip + 2, (uint16_t)(IP_HEADER + payload));
-    put_be16(ip + 4, __atomic_add_fetch(&identification, 1, __ATOMIC_RELAXED));
+    put_be16(ip + 4, ip_next_id(source, destination, protocol));    /* K1062 */
     /* Don't fragment TCP: its segments are sized to the route, and a
      * router's "fragmentation needed" tells us when they aren't. */
     put_be16(ip + 6, protocol == IP_PROTO_TCP ? 0x4000 : 0);

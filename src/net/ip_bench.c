@@ -184,6 +184,7 @@ static void lookup(void *arg, uint64_t n)
 /* An ARP reply from BENCH_PEER to us: what fills the cache. */
 static void learn_peer(void)
 {
+    net_test_arp_ask(&bench_dev, BENCH_PEER);   /* its answer is learned (K1063) */
     uint8_t arp[28];
     put_be16(arp, 1);
     put_be16(arp + 2, ETHERTYPE_IPV4);
