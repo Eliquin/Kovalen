@@ -15,10 +15,9 @@ void cmd_du(const char *args);
 struct recover_faults {
     unsigned fail_allocation;           /* the n-th allocation of a folder walk
                                          * (1 = the first) fails; 0: none   */
-    int      replace_error;             /* putting a new copy in place of an
-                                         * older one fails with this        */
-    int      sync_error;                /* the sync after that (before the
-                                         * older copy is deleted) fails      */
+    int      replace_error;             /* putting a checked copy in place
+                                         * (its name, or over an older copy)
+                                         * fails with this                  */
     int      report_error;              /* saving the report fails with this */
     int      relink_error;              /* making a link again (one in DEST
                                          * pointed elsewhere) fails with this */

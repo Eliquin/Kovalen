@@ -1765,12 +1765,25 @@ stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
 it first lists the whole folder and checks the stick has room (nothing
 is copied otherwise; the room counts one file already there being made
 again, since a changed copy is replaced only after the new one is
-checked), copies each file into NAME.part, reads it back from the disk
-and compares SHA-256 hashes before naming it NAME (an older NAME is kept
-until then, and put back if that fails), skips a file that can't be read
-(a bad sector: tried twice) and goes on, and lists the skipped ones in
-`/rescued/recover-report.txt` - said only once the report is on the
-stick. If part of the folder can't be listed (a folder with a bad
+checked), copies each file into its own folder on the stick
+(`.recover-staging`, removed at the end), reads it back from the disk
+and compares SHA-256 hashes before putting it in place as NAME (an older
+NAME is replaced in one step, never lost on the way; a file named
+`photo.jpg.old` or `.part` is a file like any other), skips a file that
+can't be read (a bad sector: tried twice) and goes on, and lists the
+skipped ones in `/rescued/recover-report.txt` - said only once the
+report is on the stick. It never follows a link on the stick: a link
+where a file or folder goes is refused or, for a link it copies, put
+back. On a FAT or exFAT stick a name the stick can't hold gets one it
+can - a character FAT refuses (`"*/:<>?\|`, control characters) and a
+trailing dot or space become `_`, and of names that differ only in case
+(`Notes` and `notes`) the later one becomes `notes (2)` - each said and
+listed in the report (*Complete, with names changed*); a folder it
+can't make is skipped with all in it, listed, and the rest goes on. A
+stick holding unfinished copies from a run cut off by a power cut asks
+for `fsck` first (on FAT a cut rename can leave two names on the same
+space). Names from the disk being rescued are shown with control
+characters as `\xNN`. If part of the folder can't be listed (a folder with a bad
 sector, a path too long for the stick, too little memory), nothing is
 copied and it says what was missed; `recover --partial SOURCE DEST`
 copies what can be seen anyway. The last line says how it ended:
@@ -1793,13 +1806,22 @@ Before copying from a disk that misbehaves, `hw disks` shows an NVMe
 disk's own health report (SMART): a verdict, wear, spare blocks,
 temperature, media errors and unsafe shutdowns. *FAILING* means copy
 what matters off it now. `sysmon --print disks` prints the same.
-For such a disk, `sudo image nvme0 /rescued/nvme0.img` first copies the
-whole disk (or one partition) into a file, 1 MiB at a time; a part that
-can't be read is tried again sector by sector, and sectors that still
-fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
-format). It shows MB/s, the time left and the bad sectors; Ctrl+C stops
-it with the map saved, and `image --resume nvme0 /rescued/nvme0.img`
-continues and tries the bad sectors once more. The map's comments say
+For such a disk, `sudo image nvme0 /rescued/nvme0.img` copies the
+whole disk (or one partition) into a file in GNU ddrescue's order, so
+what reads easily is safe before the disk is worn on what doesn't:
+first 1 MiB at a time, skipping ahead past a part that fails (further
+after each failure in a row), then what was skipped; then each failed
+part is trimmed - read from both ends in to its first bad sector - and
+what is between scraped, 4 KiB and then sector by sector. Sectors that
+still fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
+format, with its states kept: copied, bad, not tried, not trimmed, not
+scraped - a ddrescue map continues here). It shows MB/s, the time left,
+the phase and the bad sectors; Ctrl+C stops it at once, even while a
+read hangs on the dying disk, with the map saved, and `image --resume
+nvme0 /rescued/nvme0.img` continues and tries the bad sectors once
+more. The source is only read - not even data the cache still holds
+for it is written onto it: the image is the disk as it is, and it says
+so (unmount the disk first for an image with that data). The map's comments say
 which disk it is of (size, model, the partition's place, the disk's id
 and the volume's serial number): `--resume` refuses another disk -
 changing nothing - and when it can't tell (a disk with no id, or a map
@@ -1817,7 +1839,8 @@ ended: *Complete and verified*, *Complete*, *Complete with unreadable
 sectors* (never "verified": those are zeros), *Interrupted* (with the
 command that continues), *Source disappeared*, *Destination failure* or
 *Verification failed*. It never writes to the
-disk it reads, and refuses a file on that same disk, a stick without
+disk it reads, and refuses a file on that same disk (an encrypted
+volume on it counts as that disk too, for `recover` as well), a stick without
 room, or FAT32 for an image of 4 GiB or more (use exFAT). An image of a
 BitLocker partition stays encrypted.
 An exFAT stick that Windows or a camera didn't unmount cleanly is mounted

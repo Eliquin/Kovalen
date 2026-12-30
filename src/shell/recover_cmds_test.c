@@ -3,7 +3,11 @@
  * folder tree in /tmp copied onto a FAT32 RAM disk, every file checked;
  * a second run finds them there and mends a damaged copy; a disk is
  * never written from itself; too little room copies nothing; only root
- * may; and no NAME.part is ever left behind.
+ * may; and nothing temporary is ever left behind. Audit 13: names like
+ * NAME.old and NAME.part are files like any other; links in DEST are never
+ * followed; FAT's case-blind names and the characters it refuses are
+ * renamed by the documented rule, listed, never merged; DEST inside
+ * SOURCE is passed by; an encrypted volume counts as the disk under it.
  */
 #include "test/ktest.h"
 #include "shell/recover_cmds.h"
@@ -11,6 +15,10 @@
 #include "fs/fat.h"
 #include "fs/vfs.h"
 #include "block/block.h"
+#include "block/ptable.h"
+#include "block/crypt.h"
+#include "session/vault.h"
+#include "shell/image_cmds.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -131,6 +139,7 @@ KTEST(shell_recover_copies_a_tree_checked_and_continues)
     KCHECK(same(SRC "/Pictures/2025/snow.png", DST "/ktrec/Pictures/2025/snow.png"));
     KCHECK(exists(DST "/ktrec/Empty"));
     KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.part"));
+    KCHECK(!exists(DST "/.recover-staging"));                       /* gone when done */
     KCHECK(!exists(DST "/recover-report.txt"));                     /* nothing skipped */
 
     /* A copy damaged (same size) and one missing: the second run mends
@@ -484,19 +493,16 @@ KTEST(shell_recover_says_when_the_source_or_the_destination_goes)
     KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.part"));
     KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.old"));
 
-    /* The replacement works but the sync after it fails: the new copy
-     * stays in place, the older one is kept beside it as NAME.old, and
-     * the failure is said - never "put back" over the new one. */
-    f = (struct recover_faults){ .sync_error = -EIO };
-    recover_test_faults(&f);
+    KCHECK(!exists(DST "/.recover-staging"));       /* emptied, then removed */
+
+    /* The replacement works: the file system's atomic replace, never a
+     * NAME.old next to it. */
     capture();
     cmd_recover(SRC " " DST);
-    recover_test_faults(NULL);
-    KCHECK(said("Destination failure"));
+    KCHECK(said("Complete: "));
     KCHECK(same(SRC "/Pictures/beach.jpg", DST "/ktrec/Pictures/beach.jpg"));
-    KCHECK(same(DST "/ktrec/older.bin", DST "/ktrec/Pictures/beach.jpg.old"));
-    KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.part"));
-    vfs_unlink(DST "/ktrec/Pictures/beach.jpg.old");
+    KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.old"));
+    KCHECK(!exists(DST "/.recover-staging"));
     vfs_unlink(DST "/ktrec/older.bin");
 
     /* The destination goes: nothing written into the folder it leaves. */
@@ -629,7 +635,7 @@ KTEST(shell_recover_replaces_a_link_that_points_elsewhere)
     KCHECK(strstr(said_text, "replaced the link " LN "/dst/src/b") == NULL);
     KCHECK(strstr(said_text, LN "/src/c: a symbolic link (to x): something that isn't a "
                              "link") != NULL);
-    KCHECK(strstr(said_text, "skipped or replaced: " LN "/dst/recover-report.txt") != NULL);
+    KCHECK(strstr(said_text, "skipped, replaced or renamed: " LN "/dst/recover-report.txt") != NULL);
     KCHECK(in_file(LN "/dst/recover-report.txt", "replaced the link " LN "/dst/src/a"));
     KCHECK(link_is(LN "/dst/src/a", "one"));
     KCHECK(link_is(LN "/dst/src/b", "same"));
@@ -732,4 +738,349 @@ KTEST(shell_recover_another_disk_of_the_same_name_and_size_is_not_the_same)
         swapped = NULL;
     }
     drop_disk(disk);
+}
+
+/* ------------------------------------------- hostile names (audit 13) -- */
+
+static bool file_is(const char *path, const char *text)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(path, 4096, &data, &size) < 0)
+        return false;
+    bool equal = size == strlen(text) && memcmp(data, text, size) == 0;
+    kfree(data);
+    return equal;
+}
+
+static void put_text(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return;
+    vfs_write(f, text, strlen(text));
+    vfs_close(f);
+}
+
+#define NM "/tmp/ktrecnm"
+
+/* A real "a.old", "b.part" (listed before "b", so its copy comes first)
+ * in SOURCE: each is copied as itself, and stays when "a" and "b" are
+ * copied - also when "a" replaces an older copy of itself. Leftovers of a
+ * cut run in the staging folder stop a run onto FAT (they are not deleted
+ * blindly there) and are deleted on a file system whose renames can't be
+ * cut half way. */
+KTEST(shell_recover_names_like_old_and_part_are_files_like_any_other)
+{
+    struct block_device *disk = make_fat_disk("ktrcn", 40 * 2048);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(vfs_mkdir(NM), 0);
+    put(NM "/a.old", 5000, 1);
+    put(NM "/a", 6000, 2);
+    put(NM "/b.part", 7000, 3);
+    put(NM "/b", 8000, 4);
+    capture();
+    cmd_recover(NM " " DST);
+    KCHECK(said("Complete: 4 files copied"));
+    KCHECK(same(NM "/a.old", DST "/ktrecnm/a.old"));
+    KCHECK(same(NM "/a", DST "/ktrecnm/a"));
+    KCHECK(same(NM "/b.part", DST "/ktrecnm/b.part"));
+    KCHECK(same(NM "/b", DST "/ktrecnm/b"));
+
+    /* "a" changed: its copy is replaced; "a.old" is left as it is. */
+    put(NM "/a", 6000, 9);
+    capture();
+    cmd_recover(NM " " DST);
+    KCHECK(said("Complete: 1 file copied"));
+    KCHECK(same(NM "/a", DST "/ktrecnm/a"));
+    KCHECK(same(NM "/a.old", DST "/ktrecnm/a.old"));
+    KCHECK(same(NM "/b.part", DST "/ktrecnm/b.part"));
+    KCHECK(!exists(DST "/.recover-staging"));
+
+    /* A cut run's leftover on FAT: refused, said how to go on; nothing
+     * copied, the leftover kept. */
+    put(NM "/c", 100, 5);
+    KCHECK_EQ(vfs_mkdir(DST "/.recover-staging"), 0);
+    put(DST "/.recover-staging/f0", 100, 6);
+    capture();
+    cmd_recover(NM " " DST);
+    KCHECK(said("unfinished copy from a run that was cut off"));
+    KCHECK(strstr(said_text, "'fsck ktrcn repair'") != NULL);
+    KCHECK(!exists(DST "/ktrecnm/c"));
+    KCHECK(exists(DST "/.recover-staging/f0"));
+    vfs_unlink(DST "/.recover-staging/f0");
+    vfs_rmdir(DST "/.recover-staging");
+
+    /* The same onto a RAM volume: deleted, and the run goes on. */
+    KCHECK_EQ(vfs_mkdir(NM "-dst"), 0);
+    KCHECK_EQ(vfs_mkdir(NM "-dst/.recover-staging"), 0);
+    put(NM "-dst/.recover-staging/f7", 100, 6);
+    capture();
+    cmd_recover(NM " " NM "-dst");
+    KCHECK(said("from a run that was cut off: deleted"));
+    KCHECK(strstr(said_text, "Complete: 5 files copied") != NULL);
+    KCHECK(same(NM "/b.part", NM "-dst/ktrecnm/b.part"));
+    KCHECK(!exists(NM "-dst/.recover-staging"));
+
+    const char *gone[] = { "/a.old", "/a", "/b.part", "/b", "/c" };
+    char path[64];
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
+        ksnprintf(path, sizeof path, NM "%s", gone[i]);
+        vfs_unlink(path);
+        ksnprintf(path, sizeof path, NM "-dst/ktrecnm%s", gone[i]);
+        vfs_unlink(path);
+    }
+    vfs_rmdir(NM "-dst/ktrecnm");
+    vfs_rmdir(NM "-dst");
+    vfs_rmdir(NM);
+    drop_disk(disk);
+}
+
+#define LK "/tmp/ktreclk"
+
+/* A hostile source can't make root write through a link in DEST: a link
+ * "f.part" it holds (listed before "f") is made again as a link and never
+ * written through; a link "x" an earlier run left in DEST, with a folder
+ * "x" in SOURCE now, skips that folder; a link where recover's staging
+ * folder goes stops the run. The victims stay as they were. */
+KTEST(shell_recover_never_follows_links_in_the_destination)
+{
+    KCHECK_EQ(vfs_mkdir(LK), 0);
+    KCHECK_EQ(vfs_mkdir(LK "/src"), 0);
+    KCHECK_EQ(vfs_mkdir(LK "/src/x"), 0);
+    KCHECK_EQ(vfs_mkdir(LK "/dst"), 0);
+    KCHECK_EQ(vfs_mkdir(LK "/dst/src"), 0);
+    KCHECK_EQ(vfs_mkdir(LK "/victimdir"), 0);
+    put_text(LK "/victim", "untouched");
+    KCHECK_EQ(vfs_symlink(LK "/victim", LK "/src/f.part"), 0);
+    put_text(LK "/src/f", "the attacker's bytes");
+    put_text(LK "/src/x/inside.txt", "planted");
+    KCHECK_EQ(vfs_symlink(LK "/victimdir", LK "/dst/src/x"), 0);
+
+    capture();
+    cmd_recover(LK "/src " LK "/dst");
+    KCHECK(said("skipped " LK "/src/x: a symbolic link has its name in the destination"));
+    KCHECK(file_is(LK "/victim", "untouched"));
+    KCHECK(!exists(LK "/victimdir/inside.txt"));
+    KCHECK(file_is(LK "/dst/src/f", "the attacker's bytes"));
+    char target[FILE_PATH_MAX];
+    KCHECK(vfs_readlink(LK "/dst/src/f.part", target) >= 0 &&
+           strcmp(target, LK "/victim") == 0);                  /* as in the source */
+    KCHECK(strstr(said_text, "(1 folder, and all in it)") != NULL);
+
+    /* Recover's own folder is a link: nothing copied, nothing followed. */
+    KCHECK_EQ(vfs_mkdir(LK "/dst2"), 0);
+    KCHECK_EQ(vfs_symlink(LK "/victimdir", LK "/dst2/.recover-staging"), 0);
+    capture();
+    cmd_recover(LK "/src " LK "/dst2");
+    KCHECK(said("is not recover's own folder (it is a symbolic link)"));
+    KCHECK(!exists(LK "/dst2/src/f"));
+    struct vfs_file *dir;
+    struct file_entry e;
+    int entries = 0;
+    if (vfs_open(LK "/victimdir", FILE_READ | FILE_DIRECTORY, &dir) == 0) {
+        while (vfs_readdir(dir, &e) == 1)
+            entries += strcmp(e.name, ".") != 0 && strcmp(e.name, "..") != 0;
+        vfs_close(dir);
+    }
+    KCHECK_EQ(entries, 0);
+
+    const char *gone[] = { LK "/src/f.part", LK "/src/f", LK "/src/x/inside.txt",
+                           LK "/dst/src/x", LK "/dst/src/f", LK "/dst/src/f.part",
+                           LK "/dst/recover-report.txt", LK "/dst2/.recover-staging",
+                           LK "/victim" };
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++)
+        vfs_unlink(gone[i]);
+    const char *folders[] = { LK "/src/x", LK "/src", LK "/dst/src", LK "/dst", LK "/dst2",
+                              LK "/victimdir", LK };
+    for (size_t i = 0; i < sizeof folders / sizeof folders[0]; i++)
+        vfs_rmdir(folders[i]);
+}
+
+#define CS "/tmp/ktreccs"
+#define EVIL "esc\x1b]0;evil\x07.txt"
+
+/* Onto FAT: "Notes.txt" and "notes.txt" both kept (the second as
+ * "notes (2).txt"); a folder "a:b" FAT can't hold becomes "a_b" and the
+ * real "a_b" after it "a_b (2)"; "backup." becomes "backup_"; a name
+ * with terminal escapes is saved with '_' and shown escaped; the folder
+ * after them is copied; each rename listed; a second run finds them all
+ * (no flip). */
+KTEST(shell_recover_onto_fat_keeps_names_that_differ_only_in_case_and_bad_names)
+{
+    struct block_device *disk = make_fat_disk("ktrcc", 40 * 2048);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(vfs_mkdir(CS), 0);
+    put(CS "/Notes.txt", 3000, 1);
+    put(CS "/notes.txt", 3000, 2);
+    KCHECK_EQ(vfs_mkdir(CS "/a:b"), 0);
+    put(CS "/a:b/in.txt", 100, 3);
+    put(CS "/a_b", 200, 4);
+    KCHECK_EQ(vfs_mkdir(CS "/backup."), 0);
+    put(CS "/backup./x", 300, 5);
+    put(CS "/" EVIL, 400, 6);
+    KCHECK_EQ(vfs_mkdir(CS "/zz"), 0);
+    put(CS "/zz/last.txt", 500, 7);
+
+    capture();
+    cmd_recover(CS " " DST);
+    KCHECK(said("Complete, with names changed: 7 files copied"));
+    KCHECK(strstr(said_text, "5 renamed") != NULL);
+    KCHECK(strchr(said_text, '\x1b') == NULL && strchr(said_text, '\x07') == NULL);
+    KCHECK(strstr(said_text, "esc\\x1b]0;evil\\x07.txt") != NULL);
+    KCHECK(same(CS "/Notes.txt", DST "/ktreccs/Notes.txt"));
+    KCHECK(same(CS "/notes.txt", DST "/ktreccs/notes (2).txt"));
+    KCHECK(same(CS "/a:b/in.txt", DST "/ktreccs/a_b/in.txt"));
+    KCHECK(same(CS "/a_b", DST "/ktreccs/a_b (2)"));
+    KCHECK(same(CS "/backup./x", DST "/ktreccs/backup_/x"));
+    KCHECK(same(CS "/" EVIL, DST "/ktreccs/esc_]0;evil_.txt"));
+    KCHECK(same(CS "/zz/last.txt", DST "/ktreccs/zz/last.txt"));
+    KCHECK(in_file(DST "/recover-report.txt", "renamed " CS "/notes.txt: now \"notes (2).txt\""));
+    KCHECK(in_file(DST "/recover-report.txt", "renamed " CS "/a:b: now \"a_b\""));
+    void *report;
+    size_t size;
+    if (vfs_read_whole(DST "/recover-report.txt", 64 * 1024, &report, &size) == 0) {
+        KCHECK(memchr(report, '\x1b', size) == NULL);
+        kfree(report);
+    }
+
+    /* Again: all there, the same names (never the other one in its place). */
+    capture();
+    cmd_recover(CS " " DST);
+    KCHECK(said("0 files copied and checked (0 B), 7 already there"));
+    KCHECK(same(CS "/Notes.txt", DST "/ktreccs/Notes.txt"));
+    KCHECK(same(CS "/notes.txt", DST "/ktreccs/notes (2).txt"));
+
+    const char *gone[] = { "/Notes.txt", "/notes.txt", "/a:b/in.txt", "/a_b", "/backup./x",
+                           "/" EVIL, "/zz/last.txt" };
+    char path[64];
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
+        ksnprintf(path, sizeof path, CS "%s", gone[i]);
+        vfs_unlink(path);
+    }
+    vfs_rmdir(CS "/a:b");
+    vfs_rmdir(CS "/backup.");
+    vfs_rmdir(CS "/zz");
+    vfs_rmdir(CS);
+    drop_disk(disk);
+}
+
+#define IN "/tmp/ktrecin"
+
+/* DEST inside SOURCE: passed by, never copied into itself; DEST being
+ * SOURCE: the copy's own folder passed by; a file copied onto itself:
+ * refused. */
+KTEST(shell_recover_dest_inside_source_is_passed_by)
+{
+    KCHECK_EQ(vfs_mkdir(IN), 0);
+    KCHECK_EQ(vfs_mkdir(IN "/out"), 0);
+    put(IN "/one", 1000, 1);
+    capture();
+    cmd_recover(IN " " IN "/out");
+    KCHECK(said("passed by " IN "/out: the destination itself"));
+    KCHECK(same(IN "/one", IN "/out/ktrecin/one"));
+    KCHECK(!exists(IN "/out/ktrecin/out"));
+    vfs_unlink(IN "/out/ktrecin/one");
+    vfs_rmdir(IN "/out/ktrecin");
+    vfs_rmdir(IN "/out");
+
+    capture();
+    cmd_recover(IN " " IN);
+    KCHECK(said("passed by " IN "/ktrecin: the destination itself"));
+    KCHECK(same(IN "/one", IN "/ktrecin/one"));
+    KCHECK(!exists(IN "/ktrecin/ktrecin"));
+    KCHECK(!exists(IN "/ktrecin/.recover-staging"));    /* its own folder: passed by */
+    KCHECK(!exists(IN "/.recover-staging"));
+
+    capture();
+    cmd_recover(IN "/one " IN);
+    KCHECK(said("would be copied onto itself"));
+
+    vfs_unlink(IN "/ktrecin/one");
+    vfs_unlink(IN "/one");
+    vfs_rmdir(IN "/ktrecin");
+    vfs_rmdir(IN);
+}
+
+#define VAULT "/ktrecvault"
+
+/* A disk with two partitions: p1 FAT32 (the source), p2 an encrypted
+ * volume with FAT32 inside (the destination). The encrypted volume is a
+ * device of its own, with no partition parent: it still counts as the
+ * disk under it. recover from p1 into it, from it onto p1, and image of
+ * the disk or of p1 into it: all refused, nothing written. */
+KTEST(shell_recover_and_image_refuse_an_encrypted_volume_on_the_source_disk)
+{
+    if (vault_present())
+        KCHECK_EQ(vault_test_forget(), 0);
+    vault_test_ignore_volumes(true);
+    const uint64_t sectors = 96 * 2048;
+    struct block_device *disk = ramdisk_create("ktrcx", sectors);
+    struct ptable *t = kzalloc(sizeof *t);
+    KCHECK(disk != NULL && t != NULL);
+    if (disk == NULL || t == NULL) {
+        kfree(t);
+        vault_test_ignore_volumes(false);
+        return;
+    }
+    disk->ejected = true;
+    KCHECK_EQ(block_register(disk), 0);
+    uint32_t n;
+    char what[128];
+    KCHECK_EQ(ptable_new(t, sectors, PT_MBR), 0);
+    KCHECK_EQ(ptable_add(t, 2048, 40 * 2048, 0x0C, NULL, NULL, &n), 0);
+    KCHECK_EQ(ptable_add(t, 44 * 2048, 50 * 2048, 0x83, NULL, NULL, &n), 0);
+    KCHECK_EQ(ptable_write(disk, t, what, sizeof what), 0);
+    kfree(t);
+    KCHECK_EQ(block_scan_partitions(disk), 2);
+    struct block_device *p1 = block_get("ktrcxp1"), *p2 = block_get("ktrcxp2");
+    KCHECK(p1 != NULL && p2 != NULL);
+    struct crypt_volume *v = NULL;
+    char where[FILE_PATH_MAX];
+    if (p1 != NULL && p2 != NULL) {
+        p1->ejected = p2->ejected = true;
+        KCHECK_EQ(fat_format(p1, "KTRSRC"), 0);
+        KCHECK_EQ(storage_mount_named_at("ktrcxp1", SRCVOL, where), 0);
+        KCHECK_EQ(crypt_create(p2, "root", "pw", CRYPT_MIN_ITERATIONS, "ktrcv0", &v), 0);
+    }
+    if (v != NULL) {
+        KCHECK_EQ(fat_format(crypt_device(v), "KTVAULT"), 0);
+        KCHECK_EQ(storage_mount(crypt_device(v), VAULT, NULL), 0);
+    }
+    put(SRCVOL "/photo.jpg", 9000, 1);
+    put(VAULT "/diary.txt", 900, 2);
+
+    capture();
+    cmd_recover(SRCVOL " " VAULT);
+    KCHECK(said("are both on the disk ktrcx: a disk being rescued is never written"));
+    KCHECK(!exists(VAULT "/ktrecsrc"));
+    capture();
+    cmd_recover(VAULT "/diary.txt " SRCVOL);
+    KCHECK(said("are both on the disk ktrcx"));
+    KCHECK(!exists(SRCVOL "/diary.txt"));
+    capture();
+    cmd_image("ktrcx " VAULT "/disk.img");
+    KCHECK(said("the disk being copied: a disk being rescued is never written"));
+    KCHECK(!exists(VAULT "/disk.img"));
+    cmd_image("ktrcxp1 " VAULT "/p1.img");
+    KCHECK(!exists(VAULT "/p1.img"));
+    KCHECK(!exists(VAULT "/p1.img.map"));
+
+    vfs_unlink(SRCVOL "/photo.jpg");
+    vfs_unlink(VAULT "/diary.txt");
+    storage_unmount(VAULT);
+    vfs_rmdir(VAULT);
+    if (v != NULL)
+        KCHECK_EQ(crypt_close(v), 0);
+    storage_unmount(SRCVOL);
+    vfs_rmdir(SRCVOL);
+    block_put(p1);
+    block_put(p2);
+    block_unregister(disk);
+    ramdisk_destroy(disk);
+    vault_test_ignore_volumes(false);
 }

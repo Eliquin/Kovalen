@@ -1330,6 +1330,19 @@ bool block_waiting(const struct block_device *dev)
     return false;
 }
 
+struct block_device *block_physical_disk(struct block_device *dev)
+{
+    /* The same walk as block_waiting's (a few levels at most; the bound
+     * only guards against a cycle a bug would make). */
+    struct block_device *disk = NULL;
+    for (int depth = 0; dev != NULL && depth < 8; depth++) {
+        disk = dev->parent != NULL ? dev->parent : dev;
+        dev = disk->below;
+    }
+    KASSERT(dev == NULL);
+    return disk;
+}
+
 /* block_sync, or with `background` (block_sync_background) the same but
  * passing by the disks that are away (block_waiting). */
 static int sync_disks(struct block_device *dev, bool background)
