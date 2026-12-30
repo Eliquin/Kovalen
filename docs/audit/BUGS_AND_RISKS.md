@@ -611,7 +611,7 @@ are dropped.
 | AHCI has no gone/dead state: a removed disk costs ~25 s per request, for ever, and slows shutdown | storage 3 (medium) | confirmed by reading | K1051 |
 | The NMI watchdog's reset calls only acpi_reset, which does nothing without a FADT reset port | concurrency 3 (low) | confirmed | K1052 |
 | The GPE storm switch-off (AcpiSetGpe DISABLE) is undone by ACPICA's conditional enable after the next method | platform 2 (medium) | confirmed (EnableMask stays) | K1054 |
-| Every display-class device stays in IOMMU pass-through, the driverless NVIDIA GPU too | platform 3 (medium) | confirmed | K1055 |
+| Every display-class device stays in IOMMU pass-through, the driverless NVIDIA GPU too | platform 3 (medium) | confirmed; on the Legion too (Helium-851: "1 display device(s) keep reaching all memory" counts only translating units, so it is the NVIDIA 01:00.0) | K1055 |
 | AML port I/O reaches 0xCF8-0xCFF and 0x70-0x71 without config_lock/cmos_lock (ACPICA's own list applies only for _OSI Windows XP) | platform 4 (medium) | confirmed; the Legion's tables decide the real impact | K1056 |
 | PCI RTL8169/8110 rings may be placed above 4 GiB without 64-bit DMA | net-audio 2 (medium) | confirmed in code (not the Legion's 8168H) | K1057 |
 | iwl has no stalled-TX watchdog; iwl_txq_reclaim accepts any ssn | net-audio 1 (medium), 3 (low) | confirmed | K1058 |
