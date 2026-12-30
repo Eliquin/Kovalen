@@ -604,7 +604,7 @@ In short:
   scrollback, battery, Rust and C# checks, no-AML 338/338, C# 20/20, early
   fault (owner's rule: rerun what failed or didn't run). Not on the Legion
   yet. Kovalen-apps needs a rebuild (ABI minor 5). Open: K1069-K1079; the
-  Wi-Fi first retry is after 1 s (owner may want all five 3 minutes apart).
+  Wi-Fi's first retry after 1 s kept (owner).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/
