@@ -168,18 +168,20 @@ COMMAND_PROGRAMS := $(basename $(notdir $(wildcard user/commands/*.c)))
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslnet muslevents muslcrash muslterm muslbench \
                  libctest lua \
                  muslstack muslstack256 muslstackhuge \
-                 minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua
+                 minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua \
+                 kcalc
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell), the benchmarks to
 # measure there (K248; muslframes: how fast whole frames reach the screen,
 # for video), muslwindow, the window-and-sound demo of the bridge, and
-# kui-lua, the runner of apps written in Lua (TK6).
+# kui-lua, the runner of apps written in Lua (TK6), and KCalculator, the
+# scientific calculator (docs/KCALCULATOR.md; LibBF inside).
 # The Video Player is not here: it is an app of its own repository,
 # Kovalen-apps, built against `make app-sdk` (user/musl/sdk.mk) and
 # installed as video.kapp, with FFmpeg's and dav1d's notices inside. So
 # avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
 # stick carries no FFmpeg, and video --bench measures decoding there.
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua kcalc
 # Rust programs (docs/RUST.md, Rust step 1; user/rust/rust.mk): Rust's
 # stock x86_64-unknown-linux-musl standard library linked against
 # Kovalen's musl. Test programs, and the only programs NOT in PROGRAMS:
@@ -1608,6 +1610,9 @@ test-plain test-iommu test-one: build/kapps/.made \
 include tools/fuzz/net/fuzz.mk
 # --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
 include user/musl/musl.mk
+# KCalculator's engine fuzzer needs LibBF's rules from musl.mk; adds
+# fuzz-kcalc-quick.
+include tools/fuzz/kcalc/fuzz.mk
 # --- Rust programs on Kovalen's musl (docs/RUST.md) -------------------------
 include user/rust/rust.mk
 test: rust-check-test
@@ -1676,6 +1681,53 @@ contacts-host-test: build/host/contacts_test $(FONTS)
 	    res/themes/light.theme build/host/contacts-tmp --out build/golden
 host-tests: contacts-host-test
 
+# KCalculator (user/musl/kcalc, docs/KCALCULATOR.md) on the build machine
+# with the sanitizers: its engine's own checks (tests/host/
+# kcalc_engine_test.c: known values, precedence, domains, complex
+# branches, formats, CODATA constants) and its self-test with the window
+# headless (tests/host/kcalc_test.c), the pictures' hashes the same as on
+# Kovalen. LibBF is built with AddressSanitizer only: its own code is not
+# ours to change, and UBSan stops at its memcpy of zero bytes from NULL.
+KCALC_HOST_ENGINE := $(addprefix user/musl/kcalc/,kcmath.c expr.c eval.c calculus.c numfmt.c consts.c sci.c)
+KCALC_HOST_UI     := $(addprefix user/musl/kcalc/,look.c basic.c sciview.c app.c selftest.c) \
+                     user/programs/calc/engine.c user/programs/calc/number.c \
+                     user/programs/calc/display_font.c
+build/host/kcalc-libbf.o build/host/kcalc-cutils.o: build/host/kcalc-%.o: $(LIBBF_DIR)/.unpacked
+	@mkdir -p $(dir $@)
+	@gcc -std=gnu11 -O1 -g -w -fsanitize=address -c $(LIBBF_DIR)/$*.c -o $@
+build/host/kcalc-font.o: user/musl/kcalc/kcalc_font.c user/musl/kcalc/kcalc_font.h
+	@mkdir -p $(dir $@)
+	@gcc -std=gnu11 -O1 -Wall -Wextra -Werror -Isrc -Iuser/include -Iuser -c $< -o $@
+build/host/kcalc_engine_test: tests/host/kcalc_engine_test.c $(KCALC_HOST_ENGINE) \
+                              $(wildcard user/musl/kcalc/*.h) build/host/kcalc-libbf.o \
+                              build/host/kcalc-cutils.o GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -I$(LIBBF_DIR) -Iuser/musl/kcalc \
+	    tests/host/kcalc_engine_test.c $(KCALC_HOST_ENGINE) build/host/kcalc-libbf.o \
+	    build/host/kcalc-cutils.o -lm -o $@
+build/host/kcalc_test: tests/host/kcalc_test.c tests/host/kcalc_host_shim.c $(KCALC_HOST_ENGINE) \
+                       $(KCALC_HOST_UI) $(wildcard user/musl/kcalc/*.h user/programs/calc/*.h) \
+                       build/host/kcalc-libbf.o build/host/kcalc-cutils.o build/host/kcalc-font.o \
+                       $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                       $(wildcard user/kui/*.h) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -DKOVALEN_MUSL -Isrc -Iuser/include -Iuser \
+	    -I$(LIBBF_DIR) tests/host/kcalc_test.c tests/host/kcalc_host_shim.c \
+	    $(KCALC_HOST_ENGINE) $(KCALC_HOST_UI) build/host/kcalc-font.o \
+	    build/host/kcalc-libbf.o build/host/kcalc-cutils.o \
+	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) -lm -pthread -o $@
+.PHONY: kcalc-host-test
+kcalc-host-test: build/host/kcalc_engine_test build/host/kcalc_test $(FONTS)
+	@printf '==> host check: '; build/host/kcalc_engine_test
+	@mkdir -p build/golden
+	@printf '==> host check: '; build/host/kcalc_test res/fonts/fonts.kfp \
+	    res/themes/light.theme --out build/golden
+host-tests: kcalc-host-test
+
 .PHONY: kuilua-host-test
 kuilua-host-test: build/host/kuilua_test $(FONTS)
 	@mkdir -p build/golden
@@ -1706,7 +1758,7 @@ test: fuzz-tls-quick
 # downloads and the licence files kept in the tree. Never committed.
 LICENSE_INPUTS := tools/make_licenses.sh $(wildcard tools/fetch_*.sh) GNUmakefile \
                   $(MUSL_TARBALL) $(LUA_TARBALL) $(ZLIB_TARBALL) $(SQLITE_TARBALL) \
-                  $(MBEDTLS_TARBALL) $(CACERTS_FILE) \
+                  $(MBEDTLS_TARBALL) $(CACERTS_FILE) $(LIBBF_TARBALL) \
                   $(SHIM_DIR)/copyright src/drivers/acpica/LICENSE.BSD-3-Clause src/lib/lz4/LICENSE.BSD-2-Clause \
                   user/lib/kondensar/miniz/LICENSE fonts/LICENSE-Inter.txt \
                   fonts/LICENSE-JetBrainsMono.txt build/firmware.list \

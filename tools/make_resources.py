@@ -462,6 +462,31 @@ def calculator(path):
     finish(img, path)
 
 
+def kcalculator(path):
+    """KCalculator: the Calculator's dark body with a function row (an
+    accent SHIFT key and keys marked by small superscript dots) over the
+    keys, and an "=" in the accent colour."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(8), s(4), s(40), s(44)], radius=s(4), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (70, 78, 98, 255),
+                                                 (34, 38, 50, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([s(11), s(7), s(37), s(14)], radius=s(1.5), fill=(215, 240, 225, 255))
+    d.line([s(24), s(10.5), s(34), s(10.5)], fill=(40, 60, 50, 255), width=SS * 2)
+    for col in range(4):                                     # the scientific row
+        x = 11 + col * 6.8
+        fill = (45, 125, 210, 255) if col == 0 else (120, 128, 146, 255)
+        d.rounded_rectangle([s(x), s(17), s(x + 5.4), s(20.5)], radius=s(0.8), fill=fill)
+    for row in range(3):
+        for col in range(4):
+            x, y = 11 + col * 6.8, 23 + row * 6.8
+            last = col == 3 and row == 2
+            fill = (45, 125, 210, 255) if last else (205, 210, 222, 255)
+            d.rounded_rectangle([s(x), s(y), s(x + 5.4), s(y + 5)], radius=s(1), fill=fill)
+    finish(img, path)
+
+
 def terminal(path):
     """Terminal: a black console window with a prompt and a cursor."""
     img = canvas()
@@ -767,6 +792,7 @@ def main():
     magnifier(f"{out}/magnifier.bmp")
     snip_icon(f"{out}/snip.bmp")
     calculator(f"{out}/calc.bmp")
+    kcalculator(f"{out}/kcalc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")
     calendar(f"{out}/calendar.bmp")
