@@ -21,6 +21,9 @@
  *   agent_network_needs_a_grant_or_a_rule
  *   agent_calls_outside_its_lot_are_refused
  *   agent_pause_resume_and_stop
+ *   agent_pause_holds_against_sched_resume          audit 8, K980
+ *   agent_removed_ends_a_program_started_during_its_stop   K982
+ *   agent_grant_added_while_the_expiry_thread_looks_still_ends  K981
  *   agent_console_input_and_mode_are_refused        G8b: the console is
  *                                                   the person's
  *   agent_stop_key_pauses_every_agent               G8b: Ctrl+Alt+Pause
@@ -48,6 +51,7 @@
 #include "net/netaccess.h"
 #include "abi/socket.h"
 #include "sched/thread.h"
+#include "sync/mutex.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -55,6 +59,7 @@
 #include "lib/errno.h"
 #include "abi/syscall.h"
 #include "abi/clipboard.h"
+#include "abi/pipe.h"
 #include "abi/hwinfo.h"
 #include "abi/input.h"
 #include "input/input.h"
@@ -887,6 +892,309 @@ KTEST(agent_pause_resume_and_stop)
     teardown();
 }
 
+/* Audit 8 (K980): the agent's pause is a hold of its own. SCHED_RESUME
+ * (process_set_suspended(p, false), which any program of the same agent
+ * or account may ask for) cleared it before: two programs of a paused
+ * agent resumed each other and kept running while it read PAUSED. Only
+ * the agent's resume lifts it. */
+KTEST(agent_pause_holds_against_sched_resume)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-hold", f.uid, UID_ROOT, &id), 0);
+    const char *argv[] = { "spin" };                    /* burns the CPU */
+    struct process *one = NULL;
+    KCHECK_EQ(process_spawn_agent("spin", argv, 1, NULL, "/", SPAWN_HOLD, &f.owner, NULL, NULL,
+                                  NULL, id, &one), 0);
+    bool ok = one != NULL;
+    if (ok) {
+        KCHECK_EQ(agent_set_paused(id, true, UID_ROOT), 0);
+        thread_sleep_ms(50);                            /* held by now */
+        /* What SYS_SCHED's SCHED_RESUME does for a sibling. */
+        KCHECK_EQ(process_set_suspended(one, false), 0);
+        KCHECK(process_is_suspended(one));
+        uint64_t before = process_cpu_time_ns(one);
+        thread_sleep_ms(300);
+        uint64_t used = process_cpu_time_ns(one) - before;
+        KCHECK(used < 20ull * 1000 * 1000);             /* it did not run */
+        /* A suspend and resume of its own do not lift it either. */
+        KCHECK_EQ(process_set_suspended(one, true), 0);
+        KCHECK_EQ(process_set_suspended(one, false), 0);
+        KCHECK(process_is_suspended(one));
+        /* The person's resume does. */
+        KCHECK_EQ(agent_set_paused(id, false, UID_ROOT), 0);
+        KCHECK(!process_is_suspended(one));
+        /* A pause's walk that comes late (the agent stopped and started
+         * again meanwhile) holds nothing once it isn't paused. */
+        KCHECK_EQ(process_set_agent_held(one, true), -EALREADY);
+        KCHECK(!process_is_suspended(one));
+        before = process_cpu_time_ns(one);
+        thread_sleep_ms(300);
+        KCHECK(process_cpu_time_ns(one) - before > 20ull * 1000 * 1000);
+    }
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    if (one != NULL) {
+        process_put(one);
+        KCHECK_EQ(finish(one, 5000), EXIT_KILLED);
+    }
+    teardown();
+}
+
+/* Audit 8 (K982): a program its owner started between agent_remove's
+ * stop and its removal (AGENT_SPAWN makes a stopped agent active again)
+ * is ended too; before, it ran on under an agent id nobody could see. */
+static struct cred      remove_hook_owner;
+static struct process  *remove_hook_child;
+static int              remove_hook_err;
+
+static void remove_hook(uint32_t id)
+{
+    const char *argv[] = { "spin", "sleep" };
+    agent_may_run_again(id);                    /* AGENT_SPAWN's first step */
+    remove_hook_err = process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD,
+                                          &remove_hook_owner, NULL, NULL, NULL, id,
+                                          &remove_hook_child);
+}
+
+KTEST(agent_removed_ends_a_program_started_during_its_stop)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-orphan", f.uid, UID_ROOT, &id), 0);
+    remove_hook_owner = f.owner;
+    remove_hook_child = NULL;
+    remove_hook_err = -1;
+    agents_test_remove_hook(remove_hook);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    agents_test_remove_hook(NULL);
+    KCHECK_EQ(remove_hook_err, 0);
+    if (remove_hook_child != NULL) {
+        struct process *child = remove_hook_child;
+        process_put(child);
+        KCHECK_EQ(finish(child, 3000), EXIT_KILLED);
+    }
+    teardown();
+}
+
+/* Audit 8 (K981; the same fix as the review of K938 above, which covers
+ * the idle wait): here the thread already waits for an end an hour away,
+ * and a 1 s grant added between its look and its wait must still end. */
+static uint32_t expiry_hook_agent;
+static int64_t  expiry_hook_grant;
+static bool     expiry_hook_armed;
+
+static void expiry_hook(void)
+{
+    if (__atomic_exchange_n(&expiry_hook_armed, false, __ATOMIC_ACQ_REL))
+        expiry_hook_grant = grant_text(expiry_hook_agent, "read " IN " for 1s");
+}
+
+KTEST(agent_grant_added_while_the_expiry_thread_looks_still_ends)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-kick", f.uid, UID_ROOT, &id), 0);
+    expiry_hook_agent = id;
+    expiry_hook_grant = 0;
+    __atomic_store_n(&expiry_hook_armed, true, __ATOMIC_RELEASE);
+    agents_set_expiry_gap_hook_for_tests(expiry_hook);
+    int64_t far = grant_text(id, "write " OUT " for 1h");   /* kicks the thread */
+    KCHECK(far > 0);
+    for (int i = 0; i < 100 && expiry_hook_grant == 0; i++)
+        thread_sleep_ms(10);
+    agents_set_expiry_gap_hook_for_tests(NULL);
+    KCHECK(expiry_hook_grant > 0);
+    struct agent_info info;
+    for (int i = 0; i < 60 && agent_info_get(id, &info) == 0 && info.grants > 1; i++)
+        thread_sleep_ms(50);
+    KCHECK_EQ(info.grants, 1u);                 /* the 1 s grant went, the 1 h one stays */
+    KCHECK(has_record(id, AGENT_RECORD_EXPIRED, 0));
+    if (far > 0)
+        KCHECK_EQ(agent_revoke(id, (uint32_t)far, UID_ROOT), 0);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* Audit 8 (K989): the "lost" notices at the start of a log batch are
+ * held to the room given. ksnprintf answers the length it wanted, and the
+ * writers checked only for 96 (agents) or 80 (events) bytes of room: with
+ * a long agent name the count passed `size`, and the next `size - used`
+ * wrapped round. */
+KTEST(log_batch_lost_notices_stay_within_their_room)
+{
+    char out[128];
+    const char *longest = "abcdefghijklmnopqrstuvwxyz01234";   /* AGENT_NAME_MAX - 1 */
+    memset(out, 'x', sizeof out);
+    size_t n = agents_test_lost_notice(out, 97, 123456789, longest);
+    KCHECK(n < 97);
+    KCHECK_EQ(out[n - 1], '\n');
+    KCHECK_EQ(out[127], 'x');
+    n = agents_test_lost_notice(out, sizeof out, 3, "a");
+    KCHECK(n < sizeof out && out[n - 1] == '\n' && out[0] == '(');
+    n = security_events_test_lost_notice(out, 81, 18446744073709551615ull, "report(s)");
+    KCHECK(n < 81);
+    KCHECK_EQ(out[n - 1], '\n');
+}
+
+/* Audit 8 (K990): a standard handle taken for a new program of an agent
+ * just before a revocation closed it everywhere else (the closing walked
+ * the agent's programs before the child's table had it) is judged again
+ * before the child starts: here the grant goes between the take and the
+ * install. */
+static uint32_t std_hook_agent;
+static uint32_t std_hook_grant;
+static int      std_hook_result = 1;
+
+static void std_hook(void)
+{
+    std_hook_result = agent_revoke(std_hook_agent, std_hook_grant, UID_ROOT);
+}
+
+KTEST(agent_start_handles_taken_back_by_a_revocation_meanwhile)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-stdrev", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "write " OUT);
+    KCHECK(g > 0);
+    struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    struct vfs_file *file = NULL;
+    int opened = vfs_open(OUT "/x", FILE_WRITE, &file);
+    cred_set_current(saved);
+    KCHECK_EQ(opened, 0);
+    if (opened == 0 && g > 0) {
+        struct spawn_std std;
+        memset(&std, 0, sizeof std);
+        std.object[STD_OUTPUT] = &file->object;
+        std.rights[STD_OUTPUT] = RIGHT_WRITE;
+        std.counted = true;
+        std.agent = id;
+        std.revocations = agent_revocations(id);   /* read before the take */
+        std_hook_agent = id;
+        std_hook_grant = (uint32_t)g;
+        std_hook_result = 1;
+        process_test_std_hook(std_hook);
+        const char *argv[] = { "spin", "sleep" };
+        struct process *child = NULL;
+        KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, &std,
+                                      NULL, NULL, id, &child), 0);
+        process_test_std_hook(NULL);
+        KCHECK_EQ(std_hook_result, 0);
+        if (child != NULL) {
+            struct kobject *o = NULL;
+            uint32_t rights = 0;
+            int had = handle_get(&child->handles, STD_OUTPUT, KOBJECT_ANY, 0, &o, &rights);
+            if (had >= 0)
+                kobject_put(o);
+            agent_remove(id, UID_ROOT);         /* (ends it whatever is checked) */
+            process_put(child);
+            finish(child, 5000);
+            KCHECK(had < 0);                    /* not handed on */
+        }
+        vfs_close(file);
+    }
+    agent_remove(id, UID_ROOT);
+    teardown();
+}
+
+/* Audit 8 (K991): the pause never waits on a lock the agent can hold.
+ * A revocation's closing waits for each agent program's agent_map_lock
+ * (held by the agent across a file map or a receive that can fault on a
+ * slow disk) with control_mutex held; the pause and the stop key took
+ * control_mutex too, so they waited on the agent they were to stop. Here
+ * this thread holds the program's agent_map_lock as such an agent would. */
+struct stall {
+    uint32_t id, grant;
+    int      result;
+    bool     done;
+};
+
+static int stall_revoke(void *argument)
+{
+    struct stall *s = argument;
+    s->result = agent_revoke(s->id, s->grant, UID_ROOT);
+    __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int stall_pause(void *argument)
+{
+    struct stall *s = argument;
+    s->result = agent_set_paused(s->id, true, UID_ROOT);
+    __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int stall_stop(void *argument)
+{
+    struct stall *s = argument;
+    s->result = (int)agent_stop(s->id, UID_ROOT);
+    __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static bool done_within(struct stall *s, uint64_t ms)
+{
+    for (uint64_t i = 0; i < ms / 10 && !__atomic_load_n(&s->done, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(10);
+    return __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
+}
+
+KTEST(agent_pause_never_waits_on_a_lock_the_agent_holds)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-stall", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "read " IN);
+    KCHECK(g > 0);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *one = NULL;
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, NULL, NULL,
+                                  NULL, id, &one), 0);
+    if (one != NULL && g > 0) {
+        struct stall revoke = { id, (uint32_t)g, 1, false }, pause = { id, 0, 1, false };
+        struct stall stop = { id, 0, -1, false };
+        mutex_lock(&one->agent_map_lock);          /* the agent, in a slow file map */
+        struct thread *r = thread_create("kt-stall-revoke", stall_revoke, &revoke);
+        struct thread *p = NULL, *s = NULL;
+        bool paused = false, held = false, stopped = false;
+        if (r != NULL) {
+            thread_sleep_ms(200);                   /* the closing waits on the lock */
+            p = thread_create("kt-stall-pause", stall_pause, &pause);
+            paused = p != NULL && done_within(&pause, 3000);
+            held = process_is_suspended(one);
+            /* The stop neither (audit 8 review: it took control_mutex). */
+            s = thread_create("kt-stall-stop", stall_stop, &stop);
+            stopped = s != NULL && done_within(&stop, 3000);
+        }
+        mutex_unlock(&one->agent_map_lock);
+        if (s != NULL)
+            thread_join(s);
+        if (r != NULL)
+            thread_join(r);
+        if (p != NULL)
+            thread_join(p);
+        KCHECK(r != NULL && p != NULL);
+        KCHECK(paused);                             /* while the revocation still waited */
+        KCHECK_EQ(pause.result, 0);
+        KCHECK(held);
+        KCHECK(stopped);
+        KCHECK_EQ(stop.result, 1);                  /* its one program */
+        KCHECK_EQ(revoke.result, 0);
+    }
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    if (one != NULL) {
+        process_put(one);
+        KCHECK_EQ(finish(one, 5000), EXIT_KILLED);
+    }
+    teardown();
+}
+
 /* ------------------------------------------------- asking the person -- */
 
 static int64_t ask_as(const struct fixture *f, uint32_t id, const char *grant, const char *why)
@@ -966,6 +1274,10 @@ KTEST(agent_asks_and_only_its_person_answers)
     KCHECK_EQ(ask_as(&f, id, "read " IN, "two\nlines"), -EINVAL);
     KCHECK_EQ(ask_as(&f, id, "read " IN, "fine \xE2\x80\xAE txet"), -EINVAL);  /* U+202E */
     KCHECK_EQ(ask_as(&f, id, "read " IN, "fine \xE2\x81\xA7 too"), -EINVAL);   /* U+2067 */
+    /* K988: the folder asked for is shown too - the same rule. */
+    KCHECK_EQ(ask_as(&f, id, "read " IN "\xE2\x80\x8B", "reading"), -EINVAL);   /* U+200B */
+    KCHECK_EQ(ask_as(&f, id, "read " ROOT_DIR "/\xE2\x80\xAEni", "reading"), -EINVAL);
+    KCHECK_EQ(ask_as(&f, id, "read " IN "\xC0\xAF", "reading"), -EINVAL);  /* overlong '/' */
     KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), -EACCES);
 
     int64_t qid = ask_as(&f, id, "read " IN, "to sum the numbers in the input");

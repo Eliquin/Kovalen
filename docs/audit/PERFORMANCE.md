@@ -130,3 +130,23 @@ copied row of a present (cheap next to a row's copy) and a fault-in round
 only for pages not in RAM; K971 one short-table lookup under its own lock
 per message sent and freed by a person's program (64 entries at most);
 K965/K973 change nothing on hot paths.
+
+## 8. src/security, src/session (30 December 2026)
+
+Estimates from reading the code (the maturity and concurrency reviews);
+nothing measured in this round, and no benchmark exists for these paths
+yet (K999 lists the ones to add first: agent_file_check per open, login
+time to desktop, app start's verdict, a store write on a slow stick).
+
+| ID | Cost | When paid | Fix |
+| --- | --- | --- | --- |
+| P8-1 | agent_file_check and net_granted take the global irq-off agents_lock twice and write shared counters | every open and connect of an agent's program | per-agent read-mostly tables, per-CPU counters (K999) |
+| P8-2 | work_lock across the first login's 600k-round PBKDF2 and the mount, then accountk's own KDF | each login and unlock | narrower lock, one KDF (K999) |
+| P8-3 | each app start re-hashes every file of the app under apps_mutex; verdicts lost at logout | app starts | signed persisted verdicts, tree stamps (K999) |
+| P8-4 | the store: one request at a time, whole-file rewrite and fsync per change | settings and grants on slow sticks | an append log, batching (K999) |
+| P8-5 | the secure screen thread wakes 5 times a second | always (battery) | wait on the screen's end (K999) |
+
+The audit's own changes: K991 one more mutex per pause; K990 one count read
+and, only when a revocation happened during a start, a grant check per
+standard handle; K992 one rename per deleted home; K981 one counter under
+expiry_lock per kick. None is on a hot path.

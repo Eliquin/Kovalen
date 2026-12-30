@@ -68,6 +68,9 @@ character a person can't see as written: controls, line separators,
 characters that show nothing (zero widths, soft hyphen, fillers,
 variation selectors, tags, invisible operators, the BOM), the marks that
 turn text around, and the noncharacters (`agent_reason_ok`, abi/agent.h).
+The folder of a folder grant it asks for is held to the same rule
+(`agent_shown_text_ok`, K988), so the folder the person is asked about is
+the one they read.
 
 **Its programs start no higher than NORMAL (K859)**, even when a service
 running higher starts one for it, and an agent's "lower only" priority
@@ -619,8 +622,13 @@ A program can ask whether it runs as an agent (`AGENT_SELF`, `agents
 self`) and read its own grants and records: an agent can explain to its
 person what it was refused, and why, instead of guessing.
 
-**Pause** holds every program of the agent (as `SCHED_SUSPEND`), and any
-it starts meanwhile starts held; **resume** lets them go on.
+**Pause** holds every program of the agent, and any it starts meanwhile
+starts held; **resume** lets them go on. The hold is the kernel's own
+(K980), apart from `SCHED_SUSPEND`'s: a `SCHED_RESUME` from the agent's
+programs (or anyone's) does not lift it, only the agent's resume does.
+Pause and resume take a lock of their own (K991), never one an agent's
+program can hold, so a stalled disk under the agent can't delay the
+person's brake.
 
 **Ctrl+Alt+Pause pauses every agent at once (G8b)**, from the keyboard,
 whatever has the screen: the input hub catches the chord in the

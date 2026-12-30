@@ -450,12 +450,16 @@ static inline bool agent_reason_hidden(uint32_t c)
  * F0 82 80 AE would hide a newline or a U+202E -, no surrogates, nothing
  * past U+10FFFF, no stray or missing continuation bytes), and no code
  * point agent_reason_hidden names: it is shown to a person and written
- * to a log, so it must read as it is (K889, and its review). */
-static inline bool agent_reason_ok(const char *reason)
+ * to a log, so it must read as it is (K889, and its review).
+ * agent_shown_text_ok is the same rule for any text of up to `max` bytes:
+ * AGENT_ASK holds the folder it asks for to it too (audit 8, K988), so
+ * the path the person is asked to allow reads as it is - no zero-width
+ * or direction marks. */
+static inline bool agent_shown_text_ok(const char *text, size_t max)
 {
-    const unsigned char *u = (const unsigned char *)reason;
+    const unsigned char *u = (const unsigned char *)text;
     size_t n = 0;
-    while (n < AGENT_REASON_MAX && u[n] != '\0') {
+    while (n < max && u[n] != '\0') {
         unsigned char b = u[n];
         uint32_t c;
         size_t length;
@@ -484,7 +488,7 @@ static inline bool agent_reason_ok(const char *reason)
             return false;                               /* a stray continuation, F5-FF */
         }
         for (size_t k = 1; k < length; k++) {
-            if (n + k >= AGENT_REASON_MAX)
+            if (n + k >= max)
                 return false;
             unsigned char t = u[n + k];                 /* '\0' fails the range too */
             if (t < (k == 1 ? low : 0x80) || t > (k == 1 ? high : 0xBF))
@@ -495,7 +499,12 @@ static inline bool agent_reason_ok(const char *reason)
             return false;
         n += length;
     }
-    return n > 0 && n < AGENT_REASON_MAX;
+    return n > 0 && n < max;
+}
+
+static inline bool agent_reason_ok(const char *reason)
+{
+    return agent_shown_text_ok(reason, AGENT_REASON_MAX);
 }
 
 /* ---- names and grants as text (the `agents` program, the fuzzer) --------- */

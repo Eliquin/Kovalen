@@ -654,9 +654,36 @@ bool process_std_inheritable(const struct process *p, int slot, const struct kob
     return true;
 }
 
+static void (*std_test_hook)(void);     /* tests (K990): after the take, before the install */
+
+void process_test_std_hook(void (*hook)(void))
+{
+    __atomic_store_n(&std_test_hook, hook, __ATOMIC_RELEASE);
+}
+
 static void install_std_handles(struct process *p, struct process *parent,
                                 const struct spawn_std *std)
 {
+    /* An agent's program (K990): how many of its grants were taken back
+     * before the objects were taken from the parent's table (or the
+     * caller's, pipe_spawn_std_get). A revocation's closing walks the
+     * agent's programs; one that ran between the take and this install
+     * closed the parent's copy and found this table still empty. Judged
+     * again below, before the first instruction. */
+    uint32_t agent = p->cred.agent;
+    bool counted = std == NULL || (std->counted && std->agent == agent);
+    uint64_t before = agent == 0 ? 0
+                    : std == NULL ? agent_revocations(agent)
+                    : std->revocations;
+    /* The judging and the install under the child's agent_map_lock, which
+     * a revocation's closing takes to scan its table (agents.c close_in):
+     * it either ran before (its count is seen) or sees the handle. */
+    if (agent != 0) {
+        void (*hook)(void) = __atomic_exchange_n(&std_test_hook, NULL, __ATOMIC_ACQ_REL);
+        if (hook != NULL)
+            hook();
+        mutex_lock(&p->agent_map_lock);
+    }
     for (int i = 0; i < 3; i++) {
         struct kobject *object = NULL;
         uint32_t rights = 0;
@@ -676,12 +703,19 @@ static void install_std_handles(struct process *p, struct process *parent,
         }
         if (object == NULL)
             continue;
+        if (agent != 0 && agent_inherited_handle_check(agent, counted, before, object,
+                                                       rights) < 0) {
+            kobject_put(object);        /* its grant went as it started (recorded) */
+            continue;
+        }
         int h = handle_install_at(&p->handles, i, object, rights);
         KASSERT(h == i);
         p->std_redirected |= (uint8_t)(1u << i);
         p->std_installed[i] = object;
         kobject_put(object);
     }
+    if (agent != 0)
+        mutex_unlock(&p->agent_map_lock);
 }
 
 int process_spawn_with(const char *program, const char *const *argv, size_t argc,
@@ -982,7 +1016,7 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
      * under this lock (security/agents.c): either this one is in the list
      * by then, or it sees the new state. */
     else if (cred.agent != 0 && (err = agent_spawn_check(&cred)) == 0 && agent_paused(cred.agent))
-        p->suspended = true;
+        p->agent_held = true;           /* K980: not undone by SCHED_RESUME */
     if (err < 0) {
         spin_unlock_irqrestore(&process_lock, flags);
         thread_discard_prepared(t);     /* drops its reference to p */
@@ -1746,6 +1780,7 @@ void process_return_to_user_check(struct interrupt_frame *frame)
     if (p == NULL)
         return;
     if (!t->stop_requested && !__atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&p->agent_held, __ATOMIC_ACQUIRE) &&
         !(t->signal_pending && frame != NULL) && !rgroup_throttled(p->rgroup))
         return;
     /* Both cases may sleep. The interrupt-return path calls us with
@@ -1755,9 +1790,10 @@ void process_return_to_user_check(struct interrupt_frame *frame)
     interrupts_enable();
     if (!t->stop_requested) {
         /* Suspended (SCHED_SUSPEND): wait for SCHED_RESUME - or a kill,
-         * which interrupts this wait. */
+         * which interrupts this wait. Held by its agent's pause: wait for
+         * the agent's resume, which only the person gives (K980). */
         uint64_t flags = spin_lock_irqsave(&process_lock);
-        while (p->suspended && !t->stop_requested)
+        while ((p->suspended || p->agent_held) && !t->stop_requested)
             wait_queue_wait_killable(&p->resume_waiters, &process_lock, WAIT_FOREVER);
         spin_unlock_irqrestore(&process_lock, flags);
     }
@@ -2024,10 +2060,37 @@ int process_set_suspended(struct process *p, bool suspended)
     return result;
 }
 
+int process_set_agent_held(struct process *p, bool held)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = -ESRCH;
+    /* A hold only while its agent still reads PAUSED, decided under the
+     * process lock as spawn decides (audit 8 review): the pause walks the
+     * programs outside the agent's state lock, so a stop and a new start
+     * in between leave an ACTIVE agent whose program the walk would
+     * otherwise hold for ever (its resume answers "not paused"). */
+    if (held && p->state == PROCESS_ALIVE && !agent_paused(p->cred.agent))
+        result = -EALREADY;
+    else if (p->state == PROCESS_ALIVE) {
+        __atomic_store_n(&p->agent_held, held, __ATOMIC_RELEASE);
+        if (held) {
+            list_for_each(node, &p->threads)
+                thread_kick(list_entry(node, struct thread, process_node));
+        } else {
+            wait_queue_wake_all(&p->resume_waiters);
+        }
+        result = 0;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
 bool process_is_suspended(struct process *p)
 {
     check_process(p);
-    return __atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&p->agent_held, __ATOMIC_ACQUIRE);
 }
 
 /* ---------------------------------------------------------- statistics -- */
@@ -2292,7 +2355,7 @@ size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
         e->start_ms = p->start_ms;
         e->flags = (p->system_program ? PROCESS_ENTRY_SYSTEM : 0) |
                    (in_foreground_locked(p) ? PROCESS_ENTRY_FOREGROUND : 0) |
-                   (alive && p->suspended ? PROCESS_ENTRY_SUSPENDED : 0) |
+                   (alive && (p->suspended || p->agent_held) ? PROCESS_ENTRY_SUSPENDED : 0) |
                    (p->service ? PROCESS_ENTRY_SERVICE : 0) |
                    (p == init_process ? PROCESS_ENTRY_INIT : 0) |
                    ((uint32_t)p->priority << PROCESS_ENTRY_PRIORITY_SHIFT);

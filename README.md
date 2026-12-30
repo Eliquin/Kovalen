@@ -1500,7 +1500,10 @@ resize`, `disk create` or the Disks app may change that disk. It is
 refused, naming the programs, while some have files open there. What
 you save in `/home` or `/config` meanwhile is in memory only and is gone
 at the next login; `homes attach` puts the homes back during the
-session (root's password reopens an encrypted volume).
+session (root's password reopens an encrypted volume). Accounts can't
+be made, deleted or given a new password meanwhile (K986): the change
+would be undone at the next login, so it is refused ("the homes are
+released: attach them or log in again first").
 
 **Where programs may come from.** A program starts only from `/bin` (the
 boot image, which nothing can change while Kovalen runs) or from a place

@@ -59,6 +59,13 @@ static char found_name[BLOCK_NAME_MAX];
 static uint64_t found_generation;       /* block_generation() when last seen */
 static uint8_t found_id[16];
 static struct crypt_volume *volume;
+/* `homes setup` runs (under work_lock, minutes: the copy of every home):
+ * the volume is open but not ready (audit 8, K993). A password check then
+ * goes on without the vault (there is nothing of it to open), instead of
+ * waiting the whole copy for work_lock - before, a person who locked the
+ * screen during a setup could not unlock until it ended. Under
+ * state_lock. */
+static bool setting_up;
 static uint32_t failures;
 static bool hidden;                     /* vault_test_forget, vault_lock(forget):
                                          * not looked for */
@@ -445,8 +452,22 @@ uint64_t vault_wait_ms(const char *name)
     return wait;
 }
 
-/* The wait after a wrong password for `name`. */
-static void wrong_password(const char *name)
+/* The name to write in the security log for a typed `name` (audit 8,
+ * K987): an account's name - root, or one with a key slot on `dev` (the
+ * volume's own list of names, readable while it is locked) - or
+ * "(unknown name)", as accountk writes it. What is typed as a name is
+ * often a password typed into the wrong field, and the log is read by
+ * root and, without encrypted homes, kept on a plain disk. */
+static const char *logged_name(const char *name, struct block_device *dev)
+{
+    if (strcmp(name, "root") == 0 || (dev != NULL && crypt_probe_slot(dev, name) == 1))
+        return name;
+    return "(unknown name)";
+}
+
+/* The wait after a wrong password for `name` (`shown`: its name in the
+ * log, logged_name). */
+static void wrong_password(const char *name, const char *shown)
 {
     mutex_lock(&state_lock);
     uint64_t now = timer_uptime_ms();
@@ -461,7 +482,7 @@ static void wrong_password(const char *name)
     uint32_t count = r->failures;
     failures++;
     mutex_unlock(&state_lock);
-    security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
+    security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, shown,
                    "a wrong password for the encrypted homes (%u in a row)", count);
 }
 
@@ -485,6 +506,11 @@ int vault_before_password_check(const char *name, const char *password)
         return 0;
     if (!vault_scan())
         return 0;                       /* no encrypted homes here */
+    mutex_lock(&state_lock);
+    bool busy = setting_up;
+    mutex_unlock(&state_lock);
+    if (busy)
+        return 0;                       /* being set up: open, nothing to open (K993) */
     mutex_lock(&work_lock);
     mutex_lock(&state_lock);
     bool closed = volume == NULL;
@@ -505,7 +531,7 @@ int vault_before_password_check(const char *name, const char *password)
          * same as none at boot, unless another disk holds the homes now. */
         mutex_unlock(&work_lock);
         if (still_known || vault_scan()) {
-            security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, name,
+            security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, logged_name(name, NULL),
                            "the encrypted homes can't be read right now");
             return -EAGAIN;
         }
@@ -516,9 +542,10 @@ int vault_before_password_check(const char *name, const char *password)
         return 0;                       /* open already */
     }
     if (wait) {
+        const char *shown = logged_name(name, dev);
         block_put(dev);
         mutex_unlock(&work_lock);
-        security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, name,
+        security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, shown,
                        "the encrypted homes: tried again during the wait");
         return -EAGAIN;
     }
@@ -536,10 +563,11 @@ int vault_before_password_check(const char *name, const char *password)
     if (err < 0 && err != -EACCES)
         klog_fail("Homes: can't open the encrypted homes on %s (%s)", dev->name,
                   error_name(err));
+    const char *shown = err == -EACCES ? logged_name(name, dev) : name;
     block_put(dev);
     if (err == -EACCES) {
         mutex_unlock(&work_lock);
-        wrong_password(name);
+        wrong_password(name, shown);
         return -EACCES;
     }
     if (err < 0) {
@@ -639,7 +667,7 @@ int vault_recovery_key_check(const char *password)
     mutex_unlock(&work_lock);
     secure_zero(key, sizeof key);
     if (err == -EACCES)
-        wrong_password("root");
+        wrong_password("root", "root");
     else if (err == 0)
         right_password("root");
     return err;
@@ -657,6 +685,11 @@ void vault_password_known(const char *name, const char *password)
 {
     if (!vault_is_open() || !is_person(name))
         return;
+    mutex_lock(&state_lock);
+    bool busy = setting_up;
+    mutex_unlock(&state_lock);
+    if (busy)
+        return;                         /* (K993: the next right password gives it) */
     if (strcmp(name, "root") == 0)
         note_root_password(password);
     mutex_lock(&work_lock);
@@ -1179,6 +1212,7 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     if (err == 0) {
         mutex_lock(&state_lock);
         volume = v;                     /* (not READY: homes.c leaves it alone) */
+        setting_up = true;
         mutex_unlock(&state_lock);
         say(&c, "Making ext4 inside it...");
         err = ext4_format(crypt_device(v), "Kovalen");
@@ -1263,6 +1297,7 @@ static int setup(const char *device, const char *root_password, bool allow_whole
             cred_end_system_work(saved);
             mutex_lock(&state_lock);
             volume = NULL;
+            setting_up = false;
             mutex_unlock(&state_lock);
             /* Writes its disk refused stay in the volume (crypt_close
              * -EIO: block.h, WHEN WRITES FAIL); here they are a setup that
@@ -1287,6 +1322,7 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     }
     mutex_lock(&state_lock);
     remember_found_locked(dev, info.volume_id);     /* by name: no reference (K495) */
+    setting_up = false;
     mutex_unlock(&state_lock);
     kfree(c.buffer);
     mutex_unlock(&work_lock);

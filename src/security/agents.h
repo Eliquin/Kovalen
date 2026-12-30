@@ -87,6 +87,13 @@ int  agent_received_handle_check(uint32_t agent, struct kobject *object, uint32_
 struct vfs_file;
 uint64_t agent_revocations(uint32_t agent);
 int  agent_open_recheck(uint32_t agent, uint64_t before, struct vfs_file *file, bool write);
+/* proc/process.c, a standard handle handed to a new program of `agent`
+ * (K990), under the child's agent_map_lock before its install: 0 if no
+ * grant was taken back since `before` (with `counted`; without, it is
+ * always judged) or the grants left still cover it (files; sockets by
+ * where they lead); else -EACCES, recorded. Other kinds always pass. */
+int  agent_inherited_handle_check(uint32_t agent, bool counted, uint64_t before,
+                                  struct kobject *object, uint32_t rights);
 /* Incoming network traffic for a program of `agent` (K889; agents.c,
  * INCOMING): may this peer reach it? No lock but leaves taken (inet_lock
  * may be held). The refusal's record (no lock held): `count` refusals on
@@ -125,7 +132,8 @@ int  agent_syscall_gate(uint32_t agent, uint64_t number, uint64_t a1);
 /* proc/process.c, spawning a program as `cred` (cred->agent != 0):
  * 0, -ESRCH (no such agent: it was removed), -EPERM (cred is not its
  * owner's account), -ECANCELED (stopped). And, under the process lock,
- * whether its programs are paused now (a new one starts suspended). */
+ * whether its programs are paused now (a new one starts held by the
+ * pause, K980). */
 int  agent_spawn_check(const struct cred *cred);
 bool agent_paused(uint32_t agent);
 
@@ -195,6 +203,16 @@ uint64_t agents_boot_tag(void);
 size_t agent_record_format(const struct agent_record *r, const char *name, char *out,
                            size_t size);
 
+/* AGENT_SPAWN's first step: a stopped agent becomes active again (a
+ * paused one stays paused). */
+void agent_may_run_again(uint32_t id);
+
+/* For tests (audit 8, K982): a one-shot hook agent_remove calls between
+ * its stop and its removal. */
+void agents_test_remove_hook(void (*hook)(uint32_t id));
+/* For tests (K989): the "records lost" notice agents_records_pending
+ * starts with, into `size` (> 1) bytes; its length (< size). */
+size_t agents_test_lost_notice(char *out, size_t size, uint64_t lost, const char *name);
 /* For tests: called by the expiry thread between its look for the next
  * grant to end and its wait (NULL: none). */
 void agents_set_expiry_gap_hook_for_tests(void (*hook)(void));

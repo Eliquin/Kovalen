@@ -64,6 +64,7 @@ static bool            unlocked_by_it;  /* it was given the right password  */
 static uint64_t        fails[FAILS_MAX];/* uptimes of ends while locked     */
 static bool            giving_up;       /* logout asked: hold until it's done */
 static bool            attention_hold;  /* Ctrl+Alt+Del held the input      */
+static uint64_t        session_round;   /* +1 at each logout (K984)         */
 
 static struct semaphore wake = SEMAPHORE_INIT(wake, 0, "secure screen");
 static bool started;
@@ -150,17 +151,33 @@ static int start_screen(int why)
     return 0;
 }
 
-/* End the secure screen if one runs (secure_lock NOT held). */
+static void (*stop_test_hook)(void);    /* tests: between the read and the kill */
+
+/* End the secure screen if one runs (secure_lock NOT held). Called from
+ * logout (another thread than the secure screen's), so the screen is held
+ * while it is looked at (audit 8, K983): the thread's tick, seeing it
+ * ended, drops both its references after clearing `screen`, and a pointer
+ * read without one could be freed (or reused by another program) before
+ * the kill. */
 static void stop_screen(void)
 {
     uint64_t f = spin_lock_irqsave(&secure_lock);
     struct process *p = screen;
+    if (p != NULL)
+        process_get(p);
     spin_unlock_irqrestore(&secure_lock, f);
-    if (p != NULL && !process_has_ended(p))
+    void (*hook)(void) = __atomic_exchange_n(&stop_test_hook, NULL, __ATOMIC_ACQ_REL);
+    if (hook != NULL)
+        hook();
+    if (p == NULL)
+        return;
+    if (!process_has_ended(p))
         process_kill(p);
+    process_put(p);
 }
 
-/* An end while locked: one more failure; true if that is too many. */
+/* An end while locked: one more failure; true if that is too many.
+ * secure_lock held. */
 static bool count_failure(uint64_t now)
 {
     int recent = 0;
@@ -225,7 +242,13 @@ static void tick(void)
         else
             klog_info("Session: the secure screen ended%s",
                       unlocked ? " - unlocked" : still_locked ? " - still locked" : "");
-        if (still_locked && someone && count_failure(timer_uptime_ms())) {
+        bool too_many = false;
+        if (still_locked && someone) {
+            f = spin_lock_irqsave(&secure_lock);    /* fails[]: unlock and logout clear it */
+            too_many = count_failure(timer_uptime_ms());
+            spin_unlock_irqrestore(&secure_lock, f);
+        }
+        if (too_many) {
             give_up("the secure screen ended 3 times within a minute while locked");
             return;
         }
@@ -377,13 +400,35 @@ int session_unlock(int64_t caller_pid, const char *password_user)
         secure_zero(secret, sizeof secret);
         return got == -ENAMETOOLONG ? -EACCES : (int)got;
     }
+    struct cred whose;
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    uint64_t round = session_round;
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (!session_user(NULL, 0, &whose)) {
+        secure_zero(secret, sizeof secret);
+        return -ENOENT;
+    }
     /* The same check and the same wait after wrong passwords as at the
      * login screen (S10): no faster way to guess. */
     int verdict = account_check_password(who, secret, NULL);
     secure_zero(secret, sizeof secret);
     if (verdict != 0)
         return verdict;
-    uint64_t f = spin_lock_irqsave(&secure_lock);
+    /* The check is slow (the key derivation, accountk's round trip):
+     * decided again now (audit 8, K984). If the session ended meanwhile
+     * - and another person's may have begun and locked - or this is no
+     * longer the secure screen, the password unlocks nothing. */
+    struct cred now;
+    f = spin_lock_irqsave(&secure_lock);
+    bool same = round == session_round && caller_pid == screen_pid;
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (!same || !session_user(NULL, 0, &now) || now.uid != whose.uid)
+        return -ENOENT;
+    f = spin_lock_irqsave(&secure_lock);
+    if (round != session_round) {       /* a logout after the look above */
+        spin_unlock_irqrestore(&secure_lock, f);
+        return -ENOENT;
+    }
     bool was = locked;
     locked = false;
     unlocked_by_it = true;
@@ -399,6 +444,7 @@ int session_unlock(int64_t caller_pid, const char *password_user)
 void session_secure_logged_out(void)
 {
     uint64_t f = spin_lock_irqsave(&secure_lock);
+    session_round++;
     bool was = locked || giving_up;
     locked = false;
     giving_up = false;
@@ -436,6 +482,16 @@ void session_secure_test_pause(bool pause)
         mutex_lock(&tick_mutex);
     else
         mutex_unlock(&tick_mutex);
+}
+
+void session_secure_test_stop_hook(void (*hook)(void))
+{
+    __atomic_store_n(&stop_test_hook, hook, __ATOMIC_RELEASE);
+}
+
+int64_t session_secure_test_screen_pid(void)
+{
+    return __atomic_load_n(&screen_pid, __ATOMIC_ACQUIRE);
 }
 
 int session_secure_test_starts(void)

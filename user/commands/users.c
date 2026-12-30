@@ -126,8 +126,9 @@ static void refused(int err, const char *doing, const char *name)
     else if (err == -EHOSTDOWN || err == -ETIMEDOUT)
         command_error(&c, err, "the account service isn't answering; try again");
     else if (err == -EROFS)
-        command_error(&c, err, "the accounts can't be saved (the system disk is read-only); "
-                               "nothing was changed");
+        command_error(&c, err, "the accounts can't be saved now (the homes are released - "
+                               "'sudo homes attach' or log in again - or the system disk is "
+                               "read-only); nothing was changed");
     else
         command_error(&c, err, "can't %s '%s'", doing, name);
 }

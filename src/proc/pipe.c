@@ -7,6 +7,7 @@
 #include "proc/cred.h"
 #include "proc/object.h"
 #include "proc/process.h"
+#include "security/agents.h"
 #include "proc/signal.h"
 #include "proc/uaccess.h"
 #include "proc/syscall_spawn.h"
@@ -495,6 +496,10 @@ int pipe_spawn_std_get(const int32_t request_std[3], struct spawn_std *out)
     struct process *me = process_current();
     struct spawn_std std;
     memset(&std, 0, sizeof std);
+    /* Before any handle is taken (K990): install_std_handles compares. */
+    std.agent = process_cred(me).agent;
+    std.revocations = std.agent != 0 ? agent_revocations(std.agent) : 0;
+    std.counted = true;
     int result = 0;
     for (int i = 0; i < 3 && result == 0; i++) {
         if (request_std[i] == PIPE_SPAWN_INHERIT)
