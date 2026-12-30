@@ -208,8 +208,15 @@ CSHARP_PROGRAMS := cshello cstests cscounter
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
 ABI_V1_PROGRAMS := abiv1basic abiv1threads abiv1more
+# K463: abiprobe built from the last commit whose interface was v1 alone,
+# by that tree's own rules (tests/abi-v1/era.sh) - when this repository's
+# history holds it, or KOVALEN_ABI_V1_FETCH=1 lets the script fetch that
+# one commit. Else it is left out with a note, and its kernel test says so.
+KOVALEN_ABI_V1_FETCH ?= 0
+ABI_V1_ERA_PROGRAMS := $(if $(filter yes,$(shell KOVALEN_ABI_V1_FETCH=$(KOVALEN_ABI_V1_FETCH) \
+                         tests/abi-v1/era.sh --can-build)),abiv1era)
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(COMMAND_PROGRAMS) \
-                       $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
+                       $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS) $(ABI_V1_ERA_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
@@ -271,7 +278,8 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest transfertest wmtest \
-                      $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
+                      $(ABI_V1_PROGRAMS) $(ABI_V1_ERA_PROGRAMS) \
+                      $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
 .PHONY: all release test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
@@ -518,6 +526,13 @@ build/abi-v1/.made: $(wildcard tests/abi-v1/*)
 $(addprefix build/user/bin/,$(ABI_V1_PROGRAMS)): build/user/bin/%: build/abi-v1/.made
 	@mkdir -p $(dir $@)
 	@cp build/abi-v1/$* $@
+# K463: the v1-era abiprobe (its sources are a fixed commit: built once).
+build/abi-v1-era/abiv1era: tests/abi-v1/era.sh
+	@KOVALEN_ABI_V1_FETCH=$(KOVALEN_ABI_V1_FETCH) tests/abi-v1/era.sh build/abi-v1-era
+	@test -f $@ || { cat build/abi-v1-era/abiv1era.skipped; exit 1; }
+build/user/bin/abiv1era: build/abi-v1-era/abiv1era
+	@mkdir -p $(dir $@)
+	@cp $< $@
 
 # A folder program: every .c file in its folder, linked together.
 define folder_program
