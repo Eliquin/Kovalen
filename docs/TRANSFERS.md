@@ -690,7 +690,8 @@ before stage 2's test this lost the Skip).
 
 **What the window reads.** `TX_FILES` (agents may read it) returns up to
 256 rows of the chosen filter from a row index (the window asks for the
-rows in sight), with how many pass each filter; transferk keeps a
+rows in sight), with how many pass each filter (`TX_FILTER_ITEM`, K931:
+one item by its number instead, `from` being the item); transferk keeps a
 compact mirror of every job's files (size, parent, name, state, the Last
 mark) for it. `TX_FILE_ACT` is the person's Stop, Skip, Last and Undo;
 agents are refused (rule "agents may only look", until TR6). Every
@@ -1012,12 +1013,15 @@ desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
 
 - **The action and the item worked on**: "Copying report.pdf", "Moving
   ...", "Moving to the Trash ...". The name is transferk's: the batch
-  library's `on_current` (batch.c `tell_current`) looks up the item
-  `tx_progress.current` names with `TX_FILES` (`TX_FILTER_LEFT`, the first
-  page; the record marked `current`) when it changes, at most four times
-  a second, on the worker's own connection. While transferk still lists
-  the items, or the item isn't on that page, the box says the first item
-  given "and the rest" - what the person picked, not a guess. Names are
+  library's `on_current` (batch.c `tb_current_name`) looks up the item
+  `tx_progress.current` names with `TX_FILES` when it changes, at most
+  four times a second, on the worker's own connection: by its number
+  (`TX_FILTER_ITEM`, one record, K931, 30 December 2026), so the name is
+  found whatever comes before it in the list (until then it read
+  `TX_FILTER_LEFT`'s first page, which more than 256 open folders or
+  files the person sent to the end could fill). While transferk still
+  lists the items, or can't name it, the box says the first item given
+  "and the rest" - what the person picked, not a guess. Names are
   outside text: the box shows them through `gfx_text_safe` (controls,
   direction and invisible characters become U+FFFD) and kui cuts a long
   line with "..."; the meaning tree has the whole line.

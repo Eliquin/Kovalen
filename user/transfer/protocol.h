@@ -370,7 +370,17 @@ enum tx_filter {
                                        its source; also after the job has
                                        ended (Undo, TR4). The head counts
                                        only these.                       */
-    TX_FILTER_MAX = 3,
+    TX_FILTER_ITEM = 4,             /* one item by its number: `from` is
+                                       the item (tx_progress.current, for
+                                       one), the answer that one record,
+                                       or none if the job has no such
+                                       item; the head counts as for ALL.
+                                       Added 30 December 2026 (K931): the
+                                       copy box names the item worked on
+                                       whatever comes before it in the
+                                       list. A transferk without it
+                                       refuses it as an unknown filter  */
+    TX_FILTER_MAX = 4,
 };
 #define TX_FILES_PER_CALL   256
 

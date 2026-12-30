@@ -2105,6 +2105,7 @@ static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_
     }
     settle(s, job);
     bool tops = m->filter == TX_FILTER_TOPS;
+    bool one = m->filter == TX_FILTER_ITEM;     /* `from` is an item (K931) */
     bool kept = ended(job) || !job->job_live;    /* only the kept top items */
     if (kept && !tops) {
         refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW,
@@ -2138,8 +2139,16 @@ static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_
     const struct ts_file *list = kept ? job->tops : job->files;
     const char *names = kept ? job->top_names : job->names;
     uint32_t total = kept ? job->tops_count : job->files_count;
-    uint32_t row = 0;
-    for (uint32_t i = 0; i < total; i++) {
+    uint32_t row = 0, i = 0, from = m->from;
+    if (one) {
+        /* One item, found by its number: no scan, whatever rows come
+         * before it (K931). Its row is 0. */
+        i = from < total ? from : total;
+        if (i < total)
+            total = i + 1;
+        from = 0;
+    }
+    for (; i < total; i++) {
         const struct ts_file *f = &list[i];
         uint32_t id = kept ? job->top_ids[i] : i;
         if (!f->seen || (tops && f->parent != TJ_NONE) ||
@@ -2151,7 +2160,7 @@ static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_
             head.left += file_left(f);
             head.aside += file_aside(f);
         }
-        if (row++ < m->from || (next != 0 && tops))
+        if (row++ < from || (next != 0 && tops))
             continue;
         if (head.count == TX_FILES_PER_CALL) {
             next = row - 1;             /* (> 0: at least one came before) */

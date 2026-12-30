@@ -101,6 +101,13 @@ struct tb_batch {
  * the error that made transferk unreachable (the rest left undone). */
 int tb_run(struct tc_client *c, struct tb_batch *b);
 
+/* on_current's lookup: the name of item `want` of job `job` (the item
+ * worked on, tx_progress.current), by TX_FILTER_ITEM (K931): whatever
+ * comes before it in the list. Into `name` (cut to `size`); "" when it
+ * can't be told. */
+void tb_current_name(struct tc_client *c, uint64_t job, uint32_t want, char *name,
+                     size_t size);
+
 /*
  * The name a copy should have so that nothing waits: in its own folder
  * "x - Copy", "x - Copy (2)" ...; elsewhere `rename`: "x (2)", "x (3)"
