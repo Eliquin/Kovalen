@@ -2440,17 +2440,17 @@ static void test_pictures(void)
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xafd90f319f3705dfull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x54ac8dfad09be412ull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
-        [SETTINGS_SCENE_PANEL]         = { "panel", 0xb837bfa3504ae30full },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0x986d887eb485a8afull },
         [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x13b03784ad069b20ull },
-        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0xfb110c43b9a2d899ull },
-        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0xf5885a7dc45d48edull },
+        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0x114a18d1347de3d9ull },
+        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0x3a0f073c6841a17dull },
         [SETTINGS_SCENE_DEFAULTS]       = { "defaults", 0x6c44dd20ac410daeull },
         [SETTINGS_SCENE_DESKTOP_ICONS]          = { "desktop-icons", 0x4c2e19e8c7d0973cull },
         [SETTINGS_SCENE_DESKTOP_ICONS_LIGHT]    = { "desktop-icons-light", 0xba3491f2a3a39807ull },
         [SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST] = { "desktop-icons-contrast", 0xb4ac21cacd5da728ull },
-        [SETTINGS_SCENE_LAUNCHER]          = { "launcher", 0xb9a3fab07d4f42baull },
-        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "launcher-light", 0x58b026cc9b71e1e8ull },
-        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "launcher-contrast", 0x40f8b4f2d16fa6c0ull },
+        [SETTINGS_SCENE_LAUNCHER]          = { "launcher", 0xd051ba977d6b8c72ull },
+        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "launcher-light", 0x3b47b2853b6c9b08ull },
+        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "launcher-contrast", 0x0476f30ccd20856bull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;
