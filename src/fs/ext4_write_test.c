@@ -874,15 +874,16 @@ KTEST(ext4_inline_attribute_removal_checks_every_entry)
     KCHECK(raw != NULL);
     if (raw == NULL)
         return;
-    /* Good: system.data, then "user.x" with a 4-byte value at 200. */
+    /* Good: system.data, then "user.x" with a 4-byte value at 240 (after
+     * system.data's at 224..236). */
     inline_inode(raw, 256);
     uint32_t q = 164 + 20;
     raw[q] = 1;
     raw[q + 1] = 1;                     /* user. */
-    put16(raw + q + 2, 36);
+    put16(raw + q + 2, 76);
     put32(raw + q + 8, 4);
     raw[q + 16] = 'x';
-    memcpy(raw + 164 + 36, "VVVV", 4);
+    memcpy(raw + 164 + 76, "VVVV", 4);
     KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, true), 0);
     KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, false), 0);
     /* user.x moved down to where system.data was; its value kept. */
@@ -940,42 +941,44 @@ KTEST(ext4_bitmap_offering_metadata_fails_the_volume)
 {
     enum { BYTES = 8 * MIB };
     KCHECK_EQ(make_disk(BYTES, NULL), 0);
-    uint8_t *sb = kmalloc(1024);
-    uint8_t *blk = kmalloc(4096);
-    uint8_t *table = kmalloc(4096);
-    KCHECK(sb != NULL && blk != NULL && table != NULL);
-    if (sb == NULL || blk == NULL || table == NULL)
-        goto out;
-    KCHECK_EQ(disk->ops->read(disk, 2, 2, sb), 0);
+    /* Edited below the cache: a fresh disk made from the image. */
+    uint8_t *image = snapshot(BYTES);
+    drop_disk();
+    KCHECK(image != NULL);
+    if (image == NULL)
+        return;
+    const uint8_t *sb = image + 1024;
     uint32_t bs = 1024u << get32(sb + SB_LOG_BLOCK_SIZE);
-    KCHECK(bs <= 4096);
-    if (bs > 4096)
-        goto out;
-    uint32_t per = bs / SECTOR_SIZE;
-    uint64_t gdt = get32(sb + SB_FIRST_DATA_BLOCK) + 1;
-    KCHECK_EQ(disk->ops->read(disk, gdt * per, per, blk), 0);
-    uint64_t bitmap = get32(blk + GD_BLOCK_BITMAP_LO);
-    uint64_t itable = get32(blk + GD_INODE_TABLE_LO);
-    KCHECK_EQ(get16(blk + GD_FLAGS) & BG_BLOCK_UNINIT, 0);
     uint64_t first = get32(sb + SB_FIRST_DATA_BLOCK);
-    /* Every inode-table bit of group 0 cleared (its first 64 blocks at
-     * most): the first free block after the descriptors is the table. */
-    KCHECK_EQ(disk->ops->read(disk, bitmap * per, per, blk), 0);
-    for (uint64_t b = itable; b < itable + 64; b++)
-        blk[(b - first) / 8] &= (uint8_t)~(1u << ((b - first) % 8));
-    KCHECK_EQ(disk->ops->write(disk, bitmap * per, per, blk), 0);
-    KCHECK_EQ(disk->ops->read(disk, itable * per, per, table), 0);
+    const uint8_t *gd = image + (first + 1) * bs;
+    uint64_t bitmap = get32(gd + GD_BLOCK_BITMAP_LO);
+    uint64_t itable = get32(gd + GD_INODE_TABLE_LO);
+    KCHECK_EQ(get16(gd + GD_FLAGS) & BG_BLOCK_UNINIT, 0);
+    /* The volume is one group. Its bitmap made to say: every block in
+     * use but the inode table's first 64 - the only "free" blocks left are
+     * the table, wherever the allocator's goal starts. */
+    KCHECK(get32(sb + SB_BLOCKS_PER_GROUP) + first >= get32(sb + SB_BLOCKS_LO));
+    uint8_t *b = image + bitmap * bs;
+    memset(b, 0xFF, bs);
+    for (uint64_t x = itable; x < itable + 64; x++)
+        b[(x - first) / 8] &= (uint8_t)~(1u << ((x - first) % 8));
+    uint8_t *table = kmalloc(bs);
+    KCHECK(table != NULL);
+    if (table != NULL)
+        memcpy(table, image + itable * bs, bs);
+    KCHECK_EQ(make_disk(BYTES, image), 0);
+    kfree(image);
     KCHECK_EQ(mount_it(), 0);
     static uint8_t data[8192];
     memset(data, 0xA5, sizeof data);
     KCHECK(write_path(MOUNT "/victim.bin", data, sizeof data) < 0);
     KCHECK(write_path(MOUNT "/after.bin", data, 16) < 0);     /* read-only now */
     unmount_it();
-    KCHECK_EQ(disk->ops->read(disk, itable * per, per, blk), 0);
-    KCHECK_EQ(memcmp(blk, table, bs), 0);                       /* inodes untouched */
-out:
-    kfree(sb);
-    kfree(blk);
+    uint8_t *now = snapshot(BYTES);
+    KCHECK(now != NULL && table != NULL);
+    if (now != NULL && table != NULL)
+        KCHECK_EQ(memcmp(now + itable * bs, table, bs), 0);    /* inodes untouched */
+    kfree(now);
     kfree(table);
     drop_disk();
 }
