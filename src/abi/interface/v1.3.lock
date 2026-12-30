@@ -43,6 +43,8 @@ clipboard.h:type(struct clipboard_history_entry, pinned) 4228560087959233995
 clipboard.h:type(struct clipboard_history_entry, preview) 5432924390356187490
 clipboard.h:type(struct clipboard_history_entry, reserved) 4228560087959233995
 clipboard.h:type(struct clipboard_history_entry, size) 5527804037237625830
+file.h:FILE_OPEN_FLAGS_ALL 6143
+file.h:FILE_PRIVATE 4096
 net.h:NET_ARP_PINS_MAX 16
 net.h:NET_ARP_PIN_ACTIVE 8
 net.h:NET_ARP_PIN_CURRENT 1
@@ -80,6 +82,7 @@ net.h:type(struct net_arp_pin, ssid_len) 8770437006160779238
 process.h:PROCESS_PROGRAM_KEY 14
 process.h:PROGRAM_KEY_BYTES 32
 protocol.h:WM_NOTIFY_ANSWER_MS 2000
+stats.h:PROCESS_DETAIL_COMMAND_HIDDEN 1024
 stats.h:STATS_SUBJECT 11
 stats.h:STATS_SUBJECT_MAX 48
 syscall.h:SYS_CLIPBOARD_HISTORY 100

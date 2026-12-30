@@ -27,8 +27,10 @@ Version 1 is today's.
 `<kovalen.h>` also pulls into every program and the minor note (2,779
 entries, 29 December 2026, K889), and `v1.3.lock` the clipboard's history
 (SYS_CLIPBOARD_HISTORY, abi/clipboard.h), STATS_SUBJECT, PROCESS_PROGRAM_KEY
-(K814) and the pinned ARP entries' calls and structure (K807): 83 entries,
-29 December 2026, merged from three branches (Helium-850): every enum value and
+(K814), the pinned ARP entries' calls and structure (K807), the hidden
+command line's flag PROCESS_DETAIL_COMMAND_HIDDEN (K965) and the private
+create FILE_PRIVATE with FILE_OPEN_FLAGS_ALL (K1013): 86 entries, 29-30
+December 2026, merged from five branches (Helium-850): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
