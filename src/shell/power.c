@@ -231,11 +231,14 @@ int power_request_clean(unsigned action, const char *screen_text, bool urgent)
 {
     if (action != POWER_OFF && action != POWER_RESTART)
         return -EINVAL;
+    /* Urgent counts even when a shutdown is already on its way (the lid
+     * closed, then the battery ran out): the screen isn't held then. Set
+     * before the busy check, so the running shutdown sees it in time. */
+    if (urgent)
+        __atomic_store_n(&urgent_shutdown, true, __ATOMIC_RELEASE);
     if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
         __atomic_exchange_n(&clean_requested, true, __ATOMIC_ACQ_REL))
         return -EBUSY;
-    if (urgent)
-        __atomic_store_n(&urgent_shutdown, true, __ATOMIC_RELEASE);
     if (screen_text != NULL && action == POWER_OFF)
         __atomic_store_n(&screen_text_override, screen_text, __ATOMIC_RELEASE);
     struct thread *t = thread_create("power-clean", clean_thread, (void *)(uintptr_t)action);

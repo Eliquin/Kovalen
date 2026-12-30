@@ -40,7 +40,8 @@ _Noreturn void power_from_console(unsigned action);
  * asks initk, waits for it as power_from_console does, and does it itself
  * if initk doesn't. `screen_text` (NULL: the usual "Shutting down...") is
  * what the shutdown screen says. `urgent` (the battery empty, too hot):
- * the shutdown screen is not held for the person's chosen time. Returns
+ * the shutdown screen is not held (POWER_SCREEN_MS), also when a shutdown
+ * was already on its way. Returns
  * at once: 0, -EBUSY (a shutdown is already on its way), -EINVAL, -ENOMEM.
  */
 int power_request_clean(unsigned action, const char *screen_text, bool urgent);
