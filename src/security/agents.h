@@ -195,4 +195,8 @@ uint64_t agents_boot_tag(void);
 size_t agent_record_format(const struct agent_record *r, const char *name, char *out,
                            size_t size);
 
+/* For tests: called by the expiry thread between its look for the next
+ * grant to end and its wait (NULL: none). */
+void agents_set_expiry_gap_hook_for_tests(void (*hook)(void));
+
 #endif

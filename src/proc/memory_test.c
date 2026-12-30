@@ -1443,11 +1443,17 @@ KTEST(faults_of_one_program_run_side_by_side)
  * touching the region that went.
  */
 static uintptr_t read_hook_address;
+static struct process *read_hook_process;
 static volatile int read_hook_calls, read_hook_unmapped = 1;
 static volatile bool read_hook_unmaps;
 
 static void unmap_during_read(struct process *p)
 {
+    /* Only the test's program: the hook is the kernel's, and on several
+     * CPUs other programs read their own pages back meanwhile (the cache
+     * was just emptied) - counted, they made 2 of 1 (K937). */
+    if (p != read_hook_process)
+        return;
     if (__atomic_add_fetch(&read_hook_calls, 1, __ATOMIC_SEQ_CST) == 1 && read_hook_unmaps)
         read_hook_unmapped = process_unmap(p, read_hook_address);
 }
@@ -1466,6 +1472,12 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
         vfs_unlink(CACHE_FILE);
         return;
     }
+    /* The program held still: the reclaim below takes its own code pages
+     * too, and on several CPUs its thread read them back during the
+     * checks - unlocked reads of its own, 2 of 1 (K937). Suspended, it
+     * stops before its next instruction (given a moment to get there). */
+    bool held = process_set_suspended(p, true) == 0;
+    thread_sleep_ms(50);
     struct memory_map_request rq = {
         .address = 0, .length = CACHE_PAGES * PAGE_SIZE, .protection = MEMORY_READ,
         .flags = MEMORY_SHARED, .handle = -1, .offset = 0,
@@ -1476,6 +1488,7 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
     uint64_t frame = 0;
     bool cached_before = page_cache_frame_for_tests(f, 3, &frame);
     read_hook_address = at;
+    read_hook_process = p;
     process_memory_set_unlocked_read_hook_for_tests(unmap_during_read);
     /* First an ordinary read: one unlocked read, one look again, the
      * file's bytes mapped. */
@@ -1494,11 +1507,14 @@ KTEST(a_fault_lets_go_of_the_memory_lock_while_it_reads_the_file)
     int fault = mapped == 0 ? process_handle_fault(p, at + 3 * PAGE_SIZE, false, false) : 0;
     process_memory_set_unlocked_read_hook_for_tests(NULL);
     bool present = mapped == 0 && vmm_query(p->space, at + 3 * PAGE_SIZE, NULL, NULL);
+    if (held)
+        (void)process_set_suspended(p, false);
     process_kill(p);
     finish(p, 10000);
     vfs_close(f);
     vfs_unlink(CACHE_FILE);
     KCHECK_EQ(mapped, 0);
+    KCHECK(held);
     KCHECK(!cached_before);
     KCHECK_EQ(plain, 0);
     KCHECK_EQ(plain_calls, 1);
