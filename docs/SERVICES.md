@@ -598,6 +598,15 @@ keys into a newer connection.
 
 **When `netk` isn't running.** Addresses already given keep working:
 the kernel drops one itself when its lease ends or the link goes down.
+Whenever an adapter's address goes or changes (released, a lease ended,
+the link down, `netk` setting another), the kernel ends the TCP
+connections that use it at once (K1071; net/ip.c "ADDRESSES THAT
+WENT"): their programs get `-ENETDOWN` when the adapter has no address
+now, `-EADDRNOTAVAIL` when it has another - not minutes of
+retransmissions to a peer that can no longer answer. No reset is sent
+from an address that is no longer ours; listeners and TIME_WAIT stay,
+and an address that is back before the kernel looked keeps its
+connections.
 A Wi-Fi connection stays up (the keys are installed; a group key change
 in that time is missed, and the access point then sends us away and the
 station connects again). A new connection's handshake waits until its
@@ -615,6 +624,12 @@ passed over for a minute when the network has another in range; only
 two such failures in a row on the same access point (its silence, or a
 reason that means the handshake failed: 14, 15, 23) are "wrong password".
 A network this connection already worked on is tried again even then.
+While joined, a beacon that names our access point must match it -
+sent by that BSSID, on our channel, with our network's name (or none)
+and the security and RSN element we joined with - or it changes
+nothing: not the scan list, not the signal, not the beacon-loss clock
+(K1071: anyone in radio range can send beacons). A full scan list never
+gives up the joined access point's entry to make room.
 A lost connection is tried 5 times - the first after 1 s, the rest 3
 minutes apart (owner, 30 December 2026) - and then given up as a
 Disconnect is: auto-connect pauses until the person connects again or

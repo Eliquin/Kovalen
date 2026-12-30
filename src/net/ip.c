@@ -208,15 +208,17 @@ uint16_t inet_checksum(uint32_t source, uint32_t destination, uint8_t protocol,
 }
 
 static void put_ip_header(uint8_t *ip, uint32_t source, uint32_t destination,
-                          uint8_t protocol, size_t payload)
+                          uint8_t protocol, size_t payload, bool dont_fragment)
 {
     ip[0] = 0x45;
     ip[1] = 0;
     put_be16(ip + 2, (uint16_t)(IP_HEADER + payload));
     put_be16(ip + 4, ip_next_id(source, destination, protocol));    /* K1062 */
     /* Don't fragment TCP: its segments are sized to the route, and a
-     * router's "fragmentation needed" tells us when they aren't. */
-    put_be16(ip + 6, protocol == IP_PROTO_TCP ? 0x4000 : 0);
+     * router's "fragmentation needed" tells us when they aren't - unless
+     * the connection's path is below TCP's floor (IP_SEND_MAY_FRAGMENT,
+     * K1071: tcp.c PATH MTU). */
+    put_be16(ip + 6, dont_fragment ? 0x4000 : 0);
     ip[8] = IP_TTL;
     ip[9] = protocol;
     put_be16(ip + 10, 0);
@@ -455,8 +457,84 @@ void ip_kick(void)
     spin_unlock_irqrestore(&loop_lock, flags);
 }
 
+/*
+ * ADDRESSES THAT WENT (K1071). When an adapter's address is released or
+ * changed (net_set_address, net_lock held), connections that use the old
+ * one can never hear from their peer again - its packets go to an address
+ * that is no longer ours - and used to hang until their own time-outs
+ * (minutes of retransmissions, or forever for an idle one without
+ * keep-alive). net.c can't end them itself: it holds net_lock, and the
+ * order is inet_lock before net_lock (inet.h). So the address is noted
+ * here, under loop_lock (a leaf: nothing takes net_lock under it), and
+ * the inet thread ends them on its next lap (tcp_address_gone). A few
+ * slots are plenty - several addresses going before the thread's next
+ * lap is already rare; if more go, `gone_overflow` asks it to judge every
+ * connection by whether its address is still ours.
+ */
+#define GONE_SLOTS 8
+static struct { uint32_t address; int error; } gone[GONE_SLOTS];   /* loop_lock */
+static size_t gone_count;                                          /* loop_lock */
+static bool gone_overflow;                                         /* loop_lock */
+static int gone_overflow_error;                                    /* loop_lock */
+
+void ip_address_gone(uint32_t address, int error)
+{
+    if (address == 0)
+        return;
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    size_t i = 0;
+    while (i < gone_count && gone[i].address != address)
+        i++;
+    if (i < gone_count) {
+        gone[i].error = error;                  /* the latest word wins */
+    } else if (gone_count < GONE_SLOTS) {
+        gone[gone_count].address = address;
+        gone[gone_count].error = error;
+        gone_count++;
+    } else {
+        gone_overflow = true;
+        gone_overflow_error = error;
+    }
+    kicked = true;
+    wait_queue_wake_all(&loop_wake);
+    spin_unlock_irqrestore(&loop_lock, flags);
+}
+
+/* The inet thread, no lock held: end the connections of the addresses
+ * that went since its last lap. */
+static void ended_addresses(void)
+{
+    uint32_t addresses[GONE_SLOTS];
+    int errors[GONE_SLOTS];
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    size_t n = gone_count;
+    for (size_t i = 0; i < n; i++) {
+        addresses[i] = gone[i].address;
+        errors[i] = gone[i].error;
+    }
+    bool all = gone_overflow;
+    int all_error = gone_overflow_error;
+    gone_count = 0;
+    gone_overflow = false;
+    spin_unlock_irqrestore(&loop_lock, flags);
+    for (size_t i = 0; i < n; i++)
+        tcp_address_gone(addresses[i], errors[i]);
+    if (all)
+        tcp_address_gone(0, all_error);
+}
+
+/* For tcp_address_gone(0, ...): is `address` one a connection may still
+ * use - ours, or the test link's while a test has it (those are no
+ * adapter's)? */
+bool ip_address_still_usable(uint32_t address)
+{
+    if (ip_is_local(address))
+        return true;
+    return __atomic_load_n(&test_tap, __ATOMIC_ACQUIRE) != NULL && is_test_net(address);
+}
+
 static int loopback_send(uint32_t source, uint32_t destination, uint8_t protocol,
-                         const void *packet, size_t length)
+                         const void *packet, size_t length, bool dont_fragment)
 {
     if (IP_HEADER + length > LOOPBACK_MTU)
         return -EMSGSIZE;
@@ -466,7 +544,7 @@ static int loopback_send(uint32_t source, uint32_t destination, uint8_t protocol
         return -ENOBUFS;
     }
     p->length = IP_HEADER + length;
-    put_ip_header(p->data, source, destination, protocol, length);
+    put_ip_header(p->data, source, destination, protocol, length, dont_fragment);
     memcpy(p->data + IP_HEADER, packet, length);
     uint64_t flags = spin_lock_irqsave(&loop_lock);
     if (loop_bytes + p->length > LOOPBACK_QUEUE_MAX) {
@@ -524,6 +602,7 @@ static int inet_thread(void *unused)
             ip_input_packet(p->data, p->length);
             kfree(p);
         }
+        ended_addresses();              /* K1071: before the timers */
         __atomic_store_n(&hinted, UINT64_MAX, __ATOMIC_SEQ_CST);
         uint64_t now = timer_uptime_ms();
         uint64_t next = tcp_timers(now);
@@ -581,12 +660,19 @@ static uint8_t tx_frame[ETH_FRAME_MAX];         /* net lock */
 int ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
             const void *packet, size_t length)
 {
+    return ip_send_flags(source, destination, protocol, packet, length, 0);
+}
+
+int ip_send_flags(uint32_t source, uint32_t destination, uint8_t protocol,
+                  const void *packet, size_t length, uint32_t flags_in)
+{
+    bool dont_fragment = protocol == IP_PROTO_TCP && !(flags_in & IP_SEND_MAY_FRAGMENT);
     if (IP_HEADER + length > IP_DATAGRAM_MAX)
         return -EMSGSIZE;
     if (ip_is_local(destination)) {
         if (source == 0)
             source = destination;
-        int err = loopback_send(source, destination, protocol, packet, length);
+        int err = loopback_send(source, destination, protocol, packet, length, dont_fragment);
         if (err == 0)
             COUNT(sent);
         return err;
@@ -598,7 +684,7 @@ int ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
         uint8_t *p = kmalloc(IP_HEADER + length);
         if (p == NULL)
             return -ENOBUFS;
-        put_ip_header(p, source, destination, protocol, length);
+        put_ip_header(p, source, destination, protocol, length, dont_fragment);
         memcpy(p + IP_HEADER, packet, length);
         tap(p, IP_HEADER + length);
         kfree(p);
@@ -618,7 +704,7 @@ int ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
         uint8_t *ip = tx_frame + ETH_HEADER;
         memcpy(tx_frame + 6, dev->mac, ETH_ALEN);
         put_be16(tx_frame + 12, ETHERTYPE_IPV4);
-        put_ip_header(ip, source, destination, protocol, length);
+        put_ip_header(ip, source, destination, protocol, length, dont_fragment);
         memcpy(ip + IP_HEADER, packet, length);
         size_t frame_length = ETH_HEADER + IP_HEADER + length;
         const uint8_t *mac = net_arp_lookup(dev, hop);

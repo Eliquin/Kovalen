@@ -312,7 +312,8 @@ static void send_segment(struct sock *s, uint32_t seq, uint8_t flags, uint32_t l
         copy_send_data(c, t + header, seq, length);
     put_be16(t + 16, inet_checksum(s->local_address, s->remote_address, IP_PROTO_TCP, t,
                                    header + length));
-    ip_send(s->local_address, s->remote_address, IP_PROTO_TCP, t, header + length);
+    ip_send_flags(s->local_address, s->remote_address, IP_PROTO_TCP, t, header + length,
+                  c->pmtu_may_fragment ? IP_SEND_MAY_FRAGMENT : 0);
     tcp_stats.segments_out++;
     c->last_send_ms = tcp_now();
     if (flags & TCP_ACK) {
@@ -456,6 +457,38 @@ static bool worth_sending(struct sock *s, uint32_t off, uint32_t length, uint32_
     return s->nodelay || flight == 0;                          /* Nagle */
 }
 
+/* The most data a segment of a synchronized connection carries: what
+ * both the peer (its SYN's MSS) and the path allow, less the timestamps
+ * (K401: the MSS options leave TCP options out, RFC 6691, so every
+ * segment's 12 bytes of timestamp come out of the data). */
+static uint16_t data_mss(const struct tcp_conn *c)
+{
+    uint32_t mss = min32(c->peer_mss, c->path_mss);
+    if (c->ts_ok)
+        mss = mss > 64 + TCP_TS_OPTION ? mss - TCP_TS_OPTION : 64;
+    return (uint16_t)(mss < 64 ? 64 : mss);
+}
+
+/* K1071, RFC 1191 6.3: TCP_PMTU_RAISE_MS after the path MTU was last
+ * lowered, the route's own size is tried again - a route that changed
+ * back, or a forged "fragmentation needed", must not shrink a long
+ * connection for good. If the path is still small, a router says so
+ * again and it is lowered again (tcp.c, PATH MTU). Looked at when there
+ * may be something to send, not on a timer: an idle connection needs no
+ * bigger segments. */
+static void pmtu_raise(struct sock *s)
+{
+    struct tcp_conn *c = &s->tcp;
+    if (tcp_now() - c->pmtu_lowered_at < TCP_PMTU_RAISE_MS)
+        return;
+    uint32_t mtu = s->mtu != 0 ? s->mtu : ETHERNET_MTU;
+    c->path_mss = (uint16_t)min32(mtu - IP_HEADER - TCP_HEADER, 65535);
+    c->mss = data_mss(c);
+    c->pmtu_lowered = false;
+    c->pmtu_may_fragment = false;
+    tcp_stats.pmtu_raised++;
+}
+
 void tcp_output(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
@@ -467,6 +500,8 @@ void tcp_output(struct sock *s)
             tcp_send_ack(s);
         return;
     }
+    if (c->pmtu_lowered)                        /* (one test when it isn't) */
+        pmtu_raise(s);
     bool sending_state = state == SOCKET_STATE_ESTABLISHED || state == SOCKET_STATE_CLOSE_WAIT ||
                          state == SOCKET_STATE_FIN_WAIT_1 || state == SOCKET_STATE_CLOSING ||
                          state == SOCKET_STATE_LAST_ACK;
@@ -658,6 +693,8 @@ int tcp_prepare(struct sock *s)
     c->ts_ok = c->syn_ts = false;               /* (until the SYNs say) */
     c->ts_recent = c->last_ack_sent = 0;
     c->ts_recent_at = 0;
+    c->pmtu_lowered = c->pmtu_may_fragment = false;
+    c->pmtu_lowered_at = 0;
     return 0;
 }
 
@@ -678,13 +715,7 @@ void tcp_established(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
     c->state = SOCKET_STATE_ESTABLISHED;
-    c->mss = (uint16_t)min32(c->peer_mss, c->path_mss);
-    /* K401: the MSS options leave TCP options out (RFC 6691), so every
-     * segment's 12 bytes of timestamp come out of the data. */
-    if (c->ts_ok)
-        c->mss = (uint16_t)(c->mss > 64 + TCP_TS_OPTION ? c->mss - TCP_TS_OPTION : 64);
-    if (c->mss < 64)
-        c->mss = 64;
+    c->mss = data_mss(c);
     c->cwnd = initial_window(c);
     c->t_rexmt = 0;
     c->backoff = 0;

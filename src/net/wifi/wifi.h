@@ -215,6 +215,8 @@ void     wifi_detach(struct wifi_hw *hw);
  * when asked), and the frames from the driver dropped for want of room. */
 uint64_t wifi_test_round_max_ns(bool reset);
 uint64_t wifi_test_rx_dropped(void);
+/* K1071: beacons naming the joined AP that did not match it, ignored. */
+uint64_t wifi_test_forged_beacons(void);
 /* Tests: the pause between a lost connection's later reconnect tries
  * (0: back to the 3 minutes). */
 void wifi_test_set_reconnect_pause(uint32_t ms);

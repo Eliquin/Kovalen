@@ -67,6 +67,12 @@ void ip_init(void);
  * -ENOBUFS... A lost packet is not an error: the transports cope. */
 int  ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
              const void *packet, size_t length);
+/* The same with IP_SEND_* flags. IP_SEND_MAY_FRAGMENT: a TCP segment
+ * without "don't fragment" (a path below TCP's floor, K1071; other
+ * protocols never set it). */
+int  ip_send_flags(uint32_t source, uint32_t destination, uint8_t protocol,
+                   const void *packet, size_t length, uint32_t flags);
+#define IP_SEND_MAY_FRAGMENT    0x1
 
 /* For a socket: which of our addresses talks to `destination`, and the
  * largest IP packet that goes there unfragmented. 0 or an error. */
@@ -105,6 +111,16 @@ void ip_input_packet(const uint8_t *ip, size_t length);
  * `when` (uptime ms), because a TCP timer was set sooner than it planned. */
 void ip_kick(void);
 void tcp_timer_hint(uint64_t when);
+
+/* K1071: an adapter's address `address` went (released: `error`
+ * -ENETDOWN; replaced by another: -EADDRNOTAVAIL). Called by
+ * net_set_address with net_lock held; the inet thread ends the TCP
+ * connections on it soon after (tcp_address_gone) - unless the address
+ * is ours again by then. */
+void ip_address_gone(uint32_t address, int error);
+/* Is `address` still one a connection may use: ours, or the test link's
+ * while a test has it? */
+bool ip_address_still_usable(uint32_t address);
 
 /* Reassembly of fragments (exposed for the tests). Returns the whole
  * datagram (header + data) in *out (kmalloc'd, the caller frees) when
@@ -187,6 +203,12 @@ struct tcp_conn {
     uint16_t mss;                       /* the most data we put in a segment */
     uint16_t peer_mss;                  /* what the peer's SYN allowed       */
     uint16_t path_mss;                  /* what our route allows             */
+    /* K1071, path MTU (tcp.c PATH MTU): lowered by an ICMP at
+     * pmtu_lowered_at (tcp_now), raised again TCP_PMTU_RAISE_MS later;
+     * pmtu_may_fragment: held at the floor, sent without "don't
+     * fragment". */
+    bool     pmtu_lowered, pmtu_may_fragment;
+    uint64_t pmtu_lowered_at;
     /* RFC 7323 timestamps (K401; tcp.c TIMESTAMPS). ts_ok: both SYNs
      * carried the option, so every segment does; syn_ts: the peer's SYN
      * did (our SYN-ACK offers it back). Our TSval is tcp_now() +
@@ -437,6 +459,11 @@ int  tcp_connect(struct sock *s);               /* sends the SYN          */
 void tcp_user_close(struct sock *s);            /* the handle was closed  */
 void tcp_shutdown_write(struct sock *s);        /* queue a FIN            */
 void tcp_abort(struct sock *s, int error);      /* RST, and forget it     */
+/* K1071 (the inet thread, no lock held): end, with `error`, every
+ * connection whose own address is `address` - or, for 0, every one whose
+ * address is no longer usable (ip_address_still_usable) - unless it is
+ * ours again. Listeners and TIME_WAIT stay. Returns how many ended. */
+size_t tcp_address_gone(uint32_t address, int error);
 void tcp_output(struct sock *s);                /* send what may be sent  */
 void tcp_send_window_update(struct sock *s);    /* after the program read */
 void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length);
@@ -543,6 +570,14 @@ extern uint32_t tcp_keepalive_idle_ms;
                                          * for this long: reset             */
 #define TCP_COOKIE_PERIOD_MS 64000      /* a SYN cookie's key lives two of these */
 #define TCP_DEFAULT_MSS     536         /* RFC 9293, without an MSS option   */
+/* Path MTU (K1071; tcp.c PATH MTU). A router's "fragmentation needed"
+ * lowers a connection's segments, never below TCP_PMTU_MIN: an MTU
+ * reported lower (or 0, from a router older than RFC 1191) holds the
+ * connection at the floor with "don't fragment" off, so a really small
+ * link fragments it instead of losing it. TCP_PMTU_RAISE_MS after the
+ * last lowering the route's own size is tried again (RFC 1191 6.3). */
+#define TCP_PMTU_MIN        552         /* 512 bytes of data + 40 of headers */
+#define TCP_PMTU_RAISE_MS   600000      /* RFC 1191 6.3: "10 minutes"       */
 #define TCP_RESETS_PER_S    100         /* resets to the network, all together */
 #define TCP_ACKS_PER_S      20          /* per connection: ACKs that answer
                                          * segments outside the window      */
@@ -562,6 +597,10 @@ struct tcp_stats {
     uint64_t time_wait_records,         /* K1059: sockets turned into records  */
              time_wait_evicted,         /* ... the oldest given way, table full */
              time_wait_reopened;        /* K1060: ended by a newer SYN          */
+    uint64_t address_gone,              /* K1071: ended, their address went     */
+             pmtu_lowered,              /* ... path MTU lowered by an ICMP      */
+             pmtu_floored,              /* ... of those, held at the floor      */
+             pmtu_raised;               /* ... raised again after the quiet time */
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;
