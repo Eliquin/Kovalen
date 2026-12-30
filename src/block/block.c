@@ -1508,27 +1508,127 @@ void block_set_sync_hook(int (*hook)(void))
     __atomic_store_n(&sync_hook, hook, __ATOMIC_RELEASE);
 }
 
-/* The flusher: writes dirty data every few seconds, so a crash or power
- * cut loses at most that much. */
+/*
+ * THE FLUSHER HANDS ITS ROUNDS ON (K1142). The flusher passes by a disk
+ * that is away (block_waiting) - but a disk can drop in the MIDDLE of
+ * the flusher's write to it (a stick pulled while it is written, a
+ * controller reset): that write then waits for the disk to come back,
+ * up to the reattach time (msc.c, ~20-38 s), and before K1142 the whole
+ * round waited with it - every other disk's dirty data stayed unwritten
+ * for that long (`a_waiting_usb_disk_does_not_hold_up_the_other_disks`
+ * met it by chance, 2 runs of 3). Making that write give up instead
+ * would hand filesystems a new kind of error in the middle of their
+ * syncs (an ext4 commit, a FAT update) for data that is only delayed, so
+ * the write keeps waiting - in its own thread - and the rounds go on
+ * without it: the driver calls block_will_wait before it waits, and the
+ * flusher on duty then gives the duty to a spare flusher thread, which
+ * takes the next round on time (it passes the away disk by, as every
+ * round does). The thread that waited becomes a spare when its round
+ * ends. One spare is made at boot; while it is in use, the flusher on
+ * duty makes another at the start of its round (a plain thread with
+ * nothing held, never from inside the driver's wait), up to
+ * FLUSHERS_MAX threads in all: with every one of
+ * them waiting, the rounds wait too, as before (FLUSHERS_MAX disks
+ * dropped mid-write at once). Two rounds at once are safe: each disk's
+ * writeback is one at a time (its cache_sync), syncs of a volume take its
+ * lock, and every other step is a look under cache_lock.
+ */
+#define FLUSHERS_MAX 4
+static struct spinlock   flusher_lock = SPINLOCK_INIT("disk flushers");
+static struct wait_queue flusher_queue = WAIT_QUEUE_INIT(flusher_queue, "disk flushers");
+static struct thread    *flusher_duty;      /* flusher_lock; read atomically */
+static unsigned          flushers, flushers_idle;   /* flusher_lock */
+static uint64_t          flusher_handovers;         /* flusher_lock */
+
+static int flusher_main(void *argument);
+
+void block_will_wait(void)
+{
+    struct thread *me = thread_current();
+    if (__atomic_load_n(&flusher_duty, __ATOMIC_ACQUIRE) != me)
+        return;                         /* (only the duty holder sets it to itself) */
+    uint64_t f = spin_lock_irqsave(&flusher_lock);
+    bool handed = flusher_duty == me && flushers_idle > 0;
+    if (handed) {
+        __atomic_store_n(&flusher_duty, NULL, __ATOMIC_RELEASE);
+        flusher_handovers++;
+        wait_queue_wake_all(&flusher_queue);
+    }
+    spin_unlock_irqrestore(&flusher_lock, f);
+    if (handed)
+        klog_detail("disk flusher: a disk went away during its write; another flusher "
+                    "thread writes the other disks meanwhile");
+}
+
+uint64_t block_test_flusher_handovers(void)
+{
+    uint64_t f = spin_lock_irqsave(&flusher_lock);
+    uint64_t n = flusher_handovers;
+    spin_unlock_irqrestore(&flusher_lock, f);
+    return n;
+}
+
+/* At the start of a round (nothing held): a spare ready, if there is
+ * none and room for one. Without memory the rounds go on without. */
+static void flusher_keep_spare(void)
+{
+    uint64_t f = spin_lock_irqsave(&flusher_lock);
+    bool make = flushers_idle == 0 && flushers < FLUSHERS_MAX;
+    if (make)
+        flushers++;                     /* counted now: one maker at a time */
+    spin_unlock_irqrestore(&flusher_lock, f);
+    if (!make)
+        return;
+    struct thread *t = thread_create("disk flusher", flusher_main, NULL);
+    if (t != NULL) {
+        thread_detach(t);
+        return;
+    }
+    f = spin_lock_irqsave(&flusher_lock);
+    flushers--;
+    spin_unlock_irqrestore(&flusher_lock, f);
+}
+
+/* One round: writes dirty data, so a crash or power cut loses at most
+ * FLUSH_INTERVAL_MS of it. */
+static void flusher_round(void)
+{
+    /* Filesystems first: they move their in-memory state (the FAT
+     * window, free counters) into the cache and sync their own disks.
+     * Cheap when nothing changed. Then whatever else is dirty (raw
+     * writes, partition tables). */
+    int (*hook)(void) = __atomic_load_n(&sync_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL)
+        hook();
+    /* Failed blocks are not in dirty_count: they wait for a person
+     * (WHEN WRITES FAIL), not for the flusher. */
+    mutex_lock(&cache_lock);
+    bool dirty = dirty_count > 0;
+    mutex_unlock(&cache_lock);
+    if (dirty)
+        block_sync_background();        /* a disk that is away: not waited for */
+}
+
+/* A flusher thread: on duty it runs a round every FLUSH_INTERVAL_MS;
+ * otherwise it is a spare and waits (idle) until the duty is free. */
 static int flusher_main(void *argument)
 {
     (void)argument;
+    struct thread *me = thread_current();
     for (;;) {
+        uint64_t f = spin_lock_irqsave(&flusher_lock);
+        if (flusher_duty != me && flusher_duty != NULL) {
+            flushers_idle++;
+            while (flusher_duty != NULL)
+                (void)wait_queue_wait_idle(&flusher_queue, &flusher_lock, WAIT_FOREVER);
+            flushers_idle--;
+        }
+        if (flusher_duty == NULL)
+            __atomic_store_n(&flusher_duty, me, __ATOMIC_RELEASE);
+        spin_unlock_irqrestore(&flusher_lock, f);
         thread_sleep_ms(FLUSH_INTERVAL_MS);
-        /* Filesystems first: they move their in-memory state (the FAT
-         * window, free counters) into the cache and sync their own disks.
-         * Cheap when nothing changed. Then whatever else is dirty (raw
-         * writes, partition tables). */
-        int (*hook)(void) = __atomic_load_n(&sync_hook, __ATOMIC_ACQUIRE);
-        if (hook != NULL)
-            hook();
-        /* Failed blocks are not in dirty_count: they wait for a person
-         * (WHEN WRITES FAIL), not for the flusher. */
-        mutex_lock(&cache_lock);
-        bool dirty = dirty_count > 0;
-        mutex_unlock(&cache_lock);
-        if (dirty)
-            block_sync_background();    /* a disk that is away: not waited for */
+        flusher_keep_spare();
+        flusher_round();
     }
     __builtin_unreachable();
 }
@@ -1971,10 +2071,16 @@ void block_init(void)
     if (missing > 0)
         klog_warn("block cache: no memory for %d of %d clustered I/O buffers", missing,
                   STAGING_LEVELS * STAGING_PER_LEVEL);
+    /* The flusher and its spare (THE FLUSHER HANDS ITS ROUNDS ON), both
+     * from the start: a test's memory counts never meet the spare being
+     * made later, unless a drop used it up. Without memory for the
+     * spare, the first round tries again. */
+    flushers = 1;
     struct thread *t = thread_create("disk flusher", flusher_main, NULL);
     if (t == NULL)
         panic("block_init: can't start the flusher thread");
     thread_detach(t);
+    flusher_keep_spare();
 }
 
 /* ------------------------------------------------- generation, claims -- */

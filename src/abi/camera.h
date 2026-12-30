@@ -32,7 +32,9 @@
  *     handle (kernel object type 14, RIGHT_READ only: it can't be sent to
  *     another program - the person allowed THIS program). One program at
  *     a time: the camera is in use (-EBUSY) while another holds it;
- *     CAMERA_INFO's rule says who. The configuration asks for a size and
+ *     CAMERA_INFO's rule says who. A stream that is ending (stopped,
+ *     failed or closed, its camera still being stopped) is waited for,
+ *     up to 10 s, before -EBUSY: closing and opening again at once works. The configuration asks for a size and
  *     a speed (0: the driver's choice - the largest picture up to
  *     1280x720 that comes at 15 frames a second or more, uncompressed
  *     YUY2 where the bus has the room, else Motion JPEG) and the formats

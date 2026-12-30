@@ -88,7 +88,11 @@
  * caller must keep that rule.
  * The flusher does not wait for a disk that is away (block_waiting,
  * block_sync_background), nor does making room in the cache; at shutdown
- * nothing waits any more (block_shutting_down).
+ * nothing waits any more (block_shutting_down). A disk that drops in the
+ * middle of the flusher's own write makes that write wait, but before it
+ * waits (transport_get, wait_off) block_will_wait lets a spare flusher
+ * thread take the rounds on, so the other disks are written meanwhile
+ * (K1142).
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -412,6 +416,7 @@ static const struct msc_transport *transport_get(struct msc_disk *d, bool wait)
     uint64_t limit = timer_deadline_ms((uint64_t)__atomic_load_n(&reattach_ms, __ATOMIC_RELAXED) +
                                        GONE_WAIT_MS + CANDIDATE_WAIT_MS);
     const struct msc_transport *t = NULL;
+    bool told = false;
     uint64_t flags = state_lock(d);
     for (;;) {
         if (d->state == MSC_ATTACHED && !*d->t->gone) {
@@ -421,6 +426,15 @@ static const struct msc_transport *transport_get(struct msc_disk *d, bool wait)
         }
         if (!wait || d->state == MSC_LOST || block_shutting_down() || timer_ticks() >= limit)
             break;                      /* (shutting down: nothing waits) */
+        if (!told) {
+            /* About to wait: the flusher hands its rounds on first (K1142;
+             * without our spinlock), then everything is looked at again. */
+            told = true;
+            state_unlock(d, flags);
+            block_will_wait();
+            flags = state_lock(d);
+            continue;
+        }
         /* Gone but not seen yet, going, or waiting: its thread moves it
          * on (it looks every 200 ms). The 250 ms wake is a safety net. */
         uint64_t next = timer_deadline_ms(250);
@@ -446,6 +460,7 @@ static bool wait_off(struct msc_disk *d, const struct msc_transport *t)
 {
     if (d->alone)
         return false;
+    block_will_wait();                  /* the flusher hands its rounds on (K1142) */
     uint64_t limit = timer_deadline_ms(GONE_WAIT_MS);
     uint64_t flags = state_lock(d);
     while (d->state == MSC_ATTACHED && d->t == t && timer_ticks() < limit) {

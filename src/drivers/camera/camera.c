@@ -64,6 +64,19 @@
  * revoke's end sees the new stream, or the open's second look sees the
  * revoke. The switch works the same way.
  *
+ * AN OPEN WHILE A STREAM ENDS (K1140): a stream that is ending - marked
+ * broken, stopped or gone and being stopped (the ender, a STOP, its
+ * reader), or its last handle gone and stream_destroy stopping it
+ * (`closing`) - is still `current` until its device stopped (above). An
+ * OPEN that finds such a stream waits for it to leave (every clearing of
+ * `current` wakes the readers' queue), at most CAMERA_END_WAIT_MS, and
+ * only then says -EBUSY: a program that closes its handle and opens the
+ * camera again at once (the Camera app changing its picture size, or one
+ * whose stream failed) must not be told that another program has it.
+ * Before K1140 that OPEN said -EBUSY while the ender was still stopping
+ * the failed stream (a full `make test` met it). A stream that runs and
+ * is not closing is another program's: -EBUSY at once, as before.
+ *
  * THE INDICATOR must see every use, however short: a program whose
  * stream ended stays in CAMERA_LIST for CAMERA_RECENT_MS.
  *
@@ -102,6 +115,12 @@
 #define FPS_SAMPLES         16
 #define SHUTTER_CACHE_MS    1000
 #define SWITCH_FILE         "camera-switch"
+/* How long an OPEN waits for an ending stream to let go of the camera (AN
+ * OPEN WHILE A STREAM ENDS): longer than a stop takes even when the
+ * camera answers nothing (xhci.c: Stop Endpoint and Configure Endpoint at
+ * COMMAND_TIMEOUT_MS each, SET_INTERFACE twice), short enough that a
+ * stuck one still ends in -EBUSY. */
+#define CAMERA_END_WAIT_MS  10000
 
 struct camera_sink {
     struct spinlock lock;
@@ -133,6 +152,7 @@ struct camera_stream {
     bool     readable;
     struct mutex run_lock;                  /* started, and the device calls */
     bool     started;                       /* the device streams for us    */
+    bool     closing;                       /* its last handle went (cam.lock) */
 };
 
 static struct {
@@ -477,11 +497,14 @@ static void stream_end(struct camera_stream *s)
     }
     mutex_unlock(&s->run_lock);
     mutex_lock(&cam.lock);
-    if (cam.current == s) {
+    bool left = cam.current == s;
+    if (left) {
         recent_add_locked(s);
         cam.current = NULL;
     }
     mutex_unlock(&cam.lock);
+    if (left)
+        wake_readers();                         /* an OPEN may wait for this */
 }
 
 /* Tests: run inside the window a closing stream is in - no reference
@@ -498,6 +521,10 @@ static void stream_destroy(struct kobject *object)
 {
     struct camera_stream *s = stream_of(object);
     void (*hook)(void) = __atomic_load_n(&destroy_hook, __ATOMIC_ACQUIRE);
+    /* Ending now (AN OPEN WHILE A STREAM ENDS): an OPEN waits for it. */
+    mutex_lock(&cam.lock);
+    s->closing = true;
+    mutex_unlock(&cam.lock);
     if (hook != NULL)
         hook();
     stream_end(s);
@@ -571,30 +598,59 @@ int camera_open(const struct camera_who *who, const struct camera_config *config
     int ender = ender_start();
     if (ender < 0)
         return ender;
-    /* Reserve the camera (ONE PROGRAM AT A TIME). */
-    mutex_lock(&cam.lock);
-    switch_load_locked();
-    struct camera_device *dev = NULL;
-    bool any = false;
-    for (unsigned i = 0; i < cam.count && dev == NULL; i++) {
-        any = true;
-        if (cam.devices[i]->usable && !cam.devices[i]->gone)
-            dev = cam.devices[i];
+    /* Reserve the camera (ONE PROGRAM AT A TIME); a stream that is ending
+     * is waited for (AN OPEN WHILE A STREAM ENDS). */
+    uint64_t until = timer_deadline_ms(CAMERA_END_WAIT_MS);
+    struct camera_device *dev;
+    int err;
+    for (;;) {
+        uint64_t seen;
+        {
+            uint64_t f = spin_lock_irqsave(&wake_lock);
+            seen = generation;
+            spin_unlock_irqrestore(&wake_lock, f);
+        }
+        mutex_lock(&cam.lock);
+        switch_load_locked();
+        dev = NULL;
+        bool any = false;
+        for (unsigned i = 0; i < cam.count && dev == NULL; i++) {
+            any = true;
+            if (cam.devices[i]->usable && !cam.devices[i]->gone)
+                dev = cam.devices[i];
+        }
+        err = 0;
+        bool ending = false;
+        if (cam.off)
+            err = -EACCES;
+        else if (dev == NULL)
+            err = any ? -ENOSYS : cam.broken ? -EIO : -ENODEV;
+        else if (cam.current != NULL || cam.opening) {
+            err = -EBUSY;
+            /* (The memory is valid while cam.lock is held: THE LAST
+             * HANDLE AND `current`.) */
+            ending = !cam.opening &&
+                     (__atomic_load_n(&cam.current->state, __ATOMIC_ACQUIRE) != STATE_RUNNING ||
+                      cam.current->closing);
+        }
+        if (err == 0) {
+            cam.opening = true;
+            dev->ops->get(dev);
+        }
+        mutex_unlock(&cam.lock);
+        if (err == 0)
+            break;
+        if (!ending || timer_ticks() >= until)
+            return err;
+        uint64_t f = spin_lock_irqsave(&wake_lock);
+        int w = 0;
+        while (generation == seen && w == 0)
+            w = wait_queue_wait_interruptible(&readers, &wake_lock, until);
+        spin_unlock_irqrestore(&wake_lock, f);
+        if (w == -EINTR)
+            return -EINTR;
+        /* (Timed out: looked at once more, then -EBUSY.) */
     }
-    int err = 0;
-    if (cam.off)
-        err = -EACCES;
-    else if (dev == NULL)
-        err = any ? -ENOSYS : cam.broken ? -EIO : -ENODEV;
-    else if (cam.current != NULL || cam.opening)
-        err = -EBUSY;
-    if (err == 0) {
-        cam.opening = true;
-        dev->ops->get(dev);
-    }
-    mutex_unlock(&cam.lock);
-    if (err < 0)
-        return err;
 
     struct camera_stream *s = NULL;
     struct camera_mode mode;
@@ -661,11 +717,14 @@ int camera_open(const struct camera_who *who, const struct camera_config *config
     mutex_unlock(&s->run_lock);
     if (err < 0) {
         mutex_lock(&cam.lock);
-        if (cam.current == s) {
+        bool left = cam.current == s;
+        if (left) {
             cam.current = NULL;
             cam.opened--;                       /* it never showed a picture */
         }
         mutex_unlock(&cam.lock);
+        if (left)
+            wake_readers();
         kobject_put(&s->object);                /* stream_destroy lets go */
         return err;
     }
