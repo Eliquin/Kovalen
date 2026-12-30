@@ -15,6 +15,13 @@ int  rtc_read(struct date_time *out);
 /* Read the clock once at boot, to make time_now() work. */
 void rtc_init(void);
 
+/* One CMOS register (index 0-0x7F; bit 7, the NMI mask, is never set),
+ * read or written as one step under the lock the clock code uses. For
+ * the firmware's AML, whose port 0x70/0x71 accesses acpi_os.c emulates
+ * (K1056). */
+uint8_t rtc_cmos_read(uint8_t reg);
+void rtc_cmos_write(uint8_t reg, uint8_t value);
+
 /* K104: start the thread that lines the clock up with the chip's second
  * boundaries (needs the scheduler). rtc_aligned(): it has found one. */
 void rtc_align_start(void);

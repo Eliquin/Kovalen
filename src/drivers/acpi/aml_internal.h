@@ -16,8 +16,9 @@
 /* A While loop in AML gives up after this many seconds (ACPICA's
  * AcpiGbl_MaxLoopIterations is a time in seconds, despite its name). */
 #define AML_LOOP_LIMIT_S        5
-/* A wait ACPICA asks to last "forever" (0xFFFF: a mutex, an Acquire, a
- * Wait) gives up after this long, with AE_TIME. */
+/* A wait AML asks to last "forever" (0xFFFF: an Acquire, a Wait, a
+ * Serialized method, the Global Lock) gives up after this long, with
+ * AE_TIME. ACPICA's own locks are never cut (acpi_os.c, K1053). */
 #define AML_FOREVER_LIMIT_MS    30000
 /* Error lines from ACPICA written to the kernel log; after that they are
  * only counted (a firmware bug in a GPE method could repeat forever). */
@@ -33,7 +34,14 @@ struct aml_counters {
     uint64_t gpes;              /* GPE events dispatched                      */
     uint64_t notifies;
     uint64_t deferred_dropped;  /* work that found its queue full             */
-    uint64_t waits_cut;         /* "forever" waits that hit the limit         */
+    uint64_t waits_cut;         /* "forever" waits AML asked for, cut          */
+    uint64_t internal_waits_long; /* waits on ACPICA's own locks past the limit
+                                   * (never cut: a warning, K1053)            */
+    uint64_t ports_emulated;    /* AML's 0xCF8-0xCFF / 0x70-0x71 accesses done
+                                 * whole under the kernel's locks (K1056)   */
+    uint64_t ports_refused;     /* ...ones the pair could not have meant     */
+    uint64_t ports_nmi_mask_dropped; /* CMOS index writes with bit 7 (the NMI
+                                      * mask) set: written without it        */
     uint64_t lines_suppressed;  /* log lines over AML_LOG_LINES_MAX           */
     uint64_t maps_made;         /* AcpiOsMapMemory: new mappings made         */
     uint64_t maps_reused;       /* ...a kept one taken back instead (K281)    */
@@ -50,6 +58,17 @@ void aml_count_error(void);
  * logged the first time (`what` says what asked), counted. */
 bool aml_os_memory_allowed(uint64_t pa, uint64_t length, const char *what);
 uint64_t aml_os_memory_refused(void);
+
+/* After AcpiInitializeSubsystem, before any AML runs: mark ACPICA's own
+ * locks (the interpreter and namespace mutexes, the _OSI mutex, the
+ * namespace reader/writer lock), whose "forever" waits are never cut
+ * (acpi_os.c, K1053). False if one of them is missing. */
+bool aml_os_mark_internal_mutexes(void);
+/* Tests: the limit of a "forever" wait AML asks for, in ms (0: the
+ * default AML_FOREVER_LIMIT_MS); and whether `m` is one of ACPICA's own
+ * locks. */
+void aml_os_test_forever_limit(uint32_t ms);
+bool aml_os_test_mutex_is_internal(ACPI_MUTEX m);
 
 /* Start the two worker threads behind AcpiOsExecute (one for GPE methods
  * and EC queries, one for notifications). Before AcpiEnableSubsystem. */
@@ -93,6 +112,12 @@ uint64_t aml_gpe_poll(uint64_t now_ms);
  * and what the storm logic thinks of `gpe` (true: switched off). */
 void aml_gpe_test_storm(uint32_t gpe, uint32_t events, uint64_t first_backoff_ms);
 bool aml_gpe_test_state(uint32_t gpe, uint32_t *storms, uint64_t *back_at);
+/* Tests: one event for `gpe` through ACPICA's real GPE dispatch (aml.c:
+ * the global handler, then AcpiEvGpeDispatch, under the GPE lock); false
+ * if the GPE does not exist. And the GPE's hardware enable bit and its
+ * mask, as ACPICA reports them. */
+bool aml_gpe_test_dispatch(uint32_t gpe);
+bool aml_gpe_test_hw(uint32_t gpe, bool *enabled, bool *masked);
 /* The full path of a namespace node, cut to fit. */
 void aml_node_path(ACPI_HANDLE handle, char *out, size_t size);
 
