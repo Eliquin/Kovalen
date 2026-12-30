@@ -26,7 +26,9 @@
  * that can't be had, a message, the power button's question and a
  * progress box are drawn plainly instead (plain_draw: the text and the
  * buttons, no toolkit), so "X has stopped working" and the question are
- * shown whatever state memory is in. The Run and About boxes, which the
+ * shown whatever state memory is in. A plain progress box keeps the
+ * toolkit box's rows (K933): its line, the bar with the Transfers button
+ * right of it, and the counts. The Run and About boxes, which the
  * person asks for, say instead that memory is short.
  *
  * Agents. The buttons that act on the machine (Shut down, Restart, Run's
@@ -1065,6 +1067,10 @@ static void dialog_update(kui_app *app, void *state, const struct kui_msg *m, vo
 #define PLAIN_GAP      8
 #define PLAIN_FOOTER   (PLAIN_BUTTON_H + 2 * 11)
 #define PLAIN_WIDTH    400
+#define PLAIN_TEXT_X   (PLAIN_PAD + 32 + 12)    /* right of the icon       */
+#define PLAIN_TX       24               /* a progress box's Transfers button */
+#define PLAIN_BAR_H    8
+#define PLAIN_HIT_TX   MAX_BUTTONS      /* hover/pressed: the Transfers button */
 
 static struct gfx_rect plain_button(const struct window *w, int i)
 {
@@ -1072,6 +1078,50 @@ static struct gfx_rect plain_button(const struct window *w, int i)
     int32_t total = d->button_count * PLAIN_BUTTON_W + (d->button_count - 1) * PLAIN_GAP;
     int32_t x = w->shown.width - PLAIN_PAD - total + i * (PLAIN_BUTTON_W + PLAIN_GAP);
     return gfx_rect_make(x, w->shown.height - PLAIN_FOOTER + 11, PLAIN_BUTTON_W, PLAIN_BUTTON_H);
+}
+
+/* A plain progress box's rows (K933), as view_progress lays them out:
+ * the line, then the bar with the square Transfers button right of it,
+ * then the counts in the small font. */
+static int32_t plain_bar_row_y(void)
+{
+    return PLAIN_PAD + 6 + desktop.font->line_height + PROGRESS_GAP;
+}
+
+static struct gfx_rect plain_transfers(const struct window *w)
+{
+    return gfx_rect_make(w->shown.width - PLAIN_PAD - PLAIN_TX, plain_bar_row_y(), PLAIN_TX,
+                         PLAIN_TX);
+}
+
+static void plain_draw_progress(struct gfx_surface *s, const struct window *w,
+                                const struct dialog *d)
+{
+    int32_t x = PLAIN_TEXT_X, width = s->width - x - PLAIN_PAD;
+    gfx_draw_text_fit(s, desktop.font, x, PLAIN_PAD + 6, d->line, width, TEXT_DARK);
+    struct gfx_rect tx = plain_transfers(w);
+    struct gfx_rect track = gfx_rect_make(x, tx.y + (PLAIN_TX - PLAIN_BAR_H) / 2,
+                                          tx.x - 8 - x, PLAIN_BAR_H);
+    gfx_fill_round_rect(s, track, PLAIN_BAR_H / 2, gfx_rgb(0xDF, 0xDF, 0xDF));
+    if (d->permille > 0) {              /* not known (-1): the track alone */
+        struct gfx_rect done = track;
+        done.w = (int32_t)((int64_t)track.w * d->permille / 1000);
+        if (done.w < PLAIN_BAR_H)
+            done.w = PLAIN_BAR_H;       /* a sliver still shows as a dot */
+        gfx_fill_round_rect(s, done, PLAIN_BAR_H / 2, ACCENT);
+    }
+    /* An icon button, as the toolkit's: a face only under the pointer. */
+    if (d->hover == PLAIN_HIT_TX)
+        draw_button(s, tx, "", true, d->pressed == PLAIN_HIT_TX, false);
+    /* the panel's Transfers glyph: two arrows, one each way (panel.c) */
+    float cx = (float)tx.x + (float)tx.w / 2.0f, cy = (float)tx.y + (float)tx.h / 2.0f;
+    float x0 = cx - 6.0f, x1 = cx + 5.0f;
+    gfx_draw_line_smooth(s, x0, cy - 3.0f, x1, cy - 3.0f, 1.5f, TEXT_DARK);
+    gfx_draw_line_smooth(s, x1 - 3.0f, cy - 6.0f, x1, cy - 3.0f, 1.5f, TEXT_DARK);
+    gfx_draw_line_smooth(s, x0, cy + 3.5f, x1, cy + 3.5f, 1.5f, TEXT_DARK);
+    gfx_draw_line_smooth(s, x0 + 3.0f, cy + 6.5f, x0, cy + 3.5f, 1.5f, TEXT_DARK);
+    gfx_draw_text_fit(s, desktop.font_small, x, tx.y + PLAIN_TX + PROGRESS_GAP, d->detail,
+                      width, TEXT_GREY);
 }
 
 static void plain_draw(struct window *w)
@@ -1087,7 +1137,11 @@ static void plain_draw(struct window *w)
         draw_button(s, plain_button(w, i), d->buttons[i], d->hover == i,
                     d->pressed == i && d->hover == i, i == 0);
     gfx_blend(s, PLAIN_PAD, PLAIN_PAD, &d->icon->medium, gfx_surface_rect(&d->icon->medium), 255);
-    int32_t x = PLAIN_PAD + 32 + 12;
+    if (d->progress) {
+        plain_draw_progress(s, w, d);
+        return;
+    }
+    int32_t x = PLAIN_TEXT_X;
     gfx_draw_text_wrapped(s, desktop.font,
                           gfx_rect_make(x, PLAIN_PAD + 6, s->width - x - PLAIN_PAD,
                                         s->height - PLAIN_FOOTER - PLAIN_PAD - 6),
@@ -1096,7 +1150,8 @@ static void plain_draw(struct window *w)
 
 static int32_t plain_height(const struct dialog *d)
 {
-    int32_t text_h = d->progress ? 3 * desktop.font->line_height
+    int32_t text_h = d->progress ? desktop.font->line_height + PROGRESS_GAP + PLAIN_TX +
+                                       PROGRESS_GAP + desktop.font_small->line_height
                                  : gfx_text_wrapped_height(desktop.font, d->text,
                                                            PLAIN_WIDTH - PLAIN_PAD * 2 - 44);
     int32_t body = text_h + 12 > 32 ? text_h + 12 : 32;
@@ -1598,11 +1653,13 @@ static void dialog_pointer(struct window *w, const struct input_event *e)
         settle(d);
         return;
     }
-    /* Plain: the buttons alone. */
+    /* Plain: the buttons alone, and a progress box's Transfers button. */
     int hit = -1;
     for (int i = 0; i < d->button_count; i++)
         if (gfx_rect_contains(plain_button(w, i), e->x, e->y))
             hit = i;
+    if (d->progress && gfx_rect_contains(plain_transfers(w), e->x, e->y))
+        hit = PLAIN_HIT_TX;
     bool changed = hit != d->hover;
     d->hover = hit;
     if ((e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT)) {
@@ -1612,8 +1669,16 @@ static void dialog_pointer(struct window *w, const struct input_event *e)
         int pressed = d->pressed;
         d->pressed = -1;
         if (pressed >= 0 && pressed == hit) {
-            d->chosen = hit;
+            /* Transfers opens the window and the box stays (as the
+             * toolkit's button; a person's click: the plain box has no
+             * meaning tree for an agent to press with). */
+            if (hit == PLAIN_HIT_TX)
+                d->open_transfers = true;
+            else
+                d->chosen = hit;
             act(d);                     /* may close w */
+            if (hit == PLAIN_HIT_TX)
+                paint(d, true);
             return;
         }
         changed = true;
@@ -2656,6 +2721,48 @@ static void dialogs_checks(const char *root)
     CHECK(d != NULL && d->kind == DIALOG_MESSAGE && strstr(d->text, "short of memory") != NULL,
           "Run says memory is short");
     close_all();
+    /* K933: a plain progress box keeps the toolkit box's rows - the line,
+     * the bar (the share done in the accent, the rest the track) with the
+     * Transfers button right of it, the counts - and the button opens
+     * Transfers while the box stays. */
+    pi = (struct progress_info){ .line = "Copying report.pdf", .detail = "1 of 2 items",
+                                 .permille = 500 };
+    (void)progress_box_open("Copying to the desktop", &pi);
+    d = last_open();
+    CHECK(d != NULL && d->app == NULL && d->progress && d->w != NULL,
+          "a progress box is drawn plainly without kui");
+    if (d != NULL && d->w != NULL) {
+        paint(d, true);
+        struct gfx_rect ptx = plain_transfers(d->w);
+        int32_t bar_y = ptx.y + PLAIN_TX / 2;
+        int32_t bar_x0 = PLAIN_TEXT_X, bar_x1 = ptx.x - 8;
+        uint32_t done_px = gfx_get_pixel(&d->w->shown, bar_x0 + (bar_x1 - bar_x0) / 4, bar_y);
+        uint32_t left_px = gfx_get_pixel(&d->w->shown, bar_x0 + (bar_x1 - bar_x0) * 3 / 4, bar_y);
+        CHECK(ptx.x > bar_x0 + 200 && ptx.y > PLAIN_PAD + 6 &&
+              ptx.y + ptx.h < d->w->shown.height - PLAIN_FOOTER,
+              "its Transfers button sits right of the bar, between the line and the footer");
+        CHECK((done_px & 0xFFFFFF) == (ACCENT & 0xFFFFFF) &&
+              (left_px & 0xFFFFFF) == (gfx_rgb(0xDF, 0xDF, 0xDF) & 0xFFFFFF),
+              "its bar: half in the accent, half the track (0x%x, 0x%x)", done_px, left_px);
+        test.transfers_opened = 0;
+        struct input_event pin = { .x = ptx.x + ptx.w / 2, .y = ptx.y + ptx.h / 2 };
+        dialog_pointer(d->w, &pin);
+        pin.changed = pin.buttons = BUTTON_LEFT;
+        dialog_pointer(d->w, &pin);
+        pin.buttons = 0;
+        dialog_pointer(d->w, &pin);
+        CHECK(test.transfers_opened == 1 && d->used,
+              "its Transfers button opens Transfers; the box stays (%d)", test.transfers_opened);
+        struct gfx_rect cancel = plain_button(d->w, 0);
+        pin = (struct input_event){ .x = cancel.x + 4, .y = cancel.y + 4 };
+        dialog_pointer(d->w, &pin);
+        pin.changed = pin.buttons = BUTTON_LEFT;
+        dialog_pointer(d->w, &pin);
+        pin.buttons = 0;
+        dialog_pointer(d->w, &pin);
+        CHECK(!d->used && test.transfers_opened == 1, "... and Cancel closes it");
+    }
+    close_all();
     test.no_kui = false;
 
     /* The text size: the fixed heights grow with it (at 200 % nothing is
@@ -2693,6 +2800,7 @@ static const struct dialog_picture dialog_pictures[] = {
     { "progress-long", 0x567ffba45488dff5ull },
     { "progress-waiting", 0x9757177b69e9ef26ull },
     { "message-light", 0x1917e95095b29ee3ull }, { "message-plain", 0xc5fd4d606e5c0425ull },
+    { "progress-plain", 0x4d6c23a660a765d7ull },
 };
 
 static int dialogs_pictures(void)
@@ -2711,7 +2819,7 @@ static int dialogs_pictures(void)
         struct system_choices before = desktop.choices;
         if (strcmp(name, "message-light") == 0)
             desktop.choices.dark = 0;
-        test.no_kui = strcmp(name, "message-plain") == 0;
+        test.no_kui = strcmp(name, "message-plain") == 0 || strcmp(name, "progress-plain") == 0;
         if (strncmp(name, "message", 7) == 0 && strcmp(name, "message-long") != 0) {
             message_box("Notepad", "Notepad has stopped working.", "info");
         } else if (strcmp(name, "message-long") == 0) {

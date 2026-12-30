@@ -13,6 +13,9 @@
  *                                       no permission check answers first
  *   abi_v1_old_binaries_still_run       programs built from pinned v1
  *                                       sources (tests/abi-v1/)
+ *   abi_v1_era_abiprobe_still_passes    abiprobe as built while the
+ *                                       interface was v1, from that
+ *                                       commit (K463; tests/abi-v1/era.sh)
  *   agent_grants_refuse_reserved_fields the reserved rule for struct
  *                                       agent_grant (K462), which
  *                                       abiprobe can't reach (below)
@@ -25,16 +28,22 @@
 #include "lib/string.h"
 #include "proc/port.h"
 #include "abi/agent.h"
+#include "lib/errno.h"
 
-/* Run abiprobe with `mode` (NULL: the default checks) as `cred` (NULL: the kernel's own, root); its exit
- * code (the number of failed checks), or -1 if it didn't start or hung. */
-static int run_probe(const char *mode, const struct cred *cred)
+/* Run `program` (abiprobe or the v1-era abiv1era) with `mode` (NULL:
+ * the default checks) as `cred` (NULL: the kernel's own, root); its exit
+ * code (the number of failed checks), -1 if it didn't start or hung, or
+ * -ENOENT (with `missing_ok`) when it isn't on the image. */
+static int run_program(const char *program, const char *mode, const struct cred *cred,
+                       bool missing_ok)
 {
-    const char *argv[] = { "abiprobe", mode };
+    const char *argv[] = { program, mode };
     struct process *p = NULL;
-    int err = process_spawn_as("abiprobe", argv, mode != NULL ? 2 : 1, NULL, "/", 0, cred, &p);
+    int err = process_spawn_as(program, argv, mode != NULL ? 2 : 1, NULL, "/", 0, cred, &p);
+    if (err == -ENOENT && missing_ok)
+        return -ENOENT;
     if (err != 0) {
-        kprintf("(abiprobe didn't start: %d) ", err);
+        kprintf("(%s didn't start: %d) ", program, err);
         return -1;
     }
     int code = -1;
@@ -45,6 +54,11 @@ static int run_probe(const char *mode, const struct cred *cred)
     }
     process_release(p);
     return code;
+}
+
+static int run_probe(const char *mode, const struct cred *cred)
+{
+    return run_program("abiprobe", mode, cred, false);
 }
 
 KTEST(abi_v1_programs_still_work)
@@ -97,6 +111,29 @@ KTEST(abi_v1_old_binaries_still_run)
         process_release(p);
         KCHECK_EQ(code, 0);
     }
+}
+
+/*
+ * K463: the stronger old-binary check. abiv1era is abiprobe built from
+ * the last commit whose interface was v1 alone (8b49635, before
+ * v1.1.lock), by that tree's own headers, library, start code and linker
+ * script (tests/abi-v1/era.sh) - an app built while v1 was new, not a
+ * header written out by hand. Its default checks and the reserved rule
+ * must still pass on today's kernel, as they did on that day's. It is on
+ * the image only when the build had the commit (a full clone, or
+ * KOVALEN_ABI_V1_FETCH=1); without it this says it was skipped, and why.
+ */
+KTEST(abi_v1_era_abiprobe_still_passes)
+{
+    int code = run_program("abiv1era", NULL, NULL, true);
+    if (code == -ENOENT) {
+        kprintf("(skipped: abiv1era is not on this image - the build's git history lacked "
+                "the v1-era commit; see tests/abi-v1/era.sh) ");
+        return;
+    }
+    KCHECK_EQ(code, 0);                         /* failed checks, if any */
+    struct cred root = CRED_ROOT;
+    KCHECK_EQ(run_program("abiv1era", "reserved", &root, false), 0);
 }
 
 /*

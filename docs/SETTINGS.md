@@ -72,8 +72,11 @@ Privacy & Security.
   entries), Open Trash (Files), Empty Trash after a question (transferk
   jobs: journaled, with Transfers' progress; refused in a program run as
   administrator), and auto-delete after 1 hour, 24 hours, 7 days or 30
-  days (`[files] trash_auto_delete`, system domain) - carried out by
-  transferk itself (docs/TRANSFERS.md section 17).
+  days (`[files] trash_auto_delete`, system domain), empty when the
+  disk's free space is under 5, 10 or 20 per cent (`trash_when_low`)
+  and keep the Trash under 1, 5, 10 or 50 GB (`trash_max_size`), the
+  oldest items first (K895; all three off by default) - carried out by
+  transferk itself (docs/TRANSFERS.md sections 17 and 17a).
 - **Clipboard** (`clipboard`, person-only): what is on the clipboard now,
   Clear, and the history (abi/clipboard.h "THE HISTORY"): off unless
   turned on; 10/25/50/100 items plus up to 25 pinned; clear at log-out;

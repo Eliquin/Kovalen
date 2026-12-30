@@ -74,6 +74,17 @@
  *                                  midway drops it and the next sweep
  *                                  looks again; docs/TRANSFERS.md 17)
  *                                                             (never)
+ *   [files]         trash_when_low  never | 5 | 10 | 20: when the free
+ *                                  space of the Trash's volume falls under
+ *                                  this per cent of it, the oldest items
+ *                                  in the Trash are deleted for good until
+ *                                  it is back (as Windows' Storage Sense;
+ *                                  K895; docs/TRANSFERS.md 17)   (never)
+ *   [files]         trash_max_size  none | 1gb | 5gb | 10gb | 50gb: the
+ *                                  Trash's most; past it the oldest items
+ *                                  are deleted for good until it is under
+ *                                  again (the Recycle Bin's size; K895)
+ *                                                             (none)
  *   [clipboard]     history        yes | no: keep the last items copied,
  *                                  for paste-again (the kernel keeps them,
  *                                  only for this account; proc/clipboard.h
@@ -118,6 +129,10 @@ enum system_agent_requests { SYSTEM_AGENTS_ASK, SYSTEM_AGENTS_NEVER };
 enum system_name_clash { SYSTEM_CLASH_ASK, SYSTEM_CLASH_RENAME };
 enum system_trash_age { SYSTEM_TRASH_NEVER, SYSTEM_TRASH_1H, SYSTEM_TRASH_24H,
                         SYSTEM_TRASH_7D, SYSTEM_TRASH_30D, SYSTEM_TRASH_AGE_COUNT };
+enum system_trash_low { SYSTEM_TRASH_LOW_NEVER, SYSTEM_TRASH_LOW_5, SYSTEM_TRASH_LOW_10,
+                        SYSTEM_TRASH_LOW_20, SYSTEM_TRASH_LOW_COUNT };
+enum system_trash_max { SYSTEM_TRASH_MAX_NONE, SYSTEM_TRASH_MAX_1G, SYSTEM_TRASH_MAX_5G,
+                        SYSTEM_TRASH_MAX_10G, SYSTEM_TRASH_MAX_50G, SYSTEM_TRASH_MAX_COUNT };
 
 #define SYSTEM_LIGHT_FROM_DEFAULT 7u
 #define SYSTEM_DARK_FROM_DEFAULT  19u
@@ -150,6 +165,19 @@ static const char *const system_trash_age_names[SYSTEM_TRASH_AGE_COUNT] = {
 static const uint32_t system_trash_age_seconds[SYSTEM_TRASH_AGE_COUNT] = {
     0, 3600u, 24u * 3600u, 7u * 24u * 3600u, 30u * 24u * 3600u
 };
+/* K895: empty the Trash, oldest first, when the volume's free space is
+ * under this per cent of it (0: never) ... */
+static const char *const system_trash_low_names[SYSTEM_TRASH_LOW_COUNT] = {
+    "never", "5", "10", "20"
+};
+static const uint8_t system_trash_low_percent[SYSTEM_TRASH_LOW_COUNT] = { 0, 5, 10, 20 };
+/* ... or when it holds more than this many bytes (0: no limit). */
+static const char *const system_trash_max_names[SYSTEM_TRASH_MAX_COUNT] = {
+    "none", "1gb", "5gb", "10gb", "50gb"
+};
+static const uint64_t system_trash_max_bytes[SYSTEM_TRASH_MAX_COUNT] = {
+    0, 1ull << 30, 5ull << 30, 10ull << 30, 50ull << 30
+};
 static const uint32_t system_clip_history_sizes[] = { 10, 25, 50, 100 };
 #define SYSTEM_CLIP_HISTORY_SIZE_COUNT 4
 #define SYSTEM_CLIP_HISTORY_DEFAULT    25
@@ -174,6 +202,8 @@ struct system_prefs {
     bool     verify_copies;         /* [files] verify_copies (TR6)       */
     bool     notify_done;           /* [files] notify_done (K821)        */
     uint8_t  trash_auto_delete;     /* enum system_trash_age             */
+    uint8_t  trash_when_low;        /* enum system_trash_low (K895)      */
+    uint8_t  trash_max_size;        /* enum system_trash_max (K895)      */
     bool     clip_history;          /* [clipboard] history               */
     uint8_t  clip_history_size;     /* 10, 25, 50 or 100                 */
     bool     clip_clear_at_logout;  /* [clipboard] clear_at_logout       */
@@ -248,7 +278,8 @@ static inline void system_prefs_defaults(struct system_prefs *p)
         .dark_from = SYSTEM_DARK_FROM_DEFAULT, .accent = 0, .scale = 100, .text_size = 100,
         .week_start = 1, .date_format = SYSTEM_DATE_DMY, .temperature = SYSTEM_TEMP_CELSIUS,
         .agent_requests = SYSTEM_AGENTS_ASK, .name_clash = SYSTEM_CLASH_ASK,
-        .trash_auto_delete = SYSTEM_TRASH_NEVER, .clip_history = false,
+        .trash_auto_delete = SYSTEM_TRASH_NEVER, .trash_when_low = SYSTEM_TRASH_LOW_NEVER,
+        .trash_max_size = SYSTEM_TRASH_MAX_NONE, .clip_history = false,
         .clip_history_size = SYSTEM_CLIP_HISTORY_DEFAULT, .clip_clear_at_logout = true,
     };
 }
@@ -361,6 +392,9 @@ bool system_notify_done_load(void);
 /* [files] trash_auto_delete in seconds (0: never), read from the file
  * now: transferk asks before each sweep of the Trash. */
 uint32_t system_trash_age_load(void);
+/* K895: [files] trash_when_low as a per cent (0: never) and [files]
+ * trash_max_size in bytes (0: no limit), read from the file now. */
+void system_trash_limits_load(uint32_t *low_percent, uint64_t *max_bytes);
 /* Is n one of the history sizes offered? */
 static inline bool system_clip_history_size_ok(int64_t n)
 {

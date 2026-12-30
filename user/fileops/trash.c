@@ -495,6 +495,34 @@ bool trash_note_date(const char *text, size_t size, int64_t *when)
     return false;
 }
 
+/* One entry of info/: the item's name (without INFO_SUFFIX) in name[],
+ * and its note's date in *when. false for anything else: not a note, a
+ * name that can't be an item's, a note that can't be read, is bigger than
+ * any trash_note writes (not ours: left alone) or has no date we read. */
+static bool note_read(const char *info, const char *entry, char name[FILE_NAME_MAX],
+                      int64_t *when)
+{
+    const size_t suffix = sizeof INFO_SUFFIX - 1;
+    size_t n = strlen(entry);
+    if (n <= suffix || strcmp(entry + n - suffix, INFO_SUFFIX) != 0 ||
+        n - suffix >= FILE_NAME_MAX)
+        return false;
+    memcpy(name, entry, n - suffix);
+    name[n - suffix] = '\0';
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strchr(name, '/') != NULL)
+        return false;
+    char path[FILE_PATH_MAX];
+    if (path_join(info, entry, path) < 0)
+        return false;
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    char text[FILE_PATH_MAX + 128];
+    long got = file_read(h, text, sizeof text);
+    handle_close(h);
+    return got > 0 && (size_t)got < sizeof text && trash_note_date(text, (size_t)got, when);
+}
+
 int trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
                   uint32_t notes_max, bool (*found)(void *arg, const char *name), void *arg)
 {
@@ -508,7 +536,6 @@ int trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
     int dir = file_open(info, FILE_READ | FILE_DIRECTORY);
     if (dir < 0)
         return dir;
-    const size_t suffix = sizeof INFO_SUFFIX - 1;
     struct file_entry entry;
     uint32_t scanned = 0, skipped = 0;
     int matched = 0;
@@ -522,29 +549,11 @@ int trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
     bool stopped = false;
     while (r == 1 && scanned < notes_max && (r = dir_read(dir, &entry)) == 1) {
         scanned++;
-        size_t n = strlen(entry.name);
-        if (n <= suffix || strcmp(entry.name + n - suffix, INFO_SUFFIX) != 0)
-            continue;
-        char name[FILE_NAME_MAX];
-        if (n - suffix >= sizeof name)
-            continue;
-        memcpy(name, entry.name, n - suffix);
-        name[n - suffix] = '\0';
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strchr(name, '/') != NULL)
-            continue;
         /* The note, bounded: a note bigger than any trash_note writes is
-         * not one of ours and is left alone. */
-        char path[FILE_PATH_MAX];
-        if (path_join(info, entry.name, path) < 0)
-            continue;
-        int h = file_open(path, FILE_READ);
-        if (h < 0)
-            continue;
-        char text[FILE_PATH_MAX + 128];
-        long got = file_read(h, text, sizeof text);
-        handle_close(h);
+         * not one of ours and is left alone (note_read). */
+        char name[FILE_NAME_MAX];
         int64_t when;
-        if (got <= 0 || (size_t)got >= sizeof text || !trash_note_date(text, (size_t)got, &when))
+        if (!note_read(info, entry.name, name, &when))
             continue;
         /* A date ahead of the clock (the clock was set back): not yet. */
         if (when > now || now - when < (int64_t)age)
@@ -572,4 +581,126 @@ int trash_expired(const char *trash, int64_t now, uint32_t age, uint32_t *from,
     else
         *from = skipped + scanned - (uint32_t)matched;
     return matched;
+}
+
+/* ------------------------------------------- the Trash's limits (K895) -- */
+
+int trash_oldest(const char *trash, int64_t now, struct trash_aged *out, uint32_t max,
+                 uint32_t notes_max, bool *partial)
+{
+    if (trash == NULL || out == NULL || max == 0 || notes_max == 0 || now <= 0 ||
+        partial == NULL)
+        return -EINVAL;
+    *partial = false;
+    char info[FILE_PATH_MAX];
+    int err = part(trash, "info", NULL, NULL, info);
+    if (err < 0)
+        return err;
+    int dir = file_open(info, FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return dir;
+    struct file_entry entry;
+    uint32_t scanned = 0, count = 0;
+    long r;
+    while ((r = dir_read(dir, &entry)) == 1) {
+        if (scanned++ >= notes_max) {
+            *partial = true;            /* more notes than a look reads */
+            break;
+        }
+        char name[FILE_NAME_MAX];
+        int64_t when;
+        /* A date ahead of the clock: its age is not known, never taken. */
+        if (!note_read(info, entry.name, name, &when) || when > now)
+            continue;
+        /* Kept sorted, oldest first (ties by name, so the order is the
+         * same whatever order the folder lists them in): the place of
+         * this one, and nothing to do when the list is full of older. */
+        uint32_t at = count;
+        while (at > 0 && (out[at - 1].when > when ||
+                          (out[at - 1].when == when && strcmp(out[at - 1].name, name) > 0)))
+            at--;
+        if (at >= max)
+            continue;
+        /* Only items that are there: an orphan note is trash_tidy's. */
+        char item[FILE_PATH_MAX];
+        struct file_info fi;
+        if (part(trash, "files", name, NULL, item) < 0 || file_stat(item, &fi) < 0)
+            continue;
+        uint32_t last = count < max ? count : max - 1;
+        memmove(&out[at + 1], &out[at], (last - at) * sizeof *out);
+        out[at].when = when;
+        strlcpy(out[at].name, name, sizeof out[at].name);
+        if (count < max)
+            count++;
+    }
+    handle_close(dir);
+    if (r < 0)
+        return (int)r;
+    return (int)count;
+}
+
+#define TREE_DEPTH 24                   /* folders open at once (as Settings' walk) */
+
+int trash_tree_bytes(const char *path, uint32_t *budget, uint64_t *bytes, bool *partial)
+{
+    if (path == NULL || budget == NULL || bytes == NULL || partial == NULL)
+        return -EINVAL;
+    struct file_info fi;
+    int err = file_lstat(path, &fi);
+    if (err < 0)
+        return err;
+    if (fi.type != FILE_TYPE_DIR) {
+        *bytes += fi.size;              /* a file, or a link's own size */
+        return 0;
+    }
+    /* Folders: depth first with the open folders on a stack; a link is
+     * never followed (dir_read gives its own type, only folders open). */
+    struct {
+        int  dir;
+        char path[FILE_PATH_MAX];
+    } stack[TREE_DEPTH];                /* (about 6 KB of stack) */
+    int depth = 0;
+    int dir = file_open(path, FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return dir;
+    stack[0].dir = dir;
+    strlcpy(stack[0].path, path, sizeof stack[0].path);
+    depth = 1;
+    while (depth > 0) {
+        if (*budget == 0) {
+            *partial = true;
+            break;
+        }
+        struct file_entry e;
+        int top = depth - 1;
+        long r = dir_read(stack[top].dir, &e);
+        if (r != 1) {
+            if (r < 0)
+                *partial = true;        /* a folder that can't be read */
+            handle_close(stack[top].dir);
+            depth--;
+            continue;
+        }
+        (*budget)--;
+        if (e.type != FILE_TYPE_DIR) {
+            *bytes += e.size;
+            continue;
+        }
+        char sub[FILE_PATH_MAX];
+        if (depth >= TREE_DEPTH || path_join(stack[top].path, e.name, sub) < 0) {
+            *partial = true;
+            continue;
+        }
+        int d = file_open(sub, FILE_READ | FILE_DIRECTORY);
+        if (d < 0) {
+            *partial = true;
+            continue;
+        }
+        stack[depth].dir = d;
+        strlcpy(stack[depth].path, sub, sizeof stack[depth].path);
+        depth++;
+    }
+    while (depth > 0)
+        handle_close(stack[--depth].dir);
+    return 0;
 }

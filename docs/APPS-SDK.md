@@ -101,7 +101,15 @@ family: results, main errors, the reserved rule row by row) and three
 programs built from pinned version 1 sources that include nothing of
 today's tree (`tests/abi-v1/`, built at test time; `abiv1more`, K889,
 makes every version 1 call an ordinary account can make safely - about
-50 of them - beyond the first two's 19). Checks there are
+50 of them - beyond the first two's 19). A fourth, `abiv1era` (K463),
+is `abiprobe` itself as built while the interface was version 1 alone:
+`tests/abi-v1/era.sh` builds it from commit 8b49635 (the last before
+v1.1.lock) with that tree's own headers, library, start code, linker
+script and build rules, and it must still pass its default checks and
+the reserved rule on today's kernel. It needs that commit in the build's
+git history (any clone not cut shallower than 29 December 2026; else
+`KOVALEN_ABI_V1_FETCH=1` fetches that one commit); without it the image
+leaves it out and the test says it was skipped. Checks there are
 only ever added; a changed meaning is a breaking change.
 
 **Structures that grow.** A structure a call fills in may grow within a

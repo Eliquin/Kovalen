@@ -1472,3 +1472,49 @@ the next look.
   look reach every old item), and the
   Settings self-test (the page's choice, Empty Trash through a transferk
   of its own).
+
+### 17a. When the disk is low, and a size limit (K895, 30 December 2026)
+
+Two more choices on the same page, as Windows' Storage Sense ("when disk
+space is low") and the Recycle Bin's maximum size: "Empty when free space
+is under" never (the default), 5, 10 or 20 per cent (`[files]
+trash_when_low`), and "Keep the Trash under" no limit (the default), 1,
+5, 10 or 50 GB (`[files] trash_max_size`). Both are person-only, like
+the age (an agent can read them, not change them: each deletes files for
+good). Nothing changes for a person who doesn't choose them.
+
+- **When.** At the age rule's looks (30 s after start, then every 5
+  minutes), after it; the choices are read afresh each time. After a
+  limit's job the next look comes in 30 s (SWEEP_AGAIN_MS): a job may not
+  have freed enough (another job of the Trash's was waiting, an item's
+  size was not all counted, hard links).
+- **How much.** The shortfall (`limits_shortfall`, transferk): for "low",
+  the chosen share of the Trash's volume (fs_info) less its free space;
+  for the size, the Trash's bytes (`trash_tree_bytes` over files/, at
+  most 1 000 000 entries; a Trash that couldn't all be counted is judged
+  by what was - at least that big - so nothing goes on a guess) less the
+  limit. The larger of the two.
+- **What.** `trash_oldest` (fileops/trash.c) reads up to 16 384 notes a
+  look (LIMIT_NOTES_MAX) and keeps the 256 oldest, oldest first (ties by
+  name). Only items with a known date (the age rule's: dated, 2020 or
+  later, not ahead of the clock) whose file is there: an item whose age
+  is unknown is never chosen, by any rule. Taken in that order, each
+  item's bytes counted (`trash_tree_bytes`, at most 100 000 entries; an
+  item not all counted ends the look after it), until they cover the
+  shortfall. With more notes than a look reads, the oldest of those read
+  go first, and the log says so.
+- **The job and the log.** The same TJ_SWEEP Empty-Trash job as the age
+  rule's (journaled, in Transfers, dropped at a restart, -EBUSY while
+  another Trash job waits). Before it, the log names the rule and every
+  item with its date in the Trash and its size ("auto-delete (free space
+  under 10%): 2 items, 5000 bytes, oldest first (job J)" and a line per
+  item).
+- **Tests.** transferk --selftest: `trash_oldest` (the oldest three in
+  order, no undated item, "more notes than read" said), `trash_tree_bytes`
+  (a folder's bytes; a walk past its budget says so), both limits off
+  (nothing), over the size (the two oldest go, notes too), enough free
+  space (nothing), low on space (the oldest left goes), no space at all
+  (every dated item goes, the undated two stay), nothing dated left
+  (nothing). Settings' self-test: the choices written and read back,
+  hand-edited values read as off, out-of-range ones refused, both rows
+  refusing an agent, and the page's picture (golden "trash").
