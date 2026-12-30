@@ -10,16 +10,27 @@
  *
  *     terminal window (a program)                kernel
  *     ---------------------------                ------
- *     SYS_TERMINAL_READ   <---- output ring <---- the shell (kprintf),
+ *     SYS_TERMINAL_READ   <---- output ring <---- the shell (kosh) and
  *                                                 its programs (printf)
- *     SYS_TERMINAL_WRITE  ----> input ring  ----> shell_read_line,
- *       (keys -> bytes, as tty.c does)            programs (SYS_CONSOLE_READ)
+ *     SYS_TERMINAL_WRITE  ----> input ring  ----> the shell, programs
+ *       (keys -> bytes, as tty.c does)            (SYS_CONSOLE_READ)
+ *
+ * THE SHELL (audit 13)
+ * SYS_TERMINAL_OPEN starts /bin/kosh as an ordinary program of the
+ * caller's (process_spawn_terminal_shell): the window's program is its
+ * parent, so the shell and everything it starts keep every rule the
+ * window's program is under - the root dialog's limits, its app's
+ * network refusal, its resource group, memory band and agent. The
+ * kernel's own shell is never a window's: it is the rescue console's
+ * (shell/shell.c). The shell has the terminal's keyboard from its first
+ * instruction (terminal_shell_started).
  *
  * WHO USES WHICH
- * A kernel thread uses thread->terminal; a program uses its process's
- * (inherited from whoever started it). NULL means the real console, so
- * everything that existed before terminals works exactly as it did.
- * terminal_current() answers "where does my console text go?".
+ * A program uses its process's terminal (its shell's, inherited by
+ * everything it starts); a kernel thread uses thread->terminal, which
+ * only the kernel tests set (to start a program in a test terminal).
+ * NULL means the real console. terminal_current() answers "where does my
+ * console text go?".
  *
  * A terminal has its own Ctrl+C count, its own FOREGROUND program
  * (the one the shell waits for; only it may read input), like the
@@ -29,10 +40,11 @@
  *
  * THE END
  * Closing the window's handle "hangs up" the terminal: input readers get
- * -EPIPE (the shell ends its session and stops its programs), output is
- * thrown away. When the shell ends first (`exit`), the window's handle
- * reports HUNG_UP and the window closes itself. The object is freed when
- * the last of the window, the shell and the programs lets go.
+ * -EPIPE (kosh stops its programs and ends), output is thrown away. When
+ * the shell ends first (`exit`, or it crashed), the window's handle
+ * reports HUNG_UP and the window closes itself; programs still running
+ * in it get SIGHUP. The object is freed when the last of the window, the
+ * shell and the programs lets go.
  */
 #ifndef PROC_TERMINAL_H
 #define PROC_TERMINAL_H
@@ -94,21 +106,23 @@ struct console_state *terminal_console(struct terminal *t);
 
 /* Ctrl+C presses so far, and whether the window is gone. */
 uint64_t terminal_interrupts(struct terminal *t);
-/* The program that had the keyboard when Ctrl+C was last pressed (0: the
- * shell itself, or never pressed; K892). */
-int64_t  terminal_interrupt_holder(struct terminal *t);
 bool     terminal_hung_up(struct terminal *t);
 
-/* The program the shell waits for (0: the shell itself). */
+/* The program in front, set by the kernel (the chain of hand-overs
+ * starts again). */
 void terminal_set_foreground(struct terminal *t, int64_t pid);
 /* The same, handed over by program `by` (SYS_CONSOLE_MODE's
  * CONSOLE_FOREGROUND_SET, checked there): when `pid` ends, the foreground
  * goes back to `by` (terminal_process_ended). */
 void terminal_hand_foreground(struct terminal *t, int64_t pid, int64_t by);
-/* The foreground pid now (0: the kernel shell), and who handed it over. */
+/* The foreground pid now (0: none yet), and who handed it over. */
 int64_t terminal_foreground(struct terminal *t, int64_t *handed_by);
-/* Program `pid`, which runs in `t`, is ending (process_exit). */
-void terminal_process_ended(struct terminal *t, int64_t pid);
+/* Program `pid`, which runs in `t`, is ending (process_exit). True when
+ * it is t's shell: t is hung up now (as terminal_shell_ended). */
+bool terminal_process_ended(struct terminal *t, int64_t pid);
+/* Program `pid` is t's shell (process_spawn_terminal_shell, before its
+ * first instruction): it has t's keyboard, and its end hangs t up. */
+void terminal_shell_started(struct terminal *t, int64_t pid);
 /* Wait until `p` (or an ancestor, up to a background job: process_in_job,
  * K1066) is the foreground of `t`. 0, -EINTR or -EPIPE (hung up).
  * `gate` (may be NULL): the foreground's generation the answer was given
@@ -131,7 +145,9 @@ uint64_t terminal_gate_generation(struct terminal *t);
  * foreground?" question of process.c). */
 int64_t terminal_owner(const struct terminal *t);
 
-/* The shell of `t` has ended: the window's handle reports HUNG_UP. */
+/* The shell of `t` has ended: the window's handle reports HUNG_UP (the
+ * kernel tests' terminals, which have no shell; a real one's end is
+ * seen by terminal_process_ended). */
 void terminal_shell_ended(struct terminal *t);
 
 /* Terminals that exist now, and of them those of accounts other than

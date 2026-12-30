@@ -44,8 +44,8 @@ void jobs_reap(void);
 /* Stop every user program and wait (up to 2 seconds) until they are gone,
  * so their open files are closed. For shutdown. */
 void jobs_stop_all(void);
-/* Stop this shell's background jobs and let go of them (a terminal
- * window's shell, ending). */
+/* Stop the console shell's background jobs and let go of them (the
+ * console handed to the next person: shell_console_reset). */
 void jobs_release_all(void);
 
 #endif

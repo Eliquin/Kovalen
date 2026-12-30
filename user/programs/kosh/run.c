@@ -506,6 +506,15 @@ static int run_pipeline(const struct kosh_pipeline *pl)
         }
     }
 
+    /* The prompt's mode given back before a foreground program starts,
+     * not after: the program finds the terminal as nobody set it, and a
+     * musl program takes its line mode with echo from that (depth 0;
+     * audit 13: seen once every terminal ran kosh - musl programs read
+     * raw keys, without echo, kosh's mode). The prompt sets its own mode
+     * again before it reads (main.c). */
+    if (kosh.interactive && !pl->background)
+        console_call(CONSOLE_MODE_GIVE_BACK, 0);
+
     struct started programs[KOSH_COMMANDS_MAX];
     size_t count = 0;
     int previous_read = -1;             /* the pipe from the program before */
@@ -579,8 +588,6 @@ static int run_pipeline(const struct kosh_pipeline *pl)
 
     /* The keyboard to the first program; its name on the window's tab. */
     if (kosh.interactive) {
-        struct console_mode normal = { .flags = CONSOLE_MODE_DEFAULT, .min = 1 };
-        console_mode(CONSOLE_MODE_SET, &normal);
         if (kosh.in_terminal)
             printf("\x1b]0;%s\x07", programs[0].name);
         console_call(CONSOLE_FOREGROUND_SET, (uint64_t)programs[0].pid);

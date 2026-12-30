@@ -12,13 +12,15 @@
 # is saved there) boots in QEMU with a network card and that disk; keys go
 # in through QEMU's monitor, the kernel log is read from the serial line
 # (tests/console-drive.py). It logs in as root, opens a Terminal with
-# Win+R, and there kills each service by name, one after another:
+# Win+R, and there (kosh, with /bin/kill: the kernel decides, audit 13)
+# kills each service by name, one after another:
 #   netk, diskk, sessionk   each must be started again by initk (its
 #                           "-> running" line), and the desktop must not be
 #                           restarted or end;
 #   accountk, securityk     protected: `kill` refuses them, and initk logs
 #                           no change for either.
-# Then `shutdown` typed in the same Terminal must stop the system cleanly -
+# Then `shutdown` (/bin/shutdown, asking initk) typed in the same
+# Terminal must stop the system cleanly -
 # the desktop and the window took keys after all of that.
 # (The protected services' own crash and restart are KTESTs:
 # accounts_test.c and security_test.c kill them from the kernel.)

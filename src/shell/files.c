@@ -1540,20 +1540,17 @@ void cmd_fsck(const char *args)
 
 /* ------------------------------------------------- shutdown, reboot -- */
 
-/* The work is in shell/power.c, shared with the desktop's Shut down. */
-/* Switching off or restarting: from a terminal window only while its
- * program is in the foreground - as SYS_POWER allows only the program the
- * user is looking at (shell_window_may_act). */
+/* The work is in shell/power.c, shared with the desktop's Shut down.
+ * This shell is the console's only (a person is at the keyboard); a
+ * terminal window's `shutdown` is /bin/shutdown, which asks initk. */
 void cmd_shutdown(const char *args)
 {
     (void)args;
-    if (shell_window_may_act("shutdown"))
-        power_from_console(POWER_OFF);
+    power_from_console(POWER_OFF);
 }
 
 void cmd_reboot(const char *args)
 {
     (void)args;
-    if (shell_window_may_act("reboot"))
-        power_from_console(POWER_RESTART);
+    power_from_console(POWER_RESTART);
 }

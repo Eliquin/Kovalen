@@ -831,68 +831,6 @@ void transcript_answer(const char *text, size_t length, char *out, size_t size)
     }
 }
 
-bool transcript_field(const char *text, size_t length, const char *label, char *out,
-                      size_t size)
-{
-    if (size == 0)
-        return false;
-    size_t n = strlen(label);
-    size_t start = 0;
-    while (start < length) {
-        size_t end = start;
-        while (end < length && text[end] != '\n')
-            end++;
-        if (end - start >= n && memcmp(text + start, label, n) == 0) {
-            size_t from = start + n, to = end;
-            while (from < to && text[from] == ' ')
-                from++;
-            while (to > from && text[to - 1] == ' ')
-                to--;
-            size_t copy = to - from < size - 1 ? to - from : size - 1;
-            memcpy(out, text + from, copy);
-            out[copy] = '\0';
-            return true;
-        }
-        start = end + 1;
-    }
-    out[0] = '\0';
-    return false;
-}
-
-/* `info` prints "Kovalen 0.1-dev (stage 8) - a small x86_64 learning
- * kernel"; the shell's own greeting also starts with "Kovalen " ("Kovalen
- * shell. Type ...") - so the line wanted is the one with " - " in it. */
-bool info_version(const char *text, size_t length, char *out, size_t size)
-{
-    static const char prefix[] = "Kovalen ";
-    const size_t n = sizeof prefix - 1;
-    if (size == 0)
-        return false;
-    size_t start = 0;
-    while (start < length) {
-        size_t end = start;
-        while (end < length && text[end] != '\n')
-            end++;
-        if (end - start > n && memcmp(text + start, prefix, n) == 0) {
-            for (size_t i = start + n; i + 3 <= end; i++) {
-                if (memcmp(text + i, " - ", 3) != 0)
-                    continue;
-                size_t copy = i - (start + n);
-                if (copy == 0)
-                    break;
-                if (copy > size - 1)
-                    copy = size - 1;
-                memcpy(out, text + start + n, copy);
-                out[copy] = '\0';
-                return true;
-            }
-        }
-        start = end + 1;
-    }
-    out[0] = '\0';
-    return false;
-}
-
 /* ------------------------------------------------------- installed apps -- */
 
 /*

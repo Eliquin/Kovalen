@@ -15,6 +15,10 @@
  *                          -EACCES, 20 and more: something else
  *   sockettest net-child   the same, in a child it starts (/bin/sockettest
  *                          net): its exit code, or 30 if it can't start it
+ *   sockettest net-terminal  the same, typed into a terminal window's
+ *                          shell (SYS_TERMINAL_OPEN; audit 13): 0 or 10
+ *                          as `net` said there, 31 no terminal, 32 no
+ *                          answer in time
  *   sockettest out         (for the firewall's outgoing rules, G7b:
  *                          src/security/apps_test.c, installed as an app)
  *                          connect a UDP socket to 127.0.0.1:9 and to
@@ -577,6 +581,78 @@ static int net_permission_child(void)
     return code;
 }
 
+/* `net` typed into a terminal window's shell (kosh): a program it starts
+ * is still ours, under our app's network line (audit 13, finding 2: the
+ * kernel's shell started it with no parent, outside the refusal). */
+static char terminal_seen[8192];
+static size_t terminal_used;
+
+/* Read the terminal until `text` has come (after what was already
+ * searched), for up to `ms`: true when it did. */
+static bool terminal_wait_for(int h, const char *text, uint64_t ms, size_t *searched)
+{
+    uint64_t start = uptime_ms();
+    for (;;) {
+        char *found = strstr(terminal_seen + *searched, text);
+        if (found != NULL) {
+            *searched = (size_t)(found - terminal_seen) + strlen(text);
+            return true;
+        }
+        if (uptime_ms() - start >= ms)
+            return false;
+        struct handle_wait item = { .handle = h, .wanted = HANDLE_READABLE };
+        handle_wait(&item, 1, 100);
+        if (terminal_used == sizeof terminal_seen - 1) {
+            size_t drop = terminal_used / 2;
+            memmove(terminal_seen, terminal_seen + drop, terminal_used - drop + 1);
+            terminal_used -= drop;
+            *searched = *searched > drop ? *searched - drop : 0;
+        }
+        long n = terminal_read(h, terminal_seen + terminal_used,
+                               sizeof terminal_seen - 1 - terminal_used);
+        if (n < 0)
+            return false;
+        terminal_used += (size_t)n;
+        terminal_seen[terminal_used] = '\0';
+    }
+}
+
+static int net_permission_terminal(void)
+{
+    int h = terminal_open("/");
+    if (h < 0) {
+        printf("sockettest net-terminal: terminal_open: %s\n", error_name(h));
+        return 31;
+    }
+    size_t searched = 0;
+    int code = 32;
+    /* kosh's prompt first, then the line. The answers are quoted as
+     * typed, so the echoed line never reads as one. */
+    static const char line[] =
+        "sockettest net && echo NET-\"ALLOWED\" || echo NET-\"REFUSED\"\n";
+    if (!terminal_wait_for(h, "@kovalen:", 8000, &searched)) {
+        code = 31;
+    } else if (terminal_write(h, line, sizeof line - 1, TERMINAL_INPUT_TEXT) !=
+               (long)sizeof line - 1) {
+        code = 31;
+    } else {
+        /* From the start each time: the typed line can't match, and a
+         * shift of the buffer can't leave a stale place behind. */
+        uint64_t start = uptime_ms();
+        while (code == 32 && uptime_ms() - start < 8000) {
+            size_t allowed = 0, refused = 0;
+            if (terminal_wait_for(h, "NET-ALLOWED", 0, &allowed))
+                code = 0;
+            else if (terminal_wait_for(h, "NET-REFUSED", 200, &refused))
+                code = 10;
+        }
+    }
+    if (code != 0 && code != 10)
+        printf("sockettest net-terminal: no answer; the terminal said \"%s\"\n", terminal_seen);
+    handle_close(h);
+    return code;
+}
+
 /* For the cap test: COUNT datagrams to ADDRESS:PORT, then one over
  * loopback, which a cap never stops. */
 static int udp_send_many(char **argv)
@@ -615,6 +691,8 @@ int main(int argc, char **argv)
         return hold(argv[2]);
     if (argc == 2 && strcmp(argv[1], "net") == 0)
         return net_permission();
+    if (argc == 2 && strcmp(argv[1], "net-terminal") == 0)
+        return net_permission_terminal();
     if (argc == 2 && strcmp(argv[1], "net-child") == 0)
         return net_permission_child();
     if (argc == 2 && strcmp(argv[1], "out") == 0)

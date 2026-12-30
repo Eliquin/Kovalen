@@ -605,6 +605,17 @@ int64_t sys_console_mode(uint64_t op, uint64_t mode_address, uint64_t handle, ui
         console_mode_get(s, &mode);
         return copy_to_user((void *)mode_address, &mode, sizeof mode) < 0 ? -EFAULT : 0;
     }
+    if (op == CONSOLE_MODE_GIVE_BACK) {
+        if (mode_address != 0)
+            return -EINVAL;
+        /* The foreground's, as SET is: a program in the background must
+         * not change how the person's keys are read. */
+        int err = console_wait_for_foreground(self, NULL);
+        if (err < 0)
+            return err;
+        console_mode_pid_ended(s, process_pid(self));
+        return 0;
+    }
     if (op != CONSOLE_MODE_SET && op != CONSOLE_MODE_SET_FLUSH)
         return -EINVAL;
     if (copy_from_user(&mode, (const void *)mode_address, sizeof mode) < 0)

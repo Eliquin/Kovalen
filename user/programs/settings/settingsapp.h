@@ -292,15 +292,6 @@ enum prompt prompt_at_end(const char *text, size_t length);
  * final prompt (prompts and echoed input taken out). */
 void transcript_answer(const char *text, size_t length, char *out, size_t size);
 
-/* In a command's output, the rest of the line that starts with `label`
- * ("Built:" in "Built:    Dec  4 2026"), spaces trimmed. False if no
- * line starts so. */
-bool transcript_field(const char *text, size_t length, const char *label, char *out,
-                      size_t size);
-/* The kernel's version from `info`'s first line ("Kovalen 0.1-dev (stage
- * 8) - a small ...": "0.1-dev (stage 8)"). False if there is none. */
-bool info_version(const char *text, size_t length, char *out, size_t size);
-
 /* ---- installed apps (page_apps.c) ---- */
 
 /* One installed app as the Apps page shows it: the kernel's list
@@ -520,8 +511,8 @@ bool settings_sidebar_rect(struct kui_app *a, int c, const char *const *keys, in
 /* ------------------------------------------------------------- shell.c -- */
 
 /*
- * Run ONE shell command in a hidden terminal (SYS_TERMINAL_OPEN, the
- * same kind of shell the Terminal window has, running as you) and answer
+ * Run ONE shell command in a hidden terminal (SYS_TERMINAL_OPEN: kosh,
+ * the shell the Terminal window has, as a program of ours) and answer
  * its password questions: "Current password: " with `current`, "root's
  * password: " with `admin`, "New password: " and "The same again: " with
  * `fresh` (each may be NULL if not expected; an unexpected question
@@ -927,6 +918,9 @@ void notifications_page_use(const char *folder);
 int notifications_page_senders(void);
 /* page_about.c: when this stick was set up to keep files, in words. */
 void about_installed_words(char *out, size_t size);
+/* About's kernel name, build and machine, read again from SYS_HWINFO
+ * (for the self-test; "" where the kernel did not say). */
+void about_kernel_facts(char *version, char *built, char *machine_out, size_t size);
 /* Is the window being drawn without a screen (a self-test's scene)? */
 bool app_headless(void);
 

@@ -166,7 +166,7 @@ bool appconf_text_ok(const char *text)
     return true;
 }
 
-/* `terminal = NAME [ARGS]`: typed into a shell after `run`, so only
+/* `terminal = NAME [ARGS]`: typed into the shell (kosh) as it is, so only
  * characters no shell reads specially, and the app's own name first. */
 static bool terminal_ok(const char *line, const char *name)
 {
