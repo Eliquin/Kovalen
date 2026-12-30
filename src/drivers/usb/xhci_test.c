@@ -2091,3 +2091,64 @@ KTEST(a_usb_camera_survives_a_storm_of_hostile_transfer_events)
     KCHECK(posted >= 500);
     camera_test_switch_persist(true);
 }
+
+/* K1070: a flapping port. Port 1 of the pretend controller says
+ * "connected, connect change" at every scan (its change bits are RAM:
+ * clearing them writes 1s, which stay), and its port never enables, so
+ * every attach fails at once. Before K1070 each connect change started
+ * the attach tries afresh: an attach at every scan, without end. Now the
+ * port gets `max` re-plugs in its window, then rests - and is tried
+ * again by itself once it has been still for the quiet time. */
+#define F_PORTSC1       (FAKE_OP + 0x400)
+
+KTEST(xhci_a_flapping_port_rests_after_its_replug_limit)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL) {
+        fake_xhci_stop(&f, NULL);
+        return;
+    }
+    enum { MAX = 3, QUIET_MS = 300 };
+    xhci_test_fake_replug_limits(x, MAX, 60000, QUIET_MS);
+    /* Connected, powered, high speed; CSC and PRC set (PRC: a port reset
+     * ends at once); PED never set: the attach fails at its reset. */
+    const uint32_t flapping = 1u | 1u << 9 | 3u << 10 | 1u << 17 | 1u << 21;
+    fset(&f, F_PORTSC1, flapping);
+    struct xhci_fake_status status;
+    for (int scan = 0; scan < 3 * MAX; scan++) {
+        fset(&f, F_PORTSC1, freg(&f, F_PORTSC1) | flapping);
+        xhci_test_fake_scan(x);
+    }
+    xhci_test_fake_status(x, &status);
+    KCHECK_EQ(status.attaches, (uint64_t)MAX);      /* not one per scan */
+    KCHECK(status.port_resting);
+    KCHECK(!status.device);
+
+    /* Still flapping: the rest goes on (each change pushes its end). */
+    thread_sleep_ms(QUIET_MS / 2);
+    fset(&f, F_PORTSC1, freg(&f, F_PORTSC1) | flapping);
+    xhci_test_fake_scan(x);
+    thread_sleep_ms(QUIET_MS / 2 + 50);
+    fset(&f, F_PORTSC1, freg(&f, F_PORTSC1) | flapping);
+    xhci_test_fake_scan(x);
+    xhci_test_fake_status(x, &status);
+    KCHECK_EQ(status.attaches, (uint64_t)MAX);
+    KCHECK(status.port_resting);
+
+    /* Still for the quiet time (no change bits): tried again, once. */
+    fset(&f, F_PORTSC1, 1u | 1u << 9 | 3u << 10);
+    thread_sleep_ms(QUIET_MS + 50);
+    xhci_test_fake_scan(x);
+    xhci_test_fake_status(x, &status);
+    KCHECK(!status.port_resting);
+    KCHECK_EQ(status.attaches, (uint64_t)MAX + 1);
+
+    fset(&f, F_PORTSC1, 0);                         /* unplugged */
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+}

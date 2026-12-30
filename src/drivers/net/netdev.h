@@ -308,6 +308,12 @@ void        e1000_test_stop_sending(struct netdev *dev);
  * that never leaves its reset): it must be given up within its time
  * limits, its link down. Returns NULL or what went wrong. */
 const char *rtl8168_test_restart_gives_up(volatile uint8_t *regs);
+/* Tests (K1070): the Realtek's clean-up with rings allocated, on
+ * registers that are plain zeroed RAM. `chip_resets`: a thread plays the
+ * chip leaving its reset - the rings must be freed; else the reset bit
+ * stays set - the rings must be kept (the chip may still write them).
+ * NULL, or what went wrong. */
+const char *rtl8168_test_cleanup(volatile uint8_t *regs, bool chip_resets);
 /* Tests (K1050): a pretend card (registers in RAM, link up) whose DMA the
  * IOMMU stops: sends must be refused at once and its next poll must give
  * it up, link down. NULL, or what went wrong. */

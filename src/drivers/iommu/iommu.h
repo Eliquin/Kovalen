@@ -161,6 +161,11 @@ int  iommu_test_release(const struct pci_device *dev);
  * blocked device without a driver (no RMRR, not a display) put back in
  * pass-through, as it was before the lockdown (0, or -EINVAL). */
 void iommu_test_fail_lockdown(unsigned devices);
+/* Tests only (K1070): the next remapping-entry flush fails as if the unit
+ * had not answered; the unit failure that follows stops only `scope`
+ * (as iommu_test_fail_closed does) rather than every device on the unit.
+ * NULL cancels. */
+void iommu_test_fail_next_remap_flush(const struct pci_device *scope);
 int  iommu_test_passthrough(const struct pci_device *dev);
 
 /* One refused DMA access or interrupt, as the IOMMU recorded it. */
@@ -232,7 +237,9 @@ void iommu_ir_trial_end(const struct pci_device *dev, enum iommu_ir_trial_result
  * An entry for one vector of `dev`: interrupts naming it go to `vector`
  * on the CPU with `apic_id`, and only dev may use it. 1: remapped,
  * *handle is the entry (iommu_ir_message() gives the device's message);
- * 0: remapping is off for this device, use a plain message; -ENOSPC.
+ * 0: remapping is off for this device, use a plain message; -ENOSPC;
+ * -EIO: the unit did not confirm the entry's flush (K1070: the entry is
+ * retired and the unit taken for failed) or is failed already.
  */
 int  iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
                   uint16_t *handle);
@@ -242,11 +249,13 @@ int  iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id
  * the HPET's source id from the DMAR table. 1: made (*handle; one at a
  * time, a new one replaces the old); 0: no remapping in the HPET's way,
  * use a plain message; -ENODEV: plain messages are refused and the DMAR
- * names no HPET, so no entry can be made; -ENOSPC.
+ * names no HPET, so no entry can be made; -ENOSPC; -EIO as iommu_ir_map.
  */
 int  iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle);
 
-/* Empty the entry again (the device must not use it any more). */
+/* Empty the entry again (the device must not use it any more). If the
+ * unit does not confirm it forgot the entry, the entry is retired (never
+ * handed out again this boot) and the unit taken for failed (K1070). */
 void iommu_ir_unmap(const struct pci_device *dev, uint16_t handle);
 
 /* The tests: an entry as the unit sees it; switching remapping off and on

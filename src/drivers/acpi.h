@@ -28,6 +28,12 @@ bool acpi_can_power_off(void);
  * your data to disk first (storage_shutdown). */
 void acpi_power_off(void);
 
+/* K1070: the PM1 control value that enters sleep type `type` (0-7), from
+ * the value `now` read from the register: SLP_TYP replaced, SCI_EN and the
+ * other bits kept as read, the write-only bits (GBL_RLS, SLP_EN) cleared,
+ * SLP_EN set if `enable`. Pure (the tests check it bit by bit). */
+uint16_t acpi_pm1_sleep_control(uint16_t now, uint16_t type, bool enable);
+
 /* The \_S5 sleep types this file decoded from the DSDT by itself (the
  * fallback power-off). False if it found none. */
 bool acpi_table_s5(uint16_t *type_a, uint16_t *type_b);
