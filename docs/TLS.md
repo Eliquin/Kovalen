@@ -169,8 +169,18 @@ time. Different threads may each have their own connections.
   Wi-Fi (real chains, RSA and ECDSA, OCSP-stapled servers), the
   handshake time and MB/s with AES-NI, and `fetch` right after boot while
   the generator may still be warming up.
-- No revocation checking (CRL/OCSP) yet, no session resumption, and BSD-
-  socket programs can't use kv_tls yet: PLAN.md K477, K478, K479.
+- No revocation checking (CRL/OCSP) yet, and BSD-socket programs can't
+  use kv_tls yet: PLAN.md K477, K479.
+- No session resumption, on purpose (K478, measured 30 December 2026):
+  in QEMU (no KVM, 4 CPUs) a full TLS 1.3 handshake (RSA-2048 chain,
+  X25519) took 34 ms on average (worst 91 ms) and TLS 1.2 (ECDSA P-256)
+  38 ms (worst 90 ms). A TLS 1.3 resumption keeps the X25519 exchange
+  (forward secrecy) and the same single round trip, so it would save
+  only the certificate chain's check, a part of those 34 ms; and no
+  Kovalen program reconnects to the same server often: `fetch` makes one
+  connection a run, and keeping tickets between runs would mean a secret
+  per person on disk. Reopen when a program makes many connections to
+  one server (BSD sockets on kv_tls, K479).
 - Measured in QEMU only (16 December 2026): a full handshake 37 ms on
   average (TLS 1.3, RSA-2048 chain, X25519; worst 94 ms) and 41 ms
   (TLS 1.2, ECDSA P-256); a 3 MB download at 16-17 MB/s. The Legion's
