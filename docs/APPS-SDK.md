@@ -30,7 +30,11 @@ entries, 29 December 2026, K889), and `v1.3.lock` the clipboard's history
 (K814), the pinned ARP entries' calls and structure (K807), the hidden
 command line's flag PROCESS_DETAIL_COMMAND_HIDDEN (K965) and the private
 create FILE_PRIVATE with FILE_OPEN_FLAGS_ALL (K1013): 86 entries, 29-30
-December 2026, merged from five branches (Helium-850): every enum value and
+December 2026, merged from five branches (Helium-850), `v1.4.lock` the
+window manager's WM_MOVE_START and K792's two messages (Helium-851), and
+`v1.5.lock` the Wi-Fi handshake failure reason, the hidden-names flag and
+PROCESS_SPAWN_BACKGROUND with PROCESS_SPAWN_ALL_FLAGS (Helium-852; the
+all-flags mask may only grow, like SYS_COUNT): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),

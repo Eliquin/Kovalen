@@ -1,0 +1,6 @@
+# Kovalen app interface v1, additions frozen as v1.5 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+net.h:NET_WIFI_FAIL_HANDSHAKE 10
+net.h:NET_WIFI_FLAG_NAMES_HIDDEN 256
+process.h:PROCESS_SPAWN_ALL_FLAGS 767
+process.h:PROCESS_SPAWN_BACKGROUND 512
