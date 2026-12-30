@@ -21,9 +21,12 @@
  *   A closed terminal window ends them at once.
  *
  * BACKGROUND JOBS  `a &`
- *   Started without the keyboard (reading it waits until it is given:
- *   the kernel's rule), listed by `jobs`, reported when they end (before
- *   the next prompt), and ended when kosh ends.
+ *   Started without the keyboard, marked as a background job
+ *   (PROCESS_SPAWN_BACKGROUND, K1066): though kosh holds the foreground,
+ *   the job and everything it starts are not in it, so reading the
+ *   console waits until it is given (the kernel's rule) and the keyboard
+ *   can't be grabbed (SYS_INPUT_OPEN). Listed by `jobs`, reported when
+ *   they end (before the next prompt), and ended when kosh ends.
  *
  * FINDING A PROGRAM BY NAME (K655; security/shell_names.h)
  *   A name with no '/' is, in this order: a built-in (builtins.c); one of
@@ -183,7 +186,7 @@ bool renamed_match_shared_list(void)
 
 /* Start one program. Its pid, or a negative error (already reported). */
 static int64_t start_program(const char *const *argv, size_t argc, int input, int output,
-                             struct process_spawned *out)
+                             bool background, struct process_spawned *out)
 {
     /* Up to three more words than the parser can make (KOSH_WORDS_MAX),
      * plus the NULL a reader of argv may expect. */
@@ -229,7 +232,11 @@ static int64_t start_program(const char *const *argv, size_t argc, int input, in
             .argc = argc,
             .cwd = 0,
             .std = { input, output, PIPE_SPAWN_INHERIT },
-            .flags = PROCESS_SPAWN_ENVIRONMENT,
+            /* A background job is marked as one (K1066): the kernel
+             * then keeps it and what it starts out of our foreground -
+             * no reading the lines typed at our prompt, no keyboard grab
+             * - though kosh, its parent, holds the foreground. */
+            .flags = PROCESS_SPAWN_ENVIRONMENT | (background ? PROCESS_SPAWN_BACKGROUND : 0),
             .uid = PROCESS_SPAWN_SAME_ACCOUNT,
             .gid = PROCESS_SPAWN_SAME_ACCOUNT,
         },
@@ -533,7 +540,8 @@ static int run_pipeline(const struct kosh_pipeline *pl)
         if (!failed) {
             pid = start_program(kosh_argv(&script, command), command->word_count,
                                 input >= 0 ? input : PIPE_SPAWN_INHERIT,
-                                output >= 0 ? output : PIPE_SPAWN_INHERIT, &spawned);
+                                output >= 0 ? output : PIPE_SPAWN_INHERIT, pl->background,
+                                &spawned);
             if (pid < 0)
                 failed = pid == -ENOENT ? 127 : pid == KOSH_AMBIGUOUS ? 2 : 126;
         }

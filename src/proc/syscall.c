@@ -177,21 +177,30 @@ static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t fla
     }
     if (!user_range_ok(buffer, capacity))
         return -EFAULT;
-    /* Only the foreground program may take keys (see process.h). There's
-     * a small window between this check and the read in which the shell
-     * could take the foreground back; at worst this program gets one more
-     * line of input. */
+    /* Only the foreground program may take keys (see process.h; a shell's
+     * background job is not in it, K1066). The check gives the reading
+     * gate's number, and the read takes no byte once the foreground has
+     * moved on since (K1066: a reader that waited for keys used to keep
+     * them coming after the keyboard went to another program - sudo's
+     * password prompt). Then it checks again: back in front, it reads on;
+     * not, it waits to be brought forward like any background reader. */
     struct terminal *terminal = self()->terminal;
-    int err = terminal != NULL ? terminal_wait_for_foreground(terminal, self())
-                               : process_wait_for_foreground(self());
-    if (err < 0)
-        return err;
-    /* As the console's mode says (proc/console_mode.h): keys as typed
-     * (the default), raw with VMIN/VTIME, or edited lines; echoed or not. */
     char chunk[256];
     size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
-    long count = console_mode_read(console_state_of(terminal), chunk, want,
-                                   (flags_ & CONSOLE_READ_TIMEOUT) != 0, deadline);
+    long count;
+    for (;;) {
+        uint64_t gate = 0;
+        int err = console_wait_for_foreground(self(), &gate);
+        if (err < 0)
+            return err;
+        /* As the console's mode says (proc/console_mode.h): keys as typed
+         * (the default), raw with VMIN/VTIME, or edited lines; echoed or
+         * not. */
+        count = console_mode_read(console_state_of(terminal), chunk, want,
+                                  (flags_ & CONSOLE_READ_TIMEOUT) != 0, deadline, &gate);
+        if (count != -ESTALE)
+            break;
+    }
     if (count < 0)
         return count;
     if (copy_to_user((void *)buffer, chunk, (size_t)count) < 0)

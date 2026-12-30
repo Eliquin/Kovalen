@@ -90,8 +90,12 @@ the user and group to run as (root only), the flags
 `PROCESS_SPAWN_NEW_GROUP`, `PROCESS_SPAWN_PROTECTED` (process 1 only, and
 only for programs in `/bin`: `securityk`), `PROCESS_SPAWN_FOREGROUND`
 (the process starts owning the keyboard and screen; process 1 and the
-session manager only) and `PROCESS_SPAWN_SESSION_MANAGER` (process 1
-only: marks the session service, section 7). It returns the pid and a
+session manager only), `PROCESS_SPAWN_SESSION_MANAGER` (process 1
+only: marks the session service, section 7) and
+`PROCESS_SPAWN_BACKGROUND` (anyone; a shell's background job, kosh's
+`prog &`: it and what it starts are not in their console's foreground
+though the shell is - no console reads, no keyboard grab, none of the
+foreground's rights; K1066). It returns the pid and a
 process handle at once, so there is no moment where the process exists
 but can't be watched.
 

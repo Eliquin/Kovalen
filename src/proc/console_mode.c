@@ -183,12 +183,28 @@ void console_mode_pid_ended(struct console_state *s, int64_t pid)
 
 /* ------------------------------------------------------ reading -- */
 
-/* Bytes from the console's input ring (interruptible). */
-static long raw_read(struct console_state *s, char *out, size_t max, uint64_t deadline)
+/* Bytes from the console's input ring (interruptible). `gate`: the
+ * reading gate's number the caller's foreground check was made under, or
+ * NULL for none (the kernel's own readers and tests): -ESTALE, before a
+ * byte is taken, once the foreground has changed since (K1066). */
+static long raw_read(struct console_state *s, char *out, size_t max, uint64_t deadline,
+                     const uint64_t *gate)
 {
     if (s->terminal != NULL)
-        return terminal_read_until(s->terminal, out, max, true, deadline);
-    return tty_read_until(out, max, true, deadline);
+        return gate != NULL ? terminal_read_gated(s->terminal, out, max, deadline, *gate)
+                            : terminal_read_until(s->terminal, out, max, true, deadline);
+    return gate != NULL ? tty_read_gated(out, max, deadline, *gate)
+                        : tty_read_until(out, max, true, deadline);
+}
+
+/* Has the foreground changed since `gate` (NULL: never asked)? */
+static bool gate_moved(const struct console_state *s, const uint64_t *gate)
+{
+    if (gate == NULL)
+        return false;
+    uint64_t now = s->terminal != NULL ? terminal_gate_generation(s->terminal)
+                                       : tty_gate_generation();
+    return now != *gate;
 }
 
 static void show(struct console_state *s, const char *text, size_t length)
@@ -308,20 +324,20 @@ static void feed_locked(struct console_state *s, char c, char *echo, size_t *ech
  * once, so it is there already). An ESC with nothing after it was the Esc
  * key: dropped too. Alt+key (ESC, key): the key is kept - returned, or
  * -1 for none. */
-static int skip_escape(struct console_state *s)
+static int skip_escape(struct console_state *s, const uint64_t *gate)
 {
     char c;
-    if (raw_read(s, &c, 1, timer_deadline_ms(0)) <= 0)
+    if (raw_read(s, &c, 1, timer_deadline_ms(0), gate) <= 0)
         return -1;
     if (c == 'O') {                     /* SS3: one more byte (F1-F4) */
-        raw_read(s, &c, 1, timer_deadline_ms(0));
+        raw_read(s, &c, 1, timer_deadline_ms(0), gate);
         return -1;
     }
     if (c != '[')
         return (unsigned char)c;
     /* CSI: parameters until a final byte (0x40-0x7E). */
     for (int i = 0; i < 16; i++) {
-        if (raw_read(s, &c, 1, timer_deadline_ms(0)) <= 0)
+        if (raw_read(s, &c, 1, timer_deadline_ms(0), gate) <= 0)
             break;
         if ((unsigned char)c >= 0x40 && (unsigned char)c <= 0x7E)
             break;
@@ -329,11 +345,20 @@ static int skip_escape(struct console_state *s)
     return -1;
 }
 
-static long read_line_mode(struct console_state *s, char *out, size_t max, uint64_t deadline)
+static long read_line_mode(struct console_state *s, char *out, size_t max, uint64_t deadline,
+                           const uint64_t *gate)
 {
     for (;;) {
-        /* A finished line (or the end of input) first. */
+        /* A finished line (or the end of input) first - but only to a
+         * reader still in front (K1066): lines get here only through a
+         * reader's raw_read, which refuses a stale one, and this look,
+         * under the lock the lines are added under, stops a reader that
+         * fell behind between two reads from taking another's line. */
         uint64_t flags = spin_lock_irqsave(&s->lock);
+        if (gate_moved(s, gate)) {
+            spin_unlock_irqrestore(&s->lock, flags);
+            return -ESTALE;
+        }
         if (s->ready > 0) {
             size_t n = s->ready < max ? s->ready : max;
             memcpy(out, s->line, n);
@@ -354,11 +379,11 @@ static long read_line_mode(struct console_state *s, char *out, size_t max, uint6
             return -EAGAIN;             /* the mode changed while we waited */
 
         char c;
-        long r = raw_read(s, &c, 1, deadline);
+        long r = raw_read(s, &c, 1, deadline, gate);
         if (r <= 0)
-            return r;                   /* 0: time is up; -EINTR, -EPIPE */
+            return r;                   /* 0: time is up; -EINTR, -EPIPE, -ESTALE */
         if (c == '\x1b') {
-            int kept = skip_escape(s);
+            int kept = skip_escape(s, gate);
             if (kept < 0)
                 continue;
             c = (char)kept;
@@ -380,23 +405,26 @@ static long read_line_mode(struct console_state *s, char *out, size_t max, uint6
 
 /* Raw mode: min and time as termios's VMIN and VTIME (abi/syscall.h). */
 static long read_raw_mode(struct console_state *s, char *out, size_t max, bool timed,
-                          uint64_t deadline, const struct console_mode *mode)
+                          uint64_t deadline, const struct console_mode *mode,
+                          const uint64_t *gate)
 {
     long n;
     if (timed) {
-        n = raw_read(s, out, max, deadline);
+        n = raw_read(s, out, max, deadline, gate);
     } else if (mode->min == 0) {
         /* Just look, or wait `time` tenths for one byte. */
-        n = raw_read(s, out, max, timer_deadline_ms((uint64_t)mode->time * 100));
+        n = raw_read(s, out, max, timer_deadline_ms((uint64_t)mode->time * 100), gate);
     } else {
         size_t want = mode->min < max ? mode->min : max;
-        n = raw_read(s, out, max, WAIT_FOREVER);
+        n = raw_read(s, out, max, WAIT_FOREVER, gate);
         while (n > 0 && (size_t)n < want) {
             uint64_t next = mode->time > 0 ? timer_deadline_ms((uint64_t)mode->time * 100)
                                            : WAIT_FOREVER;
-            long more = raw_read(s, out + n, max - (size_t)n, next);
+            long more = raw_read(s, out + n, max - (size_t)n, next, gate);
             if (more <= 0)
-                break;                  /* time up, or interrupted: what we have */
+                break;                  /* time up, interrupted, or no longer in
+                                         * front (K1066): what we have, taken
+                                         * while it was */
             n += more;
         }
     }
@@ -410,7 +438,7 @@ static long read_raw_mode(struct console_state *s, char *out, size_t max, bool t
 }
 
 long console_mode_read(struct console_state *s, char *out, size_t max, bool timed,
-                       uint64_t deadline)
+                       uint64_t deadline, const uint64_t *gate)
 {
     if (max == 0)
         return 0;
@@ -418,8 +446,8 @@ long console_mode_read(struct console_state *s, char *out, size_t max, bool time
         struct console_mode mode;
         console_mode_get(s, &mode);
         if (!(mode.flags & CONSOLE_LINE_MODE))
-            return read_raw_mode(s, out, max, timed, deadline, &mode);
-        long n = read_line_mode(s, out, max, timed ? deadline : WAIT_FOREVER);
+            return read_raw_mode(s, out, max, timed, deadline, &mode, gate);
+        long n = read_line_mode(s, out, max, timed ? deadline : WAIT_FOREVER, gate);
         if (n != -EAGAIN)
             return n;
     }
@@ -427,13 +455,19 @@ long console_mode_read(struct console_state *s, char *out, size_t max, bool time
 
 /* ------------------------------------------------------ job control -- */
 
-/* Is `self` (or an ancestor) in the foreground of its console? */
+/* Is `self` (or an ancestor, up to a background job: K1066) in the
+ * foreground of its console? */
 static bool in_foreground(struct process *self)
 {
     if (self->terminal == NULL)
         return process_in_foreground(self);
-    int64_t pid = terminal_foreground(self->terminal, NULL);
-    return pid != 0 && process_descends_from(self, pid);
+    return process_in_job(self, terminal_foreground(self->terminal, NULL));
+}
+
+int console_wait_for_foreground(struct process *self, uint64_t *gate)
+{
+    return self->terminal != NULL ? terminal_wait_for_foreground(self->terminal, self, gate)
+                                  : process_wait_for_foreground(self, gate);
 }
 
 /*
@@ -560,8 +594,7 @@ int64_t sys_console_mode(uint64_t op, uint64_t mode_address, uint64_t handle, ui
         return -EINVAL;
     /* Only the foreground program decides how the keys are read, as only
      * it may read them: others wait to be brought forward. */
-    int err = self->terminal != NULL ? terminal_wait_for_foreground(self->terminal, self)
-                                     : process_wait_for_foreground(self);
+    int err = console_wait_for_foreground(self, NULL);
     if (err < 0)
         return err;
     return console_mode_set(s, process_pid(self), &mode, op == CONSOLE_MODE_SET_FLUSH);

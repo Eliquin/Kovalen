@@ -64,6 +64,9 @@ void terminal_put(struct terminal *t);
 /* Kernel tests only: a terminal with no window and no shell (owner the
  * kernel, counted against root), one reference: terminal_put it. */
 struct terminal *terminal_test_make(void);
+/* Kernel tests only: `n` bytes typed into t's input, as the window
+ * would (whole or nothing: false when they don't fit). */
+bool terminal_test_type(struct terminal *t, const char *bytes, size_t n);
 
 /* Output. Waits while the output ring is full (the window will make
  * room), unless the terminal is hung up (the text is then dropped) or
@@ -106,9 +109,23 @@ void terminal_hand_foreground(struct terminal *t, int64_t pid, int64_t by);
 int64_t terminal_foreground(struct terminal *t, int64_t *handed_by);
 /* Program `pid`, which runs in `t`, is ending (process_exit). */
 void terminal_process_ended(struct terminal *t, int64_t pid);
-/* Wait until `p` (or an ancestor) is the foreground of `t`. 0, -EINTR or
- * -EPIPE (hung up). */
-int  terminal_wait_for_foreground(struct terminal *t, struct process *p);
+/* Wait until `p` (or an ancestor, up to a background job: process_in_job,
+ * K1066) is the foreground of `t`. 0, -EINTR or -EPIPE (hung up).
+ * `gate` (may be NULL): the foreground's generation the answer was given
+ * under, for terminal_read_gated. */
+int  terminal_wait_for_foreground(struct terminal *t, struct process *p, uint64_t *gate);
+/* As terminal_read_until (interruptible), but -ESTALE - before taking a
+ * byte - once the foreground has changed since `gate` (K1066: a reader
+ * that waited for keys while the keyboard went to another program takes
+ * none of them; the caller checks again). */
+long terminal_read_gated(struct terminal *t, char *out, size_t max, uint64_t deadline,
+                         uint64_t gate);
+/* Something that decides who is in front changed (a parent in its tree
+ * ended): readers and foreground waiters look again (K1066). */
+void terminal_gate_changed(struct terminal *t);
+/* The foreground's generation now (moved on by every change; read
+ * without the terminal's lock). */
+uint64_t terminal_gate_generation(struct terminal *t);
 
 /* The program whose window shows this terminal (for the "is it in the
  * foreground?" question of process.c). */
