@@ -247,6 +247,18 @@ int32_t panel_flyout_room(void)
     return room > 64 ? room : 64;
 }
 
+/* The widest a drop-down may be (K1033): the screen less 4 px each side,
+ * and beside a side panel the panel and its gap too, so a wide launcher
+ * never covers the panel it opened from. */
+int32_t panel_flyout_room_across(void)
+{
+    read_once();
+    int32_t room = panel_edge_vertical(shape.edge)
+                   ? desktop.width - panel_shape_thickness(&shape) - shape.gap - 4
+                   : desktop.width - 8;
+    return room > 64 ? room : 64;
+}
+
 /* ------------------------------------------------------------- layout -- */
 
 /* The rounded shape under the pointer: the part's height less 3 px each
@@ -1434,6 +1446,7 @@ static void window_list_toggle(void)
 void panel_settings_changed(void)
 {
     panel_items_reread();               /* [panel]: the items' places */
+    launcher_settings_changed();        /* [launcher], and the power item */
     if (popup.kind != POPUP_WINDOWLIST)
         return;
     bool was = wl.icons_only;

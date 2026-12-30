@@ -1035,6 +1035,10 @@ static void test_anchors(void)
         { "personalisation/panel", "Hide automatically", -EACCES },
         { "personalisation/panel", "Gap to its menus", -EACCES },
         { "personalisation/panel", "Kovalen Look", -EACCES },
+        { "personalisation/panel", "Home folder", -EACCES },
+        { "personalisation/panel", "Power", -EACCES },
+        { "personalisation/panel", "Spacing across", -EACCES },
+        { "personalisation/panel", "Margin", -EACCES },
         /* TK9: only High contrast is the person's (docs/AI.md 3.1; the
          * owner, 23 December 2026); the rest stays open to agents */
         { "accessibility", "High contrast", -EACCES },
@@ -2232,6 +2236,194 @@ hostile:
     dir_delete(folder);
 }
 
+/* K1030-K1033: Settings > Personalisation > Panel, the Applications
+ * launcher's section. Each toolbar button hidden and shown by its switch
+ * (the person's press, end to end into [launcher]); an agent refused;
+ * with the panel's power menu hidden, Lock and Power shown on and greyed
+ * (the safe minimum) while the rest can still go; the grid's numbers
+ * pulled into range however they arrive; Reset to defaults, greyed when
+ * there is nothing to reset; hand-edited junk in the file drawn without
+ * harm. In a settings folder of its own. */
+static bool meaning_line(kui_ui *ui, const char *name, char *line, size_t size)
+{
+    static char text[262144];
+    size_t n = kui_meaning(ui, text, sizeof text);
+    CHECK(n < sizeof text);
+    char quoted[96];
+    snprintf(quoted, sizeof quoted, "name=\"%s\"", name);
+    const char *at = strstr(text, quoted);
+    if (at == NULL)
+        return false;
+    const char *start = at, *end = strchr(at, '\n');
+    while (start > text && start[-1] != '\n')
+        start--;
+    size_t len = end != NULL ? (size_t)(end - start) : strlen(start);
+    if (len >= size)
+        len = size - 1;
+    memcpy(line, start, len);
+    line[len] = '\0';
+    return true;
+}
+
+static void launcher_switch_is(kui_ui *ui, const char *title, bool checked, bool disabled)
+{
+    char name[80], line[512];
+    snprintf(name, sizeof name, "Show %s in the launcher", title);
+    bool found = meaning_line(ui, name, line, sizeof line);
+    checks++;
+    if (!found || (strstr(line, "checked") != NULL) != checked ||
+        (strstr(line, "disabled") != NULL) != disabled) {
+        failures++;
+        printf("settings selftest: FAILED: launcher switch \"%s\": %s (wanted %s%s)\n", title,
+               found ? line : "not found", checked ? "on" : "off", disabled ? ", greyed" : "");
+    }
+}
+
+/* Describe the page again (a change written without a message from the
+ * page, as another program's): a frame of another size makes kui ask. */
+static void launcher_redescribe(kui_app *a)
+{
+    CHECK_EQ(kui_app_frame(a, 900, 3201), 0);
+    CHECK_EQ(settings_headless_settle(a, 900, 3200, 4), 0);
+}
+
+static const char *launcher_hidden_now(void)
+{
+    return settings_get_string(app.desktop, "launcher", "hidden_shortcuts", "");
+}
+
+static void test_launcher_section(void)
+{
+    static const char *const titles[] = { "Home folder", "Search", "Settings", "Lock", "Power" };
+    static const char *const names[] = { "home", "search", "settings", "lock", "power" };
+    char folder[64];
+    snprintf(folder, sizeof folder, "/tmp/settings-launcher-%ld", (long)getpid());
+    struct op_report rep = { 0 };
+    (void)delete_tree(folder, &rep, NULL);
+    CHECK_EQ(dir_create(folder), 0);
+    struct settings *saved = app.desktop;
+    app.desktop = settings_open_in(folder, "desktop");
+    CHECK(app.desktop != NULL);
+    if (app.desktop == NULL) {
+        app.desktop = saved;
+        return;
+    }
+    kui_app *a = NULL;
+    int r = settings_headless_start("personalisation/panel", 900, 3200, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0) {
+        kui_ui *ui = kui_app_ui(a);
+        CHECK_EQ(kui_set_agents(ui, KUI_AGENTS_ON), 0);
+        for (int t = 0; t < 5; t++)
+            launcher_switch_is(ui, titles[t], true, false);
+        /* each hidden by its switch, then shown again */
+        for (int t = 0; t < 5; t++) {
+            kui_id id = parts_anchor_control(titles[t]);
+            CHECK(id != 0);
+            CHECK_EQ(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+            launcher_redescribe(a);
+            CHECK_STR(launcher_hidden_now(), names[t]);
+            launcher_switch_is(ui, titles[t], false, false);
+            /* an agent may not bring it back */
+            CHECK_EQ(kui_act(ui, parts_anchor_control(titles[t]), KUI_ACT_PRESS,
+                             KUI_SOURCE_AGENT, 7), -EACCES);
+            CHECK_EQ(panel_launcher_test_send("tool", t, 1, KUI_SOURCE_AGENT), 0);
+            CHECK_STR(launcher_hidden_now(), names[t]);
+            CHECK_EQ(kui_act(ui, parts_anchor_control(titles[t]), KUI_ACT_PRESS,
+                             KUI_SOURCE_PERSON, 0), 0);
+            launcher_redescribe(a);
+            CHECK_STR(launcher_hidden_now(), "");
+            launcher_switch_is(ui, titles[t], true, false);
+        }
+        /* all hidden; then the panel's power menu hidden too: Lock and
+         * Power on and greyed, the others still off and free */
+        for (int t = 0; t < 5; t++)
+            CHECK_EQ(panel_launcher_test_send("tool", t, 0, KUI_SOURCE_PERSON), 0);
+        CHECK_STR(launcher_hidden_now(), "home search settings lock power");
+        CHECK_EQ(settings_set_string(app.desktop, "panel", "hidden", "power"), 0);
+        launcher_redescribe(a);
+        launcher_switch_is(ui, "Lock", true, true);
+        launcher_switch_is(ui, "Power", true, true);
+        launcher_switch_is(ui, "Home folder", false, false);
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Power"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0),
+                 -EPERM);
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Search"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON,
+                         0), 0);
+        /* the panel's power menu back: the person's choice shows again */
+        CHECK_EQ(settings_remove(app.desktop, "panel", "hidden"), 0);
+        launcher_redescribe(a);
+        launcher_switch_is(ui, "Power", false, false);
+        launcher_switch_is(ui, "Lock", false, false);
+        for (int t = 0; t < 5; t++)
+            CHECK_EQ(panel_launcher_test_send("tool", t, 1, KUI_SOURCE_PERSON), 0);
+        CHECK_STR(launcher_hidden_now(), "");
+        /* the grid: kept, pulled into range */
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Reset to defaults"), KUI_ACT_FOCUS,
+                         KUI_SOURCE_PERSON, 0), -EPERM);    /* nothing to reset */
+        static const struct { const char *what, *key; int64_t value, want; } grid[] = {
+            { "columns", "columns", 7, 7 }, { "columns", "columns", 0, 1 },
+            { "columns", "columns", 99, 12 }, { "column", "column_spacing", 96, 96 },
+            { "column", "column_spacing", -4, 80 }, { "column", "column_spacing", 1 << 30, 200 },
+            { "row", "row_spacing", 120, 120 }, { "row", "row_spacing", 3, 92 },
+            { "margin", "margin", -1, 0 }, { "margin", "margin", 61, 60 },
+            { "margin", "margin", 12, 12 },
+        };
+        for (size_t i = 0; i < sizeof grid / sizeof grid[0]; i++) {
+            CHECK_EQ(panel_launcher_test_send(grid[i].what, 0, grid[i].value,
+                                              KUI_SOURCE_PERSON), 0);
+            int64_t got = settings_get_int(app.desktop, "launcher", grid[i].key, -999);
+            checks++;
+            if (got != grid[i].want) {
+                failures++;
+                printf("settings selftest: FAILED: launcher %s %lld kept as %lld, wanted "
+                       "%lld\n", grid[i].what, (long long)grid[i].value, (long long)got,
+                       (long long)grid[i].want);
+            }
+        }
+        /* an agent's number is refused */
+        CHECK_EQ(panel_launcher_test_send("margin", 0, 40, KUI_SOURCE_AGENT), 0);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "margin", -1), 12);
+        CHECK_EQ(panel_launcher_test_send("nonsense", 0, 0, KUI_SOURCE_PERSON), -EINVAL);
+        /* Reset: live now, then the defaults (the keys gone), the
+         * buttons left as they were */
+        CHECK_EQ(panel_launcher_test_send("tool", 1, 0, KUI_SOURCE_PERSON), 0);
+        launcher_redescribe(a);
+        kui_id reset = parts_anchor_control("Reset to defaults");
+        CHECK_EQ(kui_act(ui, reset, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7), -EACCES);
+        CHECK_EQ(kui_act(ui, reset, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+        launcher_redescribe(a);
+        /* (the user's keys gone: /res/defaults/desktop.conf's values, which
+         * are launcher_prefs.h's defaults) */
+        static const char *const grid_keys[] = { "columns", "column_spacing", "row_spacing",
+                                                 "margin" };
+        for (size_t i = 0; i < 4; i++) {
+            enum settings_source from = SETTINGS_FROM_USER;
+            (void)settings_type_of(app.desktop, "launcher", grid_keys[i], &from);
+            CHECK(from != SETTINGS_FROM_USER);
+        }
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "columns", -1), 5);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "column_spacing", -1), 110);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "row_spacing", -1), 104);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "margin", -1), 25);
+        CHECK_STR(launcher_hidden_now(), "search");
+        CHECK_EQ(kui_act(ui, parts_anchor_control("Reset to defaults"), KUI_ACT_FOCUS,
+                         KUI_SOURCE_PERSON, 0), -EPERM);
+        /* junk written by hand: drawn without harm, the switches as read */
+        CHECK_EQ(settings_set_string(app.desktop, "launcher", "hidden_shortcuts",
+                                     "lock,,\tpower power HOME zzzzzzzzzzzzzzzzzzzzzzzz"), 0);
+        CHECK_EQ(settings_set_int(app.desktop, "launcher", "columns", INT64_MIN), 0);
+        CHECK_EQ(settings_set_string(app.desktop, "launcher", "row_spacing", "wide"), 0);
+        launcher_redescribe(a);
+        launcher_switch_is(ui, "Lock", false, false);
+        launcher_switch_is(ui, "Power", false, false);
+        launcher_switch_is(ui, "Home folder", true, false);
+        settings_headless_end(a);
+    }
+    settings_close(app.desktop);
+    app.desktop = saved;
+    (void)delete_tree(folder, &rep, NULL);
+}
+
 /* The window drawn headless (main.c's scenes), its pixels hashed: the
  * pictures Settings keeps when it moves to kui (TK7). A changed hash is
  * printed with the new number; the picture is looked at (--golden-out)
@@ -2253,6 +2445,9 @@ static void test_pictures(void)
         [SETTINGS_SCENE_DESKTOP_ICONS]          = { "desktop-icons", 0x4c2e19e8c7d0973cull },
         [SETTINGS_SCENE_DESKTOP_ICONS_LIGHT]    = { "desktop-icons-light", 0xba3491f2a3a39807ull },
         [SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST] = { "desktop-icons-contrast", 0xb4ac21cacd5da728ull },
+        [SETTINGS_SCENE_LAUNCHER]          = { "launcher", 0xb9a3fab07d4f42baull },
+        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "launcher-light", 0x58b026cc9b71e1e8ull },
+        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "launcher-contrast", 0x40f8b4f2d16fa6c0ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;
@@ -2312,6 +2507,7 @@ int selftest_run(void)
     test_anchors();
     test_sound_names();
     test_sidebar();
+    test_launcher_section();
     test_defaults();
     test_trash();
     test_clipboard();

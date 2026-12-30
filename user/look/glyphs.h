@@ -48,4 +48,11 @@ int glyph_wifi_lit(bool connected, uint32_t quality);
  * for Kovalen in the panel's line style (1.6-pixel strokes). */
 void glyph_person(struct gfx_surface *s, float cx, float cy, float k, uint32_t color);
 
+/* The Applications launcher's toolbar (K1030; Settings shows them next to
+ * their switches): a house, a magnifier, a gear and a padlock. */
+void glyph_home(struct gfx_surface *s, float cx, float cy, float k, uint32_t color);
+void glyph_search(struct gfx_surface *s, float cx, float cy, float k, uint32_t color);
+void glyph_gear(struct gfx_surface *s, float cx, float cy, float k, uint32_t color);
+void glyph_padlock(struct gfx_surface *s, float cx, float cy, float k, uint32_t color);
+
 #endif

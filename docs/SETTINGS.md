@@ -121,6 +121,45 @@ Privacy & Security.
   accent bar at the parent icon's centre line; each has a small dot
   (the accent when it is the page shown) and dimmer text, no icon.
 
+### The Applications launcher (30 December 2026, wip/start-menu; K1030-K1034)
+
+On the Panel page (`personalisation/panel`), before "Start again", two
+sections, every control person-only like the rest of the page (an agent
+reads them, its changes are refused with -EACCES; it reads the same
+values with `panel --json`, key `launcher`):
+
+- **Applications launcher**: a switch per toolbar button of the
+  launcher - Home folder, Search, Settings, Lock, Power - each with the
+  launcher's own icon (look/glyphs.c). Applied at once, also to an open
+  launcher. **The safe minimum (K1031):** Lock and Power can be hidden
+  only while the panel shows its own power menu; with that hidden they
+  stay in the launcher, and their switches show on and greyed with the
+  reason, so the person always has a visible way to lock and power off
+  (Super+L locks regardless).
+- **Launcher grid**: Columns (the most, 1-12), Spacing across (80-200
+  px, icon to icon), Spacing down (92-200 px), Margin (0-60 px, beside
+  the grid on both sides), and Reset to defaults (removes those four
+  keys; the buttons are left as they are). The window fits the grid
+  (K1033): as wide as its columns - fewer when there are fewer apps - and
+  as tall as the taller of the two views, up to the room the panel's
+  edge leaves; then the grid scrolls. The Pinned column and the header
+  keep their layout; the window stays where the panel opens it.
+
+The keys, in `desktop.conf` `[launcher]` (defaults in
+/res/defaults/desktop.conf, read by user/lib/launcher_prefs.c: unknown
+names skipped, numbers pulled into range, junk read as the default):
+
+| Key | Default | Range |
+|---|---|---|
+| `hidden_shortcuts` | empty | names from `home search settings lock power`, spaces or commas |
+| `columns` | 5 | 1-12 |
+| `column_spacing` | 110 | 80-200 |
+| `row_spacing` | 104 | 92-200 |
+| `margin` | 25 | 0-60 |
+
+These are desktop settings, not part of the app interface: nothing was
+added to src/abi/interface.
+
 A key is stable: `settings network/wifi` opens that page, the page shown
 last is remembered by key (`settings.conf`, `view.page`), and an agent
 names the page it means by key. A key is never renamed; a page that
