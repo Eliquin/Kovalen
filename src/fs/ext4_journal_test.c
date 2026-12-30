@@ -657,3 +657,76 @@ KTEST(ext4_journal_replay_cut_at_every_write_is_replayed_again)
     kfree(crashed);
     kfree(base.image);
 }
+
+/* ------------------------------- K1000: a replay that rewrites the shape -- */
+
+/* The base image with one committed transaction that logs the block
+ * holding the superblock: as it is (`inode_size` 0), or with another
+ * inode size (its checksum right: a superblock take_superblock accepts). */
+static uint8_t *crashed_with_superblock(const struct base *base, uint16_t inode_size)
+{
+    uint8_t *image = kmalloc(BYTES);
+    uint8_t *data = kmalloc(base->bs);
+    if (image == NULL || data == NULL) {
+        kfree(image);
+        kfree(data);
+        return NULL;
+    }
+    memcpy(image, base->image, BYTES);
+    struct jlog l;
+    jstart(&l, image, base, 1, true);
+    uint64_t target = 1024 / base->bs;
+    memcpy(data, image + target * base->bs, base->bs);
+    if (inode_size != 0) {
+        uint8_t *sb = data + 1024 % base->bs;
+        put16(sb + SB_INODE_SIZE, inode_size);
+        put32(sb + SB_CHECKSUM, ext4_sb_csum(sb));
+    }
+    uint8_t *datas[1] = { data };
+    jdescriptor(&l, 1, &target, datas, 1);
+    jcommit(&l, 1, l.time);
+    kfree(data);
+    return image;
+}
+
+/*
+ * Review 1 A: the journal's replay may write any superblock that passes
+ * the checks; the volume was then read again with its numbers while the
+ * buffers sized by the first ones stayed - a larger inode or block size
+ * overflowed them on the heap. A replayed superblock must keep the shape
+ * now (block, inode and descriptor sizes, the journal inode): one that
+ * changes it is damage, and the volume isn't mounted. Replaying the
+ * superblock as it is (what Linux logs all the time) still mounts.
+ */
+KTEST(ext4_journal_replay_that_changes_the_inode_size_is_refused)
+{
+    struct base base;
+    KCHECK_EQ(make_base(&base), 0);
+    if (base.image == NULL)
+        return;
+    uint16_t inode_size = get16(base.image + 1024 + SB_INODE_SIZE);
+    /* As it is: mounted, replayed. */
+    uint8_t *same = crashed_with_superblock(&base, 0);
+    KCHECK(same != NULL);
+    if (same != NULL) {
+        KCHECK_EQ(make_disk(same), 0);
+        KCHECK_EQ(mount_it(), 0);
+        unmount_it();
+        drop_disk();
+        kfree(same);
+    }
+    /* Twice the inode size (still no more than a block): refused. */
+    uint16_t bigger = (uint16_t)(inode_size * 2 <= base.bs ? inode_size * 2 : inode_size / 2);
+    uint8_t *other = crashed_with_superblock(&base, bigger);
+    KCHECK(other != NULL);
+    if (other != NULL) {
+        KCHECK_EQ(make_disk(other), 0);
+        int err = mount_it();
+        KCHECK(err < 0);
+        if (err == 0)
+            unmount_it();
+        drop_disk();
+        kfree(other);
+    }
+    kfree(base.image);
+}

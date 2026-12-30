@@ -809,3 +809,29 @@ alone failed its test. After merging wip/debt51 (6454d4b, the same
 expiry fix; one kept): every agent, root-run and run-as test, the memory
 fault test it changed, and audit 8's vault, homes, secure screen and
 policy tests, 73/73 on 4 CPUs and 73/73 on 1 CPU.
+## Audit 9: src/block, src/fs, round 1 (wip/audit-fs, 30 December 2026)
+
+Audit 9's confirmed findings (BUGS_AND_RISKS.md section 9), K1000-K1016.
+Each fix was run with its test on 4 and 1 CPUs (QEMU, `make test-one`),
+then taken out again to see the test fail ("mutation check"). Not on the
+Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K1000 a journal replay changing the superblock's shape overflowed the volume's buffers | the shape kept or the volume refused | ext4_journal_replay_that_changes_the_inode_size_is_refused; fuzzer seed ext4-journal-superblock | yes (kernel crash: the heap overwritten) |
+| K1001 the in-inode attribute walk unchecked (heap overflow) | every entry checked before anything changes | ext4_inline_attribute_removal_checks_every_entry | yes |
+| K1002 bitmaps offering metadata; linked inodes reused | the system zone; linked inodes refused; the volume failed | ext4_bitmap_offering_metadata_fails_the_volume | yes (the inode table overwritten) |
+| K1003 ramfs unmount recursion | iterative | ramfs_unmount_frees_a_tree_deeper_than_the_stack | yes (double fault: stack overflow) |
+| K1004 one 256-entry write-access table | entries made as needed, hashed | files_open_for_writing_have_no_shared_limit_to_fill | yes |
+| K1005 checks open on stat errors | fail closed | open_refuses_when_the_rights_cant_be_read | yes |
+| K1006 meta_write's dangling index entry | read first, then join | - (needs an allocation failure at one point) | - |
+| K1007 stale FAT entries after a run over the end marker | the slot after marked END | fat_new_name_over_the_end_marker_keeps_stale_entries_hidden | yes |
+| K1008 FAT/exFAT frees and folders without barriers | barriers | powercut_every_write_* operations overwrite and mkdir2, judged before the repair | FAT truncate yes; FAT mkdir and exFAT not caught (by reading) |
+| K1009 extent truncate trusted the leaf order | checked; damage fails the volume | - (by reading; the zone part by K1002's test) | - |
+| K1010 agents and drives, serials | refused / zeroed / grant-checked | agent_volume_serial_needs_a_grant_covering_the_place | yes |
+| K1011 no reserve on the FAT system disk | 1%, 2-64 MiB, for root and services | fat_system_disk_keeps_its_last_clusters_for_root | yes |
+| K1012 /tmp and /dev/shm unlimited | half the RAM, a quarter per account | ramfs_one_account_takes_only_its_share | yes |
+| K1013 no private creation | FILE_PRIVATE (app interface addition), musl's open uses it | private_creation_and_planted_files_in_tmp | yes |
+| K1014 planted files in sticky folders | protected regular files | private_creation_and_planted_files_in_tmp | yes |
+| K1015 a folder moved without write on it | checked | moving_someone_elses_folder_needs_write_on_it | yes |
+| K1016 (c) sync skipped a volume during an unmount | the walk restarts | - (by reading) | - |

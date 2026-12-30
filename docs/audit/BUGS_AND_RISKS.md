@@ -502,3 +502,80 @@ on origin/wip/audit-proc..039947c; it had not seen the plan.
 | account_change_password answers -EROFS before the old password is checked; LOGIN_CHANGE's unsaved_change takes -EROFS as "saved failed after the check" and logs root in: any old password logged a must-change root in while the homes were released | true, important (introduced by K986) | the old password is checked first while released; -EROFS only after it | homes_release_lets_the_encrypted_disk_be_repartitioned (an unknown name's change: -EACCES, not -EROFS) | yes |
 | agent_stop and agent_remove still take control_mutex, which a revocation holds while it waits on an agent's agent_map_lock | true, older than this branch | agent_stop takes pause_mutex instead (K991); agent_remove's own registry step keeps control_mutex after its stop has ended the programs (K999) | agent_pause_never_waits_on_a_lock_the_agent_holds (the stop completes while the revocation waits) | yes |
 
+## 9. src/block, src/fs (30 December 2026)
+
+Four fresh reviews (correctness on hostile disks, security, concurrency
+and crash ordering, maturity and performance), none of which saw PLAN.md
+or docs/. Every claim was checked against the code on wip/audit-proc;
+fixes on wip/audit-fs. Verdicts (claims found by more than one review are
+listed once):
+
+| Claim | Found by | Verdict | Action |
+|---|---|---|---|
+| An ext4 journal replay may write a superblock with another block or inode size; the volume is read again with it while its buffers keep the first sizes (heap overflow up to 63 KiB) | correctness A (high) | confirmed | K1000 fixed: the shape must not change; KTEST ext4_journal_replay_that_changes_the_inode_size_is_refused, fuzzer seed |
+| remove_inline_attribute walks the in-inode attribute entries unchecked: ~270 bytes written past the inode buffer | correctness B (high) | confirmed | K1001 fixed: every entry checked before anything changes; KTEST ext4_inline_attribute_removal_checks_every_entry |
+| ext4_meta_write's read-error path ignores the transaction index rebuild's failure (dangling pointer) | correctness C (low) | confirmed (needs an allocation failure there) | K1006 fixed: read first, then join; by reading |
+| The ext4 allocator trusts the bitmaps (no system zone); a linked free inode is reused | correctness D (medium) | confirmed | K1002 fixed: system zone, linked inodes refused; KTEST ext4_bitmap_offering_metadata_fails_the_volume |
+| FAT find_free_slots leaves stale entries after a run over the end marker | correctness E (low) | confirmed | K1007 fixed; KTEST fat_new_name_over_the_end_marker_keeps_stale_entries_hidden |
+| ramfs destroy_tree recurses once per level; renames build any depth: the unmount overflows the kernel stack | correctness F (medium) | confirmed | K1003 fixed: iterative; KTEST ramfs_unmount_frees_a_tree_deeper_than_the_stack |
+| ext4 extent truncate trusts the rightmost leaf's order | correctness G (low) | confirmed; cross-links into another file's data remain for the checker | K1009 fixed: order checked, damage fails the volume; the zone refuses metadata frees |
+| One 256-entry write-access table for the machine: one account stops every save and every app start | security F1 (high), concurrency F1 (high), maturity 8 | confirmed | K1004 fixed: entries made as needed; KTEST files_open_for_writing_have_no_shared_limit_to_fill |
+| No reserve on the FAT32 system disk | security F2 (medium) | confirmed | K1011 fixed: 1% (2-64 MiB) for root and services; KTEST fat_system_disk_keeps_its_last_clusters_for_root |
+| /tmp and /dev/shm have no size limit | security F3 (medium) | confirmed | K1012 fixed: half the RAM, a quarter per account; KTEST ramfs_one_account_takes_only_its_share |
+| Files always created 0644: a window before chmod | security F4 (medium) | confirmed | K1013 fixed: FILE_PRIVATE; KTEST private_creation_and_planted_files_in_tmp |
+| Permission checks fail open on a driver's stat error | security F5 (medium) | confirmed | K1005 fixed: fail closed; KTEST open_refuses_when_the_rights_cant_be_read |
+| Agents eject and mount drives and read every volume's serial and plug | security F6, F7 (low) | confirmed | K1010 fixed; KTEST agent_volume_serial_needs_a_grant_covering_the_place |
+| No protected regular files in sticky folders | security F8 (low) | confirmed | K1014 fixed; KTEST private_creation_and_planted_files_in_tmp |
+| Removable FAT/exFAT volumes are 0755 for the logged-in person | security F9 (low) | true | K1016 (a) |
+| Moving a folder needs no write right on the folder itself | security F10 (low) | confirmed | K1015 fixed; KTEST moving_someone_elses_folder_needs_write_on_it |
+| One machine-wide file-lock count | security F11 (low) | true | K1016 (b) |
+| FAT truncate to 0 frees the clusters with the old entry still on the disk | concurrency F2 (medium) | confirmed | K1008 fixed: barrier; power-cut operation "overwrite" |
+| FAT mkdir: the folder's zeroed cluster not ordered before its entry | concurrency F3 (medium) | confirmed | K1008 fixed; power-cut operation "mkdir2" (a folder made over old entry-like bytes) |
+| fs->lock held across ext4 commits and FAT's settling syncs (latency) | concurrency F4 (medium/low) | true | K1017 (needs the lock split; not contained) |
+| exFAT delete and shrink free clusters without a barrier (and mkdir) | concurrency F5 (low) | confirmed | K1008 fixed; the power-cut operations run on exFAT too |
+| sync_mounted walks the mount table by index without the lock: an unmount skips a volume | concurrency F6 (low) | confirmed | K1016 (c) fixed: a removal restarts the walk; by reading |
+| A direct block write leaves a block cached and dirtied meanwhile with stale sectors | concurrency F7 (low) | true but not reachable (only the encrypted volume writes direct, to a range nothing caches) | K1016 (d) |
+| An in-place ext4 write failing after the commit leaves a mixed cache view | concurrency F8 (low) | true (the volume is read-only by then; the next mount replays) | K1016 (e) |
+| No dentry/inode cache: O(depth^2) lookups; one mutex per volume; FILE_PATH_MAX 256; one entry per listing call | maturity 1-3, 9 | confirmed by reading; not measured | K1017 |
+| Synchronous block layer, fixed read-ahead; fsync commits the volume and flushes the disk twice; no dirty limits; 64 MiB block cache with double caching; no TRIM; encrypted writes serial | maturity 4-7, 10, 14 | confirmed by reading | K1018 |
+| No change notification, fallocate, xattrs, quotas, delayed allocation, snapshots, scrub, mount options | maturity 11-13, 15 | confirmed | K1019 |
+
+None wrong: the reviews were right on every point checked (two were
+narrower than stated: F7 can't be reached today, and G's cross-links
+need the checker rather than the truncate).
+
+Decisions made for the owner (asleep; delegated):
+- The FAT32 system disk keeps 1% of its clusters (at least 2 MiB, at most
+  64 MiB, never more than an eighth) for root and the service accounts;
+  agents never use it, whoever their person is. Linux's ext4 keeps 5% for
+  root; 1% is enough for the store and the logs and costs a person little.
+- /tmp and /dev/shm hold at most half the RAM each (Linux's tmpfs
+  default), one account other than root a quarter of the RAM and half the
+  inodes. A RAM home (no disk) is not limited this way.
+- The write-access table has no per-account cap: each entry stands for an
+  open handle or a running program, and those already have per-account
+  limits (K977). A cap here would only add a second, smaller wall.
+- FILE_PRIVATE is an app interface addition (bit 12, outside the frozen
+  FILE_OPEN_FLAGS mask); on FAT and exFAT the place decides the rights, so
+  it changes nothing there.
+- Protected regular files apply to root too (Linux's protected_regular=1
+  does the same): root's careless open in /tmp is exactly what it guards.
+- Agents may not eject or mount drives (no grant kind covers drives; the
+  person does it in Files), and get no serial or plug numbers.
+
+Server lens (K869): K1017 (the per-volume lock and the lookup cost) is
+the first wall a file or build server hits, then K1018's fsync and
+write-back, then K1019's quotas and change notification.
+
+### Audit 9: the fresh review of wip/audit-fs
+
+No in-session agent tool was available to start a separate reviewer, so
+the review ran as the `/code-review` skill's forked reviewer (high effort)
+on origin/wip/audit-proc..wip/audit-fs; it had not seen the plan.
+
+| Claim | Verdict | Action | Test |
+|---|---|---|---|
+| A grow whose step committed ends as "failed", without its checkpoint and backups, when the system zone can't be rebuilt (no memory) | true | the old zone kept with a warning; the grow goes on | by reading (needs an allocation failure at that point) |
+| The replay check compares the journal's inode number, not inode 8's map: a hostile log could move the journal | true, older than this audit | K1016 (f) | - |
+| ramfs charges a file's pages to its owner, not to whoever writes them; chown moves charges past a limit | true but intended: quotas charge the owner (as Linux's); a file anyone may write is its owner's choice; chown is root's | none | - |
+| Only 64 accounts could hold things in one ramfs; the 65th was refused outright | true | the records grow (16, doubled, up to 4096) | ramfs_many_accounts_each_keep_their_share (fails with a fixed 64: kept 64 of 100) |

@@ -686,3 +686,153 @@ DAMAGE_TEST(fat_damage_disk_pulled_out_during_io)
     ramdisk_destroy(disk);
     disk = NULL;
 }
+
+/* ---------------------------------------- K1011: the system's reserve -- */
+
+#include "proc/cred.h"
+#include "test/ktest_disk.h"
+
+/* Write `name` in 64 KiB pieces as `as` (the file made by root: the
+ * volume's owner rules are not what this is about) until the volume says
+ * full; bytes written. */
+static uint64_t fill_until_full(const char *name, struct cred as)
+{
+    static uint8_t piece[65536];
+    memset(piece, 0x5A, sizeof piece);
+    struct vfs_file *f;
+    if (vfs_open(name, FILE_WRITE | FILE_CREATE, &f) < 0)
+        return 0;
+    uint64_t total = 0;
+    struct cred old = cred_set_current(as);
+    for (;;) {
+        long n = vfs_write(f, piece, sizeof piece);
+        if (n <= 0)
+            break;
+        total += (uint64_t)n;
+    }
+    cred_set_current(old);
+    vfs_file_sync(f);
+    vfs_close(f);
+    return total;
+}
+
+/*
+ * Audit 9 (K1011): a FAT32 system disk had no space kept back, so one
+ * account could fill it and stop the security store, the logs and root's
+ * saves. The system disk keeps its last clusters for root and the
+ * services: a person's writes stop short of them, root's go on.
+ */
+KTEST(fat_system_disk_keeps_its_last_clusters_for_root)
+{
+    struct ktest_volume v;
+    KCHECK_EQ(ktest_volume_make(&v, KTEST_FS_FAT32, "ktreserve", 40u * 2048, "/tmp/ktreserve"), 0);
+    KCHECK_EQ(ktest_volume_mount(&v), 0);
+    struct filesystem *fs = vfs_mounted_at("/tmp/ktreserve");
+    KCHECK(fs != NULL && fat_is_fat(fs));
+    if (fs == NULL) {
+        ktest_volume_drop(&v);
+        return;
+    }
+    fat_reserve_for_system(fs);
+    uint32_t reserve = fat_reserved_clusters(fs);
+    KCHECK(reserve > 0);
+    uint64_t by_person = fill_until_full("/tmp/ktreserve/person.bin",
+                                         (struct cred){ 1234, 1234, 0 });
+    struct fs_info info;
+    KCHECK_EQ(vfs_statfs("/tmp/ktreserve", &info), 0);
+    KCHECK(by_person > 0);
+    KCHECK(info.free_bytes >= (uint64_t)reserve * info.block_size);
+    /* Root (and the services) still save. */
+    uint64_t by_root = fill_until_full("/tmp/ktreserve/root.bin", CRED_ROOT);
+    KCHECK(by_root >= (uint64_t)(reserve - 1) * info.block_size);
+    KCHECK_EQ(vfs_statfs("/tmp/ktreserve", &info), 0);
+    KCHECK(info.free_bytes < info.block_size * 2u);
+    ktest_volume_unmount(&v);
+    ktest_volume_drop(&v);
+    vfs_rmdir("/tmp/ktreserve");
+}
+
+/* --------------------------- K1007: stale entries past the end marker -- */
+
+/* Names in `dir`, counted; *stale set if one starts with "STALE". */
+static int count_names(const char *dir, bool *stale)
+{
+    struct vfs_file *d;
+    *stale = false;
+    if (vfs_open(dir, FILE_READ | FILE_DIRECTORY, &d) < 0)
+        return -1;
+    struct file_entry e;
+    int n = 0;
+    while (vfs_readdir(d, &e) > 0) {
+        if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0)
+            continue;
+        if (strncmp(e.name, "STALE", 5) == 0 || strncmp(e.name, "stale", 5) == 0)
+            *stale = true;
+        n++;
+    }
+    vfs_close(d);
+    return n;
+}
+
+/*
+ * Review 1 E: a folder left by another system with bytes after its end
+ * marker (readers stop at the marker, so tools leave them): a new name
+ * placed over the marker moved the end, and the stale entry after it came
+ * back as a file - perhaps naming another file's clusters. The slot after
+ * the new name ends the list now.
+ */
+KTEST(fat_new_name_over_the_end_marker_keeps_stale_entries_hidden)
+{
+    struct ktest_volume v;
+    KCHECK_EQ(ktest_volume_make(&v, KTEST_FS_FAT32, "ktstale", 40u * 2048, "/tmp/ktstale"), 0);
+    KCHECK_EQ(ktest_volume_mount(&v), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktstale/D"), 0);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/ktstale/D/AAAAAAAA.TXT", FILE_WRITE | FILE_CREATE, &f), 0);
+    vfs_close(f);
+    KCHECK_EQ(ktest_volume_unmount(&v), 0);
+    /* Find the entry on the disk; put a stale one two slots after it
+     * (after the end marker that follows it). */
+    uint8_t *sector = kmalloc(512);
+    uint64_t at = UINT64_MAX;
+    uint32_t offset = 0;
+    for (uint64_t lba = 0; sector != NULL && lba < 40u * 2048 && at == UINT64_MAX; lba++) {
+        if (v.disk->ops->read(v.disk, lba, 1, sector) < 0)
+            break;
+        for (uint32_t o = 0; o + 32 <= 512; o += 32)
+            if (memcmp(sector + o, "AAAAAAAATXT", 11) == 0) {
+                at = lba;
+                offset = o;
+                break;
+            }
+    }
+    /* Four stale entries from two slots after it on (one slot past the
+     * end marker): whether the new name takes one slot or two (a long
+     * name), some of them follow it. */
+    KCHECK(at != UINT64_MAX && offset + 192 <= 512);
+    if (at != UINT64_MAX && offset + 192 <= 512) {
+        KCHECK_EQ(sector[offset + 32], 0);              /* the end marker */
+        for (unsigned k = 0; k < 4; k++) {
+            uint8_t *stale = sector + offset + 64 + 32 * k;
+            memcpy(stale, "STALE0  TXT", 11);
+            stale[5] = (uint8_t)('0' + k);
+            stale[11] = 0x20;
+            stale[26] = 3;                              /* cluster 3 */
+            stale[28] = 100;
+        }
+        KCHECK_EQ(v.disk->ops->write(v.disk, at, 1, sector), 0);
+    }
+    kfree(sector);
+    KCHECK_EQ(ktest_volume_reboot(&v), 0);
+    KCHECK_EQ(ktest_volume_mount(&v), 0);
+    bool stale = false;
+    KCHECK_EQ(count_names("/tmp/ktstale/D", &stale), 1);    /* hidden behind the marker */
+    KCHECK(!stale);
+    KCHECK_EQ(vfs_open("/tmp/ktstale/D/BBBBBBBB.TXT", FILE_WRITE | FILE_CREATE, &f), 0);
+    vfs_close(f);
+    KCHECK_EQ(count_names("/tmp/ktstale/D", &stale), 2);
+    KCHECK(!stale);
+    ktest_volume_unmount(&v);
+    ktest_volume_drop(&v);
+    vfs_rmdir("/tmp/ktstale");
+}

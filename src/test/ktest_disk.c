@@ -467,6 +467,7 @@ static int fat_fsck(struct ktest_volume *v, bool repair, struct ktest_fsck *out)
     err = fat_check(fs, false, &r);
     if (err == 0) {
         out->problems = out->left = fat_problem_count(&r);
+        out->harmful = r.bad_chains + r.cross_links + r.size_mismatches;
         fat_problem_words(&r, out->what, sizeof out->what);
     }
     if (err == 0 && repair && out->problems > 0) {
@@ -490,6 +491,8 @@ static int exfat_fsck_count(struct ktest_volume *v, bool repair, struct ktest_fs
     if (err < 0)
         return err;
     out->problems = out->left = exfat_fsck_problems(&r);
+    out->harmful = r.bad_sizes + r.bad_chains + r.cross_links + r.used_but_free +
+                   r.stray_entries + r.duplicate_sets;
     ksnprintf(out->what, sizeof out->what,
               "%u bad checksums, %u bad sizes, %u bad chains, %u cross-links, %u lost, "
               "%u used but free, %u stray, %u twice, %u not understood%s%s",
@@ -525,6 +528,7 @@ static int ext4_fsck(struct ktest_volume *v, struct ktest_fsck *out)
     err = vfs_with_filesystem(v->mount, ext4_check_fn, &r);
     if (err == 0) {
         out->problems = out->left = r.problems;
+        out->harmful = r.claimed_twice + r.used_but_free + r.bad_entries + r.bad_blocks;
         ksnprintf(out->what, sizeof out->what,
                   "%u bad inodes, %u bad blocks, %u claimed twice, %u used but free, %u lost, "
                   "%u bad counts, %u bad links, %u bad entries%s",

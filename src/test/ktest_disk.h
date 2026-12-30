@@ -96,6 +96,11 @@ struct ktest_fsck {
     uint32_t problems;                  /* found by the first check          */
     uint32_t left;                      /* still there after the repair      */
     bool     repaired;                  /* a repair ran (problems > 0)       */
+    uint32_t harmful;                   /* of the first check's problems, those
+                                         * worse than lost space: an entry
+                                         * naming free or shared clusters, a
+                                         * size its chain doesn't hold, a
+                                         * stray entry (audit 9, K1008)       */
     char     what[160];                 /* the problems, in words            */
 };
 

@@ -844,3 +844,216 @@ KTEST(ramfs_readdir_cookie_survives_changes)
     vfs_close(other);
     drop_ramfs("/tmp/rcookie");
 }
+
+/*
+ * Audit 9 (K1003): renames build a folder chain of any depth with short
+ * paths - mkdir A; mkdir B; rename A -> B/A; mkdir A; rename B -> A/B;
+ * ... - and the unmount freed the tree by recursion, one stack frame a
+ * level: 3000 levels overflowed the 16 KiB kernel stack (a guard-page
+ * fault, at power-off for /tmp). Unmounted now, iteratively.
+ */
+KTEST(ramfs_unmount_frees_a_tree_deeper_than_the_stack)
+{
+    struct filesystem *fs = mount_ramfs("/tmp/rddeep");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    KCHECK_EQ(vfs_mkdir("/tmp/rddeep/A"), 0);
+    int err = 0;
+    for (int i = 0; i < 1500 && err == 0; i++) {
+        err = vfs_mkdir("/tmp/rddeep/B");
+        if (err == 0)
+            err = vfs_rename("/tmp/rddeep/A", "/tmp/rddeep/B/A");
+        if (err == 0)
+            err = vfs_mkdir("/tmp/rddeep/A");
+        if (err == 0)
+            err = vfs_rename("/tmp/rddeep/B", "/tmp/rddeep/A/B");
+    }
+    KCHECK_EQ(err, 0);
+    uint64_t pages, inodes;
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(inodes, 3002u);           /* the root, A, then 3000 levels */
+    KCHECK_EQ(vfs_unmount("/tmp/rddeep"), 0);
+    vfs_rmdir("/tmp/rddeep");
+}
+
+/*
+ * Audit 9 (K1004): the files open for writing (and running programs'
+ * images) were kept in one table of 256 for the whole machine, so one
+ * account holding 256 files open for writing made every other open for
+ * writing, and every start of an installed app, fail with -ENOMEM. Now
+ * 600 files open for writing at once leave the next open and a running
+ * program's mark working, and every entry goes with its last close.
+ */
+KTEST(files_open_for_writing_have_no_shared_limit_to_fill)
+{
+    enum { FILES = 600 };
+    struct filesystem *fs = mount_ramfs("/tmp/rdwa");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    struct vfs_file **open = kcalloc(FILES, sizeof *open);
+    KCHECK(open != NULL);
+    if (open == NULL) {
+        vfs_unmount("/tmp/rdwa");
+        vfs_rmdir("/tmp/rdwa");
+        return;
+    }
+    uint64_t before = vfs_write_access_entries();
+    char path[64];
+    int err = 0;
+    for (int i = 0; i < FILES && err == 0; i++) {
+        ksnprintf(path, sizeof path, "/tmp/rdwa/w%03d", i);
+        err = vfs_open(path, FILE_WRITE | FILE_CREATE, &open[i]);
+    }
+    KCHECK_EQ(err, 0);
+    KCHECK(vfs_write_access_entries() >= before + FILES);
+    /* Someone else's open for writing and a program's image still work. */
+    struct vfs_file *other = NULL, *image = NULL;
+    KCHECK_EQ(vfs_open("/tmp/rdwa/other", FILE_WRITE | FILE_CREATE, &other), 0);
+    if (other != NULL)
+        vfs_close(other);
+    KCHECK_EQ(vfs_open("/tmp/rdwa/w000", FILE_READ, &image), 0);
+    if (image != NULL) {
+        KCHECK_EQ(vfs_deny_write(image), -ETXTBSY);     /* w000 is open for writing */
+        vfs_close(image);
+    }
+    KCHECK_EQ(vfs_open("/tmp/rdwa/other", FILE_READ, &image), 0);
+    if (image != NULL) {
+        KCHECK_EQ(vfs_deny_write(image), 0);
+        struct vfs_file *writer = NULL;
+        KCHECK_EQ(vfs_open("/tmp/rdwa/other", FILE_WRITE, &writer), -ETXTBSY);
+        vfs_allow_write(image);
+        vfs_close(image);
+    }
+    for (int i = 0; i < FILES; i++)
+        if (open[i] != NULL)
+            vfs_close(open[i]);
+    kfree(open);
+    /* Back where it was (a few for whatever the services opened meanwhile). */
+    KCHECK(vfs_write_access_entries() <= before + 4);
+    KCHECK_EQ(vfs_unmount("/tmp/rdwa"), 0);
+    vfs_rmdir("/tmp/rdwa");
+}
+
+/*
+ * Audit 9 (K1012): /tmp and /dev/shm had no size limit and no share per
+ * account: one account could take all their RAM (down to the kernel's 4
+ * MiB) and every inode, from everybody. With per-account limits one
+ * account stops at its share; another, and root, go on; what is freed
+ * comes back to the account.
+ */
+static long write_pages(const char *path, unsigned pages)
+{
+    static uint8_t page[4096];
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE, &f);
+    if (err < 0)
+        return err;
+    long total = 0;
+    for (unsigned i = 0; i < pages; i++) {
+        long n = vfs_write(f, page, sizeof page);
+        if (n <= 0)
+            break;
+        total += n;
+    }
+    vfs_close(f);
+    return total;
+}
+
+KTEST(ramfs_one_account_takes_only_its_share)
+{
+    KCHECK_EQ(vfs_mkdir("/tmp/rdshare"), 0);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 01777);
+    KCHECK(fs != NULL);
+    if (fs == NULL || vfs_mount("/tmp/rdshare", fs) < 0) {
+        if (fs != NULL) {
+            fs->ops->unmount(fs);
+            kfree(fs);
+        }
+        vfs_rmdir("/tmp/rdshare");
+        return;
+    }
+    struct ramfs_limits limits = { .max_pages = 64, .max_inodes = 1000, .max_entries = 1000,
+                                   .account_pages = 16, .account_inodes = 8 };
+    KCHECK_EQ(ramfs_set_limits(fs, &limits), 0);
+    struct cred old = cred_set_current((struct cred){ 1234, 1234, 0 });
+    /* Pages: 16, then no more. */
+    KCHECK_EQ(write_pages("/tmp/rdshare/a-big", 40), 16 * 4096);
+    /* Inodes: 8 in all (a-big is one). */
+    char path[64];
+    int made = 0;
+    for (int i = 0; i < 20; i++) {
+        ksnprintf(path, sizeof path, "/tmp/rdshare/a-%02d", i);
+        struct vfs_file *f;
+        if (vfs_open(path, FILE_WRITE | FILE_CREATE, &f) < 0)
+            break;
+        vfs_close(f);
+        made++;
+    }
+    KCHECK_EQ(made, 7);
+    /* Another account has its own share. */
+    cred_set_current((struct cred){ 1235, 1235, 0 });
+    KCHECK_EQ(write_pages("/tmp/rdshare/b-big", 4), 4 * 4096);
+    /* Freed comes back. */
+    cred_set_current((struct cred){ 1234, 1234, 0 });
+    KCHECK_EQ(vfs_unlink("/tmp/rdshare/a-big"), 0);
+    KCHECK_EQ(write_pages("/tmp/rdshare/a-again", 10), 10 * 4096);
+    cred_set_current(old);
+    /* Root is held only by the whole file system's limit. */
+    KCHECK_EQ(write_pages("/tmp/rdshare/root", 100), (64 - 14) * 4096);
+    KCHECK_EQ(vfs_unmount("/tmp/rdshare"), 0);
+    vfs_rmdir("/tmp/rdshare");
+}
+
+/* Fresh review of audit 9: the per-account records were a fixed table of
+ * 64, and a 65th account holding something was refused outright. The
+ * table grows now: 100 accounts each keep a file, and each is still held
+ * to its own share. */
+KTEST(ramfs_many_accounts_each_keep_their_share)
+{
+    KCHECK_EQ(vfs_mkdir("/tmp/rdmany"), 0);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 01777);
+    KCHECK(fs != NULL);
+    if (fs == NULL || vfs_mount("/tmp/rdmany", fs) < 0) {
+        if (fs != NULL) {
+            fs->ops->unmount(fs);
+            kfree(fs);
+        }
+        vfs_rmdir("/tmp/rdmany");
+        return;
+    }
+    struct ramfs_limits limits = { .max_pages = 4096, .max_inodes = 1000, .max_entries = 1000,
+                                   .account_pages = 2, .account_inodes = 2 };
+    KCHECK_EQ(ramfs_set_limits(fs, &limits), 0);
+    char path[64];
+    int kept = 0, held = 0;
+    for (uint32_t u = 0; u < 100; u++) {
+        struct cred old = cred_set_current((struct cred){ 2000 + u, 2000 + u, 0 });
+        ksnprintf(path, sizeof path, "/tmp/rdmany/u%u", 2000 + u);
+        if (write_pages(path, 1) == 4096)
+            kept++;
+        /* Its share is still its own: a third inode is refused. */
+        ksnprintf(path, sizeof path, "/tmp/rdmany/v%u", 2000 + u);
+        struct vfs_file *f;
+        if (vfs_open(path, FILE_WRITE | FILE_CREATE, &f) == 0)
+            vfs_close(f);
+        ksnprintf(path, sizeof path, "/tmp/rdmany/w%u", 2000 + u);
+        if (vfs_open(path, FILE_WRITE | FILE_CREATE, &f) == 0)
+            vfs_close(f);
+        else
+            held++;
+        cred_set_current(old);
+    }
+    KCHECK_EQ(kept, 100);
+    KCHECK_EQ(held, 100);
+    for (uint32_t u = 0; u < 100; u++) {
+        static const char prefix[] = "uvw";
+        for (int k = 0; k < 3; k++) {
+            ksnprintf(path, sizeof path, "/tmp/rdmany/%c%u", prefix[k], 2000 + u);
+            vfs_unlink(path);
+        }
+    }
+    KCHECK_EQ(vfs_unmount("/tmp/rdmany"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/rdmany"), 0);
+}

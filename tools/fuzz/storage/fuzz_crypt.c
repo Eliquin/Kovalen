@@ -40,6 +40,7 @@
 #include "shim.h"
 #include "block/crypt.h"
 #include "lib/aes_xts.h"
+#include "lib/errno.h"
 #include "lib/sha256.h"
 #include "lib/panic.h"
 #include "lib/random.h"
@@ -128,13 +129,17 @@ int random_bytes_secure(void *out, size_t size, uint64_t timeout_ms)
 
 /* The stand-in cipher: the key schedule's first round keys are the key
  * halves (as in the real one: crypt.c's key_of reads them back). */
-void aes_xts_init(struct aes_xts *x, const uint8_t key[AES_XTS_KEY])
+/* As the real one since K887: equal key halves are refused (-EINVAL). */
+int aes_xts_init(struct aes_xts *x, const uint8_t key[AES_XTS_KEY])
 {
     memset(x, 0, sizeof *x);
+    if (memcmp(key, key + AES_XTS_KEY / 2, AES_XTS_KEY / 2) == 0)
+        return -EINVAL;
     memcpy(x->data.enc[0], key, 16);
     memcpy(x->data.enc[1], key + 16, 16);
     memcpy(x->tweak.enc[0], key + 32, 16);
     memcpy(x->tweak.enc[1], key + 48, 16);
+    return 0;
 }
 
 void aes_xts_wipe(struct aes_xts *x)

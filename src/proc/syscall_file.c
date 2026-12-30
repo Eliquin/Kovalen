@@ -215,7 +215,7 @@ FILE_SYSCALL(sys_file_open)
 {
     UNUSED3(a3, a4, a5);
     unsigned flags = (unsigned)a2;
-    if (a2 > UINT32_MAX || (flags & ~FILE_OPEN_FLAGS))
+    if (a2 > UINT32_MAX || (flags & ~FILE_OPEN_FLAGS_ALL))
         return -EINVAL;
     if (!(flags & (FILE_READ | FILE_WRITE)))
         return -EINVAL;                     /* open it for something */
@@ -494,7 +494,7 @@ FILE_SYSCALL(sys_file_beneath)
         return -EINVAL;
     if (op == FILE_BENEATH_OPEN &&
         (a4 > UINT32_MAX ||
-         (a4 & ~(uint64_t)((FILE_OPEN_FLAGS & ~FILE_UNNAMED) | FILE_SAME_AS)) ||
+         (a4 & ~(uint64_t)((FILE_OPEN_FLAGS_ALL & ~FILE_UNNAMED) | FILE_SAME_AS)) ||
          !(a4 & (FILE_READ | FILE_WRITE))))
         return -EINVAL;
     /* FILE_SAME_AS only opens what is there: nothing made or emptied on
