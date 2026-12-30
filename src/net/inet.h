@@ -356,6 +356,7 @@ struct sock *sock_lookup_udp(uint32_t local, uint16_t local_port, uint32_t remot
                              uint16_t remote_port);
 struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remote,
                              uint16_t remote_port);
+struct sock *sock_lookup_tcp_listener(uint32_t local, uint16_t local_port);  /* NULL: none */
 struct sock *sock_new_child(struct sock *listener);    /* NULL: no memory */
 uint16_t sock_ephemeral_port(uint32_t type);           /* 0: none free  */
 /* Buffers for a connection, counted against the system's socket memory:

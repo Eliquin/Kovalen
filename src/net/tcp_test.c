@@ -3411,6 +3411,114 @@ KTEST(tcp_a_newer_syn_ends_time_wait_and_reaches_the_listener)
 }
 
 /*
+ * K1060, fresh review: a SYN that passes the sequence (or TSval) test
+ * still ends TIME_WAIT only when a listener takes it and the firewall
+ * lets it through. The sequence test alone holds for half the sequence
+ * space, so before, a blind spoofed SYN ended a client's TIME_WAIT (an
+ * ephemeral port nobody listens on) one time in two, and a SYN the
+ * firewall then dropped had already ended it. And with timestamps on
+ * both sides an equal TSval is not newer (RFC 6191), whatever the
+ * sequence number.
+ */
+/* (Each case a function of its own: a failed check ends only its case.) */
+static void tw_kept_client(struct ktest_context *ktest_ctx)
+{
+    struct seen ack;
+
+    /* 1. A client's record (it closed first; nobody listens on its port):
+     * a newer SYN is challenged, the record stays. */
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, -1, 1460));
+    if (k.s != NULL) {
+        size_t records = tcp_time_wait_records();
+        sock_close(k.s);
+        k.s = NULL;
+        struct seen fin;
+        KCHECK(take(&fin, WAIT_MS));
+        KCHECK_EQ(fin.flags, F_FIN | F_ACK);
+        inject(80, k.port, k.peer_seq, fin.seq + 1, F_ACK | F_FIN, 65535, NULL, 0, NULL, 0);
+        KCHECK(take(&ack, WAIT_MS));
+        KCHECK_EQ(tcp_time_wait_records(), records + 1);
+        uint32_t rcv_nxt = k.peer_seq + 1;
+        inject(80, k.port, rcv_nxt + 100000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+        KCHECK(take(&ack, WAIT_MS));
+        KCHECK_EQ(ack.flags, F_ACK);                /* challenged, not reset */
+        KCHECK_EQ(ack.ack, rcv_nxt);
+        KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    }
+}
+
+static void tw_kept_firewall(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    /* 2. A server's record and a socket still held, the listener there,
+     * but the firewall no longer lets new connections in on its port: a
+     * newer SYN is dropped, and TIME_WAIT stays. */
+    uint32_t tsval = 0, snd = 0;
+    size_t records = tcp_time_wait_records();
+    server_closes_first(ktest_ctx, l, 5301, 80000, false, false, &tsval, &snd, NULL);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    struct sock *held = NULL;
+    server_closes_first(ktest_ctx, l, 5302, 81000, true, false, &tsval, &snd, &held);
+    KCHECK(held != NULL);
+    firewall_remove_temporary(FIREWALL_TCP, 18080, 18080);
+    inject(5301, 18080, 80002 + 100000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    inject(5302, 18080, 81002 + 100000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    bool silent = quiet(50);
+    size_t kept = tcp_time_wait_records();
+    uint32_t state = held != NULL ? held->tcp.state : SOCKET_STATE_CLOSED;
+    firewall_allow_temporary(FIREWALL_TCP, 18080, 18080);
+    fwguard_test_reset();                       /* (the drops counted as probes) */
+    if (held != NULL)
+        sock_close(held);
+    KCHECK(silent);                             /* dropped without a word */
+    KCHECK_EQ(kept, records + 1);
+    KCHECK_EQ(state, SOCKET_STATE_TIME_WAIT);
+}
+
+static void tw_kept_same_tsval(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    uint32_t tsval = 0, snd = 0;
+    struct seen ack;
+    size_t records;
+
+    /* 3. Timestamps on both sides: a SYN beyond rcv_nxt but with the
+     * same TSval as the last one is not provably new - challenged. */
+    records = tcp_time_wait_records();
+    server_closes_first(ktest_ctx, l, 5303, 82000, false, true, &tsval, &snd, NULL);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    uint8_t same_ts[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    ts_option(same_ts + 8, tsval - 1, 0);       /* = TS.Recent */
+    inject(5303, 18080, 82002 + 100000, 0, F_SYN, 8192, same_ts, 20, NULL, 0);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+}
+
+static void tw_kept_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    tw_kept_client(ktest_ctx);
+    tw_kept_firewall(ktest_ctx, l);
+    tw_kept_same_tsval(ktest_ctx, l);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.time_wait_reopened, before.time_wait_reopened);
+}
+
+KTEST(tcp_time_wait_stays_without_a_listener_or_past_the_firewall)
+{
+    harness_start(1500);
+    struct sock *l = listener(8);
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        tw_kept_body(ktest_ctx, l);
+        sock_close(l);
+    }
+    abort_leftovers();
+    harness_stop();
+}
+
+/*
  * K1061: one account can't take all the sockets' memory. As uid 4244,
  * connections with the biggest buffers (512 KiB each) until refused: the
  * account stops at its share, half the system's; another account and
@@ -3468,6 +3576,84 @@ KTEST(tcp_one_account_gets_only_its_share_of_socket_memory)
     KCHECK_EQ(root_err, 0);
     KCHECK(sock_refusals() > refusals);         /* and the log said which rule */
     KCHECK_EQ(sock_user_memory(K1061_UID), 0);  /* all given back */
+    tap_clear();
+    harness_stop();
+}
+
+/*
+ * K1061, fresh review: root's reserve holds on the accept path too. Two
+ * accounts take every byte the accounts may have (16 + 12 MiB, up to
+ * root's 4 MiB); a third account's listener then gets a connection from
+ * the network. Before, its child's buffers were made from the reserve
+ * and the accept added them to the accounts' total without the reserve
+ * check; the total then passed MAX - RESERVE, the 32-bit subtraction
+ * wrapped, and every account's later charge passed - a fourth account
+ * took the reserve and root's connect failed. Now the child is refused
+ * at the handshake's end, the fourth account is refused, root connects.
+ */
+static void k1061_reserve_body(struct ktest_context *ktest_ctx)
+{
+    enum { MOST = SOCKET_MEMORY_MAX / (2 * SOCKET_BUFFER_MAX) + 2 };
+    static struct sock *taken[2 * MOST];
+    size_t n = 0;
+    for (uint32_t uid = K1061_UID; uid <= K1061_UID + 1; uid++)
+        while (n < 2 * MOST && k1061_connect(uid, &taken[n]) == 0)
+            n++;
+    uint32_t accounts = sock_user_memory(K1061_UID) + sock_user_memory(K1061_UID + 1);
+    /* (The setting the test relies on: the accounts at the reserve's edge.) */
+    KCHECK_EQ(accounts, SOCKET_MEMORY_MAX - SOCKET_MEMORY_ROOT_RESERVE);
+
+    /* A third account's listener, and a connection from the network. */
+    const struct cred third = { K1061_UID + 2, K1061_UID + 2, 0 };
+    struct cred old = cred_set_current(third);
+    struct sock *l = listener(4);
+    struct sock *child = NULL;
+    if (l != NULL) {
+        struct seen synack;
+        if (connect_from(PEER, 5201, 90000, &synack, NULL, 0)) {
+            uint64_t end = timer_uptime_ms() + 200;
+            while (sock_accept(l, &child) != 0 && timer_uptime_ms() < end)
+                thread_sleep_ms(1);
+        }
+    }
+    cred_set_current(old);
+    KCHECK(l != NULL);
+    uint32_t third_memory = sock_user_memory(K1061_UID + 2);
+
+    /* A fourth account, as much as it is let have; then root. */
+    static struct sock *fourth[MOST];
+    size_t fourths = 0;
+    int fourth_err = 0;
+    while (fourths < MOST && (fourth_err = k1061_connect(K1061_UID + 3, &fourth[fourths])) == 0)
+        fourths++;
+    uint32_t fourth_memory = sock_user_memory(K1061_UID + 3);
+    struct sock *root = NULL;
+    int root_err = k1061_connect(UID_ROOT, &root);
+
+    for (size_t i = 0; i < n; i++)              /* first: a failed check must not leak them */
+        conn_drop(&(struct conn){ .s = taken[i] });
+    conn_drop(&(struct conn){ .s = child });
+    for (size_t i = 0; i < fourths; i++)
+        conn_drop(&(struct conn){ .s = fourth[i] });
+    conn_drop(&(struct conn){ .s = root });
+    if (l != NULL)
+        sock_close(l);
+
+    KCHECK_EQ(root_err, 0);                     /* (first: the harm the reserve prevents) */
+    KCHECK_EQ(fourth_err, -ENOBUFS);
+    KCHECK_EQ(fourths, 0);
+    KCHECK_EQ(fourth_memory, 0);
+    KCHECK(child == NULL);                      /* its buffers would cut into the reserve */
+    KCHECK_EQ(third_memory, 0);
+    for (uint32_t uid = K1061_UID; uid <= K1061_UID + 3; uid++)
+        KCHECK_EQ(sock_user_memory(uid), 0);    /* all given back */
+}
+
+KTEST(tcp_root_reserve_holds_when_a_listener_accepts)
+{
+    harness_start(1500);
+    k1061_reserve_body(ktest_ctx);
+    abort_leftovers();
     tap_clear();
     harness_stop();
 }
