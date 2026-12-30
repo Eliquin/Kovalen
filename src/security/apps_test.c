@@ -1258,6 +1258,9 @@ static void network_line_checks(struct ktest_context *ktest_ctx)
     KCHECK_EQ(run_with("kthello", "net"), 0);
     netaccess_counts(&refused, &undeclared);
     KCHECK_EQ(undeclared, 1u);
+    /* ...and from its terminal window's shell too (the other half of the
+     * audit 13 check below). */
+    KCHECK_EQ(run_with("kthello", "net-terminal"), 0);
 
     /* The firewall's outgoing rules for the app (G7b, net/firewall.h):
      * none - everywhere; a list - only there; strict and no list -
@@ -1286,6 +1289,10 @@ static void network_line_checks(struct ktest_context *ktest_ctx)
     KCHECK(network_refusal_logged(before));
     /* ...and so is a system program it starts (/bin/sockettest). */
     KCHECK_EQ(run_with("kthello", "net-child"), 10);
+    /* ...and what it types into a terminal window (audit 13, finding 2:
+     * the window's shell was the kernel's, whose programs had no parent
+     * and so no app line; now the shell is the app's own child, kosh). */
+    KCHECK_EQ(run_with("kthello", "net-terminal"), 10);
     /* The same /bin/sockettest started by anyone else keeps the network. */
     KCHECK_EQ(run_with("sockettest", "net"), 0);
 

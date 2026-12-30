@@ -10,7 +10,6 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
-#include "proc/terminal.h"
 #include "proc/console_mode.h"
 #include "proc/process.h"
 #include "sched/thread.h"
@@ -18,35 +17,18 @@
 #include "block/block.h"
 #include "fs/ext4.h"
 
-/* The console's shell. Terminal windows' are made by shell_terminal_main
- * (shell.c). */
+/* The console's shell - the only one: a terminal window runs kosh, a
+ * program (proc/terminal.c; audit 13). */
 static struct shell_session console_session = { .cwd = "/" };
 
 struct shell_session *shell_session(void)
 {
-    struct thread *self = thread_current();
-    if (self != NULL && self->shell_session != NULL)
-        return self->shell_session;
     return &console_session;
 }
 
 struct shell_session *shell_console_session(void)
 {
     return &console_session;
-}
-
-bool shell_window_may_act(const char *command)
-{
-    struct terminal *terminal = shell_session()->terminal;
-    if (terminal == NULL)
-        return true;                    /* the console: someone is there */
-    struct process *owner = process_find(terminal_owner(terminal));
-    bool allowed = owner != NULL && process_in_foreground(owner);
-    if (owner != NULL)
-        process_put(owner);
-    if (!allowed)
-        kprintf("%s: not allowed from a window in the background\n", command);
-    return allowed;
 }
 
 const char *shell_cwd(void)
@@ -109,16 +91,9 @@ static void read_line(char *line, size_t capacity, bool command)
     line_edit_start(&editor, line, capacity, &session->history, &io);
     /* Whatever a program left (raw, no echo, Ctrl+C as a byte), the
      * shell reads with the default mode (proc/console_mode.h). */
-    console_mode_reset(console_state_of(session->terminal));
+    console_mode_reset(console_state_of(NULL));
     for (;;) {
-        char c;
-        if (session->terminal == NULL) {
-            c = tty_getc();
-        } else if (terminal_read(session->terminal, &c, 1, false) < 0) {
-            session->ended = true;      /* the window is gone */
-            line[0] = '\0';
-            return;
-        }
+        char c = tty_getc();
         enum line_edit_result result = line_edit_feed(&editor, c);
         if (result == LINE_EDIT_DONE)
             return;
@@ -136,21 +111,12 @@ void shell_read_command(char *line, size_t capacity)
     read_line(line, capacity, true);
 }
 
-bool shell_read_secret(char *line, size_t capacity)
+void shell_read_secret(char *line, size_t capacity)
 {
-    struct shell_session *session = shell_session();
     size_t length = 0;
-    bool ok = true;
-    console_mode_reset(console_state_of(session->terminal));    /* as read_line */
+    console_mode_reset(console_state_of(NULL));     /* as read_line */
     for (;;) {
-        char c;
-        if (session->terminal == NULL) {
-            c = tty_getc();
-        } else if (terminal_read(session->terminal, &c, 1, false) < 0) {
-            session->ended = true;
-            ok = false;
-            break;
-        }
+        char c = tty_getc();
         if (c == '\n' || c == '\r')
             break;
         if (c == '\b' || c == 0x7F) {
@@ -165,34 +131,20 @@ bool shell_read_secret(char *line, size_t capacity)
     }
     line[length] = '\0';
     kprintf("\n");
-    return ok;
 }
 
 uint64_t shell_break_mark(void)
 {
-    struct terminal *t = shell_session()->terminal;
-    return t != NULL ? terminal_interrupts(t) : tty_interrupt_count();
+    return tty_interrupt_count();
 }
 
 bool shell_break_pressed(uint64_t mark)
 {
-    struct terminal *t = shell_session()->terminal;
-    /* A closed window counts as Ctrl+C: nobody is left to wait for. */
-    if (t != NULL && terminal_hung_up(t))
-        return true;
     return shell_break_mark() != mark;
 }
 
 void shell_color(enum shell_color color)
 {
-    if (shell_session()->terminal != NULL) {
-        static const char *const codes[] = {
-            [SHELL_GREEN] = "\x1b[92m", [SHELL_RED] = "\x1b[91m",
-            [SHELL_WHITE] = "\x1b[97m", [SHELL_GRAY] = "\x1b[0m",
-        };
-        kprintf("%s", codes[color]);
-        return;
-    }
     static const uint32_t colors[] = {
         [SHELL_GREEN] = COLOR_GREEN, [SHELL_RED] = COLOR_RED,
         [SHELL_WHITE] = COLOR_WHITE, [SHELL_GRAY] = COLOR_GRAY,

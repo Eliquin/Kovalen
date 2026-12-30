@@ -548,7 +548,7 @@ static inline int account_status_get(struct account_status *out)
  * ------------------------------------------------------------------------- */
 /* Take ALL keyboard and mouse input (only the foreground program may).
  * Returns a handle, or -EPERM / -EBUSY. Close it to give the input back. */
-/* A terminal: a shell of its own, for a terminal window (abi/syscall.h). */
+/* A terminal: kosh as a child of ours, for a terminal window (abi/syscall.h). */
 static inline int terminal_open(const char *cwd)
 { return (int)syscall1(SYS_TERMINAL_OPEN, cwd); }
 static inline long terminal_read(int handle, char *buffer, size_t capacity)

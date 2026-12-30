@@ -473,6 +473,11 @@ struct process {
      * console (the screen's, or `terminal`'s). Set before it runs, never
      * changed. */
     bool               background;
+    /* The shell of its terminal window (process_spawn_terminal_shell):
+     * its end hangs the terminal up, and the kernel collects it - its
+     * parent, the window's program, is never asked to. Set at spawn,
+     * never changed. */
+    bool               terminal_shell;
     /* Signals (proc/signal.h): actions, what is pending for the whole
      * process, a polite stop in progress. Under signals.lock. */
     struct process_signals signals;
@@ -665,6 +670,28 @@ int  process_spawn_agent(const char *program, const char *const *argv, size_t ar
                          const struct cred *cred, const struct spawn_std *std,
                          const struct spawn_env *env, struct rgroup *group, uint32_t agent,
                          struct process **out);
+/*
+ * The shell of a terminal window (proc/terminal.c, SYS_TERMINAL_OPEN;
+ * audit 13): `program` started as every program a process starts -
+ * `parent` (the window's program) is its parent, so every rule a parent
+ * hands on applies to it and to all it starts (the root dialog's
+ * root_task, the app's network refusal, the resource group, the memory
+ * band, the input family, the agent) - running as `cred`, in `cwd`, with
+ * `terminal` as its console instead of the parent's and no standard
+ * handle of the parent's. It is the terminal's foreground before its
+ * first instruction; its end hangs the terminal up, and the programs
+ * left in it get SIGHUP (terminal_shell_ended). The kernel collects it
+ * when it ends (struct process, terminal_shell). *out: a reference of
+ * the caller's (process_put it), not the creator's.
+ */
+struct terminal;
+int  process_spawn_terminal_shell(const char *program, struct process *parent,
+                                  const struct cred *cred, const char *cwd,
+                                  struct terminal *terminal, struct process **out);
+/* SIGHUP, as the kernel, to every live program whose console is
+ * `terminal`, except `except` (its shell, ending): the terminal was hung
+ * up under them. The number signalled. */
+size_t process_terminal_hang_up(struct terminal *terminal, int64_t except);
 /* Up to `max` running programs of agent `agent` with a pid above `after`,
  * in pid order, each with a reference (process_put): for walking all of
  * them in pieces without the process lock. */

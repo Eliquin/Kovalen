@@ -107,7 +107,9 @@ static bool installed_app_command(const char *name)
         appconf_parse(text, (size_t)n, &conf, NULL, 0) < 0 ||
         strcmp(conf.name, name) != 0 || conf.terminal[0] == '\0')
         return false;
-    snprintf(start_command, sizeof start_command, "run %s\n", conf.terminal);
+    /* kosh starts an installed app by its name (K655), with the very
+     * checks a start by its path gets. */
+    snprintf(start_command, sizeof start_command, "%s\n", conf.terminal);
     return true;
 }
 

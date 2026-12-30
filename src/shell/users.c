@@ -5,7 +5,7 @@
  *   id [name]                    the numbers: uid, gid, and the names
  *   su [name]                    act as another account (root if none)
  *   exit                         go back to the account before `su`
- *                                (none: log out, or close the window)
+ *                                (none: log out)
  *   sudo COMMAND                 run one command as root
  *   logout                       end the session: back to the login
  *   passwd [name]                change a password (root: anyone's)
@@ -47,8 +47,7 @@
 #define MAX_WORDS   16
 #define SU_DEPTH    SHELL_SU_DEPTH
 
-/* The credentials before each `su` are in the shell's session (common.h):
- * each terminal window has its own. */
+/* The credentials before each `su` are in the shell's session (common.h). */
 
 bool shell_is_root(void)
 {
@@ -125,10 +124,7 @@ static bool ask_password(const char *prompt, const char *name)
     }
     char secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("%s", prompt);
-    if (!shell_read_secret(secret, sizeof secret)) {
-        secure_zero(secret, sizeof secret);
-        return false;
-    }
+    shell_read_secret(secret, sizeof secret);
     int err = account_check_password(name, secret, NULL);
     secure_zero(secret, sizeof secret);
     if (err == -EAGAIN) {               /* another try came first */
@@ -154,14 +150,14 @@ static bool ask_new_password(char *out, size_t size)
 {
     char again[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("New password: ");
-    if (!shell_read_secret(out, size))
-        return false;
+    shell_read_secret(out, size);
     if (out[0] == '\0') {
         kprintf("No password given; nothing changed.\n");
         return false;
     }
     kprintf("The same again: ");
-    bool ok = shell_read_secret(again, sizeof again) && strcmp(out, again) == 0;
+    shell_read_secret(again, sizeof again);
+    bool ok = strcmp(out, again) == 0;
     secure_zero(again, sizeof again);
     if (!ok)
         kprintf("The two don't match; nothing changed.\n");
@@ -242,8 +238,7 @@ void cmd_exit(const char *args)
     (void)args;
     struct shell_session *session = shell_session();
     if (session->su_depth == 0) {
-        /* A terminal window closes; the console logs out. */
-        session->ended = true;
+        session->ended = true;          /* the console logs out */
         return;
     }
     cred_set_current(session->su_stack[--session->su_depth]);
@@ -296,16 +291,6 @@ void cmd_logout(const char *args)
     struct shell_session *session = shell_session();
     if (!session_user(NULL, 0, NULL)) {
         kprintf("logout: nobody is logged in\n");
-        return;
-    }
-    if (session->terminal != NULL) {
-        /* The whole session: the desktop goes, and this window with it.
-         * Not at the word of a program in the background (it would end
-         * everyone's work): only from a window in the foreground. */
-        if (!shell_window_may_act("logout"))
-            return;
-        session_request_logout();
-        session->ended = true;
         return;
     }
     session_request_logout();
