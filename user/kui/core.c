@@ -1786,6 +1786,26 @@ static int32_t target_at(const struct kui_ui *ui, int32_t x, int32_t y)
     return KUI_NONE;
 }
 
+/* The element a right-click at (x, y) asks about: the control under it, as
+ * target_at finds it, or - when that one asks nothing - the nearest
+ * container above with a message and KUI_ASKS_MENU. A container is no
+ * control, so target_at passes over it; without this walk a right-click on
+ * the text and picture inside Files' "This folder is empty" column (a
+ * column that asks) found no one and no menu opened (owner on the Legion,
+ * 30 December 2026). A control under the pointer still comes first. */
+static int32_t menu_target_at(const struct kui_ui *ui, int32_t x, int32_t y)
+{
+    int32_t t = target_at(ui, x, y);
+    if (t != KUI_NONE)
+        return t;
+    for (int32_t i = topmost_at(ui, x, y); i != KUI_NONE; i = ui->nodes[i].parent) {
+        const struct kui_node *n = &ui->nodes[i];
+        if ((n->p.flags & KUI_ASKS_MENU) && n->p.msg != 0 && !(n->p.flags & KUI_DISABLED))
+            return i;
+    }
+    return KUI_NONE;
+}
+
 /* 1.1: is i a KUI_DRAG_ITEMS list (its own empty room was hit)? */
 static bool drag_list(const struct kui_ui *ui, int32_t i)
 {
@@ -3174,7 +3194,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             }
         }
         if (e->button == 3) {           /* a right-click: a menu about it */
-            int32_t i = target_at(ui, e->x, e->y);
+            int32_t i = menu_target_at(ui, e->x, e->y);
             if (i != KUI_NONE && menu_request(ui, i, e->x, e->y, KUI_SOURCE_PERSON, 0)) {
                 /* as a click would: its list or bar takes the keys */
                 int32_t owner = ui->nodes[i].kind == KUI_ITEM ? list_above(ui, i)

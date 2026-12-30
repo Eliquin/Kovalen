@@ -6946,6 +6946,48 @@ static void test_asks_menu(void)
     CHECK(kui_message(ui, &m) && m.msg == 7 && m.what == KUI_WHAT_MENU, "asks: Shift+F10");
     kui_destroy(ui);
 
+    /* A container that asks (Files' empty-folder column): a right-click on
+     * the text inside it asks the column; a button inside it still answers
+     * for itself; a column without a message asks nothing (30 December
+     * 2026: no menu opened in an empty folder). */
+    ui = new_ui();
+    kui_begin(ui, 400, 200);
+    kui_column(ui, KUI_KEY("c"), .width = KUI_GROW, .height = KUI_GROW, .msg = 5, .value = -1,
+               .flags = KUI_ASKS_MENU) {
+        kui_text(ui, "This folder is empty", KUI_KEY("t"), .height = KUI_FIXED(30));
+        kui_button(ui, "Go", KUI_KEY("b"), .msg = 6, .width = KUI_FIXED(60));
+        kui_column(ui, KUI_KEY("quiet"), .height = KUI_FIXED(30), .flags = KUI_ASKS_MENU) {
+            kui_text(ui, "no message", KUI_KEY("q"));
+        }
+    }
+    CHECK(kui_end(ui) == 0, "asks: container frame");
+    kui_id col = kui_child_id(root_id(), kui_key("c"));
+    struct gfx_rect rt = rect_of(ui, kui_child_id(col, kui_key("t")));
+    struct gfx_rect rb = rect_of(ui, kui_child_id(col, kui_key("b")));
+    while (kui_message(ui, &m))
+        ;
+    e = (struct kui_event){ .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 3,
+                            .x = rt.x + 3, .y = rt.y + 3 };
+    kui_event(ui, &e);
+    CHECK(kui_message(ui, &m) && m.msg == 5 && m.what == KUI_WHAT_MENU && m.value == -1 &&
+          m.element == col, "asks: a right-click on the text asks its column");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    while (kui_message(ui, &m))
+        ;
+    e = (struct kui_event){ .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 3,
+                            .x = rb.x + 3, .y = rb.y + 3 };
+    kui_event(ui, &e);
+    asked = false;
+    while (kui_message(ui, &m))
+        asked |= m.what == KUI_WHAT_MENU && m.msg == 5;
+    CHECK(!asked, "asks: a button inside answers for itself, not the column");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    while (kui_message(ui, &m))
+        ;
+    kui_destroy(ui);
+
     char out[32];
     uint32_t back = 0;
     CHECK(kui_shortcut_name(KUI_SHORTCUT(0, KUI_KEY_INSERT), out, sizeof out) > 0 &&

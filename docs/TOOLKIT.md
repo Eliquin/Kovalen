@@ -929,7 +929,9 @@ with a message and `KUI_ASKS_MENU` asks for a menu about itself as a
 list's item does (`KUI_WHAT_MENU`, .value its .value, .x and .y in the
 window) - by a right-click, the Menu key or Shift+F10 while it has the
 keys, or `kui_act` MENU - so a right-click on a table's header opens the
-column chooser; and Insert is a key (`KUI_KEY_INSERT`, a shortcut too:
+column chooser; a container with a message and the flag asks too, for a
+right-click on anything inside it that isn't a control itself (Files'
+empty-folder column, K1077); and Insert is a key (`KUI_KEY_INSERT`, a shortcut too:
 "add a startup app"). Opt-in and new: no 1.0 app's element asks. For
 Notepad (its editor is a custom element with `KUI_RAW_KEYS`, `KUI_TRACK`
 and `KUI_TELL_SIZE`, drawn by Notepad's own view; addition 6 stays the
