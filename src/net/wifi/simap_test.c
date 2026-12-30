@@ -1346,6 +1346,66 @@ KTEST_WITH_NETK(wifi_sim_ap_driver_restart_mid_handshake_reconnects)
     cred_set_current(old);
 }
 
+/* Owner, 30 December 2026: a connection that worked and was lost is tried
+ * 5 times, then given up as a Disconnect is. Here the router's password
+ * changes while the station is connected and it is sent away: 5 tries, each
+ * refused, then "gave up", no more tries by itself; connecting again (with
+ * the right password back) works. The 3 minutes between tries are 300 ms
+ * here (wifi_test_set_reconnect_pause). */
+KTEST_WITH_NETK(wifi_sim_ap_lost_network_gives_up_after_five_tries)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    wifi_test_set_reconnect_pause(300);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= 3, 3000));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000));
+
+    /* The router's password changes, and it sends us away. */
+    uint8_t right[WPA_PMK_LEN];
+    uint64_t flags = spin_lock_irqsave(&sim.lock);
+    memcpy(right, sim.pmk, sizeof right);
+    wpa_passphrase_to_pmk("a new password", (const uint8_t *)"Kovalen-Test", 12, sim.pmk);
+    unsigned auths = sim.auth_rx;
+    deauth(WLAN_REASON_INACTIVITY);
+    spin_unlock_irqrestore(&sim.lock, flags);
+
+    KCHECK(WAIT_UNTIL(strstr(status_now().message, "gave up after 5 tries") != NULL, 40000));
+    struct net_wifi_status st = status_now();
+    KCHECK_EQ(st.state, NET_WIFI_DISCONNECTED);
+    unsigned tries = sim.auth_rx - auths;
+    KCHECK(tries >= 5 && tries <= 6);           /* a try may authenticate once more */
+    /* No more tries by itself (auto-connect paused as by Disconnect). */
+    unsigned after = sim.auth_rx;
+    KCHECK(!WAIT_UNTIL(sim.auth_rx != after, 2000));
+
+    /* The person connects again, the right password back: in. */
+    flags = spin_lock_irqsave(&sim.lock);
+    memcpy(sim.pmk, right, sizeof right);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    memset(right, 0, sizeof right);
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000));
+
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_test_set_reconnect_pause(0);
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
 /* netk ends in the middle of a handshake (a malformed frame crashed it,
  * say) after it sent message 2. The netk that comes back has lost its
  * nonces, so the AP's message 3 can't be answered: that is no verdict on

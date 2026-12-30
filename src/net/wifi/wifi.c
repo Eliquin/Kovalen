@@ -89,6 +89,16 @@
  * over for SKIP_BSS_MS when another of the network's is in range. */
 #define PASSWORD_STRIKES    2
 #define SKIP_BSS_MS         60000
+/* A connection that worked and was lost (owner, 30 December 2026): try
+ * again RECONNECT_TRIES times - the first after RECONNECT_FIRST_MS (a
+ * moment's loss: a kick, a few missed beacons), the rest RECONNECT_PAUSE_MS
+ * apart - then give up as if the person had pressed Disconnect, so a
+ * network that is gone or whose password was changed costs no more radio
+ * time, battery or log lines. A network down for a while (a router
+ * restarting) is back within the 5 tries' 12 minutes. */
+#define RECONNECT_TRIES     5
+#define RECONNECT_FIRST_MS  1000
+#define RECONNECT_PAUSE_MS  180000
 #define STORE_RETRY_MS      5000
 #define POLL_BUSY_MS        2           /* while connecting / traffic    */
 #define POLL_CONNECTED_MS   5
@@ -1093,6 +1103,16 @@ static bool transient(uint32_t reason)
 static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ...)
     __attribute__((format(printf, 3, 4)));
 
+/* The pause between later reconnect tries: RECONNECT_PAUSE_MS, shortened
+ * only by the tests (wifi_test_set_reconnect_pause), which can't wait 3
+ * minutes a try. */
+static uint32_t reconnect_pause_ms = RECONNECT_PAUSE_MS;
+
+void wifi_test_set_reconnect_pause(uint32_t ms)
+{
+    reconnect_pause_ms = ms != 0 ? ms : RECONNECT_PAUSE_MS;
+}
+
 static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ...)
 {
     va_list args;
@@ -1104,24 +1124,42 @@ static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ..
     leave(deauth_reason ? deauth_reason : WLAN_REASON_DEAUTH_LEAVING, tell);
     sta.failed = true;
     sta.fail_reason = reason;
-    /* Retry by ourselves: lost connections always (until the person
-     * disconnects); a first attempt only for passing trouble. Never while
+    /* Retry by ourselves. A first attempt: twice, for passing trouble
+     * only. A connection that worked and was lost: RECONNECT_TRIES times
+     * (owner, 30 December 2026), even after "wrong password" (K1065: the
+     * password was right minutes ago, so forged frames are the likelier
+     * cause), then give up as Disconnect does - auto-connect paused too,
+     * until the person connects or switches Wi-Fi off and on. Never while
      * the driver says the device is unusable (it gave up restarting its
-     * firmware): switching Wi-Fi off and on is the way back. A network
-     * this connection already worked on is tried again even after
-     * "wrong password" (K1065): the password was right minutes ago, so
-     * forged frames are the likelier cause, and the pauses grow to 30 s
-     * - the person sees the reason and can disconnect. */
-    if (sta.want_connected && !sta.device_problem &&
-        (sta.was_connected ? reason != NET_WIFI_FAIL_UNSUPPORTED
-                           : transient(reason) && sta.reconnects < 2)) {
-        static const uint32_t pauses[] = { 1000, 3000, 5000, 10000, 20000, 30000 };
-        uint32_t pause = pauses[sta.reconnects < 6 ? sta.reconnects : 5];
+     * firmware): switching Wi-Fi off and on is the way back. */
+    if (sta.want_connected && !sta.device_problem && !sta.was_connected &&
+        transient(reason) && sta.reconnects < 2) {
+        static const uint32_t pauses[] = { 1000, 3000 };
+        uint32_t pause = pauses[sta.reconnects];
         sta.reconnects++;
         sta.reconnect_at = timer_uptime_ms() + pause;
         wifi_log(KLOG_INFO, "will try %s again in %u s (attempt %u)", target_name(),
                  pause / 1000, sta.reconnects + 1);
+    } else if (sta.want_connected && !sta.device_problem && sta.was_connected &&
+               reason != NET_WIFI_FAIL_UNSUPPORTED && sta.reconnects < RECONNECT_TRIES) {
+        uint32_t pause = sta.reconnects == 0 ? RECONNECT_FIRST_MS : reconnect_pause_ms;
+        sta.reconnects++;
+        sta.reconnect_at = timer_uptime_ms() + pause;
+        wifi_log(KLOG_INFO, "will try %s again in %u s (try %u of %u)", target_name(),
+                 pause / 1000, sta.reconnects, RECONNECT_TRIES);
     } else {
+        if (sta.want_connected && sta.was_connected && sta.reconnects >= RECONNECT_TRIES) {
+            /* Given up: the reason stays the last failure's, the message
+             * says what happened and how to try again. */
+            sta.auto_paused = true;
+            sta.scan_for_auto = false;
+            char last[sizeof sta.message];
+            strlcpy(last, sta.message, sizeof last);
+            ksnprintf(sta.message, sizeof sta.message,
+                      "%s: gave up after %u tries (%s); connect again to retry",
+                      target_name(), RECONNECT_TRIES, last);
+            wifi_log(KLOG_WARN, "%s", sta.message);
+        }
         sta.want_connected = false;
     }
     publish();

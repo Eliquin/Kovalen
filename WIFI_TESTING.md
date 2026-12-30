@@ -160,7 +160,12 @@ Then try:
   are (PLAN.md K1065); in between it says "the secure connection could
   not be set up (trying again)";
 - walking away from the router: *"the network is out of reach"*, then it
-  reconnects when you come back.
+  reconnects when you come back - within about 12 minutes: a lost
+  connection is tried 5 times (the first after 1 s, the rest 3 minutes
+  apart), then Kovalen gives up as if you had pressed Disconnect
+  (*"gave up after 5 tries ...; connect again to retry"*) and stops
+  joining that network by itself until you connect again or switch
+  Wi-Fi off and on.
 
 In Settings > Network, the Wi-Fi card switches the radio on and off and
 lists the saved networks with a **Forget** button each.

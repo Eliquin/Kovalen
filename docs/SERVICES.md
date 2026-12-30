@@ -615,6 +615,11 @@ passed over for a minute when the network has another in range; only
 two such failures in a row on the same access point (its silence, or a
 reason that means the handshake failed: 14, 15, 23) are "wrong password".
 A network this connection already worked on is tried again even then.
+A lost connection is tried 5 times - the first after 1 s, the rest 3
+minutes apart (owner, 30 December 2026) - and then given up as a
+Disconnect is: auto-connect pauses until the person connects again or
+switches Wi-Fi off and on, so a network that is gone or whose password
+changed costs no more radio time or battery.
 A restarted `netk` attaches, hears every adapter's state and asks for
 addresses again where there are none.
 
