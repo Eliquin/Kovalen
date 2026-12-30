@@ -17,8 +17,11 @@
  *     system keeps is there too (FAT32 keeps an access day, no ctime).
  *     stat and fstat are one call (FILE_TIMES_STAT / FSTAT: the details
  *     and the nanoseconds from one walk of the path).
- *   - a mode at creation: Kovalen's FILE_OPEN makes files with its
- *     defaults; a new file then gets mode & ~umask with SYS_CHMOD.
+ *   - a mode at creation: Kovalen's FILE_OPEN makes a new file private
+ *     (FILE_PRIVATE, 0600, in the same step: no other account can open
+ *     it first - K1013); it then gets mode & ~umask with SYS_CHMOD, so
+ *     a file only ever widens. A kernel from before FILE_PRIVATE says
+ *     -EINVAL: asked again without it.
  */
 #include "kovalen_impl.h"
 #include "abi/program.h"
@@ -201,7 +204,10 @@ hidden long __kv_openat(long dirfd, const char *path, long flags, long mode)
 		created = KV2(SYS_FILE_STAT, abs, &before) == -KE_NOENT;
 	}
 	__kv_std_resolve();
-	long h = KV2(SYS_FILE_OPEN, abs, kf | ((flags & L_O_DIRECTORY) ? FILE_DIRECTORY : 0));
+	unsigned dir = (flags & L_O_DIRECTORY) ? FILE_DIRECTORY : 0;
+	long h = KV2(SYS_FILE_OPEN, abs, kf | dir | ((kf & FILE_CREATE) ? FILE_PRIVATE : 0));
+	if (h == -KE_INVAL && (kf & FILE_CREATE))
+		h = KV2(SYS_FILE_OPEN, abs, kf | dir);
 	if (h == -KE_ISDIR && !(kf & FILE_WRITE))
 		h = KV2(SYS_FILE_OPEN, abs, FILE_READ | FILE_DIRECTORY);
 	if (h < 0)

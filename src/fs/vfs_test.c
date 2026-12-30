@@ -829,3 +829,163 @@ KTEST(page_cache_kept_changes_stay_within_their_budget)
     vt_heal();
     vt_teardown();
 }
+
+/* ----------------------------------- K1005: rights that can't be read -- */
+
+/*
+ * A file system whose stat fails (-EIO: a disk error, or memory running
+ * out in the driver's walk) for some entries while its open still works.
+ * The permission checks used to read such a failure as "nothing to check"
+ * and let the open through: a 0600 file, or a file inside a 0700 folder,
+ * opened by another account (audit 9, K1005). They refuse now.
+ */
+static int sf_stat(struct filesystem *fs, const char *path, struct file_info *info)
+{
+    (void)fs;
+    memset(info, 0, sizeof *info);
+    info->uid = UID_ROOT;
+    info->gid = GID_ROOT;
+    if (strcmp(path, "") == 0 || strcmp(path, "open") == 0) {
+        info->type = FILE_TYPE_DIR;
+        info->mode = 0755;
+        return 0;
+    }
+    if (strcmp(path, "secret") == 0 || strcmp(path, "locked") == 0)
+        return -EIO;
+    if (strcmp(path, "locked/inside") == 0 || strcmp(path, "open/file") == 0) {
+        info->type = FILE_TYPE_FILE;
+        info->mode = 0644;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static int sf_open(struct filesystem *fs, const char *path, unsigned flags,
+                   struct vfs_file *file)
+{
+    (void)fs;
+    (void)flags;
+    if (strcmp(path, "secret") != 0 && strcmp(path, "locked/inside") != 0 &&
+        strcmp(path, "open/file") != 0)
+        return -ENOENT;
+    file->type = FILE_TYPE_FILE;
+    file->node = (void *)path;
+    return 0;
+}
+
+static void sf_close(struct vfs_file *file) { (void)file; }
+static void sf_unmount(struct filesystem *fs) { (void)fs; }
+
+static const struct fs_ops statfail_ops = {
+    .open = sf_open, .close = sf_close, .stat = sf_stat, .unmount = sf_unmount,
+};
+
+KTEST(open_refuses_when_the_rights_cant_be_read)
+{
+    struct filesystem *fs = kzalloc(sizeof *fs);     /* the unmount frees it */
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    vfs_filesystem_init(fs, &statfail_ops, "statfail", NULL);
+    fs->read_only = true;
+    KCHECK_EQ(vfs_mkdir("/tmp/ktstatfail"), 0);
+    KCHECK_EQ(vfs_mount("/tmp/ktstatfail", fs), 0);
+    struct cred old = cred_set_current((struct cred){ 1234, 1234, 0 });
+    struct vfs_file *f = NULL;
+    /* The control: readable rights, a plain open. */
+    KCHECK_EQ(vfs_open("/tmp/ktstatfail/open/file", FILE_READ, &f), 0);
+    if (f != NULL)
+        vfs_close(f);
+    f = NULL;
+    /* The file's own rights unreadable. */
+    KCHECK_EQ(vfs_open("/tmp/ktstatfail/secret", FILE_READ, &f), -EIO);
+    if (f != NULL)
+        vfs_close(f);
+    f = NULL;
+    /* A folder on the way whose rights are unreadable. */
+    KCHECK_EQ(vfs_open("/tmp/ktstatfail/locked/inside", FILE_READ, &f), -EIO);
+    if (f != NULL)
+        vfs_close(f);
+    cred_set_current(old);
+    KCHECK_EQ(vfs_unmount("/tmp/ktstatfail"), 0);
+    vfs_rmdir("/tmp/ktstatfail");
+}
+
+/* ------------------------- K1013, K1014: private files, planted files -- */
+
+/*
+ * K1013: FILE_PRIVATE makes the file 0600 in the step that creates it (a
+ * create then a chmod left a moment for another account to open it in
+ * /tmp and keep the open). K1014: an open that may create, finding a file
+ * another account planted in a sticky folder anyone may write, is
+ * refused - root included (Linux's protected_regular).
+ */
+KTEST(private_creation_and_planted_files_in_tmp)
+{
+    struct cred old = cred_set_current((struct cred){ 1234, 1234, 0 });
+    struct vfs_file *f = NULL;
+    vfs_unlink("/tmp/ktpriv");
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE | FILE_PRIVATE, &f), -EINVAL);
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE | FILE_CREATE | FILE_PRIVATE, &f), 0);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat("/tmp/ktpriv", &info), 0);
+    KCHECK_EQ(info.mode & 0777, 0600);
+    /* Another account can't open it, even while the first open lasts. */
+    cred_set_current((struct cred){ 1235, 1235, 0 });
+    struct vfs_file *g = NULL;
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_READ, &g), -EACCES);
+    if (g != NULL)
+        vfs_close(g);
+    /* An existing file keeps its mode: FILE_PRIVATE is about creating. */
+    cred_set_current((struct cred){ 1234, 1234, 0 });
+    if (f != NULL)
+        vfs_close(f);
+    KCHECK_EQ(vfs_chmod("/tmp/ktpriv", 0644), 0);
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE | FILE_CREATE | FILE_PRIVATE, &f), 0);
+    if (f != NULL)
+        vfs_close(f);
+    KCHECK_EQ(vfs_stat("/tmp/ktpriv", &info), 0);
+    KCHECK_EQ(info.mode & 0777, 0644);
+
+    /* Planted: 1234's file, world-writable, where 1235 and root meant to
+     * create theirs. */
+    KCHECK_EQ(vfs_chmod("/tmp/ktpriv", 0666), 0);
+    cred_set_current((struct cred){ 1235, 1235, 0 });
+    f = NULL;
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE | FILE_CREATE, &f), -EACCES);
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &f), -EEXIST);
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE, &f), 0);      /* asked for that file */
+    if (f != NULL)
+        vfs_close(f);
+    cred_set_current(CRED_ROOT);
+    f = NULL;
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE | FILE_CREATE, &f), -EACCES);
+    cred_set_current((struct cred){ 1234, 1234, 0 });
+    KCHECK_EQ(vfs_open("/tmp/ktpriv", FILE_WRITE | FILE_CREATE, &f), 0);     /* its own */
+    if (f != NULL)
+        vfs_close(f);
+    KCHECK_EQ(vfs_unlink("/tmp/ktpriv"), 0);
+    cred_set_current(old);
+}
+
+/* K1015: moving a folder to another parent rewrites its "..": write on
+ * the folder itself is asked too (POSIX), not only on the two parents. */
+KTEST(moving_someone_elses_folder_needs_write_on_it)
+{
+    KCHECK_EQ(vfs_mkdir("/tmp/ktmv"), 0);
+    KCHECK_EQ(vfs_chmod("/tmp/ktmv", 0777), 0);     /* writable by all, not sticky */
+    struct cred old = cred_set_current((struct cred){ 1235, 1235, 0 });
+    KCHECK_EQ(vfs_mkdir("/tmp/ktmv/theirs"), 0);
+    cred_set_current((struct cred){ 1234, 1234, 0 });
+    KCHECK_EQ(vfs_mkdir("/tmp/ktmv/mine"), 0);
+    KCHECK_EQ(vfs_rename("/tmp/ktmv/theirs", "/tmp/ktmv/mine/theirs"), -EACCES);
+    KCHECK_EQ(vfs_rename("/tmp/ktmv/theirs", "/tmp/ktmv/renamed"), 0);  /* in place */
+    KCHECK_EQ(vfs_chmod("/tmp/ktmv/mine", 0777), 0);
+    cred_set_current((struct cred){ 1235, 1235, 0 });
+    KCHECK_EQ(vfs_rename("/tmp/ktmv/renamed", "/tmp/ktmv/mine/theirs"), 0);  /* its own */
+    KCHECK_EQ(vfs_rmdir("/tmp/ktmv/mine/theirs"), 0);
+    cred_set_current((struct cred){ 1234, 1234, 0 });
+    KCHECK_EQ(vfs_rmdir("/tmp/ktmv/mine"), 0);
+    cred_set_current(old);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktmv"), 0);
+}

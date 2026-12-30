@@ -172,6 +172,10 @@ int  fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *o
 
 /* Is this filesystem ours? */
 bool fat_is_fat(const struct filesystem *fs);
+/* The system disk keeps its last clusters for root and the services (only
+ * they may take them: K1011); how many it keeps (0: none). */
+void fat_reserve_for_system(struct filesystem *fs);
+uint32_t fat_reserved_clusters(struct filesystem *fs);
 
 /* For the tests: how many directory slots the volume has scanned since it
  * was mounted (readdir, look-ups, creates), and how many cluster-chain

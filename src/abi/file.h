@@ -52,6 +52,20 @@
  * -EINVAL otherwise. */
 #define FILE_NO_LINKS   (1u << 10)
 #define FILE_OPEN_FLAGS 0x7FFu
+/* (Bit 11 is FILE_SAME_AS, below: confined opens only.)
+ * A file this open CREATES is made private - mode 0600, its owner's alone
+ * - in the same step, under the file system's lock, so no other program
+ * can open it before its mode is set (audit 9, K1013: a file made then
+ * chmod'ed left a moment in which another account could open it, in /tmp
+ * or /dev/shm, and keep the open). Only with FILE_CREATE (-EINVAL
+ * otherwise); an existing file is opened as it is. Where a file system
+ * keeps no rights per file (FAT, exFAT: the place decides), the file has
+ * its place's rights. musl's open(O_CREAT) passes it, then sets the mode
+ * asked for: a file starts private and only ever widens. An app interface
+ * addition: FILE_OPEN_FLAGS (frozen) doesn't hold it, FILE_OPEN_FLAGS_ALL
+ * does. */
+#define FILE_PRIVATE    (1u << 12)
+#define FILE_OPEN_FLAGS_ALL (FILE_OPEN_FLAGS | FILE_PRIVATE)
 
 #define FILE_TYPE_FILE  1
 #define FILE_TYPE_DIR   2

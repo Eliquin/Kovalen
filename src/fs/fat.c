@@ -327,6 +327,11 @@ struct fat_volume {
     uint32_t free_count;                /* FREE_UNKNOWN until counted         */
     uint32_t next_free;
     bool     fsinfo_dirty;
+    /* The system disk keeps its last clusters for root and the services
+     * (fat_reserve_for_system; audit 9, K1011), as ext4 keeps its
+     * reserved blocks: a person filling it can't stop the security
+     * store, the logs or root's saves. 0 elsewhere. */
+    uint32_t root_reserve;
 
     /* One sector of the FAT, cached (FAT access is very frequent). */
     uint8_t  window[SECTOR];
@@ -723,10 +728,29 @@ static int zero_cluster(struct fat_volume *v, uint32_t cluster)
  * link it after `previous`. With `zero`, its contents are cleared first
  * (directories must start empty).
  */
+static int count_free(struct fat_volume *v);
+
+/* May the caller take clusters kept for the system (root_reserve)? Root
+ * and the service accounts (uid below the people's), never an agent. */
+static bool may_use_reserve(void)
+{
+    struct cred me = cred_current();
+    return me.agent == 0 && me.uid < ACCOUNT_FIRST_UID;
+}
+
 static int alloc_cluster(struct fat_volume *v, uint32_t previous, bool zero, uint32_t *out)
 {
     if (v->free_count == 0)
         return -ENOSPC;
+    if (v->root_reserve > 0 && !may_use_reserve()) {
+        if (v->free_count == FREE_UNKNOWN) {
+            int err = count_free(v);
+            if (err < 0)
+                return err;
+        }
+        if (v->free_count <= v->root_reserve)
+            return -ENOSPC;
+    }
     uint32_t c = valid_cluster(v, v->next_free) ? v->next_free : 2;
     uint32_t value = 1;
     for (uint32_t tried = 0; tried < v->cluster_count; tried++) {
@@ -1704,6 +1728,8 @@ static int pick_alias(struct fat_volume *v, uint32_t dir, uint8_t raw[11])
     return 0;
 }
 
+static int write_barrier(struct fat_volume *v);
+
 /* Find `count` consecutive free slots in `dir`, growing it if needed. */
 static int find_free_slots(struct fat_volume *v, uint32_t dir, uint32_t count, uint32_t *first)
 {
@@ -1740,6 +1766,23 @@ static int find_free_slots(struct fat_volume *v, uint32_t dir, uint32_t count, u
             if (run++ == 0)
                 start = slot;
             if (run == count) {
+                /* A run over the end marker moves the end: the slot after
+                 * it is what readers look at next, so it must end the
+                 * list too - a stale entry there would come back as a
+                 * file, perhaps naming another file's clusters (audit 9,
+                 * K1007). Past the directory's last cluster nothing
+                 * needs marking. */
+                if (past_end) {
+                    r = scan_raw(&s, &d, &slot);
+                    if (r < 0)
+                        return r;
+                    if (r > 0 && d->name[0] != SLOT_END) {
+                        static const struct fat_dirent end_entry;
+                        int err = slot_write(v, dir, slot, &end_entry);
+                        if (err < 0)
+                            return err;
+                    }
+                }
                 *first = start;
                 return 0;
             }
@@ -2064,7 +2107,18 @@ static int fit_chain(struct fat_volume *v, struct fat_node *n, bool new_chain)
     n->pos = (struct chain_pos){ 0, 0 };
     if (keep == 0) {
         set_entry_cluster(&n->de, 0);
-        int err = new_chain ? 0 : node_store(v, n);
+        if (new_chain)
+            return free_chain(v, first);
+        /* The emptied entry on the disk BEFORE its clusters are freed, as
+         * remove_entry does: the cache writes back sorted by sector (the
+         * FAT before the folders), and free_chain lowers next_free, so the
+         * very next write takes the same clusters again. Without the
+         * barrier a cut could leave the old entry, with its old size,
+         * naming clusters already free or holding new bytes - two files
+         * sharing data after the next allocation (audit 9, K1008). */
+        int err = node_store(v, n);
+        if (err == 0)
+            err = write_barrier(v);
         return err < 0 ? err : free_chain(v, first);
     }
     uint32_t last, next;
@@ -2588,6 +2642,12 @@ static int fat_mkdir(struct filesystem *fs, const char *path)
         set_entry_cluster(&dot, parent == v->root_cluster ? 0 : parent);
         err = slot_write(v, cluster, 1, &dot);
     }
+    /* The new folder's cluster (zeros, "." and "..") and its FAT link on
+     * the disk BEFORE the entry naming it: otherwise a cut can leave the
+     * entry over a cluster still holding an old file's bytes, read as
+     * folder entries naming random clusters (audit 9, K1008). */
+    if (err == 0)
+        err = write_barrier(v);
     if (err == 0) {
         struct fat_dirent template;
         new_entry_template(&template, ATTR_DIRECTORY, cluster);
@@ -2603,7 +2663,6 @@ static int fat_mkdir(struct filesystem *fs, const char *path)
 }
 
 /* Common part of unlink and rmdir. */
-static int write_barrier(struct fat_volume *v);
 
 static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
 {
@@ -2976,6 +3035,32 @@ static const struct fs_ops fat_ops = {
     .statfs = fat_statfs, .unmount = fat_unmount,
     .chmod = fat_chmod, .times = fat_times, .set_times = fat_set_times,                 /* no chown: FAT has no owners (-ENOSYS) */
 };
+
+/*
+ * The system disk (storage_mount_system_disk) keeps its last clusters for
+ * root and the services: 1% of the volume, at least 2 MiB, at most 64 MiB,
+ * never more than an eighth of it. Decided for the owner (audit 9,
+ * K1011): ext4 keeps 5% for root; a FAT32 system disk holds only small
+ * stores and logs beside the people's files, so less does.
+ */
+void fat_reserve_for_system(struct filesystem *fs)
+{
+    struct fat_volume *v = volume_of(fs);
+    uint64_t want = v->cluster_count / 100;
+    uint64_t low = (2ull << 20) / v->cluster_size, high = (64ull << 20) / v->cluster_size;
+    if (want < low)
+        want = low;
+    if (want > high)
+        want = high;
+    if (want > v->cluster_count / 8)
+        want = v->cluster_count / 8;
+    v->root_reserve = (uint32_t)want;
+}
+
+uint32_t fat_reserved_clusters(struct filesystem *fs)
+{
+    return volume_of(fs)->root_reserve;
+}
 
 bool fat_is_fat(const struct filesystem *fs)
 {

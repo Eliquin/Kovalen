@@ -640,6 +640,9 @@ void storage_mount_system_disk(void)
             klog_warn("%s: can't mount its FAT32 volume (%s)", dev->name, error_name(err));
             continue;
         }
+        struct filesystem *sys = vfs_mounted_at(path);
+        if (sys != NULL && fat_is_fat(sys))
+            fat_reserve_for_system(sys);    /* K1011: the last clusters for root */
         if (vfs_statfs(path, &info) == 0)
             klog_ok("%s: FAT32 \"%s\" mounted at %s, the system disk (%lu MiB free of %lu)",
                     dev->name, info.label, path, info.free_bytes >> 20, info.total_bytes >> 20);

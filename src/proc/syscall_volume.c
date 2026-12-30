@@ -9,6 +9,12 @@
  * computer's own disks are not. With nobody logged in (the console, the
  * kernel's tests) the same: removable drives only. Other accounts can't
  * (-EPERM). Listing is harmless and open to all.
+ *
+ * AGENTS (audit 9, K1010): an agent acting for the person may not eject or
+ * mount a drive (-EACCES; no grant kind covers drives - the person does
+ * it, in Files), and its list carries no serial or plug numbers (they
+ * identify the person's devices; vfs_volume_serial answers an agent only
+ * for places its grants cover).
  */
 #include "proc/syscall_volume.h"
 #include "proc/process.h"
@@ -118,12 +124,18 @@ int64_t sys_volume(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5
         }
         size_t total = storage_list(list, b);
         size_t filled = total < b ? total : b;
+        for (size_t i = 0; me.agent != 0 && i < filled; i++) {
+            list[i].serial = 0;
+            list[i].plug = 0;
+        }
         int err = filled > 0 ? copy_to_user((void *)a, list, filled * sizeof *list) : 0;
         kfree(list);
         return err < 0 ? -EFAULT : (int64_t)total;
     }
     case VOLUME_EJECT:
     case VOLUME_MOUNT: {
+        if (me.agent != 0)
+            return -EACCES;             /* the person's to do (K1010) */
         int rights = volume_rights(&me);
         if (rights == VOLUME_RIGHTS_NONE)
             return -EPERM;

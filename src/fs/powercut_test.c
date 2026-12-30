@@ -39,6 +39,15 @@
  *  mkdir     DIR made: absent, or an empty folder.
  *  save      vfs_save_atomic(FILE.DAT, N) over O: O whole or N whole,
  *            never torn (FILE.DAT.new may be left: SAFE_SAVING.md 1).
+ *  overwrite FILE.DAT (O) opened emptying (FILE_TRUNCATE) and written with
+ *            N, fsync'd: O whole, empty, a prefix of N or N whole. Never
+ *            O's entry over clusters already freed or holding N's bytes
+ *            (audit 9, K1008: the emptied entry is written before the
+ *            clusters are freed).
+ *  mkdir2    DIR made where the free clusters still hold an old file's
+ *            bytes laid out as folder entries: absent or an EMPTY folder,
+ *            never the old bytes read as its entries (K1008: the folder's
+ *            zeroed cluster reaches the disk before the entry naming it).
  * And when a run lost no write, the result must be the new state.
  *
  * Results are printed per file system, operation and mode: how many cuts,
@@ -299,6 +308,41 @@ static enum outcome judge_mkdir(char *why, size_t size)
     return r == 0 && others == 0 ? OUT_NEW : OUT_BROKEN;
 }
 
+static int run_overwrite(void) { return put("FILE.DAT", new_data, NEW_SIZE); }
+
+static enum outcome judge_overwrite(char *why, size_t size)
+{
+    enum state s = file_state("FILE.DAT", old_data, OLD_SIZE, new_data, NEW_SIZE);
+    ksnprintf(why, size, "FILE.DAT is %s", state_name(s));
+    return s == IS_OLD ? OUT_OLD : s == IS_NEW ? OUT_NEW
+         : s == EMPTY || s == PREFIX_OF_NEW ? OUT_BETWEEN : OUT_BROKEN;
+}
+
+/* Free clusters full of old bytes that look like folder entries: a file
+ * of 64 KiB of 32-byte "STALEnnnTXT" entries naming cluster 3, written,
+ * synced, deleted (its clusters free again, the bytes still there). The
+ * next clusters handed out are these. */
+static int prepare_stale(void)
+{
+    enum { STALE = 65536 };
+    uint8_t *junk = kzalloc(STALE);
+    if (junk == NULL)
+        return -ENOMEM;
+    for (unsigned i = 0; i < STALE / 32; i++) {
+        uint8_t *e = junk + i * 32;
+        ksnprintf((char *)e, 12, "STALE%03u", i % 1000);
+        memcpy(e + 8, "TXT", 3);
+        e[11] = 0x20;                   /* an archive file */
+        e[26] = 3;                      /* first cluster 3 */
+        e[28] = 100;                    /* 100 bytes */
+    }
+    int err = put("JUNK.DAT", junk, STALE);
+    kfree(junk);
+    if (err == 0)
+        err = vfs_unlink(MOUNT "/JUNK.DAT");
+    return err < 0 ? err : vfs_sync_path(MOUNT);
+}
+
 static int run_save(void) { return vfs_save_atomic(MOUNT "/FILE.DAT", new_data, NEW_SIZE, 0); }
 
 static enum outcome judge_save(char *why, size_t size)
@@ -316,6 +360,8 @@ static const struct op ops[] = {
     { "delete",  prepare_old,     run_delete,  judge_delete  },
     { "mkdir",   prepare_nothing, run_mkdir,   judge_mkdir   },
     { "save",    prepare_old,     run_save,    judge_save    },
+    { "overwrite", prepare_old,   run_overwrite, judge_overwrite },
+    { "mkdir2",  prepare_stale,   run_mkdir,   judge_mkdir   },
 };
 
 /* ------------------------------------------------------------ the cuts -- */

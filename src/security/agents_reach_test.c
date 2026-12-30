@@ -978,3 +978,27 @@ KTEST(no_agent_is_made_for_an_account_being_deleted)
         KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
 }
+
+/* Audit 9 (K1010): a volume's serial and plug numbers name the person's
+ * devices; an agent learns them only for places its grants cover (as
+ * statfs). VOLUME_EJECT/MOUNT refuse agents outright (syscall_volume.c). */
+KTEST(agent_volume_serial_needs_a_grant_covering_the_place)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-serial", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "read " IN) > 0);
+    struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    uint32_t serial = 0;
+    uint64_t plug = 0;
+    KCHECK_EQ(vfs_volume_serial(IN, &serial), 0);
+    KCHECK_EQ(vfs_volume_plug(IN, &plug), 0);
+    KCHECK_EQ(vfs_volume_serial("/tmp", &serial), -EACCES);
+    KCHECK_EQ(vfs_volume_plug("/tmp", &plug), -EACCES);
+    cred_set_current(f.owner);
+    KCHECK_EQ(vfs_volume_serial("/tmp", &serial), 0);
+    cred_set_current(saved);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}

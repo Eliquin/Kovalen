@@ -170,6 +170,116 @@ static uint32_t first_clear(const uint8_t *b, uint32_t from, uint32_t end)
     return end;
 }
 
+/* -------------------------------------------------------- system zone -- */
+
+/* Sort ranges by start (a heap sort: no recursion, no extra memory, and
+ * n log n for the thousands of ranges a big volume has). */
+static void zone_sift(struct block_range *r, uint32_t at, uint32_t n)
+{
+    for (;;) {
+        uint32_t big = at, l = 2 * at + 1, rt = l + 1;
+        if (l < n && r[l].start > r[big].start)
+            big = l;
+        if (rt < n && r[rt].start > r[big].start)
+            big = rt;
+        if (big == at)
+            return;
+        struct block_range t = r[at];
+        r[at] = r[big];
+        r[big] = t;
+        at = big;
+    }
+}
+
+static void zone_sort(struct block_range *r, uint32_t n)
+{
+    for (uint32_t i = n / 2; i-- > 0;)
+        zone_sift(r, i, n);
+    for (uint32_t end = n; end-- > 1;) {
+        struct block_range t = r[0];
+        r[0] = r[end];
+        r[end] = t;
+        zone_sift(r, 0, end);
+    }
+}
+
+static void zone_put(struct block_range *r, uint32_t *n, uint64_t start, uint64_t count)
+{
+    if (count > 0) {
+        r[*n].start = start;
+        r[*n].count = count;
+        (*n)++;
+    }
+}
+
+/*
+ * The volume's own blocks, as Linux's block_validity keeps them
+ * (fs/ext4/block_validity.c builds an rbtree of the same ranges; we keep
+ * a sorted array, searched by halves): each group's superblock copy and
+ * descriptor blocks (with the room kept for growing), its two bitmaps
+ * and inode table, and every block of the journal. Groups marked damaged
+ * are left out (their numbers can't be trusted, and nothing is ever
+ * allocated in them). Built on a writable mount and after each step of
+ * an online grow; the old table stays if memory runs out.
+ */
+int ext4_system_zone_build(struct volume *v)
+{
+    uint64_t n_max = 4ull * v->groups + v->journal.run_count;
+    if (n_max > UINT32_MAX / sizeof(struct block_range))
+        return -ENOMEM;
+    struct block_range *r = kmalloc((size_t)(n_max ? n_max : 1) * sizeof *r);
+    if (r == NULL)
+        return -ENOMEM;
+    uint32_t n = 0;
+    uint64_t table = table_blocks(v);
+    for (uint32_t g = 0; g < v->groups; g++) {
+        const struct group *grp = &v->group[g];
+        if (ext4_has_super(v, g))
+            zone_put(r, &n, ext4_group_first(v, g),
+                     1 + (uint64_t)v->gdt_blocks + v->reserved_gdt);
+        if (grp->bad)
+            continue;
+        zone_put(r, &n, grp->block_bitmap, 1);
+        zone_put(r, &n, grp->inode_bitmap, 1);
+        zone_put(r, &n, grp->inode_table, table);
+    }
+    for (uint32_t i = 0; i < v->journal.run_count; i++)
+        zone_put(r, &n, v->journal.runs[i].pblk, v->journal.runs[i].count);
+    zone_sort(r, n);
+    /* Merged: overlapping or touching ranges become one. */
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (m > 0 && r[i].start <= r[m - 1].start + r[m - 1].count) {
+            uint64_t end = r[i].start + r[i].count;
+            if (end > r[m - 1].start + r[m - 1].count)
+                r[m - 1].count = end - r[m - 1].start;
+        } else {
+            r[m++] = r[i];
+        }
+    }
+    kfree(v->zone);
+    v->zone = r;
+    v->zone_count = m;
+    return 0;
+}
+
+bool ext4_system_zone_hits(const struct volume *v, uint64_t start, uint64_t count)
+{
+    if (v->zone == NULL || count == 0)
+        return false;
+    /* The last range starting before start + count, if it reaches start. */
+    uint64_t end = start + count;
+    uint32_t low = 0, high = v->zone_count;
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        if (v->zone[mid].start < end)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    return low > 0 && v->zone[low - 1].start + v->zone[low - 1].count > start;
+}
+
 /* ------------------------------------------------------------- blocks -- */
 
 /*
@@ -216,6 +326,16 @@ int ext4_alloc_blocks(struct volume *v, uint64_t goal, uint64_t want, uint64_t *
             length++;
         if (!ext4_block_ok(v, first + x, length))
             continue;                   /* a bitmap offering the superblock: damage */
+        if (ext4_system_zone_hits(v, first + x, length)) {
+            /* The bitmap says a bitmap, an inode table, a descriptor
+             * block or the journal is free: handing it out would write
+             * file data over the volume's own bookkeeping (K1002). */
+            klog_warn("ext4: %s: group %u's block bitmap offers the volume's own blocks "
+                      "(%llu..): damaged", v->dev->name, g,
+                      (unsigned long long)(first + x));
+            ext4_fail(v, "a block bitmap offers the volume's own metadata as free");
+            return -EIO;
+        }
         for (uint32_t k = 0; k < length; k++)
             bit_set(b, x + k);
         grp->free_blocks -= length < grp->free_blocks ? length : grp->free_blocks;
@@ -235,6 +355,12 @@ int ext4_free_blocks(struct volume *v, uint64_t start, uint64_t count, bool meta
         return 0;
     if (!ext4_block_ok(v, start, count))
         return -EIO;
+    if (ext4_system_zone_hits(v, start, count)) {
+        /* An extent or a block map naming the volume's own blocks: freeing
+         * them would let them be handed out as data (K1002). */
+        ext4_fail(v, "a file's map names the volume's own metadata");
+        return -EIO;
+    }
     if (metadata)
         for (uint64_t i = 0; i < count; i++)
             ext4_meta_freed(v, start + i);
@@ -379,6 +505,19 @@ int ext4_alloc_inode(struct volume *v, uint32_t parent, bool dir, uint32_t *ino)
             err = ext4_meta_write(v, block, &table);
         if (err < 0)
             return err;
+        /* An inode the bitmap calls free but whose table entry still has
+         * links (in the part of the table that was ever written) is in
+         * use: taking it would give two files one inode (K1002). Linux
+         * checks the same in __ext4_new_inode ("inode bitmap ... in use"). */
+        bool written = !(lazy_groups(v) && (grp->flags & BG_INODE_UNINIT)) &&
+                       (!lazy_groups(v) || index < v->inodes_per_group - grp->itable_unused);
+        if (written && get16(table + offset + I_LINKS) != 0 &&
+            get16(table + offset + I_MODE) != 0) {
+            klog_warn("ext4: %s: inode %u is free in its bitmap but still linked: damaged",
+                      v->dev->name, number);
+            ext4_fail(v, "an inode bitmap offers an inode that is still in use");
+            return -EIO;
+        }
         memset(table + offset, 0, v->inode_size);
         bit_set(b, index);
         grp->free_inodes--;
@@ -912,6 +1051,21 @@ int ext4_extent_mark_init(struct volume *v, struct node *n, uint32_t lblk, uint3
  * most a budget of extents per call (*more: there is more to do). The
  * tree stays valid after every step.
  */
+/* A leaf's extents in order: each starts after the one before ends, none
+ * empty. extent_map checks the same on every lookup; truncate frees from
+ * the right end without a lookup, so it checks here (audit 9, K1009). */
+static bool leaf_in_order(const uint8_t *h, uint32_t used)
+{
+    uint64_t end = 0;
+    for (uint32_t i = 0; i < used; i++) {
+        struct extent x = get_extent(entry((uint8_t *)h, i));
+        if (x.length == 0 || x.lblk < end)
+            return false;
+        end = (uint64_t)x.lblk + x.length;
+    }
+    return true;
+}
+
 int ext4_extent_truncate(struct volume *v, struct node *n, uint64_t from, bool *more)
 {
     bool meta = is_dir(n) || is_link(n);   /* Linux revokes these too */
@@ -938,6 +1092,13 @@ int ext4_extent_truncate(struct volume *v, struct node *n, uint64_t from, bool *
             if (p.depth == 0)
                 break;
         } else {
+            if (!leaf_in_order(leaf->h, used)) {
+                klog_warn("ext4: %s: inode %u: extents out of order: damaged", v->dev->name,
+                          n->ino);
+                ext4_fail(v, "a file's extents are out of order");
+                err = -EIO;
+                break;
+            }
             struct extent x = get_extent(entry(leaf->h, used - 1));
             if (x.lblk + (uint64_t)x.length <= from)
                 break;                  /* everything left is kept */

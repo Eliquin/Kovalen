@@ -1455,6 +1455,7 @@ static void volume_free(struct volume *v)
         node_free(n);
     }
     ext4_journal_free(v);
+    kfree(v->zone);
     kfree(v->group);
     kfree(v->block);
     kfree(v->raw);
@@ -1911,13 +1912,36 @@ static int mark_mounted(struct volume *v)
     return err;
 }
 
-/* The superblock and the group descriptors, (again) from the disk. */
+/* The superblock and the group descriptors, (again) from the disk.
+ *
+ * Read again after a journal replay, the superblock may be one the
+ * journal wrote - a hostile log can hold any superblock that passes
+ * take_superblock (audit 9, K1000). The scratch buffers, the journal's
+ * own block and every node in use were sized and found with the first
+ * one's numbers, so a second superblock must keep them: the same block,
+ * inode and descriptor sizes and the same journal inode, checked BEFORE
+ * anything is read with the new numbers. */
 static int load_volume(struct volume *v)
 {
+    bool again = v->block != NULL;
+    uint32_t block_size = v->block_size, inode_size = v->inode_size;
+    uint32_t desc_size = v->desc_size, journal_inum = get32(v->sb + SB_JOURNAL_INUM);
     int err = read_superblock(v->dev, v->sb);
     if (err == 0)
         err = take_superblock(v, v->sb);
-    if (err == 0 && v->block == NULL) {
+    if (err == 0 && again &&
+        (v->block_size != block_size || v->inode_size != inode_size ||
+         v->desc_size != desc_size || get32(v->sb + SB_JOURNAL_INUM) != journal_inum)) {
+        klog_warn("ext4: %s: the journal's replay changed the volume's shape (block size "
+                  "%u -> %u, inode size %u -> %u): damaged, not mounted", v->dev->name,
+                  block_size, v->block_size, inode_size, v->inode_size);
+        /* The buffers keep the sizes they were made with. */
+        v->block_size = block_size;
+        v->inode_size = inode_size;
+        v->desc_size = desc_size;
+        err = -EIO;
+    }
+    if (err == 0 && !again) {
         v->block = kmalloc(v->block_size);
         v->raw = kmalloc(v->inode_size);
         if (v->block == NULL || v->raw == NULL)
@@ -1943,13 +1967,10 @@ int ext4_mount(struct block_device *dev, struct filesystem **out)
         bool replayed = false;
         err = ext4_journal_open(v, &replayed);
         if (err == 0 && replayed) {
-            uint32_t block_size = v->block_size;
             char why[sizeof v->why_read_only];
             strlcpy(why, v->why_read_only, sizeof why);
             err = load_volume(v);
             strlcpy(v->why_read_only, why, sizeof v->why_read_only);
-            if (err == 0 && v->block_size != block_size)
-                err = -EIO;
         }
     }
     if (err == 0 && (v->incompat & INCOMPAT_RECOVER) && !v->journal.present &&
@@ -1979,7 +2000,9 @@ int ext4_mount(struct block_device *dev, struct filesystem **out)
         decide_writable(v);
         if (v->writable) {
             v->generation = (uint32_t)timer_uptime_ms() * 2654435761u ^ get32(v->uuid);
-            int werr = ext4_journal_start(v);
+            int werr = ext4_system_zone_build(v);
+            if (werr == 0)
+                werr = ext4_journal_start(v);
             if (werr == 0)
                 werr = mark_mounted(v);
             if (werr == 0)

@@ -839,3 +839,143 @@ KTEST(files_app_case_only_rename_on_ext4_replaces_nothing)
     }
     drop_disk();
 }
+
+/* ----------------------------- K1001: the in-inode attributes checked -- */
+
+/* An inode of 256 bytes with extra fields of 32: attributes from 160,
+ * values counted from 164. "system.data" first, `then` after it. */
+static void inline_inode(uint8_t *raw, uint32_t size)
+{
+    memset(raw, 0, size);
+    put16(raw + I_EXTRA_ISIZE, 32);
+    put32(raw + 160, XATTR_MAGIC);
+    uint32_t p = 164;
+    raw[p] = 4;                         /* name length */
+    raw[p + 1] = XATTR_INDEX_SYSTEM;
+    put16(raw + p + 2, 60);             /* value at 164 + 60 = 224 */
+    put32(raw + p + 8, 10);             /* 10 bytes */
+    memcpy(raw + p + 16, "data", 4);
+    memset(raw + 224, 'D', 10);
+}
+
+/*
+ * Moving inline data out of an inode took "system.data" out of the
+ * attributes kept in it, walking the entries AFTER it unchecked: one near
+ * the inode's end with a long name made the moves write ~270 bytes past
+ * the inode's buffer (a heap overflow from a hostile disk, review 1 B).
+ * Every entry is checked now, and a bad list changes nothing (-EIO).
+ */
+KTEST(ext4_inline_attribute_removal_checks_every_entry)
+{
+    struct volume v;
+    memset(&v, 0, sizeof v);
+    v.inode_size = 256;
+    uint8_t *raw = kmalloc(256);
+    KCHECK(raw != NULL);
+    if (raw == NULL)
+        return;
+    /* Good: system.data, then "user.x" with a 4-byte value at 200. */
+    inline_inode(raw, 256);
+    uint32_t q = 164 + 20;
+    raw[q] = 1;
+    raw[q + 1] = 1;                     /* user. */
+    put16(raw + q + 2, 36);
+    put32(raw + q + 8, 4);
+    raw[q + 16] = 'x';
+    memcpy(raw + 164 + 36, "VVVV", 4);
+    KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, true), 0);
+    KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, false), 0);
+    /* user.x moved down to where system.data was; its value kept. */
+    KCHECK_EQ(raw[164], 1);
+    KCHECK_EQ(raw[164 + 16], 'x');
+    KCHECK(memcmp(raw + 164 + get16(raw + 164 + 2), "VVVV", 4) == 0);
+
+    /* Hostile: an entry at the inode's last 4 bytes with a 255-byte name. */
+    inline_inode(raw, 256);
+    q = 184;
+    raw[q] = 255;                       /* runs past the end */
+    raw[q + 1] = 1;
+    put16(raw + q + 2, 0);
+    put32(raw + q + 8, 0);
+    uint8_t copy[256];
+    memcpy(copy, raw, 256);
+    KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, true), -EIO);
+    KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, false), -EIO);
+    KCHECK(memcmp(copy, raw, 256) == 0);
+
+    /* Hostile: another entry's value (rounded up to 4) past the end. */
+    inline_inode(raw, 256);
+    q = 184;
+    raw[q] = 1;
+    raw[q + 1] = 1;
+    put16(raw + q + 2, 90);             /* 164 + 90 = 254: 2 bytes left */
+    put32(raw + q + 8, 1);              /* 1 byte, 4 rounded: past 256 */
+    raw[q + 16] = 'y';
+    KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, false), -EIO);
+
+    /* Hostile: no end mark inside the inode (entries of 24 bytes fill
+     * it to the last byte; their values empty). */
+    inline_inode(raw, 256);
+    put32(raw + 164 + 8, 0);            /* system.data empty too */
+    memset(raw + 184, 0, 72);
+    for (q = 184; q + 24 <= 256; q += 24) {
+        raw[q] = 8;
+        raw[q + 1] = 1;
+        memcpy(raw + q + 16, "zzzzzzzz", 8);
+    }
+    KCHECK_EQ(ext4_inline_attribute_remove(&v, raw, false), -EIO);
+    kfree(raw);
+}
+
+/* ------------------------------ K1002: the volume's own blocks offered -- */
+
+/*
+ * Review 1 D: a block bitmap marking group 0's inode table free (a hostile
+ * or damaged stick; the bitmap's checksum isn't what decides) had the
+ * allocator hand the inode table out as file data: the volume overwrote
+ * its own inodes. The system zone refuses it now: the write fails and the
+ * volume goes read-only; the inode table is untouched.
+ */
+KTEST(ext4_bitmap_offering_metadata_fails_the_volume)
+{
+    enum { BYTES = 8 * MIB };
+    KCHECK_EQ(make_disk(BYTES, NULL), 0);
+    uint8_t *sb = kmalloc(1024);
+    uint8_t *blk = kmalloc(4096);
+    uint8_t *table = kmalloc(4096);
+    KCHECK(sb != NULL && blk != NULL && table != NULL);
+    if (sb == NULL || blk == NULL || table == NULL)
+        goto out;
+    KCHECK_EQ(disk->ops->read(disk, 2, 2, sb), 0);
+    uint32_t bs = 1024u << get32(sb + SB_LOG_BLOCK_SIZE);
+    KCHECK(bs <= 4096);
+    if (bs > 4096)
+        goto out;
+    uint32_t per = bs / SECTOR_SIZE;
+    uint64_t gdt = get32(sb + SB_FIRST_DATA_BLOCK) + 1;
+    KCHECK_EQ(disk->ops->read(disk, gdt * per, per, blk), 0);
+    uint64_t bitmap = get32(blk + GD_BLOCK_BITMAP_LO);
+    uint64_t itable = get32(blk + GD_INODE_TABLE_LO);
+    KCHECK_EQ(get16(blk + GD_FLAGS) & BG_BLOCK_UNINIT, 0);
+    uint64_t first = get32(sb + SB_FIRST_DATA_BLOCK);
+    /* Every inode-table bit of group 0 cleared (its first 64 blocks at
+     * most): the first free block after the descriptors is the table. */
+    KCHECK_EQ(disk->ops->read(disk, bitmap * per, per, blk), 0);
+    for (uint64_t b = itable; b < itable + 64; b++)
+        blk[(b - first) / 8] &= (uint8_t)~(1u << ((b - first) % 8));
+    KCHECK_EQ(disk->ops->write(disk, bitmap * per, per, blk), 0);
+    KCHECK_EQ(disk->ops->read(disk, itable * per, per, table), 0);
+    KCHECK_EQ(mount_it(), 0);
+    static uint8_t data[8192];
+    memset(data, 0xA5, sizeof data);
+    KCHECK(write_path(MOUNT "/victim.bin", data, sizeof data) < 0);
+    KCHECK(write_path(MOUNT "/after.bin", data, 16) < 0);     /* read-only now */
+    unmount_it();
+    KCHECK_EQ(disk->ops->read(disk, itable * per, per, blk), 0);
+    KCHECK_EQ(memcmp(blk, table, bs), 0);                       /* inodes untouched */
+out:
+    kfree(sb);
+    kfree(blk);
+    kfree(table);
+    drop_disk();
+}

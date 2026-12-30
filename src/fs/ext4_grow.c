@@ -523,6 +523,10 @@ static int grow_mounted(struct volume *v, uint64_t sectors, char *why, size_t wh
         err = step(v, resize, to, until);
         if (err == 0)
             err = ext4_commit(v);
+        /* The new groups' bitmaps and tables join the system zone before
+         * anything is allocated in them (K1002). */
+        if (err == 0)
+            err = ext4_system_zone_build(v);
         if (err == 0)
             err = ext4_checkpoint(v);
     }

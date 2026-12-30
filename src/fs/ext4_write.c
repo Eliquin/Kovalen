@@ -237,32 +237,59 @@ static void link_down(struct node *n)
  * out of the attributes kept in the inode. Entries are packed from the
  * front; values from the back, each 4-byte aligned. Removing one closes
  * both gaps.
+ *
+ * ext4_inline_attribute checks the entries only up to "system.data"; the
+ * ones after it come from the disk unchecked, and the moves below use
+ * every entry's place and its value's size rounded up to 4. So the whole
+ * list is checked first (audit 9, K1001): each entry's header and name
+ * inside the inode, its value (rounded up) inside the value area, and the
+ * end mark inside the inode too. -EIO, nothing changed, if any is not.
+ * With check_only, nothing is changed either way: the callers check before
+ * they allocate anything, so a damaged inode costs no blocks.
  */
-static void remove_inline_attribute(struct volume *v, uint8_t *raw)
+int ext4_inline_attribute_remove(const struct volume *v, uint8_t *raw, bool check_only)
 {
     const uint8_t *value;
     uint32_t size, p;
-    if (ext4_inline_attribute(v, raw, &value, &size, &p) < 0 || p == 0)
-        return;
+    int err = ext4_inline_attribute(v, raw, &value, &size, &p);
+    if (err < 0)
+        return err;
+    if (p == 0)
+        return 0;
     uint32_t start = GOOD_OLD_INODE_SIZE + get16(raw + I_EXTRA_ISIZE);
     uint32_t first = start + 4, end = v->inode_size;
     uint32_t length = (16u + raw[p] + 3) & ~3u;
     uint32_t offset = get16(raw + p + 2), size4 = (get32(raw + p + 8) + 3) & ~3u;
 
-    /* The other entries; where the list ends. */
-    uint32_t others = 0, list_end = first, lowest = end - first;
-    for (uint32_t q = first; q + 4 <= end && get32(raw + q) != 0;
-         q += (16u + raw[q] + 3) & ~3u) {
+    /* The other entries; where the list ends. Checked, all of them. */
+    uint32_t others = 0, list_end = 0, lowest = end - first;
+    for (uint32_t q = first; q + 4 <= end;) {
+        if (get32(raw + q) == 0) {
+            list_end = q;
+            break;
+        }
+        uint32_t entry = (16u + raw[q] + 3) & ~3u;
+        if (q + 16 > end || entry > end - q)
+            return -EIO;
+        uint32_t at = get16(raw + q + 2), bytes = get32(raw + q + 8);
+        uint32_t bytes4 = bytes > end ? end : (bytes + 3) & ~3u;
+        if (get32(raw + q + 4) == 0 && bytes != 0 &&
+            (at > end - first || bytes4 > end - first - at))
+            return -EIO;                /* a value past the inode's end */
         if (q != p) {
             others++;
-            if (get32(raw + q + 8) != 0 && get16(raw + q + 2) < lowest)
-                lowest = get16(raw + q + 2);
+            if (bytes != 0 && at < lowest)
+                lowest = at;
         }
-        list_end = q + ((16u + raw[q] + 3) & ~3u);
+        q += entry;
     }
+    if (list_end == 0 || list_end + 4 > end)
+        return -EIO;                    /* no end mark inside the inode */
+    if (check_only)
+        return 0;
     if (others == 0) {
         memset(raw + start, 0, end - start);
-        return;
+        return 0;
     }
     /* The values below this one (lower offsets) move up over it. */
     if (size4 > 0 && lowest < offset) {
@@ -277,6 +304,7 @@ static void remove_inline_attribute(struct volume *v, uint8_t *raw)
     /* The entry itself: the ones after it (and the end mark) move down. */
     memmove(raw + p, raw + p + length, list_end + 4 - (p + length));
     memset(raw + list_end + 4 - length, 0, length);
+    return 0;
 }
 
 /* An empty extent tree in the inode. */
@@ -345,7 +373,9 @@ static int inline_file_to_extents(struct volume *v, struct node *n)
         return -EIO;
     }
     memcpy(copy, n->inline_data, (size_t)size);
-    int err = need_space(v, size > 0 ? 1 : 0, 0);
+    int err = ext4_inline_attribute_remove(v, n->raw, true);
+    if (err == 0)
+        err = need_space(v, size > 0 ? 1 : 0, 0);
     if (err == 0)
         err = ext4_tx_room(v, 16);
     uint64_t block = 0, got;
@@ -354,9 +384,10 @@ static int inline_file_to_extents(struct volume *v, struct node *n)
     if (err == 0 && size > 0)
         err = data_write(v, block, 1, copy);
     kfree(copy);
+    if (err == 0)
+        err = ext4_inline_attribute_remove(v, n->raw, false);
     if (err < 0)
         return err;
-    remove_inline_attribute(v, n->raw);
     extent_root_init(n);
     set_flags(n, (n->flags & ~FL_INLINE_DATA) | FL_EXTENTS);
     kfree(n->inline_data);
@@ -389,7 +420,7 @@ static int inline_dir_to_extents(struct volume *v, struct node *n)
     ext4_dir_put_entry(v, b + 12, parent, end - 12, "..", 2, FT_DIR);
     uint8_t *last = b + 12;
     uint32_t at = 24;
-    int err = 0;
+    int err = ext4_inline_attribute_remove(v, n->raw, true);
     uint32_t split_at = I_BLOCK_SIZE - 4;
     for (int area = 0; area < 2 && err == 0; area++) {
         uint32_t base = area == 0 ? 0 : split_at;
@@ -436,9 +467,10 @@ static int inline_dir_to_extents(struct volume *v, struct node *n)
         }
     }
     kfree(b);
+    if (err == 0)
+        err = ext4_inline_attribute_remove(v, n->raw, false);
     if (err < 0)
         return err;
-    remove_inline_attribute(v, n->raw);
     extent_root_init(n);
     set_flags(n, (n->flags & ~FL_INLINE_DATA) | FL_EXTENTS);
     kfree(n->inline_data);

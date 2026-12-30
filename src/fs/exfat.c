@@ -1634,6 +1634,8 @@ static int set_insert(struct volume *v, const struct node *parent_copy, uint8_t 
  * Make a new, empty file or directory at `path` (which isn't there):
  * a directory gets one zeroed cluster first. *out: its node.
  */
+static int write_barrier(struct volume *v);
+
 static int create(struct volume *v, const char *path, bool dir, struct node *out)
 {
     struct node *parent = kmalloc(sizeof *parent);
@@ -1659,6 +1661,11 @@ static int create(struct volume *v, const char *path, bool dir, struct node *out
     memset(&fresh, 0, sizeof fresh);
     if (err == 0 && dir)
         err = node_grow(v, &fresh, 1, true);
+    /* The new folder's zeroed cluster on the disk before the set naming
+     * it (rule 4 above; the cache writes back sorted by sector, so the
+     * order needs a barrier: audit 9, K1008). */
+    if (err == 0 && dir)
+        err = write_barrier(v);
     if (err == 0) {
         uint32_t stamp;
         uint8_t increment;
@@ -1738,6 +1745,12 @@ static int node_resize(struct volume *v, struct node *n, uint64_t size)
         n->size = old_size;
         n->valid = old_valid;
         return err;
+    }
+    /* Rule 3 again: the shorter entry first, then the clusters freed. */
+    if (had > want) {
+        err = write_barrier(v);
+        if (err < 0)
+            return err;
     }
     return extent_release(v, &old, had, want);
 }
@@ -1981,6 +1994,10 @@ static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
         err = set_delete(v, n);
     if (err == 0)
         dir_changed(v, path);
+    /* Rule 3: the deleted set on the disk before its clusters are marked
+     * free - the bitmap sorts before most folders (audit 9, K1008). */
+    if (err == 0 && n->clusters > 0)
+        err = write_barrier(v);
     if (err == 0)
         err = extent_release(v, &n->data, n->clusters, 0);
     kfree(n);
