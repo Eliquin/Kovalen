@@ -26,6 +26,7 @@
  */
 #include "desktop.h"
 #include "transfer/client.h"
+#include "transfer/batch.h"
 
 #define CHECK SELFTEST_CHECK
 
@@ -645,6 +646,123 @@ static void jobs_checks(const char *root, const char *service)
     CHECK(whole, "its totals, once whole: %d items of 8 bytes and the folder", MANY);
     n = hand_back(h, 8);
     CHECK(n == 1 && h[0].items == 1 && there(dest, "many"), "the folder copied");
+    /* The box's name when more than a page of files comes before the
+     * one copied (K931): the folder is copied again; once the job has
+     * listed its files it is paused (so the choices are taken at once,
+     * however fast the copy runs - on one CPU it outran them), the 500
+     * files from row 200 of those left are sent to the end (Last), and
+     * it resumes; once the copy is past them the item worked on has
+     * hundreds of rows before it among those left. The box's own lookup
+     * (tb_current_name) must name it all the same; with TX_FILTER_LEFT's
+     * first page it said nothing. (Paused, the box's job may end as
+     * paused: the transferk job is followed here to its end.) */
+    {
+        char later_dest[FILE_PATH_MAX];
+        path_join(root, "jobs-later", later_dest);
+        CHECK(dir_create(later_dest) == 0, "made %s", later_dest);
+        struct tc_client lc;
+        bool connected = tc_connect_name(&lc, service) == 0;
+        CHECK(connected, "connect to send files to the end");
+        struct desk_job *lj = jobs_add(manys, 1, later_dest, false, false, false);
+        uint64_t tx = 0;
+        unsigned landed = 0, looked = 0, named = 0;
+        uint32_t last_sent = 0;
+        bool sent = false, ended = false;
+        char unnamed_why[64] = "";
+        static uint32_t ids[2 * TX_FILES_PER_CALL];
+        for (uint64_t until = uptime_ms() + 60000; connected && lj != NULL && !ended &&
+                 uptime_ms() < until;
+             sleep_ms(1)) {
+            struct tx_job_record *all = NULL, rec;
+            memset(&rec, 0, sizeof rec);
+            uint32_t count = 0;
+            struct tx_reply r;
+            bool found = false;
+            if (tc_list(&lc, &all, &count, &r) == 0)
+                for (uint32_t i = 0; i < count; i++)
+                    if (strcmp(all[i].dest, later_dest) == 0 &&
+                        (tx == 0 || all[i].job == tx)) {
+                        rec = all[i];
+                        found = true;
+                    }
+            free(all);
+            if (!found)
+                continue;
+            tx = rec.job;
+            ended = rec.state == TX_FINISHED || rec.state == TX_FAILED ||
+                    rec.state == TX_CANCELLED;
+            if (!sent) {
+                /* Listed yet? (Until then Last is refused, -EAGAIN.) */
+                struct tx_files_head head;
+                struct tx_file_record *recs = NULL;
+                uint32_t next = 0;
+                if (tc_files(&lc, tx, 200, TX_FILTER_LEFT, &head, &recs, &next, &r) < 0)
+                    continue;
+                uint32_t probe = head.count > 0 ? recs[0].item : TJ_NONE;
+                free(recs);
+                if (probe == TJ_NONE || tc_file_act(&lc, tx, probe, TX_FILE_LAST, &r) < 0)
+                    continue;
+                sent = true;
+                CHECK(tc_control(&lc, TX_PAUSE, tx, &r) == 0, "paused: %s", r.text);
+                for (int k = 0; k < 5000; k++) {
+                    struct tx_job_record *list = NULL;
+                    uint32_t c2 = 0;
+                    bool paused = false;
+                    if (tc_list(&lc, &list, &c2, &r) == 0)
+                        for (uint32_t i = 0; i < c2; i++)
+                            paused |= list[i].job == tx && list[i].state == TX_PAUSED;
+                    free(list);
+                    if (paused)
+                        break;
+                    sleep_ms(1);
+                }
+                uint32_t got = 0;
+                for (uint32_t from = 200; from < 700 && got < 2 * TX_FILES_PER_CALL;) {
+                    if (tc_files(&lc, tx, from, TX_FILTER_LEFT, &head, &recs, &next, &r) < 0)
+                        break;
+                    for (uint32_t k = 0; k < head.count && from + k < 700 &&
+                                         got < 2 * TX_FILES_PER_CALL; k++)
+                        ids[got++] = recs[k].item;
+                    free(recs);
+                    recs = NULL;
+                    if (head.count == 0)
+                        break;
+                    from += head.count;
+                }
+                for (uint32_t k = 0; k < got; k++)
+                    if (tc_file_act(&lc, tx, ids[k], TX_FILE_LAST, &r) == 0) {
+                        landed++;
+                        if (ids[k] > last_sent)
+                            last_sent = ids[k];
+                    }
+                CHECK(tc_control(&lc, TX_RESUME, tx, &r) == 0, "resumed: %s", r.text);
+                continue;
+            }
+            /* Past the files sent to the end, and they still wait: the
+             * item worked on has `landed` rows before it. */
+            if (rec.state != TX_RUNNING || rec.current == TJ_NONE || rec.current <= last_sent ||
+                landed <= TX_FILES_PER_CALL)
+                continue;
+            char name[FILE_NAME_MAX];
+            tb_current_name(&lc, tx, rec.current, name, sizeof name);
+            looked++;
+            if (name[0] != '\0')
+                named++;
+            else
+                snprintf(unnamed_why, sizeof unnamed_why, "item %u", rec.current);
+        }
+        printf("desktop selftest: %u files sent to the end; the item worked on after them "
+               "looked up %u times, named %u\n", landed, looked, named);
+        CHECK(ended, "the job ended");
+        CHECK(landed > TX_FILES_PER_CALL, "more than a page sent to the end (%u)", landed);
+        CHECK(looked > 0 && named == looked,
+              "the box names the item worked on behind %u files sent to the end (%u of %u; "
+              "%s)", landed, named, looked, unnamed_why);
+        if (connected)
+            tc_close(&lc);
+        n = hand_back(h, 8);
+        CHECK(n == 1 && there(later_dest, "many"), "copied again");
+    }
     /* Delete: a transferk Trash job (the Trash's only writer, TR4
      * review), started at once even while copies wait their turn. */
     jobs_hold(true);

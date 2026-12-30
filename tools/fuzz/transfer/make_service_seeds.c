@@ -261,6 +261,8 @@ int main(int argc, char **argv)
     watch(0);
     job_new(0, TJ_COPY, TJ_ASK, 0, "/b/dst", "/a/src");
     files(0, 1, 0, TX_FILTER_ALL);
+    files(0, 1, 2, TX_FILTER_ITEM);             /* one item by its number (K931) */
+    files(3, 1, 0xFFFFFFFFu, TX_FILTER_ITEM);
     file_act(0, 1, 2, TX_FILE_SKIP);
     file_act(0, 1, 3, TX_FILE_LAST);
     file_act(0, 1, 1, TX_FILE_STOP);

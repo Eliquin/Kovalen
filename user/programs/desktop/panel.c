@@ -36,6 +36,7 @@
 #include "desktop.h"
 #include "lib/time.h"
 #include "desktop_prefs.h"
+#include "kui/kui.h"              /* KUI_MARK_TRANSFERS: one drawing (K932) */
 
 #define PILL_RADIUS     11
 #define WL_W            320
@@ -709,16 +710,14 @@ static void draw_icon(struct gfx_surface *s, const struct app_icon *icon, int32_
                     GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
 }
 
-/* Transfers (TR3): two arrows, one each way; the badge in the corner is
- * how many jobs are active (9+ shows 9), amber while one waits for the
- * person, the accent otherwise. */
-static void draw_transfers_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
+/* Transfers (TR3): two arrows, one each way - kui's KUI_MARK_TRANSFERS,
+ * the one drawing of it (K932: the copy box's Transfers button shows the
+ * same mark); the badge in the corner is how many jobs are active (9+
+ * shows 9), amber while one waits for the person, the accent otherwise. */
+static void draw_transfers_glyph(struct gfx_surface *s, struct gfx_rect r, uint32_t color)
 {
-    float x0 = cx - 6.0f, x1 = cx + 5.0f;
-    gfx_draw_line_smooth(s, x0, cy - 3.0f, x1, cy - 3.0f, 1.5f, color);
-    gfx_draw_line_smooth(s, x1 - 3.0f, cy - 6.0f, x1, cy - 3.0f, 1.5f, color);
-    gfx_draw_line_smooth(s, x0, cy + 3.5f, x1, cy + 3.5f, 1.5f, color);
-    gfx_draw_line_smooth(s, x0 + 3.0f, cy + 6.5f, x0, cy + 3.5f, 1.5f, color);
+    kui_mark_draw(s, r, KUI_MARK_TRANSFERS, color, 100);
+    float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
     uint32_t n = transfers_active();
     if (n == 0)
         return;
@@ -726,8 +725,8 @@ static void draw_transfers_glyph(struct gfx_surface *s, float cx, float cy, uint
     float bx = cx + 7.0f, by = cy - 7.0f;
     gfx_fill_circle(s, bx, by, 5.5f, badge);
     char digit[2] = { (char)('0' + (n > 9 ? 9 : n)), '\0' };
-    struct gfx_rect r = gfx_rect_make((int32_t)(bx - 5.5f), (int32_t)(by - 6.5f), 11, 12);
-    gfx_draw_text_in(s, desktop.font_small, r, digit, GFX_ALIGN_CENTER, gfx_rgb(0x10, 0x10, 0x10));
+    struct gfx_rect at = gfx_rect_make((int32_t)(bx - 5.5f), (int32_t)(by - 6.5f), 11, 12);
+    gfx_draw_text_in(s, desktop.font_small, at, digit, GFX_ALIGN_CENTER, gfx_rgb(0x10, 0x10, 0x10));
 }
 
 /* The power symbol (look/glyphs.c: shared with the login screen). */
@@ -1009,7 +1008,7 @@ void panel_draw(struct gfx_surface *s)
     }
     struct gfx_rect xr = part_rect(PART_TRANSFERS);
     if (!gfx_rect_empty(xr))
-        draw_transfers_glyph(s, CX(xr), CY(xr), FLAT_TEXT);
+        draw_transfers_glyph(s, xr, FLAT_TEXT);
     struct gfx_rect kr = keyboard_rect();
     if (!gfx_rect_empty(kr)) {
         int32_t bw = gfx_text_width(desktop.font_small, layout_code()) + 12;

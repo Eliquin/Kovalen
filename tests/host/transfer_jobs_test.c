@@ -108,11 +108,76 @@ static void test_full(void)
     }
 }
 
+/* "When all jobs are done: notify" (K821): once, when the last active
+ * job ends; not while one is paused or waits for the person; a job
+ * heard of only as ended counts; one lost from transferk's list without
+ * its last word counts as ended; text for each mix. */
+static void test_all_done(void)
+{
+    struct tjobs t;
+    struct tjobs_done d;
+    char text[128];
+    memset(&t, 0, sizeof t);
+    CHECK(!tjobs_all_done(&t, &d));                 /* nothing ever ran */
+    tjobs_seed_begin(&t);
+    tjobs_told(&t, 1, TX_RUNNING);
+    tjobs_told(&t, 2, TX_QUEUED);
+    CHECK(!tjobs_all_done(&t, &d));
+    tjobs_told(&t, 1, TX_FINISHED);
+    CHECK(!tjobs_all_done(&t, &d));                 /* job 2 still to run */
+    tjobs_told(&t, 2, TX_RUNNING);
+    tjobs_told(&t, 2, TX_WAITING);                  /* waits for the person */
+    CHECK(!tjobs_all_done(&t, &d));
+    tjobs_told(&t, 2, TX_PAUSED);
+    CHECK(!tjobs_all_done(&t, &d));
+    tjobs_told(&t, 2, TX_FAILED);
+    CHECK(tjobs_all_done(&t, &d) && d.finished == 1 && d.failed == 1 && d.cancelled == 0 &&
+          d.unknown == 0);
+    tjobs_done_text(&d, text, sizeof text);
+    CHECK(strcmp(text, "1 finished, 1 failed. Open Transfers to see why.") == 0);
+    CHECK(!tjobs_all_done(&t, &d));                 /* once */
+    tjobs_told(&t, 2, TX_FAILED);                   /* told again (a reseed) */
+    CHECK(!tjobs_all_done(&t, &d));
+    /* A job heard of only as ended (it ran between two looks). */
+    tjobs_told(&t, 7, TX_FINISHED);
+    CHECK(tjobs_all_done(&t, &d) && d.finished == 1 && d.failed == 0);
+    tjobs_done_text(&d, text, sizeof text);
+    CHECK(strcmp(text, "Your transfer has finished.") == 0);
+    /* Its end lost (a full port): the next complete watch drops it. */
+    tjobs_told(&t, 8, TX_RUNNING);
+    tjobs_told(&t, 9, TX_RUNNING);
+    CHECK(!tjobs_all_done(&t, &d));
+    tjobs_told(&t, 9, TX_CANCELLED);
+    tjobs_seed_begin(&t);
+    CHECK(tjobs_seed_end(&t, 0, 0));
+    CHECK(tjobs_all_done(&t, &d) && d.cancelled == 1 && d.unknown == 1 && d.finished == 0);
+    tjobs_done_text(&d, text, sizeof text);
+    CHECK(strcmp(text, "1 cancelled, 1 ended.") == 0);
+    /* Three finished; then a cleared list (transferk ended) says nothing. */
+    for (uint64_t j = 20; j < 23; j++) {
+        tjobs_told(&t, j, TX_RUNNING);
+        tjobs_told(&t, j, TX_FINISHED);
+    }
+    CHECK(tjobs_all_done(&t, &d) && d.finished == 3);
+    tjobs_done_text(&d, text, sizeof text);
+    CHECK(strcmp(text, "3 transfers finished.") == 0);
+    tjobs_told(&t, 30, TX_RUNNING);
+    CHECK(!tjobs_all_done(&t, &d));
+    tjobs_clear(&t);
+    CHECK(!tjobs_all_done(&t, &d) && t.count == 0);
+    /* A short buffer is cut, never overrun. */
+    struct tjobs_done mix = { 12, 34, 56, 78 };
+    char tiny[10];
+    tjobs_done_text(&mix, tiny, sizeof tiny);
+    CHECK(strlen(tiny) == sizeof tiny - 1);
+}
+
 int main(void)
 {
     test_basics();
     test_seed();
     test_full();
+    test_all_done();
     printf("panel transfer jobs: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

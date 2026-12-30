@@ -627,7 +627,10 @@ static bool line_icon(struct gfx_surface *s, float cx, float cy, uint32_t which,
         pl(&p, 2.0f, -4.0f, 5.0f, -4.0f);
         return true;
     case KUI_MARK_TRANSFERS:
-        /* the panel's Transfers glyph (desktop/panel.c, look/glyphs.c) */
+        /* The panel's Transfers item draws this very mark (desktop/panel.c,
+         * K932: one drawing), so it keeps the panel's 1.5-pixel line: the
+         * panel's pictures are the reference (shellscene.c's hashes). */
+        p.w = 1.5f * k;
         pl(&p, -6.0f, -3.0f, 5.0f, -3.0f);
         pl(&p, 2.0f, -6.0f, 5.0f, -3.0f);
         pl(&p, -6.0f, 3.5f, 5.0f, 3.5f);

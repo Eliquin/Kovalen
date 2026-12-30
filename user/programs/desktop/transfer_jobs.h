@@ -15,10 +15,18 @@
 
 #include "transfer/protocol.h"
 
+/* How the jobs since the last time none was active ended (K821). */
+struct tjobs_done {
+    uint32_t finished, failed, cancelled;
+    uint32_t unknown;               /* gone from transferk's list unheard */
+};
+
 struct tjobs {
     struct { uint64_t job; uint8_t state; uint32_t gen; } jobs[TX_JOBS_MAX];
     uint32_t count;
     uint32_t gen;                   /* raised by each watch turned on */
+    bool     busy;                  /* a job was active at the last look */
+    struct tjobs_done done;         /* ended since none was active    */
 };
 
 /* A state the panel counts (queued, running, paused, waiting for you). */
@@ -39,5 +47,19 @@ bool tjobs_seed_end(struct tjobs *t, uint32_t told, uint32_t there);
 
 uint32_t tjobs_active(const struct tjobs *t);
 bool     tjobs_waiting(const struct tjobs *t);
+
+/* Forget every job (transferk ended, a test scene): no "all done" for
+ * them. */
+void tjobs_clear(struct tjobs *t);
+
+/* "When all jobs are done: notify" (K821). True once, when no job is
+ * active any more and at least one was active or ended since the last
+ * time none was: *out says how they ended. A job paused, waiting for
+ * the person or asking is still active. */
+bool tjobs_all_done(struct tjobs *t, struct tjobs_done *out);
+
+/* The notification's text for `d`: "3 transfers finished." or "2
+ * finished, 1 failed. Open Transfers to see why." Into `out`. */
+void tjobs_done_text(const struct tjobs_done *d, char *out, size_t size);
 
 #endif

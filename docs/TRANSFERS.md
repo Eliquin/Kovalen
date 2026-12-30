@@ -221,8 +221,8 @@ file system and the FAT32 test disk.
   in the SDK with TR4): start a job, watch it, decide, pause, cancel.
   The same calls are bound for Lua, C# and Rust like kui's.
 - **Settings > Storage > Copying and moving** (TR4, TR6; section 16):
-  what a taken name does, and "Verify copies". "When all jobs are done:
-  notify" is left out on purpose (K821).
+  what a taken name does, "Verify copies", and "Notify me when all
+  transfers are done" (K821, below in section 16).
 
 ## 6. A home for people and AI (docs/AI.md 3.1)
 
@@ -659,9 +659,12 @@ sidebar, under the sections.
   Stop that ends as skipped.
 - **Undo**: takes back a Skip while the job hasn't ended (journal line
   `unskip ID`, files and links only).
-- **Last**: a waiting file goes after all the others. **In memory only**:
-  a restarted transferk forgets it (the journal keeps what was done, not
-  the person's order; K816).
+- **Last**: a waiting file goes after all the others. It is in the
+  job's journal (`later ID`, K816, 30 December 2026): a restarted
+  transferk (a crash, a new session) sends it to the end again and the
+  window shows it so. In a running job the record goes out with the
+  next item's; for a job that doesn't run it is written and synced
+  before the window hears "done".
 
 Folders have no buttons (their files do). The filter shows All, Left to
 do (not done) or Set aside. The buttons are refused ("still finding its
@@ -687,7 +690,8 @@ before stage 2's test this lost the Skip).
 
 **What the window reads.** `TX_FILES` (agents may read it) returns up to
 256 rows of the chosen filter from a row index (the window asks for the
-rows in sight), with how many pass each filter; transferk keeps a
+rows in sight), with how many pass each filter (`TX_FILTER_ITEM`, K931:
+one item by its number instead, `from` being the item); transferk keeps a
 compact mirror of every job's files (size, parent, name, state, the Last
 mark) for it. `TX_FILE_ACT` is the person's Stop, Skip, Last and Undo;
 agents are refused (rule "agents may only look", until TR6). Every
@@ -1009,12 +1013,15 @@ desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
 
 - **The action and the item worked on**: "Copying report.pdf", "Moving
   ...", "Moving to the Trash ...". The name is transferk's: the batch
-  library's `on_current` (batch.c `tell_current`) looks up the item
-  `tx_progress.current` names with `TX_FILES` (`TX_FILTER_LEFT`, the first
-  page; the record marked `current`) when it changes, at most four times
-  a second, on the worker's own connection. While transferk still lists
-  the items, or the item isn't on that page, the box says the first item
-  given "and the rest" - what the person picked, not a guess. Names are
+  library's `on_current` (batch.c `tb_current_name`) looks up the item
+  `tx_progress.current` names with `TX_FILES` when it changes, at most
+  four times a second, on the worker's own connection: by its number
+  (`TX_FILTER_ITEM`, one record, K931, 30 December 2026), so the name is
+  found whatever comes before it in the list (until then it read
+  `TX_FILTER_LEFT`'s first page, which more than 256 open folders or
+  files the person sent to the end could fill). While transferk still
+  lists the items, or can't name it, the box says the first item given
+  "and the rest" - what the person picked, not a guess. Names are
   outside text: the box shows them through `gfx_text_safe` (controls,
   direction and invisible characters become U+FFFD) and kui cuts a long
   line with "..."; the meaning tree has the whole line.
@@ -1026,7 +1033,8 @@ desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
   the next job starts.
 - **"3 of 12 items - 1.2 MB of 4.0 MB"** under it, and Cancel as before.
 - **A small Transfers button** right of the bar: the panel's Transfers
-  mark (kui 1.12 `KUI_MARK_TRANSFERS`), named and with the tooltip "Open
+  mark (kui 1.12 `KUI_MARK_TRANSFERS`; the panel itself draws it with
+  `kui_mark_draw` since K932, one drawing), named and with the tooltip "Open
   Transfers", reachable with Tab; it opens the Transfers window as the
   panel's item does. Person-only, as `WM_TRANSFER_SHOW` (14b, 7).
 - A Delete's box is titled "Moving to the Trash" (it said "Moving to the
@@ -1388,9 +1396,19 @@ Each fix but 5 has a test that fails without it (mutation-checked).
   desktop read each copy back and compare its BLAKE2b with the
   original's. The `transfer` command keeps its own `--verify`, so a
   script does the same on every machine.
-"When all jobs are done: nothing / notify" from section 5 is left out
-on purpose: the panel badge and the window already show it, and
-Kovalen has no notification centre yet (K821).
+- "Notify me when all transfers are done" (`[files] notify_done`, off
+  by default: section 2, decision 3, "nothing pops up while the person
+  is away"; K821, 30 December 2026, now that the desktop has its
+  notifications and the bell's list): the desktop, which already
+  watches every job's state for the panel (TX_WATCH_STATES), posts its
+  own notification once no job is active any more and one was, or ended,
+  since the last time none was: "3 transfers finished." or "2 finished,
+  1 failed. Open Transfers to see why." (transfer_jobs.c
+  `tjobs_all_done`, `tjobs_done_text`; a job whose last word was lost
+  and that a complete watch no longer lists counts as "ended"). A job
+  paused, waiting for the person or asking for a yes is still active:
+  the badge shows those. Do Not Disturb keeps it in the bell's list.
+  transferk ending clears the panel's list without a notification.
 
 **Tests.** Host: the service's agent rules (68 checks: grants, write
 rights, links on the destination and on a source, a prefix that isn't

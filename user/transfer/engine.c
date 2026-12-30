@@ -173,7 +173,7 @@ uint32_t te_item_now(const struct te_engine *e)
 
 int te_set_later(struct te_engine *e, uint32_t id)
 {
-    const struct tj_job *j = e->job;
+    struct tj_job *j = e->job;
     if (j == NULL || id >= j->count || j->items[id].state != TJ_WAITING ||
         j->items[id].kind == TJ_DIR)
         return -EINVAL;
@@ -186,6 +186,12 @@ int te_set_later(struct te_engine *e, uint32_t id)
         e->later = bigger;
         e->later_size = want;
     }
+    /* In the journal too (K816): a restarted transferk keeps the order
+     * the person chose. The record goes out with the next flush (at
+     * once when the job isn't running: transferk writes and syncs it). */
+    int err = tj_set_later(j, id);
+    if (err < 0)
+        return err;
     if (!e->later[id])
         e->later_count++;
     e->later[id] = 1;
@@ -803,6 +809,12 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
         }
     }
     free(owners);
+    /* Files the person sent to the end before (the journal's `later`,
+     * K816) go there again. */
+    for (uint32_t id = 0; err == 0 && id < job->count; id++)
+        if (job->items[id].later && job->items[id].state == TJ_WAITING &&
+            job->items[id].kind != TJ_DIR)
+            err = te_set_later(e, id);
     if (err == 0 && job->cut) {
         /* The last line was cut by a power cut: the journal is written
          * whole, so nothing is ever appended to half a line. */

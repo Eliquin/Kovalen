@@ -67,6 +67,10 @@
  *                                          was there before the job (TR5)
  *   undoes JOB                             this undo job undoes job JOB (TR5)
  *   undone JOB                             after `end`: job JOB undid this one
+ *   later ID                               the person sent this waiting file to
+ *                                          the end of the queue (the Transfers
+ *                                          window's Last, K816): it runs once
+ *                                          nothing else can, also after a restart
  *   left ID REASON ERROR                   an undo job left this item as it is
  *                                          (changed since, gone, its old name
  *                                          taken, an error): done, skipped, and
@@ -233,6 +237,8 @@ struct tj_item {
                                          * again where it goes back to, never
                                          * removed from where it is (TR5)   */
     bool     has_old;                   /* an `old` record names it          */
+    bool     later;                     /* the person sent it to the end of
+                                         * the queue (`later`, K816)        */
 };
 
 /* A replaced file's name in the Trash (`old`). */
@@ -335,6 +341,11 @@ int  tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name);
  * TJ_DONE_BY_YOU, not a folder) while the job hasn't ended: it waits
  * again. -EINVAL otherwise. */
 int  tj_unskip(struct tj_job *j, uint32_t id);
+/* The person's Last (K816): a waiting file (not a folder) of a job that
+ * hasn't ended goes to the end of the queue; recorded once (a file sent
+ * again is 0, no record). -EINVAL otherwise. The engine (te_set_later)
+ * calls it; te_open sends every such file to the end again. */
+int  tj_set_later(struct tj_job *j, uint32_t id);
 int  tj_set_end(struct tj_job *j, enum tj_end end);
 /* A file's checksum (TR5): once per item, a file only. */
 int  tj_set_sum(struct tj_job *j, uint32_t id, const uint8_t sum[TJ_SUM_SIZE]);
