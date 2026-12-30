@@ -19,7 +19,8 @@
  * What it finds is written into lock-free slots and logged by the
  * watchdog thread when it runs (a "Watchdog:" line, an event of kind
  * LOCKUP); if nothing runs any more, a RELEASE kernel resets the machine
- * (acpi_reset, the FADT's reset register) after HPET_NMI_RESET_S seconds
+ * (platform_reset_now: the FADT's reset register, then the keyboard
+ * controller, port 0xCF9 and a triple fault - K1052) after HPET_NMI_RESET_S seconds
  * of it, after printing one line on the serial port; a development kernel
  * only keeps the findings (the machine stays as it is, to be looked at).
  *
@@ -51,6 +52,7 @@
 #include "drivers/sensors/hpet_nmi.h"
 #include "drivers/sensors/watchdog.h"
 #include "drivers/acpi.h"
+#include "drivers/platform_reset.h"
 #include "drivers/pci_msi.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/iommu/iommu_ir.h"
@@ -240,7 +242,10 @@ static void reset_now(enum hpet_nmi_found found, uint32_t cpu, uint64_t seconds)
     (void)cpu;
     for (const char *p = line; *p != '\0'; p++)
         serial_putc(*p);
-    acpi_reset();
+    /* Every way a PC offers, not only the FADT's register - on firmware
+     * without one, that alone did nothing and the machine stayed stuck
+     * (K1052). NMI-safe: platform_reset.c takes no lock. */
+    platform_reset_now();
 }
 
 bool hpet_nmi_handle(uint64_t rip)

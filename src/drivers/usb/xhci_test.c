@@ -665,6 +665,85 @@ KTEST(xhci_controller_error_resets_it_keeping_every_page)
     KCHECK_EQ(after.buffers, before.buffers);
 }
 
+/* A command on a thread of its own (the IOMMU stop's test). */
+struct waiting_command {
+    struct xhci *x;
+    uint32_t code;
+    uint64_t ended_ms;
+};
+
+static int waiting_command_main(void *argument)
+{
+    struct waiting_command *w = argument;
+    w->code = xhci_test_fake_command(w->x, T_NOOP_CMD);
+    w->ended_ms = timer_uptime_ms();
+    return 0;
+}
+
+/*
+ * K1050: a command waits on a controller that does not answer (limit
+ * 20 s) when the IOMMU stops it. The wait ends within a second, and the
+ * controller's thread gives it up at its next turn - its disk forgotten
+ * (read as unplugged), no reset tried, nothing sent any more.
+ */
+KTEST(xhci_stopped_by_the_iommu_ends_its_waits_and_is_given_up)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    struct fake_xhci f;
+    memset(&f, 0, sizeof f);
+    f.regs = fake_controller(0);
+    KCHECK(f.regs != NULL);
+    f.thread = f.regs != NULL ? thread_create("fake xhci", fake_xhci_main, &f) : NULL;
+    KCHECK(f.thread != NULL);
+    struct xhci *x = f.thread != NULL ? xhci_test_fake_running(f.regs, FAKE_SIZE, 20000) : NULL;
+    KCHECK(x != NULL);
+    if (x == NULL) {
+        fake_xhci_stop(&f, NULL);
+        return;
+    }
+    int device = xhci_test_fake_device(x, false);
+    f.swallow_type = T_NOOP_CMD;
+    f.swallow_count = 1;
+    uint32_t seen = f.seen[T_NOOP_CMD];
+    struct waiting_command w = { .x = x, .code = 0 };
+    struct thread *t = thread_create("xhci waiting command", waiting_command_main, &w);
+    /* Every outcome is taken first and checked after the controller and
+     * its fake are stopped: a failed check returns at once, and must not
+     * leave the fake's thread running on this frame. */
+    bool waiting = false;
+    uint64_t took = UINT64_MAX;
+    if (t != NULL) {
+        uint64_t deadline = timer_uptime_ms() + 2000;
+        while (f.seen[T_NOOP_CMD] == seen && timer_uptime_ms() < deadline)
+            thread_sleep_ms(5);
+        waiting = f.seen[T_NOOP_CMD] > seen;
+        thread_sleep_ms(100);
+        uint64_t stopped = timer_uptime_ms();
+        xhci_test_fake_iommu_stop(x);
+        thread_join(t);
+        took = w.ended_ms - stopped;
+    }
+    struct xhci_fake_status failed, given_up;
+    xhci_test_fake_status(x, &failed);
+    xhci_test_fake_turn(x);
+    xhci_test_fake_status(x, &given_up);
+    uint32_t after_stop = xhci_test_fake_command(x, T_NOOP_CMD);
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(device, 0);
+    KCHECK(t != NULL);
+    KCHECK(waiting);                                    /* it was waiting */
+    KCHECK_EQ(w.code, 0x100u);                          /* no answer      */
+    KCHECK(took < 1000);                                /* not 20 s       */
+    KCHECK(failed.failed);
+    KCHECK(given_up.gone);
+    KCHECK(!given_up.device);                           /* forgotten      */
+    KCHECK_EQ(given_up.resets, 0u);                     /* never reset    */
+    KCHECK_EQ(after_stop, 0x101u);                      /* nothing sent   */
+    KCHECK_EQ(after.buffers, before.buffers);
+}
+
 KTEST(xhci_keyboard_report_errors_are_recovered_then_given_up)
 {
     struct fake_xhci f;

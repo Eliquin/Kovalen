@@ -441,14 +441,52 @@ bool iwl_txq_in_flight(const struct iwl_txq *q, unsigned idx)
     return ((idx - q->read) & wrap) < ((q->write - q->read) & wrap);
 }
 
-void iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn)
+/* (iwl.h.) The firmware's ssn is a slot index (mod `slots`); in use are
+ * at most slots - 2, so its distance from `read` is unique, and it must
+ * be at most what is in use - `ssn == write`: all done. Behind `read` it
+ * is stale if that slot was given back and not reused since: at most
+ * `freed` back, and never into the slots past `write` still free. */
+enum iwl_reclaim iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms)
 {
     unsigned mask = q->slots - 1;
-    for (unsigned n = 0; n < IWL_TFD_QUEUE_MAX && q->read != q->write; n++) {
-        if ((q->read & mask) == (ssn & mask))
-            break;
-        q->read = (q->read + 1) & (IWL_TFD_QUEUE_MAX - 1);
+    unsigned distance = ((ssn & mask) - (q->read & mask)) & mask;
+    unsigned in_use = txq_in_use(q);
+    if (distance > in_use) {
+        unsigned behind = q->slots - distance;          /* 1 .. slots - in_use - 1 */
+        unsigned given_back = q->slots - 1 - in_use;    /* slots not in [read, write] */
+        if (q->freed < given_back)
+            given_back = q->freed;
+        return behind <= given_back ? IWL_RECLAIM_STALE : IWL_RECLAIM_BAD;
     }
+    if (distance > 0) {
+        q->read = (q->read + distance) & (IWL_TFD_QUEUE_MAX - 1);
+        q->freed = q->freed + distance > q->slots ? q->slots : q->freed + distance;
+        q->progress_ms = now_ms;
+    }
+    return IWL_RECLAIM_DONE;
+}
+
+bool iwl_tx_watchdog(struct iwl *d, uint64_t now_ms)
+{
+    if (d->dead || !d->alive)
+        return false;
+    struct iwl_txq *queues[2] = { &d->mgmtq, &d->dataq };
+    for (unsigned i = 0; i < 2; i++) {
+        struct iwl_txq *q = queues[i];
+        if (!q->used || q->read == q->write || now_ms < q->progress_ms ||
+            now_ms - q->progress_ms < IWL_TX_STALL_MS)
+            continue;
+        /* Linux's iwl_txq_stuck_timer does the same after its wd_timeout
+         * (2.5 s): no TX response, no crash, a queue that never drains. */
+        char what[112];
+        ksnprintf(what, sizeof what, "TX queue %u made no progress for %lu ms with %u frame(s) "
+                  "waiting (the firmware stopped answering)", q->id,
+                  (unsigned long)(now_ms - q->progress_ms), txq_in_use(q));
+        d->tx_stalls++;
+        iwl_trans_firmware_fault(d, what);
+        return true;
+    }
+    return false;
 }
 
 /*
@@ -489,6 +527,8 @@ static int txq_push(struct iwl *d, struct iwl_txq *q, const phys_addr_t *addr,
     iwl_build_tfd(tfd, addr, len, n);
     if (byte_count > 0)
         le16_put((uint8_t *)q->bc.virt + 2 * idx, iwl_bc_entry(byte_count, n));
+    if (q->read == q->write)
+        q->progress_ms = timer_uptime_ms();     /* the oldest waiting frame (K1058) */
     q->write = (q->write + 1) & (IWL_TFD_QUEUE_MAX - 1);
     iwl_write32(d, HBUS_TARG_WRPTR, q->write | (q->id << 16));
     return 0;
@@ -715,6 +755,8 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
         iwl_rx_poll(d);
         if (d->got_answer)
             break;
+        if (__atomic_load_n(&d->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+            d->dead = true;             /* stopped by the IOMMU: no answer comes */
         if (d->dead) {
             d->waiting = false;
             return -EIO;                /* the RX queue showed a firmware error */
@@ -761,6 +803,8 @@ int iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms
         iwl_rx_poll(d);
         if (d->got_notif)
             return 0;
+        if (__atomic_load_n(&d->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+            d->dead = true;             /* stopped by the IOMMU: none comes */
         if (d->dead) {
             d->wait_notif = 0;
             return -EIO;

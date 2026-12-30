@@ -11,6 +11,9 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "lib/kprintf.h"
 
 #define SCRATCH_MAGIC  "KOVALEN-SCRATCH-DISK"
 #define BIG_COUNT      300                  /* 150 KiB: more than one DMA buffer */
@@ -216,4 +219,263 @@ KTEST(ahci_identify_is_read_with_every_field_checked)
     id[106] = 0x4000 | 1u << 12;
     KCHECK_EQ(ahci_parse_identify(id, &out), -ENODEV);
     kfree(id);
+}
+
+/* ---- a disk that is gone (K1051) and a stopped controller (K1050) ------- */
+
+/* The port's registers (ahci.c's offsets). */
+#define P_IS    0x10
+#define P_CMD   0x18
+#define P_TFD   0x20
+#define P_SSTS  0x28
+#define P_CI    0x38
+
+/* A thread playing one port of a controller over 0x80 bytes of RAM: the
+ * engines run when told (CR follows ST, FR follows FRE; started, as
+ * setup leaves a port), the link is up while `present`, and a command
+ * (PxCI bit 0) is finished at once while `answers`. The port and its
+ * registers are static, not the test's: a test that fails a check
+ * returns at once, and the thread it leaves behind (stopped by the next
+ * fake_port_start) must touch nothing freed. */
+struct fake_port {
+    volatile uint8_t *regs;
+    struct thread *thread;
+    volatile bool stop, present, answers;
+    volatile uint32_t commands;
+};
+
+static uint32_t fp_reg(struct fake_port *f, uint32_t at)
+{
+    return *(volatile uint32_t *)(f->regs + at);
+}
+
+static void fp_set(struct fake_port *f, uint32_t at, uint32_t value)
+{
+    *(volatile uint32_t *)(f->regs + at) = value;
+}
+
+static int fake_port_main(void *argument)
+{
+    struct fake_port *f = argument;
+    bool seen = false;
+    while (!f->stop) {
+        uint32_t cmd = fp_reg(f, P_CMD);
+        cmd = (cmd & 1) ? cmd | (1u << 15) : cmd & ~(1u << 15);     /* CR = ST  */
+        cmd = (cmd & (1u << 4)) ? cmd | (1u << 14) : cmd & ~(1u << 14);  /* FR = FRE */
+        fp_set(f, P_CMD, cmd);
+        if (!(cmd & 1)) {
+            fp_set(f, P_CI, 0);                     /* ST off clears PxCI */
+            seen = false;
+        }
+        fp_set(f, P_SSTS, f->present ? 0x113u : 0u);
+        if (f->present)
+            fp_set(f, P_TFD, 0x50);                 /* ready, no error */
+        bool issued = (fp_reg(f, P_CI) & 1) != 0;
+        if (issued && !seen)
+            f->commands++;
+        seen = issued;
+        if (issued && f->present && f->answers) {
+            fp_set(f, P_CI, 0);
+            seen = false;
+        }
+        thread_sleep_ms(1);
+    }
+    return 0;
+}
+
+static struct fake_port the_port;
+static uint8_t the_port_regs[0x80] __attribute__((aligned(16)));
+
+static void fake_port_stop(struct fake_port *f)
+{
+    if (f->thread != NULL) {
+        f->stop = true;
+        thread_join(f->thread);
+        f->thread = NULL;
+    }
+}
+
+static struct fake_port *fake_port_start(void)
+{
+    struct fake_port *f = &the_port;
+    fake_port_stop(f);                      /* one a failed test left */
+    memset(f, 0, sizeof *f);
+    memset(the_port_regs, 0, sizeof the_port_regs);
+    f->present = f->answers = true;
+    f->regs = the_port_regs;
+    fp_set(f, P_CMD, 1u | 1u << 4 | 1u << 14 | 1u << 15);   /* ST FRE FR CR */
+    fp_set(f, P_SSTS, 0x113);
+    fp_set(f, P_TFD, 0x50);
+    f->thread = thread_create("fake ahci port", fake_port_main, f);
+    return f->thread != NULL ? f : NULL;
+}
+
+struct waiting_read {
+    struct block_device *dev;
+    int result;
+    uint64_t ended_ms;
+};
+
+static int waiting_read_main(void *argument)
+{
+    struct waiting_read *r = argument;
+    uint8_t sector[SECTOR_SIZE];
+    r->result = r->dev->ops->read(r->dev, 0, 1, sector);
+    r->ended_ms = timer_uptime_ms();
+    return 0;
+}
+
+/*
+ * A read waits on a disk that stops answering, and then its link goes
+ * (pulled from the bay). The read fails within a few seconds - before
+ * K1051 it waited 10 s, reset the port and waited 10 s again - the disk
+ * is marked gone and detached, every later command is refused at once
+ * without reaching the port, and shutdown skips its flush and standby.
+ */
+KTEST(ahci_gone_disk_fails_fast_and_is_skipped_at_shutdown)
+{
+    struct fake_port *f = fake_port_start();
+    KCHECK(f != NULL);
+    struct block_device *dev = ahci_test_fake_disk(f->regs);
+    if (dev == NULL)
+        fake_port_stop(f);
+    KCHECK(dev != NULL);
+    uint8_t sector[SECTOR_SIZE];
+    KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), 0);
+    KCHECK(!ahci_test_fake_gone(dev));
+
+    f->answers = false;
+    struct waiting_read reader = { .dev = dev, .result = 1 };
+    struct thread *t = thread_create("ahci waiting read", waiting_read_main, &reader);
+    KCHECK(t != NULL);
+    if (t != NULL) {
+        uint64_t deadline = timer_uptime_ms() + 2000;
+        while (f->commands < 2 && timer_uptime_ms() < deadline)
+            thread_sleep_ms(5);
+        uint32_t waiting = f->commands;                 /* 2: it is waiting */
+        thread_sleep_ms(100);
+        uint64_t pulled = timer_uptime_ms();
+        f->present = false;
+        thread_join(t);                 /* (before any check can return) */
+        KCHECK_EQ(waiting, 2u);
+        KCHECK_EQ(reader.result, -EIO);
+        kprintf("    the read ended %lu ms after the disk went\n",
+                (unsigned long)(reader.ended_ms - pulled));
+        KCHECK(reader.ended_ms - pulled < 4000);        /* not 10 s + 10 s */
+    }
+    KCHECK(ahci_test_fake_gone(dev));
+    KCHECK(dev->detached);
+
+    /* From now on: refused at once, nothing sent. */
+    uint32_t sent = f->commands;
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), -EIO);
+    KCHECK_EQ(dev->ops->write(dev, 0, 1, sector), -EIO);
+    KCHECK_EQ(dev->ops->flush(dev), -EIO);
+    KCHECK_EQ(dev->ops->shutdown(dev), -EIO);           /* keeps the lock */
+    KCHECK(timer_uptime_ms() - start < 100);
+    KCHECK_EQ(f->commands, sent);
+    fake_port_stop(f);
+    ahci_test_fake_free(dev);
+}
+
+/* A disk that is not there when a command comes: refused after one
+ * COMRESET (1 s for the link to come back), never sent. */
+KTEST(ahci_disk_without_a_link_is_gone_before_a_command)
+{
+    struct fake_port *f = fake_port_start();
+    KCHECK(f != NULL);
+    struct block_device *dev = ahci_test_fake_disk(f->regs);
+    if (dev == NULL)
+        fake_port_stop(f);
+    KCHECK(dev != NULL);
+    f->present = false;
+    thread_sleep_ms(20);
+    uint8_t sector[SECTOR_SIZE];
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), -EIO);
+    KCHECK(timer_uptime_ms() - start < 2500);
+    KCHECK_EQ(f->commands, 0u);
+    KCHECK(ahci_test_fake_gone(dev));
+    fake_port_stop(f);
+    ahci_test_fake_free(dev);
+}
+
+/* The IOMMU stops the controller while a read waits (K1050): the read
+ * ends within a second, not at its 10 s limit, and the disk is gone. */
+KTEST(ahci_stopped_by_the_iommu_ends_its_waits_at_once)
+{
+    struct fake_port *f = fake_port_start();
+    KCHECK(f != NULL);
+    struct block_device *dev = ahci_test_fake_disk(f->regs);
+    if (dev == NULL)
+        fake_port_stop(f);
+    KCHECK(dev != NULL);
+    f->answers = false;
+    struct waiting_read reader = { .dev = dev, .result = 1 };
+    struct thread *t = thread_create("ahci waiting read", waiting_read_main, &reader);
+    KCHECK(t != NULL);
+    if (t != NULL) {
+        uint64_t deadline = timer_uptime_ms() + 2000;
+        while (f->commands < 1 && timer_uptime_ms() < deadline)
+            thread_sleep_ms(5);
+        uint32_t waiting = f->commands;                 /* 1: it is waiting */
+        thread_sleep_ms(100);
+        uint64_t stopped = timer_uptime_ms();
+        ahci_test_fake_iommu_stop(dev);
+        thread_join(t);                 /* (before any check can return) */
+        KCHECK_EQ(waiting, 1u);
+        KCHECK_EQ(reader.result, -EIO);
+        KCHECK(reader.ended_ms - stopped < 1000);
+    }
+    KCHECK(ahci_test_fake_gone(dev));
+    uint8_t sector[SECTOR_SIZE];
+    uint32_t sent = f->commands;
+    KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), -EIO);
+    KCHECK_EQ(f->commands, sent);
+    fake_port_stop(f);
+    ahci_test_fake_free(dev);
+}
+
+/* Fresh review of K1051: a link that drops during the probe's IDENTIFY,
+ * before the port was ever a disk, is a quiet "no disk" - the port is
+ * gone, but port_gone reports nothing (no [FAILED] line, no driver-list
+ * failure for a disk the system never had), and the reason setup_port
+ * logs is set (before, identity.why, never filled on that path). A
+ * registered disk that goes is still reported. */
+KTEST(ahci_link_lost_during_the_probe_is_a_quiet_no_disk)
+{
+    struct fake_port *f = fake_port_start();
+    KCHECK(f != NULL);
+    struct block_device *dev = ahci_test_fake_disk(f->regs);
+    if (dev == NULL)
+        fake_port_stop(f);
+    KCHECK(dev != NULL);
+    f->present = false;
+    thread_sleep_ms(20);
+    const char *why = NULL;
+    KCHECK_EQ(ahci_test_fake_probe_identify(dev, &why), -ENODEV);
+    KCHECK(why != NULL);
+    if (why != NULL)
+        KCHECK(strcmp(why, "no link to the disk during IDENTIFY") == 0);
+    KCHECK(ahci_test_fake_gone(dev));
+    KCHECK(!ahci_test_fake_gone_reported(dev));
+    fake_port_stop(f);
+    ahci_test_fake_free(dev);
+
+    /* The same on a registered disk: reported. */
+    f = fake_port_start();
+    KCHECK(f != NULL);
+    dev = ahci_test_fake_disk(f->regs);
+    if (dev == NULL)
+        fake_port_stop(f);
+    KCHECK(dev != NULL);
+    f->present = false;
+    thread_sleep_ms(20);
+    uint8_t sector[SECTOR_SIZE];
+    KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), -EIO);
+    KCHECK(ahci_test_fake_gone(dev));
+    KCHECK(ahci_test_fake_gone_reported(dev));
+    fake_port_stop(f);
+    ahci_test_fake_free(dev);
 }

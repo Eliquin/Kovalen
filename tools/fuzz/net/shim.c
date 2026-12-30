@@ -219,6 +219,7 @@ struct cred cred_begin_system_work(void) { return cred_set_current(CRED_ROOT); }
 void cred_end_system_work(struct cred saved) { current_cred = saved; }
 uint32_t account_session_uid(void) { return 1000; }
 struct process *process_current(void) { return NULL; }
+bool session_is_login_screen(int64_t pid) { (void)pid; return false; }
 int64_t process_pid(const struct process *p) { (void)p; return 0; }
 void process_count_io(unsigned kind, int64_t bytes) { (void)kind; (void)bytes; }
 

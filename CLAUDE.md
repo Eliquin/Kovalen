@@ -586,6 +586,25 @@ In short:
   K664, K667, K438, K474, K392, K345 closed; K527 traced to the boot log.
   Kovalen-apps needs a rebuild (ABI minor 4). Open: K1041, K1045-K1047,
   K817, K799, K548, K702.
+- **Helium-852** (30 December 2026, merged to `Development` from
+  wip/audit-drv): audits 10-12 (`src/drivers`, `src/net`, `src/input`), eight
+  fresh reviews over the owner's full audit request; 2 high and 17 medium
+  findings fixed with tests (K1049-K1068; the high ones: the NVMe health
+  query against the NMI watchdog, ACPICA's own locks cut at 30 s), a fresh
+  review of the fixes (8 more fixed, 1 wrong in part), K1069-K1075 written
+  down; the Files empty-folder right-click (K1077), the battery graph's
+  0-to-peak scale (K380), the owner's Wi-Fi rule (5 tries, 3 minutes apart,
+  then disconnect); app interface v1.5 (PROCESS_SPAWN_BACKGROUND is bit 9:
+  the v1-era probe checks bit 8). Legion results recorded (K102, K391, K258,
+  K196, K83, K697, K184, K185 closed). Tests: full `make test` - plain
+  kernel 1967/1969 on 984d4d2-era code (the two spawn-flag failures, fixed,
+  8/8 on 1 and 4 CPUs), then every later part on 68586aa/c2b30bb: IOMMU
+  787/787, host checks, Secure Boot, boot policy 19/19, boot stages 14/14,
+  recovery, boot menu, GPT stick, secure screen, hw faults, service kill,
+  scrollback, battery, Rust and C# checks, no-AML 338/338, C# 20/20, early
+  fault (owner's rule: rerun what failed or didn't run). Not on the Legion
+  yet. Kovalen-apps needs a rebuild (ABI minor 5). Open: K1069-K1079; the
+  Wi-Fi first retry is after 1 s (owner may want all five 3 minutes apart).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

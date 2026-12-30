@@ -52,9 +52,12 @@ static struct netdev pin_dev = {
 static const uint8_t real_mac[ETH_ALEN] = { 0x02, 0, 0, 0x11, 0x11, 0x11 };
 static const uint8_t fake_mac[ETH_ALEN] = { 0x02, 0, 0, 0x66, 0x66, 0x66 };
 
-/* An ARP reply to `dev` from `mac` saying it has `sender`. */
+/* An ARP reply to `dev` from `mac` saying it has `sender` - to a question
+ * of ours (K1063: only such a reply makes a new entry; a pin's rules come
+ * before that and are what these tests are about). */
 static void reply_on(struct netdev *dev, const uint8_t *mac, uint32_t sender)
 {
+    net_test_arp_ask(dev, sender);
     uint8_t arp[28];
     put_be16(arp, 1);
     put_be16(arp + 2, ETHERTYPE_IPV4);

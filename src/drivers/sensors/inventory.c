@@ -174,7 +174,7 @@ void inventory_usb(struct hwinfo_usb *out)
 
 int inventory_nvme(uint32_t index, struct hwinfo_nvme *out)
 {
-    return nvme_describe(index, out);
+    return nvme_describe(index, out, NVME_DESCRIBE_WAIT_MS);
 }
 
 /* ----------------------------------------------------------- interrupts -- */

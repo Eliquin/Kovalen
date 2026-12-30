@@ -175,6 +175,11 @@ struct iwl_txq {
     unsigned    id;             /* the firmware's queue number             */
     unsigned    slots;          /* a power of two                          */
     unsigned    write, read;    /* 0..255, wrapping at IWL_TFD_QUEUE_MAX   */
+    uint64_t    progress_ms;    /* uptime when the oldest waiting frame went
+                                 * in or the queue last moved on (K1058)   */
+    unsigned    freed;          /* slots just behind `read` the firmware is
+                                 * done with, at most `slots`: a late ssn
+                                 * there is stale, not an error (K1058)    */
     struct iwl_dma tfds;        /* slots * 256 bytes                       */
     struct iwl_dma bc;          /* byte count table (data queues)          */
     struct iwl_dma buffers;     /* slots * IWL_SLOT_BUFFER                 */
@@ -269,6 +274,11 @@ struct iwl {
     bool        alive;
     bool        dead;           /* a firmware error: needs a restart     */
     bool        fw_error;       /* ... asked for; done on the next poll  */
+    /* 0, or the enum iommu_stop_reason the IOMMU stopped the card's DMA
+     * for (atomic; iwl_iommu_stopped, K1050): given up for this boot, no
+     * restart, no start. */
+    int         iommu_stop;
+    bool        iommu_stop_seen;    /* op_poll told the station layer    */
     struct iwl_restart_log restarts;
     unsigned    restarts_total; /* since boot, for the log               */
     uint32_t    lmac_error_table, umac_error_table;
@@ -304,6 +314,8 @@ struct iwl {
 
     /* counters for the log */
     uint64_t    rx_frames, tx_frames, tx_failed;
+    unsigned    tx_stalls;      /* restarts asked by the TX watchdog     */
+    unsigned    tx_stale_acks;  /* late TX responses/flushes ignored     */
 
     struct wifi_hw hw;
 };
@@ -358,7 +370,29 @@ int      iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
 int      iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms);
 /* Look at the RX queue and hand everything that arrived to iwl_rx_packet. */
 void     iwl_rx_poll(struct iwl *d);
-void     iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn);
+/* The firmware is done with the frames before index `ssn` (a TX response,
+ * a flush's answer): `read` moves up to it, and the queue's progress time
+ * to `now_ms` if it moved (IWL_RECLAIM_DONE). Only an ssn in [read, write]
+ * is believed (K1058b) - before, `read` ran up to `write`, handing out
+ * slots the card might still be fetching. An ssn just behind `read`, in
+ * slots already given back (`freed`), is a late answer - a TX response
+ * that comes after a flush's answer already moved `read` on - and is
+ * IWL_RECLAIM_STALE: nothing changes, the caller counts it (Linux's
+ * iwl_txq_reclaim only logs, too). Anything else names a slot never sent
+ * (beyond `write`): IWL_RECLAIM_BAD, a firmware error for the caller.
+ * Slot numbers are mod `slots`, so once a queue has gone round, every
+ * slot outside [read, write] is a given-back one and reads as stale; a
+ * firmware that really lost its place then stops making progress and the
+ * TX watchdog below restarts it. */
+enum iwl_reclaim { IWL_RECLAIM_DONE, IWL_RECLAIM_STALE, IWL_RECLAIM_BAD };
+enum iwl_reclaim iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms);
+/* The stalled-TX watchdog (K1058), on the wifi thread's poll: a data
+ * queue with frames waiting that has not moved on for IWL_TX_STALL_MS is
+ * a firmware that stopped answering without crashing - it is marked for
+ * a restart (iwl_trans_firmware_fault, so the restart limits apply), and
+ * the reason logged. True if it did. */
+#define IWL_TX_STALL_MS 2500u
+bool     iwl_tx_watchdog(struct iwl *d, uint64_t now_ms);
 int      iwl_txq_alloc(struct iwl *d, struct iwl_txq *q, unsigned slots, const char *what);
 void     iwl_txq_free(struct iwl *d, struct iwl_txq *q);
 int      iwl_tx_frame(struct iwl *d, struct iwl_txq *q, const uint8_t *frame, size_t length,
@@ -488,6 +522,9 @@ void     iwl_restart_log_clear(struct iwl_restart_log *log);
 /* Forget everything the firmware knew (MAC, link, PHY, station, scan,
  * waits): after a stop the new firmware knows none of it. */
 void     iwl_forget_contexts(struct iwl *d);
+/* Tests (iwl_pcie.c, K1050): a card on RAM "registers" whose DMA the
+ * IOMMU stopped is not started again (NULL, or what went wrong). */
+const char *iwl_test_iommu_stop(volatile uint8_t *regs);
 /* Tests (iwl_pcie.c): the firmware load on RAM "registers". */
 const char *iwl_test_boot(volatile uint8_t *regs, const struct iwl_fw *fw, size_t *pages_used,
                           bool *ctxt_ok);

@@ -18,7 +18,9 @@
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/kheap.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
@@ -27,6 +29,7 @@
 
 const char *rtl8168_family_name(uint32_t xid);
 uint32_t rtl8168_link_speed(uint8_t phy_status);
+uint32_t rtl8168_dma_flags(uint32_t xid, bool pcie);
 
 static uint64_t free_pages(void)
 {
@@ -71,6 +74,21 @@ KTEST(nic_drivers_give_up_on_cards_that_dont_answer)
     kfree(regs);
 }
 
+/* K1050: a card whose DMA the IOMMU stopped is given up at its next poll
+ * - link down, sends refused - instead of waiting for its send watchdog
+ * (2 s) and restarting it in vain. */
+KTEST(nic_drivers_give_up_a_card_the_iommu_stopped)
+{
+    const char *problem = e1000_test_iommu_stop();
+    if (problem != NULL)
+        kprintf("    e1000: %s\n", problem);
+    KCHECK(problem == NULL);
+    problem = rtl8168_test_iommu_stop();
+    if (problem != NULL)
+        kprintf("    rtl8168: %s\n", problem);
+    KCHECK(problem == NULL);
+}
+
 KTEST(rtl8168_knows_its_chip_versions)
 {
     /* The XID: bits 20-31 of TxConfig, as read by rtl_start(). */
@@ -81,6 +99,21 @@ KTEST(rtl8168_knows_its_chip_versions)
     KCHECK_STR_EQ(rtl8168_family_name(0x380), "RTL8168B/8111B");
     KCHECK_STR_EQ(rtl8168_family_name(0x000), "RTL8169");
     KCHECK(rtl8168_family_name(0x7cf) == NULL);     /* unknown: newer */
+    /* K1057: memory above 4 GiB only for a PCI Express chip of a family
+     * that does 64-bit DMA (Linux's r8169: RTL_GIGA_MAC_VER_18, the
+     * 8168C, and later); the RTL8169s, the 8168B, the PCI ids and
+     * unknown versions get 32-bit memory. */
+    KCHECK_EQ(rtl8168_dma_flags(0x541, true), 0);               /* 8168H, the usual */
+    KCHECK_EQ(rtl8168_dma_flags(0x2c8, true), 0);               /* 8168E-VL */
+    KCHECK_EQ(rtl8168_dma_flags(0x280, true), 0);               /* 8168D */
+    KCHECK_EQ(rtl8168_dma_flags(0x3c0, true), 0);               /* 8168C */
+    KCHECK_EQ(rtl8168_dma_flags(0x380, true), DMA_32BIT);       /* 8168B */
+    KCHECK_EQ(rtl8168_dma_flags(0x300, true), DMA_32BIT);       /* 8168B */
+    KCHECK_EQ(rtl8168_dma_flags(0x000, true), DMA_32BIT);       /* RTL8169 */
+    KCHECK_EQ(rtl8168_dma_flags(0x008, false), DMA_32BIT);      /* 8169S/8110S */
+    KCHECK_EQ(rtl8168_dma_flags(0x980, false), DMA_32BIT);      /* 8169SC */
+    KCHECK_EQ(rtl8168_dma_flags(0x541, false), DMA_32BIT);      /* a PCI id: 32 */
+    KCHECK_EQ(rtl8168_dma_flags(0x7cf, true), DMA_32BIT);       /* unknown */
     /* PHYstatus: link, full duplex, 10 / 100 / 1000. */
     KCHECK_EQ(rtl8168_link_speed(0x00), 0);
     KCHECK_EQ(rtl8168_link_speed(0x10), 0);         /* speed bits without a link */

@@ -282,8 +282,9 @@ long terminal_read(struct terminal *t, char *out, size_t max, bool interruptible
     return terminal_read_until(t, out, max, interruptible, WAIT_FOREVER);
 }
 
-long terminal_read_until(struct terminal *t, char *out, size_t max, bool interruptible,
-                         uint64_t deadline)
+/* terminal_read_until, and with `gated` terminal_read_gated (terminal.h). */
+static long read_common(struct terminal *t, char *out, size_t max, bool interruptible,
+                        uint64_t deadline, bool gated, uint64_t gate)
 {
     sched_assert_may_block();
     if (max == 0)
@@ -291,7 +292,15 @@ long terminal_read_until(struct terminal *t, char *out, size_t max, bool interru
     uint64_t flags = spin_lock_irqsave(&t->lock);
     long result = 0;
     bool timed_out = false;
-    while (in_used(t) == 0) {
+    for (;;) {
+        /* Before the bytes and after every wake-up: a reader that is no
+         * longer the terminal's foreground takes nothing (K1066). */
+        if (gated && t->foreground_generation != gate) {
+            result = -ESTALE;
+            break;
+        }
+        if (in_used(t) != 0)
+            break;
         if (t->hung_up) {
             result = -EPIPE;
             break;
@@ -318,6 +327,18 @@ long terminal_read_until(struct terminal *t, char *out, size_t max, bool interru
     }
     spin_unlock_irqrestore(&t->lock, flags);
     return result;
+}
+
+long terminal_read_until(struct terminal *t, char *out, size_t max, bool interruptible,
+                         uint64_t deadline)
+{
+    return read_common(t, out, max, interruptible, deadline, false, 0);
+}
+
+long terminal_read_gated(struct terminal *t, char *out, size_t max, uint64_t deadline,
+                         uint64_t gate)
+{
+    return read_common(t, out, max, true, deadline, true, gate);
 }
 
 /* Lock held. Whole or nothing, so a reader never sees half a sequence. */
@@ -380,8 +401,25 @@ void terminal_hand_foreground(struct terminal *t, int64_t pid, int64_t by)
 {
     uint64_t flags = spin_lock_irqsave(&t->lock);
     handover_give(&t->handed, &t->foreground, pid, by);
-    t->foreground_generation++;
+    __atomic_store_n(&t->foreground_generation, t->foreground_generation + 1,
+                     __ATOMIC_RELEASE);
     wait_queue_wake_all(&t->foreground_waiters);
+    wait_queue_wake_all(&t->readers);   /* K1066: each looks again */
+    spin_unlock_irqrestore(&t->lock, flags);
+}
+
+uint64_t terminal_gate_generation(struct terminal *t)
+{
+    return __atomic_load_n(&t->foreground_generation, __ATOMIC_ACQUIRE);
+}
+
+void terminal_gate_changed(struct terminal *t)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    __atomic_store_n(&t->foreground_generation, t->foreground_generation + 1,
+                     __ATOMIC_RELEASE);
+    wait_queue_wake_all(&t->foreground_waiters);
+    wait_queue_wake_all(&t->readers);
     spin_unlock_irqrestore(&t->lock, flags);
 }
 
@@ -401,13 +439,15 @@ void terminal_process_ended(struct terminal *t, int64_t pid)
     /* The keyboard goes back to the program that handed it over (kosh,
      * waiting for this one), before it hears of the end. */
     if (handover_ended(&t->handed, &t->foreground, pid) != 0) {
-        t->foreground_generation++;
+        __atomic_store_n(&t->foreground_generation, t->foreground_generation + 1,
+                     __ATOMIC_RELEASE);
         wait_queue_wake_all(&t->foreground_waiters);
+        wait_queue_wake_all(&t->readers);   /* K1066 */
     }
     spin_unlock_irqrestore(&t->lock, flags);
 }
 
-int terminal_wait_for_foreground(struct terminal *t, struct process *p)
+int terminal_wait_for_foreground(struct terminal *t, struct process *p, uint64_t *gate)
 {
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&t->lock);
@@ -419,9 +459,15 @@ int terminal_wait_for_foreground(struct terminal *t, struct process *p)
         uint64_t generation = t->foreground_generation;
         spin_unlock_irqrestore(&t->lock, flags);
 
-        /* Asked outside our lock: process.c takes its own. */
-        if (foreground != 0 && process_descends_from(p, foreground))
+        /* Asked outside our lock: process.c takes its own. A background
+         * job of this terminal and what it starts are not in front, though
+         * the shell that started them is (K1066). The generation goes
+         * with the answer: a change after it is seen by the read. */
+        if (process_in_job(p, foreground)) {
+            if (gate != NULL)
+                *gate = generation;
             return 0;
+        }
 
         flags = spin_lock_irqsave(&t->lock);
         int err = 0;
@@ -500,6 +546,14 @@ struct terminal *terminal_test_make(void)
     if (t == NULL)
         count_give(0);
     return t;
+}
+
+bool terminal_test_type(struct terminal *t, const char *bytes, size_t n)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    bool taken = put_input_locked(t, bytes, n);
+    spin_unlock_irqrestore(&t->lock, flags);
+    return taken;
 }
 
 int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64_t a4,

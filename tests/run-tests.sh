@@ -101,14 +101,21 @@ fi
 # (empty: an IOMMU that only translates DMA, as before).
 # The edu device is in the plain run too (last, so nothing moves): the
 # message-interrupt tests (pci_msi_test.c) program its MSI by hand.
+# Behind the IOMMU a second display function is added too, after edu
+# (secondary-vga: class 0x0380, no driver, not the boot picture), like
+# the Legion's NVIDIA GPU beside the integrated one: only the display the
+# screen is drawn through keeps pass-through, the other is blocked
+# (K1055, iommu_test.c).
 # Set TEST_MACHINE to choose the machine yourself (default: pc).
 MACHINE="${TEST_MACHINE:-pc}"
 IOMMU_ARGS=()
+DISPLAY2_ARGS=()
 EDU_ARGS=(-device edu,dma_mask=0xffffffffffffffff)
 IOMMU_OPTIONS="${TEST_IOMMU_OPTIONS-intremap=on}"
 if [ "${TEST_IOMMU:-0}" = 1 ]; then
     MACHINE="${TEST_MACHINE:-q35}"
     IOMMU_ARGS=(-device "intel-iommu${IOMMU_OPTIONS:+,${IOMMU_OPTIONS}}")
+    DISPLAY2_ARGS=(-device secondary-vga)
 fi
 if [ -w /dev/kvm ]; then
     ACCEL=(-enable-kvm -cpu host)
@@ -499,7 +506,7 @@ timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     "${ACPI_TABLE_ARGS[@]}" "${HPET_ARGS[@]}" \
     -netdev "user,id=net0${HOSTFWD}" -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" "${EDU_ARGS[@]}" \
-    -display none \
+    "${DISPLAY2_ARGS[@]}" -display none \
     -serial "file:${LOG}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -no-reboot

@@ -87,7 +87,21 @@ void console_mode_pid_ended(struct console_state *s, int64_t pid);
  * the end of input in line mode), -EINTR, or -EPIPE (the window is gone).
  */
 long console_mode_read(struct console_state *s, char *out, size_t max, bool timed,
-                       uint64_t deadline);
+                       uint64_t deadline, const uint64_t *gate);
+/* `gate` above (NULL: none, the kernel's own readers): the number
+ * console_wait_for_foreground gave. Once the foreground has changed since
+ * then, the read gives back -ESTALE without taking a byte (K1066: a
+ * reader that waited for keys while the keyboard went to sudo's password
+ * prompt gets none of them); the caller checks the foreground again. */
+
+/* Tests: `hook` runs right after a line-mode read takes an ESC, before
+ * the rest of the key's sequence (NULL: none). */
+void console_mode_after_escape_for_tests(void (*hook)(void));
+
+/* Wait until `self` may read its console (the screen's or its terminal's
+ * foreground, K1066's background rule included): 0, -EINTR or -EPIPE;
+ * `gate` (may be NULL) the reading gate's number for console_mode_read. */
+int console_wait_for_foreground(struct process *self, uint64_t *gate);
 
 /* SYS_CONSOLE_MODE (abi/syscall.h). */
 int64_t sys_console_mode(uint64_t op, uint64_t mode, uint64_t handle, uint64_t a4,

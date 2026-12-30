@@ -65,6 +65,14 @@ KTEST(kosh_runs_in_a_terminal_window)
     KCHECK_EQ(RUN("termtest", "kosh"), 0);
 }
 
+/* K1066: kosh's background job (`spin echo &`) is not in the terminal's
+ * foreground, though kosh is: every line typed at the prompt reaches
+ * kosh, none the job. */
+KTEST(kosh_background_job_does_not_read_the_prompts_lines)
+{
+    KCHECK_EQ(RUN("termtest", "kosh-background"), 0);
+}
+
 KTEST(the_terminal_text_grid_passes_its_selftest)
 {
     /* With the host disk there, its reference pictures are saved for a

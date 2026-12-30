@@ -33,6 +33,10 @@
  * kosh stays), a background job listed and ended by `exit`, and the
  * terminal's mode back to the default after it.
  *
+ * `termtest kosh-background`: a background job of kosh that reads the
+ * console (`spin echo &`) gets none of the lines typed at kosh's prompt
+ * - kosh runs every one of them - and is ended by `exit` (K1066).
+ *
  * `termtest su NAME PASSWORD`: `su` (G8d stage 4) typed into kosh in a
  * terminal window: the password asked without being shown, a shell as
  * NAME that has the keyboard (whoami), `exit` back to the first one, and
@@ -333,6 +337,45 @@ static int kosh_mode(void)
     return failures;
 }
 
+/* termtest kosh-background (above). */
+static int kosh_background(void)
+{
+    int h = terminal_open("/bin");
+    if (h < 0) {
+        printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+        return 1;
+    }
+    if (!expect(h, "kovalen"))
+        fail("no prompt");
+    type(h, "run kosh\n");
+    if (!expect(h, "Kovalen shell.") || !expect(h, "@kovalen:/bin# "))
+        fail("kosh did not start with its prompt");
+    type(h, "spin echo &\n");
+    if (!expect(h, "[1] ") || !expect(h, "@kovalen:/bin# "))
+        fail("kosh: the background reader's job number");
+    /* Each line after the job has had time to sit down to read: while it
+     * counted as in front, it raced kosh for every one of them. */
+    static const char *const lines[] = { "first", "second", "third", "fourth", "fifth" };
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        sleep_ms(100);
+        char line[64], answer[64];
+        snprintf(line, sizeof line, "hello bg-%s\n", lines[i]);
+        snprintf(answer, sizeof answer, "\"bg-%s\"", lines[i]);
+        type(h, line);
+        if (!expect(h, answer))
+            fail("kosh: a line typed at the prompt did not reach kosh");
+    }
+    if (strstr(output, "spin got:") != NULL)
+        fail("kosh: the background job read the lines typed at kosh's prompt");
+    type(h, "exit\n");
+    if (!expect(h, "Ending 1 background job."))
+        fail("kosh: exit ends the background job");
+    if (!expect(h, "kosh (process"))
+        fail("kosh: the terminal's shell did not see kosh end");
+    handle_close(h);
+    return failures;
+}
+
 static int su_mode(const char *name, const char *password)
 {
     struct account_entry me;
@@ -394,6 +437,8 @@ int main(int argc, char **argv)
         return rawmode();
     if (argc > 1 && strcmp(argv[1], "kosh") == 0)
         return kosh_mode();
+    if (argc > 1 && strcmp(argv[1], "kosh-background") == 0)
+        return kosh_background();
     if (argc > 1 && strcmp(argv[1], "keysfull") == 0)
         return keysfull();
     int h = terminal_open("/bin");

@@ -50,4 +50,23 @@ uint64_t ahci_ports_leaked(void);
  * the test - whose pretend hardware can't use them - frees them itself. */
 bool ahci_release_fake_port(volatile uint8_t *regs, void **memory, void **dma);
 
+/*
+ * Kernel tests only (K1050, K1051): a disk "sata-fake" on one pretend
+ * port over `regs` (0x80 bytes of RAM played by the test's thread), with
+ * the driver's real block operations and DMA buffers; not registered.
+ * NULL without memory. ahci_test_fake_gone says whether the driver marked
+ * it gone; ahci_test_fake_iommu_stop does what the IOMMU does when it
+ * stops the controller; ahci_test_fake_free gives everything back.
+ */
+struct block_device;
+struct block_device *ahci_test_fake_disk(volatile uint8_t *regs);
+bool ahci_test_fake_gone(struct block_device *dev);
+void ahci_test_fake_iommu_stop(struct block_device *dev);
+void ahci_test_fake_free(struct block_device *dev);
+/* Whether port_gone reported it (the log and the driver list), and the
+ * probe's IDENTIFY run on it as on a port not yet registered (0, or an
+ * error with `*why` as setup_port logs it). */
+bool ahci_test_fake_gone_reported(struct block_device *dev);
+int  ahci_test_fake_probe_identify(struct block_device *dev, const char **why);
+
 #endif

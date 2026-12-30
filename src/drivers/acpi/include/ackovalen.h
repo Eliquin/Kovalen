@@ -15,8 +15,10 @@
  *     host's standard headers;
  *   - ACPICA's own object caches (ACPI_USE_LOCAL_CACHE) on kmalloc;
  *   - locks: a spinlock is a struct spinlock taken with interrupts off,
- *     a semaphore is a struct semaphore; ACPICA's mutexes are binary
- *     semaphores (its default);
+ *     a semaphore is a struct semaphore; ACPICA's mutexes are OS mutexes
+ *     (ACPI_OSL_MUTEX, struct acpi_os_mutex in acpi_os.c), so the OS layer
+ *     can tell ACPICA's own locks - whose "forever" waits must never be
+ *     cut - from the waits AML asks for (K1053);
  *   - the Global Lock (shared with the firmware through the FACS) with
  *     the cmpxchg protocol of the ACPI specification (acpi_os.c);
  *   - no debugger, no disassembler, no debug output: errors and warnings
@@ -37,6 +39,8 @@
 
 #define ACPI_SPINLOCK               struct spinlock *
 #define ACPI_SEMAPHORE              struct semaphore *
+#define ACPI_MUTEX_TYPE             ACPI_OSL_MUTEX
+#define ACPI_MUTEX                  struct acpi_os_mutex *
 #define ACPI_CPU_FLAGS              unsigned long
 
 /* The Global Lock (ACPI 6.5 section 5.2.10.1), acpi_os.c. */
@@ -55,6 +59,7 @@
 
 struct spinlock;
 struct semaphore;
+struct acpi_os_mutex;
 
 /* The C library ACPICA uses: the kernel's (lib/string.h) and libc.c. */
 #include "lib/string.h"

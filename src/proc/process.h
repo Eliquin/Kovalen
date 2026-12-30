@@ -469,6 +469,10 @@ struct process {
      * or from the kernel thread that starts it (a terminal's shell) - and
      * held (a reference) until the descriptor is freed. */
     struct terminal   *terminal;
+    /* Started with SPAWN_BACKGROUND (K1066): a background job of its
+     * console (the screen's, or `terminal`'s). Set before it runs, never
+     * changed. */
+    bool               background;
     /* Signals (proc/signal.h): actions, what is pending for the whole
      * process, a polite stop in progress. Under signals.lock. */
     struct process_signals signals;
@@ -567,12 +571,20 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * refused (-EPERM) and logged whole, with the rule. Only the kernel sets
  * the flag (rootrun_start_program); no system call passes it. */
 #define SPAWN_ROOT_TASK (1u << 11)
+/* SPAWN_BACKGROUND (K1066, PROCESS_SPAWN_BACKGROUND): a shell's
+ * background job (kosh's `prog &`). It and everything it starts are NOT
+ * in the foreground of its console, even though its parent is: the
+ * foreground walk up the tree (in_foreground_locked, process_in_job)
+ * stops at it unless it is itself the foreground. So a background job
+ * can't read the shell's keys, grab the keyboard or use the
+ * foreground's other rights. Refused with SPAWN_FOREGROUND (-EINVAL). */
+#define SPAWN_BACKGROUND (1u << 12)
 /* Every SPAWN_* flag: any other bit is refused (-EINVAL). A new flag goes
  * in here, and the tests take their "unknown flag" from outside it. */
 #define SPAWN_KNOWN_FLAGS (SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP | \
                            SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |       \
                            SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE | \
-                           SPAWN_NO_TERMINAL | SPAWN_ROOT_TASK)
+                           SPAWN_NO_TERMINAL | SPAWN_ROOT_TASK | SPAWN_BACKGROUND)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);
@@ -892,10 +904,19 @@ void process_set_foreground(int64_t pid);
 void process_hand_foreground(int64_t pid, int64_t by);
 /* The screen console's foreground pid now, and who handed it over. */
 int64_t process_foreground(int64_t *handed_by);
-/* Wait until `p` may read the console: 0, or -EINTR if it is killed. */
-int  process_wait_for_foreground(struct process *p);
-/* Is `p` (or an ancestor) in the foreground right now? */
+/* Wait until `p` may read the console: 0, or -EINTR if it is killed.
+ * `gate` (may be NULL): the screen console's gate number the answer was
+ * given under (input/tty.h, tty_read_gated: K1066), so a read that waits
+ * for keys stops when the foreground moves on. */
+int  process_wait_for_foreground(struct process *p, uint64_t *gate);
+/* Is `p` (or an ancestor) in the foreground right now? A shell's
+ * background job (SPAWN_BACKGROUND) and what it starts are not, though
+ * the shell is (K1066). */
 bool process_in_foreground(struct process *p);
+/* Is `p` job `job` of its console, or inside its tree with no background
+ * job of that console in between (K1066)? `job` 0: no. A terminal's
+ * foreground check (proc/terminal.c) and job control's. */
+bool process_in_job(struct process *p, int64_t job);
 /*
  * Is `p` in front of the person at the keyboard (G8d stage 4: lock,
  * logout, su, sudo)? In a terminal window: `p` is in that terminal's

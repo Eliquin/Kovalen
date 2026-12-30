@@ -74,6 +74,24 @@ void console_scroll(int64_t lines);
  * not with the input lock held. */
 void console_catch_up(void);
 
+/* K1067: start the console worker, a kernel thread that prints what
+ * interrupt handlers park (kprintf.c, NOT IN INTERRUPT CONTEXT): from
+ * then on a handler never prints to the screen or the serial port itself
+ * (except in a panic, or when the worker is starved). Once, when threads
+ * can run. */
+void console_worker_start(void);
+bool console_worker_runs(void);
+/* Tests only: hold the worker back (true) or let it go on; the old
+ * setting. And the starved limit in ms; the old one. */
+bool console_worker_pause_for_tests(bool paused);
+uint64_t console_starved_ms_for_tests(uint64_t ms);
+/* How many times the console worker has woken to look for work. */
+uint64_t console_worker_passes_for_tests(void);
+/* How many times handlers found the worker starved (and printed). */
+uint64_t console_starved_count_for_tests(void);
+/* Tests: bytes parked now, not yet printed. */
+size_t console_parked_bytes(void);
+
 /* Is a scroll of the console waiting (console_scroll)? The input path
  * calls console_catch_up only then: a key press must stay quick, and
  * leave other waiting output to the next print. */

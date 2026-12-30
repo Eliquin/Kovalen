@@ -297,7 +297,10 @@ def newest_minor(versions, newest):
 # size refuses the window past it itself, -EMFILE) and never relies on
 # being refused at it (docs/APPS-SDK.md section 1). WM_WINDOWS_PER_PROGRAM
 # went from 8 to 32 by the owner's decision (25 December 2026).
-GROWS = {"syscall.h:SYS_COUNT", "protocol.h:WM_WINDOWS_PER_PROGRAM"}
+# PROCESS_SPAWN_ALL_FLAGS is "every flag this kernel knows" (K1066): each
+# new flag raises it; an app passes the flags it means, never the mask.
+GROWS = {"syscall.h:SYS_COUNT", "protocol.h:WM_WINDOWS_PER_PROGRAM",
+         "process.h:PROCESS_SPAWN_ALL_FLAGS"}
 
 # Structures that grow by the hwinfo rule (abi/hwinfo.h, "GROWING WITHOUT
 # BREAKING"; docs/APPS-SDK.md section 1, "Structures that grow"): fields

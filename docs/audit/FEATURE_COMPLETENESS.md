@@ -118,3 +118,30 @@ checked by the lead.
 
 Maturity class: FUNCTIONAL BUT INCOMPLETE - safe on hostile disks and
 power cuts after this round; the speed and server gaps are K1017-K1019.
+## 10-12. src/drivers, src/net, src/input (30 December 2026)
+
+Graded by the eight fresh reviews of audits 10-12 (97 features in all);
+the lead checked the grades that rest on findings. Classes: C complete,
+FI functional but incomplete, P partially implemented, F fragile, E
+experimental, X placeholder or absent.
+
+| Area | Complete | Not complete, and what finishing takes | Debt |
+| --- | --- | --- | --- |
+| NVMe | identify (fuzzed), orderly shutdown | FI: I/O at queue depth 1 through a bounce buffer, one I/O queue; no admin revive after "dead"; APST unmeasured. F: health query (K1049) | K1049, K1073 |
+| AHCI | identify, shutdown when the disk answers | FI: slot 0, no NCQ, no MSI. F: error recovery without a gone state (K1051). X: hot-plug (not refused with a message either) | K1051, K1073 |
+| xHCI and USB | bring-up, reset, restart; HID; UVC parsing; camera layer | FI: root ports only (no hubs: docks don't work), mass storage without UAS, UVC streaming. F: endpoint recovery (data toggle, K1069 a) | K1069, K1073 |
+| Network cards | netdev core (restart limit, TX watchdog) | FI: e1000 and RTL8168 without interrupt moderation, offloads or MSI-X, a copy per frame; the Legion's RTL8168 receive/send paths never run in QEMU; old Realtek DMA (K1057) | K1057, K1073 |
+| Wi-Fi (iwl) | the WPA2 handshakes (KRACK and replay defences in netk and the kernel) | FI: a/b/g only, one queue, software CCMP, RF-kill only logged, no stalled-TX restart (K1058). X: WPA3, PMF, 802.1X (refused cleanly). F: Wi-Fi system calls' privacy (K1064), deauth verdict (K1065) | K1058, K1064, K1065, K1074 |
+| Audio (HD Audio) | codec parsing, mixer and playback, capture, resampler, microphone permissions | FI: controller (20 ms verb limit, polled every 5 ms, no D3 or jack events), NHLT parser without a fuzzer; no HDMI audio (on purpose) | K1070, K1073 |
+| ACPI | table reading, AML memory guard, EC, S5 power-off, SMBIOS | F: the OS layer's locks (K1053), GPE storm protection (K1054). P: AML port and PCI access (K1056, no ECAM), SCI only through the 8259. FI: reset (K1052), notify ring shared with the power button | K1052-K1056, K1073 |
+| PCI, MSI, IOMMU | MSI/MSI-X for today's drivers, DMAR parsing, fault handling and quarantine | FI: CF8 only (no ECAM, so no ASPM, AER or extended config), no rescan or hot-plug; VT-d display exemption too broad (K1055), drivers not told of a stop (K1050) | K1050, K1055, K1073 |
+| Clocks and watchdogs | clock switching, tickless idle, backlight (Comet Lake) | F: HPET NMI watchdog (K1049, K1052, K1069 b). FI: RTC (no UTC setting), machine-check banks never cleared (owner's rule). P: serial (output only, COM1) | K1049, K1052, K1069, K1075 |
+| Network stack | Ethernet glue, IPv4 receive and martian filter, TCP state machine with RFC 5961/6528/7323, SYN cookies, UDP bounds, loopback, the off switch, netlog | F: socket limits under connection churn and TIME_WAIT (K1059-K1061). FI: routing (no table, one MTU), path MTU, reassembly budget, ARP (K1063), global IP-ID (K1062), firewall strict mode for non-apps, agents' incoming judged at accept. P: address change handling (connections not ended); performance features (no SACK, ECN, modern congestion control, auto-tuning). Missing: IPv6, multicast, mDNS | K1059-K1063, K1071, K1074 |
+| Input | event queues and overflow, SYS_INPUT_STATE gating, key repeat, VMware pointer | FI: input ownership (K1072 chord release), PS/2 (stuck for good), layouts (five, no Compose, no IME), the console's VT parser and translation. F: key state with two keyboards; console reads by background jobs (K1066) | K1066, K1072, K1075 |
+| Kernel console | scrollback ring and keys, pointer drawing | F: the console lock's latency (K1067). Missing: serial console input (no login over serial, no serial way to pause agents) | K1067, K1075 |
+| AI and people (docs/AI.md 3.1) | the microphone and camera as a model (permission per subject, revoke, indicator); Ctrl+Alt+Pause unblockable; agents' network grants and explained firewall refusals; machine-readable input owner | device states (present, degraded, dead, which gate and why) not exported; a refused write says -EROFS without the rule; camera/microphone subjects are programs, not agents; Wi-Fi connect/forget and writable USB disks not behind grants with the person's yes; a future agent input device must never count as the secure chords | K1073-K1075 |
+
+Not reviewed in depth (so not graded): src/drivers/power/, driver_list.c
+and platform_bench.c (skimmed); src/net firewall_conf.c, fwguard.c,
+arppin.c and wpa_crypto.c (read only where another file called them).
+They stay on the checklist for the follow-up round.

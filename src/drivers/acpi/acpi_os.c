@@ -16,14 +16,18 @@
  *                 the last few ACPICA gave back stay mapped for reuse,
  *                 where nobody else can get the memory (K281, "MAPPINGS
  *                 KEPT FOR REUSE")
- *   locks         a spinlock taken with interrupts off; semaphores (also
- *                 ACPICA's mutexes) as struct semaphore, every "forever"
- *                 wait cut at AML_FOREVER_LIMIT_MS
+ *   locks         a spinlock taken with interrupts off; semaphores as
+ *                 struct semaphore; ACPICA's mutexes as OS mutexes. A
+ *                 "forever" wait AML asks for is cut at
+ *                 AML_FOREVER_LIMIT_MS; one on ACPICA's own locks never
+ *                 is (K1053, "WHICH FOREVER WAITS ARE CUT")
  *   interrupts    the SCI on its legacy line, shared; the line is set to
  *                 level-triggered in the 8259's ELCR, as the ACPI
  *                 specification says the SCI is (Linux does the same)
- *   I/O           ports (inb/inw/inl), physical memory, and PCI
- *                 configuration space (segment 0, through 0xCF8)
+ *   I/O           ports (inb/inw/inl) - the PCI configuration and CMOS
+ *                 port pairs the kernel shares are emulated (K1056) -,
+ *                 physical memory, and PCI configuration space (segment
+ *                 0, through 0xCF8)
  *   time          the uptime clock in 100 ns units; Sleep on the
  *                 scheduler, Stall as a busy wait
  *   deferred work two kernel threads: "acpi events" (GPE methods, EC
@@ -38,7 +42,9 @@
  * logged error, never the kernel.
  */
 #include "drivers/acpi/aml_internal.h"
+#include "accommon.h"
 #include "drivers/pci.h"
+#include "drivers/rtc.h"
 #include "drivers/timer.h"
 #include "boot/boot_info.h"
 #include "mm/kheap.h"
@@ -582,7 +588,78 @@ void AcpiOsReleaseLock(ACPI_SPINLOCK Handle, ACPI_CPU_FLAGS Flags)
     spin_unlock_irqrestore(Handle, Flags);
 }
 
-/* ---- semaphores (and ACPICA's mutexes, which are binary semaphores) ----- */
+/* ---- semaphores and mutexes ------------------------------------------------
+ *
+ * WHICH "FOREVER" WAITS ARE CUT (K1053)
+ * ACPICA asks for two kinds of waits that are meant to last "until done"
+ * (ACPI_WAIT_FOREVER, 0xFFFF):
+ *
+ *   - waits the firmware's AML asks for itself: Acquire (Mutex, 0xFFFF),
+ *     Wait (Event, 0xFFFF), a Serialized method's mutex, the Global Lock.
+ *     ACPICA checks every one of these and fails the AML cleanly when they
+ *     time out, so they are cut at the limit (aml_forever_limit_ms, 30 s):
+ *     a firmware bug costs a logged error, never a thread stuck for ever;
+ *   - ACPICA's OWN locks: the interpreter and namespace mutexes and the
+ *     rest of AcpiGbl_MutexInfo, the _OSI mutex and the namespace
+ *     reader/writer lock. These must never be cut: AcpiExEnterInterpreter
+ *     (exutils.c) only logs a failed acquire and runs on as if it held the
+ *     interpreter, so a cut lets two threads walk and change the namespace
+ *     at once - memory corruption. Linux honours ACPI_WAIT_FOREVER in
+ *     acpi_os_wait_semaphore for the same reason.
+ *
+ * To tell them apart, ACPICA's mutexes are real OS mutexes here
+ * (ACPI_MUTEX_TYPE = ACPI_OSL_MUTEX, ackovalen.h), each with a flag. The
+ * locks ACPICA makes for itself all exist once AcpiInitializeSubsystem
+ * returns, before any AML has run, and aml.c then marks exactly those
+ * (aml_os_mark_internal_mutexes). A wait on a marked mutex lasts until it
+ * is done; past each limit it logs a warning and counts it
+ * (internal_waits_long) - the evidence of firmware that holds the
+ * interpreter that long - but never gives up. Everything else keeps the
+ * cut. (Before K1053 the mutexes were binary semaphores, ACPICA's
+ * default, and every forever wait was cut.)
+ */
+
+/* The limit for a "forever" wait AML asks for (tests shorten it). */
+static uint32_t aml_forever_limit_ms = AML_FOREVER_LIMIT_MS;
+
+void aml_os_test_forever_limit(uint32_t ms)
+{
+    __atomic_store_n(&aml_forever_limit_ms, ms != 0 ? ms : AML_FOREVER_LIMIT_MS,
+                     __ATOMIC_RELAXED);
+}
+
+/* Take `units` of semaphore `s` within `timeout` ms (ACPI_WAIT_FOREVER:
+ * the forever limit; 0: only what is there now). All or nothing. */
+static ACPI_STATUS wait_cut(struct semaphore *s, UINT32 units, UINT16 timeout)
+{
+    /* In an interrupt handler nothing may sleep: only what is there now. */
+    bool may_sleep = !in_interrupt() && timeout != 0;
+    bool forever = timeout == ACPI_WAIT_FOREVER;
+    uint32_t forever_ms = __atomic_load_n(&aml_forever_limit_ms, __ATOMIC_RELAXED);
+    uint64_t limit = forever ? forever_ms : timeout;
+    uint64_t deadline = timer_uptime_ms() + limit;
+    for (UINT32 taken = 0; taken < units; taken++) {
+        bool got;
+        if (!may_sleep) {
+            got = semaphore_trydown(s);
+        } else {
+            uint64_t now = timer_uptime_ms();
+            got = now < deadline && semaphore_down_timeout(s, deadline - now) == 0;
+        }
+        if (!got) {
+            for (UINT32 i = 0; i < taken; i++)
+                semaphore_up(s);
+            if (forever && may_sleep) {
+                __atomic_add_fetch(&aml_counters.waits_cut, 1, __ATOMIC_RELAXED);
+                aml_count_error();
+                klog_warn("ACPI: a wait the firmware asked to last until done gave up after %u ms",
+                          forever_ms);
+            }
+            return AE_TIME;
+        }
+    }
+    return AE_OK;
+}
 
 ACPI_STATUS AcpiOsCreateSemaphore(UINT32 MaxUnits, UINT32 InitialUnits, ACPI_SEMAPHORE *OutHandle)
 {
@@ -609,32 +686,96 @@ ACPI_STATUS AcpiOsWaitSemaphore(ACPI_SEMAPHORE Handle, UINT32 Units, UINT16 Time
 {
     if (Handle == NULL || Units == 0)
         return AE_BAD_PARAMETER;
-    /* In an interrupt handler nothing may sleep: only what is there now. */
-    bool may_sleep = !in_interrupt() && Timeout != 0;
-    bool forever = Timeout == ACPI_WAIT_FOREVER;
-    uint64_t limit = forever ? AML_FOREVER_LIMIT_MS : Timeout;
-    uint64_t deadline = timer_uptime_ms() + limit;
-    for (UINT32 taken = 0; taken < Units; taken++) {
-        bool got;
-        if (!may_sleep) {
-            got = semaphore_trydown(Handle);
-        } else {
-            uint64_t now = timer_uptime_ms();
-            got = now < deadline && semaphore_down_timeout(Handle, deadline - now) == 0;
-        }
-        if (!got) {
-            for (UINT32 i = 0; i < taken; i++)
-                semaphore_up(Handle);
-            if (forever && may_sleep) {
-                __atomic_add_fetch(&aml_counters.waits_cut, 1, __ATOMIC_RELAXED);
-                aml_count_error();
-                klog_warn("ACPI: a wait that should last until done gave up after %u s",
-                          AML_FOREVER_LIMIT_MS / 1000);
-            }
-            return AE_TIME;
-        }
-    }
+    return wait_cut(Handle, Units, Timeout);
+}
+
+/* An ACPICA mutex: a binary semaphore (1 = free), as before K1053, so a
+ * release from another thread behaves as it always did; ACPICA itself
+ * keeps owners and depths for AML mutexes. */
+struct acpi_os_mutex {
+    struct semaphore sem;
+    bool internal;              /* one of ACPICA's own locks: never cut */
+};
+
+ACPI_STATUS AcpiOsCreateMutex(ACPI_MUTEX *OutHandle)
+{
+    if (OutHandle == NULL)
+        return AE_BAD_PARAMETER;
+    struct acpi_os_mutex *m = kmalloc(sizeof *m);
+    if (m == NULL)
+        return AE_NO_MEMORY;
+    semaphore_init(&m->sem, 1, "acpi mutex");
+    m->internal = false;
+    *OutHandle = m;
     return AE_OK;
+}
+
+void AcpiOsDeleteMutex(ACPI_MUTEX Handle)
+{
+    kfree(Handle);
+}
+
+/* A wait on one of ACPICA's own locks: until it is done. Each time it
+ * passes the limit it says so (and counts it once), so a firmware method
+ * that holds the interpreter that long is on record - but it keeps
+ * waiting, because giving up here is what corrupts the namespace. */
+static void wait_internal(struct acpi_os_mutex *m)
+{
+    uint32_t slice = __atomic_load_n(&aml_forever_limit_ms, __ATOMIC_RELAXED);
+    uint64_t start = timer_uptime_ms();
+    bool counted = false;
+    while (semaphore_down_timeout(&m->sem, slice) != 0) {
+        if (!counted) {
+            __atomic_add_fetch(&aml_counters.internal_waits_long, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&aml_counters.warnings, 1, __ATOMIC_RELAXED);
+            counted = true;
+        }
+        klog_warn("ACPI: still waiting for ACPICA's own lock after %lu ms (firmware AML "
+                  "holding the interpreter); waiting on, as it must",
+                  (unsigned long)(timer_uptime_ms() - start));
+    }
+}
+
+ACPI_STATUS AcpiOsAcquireMutex(ACPI_MUTEX Handle, UINT16 Timeout)
+{
+    if (Handle == NULL)
+        return AE_BAD_PARAMETER;
+    if (Handle->internal && Timeout == ACPI_WAIT_FOREVER && !in_interrupt()) {
+        wait_internal(Handle);
+        return AE_OK;
+    }
+    return wait_cut(&Handle->sem, 1, Timeout);
+}
+
+void AcpiOsReleaseMutex(ACPI_MUTEX Handle)
+{
+    if (Handle != NULL)
+        semaphore_up(&Handle->sem);
+}
+
+/* Mark one of ACPICA's own locks (see "WHICH FOREVER WAITS ARE CUT"). */
+static bool mark_internal(ACPI_MUTEX m)
+{
+    if (m == NULL)
+        return false;
+    m->internal = true;
+    return true;
+}
+
+bool aml_os_mark_internal_mutexes(void)
+{
+    bool all = true;
+    for (unsigned i = 0; i < ACPI_NUM_MUTEX; i++)
+        all &= mark_internal(AcpiGbl_MutexInfo[i].Mutex);
+    all &= mark_internal(AcpiGbl_OsiMutex);
+    all &= mark_internal(AcpiGbl_NamespaceRwLock.ReaderMutex);
+    all &= mark_internal(AcpiGbl_NamespaceRwLock.WriterMutex);
+    return all;
+}
+
+bool aml_os_test_mutex_is_internal(ACPI_MUTEX m)
+{
+    return m != NULL && m->internal;
 }
 
 ACPI_STATUS AcpiOsSignalSemaphore(ACPI_SEMAPHORE Handle, UINT32 Units)
@@ -988,16 +1129,157 @@ UINT64 AcpiOsGetTimer(void)
 
 /* ---- ports, memory, PCI ---------------------------------------------------- */
 
+/*
+ * AML AND THE KERNEL'S INDEX/DATA PORT PAIRS (K1056)
+ * Two port pairs are shared between the kernel and the firmware's AML:
+ * PCI configuration (0xCF8 selects device and register, 0xCFC-0xCFF move
+ * the data; pci.c, config_lock) and the CMOS (0x70 selects a register,
+ * 0x71 moves it; rtc.c, cmos_lock). Each use is TWO accesses, and AML
+ * makes them as two separate AcpiOsWritePort/ReadPort calls - so a lock
+ * around each call could not keep another CPU's pci_write16 or rtc_set
+ * from re-selecting in between: the AML's data would land in whatever
+ * device or clock register the kernel chose last (memory decoding off on
+ * the NVMe, the RTC's SET bit), and the kernel's in the AML's. ACPICA's
+ * own list of protected ports covers these only for firmware that asked
+ * for Windows XP exactly (hwvalid.c).
+ *
+ * So the AML's half of each pair is emulated here: its selector write
+ * only goes into a shadow (aml_cf8, aml_cmos_index), and each data access
+ * is done whole - pci_config_read/write, rtc_cmos_read/write - selector
+ * and data together under the kernel's own lock. An 8- or 16-bit data
+ * write stays a write of that width to 0xCFC + n, as the AML made it,
+ * never a read-modify-write of the dword (pci.c, PARTIAL WRITES: that
+ * would clear the write-1-to-clear status bits beside it; the same holds
+ * for AcpiOsWritePciConfiguration below). Only what the hardware
+ * decodes as the pair is taken: CONFIG_ADDRESS is a 32-bit register (a
+ * byte at 0xCF9 is the chipset's reset control, passed through as
+ * before); CMOS by bytes. Bit 7 of a CMOS index is the NMI mask on many
+ * chipsets: never written (it would silence the NMI watchdog), counted.
+ * A data access the pair could not have meant (CONFIG_ADDRESS not
+ * enabled, a misaligned or crossing access) is refused, counted and
+ * logged once. Every emulated access is counted (acpi report).
+ */
+static struct spinlock aml_port_lock = SPINLOCK_INIT("acpi ports");
+static uint32_t aml_cf8;                /* the AML's CONFIG_ADDRESS (shadow) */
+static uint8_t aml_cmos_index;          /* the AML's CMOS index (shadow)     */
+static bool port_refusal_logged;
+
+static void count_port(bool refused, const char *why, uint16_t port, uint32_t width)
+{
+    __atomic_add_fetch(refused ? &aml_counters.ports_refused : &aml_counters.ports_emulated, 1,
+                       __ATOMIC_RELAXED);
+    if (refused && !__atomic_exchange_n(&port_refusal_logged, true, __ATOMIC_RELAXED))
+        klog_warn("ACPI: AML's %u-bit access to port 0x%x refused (%s); counted from now on",
+                  width, port, why);
+}
+
+/* The data port 0xCFC + `byte` through the AML's CONFIG_ADDRESS: which
+ * device and register, or false if that is no configuration access. */
+static bool cf8_target(uint32_t cf8, unsigned byte, uint32_t width, uint8_t *bus,
+                       uint8_t *slot, uint8_t *function, uint16_t *offset, const char **why)
+{
+    if (!(cf8 & (1u << 31)) || (cf8 & 0x7F000003u) != 0) {
+        *why = "no configuration address enabled";
+        return false;
+    }
+    if (byte % (width / 8) != 0 || byte + width / 8 > 4) {
+        *why = "misaligned in the data window";
+        return false;
+    }
+    *bus = (uint8_t)(cf8 >> 16);
+    *slot = (uint8_t)((cf8 >> 11) & 0x1F);
+    *function = (uint8_t)((cf8 >> 8) & 7);
+    *offset = (uint16_t)((cf8 & 0xFC) + byte);
+    return true;
+}
+
+/* An emulated access (true), or one that goes to the hardware (false).
+ * `*status` is the answer for an emulated one. */
+static bool shared_port(uint16_t port, uint32_t *value, uint32_t width, bool write,
+                        ACPI_STATUS *status)
+{
+    *status = AE_OK;
+    if (port == 0xCF8 && width == 32) {
+        uint64_t flags = spin_lock_irqsave(&aml_port_lock);
+        if (write)
+            aml_cf8 = *value;
+        else
+            *value = aml_cf8;
+        spin_unlock_irqrestore(&aml_port_lock, flags);
+        count_port(false, NULL, port, width);
+        return true;
+    }
+    if (port >= 0xCFC && port <= 0xCFF) {
+        uint64_t flags = spin_lock_irqsave(&aml_port_lock);
+        uint32_t cf8 = aml_cf8;
+        spin_unlock_irqrestore(&aml_port_lock, flags);
+        uint8_t bus, slot, function;
+        uint16_t offset;
+        const char *why = NULL;
+        bool ok = cf8_target(cf8, port - 0xCFCu, width, &bus, &slot, &function, &offset, &why);
+        if (ok)
+            ok = write ? pci_config_write(bus, slot, function, offset, width, *value)
+                       : pci_config_read(bus, slot, function, offset, width, value);
+        if (!ok) {
+            if (why == NULL)
+                why = "not a configuration access";
+            if (!write)
+                *value = width == 32 ? 0xFFFFFFFFu : (1u << width) - 1;
+            *status = AE_AML_ILLEGAL_ADDRESS;
+        }
+        count_port(!ok, why, port, width);
+        return true;
+    }
+    if (port == 0x70 || port == 0x71) {
+        if (width != 8) {
+            if (!write)
+                *value = width == 32 ? 0xFFFFFFFFu : (1u << width) - 1;
+            *status = AE_AML_ILLEGAL_ADDRESS;
+            count_port(true, "the CMOS pair takes bytes", port, width);
+            return true;
+        }
+        uint64_t flags = spin_lock_irqsave(&aml_port_lock);
+        if (port == 0x70) {
+            if (write) {
+                if (*value & 0x80)
+                    __atomic_add_fetch(&aml_counters.ports_nmi_mask_dropped, 1,
+                                       __ATOMIC_RELAXED);
+                aml_cmos_index = (uint8_t)(*value & 0x7F);
+            } else {
+                *value = aml_cmos_index;
+            }
+            spin_unlock_irqrestore(&aml_port_lock, flags);
+        } else {
+            uint8_t index = aml_cmos_index;
+            spin_unlock_irqrestore(&aml_port_lock, flags);
+            if (write)
+                rtc_cmos_write(index, (uint8_t)*value);
+            else
+                *value = rtc_cmos_read(index);
+        }
+        count_port(false, NULL, port, width);
+        return true;
+    }
+    return false;
+}
+
 ACPI_STATUS AcpiOsReadPort(ACPI_IO_ADDRESS Address, UINT32 *Value, UINT32 Width)
 {
-    if (Address > 0xFFFF)
+    if (Address > 0xFFFF || Value == NULL)
         return AE_BAD_ADDRESS;
+    if (Width != 8 && Width != 16 && Width != 32)
+        return AE_BAD_PARAMETER;
     uint16_t port = (uint16_t)Address;
+    ACPI_STATUS status;
+    uint32_t v = 0;
+    if (shared_port(port, &v, Width, false, &status)) {
+        *Value = v;
+        return status;
+    }
     switch (Width) {
     case 8:  *Value = inb(port); return AE_OK;
     case 16: *Value = inw(port); return AE_OK;
-    case 32: *Value = inl(port); return AE_OK;
-    default: return AE_BAD_PARAMETER;
+    default: *Value = inl(port); return AE_OK;
     }
 }
 
@@ -1005,12 +1287,17 @@ ACPI_STATUS AcpiOsWritePort(ACPI_IO_ADDRESS Address, UINT32 Value, UINT32 Width)
 {
     if (Address > 0xFFFF)
         return AE_BAD_ADDRESS;
+    if (Width != 8 && Width != 16 && Width != 32)
+        return AE_BAD_PARAMETER;
     uint16_t port = (uint16_t)Address;
+    ACPI_STATUS status;
+    uint32_t v = Width == 32 ? Value : Value & ((1u << Width) - 1);
+    if (shared_port(port, &v, Width, true, &status))
+        return status;
     switch (Width) {
     case 8:  outb(port, (uint8_t)Value); return AE_OK;
     case 16: outw(port, (uint16_t)Value); return AE_OK;
-    case 32: outl(port, Value); return AE_OK;
-    default: return AE_BAD_PARAMETER;
+    default: outl(port, Value); return AE_OK;
     }
 }
 

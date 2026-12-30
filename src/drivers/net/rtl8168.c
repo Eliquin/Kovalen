@@ -51,6 +51,8 @@
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
 #include "drivers/pci_msi.h"
+#include "drivers/iommu/iommu.h"
+#include "drivers/driver_list.h"
 #include "drivers/timer.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
@@ -135,38 +137,44 @@ struct desc {
 _Static_assert(sizeof(struct desc) == 16, "RTL8168 descriptors are 16 bytes");
 
 /* The chip families, from the XID bits of TxConfig (as in Linux's r8169).
- * `generation`: 0 = RTL8169/8168B..D, 1 = 8168E/F, 2 = 8168G and later. */
+ * `generation`: 0 = RTL8169/8168B..D, 1 = 8168E/F, 2 = 8168G and later.
+ * `dma64`: the family's DMA reaches above 4 GiB (K1057). Linux's r8169
+ * (rtl_init_one) uses a 64-bit DMA mask only from RTL_GIGA_MAC_VER_18
+ * (the 8168C/CP) on: the RTL8169 variants and the 8168B keep 32 bits, as
+ * do we - a ring above 4 GiB on one of them would be written at its
+ * truncated address, somewhere in the kernel's memory. */
 struct family {
     uint16_t mask, xid;
     const char *name;
     uint8_t generation;
+    bool dma64;
 };
 
 static const struct family families[] = {
-    { 0x7cf, 0x502, "RTL8168EP", 2 },
-    { 0x7cf, 0x54a, "RTL8168FP", 2 },
-    { 0x7cf, 0x54b, "RTL8168FP", 2 },
-    { 0x7cf, 0x541, "RTL8168H/8111H", 2 },
-    { 0x7cf, 0x5c8, "RTL8168G/8111G", 2 },
-    { 0x7cf, 0x509, "RTL8168G/8111G", 2 },
-    { 0x7cf, 0x4c1, "RTL8168G/8111G", 2 },
-    { 0x7cf, 0x4c0, "RTL8168G/8111G", 2 },
-    { 0x7c8, 0x488, "RTL8168F/8411", 1 },
-    { 0x7cf, 0x481, "RTL8168F/8111F", 1 },
-    { 0x7cf, 0x480, "RTL8168F/8111F", 1 },
-    { 0x7c8, 0x2c8, "RTL8168E-VL/8111E-VL", 1 },
-    { 0x7cf, 0x2c1, "RTL8168E/8111E", 1 },
-    { 0x7c8, 0x2c0, "RTL8168E/8111E", 1 },
-    { 0x7c8, 0x280, "RTL8168D/8111D", 0 },
-    { 0x7c8, 0x3c0, "RTL8168C/8111C", 0 },
-    { 0x7c8, 0x380, "RTL8168B/8111B", 0 },
-    { 0x7c8, 0x300, "RTL8168B/8111B", 0 },
-    { 0xfc8, 0x980, "RTL8169SC/8110SC", 0 },
-    { 0xfc8, 0x180, "RTL8169SB/8110SB", 0 },
-    { 0xfc8, 0x100, "RTL8169SB/8110SB", 0 },
-    { 0xfc8, 0x040, "RTL8169SC", 0 },
-    { 0xfc8, 0x008, "RTL8169S/8110S", 0 },
-    { 0xfc8, 0x000, "RTL8169", 0 },
+    { 0x7cf, 0x502, "RTL8168EP", 2, true },
+    { 0x7cf, 0x54a, "RTL8168FP", 2, true },
+    { 0x7cf, 0x54b, "RTL8168FP", 2, true },
+    { 0x7cf, 0x541, "RTL8168H/8111H", 2, true },
+    { 0x7cf, 0x5c8, "RTL8168G/8111G", 2, true },
+    { 0x7cf, 0x509, "RTL8168G/8111G", 2, true },
+    { 0x7cf, 0x4c1, "RTL8168G/8111G", 2, true },
+    { 0x7cf, 0x4c0, "RTL8168G/8111G", 2, true },
+    { 0x7c8, 0x488, "RTL8168F/8411", 1, true },
+    { 0x7cf, 0x481, "RTL8168F/8111F", 1, true },
+    { 0x7cf, 0x480, "RTL8168F/8111F", 1, true },
+    { 0x7c8, 0x2c8, "RTL8168E-VL/8111E-VL", 1, true },
+    { 0x7cf, 0x2c1, "RTL8168E/8111E", 1, true },
+    { 0x7c8, 0x2c0, "RTL8168E/8111E", 1, true },
+    { 0x7c8, 0x280, "RTL8168D/8111D", 0, true },
+    { 0x7c8, 0x3c0, "RTL8168C/8111C", 0, true },
+    { 0x7c8, 0x380, "RTL8168B/8111B", 0, false },
+    { 0x7c8, 0x300, "RTL8168B/8111B", 0, false },
+    { 0xfc8, 0x980, "RTL8169SC/8110SC", 0, false },
+    { 0xfc8, 0x180, "RTL8169SB/8110SB", 0, false },
+    { 0xfc8, 0x100, "RTL8169SB/8110SB", 0, false },
+    { 0xfc8, 0x040, "RTL8169SC", 0, false },
+    { 0xfc8, 0x008, "RTL8169S/8110S", 0, false },
+    { 0xfc8, 0x000, "RTL8169", 0, false },
 };
 
 struct rtl {
@@ -176,10 +184,13 @@ struct rtl {
     const struct family *family;        /* NULL: a version we don't know       */
     uint32_t xid;
     bool dead;
+    int  iommu_stop;                    /* 0, or the IOMMU's reason (atomic;
+                                         * rtl_iommu_stopped)                 */
     struct desc *rx, *tx;
     uint8_t *rx_buffers, *tx_buffers;
     phys_addr_t rx_phys, tx_phys, rx_buffers_phys, tx_buffers_phys;
     const struct pci_device *pci;       /* whose DMA memory (NULL in the tests) */
+    bool pcie;                          /* a PCI Express id (0x8168/0x8161)    */
     uint32_t rx_next, tx_next;
     uint32_t tx_clean;                  /* oldest frame not yet sent           */
     bool resetting;                     /* (tx_lock) the rings are being remade */
@@ -203,6 +214,7 @@ static inline void w32(struct rtl *r, uint32_t reg, uint32_t v) { *(volatile uin
 /* Exported for the tests: which family an XID belongs to (NULL: unknown). */
 const char *rtl8168_family_name(uint32_t xid);
 uint32_t rtl8168_link_speed(uint8_t phy_status);
+uint32_t rtl8168_dma_flags(uint32_t xid, bool pcie);
 
 static const struct family *find_family(uint32_t xid)
 {
@@ -216,6 +228,17 @@ const char *rtl8168_family_name(uint32_t xid)
 {
     const struct family *f = find_family(xid);
     return f != NULL ? f->name : NULL;
+}
+
+/* The DMA flags for the rings and buffers (K1057): any address only for a
+ * PCI Express chip of a family known to do 64-bit DMA; DMA_32BIT for the
+ * PCI chips (0x8169/0x8167: RTL8169/8110, whatever their XID says), the
+ * families before the 8168C, and a version the table does not know -
+ * 32-bit memory works on every one of them, 64-bit only on some. */
+uint32_t rtl8168_dma_flags(uint32_t xid, bool pcie)
+{
+    const struct family *f = find_family(xid);
+    return pcie && f != NULL && f->dma64 ? 0 : DMA_32BIT;
 }
 
 /* Unknown versions are newer than the table (it ends where Realtek's
@@ -305,7 +328,7 @@ static const char *phy_power_up(struct rtl *r)
 static int rtl_transmit(struct netdev *dev, const void *frame, size_t length)
 {
     struct rtl *r = dev->driver_data;
-    if (r->dead)
+    if (r->dead || __atomic_load_n(&r->iommu_stop, __ATOMIC_ACQUIRE) != 0)
         return -EIO;
     if (!dev->link_up)
         return -ENETDOWN;
@@ -419,6 +442,13 @@ static void rtl_poll(struct netdev *dev)
     struct rtl *r = dev->driver_data;
     if (r->dead)
         return;
+    /* The IOMMU stopped its DMA (K1050): given up at once - link down,
+     * no restart (bus mastering is forbidden for this boot). */
+    if (__atomic_load_n(&r->iommu_stop, __ATOMIC_ACQUIRE) != 0) {
+        r->dead = true;
+        netdev_set_link(&r->dev, false, 0, false);
+        return;
+    }
     update_link(r);
     if (r->dead || !rtl_check(r) || r->dead)
         return;
@@ -564,12 +594,14 @@ static const char *rtl_start(struct rtl *r)
     if (!mac_valid(r->dev.mac))
         return "no valid MAC address";
 
-    /* (The *_phys fields hold the addresses the CARD uses: mm/dma.h.) */
-    r->rx = dma_alloc_coherent(r->pci, PAGE_SIZE, 0, &r->rx_phys);
-    r->tx = dma_alloc_coherent(r->pci, PAGE_SIZE, 0, &r->tx_phys);
-    r->rx_buffers = dma_alloc_coherent(r->pci, RX_COUNT * BUFFER_SIZE, 0,
+    /* (The *_phys fields hold the addresses the CARD uses: mm/dma.h.)
+     * Below 4 GiB unless the family is known to reach higher (K1057). */
+    uint32_t dma_flags = rtl8168_dma_flags(r->xid, r->pcie);
+    r->rx = dma_alloc_coherent(r->pci, PAGE_SIZE, dma_flags, &r->rx_phys);
+    r->tx = dma_alloc_coherent(r->pci, PAGE_SIZE, dma_flags, &r->tx_phys);
+    r->rx_buffers = dma_alloc_coherent(r->pci, RX_COUNT * BUFFER_SIZE, dma_flags,
                                        &r->rx_buffers_phys);
-    r->tx_buffers = dma_alloc_coherent(r->pci, TX_COUNT * BUFFER_SIZE, 0,
+    r->tx_buffers = dma_alloc_coherent(r->pci, TX_COUNT * BUFFER_SIZE, dma_flags,
                                        &r->tx_buffers_phys);
     if (!r->rx || !r->tx || !r->rx_buffers || !r->tx_buffers)
         return "out of memory for the rings";
@@ -698,6 +730,59 @@ static void rtl_cleanup(struct rtl *r)
     r->rx_phys = r->tx_phys = r->rx_buffers_phys = r->tx_buffers_phys = 0;
 }
 
+/* The IOMMU stopped the chip's DMA (iommu.h STOPPED DEVICES): its
+ * thread, no locks. Flag it and wake the net thread, whose next poll
+ * gives the chip up; sends are refused from now on. */
+static void rtl_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                              void *context)
+{
+    struct rtl *r = context;
+    __atomic_store_n(&r->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    netdev_kick();
+    iommu_report_stop(DRIVER_RTL8168, pci,
+                      r->dev.ifname[0] != '\0' ? r->dev.ifname : "rtl8168", why);
+}
+
+const char *rtl8168_test_iommu_stop(void)
+{
+    struct rtl *r = kzalloc(sizeof *r);
+    uint8_t *regs = kzalloc(0x100);
+    /* A receive ring the card owns (nothing received), so that a poll
+     * which missed the stop reads nothing instead of a NULL ring. */
+    struct desc *rx = kzalloc(RX_COUNT * sizeof *rx);
+    if (r == NULL || regs == NULL || rx == NULL) {
+        kfree(r);
+        kfree(regs);
+        kfree(rx);
+        return "no memory";
+    }
+    for (int i = 0; i < RX_COUNT; i++)
+        rx[i].opts1 = DESC_OWN;
+    r->rx = rx;
+    /* Registers that are RAM saying "link up, 1000 Mbit/s, full duplex". */
+    regs[REG_PHYSTATUS] = PHY_LINK | PHY_FULL_DUPLEX | 0x10;
+    r->regs = regs;
+    r->tx_lock = (struct spinlock)SPINLOCK_INIT("rtl8168 test");
+    strlcpy(r->dev.ifname, "rtltest", sizeof r->dev.ifname);
+    r->dev.ops = &rtl_ops;
+    r->dev.driver_data = r;
+    update_link(r);
+    const char *problem = r->dev.link_up ? NULL : "the pretend link is not up";
+    uint8_t frame[64] = { 0 };
+    rtl_iommu_stopped(NULL, IOMMU_STOP_QUARANTINE, r);
+    if (problem == NULL && rtl_transmit(&r->dev, frame, sizeof frame) != -EIO)
+        problem = "a send after the stop was not refused";
+    rtl_poll(&r->dev);
+    if (problem == NULL && !r->dead)
+        problem = "the chip was not given up";
+    else if (problem == NULL && r->dev.link_up)
+        problem = "the link stayed up";
+    kfree(rx);
+    kfree(regs);
+    kfree(r);
+    return problem;
+}
+
 const char *rtl8168_test_start(volatile uint8_t *regs)
 {
     struct rtl r;
@@ -776,6 +861,7 @@ int rtl8168_probe(const struct pci_device *pci)
     r->tx_lock = (struct spinlock)SPINLOCK_INIT("rtl8168 tx");
     r->irq = -1;
     r->pci = pci;
+    r->pcie = pcie;
     r->regs_size = bar->size;
     r->regs = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
     if (r->regs == NULL) {
@@ -796,6 +882,8 @@ int rtl8168_probe(const struct pci_device *pci)
         dev->driver_data = r;
         if (netdev_register(dev) < 0)
             problem = "too many network adapters";
+        else    /* r lives for good: told at once if the IOMMU stops it (K1050) */
+            (void)iommu_on_stop(pci, rtl_iommu_stopped, r);
     }
     if (problem != NULL) {
         klog_warn("Realtek network chip at %02x:%02x.%u: %s; not used", pci->bus, pci->slot,

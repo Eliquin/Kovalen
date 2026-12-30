@@ -85,9 +85,9 @@ read are done and its findings have verdicts.
 - [x] 7. src/proc
 - [x] 8. src/security, src/session
 - [x] 9. src/block, src/fs
-- [ ] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
-- [ ] 11. src/net
-- [ ] 12. src/input
+- [x] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
+- [x] 11. src/net
+- [x] 12. src/input
 - [ ] 13. src/shell, src/test
 - [ ] 14. user/musl, user/lib, user/rust, user/csharp (the language platforms)
 - [ ] 15. user/kui, user/wm, user/look (toolkit and desktop)
@@ -131,6 +131,26 @@ and PLAN.md's K-rows of their audits)
   down as debt (K1016-K1019, the maturity rows), 1 true but not reachable
   (K1016 d), none wrong. FUNCTIONAL BUT INCOMPLETE: safe on hostile disks
   and power cuts; speed and server features are K1017-K1019.
+- **10-12. src/drivers, src/net, src/input** (30 December 2026, K1049-K1078;
+  BUGS_AND_RISKS.md section 10-12): eight fresh reviews (storage and USB;
+  network cards, Wi-Fi and audio; ACPI, PCI, IOMMU and power; input and
+  console; network correctness; network security; driver concurrency;
+  hostile devices), each covering the owner's full request (maturity per
+  feature, power and idle, architecture, missing capabilities, human-AI
+  readiness, baselines). All claims checked against the code: 2 high and
+  17 medium confirmed and fixed with tests that fail without them (the
+  high ones: an NVMe health query in the watchdog round could make the
+  HPET NMI watchdog reset the machine, K1049; ACPICA's own locks cut after
+  30 s, letting two threads into the interpreter, K1053); 3 plausible and
+  written down for hardware to decide (K1069); the lows true and written
+  down (K1070-K1072); 1 wrong (the UVC overflow, withdrawn by its
+  reviewer). A fresh review of the fixes found 9 more (2 medium: AML's
+  partial PCI writes clearing status bits, root's socket reserve
+  bypassable; 7 low): 8 confirmed and fixed with tests, 1 in part (an
+  AHCI port's loss does not fail the whole driver). No device, radio,
+  packet or picture can corrupt memory, hang the kernel or get past a
+  permission. FUNCTIONAL BUT INCOMPLETE (K1073-K1075): sound for this
+  laptop; docks, IPv6, WPA3/PMF and server load are missing.
 
 ## Cross-cutting weaknesses
 

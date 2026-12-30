@@ -5,6 +5,9 @@
  *                 the system: the timer interrupt preempts it)
  *   spin sleep    sleep forever (a kill must wake it up)
  *   spin read     wait for keyboard input forever
+ *   spin echo     read the console forever and print what came, as
+ *                 "spin got: ..." (K1066: a background job must not get
+ *                 the shell's lines; termtest kosh-background)
  *   spin port     wait for a message on a port forever
  *   spin N        burn CPU for N milliseconds, then exit with code 0
  *   spin flood    write to its output without end and without a newline
@@ -32,6 +35,15 @@ int main(int argc, char **argv)
     } else if (strcmp(mode, "read") == 0) {
         for (;;)
             getchar();
+    } else if (strcmp(mode, "echo") == 0) {
+        for (;;) {
+            char text[128];
+            long n = console_read(text, sizeof text - 1);
+            if (n < 0)
+                return 1;               /* interrupted or the window gone */
+            text[n] = '\0';
+            printf("spin got: %s\n", text);
+        }
     } else if (strcmp(mode, "port") == 0) {
         int port = port_create();
         char buffer[16];

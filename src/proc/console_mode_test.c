@@ -70,7 +70,7 @@ static int set(uint32_t flags, uint8_t min, uint8_t time, int64_t pid)
 static long take(char *out, size_t max, bool timed)
 {
     return console_mode_read(console_state_of(NULL), out, max, timed,
-                             timer_deadline_ms(1000));
+                             timer_deadline_ms(1000), NULL);
 }
 
 KTEST(console_line_mode_edits_echoes_and_hides_a_password)
@@ -129,7 +129,7 @@ KTEST(console_line_mode_edits_echoes_and_hides_a_password)
     KCHECK_STR_EQ(echo, "");
 
     /* Nothing typed: a timed read gives 0 when its time is up. */
-    KCHECK_EQ(console_mode_read(s, line, sizeof line, true, timer_deadline_ms(20)), 0);
+    KCHECK_EQ(console_mode_read(s, line, sizeof line, true, timer_deadline_ms(20), NULL), 0);
     fresh();
 }
 
@@ -246,5 +246,35 @@ KTEST(console_mode_comes_back_when_the_program_that_set_it_ends)
     KCHECK_EQ(console_mode_set(s, OUTER_PID, &raw, true), 0);
     char out[8];
     KCHECK_EQ(take(out, sizeof out, false), 0);
+    fresh();
+}
+
+/* Fresh review (30 December 2026), K1066: the foreground changes right
+ * after a line-mode read took an ESC, before the rest of the key. */
+static void move_the_gate(void)
+{
+    tty_gate_changed();
+}
+
+KTEST(console_an_escape_sequence_is_never_split_by_a_stale_gate)
+{
+    char line[32];
+    fresh();
+    KCHECK_EQ(set(CONSOLE_LINE_MODE | CONSOLE_SIGNALS, 1, 0, OUTER_PID), 0);
+    /* An arrow key (one whole sequence, as tty.c puts it in), then a line. */
+    KCHECK(tty_push("\x1b[Ax\n", 5));
+    uint64_t gate = tty_gate_generation();
+    console_mode_after_escape_for_tests(move_the_gate);
+    long first = console_mode_read(console_state_of(NULL), line, sizeof line, true,
+                                   timer_deadline_ms(1000), &gate);
+    console_mode_after_escape_for_tests(NULL);
+    /* The stale reader stops - but only after the whole arrow, which was
+     * its own key: it is dropped, as an arrow always is. */
+    KCHECK_EQ(first, -ESTALE);
+    /* The next reader gets the line, not "[A" as typed text. */
+    memset(line, 0, sizeof line);
+    long n = take(line, sizeof line - 1, true);
+    KCHECK_EQ(n, 2);
+    KCHECK_STR_EQ(line, "x\n");
     fresh();
 }

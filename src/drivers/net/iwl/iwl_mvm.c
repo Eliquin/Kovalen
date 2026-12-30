@@ -196,6 +196,17 @@ static void rx_mpdu(struct iwl *d, const uint8_t *p, size_t n)
     wifi_hw_rx(&d->hw, f, len, signal, channel);
 }
 
+/* A TX response or flush answer for slots already given back (iwl.h,
+ * iwl_txq_reclaim): counted, traced the first times, nothing else. */
+static void stale_ack(struct iwl *d, const char *what, unsigned queue, unsigned ssn,
+                      const struct iwl_txq *q)
+{
+    d->tx_stale_acks++;
+    if (d->tx_stale_acks <= 20 || d->tx_stale_acks % 100 == 0)
+        wifi_trace("iwl: a late %s for queue %u names slot %u, already given back "
+                   "(in flight %u..%u); ignored", what, queue, ssn, q->read, q->write);
+}
+
 static void tx_response(struct iwl *d, const uint8_t *p, size_t n)
 {
     if (n < 44)
@@ -214,8 +225,16 @@ static void tx_response(struct iwl *d, const uint8_t *p, size_t n)
     unsigned ssn = le32_get(p + at) & 0xFFF;
     struct iwl_txq *q = d->dataq.used && d->dataq.id == queue ? &d->dataq
                       : d->mgmtq.used && d->mgmtq.id == queue ? &d->mgmtq : NULL;
-    if (q != NULL)
-        iwl_txq_reclaim(q, ssn);
+    enum iwl_reclaim r = q != NULL ? iwl_txq_reclaim(q, ssn, timer_uptime_ms())
+                                   : IWL_RECLAIM_DONE;
+    if (r == IWL_RECLAIM_STALE) {
+        stale_ack(d, "TX response", queue, ssn, q);
+    } else if (r == IWL_RECLAIM_BAD) {
+        char what[96];
+        ksnprintf(what, sizeof what, "a TX response for queue %u names slot %u, outside the "
+                  "frames in flight (%u..%u)", queue, ssn, q->read, q->write);
+        iwl_trans_firmware_fault(d, what);
+    }
 }
 
 /* What a MISSED_BEACONS_NOTIFICATION means (iwl.h). */
@@ -1167,8 +1186,17 @@ static void flush_answer(struct iwl *d)
                           : d->dataq.used && d->dataq.id == queue ? &d->dataq : NULL;
         wifi_trace("iwl: flushed queue %u (TID %u): read %u -> %u", queue, le16_get(e),
                    le16_get(e + 4), after);
-        if (q != NULL)
-            iwl_txq_reclaim(q, after);
+        enum iwl_reclaim r = q != NULL ? iwl_txq_reclaim(q, after, timer_uptime_ms())
+                                       : IWL_RECLAIM_DONE;
+        if (r == IWL_RECLAIM_STALE) {
+            stale_ack(d, "flush answer", queue, after, q);
+        } else if (r == IWL_RECLAIM_BAD) {
+            char what[96];
+            ksnprintf(what, sizeof what, "a flush of queue %u names slot %u, outside the "
+                      "frames in flight (%u..%u)", queue, after, q->read, q->write);
+            iwl_trans_firmware_fault(d, what);
+            return;
+        }
     }
 }
 
@@ -1408,6 +1436,26 @@ static void card_gone(struct iwl *d)
 static void op_poll(struct wifi_hw *hw)
 {
     struct iwl *d = dev_of(hw);
+    if (__atomic_load_n(&d->iommu_stop, __ATOMIC_ACQUIRE) != 0) {
+        /* The IOMMU stopped the card's DMA (K1050): given up for this
+         * boot - no firmware restart (it could not reach its memory). */
+        if (!d->iommu_stop_seen) {
+            d->iommu_stop_seen = true;
+            d->fw_error = false;
+            d->dead = true;
+            wifi_log(KLOG_FAIL, "iwl: the card's DMA was stopped by the IOMMU; Wi-Fi is off "
+                     "for this boot");
+            wifi_hw_status(&d->hw, true, false,
+                           "The Wi-Fi card was stopped by the IOMMU (DMA isolation) for this "
+                           "boot; restart the computer to use it again");
+            if (d->scanning) {
+                d->scanning = false;
+                wifi_hw_scan_done(&d->hw, true);
+            }
+            wifi_hw_lost(&d->hw);
+        }
+        return;
+    }
     if (d->fw_error) {
         /* Here, on the wifi thread between two rounds of its loop, with
          * no command waiting and no lock held - not inside the command
@@ -1432,6 +1480,10 @@ static void op_poll(struct wifi_hw *hw)
         wifi_log(KLOG_WARN, "iwl: radio switch: %s", off ? "off" : "on");
     }
     iwl_rx_poll(d);
+    /* A firmware that stopped serving a TX queue without crashing would
+     * leave op_tx at -EAGAIN for ever: restarted on the next poll. */
+    if (iwl_tx_watchdog(d, timer_uptime_ms()))
+        return;
     iwl_irq_rearm(d);
 }
 

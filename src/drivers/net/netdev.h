@@ -308,6 +308,11 @@ void        e1000_test_stop_sending(struct netdev *dev);
  * that never leaves its reset): it must be given up within its time
  * limits, its link down. Returns NULL or what went wrong. */
 const char *rtl8168_test_restart_gives_up(volatile uint8_t *regs);
+/* Tests (K1050): a pretend card (registers in RAM, link up) whose DMA the
+ * IOMMU stops: sends must be refused at once and its next poll must give
+ * it up, link down. NULL, or what went wrong. */
+const char *e1000_test_iommu_stop(void);
+const char *rtl8168_test_iommu_stop(void);
 const char *iwl_test_start(volatile uint8_t *regs);
 
 /* Wait for a 32-bit register to show `value` under `mask`, up to

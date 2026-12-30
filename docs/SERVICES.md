@@ -90,8 +90,12 @@ the user and group to run as (root only), the flags
 `PROCESS_SPAWN_NEW_GROUP`, `PROCESS_SPAWN_PROTECTED` (process 1 only, and
 only for programs in `/bin`: `securityk`), `PROCESS_SPAWN_FOREGROUND`
 (the process starts owning the keyboard and screen; process 1 and the
-session manager only) and `PROCESS_SPAWN_SESSION_MANAGER` (process 1
-only: marks the session service, section 7). It returns the pid and a
+session manager only), `PROCESS_SPAWN_SESSION_MANAGER` (process 1
+only: marks the session service, section 7) and
+`PROCESS_SPAWN_BACKGROUND` (anyone; a shell's background job, kosh's
+`prog &`: it and what it starts are not in their console's foreground
+though the shell is - no console reads, no keyboard grab, none of the
+foreground's rights; K1066). It returns the pid and a
 process handle at once, so there is no moment where the process exists
 but can't be watched.
 
@@ -509,6 +513,17 @@ later one opens the rescue console in a thread of its own, with that
 reason, and no services start. The chipset's hardware watchdog, for a
 hang the watchdog thread can't see, is K371 (G6).
 
+The watchdog thread's own rounds never wait on a device (K1049): its
+look at the NVMe disks' health copies a snapshot that each disk's
+`nvmeN health` thread keeps (at most once a second, a 5 s limit per
+query, a 5 minute pause after one goes unanswered, never a controller
+reset), so a stalled disk cannot make the HPET NMI watchdog judge the
+watchdog thread stalled and restart the machine. When that watchdog does
+restart a release kernel, it uses the same chain as `power restart`
+(K1052, `drivers/platform_reset.c`): the FADT's reset register, then the
+keyboard controller, then port 0xCF9, then a triple fault - no locks, so
+it works from the NMI.
+
 When the kernel's part ends, one line says where the time went:
 `Boot complete in 854 ms from the kernel's first instruction (timer:
 294 ms); slowest: core drivers 310 ms, ...` (the three slowest stages).
@@ -591,6 +606,20 @@ If `netk` ends after it answered message 1, the handshake is a time-out
 ("cut short"), retried - never "wrong password", which would stop the
 station trying: the kernel tells by a number that moves on whenever a
 service attaches or ends (`net_service_generation`).
+Nor is a handshake that ends after `netk` answered message 1 - the access
+point's silence, or a deauthentication - "wrong password" on its own
+(K1065): anyone in radio range can forge a deauthentication, and an
+impostor access point with the network's name never sends message 3. It
+is `NET_WIFI_FAIL_HANDSHAKE`, tried again, and that access point is
+passed over for a minute when the network has another in range; only
+two such failures in a row on the same access point (its silence, or a
+reason that means the handshake failed: 14, 15, 23) are "wrong password".
+A network this connection already worked on is tried again even then.
+A lost connection is tried 5 times - the first after 1 s, the rest 3
+minutes apart (owner, 30 December 2026) - and then given up as a
+Disconnect is: auto-connect pauses until the person connects again or
+switches Wi-Fi off and on, so a network that is gone or whose password
+changed costs no more radio time or battery.
 A restarted `netk` attaches, hears every adapter's state and asks for
 addresses again where there are none.
 

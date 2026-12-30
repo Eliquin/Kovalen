@@ -26,7 +26,8 @@
  *     translation is NOT switched off - that would let every device it
  *     guards reach all of memory - but every device behind it has its DMA
  *     stopped (bus mastering off, and kept off: pci_forbid_dma), except
- *     the display devices, whose scan-out the screen needs; their drivers
+ *     the display the screen is drawn through, whose scan-out the screen
+ *     needs; their drivers
  *     are told (iommu_on_stop), new mappings for them fail with -EIO, and
  *     the log and the driver list say so. A machine whose disks and
  *     network stop is a bad day; one whose devices may write anywhere is
@@ -40,9 +41,15 @@
  *     some machines but not all). An integrated GPU is part of the
  *     processor, not a device someone can plug in, so leaving it
  *     untranslated gives up little.
- *   - Display devices on other units (an NVIDIA GPU behind a PCIe port,
- *     which on the Legion may drive the screen when its "hybrid mode" is
- *     off) keep passthrough for the same reason.
+ *   - The display the screen is drawn through (pci_picture_device(): the
+ *     boot framebuffer lies in one of its BARs) keeps passthrough on any
+ *     other unit for the same reason - an NVIDIA GPU behind a PCIe port,
+ *     which on the Legion drives the screen when its "hybrid mode" is
+ *     off. ONLY that one (K1055): another display function - the same
+ *     NVIDIA GPU in hybrid mode, held off with no driver - is blocked,
+ *     stopped and quarantined like any device. If the picture's device is
+ *     not known, every display keeps passthrough, as before, and the log
+ *     says so.
  *
  * WHEN DEVICES CHANGE DOMAIN
  *   enable:   every device of the unit whose bus mastering is on ->
@@ -51,19 +58,21 @@
  *             -> blocked at once (G6): it is doing no DMA, so nothing
  *             breaks, and if a driver later switches bus mastering on it
  *             reaches nothing until that driver's first DMA allocation
- *             gives it its own domain. Display devices: passthrough, always
+ *             gives it its own domain. The screen's display: passthrough,
+ *             always
  *   claim:    the driver's first DMA allocation -> its private domain, with
  *             the firmware's RMRR regions for it identity-mapped. Drivers
  *             allocate after resetting their device, so it is quiet.
- *   lockdown: end of boot: every device still in passthrough and not a
- *             display -> blocked (an empty domain, or one with only its
+ *   lockdown: end of boot: every device still in passthrough and not the
+ *             screen's display -> blocked (an empty domain, or one with only its
  *             RMRRs). A device without a driver has no reason to do DMA.
  *   quarantine (G6): a device that makes more than QUARANTINE_FAULTS
  *             refused accesses within a second is not mistaken any more -
  *             it is broken or hostile: its DMA is stopped (bus mastering
  *             off and kept off), its context entry blocked, its driver
- *             told (iommu_on_stop), and the log says so. Display devices
- *             only get the log line (the screen is scanned out by them).
+ *             told (iommu_on_stop), and the log says so. The screen's
+ *             display only gets the log line (the screen is scanned out
+ *             by it).
  *
  * LOCKING
  * `lock` (a mutex: the waits sleep) serialises all table changes and
@@ -259,7 +268,9 @@ struct device {
     uint8_t  bus, devfn;
     struct unit *unit;              /* NULL: no unit guards it                */
     enum iommu_device_state state;
-    bool     display;
+    bool     display;               /* PCI class 0x03 (any display function)  */
+    bool     scanout;               /* the one the screen is drawn through:
+                                     * never blocked or stopped (K1055)     */
     bool     has_rmrr;
     uint32_t did;                   /* own domain id; 0 = none yet            */
     struct iommu_pagetable pt;      /* own domain (root PHYS_NULL = none)     */
@@ -483,13 +494,13 @@ static bool invalidate_iotlb(struct unit *u)
 /*
  * Stop one device's DMA for good (lock held): bus mastering off and kept
  * off (pci_forbid_dma), state blocked; its driver is told later, outside
- * the lock (tell_drivers). Display devices are left running (the screen
- * is scanned out by them) - the caller says so in the log. True if it was
+ * the lock (tell_drivers). The screen's display is left running (the
+ * screen is scanned out by it) - the caller says so in the log. True if it was
  * stopped now.
  */
 static bool stop_device(struct device *d, enum iommu_stop_reason why)
 {
-    if (d->display || d->stopped)
+    if (d->scanout || d->stopped)
         return false;
     pci_forbid_dma(d->pci, true);
     d->stopped = true;
@@ -521,7 +532,7 @@ static void unit_fail(struct unit *u, const char *what)
         if (stop_device(d, IOMMU_STOP_UNIT_FAILED)) {
             __atomic_store_n(&d->quarantine_due, false, __ATOMIC_RELAXED);
             stopped++;
-        } else if (d->display) {
+        } else if (d->scanout) {
             displays++;
         }
     }
@@ -529,8 +540,8 @@ static void unit_fail(struct unit *u, const char *what)
               "is stopped (bus mastering off), translation stays on - nothing is let through "
               "untranslated", u->name, what, stopped);
     if (displays > 0)
-        klog_warn("IOMMU %s: %zu display device(s) behind it keep running (the screen is "
-                  "scanned out by them)", u->name, displays);
+        klog_warn("IOMMU %s: the display the screen is drawn through keeps running (the "
+                  "screen is scanned out by it)", u->name);
     driver_fail(DRIVER_IOMMU, u->name, "stopped answering: its devices' DMA is stopped");
     /* Told outside the lock: iommu_poll_faults' loop does it for every
      * device that is stopped and not yet told. */
@@ -851,7 +862,7 @@ static void stop_and_tell(void)
         struct device *d = &devices[i];
         if (__atomic_exchange_n(&d->quarantine_due, false, __ATOMIC_ACQ_REL)) {
             uint32_t seen = d->fault_window_count;
-            if (d->display) {
+            if (d->scanout) {
                 klog_warn("IOMMU: display %02x:%02x.%u made %u refused accesses in a second; "
                           "it keeps running (the screen is scanned out by it)", d->bus,
                           d->devfn >> 3, d->devfn & 7, seen);
@@ -972,6 +983,40 @@ bool iommu_device_stopped(const struct pci_device *dev)
     bool stopped = d != NULL && d->stopped;
     mutex_unlock(&lock);
     return stopped;
+}
+
+const char *iommu_stop_reason_text(enum iommu_stop_reason why)
+{
+    switch (why) {
+    case IOMMU_STOP_QUARANTINE:  return "too many refused DMA accesses in a second";
+    case IOMMU_STOP_UNIT_FAILED: return "its IOMMU unit failed";
+    }
+    return "for an unknown reason";
+}
+
+void iommu_report_stop(int driver, const struct pci_device *pci, const char *name,
+                       enum iommu_stop_reason why)
+{
+    char where[16] = "pretend";
+    if (pci != NULL)
+        driver_pci_name(pci, where);
+    char text[96];
+    ksnprintf(text, sizeof text, "stopped by the IOMMU (%s); its driver gave it up",
+              iommu_stop_reason_text(why));
+    klog_fail("%s (%s): %s", name != NULL ? name : "a device", where, text);
+    if (pci == NULL)
+        return;
+    driver_detach((enum driver_id)driver, where);
+    driver_fail((enum driver_id)driver, where, text);
+}
+
+iommu_stop_fn iommu_test_stop_fn(const struct pci_device *dev)
+{
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    iommu_stop_fn fn = d != NULL ? d->on_stop : NULL;
+    mutex_unlock(&lock);
+    return fn;
 }
 
 uint32_t iommu_test_quarantine_limit(uint32_t per_second)
@@ -1320,13 +1365,14 @@ static const char *unit_start(struct unit *u)
     /* Every device it guards: pass-through if its bus mastering is on (it
      * may be doing DMA the firmware started), blocked if it is off (G6: it
      * does none, so it needs none - until a driver's first allocation
-     * gives it its own domain). Display devices: pass-through always. */
+     * gives it its own domain). The display the screen is drawn through:
+     * pass-through always (K1055: only that one). */
     size_t quiet = 0;
     for (size_t i = 0; i < device_count; i++) {
         struct device *d = &devices[i];
         if (d->unit != u)
             continue;
-        bool blocked = !d->display && !pci_bus_master(d->pci);
+        bool blocked = !d->scanout && !pci_bus_master(d->pci);
         int err = !blocked ? set_context(u, d, PHYS_NULL, DID_PASSTHROUGH)
                 : d->has_rmrr ? own_domain(d)
                               : set_context(u, d, u->blocked.root, DID_BLOCKED);
@@ -1414,6 +1460,15 @@ static void assign_devices(void)
         for (size_t s = 0; s < u->desc->scope_count; s++)
             u->resolved[s] = dmar_resolve_scope(&u->desc->scopes[s], config_read, &u->targets[s]);
     }
+    /* K1055: only the display the boot picture comes from (pci.c found it:
+     * the framebuffer is inside one of its BARs) is the screen's; another
+     * display function - the Legion's NVIDIA GPU in hybrid mode, held off
+     * with no driver - is a device like any other. If the picture's device
+     * is unknown (no framebuffer in any display's BARs), every display is
+     * kept, as before K1055: a black screen is worse than a wider gap, and
+     * the log says so. */
+    const struct pci_device *picture = pci_picture_device();
+    size_t display_functions = 0;
     device_count = 0;
     for (size_t i = 0; i < pci_device_count() && device_count < PCI_MAX_DEVICES; i++) {
         const struct pci_device *pci = pci_device_at(i);
@@ -1423,6 +1478,8 @@ static void assign_devices(void)
         d->bus = pci->bus;
         d->devfn = (uint8_t)(pci->slot << 3 | pci->function);
         d->display = pci->class_code == 0x03;
+        d->scanout = d->display && (picture == NULL || pci == picture);
+        display_functions += d->display;
         d->unit = unit_for(d->bus, d->devfn);
         d->state = IOMMU_DEVICE_UNTRANSLATED;
         for (size_t r = 0; r < dmar.rmrr_count && !d->has_rmrr; r++) {
@@ -1435,6 +1492,9 @@ static void assign_devices(void)
             }
         }
     }
+    if (picture == NULL && display_functions > 0)
+        klog_warn("IOMMU: the boot picture's display is not known; all %zu display function(s) "
+                  "keep pass-through", display_functions);
     for (size_t i = 0; i < unit_count; i++) {
         struct unit *u = &units[i];
         size_t guarded = 0, displays = 0;
@@ -1938,7 +1998,7 @@ int iommu_test_passthrough(const struct pci_device *dev)
     mutex_lock(&lock);
     struct device *d = find_device(dev);
     int err = d == NULL || d->unit == NULL || !d->unit->translating || d->unit->failed ||
-              d->display || d->has_rmrr || d->state != IOMMU_DEVICE_BLOCKED ? -EINVAL
+              d->scanout || d->has_rmrr || d->state != IOMMU_DEVICE_BLOCKED ? -EINVAL
             : set_context(d->unit, d, PHYS_NULL, DID_PASSTHROUGH);
     if (err == 0)
         d->state = IOMMU_DEVICE_PASSTHROUGH;
@@ -1957,7 +2017,7 @@ size_t iommu_lockdown(void)
         if (d->unit == NULL || !d->unit->translating || d->unit->failed ||
             d->state != IOMMU_DEVICE_PASSTHROUGH)
             continue;
-        if (d->display) {
+        if (d->scanout) {
             kept++;
             continue;
         }
@@ -1986,7 +2046,7 @@ size_t iommu_lockdown(void)
             "%zu without one blocked", private_count, blocked);
     if (kept > 0)
         klog_detail("%zu display device(s) keep reaching all memory (the screen is drawn "
-                    "through them)", kept);
+                    "through %s)", kept, kept == 1 ? "it" : "them: which one is not known");
     for (size_t i = 0; i < unit_count; i++)
         if (units[i].ir == IR_READY)
             klog_info("Interrupt remapping: IOMMU %s is ready but no device proved an "

@@ -106,6 +106,14 @@ If it stops early, the last lines say why. Some likely failures:
   reconnects (`Lost the connection to ...`, `trying ... again`,
   `connected to ...`). Please send the log whenever this happens: the
   restart itself has only been tested without the card.
+- **`firmware error: TX queue N made no progress for ... ms`**: the
+  firmware stopped answering frames without crashing (no error log of
+  its own). After 2.5 s without progress Kovalen restarts it the same
+  way (K1058). **`a TX response for queue N names slot ...`** is a
+  firmware answer that named a frame it was never given: restarted too.
+  **`iwl: a late TX response for queue N names slot ..., already given
+  back; ignored`** (trace) is harmless: an answer that came after a
+  flush had already finished those frames.
 - **`3 restarts within 5 minutes is the limit`**: the firmware kept
   stopping, so Wi-Fi stays off (the flyout says so). Likewise
   **`the card could not be stopped cleanly`** or **`the firmware restart
@@ -148,9 +156,19 @@ Then try:
   password needed now: the network was saved);
 - restart Kovalen: it reconnects to the saved network by itself;
 - `wifi forget "Network name"`;
-- in the flyout, a wrong password: it should say the password was wrong;
+- in the flyout, a wrong password: it should say the password was wrong
+  - after a few seconds, as Kovalen tries a second time by itself first:
+  one failed handshake is no proof (a forged frame or an impostor access
+  point ends one just the same), two in a row on the same access point
+  are (PLAN.md K1065); in between it says "the secure connection could
+  not be set up (trying again)";
 - walking away from the router: *"the network is out of reach"*, then it
-  reconnects when you come back.
+  reconnects when you come back - within about 12 minutes: a lost
+  connection is tried 5 times (the first after 1 s, the rest 3 minutes
+  apart), then Kovalen gives up as if you had pressed Disconnect
+  (*"gave up after 5 tries ...; connect again to retry"*) and stops
+  joining that network by itself until you connect again or switch
+  Wi-Fi off and on.
 
 In Settings > Network, the Wi-Fi card switches the radio on and off and
 lists the saved networks with a **Forget** button each.

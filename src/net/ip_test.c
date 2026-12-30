@@ -120,6 +120,58 @@ KTEST(inet_checksum_includes_the_pseudo_header)
                          sizeof udp) != 0);
 }
 
+/* K1062: SipHash-2-4, the IP IDs' keyed hash, against the paper's own
+ * test vectors (key 00..0f, message 00..len-1). */
+KTEST(ip_id_hash_is_siphash_2_4)
+{
+    uint8_t key[16], message[16];
+    for (int i = 0; i < 16; i++)
+        key[i] = message[i] = (uint8_t)i;
+    KCHECK_EQ(ip_siphash24(key, message, 0), 0x726fdb47dd0e0e31ull);
+    KCHECK_EQ(ip_siphash24(key, message, 8), 0x93f5f5799a932462ull);
+    KCHECK_EQ(ip_siphash24(key, message, 15), 0xa129ca6149be45e5ull);
+}
+
+/* The ID of one UDP packet we send from ME to `to` (the tap has it). */
+static bool id_sent_to(uint32_t to, uint16_t *id)
+{
+    uint8_t payload[8] = { 0 };
+    size_t before = sent();
+    if (ip_send(ME, to, IP_PROTO_UDP, payload, sizeof payload) != 0 || sent() != before + 1)
+        return false;
+    uint64_t flags = spin_lock_irqsave(&tap_lock);
+    *id = be16(last_sent + 4);
+    spin_unlock_irqrestore(&tap_lock, flags);
+    return true;
+}
+
+/* K1062: what we send to one machine must not show in the IDs another
+ * sees. Before, one counter for the whole machine: A's next ID was its
+ * last plus every packet sent to anyone meanwhile. Now A's go up by one
+ * per packet to A, whatever went to B. (A and B share a counter with
+ * chance 1/2048: two different Bs are tried, and one must leave A's
+ * sequence alone - a global counter fails both.) */
+KTEST(ip_ids_to_two_destinations_tell_nothing_of_each_other)
+{
+    ip_set_test_tap(tap, 1500);
+    const uint32_t a = PEER;
+    const uint32_t others[2] = { NET_IPV4(192, 0, 2, 77), NET_IPV4(198, 51, 100, 99) };
+    bool untouched = false;
+    for (int round = 0; round < 2; round++) {
+        uint16_t a1, a2, b[5];
+        KCHECK(id_sent_to(a, &a1));
+        for (int i = 0; i < 5; i++)
+            KCHECK(id_sent_to(others[round], &b[i]));
+        KCHECK(id_sent_to(a, &a2));
+        /* B's own run is one by one (unique while fragments live). */
+        for (int i = 1; i < 5; i++)
+            KCHECK_EQ((uint16_t)(b[i] - b[i - 1]), 1);
+        untouched |= (uint16_t)(a2 - a1) == 1;
+    }
+    KCHECK(untouched);
+    ip_set_test_tap(NULL, 0);
+}
+
 KTEST(ip_reassembles_fragments_in_any_order)
 {
     fill();

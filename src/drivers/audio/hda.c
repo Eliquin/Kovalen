@@ -53,7 +53,11 @@
  *
  * ROBUSTNESS: every wait has a time limit; a codec that stops answering is
  * marked dead and never asked again; a controller that doesn't come out of
- * reset is left alone. Nothing here can stop the boot (and it runs in its
+ * reset is left alone. A controller whose DMA the IOMMU stopped (K1050;
+ * iommu.h) is flagged by hda_iommu_stopped: a verb waiting for its answer
+ * ends at once, no verb is sent any more, and its streams' positions say
+ * AUDIO_POSITION_GONE - the audio layer moves to its null output and says
+ * the device is gone. Nothing here can stop the boot (and it runs in its
  * own thread anyway: see audio.c).
  *
  * RECORDING (docs/AUDIO.md "The microphone"): an INPUT stream - the
@@ -86,6 +90,7 @@
 #include "drivers/audio/audio_device.h"
 #include "drivers/pci.h"
 #include "drivers/pci_msi.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/acpi.h"
 #include "sync/semaphore.h"
 #include "drivers/timer.h"
@@ -195,6 +200,7 @@ struct hda_controller {
     uint64_t regs_size;
     bool     addr64;                /* DMA above 4 GiB is fine               */
     bool     dead;                  /* stopped answering altogether          */
+    int      iommu_stop;            /* 0, or the IOMMU's reason (atomic)     */
     unsigned input_streams, output_streams, bidi_streams;
     uint16_t codec_mask;            /* STATESTS after the reset              */
 
@@ -383,6 +389,9 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
         if (spins < 2000) {
             cpu_relax();
         } else {
+            /* Stopped by the IOMMU: no answer is coming. */
+            if (__atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+                return false;
             /* By interrupt: sleep until it says the answer came (5 ms at
              * most, then look anyway: a lost interrupt only costs time). */
             c->waits++;
@@ -410,12 +419,14 @@ static bool immediate_command(struct hda_controller *c, uint32_t command, uint32
 bool hda_command(struct hda_controller *c, struct hda_codec *codec, uint8_t nid,
                  uint32_t verb, uint32_t *response)
 {
-    if (c->dead || codec->dead)
+    if (c->dead || codec->dead || __atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
         return false;
     uint32_t command = (uint32_t)codec->address << 28 | (uint32_t)nid << 20 | (verb & 0xFFFFF);
     if (!c->immediate) {
         if (ring_command(c, command, response))
             return true;
+        if (__atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+            return false;                   /* (not the codec's fault) */
         /* No answer through the rings. Is it the rings, or the codec? Ask
          * again the simple way: if that works, the rings are broken on
          * this controller and we keep the simple way. */
@@ -694,6 +705,18 @@ static void hda_interrupt(void *context)
     semaphore_up(&c->answered);
 }
 
+/* The IOMMU stopped the controller's DMA (iommu.h STOPPED DEVICES): its
+ * thread, no locks. Flag it and wake a verb's wait; the audio layer
+ * learns it from the next position (AUDIO_POSITION_GONE). */
+static void hda_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
+                              void *context)
+{
+    struct hda_controller *c = context;
+    __atomic_store_n(&c->iommu_stop, (int)why, __ATOMIC_RELEASE);
+    semaphore_up(&c->answered);
+    iommu_report_stop(DRIVER_HDA, pci, "Sound (HD Audio)", why);
+}
+
 static bool prove_interrupt(void *context)
 {
     struct hda_controller *c = context;
@@ -800,6 +823,8 @@ static void dev_stop(struct audio_device *d)
 static int64_t dev_position(struct audio_device *d)
 {
     struct hda_controller *c = controller_of(d);
+    if (__atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+        return AUDIO_POSITION_GONE;         /* its DMA is stopped for good */
     uint32_t lpib = *(volatile uint32_t *)(c->sd + SD_LPIB);
     uint8_t status = c->sd[SD_STS];
     if (lpib == 0xFFFFFFFFu && rd32(c, REG_GCTL) == 0xFFFFFFFFu)
@@ -1036,6 +1061,8 @@ static int64_t in_position(struct audio_device *d)
 {
     struct hda_controller *c = controller_of(d);
     struct audio_input *input = &c->input;
+    if (__atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+        return AUDIO_POSITION_GONE;
     uint32_t lpib = *(volatile uint32_t *)(c->in_sd + SD_LPIB);
     uint8_t status = c->in_sd[SD_STS];
     if (lpib == 0xFFFFFFFFu && rd32(c, REG_GCTL) == 0xFFFFFFFFu)
@@ -1290,6 +1317,9 @@ struct audio_device *hda_probe(void)
     bool can_record = input_setup(best);
     interrupts_setup(best);
     driver_attach(DRIVER_HDA, where);
+    /* `best` is kept for good (playing): told at once if the IOMMU stops
+     * it (K1050; -ENODEV: no IOMMU guards it). */
+    (void)iommu_on_stop(best->pci, hda_iommu_stopped, best);
     playing = best;
     char outputs[64];
     dev_output_name(&best->device, false, outputs, sizeof outputs);

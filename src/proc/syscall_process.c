@@ -324,7 +324,7 @@ static int64_t spawn_request(const struct process_spawn *request_in,
     memset(&spawned, 0, sizeof spawned);
     if (copy_to_user((void *)out_user, &spawned, sizeof spawned) < 0)
         return -EFAULT;
-    if (request.flags & ~PROCESS_SPAWN_FLAGS)
+    if (request.flags & ~PROCESS_SPAWN_ALL_FLAGS)
         return -EINVAL;
 
     struct process *me = process_current();
@@ -365,6 +365,10 @@ static int64_t spawn_request(const struct process_spawn *request_in,
             return -EPERM;
         flags |= SPAWN_DISK_SERVICE;    /* process.c: /bin/diskk only */
     }
+    /* Anyone: it only takes rights away (K1066). With FOREGROUND: refused
+     * by process.c (-EINVAL). */
+    if (request.flags & PROCESS_SPAWN_BACKGROUND)
+        flags |= SPAWN_BACKGROUND;
 
     /* The account: the caller's, or (root) any other. Both numbers or
      * neither: half an account is a mistake, not a choice. */
