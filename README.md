@@ -639,7 +639,9 @@ laptop.
     drivers and the services as JSON for programs and agents
   - `power` shows the processor's power profile, Speed Shift, idle
     states and clocks; `power saver|balanced|performance` and `power
-    battery-saver on|off` change them (root or the person logged in);
+    battery-saver on|off` change them (root or the person logged in)
+    and keep the choice in the caller's own Settings (desktop.conf's
+    [power], as Settings > Power does; K207), so the next login has it;
     `power report [seconds] [file]` records where the power goes for a
     minute (or what you ask) into a text file and prints the summary
     (docs/POWER.md: how to measure on the Legion)
