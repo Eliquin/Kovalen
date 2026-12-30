@@ -212,10 +212,13 @@
  * starts are not in the foreground of their console though the shell is:
  * no console reads (they wait to be brought forward), no keyboard grab
  * (SYS_INPUT_OPEN), none of the foreground's other rights. Anyone; not
- * with PROCESS_SPAWN_FOREGROUND (-EINVAL). */
-#define PROCESS_SPAWN_BACKGROUND      (1u << 8)
+ * with PROCESS_SPAWN_FOREGROUND (-EINVAL). Bit 8 stays unused on purpose:
+ * the v1-era abiprobe (tests/abi-v1/era.sh, an app built while v1 was
+ * new) sets exactly that bit to check the reserved rule, so giving it a
+ * meaning would change what an old binary sees. */
+#define PROCESS_SPAWN_BACKGROUND      (1u << 9)
 /* Every flag this kernel knows: any other bit is refused (-EINVAL). */
-#define PROCESS_SPAWN_ALL_FLAGS       0x1ffu
+#define PROCESS_SPAWN_ALL_FLAGS       (PROCESS_SPAWN_FLAGS | PROCESS_SPAWN_BACKGROUND)
 
 /* process_spawn.uid / .gid: run as the caller does. Another account is
  * root's choice only. */
