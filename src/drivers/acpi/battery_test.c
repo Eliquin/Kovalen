@@ -9,6 +9,7 @@
  * No test switches the computer off: battery_test_hook() replaces the
  * shutdown with a call that records "a shutdown would start now".
  */
+#include "shell/power.h"
 #include "test/ktest.h"
 #include "drivers/acpi/battery.h"
 #include "drivers/acpi/ec_sim.h"
@@ -748,4 +749,20 @@ KTEST(battery_power_button_asks_before_shutting_down)
     KCHECK(timed_out);
     KCHECK(took >= 1200);
     KCHECK(twice);
+}
+
+/*
+ * The shutdown screen (shell/power.h): every shutdown holds "Shutting
+ * down..." for 2 s at least (owner, 30 December 2026: it was 3 s), the
+ * saving counting towards it - except an empty battery or heat, which
+ * switch off as soon as everything is saved.
+ */
+KTEST(an_empty_battery_or_heat_does_not_hold_the_shutdown_screen)
+{
+    KCHECK_EQ(power_screen_hold_for(false), 2000u);
+    KCHECK_EQ(power_screen_hold_for(true), 0u);
+    KCHECK(battery_shutdown_urgent(HWINFO_POWER_REASON_BATTERY));
+    KCHECK(battery_shutdown_urgent(HWINFO_POWER_REASON_THERMAL));
+    KCHECK(!battery_shutdown_urgent(HWINFO_POWER_REASON_LID));
+    KCHECK(!battery_shutdown_urgent(HWINFO_POWER_REASON_BUTTON));
 }

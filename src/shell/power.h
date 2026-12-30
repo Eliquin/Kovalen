@@ -10,6 +10,7 @@
 #define SHELL_POWER_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /* Do it now, in the calling thread. They never return. The caller must
  * not be a user process's thread: stopping every program would stop it. */
@@ -38,10 +39,16 @@ _Noreturn void power_from_console(unsigned action);
  * lid closed, the power button's question timed out): a new kernel thread
  * asks initk, waits for it as power_from_console does, and does it itself
  * if initk doesn't. `screen_text` (NULL: the usual "Shutting down...") is
- * what the shutdown screen says. Returns at once: 0, -EBUSY (a shutdown
- * is already on its way), -EINVAL, -ENOMEM.
+ * what the shutdown screen says. `urgent` (the battery empty, too hot):
+ * the shutdown screen is not held for the person's chosen time. Returns
+ * at once: 0, -EBUSY (a shutdown is already on its way), -EINVAL, -ENOMEM.
  */
-int power_request_clean(unsigned action, const char *screen_text);
+int power_request_clean(unsigned action, const char *screen_text, bool urgent);
+
+/* The least time the shutdown screen stays up, in ms (the saving counts
+ * towards it): POWER_SCREEN_MS, or 0 for an urgent shutdown. */
+#define POWER_SCREEN_MS 2000u
+uint32_t power_screen_hold_for(bool urgent);
 /* Is a shutdown or restart on its way (any of the paths above)? */
 bool power_shutting_down(void);
 

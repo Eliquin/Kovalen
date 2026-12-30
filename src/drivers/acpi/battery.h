@@ -187,4 +187,8 @@ void battery_test_reset(void);
 void battery_test_times(uint64_t lid_ms, uint64_t button_ms, uint64_t shown_ms,
                         uint64_t confirm_ms);
 
+/* True for the reasons that can't wait for the shutdown screen's least
+ * time (an empty battery, heat): power_request_clean's `urgent`. */
+bool battery_shutdown_urgent(uint32_t reason);
+
 #endif

@@ -28,9 +28,17 @@ static bool shutting_down;
 /* How long "Shutting down..." or "Restarting..." stays on the screen at
  * least, so people see what the machine is doing. The saving happens
  * inside this time and counts towards it: the wait only adds what is
- * left, after every file is written. */
-#define POWER_SCREEN_MS 3000
+ * left, after every file is written. 2 s (owner, 30 December 2026: it
+ * was 3 s; a setting for it was weighed and left out - not worth a
+ * permanent app-interface entry). A shutdown that can't wait - the
+ * battery empty, the machine too hot - doesn't hold the screen at all. */
+static bool urgent_shutdown;
 static uint64_t power_screen_until;
+
+uint32_t power_screen_hold_for(bool urgent)
+{
+    return urgent ? 0 : POWER_SCREEN_MS;
+}
 
 static void hold_power_screen(void)
 {
@@ -90,7 +98,8 @@ static void draw_power_screen(void *context)
 static void save_everything(const char *text)
 {
     console_draw(draw_power_screen, (void *)text);
-    power_screen_until = timer_deadline_ms(POWER_SCREEN_MS);
+    power_screen_until =
+        timer_deadline_ms(power_screen_hold_for(__atomic_load_n(&urgent_shutdown, __ATOMIC_ACQUIRE)));
     kprintf("Stopping programs...\n");
     jobs_stop_all();
     audio_silence();
@@ -218,13 +227,15 @@ static int clean_thread(void *argument)
     return 0;
 }
 
-int power_request_clean(unsigned action, const char *screen_text)
+int power_request_clean(unsigned action, const char *screen_text, bool urgent)
 {
     if (action != POWER_OFF && action != POWER_RESTART)
         return -EINVAL;
     if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
         __atomic_exchange_n(&clean_requested, true, __ATOMIC_ACQ_REL))
         return -EBUSY;
+    if (urgent)
+        __atomic_store_n(&urgent_shutdown, true, __ATOMIC_RELEASE);
     if (screen_text != NULL && action == POWER_OFF)
         __atomic_store_n(&screen_text_override, screen_text, __ATOMIC_RELEASE);
     struct thread *t = thread_create("power-clean", clean_thread, (void *)(uintptr_t)action);
