@@ -11,6 +11,7 @@
  *   consts.c   CODATA 2022 constants, unit conversions
  *   sci.c      the Scientific view's machine (keys, modes, memory)
  *   stat.c     STAT: the statistics and regressions, 256-bit
+ *   table.c    TABLE: f(X) from a start to an end by a step
  *   look.c     colours, signs and labels both views draw
  *   basic.c    the Basic view: today's Calculator (its engine is
  *              user/programs/calc/engine.c, compiled in)
@@ -43,7 +44,7 @@ enum kc_view { KC_VIEW_BASIC, KC_VIEW_SCIENTIFIC };
 /* What pop-up is open (one at a time). */
 enum kc_layer {
     L_NONE, L_VIEWS, L_MENU, L_DRG, L_FORMAT, L_VARIABLES, L_HISTORY, L_CONSTANTS,
-    L_CONVERSIONS, L_OTHER, L_SI, L_COMPARE, L_STAT, L_INFO, L_WORD,
+    L_CONVERSIONS, L_OTHER, L_SI, L_COMPARE, L_STAT, L_INFO, L_WORD, L_TABLE,
 };
 
 /* Messages (kui_msg.msg). */
@@ -65,6 +66,11 @@ enum {
     MSG_INFO_COPY,
     MSG_STAT_FIT_OPEN,              /* the regression drop-down             */
     MSG_STAT_FIT_CLOSE,             /* its list dismissed                   */
+    MSG_TABLE_START,                /* TABLE's fields: start, end, step     */
+    MSG_TABLE_END,
+    MSG_TABLE_STEP,
+    MSG_TABLE_MAKE,
+    MSG_TABLE_COPY,
     MSG_FORMAT_NOTATION = 60,       /* + enum kc_notation                   */
     MSG_BASIC_KEY = 100,            /* + enum calc_key                      */
     MSG_BASIC_TYPED = 150,          /* + enum calc_key (flashes)            */
@@ -76,6 +82,7 @@ enum {
     MSG_STAT_INSERT = 900,          /* + enum sci_stat                      */
     MSG_STAT_FIT = 950,             /* + enum sci_fit: a regression chosen  */
     MSG_PICK = 1000,                /* + enum kc_pick: a menu's item        */
+    MSG_TABLE_INSERT = 2000,        /* + row: its f(X) into the expression  */
 };
 
 /* What a menu item does (MSG_PICK + this). Ranges hold an index. */

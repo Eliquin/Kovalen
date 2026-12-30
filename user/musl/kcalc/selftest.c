@@ -17,6 +17,7 @@
 #include "app.h"
 #include "consts.h"
 #include "selftest.h"
+#include "clipboard.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,9 @@
 #define GOLDEN_SCI_STAT_QUAD_DARK  0xd79fc002eb1d0035ull
 #define GOLDEN_SCI_STAT_QUAD_LIGHT 0x2d2de91839d658a4ull
 #define GOLDEN_SCI_STAT_QUAD_HC    0xb2ae5e1bde92aecbull
+#define GOLDEN_SCI_TABLE_DARK      0x76f99703509063c4ull
+#define GOLDEN_SCI_TABLE_LIGHT     0xfcf60d719c3ca41dull
+#define GOLDEN_SCI_TABLE_HC        0x5d646f3e869751cbull
 #define GOLDEN_SCI_INFO            0xbbed8dbaf34e4a7dull
 
 static int failures, checks;
@@ -129,11 +133,16 @@ static void test_machine(void)
     CHECK(s.phase == SP_ERROR && s.last.err == KC_E_DIVZERO);
     PRESS(&s, SK_LEFT);
     CHECK(s.phase == SP_EDIT);
-    /* MTRX and TABLE refuse with their debt rows */
+    /* MTRX refuses with its debt row; TABLE without an expression says
+     * what it needs, and opens with one */
     PRESS(&s, SK_AC, SK_MTRX);
     CHECK(s.message != NULL && strstr(s.message, "K947") != NULL);
-    PRESS(&s, SK_SHIFT, SK_SOLVE);
-    CHECK(s.message != NULL && strstr(s.message, "K948") != NULL);
+    PRESS(&s, SK_AC);
+    CHECK(sci_press(&s, SK_SHIFT) == SO_NONE && sci_press(&s, SK_SOLVE) == SO_NONE);
+    CHECK(s.message != NULL && strstr(s.message, "f(X)") != NULL);
+    PRESS(&s, SK_X, SK_SQUARE);
+    CHECK(sci_press(&s, SK_SHIFT) == SO_NONE && sci_press(&s, SK_SOLVE) == SO_TABLE);
+    CHECK(s.table.count == 5 && strcmp(s.table.rows[4].fx_plain, "25") == 0);
     /* x→M, MR */
     PRESS(&s, SK_AC, SK_4, SK_2, SK_STO, SK_AC, SK_MR, SK_MUL, SK_2, SK_EQUALS);
     CHECK(result_is(&s, "84"));
@@ -510,6 +519,62 @@ static void test_window(void)
     CHECK(result_is(&a.sci, "3"));
     sci_stat_set_fit(&a.sci, FIT_LINEAR);
     sci_stat_clear(&a.sci);
+    /* TABLE (K948): X² + 1, the end typed as a person does, the table
+     * copied, a row's value inserted by an agent */
+    sci_press(&a.sci, SK_AC);
+    sci_press(&a.sci, SK_X);
+    sci_press(&a.sci, SK_SQUARE);
+    sci_press(&a.sci, SK_ADD);
+    sci_press(&a.sci, SK_1);
+    a.sci.shift = true;
+    CHECK(kui_act(ui, SCI_KEY(SK_SOLVE), KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_TABLE && a.sci.table.count == 5);
+    {
+        kui_id end = layer_part(&a, "table", (const char *const[]){ "bounds", "end", "field" },
+                                (const uint64_t[]){ UINT64_MAX, UINT64_MAX, UINT64_MAX }, 3);
+        CHECK(kui_act_text(ui, end, "10", 2, KUI_SOURCE_PERSON, 0) == 0);
+        step(app, SW, SH);
+        CHECK(strcmp(a.sci.table.end, "10") == 0 && a.sci.table.count == 5);
+        CHECK(kui_act(ui, layer_part(&a, "table", (const char *const[]){ "bounds", "make" },
+                                     (const uint64_t[]){ UINT64_MAX, UINT64_MAX }, 2),
+                      KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+        step(app, SW, SH);
+        CHECK(a.sci.table.count == 10 && a.sci.table.why == NULL);
+        CHECK(strcmp(a.sci.table.rows[9].fx_plain, "101") == 0);
+    }
+    picture(app, "sci-table", SW, SH, GOLDEN_SCI_TABLE_DARK);
+    follow(app, LOOK_LIGHT);
+    picture(app, "sci-table-light", SW, SH, GOLDEN_SCI_TABLE_LIGHT);
+    follow(app, LOOK_HC);
+    picture(app, "sci-table-hc", SW, SH, GOLDEN_SCI_TABLE_HC);
+    follow(app, LOOK_DARK);
+    CHECK(kui_act(ui, layer_part(&a, "table", (const char *const[]){ "foot", "copy" },
+                                 (const uint64_t[]){ UINT64_MAX, UINT64_MAX }, 2),
+                  KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    {
+        size_t length = 0;
+        char *clip = clipboard_get_text(&length, NULL);
+        CHECK(clip != NULL && strncmp(clip, "X\tX\xC2\xB2+1\n1\t2\n2\t5\n", 16) == 0 &&
+              length == strlen(clip) && strstr(clip, "10\t101\n") != NULL);
+        free(clip);
+    }
+    /* a step that would give too many rows: refused in words, shown */
+    sci_table_set_text(&a.sci, 2, "0.01", 4);
+    CHECK(!sci_table_make(&a.sci) && a.sci.table.why != NULL);
+    sci_table_set_text(&a.sci, 2, "1", 1);
+    CHECK(sci_table_make(&a.sci));
+    sci_press(&a.sci, SK_AC);           /* a row's value goes in at the cursor */
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_act(ui, layer_part(&a, "table", (const char *const[]){ "rows", "row" },
+                                 (const uint64_t[]){ a.sci.table.generation, 2 }, 2),
+                  KUI_ACT_PRESS, KUI_SOURCE_AGENT, true) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_NONE);
+    sci_press(&a.sci, SK_EQUALS);
+    CHECK(result_is(&a.sci, "10"));
     /* the result's details */
     sci_press(&a.sci, SK_AC);
     sci_press(&a.sci, SK_1);

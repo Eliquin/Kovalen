@@ -44,7 +44,7 @@ enum sci_key {
 /* What a press asks the window to open. */
 enum sci_open {
     SO_NONE, SO_MENU, SO_DRG_MARKS, SO_FORMAT, SO_VARIABLES, SO_HISTORY, SO_CONSTANTS,
-    SO_CONVERSIONS, SO_OTHER, SO_SI, SO_COMPARE, SO_STAT,
+    SO_CONVERSIONS, SO_OTHER, SO_SI, SO_COMPARE, SO_STAT, SO_TABLE,
 };
 
 enum sci_phase { SP_EDIT, SP_RESULT, SP_ERROR };
@@ -77,6 +77,31 @@ struct sci_history_entry {
     char shown[SCI_HIST_TEXT];          /* how it looked                      */
     char result[KC_NUM_TEXT_MAX];       /* shown result                       */
     bool approximate;
+};
+
+/* TABLE (table.c): f(X) for X from start to end by step. */
+#define SCI_TABLE_MAX    200            /* rows                               */
+#define SCI_TABLE_FIELD  64             /* start, end and step as typed       */
+#define SCI_TABLE_CELL   128
+
+struct sci_table_row {
+    char x[SCI_TABLE_CELL], fx[SCI_TABLE_CELL];             /* shown          */
+    char x_plain[SCI_TABLE_CELL], fx_plain[SCI_TABLE_CELL]; /* Copy, insert   */
+    bool error;                         /* fx is the refusal's title          */
+    bool approximate;                   /* ≈: f(X) is numerical (∫, SOLVE ...) */
+};
+
+struct sci_table {
+    struct kc_expr func;                /* f(X), copied when TABLE was pressed */
+    char start[SCI_TABLE_FIELD], end[SCI_TABLE_FIELD], step[SCI_TABLE_FIELD];
+    bool used;                          /* the fields hold the person's text  */
+    struct sci_table_row rows[SCI_TABLE_MAX];
+    int count;
+    bool approximate;                   /* a row is ≈                         */
+    const char *why;                    /* why there is no table, or why it
+                                           stopped early; NULL: all rows     */
+    char why_text[160];
+    uint32_t generation;
 };
 
 struct sci {
@@ -116,6 +141,8 @@ struct sci {
     uint32_t stat_have;                 /* bit per enum sci_stat: in stat_value */
     const char *stat_why;               /* why the regression can't be made   */
     uint32_t stat_generation;           /* a new one after every change       */
+
+    struct sci_table table;
 };
 
 /* Set up (call kc_math_init and consts_install first) / give back. */
@@ -181,6 +208,18 @@ const char *sci_stat_name(enum sci_stat which);
 /* "Quadratic" and "y = a + bx + cx²". */
 const char *sci_fit_name(enum sci_fit fit);
 const char *sci_fit_formula(enum sci_fit fit);
+
+/* TABLE (table.c). Open: the expression becomes f(X) and the table is
+ * made with the fields as they are (1 to 5 by 1 the first time); false,
+ * with s->message, when there is no expression. Set a field (0 start,
+ * 1 end, 2 step; cut at SCI_TABLE_FIELD - 1 bytes). Make: false when
+ * there is no table or not every row (table.why says why). Text: the
+ * table as tab-separated plain lines for the clipboard, whole lines only;
+ * the bytes written. */
+bool   sci_table_open(struct sci *s);
+void   sci_table_set_text(struct sci *s, int which, const char *text, size_t length);
+bool   sci_table_make(struct sci *s);
+size_t sci_table_text(const struct sci *s, char *out, size_t cap);
 
 /* Is there a real result now (STAT takes it)? */
 bool sci_has_real_result(const struct sci *s);

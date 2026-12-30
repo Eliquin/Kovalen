@@ -55,7 +55,7 @@ meaning tree say both ("sin (Shift: sin⁻¹)").
 |---|---|---|---|
 | DRG (angle marks ° ′ ″ ʳ ᵍ) | →DRG (convert the result) | x⇔E (FSE: number format) | FSE |
 | MTRX | - (K947) | Σ (sum) | Π (product) |
-| ∫dx | d/dx | SOLVE | TABLE (K948) |
+| ∫dx | d/dx | SOLVE | TABLE |
 | π | hyp | sin cos tan | sin⁻¹ cos⁻¹ tan⁻¹ |
 | i | ∠ (polar r∠θ) | e | logₓy |
 | x⁻¹ | lim | x² | x³ |
@@ -86,6 +86,18 @@ calculators) - with its a, b (c) and r (R² for the quadratic) listed
 first. A rule the data break (x > 0 for ln x, y > 0 for ln y, no x = 0
 for 1/x, two or three different x) is said in words under the drop-down.
 A statistic pressed goes into the expression at 20 digits.
+**TABLE** (SHIFT SOLVE): the expression in the display becomes f(X) and
+is worked out for X from Start to End by Step (typed, and read as
+expressions: π/4 works; 1 to 5 by 1 the first time). At most 200 rows,
+counted on the 256-bit numbers (0 to 1 by 0.1 is 11 rows, the last X is
+1 exactly: X is start + i·step, not a running sum). A step of 0, one that
+goes away from the end, too many rows or a bound that isn't a real
+number are refused in words; a row whose f(X) is refused (ln of a
+negative X) shows the refusal's title and the table goes on; a slow f(X)
+stops the table at twice one calculation's work, with the rows done and
+the reason. A row pressed puts its f(X) into the expression at the
+cursor; Copy table puts X and f(X) on the clipboard, tab-separated, one
+row a line (a spreadsheet reads it).
 
 ## The keyboard
 
@@ -108,7 +120,8 @@ every function with its branch cuts as in C99's `<complex.h>`),
 `calculus.c` (∫ by tanh-sinh quadrature, d/dx by Richardson-extrapolated
 central differences, lim by extrapolation from both sides, SOLVE by
 Illinois regula falsi with a bracket search and Newton as a fallback),
-`numfmt.c` (the display forms), `consts.c` and `stat.c` (STAT).
+`numfmt.c` (the display forms), `consts.c`, `stat.c` (STAT) and
+`table.c` (TABLE).
 
 - Numbers carry **256 bits** (about 77 decimal digits) and a 32-bit guard,
   and are shown with up to 20 significant digits (the (i) flyout: 40).
@@ -156,10 +169,11 @@ from the menu.
 
 - `kcalc --selftest` (user/musl/kcalc/selftest.c): the Scientific machine
   key by key and the whole window headless, both views, pressed as a
-  person and as an agent, the pop-ups, and 20 reference pictures (Basic
+  person and as an agent, the pop-ups, and 27 reference pictures (Basic
   and Scientific; dark, light and high contrast; portrait and landscape;
   SHIFT on; the error, the constants, the menu, the number format, OTHER,
-  the variables, STAT and the info flyout). The KTEST
+  the variables, STAT with its regression list and a quadratic fit in
+  three themes, TABLE in three themes, and the info flyout). The KTEST
   `kcalculator_passes_its_selftest` runs it on Kovalen
   (src/proc/kcalc_test.c); `make host-tests` runs it on the build machine
   under ASan and UBSan (tests/host/kcalc_test.c), with the same hashes.
@@ -167,7 +181,10 @@ from the menu.
   multiplication, domain errors, overflow, complex branches, angles, the
   display forms, the CODATA values, the calculus and the plain text read
   back to the same tokens, and STAT: each regression's coefficients from
-  data on a known curve, to 20 digits, and every refusal by its words.
+  data on a known curve, to 20 digits, and every refusal by its words;
+  TABLE: row counts (0 to 1 by 0.1, downwards, 200 exactly), each limit
+  and refusal, a refused row inside a table, the work budget, the
+  clipboard's text and the fields' bounds.
 - tools/fuzz/kcalc: the reader, the editor, the evaluator and the
   formatter with hostile text and key sequences (`make fuzz-kcalc`;
   `fuzz-kcalc-quick` is part of `make test`).
@@ -189,5 +206,5 @@ parser made.
 
 ## What it doesn't do yet
 
-Matrices (MTRX, K947), the TABLE of values (K948), a history kept across
+Matrices (MTRX, K947), a history kept across
 restarts (K946), Basic and Scientific sharing one history (K945).

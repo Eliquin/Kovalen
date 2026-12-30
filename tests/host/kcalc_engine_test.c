@@ -12,6 +12,10 @@
  * answers: data made from a known curve give its coefficients back to the
  * 20 digits shown, which doubles (about 15) could not.
  *
+ * TABLE (table.c): row counts on the 256-bit numbers (0 to 1 by 0.1 is
+ * 11 rows), the 200-row limit, every refusal, a refused row inside a
+ * table, the work budget, and the clipboard's text.
+ *
  *   kcalc_engine_test        prints one line per failure and the count
  */
 #include <stdio.h>
@@ -353,6 +357,136 @@ static void test_stat(void)
     sci_end(&stat_sci);
 }
 
+/* ------------------------------------------------------------ TABLE -- */
+
+static struct sci table_sci;
+
+/* f(X) from text, then a table from start, end and step. */
+static bool table_make(const char *f, const char *start, const char *end, const char *step)
+{
+    struct sci *s = &table_sci;
+    size_t bad = 0;
+    if (!kc_expr_from_text(&s->expr, f, strlen(f), &bad) || !sci_table_open(s)) {
+        printf("kcalc engine FAILED: TABLE of \"%s\" doesn't open\n", f);
+        failures++;
+        return false;
+    }
+    sci_table_set_text(s, 0, start, strlen(start));
+    sci_table_set_text(s, 1, end, strlen(end));
+    sci_table_set_text(s, 2, step, strlen(step));
+    return sci_table_make(s);
+}
+
+static void table_rows(const char *f, const char *start, const char *end, const char *step,
+                       int rows, int row, const char *x, const char *fx)
+{
+    bool ok = table_make(f, start, end, step);
+    const struct sci_table *t = &table_sci.table;
+    if (!ok || t->count != rows || t->why != NULL ||
+        (row >= 0 && (strcmp(t->rows[row].x_plain, x) != 0 ||
+                      strcmp(t->rows[row].error ? t->rows[row].fx : t->rows[row].fx_plain,
+                             fx) != 0))) {
+        printf("kcalc engine FAILED: TABLE %s from %s to %s by %s: %d rows (wanted %d), "
+               "row %d = %s, %s (wanted %s, %s); %s\n", f, start, end, step, t->count, rows, row,
+               row >= 0 && row < t->count ? t->rows[row].x_plain : "-",
+               row >= 0 && row < t->count ? t->rows[row].fx_plain : "-", x, fx,
+               t->why != NULL ? t->why : "no reason");
+        failures++;
+    }
+}
+
+static void table_refused(const char *f, const char *start, const char *end, const char *step,
+                          const char *why_part)
+{
+    bool ok = table_make(f, start, end, step);
+    const struct sci_table *t = &table_sci.table;
+    if (ok || t->count != 0 || t->why == NULL || strstr(t->why, why_part) == NULL) {
+        printf("kcalc engine FAILED: TABLE %s from \"%s\" to \"%s\" by \"%s\" not refused with "
+               "\"%s\" (%d rows; %s)\n", f, start, end, step, why_part, t->count,
+               t->why != NULL ? t->why : "no reason");
+        failures++;
+    }
+}
+
+static void test_table(void)
+{
+    struct sci *s = &table_sci;
+    sci_init(s);
+    /* no expression: refused, nothing opens */
+    if (sci_table_open(s) || s->message == NULL || strstr(s->message, "f(X)") == NULL) {
+        printf("kcalc engine FAILED: TABLE opened without an expression\n");
+        failures++;
+    }
+    table_rows("X^2", "1", "5", "1", 5, 4, "5", "25");
+    table_rows("X^2", "1", "5", "1", 5, 0, "1", "1");
+    /* 0 to 1 by 0.1: 11 rows, the last X is 1 exactly */
+    table_rows("2X", "0", "1", "0.1", 11, 10, "1", "2");
+    table_rows("2X", "0", "1", "0.1", 11, 3, "0.3", "0.6");
+    /* quotients a hair under a whole number on the binary numbers still
+     * count it (the cancellation rule) */
+    table_rows("X", "0", "0.3", "0.1", 4, 3, "0.3", "0.3");
+    table_rows("X", "0", "1", "1/3", 4, 3, "1", "1");
+    table_rows("X", "0", "0.7", "0.1", 8, 7, "0.7", "0.7");
+    table_rows("X", "0", "2.2", "0.2", 12, 11, "2.2", "2.2");
+    table_rows("X", "0.1", "0.9", "0.1", 9, 8, "0.9", "0.9");
+    table_rows("X", "1", "0", "-0.1", 11, 10, "0", "0");
+    /* by 0.3: the last row is the last X before the end */
+    table_rows("X", "0", "1", "0.3", 4, 3, "0.9", "0.9");
+    /* downwards, and expressions as bounds */
+    table_rows("X+1", "5", "1", "-1", 5, 4, "1", "2");
+    table_rows("sin(X)", "0", "pi", "pi/2", 3, 1, "1.5707963267948966192",
+               "0.027412133592044293518");
+    table_rows("X", "1", "1", "1", 1, 0, "1", "1");
+    table_rows("X", "1", "200", "1", 200, 199, "200", "200");
+    /* a row that is refused shows why and the table goes on */
+    table_rows("ln(X)", "-1", "1", "1", 3, 1, "0", "Math error");
+    table_rows("ln(X)", "-1", "1", "1", 3, 2, "1", "0");
+    table_rows("X>2", "1", "3", "1", 3, 2, "3", "1");
+    /* the limits and the rules, each in words */
+    table_refused("X", "1", "201", "1", "201 rows");
+    table_refused("X", "1", "1000", "1", "1000 rows");
+    table_refused("X", "0", "1E100", "1", "more than 200 rows");
+    table_refused("X", "1", "5", "0", "can't be 0");
+    table_refused("X", "1", "5", "-1", "goes away");
+    table_refused("X", "", "5", "1", "Type a number for start");
+    table_refused("X", "abc", "5", "1", "Start isn't a number");
+    table_refused("X", "1", "2+3i", "1", "End must be a real number");
+    table_refused("X", "1", "5", "1/0", "Step:");
+    table_refused("X", "1", "5", "2>1", "Step must be a real number");
+    table_refused("X+", "1", "5", "1", "f(X):");
+    /* a slow f(X): the table stops where its budget ends, with the rows */
+    bool done = table_make("sum(X,1,39999)", "1", "200", "1");
+    if (done || s->table.count < 15 || s->table.count > 30 || s->table.why == NULL ||
+        strstr(s->table.why, "too long") == NULL) {
+        printf("kcalc engine FAILED: a slow TABLE: %d rows, %s\n", s->table.count,
+               s->table.why != NULL ? s->table.why : "no reason");
+        failures++;
+    }
+    /* the clipboard's text: a header and whole lines only */
+    table_rows("X^2", "1", "3", "1", 3, 2, "3", "9");
+    char text[256];
+    size_t n = sci_table_text(s, text, sizeof text);
+    char small[12];
+    size_t m = sci_table_text(s, small, sizeof small);
+    if (n != strlen(text) || strcmp(text, "X\tX^2\n1\t1\n2\t4\n3\t9\n") != 0 ||
+        m != strlen(small) || strcmp(small, "X\tX^2\n1\t1\n") != 0 ||
+        sci_table_text(s, small, 0) != 0 || sci_table_text(s, small, 3) != 0) {
+        printf("kcalc engine FAILED: TABLE's text: \"%s\" / \"%s\"\n", text, small);
+        failures++;
+    }
+    /* a field longer than it holds is cut, never overrun */
+    char longer[200];
+    memset(longer, '9', sizeof longer);
+    sci_table_set_text(s, 0, longer, sizeof longer);
+    sci_table_set_text(s, 7, longer, sizeof longer);
+    sci_table_set_text(s, 1, NULL, 5);
+    if (strlen(s->table.start) != SCI_TABLE_FIELD - 1 || s->table.end[0] != '\0') {
+        printf("kcalc engine FAILED: TABLE's fields aren't bounded\n");
+        failures++;
+    }
+    sci_end(s);
+}
+
 int main(void)
 {
     kc_math_init();
@@ -364,8 +498,9 @@ int main(void)
     test_round_trip();
     test_editor();
     test_stat();
+    test_table();
     kc_env_free(&env);
     kc_math_end();
-    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 3, failures);
+    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 4, failures);
     return failures == 0 ? 0 : 1;
 }

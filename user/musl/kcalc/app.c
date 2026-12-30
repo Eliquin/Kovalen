@@ -616,6 +616,86 @@ static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h
     }
 }
 
+/* A line of text with the signs only KCalculator's fonts have (the
+ * function in TABLE's dialog), left-aligned, cut at the right. */
+static void paint_label(void *user, struct gfx_surface *s, struct gfx_rect r,
+                        const struct kui_theme *theme, uint32_t scale, uint32_t state)
+{
+    (void)state;
+    const char *text = user;
+    const struct gfx_font *f = kcalc_sans_pick(kui_scaled(15, scale));
+    struct gfx_rect old = s->clip;
+    s->clip = gfx_rect_intersect(old, r);
+    kc_text_draw(s, f, r.x, r.y + (r.h - f->line_height) / 2, text, strlen(text),
+                 theme->color[KUI_C_TEXT]);
+    s->clip = old;
+}
+
+static void table_field(kui_ui *ui, const char *label, const char *text, const char *key,
+                        uint32_t msg)
+{
+    kui_column(ui, .key = kui_key(key), .width = KUI_GROW, .gap = 2) {
+        kui_text(ui, label, KUI_KEY("label"), .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_field(ui, text, KUI_KEY("field"), .width = KUI_GROW, .msg = msg,
+                  .max_length = SCI_TABLE_FIELD - 1, .name = label);
+    }
+}
+
+static void table_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
+{
+    const struct sci *s = &a->sci;
+    const struct sci_table *t = &s->table;
+    int32_t dw = w - 40 < 480 ? w - 40 : 480, dh = h - 60 < 640 ? h - 60 : 640;
+    kui_dialog_open(ui, KUI_P(.key = layer_key(a, "table"), .msg = MSG_LAYER,
+                              .width = KUI_FIXED(dw), .height = KUI_FIXED(dh), .name = "Table"),
+                    "Table");
+    static char function[KC_TEXT_MAX + 16];
+    char shown[KC_TEXT_MAX];
+    kc_expr_text(&t->func, false, shown, sizeof shown, NULL);
+    snprintf(function, sizeof function, "f(X) = %s", shown);
+    char plain[KC_TEXT_MAX];
+    kc_expr_text(&t->func, true, plain, sizeof plain, NULL);
+    struct kui_painter label = { .paint_state = paint_label, .user = function,
+                                 .version = kc_hash(0, function) };
+    kui_custom(ui, KUI_KEY("function"), .width = KUI_GROW, .height = KUI_FIXED(28),
+               .painter = &label, .name = plain, .tooltip = "The expression when TABLE was pressed");
+    kui_row(ui, KUI_KEY("bounds"), .width = KUI_GROW, .gap = 8, .pad = { .top = 6 },
+            .align_y = KUI_END) {
+        table_field(ui, "Start", t->start, "start", MSG_TABLE_START);
+        table_field(ui, "End", t->end, "end", MSG_TABLE_END);
+        table_field(ui, "Step", t->step, "step", MSG_TABLE_STEP);
+        kui_button(ui, "Make table", KUI_KEY("make"), .variant = KUI_BUTTON_PRIMARY,
+                   .msg = MSG_TABLE_MAKE, .tooltip = "Work f(X) out for each X (Enter)");
+    }
+    if (t->why != NULL)
+        kui_text(ui, t->why, KUI_KEY("why"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .color = KUI_TOKEN(KUI_C_WARNING), .pad = { .top = 6 });
+    kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .pad = { .left = 10, .top = 8, .right = 10 }) {
+        kui_text(ui, "X", KUI_KEY("x"), .width = KUI_GROW, .font = KUI_FONT(KUI_F_STRONG));
+        kui_text(ui, "f(X)  (click to insert)", KUI_KEY("fx"), .font = KUI_FONT(KUI_F_STRONG));
+    }
+    static char fx[SCI_TABLE_MAX][SCI_TABLE_CELL + 8];
+    kui_scroll(ui, KUI_KEY_N("rows", t->generation), .width = KUI_GROW, .height = KUI_GROW,
+               .gap = 1) {
+        for (int i = 0; i < t->count; i++) {
+            const struct sci_table_row *row = &t->rows[i];
+            snprintf(fx[i], sizeof fx[i], "%s%s", row->approximate ? "\xE2\x89\x88 " : "",
+                     row->fx);
+            pick(ui, kui_key_n("row", (uint64_t)i), row->x, NULL, fx[i],
+                 row->error ? 0 : MSG_TABLE_INSERT + (uint32_t)i,
+                 row->error ? row->fx : row->fx_plain);
+        }
+    }
+    kui_row(ui, KUI_KEY("foot"), .width = KUI_GROW, .pad = { .top = 10 }, .gap = 8) {
+        kui_button(ui, "Copy table", KUI_KEY("copy"), .msg = MSG_TABLE_COPY,
+                   .flags = t->count > 0 ? 0 : KUI_DISABLED,
+                   .tooltip = "X and f(X), tab-separated, one row a line");
+        kui_box(ui, .width = KUI_GROW);
+        kui_button(ui, "Close", KUI_KEY("close"), .msg = MSG_LAYER, .min_width = 90);
+    }
+    kui_close(ui);
+}
+
 static const char about_text[] =
     "KCalculator: a scientific calculator for Kovalen, beside the Calculator.\n\n"
     "Numbers are worked out with 256-bit binary floating point (about 77 "
@@ -694,6 +774,7 @@ static void layers(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
     case L_CONSTANTS: constants_dialog(ui, a, w, h); break;
     case L_CONVERSIONS: conversions_dialog(ui, a, w, h); break;
     case L_STAT: stat_dialog(ui, a, w, h); break;
+    case L_TABLE: table_dialog(ui, a, w, h); break;
     case L_INFO:
         if (a->about != NULL)
             about_dialog(ui, a);
@@ -833,7 +914,7 @@ static void sci_key(struct kc_app *a, enum sci_key key, kui_id anchor)
         [SO_NONE] = L_NONE, [SO_MENU] = L_MENU, [SO_DRG_MARKS] = L_DRG, [SO_FORMAT] = L_FORMAT,
         [SO_VARIABLES] = L_VARIABLES, [SO_HISTORY] = L_HISTORY, [SO_CONSTANTS] = L_CONSTANTS,
         [SO_CONVERSIONS] = L_CONVERSIONS, [SO_OTHER] = L_OTHER, [SO_SI] = L_SI,
-        [SO_COMPARE] = L_COMPARE, [SO_STAT] = L_STAT,
+        [SO_COMPARE] = L_COMPARE, [SO_STAT] = L_STAT, [SO_TABLE] = L_TABLE,
     };
     if (open == SO_NONE)
         return;
@@ -1057,6 +1138,17 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         }
         return;
     }
+    if (msg >= MSG_TABLE_INSERT && msg < MSG_TABLE_INSERT + SCI_TABLE_MAX) {
+        int i = (int)(msg - MSG_TABLE_INSERT);
+        const struct sci_table *t = &a->sci.table;
+        if (i < t->count && !t->rows[i].error) {
+            const char *text = t->rows[i].fx_plain;
+            if (!sci_paste(&a->sci, text, strlen(text)))
+                a->sci.message = "This value can't be inserted.";
+            a->layer = L_NONE;
+        }
+        return;
+    }
     if (msg >= MSG_STAT_FIT && msg < MSG_STAT_FIT + FIT_COUNT) {
         sci_stat_set_fit(&a->sci, (enum sci_fit)(msg - MSG_STAT_FIT));
         a->stat_fit_open = false;
@@ -1169,6 +1261,29 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
     case MSG_STAT_FIT_CLOSE:
         a->stat_fit_open = false;
         break;
+    case MSG_TABLE_START:
+    case MSG_TABLE_END:
+    case MSG_TABLE_STEP:
+        sci_table_set_text(&a->sci, (int)(msg - MSG_TABLE_START), m->text, m->text_len);
+        if (m->value == KUI_EDIT_SUBMIT)
+            sci_table_make(&a->sci);
+        break;
+    case MSG_TABLE_MAKE:
+        sci_table_make(&a->sci);
+        break;
+    case MSG_TABLE_COPY: {
+        /* 200 rows of two 20-digit numbers fit with room to spare */
+        size_t cap = (size_t)SCI_TABLE_MAX * (2 * SCI_TABLE_CELL + 2) + KC_TEXT_MAX + 8;
+        char *text = malloc(cap);
+        if (text == NULL) {
+            a->sci.table.why = "No memory to copy the table.";
+            break;
+        }
+        sci_table_text(&a->sci, text, cap);
+        copy_text(text);
+        free(text);
+        break;
+    }
     case MSG_STAT_CLEAR:
         sci_stat_clear(&a->sci);
         break;

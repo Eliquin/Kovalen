@@ -500,10 +500,8 @@ enum sci_open sci_press(struct sci *s, enum sci_key key)
         sci_insert_template(s, shift ? T_DERIV : T_INTEGRAL, shift ? 2 : 3);
         return SO_NONE;
     case SK_SOLVE:
-        if (shift) {
-            s->message = "TABLE is not part of KCalculator yet (PLAN.md K948).";
-            return SO_NONE;
-        }
+        if (shift)
+            return sci_table_open(s) ? SO_TABLE : SO_NONE;
         wrap_solve(s);
         return SO_NONE;
 
