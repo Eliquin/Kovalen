@@ -1976,7 +1976,7 @@ _Static_assert(sizeof(struct hwinfo_log_entries) == 48 + 216 * HWINFO_LOG_ENTRIE
  *                    error in seed_error)
  *
  * WHO SEES IT EXACTLY: root, and the programs of the person logged in
- * (with nobody logged in: the login screen, anyone). For anyone else - a
+ * (with nobody logged in: the login screen only, K976). For anyone else - a
  * program of another account, an agent - the answer is the one made at
  * most a second ago (HWINFO_RANDOM_COARSE): event counts read fast would
  * tell another account when the person types (a password's rhythm).

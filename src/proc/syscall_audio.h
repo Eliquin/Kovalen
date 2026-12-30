@@ -11,8 +11,10 @@
 
 int64_t sys_audio(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5);
 
-/* May a program running as `who` change the volume or mute? (The rule is
- * in abi/audio.h; here so the tests check exactly what programs get.) */
+/* May the calling program, running as `who`, change the volume or mute?
+ * Root; the logged-in person's programs; with nobody logged in, only the
+ * session's login screen (K976). (The rule is in abi/audio.h; here so the
+ * tests check exactly what programs get.) */
 bool audio_may_change_volume(const struct cred *who);
 
 /* THE PERSON'S OWN programs (syscall_audio.c): un-muting the microphone

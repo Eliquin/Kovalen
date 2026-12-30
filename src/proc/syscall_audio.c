@@ -19,11 +19,18 @@
  * The volume belongs to the person at the computer, so: root, and every
  * program running as the logged-in account - the desktop's panel, a
  * terminal's `volume` command, a media player alike. A program of another
- * account cannot (-EPERM). With nobody logged in (the console before a
- * login, the kernel's tests) there is nobody to protect, and any program
- * may. Unlike SYS_POWER this is not tied to the foreground: the panel is
- * a background part of the desktop, and turning the sound down must work
- * whatever window is in front.
+ * account cannot (-EPERM). With nobody logged in (before a login, after
+ * a logout, a text console before its login) only root and the session's
+ * login screen may (K976: it used to be anyone - the services, and a
+ * program of the last person that ignored the logout's end, could turn
+ * the sound, the backlight and the power policy as they liked). The same
+ * rule decides the power policy (SYS_POWER_POLICY), the one legacy sound
+ * (AUDIO_PLAY, STOP, FADE_OUT), stopping another program's microphone or
+ * camera stream, whose recordings a program sees in the list, the exact
+ * randomness figures (HWINFO_RANDOM) and SECURITY_RANDOM_FOLD. Unlike
+ * SYS_POWER this is not tied to the foreground: the panel is a background
+ * part of the desktop, and turning the sound down must work whatever
+ * window is in front.
  *
  * THE MICROPHONE (abi/audio.h; drivers/audio/capture.c, mic_access.c):
  *   - CAPTURE_OPEN is decided by the person's answer for the caller's
@@ -73,8 +80,12 @@ bool audio_may_change_volume(const struct cred *who)
     if (cred_is_root(who))
         return true;
     struct cred session;
-    if (!session_user(NULL, 0, &session))
-        return true;                            /* nobody is logged in */
+    if (!session_user(NULL, 0, &session)) {
+        /* Nobody logged in (K976): the login screen alone, besides root.
+         * `who` is the calling program's (every caller passes its own). */
+        struct process *me = process_current();
+        return me != NULL && session_is_login_screen(me->pid);
+    }
     return session.uid == who->uid;
 }
 

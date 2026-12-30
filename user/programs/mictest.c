@@ -178,10 +178,11 @@ static void test_arguments(void)
     /* Muting: anyone. Un-muting: the person's own (Settings, portalk) -
      * with nobody logged in, nobody's (the test un-mutes in the kernel).
      * Stop follows the volume rule: in the kernel's tests nobody is
-     * logged in, so any program may. */
+     * logged in, so only root may (K976); an account's program is
+     * refused before the pid is looked at. */
     EXPECT(audio_mic_mute(true), 0);
     EXPECT(audio_mic_mute(false), -EPERM);
-    EXPECT(audio_capture_stop(1), -ESRCH);          /* pid 1 records nothing */
+    EXPECT(audio_capture_stop(1), root ? -ESRCH : -EPERM);     /* pid 1 records nothing */
 }
 
 /* As the person logged in, from a program that is not one of the two

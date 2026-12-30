@@ -633,8 +633,8 @@ int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uin
  * SYS_POWER_POLICY (88): the person at the computer answers the kernel's
  * power policy (abi/syscall.h; drivers/acpi/battery.h decides). The same
  * rule as the volume's: root, or a program of the logged-in account (with
- * nobody logged in, anyone) - the desktop's dialog and Settings run as
- * that person.
+ * nobody logged in, only the login screen: K976) - the desktop's dialog
+ * and Settings run as that person.
  */
 int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {

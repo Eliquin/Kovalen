@@ -184,7 +184,8 @@
  *
  * WHO MAY CHANGE THE VOLUME: root, and any program of the person logged in
  * (the uid of the session, session/session.h). While nobody is logged in
- * (the console before a login, the kernel tests) every program may. A
+ * (before a login, after a logout, a text console before its login) only
+ * root and the session's login screen may (K976). A
  * program of ANOTHER account - say a background job some other user left
  * running - gets -EPERM: it must not be able to blast or silence the
  * speakers of whoever sits at the computer now. The same rule covers a
