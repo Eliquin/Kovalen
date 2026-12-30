@@ -85,3 +85,22 @@ checked by the lead.
 
 Maturity class: FUNCTIONAL BUT INCOMPLETE - sound and well checked for a
 desktop, with the server and POSIX-shell gaps above.
+
+## 8. src/security, src/session: accounts, logins, the vault, agents, policy (30 December 2026)
+
+Purpose: decide who may log in and what each account, app and agent may
+do; keep the homes encrypted; hold the screen while locked. Judged against
+Windows (UAC, Hello, BitLocker), macOS (TCC, FileVault) and Linux (PAM,
+polkit, LUKS). Source: the maturity review (independent of PLAN.md),
+checked by the lead.
+
+| Capability of a mature security layer | Kovalen | Gap | E/O |
+| --- | --- | --- | --- |
+| Administrators | root and its one password (root dialog, su, sudo) | no groups or admin role, no per-admin record (K995) | E for shared machines and servers |
+| Passwords | PBKDF2-SHA256: 600k rounds for the vault, 30k for accounts; per-name waits | 4-character minimum, 30k rounds, no Argon2 (K997) | E |
+| Second factor | none | TOTP, FIDO2 (K995) | E for servers |
+| Disk encryption | AES-256-XTS homes, 16 slots, a recovery key, setup and release | no TPM, no unattended unlock, no key rotation (K997) | E for servers |
+| App permissions | network, microphone, camera per app; trusted program places | files open to every app of the person; per /bin program consent (K998) | E |
+| Sessions | one local seat, lock screen, secure screen | no remote login, no idle lock, no session table (K995) | E for servers |
+| Audit trail | hash-chained security log, agents' records | stays on the box, bounded ring (K995) | E for servers |
+| AI and people (docs/AI.md 3.1) | agents with grants, asks, records and revocation reaching tables and queues; the person's pause is a kernel hold (K980) the agent can't lift or stall (K991); expiry never missed (K981); handles passed at start rechecked (K990); asked folders shown honestly (K988) | per-agent success records optional (K995) | - |

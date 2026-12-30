@@ -763,3 +763,40 @@ the transferk host check under ThreadSanitizer failed its timing twice
 while the machine was loaded with other runs and passed on the third
 (that code is not touched here).
 
+
+## src/security, src/session, round 1 (wip/audit-sec, 30 December 2026)
+
+Audit 8's confirmed findings (BUGS_AND_RISKS.md section 8), K980-K994 and
+K996. Each fix was run with its test on 4 and 1 CPUs (QEMU, `make
+test-one`), then taken out again to see the test fail ("mutation check").
+Not on the Legion yet.
+
+| Finding | Change | Test | Fails without the fix |
+|---|---|---|---|
+| K980 an agent's programs resumed each other past its pause | `agent_held`, the agent's own hold | agent_pause_holds_against_sched_resume | yes |
+| K981 the expiry thread missed a kick | kicks counted, compared before the wait; one clock read | agent_grant_added_while_the_expiry_thread_looks_still_ends | yes |
+| K982 a program started during agent_remove's stop outlived it | the agent's programs ended again after the mark | agent_removed_ends_a_program_started_during_its_stop | yes |
+| K983 logout's stop_screen used a freed secure screen | a reference across the kill | logout_holds_the_secure_screen_it_stops | yes (kernel panic: "process descriptor ... is corrupted") |
+| K984 unlock decided on a stale session | logout round, screen pid and uid re-checked; count_failure under its lock | by reading (two KDFs on cue) | - |
+| K985 the recovery slot through the password path | names with control bytes refused first | vault_recovery_key_login_reminds_root_until_changed | yes (after the test was made to use the slot's own key form: its first version passed without the fix, since the raw key failed for its dashes) |
+| K986 account changes during `homes release` came back | -EROFS; the commands and Settings say why | homes_release_lets_the_encrypted_disk_be_repartitioned | yes |
+| K987 typed names in the security log | "(unknown name)" unless root or a slot on the volume | vault_recovery_key_login_reminds_root_until_changed | yes |
+| K988 invisible characters in an asked folder | agent_shown_text_ok | agent_asks_and_only_its_person_answers | yes |
+| K989 lost notices past their room | held to what was written | log_batch_lost_notices_stay_within_their_room | yes |
+| K990 std handles escaped a revocation at start | revocation count before the take, check under the child's agent_map_lock | agent_start_handles_taken_back_by_a_revocation_meanwhile | yes |
+| K991 the stop key waited on an agent's lock | pause_mutex | agent_pause_never_waits_on_a_lock_the_agent_holds | yes |
+| K992 a home's delete under homes_lock | renamed aside under it, deleted after | a_home_is_deleted_without_holding_the_homes_lock | yes |
+| K993 password checks waited for `homes setup` | `setting_up`: checks go on without the vault | vault_setup_moves_the_homes_and_logins_open_them | yes |
+| K994 a place trusted before saved | skipped until saved | security_programs_run_only_from_trusted_places | yes |
+| K996 session_name, logged_in, manager takeover | under their locks; compare-and-set | by reading | - |
+
+Tests run: the 13 new and changed tests 13/13 on 4 CPUs and 13/13 on 1
+CPU; every agent, security, root, account, vault, session, homes, secure
+screen, login, logout, su, keepfiles, apps and policy test (397 matched)
+396/397 on 4 CPUs and on 1 CPU - the one failure is
+audio_program_ending_mid_stream_frees_everything, matched by "program",
+which fails the same way on wip/audit-proc's code when run after the
+microphone tests (a test-order dependency outside this folder) and passes
+alone 2/2. The mutation runs took the fixes out in four builds; every
+listed test failed and passed again with the fixes back. `make
+host-tests` passed.

@@ -83,7 +83,7 @@ read are done and its findings have verdicts.
 - [x] 5. src/lib
 - [x] 6. src/abi
 - [x] 7. src/proc
-- [ ] 8. src/security, src/session
+- [x] 8. src/security, src/session
 - [ ] 9. src/block, src/fs
 - [ ] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
 - [ ] 11. src/net
@@ -113,6 +113,15 @@ and PLAN.md's K-rows of their audits)
   K976 and the maturity rows K977-K979), 3 true but harmless or intended,
   none wrong. FUNCTIONAL BUT INCOMPLETE: sound for a desktop; servers and a
   POSIX shell need K977-K979.
+- **8. src/security, src/session** (30 December 2026, K980-K999;
+  BUGS_AND_RISKS.md section 8): four fresh reviews, 50 claims (33 once
+  duplicates are merged), all checked against the code: 17 confirmed and
+  fixed with tests (one high: an agent's programs resumed each other
+  through SCHED_RESUME, so the person's pause and stop key did not hold,
+  K980), 1 already fixed (K960), 10 true and written down as debt
+  (K995-K999, with the server's needs), 4 true but harmless, 1 wrong.
+  FUNCTIONAL BUT INCOMPLETE: sound for one person's desktop; shared
+  machines and servers need K995 and K997.
 
 ## Cross-cutting weaknesses
 
