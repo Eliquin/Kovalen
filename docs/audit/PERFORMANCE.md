@@ -175,3 +175,24 @@ parent when an open that may create finds the file there and owned by
 another account; K1008 one write barrier per FAT/exFAT truncate that
 frees clusters, folder made and exFAT delete (a disk flush: the cost of
 the order, as remove_entry already paid). None measured.
+
+## 10-12. Drivers, network and input: idle and power (30 December 2026)
+
+From the eight reviews of audits 10-12, checked against the code; the
+Legion's own numbers come from the owner's reports (K1045: xHCI 100-148
+wake-ups a second, the desktop 96-145, TLB shootdowns 134 a second on
+battery; 11.4 W idle at 50 % brightness, K381). None of the costs below
+is measured yet; each has the baseline to take before a change.
+
+| Id | Cost (file) | Effect | Baseline, then fix |
+|---|---|---|---|
+| P10-1 | xHCI scans every port 4 times a second even with working interrupts; 10 ms while a key is held, 2 ms without interrupts (xhci.c ~3280-3313); each transfer spins up to 20 000 times before it sleeps (xhci.c ~1118) | idle wake-ups (K1045) | wake-ups/s and package C-state residency idle; drive the scan from port-change events |
+| P10-2 | each plugged USB disk wakes a thread 5 times a second to notice an unplug (msc.c ~1325) | idle wake-ups | same; use the port-change event |
+| P10-3 | the audio thread wakes 10 times a second idle and sends jack verbs twice a second (audio.c ~128, 1442); every 5 ms while playing; codec and controller never in D3 | idle and playback power | power with the codec in D3; HDA unsolicited jack events |
+| P10-4 | the watchdog's NVMe health read every 60 s wakes the SSD out of APST | SSD power | APST residency; read health from the driver's snapshot (K1049) |
+| P10-5 | no ASPM/L1 substates, no runtime D3 for driverless devices (both need ECAM), no USB LPM, no AHCI ALPM, no suspend | platform power | package C-state on battery; ECAM first (K1073) |
+| P10-6 | the HPET NMI at 1 Hz, the tickless cap of 1 s per CPU (timer.c ~847), the IOMMU safety poll 1 Hz (10 Hz without its interrupt), the RTC realign each minute | idle wake-ups (small) | wake-ups/s per source |
+| P10-7 | Wi-Fi thread: 20 wake-ups a second with the radio off, 10 connected and idle, 200 polled | idle power | wake-ups/s; event-driven waits |
+| P10-8 | a copy per frame both ways and no interrupt moderation on e1000/RTL8168 | CPU per packet | interrupts per frame and throughput on the Legion's RTL8168 |
+| P10-9 | the console lock with interrupts off across polled serial and whole-window copies (K1067); the network lock across large copies, a linear lookup and an HMAC per SYN (K1068); a global CAS per clock read (timer.c ~517); a global lock per MSI (irq_vector.c ~215) | latency, SMP scaling | hold times on 1 and 4 CPUs (K1067/K1068 measure first) |
+| P10-10 | MMIO registers mapped and unmapped per AML access, even in the SCI handler (hypothesis) | TLB shootdowns (K1045's 134/s?) | AML mapping cache counters and shootdowns per second |

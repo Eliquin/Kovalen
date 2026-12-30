@@ -579,3 +579,54 @@ on origin/wip/audit-proc..wip/audit-fs; it had not seen the plan.
 | The replay check compares the journal's inode number, not inode 8's map: a hostile log could move the journal | true, older than this audit | K1016 (f) | - |
 | ramfs charges a file's pages to its owner, not to whoever writes them; chown moves charges past a limit | true but intended: quotas charge the owner (as Linux's); a file anyone may write is its owner's choice; chown is root's | none | - |
 | Only 64 accounts could hold things in one ramfs; the 65th was refused outright | true | the records grow (16, doubled, up to 4096) | ramfs_many_accounts_each_keep_their_share (fails with a fixed 64: kept 64 of 100) |
+
+## 10-12. src/drivers, src/net, src/input (30 December 2026)
+
+Eight fresh reviews, none of which saw PLAN.md or docs/: four by area
+(storage, USB and camera; network cards, Wi-Fi and audio; ACPI, PCI,
+IOMMU, power, sensors and clocks; input and the kernel console), two for
+the network stack (correctness and concurrency; security, maturity and
+speed), and two across all drivers (interrupts, locks and DMA; hostile
+devices, radios and images end to end). Each also covered the owner's
+full audit standard (28 December): a maturity grade per feature, power
+and idle cost, architecture, missing capabilities, the human-AI
+partnership, and the baseline to measure for every speed claim. Every
+claim below was checked against the code on Development d768026 (wip/
+int-851); fixes on wip/audit-drv. The reviewers' full reports are kept
+with the audit's working notes; their maturity tables are summarised in
+FEATURE_COMPLETENESS.md and their power findings in PERFORMANCE.md.
+
+No review found a way for a hostile device, radio, network peer or disk
+image to corrupt or leak kernel memory, hang the kernel or pass a
+permission: every device-reported length is bounded, short replies are
+zero-filled, key reinstallation is refused twice, A-MSDU and fragments
+are dropped.
+
+| Claim | Found by | Verdict | Action |
+|---|---|---|---|
+| The watchdog round calls nvme_describe (disk lock, 60 s admin limit, reset on failure); a stalled SSD stops the rounds and the HPET NMI watchdog resets a release kernel at 60 s | storage 1 (high), concurrency 1 (high) | confirmed (the Legion's watchdog is armed) | K1049 |
+| ACPICA's internal mutexes are binary semaphores; acpi_os.c cuts every FOREVER wait at 30 s and AcpiExEnterInterpreter runs on after a failed acquire | platform 1 (high) | confirmed | K1053 |
+| The NVMe health query holds the I/O lock with a 60 s limit and counts its failure against the reset budget | storage 4 (medium) | confirmed | K1049 |
+| No driver registers iommu_on_stop: a quarantined device is noticed only by its own time-outs | concurrency 2 (medium) | confirmed | K1050 |
+| AHCI has no gone/dead state: a removed disk costs ~25 s per request, for ever, and slows shutdown | storage 3 (medium) | confirmed by reading | K1051 |
+| The NMI watchdog's reset calls only acpi_reset, which does nothing without a FADT reset port | concurrency 3 (low) | confirmed | K1052 |
+| The GPE storm switch-off (AcpiSetGpe DISABLE) is undone by ACPICA's conditional enable after the next method | platform 2 (medium) | confirmed (EnableMask stays) | K1054 |
+| Every display-class device stays in IOMMU pass-through, the driverless NVIDIA GPU too | platform 3 (medium) | confirmed | K1055 |
+| AML port I/O reaches 0xCF8-0xCFF and 0x70-0x71 without config_lock/cmos_lock (ACPICA's own list applies only for _OSI Windows XP) | platform 4 (medium) | confirmed; the Legion's tables decide the real impact | K1056 |
+| PCI RTL8169/8110 rings may be placed above 4 GiB without 64-bit DMA | net-audio 2 (medium) | confirmed in code (not the Legion's 8168H) | K1057 |
+| iwl has no stalled-TX watchdog; iwl_txq_reclaim accepts any ssn | net-audio 1 (medium), 3 (low) | confirmed | K1058 |
+| A closing-first program runs out of sockets at ~4 connections/s (TIME_WAIT keeps the account charge and a table slot 60 s) | net-correctness 1, net-security 5 (medium) | confirmed | K1059 |
+| A SYN onto TIME_WAIT is challenged and the peer's RST ignored: port reuse blocked 60 s | net-correctness 2 (medium) | confirmed | K1060 |
+| No per-account share of socket memory and the socket table | net-security 4 (medium) | confirmed | K1061 |
+| One global sequential IPv4 ID (and a second plain counter in net.c) | net-security 6 (medium) | confirmed | K1062 |
+| After an address change clears the ARP cache, the first claim for the gateway sticks and the real router is refused as the impostor | net-security 1 (medium) | confirmed | K1063 |
+| NET_WIFI_STATUS/SCAN/RESULTS/KNOWN have no permission check (saved networks, nearby BSSIDs: location) | net-security 3 (medium) | confirmed | K1064 |
+| A forged deauth or an impostor AP with the same name is reported as a wrong password and stops retries | net-security 2, hostile F1 (medium) | confirmed | K1065 |
+| A background job on the text console counts as foreground and can read the shell's lines; a blocked reader is not re-checked when the foreground moves | input 2 (medium) | confirmed (the sudo race by reading) | K1066 |
+| Console output (polled serial, whole-window copies, parked-text drain from interrupts) under the console lock with interrupts off | input 1 (medium) | true; size to be measured | K1067 |
+| One network lock held with interrupts off across copies up to 64 KiB/512 KiB, a linear lookup and an HMAC per SYN | net-correctness 3 (medium) | true; size to be measured | K1068 |
+| USB mass-storage reset recovery leaves the data toggle out of step for endpoints that were not halted | storage 2 (medium) | plausible (spec-based); needs hardware | K1069 (a) |
+| hpet_nmi_handle's static state assumes the boot CPU; a narrow race could judge a false reset | platform 6 (medium) | plausible | K1069 (b) |
+| AML PCI_Config above offset 255 refused (no ECAM); may break the dGPU's _OFF | platform 5 (medium) | hypothesis; Legion tables decide | K1069 (c) |
+| The lows: xHCI lock across 20 s disk waits; AHCI legacy IRQ only; 5 ms drain after a bulk time-out; HDA 20 ms verb time-out and one-way mode switch; jack verbs under audio.lock; RF-kill only logged; RTL probe failure frees rings without stopping DMA; bench loop without limit; chord during auto-repeat hides a release; one key state for all keyboards; relative motion lost at the edge; console escapes erase kernel messages; SYS_INPUT_STATE root exception without agent check; PS/2 stuck verdict permanent; accept failure sends FIN not RST; connect success during a half-open simultaneous open; connections not ended when the address goes; path MTU never raised, MSS down to 76; mixed atomic counters; four reassembly slots; netk's shared 16-slot queue; strict outgoing mode only for apps; agents' incoming judged at accept; buffer_writable writes stale bytes back; one group key kept; forged beacons overwrite the joined AP's entry; USB re-enumeration unlimited; a new keyboard trusted at once (recommendation); IOMMU failed unit leaves freed pages mapped; failed interrupt-entry flush ignored; ACPICA table mappings unchecked; MMIO map per access; global CAS per clock read; PM1 power-off without read-modify-write; MSI global lock; 4 KiB on the stack in stop_and_tell | all | true (low) | K1070 (drivers), K1071 (net), K1072 (input) |
+| The UVC picture_bytes overflow | hostile (withdrawn) | wrong: width and height are capped at 4096 first (uvc.c:305) | none |
