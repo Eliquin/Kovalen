@@ -248,3 +248,33 @@ KTEST(console_mode_comes_back_when_the_program_that_set_it_ends)
     KCHECK_EQ(take(out, sizeof out, false), 0);
     fresh();
 }
+
+/* Fresh review (30 December 2026), K1066: the foreground changes right
+ * after a line-mode read took an ESC, before the rest of the key. */
+static void move_the_gate(void)
+{
+    tty_gate_changed();
+}
+
+KTEST(console_an_escape_sequence_is_never_split_by_a_stale_gate)
+{
+    char line[32];
+    fresh();
+    KCHECK_EQ(set(CONSOLE_LINE_MODE | CONSOLE_SIGNALS, 1, 0, OUTER_PID), 0);
+    /* An arrow key (one whole sequence, as tty.c puts it in), then a line. */
+    KCHECK(tty_push("\x1b[Ax\n", 5));
+    uint64_t gate = tty_gate_generation();
+    console_mode_after_escape_for_tests(move_the_gate);
+    long first = console_mode_read(console_state_of(NULL), line, sizeof line, true,
+                                   timer_deadline_ms(1000), &gate);
+    console_mode_after_escape_for_tests(NULL);
+    /* The stale reader stops - but only after the whole arrow, which was
+     * its own key: it is dropped, as an arrow always is. */
+    KCHECK_EQ(first, -ESTALE);
+    /* The next reader gets the line, not "[A" as typed text. */
+    memset(line, 0, sizeof line);
+    long n = take(line, sizeof line - 1, true);
+    KCHECK_EQ(n, 2);
+    KCHECK_STR_EQ(line, "x\n");
+    fresh();
+}

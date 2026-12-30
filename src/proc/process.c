@@ -1492,6 +1492,13 @@ void process_exit(int exit_code)
     if (init != NULL && init != p && init->state == PROCESS_ALIVE && !init->exiting)
         adopter = init;
     bool had_children = !list_empty(&p->children);
+    /* K1066 (fresh review): its children's walk to the screen's
+     * foreground goes through it now, and through the adopter after. Who
+     * may read the screen changes only if either is in front; any other
+     * exit (most of them) must not move the screen's gate, or every
+     * waiting screen reader gets a spurious -ESTALE. */
+    bool screen_front_changes = had_children &&
+        (in_foreground_locked(p) || (adopter != NULL && in_foreground_locked(adopter)));
     while (!list_empty(&p->children)) {
         struct list_node *node = list_pop_front(&p->children);
         if (adopter == NULL) {
@@ -1517,11 +1524,10 @@ void process_exit(int exit_code)
     /* K1066: its children's line to the foreground went through it, and
      * now doesn't: a console reader among them that already waits for
      * keys checks again whether it is still in front. */
-    if (had_children) {
+    if (screen_front_changes)
         tty_gate_changed();
-        if (p->terminal != NULL)
-            terminal_gate_changed(p->terminal);
-    }
+    if (had_children && p->terminal != NULL)
+        terminal_gate_changed(p->terminal);     /* that terminal's own gate */
     struct list_node *node;
     while ((node = list_pop_front(&orphans)) != NULL)
         process_release(list_entry(node, struct process, sibling_node));

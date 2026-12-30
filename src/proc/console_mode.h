@@ -94,6 +94,10 @@ long console_mode_read(struct console_state *s, char *out, size_t max, bool time
  * reader that waited for keys while the keyboard went to sudo's password
  * prompt gets none of them); the caller checks the foreground again. */
 
+/* Tests: `hook` runs right after a line-mode read takes an ESC, before
+ * the rest of the key's sequence (NULL: none). */
+void console_mode_after_escape_for_tests(void (*hook)(void));
+
 /* Wait until `self` may read its console (the screen's or its terminal's
  * foreground, K1066's background rule included): 0, -EINTR or -EPIPE;
  * `gate` (may be NULL) the reading gate's number for console_mode_read. */

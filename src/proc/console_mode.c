@@ -183,6 +183,15 @@ void console_mode_pid_ended(struct console_state *s, int64_t pid)
 
 /* ------------------------------------------------------ reading -- */
 
+/* Called right after a line-mode read took an ESC (tests: a foreground
+ * change at that very moment). NULL but in a test. */
+static void (*after_escape_for_tests)(void);
+
+void console_mode_after_escape_for_tests(void (*hook)(void))
+{
+    __atomic_store_n(&after_escape_for_tests, hook, __ATOMIC_RELEASE);
+}
+
 /* Bytes from the console's input ring (interruptible). `gate`: the
  * reading gate's number the caller's foreground check was made under, or
  * NULL for none (the kernel's own readers and tests): -ESTALE, before a
@@ -323,21 +332,28 @@ static void feed_locked(struct console_state *s, char c, char *echo, size_t *ech
  * and dropped (tty.c and terminal.c put a key's whole sequence in at
  * once, so it is there already). An ESC with nothing after it was the Esc
  * key: dropped too. Alt+key (ESC, key): the key is kept - returned, or
- * -1 for none. */
-static int skip_escape(struct console_state *s, const uint64_t *gate)
+ * -1 for none.
+ *
+ * UNGATED (fresh review, K1066). The ESC was taken under the reader's
+ * gate, and the rest is the same key: it belongs to this reader. Read
+ * under the gate, a foreground change between the ESC and the rest gave
+ * -ESTALE there, and the leftover "[A" reached the next reader as typed
+ * text. So the gate is checked only between whole keys (read_line_mode
+ * looks again before the next one). */
+static int skip_escape(struct console_state *s)
 {
     char c;
-    if (raw_read(s, &c, 1, timer_deadline_ms(0), gate) <= 0)
+    if (raw_read(s, &c, 1, timer_deadline_ms(0), NULL) <= 0)
         return -1;
     if (c == 'O') {                     /* SS3: one more byte (F1-F4) */
-        raw_read(s, &c, 1, timer_deadline_ms(0), gate);
+        raw_read(s, &c, 1, timer_deadline_ms(0), NULL);
         return -1;
     }
     if (c != '[')
         return (unsigned char)c;
     /* CSI: parameters until a final byte (0x40-0x7E). */
     for (int i = 0; i < 16; i++) {
-        if (raw_read(s, &c, 1, timer_deadline_ms(0), gate) <= 0)
+        if (raw_read(s, &c, 1, timer_deadline_ms(0), NULL) <= 0)
             break;
         if ((unsigned char)c >= 0x40 && (unsigned char)c <= 0x7E)
             break;
@@ -383,7 +399,10 @@ static long read_line_mode(struct console_state *s, char *out, size_t max, uint6
         if (r <= 0)
             return r;                   /* 0: time is up; -EINTR, -EPIPE, -ESTALE */
         if (c == '\x1b') {
-            int kept = skip_escape(s, gate);
+            void (*hook)(void) = __atomic_load_n(&after_escape_for_tests, __ATOMIC_ACQUIRE);
+            if (hook != NULL)
+                hook();
+            int kept = skip_escape(s);
             if (kept < 0)
                 continue;
             c = (char)kept;
