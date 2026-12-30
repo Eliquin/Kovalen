@@ -805,4 +805,7 @@ listed test failed and passed again with the fixes back. `make
 host-tests` passed. After the fresh review's fixes: the agent pause,
 stop, removal, grant, revocation and ASK tests and the homes-release test
 17/17 on 4 CPUs and 17/17 on 1 CPU; each of the three fixes taken out
-alone failed its test.
+alone failed its test. After merging wip/debt51 (6454d4b, the same
+expiry fix; one kept): every agent, root-run and run-as test, the memory
+fault test it changed, and audit 8's vault, homes, secure screen and
+policy tests, 73/73 on 4 CPUs and 73/73 on 1 CPU.
