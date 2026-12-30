@@ -85,3 +85,18 @@ checked by the lead.
 
 Maturity class: FUNCTIONAL BUT INCOMPLETE - sound and well checked for a
 desktop, with the server and POSIX-shell gaps above.
+
+## 9. src/block, src/fs: block layer and file systems (30 December 2026)
+
+| Area | Has | Missing (debt) | Need |
+| --- | --- | --- | --- |
+| ext4 | read/write, extents, jbd2 journal with replay, csums, inline data, grow, checker; now a system zone (K1002) and a replay that can't change the shape (K1000) | delayed allocation, async commit, fast commit, user xattrs, quotas (K1019) | E |
+| FAT12/16/32, exFAT | read/write, power-cut-safe orders (K430, K1008), checkers and repair; the system disk's reserve (K1011) | rights per person on removable volumes (K1016 a); allocation in runs (K1019) | E |
+| NTFS | read-only (owner's rule) | writing (on purpose) | O |
+| ramfs (/tmp, /dev/shm) | sticky, protected links and regular files (K1014), size limits per account (K1012) | files past 4 GiB (K1019) | complete for a desktop |
+| VFS | rights on every call, fail closed (K1005), agents' grants (K1010), write access for running images without a shared limit (K1004), private creation (K1013) | dentry cache, per-volume lock split, FILE_PATH_MAX 256, batched listings (K1017); change notification, fallocate, SEEK_HOLE (K1019) | E for servers and IDEs |
+| Block layer | one cache, read-ahead, write-back with retries, direct writes for the crypt layer, the nvme/usbdisk/sata gates | asynchronous queues, per-file read-ahead, dirty limits, TRIM, double caching (K1018) | E |
+| AI and people (docs/AI.md 3.1) | agents reach files only through grants; drives' eject/mount are the person's; serials not given to agents; refusals say the rule | change notification so agents and the person see changes as they happen (K1019); snapshots as the strongest undo (K1019) | E |
+
+Maturity class: FUNCTIONAL BUT INCOMPLETE - safe on hostile disks and
+power cuts after this round; the speed and server gaps are K1017-K1019.

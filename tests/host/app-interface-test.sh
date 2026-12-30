@@ -92,8 +92,12 @@ grep -q '(-1300 - (int)(signal))' "$WORK/src/abi/signal.h" || fail "test setup: 
 expect fail "a one-argument macro changed" EXIT_SIGNALED
 
 fresh
-sed -i '141s/^    int64_t  modified; /    uint64_t modified; /' "$WORK/src/abi/file.h"
-sed -n 141p "$WORK/src/abi/file.h" | grep -q 'uint64_t modified;' || fail "test setup: file_info.modified not found"
+# struct file_info's own field: the first "int64_t  modified;" with its
+# comment (found by text, not line number: additions above it move it).
+line=$(grep -n '^    int64_t  modified;  *\/\* seconds since 1970' "$WORK/src/abi/file.h" | head -1 | cut -d: -f1)
+[ -n "$line" ] || fail "test setup: file_info.modified not found"
+sed -i "${line}s/^    int64_t  modified; /    uint64_t modified; /" "$WORK/src/abi/file.h"
+sed -n "${line}p" "$WORK/src/abi/file.h" | grep -q 'uint64_t modified;' || fail "test setup: file_info.modified not found"
 expect fail "a field's type changed (same size)" "type(struct file_info, modified)"
 
 # An addition no lock holds: fine while it is made, refused for a release,

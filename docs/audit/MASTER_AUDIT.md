@@ -84,7 +84,7 @@ read are done and its findings have verdicts.
 - [x] 6. src/abi
 - [x] 7. src/proc
 - [ ] 8. src/security, src/session
-- [ ] 9. src/block, src/fs
+- [x] 9. src/block, src/fs
 - [ ] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
 - [ ] 11. src/net
 - [ ] 12. src/input
@@ -113,6 +113,16 @@ and PLAN.md's K-rows of their audits)
   K976 and the maturity rows K977-K979), 3 true but harmless or intended,
   none wrong. FUNCTIONAL BUT INCOMPLETE: sound for a desktop; servers and a
   POSIX shell need K977-K979.
+
+- **9. src/block, src/fs** (30 December 2026, K1000-K1019; BUGS_AND_RISKS.md
+  section 9): four fresh reviews, 41 claims (39 once duplicates are merged),
+  all checked against the code: 22 confirmed and fixed with tests (two
+  high: a journal replay or an inode's attributes overflowing the heap
+  from a hostile stick, K1000/K1001; one high denial of service: the
+  machine-wide 256-entry write-access table, K1004), 18 true and written
+  down as debt (K1016-K1019, the maturity rows), 1 true but not reachable
+  (K1016 d), none wrong. FUNCTIONAL BUT INCOMPLETE: safe on hostile disks
+  and power cuts; speed and server features are K1017-K1019.
 
 ## Cross-cutting weaknesses
 

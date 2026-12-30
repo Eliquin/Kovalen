@@ -130,3 +130,29 @@ copied row of a present (cheap next to a row's copy) and a fault-in round
 only for pages not in RAM; K971 one short-table lookup under its own lock
 per message sent and freed by a person's program (64 entries at most);
 K965/K973 change nothing on hot paths.
+
+## 9. src/block, src/fs (30 December 2026)
+
+Read, not measured in this round (review 4; the harness is in
+docs/BENCHMARKS.md, suites src/fs/fs_bench.c and src/block/block_bench.c).
+
+| # | Cost | Where it bites | Direction (debt) |
+|---|---|---|---|
+| P9-1 | each path costs O(depth^2) driver lookups (realpath, check_traverse, check_open, the driver's walk); no dentry cache, ext4 nodes die at refs 0 | every open/stat; builds, file servers | dentry and negative cache, one checked walk (K1017) |
+| P9-2 | one fs->lock per volume, held across ext4 commits and FAT's settling syncs | one program's fsync loop stalls every other on the same volume | read/write locks, commit I/O outside the lock (K1017) |
+| P9-3 | a listing is one system call, two locks and a mount scan per entry | Files, `ls -l` of large folders | a batched dir_read (K1017) |
+| P9-4 | synchronous block I/O, one command per thread, 64 KiB read-ahead with one hint per disk | NVMe throughput, two readers | queues and per-file read-ahead (K1018) |
+| P9-5 | an ext4 commit flushes the disk twice; fsync commits the whole volume | saves during a big copy | FUA commit block, range syncs (K1018) |
+| P9-6 | write-back under pressure 4 KiB at a time in the writer; no dirty limits | large copies | background write-back, throttling (K1018) |
+| P9-7 | 64 MiB block cache; file data cached twice (page cache and block cache) | RAM use, cold reads | sized from pressure, data straight into the page cache (K1018) |
+
+The audit's own changes on hot paths: K1004 makes each first open for
+writing one kmalloc (outside the spinlock) and a hash lookup instead of a
+256-entry scan (cheaper when many files are open); K1002 adds a binary
+search over the merged system zone per ext4 allocation and free (a few
+dozen ranges); K1012 one 64-entry account lookup per ramfs page and inode
+taken or given back (only on /tmp and /dev/shm); K1014 one stat of the
+parent when an open that may create finds the file there and owned by
+another account; K1008 one write barrier per FAT/exFAT truncate that
+frees clusters, folder made and exFAT delete (a disk flush: the cost of
+the order, as remove_entry already paid). None measured.
