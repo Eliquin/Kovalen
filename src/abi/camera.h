@@ -74,7 +74,10 @@
  *     make the program, then the account, wait (CAMERA_ASK_QUIET_MS,
  *     doubling up to 32 minutes; -EAGAIN), at most
  *     CAMERA_QUESTIONS_PER_ACCOUNT wait at once (-EBUSY). A service
- *     account (uid 1-999) is refused: no person to ask. ROOT'S PROGRAMS
+ *     account (uid 1-999) is refused: no person to ask. No desktop of
+ *     the account's person to show it (nobody logged in, a text console
+ *     session, another account at the desktop; K699): -EHOSTDOWN at
+ *     once, CAMERA_INFO's rule says why. ROOT'S PROGRAMS
  *     USE THE CAMERA WITHOUT A QUESTION (root can read every picture on
  *     the disk anyway); the indicator still shows them. AN AGENT
  *     (abi/agent.h) NEVER GETS THE CAMERA: SYS_CAMERA is not in its lot

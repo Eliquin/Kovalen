@@ -89,6 +89,14 @@ kernel (`src/drivers/audio/mic_access.c`):
   - can write. Closing the window is "not now": nothing is remembered and
   the program waits 30 s before it may ask again, doubling to 32 minutes.
   A question nobody answers ends after 120 s; at most 8 wait at once.
+- **No desktop to ask: refused at once** (K663, 30 December 2026). Only
+  the session's desktop shows the question, and only to the person
+  logged in there. With nobody logged in, in a text console session (no
+  desktop), or for a program of another account than the person's,
+  `AUDIO_MIC_ASK` says `-EHOSTDOWN` at once - no question waits 120 s for
+  nobody, and no quiet time is earned - and `AUDIO_MIC_INFO`'s rule reads
+  "not asked, and can't be: ..." with the reason. Root's programs still
+  record without a question.
 - **Fair between accounts, and no fresh prompts by copying.** An account
   has a budget: after 3 unanswered questions in a row (any programs - a
   copy of a program at a new path is a new subject but the same budget)

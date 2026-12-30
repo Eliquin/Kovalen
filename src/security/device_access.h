@@ -181,6 +181,20 @@ bool devaccess_allowed_now(struct devaccess *a, uint32_t uid, const char *subjec
  * service account has no person). */
 int  devaccess_ask(struct devaccess *a, uint32_t uid, const char *subject, int64_t pid,
                    const char *program);
+/*
+ * Can a question for account `uid` be put in front of anybody now (K663,
+ * K699)? Only the session's desktop shows one (portalk), and only to the
+ * person logged in there (devaccess_show): with nobody logged in, in a
+ * text console session (no desktop) or for another account than the
+ * person's, a question would wait DEVACCESS_ASK_WAIT_MS for nobody and
+ * then make the program and its account wait the quiet times besides.
+ * 0: it can (or `uid` is root or a service account, whose rules need no
+ * question: devaccess_ask answers them); -EHOSTDOWN: refuse the question
+ * at once, and `why` (may be NULL) gets the rule in words.
+ * The syscalls ask this with the session's facts before devaccess_ask.
+ */
+int  devaccess_can_ask(uint32_t uid, bool logged_in, uint32_t person_uid, int64_t desktop_pid,
+                       char *why, size_t why_size);
 /* The questions `viewer` may see (root: all; else its own account's):
  * fills up to max, returns how many there are. Runs out old ones first. */
 size_t devaccess_questions(struct devaccess *a, uint32_t viewer,

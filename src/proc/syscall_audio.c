@@ -74,6 +74,8 @@
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "security/security.h"
+#include "security/device_access.h"
+#include "lib/kprintf.h"
 
 bool audio_may_change_volume(const struct cred *who)
 {
@@ -307,6 +309,21 @@ static size_t fill_apps(void *list, size_t max)
     return mic_apps(cred_is_root(&me) ? 0 : me.uid, list, max, capture_in_use);
 }
 
+int privacy_question_can_ask(uint32_t uid, char *why, size_t why_size)
+{
+    struct cred person;
+    bool logged_in = session_user(NULL, 0, &person);
+    return devaccess_can_ask(uid, logged_in, logged_in ? person.uid : 0,
+                             session_desktop_pid(), why, why_size);
+}
+
+void privacy_not_asked_rule(uint32_t uid, char *rule, size_t size)
+{
+    char why[96];
+    if (privacy_question_can_ask(uid, why, sizeof why) < 0)
+        ksnprintf(rule, size, "not asked, and can't be: %s", why);
+}
+
 static int64_t mic_info_call(uint64_t out)
 {
     if (!user_range_ok(out, sizeof(struct audio_mic_info)))
@@ -327,6 +344,8 @@ static int64_t mic_info_call(uint64_t out)
     } else {
         info.access = mic_access(who.uid, who.subject, &info.quiet_ms, info.rule,
                                  sizeof info.rule);
+        if (info.access == AUDIO_MIC_ACCESS_NOT_ASKED)
+            privacy_not_asked_rule(who.uid, info.rule, sizeof info.rule);
     }
     strlcpy(info.subject, who.subject, sizeof info.subject);
     return copy_to_user((void *)out, &info, sizeof info) < 0 ? -EFAULT : 0;
@@ -343,6 +362,11 @@ static int64_t mic_ask_call(void)
     capture_mic_state(&flags, &streams, source, sizeof source);
     if (!(flags & AUDIO_MIC_PRESENT))
         return -ENODEV;
+    /* Nobody could see the question (K663): refused now, not after
+     * AUDIO_MIC_ASK_WAIT_MS of waiting and a quiet time on top. */
+    int reach = privacy_question_can_ask(who.uid, NULL, 0);
+    if (reach < 0)
+        return reach;
     return mic_ask(who.uid, who.subject, who.pid, who.name);
 }
 
