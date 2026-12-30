@@ -1146,7 +1146,11 @@ UINT64 AcpiOsGetTimer(void)
  * So the AML's half of each pair is emulated here: its selector write
  * only goes into a shadow (aml_cf8, aml_cmos_index), and each data access
  * is done whole - pci_config_read/write, rtc_cmos_read/write - selector
- * and data together under the kernel's own lock. Only what the hardware
+ * and data together under the kernel's own lock. An 8- or 16-bit data
+ * write stays a write of that width to 0xCFC + n, as the AML made it,
+ * never a read-modify-write of the dword (pci.c, PARTIAL WRITES: that
+ * would clear the write-1-to-clear status bits beside it; the same holds
+ * for AcpiOsWritePciConfiguration below). Only what the hardware
  * decodes as the pair is taken: CONFIG_ADDRESS is a 32-bit register (a
  * byte at 0xCF9 is the chipset's reset control, passed through as
  * before); CMOS by bytes. Bit 7 of a CMOS index is the NMI mask on many

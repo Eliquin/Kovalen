@@ -145,6 +145,9 @@ int  nvme_test_fake_list(struct nvme *n, bool on);
 /* Its health query's limit, and the pause after one not answered (the
  * pause starts again from now). */
 void nvme_test_fake_health_limits(struct nvme *n, uint32_t timeout_ms, uint32_t backoff_ms);
+/* The health thread pauses `pause_ms` between deciding to read and taking
+ * the disk's lock (0: no pause), so a test can shut the disk down there. */
+void nvme_test_fake_health_pause(struct nvme *n, uint32_t pause_ms);
 /* What the IOMMU does when it stops the device (K1050). */
 void nvme_test_fake_iommu_stop(struct nvme *n);
 /* nvme_shutdown on it: its lock stays taken, so afterwards only

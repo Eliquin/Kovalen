@@ -292,6 +292,7 @@ struct nvme {
     bool     health_running;                /* the thread is reading       */
     bool     health_off;                    /* HEALTH_LOST_MAX reached     */
     bool     health_stop;                   /* the thread is to end (tests) */
+    uint32_t health_test_pause_ms;          /* tests: a pause before `lock` */
     uint64_t health_retry_ms;               /* no new query before this    */
     uint64_t health_queries;                /* sent, for the tests         */
     struct thread *health_thread;           /* NULL: none (no memory)      */
@@ -885,8 +886,9 @@ static int nvme_flush(struct block_device *dev)
  * power goes. A thread that still tried a read - a program not yet
  * stopped, a late writeback - waits on the lock until the power is gone
  * instead of reaching a controller that is shutting down. (The block
- * layer calls this once per disk, from one thread; nothing here waits for
- * anything that needs this lock.)
+ * layer calls this once per disk, from one thread. The one thing it waits
+ * for that needs this lock is a health reading already under way, and it
+ * waits for that before taking the lock, bounded.)
  */
 static int nvme_shutdown(struct block_device *dev)
 {
@@ -894,6 +896,23 @@ static int nvme_shutdown(struct block_device *dev)
     /* First, before the lock: the health thread asks for no reading
      * from now on, and nvme_describe answers from the snapshot. */
     __atomic_store_n(&n->shut_down, true, __ATOMIC_RELEASE);
+    /* A reading already under way may have passed the thread's shut_down
+     * check and be on its way to `lock`: taken here first and kept, the
+     * thread would wait on it for ever (the hung-thread report at power-
+     * off; fresh review of K1049). So let it finish first - it is bounded
+     * by the health limit, after whatever block operation holds the lock
+     * now - and only then take the lock. No new reading can start:
+     * health_due refuses once shut_down is set, and health_running is
+     * set with health_lock held, so it is seen here. */
+    uint64_t flags = spin_lock_irqsave(&health_lock);
+    uint64_t wait_until = timer_deadline_ms(SHUTDOWN_WAIT_MS + 2 * HEALTH_TIMEOUT_MS);
+    while (n->health_running) {
+        if (wait_queue_wait(&health_queue, &health_lock, wait_until) == -ETIMEDOUT) {
+            klog_warn("%s: its health reading did not end before the shutdown", dev->name);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&health_lock, flags);
     mutex_lock(&n->lock);
     __atomic_store_n(&n->dead, true, __ATOMIC_RELEASE);     /* no more commands */
     uint32_t cc = rd32(n, REG_CC);
@@ -1321,6 +1340,12 @@ static int health_main(void *argument)
             wait_queue_wait_idle(&health_queue, &health_lock, WAIT_FOREVER);
         bool stop = n->health_stop;
         n->health_wanted = false;
+        if (stop) {
+            /* A reading asked for and never made: nobody waits for it
+             * either (fresh review of K1049). */
+            n->health_running = false;
+            wait_queue_wake_all(&health_queue);
+        }
         spin_unlock_irqrestore(&health_lock, flags);
         if (stop)
             break;
@@ -1335,6 +1360,9 @@ static int health_main(void *argument)
             memset(r, 0, sizeof *r);
             r->status = -EIO;               /* (it is dead from now on) */
         } else {
+            uint32_t pause = __atomic_load_n(&n->health_test_pause_ms, __ATOMIC_RELAXED);
+            if (pause > 0)
+                thread_sleep_ms(pause);     /* tests: widen the window to `lock` */
             mutex_lock(&n->lock);
             health_read(n, r);
             mutex_unlock(&n->lock);
@@ -1572,6 +1600,11 @@ void nvme_test_fake_health_limits(struct nvme *n, uint32_t timeout_ms, uint32_t 
     n->health_retry_ms = 0;
     spin_unlock_irqrestore(&health_lock, flags);
     mutex_unlock(&n->lock);
+}
+
+void nvme_test_fake_health_pause(struct nvme *n, uint32_t pause_ms)
+{
+    __atomic_store_n(&n->health_test_pause_ms, pause_ms, __ATOMIC_RELAXED);
 }
 
 void nvme_test_fake_iommu_stop(struct nvme *n)

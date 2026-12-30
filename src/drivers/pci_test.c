@@ -143,3 +143,56 @@ KTEST(pci_forbidden_held_and_powered_off_devices)
     KCHECK(held_ok);
     KCHECK(off_ok);
 }
+
+/* Fresh review of K1056 (pci.c, PARTIAL WRITES): an 8- or 16-bit
+ * configuration write - the AML's emulated 0xCFC-0xCFF, its PCI_Config
+ * regions, pci_write16 - is one write of that width to 0xCFC + (offset & 3),
+ * never a read of the dword and a 32-bit write back (which writes 1 into
+ * the write-1-to-clear status bits beside it and clears them). QEMU's
+ * devices have no status bit the test can set, so the port accesses are
+ * checked, plus that the bytes beside the written ones are unchanged. */
+KTEST(pci_partial_config_writes_touch_only_their_bytes)
+{
+    const struct pci_device *d = NULL;
+    for (size_t i = 0; i < pci_device_count() && d == NULL; i++) {
+        const struct pci_device *c = pci_device_at(i);
+        if ((c->header_type & 0x7F) == 0 && !pci_powered_off(c))
+            d = c;
+    }
+    KCHECK(d != NULL);
+    if (d == NULL)
+        return;
+    struct pci_config_trace t;
+    uint32_t before = pci_read32(d, 0x3C);
+    uint32_t command = pci_read32(d, 0x04) & 0xFFFF;
+
+    /* A byte: Interrupt Line (0x3C, read/write, no effect on the device). */
+    uint8_t line = (uint8_t)before;
+    KCHECK(pci_config_write_traced(d->bus, d->slot, d->function, 0x3C, 8,
+                                   (uint8_t)(line ^ 0x5A), &t));
+    KCHECK_EQ(t.data_reads, 0u);
+    KCHECK_EQ(t.data_writes8, 1u);
+    KCHECK_EQ(t.data_writes16, 0u);
+    KCHECK_EQ(t.data_writes32, 0u);
+    KCHECK_EQ(t.data_port, 0xCFCu);
+    uint32_t after = pci_read32(d, 0x3C);
+    KCHECK_EQ(after & 0xFF, (uint32_t)(uint8_t)(line ^ 0x5A));
+    KCHECK_EQ(after & 0xFFFFFF00u, before & 0xFFFFFF00u);   /* pin, grant, latency */
+    KCHECK(pci_config_write(d->bus, d->slot, d->function, 0x3C, 8, line));
+    KCHECK_EQ(pci_read32(d, 0x3C), before);
+
+    /* A word in the upper half: zero into Status (0x06) clears nothing -
+     * write-1-to-clear - and must go to 0xCFE without touching Command. */
+    KCHECK(pci_config_write_traced(d->bus, d->slot, d->function, 0x06, 16, 0, &t));
+    KCHECK_EQ(t.data_reads, 0u);
+    KCHECK_EQ(t.data_writes16, 1u);
+    KCHECK_EQ(t.data_writes32, 0u);
+    KCHECK_EQ(t.data_port, 0xCFEu);
+    KCHECK_EQ(pci_read32(d, 0x04) & 0xFFFF, command);
+
+    /* A whole dword stays one 32-bit write. */
+    KCHECK(pci_config_write_traced(d->bus, d->slot, d->function, 0x3C, 32, before, &t));
+    KCHECK_EQ(t.data_writes32, 1u);
+    KCHECK_EQ(t.data_writes8 + t.data_writes16 + t.data_reads, 0u);
+    KCHECK_EQ(pci_read32(d, 0x3C), before);
+}

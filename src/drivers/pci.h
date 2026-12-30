@@ -76,6 +76,20 @@ bool pci_config_read(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offse
 bool pci_config_write(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
                       unsigned width, uint32_t value);
 
+/* An 8- or 16-bit write (here and pci_write16) is a real partial write:
+ * only those bytes reach the device, never a read-modify-write of the
+ * dword that would write back - and so clear - the write-1-to-clear
+ * status bits beside it (pci.c, PARTIAL WRITES). pci_config_write_traced
+ * is pci_config_write that also says which port accesses it made (for
+ * the kernel test; reads of the data port would show as data_reads). */
+struct pci_config_trace {
+    uint16_t data_port;             /* the data port of the last access   */
+    unsigned data_reads;
+    unsigned data_writes8, data_writes16, data_writes32;
+};
+bool pci_config_write_traced(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
+                             unsigned width, uint32_t value, struct pci_config_trace *trace);
+
 /*
  * Switch the device on: let it respond to memory (and I/O) accesses, and
  * optionally act as BUS MASTER - start memory transfers on its own (DMA).

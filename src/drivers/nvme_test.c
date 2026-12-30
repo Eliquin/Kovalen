@@ -605,6 +605,11 @@ KTEST(nvme_identify_namespace_refuses_what_the_driver_cannot_use)
 
 typedef const char *(*fake_body)(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d);
 
+/* Set by a body whose disk's health thread is stuck for good (a failed
+ * check): nvme_test_fake_stop would wait for it for ever, so the disk is
+ * left as it is - leaked by a failing test, never by a passing one. */
+static bool fake_keep;
+
 /* Start a pretend SSD and its driver (command limit `timeout_ms`), run
  * `body`, stop both: NULL, or what failed. */
 static const char *with_fake_ssd(uint32_t timeout_ms, fake_body body)
@@ -614,9 +619,10 @@ static const char *with_fake_ssd(uint32_t timeout_ms, fake_body body)
         return "the pretend SSD did not start";
     struct nvme *n = nvme_test_fake_start(f.regs, FAKE_SIZE, timeout_ms);
     struct hwinfo_nvme *d = kzalloc(sizeof *d);
+    fake_keep = false;
     const char *problem = n == NULL ? "the driver did not start on the pretend SSD"
                         : d == NULL ? "no memory" : body(&f, n, d);
-    if (n != NULL)
+    if (n != NULL && !fake_keep)
         nvme_test_fake_stop(n);
     fake_ssd_stop(&f);
     kfree(d);
@@ -801,6 +807,49 @@ static const char *shut_down_body(struct fake_ssd *f, struct nvme *n, struct hwi
 KTEST(nvme_describe_answers_after_the_disk_is_shut_down)
 {
     const char *problem = with_fake_ssd(FAKE_TIMEOUT_MS, shut_down_body);
+    say_problem(problem);
+    KCHECK(problem == NULL);
+}
+
+static const char *shutdown_race_body(struct fake_ssd *f, struct nvme *n, struct hwinfo_nvme *d)
+{
+    (void)f;
+    int index = nvme_test_fake_list(n, true);
+    WANT(index >= 0);
+    /* The health thread decides to read (no reading yet: one is due),
+     * then pauses before the disk's lock; the shutdown comes in that
+     * pause. */
+    nvme_test_fake_health_pause(n, 300);
+    WANT(nvme_describe((size_t)index, d, 0) == 0);
+    thread_sleep_ms(50);
+    int down = nvme_test_fake_shutdown(n);
+    WANT(down == 0 || down == -ETIMEDOUT);
+    /* The reading finished before the shutdown kept the lock: published,
+     * and the thread is free to end. Before the fix the shutdown took the
+     * lock first and the thread waited on it for ever - no reading, and
+     * nvme_test_fake_stop's join never returned. */
+    uint64_t deadline = timer_uptime_ms() + 3000;
+    for (;;) {
+        WANT(nvme_describe((size_t)index, d, 0) == 0);
+        if (d->health_ms != 0 || timer_uptime_ms() >= deadline)
+            break;
+        thread_sleep_ms(20);
+    }
+    if (d->health_ms == 0)
+        fake_keep = true;                   /* the thread is stuck: see fake_keep */
+    WANT(d->health_ms != 0);
+    WANT(d->flags & HWINFO_NVME_HEALTH);                /* the reading's pages */
+    WANT(d->flags & HWINFO_NVME_DEAD);                  /* (so the status says -EIO) */
+    return NULL;
+}
+
+/* Fresh review of K1049: a health reading that passed its shut_down check
+ * just before nvme_shutdown took the disk's lock for good. The shutdown
+ * now lets it finish first, so the thread never waits on that lock for
+ * ever (a hung-thread report at power-off). */
+KTEST(nvme_shutdown_lets_a_health_reading_under_way_finish)
+{
+    const char *problem = with_fake_ssd(FAKE_TIMEOUT_MS, shutdown_race_body);
     say_problem(problem);
     KCHECK(problem == NULL);
 }

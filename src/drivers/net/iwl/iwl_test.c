@@ -1008,23 +1008,33 @@ KTEST(iwl_tx_reclaim_believes_only_slots_in_flight)
     q.slots = IWL_DATA_SLOTS;
     q.read = 60;
     q.write = 70;                               /* 60..69 in flight */
-    KCHECK(iwl_txq_reclaim(&q, 60, 5));         /* nothing new: fine */
+    KCHECK_EQ(iwl_txq_reclaim(&q, 60, 5), IWL_RECLAIM_DONE);     /* nothing new: fine */
     KCHECK_EQ(q.read, 60u);
     KCHECK_EQ(q.progress_ms, 0u);
-    KCHECK(iwl_txq_reclaim(&q, 65, 7));
+    KCHECK_EQ(iwl_txq_reclaim(&q, 59, 5), IWL_RECLAIM_BAD);      /* nothing given back yet */
+    KCHECK_EQ(iwl_txq_reclaim(&q, 65, 7), IWL_RECLAIM_DONE);
     KCHECK_EQ(q.read, 65u);
     KCHECK_EQ(q.progress_ms, 7u);
-    KCHECK(!iwl_txq_reclaim(&q, 64, 9));        /* behind read */
-    KCHECK(!iwl_txq_reclaim(&q, 71, 9));        /* past write */
+    /* Fresh review: behind read, in the slots just given back - a late
+     * answer, ignored (before: a firmware error and a restart). */
+    KCHECK_EQ(iwl_txq_reclaim(&q, 64, 9), IWL_RECLAIM_STALE);
+    KCHECK_EQ(iwl_txq_reclaim(&q, 60, 9), IWL_RECLAIM_STALE);
+    KCHECK_EQ(iwl_txq_reclaim(&q, 59, 9), IWL_RECLAIM_BAD);      /* never sent */
+    KCHECK_EQ(iwl_txq_reclaim(&q, 71, 9), IWL_RECLAIM_BAD);      /* past write */
     KCHECK_EQ(q.read, 65u);
     KCHECK_EQ(q.progress_ms, 7u);
-    KCHECK(iwl_txq_reclaim(&q, 70, 11));        /* all of them */
+    KCHECK_EQ(iwl_txq_reclaim(&q, 70, 11), IWL_RECLAIM_DONE);    /* all of them */
     KCHECK_EQ(q.read, 70u);
     /* Across the wrap at 256 (slot numbers mod 64). */
     q.read = 250;
     q.write = 4;
-    KCHECK(!iwl_txq_reclaim(&q, 5, 1));
-    KCHECK(iwl_txq_reclaim(&q, 2, 1));
+    KCHECK_EQ(iwl_txq_reclaim(&q, 5, 1), IWL_RECLAIM_BAD);
+    KCHECK_EQ(iwl_txq_reclaim(&q, 2, 1), IWL_RECLAIM_DONE);
+    KCHECK_EQ(q.read, 2u);
+    KCHECK_EQ(iwl_txq_reclaim(&q, 63, 1), IWL_RECLAIM_STALE);    /* given back: 58..63, 0, 1 */
+    /* Gone round: every slot outside [read, write] has been given back. */
+    q.freed = q.slots;
+    KCHECK_EQ(iwl_txq_reclaim(&q, 5, 1), IWL_RECLAIM_STALE);
     KCHECK_EQ(q.read, 2u);
 
     /* Through the driver: a TX response outside the window. */
@@ -1040,6 +1050,16 @@ KTEST(iwl_tx_reclaim_believes_only_slots_in_flight)
     d->mgmtq.id = 3;
     d->mgmtq.read = 20;
     d->mgmtq.write = 25;
+    /* A late answer after a flush moved read on: ignored, counted. */
+    put_tx_response(buf, 3, 22, 1);
+    iwl_rx_buffer(d, buf, sizeof buf);
+    KCHECK_EQ(d->mgmtq.read, 22u);
+    put_tx_response(buf, 3, 21, 1);
+    iwl_rx_buffer(d, buf, sizeof buf);
+    KCHECK(!d->dead && !d->fw_error);
+    KCHECK_EQ(d->tx_stale_acks, 1u);
+    KCHECK_EQ(d->mgmtq.read, 22u);
+    d->mgmtq.read = 20;                         /* as before the two answers */
     put_tx_response(buf, 3, 40, 1);
     iwl_rx_buffer(d, buf, sizeof buf);
     KCHECK(d->dead && d->fw_error);

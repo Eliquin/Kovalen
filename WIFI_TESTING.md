@@ -111,6 +111,9 @@ If it stops early, the last lines say why. Some likely failures:
   its own). After 2.5 s without progress Kovalen restarts it the same
   way (K1058). **`a TX response for queue N names slot ...`** is a
   firmware answer that named a frame it was never given: restarted too.
+  **`iwl: a late TX response for queue N names slot ..., already given
+  back; ignored`** (trace) is harmless: an answer that came after a
+  flush had already finished those frames.
 - **`3 restarts within 5 minutes is the limit`**: the firmware kept
   stopping, so Wi-Fi stays off (the flyout says so). Likewise
   **`the card could not be stopped cleanly`** or **`the firmware restart

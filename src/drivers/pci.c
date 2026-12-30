@@ -90,6 +90,40 @@ static void raw_write32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t off
     spin_unlock_irqrestore(&config_lock, flags);
 }
 
+/*
+ * PARTIAL WRITES (fresh review of K1056)
+ * An 8- or 16-bit write goes to the data port at 0xCFC + (offset & 3)
+ * with that width: the chipset turns it into a configuration write with
+ * only those byte enables set (PCI Local Bus spec 3.0, 3.2.2.3.2; Linux's
+ * pci_conf1_write does the same). It must NOT be read-modify-write of the
+ * whole dword: many registers share a dword with a status register whose
+ * bits are write-1-to-clear - Command with Status, PCIe Device/Link/Slot
+ * Control with their Status, a bridge's I/O base with Secondary Status -
+ * and writing back a status bit that read as 1 clears the event (a slot's
+ * presence change the firmware's AML watches, a latched bus error a
+ * driver reads). `trace` (NULL normally) records the port accesses made,
+ * for the kernel test; it is filled under the lock, nothing else costs.
+ */
+static void raw_write_part(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset,
+                           unsigned width, uint32_t value, struct pci_config_trace *trace)
+{
+    uint16_t port = (uint16_t)(CONFIG_DATA + (offset & 3u));
+    uint64_t flags = spin_lock_irqsave(&config_lock);
+    outl(CONFIG_ADDRESS, config_address(bus, slot, function, offset));
+    if (width == 8)
+        outb(port, (uint8_t)value);
+    else
+        outw(port, (uint16_t)value);
+    if (trace != NULL) {
+        trace->data_port = port;
+        if (width == 8)
+            trace->data_writes8++;
+        else
+            trace->data_writes16++;
+    }
+    spin_unlock_irqrestore(&config_lock, flags);
+}
+
 /* Is d powered off (no configuration access through this file)? */
 static bool is_off(const struct pci_device *d)
 {
@@ -118,19 +152,9 @@ void pci_write32(const struct pci_device *d, uint8_t offset, uint32_t value)
 
 void pci_write16(const struct pci_device *d, uint8_t offset, uint16_t value)
 {
-    /* Configuration space is accessed in 32-bit units: read, modify the
-     * half we want, write back. */
     if (is_off(d))
         return;
-    uint8_t aligned = offset & 0xFC;
-    unsigned shift = (offset & 2) * 8;
-    uint64_t flags = spin_lock_irqsave(&config_lock);
-    outl(CONFIG_ADDRESS, config_address(d->bus, d->slot, d->function, aligned));
-    uint32_t old = inl(CONFIG_DATA);
-    uint32_t value32 = (old & ~(0xFFFFu << shift)) | ((uint32_t)value << shift);
-    outl(CONFIG_ADDRESS, config_address(d->bus, d->slot, d->function, aligned));
-    outl(CONFIG_DATA, value32);
-    spin_unlock_irqrestore(&config_lock, flags);
+    raw_write_part(d->bus, d->slot, d->function, offset & 0xFE, 16, value, NULL);
 }
 
 static bool config_access_ok(uint8_t slot, uint8_t function, uint16_t offset, unsigned width)
@@ -150,27 +174,29 @@ bool pci_config_read(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offse
     return true;
 }
 
-bool pci_config_write(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
-                      unsigned width, uint32_t value)
+bool pci_config_write_traced(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
+                             unsigned width, uint32_t value, struct pci_config_trace *trace)
 {
     if (!config_access_ok(slot, function, offset, width))
         return false;
-    uint8_t aligned = (uint8_t)(offset & 0xFC);
+    if (trace != NULL)
+        *trace = (struct pci_config_trace){0};
     if (width == 32) {
-        raw_write32(bus, slot, function, aligned, value);
-        return true;
+        raw_write32(bus, slot, function, (uint8_t)offset, value);
+        if (trace != NULL) {
+            trace->data_port = CONFIG_DATA;
+            trace->data_writes32 = 1;
+        }
+    } else {
+        raw_write_part(bus, slot, function, (uint8_t)offset, width, value, trace);
     }
-    /* A part of a dword: read, change that part, write back - under the
-     * lock, so nothing else writes the dword in between. */
-    unsigned shift = (offset & 3u) * 8;
-    uint32_t mask = ((1u << width) - 1) << shift;
-    uint64_t flags = spin_lock_irqsave(&config_lock);
-    outl(CONFIG_ADDRESS, config_address(bus, slot, function, aligned));
-    uint32_t old = inl(CONFIG_DATA);
-    outl(CONFIG_ADDRESS, config_address(bus, slot, function, aligned));
-    outl(CONFIG_DATA, (old & ~mask) | ((value << shift) & mask));
-    spin_unlock_irqrestore(&config_lock, flags);
     return true;
+}
+
+bool pci_config_write(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
+                      unsigned width, uint32_t value)
+{
+    return pci_config_write_traced(bus, slot, function, offset, width, value, NULL);
 }
 
 /* Read the BARs of a normal (header type 0) device, sizing each one.
