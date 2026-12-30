@@ -20,6 +20,7 @@
 #include "mm/kheap.h"
 #include "mm/leakcheck.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 #include "lib/errno.h"
 
 static struct kobject *open_stream(uint32_t format, uint32_t channels, uint32_t rate,
@@ -288,12 +289,32 @@ static bool settled(unsigned streams, size_t programs)
             return true;
         thread_sleep_ms(10);
     }
+    /* Say what is left, so a failure names it. */
+    struct audio_program list[8];
+    size_t n = audio_list_programs(list, 8);
+    kprintf("    not settled: %u streams (want %u), %zu programs (want %zu)\n",
+            audio_stream_count(), streams, n, programs);
+    for (size_t i = 0; i < n && i < 8; i++)
+        kprintf("      pid %ld %s: %u streams, flags %#x\n", (long)list[i].pid, list[i].name,
+                list[i].streams, list[i].flags);
     return false;
 }
 
+/*
+ * K1020: the counts at the start are taken once the sound of programs
+ * that ended before the test has played out and their records are gone
+ * (audio_test_settle). They used to be taken at once: right after a test
+ * whose programs played the legacy sound, the starting count
+ * held their fading records, which went away during the test - and every
+ * later "settled" failed. A program that plays and ends just before (the
+ * legacy sound, as root) makes that the case here, every run.
+ */
 KTEST(audio_program_ending_mid_stream_frees_everything)
 {
     const char *argv[] = { "audiotest", "exit-playing" };
+    const char *before_argv[] = { "audiotest", "legacy" };
+    KCHECK_EQ(run("audiotest", before_argv, 2), 1);     /* root: played, not refused */
+    audio_test_settle(5000);
     unsigned streams = audio_stream_count();
     size_t programs = audio_list_programs(NULL, 0);
     struct mem_snapshot idle, before, after;
