@@ -656,3 +656,73 @@ KTEST(screen_kernel_messages_survive_programs_escape_sequences)
     KCHECK(c.back_overwritten != 0);
     KCHECK_EQ(c.back_program_row, 0);
 }
+
+/* How many of the newest `within` history lines start with `text`, and
+ * how far back the newest one is (0: none). */
+static uint64_t count_lines(const char *text, uint64_t within, uint64_t *newest)
+{
+    uint64_t n = 0;
+    *newest = 0;
+    for (uint64_t back = 1; back <= within; back++) {
+        const struct sb_cell *line = screen_scrollback_line(back);
+        if (line == NULL)
+            break;
+        if (line_starts(line, text)) {
+            if (n++ == 0)
+                *newest = back;
+        }
+    }
+    return n;
+}
+
+struct order_check {
+    bool     ready;
+    uint64_t n1, n2, n3, nover;         /* how often each is kept      */
+    uint64_t b1, b2, b3, bover;         /* where (1 = the newest)      */
+};
+
+static void order_draw(void *context)
+{
+    struct order_check *c = context;
+    c->ready = console_has_scrollback() && screen_text_source_now() == SCREEN_TEXT_KERNEL;
+    if (!c->ready)
+        return;
+    /* Bottom of the screen: a kernel line, a program's, a kernel line;
+     * then the program goes up onto the last kernel line and writes. */
+    push_up();
+    put("KORD-1 kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("PORD-2 program\n");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    put("KORD-3 kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("\x1b[APOVER-4 program\n");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    push_up();                          /* everything scrolls off */
+    uint64_t within = screen_rows() * 3 + 8;
+    c->n1 = count_lines("KORD-1", within, &c->b1);
+    c->n2 = count_lines("PORD-2", within, &c->b2);
+    c->n3 = count_lines("KORD-3", within, &c->b3);
+    c->nover = count_lines("POVER-4", within, &c->bover);
+}
+
+/* Fresh review of K1072: kernel lines kept early stay in screen order,
+ * and nothing is kept twice. */
+KTEST(screen_kept_kernel_lines_stay_in_order_without_duplicates)
+{
+    struct order_check c;
+    memset(&c, 0, sizeof c);
+    console_draw(order_draw, &c);
+    if (!c.ready) {
+        kprintf("    (no screen with scrollback here: nothing to check)\n");
+        return;
+    }
+    KCHECK_EQ(c.n1, 1);
+    KCHECK_EQ(c.n2, 1);
+    KCHECK_EQ(c.n3, 1);
+    KCHECK_EQ(c.nover, 1);
+    /* Oldest first: KORD-1, PORD-2, KORD-3, then what replaced it. */
+    KCHECK(c.b1 > c.b2);
+    KCHECK(c.b2 > c.b3);
+    KCHECK(c.b3 > c.bover);
+}
