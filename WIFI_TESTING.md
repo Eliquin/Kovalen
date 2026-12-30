@@ -106,6 +106,11 @@ If it stops early, the last lines say why. Some likely failures:
   reconnects (`Lost the connection to ...`, `trying ... again`,
   `connected to ...`). Please send the log whenever this happens: the
   restart itself has only been tested without the card.
+- **`firmware error: TX queue N made no progress for ... ms`**: the
+  firmware stopped answering frames without crashing (no error log of
+  its own). After 2.5 s without progress Kovalen restarts it the same
+  way (K1058). **`a TX response for queue N names slot ...`** is a
+  firmware answer that named a frame it was never given: restarted too.
 - **`3 restarts within 5 minutes is the limit`**: the firmware kept
   stopping, so Wi-Fi stays off (the flyout says so). Likewise
   **`the card could not be stopped cleanly`** or **`the firmware restart

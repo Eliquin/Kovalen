@@ -15,6 +15,7 @@
 #include "drivers/net/iwl/iwl.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
+#include "sched/thread.h"
 #include "proc/programs.h"
 #include "net/wifi/ieee80211.h"
 #include "mm/pmm.h"
@@ -879,6 +880,157 @@ KTEST(iwl_command_answers_only_free_slots_in_flight)
      * registers being RAM, and everything is given back). */
     iwl_wifi_ops.poll(&d->hw);
     KCHECK(!d->fw_error);
+    KCHECK_EQ(d->restarts.count, 1u);
+    KCHECK_EQ(d->dma_pages, 0);
+    kfree(d);
+    kfree(regs);
+}
+
+/* A TX response (TX_CMD 0x1c, notification v6 layout as tx_response
+ * reads it) for queue `queue`: one frame, status `status`, next slot
+ * `ssn`. */
+static void put_tx_response(uint8_t *buf, unsigned queue, unsigned ssn, uint8_t status)
+{
+    memset(buf, 0, IWL_RX_BUFFER_SIZE);
+    put_packet(buf, 0, 0, 0x1c, (uint16_t)(queue << 8), 48);
+    uint8_t *p = buf + 8;
+    p[0] = 1;                                   /* one frame */
+    le16_put(p + 36, (uint16_t)queue);
+    le16_put(p + 40, status);
+    le32_put(p + 44, ssn);
+}
+
+/* A probe request: a management frame with only its 24-byte header. */
+static void probe_frame(uint8_t frame[32])
+{
+    memset(frame, 0, 32);
+    frame[0] = 0x40;
+}
+
+/*
+ * K1058: a firmware that stops answering TX without crashing. The queue
+ * fills (op_tx: -EAGAIN at slots - 2) and nothing reclaims it. Before
+ * K1058 nothing noticed: -EAGAIN for ever, Wi-Fi "connected" and silent.
+ * Now a queue with frames waiting that has not moved on for
+ * IWL_TX_STALL_MS is a firmware error - logged with the queue - and the
+ * next poll restarts the device through the usual restart (and its
+ * limits). A TX response that moves the queue on resets the clock.
+ */
+KTEST(iwl_tx_watchdog_restarts_a_firmware_that_stops_answering)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    static uint8_t buf[IWL_RX_BUFFER_SIZE];
+    struct iwl *d = regs != NULL ? fault_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    KCHECK_EQ(iwl_txq_alloc(d, &d->mgmtq, IWL_DATA_SLOTS, "test TX queue"), 0);
+    d->mgmtq.id = 3;
+    d->phy_channel = 6;
+    uint8_t frame[32];
+    probe_frame(frame);
+
+    /* An empty queue is never stalled, however long it has been. */
+    KCHECK(!iwl_tx_watchdog(d, timer_uptime_ms() + 100000));
+
+    unsigned sent = 0;
+    int err = 0;
+    for (unsigned i = 0; i < IWL_DATA_SLOTS && err == 0; i++) {
+        err = iwl_wifi_ops.tx(&d->hw, frame, 24);
+        sent += err == 0;
+    }
+    KCHECK_EQ(err, -EAGAIN);
+    KCHECK_EQ(sent, IWL_DATA_SLOTS - 2u);
+    uint64_t t0 = d->mgmtq.progress_ms;
+    KCHECK(t0 != 0);
+
+    /* Not yet: just under the limit. */
+    KCHECK(!iwl_tx_watchdog(d, t0 + IWL_TX_STALL_MS - 1));
+    KCHECK(!d->dead);
+    /* Progress (10 frames answered) at t0 + 2000 moves the clock on. */
+    put_tx_response(buf, 3, 10, 1);
+    iwl_rx_buffer(d, buf, sizeof buf);
+    KCHECK_EQ(d->mgmtq.read, 10u);
+    KCHECK(!d->dead);
+    d->mgmtq.progress_ms = t0 + 2000;           /* (as if it came then) */
+    KCHECK(!iwl_tx_watchdog(d, t0 + 2000 + IWL_TX_STALL_MS - 1));
+    KCHECK(!d->dead);
+    /* Then silence: a firmware error, logged, the restart asked for. */
+    KCHECK(iwl_tx_watchdog(d, t0 + 2000 + IWL_TX_STALL_MS));
+    KCHECK(d->dead && d->fw_error);
+    KCHECK_EQ(d->tx_stalls, 1u);
+    KCHECK_EQ(iwl_wifi_ops.tx(&d->hw, frame, 24), -EIO);    /* no more -EAGAIN */
+
+    /* The poll does it by itself too: a fresh stalled queue, then one
+     * poll marks it, the next restarts (the start fails on RAM registers
+     * and gives everything back - the restart test's path). */
+    d->dead = d->fw_error = false;
+    while (timer_uptime_ms() <= IWL_TX_STALL_MS + 1)
+        thread_sleep_ms(10);                    /* (early in the boot) */
+    d->mgmtq.progress_ms = timer_uptime_ms() - IWL_TX_STALL_MS - 1;
+    iwl_wifi_ops.poll(&d->hw);
+    KCHECK(d->dead && d->fw_error);
+    KCHECK_EQ(d->tx_stalls, 2u);
+    iwl_wifi_ops.poll(&d->hw);
+    KCHECK(!d->fw_error);
+    KCHECK_EQ(d->restarts.count, 1u);
+    KCHECK_EQ(d->dma_pages, 0);
+    kfree(d);
+    kfree(regs);
+}
+
+/*
+ * K1058b: a TX response (or a flush's answer) is believed only for a slot
+ * in [read, write]. Before, any other ssn ran `read` up to `write`,
+ * handing out slots the card might still be fetching; now it is a
+ * firmware error and `read` stays.
+ */
+KTEST(iwl_tx_reclaim_believes_only_slots_in_flight)
+{
+    struct iwl_txq q;
+    memset(&q, 0, sizeof q);
+    q.slots = IWL_DATA_SLOTS;
+    q.read = 60;
+    q.write = 70;                               /* 60..69 in flight */
+    KCHECK(iwl_txq_reclaim(&q, 60, 5));         /* nothing new: fine */
+    KCHECK_EQ(q.read, 60u);
+    KCHECK_EQ(q.progress_ms, 0u);
+    KCHECK(iwl_txq_reclaim(&q, 65, 7));
+    KCHECK_EQ(q.read, 65u);
+    KCHECK_EQ(q.progress_ms, 7u);
+    KCHECK(!iwl_txq_reclaim(&q, 64, 9));        /* behind read */
+    KCHECK(!iwl_txq_reclaim(&q, 71, 9));        /* past write */
+    KCHECK_EQ(q.read, 65u);
+    KCHECK_EQ(q.progress_ms, 7u);
+    KCHECK(iwl_txq_reclaim(&q, 70, 11));        /* all of them */
+    KCHECK_EQ(q.read, 70u);
+    /* Across the wrap at 256 (slot numbers mod 64). */
+    q.read = 250;
+    q.write = 4;
+    KCHECK(!iwl_txq_reclaim(&q, 5, 1));
+    KCHECK(iwl_txq_reclaim(&q, 2, 1));
+    KCHECK_EQ(q.read, 2u);
+
+    /* Through the driver: a TX response outside the window. */
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    static uint8_t buf[IWL_RX_BUFFER_SIZE];
+    struct iwl *d = regs != NULL ? fault_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    KCHECK_EQ(iwl_txq_alloc(d, &d->mgmtq, IWL_DATA_SLOTS, "test TX queue"), 0);
+    d->mgmtq.id = 3;
+    d->mgmtq.read = 20;
+    d->mgmtq.write = 25;
+    put_tx_response(buf, 3, 40, 1);
+    iwl_rx_buffer(d, buf, sizeof buf);
+    KCHECK(d->dead && d->fw_error);
+    KCHECK_EQ(d->mgmtq.read, 20u);
+    iwl_wifi_ops.poll(&d->hw);                  /* the restart gives it all back */
     KCHECK_EQ(d->restarts.count, 1u);
     KCHECK_EQ(d->dma_pages, 0);
     kfree(d);

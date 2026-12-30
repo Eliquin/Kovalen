@@ -175,6 +175,8 @@ struct iwl_txq {
     unsigned    id;             /* the firmware's queue number             */
     unsigned    slots;          /* a power of two                          */
     unsigned    write, read;    /* 0..255, wrapping at IWL_TFD_QUEUE_MAX   */
+    uint64_t    progress_ms;    /* uptime when the oldest waiting frame went
+                                 * in or the queue last moved on (K1058)   */
     struct iwl_dma tfds;        /* slots * 256 bytes                       */
     struct iwl_dma bc;          /* byte count table (data queues)          */
     struct iwl_dma buffers;     /* slots * IWL_SLOT_BUFFER                 */
@@ -304,6 +306,7 @@ struct iwl {
 
     /* counters for the log */
     uint64_t    rx_frames, tx_frames, tx_failed;
+    unsigned    tx_stalls;      /* restarts asked by the TX watchdog     */
 
     struct wifi_hw hw;
 };
@@ -358,7 +361,20 @@ int      iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
 int      iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms);
 /* Look at the RX queue and hand everything that arrived to iwl_rx_packet. */
 void     iwl_rx_poll(struct iwl *d);
-void     iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn);
+/* The firmware is done with the frames before index `ssn` (a TX response,
+ * a flush's answer): `read` moves up to it, and the queue's progress time
+ * to `now_ms` if it moved. Only an ssn in [read, write] is believed: any
+ * other is refused (false, nothing changed), and the caller takes it for
+ * a firmware error (K1058b) - before, `read` ran up to `write`, handing
+ * out slots the card might still be fetching. */
+bool     iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms);
+/* The stalled-TX watchdog (K1058), on the wifi thread's poll: a data
+ * queue with frames waiting that has not moved on for IWL_TX_STALL_MS is
+ * a firmware that stopped answering without crashing - it is marked for
+ * a restart (iwl_trans_firmware_fault, so the restart limits apply), and
+ * the reason logged. True if it did. */
+#define IWL_TX_STALL_MS 2500u
+bool     iwl_tx_watchdog(struct iwl *d, uint64_t now_ms);
 int      iwl_txq_alloc(struct iwl *d, struct iwl_txq *q, unsigned slots, const char *what);
 void     iwl_txq_free(struct iwl *d, struct iwl_txq *q);
 int      iwl_tx_frame(struct iwl *d, struct iwl_txq *q, const uint8_t *frame, size_t length,
