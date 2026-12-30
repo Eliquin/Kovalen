@@ -17,6 +17,7 @@
 #include "mm/memory.h"
 #include "mm/leakcheck.h"
 #include "mm/kheap.h"
+#include "mm/compressed.h"
 #include "fs/vfs.h"
 #include "sync/futex.h"
 #include "proc/shm.h"
@@ -203,11 +204,17 @@ static int commit_race_thread(void *argument)
 KTEST(commit_accounting_holds_when_promises_race)
 {
     uint64_t promised_before = user_memory_promised_pages();
-    uint64_t takeable = free_pages() + page_cache_clean_pages();
+    /* What can be promised, counted as user_memory_commit counts it: the
+     * compressed pool's credit too (K851). */
+    uint64_t takeable = free_pages() + page_cache_clean_pages() + compressed_counted_pages();
     KCHECK(takeable > USER_MEMORY_RESERVE_PAGES + promised_before + 64);
-    /* More than half of what can still be promised: one fits, two don't. */
+    /* Three quarters of what can still be promised: one fits, two would
+     * need half as much again. Not "half plus a little": the free RAM and
+     * the clean cache move while the threads run (the boot's own reads,
+     * K1040), and a small rise let two fit, so the check below failed
+     * without any accounting fault. */
     struct commit_race race = {
-        .pages = (takeable - USER_MEMORY_RESERVE_PAGES - promised_before) / 2 + 16,
+        .pages = (takeable - USER_MEMORY_RESERVE_PAGES - promised_before) / 4 * 3,
     };
     struct thread *threads[4];
     for (int i = 0; i < 4; i++)
