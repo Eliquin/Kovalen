@@ -128,7 +128,8 @@ int semaphore_down_timeout(struct semaphore *s, uint64_t ms) { (void)s; ticks +=
 /* Waking the controller's thread (a camera restart, K715): one thread here. */
 void semaphore_up(struct semaphore *s) { (void)s; }
 uint64_t timer_uptime_ns(void) { return ticks * 1000000; }
-void spin_lock_contended(struct spinlock *lock) { (void)lock; abort(); }
+void spin_lock_contended(struct spinlock *lock, uint32_t ticket) { (void)lock; (void)ticket; abort(); }
+bool spin_tickets = true;          /* the kernel's choice of lock kind (sync/spinlock.c) */
 void preempt_count_underflow(void) { abort(); }
 void sched_preempt(void) {}
 void hid_boot_keyboard(struct hid_layout *out) { memset(out, 0, sizeof *out); }
