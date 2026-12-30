@@ -20,6 +20,12 @@
 # runs); crashing inputs land in build/fuzz/crashes/TARGET, and running a
 # fuzzer with a file argument replays it:
 #   build/fuzz/fuzz-fat build/fuzz/crashes/fat/crash-...
+# A target that keeps state between inputs may need the inputs before a
+# crash (K37): the crash message gives the line that replays the whole
+# run (-seed N -runs M, same corpus), and -fork runs each input in a
+# fresh child process, so what crashes there crashes from its file alone
+# (tools/fuzz/driver.c, "STATE BETWEEN INPUTS"; checked by
+# tests/host/fuzz-driver-test.sh in `make host-tests`).
 #
 # The compiler is gcc by default (the kernel's compiler, whose sanitizer
 # runtime ships with it); FUZZ_CC=clang works too where clang's runtime

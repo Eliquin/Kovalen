@@ -37,7 +37,7 @@
  *     would be a hang.
  *
  * USAGE
- *   target [-corpus DIR]... [-time SECONDS] [-runs N] [-seed N]
+ *   target [-corpus DIR]... [-time SECONDS] [-runs N] [-seed N] [-fork]
  *          [-max_len BYTES] [-timeout SECONDS] [-crashes DIR] [-save DIR] [-quiet]
  *   target FILE...          run each file once (reproduce a crash)
  *
@@ -47,6 +47,22 @@
  * same sequence. The short run in `make test` uses a fixed seed, so it
  * does not wander into new inputs from one run to the next.
  * -save DIR writes every input that found new coverage into DIR.
+ *
+ * STATE BETWEEN INPUTS, AND -fork (K37). A target may keep state from one
+ * input to the next (the network stack's connections, a parser's cache),
+ * as the kernel does; then a crash can need the inputs before it, and its
+ * saved file alone may run cleanly. Two ways out:
+ *   - the crash message gives the run's seed (the one chosen from the
+ *     clock too) and its number: `-seed S -runs N` with the same corpus
+ *     replays the whole sequence up to the crash, state and all;
+ *   - -fork runs every input in a fresh child process (fork() after
+ *     LLVMFuzzerInitialize), so nothing carries over from one input to the
+ *     next: what crashes there crashes from its saved file alone. The
+ *     coverage each child reached comes back through a shared mapping, so
+ *     the search is the same, only slower (a fork per input). The first
+ *     crash ends the run (exit 1), as libFuzzer's -fork does without
+ *     -ignore_crashes. Use it to turn a crash that needs earlier inputs
+ *     into one that doesn't - or to learn that it can't be had alone.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -64,6 +80,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <errno.h>
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 /* Optional, as in libFuzzer: called once before the first input. */
@@ -89,13 +108,20 @@ const char *__ubsan_default_options(void)
 /* ------------------------------------------------------------- coverage -- */
 
 /* One byte per instrumented edge: has it been hit (in this run / ever)?
- * The edges hit in this run are also listed in `touched`, so the check
- * after a run looks only at them, not at the whole map. */
+ * The edges hit in this run are also listed in `run_edges`, so the check
+ * after a run looks only at them, not at the whole map. With -fork the
+ * list is a shared mapping: the child that ran the input fills it, the
+ * parent reads it (edges_now stays the child's own: it starts all clear,
+ * as the parent's is between runs). */
 #define MAX_EDGES (1u << 20)
 static uint8_t edges_now[MAX_EDGES];
 static uint8_t edges_ever[MAX_EDGES];
-static uint32_t touched[MAX_EDGES];
-static uint32_t touched_count;
+struct run_edges {
+    uint32_t count;
+    uint32_t list[MAX_EDGES];
+};
+static struct run_edges run_edges_own;
+static struct run_edges *run_edges = &run_edges_own;
 static uint32_t edge_count;
 static uint64_t edges_seen;
 
@@ -103,7 +129,7 @@ static inline void hit(uint32_t edge)
 {
     if (!edges_now[edge]) {
         edges_now[edge] = 1;
-        touched[touched_count++] = edge;
+        run_edges->list[run_edges->count++] = edge;
     }
 }
 
@@ -142,8 +168,11 @@ void __sanitizer_cov_trace_pc(void)
 static bool new_coverage(void)
 {
     bool found = false;
-    for (uint32_t i = 0; i < touched_count; i++) {
-        uint32_t e = touched[i];
+    uint32_t count = run_edges->count < MAX_EDGES ? run_edges->count : MAX_EDGES;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t e = run_edges->list[i];
+        if (e >= MAX_EDGES)
+            continue;                   /* (a child's list is checked too) */
         edges_now[e] = 0;
         if (!edges_ever[e]) {
             edges_ever[e] = 1;
@@ -151,7 +180,7 @@ static bool new_coverage(void)
             found = true;
         }
     }
-    touched_count = 0;
+    run_edges->count = 0;
     return found;
 }
 
@@ -381,11 +410,56 @@ static const char *crash_dir;
 static const uint8_t *current_data;
 static size_t current_size;
 static unsigned timeout_seconds = 10;
+/* For the crash message's replay line (K37): the run's seed (given, or
+ * chosen from the clock) and how many mutated inputs ran before this one.
+ * forked: -fork, where an input never sees another's state. */
+static uint64_t run_seed;
+static uint64_t runs_done;
+static bool forked;
+static bool replaying;                  /* FILE...: one input, nothing to replay */
+
+/* Write `v` in decimal to stderr, async-signal-safe (no printf). */
+static void write_number(uint64_t v)
+{
+    char text[24];
+    int at = (int)sizeof text;
+    do {
+        text[--at] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0 && at > 0);
+    (void)!write(2, text + at, sizeof text - (size_t)at);
+}
+
+/* After a crash outside -fork: how to replay it if its file alone runs
+ * cleanly (the target kept state from the inputs before it). */
+static void replay_hint(void)
+{
+    if (forked || replaying)
+        return;                         /* (-fork: the parent says it, run_forked) */
+    static const char a[] = "fuzz: if the saved input runs cleanly alone, the inputs before "
+                            "it mattered: replay the sequence with -seed ";
+    static const char b[] = " -runs ";
+    static const char c[] = " (same corpus), or rerun with -fork to look for one that "
+                            "crashes alone\n";
+    (void)!write(2, a, sizeof a - 1);
+    write_number(run_seed);
+    (void)!write(2, b, sizeof b - 1);
+    write_number(runs_done + 1);
+    (void)!write(2, c, sizeof c - 1);
+}
 
 static void save_current(const char *why)
 {
-    if (current_data == NULL || crash_dir == NULL)     /* replaying: nothing to save */
+    /* The death callback and then abort()'s SIGABRT both come here: once. */
+    static volatile sig_atomic_t saved;
+    if (saved)
         return;
+    saved = 1;
+    if (current_data == NULL || crash_dir == NULL) {   /* replaying: nothing to save */
+        if (current_data != NULL)
+            replay_hint();
+        return;
+    }
     char path[4096];
     snprintf(path, sizeof path, "%s/%s-%d", crash_dir, why, (int)getpid());
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -404,6 +478,7 @@ static void save_current(const char *why)
         (void)!write(2, path, strlen(path));
         (void)!write(2, "\n", 1);
     }
+    replay_hint();
 }
 
 static void on_death(void)
@@ -457,6 +532,44 @@ static void save_input(const char *directory, const uint8_t *data, size_t size)
     close(fd);
 }
 
+/* -fork: run the input in a child process (a fresh copy of the state
+ * after LLVMFuzzerInitialize), its coverage coming back in run_edges. 0
+ * if it ran cleanly; else the child crashed, hung (its own timer) or
+ * exited with an error - it saved the input itself (on_signal, on_death)
+ * - and this says so: -1. */
+static int run_forked(const uint8_t *data, size_t size, const char *what)
+{
+    run_edges->count = 0;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "fuzz: can't fork: %s\n", strerror(errno));
+        exit(2);
+    }
+    if (pid == 0) {
+        run_one(data, size);
+        _exit(0);                       /* no atexit work: the parent goes on */
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            fprintf(stderr, "fuzz: can't wait for the child: %s\n", strerror(errno));
+            exit(2);
+        }
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        return 0;
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "fuzz: %s crashed in a process of its own (signal %d): nothing "
+                "earlier was in its state, so its saved input crashes alone\n", what,
+                WTERMSIG(status));
+    else
+        fprintf(stderr, "fuzz: %s ended with exit code %d in a process of its own\n", what,
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return -1;
+}
+
 static double now_seconds(void)
 {
     struct timespec t;
@@ -500,11 +613,13 @@ int main(int argc, char **argv)
             save_dir = argv[++i];
         else if (strcmp(a, "-quiet") == 0)
             quiet = true;
+        else if (strcmp(a, "-fork") == 0)
+            forked = true;
         else if (a[0] != '-' && file_count < 256)
             files[file_count++] = a;
         else {
             fprintf(stderr, "usage: %s [-corpus DIR]... [-time S] [-runs N] [-seed N] "
-                    "[-max_len N] [-timeout S] [-crashes DIR] [-save DIR] [-quiet] | FILE...\n", argv[0]);
+                    "[-max_len N] [-timeout S] [-crashes DIR] [-save DIR] [-quiet] [-fork] | FILE...\n", argv[0]);
             return 2;
         }
     }
@@ -519,6 +634,7 @@ int main(int argc, char **argv)
 
     /* Reproduce mode: run the given files once each. */
     if (file_count > 0 && dir_count == 0) {
+        replaying = true;
         for (size_t i = 0; i < file_count; i++) {
             uint8_t *data;
             size_t size;
@@ -533,10 +649,24 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    rng_state ^= seeded ? seed * 0x9E3779B97F4A7C15ull + 1
-                        : (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
+    /* An unseeded run still has a seed, so a crash can be replayed. */
+    if (!seeded)
+        seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
+    run_seed = seed;
+    rng_state ^= seed * 0x9E3779B97F4A7C15ull + 1;
     if (rng_state == 0)
         rng_state = 1;
+    if (forked) {
+        /* The children's coverage comes back here. */
+        struct run_edges *shared = mmap(NULL, sizeof *shared, PROT_READ | PROT_WRITE,
+                                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shared == MAP_FAILED) {
+            fprintf(stderr, "fuzz: -fork: no shared mapping: %s\n", strerror(errno));
+            return 2;
+        }
+        new_coverage();                 /* what start-up reached, in our own list */
+        run_edges = shared;
+    }
     for (size_t i = 0; i < dir_count; i++)
         load_corpus(dirs[i]);
     if (corpus_count == 0) {
@@ -547,7 +677,12 @@ int main(int argc, char **argv)
 
     /* The seeds themselves first: each must run cleanly. */
     for (size_t i = 0; i < seeds; i++) {
-        run_one(corpus[i].data, corpus[i].size);
+        if (forked) {
+            if (run_forked(corpus[i].data, corpus[i].size, "a seed") < 0)
+                return 1;
+        } else {
+            run_one(corpus[i].data, corpus[i].size);
+        }
         new_coverage();
     }
 
@@ -573,7 +708,13 @@ int main(int argc, char **argv)
         size_t size = parent->size;
         memcpy(buffer, parent->data, size);
         mutate(buffer, &size, capacity);
-        run_one(buffer, size);
+        runs_done = done;
+        if (forked) {
+            if (run_forked(buffer, size, "an input") < 0)
+                return 1;
+        } else {
+            run_one(buffer, size);
+        }
         if (new_coverage()) {
             corpus_add(buffer, size);
             save_input(save_dir, buffer, size);

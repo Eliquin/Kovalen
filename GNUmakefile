@@ -1086,6 +1086,17 @@ kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
 
+# The fuzz drivers themselves (K37): a crash that needs the inputs before
+# it, replayed from the seed and run number the crash message gives, and
+# -fork's fresh process per input (tests/host/fuzz-driver-test.sh).
+.PHONY: fuzz-driver-host-test
+fuzz-driver-host-test:
+	@mkdir -p build/host
+	@printf '==> host check: '; tests/host/fuzz-driver-test.sh build/host/fuzz-driver \
+	    > build/host/fuzz-driver.log 2>&1 && tail -n 1 build/host/fuzz-driver.log || \
+	    { cat build/host/fuzz-driver.log; exit 1; }
+host-tests: fuzz-driver-host-test
+
 # A shortcut file's text (user/fileops/shortcut_text.c) with the
 # sanitizers: the format, every refusal of hostile bytes, and writing
 # then reading back.

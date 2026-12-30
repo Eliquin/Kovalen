@@ -13,6 +13,7 @@
  *     -max_len=N         inputs are at most N bytes (default 4096)
  *     -crash=FILE        where the input that crashed is written
  *                        (default crash-TARGET.bin)
+ *     -fork=1            every input in a fresh child process (K37, below)
  *     FILE               run just that input (to reproduce a crash), when
  *                        it is a file and no -runs/-max_total_time is given
  *
@@ -29,6 +30,16 @@
  * crash file first, so it can be replayed: netfuzz-TARGET crash-TARGET.bin.
  * An input that runs for more than 10 seconds counts as a crash too (a
  * hang: the kernel would spin forever on it).
+ *
+ * STATE BETWEEN INPUTS (K37). The harnesses keep the stack's state from
+ * one input to the next, as the kernel does (a connection made by one
+ * input is there for the next), so a crash may need the inputs before it
+ * and its file alone may run cleanly. The crash message then gives the
+ * line that replays the whole sequence (-seed=N -runs=M with the same
+ * seeds), and -fork=1 runs each input in a child process forked from the
+ * state after start-up: nothing carries over, so a crash found that way
+ * replays from its file alone. The children's coverage comes back
+ * through a shared mapping; the first crash ends the run (exit 1).
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -41,6 +52,9 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 /* From <sanitizer/common_interface_defs.h>, which not every compiler
  * install ships: run `callback` just before a sanitizer ends the program. */
 void __sanitizer_set_death_callback(void (*callback)(void));
@@ -56,10 +70,16 @@ extern const char *fuzz_target_name;   /* each harness names itself */
  * bitmap of EDGE_MAP bits, as AFL does. Two edges can share a bit - the
  * search gets a little blinder, nothing worse. */
 #define EDGE_MAP (1u << 20)
-static uint8_t edges[EDGE_MAP / 8];
+/* The map and its counts; with -fork=1 a shared mapping, so what a child
+ * reached is the parent's to see. */
+struct coverage {
+    size_t  seen;
+    bool    new_edge;
+    uint8_t map[EDGE_MAP / 8];
+};
+static struct coverage coverage_own;
+static struct coverage *cov = &coverage_own;
 static uintptr_t previous_pc;
-static size_t edges_seen;
-static bool new_edge;
 
 void __sanitizer_cov_trace_pc(void)
 {
@@ -68,10 +88,10 @@ void __sanitizer_cov_trace_pc(void)
     uint32_t bit = (uint32_t)(h >> 44) & (EDGE_MAP - 1);
     previous_pc = pc;
     uint8_t mask = (uint8_t)(1u << (bit & 7));
-    if (!(edges[bit >> 3] & mask)) {
-        edges[bit >> 3] |= mask;
-        edges_seen++;
-        new_edge = true;
+    if (!(cov->map[bit >> 3] & mask)) {
+        cov->map[bit >> 3] |= mask;
+        cov->seen++;
+        cov->new_edge = true;
     }
 }
 
@@ -249,6 +269,10 @@ static void mutate_once(uint8_t *buf, size_t *size, size_t max)
 static const uint8_t *current;
 static size_t current_size;
 static char crash_path[4096];
+/* For the replay line (K37): the seed and the inputs before this one. */
+static uint64_t run_seed;
+static uint64_t runs_done;
+static bool forked, replaying;
 
 static void write_crash(void)
 {
@@ -265,6 +289,11 @@ static void write_crash(void)
         fprintf(stderr, "fuzz: the input that crashed is in %s (%zu bytes)\n", crash_path,
                 current_size);
     }
+    if (!forked && !replaying)
+        fprintf(stderr, "fuzz: if it runs cleanly alone, the inputs before it mattered: "
+                "replay the sequence with -seed=%llu -runs=%llu (same seeds), or look for "
+                "one that crashes alone with -fork=1\n", (unsigned long long)run_seed,
+                (unsigned long long)(runs_done + 1));
 }
 
 static void on_signal(int sig)
@@ -299,6 +328,37 @@ static void run(const uint8_t *data, size_t size)
     alarm(0);
 }
 
+/* -fork=1: the input in a child forked from the state after start-up; 0
+ * if it ran cleanly, else -1 (the child wrote the crash file itself). */
+static int run_forked(const uint8_t *data, size_t size)
+{
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "fuzz: can't fork: %s\n", strerror(errno));
+        exit(2);
+    }
+    if (pid == 0) {
+        run(data, size);
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            fprintf(stderr, "fuzz: can't wait for the child: %s\n", strerror(errno));
+            exit(2);
+        }
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        return 0;
+    fprintf(stderr, "%s: input %llu crashed in a process of its own (%s %d): nothing earlier "
+            "was in its state, so %s crashes alone\n", fuzz_target_name,
+            (unsigned long long)(runs_done + 1), WIFSIGNALED(status) ? "signal" : "exit code",
+            WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), crash_path);
+    return -1;
+}
+
 /* ----------------------------------------------------------------- main -- */
 
 int main(int argc, char **argv)
@@ -319,6 +379,10 @@ int main(int argc, char **argv)
             seconds = strtoull(a + 16, NULL, 0), limited = true;
         else if (strncmp(a, "-max_len=", 9) == 0)
             max_len = (size_t)strtoull(a + 9, NULL, 0);
+        else if (strcmp(a, "-fork=1") == 0)
+            forked = true;
+        else if (strcmp(a, "-fork=0") == 0)
+            forked = false;
         else if (strncmp(a, "-crash=", 7) == 0)
             snprintf(crash_path, sizeof crash_path, "%s", a + 7);
         else if (a[0] == '-') {
@@ -330,6 +394,7 @@ int main(int argc, char **argv)
     if (max_len < 16)
         max_len = 16;
     rng_state = seed ? seed : 1;
+    run_seed = rng_state;
     __sanitizer_set_death_callback(write_crash);
     signal(SIGSEGV, on_signal);
     signal(SIGABRT, on_signal);
@@ -343,6 +408,7 @@ int main(int argc, char **argv)
         size_t size;
         if (!read_file(paths[0], &data, &size, 1 << 20))
             return 2;
+        replaying = true;
         run(data, size);
         printf("%s: %s ran without a crash\n", fuzz_target_name, paths[0]);
         free(data);
@@ -352,10 +418,26 @@ int main(int argc, char **argv)
         load_seeds(paths[i], max_len);
     if (corpus_count == 0)
         corpus_add((const uint8_t *)"", 0);
+    if (forked) {
+        struct coverage *shared = mmap(NULL, sizeof *shared, PROT_READ | PROT_WRITE,
+                                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shared == MAP_FAILED) {
+            fprintf(stderr, "fuzz: -fork=1: no shared mapping: %s\n", strerror(errno));
+            return 2;
+        }
+        memcpy(shared, cov, sizeof *shared);   /* what start-up reached */
+        cov = shared;
+    }
     /* The seeds first, each as it is. */
     size_t seeds = corpus_count;
-    for (size_t i = 0; i < seeds; i++)
-        run(corpus[i].data, corpus[i].size);
+    for (size_t i = 0; i < seeds; i++) {
+        if (forked) {
+            if (run_forked(corpus[i].data, corpus[i].size) < 0)
+                return 1;
+        } else {
+            run(corpus[i].data, corpus[i].size);
+        }
+    }
 
     uint8_t *buf = malloc(max_len);
     if (buf == NULL)
@@ -371,20 +453,26 @@ int main(int argc, char **argv)
         int changes = 1 + (int)below(6);
         for (int c = 0; c < changes; c++)
             mutate_once(buf, &size, max_len);
-        new_edge = false;
-        run(buf, size);
-        if (new_edge)
+        cov->new_edge = false;
+        runs_done = done;
+        if (forked) {
+            if (run_forked(buf, size) < 0)
+                return 1;
+        } else {
+            run(buf, size);
+        }
+        if (cov->new_edge)
             corpus_add(buf, size);
         done++;
         if (time(NULL) - last_report >= 10) {
             last_report = time(NULL);
             fprintf(stderr, "%s: %lu inputs, %zu edges, corpus %zu\n", fuzz_target_name,
-                    (unsigned long)done, edges_seen, corpus_count);
+                    (unsigned long)done, cov->seen, corpus_count);
         }
     }
     printf("%s: %lu inputs in %lus without a crash (%zu edges reached, corpus %zu)\n",
            fuzz_target_name, (unsigned long)done, (unsigned long)(time(NULL) - start),
-           edges_seen, corpus_count);
+           cov->seen, corpus_count);
     free(buf);
     return 0;
 }
