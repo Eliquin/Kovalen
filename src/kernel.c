@@ -551,6 +551,9 @@ static void step_interrupts_and_watchdog(void)
      * ticks, and the scheduler can switch threads. */
     interrupts_enable();
     klog_ok("Interrupts enabled: multitasking is on");
+    /* From here on interrupt handlers leave their printing to a thread
+     * (K1067, lib/kprintf.c): never milliseconds with interrupts off. */
+    console_worker_start();
     /* The watchdog: throttling, machine checks, lockups, hung threads,
      * interrupt storms, NVMe warnings. As soon as the scheduler and the
      * timer can carry it, so that a driver that hangs while it starts,

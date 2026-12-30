@@ -15,6 +15,8 @@
 #include "arch/x86_64/cpu.h"
 #include "proc/terminal.h"
 #include "sched/thread.h"
+#include "sched/wait.h"
+#include "drivers/timer.h"
 
 /* ================================== output to the screen + serial port === */
 
@@ -38,6 +40,25 @@
  * cursor and state (in the worst case writing outside the screen). So
  * the message is PARKED in a small buffer, and the thread that holds the
  * lock prints it when it is done (console_unlock).
+ *
+ * NOT IN INTERRUPT CONTEXT (K1067). Even a free lock is a trap there:
+ * printing from a handler runs with interrupts off for as long as the
+ * printing takes, and that is long - a line that scrolls the screen
+ * copies the whole window to the framebuffer (about 8 MB at 1080p:
+ * milliseconds on the Legion), a full parking area is 2 KiB, and a real
+ * 115200-baud serial port takes 87 us a byte. Measured in QEMU (audit 10):
+ * up to 4.6 ms (1 CPU) and 13.7 ms (4 CPUs) with interrupts off for one
+ * drain, 2.4 ms for one wheel step of the scrollback. So once the console
+ * worker runs (console_worker_start, in the boot's interrupt step), a
+ * handler only parks its text and notes its scroll, and wakes the
+ * worker, a kernel thread that prints with interrupts on. Linux moved
+ * printk's console output out of interrupt context into printing threads
+ * for the same reason (nbcon); we do the same, much smaller. Only the
+ * mouse pointer is still drawn by the handler (a small sprite: cheap).
+ * Two exceptions keep the messages of a broken machine: during a panic,
+ * and when parked text has waited CONSOLE_STARVED_MS without the worker
+ * getting to it (a CPU stuck with preemption off, on one CPU), a handler
+ * prints it itself, as before.
  */
 static struct spinlock console_lock = SPINLOCK_INIT("console");
 
@@ -79,6 +100,20 @@ static char parked[PARKED_SIZE];
 static size_t parked_length;
 static uint64_t parked_lost;            /* characters that didn't fit */
 static struct spinlock parked_lock = SPINLOCK_INIT("console parking");
+/* When the oldest parked character came (timer_uptime_ns, never 0; 0:
+ * none parked). Under parked_lock. For the starved check (K1067). */
+static uint64_t parked_since_ns;
+
+/* The console worker (K1067, the top): woken under parked_lock. */
+#define CONSOLE_STARVED_MS 200
+static struct wait_queue worker_queue = WAIT_QUEUE_INIT(worker_queue, "console worker");
+static bool worker_running;             /* atomic: handlers then only park */
+static bool worker_paused;              /* tests (under parked_lock)       */
+static uint64_t starved_ms = CONSOLE_STARVED_MS;   /* tests change it      */
+/* Set (under parked_lock) when a handler found parked text starved; until
+ * the worker next gets to run, handlers print themselves, as before the
+ * worker - not only the line that noticed it. */
+static bool worker_starved;
 
 static inline size_t parked_length_now(void)
 {
@@ -88,6 +123,8 @@ static inline size_t parked_length_now(void)
 static void park_char_locked(char c)
 {
     size_t length = __atomic_load_n(&parked_length, __ATOMIC_RELAXED);
+    if (length == 0 && parked_since_ns == 0)
+        parked_since_ns = timer_uptime_ns() | 1;    /* never 0 */
     if (length < PARKED_SIZE) {
         parked[length] = c;
         __atomic_store_n(&parked_length, length + 1, __ATOMIC_RELAXED);
@@ -121,8 +158,10 @@ static void print_parked_locked(void)
         length -= count;
         __atomic_store_n(&parked_length, length, __ATOMIC_RELAXED);
         lost = length == 0 ? parked_lost : 0;
-        if (length == 0)
+        if (length == 0) {
             parked_lost = 0;
+            parked_since_ns = 0;
+        }
         spin_unlock_irqrestore(&parked_lock, flags);
 
         for (size_t i = 0; i < count; i++)
@@ -159,6 +198,52 @@ static bool work_waiting(void)
            __atomic_load_n(&pending_scroll_set, __ATOMIC_RELAXED) || parked_length_now() > 0;
 }
 
+/* May a handler leave its printing to the worker (K1067, the top)? */
+static bool worker_takes_it(void)
+{
+    return in_interrupt() && !panic_in_progress() &&
+           __atomic_load_n(&worker_running, __ATOMIC_ACQUIRE);
+}
+
+/* parked_lock held: has parked text waited too long for the worker? */
+static bool parked_starved_locked(void)
+{
+    if (parked_length_now() > 0 && parked_since_ns != 0 &&
+        timer_uptime_ns() - parked_since_ns > starved_ms * 1000000ull)
+        worker_starved = true;
+    return worker_starved;
+}
+
+/* console_catch_up in an interrupt handler while the worker runs: wake
+ * it for the text and the scroll, and draw only the pointer (a small
+ * sprite) - unless the parked text is starved, which is then printed
+ * here, as before the worker. */
+static void catch_up_in_handler(void)
+{
+    uint64_t flags = spin_lock_irqsave(&parked_lock);
+    bool starved = parked_starved_locked();
+    if (parked_length_now() > 0 || __atomic_load_n(&pending_scroll_set, __ATOMIC_RELAXED))
+        wait_queue_wake_all(&worker_queue);
+    spin_unlock_irqrestore(&parked_lock, flags);
+    if (!starved && !__atomic_load_n(&pending_pointer, __ATOMIC_RELAXED))
+        return;
+    if (!spin_trylock(&console_lock))
+        return;                         /* the holder will do it */
+    if (starved) {
+        screen_update_begin();
+        print_parked_locked();
+        screen_update_end();
+    }
+    flags = spin_lock_irqsave(&parked_lock);
+    int64_t x = pending_x, y = pending_y;
+    bool move = __atomic_load_n(&pending_pointer, __ATOMIC_RELAXED);
+    __atomic_store_n(&pending_pointer, false, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&parked_lock, flags);
+    if (move)
+        screen_pointer_set(x, y);
+    spin_unlock(&console_lock);
+}
+
 /* Do what interrupt handlers left for us, if the console is free. */
 void console_catch_up(void)
 {
@@ -173,6 +258,10 @@ void console_catch_up(void)
      * already fenced: its try is a locked instruction.
      */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (worker_takes_it()) {
+        catch_up_in_handler();
+        return;
+    }
     while (work_waiting()) {
         if (!spin_trylock(&console_lock))
             return;                     /* the holder will do it */
@@ -199,6 +288,75 @@ void console_catch_up(void)
         spin_unlock(&console_lock);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);    /* as at the top */
     }
+}
+
+/* The console worker (K1067, the top): prints what handlers parked and
+ * draws their scrolls, with interrupts on. Sleeps until a handler wakes
+ * it - no polling, no timer, so idle costs nothing. */
+static int console_worker(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&parked_lock);
+        for (;;) {
+            /* It runs: handlers may park again (a test's pause aside). */
+            if (!worker_paused)
+                worker_starved = false;
+            if (!worker_paused && work_waiting())
+                break;
+            wait_queue_wait_idle(&worker_queue, &parked_lock, WAIT_FOREVER);
+        }
+        spin_unlock_irqrestore(&parked_lock, flags);
+        console_catch_up();             /* not in a handler: prints it all */
+    }
+    return 0;
+}
+
+void console_worker_start(void)
+{
+    KASSERT(!in_interrupt());
+    if (__atomic_load_n(&worker_running, __ATOMIC_ACQUIRE))
+        return;
+    struct thread *t = thread_create("console", console_worker, NULL);
+    if (t == NULL) {
+        /* Handlers go on printing themselves, as before: slower in an
+         * interrupt, but nothing is lost. */
+        kprintf("[console] can't start the console worker: interrupt-time messages are "
+                "printed in their interrupt\n");
+        return;
+    }
+    thread_detach(t);
+    __atomic_store_n(&worker_running, true, __ATOMIC_RELEASE);
+}
+
+size_t console_parked_bytes(void)
+{
+    return parked_length_now();
+}
+
+bool console_worker_runs(void)
+{
+    return __atomic_load_n(&worker_running, __ATOMIC_ACQUIRE);
+}
+
+bool console_worker_pause_for_tests(bool paused)
+{
+    uint64_t flags = spin_lock_irqsave(&parked_lock);
+    bool was = worker_paused;
+    worker_paused = paused;
+    if (!paused)
+        wait_queue_wake_all(&worker_queue);
+    spin_unlock_irqrestore(&parked_lock, flags);
+    return was;
+}
+
+uint64_t console_starved_ms_for_tests(uint64_t ms)
+{
+    uint64_t flags = spin_lock_irqsave(&parked_lock);
+    uint64_t was = starved_ms;
+    starved_ms = ms;
+    spin_unlock_irqrestore(&parked_lock, flags);
+    return was;
 }
 
 bool console_scroll_pending(void)
@@ -393,6 +551,11 @@ void kvprintf(const char *format, va_list args)
         return;
     }
     if (in_interrupt()) {
+        if (worker_takes_it()) {
+            kvformat(park_char, NULL, format, args);    /* K1067: the worker prints */
+            console_catch_up();
+            return;
+        }
         if (!spin_trylock(&console_lock)) {
             kvformat(park_char, NULL, format, args);    /* see the top */
             /* The holder (maybe on another CPU) may have finished between
@@ -462,7 +625,8 @@ void console_write_line(const char *screen_text, size_t screen_length,
                         const char *serial_text, size_t serial_length)
 {
     if (in_interrupt()) {
-        if (!spin_trylock(&console_lock)) {
+        /* K1067: with the worker running, always parked (the top). */
+        if (worker_takes_it() || !spin_trylock(&console_lock)) {
             /* Busy: park the plain version (see the top). It starts with
              * a line break, as we can't look at the screen's cursor. */
             raw_spin_lock(&parked_lock);
