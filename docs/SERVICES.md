@@ -598,15 +598,17 @@ keys into a newer connection.
 
 **When `netk` isn't running.** Addresses already given keep working:
 the kernel drops one itself when its lease ends or the link goes down.
-Whenever an adapter's address goes or changes (released, a lease ended,
-the link down, `netk` setting another), the kernel ends the TCP
-connections that use it at once (K1071; net/ip.c "ADDRESSES THAT
-WENT"): their programs get `-ENETDOWN` when the adapter has no address
-now, `-EADDRNOTAVAIL` when it has another - not minutes of
-retransmissions to a peer that can no longer answer. No reset is sent
-from an address that is no longer ours; listeners and TIME_WAIT stay,
-and an address that is back before the kernel looked keeps its
-connections.
+Whenever an adapter's address goes or changes, the kernel ends the TCP
+connections that use it (K1071; net/ip.c "ADDRESSES THAT WENT"). Replaced
+by another address (`netk` setting a different one): at once, the
+programs get `-EADDRNOTAVAIL`. Released (the link down, a lease ended,
+the network switched off): only if the address is still not ours 60 s
+later, then `-ENETDOWN` - so a short Wi-Fi drop, a roam, a beacon-loss
+reconnect or a moved cable, after which DHCP gives the same lease back,
+leaves downloads and sessions running, as TCP's retransmissions carry
+them across the gap; a network that is really gone is still reported in
+a minute instead of minutes of retransmissions. No reset is sent from an
+address that is no longer ours; listeners and TIME_WAIT stay.
 A Wi-Fi connection stays up (the keys are installed; a group key change
 in that time is missed, and the access point then sends us away and the
 station connects again). A new connection's handshake waits until its

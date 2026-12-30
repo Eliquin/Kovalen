@@ -192,6 +192,24 @@ static uint32_t tcp_state(struct sock *s)
     return __atomic_load_n(&s->tcp.state, __ATOMIC_RELAXED);
 }
 
+/* The tests' grace for a released address (ip.c: 60 s for real). */
+#define GRACE_MS 1500
+
+/* A few bytes still go from client to server. */
+static bool still_talking(struct sock *client, struct sock *server)
+{
+    if (client == NULL || server == NULL ||
+        client->tcp.state != SOCKET_STATE_ESTABLISHED || sock_send(client, "ok", 2) != 2)
+        return false;
+    sock_setopt(server, SOCKET_OPT_NONBLOCK, 1);
+    char b[4];
+    long got = -EAGAIN;
+    uint64_t end = timer_uptime_ms() + 2000;
+    while ((got = sock_recv(server, b, sizeof b)) == -EAGAIN && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    return got == 2 && memcmp(b, "ok", 2) == 0;
+}
+
 static void set_address(struct netdev *dev, const struct netdev_ipv4 *ip)
 {
     uint64_t flags = spin_lock_irqsave(&net_lock);
@@ -224,9 +242,10 @@ static void address_goes_body(struct ktest_context *ktest_ctx, struct netdev *de
      * time-outs. */
     KCHECK(pair_over(a->address, l, &client, &server));
     set_address(dev, b);
+    /* (At once - well inside the grace a release gets.) */
     KCHECK(WAIT_UNTIL(client != NULL && server != NULL &&
                       tcp_state(client) == SOCKET_STATE_CLOSED &&
-                      tcp_state(server) == SOCKET_STATE_CLOSED, 2000));
+                      tcp_state(server) == SOCKET_STATE_CLOSED, GRACE_MS / 3));
     if (client != NULL) {
         sock_setopt(client, SOCKET_OPT_NONBLOCK, 1);
         KCHECK_EQ(sock_recv(client, buffer, sizeof buffer), -EADDRNOTAVAIL);
@@ -236,13 +255,40 @@ static void address_goes_body(struct ktest_context *ktest_ctx, struct netdev *de
     KCHECK_EQ(tcp_state(ls), SOCKET_STATE_ESTABLISHED);
     pair_close(&client, &server);
 
-    /* Back, then released: "network is down". */
+    /* Released - a Wi-Fi drop, a cable moved - and the same address back
+     * within the grace: the connection carries on (before the fix of the
+     * fresh review it ended at once, -ENETDOWN). */
     set_address(dev, a);
     KCHECK(pair_over(a->address, l, &client, &server));
     set_address(dev, NULL);
+    thread_sleep_ms(GRACE_MS / 3);
+    KCHECK_EQ(tcp_state(client), SOCKET_STATE_ESTABLISHED);
+    set_address(dev, a);
+    thread_sleep_ms(GRACE_MS + 500);
+    KCHECK(still_talking(client, server));
+    /* Released again late in a grace that a return ended: a whole new
+     * grace (the first note went with the return). */
+    set_address(dev, NULL);
+    thread_sleep_ms(GRACE_MS * 2 / 3);
+    set_address(dev, a);
+    thread_sleep_ms(GRACE_MS / 6);
+    set_address(dev, NULL);                     /* the first grace ends in ~GRACE/6 */
+    thread_sleep_ms(GRACE_MS / 2);
+    KCHECK_EQ(tcp_state(client), SOCKET_STATE_ESTABLISHED);
+    set_address(dev, a);
+    thread_sleep_ms(GRACE_MS + 500);
+    KCHECK(still_talking(client, server));
+    pair_close(&client, &server);
+
+    /* Released and not back: ended once the grace is over, "network is
+     * down" - not before. */
+    KCHECK(pair_over(a->address, l, &client, &server));
+    set_address(dev, NULL);
+    thread_sleep_ms(GRACE_MS / 3);
+    KCHECK_EQ(tcp_state(client), SOCKET_STATE_ESTABLISHED);
     KCHECK(WAIT_UNTIL(client != NULL && server != NULL &&
                       tcp_state(client) == SOCKET_STATE_CLOSED &&
-                      tcp_state(server) == SOCKET_STATE_CLOSED, 2000));
+                      tcp_state(server) == SOCKET_STATE_CLOSED, GRACE_MS + 1500));
     if (server != NULL) {
         sock_setopt(server, SOCKET_OPT_NONBLOCK, 1);
         KCHECK_EQ(sock_recv(server, buffer, sizeof buffer), -ENETDOWN);
@@ -289,7 +335,10 @@ KTEST(tcp_connections_end_when_their_address_goes_or_changes)
     b.address = NET_IPV4(10, 0, 2, 16);
     struct tcp_stats before, after;
     tcp_get_stats(&before);
+    uint32_t grace = ip_address_grace_ms;
+    ip_address_grace_ms = GRACE_MS;
     address_goes_body(ktest_ctx, dev, &a, &b);
+    ip_address_grace_ms = grace;
     tcp_get_stats(&after);
     KCHECK_EQ(after.address_gone, before.address_gone + 4);
     set_address(dev, saved.address != 0 ? &saved : NULL);

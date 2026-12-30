@@ -460,67 +460,132 @@ void ip_kick(void)
 /*
  * ADDRESSES THAT WENT (K1071). When an adapter's address is released or
  * changed (net_set_address, net_lock held), connections that use the old
- * one can never hear from their peer again - its packets go to an address
+ * one may never hear from their peer again - its packets go to an address
  * that is no longer ours - and used to hang until their own time-outs
  * (minutes of retransmissions, or forever for an idle one without
  * keep-alive). net.c can't end them itself: it holds net_lock, and the
  * order is inet_lock before net_lock (inet.h). So the address is noted
  * here, under loop_lock (a leaf: nothing takes net_lock under it), and
- * the inet thread ends them on its next lap (tcp_address_gone). A few
- * slots are plenty - several addresses going before the thread's next
- * lap is already rare; if more go, `gone_overflow` asks it to judge every
- * connection by whether its address is still ours.
+ * the inet thread ends them (tcp_address_gone) when the note is due:
+ *
+ *   - REPLACED by another address (-EADDRNOTAVAIL): at once. The old one
+ *     is not coming back to this adapter, and the network may already
+ *     have given it to another machine.
+ *   - RELEASED (-ENETDOWN: the link went down, the lease ran out, the
+ *     network switch): only after ip_address_grace_ms, and only if it
+ *     is still not ours then. Most releases are short - a Wi-Fi drop, a
+ *     roam, a beacon-loss reconnect (10 s to notice, the first retry
+ *     after 1 s), a cable moved - and DHCP then gives the same lease
+ *     back within seconds. TCP's own retransmissions carry a connection
+ *     across such a gap (RFC 1122 4.2.3.5: at least 100 s before giving
+ *     up on data; Linux keeps connections when an address goes and lets
+ *     retransmission decide), so ending them at once would turn every
+ *     short drop into broken downloads and sessions. 60 s covers the
+ *     beacon-loss reconnect plus a DHCP exchange with a few retries,
+ *     while a connection whose network is really gone still learns it
+ *     in a minute instead of hanging. An address that comes back takes
+ *     its note away (ip_address_back), so the next release starts a
+ *     whole grace again.
+ *
+ * No timer cost when nothing is noted: the earliest due note is one more
+ * deadline for the inet thread's existing sleep. A few slots are plenty;
+ * if more addresses go at once, `gone_overflow` asks the thread to judge
+ * every connection by whether its address is still ours (at the
+ * earliest of their times).
  */
 #define GONE_SLOTS 8
-static struct { uint32_t address; int error; } gone[GONE_SLOTS];   /* loop_lock */
+uint32_t ip_address_grace_ms = 60000;   /* the tests shorten it */
+static struct {
+    uint32_t address;
+    int error;
+    uint64_t due_ms;                    /* uptime when it is acted on */
+} gone[GONE_SLOTS];                                                /* loop_lock */
 static size_t gone_count;                                          /* loop_lock */
 static bool gone_overflow;                                         /* loop_lock */
 static int gone_overflow_error;                                    /* loop_lock */
+static uint64_t gone_overflow_due;                                 /* loop_lock */
 
 void ip_address_gone(uint32_t address, int error)
 {
     if (address == 0)
         return;
+    uint64_t now = timer_uptime_ms();
+    uint64_t due = error == -ENETDOWN ? now + ip_address_grace_ms : now;
     uint64_t flags = spin_lock_irqsave(&loop_lock);
     size_t i = 0;
     while (i < gone_count && gone[i].address != address)
         i++;
     if (i < gone_count) {
-        gone[i].error = error;                  /* the latest word wins */
+        /* Noted already (released, not back yet): the sooner time and
+         * its reason win - a replacement ends them at once. */
+        if (due < gone[i].due_ms) {
+            gone[i].due_ms = due;
+            gone[i].error = error;
+        }
     } else if (gone_count < GONE_SLOTS) {
         gone[gone_count].address = address;
         gone[gone_count].error = error;
+        gone[gone_count].due_ms = due;
         gone_count++;
     } else {
+        if (!gone_overflow || due < gone_overflow_due) {
+            gone_overflow_due = due;
+            gone_overflow_error = error;
+        }
         gone_overflow = true;
-        gone_overflow_error = error;
     }
     kicked = true;
     wait_queue_wake_all(&loop_wake);
     spin_unlock_irqrestore(&loop_lock, flags);
 }
 
+void ip_address_back(uint32_t address)
+{
+    if (address == 0)
+        return;
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    for (size_t i = 0; i < gone_count; i++)
+        if (gone[i].address == address) {
+            gone[i] = gone[--gone_count];
+            break;
+        }
+    spin_unlock_irqrestore(&loop_lock, flags);
+}
+
 /* The inet thread, no lock held: end the connections of the addresses
- * that went since its last lap. */
-static void ended_addresses(void)
+ * whose note is due. Returns when the next note is due (UINT64_MAX:
+ * none). */
+static uint64_t ended_addresses(uint64_t now)
 {
     uint32_t addresses[GONE_SLOTS];
     int errors[GONE_SLOTS];
+    size_t n = 0;
+    uint64_t next = UINT64_MAX;
     uint64_t flags = spin_lock_irqsave(&loop_lock);
-    size_t n = gone_count;
-    for (size_t i = 0; i < n; i++) {
-        addresses[i] = gone[i].address;
-        errors[i] = gone[i].error;
+    for (size_t i = 0; i < gone_count;) {
+        if (gone[i].due_ms <= now) {
+            addresses[n] = gone[i].address;
+            errors[n] = gone[i].error;
+            n++;
+            gone[i] = gone[--gone_count];
+        } else {
+            if (gone[i].due_ms < next)
+                next = gone[i].due_ms;
+            i++;
+        }
     }
-    bool all = gone_overflow;
+    bool all = gone_overflow && gone_overflow_due <= now;
     int all_error = gone_overflow_error;
-    gone_count = 0;
-    gone_overflow = false;
+    if (all)
+        gone_overflow = false;
+    else if (gone_overflow && gone_overflow_due < next)
+        next = gone_overflow_due;
     spin_unlock_irqrestore(&loop_lock, flags);
     for (size_t i = 0; i < n; i++)
         tcp_address_gone(addresses[i], errors[i]);
     if (all)
         tcp_address_gone(0, all_error);
+    return next;
 }
 
 /* For tcp_address_gone(0, ...): is `address` one a connection may still
@@ -602,10 +667,12 @@ static int inet_thread(void *unused)
             ip_input_packet(p->data, p->length);
             kfree(p);
         }
-        ended_addresses();              /* K1071: before the timers */
         __atomic_store_n(&hinted, UINT64_MAX, __ATOMIC_SEQ_CST);
         uint64_t now = timer_uptime_ms();
+        uint64_t gone_next = ended_addresses(now);  /* K1071: before the timers */
         uint64_t next = tcp_timers(now);
+        if (gone_next < next)
+            next = gone_next;
         fwguard_flush_audit();          /* G7b: the guard's block records (fwguard.h) */
         uint64_t flags = spin_lock_irqsave(&loop_lock);
         if (!kicked && list_empty(&loop_queue)) {
