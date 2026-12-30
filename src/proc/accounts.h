@@ -81,6 +81,15 @@ void accounts_init(void);
  * running (it is told when it attaches).
  */
 int  accounts_set_store(const char *folder);
+/*
+ * A system disk is there but takes no writes (it went read-only, its
+ * layout could not be made: homes.c, K1022) - true; false: no such disk.
+ * Not the same as memory only: accountk keeps the accounts in memory, but
+ * every change is refused as unsaved (-EROFS from the store) instead of
+ * reported done and forgotten at the next start. A store set by
+ * accounts_set_store ends it. 0, or accountk's error when told.
+ */
+int  accounts_store_refused(bool refused);
 /* accountk reads the file again (someone may have restored it). */
 int  accounts_reload(void);
 /* Is there a store (do changes survive a restart)? */

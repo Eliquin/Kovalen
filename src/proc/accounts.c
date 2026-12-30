@@ -69,6 +69,10 @@ static bool     test_mode;
 
 static struct mutex store_lock = MUTEX_INIT(store_lock, "accounts store");
 static char         store_folder[FILE_PATH_MAX];    /* "": memory only */
+/* A system disk was found but takes no writes (accounts_store_refused,
+ * K1022): no store folder, yet not "no disk" either - accountk keeps
+ * the accounts in memory and every change is refused as unsaved. */
+static bool         store_refused;
 
 static const struct {
     const char *name;
@@ -815,10 +819,33 @@ int accounts_set_store(const char *folder)
 {
     mutex_lock(&store_lock);
     strlcpy(store_folder, folder != NULL ? folder : "", sizeof store_folder);
+    store_refused = false;
     mutex_unlock(&store_lock);
     if (!accounts_service_attached())
         return 0;                       /* it hears at its attach */
     return reload(folder != NULL);
+}
+
+int accounts_store_refused(bool refused)
+{
+    mutex_lock(&store_lock);
+    bool changed = store_folder[0] != '\0' || store_refused != refused;
+    store_folder[0] = '\0';
+    store_refused = refused;
+    mutex_unlock(&store_lock);
+    if (!changed || !accounts_service_attached())
+        return 0;                       /* (it hears at its attach) */
+    return reload(refused);
+}
+
+/* Whether accountk may use the store now: 0 (a store folder), -EROFS (a
+ * system disk that takes no writes: K1022) or -ENODEV (memory only). */
+static int store_gate(void)
+{
+    mutex_lock(&store_lock);
+    int gate = store_folder[0] != '\0' ? 0 : store_refused ? -EROFS : -ENODEV;
+    mutex_unlock(&store_lock);
+    return gate;
 }
 
 int accounts_reload(void)
@@ -854,7 +881,7 @@ static int64_t attach(struct process *me, uint64_t user_out)
         return -EFAULT;
     struct account_svc_boot boot;
     memset(&boot, 0, sizeof boot);
-    if (accounts_persistent())
+    if (store_gate() != -ENODEV)        /* (a refusing disk too: K1022) */
         boot.flags |= ACCOUNT_SVC_BOOT_STORE;
     if (__atomic_load_n(&test_mode, __ATOMIC_ACQUIRE))
         boot.flags |= ACCOUNT_SVC_BOOT_TEST;
@@ -1076,8 +1103,9 @@ static int64_t publish(uint64_t user_list, uint64_t count)
 
 static int64_t store_read(uint64_t user_out, uint64_t size)
 {
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     if (!user_range_ok(user_out, size))
         return -EFAULT;
     void *data = NULL;
@@ -1106,8 +1134,9 @@ static int64_t store_replace(uint64_t user_data, uint64_t size)
 {
     if (size > ACCOUNT_SVC_FILE_MAX)
         return -EFBIG;
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     char *text = kmalloc(size > 0 ? size : 1);
     if (text == NULL)
         return -ENOMEM;
@@ -1128,8 +1157,9 @@ static int64_t store_replace(uint64_t user_data, uint64_t size)
  * accounts.damaged-N, never written over (G8). */
 static int64_t store_set_aside(void)
 {
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     unsigned number = 0;
     int err = security_store_set_aside(ACCOUNTS_FILE, &number);
     if (err == -ENOENT && !accounts_persistent())
@@ -1148,8 +1178,9 @@ static int64_t store_settle(uint64_t whole)
 {
     if (whole > 1)
         return -EINVAL;
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     unsigned number = 0;
     /* K498 (owner, 27 December 2026: fail closed): a cut first save is
      * damage, kept aside as accounts.damaged-N - root locked until a
@@ -1168,8 +1199,9 @@ static int64_t store_settle(uint64_t whole)
  * a read, abi/accountservice.h). Bounded like STORE_READ; wiped. */
 static int64_t store_read_aside(uint64_t user_out, uint64_t size)
 {
-    if (!accounts_persistent())
-        return -ENODEV;
+    int gate = store_gate();
+    if (gate < 0)
+        return gate;
     if (!user_range_ok(user_out, size))
         return -EFAULT;
     void *data = NULL;

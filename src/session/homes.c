@@ -39,6 +39,7 @@ static struct filesystem *ram;
 static struct filesystem *disk;
 static char disk_mount[FILE_PATH_MAX];  /* "/disk"                       */
 static bool store_on_vault;             /* the accounts on /vault, /home not (K822) */
+static bool disk_refused;               /* a disk took no writes (fall_back_locked) */
 static bool in_session;
 static bool ready;                      /* homes_init() ran           */
 static bool config_bound;               /* something is mounted at /config */
@@ -94,6 +95,8 @@ static bool rescue(void)
     return boot_cmdline_has("rescue") || session_rescue_active();
 }
 
+static char test_only_disk[FILE_PATH_MAX];  /* homes_test_only_disk (homes_lock) */
+
 static struct filesystem *find_disk(char *path_out)
 {
     char path[FILE_PATH_MAX], home[FILE_PATH_MAX];
@@ -108,6 +111,8 @@ static struct filesystem *find_disk(char *path_out)
     }
     for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
         bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
+        if (test_only_disk[0] != '\0' && strcmp(path, test_only_disk) != 0)
+            continue;                   /* (a test's own disk alone) */
         if (disk_path && rescue()) {
             if (path_join(home, sizeof home, "%s/" HOMES_DISK_FOLDER, path) < 0 ||
                 !exists(home))
@@ -351,6 +356,7 @@ static int use_disk(struct filesystem *fs, const char *mount)
         return err;
     }
     disk = fs;
+    disk_refused = false;
     strlcpy(disk_mount, mount, sizeof disk_mount);
     klog_ok("Homes: /home is %s", folder);
     /* The apps' folder before the store: reading the list finishes an
@@ -479,6 +485,30 @@ static int use_ram(void)
     return 0;
 }
 
+/*
+ * homes_lock held: use_disk() failed on the disk find_disk() gave (`fs`;
+ * NULL: there was none), with `err`: /home goes into memory. A disk that
+ * takes no writes - it went read-only (its writes kept failing: the block
+ * cache keeps them), it is full - is not "no disk" for the accounts
+ * (K1022): told plainly, every change to them is refused as unsaved
+ * rather than reported done and forgotten at the next start (a password
+ * changed at the login screen would come back as the old one). The
+ * accounts on the encrypted homes (store_on_vault) stay where they are.
+ */
+static void fall_back_locked(struct filesystem *fs, int err)
+{
+    use_ram();
+    if (store_on_vault)
+        return;
+    bool refused = fs != NULL && (err == -EROFS || err == -EIO || err == -ENOSPC);
+    bool news = refused && !disk_refused;   /* (said once, not at each login) */
+    disk_refused = refused;
+    if (news)
+        klog_fail("Homes: the system disk takes no writes (%s): no change to the accounts "
+                  "can be saved until it does (Disks, `disk retry`)", error_name(err));
+    accounts_store_refused(refused);
+}
+
 /* homes_lock held: a disk if there is one now (and nobody is logged in).
  * Encrypted homes that opened replace a FAT32 disk or RAM. */
 static int leave_locked(void);
@@ -501,9 +531,10 @@ static void choose_locked(void)
         return;
     char mount[FILE_PATH_MAX];
     struct filesystem *fs = find_disk(mount);
-    if (fs != NULL && use_disk(fs, mount) == 0)
+    int err = fs != NULL ? use_disk(fs, mount) : -ENOENT;
+    if (err == 0)
         return;
-    use_ram();
+    fall_back_locked(fs, err);
 }
 
 /* homes_lock held: /home leaves where it is (the disk's binds, or the RAM
@@ -766,7 +797,7 @@ int homes_reattach(void)
             if (err == 0)
                 err = use_disk(fs, mount);
             if (err < 0 && disk == NULL)
-                use_ram();
+                fall_back_locked(fs, err);
             if (session_name[0] != '\0')
                 homes_create_locked_name(session_name);
             rebind_config_locked();
@@ -841,6 +872,13 @@ void homes_test_choose(void)
     if (on_disk)
         accounts_reload();
     restore(switched, old);
+}
+
+void homes_test_only_disk(const char *mount)
+{
+    mutex_lock(&homes_lock);
+    strlcpy(test_only_disk, mount != NULL ? mount : "", sizeof test_only_disk);
+    mutex_unlock(&homes_lock);
 }
 
 void homes_init(void)
