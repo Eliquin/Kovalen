@@ -1212,7 +1212,7 @@ build/host/transfer_jobs_test: tests/host/transfer_jobs_test.c \
                                user/transfer/protocol.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
-	@gcc -std=gnu11 -O1 -g -iquote user -iquote user/programs/desktop \
+	@gcc -std=gnu11 -O1 -g -DTRANSFER_JOBS_HOST -iquote user -iquote user/programs/desktop \
 	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/transfer_jobs_test.c \
 	    user/programs/desktop/transfer_jobs.c -o $@
 .PHONY: transfer-jobs-host-test

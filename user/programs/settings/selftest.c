@@ -461,6 +461,8 @@ static void test_system_prefs(void)
     p.name_clash = SYSTEM_CLASH_RENAME;
     CHECK(!p.verify_copies);                        /* (copies opt-in) */
     p.verify_copies = true;
+    CHECK(!p.notify_done);                          /* (nothing pops up unless asked, K821) */
+    p.notify_done = true;
     CHECK(p.trash_auto_delete == SYSTEM_TRASH_NEVER);   /* off unless chosen */
     p.trash_auto_delete = SYSTEM_TRASH_7D;
     CHECK(!p.clip_history && p.clip_history_size == 25 && p.clip_clear_at_logout);
@@ -474,6 +476,7 @@ static void test_system_prefs(void)
     CHECK(strcmp(settings_get_string(st, "regional", "week_start", ""), "sunday") == 0);
     CHECK(strcmp(settings_get_string(st, "files", "name_clash", ""), "rename") == 0);
     CHECK(settings_get_bool(st, "files", "verify_copies", false));
+    CHECK(settings_get_bool(st, "files", "notify_done", false));
     CHECK(strcmp(settings_get_string(st, "files", "trash_auto_delete", ""), "7d") == 0);
     CHECK(settings_get_bool(st, "clipboard", "history", false));
     CHECK_EQ(settings_get_int(st, "clipboard", "history_size", 0), 100);

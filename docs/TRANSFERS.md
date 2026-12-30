@@ -221,8 +221,8 @@ file system and the FAT32 test disk.
   in the SDK with TR4): start a job, watch it, decide, pause, cancel.
   The same calls are bound for Lua, C# and Rust like kui's.
 - **Settings > Storage > Copying and moving** (TR4, TR6; section 16):
-  what a taken name does, and "Verify copies". "When all jobs are done:
-  notify" is left out on purpose (K821).
+  what a taken name does, "Verify copies", and "Notify me when all
+  transfers are done" (K821, below in section 16).
 
 ## 6. A home for people and AI (docs/AI.md 3.1)
 
@@ -1396,9 +1396,19 @@ Each fix but 5 has a test that fails without it (mutation-checked).
   desktop read each copy back and compare its BLAKE2b with the
   original's. The `transfer` command keeps its own `--verify`, so a
   script does the same on every machine.
-"When all jobs are done: nothing / notify" from section 5 is left out
-on purpose: the panel badge and the window already show it, and
-Kovalen has no notification centre yet (K821).
+- "Notify me when all transfers are done" (`[files] notify_done`, off
+  by default: section 2, decision 3, "nothing pops up while the person
+  is away"; K821, 30 December 2026, now that the desktop has its
+  notifications and the bell's list): the desktop, which already
+  watches every job's state for the panel (TX_WATCH_STATES), posts its
+  own notification once no job is active any more and one was, or ended,
+  since the last time none was: "3 transfers finished." or "2 finished,
+  1 failed. Open Transfers to see why." (transfer_jobs.c
+  `tjobs_all_done`, `tjobs_done_text`; a job whose last word was lost
+  and that a complete watch no longer lists counts as "ended"). A job
+  paused, waiting for the person or asking for a yes is still active:
+  the badge shows those. Do Not Disturb keeps it in the bell's list.
+  transferk ending clears the panel's list without a notification.
 
 **Tests.** Host: the service's agent rules (68 checks: grants, write
 rights, links on the destination and on a source, a prefix that isn't

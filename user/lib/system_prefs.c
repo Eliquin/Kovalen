@@ -46,6 +46,7 @@ void system_prefs_read(struct settings *s, struct system_prefs *p)
     p->name_clash = pick(s, "files", "name_clash", system_name_clash_names, 2,
                          SYSTEM_CLASH_ASK);
     p->verify_copies = s != NULL && settings_get_bool(s, "files", "verify_copies", false);
+    p->notify_done = s != NULL && settings_get_bool(s, "files", "notify_done", false);
     p->trash_auto_delete = pick(s, "files", "trash_auto_delete", system_trash_age_names,
                                 SYSTEM_TRASH_AGE_COUNT, SYSTEM_TRASH_NEVER);
     p->clip_history = s != NULL && settings_get_bool(s, "clipboard", "history", false);
@@ -206,6 +207,7 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
                             system_agent_requests_names[p->agent_requests]));
     PUT(settings_set_string(s, "files", "name_clash", system_name_clash_names[p->name_clash]));
     PUT(settings_set_bool(s, "files", "verify_copies", p->verify_copies));
+    PUT(settings_set_bool(s, "files", "notify_done", p->notify_done));
     PUT(settings_set_string(s, "files", "trash_auto_delete",
                             system_trash_age_names[p->trash_auto_delete]));
     PUT(settings_set_bool(s, "clipboard", "history", p->clip_history));
@@ -250,6 +252,15 @@ bool system_verify_copies_load(void)
     system_prefs_read(s, &p);           /* NULL reads as the defaults */
     settings_close(s);
     return p.verify_copies;
+}
+
+bool system_notify_done_load(void)
+{
+    struct system_prefs p;
+    struct settings *s = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_prefs_read(s, &p);           /* NULL reads as the defaults */
+    settings_close(s);
+    return p.notify_done;
 }
 
 uint32_t system_trash_age_load(void)

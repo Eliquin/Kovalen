@@ -58,6 +58,15 @@
  *                                  copies opt-in). The `transfer`
  *                                  command takes --verify itself, so a
  *                                  script does the same everywhere  (no)
+ *   [files]         notify_done    yes | no: when the last of the
+ *                                  person's transfers ends (copies,
+ *                                  moves, deletes in transferk), the
+ *                                  desktop says so in a notification
+ *                                  (Do Not Disturb: only in the bell's
+ *                                  list). Off: the owner's TR choice
+ *                                  "nothing pops up while you are
+ *                                  away"; the panel badge and Transfers
+ *                                  show it either way (K821)    (no)
  *   [files]         trash_auto_delete  never | 1h | 24h | 7d | 30d: what
  *                                  has been in the Trash longer than
  *                                  this is deleted for good by transferk
@@ -163,6 +172,7 @@ struct system_prefs {
     uint8_t  agent_requests;        /* enum system_agent_requests        */
     uint8_t  name_clash;            /* enum system_name_clash (TR4)      */
     bool     verify_copies;         /* [files] verify_copies (TR6)       */
+    bool     notify_done;           /* [files] notify_done (K821)        */
     uint8_t  trash_auto_delete;     /* enum system_trash_age             */
     bool     clip_history;          /* [clipboard] history               */
     uint8_t  clip_history_size;     /* 10, 25, 50 or 100                 */
@@ -345,6 +355,9 @@ uint8_t system_name_clash_load(void);
 /* [files] verify_copies, read from the file now: Files and the desktop
  * ask at each paste or drop (a copy gets TJ_VERIFY). */
 bool system_verify_copies_load(void);
+/* [files] notify_done, read from the file now: the desktop asks when
+ * the last transfer has ended (K821). */
+bool system_notify_done_load(void);
 /* [files] trash_auto_delete in seconds (0: never), read from the file
  * now: transferk asks before each sweep of the Trash. */
 uint32_t system_trash_age_load(void);

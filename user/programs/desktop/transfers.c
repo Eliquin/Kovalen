@@ -28,6 +28,14 @@
  * job removed from the list sends nothing). The watch is turned on again
  * every RESEED_MS while jobs are active and every IDLE_RESEED_MS while
  * none is, so an event lost to a full port is put right within that time.
+ *
+ * WHEN ALL JOBS ARE DONE (K821): with Settings > Storage > Copying and
+ * moving > "Notify me when all transfers are done" on ([files]
+ * notify_done, off by default: the owner's "nothing pops up while you
+ * are away"), the desktop's own notification says how they ended once
+ * the last active job has ended (transfer_jobs.c decides; Do Not
+ * Disturb keeps it to the bell's list). A job paused, waiting for the
+ * person or asking for a yes is still active: the badge shows those.
  */
 #include "desktop.h"
 #include "transfer/protocol.h"
@@ -66,8 +74,19 @@ static void forget_jobs(void)
         handle_close(tw.port);
     tw.port = -1;
     tw.asked = tw.refused = false;
-    tw.list.count = 0;
+    tjobs_clear(&tw.list);              /* (transferk ended: no "all done") */
     panel_changed();
+}
+
+/* The last active job has ended: tell the person, if they asked (K821). */
+static void maybe_all_done(void)
+{
+    struct tjobs_done d;
+    if (!tjobs_all_done(&tw.list, &d) || !system_notify_done_load())
+        return;
+    char body[WM_NOTIFY_BODY_MAX];
+    tjobs_done_text(&d, body, sizeof body);
+    notify("Transfers done", body, "transfers");
 }
 
 static void ask_states(void)
@@ -149,8 +168,10 @@ void transfers_read(void)
                 changed |= tjobs_seed_end(&tw.list, r.count, r.next);
         }
     }
-    if (changed)
+    if (changed) {
         panel_changed();
+        maybe_all_done();
+    }
 }
 
 uint32_t transfers_active(void)
@@ -165,7 +186,7 @@ bool transfers_waiting(void)
 
 void transfers_scene(uint32_t active, bool waiting)
 {
-    tw.list.count = 0;
+    tjobs_clear(&tw.list);
     for (uint32_t i = 0; i < active && i < TX_JOBS_MAX; i++)
         tjobs_told(&tw.list, 1000 + i, waiting && i == 0 ? TX_WAITING : TX_RUNNING);
     panel_changed();
