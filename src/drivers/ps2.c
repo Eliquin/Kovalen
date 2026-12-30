@@ -50,11 +50,13 @@
  * the controller's buffer with both interrupts still masked. If "output
  * full" is gone, the controller is quiet again: the counters start
  * afresh, its interrupts are unmasked and the log says so. If not, the
- * next, longer wait. After PS2_RECOVERY_TRIES failed tries it gives up for
- * good and says that too (bounded: at most five looks, about 31 s, per
- * episode). A controller that sticks again within PS2_RECOVERY_EPISODE_MS
- * of a recovery continues the same episode - its tries are not given
- * back - so one that flaps can't make a storm of recoveries.
+ * next, longer wait. Every look counts against the episode, a successful
+ * one too: after PS2_RECOVERY_TRIES looks it gives up for good and says
+ * so (bounded: at most five looks, about 31 s of waiting, per episode). A
+ * controller that sticks again within PS2_RECOVERY_EPISODE_MS of a
+ * recovery continues the same episode - its looks are not given back, and
+ * the next wait is longer - so one that flaps recovers at most five times
+ * and then stays off, instead of passing phantom bytes on for ever.
  */
 #include "drivers/ps2.h"
 #include "drivers/timer.h"
@@ -398,7 +400,7 @@ static bool irq_used[3];
  * interrupts off (the handler marks a verdict under it too). */
 static struct spinlock recovery_lock = SPINLOCK_INIT("ps2 recovery");
 static struct wait_queue recovery_queue = WAIT_QUEUE_INIT(recovery_queue, "ps2 recovery");
-static unsigned recovery_tries;     /* failed looks in this episode      */
+static unsigned recovery_tries;     /* looks in this episode, recoveries too */
 static bool recovery_given_up;      /* PS2_RECOVERY_TRIES failed: for good */
 static bool recovery_waiting;       /* a verdict the thread hasn't taken */
 static uint64_t recovered_at_ms;    /* the last recovery (0: none)       */
@@ -426,6 +428,8 @@ static void controller_stuck(uint8_t byte)
     unsigned wait_ms = retry ? PS2_RECOVERY_FIRST_MS << recovery_tries : 0;
     if (retry)
         recovery_waiting = true;
+    else
+        recovery_given_up = true;       /* the episode's looks are used up */
     spin_unlock(&recovery_lock);
     if (retry) {
         wait_queue_wake_all(&recovery_queue);
@@ -453,6 +457,10 @@ static bool recovery_attempt(void)
         spin_unlock_irqrestore(&ps2_lock, flags);
         return true;                    /* nothing to recover (no try used) */
     }
+    if (ps2_recovery_given_up()) {      /* (recovery_lock inside ps2_lock: only here) */
+        spin_unlock_irqrestore(&ps2_lock, flags);
+        return false;                   /* stuck for good: no more looks */
+    }
     drain_output();
     recovered = (port_in(STATUS_PORT) & STATUS_OUTPUT_FULL) == 0;
     if (recovered) {
@@ -469,7 +477,12 @@ static bool recovery_attempt(void)
         recovered_at_ms = timer_uptime_ms() | 1;    /* 0 means "never" */
         recoveries++;
         recovery_waiting = false;
-        tries = recovery_tries + 1;
+        /* A recovery uses one of the episode's looks too: a controller
+         * that sticks again soon after (the same episode) has fewer left,
+         * so one that flaps ends stuck for good after PS2_RECOVERY_TRIES
+         * looks in all - not an endless cycle of up to 63 phantom bytes
+         * and two log lines each time (fresh review of K1072). */
+        tries = ++recovery_tries;
     } else {
         tries = ++recovery_tries;
         if (recovery_tries >= PS2_RECOVERY_TRIES) {

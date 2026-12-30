@@ -418,3 +418,48 @@ KTEST(ps2_stuck_controller_recovers_after_a_back_off_and_gives_up_bounded)
     KCHECK(answers);
     KCHECK(!ps2_test_stuck());
 }
+
+/* A controller that has gone quiet: status says nothing waits. */
+static uint8_t quiet_in(uint16_t port)
+{
+    return port == 0x64 ? 0x00 : 0x00;
+}
+
+/*
+ * A controller that FLAPS (fresh review of K1072): it recovers, then
+ * sticks again at once, over and over. Each recovery uses one of the
+ * episode's looks, so after at most five it stays off for good - not a
+ * cycle of phantom bytes and log lines without end.
+ */
+KTEST(ps2_flapping_controller_ends_stuck_for_good_after_bounded_recoveries)
+{
+    if (!ps2_port_exists(PS2_KEYBOARD))
+        return;                             /* no controller to pretend with */
+    void (*keyboard)(uint8_t) = ps2_handler(PS2_KEYBOARD);
+    ps2_set_handler(PS2_KEYBOARD, count_byte);
+    ps2_test_unstick();                     /* a fresh episode */
+    uint64_t before = ps2_recoveries();
+    unsigned cycles = 0;
+    bool given_up = false;
+    for (; cycles < 20 && !given_up; cycles++) {
+        if (!storm())                       /* sticks (again) */
+            break;
+        ps2_test_use_ports(quiet_in, stuck_out);
+        bool recovered = ps2_test_recover_now();
+        given_up = ps2_recovery_given_up();
+        if (!recovered && !given_up)
+            break;                          /* (unexpected: checked below) */
+    }
+    /* The last storm, after the looks are used up: no recovery left. */
+    bool final_stuck = storm();
+    bool final_given_up = ps2_recovery_given_up();
+    uint64_t recovered = ps2_recoveries() - before;
+    ps2_test_use_ports(NULL, NULL);
+    ps2_set_handler(PS2_KEYBOARD, keyboard);
+    ps2_test_unstick();
+    KCHECK(final_stuck);
+    KCHECK(final_given_up);
+    KCHECK(recovered <= 5);
+    KCHECK(cycles <= 6);
+    KCHECK(!ps2_test_stuck());
+}

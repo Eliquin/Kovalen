@@ -150,7 +150,10 @@
  *   - A row that kernel text was drawn into is MARKED. Before a
  *     program's text or erase touches a marked row, the row goes into
  *     the history as it is (flagged SB_LINE_KERNEL), so Shift+Page Up
- *     still shows the message; then the program's change is made.
+ *     still shows the message; then the program's change is made. The
+ *     rows above it go in first, in order, and rows kept this way are
+ *     not pushed again when they scroll off unless they changed
+ *     (row_touched: the history stays in order, without duplicates).
  *   - A program's ESC [ 3 J forgets the program's lines in the history,
  *     not the kernel's (scrollback_keep_flagged); the kernel's own ESC [
  *     3 J (the rescue console) forgets everything, as before.
@@ -237,9 +240,12 @@ struct decoder {
 static enum screen_text_source text_source = SCREEN_TEXT_KERNEL;
 static struct decoder parked_decoder = { .state = TEXT, .fresh = true };
 
-/* Rows kernel text was drawn into (bit r: grid row r), not yet kept. */
+/* Rows kernel text was drawn into (bit r: grid row r), not yet kept;
+ * and rows already in the history as they are now (kept early, below:
+ * not pushed again when they scroll off, unless they change first). */
 #define KERNEL_ROWS_MAX 512
 static uint64_t kernel_rows[KERNEL_ROWS_MAX / 64];
+static uint64_t kept_rows[KERNEL_ROWS_MAX / 64];
 
 /* The mouse pointer. */
 #define POINTER_W 11
@@ -386,31 +392,57 @@ static bool row_marked(uint64_t row)
     return row < KERNEL_ROWS_MAX && (kernel_rows[row / 64] >> (row % 64) & 1);
 }
 
-static void set_row_mark(uint64_t row, bool on)
+static void set_row_bit(uint64_t *bits, uint64_t row, bool on)
 {
     if (row >= KERNEL_ROWS_MAX)
         return;
     if (on)
-        kernel_rows[row / 64] |= 1ull << (row % 64);
+        bits[row / 64] |= 1ull << (row % 64);
     else
-        kernel_rows[row / 64] &= ~(1ull << (row % 64));
+        bits[row / 64] &= ~(1ull << (row % 64));
+}
+
+static void set_row_mark(uint64_t row, bool on)
+{
+    set_row_bit(kernel_rows, row, on);
+}
+
+static bool row_kept(uint64_t row)
+{
+    return row < KERNEL_ROWS_MAX && (kept_rows[row / 64] >> (row % 64) & 1);
 }
 
 static void remember_line(uint64_t row);
 
-/* A row is about to change: kernel text marks it; a program about to
+/*
+ * A row is about to change: kernel text marks it; a program about to
  * change a marked row keeps it in the history first (the top). Only
- * with the cells (the history is made from them). */
+ * with the cells (the history is made from them).
+ *
+ * In ORDER, once (fresh review of K1072): the history is oldest at the
+ * top, so the rows above the marked one - still on the screen, older on
+ * it - go in first, the window's top row first; every row so kept is
+ * flagged KEPT and is not pushed again when it scrolls off, unless it
+ * changes before (then what it showed afterwards goes in too, later, as
+ * a terminal would have scrolled it). Before, only the marked row went
+ * in at once: the rows above it landed after it, and the row itself,
+ * with the program's text, a second time.
+ */
 static void row_touched(uint64_t row, bool drawing)
 {
     if (grid == NULL)
         return;
-    if (text_source == SCREEN_TEXT_KERNEL) {
-        if (drawing)
-            set_row_mark(row, true);
-    } else if (row_marked(row)) {
-        remember_line(row);             /* (clears the mark) */
+    if (text_source == SCREEN_TEXT_PROGRAM && row_marked(row) && row >= win_top &&
+        row < win_bottom) {
+        for (uint64_t r = win_top; r <= row; r++) {
+            if (!row_kept(r))
+                remember_line(r);       /* (clears the mark) */
+            set_row_bit(kept_rows, r, true);
+        }
     }
+    set_row_bit(kept_rows, row, false);     /* it changes now */
+    if (text_source == SCREEN_TEXT_KERNEL && drawing)
+        set_row_mark(row, true);
 }
 
 /* Draw one character into text cell (col, row), in the current colours:
@@ -492,11 +524,13 @@ static struct sb_cell blank_cell(void)
  * message if it is marked; it is kept now, so the mark goes. */
 static void remember_line(uint64_t row)
 {
-    if (grid != NULL)
+    /* Kept already, unchanged since (row_touched): it is in the history. */
+    if (grid != NULL && !row_kept(row))
         scrollback_push_flags(&history, grid_at(win_left, row),
                               (uint32_t)(win_right - win_left), blank_cell(),
                               row_marked(row) ? SB_LINE_KERNEL : 0);
     set_row_mark(row, false);
+    set_row_bit(kept_rows, row, false);
 }
 
 /* Move the window's pixel rows [src, src + count) up to dst, in a picture
@@ -580,9 +614,12 @@ static void scroll(void)
                 (win_bottom - win_top - 1) * columns * sizeof *grid);
     /* ... and so do the kernel marks (bit r+1 to bit r); the new last
      * line has none. */
-    for (uint64_t r = win_top; r + 1 < win_bottom; r++)
+    for (uint64_t r = win_top; r + 1 < win_bottom; r++) {
         set_row_mark(r, row_marked(r + 1));
+        set_row_bit(kept_rows, r, row_kept(r + 1));
+    }
     set_row_mark(win_bottom - 1, false);
+    set_row_bit(kept_rows, win_bottom - 1, false);
     uint64_t first = win_top * CHAR_H;                     /* pixel rows */
     uint64_t count = (win_bottom - win_top - 1) * CHAR_H;
     if (can_lag()) {
@@ -925,7 +962,8 @@ static void clear_everything(void)
     if (grid != NULL)
         for (uint64_t i = 0; i < rows * columns; i++)
             grid[i] = sb_cell_make(' ', fg_color, bg_color);
-    memset(kernel_rows, 0, sizeof kernel_rows);     /* (callers kept them first) */
+    memset(kernel_rows, 0, sizeof kernel_rows);
+    memset(kept_rows, 0, sizeof kept_rows);     /* (callers kept them first) */
     if (had_pointer)
         pointer_draw();
 }
@@ -1542,6 +1580,7 @@ void screen_fuzz_forget(void)
     text_source = SCREEN_TEXT_KERNEL;
     parked_decoder = (struct decoder){ .state = TEXT, .fresh = true };
     memset(kernel_rows, 0, sizeof kernel_rows);
+    memset(kept_rows, 0, sizeof kept_rows);
     fg_color = default_fg = COLOR_GRAY;
     bg_color = default_bg = COLOR_BLUE;
     cursor_col = cursor_row = saved_col = saved_row = 0;
