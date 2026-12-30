@@ -219,6 +219,18 @@ struct outgoing {                       /* a message a program couldn't take yet
     uint32_t rights;                    /* ... passing on these rights     */
 };
 
+/* K193: where one of a program's windows was when it closed (windows.c,
+ * PLACES BACK). A window it opens later with the same title comes back
+ * there - Search out of the tray, a settings window opened again. */
+#define WINDOW_PLACES 4
+struct window_place {
+    bool            used;
+    char            title[WM_TITLE_MAX];
+    struct gfx_rect frame;              /* not maximized: its outer edge    */
+    bool            maximized;
+    uint64_t        when;               /* the oldest is replaced first     */
+};
+
 struct client {
     bool     used;
     int64_t  pid;
@@ -236,6 +248,7 @@ struct client {
                                            told (WM_EV_WINDOW_LIST_OVERFLOW) */
     bool     budget_told;               /* its window budget's refusal is in
                                            the log (once per program)      */
+    struct window_place places[WINDOW_PLACES];  /* K193, windows.c         */
 };
 
 /* Every connected program (main.c); unused slots have used = false. */
@@ -340,6 +353,17 @@ extern struct window *stack[MAX_WINDOWS];
 extern int stack_count;
 
 struct window *window_find(uint32_t id);
+/* K193, PLACES BACK (windows.c): keep where window w of program c is as
+ * it closes (`now`: for replacing the oldest); and the place for a new
+ * window `title` of c, `frame` its outer edge at the size asked: true
+ * with `frame` moved there (fitted into `work`) and `maximized` set if
+ * it closed maximized - then `frame` is the place to restore to, at the
+ * size it had. False: nothing kept for that title. */
+void window_place_keep(struct client *c, const struct window *w, uint64_t now);
+bool window_place_recall(const struct client *c, const char *title, struct gfx_rect work,
+                         struct gfx_rect *frame, bool *maximized);
+/* `desktop --selftest windows`: the places kept and given back. */
+int  windows_selftest(void);
 /* A new window (not yet shown): contents width x height. NULL if full. */
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
                           uint32_t flags, const char *icon);

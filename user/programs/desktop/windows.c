@@ -33,6 +33,19 @@
  * no other is sent; when the program catches up, the desktop checks
  * whether the size changed again meanwhile and sends one more. So a slow
  * program during a fast drag gets a few resizes, not hundreds.
+ *
+ * PLACES BACK (K193)
+ * A program's window that closes leaves its place behind in the
+ * program's connection (struct client, WINDOW_PLACES of them by title,
+ * the oldest replaced). A window the same program opens later with the
+ * same title comes back there instead of cascading: Search out of the
+ * tray (kui closes the hidden main window and opens it again), a
+ * settings window opened a second time - what Windows apps do by
+ * remembering their placement, done once here for all of them. It comes
+ * back at the size it asks for, moved into the work area if the screen
+ * got smaller; one that closed maximized comes back maximized, restoring
+ * to where and how big it was. The places end with the connection: a
+ * program started again cascades as before.
  */
 #include "desktop.h"
 
@@ -605,6 +618,8 @@ bool window_slot_free(const struct client *c)
     return used < (system_client(c) ? MAX_WINDOWS : MAX_WINDOWS - WINDOWS_RESERVED);
 }
 
+static struct gfx_rect fit_into(struct gfx_rect f, struct gfx_rect work);
+
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
                           uint32_t flags, const char *icon)
 {
@@ -658,7 +673,95 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
     if (f.y < 0) f.y = 0;
     w->frame = f;
     w->restore = f;
+    /* Where this program's window of this title last closed (K193) -
+     * not the file chooser's (placed over its program, main.c) nor a
+     * no-focus one's (the on-screen keyboard keeps its own place). */
+    struct gfx_rect kept = frame_around(w, 0, 0, width, height);
+    bool maximized = false;
+    if (c != NULL && !(w->flags & WM_FLAG_NO_FOCUS) && !portal_is_portal(c->pid) &&
+        window_place_recall(c, w->title, work_area(), &kept, &maximized)) {
+        if (maximized && has_maximize(w)) {
+            w->maximized = true;
+            w->restore = kept;
+            w->frame = work_area();
+        } else {
+            if (maximized) {                /* not resizable now: the size asked */
+                struct gfx_rect asked = frame_around(w, kept.x, kept.y, width, height);
+                kept = fit_into(asked, work_area());
+            }
+            w->frame = kept;
+            w->restore = kept;
+        }
+    }
     return w;
+}
+
+/* ---------------------------------------------------- places back -- */
+
+/* Fit f into `work`: moved so that all of it shows; resized only where
+ * it is bigger than the work area. */
+static struct gfx_rect fit_into(struct gfx_rect f, struct gfx_rect work)
+{
+    if (f.w > work.w) f.w = work.w;
+    if (f.h > work.h) f.h = work.h;
+    if (f.x + f.w > work.x + work.w) f.x = work.x + work.w - f.w;
+    if (f.y + f.h > work.y + work.h) f.y = work.y + work.h - f.h;
+    if (f.x < work.x) f.x = work.x;
+    if (f.y < work.y) f.y = work.y;
+    return f;
+}
+
+void window_place_keep(struct client *c, const struct window *w, uint64_t now)
+{
+    if (c == NULL || w == NULL || w->docked || w->title[0] == '\0')
+        return;
+    /* Its own frame, or the one maximize, a snap or the whole screen
+     * goes back to. */
+    struct gfx_rect f = w->fullscreen ? w->fs_restore : w->frame;
+    if (w->maximized || w->snapped)
+        f = w->restore;
+    if (f.w <= 0 || f.h <= 0)
+        return;
+    struct window_place *slot = NULL;
+    for (int i = 0; i < WINDOW_PLACES && slot == NULL; i++)
+        if (c->places[i].used && strcmp(c->places[i].title, w->title) == 0)
+            slot = &c->places[i];
+    for (int i = 0; i < WINDOW_PLACES && slot == NULL; i++)
+        if (!c->places[i].used)
+            slot = &c->places[i];
+    if (slot == NULL) {                     /* all taken: the oldest goes */
+        slot = &c->places[0];
+        for (int i = 1; i < WINDOW_PLACES; i++)
+            if (c->places[i].when < slot->when)
+                slot = &c->places[i];
+    }
+    slot->used = true;
+    strlcpy(slot->title, w->title, sizeof slot->title);
+    slot->frame = f;
+    slot->maximized = w->maximized;
+    slot->when = now;
+}
+
+bool window_place_recall(const struct client *c, const char *title, struct gfx_rect work,
+                         struct gfx_rect *frame, bool *maximized)
+{
+    if (c == NULL || title == NULL || frame == NULL || maximized == NULL || work.w <= 0 ||
+        work.h <= 0)
+        return false;
+    for (int i = 0; i < WINDOW_PLACES; i++) {
+        const struct window_place *p = &c->places[i];
+        if (!p->used || strcmp(p->title, title) != 0)
+            continue;
+        /* Maximized: the place and size it restores to; else its place
+         * at the size asked now. */
+        struct gfx_rect f = p->maximized ? p->frame : *frame;
+        f.x = p->frame.x;
+        f.y = p->frame.y;
+        *frame = fit_into(f, work);
+        *maximized = p->maximized;
+        return true;
+    }
+    return false;
 }
 
 int window_show_new(struct window *w, uint32_t request)
@@ -700,6 +803,7 @@ void window_destroy(struct window *w)
         for (int i = at; i + 1 < stack_count; i++)
             stack[i] = stack[i + 1];
         stack_count--;
+        window_place_keep(w->client, w, desktop.now);  /* it was shown (K193) */
     }
     vkeys_window_gone(w);                   /* the dock given back, keys let go */
     if (w->client == NULL) {
@@ -1780,4 +1884,123 @@ bool windows_pointer(const struct input_event *e)
         break;
     }
     return true;
+}
+
+/* ------------------------------------------------------------ selftest -- */
+
+#define CHECK SELFTEST_CHECK
+
+static struct window test_window(const char *title, struct gfx_rect frame)
+{
+    struct window w;
+    memset(&w, 0, sizeof w);
+    strlcpy(w.title, title, sizeof w.title);
+    w.frame = w.restore = frame;
+    return w;
+}
+
+static bool same(struct gfx_rect a, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    return a.x == x && a.y == y && a.w == width && a.h == height;
+}
+
+/*
+ * `desktop --selftest windows` (K193): what PLACES BACK keeps and gives
+ * back, without a screen - by title, at the size asked now, fitted into
+ * a smaller work area, maximized / snapped / full-screen windows by the
+ * frame they restore to, a docked one not at all, the oldest of
+ * WINDOW_PLACES replaced, and another title or program not matched.
+ */
+int windows_selftest(void)
+{
+    struct client c, other;
+    memset(&c, 0, sizeof c);
+    memset(&other, 0, sizeof other);
+    struct gfx_rect work = gfx_rect_make(0, 40, 1280, 760);
+    struct gfx_rect f;
+    bool max = true;
+
+    f = gfx_rect_make(0, 0, 500, 350);
+    CHECK(!window_place_recall(&c, "Search", work, &f, &max), "nothing kept yet");
+
+    /* Closed where it was: back there, at the size it asks for now. */
+    struct window w = test_window("Search", gfx_rect_make(100, 120, 400, 300));
+    window_place_keep(&c, &w, 1);
+    f = gfx_rect_make(0, 0, 500, 350);
+    CHECK(window_place_recall(&c, "Search", work, &f, &max) && !max &&
+          same(f, 100, 120, 500, 350), "back where it was: %d,%d %dx%d", f.x, f.y, f.w, f.h);
+    f = gfx_rect_make(0, 0, 500, 350);
+    CHECK(!window_place_recall(&c, "Search settings", work, &f, &max), "another title");
+    CHECK(!window_place_recall(&other, "Search", work, &f, &max), "another program");
+
+    /* The screen got smaller: moved in so that all of it shows. */
+    w = test_window("Search", gfx_rect_make(1000, 600, 400, 300));
+    window_place_keep(&c, &w, 2);
+    f = gfx_rect_make(0, 0, 400, 300);
+    struct gfx_rect small = gfx_rect_make(0, 30, 800, 570);
+    CHECK(window_place_recall(&c, "Search", small, &f, &max) && same(f, 400, 300, 400, 300),
+          "fitted into a smaller screen: %d,%d %dx%d", f.x, f.y, f.w, f.h);
+    f = gfx_rect_make(0, 0, 900, 700);
+    CHECK(window_place_recall(&c, "Search", small, &f, &max) && same(f, 0, 30, 800, 570),
+          "bigger than the screen: its size: %d,%d %dx%d", f.x, f.y, f.w, f.h);
+    w = test_window("Search", gfx_rect_make(-300, -50, 400, 300));
+    window_place_keep(&c, &w, 3);
+    f = gfx_rect_make(0, 0, 400, 300);
+    CHECK(window_place_recall(&c, "Search", work, &f, &max) && same(f, 0, 40, 400, 300),
+          "off the top left: moved in: %d,%d", f.x, f.y);
+
+    /* Maximized: comes back maximized, restoring to where it was. */
+    w = test_window("Search", work);
+    w.restore = gfx_rect_make(50, 60, 640, 480);
+    w.maximized = true;
+    window_place_keep(&c, &w, 4);
+    f = gfx_rect_make(0, 0, 1280, 760);
+    CHECK(window_place_recall(&c, "Search", work, &f, &max) && max && same(f, 50, 60, 640, 480),
+          "maximized, restoring to its frame: %d,%d %dx%d", f.x, f.y, f.w, f.h);
+
+    /* Snapped or full screen: the frame it goes back to, not maximized. */
+    w = test_window("Search", gfx_rect_make(0, 40, 640, 760));
+    w.restore = gfx_rect_make(70, 80, 300, 200);
+    w.snapped = true;
+    window_place_keep(&c, &w, 5);
+    f = gfx_rect_make(0, 0, 300, 200);
+    CHECK(window_place_recall(&c, "Search", work, &f, &max) && !max && same(f, 70, 80, 300, 200),
+          "snapped: its frame from before: %d,%d", f.x, f.y);
+    w = test_window("Search", gfx_rect_make(0, 0, 1280, 800));
+    w.fs_restore = gfx_rect_make(90, 100, 300, 200);
+    w.fullscreen = true;
+    window_place_keep(&c, &w, 6);
+    f = gfx_rect_make(0, 0, 300, 200);
+    CHECK(window_place_recall(&c, "Search", work, &f, &max) && !max && same(f, 90, 100, 300, 200),
+          "full screen: its frame from before: %d,%d", f.x, f.y);
+
+    /* Docked (the keyboard's strip) and untitled: nothing kept. */
+    w = test_window("Keyboard", gfx_rect_make(0, 600, 1280, 200));
+    w.docked = true;
+    window_place_keep(&c, &w, 7);
+    CHECK(!window_place_recall(&c, "Keyboard", work, &f, &max), "a docked window is not kept");
+
+    /* One entry per title; with all taken, the oldest goes. */
+    char title[WM_TITLE_MAX];
+    for (int i = 0; i < WINDOW_PLACES; i++) {
+        snprintf(title, sizeof title, "window %d", i);
+        w = test_window(title, gfx_rect_make(10 * i, 50 + i, 200, 100));
+        window_place_keep(&other, &w, 10 + (uint64_t)i);
+    }
+    w = test_window("window 0", gfx_rect_make(33, 44, 200, 100));
+    window_place_keep(&other, &w, 20);          /* the same title: updated */
+    w = test_window("window new", gfx_rect_make(55, 66, 200, 100));
+    window_place_keep(&other, &w, 21);          /* replaces "window 1" */
+    f = gfx_rect_make(0, 0, 200, 100);
+    CHECK(window_place_recall(&other, "window 0", work, &f, &max) && same(f, 33, 44, 200, 100),
+          "a title kept again is updated, not added: %d,%d", f.x, f.y);
+    CHECK(!window_place_recall(&other, "window 1", work, &f, &max), "the oldest went");
+    f = gfx_rect_make(0, 0, 200, 100);
+    CHECK(window_place_recall(&other, "window new", work, &f, &max) && same(f, 55, 66, 200, 100) &&
+          window_place_recall(&other, "window 3", work, &f, &max),
+          "the new one and the rest are there");
+
+    int failures = selftest_failures();
+    printf("desktop selftest windows: %s\n", failures == 0 ? "passed" : "FAILED");
+    return failures == 0 ? 0 : 1;
 }

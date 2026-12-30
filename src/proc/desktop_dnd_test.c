@@ -210,6 +210,20 @@ KTEST(desktop_copies_run_four_at_once_and_the_rest_wait)
     KCHECK(!folder_has_prefix("/tmp", "desktop-selftest-"));
 }
 
+/*
+ * K193: a program's window that closes and opens again (Search out of
+ * the tray) comes back where it was - `desktop --selftest windows`: by
+ * title, at the size asked, fitted into a smaller screen, maximized ones
+ * maximized, the oldest of a program's kept places replaced.
+ */
+KTEST(desktop_brings_a_window_back_where_it_closed)
+{
+    const char *argv[] = { "desktop", "--selftest", "windows" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+}
+
 /* ------------------------------------------------- the pointer and keys -- */
 
 static uint32_t held;                   /* the buttons held now */

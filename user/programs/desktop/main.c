@@ -1519,6 +1519,10 @@ int main(int argc, char **argv)
                     return 2;
                 }
             return dialogs_selftest();
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc == 3 &&
+                   strcmp(argv[2], "windows") == 0) {
+            /* Where closed windows come back (K193), without a screen. */
+            return windows_selftest();
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
@@ -1536,7 +1540,7 @@ int main(int argc, char **argv)
             return startup_apps_run(false, measure);
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
-                   "       desktop --selftest [trash-rename | places | jobs]\n"
+                   "       desktop --selftest [trash-rename | places | jobs | windows]\n"
                    "       desktop --selftest dialogs [--golden-out DIR]\n"
                    "       desktop --selftest shell [--golden-out DIR]\n"
                    "                         the desktop's dialogs and their pictures\n"
