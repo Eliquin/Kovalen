@@ -48,6 +48,10 @@ void system_prefs_read(struct settings *s, struct system_prefs *p)
     p->verify_copies = s != NULL && settings_get_bool(s, "files", "verify_copies", false);
     p->trash_auto_delete = pick(s, "files", "trash_auto_delete", system_trash_age_names,
                                 SYSTEM_TRASH_AGE_COUNT, SYSTEM_TRASH_NEVER);
+    p->trash_when_low = pick(s, "files", "trash_when_low", system_trash_low_names,
+                             SYSTEM_TRASH_LOW_COUNT, SYSTEM_TRASH_LOW_NEVER);
+    p->trash_max_size = pick(s, "files", "trash_max_size", system_trash_max_names,
+                             SYSTEM_TRASH_MAX_COUNT, SYSTEM_TRASH_MAX_NONE);
     p->clip_history = s != NULL && settings_get_bool(s, "clipboard", "history", false);
     int64_t size = settings_get_int(s, "clipboard", "history_size",
                                     SYSTEM_CLIP_HISTORY_DEFAULT);
@@ -179,6 +183,7 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
         p->date_format > SYSTEM_DATE_YMD || p->temperature > SYSTEM_TEMP_FAHRENHEIT ||
         p->agent_requests > SYSTEM_AGENTS_NEVER || p->name_clash > SYSTEM_CLASH_RENAME ||
         p->trash_auto_delete >= SYSTEM_TRASH_AGE_COUNT ||
+        p->trash_when_low >= SYSTEM_TRASH_LOW_COUNT || p->trash_max_size >= SYSTEM_TRASH_MAX_COUNT ||
         !system_clip_history_size_ok(p->clip_history_size))
         return -EINVAL;
     char name[SYSTEM_NAME_MAX + 1];
@@ -208,6 +213,10 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
     PUT(settings_set_bool(s, "files", "verify_copies", p->verify_copies));
     PUT(settings_set_string(s, "files", "trash_auto_delete",
                             system_trash_age_names[p->trash_auto_delete]));
+    PUT(settings_set_string(s, "files", "trash_when_low",
+                            system_trash_low_names[p->trash_when_low]));
+    PUT(settings_set_string(s, "files", "trash_max_size",
+                            system_trash_max_names[p->trash_max_size]));
     PUT(settings_set_bool(s, "clipboard", "history", p->clip_history));
     PUT(settings_set_int(s, "clipboard", "history_size", p->clip_history_size));
     PUT(settings_set_bool(s, "clipboard", "clear_at_logout", p->clip_clear_at_logout));
@@ -259,4 +268,14 @@ uint32_t system_trash_age_load(void)
     system_prefs_read(s, &p);           /* NULL reads as the defaults */
     settings_close(s);
     return system_trash_age_seconds[p.trash_auto_delete];
+}
+
+void system_trash_limits_load(uint32_t *low_percent, uint64_t *max_bytes)
+{
+    struct system_prefs p;
+    struct settings *s = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_prefs_read(s, &p);           /* NULL reads as the defaults */
+    settings_close(s);
+    *low_percent = system_trash_low_percent[p.trash_when_low];
+    *max_bytes = system_trash_max_bytes[p.trash_max_size];
 }

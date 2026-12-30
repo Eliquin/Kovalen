@@ -20,6 +20,14 @@
  * every 5 minutes it makes one journaled Empty-Trash job of what is older,
  * so a power cut midway resumes, and Transfers shows it like any job.
  *
+ * WHEN THE DISK IS LOW, AND A SIZE LIMIT (K895; [files] trash_when_low,
+ * trash_max_size). As Windows' Storage Sense and the Recycle Bin's
+ * maximum size: when the Trash's disk has less free space than 5, 10 or
+ * 20 per cent of it, or the Trash holds more than 1, 5, 10 or 50 GB, the
+ * items moved there longest ago are deleted for good until it is back
+ * (transferk, at the same looks; one journaled job, each item logged).
+ * Only items whose date in the Trash is known. Both off by default.
+ *
  * EMPTY TRASH. After the person's yes in a dialog that says how many
  * items and how much space, the items go to transferk as Empty-Trash jobs
  * (the Trash has one writer, transferk: docs/TRANSFERS.md 14). Connecting
@@ -29,13 +37,14 @@
  *
  * THE PERSON'S ALONE (person_only). An agent can read every number in
  * the meaning tree but neither empty the Trash nor change how long it
- * keeps things - both delete files for good (docs/AI.md 3.1).
+ * keeps things, when the disk is low or how big it may grow - each
+ * deletes files for good (docs/AI.md 3.1).
  */
 #include "settingsapp.h"
 #include "fileops/fileops.h"
 #include "transfer/client.h"
 
-enum { ID_OPEN = 1, ID_AGE, ID_EMPTY, ID_EMPTY_YES, ID_CANCEL };
+enum { ID_OPEN = 1, ID_AGE, ID_EMPTY, ID_EMPTY_YES, ID_CANCEL, ID_LOW, ID_MAX };
 
 #define REFRESH_MS        5000
 #define WALK_STEP         128           /* entries per step                 */
@@ -413,10 +422,32 @@ static void view(kui_ui *ui)
                  ages[p.trash_auto_delete]);
     part_choices(ui, "Delete items in the Trash after", detail, ID_AGE, ages,
                  SYSTEM_TRASH_AGE_COUNT, p.trash_auto_delete, true);
+    part_line(ui);
+    static const char *const lows[SYSTEM_TRASH_LOW_COUNT] = { "Never", "5 %", "10 %", "20 %" };
+    if (p.trash_when_low == SYSTEM_TRASH_LOW_NEVER)
+        snprintf(detail, sizeof detail, "The Trash is never emptied because the disk is full");
+    else
+        snprintf(detail, sizeof detail, "When the disk has less than %u %% free, the oldest "
+                 "items in the Trash are deleted for good until it has that much again",
+                 system_trash_low_percent[p.trash_when_low]);
+    part_choices(ui, "Empty when free space is under", detail, ID_LOW, lows,
+                 SYSTEM_TRASH_LOW_COUNT, p.trash_when_low, true);
+    part_line(ui);
+    static const char *const sizes[SYSTEM_TRASH_MAX_COUNT] = {
+        "No limit", "1 GB", "5 GB", "10 GB", "50 GB"
+    };
+    if (p.trash_max_size == SYSTEM_TRASH_MAX_NONE)
+        snprintf(detail, sizeof detail, "The Trash may grow as big as the disk allows");
+    else
+        snprintf(detail, sizeof detail, "Past %s, the oldest items in the Trash are deleted for "
+                 "good until it is under again", sizes[p.trash_max_size]);
+    part_choices(ui, "Keep the Trash under", detail, ID_MAX, sizes, SYSTEM_TRASH_MAX_COUNT,
+                 p.trash_max_size, true);
     part_close(ui);
-    part_note(ui, "The age counts from when each item was moved to the Trash. Items moved there "
-                  "while the clock wasn't known, or by another system, are never deleted by "
-                  "themselves.");
+    part_note(ui, "The age counts from when each item was moved to the Trash; the oldest go "
+                  "first. Items moved there while the clock wasn't known, or by another system, "
+                  "are never deleted by themselves. The Transfers window shows each deletion, "
+                  "and the log names every item.");
 
     if (empty.asking)
         view_dialog(ui);
@@ -436,6 +467,26 @@ static void update(int id, int value, const struct kui_msg *m)
             app_system_prefs(&p);
             if (p.trash_auto_delete != value) {
                 p.trash_auto_delete = (uint8_t)value;
+                app_save_system(&p);
+            }
+        }
+        break;
+    case ID_LOW:
+        if (value >= 0 && value < SYSTEM_TRASH_LOW_COUNT) {
+            struct system_prefs p;
+            app_system_prefs(&p);
+            if (p.trash_when_low != value) {
+                p.trash_when_low = (uint8_t)value;
+                app_save_system(&p);
+            }
+        }
+        break;
+    case ID_MAX:
+        if (value >= 0 && value < SYSTEM_TRASH_MAX_COUNT) {
+            struct system_prefs p;
+            app_system_prefs(&p);
+            if (p.trash_max_size != value) {
+                p.trash_max_size = (uint8_t)value;
                 app_save_system(&p);
             }
         }
@@ -473,6 +524,8 @@ const struct page page_trash = {
     .aliases = "trash|bin|recycle-bin|recyclebin",
     .keywords = "Space used|Trash size=Space used|Items|Open Trash|Auto-delete|"
                 "Delete items in the Trash after|Storage sense=Auto-delete|"
+                "Empty when free space is under|Low disk space=Empty when free space is under|"
+                "Keep the Trash under|Trash size limit=Keep the Trash under|"
                 "Recycle bin=Empty Trash|Empty Trash|Delete for good=Empty Trash",
     .icon = ICON_TRASH,
     .enter = enter,

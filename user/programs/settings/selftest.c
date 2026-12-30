@@ -463,6 +463,10 @@ static void test_system_prefs(void)
     p.verify_copies = true;
     CHECK(p.trash_auto_delete == SYSTEM_TRASH_NEVER);   /* off unless chosen */
     p.trash_auto_delete = SYSTEM_TRASH_7D;
+    /* K895: off unless chosen, like the age */
+    CHECK(p.trash_when_low == SYSTEM_TRASH_LOW_NEVER && p.trash_max_size == SYSTEM_TRASH_MAX_NONE);
+    p.trash_when_low = SYSTEM_TRASH_LOW_10;
+    p.trash_max_size = SYSTEM_TRASH_MAX_5G;
     CHECK(!p.clip_history && p.clip_history_size == 25 && p.clip_clear_at_logout);
     p.clip_history = true;
     p.clip_history_size = 100;
@@ -475,6 +479,10 @@ static void test_system_prefs(void)
     CHECK(strcmp(settings_get_string(st, "files", "name_clash", ""), "rename") == 0);
     CHECK(settings_get_bool(st, "files", "verify_copies", false));
     CHECK(strcmp(settings_get_string(st, "files", "trash_auto_delete", ""), "7d") == 0);
+    CHECK(strcmp(settings_get_string(st, "files", "trash_when_low", ""), "10") == 0);
+    CHECK(strcmp(settings_get_string(st, "files", "trash_max_size", ""), "5gb") == 0);
+    CHECK(system_trash_low_percent[SYSTEM_TRASH_LOW_10] == 10 &&
+          system_trash_max_bytes[SYSTEM_TRASH_MAX_5G] == 5ull << 30);
     CHECK(settings_get_bool(st, "clipboard", "history", false));
     CHECK_EQ(settings_get_int(st, "clipboard", "history_size", 0), 100);
     CHECK(!settings_get_bool(st, "clipboard", "clear_at_logout", true));
@@ -485,16 +493,20 @@ static void test_system_prefs(void)
     CHECK(odd != NULL);
     if (odd != NULL) {
         settings_set_string(odd, "files", "trash_auto_delete", "2h");
+        settings_set_string(odd, "files", "trash_when_low", "50");
+        settings_set_string(odd, "files", "trash_max_size", "1tb");
         settings_set_int(odd, "clipboard", "history_size", 1000000);
         struct system_prefs o;
         system_prefs_read(odd, &o);
         CHECK(o.trash_auto_delete == SYSTEM_TRASH_NEVER && o.clip_history_size == 25);
+        CHECK(o.trash_when_low == SYSTEM_TRASH_LOW_NEVER &&
+              o.trash_max_size == SYSTEM_TRASH_MAX_NONE);
         settings_close(odd);
     }
 
     /* each bad field refused, and nothing of it written */
-    struct system_prefs bad[11];
-    for (int i = 0; i < 11; i++)
+    struct system_prefs bad[13];
+    for (int i = 0; i < 13; i++)
         bad[i] = d;
     bad[0].theme = 3;
     bad[1].light_from = 24;
@@ -507,7 +519,9 @@ static void test_system_prefs(void)
     bad[8].name_clash = 2;
     bad[9].trash_auto_delete = SYSTEM_TRASH_AGE_COUNT;
     bad[10].clip_history_size = 26;
-    for (int i = 0; i < 11; i++) {
+    bad[11].trash_when_low = SYSTEM_TRASH_LOW_COUNT;
+    bad[12].trash_max_size = SYSTEM_TRASH_MAX_COUNT;
+    for (int i = 0; i < 13; i++) {
         CHECK_EQ(system_prefs_write(st, &bad[i]), -EINVAL);
         system_prefs_read(st, &back);
         CHECK(memcmp(&p, &back, sizeof p) == 0);
@@ -1025,6 +1039,8 @@ static void test_anchors(void)
         { "apps/defaults", "Reset to Kovalen's apps", -EACCES },
         { "storage/trash", "Delete items in the Trash after", -EACCES },
         { "storage/trash", "Empty Trash", -EACCES },
+        { "storage/trash", "Empty when free space is under", -EACCES },
+        { "storage/trash", "Keep the Trash under", -EACCES },
         { "clipboard", "Clipboard history", -EACCES },
         { "clipboard", "Clear the clipboard", -EACCES },
         { "about", "Kovalen name", -EACCES },
@@ -1671,6 +1687,22 @@ static void test_trash(void)
     trash_walk();
     trash_page_state(&items, &files, &bytes, &busy);
     CHECK(!busy && items == 2 && files == 3 && bytes == 12);
+    /* The page as drawn (K895: the low-space and size rows under the age,
+     * all three off), its pixels hashed; --golden-out saves it. */
+    {
+        kui_app *a = NULL;
+        struct gfx_surface pic;
+        CHECK_EQ(gfx_surface_alloc(&pic, 900, 900), 0);
+        int r = settings_headless_start("storage/trash", 900, 900, &a);
+        CHECK_EQ(r, 0);
+        if (r == 0 && settings_headless_settle(a, 900, 900, 6) == 0) {
+            kui_paint(kui_app_ui(a), &pic, true);
+            CHECK(golden_check("settings", "trash", &pic, 0xbd9f2c0cf5454b4full) == 0);
+        }
+        if (a != NULL)
+            settings_headless_end(a);
+        gfx_surface_free(&pic);
+    }
 
     /* Empty Trash: nothing before the yes; Cancel closes */
     page_trash.update(3, 0, NULL);                      /* ID_EMPTY      */
