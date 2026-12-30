@@ -135,6 +135,29 @@
  * `\f` (the shell's `clear`) and screen_reset keep what was on the
  * window: its lines go into the history first, the way a terminal keeps
  * a cleared screen in its scrollback. ESC [ 3 J forgets the history.
+ *
+ * KERNEL MESSAGES SURVIVE (K1072). Kernel messages and programs' output
+ * share this one screen, and a program's escape sequences used to be able
+ * to wipe the kernel's lines - ESC [ 2 J, an erase of the line, the
+ * cursor moved up and text written over them - or, by leaving a sequence
+ * half-written (ESC [), to eat the start of the next kernel line: its
+ * text completed the program's sequence ("K" erased the line). Now:
+ *   - Each source has its own decoder: what the kernel prints and what a
+ *     program writes (screen_text_source; the console sets it around a
+ *     program's SYS_CONSOLE_WRITE, lib/kprintf.c) are parsed apart - a
+ *     sequence, a UTF-8 character and the colours of one never run into
+ *     the other's.
+ *   - A row that kernel text was drawn into is MARKED. Before a
+ *     program's text or erase touches a marked row, the row goes into
+ *     the history as it is (flagged SB_LINE_KERNEL), so Shift+Page Up
+ *     still shows the message; then the program's change is made.
+ *   - A program's ESC [ 3 J forgets the program's lines in the history,
+ *     not the kernel's (scrollback_keep_flagged); the kernel's own ESC [
+ *     3 J (the rescue console) forgets everything, as before.
+ * The scrollback is a ring of SCROLLBACK_LINES: the record that keeps
+ * every message is the kernel log (`log`, lib/klog.c), not the screen.
+ * Rows past KERNEL_ROWS_MAX (a screen over 9216 pixels high) are not
+ * marked. Before the scrollback's memory is there, nothing can be kept.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -198,6 +221,25 @@ static uint32_t csi_params[CSI_MAX_PARAMS];
 static unsigned csi_count;              /* parameters started so far     */
 static uint32_t utf8_codepoint;
 static unsigned utf8_remaining;         /* continuation bytes still due  */
+
+/* KERNEL MESSAGES SURVIVE (the top): whose text is being drawn, and the
+ * decoder (with its colours) of the source that is NOT drawing now. The
+ * drawing source's decoder is the variables above (and fg/bg_color). */
+struct decoder {
+    enum parse_state state;
+    uint32_t params[CSI_MAX_PARAMS];
+    unsigned count;
+    uint32_t codepoint;
+    unsigned remaining;
+    uint32_t fg, bg;
+    bool     fresh;                     /* never used: default colours   */
+};
+static enum screen_text_source text_source = SCREEN_TEXT_KERNEL;
+static struct decoder parked_decoder = { .state = TEXT, .fresh = true };
+
+/* Rows kernel text was drawn into (bit r: grid row r), not yet kept. */
+#define KERNEL_ROWS_MAX 512
+static uint64_t kernel_rows[KERNEL_ROWS_MAX / 64];
 
 /* The mouse pointer. */
 #define POINTER_W 11
@@ -338,10 +380,44 @@ static bool defer_row(uint64_t row)
     return true;
 }
 
+/* KERNEL MESSAGES SURVIVE: the marks of the rows kernel text is in. */
+static bool row_marked(uint64_t row)
+{
+    return row < KERNEL_ROWS_MAX && (kernel_rows[row / 64] >> (row % 64) & 1);
+}
+
+static void set_row_mark(uint64_t row, bool on)
+{
+    if (row >= KERNEL_ROWS_MAX)
+        return;
+    if (on)
+        kernel_rows[row / 64] |= 1ull << (row % 64);
+    else
+        kernel_rows[row / 64] &= ~(1ull << (row % 64));
+}
+
+static void remember_line(uint64_t row);
+
+/* A row is about to change: kernel text marks it; a program about to
+ * change a marked row keeps it in the history first (the top). Only
+ * with the cells (the history is made from them). */
+static void row_touched(uint64_t row, bool drawing)
+{
+    if (grid == NULL)
+        return;
+    if (text_source == SCREEN_TEXT_KERNEL) {
+        if (drawing)
+            set_row_mark(row, true);
+    } else if (row_marked(row)) {
+        remember_line(row);             /* (clears the mark) */
+    }
+}
+
 /* Draw one character into text cell (col, row), in the current colours:
  * on the screen, in the back buffer, and in the grid. */
 static void draw_char(uint32_t c, uint64_t col, uint64_t row)
 {
+    row_touched(row, true);
     struct sb_cell *cell = grid_at(col, row);
     if (cell != NULL)
         *cell = sb_cell_make(c, fg_color, bg_color);
@@ -357,6 +433,7 @@ static void clear_cells(uint64_t row, uint64_t from, uint64_t to)
 {
     if (from >= to)
         return;
+    row_touched(row, false);
     struct sb_cell *cell = grid_at(from, row);
     if (cell != NULL)
         for (uint64_t i = 0; i < to - from; i++)
@@ -411,12 +488,15 @@ static struct sb_cell blank_cell(void)
     return sb_cell_make(' ', default_fg, default_bg);
 }
 
-/* Keep the window's line `row` in the history. */
+/* Keep the window's line `row` in the history - flagged as a kernel
+ * message if it is marked; it is kept now, so the mark goes. */
 static void remember_line(uint64_t row)
 {
     if (grid != NULL)
-        scrollback_push(&history, grid_at(win_left, row), (uint32_t)(win_right - win_left),
-                        blank_cell());
+        scrollback_push_flags(&history, grid_at(win_left, row),
+                              (uint32_t)(win_right - win_left), blank_cell(),
+                              row_marked(row) ? SB_LINE_KERNEL : 0);
+    set_row_mark(row, false);
 }
 
 /* Move the window's pixel rows [src, src + count) up to dst, in a picture
@@ -498,6 +578,11 @@ static void scroll(void)
     if (grid != NULL)                       /* the cells move up with the pixels */
         memmove(grid_at(0, win_top), grid_at(0, win_top + 1),
                 (win_bottom - win_top - 1) * columns * sizeof *grid);
+    /* ... and so do the kernel marks (bit r+1 to bit r); the new last
+     * line has none. */
+    for (uint64_t r = win_top; r + 1 < win_bottom; r++)
+        set_row_mark(r, row_marked(r + 1));
+    set_row_mark(win_bottom - 1, false);
     uint64_t first = win_top * CHAR_H;                     /* pixel rows */
     uint64_t count = (win_bottom - win_top - 1) * CHAR_H;
     if (can_lag()) {
@@ -840,6 +925,7 @@ static void clear_everything(void)
     if (grid != NULL)
         for (uint64_t i = 0; i < rows * columns; i++)
             grid[i] = sb_cell_make(' ', fg_color, bg_color);
+    memset(kernel_rows, 0, sizeof kernel_rows);     /* (callers kept them first) */
     if (had_pointer)
         pointer_draw();
 }
@@ -919,6 +1005,7 @@ void screen_reset(void)
     utf8_remaining = 0;
     fg_color = default_fg;
     bg_color = default_bg;
+    parked_decoder = (struct decoder){ .state = TEXT, .fresh = true };
     clear_everything();
     cursor_col = 0;
     cursor_row = 0;
@@ -1225,8 +1312,14 @@ static void run_csi(char final)
         } else if (mode == 2 || mode == 3) {
             for (uint64_t r = win_top; r < win_bottom; r++)
                 clear_cells(r, win_left, win_right);
-            if (mode == 3)
-                scrollback_clear(&history);     /* as xterm: forget it too */
+            /* As xterm: forget the history too - but a program forgets
+             * only its own lines, never the kernel's (the top, KERNEL
+             * MESSAGES SURVIVE; the loop above has just kept the ones
+             * on the screen). */
+            if (mode == 3 && text_source == SCREEN_TEXT_PROGRAM)
+                scrollback_keep_flagged(&history, SB_LINE_KERNEL);
+            else if (mode == 3)
+                scrollback_clear(&history);
         }
         break;
     }
@@ -1368,6 +1461,38 @@ void screen_set_quiet(bool on)
     quiet = on;
 }
 
+/* KERNEL MESSAGES SURVIVE (the top): swap the decoders. */
+void screen_text_source(enum screen_text_source source)
+{
+    if (source != SCREEN_TEXT_KERNEL && source != SCREEN_TEXT_PROGRAM)
+        source = SCREEN_TEXT_KERNEL;    /* (internal callers only: fail safe) */
+    if (source == text_source)
+        return;
+    struct decoder drawing = {
+        .state = parse_state, .count = csi_count, .codepoint = utf8_codepoint,
+        .remaining = utf8_remaining, .fg = fg_color, .bg = bg_color, .fresh = false,
+    };
+    memcpy(drawing.params, csi_params, sizeof csi_params);
+    struct decoder next = parked_decoder;
+    parked_decoder = drawing;
+    text_source = source;
+    if (next.fresh) {
+        next = (struct decoder){ .state = TEXT, .fg = default_fg, .bg = default_bg };
+    }
+    parse_state = next.state;
+    csi_count = next.count;
+    memcpy(csi_params, next.params, sizeof csi_params);
+    utf8_codepoint = next.codepoint;
+    utf8_remaining = next.remaining;
+    fg_color = next.fg;
+    bg_color = next.bg;
+}
+
+enum screen_text_source screen_text_source_now(void)
+{
+    return text_source;
+}
+
 void screen_putc(char c)
 {
     if (fb == NULL || quiet)
@@ -1414,6 +1539,9 @@ void screen_fuzz_forget(void)
     parse_state = TEXT;
     csi_count = 0;
     utf8_remaining = 0;
+    text_source = SCREEN_TEXT_KERNEL;
+    parked_decoder = (struct decoder){ .state = TEXT, .fresh = true };
+    memset(kernel_rows, 0, sizeof kernel_rows);
     fg_color = default_fg = COLOR_GRAY;
     bg_color = default_bg = COLOR_BLUE;
     cursor_col = cursor_row = saved_col = saved_row = 0;

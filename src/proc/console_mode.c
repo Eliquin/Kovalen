@@ -223,7 +223,7 @@ static void show(struct console_state *s, const char *text, size_t length)
     if (s->terminal != NULL)
         terminal_write(s->terminal, text, length, true);
     else
-        console_write(text, length);
+        console_write_program(text, length);    /* the program's echo (K1072) */
 }
 
 /* How byte c is echoed (into out, at most 2 bytes). */

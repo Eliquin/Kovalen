@@ -771,6 +771,12 @@ KTEST(agent_calls_outside_its_lot_are_refused)
               -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_DISPLAY_OPEN, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_OPEN, 0), -EACCES);
+    /* The keys held right now and the pointer (K1072: SYS_INPUT_STATE's
+     * root exception in proc/syscall_input.c asks no agent question;
+     * this gate, before the call runs, is what keeps an agent out of
+     * it - and an agent never has root's uid either, docs/AGENTS.md). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_STATE, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_READ, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_PORT_LOOKUP, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SESSION, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_PROCESS_END, 0), -EACCES);

@@ -14,7 +14,7 @@
  * start a command with the next bytes as arguments: a text window, the
  * whole screen, scroll the view back and forward, a rectangle, text at a
  * pixel position, the console lent to a program and given back, clear,
- * reset.
+ * reset, and the text's source switched between the kernel and a program.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,7 +102,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             in_update = !in_update;
             break;
         case 0xFF:
-            if (a0 & 1)
+            /* The text's source (K1072, KERNEL MESSAGES SURVIVE): the
+             * kernel's and a program's decoders, the marked rows kept
+             * before a program's change, its ESC [ 3 J sparing them. */
+            if (a0 & 2)
+                screen_text_source(screen_text_source_now() == SCREEN_TEXT_KERNEL
+                                       ? SCREEN_TEXT_PROGRAM : SCREEN_TEXT_KERNEL);
+            else if (a0 & 1)
                 screen_reset();
             else
                 screen_clear();

@@ -696,7 +696,7 @@ void console_write_line(const char *screen_text, size_t screen_length,
     console_unlock();
 }
 
-void console_write(const char *text, size_t length)
+static void write_text(const char *text, size_t length, bool program)
 {
     KASSERT(!in_interrupt());
     if (capturing())
@@ -706,8 +706,27 @@ void console_write(const char *text, size_t length)
         terminal_write(t, text, length, false);
         return;
     }
-    console_lock_for_output();
+    console_lock_for_output();          /* (kernel messages parked: drawn as the kernel's) */
+    /* A program's text is decoded apart from the kernel's, and can't wipe
+     * a kernel message off the screen without the scrollback keeping it
+     * (drivers/screen.c, KERNEL MESSAGES SURVIVE, K1072). Back to the
+     * kernel's before the lock goes: the messages parked meanwhile are
+     * drawn by console_unlock. */
+    if (program)
+        screen_text_source(SCREEN_TEXT_PROGRAM);
     for (size_t i = 0; i < length; i++)
         kputc(text[i]);
+    if (program)
+        screen_text_source(SCREEN_TEXT_KERNEL);
     console_unlock();
+}
+
+void console_write(const char *text, size_t length)
+{
+    write_text(text, length, false);
+}
+
+void console_write_program(const char *text, size_t length)
+{
+    write_text(text, length, true);
 }

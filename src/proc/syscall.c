@@ -112,7 +112,7 @@ static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
             if (taken < 0)
                 return done > 0 ? (int64_t)done : taken;
         } else {
-            console_write(chunk, piece);
+            console_write_program(chunk, piece);    /* K1072: a program's text */
         }
         done += piece;
         /* A huge write must not delay a kill for long. */

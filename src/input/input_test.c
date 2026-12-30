@@ -459,7 +459,35 @@ static void hub_body(struct ktest_context *ktest_ctx, struct input_client *clien
     KCHECK_EQ(take_all(client, ev, 16), 1);
     KCHECK_EQ(ev[0].x, w - 1);
     KCHECK_EQ(ev[0].y, 0);
-    input_report_motion(10, -10, 0, 0, 0);              /* no change: no event */
+    KCHECK_EQ(ev[0].dx, 100000);            /* the mouse's whole movement (K1072) */
+    KCHECK_EQ(ev[0].dy, -100000);
+    /* Pushed further against the edge: the position stays, but the
+     * movement still reaches a program that reads dx/dy (a game turning
+     * its view, K1072) - before, the clamp ate it and no event came. */
+    input_report_motion(10, -10, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].x, w - 1);
+    KCHECK_EQ(ev[0].y, 0);
+    KCHECK_EQ(ev[0].dx, 10);
+    KCHECK_EQ(ev[0].dy, -10);
+    /* Several such steps merge into one, their movement added up. */
+    input_report_motion(7, 0, 0, 0, 0);
+    input_report_motion(8, -1, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].dx, 15);
+    KCHECK_EQ(ev[0].dy, -1);
+    KCHECK_EQ(ev[0].x, w - 1);
+    /* Away from the edge again: every pixel of it moves the pointer. */
+    input_report_motion(-3, 2, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].x, w - 4);
+    KCHECK_EQ(ev[0].y, 2);
+    KCHECK_EQ(ev[0].dx, -3);
+    /* The absolute pointer's dx/dy stay the change of its position:
+     * the same place again is no event. */
+    input_report_position(100, 0, 100, 0, 0);
+    take_all(client, ev, 16);
+    input_report_position(100, 0, 100, 0, 0);
     KCHECK_EQ(take_all(client, ev, 16), 0);
 
     /* A reader that doesn't keep up: the queue fills, new events are

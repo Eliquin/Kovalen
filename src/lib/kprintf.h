@@ -34,6 +34,11 @@ void kputc(char c);
 
 /* Write raw text (may contain any bytes) as one piece. */
 void console_write(const char *text, size_t length);
+/* The same for a PROGRAM's text (SYS_CONSOLE_WRITE, the echo of what it
+ * reads): decoded apart from the kernel's, and unable to wipe a kernel
+ * message without the scrollback keeping it (drivers/screen.c, KERNEL
+ * MESSAGES SURVIVE, K1072). */
+void console_write_program(const char *text, size_t length);
 void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
 
 /*

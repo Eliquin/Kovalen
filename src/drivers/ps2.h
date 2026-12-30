@@ -73,6 +73,14 @@ void ps2_test_use_ports(uint8_t (*in)(uint16_t port), void (*out)(uint16_t port,
 void ps2_test_interrupt(void);
 bool ps2_test_stuck(void);
 void ps2_test_unstick(void);
+/* A STUCK CONTROLLER ... AND ITS RECOVERY (ps2.c, K1072): one look now,
+ * as the recovery thread takes after its back-off (true: recovered; a
+ * failed look counts against the episode's tries); whether the tries ran
+ * out (stuck for good); recoveries since boot. ps2_test_unstick also
+ * gives the tries back. */
+bool ps2_test_recover_now(void);
+bool ps2_recovery_given_up(void);
+uint64_t ps2_recoveries(void);
 void (*ps2_handler(int port))(uint8_t byte);
 
 #endif
