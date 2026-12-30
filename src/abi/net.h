@@ -444,6 +444,10 @@ _Static_assert(sizeof(struct net_dns_info) == 88, "struct net_dns_info is ABI");
 #define NET_WIFI_FAIL_DEVICE        7u      /* the adapter failed              */
 #define NET_WIFI_FAIL_LOST          8u      /* connected, then the AP was gone */
 #define NET_WIFI_FAIL_KICKED        9u      /* the AP disconnected us          */
+#define NET_WIFI_FAIL_HANDSHAKE     10u     /* the key handshake did not finish:
+                                             * no proof of a wrong password (a
+                                             * forged frame, interference, an
+                                             * impostor AP); tried again (K1065) */
 
 /* Security of a network. */
 #define NET_WIFI_SEC_OPEN           0u

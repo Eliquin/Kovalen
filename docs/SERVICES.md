@@ -591,6 +591,15 @@ If `netk` ends after it answered message 1, the handshake is a time-out
 ("cut short"), retried - never "wrong password", which would stop the
 station trying: the kernel tells by a number that moves on whenever a
 service attaches or ends (`net_service_generation`).
+Nor is a handshake that ends after `netk` answered message 1 - the access
+point's silence, or a deauthentication - "wrong password" on its own
+(K1065): anyone in radio range can forge a deauthentication, and an
+impostor access point with the network's name never sends message 3. It
+is `NET_WIFI_FAIL_HANDSHAKE`, tried again, and that access point is
+passed over for a minute when the network has another in range; only
+two such failures in a row on the same access point (its silence, or a
+reason that means the handshake failed: 14, 15, 23) are "wrong password".
+A network this connection already worked on is tried again even then.
 A restarted `netk` attaches, hears every adapter's state and asks for
 addresses again where there are none.
 

@@ -438,6 +438,7 @@ const char *wifi_fail_text(uint32_t reason)
     case NET_WIFI_FAIL_DEVICE:      return "the Wi-Fi adapter failed";
     case NET_WIFI_FAIL_LOST:        return "the network went out of reach";
     case NET_WIFI_FAIL_KICKED:      return "the access point disconnected this computer";
+    case NET_WIFI_FAIL_HANDSHAKE:   return "the secure connection could not be set up (trying again)";
     default:                        return "it did not work";
     }
 }

@@ -80,6 +80,15 @@
 #define BSS_EXPIRE_MS       120000      /* older entries leave the list  */
 #define BEACON_LOSS_MS      10000
 #define AUTO_SCAN_MS        60000       /* look for saved networks       */
+/* K1065: a handshake that failed after netk answered message 1 is no
+ * proof of a wrong password - a forged deauthentication or an impostor
+ * AP with the network's name ends one just the same. "Wrong password"
+ * only after PASSWORD_STRIKES such failures in a row on one access point
+ * (each the AP's silence, or its deauthentication with a reason that
+ * means the handshake failed); an AP whose handshake failed is passed
+ * over for SKIP_BSS_MS when another of the network's is in range. */
+#define PASSWORD_STRIKES    2
+#define SKIP_BSS_MS         60000
 #define STORE_RETRY_MS      5000
 #define POLL_BUSY_MS        2           /* while connecting / traffic    */
 #define POLL_CONNECTED_MS   5
@@ -232,6 +241,13 @@ static struct {
      * installs them, and the kernel still refuses a key reinstallation
      * (KRACK) and a replay counter that doesn't move on. */
     bool secure, msg2_sent, ptk_installed, gtk_installed;
+    /* K1065: handshake failures in a row on strike_bssid (cleared by a
+     * connection, a new connect request, or another AP), and the AP to
+     * pass over until skip_until (bss_best). The thread's own; bss_best
+     * reads skip_* under sta.lock, which every write takes too. */
+    uint8_t strike_bssid[6], skip_bssid[6];
+    unsigned strikes;
+    uint64_t skip_until;
     uint32_t handshake, msg2_generation;
     uint8_t own_rsn_ie[24];
     size_t own_rsn_ie_len;
@@ -806,8 +822,16 @@ static bool bss_best(const uint8_t *ssid, size_t length, bool secure_only, struc
             continue;
         if (secure_only && b->security == NET_WIFI_SEC_OPEN)
             continue;
+        /* K1065: an AP whose handshake just failed comes after the rest
+         * (an impostor with the name and a stronger signal would else be
+         * chosen again and again); alone, it is still tried. */
+        bool skipped = now < sta.skip_until && memcmp(b->bssid, sta.skip_bssid, 6) == 0;
+        bool best_skipped = found && now < sta.skip_until &&
+                            memcmp(out->bssid, sta.skip_bssid, 6) == 0;
         if (!found || (b->supported && !out->supported) ||
-            (b->supported == out->supported && b->signal_dbm > out->signal_dbm)) {
+            (b->supported == out->supported && !skipped && best_skipped) ||
+            (b->supported == out->supported && skipped == best_skipped &&
+             b->signal_dbm > out->signal_dbm)) {
             *out = *b;
             found = true;
         }
@@ -1063,7 +1087,7 @@ static bool transient(uint32_t reason)
 {
     return reason == NET_WIFI_FAIL_TIMEOUT || reason == NET_WIFI_FAIL_LOST ||
            reason == NET_WIFI_FAIL_KICKED || reason == NET_WIFI_FAIL_NOT_FOUND ||
-           reason == NET_WIFI_FAIL_DEVICE;
+           reason == NET_WIFI_FAIL_DEVICE || reason == NET_WIFI_FAIL_HANDSHAKE;
 }
 
 static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ...)
@@ -1083,10 +1107,14 @@ static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ..
     /* Retry by ourselves: lost connections always (until the person
      * disconnects); a first attempt only for passing trouble. Never while
      * the driver says the device is unusable (it gave up restarting its
-     * firmware): switching Wi-Fi off and on is the way back. */
-    if (sta.want_connected && !sta.device_problem && (sta.was_connected ? reason != NET_WIFI_FAIL_PASSWORD &&
-                                                   reason != NET_WIFI_FAIL_UNSUPPORTED
-                                                 : transient(reason) && sta.reconnects < 2)) {
+     * firmware): switching Wi-Fi off and on is the way back. A network
+     * this connection already worked on is tried again even after
+     * "wrong password" (K1065): the password was right minutes ago, so
+     * forged frames are the likelier cause, and the pauses grow to 30 s
+     * - the person sees the reason and can disconnect. */
+    if (sta.want_connected && !sta.device_problem &&
+        (sta.was_connected ? reason != NET_WIFI_FAIL_UNSUPPORTED
+                           : transient(reason) && sta.reconnects < 2)) {
         static const uint32_t pauses[] = { 1000, 3000, 5000, 10000, 20000, 30000 };
         uint32_t pause = pauses[sta.reconnects < 6 ? sta.reconnects : 5];
         sta.reconnects++;
@@ -1124,8 +1152,18 @@ static void start_scan(const uint8_t *ssid, size_t ssid_len)
     publish();
 }
 
+/* K1065: no handshake failures counted, no AP passed over. */
+static void strikes_clear(void)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    sta.strikes = 0;
+    sta.skip_until = 0;
+    spin_unlock_irqrestore(&sta.lock, flags);
+}
+
 static void connected(void)
 {
+    strikes_clear();
     sta.state = ST_CONNECTED;
     sta.failed = false;
     sta.fail_reason = NET_WIFI_FAIL_NONE;
@@ -1363,6 +1401,64 @@ static void begin_handshake(void)
 static bool netk_answered(void)
 {
     return sta.msg2_sent && sta.msg2_generation == net_service_generation();
+}
+
+/*
+ * K1065: the handshake ended after netk answered message 1 (so the AP had
+ * our nonce): by the AP's silence until HANDSHAKE_MS ran out, or by a
+ * deauthentication or disassociation with reason `rx_reason` (0: none,
+ * the silence). Before K1065 either was "wrong password" at once, with
+ * no retry: one forged deauthentication frame (anyone in radio range can
+ * send one - the station has no PMF), or an impostor AP with the
+ * network's name that never sends message 3, made Kovalen tell the person
+ * their password was wrong and stop.
+ *
+ * What counts as a STRIKE against this AP: its silence, or a reason that
+ * says the handshake failed - 14 (MIC failure), 15 (4-way handshake
+ * timeout), 23 (802.1X authentication failed): what an AP that rejects
+ * our MIC sends. Any other reason (3 "leaving", 1 "unspecified" ...) in
+ * the middle of a handshake is no evidence about the password: the
+ * failure is NET_WIFI_FAIL_HANDSHAKE, tried again. PASSWORD_STRIKES in a
+ * row on the same AP - and only then - is NET_WIFI_FAIL_PASSWORD. Each
+ * failure passes the AP over for SKIP_BSS_MS when the network has
+ * another in range (bss_best), so an impostor that is louder than the
+ * real AP is left behind after one try.
+ *
+ * What stays possible: an attacker who forges a reason-15 frame at each
+ * try still reaches "wrong password" after PASSWORD_STRIKES tries; only
+ * PMF (802.11w) protects deauthentication frames, a missing capability
+ * (PLAN.md, K1065).
+ */
+static void handshake_failed(uint16_t rx_reason)
+{
+    bool strike = rx_reason == 0 || rx_reason == WLAN_REASON_MIC_FAILURE ||
+                  rx_reason == WLAN_REASON_4WAY_TIMEOUT ||
+                  rx_reason == WLAN_REASON_8021X_FAILED;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    memcpy(sta.skip_bssid, sta.ap.bssid, 6);
+    sta.skip_until = timer_uptime_ms() + SKIP_BSS_MS;
+    if (strike) {
+        if (sta.strikes == 0 || memcmp(sta.strike_bssid, sta.ap.bssid, 6) != 0) {
+            memcpy(sta.strike_bssid, sta.ap.bssid, 6);
+            sta.strikes = 0;
+        }
+        sta.strikes++;
+    }
+    unsigned strikes = sta.strikes;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    uint16_t leave_reason = rx_reason == 0 ? WLAN_REASON_4WAY_TIMEOUT : 0;
+    if (strike && strikes >= PASSWORD_STRIKES) {
+        fail(NET_WIFI_FAIL_PASSWORD, leave_reason,
+             "%s did not accept the password (%u tries; check it and try again)",
+             target_name(), strikes);
+    } else if (rx_reason == 0) {
+        fail(NET_WIFI_FAIL_HANDSHAKE, leave_reason,
+             "%s did not finish the key handshake (a wrong password, interference or "
+             "an impostor)", target_name());
+    } else {
+        fail(NET_WIFI_FAIL_HANDSHAKE, leave_reason,
+             "%s ended the key handshake (reason %u)", target_name(), rx_reason);
+    }
 }
 
 static void service_eapol(const struct service_command *c)
@@ -1637,8 +1733,7 @@ static void handle_mgmt(const uint8_t *f, size_t length, int signal, unsigned ch
         wifi_log(KLOG_WARN, "the AP %s us (reason %u) in step %s", kind, reason,
                  state_names[sta.state]);
         if (sta.state == ST_HANDSHAKE && netk_answered())
-            fail(NET_WIFI_FAIL_PASSWORD, 0,
-                 "%s did not accept the password (check it and try again)", target_name());
+            handshake_failed(reason != 0 ? reason : WLAN_REASON_UNSPECIFIED);   /* K1065 */
         else if (sta.state == ST_CONNECTED)
             fail(NET_WIFI_FAIL_KICKED, 0, "%s ended the connection (reason %u)",
                  target_name(), reason);
@@ -2094,6 +2189,7 @@ static void handle_requests(void)
         sta.was_connected = false;
         sta.reconnects = 0;
         sta.scan_for_auto = false;
+        strikes_clear();                        /* K1065: perhaps a new password */
         wifi_log(KLOG_INFO, "connecting to %s (asked to%s)", target_name(),
                  has_pmk ? ", with a key" : "");
         begin_connect();
@@ -2171,8 +2267,7 @@ static void handle_timers(uint64_t now)
         if (now < sta.deadline)
             break;
         if (netk_answered())
-            fail(NET_WIFI_FAIL_PASSWORD, WLAN_REASON_4WAY_TIMEOUT,
-                 "%s did not accept the password (check it and try again)", target_name());
+            handshake_failed(0);                /* K1065: the AP's silence */
         else if (sta.msg2_sent)
             fail(NET_WIFI_FAIL_TIMEOUT, WLAN_REASON_4WAY_TIMEOUT,
                  "The key handshake with %s was cut short: netk ended", target_name());
@@ -2268,6 +2363,8 @@ static int wifi_thread(void *unused)
             sta.hw = NULL;
             sta.hw_detaching = NULL;
             sta.bss_count = 0;
+            sta.strikes = 0;            /* K1065: nothing known about any AP */
+            sta.skip_until = 0;
             ring_clear(&sta.rx);
             spin_unlock_irqrestore(&sta.lock, flags);
             publish();
