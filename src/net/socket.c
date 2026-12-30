@@ -31,6 +31,26 @@
  * from the accept on: before that the network made it, not the account,
  * and TCP keeps it small (4 KiB buffers each way, grown here at accept;
  * tcp.c, WHAT A CHILD COSTS).
+ *
+ * EACH ACCOUNT'S SHARE (K1061). Before K1061 only the socket COUNT had
+ * a per-account limit; the 32 MiB of buffers and the last sockets of the
+ * table were first come, first served: one account opening 64 loopback
+ * pairs with 256 KiB buffers that it never reads took all the memory,
+ * and every connect in the system - root's services', the person's
+ * DNS - failed. Now:
+ *   - an account other than root may have SOCKET_MEMORY_PER_USER (half
+ *     the system's) in buffers: its sockets' TCP buffers and queued
+ *     datagrams; a listener's children count from the accept, as the
+ *     socket does;
+ *   - every account other than root together leaves the last
+ *     SOCKET_MEMORY_ROOT_RESERVE of memory and SOCKETS_ROOT_RESERVE of
+ *     the table to root, so the system's own services (netk's DHCP,
+ *     root's tools) still get a socket when the accounts have taken the
+ *     rest; a non-root listener's children are made within the same
+ *     limit (past it: SYN cookies, which take no socket).
+ * Refused with the errors there were (-ENOBUFS; a child: a cookie, or a
+ * reset at the handshake's end), and once in ten seconds a line in the
+ * kernel log says which rule refused whom (refused_note).
  */
 #include "net/inet.h"
 #include "net/netaccess.h"
@@ -51,6 +71,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
+#include "lib/klog.h"
 
 struct spinlock inet_lock = SPINLOCK_INIT("inet");
 struct list_node sock_table = LIST_INIT(sock_table);
@@ -62,7 +83,10 @@ static uint32_t memory_used;            /* buffer bytes charged (atomic)     */
  * sockets at once, a further one gets -ENOBUFS. */
 #define USER_SLOTS      32
 static struct spinlock uids_lock = SPINLOCK_INIT("socket uids");
-static struct { uint32_t uid, count; } user_sockets[USER_SLOTS];
+/* count: its sockets (SOCKETS_PER_USER); memory: their buffer bytes
+ * (K1061, SOCKET_MEMORY_PER_USER), charged only while count > 0. */
+static struct { uint32_t uid, count, memory; } user_sockets[USER_SLOTS];
+static uint32_t nonroot_memory;         /* every account but root's, uids_lock */
 
 #define COPY_CHUNK      (64u * 1024)    /* user memory is copied this much at a time */
 
@@ -73,28 +97,74 @@ static struct sock *to_sock(struct kobject *object)
     return (struct sock *)object;       /* the kobject comes first */
 }
 
-static bool user_charge(uint32_t uid)
+/* K1061: a line in the kernel log saying which rule refused whom - at
+ * most one in ten seconds, so a program that retries in a loop can't
+ * fill the log. */
+#define REFUSED_NOTE_MS 10000
+static uint64_t refused_note_at;
+static uint64_t refused_count;          /* every refusal, noted or not */
+
+static void refused_note(uint32_t uid, const char *rule)
+{
+    __atomic_fetch_add(&refused_count, 1, __ATOMIC_RELAXED);
+    uint64_t now = timer_uptime_ms();
+    uint64_t last = __atomic_load_n(&refused_note_at, __ATOMIC_RELAXED);
+    if (last != 0 && now - last < REFUSED_NOTE_MS)
+        return;
+    if (!__atomic_compare_exchange_n(&refused_note_at, &last, now != 0 ? now : 1, false,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    klog_warn("Sockets: account %u refused a socket or buffer: %s (K1061)", uid, rule);
+}
+
+uint64_t sock_refusals(void)
+{
+    return __atomic_load_n(&refused_count, __ATOMIC_RELAXED);
+}
+
+/* The account's slot (uids_lock): -1 if it holds no socket. */
+static int user_slot(uint32_t uid)
+{
+    for (int i = 0; i < USER_SLOTS; i++)
+        if (user_sockets[i].count > 0 && user_sockets[i].uid == uid)
+            return i;
+    return -1;
+}
+
+/* One more socket for `uid`, holding `memory` bytes of buffers already
+ * (a child at accept; else 0). False: over SOCKETS_PER_USER, out of
+ * slots, or over the account's memory share. */
+static bool user_charge(uint32_t uid, uint32_t memory)
 {
     if (uid == UID_ROOT)
         return true;
     uint64_t flags = spin_lock_irqsave(&uids_lock);
-    int slot = -1;
-    bool ok = false;
-    for (int i = 0; i < USER_SLOTS; i++) {
-        if (user_sockets[i].count > 0 && user_sockets[i].uid == uid) {
-            slot = i;
-            break;
+    int slot = user_slot(uid);
+    const char *refused = NULL;
+    if (slot < 0) {
+        for (int i = 0; i < USER_SLOTS && slot < 0; i++)
+            if (user_sockets[i].count == 0)
+                slot = i;
+        if (slot >= 0) {
+            user_sockets[slot].uid = uid;
+            user_sockets[slot].memory = 0;
         }
-        if (slot < 0 && user_sockets[i].count == 0)
-            slot = i;
     }
-    if (slot >= 0 && user_sockets[slot].count < SOCKETS_PER_USER) {
-        user_sockets[slot].uid = uid;
+    if (slot < 0)
+        refused = "too many accounts hold sockets at once";
+    else if (user_sockets[slot].count >= SOCKETS_PER_USER)
+        refused = "its sockets are at the account limit (SOCKETS_PER_USER)";
+    else if (memory > SOCKET_MEMORY_PER_USER - user_sockets[slot].memory)
+        refused = "its buffers are at the account's share (SOCKET_MEMORY_PER_USER)";
+    if (refused == NULL) {
         user_sockets[slot].count++;
-        ok = true;
+        user_sockets[slot].memory += memory;
+        nonroot_memory += memory;
     }
     spin_unlock_irqrestore(&uids_lock, flags);
-    return ok;
+    if (refused != NULL)
+        refused_note(uid, refused);
+    return refused == NULL;
 }
 
 static void user_uncharge(uint32_t uid)
@@ -102,13 +172,79 @@ static void user_uncharge(uint32_t uid)
     if (uid == UID_ROOT)
         return;
     uint64_t flags = spin_lock_irqsave(&uids_lock);
-    for (int i = 0; i < USER_SLOTS; i++) {
-        if (user_sockets[i].count > 0 && user_sockets[i].uid == uid) {
-            user_sockets[i].count--;
-            break;
-        }
+    int slot = user_slot(uid);
+    KASSERT(slot >= 0);
+    user_sockets[slot].count--;
+    /* Its sockets' buffers were uncharged before (sock_destroy). */
+    KASSERT(user_sockets[slot].count > 0 || user_sockets[slot].memory == 0);
+    spin_unlock_irqrestore(&uids_lock, flags);
+}
+
+/* K1061: `bytes` more of buffers for the account of `s` - only a socket
+ * counted against an account (uid_charged), and never root's. False:
+ * over the account's share, or every account together would cut into
+ * root's reserve. */
+static bool user_memory_charge(const struct sock *s, uint32_t bytes)
+{
+    if (!s->uid_charged || s->uid == UID_ROOT || bytes == 0)
+        return true;
+    uint64_t flags = spin_lock_irqsave(&uids_lock);
+    int slot = user_slot(s->uid);
+    KASSERT(slot >= 0);                         /* uid_charged: it holds one */
+    const char *refused = NULL;
+    if (bytes > SOCKET_MEMORY_PER_USER - user_sockets[slot].memory)
+        refused = "its buffers are at the account's share (SOCKET_MEMORY_PER_USER)";
+    else if (bytes > SOCKET_MEMORY_MAX - SOCKET_MEMORY_ROOT_RESERVE - nonroot_memory)
+        refused = "the accounts' buffers reached root's reserve (SOCKET_MEMORY_ROOT_RESERVE)";
+    if (refused == NULL) {
+        user_sockets[slot].memory += bytes;
+        nonroot_memory += bytes;
     }
     spin_unlock_irqrestore(&uids_lock, flags);
+    if (refused != NULL)
+        refused_note(s->uid, refused);
+    return refused == NULL;
+}
+
+static void user_memory_uncharge(const struct sock *s, uint32_t bytes)
+{
+    if (!s->uid_charged || s->uid == UID_ROOT || bytes == 0)
+        return;
+    uint64_t flags = spin_lock_irqsave(&uids_lock);
+    int slot = user_slot(s->uid);
+    KASSERT(slot >= 0 && user_sockets[slot].memory >= bytes && nonroot_memory >= bytes);
+    user_sockets[slot].memory -= bytes;
+    nonroot_memory -= bytes;
+    spin_unlock_irqrestore(&uids_lock, flags);
+}
+
+/* The system's socket memory and (K1061) the account's share, both or
+ * neither. */
+bool sock_charge_for(struct sock *s, uint32_t bytes)
+{
+    if (!sock_charge(bytes))
+        return false;
+    if (!user_memory_charge(s, bytes)) {
+        sock_uncharge(bytes);
+        return false;
+    }
+    return true;
+}
+
+void sock_uncharge_for(struct sock *s, uint32_t bytes)
+{
+    user_memory_uncharge(s, bytes);
+    sock_uncharge(bytes);
+}
+
+/* The account's memory in use (the tests); 0 for root or none. */
+uint32_t sock_user_memory(uint32_t uid)
+{
+    uint64_t flags = spin_lock_irqsave(&uids_lock);
+    int slot = user_slot(uid);
+    uint32_t memory = slot >= 0 ? user_sockets[slot].memory : 0;
+    spin_unlock_irqrestore(&uids_lock, flags);
+    return memory;
 }
 
 static void sock_destroy(struct kobject *object)
@@ -234,8 +370,9 @@ struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remot
 }
 
 /* Is `port` taken for a new socket `self` bound to `address`? Without
- * REUSEADDR any socket on the port counts; with it, only sockets that
- * are bound or listening there (not old connections, TIME_WAIT). */
+ * REUSEADDR any socket on the port counts, and a TIME_WAIT record there
+ * (K1059: as the socket it replaced did); with it, only sockets that are
+ * bound or listening there (not old connections, TIME_WAIT). */
 static bool port_taken(const struct sock *self, uint32_t address, uint16_t port)
 {
     list_for_each(node, &sock_table) {
@@ -249,7 +386,7 @@ static bool port_taken(const struct sock *self, uint32_t address, uint16_t port)
             (s->tcp.state == SOCKET_STATE_CLOSED && s->remote_port == 0))
             return true;
     }
-    return false;
+    return self->type == SOCKET_STREAM && !self->reuseaddr && tcp_tw_port_used(address, port);
 }
 
 static bool tuple_taken(const struct sock *self, uint32_t local, uint16_t port, uint32_t remote,
@@ -262,7 +399,9 @@ static bool tuple_taken(const struct sock *self, uint32_t local, uint16_t port, 
             s->remote_port == remote_port)
             return true;
     }
-    return false;
+    /* K1059: a connection with these four numbers is still in TIME_WAIT
+     * (a record now; before, its socket said so above). */
+    return self->type == SOCKET_STREAM && tcp_tw_lookup(local, port, remote, remote_port) != NULL;
 }
 
 /* RFC 6056 "simple random": start anywhere in the range, take the first
@@ -315,7 +454,7 @@ int sock_alloc_buffers_sized(struct sock *s, uint32_t send, uint32_t receive)
     if (c->sbuf != NULL)
         return 0;
     uint32_t bytes = send + receive;
-    if (!sock_charge(bytes))
+    if (!sock_charge_for(s, bytes))
         return -ENOBUFS;
     c->sbuf = kmalloc(send);
     c->rbuf = kmalloc(receive);
@@ -323,7 +462,7 @@ int sock_alloc_buffers_sized(struct sock *s, uint32_t send, uint32_t receive)
         kfree(c->sbuf);
         kfree(c->rbuf);
         c->sbuf = c->rbuf = NULL;
-        __atomic_fetch_sub(&memory_used, bytes, __ATOMIC_RELAXED);
+        sock_uncharge_for(s, bytes);
         return -ENOBUFS;
     }
     s->charged = bytes;
@@ -361,14 +500,14 @@ int sock_grow_buffers(struct sock *s)
         return 0;
     uint32_t more = (send - c->sbuf_size) + (receive - c->rbuf_size);
     uint8_t *sbuf = NULL, *rbuf = NULL;
-    if (!sock_charge(more))
+    if (!sock_charge_for(s, more))
         goto stay_small;
     sbuf = kmalloc(send);
     rbuf = kmalloc(receive);
     if (sbuf == NULL || rbuf == NULL) {
         kfree(sbuf);
         kfree(rbuf);
-        sock_uncharge(more);
+        sock_uncharge_for(s, more);
         goto stay_small;
     }
     unwrap(sbuf, c->sbuf, c->sbuf_size, c->sbuf_head, c->sbuf_len);
@@ -398,7 +537,7 @@ void sock_free_buffers(struct sock *s)
     c->sbuf_len = c->rbuf_len = 0;
     c->sbuf_size = c->rbuf_size = 0;
     c->ooo_count = 0;
-    __atomic_fetch_sub(&memory_used, s->charged, __ATOMIC_RELAXED);
+    sock_uncharge_for(s, s->charged);
     s->charged = 0;
 }
 
@@ -408,11 +547,16 @@ void sock_free_buffers(struct sock *s)
  * system or (if `charge`) the account has as many sockets as it may. */
 static struct sock *sock_alloc(uint32_t type, uint32_t uid, bool charge)
 {
-    if (__atomic_add_fetch(&sockets_alive, 1, __ATOMIC_RELAXED) > SOCKETS_MAX) {
+    /* K1061: an account other than root leaves the table's last
+     * SOCKETS_ROOT_RESERVE to root (its listeners' children too). */
+    size_t limit = uid == UID_ROOT ? SOCKETS_MAX : SOCKETS_MAX - SOCKETS_ROOT_RESERVE;
+    if (__atomic_add_fetch(&sockets_alive, 1, __ATOMIC_RELAXED) > limit) {
         __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
+        if (uid != UID_ROOT && charge)
+            refused_note(uid, "the sockets left are root's reserve (SOCKETS_ROOT_RESERVE)");
         return NULL;
     }
-    if (charge && !user_charge(uid)) {
+    if (charge && !user_charge(uid, 0)) {
         __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
         return NULL;
     }
@@ -677,7 +821,9 @@ int sock_accept(struct sock *s, struct sock **out)
                 continue;
             }
             /* Now it is the account's, and gets its full buffers. */
-            if (!user_charge(child->uid)) {
+            /* (K1061: with the buffers it already has, against the
+             * account's memory share.) */
+            if (!user_charge(child->uid, child->charged)) {
                 tcp_abort(child, 0);
                 err = -ENOBUFS;
                 break;
@@ -1473,14 +1619,18 @@ size_t sock_list_visible(struct socket_info *out, size_t max)
             sock_info(s, &out[count]);
         count++;
     }
+    /* K1059: connections in TIME_WAIT kept as records are listed too,
+     * for whose they were (no program: "-" in netstat, as before). */
+    count += tcp_tw_list(count < max ? out + count : NULL, count < max ? max - count : 0, root,
+                         me.uid);
     spin_unlock_irqrestore(&inet_lock, flags);
     return count;
 }
 
 static int64_t sys_list(uint64_t out, uint64_t max)
 {
-    if (max > SOCKETS_MAX)
-        max = SOCKETS_MAX;
+    if (max > SOCKETS_MAX + TCP_TIME_WAIT_MAX)
+        max = SOCKETS_MAX + TCP_TIME_WAIT_MAX;     /* (K1059: the records too) */
     if (max > 0 && !user_range_ok(out, max * sizeof(struct socket_info)))
         return -EFAULT;
     struct socket_info *infos = max > 0 ? kmalloc(max * sizeof *infos) : NULL;

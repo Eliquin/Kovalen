@@ -328,6 +328,43 @@ void tcp_send_ack(struct sock *s)
     send_segment(s, s->tcp.snd_nxt, TCP_ACK, 0);
 }
 
+/* The window field an ACK would carry now (K1059: kept in a TIME_WAIT
+ * record, whose ACKs repeat it). */
+uint16_t tcp_window_field_now(struct sock *s)
+{
+    return window_field(s, false);
+}
+
+/* An ACK from a TIME_WAIT record (K1059; tcp_timewait.c): as
+ * send_segment's, from the dozen numbers the record keeps - the
+ * timestamp option too when the connection agreed to it, with TSval on
+ * the same clock and offset as before, so the peer's PAWS takes it. */
+void tcp_tw_send_ack(const struct tcp_tw *tw)
+{
+    size_t header = TCP_HEADER + (tw->ts_ok ? TCP_TS_OPTION : 0);
+    uint8_t *t = segment;
+    memset(t, 0, header);
+    put_be16(t, tw->local_port);
+    put_be16(t + 2, tw->remote_port);
+    put_be32(t + 4, tw->snd_nxt);
+    put_be32(t + 8, tw->rcv_nxt);
+    t[12] = (uint8_t)((header / 4) << 4);
+    t[13] = TCP_ACK;
+    put_be16(t + 14, tw->window);
+    if (tw->ts_ok) {
+        uint8_t *o = t + TCP_HEADER;
+        o[0] = 1;                               /* NOP, NOP, then the option */
+        o[1] = 1;
+        o[2] = 8;
+        o[3] = 10;
+        put_be32(o + 4, (uint32_t)tcp_now() + tw->ts_offset);
+        put_be32(o + 8, tw->ts_recent);
+    }
+    put_be16(t + 16, inet_checksum(tw->local, tw->remote, IP_PROTO_TCP, t, header));
+    ip_send(tw->local, tw->remote, IP_PROTO_TCP, t, header);
+    tcp_stats.segments_out++;
+}
+
 /* SYN (active open) or SYN-ACK (passive or simultaneous open). */
 void tcp_send_syn(struct sock *s)
 {

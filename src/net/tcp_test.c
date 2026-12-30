@@ -92,6 +92,7 @@ static void abort_leftovers(void)
         tcp_enter_closed(s, -ECONNABORTED);
         kobject_put(&s->object);
     }
+    tcp_tw_clear();                             /* K1059: TIME_WAIT records too */
     spin_unlock_irqrestore(&inet_lock, flags);
 }
 
@@ -1405,7 +1406,7 @@ KTEST(sockets_per_account_are_limited)
     KCHECK(n <= SOCKETS_PER_USER);
     /* Stopped by the account's limit - or by the system's, when other
      * sockets were still alive. */
-    KCHECK(n == SOCKETS_PER_USER || alive >= SOCKETS_MAX);
+    KCHECK(n == SOCKETS_PER_USER || alive >= SOCKETS_MAX - SOCKETS_ROOT_RESERVE);   /* K1061 */
     KCHECK(root_err == 0 || alive >= SOCKETS_MAX);
     old = cred_set_current(lonely);
     err = sock_create(SOCKET_DATAGRAM, &mine);  /* room again */
@@ -3049,6 +3050,424 @@ KTEST(firewall_each_adapter_is_judged_by_its_own_network)
     forget.profile = NET_FW_PROFILE_PUBLIC;
     KCHECK_EQ(firewall_network_set(&forget, false), 0);
     firewall_test_network(NULL);
+    tap_clear();
+    harness_stop();
+}
+
+/* ------------------------------------------- TIME_WAIT records (K1059) -- */
+
+/*
+ * K1059: an account's program that closes its connections first. Before,
+ * each connection's socket stayed for the 60 s of TIME_WAIT - in the
+ * table of 512 and charged to the account (SOCKETS_PER_USER, 256): the
+ * 257th connect within a minute failed with -ENOBUFS, and so did every
+ * other socket call of the account. Now TIME_WAIT is a record and the
+ * socket goes at once: 600 connections in a row, as an ordinary account,
+ * all succeed, and the account holds nothing afterwards.
+ */
+#define K1059_UID   4343
+
+#define WAIT_UNTIL_TCP(condition, ms) ({                                     \
+    uint64_t wait_end_ = timer_uptime_ms() + (ms);                           \
+    while (!(condition) && timer_uptime_ms() < wait_end_)                    \
+        thread_sleep_ms(2);                                                  \
+    (condition);                                                             \
+})
+
+static void k1059_one(struct ktest_context *ktest_ctx, struct sock *l, size_t records_before,
+                      size_t i, bool *ok)
+{
+    *ok = false;
+    const struct cred user = { K1059_UID, K1059_UID, 0 };
+    struct cred old = cred_set_current(user);
+    struct sock *c = NULL;
+    int err = sock_create(SOCKET_STREAM, &c);
+    if (err == 0) {
+        sock_setopt(c, SOCKET_OPT_NONBLOCK, 1);
+        err = sock_connect(c, INET_LOOPBACK, l->local_port);
+    }
+    cred_set_current(old);
+    if (c == NULL || (err != 0 && err != -EINPROGRESS)) {
+        kprintf("      connection %lu: %s\n", (uint64_t)i, err == 0 ? "?" : "refused");
+        if (c != NULL)
+            sock_close(c);
+        KCHECK_EQ(err, 0);
+        return;
+    }
+    (void)records_before;
+    struct sock *a = NULL;
+    uint64_t end = timer_uptime_ms() + 2000;
+    while (sock_accept(l, &a) != 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    KCHECK(a != NULL);
+    /* The client closes first: its side ends in TIME_WAIT (watched
+     * through a reference of our own: as a record its socket is CLOSED
+     * and gone from the table; before K1059 it stayed in TIME_WAIT). */
+    kobject_get(&c->object);
+    sock_close(c);
+    end = timer_uptime_ms() + 2000;
+    while (!a->tcp.fin_received && timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    sock_close(a);
+    end = timer_uptime_ms() + 2000;
+    while (c->tcp.state != SOCKET_STATE_TIME_WAIT && c->tcp.state != SOCKET_STATE_CLOSED &&
+           timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    bool ended = c->tcp.state == SOCKET_STATE_TIME_WAIT || c->tcp.state == SOCKET_STATE_CLOSED;
+    kobject_put(&c->object);
+    KCHECK(ended);
+    *ok = true;
+}
+
+KTEST(tcp_six_hundred_connections_closed_first_by_an_account_all_succeed)
+{
+    tcp_end_time_wait_for_tests();
+    struct sock *l;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);   /* (root's: the server side) */
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(l, INET_LOOPBACK, 0), 0);
+    KCHECK_EQ(sock_listen(l, 8), 0);
+    size_t sockets = sock_count();
+    size_t records = tcp_time_wait_records();
+    size_t done = 0;
+    bool ok = true;
+    while (done < 600 && ok) {
+        k1059_one(ktest_ctx, l, records, done, &ok);
+        done += ok;
+    }
+    KCHECK_EQ(done, 600);
+    /* Every one is waiting out TIME_WAIT as a record; no socket of the
+     * account is left, nor any buffer charged to it. */
+    KCHECK_EQ(tcp_time_wait_records(), records + 600);
+    KCHECK(WAIT_UNTIL_TCP(sock_count() == sockets, 2000));
+    KCHECK_EQ(sock_user_memory(K1059_UID), 0);
+    /* The account can make a socket at once. */
+    const struct cred user = { K1059_UID, K1059_UID, 0 };
+    struct cred old = cred_set_current(user);
+    struct sock *more = NULL;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &more), 0);
+    cred_set_current(old);
+    if (more != NULL)
+        sock_close(more);
+    /* netstat still sees them, as TIME_WAIT, for root. */
+    struct socket_info *list = kmalloc(sizeof *list * (SOCKETS_MAX + TCP_TIME_WAIT_MAX));
+    KCHECK(list != NULL);
+    if (list != NULL) {
+        size_t n = sock_list_visible(list, SOCKETS_MAX + TCP_TIME_WAIT_MAX), waiting = 0;
+        for (size_t i = 0; i < n && i < SOCKETS_MAX + TCP_TIME_WAIT_MAX; i++)
+            waiting += list[i].state == SOCKET_STATE_TIME_WAIT &&
+                       list[i].remote.port == l->local_port && list[i].uid == K1059_UID;
+        KCHECK_EQ(waiting, 600);
+        kfree(list);
+    }
+    sock_close(l);
+    tcp_end_time_wait_for_tests();
+    KCHECK_EQ(tcp_time_wait_records(), 0);
+}
+
+/* A record answers as the socket did (RFC 9293 TIME_WAIT, RFC 1337,
+ * RFC 5961), keeps its port from a bind without REUSEADDR, and goes when
+ * 2 x MSL is over. */
+static void tw_record_body(struct ktest_context *ktest_ctx)
+{
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, -1, 1460));
+    if (k.s == NULL)
+        return;
+    size_t records = tcp_time_wait_records();
+    size_t sockets = sock_count();
+    sock_close(k.s);                            /* FIN: the socket is the stack's now */
+    k.s = NULL;
+    struct seen fin;
+    KCHECK(take(&fin, WAIT_MS));
+    KCHECK_EQ(fin.flags, F_FIN | F_ACK);
+    inject(80, k.port, k.peer_seq, fin.seq + 1, F_ACK | F_FIN, 65535, NULL, 0, NULL, 0);
+    struct seen ack;
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(ack.ack, k.peer_seq + 1);
+    /* A record now; the socket is gone. */
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    KCHECK_EQ(sock_count(), sockets - 1);
+    uint32_t rcv_nxt = k.peer_seq + 1, snd_nxt = fin.seq + 1;
+
+    /* The FIN again (our ACK was lost): ACKed again. */
+    inject(80, k.port, k.peer_seq, snd_nxt, F_ACK | F_FIN, 65535, NULL, 0, NULL, 0);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(ack.ack, rcv_nxt);
+    KCHECK_EQ(ack.seq, snd_nxt);
+    /* A stray data segment: ACKed. */
+    inject(80, k.port, rcv_nxt, snd_nxt, F_ACK, 65535, NULL, 0, "late", 4);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(ack.ack, rcv_nxt);
+    /* A bare ACK where the connection ended: nothing to say. */
+    inject(80, k.port, rcv_nxt, snd_nxt, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK(quiet(50));
+    /* RFC 1337: an RST exactly at rcv_nxt is ignored - the record stays. */
+    inject(80, k.port, rcv_nxt, 0, F_RST, 0, NULL, 0, NULL, 0);
+    KCHECK(quiet(50));
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    /* RFC 5961: one elsewhere in the window gets a challenge ACK. */
+    inject(80, k.port, rcv_nxt + 100, 0, F_RST, 0, NULL, 0, NULL, 0);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(ack.ack, rcv_nxt);
+    /* An old SYN (not beyond rcv_nxt): a challenge ACK, no reset, kept. */
+    inject(80, k.port, rcv_nxt - 1000, 0, F_SYN, 65535, NULL, 0, NULL, 0);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(ack.ack, rcv_nxt);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    /* Its port is not free for a bind without REUSEADDR; with it, it is. */
+    struct sock *b;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &b), 0);
+    KCHECK_EQ(sock_bind(b, 0, k.port), -EADDRINUSE);
+    sock_close(b);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &b), 0);
+    sock_setopt(b, SOCKET_OPT_REUSEADDR, 1);
+    KCHECK_EQ(sock_bind(b, 0, k.port), 0);
+    sock_close(b);
+    /* 2 x MSL later (the test clock), it is gone. */
+    tcp_test_clock_advance(2ull * tcp_msl_ms + 1);
+    KCHECK_EQ(tcp_time_wait_records(), records);
+    /* Nobody answers for it now (the firewall keeps the closed port). */
+    inject(80, k.port, rcv_nxt, snd_nxt, F_ACK, 65535, NULL, 0, "x", 1);
+    KCHECK(quiet(50));
+}
+
+KTEST(tcp_time_wait_record_answers_as_the_socket_did)
+{
+    harness_start(1500);
+    tcp_test_clock_start();
+    tw_record_body(ktest_ctx);
+    tcp_test_clock_stop();
+    abort_leftovers();
+    harness_stop();
+}
+
+/*
+ * K1060: a SYN for the four numbers of a connection in TIME_WAIT. Before,
+ * every one got a challenge ACK, and the client's reset that answers it
+ * was ignored (RFC 1337): the client could not use its port again for
+ * 60 s. Now a SYN beyond the old sequence numbers (or, with timestamps,
+ * with a newer TSval) ends TIME_WAIT and reaches the listener, whose new
+ * connection starts beyond the old one's numbers; an old SYN is still
+ * challenged (RFC 5961). For a record, and for a socket its program still
+ * holds.
+ */
+/* Server side: `from`:`port` connects to l (18080), is accepted, and the
+ * server closes first (or only shuts its side, `keep`); the peer's FIN
+ * puts our side into TIME_WAIT. With `ts`, both sides use timestamps,
+ * the peer's TSvals from `*tsval` on. Our last sequence number in *snd. */
+static void server_closes_first(struct ktest_context *ktest_ctx, struct sock *l,
+                                uint16_t port, uint32_t isn, bool keep, bool ts,
+                                uint32_t *tsval, uint32_t *snd, struct sock **held)
+{
+    if (held != NULL)
+        *held = NULL;
+    thread_sleep_ms(5);
+    tap_clear();                                /* (what the last one left) */
+    uint8_t options[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    size_t olen = 8;
+    if (ts) {
+        ts_option(options + 8, (*tsval)++, 0);
+        olen = 20;
+    }
+    inject(port, 18080, isn, 0, F_SYN, 8192, options, olen, NULL, 0);
+    struct seen synack;
+    KCHECK(take(&synack, WAIT_MS));
+    KCHECK_EQ(synack.flags, F_SYN | F_ACK);
+    KCHECK_EQ(synack.ack, isn + 1);
+    KCHECK_EQ(synack.ts, ts);
+    uint8_t t[12];
+    ts_option(t, (*tsval)++, synack.tsval);
+    inject(port, 18080, isn + 1, synack.seq + 1, F_ACK, 8192, ts ? t : NULL, ts ? 12 : 0,
+           NULL, 0);
+    struct sock *a = NULL;
+    uint64_t end = timer_uptime_ms() + 1000;
+    while (sock_accept(l, &a) != 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    KCHECK(a != NULL);
+    if (keep)
+        KCHECK_EQ(sock_shutdown(a, SOCKET_SHUT_WRITE), 0);
+    else
+        sock_close(a);
+    struct seen fin;
+    do                                          /* (the accept's window update first) */
+        KCHECK(take(&fin, WAIT_MS));
+    while (fin.flags == F_ACK);
+    KCHECK_EQ(fin.flags, F_FIN | F_ACK);
+    ts_option(t, (*tsval)++, fin.tsval);
+    inject(port, 18080, isn + 1, fin.seq + 1, F_ACK | F_FIN, 8192, ts ? t : NULL, ts ? 12 : 0,
+           NULL, 0);
+    struct seen ack;
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(ack.ack, isn + 2);
+    *snd = fin.seq + 1;
+    if (keep) {
+        *held = a;                              /* (the caller closes it) */
+        KCHECK_EQ(a->tcp.state, SOCKET_STATE_TIME_WAIT);
+    }
+}
+
+/* A new SYN reaches the listener: SYN-ACK beyond the old numbers, then
+ * the connection is accepted. */
+static void reuse_reaches_listener(struct ktest_context *ktest_ctx, struct sock *l,
+                                   uint16_t port, uint32_t isn, uint32_t old_snd, bool ts,
+                                   uint32_t *tsval)
+{
+    uint8_t options[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    if (ts)
+        ts_option(options + 8, (*tsval)++, 0);
+    inject(port, 18080, isn, 0, F_SYN, 8192, options, ts ? 20 : 8, NULL, 0);
+    struct seen synack;
+    KCHECK(take(&synack, WAIT_MS));
+    KCHECK_EQ(synack.flags, F_SYN | F_ACK);
+    KCHECK_EQ(synack.ack, isn + 1);
+    KCHECK(SEQ_GEQ(synack.seq, old_snd + 65537));   /* beyond the old ones */
+    uint8_t t[12];
+    ts_option(t, (*tsval)++, synack.tsval);
+    inject(port, 18080, isn + 1, synack.seq + 1, F_ACK, 8192, ts ? t : NULL, ts ? 12 : 0,
+           NULL, 0);
+    struct sock *a = NULL;
+    uint64_t end = timer_uptime_ms() + 1000;
+    while (sock_accept(l, &a) != 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    KCHECK(a != NULL);
+    if (a != NULL) {
+        KCHECK_EQ(a->tcp.state, SOCKET_STATE_ESTABLISHED);
+        KCHECK_EQ(a->remote_port, port);
+        conn_drop(&(struct conn){ .s = a });
+    }
+    thread_sleep_ms(5);
+    tap_clear();                                /* its window update and reset */
+}
+
+static void tw_reuse_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    uint32_t tsval = 0, snd = 0;
+    struct seen ack;
+
+    /* 1. A record (the server's program closed first). */
+    size_t records = tcp_time_wait_records();
+    server_closes_first(ktest_ctx, l, 5101, 50000, false, false, &tsval, &snd, NULL);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    /* An old SYN: challenged, never answered with a SYN-ACK. */
+    inject(5101, 18080, 50001, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);
+    KCHECK_EQ(ack.ack, 50002);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    /* A newer one (sequence beyond rcv_nxt): a new connection. */
+    reuse_reaches_listener(ktest_ctx, l, 5101, 50002 + 100000, snd, false, &tsval);
+    KCHECK_EQ(tcp_time_wait_records(), records);
+
+    /* 2. A socket still held by its program (it only shut its side). */
+    struct sock *held = NULL;
+    server_closes_first(ktest_ctx, l, 5102, 60000, true, false, &tsval, &snd, &held);
+    KCHECK(held != NULL);
+    reuse_reaches_listener(ktest_ctx, l, 5102, 60002 + 5000, snd, false, &tsval);
+    if (held != NULL) {
+        KCHECK_EQ(held->tcp.state, SOCKET_STATE_CLOSED);    /* its TIME_WAIT ended */
+        sock_close(held);
+    }
+
+    /* 3. Timestamps on both sides: a SYN with a LOWER sequence number but
+     * a newer TSval is new too (RFC 6191); one with an older TSval is
+     * an old duplicate (PAWS) and challenged. */
+    tsval = 1000;
+    records = tcp_time_wait_records();
+    server_closes_first(ktest_ctx, l, 5103, 70000, false, true, &tsval, &snd, NULL);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    uint8_t old_ts[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    ts_option(old_ts + 8, 10, 0);               /* older than TS.Recent */
+    inject(5103, 18080, 70002 + 100000, 0, F_SYN, 8192, old_ts, 20, NULL, 0);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.flags, F_ACK);                /* challenged (PAWS), not new */
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    reuse_reaches_listener(ktest_ctx, l, 5103, 70000 - 50000, snd, true, &tsval);
+    KCHECK_EQ(tcp_time_wait_records(), records);
+
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.time_wait_reopened, before.time_wait_reopened + 3);
+}
+
+KTEST(tcp_a_newer_syn_ends_time_wait_and_reaches_the_listener)
+{
+    harness_start(1500);
+    struct sock *l = listener(8);
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        tw_reuse_body(ktest_ctx, l);
+        sock_close(l);
+    }
+    abort_leftovers();
+    harness_stop();
+}
+
+/*
+ * K1061: one account can't take all the sockets' memory. As uid 4244,
+ * connections with the biggest buffers (512 KiB each) until refused: the
+ * account stops at its share, half the system's; another account and
+ * root still connect. Before, the account took all 32 MiB and every
+ * connect in the system failed.
+ */
+#define K1061_UID   4244
+
+static int k1061_connect(uint32_t uid, struct sock **out)
+{
+    const struct cred who = { uid, uid, 0 };
+    struct cred old = cred_set_current(who);
+    struct sock *s = NULL;
+    int err = sock_create(SOCKET_STREAM, &s);
+    if (err == 0) {
+        sock_setopt(s, SOCKET_OPT_NONBLOCK, 1);
+        sock_setopt(s, SOCKET_OPT_SEND_BUFFER, SOCKET_BUFFER_MAX);
+        sock_setopt(s, SOCKET_OPT_RECV_BUFFER, SOCKET_BUFFER_MAX);
+        err = sock_connect(s, PEER, 80);
+        if (err == -EINPROGRESS)
+            err = 0;
+    }
+    cred_set_current(old);
+    if (err != 0 && s != NULL) {
+        sock_close(s);
+        s = NULL;
+    }
+    *out = s;
+    return err;
+}
+
+KTEST(tcp_one_account_gets_only_its_share_of_socket_memory)
+{
+    harness_start(1500);
+    enum { MOST = SOCKET_MEMORY_MAX / (2 * SOCKET_BUFFER_MAX) + 2 };
+    static struct sock *mine[MOST];
+    uint64_t refusals = sock_refusals();
+    size_t n = 0;
+    int err = 0;
+    while (n < MOST && (err = k1061_connect(K1061_UID, &mine[n])) == 0)
+        n++;
+    uint32_t used = sock_user_memory(K1061_UID);
+    struct sock *other = NULL, *root = NULL;
+    int other_err = k1061_connect(K1061_UID + 1, &other);
+    int root_err = k1061_connect(UID_ROOT, &root);
+    for (size_t i = 0; i < n; i++)              /* first: a failed check must not leak them */
+        conn_drop(&(struct conn){ .s = mine[i] });
+    conn_drop(&(struct conn){ .s = other });
+    conn_drop(&(struct conn){ .s = root });
+    KCHECK_EQ(err, -ENOBUFS);
+    KCHECK(n < MOST);
+    KCHECK(used <= SOCKET_MEMORY_PER_USER);
+    KCHECK(used + 2 * SOCKET_BUFFER_MAX > SOCKET_MEMORY_PER_USER);   /* it got its share */
+    KCHECK_EQ(other_err, 0);
+    KCHECK_EQ(root_err, 0);
+    KCHECK(sock_refusals() > refusals);         /* and the log said which rule */
+    KCHECK_EQ(sock_user_memory(K1061_UID), 0);  /* all given back */
     tap_clear();
     harness_stop();
 }
