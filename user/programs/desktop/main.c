@@ -826,7 +826,9 @@ static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
  * Open > menu come as DM_APP + their index in apps[]. */
 enum { DM_NONE, DM_ALIGN, DM_SHOW_DESKTOP, DM_SORT_NAME, DM_SORT_DATE, DM_SORT_TYPE,
        DM_SORT_SIZE, DM_REFRESH, DM_PASTE, DM_NEW_FOLDER, DM_NEW_TEXT, DM_SETTINGS,
-       DM_TERMINAL, DM_ALL_APPS, DM_APP = 1000 };
+       DM_TERMINAL, DM_ALL_APPS, DM_AUTO_ARRANGE, DM_ICON_SETTINGS,
+       DM_SIZE = 900,                   /* + enum desk_icon_size (K1023) */
+       DM_APP = 1000 };
 
 
 static void desktop_menu_chosen(int id, void *context)
@@ -836,8 +838,21 @@ static void desktop_menu_chosen(int id, void *context)
         app_launch(id - DM_APP, NULL);
         return;
     }
+    if (id >= DM_SIZE && id < DM_SIZE + DESK_ICON_SIZES) {
+        icons_set_size((enum desk_icon_size)(id - DM_SIZE));
+        return;
+    }
     switch (id) {
-    case DM_ALIGN:        icons_align(); break;
+    /* K1023: Windows' View switches (desk_icons.h; Settings > Desktop icons
+     * has them too, with the margins and gaps) */
+    case DM_AUTO_ARRANGE: icons_set_arrange(icons_prefs()->arrange != DESK_ARRANGE_AUTO); break;
+    case DM_ALIGN:        icons_set_snap(!icons_prefs()->snap); break;
+    case DM_ICON_SETTINGS: {
+        const char *argv[] = { "settings", "personalisation/desktop-icons" };
+        if (program_launch_argv("settings", argv, 2) < 0)
+            message_box("Desktop", "Settings couldn't be opened.", "info");
+        break;
+    }
     case DM_SHOW_DESKTOP: windows_show_desktop(); break;
     case DM_SORT_NAME:    icons_sort(SORT_NAME); break;
     case DM_SORT_DATE:    icons_sort(SORT_DATE); break;
@@ -908,9 +923,27 @@ void desktop_menu_open(int32_t x, int32_t y)
 {
     bool icons = icons_available();
     enum sort_key by = icons_sort_key();
+    /* K1023: as Windows' View menu - the size, Auto arrange and Align to
+     * grid (both check marks; Align is greyed while Auto arrange decides),
+     * then the rest of the layout in Settings. */
+    const struct desk_icon_prefs *ip = icons_prefs();
+    bool automatic = ip->arrange == DESK_ARRANGE_AUTO;
     const struct menu_item view[] = {
-        { .label = "Align icons to grid", .mark = KUI_MARK_GRID, .disabled = !icons,
-          .id = DM_ALIGN },
+        { .label = "Extra large icons", .chosen = ip->size == DESK_ICON_XLARGE,
+          .disabled = !icons, .id = DM_SIZE + DESK_ICON_XLARGE },
+        { .label = "Large icons", .chosen = ip->size == DESK_ICON_LARGE, .disabled = !icons,
+          .id = DM_SIZE + DESK_ICON_LARGE },
+        { .label = "Medium icons", .chosen = ip->size == DESK_ICON_MEDIUM, .disabled = !icons,
+          .id = DM_SIZE + DESK_ICON_MEDIUM },
+        { .label = "Small icons", .chosen = ip->size == DESK_ICON_SMALL, .disabled = !icons,
+          .id = DM_SIZE + DESK_ICON_SMALL },
+        { .label = NULL },
+        { .label = "Auto arrange icons", .checked = automatic, .disabled = !icons,
+          .id = DM_AUTO_ARRANGE },
+        { .label = "Align icons to grid", .checked = automatic || ip->snap,
+          .disabled = !icons || automatic, .id = DM_ALIGN },
+        { .label = "Icon layout...", .mark = KUI_MARK_GEAR, .id = DM_ICON_SETTINGS },
+        { .label = NULL },
         { .label = "Show desktop", .mark = KUI_MARK_DESKTOP, .keys = "Super+D",
           .id = DM_SHOW_DESKTOP },
     };
@@ -929,7 +962,8 @@ void desktop_menu_open(int32_t x, int32_t y)
     struct menu_item open[APP_CATEGORY_COUNT + 2];
     int open_count = open_menu_items(open);
     const struct menu_item items[] = {
-        { .label = "View", .mark = KUI_MARK_GRID, .sub = view, .sub_count = 2 },
+        { .label = "View", .mark = KUI_MARK_GRID, .sub = view,
+          .sub_count = (int)(sizeof view / sizeof view[0]) },
         { .label = "Sort by", .mark = KUI_MARK_SORT, .sub = sort, .sub_count = 4,
           .disabled = !icons },
         { .label = "Refresh", .mark = KUI_MARK_REFRESH, .keys = "F5", .disabled = !icons,

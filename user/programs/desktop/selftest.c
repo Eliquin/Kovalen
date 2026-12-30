@@ -53,8 +53,8 @@ static void arrange_rules(void)
           cells[4].row);
 
     /* Saved places first, the rest in the free cells around them. */
-    want[0] = (struct place_want){ true, 2, 3 };
-    want[3] = (struct place_want){ true, 0, 1 };
+    want[0] = (struct place_want){ .saved = true, .column = 2, .row = 3 };
+    want[3] = (struct place_want){ .saved = true, .column = 0, .row = 1 };
     places_arrange(want, 5, 3, 4, cells, &more);
     CHECK(at(&cells[0], 2, 3) && at(&cells[3], 0, 1), "the saved ones where they were saved");
     CHECK(at(&cells[1], 0, 0) && at(&cells[2], 0, 2) && at(&cells[4], 0, 3),
@@ -63,8 +63,8 @@ static void arrange_rules(void)
 
     /* Two names saved on one cell: the first in name order keeps it. */
     memset(want, 0, sizeof want);
-    want[1] = (struct place_want){ true, 1, 1 };
-    want[2] = (struct place_want){ true, 1, 1 };
+    want[1] = (struct place_want){ .saved = true, .column = 1, .row = 1 };
+    want[2] = (struct place_want){ .saved = true, .column = 1, .row = 1 };
     places_arrange(want, 3, 3, 4, cells, &more);
     CHECK(at(&cells[1], 1, 1), "the first keeps the cell");
     CHECK(at(&cells[0], 0, 0) && at(&cells[2], 0, 1), "the other takes a free one: (%d,%d)",
@@ -73,7 +73,7 @@ static void arrange_rules(void)
     /* A cell off a smaller grid (a smaller screen): placed elsewhere; the
      * same want on the big grid puts it back. */
     memset(want, 0, sizeof want);
-    want[0] = (struct place_want){ true, 5, 0 };
+    want[0] = (struct place_want){ .saved = true, .column = 5, .row = 0 };
     places_arrange(want, 2, 3, 4, cells, &more);
     CHECK(at(&cells[0], 0, 0) && at(&cells[1], 0, 1), "off the grid: the first free cell");
     places_arrange(want, 2, 8, 4, cells, &more);
@@ -83,7 +83,7 @@ static void arrange_rules(void)
      * last ones in name order are not shown - also when one was saved on
      * the "more" cell. */
     memset(want, 0, sizeof want);
-    want[1] = (struct place_want){ true, 2, 1 };
+    want[1] = (struct place_want){ .saved = true, .column = 2, .row = 1 };
     shown = places_arrange(want, 8, 3, 2, cells, &more);
     CHECK(more && shown == 5, "eight in six cells: five shown and \"more\" (%lu)",
           (unsigned long)shown);
@@ -98,11 +98,12 @@ static void arrange_rules(void)
     CHECK(!more && shown == 6, "six in six cells: all of them");
 }
 
-/* places_move and places_align. */
+/* places_move. */
 static void move_rules(void)
 {
     /* 4 x 3 cells; icons at (0,0) (0,1) (0,2). */
-    struct icon_cell start[3] = { { 0, 0 }, { 0, 1 }, { 0, 2 } }, cells[3];
+    struct icon_cell start[3] = { { .column = 0, .row = 0 }, { .column = 0, .row = 1 },
+                                  { .column = 0, .row = 2 } }, cells[3];
     bool moving[3] = { true, true, false };
     memcpy(cells, start, sizeof cells);
     CHECK(places_move(cells, 3, moving, 0, 2, 0, 4, 3, false), "moved");
@@ -142,12 +143,6 @@ static void move_rules(void)
     memcpy(cells, start, sizeof cells);
     CHECK(!places_move(cells, 3, one, 0, 0, 0, 4, 3, false), "no offset: not moved");
 
-    /* Align: the gaps close, the reading order stays. */
-    struct icon_cell spread[3] = { { 2, 1 }, { 0, 2 }, { 3, 0 } };
-    places_align(spread, 3, 4, 3);
-    CHECK(at(&spread[1], 0, 0) && at(&spread[0], 0, 1) && at(&spread[2], 0, 2),
-          "aligned in reading order: (%d,%d) (%d,%d) (%d,%d)", spread[0].column,
-          spread[0].row, spread[1].column, spread[1].row, spread[2].column, spread[2].row);
 }
 
 /* Does `path`'s text contain `part`? */
@@ -174,7 +169,8 @@ static void settings_round_trip(const char *root)
     memset(long_name, 'q', 200);
     long_name[200] = '\0';
     const char *names[] = { "a.txt", "Folder", "odd \"name\", with, commas = [and] \\", long_name };
-    struct icon_cell cells[4] = { { 3, 1 }, { 0, 0 }, { 7, 2 }, { 1, 4 } };
+    struct icon_cell cells[4] = { { .column = 3, .row = 1 }, { .column = 0, .row = 0 },
+                                  { .column = 7, .row = 2 }, { .column = 1, .row = 4 } };
 
     struct settings *s = settings_open_in(root, "desktop");
     CHECK(s != NULL, "opened the settings in %s", root);
@@ -195,7 +191,7 @@ static void settings_round_trip(const char *root)
 
     /* Only new names (a screen change, new icons): the old entries stay. */
     const char *more_names[] = { "a.txt", "new.txt" };
-    struct icon_cell moved[2] = { { 0, 3 }, { 2, 2 } };
+    struct icon_cell moved[2] = { { .column = 0, .row = 3 }, { .column = 2, .row = 2 } };
     places_store(s, more_names, moved, 2, false);
     CHECK(places_get(s, "a.txt", &column, &row) && column == 3 && row == 1,
           "a saved place is not overwritten: (%d,%d)", (int)column, (int)row);
@@ -211,7 +207,7 @@ static void settings_round_trip(const char *root)
           "names gone are forgotten: %lu left", (unsigned long)places_count(s));
 
     /* Not shown (no room): its entry stays as it is. */
-    struct icon_cell hidden[2] = { { -1, -1 }, { 2, 2 } };
+    struct icon_cell hidden[2] = { { .column = -1, .row = -1 }, { .column = 2, .row = 2 } };
     places_store(s, more_names, hidden, 2, true);
     CHECK(places_get(s, "a.txt", &column, &row) && column == 0 && row == 3,
           "a hidden icon keeps its saved place");
@@ -265,6 +261,46 @@ static void settings_round_trip(const char *root)
     file_delete(path);
 }
 
+/* K1023: free places ("@X,Y,NAME") beside cells, written and read back;
+ * a rename keeps a free place; a cell store over a free one replaces it. */
+static void free_round_trip(const char *root)
+{
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/desktop.conf", root);
+    const char *names[] = { "free.txt", "cell.txt", "far.txt" };
+    struct icon_cell cells[3] = {
+        { .column = 3, .row = 2, .free = true, .x = 333, .y = 211 },
+        { .column = 1, .row = 4 },
+        { .column = 0, .row = 0, .free = true, .x = 99999, .y = 5 },    /* can't be read back */
+    };
+    struct settings *s = settings_open_in(root, "desktop");
+    CHECK(s != NULL && places_store(s, names, cells, 3, true) == 0, "free places saved");
+    settings_close(s);
+    CHECK(file_says(path, "\"@333,211,free.txt\"") && file_says(path, "\"1,4,cell.txt\""),
+          "written as @X,Y and as a cell");
+    s = settings_open_in(root, "desktop");
+    struct place_want w;
+    places_want(s, "free.txt", &w);
+    CHECK(w.saved && w.free && w.x == 333 && w.y == 211, "a free place read back");
+    int32_t column, row;
+    CHECK(!places_get(s, "free.txt", &column, &row), "a free place is not a cell");
+    places_want(s, "cell.txt", &w);
+    CHECK(w.saved && !w.free && w.column == 1 && w.row == 4, "a cell read back");
+    places_want(s, "far.txt", &w);
+    CHECK(!w.saved, "a place too far to read back is not saved");
+    places_rename(s, "free.txt", "moved.txt");
+    places_want(s, "moved.txt", &w);
+    CHECK(w.saved && w.free && w.x == 333 && w.y == 211, "renamed: the free place goes with it");
+    struct icon_cell snapped[1] = { { .column = 2, .row = 2 } };
+    const char *one[] = { "moved.txt" };
+    places_store(s, one, snapped, 1, true);
+    places_want(s, "moved.txt", &w);
+    CHECK(w.saved && !w.free && w.column == 2 && w.row == 2, "snapped: saved as a cell");
+    places_forget(s);
+    settings_close(s);
+    file_delete(path);
+}
+
 /* ------------------------------------------------- the microphone pill -- */
 
 void micpill_selftest(void)
@@ -315,6 +351,7 @@ void places_selftest(const char *root)
     arrange_rules();
     move_rules();
     settings_round_trip(root);
+    free_round_trip(root);
 }
 
 /* ------------------------------------------------------------- the jobs -- */

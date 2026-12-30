@@ -70,6 +70,7 @@
 #include "settings.h"
 #include "system_prefs.h"
 #include "panel_items.h"
+#include "desk_icons.h"
 #include "clipboard.h"
 #include "app_catalog.h"
 #include "wm/cursor.h"
@@ -519,8 +520,15 @@ enum sort_key icons_sort_key(void);
 /* The desktop's folder (/home/NAME/Desktop), or NULL without icons. */
 const char *icons_folder(void);
 void icons_scene(bool on);              /* the shell scene's empty Desktop */
-void     icons_align(void);
-/* desktop.conf was changed by someone else: the saved places again. */
+void icons_scene_at(const char *folder);    /* ... its icons' layouts (K1023) */
+/* K1023: the View menu's switches (written to desktop.conf's
+ * [desktop-icons] and applied at once), and what they are now. */
+void     icons_set_arrange(bool automatic);
+void     icons_set_snap(bool snap);
+void     icons_set_size(enum desk_icon_size size);
+const struct desk_icon_prefs *icons_prefs(void);
+/* desktop.conf was changed by someone else (Settings, `config`): the
+ * layout settings ([desktop-icons]) and the saved places again. */
 void     icons_settings_changed(void);
 /* `desktop --selftest [trash-rename | places | jobs]`: the icons' rules
  * in a folder of /tmp (`only` NULL: all of them; "trash-rename": a drop
@@ -550,11 +558,18 @@ void     jobs_selftest(const char *root);
  * desktop.conf's [icons]. See places.c.
  */
 struct icon_cell {
-    int16_t column, row;                /* -1: not shown (no room)         */
+    int16_t column, row;                /* -1: not shown (no room); for a
+                                           free one the nearest cell (its
+                                           place in the reading order)     */
+    bool    free;                       /* K1023: at a pixel, not a cell:  */
+    int32_t x, y;                       /* its logical offset at 100 %
+                                           (desk_icons.h), saved as such   */
 };
 struct place_want {
     bool    saved;                      /* a saved place, at:              */
     int32_t column, row;
+    bool    free;                       /* K1023: saved at a pixel, x, y   */
+    int32_t x, y;                       /* (logical, 100 %) instead        */
 };
 #define PLACE_KEY_SIZE 18               /* "p" + 16 hex digits + '\0'      */
 /* Put `count` icons (in name order) into the grid: saved places first
@@ -569,13 +584,15 @@ size_t places_arrange(const struct place_want *want, size_t count, int32_t colum
  * The others stay. False if nothing moved (no offset, no memory). */
 bool   places_move(struct icon_cell *cells, size_t count, const bool *moving, size_t first,
                    int32_t dc, int32_t dr, int32_t columns, int32_t rows, bool more);
-/* Close the gaps: the shown icons, in reading order of their cells, into
- * the first cells. */
-void   places_align(struct icon_cell *cells, size_t count, int32_t columns, int32_t rows);
-/* The saved place of `name`, if there is one. */
+/* The saved cell of `name`, if there is one (a free place is not a cell:
+ * false). */
 bool   places_get(struct settings *s, const char *name, int32_t *column, int32_t *row);
-/* Save the shown icons' cells (`all`: every one, and entries of names not
- * in `names` go; else only names with no entry yet) and save the file.
+/* The saved place of `name`, a cell or (K1023) a free one: want->saved
+ * says if there is one. */
+void   places_want(struct settings *s, const char *name, struct place_want *want);
+/* Save the shown icons' places - cells, or free ones as "@X,Y,NAME"
+ * (`all`: every one, and entries of names not in `names` go; else only
+ * names with no entry yet) and save the file.
  * At most PLACES_MAX entries are kept. 0 or the save's error. */
 int    places_store(struct settings *s, const char *const *names,
                     const struct icon_cell *cells, size_t count, bool all);

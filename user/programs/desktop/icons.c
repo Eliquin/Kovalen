@@ -9,23 +9,41 @@
  * (the menu's New items are greyed). Names starting with '.' are hidden,
  * as in Files.
  *
- * THE GRID (places.c has the rules)
+ * THE GRID (places.c has the rules; desk_icons.h the maths, K1023)
  * The icons stand in the cells of a grid over the work area (the screen
- * less the panel or the taskbar). Until the person puts one somewhere,
- * they fill the columns from the top left, top to bottom and then the
- * next column, sorted as Files sorts by name: folders first, then "file2"
- * before "file10". An icon dragged onto the wallpaper itself (not onto a
- * folder icon or a window) MOVES THERE - snapped to the cell under it;
- * several selected ones keep their places to each other - and every
- * shown icon's cell is saved by name in the person's desktop.conf
- * ([icons]). New icons then take the free cells around the placed ones,
- * and keep them. The wallpaper's menu has "Sort by name" (the saved
- * places are forgotten) and "Align to grid" (the gaps close up, column
- * by column, the order staying). A renamed icon keeps its place.
- * More icons than cells: the bottom right cell says "N more" and opens
- * the folder in Files. A smaller screen or work area (the other layout)
- * puts icons whose cells are off it into free cells, without changing
+ * less the panel or the taskbar), laid out by the person's choices in
+ * desktop.conf [desktop-icons] (Settings > Personalisation > Desktop
+ * icons, and the wallpaper menu's View): the size (small, medium, large,
+ * extra large: 32/48/64/96 px, times the system scale), the corner they
+ * start from, the distances from its two edges and the gaps between the
+ * columns and the rows - the same between every two, so the second
+ * column and the fifth row keep the distances. The defaults are the grid
+ * of before: medium, from the top left, 10 px in, no gaps. They fill
+ * columns from the start corner, sorted as Files sorts by name: folders
+ * first, then "file2" before "file10".
+ * Two ways, as on Windows:
+ *   Auto arrange    the icons always fill the grid in the sort order
+ *                   (the menu's Sort by), nothing is saved, a drag onto
+ *                   the wallpaper is refused (K1028: Windows reorders);
+ *   placed by you   (the default) an icon dragged onto the wallpaper
+ *                   itself (not onto a folder icon or a window) MOVES
+ *                   THERE - with "Align icons to grid" (the default)
+ *                   snapped to the cell under it, without it exactly
+ *                   where it was dropped ("@X,Y,NAME" in [icons], at
+ *                   100 % scale from the start corner). Several selected
+ *                   ones keep their places to each other. Every shown
+ *                   icon's place is saved by name in [icons].
+ * New icons take the free cells around the placed ones, and keep them.
+ * Auto arrange on arranges; off again keeps the places they have then
+ * (saved). Align on snaps every free icon to its nearest free cell. A
+ * renamed icon keeps its place.
+ * More icons than cells: the last cell says "N more" and opens the
+ * folder in Files. A smaller screen or work area, another scale, size or
+ * distance puts icons whose places are off it onto it (a free one pulled
+ * in, or into the nearest free cell; never on another), without changing
  * what is saved - until the person moves something.
+ * Pictures other than 48 px are scaled smoothly from the 48 px ones and
+ * kept (K1027: bigger source pictures).
  * The pictures are the ones Files uses for the same kinds (folder,
  * picture, program, file: fileops' kind_icon_name).
  *
@@ -51,7 +69,9 @@
  *   Alt+Enter            Properties (`files --properties PATH`)
  *   right-click          an icon: Open, Cut, Copy, Rename, Delete,
  *                        Properties; the wallpaper: New folder, New text
- *                        file, Paste, and the desktop's own items (main.c)
+ *                        file, Paste, View (the size, Auto arrange, Align
+ *                        icons to grid, Icon layout... opens Settings),
+ *                        and the desktop's own items (main.c)
  * New folder and New text file are made at once under a free name -
  * "New folder", "New folder (2)"... (fileops' free_destination) - and
  * the in-place rename starts on them.
@@ -81,11 +101,9 @@
 #include "fileops/fileops.h"
 #include "look/edit.h"
 
-#define CELL_W          86          /* one icon with its name             */
-#define CELL_H          92
-#define GRID_MARGIN     10
-#define ICON_PX         48
-#define LABEL_TOP       56          /* the name, below the picture        */
+/* The cells' sizes, margins and gaps come from the person's choices
+ * (K1023, desk_icons.h): icons.grid. The defaults are the grid of before
+ * (86 x 92 cells, 10 px in, a 48 px picture). */
 #define POLL_MS         2000        /* look at the folder this often      */
 #define JOB_POLL_MS     100         /* ... at a running copy              */
 #define JOB_BOX_MS      600         /* a copy this long gets its box      */
@@ -126,8 +144,14 @@ static struct {
     uint32_t        drop_modifiers;
     uint32_t        drop_action;
     bool            drop_known;
+    /* How they are laid out (K1023): the person's choices, and the grid
+     * they make on the work area now. */
+    struct desk_icon_prefs prefs;
+    bool            prefs_read;
+    struct desk_grid grid;
     /* Where each icon stands (places.c), in step with list.items. */
     struct icon_cell *cells;            /* column -1: not shown (no room)  */
+    struct gfx_rect *at;                /* each shown one's box on screen  */
     long           *order;              /* the shown ones, reading order   */
     long            shown;              /* how many                        */
     bool            more;               /* the last cell says "N more"     */
@@ -142,40 +166,43 @@ static struct {
 
 /* ------------------------------------------------------------- grid -- */
 
-static struct gfx_rect grid_area(void)
+/* The grid for the work area, the person's choices and the system
+ * scale now. */
+static void grid_now(struct desk_grid *g)
 {
     struct gfx_rect w = work_area();
-    return gfx_rect_make(w.x + GRID_MARGIN, w.y + GRID_MARGIN, w.w - 2 * GRID_MARGIN,
-                         w.h - 2 * GRID_MARGIN);
-}
-
-/* How many cells fit across and down the work area (at least one). */
-static void grid_size(int32_t *columns, int32_t *rows)
-{
-    struct gfx_rect a = grid_area();
-    *columns = a.w / CELL_W < 1 ? 1 : a.w / CELL_W;
-    *rows = a.h / CELL_H < 1 ? 1 : a.h / CELL_H;
+    desk_grid_make(g, &icons.prefs, w.x, w.y, w.w, w.h, desktop.choices.scale, 0);
 }
 
 static struct gfx_rect cell_at(int32_t column, int32_t row)
 {
-    struct gfx_rect a = grid_area();
-    return gfx_rect_make(a.x + column * CELL_W, a.y + row * CELL_H, CELL_W, CELL_H);
+    int32_t x, y;
+    desk_grid_cell_screen(&icons.grid, column, row, &x, &y);
+    return gfx_rect_make(x, y, icons.grid.cell_w, icons.grid.cell_h);
+}
+
+/* A box at a logical position (desk_icons.h) on the screen. */
+static struct gfx_rect box_at(int32_t lx, int32_t ly)
+{
+    int32_t x, y;
+    desk_grid_to_screen(&icons.grid, lx, ly, &x, &y);
+    return gfx_rect_make(x, y, icons.grid.cell_w, icons.grid.cell_h);
 }
 
 /* Is icon `index` on the screen (in a cell)? */
 static bool is_shown(long index)
 {
     return icons.available && index >= 0 && index < (long)icons.list.count &&
-           icons.cells != NULL && icons.cells[index].column >= 0;
+           icons.cells != NULL && icons.at != NULL && icons.cells[index].column >= 0;
 }
 
 static struct gfx_rect cell_rect(long index)
 {
-    return cell_at(icons.cells[index].column, icons.cells[index].row);
+    return icons.at[index];
 }
 
-/* The "N more" cell, bottom right, when not every icon fits. */
+/* The "N more" cell, the last one (bottom right from the start corner),
+ * when not every icon fits. */
 static struct gfx_rect more_rect(void)
 {
     return cell_at(icons.columns - 1, icons.rows - 1);
@@ -190,13 +217,15 @@ static struct gfx_rect hit_rect(long index)
 static struct gfx_rect rename_rect(long index)
 {
     struct gfx_rect c = cell_rect(index);
-    return gfx_rect_make(c.x - 12, c.y + LABEL_TOP, c.w + 24, desktop.font->line_height + 10);
+    return gfx_rect_make(c.x - 12, c.y + icons.grid.label_top, c.w + 24,
+                         desktop.font->line_height + 10);
 }
 
-/* All of the grid (to repaint after the icons moved). */
+/* All of the grid (to repaint after the icons moved): the work area, a
+ * little beyond for the rename box and the selection. */
 static struct gfx_rect grid_damage(void)
 {
-    return gfx_rect_inset(grid_area(), -GRID_MARGIN);
+    return gfx_rect_inset(work_area(), -16);
 }
 
 static long icon_at(int32_t x, int32_t y)
@@ -301,74 +330,211 @@ static const char **all_names(void)
     return names;
 }
 
+/* The reading order: by logical column (from the start side), then
+ * along it from the start edge (K1023: a free icon by its nearest
+ * column, then by where it stands). */
+struct rank {
+    long    index;
+    int32_t column, ly, lx;
+};
+
+static int rank_compare(const void *a, const void *b)
+{
+    const struct rank *x = a, *y = b;
+    if (x->column != y->column)
+        return x->column < y->column ? -1 : 1;
+    if (x->ly != y->ly)
+        return x->ly < y->ly ? -1 : 1;
+    if (x->lx != y->lx)
+        return x->lx < y->lx ? -1 : 1;
+    return x->index < y->index ? -1 : x->index > y->index;
+}
+
+/* Sort `n` ranks (a merge sort through `tmp`, n long: stable, n log n
+ * for a desktop with thousands of icons; the library has no qsort). */
+static void ranks_sort(struct rank *r, struct rank *tmp, size_t n)
+{
+    for (size_t width = 1; width < n; width *= 2) {
+        for (size_t lo = 0; lo < n; lo += 2 * width) {
+            size_t mid = lo + width < n ? lo + width : n;
+            size_t hi = lo + 2 * width < n ? lo + 2 * width : n;
+            size_t a = lo, b = mid, k = lo;
+            while (a < mid && b < hi)
+                tmp[k++] = rank_compare(&r[b], &r[a]) < 0 ? r[b++] : r[a++];
+            while (a < mid)
+                tmp[k++] = r[a++];
+            while (b < hi)
+                tmp[k++] = r[b++];
+        }
+        memcpy(r, tmp, n * sizeof *r);
+    }
+}
+
+/* A shown icon's record from its logical position: the nearest cell (its
+ * place in the reading order), and the pixel offset at 100 % unless it
+ * stands exactly on that cell - then it is saved as the cell. */
+static struct icon_cell cell_from_logical(int32_t lx, int32_t ly)
+{
+    int32_t column, row, cx, cy;
+    desk_grid_nearest(&icons.grid, lx, ly, &column, &row);
+    desk_grid_cell_logical(&icons.grid, column, row, &cx, &cy);
+    struct icon_cell c = { .column = (int16_t)column, .row = (int16_t)row };
+    if (cx != lx || cy != ly) {
+        c.free = true;
+        c.x = desk_grid_unscale(&icons.grid, lx);
+        c.y = desk_grid_unscale(&icons.grid, ly);
+    }
+    return c;
+}
+
 /*
- * Put the icons in their cells for the grid as it is now (places.c):
+ * Free placement, "Align icons to grid" off (K1023; desk_place_free has
+ * the rules): the icons with a wanted logical place (`has`, `wx`, `wy`)
+ * in priority order (`order`, NULL: list order) where they want to be,
+ * pulled onto the work area, moved to the nearest free cell if they
+ * would overlap one placed before; the rest in the free cells. More
+ * icons than room: the last cell says "N more". Fills `cells` and `at`;
+ * false without memory (nothing shown then).
+ */
+static bool place_loose(const bool *has, const int32_t *wx, const int32_t *wy,
+                        const size_t *order, size_t n, struct icon_cell *cells,
+                        struct gfx_rect *at, bool *more)
+{
+    long total = (long)icons.grid.columns * icons.grid.rows;
+    uint8_t *scratch = malloc((size_t)total + 1);
+    int32_t *ox = malloc((n + 1) * sizeof *ox), *oy = malloc((n + 1) * sizeof *oy);
+    bool *shown = malloc((n + 1) * sizeof *shown);
+    bool ok = scratch != NULL && ox != NULL && oy != NULL && shown != NULL;
+    *more = false;
+    for (size_t i = 0; i < n; i++)
+        cells[i] = (struct icon_cell){ .column = -1, .row = -1 };
+    if (ok) {
+        bool reserve = (long)n > total;
+        size_t placed = desk_place_free(&icons.grid, has, wx, wy, order, n, reserve, scratch,
+                                        ox, oy, shown);
+        if (placed < n && !reserve)     /* no room for all: "N more" too   */
+            placed = desk_place_free(&icons.grid, has, wx, wy, order, n, true, scratch, ox,
+                                     oy, shown);
+        *more = placed < n;
+        for (size_t i = 0; i < n; i++)
+            if (shown[i]) {
+                cells[i] = cell_from_logical(ox[i], oy[i]);
+                at[i] = box_at(ox[i], oy[i]);
+            }
+    }
+    free(scratch);
+    free(ox);
+    free(oy);
+    free(shown);
+    return ok;
+}
+
+/* Every shown icon's logical position now. */
+static void logical_of(long index, int32_t *lx, int32_t *ly)
+{
+    desk_grid_from_screen(&icons.grid, icons.at[index].x, icons.at[index].y, lx, ly);
+}
+
+/*
+ * Put the icons in their places for the grid as it is now (places.c):
  * saved places first, the rest around them. Once anything has a saved
  * place, icons that have none yet are saved where they landed, so they
  * stay there when more come (`save_new`); saved places are never
- * changed here - an icon whose cell is off a smaller grid stands
+ * changed here - an icon whose place is off a smaller grid stands
  * elsewhere for now and goes back when the grid is big enough again.
+ * K1023: with "Auto arrange" every icon flows into the grid in the
+ * listing's order (the chosen sort) and nothing is saved; with "Align
+ * icons to grid" off they stand at their saved pixels (place_loose).
  */
 static void relayout(bool save_new)
 {
     damage(grid_damage());
     free(icons.cells);
     free(icons.order);
+    free(icons.at);
     icons.cells = NULL;
     icons.order = NULL;
+    icons.at = NULL;
     icons.shown = 0;
     icons.more = false;
-    grid_size(&icons.columns, &icons.rows);
+    grid_now(&icons.grid);
+    icons.columns = icons.grid.columns;
+    icons.rows = icons.grid.rows;
     size_t n = icons.list.count;
     struct place_want *want = malloc((n + 1) * sizeof *want);
+    struct rank *ranks = malloc(2 * (n + 1) * sizeof *ranks);  /* and the sort's */
+    bool *has = malloc((n + 1) * sizeof *has);
+    int32_t *wx = malloc((n + 1) * sizeof *wx), *wy = malloc((n + 1) * sizeof *wy);
     icons.cells = malloc((n + 1) * sizeof *icons.cells);
     icons.order = malloc((n + 1) * sizeof *icons.order);
-    if (want == NULL || icons.cells == NULL || icons.order == NULL) {
-        free(icons.cells);
-        free(icons.order);
-        free(want);
-        icons.cells = NULL;             /* no memory: no icons for now    */
-        icons.order = NULL;
-        return;
-    }
+    icons.at = malloc((n + 1) * sizeof *icons.at);
+    bool ok = want != NULL && ranks != NULL && has != NULL && wx != NULL && wy != NULL &&
+              icons.cells != NULL && icons.order != NULL && icons.at != NULL;
+    bool automatic = icons.prefs.arrange == DESK_ARRANGE_AUTO;
+    bool loose = !automatic && !icons.prefs.snap;
     bool any_saved = false;
-    for (size_t i = 0; i < n; i++) {
-        want[i].saved = places_get(desktop.settings, name_of((long)i), &want[i].column,
-                                   &want[i].row);
+    for (size_t i = 0; ok && i < n; i++) {
+        if (automatic)
+            want[i] = (struct place_want){ 0 };
+        else
+            places_want(desktop.settings, name_of((long)i), &want[i]);
         any_saved |= want[i].saved;
+        has[i] = want[i].saved;
+        wx[i] = wy[i] = 0;
+        if (want[i].saved && want[i].free) {
+            /* a free place: its pixel (at this scale), or on the grid its
+             * nearest cell */
+            wx[i] = desk_grid_scale(&icons.grid, want[i].x);
+            wy[i] = desk_grid_scale(&icons.grid, want[i].y);
+            if (!loose)
+                desk_grid_nearest(&icons.grid, wx[i], wy[i], &want[i].column, &want[i].row);
+        } else if (want[i].saved) {
+            desk_grid_cell_logical(&icons.grid, want[i].column, want[i].row, &wx[i], &wy[i]);
+        }
     }
-    icons.shown = (long)places_arrange(want, n, icons.columns, icons.rows, icons.cells,
-                                       &icons.more);
-    /* The reading order: by cell, column by column (a map of the cells;
-     * without memory for it, name order). */
-    long cells = (long)icons.columns * icons.rows, k = 0;
-    long *map = malloc((size_t)cells * sizeof *map);
-    if (map != NULL) {
-        for (long c = 0; c < cells; c++)
-            map[c] = -1;
+    if (ok && loose) {
+        ok = place_loose(has, wx, wy, NULL, n, icons.cells, icons.at, &icons.more);
+    } else if (ok) {
+        places_arrange(want, n, icons.columns, icons.rows, icons.cells, &icons.more);
         for (size_t i = 0; i < n; i++)
             if (icons.cells[i].column >= 0)
-                map[(long)icons.cells[i].column * icons.rows + icons.cells[i].row] = (long)i;
-        for (long c = 0; c < cells; c++)
-            if (map[c] >= 0)
-                icons.order[k++] = map[c];
-        free(map);
+                icons.at[i] = cell_at(icons.cells[i].column, icons.cells[i].row);
+    }
+    if (!ok) {
+        free(icons.cells);              /* no memory: no icons for now    */
+        free(icons.order);
+        free(icons.at);
+        icons.cells = NULL;
+        icons.order = NULL;
+        icons.at = NULL;
+        icons.more = false;
     } else {
+        long k = 0;
         for (size_t i = 0; i < n; i++)
-            if (icons.cells[i].column >= 0)
-                icons.order[k++] = (long)i;
+            if (icons.cells[i].column >= 0) {
+                ranks[k] = (struct rank){ .index = (long)i, .column = icons.cells[i].column };
+                logical_of((long)i, &ranks[k].lx, &ranks[k].ly);
+                k++;
+            }
+        ranks_sort(ranks, ranks + n + 1, (size_t)k);
+        for (long j = 0; j < k; j++)
+            icons.order[j] = ranks[j].index;
+        icons.shown = k;
+        bool unsaved = false;
+        for (size_t i = 0; i < n; i++)
+            unsaved |= !want[i].saved && icons.cells[i].column >= 0;
+        if (save_new && !automatic && any_saved && unsaved) {
+            const char **names = all_names();
+            if (names != NULL)
+                places_store(desktop.settings, names, icons.cells, n, false);
+            free(names);
+        }
     }
-    icons.shown = k;
-    bool unsaved = false;
-    for (size_t i = 0; i < n; i++)
-        unsaved |= !want[i].saved && icons.cells[i].column >= 0;
     free(want);
-    if (save_new && any_saved && unsaved) {
-        const char **names = all_names();
-        if (names != NULL)
-            places_store(desktop.settings, names, icons.cells, n, false);
-        free(names);
-    }
+    free(ranks);
+    free(has);
+    free(wx);
+    free(wy);
     if (icons.focus >= 0 && !is_shown(icons.focus))
         icons.focus = -1;
     if (icons.anchor >= 0 && !is_shown(icons.anchor))
@@ -404,7 +570,11 @@ static void reload(void)
         memset(&fresh, 0, sizeof fresh);
     } else {
         listing_keep(&fresh, not_hidden, NULL);
-        listing_sort(&fresh, SORT_NAME, false);
+        /* Auto arrange (K1023) flows in the chosen order; placed icons
+         * are kept by name, and new ones fill the gaps in name order. */
+        enum sort_key by = icons.prefs.arrange == DESK_ARRANGE_AUTO ? icons_sort_key()
+                                                                    : SORT_NAME;
+        listing_sort(&fresh, by, by == SORT_DATE || by == SORT_SIZE);
     }
     /* Carry the selection over by name. */
     for (size_t i = 0; i < fresh.count; i++) {
@@ -450,28 +620,141 @@ static void reload(void)
  * layout): the icons into the new grid. */
 static void grid_check(void)
 {
-    int32_t columns, rows;
-    grid_size(&columns, &rows);
-    if (icons.available && (columns != icons.columns || rows != icons.rows))
+    struct desk_grid g;
+    grid_now(&g);
+    if (icons.available && !desk_grid_same(&g, &icons.grid))
         relayout(true);
+}
+
+/* Save the icons' places as they stand now (every shown one) and lay
+ * them out again. */
+static void store_current(void)
+{
+    size_t n = icons.list.count;
+    struct icon_cell *cells = icons.cells != NULL ? malloc((n + 1) * sizeof *cells) : NULL;
+    if (cells == NULL)
+        return;
+    memcpy(cells, icons.cells, n * sizeof *cells);
+    store_and_relayout(cells);
+    free(cells);
+}
+
+/*
+ * K1023: use the person's layout choices `next` (from desktop.conf, or
+ * the View menu). Switching is safe, as in Windows:
+ *   to Auto arrange      the icons flow in the chosen sort order; their
+ *                        saved places are left in the file, unused
+ *   back to free         they stay where Auto arrange put them: those
+ *                        places are saved (the old ones replaced)
+ *   Align to grid on     every free icon snaps to its nearest cell (two
+ *                        on one: the next free cell), and that is saved
+ *   Align to grid off    they stay at their cells' pixels
+ *   size, corner, margins, gaps (and the screen, the scale)
+ *                        laid out again; a free icon off the work area
+ *                        is pulled onto it, one that would overlap
+ *                        another goes to the nearest free cell - shown
+ *                        so, its saved place kept until the person moves
+ *                        something (as for a smaller screen)
+ */
+static void prefs_apply(const struct desk_icon_prefs *next)
+{
+    struct desk_icon_prefs was = icons.prefs;
+    icons.prefs = *next;
+    icons.prefs_read = true;
+    if (!icons.available)
+        return;
+    bool to_free = was.arrange == DESK_ARRANGE_AUTO && next->arrange == DESK_ARRANGE_FREE;
+    bool to_auto = was.arrange == DESK_ARRANGE_FREE && next->arrange == DESK_ARRANGE_AUTO;
+    bool snapping = next->arrange == DESK_ARRANGE_FREE && next->snap && !to_free &&
+                    !(was.arrange == DESK_ARRANGE_FREE && was.snap);
+    if (to_free && icons.cells != NULL && !icons.scene) {
+        /* where Auto arrange put them, saved as the free places (the
+         * listing is still in that order) */
+        const char **names = all_names();
+        if (names != NULL)
+            places_store(desktop.settings, names, icons.cells, icons.list.count, true);
+        free(names);
+    }
+    if (to_free || to_auto) {
+        reload();                       /* the listing's order follows the mode */
+        return;
+    }
+    relayout(true);
+    if (snapping && !icons.scene)
+        store_current();                /* snapped: that is where they are now */
 }
 
 void icons_settings_changed(void)
 {
-    if (icons.available)
-        relayout(true);
+    struct desk_icon_prefs next;
+    desk_icon_prefs_load(desktop.settings, &next);
+    prefs_apply(&next);
+}
+
+const struct desk_icon_prefs *icons_prefs(void)
+{
+    if (!icons.prefs_read) {
+        desk_icon_prefs_load(desktop.settings, &icons.prefs);
+        icons.prefs_read = true;
+    }
+    return &icons.prefs;
+}
+
+/* The View menu's switches: written to desktop.conf and used at once
+ * (a file that can't be saved: used for this session, and said). */
+static void prefs_save_and_apply(const struct desk_icon_prefs *next)
+{
+    int err = desktop.settings == NULL ? -ENOENT : desk_icon_prefs_write(desktop.settings, next);
+    if (err == 0)
+        err = settings_save(desktop.settings);
+    if (err < 0) {
+        char text[160];
+        snprintf(text, sizeof text, "The icons' layout couldn't be saved (%s): it is used "
+                 "until you log off.", error_name(err));
+        message_box("Desktop", text, "info");
+    }
+    prefs_apply(next);
+}
+
+void icons_set_arrange(bool automatic)
+{
+    struct desk_icon_prefs next = *icons_prefs();
+    next.arrange = automatic ? DESK_ARRANGE_AUTO : DESK_ARRANGE_FREE;
+    if (next.arrange != icons.prefs.arrange)
+        prefs_save_and_apply(&next);
+}
+
+void icons_set_snap(bool snap)
+{
+    struct desk_icon_prefs next = *icons_prefs();
+    next.snap = snap;
+    if (next.snap != icons.prefs.snap)
+        prefs_save_and_apply(&next);
+}
+
+void icons_set_size(enum desk_icon_size size)
+{
+    struct desk_icon_prefs next = *icons_prefs();
+    if ((unsigned)size >= DESK_ICON_SIZES || size == next.size)
+        return;
+    next.size = size;
+    prefs_save_and_apply(&next);
 }
 
 void icons_init(void)
 {
+    desk_icon_prefs_load(desktop.settings, &icons.prefs);
+    icons.prefs_read = true;
     icons.available = desktop_folder(icons.folder, true) == 0;
     if (!icons.available) {
         listing_free(&icons.list);
         memset(&icons.list, 0, sizeof icons.list);
         free(icons.cells);
         free(icons.order);
+        free(icons.at);
         icons.cells = NULL;
         icons.order = NULL;
+        icons.at = NULL;
         icons.shown = 0;
         icons.more = false;
         return;
@@ -492,6 +775,21 @@ void icons_scene(bool on)
     icons.scene = on;
     icons.available = on;
     strlcpy(icons.folder, on ? "/tmp/desktop-scene" : "", sizeof icons.folder);
+}
+
+/* The shell scene's pictures of the icons' layouts (K1023): the icons
+ * of a real folder of the scene's own, laid out with desktop.settings's
+ * choices; NULL: none again. */
+void icons_scene_at(const char *folder)
+{
+    icons_scene(false);
+    if (folder == NULL)
+        return;
+    strlcpy(icons.folder, folder, sizeof icons.folder);
+    icons.available = true;
+    desk_icon_prefs_load(desktop.settings, &icons.prefs);
+    icons.prefs_read = true;
+    reload();
 }
 
 const char *icons_folder(void)
@@ -695,6 +993,63 @@ uint64_t icons_tick(void)
 
 /* ------------------------------------------------------------ drawing -- */
 
+/*
+ * An icon's picture at `px` (K1023): the 48 and 32 point ones as loaded
+ * (app_icons.c makes them, the 32 by averaging), any other size scaled
+ * once from the 48 one, smoothly, and kept - one entry per picture, all
+ * dropped when the size changes. The pictures are 48 x 48 files today, so
+ * Large and Extra large are enlarged from those (K1027: bigger source
+ * pictures). Without memory: the 48 one, drawn centred.
+ */
+#define SIZED_MAX 48
+static struct {
+    const struct app_icon *icon;
+    struct gfx_surface     picture;
+} sized[SIZED_MAX];
+static int sized_count;
+static int32_t sized_px;
+
+static void sized_drop(void)
+{
+    for (int i = 0; i < sized_count; i++)
+        gfx_surface_free(&sized[i].picture);
+    sized_count = 0;
+}
+
+static const struct gfx_surface *picture_at(const struct app_icon *a, int32_t px)
+{
+    if (px == a->large.width)
+        return &a->large;
+    if (px == a->medium.width)
+        return &a->medium;
+    if (px != sized_px) {
+        sized_drop();
+        sized_px = px;
+    }
+    for (int i = 0; i < sized_count; i++)
+        if (sized[i].icon == a)
+            return &sized[i].picture;
+    if (sized_count == SIZED_MAX)
+        sized_drop();                   /* (more kinds than this: start over) */
+    struct gfx_surface *p = &sized[sized_count].picture;
+    if (px < 1 || px > 512 || gfx_surface_alloc(p, px, px) < 0)
+        return &a->large;
+    gfx_blit_scaled(p, gfx_surface_rect(p), &a->large, gfx_surface_rect(&a->large),
+                    GFX_SCALE_SMOOTH);
+    sized[sized_count++].icon = a;
+    return p;
+}
+
+/* Draw `picture` with its top left at (x, y) in a px-sized square (the
+ * fallback 48 one centred in it). */
+static void draw_picture(struct gfx_surface *s, const struct app_icon *a, int32_t x, int32_t y,
+                         int32_t px, uint8_t alpha)
+{
+    const struct gfx_surface *p = picture_at(a, px);
+    gfx_blend(s, x + (px - p->width) / 2, y + (px - p->height) / 2, p, gfx_surface_rect(p),
+              alpha);
+}
+
 static void draw_label(struct gfx_surface *s, long index, struct gfx_rect cell)
 {
     const struct gfx_font *font = desktop.font;
@@ -705,13 +1060,14 @@ static void draw_label(struct gfx_surface *s, long index, struct gfx_rect cell)
         name = shown;
     }
     size_t length = strlen(name), next = 0;
-    int32_t width = CELL_W - 6, y = cell.y + LABEL_TOP;
+    int32_t cell_w = icons.grid.cell_w;
+    int32_t width = cell_w - 6, y = cell.y + icons.grid.label_top;
     for (int line = 0; line < 2 && length > 0; line++) {
         size_t n = line == 1 ? length : gfx_text_line(font, name, length, width, &next);
         if (line == 1 || n >= length) {
             /* The last line: what is left, cut with "..." if too long. */
             int32_t w = gfx_text_width_n(font, name, length);
-            int32_t x = cell.x + (CELL_W - (w < width ? w : width)) / 2;
+            int32_t x = cell.x + (cell_w - (w < width ? w : width)) / 2;
             char rest[FILE_NAME_MAX];
             strlcpy(rest, name, length + 1 < sizeof rest ? length + 1 : sizeof rest);
             gfx_draw_text_fit(s, font, x + 1, y + 1, rest, width, gfx_rgba(0, 0, 0, 0xC0));
@@ -719,7 +1075,7 @@ static void draw_label(struct gfx_surface *s, long index, struct gfx_rect cell)
             break;
         }
         int32_t w = gfx_text_width_n(font, name, n);
-        int32_t x = cell.x + (CELL_W - w) / 2;
+        int32_t x = cell.x + (cell_w - w) / 2;
         gfx_draw_text_n(s, font, x + 1, y + 1, name, n, gfx_rgba(0, 0, 0, 0xC0));
         gfx_draw_text_n(s, font, x, y, name, n, TEXT_LIGHT);
         name += next;
@@ -745,17 +1101,17 @@ static void draw_more(struct gfx_surface *s)
     struct gfx_rect cell = more_rect();
     if (!gfx_rect_overlaps(gfx_rect_inset(cell, 8), s->clip))
         return;
-    const struct app_icon *picture = icon_get("folder");
-    gfx_blend(s, cell.x + (CELL_W - ICON_PX) / 2, cell.y + 4, &picture->large,
-              gfx_surface_rect(&picture->large), 0xA0);
+    const struct desk_grid *g = &icons.grid;
+    draw_picture(s, icon_get("folder"), cell.x + (g->cell_w - g->icon) / 2, cell.y + g->pad_top,
+                 g->icon, 0xA0);
     char lines[2][40];
     snprintf(lines[0], sizeof lines[0], "%ld more",
              (long)icons.list.count - icons.shown);
     strlcpy(lines[1], "open in Files", sizeof lines[1]);
-    int32_t y = cell.y + LABEL_TOP;
+    int32_t y = cell.y + g->label_top;
     for (int i = 0; i < 2; i++, y += desktop.font->line_height) {
         int32_t w = gfx_text_width(desktop.font, lines[i]);
-        int32_t x = cell.x + (CELL_W - w) / 2;
+        int32_t x = cell.x + (g->cell_w - w) / 2;
         gfx_draw_text(s, desktop.font, x + 1, y + 1, lines[i], gfx_rgba(0, 0, 0, 0xC0));
         gfx_draw_text(s, desktop.font, x, y, lines[i], TEXT_LIGHT);
     }
@@ -786,13 +1142,13 @@ void icons_draw(struct gfx_surface *s)
             gfx_fill_round_rect(s, inner, 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x50));
         if (i == icons.focus && window_active() == NULL && !it->selected)
             gfx_draw_round_rect(s, inner, 4, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x80));
-        const struct app_icon *picture = icon_get(kind_icon_name(item_icon_kind(it)));
-        int32_t ix = cell.x + (CELL_W - ICON_PX) / 2, iy = cell.y + 4;
-        gfx_blend(s, ix, iy, &picture->large, gfx_surface_rect(&picture->large), 255);
+        const struct desk_grid *g = &icons.grid;
+        int32_t ix = cell.x + (g->cell_w - g->icon) / 2, iy = cell.y + g->pad_top;
+        draw_picture(s, icon_get(kind_icon_name(item_icon_kind(it))), ix, iy, g->icon, 255);
         if (it->kind == KIND_SHORTCUT) {
             /* The shortcut mark, as Files shows it (fileops). */
-            int32_t b = SHORTCUT_BADGE_PX(ICON_PX);
-            shortcut_badge_draw(s, ix, iy + ICON_PX - b, b, look.accent);
+            int32_t b = SHORTCUT_BADGE_PX(g->icon);
+            shortcut_badge_draw(s, ix, iy + g->icon - b, b, look.accent);
         }
         if (!icons.renaming || i != icons.rename_index)
             draw_label(s, i, cell);
@@ -1523,7 +1879,7 @@ static void band_update(int32_t x, int32_t y)
     for (long k = 0; k < icons.shown; k++) {
         long i = icons.order[k];
         struct gfx_rect c = cell_rect(i);
-        struct gfx_rect body = gfx_rect_make(c.x + 10, c.y + 4, CELL_W - 20, CELL_H - 12);
+        struct gfx_rect body = gfx_rect_make(c.x + 10, c.y + 4, c.w - 20, c.h - 12);
         bool on = gfx_rect_overlaps(body, icons.band) ||
                   (icons.band_before != NULL && icons.band_before[i]);
         if (icons.list.items[i].selected != on) {
@@ -1682,15 +2038,20 @@ static long icon_toward(long from, int dc, int dr)
 {
     if (!is_shown(from))
         return icons.shown > 0 ? icons.order[0] : -1;
-    long best = from, best_score = 0;
+    /* On the screen, by the boxes' centres (K1023: free icons, and the
+     * grid mirrored from another start corner, go the way the arrow
+     * points). */
+    long best = from;
+    int64_t best_score = 0;
+    struct gfx_rect f = icons.at[from];
     for (long k = 0; k < icons.shown; k++) {
         long i = icons.order[k];
-        long ddc = icons.cells[i].column - icons.cells[from].column;
-        long ddr = icons.cells[i].row - icons.cells[from].row;
-        long along = dc != 0 ? ddc * dc : ddr * dr, across = dc != 0 ? ddr : ddc;
+        struct gfx_rect b = icons.at[i];
+        int64_t ddc = (int64_t)b.x - f.x, ddr = (int64_t)b.y - f.y;
+        int64_t along = dc != 0 ? ddc * dc : ddr * dr, across = dc != 0 ? ddr : ddc;
         if (along <= 0)
             continue;
-        long score = along * along + 4 * across * across;
+        int64_t score = along * along + 4 * across * across;
         if (best == from || score < best_score) {
             best = i;
             best_score = score;
@@ -1803,28 +2164,89 @@ static void drop_highlight(long index)
 
 /* Is a drag of our own icons, with these keys, over the wallpaper (no
  * folder icon: index -1) a move of the icons on it? Ctrl makes it a copy,
- * as in Windows. */
+ * as in Windows. With Auto arrange on (K1023) they can't be put anywhere:
+ * no move (the drop is refused; Windows reorders them - K1028). */
 static bool is_reposition(long index, uint32_t modifiers)
 {
     return icons.own_drag && index < 0 && !(modifiers & MOD_CTRL) && is_shown(icons.drag_index);
 }
 
-/* The icons dropped at (x, y): the one pressed goes to the cell under
- * where it was dropped (the grab's offset kept: where its picture was),
- * the other selected ones keep their places to it, snapped to the grid
- * (places_move); every shown icon's cell is then saved. */
+static bool reposition_allowed(void)
+{
+    return icons.prefs.arrange == DESK_ARRANGE_FREE;
+}
+
+/* Free placement's drop (K1023, "Align icons to grid" off): every
+ * selected icon moves by the same pixels as the pressed one; the others
+ * stay where they are and keep priority, so a moved icon that would land
+ * on one of them (or off the work area) goes to the nearest free cell
+ * instead. Then every shown icon's place is saved. */
+static void reposition_loose(long first, int32_t dlx, int32_t dly)
+{
+    size_t n = icons.list.count;
+    bool *has = calloc(n + 1, sizeof *has), *moving = calloc(n + 1, sizeof *moving);
+    int32_t *wx = malloc((n + 1) * sizeof *wx), *wy = malloc((n + 1) * sizeof *wy);
+    size_t *order = malloc((n + 1) * sizeof *order);
+    struct icon_cell *cells = malloc((n + 1) * sizeof *cells);
+    struct gfx_rect *at = malloc((n + 1) * sizeof *at);
+    bool more = false;
+    if (has != NULL && moving != NULL && wx != NULL && wy != NULL && order != NULL &&
+        cells != NULL && at != NULL) {
+        size_t k = 0;
+        for (size_t i = 0; i < n; i++) {
+            moving[i] = is_shown((long)i) &&
+                        (icons.list.items[i].selected || (long)i == first);
+            has[i] = is_shown((long)i);
+            wx[i] = wy[i] = 0;
+            if (has[i]) {
+                logical_of((long)i, &wx[i], &wy[i]);
+                if (moving[i]) {
+                    wx[i] += dlx;
+                    wy[i] += dly;
+                }
+            }
+            if (has[i] && !moving[i])
+                order[k++] = i;         /* the ones staying first          */
+        }
+        order[k++] = (size_t)first;     /* then the pressed one            */
+        for (size_t i = 0; i < n; i++)
+            if (moving[i] && (long)i != first)
+                order[k++] = i;
+        for (size_t i = 0; i < n; i++)
+            if (!has[i])
+                order[k++] = i;         /* (not shown: no room, as before) */
+        if (place_loose(has, wx, wy, order, n, cells, at, &more))
+            store_and_relayout(cells);
+    }
+    free(has);
+    free(moving);
+    free(wx);
+    free(wy);
+    free(order);
+    free(cells);
+    free(at);
+}
+
+/* The icons dropped at (x, y): the one pressed goes to where it was
+ * dropped (the grab's offset kept: where its picture was) - with "Align
+ * icons to grid" on (the default) the cell nearest there, the other
+ * selected ones keeping their places to it, snapped to the grid
+ * (places_move) - and every shown icon's place is then saved. */
 static void reposition(int32_t x, int32_t y)
 {
     long first = icons.drag_index;
     size_t n = icons.list.count;
-    struct gfx_rect a = grid_area(), from = cell_rect(first);
-    int32_t left = from.x + (x - icons.drag_x) - a.x + CELL_W / 2;
-    int32_t top = from.y + (y - icons.drag_y) - a.y + CELL_H / 2;
-    int32_t column = left < 0 ? 0 : left / CELL_W, row = top < 0 ? 0 : top / CELL_H;
-    if (column >= icons.columns)
-        column = icons.columns - 1;
-    if (row >= icons.rows)
-        row = icons.rows - 1;
+    struct gfx_rect from = cell_rect(first);
+    int32_t lx, ly, was_x, was_y;
+    desk_grid_from_screen(&icons.grid, from.x + (x - icons.drag_x), from.y + (y - icons.drag_y),
+                          &lx, &ly);
+    logical_of(first, &was_x, &was_y);
+    if (!icons.prefs.snap) {
+        reposition_loose(first, lx - was_x, ly - was_y);
+        return;
+    }
+    int32_t column, row;
+    desk_grid_nearest(&icons.grid, lx, ly, &column, &row);
     struct icon_cell *cells = malloc((n + 1) * sizeof *cells);
     bool *moving = calloc(n + 1, sizeof *moving);
     if (cells != NULL && moving != NULL) {
@@ -1850,8 +2272,8 @@ uint32_t icons_drag_over(const char *const *paths, size_t count, int32_t x, int3
     char dest[FILE_PATH_MAX];
     long index = drop_target(paths, count, x, y, dest);
     drop_highlight(index);
-    if (is_reposition(index, modifiers))
-        return allowed & DROP_MOVE;     /* "Move": the icons, on the wallpaper */
+    if (is_reposition(index, modifiers))   /* "Move": the icons, on the wallpaper */
+        return reposition_allowed() ? allowed & DROP_MOVE : 0;
     /* The decision stats the files: only again when something changed. */
     if (icons.drop_known && strcmp(dest, icons.drop_dest) == 0 &&
         modifiers == icons.drop_modifiers)
@@ -1877,7 +2299,8 @@ void icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y, ui
     char dest[FILE_PATH_MAX];
     long index = drop_target(paths, count, x, y, dest);
     if (action == DROP_MOVE && is_reposition(index, 0)) {   /* (Ctrl: a copy) */
-        reposition(x, y);               /* no file moves: the icons do     */
+        if (reposition_allowed())
+            reposition(x, y);           /* no file moves: the icons do     */
         return;
     }
     /* Checked again now: things may have changed since the last move. */
@@ -1917,32 +2340,22 @@ void icons_sort(enum sort_key key)
 {
     if (!icons.available || (int)key < SORT_NAME || key > SORT_SIZE)
         return;
+    bool saved = settings_set_string(desktop.settings, ICON_ORDER_SECTION, "by",
+                                     sort_words[key]) == 0;
+    if (icons.prefs.arrange == DESK_ARRANGE_AUTO) {
+        /* K1023: Auto arrange keeps the order itself; the places the person
+         * had (unused while it is on) are left alone. */
+        if (saved)
+            (void)settings_save(desktop.settings);
+        reload();
+        return;
+    }
     places_forget(desktop.settings);
     listing_sort(&icons.list, key, key == SORT_DATE || key == SORT_SIZE);
     relayout(false);
-    size_t n = icons.list.count;
-    struct icon_cell *cells = icons.cells != NULL ? malloc((n + 1) * sizeof *cells) : NULL;
-    if (cells != NULL) {
-        memcpy(cells, icons.cells, n * sizeof *cells);
-        store_and_relayout(cells);      /* kept: a refresh reads by name */
-        free(cells);
-    }
-    if (settings_set_string(desktop.settings, ICON_ORDER_SECTION, "by", sort_words[key]) == 0)
+    store_current();                    /* kept: a refresh reads by name */
+    if (saved)
         (void)settings_save(desktop.settings);
-}
-
-void icons_align(void)
-{
-    if (!icons.available || icons.cells == NULL)
-        return;
-    size_t n = icons.list.count;
-    struct icon_cell *cells = malloc((n + 1) * sizeof *cells);
-    if (cells == NULL)
-        return;
-    memcpy(cells, icons.cells, n * sizeof *cells);
-    places_align(cells, n, icons.columns, icons.rows);
-    store_and_relayout(cells);
-    free(cells);
 }
 
 /* ------------------------------------------------------- the self-test -- */
@@ -2115,6 +2528,276 @@ static void selftest_rename_box(const char *root)
     CHECK(rename_in(root, other200, "a:b") != NULL, "a name FAT can't keep is refused");
 }
 
+/* ------------------------------------------- the layout (K1023) -- */
+
+/* Every shown icon wholly on `area`, and no two overlapping. */
+static bool layout_sound(struct gfx_rect area)
+{
+    for (long k = 0; k < icons.shown; k++) {
+        struct gfx_rect a = icons.at[icons.order[k]];
+        if (a.x < area.x || a.y < area.y || a.x + a.w > area.x + area.w ||
+            a.y + a.h > area.y + area.h)
+            return false;
+        for (long j = k + 1; j < icons.shown; j++)
+            if (gfx_rect_overlaps(a, icons.at[icons.order[j]]))
+                return false;
+    }
+    return true;
+}
+
+/* The k-th icon in reading order stands in the k-th cell. */
+static bool layout_flows(void)
+{
+    for (long k = 0; k < icons.shown; k++) {
+        struct gfx_rect c = cell_at((int32_t)(k / icons.rows), (int32_t)(k % icons.rows));
+        struct gfx_rect a = icons.at[icons.order[k]];
+        if (a.x != c.x || a.y != c.y)
+            return false;
+    }
+    return true;
+}
+
+static void layout_use(const struct desk_icon_prefs *p)
+{
+    CHECK(desk_icon_prefs_write(desktop.settings, p) == 0 && settings_save(desktop.settings) == 0,
+          "the layout written");
+    icons_settings_changed();
+}
+
+/* Drop icon `index` with its box's top left moved by (dx, dy) on the
+ * screen, as a drag on the wallpaper does. */
+static void layout_drop(long index, int32_t dx, int32_t dy)
+{
+    for (size_t i = 0; i < icons.list.count; i++)
+        icons.list.items[i].selected = false;
+    struct gfx_rect a = icons.at[index];
+    icons.drag_index = index;
+    icons.drag_x = a.x + 5;
+    icons.drag_y = a.y + 5;
+    reposition(a.x + 5 + dx, a.y + 5 + dy);
+    icons.drag_index = -1;
+}
+
+/*
+ * The icons laid out with the person's choices, on a folder and a
+ * desktop.conf of the test's own: the defaults are the old grid; a large
+ * grid from the top right with margins and gaps, several columns; the
+ * panel at each edge; a free place kept to the pixel, saved and read
+ * back; a drop onto another icon moved aside; a smaller screen and
+ * another scale (on the area, nothing overlapping, the saved place kept);
+ * Auto arrange and back (the places kept as they stand); Align to grid
+ * turned on (snapped and saved); a drop refused under Auto arrange; and
+ * hostile values in the file.
+ */
+static void selftest_layout(const char *root)
+{
+    char desk[FILE_PATH_MAX], path[FILE_PATH_MAX];
+    snprintf(desk, sizeof desk, "%s/Desk", root);
+    CHECK(dir_create(desk) == 0, "made %s", desk);
+    enum { FILES = 12 };
+    for (int i = 0; i < FILES; i++) {
+        snprintf(path, sizeof path, "%s/f%02d.txt", desk, i);
+        int h = file_open(path, FILE_WRITE | FILE_CREATE);
+        CHECK(h >= 0, "made %s", path);
+        if (h >= 0)
+            handle_close(h);
+    }
+    struct settings *was_settings = desktop.settings;
+    struct gfx_rect was_work = desktop.work;
+    uint16_t was_scale = desktop.choices.scale;
+    desktop.settings = settings_open_in(root, "desktop");
+    desktop.work = gfx_rect_make(0, 28, 1280, 692);
+    desktop.choices.scale = 100;
+    strlcpy(icons.folder, desk, sizeof icons.folder);
+    icons.available = true;
+    struct desk_icon_prefs p;
+    desk_icon_prefs_default(&p);
+    icons.prefs = p;
+    reload();
+
+    /* The defaults: the grid of before K1023. */
+    CHECK(icons.shown == FILES && icons.columns == 14 && icons.rows == 7, "%ld in %d x %d",
+          icons.shown, icons.columns, icons.rows);
+    struct gfx_rect a0 = icons.at[icons.order[0]], a7 = icons.at[icons.order[7]];
+    CHECK(a0.x == 10 && a0.y == 38 && a0.w == 86 && a0.h == 92 && a7.x == 96 && a7.y == 38,
+          "the old cells: (%d,%d %dx%d) (%d,%d)", a0.x, a0.y, a0.w, a0.h, a7.x, a7.y);
+
+    /* Large, from the top right, 40 in, 30 down, gaps 12 and 8: five rows,
+     * the second and third columns the same distances on. */
+    desk_icon_prefs_read(&p, "large", "top-right", 40, 30, 12, 8, "free", true);
+    layout_use(&p);
+    CHECK(icons.rows == 5 && icons.shown == FILES, "large: %d rows", icons.rows);
+    bool uniform = true;
+    for (long k = 0; k < icons.shown; k++) {
+        struct gfx_rect a = icons.at[icons.order[k]];
+        int32_t c = (int32_t)(k / 5), r = (int32_t)(k % 5);
+        uniform &= a.x == 1280 - 40 - c * (102 + 12) - 102 && a.y == 28 + 30 + r * (108 + 8) &&
+                   a.w == 102 && a.h == 108;
+    }
+    CHECK(uniform && layout_sound(desktop.work), "every column and row the same distance on");
+
+    /* The panel at each edge (the work area the desktop gives), each
+     * corner: on the area, the first icon in the corner. */
+    static const struct { int32_t x, y, w, h; } areas[] = {
+        { 0, 28, 1280, 692 }, { 0, 0, 1280, 692 }, { 56, 0, 1224, 720 }, { 0, 0, 1224, 720 } };
+    for (size_t e = 0; e < sizeof areas / sizeof areas[0]; e++)
+        for (int c = 0; c < DESK_STARTS; c++) {
+            desktop.work = gfx_rect_make(areas[e].x, areas[e].y, areas[e].w, areas[e].h);
+            desk_icon_prefs_read(&p, "small", desk_icon_start_name((enum desk_icon_start)c), 20,
+                                 15, 6, 4, "free", true);
+            layout_use(&p);
+            struct gfx_rect f = icons.at[icons.order[0]];
+            int32_t want_x = desk_start_right(p.start) ? desktop.work.x + desktop.work.w - 20 - f.w
+                                                       : desktop.work.x + 20;
+            int32_t want_y = desk_start_bottom(p.start) ? desktop.work.y + desktop.work.h - 15 - f.h
+                                                        : desktop.work.y + 15;
+            CHECK(layout_sound(desktop.work) && layout_flows() && f.x == want_x && f.y == want_y,
+                  "panel %lu, corner %d: first at (%d,%d), wanted (%d,%d)", (unsigned long)e, c,
+                  f.x, f.y, want_x, want_y);
+        }
+    desktop.work = gfx_rect_make(0, 28, 1280, 692);
+
+    /* Free placement: dropped anywhere, it stays to the pixel - saved,
+     * and read back after a restart. */
+    desk_icon_prefs_read(&p, "medium", "top-left", 10, 10, 0, 0, "free", false);
+    layout_use(&p);
+    long f00 = index_of("f00.txt"), f01 = index_of("f01.txt");
+    layout_drop(f00, 333, 211);
+    struct gfx_rect moved = icons.at[f00];
+    struct place_want w;
+    places_want(desktop.settings, "f00.txt", &w);
+    CHECK(moved.x == 10 + 333 && moved.y == 38 + 211 && w.saved && w.free && w.x == 343 &&
+          w.y == 221, "dropped at (%d,%d), saved @%d,%d", moved.x, moved.y, (int)w.x, (int)w.y);
+    places_want(desktop.settings, "f05.txt", &w);
+    CHECK(w.saved && !w.free && w.column == 0 && w.row == 5, "the others saved in their cells");
+    settings_close(desktop.settings);
+    desktop.settings = settings_open_in(root, "desktop");
+    icons_settings_changed();
+    reload();
+    f00 = index_of("f00.txt");
+    CHECK(icons.at[f00].x == moved.x && icons.at[f00].y == moved.y && !icons.prefs.snap,
+          "read back after a restart: (%d,%d)", icons.at[f00].x, icons.at[f00].y);
+
+    /* Dropped onto another: the others keep their places, it goes to the
+     * nearest free cell. */
+    f01 = index_of("f01.txt");
+    struct gfx_rect other = icons.at[f01];
+    layout_drop(f01, moved.x - other.x + 20, moved.y - other.y + 10);
+    CHECK(icons.at[f00].x == moved.x && icons.at[f00].y == moved.y &&
+          !gfx_rect_overlaps(icons.at[f01], icons.at[f00]) && layout_sound(desktop.work),
+          "a drop onto another: moved aside to (%d,%d)", icons.at[f01].x, icons.at[f01].y);
+
+    /* A smaller screen: everything on it, nothing overlapping; the saved
+     * place kept, and used again on the big screen. */
+    desktop.work = gfx_rect_make(0, 28, 300, 360);
+    grid_check();
+    places_want(desktop.settings, "f00.txt", &w);
+    CHECK(layout_sound(desktop.work) && w.free && w.x == 343 && w.y == 221,
+          "a small screen: %ld shown on it, the place kept", icons.shown);
+    CHECK(icons.more && icons.shown < FILES, "\"N more\" when they don't fit: %ld", icons.shown);
+    desktop.work = gfx_rect_make(0, 28, 1280, 692);
+    grid_check();
+    CHECK(icons.at[f00].x == moved.x && icons.at[f00].y == moved.y, "back on the big screen");
+    /* Another scale: the place scales with it. */
+    desktop.choices.scale = 150;
+    grid_check();
+    CHECK(icons.at[f00].x == (343 * 3 + 1) / 2 && icons.at[f00].y == 28 + (221 * 3 + 1) / 2 &&
+          layout_sound(desktop.work), "at 150 %%: (%d,%d)", icons.at[f00].x, icons.at[f00].y);
+    desktop.choices.scale = 100;
+    /* A bigger icon size: still nothing overlapping. */
+    desk_icon_prefs_read(&p, "extra-large", "top-left", 10, 10, 0, 0, "free", false);
+    layout_use(&p);
+    CHECK(layout_sound(desktop.work), "extra large: nothing overlapping");
+
+    /* Auto arrange: they flow in order, a drop is refused, the old places
+     * stay in the file unused. */
+    desk_icon_prefs_read(&p, "medium", "top-left", 10, 10, 0, 0, "auto", false);
+    layout_use(&p);
+    CHECK(layout_flows() && layout_sound(desktop.work), "auto arrange: in order");
+    places_want(desktop.settings, "f00.txt", &w);
+    CHECK(w.free && w.x == 343, "the free place left in the file");
+    icons.own_drag = true;
+    icons.drag_index = index_of("f03.txt");
+    const char *none[] = { "x" };
+    CHECK(icons_drag_over(none, 1, 700, 400, 0, DROP_COPY | DROP_MOVE) == 0,
+          "a drop on the wallpaper is refused while auto arrange decides");
+    icons.own_drag = false;
+    icons.drag_index = -1;
+    /* ... and back: they stay as auto arrange put them, saved so. */
+    p.arrange = DESK_ARRANGE_FREE;
+    layout_use(&p);
+    places_want(desktop.settings, "f00.txt", &w);
+    CHECK(layout_flows() && w.saved && !w.free && w.column == 0 && w.row == 0,
+          "back to free: the places kept as they stood");
+
+    /* Align to grid turned on: a free icon snaps to its nearest cell, and
+     * that is saved. */
+    layout_drop(index_of("f02.txt"), 400, 150);
+    places_want(desktop.settings, "f02.txt", &w);
+    CHECK(w.free, "f02 placed freely");
+    p.snap = true;
+    layout_use(&p);
+    places_want(desktop.settings, "f02.txt", &w);
+    struct gfx_rect snapped = icons.at[index_of("f02.txt")];
+    int32_t c, r;
+    int32_t lx, ly;
+    desk_grid_from_screen(&icons.grid, snapped.x, snapped.y, &lx, &ly);
+    desk_grid_nearest(&icons.grid, lx, ly, &c, &r);
+    struct gfx_rect cell = cell_at(c, r);
+    CHECK(w.saved && !w.free && snapped.x == cell.x && snapped.y == cell.y &&
+          layout_sound(desktop.work), "snapped to (%d,%d) and saved as %d,%d", snapped.x,
+          snapped.y, (int)w.column, (int)w.row);
+
+    /* Hostile values written by hand: the defaults, or pulled into range. */
+    settings_set_string(desktop.settings, DESK_ICONS_SECTION, "size", "enormous");
+    settings_set_int(desktop.settings, DESK_ICONS_SECTION, "margin_x", -50);
+    settings_set_int(desktop.settings, DESK_ICONS_SECTION, "gap_y", 1000000);
+    settings_set_string(desktop.settings, DESK_ICONS_SECTION, "margin_y", "lots");
+    settings_set_int(desktop.settings, DESK_ICONS_SECTION, "arrange", 7);
+    settings_set_string(desktop.settings, DESK_ICONS_SECTION, "start", "../../etc");
+    settings_save(desktop.settings);
+    icons_settings_changed();
+    CHECK(icons.prefs.size == DESK_ICON_MEDIUM && icons.prefs.margin_x == 0 &&
+          icons.prefs.gap_y == DESK_GAP_MAX && icons.prefs.margin_y == DESK_MARGIN_DEFAULT &&
+          icons.prefs.arrange == DESK_ARRANGE_FREE && icons.prefs.start == DESK_START_TOP_LEFT &&
+          layout_sound(desktop.work), "hostile values: the defaults or in range");
+    /* Damaged free entries: no place. */
+    static const char *const bad[] = { "@-1,5,f03.txt", "@99999,1,f03.txt", "@1,2",
+                                       "@,,f03.txt", "@1,2,f04.txt", "@@1,2,f03.txt",
+                                       "@1,2,f03.txt\nx" };
+    char key[PLACE_KEY_SIZE];
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const unsigned char *q = (const unsigned char *)"f03.txt"; *q != '\0'; q++) {
+        h ^= *q;
+        h *= 0x100000001B3ull;
+    }
+    snprintf(key, sizeof key, "p%016llx", (unsigned long long)h);
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        settings_set_string(desktop.settings, "icons", key, bad[i]);
+        places_want(desktop.settings, "f03.txt", &w);
+        CHECK(!w.saved, "a damaged free entry is no place: \"%s\"", bad[i]);
+    }
+    settings_set_string(desktop.settings, "icons", key, "@32767,32767,f03.txt");
+    places_want(desktop.settings, "f03.txt", &w);
+    CHECK(w.saved && w.free && w.x == 32767, "the farthest free place reads");
+    relayout(false);
+    CHECK(layout_sound(desktop.work), "and is pulled onto the screen");
+
+    /* Back as it was. */
+    settings_close(desktop.settings);
+    desktop.settings = was_settings;
+    desktop.work = was_work;
+    desktop.choices.scale = was_scale;
+    icons.available = false;
+    listing_free(&icons.list);
+    memset(&icons.list, 0, sizeof icons.list);
+    icons.shown = 0;
+    icons.more = false;
+    desk_icon_prefs_default(&icons.prefs);
+    snprintf(path, sizeof path, "%s/desktop.conf", root);
+    file_delete(path);
+}
+
 /* The icons' own rules, in `root`: names, the grid, drops. */
 static void selftest_basics(const char *root)
 {
@@ -2267,8 +2950,12 @@ static void selftest_look_edit(void)
  * and what it does (fileops' rules, as the desktop asks them), a drop on
  * the Trash (always a move; what is refused), the rename box (200- and
  * 255-byte names, the stem selected, Shift and mouse selection, renames
- * on disk) and the shared field's other uses (look/edit.h), the grid's places (selftest.c: saved places, collisions,
- * moves, a smaller grid, "N more", desktop.conf written and read back)
+ * on disk) and the shared field's other uses (look/edit.h), the grid's
+ * places (selftest.c: saved places, collisions, moves, a smaller grid, "N
+ * more", desktop.conf written and read back, free places; K1023's
+ * layouts: every corner, the panel at each edge, free drops kept across a
+ * restart, pulled onto a smaller screen, the modes switched, hostile
+ * values)
  * and the copy queue (selftest.c: four at once, the rest waiting, Cancel,
  * the order they start and end in). `only` runs one part:
  * "trash-rename" (the Trash and the rename box), "places" or "jobs"
@@ -2390,8 +3077,10 @@ int icons_selftest(const char *only)
         selftest_rename_box(root);
         selftest_look_edit();
     }
-    if (all || strcmp(only, "places") == 0)
+    if (all || strcmp(only, "places") == 0) {
         places_selftest(root);
+        selftest_layout(root);
+    }
     if (all || strcmp(only, "jobs") == 0) {
         selftest_job_box();
         jobs_selftest(root);
