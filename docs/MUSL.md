@@ -964,7 +964,7 @@ checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
 | `FUTEX_WAIT_NS` cut short by a handler: always `-EINTR`, never restarted | Kovalen's own | proc/syscall_thread.c | musl looks at its word again and waits again to its deadline |
 | A call that had done part of its work when a signal came (a pipe write): returns what it did | Linux's | abi/signal.h | passes it |
 | Writing to a pipe with no reader: SIGPIPE, which ends the program; ignored or blocked: `-EPIPE` | Linux's | proc/pipe.c | passes it |
-| Sending on a socket after shutdown or the peer's reset: `-EPIPE`, and no SIGPIPE | Linux-like: Linux also sends SIGPIPE (unless MSG_NOSIGNAL) | net/socket.c (no signal is raised there) | passes `EPIPE`; no signal |
+| Sending on a socket after shutdown or the peer's reset: `-EPIPE`, and no SIGPIPE from the kernel | Linux-like: Linux also sends SIGPIPE (unless MSG_NOSIGNAL) | net/socket.c (no signal is raised there: SOCKET_SEND has no flag to refuse one, and native callers such as kv_tls get the error alone) | `EPIPE` and, as on Linux, SIGPIPE to the sending thread unless `MSG_NOSIGNAL` - send, sendto, sendmsg, sendmmsg, write and writev (socket.c `__kv_send_result`, K465) |
 | Writing a handle opened for reading (or reading one opened for writing): `-EPERM` | Linux-like: Linux says `EBADF` | proc/syscall_file.c (handle rights) | `-EBADF` (fd.c, file.c) |
 | Mapping a shared memory handle without the right for it: `-EPERM` | Linux-like: mmap says `EACCES` | proc/syscall.c `sys_shm_map` | not reached by musl's mmap |
 | A program a place may not run: `-EUNTRUSTED` (140) | Kovalen's own | security/ (execution control) | `EACCES` (section 5.1) |

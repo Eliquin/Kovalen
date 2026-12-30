@@ -88,7 +88,9 @@
  *   -ECONNRESET    the other end aborted the connection
  *   -ETIMEDOUT     no answer (connect), or the connection broke
  *   -ENOTCONN      not connected; -EISCONN already connected
- *   -EPIPE         sending after shutdown or after the peer reset
+ *   -EPIPE         sending after shutdown or after the peer reset (no
+ *                  signal from the kernel; musl adds Linux's SIGPIPE
+ *                  unless MSG_NOSIGNAL, K465)
  *   -EMSGSIZE      a datagram bigger than the network can carry
  *   -ENETUNREACH / -EHOSTUNREACH / -ENETDOWN   no way there
  *   -ENOBUFS       the system's socket memory is used up
