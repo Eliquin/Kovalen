@@ -9,6 +9,15 @@
  * receives with SOCKET_RECV_DATAGRAM: a datagram cut short to fit the
  * buffer is reported as Linux does (MSG_TRUNC, G7), never passed off as
  * a whole one.
+ *
+ * Sending on a stream after shutdown or the peer's reset is -EPIPE and,
+ * as on Linux, SIGPIPE to the sending thread unless MSG_NOSIGNAL was
+ * given (K465): send, sendto, sendmsg, sendmmsg, and write/writev on a
+ * socket (fd.c). The signal is raised here, in the C library, not by the
+ * kernel: Kovalen's own SOCKET_SEND has no flags to say "no signal", and
+ * native callers (kv_tls, fetch, the services) get the error alone, as
+ * the ABI always promised (abi/socket.h). A pipe's SIGPIPE stays the
+ * kernel's (proc/pipe.c).
  */
 #include "kovalen_impl.h"
 
@@ -215,6 +224,21 @@ hidden long __kv_sockname(long fd, void *addr, unsigned *lenp, int peer)
 #define L_MSG_NOSIGNAL 0x4000
 #define L_MSG_MORE     0x8000
 
+/* K465: the error of a send on a socket; -EPIPE also sends SIGPIPE to
+ * this thread (as Linux's send does unless MSG_NOSIGNAL). The signal is
+ * pending when the call returns, so a handler runs, or the default
+ * action ends the program, before the caller sees EPIPE - Linux's order.
+ * Ignored or blocked, only the error is left. SIGNAL_SEND_THREAD to
+ * ourselves cannot be refused; were it to fail, EPIPE still stands. */
+hidden long __kv_send_result(long r, int nosignal)
+{
+	if (r == -KE_PIPE && !nosignal) {
+		long tid = KV1(SYS_THREAD, THREAD_SELF);    /* (the whole id) */
+		(void)KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, tid, SIGPIPE);
+	}
+	return r;
+}
+
 /* MSG_DONTWAIT on a blocking socket: non-blocking for this one call
  * (another thread using the same socket meanwhile sees it too). */
 static int dontwait_begin(int h, long flags)
@@ -259,7 +283,7 @@ hidden long __kv_sendto(long fd, const void *data, long size, long flags, const 
 	dontwait_end(h, dw);
 	r = sock_err(r);
 	__kv_rearm(fd, 1, r, (unsigned long)size);      /* EPOLLET (events.c) */
-	return r;
+	return __kv_send_result(r, (flags & L_MSG_NOSIGNAL) != 0);
 }
 
 /* One datagram (a UDP socket), by SOCKET_RECV_DATAGRAM, which also says

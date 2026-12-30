@@ -2427,6 +2427,238 @@ static void test_launcher_section(void)
     (void)delete_tree(folder, &rep, NULL);
 }
 
+/* ------------------------------------------- the firewall and router -- */
+
+/*
+ * K418: the firewall page's other rules, the scan guard's blocks and
+ * "Why?"; K920: the Network page's router card. The words come from
+ * model.c (checked here), the pictures from plain values drawn by the
+ * pages' own section functions, hashed in the dark, light and
+ * high-contrast themes (a change of look changes a hash: the picture is
+ * looked at, then the number made again).
+ */
+#define GOLDEN_FIREWALL_DARK      0xe896482bd39b0ff1ull
+#define GOLDEN_FIREWALL_LIGHT     0x698b86515e8e5975ull
+#define GOLDEN_FIREWALL_CONTRAST  0x1887b646f648a384ull
+#define GOLDEN_ROUTER_DARK        0xff38e8b676873566ull
+#define GOLDEN_ROUTER_LIGHT       0x3b5c5e74e43b4bedull
+#define GOLDEN_ROUTER_CONTRAST    0xd0f8c6c45965ad5dull
+
+enum { THEME_DARK, THEME_LIGHT, THEME_CONTRAST };
+static const struct fw_model_view *picture_fw;
+static const struct gateway_view *picture_router;
+
+static void section_scene(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_column(ui, .key = kui_key("column"), .width = KUI_GROW, .height = KUI_GROW, .gap = 10,
+               .background = KUI_TOKEN(KUI_C_WINDOW),
+               .pad = { .left = 20, .right = 20, .top = 10, .bottom = 10 }) {
+        parts_begin(ui, kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("column")),
+                    "");
+        if (picture_fw != NULL)
+            firewall_model_section(ui, picture_fw);
+        if (picture_router != NULL)
+            gateway_view_section(ui, picture_router);
+        parts_end();
+    }
+}
+
+static int draw_section_picture(const char *name, int theme, int32_t w, int32_t h,
+                                uint64_t expected)
+{
+    struct kui_app_def def = { .size = sizeof def, .title = "section", .width = w,
+                               .height = h, .view = section_scene,
+                               .update = randomness_update };
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    if (r < 0)
+        return r;
+    if (theme != THEME_DARK) {
+        /* what the runner does when the desktop says light or high contrast */
+        struct kui_choices k = *kui_get_choices(kui_app_ui(a));
+        k.high_contrast = theme == THEME_CONTRAST;
+        if (theme == THEME_LIGHT)
+            k.dark = false;
+        int f = kui_app_follow(a, &k, theme == THEME_LIGHT ? kui_system_theme(false) : NULL);
+        r = f < 0 ? f : 0;
+    }
+    struct gfx_surface s;
+    if (r == 0)
+        r = gfx_surface_alloc(&s, w, h);
+    if (r == 0) {
+        r = kui_app_frame(a, w, h);
+        if (r == 0) {
+            kui_paint(kui_app_ui(a), &s, true);
+            r = golden_check("settings", name, &s, expected);
+        }
+        gfx_surface_free(&s);
+    }
+    kui_app_destroy(a);
+    return r;
+}
+
+static void test_firewall_view(void)
+{
+    /* Which rules are the "Allowed ports" (the kernel's is_v1). */
+    struct net_fw_rule2 port = { .action = NET_FW_ALLOW, .direction = NET_FW_IN,
+                                 .protocol = NET_FW_PROTO_TCP, .port_first = 22,
+                                 .port_last = 22, .profiles = NET_FW_PROFILE_ALL };
+    CHECK(fw_rule_is_port(&port));
+    struct net_fw_rule2 r = port;
+    r.duration_s = 60;
+    CHECK(!fw_rule_is_port(&r));                        /* timed */
+    r = port;
+    r.subject_kind = NET_FW_SUBJECT_APP;
+    CHECK(!fw_rule_is_port(&r));                        /* an app's */
+    r = port;
+    r.action = NET_FW_BLOCK;
+    CHECK(!fw_rule_is_port(&r));
+    r = port;
+    r.direction = NET_FW_OUT;
+    CHECK(!fw_rule_is_port(&r));
+    r = port;
+    r.protocol = NET_FW_PROTO_ANY;
+    CHECK(!fw_rule_is_port(&r));
+
+    /* A rule in words. */
+    char label[GFX_TEXT_SAFE_SIZE(NET_FW_RULE2_TEXT_MAX)], detail[200];
+    struct net_fw_rule2 block = { .id = 7, .action = NET_FW_BLOCK, .direction = NET_FW_BOTH,
+                                  .protocol = NET_FW_PROTO_ANY, .prefix = 32,
+                                  .peer = 0x0A000005u, .profiles = NET_FW_PROFILE_ALL,
+                                  .hits = 3, .last_used_ms = 100000 };
+    fw_rule_words(&block, 220000, false, label, sizeof label, detail, sizeof detail);
+    CHECK_STR(label, "Block both with 10.0.0.5 profile all");
+    CHECK_STR(detail, "Blocks - every network - used 3 times, last 2 minutes ago");
+    struct net_fw_rule2 app = { .id = 8, .action = NET_FW_ALLOW, .direction = NET_FW_OUT,
+                                .protocol = NET_FW_PROTO_TCP, .port_first = 443,
+                                .port_last = 443, .profiles = NET_FW_PROFILE_HOME,
+                                .subject_kind = NET_FW_SUBJECT_APP, .subject = "mail",
+                                .flags = NET_FW_RULE_TIMED, .duration_s = 3600,
+                                .expires_ms = 3600000 + 5000 };
+    fw_rule_words(&app, 5000, true, label, sizeof label, detail, sizeof detail);
+    CHECK_STR(label, "Allow out tcp 443 app mail profile home for 1h");
+    CHECK_STR(detail, "Allows - Home networks only - its use is root's to see - ends in 1 hour");
+    fw_rule_words(&app, 5000, false, label, sizeof label, detail, sizeof detail);
+    CHECK_STR(detail, "Allows - Home networks only - not used yet - ends in 1 hour");
+    /* An app's name with a control character in it: replaced, never drawn. */
+    struct net_fw_rule2 hostile = app;
+    memcpy(hostile.subject, "m\x1b[2Jx\xe2\x80\xae", 9);
+    fw_rule_words(&hostile, 5000, false, label, sizeof label, detail, sizeof detail);
+    CHECK(strchr(label, '\x1b') == NULL && strstr(label, "\xe2\x80\xae") == NULL);
+    /* A subject with no '\0' in its field stays inside it. */
+    memset(hostile.subject, 'a', sizeof hostile.subject);
+    fw_rule_words(&hostile, 5000, false, label, sizeof label, detail, sizeof detail);
+    CHECK(strlen(label) < sizeof label);
+    struct net_fw_rule2 kernel = block;
+    kernel.flags = NET_FW_RULE_TEMPORARY;
+    kernel.hits = 0;
+    fw_rule_words(&kernel, 5000, false, label, sizeof label, detail, sizeof detail);
+    CHECK_STR(detail, "Blocks - every network - not used yet - the kernel's own, until the "
+                      "next start");
+
+    /* A guard block in words. */
+    struct net_guard_entry scan = { .address = 0xC0A8010Au, .reason = NET_GUARD_SCAN,
+                                    .strikes = 2, .ports = 20, .left_ms = 240000,
+                                    .dropped = 31 };
+    char gl[96], gd[160];
+    fw_guard_words(&scan, gl, sizeof gl, gd, sizeof gd);
+    CHECK_STR(gl, "192.168.1.10 probed 20 closed ports");
+    CHECK_STR(gd, "Blocked 4 minutes more - block 2 (each repeat doubles) - 31 packets dropped");
+    struct net_guard_entry flood = { .address = 0x0A000009u, .reason = NET_GUARD_FLOOD,
+                                     .strikes = 1, .left_ms = 60000, .dropped = 1 };
+    fw_guard_words(&flood, gl, sizeof gl, gd, sizeof gd);
+    CHECK_STR(gl, "10.0.0.9 sent a flood of new connections");
+    CHECK_STR(gd, "Blocked 1 minute more - block 1 (each repeat doubles) - 1 packet dropped");
+
+    /* "Why?": the question, and what is refused before the kernel. */
+    struct net_fw_explain q;
+    const char *why;
+    CHECK_EQ(fw_explain_question(0, 0, "22", "192.168.1.20", "", &q, &why), 0);
+    CHECK(q.direction == NET_FW_IN && q.protocol == NET_FW_PROTO_TCP && q.port == 22 &&
+          q.peer == 0xC0A80114u && q.app[0] == '\0');
+    CHECK_EQ(fw_explain_question(1, 1, "53", "9.9.9.9", "mail", &q, &why), 0);
+    CHECK(q.direction == NET_FW_OUT && q.protocol == NET_FW_PROTO_UDP && q.port == 53 &&
+          strcmp(q.app, "mail") == 0);
+    CHECK_EQ(fw_explain_question(0, 2, "", "10.0.0.1", "", &q, &why), 0);   /* a ping */
+    CHECK(q.protocol == NET_FW_PROTO_ICMP && q.port == 0);
+    CHECK_EQ(fw_explain_question(0, 0, "0", "10.0.0.1", "", &q, &why), -EINVAL);
+    CHECK(why != NULL);
+    CHECK_EQ(fw_explain_question(0, 0, "65536", "10.0.0.1", "", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 0, "123456", "10.0.0.1", "", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 0, "2 2", "10.0.0.1", "", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 0, "", "10.0.0.1", "", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0", "", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 0, "22", "0.0.0.0", "", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0.1", "a b", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0.1", "abcdefghijklmnopqrstuvwxyzabcdefg",
+                                 &q, &why), -EINVAL);      /* 33 characters */
+    CHECK_EQ(fw_explain_question(2, 0, "22", "10.0.0.1", "", &q, &why), -EINVAL);
+    CHECK_EQ(fw_explain_question(0, 3, "22", "10.0.0.1", "", &q, &why), -EINVAL);
+
+    /* The router's pin: only one in force on that adapter, for that
+     * router's address. */
+    struct net_arp_pin pins[4];
+    memset(pins, 0, sizeof pins);
+    pins[0] = (struct net_arp_pin){ .flags = NET_ARP_PIN_ACTIVE, .gateway = 0x0A000202u,
+                                    .address = 0x0A000203u, .adapter = 0 };  /* not the router */
+    pins[1] = (struct net_arp_pin){ .flags = 0, .gateway = 0x0A000202u,
+                                    .address = 0x0A000202u, .adapter = 0 };  /* not in force */
+    pins[2] = (struct net_arp_pin){ .flags = NET_ARP_PIN_ACTIVE, .gateway = 0x0A000202u,
+                                    .address = 0x0A000202u, .adapter = 1 };  /* other adapter */
+    pins[3] = (struct net_arp_pin){ .flags = NET_ARP_PIN_ACTIVE, .gateway = 0x0A000202u,
+                                    .address = 0x0A000202u, .adapter = 0 };
+    CHECK(gateway_pin_find(pins, 4, 0, 0x0A000202u) == &pins[3]);
+    CHECK(gateway_pin_find(pins, 3, 0, 0x0A000202u) == NULL);
+    CHECK(gateway_pin_find(pins, 4, 1, 0x0A000202u) == &pins[2]);
+    CHECK(gateway_pin_find(pins, 4, 0, 0) == NULL);
+    CHECK(gateway_pin_find(pins, -1, 0, 0x0A000202u) == NULL);
+    CHECK(gateway_pin_find(pins, 4, 2, 0x0A000202u) == NULL);
+
+    /* The pictures: the firewall's section as root sees it - a block
+     * rule, an app's timed rule, a guard block, an answer to "Why?". */
+    struct net_fw_rule2 shown[2] = { block, app };
+    struct net_guard_entry blocked[1] = { scan };
+    struct fw_model_view fv = {
+        .root = true, .strict = false, .rules = shown, .rule_count = 2, .now_ms = 220000,
+        .guard = blocked, .guard_count = 1, .ex_direction = 0, .ex_kind = 0, .ex_port = "22",
+        .ex_address = "192.168.1.20", .ex_app = "", .ex_state = FW_EXPLAIN_BLOCKED,
+        .ex_text = "Blocked: in tcp 22 from 192.168.1.20 on eth0 - no rule lets it in on a "
+                   "public network (default deny); to allow: firewall allow in tcp 22 profile "
+                   "public",
+    };
+    picture_fw = &fv;
+    picture_router = NULL;
+    CHECK_EQ(draw_section_picture("firewall-rules", THEME_DARK, 760, 720,
+                                  GOLDEN_FIREWALL_DARK), 0);
+    CHECK_EQ(draw_section_picture("firewall-rules-light", THEME_LIGHT, 760, 720,
+                                  GOLDEN_FIREWALL_LIGHT), 0);
+    CHECK_EQ(draw_section_picture("firewall-rules-contrast", THEME_CONTRAST, 760, 720,
+                                  GOLDEN_FIREWALL_CONTRAST), 0);
+    /* The router card as root sees it: eth0 trusted, with refused claims
+     * (the warning); wlan0 not yet. */
+    struct gateway_view gv = { .root = true, .can_read = true, .count = 2 };
+    gv.a[0] = (struct gateway_trust){ .ifname = "eth0", .gateway = 0xC0A80101u,
+                                      .mac_known = true, .pinned = true, .refused = 3,
+                                      .refused_ago_ms = 125000, .claimant_known = true,
+                                      .mac = { 0x52, 0x54, 0x00, 0x12, 0x35, 0x02 },
+                                      .pinned_mac = { 0x52, 0x54, 0x00, 0x12, 0x35, 0x02 },
+                                      .claimant = { 0x02, 0xde, 0xad, 0xbe, 0xef, 0x01 } };
+    gv.a[1] = (struct gateway_trust){ .ifname = "wlan0", .gateway = 0xC0A80001u,
+                                      .mac_known = true,
+                                      .mac = { 0xa4, 0x2b, 0xb0, 0x11, 0x22, 0x33 } };
+    picture_fw = NULL;
+    picture_router = &gv;
+    CHECK_EQ(draw_section_picture("network-router", THEME_DARK, 760, 300,
+                                  GOLDEN_ROUTER_DARK), 0);
+    CHECK_EQ(draw_section_picture("network-router-light", THEME_LIGHT, 760, 300,
+                                  GOLDEN_ROUTER_LIGHT), 0);
+    CHECK_EQ(draw_section_picture("network-router-contrast", THEME_CONTRAST, 760, 300,
+                                  GOLDEN_ROUTER_CONTRAST), 0);
+    picture_router = NULL;
+}
+
 /* The window drawn headless (main.c's scenes), its pixels hashed: the
  * pictures Settings keeps when it moves to kui (TK7). A changed hash is
  * printed with the new number; the picture is looked at (--golden-out)
@@ -2518,6 +2750,7 @@ int selftest_run(void)
     test_about_name();
     test_randomness();
     test_desktop_icons();
+    test_firewall_view();
     test_pictures();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;

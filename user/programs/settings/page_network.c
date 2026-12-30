@@ -33,6 +33,25 @@
  * where YOUR programs ask, nobody else's. model.c's dns_list_parse()
  * checks the list before it is saved.
  *
+ * THE ROUTER'S MAC (K920; pinned ARP entries, K807, src/net/arppin.h)
+ * For each adapter with a network (NET_FW_REPORT version 2: its gateway's
+ * address, and to root its MAC) the page says whether the router's MAC is
+ * trusted there - a pin (NET_FW_ARP_PINS: root and the person logged in
+ * may read them; the MACs are root's): then ARP believes only that MAC
+ * for the router on that network, and nobody on it can pose as the router
+ * (ARP spoofing). "Trust..." asks once, in a dialog that shows the MAC,
+ * and pins with NET_ARP_PIN_CURRENT - what ARP confirmed on the adapter,
+ * never a MAC the kernel still doubts. Nothing is pinned or forgotten
+ * without the person: the pin changes only by "Forget..." (two steps, as
+ * the kernel wants). Claims by another MAC the pin refused are shown, the
+ * last claimant to root, with what to do: a replaced router is forgotten
+ * and trusted again; otherwise someone may be posing as it. Only root may
+ * pin (the kernel: root, never an agent); anyone else is offered Settings
+ * as administrator through the system's root dialog (rootwork.c). The
+ * card is drawn by gateway_view_section from a struct gateway_view of
+ * plain values, so the self-test hashes its picture (dark, light, high
+ * contrast). `firewall pins` shows the same.
+ *
  * The address can't be CHANGED: Kovalen takes it from DHCP and has no
  * way to set one by hand yet.
  */
@@ -41,7 +60,8 @@
 #include "dns.h"
 
 
-enum { ID_TEST = 1, ID_WIFI, ID_OPEN, ID_DNS_MODE, ID_DNS_FIELD, ID_DNS_SAVE };
+enum { ID_TEST = 1, ID_WIFI, ID_OPEN, ID_DNS_MODE, ID_DNS_FIELD, ID_DNS_SAVE, ID_TRUST,
+       ID_FORGET, ID_SHEET_OK, ID_SHEET_CANCEL };
 enum { OPEN_WIFI, OPEN_ETHERNET, OPEN_FIREWALL };
 
 #define DNS_TEXT_MAX 128
@@ -68,10 +88,73 @@ static char wifi_shown[GFX_TEXT_SAFE_SIZE(sizeof wifi.ssid)];
 static char message_shown[GFX_TEXT_SAFE_SIZE(sizeof wifi.message)];
 static char wifi_error[96];
 
+/* The router's MAC (K920): the record's adapters, the pins, who we are. */
+static struct net_fw_report fw_record;
+static bool have_fw_record;
+static struct net_arp_pin pins[NET_ARP_PINS_MAX];
+static int pin_count, pins_error;
+static bool is_root;
+static struct gateway_view gateways;
+static int gateway_pin[NET_ADAPTERS_MAX];   /* index into pins, or -1      */
+/* The question asked once: trust or forget, for gateways.a[which]. */
+static struct {
+    bool open, forget;
+    int  which;
+    char error[160];
+} sheet;
+
 static struct ping_test test;
 static uint64_t next_echo;
 static char verdict[200];
 static bool verdict_good;
+
+/* Each adapter with a network, its router and whether its MAC is
+ * trusted there (K920). */
+static void read_gateways(void)
+{
+    memset(&gateways, 0, sizeof gateways);
+    gateways.root = is_root;
+    gateways.busy = root_work_busy();
+    int n = arp_pins(pins, NET_ARP_PINS_MAX);
+    pins_error = n < 0 ? n : 0;
+    pin_count = n < 0 ? 0 : n > NET_ARP_PINS_MAX ? NET_ARP_PINS_MAX : n;
+    gateways.can_read = n >= 0;
+    have_fw_record = firewall_report(&fw_record, sizeof fw_record) == 0 &&
+                     fw_record.version >= 2 && fw_record.size >= NET_FW_REPORT_SIZE_V2;
+    if (!have_fw_record)
+        return;
+    uint64_t now = uptime_ms();
+    for (uint32_t i = 0; i < fw_record.adapter_count && i < NET_ADAPTERS_MAX; i++) {
+        const struct net_fw_adapter_profile *ap = &fw_record.adapters[i];
+        if (ap->network.gateway == 0)
+            continue;                   /* no router there (yet) */
+        struct gateway_trust *g = &gateways.a[gateways.count];
+        memcpy(g->ifname, ap->ifname, sizeof g->ifname);
+        g->ifname[sizeof g->ifname - 1] = '\0';
+        g->gateway = ap->network.gateway;
+        g->mac_known = !(ap->network.flags & NET_FW_NETWORK_UNKNOWN);
+        g->mac_hidden = (ap->network.flags & NET_FW_NETWORK_MAC_HIDDEN) != 0;
+        if (!g->mac_hidden)
+            memcpy(g->mac, ap->network.gateway_mac, sizeof g->mac);
+        const struct net_arp_pin *p = gateway_pin_find(pins, pin_count, ap->adapter,
+                                                       ap->network.gateway);
+        gateway_pin[gateways.count] = p != NULL ? (int)(p - pins) : -1;
+        if (p != NULL) {
+            g->pinned = true;
+            if (!(p->flags & NET_ARP_PIN_MAC_HIDDEN))
+                memcpy(g->pinned_mac, p->mac, sizeof g->pinned_mac);
+            g->refused = p->refused;
+            g->refused_ago_ms = p->last_refused_ms != 0 && now > p->last_refused_ms
+                                ? now - p->last_refused_ms : 0;
+            static const uint8_t none[6];
+            g->claimant_known = !(p->flags & NET_ARP_PIN_MAC_HIDDEN) && p->refused > 0 &&
+                                memcmp(p->last_claimant, none, sizeof none) != 0;
+            if (g->claimant_known)
+                memcpy(g->claimant, p->last_claimant, sizeof g->claimant);
+        }
+        gateways.count++;
+    }
+}
 
 static void read_all(void)
 {
@@ -97,6 +180,7 @@ static void read_all(void)
     have_dns = net_dns(&dns_info) == 0;
     if (have_dns)
         dns_info.domain[sizeof dns_info.domain - 1] = '\0';
+    read_gateways();
 }
 
 /* Your own servers, from the settings, into the field (as text). */
@@ -153,6 +237,9 @@ static bool save_dns_settings(bool custom)
 
 static void enter(void)
 {
+    struct account_entry me;
+    is_root = identity(&me) == 0 && me.uid == 0;
+    memset(&sheet, 0, sizeof sheet);
     read_all();
     load_dns_settings();
     dns_error[0] = '\0';
@@ -398,6 +485,110 @@ static void view_dns(kui_ui *ui)
                   "choice. Names in /config/hosts are found before any server is asked.");
 }
 
+/* The router's MAC, per adapter with a network (K920). */
+void gateway_view_section(kui_ui *ui, const struct gateway_view *v)
+{
+    part_heading(ui, "Router");
+    part_card_open(ui, "router");
+    if (v->count == 0)
+        part_value(ui, "No router", "Its MAC can be trusted once this computer is on a "
+                   "network with a router", NULL);
+    bool warn = false;
+    for (int i = 0; i < v->count && i < NET_ADAPTERS_MAX; i++) {
+        const struct gateway_trust *g = &v->a[i];
+        if (i > 0)
+            part_line(ui);
+        char ip[24], mac[24], detail[200];
+        format_ipv4(g->gateway, ip, sizeof ip);
+        if (!g->pinned) {
+            format_mac(g->mac, mac, sizeof mac);
+            if (!g->mac_known)
+                snprintf(detail, sizeof detail, "%s: router %s, its MAC isn't learned yet",
+                         g->ifname, ip);
+            else if (g->mac_hidden)
+                snprintf(detail, sizeof detail, "%s: router %s (its MAC is root's to see)",
+                         g->ifname, ip);
+            else
+                snprintf(detail, sizeof detail, "%s: router %s, %s", g->ifname, ip, mac);
+            part_action(ui, "Trust this router's MAC", detail, "Trust...", ID_TRUST, i,
+                        PART_NORMAL, g->mac_known && v->can_read && !v->busy);
+            continue;
+        }
+        if (g->mac_hidden) {
+            snprintf(detail, sizeof detail, "%s: router %s, only the MAC root trusted is "
+                     "believed", g->ifname, ip);
+        } else {
+            format_mac(g->pinned_mac, mac, sizeof mac);
+            snprintf(detail, sizeof detail, "%s: router %s, only %s is believed", g->ifname,
+                     ip, mac);
+        }
+        part_action(ui, "Router's MAC trusted", detail, "Forget...", ID_FORGET, i,
+                    PART_NORMAL, !v->busy);
+        if (g->refused > 0) {
+            char count[32], ago[48], claim[200];
+            format_count(g->refused, count, sizeof count);
+            format_duration(g->refused_ago_ms, ago, sizeof ago);
+            if (g->claimant_known) {
+                format_mac(g->claimant, mac, sizeof mac);
+                snprintf(claim, sizeof claim, "%s, the last %s ago, by %s", count, ago, mac);
+            } else {
+                snprintf(claim, sizeof claim, "%s, the last %s ago", count, ago);
+            }
+            part_line(ui);
+            part_value(ui, "Other MACs refused", claim, NULL);
+            warn = true;
+        }
+    }
+    part_close(ui);
+    if (warn)
+        part_status(ui, "Something else answers as the router. If the router was replaced, "
+                    "forget its trusted MAC and trust the new one; if not, someone on this "
+                    "network may be posing as it.", DOT_WARNING);
+    part_note(ui, v->can_read
+              ? "A trusted MAC holds on this network only (its router's address and, on "
+                "Wi-Fi, its name) and changes only when you forget it: no computer on the "
+                "network can then pose as the router. Only root may trust or forget one."
+              : "Which routers are trusted is root's and the person's logged in to see.");
+}
+
+static void view_sheet(kui_ui *ui)
+{
+    if (!sheet.open || sheet.which < 0 || sheet.which >= gateways.count)
+        return;
+    const struct gateway_trust *g = &gateways.a[sheet.which];
+    char ip[24], mac[24], text[400];
+    format_ipv4(g->gateway, ip, sizeof ip);
+    const char *title = sheet.forget ? "Forget the Router's MAC?" : "Trust This Router's MAC?";
+    kui_dialog_open(ui, KUI_P(.flags = PAGE_DIALOG_FLAGS, .key = kui_key("trust"),
+                              .msg = PM(ID_SHEET_CANCEL), .width = KUI_FIXED(440), .gap = 10),
+                    title);
+    if (!is_root) {
+        snprintf(text, sizeof text, "Only root may %s a router's MAC. Settings can open as "
+                 "administrator: the system asks for root's password, and you choose there.",
+                 sheet.forget ? "forget" : "trust");
+    } else if (sheet.forget) {
+        snprintf(text, sizeof text, "On the network on %s, ARP's ordinary rules hold for the "
+                 "router %s again. Forget it when the router was replaced, then trust the new "
+                 "one.", g->ifname, ip);
+    } else {
+        format_mac(g->mac, mac, sizeof mac);
+        snprintf(text, sizeof text, "On the network on %s, only %s will be believed for the "
+                 "router %s from now on, until you forget it. Trust it only on a network you "
+                 "know: if someone already poses as the router, their MAC is shown here.",
+                 g->ifname, mac, ip);
+    }
+    kui_text(ui, text, .key = kui_key("text"), .flags = KUI_WRAP, .width = KUI_GROW);
+    if (sheet.error[0])
+        part_status(ui, sheet.error, DOT_DANGER);
+    kui_row(ui, .key = kui_key("buttons"), .width = KUI_GROW, .gap = 8, .align_x = KUI_END) {
+        kui_button(ui, "Cancel", .key = kui_key("cancel"), .msg = PM(ID_SHEET_CANCEL));
+        kui_button(ui, !is_root ? "Open as Administrator" : sheet.forget ? "Forget" : "Trust",
+                   .key = kui_key("ok"), .msg = PM(ID_SHEET_OK),
+                   .variant = KUI_BUTTON_PRIMARY);
+    }
+    kui_close(ui);
+}
+
 static void view(kui_ui *ui)
 {
     view_hero(ui);
@@ -405,6 +596,7 @@ static void view(kui_ui *ui)
     view_test(ui);
     part_close(ui);
     view_connections(ui);
+    gateway_view_section(ui, &gateways);
     view_dns(ui);
 
     part_heading(ui, "Firewall");
@@ -428,6 +620,7 @@ static void view(kui_ui *ui)
                   "its address by DHCP: a fixed address can't be set by hand yet. In the "
                   "Terminal, 'net' shows the same, 'wifi' scans and connects, and 'ping' "
                   "asks any address.");
+    view_sheet(ui);
 }
 
 static void wifi_result(int err)
@@ -441,11 +634,116 @@ static void wifi_result(int err)
         snprintf(wifi_error, sizeof wifi_error, "That didn't work: %s.", error_name(err));
 }
 
+/* Settings as administrator: it opens on its own (WM_ROOT_RUN_PROGRAM). */
+static void admin_done(int status)
+{
+    const char *text = root_work_text(status);
+    if (text != NULL)
+        app_toast(status != -ECANCELED, "%s", text);
+}
+
+static const char *pin_error(int err)
+{
+    switch (err) {
+    case -EPERM:  return "Only root may trust or forget a router's MAC.";
+    case -ENOENT: return "That network isn't there now, or its router's MAC isn't confirmed "
+                         "yet: try again in a moment.";
+    case -EEXIST: return "A MAC is trusted for this router already: forget it first.";
+    case -ENOSPC: return "Kovalen keeps 16 trusted MACs at most: forget one first.";
+    default:      return NULL;
+    }
+}
+
+/* The dialog's button: as root, pin or unpin; anyone else, Settings as
+ * administrator. */
+static void sheet_ok(void)
+{
+    if (sheet.which < 0 || sheet.which >= gateways.count)
+        return;
+    if (!is_root) {
+        if (root_work_ask(WM_ROOT_RUN_PROGRAM, "/bin/settings network", false, admin_done) < 0)
+            strlcpy(sheet.error, "Root's dialog can't be asked now.", sizeof sheet.error);
+        else
+            sheet.open = false;
+        return;
+    }
+    const struct gateway_trust g = gateways.a[sheet.which];
+    struct net_arp_pin p;
+    memset(&p, 0, sizeof p);
+    if (sheet.forget) {
+        int at = gateway_pin[sheet.which];
+        if (at < 0 || at >= pin_count) {
+            sheet.open = false;         /* forgotten meanwhile */
+            return;
+        }
+        const struct net_arp_pin *which = &pins[at];
+        p.flags = NET_ARP_PIN_REMOVE | (which->flags & NET_ARP_PIN_WIRELESS);
+        p.gateway = which->gateway;
+        p.address = which->address;
+        p.ssid_len = which->ssid_len;
+        memcpy(p.ssid, which->ssid, sizeof p.ssid);
+    } else {
+        /* What ARP confirmed on the adapter now: its number from the
+         * record (the adapter by name). */
+        p.flags = NET_ARP_PIN_CURRENT;
+        bool found = false;
+        for (uint32_t i = 0; i < fw_record.adapter_count && i < NET_ADAPTERS_MAX; i++)
+            if (strncmp(fw_record.adapters[i].ifname, g.ifname, sizeof g.ifname) == 0) {
+                p.adapter = fw_record.adapters[i].adapter;
+                found = true;
+            }
+        if (!found) {
+            strlcpy(sheet.error, pin_error(-ENOENT), sizeof sheet.error);
+            return;
+        }
+    }
+    int err = arp_pin_set(&p);
+    if (err < 0) {
+        const char *words = pin_error(err);
+        if (words != NULL)
+            strlcpy(sheet.error, words, sizeof sheet.error);
+        else
+            snprintf(sheet.error, sizeof sheet.error, "That didn't work: %s.", error_name(err));
+        return;
+    }
+    sheet.open = false;
+    read_gateways();
+    if (sheet.forget) {
+        app_toast(false, "The router's MAC is forgotten on this network.");
+        return;
+    }
+    /* The pin is what ARP confirmed: say so if it isn't the MAC shown. */
+    char mac[24];
+    for (int i = 0; i < gateways.count; i++)
+        if (strcmp(gateways.a[i].ifname, g.ifname) == 0 && gateways.a[i].pinned) {
+            format_mac(gateways.a[i].pinned_mac, mac, sizeof mac);
+            if (memcmp(gateways.a[i].pinned_mac, g.mac, sizeof g.mac) != 0)
+                app_toast(true, "Trusted %s - not the MAC shown before: check it.", mac);
+            else
+                app_toast(false, "Trusted: only %s is believed for the router here.", mac);
+        }
+}
+
 static void update(int id, int choice, const struct kui_msg *m)
 {
     switch (id) {
     case ID_TEST:
         start_test();
+        break;
+    case ID_TRUST:
+    case ID_FORGET:
+        if (choice >= 0 && choice < gateways.count) {
+            memset(&sheet, 0, sizeof sheet);
+            sheet.open = true;
+            sheet.forget = id == ID_FORGET;
+            sheet.which = choice;
+        }
+        break;
+    case ID_SHEET_OK:
+        sheet_ok();
+        break;
+    case ID_SHEET_CANCEL:
+        sheet.open = false;
         break;
     case ID_WIFI:
         if ((m->value != 0) != (wifi.state != NET_WIFI_OFF))
@@ -487,7 +785,9 @@ const struct page page_network = {
     .keywords = "Test Connection|Ping=Test Connection|Internet=Test Connection|"
                 "Connections|Wi-Fi|Wireless=Wi-Fi|Ethernet|Cable=Ethernet|"
                 "DNS servers|Custom DNS=DNS servers|Name servers=DNS servers|"
-                "Servers your programs ask|From DHCP|Your servers=Servers your programs ask|Firewall",
+                "Servers your programs ask|From DHCP|Your servers=Servers your programs ask|Firewall|"
+                "Router|Trust this router's MAC=Router|Router's MAC=Router|"
+                "Pinned ARP=Router|ARP spoofing=Router",
     .icon = ICON_NETWORK,
     .enter = enter,
     .view = view,

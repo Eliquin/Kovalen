@@ -15,6 +15,12 @@
  * person's own name servers ([dns] of /config/network.conf), here a
  * small server of its own on 127.0.0.1:53 that answers one name, and
  * every question carries a new id from the kernel's random generator.
+ *
+ * `muslnet sigpipe` checks K465: sending on a stream after shutdown
+ * fails with EPIPE and raises SIGPIPE in the sending thread, as on Linux,
+ * unless MSG_NOSIGNAL is given - through send, sendto, sendmsg, write
+ * and writev; ignored, only EPIPE; blocked, it waits pending; left at
+ * its default, it ends the program (a copy of this program, spawned).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -28,6 +34,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <spawn.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -322,8 +332,128 @@ static int name_servers(void)
 	return failures == 0 ? 0 : 1;
 }
 
+/* ------------------------------------------------ SIGPIPE (K465) -- */
+
+extern char **environ;
+static volatile sig_atomic_t pipes;
+
+static void on_pipe(int sig)
+{
+	(void)sig;
+	pipes++;
+}
+
+/* A connected TCP pair on 127.0.0.1 whose sending side *c has been shut
+ * for writing: every send on it is EPIPE. 0, or -1. */
+static int shut_pair(int *c, int *s)
+{
+	int l = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t al = sizeof a;
+	if (l < 0 || bind(l, (struct sockaddr *)&a, sizeof a) != 0 || listen(l, 1) != 0 ||
+	    getsockname(l, (struct sockaddr *)&a, &al) != 0)
+		return -1;
+	*c = socket(AF_INET, SOCK_STREAM, 0);
+	if (*c < 0 || connect(*c, (struct sockaddr *)&a, sizeof a) != 0)
+		return -1;
+	*s = accept(l, NULL, NULL);
+	close(l);
+	if (*s < 0 || shutdown(*c, SHUT_WR) != 0)
+		return -1;
+	return 0;
+}
+
+/* The child's side: one send after shutdown, with or without
+ * MSG_NOSIGNAL, SIGPIPE at its default. Exits 0 if it lived (it must,
+ * with MSG_NOSIGNAL), 3 if the setup failed. */
+static int sigpipe_child(int nosignal)
+{
+	int c, s;
+	if (shut_pair(&c, &s) != 0)
+		return 3;
+	ssize_t r = send(c, "x", 1, nosignal ? MSG_NOSIGNAL : 0);
+	return r == -1 && errno == EPIPE ? 0 : 4;
+}
+
+/* How a spawned `muslnet MODE` ended: its wait status, or -1. */
+static int spawn_status(const char *self, const char *mode)
+{
+	char *argv[] = { (char *)self, (char *)mode, 0 };
+	pid_t pid;
+	int status;
+	if (posix_spawn(&pid, self, NULL, NULL, argv, environ) != 0)
+		return -1;
+	if (waitpid(pid, &status, 0) != pid)
+		return -1;
+	return status;
+}
+
+static int sigpipes(const char *self)
+{
+	int c, s;
+	CHECK(shut_pair(&c, &s) == 0);
+	struct sigaction sa = { .sa_handler = on_pipe };
+	sigemptyset(&sa.sa_mask);
+	CHECK(sigaction(SIGPIPE, &sa, NULL) == 0);
+
+	errno = 0;
+	CHECK(send(c, "x", 1, 0) == -1 && errno == EPIPE && pipes == 1);
+	CHECK(send(c, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes == 1);
+	CHECK(sendto(c, "x", 1, 0, NULL, 0) == -1 && errno == EPIPE && pipes == 2);
+	CHECK(sendto(c, "x", 1, MSG_NOSIGNAL | MSG_DONTWAIT, NULL, 0) == -1 && errno == EPIPE &&
+	      pipes == 2);
+	CHECK(write(c, "x", 1) == -1 && errno == EPIPE && pipes == 3);
+	struct iovec v[2] = { { "a", 1 }, { "b", 1 } };
+	CHECK(writev(c, v, 2) == -1 && errno == EPIPE && pipes == 4);
+	struct msghdr m = { .msg_iov = v, .msg_iovlen = 2 };
+	CHECK(sendmsg(c, &m, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes == 4);
+	CHECK(sendmsg(c, &m, 0) == -1 && errno == EPIPE && pipes == 5);
+
+	/* Ignored: the error alone. */
+	CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+	CHECK(send(c, "x", 1, 0) == -1 && errno == EPIPE && pipes == 5);
+
+	/* Blocked: pending afterwards, taken by sigtimedwait, no handler. */
+	CHECK(sigaction(SIGPIPE, &sa, NULL) == 0);
+	sigset_t set, pending;
+	sigemptyset(&set);
+	sigaddset(&set, SIGPIPE);
+	CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+	CHECK(write(c, "x", 1) == -1 && errno == EPIPE && pipes == 5);
+	CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE));
+	struct timespec none = { 0, 0 };
+	CHECK(sigtimedwait(&set, NULL, &none) == SIGPIPE);
+	CHECK(send(c, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+	CHECK(sigpending(&pending) == 0 && !sigismember(&pending, SIGPIPE));
+	CHECK(sigprocmask(SIG_UNBLOCK, &set, NULL) == 0);
+	CHECK(pipes == 5);
+
+	/* A send that works raises nothing. */
+	CHECK(send(s, "ok", 2, 0) == 2 && pipes == 5);
+	char b[2];
+	CHECK(recv(c, b, 2, MSG_WAITALL) == 2 && memcmp(b, "ok", 2) == 0);
+	close(c);
+	close(s);
+	signal(SIGPIPE, SIG_DFL);
+
+	/* At its default SIGPIPE ends the program; MSG_NOSIGNAL spares it. */
+	int st = spawn_status(self, "sigpipe-default");
+	CHECK(st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE);
+	st = spawn_status(self, "sigpipe-nosignal");
+	CHECK(st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	if (failures == 0)
+		printf("muslnet: all checks passed\n");
+	return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "sigpipe") == 0)
+		return sigpipes(argv[0]);
+	if (argc == 2 && strcmp(argv[1], "sigpipe-default") == 0)
+		return sigpipe_child(0);
+	if (argc == 2 && strcmp(argv[1], "sigpipe-nosignal") == 0)
+		return sigpipe_child(1);
 	if (argc == 2 && strcmp(argv[1], "dns") == 0)
 		return name_servers();
 	localhost_names();

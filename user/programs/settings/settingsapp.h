@@ -137,6 +137,42 @@ void format_link(uint32_t mbps, bool full_duplex, char *out, size_t size);
  * is not a run of ones followed by zeros. */
 int  netmask_bits(uint32_t mask);
 
+/* ---- the firewall's rule model and guard (page_firewall.c, K418) ---- */
+
+/* Is `r` one of the "Allowed ports" (G7's kind: allow in, a protocol,
+ * anyone's, for good)? The same test as the kernel's NET_FW_RULES list
+ * (firewall.c is_v1), so every rule shows exactly once on the page. */
+bool fw_rule_is_port(const struct net_fw_rule2 *r);
+/* A rule in words: `label` its text as `firewall` writes it, first
+ * letter capital ("Block both with 10.0.0.5"), outside text made safe to
+ * draw; `detail` what it does, where, how much it was used and when it
+ * ends ("Blocks - every network - used 3 times, last 2 minutes ago -
+ * ends in 1 hour"). `hide_use`: the kernel hid the use of an app's or
+ * agent's rule from this caller - said so, never shown as "never used". */
+void fw_rule_words(const struct net_fw_rule2 *r, uint64_t now_ms, bool hide_use, char *label,
+                   size_t label_size, char *detail, size_t detail_size);
+/* A block of the scan and flood guard in words: "10.0.0.9 probed 20
+ * closed ports" / "... sent a flood", and "blocked 4 minutes more - block
+ * 2 (each repeat doubles) - 31 packets dropped". */
+void fw_guard_words(const struct net_guard_entry *e, char *label, size_t label_size,
+                    char *detail, size_t detail_size);
+/* "Why?" (NET_FW_EXPLAIN): the question from the page's choices and
+ * fields - `direction` 0 in / 1 out, `kind` 0 TCP / 1 UDP / 2 a ping,
+ * the port (unused for a ping), the other machine's address and,
+ * optionally, the app. 0 with *out ready to ask, or -EINVAL with *why
+ * saying what to fix. */
+int  fw_explain_question(int direction, int kind, const char *port, const char *address,
+                         const char *app, struct net_fw_explain *out, const char **why);
+
+/* ---- the router's MAC trusted (page_network.c, K920; ARP pins, K807) ---- */
+
+/* The pin that holds for adapter `adapter`'s gateway `gateway` now: the
+ * gateway pinned (its address) on the network on that adapter, in force
+ * there (NET_ARP_PIN_ACTIVE). NULL if none. `pins[0..count)` as
+ * NET_FW_ARP_PINS wrote them (count is clamped to NET_ARP_PINS_MAX). */
+const struct net_arp_pin *gateway_pin_find(const struct net_arp_pin *pins, int count,
+                                           uint32_t adapter, uint32_t gateway);
+
 /* ---- Wi-Fi (page_wifi.c) ---- */
 
 /* Signal bars, 0-4, from dBm (the same steps as the `wifi` tool). */
@@ -716,6 +752,48 @@ void part_buttons_open(kui_ui *ui);
  * area sends `area_id` (pointer moves, raw keys). */
 struct randomness_view;
 void randomness_view_section(kui_ui *ui, const struct randomness_view *v, int area_id);
+/* page_firewall.c (K418): the firewall's other rules, the scan guard's
+ * blocks and "Why?" from plain values, so the self-test can hash the
+ * picture. Pointers are the caller's for the call. */
+enum { FW_EXPLAIN_NONE, FW_EXPLAIN_ALLOWED, FW_EXPLAIN_BLOCKED, FW_EXPLAIN_ERROR };
+struct fw_model_view {
+    bool root;                          /* the switches and buttons work    */
+    bool strict;                        /* NET_FW_STRICT                    */
+    bool redacted;                      /* the kernel hid an app rule's use */
+    const struct net_fw_rule2 *rules;   /* not the allowed ports            */
+    int  rule_count, rule_more;         /* shown; not shown                 */
+    uint64_t now_ms;                    /* uptime the rules were read       */
+    const struct net_guard_entry *guard;
+    int  guard_count, guard_more;
+    int  ex_direction, ex_kind;         /* "Why?": the choices              */
+    const char *ex_port, *ex_address, *ex_app;
+    int  ex_state;                      /* FW_EXPLAIN_*                     */
+    const char *ex_text;                /* the answer (or what to fix)      */
+};
+void firewall_model_section(kui_ui *ui, const struct fw_model_view *v);
+/* page_network.c (K920): the router's MAC trusted, per adapter with a
+ * network, from plain values (the self-test hashes the picture). */
+struct gateway_trust {
+    char     ifname[8];
+    uint32_t gateway;                   /* its IPv4 address (0: none yet)   */
+    bool     mac_known;                 /* the router's MAC is learned      */
+    uint8_t  mac[6];                    /* root: the MAC (else zeros)       */
+    bool     mac_hidden;                /* not root: the kernel hides MACs  */
+    bool     pinned;                    /* a pin holds here now             */
+    uint8_t  pinned_mac[6];             /* root: the pinned MAC             */
+    uint64_t refused;                   /* claims by another MAC refused    */
+    uint64_t refused_ago_ms;            /* since the last (refused > 0)     */
+    bool     claimant_known;            /* root: the last claimant's MAC    */
+    uint8_t  claimant[6];
+};
+struct gateway_view {
+    bool root;                          /* may trust and forget             */
+    bool can_read;                      /* the pins may be read (-EPERM: no) */
+    bool busy;                          /* root's dialog is open            */
+    int  count;
+    struct gateway_trust a[NET_ADAPTERS_MAX];
+};
+void gateway_view_section(kui_ui *ui, const struct gateway_view *v);
 /* page_ethernet.c: an adapter's table (Ethernet and Wi-Fi show it). */
 void part_adapter(kui_ui *ui, const struct net_adapter_info *a);
 /* The icons' pictures, freed at exit. */

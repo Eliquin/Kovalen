@@ -52,7 +52,16 @@
  *          minutes): -T1 is caught after about 7.5 minutes.
  * -T0 (one probe every 5 minutes; 1000 ports take three and a half days)
  * is not: catching it would mean remembering every source for hours, and
- * the default deny already tells it nothing. The windows are fixed (they
+ * the default deny already tells it nothing. (K415, reconsidered 30
+ * December 2026 and kept: an exact long window needs an entry per source
+ * held for 2.5 hours or more, which the fixed table gives up first to any
+ * churn - a spoofer's included; a bounded sketch shared by sources would
+ * let the internet's background scanning, or a spoofer, start a block
+ * against an address that probed one port, which this guard never allows
+ * (SPOOFED SOURCES below); and blocking -T0 after hours protects nothing
+ * the silent default deny doesn't. Each of its probes is still a drop the
+ * firewall counts and lists - Settings' "Recently blocked", `firewall
+ * drops` - which is where a person sees it.) The windows are fixed (they
  * start at a source's first probe and start over when they run out), and
  * the ports in each are counted exactly - a short list per source, which
  * is full exactly when the block starts. A port probed again adds
