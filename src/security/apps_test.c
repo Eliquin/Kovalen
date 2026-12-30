@@ -343,6 +343,90 @@ KTEST(apps_list_is_parsed_strictly)
            !apps_part_ok("a\tb", 3));
 }
 
+/* K224: the list held at most 32 apps (the store's write was 8 KiB, then
+ * 16 KiB) and the 33rd install was refused. Now 128, every line at its
+ * longest (32-byte names, 127-byte programs) saved whole through the
+ * store and read back at the next start, the 128th installed by the real
+ * install, and the 129th refused with -ENOSPC, nothing left behind. */
+enum { MANY_APPS = 128 };
+
+static int install_named(const char *name)
+{
+    char staging[FILE_PATH_MAX], path[FILE_PATH_MAX], conf[160];
+    int err = apps_begin(name, staging);
+    if (err < 0)
+        return err;
+    ksnprintf(path, sizeof path, "%s/%s", staging, name);
+    err = copy_program("/bin/hello", path);
+    ksnprintf(path, sizeof path, "%s/app.conf", staging);
+    ksnprintf(conf, sizeof conf, "name = %s\nversion = 1.0\nprogram = %s\n", name, name);
+    if (err == 0)
+        err = put_text(path, conf);
+    if (err < 0) {
+        apps_abort(staging);
+        return err;
+    }
+    return apps_commit(name, staging, name);
+}
+
+KTEST(apps_list_holds_128_apps_at_their_longest_and_refuses_the_129th)
+{
+    static struct app_entry e[MANY_APPS];
+    memset(e, 0, sizeof e);
+    for (int i = 0; i < MANY_APPS - 1; i++) {
+        ksnprintf(e[i].name, sizeof e[i].name, "ktmany-%025d", i);     /* 32 bytes */
+        strlcpy(e[i].gen, "0123456789abcdef", sizeof e[i].gen);
+        memset(e[i].program, 'p', APPS_PROGRAM_MAX);                  /* 127 bytes */
+        e[i].program[APPS_PROGRAM_MAX] = '\0';
+        memset(e[i].hash, 0xA5, sizeof e[i].hash);
+    }
+    KCHECK_EQ(strlen(e[0].name), APPS_NAME_MAX);
+    KCHECK(apps_name_ok(e[0].name) && apps_program_ok(e[0].program));
+    size_t size = apps_list_size(MANY_APPS);
+    KCHECK(size <= SECURITY_REQUEST_DATA_MAX);
+    char *text = kmalloc(size);
+    KCHECK(text != NULL);
+    if (text == NULL)
+        return;
+    size_t n = apps_list_format(text, size, e, MANY_APPS - 1);
+    KCHECK(n > 0);
+
+    struct saved saved;
+    struct filesystem *fs = setup(&saved);
+    KCHECK(fs != NULL);
+    if (fs == NULL) {
+        kfree(text);
+        return;
+    }
+    static struct security_app list[MANY_APPS + 1];
+    /* 127 longest lines in the store: the next start reads every one. */
+    KCHECK_EQ(security_store_replace(APPS_LIST_FILE, text, n), 0);
+    apps_load_store();
+    KCHECK_EQ(apps_list(list, MANY_APPS + 1), MANY_APPS - 1);
+    KCHECK_STR_EQ(list[MANY_APPS - 2].name, e[MANY_APPS - 2].name);
+    KCHECK_STR_EQ(list[MANY_APPS - 2].program, e[MANY_APPS - 2].program);
+    /* The 128th through the install: the whole list saved again. */
+    KCHECK_EQ(install("1.0", NULL, NULL), 0);
+    KCHECK_EQ(apps_list(list, MANY_APPS + 1), MANY_APPS);
+    KCHECK_EQ(run("kthello"), 0);
+    apps_load_store();                                  /* the next start */
+    KCHECK_EQ(apps_list(list, MANY_APPS + 1), MANY_APPS);
+    KCHECK_EQ(run("kthello"), 0);
+    /* The 129th: refused, its folder gone, the list as it was. */
+    KCHECK_EQ(install_named("ktone-too-many"), -ENOSPC);
+    KCHECK_EQ(count_hidden(), 0);
+    KCHECK_EQ(apps_list(list, MANY_APPS + 1), MANY_APPS);
+    apps_load_store();
+    KCHECK_EQ(apps_list(list, MANY_APPS + 1), MANY_APPS);
+    /* An update of one of them still fits (same count). */
+    KCHECK_EQ(install("2.0", NULL, NULL), 0);
+    KCHECK_EQ(apps_list(list, MANY_APPS + 1), MANY_APPS);
+    KCHECK_EQ(apps_remove("kthello"), 0);
+    KCHECK_EQ(apps_list(list, MANY_APPS + 1), MANY_APPS - 1);
+    tear_down(&saved);
+    kfree(text);
+}
+
 /* K500: a lone installed-apps.new (a first save cut before its rename)
  * is promoted only when it ends with the end line: a prefix cut between
  * two lines parses (fewer apps) but is kept aside, and no app is listed,

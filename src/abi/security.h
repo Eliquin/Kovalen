@@ -187,7 +187,9 @@ struct security_place {
 };
 _Static_assert(sizeof(struct security_place) == 280, "struct security_place is ABI");
 
-/* SECURITY_APP_LIST. */
+/* SECURITY_APP_LIST: the most apps that can be installed (K224: 32
+ * before), so a program asking for the list can hold all of them. */
+#define SECURITY_APPS_MAX       128
 struct security_app {
     char name[40];                  /* the folder in /InstalledApps     */
     char gen[24];                   /* which install (16 hex digits)    */
@@ -319,8 +321,9 @@ _Static_assert(__builtin_offsetof(struct security_event, agent) == 156,
  * stop cleanly, or a write to it failed): attest them. Without it they
  * are left as they are - lines added by hand then break the chain. */
 #define SECURITY_REQUEST_ATTEST    0x10000u
-#define SECURITY_REQUEST_DATA_MAX  16384   /* the largest store file: the apps
-                                           * list of APPS_MAX apps (G8) */
+#define SECURITY_REQUEST_DATA_MAX  65536   /* the largest store file: the apps
+                                           * list of SECURITY_APPS_MAX apps
+                                           * (G8; 16384 before K224) */
 #define SECURITY_LOG_ROTATE        (256u * 1024u)
 #define SECURITY_LOG_KEEP          4u
 /* SECURITY_LOG_ANCHORS: one log's record for this boot. */
@@ -363,6 +366,6 @@ struct security_request {
 
 /* Sizes fixed (K889: these had no size check; a field added or a
  * padding change must be a deliberate interface change). */
-_Static_assert(sizeof(struct security_request) == 16656, "ABI");
+_Static_assert(sizeof(struct security_request) == 65808, "ABI");
 
 #endif
