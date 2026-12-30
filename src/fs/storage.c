@@ -25,6 +25,7 @@
 #include "sync/mutex.h"
 #include "abi/volume.h"
 #include "proc/cred.h"
+#include "net/firewall.h"
 
 #define MAX_DEVICES 64
 
@@ -766,6 +767,10 @@ int storage_shutdown(void)
     /* First: a disk away for a moment (K710) is not waited for any more -
      * the syncs below would otherwise sit out its time-out. */
     block_set_shutting_down(true);
+    /* K1079: the firewall's background save finished and its last change
+     * written while every volume is still mounted (a save half done kept
+     * /home's disk busy at the unmount below, and lost the change). */
+    firewall_shutdown(FIREWALL_SHUTDOWN_MS);
     security_logs_close();              /* no more log lines; "stopped cleanly" (K440) */
     random_seed_shutdown();             /* a fresh seed for the next start */
     logkeep_flush();                    /* the log's last lines, then the rest */

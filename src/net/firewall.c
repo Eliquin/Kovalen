@@ -2788,6 +2788,13 @@ static int store_save(void)
  */
 /* The thread is writing firewall.conf (firewall_test_settle). */
 static bool saving;
+/* K1079: shutting down (firewall_shutdown): the thread starts no more file
+ * work. file_work: it is reading or writing the files now (the whole
+ * block of loads and saves; shutdown waits for it to end). Both under
+ * fw_lock. switch_ready: the network switch's file was read where it is
+ * now, so saving it can't write over one not read (the thread's own,
+ * read by firewall_shutdown only once the thread is out of file work). */
+static bool stopping, file_work, switch_ready;
 /* The thread's wake-ups, and whether it sleeps now with no deadline
  * (firewall_test_thread). Under fw_lock. */
 static uint64_t thread_wakes;
@@ -2857,7 +2864,14 @@ static int firewall_thread(void *unused)
     bool switch_warned = false;
     for (;;) {
         bool retry = false;
-        if (vfs_mounted_at("/") != NULL) {
+        /* K1079: no file is opened once shutdown has begun - the volumes
+         * are being unmounted, and a save half done would keep /home's
+         * disk busy (firewall_shutdown does the last save itself). */
+        uint64_t work_flags = spin_lock_irqsave(&fw_lock);
+        bool may_work = !stopping;
+        file_work = may_work;
+        spin_unlock_irqrestore(&fw_lock, work_flags);
+        if (may_work && vfs_mounted_at("/") != NULL) {
             homes_where(now_homes, sizeof now_homes);
             uint64_t flags = spin_lock_irqsave(&fw_lock);
             if (strcmp(homes, now_homes) != 0) {
@@ -2918,6 +2932,14 @@ static int firewall_thread(void *unused)
             } else {
                 switch_warned = false;
             }
+            __atomic_store_n(&switch_ready, switch_loaded, __ATOMIC_RELEASE);
+        }
+        if (may_work) {
+            work_flags = spin_lock_irqsave(&fw_lock);
+            file_work = false;
+            spin_unlock_irqrestore(&fw_lock, work_flags);
+        } else {
+            retry = false;                      /* (nothing to try again) */
         }
         /* Timed rules end on the net thread's deadline; this only catches
          * a machine without an adapter, where that thread has no tick. */
@@ -2942,6 +2964,74 @@ static int firewall_thread(void *unused)
         spin_unlock_irqrestore(&fw_lock, flags);
     }
     return 0;
+}
+
+/*
+ * K1079: shutdown (storage_shutdown, before the volumes are unmounted).
+ * The thread saves in the background, so a change made moments before -
+ * a rule added, a cap set - could be half written when the disks are
+ * unmounted: the volume stayed in use ("could not be unmounted") and the
+ * last change was lost. Now: the thread is told to start no more file
+ * work, its current load or save is waited for (bounded), and then what
+ * is still unsaved is written here, once, while every volume is still
+ * mounted. After this the firewall still filters; nothing is written.
+ */
+void firewall_shutdown(uint32_t timeout_ms)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    stopping = true;
+    bool busy = file_work;
+    spin_unlock_irqrestore(&fw_lock, flags);
+    for (uint32_t waited = 0; busy && waited < timeout_ms; waited += 5) {
+        thread_sleep_ms(5);
+        flags = spin_lock_irqsave(&fw_lock);
+        busy = file_work;
+        spin_unlock_irqrestore(&fw_lock, flags);
+    }
+    if (busy) {
+        /* A save stuck on a dead disk: never two writers on one file. */
+        klog_warn("Firewall: still writing %s after %u ms at shutdown; the last change may "
+                  "not be kept", "firewall.conf", timeout_ms);
+        return;
+    }
+    flags = spin_lock_irqsave(&fw_lock);
+    /* Only over a file that was read (else the rules in memory are not
+     * the person's: saving would write over theirs). */
+    bool save = fw.loaded && fw.unsaved;
+    spin_unlock_irqrestore(&fw_lock, flags);
+    if (save && vfs_mounted_at("/") != NULL) {
+        __atomic_store_n(&saving, true, __ATOMIC_RELEASE);
+        int err = store_save();
+        __atomic_store_n(&saving, false, __ATOMIC_RELEASE);
+        /* (-ENOENT: no root's home to keep it in - as the thread, quiet) */
+        if (err < 0 && err != -ENOENT)
+            klog_warn("Firewall: the last change before shutdown was not saved (%s)",
+                      error_name(err));
+    }
+    if (__atomic_load_n(&switch_ready, __ATOMIC_ACQUIRE) && netaccess_store_unsaved() &&
+        vfs_mounted_at("/") != NULL) {
+        int err = netaccess_store_save();
+        if (err < 0 && err != -ENOENT)
+            klog_warn("Firewall: the network switch's last change was not saved (%s)",
+                      error_name(err));
+    }
+}
+
+void firewall_test_resume(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    stopping = false;
+    fw.kick = true;
+    wait_queue_wake_all(&fw_wake);
+    spin_unlock_irqrestore(&fw_lock, flags);
+}
+
+void firewall_test_file_work(bool *stopped, bool *working)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    *stopped = stopping;
+    *working = file_work;
+    spin_unlock_irqrestore(&fw_lock, flags);
 }
 
 void firewall_init(void)

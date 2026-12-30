@@ -1230,6 +1230,88 @@ static void test_power(void)
 /* The firmware's sensors, power and events: the pure helpers, the Power
  * and Firmware pages' rows and the report's three new parts, from a
  * snapshot made by hand with the Legion 5's own numbers. */
+
+/* K1048: the backlight card says the level Kovalen set and how - the
+ * Legion's case first: dimmed to 50 % through the Intel PWM while the
+ * firmware's _BQC still says 100 - then the other ways. `hand` holds a
+ * firmware view with a backlight (_BCL levels, _BQC). */
+static bool backlight_says(const struct info_row *rows, size_t n, const char *label,
+                           const char *part)
+{
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(rows[i].label, label) == 0 && strstr(rows[i].value, part) != NULL)
+            return true;
+    return false;
+}
+
+static void test_backlight_set(struct info_row *rows)
+{
+    uint32_t was_bqc = hand.firmware.backlight_current;
+    hand.firmware.backlight_current = 100;
+    hand.kit_valid = true;
+    memset(&hand.energy, 0, sizeof hand.energy);
+    hand.energy.backlight_way = HWINFO_BL_INTEL;
+    hand.energy.backlight_flags = HWINFO_BL_READ | HWINFO_BL_PANEL_ON | HWINFO_BL_PWM_ON |
+                                  HWINFO_BL_SET;
+    hand.energy.backlight_percent = 50;
+    hand.energy.backlight_duty = 2400;
+    hand.energy.backlight_frequency = 4800;
+    size_t n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "Brightness", "50 %") &&
+          backlight_says(rows, n, "Brightness", "the Intel GPU's PWM") &&
+          backlight_says(rows, n, "PWM duty", "2400 of 4800 (50.0 %)") &&
+          !backlight_says(rows, n, "PWM duty", "off") &&
+          backlight_says(rows, n, "Firmware (_BQC)", "100") &&
+          strcmp(rows[0].label, "Brightness") == 0,
+          "the Legion's case: 50 %% by the PWM, _BQC 100 beside it (%zu rows)", n);
+    /* an inverted or odd duty is shown as the kernel turned it; a third */
+    hand.energy.backlight_duty = 1600;
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "PWM duty", "1600 of 4800 (33.3 %)"), "a third of the period");
+    hand.energy.backlight_flags &= ~(HWINFO_BL_PWM_ON | HWINFO_BL_PANEL_ON);
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "PWM duty", "the PWM is off") &&
+          backlight_says(rows, n, "PWM duty", "the panel's power is off"), "off: said");
+    hand.energy.backlight_flags = HWINFO_BL_SET;            /* registers not read */
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "PWM duty", "could not be read"), "unread registers: said");
+    hand.energy.backlight_frequency = 0;                    /* hostile: no division */
+    hand.energy.backlight_flags = HWINFO_BL_SET | HWINFO_BL_READ;
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "PWM duty", "could not be read"), "a zero period: no division");
+    hand.energy.backlight_way = HWINFO_BL_ACPI;
+    hand.energy.backlight_percent = 70;
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "Brightness", "70 %") &&
+          backlight_says(rows, n, "Brightness", "_BCM") && !backlight_says(rows, n, "PWM duty", ""),
+          "the firmware's _BCM");
+    hand.energy.backlight_way = HWINFO_BL_NONE;
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "Brightness", "dimmed in software"), "software dimming");
+    hand.energy.backlight_way = HWINFO_BL_UNDECIDED;
+    hand.energy.backlight_flags = 0;
+    hand.energy.backlight_percent = HWINFO_POWER_UNKNOWN;
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "Brightness", "not set since start") &&
+          backlight_says(rows, n, "Brightness", "when the slider first moves"),
+          "nothing set yet: said");
+    /* no AML interpreter: Kovalen's level still shown, the firmware's not read */
+    hand.firmware_valid = false;
+    hand.energy.backlight_way = HWINFO_BL_INTEL;
+    hand.energy.backlight_flags = HWINFO_BL_SET | HWINFO_BL_READ | HWINFO_BL_PWM_ON |
+                                  HWINFO_BL_PANEL_ON;
+    hand.energy.backlight_percent = 40;
+    hand.energy.backlight_frequency = 1000;
+    hand.energy.backlight_duty = 400;
+    n = power_backlight_rows(&hand, rows, 16);
+    CHECK(backlight_says(rows, n, "Brightness", "40 %") &&
+          backlight_says(rows, n, "Firmware (_BQC)", "no AML interpreter"), "without AML");
+    hand.firmware_valid = true;
+    hand.kit_valid = false;
+    memset(&hand.energy, 0, sizeof hand.energy);
+    hand.firmware.backlight_current = was_bqc;
+}
+
 static void test_firmware(void)
 {
     char text[200];
@@ -1362,13 +1444,17 @@ static void test_firmware(void)
     CHECK(n >= 4 && strcmp(rows[0].label, "Charger") == 0 &&
           strcmp(rows[0].value, "not plugged in") == 0, "charger row: %s",
           n > 0 ? rows[0].value : "");
+    hand.kit_valid = false;             /* a kernel without HWINFO_ENERGY */
     n = power_backlight_rows(&hand, rows, 16);
     bool bcl = false, bqc = false;
     for (size_t i = 0; i < n; i++) {
         bcl |= strstr(rows[i].value, "101, from 0 to 100") != NULL;
-        bqc |= strcmp(rows[i].label, "Now (_BQC)") == 0 && strcmp(rows[i].value, "70") == 0;
+        bqc |= strcmp(rows[i].label, "Firmware (_BQC)") == 0 && strcmp(rows[i].value, "70") == 0;
     }
-    CHECK(bcl && bqc, "backlight rows: _BCL %d _BQC %d", bcl, bqc);
+    CHECK(bcl && bqc && n > 0 && strcmp(rows[0].label, "Brightness") == 0 &&
+          strstr(rows[0].value, "not reported") != NULL,
+          "backlight rows: _BCL %d _BQC %d, the level unknown", bcl, bqc);
+    test_backlight_set(rows);
     static char lines[12][2][120];
     n = firmware_summary_rows(&hand, lines, 12);
     CHECK(n >= 4 && strstr(lines[0][1], "running") != NULL &&
@@ -1407,7 +1493,7 @@ static void test_firmware(void)
           "a sensor without _TMP");
     CHECK(strstr(report, "Fans: controlled by the firmware.") != NULL, "fans in the report");
     CHECK(strstr(report, "Cycles             619") != NULL, "battery in the report");
-    CHECK(strstr(report, "Now (_BQC)         70") != NULL, "backlight in the report");
+    CHECK(strstr(report, "Firmware (_BQC)    70") != NULL, "backlight in the report");
     CHECK(strstr(report, "Intel thermal sensor") != NULL &&
           strstr(report, "\\_SB.IETM.SEN1") != NULL, "devices in the report");
     /* Newest first: the charger's Notify (1 s ago) before the EC query. */

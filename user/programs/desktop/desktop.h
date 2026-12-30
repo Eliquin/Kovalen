@@ -545,8 +545,11 @@ void     icons_drag_done(bool dropped, uint32_t action);
 enum sort_key;
 /* Sort the icons by name, date, type or size, and keep that order. */
 void     icons_sort(enum sort_key key);
-/* The order last chosen (SORT_NAME if none). */
+/* The order last chosen (SORT_NAME if none, or the person's own). */
 enum sort_key icons_sort_key(void);
+/* K1028: the icons are in the person's own order (made by dragging them
+ * while Auto arrange is on): no sort is chosen. */
+bool     icons_order_custom(void);
 /* The desktop's folder (/home/NAME/Desktop), or NULL without icons. */
 const char *icons_folder(void);
 void icons_scene(bool on);              /* the shell scene's empty Desktop */
@@ -632,6 +635,24 @@ int    places_rename(struct settings *s, const char *from, const char *to);
 int    places_forget(struct settings *s);
 /* How many places are saved. */
 size_t places_count(struct settings *s);
+/* K1028, Auto arrange's own order (places.c): the sequence 0..count-1
+ * with the `moving` ones (and `first`, the one pressed) taken out and put
+ * back as one block, `first` at position `target` (pulled into range) or
+ * as near as the block allows; the others keep their order. `out` gets
+ * the new order of the old indexes. True if anything changed. */
+bool   places_reorder(size_t count, const bool *moving, size_t first, long target,
+                      size_t *out);
+/* The rank `name` has in the saved sequence ([icon-sequence]), if any. */
+bool   sequence_rank(struct settings *s, const char *name, int32_t *rank);
+/* Save `names` as the sequence, in that order (the old one replaced; as
+ * many as fit, the rest unranked) and save the file. 0 or an error. */
+int    sequence_store(struct settings *s, const char *const *names, size_t count);
+/* A renamed icon keeps its rank. */
+int    sequence_rename(struct settings *s, const char *from, const char *to);
+/* Forget the sequence (a sort chosen), and save. */
+int    sequence_forget(struct settings *s);
+/* How many ranks are saved. */
+size_t sequence_count(struct settings *s);
 
 /* ----------------------------------------------------------- jobs.c -- */
 
@@ -973,6 +994,13 @@ void launcher_settings_changed(void);
  * grid's columns, rows shown, rows in all and rows scrolled past. */
 int launcher_shown_tools(int *out, int max);
 void launcher_grid_facts(int *columns, int *rows_visible, int *rows_total, int *scroll);
+/* K1035: an app dragged near the grid's top or bottom edge scrolls it a
+ * row at a time (bounded speed, stopping at the ends). The main loop's
+ * timed part: ms until the next row is due, UINT64_MAX when none is. */
+uint64_t launcher_tick(void);
+/* App tile i's box on the screen now (scrolled; empty if there is none
+ * or it is a stack): for the self-test's pointer. */
+struct gfx_rect launcher_tile_box(int i);
 
 /* ------------------------------------------------------------ pop-ups -- */
 
