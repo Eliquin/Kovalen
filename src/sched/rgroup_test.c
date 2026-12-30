@@ -115,7 +115,30 @@ KTEST(rgroup_members_are_counted_and_give_everything_back)
 }
 
 /* A group capped at 30 % of the machine, with a busy program per CPU,
- * gets 30 % +- 2 points over a second; lifting the cap gives it all. */
+ * gets 30 % +- 2 points; lifting the cap gives it all.
+ * K387: measured over three windows of a second each. The middle one
+ * must be within 2 points of the cap and every one within 5: one window
+ * that a loaded host disturbed (QEMU's processors held back while agents
+ * build: once 32.3 % in a single window) does not fail the test, a cap
+ * that does not hold still does (a whole tick's overrun kept in every
+ * period on 4 CPUs is +1 point, the old untaxed tick +30). The overrun
+ * of each period is carried into the next (rgroup.c), so a window's share
+ * no longer creeps up with the number of processors; before K387 the
+ * windows read 304-315 permille. */
+enum { CAP_WINDOWS = 3 };
+
+static uint64_t window_share(struct rgroup *g, uint32_t n, uint64_t ms)
+{
+    struct rgroup_stats before, after;
+    rgroup_get_stats(g, &before);
+    uint64_t start = timer_uptime_ns();
+    thread_sleep_ms(ms);
+    rgroup_get_stats(g, &after);
+    uint64_t elapsed = timer_uptime_ns() - start;
+    /* Its share of the machine, in permille. */
+    return (after.cpu_ns - before.cpu_ns) * 1000 / (elapsed * n < 1 ? 1 : elapsed * n);
+}
+
 KTEST(rgroup_cpu_cap_holds_the_group_to_its_share)
 {
     uint32_t cpus = (uint32_t)popcount64(smp_online_cpus());
@@ -134,32 +157,77 @@ KTEST(rgroup_cpu_cap_holds_the_group_to_its_share)
         KCHECK(busy[i] != NULL);
     }
     thread_sleep_ms(300);                       /* settle into periods */
-    struct rgroup_stats before, after;
-    rgroup_get_stats(g, &before);
-    uint64_t start = timer_uptime_ns();
-    thread_sleep_ms(1000);
-    rgroup_get_stats(g, &after);
-    uint64_t elapsed = timer_uptime_ns() - start;
-    /* Its share of the machine, in permille. */
-    uint64_t share = (after.cpu_ns - before.cpu_ns) * 1000 / (elapsed * n < 1 ? 1 : elapsed * n);
-    kprintf("(capped at 300: %lu permille of %u CPUs, %lu periods capped) ", share, n,
-            after.capped_periods);
-    KCHECK(share >= 280 && share <= 320);
-    KCHECK(after.capped_periods > before.capped_periods);
+    struct rgroup_stats first, last;
+    rgroup_get_stats(g, &first);
+    uint64_t share[CAP_WINDOWS];
+    for (int w = 0; w < CAP_WINDOWS; w++)
+        share[w] = window_share(g, n, 1000);
+    rgroup_get_stats(g, &last);
+    /* The middle one: sort three. */
+    uint64_t lo = share[0], mid = share[1], hi = share[2], t;
+    if (lo > mid) { t = lo; lo = mid; mid = t; }
+    if (mid > hi) { t = mid; mid = hi; hi = t; }
+    if (lo > mid) { t = lo; lo = mid; mid = t; }
+    kprintf("(capped at 300: %lu, %lu, %lu permille of %u CPUs, %lu periods capped) ", share[0],
+            share[1], share[2], n, last.capped_periods - first.capped_periods);
+    KCHECK(mid >= 280 && mid <= 320);
+    KCHECK(lo >= 250 && hi <= 350);
+    KCHECK(last.capped_periods > first.capped_periods);
 
     /* Uncapped: the busy programs get (nearly) every CPU again. */
     KCHECK_EQ(rgroup_set_cpu_cap(g, 0), 0);
     thread_sleep_ms(200);
-    rgroup_get_stats(g, &before);
-    start = timer_uptime_ns();
-    thread_sleep_ms(500);
-    rgroup_get_stats(g, &after);
-    elapsed = timer_uptime_ns() - start;
-    share = (after.cpu_ns - before.cpu_ns) * 1000 / (elapsed * n < 1 ? 1 : elapsed * n);
-    kprintf("(uncapped: %lu permille) ", share);
-    KCHECK(share >= 600);       /* this test thread and the system share too */
+    uint64_t free_share = window_share(g, n, 500);
+    kprintf("(uncapped: %lu permille) ", free_share);
+    KCHECK(free_share >= 600);  /* this test thread and the system share too */
     for (uint32_t i = 0; i < n; i++)
         end(busy[i]);
+    rgroup_put(g);
+}
+
+/* K387: what a period ran past its budget is taken from the next one, up
+ * to one budget; a period that passed without a charge owes nothing. The
+ * charges carry their own times, so this is exact, with no timing. */
+KTEST(rgroup_a_periods_overrun_is_taken_from_the_next)
+{
+    struct rgroup *g = rgroup_create("ktcarry");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_cpu_cap(g, 500), 0);
+    uint64_t cpus = (uint64_t)popcount64(smp_online_cpus());
+    uint64_t budget = RGROUP_PERIOD_NS * (cpus == 0 ? 1 : cpus) * 500 / RGROUP_CPU_CAP_MAX;
+    uint64_t t0 = timer_uptime_ns() + RGROUP_PERIOD_NS;     /* a fresh period */
+    rgroup_charge(g, 0, t0);
+    KCHECK_EQ(__atomic_load_n(&g->period_start_ns, __ATOMIC_RELAXED), t0);
+    rgroup_charge(g, budget + budget / 4, t0 + 1000);       /* a quarter over */
+    KCHECK(rgroup_throttled(g));
+    /* The next period starts with the quarter used, and runs. */
+    rgroup_charge(g, 1, t0 + RGROUP_PERIOD_NS);
+    KCHECK_EQ(__atomic_load_n(&g->period_used_ns, __ATOMIC_RELAXED), budget / 4 + 1);
+    KCHECK(!rgroup_throttled(g));
+    /* Three budgets in one period: one is carried, the next period is
+     * throttled from its start (and counted as capped). */
+    rgroup_charge(g, 3 * budget, t0 + RGROUP_PERIOD_NS + 1000);
+    KCHECK(rgroup_throttled(g));
+    struct rgroup_stats st;
+    rgroup_get_stats(g, &st);
+    uint64_t capped = st.capped_periods;
+    rgroup_charge(g, 0, t0 + 2 * RGROUP_PERIOD_NS + 1000);
+    KCHECK_EQ(__atomic_load_n(&g->period_used_ns, __ATOMIC_RELAXED), budget);
+    KCHECK(rgroup_throttled(g));
+    rgroup_get_stats(g, &st);
+    KCHECK_EQ(st.capped_periods, capped + 1);
+    /* Paid: the period after starts empty. */
+    rgroup_charge(g, 0, t0 + 3 * RGROUP_PERIOD_NS + 1000);
+    KCHECK_EQ(__atomic_load_n(&g->period_used_ns, __ATOMIC_RELAXED), 0);
+    KCHECK(!rgroup_throttled(g));
+    /* An overrun, then a whole period without a charge: nothing owed. */
+    rgroup_charge(g, budget * 2, t0 + 3 * RGROUP_PERIOD_NS + 2000);
+    rgroup_charge(g, 5, t0 + 6 * RGROUP_PERIOD_NS);
+    KCHECK_EQ(__atomic_load_n(&g->period_used_ns, __ATOMIC_RELAXED), 5);
+    KCHECK(!rgroup_throttled(g));
+    KCHECK_EQ(rgroup_set_cpu_cap(g, 0), 0);
     rgroup_put(g);
 }
 
@@ -280,7 +348,10 @@ KTEST(rgroup_limits_changed_while_cpus_charge_and_commit)
     uint32_t throttled_after_lift = 0, never_throttled = 0, stalled = 0;
     for (int round = 0; started && round < CAP_ROUNDS; round++) {
         rgroup_set_cpu_cap(race.g, 1);
-        uint64_t deadline = timer_uptime_ns() + 20000000ull;
+        /* Up to 200 ms for a worker's next charge (K387: 20 ms was missed
+         * once with the host at load 10, its processors held back; the
+         * loop ends at the first charge either way). */
+        uint64_t deadline = timer_uptime_ns() + 200000000ull;
         while (!__atomic_load_n(&race.g->throttled, __ATOMIC_ACQUIRE) &&
                timer_uptime_ns() < deadline)
             thread_yield();
