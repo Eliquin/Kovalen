@@ -62,6 +62,11 @@ static struct spinlock process_lock = SPINLOCK_INIT("processes");
 static struct list_node all_processes = LIST_INIT(all_processes);
 static size_t           total_processes;     /* entries in all_processes */
 static int64_t next_pid = 1;
+/* The shutdown's save has begun: no program starts any more (audit 13).
+ * Read and set under process_lock, the lock a new process is added to
+ * all_processes under: once process_spawns_close(true) returned, every
+ * program there will ever be is in that list for the shutdown to stop. */
+static bool spawns_closed;
 /* Program threads in all processes (THREADS_MAX_TOTAL), under process_lock. */
 static uint32_t         total_threads;
 /*
@@ -1009,6 +1014,8 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         err = -ESRCH;
     else if ((flags_in & SPAWN_INIT) && init_process != NULL)
         err = -EBUSY;                   /* there is one process 1 */
+    else if (spawns_closed)
+        err = -EBUSY;                   /* the shutdown's save has begun (audit 13) */
     else if (total_processes >= PROCESS_MAX_TOTAL || total_threads >= THREADS_MAX_TOTAL ||
              (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN))
         err = -EAGAIN;
@@ -2941,6 +2948,21 @@ struct process *process_init_get(void)
         p->references++;
     spin_unlock_irqrestore(&process_lock, flags);
     return p;
+}
+
+void process_spawns_close(bool closed)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    spawns_closed = closed;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+bool process_spawns_closed(void)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool closed = spawns_closed;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return closed;
 }
 
 bool process_unstoppable(const struct process *p)

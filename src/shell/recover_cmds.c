@@ -62,6 +62,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 
 #define CHUNK          (64u * 1024)
 #define DEPTH_MAX      32
@@ -110,6 +111,7 @@ struct job {
     uint64_t relinked;              /* links in DEST that pointed elsewhere */
     struct unseen unseen;
     bool     stopped;
+    bool     shutdown;              /* stopped: the computer shuts down  */
     bool     source_gone;
     int      fatal;                 /* DEST went wrong: stop everything  */
     /* SOURCE and DEST. */
@@ -253,6 +255,10 @@ static bool interrupted(struct job *j)
 {
     if (!j->stopped && shell_break_pressed(j->mark))
         j->stopped = true;
+    /* A shutdown from elsewhere: stop at the next step, so the disks can
+     * be switched off cleanly (audit 13). */
+    if (!j->stopped && power_shutting_down())
+        j->stopped = j->shutdown = true;
     return j->stopped || j->fatal != 0 || j->source_gone;
 }
 
@@ -799,6 +805,7 @@ void cmd_recover(const char *args)
     char *from = kmalloc(FILE_PATH_MAX), *into = kmalloc(FILE_PATH_MAX),
          *to = kmalloc(FILE_PATH_MAX);
     struct job *j = kzalloc(sizeof *j);
+    int hold = -1;                      /* power_hold's */
     if (from == NULL || into == NULL || to == NULL || j == NULL) {
         kprintf("recover: out of memory\n");
         goto out;
@@ -909,7 +916,13 @@ void cmd_recover(const char *args)
     }
     j->shown = 0;
 
-    /* 2. The copy. */
+    /* 2. The copy. The shutdown waits for it to stop (shell/power.h). */
+    hold = power_hold("recover");
+    if (hold < 0) {
+        kprintf("recover: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing "
+                "was copied" : "too much disk work at once; try again later");
+        goto out;
+    }
     struct cred me = cred_current();
     security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, from, "recover %s -> %s: started%s",
                    from, into, partial ? " (--partial)" : "");
@@ -974,6 +987,9 @@ void cmd_recover(const char *args)
     else if (j->fatal)
         kprintf("The disk being written to failed: %s. Free some room or use another disk, "
                 "then run the same command again.\n", error_name(j->fatal));
+    else if (j->shutdown)
+        kprintf("Stopped: the computer is shutting down. 'recover %s%s %s' continues after "
+                "the next start.\n", partial ? "--partial " : "", typed_from, typed_into);
     else if (j->stopped)
         kprintf("Interrupted by Ctrl+C. 'recover %s%s %s' continues.\n",
                 partial ? "--partial " : "", typed_from, typed_into);
@@ -994,6 +1010,7 @@ void cmd_recover(const char *args)
                    (unsigned long)j->done_files, (unsigned long)j->same_files,
                    (unsigned long)skipped, (unsigned long)missed, (unsigned long)j->relinked);
 out:
+    power_release(hold);
     if (j != NULL) {
         kfree(j->a);
         kfree(j->b);

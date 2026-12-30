@@ -225,3 +225,65 @@ KTEST(shell_run_tells_a_quoted_ampersand_from_the_background)
     kprintf_capture(NULL, 0);
     KCHECK_STR_EQ(said, "run: too many arguments, or a quote that is not closed\n");
 }
+
+/*
+ * Audit 13: a shell's jobs[] is reached by more than its own thread (a
+ * logout from a program's system call releases the console's jobs; the
+ * power thread used to reap them). Two threads reaping the same ended
+ * job both released it: "creator's handle released twice", a panic in
+ * the middle of a shutdown. Now a job is taken out of its slot under a
+ * lock before it is released: many rounds of two reapers racing over one
+ * ended job end with the slot empty, and no panic.
+ */
+static volatile int reap_go;
+static volatile int reap_ready;
+
+static int racing_reaper(void *argument)
+{
+    (void)argument;
+    __atomic_add_fetch(&reap_ready, 1, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(&reap_go, __ATOMIC_ACQUIRE))
+        ;
+    jobs_reap();
+    return 0;
+}
+
+KTEST(two_threads_reaping_one_ended_job_release_it_once)
+{
+    struct shell_session *console = shell_console_session();
+    const char *argv[] = { "hello" };
+    int rounds = 0;
+    bool empty = true;
+    for (; rounds < 60; rounds++) {
+        struct process *p;
+        if (process_spawn("hello", argv, 1, NULL, &p) != 0)
+            break;
+        process_wait(p, NULL, false, timer_deadline_ms(5000));  /* ended, kept */
+        /* A free console slot (the console has no jobs during tests). */
+        int slot = -1;
+        for (int i = 0; i < SHELL_MAX_JOBS && slot < 0; i++)
+            if (console->jobs[i] == NULL)
+                slot = i;
+        if (slot < 0) {
+            process_release(p);
+            break;
+        }
+        console->jobs[slot] = p;
+        reap_go = 0;
+        reap_ready = 0;
+        struct thread *a = thread_create("reaper a", racing_reaper, NULL);
+        struct thread *b = thread_create("reaper b", racing_reaper, NULL);
+        while (a != NULL && b != NULL && __atomic_load_n(&reap_ready, __ATOMIC_ACQUIRE) < 2)
+            thread_sleep_ms(1);
+        __atomic_store_n(&reap_go, 1, __ATOMIC_RELEASE);
+        if (a != NULL)
+            thread_join(a);
+        if (b != NULL)
+            thread_join(b);
+        if (a == NULL || b == NULL)
+            jobs_reap();
+        empty = empty && console->jobs[slot] == NULL;
+    }
+    KCHECK_EQ(rounds, 60);
+    KCHECK(empty);
+}

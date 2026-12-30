@@ -112,5 +112,12 @@ bool storage_removable(const struct block_device *dev);
  * the number of filesystems that couldn't be unmounted (still in use);
  * their data is written anyway. */
 int  storage_shutdown(void);
+/* The same in two steps (shell/power.c, audit 13): _begin writes and
+ * unmounts every volume but the kept log's (fs/logkeep.h) and returns how
+ * many stay in use, so the shutdown can log that and its timings while
+ * the log can still be written; _end writes the log's last lines, then
+ * unmounts the rest: the final count of volumes still in use. */
+int  storage_shutdown_begin(void);
+int  storage_shutdown_end(void);
 
 #endif

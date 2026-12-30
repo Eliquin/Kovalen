@@ -2040,6 +2040,33 @@ void block_unclaim(struct block_device *disk)
     block_changed();
 }
 
+int block_wait_unclaimed(uint64_t deadline, char *name, size_t size)
+{
+    sched_assert_may_block();
+    for (;;) {
+        const char *claimed = NULL;
+        char found[BLOCK_NAME_MAX] = "";
+        mutex_lock(&devices_lock);
+        list_for_each(node, &devices) {
+            struct block_device *d = list_entry(node, struct block_device, node);
+            if (d->parent == NULL && d->claimed) {
+                strlcpy(found, d->name, sizeof found);
+                claimed = found;
+                break;
+            }
+        }
+        mutex_unlock(&devices_lock);
+        if (claimed == NULL)
+            return 0;
+        if (timer_ticks() >= deadline) {
+            if (name != NULL && size > 0)
+                strlcpy(name, found, size);
+            return -ETIMEDOUT;
+        }
+        thread_sleep_ms(20);            /* a shutdown's bounded wait only */
+    }
+}
+
 bool block_claimed(const struct block_device *dev)
 {
     const struct block_device *disk = dev->parent ? dev->parent : dev;

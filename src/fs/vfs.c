@@ -992,18 +992,23 @@ bool vfs_bind_at_index(size_t n, char *path_out, char *target_out)
     return ok;
 }
 
-int vfs_unmount_all(void)
+/* vfs_unmount_all and vfs_unmount_all_but: every volume but the root (and
+ * `keep`, if not NULL: left mounted and not counted). */
+static int unmount_all(const char *keep)
 {
     int failures = 0;                   /* tries that failed */
     /* Deepest first: later mounts can be inside earlier ones. */
     for (;;) {
         char path[FILE_PATH_MAX];
+        size_t at = 0;
         mutex_lock(&mount_lock);
-        bool any = mount_count > 1;
-        if (any)
-            strlcpy(path, mounts[mount_count - 1].path, sizeof path);
+        for (size_t i = mount_count; i-- > 1 && at == 0;)
+            if (keep == NULL || strcmp(mounts[i].path, keep) != 0)
+                at = i;
+        if (at != 0)
+            strlcpy(path, mounts[at].path, sizeof path);
         mutex_unlock(&mount_lock);
-        if (!any)
+        if (at == 0)
             break;
         /* Power-off: changes that still can't be written are lost now
          * anyway - said, and the volume unmounted cleanly (K372). */
@@ -1012,11 +1017,17 @@ int vfs_unmount_all(void)
             failures++;
             mutex_lock(&mount_lock);
             /* Move it to the front of the non-root mounts so the loop
-             * moves on to the others. */
-            for (size_t i = mount_count - 1; i > 1; i--) {
-                struct mount t = mounts[i];
-                mounts[i] = mounts[i - 1];
-                mounts[i - 1] = t;
+             * moves on to the others (it is found again by its path: the
+             * list may have changed while the lock was not held). */
+            for (size_t i = mount_count; i-- > 1;) {
+                if (strcmp(mounts[i].path, path) != 0)
+                    continue;
+                for (; i > 1; i--) {
+                    struct mount t = mounts[i];
+                    mounts[i] = mounts[i - 1];
+                    mounts[i - 1] = t;
+                }
+                break;
             }
             mutex_unlock(&mount_lock);
             if ((size_t)failures >= MAX_MOUNTS)
@@ -1031,6 +1042,8 @@ int vfs_unmount_all(void)
     int busy = 0;
     mutex_lock(&mount_lock);
     for (size_t i = 1; i < mount_count; i++) {
+        if (keep != NULL && strcmp(mounts[i].path, keep) == 0)
+            continue;
         if (!mounts[i].fs->read_only) {
             kprintf("vfs: %s is still in use; its data is written, it stays mounted\n",
                     mounts[i].path);
@@ -1039,6 +1052,16 @@ int vfs_unmount_all(void)
     }
     mutex_unlock(&mount_lock);
     return busy;
+}
+
+int vfs_unmount_all(void)
+{
+    return unmount_all(NULL);
+}
+
+int vfs_unmount_all_but(const char *keep)
+{
+    return unmount_all(keep);
 }
 
 /* ------------------------------------------------- write access (K90) -- */

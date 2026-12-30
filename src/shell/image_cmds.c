@@ -70,6 +70,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 
 #define BIG          2048u              /* sectors: 1 MiB reads while all goes well */
 #define PIECE        8u                 /* sectors: 4 KiB, what every disk reads   */
@@ -117,6 +118,8 @@ struct image_job {
     uint8_t *buffer;                    /* BIG sectors                     */
     uint64_t mark;
     bool     stopped;
+    bool     shutdown;                  /* stopped: the computer shuts down */
+    int      hold;                      /* power_hold's, -1 none            */
     int      fatal;                     /* FILE can't be written: stop      */
     bool     gone;                      /* the source disappeared           */
     uint64_t started, last_progress, last_save;
@@ -824,6 +827,11 @@ static bool interrupted(struct image_job *j)
 {
     if (!j->stopped && shell_break_pressed(j->mark))
         j->stopped = true;
+    /* A shutdown from elsewhere (the lid, the battery, the desktop): stop
+     * at the next step, map saved, so the disks can be switched off
+     * cleanly (audit 13). */
+    if (!j->stopped && power_shutting_down())
+        j->stopped = j->shutdown = true;
     if (j->src->unregistered || disk_of(j->src)->detached)
         j->gone = true;
     return j->stopped || j->fatal != 0 || j->gone;
@@ -1170,6 +1178,9 @@ static void say_how_it_ended(struct image_job *j, uint64_t bad, uint64_t left,
         kprintf("Writing %s failed: %s. Free some room or use another disk, then "
                 "'image --resume %s %s'.\n", j->file, error_name(j->fatal), j->device,
                 j->typed);
+    else if (j->shutdown)
+        kprintf("Stopped: the computer is shutting down. 'image --resume %s %s' continues "
+                "after the next start.\n", j->device, j->typed);
     else if (j->stopped)
         kprintf("Interrupted by Ctrl+C; 'image --resume %s %s' continues.\n", j->device,
                 j->typed);
@@ -1241,6 +1252,7 @@ void cmd_image(const char *args)
         kprintf("image: out of memory\n");
         return;
     }
+    j->hold = -1;
     j->file = kmalloc(FILE_PATH_MAX);
     j->map_path = kmalloc(FILE_PATH_MAX);
     j->map_new = kmalloc(FILE_PATH_MAX);
@@ -1357,6 +1369,13 @@ void cmd_image(const char *args)
         kprintf("  Continuing: %s not copied yet, %s unreadable before (tried once more).\n",
                 size, bad);
     }
+    /* The shutdown waits for this copy to stop (shell/power.h). */
+    j->hold = power_hold("image");
+    if (j->hold < 0) {
+        kprintf("image: %s\n", j->hold == -EBUSY ? "the computer is shutting down; nothing "
+                "was copied" : "too much disk work at once; try again later");
+        goto out;
+    }
     err = vfs_open(j->file, resume ? FILE_WRITE : FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE,
                    &j->out);
     if (err < 0) {
@@ -1405,6 +1424,7 @@ void cmd_image(const char *args)
 out:
     if (j->out != NULL)
         vfs_close(j->out);
+    power_release(j->hold);
     block_put(j->src);
     kfree(j->ranges);
     kfree(j->pending);

@@ -56,7 +56,10 @@
  * INIT_POWER, and the kernel ends the remaining programs, writes the
  * disks and switches off. A shutdown that takes longer than
  * SHUTDOWN_LIMIT_MS switches off all the same: the person pressed the
- * button.
+ * button. An urgent one (INIT_POWER_URGENT, only from the kernel: the
+ * battery empty, heat) gives the services INIT_URGENT_LIMIT_MS in all;
+ * an urgent request during a normal shutdown cuts that one short to the
+ * same (audit 13): the kernel then saves at once.
  */
 #include "abi/accountservice.h"
 #include "initk.h"
@@ -107,6 +110,7 @@ static struct list_place list_place;
 static uint64_t list_looked_ms;
 static int port = -1;
 static bool shutting_down;
+static bool shutdown_urgent;
 static unsigned shutdown_action;
 static uint64_t shutdown_deadline_ms;
 
@@ -621,16 +625,31 @@ static void asker_text(int64_t pid, const char *kernel, char *out, size_t size)
         snprintf(out, size, "process %ld", (long)pid);
 }
 
-static void begin_shutdown(unsigned action, uint64_t now, int64_t asker_pid)
+static void begin_shutdown(unsigned action, bool urgent, uint64_t now, int64_t asker_pid)
 {
     shutting_down = true;
+    shutdown_urgent = urgent;
     shutdown_action = action;
-    shutdown_deadline_ms = now + SHUTDOWN_LIMIT_MS;
+    shutdown_deadline_ms = now + (urgent ? INIT_URGENT_LIMIT_MS : SHUTDOWN_LIMIT_MS);
     char who[48];
-    asker_text(asker_pid, "the kernel console", who, sizeof who);
-    log_line(INIT_LOG_INFO, "initk: %s asked for by %s: stopping the services",
-             action == POWER_RESTART ? "restart" : "shutdown", who);
+    asker_text(asker_pid, "the kernel", who, sizeof who);
+    log_line(INIT_LOG_INFO, "initk: %s%s asked for by %s: stopping the services (at most %d s)",
+             urgent ? "urgent " : "", action == POWER_RESTART ? "restart" : "shutdown", who,
+             (urgent ? INIT_URGENT_LIMIT_MS : SHUTDOWN_LIMIT_MS) / 1000);
     initk_begin_shutdown(&registry);
+}
+
+/* An urgent request while a shutdown is on its way: it can't wait the
+ * rest of the normal limit (the battery ran out meanwhile). */
+static void hurry_shutdown(uint64_t now)
+{
+    if (shutdown_urgent)
+        return;
+    shutdown_urgent = true;
+    if (shutdown_deadline_ms > now + INIT_URGENT_LIMIT_MS)
+        shutdown_deadline_ms = now + INIT_URGENT_LIMIT_MS;
+    log_line(INIT_LOG_WARN, "initk: the shutdown became urgent: the services get at most %d s "
+             "more", INIT_URGENT_LIMIT_MS / 1000);
 }
 
 static void handle_request(const struct init_request *rq, size_t size,
@@ -795,7 +814,12 @@ static void handle_request(const struct init_request *rq, size_t size,
         break;
     }
     case INIT_MSG_POWER: {
-        if (rq->arg != POWER_OFF && rq->arg != POWER_RESTART) {
+        /* Urgent only from the kernel itself (its power policy): a
+         * program can't shorten the services' time to save. */
+        bool urgent = (rq->arg & INIT_POWER_URGENT) != 0;
+        unsigned action = rq->arg & ~INIT_POWER_URGENT;
+        if ((action != POWER_OFF && action != POWER_RESTART) ||
+            (urgent && info->sender_pid != 0)) {
             result = -EINVAL;
             break;
         }
@@ -804,10 +828,12 @@ static void handle_request(const struct init_request *rq, size_t size,
             break;
         }
         if (shutting_down) {
+            if (urgent)
+                hurry_shutdown(now);
             result = -EBUSY;
             break;
         }
-        begin_shutdown(rq->arg, now, info->sender_pid);
+        begin_shutdown(action, urgent, now, info->sender_pid);
         break;
     }
     default:
@@ -1058,7 +1084,8 @@ int initk_process_one(const char *dir, bool test)
             if (all || now >= shutdown_deadline_ms) {
                 if (!all)
                     log_line(INIT_LOG_WARN, "initk: the services did not all stop within %d s; "
-                             "switching off all the same", SHUTDOWN_LIMIT_MS / 1000);
+                             "switching off all the same",
+                             (shutdown_urgent ? INIT_URGENT_LIMIT_MS : SHUTDOWN_LIMIT_MS) / 1000);
                 else
                     log_line(INIT_LOG_OK, "initk: every service stopped");
                 if (test) {

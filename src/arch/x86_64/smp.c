@@ -667,6 +667,7 @@ static volatile uint64_t pause_requested;   /* asked, not yet stopped     */
 static volatile uint64_t paused;            /* stopped, spinning          */
 static volatile bool     pause_release;     /* smp_resume_others() says go */
 static bool              pause_active;      /* between pause and resume   */
+static volatile bool     pause_halts;       /* smp_halt_others: for good  */
 
 /* How long the others may take to reach a clean moment. They normally do
  * within microseconds; a CPU that doesn't in this time is stuck. */
@@ -687,6 +688,10 @@ static void pause_if_asked(void)
 
     __atomic_or_fetch(&paused, me, __ATOMIC_ACQ_REL);
     __atomic_and_fetch(&pause_requested, ~me, __ATOMIC_ACQ_REL);
+    /* The end of a shutdown without power-off: stand still for good,
+     * halted (interrupts are off here), not spinning at full power. */
+    if (__atomic_load_n(&pause_halts, __ATOMIC_ACQUIRE))
+        cpu_halt_forever();
     while (!__atomic_load_n(&pause_release, __ATOMIC_ACQUIRE)) {
         cpu_relax();
         smp_service_requests();         /* TLB requests from the pauser */
@@ -741,6 +746,12 @@ void smp_resume_others(void)
     pause_active = false;
     preempt_enable();
     mutex_unlock(&pause_mutex);
+}
+
+void smp_halt_others(void)
+{
+    __atomic_store_n(&pause_halts, true, __ATOMIC_RELEASE);
+    smp_pause_others();                 /* never resumed */
 }
 
 bool smp_others_paused(void)

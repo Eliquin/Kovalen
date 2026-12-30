@@ -945,6 +945,13 @@ struct process *process_init_get(void);
 /* May nobody end or signal `p` (process 1, the protected security
  * service)? The one question every "stop it" path asks. */
 bool process_unstoppable(const struct process *p);
+/* The shutdown (shell/power.h, its PROGRAMS phase): from here on no
+ * program starts - every spawn, the kernel's own too, is refused with
+ * -EBUSY - so the programs it stops are all there are (audit 13).
+ * false opens the door again (the tests only: a real shutdown ends in
+ * the power going). */
+void process_spawns_close(bool closed);
+bool process_spawns_closed(void);
 /* Is `p` a service (struct process: service)? */
 bool process_is_service(const struct process *p);
 

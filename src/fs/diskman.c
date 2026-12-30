@@ -49,6 +49,7 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "lib/panic.h"
+#include "shell/power.h"
 
 #define WATCH_INTERVAL_MS   250     /* how often the watcher looks          */
 #define REFRESH_MS          10000   /* fill levels: described this often    */
@@ -88,6 +89,9 @@ static struct mutex     job_lock = MUTEX_INIT(job_lock, "disk jobs");
 static struct job       jobs[JOB_HISTORY];
 static uint64_t         next_id = 1;
 static struct job      *current;    /* queued or running (job_lock)        */
+/* The shutdown came (diskman_shutdown): no new job, no mount after one
+ * (job_lock). */
+static bool             stopping;
 static struct semaphore work = SEMAPHORE_INIT(work, 0, "disk work");
 
 /* ---------------------------------------------------- the description -- */
@@ -710,6 +714,11 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
                       "Discarding unwritten data needs the disk's name typed to confirm.");
 
     mutex_lock(&job_lock);
+    if (stopping || power_shutting_down()) {
+        mutex_unlock(&job_lock);
+        return refuse(reply, reply_size, -EBUSY,
+                      "The computer is shutting down: no disk changes now.");
+    }
     if (current != NULL) {
         mutex_unlock(&job_lock);
         return refuse(reply, reply_size, -EBUSY, "Another disk operation is still running.");
@@ -2232,6 +2241,21 @@ static int worker_main(void *argument)
         if (job == NULL || cancelled)
             continue;
 
+        /* The shutdown waits for a job holding this (shell/power.h): one
+         * picked up after it began is not started at all. */
+        int hold = power_hold("the disk manager's job");
+        if (hold < 0) {
+            mutex_lock(&job_lock);
+            job->pub.result = -ECANCELED;
+            job->pub.state = DISK_JOB_CANCELLED;
+            strlcpy(job->pub.phase, "Stopped", sizeof job->pub.phase);
+            strlcpy(job->pub.message, hold == -EBUSY ? "The computer is shutting down: nothing "
+                    "was done." : "Too much kernel disk work at once: nothing was done.",
+                    sizeof job->pub.message);
+            current = NULL;
+            mutex_unlock(&job_lock);
+            continue;
+        }
         struct run *r = kzalloc(sizeof *r);
         int err;
         if (r == NULL) {
@@ -2246,12 +2270,17 @@ static int worker_main(void *argument)
             err = run_job(r);
             if (r->claimed)
                 block_unclaim(r->disk);
-            /* Mount what was asked for, once the claim is gone. */
-            if (err == 0 && (job->req.flags & DISK_REQ_MOUNT) &&
+            /* Mount what was asked for, once the claim is gone - not
+             * while the computer shuts down: the volumes are being
+             * unmounted, and one mounted now would be cut dirty. */
+            mutex_lock(&job_lock);
+            bool may_mount = !stopping;
+            mutex_unlock(&job_lock);
+            if (may_mount && err == 0 && (job->req.flags & DISK_REQ_MOUNT) &&
                 (job->req.op == DISK_OP_CREATE || job->req.op == DISK_OP_FORMAT) &&
                 job->pub.device[0] != '\0')
                 mount_after(r, job->pub.device);
-            else if (r->remount && job->pub.device[0] != '\0')
+            else if (may_mount && r->remount && job->pub.device[0] != '\0')
                 mount_after(r, job->pub.device);
             if (r->t != NULL)
                 ptable_free(r->t);
@@ -2272,9 +2301,32 @@ static int worker_main(void *argument)
         strlcpy(job->pub.phase, err == 0 ? "Done" : "Stopped", sizeof job->pub.phase);
         current = NULL;
         mutex_unlock(&job_lock);
+        power_release(hold);
         block_changed();                /* described again for whoever looks */
     }
     __builtin_unreachable();
+}
+
+void diskman_shutdown(void)
+{
+    mutex_lock(&job_lock);
+    if (!stopping)
+        klog_info("disks: shutting down: no new disk job%s",
+                  current != NULL ? "; the running one is stopped where it safely can be" : "");
+    stopping = true;
+    /* A job not started yet, or a check without repair: stopped now. A
+     * job that writes runs to its end - the shutdown waits for its hold. */
+    if (current != NULL &&
+        (current->pub.state == DISK_JOB_QUEUED || (current->pub.flags & DISK_JOB_CAN_CANCEL)))
+        current->cancel = true;
+    mutex_unlock(&job_lock);
+}
+
+void diskman_test_reopen(void)
+{
+    mutex_lock(&job_lock);
+    stopping = false;
+    mutex_unlock(&job_lock);
 }
 
 void diskman_init(void)
