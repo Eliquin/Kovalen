@@ -32,10 +32,11 @@ void acpi_power_off(void);
  * fallback power-off). False if it found none. */
 bool acpi_table_s5(uint16_t *type_a, uint16_t *type_b);
 
-/* Restart through the FADT's reset register (ACPI 2.0+), if the firmware
- * offers one in I/O space. Returns only if there is none or it did not
- * work; interrupts must be off. */
-void acpi_reset(void);
+/* The FADT's reset register (ACPI 2.0+), if the firmware offers one in
+ * I/O space: its port and the value to write. False if there is none.
+ * No locks (the NMI watchdog's reset reads it). The reset itself, with
+ * the other ways after this one: drivers/platform_reset.h (K1052). */
+bool acpi_reset_register(uint16_t *port, uint8_t *value);
 
 /* The ACPI PM timer's I/O port, and whether it counts with 32 bits (else
  * 24). False if the firmware names none. Works before acpi_init(). */

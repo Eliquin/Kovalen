@@ -581,14 +581,15 @@ void acpi_init(void)
                 power.pm1a_control, power.sleep_type_a);
 }
 
-void acpi_reset(void)
+bool acpi_reset_register(uint16_t *port, uint8_t *value)
 {
+    /* Plain reads of what acpi_init wrote once at boot: no lock, so the
+     * NMI's reset (platform_reset.c) may call this. */
     if (power.reset_port == 0)
-        return;
-    outb(power.reset_port, power.reset_value);
-    /* The reset takes effect within microseconds; give it a moment. */
-    for (volatile uint32_t i = 0; i < 10000000u; i++)
-        ;
+        return false;
+    *port = power.reset_port;
+    *value = power.reset_value;
+    return true;
 }
 
 bool acpi_table_s5(uint16_t *type_a, uint16_t *type_b)
