@@ -142,7 +142,21 @@ they all look alike and a change of look is made once. A dialog is a
   Wi-Fi's goes only into the kernel's call.
 - **Root's work** goes through the system's root dialog (`kui_ask_root`,
   rootwork.c): the person types root's password in the system's window,
-  never in Settings, and the page hears only the status.
+  never in Settings, and the page hears only the status. A page whose
+  changes are root's alone in the kernel (Firewall; Network's router
+  card) shows everything read-only to anyone else and offers "Open as
+  Administrator": `settings KEY` started as root by the root dialog
+  (`WM_ROOT_RUN_PROGRAM`, the kernel's list of root jobs; K418, K920).
+- **The firewall and the router** (K418, K920): Firewall shows the
+  allowed ports, the other rules of G7b's model (block, outgoing, app,
+  agent and timed rules, with their use and end; root may remove one),
+  strict mode, the scan guard's blocks (root may lift one) and "Why?",
+  the kernel's NET_FW_EXPLAIN answer for a question the person asks.
+  Adding block, outgoing, app and timed rules is still the `firewall`
+  command's (PLAN.md K1041). Network's router card trusts the router's
+  MAC on the network it is on (a pinned ARP entry, K807): asked once, in
+  a dialog showing the MAC; forgotten only by the person; refused claims
+  by another MAC shown, with what to do.
 - **Person-only pages.** Now that Settings is a kui app, an agent can
   read every page's meaning tree. The pages that widen what agents may
   do or weaken the computer's defences are the person's alone

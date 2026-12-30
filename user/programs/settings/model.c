@@ -1373,3 +1373,137 @@ const char *usb_speed_text(uint8_t speed)
     default: return "Speed unknown";
     }
 }
+
+/* ------------------------------------- the firewall's rules (K418) -- */
+
+bool fw_rule_is_port(const struct net_fw_rule2 *r)
+{
+    return r->action == NET_FW_ALLOW && r->direction == NET_FW_IN &&
+           r->subject_kind == NET_FW_SUBJECT_ANY && r->duration_s == 0 &&
+           r->protocol != NET_FW_PROTO_ANY;
+}
+
+void fw_rule_words(const struct net_fw_rule2 *r, uint64_t now_ms, bool hide_use, char *label,
+                   size_t label_size, char *detail, size_t detail_size)
+{
+    /* The rule's text is the kernel's own format (abi/net.h); an app's or
+     * agent's name in it is outside text, made safe to draw (K778). */
+    char text[NET_FW_RULE2_TEXT_MAX];
+    struct net_fw_rule2 copy = *r;
+    copy.subject[sizeof copy.subject - 1] = '\0';
+    net_fw_rule2_format(&copy, text, sizeof text);
+    if (text[0] >= 'a' && text[0] <= 'z')
+        text[0] = (char)(text[0] - 'a' + 'A');
+    gfx_text_safe(text, sizeof text, label, label_size);
+
+    const char *what = r->action == NET_FW_BLOCK ? "Blocks" : "Allows";
+    const char *where = r->profiles == NET_FW_PROFILE_HOME   ? "Home networks only"
+                      : r->profiles == NET_FW_PROFILE_PUBLIC ? "Public networks only"
+                                                             : "every network";
+    char use[96];
+    if (hide_use) {
+        strlcpy(use, "its use is root's to see", sizeof use);
+    } else if (r->hits == 0) {
+        strlcpy(use, "not used yet", sizeof use);
+    } else {
+        char count[32];
+        format_count(r->hits, count, sizeof count);
+        int n = snprintf(use, sizeof use, "used %s time%s", count, r->hits == 1 ? "" : "s");
+        if (n > 0 && (size_t)n < sizeof use && r->last_used_ms != 0 && now_ms >= r->last_used_ms) {
+            char ago[48];
+            format_duration(now_ms - r->last_used_ms, ago, sizeof ago);
+            snprintf(use + n, sizeof use - (size_t)n, ", last %s ago", ago);
+        }
+    }
+    char ends[80] = "";
+    if (r->flags & NET_FW_RULE_TEMPORARY) {
+        strlcpy(ends, " - the kernel's own, until the next start", sizeof ends);
+    } else if ((r->flags & NET_FW_RULE_TIMED) && r->expires_ms != 0) {
+        char left[48];
+        format_duration(r->expires_ms > now_ms ? r->expires_ms - now_ms : 0, left, sizeof left);
+        snprintf(ends, sizeof ends, " - ends in %s", left);
+    }
+    snprintf(detail, detail_size, "%s - %s - %s%s", what, where, use, ends);
+}
+
+void fw_guard_words(const struct net_guard_entry *e, char *label, size_t label_size,
+                    char *detail, size_t detail_size)
+{
+    char who[24];
+    format_ipv4(e->address, who, sizeof who);
+    if (e->reason == NET_GUARD_SCAN)
+        snprintf(label, label_size, "%s probed %u closed port%s", who, e->ports,
+                 e->ports == 1 ? "" : "s");
+    else if (e->reason == NET_GUARD_FLOOD)
+        snprintf(label, label_size, "%s sent a flood of new connections", who);
+    else
+        snprintf(label, label_size, "%s", who);
+    char left[48], dropped[32];
+    format_duration(e->left_ms, left, sizeof left);
+    format_count(e->dropped, dropped, sizeof dropped);
+    snprintf(detail, detail_size, "Blocked %s more - block %u (each repeat doubles) - %s "
+             "packet%s dropped", left, e->strikes, dropped, e->dropped == 1 ? "" : "s");
+}
+
+int fw_explain_question(int direction, int kind, const char *port, const char *address,
+                        const char *app, struct net_fw_explain *out, const char **why)
+{
+    memset(out, 0, sizeof *out);
+    *why = NULL;
+    if (direction < 0 || direction > 1 || kind < 0 || kind > 2) {
+        *why = "Choose in or out, and TCP, UDP or a ping.";
+        return -EINVAL;
+    }
+    out->direction = direction == 0 ? NET_FW_IN : NET_FW_OUT;
+    out->protocol = kind == 0 ? NET_FW_PROTO_TCP : kind == 1 ? NET_FW_PROTO_UDP
+                                                             : NET_FW_PROTO_ICMP;
+    if (kind != 2) {
+        /* 1-65535, digits only (no sign, no spaces). */
+        uint32_t value = 0;
+        size_t n = 0;
+        for (; port[n] != '\0'; n++) {
+            if (port[n] < '0' || port[n] > '9' || n >= 5) {
+                value = 0;
+                break;
+            }
+            value = value * 10 + (uint32_t)(port[n] - '0');
+        }
+        if (n == 0 || value == 0 || value > 65535) {
+            *why = "Give a port from 1 to 65535.";
+            return -EINVAL;
+        }
+        out->port = (uint16_t)value;
+    }
+    if (!net_parse_ipv4(address, &out->peer) || out->peer == 0) {
+        *why = "Give the other computer's address, like 192.168.1.20.";
+        return -EINVAL;
+    }
+    size_t length = strlen(app);
+    if (length >= NET_FW_APP_NAME_MAX + 1) {
+        *why = "An app's name is 32 characters at most.";
+        return -EINVAL;
+    }
+    for (size_t i = 0; i < length; i++)
+        if ((unsigned char)app[i] < 0x20 || app[i] == ' ' || app[i] == 0x7F) {
+            *why = "An app's name has no spaces or control characters.";
+            return -EINVAL;
+        }
+    memcpy(out->app, app, length);
+    return 0;
+}
+
+/* ------------------------------------ the router's MAC (K920, K807) -- */
+
+const struct net_arp_pin *gateway_pin_find(const struct net_arp_pin *pins, int count,
+                                           uint32_t adapter, uint32_t gateway)
+{
+    if (gateway == 0)
+        return NULL;
+    if (count > NET_ARP_PINS_MAX)
+        count = NET_ARP_PINS_MAX;
+    for (int i = 0; i < count; i++)
+        if ((pins[i].flags & NET_ARP_PIN_ACTIVE) && pins[i].adapter == adapter &&
+            pins[i].address == gateway)
+            return &pins[i];
+    return NULL;
+}
