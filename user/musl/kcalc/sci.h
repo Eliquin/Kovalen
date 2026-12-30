@@ -44,7 +44,7 @@ enum sci_key {
 /* What a press asks the window to open. */
 enum sci_open {
     SO_NONE, SO_MENU, SO_DRG_MARKS, SO_FORMAT, SO_VARIABLES, SO_HISTORY, SO_CONSTANTS,
-    SO_CONVERSIONS, SO_OTHER, SO_SI, SO_COMPARE, SO_STAT,
+    SO_CONVERSIONS, SO_OTHER, SO_SI, SO_COMPARE, SO_STAT, SO_TABLE,
 };
 
 enum sci_phase { SP_EDIT, SP_RESULT, SP_ERROR };
@@ -53,11 +53,63 @@ enum sci_phase { SP_EDIT, SP_RESULT, SP_ERROR };
 #define SCI_HIST_TEXT    KC_TEXT_MAX
 #define SCI_STAT_MAX     200
 
+/* STAT's statistics and regressions (stat.c has the formulas). */
+enum sci_stat {
+    STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2, STAT_SX, STAT_SIGMA_X,
+    STAT_MIN_X, STAT_MAX_X,
+    STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2, STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
+    STAT_A, STAT_B, STAT_C, STAT_R, STAT_R2,
+    STAT_COUNT
+};
+enum sci_fit {
+    FIT_LINEAR,                         /* y = a + bx                         */
+    FIT_QUADRATIC,                      /* y = a + bx + cx²                   */
+    FIT_LOG,                            /* y = a + b·ln x                     */
+    FIT_EXP_E,                          /* y = a·e^(bx)                       */
+    FIT_EXP_AB,                         /* y = a·b^x                          */
+    FIT_POWER,                          /* y = a·x^b                          */
+    FIT_INVERSE,                        /* y = a + b/x                        */
+    FIT_COUNT
+};
+
+/* One line of the history both views share (K945; history.c). */
 struct sci_history_entry {
-    char expression[SCI_HIST_TEXT];     /* plain: read back on recall        */
+    char expression[SCI_HIST_TEXT];     /* Scientific: plain, read back on
+                                           recall; Basic: its expression line
+                                           ("5 + 3 =")                        */
     char shown[SCI_HIST_TEXT];          /* how it looked                      */
     char result[KC_NUM_TEXT_MAX];       /* shown result                       */
+    char value[KC_NUM_TEXT_MAX];        /* the result as a number in plain
+                                           text: Scientific 20 digits ("" for
+                                           True/False), Basic the exact double
+                                           ("%.17g")                          */
     bool approximate;
+    bool basic;                         /* made in the Basic view             */
+};
+
+/* TABLE (table.c): f(X) for X from start to end by step. */
+#define SCI_TABLE_MAX    200            /* rows                               */
+#define SCI_TABLE_FIELD  64             /* start, end and step as typed       */
+#define SCI_TABLE_CELL   128
+
+struct sci_table_row {
+    char x[SCI_TABLE_CELL], fx[SCI_TABLE_CELL];             /* shown          */
+    char x_plain[SCI_TABLE_CELL], fx_plain[SCI_TABLE_CELL]; /* Copy, insert   */
+    bool error;                         /* fx is the refusal's title          */
+    bool approximate;                   /* ≈: f(X) is numerical (∫, SOLVE ...) */
+};
+
+struct sci_table {
+    struct kc_expr func;                /* f(X), copied when TABLE was pressed */
+    char start[SCI_TABLE_FIELD], end[SCI_TABLE_FIELD], step[SCI_TABLE_FIELD];
+    bool used;                          /* the fields hold the person's text  */
+    struct sci_table_row rows[SCI_TABLE_MAX];
+    int count;
+    bool approximate;                   /* a row is ≈                         */
+    const char *why;                    /* why there is no table, or why it
+                                           stopped early; NULL: all rows     */
+    char why_text[160];
+    uint32_t generation;
 };
 
 struct sci {
@@ -87,10 +139,18 @@ struct sci {
     int history_count;
     uint32_t history_generation;
 
-    /* STAT: data pairs (y is used for regression when has_y) */
-    double stat_x[SCI_STAT_MAX], stat_y[SCI_STAT_MAX];
+    /* STAT (stat.c): x values or x, y pairs on 256-bit numbers, and the
+     * statistics worked out after every change */
+    kc_num stat_x[SCI_STAT_MAX], stat_y[SCI_STAT_MAX];
     int stat_count;
     bool stat_has_y;
+    enum sci_fit stat_fit;              /* the regression chosen              */
+    kc_num stat_value[STAT_COUNT];
+    uint32_t stat_have;                 /* bit per enum sci_stat: in stat_value */
+    const char *stat_why;               /* why the regression can't be made   */
+    uint32_t stat_generation;           /* a new one after every change       */
+
+    struct sci_table table;
 };
 
 /* Set up (call kc_math_init and consts_install first) / give back. */
@@ -124,9 +184,36 @@ bool sci_store(struct sci *s, char target);
 /* Clear X, Y, M (and Ans) to 0. */
 void sci_clear_variables(struct sci *s);
 
-/* Recall history entry i into the editor. */
+/* The history both views share (history.c; newest first, SCI_HISTORY_MAX
+ * lines). Push: the "=" just worked out (sci_equals does it). Add a
+ * Basic line: its expression line, its value and how it was shown.
+ * Recall entry i into the editor: a Scientific line's expression, a Basic
+ * line's value (as the Basic view showed it, 16 digits). */
+void sci_history_push(struct sci *s);
+void sci_history_add_basic(struct sci *s, const char *expression, double value,
+                           const char *result);
 void sci_recall(struct sci *s, int index);
 void sci_clear_history(struct sci *s);
+/* The history's file (K946; app.c keeps it in the person's own settings
+ * folder while "Keep history after closing" is on). To text: comments, the
+ * magic line, then one line per entry ("S|B <tab> approx <tab> expression
+ * <tab> result <tab> value"); 0 when cap is too small (never a cut file;
+ * SCI_HISTORY_FILE_MAX always does). From text: the entries replace the
+ * history; a damaged line is passed over, every value is checked (the
+ * expression must read, the value must be a plain number, the text UTF-8
+ * without control characters), at most SCI_HISTORY_MAX; the lines taken,
+ * or -1 (and nothing changes) for text over SCI_HISTORY_FILE_MAX or
+ * without the magic line. */
+#define SCI_HISTORY_MAGIC    "kcalc-history 1"
+#define SCI_HISTORY_FILE_MAX (128 * 1024)
+size_t sci_history_to_text(const struct sci *s, char *out, size_t cap);
+int    sci_history_from_text(struct sci *s, const char *text, size_t length);
+/* Is text a plain number and nothing else (digits, point, EXP, signs, i)? */
+bool   sci_plain_number(const char *text);
+
+/* Can the Basic view take entry e (a real number its engine holds)? NULL,
+ * or the reason in words; *value is the number when it can. */
+const char *sci_history_basic_refusal(const struct sci_history_entry *e, double *value);
 
 /* The expression's shown text with the caret's byte offset (edit only),
  * and the plain text (agents, the clipboard). */
@@ -138,24 +225,38 @@ bool sci_paste(struct sci *s, const char *text, size_t length);
 /* A variable's value shown ('X', 'Y', 'M', 'A' for Ans). */
 void sci_variable_text(const struct sci *s, char which, char *out, size_t cap);
 
-/* STAT: add the result (x, or x and y when y != NULL), remove entry i,
- * clear. The statistics (n, mean, sums, standard deviations, the
- * regression y = a + bx and r) as numbers; false when there aren't
- * enough data for that statistic. */
-enum sci_stat {
-    STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2, STAT_SX, STAT_SIGMA_X,
-    STAT_MIN_X, STAT_MAX_X,
-    STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2, STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
-    STAT_A, STAT_B, STAT_R,
-    STAT_COUNT
-};
-bool sci_stat_add(struct sci *s, double x, const double *y);
+/* STAT (stat.c). Add a value (x, or x and y when y != NULL; real numbers
+ * only) or the result (pair: X as x and the result as y), remove entry i,
+ * clear, choose the regression. Every change works the statistics out
+ * again; sci_stat_value gives one (NULL when there aren't the data for it:
+ * fewer than two values for sx, a regression whose rule the data break -
+ * sci->stat_why says which). */
+void sci_stat_init(struct sci *s);
+void sci_stat_free(struct sci *s);
+bool sci_stat_add(struct sci *s, const kc_num *x, const kc_num *y);
+bool sci_stat_add_result(struct sci *s, bool pair);
 void sci_stat_remove(struct sci *s, int index);
 void sci_stat_clear(struct sci *s);
-bool sci_stat_value(const struct sci *s, enum sci_stat which, double *out);
+void sci_stat_set_fit(struct sci *s, enum sci_fit fit);
+const kc_num *sci_stat_value(const struct sci *s, enum sci_stat which);
 const char *sci_stat_name(enum sci_stat which);
+/* "Quadratic" and "y = a + bx + cx²". */
+const char *sci_fit_name(enum sci_fit fit);
+const char *sci_fit_formula(enum sci_fit fit);
 
-/* The current result as a double, for STAT (false if none or complex). */
-bool sci_result_double(const struct sci *s, double *out);
+/* TABLE (table.c). Open: the expression becomes f(X) and the table is
+ * made with the fields as they are (1 to 5 by 1 the first time); false,
+ * with s->message, when there is no expression. Set a field (0 start,
+ * 1 end, 2 step; cut at SCI_TABLE_FIELD - 1 bytes). Make: false when
+ * there is no table or not every row (table.why says why). Text: the
+ * table as tab-separated plain lines for the clipboard, whole lines only;
+ * the bytes written. */
+bool   sci_table_open(struct sci *s);
+void   sci_table_set_text(struct sci *s, int which, const char *text, size_t length);
+bool   sci_table_make(struct sci *s);
+size_t sci_table_text(const struct sci *s, char *out, size_t cap);
+
+/* Is there a real result now (STAT takes it)? */
+bool sci_has_real_result(const struct sci *s);
 
 #endif

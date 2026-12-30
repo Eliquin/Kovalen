@@ -17,6 +17,10 @@
 #include "app.h"
 #include "consts.h"
 #include "selftest.h"
+#include "clipboard.h"
+#include "settings.h"
+#include <errno.h>
+#include <stdio.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,23 +31,33 @@
 #define GOLDEN_BASIC_DARK          0x9de94c13bb075c39ull
 #define GOLDEN_BASIC_LIGHT         0x1d8922ef6a46a415ull
 #define GOLDEN_BASIC_HC            0x08ab79915025f81aull
+#define GOLDEN_BASIC_WIDE_DARK     0x663b9eb6d1ad4a75ull
+#define GOLDEN_BASIC_WIDE_LIGHT    0x32baa67c8b577593ull
+#define GOLDEN_BASIC_WIDE_HC       0xec71db0042743721ull
 #define GOLDEN_SCI_EDIT            0x85310b3065607a01ull
 #define GOLDEN_SCI_DARK            0xc39857be6df391ebull
 #define GOLDEN_SCI_LIGHT           0x8aeb7c8694720817ull
 #define GOLDEN_SCI_HC              0xa48f4929130933f7ull
 #define GOLDEN_SCI_SHIFT_DARK      0xf188c4059007f5e0ull
 #define GOLDEN_SCI_SHIFT_LIGHT     0x079acc4a8a99d513ull
-#define GOLDEN_SCI_WIDE_DARK       0xd6ab5ca82ac2fc4cull
-#define GOLDEN_SCI_WIDE_LIGHT      0x0f4f610619074c1dull
-#define GOLDEN_SCI_WIDE_HC         0xd0c408c33726ac05ull
+#define GOLDEN_SCI_WIDE_DARK       0xf4f2d64c0e89003dull
+#define GOLDEN_SCI_WIDE_LIGHT      0xc7763d5d35a3caf4ull
+#define GOLDEN_SCI_WIDE_HC         0xb09ce146d6e4ea21ull
 #define GOLDEN_SCI_ERROR           0x452d9ed759fc1bffull
 #define GOLDEN_SCI_CONSTANTS       0x8efb8d4474ebee97ull
-#define GOLDEN_SCI_MENU            0x3b2dfb5498a0d4f5ull
+#define GOLDEN_SCI_MENU            0x08fa35a60925e82aull
 #define GOLDEN_SCI_FORMAT          0x138e4951aa0d5410ull
 #define GOLDEN_SCI_OTHER           0xe7bb4833803cededull
 #define GOLDEN_SCI_VARIABLES       0x4122700e2bb2bd03ull
-#define GOLDEN_SCI_STAT            0xdd05d410055e6f7eull
-#define GOLDEN_SCI_INFO            0x49d2c402879ae727ull
+#define GOLDEN_SCI_STAT            0xd4da419a017ac2dcull
+#define GOLDEN_SCI_STAT_FITS       0xeb39aa9c133da329ull
+#define GOLDEN_SCI_STAT_QUAD_DARK  0xd79fc002eb1d0035ull
+#define GOLDEN_SCI_STAT_QUAD_LIGHT 0x2d2de91839d658a4ull
+#define GOLDEN_SCI_STAT_QUAD_HC    0xb2ae5e1bde92aecbull
+#define GOLDEN_SCI_TABLE_DARK      0x76f99703509063c4ull
+#define GOLDEN_SCI_TABLE_LIGHT     0xfcf60d719c3ca41dull
+#define GOLDEN_SCI_TABLE_HC        0x5d646f3e869751cbull
+#define GOLDEN_SCI_INFO            0xbbed8dbaf34e4a7dull
 
 static int failures, checks;
 static kcalc_picture_fn picture_fn;
@@ -125,11 +139,16 @@ static void test_machine(void)
     CHECK(s.phase == SP_ERROR && s.last.err == KC_E_DIVZERO);
     PRESS(&s, SK_LEFT);
     CHECK(s.phase == SP_EDIT);
-    /* MTRX and TABLE refuse with their debt rows */
+    /* MTRX refuses with its debt row; TABLE without an expression says
+     * what it needs, and opens with one */
     PRESS(&s, SK_AC, SK_MTRX);
     CHECK(s.message != NULL && strstr(s.message, "K947") != NULL);
-    PRESS(&s, SK_SHIFT, SK_SOLVE);
-    CHECK(s.message != NULL && strstr(s.message, "K948") != NULL);
+    PRESS(&s, SK_AC);
+    CHECK(sci_press(&s, SK_SHIFT) == SO_NONE && sci_press(&s, SK_SOLVE) == SO_NONE);
+    CHECK(s.message != NULL && strstr(s.message, "f(X)") != NULL);
+    PRESS(&s, SK_X, SK_SQUARE);
+    CHECK(sci_press(&s, SK_SHIFT) == SO_NONE && sci_press(&s, SK_SOLVE) == SO_TABLE);
+    CHECK(s.table.count == 5 && strcmp(s.table.rows[4].fx_plain, "25") == 0);
     /* x→M, MR */
     PRESS(&s, SK_AC, SK_4, SK_2, SK_STO, SK_AC, SK_MR, SK_MUL, SK_2, SK_EQUALS);
     CHECK(result_is(&s, "84"));
@@ -237,10 +256,10 @@ static void test_window(void)
     CHECK(kui_act(ui, one, KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
     step(app, BW, BH);
     CHECK(strcmp(a.basic.calc.display, "1") == 0);
-    calc_press(&a.basic.calc, CALC_KEY_2);
-    calc_press(&a.basic.calc, CALC_KEY_ADD);
-    calc_press(&a.basic.calc, CALC_KEY_3);
-    calc_press(&a.basic.calc, CALC_KEY_EQUALS);
+    basic_press(&a, CALC_KEY_2);
+    basic_press(&a, CALC_KEY_ADD);
+    basic_press(&a, CALC_KEY_3);
+    basic_press(&a, CALC_KEY_EQUALS);
     CHECK(strcmp(a.basic.calc.display, "15") == 0);
     picture(app, "basic", BW, BH, GOLDEN_BASIC_DARK);
     follow(app, LOOK_LIGHT);
@@ -446,18 +465,129 @@ static void test_window(void)
         }
     }
     CHECK(a.sci.stat_count == 3);
-    double mean = 0;
-    CHECK(sci_stat_value(&a.sci, STAT_MEAN_X, &mean) && mean == 4.0);
+    const kc_num *mean = sci_stat_value(&a.sci, STAT_MEAN_X);
+    CHECK(mean != NULL && kc_to_double(mean) == 4.0);
     picture(app, "sci-stat", SW, SH, GOLDEN_SCI_STAT);
     kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_LAYER },
               NULL);
     step(app, SW, SH);
+    /* STAT's regressions (K941): pairs on y = 1 + 2x + 3x², the drop-down
+     * over the dialog, Quadratic chosen as a person does */
+    sci_stat_clear(&a.sci);
+    {
+        static const int px[4] = { 0, 1, 2, 3 }, py[4] = { 1, 6, 17, 34 };
+        kc_num x, y;
+        kc_num_init(&x);
+        kc_num_init(&y);
+        for (int i = 0; i < 4; i++) {
+            kc_set_si(&x, px[i]);
+            kc_set_si(&y, py[i]);
+            CHECK(sci_stat_add(&a.sci, &x, &y));
+        }
+        kc_num_free(&x);
+        kc_num_free(&y);
+    }
+    sci_press(&a.sci, SK_AC);
+    a.sci.shift = true;
+    CHECK(kui_act(ui, SCI_KEY(SK_DMS), KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_STAT && a.sci.stat_fit == FIT_LINEAR);
+    CHECK(kui_act(ui, layer_part(&a, "stat", (const char *const[]){ "panes", "results", "fit" },
+                                 (const uint64_t[]){ UINT64_MAX, UINT64_MAX, UINT64_MAX }, 3),
+                  KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(a.stat_fit_open && a.layer == L_STAT);
+    picture(app, "sci-stat-fits", SW, SH, GOLDEN_SCI_STAT_FITS);
+    CHECK(kui_act(ui, layer_part(&a, "fits", (const char *const[]){ "fit" },
+                                 (const uint64_t[]){ FIT_QUADRATIC }, 1),
+                  KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(!a.stat_fit_open && a.layer == L_STAT && a.sci.stat_fit == FIT_QUADRATIC);
+    {
+        const kc_num *c = sci_stat_value(&a.sci, STAT_C);
+        CHECK(c != NULL && kc_to_double(c) == 3.0);
+    }
+    picture(app, "sci-stat-quadratic", SW, SH, GOLDEN_SCI_STAT_QUAD_DARK);
+    follow(app, LOOK_LIGHT);
+    picture(app, "sci-stat-quadratic-light", SW, SH, GOLDEN_SCI_STAT_QUAD_LIGHT);
+    follow(app, LOOK_HC);
+    picture(app, "sci-stat-quadratic-hc", SW, SH, GOLDEN_SCI_STAT_QUAD_HC);
+    follow(app, LOOK_DARK);
+    /* c inserted into the expression: 3 */
+    CHECK(kui_act(ui, layer_part(&a, "stat", (const char *const[]){ "panes", "results",
+                                                                     "results-list", "stat" },
+                                 (const uint64_t[]){ UINT64_MAX, UINT64_MAX, UINT64_MAX, STAT_C },
+                                 4),
+                  KUI_ACT_PRESS, KUI_SOURCE_AGENT, true) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_NONE);
+    sci_press(&a.sci, SK_EQUALS);
+    CHECK(result_is(&a.sci, "3"));
+    sci_stat_set_fit(&a.sci, FIT_LINEAR);
+    sci_stat_clear(&a.sci);
+    /* TABLE (K948): X² + 1, the end typed as a person does, the table
+     * copied, a row's value inserted by an agent */
+    sci_press(&a.sci, SK_AC);
+    sci_press(&a.sci, SK_X);
+    sci_press(&a.sci, SK_SQUARE);
+    sci_press(&a.sci, SK_ADD);
+    sci_press(&a.sci, SK_1);
+    a.sci.shift = true;
+    CHECK(kui_act(ui, SCI_KEY(SK_SOLVE), KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_TABLE && a.sci.table.count == 5);
+    {
+        kui_id end = layer_part(&a, "table", (const char *const[]){ "bounds", "end", "field" },
+                                (const uint64_t[]){ UINT64_MAX, UINT64_MAX, UINT64_MAX }, 3);
+        CHECK(kui_act_text(ui, end, "10", 2, KUI_SOURCE_PERSON, 0) == 0);
+        step(app, SW, SH);
+        CHECK(strcmp(a.sci.table.end, "10") == 0 && a.sci.table.count == 5);
+        CHECK(kui_act(ui, layer_part(&a, "table", (const char *const[]){ "bounds", "make" },
+                                     (const uint64_t[]){ UINT64_MAX, UINT64_MAX }, 2),
+                      KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+        step(app, SW, SH);
+        CHECK(a.sci.table.count == 10 && a.sci.table.why == NULL);
+        CHECK(strcmp(a.sci.table.rows[9].fx_plain, "101") == 0);
+    }
+    picture(app, "sci-table", SW, SH, GOLDEN_SCI_TABLE_DARK);
+    follow(app, LOOK_LIGHT);
+    picture(app, "sci-table-light", SW, SH, GOLDEN_SCI_TABLE_LIGHT);
+    follow(app, LOOK_HC);
+    picture(app, "sci-table-hc", SW, SH, GOLDEN_SCI_TABLE_HC);
+    follow(app, LOOK_DARK);
+    CHECK(kui_act(ui, layer_part(&a, "table", (const char *const[]){ "foot", "copy" },
+                                 (const uint64_t[]){ UINT64_MAX, UINT64_MAX }, 2),
+                  KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    {
+        size_t length = 0;
+        char *clip = clipboard_get_text(&length, NULL);
+        CHECK(clip != NULL && strncmp(clip, "X\tX\xC2\xB2+1\n1\t2\n2\t5\n", 16) == 0 &&
+              length == strlen(clip) && strstr(clip, "10\t101\n") != NULL);
+        free(clip);
+    }
+    /* a step that would give too many rows: refused in words, shown */
+    sci_table_set_text(&a.sci, 2, "0.01", 4);
+    CHECK(!sci_table_make(&a.sci) && a.sci.table.why != NULL);
+    sci_table_set_text(&a.sci, 2, "1", 1);
+    CHECK(sci_table_make(&a.sci));
+    sci_press(&a.sci, SK_AC);           /* a row's value goes in at the cursor */
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_act(ui, layer_part(&a, "table", (const char *const[]){ "rows", "row" },
+                                 (const uint64_t[]){ a.sci.table.generation, 2 }, 2),
+                  KUI_ACT_PRESS, KUI_SOURCE_AGENT, true) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_NONE);
+    sci_press(&a.sci, SK_EQUALS);
+    CHECK(result_is(&a.sci, "10"));
     /* the result's details */
     sci_press(&a.sci, SK_AC);
     sci_press(&a.sci, SK_1);
     sci_press(&a.sci, SK_DIV);
     sci_press(&a.sci, SK_7);
     sci_press(&a.sci, SK_EQUALS);
+    follow(app, LOOK_DARK);             /* the state changed outside kui: a new frame */
     step(app, SW, SH);
     CHECK(kui_act(ui, PART("window", "main", "calculator", "body", "display-stack",
                            "display-top", "info"),
@@ -483,6 +613,136 @@ static void test_window(void)
     kui_app_event(app, &enter);
     step(app, SW, SH);
     CHECK(result_is(&a.sci, "1024"));
+
+    /* one history for both views (K945): a complex result, then the Basic
+     * view with its panel shows every line and greys the one it can't
+     * take; a Scientific line recalled there, and a Basic line in the
+     * Scientific view */
+    sci_set_complex(&a.sci, true);
+    sci_press(&a.sci, SK_AC);
+    static const enum sci_key root[] = { SK_SQRT, SK_OPEN, SK_SUB, SK_4, SK_CLOSE, SK_EQUALS };
+    for (size_t i = 0; i < sizeof root / sizeof root[0]; i++)
+        sci_press(&a.sci, root[i]);
+    CHECK(result_is(&a.sci, "2i"));
+    sci_set_complex(&a.sci, false);
+    CHECK(a.sci.history_count >= 3 && !a.sci.history[0].basic && !a.sci.history[1].basic);
+    CHECK(sci_history_basic_refusal(&a.sci.history[0], NULL) != NULL);
+    int basic_line = -1;
+    for (int i = 0; i < a.sci.history_count && basic_line < 0; i++)
+        if (a.sci.history[i].basic && strcmp(a.sci.history[i].result, "15") == 0)
+            basic_line = i;
+    CHECK(basic_line > 0);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_VIEW + KC_VIEW_BASIC }, NULL);
+    const int32_t BWW = 720;
+    step(app, BWW, BH);
+    CHECK(a.view == KC_VIEW_BASIC);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_BASIC_HISTORY + 0 }, NULL);
+    CHECK(strcmp(a.basic.calc.display, "15") == 0);         /* 2i: refused, unchanged */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_BASIC_HISTORY + 1 }, NULL);
+    CHECK(strcmp(a.basic.calc.display, "1,024") == 0 && a.basic.line_from_sci);
+    CHECK(strstr(a.basic.calc.expression, "=") != NULL);
+    picture(app, "basic-wide", BWW, BH, GOLDEN_BASIC_WIDE_DARK);
+    follow(app, LOOK_LIGHT);
+    picture(app, "basic-wide-light", BWW, BH, GOLDEN_BASIC_WIDE_LIGHT);
+    follow(app, LOOK_HC);
+    picture(app, "basic-wide-hc", BWW, BH, GOLDEN_BASIC_WIDE_HC);
+    follow(app, LOOK_DARK);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "complex number can't be used in the Basic view") != NULL);
+    /* the Basic engine works on from the recalled value */
+    basic_press(&a, CALC_KEY_ADD);
+    basic_press(&a, CALC_KEY_1);
+    basic_press(&a, CALC_KEY_EQUALS);
+    CHECK(strcmp(a.basic.calc.display, "1,025") == 0 && !a.basic.line_from_sci);
+    CHECK(a.sci.history[0].basic && strcmp(a.sci.history[0].result, "1,025") == 0);
+    /* back in Scientific: a Basic line recalled is its value */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_VIEW + KC_VIEW_SCIENTIFIC }, NULL);
+    step(app, SW, SH);
+    sci_press(&a.sci, SK_AC);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_SCI_HISTORY + 0 }, NULL);
+    sci_press(&a.sci, SK_MUL);
+    sci_press(&a.sci, SK_2);
+    sci_press(&a.sci, SK_EQUALS);
+    CHECK(result_is(&a.sci, "2050"));
+    /* Clear history clears it for both */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_CLEAR_HISTORY }, NULL);
+    CHECK(a.sci.history_count == 0 && a.basic.calc.history_count == 0);
+
+    /* K946: the menu's switch, then keep.c's file in a folder of the
+     * test's own: a round trip, removal, and files that are refused */
+    CHECK(!a.keep);                                 /* off until turned on */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_KEEP }, NULL);
+    CHECK(a.keep && a.keep_timer == 0);             /* the selftest never saves */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_MORE },
+              NULL);
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "Keep history after closing") != NULL);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_LAYER },
+              NULL);
+    a.keep_folder = "/tmp";
+    static const char kept[] = "/tmp/" KC_KEEP_FILE;
+    remove(kept);
+    CHECK(kc_keep_load(&a) == 0 && a.sci.history_count == 0);  /* none: fine */
+    static const enum sci_key six[] = { SK_AC, SK_2, SK_MUL, SK_3, SK_EQUALS };
+    for (size_t i = 0; i < sizeof six / sizeof six[0]; i++)
+        sci_press(&a.sci, six[i]);
+    basic_press(&a, CALC_KEY_7);
+    basic_press(&a, CALC_KEY_EQUALS);
+    CHECK(a.sci.history_count == 2);
+    CHECK(kc_keep_save(&a) == 0);
+    sci_clear_history(&a.sci);
+    CHECK(kc_keep_load(&a) == 0 && a.sci.history_count == 2 && a.sci.history[0].basic &&
+          strcmp(a.sci.history[1].expression, "2*3") == 0 &&
+          strcmp(a.sci.history[1].result, "6") == 0);
+    CHECK(kc_keep_forget(&a) == 0 && kc_keep_forget(&a) == 0);
+    FILE *f = fopen(kept, "rb");
+    CHECK(f == NULL);
+    if (f != NULL)
+        fclose(f);
+    /* not ours: refused, the history as it was; too long: refused */
+    f = fopen(kept, "wb");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fputs("a file of someone else's\nS\t0\t1\t1\t1\n", f);
+        fclose(f);
+    }
+    CHECK(kc_keep_load(&a) == -EINVAL && a.sci.history_count == 2);
+    f = fopen(kept, "wb");
+    if (f != NULL) {
+        static char big[SCI_HISTORY_FILE_MAX + 1];
+        memset(big, '#', sizeof big);
+        CHECK(fwrite(big, 1, sizeof big, f) == sizeof big);
+        fclose(f);
+    }
+    CHECK(kc_keep_load(&a) == -EFBIG && a.sci.history_count == 2);
+    CHECK(kc_keep_forget(&a) == 0);                 /* /tmp left as found */
+    a.keep_folder = SETTINGS_FOLDER;
+    /* the kept expressions: what doesn't read is passed over */
+    sci_press(&a.sci, SK_AC);
+    CHECK(strcmp(a.basic.calc.display, "8") == 0);  /* 7 "=" repeats the +1 */
+    kc_keep_state_load(&a, "@@@", "nan", "1 + 1 =");
+    CHECK(a.sci.expr.count == 0 && strcmp(a.basic.calc.display, "8") == 0);
+    kc_keep_state_load(&a, "sin(30)+1", "12.5", "10 + 2.5 =\x01");
+    CHECK(a.sci.expr.count > 0 && a.sci.expr.cursor == a.sci.expr.count);
+    CHECK(strcmp(a.basic.calc.display, "12.5") == 0 && a.basic.calc.expression[0] == '\0');
+    kc_keep_state_load(&a, NULL, "1e400", NULL);
+    kc_keep_state_load(&a, NULL, "3abc", NULL);
+    CHECK(strcmp(a.basic.calc.display, "12.5") == 0);
+    uint64_t h = kc_keep_state_hash(&a);
+    sci_press(&a.sci, SK_1);
+    CHECK(kc_keep_state_hash(&a) != h);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_KEEP }, NULL);
+    CHECK(!a.keep);
 
     kui_app_destroy(app);
     kc_app_end(&a);

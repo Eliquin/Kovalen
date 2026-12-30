@@ -1714,8 +1714,8 @@ host-tests: contacts-host-test
 # headless (tests/host/kcalc_test.c), the pictures' hashes the same as on
 # Kovalen. LibBF is built with AddressSanitizer only: its own code is not
 # ours to change, and UBSan stops at its memcpy of zero bytes from NULL.
-KCALC_HOST_ENGINE := $(addprefix user/musl/kcalc/,kcmath.c expr.c eval.c calculus.c numfmt.c consts.c sci.c)
-KCALC_HOST_UI     := $(addprefix user/musl/kcalc/,look.c basic.c sciview.c app.c selftest.c) \
+KCALC_HOST_ENGINE := $(addprefix user/musl/kcalc/,kcmath.c expr.c eval.c calculus.c numfmt.c consts.c sci.c stat.c table.c history.c)
+KCALC_HOST_UI     := $(addprefix user/musl/kcalc/,look.c basic.c sciview.c app.c keep.c selftest.c) \
                      user/programs/calc/engine.c user/programs/calc/number.c \
                      user/programs/calc/display_font.c
 build/host/kcalc-libbf.o build/host/kcalc-cutils.o: build/host/kcalc-%.o: $(LIBBF_DIR)/.unpacked
