@@ -14,6 +14,8 @@ SEEDS = {
     "redirect": "cat < in >> log # comment",
     "long": "echo " + "$L" * 16,
     "empty": "echo $E \"$E\" ''",
+    # The rescue console's splitter (fuzz_shell_split.c, K71): its quoting.
+    "split": "disk --out=\"/disk/My files/a.txt\" 'b c' d\\ e \"say \\\"hi\\\"\" '' x\\",
 }
 
 def main():
