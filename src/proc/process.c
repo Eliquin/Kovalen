@@ -20,6 +20,7 @@
 #include "proc/terminal.h"
 #include "proc/handover.h"
 #include "proc/console_mode.h"
+#include "input/tty.h"              /* K1066: the console readers' gate */
 #include "proc/uaccess.h"
 #include "lib/klog.h"
 #include "lib/elf_symbols.h"
@@ -826,6 +827,9 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     }
     if ((flags_in & ~SPAWN_KNOWN_FLAGS) != 0)
         return -EINVAL;
+    /* In the foreground and a background job at once: a mistake. */
+    if ((flags_in & SPAWN_FOREGROUND) && (flags_in & SPAWN_BACKGROUND))
+        return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
     char path[FILE_PATH_MAX];
@@ -941,6 +945,7 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
                                                   : thread_current()->terminal;
     if (p->terminal != NULL)
         terminal_get(p->terminal);
+    p->background = (flags_in & SPAWN_BACKGROUND) != 0;    /* K1066 */
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
     p->system_program = strncmp(path, "/bin/", 5) == 0;
     p->root_task = root_task;           /* never cleared (SPAWN_ROOT_TASK) */
@@ -1075,8 +1080,10 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     p->thread_count = 1;
     total_threads++;
     spin_unlock_irqrestore(&process_lock, flags);
-    if (flags_in & SPAWN_FOREGROUND)
+    if (flags_in & SPAWN_FOREGROUND) {
+        tty_gate_changed();                     /* K1066, as process_set_foreground */
         input_foreground_handed_over(p->pid);   /* as process_set_foreground */
+    }
 
     /* Its standard handles, before its first instruction (its table can
      * only be reached through its own threads). */
@@ -1484,6 +1491,7 @@ void process_exit(int exit_code)
     struct process *init = init_process;
     if (init != NULL && init != p && init->state == PROCESS_ALIVE && !init->exiting)
         adopter = init;
+    bool had_children = !list_empty(&p->children);
     while (!list_empty(&p->children)) {
         struct list_node *node = list_pop_front(&p->children);
         if (adopter == NULL) {
@@ -1506,6 +1514,14 @@ void process_exit(int exit_code)
         wait_queue_wake_all(&adopter->child_waiters);
     }
     spin_unlock_irqrestore(&process_lock, flags);
+    /* K1066: its children's line to the foreground went through it, and
+     * now doesn't: a console reader among them that already waits for
+     * keys checks again whether it is still in front. */
+    if (had_children) {
+        tty_gate_changed();
+        if (p->terminal != NULL)
+            terminal_gate_changed(p->terminal);
+    }
     struct list_node *node;
     while ((node = list_pop_front(&orphans)) != NULL)
         process_release(list_entry(node, struct process, sibling_node));
@@ -2714,18 +2730,51 @@ void process_hand_foreground(int64_t pid, int64_t by)
     handover_give(&foreground_handed, &foreground_pid, pid, by);
     wait_queue_wake_all(&foreground_waiters);
     spin_unlock_irqrestore(&process_lock, flags);
+    /* K1066: a console reader already waiting for keys checks again
+     * whether it is still in front (after the change: input/tty.h). */
+    tty_gate_changed();
     /* A hand-over by the person lifts the input's barrier (G8b H1;
      * proc/syscall_input.c), unless it is the barred program's own. */
     input_foreground_handed_over(pid);
 }
 
-/* Is `p`, or one of its ancestors, the foreground process? */
+/*
+ * Is `p` inside job `job`'s tree on console `terminal` (NULL: the
+ * screen's)? `p` is `job`, or `job` is an ancestor of it with no
+ * background job of that console in between (K1066). A shell's
+ * background job (SPAWN_BACKGROUND) is a child of the shell that holds
+ * the foreground, so the plain walk up the tree used to count it - and
+ * everything it starts - as foreground: `prog &` read the shell's next
+ * lines and could grab the keyboard. The walk now stops at a background
+ * job unless that job IS `job` (a job brought forward). Process lock held
+ * (the parent links change only under it, when a parent ends).
+ */
+static bool in_job_locked(const struct process *p, int64_t job, const struct terminal *terminal)
+{
+    if (job == 0)
+        return false;
+    for (; p != NULL; p = p->parent) {
+        if (p->pid == job)
+            return true;
+        if (p->background && p->terminal == terminal)
+            return false;
+    }
+    return false;
+}
+
+/* Is `p`, or one of its ancestors (up to a background job: in_job_locked),
+ * the screen console's foreground process? */
 static bool in_foreground_locked(const struct process *p)
 {
-    for (; p != NULL; p = p->parent)
-        if (p->pid == foreground_pid)
-            return true;
-    return false;
+    return in_job_locked(p, foreground_pid, NULL);
+}
+
+bool process_in_job(struct process *p, int64_t job)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool result = in_job_locked(p, job, p->terminal);
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
 }
 
 int64_t process_foreground(int64_t *handed_by)
@@ -2752,8 +2801,10 @@ static void foreground_process_ended(struct process *p)
     if (back)
         wait_queue_wake_all(&foreground_waiters);
     spin_unlock_irqrestore(&process_lock, flags);
-    if (back)
+    if (back) {
+        tty_gate_changed();             /* K1066: readers look again */
         input_foreground_handed_over(to);
+    }
 }
 
 bool process_descends_from(struct process *p, int64_t pid)
@@ -2831,7 +2882,7 @@ bool process_at_keyboard(struct process *p)
     if (t == NULL)
         return process_in_foreground(p);
     int64_t job = terminal_foreground(t, NULL);
-    if (job == 0 || !process_descends_from(p, job))
+    if (!process_in_job(p, job))        /* K1066: not a background job's */
         return false;
     struct process *window = process_find(terminal_owner(t));
     bool front = window != NULL && process_in_foreground(window);
@@ -2848,11 +2899,17 @@ bool process_in_foreground(struct process *p)
     return result;
 }
 
-int process_wait_for_foreground(struct process *p)
+int process_wait_for_foreground(struct process *p, uint64_t *gate)
 {
     uint64_t flags = spin_lock_irqsave(&process_lock);
     int result = 0;
-    while (!in_foreground_locked(p)) {
+    for (;;) {
+        /* The gate's number BEFORE the check (K1066): a change after the
+         * check moves it on, and the read that follows sees that. */
+        if (gate != NULL)
+            *gate = tty_gate_generation();
+        if (in_foreground_locked(p))
+            break;
         result = wait_queue_wait_interruptible(&foreground_waiters, &process_lock,
                                                WAIT_FOREVER);
         if (result == -EINTR)

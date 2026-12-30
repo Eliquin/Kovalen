@@ -76,6 +76,9 @@ static uint64_t interrupt_presses;
  * before the count, read after it (release/acquire). */
 static int64_t interrupt_holder;
 static uint64_t dropped_sequences;
+/* The reading gate's number (tty.h, K1066): moved under tty_lock, read
+ * with an atomic load by a reader before its foreground check. */
+static uint64_t gate_generation;
 /* The real console's CONSOLE_* mode flags (tty_set_modes). */
 static volatile uint32_t key_modes = CONSOLE_MODE_DEFAULT;
 /* The input hub's barrier stands: Ctrl+C always interrupts. */
@@ -361,14 +364,24 @@ long tty_read(char *out, size_t max, bool interruptible)
     return tty_read_until(out, max, interruptible, WAIT_FOREVER);
 }
 
-long tty_read_until(char *out, size_t max, bool interruptible, uint64_t deadline)
+/* tty_read_until, and with `gated` tty_read_gated (tty.h). */
+static long read_common(char *out, size_t max, bool interruptible, uint64_t deadline,
+                        bool gated, uint64_t gate)
 {
     sched_assert_may_block();
     if (max == 0)
         return 0;
 
     uint64_t flags = spin_lock_irqsave(&tty_lock);
-    while (head == tail) {
+    for (;;) {
+        /* Looked at before the bytes, and after every wake-up: a reader
+         * that is no longer in front takes nothing (K1066). */
+        if (gated && gate_generation != gate) {
+            spin_unlock_irqrestore(&tty_lock, flags);
+            return -ESTALE;
+        }
+        if (head != tail)
+            break;
         int result = interruptible
             ? wait_queue_wait_interruptible(&readers, &tty_lock, deadline)
             : wait_queue_wait_idle(&readers, &tty_lock, deadline);
@@ -384,6 +397,29 @@ long tty_read_until(char *out, size_t max, bool interruptible, uint64_t deadline
     }
     spin_unlock_irqrestore(&tty_lock, flags);
     return (long)count;
+}
+
+long tty_read_until(char *out, size_t max, bool interruptible, uint64_t deadline)
+{
+    return read_common(out, max, interruptible, deadline, false, 0);
+}
+
+long tty_read_gated(char *out, size_t max, uint64_t deadline, uint64_t gate)
+{
+    return read_common(out, max, true, deadline, true, gate);
+}
+
+void tty_gate_changed(void)
+{
+    uint64_t flags = spin_lock_irqsave(&tty_lock);
+    __atomic_store_n(&gate_generation, gate_generation + 1, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&readers);      /* each looks at the number again */
+    spin_unlock_irqrestore(&tty_lock, flags);
+}
+
+uint64_t tty_gate_generation(void)
+{
+    return __atomic_load_n(&gate_generation, __ATOMIC_ACQUIRE);
 }
 
 char tty_getc(void)

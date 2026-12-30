@@ -204,7 +204,18 @@
 /* The request is a struct process_spawn_env: the child gets that
  * environment instead of the caller's (proc/environment.h). Anyone. */
 #define PROCESS_SPAWN_ENVIRONMENT     (1u << 7)
+/* The first eight flags, as app interface v1 froze them (a frozen number
+ * never changes: src/abi/interface). The kernel takes the newer ones too:
+ * PROCESS_SPAWN_ALL_FLAGS. */
 #define PROCESS_SPAWN_FLAGS           0xffu
+/* K1066: a shell's background job (kosh's `prog &`). It and what it
+ * starts are not in the foreground of their console though the shell is:
+ * no console reads (they wait to be brought forward), no keyboard grab
+ * (SYS_INPUT_OPEN), none of the foreground's other rights. Anyone; not
+ * with PROCESS_SPAWN_FOREGROUND (-EINVAL). */
+#define PROCESS_SPAWN_BACKGROUND      (1u << 8)
+/* Every flag this kernel knows: any other bit is refused (-EINVAL). */
+#define PROCESS_SPAWN_ALL_FLAGS       0x1ffu
 
 /* process_spawn.uid / .gid: run as the caller does. Another account is
  * root's choice only. */

@@ -70,7 +70,7 @@ static int set(uint32_t flags, uint8_t min, uint8_t time, int64_t pid)
 static long take(char *out, size_t max, bool timed)
 {
     return console_mode_read(console_state_of(NULL), out, max, timed,
-                             timer_deadline_ms(1000));
+                             timer_deadline_ms(1000), NULL);
 }
 
 KTEST(console_line_mode_edits_echoes_and_hides_a_password)
@@ -129,7 +129,7 @@ KTEST(console_line_mode_edits_echoes_and_hides_a_password)
     KCHECK_STR_EQ(echo, "");
 
     /* Nothing typed: a timed read gives 0 when its time is up. */
-    KCHECK_EQ(console_mode_read(s, line, sizeof line, true, timer_deadline_ms(20)), 0);
+    KCHECK_EQ(console_mode_read(s, line, sizeof line, true, timer_deadline_ms(20), NULL), 0);
     fresh();
 }
 

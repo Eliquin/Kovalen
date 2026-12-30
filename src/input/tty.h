@@ -42,6 +42,24 @@ long tty_read(char *out, size_t max, bool interruptible);
  * then 0 - nothing was typed in time. */
 long tty_read_until(char *out, size_t max, bool interruptible, uint64_t deadline);
 
+/*
+ * THE READING GATE (K1066). Only the foreground program may read the
+ * console, but the check (process_wait_for_foreground) comes before the
+ * read, and a reader then sleeps here for keys: without a second look it
+ * kept taking keys after the foreground moved on - to sudo's password
+ * prompt, say. So every change of who may read (a hand-over, a
+ * foreground program's end, a parent's end that cuts a reader off) moves
+ * a number on and wakes the readers: tty_gate_changed, called AFTER the
+ * change. A reader takes the number BEFORE its check
+ * (tty_gate_generation) and passes it to tty_read_gated, which gives
+ * back -ESTALE - before taking a single byte - once the number has
+ * moved; the caller checks again (and waits if it is no longer in
+ * front). Interruptible; 0 at `deadline`.
+ */
+void     tty_gate_changed(void);
+uint64_t tty_gate_generation(void);
+long     tty_read_gated(char *out, size_t max, uint64_t deadline, uint64_t gate);
+
 /* One byte (waits; not interruptible). */
 char tty_getc(void);
 
