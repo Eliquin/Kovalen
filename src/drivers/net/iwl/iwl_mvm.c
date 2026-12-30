@@ -214,8 +214,12 @@ static void tx_response(struct iwl *d, const uint8_t *p, size_t n)
     unsigned ssn = le32_get(p + at) & 0xFFF;
     struct iwl_txq *q = d->dataq.used && d->dataq.id == queue ? &d->dataq
                       : d->mgmtq.used && d->mgmtq.id == queue ? &d->mgmtq : NULL;
-    if (q != NULL)
-        iwl_txq_reclaim(q, ssn);
+    if (q != NULL && !iwl_txq_reclaim(q, ssn, timer_uptime_ms())) {
+        char what[96];
+        ksnprintf(what, sizeof what, "a TX response for queue %u names slot %u, outside the "
+                  "frames in flight (%u..%u)", queue, ssn, q->read, q->write);
+        iwl_trans_firmware_fault(d, what);
+    }
 }
 
 /* What a MISSED_BEACONS_NOTIFICATION means (iwl.h). */
@@ -1167,8 +1171,13 @@ static void flush_answer(struct iwl *d)
                           : d->dataq.used && d->dataq.id == queue ? &d->dataq : NULL;
         wifi_trace("iwl: flushed queue %u (TID %u): read %u -> %u", queue, le16_get(e),
                    le16_get(e + 4), after);
-        if (q != NULL)
-            iwl_txq_reclaim(q, after);
+        if (q != NULL && !iwl_txq_reclaim(q, after, timer_uptime_ms())) {
+            char what[96];
+            ksnprintf(what, sizeof what, "a flush of queue %u names slot %u, outside the "
+                      "frames in flight (%u..%u)", queue, after, q->read, q->write);
+            iwl_trans_firmware_fault(d, what);
+            return;
+        }
     }
 }
 
@@ -1432,6 +1441,10 @@ static void op_poll(struct wifi_hw *hw)
         wifi_log(KLOG_WARN, "iwl: radio switch: %s", off ? "off" : "on");
     }
     iwl_rx_poll(d);
+    /* A firmware that stopped serving a TX queue without crashing would
+     * leave op_tx at -EAGAIN for ever: restarted on the next poll. */
+    if (iwl_tx_watchdog(d, timer_uptime_ms()))
+        return;
     iwl_irq_rearm(d);
 }
 

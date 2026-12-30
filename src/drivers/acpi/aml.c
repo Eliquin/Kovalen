@@ -205,10 +205,28 @@ static uint64_t gpe_backoff(uint32_t storms)
     return ms < GPE_BACKOFF_MAX_MS ? ms : GPE_BACKOFF_MAX_MS;
 }
 
+/*
+ * Switching a GPE off and on: AcpiMaskGpe, not AcpiSetGpe (K1054).
+ * AcpiSetGpe(DISABLE) only clears the hardware enable bit; the GPE's
+ * runtime EnableMask stays set, and after its next method ACPICA's
+ * AcpiEvFinishGpe (evgpe.c, on the notify thread) enables it again with
+ * ACPI_GPE_CONDITIONAL_ENABLE - the storm went on, uncounted, because
+ * gpe_switched_off stops the counting. AcpiMaskGpe sets MaskForRun, which
+ * AcpiHwLowSetGpe honours for every later enable until it is unmasked
+ * (Linux's acpi_mask_gpe is the same call). gpe_masked remembers whether
+ * the mask took, so only a GPE masked here is unmasked (ACPICA refuses an
+ * unbalanced unmask). The event thread's only.
+ */
+static bool gpe_masked[256];
+
 static void gpe_off_work(void *context)
 {
     uint32_t gpe = (uint32_t)(uintptr_t)context;
-    AcpiSetGpe(NULL, gpe, ACPI_GPE_DISABLE);
+    ACPI_STATUS masked = AcpiMaskGpe(NULL, gpe, TRUE);
+    gpe_masked[gpe] = ACPI_SUCCESS(masked);
+    if (ACPI_FAILURE(masked))
+        klog_warn("ACPI: GPE 0x%x could not be masked (%s)", gpe,
+                  AcpiFormatException(masked));
     aml_count_error();
     uint32_t storms = ++gpe_storms[gpe];
     uint64_t pause = gpe_backoff(storms);
@@ -238,7 +256,12 @@ uint64_t aml_gpe_poll(uint64_t now)
         gpe_window_count[gpe] = 0;
         gpe_window_start[gpe] = now;
         __atomic_store_n(&gpe_switched_off[gpe], false, __ATOMIC_RELEASE);
-        ACPI_STATUS status = AcpiSetGpe(NULL, gpe, ACPI_GPE_ENABLE);
+        if (!gpe_masked[gpe])
+            continue;               /* the mask never took (logged then) */
+        gpe_masked[gpe] = false;
+        /* Unmasking enables it again only if it is in use and no
+         * dispatch is under way (that dispatch's finish enables it). */
+        ACPI_STATUS status = AcpiMaskGpe(NULL, gpe, FALSE);
         if (ACPI_FAILURE(status))
             klog_warn("ACPI: GPE 0x%x could not be switched on again (%s)", gpe,
                       AcpiFormatException(status));
@@ -276,6 +299,42 @@ void aml_gpe_test_storm(uint32_t gpe, uint32_t events, uint64_t first_backoff_ms
     gpe_backoff_first_ms = first_backoff_ms != 0 ? first_backoff_ms : GPE_BACKOFF_FIRST_MS;
     for (uint32_t i = 0; i < events; i++)
         global_event(ACPI_EVENT_TYPE_GPE, NULL, gpe, NULL);
+}
+
+/* Tests: one GPE event through ACPICA's real dispatch, as AcpiEvDetectGpe
+ * does it once it found the GPE's status and enable bits set (evgpe.c):
+ * under the GPE lock, the global handler (the storm count), then
+ * AcpiEvGpeDispatch (disable, queue the _Lxx/_Exx method, whose finish
+ * enables it again). Only the hardware status read is skipped: a test
+ * machine cannot set a GPE status bit from software. */
+bool aml_gpe_test_dispatch(uint32_t gpe)
+{
+    if (state != AML_RUNNING || gpe >= 256)
+        return false;
+    ACPI_CPU_FLAGS flags = AcpiOsAcquireLock(AcpiGbl_GpeLock);
+    ACPI_GPE_EVENT_INFO *info = AcpiEvGetGpeEventInfo(NULL, gpe);
+    bool ok = info != NULL;
+    if (ok) {
+        if (AcpiGbl_GlobalEventHandler != NULL)
+            AcpiGbl_GlobalEventHandler(ACPI_EVENT_TYPE_GPE, NULL, gpe,
+                                       AcpiGbl_GlobalEventHandlerContext);
+        ok = AcpiEvGpeDispatch(NULL, info, gpe) == ACPI_INTERRUPT_HANDLED;
+    }
+    AcpiOsReleaseLock(AcpiGbl_GpeLock, flags);
+    return ok;
+}
+
+/* Tests: is the GPE's enable bit set in the hardware register, and is it
+ * masked (MaskForRun)? False for both if it does not exist. */
+bool aml_gpe_test_hw(uint32_t gpe, bool *enabled, bool *masked)
+{
+    ACPI_EVENT_STATUS st = 0;
+    *enabled = *masked = false;
+    if (state != AML_RUNNING || ACPI_FAILURE(AcpiGetGpeStatus(NULL, gpe, &st)))
+        return false;
+    *enabled = (st & ACPI_EVENT_FLAG_ENABLE_SET) != 0;
+    *masked = (st & ACPI_EVENT_FLAG_MASKED) != 0;
+    return true;
 }
 
 bool aml_gpe_test_state(uint32_t gpe, uint32_t *storms, uint64_t *back_at)
@@ -398,6 +457,11 @@ static void aml_start(void)
 
     if (!step(AcpiInitializeSubsystem(), "initialising"))
         return;
+    /* ACPICA's own locks exist now, and no AML has run: mark them, so
+     * their "forever" waits are never cut (acpi_os.c, K1053). */
+    if (!step(aml_os_mark_internal_mutexes() ? AE_OK : AE_NOT_EXIST,
+              "finding ACPICA's own locks"))
+        return;
     if (!step(AcpiInitializeTables(NULL, 32, FALSE), "reading the tables"))
         return;
     for (size_t i = 0; i < sizeof osi_features / sizeof osi_features[0]; i++)
@@ -475,6 +539,13 @@ void acpi_aml_summary(struct aml_summary *out)
     out->maps_unmapped = __atomic_load_n(&aml_counters.maps_unmapped, __ATOMIC_RELAXED);
     out->maps_kept = acpi_os_kept_mappings();
     out->memory_refused = aml_os_memory_refused();
+    out->waits_cut = __atomic_load_n(&aml_counters.waits_cut, __ATOMIC_RELAXED);
+    out->internal_waits_long =
+        __atomic_load_n(&aml_counters.internal_waits_long, __ATOMIC_RELAXED);
+    out->ports_emulated = __atomic_load_n(&aml_counters.ports_emulated, __ATOMIC_RELAXED);
+    out->ports_refused = __atomic_load_n(&aml_counters.ports_refused, __ATOMIC_RELAXED);
+    out->ports_nmi_mask_dropped =
+        __atomic_load_n(&aml_counters.ports_nmi_mask_dropped, __ATOMIC_RELAXED);
     strlcpy(out->why, failed_step, sizeof out->why);
     if (state == AML_RUNNING)
         aml_ec_describe(out->ec, sizeof out->ec);

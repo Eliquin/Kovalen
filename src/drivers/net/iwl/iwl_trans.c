@@ -441,14 +441,43 @@ bool iwl_txq_in_flight(const struct iwl_txq *q, unsigned idx)
     return ((idx - q->read) & wrap) < ((q->write - q->read) & wrap);
 }
 
-void iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn)
+/* (iwl.h.) The firmware's ssn is a slot index (mod `slots`); in use are
+ * at most slots - 2, so its distance from `read` is unique, and it must
+ * be at most what is in use - `ssn == write`: all done. */
+bool iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms)
 {
     unsigned mask = q->slots - 1;
-    for (unsigned n = 0; n < IWL_TFD_QUEUE_MAX && q->read != q->write; n++) {
-        if ((q->read & mask) == (ssn & mask))
-            break;
-        q->read = (q->read + 1) & (IWL_TFD_QUEUE_MAX - 1);
+    unsigned distance = ((ssn & mask) - (q->read & mask)) & mask;
+    if (distance > txq_in_use(q))
+        return false;
+    if (distance > 0) {
+        q->read = (q->read + distance) & (IWL_TFD_QUEUE_MAX - 1);
+        q->progress_ms = now_ms;
     }
+    return true;
+}
+
+bool iwl_tx_watchdog(struct iwl *d, uint64_t now_ms)
+{
+    if (d->dead || !d->alive)
+        return false;
+    struct iwl_txq *queues[2] = { &d->mgmtq, &d->dataq };
+    for (unsigned i = 0; i < 2; i++) {
+        struct iwl_txq *q = queues[i];
+        if (!q->used || q->read == q->write || now_ms < q->progress_ms ||
+            now_ms - q->progress_ms < IWL_TX_STALL_MS)
+            continue;
+        /* Linux's iwl_txq_stuck_timer does the same after its wd_timeout
+         * (2.5 s): no TX response, no crash, a queue that never drains. */
+        char what[112];
+        ksnprintf(what, sizeof what, "TX queue %u made no progress for %lu ms with %u frame(s) "
+                  "waiting (the firmware stopped answering)", q->id,
+                  (unsigned long)(now_ms - q->progress_ms), txq_in_use(q));
+        d->tx_stalls++;
+        iwl_trans_firmware_fault(d, what);
+        return true;
+    }
+    return false;
 }
 
 /*
@@ -489,6 +518,8 @@ static int txq_push(struct iwl *d, struct iwl_txq *q, const phys_addr_t *addr,
     iwl_build_tfd(tfd, addr, len, n);
     if (byte_count > 0)
         le16_put((uint8_t *)q->bc.virt + 2 * idx, iwl_bc_entry(byte_count, n));
+    if (q->read == q->write)
+        q->progress_ms = timer_uptime_ms();     /* the oldest waiting frame (K1058) */
     q->write = (q->write + 1) & (IWL_TFD_QUEUE_MAX - 1);
     iwl_write32(d, HBUS_TARG_WRPTR, q->write | (q->id << 16));
     return 0;

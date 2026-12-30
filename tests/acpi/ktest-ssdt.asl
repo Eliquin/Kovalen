@@ -33,7 +33,16 @@
  *               and whether its _TMP fails), MRD4/MWR4 (a dword of
  *               physical memory through a region declared inside the
  *               method: acpi_os.c's kept mappings), LOOP (a While loop
- *               of Arg0 rounds: the interpreter's speed, platform_bench.c)
+ *               of Arg0 rounds: the interpreter's speed, platform_bench.c),
+ *               HOLD (busy for Arg0 ms without leaving the interpreter),
+ *               MUTX with HMTX (hold it Arg0 ms, sleeping) and AMTX
+ *               (Acquire it "forever"): the waits acpi_os.c cuts and the
+ *               ones it never cuts (K1053); GPEC counts \_GPE._L0D;
+ *               PCFR/CMRD (PCI configuration through 0xCF8/0xCFC and the
+ *               CMOS through 0x70/0x71, as firmware does, with a Sleep
+ *               between the index and the data: K1056)
+ *   \_GPE._L0D  a level GPE method (GPE 0x0D, unused by QEMU): the
+ *               storm switch-off through ACPICA's real dispatch (K1054)
  *   \_SB.KCPU   a processor's idle states for src/arch/x86_64/
  *               cpu_power_test.c: _OSC (keeps the capabilities it was
  *               given in OSCC) and a _CST as a Comet Lake laptop's
@@ -56,6 +65,15 @@
  */
 DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
 {
+    /* GPE 0x0D's method (K1054): counts, nothing else. */
+    Scope (\_GPE)
+    {
+        Method (_L0D, 0, NotSerialized)
+        {
+            \_SB.KTST.GPEC++
+        }
+    }
+
     Scope (\_SB)
     {
         Device (KEC0)
@@ -554,6 +572,76 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
                 }
 
                 MVAL = Arg1
+            }
+
+            /* Busy for Arg0 ms (at most 4000, under the loop limit)
+             * with Stall, which - unlike Sleep - never lets go of the
+             * interpreter: firmware polling a dead device (K1053). */
+            Method (HOLD, 1, NotSerialized)
+            {
+                Local0 = Timer
+                While (((Timer - Local0) < (Arg0 * 0x2710)))
+                {
+                    Stall (0x64)
+                }
+            }
+
+            Mutex (MUTX, 0x00)
+            /* Hold MUTX for Arg0 ms, sleeping (Sleep lets go of the
+             * interpreter, not of an AML mutex). */
+            Method (HMTX, 1, NotSerialized)
+            {
+                Acquire (MUTX, 0xFFFF)
+                Sleep (Arg0)
+                Release (MUTX)
+            }
+
+            /* Acquire MUTX "forever": Zero if it was acquired (and is
+             * given back at once), One if the wait was cut. */
+            Method (AMTX, 0, NotSerialized)
+            {
+                If (Acquire (MUTX, 0xFFFF))
+                {
+                    Return (One)
+                }
+
+                Release (MUTX)
+                Return (Zero)
+            }
+
+            Name (GPEC, Zero)           /* how often \_GPE._L0D ran */
+
+            /* PCI configuration dword at CONFIG_ADDRESS Arg0, through
+             * the port pair, as firmware does it - with a Sleep between
+             * the address and the data, where the kernel may use the
+             * pair itself (K1056). */
+            OperationRegion (PCIO, SystemIO, 0x0CF8, 0x08)
+            Field (PCIO, DWordAcc, NoLock, Preserve)
+            {
+                PADR,   32,
+                PDAT,   32
+            }
+
+            Method (PCFR, 1, Serialized)
+            {
+                PADR = Arg0
+                Sleep (0x02)
+                Return (PDAT)
+            }
+
+            /* CMOS register Arg0 (bit 7 may be set) through 0x70/0x71. */
+            OperationRegion (CMIO, SystemIO, 0x70, 0x02)
+            Field (CMIO, ByteAcc, NoLock, Preserve)
+            {
+                CIDX,   8,
+                CDAT,   8
+            }
+
+            Method (CMRD, 1, Serialized)
+            {
+                CIDX = Arg0
+                Sleep (0x02)
+                Return (CDAT)
             }
 
             Method (SPIN, 0, NotSerialized)

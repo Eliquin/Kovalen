@@ -137,6 +137,19 @@ static void cmos_write(uint8_t reg, uint8_t value)
     spin_unlock_irqrestore(&cmos_lock, flags);
 }
 
+/* The same, for the firmware's AML (acpi_os.c emulates its accesses to
+ * ports 0x70/0x71 through these, so an AML index write and its data
+ * access are one step under cmos_lock, K1056). */
+uint8_t rtc_cmos_read(uint8_t reg)
+{
+    return cmos_read(reg);
+}
+
+void rtc_cmos_write(uint8_t reg, uint8_t value)
+{
+    cmos_write(reg, value);
+}
+
 #define STATUS_B_SET 0x80               /* stop updates while we write */
 
 struct raw_clock {

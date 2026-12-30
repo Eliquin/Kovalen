@@ -24,13 +24,17 @@
  *   - the boot option `acpi=noaml` leaves all of this off: tables and
  *     power-off as before;
  *   - an AML error is logged and counted, never a panic;
- *   - a While loop stops after AML_LOOP_LIMIT_S seconds, a wait that
- *     would last forever after AML_FOREVER_LIMIT_MS, Sleep at 2 s and
- *     Stall at 255 us (ACPICA's own limits), an EC step after 500 ms;
+ *   - a While loop stops after AML_LOOP_LIMIT_S seconds, a wait AML asks
+ *     to last forever after AML_FOREVER_LIMIT_MS (ACPICA's own locks are
+ *     never cut: that would let two threads into the interpreter), Sleep
+ *     at 2 s and Stall at 255 us (ACPICA's own limits), an EC step after 500 ms;
  *   - a GPE that fires more than 500 times a second is switched off, and
  *     switched on again later, later each time it storms again;
  *   - AML never reaches RAM the kernel hands out, the kernel or the screen:
  *     a SystemMemory region (or a register block) there is refused;
+ *   - AML's accesses to the port pairs the kernel shares (PCI
+ *     configuration at 0xCF8/0xCFC, the CMOS at 0x70/0x71) are emulated,
+ *     each data access done whole under the kernel's own lock (K1056);
  *   - no sleep method is run (_PTS, _WAK, S1-S4: Kovalen never sleeps);
  *     fans and thermal trip points are never written by Kovalen;
  *   - the kernel never touches an EC offset itself: only AML does.
@@ -69,6 +73,13 @@ struct aml_summary {
     uint64_t maps_unmapped;     /* mappings unmapped (each a TLB shootdown)   */
     uint64_t maps_kept;         /* kept for reuse now                         */
     uint64_t memory_refused;    /* AML ranges refused: the kernel's memory    */
+    uint64_t waits_cut;         /* "forever" waits AML asked for, cut at 30 s */
+    uint64_t internal_waits_long; /* waits on ACPICA's own locks past 30 s
+                                   * (never cut; K1053)                       */
+    uint64_t ports_emulated;    /* AML's PCI-config/CMOS port pair accesses,
+                                 * done whole under the kernel's locks (K1056) */
+    uint64_t ports_refused;     /* ...ones the pair could not have meant      */
+    uint64_t ports_nmi_mask_dropped; /* CMOS indexes with the NMI-mask bit    */
 };
 void acpi_aml_summary(struct aml_summary *out);
 bool acpi_aml_running(void);

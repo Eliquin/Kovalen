@@ -470,6 +470,37 @@ KTEST(iommu_devices_are_where_they_should_be)
     KCHECK(s.mapped_pages > 0);
 }
 
+/* K1055: only the display the screen is drawn through (pci.c's picture
+ * device) keeps pass-through; any other display function - the IOMMU
+ * run's secondary-vga (tests/run-tests.sh), as the Legion's driverless
+ * NVIDIA GPU - follows the rule for every device without a driver:
+ * blocked. Before K1055 every class-0x03 device kept all of memory. */
+KTEST(iommu_only_the_screens_display_keeps_passthrough)
+{
+    if (!iommu_active())
+        return;
+    const struct pci_device *picture = pci_picture_device();
+    KCHECK(picture != NULL);                    /* QEMU's VGA holds the framebuffer */
+    if (picture == NULL)
+        return;
+    KCHECK(iommu_device_state(picture) == IOMMU_DEVICE_PASSTHROUGH ||
+           iommu_device_state(picture) == IOMMU_DEVICE_UNTRANSLATED);
+    size_t others = 0;
+    for (size_t i = 0; i < pci_device_count(); i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d->class_code != 0x03 || d == picture)
+            continue;
+        others++;
+        KCHECK_EQ(iommu_device_state(d), IOMMU_DEVICE_BLOCKED);
+        /* And nothing lets it back into all of memory by the test door. */
+        KCHECK_EQ(iommu_test_passthrough(d), 0);
+        KCHECK_EQ(iommu_device_state(d), IOMMU_DEVICE_PASSTHROUGH);
+        KCHECK_EQ(iommu_lockdown(), 0);
+        KCHECK_EQ(iommu_device_state(d), IOMMU_DEVICE_BLOCKED);
+    }
+    KCHECK(others >= 1);                        /* the run's secondary-vga */
+}
+
 /* ---- the edu device: a DMA engine with no driver ---------------------------------- */
 
 #define EDU_VENDOR      0x1234

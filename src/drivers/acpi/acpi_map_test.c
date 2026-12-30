@@ -25,6 +25,7 @@
  */
 #include "test/ktest.h"
 #include "drivers/acpi/aml_internal.h"
+#include "drivers/acpi/aml.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/tlb_stats.h"
 #include "boot/boot_info.h"
@@ -417,6 +418,67 @@ KTEST(acpi_gpe_storm_switches_off_then_on_with_backoff)
         return;
     gpe_storm_checks(ktest_ctx, 0xFE);
     aml_gpe_test_storm(0xFE, 0, 0);             /* the default pause again */
+}
+
+/*
+ * K1054: a storm's switch-off holds through ACPICA's own re-enable. GPE
+ * 0x0D has a level method in the test SSDT (\_GPE._L0D, counting
+ * KTST.GPEC) and is enabled at boot. 500 events are counted first, then
+ * one more goes through ACPICA's real dispatch (aml_gpe_test_dispatch:
+ * the global handler - event 501, the storm - then AcpiEvGpeDispatch,
+ * which queues _L0D behind the switch-off on the events thread). When the
+ * method has run, ACPICA's finish step (notify thread) enables the GPE
+ * "conditionally": before K1054 the switch-off was AcpiSetGpe(DISABLE),
+ * whose EnableMask stayed set, so the GPE was enabled again here and the
+ * storm went on uncounted. Now it is masked: the enable bit stays clear
+ * until the pause is over, then it is unmasked and enabled again.
+ */
+KTEST(acpi_gpe_storm_switch_off_survives_the_methods_re_enable)
+{
+    if (!aml_running())
+        return;
+    const uint32_t gpe = 0x0D;
+    bool enabled = false, masked = false;
+    KCHECK(aml_gpe_test_hw(gpe, &enabled, &masked));
+    KCHECK(enabled);                            /* it has a method: on at boot */
+    KCHECK(!masked);
+    uint64_t runs0 = 0;
+    struct aml_result r;
+    KCHECK_EQ(acpi_aml_evaluate("\\_SB.KTST.GPEC", NULL, 0, &r), 0);
+    runs0 = r.value.integer;
+
+    aml_gpe_test_storm(gpe, 500, 1500);         /* not yet a storm */
+    KCHECK(!aml_gpe_test_state(gpe, &(uint32_t){0}, &(uint64_t){0}));
+    KCHECK(aml_gpe_test_dispatch(gpe));         /* event 501: the storm */
+
+    /* The method runs; then the finish step on the notify thread. */
+    uint64_t deadline = timer_uptime_ms() + 3000;
+    uint64_t runs = runs0;
+    while (runs == runs0 && timer_uptime_ms() < deadline) {
+        thread_sleep_ms(5);
+        if (acpi_aml_evaluate("\\_SB.KTST.GPEC", NULL, 0, &r) == 0)
+            runs = r.value.integer;
+    }
+    KCHECK_EQ(runs, runs0 + 1);
+    AcpiOsWaitEventsComplete();                 /* both queues done */
+    uint32_t storms = 0;
+    uint64_t back_at = 0;
+    KCHECK(aml_gpe_test_state(gpe, &storms, &back_at));
+    KCHECK(back_at != 0);
+    KCHECK(aml_gpe_test_hw(gpe, &enabled, &masked));
+    KCHECK(!enabled);                           /* the re-enable did not undo it */
+    KCHECK(masked);
+
+    /* After the pause (1.5 s, longer if a repeat of this test stormed it
+     * before) the events thread unmasks and enables it. */
+    deadline = back_at + 3000;
+    while (aml_gpe_test_state(gpe, &storms, &back_at) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(10);
+    KCHECK(!aml_gpe_test_state(gpe, &storms, &back_at));
+    KCHECK(aml_gpe_test_hw(gpe, &enabled, &masked));
+    KCHECK(enabled);
+    KCHECK(!masked);
+    aml_gpe_test_storm(gpe, 0, 0);              /* the default pause again */
 }
 
 /* G6: the EC event poll backs off while the GPE does its work. (pure) */

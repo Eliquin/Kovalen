@@ -14,9 +14,12 @@
  */
 #include "test/ktest.h"
 #include "drivers/acpi/aml.h"
+#include "drivers/acpi/aml_internal.h"
 #include "drivers/acpi/battery.h"
 #include "drivers/acpi/ec_sim.h"
 #include "drivers/acpi.h"
+#include "drivers/pci.h"
+#include "drivers/rtc.h"
 #include "boot/boot_info.h"
 #include "sched/thread.h"
 #include "sync/spinlock.h"
@@ -495,6 +498,202 @@ KTEST(aml_endless_loop_is_stopped_by_the_limit)
     uint64_t v;
     KCHECK_EQ(eval_integer("\\_SB.KBAT._STA", &v), 0);
     KCHECK_EQ(v, 0x1F);
+}
+
+/*
+ * K1053: which "forever" waits are cut. A thread runs firmware AML that
+ * keeps the interpreter (KTST.HOLD: Stall in a loop) for 1.5 s, past a
+ * forever limit shortened to 300 ms. A second evaluation must WAIT for
+ * the interpreter, however long - before K1053 its wait was cut at the
+ * limit and ACPICA ran it inside the interpreter beside the first
+ * (AcpiExEnterInterpreter ignores the failure): two threads in the
+ * namespace. The long wait is counted and logged, never given up. An
+ * Acquire (Mutex, 0xFFFF) the AML asks for itself is still cut.
+ */
+struct aml_bg_eval {
+    const char *path;
+    uint64_t arg;
+    volatile bool started;
+    int result;
+};
+
+static int aml_bg_eval_main(void *argument)
+{
+    struct aml_bg_eval *job = argument;
+    struct aml_result r;
+    __atomic_store_n(&job->started, true, __ATOMIC_RELEASE);
+    job->result = acpi_aml_evaluate(job->path, &job->arg, 1, &r);
+    return 0;
+}
+
+/* Start `path`(arg) on its own thread and give it 100 ms to get into the
+ * interpreter (it busy-waits or sleeps there far longer). */
+static struct thread *aml_bg_start(struct aml_bg_eval *job)
+{
+    struct thread *t = thread_create("aml hold", aml_bg_eval_main, job);
+    if (t == NULL)
+        return NULL;
+    uint64_t deadline = timer_uptime_ms() + 2000;
+    while (!__atomic_load_n(&job->started, __ATOMIC_ACQUIRE) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(1);
+    thread_sleep_ms(100);
+    return t;
+}
+
+KTEST(aml_interpreter_lock_wait_is_never_cut)
+{
+    if (aml_off_by_option())
+        return;
+    struct aml_summary before, after;
+    acpi_aml_summary(&before);
+    aml_os_test_forever_limit(300);
+    struct aml_bg_eval job = { .path = "\\_SB.KTST.HOLD", .arg = 1500 };
+    struct thread *t = aml_bg_start(&job);
+    uint64_t start = timer_uptime_ms();
+    uint64_t v = 0;
+    int result = eval_integer("\\_SB.KBAT._STA", &v);
+    uint64_t took = timer_uptime_ms() - start;
+    if (t != NULL)
+        thread_join(t);
+    aml_os_test_forever_limit(0);
+    acpi_aml_summary(&after);
+    KCHECK(t != NULL);
+    KCHECK_EQ(job.result, 0);
+    KCHECK_EQ(result, 0);
+    KCHECK_EQ(v, 0x1F);
+    /* It waited for HOLD to end (~1.4 s more), not the 300 ms limit. */
+    KCHECK(took >= 1000);
+    KCHECK_EQ(after.waits_cut, before.waits_cut);
+    KCHECK(after.internal_waits_long > before.internal_waits_long);
+}
+
+KTEST(aml_acquire_forever_is_still_cut)
+{
+    if (aml_off_by_option())
+        return;
+    struct aml_summary before, after;
+    acpi_aml_summary(&before);
+    aml_os_test_forever_limit(300);
+    struct aml_bg_eval job = { .path = "\\_SB.KTST.HMTX", .arg = 1500 };
+    struct thread *t = aml_bg_start(&job);
+    uint64_t start = timer_uptime_ms();
+    struct aml_result r;
+    int result = acpi_aml_evaluate("\\_SB.KTST.AMTX", NULL, 0, &r);
+    uint64_t took = timer_uptime_ms() - start;
+    if (t != NULL)
+        thread_join(t);
+    aml_os_test_forever_limit(0);
+    acpi_aml_summary(&after);
+    KCHECK(t != NULL);
+    KCHECK_EQ(job.result, 0);
+    KCHECK_EQ(result, 0);
+    KCHECK_EQ(r.value.type, AML_INTEGER);
+    KCHECK_EQ(r.value.integer, 1);              /* the Acquire timed out */
+    KCHECK(took >= 250 && took < 1200);
+    KCHECK(after.waits_cut > before.waits_cut);
+    /* Free again: the same Acquire now succeeds. */
+    KCHECK_EQ(acpi_aml_evaluate("\\_SB.KTST.AMTX", NULL, 0, &r), 0);
+    KCHECK_EQ(r.value.integer, 0);
+}
+
+/*
+ * K1056: AML's use of the port pairs the kernel shares. KTST.PCFR writes
+ * CONFIG_ADDRESS (0xCF8), sleeps 2 ms, reads CONFIG_DATA (0xCFC); KTST.CMRD
+ * does the same with the CMOS (0x70, 0x71). Meanwhile another thread uses
+ * the pair through the kernel (pci_read32 of another device; the CMOS's
+ * status A). Before K1056 the kernel's selector write landed between the
+ * AML's two accesses and the AML read the other device's id, or status A
+ * - now the AML's selector is a shadow and its data access is done whole
+ * under the kernel's lock, so every answer is the one it asked for.
+ */
+struct port_hammer {
+    const struct pci_device *dev;       /* NULL: hammer the CMOS instead */
+    volatile bool stop;
+    uint64_t rounds;
+};
+
+static int port_hammer_main(void *argument)
+{
+    struct port_hammer *h = argument;
+    while (!__atomic_load_n(&h->stop, __ATOMIC_ACQUIRE)) {
+        if (h->dev != NULL)
+            (void)pci_read32(h->dev, 0);
+        else
+            (void)rtc_cmos_read(0x0A);
+        h->rounds++;
+        if (h->rounds % 64 == 0)
+            thread_yield();
+    }
+    return 0;
+}
+
+KTEST(aml_shared_port_pairs_are_atomic_against_the_kernel)
+{
+    if (aml_off_by_option())
+        return;
+    const struct pci_device *host = NULL, *other = NULL;
+    for (size_t i = 0; i < pci_device_count(); i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d->bus == 0 && d->slot == 0 && d->function == 0)
+            host = d;
+    }
+    KCHECK(host != NULL);
+    if (host == NULL)
+        return;
+    uint32_t host_id = pci_read32(host, 0);
+    for (size_t i = 0; i < pci_device_count() && other == NULL; i++)
+        if (pci_read32(pci_device_at(i), 0) != host_id)
+            other = pci_device_at(i);
+    KCHECK(other != NULL);
+    if (other == NULL)
+        return;
+    struct aml_summary before, after;
+    acpi_aml_summary(&before);
+
+    /* PCI configuration: 0:0.0 offset 0 (vendor and device id). */
+    struct port_hammer h = { .dev = other };
+    struct thread *t = thread_create("pci hammer", port_hammer_main, &h);
+    KCHECK(t != NULL);
+    unsigned wrong = 0, rounds = 0;
+    for (; rounds < 40; rounds++) {
+        uint64_t address = 0x80000000u;             /* bus 0, device 0, function 0, reg 0 */
+        struct aml_result r;
+        if (acpi_aml_evaluate("\\_SB.KTST.PCFR", &address, 1, &r) != 0 ||
+            r.value.type != AML_INTEGER || r.value.integer != host_id)
+            wrong++;
+    }
+    __atomic_store_n(&h.stop, true, __ATOMIC_RELEASE);
+    if (t != NULL)
+        thread_join(t);
+    KCHECK_EQ(wrong, 0);
+    KCHECK(h.rounds > 0);
+
+    /* CMOS: status B (0x0B) while the kernel reads status A (0x0A) - and
+     * once with bit 7 (the NMI mask) set, which is never written. */
+    uint8_t status_b = rtc_cmos_read(0x0B);
+    KCHECK(status_b != rtc_cmos_read(0x0A));    /* so a mix-up shows */
+    struct port_hammer c = { .dev = NULL };
+    t = thread_create("cmos hammer", port_hammer_main, &c);
+    KCHECK(t != NULL);
+    wrong = 0;
+    for (rounds = 0; rounds < 40; rounds++) {
+        uint64_t index = rounds == 0 ? 0x8B : 0x0B;
+        struct aml_result r;
+        if (acpi_aml_evaluate("\\_SB.KTST.CMRD", &index, 1, &r) != 0 ||
+            r.value.type != AML_INTEGER || r.value.integer != status_b)
+            wrong++;
+    }
+    __atomic_store_n(&c.stop, true, __ATOMIC_RELEASE);
+    if (t != NULL)
+        thread_join(t);
+    KCHECK_EQ(wrong, 0);
+    KCHECK(c.rounds > 0);
+
+    acpi_aml_summary(&after);
+    /* Each PCFR: one address write, one data read; each CMRD likewise. */
+    KCHECK(after.ports_emulated >= before.ports_emulated + 160);
+    KCHECK_EQ(after.ports_refused, before.ports_refused);
+    KCHECK(after.ports_nmi_mask_dropped >= before.ports_nmi_mask_dropped + 1);
 }
 
 struct tree_seen {

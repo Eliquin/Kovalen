@@ -80,6 +80,11 @@ static void summary(void)
     out("  Notifications: %lu ('acpi events')\n", s.notifies);
     out("  Memory mappings: %lu made, %lu reused, %lu unmapped; %lu kept for reuse\n",
             s.maps_made, s.maps_reused, s.maps_unmapped, s.maps_kept);
+    out("  Waits: %lu cut (AML asked for forever), %lu long on ACPICA's own locks\n",
+            s.waits_cut, s.internal_waits_long);
+    out("  Shared ports (PCI configuration, CMOS): %lu AML accesses emulated, %lu refused, "
+        "%lu NMI-mask bits dropped\n", s.ports_emulated, s.ports_refused,
+        s.ports_nmi_mask_dropped);
     out("  Embedded controller: %s; %lu timeouts\n", s.ec[0] ? s.ec : "none",
             acpi_ec_timeouts());
 }
