@@ -123,6 +123,8 @@ struct kui_app {
     uint32_t dock_serial;
     int32_t  size_w, size_h;
     uint32_t size_serial;
+    /* 1.13: kui_begin_move, as last asked (K786) */
+    uint32_t move_window, move_serial;
     /* 1.9: the Magnifier's lens, as last asked, with its serial */
     uint32_t magnifier_msg;
     bool     mag_on;
@@ -963,6 +965,32 @@ size_t kui_app_keys_take(kui_app *app, struct kui_key_sent *out, size_t max)
     return n;
 }
 
+static struct window *window_of(const kui_app *app, uint32_t id);
+
+int kui_begin_move(kui_app *app, uint32_t window)
+{
+    if (app == NULL || (window != 0 && window_of(app, window) == NULL))
+        return -EINVAL;
+    /* Only during the person's own left button on an element of that
+     * window: what the desktop needs anyway, said here plainly. */
+    const struct kui_msg *m = app->current;
+    if (m == NULL || m->source != KUI_SOURCE_PERSON || m->button != 1 || m->window != window ||
+        (m->what != KUI_WHAT_DOWN && m->what != KUI_WHAT_DRAG))
+        return -EPERM;
+    app->move_window = window;
+    app->move_serial++;
+    if (app->move_serial == 0)
+        app->move_serial = 1;
+    return 0;
+}
+
+uint32_t kui_app_move_asked(const kui_app *app, uint32_t *window)
+{
+    if (window != NULL)
+        *window = app != NULL ? app->move_window : 0;
+    return app != NULL ? app->move_serial : 0;
+}
+
 int kui_dock(kui_app *app, int32_t height_points)
 {
     if (app == NULL || height_points < 0 || height_points > KUI_DOCK_MAX_POINTS)
@@ -1035,6 +1063,18 @@ int kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t z
     app->mag_zoom = zoom_pct;
     app->mag_serial++;
     return 0;
+}
+
+void kui__app_magnify_now(kui_app *app, int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    if (app == NULL || app->mag_serial == 0 || !app->mag_on || width < KUI_MAG_WIDTH_MIN ||
+        width > KUI_MAG_WIDTH_MAX || height < KUI_MAG_HEIGHT_MIN ||
+        height > KUI_MAG_HEIGHT_MAX || zoom_pct < KUI_MAG_ZOOM_MIN ||
+        zoom_pct > KUI_MAG_ZOOM_MAX)
+        return;
+    app->mag_w = width;
+    app->mag_h = height;
+    app->mag_zoom = zoom_pct;
 }
 
 uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int32_t *height,

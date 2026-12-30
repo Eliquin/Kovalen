@@ -13,6 +13,9 @@
  *               after the delay at the rate
  *   window      dock and float ask the desktop; the number pad grows the
  *               window; settings kept and read back
+ *   move/size   K786: the grip and the gaps hand a drag to the desktop
+ *               (kui_begin_move), keys never do, agents can't; the docked
+ *               edge sizes the dock within its limits, kept
  *   agents      an agent's press on a key is refused and sends nothing
  *   pictures    golden images: normal, Shift held, Caps Lock, docked,
  *               high contrast, light, 150% (golden.h; --golden-out)
@@ -124,8 +127,11 @@ static void read_meaning(kui_app *app)
             }
             r = (struct vk_rect){ (int32_t)v[0], (int32_t)v[1], (int32_t)v[2], (int32_t)v[3] };
         }
-        if (strncmp(p, "custom id=", 10) == 0 && custom_count < (int)(sizeof customs /
-                                                                     sizeof customs[0])) {
+        /* the grip, the gaps and the docked edge (K786) are not keys */
+        bool holder = strstr(p, "name=\"Move the keyboard\"") != NULL ||
+                      strstr(p, "name=\"Keyboard height") != NULL;
+        if (!holder && strncmp(p, "custom id=", 10) == 0 &&
+            custom_count < (int)(sizeof customs / sizeof customs[0])) {
             kui_id id = 0;
             for (const char *h = p + 10; *h != ' ' && *h != '\0'; h++)
                 id = id * 16 + (uint64_t)(*h <= '9' ? *h - '0' : *h - 'a' + 10);
@@ -620,15 +626,177 @@ static void test_window(void)
     (void)dir_delete(root);
 }
 
+/* Where the first element whose name starts with `name` is (its at=). */
+static struct vk_rect rect_named(kui_app *app, const char *name)
+{
+    char want[96];
+    snprintf(want, sizeof want, "name=\"%s", name);
+    kui_meaning(kui_app_ui(app), meaning, sizeof meaning);
+    char *line = strstr(meaning, want);
+    if (line == NULL)
+        return (struct vk_rect){ -100, -100, 0, 0 };
+    while (line > meaning && line[-1] != '\n')
+        line--;
+    char *at = strstr(line, " at="), *end = strchr(line, '\n');
+    if (at == NULL || (end != NULL && at > end))
+        return (struct vk_rect){ -100, -100, 0, 0 };
+    int v[4] = { 0, 0, 0, 0 };
+    char *q = at + 4;
+    for (int i = 0; i < 4; i++) {
+        bool neg = *q == '-';
+        if (neg)
+            q++;
+        while (*q >= '0' && *q <= '9')
+            v[i] = v[i] * 10 + (*q++ - '0');
+        if (neg)
+            v[i] = -v[i];
+        if (*q == ',')
+            q++;
+    }
+    return (struct vk_rect){ v[0], v[1], v[2], v[3] };
+}
+
+/* K786: the floating keyboard moves by its grip and its gaps (a drag
+ * handed to the desktop, once per press; a press on a key types and
+ * moves nothing; an agent can't); the docked one's edge sizes it within
+ * the limits, and the height is kept. */
+static void test_move_and_size(void)
+{
+    kui_app *app = make(false, false);
+    if (app == NULL)
+        return;
+    told(app, WM_KEYS_ON, "Notepad", "", 0, 0);
+    kui_app_frame(app, 864, 356);
+    struct vk_rect grip = rect_named(app, "Move the keyboard");
+    CHECK(grip.w == VK_GRIP_PT && grip.h > 10 && grip.x < 40,
+          "the grip at the strip's left: %d,%d %dx%d", grip.x, grip.y, grip.w, grip.h);
+    CHECK(kui_app_move_asked(app, NULL) == 0, "no move yet");
+    int32_t gx = grip.x + grip.w / 2, gy = grip.y + grip.h / 2;
+    pointer(app, KUI_EV_POINTER_MOVE, gx, gy);
+    pointer(app, KUI_EV_POINTER_DOWN, gx, gy);
+    CHECK(kui_app_move_asked(app, NULL) == 0, "a press alone moves nothing");
+    pointer(app, KUI_EV_POINTER_MOVE, gx + 12, gy + 5);
+    pointer(app, KUI_EV_POINTER_MOVE, gx + 30, gy + 9);
+    uint32_t window = 9;
+    CHECK(kui_app_move_asked(app, &window) == 1 && window == 0 && st.moving,
+          "a drag of the grip: the desktop asked once to move the window");
+    pointer(app, KUI_EV_POINTER_UP, gx + 30, gy + 9);
+    CHECK(!st.moving, "let go");
+    take(app);
+    CHECK(taken_count == 0, "nothing typed");
+    /* a gap between the keys moves it too */
+    kui_app_frame(app, 864, 356);
+    kui_meaning(kui_app_ui(app), meaning, sizeof meaning);
+    int gaps = 0;
+    for (const char *at = meaning; (at = strstr(at, "name=\"Move the keyboard\"")) != NULL; at++)
+        gaps++;
+    CHECK(gaps >= 2, "the grip and the gaps can hold it: %d", gaps);
+    /* a key pressed and dragged types; it never moves the window */
+    struct vk_rect k = key_rect(KEY_G);
+    clock_ms += 600;
+    pointer(app, KUI_EV_POINTER_MOVE, k.x + k.w / 2, k.y + k.h / 2);
+    pointer(app, KUI_EV_POINTER_DOWN, k.x + k.w / 2, k.y + k.h / 2);
+    pointer(app, KUI_EV_POINTER_MOVE, k.x + k.w / 2 + 40, k.y + k.h / 2 + 20);
+    pointer(app, KUI_EV_POINTER_UP, k.x + k.w / 2 + 40, k.y + k.h / 2 + 20);
+    CHECK(kui_app_move_asked(app, NULL) == 1, "a key's drag moves nothing");
+    /* an agent's message on the grip: nothing */
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_GRIP, .source = KUI_SOURCE_AGENT,
+                         .agent = 4, .what = KUI_WHAT_DRAG, .button = 1 };
+    CHECK(kui_app_deliver(app, &m), "delivered");
+    CHECK(kui_app_move_asked(app, NULL) == 1 && !st.moving, "an agent can't move it");
+    kui_app_destroy(app);
+
+    /* the docked edge, at 100% on a 1080-pixel screen (410 points) */
+    CHECK(vk_dock_drag(410, 5, -25, 100) == 420 && vk_dock_drag(410, 5, 35, 100) == 380 &&
+          vk_dock_drag(410, 5, 900, 100) == VK_DOCK_MIN_PX &&
+          vk_dock_drag(300, 5, -900, 200) == VK_DOCK_MAX_PX / 2,
+          "the edge follows the pointer within the limits: %d %d %d %d",
+          (int)vk_dock_drag(410, 5, -25, 100), (int)vk_dock_drag(410, 5, 35, 100),
+          (int)vk_dock_drag(410, 5, 900, 100), (int)vk_dock_drag(300, 5, -900, 200));
+    const char *root = "/tmp/vkeyboard-selftest-dock";
+    (void)dir_create(root);
+    struct settings *prefs = settings_open_in(root, "vkeyboard");
+    CHECK(prefs != NULL, "settings opened in %s", root);
+    if (prefs == NULL)
+        return;
+    vk_app_init(&st, prefs, true);
+    st.docked = true;
+    vk_app_read_layout(&st, "us");
+    vk_app_rebuild(&st);
+    struct kui_app_def def = { .size = sizeof def, .state = &st, .view = vk_view,
+                               .update = vk_update, .user = &st, .setup = vk_setup,
+                               .close_msg = MSG_CLOSE };
+    app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "the docked app was made");
+    if (app != NULL) {
+        told(app, WM_KEYS_ON, "Notepad", "", 0, 0);
+        uint32_t serial = 0;
+        int32_t first = kui_app_dock(app, &serial);
+        CHECK(first == vk_dock_points(1080, 100), "docked at the screen's share: %d", first);
+        kui_app_frame(app, 1920, first);
+        CHECK(rect_named(app, "Move the keyboard").w == 0, "no grip while docked");
+        struct vk_rect edge = rect_named(app, "Keyboard height");
+        CHECK(edge.y == 0 && edge.w == 1920 && edge.h == VK_EDGE_PT,
+              "the edge along the top: %d,%d %dx%d", edge.x, edge.y, edge.w, edge.h);
+        int32_t ex = 960, ey = edge.h / 2;
+        pointer(app, KUI_EV_POINTER_MOVE, ex, ey);
+        pointer(app, KUI_EV_POINTER_DOWN, ex, ey);
+        pointer(app, KUI_EV_POINTER_MOVE, ex, ey + 60);     /* down: shorter */
+        CHECK(kui_app_dock(app, NULL) == first - 60, "60 points shorter: %d",
+              (int)kui_app_dock(app, NULL));
+        kui_app_frame(app, 1920, first - 60);               /* the desktop did it */
+        pointer(app, KUI_EV_POINTER_MOVE, ex, ey + 10);     /* 10 more */
+        CHECK(kui_app_dock(app, NULL) == first - 70, "follows on: %d",
+              (int)kui_app_dock(app, NULL));
+        pointer(app, KUI_EV_POINTER_MOVE, ex, ey + 2000);   /* far: the least */
+        CHECK(kui_app_dock(app, NULL) == VK_DOCK_MIN_PX, "never below the least: %d",
+              (int)kui_app_dock(app, NULL));
+        pointer(app, KUI_EV_POINTER_UP, ex, ey + 2000);
+        CHECK(!st.sizing && st.dock_kept_px == VK_DOCK_MIN_PX &&
+              settings_get_int(prefs, "board", "dock_height", 0) == VK_DOCK_MIN_PX,
+              "let go: the height kept (%d)", (int)st.dock_kept_px);
+        /* an agent's drag on the edge: nothing */
+        uint32_t before = 0;
+        kui_app_dock(app, &before);
+        struct kui_msg am = { .size = sizeof am, .msg = MSG_DOCK_EDGE,
+                              .source = KUI_SOURCE_AGENT, .agent = 4, .what = KUI_WHAT_DOWN,
+                              .button = 1 };
+        CHECK(kui_app_deliver(app, &am), "delivered");
+        am.what = KUI_WHAT_DRAG;
+        am.y = -300;
+        CHECK(kui_app_deliver(app, &am), "delivered");
+        kui_app_dock(app, &serial);
+        CHECK(serial == before && !st.sizing, "an agent can't size it");
+        kui_app_destroy(app);
+    }
+    settings_close(prefs);
+    /* opened again: docked at the kept height */
+    prefs = settings_open_in(root, "vkeyboard");
+    vk_app_init(&st, prefs, true);
+    CHECK(st.dock_kept_px == VK_DOCK_MIN_PX &&
+          vk_dock_height(&st, 1080, 100) == VK_DOCK_MIN_PX &&
+          vk_dock_height(&st, 1080, 200) == VK_DOCK_MIN_PX / 2,
+          "the kept height comes back: %d", (int)vk_dock_height(&st, 1080, 100));
+    settings_set_int(prefs, "board", "dock_height", 5000);
+    vk_app_init(&st, prefs, true);
+    CHECK(st.dock_kept_px == 0 && vk_dock_height(&st, 1080, 100) == vk_dock_points(1080, 100),
+          "a hand-edited height out of range is not taken");
+    settings_close(prefs);
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/vkeyboard.conf", root);
+    (void)file_delete(path);
+    (void)dir_delete(root);
+}
+
 /* ---------------------------------------------------------- pictures -- */
 
-#define GOLDEN_VK_NORMAL     0x128de691a2756cd3ull
-#define GOLDEN_VK_SHIFT      0xbaefebcc14cd3121ull
-#define GOLDEN_VK_CAPS       0x5a57e47536431d71ull
-#define GOLDEN_VK_DOCKED     0x16341d40235344ffull
-#define GOLDEN_VK_CONTRAST   0x803b02ef41872814ull
-#define GOLDEN_VK_LIGHT      0x618f1b20ffe21406ull
-#define GOLDEN_VK_SCALED     0x38b97c1133074e9cull
+#define GOLDEN_VK_NORMAL     0x943428df20a909f3ull
+#define GOLDEN_VK_SHIFT      0xfa425a2d3487b641ull
+#define GOLDEN_VK_CAPS       0x56bc1c3a88125791ull
+#define GOLDEN_VK_DOCKED     0x0eaef6501c1d8e52ull
+#define GOLDEN_VK_CONTRAST   0x776d0874e804c134ull
+#define GOLDEN_VK_LIGHT      0x520152343952b946ull
+#define GOLDEN_VK_SCALED     0x68f8a4bcb69e7c6cull
 
 enum shown { SHOW_NORMAL, SHOW_SHIFT, SHOW_CAPS };
 
@@ -704,6 +872,7 @@ int vk_selftest(void)
     test_timing();
     test_hover_needs_the_person();
     test_window();
+    test_move_and_size();
     test_pictures();
     if (failures > 0) {
         printf("vkeyboard selftest: %d of %d checks FAILED\n", failures, checks);

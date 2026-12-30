@@ -30,6 +30,8 @@ enum {
     MSG_SIZE,               /* the keys' room changed (KUI_WHAT_SIZE)        */
     MSG_STATUS,             /* the status line (a name and a tooltip only)   */
     MSG_DWELL_AGAIN,        /* "Hover to type?": the person turns it back on */
+    MSG_GRIP,               /* the grip and the gaps: a drag moves the window (K786) */
+    MSG_DOCK_EDGE,          /* the docked keyboard's top edge: a drag sizes it (K786) */
     MSG_KEY_BASE = 1000,    /* key i of the board: MSG_KEY_BASE + i          */
 };
 
@@ -51,6 +53,10 @@ enum {
 #define VK_DOCK_SHARE        38
 #define VK_DOCK_MIN_PX       240
 #define VK_DOCK_MAX_PX       420
+/* The docked keyboard's top edge, held to change its height (K786), and
+ * the floating one's grip at the strip's left (points). */
+#define VK_EDGE_PT           10
+#define VK_GRIP_PT           18
 
 /* What a key looks like now (paint.c draws it from this). */
 #define VKF_HELD    (1u << 0)       /* a latched modifier (or Fn)             */
@@ -83,6 +89,8 @@ struct vk_app {
     uint32_t dwell_ms;
     bool dwell_offer;               /* it was on last time: offered, not on   */
     int32_t float_w, float_h;       /* the floating window, points (0: default) */
+    int32_t dock_kept_px;           /* the docked height chosen by its edge,
+                                       pixels (0: the screen's share)       */
     /* the keys */
     struct vk_board board;
     struct vk_engine engine;
@@ -108,6 +116,12 @@ struct vk_app {
     bool options;                   /* the options page instead of the keys   */
     int32_t room_w, room_h;         /* the keys' room, points (KUI_TELL_SIZE) */
     uint32_t send_failures;         /* kui_key_send refused (queue full)     */
+    bool moving;                    /* a drag of the grip or a gap was handed
+                                       to the desktop (kui_begin_move)      */
+    bool sizing;                    /* the docked edge is held             */
+    int32_t size_grab_y;            /* ... where in it, points             */
+    int32_t dock_asked_pt;          /* the docked height last asked, points */
+    struct kui_painter grip_painter, edge_painter;  /* paint.c             */
     uint64_t version;               /* bumped when the keys' look changed     */
     char status_name[192];
     struct kui_painter status_painter;  /* the status line (paint.c)          */
@@ -127,12 +141,25 @@ void vk_save(struct vk_app *a);
 void vk_float_size(const struct vk_app *a, int32_t *w, int32_t *h);
 /* The docked keyboard's height in points, for the screen and scale. */
 int32_t vk_dock_points(uint32_t screen_h, uint32_t scale);
+/* The same, or the height the person chose with the edge (K786), held
+ * to VK_DOCK_MIN_PX .. VK_DOCK_MAX_PX. */
+int32_t vk_dock_height(const struct vk_app *a, uint32_t screen_h, uint32_t scale);
+/* The edge held at `grab_y` (points from its top) and now at `y`, the
+ * frame `frame_h` points high: the height to ask for, in points, within
+ * the limits at `scale` (K786). */
+int32_t vk_dock_drag(int32_t frame_h, int32_t grab_y, int32_t y, uint32_t scale);
 
 /* paint.c */
 void vk_paint_key(void *user, struct gfx_surface *s, struct gfx_rect r,
                   const struct kui_theme *theme, uint32_t scale, uint32_t state);
 void vk_paint_status(void *user, struct gfx_surface *s, struct gfx_rect r,
                      const struct kui_theme *theme, uint32_t scale);
+/* K786: the floating keyboard's grip (dots) and the docked one's edge (a
+ * short bar in its middle), quiet in the theme's third text colour. */
+void vk_paint_grip(void *user, struct gfx_surface *s, struct gfx_rect r,
+                   const struct kui_theme *theme, uint32_t scale);
+void vk_paint_edge(void *user, struct gfx_surface *s, struct gfx_rect r,
+                   const struct kui_theme *theme, uint32_t scale);
 
 /* selftest.c */
 int vk_selftest(void);

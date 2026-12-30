@@ -48,6 +48,7 @@
 #include "kovalen.h"
 #include "settings.h"
 #include "kui/kui.h"
+#include "magnifier_zoom.h"
 
 #define MAG_WIDTH           340         /* the window's contents, points   */
 #define MAG_HEIGHT          320
@@ -55,7 +56,6 @@
 #define MAG_DEFAULT_H       250
 #define MAG_DEFAULT_ZOOM    400         /* 4x                              */
 #define MAG_SIZE_STEP       10          /* the sliders' step, pixels       */
-#define MAG_ZOOM_STEPS      16
 #define MAG_NOTICE_MAX      120
 
 enum {
@@ -69,8 +69,7 @@ enum {
     MSG_CLOSE,
 };
 
-/* The zoom steps (percent): every 1x .. 32x a person needs, closer at the
- * low end where each step shows a big change. */
+/* The zoom steps (percent; magnifier_zoom.h, the desktop's too). */
 extern const uint32_t mag_zoom_steps[MAG_ZOOM_STEPS];
 
 struct mag {
@@ -104,6 +103,10 @@ void mag_set_zoom_index(struct mag *m, int64_t index);
 void mag_ask(struct mag *m);
 /* The desktop's answer (wm_magnifier_info's fields). */
 void mag_answer(struct mag *m, bool on, uint32_t reason, const char *text);
+/* The person changed the lens with their keys (K792: Super+Plus, Super+
+ * Alt+arrows; the desktop's WM_MAG_PERSON_KEYS): the sliders take the
+ * lens as it is now, kept for next time; nothing is asked again. */
+void mag_person_keys(struct mag *m, bool on, int32_t width, int32_t height, uint32_t zoom_pct);
 
 void mag_view(kui_ui *ui, const void *state, void *user);
 void mag_update(kui_app *app, void *state, const struct kui_msg *msg, void *user);

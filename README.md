@@ -756,7 +756,12 @@ laptop.
   progress box and Cancel, more waiting their turn; glass **window frames** with minimize, maximize
   and close, moving, resizing from every edge, double-click to maximize,
   **Aero Snap** (drag to the top or a side), Alt+Tab, Win+D, Win+R,
-  Win+Up/Down, Alt+F4; **Ctrl+Alt+Del** and a **lock screen** that the
+  Win+Up/Down, Alt+F4; a window that a running program closes and opens
+  again (Search back from the tray, a settings window) comes back where
+  it was, at its size and maximized if it was, fitted to the screen if
+  that changed (K193: the last four titles per program); a program may let the
+  person move a window by its body (`WM_MOVE_START`, K786: only during
+  their own press); **Ctrl+Alt+Del** and a **lock screen** that the
   desktop can't fake (Win+L, Lock in the power pop-over or the
   Ctrl+Alt+Del menu: the kernel locks the session and covers the desktop
   with its own secure screen, `login --secure` - a big clock over the

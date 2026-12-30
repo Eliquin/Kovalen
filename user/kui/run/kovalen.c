@@ -65,6 +65,7 @@ struct runner {
     bool animating, full_screen;
     /* 1.8: the on-screen keyboard's dock and size, as last told */
     uint32_t dock_serial, size_serial;
+    uint32_t move_serial;               /* 1.13: kui_begin_move, as last sent */
     /* 1.9: the Magnifier's lens, as last told */
     uint32_t mag_serial;
     uint32_t snip_serial;
@@ -709,8 +710,26 @@ static void snip_asks(struct runner *r)
         r->snip_serial = serial;
 }
 
+/* 1.13: moving a window by its body (K786), carried out at once - the
+ * press is still held, or it is too late anyway: never sent twice. */
+static void move_asks(struct runner *r)
+{
+    uint32_t window;
+    uint32_t serial = kui_app_move_asked(r->app, &window);
+    if (serial == r->move_serial)
+        return;
+    r->move_serial = serial;
+    struct wm_window *win = window == 0 ? r->window : NULL;
+    for (int i = 0; i < KUI_WINDOWS_MAX && window != 0 && win == NULL; i++)
+        if (r->extra[i].id == window)
+            win = r->extra[i].window;
+    if (win != NULL)
+        (void)wm_window_move_start(win);
+}
+
 static void asks(struct runner *r)
 {
+    move_asks(r);
     keyboard_asks(r);
     magnifier_asks(r);
     snip_asks(r);
@@ -1174,6 +1193,9 @@ int kui_run_app(const struct kui_app_def *def)
             (void)kui__app_tray_event(r.app, ev.tray_id, KUI_WHAT_TRAY_MENU, ev.item);
             break;
         case WM_EVENT_MAGNIFIER:
+            if (ev.magnifier.reason == WM_MAG_PERSON_KEYS)  /* K792: as the person made it */
+                kui__app_magnify_now(r.app, ev.magnifier.width, ev.magnifier.height,
+                                     ev.magnifier.zoom_pct);
             if (kui_app_magnifier(r.app) != 0) {
                 /* 1.9: the lens as the desktop shows it, or why not */
                 struct kui_msg m = { .size = sizeof m, .msg = kui_app_magnifier(r.app),

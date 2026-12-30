@@ -1,0 +1,5 @@
+# Kovalen app interface v1, additions frozen as v1.4 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+protocol.h:WM_MAG_KEY_STEP 50
+protocol.h:WM_MAG_PERSON_KEYS 6
+protocol.h:WM_MOVE_START 41
