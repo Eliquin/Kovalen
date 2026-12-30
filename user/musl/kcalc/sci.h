@@ -72,11 +72,19 @@ enum sci_fit {
     FIT_COUNT
 };
 
+/* One line of the history both views share (K945; history.c). */
 struct sci_history_entry {
-    char expression[SCI_HIST_TEXT];     /* plain: read back on recall        */
+    char expression[SCI_HIST_TEXT];     /* Scientific: plain, read back on
+                                           recall; Basic: its expression line
+                                           ("5 + 3 =")                        */
     char shown[SCI_HIST_TEXT];          /* how it looked                      */
     char result[KC_NUM_TEXT_MAX];       /* shown result                       */
+    char value[KC_NUM_TEXT_MAX];        /* the result as a number in plain
+                                           text: Scientific 20 digits ("" for
+                                           True/False), Basic the exact double
+                                           ("%.17g")                          */
     bool approximate;
+    bool basic;                         /* made in the Basic view             */
 };
 
 /* TABLE (table.c): f(X) for X from start to end by step. */
@@ -176,9 +184,19 @@ bool sci_store(struct sci *s, char target);
 /* Clear X, Y, M (and Ans) to 0. */
 void sci_clear_variables(struct sci *s);
 
-/* Recall history entry i into the editor. */
+/* The history both views share (history.c; newest first, SCI_HISTORY_MAX
+ * lines). Push: the "=" just worked out (sci_equals does it). Add a
+ * Basic line: its expression line, its value and how it was shown.
+ * Recall entry i into the editor: a Scientific line's expression, a Basic
+ * line's value (as the Basic view showed it, 16 digits). */
+void sci_history_push(struct sci *s);
+void sci_history_add_basic(struct sci *s, const char *expression, double value,
+                           const char *result);
 void sci_recall(struct sci *s, int index);
 void sci_clear_history(struct sci *s);
+/* Can the Basic view take entry e (a real number its engine holds)? NULL,
+ * or the reason in words; *value is the number when it can. */
+const char *sci_history_basic_refusal(const struct sci_history_entry *e, double *value);
 
 /* The expression's shown text with the caret's byte offset (edit only),
  * and the plain text (agents, the clipboard). */

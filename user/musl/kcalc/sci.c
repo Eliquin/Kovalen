@@ -2,7 +2,8 @@
  * sci.c - the Scientific view's machine (sci.h says what it does). Each
  * key's two meanings are in sci_press(); the rest are the steps they share:
  * starting afresh or from Ans after a result, templates, evaluating and
- * formatting, memory and the history. STAT is stat.c.
+ * formatting and memory. STAT is stat.c, TABLE table.c, the history
+ * history.c.
  */
 #include "sci.h"
 #include <math.h>
@@ -215,24 +216,6 @@ static void trig(struct sci *s, int which, bool inverse)
 
 /* ----------------------------------------------------- evaluating -- */
 
-static void push_history(struct sci *s)
-{
-    struct sci_history_entry entry;
-    memset(&entry, 0, sizeof entry);
-    kc_expr_text(&s->expr, true, entry.expression, sizeof entry.expression, NULL);
-    kc_expr_text(&s->expr, false, entry.shown, sizeof entry.shown, NULL);
-    snprintf(entry.result, sizeof entry.result, "%s", s->result_text);
-    entry.approximate = s->approximate;
-    if (s->history_count > 0 && strcmp(s->history[0].expression, entry.expression) == 0 &&
-        strcmp(s->history[0].result, entry.result) == 0)
-        return;                         /* "=" again: the same line */
-    int keep = s->history_count < SCI_HISTORY_MAX ? s->history_count : SCI_HISTORY_MAX - 1;
-    memmove(&s->history[1], &s->history[0], (size_t)keep * sizeof s->history[0]);
-    s->history[0] = entry;
-    s->history_count = keep + 1;
-    s->history_generation++;
-}
-
 /* Work the expression out; true if there is a value. */
 static bool evaluate(struct sci *s)
 {
@@ -259,7 +242,7 @@ static bool evaluate(struct sci *s)
     s->error_estimate = r.error;
     s->phase = SP_RESULT;
     refresh_text(s);
-    push_history(s);
+    sci_history_push(s);
     return true;
 }
 
@@ -294,7 +277,7 @@ void sci_set_show(struct sci *s, enum kc_show show, int base)
     s->base = base;
     refresh_text(s);
     /* the history keeps the way shown last */
-    if (s->history_count > 0)
+    if (s->history_count > 0 && !s->history[0].basic)
         snprintf(s->history[0].result, sizeof s->history[0].result, "%s", s->result_text);
 }
 
@@ -365,30 +348,6 @@ void sci_clear_variables(struct sci *s)
     kc_zero(&s->env.y);
     kc_zero(&s->env.mem);
     kc_zero(&s->env.ans);
-}
-
-void sci_recall(struct sci *s, int index)
-{
-    if (index < 0 || index >= s->history_count)
-        return;
-    struct kc_expr e;
-    size_t bad = 0;
-    const char *text = s->history[index].expression;
-    if (!kc_expr_from_text(&e, text, strlen(text), &bad)) {
-        s->message = "This history line can't be read back.";
-        return;
-    }
-    s->expr = e;
-    s->phase = SP_EDIT;
-    s->message = NULL;
-    s->has_result = false;
-    refresh_text(s);
-}
-
-void sci_clear_history(struct sci *s)
-{
-    s->history_count = 0;
-    s->history_generation++;
 }
 
 size_t sci_expression(const struct sci *s, bool plain, char *out, size_t cap, size_t *caret)

@@ -125,6 +125,8 @@ struct calc {
     /* --- history: newest at [0] --- */
     struct calc_history_entry history[CALC_HISTORY_MAX];
     int    history_count;
+    uint32_t history_serial;    /* +1 for every entry added (a program that
+                                   keeps its own list sees new ones)        */
 
     /* --- what to show (kept up to date by every function below) --- */
     char   display[CALC_DISPLAY_MAX];
@@ -151,6 +153,11 @@ bool calc_paste(struct calc *c, const char *text, size_t length);
 
 /* Show history entry `index` (0 = newest) as the current result. */
 void calc_recall_history(struct calc *c, int index);
+
+/* The same for a value and expression kept elsewhere (KCalculator's one
+ * history for both its views): shown as after "=", with the expression
+ * line (cut to fit). A value that isn't finite changes nothing. */
+void calc_recall(struct calc *c, double value, const char *expression);
 
 /* Forget the history. */
 void calc_clear_history(struct calc *c);

@@ -28,15 +28,18 @@
 #define GOLDEN_BASIC_DARK          0x9de94c13bb075c39ull
 #define GOLDEN_BASIC_LIGHT         0x1d8922ef6a46a415ull
 #define GOLDEN_BASIC_HC            0x08ab79915025f81aull
+#define GOLDEN_BASIC_WIDE_DARK     0x663b9eb6d1ad4a75ull
+#define GOLDEN_BASIC_WIDE_LIGHT    0x32baa67c8b577593ull
+#define GOLDEN_BASIC_WIDE_HC       0xec71db0042743721ull
 #define GOLDEN_SCI_EDIT            0x85310b3065607a01ull
 #define GOLDEN_SCI_DARK            0xc39857be6df391ebull
 #define GOLDEN_SCI_LIGHT           0x8aeb7c8694720817ull
 #define GOLDEN_SCI_HC              0xa48f4929130933f7ull
 #define GOLDEN_SCI_SHIFT_DARK      0xf188c4059007f5e0ull
 #define GOLDEN_SCI_SHIFT_LIGHT     0x079acc4a8a99d513ull
-#define GOLDEN_SCI_WIDE_DARK       0xd6ab5ca82ac2fc4cull
-#define GOLDEN_SCI_WIDE_LIGHT      0x0f4f610619074c1dull
-#define GOLDEN_SCI_WIDE_HC         0xd0c408c33726ac05ull
+#define GOLDEN_SCI_WIDE_DARK       0xf4f2d64c0e89003dull
+#define GOLDEN_SCI_WIDE_LIGHT      0xc7763d5d35a3caf4ull
+#define GOLDEN_SCI_WIDE_HC         0xb09ce146d6e4ea21ull
 #define GOLDEN_SCI_ERROR           0x452d9ed759fc1bffull
 #define GOLDEN_SCI_CONSTANTS       0x8efb8d4474ebee97ull
 #define GOLDEN_SCI_MENU            0x3b2dfb5498a0d4f5ull
@@ -250,10 +253,10 @@ static void test_window(void)
     CHECK(kui_act(ui, one, KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
     step(app, BW, BH);
     CHECK(strcmp(a.basic.calc.display, "1") == 0);
-    calc_press(&a.basic.calc, CALC_KEY_2);
-    calc_press(&a.basic.calc, CALC_KEY_ADD);
-    calc_press(&a.basic.calc, CALC_KEY_3);
-    calc_press(&a.basic.calc, CALC_KEY_EQUALS);
+    basic_press(&a, CALC_KEY_2);
+    basic_press(&a, CALC_KEY_ADD);
+    basic_press(&a, CALC_KEY_3);
+    basic_press(&a, CALC_KEY_EQUALS);
     CHECK(strcmp(a.basic.calc.display, "15") == 0);
     picture(app, "basic", BW, BH, GOLDEN_BASIC_DARK);
     follow(app, LOOK_LIGHT);
@@ -607,6 +610,66 @@ static void test_window(void)
     kui_app_event(app, &enter);
     step(app, SW, SH);
     CHECK(result_is(&a.sci, "1024"));
+
+    /* one history for both views (K945): a complex result, then the Basic
+     * view with its panel shows every line and greys the one it can't
+     * take; a Scientific line recalled there, and a Basic line in the
+     * Scientific view */
+    sci_set_complex(&a.sci, true);
+    sci_press(&a.sci, SK_AC);
+    static const enum sci_key root[] = { SK_SQRT, SK_OPEN, SK_SUB, SK_4, SK_CLOSE, SK_EQUALS };
+    for (size_t i = 0; i < sizeof root / sizeof root[0]; i++)
+        sci_press(&a.sci, root[i]);
+    CHECK(result_is(&a.sci, "2i"));
+    sci_set_complex(&a.sci, false);
+    CHECK(a.sci.history_count >= 3 && !a.sci.history[0].basic && !a.sci.history[1].basic);
+    CHECK(sci_history_basic_refusal(&a.sci.history[0], NULL) != NULL);
+    int basic_line = -1;
+    for (int i = 0; i < a.sci.history_count && basic_line < 0; i++)
+        if (a.sci.history[i].basic && strcmp(a.sci.history[i].result, "15") == 0)
+            basic_line = i;
+    CHECK(basic_line > 0);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_VIEW + KC_VIEW_BASIC }, NULL);
+    const int32_t BWW = 720;
+    step(app, BWW, BH);
+    CHECK(a.view == KC_VIEW_BASIC);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_BASIC_HISTORY + 0 }, NULL);
+    CHECK(strcmp(a.basic.calc.display, "15") == 0);         /* 2i: refused, unchanged */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_BASIC_HISTORY + 1 }, NULL);
+    CHECK(strcmp(a.basic.calc.display, "1,024") == 0 && a.basic.line_from_sci);
+    CHECK(strstr(a.basic.calc.expression, "=") != NULL);
+    picture(app, "basic-wide", BWW, BH, GOLDEN_BASIC_WIDE_DARK);
+    follow(app, LOOK_LIGHT);
+    picture(app, "basic-wide-light", BWW, BH, GOLDEN_BASIC_WIDE_LIGHT);
+    follow(app, LOOK_HC);
+    picture(app, "basic-wide-hc", BWW, BH, GOLDEN_BASIC_WIDE_HC);
+    follow(app, LOOK_DARK);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "complex number can't be used in the Basic view") != NULL);
+    /* the Basic engine works on from the recalled value */
+    basic_press(&a, CALC_KEY_ADD);
+    basic_press(&a, CALC_KEY_1);
+    basic_press(&a, CALC_KEY_EQUALS);
+    CHECK(strcmp(a.basic.calc.display, "1,025") == 0 && !a.basic.line_from_sci);
+    CHECK(a.sci.history[0].basic && strcmp(a.sci.history[0].result, "1,025") == 0);
+    /* back in Scientific: a Basic line recalled is its value */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_VIEW + KC_VIEW_SCIENTIFIC }, NULL);
+    step(app, SW, SH);
+    sci_press(&a.sci, SK_AC);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_SCI_HISTORY + 0 }, NULL);
+    sci_press(&a.sci, SK_MUL);
+    sci_press(&a.sci, SK_2);
+    sci_press(&a.sci, SK_EQUALS);
+    CHECK(result_is(&a.sci, "2050"));
+    /* Clear history clears it for both */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_CLEAR_HISTORY }, NULL);
+    CHECK(a.sci.history_count == 0 && a.basic.calc.history_count == 0);
 
     kui_app_destroy(app);
     kc_app_end(&a);

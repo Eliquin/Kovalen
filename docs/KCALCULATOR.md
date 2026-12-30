@@ -6,9 +6,9 @@ which stays as it is: the owner's plan (29 December 2026) is to make
 KCalculator the default calculator later (K950). It has two views,
 switched by the drop-down in its header:
 
-- **Basic**: the Calculator, cloned: the same keys, memory row, history
-  and exact decimal engine (user/programs/calc/engine.c and number.c are
-  compiled in, not copied), in KCalculator's window.
+- **Basic**: the Calculator, cloned: the same keys, memory row and exact
+  decimal engine (user/programs/calc/engine.c and number.c are compiled
+  in, not copied), in KCalculator's window.
 - **Scientific**: an expression calculator with 256-bit numbers (LibBF),
   complex numbers, physical constants, unit conversions, statistics,
   integrals, derivatives, limits, sums, products and an equation solver.
@@ -18,6 +18,25 @@ size, the History panel's state and the variables X, Y, M and Ans are
 kept in the `kcalc` settings (Settings' store, docs/SETTINGS.md) and come
 back at the next start. The expression and the history are not kept
 (K946).
+
+## One history
+
+Both views show one history (history.c, the newest 40 lines): a line
+worked out in either view is there in both. A line is recalled as each
+view can take it:
+
+- In Scientific, a Scientific line puts its expression back to edit; a
+  Basic line puts its value in (as the Basic view showed it, 16 digits),
+  not its expression line: "2 + 3 × 4 =" is worked left to right there
+  (20), and read as an expression it would give 14.
+- In Basic, a Basic line comes back as the Calculator's own history did
+  (the exact value, its line above the display); a Scientific line puts
+  its value in, with its expression above, drawn in KCalculator's font. A
+  line the Basic engine can't hold (a complex number, True or False, a
+  number beyond 1.8E308) is greyed, and its tooltip and its name in the
+  meaning tree say why.
+
+Clear history (the menu, the bin, Ctrl+Shift+Delete) clears it for both.
 
 ## The look
 
@@ -169,7 +188,8 @@ from the menu.
 
 - `kcalc --selftest` (user/musl/kcalc/selftest.c): the Scientific machine
   key by key and the whole window headless, both views, pressed as a
-  person and as an agent, the pop-ups, and 27 reference pictures (Basic
+  person and as an agent, the pop-ups, the shared history, and 30
+  reference pictures (Basic, its history panel with Scientific lines,
   and Scientific; dark, light and high contrast; portrait and landscape;
   SHIFT on; the error, the constants, the menu, the number format, OTHER,
   the variables, STAT with its regression list and a quadratic fit in
@@ -207,4 +227,4 @@ parser made.
 ## What it doesn't do yet
 
 Matrices (MTRX, K947), a history kept across
-restarts (K946), Basic and Scientific sharing one history (K945).
+restarts (K946).

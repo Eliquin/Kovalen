@@ -371,24 +371,11 @@ static void history_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_
     kui_dialog_open(ui, KUI_P(.key = layer_key(a, "history"), .msg = MSG_LAYER,
                               .width = KUI_FIXED(dw), .height = KUI_FIXED(dh), .name = "History"),
                     "History");
-    if (a->view == KC_VIEW_SCIENTIFIC) {
-        sci_history_list(ui, a);
-    } else {
-        const struct calc *c = &a->basic.calc;
-        if (c->history_count == 0)
-            kui_text(ui, "There's no history yet", KUI_KEY("empty"),
-                     .color = KUI_TOKEN(KUI_C_TEXT_2));
-        kui_scroll(ui, KUI_KEY_N("entries", a->basic.history_generation), .width = KUI_GROW,
-                   .height = KUI_GROW, .gap = 2) {
-            for (int i = 0; i < c->history_count; i++)
-                pick(ui, kui_key_n("entry", (uint64_t)i), c->history[i].result, NULL,
-                     c->history[i].expression, MSG_BASIC_HISTORY + (uint32_t)i,
-                     c->history[i].result);
-        }
-    }
+    /* one history for both views (K945): the Basic view greys the lines
+     * it can't take */
+    sci_history_list(ui, a, a->view == KC_VIEW_BASIC);
     kui_row(ui, KUI_KEY("foot"), .width = KUI_GROW, .pad = { .top = 10 }, .gap = 8) {
-        bool any = a->view == KC_VIEW_SCIENTIFIC ? a->sci.history_count > 0
-                                                 : a->basic.calc.history_count > 0;
+        bool any = a->sci.history_count > 0;
         kui_button(ui, "Clear history", KUI_KEY("clear"), .msg = MSG_CLEAR_HISTORY,
                    .flags = any ? 0 : KUI_DISABLED);
         kui_box(ui, .width = KUI_GROW);
@@ -898,6 +885,13 @@ static void paste(struct kc_app *a)
     free(text);
 }
 
+/* Clear history: the one both views show, and the Basic engine's own. */
+static void clear_history(struct kc_app *a)
+{
+    calc_clear_history(&a->basic.calc);
+    sci_clear_history(&a->sci);
+}
+
 static void flash(kui_app *app, struct kc_app *a, int msg)
 {
     if (a->flash_timer != 0)
@@ -1046,12 +1040,7 @@ static void picked(kui_app *app, struct kc_app *a, int p)
         sci_clear_variables(s);
         kc_prefs_save(a);
     } else if (p == PICK_CLEAR_HISTORY) {
-        if (a->view == KC_VIEW_BASIC) {
-            calc_clear_history(&a->basic.calc);
-            a->basic.history_generation++;
-        } else {
-            sci_clear_history(s);
-        }
+        clear_history(a);
     } else if (p == PICK_ABOUT) {
         open_layer(a, L_INFO, a->anchor);
         a->about = about_text;
@@ -1101,8 +1090,8 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         flash(app, a, (int)msg);
         return;
     }
-    if (msg >= MSG_BASIC_HISTORY && msg < MSG_BASIC_HISTORY + CALC_HISTORY_MAX) {
-        calc_recall_history(&a->basic.calc, (int)(msg - MSG_BASIC_HISTORY));
+    if (msg >= MSG_BASIC_HISTORY && msg < MSG_BASIC_HISTORY + SCI_HISTORY_MAX) {
+        basic_recall(a, (int)(msg - MSG_BASIC_HISTORY));
         a->layer = L_NONE;
         return;
     }
@@ -1228,12 +1217,7 @@ void kc_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         paste(a);
         break;
     case MSG_CLEAR_HISTORY:
-        if (a->view == KC_VIEW_BASIC) {
-            calc_clear_history(&a->basic.calc);
-            a->basic.history_generation++;
-        } else {
-            sci_clear_history(&a->sci);
-        }
+        clear_history(a);
         break;
     case MSG_FORMAT_DIGITS:
         a->format_draft.digits = (int)m->value;

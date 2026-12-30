@@ -12,6 +12,7 @@
  *   sci.c      the Scientific view's machine (keys, modes, memory)
  *   stat.c     STAT: the statistics and regressions, 256-bit
  *   table.c    TABLE: f(X) from a start to an end by a step
+ *   history.c  the one history both views share (and its file)
  *   look.c     colours, signs and labels both views draw
  *   basic.c    the Basic view: today's Calculator (its engine is
  *              user/programs/calc/engine.c, compiled in)
@@ -74,7 +75,7 @@ enum {
     MSG_FORMAT_NOTATION = 60,       /* + enum kc_notation                   */
     MSG_BASIC_KEY = 100,            /* + enum calc_key                      */
     MSG_BASIC_TYPED = 150,          /* + enum calc_key (flashes)            */
-    MSG_BASIC_HISTORY = 200,        /* + index                              */
+    MSG_BASIC_HISTORY = 200,        /* + index in the shared history        */
     MSG_SCI_KEY = 300,              /* + enum sci_key                       */
     MSG_SCI_TYPED = 400,            /* + enum sci_key (flashes)             */
     MSG_SCI_HISTORY = 500,          /* + index                              */
@@ -105,8 +106,11 @@ enum kc_pick {
 };
 
 struct basic_state {
-    struct calc calc;
-    uint32_t history_generation;
+    struct calc calc;                   /* its own history is not shown: both
+                                           views show sci's (K945)            */
+    bool line_from_sci;                 /* the expression line was recalled
+                                           from a Scientific line: drawn in
+                                           KCalculator's font                 */
 };
 
 struct kc_app {
@@ -201,6 +205,9 @@ void kc_header(kui_ui *ui, const struct kc_app *a, bool history_button);
 int  basic_templates(kui_ui *ui);
 void basic_view(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h);
 void basic_press(struct kc_app *a, enum calc_key key);
+/* Recall line `index` of the shared history in the Basic view (a line it
+ * can't take does nothing: the list greys it). */
+void basic_recall(struct kc_app *a, int index);
 /* The Basic key a key typed means (CALC_KEY_COUNT: none). */
 enum calc_key basic_key_for_key(int64_t key, int64_t mods);
 enum calc_key basic_key_for_char(char ch);
@@ -208,7 +215,7 @@ enum calc_key basic_key_for_char(char ch);
 /* --- sciview.c ---------------------------------------------------------- */
 void sci_view(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h);
 /* The history's entries (the landscape panel, the portrait dialog). */
-void sci_history_list(kui_ui *ui, const struct kc_app *a);
+void sci_history_list(kui_ui *ui, const struct kc_app *a, bool for_basic);
 /* The label (with markup) and the person's name of a key, plain and
  * shifted. */
 const char *sci_key_label(enum sci_key k, bool shifted);
