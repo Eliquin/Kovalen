@@ -256,7 +256,7 @@ FIRMWARE     := $(sort $(wildcard firmware/*.ucode))
 # the ones kept in the tree (the rule is after musl.mk's include, which
 # names the tarballs); never committed. Hash checked like every boot file.
 LICENSE_NAMES := INDEX acpica lz4 font8x8 inter jetbrains-mono limine lua miniz musl shim \
-                 sqlite zlib mbedtls mozilla-roots \
+                 sqlite zlib mbedtls mozilla-roots libbf \
                  $(if $(FIRMWARE),iwlwifi-firmware)
 LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
