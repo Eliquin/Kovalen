@@ -156,10 +156,20 @@ static void paint_history(void *user, struct gfx_surface *s, struct gfx_rect r,
         gfx_draw_text_in(s, small, in, "No readings yet", GFX_ALIGN_CENTER, muted);
         return;
     }
-    int64_t pad = (hi - lo) / 10;
-    if (pad == 0) pad = 1000;
-    lo -= pad;
-    hi += pad;
+    int64_t pad;
+    if (p->zero_top > 0) {
+        /* From 0 to the known top (K380): a 1.5 W wobble on a 12 W draw
+         * looks like the eighth it is, not like the whole height. */
+        lo = 0;
+        if (hi < p->zero_top)
+            hi = p->zero_top;
+        pad = 0;
+    } else {
+        pad = (hi - lo) / 10;
+        if (pad == 0) pad = 1000;
+        lo -= pad;
+        hi += pad;
+    }
     struct gfx_rect saved = s->clip;
     s->clip = gfx_rect_intersect(saved, in);
     uint32_t grid = kui_theme_color(theme, KUI_C_GRID_LINE);
@@ -236,6 +246,7 @@ void history_painter(struct history_paint *p, const char *key, const struct rang
     p->range = *range;
     p->unit = u;
     p->color = color;
+    p->zero_top = 0;
     p->painter = (struct kui_painter){ .paint = paint_history, .user = p, .version = version };
 }
 

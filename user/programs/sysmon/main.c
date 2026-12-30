@@ -654,7 +654,7 @@ static const struct scene_picture scene_pictures[] = {
     { "summary",  PAGE_SUMMARY,  0x9920a666d0e47bb0ull },
     { "sensors",  PAGE_SENSORS,  0x713c632f1b75a515ull },
     { "thermal",  PAGE_THERMAL,  0xd0fecf3243e63014ull },
-    { "power",    PAGE_POWER,    0xe92e5dc7ebcdee0bull },
+    { "power",    PAGE_POWER,    0x8543afb86eb9b736ull },
     { "devices",  PAGE_DEVICES,  0xa663d5b087f2d34full },
     { "services", PAGE_SERVICES, 0x45884fb07c49ff26ull },
     /* New with kui (no picture of the old code): */

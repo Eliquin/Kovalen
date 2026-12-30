@@ -409,6 +409,21 @@ size_t power_app_rows(const struct snapshot *snap, struct info_row *rows, size_t
 /* The power drawn (or charged) over the history, with its average. */
 static struct history_paint battery_history;
 
+/* The battery graph's top (owner, 30 December 2026, K380): the scale
+ * runs from 0 W to the most this battery has moved since System Monitor
+ * started - charging or drawing - rounded up to a whole watt, and never
+ * less than 10 W, so an idle machine's few watts don't fill the height.
+ * Not a number written in for one laptop: a machine that draws 60 W
+ * under load gets a 60 W top the first time it does. */
+int64_t battery_graph_top(int64_t *peak, const int64_t *history, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++)
+        if (history[i] != VALUE_INVALID && history[i] > *peak)
+            *peak = history[i];
+    int64_t top = *peak < BATTERY_GRAPH_MIN_TOP ? BATTERY_GRAPH_MIN_TOP : *peak;
+    return (top + 999) / 1000 * 1000;
+}
+
 static void graph_card(kui_ui *ui)
 {
     const struct snapshot *snap = app.snap;
@@ -442,6 +457,8 @@ static void graph_card(kui_ui *ui)
     memset(&none, 0, sizeof none);
     history_painter(&battery_history, "acpi.battery.rate", &none, UNIT_WATT,
                     charging ? KUI_C_GOOD : KUI_C_ACCENT_HOVER, snap->seq);
+    static int64_t battery_peak;                /* the UI thread's only */
+    battery_history.zero_top = battery_graph_top(&battery_peak, history, count);
     view_card(ui, KUI_KEY("graph"), .width = KUI_GROW, .height = KUI_FIXED(236), .gap = 2,
              .name = title, .pad = { .left = 16, .right = 16, .top = 12, .bottom = 14 }) {
         kui_text(ui, title, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(28),

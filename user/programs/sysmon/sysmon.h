@@ -903,7 +903,13 @@ struct history_paint {
     struct range range;
     enum unit unit;
     enum kui_color_token color;
+    /* Above 0: the scale runs from 0 to this (milli-units) or the highest
+     * sample, whichever is more, with no margin - a quantity with a known
+     * floor of 0, drawn in honest proportion (K380). 0: fitted to the data. */
+    int64_t  zero_top;
 };
+#define BATTERY_GRAPH_MIN_TOP 10000    /* mW: the battery graph's lowest top */
+int64_t battery_graph_top(int64_t *peak, const int64_t *history, uint32_t count);
 void history_painter(struct history_paint *p, const char *key, const struct range *range,
                      enum unit u, enum kui_color_token color, uint64_t version);
 /* The Summary's verdict mark and Diagnostics' finding marks. */

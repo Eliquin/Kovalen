@@ -1667,6 +1667,60 @@ static void test_contrast_graph(void)
     scene_close(a);
 }
 
+/* K380 (owner, 30 December 2026): the battery graph runs from 0 W to the
+ * most the battery has moved, rounded up to a watt, never under 10 W. */
+static void test_battery_graph_scale(void)
+{
+    int64_t peak = 0;
+    int64_t idle[] = { 2100, 2300, VALUE_INVALID, 1900 };
+    CHECK(battery_graph_top(&peak, idle, 4) == BATTERY_GRAPH_MIN_TOP,
+          "an idle machine's 2 W gets the 10 W floor");
+    int64_t charging[] = { 25300, 25791, 25500 };
+    CHECK(battery_graph_top(&peak, charging, 3) == 26000, "25.79 W rounds up to a 26 W top");
+    CHECK(battery_graph_top(&peak, idle, 4) == 26000,
+          "the peak stays after it has left the ring");
+    int64_t exact[] = { 30000 };
+    CHECK(battery_graph_top(&peak, exact, 1) == 30000, "a whole watt stays as it is");
+    CHECK(battery_graph_top(&peak, NULL, 0) == 30000, "no samples: the peak so far");
+
+    /* Drawn: with a top far above the data the line keeps to the bottom;
+     * fitted to the data it reaches the top half. */
+    static uint32_t pixels[400 * 160];
+    struct gfx_surface s;
+    if (!gfx_surface_init(&s, pixels, 400, 160, 400)) {
+        CHECK(false, "a surface for the graph");
+        return;
+    }
+    const struct kui_theme *theme = kui_system_theme(true);
+    uint32_t color = kui_theme_color(theme, KUI_C_RESOURCE_BATTERY) | 0xFF000000u;
+    struct range none;
+    memset(&none, 0, sizeof none);
+    for (int fitted = 0; fitted < 2; fitted++) {
+        struct history_paint hp;
+        history_painter(&hp, "acpi.battery.rate", &none, UNIT_WATT, KUI_C_RESOURCE_BATTERY, 1);
+        CHECK(hp.zero_top == 0, "history_painter starts fitted to the data");
+        if (!fitted)
+            hp.zero_top = 1000000;          /* 1000 W: the data is a sliver of it */
+        gfx_fill_rect(&s, gfx_surface_rect(&s), 0xFF808080u);
+        hp.painter.paint(&hp, &s, gfx_surface_rect(&s), theme, 100);
+        int32_t top_y = 160;
+        for (int32_t y = 1; y < 159 && top_y == 160; y++)
+            for (int32_t x = 1; x < 399; x++)
+                if ((gfx_get_pixel(&s, x, y) | 0xFF000000u) == color) {
+                    top_y = y;
+                    break;
+                }
+        if (top_y == 160) {
+            CHECK(false, "the battery series is drawn (%s)", fitted ? "fitted" : "from 0");
+            continue;
+        }
+        if (fitted)
+            CHECK(top_y < 80, "fitted: the line reaches the top half (y %d)", top_y);
+        else
+            CHECK(top_y > 150, "from 0 to 1000 W: the line keeps to the bottom (y %d)", top_y);
+    }
+}
+
 static void test_window(void)
 {
     CHECK(text_contains("Intel NVMe controller", "nvme"), "text_contains ignores case");
@@ -1906,6 +1960,7 @@ int selftest_run(void)
         { "firmware", test_firmware }, { "power kit", test_power_kit },
         { "window", test_window }, { "sensor log", test_sensor_log },
         { "high contrast graph", test_contrast_graph },
+        { "battery graph scale", test_battery_graph_scale },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
