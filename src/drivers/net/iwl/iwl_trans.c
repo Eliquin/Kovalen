@@ -443,18 +443,27 @@ bool iwl_txq_in_flight(const struct iwl_txq *q, unsigned idx)
 
 /* (iwl.h.) The firmware's ssn is a slot index (mod `slots`); in use are
  * at most slots - 2, so its distance from `read` is unique, and it must
- * be at most what is in use - `ssn == write`: all done. */
-bool iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms)
+ * be at most what is in use - `ssn == write`: all done. Behind `read` it
+ * is stale if that slot was given back and not reused since: at most
+ * `freed` back, and never into the slots past `write` still free. */
+enum iwl_reclaim iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms)
 {
     unsigned mask = q->slots - 1;
     unsigned distance = ((ssn & mask) - (q->read & mask)) & mask;
-    if (distance > txq_in_use(q))
-        return false;
+    unsigned in_use = txq_in_use(q);
+    if (distance > in_use) {
+        unsigned behind = q->slots - distance;          /* 1 .. slots - in_use - 1 */
+        unsigned given_back = q->slots - 1 - in_use;    /* slots not in [read, write] */
+        if (q->freed < given_back)
+            given_back = q->freed;
+        return behind <= given_back ? IWL_RECLAIM_STALE : IWL_RECLAIM_BAD;
+    }
     if (distance > 0) {
         q->read = (q->read + distance) & (IWL_TFD_QUEUE_MAX - 1);
+        q->freed = q->freed + distance > q->slots ? q->slots : q->freed + distance;
         q->progress_ms = now_ms;
     }
-    return true;
+    return IWL_RECLAIM_DONE;
 }
 
 bool iwl_tx_watchdog(struct iwl *d, uint64_t now_ms)

@@ -196,6 +196,17 @@ static void rx_mpdu(struct iwl *d, const uint8_t *p, size_t n)
     wifi_hw_rx(&d->hw, f, len, signal, channel);
 }
 
+/* A TX response or flush answer for slots already given back (iwl.h,
+ * iwl_txq_reclaim): counted, traced the first times, nothing else. */
+static void stale_ack(struct iwl *d, const char *what, unsigned queue, unsigned ssn,
+                      const struct iwl_txq *q)
+{
+    d->tx_stale_acks++;
+    if (d->tx_stale_acks <= 20 || d->tx_stale_acks % 100 == 0)
+        wifi_trace("iwl: a late %s for queue %u names slot %u, already given back "
+                   "(in flight %u..%u); ignored", what, queue, ssn, q->read, q->write);
+}
+
 static void tx_response(struct iwl *d, const uint8_t *p, size_t n)
 {
     if (n < 44)
@@ -214,7 +225,11 @@ static void tx_response(struct iwl *d, const uint8_t *p, size_t n)
     unsigned ssn = le32_get(p + at) & 0xFFF;
     struct iwl_txq *q = d->dataq.used && d->dataq.id == queue ? &d->dataq
                       : d->mgmtq.used && d->mgmtq.id == queue ? &d->mgmtq : NULL;
-    if (q != NULL && !iwl_txq_reclaim(q, ssn, timer_uptime_ms())) {
+    enum iwl_reclaim r = q != NULL ? iwl_txq_reclaim(q, ssn, timer_uptime_ms())
+                                   : IWL_RECLAIM_DONE;
+    if (r == IWL_RECLAIM_STALE) {
+        stale_ack(d, "TX response", queue, ssn, q);
+    } else if (r == IWL_RECLAIM_BAD) {
         char what[96];
         ksnprintf(what, sizeof what, "a TX response for queue %u names slot %u, outside the "
                   "frames in flight (%u..%u)", queue, ssn, q->read, q->write);
@@ -1171,7 +1186,11 @@ static void flush_answer(struct iwl *d)
                           : d->dataq.used && d->dataq.id == queue ? &d->dataq : NULL;
         wifi_trace("iwl: flushed queue %u (TID %u): read %u -> %u", queue, le16_get(e),
                    le16_get(e + 4), after);
-        if (q != NULL && !iwl_txq_reclaim(q, after, timer_uptime_ms())) {
+        enum iwl_reclaim r = q != NULL ? iwl_txq_reclaim(q, after, timer_uptime_ms())
+                                       : IWL_RECLAIM_DONE;
+        if (r == IWL_RECLAIM_STALE) {
+            stale_ack(d, "flush answer", queue, after, q);
+        } else if (r == IWL_RECLAIM_BAD) {
             char what[96];
             ksnprintf(what, sizeof what, "a flush of queue %u names slot %u, outside the "
                       "frames in flight (%u..%u)", queue, after, q->read, q->write);

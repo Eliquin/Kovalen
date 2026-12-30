@@ -177,6 +177,9 @@ struct iwl_txq {
     unsigned    write, read;    /* 0..255, wrapping at IWL_TFD_QUEUE_MAX   */
     uint64_t    progress_ms;    /* uptime when the oldest waiting frame went
                                  * in or the queue last moved on (K1058)   */
+    unsigned    freed;          /* slots just behind `read` the firmware is
+                                 * done with, at most `slots`: a late ssn
+                                 * there is stale, not an error (K1058)    */
     struct iwl_dma tfds;        /* slots * 256 bytes                       */
     struct iwl_dma bc;          /* byte count table (data queues)          */
     struct iwl_dma buffers;     /* slots * IWL_SLOT_BUFFER                 */
@@ -312,6 +315,7 @@ struct iwl {
     /* counters for the log */
     uint64_t    rx_frames, tx_frames, tx_failed;
     unsigned    tx_stalls;      /* restarts asked by the TX watchdog     */
+    unsigned    tx_stale_acks;  /* late TX responses/flushes ignored     */
 
     struct wifi_hw hw;
 };
@@ -368,11 +372,20 @@ int      iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeo
 void     iwl_rx_poll(struct iwl *d);
 /* The firmware is done with the frames before index `ssn` (a TX response,
  * a flush's answer): `read` moves up to it, and the queue's progress time
- * to `now_ms` if it moved. Only an ssn in [read, write] is believed: any
- * other is refused (false, nothing changed), and the caller takes it for
- * a firmware error (K1058b) - before, `read` ran up to `write`, handing
- * out slots the card might still be fetching. */
-bool     iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms);
+ * to `now_ms` if it moved (IWL_RECLAIM_DONE). Only an ssn in [read, write]
+ * is believed (K1058b) - before, `read` ran up to `write`, handing out
+ * slots the card might still be fetching. An ssn just behind `read`, in
+ * slots already given back (`freed`), is a late answer - a TX response
+ * that comes after a flush's answer already moved `read` on - and is
+ * IWL_RECLAIM_STALE: nothing changes, the caller counts it (Linux's
+ * iwl_txq_reclaim only logs, too). Anything else names a slot never sent
+ * (beyond `write`): IWL_RECLAIM_BAD, a firmware error for the caller.
+ * Slot numbers are mod `slots`, so once a queue has gone round, every
+ * slot outside [read, write] is a given-back one and reads as stale; a
+ * firmware that really lost its place then stops making progress and the
+ * TX watchdog below restarts it. */
+enum iwl_reclaim { IWL_RECLAIM_DONE, IWL_RECLAIM_STALE, IWL_RECLAIM_BAD };
+enum iwl_reclaim iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn, uint64_t now_ms);
 /* The stalled-TX watchdog (K1058), on the wifi thread's poll: a data
  * queue with frames waiting that has not moved on for IWL_TX_STALL_MS is
  * a firmware that stopped answering without crashing - it is marked for

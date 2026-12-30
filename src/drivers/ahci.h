@@ -63,5 +63,10 @@ struct block_device *ahci_test_fake_disk(volatile uint8_t *regs);
 bool ahci_test_fake_gone(struct block_device *dev);
 void ahci_test_fake_iommu_stop(struct block_device *dev);
 void ahci_test_fake_free(struct block_device *dev);
+/* Whether port_gone reported it (the log and the driver list), and the
+ * probe's IDENTIFY run on it as on a port not yet registered (0, or an
+ * error with `*why` as setup_port logs it). */
+bool ahci_test_fake_gone_reported(struct block_device *dev);
+int  ahci_test_fake_probe_identify(struct block_device *dev, const char **why);
 
 #endif

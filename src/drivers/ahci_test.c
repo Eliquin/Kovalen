@@ -436,3 +436,46 @@ KTEST(ahci_stopped_by_the_iommu_ends_its_waits_at_once)
     fake_port_stop(f);
     ahci_test_fake_free(dev);
 }
+
+/* Fresh review of K1051: a link that drops during the probe's IDENTIFY,
+ * before the port was ever a disk, is a quiet "no disk" - the port is
+ * gone, but port_gone reports nothing (no [FAILED] line, no driver-list
+ * failure for a disk the system never had), and the reason setup_port
+ * logs is set (before, identity.why, never filled on that path). A
+ * registered disk that goes is still reported. */
+KTEST(ahci_link_lost_during_the_probe_is_a_quiet_no_disk)
+{
+    struct fake_port *f = fake_port_start();
+    KCHECK(f != NULL);
+    struct block_device *dev = ahci_test_fake_disk(f->regs);
+    if (dev == NULL)
+        fake_port_stop(f);
+    KCHECK(dev != NULL);
+    f->present = false;
+    thread_sleep_ms(20);
+    const char *why = NULL;
+    KCHECK_EQ(ahci_test_fake_probe_identify(dev, &why), -ENODEV);
+    KCHECK(why != NULL);
+    if (why != NULL)
+        KCHECK(strcmp(why, "no link to the disk during IDENTIFY") == 0);
+    KCHECK(ahci_test_fake_gone(dev));
+    KCHECK(!ahci_test_fake_gone_reported(dev));
+    fake_port_stop(f);
+    ahci_test_fake_free(dev);
+
+    /* The same on a registered disk: reported. */
+    f = fake_port_start();
+    KCHECK(f != NULL);
+    dev = ahci_test_fake_disk(f->regs);
+    if (dev == NULL)
+        fake_port_stop(f);
+    KCHECK(dev != NULL);
+    f->present = false;
+    thread_sleep_ms(20);
+    uint8_t sector[SECTOR_SIZE];
+    KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), -EIO);
+    KCHECK(ahci_test_fake_gone(dev));
+    KCHECK(ahci_test_fake_gone_reported(dev));
+    fake_port_stop(f);
+    ahci_test_fake_free(dev);
+}

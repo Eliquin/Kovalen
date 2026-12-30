@@ -68,6 +68,12 @@
  *     driver list say why, and shutdown skips its flush and standby.
  * The disk stays registered (with its mounts): taking it off the list and
  * finding a disk plugged in later (hot-plug proper) is K1078.
+ * A port that loses its link during the probe's IDENTIFY, before it was
+ * ever a disk, is only "no disk": one warning, no [FAILED] line and no
+ * driver-list entry (fresh review of K1051). A gone disk counts as a
+ * failure on the controller's driver-list entry, with its reason, while
+ * the entry stays "running" for the controller's other ports
+ * (driver_list.c: a driver with devices is running).
  */
 #include "security/random_seed.h"
 #include "drivers/ahci.h"
@@ -193,6 +199,9 @@ struct ahci_port {
     /* Set once (atomically) when the disk is gone (see A DISK THAT IS
      * GONE): every command is refused from then on. */
     bool                    gone;
+    bool                    registered;     /* a disk the system knows: only
+                                               then is gone reported      */
+    bool                    gone_reported;  /* port_gone logged it (tests) */
     bool                    pretend;        /* the tests' (port_write)     */
 };
 
@@ -286,6 +295,11 @@ static void port_gone(struct ahci_port *p, const char *why)
     if (__atomic_exchange_n(&p->gone, true, __ATOMIC_ACQ_REL))
         return;
     p->device.detached = true;
+    /* During the probe (no disk yet, not even a name) setup_port says
+     * "ignoring the disk" itself: no failure of anything registered. */
+    if (!p->registered)
+        return;
+    p->gone_reported = true;
     klog_fail("%s: %s; the disk is no longer used", p->device.name, why);
     if (p->hba != NULL && p->hba->pci != NULL) {
         char where[16], text[96];
@@ -688,6 +702,25 @@ static bool release_port(struct ahci_port *p)
     return true;
 }
 
+/* The probe's IDENTIFY on a port not yet registered: 0 with `identity`
+ * filled, or an error with `*why` saying what for the log. (Before the
+ * fresh review a command that failed with -ENODEV - the link gone - was
+ * logged with identity.why, never set then.) */
+static int probe_identify(struct ahci_port *p, struct ahci_identity *identity, const char **why)
+{
+    mutex_lock(&p->lock);
+    int err = run_command(p, ATA_IDENTIFY, 0, 0, SECTOR_SIZE, false);
+    mutex_unlock(&p->lock);
+    if (err < 0) {
+        *why = err == -ENODEV ? "no link to the disk during IDENTIFY" : "IDENTIFY failed";
+        return err;
+    }
+    err = ahci_parse_identify((const uint16_t *)p->dma, identity);
+    if (err < 0)
+        *why = identity->why;
+    return err;
+}
+
 /* Take a port that interrupts may already see out of ports[] (see
  * ports_lock), then release it and free the structure. */
 static void drop_port(struct ahci_controller *h, struct ahci_port *p)
@@ -754,6 +787,7 @@ struct block_device *ahci_test_fake_disk(volatile uint8_t *regs)
         return NULL;
     }
     h->ports[0] = p;
+    p->registered = true;                   /* as a disk after setup_port */
     strlcpy(p->device.name, "sata-fake", sizeof p->device.name);
     p->device.sectors = 2048;
     p->device.ops = &ahci_ops;
@@ -766,6 +800,20 @@ bool ahci_test_fake_gone(struct block_device *dev)
 {
     struct ahci_port *p = dev->driver_data;
     return __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE);
+}
+
+bool ahci_test_fake_gone_reported(struct block_device *dev)
+{
+    struct ahci_port *p = dev->driver_data;
+    return __atomic_load_n(&p->gone_reported, __ATOMIC_ACQUIRE);
+}
+
+int ahci_test_fake_probe_identify(struct block_device *dev, const char **why)
+{
+    struct ahci_port *p = dev->driver_data;
+    struct ahci_identity identity;
+    p->registered = false;                  /* as in setup_port, before it is one */
+    return probe_identify(p, &identity, why);
 }
 
 void ahci_test_fake_iommu_stop(struct block_device *dev)
@@ -893,15 +941,10 @@ static void setup_port(struct ahci_controller *h, int index)
     uint64_t flags = spin_lock_irqsave(&h->ports_lock);
     h->ports[index] = p;                            /* interrupts may come now */
     spin_unlock_irqrestore(&h->ports_lock, flags);
-    mutex_lock(&p->lock);
-    int err = run_command(p, ATA_IDENTIFY, 0, 0, SECTOR_SIZE, false);
-    mutex_unlock(&p->lock);
     struct ahci_identity identity;
-    if (err == 0)
-        err = ahci_parse_identify((const uint16_t *)p->dma, &identity);
-    if (err < 0) {
-        klog_warn("AHCI port %d: %s; ignoring the disk", index,
-                  err == -ENODEV ? identity.why : "IDENTIFY failed");
+    const char *why = NULL;
+    if (probe_identify(p, &identity, &why) < 0) {
+        klog_warn("AHCI port %d: %s; ignoring the disk", index, why);
         drop_port(h, p);
         return;
     }
@@ -923,6 +966,7 @@ static void setup_port(struct ahci_controller *h, int index)
         drop_port(h, p);
         return;
     }
+    p->registered = true;           /* (a probe holds the port: no lock needed) */
     klog_detail("Port %d: %s \"%s\", %lu MiB%s", index, p->device.name, p->device.model,
                 identity.sectors / 2048,
                 p->device.read_only ? ", read-only (boot option sata=rw to write)" : "");
