@@ -26,6 +26,14 @@ the audit's.
    docs/: correctness and memory safety; concurrency and interrupts;
    security and hostile input; maturity against mature systems plus
    performance.
+   Every reviewer's brief carries the owner's whole audit command and its
+   additional requirement, word for word (OWNER_AUDIT_COMMAND.md; owner, 30
+   December 2026): feature maturity per feature (COMPLETE ... PLACEHOLDER)
+   judged on invalid input, exhaustion, concurrency, failures, cleanup and
+   tests; each finding with subsystem, functions, consequences,
+   dependencies and verification; power and idle cost on the Legion;
+   architecture; missing capabilities against mature implementations;
+   human-AI readiness; performance baselines. Not a quick bug hunt.
 3. Every claim checked against the code. Verdicts: **confirmed**, **true but
    harmless**, **already fixed**, **wrong**. Unconfirmed ideas stay marked as
    hypotheses.
