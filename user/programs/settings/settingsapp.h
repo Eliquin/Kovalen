@@ -910,6 +910,9 @@ const char *app_toast_text(void);
  * answer comes to the page's update as its `id` with KUI_WHAT_CHOSEN.
  * The request (> 0) or an error. */
 int app_choose(int id, unsigned mode, const char *start, const char *types);
+/* page_firewall.c: the rule examples its note shows (K1044). */
+extern const char *const firewall_rule_examples[2];
+
 /* page_trash.c, for the selftest: use this transferk (its published test
  * name; NULL: the desktop's) and this Trash (NULL: the person's); the
  * numbers shown, whether work is going on, and whether the Empty Trash

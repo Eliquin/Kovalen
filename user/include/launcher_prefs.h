@@ -22,13 +22,18 @@
  *   column_spacing   = 110    px from one icon to the next across (80-200)
  *   row_spacing      = 104    px from one row of icons to the next (92-200)
  *   margin           = 25     px beside the grid, left and right (0-60)
+ *   max_height       = 0      (K1043) the most px the launcher may be
+ *                             tall; 0 = no limit (fit to the icons, up to
+ *                             the screen). Else 260-4000, and never less
+ *                             than one row in a stack (its title, the
+ *                             row spacing): the icons scroll inside.
  *   (show_pinned and view stay where they were: Appearance and the
  *   launcher's own toggle.)
  *
  * The defaults are the launcher's look before these settings: 5 columns
  * 110 px apart with 25 px either side make its old 600-pixel apps side,
- * and every button shown. Nothing changes for a person who touches
- * nothing.
+ * and every button shown, no height limit. Nothing changes for a person
+ * who touches nothing.
  *
  * READING IS FORGIVING, never failing: the file may be edited by hand.
  * An unknown name is skipped (a newer Kovalen's buttons still load), a
@@ -74,6 +79,11 @@ struct launcher_tool_info {
 #define LAUNCHER_MARGIN_MIN         0
 #define LAUNCHER_MARGIN_MAX         60
 #define LAUNCHER_MARGIN_DEFAULT     25
+/* (K1043) the toolbar, the search row, a stack's title, the smallest
+ * row spacing and the space under it: one whole row in any view */
+#define LAUNCHER_MAX_HEIGHT_MIN     260
+#define LAUNCHER_MAX_HEIGHT_MAX     4000
+#define LAUNCHER_MAX_HEIGHT_START   480 /* what "Limit the height" starts at */
 
 /* The launcher's fixed parts (launcher.c draws them at these sizes). */
 #define LAUNCHER_HEADER_H     64        /* the toolbar                       */
@@ -92,6 +102,7 @@ struct launcher_tool_info {
 struct launcher_prefs {
     bool    hidden[LAUNCHER_TOOL_COUNT];    /* the person's choice           */
     int32_t columns, column, row, margin;   /* each in its range             */
+    int32_t max_height;                     /* 0: no limit (K1043)           */
 };
 
 /* The button's facts; NULL for an id out of range. */
@@ -102,16 +113,22 @@ int launcher_tool_find(const char *name, size_t len);
 void launcher_prefs_default(struct launcher_prefs *p);
 /* From the keys' values (hidden NULL = none hidden). */
 void launcher_prefs_read(struct launcher_prefs *p, const char *hidden, int64_t columns,
-                         int64_t column, int64_t row, int64_t margin);
+                         int64_t column, int64_t row, int64_t margin, int64_t max_height);
 /* The hidden list ("search lock"): 0, or -E2BIG if `size` is too small
  * (out then empty). */
 int launcher_prefs_format_hidden(const struct launcher_prefs *p, char *out, size_t size);
-/* A number for one of the four keys, pulled into its range. */
+/* A number for one of the keys, pulled into its range (max_height: 0 or
+ * less is no limit, 0). */
 int32_t launcher_clamp_columns(int64_t v);
 int32_t launcher_clamp_column(int64_t v);
 int32_t launcher_clamp_row(int64_t v);
 int32_t launcher_clamp_margin(int64_t v);
-/* The four numbers are the defaults (Reset has nothing to do). */
+int32_t launcher_clamp_max_height(int64_t v);
+/* The least a height limit gives with these spacings: the toolbar, the
+ * search row, a stack's title, one row, the space under it. */
+int32_t launcher_max_height_floor(const struct launcher_prefs *p);
+/* The grid's numbers and the height limit are the defaults (Reset has
+ * nothing to do). */
 bool launcher_prefs_spacing_default(const struct launcher_prefs *p);
 
 /* Is the button drawn: not hidden, or a safe one (Lock, Power) while the
@@ -146,7 +163,8 @@ struct launcher_box {
 int32_t launcher_toolbar_min(int tools);
 /* The size that fits the icons snugly: as many columns as the setting
  * allows and the widest view (the top or a stack) fills, the rows of the
- * tallest view, never past the room (then the grid scrolls). The Pinned
+ * tallest view, never past the person's most height (K1043; at least
+ * launcher_max_height_floor) nor the room (then the grid scrolls). The Pinned
  * column goes first when the screen is too narrow, then columns. Always
  * 1 <= columns <= the setting, w <= room_w, h <= room_h (when the room
  * is positive). */

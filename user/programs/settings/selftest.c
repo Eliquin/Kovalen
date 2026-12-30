@@ -1058,6 +1058,7 @@ static void test_anchors(void)
         { "personalisation/panel", "Power", -EACCES },
         { "personalisation/panel", "Spacing across", -EACCES },
         { "personalisation/panel", "Margin", -EACCES },
+        { "personalisation/panel", "Limit the height", -EACCES },
         /* TK9: only High contrast is the person's (docs/AI.md 3.1; the
          * owner, 23 December 2026); the rest stays open to agents */
         { "accessibility", "High contrast", -EACCES },
@@ -2277,8 +2278,10 @@ hostile:
  * with the panel's power menu hidden, Lock and Power shown on and greyed
  * (the safe minimum) while the rest can still go; the grid's numbers
  * pulled into range however they arrive; Reset to defaults, greyed when
- * there is nothing to reset; hand-edited junk in the file drawn without
- * harm. In a settings folder of its own. */
+ * there is nothing to reset; (K1043) the height limit: off by default,
+ * the person turns it on and sets it, an agent refused, values pulled
+ * into range, Reset takes it away; hand-edited junk in the file drawn
+ * without harm. In a settings folder of its own. */
 static bool meaning_line(kui_ui *ui, const char *name, char *line, size_t size)
 {
     static char text[262144];
@@ -2419,6 +2422,59 @@ static void test_launcher_section(void)
         CHECK_EQ(panel_launcher_test_send("margin", 0, 40, KUI_SOURCE_AGENT), 0);
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "margin", -1), 12);
         CHECK_EQ(panel_launcher_test_send("nonsense", 0, 0, KUI_SOURCE_PERSON), -EINVAL);
+        /* (K1043) the most height: off by default, its spin box greyed */
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
+        kui_id limit = parts_anchor_control("Limit the height");
+        kui_id most = parts_anchor_control("Maximum height");
+        CHECK(limit != 0 && most != 0);
+        CHECK_EQ(kui_act(ui, most, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0), -EPERM);
+        CHECK_EQ(panel_launcher_test_send("max_height", 0, 350, KUI_SOURCE_PERSON), 0);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);  /* stale */
+        /* an agent may not turn it on */
+        CHECK_EQ(kui_act(ui, limit, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7), -EACCES);
+        CHECK_EQ(panel_launcher_test_send("limit", 0, 1, KUI_SOURCE_AGENT), 0);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
+        /* the person: on (480 to start), the switch drawn on, the box free */
+        CHECK_EQ(kui_act(ui, limit, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+        launcher_redescribe(a);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 480);
+        char line[512];
+        CHECK(meaning_line(ui, "Limit the launcher's height", line, sizeof line) &&
+              strstr(line, "checked") != NULL);
+        CHECK_EQ(kui_act(ui, most, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0), 0);
+        CHECK_EQ(kui_act_value(ui, most, 500, KUI_SOURCE_PERSON, 0), 0);
+        launcher_redescribe(a);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 500);
+        CHECK_EQ(kui_act_value(ui, most, 300, KUI_SOURCE_AGENT, 7), -EACCES);
+        static const struct { int64_t value, want; } heights[] = {
+            { 350, 350 }, { 5, 260 }, { 0, 260 }, { -9, 260 }, { (int64_t)1 << 40, 4000 },
+            { 4001, 4000 }, { 1000, 1000 },
+        };
+        for (size_t i = 0; i < sizeof heights / sizeof heights[0]; i++) {
+            CHECK_EQ(panel_launcher_test_send("max_height", 0, heights[i].value,
+                                              KUI_SOURCE_PERSON), 0);
+            int64_t got = settings_get_int(app.desktop, "launcher", "max_height", -999);
+            checks++;
+            if (got != heights[i].want) {
+                failures++;
+                printf("settings selftest: FAILED: launcher max height %lld kept as %lld, "
+                       "wanted %lld\n", (long long)heights[i].value, (long long)got,
+                       (long long)heights[i].want);
+            }
+        }
+        CHECK_EQ(panel_launcher_test_send("max_height", 0, 700, KUI_SOURCE_AGENT), 0);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 1000);
+        /* off by the person: no limit, the box greyed again; on again */
+        CHECK_EQ(kui_act(ui, limit, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+        launcher_redescribe(a);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
+        CHECK(meaning_line(ui, "Limit the launcher's height", line, sizeof line) &&
+              strstr(line, "checked") == NULL);
+        CHECK_EQ(kui_act(ui, most, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0), -EPERM);
+        CHECK_EQ(panel_launcher_test_send("limit", 0, 1, KUI_SOURCE_PERSON), 0);
+        CHECK_EQ(panel_launcher_test_send("limit", 0, 1, KUI_SOURCE_PERSON), 0);  /* stale */
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 480);
+        CHECK_EQ(panel_launcher_test_send("max_height", 0, 320, KUI_SOURCE_PERSON), 0);
         /* Reset: live now, then the defaults (the keys gone), the
          * buttons left as they were */
         CHECK_EQ(panel_launcher_test_send("tool", 1, 0, KUI_SOURCE_PERSON), 0);
@@ -2430,8 +2486,8 @@ static void test_launcher_section(void)
         /* (the user's keys gone: /res/defaults/desktop.conf's values, which
          * are launcher_prefs.h's defaults) */
         static const char *const grid_keys[] = { "columns", "column_spacing", "row_spacing",
-                                                 "margin" };
-        for (size_t i = 0; i < 4; i++) {
+                                                 "margin", "max_height" };
+        for (size_t i = 0; i < 5; i++) {
             enum settings_source from = SETTINGS_FROM_USER;
             (void)settings_type_of(app.desktop, "launcher", grid_keys[i], &from);
             CHECK(from != SETTINGS_FROM_USER);
@@ -2440,6 +2496,7 @@ static void test_launcher_section(void)
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "column_spacing", -1), 110);
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "row_spacing", -1), 104);
         CHECK_EQ(settings_get_int(app.desktop, "launcher", "margin", -1), 25);
+        CHECK_EQ(settings_get_int(app.desktop, "launcher", "max_height", -1), 0);
         CHECK_STR(launcher_hidden_now(), "search");
         CHECK_EQ(kui_act(ui, parts_anchor_control("Reset to defaults"), KUI_ACT_FOCUS,
                          KUI_SOURCE_PERSON, 0), -EPERM);
@@ -2448,7 +2505,10 @@ static void test_launcher_section(void)
                                      "lock,,\tpower power HOME zzzzzzzzzzzzzzzzzzzzzzzz"), 0);
         CHECK_EQ(settings_set_int(app.desktop, "launcher", "columns", INT64_MIN), 0);
         CHECK_EQ(settings_set_string(app.desktop, "launcher", "row_spacing", "wide"), 0);
+        CHECK_EQ(settings_set_int(app.desktop, "launcher", "max_height", INT64_MAX), 0);
         launcher_redescribe(a);
+        CHECK(meaning_line(ui, "Limit the launcher's height", line, sizeof line) &&
+              strstr(line, "checked") != NULL);
         launcher_switch_is(ui, "Lock", false, false);
         launcher_switch_is(ui, "Power", false, false);
         launcher_switch_is(ui, "Home folder", true, false);
@@ -2456,6 +2516,117 @@ static void test_launcher_section(void)
     }
     settings_close(app.desktop);
     app.desktop = saved;
+    (void)delete_tree(folder, &rep, NULL);
+}
+
+/* K1042: Settings > Storage, Copying and moving. The owner clicked
+ * "Verify copies" and "Notify me when all transfers are done" on the
+ * Legion and neither moved: update() read the message's choice byte
+ * (always 0 for a switch) instead of its value, so every click wrote
+ * "off". Each switch is clicked here as the person, through kui, the
+ * way a mouse does: it flips, the drawn switch says so, the file on disk
+ * says so (opened afresh), and a second click turns it back. "When a
+ * name is taken" (a segmented choice) the same way. In a settings folder
+ * of its own. */
+static bool control_line(kui_ui *ui, kui_id id, char *line, size_t size)
+{
+    static char text[262144];
+    size_t n = kui_meaning(ui, text, sizeof text);
+    CHECK(n < sizeof text);
+    char want[32];
+    snprintf(want, sizeof want, " id=%016llx", (unsigned long long)id);
+    const char *at = strstr(text, want);
+    if (at == NULL)
+        return false;
+    const char *start = at, *end = strchr(at, '\n');
+    while (start > text && start[-1] != '\n')
+        start--;
+    size_t len = end != NULL ? (size_t)(end - start) : strlen(start);
+    if (len >= size)
+        len = size - 1;
+    memcpy(line, start, len);
+    line[len] = '\0';
+    return true;
+}
+
+static bool storage_on_disk(const char *folder, const char *key)
+{
+    struct settings *fresh = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+    CHECK(fresh != NULL);
+    bool on = fresh != NULL && settings_get_bool(fresh, "files", key, false);
+    settings_close(fresh);
+    return on;
+}
+
+static void test_storage_switches(void)
+{
+    char folder[64];
+    snprintf(folder, sizeof folder, "/tmp/settings-storage-%ld", (long)getpid());
+    struct op_report rep = { 0 };
+    (void)delete_tree(folder, &rep, NULL);
+    CHECK_EQ(dir_create(folder), 0);
+    struct settings *saved = app.system;
+    app.system = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+    CHECK(app.system != NULL);
+    if (app.system == NULL) {
+        app.system = saved;
+        return;
+    }
+    static const struct { const char *row, *key; } sw[] = {
+        { "Verify copies", "verify_copies" },
+        { "Notify me when all transfers are done", "notify_done" },
+    };
+    kui_app *a = NULL;
+    int r = settings_headless_start("storage", 900, 2400, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0) {
+        kui_ui *ui = kui_app_ui(a);
+        CHECK_EQ(settings_headless_settle(a, 900, 2400, 4), 0);
+        for (size_t i = 0; i < sizeof sw / sizeof sw[0]; i++) {
+            for (int click = 0; click < 2; click++) {
+                bool want = click == 0;     /* on, then off again */
+                kui_id id = parts_anchor_control(sw[i].row);
+                CHECK(id != 0);
+                CHECK_EQ(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+                CHECK_EQ(settings_headless_settle(a, 900, 2400, 4), 0);
+                struct system_prefs p;
+                app_system_prefs(&p);
+                bool held = i == 0 ? p.verify_copies : p.notify_done;
+                char line[512];
+                bool drawn = control_line(ui, id, line, sizeof line) &&
+                             (strstr(line, "checked") != NULL);
+                bool disk = storage_on_disk(folder, sw[i].key);
+                checks++;
+                if (held != want || drawn != want || disk != want) {
+                    failures++;
+                    printf("settings selftest: FAILED: storage switch \"%s\" click %d: "
+                           "read %d, drawn %d, on disk %d (wanted %d)\n", sw[i].row,
+                           click + 1, held, drawn, disk, want);
+                }
+                /* the other switch is left as it was (off) */
+                CHECK(!storage_on_disk(folder, sw[1 - i].key));
+            }
+        }
+        /* When a name is taken: Rename, then Ask me again */
+        kui_id clash = parts_anchor_control("When a name is taken");
+        CHECK(clash != 0);
+        static const char *const names[] = { "ask", "rename" };
+        for (int pick = 1; pick >= 0; pick--) {
+            CHECK_EQ(kui_act(ui, kui_child_id(clash, kui_key_n("seg", (uint64_t)pick)),
+                             KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0), 0);
+            CHECK_EQ(settings_headless_settle(a, 900, 2400, 4), 0);
+            struct settings *fresh = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+            CHECK(fresh != NULL);
+            if (fresh != NULL)
+                CHECK_STR(settings_get_string(fresh, "files", "name_clash", ""), names[pick]);
+            settings_close(fresh);
+        }
+        settings_headless_end(a);
+    }
+    settings_remove_all(app.system);
+    settings_save(app.system);
+    settings_close(app.system);
+    app.system = saved;
     (void)delete_tree(folder, &rep, NULL);
 }
 
@@ -2469,9 +2640,9 @@ static void test_launcher_section(void)
  * high-contrast themes (a change of look changes a hash: the picture is
  * looked at, then the number made again).
  */
-#define GOLDEN_FIREWALL_DARK      0xe896482bd39b0ff1ull
-#define GOLDEN_FIREWALL_LIGHT     0x698b86515e8e5975ull
-#define GOLDEN_FIREWALL_CONTRAST  0x1887b646f648a384ull
+#define GOLDEN_FIREWALL_DARK      0x5b8b017be78885e3ull
+#define GOLDEN_FIREWALL_LIGHT     0x81c8f75ac74cb3e8ull
+#define GOLDEN_FIREWALL_CONTRAST  0x489c87cd56fe2ea2ull
 #define GOLDEN_ROUTER_DARK        0xff38e8b676873566ull
 #define GOLDEN_ROUTER_LIGHT       0x3b5c5e74e43b4bedull
 #define GOLDEN_ROUTER_CONTRAST    0xd0f8c6c45965ad5dull
@@ -2533,6 +2704,23 @@ static int draw_section_picture(const char *name, int theme, int32_t w, int32_t 
 
 static void test_firewall_view(void)
 {
+    /* K1044: the note's examples are rules the firewall command takes
+     * (the same parser); "block in with" is not one ("with" is both). */
+    for (size_t i = 0; i < 2; i++) {
+        struct net_fw_rule2 ex;
+        checks++;
+        if (!net_fw_rule2_parse(firewall_rule_examples[i], &ex)) {
+            failures++;
+            printf("settings selftest: FAILED: firewall example '%s' is refused\n",
+                   firewall_rule_examples[i]);
+        }
+    }
+    {
+        struct net_fw_rule2 ex;
+        CHECK(!net_fw_rule2_parse("block in with 10.0.0.5", &ex));  /* the old one */
+        CHECK(net_fw_rule2_parse(firewall_rule_examples[0], &ex) &&
+              ex.action == NET_FW_BLOCK && ex.direction == NET_FW_BOTH && ex.prefix == 32);
+    }
     /* Which rules are the "Allowed ports" (the kernel's is_v1). */
     struct net_fw_rule2 port = { .action = NET_FW_ALLOW, .direction = NET_FW_IN,
                                  .protocol = NET_FW_PROTO_TCP, .port_first = 22,
@@ -2704,17 +2892,17 @@ static void test_pictures(void)
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xafd90f319f3705dfull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x54ac8dfad09be412ull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
-        [SETTINGS_SCENE_PANEL]         = { "panel", 0x986d887eb485a8afull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0xa0f60052b136557full },
         [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x13b03784ad069b20ull },
-        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0x114a18d1347de3d9ull },
-        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0x3a0f073c6841a17dull },
+        [SETTINGS_SCENE_PANEL_CONTRAST] = { "panel-contrast", 0xe48fe33b1f45e039ull },
+        [SETTINGS_SCENE_PANEL_LIGHT]    = { "panel-light", 0xac199243dd0a4aadull },
         [SETTINGS_SCENE_DEFAULTS]       = { "defaults", 0x6c44dd20ac410daeull },
         [SETTINGS_SCENE_DESKTOP_ICONS]          = { "desktop-icons", 0x4c2e19e8c7d0973cull },
         [SETTINGS_SCENE_DESKTOP_ICONS_LIGHT]    = { "desktop-icons-light", 0xba3491f2a3a39807ull },
         [SETTINGS_SCENE_DESKTOP_ICONS_CONTRAST] = { "desktop-icons-contrast", 0xb4ac21cacd5da728ull },
-        [SETTINGS_SCENE_LAUNCHER]          = { "launcher", 0xd051ba977d6b8c72ull },
-        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "launcher-light", 0x3b47b2853b6c9b08ull },
-        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "launcher-contrast", 0x0476f30ccd20856bull },
+        [SETTINGS_SCENE_LAUNCHER]          = { "launcher", 0xa1ed46eac2603bc7ull },
+        [SETTINGS_SCENE_LAUNCHER_LIGHT]    = { "launcher-light", 0xad4cba9ef2c97bd7ull },
+        [SETTINGS_SCENE_LAUNCHER_CONTRAST] = { "launcher-contrast", 0xd233aac007bf6351ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;
@@ -2775,6 +2963,7 @@ int selftest_run(void)
     test_sound_names();
     test_sidebar();
     test_launcher_section();
+    test_storage_switches();
     test_defaults();
     test_trash();
     test_clipboard();

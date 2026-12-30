@@ -375,7 +375,12 @@ static void view(kui_ui *ui)
 
 static void update(int id, int value, const struct kui_msg *m)
 {
-    (void)m;
+    /* A switch's state comes in m->value: `value` is the CHOICE byte of
+     * its message (page_msg), always 0 for a switch's PM(id). Reading
+     * `value` here wrote "off" at every click, so the switches never
+     * moved (K1042). A self-test may call with m NULL and the state in
+     * `value` (as the Clipboard page allows). */
+    bool on = m != NULL ? m->value != 0 : value != 0;
     if (id == ID_NAME_CLASH && value >= SYSTEM_CLASH_ASK && value <= SYSTEM_CLASH_RENAME) {
         struct system_prefs p;
         app_system_prefs(&p);
@@ -388,8 +393,8 @@ static void update(int id, int value, const struct kui_msg *m)
     if (id == ID_VERIFY_COPIES) {
         struct system_prefs p;
         app_system_prefs(&p);
-        if (p.verify_copies != (value != 0)) {
-            p.verify_copies = value != 0;
+        if (p.verify_copies != on) {
+            p.verify_copies = on;
             app_save_system(&p);
         }
         return;
@@ -397,8 +402,8 @@ static void update(int id, int value, const struct kui_msg *m)
     if (id == ID_NOTIFY_DONE) {
         struct system_prefs p;
         app_system_prefs(&p);
-        if (p.notify_done != (value != 0)) {
-            p.notify_done = value != 0;
+        if (p.notify_done != on) {
+            p.notify_done = on;
             app_save_system(&p);
         }
         return;
@@ -428,7 +433,10 @@ const struct page page_storage = {
                 "Memory disk=Volumes|tmp=Volumes|Open Disks|Partitions=Open Disks|"
                 "Format=Open Disks|Disks=Open Disks|When a name is taken|"
                 "Name clash=When a name is taken|Replace=When a name is taken|"
-                "Keep both=When a name is taken|Copying and moving=When a name is taken",
+                "Keep both=When a name is taken|Copying and moving=When a name is taken|"
+                "Verify copies|Checksums=Verify copies|"
+                "Notify me when all transfers are done|"
+                "Transfers done=Notify me when all transfers are done",
     .icon = ICON_STORAGE,
     .enter = enter,
     .view = view,

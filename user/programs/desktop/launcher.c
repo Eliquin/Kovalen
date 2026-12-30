@@ -1075,7 +1075,8 @@ static bool read_prefs(void)
                         settings_get_int(st, "launcher", "column_spacing",
                                          LAUNCHER_COLUMN_DEFAULT),
                         settings_get_int(st, "launcher", "row_spacing", LAUNCHER_ROW_DEFAULT),
-                        settings_get_int(st, "launcher", "margin", LAUNCHER_MARGIN_DEFAULT));
+                        settings_get_int(st, "launcher", "margin", LAUNCHER_MARGIN_DEFAULT),
+                        settings_get_int(st, "launcher", "max_height", 0));
     bool power = panel_items_shown(panel_arrangement(), PANEL_ITEM_POWER);
     bool pinned = settings_get_bool(st, "launcher", "show_pinned", true);
     bool changed = memcmp(&p, &lc.prefs, sizeof p) != 0 || power != lc.panel_power ||
