@@ -930,6 +930,13 @@ int homes_create(const char *name, uint32_t uid)
     return err;
 }
 
+static void (*retire_test_hook)(void);  /* tests (K992): as the deleting starts */
+
+void homes_test_retire_hook(void (*hook)(void))
+{
+    __atomic_store_n(&retire_test_hook, hook, __ATOMIC_RELEASE);
+}
+
 int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size)
 {
     char path[FILE_PATH_MAX];
@@ -941,10 +948,29 @@ int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size
     struct cred old = become_root(&switched);
     mutex_lock(&homes_lock);
     int err = 0;
+    char doomed[FILE_PATH_MAX];
+    doomed[0] = '\0';
     if (!exists(path)) {
         err = 0;
     } else if (delete_files) {
-        err = tree_delete(path, NULL);
+        /* Out of the way first, deleted after (audit 8, K992): a whole
+         * home can take minutes, and homes_lock held all that time kept
+         * the next login (and with it every SYS_SESSION call) waiting.
+         * The new name can never be an account's ('.' isn't allowed), so
+         * what a failed delete leaves is root's and nobody's home - even
+         * on FAT32, where a home's owner comes from its folder's name. */
+        err = -EEXIST;
+        for (int n = 1; n < 100 && err == -EEXIST; n++) {
+            int made = n == 1 ? path_join(doomed, sizeof doomed, "%s.deleting", path)
+                              : path_join(doomed, sizeof doomed, "%s.deleting%d", path, n);
+            err = made < 0 ? made : exists(doomed) ? -EEXIST : vfs_rename(path, doomed);
+        }
+        if (err == 0) {
+            give(doomed, UID_ROOT);
+        } else {
+            doomed[0] = '\0';
+            err = tree_delete(path, NULL);  /* can't be moved (open on FAT): here */
+        }
     } else {
         /* "NAME.old" can never be an account's name ('.' isn't allowed),
          * so the files stay root's - even if NAME is made again later. */
@@ -962,13 +988,21 @@ int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size
         }
     }
     mutex_unlock(&homes_lock);
+    if (doomed[0] != '\0') {
+        void (*hook)(void) = __atomic_exchange_n(&retire_test_hook, NULL, __ATOMIC_ACQ_REL);
+        if (hook != NULL)
+            hook();
+        err = tree_delete(doomed, NULL);
+    }
     restore(switched, old);
     return err;
 }
 
 int homes_session_begin(const char *name, uint32_t uid, char *home_out)
 {
+    mutex_lock(&homes_lock);            /* its readers hold it (audit 8, K996) */
     strlcpy(session_name, name, sizeof session_name);
+    mutex_unlock(&homes_lock);
     char settings[FILE_PATH_MAX];
     if (path_join(home_out, FILE_PATH_MAX, HOME_PATH "/%s", name) < 0 ||
         path_join(settings, sizeof settings, "%s/" HOME_SETTINGS, home_out) < 0)

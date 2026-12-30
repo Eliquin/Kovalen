@@ -107,6 +107,9 @@ bool exec_policy_open(void);
  * execpolicy=off override on or off. */
 void exec_policy_test_reset(void);
 void exec_policy_test_open(bool open);
+/* For tests (K994): a one-shot hook exec_policy_allow calls after adding
+ * the place and before saving it (the place is not trusted then). */
+void exec_policy_test_allow_hook(void (*hook)(void));
 
 #define EXEC_POLICY_FILE   "exec-policy"      /* in the store folder */
 

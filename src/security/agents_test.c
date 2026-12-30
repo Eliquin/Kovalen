@@ -51,6 +51,7 @@
 #include "net/netaccess.h"
 #include "abi/socket.h"
 #include "sched/thread.h"
+#include "sync/mutex.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -1045,6 +1046,83 @@ KTEST(agent_start_handles_taken_back_by_a_revocation_meanwhile)
         vfs_close(file);
     }
     agent_remove(id, UID_ROOT);
+    teardown();
+}
+
+/* Audit 8 (K991): the pause never waits on a lock the agent can hold.
+ * A revocation's closing waits for each agent program's agent_map_lock
+ * (held by the agent across a file map or a receive that can fault on a
+ * slow disk) with control_mutex held; the pause and the stop key took
+ * control_mutex too, so they waited on the agent they were to stop. Here
+ * this thread holds the program's agent_map_lock as such an agent would. */
+struct stall {
+    uint32_t id, grant;
+    int      result;
+    bool     done;
+};
+
+static int stall_revoke(void *argument)
+{
+    struct stall *s = argument;
+    s->result = agent_revoke(s->id, s->grant, UID_ROOT);
+    __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int stall_pause(void *argument)
+{
+    struct stall *s = argument;
+    s->result = agent_set_paused(s->id, true, UID_ROOT);
+    __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static bool done_within(struct stall *s, uint64_t ms)
+{
+    for (uint64_t i = 0; i < ms / 10 && !__atomic_load_n(&s->done, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(10);
+    return __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
+}
+
+KTEST(agent_pause_never_waits_on_a_lock_the_agent_holds)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-stall", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "read " IN);
+    KCHECK(g > 0);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *one = NULL;
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, NULL, NULL,
+                                  NULL, id, &one), 0);
+    if (one != NULL && g > 0) {
+        struct stall revoke = { id, (uint32_t)g, 1, false }, pause = { id, 0, 1, false };
+        mutex_lock(&one->agent_map_lock);          /* the agent, in a slow file map */
+        struct thread *r = thread_create("kt-stall-revoke", stall_revoke, &revoke);
+        struct thread *p = NULL;
+        bool paused = false;
+        if (r != NULL) {
+            thread_sleep_ms(200);                   /* the closing waits on the lock */
+            p = thread_create("kt-stall-pause", stall_pause, &pause);
+            paused = p != NULL && done_within(&pause, 3000);
+        }
+        mutex_unlock(&one->agent_map_lock);
+        if (r != NULL)
+            thread_join(r);
+        if (p != NULL)
+            thread_join(p);
+        KCHECK(r != NULL && p != NULL);
+        KCHECK(paused);                             /* while the revocation still waited */
+        KCHECK_EQ(pause.result, 0);
+        KCHECK_EQ(revoke.result, 0);
+        KCHECK(process_is_suspended(one));
+    }
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    if (one != NULL) {
+        process_put(one);
+        KCHECK_EQ(finish(one, 5000), EXIT_KILLED);
+    }
     teardown();
 }
 

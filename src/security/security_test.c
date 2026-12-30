@@ -222,6 +222,13 @@ KTEST(security_events_are_kept_cleaned_and_rate_limited)
 
 /* -------------------------------------------------- execution control -- */
 
+static int unsaved_check = 1;
+
+static void check_while_unsaved(void)
+{
+    unsaved_check = exec_policy_check("/tmp/ktexec/hello");
+}
+
 KTEST(security_programs_run_only_from_trusted_places)
 {
     exec_policy_test_open(false);
@@ -245,7 +252,12 @@ KTEST(security_programs_run_only_from_trusted_places)
     KCHECK_EQ(exec_policy_allow("/", 0), -EINVAL);                 /* = execpolicy=off */
     KCHECK_EQ(exec_policy_allow("/tmp/ktexec", 0x8000), -EINVAL);  /* unknown flag */
     KCHECK_EQ(exec_policy_allow("/tmp/ktnothing", 0), -ENOENT);
+    /* K994: trusted only once saved - not between the add and the save. */
+    unsaved_check = 1;
+    exec_policy_test_allow_hook(check_while_unsaved);
     KCHECK_EQ(exec_policy_allow("/tmp/ktexec", 0), 0);
+    exec_policy_test_allow_hook(NULL);
+    KCHECK_EQ(unsaved_check, -EUNTRUSTED);
     KCHECK_EQ(exec_policy_allow("/tmp/ktexec", 0), -EEXIST);
     KCHECK_EQ(exec_policy_places(NULL, 0), places_before + 1);
     KCHECK_EQ(exec_policy_check("/tmp/ktexec/hello"), 0);

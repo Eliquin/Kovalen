@@ -176,11 +176,39 @@ static void drop_disk(struct block_device **dev)
 struct heard {
     int lines;
     bool switched;
+    bool probe;                 /* K993: check a password during the copy */
+    bool checked_during_copy;
 };
+
+/* K993: a password check during the setup's copy answers at once (it
+ * waited for the whole copy on work_lock before: an unlock of the lock
+ * screen could not happen until a setup ended). Static: a check that
+ * still waits when the setup gives up on it ends later. */
+static int  copy_check_result = 1;
+static bool copy_check_done;
+
+static int check_during_copy(void *argument)
+{
+    (void)argument;
+    copy_check_result = account_check_password("ktvalice", "alice pw", NULL);
+    __atomic_store_n(&copy_check_done, true, __ATOMIC_RELEASE);
+    return 0;
+}
 
 static void hear(const char *line, void *arg)
 {
     struct heard *h = arg;
+    if (h->probe && strncmp(line, "Copying", 7) == 0) {
+        copy_check_done = false;
+        struct thread *t = thread_create("kt-vault-check", check_during_copy, NULL);
+        for (int i = 0; t != NULL && i < 300 &&
+                        !__atomic_load_n(&copy_check_done, __ATOMIC_ACQUIRE); i++)
+            thread_sleep_ms(10);
+        h->checked_during_copy = __atomic_load_n(&copy_check_done, __ATOMIC_ACQUIRE) &&
+                                 copy_check_result == 0;
+        if (t != NULL)
+            thread_detach(t);
+    }
     h->lines++;
     if (strncmp(line, "Done.", 5) == 0)
         h->switched = true;
@@ -270,6 +298,7 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     /* Not root's password; then the real thing. */
     KCHECK_EQ(vault_test_setup("ktvault", "wrong", NULL, recovery, hear, &heard), -EACCES);
     uint64_t start = timer_uptime_ms();
+    heard.probe = true;
     int err = vault_test_setup("ktvault", ROOT_PW, NULL, recovery, hear, &heard);
     klog_info("vault test: set up in %lu ms, %d lines of progress", timer_uptime_ms() - start,
               heard.lines);
@@ -279,6 +308,7 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
         drop_disk(&disk);
     KCHECK_EQ(err, 0);
     KCHECK(heard.switched && heard.lines >= 5);
+    KCHECK(heard.checked_during_copy);
     KCHECK_EQ(strlen(recovery), 39u);
     KCHECK_EQ(vault_test_setup("ktvault", ROOT_PW, NULL, recovery, NULL, NULL), -EEXIST);
 

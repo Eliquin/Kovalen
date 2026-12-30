@@ -136,4 +136,8 @@ void homes_leave_vault(void);
  * runner's console session doesn't hold it where it is). */
 void homes_test_choose(void);
 
+/* For tests (K992): a one-shot hook homes_retire calls as it starts to
+ * delete a home it has moved out of the way (homes_lock not held). */
+void homes_test_retire_hook(void (*hook)(void));
+
 #endif

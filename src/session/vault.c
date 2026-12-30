@@ -59,6 +59,13 @@ static char found_name[BLOCK_NAME_MAX];
 static uint64_t found_generation;       /* block_generation() when last seen */
 static uint8_t found_id[16];
 static struct crypt_volume *volume;
+/* `homes setup` runs (under work_lock, minutes: the copy of every home):
+ * the volume is open but not ready (audit 8, K993). A password check then
+ * goes on without the vault (there is nothing of it to open), instead of
+ * waiting the whole copy for work_lock - before, a person who locked the
+ * screen during a setup could not unlock until it ended. Under
+ * state_lock. */
+static bool setting_up;
 static uint32_t failures;
 static bool hidden;                     /* vault_test_forget, vault_lock(forget):
                                          * not looked for */
@@ -499,6 +506,11 @@ int vault_before_password_check(const char *name, const char *password)
         return 0;
     if (!vault_scan())
         return 0;                       /* no encrypted homes here */
+    mutex_lock(&state_lock);
+    bool busy = setting_up;
+    mutex_unlock(&state_lock);
+    if (busy)
+        return 0;                       /* being set up: open, nothing to open (K993) */
     mutex_lock(&work_lock);
     mutex_lock(&state_lock);
     bool closed = volume == NULL;
@@ -673,6 +685,11 @@ void vault_password_known(const char *name, const char *password)
 {
     if (!vault_is_open() || !is_person(name))
         return;
+    mutex_lock(&state_lock);
+    bool busy = setting_up;
+    mutex_unlock(&state_lock);
+    if (busy)
+        return;                         /* (K993: the next right password gives it) */
     if (strcmp(name, "root") == 0)
         note_root_password(password);
     mutex_lock(&work_lock);
@@ -1195,6 +1212,7 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     if (err == 0) {
         mutex_lock(&state_lock);
         volume = v;                     /* (not READY: homes.c leaves it alone) */
+        setting_up = true;
         mutex_unlock(&state_lock);
         say(&c, "Making ext4 inside it...");
         err = ext4_format(crypt_device(v), "Kovalen");
@@ -1279,6 +1297,7 @@ static int setup(const char *device, const char *root_password, bool allow_whole
             cred_end_system_work(saved);
             mutex_lock(&state_lock);
             volume = NULL;
+            setting_up = false;
             mutex_unlock(&state_lock);
             /* Writes its disk refused stay in the volume (crypt_close
              * -EIO: block.h, WHEN WRITES FAIL); here they are a setup that
@@ -1303,6 +1322,7 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     }
     mutex_lock(&state_lock);
     remember_found_locked(dev, info.volume_id);     /* by name: no reference (K495) */
+    setting_up = false;
     mutex_unlock(&state_lock);
     kfree(c.buffer);
     mutex_unlock(&work_lock);

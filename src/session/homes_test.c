@@ -21,6 +21,7 @@
 #include "lib/format.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "sched/thread.h"
 
 #define VOL     "/tmp/kthome"
 
@@ -500,4 +501,55 @@ KTEST(config_not_shown_is_read_only_and_said)
     KCHECK_EQ(put(CONFIG_PATH "/ktcfg-test", "x"), 0);
     KCHECK_EQ(vfs_unlink(CONFIG_PATH "/ktcfg-test"), 0);
     KCHECK_EQ(tree_delete(HOME_PATH "/ktcfg", NULL), 0);
+}
+
+/* Audit 8 (K992): deleting a whole home happens with homes_lock free -
+ * moved out of the way under it (to NAME.deleting, a name no account can
+ * have), deleted after. Before, the next login and every SYS_SESSION call
+ * waited for the whole delete. The hook runs as the deleting starts: the
+ * lock must be free then. */
+static bool retire_lock_free;
+static bool retire_moved;
+
+static int retire_probe(void *argument)
+{
+    (void)argument;
+    (void)homes_released();             /* takes homes_lock */
+    __atomic_store_n(&retire_lock_free, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void retire_hook(void)
+{
+    retire_moved = stat_of(HOME_PATH "/ktretire") == -ENOENT &&
+                   stat_of(HOME_PATH "/ktretire.deleting") == 0;
+    struct thread *t = thread_create("kt-retire-probe", retire_probe, NULL);
+    if (t == NULL)
+        return;
+    for (int i = 0; i < 200 && !__atomic_load_n(&retire_lock_free, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(10);
+    thread_detach(t);                   /* (it ends by itself once the lock is free) */
+}
+
+KTEST(a_home_is_deleted_without_holding_the_homes_lock)
+{
+    struct cred saved = cred_set_current(CRED_ROOT);
+    vfs_mkdir(HOME_PATH "/ktretire");
+    vfs_mkdir(HOME_PATH "/ktretire/Documents");
+    char path[FILE_PATH_MAX];
+    for (int i = 0; i < 20; i++) {
+        ksnprintf(path, sizeof path, HOME_PATH "/ktretire/Documents/f%d.txt", i);
+        put(path, "a file of the home being deleted");
+    }
+    cred_set_current(saved);
+    retire_lock_free = retire_moved = false;
+    homes_test_retire_hook(retire_hook);
+    char kept[FILE_PATH_MAX];
+    int err = homes_retire("ktretire", true, kept, sizeof kept);
+    homes_test_retire_hook(NULL);
+    KCHECK_EQ(err, 0);
+    KCHECK(retire_moved);
+    KCHECK(__atomic_load_n(&retire_lock_free, __ATOMIC_ACQUIRE));
+    KCHECK_EQ(stat_of(HOME_PATH "/ktretire"), -ENOENT);
+    KCHECK_EQ(stat_of(HOME_PATH "/ktretire.deleting"), -ENOENT);
 }

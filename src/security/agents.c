@@ -145,6 +145,15 @@ static uint32_t        log_cursor;          /* round robin for the writer */
 /* Changes (create, grant, revoke, remove) one at a time, so a revocation's
  * closing of handles never races a new grant's. Never held by a check. */
 static struct mutex    control_mutex = MUTEX_INIT(control_mutex, "agent control");
+/* Pause and resume one at a time (a state flip and its walk), apart from
+ * control_mutex (audit 8, K991): a revocation's closing holds
+ * control_mutex while it waits for each of the agent's programs'
+ * agent_map_lock, which the agent itself holds across a file map or a
+ * receive that may fault on a slow or pulled disk - so the stop key,
+ * waiting for control_mutex, waited on the agent it was meant to stop.
+ * The pause takes no lock an agent can hold: only this, agents_lock and
+ * the process lock. */
+static struct mutex    pause_mutex = MUTEX_INIT(pause_mutex, "agent pause");
 /* The thread that ends timed grants. */
 static struct wait_queue expiry_queue = WAIT_QUEUE_INIT(expiry_queue, "agent grants ending");
 static bool            expiry_started;
@@ -1471,7 +1480,7 @@ static int set_paused(uint32_t id, bool pause, uint32_t by, const char *detail, 
 {
     uint64_t up;
     int64_t when = clock_now(&up);
-    mutex_lock(&control_mutex);
+    mutex_lock(&pause_mutex);
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(id);
     int err = a == NULL ? -ESRCH
@@ -1491,7 +1500,7 @@ static int set_paused(uint32_t id, bool pause, uint32_t by, const char *detail, 
     size_t n = 0;
     if (err == 0)
         n = for_each_program(id, suspend_one, &pause);
-    mutex_unlock(&control_mutex);
+    mutex_unlock(&pause_mutex);
     if (err == 0 && !quiet)
         security_event(SECURITY_EVENT_AGENT, by, current_pid(), name, "%s (%lu program(s))",
                        pause ? "paused" : "resumed", (unsigned long)n);
