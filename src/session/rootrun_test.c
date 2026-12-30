@@ -704,6 +704,22 @@ static void end_spawned(struct process *p)
         process_release(p);
 }
 
+/* The account's program count, once it is back to `want` or `ms` passed:
+ * a program leaves the count when its last reference goes, which on
+ * several CPUs can be a moment after the wait saw it end (the scheduler
+ * drops its thread's reference once that thread's stack is freed). */
+static uint32_t account_settles(uint32_t uid, uint32_t want, uint64_t ms)
+{
+    uint64_t until = timer_uptime_ms() + ms;
+    uint32_t now = 0, threads = 0;
+    for (;;) {
+        process_account_use(uid, &now, &threads);
+        if (now == want || timer_uptime_ms() >= until)
+            return now;
+        thread_sleep_ms(5);
+    }
+}
+
 /* K539 final review (owner, 25 December 2026): the root dialog's program
  * and everything under it keep to the dialog's allow-list. A root task
  * starting a shell is refused and logged whole, with the rule; an allowed
@@ -978,6 +994,6 @@ KTEST(root_dialog_refused_job_uses_up_the_naming)
     rootrun_test_name(0, 0);
     end_spawned(p);
     /* Nothing of it is left counted against the account (K936). */
-    process_account_use(1000, &after, &threads);
+    after = account_settles(1000, before, 2000);
     KCHECK_EQ(after, before);
 }

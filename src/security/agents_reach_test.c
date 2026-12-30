@@ -672,7 +672,15 @@ KTEST(an_account_cannot_fill_the_process_table)
         finish(held[i], 5000);
     }
     kfree(held);
-    process_account_use(UID_USER, &now, &threads);
+    /* Each leaves the count when its last reference goes - on several
+     * CPUs a moment after the wait saw it end: waited for, bounded. */
+    uint64_t until = timer_uptime_ms() + 2000;
+    for (;;) {
+        process_account_use(UID_USER, &now, &threads);
+        if (now == before || timer_uptime_ms() >= until)
+            break;
+        thread_sleep_ms(5);
+    }
     KCHECK_EQ(now, before);
 }
 
