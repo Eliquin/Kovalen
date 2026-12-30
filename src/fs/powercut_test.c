@@ -176,6 +176,9 @@ struct op {
     int (*prepare)(void);                   /* on the mounted fresh volume */
     int (*run)(void);                       /* the operation               */
     enum outcome (*judge)(char *why, size_t size);
+    /* The check after a cut may find lost space only, nothing worse: an
+     * operation whose order of writes is the point (K1008). */
+    bool strict;
 };
 
 static int prepare_nothing(void) { return 0; }
@@ -353,15 +356,15 @@ static enum outcome judge_save(char *why, size_t size)
 }
 
 static const struct op ops[] = {
-    { "create",  prepare_nothing, run_create,  judge_create  },
-    { "replace", prepare_replace, run_replace, judge_replace },
-    { "rename",  prepare_rename,  run_rename,  judge_rename  },
-    { "grow",    prepare_old,     run_grow,    judge_grow    },
-    { "delete",  prepare_old,     run_delete,  judge_delete  },
-    { "mkdir",   prepare_nothing, run_mkdir,   judge_mkdir   },
-    { "save",    prepare_old,     run_save,    judge_save    },
-    { "overwrite", prepare_old,   run_overwrite, judge_overwrite },
-    { "mkdir2",  prepare_stale,   run_mkdir,   judge_mkdir   },
+    { "create",  prepare_nothing, run_create,  judge_create,  false },
+    { "replace", prepare_replace, run_replace, judge_replace, false },
+    { "rename",  prepare_rename,  run_rename,  judge_rename,  false },
+    { "grow",    prepare_old,     run_grow,    judge_grow,    false },
+    { "delete",  prepare_old,     run_delete,  judge_delete,  false },
+    { "mkdir",   prepare_nothing, run_mkdir,   judge_mkdir,   false },
+    { "save",    prepare_old,     run_save,    judge_save,    false },
+    { "overwrite", prepare_old,   run_overwrite, judge_overwrite, true },
+    { "mkdir2",  prepare_stale,   run_mkdir,   judge_mkdir,   true },
 };
 
 /* ------------------------------------------------------------ the cuts -- */
@@ -413,6 +416,10 @@ static void cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v, const 
                         err < 0 ? error_name(err) : "", check.what);
             KCHECK_EQ(err, 0);
             KCHECK_EQ(check.left, 0);
+            if (err == 0 && op->strict && check.harmful > 0)
+                kprintf("\n    %s %s, writes %s after %lu: before the repair: %s", fs, op->name,
+                        mode_names[mode], (unsigned long)cut, check.what);
+            KCHECK(!op->strict || check.harmful == 0);
             repaired += check.repaired;
 
             /* What the files say. */

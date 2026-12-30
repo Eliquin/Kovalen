@@ -806,14 +806,20 @@ KTEST(fat_new_name_over_the_end_marker_keeps_stale_entries_hidden)
                 break;
             }
     }
-    KCHECK(at != UINT64_MAX && offset + 96 <= 512);
-    if (at != UINT64_MAX && offset + 96 <= 512) {
+    /* Four stale entries from two slots after it on (one slot past the
+     * end marker): whether the new name takes one slot or two (a long
+     * name), some of them follow it. */
+    KCHECK(at != UINT64_MAX && offset + 192 <= 512);
+    if (at != UINT64_MAX && offset + 192 <= 512) {
         KCHECK_EQ(sector[offset + 32], 0);              /* the end marker */
-        uint8_t *stale = sector + offset + 64;
-        memcpy(stale, "STALE   TXT", 11);
-        stale[11] = 0x20;
-        stale[26] = 3;                                  /* cluster 3 */
-        stale[28] = 100;
+        for (unsigned k = 0; k < 4; k++) {
+            uint8_t *stale = sector + offset + 64 + 32 * k;
+            memcpy(stale, "STALE0  TXT", 11);
+            stale[5] = (uint8_t)('0' + k);
+            stale[11] = 0x20;
+            stale[26] = 3;                              /* cluster 3 */
+            stale[28] = 100;
+        }
         KCHECK_EQ(v.disk->ops->write(v.disk, at, 1, sector), 0);
     }
     kfree(sector);
