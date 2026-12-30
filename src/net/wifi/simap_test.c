@@ -1650,10 +1650,19 @@ static void forged_beacons_body(struct ktest_context *ktest_ctx)
         if (f[i] == WLAN_EID_DS_PARAMS)
             f[i + 2] = 11;
     wifi_hw_rx(&sim.hw, f, n, ap_signal[0], 11);
-    KCHECK(WAIT_UNTIL(wifi_test_forged_beacons() >= forged + 4, 2000));
+    /* Then a beacon of a network of its own: once it is listed, the four
+     * before it were looked at (the frames are taken in order). */
+    static const uint8_t sentinel[6] = { 0x02, 0xCC, 0xCC, 0xCC, 0xCC, 0x01 };
+    n = beacon(1, WLAN_MGMT_BEACON, NULL, f);
+    memcpy(f + 10, sentinel, 6);
+    memcpy(f + 16, sentinel, 6);
+    wifi_hw_rx(&sim.hw, f, n, -70, ap_channel[1]);
+    struct net_wifi_bss e;
+    KCHECK(WAIT_UNTIL(entry_of(sentinel, &e), 2000));
     KCHECK(entry_is_the_real_ap());
     KCHECK_EQ(status_now().signal_dbm, ap_signal[0]);
     KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
+    KCHECK_EQ(wifi_test_forged_beacons(), forged + 4);
 
     /* A flood from NET_WIFI_RESULTS_MAX + 12 made-up BSSIDs, louder than
      * ours: the list fills and turns over, our AP's entry stays. */
@@ -1669,7 +1678,6 @@ static void forged_beacons_body(struct ktest_context *ktest_ctx)
         if (i % 16 == 15)
             thread_sleep_ms(30);                /* (the ring holds 64) */
     }
-    struct net_wifi_bss e;
     KCHECK(WAIT_UNTIL(entry_of(last, &e), 2000));
     KCHECK(entry_is_the_real_ap());
     KCHECK_EQ(wifi_test_rx_dropped(), dropped);   /* (every one was looked at) */

@@ -820,13 +820,17 @@ static int connector_main(void *argument)
     return 0;
 }
 
+/* How the peer ends the simultaneous open: it acknowledges our SYN, it
+ * resets, or it says nothing more (the connect's time limit decides). */
+enum peer_answer { PEER_ACKS, PEER_RESETS, PEER_SILENT };
+
 static void simultaneous_connect_body(struct ktest_context *ktest_ctx, struct connector *k,
-                                      struct thread **thread, bool peer_refuses)
+                                      struct thread **thread, enum peer_answer answer)
 {
     KCHECK_EQ(sock_create(SOCKET_STREAM, &k->s), 0);
     if (k->s == NULL)
         return;
-    sock_setopt(k->s, SOCKET_OPT_SEND_TIMEOUT, 5000);
+    sock_setopt(k->s, SOCKET_OPT_SEND_TIMEOUT, answer == PEER_SILENT ? 800 : 5000);
     *thread = thread_create("kt tcp connector", connector_main, k);
     KCHECK(*thread != NULL);
     if (*thread == NULL)
@@ -842,35 +846,47 @@ static void simultaneous_connect_body(struct ktest_context *ktest_ctx, struct co
     KCHECK_EQ(synack.flags, F_SYN | F_ACK);
     KCHECK_EQ(state_of(k->s), SOCKET_STATE_SYN_RECEIVED);
     /* Half done: our SYN is not acknowledged yet, so the connect has not
-     * succeeded (before K1071 it returned 0 here). */
+     * succeeded - even when its waiter wakes for another reason (any
+     * wait may; before K1071 such a wake-up, or its time limit running
+     * out here, returned 0). */
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    sock_wake(k->s);
+    spin_unlock_irqrestore(&inet_lock, flags);
     thread_sleep_ms(200);
     KCHECK_EQ(__atomic_load_n(&k->done, __ATOMIC_ACQUIRE), 0);
     /* Another connect meanwhile: it is still in progress. */
     KCHECK_EQ(sock_connect(k->s, PEER, k->port), -EALREADY);
-    if (peer_refuses)
+    if (answer == PEER_RESETS)
         inject(k->port, syn.source_port, 501, 0, F_RST, 0, NULL, 0, NULL, 0);
-    else
+    else if (answer == PEER_ACKS)
         inject(k->port, syn.source_port, 501, syn.seq + 1, F_ACK, 4000, NULL, 0, NULL, 0);
-    uint64_t end = timer_uptime_ms() + 2000;
+    uint64_t end = timer_uptime_ms() + 3000;
     while (!__atomic_load_n(&k->done, __ATOMIC_ACQUIRE) && timer_uptime_ms() < end)
         thread_sleep_ms(2);
     KCHECK_EQ(__atomic_load_n(&k->done, __ATOMIC_ACQUIRE), 1);
-    if (peer_refuses) {
-        KCHECK_EQ(k->result, -ECONNREFUSED);
-        KCHECK_EQ(state_of(k->s), SOCKET_STATE_CLOSED);
-    } else {
+    switch (answer) {
+    case PEER_ACKS:
         KCHECK_EQ(k->result, 0);
         KCHECK_EQ(state_of(k->s), SOCKET_STATE_ESTABLISHED);
+        break;
+    case PEER_RESETS:
+        KCHECK_EQ(k->result, -ECONNREFUSED);
+        KCHECK_EQ(state_of(k->s), SOCKET_STATE_CLOSED);
+        break;
+    case PEER_SILENT:
+        KCHECK_EQ(k->result, -ETIMEDOUT);
+        KCHECK_EQ(state_of(k->s), SOCKET_STATE_CLOSED);
+        break;
     }
 }
 
 KTEST(tcp_connect_succeeds_only_when_a_simultaneous_open_is_complete)
 {
-    for (int refuse = 0; refuse < 2; refuse++) {
+    for (int answer = PEER_ACKS; answer <= PEER_SILENT; answer++) {
         harness_start(1500);
-        struct connector k = { .port = (uint16_t)(92 + refuse) };
+        struct connector k = { .port = (uint16_t)(92 + answer) };
         struct thread *thread = NULL;
-        simultaneous_connect_body(ktest_ctx, &k, &thread, refuse == 1);
+        simultaneous_connect_body(ktest_ctx, &k, &thread, (enum peer_answer)answer);
         abort_leftovers();                      /* (wakes a connect a failed check left) */
         if (thread != NULL)
             thread_join(thread);
