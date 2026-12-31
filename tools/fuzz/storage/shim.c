@@ -15,6 +15,7 @@
 #include "shim.h"
 #include "mm/kheap.h"
 #include "sync/mutex.h"
+#include "sched/thread.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "lib/panic.h"
@@ -78,6 +79,15 @@ void mutex_lock(struct mutex *m)       { (void)m; }
 void mutex_unlock(struct mutex *m)     { (void)m; }
 bool mutex_trylock(struct mutex *m)    { (void)m; return true; }
 bool mutex_is_held_by_me(struct mutex *m) { (void)m; return true; }
+
+/* One thread: msc.c records which thread runs a stick (K1313) and asks
+ * whether it is that thread. The fuzzer runs everything on its one thread,
+ * so one fixed, never-dereferenced address stands for it. */
+struct thread *thread_current(void)
+{
+    static char the_only_thread;
+    return (struct thread *)&the_only_thread;
+}
 
 void klog(enum klog_level level, const char *format, ...)
 {
@@ -321,6 +331,14 @@ __attribute__((weak)) bool block_in_use(struct block_device *dev)
 {
     (void)dev;
     return fuzz_block_users > 0;
+}
+
+/* The fuzzed disk is the only one: no second disk can carry the boot
+ * disk's id (K1410), so the twin check has nothing to find. Weak, like
+ * block_in_use: a harness that links block.c itself gets the real one. */
+__attribute__((weak)) void block_boot_mark_check(struct block_device *disk)
+{
+    (void)disk;
 }
 
 /* ----------------------------------------------------- sparse images -- */
