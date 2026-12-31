@@ -46,7 +46,9 @@ call (src/abi/security_app.h) and agent.h, the macros the freezer now locks
 SOCKET_CALL_DONTWAIT with SOCKET_OP_MASK, FILE_BENEATH_CHOWN, FILE_BENEATH_RIGHTS
 with `struct file_rights` and FILE_RIGHTS_KEEP (rights set only on the file a
 handle holds), ESHUTTINGDOWN, `struct hwinfo_shutdown` (HWINFO_POWER v4) and
-CONSOLE_INTERRUPT_WATCH (404 entries;
+CONSOLE_INTERRUPT_WATCH, and the live islands (WM_ISLAND_SET, WM_ISLAND_CLEAR,
+WM_EV_ISLAND, their structs with `generation`, the WM_ISLAND_* constants and rules;
+K1310 step 2) (497 entries;
 kovalen.h's struct file_save grew uid and gid: rebuild apps that use it): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
