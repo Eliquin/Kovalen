@@ -183,6 +183,8 @@ void iommu_test_fail_next_remap_flush(const struct pci_device *scope);
  * current entry (false: none). */
 void iommu_test_hpet_unit(const struct pci_device *dev, uint16_t source);
 bool iommu_test_hpet_entry(uint16_t *index);
+/* Remapping-entry flushes asked for since boot (K1080's test). */
+uint64_t iommu_test_remap_flushes(void);
 int  iommu_test_passthrough(const struct pci_device *dev);
 
 /* One refused DMA access or interrupt, as the IOMMU recorded it. */

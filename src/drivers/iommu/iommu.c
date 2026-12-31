@@ -1771,8 +1771,11 @@ void iommu_test_fail_next_remap_flush(const struct pci_device *scope)
 
 /* Make the unit forget its cached copy of remapping entry `index` (lock
  * held). False: it did not answer in time, or refused the request. */
+static uint64_t remap_flushes;          /* entry flushes asked for (atomic; tests) */
+
 static bool flush_remapping_entry(struct unit *u, int index)
 {
+    __atomic_add_fetch(&remap_flushes, 1, __ATOMIC_RELAXED);
     if (iec_failure_wanted)
         return false;                   /* (tests: iommu_test_fail_next_remap_flush) */
     return invalidate_iec(u, index);
@@ -1911,6 +1914,11 @@ void iommu_test_hpet_unit(const struct pci_device *dev, uint16_t source)
     test_hpet_dev = dev;
     test_hpet_source = source;
     mutex_unlock(&lock);
+}
+
+uint64_t iommu_test_remap_flushes(void)
+{
+    return __atomic_load_n(&remap_flushes, __ATOMIC_RELAXED);
 }
 
 bool iommu_test_hpet_entry(uint16_t *index)

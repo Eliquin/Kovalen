@@ -1082,8 +1082,12 @@ KTEST(iommu_hpet_entry_replacement_flushes_the_old_entry_first)
     /* 1. The replacement: a new entry (the lower, free one), and the old
      * one empty in the table. */
     uint16_t second = 0;
+    uint64_t flushes = iommu_test_remap_flushes();
     KCHECK_EQ(iommu_ir_map_hpet_nmi(0, &second), 1);
     KCHECK(second != first);
+    /* Two flushes: the old entry's (emptied) before it was freed, and the
+     * new one's (made). Before K1080 only the new one's. */
+    KCHECK_EQ(iommu_test_remap_flushes() - flushes, 2u);
     KCHECK(iommu_ir_entry(edu, first, &lo, &hi));
     KCHECK_EQ(lo, 0);
     KCHECK_EQ(hi, 0);

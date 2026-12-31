@@ -1342,21 +1342,26 @@ KTEST(vmm_a_batch_full_of_emptied_tables_flushes_early_and_keeps_none)
  * K1071 (audit 11, net-correctness): recv checked a buffer writable by
  * reading each page's first byte and writing it back, which undid a write
  * another thread of the program made in between. user_fault_in_writable
- * writes nothing new (an atomic OR with 0): with another processor adding
- * to the very word all the while, not one addition is lost. A read-only
+ * writes nothing new (an atomic OR with 0): with another thread adding to
+ * the very word for 200 ms (on another processor with TEST_SMP=4), not one
+ * addition is lost. A read-only
  * page is still refused, and its byte stays as it was.
  */
-#define BUMPS 400000
+#define WRITABLE_RUN_MS 200
 
 static volatile uint64_t *bump_word;
-static volatile bool bumps_done;
+static volatile bool bumps_stop;
+static uint64_t bumps_made;
 
 static int bump_main(void *argument)
 {
     (void)argument;
-    for (int i = 0; i < BUMPS; i++)
+    uint64_t n = 0;
+    while (!__atomic_load_n(&bumps_stop, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_add(bump_word, 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&bumps_done, true, __ATOMIC_RELEASE);
+        n++;
+    }
+    bumps_made = n;
     return 0;
 }
 
@@ -1375,7 +1380,8 @@ KTEST(a_buffer_checked_writable_keeps_what_another_thread_writes)
     bump_word = phys_to_virt(page);
     *bump_word = 0;
     *(volatile uint8_t *)phys_to_virt(read_only) = 0x5A;
-    bumps_done = false;
+    bumps_stop = false;
+    bumps_made = 0;
 
     kprintf("(uaccess warnings next are expected: the checks run with interrupts off) ");
     /* The read-only page: refused, unchanged. */
@@ -1396,9 +1402,11 @@ KTEST(a_buffer_checked_writable_keeps_what_another_thread_writes)
     KCHECK(t != NULL);
     if (t == NULL)
         goto out;
-    uint64_t checks = 0;
+    /* For 200 ms: it keeps adding (an idle processor steals it from this
+     * one's queue with TEST_SMP=4, so the two run side by side). */
+    uint64_t checks = 0, end = timer_uptime_ms() + WRITABLE_RUN_MS;
     bool failed = false;
-    while (!__atomic_load_n(&bumps_done, __ATOMIC_ACQUIRE)) {
+    while (timer_uptime_ms() < end) {
         flags = irq_save();             /* interrupts off for a short burst */
         vmm_activate(s);
         for (int i = 0; i < 2000; i++)
@@ -1408,10 +1416,12 @@ KTEST(a_buffer_checked_writable_keeps_what_another_thread_writes)
         checks += 2000;
         thread_yield();                 /* one processor: let it run too */
     }
+    __atomic_store_n(&bumps_stop, true, __ATOMIC_RELEASE);
     thread_join(t);
     KCHECK(!failed);
     KCHECK(checks > 0);
-    KCHECK_EQ(*bump_word, (uint64_t)BUMPS);
+    KCHECK(bumps_made > 0);
+    KCHECK_EQ(*bump_word, bumps_made);
 out:
     if (s != NULL)
         vmm_space_destroy(s);           /* VMM_SHARED: the pages stay ours */
