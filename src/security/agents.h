@@ -102,6 +102,13 @@ bool agent_net_incoming_ok(uint32_t agent, uint8_t adapter, uint8_t protocol, ui
                            uint16_t peer_port, uint16_t local_port);
 void agent_net_incoming_refused(uint32_t agent, uint8_t protocol, uint32_t peer,
                                 uint16_t peer_port, uint16_t local_port, uint32_t count);
+/* The same for a refusal that is not the calling thread's (a SYN to an
+ * agent's listener, recorded later by the inet thread: fresh review r2 of
+ * K1071): the socket's owner `uid` and `pid` go in the record. Thread
+ * context, no lock held (it reads the clock). */
+void agent_net_incoming_refused_for(uint32_t agent, uint8_t protocol, uint32_t peer,
+                                    uint16_t peer_port, uint16_t local_port, uint32_t count,
+                                    int64_t pid, uint32_t uid);
 /* net/firewall.c, after root's rules for the agent said nothing: does a
  * network grant of `agent` allow it? Counted as the grant's use.
  * `name_out` (AGENT_NAME_MAX, may be NULL): the agent's name, for the

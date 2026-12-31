@@ -3752,6 +3752,63 @@ KTEST(tcp_time_wait_stays_without_a_listener_or_past_the_firewall)
 }
 
 /*
+ * Fresh review r2 of K1060: a listener made by an agent's program judges
+ * each SYN by the agent's grants (K1071) - but that check ran in
+ * listen_input, after tcp_input had already ended TIME_WAIT for a newer
+ * SYN. So a peer the grants no longer cover (or a spoofed source) ended
+ * the old connection's TIME_WAIT and then got no answer. Now the agent's
+ * refusal comes first: no SYN-ACK, and TIME_WAIT stays - a record's and a
+ * socket's still held by its program.
+ */
+static void tw_kept_agent_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    uint32_t tsval = 0, snd = 0;
+    size_t records = tcp_time_wait_records();
+    server_closes_first(ktest_ctx, l, 5401, 90000, false, false, &tsval, &snd, NULL);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    struct sock *held = NULL;
+    server_closes_first(ktest_ctx, l, 5402, 91000, true, false, &tsval, &snd, &held);
+    KCHECK(held != NULL);
+    /* The listener as an agent's whose grants cover nobody: an agent
+     * number no agent has (agent_net_incoming_ok fails closed for it).
+     * Set under inet_lock, where the SYN path reads it. */
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    l->agent = 0x7FFFFFF0u;
+    spin_unlock_irqrestore(&inet_lock, flags);
+    inject(5401, 18080, 90002 + 100000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    inject(5402, 18080, 91002 + 100000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    bool silent = quiet(50);
+    size_t kept = tcp_time_wait_records();
+    uint32_t state = held != NULL ? held->tcp.state : SOCKET_STATE_CLOSED;
+    flags = spin_lock_irqsave(&inet_lock);
+    l->agent = 0;
+    spin_unlock_irqrestore(&inet_lock, flags);
+    tcp_get_stats(&after);
+    if (held != NULL)
+        sock_close(held);
+    KCHECK(silent);                             /* no SYN-ACK, no reset */
+    KCHECK_EQ(kept, records + 1);               /* the record stays */
+    KCHECK_EQ(state, SOCKET_STATE_TIME_WAIT);   /* the held socket's too */
+    KCHECK_EQ(after.agent_syn_refused, before.agent_syn_refused + 2);
+    KCHECK_EQ(after.time_wait_reopened, before.time_wait_reopened);
+}
+
+KTEST(tcp_time_wait_stays_when_the_listeners_agent_refuses_the_syn)
+{
+    harness_start(1500);
+    struct sock *l = listener(8);
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        tw_kept_agent_body(ktest_ctx, l);
+        sock_close(l);
+    }
+    abort_leftovers();
+    harness_stop();
+}
+
+/*
  * K1061: one account can't take all the sockets' memory. As uid 4244,
  * connections with the biggest buffers (512 KiB each) until refused: the
  * account stops at its share, half the system's; another account and

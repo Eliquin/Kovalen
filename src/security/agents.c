@@ -256,12 +256,25 @@ static int64_t current_pid(void)
 }
 
 /* A record for agent `id`, taking the lock (and waking the log writer). */
+/* A record for something an agent's program did (or asked for) that is
+ * not the calling thread's: its own pid and uid (the net/socket.c SYN
+ * records the inet thread writes). */
+static void record_for(uint32_t id, uint32_t kind, uint32_t right, int32_t result,
+                       uint32_t rule, uint32_t grant, int64_t pid, uint32_t uid,
+                       const char *target, const char *detail);
+
 static void record(uint32_t id, uint32_t kind, uint32_t right, int32_t result, uint32_t rule,
                    uint32_t grant, uint32_t uid, const char *target, const char *detail)
 {
+    record_for(id, kind, right, result, rule, grant, current_pid(), uid, target, detail);
+}
+
+static void record_for(uint32_t id, uint32_t kind, uint32_t right, int32_t result,
+                       uint32_t rule, uint32_t grant, int64_t pid, uint32_t uid,
+                       const char *target, const char *detail)
+{
     uint64_t up;
     int64_t when = clock_now(&up);
-    int64_t pid = current_pid();
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = slots[id & (AGENTS_MAX - 1)];
     if (a != NULL && a->id == id) {
@@ -630,14 +643,22 @@ bool agent_net_incoming_ok(uint32_t id, uint8_t adapter, uint8_t protocol, uint3
 void agent_net_incoming_refused(uint32_t id, uint8_t protocol, uint32_t peer, uint16_t peer_port,
                                 uint16_t local_port, uint32_t count)
 {
+    struct cred c = cred_current();
+    agent_net_incoming_refused_for(id, protocol, peer, peer_port, local_port, count,
+                                   current_pid(), c.uid);
+}
+
+void agent_net_incoming_refused_for(uint32_t id, uint8_t protocol, uint32_t peer,
+                                    uint16_t peer_port, uint16_t local_port, uint32_t count,
+                                    int64_t pid, uint32_t uid)
+{
     char target[64], detail[60];
     ksnprintf(target, sizeof target, "in %s from %u.%u.%u.%u:%u to port %u",
               protocol_name(protocol), (peer >> 24) & 0xFF, (peer >> 16) & 0xFF,
               (peer >> 8) & 0xFF, peer & 0xFF, peer_port, local_port);
     ksnprintf(detail, sizeof detail, "refused: no grant covers the peer (%u so far)", count);
-    struct cred c = cred_current();
-    record(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, AGENT_RULE_NET_INCOMING, 0, c.uid,
-           target, detail);
+    record_for(id, AGENT_RECORD_NET, AGENT_RIGHT_NET, -EACCES, AGENT_RULE_NET_INCOMING, 0, pid,
+               uid, target, detail);
 }
 
 /* ------------------------------------------------- the system call gate -- */

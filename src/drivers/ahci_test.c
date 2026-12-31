@@ -495,6 +495,8 @@ KTEST(ahci_link_lost_during_the_probe_is_a_quiet_no_disk)
 #define HP_PCS    (1u << 6)
 #define HP_PRCS   (1u << 22)
 #define HP_DHRS   (1u << 0)
+#define HP_TFES   (1u << 30)
+#define P_SCTL    0x2C
 #define HP_SERR_N (1u << 16)
 #define HP_SERR_X (1u << 26)
 
@@ -510,6 +512,14 @@ struct fake_hba {
     volatile bool stop, present;
     volatile char serial[12];
     volatile uint32_t writes, identifies;
+    /* Fresh review r2 of K1078: a CD drive's signature instead of a
+     * disk's (atapi); the next `fail_identifies` IDENTIFYs end with a
+     * disk error (a disk not ready yet); the link reads down until the
+     * driver's COMRESET (drop_link: pulled and another disk put in
+     * between two commands, unseen by any change bit); the size IDENTIFY
+     * gives (`sectors`; 0: 2048). */
+    volatile bool atapi, drop_link;
+    volatile uint32_t fail_identifies, sectors;
 };
 static struct fake_hba the_hba;
 static uint8_t the_hba_regs[0x100 + 32 * 0x80] __attribute__((aligned(16)));
@@ -529,7 +539,9 @@ static void fake_identify(struct fake_hba *f, uint16_t *id)
     put_string(id, 27, 20, "KOVALEN HOTPLUG DISK");
     put_string(id, 10, 10, serial);
     id[83] = 1u << 10;
-    id[100] = 2048;
+    uint32_t sectors = f->sectors != 0 ? f->sectors : 2048;
+    id[100] = (uint16_t)sectors;
+    id[101] = (uint16_t)(sectors >> 16);
 }
 
 static void fake_command(struct fake_hba *f)
@@ -541,7 +553,10 @@ static void fake_command(struct fake_hba *f)
     const uint32_t *prd = (const uint32_t *)(fis + 0x80);
     uint8_t *data = (header[0] >> 16) ? phys_to_virt(prd[0] | (uint64_t)prd[1] << 32) : NULL;
     size_t bytes = data != NULL ? (prd[3] & 0x3FFFFF) + 1 : 0;
-    if (fis[2] == 0xEC && data != NULL && bytes >= 512) {
+    if (fis[2] == 0xEC && f->fail_identifies > 0) {
+        f->fail_identifies--;
+        __atomic_or_fetch((uint32_t *)hba_reg(f, P0 + P_IS), HP_TFES, __ATOMIC_SEQ_CST);
+    } else if (fis[2] == 0xEC && data != NULL && bytes >= 512) {
         fake_identify(f, (uint16_t *)data);
         f->identifies++;
     } else if (fis[2] == 0x25 && data != NULL) {
@@ -560,8 +575,10 @@ static int fake_hba_main(void *argument)
         cmd = (cmd & 1) ? cmd | (1u << 15) : cmd & ~(1u << 15);
         cmd = (cmd & (1u << 4)) ? cmd | (1u << 14) : cmd & ~(1u << 14);
         *cmdr = cmd;
-        *hba_reg(f, P0 + P_SSTS) = f->present ? 0x113u : 0u;
-        *hba_reg(f, P0 + P_SIG) = f->present ? 0x101u : 0xFFFFFFFFu;
+        if (f->drop_link && (*hba_reg(f, P0 + P_SCTL) & 0xF) == 1)
+            f->drop_link = false;                   /* the COMRESET brings it back */
+        *hba_reg(f, P0 + P_SSTS) = f->present && !f->drop_link ? 0x113u : 0u;
+        *hba_reg(f, P0 + P_SIG) = !f->present ? 0xFFFFFFFFu : f->atapi ? 0xEB140101u : 0x101u;
         *hba_reg(f, P0 + P_TFD) = f->present ? 0x50u : 0x7Fu;
         /* PCS/PRCS mirror SERR.X/N (atomically: the driver clears beside). */
         uint32_t serr = *hba_reg(f, P0 + P_SERR);
@@ -618,7 +635,7 @@ static void fake_link_change(struct fake_hba *f)
     /* The link's state first, as a real port has it before it reports
      * the change (the thread would follow within a millisecond). */
     *hba_reg(f, P0 + P_SSTS) = f->present ? 0x113u : 0u;
-    *hba_reg(f, P0 + P_SIG) = f->present ? 0x101u : 0xFFFFFFFFu;
+    *hba_reg(f, P0 + P_SIG) = !f->present ? 0xFFFFFFFFu : f->atapi ? 0xEB140101u : 0x101u;
     *hba_reg(f, P0 + P_TFD) = f->present ? 0x50u : 0x7Fu;
     __atomic_or_fetch((uint32_t *)hba_reg(f, P0 + P_SERR), HP_SERR_X | HP_SERR_N,
                       __ATOMIC_SEQ_CST);
@@ -773,5 +790,215 @@ KTEST(ahci_hotplug_finds_new_disks_and_retires_gone_ones)
         KCHECK(wait_disk(h, true, 4000, d));
         ahci_test_fake_controller_free(h);
     }
+    fake_hba_stop(f);
+}
+
+/* ---- the fresh review r2 of K1078 ---------------------------------------- */
+
+/* A pretend controller with interrupts, port 0 empty: the test's own. */
+static struct ahci_controller *irq_controller(struct fake_hba **out)
+{
+    *out = fake_hba_start();
+    if (*out == NULL)
+        return NULL;
+    struct ahci_controller *h = ahci_test_fake_controller((*out)->abar, 1, true);
+    if (h == NULL)
+        fake_hba_stop(*out);
+    return h;
+}
+
+/* Put a disk (`serial`) into port 0 and say so by interrupt; its name. */
+static bool put_in(struct ahci_controller *h, struct fake_hba *f, const char *serial,
+                   char name[16])
+{
+    fake_set_serial(f, serial);
+    f->present = true;
+    fake_link_change(f);
+    ahci_test_fake_interrupt(h);
+    return wait_disk(h, true, 3000, name);
+}
+
+static bool wait_ignored(struct ahci_controller *h, bool want, uint64_t ms)
+{
+    uint64_t deadline = timer_uptime_ms() + ms;
+    while (((ahci_test_controller_ignored(h) & 1u) != 0) != want) {
+        if (timer_uptime_ms() >= deadline)
+            return false;
+        thread_sleep_ms(10);
+    }
+    return true;
+}
+
+/*
+ * Fresh review r2 of K1078, finding 1. A port whose device was refused is
+ * tried again once its link changes - but with interrupts, the handler
+ * must clear PxSERR's change bits to end itself, and the thread looked
+ * only at those: a CD drive swapped for a disk while the link stayed up
+ * (DET = 3 whenever the thread looked) was never tried. And a disk refused
+ * only because it was not ready (its IDENTIFY failed: a hard disk still
+ * spinning up) was left for good while it stayed in. Now the interrupt's
+ * change is kept for the thread (link_events), and a device that was not
+ * ready is tried again 5 s later without any event.
+ */
+KTEST(ahci_hotplug_tries_a_refused_port_again_after_a_change_or_when_ready)
+{
+    struct fake_hba *f;
+    struct ahci_controller *h = irq_controller(&f);
+    KCHECK(h != NULL);
+    if (h == NULL)
+        return;
+    char a[16] = "", b[16] = "";
+
+    /* 1. A CD drive: refused, ignored. Swapped for a disk, the link up
+     * throughout: the interrupt's change makes the thread try again. */
+    f->atapi = true;
+    f->present = true;
+    fake_link_change(f);
+    ahci_test_fake_interrupt(h);
+    KCHECK(wait_ignored(h, true, 3000));
+    KCHECK(!ahci_test_controller_disk(h, 0, a));
+    f->atapi = false;
+    KCHECK(put_in(h, f, "REFUSED-A", a));
+
+    /* 2. Pulled; a disk that fails its first IDENTIFY: refused as not
+     * ready, then tried again by itself (5 s) and found - no event. */
+    f->present = false;
+    fake_link_change(f);
+    ahci_test_fake_interrupt(h);
+    KCHECK(wait_disk(h, false, 3000, a));
+    KCHECK(wait_unlisted(a, 3000));
+    f->fail_identifies = 1;
+    fake_set_serial(f, "REFUSED-B");
+    f->present = true;
+    fake_link_change(f);
+    ahci_test_fake_interrupt(h);
+    KCHECK(wait_ignored(h, true, 3000));
+    uint64_t refused = timer_uptime_ms();
+    KCHECK(wait_disk(h, true, 9000, b));
+    kprintf("    the not-ready disk was found %lu ms after its refusal\n",
+            (unsigned long)(timer_uptime_ms() - refused));
+    KCHECK(strcmp(a, b) != 0);
+    KCHECK_EQ(f->fail_identifies, 0u);
+    ahci_test_fake_controller_free(h);
+    fake_hba_stop(f);
+}
+
+/*
+ * Fresh review r2 of K1078, finding 2. run_command checked the link's
+ * change bits, then issue_command found the link down, reset it - and sent
+ * the command, perhaps a write, to whatever answered: another disk put in
+ * meanwhile. Now a command that had to reset the link goes back through
+ * the identity check first: the other disk is found, the old one is gone,
+ * and nothing reaches the new one.
+ */
+KTEST(ahci_a_command_that_reset_the_link_checks_the_disk_first)
+{
+    struct fake_hba *f;
+    struct ahci_controller *h = irq_controller(&f);
+    KCHECK(h != NULL);
+    if (h == NULL)
+        return;
+    char a[16] = "";
+    KCHECK(put_in(h, f, "RESET-A", a));
+    struct block_device *dev = block_get(a);
+    KCHECK(dev != NULL);
+    if (dev != NULL) {
+        uint8_t sector[SECTOR_SIZE];
+        memset(sector, 0x5A, sizeof sector);
+        /* Pulled and another put in, no change bit seen: the link reads
+         * down until the driver's COMRESET. */
+        fake_set_serial(f, "RESET-B");
+        f->drop_link = true;
+        thread_sleep_ms(5);
+        uint32_t writes = f->writes, identifies = f->identifies;
+        int r = dev->read_only ? dev->ops->read(dev, 0, 1, sector)
+                               : dev->ops->write(dev, 0, 1, sector);
+        KCHECK_EQ(r, -EIO);
+        KCHECK_EQ(f->writes, writes);
+        KCHECK(f->identifies > identifies);         /* it asked who is there */
+        KCHECK(dev->detached);
+        block_put(dev);
+    }
+    KCHECK(wait_unlisted(a, 3000));
+    ahci_test_fake_controller_free(h);
+    fake_hba_stop(f);
+}
+
+/*
+ * Fresh review r2 of K1078, finding 6. A disk whose size changed across a
+ * link reset (a host protected area the firmware set as volatile, undone
+ * by the COMRESET) was taken for another disk and dropped with its
+ * volumes. Now the same serial number and model with MORE sectors is the
+ * same disk, kept at its registered size; FEWER sectors is gone (what was
+ * registered no longer fits).
+ */
+KTEST(ahci_a_disk_that_grew_is_kept_one_that_shrank_is_gone)
+{
+    struct fake_hba *f;
+    struct ahci_controller *h = irq_controller(&f);
+    KCHECK(h != NULL);
+    if (h == NULL)
+        return;
+    char a[16] = "";
+    KCHECK(put_in(h, f, "SIZE-A", a));
+    struct block_device *dev = block_get(a);
+    KCHECK(dev != NULL);
+    if (dev != NULL) {
+        uint32_t checks = ahci_test_identity_checks(dev);
+        f->sectors = 4096;
+        fake_link_change(f);
+        ahci_test_fake_interrupt(h);
+        uint64_t deadline = timer_uptime_ms() + 3000;
+        while (ahci_test_identity_checks(dev) == checks && timer_uptime_ms() < deadline)
+            thread_sleep_ms(10);
+        thread_sleep_ms(20);                        /* (the check's end) */
+        KCHECK(ahci_test_identity_checks(dev) > checks);
+        KCHECK(!dev->detached);
+        KCHECK_EQ(dev->sectors, 2048u);
+        uint8_t sector[SECTOR_SIZE];
+        KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), 0);
+
+        f->sectors = 1024;
+        fake_link_change(f);
+        ahci_test_fake_interrupt(h);
+        KCHECK(wait_disk(h, false, 3000, a));
+        KCHECK(dev->detached);
+        block_put(dev);
+    }
+    KCHECK(wait_unlisted(a, 3000));
+    ahci_test_fake_controller_free(h);
+    fake_hba_stop(f);
+}
+
+/*
+ * Fresh review r2 of K1078, finding 7. ahci_shutdown keeps a port's lock
+ * for good; when that port's disk was gone, the hot-plug thread later
+ * freed the structure with the mutex still held. Now it is kept (and
+ * counted), off the disk list all the same.
+ */
+KTEST(ahci_a_gone_port_whose_lock_shutdown_kept_is_never_freed)
+{
+    struct fake_hba *f;
+    struct ahci_controller *h = irq_controller(&f);
+    KCHECK(h != NULL);
+    if (h == NULL)
+        return;
+    char a[16] = "";
+    KCHECK(put_in(h, f, "KEPT-A", a));
+    struct block_device *dev = block_get(a);
+    KCHECK(dev != NULL);
+    if (dev != NULL) {
+        f->present = false;                         /* gone, no event */
+        thread_sleep_ms(5);
+        uint8_t sector[SECTOR_SIZE];
+        KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), -EIO);
+        KCHECK(dev->detached);
+        KCHECK_EQ(dev->ops->shutdown(dev), -EIO);   /* keeps the lock */
+        block_put(dev);
+    }
+    /* Off the list once unused (retried every 5 s), and kept. */
+    KCHECK(wait_unlisted(a, 8000));
+    KCHECK_EQ(ahci_test_controller_kept(h), 1u);
+    ahci_test_fake_controller_free(h);
     fake_hba_stop(f);
 }

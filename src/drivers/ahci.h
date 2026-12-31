@@ -90,5 +90,10 @@ bool ahci_test_controller_disk(struct ahci_controller *h, int index, char name[1
 uint32_t ahci_test_controller_attached(struct ahci_controller *h);
 uint32_t ahci_test_identity_checks(struct block_device *dev);
 void ahci_test_fake_controller_free(struct ahci_controller *h);
+/* (Fresh review r2 of K1078.) ahci_test_controller_kept: gone ports whose
+ * lock ahci_shutdown kept, so never freed; ahci_test_controller_ignored:
+ * the ports whose device the driver refused (a bit each). */
+uint32_t ahci_test_controller_kept(struct ahci_controller *h);
+uint32_t ahci_test_controller_ignored(struct ahci_controller *h);
 
 #endif

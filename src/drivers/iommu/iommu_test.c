@@ -694,7 +694,7 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     KCHECK(all_bytes(v, PAGE_SIZE, 0xA5));
     KCHECK(fault_is(edu, before, victim));
     KCHECK(edu_copy(regs, victim_address + 128, 16, false));    /* a read: allowed */
-    dma_unmap_phys(edu, victim_address, PAGE_SIZE);
+    KCHECK_EQ(dma_unmap_phys(edu, victim_address, PAGE_SIZE), 0);
 
     /* 5. Mapped for writing, it is written; unmapped again, it is not -
      * which also proves the IOMMU forgot the old translation (its IOTLB
@@ -703,7 +703,7 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     KCHECK_EQ(dma_map_phys(edu, victim, PAGE_SIZE, DMA_FROM_DEVICE, &victim_address), 0);
     KCHECK(edu_copy(regs, victim_address, 64, true));
     KCHECK_EQ(memcmp(v, buffer, 64), 0);
-    dma_unmap_phys(edu, victim_address, PAGE_SIZE);
+    KCHECK_EQ(dma_unmap_phys(edu, victim_address, PAGE_SIZE), 0);
     memset(v, 0xA5, PAGE_SIZE);
     before = faults_now();
     KCHECK(edu_copy(regs, victim_address, 64, true));
@@ -1166,13 +1166,16 @@ KTEST(iommu_unmap_on_a_failed_unit_clears_the_tables_and_keeps_the_pages)
         dma_addr_t mapped;
         KCHECK_EQ(dma_map_phys(edu, page, PAGE_SIZE, DMA_FROM_DEVICE, &mapped), 0);
         KCHECK(iommu_test_mapped(edu, mapped));
-        dma_unmap_phys(edu, mapped, PAGE_SIZE);
+        /* Unconfirmed: the caller is told it must keep the page (fresh
+         * review r2 of K1070: before, it returned as if all was well). */
+        KCHECK_EQ(dma_unmap_phys(edu, mapped, PAGE_SIZE), -EIO);
         KCHECK(!iommu_test_mapped(edu, mapped));
         struct dma_stats later;
         dma_get_stats(&later);
         KCHECK_EQ(later.unconfirmed_unmaps, after.unconfirmed_unmaps + 1);
         /* (The test's own page: the device is not reaching it - it was
-         * never started - so it may go back.) */
+         * never started, and the unit only plays failed - so it may go
+         * back; a driver's page would stay out of circulation.) */
         pmm_free_page(page);
     }
     iommu_test_unmap_unit_failed(NULL);

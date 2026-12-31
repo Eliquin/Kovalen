@@ -277,9 +277,13 @@ serves) in the grant's ports. So `net tcp to 10.0.0.5 port 8080` lets
 no exception: an agent serving on 127.0.0.1 needs a grant naming
 127.0.0.1. A connection from anyone else is reset before the agent sees
 it, a datagram dropped unread (`src/net/socket.c`, `incoming_allowed`);
-each is counted on the socket and recorded (rule `net-incoming`) at the
-1st, 2nd, 4th, 8th... refusal on that socket, so a peer flooding an
-agent's port can't flood its log. Another program reading the same
+a listener the agent's program made answers no SYN from such a peer at
+all (K1071: no SYN-ACK, and no TIME_WAIT of an earlier connection ends
+for it). Each is counted on the socket and recorded (rule `net-incoming`)
+at the 1st, 2nd, 4th, 8th... refusal on that socket, so a peer flooding
+an agent's port can't flood its log; a refused SYN is recorded by the
+network thread at once, for the listener's owner, whether or not the
+program ever calls accept (fresh review r2 of K1071). Another program reading the same
 socket is judged by its own rules, not the agent's.
 
 ### 2.3 Revocation

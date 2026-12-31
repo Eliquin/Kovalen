@@ -732,8 +732,10 @@ static void listen_input(struct sock *l, const struct segment *seg, const uint32
     if (!(seg->flags & TCP_SYN))
         return;
     /* An agent's listener: a peer its grants don't cover gets no answer
-     * at all, as if a firewall had dropped its SYN (K1071). */
-    if (!sock_listener_admits(l, seg->adapter, seg->source, seg->source_port)) {
+     * at all, as if a firewall had dropped its SYN (K1071). A SYN that
+     * ended TIME_WAIT (isn_floor) was judged by tcp_input before that. */
+    if (isn_floor == NULL &&
+        !sock_listener_admits(l, seg->adapter, seg->source, seg->source_port)) {
         tcp_stats.agent_syn_refused++;
         return;
     }
@@ -1538,8 +1540,19 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
                          seg.destination_port);
         return;
     }
-    /* K1060: the firewall and the guard passed the SYN for the listener -
-     * now TIME_WAIT ends, and the listener takes it. */
+    /* An agent's listener (K1071): a peer its grants don't cover gets no
+     * answer - and its SYN ends no TIME_WAIT either (fresh review r2 of
+     * K1060: the check ran in listen_input, after TIME_WAIT had ended, so
+     * a newer SYN from a peer no longer granted - or spoofed - ended the
+     * old connection's TIME_WAIT and then got nothing). Judged once, here;
+     * listen_input skips it for a reopening SYN. */
+    if (reopened && !sock_listener_admits(s, seg.adapter, source, seg.source_port)) {
+        tcp_stats.agent_syn_refused++;
+        spin_unlock_irqrestore(&inet_lock, flags);
+        return;
+    }
+    /* K1060: the firewall, the guard and the listener's agent passed the
+     * SYN - now TIME_WAIT ends, and the listener takes it. */
     if (ending_sock != NULL) {
         kobject_get(&ending_sock->object);
         tcp_enter_closed(ending_sock, 0);
