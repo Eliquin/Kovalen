@@ -294,8 +294,10 @@ static int history_on(uint32_t uid, uint32_t max, bool clear_at_logout)
 KTEST(clipboard_history_keeps_the_last_clips_only_when_asked)
 {
     struct clipboard_history_entry list[8];
-    uint64_t held_before = clipboard_held();
+    /* The clipboard emptied first: an earlier test's clip (a snip) is
+     * not this test's to count back (audit 15: snip, then this, failed). */
     clipboard_clear(0);
+    uint64_t held_before = clipboard_held();
     put_text_as("before", 1000, 0);
     KCHECK_EQ(clipboard_history_list(list, 8, 1000), 0);        /* off: nothing kept */
     struct clipboard_history_config c;

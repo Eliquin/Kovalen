@@ -54,5 +54,6 @@ bool lock_possible(void)
 void lock_exposed(void)
 {
     lk.asked = false;
+    lock_unlocked();            /* WM_LOCK's wait after an unlock (main.c) */
     damage_all();
 }

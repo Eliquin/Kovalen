@@ -89,7 +89,17 @@
 #define RESIZE_GIVE_UP_MS   2000    /* an unused resize buffer is dropped  */
 #define SNAP_EDGE           2       /* pointer this close to an edge: snap */
 
-#define MAX_CLIENTS         24      /* programs connected at once          */
+/* Programs connected at once (audit 15): of them, CLIENTS_RESERVED are
+ * kept for the system's own programs the desktop starts - the file
+ * chooser, the root dialog and every question (portalk), the on-screen
+ * keyboard, Snip, the Magnifier (gates.h) - so programs filling the table
+ * can't keep the person from saving, answering or typing; and one program
+ * file (the kernel's path) has at most CLIENTS_PER_PROGRAM, so one
+ * program starting copies of itself can't take every place either. */
+#define MAX_CLIENTS         64
+#define CLIENTS_RESERVED    8
+#define CLIENTS_PER_PROGRAM 16
+_Static_assert(CLIENTS_PER_PROGRAM < MAX_CLIENTS - CLIENTS_RESERVED, "room for others");
 /* Every window of the session, the desktop's own dialogs included: room
  * for a document editor's WM_WINDOWS_PER_PROGRAM and everyone else's.
  * Each costs a struct window here (no pixels: those are the budget's,
@@ -104,7 +114,11 @@ _Static_assert(MAX_WINDOWS >= 2 * WM_WINDOWS_PER_PROGRAM, "one program can't tak
 #define WINDOWS_RESERVED    8
 _Static_assert(WINDOWS_RESERVED < MAX_WINDOWS - WM_WINDOWS_PER_PROGRAM, "room for programs");
 #define MAX_CHILDREN        32      /* programs started from the desktop   */
-#define BACKLOG             32      /* messages waiting for a busy program */
+#define BACKLOG             48      /* messages waiting for a busy program */
+/* Of them, the last BACKLOG_EDGES (before the chooser's answers, main.c
+ * BACKLOG_ANSWERS) only for messages that change a program's state for
+ * good - a key's release, the close, a new buffer (gates.h, BACKLOG). */
+#define BACKLOG_EDGES       12
 #define CLIENT_HUNG_MS      15000   /* reads nothing this long: cut off    */
 #define REFRESH_DEFAULT_MHZ 60000   /* 60 Hz, when the mode doesn't say    */
 #define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
@@ -143,7 +157,7 @@ struct app {
 /* The catalog: the built-in apps, then the installed ones (/InstalledApps,
  * from each one's app.conf; apps.c). An installed app's `program` is its
  * name (spawn finds it) and its icon "@NAME" (its own picture). */
-#define APPS_CATALOG_MAX 64
+#define APPS_CATALOG_MAX (APP_CATALOG_BUILTIN_MAX + APP_CATALOG_INSTALLED_MAX)
 extern struct app apps[];
 extern int app_count;
 /* The installed apps as the catalog last read them (app_catalog.h): the
@@ -245,6 +259,12 @@ struct client {
                                            empty to non-empty, or 0       */
     uint32_t uid;                       /* the user it runs as (SYS_STATS) */
     char     program[WM_PROGRAM_MAX];   /* its program's name              */
+    char     path[PROCESS_DETAIL_TEXT_MAX]; /* ... its file, whole (kernel's) */
+    bool     system;                    /* loaded from /bin (the kernel's flag) */
+    bool     tray_told;                 /* its tray refusal is in the log  */
+    bool     resize_owed;               /* a window's new buffer was lost to a
+                                           full backlog: sent again once it
+                                           drains (windows_resize_owed)    */
     bool     watching;                  /* WM_WATCH_WINDOWS is on          */
     uint32_t list_lost;                 /* change events dropped, not yet
                                            told (WM_EV_WINDOW_LIST_OVERFLOW) */
@@ -325,6 +345,8 @@ struct window {
     void               *next_memory;
     uint32_t            next_serial;
     uint64_t            next_sent_at;   /* when `next` went to the program  */
+    bool                resize_owed;    /* its WM_EV_RESIZE was lost to a full
+                                           backlog: asked again (main.c)    */
     uint32_t            serials;        /* the last serial handed out      */
     bool                drawn;          /* the program presented at least once */
 
@@ -402,6 +424,13 @@ void window_restore(struct window *w);
 /* Move/resize to `frame` (outer). Program windows get a new buffer. */
 void window_set_frame(struct window *w, struct gfx_rect frame);
 void window_set_title(struct window *w, const char *title);
+/* A full backlog dropped c's WM_EV_RESIZE for window `id` with buffer
+ * `serial` (main.c): that buffer is dropped too, and the window is marked
+ * to get a new one. True if it was c's window's pending buffer. */
+bool windows_resize_lost(struct client *c, uint32_t id, uint32_t serial);
+/* c's backlog has room again: every window of c marked above gets a new
+ * buffer of its size now. */
+void windows_resize_owed(struct client *c);
 /* WM_FULLSCREEN: the whole screen for a resizable window of a program's,
  * or back to its frame. */
 void window_set_fullscreen(struct window *w, bool on);
@@ -1484,6 +1513,7 @@ int  lock_screen(void);
 bool lock_requested(void);     /* we locked; the cover hasn't gone yet */
 bool lock_possible(void);      /* false: the kernel said we may not    */
 void lock_exposed(void);       /* INPUT_EVENT_EXPOSE: the cover is gone */
+void lock_unlocked(void);      /* main.c: WM_LOCK waits GATES_LOCK_GAP_MS after it */
 
 /* Small white glyphs shared by the panel's pop-overs and the launcher's
  * toolbar (quick.c, panel.c): a magnifier, a padlock, the power sign,

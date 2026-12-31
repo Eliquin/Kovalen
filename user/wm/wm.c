@@ -42,6 +42,7 @@
 #include "system_prefs.h"
 #include "wm/cursor.h"
 #include "wm/choose.h"
+#include "wm/evqueue.h"
 #include "gfx/system.h"
 #include "gfx/damage.h"
 
@@ -195,33 +196,29 @@ static bool any_window_open(void)
 }
 
 /* Hand an event to the program (later, from wm_wait_event). When the
- * queue is full, plain pointer movements are dropped first: losing one
- * is harmless; losing a click or a key is not. A lost window-list change
- * is made good by a WM_CHANGE_LIST_AGAIN (take_event). */
+ * queue is full, the event least worth keeping goes, the oldest of its
+ * rank first (evqueue.h: a pointer move before a click, a click before
+ * the person's close or a key's release; a chooser's answer never - it may
+ * carry a handle and comes only once, and at most 2 * WM_CHOOSE_OPEN_MAX
+ * are ever in the queue). A lost window-list change is made good by a
+ * WM_CHANGE_LIST_AGAIN (take_event). */
 static void push_event(const struct wm_event *e)
 {
-    bool motion = e->type == WM_EVENT_POINTER && e->input.changed == 0 &&
-                  e->input.wheel == 0 && e->input.hwheel == 0;
     if (wm.count == EVENT_QUEUE) {
-        if (motion)
-            return;
-        /* Make room: drop the oldest event - but never a chooser's answer,
-         * which may carry a handle and comes only once (at most
-         * 2 * WM_CHOOSE_OPEN_MAX are ever in the queue, so one is found). */
-        unsigned drop = 0;
-        while (drop < wm.count) {
-            enum wm_event_type t = wm.queue[(wm.head + drop) % EVENT_QUEUE].type;
-            if (t != WM_EVENT_CHOSEN && t != WM_EVENT_SAVED)
-                break;
-            drop++;
+        uint8_t ranks[EVENT_QUEUE];
+        for (unsigned i = 0; i < wm.count; i++)
+            ranks[i] = (uint8_t)wm_event_rank(&wm.queue[(wm.head + i) % EVENT_QUEUE]);
+        int drop = wm_event_drop_pick(ranks, wm.count, wm_event_rank(e));
+        if (drop < 0) {
+            if (e->type == WM_EVENT_WINDOW_LIST && wm.watching)
+                wm.list_lost = true;
+            return;                     /* the new one is worth least */
         }
-        if (drop == wm.count)
-            return;                     /* can't happen (above); keep the answers */
-        if (wm.queue[(wm.head + drop) % EVENT_QUEUE].type == WM_EVENT_WINDOW_LIST &&
+        if (wm.queue[(wm.head + (unsigned)drop) % EVENT_QUEUE].type == WM_EVENT_WINDOW_LIST &&
             wm.watching)
             wm.list_lost = true;
         /* Close the gap: the events before it move up one place. */
-        for (unsigned i = drop; i > 0; i--)
+        for (unsigned i = (unsigned)drop; i > 0; i--)
             wm.queue[(wm.head + i) % EVENT_QUEUE] = wm.queue[(wm.head + i - 1) % EVENT_QUEUE];
         wm.head = (wm.head + 1) % EVENT_QUEUE;
         wm.count--;
@@ -1090,6 +1087,17 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_CREATED:
+        /* A window nobody waits for: its WM_CREATE timed out here (a busy
+         * desktop answered late), or it was never ours to use. The desktop
+         * made it all the same - shown blank, counted against our windows
+         * and our pixels - so it is closed at once rather than left
+         * orphaned until we end (audit 15). Its buffer goes below. */
+        if (w == NULL && h->window != 0) {
+            struct wm_header d = { WM_DESTROY, h->window };
+            (void)port_send(wm.server, &d, sizeof d, NO_HANDLE, 0);
+        }
+        break;
     default:
         break;                          /* unknown or unexpected: ignore */
     }
@@ -1200,6 +1208,14 @@ static int connect_to_desktop(int server)
             continue;
         if (info.handle >= 0)
             handle_close(info.handle);
+        /* Refused (protocol.h, WM_HELLO): the desktop says why at once -
+         * its table is full, or this program has as many connections as
+         * one may. Only the desktop holds our new port's handle. */
+        const struct wm_ev_failed *no = (const struct wm_ev_failed *)data;
+        if (info.size >= sizeof *no && no->header.type == WM_EV_FAILED && no->request == 0) {
+            disconnect();
+            return no->error < 0 ? no->error : -EIO;
+        }
         const struct wm_ev_welcome *w = (const struct wm_ev_welcome *)data;
         if (info.size < sizeof *w || w->header.type != WM_EV_WELCOME)
             continue;

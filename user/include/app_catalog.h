@@ -96,7 +96,10 @@ struct app_catalog_builtin {
     uint8_t     category;           /* enum app_category                   */
 };
 
-/* The built-in table, in the Start menu's order; its length. */
+/* The built-in table, in the Start menu's order; its length, at most
+ * APP_CATALOG_BUILTIN_MAX (app_catalog.c checks it when built): the
+ * desktop's catalog holds every built-in and every installed app. */
+#define APP_CATALOG_BUILTIN_MAX 48
 size_t app_catalog_builtins(const struct app_catalog_builtin **out);
 
 /* The installed apps the kernel's list can hold (abi/security.h; K224:

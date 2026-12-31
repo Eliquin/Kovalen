@@ -9,7 +9,18 @@
  *     SYS_INPUT_OPEN) and publishes a port named WM_PORT_NAME.
  *   - Each program makes its own EVENT PORT and sends the desktop a SEND
  *     handle to it in WM_HELLO. The desktop answers there - with input
- *     events, "please close", "you were resized"...
+ *     events, "please close", "you were resized"... A hello it refuses
+ *     is answered there too, with WM_EV_FAILED for request 0 and the
+ *     reason (-EMFILE: this program file already has its share of
+ *     connections, desktop.h CLIENTS_PER_PROGRAM; -ENFILE: only the places
+ *     kept for the system's own programs are left - the file chooser and
+ *     questions (/bin/portalk), the on-screen keyboard, Snip and the
+ *     Magnifier, and only when the desktop started them itself; audit 15,
+ *     desktop/gates.c gates_client_admit), and the port is let go.
+ *   - The desktop judges every request by the KERNEL's word on who sent
+ *     it, never by a name a program claims. A program run for an agent
+ *     may send only what is labelled for agents (docs/AGENTS.md 2.5); the
+ *     rest is refused with -EACCES where the request has an answer.
  *   - Window contents travel through SHARED MEMORY, not messages (a
  *     window is megabytes; a message is at most 256 bytes). The DESKTOP
  *     makes each window's buffer - so it knows the size is right and a
@@ -152,7 +163,14 @@ enum wm_request {
     WM_PRESENT,         /* these rectangles of the buffer changed         */
     WM_SET_TITLE,
     WM_NOTIFY,          /* show a notification (needs no window or hello) */
-    WM_LOCK,            /* lock the screen now (a bare header; no hello) */
+    WM_LOCK,            /* lock the screen now (a bare header; no hello).
+                         * Taken only from the person's own program (or
+                         * root's), never an agent's, whose window has the
+                         * keys, right after the person pressed a key or a
+                         * button (desktop/gates.h GATES_LOCK_ASK_MS); not
+                         * within GATES_LOCK_GAP_MS of an unlock or of the
+                         * same program's last lock. The rest is refused,
+                         * in the desktop's log with the rule (audit 15). */
     WM_TRAY_SET,        /* put an icon in the panel's tray, or change it  */
     WM_TRAY_REMOVE,     /* take one of our tray icons away                */
     /* v0.3 Foundation (K9): frame pacing and the window list. */
@@ -294,7 +312,13 @@ _Static_assert(sizeof(struct wm_notify) <= 256, "a notification is one port mess
  * clicks come back on its event port), at most WM_TRAY_PER_PROGRAM, each
  * named by the program's own `id`. Setting an id it already has changes
  * the icon and tooltip in place. Its icons go when it closes the
- * connection or dies. A click on one is sent back as WM_EV_TRAY. */
+ * connection or dies. A click on one is sent back as WM_EV_TRAY.
+ * Only the person's own programs (or root's) may have icons, never an
+ * agent's (-EPERM); the tray holds 32 and keeps its last 8 for programs
+ * that have none yet, so a few programs can't fill it (-ENOSPC, said in
+ * the desktop's log once per program). The tooltip is shown after the
+ * program's name ("music: Playing"), with control, invisible and
+ * direction-changing characters taken out, as titles are (audit 15). */
 #define WM_TRAY_PER_PROGRAM 4
 #define WM_TRAY_TIP_MAX     96
 struct wm_tray_set {
@@ -783,7 +807,11 @@ struct wm_fullscreen {
  * through SYS_PROCESS_END, not the window protocol's.) The answer is
  * WM_EV_ACTION_DONE with 0 or an error: -ENOENT (no such window), -EPERM
  * (see below), -EINVAL (unknown action, or one the window can't do: the
- * desktop's own dialogs can't be minimized).
+ * desktop's own dialogs can't be minimized). A SYSTEM window - the file
+ * chooser, the root dialog, a question from the system's own /bin/portalk
+ * - and the desktop's own are the person's to answer: a program may bring
+ * one forward (ACTIVATE, RESTORE) but never close or minimize it (-EPERM;
+ * audit 15).
  *
  * WHO MAY SEE AND CONTROL WHICH WINDOWS
  * A program may list, watch and act on a window if it runs as the SAME

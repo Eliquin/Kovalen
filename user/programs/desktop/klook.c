@@ -92,7 +92,10 @@ static struct window *candidate(void)
     /* a program's window, with a menu bar or without (the owner, 23
      * December 2026); never one of the desktop's own, but for the shell
      * scene's stand-in app */
-    if (top == NULL || !top->maximized || top->fullscreen ||
+    /* nor a system window (the file chooser, a question, the root
+     * dialog): its frame carries the System mark, which the panel's menu
+     * bar would hide (audit 15) */
+    if (top == NULL || !top->maximized || top->fullscreen || top->system ||
         (top->client == NULL && !top->scene_program))
         return NULL;
     return top;

@@ -67,6 +67,15 @@ static void rebuild(void)
             : (struct app){ "terminal", a->title, a->description, a->icon_key, a->argument,
                             false, NULL, a->category };
     }
+    /* The table holds every built-in and every app the kernel's list can
+     * hold (audit 15: it held 64, and apps past that installed without a
+     * word but never showed): one left out means the limits disagree. */
+    _Static_assert(APPS_CATALOG_MAX >= APP_CATALOG_BUILTIN_MAX + APP_CATALOG_INSTALLED_MAX,
+                   "every app has a place");
+    if ((size_t)count < builtins + (size_t)apps_installed.count)
+        program_log(LOG_PROBLEM, "desktop: %lu apps left out of the Start menu (the catalog "
+                    "holds %d)", (unsigned long)(builtins + (size_t)apps_installed.count -
+                                                  (size_t)count), APPS_CATALOG_MAX);
     app_count = count;
     stacks_forget();                    /* the pins and stacks name apps by key:
                                            mapped to the new indexes (K1037) */

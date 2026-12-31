@@ -1343,6 +1343,25 @@ lens-host-test: build/host/lens_test
 	@printf '==> host check: '; build/host/lens_test
 host-tests: lens-host-test
 
+# The desktop's trust rules at its message boundary (user/programs/
+# desktop/gates.c, audit 15: agents per request, the kept client places,
+# the lock, the tray, the question places, text cleaning, the root
+# dialog's wording and back-off, the backlog's tiers) and the wm
+# library's full-queue choice (user/wm/evqueue.c), with the sanitizers.
+build/host/desk_gates_test: tests/host/desk_gates_test.c user/programs/desktop/gates.c \
+                            user/programs/desktop/gates.h user/wm/evqueue.c user/wm/evqueue.h \
+                            user/wm/protocol.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Iuser -Iuser/include -iquote user/programs/desktop \
+	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/desk_gates_test.c \
+	    user/programs/desktop/gates.c user/wm/evqueue.c user/gfx/font.c user/gfx/fontpack.c \
+	    user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c -lm -o $@
+.PHONY: desk-gates-host-test
+desk-gates-host-test: build/host/desk_gates_test
+	@printf '==> host check: '; build/host/desk_gates_test
+host-tests: desk-gates-host-test
+
 # The system's WAV reader and writer (user/lib/wav.c: the Recorder's and
 # Music's) with the sanitizers: each kind of file, each refusal, the
 # conversions, the rate halving's filter, and random damage.

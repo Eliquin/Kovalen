@@ -1070,6 +1070,16 @@ int shell_scene(void)
         }
         notes->scene_program = true;
         klook_update();
+        /* nor a system window (a file chooser, a question): its frame's
+         * System mark would go into the panel's menu bar (audit 15) */
+        notes->system = true;
+        klook_update();
+        if (klook_window() != NULL || klook_hides_title(notes)) {
+            printf("desktop shell scene: a system window went into the look\n");
+            failures++;
+        }
+        notes->system = false;
+        klook_update();
     }
     popup_close();
     menu_close();
