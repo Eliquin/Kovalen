@@ -32,6 +32,13 @@ void memory_test_agent_map_hook(void (*hook)(struct process *p))
     __atomic_store_n(&agent_map_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool memory_test_agent_map_hook_disarm(void)
+{
+    return __atomic_exchange_n(&agent_map_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 static int64_t memory_map_op(struct process *p, uint64_t user_request)
 {
     struct memory_map_request request;

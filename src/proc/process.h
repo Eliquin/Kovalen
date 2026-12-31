@@ -664,6 +664,8 @@ int  process_spawn_grouped(const char *program, const char *const *argv, size_t 
 /* For tests (K990): a one-shot hook a new agent program's start calls
  * after its standard handles were taken and before they are installed. */
 void process_test_std_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool process_test_std_hook_disarm(void);
 #define AGENT_INHERIT 0u
 int  process_spawn_agent(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
@@ -1015,6 +1017,8 @@ size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64
  * next SPAWN_INIT may start another). NULL restores the panic.
  */
 void process_init_test_hook(void (*hook)(int exit_code));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool process_init_test_hook_disarm(void);
 /* For the kernel tests only: forget process 1 (it becomes an ordinary
  * process the test can end). */
 void process_init_test_forget(void);

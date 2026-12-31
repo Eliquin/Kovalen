@@ -31,6 +31,8 @@ bool display_take_back(const char *why);
  * in with display_lock dropped; display_test_lock_is_free says whether
  * the lock can be taken at that moment. */
 void display_test_present_fault_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool display_test_present_fault_hook_disarm(void);
 bool display_test_lock_is_free(void);
 
 /* A locked session (session/secure.c): the owner's frames are dropped and

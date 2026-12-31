@@ -161,6 +161,8 @@ int  iommu_test_release(const struct pci_device *dev);
  * blocked device without a driver (no RMRR, not a display) put back in
  * pass-through, as it was before the lockdown (0, or -EINVAL). */
 void iommu_test_fail_lockdown(unsigned devices);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool iommu_test_fail_lockdown_disarm(void);
 /* Tests only (K1070): the next remapping-entry flush fails as if the unit
  * had not answered; the unit failure that follows stops only `scope`
  * (as iommu_test_fail_closed does) rather than every device on the unit.

@@ -37,6 +37,8 @@ bool        shell_command_shown(size_t index, bool root);
 /* Tests only: as if the rescue console were open (1) or not (0); -1: as
  * it is (session_rescue_active). */
 void        shell_test_rescue(int rescue);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool        shell_test_rescue_disarm(void);
 
 /* The `help` text for `topic` ("" or NULL: everything by category; a
  * category key; a command name) as root or not, into `text`. 0, or

@@ -173,5 +173,7 @@ struct port *port_lookup(const char *name);
  * an agent's PORT_RECEIVE after the attached handle's check, before its
  * install, with agent_map_lock held; NULL to stop. */
 void port_test_agent_receive_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool port_test_agent_receive_hook_disarm(void);
 
 #endif

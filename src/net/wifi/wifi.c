@@ -1124,6 +1124,15 @@ void wifi_test_set_reconnect_pause(uint32_t ms)
     reconnect_pause_ms = ms != 0 ? ms : RECONNECT_PAUSE_MS;
 }
 
+/* For the test runner (src/test/ktest_knobs.c): the real pause back after
+ * every test; true if a test's pause was still set. */
+bool wifi_test_reconnect_pause_disarm(void)
+{
+    bool was = reconnect_pause_ms != RECONNECT_PAUSE_MS;
+    reconnect_pause_ms = RECONNECT_PAUSE_MS;
+    return was;
+}
+
 static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ...)
 {
     va_list args;

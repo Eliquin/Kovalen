@@ -107,9 +107,14 @@ bool exec_policy_open(void);
  * execpolicy=off override on or off. */
 void exec_policy_test_reset(void);
 void exec_policy_test_open(bool open);
+/* The override itself: -1 (none: execpolicy=off on the command line
+ * decides), 0 (closed) or 1 (open); returns what it was. */
+int  exec_policy_test_override(int value);
 /* For tests (K994): a one-shot hook exec_policy_allow calls after adding
  * the place and before saving it (the place is not trusted then). */
 void exec_policy_test_allow_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool exec_policy_test_allow_hook_disarm(void);
 
 #define EXEC_POLICY_FILE   "exec-policy"      /* in the store folder */
 
@@ -242,6 +247,8 @@ void security_store_test_fail_reads(const char *name, int err, uint32_t count);
 /* For tests: the next `count` reads of the end of the log `name` (a file
  * name; K439's anchor and the chain's own) fail with -EIO; NULL ends it. */
 void security_store_test_fail_end_reads(const char *name, uint32_t count);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool security_store_test_fail_reads_disarm(void);
 /* For tests, on any folder (no store attached): what an attach does with
  * leftover NAME.new files (0, or the first error; how many were left for
  * their reader - no NAME - and how many deleted), and the kernel's own

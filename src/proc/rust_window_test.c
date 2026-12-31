@@ -315,22 +315,36 @@ static void play_glowmoth(struct ktest_context *ktest_ctx)
     KCHECK_EQ(code, 0);
 }
 
+/* The test's apps folder: static, so that a check failing between the
+ * set-up and the tear-down still has it put back (ktest_at_end; audit
+ * 13: it was left for every later app test). */
+static struct ktest_app_env glowmoth_env;
+
+static void glowmoth_teardown(void *env)
+{
+    ktest_app_teardown(env);
+}
+
 KTEST(rust_window_game_plays_resizes_and_closes)
 {
     if (screen_width() == 0)
-        return;                         /* no screen on this machine */
+        KSKIP("no screen on this machine");
     char path[FILE_PATH_MAX];
-    if (!ktest_app_kapp("glowmoth.kapp", path))
+    if (!ktest_app_kapp(ktest_ctx, "glowmoth.kapp", path))
         return;                         /* Kovalen-apps' make test-glowmoth */
-    struct ktest_app_env env;
-    KCHECK_EQ(ktest_app_setup(&env), 0);
+    KCHECK_EQ(ktest_app_setup(&glowmoth_env), 0);
+    if (!ktest_at_end(glowmoth_teardown, &glowmoth_env)) {
+        ktest_app_teardown(&glowmoth_env);
+        KCHECK(!"no room left in ktest_at_end for the apps folder's tear-down");
+    }
     uint64_t start = timer_uptime_ms();
     int installed = ktest_app_install(path);
     kprintf("    glowmoth.kapp installed in %lu ms\n", (unsigned long)(timer_uptime_ms() - start));
     if (installed == 0)
         play_glowmoth(ktest_ctx);       /* its checks end only it */
     int removed = installed == 0 ? ktest_app_uninstall("glowmoth") : 0;
-    ktest_app_teardown(&env);
+    ktest_at_end_cancel(glowmoth_teardown, &glowmoth_env);
+    ktest_app_teardown(&glowmoth_env);
     KCHECK_EQ(installed, 0);
     KCHECK_EQ(removed, 0);
 }

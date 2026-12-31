@@ -561,6 +561,13 @@ void session_test_delete_hook(void (*hook)(const char *name))
     __atomic_store_n(&delete_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool session_test_delete_hook_disarm(void)
+{
+    return __atomic_exchange_n(&delete_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 int session_delete_account(const char *name, bool delete_home, char *kept, size_t size,
                            int *home_error)
 {

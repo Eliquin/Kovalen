@@ -12,11 +12,29 @@
  * exactly where their programs are. Their names say "c_sharp", not
  * "csharp", so that word never leaves them out; `make test-csharp` names
  * them too (ktest=csharp,c_sharp).
+ *
+ * And the runner's own checks (audit 13): a choice that picks nothing
+ * is refused, number options are strict, a NULL string fails a check
+ * instead of crashing, a skip is told, what a failed test leaves armed
+ * or running is put back and named, and waiting for the disks keeps no
+ * reference. The watchdog's check (a test that hangs on purpose) and the
+ * refused empty choice need runs of their own:
+ * tests/ktest-harness-test.sh (make test-harness).
  */
 #include "test/ktest.h"
 #include "proc/programs.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "security/security.h"
+#include "proc/port.h"
+#include "proc/process.h"
+#include "mm/dma.h"
+#include "block/block.h"
+#include "drivers/timer.h"
+#include "sched/wait.h"
+#include "sync/spinlock.h"
 
 extern const struct ktest *const __kernel_tests_start[];
 extern const struct ktest *const __kernel_tests_end[];
@@ -74,4 +92,169 @@ KTEST(ktest_options_too_long_or_empty_are_told_apart)
     KCHECK(!ktest_option_value("ktest=12345678", "ktest", out, sizeof out));
     KCHECK(ktest_option_value("x ktest.not=csharp", "ktest.not", out, sizeof out) &&
            strcmp(out, "csharp") == 0);
+}
+
+/* ---- the runner's own checks (audit 13) ---------------------------------- */
+
+static const struct ktest sample_a = { "alpha_reads_a_file", "src/fs/a_test.c", NULL };
+static const struct ktest sample_b = { "beta_reads_a_disk", "src/block/b_test.c", NULL };
+static const struct ktest sample_c = { "gamma_csharp_runs", "src/proc/c_test.c", NULL };
+static const struct ktest sample_s = { KTEST_SELFCHECK_PREFIX "hangs", "src/test/k_test.c",
+                                       NULL };
+static const struct ktest *const samples[] = { &sample_a, &sample_b, &sample_c, &sample_s };
+
+/* A choice that matches nothing counts 0 - the runner then refuses the
+ * run instead of "0 of 0 tests passed. ALL TESTS PASSED" (make test-one
+ * with a mistyped KTEST went green); the runner's own checks are picked
+ * only when asked for. */
+KTEST(ktest_a_choice_that_matches_nothing_counts_no_test)
+{
+    struct ktest_selection sel;
+    memset(&sel, 0, sizeof sel);
+    size_t out = 99;
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 3);   /* not the selfcheck */
+    KCHECK_EQ(out, 0);
+    strlcpy(sel.only, "reads_a_fiel", sizeof sel.only);             /* a typo */
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 0);
+    strlcpy(sel.only, ",", sizeof sel.only);
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 0);
+    strlcpy(sel.only, "reads", sizeof sel.only);
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 2);
+    strlcpy(sel.dirs, "src/fs/", sizeof sel.dirs);
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 1);
+    memset(&sel, 0, sizeof sel);
+    strlcpy(sel.left_out, "csharp", sizeof sel.left_out);
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 2);
+    KCHECK_EQ(out, 1);
+    strlcpy(sel.until, "alpha", sizeof sel.until);
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 1);
+    memset(&sel, 0, sizeof sel);
+    strlcpy(sel.only, "hangs", sizeof sel.only);
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 0);    /* not asked for */
+    sel.selfcheck = true;
+    KCHECK_EQ(ktest_count_selected(samples, 4, &sel, &out), 1);
+    KCHECK(!ktest_selected(&sample_s, &(struct ktest_selection){ .selfcheck = false }));
+}
+
+/* Number options are taken strictly: a soak asked as ktest.repeat=5x
+ * must stop the run, not quietly run once (audit 13). */
+KTEST(ktest_number_options_are_strict)
+{
+    uint64_t v = 7;
+    KCHECK(ktest_parse_number("12", 1, 1000, &v) && v == 12);
+    KCHECK(ktest_parse_number("0", 0, 1, &v) && v == 0);
+    v = 7;
+    KCHECK(!ktest_parse_number("", 0, 10, &v));
+    KCHECK(!ktest_parse_number("5x", 0, 10, &v));
+    KCHECK(!ktest_parse_number("-1", 0, 10, &v));
+    KCHECK(!ktest_parse_number("0", 1, 10, &v));
+    KCHECK(!ktest_parse_number("1001", 1, 1000, &v));
+    KCHECK(!ktest_parse_number("99999999999999999999999", 0, UINT64_MAX, &v));
+    KCHECK_EQ(v, 7);                    /* untouched when refused */
+}
+
+static void compares_a_null_string(struct ktest_context *ktest_ctx)
+{
+    const char *none = NULL;
+    KCHECK_STR_EQ(none, "text");
+}
+
+static void skips_here(struct ktest_context *ktest_ctx)
+{
+    KSKIP("no %s on this machine", "widget");
+}
+
+/* KCHECK_STR_EQ with a NULL fails the check instead of crashing the
+ * kernel; KSKIP stops a test and says why. */
+KTEST(ktest_null_strings_fail_and_skips_are_told)
+{
+    struct ktest_context inner;
+    ktest_run_inner_into(compares_a_null_string, &inner);
+    KCHECK(inner.failed);
+    KCHECK(ktest_strings_equal("a", "a"));
+    KCHECK(!ktest_strings_equal(NULL, "a") && !ktest_strings_equal("a", NULL) &&
+           !ktest_strings_equal(NULL, NULL));
+    ktest_run_inner_into(skips_here, &inner);
+    KCHECK(!inner.failed);
+    KCHECK(inner.skipped);
+    KCHECK_STR_EQ(inner.skip_reason, "no widget on this machine");
+}
+
+/* A test that arms fault switches and hooks, starts a program and then
+ * fails a check before its own clean-up: the runner's after-test check
+ * names each thing, switches them off and ends the program. */
+static struct process *left_program;
+static void no_hook(void) { }
+static void dma_hook(enum dma_test_point point, const struct pci_device *dev,
+                     dma_addr_t address) { (void)point; (void)dev; (void)address; }
+
+static void leaves_things_armed(struct ktest_context *ktest_ctx)
+{
+    security_store_test_fail_reads("ktest-knob-file", -EIO, 1000000);
+    exec_policy_test_open(true);
+    port_test_agent_receive_hook(no_hook);
+    dma_set_test_hook(dma_hook);
+    const char *argv[] = { "spin", "sleep" };
+    KCHECK_EQ(process_spawn("spin", argv, 2, NULL, &left_program), 0);
+    KCHECK(false);                      /* the failure before the clean-up */
+}
+
+KTEST(ktest_switches_and_programs_left_by_a_failed_test_are_put_back)
+{
+    struct ktest_leftovers before;
+    ktest_leftovers_before(&before);
+    left_program = NULL;
+    KCHECK(ktest_run_inner(leaves_things_armed));
+    char what[512], note[160];
+    size_t found = ktest_leftovers_check(&before, what, sizeof what, note, sizeof note);
+    kprintf("(found: %s) ", what);
+    bool named = strstr(what, "security_store_test_fail_reads") != NULL &&
+                 strstr(what, "exec_policy_test_open") != NULL &&
+                 strstr(what, "port_test_agent_receive_hook") != NULL &&
+                 strstr(what, "dma_set_test_hook") != NULL &&
+                 strstr(what, "spin (") != NULL;
+    int code = 0;
+    bool ended = left_program != NULL && process_wait(left_program, &code, false,
+                                                      timer_deadline_ms(5000)) == 0;
+    if (left_program != NULL)
+        process_release(left_program);
+    KCHECK_EQ(found, 2);                /* the switches, the program */
+    KCHECK(named);
+    KCHECK(ended);
+    /* All off now: a second look finds nothing. */
+    KCHECK_EQ(ktest_knobs_disarm(what, sizeof what), 0);
+    KCHECK_EQ(ktest_leftovers_check(&before, what, sizeof what, note, sizeof note), 0);
+}
+
+/* wait_for_disks used to keep a reference on every disk at each of its
+ * up to 150 looks: a disk there at boot could then never be unplugged
+ * (block_unregister waits for the references). */
+KTEST(ktest_waiting_for_the_disks_keeps_no_reference)
+{
+    struct block_device *devices[64];
+    size_t n = block_get_all(devices, 64);
+    uint32_t refs[64];
+    for (size_t i = 0; i < n; i++)
+        refs[i] = __atomic_load_n(&devices[i]->refs, __ATOMIC_RELAXED);
+    ktest_wait_for_disks();
+    size_t grew = 0;
+    for (size_t i = 0; i < n; i++)
+        grew += __atomic_load_n(&devices[i]->refs, __ATOMIC_RELAXED) > refs[i];
+    block_put_all(devices, n);
+    KCHECK(n > 0);                      /* the test machine has disks */
+    KCHECK_EQ(grew, 0);
+}
+
+/* Picked only with ktest.selfcheck=1 (tests/ktest-harness-test.sh): it
+ * never ends, so the watchdog must name it, show where it waits and end
+ * the run as failed. */
+static struct spinlock never_lock = SPINLOCK_INIT("ktest selfcheck");
+static struct wait_queue never_woken = WAIT_QUEUE_INIT(never_woken, "ktest selfcheck: never woken");
+
+KTEST(ktest_selfcheck_a_hung_test_is_reported)
+{
+    uint64_t flags = spin_lock_irqsave(&never_lock);
+    wait_queue_wait(&never_woken, &never_lock, WAIT_FOREVER);
+    spin_unlock_irqrestore(&never_lock, flags);
+    KCHECK(false);                      /* never reached: nothing wakes it */
 }
