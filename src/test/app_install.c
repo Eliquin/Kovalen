@@ -14,19 +14,23 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/kprintf.h"
+#include "test/ktest.h"
 
 #define TOP     "/tmp/ktextapps"
 #define APPS    TOP "/Kovalen/Apps"
 #define OUT     "/tmp/ktextapps.out"
 #define IN      "/tmp/ktextapps.in"
 
-bool ktest_app_kapp(const char *name, char *path)
+bool ktest_app_kapp(struct ktest_context *ctx, const char *name, char *path)
 {
     ksnprintf(path, FILE_PATH_MAX, "%s/%s", KTEST_APPS_DIR, name);
     struct file_info info;
     if (vfs_stat(path, &info) == 0 && info.type != FILE_TYPE_DIR)
         return true;
-    kprintf("(no %s on the host disk: give its repository's tests TEST_KAPPS; skipped)\n", name);
+    /* Not a silent pass (audit 13): a SKIP in the run's summary, and a
+     * failure with ktest.no_skip=1. */
+    ktest_skip(ctx, "no %s on the host disk: its repository's tests give it with TEST_KAPPS",
+               name);
     return false;
 }
 
@@ -80,34 +84,99 @@ static int kondensar(const char *const *argv, size_t argc)
     return code;
 }
 
+/* Put back what setup did so far (and teardown all of it): each step is
+ * undone only if it was done. */
+static void undo_setup(struct ktest_app_env *env)
+{
+    if (env->apps_attached)
+        apps_detach();
+    if (env->bound)
+        vfs_unmount(APPS_PATH);
+    if (env->made_mount)
+        vfs_rmdir(APPS_PATH);
+    if (env->store_moved) {
+        if (env->saved_fs != NULL)
+            security_store_attach(env->saved_fs, env->saved_mount, env->saved_folder);
+        else
+            security_store_detach();
+    }
+    if (env->mounted) {
+        /* Mounted: unmounting hands the RAM file system back (it is the
+         * mount's now). Not mounted: ours to free. */
+        vfs_unmount(TOP);
+    } else if (env->fs != NULL) {
+        mutex_lock(&env->fs->lock);     /* (as homes.c: never mounted) */
+        env->fs->ops->unmount(env->fs);
+        mutex_unlock(&env->fs->lock);
+        kfree(env->fs);
+    }
+    env->fs = NULL;
+    vfs_rmdir(TOP);
+    if (env->policy_changed)
+        exec_policy_test_override(env->saved_policy);
+    env->bound = env->made_mount = env->apps_attached = env->store_moved = false;
+    env->mounted = env->policy_changed = env->ready = false;
+}
+
 int ktest_app_setup(struct ktest_app_env *env)
 {
     memset(env, 0, sizeof *env);
     security_store_test_get(&env->saved_fs, env->saved_mount, env->saved_folder);
-    exec_policy_test_open(false);
+    /* Closed, as on a real stick: an installed app runs by the hash rule.
+     * What it was is put back by the teardown (audit 13: it was left
+     * closed for every later test). */
+    env->saved_policy = exec_policy_test_override(0);
+    env->policy_changed = true;
     env->fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
-    if (env->fs == NULL)
+    if (env->fs == NULL) {
+        undo_setup(env);
         return -ENOMEM;
-    vfs_unmount(TOP);
-    vfs_mkdir(TOP);
-    int err = vfs_mount(TOP, env->fs);
-    if (err < 0)
+    }
+    vfs_unmount(TOP);                   /* one a crashed run may have left */
+    int err = vfs_mkdir(TOP);
+    if (err < 0 && err != -EEXIST) {
+        undo_setup(env);
         return err;
-    vfs_mkdir(TOP "/Kovalen");
-    vfs_mkdir(TOP "/Kovalen/System");
-    vfs_chmod(TOP "/Kovalen/System", 0700);
-    vfs_mkdir(APPS);
+    }
+    err = vfs_mount(TOP, env->fs);
+    if (err < 0) {
+        undo_setup(env);
+        return err;
+    }
+    env->mounted = true;
+    static const struct { const char *path; uint32_t mode; } dirs[] = {
+        { TOP "/Kovalen", 0755 }, { TOP "/Kovalen/System", 0700 }, { APPS, 0755 },
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        err = vfs_mkdir(dirs[i].path);
+        if (err == 0)
+            err = vfs_chmod(dirs[i].path, dirs[i].mode);
+        if (err < 0) {
+            undo_setup(env);
+            return err;
+        }
+    }
     /* As on a real stick (session/homes.c): the apps' folder seen at
      * /InstalledApps, where apps are built to find their files. */
     struct file_info info;
-    env->made_mount = vfs_stat(APPS_PATH, &info) < 0;
-    if (env->made_mount)
-        vfs_mkdir(APPS_PATH);
+    if (vfs_stat(APPS_PATH, &info) < 0) {
+        err = vfs_mkdir(APPS_PATH);
+        if (err < 0) {
+            undo_setup(env);
+            return err;
+        }
+        env->made_mount = true;
+    }
     err = vfs_bind(APPS_PATH, APPS);
-    if (err < 0)
+    if (err < 0) {
+        undo_setup(env);
         return err;
+    }
+    env->bound = true;
     apps_attach(env->fs, APPS_PATH);
+    env->apps_attached = true;
     security_store_attach(env->fs, TOP, "Kovalen/System");
+    env->store_moved = true;
     env->ready = true;
     return 0;
 }
@@ -126,17 +195,5 @@ int ktest_app_uninstall(const char *name)
 
 void ktest_app_teardown(struct ktest_app_env *env)
 {
-    if (env->ready) {
-        apps_detach();
-        vfs_unmount(APPS_PATH);
-        if (env->made_mount)
-            vfs_rmdir(APPS_PATH);
-    }
-    if (env->saved_fs != NULL)
-        security_store_attach(env->saved_fs, env->saved_mount, env->saved_folder);
-    else
-        security_store_detach();
-    vfs_unmount(TOP);
-    vfs_rmdir(TOP);
-    env->ready = false;
+    undo_setup(env);
 }

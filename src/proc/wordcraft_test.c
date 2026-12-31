@@ -72,11 +72,11 @@
 #define WC_PARAGRAPHS 60
 
 /* The package on the host disk, into path (FILE_PATH_MAX)? Not there (no
- * TEST_KAPPS): a note, and the test has nothing to do. Asked for by the
+ * TEST_KAPPS): a SKIP (ktest_app_kapp), and the test has nothing to do. Asked for by the
  * command line (ktest=wordcraft...) and missing: a failure. */
 static bool wc_package(struct ktest_context *ktest_ctx, char *path)
 {
-    if (ktest_app_kapp(WC_KAPP, path))
+    if (ktest_app_kapp(ktest_ctx, WC_KAPP, path))
         return true;
     char only[160] = "";
     ktest_option_value(boot_info()->cmdline, "ktest", only, sizeof only);

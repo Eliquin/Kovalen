@@ -5,6 +5,7 @@
 #ifndef SHELL_RECOVER_CMDS_H
 #define SHELL_RECOVER_CMDS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 void cmd_recover(const char *args);
@@ -25,6 +26,8 @@ struct recover_faults {
                                                  * at (and copied)          */
 };
 void recover_test_faults(const struct recover_faults *faults);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool recover_test_faults_disarm(void);
 /* Tests only: the most bytes a report held since recover_test_faults()
  * (never more than its buffer). */
 size_t recover_test_report_used(void);

@@ -1307,6 +1307,17 @@ void audio_test_inject_stream_errors(unsigned count)
     audio_refill_now();
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool audio_test_inject_stream_errors_disarm(void)
+{
+    mutex_lock(&audio.lock);
+    bool was = audio.inject_errors != 0;
+    audio.inject_errors = 0;
+    mutex_unlock(&audio.lock);
+    return was;
+}
+
 uint64_t audio_stream_recoveries(void)
 {
     mutex_lock(&audio.lock);

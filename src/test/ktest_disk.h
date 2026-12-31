@@ -16,8 +16,12 @@
  * every sector held before its first write, so powercut_rewind puts the
  * disk back as it was at the mark and the next cut starts from the same
  * place - without a copy of the whole disk. A write lands whole or not at
- * all (one request: a cache block, or a run of them). One disk at a time:
- * the tests run one by one.
+ * all (one request: a cache block, or a run of them). Each wrapped disk
+ * has its own state (a disk a failed test left wrapped keeps its own and
+ * never writes into another's, audit 13); the calls without a disk act
+ * on the disk wrapped last, and do nothing (powercut_rewind: -ENODEV)
+ * once it is unwrapped. Unwrap (powercut_detach) only an unregistered
+ * disk: then nothing writes through the wrapper.
  */
 #ifndef TEST_KTEST_DISK_H
 #define TEST_KTEST_DISK_H
@@ -44,8 +48,12 @@ uint64_t ktest_exfat_cluster_lba(const struct ktest_exfat_layout *l, uint32_t cl
 
 /* -------------------------------------------------------- power cuts -- */
 
-/* Wrap `disk`'s driver: writes counted, none dropped yet. 0 or -ENOMEM. */
+/* Wrap `disk`'s driver: writes counted, none dropped yet. 0, -ENOMEM, or
+ * -EBUSY if it is wrapped already. It becomes the disk the calls below
+ * act on. */
 int  powercut_attach(struct block_device *disk);
+/* Is `disk` wrapped? */
+bool powercut_attached(const struct block_device *disk);
 /* The driver back as it was; the remembered sectors given back. */
 void powercut_detach(struct block_device *disk);
 /* From now on, the writes beyond `budget` sectors are dropped (UINT64_MAX:

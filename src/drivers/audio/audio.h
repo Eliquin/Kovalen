@@ -97,6 +97,7 @@ void     audio_hold_mixer_ms(unsigned ms);
  * was restarted since boot; and the hardware back after the test broke
  * it on purpose (false: there is no hardware). */
 void     audio_test_inject_stream_errors(unsigned count);
+bool     audio_test_inject_stream_errors_disarm(void);  /* ktest_knobs.c */
 uint64_t audio_stream_recoveries(void);
 bool     audio_test_restore_hardware(void);
 /* Tests (leakcheck.c): ended programs' streams closed now, and wait (up

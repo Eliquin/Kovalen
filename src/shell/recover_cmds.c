@@ -212,6 +212,17 @@ size_t recover_test_report_used(void)
     return report_used_most;
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool recover_test_faults_disarm(void)
+{
+    bool was = faults.fail_allocation != 0 || faults.replace_error != 0 ||
+               faults.report_error != 0 || faults.relink_error != 0 ||
+               faults.before_file != NULL;
+    recover_test_faults(NULL);
+    return was;
+}
+
 /* The walk's allocations, which a test can make fail. */
 static void *walk_alloc(size_t size)
 {

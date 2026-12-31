@@ -721,6 +721,15 @@ void shell_test_rescue(int rescue)
     rescue_override = rescue;
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool shell_test_rescue_disarm(void)
+{
+    bool was = rescue_override >= 0;
+    rescue_override = -1;
+    return was;
+}
+
 static bool in_rescue(void)
 {
     return rescue_override >= 0 ? rescue_override != 0 : session_rescue_active();

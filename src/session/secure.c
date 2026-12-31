@@ -489,6 +489,13 @@ void session_secure_test_stop_hook(void (*hook)(void))
     __atomic_store_n(&stop_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool session_secure_test_stop_hook_disarm(void)
+{
+    return __atomic_exchange_n(&stop_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 int64_t session_secure_test_screen_pid(void)
 {
     return __atomic_load_n(&screen_pid, __ATOMIC_ACQUIRE);

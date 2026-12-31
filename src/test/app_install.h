@@ -8,7 +8,7 @@
  * hash rule like any installed app.
  *
  *   struct ktest_app_env env;
- *   if (!ktest_app_kapp("video.kapp", path))      no package: say so, pass
+ *   if (!ktest_app_kapp(ktest_ctx, "video.kapp", path))   no package: SKIP
  *       return;
  *   KCHECK_EQ(ktest_app_setup(&env), 0);
  *   KCHECK_EQ(ktest_app_install(path), 0);
@@ -35,16 +35,22 @@ struct ktest_app_env {
     struct filesystem *saved_fs;        /* the security store's, put back */
     char saved_mount[FILE_PATH_MAX];
     char saved_folder[FILE_PATH_MAX];
-    bool made_mount;                    /* /InstalledApps made by us */
+    int  saved_policy;                  /* exec_policy_test_override's, put back */
+    /* What setup has done so far, each undone by the teardown (or by
+     * setup itself when a later step fails: nothing is left behind). */
+    bool policy_changed, mounted, made_mount, bound, apps_attached, store_moved;
     bool ready;
 };
 
-/* KTEST_APPS_DIR/name into path (FILE_PATH_MAX); false, and a line in the
- * log, if it is not there (the app's repository did not pass TEST_KAPPS). */
-bool ktest_app_kapp(const char *name, char *path);
+struct ktest_context;
+/* KTEST_APPS_DIR/name into path (FILE_PATH_MAX); false if it is not there
+ * (the app's repository did not pass TEST_KAPPS) - the test is then
+ * marked skipped (KSKIP: told in the summary, a failure with
+ * ktest.no_skip=1) and returns. */
+bool ktest_app_kapp(struct ktest_context *ctx, const char *name, char *path);
 
 /* The apps folder and the security store, ready for installing. 0 or a
- * negative error. */
+ * negative error; on an error nothing is left set up. */
 int  ktest_app_setup(struct ktest_app_env *env);
 
 /* `kondensar install PATH --yes` as root: its exit code (0: installed),

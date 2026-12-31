@@ -15,5 +15,7 @@ bool fsck_exfat(const char *where, bool repair);
 /* Tests only: `hook` (NULL: none) is called by a repair after the volume
  * was unmounted, before its device is looked up and claimed again. */
 void fsck_test_after_unmount(void (*hook)(const char *name));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool fsck_test_after_unmount_disarm(void);
 
 #endif
