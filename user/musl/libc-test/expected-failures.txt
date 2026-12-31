@@ -11,6 +11,7 @@ regression/daemon-failure        fork: ENOSYS
 regression/fflush-exit           fork: ENOSYS
 regression/pthread_exit-dtor     fork: ENOSYS
 regression/raise-race            fork: ENOSYS (it retries until the 10 s timeout)
+regression/pthread_atfork-errno-clobber  setrlimit(RLIMIT_NPROC): EINVAL (K1241), fork
 
 # /bin/sh is kosh (K242, docs/MUSL.md 5.6b), whose small syntax has no
 # `read`, `test`, `[` or `{ ...; }` groups: these lines need a POSIX sh.

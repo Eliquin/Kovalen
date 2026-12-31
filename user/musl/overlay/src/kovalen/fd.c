@@ -524,6 +524,11 @@ hidden long __kv_writev(long fd, const void *iov_in, long count)
 	}
 	if (count == 1)
 		return __kv_write(fd, (long)iov[0].base, (long)iov[0].length);
+	/* A socket: sendmsg's rules - a datagram stays ONE datagram
+	 * (audit 14: above GATHER_MAX it went piece by piece, several
+	 * datagrams). */
+	if (KV_FD_KIND(__kv_fd_get(fd)) == KV_FD_SOCKET)
+		return __kv_sock_writev(fd, iov, count);
 	if (total <= GATHER_MAX) {
 		char buffer[GATHER_MAX];
 		unsigned long at = 0;
@@ -554,6 +559,11 @@ hidden long __kv_readv(long fd, const void *iov_in, long count)
 	const struct kv_iovec *iov = iov_in;
 	if (count < 0 || count > IOV_MAX_COUNT)
 		return -KE_INVAL;
+	/* A socket: recvmsg's rules - one datagram scattered over the
+	 * pieces (audit 14: it was read into the first piece only, the
+	 * rest of it lost); a stream waits only for the first piece. */
+	if (KV_FD_KIND(__kv_fd_get(fd)) == KV_FD_SOCKET)
+		return __kv_sock_readv(fd, iov, count);
 	long done = 0;
 	for (long i = 0; i < count; i++) {
 		if (iov[i].length == 0)

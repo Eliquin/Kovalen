@@ -19,10 +19,25 @@ fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
 fresh() {
     mkdir -p "$WORK"
     find "$WORK" -mindepth 1 -delete
-    mkdir -p "$WORK/tools" "$WORK/src" "$WORK/user/wm"
+    mkdir -p "$WORK/tools" "$WORK/src" "$WORK/user/wm" "$WORK/user/lib" \
+             "$WORK/user/musl/overlay/arch/x86_64"
     cp tools/app_interface.py "$WORK/tools/"
     cp -r src/abi "$WORK/src/"
     cp user/wm/protocol.h "$WORK/user/wm/"
+    # The start files' minor notes are checked against program.h (audit 14).
+    cp user/lib/crt0.asm "$WORK/user/lib/"
+    cp user/musl/overlay/arch/x86_64/crt_arch.h "$WORK/user/musl/overlay/arch/x86_64/"
+}
+
+# set_start_minors N: both start files' minor notes say N.
+set_start_minors() {
+    sed -i "s/^    dd [0-9]*\( *; KOVALEN_NOTE_ABI_MINOR\)/    dd $1\1/" "$WORK/user/lib/crt0.asm"
+    sed -i "s/^\"\t\.long [0-9]* \\\\n\"\( *\/\* KOVALEN_NOTE_ABI_MINOR\)/\"\t.long $1 \\\\n\"\1/" \
+        "$WORK/user/musl/overlay/arch/x86_64/crt_arch.h"
+    grep -q "dd $1 .*KOVALEN_NOTE_ABI_MINOR" "$WORK/user/lib/crt0.asm" ||
+        fail "test setup: crt0.asm's minor note not found"
+    grep -q "long $1 .*KOVALEN_NOTE_ABI_MINOR" "$WORK/user/musl/overlay/arch/x86_64/crt_arch.h" ||
+        fail "test setup: crt_arch.h's minor note not found"
 }
 
 # expect pass|fail WHAT [TEXT THE OUTPUT MUST NAME]
@@ -158,6 +173,11 @@ rc=0; out=$(cd "$WORK" && python3 tools/app_interface.py check --release 2>&1) |
 grep -qF KOVALEN_NOTE_ABI_MINOR <<<"$out" || fail "the check didn't name KOVALEN_NOTE_ABI_MINOR ($out)"
 sed -i "s/^#define KOVALEN_NOTE_ABI_MINOR  ${minor}u/#define KOVALEN_NOTE_ABI_MINOR  ${next}u/" "$WORK/src/abi/program.h"
 grep -q "KOVALEN_NOTE_ABI_MINOR  ${next}u" "$WORK/src/abi/program.h" || fail "test setup: KOVALEN_NOTE_ABI_MINOR not found"
+# Audit 14 (r4 L10): the start files raised with it, or the check names them.
+rc=0; out=$(cd "$WORK" && python3 tools/app_interface.py check --release 2>&1) || rc=$?
+[ $rc -ne 0 ] || fail "start files left at the old minor passed"
+grep -qF crt0.asm <<<"$out" || fail "the check didn't name crt0.asm ($out)"
+set_start_minors "$next"
 rc=0; (cd "$WORK" && python3 tools/app_interface.py check --release >/dev/null 2>&1) || rc=$?
 [ $rc -eq 0 ] || fail "the release check failed after freezing"
 sed -i 's/^#define SOCKET_LATER_ADDITION 7u/#define SOCKET_LATER_ADDITION 8u/' "$WORK/src/abi/socket.h"
@@ -171,6 +191,12 @@ expect fail "a number in a header kovalen.h pulls in changed" DISK_ALIGN
 fresh
 sed -i "s/^#define KOVALEN_NOTE_ABI_MINOR  ${minor}u/#define KOVALEN_NOTE_ABI_MINOR  $((minor - 1))u/" "$WORK/src/abi/program.h"
 expect fail "the minor number below the newest lock" KOVALEN_NOTE_ABI_MINOR
+fresh
+sed -i "s/^\"\t\.long ${minor} \\\\n\"\( *\/\* KOVALEN_NOTE_ABI_MINOR\)/\"\t.long $((minor - 1)) \\\\n\"\1/" \
+    "$WORK/user/musl/overlay/arch/x86_64/crt_arch.h"
+grep -q "long $((minor - 1)) .*KOVALEN_NOTE_ABI_MINOR" "$WORK/user/musl/overlay/arch/x86_64/crt_arch.h" ||
+    fail "test setup: crt_arch.h's minor note not found"
+expect fail "the musl start file's minor note left behind" crt_arch.h
 # hwinfo's answers grow by appending (abi/hwinfo.h): a size may grow; a
 # field may not move.
 fresh

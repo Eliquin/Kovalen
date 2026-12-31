@@ -51,6 +51,15 @@ __asm__(
 "__cp_end:\n"
 "	ret\n"
 "__cp_cancel:\n"
+	/* No longer inside the cancellation point (audit 14): the
+	 * cleanup handlers and key destructors pthread_exit runs next, and
+	 * the caller that __cancel returns -ECANCELED to with cancellation
+	 * masked, must see blocking calls block again - with the flag left
+	 * set every __kv_block among them found the cancel and returned
+	 * -ECANCELED at once (a contended pthread_mutex_lock in a cleanup
+	 * handler returned without the lock). */
+"	movq __kv_cp_flag@gottpoff(%rip),%rax\n"
+"	movq $0,%fs:(%rax)\n"
 "	jmp __cancel\n"
 );
 
@@ -72,8 +81,10 @@ hidden long __kv_block(long n, long a, long b, long c, long d, long e)
 hidden long __syscall_cp_asm(volatile int *cancel, long nr, long u, long v, long w,
                              long x, long y, long z)
 {
-	if (*cancel)
+	if (*cancel) {
+		__kv_cp_flag = 0;       /* as at __cp_cancel */
 		return __cancel();
+	}
 	volatile int *outer = __kv_cp_flag;
 	__kv_cp_flag = cancel;
 	long r = __kv_dispatch(nr, u, v, w, x, y, z);

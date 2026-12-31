@@ -363,6 +363,7 @@ int  vfs_mkdir_beneath(struct vfs_file *base, const char *path);
 int  vfs_symlink_beneath(struct vfs_file *base, const char *path, const char *target);
 int  vfs_readlink_beneath(struct vfs_file *base, const char *path, char *out);
 int  vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode);
+int  vfs_chown_beneath(struct vfs_file *base, const char *path, uint32_t uid, uint32_t gid);
 int  vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
                         bool replace, const struct file_replace_expect *expect);
 /* K820: a rename (never a replace) whose `from` must still be the file

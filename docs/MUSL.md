@@ -718,10 +718,38 @@ and `process/posix_spawn{,p}.c`.
   searches `PATH`. `wait4`/`waitid` → `SYS_WAIT` with Linux statuses
   (exit codes, and signal deaths as `WIFSIGNALED`). `execve` is spawn,
   wait, and exit with the child's status (a signal death is raised again);
-  the pid changes (K240). `fork` stays ENOSYS.
+  the pid changes (K240). While it stands in for the new program it
+  closes the descriptors marked close-on-exec (they would hold files,
+  locks and pipe ends open), and passes the catchable signals sent to it
+  on to the program (SIGTERM, SIGINT, SIGHUP, ... - audit 14); other
+  threads, timers and SIGKILL/SIGSTOP are not covered (K1240: exec in
+  place in the kernel). File actions: any number of `addopen`s, each
+  descriptor closed at the end; a descriptor 3 or up an action opened is
+  remembered for a later `adddup2`; a joined path too long is
+  ENAMETOOLONG; `posix_spawnp` tries only a `PATH` folder that has the
+  name, so the file actions run once. The child starts with nothing
+  blocked and every signal at its default: `POSIX_SPAWN_SETSIGDEF` always
+  holds, and a `POSIX_SPAWN_SETSIGMASK` mask, or a signal the parent
+  ignores, is not passed on (K1242). `fork` stays ENOSYS.
 * **Limits**: `RLIMIT_NOFILE` can be lowered and is enforced by the fd
-  table; `RLIMIT_STACK` is the main stack's real size (section 4.6); the
-  other limits report what Kovalen allows.
+  table; `RLIMIT_STACK` is the main stack's real size (section 4.6);
+  `RLIMIT_CORE` and `RLIMIT_RTPRIO` are 0 (no core files, no realtime
+  priorities). The others read unlimited and a change is EINVAL: Kovalen
+  keeps them per account or resource group, not per process, and a
+  success that limits nothing would be a lie (audit 14; K1241).
+* **Sockets** (audit 14): `MSG_DONTWAIT` is that call's alone
+  (`SOCKET_CALL_DONTWAIT`, abi/socket.h): a thread blocked in a receive
+  on the same socket never sees EAGAIN from it, and the socket's own mode
+  is never touched. `sendmsg`, `writev` and `readv` keep a UDP datagram
+  whole (one datagram, EMSGSIZE past 65535 bytes; the receive is
+  scattered over the pieces); on a stream the pieces go in order. Large
+  gathers use a mapping, never the stack, so 16 KiB thread stacks are
+  enough for any socket call and for `epoll_wait`/`pselect`.
+* **Links** (audit 14): `fchmodat` and `fchownat` with
+  `AT_SYMLINK_NOFOLLOW` change the file the path names when its last part
+  is not a link, and refuse a link with EOPNOTSUPP (Kovalen links have no mode or owner of
+  their own; `FILE_BENEATH_CHMOD` / `FILE_BENEATH_CHOWN`, abi/file.h);
+  an unknown flag is EINVAL.
 
 ### 5.6 Phase 3: what the layer adds
 
@@ -1018,7 +1046,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK` (K466; `GRND_INSECURE` waits too, K584: a program asking at boot where the generator seeds slowly waits, possibly for a person's input); `GRND_RANDOM \| GRND_INSECURE`: `EINVAL`, as Linux |
 | `getresgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getresuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
-| `getrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `getrlimit` | **1 (done)** | RLIMIT_NOFILE 1024, enforced by the fd table, and RLIMIT_STACK the main stack's size (section 4.6), both lowerable; RLIMIT_CORE and RLIMIT_RTPRIO 0; every other limit reads unlimited and a change to it is EINVAL (audit 14: never a success that limits nothing; K1241); raising above the maximum EPERM |
 | `gettid` | **1 (done)** | `THREAD_SELF` (masked to 30 bits, as futex owner fields need) |
 | `getuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `ioctl` | **1 (done)** | `TIOCGWINSZ` (the console's size from `SYS_CONSOLE_INFO`), `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`/`TCFLSH` on `SYS_CONSOLE_MODE` (ICANON, ECHO, ISIG, ICRNL, VMIN, VTIME honoured; section 5.5), `FIONBIO`, `FIONREAD` |
@@ -1030,9 +1058,9 @@ dispatcher, so a program calling it directly gets the same answers.
 | `msync` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC`; arena pages: `MEMORY_ADVICE_DONT_NEED` and marked free |
 | `nanosleep` | **1 (done)** | `CLOCK_OP_SLEEP` (ns, relative or TIMER_ABSTIME, remaining time on EINTR) |
-| `prlimit64` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `prlimit64` | **1 (done)** | RLIMIT_NOFILE 1024, enforced by the fd table, and RLIMIT_STACK the main stack's size (section 4.6), both lowerable; RLIMIT_CORE and RLIMIT_RTPRIO 0; every other limit reads unlimited and a change to it is EINVAL (audit 14: never a success that limits nothing; K1241); raising above the maximum EPERM |
 | `read` | **1 (done)** | fd table (below): console → `CONSOLE_READ/WRITE`, file → `FILE_READ/WRITE`, pipe/socket → their handle calls; inline fast path |
-| `readv` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole) |
+| `readv` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole); on a socket, readv and writev are recvmsg and sendmsg: a UDP datagram stays whole (audit 14) |
 | `rt_sigprocmask` | **1 (done)** | `SIGNAL_MASK` (same `how` values, one 64-bit set) |
 | `sched_yield` | **1 (done)** | `SYS_YIELD`; inline fast path |
 | `set_tid_address` | **1 (done)** | `THREAD_SET_CLEAR_ID`; returns the tid |
@@ -1044,20 +1072,20 @@ dispatcher, so a program calling it directly gets the same answers.
 | `setresgid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `setresuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `setreuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
-| `setrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `setrlimit` | **1 (done)** | RLIMIT_NOFILE 1024, enforced by the fd table, and RLIMIT_STACK the main stack's size (section 4.6), both lowerable; RLIMIT_CORE and RLIMIT_RTPRIO 0; every other limit reads unlimited and a change to it is EINVAL (audit 14: never a success that limits nothing; K1241); raising above the maximum EPERM |
 | `setuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `uname` | **1 (done)** | filled in user space: `Kovalen`, `kovalen`, release `0.3`, `x86_64` |
 | `vfork` | **1 (done)** | ENOSYS: Kovalen has no fork, a decided won't-do; `posix_spawn` is built on `SYS_SPAWN` (K240) |
 | `write` | **1 (done)** | fd table (below): console → `CONSOLE_READ/WRITE`, file → `FILE_READ/WRITE`, pipe/socket → their handle calls; inline fast path |
-| `writev` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole) |
+| `writev` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole); on a socket, readv and writev are recvmsg and sendmsg: a UDP datagram stays whole (audit 14) |
 | `accept` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; `SOCKET_ACCEPT` |
 | `accept4` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; `SOCKET_ACCEPT` with SOCK_NONBLOCK/CLOEXEC |
 | `access` | **2 (done)** | `FILE_STAT` + the mode bits against `SYS_IDENTITY` |
 | `adjtimex` | **2 (done)** | EPERM (Kovalen's time service sets the clock) |
 | `bind` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `chdir` | **2 (done)** | `CHDIR`, `GETCWD` |
-| `chmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `chown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
+| `chmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `chown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `clock_adjtime` | **2 (done)** | EPERM (Kovalen's time service sets the clock) |
 | `clock_settime` | **2 (done)** | EPERM (Kovalen's time service sets the clock) |
 | `clone` | **2 (done)** | `THREAD_CREATE_EX` (new: set/clear child id, no handle) for the flags pthread_create uses (thread/x86_64/clone.c); posix_spawn does not clone |
@@ -1068,11 +1096,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fadvise64` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
 | `fallocate` | **2 (done)** | EOPNOTSUPP (posix_fallocate falls back to writing) |
 | `fchdir` | **2 (done)** | `CHDIR` to the fd's path |
-| `fchmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchmodat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchmodat2` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
+| `fchmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchmodat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchmodat2` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `fdatasync` | **2 (done)** | `FILE_SYNC` on the descriptor's handle, as fsync (a file's size and entry are written with its data anyway); EINVAL for a pipe, socket or the console |
 | `flock` | **2 (done)** | `SYS_LOCK` (advisory, per open file) |
 | `fstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); one call, `FILE_TIMES` STAT/FSTAT: the details and the times with nanoseconds from one walk of the path (a kernel without it: two calls); `FILE_FSTAT` for an fd |
@@ -1096,7 +1124,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getsockopt` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; options one by one, others ENOPROTOOPT |
 | `gettimeofday` | **2 (done)** | clock_gettime(CLOCK_REALTIME) (musl itself uses clock_gettime) |
 | `kill` | **2 (done)** | `SIGNAL_SEND`; pid 0 (and -getpid()) `SIGNAL_SEND_TREE`: ourselves and the programs we started; -1 `SIGNAL_SEND_ALL`: every program we may signal but process 1, the services and ourselves (K238, section 5.5) |
-| `lchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
+| `lchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `link` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `linkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `listen` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
@@ -1131,7 +1159,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` answered from `AT_EXECFN`, the program's path (K587) |
 | `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` as readlink |
 | `recvfrom` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; MSG_PEEK/MSG_OOB EOPNOTSUPP; UDP through `SOCKET_RECV_DATAGRAM`: MSG_TRUNC returns a cut datagram's whole length (G7; EOPNOTSUPP on TCP) |
-| `recvmmsg` | **2 (done)** | one recvmsg after another |
+| `recvmmsg` | **2 (done)** | one recvmsg after another (at most 1024); MSG_WAITFORONE stops waiting after the first; the timeout is looked at after each datagram and the time left written back, as on Linux (audit 14) |
 | `recvmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `rename` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
 | `renameat` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
@@ -1145,16 +1173,16 @@ dispatcher, so a program calling it directly gets the same answers.
 | `rt_sigtimedwait` | **2 (done)** | signal.c: `SIGNAL_WAIT`, one sleep until a signal of the set, another signal (EINTR) or the timeout (EAGAIN) (K238) |
 | `sched_get_priority_max` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_get_priority_min` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
-| `sched_getaffinity` | **2 (done)** | every processor (`SYS_SYSTEM_INFO`); setaffinity accepted, not enforced (K240) |
+| `sched_getaffinity` | **2 (done)** | every processor (`SYS_CPU_STATS`); setaffinity accepts a mask of every processor and refuses a narrower one with EINVAL - Kovalen pins no thread (K240; audit 14: it was accepted) |
 | `sched_getparam` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_getscheduler` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_rr_get_interval` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
-| `sched_setaffinity` | **2 (done)** | every processor (`SYS_SYSTEM_INFO`); setaffinity accepted, not enforced (K240) |
+| `sched_setaffinity` | **2 (done)** | every processor (`SYS_CPU_STATS`); setaffinity accepts a mask of every processor and refuses a narrower one with EINVAL - Kovalen pins no thread (K240; audit 14: it was accepted) |
 | `sched_setparam` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_setscheduler` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `select` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
-| `sendfile` | **2 (done)** | read and write through a 4 KiB buffer (pread with an offset) |
-| `sendmmsg` | **2 (done)** | one sendmsg after another |
+| `sendfile` | **2 (done)** | pread and write through a 4 KiB buffer; the input must be a file (EINVAL); without an offset the file's position moves by what was sent, so a short write loses nothing (audit 14) |
+| `sendmmsg` | **2 (done)** | one sendmsg after another (at most 1024) |
 | `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `sendto` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `set_robust_list` | **2 (done)** | accepted, nothing to keep: musl walks a thread's robust list itself when it ends, and a thread can't end any other way on Kovalen (a fault ends the program). So robust mutexes work, private and process-shared (futex words are the program's own) - K234 |
@@ -1367,7 +1395,23 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
 * KTEST `programs_without_the_kovalen_mark_are_refused` and the ELF
   fuzzer's seeds (section 4.1).
 * Phase 2's test programs (`user/musl/tests/`), each run by a KTEST in
-  `src/proc/musl_test.c` that wants exit 0 and "NAME: all checks passed":
+  `src/proc/musl_test.c` that wants exit 0 and "NAME: all checks passed".
+  Audit 14 added (each mutation-checked: the check fails with its fix
+  taken out): `muslthreads` - a cancelled thread's cleanup handler that
+  blocks on a mutex and sleeps; `muslsignals` - actions switched between
+  a handler and SIG_IGN/SIG_DFL while another thread raises (`dflrace`:
+  the death is by the signal, never SIGSEGV) and the `execve` stand-in
+  (`execwrap`/`execchild`: SIGTERM passed on, a close-on-exec lock let
+  go); `muslfiles` - `AT_SYMLINK_NOFOLLOW` for fchmodat/fchownat, refused
+  rlimits and affinity, many `addopen`s leaking nothing, `posix_spawnp`
+  running an `O_EXCL` action once; `muslevents` - a short sendmsg/
+  recvmsg re-arms an EPOLLET entry; and `muslnet sockets`
+  (`musl_socket_calls_keep_datagrams_whole_and_dontwait_per_call`):
+  sendfile's position after a short send, recvmmsg's MSG_WAITFORONE and
+  timeout, whole UDP datagrams through writev/readv/sendmsg (EMSGSIZE),
+  MSG_DONTWAIT per call against a blocking reader, 16 KiB thread stacks
+  for recvmsg and epoll_wait, epoll's maxevents. sockettest checks
+  `SOCKET_CALL_DONTWAIT` itself and the beneath KTEST `FILE_BENEATH_CHOWN`.
   - `muslthreads` (`musl_threads_mutexes_conditions_and_cancellation_work`):
     create and join, detached threads freeing their own stacks,
     thread-local storage, mutexes and condition variables (broadcast,

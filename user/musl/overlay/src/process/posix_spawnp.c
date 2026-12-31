@@ -4,7 +4,10 @@
  * Kovalen the search along PATH is done here, before the spawn
  * (posix_spawn.c): each folder of PATH in turn, as execvp does, then the
  * bare name, which Kovalen's spawn looks up among the system's programs
- * (/bin).
+ * (/bin). Only a folder that has the name (or /bin/sh, which the layer
+ * turns into kosh) is tried (audit 14): the file
+ * actions run in the parent at each try, so trying every folder ran an
+ * O_EXCL redirect twice (EEXIST) or truncated an output again.
  */
 #define _GNU_SOURCE
 #include <spawn.h>
@@ -12,6 +15,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <limits.h>
+#include <unistd.h>
 
 int posix_spawnp(pid_t *restrict res, const char *restrict file,
 	const posix_spawn_file_actions_t *fa,
@@ -37,11 +41,16 @@ int posix_spawnp(pid_t *restrict res, const char *restrict file,
 			memcpy(b, p, l);
 			b[l] = '/';
 			memcpy(b + l + (l > 0), file, k + 1);
-			int r = posix_spawn(res, b, fa, attr, argv, envp);
-			if (r == EACCES)
+			/* (/bin/sh is no file: the layer starts kosh for it,
+			 * kovalen/process.c shell_path.) */
+			if (access(b, F_OK) == 0 || strcmp(b, "/bin/sh") == 0) {
+				int r = posix_spawn(res, b, fa, attr, argv, envp);
+				if (r != EACCES)
+					return r;
 				seen_eacces = 1;
-			else if (r != ENOENT && r != ENOTDIR)
-				return r;
+			} else if (errno == EACCES) {
+				seen_eacces = 1;
+			}
 		}
 		if (!*z)
 			break;

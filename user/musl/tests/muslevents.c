@@ -765,10 +765,13 @@ static void check_epoll_closed_while_waiting(void)
 	close(p[1]);
 }
 
-/* sendmsg and recvmsg gather at most 64 KiB at once (socket.c): what was
- * moved is less than the program's buffers, a short transfer to it, so
- * an edge-triggered entry re-arms (second review: a 200 KB sendmsg that
- * sent 65536 counted as whole, and the program waited for ever). */
+/* A sendmsg or recvmsg that moved less than the program's pieces hold is
+ * a short transfer to it, so an edge-triggered entry re-arms (second
+ * review: a 200 KB sendmsg that sent 65536 counted as whole, and the
+ * program waited for ever). The pieces go one after another since audit
+ * 14 (no 64 KiB gather): 450000 bytes against the sender's 128 KiB send
+ * buffer and the receiver's 128 KiB receive buffer, which nobody reads,
+ * is short however it is cut. */
 static void check_gathered_edges(void)
 {
 	int lst = socket(AF_INET, SOCK_STREAM, 0);
@@ -780,7 +783,7 @@ static void check_gathered_edges(void)
 	CHECK(c >= 0 && connect(c, (struct sockaddr *)&a, sizeof a) == 0);
 	int p = accept4(lst, 0, 0, SOCK_NONBLOCK);
 	CHECK(p >= 0);
-	static char big[3][70000];
+	static char big[3][150000];
 	struct iovec v[3];
 	for (int i = 0; i < 3; i++) {
 		memset(big[i], 'a' + i, sizeof big[i]);
@@ -789,18 +792,21 @@ static void check_gathered_edges(void)
 	}
 	struct msghdr m = { .msg_iov = v, .msg_iovlen = 3 };
 
-	/* sendmsg: writable reported, 210000 asked, 65536 sent - re-armed. */
+	/* sendmsg: writable reported, 450000 asked, less sent - re-armed. (A
+	 * full send buffer is not writable at once: on one processor the net
+	 * thread hasn't moved anything yet, so room is looked for below,
+	 * after the reader took what was sent.) */
 	int ep = epoll_create1(0);
 	struct epoll_event e = { .events = EPOLLOUT | EPOLLET, .data.u64 = 51 }, out[2];
 	CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, p, &e) == 0);
 	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 51);
 	ssize_t sent = sendmsg(p, &m, 0);
-	CHECK(sent == 65536);
-	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.u64 == 51 && (out[0].events & EPOLLOUT));
-	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p, 0) == 0);
+	CHECK(sent > 0 && sent < 450000);
 
 	/* recvmsg: the other way, 100000 bytes queued, readable reported,
-	 * 65536 taken into 210000 of buffers - re-armed, the rest is told. */
+	 * taken into 450000 of buffers - short, so re-armed: what is left, or
+	 * the next bytes to come, are told (an entry left sitting out would never
+	 * report again: the layer sees no edges). */
 	int q = c;
 	CHECK(fcntl(q, F_SETFL, O_NONBLOCK) == 0);
 	char drain[8192];
@@ -816,6 +822,10 @@ static void check_gathered_edges(void)
 		}
 	}
 	CHECK(got == sent);
+	/* Room again now that it was read: told, as the short send re-armed
+	 * the entry (one left sitting out would never report it). */
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 51 && (out[0].events & EPOLLOUT));
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p, 0) == 0);
 	e.events = EPOLLIN | EPOLLET;
 	e.data.u64 = 52;
 	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, q, &e) == 0);
@@ -831,8 +841,10 @@ static void check_gathered_edges(void)
 	nanosleep(&ts, 0);                              /* all of it arrived */
 	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 52);
 	ssize_t taken = recvmsg(q, &m, 0);
-	CHECK(taken == 65536);
-	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.u64 == 52 && (out[0].events & EPOLLIN));
+	CHECK(taken > 0 && taken <= 100000);
+	if (taken == 100000)                            /* (else some is still there) */
+		CHECK(send(p, "more", 4, 0) == 4);
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 52 && (out[0].events & EPOLLIN));
 	close(ep);
 	close(p);
 	close(q);

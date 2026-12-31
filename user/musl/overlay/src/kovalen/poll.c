@@ -340,9 +340,18 @@ hidden long __kv_pselect(long n, void *r_in, void *w_in, void *e_in, const void 
 		if (timeout == -KE_INVAL - 1000)
 			return -KE_INVAL;
 	}
-	struct kv_pollfd fds[KV_FD_MAX];
-	int count = 0;
+	/* As many entries as descriptors asked about (audit 14: not
+	 * KV_FD_MAX of them, 8 KiB of a thread's stack for every select). */
 	const int bits = 8 * sizeof(unsigned long);
+	int asked = 0;
+	for (int fd = 0; fd < n; fd++) {
+		unsigned long m = 1ul << (fd % bits);
+		if ((rs && (rs[fd / bits] & m)) || (ws && (ws[fd / bits] & m)) ||
+		    (es && (es[fd / bits] & m)))
+			asked++;
+	}
+	struct kv_pollfd fds[asked > 0 ? asked : 1];
+	int count = 0;
 	for (int fd = 0; fd < n; fd++) {
 		unsigned long m = 1ul << (fd % bits);
 		short ev = 0;
