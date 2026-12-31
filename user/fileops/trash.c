@@ -654,17 +654,17 @@ int trash_tree_bytes(const char *path, uint32_t *budget, uint64_t *bytes, bool *
         return 0;
     }
     /* Folders: depth first with the open folders on a stack; a link is
-     * never followed (dir_read gives its own type, only folders open). */
-    struct {
-        int  dir;
-        char path[FILE_PATH_MAX];
-    } stack[TREE_DEPTH];                /* (about 6 KB of stack) */
+     * never followed (dir_read gives its own type, only folders open).
+     * Each folder is opened BENEATH its parent's handle, by its one name,
+     * without following a link (audit 16, r3 L13): a link swapped in for
+     * a folder after dir_read said "folder" is refused (-ELOOP), so the
+     * walk never counts another tree, which would skew the limit. */
+    int stack[TREE_DEPTH];
     int depth = 0;
-    int dir = file_open(path, FILE_READ | FILE_DIRECTORY);
+    int dir = file_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
     if (dir < 0)
         return dir;
-    stack[0].dir = dir;
-    strlcpy(stack[0].path, path, sizeof stack[0].path);
+    stack[0] = dir;
     depth = 1;
     while (depth > 0) {
         if (*budget == 0) {
@@ -673,34 +673,35 @@ int trash_tree_bytes(const char *path, uint32_t *budget, uint64_t *bytes, bool *
         }
         struct file_entry e;
         int top = depth - 1;
-        long r = dir_read(stack[top].dir, &e);
+        long r = dir_read(stack[top], &e);
         if (r != 1) {
             if (r < 0)
                 *partial = true;        /* a folder that can't be read */
-            handle_close(stack[top].dir);
+            handle_close(stack[top]);
             depth--;
             continue;
         }
         (*budget)--;
+        e.name[FILE_NAME_MAX - 1] = '\0';
         if (e.type != FILE_TYPE_DIR) {
             *bytes += e.size;
             continue;
         }
-        char sub[FILE_PATH_MAX];
-        if (depth >= TREE_DEPTH || path_join(stack[top].path, e.name, sub) < 0) {
+        if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0)
+            continue;
+        if (depth >= TREE_DEPTH) {
             *partial = true;
             continue;
         }
-        int d = file_open(sub, FILE_READ | FILE_DIRECTORY);
+        int d = file_open_beneath(stack[top], e.name,
+                                  FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
         if (d < 0) {
             *partial = true;
             continue;
         }
-        stack[depth].dir = d;
-        strlcpy(stack[depth].path, sub, sizeof stack[depth].path);
-        depth++;
+        stack[depth++] = d;
     }
     while (depth > 0)
-        handle_close(stack[--depth].dir);
+        handle_close(stack[--depth]);
     return 0;
 }

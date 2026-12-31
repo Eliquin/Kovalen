@@ -132,11 +132,16 @@ static int kv_open_read_same(void *ctx, int base, const char *rel, int same_as, 
     return 0;
 }
 
+/* FILE_PRIVATE (audit 16, r3 M1): the hidden copy is 0600 from the step
+ * that creates it, so no other account can open it while the data goes
+ * in (and keep the open past the chmod to the source's mode, which comes
+ * only after the data is written and synced). Where the volume keeps no
+ * modes (FAT, exFAT) the place decides, as before. */
 static int kv_create(void *ctx, int base, const char *rel, int *out)
 {
     (void)ctx;
     int h = file_open_beneath(base, rel, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE |
-                                         FILE_NOFOLLOW);
+                                         FILE_NOFOLLOW | FILE_PRIVATE);
     if (h < 0)
         return h;
     *out = h;
@@ -310,8 +315,10 @@ static int kv_chmod(void *ctx, int base, const char *rel, uint32_t mode)
  * the rules (docs/TRANSFERS.md section 10, C5): FAT32 and exFAT ignore
  * case, refuse : * ? " < > | \ and a dot or space at the end, keep no
  * links and no permissions; FAT32's files end below 4 GiB and its times
- * step by 2 seconds. Its identity is the disk, the type, the label and
- * the size: enough to tell a different stick in the same port.
+ * step by 2 seconds. Its identity is the type, the label, the size and
+ * the serial number (with the disk's name when it has no serial): enough
+ * to tell a different stick in the same port, and to know the same stick
+ * under another name.
  */
 /* The serial number VOLUME_LIST gives the volume on `device` ("usb0p1"):
  * 0 and *serial (0: it has none), -ENODEV if the list doesn't hold it. */
@@ -349,15 +356,20 @@ static int kv_volume(void *ctx, int base, struct te_volume *out)
     snprintf(type, sizeof type, "%.*s", (int)sizeof info.type, info.type);
     snprintf(label, sizeof label, "%.*s", (int)sizeof info.label, info.label);
     snprintf(device, sizeof device, "%.*s", (int)sizeof info.device, info.device);
-    bool fat32 = strcmp(type, "fat32") == 0 || strcmp(type, "fat") == 0;
+    /* FAT12 and FAT16 ("fat12", "fat16": fat.c's fat_type_name) follow
+     * FAT32's rules here too (audit 16: they were taken for a volume
+     * with links, modes and case). NTFS keeps no modes Kovalen reads. */
+    bool fat32 = strcmp(type, "fat32") == 0 || strcmp(type, "fat16") == 0 ||
+                 strcmp(type, "fat12") == 0 || strcmp(type, "fat") == 0;
     bool exfat = strcmp(type, "exfat") == 0;
+    bool ntfs = strcmp(type, "ntfs") == 0;
     *out = (struct te_volume){
         .free_bytes = info.free_bytes,
         .max_file = fat32 ? 0xFFFFFFFFull : 0,
         .time_step = fat32 ? 2 : 1,
         .case_blind = fat32 || exfat,
         .links = !(fat32 || exfat),
-        .modes = !(fat32 || exfat),
+        .modes = !(fat32 || exfat || ntfs),
         .fat_names = fat32 || exfat,
         .read_only = info.read_only != 0,
     };
@@ -369,8 +381,14 @@ static int kv_volume(void *ctx, int base, struct te_volume *out)
     err = device[0] != '\0' ? volume_serial_of(device, &serial) : 0;
     if (err < 0 && err != -ENODEV)
         return err;                     /* (not listed: a kind without one) */
-    snprintf(out->id, sizeof out->id, "%s:%s:%s:%lu:%08x", device[0] ? device : "ram", type,
-             label, (unsigned long)info.total_bytes, (unsigned)serial);
+    /* With a serial number the device name is left out ("*"): the same
+     * stick may come back as another usbN (the first free name), and a
+     * job on it must go on there (audit 16, r3 M5; te_volume_match still
+     * takes ids recorded with the name). Without one, the device tells
+     * two such volumes apart. */
+    snprintf(out->id, sizeof out->id, "%s:%s:%s:%lu:%08x",
+             serial != 0 ? "*" : device[0] ? device : "ram", type, label,
+             (unsigned long)info.total_bytes, (unsigned)serial);
     return 0;
 }
 

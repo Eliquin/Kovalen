@@ -28,6 +28,7 @@
 #include "transfer/engine_kovalen.h"
 #include "transfer/journal.h"
 #include "transfer/client.h"
+#include "command.h"
 
 static int failures;
 
@@ -505,6 +506,13 @@ static void test_volume_serial(const char *place)
     snprintf(tail, sizeof tail, ":%08x", (unsigned)serial);
     size_t a = strlen(v.id), b = strlen(tail);
     CHECK(a > b && strcmp(v.id + a - b, tail) == 0);
+    /* Audit 16, r3 M5: with a serial, no device name in the id (a stick
+     * may come back as another usbN), and an id recorded with the name
+     * still matches. */
+    CHECK(strncmp(v.id, "*:", 2) == 0);
+    char old_id[TJ_VOLUME_MAX + 16];
+    snprintf(old_id, sizeof old_id, "%s%s", device, v.id + 1);
+    CHECK(te_volume_match(old_id, v.id));
     if (base >= 0)
         handle_close(base);
     te_kovalen_free(&k);
@@ -762,6 +770,296 @@ static int service(const char *name, bool same)
     return failures;
 }
 
+/* ------------------------------------------------- audit 16 (agent C) -- */
+
+static uint32_t mode_of(const char *path)
+{
+    struct file_info info;
+    return file_lstat(path, &info) == 0 ? (info.mode & 07777) : 0xFFFFFFFFu;
+}
+
+/* r3 M1: the engine's hidden copy is private (0600) while it is written,
+ * whatever the source's mode, and gets the source's mode at the end. A
+ * write hook looks at the .kpart's mode in the middle of the copy. */
+static const struct te_fs *real_fs;
+static char kpart_path[FILE_PATH_MAX];
+static uint32_t kpart_mode_seen;
+
+static long watching_write(void *ctx, int handle, uint64_t offset, const void *data,
+                           size_t size)
+{
+    long n = real_fs->write(ctx, handle, offset, data, size);
+    if (kpart_mode_seen == 0xFFFFFFFFu)
+        kpart_mode_seen = mode_of(kpart_path);
+    return n;
+}
+
+static void test_engine_copy_is_private_while_written(void)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX], temp[48];
+    p(src, root, "pv-src.txt");
+    p(dst, root, "pv-dst");
+    wipe(src);
+    wipe(dst);
+    put(src, "a public file, 0644");
+    CHECK(file_chmod(src, 0644) == 0);
+    CHECK(dir_create(dst) == 0);
+    struct job b;
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, 0, src, dst, NULL) == 0);
+    /* The same disk side, with the write watched. */
+    static struct te_fs watched;
+    watched = b.k.fs;
+    real_fs = &b.k.fs;
+    watched.write = watching_write;
+    te_close(&b.e);
+    CHECK(te_open(&b.e, &b.j, &watched) == 0);
+    te_temp_name(b.j.id, 0, temp, sizeof temp);
+    p(kpart_path, dst, temp);
+    kpart_mode_seen = 0xFFFFFFFFu;
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    CHECK(kpart_mode_seen == 0600);
+    p(x, dst, "pv-src.txt");
+    CHECK(holds(x, "a public file, 0644") && mode_of(x) == 0644);
+    job_end(&b);
+    /* A folder: 0750 at the source, 0750 at the end (r3 L3). */
+    char tree[FILE_PATH_MAX];
+    p(tree, root, "pv-tree");
+    wipe(tree);
+    wipe(dst);
+    CHECK(dir_create(tree) == 0 && file_chmod(tree, 0750) == 0);
+    p(x, tree, "in.txt");
+    put(x, "in");
+    CHECK(dir_create(dst) == 0);
+    CHECK(job_start(&b, TJ_COPY, TJ_ASK, 0, tree, dst, NULL) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    p(x, dst, "pv-tree");
+    CHECK(mode_of(x) == 0750);
+    job_end(&b);
+    wipe(src);
+    wipe(tree);
+    wipe(dst);
+}
+
+/* r3 M1/M2/L3, r4 M2: fileops (Files, the desktop, cp -r, mv, the Trash)
+ * and cp/mv's file copy keep permissions across volumes (/tmp and
+ * /dev/shm are two), and the copy is private while its data goes in. */
+static char watch_from[FILE_PATH_MAX], watch_to[FILE_PATH_MAX];
+static uint32_t watch_mode;
+
+static bool watching_progress(void *context, const struct op_report *r, const char *verb,
+                              const char *current)
+{
+    (void)context;
+    (void)r;
+    (void)verb;
+    if (strcmp(current, watch_from) == 0 && watch_mode == 0xFFFFFFFFu)
+        watch_mode = mode_of(watch_to);
+    return true;
+}
+
+static void test_fileops_keep_modes(void)
+{
+    char here[FILE_PATH_MAX], shm[FILE_PATH_MAX], a[FILE_PATH_MAX], b[FILE_PATH_MAX];
+    p(here, root, "fm");
+    snprintf(shm, sizeof shm, "/dev/shm/transfertest-%d", (int)getpid());
+    wipe(here);
+    wipe(shm);
+    CHECK(dir_create(here) == 0 && dir_create(shm) == 0);
+    p(a, here, "secret");
+    put(a, "private");
+    CHECK(file_chmod(a, 0600) == 0);
+    p(a, here, "pub");
+    put(a, "public");
+    CHECK(file_chmod(a, 0644) == 0);
+    p(a, here, "priv");
+    CHECK(dir_create(a) == 0);
+    p(a, here, "priv/inner");
+    put(a, "inner");
+    CHECK(file_chmod(a, 0600) == 0);
+    p(a, here, "priv");
+    CHECK(file_chmod(a, 0700) == 0);
+    p(a, here, "ro");
+    CHECK(dir_create(a) == 0);
+    p(a, here, "ro/r.txt");
+    put(a, "r");
+    p(a, here, "ro");
+    CHECK(file_chmod(a, 0500) == 0);
+
+    struct op_report r;
+    struct op_context ctx = { .progress = watching_progress };
+    /* A 0644 file: private (0600) while copied, 0644 after. */
+    p(watch_from, here, "pub");
+    p(watch_to, shm, "pub");
+    watch_mode = 0xFFFFFFFFu;
+    report_init(&r);
+    CHECK(copy_tree(watch_from, watch_to, &r, &ctx) == 0 && r.failures == 0);
+    CHECK(watch_mode == 0600);
+    CHECK(mode_of(watch_to) == 0644 && holds(watch_to, "public"));
+    /* A 0600 file stays 0600. */
+    p(a, here, "secret");
+    p(b, shm, "secret");
+    report_init(&r);
+    CHECK(copy_tree(a, b, &r, NULL) == 0 && mode_of(b) == 0600);
+    /* A 0700 folder: 0700, its 0600 file 0600; private while it fills. */
+    p(watch_from, here, "priv/inner");
+    p(watch_to, shm, "priv");
+    watch_mode = 0xFFFFFFFFu;
+    p(a, here, "priv");
+    report_init(&r);
+    CHECK(copy_tree(a, watch_to, &r, &ctx) == 0 && r.failures == 0);
+    CHECK(watch_mode == 0700 && mode_of(watch_to) == 0700);
+    p(b, shm, "priv/inner");
+    CHECK(mode_of(b) == 0600 && holds(b, "inner"));
+    /* A 0500 folder is filled, then gets 0500. */
+    p(a, here, "ro");
+    p(b, shm, "ro");
+    report_init(&r);
+    CHECK(copy_tree(a, b, &r, NULL) == 0 && r.failures == 0 && mode_of(b) == 0500);
+    p(b, shm, "ro/r.txt");
+    CHECK(holds(b, "r"));
+    /* A move across volumes keeps them too (mv of a folder, the Trash). */
+    p(a, here, "priv");
+    p(b, shm, "moved");
+    report_init(&r);
+    CHECK(move_tree(a, b, &r, NULL) == 0 && !there(a) && mode_of(b) == 0700);
+    p(b, shm, "moved/inner");
+    CHECK(mode_of(b) == 0600);
+    /* cp and mv's file copy (command_copy_file): a new file gets the
+     * source's mode; one that was there keeps its own. */
+    uint64_t copied;
+    bool reading;
+    p(a, here, "secret");
+    p(b, shm, "secret2");
+    CHECK(command_copy_file(a, b, &copied, &reading) == 0 && mode_of(b) == 0600);
+    p(a, here, "pub");
+    p(b, shm, "pub2");
+    CHECK(command_copy_file(a, b, &copied, &reading) == 0 && mode_of(b) == 0644);
+    p(b, shm, "kept");
+    put(b, "was here");
+    CHECK(file_chmod(b, 0640) == 0);
+    p(a, here, "secret");
+    CHECK(command_copy_file(a, b, &copied, &reading) == 0 && mode_of(b) == 0640 &&
+          holds(b, "private"));
+    p(a, here, "ro");
+    file_chmod(a, 0700);
+    p(a, shm, "ro");
+    file_chmod(a, 0700);
+    wipe(here);
+    wipe(shm);
+}
+
+/* r3 L11: a move across volumes that can't copy everything (a link onto
+ * FAT) keeps the original whole and leaves no part-copy behind - in the
+ * Trash that part-copy had become an item to restore, incomplete. */
+static void test_incomplete_move_leaves_no_part_copy(const char *fat)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX];
+    p(src, root, "inc");
+    p(dst, fat, "tt-inc");
+    wipe(src);
+    wipe(dst);
+    CHECK(dir_create(src) == 0);
+    p(x, src, "data.txt");
+    put(x, "data");
+    p(x, src, "zz-link");
+    CHECK(file_symlink("data.txt", x) == 0);
+    struct op_report r;
+    report_init(&r);
+    CHECK(move_tree(src, dst, &r, NULL) < 0 && r.failures > 0);
+    CHECK(!there(dst));                         /* no part-copy */
+    p(x, src, "data.txt");
+    CHECK(holds(x, "data"));                    /* the original whole */
+    p(x, src, "zz-link");
+    CHECK(there(x));
+    /* Something someone else put at the name is never removed. */
+    CHECK(dir_create(dst) == 0);
+    report_init(&r);
+    CHECK(move_tree(src, dst, &r, NULL) < 0);
+    CHECK(there(dst));
+    wipe(dst);
+    wipe(src);
+}
+
+/* A copy from FAT (whose files all say 0755, from where they are) gets
+ * the ordinary 0644, not 0755: by fileops and by cp's file copy. */
+static void test_from_fat_gets_ordinary_modes(const char *fat)
+{
+    char src[FILE_PATH_MAX], x[FILE_PATH_MAX], y[FILE_PATH_MAX];
+    p(src, fat, "tt-fm");
+    wipe(src);
+    CHECK(dir_create(src) == 0);
+    p(x, src, "f.txt");
+    put(x, "from fat");
+    p(y, root, "from-fat.txt");
+    wipe(y);
+    struct op_report r;
+    report_init(&r);
+    CHECK(copy_tree(x, y, &r, NULL) == 0 && mode_of(y) == 0644 && holds(y, "from fat"));
+    wipe(y);
+    uint64_t copied;
+    bool reading;
+    CHECK(command_copy_file(x, y, &copied, &reading) == 0 && mode_of(y) == 0644);
+    wipe(y);
+    p(y, root, "from-fat-dir");
+    wipe(y);
+    report_init(&r);
+    CHECK(copy_tree(src, y, &r, NULL) == 0 && mode_of(y) == 0755);
+    wipe(y);
+    wipe(src);
+}
+
+/* r3 L10: one volume read at two moments is one volume, whatever its
+ * free space did; two volumes on two devices are two. */
+static void test_volume_same_rule(void)
+{
+    struct fs_info a = { .type = "ext4", .label = "data", .total_bytes = 1000,
+                         .free_bytes = 500, .block_size = 4096, .device = "sata0p2" };
+    struct fs_info b = a;
+    b.free_bytes = 400;
+    CHECK(volume_same(&a, &b));
+    b = a;
+    snprintf(b.device, sizeof b.device, "sata0p3");
+    CHECK(!volume_same(&a, &b));
+}
+
+/* r3 L14: a long name can be duplicated: its base is shortened to fit
+ * (never inside a UTF-8 character), the extension kept. */
+static void test_long_names_get_a_copy_name(void)
+{
+    char dir[FILE_PATH_MAX], name[FILE_NAME_MAX], x[FILE_PATH_MAX], out[FILE_PATH_MAX];
+    p(dir, root, "long");
+    wipe(dir);
+    CHECK(dir_create(dir) == 0);
+    /* As long as the path allows (FILE_PATH_MAX counts the whole path):
+     * "é" (2 bytes) repeated, then ".txt". */
+    size_t room = FILE_PATH_MAX - 1 - (strlen(dir) + 1);
+    size_t n = 0;
+    while (n + 2 + 4 <= room) {
+        name[n++] = (char)0xC3;
+        name[n++] = (char)0xA9;
+    }
+    memcpy(name + n, ".txt", 5);
+    n += 4;
+    CHECK(n > 200);
+    CHECK(path_join(dir, name, x) == 0);
+    put(x, "long");
+    CHECK(there(x) && strcmp(path_name(x), name) == 0);
+    CHECK(free_destination(dir, name, false, true, out) == 0);
+    const char *got = path_name(out);
+    size_t len = strlen(got);
+    CHECK(len <= FILE_NAME_MAX - 1 && strlen(out) <= FILE_PATH_MAX - 1);
+    CHECK(len > 11 && strcmp(got + len - 11, " - Copy.txt") == 0);
+    /* The cut is between characters: the byte before " - Copy" starts no
+     * sequence half-way (an even count of the 2-byte "é"). */
+    CHECK(((len - 11) % 2) == 0);
+    put(out, "copy");
+    CHECK(free_destination(dir, name, false, true, out) == 0);
+    got = path_name(out);
+    len = strlen(got);
+    CHECK(len > 15 && strcmp(got + len - 15, " - Copy (2).txt") == 0);
+    wipe(dir);
+}
+
 int main(int argc, char **argv)
 {
     snprintf(root, sizeof root, "/tmp/transfertest-%d", (int)getpid());
@@ -789,6 +1087,10 @@ int main(int argc, char **argv)
     test_resume();
     test_delete();
     test_refusals();
+    test_engine_copy_is_private_while_written();
+    test_fileops_keep_modes();
+    test_volume_same_rule();
+    test_long_names_get_a_copy_name();
     for (int i = 1; i < argc; i++) {
         bool fat = true;
         struct fs_info info;
@@ -800,6 +1102,10 @@ int main(int argc, char **argv)
         test_trash(argv[i]);
         test_big(argv[i]);
         test_volume_serial(argv[i]);
+        if (fat) {
+            test_incomplete_move_leaves_no_part_copy(argv[i]);
+            test_from_fat_gets_ordinary_modes(argv[i]);
+        }
     }
     wipe(root);
     if (failures == 0)

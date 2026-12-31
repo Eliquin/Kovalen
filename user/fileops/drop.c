@@ -51,10 +51,13 @@ bool volume_same(const struct fs_info *a, const struct fs_info *b)
      * few blocks a moment apart, so the type alone says they are one. */
     if (strcmp(a->type, "ramfs") == 0 && strcmp(b->type, "ramfs") == 0)
         return true;
+    /* Not the free space (audit 16, r3 L10): read at two moments, a
+     * download or a running copy changes it in between, and a drag on one
+     * disk became a Copy. The device ("usb0p1") tells two volumes - two
+     * sticks of the same make, or two partitions - apart. */
     return strcmp(a->type, b->type) == 0 && strcmp(a->label, b->label) == 0 &&
            strcmp(a->device, b->device) == 0 && a->total_bytes == b->total_bytes &&
-           a->free_bytes == b->free_bytes && a->block_size == b->block_size &&
-           a->read_only == b->read_only;
+           a->block_size == b->block_size && a->read_only == b->read_only;
 }
 
 bool same_volume_paths(const char *a, const char *b)

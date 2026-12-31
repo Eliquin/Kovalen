@@ -619,7 +619,9 @@ static void test_who_may_ask(void)
         many[i] = program(&s, ME, 0, 1000 + i);
         ok += hello(&many[i]) == 0;
     }
-    CHECK(ok == TX_CLIENTS_MAX - 2);    /* p and agent hold two places */
+    /* p holds a place; the agent's made way for the person's program
+     * (audit 16, r3 M6). */
+    CHECK(ok == TX_CLIENTS_MAX - 1);
     CHECK(last.status == -EBUSY && last.rule == TX_RULE_TOO_MANY);
 
     /* A program that went (its port hangs up) is dropped at the next send. */
@@ -3019,6 +3021,151 @@ static void test_agent_jobs(void)
     CHECK(shms_open() == 0);
 }
 
+/* Audit 16, r3 M4: a job that paused itself because its disk went away
+ * goes on by itself once the same disk is back (its folders opened
+ * afresh: the old handles died with the disk), and one paused for a full
+ * disk once there is room - as its text and docs/TRANSFERS.md promise.
+ * While the disk is still away it stays paused, without flickering. */
+static void test_goes_on_when_the_disk_is_back(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    /* Pulled out in the middle: held at the second file, the disk goes. */
+    gate("two.txt");
+    uint64_t job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &job) == 0);
+    ts_tick(&s);
+    wait_gate();
+    disk_gone("/b");
+    gate(NULL);
+    CHECK(reaches(&p, job, TX_PAUSED));
+    struct tx_job_record rec;
+    CHECK(state_of(&p, job, &rec) == TX_PAUSED && rec.pause_error == ENODEV);
+    CHECK(!marked_paused(job));                 /* a restart goes on too */
+    for (int i = 0; i < 10; i++) {              /* 40 s away: still paused */
+        now += 4000;
+        ts_tick(&s);
+        CHECK(state_of(&p, job, NULL) == TX_PAUSED);
+    }
+    disk_gone(NULL);                            /* plugged in again */
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(text_of("/b/dst/src/two.txt") != NULL && strcmp(text_of("/b/dst/src/two.txt"), "two") == 0);
+    /* Paused by the person: never goes on by itself. */
+    uint64_t mine;
+    put_dir("/b/dst2");
+    gate("one.txt");
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst2", "/a/src", &mine) == 0);
+    ts_tick(&s);
+    wait_gate();
+    CHECK(control(&p, TX_PAUSE, mine) == 0);
+    gate(NULL);
+    CHECK(reaches(&p, mine, TX_PAUSED));
+    for (int i = 0; i < 5; i++) {
+        now += 4000;
+        ts_tick(&s);
+    }
+    CHECK(state_of(&p, mine, NULL) == TX_PAUSED);
+    CHECK(control(&p, TX_CANCEL, mine) == 0 && reaches(&p, mine, TX_CANCELLED));
+    /* A full disk: paused, then room is made. */
+    struct volume_conf *b = NULL;
+    for (int i = 0; i < VOLUMES; i++)
+        if (strcmp(volumes[i].prefix, "/b") == 0)
+            b = &volumes[i];
+    CHECK(b != NULL);
+    if (b != NULL) {
+        b->v.free_bytes = 2;
+        put_dir("/b/dst3");
+        uint64_t full;
+        CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst3", "/a/src", &full) == 0);
+        CHECK(reaches(&p, full, TX_PAUSED));
+        CHECK(state_of(&p, full, &rec) == TX_PAUSED && rec.pause_error == ENOSPC);
+        for (int i = 0; i < 5; i++) {
+            now += 4000;
+            ts_tick(&s);
+            CHECK(state_of(&p, full, NULL) == TX_PAUSED);
+        }
+        b->v.free_bytes = 1ull << 40;
+        CHECK(reaches(&p, full, TX_FINISHED));
+    }
+    ts_stop(&s);
+}
+
+/* Audit 16, r3 M6: an agent with many programs can't take every
+ * connection: TX_CONNS_AGENT_ALL for one agent, TX_CONNS_AGENTS for all
+ * agents; and a program of the person's that finds the table full takes
+ * the oldest agent's place - the person can always see and stop jobs. */
+static void test_agents_cannot_fill_the_table(void)
+{
+    svc_world();
+    last_attach = -1;
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    /* Agent 7: 16 programs of 2 connections each: only its share. */
+    unsigned in = 0;
+    for (unsigned i = 0; i < 16; i++)
+        for (unsigned k = 0; k < 2; k++) {
+            struct prog a = program(&s, ME, 7, 1000 + i);
+            a.conn = k;
+            int r = hello(&a);
+            if (r == 0)
+                in++;
+            else
+                CHECK(r == -EBUSY && last.rule == TX_RULE_TOO_MANY);
+        }
+    CHECK(in == TX_CONNS_AGENT_ALL);
+    /* Other agents: until all agents together hold TX_CONNS_AGENTS. */
+    unsigned agents = in;
+    for (uint32_t agent = 8; agent < 8 + TX_CONNS_AGENTS; agent++) {
+        struct prog a = program(&s, ME, agent, 2000 + agent);
+        if (hello(&a) == 0)
+            agents++;
+    }
+    CHECK(agents == TX_CONNS_AGENTS);
+    /* The person's programs fill the rest of the table... */
+    unsigned person = 0;
+    for (unsigned i = 0; i < TX_CLIENTS_MAX - TX_CONNS_AGENTS; i++) {
+        struct prog p = program(&s, ME, 0, 3000 + i);
+        person += hello(&p) == 0;
+    }
+    CHECK(person == TX_CLIENTS_MAX - TX_CONNS_AGENTS);
+    /* ... and one more still gets in, in an agent's place. */
+    struct prog late = program(&s, ME, 0, 4000);
+    CHECK(hello(&late) == 0);
+    unsigned agent_conns = 0;
+    for (int i = 0; i < TX_CLIENTS_MAX; i++)
+        agent_conns += s.clients[i].used && s.clients[i].agent != 0;
+    CHECK(agent_conns == TX_CONNS_AGENTS - 1);
+    /* An agent finds no place now. */
+    struct prog more = program(&s, ME, 99, 5000);
+    CHECK(hello(&more) == -EBUSY);
+    ts_stop(&s);
+}
+
+/* Audit 16, r3 L4: a job that can never run (here a move onto its own
+ * folder, from a journal: the rules at ask time refuse it) ends FAILED
+ * with that reason, not paused for ever as "can't be opened". */
+static void test_never_runnable_job_fails_clearly(void)
+{
+    svc_world();
+    struct tj_job j;
+    CHECK(tj_init(&j, TJ_MOVE, TJ_ASK, 0, 12, "/a", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/a/src") == 0);
+    plant(12, &j, false);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(reaches(&p, 12, TX_FAILED));
+    struct tx_job_record r;
+    CHECK(state_of(&p, 12, &r) == TX_FAILED && r.pause_error == EINVAL &&
+          strstr(r.text, "into itself") != NULL);
+    CHECK(exists("/a/src/one.txt"));            /* nothing moved */
+    ts_stop(&s);
+}
+
 int main(void)
 {
     test_who_may_ask();
@@ -3050,6 +3197,9 @@ int main(void)
     test_undo_puts_back();
     test_check_in_service();
     test_agent_jobs();
+    test_goes_on_when_the_disk_is_back();
+    test_agents_cannot_fill_the_table();
+    test_never_runnable_job_fails_clearly();
     fs_reset();
     os_reset();
     if (failures != 0) {

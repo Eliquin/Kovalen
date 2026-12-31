@@ -112,6 +112,8 @@ struct ts_client {
     uint32_t conn;                      /* its connection (tx_header.conn) */
     int      port;                      /* SEND to the program's port      */
     uint8_t  watching;                  /* enum tx_watch_mode               */
+    uint32_t agent;                     /* the agent it runs for (0: none)  */
+    uint64_t since;                     /* when it said hello (an order)    */
 };
 
 struct ts_service {
@@ -122,6 +124,8 @@ struct ts_service {
     uint64_t next_id;
     struct ts_client clients[TX_CLIENTS_MAX];
     uint64_t last_tick_ms;
+    uint64_t last_resume_ms;            /* resume_when_back last looked   */
+    uint64_t hellos;                    /* hellos so far (ts_client.since) */
     /* Counters, for the self-test and `transfer status`. */
     uint64_t refused, served;
     /* The person's Trash: its files folder and the folder above (TR4). */

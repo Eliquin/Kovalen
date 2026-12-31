@@ -287,12 +287,43 @@ static enum step journal_ok(struct te_engine *e, int err)
 
 /* ------------------------------------------------------------ volumes -- */
 
+/* Does the id end in a real serial number (after its last ':'): 8 hex
+ * digits, not all 0? */
+static bool real_serial(const char *id)
+{
+    const char *colon = strrchr(id, ':');
+    if (colon == NULL || strlen(colon + 1) != 8)
+        return false;
+    bool nonzero = false;
+    for (const char *c = colon + 1; *c != '\0'; c++) {
+        bool hex = (*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f');
+        if (!hex)
+            return false;
+        nonzero |= *c != '0';
+    }
+    return nonzero;
+}
+
+bool te_volume_match(const char *recorded, const char *now_id)
+{
+    if (strcmp(recorded, now_id) == 0)
+        return true;
+    /* Both with a serial number: the place part (before the first ':')
+     * isn't compared (audit 16, r3 M5: a stick can come back under
+     * another device name, usb1 for usb0). An id recorded before that
+     * rule still holds the device name there; one made now holds "*". */
+    if (!real_serial(recorded) || !real_serial(now_id))
+        return false;
+    const char *a = strchr(recorded, ':'), *b = strchr(now_id, ':');
+    return a != NULL && b != NULL && strcmp(a, b) == 0;
+}
+
 static int volume_check(struct te_engine *e, int base, const char *recorded, struct te_volume *v)
 {
     int err = e->fs->volume(e->fs->ctx, base, v);
     if (err < 0)
         return err;
-    return recorded[0] != '\0' && strcmp(recorded, v->id) != 0 ? -ENODEV : 0;
+    return recorded[0] != '\0' && !te_volume_match(recorded, v->id) ? -ENODEV : 0;
 }
 
 /* A root just opened: its volume, recorded the first time; a different
@@ -311,7 +342,7 @@ static int open_volume(struct te_engine *e, int base, uint32_t index, const char
     v->id[TJ_VOLUME_MAX - 1] = '\0';
     if (recorded[0] == '\0')
         return tj_set_volume(e->job, index, v->id);
-    if (strcmp(recorded, v->id) != 0)
+    if (!te_volume_match(recorded, v->id))
         e->wrong_volume = true;
     return 0;
 }
@@ -784,7 +815,7 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
             memcpy(e->move_to[i], e->move_to[k], TJ_PATH_MAX);
             if (job->source_volumes[i][0] == '\0')
                 err = tj_set_volume(job, i, e->src_vol[i].id);
-            else if (strcmp(job->source_volumes[i], e->src_vol[i].id) != 0)
+            else if (!te_volume_match(job->source_volumes[i], e->src_vol[i].id))
                 e->wrong_volume = true;
             continue;
         }
@@ -1765,7 +1796,11 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
             err = -EAGAIN;              /* it changed while it was copied (I7) */
     }
     fs->close(fs->ctx, in);
-    if (err == 0 && e->dest_vol.modes && fs->chmod(fs->ctx, e->dest_base, trel, before.mode) < 0)
+    /* The source's mode - where its volume keeps one: from FAT, exFAT or
+     * NTFS every file says 0755 or 0444 from where it is, and the copy
+     * gets the ordinary 0644 instead (audit 16). Until this, private. */
+    uint32_t mode = e->src_vol[it->top].modes ? before.mode : 0644u;
+    if (err == 0 && e->dest_vol.modes && fs->chmod(fs->ctx, e->dest_base, trel, mode) < 0)
         e->warnings++;
     uint8_t want[TE_HASH_SIZE];
     if (err == 0)
@@ -2186,6 +2221,12 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
             return set_aside_conflict(e, id, drel);
         if (err < 0)
             return item_failed(e, id, err, true);
+        /* Private while it fills (audit 16, r3 L3): its contents' names
+         * are no one else's to list before the source folder's own mode
+         * is given to it, after them (settle_folder). Still empty here. A
+         * chmod that fails leaves the default: counted as a warning. */
+        if (e->dest_vol.modes && e->fs->chmod(e->fs->ctx, e->dest_base, drel, 0700) < 0)
+            e->warnings++;
         dest_ok(e);
         return journal_ok(e, tj_set_done(j, id, TJ_DONE_CREATED));
     }
@@ -2310,9 +2351,53 @@ static uint32_t count_not_later(struct te_engine *e)
 
 /* ------------------------------------------------------------ folders -- */
 
+/* A folder this job made (TJ_DONE_CREATED, not merged into one that was
+ * there) gets its source folder's mode, now that its contents are in
+ * (audit 16, r3 L3: it was left at the default, so a 0700 folder's names
+ * could be listed by every account). Only where the destination keeps
+ * modes. A source folder gone already (a move that removed it in an
+ * earlier run) leaves the copy private (0700): never wider. A failure is
+ * a warning, the folder staying private. */
+static void settle_folder(struct te_engine *e, uint32_t id)
+{
+    const struct tj_job *j = e->job;
+    const struct tj_item *it = &j->items[id];
+    if (!e->dest_vol.modes || it->kind != TJ_DIR || it->state != TJ_DONE ||
+        !(it->done & TJ_DONE_CREATED) || e->src_base[it->top] < 0)
+        return;
+    char srel[TJ_PATH_MAX], drel[TJ_PATH_MAX];
+    struct te_stat st;
+    if (rel_path(j, id, false, srel, sizeof srel) < 0 ||
+        rel_path(j, id, true, drel, sizeof drel) < 0)
+        return;
+    int err = e->fs->lstat(e->fs->ctx, e->src_base[it->top], srel, &st);
+    if (err == -ENOENT)
+        return;
+    if (err == 0 && st.kind != TJ_DIR)
+        return;                         /* replaced since: nothing to copy */
+    if (err == 0)
+        err = e->fs->chmod(e->fs->ctx, e->dest_base, drel,
+                           e->src_vol[it->top].modes ? st.mode : 0755u);
+    if (err < 0)
+        e->warnings++;
+}
+
+/* Every folder the job made and still has its source: settle_folder, at
+ * the end of each run (the deepest first; a move's folders whose source
+ * went were settled just before it went). */
+static void settle_folders(struct te_engine *e)
+{
+    const struct tj_job *j = e->job;
+    if (j->op != TJ_COPY && j->op != TJ_MOVE)
+        return;
+    for (uint32_t id = j->count; id-- > 0;)
+        if (!(j->items[id].done & TJ_DONE_MOVED))
+            settle_folder(e, id);
+}
+
 /* Last: the source folders a move emptied, and a delete job's folders,
  * deepest first. A folder with anything left in it stays. */
-static enum step remove_folders(struct te_engine *e)
+static enum step remove_folders(struct te_engine *e, uint64_t *next)
 {
     struct tj_job *j = e->job;
     if (j->op == TJ_COPY)
@@ -2364,8 +2449,20 @@ static enum step remove_folders(struct te_engine *e)
                                            !(it->done & TJ_DONE_SKIPPED) && !it->keep &&
                                            e->retry_at[id] != UINT64_MAX
                                      : it->state == TJ_WAITING && e->retry_at[id] <= now(e);
-        if (!want)
+        if (!want) {
+            /* A delete's folder that failed with a passing error waits for
+             * its retry time: the run must wake for it (audit 16, r3 M3:
+             * without this the job ended "waiting for you" with nothing to
+             * decide, for ever). */
+            if (j->op == TJ_DELETE && it->state == TJ_WAITING && e->retry_at[id] > now(e) &&
+                e->retry_at[id] < *next)
+                *next = e->retry_at[id];
             continue;
+        }
+        /* A move: the folder made at the destination gets this one's mode
+         * before this one goes (its mode is read from here). */
+        if (j->op == TJ_MOVE)
+            settle_folder(e, id);
         char rel[TJ_PATH_MAX];
         int err = rel_path(j, id, false, rel, sizeof rel);
         if (err == 0)
@@ -2386,6 +2483,9 @@ static enum step remove_folders(struct te_engine *e)
                 open[it->parent]--;
         } else if (j->op == TJ_DELETE) {
             s = item_failed(e, id, err, true);
+            /* Tried again later (a passing error): wake for it. */
+            if (s == STEP_ON && it->state == TJ_WAITING && e->retry_at[id] < *next)
+                *next = e->retry_at[id];
         } else {
             e->kept_sources++;          /* something new is in it: kept, */
             e->retry_at[id] = UINT64_MAX;       /* and counted once */
@@ -2523,7 +2623,7 @@ enum te_result te_run(struct te_engine *e)
             char text[160];
             uint64_t more = need - v.free_bytes;
             snprintf(text, sizeof text, "The destination is %lu MB too small for what is "
-                                        "left. Free some space, then resume.",
+                                        "left. Free some space: the job goes on then.",
                      (unsigned long)((more + 999999) / 1000000));
             return stopped(e, pause_for(e, ENOSPC, text));
         }
@@ -2624,7 +2724,7 @@ enum te_result te_run(struct te_engine *e)
         }
         if (j->op == TJ_MOVE || j->op == TJ_DELETE) {
             uint32_t was_done = j->done, was_aside = j->aside;
-            s = remove_folders(e);
+            s = remove_folders(e, &next);
             if (s != STEP_ON)
                 return stopped(e, s);
             if (j->done != was_done || j->aside != was_aside)
@@ -2642,6 +2742,7 @@ enum te_result te_run(struct te_engine *e)
     }
     e->progress.current = TJ_NONE;
     e->progress.current_size = e->progress.current_base = 0;
+    settle_folders(e);
     s = flush_or_pause(e, true);
     if (s != STEP_ON)
         return stopped(e, s);
