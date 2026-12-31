@@ -776,7 +776,14 @@ console** of a computer *without* encrypted homes - root, an empty
 password, then the new one twice: there whoever holds the computer
 could take the disk out and delete the file anyway (README.md). With
 encrypted homes the accounts are inside the volume, and only the key
-gets root back. The people whose lines in the damaged file were whole
+gets root back. "Without encrypted homes" is decided fail closed
+(K1186): a vault found now, or the system disk's note that homes moved
+into one (`Kovalen/ENCRYPTED`, written when they moved) on a disk whose
+vault is missing or can't be read, both count as encrypted homes - the
+console then says the homes' disk is missing and refuses the reset, so
+taking the vault's disk out does not open root. A damaged note is not
+taken for "no note" either. If the encrypted homes are gone for good,
+the note is deleted from another computer. The people whose lines in the damaged file were whole
 come back with their own passwords (a name or number twice: neither);
 after a restart that list is gone (the lines are still in the file
 aside, which root can read). The new file is never written over the

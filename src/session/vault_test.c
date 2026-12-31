@@ -949,6 +949,81 @@ KTEST(vault_a_read_error_refuses_the_login_instead_of_skipping_the_homes)
     homes_refresh();
 }
 
+/*
+ * K1186: encrypted homes whose disk is missing or can't be read must never
+ * look like none. The FAT32 system disk's note says the homes moved into a
+ * volume: with the volume not here, vault_noted_on/vault_noted_missing/
+ * vault_known say so (the rescue console refuses its empty-password root
+ * reset then), and the disk is not used for homes - also when the note
+ * can't be read, and when it is damaged but the move had finished (the
+ * old folders gone). Only a damaged note beside all the old folders (a
+ * setup cut before the volume was ready) is taken back, as before.
+ */
+#define NOTED_DISK "/disk97"
+KTEST(vault_a_missing_or_unreadable_volume_is_never_taken_for_none)
+{
+    if (vault_present())
+        KCHECK_EQ(vault_test_forget(), 0);
+    KCHECK(!vault_scan());
+    struct block_device *fat = make_fat();
+    KCHECK(fat != NULL);
+    if (fat == NULL)
+        return;
+    const char *note = FATM "/" VAULT_FAT_NOTE;
+    /* No note: no vault, the disk is usable. */
+    KCHECK(!vault_noted_on(FATM));
+    KCHECK(vault_fat_usable(FATM));
+
+    /* A whole note naming a volume that isn't here. */
+    KCHECK_EQ(put(note, "volume 00112233445566778899aabbccddeeff\n"), 0);
+    KCHECK(vault_noted_on(FATM));
+    KCHECK(!vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), 0);
+
+    /* The same disk as a system disk (/diskN): the vault is known. */
+    KCHECK(!vault_noted_missing());     /* (only /diskN mounts count) */
+    storage_unmount(FATM);
+    KCHECK_EQ(storage_mount(fat, NOTED_DISK, NULL), 0);
+    KCHECK(!vault_present());
+    KCHECK(vault_noted_missing());
+    KCHECK(vault_known());
+    storage_unmount(NOTED_DISK);
+    vfs_rmdir(NOTED_DISK);
+    KCHECK(!vault_noted_missing());
+    KCHECK(!vault_known());
+    KCHECK_EQ(storage_mount(fat, FATM, NULL), 0);
+
+    /* A note that can't be read (a folder in its place): still a note -
+     * never "no vault", never deleted. */
+    KCHECK_EQ(vfs_unlink(note), 0);
+    KCHECK_EQ(vfs_mkdir(note), 0);
+    KCHECK(vault_noted_on(FATM));
+    KCHECK(!vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), 0);
+    KCHECK_EQ(vfs_rmdir(note), 0);
+
+    /* A damaged note beside the old folders: a setup cut before its volume
+     * was ready - the note goes, the disk is used as before. */
+    KCHECK_EQ(put(note, "volu"), 0);
+    KCHECK(vault_noted_on(FATM));
+    KCHECK(vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), -ENOENT);
+
+    /* A damaged note with the old folders gone: the move had finished, its
+     * volume isn't here - not used, the note kept. */
+    KCHECK_EQ(homes_delete_tree(FATM "/Kovalen/Home"), 0);
+    KCHECK_EQ(homes_delete_tree(FATM "/Kovalen/System"), 0);
+    KCHECK_EQ(homes_delete_tree(FATM "/Kovalen/Logs"), 0);
+    KCHECK_EQ(put(note, "volu"), 0);
+    KCHECK(!vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), 0);
+
+    storage_unmount(FATM);
+    drop_disk(&fat);
+    vfs_rmdir(FATM);
+    homes_refresh();
+}
+
 KTEST(vault_logout_locks_the_volume)
 {
     char recovery[CRYPT_RECOVERY_TEXT], where[FILE_PATH_MAX];

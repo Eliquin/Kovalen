@@ -57,6 +57,7 @@
 #include "sync/spinlock.h"
 #include "sched/wait.h"
 #include "sched/thread.h"
+#include "sched/poll.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "drivers/screen.h"
@@ -243,11 +244,13 @@ size_t tty_translate_mode(const struct input_event *event, char *out, bool *inte
 void tty_set_modes(uint32_t modes)
 {
     __atomic_store_n(&key_modes, modes, __ATOMIC_RELEASE);
+    poll_notify(tty_state_key());       /* Ctrl+C a byte or not (K1081) */
 }
 
 void tty_force_signals(bool on)
 {
     __atomic_store_n(&force_signals, on, __ATOMIC_RELEASE);
+    poll_notify(tty_state_key());
 }
 
 /* ------------------------------------------------------- scrollback -- */
@@ -326,6 +329,7 @@ void tty_deliver(const struct input_event *event)
     if (interrupt) {
         __atomic_store_n(&interrupt_holder, process_foreground(NULL), __ATOMIC_RELAXED);
         __atomic_add_fetch(&interrupt_presses, 1, __ATOMIC_RELEASE);
+        poll_notify(tty_state_key());   /* the waiting shells (K1081) */
         return;
     }
     if (n == 0)
@@ -415,6 +419,7 @@ void tty_gate_changed(void)
     __atomic_store_n(&gate_generation, gate_generation + 1, __ATOMIC_RELEASE);
     wait_queue_wake_all(&readers);      /* each looks at the number again */
     spin_unlock_irqrestore(&tty_lock, flags);
+    poll_notify(tty_state_key());       /* a waiting shell looks again (K1081) */
 }
 
 uint64_t tty_gate_generation(void)
@@ -434,6 +439,11 @@ void tty_discard_input(void)
     uint64_t flags = spin_lock_irqsave(&tty_lock);
     tail = head;
     spin_unlock_irqrestore(&tty_lock, flags);
+}
+
+const void *tty_state_key(void)
+{
+    return &interrupt_presses;
 }
 
 uint64_t tty_interrupt_count(void)

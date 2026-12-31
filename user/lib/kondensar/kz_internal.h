@@ -111,7 +111,9 @@ int     kzp_open_read(const char *path, int *handle, uint64_t *size);
  * files kz_create gathered; audit 14 L6), and only a plain file opens. */
 int     kzp_open_read_nofollow(const char *path, int *handle, uint64_t *size);
 long    kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size);
-/* A new file, which must not exist and is never reached through a link. */
+/* A new file, which must not exist and is never reached through a link;
+ * made private (0600, its owner's alone) in the same step - the caller
+ * widens it (K1250). */
 int     kzp_create(const char *path, int *handle);
 /* Writes all of it, or an error. */
 int     kzp_write(int handle, const void *data, size_t size);

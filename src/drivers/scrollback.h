@@ -36,9 +36,12 @@ static inline uint32_t sb_cell_bg(struct sb_cell cell)   { return cell.bg & 0xFF
  * LINE FLAGS. A kept line's first cell carries the line's flags in the
  * top byte of its `bg` (free: colours are 24 bits; sb_cell_bg masks it
  * off). SB_LINE_KERNEL: a kernel message (screen.c, KERNEL MESSAGES
- * SURVIVE), which a program's ESC [ 3 J does not forget.
+ * SURVIVE), which a program's ESC [ 3 J does not forget. SB_LINE_SECRET:
+ * the line showed text written for the screen only (the encrypted homes'
+ * recovery key, K1220), which screen_forget_secrets removes and wipes.
  */
 #define SB_LINE_KERNEL  0x01u
+#define SB_LINE_SECRET  0x02u
 static inline uint32_t sb_line_flags(const struct sb_cell *line) { return line[0].bg >> 24; }
 
 /* A ring of `capacity` lines of `width` cells each. */
@@ -66,6 +69,10 @@ void scrollback_push_flags(struct scrollback *sb, const struct sb_cell *line, ui
 /* Forget every line without all of `flags` (SB_LINE_*); the others stay,
  * in their order, the newest still newest. In place, no memory. */
 void scrollback_keep_flagged(struct scrollback *sb, uint32_t flags);
+/* Forget every line with any of `flags` (SB_LINE_*) and ZERO the memory
+ * they held (and every slot no line uses now), so nothing of them stays
+ * in RAM; the others stay, in their order. Returns the lines forgotten. */
+uint32_t scrollback_forget_flagged(struct scrollback *sb, uint32_t flags);
 /* Line `back` lines up from the bottom: 1 = the newest, count = the
  * oldest. NULL if there is no such line. `width` cells long. */
 const struct sb_cell *scrollback_line(const struct scrollback *sb, uint32_t back);

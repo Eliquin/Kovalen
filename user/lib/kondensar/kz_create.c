@@ -49,6 +49,8 @@ struct creator {
     char temp_abs[KZ_PATH_MAX];     /* "ARCHIVE.kz-part": files starting so  */
                                     /* are never taken in                    */
     bool skipped;
+    uint32_t shared;                /* the group/other read bits every source
+                                     * allows (0044 at most; K1250)          */
 };
 
 /* ------------------------------------------------------------------ paths -- */
@@ -99,6 +101,58 @@ static bool absolute(const char *path, char *out, size_t size)
 
 /* ----------------------------------------------------------------- gather -- */
 
+/*
+ * NEW ARCHIVES ARE PRIVATE FIRST (K1250; audit 14 r2-lib L5). The archive
+ * is created 0600 (kzp_create) and widened, just before it takes its name,
+ * only to what every source allows: group or others may read it only if
+ * they may read every file and folder in it, and get to each one (x on
+ * every folder on the way, from "/"). The owner alone writes it, as
+ * before; the old 0644 is the most it gets. Compressing 0600 files into a
+ * shared folder once published them.
+ */
+#define SHARE_MAX 0044u
+
+/* The read bits for group and others `mode` gives: for a folder only
+ * with x as well (r alone lists it, its files stay out of reach). */
+static uint32_t class_read(uint32_t mode, bool folder)
+{
+    uint32_t bits = mode & SHARE_MAX;
+    if (folder)
+        bits &= (mode & 0011u) << 2;
+    return bits;
+}
+
+/* What the way to `path` (absolute) allows: x for each class on every
+ * folder above it; and `path` itself, with class_read. A part that can't
+ * be looked at allows nothing (the archive stays private). */
+static uint32_t way_allows(const char *path)
+{
+    char prefix[KZ_PATH_MAX];
+    uint32_t bits = SHARE_MAX;
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof prefix)
+        return 0;
+    for (size_t i = 1; i <= n && bits != 0; i++) {
+        if (i < n && path[i] != '/')
+            continue;
+        memcpy(prefix, path, i);
+        prefix[i] = '\0';
+        struct kzp_stat st;
+        if (kzp_lstat(prefix, &st) < 0)
+            return 0;
+        if (st.type == KZP_LINK)
+            return 0;                   /* (its target's rights aren't known here) */
+        if (i == n)
+            bits &= class_read(st.mode, st.type == KZP_FOLDER);
+        else if (st.type == KZP_FOLDER)
+            bits &= (st.mode & 0011u) << 2;
+    }
+    struct kzp_stat root;
+    if (bits != 0 && (kzp_lstat("/", &root) < 0 || root.type != KZP_FOLDER))
+        return 0;
+    return bits & ((root.mode & 0011u) << 2);
+}
+
 static int add_item(struct creator *c, const char *path, const char *name, bool folder,
                     uint64_t size, int64_t mtime, uint32_t mode)
 {
@@ -123,6 +177,7 @@ static int add_item(struct creator *c, const char *path, const char *name, bool 
     it->size = size;
     it->mtime = mtime;
     it->mode = mode & 07777;
+    c->shared &= class_read(mode, folder);
     c->count++;
     if (!folder)
         c->total_bytes += size;
@@ -294,11 +349,14 @@ static void source_name(const char *source, char *out, size_t size)
 static int gather_all(struct creator *c, const char *const *sources, size_t count)
 {
     for (size_t i = 0; i < count; i++) {
-        char name[KZ_COMPONENT_MAX + 1];
+        char name[KZ_COMPONENT_MAX + 1], abs[KZ_PATH_MAX];
         source_name(sources[i], name, sizeof name);
         int st = gather(c, sources[i], name, 0);
         if (st != KZ_OK)
             return st;
+        /* The way to it, and the source itself (a source named "" adds
+         * no item of its own). */
+        c->shared &= absolute(sources[i], abs, sizeof abs) ? way_allows(abs) : 0;
     }
     /* Two sources of the same name would make two entries of that name. */
     struct item **sorted;
@@ -634,7 +692,15 @@ static int finish(struct creator *c, const char *path, const char *temp, enum kz
      * power cut then leaves the name over a short or empty archive. A
      * sync that fails is an error: the caller deletes the temporary file
      * and the old archive stays as it was. */
-    int err = kzp_sync(temp);
+    /* Private until now (K1250): widened to what every source allows. A
+     * chmod that fails leaves it private - said, not an error. */
+    uint32_t mode = 0600u | (c->shared & SHARE_MAX);
+    int err = mode == 0600u ? 0 : kzp_chmod(temp, mode);
+    if (err < 0)
+        kz_report(&c->o->callbacks, KZ_WARNING, path, kz_status_from_os(err),
+                  "kept private (its owner's alone): its permissions can't be set (%s)",
+                  kz_os_error_name(err));
+    err = kzp_sync(temp);
     if (err < 0)
         return kz_fail(r, kz_status_from_os(err), err,
                        "%s: the new archive didn't reach the disk: %s; the old one is kept",
@@ -670,6 +736,7 @@ static int finish(struct creator *c, const char *path, const char *temp, enum kz
 static int prepare(struct creator *c, const char *path, struct kz_result *r)
 {
     char temp[KZ_PATH_MAX];
+    c->shared = SHARE_MAX;              /* narrowed by every source (K1250) */
     if (!absolute(path, c->out_abs, sizeof c->out_abs) ||
         (size_t)snprintf(temp, sizeof temp, "%s.kz-part-18446744073709551615-99",
                          c->out_abs) >= sizeof temp ||
@@ -709,6 +776,9 @@ int kz_create(const char *path, const char *const *sources, size_t count,
     c.o = options;
     c.r = r;
     int st = prepare(&c, path, r);
+    /* Replacing an archive: never wider than the one replaced (K1250). */
+    if (st == KZ_OK && options->replace && kzp_lstat(path, &st_info) == 0)
+        c.shared &= st_info.mode & SHARE_MAX;
     if (st == KZ_OK)
         st = gather_all(&c, sources, count);
     if (st == KZ_OK && format == KZ_FORMAT_GZIP && (c.count != 1 || c.items[0].folder))
@@ -887,6 +957,11 @@ int kz_add(const char *path, const char *const *sources, size_t count,
     c.o = options;
     c.r = r;
     st = prepare(&c, path, r);
+    /* The old entries keep no wider readers than the old archive had: the
+     * new one is never wider than it (K1250). */
+    struct kzp_stat old_info;
+    if (st == KZ_OK)
+        c.shared &= kzp_lstat(path, &old_info) == 0 ? old_info.mode & SHARE_MAX : 0;
     if (st == KZ_OK)
         st = gather_all(&c, sources, count);
     struct item **sorted = NULL;

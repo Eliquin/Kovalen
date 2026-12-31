@@ -46,7 +46,10 @@ long kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size)
 
 int kzp_create(const char *path, int *handle)
 {
-    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW);
+    /* Private from the first moment (K1250): kz_create widens it to what
+     * its sources allow; extraction to its own mode. */
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW |
+                            FILE_PRIVATE);
     if (h < 0)
         return h;
     *handle = h;

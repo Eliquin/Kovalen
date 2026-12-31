@@ -684,19 +684,12 @@ FILE_SYSCALL(sys_chdir)
     UNUSED3(a2, a3, a4); (void)a5;
     char typed[FILE_PATH_MAX], path[FILE_PATH_MAX];
     int err = user_path(a1, typed);
-    /* Kept with its links resolved, like `pwd -P` (fs/vfs.h). */
+    /* Kept with its links resolved, like `pwd -P`; x on a directory: may
+     * it be the working one (abi/file.h). The same checks as a terminal's
+     * and a new program's folder (vfs_work_folder, K1217). */
+    struct cred cred = cred_current();
     if (err == 0)
-        err = vfs_realpath(typed, true, path);
-    struct file_info info;
-    if (err == 0)
-        err = vfs_stat(path, &info);
-    if (err == 0 && info.type != FILE_TYPE_DIR)
-        err = -ENOTDIR;
-    if (err == 0) {
-        /* x on a directory: may it be the working one (abi/file.h). */
-        struct cred cred = cred_current();
-        err = cred_check(&cred, &info, ACCESS_EXEC);
-    }
+        err = vfs_work_folder(&cred, typed, path);
     if (err == 0)
         process_set_cwd(self(), path);
     return err;

@@ -24,6 +24,8 @@
 #include "session/session.h"
 #include "lib/line_edit.h"
 #include "drivers/serial.h"
+#include "drivers/screen.h"
+#include "drivers/scrollback.h"
 #include "input/tty.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
@@ -117,6 +119,31 @@ KTEST(console_password_prompt_takes_nothing_too_long_or_cancelled)
     tty_discard_input();
 }
 
+/* Does a line of the console's scrollback hold 20 capital letters in
+ * alphabetical order, Z wrapping to A (a piece of the stand-in key
+ * below)? False without a scrollback. */
+static bool scrollback_holds_key_text(void)
+{
+    uint64_t count = screen_scrollback_count();
+    for (uint64_t back = 1; back <= count; back++) {
+        const struct sb_cell *line = screen_scrollback_line(back);
+        if (line == NULL)
+            break;
+        unsigned run = 0;
+        uint32_t prev = 0;
+        for (uint64_t i = 0; i < screen_columns(); i++) {
+            uint32_t ch = sb_cell_char(line[i]);
+            bool next = ch >= 'A' && ch <= 'Z' &&
+                        (run == 0 || ch == prev + 1 || (prev == 'Z' && ch == 'A'));
+            run = next ? run + 1 : (ch >= 'A' && ch <= 'Z' ? 1 : 0);
+            prev = ch;
+            if (run >= 20)
+                return true;
+        }
+    }
+    return false;
+}
+
 KTEST(console_recovery_key_goes_to_the_screen_not_the_serial_port)
 {
     /* A long stand-in key: the serial port must get far fewer bytes than
@@ -126,6 +153,8 @@ KTEST(console_recovery_key_goes_to_the_screen_not_the_serial_port)
         key[i] = (char)('A' + i % 26);
     key[sizeof key - 1] = '\0';
     static char text[2048];
+    tty_discard_input();
+    KCHECK(tty_push("\n", 1));          /* "written down" */
     uint64_t serial_before = serial_bytes_written();
     kprintf_capture(text, sizeof text);
     shell_show_recovery_key(key);
@@ -133,6 +162,11 @@ KTEST(console_recovery_key_goes_to_the_screen_not_the_serial_port)
     uint64_t serial = serial_bytes_written() - serial_before;
     KCHECK(strstr(text, key) != NULL);              /* the person sees it */
     KCHECK(serial < sizeof key - 1);
+    /* K1220: once written down, it is wiped - the screen's lines go into
+     * the scrollback (as `clear`), and no line there holds any of it. */
+    KCHECK(strstr(text, "The recovery key was wiped from the screen.") != NULL);
+    kprintf("\f");
+    KCHECK(!scrollback_holds_key_text());
 }
 
 /* Review r3: does any event since `before` hold `text` anywhere? */

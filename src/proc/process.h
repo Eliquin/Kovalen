@@ -478,6 +478,11 @@ struct process {
      * parent, the window's program, is never asked to. Set at spawn,
      * never changed. */
     bool               terminal_shell;
+    /* It wrote text for the screen only (CONSOLE_WRITE_SCREEN_ONLY: the
+     * recovery key, /bin/homes): its end wipes that text from the screen
+     * and the scrollback (console_forget_secrets, K1220). Set by its own
+     * system call, read at its end. */
+    bool               secret_on_screen;
     /* Signals (proc/signal.h): actions, what is pending for the whole
      * process, a polite stop in progress. Under signals.lock. */
     struct process_signals signals;

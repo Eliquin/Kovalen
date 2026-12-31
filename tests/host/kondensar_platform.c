@@ -62,7 +62,7 @@ long kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size)
 
 int kzp_create(const char *path, int *handle)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
         return -errno;
     *handle = fd;

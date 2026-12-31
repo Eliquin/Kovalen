@@ -71,11 +71,21 @@ struct terminal *terminal_current(void);
 struct console_info;
 void console_info_fill(struct console_info *out);
 
+/* The poll key (sched/poll.h) announced when t's Ctrl+C count changes or
+ * it hangs up: CONSOLE_INTERRUPT_WATCH's (K1081). */
+const void *terminal_interrupt_key(struct terminal *t);
 void terminal_get(struct terminal *t);
 void terminal_put(struct terminal *t);
 /* Kernel tests only: a terminal with no window and no shell (owner the
  * kernel, counted against root), one reference: terminal_put it. */
 struct terminal *terminal_test_make(void);
+/* Where a terminal's shell starts (SYS_TERMINAL_OPEN): `typed` joined to
+ * `self_cwd` if `cred` may work there, else `self_cwd` if it may, else
+ * "/" - the checks `cd` makes, links resolved (vfs_work_folder, K1217).
+ * `out`: FILE_PATH_MAX bytes. */
+struct cred;
+void terminal_start_folder(const struct cred *cred, const char *self_cwd, const char *typed,
+                           char *out);
 /* Kernel tests only: `n` bytes typed into t's input, as the window
  * would (whole or nothing: false when they don't fit). */
 bool terminal_test_type(struct terminal *t, const char *bytes, size_t n);

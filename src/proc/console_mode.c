@@ -39,6 +39,8 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "mm/kheap.h"
+#include "abi/syscall.h"
 
 static struct console_state screen_console;
 static bool screen_console_ready;
@@ -577,6 +579,71 @@ static int64_t job_control(struct process *self, uint64_t op, uint64_t argument)
     return 0;
 }
 
+/* ------------------------------------------------- Ctrl+C watches -- */
+
+/*
+ * CONSOLE_INTERRUPT_WATCH (K1081): a handle SYS_HANDLE_WAIT can wait on
+ * beside a shell's programs. kosh waited with a 50 ms time-out to look at
+ * CONSOLE_INTERRUPTS and the hang-up - 20 wake-ups a second for as long
+ * as any program ran in every terminal tab. The watch holds the count the
+ * shell last saw: readable once the console's count differs, hung up
+ * once its terminal is gone. tty.c and terminal.c announce every change
+ * under the key the watch's poll_key gives.
+ */
+struct console_watch {
+    struct kobject   object;
+    struct terminal *terminal;          /* a reference; NULL: the screen's */
+    uint64_t         seen;              /* the count the caller saw        */
+};
+
+static void watch_destroy(struct kobject *object)
+{
+    struct console_watch *w = (struct console_watch *)object;
+    if (w->terminal != NULL)
+        terminal_put(w->terminal);
+    kfree(w);
+}
+
+static uint32_t watch_poll(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    struct console_watch *w = (struct console_watch *)object;
+    if (w->terminal == NULL)
+        return (tty_interrupt_count() & INT64_MAX) != w->seen ? HANDLE_READABLE : 0;
+    if (terminal_hung_up(w->terminal))
+        return HANDLE_HUNG_UP;
+    return (terminal_interrupts(w->terminal) & INT64_MAX) != w->seen ? HANDLE_READABLE : 0;
+}
+
+static const void *watch_poll_key(struct kobject *object)
+{
+    struct console_watch *w = (struct console_watch *)object;
+    return w->terminal != NULL ? terminal_interrupt_key(w->terminal) : tty_state_key();
+}
+
+static const struct kobject_ops watch_ops = {
+    .destroy = watch_destroy,
+    .poll = watch_poll,
+    .poll_key = watch_poll_key,
+};
+
+static int64_t interrupt_watch(struct process *self, uint64_t seen)
+{
+    if (seen > (uint64_t)INT64_MAX)
+        return -EINVAL;
+    struct console_watch *w = kzalloc(sizeof *w);
+    if (w == NULL)
+        return -ENOMEM;
+    kobject_init(&w->object, KOBJECT_CONSOLE_WATCH, &watch_ops);
+    w->seen = seen;
+    w->terminal = self->terminal;
+    if (w->terminal != NULL)
+        terminal_get(w->terminal);
+    int handle = handle_install(&self->handles, &w->object, RIGHT_READ);
+    kobject_put(&w->object);            /* the handle holds it (or nobody) */
+    return handle;
+}
+
 /* -------------------------------------------------- the system call -- */
 
 int64_t sys_console_mode(uint64_t op, uint64_t mode_address, uint64_t handle, uint64_t a4,
@@ -598,6 +665,8 @@ int64_t sys_console_mode(uint64_t op, uint64_t mode_address, uint64_t handle, ui
     if (op == CONSOLE_FOREGROUND_SET || op == CONSOLE_INTERRUPTS ||
         op == CONSOLE_FOREGROUND_SIGNAL)
         return handle != 0 ? -EINVAL : job_control(self, op, mode_address);
+    if (op == CONSOLE_INTERRUPT_WATCH)
+        return handle != 0 ? -EINVAL : interrupt_watch(self, mode_address);
     if (handle != 0)
         return -EINVAL;
     struct console_state *s = console_state_of(self->terminal);

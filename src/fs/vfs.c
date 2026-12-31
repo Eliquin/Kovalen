@@ -1950,6 +1950,30 @@ int vfs_stat(const char *path, struct file_info *out)
     return NAME_OP(path, FOLLOW, false, stat_locked(fs, relative, &cred, out));
 }
 
+int vfs_stat_as(const struct cred *cred, const char *path, struct file_info *out)
+{
+    struct cred c = *cred;
+    return NAME_OP(path, FOLLOW, false, stat_locked(fs, relative, &c, out));
+}
+
+int vfs_work_folder(const struct cred *cred, const char *path, char *out)
+{
+    struct file_info info;
+    /* As given first: the way there is checked for `cred` too, also where
+     * a link along it leads elsewhere (the resolving below goes as the
+     * calling thread, which may be root starting a program as someone). */
+    int err = vfs_stat_as(cred, path, &info);
+    if (err == 0)
+        err = vfs_realpath(path, true, out);
+    if (err == 0)
+        err = vfs_stat_as(cred, out, &info);
+    if (err == 0 && info.type != FILE_TYPE_DIR)
+        err = -ENOTDIR;
+    if (err == 0)
+        err = cred_check(cred, &info, ACCESS_EXEC);
+    return err;
+}
+
 int vfs_lstat(const char *path, struct file_info *out)
 {
     struct cred cred = cred_current();

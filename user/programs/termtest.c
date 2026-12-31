@@ -392,6 +392,69 @@ static int kosh_mode(void)
     return failures;
 }
 
+/* The wake-ups of program `pid`'s threads so far, all kinds (HWINFO_WAKEUPS,
+ * not rounded: termtest runs as root in the tests). -1: not listed. */
+static int64_t wakeups_of(int64_t pid)
+{
+    static struct hwinfo_wakeups w;
+    if (hwinfo(HWINFO_WAKEUPS, &w, sizeof w, 0) < 0)
+        return -1;
+    int64_t sum = -1;
+    for (uint32_t i = 0; i < w.thread_count && i < HWINFO_WAKEUP_THREADS_MAX; i++)
+        if (w.threads[i].pid == pid)
+            sum = (sum < 0 ? 0 : sum) + (int64_t)w.threads[i].wakeups;
+    return sum;
+}
+
+/* termtest kosh-wait (K1081): kosh waiting for a program in front sleeps
+ * until it ends, Ctrl+C is pressed or the window closes - it looked 20
+ * times a second. Its wake-ups over 3 s of `sleep 5` are counted (each
+ * of the old looks was one), then a Ctrl+C must still stop the program
+ * at once, and closing the window during a wait must end kosh. */
+static int kosh_wait(void)
+{
+    int h = terminal_open("/bin");
+    if (h < 0) {
+        printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+        return 1;
+    }
+    if (!expect(h, "Kovalen shell.") || !expect(h, "@kovalen:/bin# "))
+        fail("kosh did not start with its prompt");
+    int64_t shell = child_named("kosh");
+    if (shell <= 0)
+        fail("no kosh of ours");
+    type(h, "sleep 5\n");
+    sleep_ms(300);                                  /* it waits now */
+    int64_t before = wakeups_of(shell);
+    sleep_ms(3000);
+    int64_t after = wakeups_of(shell);
+    printf("termtest kosh-wait: kosh woke %lld times in 3 s of a program in front\n",
+           (long long)(after - before));
+    /* A few are fine (the terminal's own traffic); a look every 50 ms
+     * would be 60. */
+    if (before < 0 || after < 0 || after - before > 10)
+        fail("kosh: the foreground wait wakes up while nothing happens");
+    uint64_t pressed = uptime_ms();
+    press_ctrl_c(h);
+    if (!expect(h, "^C") || !expect(h, "@kovalen:/bin# "))
+        fail("kosh: Ctrl+C during an event wait");
+    if (uptime_ms() - pressed > 1500)
+        fail("kosh: Ctrl+C took more than 1.5 s to stop the program");
+    /* The window closes while kosh waits: the watch says hung up, kosh
+     * ends the program and itself. */
+    type(h, "sleep 30\n");
+    sleep_ms(300);
+    handle_close(h);
+    uint64_t start = uptime_ms();
+    while (shell > 0 && listed(shell) && uptime_ms() - start < WAIT_MS)
+        sleep_ms(20);
+    if (shell > 0 && listed(shell))
+        fail("kosh: closing the window during a wait did not end it");
+    if (failures == 0)
+        printf("termtest kosh-wait: all checks passed\n");
+    return failures;
+}
+
 /* termtest kosh-background (above). */
 static int kosh_background(void)
 {
@@ -602,6 +665,8 @@ int main(int argc, char **argv)
         return rawmode();
     if (argc > 1 && strcmp(argv[1], "kosh") == 0)
         return kosh_mode();
+    if (argc > 1 && strcmp(argv[1], "kosh-wait") == 0)
+        return kosh_wait();
     if (argc > 1 && strcmp(argv[1], "kosh-background") == 0)
         return kosh_background();
     if (argc > 1 && strcmp(argv[1], "keysfull") == 0)

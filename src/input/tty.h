@@ -83,6 +83,10 @@ uint64_t tty_dropped_count(void);
  * only in a mode without CONSOLE_SIGNALS; otherwise the shell watches
  * this count to stop the foreground program. */
 uint64_t tty_interrupt_count(void);
+/* The poll key (sched/poll.h) announced when the screen console's Ctrl+C
+ * count, its key mode or its foreground changes (K1081): what a waiting
+ * shell sleeps on (CONSOLE_INTERRUPT_WATCH, shell/jobs.c). */
+const void *tty_state_key(void);
 /* The program that had the console's keyboard (process_foreground) when
  * Ctrl+C was last pressed (0: the shell itself, or never pressed; K892). */
 int64_t tty_interrupt_holder(void);

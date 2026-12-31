@@ -443,3 +443,65 @@ KTEST(two_threads_reaping_one_ended_job_release_it_once)
     KCHECK_EQ(rounds, 60);
     KCHECK(empty);
 }
+
+/* K1081: the console shell waits for its program in front on events - the
+ * program's end (poll_notify of the process) and the console's Ctrl+C
+ * count (tty_state_key) - not by looking every 50 ms. Its waiting thread's
+ * wake-ups over 2 s of `spin` are counted (the old wait: about 40), then a
+ * Ctrl+C must still end the program at once. */
+static struct process *waited;
+static int waited_code;
+static bool waited_done;
+
+static int wait_for_spin(void *argument)
+{
+    (void)argument;
+    waited_code = jobs_wait_foreground(waited);     /* releases it */
+    __atomic_store_n(&waited_done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(shell_waits_for_its_program_without_waking_up)
+{
+    input_reset_state();
+    tty_discard_input();
+    waited_done = false;
+    waited = start_spin(CRED_ROOT);
+    KCHECK(waited != NULL);
+    if (waited == NULL)
+        return;
+    struct thread *t = thread_create("kt waiter", wait_for_spin, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL) {
+        stop(waited);
+        return;
+    }
+    thread_sleep_ms(300);                           /* it waits now */
+    uint64_t before = __atomic_load_n(&t->wakeups, __ATOMIC_RELAXED);
+    thread_sleep_ms(2000);
+    uint64_t after = __atomic_load_n(&t->wakeups, __ATOMIC_RELAXED);
+    kprintf("the console shell's wait woke %lu times in 2 s\n", (unsigned long)(after - before));
+    KCHECK(after - before <= 5);
+    uint64_t pressed = timer_uptime_ms();
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_C, true);
+    input_report_key(KEY_C, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+    while (!__atomic_load_n(&waited_done, __ATOMIC_ACQUIRE) &&
+           timer_uptime_ms() - pressed < 3000)
+        thread_sleep_ms(10);
+    bool woke = __atomic_load_n(&waited_done, __ATOMIC_ACQUIRE);
+    KCHECK(woke && timer_uptime_ms() - pressed < 1500);
+    if (!woke) {                                    /* never left waiting */
+        int64_t pid = process_pid(waited);          /* (still held by the waiter) */
+        struct process *p = process_find(pid);
+        if (p != NULL) {
+            process_kill(p);
+            process_put(p);
+        }
+    }
+    thread_join(t);
+    KCHECK(waited_code != 0);                       /* ended by SIGINT */
+    input_reset_state();
+    tty_discard_input();
+}

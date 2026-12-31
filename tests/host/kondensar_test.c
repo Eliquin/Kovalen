@@ -1092,6 +1092,115 @@ static int remove_one(const char *path, const struct stat *st, int flag, struct 
     return remove(path);
 }
 
+/* K1250: what group and others may read along the way to `dir` (x on
+ * every folder from "/" to it, itself too), as kz_create works it out. */
+static unsigned way_bits(const char *dir)
+{
+    char real[4096];
+    if (realpath(dir, real) == NULL)
+        return 0;
+    unsigned bits = 0044;
+    size_t n = strlen(real);
+    for (size_t i = 1; i <= n; i++) {
+        if (i < n && real[i] != '/')
+            continue;
+        char prefix[4096];
+        memcpy(prefix, real, i);
+        prefix[i] = '\0';
+        struct stat st;
+        if (lstat(prefix, &st) < 0)
+            return 0;
+        bits &= (st.st_mode & 0011u) << 2;
+    }
+    struct stat root;
+    if (lstat("/", &root) < 0)
+        return 0;
+    return bits & ((root.st_mode & 0011u) << 2);
+}
+
+static unsigned mode_of(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 ? st.st_mode & 07777 : 07777;
+}
+
+/* K1250: new archives are private first, widened only to what every
+ * source allows (audit 14 r2-lib L5: they were 0644 whatever went in). */
+static void new_archives_are_only_as_shared_as_their_sources(void)
+{
+    struct kz_result r;
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    char *dir = fresh("modes");
+    unsigned way = way_bits(dir);
+    char *open_a = strdup(path_of(dir, "open-a.txt"));
+    char *open_b = strdup(path_of(dir, "open-b.txt"));
+    char *group = strdup(path_of(dir, "group.txt"));
+    char *secret = strdup(path_of(dir, "secret.txt"));
+    char *closed = strdup(path_of(dir, "closed"));
+    char *inside = strdup(path_of(closed, "inside.txt"));
+    write_text(open_a, "a\n");
+    write_text(open_b, "b\n");
+    write_text(group, "g\n");
+    write_text(secret, "s\n");
+    chmod(open_a, 0644);
+    chmod(open_b, 0664);
+    chmod(group, 0640);
+    chmod(secret, 0600);
+    CHECK(mkdir(closed, 0755) == 0, "closed made");
+    write_text(inside, "i\n");
+    chmod(inside, 0644);
+    chmod(closed, 0700);                /* an open file in a private folder */
+
+    /* Readable by all: as readable as the way to it allows. */
+    const char *opened[] = { open_a, open_b };
+    char *made = path_of(dir, "open.zip");
+    CHECK_STATUS(kz_create(made, opened, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == (0600u | way), "open sources: %o, not %o", mode_of(made),
+          0600u | way);
+    /* One for the group only: the archive too. */
+    const char *grouped[] = { open_a, group };
+    made = path_of(dir, "group.tar");
+    CHECK_STATUS(kz_create(made, grouped, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == (0600u | (way & 0040u)), "a group file: %o", mode_of(made));
+    /* One private file: private. */
+    const char *mixed[] = { open_a, secret };
+    made = path_of(dir, "secret.tar.gz");
+    CHECK_STATUS(kz_create(made, mixed, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "a private file: %o", mode_of(made));
+    /* A private folder (its files open): private - also given as the file
+     * inside it (the way to it is closed). */
+    const char *folder[] = { closed };
+    made = path_of(dir, "closed.zip");
+    CHECK_STATUS(kz_create(made, folder, 1, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "a private folder: %o", mode_of(made));
+    const char *within[] = { inside };
+    made = path_of(dir, "within.gz");
+    CHECK_STATUS(kz_create(made, within, 1, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "a file in a private folder: %o", mode_of(made));
+    /* Replacing a private archive with open sources: never wider than the
+     * one replaced; adding to it neither. */
+    made = path_of(dir, "secret.tar.gz");
+    co.replace = true;
+    CHECK_STATUS(kz_create(made, opened, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "replaced: %o", mode_of(made));
+    co.replace = false;
+    made = path_of(dir, "kept.tar");
+    const char *one[] = { open_a };
+    CHECK_STATUS(kz_create(made, one, 1, &co, &r), KZ_OK, r);
+    chmod(made, 0600);
+    const char *another[] = { open_b };
+    CHECK_STATUS(kz_add(made, another, 1, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "added to: %o", mode_of(made));
+    chmod(closed, 0755);                /* (WORK is cleared at the next run) */
+    free(open_a);
+    free(open_b);
+    free(group);
+    free(secret);
+    free(closed);
+    free(inside);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
@@ -1128,6 +1237,7 @@ int main(int argc, char **argv)
     sizes_format_without_overflow();
     many_names();
     a_failed_sync_is_an_error();
+    new_archives_are_only_as_shared_as_their_sources();
 
     printf("kondensar host test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

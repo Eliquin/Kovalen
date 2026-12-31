@@ -87,6 +87,18 @@ bool vault_scan(void);
 /* Is there one (found, set up), and is it open? */
 bool vault_present(void);
 bool vault_is_open(void);
+/*
+ * FAIL CLOSED (K1186): encrypted homes known on this computer even when
+ * their disk is missing or can't be read. vault_noted_on: the FAT32 system
+ * disk at `mount` carries VAULT_FAT_NOTE (its homes moved into a volume) -
+ * readable or not. vault_noted_missing: a mounted system disk (/diskN)
+ * carries one while no volume is present. vault_known: present, or noted
+ * missing - the rescue console's empty-password root reset is refused then
+ * (session.c), as a missing volume must never look like none.
+ */
+bool vault_noted_on(const char *mount);
+bool vault_noted_missing(void);
+bool vault_known(void);
 /* Open and set up (READY): what homes.c puts /home on. */
 bool vault_ready_open(void);
 /* homes.c: /home is on the volume now (wipes what a move left behind). */

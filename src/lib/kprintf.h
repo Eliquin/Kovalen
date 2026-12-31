@@ -49,6 +49,13 @@ void console_write_program(const char *text, size_t length);
  * (may be NULL) instead of the text, as console_write_screen_only. */
 void console_write_program_screen_only(const char *text, size_t length,
                                        const char *serial_note);
+/* Wipe what console_write_screen_only showed (K1220): its rows still on the
+ * screen are blanked and its lines in the scrollback removed, their memory
+ * zeroed (drivers/screen.c, SECRETS ARE FORGOTTEN). After the person says
+ * the recovery key is written down, when a program that wrote screen-only
+ * text ends, and at every logout. Not from an interrupt. Returns the rows
+ * and lines wiped. */
+uint64_t console_forget_secrets(void);
 void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
 
 /*
