@@ -97,7 +97,7 @@ read are done and its findings have verdicts.
 - [x] 11. src/net
 - [x] 12. src/input
 - [x] 13. src/shell, src/test
-- [ ] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
+- [x] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
 - [x] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
 - [ ] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
 - [ ] 17. the system apps: user/programs settings, taskmgr, sysmon, search, terminal, disks, transfers, vkeyboard, magnifier, snip (~85 000)
@@ -120,6 +120,22 @@ and PLAN.md's K-rows of their audits)
   keys, ops and flags cut to 32 bits, the app interface checker's gaps);
   the rest in K888's open items. FUNCTIONAL BUT INCOMPLETE: the contract
   is frozen and checked (v1.lock .. v1.3.lock, abiprobe, old binaries).
+- **14. user/musl, user/lib, user/rust, user/csharp, user/include,
+  user/user.ld** (31 December 2026, K1230-K1263): five fresh reviews
+  (musl and sockets; the user libraries; the language platforms; across
+  them; a second library pass) and a fresh review of the fixes, every
+  claim checked against the code. Confirmed and fixed with tests, each
+  mutation-checked: the settings library following links at its files
+  and temporaries, musl's socket and signal gaps (r1 M1-M9: execve
+  closing close-on-exec descriptors, limits refused when they can't be
+  kept, select/sendmsg/signal races), the hosts file's limits, Kondensar's
+  archive modes (K1250), the held file's rights (F1), the timer helper's
+  canary, the C# GC range per machine; the app interface additions frozen
+  as v1.7 (K1251, 687 entries). The owner decided: the video player's
+  legacy decoders go (K1164, in Kovalen-apps), shared libraries are their
+  own stage after K1160 (K1162). The rest are debt rows K1231-K1263 and
+  K1300-K1303. FUNCTIONAL BUT INCOMPLETE: programs link statically and
+  load at a fixed address until K1162.
 - **15. user/kui, user/wm, user/look, user/gfx, user/programs/desktop**
   (31 December 2026, K1340-K1364, K1390, K1400; BUGS_AND_RISKS.md section
   15): four fresh reviews (kui; wm and gfx; the desktop; across them), 55
