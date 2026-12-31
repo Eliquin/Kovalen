@@ -18,6 +18,11 @@ the serial log. SCRIPT has one step per line:
                     esc or ctrl-alt-delete)
     sleep SECONDS   wait
     screendump PATH save the screen (PPM) - for a person to look at
+    serial TEXT     send TEXT and a newline to the SECOND serial port
+                    (COM2), at the socket named by $SERIAL_IN: the test
+                    kernel's input for the simulated EC (build/kovalen-
+                    sim.iso, drivers/acpi/ec_sim_serial.c), e.g.
+                    `serial battery simulate 9`
     monitor CMD     any other QEMU monitor command (device_del ID,
                     device_add ..., set_link ID on|off: hardware faults)
     wiggle S [keys] move the mouse in small random steps at irregular
@@ -29,6 +34,7 @@ the serial log. SCRIPT has one step per line:
 Exit status 0 when every step is done; 1 and the step that timed out
 otherwise (TIMEOUT seconds per `expect`, default 120).
 """
+import os
 import random
 import re
 import socket
@@ -90,6 +96,27 @@ def main():
         except OSError:
             return ''
 
+    serial_in = None
+
+    def serial_send(text):
+        nonlocal serial_in
+        if serial_in is None:
+            path = os.environ.get('SERIAL_IN', '')
+            if not path:
+                raise OSError('no SERIAL_IN socket for a serial step')
+            end = time.time() + 30
+            while True:
+                try:
+                    serial_in = socket.socket(socket.AF_UNIX)
+                    serial_in.connect(path)
+                    break
+                except OSError:
+                    serial_in = None
+                    if time.time() > end:
+                        raise
+                    time.sleep(0.5)
+        serial_in.sendall((text + '\n').encode())
+
     position = 0
     with open(script_path) as f:
         steps = [line.rstrip('\n') for line in f]
@@ -144,6 +171,13 @@ def main():
                     monitor.sendall(('sendkey %s\n' % rng.choice('qwertyuiopasdfghjkl')).encode())
                 time.sleep(rng.uniform(0.010, 0.060))
                 drain()
+        elif word == 'serial':
+            try:
+                serial_send(text)
+            except OSError as e:
+                print('console-drive: step %d: serial: %s' % (number, e))
+                return 1
+            time.sleep(0.3)
         elif word == 'monitor':
             monitor.sendall(('%s\n' % text).encode())
             time.sleep(1.0)
