@@ -43,7 +43,10 @@ second argument takes that plug number, 0 as before) (Helium-853), and
 `v1.7.lock` audit 14's additions (Helium-854): the security operations apps
 call (src/abi/security_app.h) and agent.h, the macros the freezer now locks
 (initialisers, several-argument macros, multi-line strings), the per-call
-SOCKET_CALL_DONTWAIT with SOCKET_OP_MASK and FILE_BENEATH_CHOWN (326 entries;
+SOCKET_CALL_DONTWAIT with SOCKET_OP_MASK, FILE_BENEATH_CHOWN, FILE_BENEATH_RIGHTS
+with `struct file_rights` and FILE_RIGHTS_KEEP (rights set only on the file a
+handle holds), ESHUTTINGDOWN, `struct hwinfo_shutdown` (HWINFO_POWER v4) and
+CONSOLE_INTERRUPT_WATCH (404 entries;
 kovalen.h's struct file_save grew uid and gid: rebuild apps that use it): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
@@ -71,15 +74,6 @@ own 32; -EDQUOT: its 8 screens of pixels, or the 12 screens all the
 programs of its account share (`WM_ACCOUNT_SCREENS`); -ENFILE: the desktop's table
 is full but for the few slots kept for the system's own windows, the
 file chooser and the root dialog among them).
-
-**Not frozen yet (the next lock, v1.8).** FILE_BENEATH_RIGHTS with
-`struct file_rights` and FILE_RIGHTS_KEEP (abi/file.h, 12 entries; the
-fresh review of audit 14, F1): the owner and mode of a name beneath a
-folder, set only while the name is the very file a handle holds - how a
-saver settles its still-open temporary (`file_rights_beneath` in
-kovalen.h; `user/lib/safesave.c`, `settings.c`, musl's `fchmod` and
-`fchown`). A release kernel refuses these until
-`tools/app_interface.py freeze-additions` writes `v1.8.lock`.
 
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,

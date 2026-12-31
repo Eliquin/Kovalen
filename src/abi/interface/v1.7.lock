@@ -260,7 +260,84 @@ agent.h:type(struct agent_stop_key, version) 4228560087959233995
 disk.h:DISK_GUID_BASIC_DATA#text 3920847569224973922
 disk.h:DISK_GUID_EFI_SYSTEM#text 989888889239585602
 disk.h:DISK_GUID_LINUX_DATA#text 4834083817103108089
+errno.h:ESHUTTINGDOWN 142
 file.h:FILE_BENEATH_CHOWN 12
+file.h:FILE_BENEATH_RIGHTS 13
+file.h:FILE_RIGHTS_KEEP 4294967295
+file.h:alignof(struct file_rights) 4
+file.h:offsetof(struct file_rights, gid) 8
+file.h:offsetof(struct file_rights, mode) 0
+file.h:offsetof(struct file_rights, reserved) 12
+file.h:offsetof(struct file_rights, uid) 4
+file.h:sizeof(struct file_rights) 16
+file.h:type(struct file_rights, gid) 4228560087959233995
+file.h:type(struct file_rights, mode) 4228560087959233995
+file.h:type(struct file_rights, reserved) 4228560087959233995
+file.h:type(struct file_rights, uid) 4228560087959233995
+hwinfo.h:HWINFO_LAST_SHUTDOWN_CUT 4
+hwinfo.h:HWINFO_LAST_SHUTDOWN_DAMAGED 6
+hwinfo.h:HWINFO_LAST_SHUTDOWN_DONE 5
+hwinfo.h:HWINFO_LAST_SHUTDOWN_NONE 1
+hwinfo.h:HWINFO_LAST_SHUTDOWN_NOT_READ 0
+hwinfo.h:HWINFO_LAST_SHUTDOWN_SAVING 3
+hwinfo.h:HWINFO_LAST_SHUTDOWN_STOPPED 2
+hwinfo.h:HWINFO_POWER_V3_SIZE 904
+hwinfo.h:HWINFO_SHUTDOWN_IN_USE 4
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_ASKED 1
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_DISKS 6
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_HOLD 7
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_NETWORK 4
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_NONE 0
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_OFF 8
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_PROGRAMS 2
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_STORAGE 5
+hwinfo.h:HWINFO_SHUTDOWN_PHASE_WORK 3
+hwinfo.h:HWINFO_SHUTDOWN_SIZE 312
+hwinfo.h:HWINFO_SHUTDOWN_TEXT 48
+hwinfo.h:HWINFO_SHUTDOWN_UNWRITTEN 2
+hwinfo.h:HWINFO_SHUTDOWN_URGENT 1
+hwinfo.h:alignof(struct hwinfo_shutdown) 8
+hwinfo.h:offsetof(struct hwinfo_power, shutdown) 904
+hwinfo.h:offsetof(struct hwinfo_shutdown, action) 4
+hwinfo.h:offsetof(struct hwinfo_shutdown, asked_by) 32
+hwinfo.h:offsetof(struct hwinfo_shutdown, flags) 8
+hwinfo.h:offsetof(struct hwinfo_shutdown, last) 128
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_action) 132
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_asked_by) 168
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_busy) 144
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_flags) 140
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_phase) 136
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_reserved) 148
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_save_ms) 160
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_unwritten) 264
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_uptime_ms) 152
+hwinfo.h:offsetof(struct hwinfo_shutdown, last_waiting_for) 216
+hwinfo.h:offsetof(struct hwinfo_shutdown, phase) 0
+hwinfo.h:offsetof(struct hwinfo_shutdown, phase_since_ms) 16
+hwinfo.h:offsetof(struct hwinfo_shutdown, reserved) 12
+hwinfo.h:offsetof(struct hwinfo_shutdown, save_since_ms) 24
+hwinfo.h:offsetof(struct hwinfo_shutdown, waiting_for) 80
+hwinfo.h:sizeof(struct hwinfo_shutdown) 312
+hwinfo.h:type(struct hwinfo_power, shutdown) 3100189422091681576
+hwinfo.h:type(struct hwinfo_shutdown, action) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, asked_by) 8297014472822945881
+hwinfo.h:type(struct hwinfo_shutdown, flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, last) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, last_action) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, last_asked_by) 8297014472822945881
+hwinfo.h:type(struct hwinfo_shutdown, last_busy) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, last_flags) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, last_phase) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, last_reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, last_save_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_shutdown, last_unwritten) 8297014472822945881
+hwinfo.h:type(struct hwinfo_shutdown, last_uptime_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_shutdown, last_waiting_for) 8297014472822945881
+hwinfo.h:type(struct hwinfo_shutdown, phase) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, phase_since_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_shutdown, reserved) 4228560087959233995
+hwinfo.h:type(struct hwinfo_shutdown, save_since_ms) 2930216532891176188
+hwinfo.h:type(struct hwinfo_shutdown, waiting_for) 8297014472822945881
 net.h:NET_IPV4(1, 2, 3, 4) 16909060
 security_app.h:SECURITY_ALLOW_REMOVABLE 1
 security_app.h:SECURITY_APPS_MAX 128
@@ -320,6 +397,7 @@ security_app.h:type(struct security_status, service_restarts) 422856008795923399
 security_app.h:type(struct security_status, store) 1936117769192265618
 socket.h:SOCKET_CALL_DONTWAIT 65536
 socket.h:SOCKET_OP_MASK 65535
+syscall.h:CONSOLE_INTERRUPT_WATCH 9
 syscall.h:LOGIN_ROOT_RULE_ALLOWED#text 2599874857107403252
 syscall.h:LOGIN_ROOT_RULE_JOBS#text 1694126074858072000
 syscall.h:LOGIN_ROOT_RULE_PRINTS#text 8835107720862429845
