@@ -50,6 +50,7 @@
 #include "lib/entropy_health.h"
 #include "lib/random_seed_file.h"
 #include "lib/crc32.h"
+#include "lib/safe_name.h"
 #include "../../user/include/json_text.h"
 
 static unsigned failures;
@@ -884,6 +885,59 @@ static void test_crc32(void)
     }
 }
 
+/* ----------------------------------------------------------- safe_name -- */
+
+/* audit 13: names from a disk printed on a terminal. Every control byte,
+ * C1 control and invalid UTF-8 byte comes out as text; valid UTF-8 and
+ * plain text as they are; an escape is never cut in half. */
+static bool safe_is(const char *in, const char *want)
+{
+    char out[256];
+    size_t n = safe_name(in, out, sizeof out);
+    if (strcmp(out, want) != 0 || n != strlen(want)) {
+        printf("  safe_name: got \"%s\", want \"%s\"\n", out, want);
+        return false;
+    }
+    return true;
+}
+
+static void test_safe_name(void)
+{
+    CHECK(safe_is("notes.txt", "notes.txt"));
+    CHECK(safe_is("", ""));
+    CHECK(safe_is("\x1b]7;file://h/x\x07", "\\x1b]7;file://h/x\\x07"));
+    CHECK(safe_is("a\fb\nc\rd\te\x7f", "a\\x0cb\\x0ac\\x0dd\\x09e\\x7f"));
+    CHECK(safe_is("\xc2\x9b" "2J", "\\u009b2J"));               /* CSI as C1 */
+    CHECK(safe_is("\xc2\x80", "\\u0080"));
+    CHECK(safe_is("\x9b" "2J", "\\x9b2J"));                     /* 8-bit CSI */
+    CHECK(safe_is("caf\xc3\xa9 \xe6\x97\xa5 \xf0\x9f\x98\x80", "caf\xc3\xa9 \xe6\x97\xa5 \xf0\x9f\x98\x80"));
+    CHECK(safe_is("\xc2\xa0", "\xc2\xa0"));                     /* U+00A0: kept */
+    CHECK(safe_is("a\\x1b", "a\\\\x1b"));                       /* can't fake one */
+    CHECK(safe_is("\xc0\x9b", "\\xc0\\x9b"));                   /* overlong */
+    CHECK(safe_is("\xe0\x82\x9b", "\\xe0\\x82\\x9b"));          /* overlong */
+    CHECK(safe_is("\xed\xa0\x80", "\\xed\\xa0\\x80"));          /* surrogate */
+    CHECK(safe_is("\xf4\x90\x80\x80", "\\xf4\\x90\\x80\\x80"));  /* past U+10FFFF */
+    CHECK(safe_is("\xe6\x97", "\\xe6\\x97"));                   /* cut short */
+    /* Never half an escape, always terminated; no write past `size`. */
+    char small[6];
+    memset(small, 'Z', sizeof small);
+    CHECK(safe_name("ab\x1b", small, 5) == 2 && strcmp(small, "ab") == 0 && small[5] == 'Z');
+    char one[1] = { 'Z' };
+    CHECK(safe_name("x", one, 1) == 0 && one[0] == '\0');
+    /* Every byte value alone: no control byte survives. */
+    for (int b = 1; b < 256; b++) {
+        char in[2] = { (char)b, 0 }, out[16];
+        safe_name(in, out, sizeof out);
+        for (const unsigned char *q = (const unsigned char *)out; *q; q++)
+            CHECK(*q >= 0x20 && *q != 0x7f && *q < 0x80);
+    }
+    /* The worst case fits SAFE_NAME_SIZE. */
+    char worst_in[64], worst_out[SAFE_NAME_SIZE(63)];
+    memset(worst_in, 0x1b, 63);
+    worst_in[63] = '\0';
+    CHECK(safe_name(worst_in, worst_out, sizeof worst_out) == 63 * 4);
+}
+
 /* ----------------------------------------------------------- json_text -- */
 
 /* The whole text as JSON string contents (no quotes). */
@@ -988,11 +1042,12 @@ int main(void)
     test_random_seed();
     test_crc32();
     test_json_text();
+    test_safe_name();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);
         return 1;
     }
     printf("lib_test: unicode, format, time, dns, log_chain, errno, entropy health, the "
-           "saved seed, crc32 and json_text passed\n");
+           "saved seed, crc32, json_text and safe_name passed\n");
     return 0;
 }

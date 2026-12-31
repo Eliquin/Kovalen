@@ -6,7 +6,10 @@
  * before the command runs, as a person would.
  */
 #include "test/ktest.h"
+#include "lib/panic.h"
 #include "shell/disk_cmds.h"
+#include "shell/files.h"
+#include "security/security.h"
 #include "fs/diskman.h"
 #include "fs/storage.h"
 #include "fs/vfs.h"
@@ -387,4 +390,172 @@ KTEST(shell_disk_cancels_a_check)
     KCHECK_EQ(diskman_cancel(id, &user), -EPERM);
     drop_disk(disk);
     cred_set_current(before);
+}
+
+/* ------------------------------------------------------------ format -- */
+
+/* How many disk jobs on `disk` doing `what` the security log has since
+ * `before` (diskman.c log_job). */
+static unsigned disk_jobs_logged(uint64_t before, const char *disk, const char *what)
+{
+    struct security_event *e = kcalloc(64, sizeof *e);
+    KASSERT(e != NULL);
+    size_t n = security_events_copy(e, 64, before);
+    unsigned count = 0;
+    for (size_t i = 0; i < n; i++)
+        if (e[i].kind == SECURITY_EVENT_ADMIN && strcmp(e[i].subject, disk) == 0 &&
+            strstr(e[i].detail, what) != NULL && strstr(e[i].detail, "by the console") != NULL)
+            count++;
+    kfree(e);
+    return count;
+}
+
+/*
+ * Audit 13: the console's `format` goes through the disk manager like
+ * `disk` and the Disks app. A whole disk: a new MBR with one FAT32
+ * partition over it, mounted, and both copies of the GPT that was there
+ * erased (another system must not "repair" the old table back); every
+ * write a disk job. Without the disk's name typed, nothing changes.
+ */
+KTEST(shell_format_makes_a_whole_disk_one_volume_through_the_disk_manager)
+{
+    struct cred before = cred_set_current(CRED_ROOT);
+    keyboard_clean();
+    struct block_device *disk = make_disk("ktdc7", DISK_GIB);
+    KCHECK(disk != NULL);
+    KCHECK_EQ(gpt_with_partition("ktdc7", 100 * MIB), 0);
+    uint64_t events_before = security_events_last();
+
+    type_line("no");
+    cmd_format("ktdc7 KTFMT");
+    struct disk_layout *l = describe("ktdc7");
+    KCHECK(l != NULL && l->info.table == DISK_TABLE_GPT);   /* unchanged */
+    kfree(l);
+
+    type_line("ktdc7");
+    cmd_format("ktdc7 KTFMT");
+    l = describe("ktdc7");
+    KCHECK(l != NULL && l->info.table == DISK_TABLE_MBR);
+    KCHECK(l != NULL && l->info.partition_count == 1);
+    const struct disk_part *p = part_of(l, 1);
+    KCHECK(p != NULL);
+    if (p != NULL) {
+        KCHECK_EQ(p->start, MIB);
+        KCHECK_EQ(p->sectors, DISK_GIB - MIB);
+        KCHECK_EQ(p->fs, DISK_FS_FAT32);
+        KCHECK_STR_EQ(p->label, "KTFMT");
+        KCHECK(p->flags & DPART_MOUNTED);
+    }
+    kfree(l);
+    /* Two disk jobs, each in the security log: who asked, for what. */
+    KCHECK_EQ(disk_jobs_logged(events_before, "ktdc7", "new partition table"), 1u);
+    KCHECK_EQ(disk_jobs_logged(events_before, "ktdc7", "create a partition"), 1u);
+    uint8_t *s = kmalloc(512);
+    KCHECK(s != NULL);
+    if (disk != NULL && s != NULL) {
+        KCHECK_EQ(block_read(disk, 1, 1, s), 0);
+        KCHECK(memcmp(s, "EFI PART", 8) != 0);
+        KCHECK_EQ(block_read(disk, DISK_GIB - 1, 1, s), 0);
+        KCHECK(memcmp(s, "EFI PART", 8) != 0);              /* the backup too */
+    }
+    kfree(s);
+    keyboard_clean();
+    drop_disk(disk);
+    cred_set_current(before);
+}
+
+/* A protected partition (another system's: here an EFI system partition)
+ * needs its own name typed after the disk's, as `disk format` asks; the
+ * console's `format` once took only the partition's name. */
+KTEST(shell_format_asks_for_a_protected_partitions_own_name)
+{
+    struct cred before = cred_set_current(CRED_ROOT);
+    keyboard_clean();
+    struct block_device *disk = make_disk("ktdc8", DISK_GIB);
+    KCHECK(disk != NULL);
+    KCHECK_EQ(gpt_with_partition("ktdc8", 100 * MIB), 0);
+    struct disk_request r;
+    memset(&r, 0, sizeof r);
+    r.op = DISK_OP_SET;
+    r.number = 1;
+    r.flags = DISK_REQ_SET_TYPE;
+    static const uint8_t efi[16] = DISK_GUID_EFI_SYSTEM;
+    memcpy(r.type_guid, efi, 16);
+    strlcpy(r.disk, "ktdc8", sizeof r.disk);
+    struct disk_job job;
+    KCHECK_EQ(diskman_run(&r, &job), 0);
+    struct disk_layout *l = describe("ktdc8");
+    KCHECK(l != NULL && part_of(l, 1) != NULL && (part_of(l, 1)->flags & DPART_PROTECTED));
+    kfree(l);
+
+    /* The partition's name alone: not enough. */
+    type_line("ktdc8p1");
+    type_line("ktdc8p1");
+    cmd_format("ktdc8p1 KTNEW");
+    keyboard_clean();
+    l = describe("ktdc8");
+    const struct disk_part *p = l != NULL ? part_of(l, 1) : NULL;
+    KCHECK(p != NULL);
+    if (p != NULL)
+        KCHECK_STR_EQ(p->label, "KTDATA");
+    kfree(l);
+
+    /* The disk's name twice: not enough either - a protected partition
+     * asks for its own name too (diskman's rule, kept by `format`). */
+    type_line("ktdc8");
+    type_line("ktdc8");
+    cmd_format("ktdc8p1 KTNEW");
+    keyboard_clean();
+    l = describe("ktdc8");
+    p = l != NULL ? part_of(l, 1) : NULL;
+    KCHECK(p != NULL);
+    if (p != NULL)
+        KCHECK_STR_EQ(p->label, "KTDATA");
+    kfree(l);
+
+    /* The disk's name, then the partition's: formatted. */
+    type_line("ktdc8");
+    type_line("ktdc8p1");
+    cmd_format("ktdc8p1 KTNEW");
+    l = describe("ktdc8");
+    p = l != NULL ? part_of(l, 1) : NULL;
+    KCHECK(p != NULL);
+    if (p != NULL)
+        KCHECK_STR_EQ(p->label, "KTNEW");
+    kfree(l);
+    keyboard_clean();
+    drop_disk(disk);
+    cred_set_current(before);
+}
+
+/* Audit 13: the console's disk jobs are bound to the disk it asked about
+ * (diskman_start_on, the plug number seen with the description): a job
+ * for a disk that is another one by now - another plug under the same
+ * name, a swapped stick - changes nothing. */
+KTEST(shell_disk_jobs_are_bound_to_the_disk_that_was_asked_about)
+{
+    struct cred root = CRED_ROOT;
+    struct block_device *disk = make_disk("ktdc9", DISK_GIB);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    struct disk_request r;
+    memset(&r, 0, sizeof r);
+    r.op = DISK_OP_NEW_TABLE;
+    r.table = DISK_TABLE_GPT;
+    strlcpy(r.disk, "ktdc9", sizeof r.disk);
+    uint64_t id = 0;
+    char reply[160];
+    KCHECK_EQ(diskman_start_on(&r, &root, disk->plug + 1, &id, reply, sizeof reply), 0);
+    struct disk_job job;
+    KCHECK_EQ(diskman_wait(id, 60000, &job), 0);
+    KCHECK_EQ(job.result, -ESTALE);
+    KCHECK(strstr(job.message, "is another disk now") != NULL);
+    struct disk_layout *l = describe("ktdc9");
+    KCHECK(l != NULL && l->info.table == DISK_TABLE_NONE);  /* nothing written */
+    kfree(l);
+    KCHECK_EQ(diskman_start_on(&r, &root, disk->plug, &id, reply, sizeof reply), 0);
+    KCHECK_EQ(diskman_wait(id, 60000, &job), 0);
+    KCHECK_EQ(job.result, 0);
+    drop_disk(disk);
 }

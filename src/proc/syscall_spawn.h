@@ -29,11 +29,22 @@ struct spawn_env;
 /* `group`: the resource group to start it in (sched/rgroup.h), or NULL
  * for the caller's. */
 struct rgroup;
+/* `log` (may be NULL): a start to put in the security log, with the
+ * kernel's own copy of the program's path and every argument (what really
+ * ran, not the caller's memory read again) - PROCESS_SPAWN_AS's su and
+ * sudo (audit 13: a command run as another account left no record of
+ * what it was). Logged only when the program started. */
+struct spawn_log {
+    uint32_t    kind;           /* enum security_event_kind             */
+    uint32_t    uid;            /* who asked                            */
+    int64_t     pid;            /* the asking program                   */
+    const char *subject;        /* the account it runs as               */
+};
 int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
                              const struct spawn_std *std, const char *cwd,
                              const struct cred *cred, unsigned flags,
                              const struct spawn_env *env, struct rgroup *group,
-                             struct process **child);
+                             const struct spawn_log *log, struct process **child);
 
 /* The same, as agent `agent` (security/agents.c, AGENT_SPAWN): the
  * caller's own redirections, the account's environment. */

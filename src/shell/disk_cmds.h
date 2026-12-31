@@ -40,6 +40,13 @@
 #include <stdint.h>
 
 void cmd_disk(const char *args);
+/* The console's `format DEVICE [LABEL] [--ext4]` (files.c), through the
+ * disk manager like the Disks app (audit 13: it once wrote the disk
+ * itself, past the protected-partition question and the job rules): a
+ * partition is formatted as it is; a whole disk gets a new table with
+ * one partition over all of it. Every job is bound to the disk that was
+ * asked about (diskman_start_on). Asks for the names to be typed back. */
+void disk_format_device(const char *device, const char *label, bool ext4);
 
 /* The subcommands. */
 enum disk_subcommand {

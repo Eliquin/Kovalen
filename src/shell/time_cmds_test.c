@@ -4,6 +4,7 @@
  * person logged in (or root) locks their session.
  */
 #include "test/ktest.h"
+#include "lib/panic.h"
 #include "shell/time_cmds.h"
 #include "session/session.h"
 #include "session/secure.h"
@@ -13,6 +14,9 @@
 #include "lib/time.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/format.h"
+#include "security/security.h"
+#include "mm/kheap.h"
 
 KTEST(shell_date_set_reads_dates_and_times)
 {
@@ -84,4 +88,53 @@ KTEST(shell_lock_is_for_the_person_logged_in)
     KCHECK_EQ(session_lock_for(&other), -EPERM);                  /* not theirs */
     KCHECK(!session_locked());
     session_test_forget();
+}
+
+/* Audit 13: setting the clock or the zone is in the security log (it was
+ * only in the kernel log): who, and what it was set to. Set here to what
+ * it already is, so nothing else in the run moves. */
+KTEST(shell_date_and_timezone_set_are_in_the_security_log)
+{
+    struct cred saved = cred_set_current(CRED_ROOT);
+    struct clock_zone before;
+    clock_get_zone(&before);
+    uint64_t last = security_events_last();
+
+    int64_t now = 0;
+    bool known = time_now(&now);
+    if (known) {
+        struct date_time dt;
+        time_from_unix(now, &dt);
+        char line[48];
+        ksnprintf(line, sizeof line, "set %04d-%02u-%02u %02u:%02u:%02u", (int)dt.year, dt.month,
+                  dt.day, dt.hour, dt.minute, dt.second);
+        cmd_date(line);
+    }
+    char zone[48];
+    int32_t m = before.offset_minutes < 0 ? -before.offset_minutes : before.offset_minutes;
+    ksnprintf(zone, sizeof zone, "set %c%02d:%02d ktlogzone", before.offset_minutes < 0 ? '-' : '+',
+              (int)(m / 60), (int)(m % 60));
+    cmd_timezone(zone);
+
+    struct security_event *e = kcalloc(64, sizeof *e);
+    KASSERT(e != NULL);
+    size_t n = security_events_copy(e, 64, last);
+    bool clock = false, zone_set = false;
+    for (size_t i = 0; i < n; i++) {
+        if (e[i].kind != SECURITY_EVENT_ADMIN || e[i].uid != 0)
+            continue;
+        clock |= strncmp(e[i].detail, "the clock set to ", 17) == 0 &&
+                 strcmp(e[i].subject, "console") == 0;
+        zone_set |= strstr(e[i].detail, "the time zone set to UTC") != NULL &&
+                    strstr(e[i].detail, "(ktlogzone)") != NULL;
+    }
+    kfree(e);
+    KCHECK(clock || !known);
+    KCHECK(zone_set);
+    /* The zone back as it was. */
+    if (before.flags & CLOCK_ZONE_CHOSEN)
+        KCHECK_EQ(clock_set_zone(&before), 0);
+    else
+        clock_forget_zone();
+    cred_set_current(saved);
 }

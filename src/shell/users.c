@@ -27,9 +27,10 @@
  * PASSWORDS
  * `su NAME` asks for NAME's password, `sudo` for root's - unless the
  * shell already acts as root (root may become anyone). Passwords are
- * read without showing them and never kept in the history; a command
- * line that had one in it (`users create bob secret`) is taken out of
- * the history too.
+ * read without showing them and never kept in the history. None is
+ * taken on a command line (audit 13: `users create bob secret` echoed it
+ * to the serial port and left it in the line buffers); such a line is
+ * refused and taken out of the history.
  */
 #include "shell/users.h"
 #include "shell/common.h"
@@ -39,6 +40,7 @@
 #include "session/session.h"
 #include "session/homes.h"
 #include "lib/sha256.h"
+#include "security/security.h"
 #include "fs/vfs.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -125,6 +127,11 @@ static bool ask_password(const char *prompt, const char *name)
     char secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("%s", prompt);
     shell_read_secret(secret, sizeof secret);
+    if (secret[0] == '\0') {
+        /* Ctrl+C, too long or nothing typed: not a wrong try. */
+        kprintf("Cancelled.\n");
+        return false;
+    }
     int err = account_check_password(name, secret, NULL);
     secure_zero(secret, sizeof secret);
     if (err == -EAGAIN) {               /* another try came first */
@@ -229,6 +236,12 @@ void cmd_su(const char *args)
         if (!ask_password(prompt, a.name))
             return;
     }
+    struct cred before = cred_current();
+    char was[ACCOUNT_NAME_MAX];
+    account_user_name(before.uid, was, sizeof was);
+    /* In the security log (audit 13), as kosh's su is (PROCESS_SPAWN_AS). */
+    security_event(SECURITY_EVENT_ADMIN, before.uid, 0, a.name,
+                   "console: su from %.31s to %.31s", was, a.name);
     session->su_stack[session->su_depth++] = cred_set_current((struct cred){ a.uid, a.gid, 0 });
     kprintf("You are %s now; 'exit' goes back.\n", a.name);
 }
@@ -248,6 +261,31 @@ void cmd_exit(const char *args)
 }
 
 /* ---------------------------------------------------------------- sudo -- */
+
+/* The command run as root, in the security log (audit 13): its words,
+ * each argument in the log's parts, as PROCESS_SPAWN_AS logs kosh's sudo.
+ * No password is ever on a console command line (`users create` asks). */
+static void log_sudo(const char *line)
+{
+    char copy[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    strlcpy(copy, line, sizeof copy);
+    int count = shell_split(copy, words, MAX_WORDS);
+    struct cred me = cred_current();
+    char who[ACCOUNT_NAME_MAX];
+    account_user_name(me.uid, who, sizeof who);
+    if (count <= 0) {
+        /* Not splittable (too many words, a missing "): the line itself,
+         * cut to what one event holds. */
+        security_event(SECURITY_EVENT_ADMIN, me.uid, 0, who, "console: sudo %.200s", line);
+    } else {
+        char header[64];
+        ksnprintf(header, sizeof header, "console: sudo by %.31s, %d word(s)", who, count);
+        security_log_command(SECURITY_EVENT_ADMIN, me.uid, 0, who, header, "sudo", NULL,
+                             words[0], count > 1 ? words + 1 : NULL, (size_t)(count - 1));
+    }
+    secure_zero(copy, sizeof copy);
+}
 
 void cmd_sudo(const char *args)
 {
@@ -278,9 +316,11 @@ void cmd_sudo(const char *args)
         return;
     char line[SHELL_LINE_MAX];
     strlcpy(line, args, sizeof line);
+    log_sudo(line);
     struct cred old = cred_set_current(CRED_ROOT);
     shell_execute(line);
     cred_set_current(old);
+    secure_zero(line, sizeof line);
 }
 
 /* -------------------------------------------------------------- logout -- */
@@ -358,7 +398,7 @@ static void users_list(void)
                                            "shutdown");
 }
 
-static void users_create(const char *name, const char *given)
+static void users_create(const char *name)
 {
     if (!account_name_valid(name)) {
         kprintf("users: '%s' can't be a name: 1-31 of a-z 0-9 _ -, starting with a letter,\n"
@@ -371,9 +411,7 @@ static void users_create(const char *name, const char *given)
         return;
     }
     char secret[ACCOUNT_PASSWORD_MAX + 1];
-    if (given != NULL) {
-        strlcpy(secret, given, sizeof secret);
-    } else if (!ask_new_password(secret, sizeof secret)) {
+    if (!ask_new_password(secret, sizeof secret)) {
         secure_zero(secret, sizeof secret);
         return;
     }
@@ -449,11 +487,20 @@ void cmd_users(const char *args)
         users_list();
         return;
     }
-    if (strcmp(words[0], "create") == 0 && (count == 2 || count == 3)) {
-        if (count == 3)
-            forget_command_line();
+    if (strcmp(words[0], "create") == 0 && count == 3) {
+        /* Audit 13: a password on the command line went to the serial
+         * port (the echo), stayed in the line buffers and was easy to
+         * see over a shoulder. It is asked for, as /bin/users does. */
+        forget_command_line();
+        secure_zero(line, sizeof line);
+        kprintf("users: the password is not given on the command line; type "
+                "'users create %s' and it is asked for (this line is out of the history)\n",
+                words[1]);
+        return;
+    }
+    if (strcmp(words[0], "create") == 0 && count == 2) {
         accounts_reload();
-        users_create(words[1], count == 3 ? words[2] : NULL);
+        users_create(words[1]);
         return;
     }
     if (strcmp(words[0], "delete") == 0 && (count == 2 || count == 3) &&
@@ -463,8 +510,8 @@ void cmd_users(const char *args)
         return;
     }
     kprintf("Usage: users [list]                     the accounts\n"
-            "       users create NAME [PASSWORD]     a new account and its home, /home/NAME\n"
-            "                                        (without PASSWORD it is asked for)\n"
+            "       users create NAME                a new account and its home, /home/NAME\n"
+            "                                        (its password is asked for)\n"
             "       users delete NAME [--delete-home]  without --delete-home, root keeps\n"
             "                                        the files, as /home/NAME.old\n");
 }

@@ -146,6 +146,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
                     build/user/lib/blake2b.o build/user/lib/program_note.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
+                    build/user/lib/safe_name.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
@@ -391,13 +392,36 @@ build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHE
 	@ld $(LDFLAGS) $(OBJECTS) -o $@
 
 # The RELEASE kernel (src/boot/boot_policy.h): the same objects, except
-# that boot_policy_built.c is compiled with KOVALEN_RELEASE=1 - critical
-# boot files that fail their check then stop the boot at the rescue
-# console. Only `make release` builds it.
+#   - boot_policy_built.c is compiled with KOVALEN_RELEASE=1 - critical
+#     boot files that fail their check then stop the boot at the rescue
+#     console;
+#   - no test code (audit 13, security finding 11): the kernel tests
+#     (*_test.c), the benchmarks (*_bench.c) and the test harness (src/test:
+#     the runner, the power-cut disk that writes around the write gates,
+#     the app installer for tests) are left out of the link, and
+#     src/boot/release_without_tests.c stands in for the runner's few entry
+#     points the rest of the kernel calls (never running: the release
+#     kernel refuses `selftest`);
+#   - the files in RELEASE_VARIANT_SOURCES are compiled again with
+#     KOVALEN_RELEASE=1: the kernel shell without `crash` (a panic on
+#     purpose) and without `battery simulate` (the test SSDT's battery).
+# Only `make release` builds it.
 RELEASE_POLICY_OBJECT := build/obj-release/boot/boot_policy_built.o
-# In the same place in the link, so the two kernels differ only in that
-# object's data: the policy and the list's hash.
-RELEASE_OBJECTS := $(patsubst build/obj/boot/boot_policy_built.o,$(RELEASE_POLICY_OBJECT),$(OBJECTS))
+RELEASE_VARIANT_SOURCES := src/shell/shell.c src/shell/battery_cmds.c \
+                           src/boot/release_without_tests.c
+RELEASE_TEST_OBJECTS := $(filter build/obj/test/% %_test.o %_bench.o,$(OBJECTS))
+RELEASE_VARIANT_OBJECTS := build/obj/boot/boot_policy_built.o \
+                           $(patsubst src/%.c,build/obj/%.o,$(RELEASE_VARIANT_SOURCES))
+# In the same places in the link as the development kernel's objects.
+RELEASE_OBJECTS := $(foreach o,$(filter-out $(RELEASE_TEST_OBJECTS),$(OBJECTS)),\
+                     $(if $(filter $(o),$(RELEASE_VARIANT_OBJECTS)),\
+                          $(patsubst build/obj/%,build/obj-release/%,$(o)),$(o)))
+RELEASE_OBJECT_LIST := $(call object_list,build/lists/release-kernel,$(RELEASE_OBJECTS))
+
+build/obj-release/%.o: src/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (release)"
+	@gcc $(CFLAGS) -DKOVALEN_RELEASE=1 -c $< -o $@
 
 # It also carries the hash of its list of hashes, without the kernel's own
 # line (build/release/files.b2, below): a list rewritten on the stick is
@@ -412,14 +436,17 @@ $(RELEASE_POLICY_OBJECT): src/boot/boot_policy_built.c src/boot/boot_policy.h GN
 
 # Checked, not assumed: the release kernel must hold the release object's
 # list hash (if the patsubst above ever stopped matching, it wouldn't).
-build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED) \
-                          $(APP_INTERFACE_RELEASE)
+# And it must hold no test code: no kernel test in its list, no symbol of
+# the harness or of a test file (tools/check_release_kernel.sh).
+build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(RELEASE_OBJECT_LIST) $(APP_INTERFACE_CHECKED) \
+                          $(APP_INTERFACE_RELEASE) tools/check_release_kernel.sh
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@ (release)"
 	@ld $(LDFLAGS) $(RELEASE_OBJECTS) -o $@.new
 	@grep -qF "$$(b2sum < build/release/files.b2 | cut -d' ' -f1)" $@.new || \
 	    { echo "error: $@ is not a release kernel (no release policy object)"; \
 	      rm -f $@.new; exit 1; }
+	@sh tools/check_release_kernel.sh $@.new || { rm -f $@.new; exit 1; }
 	@mv -f $@.new $@
 
 # --- step 4: user programs -------------------------------------------------
@@ -1072,7 +1099,7 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
                     src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c \
-                    user/lib/json_text.c
+                    src/lib/safe_name.c user/lib/json_text.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@

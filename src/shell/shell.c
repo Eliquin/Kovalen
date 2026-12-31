@@ -20,6 +20,7 @@
 #include "boot/build_info.h"
 #include "drivers/screen.h"
 #include "lib/string.h"
+#include "lib/sha256.h"                 /* secure_zero */
 #include "drivers/timer.h"
 #include "arch/x86_64/io.h"
 #include "arch/x86_64/cpu.h"
@@ -87,15 +88,21 @@ static void cmd_uptime(const char *args)
 static void cmd_ps(const char *args)
 {
     (void)args;
-    enum { MAX_SHOWN = 64 };
-    struct thread_info *list = kmalloc(MAX_SHOWN * sizeof *list);
+    /* Every thread and every program (audit 13: a fixed 64 once hid the
+     * rest - the very one looked for, in a rescue). Room for the threads
+     * there are now and a few more; a bound, so a runaway count can't
+     * make the console ask for unbounded memory ("... and N more" then). */
+    enum { THREADS_SHOWN_MAX = 4096 };
+    struct sched_stats stats;
+    sched_get_stats(&stats);
+    size_t room = stats.threads + 32 < THREADS_SHOWN_MAX ? stats.threads + 32
+                                                         : THREADS_SHOWN_MAX;
+    struct thread_info *list = kmalloc(room * sizeof *list);
     if (list == NULL) {
         kprintf("ps: out of memory\n");
         return;
     }
-    size_t count = thread_snapshot(list, MAX_SHOWN);
-
-    struct sched_stats stats;
+    size_t count = thread_snapshot(list, room);
     sched_get_stats(&stats);
 
     kprintf("  ID  %-20s %-8s %3s %10s  %s\n", "NAME", "STATE", "ON", "CPU (ms)", "STACK USED");
@@ -118,10 +125,12 @@ static void cmd_ps(const char *args)
     kfree(list);
 
     /* And the user programs. */
-    struct process_info *procs = kmalloc(MAX_SHOWN * sizeof *procs);
-    if (procs == NULL)
+    struct process_info *procs = kmalloc(PROCESS_MAX_TOTAL * sizeof *procs);
+    if (procs == NULL) {
+        kprintf("ps: out of memory to list the programs\n");
         return;
-    count = process_snapshot(procs, MAX_SHOWN);
+    }
+    count = process_snapshot(procs, PROCESS_MAX_TOTAL);     /* all there can be */
     int64_t init_pid = 0;
     struct process *init = process_init_get();
     if (init != NULL) {
@@ -216,11 +225,14 @@ static void cmd_mem(const char *args)
     }
     mem_stats_print(kprintf, "", true);
 
-    enum { PROCESSES_SHOWN = 64 };
-    struct process_info *procs = kmalloc(PROCESSES_SHOWN * sizeof *procs);
-    if (procs == NULL)
+    /* Every program there can be (audit 13: 64 once, and "64 running"
+     * printed when there were more). */
+    struct process_info *procs = kmalloc(PROCESS_MAX_TOTAL * sizeof *procs);
+    if (procs == NULL) {
+        kprintf("mem: out of memory to list the programs\n");
         return;
-    size_t count = process_snapshot(procs, PROCESSES_SHOWN);
+    }
+    size_t count = process_snapshot(procs, PROCESS_MAX_TOTAL);
     uint64_t total_pages = 0;
     for (size_t i = 0; i < count; i++)
         total_pages += procs[i].memory_pages;
@@ -240,7 +252,7 @@ static void cmd_info(const char *args)
     cpu_info_feature_names(features, sizeof features);
     const char *hypervisor = cpu_hypervisor_name();
 
-    kprintf("Kovalen %s - a small x86_64 learning kernel\n", KOVALEN_VERSION);
+    kprintf("Kovalen %s - an x86-64 operating system\n", KOVALEN_VERSION);
     kprintf("Built:    %s%s%s\n", kovalen_build_date, kovalen_build_commit[0] ? ", commit " : "",
             kovalen_build_commit);
     kprintf("CPU:      %s\n", cpu->brand[0] ? cpu->brand : cpu->vendor);
@@ -324,13 +336,29 @@ static void cmd_sleep(const char *args)
     }
     if (*args == '\0')
         seconds = 3;
-    kprintf("Sleeping for %lu second(s)...\n", seconds);
-    thread_sleep_ms(seconds * 1000);
+    kprintf("Sleeping for %lu second(s)... (Ctrl+C wakes it)\n", seconds);
+    /* In 100 ms steps, watching Ctrl+C (audit 13: `sleep 86400` once held
+     * the console for a day). */
+    uint64_t mark = shell_break_mark();
+    uint64_t deadline = timer_deadline_ms(seconds * 1000);
+    while (timer_ticks() < deadline) {
+        if (shell_break_pressed(mark)) {
+            kprintf("Woken by Ctrl+C.\n");
+            return;
+        }
+        uint64_t left = timer_ticks_to_ms(deadline - timer_ticks());
+        thread_sleep_ms(left < 100 ? (left > 0 ? left : 1) : 100);
+    }
     kprintf("Awake!\n");
 }
 
+#ifndef KOVALEN_RELEASE
 /*
- * Deliberately crash, to see the crash reporting in action. Each kind
+ * Deliberately crash, to see the crash reporting in action. Only in the
+ * development kernel: a release kernel has no `crash` (audit 13, security
+ * finding 11 - a panic on purpose, without the save of a shutdown, is not
+ * a command for a machine in use; the kernel tests reach the crash paths
+ * directly). Each kind
  * exercises a different part of the error handling:
  *   divide    - a simple CPU exception (divide by zero)
  *   pagefault - reading memory that isn't mapped
@@ -417,6 +445,7 @@ static void cmd_crash(const char *args)
                 "Each stops the kernel with an error report.\n");
     }
 }
+#endif /* !KOVALEN_RELEASE */
 
 /*
  * HOW TO ADD A COMMAND
@@ -696,9 +725,11 @@ static const struct command commands[] = {
       "save everything and restart the computer", NULL },
     { "shutdown", cmd_shutdown, CAT_POWER,    0,
       "save everything and switch the computer off", NULL },
-    /* CAT_DEBUG */
+#ifndef KOVALEN_RELEASE
+    /* CAT_DEBUG: the development kernel's only (see cmd_crash). */
     { "crash",    cmd_crash,    CAT_DEBUG,    ROOT,
       "crash on purpose: divide|pagefault|stack|overflow|mutex|assert", NULL },
+#endif
 };
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
@@ -975,6 +1006,9 @@ static void shell_loop(struct shell_session *session)
         shell_color(SHELL_GRAY);
         if (!session->ended)
             shell_execute(line);
+        /* The line is not left on the stack for the next one to find
+         * (audit 13): a command may have had a secret in it. */
+        secure_zero(line, sizeof line);
         if (session_logout_requested())
             session->ended = true;
     }

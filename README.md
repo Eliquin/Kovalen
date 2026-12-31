@@ -605,9 +605,9 @@ laptop.
   Every change, profile change and refusal is in the security log
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
-  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm`, `mkdir`, `rmdir`, `df`,
+  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv` (both save safely: the destination is replaced whole or not at all), `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm` (`rm -r` refuses `/` and a tree holding a mounted volume), `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `acpi`, `mount`, `umount`, `format`, `fsck`, `keymap`,
-  `input`, `log`, `crash`, `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
+  `input`, `log`, `crash` (development kernels only), `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
   (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd`, `wifi` and `firewall` for the network
@@ -1388,8 +1388,8 @@ accounts live in memory, so that is every boot.) Root makes the others:
 
 ```
 users                         the accounts
-users create alice            a new account; asks for its password twice
-users create alice s3cret     ...or with the password on the line (not kept in the history)
+users create alice            a new account; asks for its password twice (never on
+                              the line: a password there was shown and kept in memory)
 users delete alice            the account; its home is kept as alice.old
 users delete alice --delete-home    ...or deleted with it
 passwd                        change your own password (root: passwd alice)
@@ -1431,6 +1431,11 @@ and `passwd` alike, and a try that comes too early is not even looked at
 (the login screen shows "Try again in 8 s" and counts down). An unknown
 name waits and takes as long as a wrong password, and the screen answers
 both alike, so neither tells a guesser anything. Every wrong password is in the security log.
+So is every `su` and `sudo` at the console (who, to whom, and the command
+`sudo` ran, word for word), every program started as another account (`su`
+and `sudo` in a terminal: the program and its arguments), `kill` of another
+account's program, `date set` and `timezone`, setting up encrypted homes, and
+every disk job that writes (`disk`, `format`), as `admin` events.
 Early in a boot on a computer whose random generator is not ready yet, a
 login or a new password can be answered "Not yet": nothing was checked or
 changed; move the mouse and type a little, then try again. An account
@@ -1849,7 +1854,8 @@ files sharing space, damaged entries); `sudo fsck usb0 repair` unmounts
 it, frees lost space, cuts a damaged file down to its readable part
 (and says which), fixes checksums, clears the "dirty" mark and mounts it
 again writable. It refuses what it doesn't fully understand (changing
-nothing), and never repairs the NVMe.
+nothing), and never repairs a volume on the NVMe (FAT32 and exFAT alike,
+partitions and encrypted volumes included).
 `sudo selftest` runs each app's own self-test (all, or the ones named:
 `selftest notepad paint`) and ends with a line each: passed or FAILED.
 `sudo memtest` writes patterns into the RAM that is free and reads them
@@ -1881,7 +1887,11 @@ Kovalen:
 disks                  shows the disk, e.g. "sata0  1.0 GiB  VMware Virtual SATA Hard Drive"
 sudo format sata0 MYDISK   erases it (you type "sata0" again to confirm), makes
                            one FAT32 partition and mounts it at /disk
-                           (sudo: only root may erase a disk)
+                           (sudo: only root may erase a disk); through the
+                           disk manager, as `disk` does: its rules for
+                           protected partitions, one job per disk, the
+                           security log, and a stick swapped meanwhile is
+                           never the one erased
 ```
 
 From then on it is mounted at `/disk` at every boot. Try:
@@ -2254,7 +2264,9 @@ addr2line -f -e build/kernel.elf 0xffffffff80003220
 ```
 
 Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow`, `crash smash` (the stack canary), `crash mutex` or `crash assert` in
-the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
+the console shell of a development kernel to see each kind of report (a
+release kernel has no `crash`, and none of the kernel tests' hooks:
+`tools/check_release_kernel.sh` checks the release build). Use the same `build/kernel.elf` the ISO
 was built from, or the addresses won't match.
 
 A crash in a **user program** is different: the kernel prints a short

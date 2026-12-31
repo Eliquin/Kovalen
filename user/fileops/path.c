@@ -137,6 +137,33 @@ bool path_is_top_level(const char *path)
     return path[0] == '/' && path[1] != '\0' && strchr(path + 1, '/') == NULL;
 }
 
+int path_holds_mount(const char *path, char *found)
+{
+    long count = volume_mounts(NULL, 0);
+    if (count < 0)
+        return (int)count;
+    /* A few spare places: a mount may come between the two calls. */
+    size_t room = (size_t)count + 4;
+    struct volume_mount *m = calloc(room, sizeof *m);
+    if (m == NULL)
+        return -ENOMEM;
+    long n = volume_mounts(m, room);
+    /* More than it could list (the kernel's cap, or many new ones): some
+     * were not seen - "none" can't be said. */
+    int result = n < 0 ? (int)n : (size_t)n > room ? -ERANGE : 0;
+    size_t length = strlen(path);
+    for (long i = 0; result == 0 && i < n && (size_t)i < room; i++) {
+        const char *where = m[i].path;
+        if (strncmp(where, path, length) == 0 &&
+            (where[length] == '\0' || where[length] == '/' || (length == 1 && path[0] == '/'))) {
+            strlcpy(found, where, FILE_PATH_MAX);
+            result = 1;
+        }
+    }
+    free(m);
+    return result;
+}
+
 /* ------------------------------------------------------------ names -- */
 
 const char *name_extension(const char *name)

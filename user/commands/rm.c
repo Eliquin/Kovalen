@@ -7,7 +7,8 @@
  *     -f   no failure for a PATH that isn't there
  *
  * A link is deleted itself, never what it points to: rm -r never reaches
- * outside the tree. A part that can't go is said with its reason, and
+ * outside the tree, and refuses a tree with another volume mounted inside
+ * it (audit 13: unmount that first). A part that can't go is said with its reason, and
  * the rest still goes; the summary says how much went. --preview counts
  * what would go and deletes nothing.
  */
@@ -103,6 +104,22 @@ static void remove_path(const char *typed)
     if (info.type == FILE_TYPE_DIR && (path_is_root(path) || path_is_top_level(path))) {
         command_error(&c, -EBUSY, "%s is a volume (or the root): it can't be deleted", path);
         return;
+    }
+    if (info.type == FILE_TYPE_DIR) {
+        /* Audit 13: never into another volume mounted inside the tree (a
+         * stick at /home/root/stick): refused before anything goes. */
+        char mounted[FILE_PATH_MAX];
+        int held = path_holds_mount(path, mounted);
+        if (held < 0) {
+            command_error(&c, held, "can't tell what is mounted inside %s (%s); nothing was "
+                          "deleted", path, error_name(held));
+            return;
+        }
+        if (held > 0) {
+            command_error(&c, -EBUSY, "%s holds a mounted volume (%s): unmount it first "
+                          "('umount %s'); nothing was deleted", path, mounted, mounted);
+            return;
+        }
     }
     if (c.preview) {
         struct tree_count count = { 0, 0, 0 };

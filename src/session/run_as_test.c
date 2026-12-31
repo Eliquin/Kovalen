@@ -428,3 +428,32 @@ KTEST(run_as_log_lines_show_no_control_characters)
     KCHECK(seen);
     kfree(e);
 }
+
+/* Audit 13: a program started as another account (su, sudo) is recorded
+ * with what it was started with - the path and every argument, from the
+ * kernel's own copy - not only "started PROGRAM". */
+KTEST(run_as_logs_the_program_and_its_arguments)
+{
+    uint32_t uid = 0;
+    KCHECK(other_account(&uid));
+    uint64_t before = security_events_last();
+    KCHECK_EQ(RUN(&ktuser, true, "as", OTHER, OTHER_PASSWORD, "runastest", "whoami", OTHER), 0);
+    struct security_event *e = kcalloc(32, sizeof *e);
+    KASSERT(e != NULL);
+    size_t n = security_events_copy(e, 32, before);
+    bool header = false, program = false, first = false, second = false;
+    for (size_t i = 0; i < n; i++) {
+        if (e[i].kind != SECURITY_EVENT_RUN_AS || strcmp(e[i].subject, OTHER) != 0)
+            continue;
+        header = header || (strstr(e[i].detail, "started as " OTHER " (process ") != NULL &&
+                            strstr(e[i].detail, "2 argument(s)") != NULL);
+        program = program || strcmp(e[i].detail, "run as program: /bin/runastest") == 0;
+        first = first || strcmp(e[i].detail, "run as argument 1: whoami") == 0;
+        second = second || strcmp(e[i].detail, "run as argument 2: " OTHER) == 0;
+    }
+    KCHECK(header);
+    KCHECK(program);
+    KCHECK(first);
+    KCHECK(second);
+    kfree(e);
+}

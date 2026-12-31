@@ -144,9 +144,17 @@ void fsck_test_after_unmount(void (*hook)(const char *name))
  * the boot stick's own partitions, a failing disk) never. */
 static const char *refusal_of(struct block_device *dev, char *reason, size_t size)
 {
+    return fsck_refusal(dev, reason, size);
+}
+
+const char *fsck_refusal(struct block_device *dev, char *reason, size_t size)
+{
     if (dev == NULL)
         return "no such device";
-    if ((dev->parent ? dev->parent : dev)->bus == BLOCK_BUS_NVME)
+    /* The disk itself, through any stacking (audit 13: an encrypted
+     * volume has no parent; its `below` leads to the disk). */
+    struct block_device *disk = block_physical_disk(dev);
+    if (disk != NULL && disk->bus == BLOCK_BUS_NVME)
         return "it is on the NVMe SSD, which Kovalen never repairs (Windows' disk: use "
                "chkdsk there)";
     if (dev->read_only) {

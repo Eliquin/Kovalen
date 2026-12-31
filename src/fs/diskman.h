@@ -54,6 +54,14 @@ int    diskman_describe(const char *disk, struct disk_layout *out);
  */
 int    diskman_start(const struct disk_request *req, const struct cred *who, uint64_t *id,
                      char *reply, size_t reply_size);
+/* The same, for that very disk only: `plug` is its block_device's plug
+ * number when the person was asked (0: any disk of that name). A disk
+ * that has the name by the time the job runs but another plug - the
+ * stick was swapped - fails the job, -ESTALE, nothing written (audit 13:
+ * the console's questions are by device name). Kernel callers only: the
+ * request a program sends has no plug. */
+int    diskman_start_on(const struct disk_request *req, const struct cred *who,
+                        uint64_t plug, uint64_t *id, char *reply, size_t reply_size);
 /* A job's state (the last 16 jobs are remembered). -ENOENT. */
 int    diskman_job(uint64_t id, struct disk_job *out);
 /* Stop a job that can be stopped safely (a check without repair).

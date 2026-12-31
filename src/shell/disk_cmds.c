@@ -21,6 +21,7 @@
 #include "shell/disk_cmds.h"
 #include "shell/common.h"
 #include "fs/diskman.h"
+#include "block/block.h"
 #include "abi/disk.h"
 #include "proc/cred.h"
 #include "sched/thread.h"
@@ -304,22 +305,55 @@ static void part_words(const struct disk_part *p, char *out, size_t size)
 
 /* ------------------------------------------------------ the description -- */
 
+/*
+ * A description, and which disk it describes: the device's plug number
+ * (block.h; new at every block_register). The job is bound to it
+ * (diskman_start_on), so a stick unplugged while the question is on the
+ * screen and another put in under the same name is never written (audit
+ * 13). `l` is first: a struct disk_layout * of one is this struct's.
+ */
+struct seen_layout {
+    struct disk_layout l;
+    uint64_t           plug;
+};
+
+static uint64_t plug_of(const char *disk)
+{
+    struct block_device *dev = block_get(disk);
+    uint64_t plug = dev != NULL ? dev->plug : 0;
+    block_put(dev);
+    return plug;
+}
+
 /* The disk as the disk manager describes it right now (a fresh look),
  * or NULL with the reason said. kfree() it. */
 static struct disk_layout *layout_of(const char *disk)
 {
-    struct disk_layout *l = kmalloc(sizeof *l);
-    if (l == NULL) {
+    struct seen_layout *seen = kmalloc(sizeof *seen);
+    if (seen == NULL) {
         kprintf("disk: out of memory\n");
         return NULL;
     }
     diskman_settle(SETTLE_MS);
-    if (diskman_layout(disk, l) < 0) {
+    /* The plug before and after: the same, or it changed while we looked. */
+    seen->plug = plug_of(disk);
+    if (diskman_layout(disk, &seen->l) < 0 || seen->plug == 0) {
         kprintf("disk: there is no disk '%s' ('disk list' shows them)\n", disk);
-        kfree(l);
+        kfree(seen);
         return NULL;
     }
-    return l;
+    if (plug_of(disk) != seen->plug) {
+        kprintf("disk: %s was unplugged and plugged in while it was looked at; try again\n",
+                disk);
+        kfree(seen);
+        return NULL;
+    }
+    return &seen->l;
+}
+
+static uint64_t plug_seen(const struct disk_layout *l)
+{
+    return ((const struct seen_layout *)l)->plug;
 }
 
 /* A partition by its device name ("usb0p2"), or a whole-disk volume by
@@ -503,8 +537,9 @@ int disk_cancel_job(uint64_t id)
 
 /* Follow job `id` to its end, a line whenever its phase changes or it
  * gets 20% further. Ctrl+C asks it to stop; one that can't be stopped
- * now is left running in the background. */
-static void follow(uint64_t id)
+ * now is left running in the background, and so is one still stopping
+ * at a second Ctrl+C. */
+static int follow(uint64_t id)
 {
     uint64_t mark = shell_break_mark();
     bool stopping = false;
@@ -514,7 +549,7 @@ static void follow(uint64_t id)
     for (;;) {
         if (diskman_job(id, &job) < 0) {
             kprintf("disk: job %lu is no longer known.\n", id);
-            return;
+            return -ENOENT;
         }
         if (job.state >= DISK_JOB_DONE)
             break;
@@ -524,13 +559,20 @@ static void follow(uint64_t id)
             strlcpy(phase, job.phase, sizeof phase);
             shown = job.progress;
         }
+        if (stopping && shell_break_pressed(mark)) {
+            /* Ctrl+C again while it stops (audit 13: a job slow to stop
+             * held the console): leave it, it ends by itself. */
+            kprintf("Job %lu goes on stopping in the background: 'disk jobs' shows it.\n", id);
+            return -EINPROGRESS;
+        }
         if (!stopping && shell_break_pressed(mark)) {
             int err = disk_cancel_job(id);
             if (err == -EBUSY) {
                 kprintf("It goes on in the background: 'disk jobs' shows how far it is.\n");
-                return;
+                return -EINPROGRESS;
             }
             stopping = true;
+            mark = shell_break_mark();
         }
         thread_sleep_ms(POLL_MS);
     }
@@ -540,22 +582,25 @@ static void follow(uint64_t id)
         kprintf("Stopped: %s\n", job.message);
     else
         kprintf("disk: %s\n", job.message[0] ? job.message : error_name(job.result));
+    return job.state == DISK_JOB_DONE ? 0 : job.state == DISK_JOB_CANCELLED ? -EINTR
+         : job.result < 0 ? job.result : -EIO;
 }
 
-/* Hand the job to the disk manager as this shell's account and follow it. */
-static void start(struct disk_request *r)
+/* Hand the job to the disk manager as this shell's account, for the disk
+ * `l` described (its plug), and follow it. */
+static int start(struct disk_request *r, const struct disk_layout *l)
 {
     struct cred me = cred_current();
     uint64_t id = 0;
     char reply[sizeof r->reply];
-    int err = diskman_start(r, &me, &id, reply, sizeof reply);
+    int err = diskman_start_on(r, &me, plug_seen(l), &id, reply, sizeof reply);
     if (err < 0) {
         kprintf("disk: %s\n", reply[0] ? reply : error_name(err));
-        return;
+        return err;
     }
     if (id > newest_job)
         newest_job = id;
-    follow(id);
+    return follow(id);
 }
 
 /* -------------------------------------------------------- looking -- */
@@ -693,6 +738,8 @@ static void show_jobs(void)
 
 /* ------------------------------------------------------- the changes -- */
 
+static void say_what_is_lost(const struct disk_layout *l);
+
 static void do_new_table(const char *name, const char *kind)
 {
     uint32_t table = same_word(kind, "gpt") ? DISK_TABLE_GPT
@@ -706,6 +753,18 @@ static void do_new_table(const char *name, const char *kind)
         kfree(l);
         return;
     }
+    say_what_is_lost(l);
+    struct disk_request r = request_for(DISK_OP_NEW_TABLE, l, NULL);
+    r.table = table;
+    unmount_first(l, NULL, &r);
+    if (confirmed(l, NULL, &r))
+        start(&r, l);
+    kfree(l);
+}
+
+/* What a new table on `l`'s disk erases, said. */
+static void say_what_is_lost(const struct disk_layout *l)
+{
     const struct disk_info *d = &l->info;
     char size[24];
     size_words(d->sectors * DISK_SECTOR, size, sizeof size);
@@ -729,12 +788,6 @@ static void do_new_table(const char *name, const char *kind)
             kprintf("  lost: %s%s%s\n", what, l->parts[i].flags & DPART_PROTECTED ? ", " : "",
                     l->parts[i].flags & DPART_PROTECTED ? l->parts[i].why_protected : "");
     }
-    struct disk_request r = request_for(DISK_OP_NEW_TABLE, l, NULL);
-    r.table = table;
-    unmount_first(l, NULL, &r);
-    if (confirmed(l, NULL, &r))
-        start(&r);
-    kfree(l);
 }
 
 static void do_create(const char *name, const char *size_word, const char *kind,
@@ -810,7 +863,7 @@ static void do_create(const char *name, const char *size_word, const char *kind,
                     format ? r.label : "", format ? "\"" : "");
             unmount_first(l, NULL, &r);
             if (confirmed(l, NULL, &r))
-                start(&r);
+                start(&r, l);
         }
     }
     kfree(l);
@@ -836,7 +889,7 @@ static void do_delete(const char *word)
     struct disk_request r = request_for(DISK_OP_DELETE, l, p);
     unmount_first(l, NULL, &r);
     if (confirmed(l, p, &r))
-        start(&r);
+        start(&r, l);
     kfree(l);
 }
 
@@ -863,7 +916,7 @@ static void do_format(const char *word, const char *label)
             what, r.label);
     unmount_first(l, p, &r);
     if (confirmed(l, p, &r))
-        start(&r);
+        start(&r, l);
     kfree(l);
 }
 
@@ -899,7 +952,7 @@ static void do_merge(const char *first, const char *second)
         r.number2 = b->number;
         unmount_first(l, NULL, &r);
         if (confirmed(l, (b->flags & DPART_PROTECTED) ? b : a, &r))
-            start(&r);
+            start(&r, l);
     }
     kfree(l);
     kfree(l2);
@@ -932,7 +985,7 @@ static void do_resize(const char *word, const char *size_word)
     r.sectors = sectors;
     unmount_first(l, NULL, &r);
     if (protected_ok(p, &r))
-        start(&r);
+        start(&r, l);
     kfree(l);
 }
 
@@ -967,7 +1020,7 @@ static void do_grow(const char *word)
         r.sectors = p->sectors;
         unmount_first(l, NULL, &r);
         if (protected_ok(p, &r))
-            start(&r);
+            start(&r, l);
     }
     kfree(l);
 }
@@ -1009,7 +1062,7 @@ static void do_set(enum disk_subcommand sub, const char *word, const char *value
          * needs its own volume unmounted. */
         unmount_first(l, sub == DISK_SUB_LABEL ? p : NULL, &r);
         if (sub != DISK_SUB_TYPE || protected_ok(p, &r))
-            start(&r);
+            start(&r, l);
     }
     kfree(l);
 }
@@ -1032,7 +1085,7 @@ static void do_check(const char *word, bool repair)
             return;
         }
     }
-    start(&r);
+    start(&r, l);
     kfree(l);
 }
 
@@ -1059,7 +1112,7 @@ static void do_repair_table(const char *name)
     struct disk_request r = request_for(DISK_OP_REPAIR_TABLE, l, NULL);
     unmount_first(l, NULL, &r);
     if (confirmed(l, NULL, &r))
-        start(&r);
+        start(&r, l);
     kfree(l);
 }
 
@@ -1095,8 +1148,121 @@ static void do_unwritten(const char *name, bool retry)
     } else {
         kprintf("Writing %s of unwritten data to %s again.\n", kept, d->name);
     }
+    start(&r, l);
     kfree(l);
-    start(&r);
+}
+
+/* ------------------------------------------------------------ format -- */
+
+/* The new partition `format DISK` made: number 1, as the job's layout
+ * shows it (NULL with the reason said). */
+static const struct disk_part *first_part(const struct disk_layout *l)
+{
+    for (uint32_t i = 0; i < l->info.partition_count && i < DISK_PART_MAX; i++)
+        if (l->parts[i].number == 1)
+            return &l->parts[i];
+    kprintf("format: the new partition of %s didn't appear\n", l->info.name);
+    return NULL;
+}
+
+void disk_format_device(const char *word, const char *label, bool ext4)
+{
+    const char *fs = ext4 ? "ext4" : "FAT32";
+    if (label == NULL)
+        label = "KOVALEN";
+    struct disk_request r;
+    if (strlen(label) >= sizeof r.label) {
+        kprintf("format: a label has at most %u characters\n", (unsigned)sizeof r.label - 1);
+        return;
+    }
+    char disk[DISK_NAME_MAX];
+    uint32_t number = 0;
+    if (disk_split_part(word, disk, sizeof disk, &number)) {
+        /* A partition: formatted as it is (`disk format`, with ext4). */
+        struct disk_layout *l;
+        const struct disk_part *p = find_part(word, &l);
+        if (p == NULL || !writable(l)) {
+            kfree(l);
+            return;
+        }
+        r = request_for(DISK_OP_FORMAT, l, p);
+        strlcpy(r.label, label, sizeof r.label);
+        r.flags |= DISK_REQ_MOUNT | (ext4 ? DISK_REQ_EXT4 : 0);
+        char what[160];
+        part_words(p, what, sizeof what);
+        kprintf("This ERASES EVERYTHING on %s; it becomes an empty %s volume \"%s\".\n", what,
+                fs, r.label);
+        unmount_first(l, p, &r);
+        if (confirmed(l, p, &r))
+            start(&r, l);
+        kfree(l);
+        return;
+    }
+    /* A whole disk: a new table with one partition over all of it, as
+     * Windows does - two jobs, both bound to this very disk. */
+    struct disk_layout *l = layout_of(word);
+    if (l == NULL || !writable(l)) {
+        kfree(l);
+        return;
+    }
+    say_what_is_lost(l);
+    kprintf("It gets one partition over the whole disk, an empty %s volume \"%s\".\n", fs,
+            label);
+    r = request_for(DISK_OP_NEW_TABLE, l, NULL);
+    /* MBR (what most other systems read) unless the disk is past the 2 TiB
+     * an MBR can describe. */
+    r.table = l->info.sectors * DISK_SECTOR > (2ull << 40) ? DISK_TABLE_GPT : DISK_TABLE_MBR;
+    unmount_first(l, NULL, &r);
+    if (!confirmed(l, NULL, &r) || start(&r, l) < 0) {
+        kfree(l);
+        return;
+    }
+    uint64_t plug = plug_seen(l);
+    kfree(l);
+    l = layout_of(word);
+    if (l == NULL)
+        return;
+    if (plug_seen(l) != plug) {
+        kprintf("format: %s is another disk now; nothing more was done\n", word);
+        kfree(l);
+        return;
+    }
+    /* The biggest free space, in whole MiB (do_create's "all"). */
+    const struct disk_gap *gap = NULL;
+    for (uint32_t i = 0; i < l->info.gap_count && i < DISK_GAP_MAX; i++)
+        if (gap == NULL || l->gaps[i].sectors > gap->sectors)
+            gap = &l->gaps[i];
+    uint64_t sectors = gap != NULL ? gap->sectors / MIB * MIB : 0;
+    if (sectors == 0) {
+        kprintf("format: %s has no room for a partition\n", word);
+        kfree(l);
+        return;
+    }
+    r = request_for(DISK_OP_CREATE, l, NULL);
+    r.start = gap->start;
+    r.sectors = sectors;
+    if (!ext4) {
+        r.flags |= DISK_REQ_FORMAT | DISK_REQ_MOUNT;
+        strlcpy(r.label, label, sizeof r.label);
+    } else {
+        disk_parse_type("linux", l->info.table == DISK_TABLE_GPT, &r.mbr_type, r.type_guid);
+    }
+    if (start(&r, l) < 0 || !ext4) {
+        kfree(l);
+        return;
+    }
+    kfree(l);
+    l = layout_of(word);
+    const struct disk_part *p = l != NULL && plug_seen(l) == plug ? first_part(l) : NULL;
+    if (p != NULL) {
+        r = request_for(DISK_OP_FORMAT, l, p);
+        strlcpy(r.label, label, sizeof r.label);
+        r.flags |= DISK_REQ_MOUNT | DISK_REQ_EXT4;
+        start(&r, l);
+    } else if (l != NULL && plug_seen(l) != plug) {
+        kprintf("format: %s is another disk now; nothing more was done\n", word);
+    }
+    kfree(l);
 }
 
 /* ---------------------------------------------------------- the command -- */

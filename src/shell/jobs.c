@@ -88,7 +88,8 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
 {
     uint64_t interrupts = shell_break_mark();
     bool killed = false;
-    int code;
+    int code = -1;                      /* (audit 13: an unexpected wait error
+                                         * once left it unset) */
     /* It gets the console's keyboard. */
     process_set_foreground(process_pid(p));
     /* Check for Ctrl+C 20 times a second. Each
@@ -321,7 +322,13 @@ void cmd_service(const char *args)
         return;
     }
     char line[SHELL_LINE_MAX];
-    ksnprintf(line, sizeof line, "service %s", args != NULL ? args : "");
+    /* Refused when it doesn't fit, as run_named does (audit 13: cut, the
+     * last word - a service's name - could become another, shorter one). */
+    if ((size_t)ksnprintf(line, sizeof line, "service %s", args != NULL ? args : "") >=
+        sizeof line) {
+        kprintf("service: the line is too long\n");
+        return;
+    }
     cmd_run(line);
 }
 
@@ -489,8 +496,19 @@ void cmd_kill(const char *args)
     int64_t pid = process_pid(target);
     char name[PROGRAM_NAME_MAX];
     strlcpy(name, target->name, sizeof name);
+    struct cred me = cred_current(), owner = process_cred(target);
     int err = force ? process_kill(target) : signal_polite_stop(target, 0);
     process_put(target);
+    if (err >= 0 && owner.uid != me.uid) {
+        /* Root stopping another account's program: in the security log
+         * (audit 13), as the root dialog's acts are. */
+        char who[16], whose[16];
+        security_event(SECURITY_EVENT_ADMIN, me.uid, 0, name,
+                       "console: %.15s %s process %ld (%s) of %.15s",
+                       account_user_name(me.uid, who, sizeof who),
+                       force ? "killed" : "asked to stop", (long)pid, name,
+                       account_user_name(owner.uid, whose, sizeof whose));
+    }
     if (err < 0)
         kprintf("kill: process %ld (%s) has already finished\n", pid, name);
     else if (force)
@@ -616,12 +634,17 @@ void cmd_programs(const char *args)
 
 void jobs_release_all(void)
 {
+    /* Every job killed first, then one shared 2 s wait (audit 13: 2 s each,
+     * one after another, held a logout up to 32 s with 16 stubborn jobs). */
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (jobs[i] != NULL)
+            process_kill(jobs[i]);
+    uint64_t deadline = timer_deadline_ms(2000);
     for (int i = 0; i < MAX_JOBS; i++) {
         if (jobs[i] == NULL)
             continue;
-        process_kill(jobs[i]);
         int code;
-        process_wait(jobs[i], &code, false, timer_deadline_ms(2000));
+        process_wait(jobs[i], &code, false, deadline);
         process_release(jobs[i]);
         jobs[i] = NULL;
     }
