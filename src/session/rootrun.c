@@ -14,9 +14,15 @@
  *      dialog); wrong passwords don't.
  *   2. The request, copied once and checked: every string ends inside
  *      its field, and it is an entry of the list (rootrun_request_argv).
- *   3. Root's password, as the login screen checks it: the waits after
- *      wrong tries (-EAGAIN), and the built-in password is refused
- *      (-ENOKEY: root must choose its own first, at the login screen).
+ *   3. Root's password - since K1400 (audit 15 r3 F1, owner 31 December
+ *      2026) on the kernel's secure screen, never in the desktop: a
+ *      request carrying a password is refused (-EPERM, logged); the first
+ *      call shows the request on the secure screen (session/rootprompt.c)
+ *      and returns -EINPROGRESS, and the dialog calls again with the same
+ *      bytes until the person has answered there. The password is checked
+ *      as the login screen checks it: the waits after wrong tries, and the
+ *      built-in password is refused (-ENOKEY: root must choose its own
+ *      first, at the login screen).
  *   4. The program, started as root with the caller as its parent (it
  *      collects the exit code with SYS_WAIT) and the caller's chosen
  *      standard handles (the dialog reads the program's answer from a
@@ -47,6 +53,7 @@
  */
 #include "session/rootrun.h"
 #include "session/session.h"
+#include "session/rootprompt.h"
 #include "proc/process.h"
 #include "proc/accounts.h"
 #include "proc/pipe.h"
@@ -277,33 +284,89 @@ static void naming_used(struct process *me)
     spin_unlock_irqrestore(&named_lock, flags);
 }
 
-/* Root's password, as the login screen checks it; `password` is wiped.
- * 0, or the error the dialog shows (logged for a wrong one). */
-static int root_password(struct process *me, uint32_t uid, char *password, size_t size,
-                         const char *what, const char *argument)
+int rootrun_password_refused(const char *password, size_t size)
 {
-    if (account_must_change_password("root")) {
-        secure_zero(password, size);
-        return -ENOKEY;                 /* the built-in one opens nothing */
-    }
-    int err = account_check_password("root", password, NULL);
+    return size > 0 && password[0] != '\0' ? -EPERM : 0;
+}
+
+/* K1400: the old way refused - and logged, once per call: a program (or
+ * an old portalk) typed root's password into the desktop. The password
+ * itself is wiped and never looked at. */
+static int refuse_password(struct process *me, uint32_t uid, char *password, size_t size)
+{
+    int err = rootrun_password_refused(password, size);
     secure_zero(password, size);
-    if (err == -EHOSTDOWN || err == -ETIMEDOUT || err == -EAGAIN)
-        return err;
-    if (err < 0) {
-        /* The account service already counted and logged the wrong try;
-         * this event says where it was typed. */
+    if (err < 0)
         security_event(SECURITY_EVENT_ROOT_DIALOG, uid, process_pid(me), "root",
-                       "wrong root password for: %s %s", what, argument);
-        return -EACCES;
+                       "refused: root's password is typed only on the secure screen, never "
+                       "into a desktop window (K1400)");
+    return err;
+}
+
+/* "\"NAME\"" checks: the name parts of the list's entries are account or
+ * app names (no quotes, no controls), checked by rootrun_request_argv. */
+int rootrun_describe_list(const char *const *argv, size_t argc, char *what, size_t size,
+                          const char **action)
+{
+    if (argc < 3 || what == NULL || size == 0 || action == NULL)
+        return -EINVAL;
+    const char *job = argv[1], *name = argv[2];
+    bool option = false;
+    for (size_t i = 3; i < argc; i++)
+        if (strcmp(argv[i], "--delete-data") == 0 || strcmp(argv[i], "--delete-home") == 0)
+            option = true;
+    int n;
+    if (strcmp(job, "--install-app") == 0) {
+        const char *expect = NULL;
+        for (size_t i = 3; i < argc; i++)
+            if (strncmp(argv[i], "--expect=", 9) == 0)
+                expect = argv[i] + 9;
+        *action = "Install";
+        n = ksnprintf(what, size, "Install the app \"%s\"\nfrom %s", expect != NULL ? expect : "?",
+                      name);
+    } else if (strcmp(job, "--uninstall-app") == 0) {
+        *action = "Remove";
+        n = ksnprintf(what, size, "Remove the app \"%s\"%s", name,
+                      option ? ", and delete its data" : " (its data is kept)");
+    } else if (strcmp(job, "--create-account") == 0) {
+        *action = "Create";
+        n = ksnprintf(what, size, "Create the account \"%s\"", name);
+    } else if (strcmp(job, "--delete-account") == 0) {
+        *action = "Delete";
+        n = ksnprintf(what, size, "Delete the account \"%s\"%s", name,
+                      option ? ", and its home folder" : " (its home folder is kept)");
+    } else {
+        return -EINVAL;
+    }
+    return n < 0 || (size_t)n >= size ? -E2BIG : 0;
+}
+
+/* As the dialog has always shown it (portalk rootask.c): the program,
+ * then each argument on a line of its own, in quotes, so spaces at its
+ * edges can't pass for more lines or another argument. */
+int rootrun_describe_program(const struct login_root_run2 *r, char *what, size_t size)
+{
+    int n = ksnprintf(what, size, "Run as root: %s%s", r->program,
+                      r->argc == 0 ? " (no arguments)" : "");
+    if (n < 0 || (size_t)n >= size)
+        return -E2BIG;
+    size_t used = (size_t)n;
+    for (uint32_t a = 0; a < r->argc && a < LOGIN_ROOT2_ARGS_MAX; a++) {
+        n = ksnprintf(what + used, size - used, "\nArgument %u: \"%s\"", (unsigned)a + 1,
+                      r->args[a]);
+        if (n < 0 || (size_t)n >= size - used)
+            return -E2BIG;
+        used += (size_t)n;
     }
     return 0;
 }
 
-static int64_t run_v1(struct process *me, struct login_root_run *r);
-static int64_t run_v2(struct process *me, const void *user_request);
+static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
+                      struct login_root_run *r);
+static int64_t run_v2(struct process *me, const struct login_root_ask *ask,
+                      const void *user_request);
 
-int64_t rootrun_sys_run(struct process *me, const void *user_request)
+int64_t rootrun_sys_run(struct process *me, const void *user_ask, const void *user_request)
 {
     if (me == NULL)
         return -EPERM;
@@ -311,12 +374,19 @@ int64_t rootrun_sys_run(struct process *me, const void *user_request)
     int err = caller_check(me, &caller);
     if (err < 0)
         return err;
+    /* The dialog's ask (K1400), copied once: who asked and the look. */
+    struct login_root_ask ask_copy, *ask = NULL;
+    if (user_ask != NULL) {
+        if (copy_from_user(&ask_copy, user_ask, sizeof ask_copy) < 0)
+            return -EFAULT;
+        ask = &ask_copy;
+    }
     /* The version first: it says how big the rest is. */
     uint32_t version;
     if (copy_from_user(&version, user_request, sizeof version) < 0)
         return -EFAULT;
     if (version == LOGIN_ROOT_RUN_VERSION2)
-        return run_v2(me, user_request);
+        return run_v2(me, ask, user_request);
     if (version != LOGIN_ROOT_RUN_VERSION)
         return -EINVAL;
     /* One copy, on the heap (it is about 1.2 KiB): what is checked is
@@ -328,15 +398,16 @@ int64_t rootrun_sys_run(struct process *me, const void *user_request)
     if (copy_from_user(r, user_request, sizeof *r) < 0)
         result = -EFAULT;
     else
-        result = run_v1(me, r);
+        result = run_v1(me, ask, r);
     secure_zero(r, sizeof *r);
     kfree(r);
     return result;
 }
 
 /* A version-1 request (also a version-2 LOGIN_ROOT_JOB_LIST), copied and
- * the caller checked: the list, the password, the program. */
-static int64_t run_v1(struct process *me, struct login_root_run *r)
+ * the caller checked: the list, the secure screen's answer, the program. */
+static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
+                      struct login_root_run *r)
 {
     struct cred caller = process_cred(me);
     int64_t result;
@@ -350,9 +421,27 @@ static int64_t run_v1(struct process *me, struct login_root_run *r)
     if (result < 0)
         goto out;
 
-    result = root_password(me, caller.uid, r->password, sizeof r->password, argv[1], argv[2]);
+    /* K1400: root's password is the secure screen's to take; the request
+     * itself carries none (a password here is the old way: refused). */
+    result = refuse_password(me, caller.uid, r->password, sizeof r->password);
     if (result < 0)
         goto out;
+    {
+        char *what = kmalloc(LOGIN_SECURE_ROOT_WHAT_MAX);
+        if (what == NULL) {
+            result = -ENOMEM;
+            goto out;
+        }
+        const char *action = NULL;
+        result = rootrun_describe_list(argv, argc, what, LOGIN_SECURE_ROOT_WHAT_MAX, &action);
+        if (result == 0) {
+            struct rootprompt_job job = { r, sizeof *r, what, action };
+            result = rootprompt_gate(me, ask, &job);
+        }
+        kfree(what);
+        if (result != 0)
+            goto out;                   /* asking, or refused: nothing starts */
+    }
 
     struct spawn_std std;
     result = pipe_spawn_std_get(r->std, &std);
@@ -592,7 +681,8 @@ void rootrun_log_refusal(uint32_t uid, int64_t caller, const char *rule,
 }
 
 /* A version-2 request: the caller is checked already. */
-static int64_t run_v2(struct process *me, const void *user_request)
+static int64_t run_v2(struct process *me, const struct login_root_ask *ask,
+                      const void *user_request)
 {
     struct cred caller = process_cred(me);
     struct login_root_run2 *r = kmalloc(sizeof *r);   /* about 2.3 KiB */
@@ -622,7 +712,7 @@ static int64_t run_v2(struct process *me, const void *user_request)
             rootrun_log_refusal(caller.uid, process_pid(me), "not on the root dialog's list",
                                 r);
         if (result == 0)
-            result = run_v1(me, r1);
+            result = run_v1(me, ask, r1);
         secure_zero(r1, sizeof *r1);
         kfree(r1);
         goto out;
@@ -635,12 +725,25 @@ static int64_t run_v2(struct process *me, const void *user_request)
     }
     if (result < 0)
         goto out;
-    result = root_password(me, caller.uid, r->password, sizeof r->password, "run",
-                           r->program);
-    if (result == -EACCES)
-        rootrun_log_refusal(caller.uid, process_pid(me), "a wrong root password", r);
+    /* K1400: no password in the request; the secure screen asks. */
+    result = refuse_password(me, caller.uid, r->password, sizeof r->password);
     if (result < 0)
         goto out;
+    {
+        char *what = kmalloc(LOGIN_SECURE_ROOT_WHAT_MAX);
+        if (what == NULL) {
+            result = -ENOMEM;
+            goto out;
+        }
+        result = rootrun_describe_program(r, what, LOGIN_SECURE_ROOT_WHAT_MAX);
+        if (result == 0) {
+            struct rootprompt_job job = { r, sizeof *r, what, "Run" };
+            result = rootprompt_gate(me, ask, &job);
+        }
+        kfree(what);
+        if (result != 0)
+            goto out;                   /* asking, or refused: nothing starts */
+    }
     const char *args[LOGIN_ROOT2_ARGS_MAX];
     for (size_t i = 0; i < r->argc; i++)
         args[i] = r->args[i];

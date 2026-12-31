@@ -23,12 +23,22 @@
  *     sharp one otherwise.
  *   - The real wallpaper (WALLPAPER.png, decoded by Kovalen's own decoder)
  *     covers screens of other shapes without failing.
+ *   - THE ROOT PROMPT (K1400; rootprompt.c): root's password on the
+ *     secure screen, at 800 x 600 on the gradient, in the dark theme, the
+ *     light theme (res/themes/light.theme) and High contrast black, hashes
+ *     to LOGIN_GOLDEN_ROOT_DARK / _LIGHT / _HC - the numbers `login
+ *     --selftest` checks in Kovalen. At every size and text size the card
+ *     is inside the screen, its parts in order, each control found where
+ *     it is drawn; a not-system program and an agent's are marked; a long
+ *     job wraps whole; the meaning text names every control.
  *
  * With --out DIR it also writes, as BMPs (tools/golden_png.py makes PNGs),
  * the first stage on the real wallpaper at 1920 x 1080 (the Legion) in
  * the normal look and high contrast at 100 % and 150 % text, its focus
  * ring, each corner menu open (also Wi-Fi and a refused layout switch),
- * and the blurred sign-in backdrop.
+ * and the blurred sign-in backdrop; and the root prompt on the real
+ * wallpaper in dark, light and high contrast, at 100 % and 150 %, a
+ * not-system program's and an agent's, a wrong password.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +47,7 @@
 #include "gfx/font.h"
 #include "gfx/bmp.h"
 #include "gfx/image.h"
+#include "kui/theme.h"
 #include "programs/login/login.h"
 
 bool kui_host_fonts(const char *path);
@@ -422,6 +433,187 @@ static void shots(const struct gfx_surface *wallpaper, int32_t w, int32_t h)
     gfx_surface_free(&s);
 }
 
+
+/* ------------------------------------------------- the root prompt -- */
+
+static bool light_theme(struct kui_theme *out)
+{
+    static char text[16384];
+    FILE *f = fopen("res/themes/light.theme", "rb");
+    if (f == NULL)
+        return false;
+    size_t n = fread(text, 1, sizeof text, f);
+    fclose(f);
+    struct kui_theme_error err;
+    return n > 0 && n < sizeof text &&
+           kui_theme_parse(text, n, kui_theme_builtin(), out, &err) == 0;
+}
+
+static void test_root_prompt(void)
+{
+    struct gfx_surface s;
+    struct login_backdrop b = { 0 };
+    CHECK(gfx_surface_alloc(&s, 800, 600) == 0);
+    CHECK(login_backdrop_set(&b, NULL, 800, 600));
+    static struct kui_theme light;
+    CHECK(light_theme(&light));
+    struct login_root_view v;
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    login_draw_root(&s, &b, &v);
+    check_hash(&s, LOGIN_GOLDEN_ROOT_DARK, "the root prompt (dark)");
+    login_root_golden_view(&v, &light, false, 800, 600);
+    login_draw_root(&s, &b, &v);
+    check_hash(&s, LOGIN_GOLDEN_ROOT_LIGHT, "the root prompt (light)");
+    login_root_golden_view(&v, kui_theme_builtin_high_contrast(), true, 800, 600);
+    login_draw_root(&s, &b, &v);
+    check_hash(&s, LOGIN_GOLDEN_ROOT_HC, "the root prompt (high contrast)");
+    /* Another program (not of the system) is another picture. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.system = false;
+    v.program = "/home/sam/apps/settings";
+    login_draw_root(&s, &b, &v);
+    CHECK(hash_surface(&s) != LOGIN_GOLDEN_ROOT_DARK);
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+
+    /* Who asks: the name, then the title in brackets; the same title as
+     * the name is said once. */
+    char who[160];
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    login_root_who(&v, who, sizeof who);
+    CHECK(strcmp(who, "settings (Settings)") == 0);
+    v.title = "settings";
+    login_root_who(&v, who, sizeof who);
+    CHECK(strcmp(who, "settings") == 0);
+    v.title = "";
+    login_root_who(&v, who, sizeof who);
+    CHECK(strcmp(who, "settings") == 0);
+
+    /* Every size and text size: the card inside the screen, its parts top
+     * to bottom, the buttons side by side under the field, each control
+     * found where it is drawn; a long job (twelve lines) wraps whole. */
+    static const int32_t sizes[][2] = { { 800, 600 }, { 1280, 720 }, { 1920, 1080 },
+                                        { 2560, 1440 }, { 3840, 2160 } };
+    static const uint32_t texts[] = { 100, 125, 150 };
+    static const char long_job[] =
+        "Run as root: /bin/taskmgr\nArgument 1: \"--page\"\nArgument 2: \"Startup apps\"\n"
+        "Argument 3: \"a\"\nArgument 4: \"b\"\nArgument 5: \"c\"\nArgument 6: \"d\"\n"
+        "Argument 7: \"e\"\nArgument 8: \"f\"";
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
+        for (size_t t = 0; t < 3; t++) {
+            int32_t w = sizes[i][0], h = sizes[i][1];
+            login_root_golden_view(&v, kui_theme_builtin(), false, w, h);
+            v.text_size = texts[t];
+            v.what = long_job;
+            struct login_root_layout l;
+            login_root_layout(&v, &l);
+            CHECK(l.card.x >= 0 && l.card.y >= 0 && l.card.x + l.card.w <= w);
+            if (h >= 900)
+                CHECK(l.card.y + l.card.h <= h);    /* fits whole on a real screen */
+            CHECK(l.title.y < l.who.y && l.who.y < l.what.y && l.what.y < l.field.y &&
+                  l.field.y < l.ok.y);
+            CHECK(l.cancel.y == l.ok.y && l.cancel.x + l.cancel.w < l.ok.x);
+            CHECK(l.what.h >= 9 * 16 * (int32_t)texts[t] / 100);  /* nine lines, whole */
+            CHECK(login_root_hit(&v, l.field.x + 4, l.field.y + 4) == LOGIN_ROOT_FIELD);
+            CHECK(login_root_hit(&v, l.cancel.x + l.cancel.w / 2, l.cancel.y + 4) ==
+                  LOGIN_ROOT_CANCEL);
+            CHECK(login_root_hit(&v, l.ok.x + l.ok.w / 2, l.ok.y + 4) == LOGIN_ROOT_OK);
+            CHECK(login_root_hit(&v, 1, 1) == -1);
+        }
+
+    /* The line under the field. */
+    char line[160];
+    bool alarm;
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    login_root_line(&v, line, sizeof line, &alarm);
+    CHECK(!alarm && strcmp(line, "Enter to allow, Esc to cancel") == 0);
+    strcpy(v.message, "That is not root's password");
+    v.wait_s = 4;
+    login_root_line(&v, line, sizeof line, &alarm);
+    CHECK(alarm && strcmp(line, "That is not root's password - try again in 4 s") == 0);
+    v.caps_lock = true;
+    login_root_line(&v, line, sizeof line, &alarm);
+    CHECK(alarm && strncmp(line, "Caps Lock is on. ", 17) == 0);
+
+    /* The meaning text: every control named, the program and the job as
+     * the kernel gave them, hostile quoting. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.title = "My \"app\"\n";
+    v.agent = "helper";
+    static char tree[8192];
+    size_t n = login_root_meaning(&v, tree, sizeof tree);
+    CHECK(n == strlen(tree));
+    CHECK(strncmp(tree, "kui-meaning 1 elements=6 width=800 height=600", 45) == 0);
+    CHECK(strstr(tree, "value=\"settings (My \\\"app\\\"\\x0a)\" system=yes agent=\"helper\"") !=
+          NULL);
+    CHECK(strstr(tree, "  password name=\"Root's password\" typed=5 state=focused") != NULL);
+    CHECK(strstr(tree, "  button name=\"Cancel\" actions=press") != NULL);
+    CHECK(strstr(tree, "  button name=\"Remove\" actions=press") != NULL);
+    char small[40];
+    n = login_root_meaning(&v, small, sizeof small);
+    CHECK(n > sizeof small && strlen(small) == sizeof small - 1);
+}
+
+static void root_shot(const struct login_backdrop *b, struct gfx_surface *s,
+                      const struct login_root_view *v, const char *name)
+{
+    login_draw_root(s, b, v);
+    save(s, name);
+}
+
+static void root_shots(const struct gfx_surface *wallpaper, int32_t w, int32_t h)
+{
+    if (out_dir == NULL)
+        return;
+    struct gfx_surface s;
+    struct login_backdrop b = { 0 };
+    static struct kui_theme light;
+    if (gfx_surface_alloc(&s, w, h) < 0 || !login_backdrop_set(&b, wallpaper, w, h) ||
+        !login_backdrop_blur(&b) || !light_theme(&light)) {
+        CHECK(!"the root prompt's pictures");
+        return;
+    }
+    static const uint32_t texts[] = { 100, 150 };
+    char name[96];
+    struct login_root_view v;
+    for (size_t t = 0; t < 2; t++) {
+        login_root_golden_view(&v, kui_theme_builtin(), false, w, h);
+        v.text_size = texts[t];
+        snprintf(name, sizeof name, "rootprompt-dark-%u", texts[t]);
+        root_shot(&b, &s, &v, name);
+        login_root_golden_view(&v, &light, false, w, h);
+        v.text_size = texts[t];
+        snprintf(name, sizeof name, "rootprompt-light-%u", texts[t]);
+        root_shot(&b, &s, &v, name);
+        login_root_golden_view(&v, kui_theme_builtin_high_contrast(), true, w, h);
+        v.text_size = texts[t];
+        snprintf(name, sizeof name, "rootprompt-hc-%u", texts[t]);
+        root_shot(&b, &s, &v, name);
+    }
+    /* A program from the person's home, asked for by an agent, with a
+     * wrong password said; a program as root with its arguments. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, w, h);
+    v.system = false;
+    v.program = "/home/sam/apps/tool";
+    v.title = "Tool";
+    v.agent = "helper";
+    v.what = "Install the app \"tool\"\nfrom /home/sam/Downloads/tool.kapp";
+    v.action = "Install";
+    v.typed = 0;
+    v.wait_s = 3;
+    strcpy(v.message, "That is not root's password");
+    root_shot(&b, &s, &v, "rootprompt-not-system-agent-wrong");
+    login_root_golden_view(&v, kui_theme_builtin(), false, w, h);
+    v.program = "taskmgr";
+    v.title = "Task Manager";
+    v.what = "Run as root: /bin/taskmgr\nArgument 1: \"--page\"\nArgument 2: \"Startup apps\"";
+    v.action = "Run";
+    v.focus = LOGIN_ROOT_OK;
+    root_shot(&b, &s, &v, "rootprompt-run-program-ok-focused");
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+}
+
 static void test_wallpaper(const char *path)
 {
     struct gfx_surface wallpaper;
@@ -438,6 +630,7 @@ static void test_wallpaper(const char *path)
         login_backdrop_free(&b);
     }
     shots(&wallpaper, 1920, 1080);
+    root_shots(&wallpaper, 1920, 1080);
     gfx_surface_free(&wallpaper);
 }
 
@@ -452,6 +645,7 @@ int main(int argc, char **argv)
     out_dir = argc == 5 ? argv[4] : NULL;
     test_first_stage();
     test_blur();
+    test_root_prompt();
     test_wallpaper(argv[2]);
     printf("login host test: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;

@@ -39,7 +39,8 @@
  *
  * ROOT WORK (TK5c; protocol.h "ROOT WORK"). WM_CHOOSE with mode
  * WM_CHOOSE_ROOT starts `portalk root ...`: the system's root dialog,
- * which asks for root's password and has the kernel start the job
+ * which shows the job and has the kernel ask for root's password on its
+ * secure screen (K1400: never in a window) and start the job
  * (abi/syscall.h LOGIN_ROOT_RUN - the kernel accepts it only from the
  * portalk this desktop started and named for it with LOGIN_ROOT_DIALOG,
  * K488: not from a file chooser's or a question's portalk). A pid named
@@ -419,14 +420,17 @@ void portal_choose(struct client *c, const void *data, size_t size)
         snprintf(who, sizeof who, "%s", c->program);
     const char *argv[] = { PORTAL_PROGRAM, "choose", ticket_text, mode_text, who, c->program,
                            m->types, m->name, start };
-    /* Root work: `portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT`,
-     * the argument the file (install), the command line (run, K539) or
-     * the name. */
-    char action_text[4], option_text[4];
+    /* Root work: `portalk root TICKET ACTION OPTION WHO PROGRAM ASKER TITLE
+     * ARGUMENT`, the argument the file (install), the command line (run,
+     * K539) or the name. ASKER and TITLE (K1400) go to the kernel's secure
+     * screen, which shows its own name for that pid (it checks the pid is
+     * a live program of the person) and the title in brackets. */
+    char action_text[4], option_text[4], asker_text[24];
     snprintf(action_text, sizeof action_text, "%u", (unsigned)m->action);
     snprintf(option_text, sizeof option_text, "%u", (unsigned)m->option);
+    snprintf(asker_text, sizeof asker_text, "%lld", (long long)c->pid);
     const char *root_argv[] = { PORTAL_PROGRAM, "root", ticket_text, action_text, option_text,
-                                who, c->program,
+                                who, c->program, asker_text, w != NULL ? w->title : "",
                                 m->action == WM_ROOT_INSTALL_APP ||
                                         m->action == WM_ROOT_RUN_PROGRAM
                                     ? start

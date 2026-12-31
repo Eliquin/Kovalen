@@ -6,26 +6,35 @@
  * ktuser is logged in (as the session manager would have it) and the
  * desktop runs as them. `wmtest root ...` asks for root work - a second
  * ask while the first is open must be -EBUSY - and this test is the
- * person at the keyboard:
+ * person at the keyboard. ROOT'S PASSWORD IS TYPED ON THE KERNEL'S SECURE
+ * SCREEN (K1400): once the dialog is in front, the kernel starts /bin/login
+ * --secure over the desktop (the secure screen becomes the screen's
+ * cover: the desktop's frames are dropped) and the keys go to it.
  *
- *   built-in   (only when root still has the built-in password) the
- *              right password is refused (-ENOKEY, said in the window),
- *              then Esc: cancelled, nothing done.
- *   cancel     Esc at once: the program hears -ECANCELED.
- *   create     the new account's password twice, a wrong root password
- *              (refused, the field emptied), then the right one: the
- *              kernel runs `settings --create-account` as root and the
- *              account exists; Esc closes the finished window; the
- *              program hears 0.
- *   delete     the right password: the account is gone; 0 again.
+ *   built-in   (only when root still has the built-in password) no secure
+ *              screen at all (-ENOKEY, said in the window), then Esc:
+ *              cancelled, nothing done.
+ *   cancel     the secure screen comes up; Esc on it: the program hears
+ *              -ECANCELED, the secure screen is gone.
+ *   create     the new account's password twice in the window (Enter),
+ *              then on the secure screen a wrong root password (refused
+ *              there, the screen stays, nothing done), the wait after it,
+ *              then the right one: the kernel runs `settings
+ *              --create-account` as root and the account exists; Esc
+ *              closes the finished window; the program hears 0.
+ *   delete     the right password on the secure screen: the account is
+ *              gone; 0 again.
+ *   asker      the asking program ends while the secure screen asks: the
+ *              screen goes, the dialog closes, nothing done.
  *
  * desktop_root_dialog_runs_a_system_program_as_root (K539): "/bin/taskmgr"
- * (on the owner's allow-list) with root's password is started as root, detached (nobody's
- * child, working folder /), and the program hears 0 at once; a path trick
- * ("/bin/../tmp/x"), an installed app's program and a test switch
- * ("/bin/files --selftest") are refused in the window before any password
- * (-EPERM, exit 13), nothing started. Each refusal (whole, with its rule,
- * never as a password try) and the start are in the security log.
+ * (on the owner's allow-list) with root's password on the secure screen is
+ * started as root, detached (nobody's child, working folder /), and the
+ * program hears 0 at once; a path trick ("/bin/../tmp/x"), an installed
+ * app's program and a test switch ("/bin/files --selftest") are refused in
+ * the window before anything is asked (-EPERM, exit 13; no secure screen),
+ * nothing started. Each refusal (whole, with its rule, never as a password
+ * try) and the start are in the security log.
  *
  * Root's password: each test that sets its own puts "toor" back at the
  * end. Not only when root had the built-in one: putting "toor" back makes
@@ -42,6 +51,8 @@
 #include "proc/programs.h"
 #include "session/homes.h"
 #include "session/session.h"
+#include "session/secure.h"
+#include "proc/syscall_display.h"
 #include "security/security.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -193,6 +204,46 @@ static void stop_desktop(struct process *desktop)
     input_reset_state();
 }
 
+/* K1400: the secure screen is up for the root request - it is the
+ * screen's cover (the desktop's frames dropped) - within `ms`; its pid. */
+static int64_t secure_screen_up(uint64_t ms)
+{
+    for (uint64_t waited = 0; waited < ms; waited += 100) {
+        int64_t pid = session_secure_test_screen_pid();
+        if (pid != 0 && display_cover_pid() == pid)
+            return pid;
+        thread_sleep_ms(100);
+    }
+    return 0;
+}
+
+/* The secure screen is gone (0) within `ms`. */
+static bool secure_screen_gone(uint64_t ms)
+{
+    for (uint64_t waited = 0; waited < ms && session_secure_test_screen_pid() != 0; waited += 100)
+        thread_sleep_ms(100);
+    return session_secure_test_screen_pid() == 0;
+}
+
+/* The secure screen has drawn and taken the keys (it reads the request
+ * first, then opens its window). */
+static bool secure_screen_ready(void)
+{
+    if (secure_screen_up(10000) == 0)
+        return false;
+    thread_sleep_ms(1500);
+    return true;
+}
+
+/* Wrong root passwords make root wait (the account service's back-off):
+ * waited out, then a little more for the screen's own clock. */
+static void wait_out_root(void)
+{
+    for (int i = 0; i < 300 && account_wait_ms("root") > 0; i++)
+        thread_sleep_ms(100);
+    thread_sleep_ms(500);
+}
+
 /* The person's program asking: `wmtest root ACTION NAME [delete]`. The
  * last dialog must be gone first, so dialog_up sees the new one; after a
  * cancel wmtest itself waits out the desktop's back-off. */
@@ -239,15 +290,15 @@ static int finish_asking(uint64_t ms)
  * the KTEST puts everything back after it. */
 static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, bool *changed)
 {
-    /* Root with the built-in password: the dialog refuses to use it. */
+    /* Root with the built-in password: no secure screen for a password
+     * that opens nothing; said in the window, Esc cancels. */
     if (built_in) {
         step_asking = ask("2", "ktnoapp", false);
         KCHECK(step_asking != NULL);
         KCHECK(dialog_up());
-        type(ACCOUNT_DEFAULT_ROOT_PASSWORD);
-        tap(KEY_ENTER);
-        thread_sleep_ms(1500);
-        KCHECK_EQ(portals_alive(), 1);  /* still asking */
+        thread_sleep_ms(1000);
+        KCHECK_EQ(session_secure_test_screen_pid(), 0);
+        KCHECK_EQ(portals_alive(), 1);  /* still there, saying why */
         tap(KEY_ESCAPE);
         KCHECK_EQ(finish_asking(10000), 10);
     }
@@ -259,31 +310,42 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
         *changed = true;
     }
 
-    /* Cancel. */
+    /* Cancel on the secure screen: it takes the screen and the keys over
+     * the desktop; Esc there refuses. */
     step_asking = ask("4", "ktuser", true);
     KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
+    KCHECK(secure_screen_ready());
     tap(KEY_ESCAPE);
     KCHECK_EQ(finish_asking(10000), 10);
+    KCHECK(secure_screen_gone(5000));
     KCHECK(account_there("ktuser"));
 
-    /* Create: the new password twice, a wrong root password, the right one. */
+    /* Create: the new password twice in the window, then root's password
+     * on the secure screen - a wrong one first. */
     step_asking = ask("3", NEW_ACCOUNT, false);
     KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
+    KCHECK_EQ(session_secure_test_screen_pid(), 0);    /* not before the new password */
     type("sunny day");
     tap(KEY_TAB);
     type("sunny day");
-    tap(KEY_TAB);
+    tap(KEY_ENTER);
+    KCHECK(secure_screen_ready());
+    int64_t screen = session_secure_test_screen_pid();
     type("not it");
     tap(KEY_ENTER);
-    thread_sleep_ms(3000);              /* checked, refused, and the wait after it */
+    thread_sleep_ms(1500);              /* checked and refused there */
     KCHECK(!account_there(NEW_ACCOUNT));
+    KCHECK_EQ(session_secure_test_screen_pid(), screen);   /* still asking */
+    KCHECK_EQ(display_cover_pid(), screen);
     KCHECK_EQ(portals_alive(), 1);
+    wait_out_root();
     type(ROOT_TEST_PASSWORD);           /* the field was emptied */
     tap(KEY_ENTER);
     KCHECK(wait_account(NEW_ACCOUNT, true, 30000));
     KCHECK_EQ(account_check_password(NEW_ACCOUNT, "sunny day", NULL), 0);
+    KCHECK(secure_screen_gone(5000));
     thread_sleep_ms(1500);              /* the job's end is seen (100 ms polls) */
     tap(KEY_ESCAPE);
     KCHECK_EQ(finish_asking(10000), 0);
@@ -292,12 +354,28 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
     step_asking = ask("4", NEW_ACCOUNT, true);
     KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
+    KCHECK(secure_screen_ready());
     type(ROOT_TEST_PASSWORD);
     tap(KEY_ENTER);
     KCHECK(wait_account(NEW_ACCOUNT, false, 30000));
+    KCHECK(secure_screen_gone(5000));
     thread_sleep_ms(1500);
     tap(KEY_ESCAPE);
     KCHECK_EQ(finish_asking(10000), 0);
+
+    /* The asking program ends while the secure screen asks: the screen
+     * goes, the dialog closes by itself, nothing is done. */
+    step_asking = ask("4", "ktuser", true);
+    KCHECK(step_asking != NULL);
+    KCHECK(dialog_up());
+    KCHECK(secure_screen_ready());
+    process_kill(step_asking);
+    finish_asking(10000);
+    KCHECK(secure_screen_gone(5000));
+    for (int i = 0; i < 100 && portals_alive() > 0; i++)
+        thread_sleep_ms(100);
+    KCHECK_EQ(portals_alive(), 0);
+    KCHECK(account_there("ktuser"));
 
     for (int i = 0; i < 50 && portals_alive() > 0; i++)
         thread_sleep_ms(100);
@@ -317,6 +395,8 @@ KTEST(desktop_root_dialog_creates_and_deletes_an_account_with_roots_password)
     bool toor_before = account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, NULL) == 0;
     bool changed = false;
     step_asking = NULL;
+    session_secure_test_program(NULL, 0);   /* the real /bin/login --secure */
+    session_secure_start();
     struct process *desktop = start_desktop();
     session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
     if (desktop != NULL)
@@ -329,6 +409,7 @@ KTEST(desktop_root_dialog_creates_and_deletes_an_account_with_roots_password)
         thread_sleep_ms(100);
     stop_desktop(desktop);
     session_test_desktop_pid(0);
+    bool screen_gone = secure_screen_gone(5000);
     if (account_there(NEW_ACCOUNT))
         account_delete(NEW_ACCOUNT);
     int put_back = changed ? account_set_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD) : 0;
@@ -337,6 +418,7 @@ KTEST(desktop_root_dialog_creates_and_deletes_an_account_with_roots_password)
     homes_session_begin("root", UID_ROOT, home);    /* the tests' own session again */
 
     KCHECK(desktop != NULL);
+    KCHECK(screen_gone);
     KCHECK_EQ(put_back, 0);
     KCHECK(!toor_before || toor_after); /* left as found: later tests log in with "toor" */
 }
@@ -386,24 +468,28 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     bool changed = account_check_password("root", ROOT_TEST_PASSWORD, NULL) != 0;
     bool password_set = !changed || account_set_password("root", ROOT_TEST_PASSWORD) == 0;
     kill_root_started();
+    session_secure_test_program(NULL, 0);   /* the real /bin/login --secure */
+    session_secure_start();
     struct process *desktop = start_desktop();
     session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
     int64_t pids[16];
 
-    /* Refused in the window before the password: a path trick, an
-     * installed app's program, an allowed program with a test switch.
-     * Typing the password and Enter starts nothing; Esc closes it and the
-     * program hears -EPERM (exit 13). */
+    /* Refused in the window before anything is asked: a path trick, an
+     * installed app's program, an allowed program with a test switch. No
+     * secure screen; typing and Enter start nothing; Esc closes it and
+     * the program hears -EPERM (exit 13). */
     static const char *const refused[] = { "/bin/../tmp/x", "/InstalledApps/snake/snake",
                                            "/bin/files --selftest" };
     int refused_code[3] = { -1, -1, -1 };
     size_t refused_started[3] = { 99, 99, 99 };
     bool refused_shown[3] = { false, false, false };
     int64_t refused_by[3] = { 0, 0, 0 };    /* the dialog that logged each */
+    int64_t refused_screen[3] = { 1, 1, 1 };
     for (size_t i = 0; i < 3 && desktop != NULL; i++) {
         struct process *asking = ask("5", refused[i], false);
         refused_shown[i] = asking != NULL && dialog_up();
         refused_by[i] = portal_pid();
+        refused_screen[i] = session_secure_test_screen_pid();
         type(ROOT_TEST_PASSWORD);
         tap(KEY_ENTER);
         thread_sleep_ms(1500);
@@ -423,7 +509,7 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     int code = -1;
     if (desktop != NULL) {
         struct process *asking = ask("5", "/bin/taskmgr", false);
-        shown = asking != NULL && dialog_up();
+        shown = asking != NULL && dialog_up() && secure_screen_ready();
         type(ROOT_TEST_PASSWORD);
         tap(KEY_ENTER);
         for (int waited = 0; waited < 100 && started == 0; waited++) {
@@ -488,6 +574,7 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     KCHECK(desktop != NULL);
     for (size_t i = 0; i < 3; i++) {
         KCHECK(refused_shown[i]);
+        KCHECK_EQ(refused_screen[i], 0);    /* nothing asked */
         KCHECK_EQ(refused_code[i], 13);
         KCHECK_EQ(refused_started[i], 0u);
     }

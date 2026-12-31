@@ -1602,6 +1602,7 @@ host-tests: font-host-test
 # 150 % text, each corner menu open.
 LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
                       user/programs/login/backdrop.c user/programs/login/welcome.c \
+                      user/programs/login/rootprompt.c \
                       user/look/glyphs.c user/kui/theme.c \
                       user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
                       user/gfx/font.c user/gfx/fontpack.c user/gfx/bmp.c user/gfx/image.c \

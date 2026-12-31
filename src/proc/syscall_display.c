@@ -161,6 +161,14 @@ static void release(struct display_handle *handle)
         klog_info("Graphics: screen back to the console (from '%s')", handle->name);
 }
 
+int64_t display_cover_pid(void)
+{
+    mutex_lock(&display_lock);
+    int64_t pid = cover != NULL ? cover->pid : 0;
+    mutex_unlock(&display_lock);
+    return pid;
+}
+
 bool display_owned_by(int64_t pid)
 {
     mutex_lock(&display_lock);

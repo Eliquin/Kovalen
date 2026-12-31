@@ -354,21 +354,27 @@ enum syscall_number {
 #define LOGIN_SECURE_INFO 8u            /* (info) the secure screen only: why it
                                          * was started (LOGIN_SECURE_*); info's
                                          * last_name is who is logged in */
-#define LOGIN_ROOT_RUN 9u              /* (NULL, NULL, struct login_root_run *)
-                                         * the system's root dialog only
+#define LOGIN_ROOT_RUN 9u              /* (struct login_root_ask *, NULL,
+                                         * struct login_root_run *) the
+                                         * system's root dialog only
                                          * (/bin/portalk from the boot image,
                                          * started by the session's desktop
                                          * and named by it, LOGIN_ROOT_DIALOG;
-                                         * not an agent): with root's
-                                         * password, start one program of
-                                         * the kernel's short list as root
+                                         * not an agent): once the person has
+                                         * typed root's password on the
+                                         * kernel's secure screen (K1400,
+                                         * "ROOT'S PASSWORD ON THE SECURE
+                                         * SCREEN" below), start one program
+                                         * of the kernel's short list as root
                                          * (session/rootrun.c). -> its pid,
-                                         * which the caller waits for.
-                                         * -EACCES wrong password, -EAGAIN
-                                         * wait (LOGIN_WAIT says how long),
+                                         * which the caller waits for;
+                                         * -EINPROGRESS while the secure
+                                         * screen asks (call again),
+                                         * -ECANCELED refused, -ETIMEDOUT,
                                          * -ENOKEY root must first choose a
                                          * password of its own, -EPERM not
-                                         * on the list or not the dialog  */
+                                         * on the list, not the dialog, or a
+                                         * password in the request        */
 #define LOGIN_PASSWORD 10u              /* (NULL, old password, new password
                                          * via info) the caller's OWN
                                          * password, logged in, not an
@@ -387,8 +393,28 @@ enum syscall_number {
                                          * desktop, -ESRCH no such process,
                                          * -EINVAL not its portalk as the
                                          * person                          */
+#define LOGIN_SECURE_ROOT_INFO 12u      /* (NULL, NULL, struct login_secure_root *)
+                                         * the secure screen only, while it was
+                                         * started for a root request
+                                         * (LOGIN_SECURE_ROOT): who asks and for
+                                         * what, as the kernel read them.
+                                         * -EPERM not the secure screen, -ENOENT
+                                         * no request on the screen any more */
+#define LOGIN_SECURE_ROOT_ANSWER 13u    /* (NULL, password or NULL) the secure
+                                         * screen only, for the request it shows:
+                                         * root's password -> 0 granted (the
+                                         * dialog's LOGIN_ROOT_RUN then starts
+                                         * the job), -EACCES wrong, -EAGAIN wait
+                                         * (LOGIN_WAIT "root"), -ENOKEY root has
+                                         * only its built-in password (the
+                                         * request ends refused), -EHOSTDOWN /
+                                         * -ETIMEDOUT the accounts service; NULL:
+                                         * the person refused (Cancel, Esc) -> 0.
+                                         * -ENOENT no request any more         */
 #define LOGIN_SECURE_ATTENTION 1        /* Ctrl+Alt+Del: Lock, Sign out, Cancel */
 #define LOGIN_SECURE_LOCKED    2        /* locked: only the password ends it */
+#define LOGIN_SECURE_ROOT      3        /* a root request (audit 15 r3 F1, K1400):
+                                         * who asks, for what, root's password */
 #define LOGIN_READY_FIRST 1
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
 #define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
@@ -433,8 +459,79 @@ struct login_info {
  * std[] are the new program's standard handles (PIPE_SPAWN_INHERIT: the
  * caller's), as PROCESS_SPAWN takes them. Every string ends with '\0'
  * inside its field; version is LOGIN_ROOT_RUN_VERSION; reserved is 0.
- * The kernel wipes its copy of the password at once; the caller wipes
- * its own. */
+ * `password` must be empty (K1400: root's password is typed on the secure
+ * screen only; see "ROOT'S PASSWORD ON THE SECURE SCREEN" below). */
+/*
+ * ROOT'S PASSWORD ON THE SECURE SCREEN (audit 15 r3 F1, owner 31 December
+ * 2026, K1400). Root's password is never typed into the desktop any more:
+ * a full-screen program could draw a perfect copy of a desktop dialog. A
+ * request's `password` must be EMPTY (a non-empty one is refused, -EPERM,
+ * and logged: that old way is gone), and the dialog passes a struct
+ * login_root_ask as LOGIN_ROOT_RUN's first argument:
+ *
+ *   LOGIN_ROOT_RUN(ask, NULL, request)
+ *
+ * The first call checks the request as before (who calls, the list, the
+ * rules), then the kernel starts its secure screen over the desktop - as
+ * Ctrl+Alt+Del does: every program's frames hidden, all input to it - which
+ * shows who asks (the kernel's own name for `asker`: a system program's
+ * name, any other's full path, an agent's program marked; the title it
+ * gave in brackets), what for (the request as the kernel read it) and
+ * root's password field. The call returns -EINPROGRESS; the dialog calls
+ * again with the same ask and the SAME request bytes (about every 100 ms)
+ * until the answer:
+ *   the new pid (as before)   root's password was right: the job started
+ *   -ECANCELED                the person refused (Cancel, Esc), the
+ *                             secure screen ended, the asking program
+ *                             ended, or the session was locked meanwhile
+ *   -ETIMEDOUT                no answer within LOGIN_ROOT_ASK_WAIT_MS
+ *   -ENOKEY                   root has only its built-in password
+ *   -EPIPE                    the desktop that named the dialog is gone
+ *   -EBUSY                    another root request is on the screen
+ *   -EINVAL                   the request changed between two calls (it
+ *                             ends refused), or the ask is malformed
+ *   -ESRCH                    `asker` is not a live program of the person
+ * Wrong passwords are said on the secure screen and the person tries
+ * again there, with the usual waits; the dialog never sees them. Only the
+ * person's keys reach the secure screen: no program or agent can answer.
+ * The look follows the person's settings as the dialog read them (only
+ * looks: nothing the kernel decides depends on them).
+ */
+#define LOGIN_ROOT_ASK_VERSION         1u
+#define LOGIN_ROOT_ASK_WAIT_MS         120000u  /* the request runs out       */
+#define LOGIN_ROOT_LOOK_LIGHT          1u       /* the light theme (not dark) */
+#define LOGIN_ROOT_LOOK_HIGH_CONTRAST  2u       /* High contrast black        */
+#define LOGIN_ROOT_LOOK_ALL            3u
+#define LOGIN_ROOT_TITLE_MAX           64u      /* = WM_TITLE_MAX             */
+struct login_root_ask {
+    uint32_t version;                   /* LOGIN_ROOT_ASK_VERSION            */
+    uint32_t look;                      /* LOGIN_ROOT_LOOK_*                 */
+    int64_t  asker;                     /* pid of the program that asked     */
+    uint32_t text_size;                 /* 100, 125 or 150 per cent          */
+    uint32_t reserved;                  /* 0                                 */
+    char     title[LOGIN_ROOT_TITLE_MAX]; /* its window's title ("" none):
+                                         * shown in brackets, as its words  */
+};
+
+/* LOGIN_SECURE_ROOT_INFO's answer. Strings end with '\0'. */
+#define LOGIN_SECURE_ROOT_SYSTEM  1u    /* `program` is a system program's
+                                         * name (the boot image's /bin)    */
+#define LOGIN_SECURE_ROOT_AGENT   2u    /* the asking program is an agent's */
+#define LOGIN_SECURE_ROOT_WHAT_MAX 2560u
+struct login_secure_root {
+    uint32_t flags;                     /* LOGIN_SECURE_ROOT_*               */
+    uint32_t look;                      /* LOGIN_ROOT_LOOK_*                 */
+    uint32_t text_size;                 /* 100, 125 or 150                   */
+    uint32_t seconds_left;              /* until the request runs out        */
+    int64_t  asker;                     /* its pid                           */
+    char     program[256];              /* name, or full path               */
+    char     title[LOGIN_ROOT_TITLE_MAX]; /* "" when none or not showable    */
+    char     agent[32];                 /* the agent's name (AGENT_NAME_MAX) */
+    char     person[32];                /* who is logged in                  */
+    char     action[16];                /* the button: "Install", "Run" ... */
+    char     what[LOGIN_SECURE_ROOT_WHAT_MAX];  /* the job: lines, '\n'      */
+};
+
 #define LOGIN_ROOT_RUN_VERSION 1u
 #define LOGIN_ROOT_ARGS_MAX    4u
 struct login_root_run {
@@ -442,7 +539,7 @@ struct login_root_run {
     uint32_t argc;
     int32_t  std[3];
     uint32_t reserved;
-    char     password[129];             /* ACCOUNT_PASSWORD_MAX + 1 */
+    char     password[129];             /* EMPTY (K1400); kept for the layout */
     char     program[16];
     char     args[LOGIN_ROOT_ARGS_MAX][256];  /* FILE_PATH_MAX each */
 };
@@ -500,7 +597,7 @@ struct login_root_run2 {
     uint32_t argc;                      /* args used                         */
     int32_t  std[3];
     uint32_t reserved;
-    char     password[129];             /* ACCOUNT_PASSWORD_MAX + 1 */
+    char     password[129];             /* EMPTY (K1400); kept for the layout */
     char     program[LOGIN_ROOT2_PROGRAM_MAX];
     char     args[LOGIN_ROOT2_ARGS_MAX][256];
 };

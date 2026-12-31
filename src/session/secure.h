@@ -16,6 +16,11 @@ void session_secure_start(void);
 /* Is `pid` the secure screen the kernel started? (DISPLAY_OPEN_SECURE,
  * INPUT_OPEN_SECURE, LOGIN_UNLOCK, LOGIN_SECURE_INFO.) */
 bool session_is_secure_screen(int64_t pid);
+/* Is `pid` the secure screen, started for a root request (K1400)? */
+bool session_secure_is_root_screen(int64_t pid);
+
+/* Wake the secure screen's thread (a root request waits: rootprompt.c). */
+void session_secure_wake(void);
 
 /* Is the session locked? */
 bool session_locked(void);

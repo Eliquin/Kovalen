@@ -22,6 +22,19 @@
  *                            password field. The kernel checks the
  *                            password (LOGIN_UNLOCK, only this process
  *                            may) and ends the lock; then this exits.
+ *   LOGIN_SECURE_ROOT        a root dialog's request (K1400; audit 15 r3
+ *                            F1, owner 31 December 2026): THE ROOT
+ *                            PROMPT (rootprompt.c) - who asks and for
+ *                            what, as the kernel read them
+ *                            (LOGIN_SECURE_ROOT_INFO), and root's
+ *                            password, which the kernel checks
+ *                            (LOGIN_SECURE_ROOT_ANSWER). Right: this
+ *                            exits and the dialog's job starts. Cancel,
+ *                            Esc: refused. Wrong: said here, try again.
+ *                            If the request ends on its own (time-out,
+ *                            the asking program gone) the kernel ends
+ *                            this screen; a lock turns it into the
+ *                            curtain.
  *
  * The lock lives in the kernel, not here: if this program crashes, the
  * kernel keeps the desktop covered and starts it again (three crashes in
@@ -42,6 +55,7 @@
 #include "wm/wm.h"
 #include "lib/time.h"
 #include "security.h"
+#include "kui/theme.h"
 #include "login.h"
 
 #define FIELD_MAX       128
@@ -61,7 +75,7 @@
 #define ALARM           gfx_rgb(0xFF, 0x8A, 0x80)
 #define ACCENT          gfx_rgb(0x2D, 0x7D, 0xD2)
 
-enum stage { MENU, CURTAIN, SIGN_IN, LEAVING };
+enum stage { MENU, CURTAIN, SIGN_IN, LEAVING, ROOT };
 enum item { ITEM_LOCK, ITEM_SIGN_OUT, ITEM_CANCEL, ITEMS };
 
 static const char *const item_names[ITEMS] = { "Lock", "Sign out", "Cancel" };
@@ -83,6 +97,12 @@ static struct {
     uint32_t           minute;
     uint64_t           shake_start;     /* uptime of a wrong password; 0: still */
     bool               caps_lock;       /* as the last key event said         */
+    /* ROOT (K1400): the request as the kernel read it, the card's theme,
+     * and where the keys are. */
+    struct login_secure_root root;
+    struct kui_theme   root_theme;
+    int                root_focus, root_hover;
+    bool               root_ring;
 } sc;
 
 /* A wrong password shakes the field a few pixels left and right, dying
@@ -349,6 +369,75 @@ static void draw_menu(struct gfx_surface *s)
                      GFX_ALIGN_CENTER, sc.message[0] != '\0' ? ALARM : TEXT_DIM);
 }
 
+/* THE ROOT PROMPT's view of what is on now (rootprompt.c draws it). */
+static void root_view(struct login_root_view *v)
+{
+    struct gfx_surface *s = surface();
+    memset(v, 0, sizeof *v);
+    v->width = s->width;
+    v->height = s->height;
+    v->text_size = login_text_size(sc.root.text_size);
+    v->high_contrast = (sc.root.look & LOGIN_ROOT_LOOK_HIGH_CONTRAST) != 0;
+    v->theme = &sc.root_theme;
+    v->program = sc.root.program;
+    v->title = sc.root.title;
+    v->system = (sc.root.flags & LOGIN_SECURE_ROOT_SYSTEM) != 0;
+    v->agent = (sc.root.flags & LOGIN_SECURE_ROOT_AGENT) != 0 ? sc.root.agent : "";
+    v->what = sc.root.what;
+    v->action = sc.root.action[0] != '\0' ? sc.root.action : "Allow";
+    v->typed = strlen(sc.password);
+    v->focus = sc.root_focus;
+    v->hover = sc.root_hover;
+    v->ring = sc.root_ring;
+    v->checking = sc.checking;
+    v->caps_lock = sc.caps_lock && !sc.checking;
+    v->wait_s = (uint32_t)((waiting_ms() + 999) / 1000);
+    v->closes_s = sc.root.seconds_left;
+    strlcpy(v->message, sc.message, sizeof v->message);
+}
+
+static void draw_root(struct gfx_surface *s)
+{
+    struct login_root_view v;
+    root_view(&v);
+    login_draw_root(s, &sc.backdrop, &v);
+}
+
+/* The card's theme, as the person has it (the dialog read their settings
+ * and the kernel passed them on: only looks). High contrast wins; light
+ * is the light theme file; else the dark one compiled in. */
+static void root_theme(void)
+{
+    if (sc.root.look & LOGIN_ROOT_LOOK_HIGH_CONTRAST) {
+        sc.root_theme = *kui_theme_builtin_high_contrast();
+        return;
+    }
+    sc.root_theme = *kui_theme_builtin();
+    if (!(sc.root.look & LOGIN_ROOT_LOOK_LIGHT))
+        return;
+    static char text[16384];
+    int h = file_open(LOGIN_LIGHT_THEME, FILE_READ);
+    if (h < 0)
+        return;                         /* the dark one, rather than nothing */
+    long n = file_read(h, text, sizeof text);
+    handle_close(h);
+    struct kui_theme_error err;
+    struct kui_theme light;
+    if (n > 0 && (size_t)n < sizeof text &&
+        kui_theme_parse(text, (size_t)n, kui_theme_builtin(), &light, &err) == 0)
+        sc.root_theme = light;
+}
+
+/* Read the request again (the seconds left; a request gone ends us). */
+static bool root_refresh(void)
+{
+    struct login_secure_root fresh;
+    if (login_secure_root_info(&fresh) < 0)
+        return false;
+    sc.root = fresh;
+    return true;
+}
+
 static void draw(void)
 {
     struct gfx_surface *s = surface();
@@ -356,6 +445,7 @@ static void draw(void)
     case CURTAIN: draw_curtain(s); break;
     case SIGN_IN: draw_sign_in(s); break;
     case MENU:    draw_menu(s); break;
+    case ROOT:    draw_root(s); break;
     case LEAVING:
         draw_background(s, true);
         gfx_draw_text_in(s, sc.font_large, gfx_rect_make(0, centre_y() - 14, s->width, 28),
@@ -406,6 +496,71 @@ static void try_unlock(void)
         sc.message[0] = '\0';
     else
         snprintf(sc.message, sizeof sc.message, "Can't check the password: %s", error_name(r));
+}
+
+/* The person's answer to a root request: root's password (the kernel
+ * checks it; this program never decides), or NULL - refused. */
+static void root_answer(bool allow)
+{
+    if (sc.checking)
+        return;
+    if (!allow) {
+        forget_password();
+        (void)login_secure_root_answer(NULL);
+        leave(0);
+    }
+    if (sc.password[0] == '\0') {
+        strlcpy(sc.message, "Type root's password, or press Esc to cancel.",
+                sizeof sc.message);
+        sc.root_focus = LOGIN_ROOT_FIELD;
+        return;
+    }
+    if (waiting_ms() > 0)
+        return;
+    sc.checking = true;
+    sc.message[0] = '\0';
+    draw();                             /* a wrong password takes a while */
+    int64_t r = login_secure_root_answer(sc.password);
+    forget_password();
+    sc.checking = false;
+    sc.last_input = uptime_ms();
+    if (r == 0)
+        leave(0);                       /* the dialog's job starts now */
+    sc.root_focus = LOGIN_ROOT_FIELD;
+    switch (r) {
+    case -EACCES:
+        strlcpy(sc.message, "That is not root's password", sizeof sc.message);
+        sc.shake_start = uptime_ms();
+        break;
+    case -EAGAIN:
+        sc.message[0] = '\0';
+        break;
+    case -ENOKEY:
+        strlcpy(sc.message, "Root has only its built-in password: nothing was done",
+                sizeof sc.message);
+        break;
+    case -EHOSTDOWN: case -ETIMEDOUT:
+        strlcpy(sc.message, "The accounts service isn't answering: try again",
+                sizeof sc.message);
+        break;
+    case -ENOENT: case -EPERM:
+        leave(1);                       /* the request is over */
+        break;
+    default:
+        snprintf(sc.message, sizeof sc.message, "Can't check the password: %s",
+                 error_name((int)r));
+        break;
+    }
+    int64_t ms = login_wait("root");
+    sc.wait_until = ms > 0 ? uptime_ms() + (uint64_t)ms : 0;
+}
+
+static void root_press(int focus)
+{
+    if (focus == LOGIN_ROOT_CANCEL)
+        root_answer(false);
+    else
+        root_answer(true);              /* the field's Enter, or the job's button */
 }
 
 static void choose(int item)
@@ -517,6 +672,44 @@ static void key(const struct input_event *e)
             break;
         }
         break;
+    case ROOT:
+        switch (e->key) {
+        case KEY_TAB:
+            sc.root_ring = true;
+            sc.root_focus = (e->modifiers & MOD_SHIFT)
+                                ? (sc.root_focus + LOGIN_ROOT_FOCUSES - 1) % LOGIN_ROOT_FOCUSES
+                                : (sc.root_focus + 1) % LOGIN_ROOT_FOCUSES;
+            break;
+        case KEY_ENTER: case KEY_KP_ENTER:
+            root_press(sc.root_focus);
+            break;
+        case KEY_SPACE:
+            if (sc.root_focus != LOGIN_ROOT_FIELD) {
+                root_press(sc.root_focus);
+                break;
+            }
+            type_into(sc.password, ' ');
+            break;
+        case KEY_ESCAPE:
+            root_answer(false);
+            break;
+        case KEY_BACKSPACE:
+            erase_last(sc.password);
+            sc.root_focus = LOGIN_ROOT_FIELD;
+            break;
+        default:
+            if (e->codepoint >= 0x20 && e->codepoint != 0x7F &&
+                !(e->modifiers & (MOD_CTRL | MOD_ALT))) {
+                type_into(sc.password, e->codepoint);
+                sc.root_focus = LOGIN_ROOT_FIELD;   /* typing always goes there */
+            } else {
+                return;
+            }
+            if (waiting_ms() == 0)
+                sc.message[0] = '\0';
+            break;
+        }
+        break;
     case LEAVING:
         return;
     }
@@ -543,6 +736,21 @@ static void pointer(const struct input_event *e)
     } else if (sc.stage == SIGN_IN && up && gfx_rect_contains(go_rect(), e->x, e->y)) {
         try_unlock();
         draw();
+    } else if (sc.stage == ROOT) {
+        struct login_root_view v;
+        root_view(&v);
+        int at = login_root_hit(&v, e->x, e->y);
+        int hover = at == LOGIN_ROOT_CANCEL || at == LOGIN_ROOT_OK ? at : -1;
+        bool redraw = hover != sc.root_hover;
+        sc.root_hover = hover;
+        if (up && at >= 0) {
+            sc.root_focus = at;
+            if (at != LOGIN_ROOT_FIELD)
+                root_press(at);
+            redraw = true;
+        }
+        if (redraw)
+            draw();
     }
 }
 
@@ -566,10 +774,15 @@ static void tick(void)
     int64_t mode = login_secure_info(&info);
     if (mode < 0)
         leave(1);                       /* not the secure screen any more */
-    if (mode == LOGIN_SECURE_LOCKED && sc.stage == MENU) {
+    if (mode == LOGIN_SECURE_LOCKED && (sc.stage == MENU || sc.stage == ROOT)) {
+        /* Locked meanwhile: the kernel refused the root request; the
+         * person's own password is asked now (what was typed is gone). */
         sc.message[0] = '\0';
         go_to(CURTAIN);
+        learn_wait();
     }
+    if (sc.stage == ROOT && !sc.checking && !root_refresh())
+        leave(1);                       /* the request ended */
     if (sc.stage == SIGN_IN && !sc.checking &&
         uptime_ms() - sc.last_input >= LOGIN_IDLE_MS)
         go_to(CURTAIN);
@@ -580,13 +793,30 @@ int secure_main(void)
 {
     struct login_info info;
     memset(&info, 0, sizeof info);
+    /* The kernel notes which program is its secure screen when the start
+     * returns to it; this program can be running a moment before that.
+     * Asked again for up to a second (only -EPERM: "not the secure
+     * screen" - any other program started by hand gets it at the end). */
     int64_t mode = login_secure_info(&info);
+    for (int tries = 0; mode == -EPERM && tries < 40; tries++) {
+        sleep_ms(25);
+        mode = login_secure_info(&info);
+    }
     if (mode < 0) {
         printf("login --secure: only the kernel starts the secure screen (%s)\n",
                error_name((int)mode));
         return 1;
     }
     strlcpy(sc.name, info.last_name, sizeof sc.name);
+    if (mode == LOGIN_SECURE_ROOT) {
+        /* Only the request the kernel holds for this screen; nothing else
+         * of ours decides what is shown. */
+        if (!root_refresh()) {
+            printf("login --secure: the root request is gone\n");
+            return 1;
+        }
+        root_theme();
+    }
     wm_set_secure(true);
     int err;
     sc.window = wm_window_open("Secure screen", 800, 600, 0, "lock", &err);
@@ -601,9 +831,14 @@ int secure_main(void)
     sc.font_clock = gfx_font_get(GFX_FONT_DISPLAY, 120);
     sc.hover = -1;
     make_backgrounds();
-    go_to(mode == LOGIN_SECURE_LOCKED ? CURTAIN : MENU);
+    go_to(mode == LOGIN_SECURE_LOCKED ? CURTAIN : mode == LOGIN_SECURE_ROOT ? ROOT : MENU);
+    sc.root_hover = -1;
     if (sc.stage == CURTAIN)
         learn_wait();
+    if (sc.stage == ROOT) {
+        int64_t ms = login_wait("root");
+        sc.wait_until = ms > 0 ? uptime_ms() + (uint64_t)ms : 0;
+    }
     draw();
     uint64_t next_tick = uptime_ms() + TICK_MS;
     for (;;) {

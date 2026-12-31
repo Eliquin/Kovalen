@@ -34,9 +34,10 @@
  *   root_dialog_refused_job_uses_up_the_naming          one job a dialog
  *
  * The whole way (the desktop starts the dialog, the person types root's
- * password, settings runs as root, a wrong password, the wait) is
- * desktop_rootdialog_test.c; an agent's -EPERM from a real program is in
- * agenttest's check (agents_test.c).
+ * password on the secure screen, settings runs as root, a wrong password,
+ * the wait) is desktop_rootdialog_test.c; the secure screen's request
+ * itself (K1400) is rootprompt_test.c's; an agent's -EPERM from a real
+ * program is in agenttest's check (agents_test.c).
  */
 #include "test/ktest.h"
 #include "session/rootrun.h"
@@ -93,7 +94,7 @@ KTEST(root_dialog_call_is_only_for_the_desktops_portalk)
     /* And the system call itself from a kernel thread (no process). */
     struct login_root_run r;
     memset(&r, 0, sizeof r);
-    KCHECK_EQ(rootrun_sys_run(NULL, &r), -EPERM);
+    KCHECK_EQ(rootrun_sys_run(NULL, NULL, &r), -EPERM);
     KCHECK_EQ(rootrun_sys_password(NULL, "a", "b"), -EPERM);
 }
 
@@ -343,7 +344,7 @@ KTEST(root_dialog_v2_takes_only_a_boot_image_program_text)
     KCHECK(!rootrun_request2_terminated(&v2));
     /* And the system call from a kernel thread (no process). */
     v2_program("/bin/spin", NULL, NULL);
-    KCHECK_EQ(rootrun_sys_run(NULL, &v2), -EPERM);
+    KCHECK_EQ(rootrun_sys_run(NULL, NULL, &v2), -EPERM);
 }
 
 KTEST(root_dialog_v2_list_job_is_version_1s_list)

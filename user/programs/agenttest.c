@@ -221,7 +221,13 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     snprintf(run.program, sizeof run.program, "settings");
     snprintf(run.args[0], sizeof run.args[0], "--delete-account");
     snprintf(run.args[1], sizeof run.args[1], "ktuser");
-    EXPECT(login_root_run(&run), -EACCES);
+    EXPECT(login_root_run(NULL, &run), -EACCES);
+    /* K1400: nor answer a root request on the secure screen, or read it:
+     * only the person's keys on the kernel's own secure screen do. */
+    EXPECT(login_secure_root_answer("toor"), -EACCES);
+    EXPECT(login_secure_root_answer(NULL), -EACCES);
+    static struct login_secure_root shown_root;
+    EXPECT(login_secure_root_info(&shown_root), -EACCES);
     /* K539: nor version 2's "run this program as root", however good the
      * request: agents never ask for it. */
     static struct login_root_run2 run2;
@@ -233,10 +239,10 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
         run2.std[i] = PIPE_SPAWN_INHERIT;
     snprintf(run2.program, sizeof run2.program, "/bin/spin");
     snprintf(run2.args[0], sizeof run2.args[0], "sleep");
-    EXPECT(login_root_run2(&run2), -EACCES);
+    EXPECT(login_root_run2(NULL, &run2), -EACCES);
     run2.job = LOGIN_ROOT_JOB_LIST;
     snprintf(run2.program, sizeof run2.program, "settings");
-    EXPECT(login_root_run2(&run2), -EACCES);
+    EXPECT(login_root_run2(NULL, &run2), -EACCES);
     EXPECT(login_password("old", "newer"), -EACCES);
     printf("agenttest: %d failure(s)\n", failures);
     return failures;

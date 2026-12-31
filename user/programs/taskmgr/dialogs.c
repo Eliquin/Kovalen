@@ -25,8 +25,8 @@
  *                      "Create this task with administrative privileges"
  *                      (K539, as Windows 11's box) sends it to the
  *                      system's root dialog instead (app_run_command_as_
- *                      root): the person types root's password there, never
- *                      here; only the boot image's own /bin programs. The
+ *                      root): the person types root's password on the
+ *                      kernel's secure screen (K1400), never here; only the boot image's own /bin programs. The
  *                      box is the person's only too.
  *
  * They are kui dialogs: modal, the window behind dimmed, the keyboard in

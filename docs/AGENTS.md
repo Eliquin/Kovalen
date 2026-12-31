@@ -402,6 +402,16 @@ more that the root dialog's caller is not an agent (-EPERM). Inside the
 dialog only the person's own input counts: kui's agent and program
 actions are ignored.
 
+Root's password itself is typed only on the kernel's secure screen
+(K1400, docs/SERVICES.md section 14): the screen takes the display and
+all input, so no program - and no agent acting through one - can draw
+on it, read its keys or press its buttons, and `LOGIN_SECURE_ROOT_INFO`
+and `LOGIN_SECURE_ROOT_ANSWER` answer only that screen (an agent's lot
+has no `SYS_LOGIN` anyway; agenttest checks both). When an agent's
+program is the one that asked, the secure screen says so, with the
+agent's name, beside the kernel's own name for the program, so the
+person sees an agent is behind the request before typing anything.
+
 The same holds for version 2's "run this program as root" (K539, Task
 Manager's "Create this task with administrative privileges"): the same
 call, refused to an agent by both gates (agenttest checks both jobs). Even for the person it starts only a short allow-list
@@ -416,7 +426,7 @@ under the same rules (K539 final review; proc/process.c
 `root_task_spawn_check`), so a root Task Manager, Files or Settings
 can't be used to reach a shell. Every refusal is in the security log
 whole (rule, program, every argument), including the ones the dialog
-makes before the password (`LOGIN_ROOT_JOB_REFUSED`). And no person's
+makes before anything is asked (`LOGIN_ROOT_JOB_REFUSED`). And no person's
 program can drag paths into a window run as root (the desktop delivers
 a drag only within one account).
 And an agent never acts in a **window of a program running as root**:

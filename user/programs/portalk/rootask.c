@@ -1,6 +1,7 @@
 /*
  * rootask.c - the system's root dialog (TK5c; rootask.h says what and
- * why).
+ * why). Root's password is not typed here: the dialog hands the request
+ * to the kernel's secure screen and follows its answer (K1400).
  */
 #include "rootask.h"
 #include "gfx/font.h"
@@ -21,7 +22,6 @@ static void say(struct rootask *r, enum kui_color_token color, const char *text)
 
 void rootask_wipe(struct rootask *r)
 {
-    wipe(r->password, sizeof r->password);
     wipe(r->fresh, sizeof r->fresh);
     wipe(r->again, sizeof r->again);
 }
@@ -72,11 +72,29 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
         r->ok_label = "Delete";
         break;
     }
+    r->ask.version = LOGIN_ROOT_ASK_VERSION;
+    r->ask.text_size = 100;
     r->phase = ROOTASK_ASKING;
     r->status = -ECANCELED;             /* closing it before the end */
     r->info_color = KUI_C_DANGER;
     if (action == WM_ROOT_RUN_PROGRAM)
         rootask_read_command(r);
+    return true;
+}
+
+bool rootask_asker(struct rootask *r, const char *pid, const char *title)
+{
+    /* Digits only, no sign, at most 18 of them: a pid (0: not known - the
+     * kernel refuses the request then, -ESRCH). */
+    int64_t value = 0;
+    size_t n = 0;
+    for (; pid != NULL && pid[n] >= '0' && pid[n] <= '9' && n < 18; n++)
+        value = value * 10 + (pid[n] - '0');
+    if (pid == NULL || n == 0 || pid[n] != '\0' || title == NULL ||
+        strlen(title) >= sizeof r->ask.title)
+        return false;
+    r->ask.asker = value;
+    strlcpy(r->ask.title, title, sizeof r->ask.title);
     return true;
 }
 
@@ -275,9 +293,9 @@ static kui_id id_of(const char *const *path, size_t count)
 int rootask_focus(kui_ui *ui, const struct rootask *r)
 {
     static const char *const fresh[] = { "rootask", "body", "fresh" };
-    static const char *const password[] = { "rootask", "body", "password" };
-    return kui_act(ui, r->action == WM_ROOT_CREATE_ACCOUNT ? id_of(fresh, 3) : id_of(password, 3),
-                   KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
+    if (r->action != WM_ROOT_CREATE_ACCOUNT)
+        return -ENOENT;                 /* no field: root's password is not typed here */
+    return kui_act(ui, id_of(fresh, 3), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
 }
 
 static void take_text(char *field, size_t size, const struct kui_msg *m)
@@ -288,7 +306,134 @@ static void take_text(char *field, size_t size, const struct kui_msg *m)
     field[n] = '\0';
 }
 
-/* OK: check what can be checked here, then the kernel checks the rest. */
+static void stop_poll(kui_app *app, struct rootask *r)
+{
+    if (r->poll_timer > 0)
+        (void)kui_timer_stop(app, r->poll_timer);
+    r->poll_timer = 0;
+}
+
+/* The person's look as kui has it here, for the secure screen (K1400:
+ * only looks; nothing the kernel decides depends on them). */
+static void take_look(kui_app *app, struct rootask *r)
+{
+    const struct kui_choices *c = app != NULL ? kui_get_choices(kui_app_ui(app)) : NULL;
+    r->ask.look = 0;
+    r->ask.text_size = 100;
+    if (c == NULL)
+        return;
+    if (!c->dark)
+        r->ask.look |= LOGIN_ROOT_LOOK_LIGHT;
+    if (c->high_contrast)
+        r->ask.look |= LOGIN_ROOT_LOOK_HIGH_CONTRAST;
+    if (c->text_size == 125 || c->text_size == 150)
+        r->ask.text_size = c->text_size;
+}
+
+/* The kernel's answer to the request (rootask.h `start`): still asking,
+ * started, or why not. Every answer but -EINPROGRESS ends this request
+ * (the kernel forgot it); a refusal on the secure screen is Cancel. */
+static void answered(kui_app *app, struct rootask *r, int err)
+{
+    if (err == -EINPROGRESS)
+        return;                         /* the secure screen still asks */
+    stop_poll(app, r);
+    switch (err) {
+    case 0:
+        wipe(r->fresh, sizeof r->fresh);    /* written to the job already */
+        wipe(r->again, sizeof r->again);
+        if (r->action == WM_ROOT_RUN_PROGRAM) {
+            /* Detached (K539): started is all there is to know here. */
+            char text[sizeof r->info];
+            if (login_root_program_is_tool(r->run.program + 5))
+                snprintf(text, sizeof text, "Started %s as root (process %ld). %s",
+                         r->run.program + 5, (long)r->started_pid, LOGIN_ROOT_TOOL_NOTE);
+            else
+                snprintf(text, sizeof text, "Started %s as root (process %ld). It runs on its "
+                         "own; end it in Task Manager.", r->run.program, (long)r->started_pid);
+            r->phase = ROOTASK_DONE;
+            r->status = 0;
+            say(r, KUI_C_GOOD, text);
+            return;
+        }
+        r->phase = ROOTASK_WORKING;
+        r->info[0] = '\0';
+        r->poll_timer = app != NULL ? kui_timer_start(app, ROOT_MSG_POLL, ROOTASK_POLL_MS, true)
+                                    : -ENOSYS;
+        if (r->poll_timer < 0) {
+            r->poll_timer = 0;
+            /* Not followed: it still runs; the person is told. */
+            r->phase = ROOTASK_DONE;
+            r->status = -EIO;
+            say(r, KUI_C_WARNING, "The job started, but its end can't be followed here. "
+                "Look again in a moment.");
+        }
+        return;
+    case -ECANCELED:
+        /* Cancel or Esc on the secure screen (or it ended, the session
+         * locked): the person said no - as Cancel here. */
+        r->status = -ECANCELED;
+        rootask_wipe(r);
+        if (app != NULL)
+            kui_quit(app, 0);
+        r->phase = ROOTASK_DONE;
+        say(r, KUI_C_DANGER, "Cancelled on the secure screen. Nothing was done.");
+        return;
+    case -EPERM:
+        if (r->action == WM_ROOT_RUN_PROGRAM) {
+            /* The kernel's rule held where ours passed: the file it opened
+             * is not the boot image's own (K539). Close only. */
+            refuse(r, "the kernel refused it - only a program file of the system's boot "
+                      "image, directly in /bin, starts as root (the root dialog's rule)");
+            return;
+        }
+        r->phase = ROOTASK_DONE;
+        r->status = -EPERM;
+        say(r, KUI_C_DANGER, "Kovalen does not allow this job from here. Nothing was done.");
+        return;
+    case -ESRCH:
+    case -EPIPE:
+        /* The program that asked, or the desktop, is gone: nobody to do
+         * it for. */
+        r->phase = ROOTASK_DONE;
+        r->status = -ECANCELED;
+        say(r, KUI_C_DANGER, err == -ESRCH ? "The program that asked has ended. Nothing was done."
+                                           : "The desktop that asked has ended. Nothing was done.");
+        return;
+    default:
+        break;
+    }
+    /* Not this time; the person may try again (OK). */
+    r->phase = ROOTASK_ASKING;
+    switch (err) {
+    case -ETIMEDOUT:
+        say(r, KUI_C_DANGER, "Root's password wasn't given on the secure screen in time. "
+            "Nothing was done.");
+        break;
+    case -EBUSY:
+        say(r, KUI_C_DANGER, "Another request for root's password is on the secure screen. "
+            "Answer it, then try again.");
+        break;
+    case -ENOKEY:
+        say(r, KUI_C_DANGER, "Root still has its built-in password, which opens nothing here. "
+            "Log in as root once and choose a password of its own.");
+        break;
+    case -EHOSTDOWN:
+        say(r, KUI_C_DANGER, "The accounts service isn't answering, so the password can't "
+            "be checked now. Nothing was done.");
+        break;
+    default: {
+        char text[160];
+        snprintf(text, sizeof text, "Root's password can't be asked for: %s. Nothing was done.",
+                 error_name(err));
+        say(r, KUI_C_DANGER, text);
+        break;
+    }
+    }
+}
+
+/* OK (or, armed, at once): check what can be checked here, then hand the
+ * request to the kernel's secure screen (K1400). */
 static void try_it(kui_app *app, struct rootask *r)
 {
     if (r->phase != ROOTASK_ASKING || !r->armed)
@@ -312,75 +457,29 @@ static void try_it(kui_app *app, struct rootask *r)
         say(r, KUI_C_DANGER, "The package wasn't read, so it can't be installed from here.");
         return;                         /* never an install of unseen bytes */
     }
-    if (r->password[0] == '\0') {
-        say(r, KUI_C_DANGER, "Type root's password.");
-        return;
-    }
+    take_look(app, r);
+    r->info[0] = '\0';
+    r->phase = ROOTASK_SECURE;
     int err = r->start != NULL ? r->start(r) : -ENOSYS;
-    wipe(r->password, sizeof r->password);  /* the kernel has its own copy */
-    switch (err) {
-    case 0:
-        wipe(r->fresh, sizeof r->fresh);    /* written to the job already */
-        wipe(r->again, sizeof r->again);
-        if (r->action == WM_ROOT_RUN_PROGRAM) {
-            /* Detached (K539): started is all there is to know here. */
-            char text[sizeof r->info];
-            if (login_root_program_is_tool(r->run.program + 5))
-                snprintf(text, sizeof text, "Started %s as root (process %ld). %s",
-                         r->run.program + 5, (long)r->started_pid, LOGIN_ROOT_TOOL_NOTE);
-            else
-                snprintf(text, sizeof text, "Started %s as root (process %ld). It runs on its "
-                         "own; end it in Task Manager.", r->run.program, (long)r->started_pid);
-            r->phase = ROOTASK_DONE;
-            r->status = 0;
-            say(r, KUI_C_GOOD, text);
-            return;
-        }
-        r->phase = ROOTASK_WORKING;
-        r->info[0] = '\0';
+    if (err == -EINPROGRESS && app != NULL) {
         r->poll_timer = kui_timer_start(app, ROOT_MSG_POLL, ROOTASK_POLL_MS, true);
         if (r->poll_timer < 0) {
+            /* Can't follow the answer: the dialog going ends the request
+             * (the kernel sees it gone), so close - nothing was done. */
             r->poll_timer = 0;
-            /* Not followed: it still runs; the person is told. */
-            r->phase = ROOTASK_DONE;
             r->status = -EIO;
-            say(r, KUI_C_WARNING, "The job started, but its end can't be followed here. "
-                "Look again in a moment.");
+            kui_quit(app, 0);
         }
         return;
-    case -EACCES:
-        say(r, KUI_C_DANGER, "That is not root's password. Nothing was done.");
-        return;
-    case -EAGAIN:
-        say(r, KUI_C_DANGER, "Too many wrong passwords: wait a little, then try again.");
-        return;
-    case -ENOKEY:
-        say(r, KUI_C_DANGER, "Root still has its built-in password, which opens nothing here. "
-            "Log in as root once and choose a password of its own.");
-        return;
-    case -EHOSTDOWN:
-    case -ETIMEDOUT:
-        say(r, KUI_C_DANGER, "The accounts service isn't answering, so the password can't "
-            "be checked now. Nothing was done.");
-        return;
-    case -EPERM:
-        if (r->action == WM_ROOT_RUN_PROGRAM) {
-            /* The kernel's rule held where ours passed: the file it opened
-             * is not the boot image's own (K539). Close only. */
-            refuse(r, "the kernel refused it - only a program file of the system's boot "
-                      "image, directly in /bin, starts as root (the root dialog's rule)");
-            return;
-        }
-        say(r, KUI_C_DANGER, "Kovalen does not allow this job from here. Nothing was done.");
-        return;
-    default: {
-        char text[160];
-        snprintf(text, sizeof text, "The job couldn't be started: %s. Nothing was done.",
-                 error_name(err));
-        say(r, KUI_C_DANGER, text);
-        return;
     }
-    }
+    answered(app, r, err);
+}
+
+/* The timer while the secure screen asks: the same request again. */
+static void ask_again(kui_app *app, struct rootask *r)
+{
+    int err = r->start != NULL ? r->start(r) : -ENOSYS;
+    answered(app, r, err);
 }
 
 static void follow(kui_app *app, struct rootask *r)
@@ -391,9 +490,7 @@ static void follow(kui_app *app, struct rootask *r)
     int ended = r->poll != NULL ? r->poll(r, &code) : -ENOSYS;
     if (ended == 0)
         return;
-    if (r->poll_timer > 0)
-        (void)kui_timer_stop(app, r->poll_timer);
-    r->poll_timer = 0;
+    stop_poll(app, r);
     r->phase = ROOTASK_DONE;
     char line[200];
     rootask_last_line(r, line, sizeof line);
@@ -427,7 +524,12 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
     struct rootask *r = state;
     /* Our own timers; everything else only from the person. */
     if (m->msg == ROOT_MSG_POLL) {
-        follow(app, r);
+        if (m->source != KUI_SOURCE_PROGRAM)
+            return;                     /* ours alone */
+        if (r->phase == ROOTASK_SECURE)
+            ask_again(app, r);
+        else
+            follow(app, r);
         return;
     }
     if (m->msg == ROOT_MSG_SHOWN || m->msg == ROOT_MSG_ARM) {
@@ -459,7 +561,14 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
         if (!r->armed && r->phase == ROOTASK_ASKING) {
             r->armed = true;
             rootask_wipe(r);
-            (void)kui_timer_start(app, ROOT_MSG_FOCUS, 1, false);
+            if (r->action == WM_ROOT_CREATE_ACCOUNT) {
+                (void)kui_timer_start(app, ROOT_MSG_FOCUS, 1, false);
+            } else if (!r->auto_started) {
+                /* Nothing to type here: on to the secure screen at once
+                 * (K1400). Once - after an answer the person presses OK. */
+                r->auto_started = true;
+                try_it(app, r);
+            }
         }
         return;
     }
@@ -471,20 +580,16 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
     if (m->source != KUI_SOURCE_PERSON)
         return;
     switch (m->msg) {
-    case ROOT_MSG_PASSWORD:
-        if (r->phase == ROOTASK_ASKING) {
-            take_text(r->password, sizeof r->password, m);
-            if (m->value == KUI_EDIT_SUBMIT)
-                try_it(app, r);
-        }
-        break;
     case ROOT_MSG_FRESH:
         if (r->phase == ROOTASK_ASKING)
             take_text(r->fresh, sizeof r->fresh, m);
         break;
     case ROOT_MSG_AGAIN:
-        if (r->phase == ROOTASK_ASKING)
+        if (r->phase == ROOTASK_ASKING) {
             take_text(r->again, sizeof r->again, m);
+            if (m->value == KUI_EDIT_SUBMIT)
+                try_it(app, r);
+        }
         break;
     case ROOT_MSG_OK:
         try_it(app, r);
@@ -532,10 +637,11 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
     bool typing = asking && r->armed;   /* the fields and OK: not before armed */
     char who[sizeof r->who + 48];
     snprintf(who, sizeof who, "%s asks to do this as root:", r->who);
+    const char *ok = r->action == WM_ROOT_CREATE_ACCOUNT ? "Continue" : r->ok_label;
     kui_column(ui, KUI_KEY("rootask"), .width = KUI_FIXED(w), .height = KUI_FIXED(h)) {
         kui_column(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW, .gap = 10,
                    .pad = { .left = 24, .right = 24, .top = 18, .bottom = 12 }) {
-            kui_text(ui, "The administrator's password is needed", KUI_KEY("title"),
+            kui_text(ui, "Root's password is needed", KUI_KEY("title"),
                      .width = KUI_GROW, .height = KUI_FIXED(24), .font = KUI_FONT(KUI_F_STRONG));
             kui_text(ui, who, KUI_KEY("who"), .width = KUI_GROW, .height = KUI_FIXED(20),
                      .color = KUI_TOKEN(KUI_C_TEXT_2), .name = who);
@@ -577,13 +683,11 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
                              .placeholder = "The same again",
                              .flags = typing ? 0 : KUI_DISABLED);
             }
-            kui_text(ui, "Root's password", KUI_KEY("password-label"), .width = KUI_GROW,
-                     .height = KUI_FIXED(18), .font = KUI_FONT(KUI_F_CAPTION),
-                     .color = KUI_TOKEN(KUI_C_TEXT_3));
-            kui_password(ui, r->password, KUI_KEY("password"), .msg = ROOT_MSG_PASSWORD,
-                         .max_length = ROOTASK_SECRET - 1, .width = KUI_GROW,
-                         .height = KUI_FIXED(32), .name = "Root's password",
-                         .flags = typing ? 0 : KUI_DISABLED);
+            /* K1400: where root's password is typed - never here. */
+            kui_text(ui, ROOTASK_SECURE_NOTE, KUI_KEY("secure-note"), .width = KUI_GROW,
+                     .height = KUI_FIXED(36), .flags = KUI_WRAP,
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_2),
+                     .name = ROOTASK_SECURE_NOTE);
         }
         if (r->info[0] != '\0')
             kui_infobar(ui, kui_key("info"), r->info_color, r->info, ROOT_MSG_CLOSE);
@@ -591,11 +695,14 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
         kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(56), .gap = 8,
                 .pad = KUI_EDGES_XY(24, 12), .align_y = KUI_CENTER,
                 .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
-            if (r->phase == ROOTASK_WORKING) {
+            if (r->phase == ROOTASK_WORKING || r->phase == ROOTASK_SECURE) {
+                const char *doing = r->phase == ROOTASK_WORKING
+                                        ? "Working as root..."
+                                        : "Waiting for root's password on the secure screen...";
                 kui_spinner(ui, KUI_KEY("spinner"), .width = KUI_FIXED(20),
                             .height = KUI_FIXED(20));
-                kui_text(ui, "Working as root...", KUI_KEY("working"), .width = KUI_GROW,
-                         .height = KUI_GROW, .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_text(ui, doing, KUI_KEY("working"), .width = KUI_GROW, .height = KUI_GROW,
+                         .color = KUI_TOKEN(KUI_C_TEXT_2), .name = doing);
             } else {
                 kui_text(ui, "Only your own keys count here.", KUI_KEY("note"),
                          .width = KUI_GROW, .height = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
@@ -609,7 +716,7 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
                 kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = ROOT_MSG_CANCEL,
                            .width = KUI_FIXED(110), .height = KUI_FIXED(32),
                            .flags = asking ? 0 : KUI_DISABLED);
-                kui_button(ui, r->ok_label, KUI_KEY("ok"), .msg = ROOT_MSG_OK,
+                kui_button(ui, ok, KUI_KEY("ok"), .msg = ROOT_MSG_OK,
                            .variant = KUI_BUTTON_PRIMARY, .width = KUI_FIXED(110),
                            .height = KUI_FIXED(32), .flags = typing ? 0 : KUI_DISABLED);
             }

@@ -3,25 +3,34 @@
  * docs/TOOLKIT.md section 9).
  *
  * A program asked the desktop for one of the system's root jobs (install
- * or remove an app, create or delete an account); the desktop starts
- * `portalk root ...` for it, as the person, and this window says who asks
- * for what and takes root's password - the one place outside the login
- * and lock screens where it is typed. The kernel checks the password
- * and starts the job as root, and only for this program started by the
- * desktop (abi/syscall.h LOGIN_ROOT_RUN, session/rootrun.c); the job's
- * last line of output is shown, and the program hears only "done",
- * "cancelled" or "failed".
+ * or remove an app, create or delete an account, a program as root); the
+ * desktop starts `portalk root ...` for it, as the person, and this
+ * window says who asks for what. ROOT'S PASSWORD IS NOT TYPED HERE
+ * (audit 15 r3 F1, owner 31 December 2026, K1400): any full-screen
+ * program could draw a perfect copy of this window. Once the window is
+ * armed (a new account: once its password is typed twice and OK pressed)
+ * the dialog hands the request to the kernel, which shows it on its
+ * SECURE SCREEN - the one Ctrl+Alt+Del uses: the desktop and every
+ * program hidden, all input to it - with who asks (the kernel's own name
+ * for the program, the title it gave, an agent's mark) and what for, and
+ * takes root's password there (abi/syscall.h "ROOT'S PASSWORD ON THE
+ * SECURE SCREEN", session/rootprompt.c). Meanwhile the dialog is in phase
+ * SECURE and asks the kernel again every ROOTASK_POLL_MS. The kernel
+ * starts the job as root only for this program started by the desktop
+ * (LOGIN_ROOT_RUN, session/rootrun.c); the job's last line of output is
+ * shown, and the program hears only "done", "cancelled" or "failed".
+ * Wrong passwords are said, and waited out, on the secure screen: this
+ * program never sees one. A refusal there (Cancel, Esc) is Cancel here.
  *
  * While the window is up the desktop keeps it on top and focused, ends
  * full screen, and ignores presses outside it (desktop/portal.c, K484).
- * Only the person's own input counts here (KUI_SOURCE_PERSON; a password
- * field takes no agent's typing anyway): no program or agent presses OK.
- * Nothing can be typed in for ROOTASK_ARM_MS after it is really in
- * front of the person - its first frame on the screen, shown and the
- * active window (kui_app_def.shown_msg, K486), however slow the machine -
- * so a root password typed for another window (a Terminal's sudo) as
- * the dialog pops up never lands in it and submits. Arming is once: the
- * desktop keeps the dialog in front, so it isn't taken back.
+ * Only the person's own input counts here (KUI_SOURCE_PERSON): no program
+ * or agent presses OK. Nothing happens for ROOTASK_ARM_MS after it is
+ * really in front of the person - its first frame on the screen, shown
+ * and the active window (kui_app_def.shown_msg, K486), however slow the
+ * machine - so the person sees which window asked before the screen
+ * changes, and typing meant for another window never lands in a new
+ * account's password field. Arming is once.
  *
  * AN INSTALL (K487): the dialog reads the package itself, as the person,
  * whole into memory (apppackage.h, kapp_image_load), and shows the app's
@@ -35,7 +44,7 @@
  * administrative privileges"): the argument is the command line, its
  * program a full path. The dialog reads it as the Task Manager did
  * (startup_parse_command) and shows the exact program and every
- * argument before the password; a program that is not the boot image's
+ * argument before anything is asked; a program that is not the boot image's
  * own /bin/NAME, or is the session's or a service's own
  * (login_root_program_ok, the kernel's rule), is refused there and then,
  * the rule named, Close only (-EPERM to the program). The kernel checks
@@ -60,10 +69,10 @@
 enum {
     ROOT_MSG_OK = 1,
     ROOT_MSG_CANCEL,        /* also the window's X and Esc                   */
-    ROOT_MSG_PASSWORD,      /* root's password field                         */
     ROOT_MSG_FRESH,         /* create: the new account's password            */
     ROOT_MSG_AGAIN,         /* ... again                                     */
-    ROOT_MSG_POLL,          /* the timer: has the job printed or ended?      */
+    ROOT_MSG_POLL,          /* the timer: has the secure screen answered (phase
+                               SECURE), has the job printed or ended?        */
     ROOT_MSG_FOCUS,         /* the timer: the keys to the first field        */
     ROOT_MSG_CLOSE,         /* after the job: close                          */
     ROOT_MSG_ARM,           /* the timer: ROOTASK_ARM_MS after it showed      */
@@ -73,7 +82,7 @@ enum {
 };
 
 #define ROOTASK_WIDTH      520      /* the window, in points                 */
-#define ROOTASK_HEIGHT     312
+#define ROOTASK_HEIGHT     280
 #define ROOTASK_NEW_EXTRA  120      /* create: the two new-password fields    */
 #define ROOTASK_POLL_MS    100
 #define ROOTASK_ARM_MS     800      /* nothing can be typed in before this   */
@@ -88,11 +97,19 @@ enum {
 #define ROOTASK_WHAT       (FILE_PATH_MAX * 2)
 /* A program as root shows at most this many lines (wrapped as the dialog
  * draws them, at the usual text size): a longer one is refused, so the
- * person always sees the whole command before the password. */
+ * person always sees the whole command before anything is asked. */
 #define ROOTASK_WHAT_LINES 12
 #define ROOTASK_WHAT_W     448      /* the job's text: 520 - 2 * 24 - 2 * 12  */
 
-enum rootask_phase { ROOTASK_ASKING, ROOTASK_WORKING, ROOTASK_DONE };
+/* ASKING: the window shows the job (a new account: its password fields);
+ * SECURE: the kernel's secure screen asks for root's password (K1400);
+ * WORKING: the job runs as root; DONE: its answer, Close only. */
+enum rootask_phase { ROOTASK_ASKING, ROOTASK_SECURE, ROOTASK_WORKING, ROOTASK_DONE };
+
+/* What the window says about root's password (K1400). */
+#define ROOTASK_SECURE_NOTE                                                         \
+    "Root's password is asked for on Kovalen's secure screen: the screen changes " \
+    "and only Kovalen draws there. A password box in a window is never the real one."
 
 struct rootask {
     uint8_t  action;                    /* WM_ROOT_*                        */
@@ -109,7 +126,12 @@ struct rootask {
      * got (main.c's start sets it). */
     struct startup_entry run;
     int64_t  started_pid;
-    char     password[ROOTASK_SECRET];  /* root's; wiped after each try     */
+    /* K1400: the asking program and its window's title as the desktop
+     * named them (the kernel checks the pid and shows its own name for
+     * it), and the person's look, read from kui when the request starts:
+     * the secure screen shows it in the same theme and text size. */
+    struct login_root_ask ask;
+    bool     auto_started;              /* the secure screen was asked once */
     char     fresh[ROOTASK_SECRET];     /* create: the new account's        */
     char     again[ROOTASK_SECRET];
     enum rootask_phase phase;
@@ -122,9 +144,13 @@ struct rootask {
     int      arm_timer;                 /* its id while counting, else 0    */
     int      focus_tries;
     int      poll_timer;                /* its id while working, else 0     */
-    /* The job (main.c's, or the selftest's). start: check root's password
-     * and start it -> 0, or the kernel's error (-EACCES wrong, -EAGAIN
-     * wait, -ENOKEY root has its built-in password, -EPERM ...). poll:
+    /* The job (main.c's, or the selftest's). start: hand the request and
+     * r->ask to the kernel; called again every ROOTASK_POLL_MS while the
+     * secure screen asks, with the same request -> 0 started,
+     * -EINPROGRESS still asking, or the kernel's answer (-ECANCELED
+     * refused there, -ETIMEDOUT, -ENOKEY root has its built-in password,
+     * -EBUSY, -EPERM ...; abi/syscall.h). After any answer but
+     * -EINPROGRESS the next call is a new request. poll:
      * append what it printed (rootask_output) -> 0 running, 1 ended with
      * *exit_code, or an error (it can't be followed any more). */
     int  (*start)(struct rootask *r);
@@ -147,6 +173,10 @@ void rootask_tell_refusal(struct rootask *r);
 /* Ready the dialog. False for arguments the desktop never sends. */
 bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const char *who,
                   const char *argument);
+/* K1400: the asking program's pid and window title, as the desktop sent
+ * them (shown on the secure screen; the kernel checks the pid). False for
+ * a pid that is no pid or a title too long - the desktop never sends one. */
+bool rootask_asker(struct rootask *r, const char *pid, const char *title);
 /* K539: read r->argument as a command line into r->run and describe it,
  * or refuse it (rootask_init does this for WM_ROOT_RUN_PROGRAM). */
 void rootask_read_command(struct rootask *r);
@@ -163,10 +193,11 @@ void rootask_package_refused(struct rootask *r, const char *why);
 void rootask_output(struct rootask *r, const char *bytes, size_t length);
 /* The job's last non-empty line of output ("" if none) into out. */
 void rootask_last_line(const struct rootask *r, char *out, size_t size);
-/* Wipe every password the dialog holds. */
+/* Wipe the new account's password (the only one the dialog holds). */
 void rootask_wipe(struct rootask *r);
-/* The keys to the first field (a timer, after the first frame): 0, or
- * -ENOENT before there is one. */
+/* The keys to the first field (a timer, after the first frame; a new
+ * account's password - the only fields there are): 0, or -ENOENT before
+ * there is one or for another job. */
 int  rootask_focus(kui_ui *ui, const struct rootask *r);
 void rootask_view(kui_ui *ui, const void *state, void *user);
 void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *user);

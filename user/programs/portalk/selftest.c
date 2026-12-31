@@ -1199,11 +1199,13 @@ static void micask_picture(const char *name, const struct kui_choices *choices, 
 
 /* ------------------------------------------------- the root dialog -- */
 
-/* The job, faked: start answers start_gives (and notes what it was given),
- * poll prints poll_prints and ends after poll_rounds with poll_code. */
+/* The job, faked: start answers start_gives - -EINPROGRESS while "the
+ * secure screen asks" (K1400) - and notes what it was given; poll prints
+ * poll_prints and ends after poll_rounds with poll_code. */
 static int start_gives, start_calls, poll_rounds, poll_code;
 static const char *poll_prints;
-static char started_password[ROOTASK_SECRET], started_fresh[ROOTASK_SECRET];
+static char started_fresh[ROOTASK_SECRET];
+static struct login_root_ask started_ask;
 static kui_app *root_app;
 
 static int fake_start(struct rootask *r)
@@ -1211,8 +1213,8 @@ static int fake_start(struct rootask *r)
     start_calls++;
     if (r->action == WM_ROOT_RUN_PROGRAM && start_gives == 0)
         r->started_pid = 4242;          /* what the kernel would give */
-    strlcpy(started_password, r->password, sizeof started_password);
     strlcpy(started_fresh, r->fresh, sizeof started_fresh);
+    started_ask = r->ask;
     return start_gives;
 }
 
@@ -1254,20 +1256,39 @@ static void fake_refused(struct rootask *r)
     refusals_told++;
 }
 
+/* Ready and armed. With an app, a job other than a new account goes to
+ * the secure screen as it arms (K1400): it is then in phase SECURE, the
+ * fake kernel "asking" (-EINPROGRESS); root_answer gives its answer. */
 static void root_ready(struct rootask *r, uint32_t action, uint32_t option, const char *argument)
 {
     r->start = fake_start;
     r->poll = fake_poll;
     r->refused = fake_refused;
     CHECK(rootask_init(r, action, option, "Settings (settings)", argument));
+    CHECK(rootask_asker(r, "77", "Settings"));
+    start_gives = -EINPROGRESS;
+    poll_rounds = 0;
+    poll_code = 0;
+    poll_prints = NULL;
     if (root_app != NULL)
         root_arm(r);
     else
         r->armed = true;
     start_calls = 0;
-    poll_rounds = 0;
-    poll_code = 0;
-    poll_prints = NULL;
+}
+
+/* The secure screen's answer reaches the dialog at its next poll. */
+static void root_answer(struct rootask *r, int err)
+{
+    start_gives = err;
+    root_send(r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
+}
+
+static void root_stop_timer(struct rootask *r)
+{
+    if (r->poll_timer > 0 && root_app != NULL)
+        (void)kui_timer_stop(root_app, r->poll_timer);
+    r->poll_timer = 0;
 }
 
 static bool all_zero(const char *p, size_t n)
@@ -1278,20 +1299,11 @@ static bool all_zero(const char *p, size_t n)
     return true;
 }
 
-/* Typed into the real dialog (the toolkit's own field): after a wrong
- * password the field is empty again, so the next try is only what is
- * typed next - not appended to the wrong one. */
+/* Typed into the real dialog (the toolkit's own field). */
 static void root_type(kui_app *app, const char *text)
 {
     struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
                            .text_len = (uint32_t)strlen(text) };
-    kui_app_event(app, &e);
-    (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
-}
-
-static void root_key(kui_app *app, uint32_t key)
-{
-    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key };
     kui_app_event(app, &e);
     (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
 }
@@ -1421,10 +1433,13 @@ static void test_package_image(void)
     dir_delete(DIR "/pkg");
 }
 
+/* The real dialog (the toolkit's own fields): a new account's password
+ * reaches the model; any other job has no field at all - root's password
+ * is never typed in a window (K1400). */
 static void test_root_typing(void)
 {
     static struct rootask r;
-    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_ready(&r, WM_ROOT_CREATE_ACCOUNT, 0, "sam");
     struct kui_app_def def = { .size = sizeof def, .state = &r, .view = rootask_view,
                                .update = rootask_update };
     kui_app *app = NULL;
@@ -1437,16 +1452,26 @@ static void test_root_typing(void)
     }
     CHECK_EQ(rootask_focus(kui_app_ui(app), &r), 0);
     (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
-    start_gives = -EACCES;
-    root_type(app, "not it");
-    root_key(app, KUI_KEY_ENTER);
-    CHECK_EQ(start_calls, 1);
-    CHECK_STR(started_password, "not it");
-    start_gives = -EPERM;
-    root_type(app, "right");
-    root_key(app, KUI_KEY_ENTER);
-    CHECK_EQ(start_calls, 2);
-    CHECK_STR(started_password, "right");
+    root_type(app, "sunny day");
+    CHECK_STR(r.fresh, "sunny day");
+    rootask_wipe(&r);
+    kui_app_destroy(app);
+    app = NULL;
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    if (kui_app_create(&def, &app) < 0 || kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT) < 0) {
+        printf("portalk selftest: FAILED: no app for the root dialog\n");
+        failures++;
+        if (app != NULL)
+            kui_app_destroy(app);
+        return;
+    }
+    CHECK_EQ(rootask_focus(kui_app_ui(app), &r), -ENOENT);
+    /* No password field anywhere in what a reader (or an agent) sees. */
+    static char tree[16384];
+    size_t n = kui_meaning(kui_app_ui(app), tree, sizeof tree);
+    CHECK(n > 0 && n < sizeof tree);
+    CHECK(strstr(tree, "password name=") == NULL);
+    CHECK(strstr(tree, "secure screen") != NULL);
     kui_app_destroy(app);
 }
 
@@ -1468,13 +1493,29 @@ static void test_root(void)
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", ""));
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", NULL));
     CHECK(r.start == fake_start);                       /* kept by init */
+    /* K1400: the asker's pid and title as the desktop sends them. */
+    CHECK(rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", "paint"));
+    CHECK(rootask_asker(&r, "123", "Settings"));
+    CHECK_EQ(r.ask.asker, 123);
+    CHECK_STR(r.ask.title, "Settings");
+    CHECK_EQ(r.ask.version, LOGIN_ROOT_ASK_VERSION);
+    CHECK(rootask_asker(&r, "9", ""));
+    CHECK(!rootask_asker(&r, "", "x"));
+    CHECK(!rootask_asker(&r, "-5", "x"));
+    CHECK(!rootask_asker(&r, "12a", "x"));
+    CHECK(!rootask_asker(&r, "1234567890123456789", "x"));
+    CHECK(!rootask_asker(&r, NULL, "x"));
+    CHECK(!rootask_asker(&r, "5", NULL));
+    char long_title[LOGIN_ROOT_TITLE_MAX + 1];
+    memset(long_title, 't', sizeof long_title - 1);
+    long_title[sizeof long_title - 1] = '\0';
+    CHECK(!rootask_asker(&r, "5", long_title));
 
     /* Nothing counts before the dialog is armed (typing meant for another
      * window as it popped up); arming wipes what came. */
     CHECK(rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", "paint"));
     start_calls = 0;
     start_gives = 0;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "early", KUI_EDIT_SUBMIT);
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(start_calls, 0);
     CHECK(!r.armed);
@@ -1495,21 +1536,58 @@ static void test_root(void)
     CHECK_EQ(r.arm_timer, 0);
     root_send(&r, ROOT_MSG_ARM, KUI_SOURCE_PROGRAM, NULL, early);
     CHECK(!r.armed);
+    CHECK_EQ(start_calls, 0);
+    /* K1400: armed, a job with nothing to type goes to the secure screen
+     * at once, in the person's look; the dialog waits, asking again on
+     * its timer with the same request until the answer. */
+    start_gives = -EINPROGRESS;
+    struct kui_choices look = *kui_get_choices(NULL);
+    look.dark = false;
+    look.high_contrast = true;
+    look.text_size = 150;
+    CHECK_EQ(kui_set_choices(kui_app_ui(root_app), &look), 0);
     root_arm(&r);
     CHECK(r.armed);
-    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK_EQ(start_calls, 1);
+    CHECK_EQ(r.phase, ROOTASK_SECURE);
+    CHECK(r.poll_timer > 0);
+    CHECK_EQ(started_ask.look, LOGIN_ROOT_LOOK_LIGHT | LOGIN_ROOT_LOOK_HIGH_CONTRAST);
+    CHECK_EQ(started_ask.text_size, 150);
+    look = *kui_get_choices(NULL);
+    look.dark = true;
+    look.high_contrast = false;
+    look.text_size = 100;
+    CHECK_EQ(kui_set_choices(kui_app_ui(root_app), &look), 0);
+    root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK_EQ(start_calls, 2);
+    CHECK_EQ(r.phase, ROOTASK_SECURE);
+    /* A poll from anyone but the dialog's own timer asks nothing. */
+    root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PERSON, NULL, 0);
+    root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_AGENT, NULL, 0);
+    CHECK_EQ(start_calls, 2);
+    /* Nothing the person, a program or an agent presses here changes it
+     * meanwhile: no Cancel (the secure screen's), no OK, no Esc. */
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
-    CHECK_EQ(start_calls, 0);                           /* nothing typed since */
+    root_send(&r, ROOT_MSG_CANCEL, KUI_SOURCE_PERSON, NULL, 0);
+    struct kui_msg esc = { .size = sizeof esc, .msg = ROOT_MSG_KEYS, .what = KUI_WHAT_KEY,
+                           .value = KUI_KEY_ESCAPE, .source = KUI_SOURCE_PERSON };
+    rootask_update(root_app, &r, &esc, NULL);
+    CHECK_EQ(start_calls, 2);
+    CHECK_EQ(r.phase, ROOTASK_SECURE);
+    /* Arming again (it left the front and came back) asks nothing more. */
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 1);
+    CHECK_EQ(r.arm_timer, 0);
+    root_stop_timer(&r);
 
     /* The job in plain words. */
     root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
     CHECK_STR(r.what, "Install the app in /home/person/hello.kapp");
     /* K487: an install is never asked for bytes the dialog didn't read
-     * and show: without its package, OK does nothing ... */
-    start_gives = 0;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
-    CHECK_EQ(start_calls, 0);
+     * and show: without its package, nothing goes to the secure screen ... */
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
     CHECK(strstr(r.info, "wasn't read") != NULL);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
     /* ... with it, the name, title and version are what is shown, and the
      * name and SHA-256 are what is asked for ... */
     struct appconf conf;
@@ -1524,30 +1602,33 @@ static void test_root(void)
     CHECK_STR(r.app_name, "hello-window");
     CHECK_STR(r.sha256, sha);
     CHECK_EQ(rootask_what_height(&r), 60);
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    start_gives = 0;
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(start_calls, 1);
     CHECK_EQ(r.phase, ROOTASK_WORKING);
     /* ... and one that can't be read or would be refused: said, Close
      * only, -EIO. */
-    if (r.poll_timer > 0)
-        (void)kui_timer_stop(root_app, r.poll_timer);
+    root_stop_timer(&r);
     root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
     rootask_package_refused(&r, "not a .kapp");
     CHECK_EQ(r.phase, ROOTASK_DONE);
     CHECK_EQ(r.status, -EIO);
     CHECK_STR(r.info, "This package can't be installed: not a .kapp.");
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(start_calls, 0);
     CHECK_EQ(rootask_what_height(&r), 22);              /* a short line: one line */
     test_package_image();
     root_ready(&r, WM_ROOT_UNINSTALL_APP, WM_ROOT_OPTION_DELETE, "paint");
     CHECK_STR(r.what, "Remove the app \"paint\", and delete its data");
+    root_stop_timer(&r);
     root_ready(&r, WM_ROOT_DELETE_ACCOUNT, 0, "sam");
     CHECK_STR(r.what, "Delete the account \"sam\" (its home folder is kept)");
     CHECK_EQ(r.status, -ECANCELED);                     /* closed before the end */
+    root_stop_timer(&r);
 
     /* The job's output: its end is kept, the last line shown plain. */
     root_ready(&r, WM_ROOT_DELETE_ACCOUNT, 0, "sam");
+    root_stop_timer(&r);
     static char long_text[3000];
     memset(long_text, 'a', sizeof long_text - 1);
     rootask_output(&r, long_text, sizeof long_text - 1);
@@ -1559,57 +1640,71 @@ static void test_root(void)
     rootask_last_line(&r, line, sizeof line);
     CHECK_STR(line, " [31mgone now");
 
-    /* Only the person's input counts: OK and the field from a program or
-     * an agent do nothing. */
+    /* The secure screen's answers. Not this time - said, asked again on
+     * the person's OK (from the person only): */
     root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_AGENT, "guess", KUI_EDIT_SUBMIT);
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PROGRAM, "guess", KUI_EDIT_SUBMIT);
+    root_answer(&r, -ETIMEDOUT);
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
+    CHECK_EQ(r.poll_timer, 0);
+    CHECK(strstr(r.info, "in time") != NULL);
+    start_gives = -EINPROGRESS;
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PROGRAM, NULL, 0);
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_AGENT, NULL, 0);
-    CHECK_EQ(start_calls, 0);
-    CHECK_STR(r.password, "");
-    /* No password: said, nothing started. */
-    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
-    CHECK_EQ(start_calls, 0);
-    CHECK(strstr(r.info, "Type root's password") != NULL);
-
-    /* A wrong password: said; the field is wiped; asked again. */
-    start_gives = -EACCES;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "wrong", KUI_EDIT_SUBMIT);
     CHECK_EQ(start_calls, 1);
-    CHECK_STR(started_password, "wrong");
-    CHECK(all_zero(r.password, sizeof r.password));
     CHECK_EQ(r.phase, ROOTASK_ASKING);
-    CHECK(strstr(r.info, "not root's password") != NULL);
-    start_gives = -EAGAIN;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", 0);
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
-    CHECK(strstr(r.info, "wait a little") != NULL);
-    start_gives = -ENOKEY;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 2);
+    CHECK_EQ(r.phase, ROOTASK_SECURE);
+    root_answer(&r, -EBUSY);
+    CHECK(strstr(r.info, "Another request") != NULL);
+    start_gives = -EINPROGRESS;
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    root_answer(&r, -ENOKEY);
     CHECK(strstr(r.info, "built-in password") != NULL);
-    start_gives = -EHOSTDOWN;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    start_gives = -EINPROGRESS;
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    root_answer(&r, -EHOSTDOWN);
     CHECK(strstr(r.info, "isn't answering") != NULL);
-    start_gives = -EPERM;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
-    CHECK(strstr(r.info, "does not allow") != NULL);
     CHECK_EQ(r.phase, ROOTASK_ASKING);
+    /* Refused for good: Close only. */
+    start_gives = -EINPROGRESS;
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    root_answer(&r, -EPERM);
+    CHECK(strstr(r.info, "does not allow") != NULL);
+    CHECK_EQ(r.phase, ROOTASK_DONE);
+    CHECK_EQ(r.status, -EPERM);
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_answer(&r, -ESRCH);
+    CHECK(strstr(r.info, "program that asked has ended") != NULL);
+    CHECK_EQ(r.phase, ROOTASK_DONE);
+    CHECK_EQ(r.status, -ECANCELED);
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_answer(&r, -EPIPE);
+    CHECK(strstr(r.info, "desktop that asked") != NULL);
+    CHECK_EQ(r.status, -ECANCELED);
+    /* Cancel (or Esc) on the secure screen: the program hears cancelled. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_answer(&r, -ECANCELED);
+    CHECK_EQ(r.status, -ECANCELED);
+    CHECK_EQ(r.phase, ROOTASK_DONE);
+    CHECK_EQ(r.poll_timer, 0);
 
-    /* The right one: working; Cancel can't stop a root job half way; the
-     * job's last line is the answer; Close ends the window. */
-    start_gives = 0;
+    /* The right password: working; Cancel can't stop a root job half way;
+     * the job's last line is the answer; Close ends the window. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
     poll_rounds = 2;
     poll_prints = "Removing paint...\npaint was uninstalled.\n";
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    root_answer(&r, 0);
     CHECK_EQ(r.phase, ROOTASK_WORKING);
     CHECK(r.poll_timer > 0);
     root_send(&r, ROOT_MSG_CANCEL, KUI_SOURCE_PERSON, NULL, 0);
+    rootask_update(root_app, &r, &esc, NULL);
     CHECK_EQ(r.phase, ROOTASK_WORKING);
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "more", KUI_EDIT_SUBMIT);
-    CHECK_EQ(start_calls, 6);                           /* once while working: never */
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 1);                           /* never again while working */
     for (int i = 0; i < 3; i++)
         root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK_EQ(start_calls, 1);
     CHECK_EQ(r.phase, ROOTASK_DONE);
     CHECK_EQ(r.status, 0);
     CHECK_STR(r.info, "paint was uninstalled.");
@@ -1619,15 +1714,17 @@ static void test_root(void)
     root_ready(&r, WM_ROOT_DELETE_ACCOUNT, WM_ROOT_OPTION_DELETE, "sam");
     poll_code = 1;
     poll_prints = "users: no account 'sam'\n";
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    root_answer(&r, 0);
     root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
     CHECK_EQ(r.status, -EIO);
     CHECK_STR(r.info, "users: no account 'sam'");
 
-    /* Create: the new password is checked first, then handed over and
-     * wiped with the rest. */
+    /* Create: nothing goes to the secure screen when armed; the new
+     * password is checked first (OK, or Enter in its second field), then
+     * handed over and wiped. */
     root_ready(&r, WM_ROOT_CREATE_ACCOUNT, 0, "sam");
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", 0);
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
+    CHECK_EQ(start_calls, 0);
     root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "abc", 0);
     root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "abc", 0);
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
@@ -1642,54 +1739,52 @@ static void test_root(void)
     CHECK_EQ(start_calls, 0);
     CHECK(strstr(r.info, "too long") != NULL);
     root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "sunny day", 0);
-    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny dau", 0);
-    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny dau", KUI_EDIT_SUBMIT);
     CHECK_EQ(start_calls, 0);
     CHECK(strstr(r.info, "not the same") != NULL);
     CHECK(all_zero(r.again, sizeof r.again));
-    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny day", 0);
-    poll_rounds = 1;
-    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    /* Not from an agent or a program. */
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_AGENT, "sunny day", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PROGRAM, "evil", 0);
+    CHECK(all_zero(r.again, sizeof r.again));
+    CHECK_STR(r.fresh, "sunny day");
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny day", KUI_EDIT_SUBMIT);
     CHECK_EQ(start_calls, 1);
+    CHECK_EQ(r.phase, ROOTASK_SECURE);
+    CHECK_STR(r.fresh, "sunny day");                    /* kept until it is handed over */
+    poll_rounds = 1;
+    root_answer(&r, 0);
+    CHECK_EQ(start_calls, 2);
     CHECK_STR(started_fresh, "sunny day");
-    CHECK(all_zero(r.password, sizeof r.password));
     CHECK(all_zero(r.fresh, sizeof r.fresh));
     CHECK(all_zero(r.again, sizeof r.again));
+    root_stop_timer(&r);
 
-    /* Cancel while asking: -ECANCELED, everything wiped. */
-    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "half", 0);
+    /* Cancel and Esc before the secure screen (a new account): -ECANCELED,
+     * everything wiped; Esc from a program does nothing. */
+    root_ready(&r, WM_ROOT_CREATE_ACCOUNT, 0, "sam");
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "half", 0);
     root_send(&r, ROOT_MSG_CANCEL, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(r.status, -ECANCELED);
-    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK(all_zero(r.fresh, sizeof r.fresh));
     CHECK_EQ(start_calls, 0);
-    /* Esc is Cancel (not a program's); while working it does nothing. */
-    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "half", 0);
-    struct kui_msg esc = { .size = sizeof esc, .msg = ROOT_MSG_KEYS, .what = KUI_WHAT_KEY,
-                           .value = KUI_KEY_ESCAPE, .source = KUI_SOURCE_PROGRAM };
+    root_ready(&r, WM_ROOT_CREATE_ACCOUNT, 0, "sam");
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "half", 0);
+    esc.source = KUI_SOURCE_PROGRAM;
     rootask_update(root_app, &r, &esc, NULL);
-    CHECK_STR(r.password, "half");
+    CHECK_STR(r.fresh, "half");
     esc.source = KUI_SOURCE_PERSON;
     rootask_update(root_app, &r, &esc, NULL);
     CHECK_EQ(r.status, -ECANCELED);
-    CHECK(all_zero(r.password, sizeof r.password));
-    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
-    start_gives = 0;
-    poll_rounds = 5;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
-    rootask_update(root_app, &r, &esc, NULL);
-    CHECK_EQ(r.phase, ROOTASK_WORKING);
-    if (r.poll_timer > 0)
-        (void)kui_timer_stop(root_app, r.poll_timer);
+    CHECK(all_zero(r.fresh, sizeof r.fresh));
     kui_app_destroy(root_app);
     root_app = NULL;
     test_root_typing();
 }
 
 /* K539: a program as root - the exact program and each argument shown,
- * anything but a boot-image /bin program refused before the password,
- * started (detached) means done; the kernel's own refusal said too. */
+ * anything but a boot-image /bin program refused before anything is
+ * asked, started (detached) means done; the kernel's own refusal said. */
 static void test_root_program(void)
 {
     static struct rootask r;
@@ -1702,16 +1797,12 @@ static void test_root_program(void)
     CHECK(rootask_what_height(&r) >= 48);            /* three lines */
     CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, WM_ROOT_OPTION_DELETE, "x", "/bin/files"));
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files sleep");
+    /* An agent's OK counts for nothing. */
     start_gives = 0;
-    /* An agent's OK and typing count for nothing. */
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_AGENT, "toor", KUI_EDIT_SUBMIT);
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_AGENT, NULL, 0);
     CHECK_EQ(start_calls, 0);
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", 0);
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(start_calls, 1);
-    CHECK(strcmp(started_password, "root pw") == 0);
-    CHECK(all_zero(r.password, sizeof r.password));
     CHECK(r.phase == ROOTASK_DONE && r.status == 0);
     CHECK(strstr(r.info, "Started /bin/files as root (process 4242)") != NULL);
     CHECK_EQ(r.poll_timer, 0);                       /* nothing to wait for */
@@ -1730,7 +1821,6 @@ static void test_root_program(void)
         root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, refused[i]);
         CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
         CHECK(strstr(r.info, "can't run as root") != NULL);
-        root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
         root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
         CHECK_EQ(start_calls, 0);
     }
@@ -1763,7 +1853,7 @@ static void test_root_program(void)
     rootask_tell_refusal(&r);
     CHECK_EQ(refusals_told, 2);         /* asked, not refused: nothing told */
     /* Owner, 25 December 2026: interpreters, shells and file writers are
-     * refused with the kernel's words, before the password. */
+     * refused with the kernel's words, before anything is asked. */
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/lua /tmp/x.lua");
     CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/fetch https://example.org -o /bin/x");
@@ -1777,7 +1867,7 @@ static void test_root_program(void)
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/service restart netk");
     CHECK(r.phase == ROOTASK_ASKING);
     start_gives = 0;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK(r.phase == ROOTASK_DONE && r.status == 0);
     CHECK(strstr(r.info, "Started service as root (process 4242). Its output isn't shown "
                          "here; to see it, use sudo in a terminal.") != NULL);
@@ -1787,7 +1877,7 @@ static void test_root_program(void)
      * the boot image's): said, Close only. */
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
     start_gives = -EPERM;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(start_calls, 1);
     CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
     CHECK(strstr(r.info, "kernel refused") != NULL);
@@ -1812,8 +1902,8 @@ static void test_root_program(void)
     }
     CHECK(login_root_text_shown_ok("caf\xC3\xA9 \xF0\x9F\x99\x82"));  /* é and an emoji */
     /* The longest line the dialog shows whole, and one character more:
-     * refused before the password, the rule named - never shown cut (the
-     * kernel would get it whole). Six arguments of W, grown together. */
+     * refused before anything is asked, the rule named - never shown cut
+     * (the kernel would get it whole). Six arguments of W, grown together. */
     {
         static char line[FILE_PATH_MAX];
         size_t longest = 0, over = 0;
@@ -1847,21 +1937,24 @@ static void test_root_program(void)
         }
         CHECK(longest > 0 && over == longest + 1);
     }
-    /* A wrong password: asked again, as for any job. */
+    /* Not answered in time: asked again on OK, as for any job. */
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
-    start_gives = -EACCES;
-    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "nope", KUI_EDIT_SUBMIT);
+    start_gives = -ETIMEDOUT;
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK(r.phase == ROOTASK_ASKING);
     start_gives = 0;
     rootask_wipe(&r);
 }
 
-/* The root dialog's look (TK5c), approved by the owner on 21 December 2026. */
-#define GOLDEN_ROOT              0x3acb8150b049527bull
-#define GOLDEN_ROOT_CREATE_LIGHT 0xf2b55a335d59c030ull
-#define GOLDEN_ROOT_DONE         0x874af86b43388dd9ull
+/* The root dialog's look (TK5c), approved by the owner on 21 December 2026;
+ * K1400 (31 December 2026): root's password field gone (it is typed on the
+ * secure screen), the note about it in its place, "Continue" for a new
+ * account, the window 32 points shorter. */
+#define GOLDEN_ROOT              0x92d80dd65f298abcull
+#define GOLDEN_ROOT_CREATE_LIGHT 0x48f01b0711cf4cafull
+#define GOLDEN_ROOT_DONE         0x467324f6ad3af0d4ull
 /* K539: a program as root, in the same look. */
-#define GOLDEN_ROOT_RUN          0x69c2ae4c8f8735f4ull
+#define GOLDEN_ROOT_RUN          0x2d7e5f3dd2dbd5f3ull
 
 static void root_picture(const char *name, const struct kui_choices *choices, uint32_t action,
                          const char *argument, int how, uint64_t expected)
@@ -1869,7 +1962,11 @@ static void root_picture(const char *name, const struct kui_choices *choices, ui
     checks++;
     static struct rootask r;
     root_ready(&r, action, 0, argument);
-    if (how == 1) {
+    if (how == 0) {
+        /* K1400: as the person sees it before it arms and the secure
+         * screen takes over (OK not yet pressable). */
+        r.armed = false;
+    } else if (how == 1) {
         strlcpy(r.fresh, "sunny day", sizeof r.fresh);
         strlcpy(r.again, "sunny", sizeof r.again);
         strlcpy(r.info, "The two new passwords are not the same.", sizeof r.info);
