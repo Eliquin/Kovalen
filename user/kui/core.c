@@ -61,6 +61,13 @@ const char *kui__name(const struct kui_ui *ui, const struct kui_node *n, size_t 
         *length = n->name_len;
         return ui->text + n->name;
     }
+    if (n->kind == KUI_PASSWORD) {
+        /* a password box's text is the secret (audit 15): with no name it
+         * is known by its placeholder, the hint the screen shows anyway,
+         * or by nothing; never by its text (TOOLKIT.md section 9) */
+        *length = n->placeholder_len;
+        return ui->text + n->placeholder;
+    }
     *length = n->text_len;
     return ui->text + n->text;
 }
@@ -261,6 +268,8 @@ int kui_create(const struct kui_config *cfg, kui_ui **out)
 
 #ifdef KUI_HOST
 void (*kui__test_text_freed)(const char *text, uint32_t size);
+void (*kui__test_paste_freed)(const char *buffer, size_t size);
+uint64_t kui__test_looks, kui__test_visits;
 #endif
 
 /* Wipe the frame text that held passwords (K522): a password box's text
@@ -278,11 +287,75 @@ static void wipe_secrets(struct kui_ui *ui)
     ui->secret_lo = ui->secret_hi = 0;
 }
 
+/* ------------------------------------------ messages' own texts (F10) -- */
+
+struct kui__text_copy *kui__copy_text(const char *text, uint32_t length)
+{
+    struct kui__text_copy *c = malloc(sizeof *c + (size_t)length + 1);
+    if (c == NULL)
+        return NULL;
+    c->next = NULL;
+    c->len = length;
+    if (length > 0)
+        memcpy(c->bytes, text, length);
+    c->bytes[length] = '\0';
+    return c;
+}
+
+void kui__copy_free(struct kui__text_copy *copy)
+{
+    free(copy);
+}
+
+/* The copies taken messages gave out: their promise (kui_msg.text, until
+ * the next event or kui_end) is over. */
+static void free_spent(struct kui_ui *ui)
+{
+    while (ui->spent != NULL) {
+        struct kui__text_copy *next = ui->spent->next;
+        kui__copy_free(ui->spent);
+        ui->spent = next;
+    }
+}
+
+int32_t kui__live_text_slot(const struct kui_ui *ui, kui_id element)
+{
+    for (uint32_t k = ui->msg_count; k-- > 0;) {
+        uint32_t at = (ui->msg_head + k) % KUI_MAX_MESSAGES;
+        if (ui->messages[at].element == element && ui->messages[at].text != NULL)
+            return ui->msg_copy[at] == NULL ? (int32_t)at : -1;
+    }
+    return -1;
+}
+
+void kui__keep_text(struct kui_ui *ui, int32_t slot, struct kui__text_copy *copy)
+{
+    ui->msg_copy[slot] = copy;
+    ui->messages[slot].text = copy->bytes;
+    ui->messages[slot].text_len = copy->len;
+}
+
+bool kui__post_owned(struct kui_ui *ui, const struct kui_msg *m, struct kui__text_copy *copy)
+{
+    if (ui->msg_count == KUI_MAX_MESSAGES) {
+        ui->msg_lost++;
+        return false;
+    }
+    uint32_t at = (ui->msg_head + ui->msg_count) % KUI_MAX_MESSAGES;
+    ui->messages[at] = *m;
+    kui__keep_text(ui, (int32_t)at, copy);
+    ui->msg_count++;
+    return true;
+}
+
 void kui_destroy(kui_ui *ui)
 {
     if (ui == NULL)
         return;
     wipe_secrets(ui);
+    free_spent(ui);
+    for (uint32_t i = 0; i < KUI_MAX_MESSAGES; i++)
+        kui__copy_free(ui->msg_copy[i]);
     for (uint32_t i = 0; i < ui->records.capacity; i++)
         kui__edit_free(ui->records.slots[i].edit);
     for (uint32_t i = 0; i < ui->old_records.capacity; i++)
@@ -1402,6 +1475,37 @@ static bool only_parts(struct kui_ui *ui, int32_t i, const struct kui_record *r,
     return true;
 }
 
+/* One node against what was drawn (diff's step); returns what it shows. */
+static struct gfx_rect diff_one(struct kui_ui *ui, int32_t i)
+{
+    struct gfx_damage *d = &ui->damage;
+    struct kui_node *n = &ui->nodes[i];
+    struct kui_record *r = kui__record(ui, n);
+    uint64_t look = kui__look(ui, i);
+    struct gfx_rect shown = kui__shown(ui, i);
+    if (r->fresh) {
+        gfx_damage_add(d, shown);
+    } else if (look != r->look || memcmp(&shown, &r->shown, sizeof shown) != 0) {
+        if (!only_parts(ui, i, r, shown)) {
+            gfx_damage_add(d, r->shown);
+            gfx_damage_add(d, shown);
+        }
+    }
+    r->fresh = false;
+    r->look = look;
+    r->version = n->painter.version;
+    r->shown = shown;
+    return shown;
+}
+
+/* A control and its template's parts (the tick: a spinner's arc). */
+static void diff_parts(struct kui_ui *ui, int32_t c)
+{
+    (void)diff_one(ui, c);
+    for (int32_t i = c + 1; i < (int32_t)ui->node_count && ui->nodes[i].owner == c; i++)
+        (void)diff_one(ui, i);
+}
+
 /* Compare every node with what was drawn and damage what differs; then
  * remember what is drawn now. `old` is the last frame's table (its
  * unmatched records went away), or NULL when only state changed. */
@@ -1410,24 +1514,10 @@ static void diff(struct kui_ui *ui, struct kui_table *old)
     struct gfx_damage *d = &ui->damage;
     gfx_damage_init(d, gfx_rect_make(0, 0, ui->width, ui->height));
     kui__ground_pass(ui);               /* nothing changes in the loop */
-    for (uint32_t i = 0; i < ui->node_count; i++) {
-        struct kui_node *n = &ui->nodes[i];
-        struct kui_record *r = kui__record(ui, n);
-        uint64_t look = kui__look(ui, (int32_t)i);
-        struct gfx_rect shown = kui__shown(ui, (int32_t)i);
-        if (r->fresh) {
-            gfx_damage_add(d, shown);
-        } else if (look != r->look || memcmp(&shown, &r->shown, sizeof shown) != 0) {
-            if (!only_parts(ui, (int32_t)i, r, shown)) {
-                gfx_damage_add(d, r->shown);
-                gfx_damage_add(d, shown);
-            }
-        }
-        r->fresh = false;
-        r->look = look;
-        r->version = n->painter.version;
-        r->shown = shown;
-    }
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        (void)diff_one(ui, (int32_t)i);
+    ui->ink = KUI__INK_SHOWN;           /* what each shows is known; its ink
+                                           is found if painting needs it */
     kui__ground_pass_end(ui);
     if (old != NULL)
         for (uint32_t i = 0; i < old->capacity; i++)
@@ -1489,6 +1579,7 @@ int kui_end(kui_ui *ui)
         fail(ui, -EINVAL);
         return ui->error;
     }
+    free_spent(ui);                     /* the taken messages' texts' time is up */
     if (ui->skipped_depth > 0 || ui->open_depth > 0 || ui->element_depth > 0)
         fail(ui, -EINVAL);              /* an open without its close */
     else if (ui->tip_shown != 0)
@@ -1644,6 +1735,19 @@ int kui_end(kui_ui *ui)
         }
     }
 
+    /* audit 15 (F5): the spinners, so the tick needn't look at every node */
+    ui->spinner_count = 0;
+    ui->spin_many = false;
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        if (ui->nodes[i].kind != KUI_SPINNER)
+            continue;
+        if (ui->spinner_count == KUI__SPINNERS) {
+            ui->spin_many = true;
+            break;
+        }
+        ui->spinners[ui->spinner_count++] = (int32_t)i;
+    }
+
     struct gfx_damage unpainted = ui->damage;
     diff(ui, &ui->old_records);
     /* the editing state of elements that went away: wiped and freed */
@@ -1665,12 +1769,36 @@ const struct gfx_damage *kui_damage(const kui_ui *ui)
     return &ui->damage;
 }
 
+/* Audit 15 (F6): each node's ink - where it and its subtree may paint:
+ * its area as the diff kept it (kui__shown) and its box inside its clip (a
+ * container's face, scroll bar, grid lines) - taken into its parent's,
+ * children after their parents in the array; so painting a damaged spot
+ * can pass over a whole subtree away from it (paint.c paint_node). */
+static void find_ink(struct kui_ui *ui)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        struct kui_node *n = &ui->nodes[i];
+        n->ink = gfx_rect_union(kui__record(ui, n)->shown, n->vis);
+    }
+    for (uint32_t i = ui->node_count; i-- > 1;) {
+        int32_t p = ui->nodes[i].parent;
+        if (p < 0)
+            continue;                   /* (a layer may have none) */
+        if ((uint32_t)p >= i)
+            return;                     /* not in order: no ink, every node visited */
+        ui->nodes[p].ink = gfx_rect_union(ui->nodes[p].ink, ui->nodes[i].ink);
+    }
+    ui->ink = KUI__INK_READY;
+}
+
 void kui_paint(kui_ui *ui, struct gfx_surface *s, bool all)
 {
     if (!ui->ended)
         return;
     if (all || ui->everything)
         gfx_damage_all(&ui->damage);
+    else if (ui->damage.count >= 2 && ui->ink == KUI__INK_SHOWN)
+        find_ink(ui);                   /* audit 15 (F6): spots, each a pass */
     for (uint32_t i = 0; i < ui->damage.count; i++)
         kui__paint_area(ui, s, ui->damage.rects[i]);
     gfx_damage_clear(&ui->damage);
@@ -3004,14 +3132,22 @@ uint32_t kui_tick(kui_ui *ui, uint64_t now_ms)
         uint64_t since = now_ms - ui->blink_from;
         if (since < 10000) {
             caret_off = (since / 530) % 2 == 1;
-            wait = (uint32_t)(530 - since % 530);
+            uint32_t blink = (uint32_t)(530 - since % 530);
+            if (blink < wait)           /* audit 15 (F4): a sooner tooltip or */
+                wait = blink;           /* submenu keeps its time             */
         }
     }
-    /* spinners: one turn a second, drawn at the screen's pace */
+    /* spinners: one turn a second, drawn at the screen's pace (kui_end
+     * listed them; audit 15, F5) */
     uint32_t phase = ui->spin_phase;
     bool spinning = false;
-    for (uint32_t i = 0; i < ui->node_count && !spinning; i++)
-        spinning = ui->nodes[i].kind == KUI_SPINNER && !gfx_rect_empty(ui->nodes[i].vis);
+    if (ui->spin_many) {
+        for (uint32_t i = 0; i < ui->node_count && !spinning; i++)
+            spinning = ui->nodes[i].kind == KUI_SPINNER && !gfx_rect_empty(ui->nodes[i].vis);
+    } else {
+        for (uint32_t k = 0; k < ui->spinner_count && !spinning; k++)
+            spinning = !gfx_rect_empty(ui->nodes[ui->spinners[k]].vis);
+    }
     if (spinning) {
         phase = (uint32_t)(now_ms % 1000);
         if (wait > 16)
@@ -3019,9 +3155,28 @@ uint32_t kui_tick(kui_ui *ui, uint64_t now_ms)
     }
     if (caret_off != ui->caret_off || phase != ui->spin_phase) {
         uint64_t before = gfx_damage_area(&ui->damage);
+        bool blinked = caret_off != ui->caret_off, turned = phase != ui->spin_phase;
         ui->caret_off = caret_off;
         ui->spin_phase = phase;
-        diff_more(ui);
+        /* audit 15 (F5): only what the blink and the turn change is
+         * compared - the focused box's editor, the spinners' parts - not
+         * the whole tree, which hashed every text box's text each time */
+        kui__ground_pass(ui);
+        if (blinked && f != KUI_NONE)
+            for (int32_t i = f + 1; i < (int32_t)ui->node_count && ui->nodes[i].owner == f; i++)
+                if (ui->nodes[i].kind == KUI_EDITOR)
+                    (void)diff_one(ui, i);
+        if (turned) {
+            if (ui->spin_many) {
+                for (uint32_t i = 0; i < ui->node_count; i++)
+                    if (ui->nodes[i].kind == KUI_SPINNER)
+                        diff_parts(ui, (int32_t)i);
+            } else {
+                for (uint32_t k = 0; k < ui->spinner_count; k++)
+                    diff_parts(ui, ui->spinners[k]);
+            }
+        }
+        kui__ground_pass_end(ui);
         if (gfx_damage_area(&ui->damage) != before)
             ui->tick_did |= KUI_REDRAW;
     }
@@ -3054,6 +3209,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
 {
     if (!ui->ended || ui->building || e == NULL || e->size < sizeof *e)
         return 0;
+    free_spent(ui);                     /* the taken messages' texts' time is up */
     kui_id hot = ui->hot, pressed = ui->pressed, focus = ui->focus, over = ui->over;
     kui_id shown_secret = ui->reveal;
     bool visible = ui->focus_visible, active = ui->window_active, moved = false;
@@ -3616,12 +3772,37 @@ bool kui_message(kui_ui *ui, struct kui_msg *out)
     if (ui->msg_count == 0 || out == NULL)
         return false;
     *out = ui->messages[ui->msg_head];
+    struct kui__text_copy *own = ui->msg_copy[ui->msg_head];
+    ui->msg_copy[ui->msg_head] = NULL;
     ui->msg_head = (ui->msg_head + 1) % KUI_MAX_MESSAGES;
     ui->msg_count--;
     kui__edit_taken(ui, out->element);      /* one fewer edit on its way */
+    if (own != NULL) {                      /* its own text (F10) */
+        own->next = ui->spent;
+        ui->spent = own;
+        return true;
+    }
     if (out->text != NULL) {
         /* a text message: its text is filled in now, not when it was sent -
-         * the buffer may have grown (and moved) since. */
+         * the buffer may have grown (and moved) since. Unless another hand
+         * wrote the box after it (audit 15, F10: an agent's kui_act_text
+         * between the person's typing and the program taking it): then the
+         * newest message of this hand before that write kept the text as it
+         * was (edit.c kui__act_text), and this one gives that, so the
+         * person's message never carries the agent's text. */
+        for (uint32_t k = 0; k < ui->msg_count; k++) {
+            uint32_t at = (ui->msg_head + k) % KUI_MAX_MESSAGES;
+            const struct kui_msg *later = &ui->messages[at];
+            if (later->element != out->element || later->text == NULL ||
+                ui->msg_copy[at] == NULL)
+                continue;
+            if (later->source == out->source && later->agent == out->agent) {
+                out->text = later->text;
+                out->text_len = later->text_len;
+                return true;
+            }
+            break;
+        }
         int32_t i = node_of(ui, out->element);
         const struct kui_edit *e = i != KUI_NONE ? ui->records.slots[ui->nodes[i].record].edit
                                                  : NULL;

@@ -158,6 +158,9 @@ static bool segment_hairline(const struct kui_ui *ui, int32_t i)
 uint64_t kui__look(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
+#ifdef KUI_HOST
+    kui__test_looks++;
+#endif
     struct kui_visual v;
     kui__visual(ui, i, &v);
     struct hasher k = { 0xCBF29CE484222325ull };
@@ -291,7 +294,9 @@ static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
     if (gfx_rect_empty(inner))
         return;
     if (n->p.flags & KUI_WRAP) {
-        gfx_draw_text_wrapped(s, f, inner, kui__text(ui, n), text_align(n->p.text_align), v->color);
+        /* the label's own length (audit 15, F7): as layout measured it */
+        gfx_draw_text_wrapped_n(s, f, inner, kui__text(ui, n), n->text_len,
+                                text_align(n->p.text_align), v->color);
         return;
     }
     /* One line. When it fits, it is placed as gfx_draw_text_in places it,
@@ -305,7 +310,7 @@ static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         line++;
     int32_t width = gfx_text_width_n(f, t, line);
     if (width > inner.w) {
-        gfx_draw_text_in(s, f, inner, t, text_align(n->p.text_align), v->color);
+        gfx_draw_text_in_n(s, f, inner, t, line, text_align(n->p.text_align), v->color);
         return;
     }
     int32_t x = inner.x;
@@ -901,10 +906,18 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
                        struct gfx_rect area)
 {
     const struct kui_node *n = &ui->nodes[i];
+#ifdef KUI_HOST
+    kui__test_visits++;
+#endif
     /* a leaf away from the area has nothing to draw there - but its area
      * includes the focus ring's margin (kui__shown), or a ring next to a
      * repainted neighbour would be painted over and not drawn again */
     if (n->first == KUI_NONE && !gfx_rect_overlaps(area, kui__shown(ui, i)))
+        return;
+    /* audit 15 (F6): nor has a container whose whole subtree paints away
+     * from it - one visit per damage rect to every container was
+     * O(rects x nodes) */
+    if (i != 0 && ui->ink == KUI__INK_READY && !gfx_rect_overlaps(area, n->ink))
         return;
     struct kui_visual v;
     kui__visual(ui, i, &v);
@@ -990,8 +1003,9 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
                     ui->theme.color[KUI_C_SHARE_LINE]);
             if (n->placeholder_len > 0) {
                 gfx_set_clip(s, gfx_rect_intersect(clip, n->r));
-                gfx_draw_text_in(s, kui__font(ui, n), n->r, ui->text + n->placeholder,
-                                 GFX_ALIGN_CENTER, ui->theme.color[KUI_C_TEXT_2]);
+                gfx_draw_text_in_n(s, kui__font(ui, n), n->r, ui->text + n->placeholder,
+                                   n->placeholder_len, GFX_ALIGN_CENTER,
+                                   ui->theme.color[KUI_C_TEXT_2]);
                 gfx_set_clip(s, clip);
             }
         }

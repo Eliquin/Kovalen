@@ -43,6 +43,7 @@ struct timer {
     uint32_t msg;
     uint32_t period;                    /* ms; 0: once                        */
     uint64_t due;
+    uint32_t source, agent;             /* whose update started it (audit 15) */
 };
 
 /* A task (kui_task_start): a slot is taken until its message is
@@ -54,6 +55,8 @@ struct kui_task {
     void    *data;
     struct kui_app *app;
     uint32_t source, agent;             /* who acted when it was started       */
+    uint64_t self;                      /* atomic: its worker (kui__thread_me)
+                                           while the work runs; 0 after       */
     bool     cancel;                    /* atomic: asked to stop              */
     bool     done;                      /* atomic: the work returned          */
     int64_t  result;                    /* written before done                */
@@ -99,7 +102,7 @@ struct kui_app {
     bool    typing;                     /* the newest step is still being typed */
     /* posts: a ring under a spin lock */
     uint32_t lock;
-    struct { uint32_t msg; int64_t value; } posts[KUI_POSTS];
+    struct { uint32_t msg; int64_t value; uint32_t source, agent; } posts[KUI_POSTS];
     uint32_t post_head, post_count;
     void  (*wake)(void *user);
     void   *wake_user;
@@ -108,6 +111,13 @@ struct kui_app {
     struct kui_task tasks[KUI_MAX_TASKS];
     int     next_task_id;
     const struct kui_msg *current;      /* the message update is handling     */
+    /* audit 15 (docs/AI.md 3.1): what an agent's update starts is the
+     * agent's doing. agent_live counts what can post for an agent - an
+     * agent's update running, an agent's task - so kui_post asks which
+     * thread it is on only then; update_thread is the UI thread's number
+     * while an update runs (0 between them). Both atomic. */
+    uint32_t agent_live;
+    uint64_t update_thread;
     /* 1.1: what the app asked of its window (kui_run looks each turn) */
     uint32_t title_serial;
     bool     front;
@@ -306,8 +316,14 @@ static void push_step(struct kui_app *app, const struct kui_msg *m)
 {
     /* typing goes on in the same box: the step from its first change stays */
     bool typing = m->what == KUI_WHAT_PRESS && m->text != NULL && m->value == KUI_EDIT_CHANGED;
-    if (typing && app->typing && app->undo_count > 0 && app->redo_count == 0 &&
-        app->undo[app->undo_count - 1].info.element == m->element)
+    /* ... by the same hand only (audit 15): an agent's change to the box
+     * the person types in is a step of its own, shown as the agent's and
+     * taken back alone (docs/AI.md 3.1), and so is the person's typing after
+     * it */
+    const struct kui_undo_info *last = app->undo_count > 0 ? &app->undo[app->undo_count - 1].info
+                                                           : NULL;
+    if (typing && app->typing && last != NULL && app->redo_count == 0 &&
+        last->element == m->element && last->source == m->source && last->agent == m->agent)
         return;
     void *copy = malloc(app->def.state_size);
     if (copy == NULL) {
@@ -344,7 +360,17 @@ static void run_update(struct kui_app *app, const struct kui_msg *m)
     app->undoable = false;
     app->swapped = false;
     app->current = m;                   /* who acted, for kui_task_start */
+    bool agent = m->source == KUI_SOURCE_AGENT;
+    uint64_t outer = __atomic_load_n(&app->update_thread, __ATOMIC_RELAXED);
+    if (agent) {                        /* its posts are the agent's too */
+        __atomic_store_n(&app->update_thread, kui__thread_me(), __ATOMIC_RELAXED);
+        __atomic_add_fetch(&app->agent_live, 1, __ATOMIC_SEQ_CST);
+    }
     app->def.update(app, app->def.state, m, app->def.user);
+    if (agent) {
+        __atomic_sub_fetch(&app->agent_live, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&app->update_thread, outer, __ATOMIC_RELAXED);
+    }
     app->current = NULL;
     app->in_update = false;
     if (app->undoable)
@@ -597,6 +623,17 @@ bool kui_app_done(const kui_app *app, int *code)
 
 /* -------------------------------------------------------- timers, posts -- */
 
+/* Who a timer or task started now acts for (audit 15, docs/AI.md 3.1):
+ * started while update handles an agent's message, the agent; else the
+ * program. */
+static void cause_of(const struct kui_app *app, uint32_t *source, uint32_t *agent)
+{
+    const struct kui_msg *cause = app->in_update ? app->current : NULL;
+    bool by_agent = cause != NULL && cause->source == KUI_SOURCE_AGENT;
+    *source = by_agent ? KUI_SOURCE_AGENT : KUI_SOURCE_PROGRAM;
+    *agent = by_agent ? cause->agent : 0;
+}
+
 int kui_timer_start(kui_app *app, uint32_t msg, uint32_t ms, bool repeat)
 {
     if (msg == 0 || ms == 0 || ms > TIMER_MAX_MS)
@@ -611,6 +648,7 @@ int kui_timer_start(kui_app *app, uint32_t msg, uint32_t ms, bool repeat)
         t->msg = msg;
         t->period = repeat ? ms : 0;
         t->due = app->now + ms;
+        cause_of(app, &t->source, &t->agent);
         return t->id;
     }
     return -E2BIG;
@@ -626,10 +664,37 @@ bool kui_timer_stop(kui_app *app, int id)
     return false;
 }
 
+/* Whose doing a kui_post is (audit 15): on the UI thread inside an
+ * agent's update, or on the worker of a task an agent's update started,
+ * the agent's; else the program's. Any thread may call it: the UI thread's
+ * number and each worker's are atomic, and only a worker sets its own. */
+static void post_cause(struct kui_app *app, uint32_t *source, uint32_t *agent)
+{
+    *source = KUI_SOURCE_PROGRAM;
+    *agent = 0;
+    if (__atomic_load_n(&app->agent_live, __ATOMIC_SEQ_CST) == 0)
+        return;                         /* no agent at work: no need to ask */
+    uint64_t me = kui__thread_me();
+    if (__atomic_load_n(&app->update_thread, __ATOMIC_RELAXED) == me) {
+        cause_of(app, source, agent);   /* the UI thread, in update */
+        return;
+    }
+    for (int i = 0; i < KUI_MAX_TASKS; i++) {
+        struct kui_task *t = &app->tasks[i];
+        if (__atomic_load_n(&t->self, __ATOMIC_ACQUIRE) == me) {
+            *source = t->source;        /* written before its worker began */
+            *agent = t->agent;
+            return;
+        }
+    }
+}
+
 int kui_post(kui_app *app, uint32_t msg, int64_t value)
 {
     if (msg == 0)
         return -EINVAL;
+    uint32_t source, agent;
+    post_cause(app, &source, &agent);
     lock(app);
     if (app->post_count == KUI_POSTS) {
         unlock(app);
@@ -638,6 +703,8 @@ int kui_post(kui_app *app, uint32_t msg, int64_t value)
     uint32_t at = (app->post_head + app->post_count) % KUI_POSTS;
     app->posts[at].msg = msg;
     app->posts[at].value = value;
+    app->posts[at].source = source;
+    app->posts[at].agent = agent;
     app->post_count++;
     void (*wake)(void *) = app->wake;
     void *user = app->wake_user;
@@ -652,7 +719,9 @@ int kui_post(kui_app *app, uint32_t msg, int64_t value)
 static int task_main(void *p)
 {
     struct kui_task *t = p;
+    __atomic_store_n(&t->self, kui__thread_me(), __ATOMIC_RELEASE);
     int64_t result = t->work(t->data, t);
+    __atomic_store_n(&t->self, 0, __ATOMIC_RELEASE);   /* its posts end here */
     t->result = result;
     __atomic_store_n(&t->done, true, __ATOMIC_RELEASE);
     /* wake the loop as kui_post does (the wake function is set before
@@ -665,6 +734,14 @@ static int task_main(void *p)
     if (wake != NULL)
         wake(user);
     return 0;
+}
+
+/* A task's slot given back (its worker joined, or never started). */
+static void task_free(struct kui_app *app, struct kui_task *t)
+{
+    if (t->source == KUI_SOURCE_AGENT)
+        __atomic_sub_fetch(&app->agent_live, 1, __ATOMIC_SEQ_CST);
+    t->id = 0;
 }
 
 int kui_task_start(kui_app *app, uint32_t msg, kui_task_fn work, void *data)
@@ -681,15 +758,24 @@ int kui_task_start(kui_app *app, uint32_t msg, kui_task_fn work, void *data)
     app->next_task_id = id == INT32_MAX ? 1 : id + 1;
     /* started while update handles an agent's message: the result is the
      * agent's doing too (its message says so, and so does its undo step) */
-    const struct kui_msg *cause = app->in_update ? app->current : NULL;
-    uint32_t source = cause != NULL && cause->source == KUI_SOURCE_AGENT ? KUI_SOURCE_AGENT
-                                                                         : KUI_SOURCE_PROGRAM;
-    *t = (struct kui_task){ .id = id, .msg = msg, .work = work, .data = data, .app = app,
-                            .source = source,
-                            .agent = source == KUI_SOURCE_AGENT ? cause->agent : 0 };
+    uint32_t source, agent;
+    cause_of(app, &source, &agent);
+    t->id = id;
+    t->msg = msg;
+    t->work = work;
+    t->data = data;
+    t->app = app;
+    t->source = source;
+    t->agent = agent;
+    t->result = 0;
+    __atomic_store_n(&t->self, 0, __ATOMIC_RELAXED);    /* kui_post reads it */
+    __atomic_store_n(&t->cancel, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->done, false, __ATOMIC_RELAXED);
+    if (source == KUI_SOURCE_AGENT)     /* its posts are the agent's */
+        __atomic_add_fetch(&app->agent_live, 1, __ATOMIC_SEQ_CST);
     int e = kui__thread_start(&t->thread, task_main, t);
     if (e < 0) {
-        t->id = 0;
+        task_free(app, t);
         return e;
     }
     return id;
@@ -728,15 +814,20 @@ uint32_t kui_tasks_running(const kui_app *app)
  * (internal.h: kui_app_destroy, and kui_run before it closes the pipe a
  * worker's wake writes to). Their data is the program's: no worker may
  * run on once the app is gone. */
-void kui__app_end_tasks(kui_app *app)
+void kui__app_cancel_tasks(kui_app *app)
 {
     for (int i = 0; i < KUI_MAX_TASKS; i++)
         if (app->tasks[i].id != 0)
             __atomic_store_n(&app->tasks[i].cancel, true, __ATOMIC_RELEASE);
+}
+
+void kui__app_end_tasks(kui_app *app)
+{
+    kui__app_cancel_tasks(app);
     for (int i = 0; i < KUI_MAX_TASKS; i++)
         if (app->tasks[i].id != 0) {
             kui__thread_join(app->tasks[i].thread);
-            app->tasks[i].id = 0;
+            task_free(app, &app->tasks[i]);
         }
 }
 
@@ -752,7 +843,7 @@ static void deliver_tasks(struct kui_app *app)
         struct kui_msg m = { .size = sizeof m, .msg = t->msg, .value = t->result,
                              .what = KUI_WHAT_TASK, .last = t->id,
                              .source = t->source, .agent = t->agent };
-        t->id = 0;                      /* free before update: it may start another */
+        task_free(app, t);              /* free before update: it may start another */
         run_update(app, &m);
     }
 }
@@ -780,11 +871,13 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
         }
         uint32_t msg = app->posts[app->post_head].msg;
         int64_t value = app->posts[app->post_head].value;
+        uint32_t source = app->posts[app->post_head].source;
+        uint32_t agent = app->posts[app->post_head].agent;
         app->post_head = (app->post_head + 1) % KUI_POSTS;
         app->post_count--;
         unlock(app);
         struct kui_msg m = { .size = sizeof m, .msg = msg, .value = value,
-                             .source = KUI_SOURCE_PROGRAM };
+                             .source = source, .agent = agent };
         run_update(app, &m);
     }
     /* timers that are due, the earliest first (one each per tick, so a
@@ -799,7 +892,7 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
         if (due == NULL || app->done)
             break;
         struct kui_msg m = { .size = sizeof m, .msg = due->msg, .value = due->id,
-                             .source = KUI_SOURCE_PROGRAM };
+                             .source = due->source, .agent = due->agent };
         if (due->period != 0)
             due->due = app->now + due->period;
         else

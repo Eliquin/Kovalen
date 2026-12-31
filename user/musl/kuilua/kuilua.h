@@ -60,6 +60,13 @@
  * as a C app in an endless loop does, and the desktop offers to close
  * it. An element closes even when an error inside it is caught (pcall).
  *
+ * PASSWORDS (audit 15, N5). ui:password's text and msg.text of a
+ * password box are Lua strings: Lua keeps strings unchanged until its
+ * collector frees them and never wipes them, so the toolkit's wipe (K522)
+ * can't reach a script's copies. A script that asks for a secret should
+ * use it at once and drop every reference (state.pw = nil); the password
+ * itself never reaches the meaning tree or an agent, as in C.
+ *
  * WHEN. ctl acts only in init and update; t only in app.selftest's own
  * lines (not from a view or an update it caused); ui only while view
  * runs. A handle kept for later refuses with a clear error.
