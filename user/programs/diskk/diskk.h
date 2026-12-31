@@ -69,9 +69,21 @@ struct diskk_decision {
     const struct diskk_rule *rule;          /* or NULL                         */
     const char *place;                      /* DISKK_MOUNT: "" or a folder     */
     bool read_only;
+    bool by_rule;                           /* the volume's own rule said never
+                                             * (SKIP) or read-only (MOUNT), not
+                                             * [all]                           */
 };
 void diskk_decide(const struct diskk_rules *r, const struct volume_device *v,
                   struct diskk_decision *out);
+
+/* A mount that failed with `err`: is it a passing refusal (no memory
+ * now, busy for a moment, interrupted) worth trying again? And after
+ * `tries` failed tries, is there another (at most DISKK_MOUNT_TRIES in
+ * all)? A lasting one (a bad file system, a refused folder, ejected,
+ * pulled out) is never tried again (audit 16 L4). */
+#define DISKK_MOUNT_TRIES 5
+bool diskk_mount_error_passing(int err);
+bool diskk_mount_again(int err, unsigned tries);
 
 int diskk_selftest(void);
 

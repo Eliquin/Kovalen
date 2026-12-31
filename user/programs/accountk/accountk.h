@@ -115,7 +115,14 @@ size_t accounts_format(const struct accountk_account *list, uint32_t next, char 
 bool   accounts_complete(const char *text, size_t size);
 
 #define ACCOUNTK_DEFAULT_ROOT_PASSWORD  "toor"
-#define ACCOUNTK_ITERATIONS             30000u  /* PBKDF2 rounds for new ones  */
+/* PBKDF2-HMAC-SHA256 rounds for every new hash (audit 16 M4, K997 part):
+ * 200 000, measured at about 0.18 s per check on a 2.1 GHz x86-64 core
+ * (the Legion's i7-10750H is as fast or faster; its vault's 600 000 took
+ * at most 1.45 s, so this is under 0.5 s even at that rate). A login
+ * waits for one check; accountk answers one request at a time. Hashes
+ * stored with fewer rounds (30 000 before) are still read, and made again
+ * with these at the account's next right password. */
+#define ACCOUNTK_ITERATIONS             200000u
 #define ACCOUNTK_TEST_ITERATIONS        2u      /* the kernel's tests          */
 
 /* ------------------------------------------------------ throttle.c -- */

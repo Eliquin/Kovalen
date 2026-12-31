@@ -49,6 +49,8 @@ void describe_exit_code(int code, char *buffer, size_t size)
 {
     if (code == EXIT_KILLED)
         snprintf(buffer, size, "killed");
+    else if (code == EXIT_OUT_OF_MEMORY)
+        snprintf(buffer, size, "ended by the kernel: out of memory");
     else if (EXIT_IS_CRASH(code))
         snprintf(buffer, size, "crashed: %s", exception_name_of(EXIT_CRASH_VECTOR(code)));
     else if (EXIT_IS_SIGNAL(code))

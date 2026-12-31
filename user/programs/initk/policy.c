@@ -187,6 +187,20 @@ static void after_end(struct initk_service *s, uint64_t now_ms, struct initk_ste
     run->deadline_ms = now_ms + pause;
 }
 
+/* Ready: with a watchdog, it must say it is alive within watchdog_s
+ * (audit 16 M5); without one, nothing waits. */
+static void arm_watchdog(struct initk_service *s, uint64_t now_ms)
+{
+    s->run.deadline_ms = s->watchdog_s != 0 ? now_ms + seconds_ms(s->watchdog_s) : 0;
+}
+
+bool initk_on_alive(struct initk_service *s, uint64_t now_ms)
+{
+    if (s->run.state == INITK_READY && s->watchdog_s != 0)
+        arm_watchdog(s, now_ms);
+    return false;
+}
+
 bool initk_on_started(struct initk_service *s, int64_t pid, uint64_t now_ms,
                       struct initk_step *step)
 {
@@ -217,6 +231,7 @@ bool initk_on_started(struct initk_service *s, int64_t pid, uint64_t now_ms,
         move(s, INITK_STARTING, now_ms, step, "%s", what);
         run->ready_since_ms = now_ms;
         move(s, INITK_READY, now_ms, step, "ready = started: ready at once");
+        arm_watchdog(s, now_ms);
     }
     return true;
 }
@@ -252,6 +267,7 @@ bool initk_on_ready(struct initk_service *s, uint64_t now_ms, struct initk_step 
     initk_format_ms(elapsed(now_ms, run->started_ms), took, sizeof took);
     run->ready_since_ms = now_ms;
     move(s, INITK_READY, now_ms, step, "said it is ready, after %s", took);
+    arm_watchdog(s, now_ms);
     return true;
 }
 
@@ -287,6 +303,12 @@ bool initk_on_exit(struct initk_service *s, int exit_code, uint64_t now_ms,
     case INITK_STOPPING:
         if (run->stop_cause == INITK_STOP_START_TIMEOUT && run->wanted) {
             snprintf(why, sizeof why, "not ready within %u s (then %s)", s->start_timeout_s,
+                     how);
+            after_end(s, now_ms, step, why);
+        } else if (run->stop_cause == INITK_STOP_WATCHDOG && run->wanted) {
+            /* A hang is a failure: its restart policy decides, and it
+             * counts in the window like a crash. */
+            snprintf(why, sizeof why, "silent past its %u s watchdog (then %s)", s->watchdog_s,
                      how);
             after_end(s, now_ms, step, why);
         } else if (run->wanted) {
@@ -336,7 +358,9 @@ bool initk_on_stop_request(struct initk_service *s, const char *why, uint64_t no
         move(s, INITK_STOPPED, now_ms, step, "%s; its restart is called off", why);
         return true;
     default:
-        return true;                /* stopped or failed: nothing runs */
+        /* Stopped or failed: nothing runs, nothing changes - the caller
+         * answers -EALREADY (abi/init.h; audit 16). It stays unwanted. */
+        return false;
     }
 }
 
@@ -359,9 +383,12 @@ bool initk_on_start_request(struct initk_service *s, const char *why, uint64_t n
     case INITK_WAITING:
         run->deadline_ms = now_ms;  /* no need to wait out the pause */
         return true;
+    case INITK_STARTING:
+    case INITK_READY:
+        return false;               /* already on its way or running: -EALREADY */
     default:
-        return true;                /* stopped (it starts when it may), running, or
-                                       stopping (it starts again once it has ended) */
+        return true;                /* stopped (it starts when it may), or stopping
+                                       (it starts again once it has ended) */
     }
 }
 
@@ -422,6 +449,16 @@ bool initk_tick(struct initk_service *s, uint64_t now_ms, struct initk_step *ste
         return true;
     case INITK_WAITING:
         return false;               /* initk_may_start() says yes now */
+    case INITK_READY:
+        if (s->watchdog_s != 0) {
+            char why[64];
+            snprintf(why, sizeof why, "did not say it is alive within %u s (watchdog)",
+                     s->watchdog_s);
+            terminate(s, INITK_STOP_WATCHDOG, now_ms, step, why);
+            return true;
+        }
+        run->deadline_ms = 0;
+        return false;
     default:
         run->deadline_ms = 0;       /* a stale deadline: nothing waits for it */
         return false;
@@ -435,7 +472,7 @@ uint64_t initk_next_deadline(const struct initk_registry *r)
         const struct initk_run *run = &r->services[i].run;
         if (run->deadline_ms != 0 && run->deadline_ms < next &&
             (run->state == INITK_STARTING || run->state == INITK_STOPPING ||
-             run->state == INITK_WAITING))
+             run->state == INITK_WAITING || run->state == INITK_READY))
             next = run->deadline_ms;
     }
     return next;
@@ -494,4 +531,11 @@ bool initk_core_missing(const struct initk_registry *r, int loaded, const char *
     }
     return !core_role(r, INITK_ROLE_ACCOUNTS, "account service", why, size) ||
            !core_role(r, INITK_ROLE_SESSION, "session service", why, size);
+}
+
+enum initk_power_next initk_power_after(int err, unsigned tries)
+{
+    if (err == 0 || err == -EBUSY)
+        return INITK_POWER_DONE;
+    return tries < INITK_POWER_TRIES ? INITK_POWER_AGAIN : INITK_POWER_RESCUE;
 }

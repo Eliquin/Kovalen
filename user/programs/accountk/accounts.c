@@ -502,9 +502,13 @@ static int commit(struct accountk_account *changed, uint32_t next)
         size_t length = accounts_format(changed, next, text, sizeof text);
         int err = accountk_io->store_replace(text, length);
         secure_zero(text, sizeof text);
-        if (err == -ENODEV) {
-            persistent = false;         /* the disk went: memory only */
-        } else if (err < 0) {
+        if (err < 0) {
+            /* -ENODEV too (audit 16 L5): the disk the accounts were kept
+             * on went away. Taking the change in memory only would answer
+             * "done" for a password that comes back at the next start (a
+             * leaked one, changed for that reason) - refused like K1022's
+             * -EROFS. Memory-only accounts are only for boots that never
+             * had a store (accounts_reload). */
             accountk_log("can't save the accounts: %s", error_name(-err));
             return err;
         }
@@ -854,9 +858,37 @@ static void event(const struct account_svc_request *r, uint32_t type, const char
     accountk_io->event(r->id, type, who, text);
 }
 
+/*
+ * A right password whose hash has fewer rounds than new ones get (made by
+ * an older accountk, ACCOUNTK_ITERATIONS was 30 000): made again now, with
+ * a fresh salt and today's rounds, and saved (audit 16 M4). This is the
+ * only moment it can be: the password itself is needed. If it can't be
+ * saved (a disk that takes no writes, the store locked, no random salt
+ * yet), the old hash stays - it still opens the account - and the next
+ * right password tries again; the login itself is never refused for it.
+ */
+static void upgrade_hash(const char *name, const char *password)
+{
+    static struct accountk_account copy[ACCOUNT_LIST_MAX];
+    memcpy(copy, table, sizeof copy);
+    struct accountk_account *a = find(copy, name);
+    uint32_t before = a != NULL ? a->iterations : 0;
+    int err = a != NULL ? set_password(a, password) : -ENOENT;
+    if (err == 0)
+        err = commit(copy, next_uid);
+    secure_zero(copy, sizeof copy);
+    if (err == 0)
+        accountk_log("%s: password hash made stronger (%u to %u PBKDF2 rounds); the password "
+                     "is unchanged", name, before, iterations_for_new);
+    else
+        accountk_log("%s: the password hash could not be made stronger now (%s); the old one "
+                     "still opens the account", name, error_name(-err));
+}
+
 /* Is it the password? The same work whether the account exists or not, so
  * the time taken says nothing about which names exist. */
-static int check(const struct account_svc_request *r, struct account_svc_answer *out)
+static int check(const struct account_svc_request *r, struct account_svc_answer *out,
+                 bool upgrade)
 {
     read_again_if_unreadable();
     uint64_t wait = throttle_wait_ms(r->name);
@@ -898,6 +930,8 @@ static int check(const struct account_svc_request *r, struct account_svc_answer 
         throttle_succeeded(r->name);
         out->uid = a.uid;
         out->gid = a.gid;
+        if (upgrade && !a.default_password && a.iterations < iterations_for_new)
+            upgrade_hash(r->name, r->secret);
     }
     secure_zero(&a, sizeof a);
     if (ok)
@@ -923,20 +957,32 @@ static int set(const struct account_svc_request *r, const char *password)
     memcpy(copy, table, sizeof copy);
     struct accountk_account *a = find(copy, r->name);
     int err = -ENOENT;
-    if (a != NULL) {
+    /* Root given the built-in password back (audit 16 L6; a test or a
+     * person putting it back): stored as the built-in one, so it must be
+     * changed again at the next login - never a well-known password
+     * without the mark. */
+    size_t d = sizeof ACCOUNTK_DEFAULT_ROOT_PASSWORD - 1;
+    bool built_in = a != NULL && a->uid == 0 && strlen(password) == d &&
+                    memcmp(password, ACCOUNTK_DEFAULT_ROOT_PASSWORD, d) == 0;
+    if (built_in) {
+        make_root(a);
+        err = commit(copy, next_uid);
+    } else if (a != NULL) {
         err = set_password(a, password);
         if (err == 0)
             err = commit(copy, next_uid);
     }
     secure_zero(copy, sizeof copy);
     if (err == 0)
-        event(r, SECURITY_EVENT_PASSWORD_CHANGED, r->name, "password changed");
+        event(r, SECURITY_EVENT_PASSWORD_CHANGED, r->name, built_in
+              ? "password set back to the built-in one: it must be changed at the next login"
+              : "password changed");
     return err;
 }
 
 static int change(const struct account_svc_request *r, struct account_svc_answer *out)
 {
-    int err = check(r, out);
+    int err = check(r, out, false);     /* (the new password's hash follows) */
     if (err < 0)
         return err;
     if (!accounts_new_password_acceptable(r->secret2))
@@ -1110,7 +1156,7 @@ void accounts_handle(const struct account_svc_request *r, struct account_svc_ans
     }
     switch (r->kind) {
     case ACCOUNT_REQ_CHECK:
-        out->result = check(r, out);
+        out->result = check(r, out, true);
         break;
     case ACCOUNT_REQ_WAIT_MS:
         out->wait_ms = throttle_wait_ms(r->name);

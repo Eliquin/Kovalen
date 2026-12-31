@@ -13,6 +13,12 @@
  *   spin flood    write to its output without end and without a newline
  *                 (initk must still keep up with everything else)
  *   spin flood-init  send initk requests without end (the same)
+ *   spin ready    say "ready" like the desktop (LOGIN_READY), then sleep
+ *                 forever: a desktop that works and is left alone, for
+ *                 the session manager's tests
+ *   spin alive MS N  say INIT_MSG_ALIVE to initk every MS milliseconds, N
+ *                 times, then go silent and sleep forever: a service
+ *                 that hangs, for initk's watchdog
  *   spin log      print a line and write one to the kernel log (SYS_LOG),
  *                 from itself and from a child, then sleep forever: what
  *                 initk keeps of a service (INIT_MSG_LOG)
@@ -69,6 +75,33 @@ int main(int argc, char **argv)
                 port_send(init, &rq, sizeof rq, NO_HANDLE, 0);
             handle_close(init);
         }
+    } else if (strcmp(mode, "ready") == 0) {
+        long err = login_ready();
+        if (err < 0)
+            printf("spin: LOGIN_READY refused (%s)\n", error_name((int)-err));
+        for (;;)
+            sleep_ms(1000000);
+    } else if (strcmp(mode, "alive") == 0) {
+        int64_t every = 0, times = 0;
+        if (argc < 4 || !parse_int(argv[2], &every) || every <= 0 ||
+            !parse_int(argv[3], &times) || times < 0) {
+            printf("usage: spin alive MS N\n");
+            return 2;
+        }
+        struct init_request rq;
+        memset(&rq, 0, sizeof rq);
+        rq.op = INIT_MSG_ALIVE;
+        for (int64_t k = 0; k < times; k++) {
+            int init = port_lookup(INIT_PORT_NAME);
+            if (init >= 0) {
+                port_send(init, &rq, sizeof rq, NO_HANDLE, 0);
+                handle_close(init);
+            }
+            sleep_ms((uint64_t)every);
+        }
+        printf("spin: silent now\n");
+        for (;;)
+            sleep_ms(1000000);
     } else if (strcmp(mode, "log") == 0) {
         printf("spin: a printed line\n");
         program_log(LOG_WARNING, "spin: a logged line from %ld", (long)getpid());

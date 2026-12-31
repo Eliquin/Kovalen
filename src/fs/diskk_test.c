@@ -3,8 +3,11 @@
  * its self-test, who may be the service, rules followed from a plug-in to
  * an eject and a mount by hand, and what happens while it is away. The
  * tests run before process 1, so they start diskk themselves
- * (KTEST_WITH_DISKK) - and give it rules that leave every other volume
- * alone ([all] mount = "never").
+ * (KTEST_WITH_DISKK). The kernel has mounted every volume there is before
+ * (its fallback mode), and one a test unmounted is marked to stay so, so
+ * diskk finds nothing else to mount. Since audit 16 a volume's rule can't
+ * mount it past [all] mount = "never" (a serial is forgeable, docs/
+ * SERVICES.md section 15), so these rules leave [all] as it comes.
  */
 #include "test/ktest.h"
 #include "fs/diskservice.h"
@@ -113,8 +116,7 @@ KTEST_WITH_DISKK(only_the_process_started_as_the_disk_service_may_attach)
 
 KTEST(diskk_follows_its_rules_from_plug_in_to_eject)
 {
-    KCHECK_EQ(write_rules("[all]\nmount = \"never\"\n\n"
-                          "[volume-4B54-0001]\nname = \"kt backup\"\nplace = \"/ktbackup\"\n"
+    KCHECK_EQ(write_rules("[volume-4B54-0001]\nname = \"kt backup\"\nplace = \"/ktbackup\"\n"
                           "access = \"read-only\"\n"), 0);
     struct block_device *disk = stick("usbktdk", 0x4B540001);
     KCHECK(disk != NULL);
@@ -150,8 +152,7 @@ KTEST(diskk_follows_its_rules_from_plug_in_to_eject)
 
 KTEST(plugged_volumes_wait_while_diskk_is_away)
 {
-    KCHECK_EQ(write_rules("[all]\nmount = \"never\"\n\n[volume-4B54-0002]\nplace = \"/ktwait\"\n"),
-              0);
+    KCHECK_EQ(write_rules("[volume-4B54-0002]\nplace = \"/ktwait\"\n"), 0);
     KCHECK_EQ(disk_service_test_begin(), 0);
     disk_service_test_kill();                           /* service mode, nobody there */
     KCHECK(!disk_service_attached());

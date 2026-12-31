@@ -28,7 +28,7 @@
  * critical, restart on-failure (a service that ends with exit code 0
  * finished its work; one that fails is tried again), restart_limit 3
  * within 60 s, ready started, start_timeout 10 s, stop_timeout 5 s, not
- * protected, no role.
+ * protected, no role, no watchdog.
  *
  * THE NAME
  * A service's name is its file's name without ".conf". A `name` setting
@@ -274,13 +274,14 @@ static int new_entry(struct initk_registry *r, const char *file_name)
 enum field {
     FIELD_NAME, FIELD_DESCRIPTION, FIELD_PROGRAM, FIELD_ARGUMENTS, FIELD_USER, FIELD_NEEDS,
     FIELD_AFTER, FIELD_CRITICAL, FIELD_RESTART, FIELD_RESTART_LIMIT, FIELD_RESTART_WINDOW, FIELD_READY,
-    FIELD_START_TIMEOUT, FIELD_STOP_TIMEOUT, FIELD_PROTECTED, FIELD_ROLE, FIELD_COUNT,
+    FIELD_START_TIMEOUT, FIELD_STOP_TIMEOUT, FIELD_PROTECTED, FIELD_ROLE, FIELD_WATCHDOG,
+    FIELD_COUNT,
 };
 
 static const char *const field_names[FIELD_COUNT] = {
     "name", "description", "program", "arguments", "user", "needs", "after",
     "critical", "restart", "restart_limit", "restart_window", "ready",
-    "start_timeout", "stop_timeout", "protected", "role",
+    "start_timeout", "stop_timeout", "protected", "role", "watchdog",
 };
 
 /* The state of reading one file. */
@@ -556,6 +557,9 @@ static void read_entry(struct reader *rd, const struct line *l)
         break;
     case FIELD_STOP_TIMEOUT:
         get_number(rd, l, INITK_TIMEOUT_MIN_S, INITK_TIMEOUT_MAX_S, &s->stop_timeout_s);
+        break;
+    case FIELD_WATCHDOG:
+        get_number(rd, l, 0, INITK_TIMEOUT_MAX_S, &s->watchdog_s);
         break;
     case FIELD_PROTECTED:
         get_bool(rd, l, &s->protect_requested);

@@ -1004,3 +1004,230 @@ KTEST(initk_urgent_shutdown_gives_the_services_5_s)
     KCHECK(hurried);
     KCHECK(all_same);
 }
+
+/* ------------------------------------------------------- audit 16 -- */
+
+/* `size` bytes of `data` to "init", sent as pid `pid`, account `uid` and
+ * agent `agent` (what the kernel would stamp for such a sender), with an
+ * answer port when `reply` is not NULL; then initk's answer, within 2 s:
+ * its result, or an error of asking (-ETIMEDOUT: no answer). */
+static int ask_as(const void *data, size_t size, int64_t pid, uint32_t uid, uint32_t agent,
+                  struct init_reply *reply)
+{
+    struct port *init = NULL;
+    for (int i = 0; i < 100 && (init = port_lookup(INIT_PORT_NAME)) == NULL; i++)
+        thread_sleep_ms(20);
+    if (init == NULL)
+        return -ENOENT;
+    struct port *answers = reply != NULL ? port_create() : NULL;
+    if (reply != NULL && answers == NULL) {
+        kobject_put(&init->object);
+        return -ENOMEM;
+    }
+    if (answers != NULL)
+        kobject_get(&answers->object);          /* the message takes this one */
+    int err = port_send_as(init, data, size, pid, uid, agent,
+                           answers != NULL ? &answers->object : NULL,
+                           answers != NULL ? RIGHT_SEND | RIGHT_TRANSFER : 0);
+    kobject_put(&init->object);
+    if (err < 0) {
+        if (answers != NULL) {
+            kobject_put(&answers->object);
+            kobject_put(&answers->object);
+        }
+        return err;
+    }
+    if (answers == NULL)
+        return 0;
+    struct port_message *m = NULL;
+    err = port_receive(answers, &m, timer_deadline_ms(2000));
+    if (err == 0) {
+        memset(reply, 0, sizeof *reply);
+        memcpy(reply, m->data, m->size < sizeof *reply ? m->size : sizeof *reply);
+        err = m->size == sizeof *reply ? reply->result : -EPROTO;
+        port_message_free(m);
+    }
+    kobject_put(&answers->object);
+    return err;
+}
+
+static int ask_op_as(uint32_t op, const char *name, uint32_t uid, uint32_t agent,
+                     struct init_reply *reply)
+{
+    struct init_request rq;
+    memset(&rq, 0, sizeof rq);
+    rq.op = op;
+    if (name != NULL)
+        strlcpy(rq.name, name, sizeof rq.name);
+    return ask_as(&rq, sizeof rq, 0, uid, agent, reply);
+}
+
+/*
+ * Audit 16 H1: one message bigger than a request (any program may send to
+ * the public "init" port) was answered -EMSGSIZE by the kernel and put
+ * back at the front of initk's queue: every later request waited behind
+ * it for ever, and process 1 spun on a port that stayed readable. Now
+ * any size is read and refused; LIST is answered at once, and process 1
+ * is not left busy (its CPU time over the next 2 s stays small).
+ */
+KTEST(initk_reads_past_an_oversized_message_from_anyone)
+{
+    fresh_dir();
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktsvc: starting -> ready", 5000);
+    static uint8_t big[PORT_MESSAGE_MAX];
+    memset(big, 0x41, sizeof big);
+    /* A plain program's: pid 4242, an ordinary account; one just past a
+     * request, one of the largest size, both with an answer port. */
+    struct init_reply reply;
+    int one_past = ask_as(big, sizeof(struct init_request) + 1, 4242, UID_USER, 0, &reply);
+    int largest = ask_as(big, sizeof big, 4242, UID_USER, 0, NULL);
+    int listed = ask_op_as(INIT_MSG_LIST, NULL, UID_USER, 0, &reply);
+    uint32_t total = reply.total;
+    uint64_t cpu0 = process_cpu_time_ns(init);
+    thread_sleep_ms(2000);
+    uint64_t cpu = (process_cpu_time_ns(init) - cpu0) / 1000000;
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK_EQ(one_past, -EINVAL);       /* read, and refused */
+    KCHECK_EQ(largest, 0);              /* (sent) */
+    KCHECK_EQ(listed, 0);               /* answered: nothing blocks the queue */
+    KCHECK_EQ(total, 1u);
+    KCHECK(cpu < 500);                  /* not spinning */
+    KCHECK_EQ(code, 0);
+}
+
+/*
+ * Audit 16 M3 and L2. An agent's program holding an "init" handle - even
+ * one working for root - may only look (LIST, STATUS): STOP, START,
+ * DISABLE, LOG and POWER are -EACCES, nothing changes, and the log names
+ * the rule. And the documented -EALREADY: a STOP of a stopped service, a
+ * START of a running one.
+ */
+KTEST(initk_lets_agents_only_look_and_says_already_when_nothing_changes)
+{
+    fresh_dir();
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktsvc: starting -> ready", 5000);
+    struct init_reply reply;
+    const uint32_t agent = 7;
+    int agent_list = ask_op_as(INIT_MSG_LIST, NULL, UID_ROOT, agent, &reply);
+    int agent_status = ask_op_as(INIT_MSG_STATUS, "ktsvc", UID_ROOT, agent, &reply);
+    int agent_stop = ask_op_as(INIT_MSG_STOP, "ktsvc", UID_ROOT, agent, &reply);
+    int agent_disable = ask_op_as(INIT_MSG_DISABLE, "ktsvc", UID_ROOT, agent, &reply);
+    int agent_log = ask_op_as(INIT_MSG_LOG, "ktsvc", UID_ROOT, agent, &reply);
+    struct init_request power;
+    memset(&power, 0, sizeof power);
+    power.op = INIT_MSG_POWER;
+    power.arg = POWER_OFF;
+    int agent_power = ask_as(&power, sizeof power, 0, UID_ROOT, agent, &reply);
+    thread_sleep_ms(300);
+    bool untouched = !seen("initk: ktsvc: ready -> stopping") &&
+                     !seen("stopping the services");
+    bool said = seen("no agent grant covers them");
+    /* Root itself (no agent): a stop works; a second one changes nothing. */
+    int start_ready = ask_op_as(INIT_MSG_START, "ktsvc", UID_ROOT, 0, &reply);
+    int stop1 = ask_op_as(INIT_MSG_STOP, "ktsvc", UID_ROOT, 0, &reply);
+    bool stopped = wait_seen("initk: ktsvc: stopping -> stopped", 5000);
+    int stop2 = ask_op_as(INIT_MSG_STOP, "ktsvc", UID_ROOT, 0, &reply);
+    /* An account the kernel couldn't name is nobody's: not root. */
+    int unknown = ask_op_as(INIT_MSG_START, "ktsvc", PORT_UID_UNKNOWN, 0, &reply);
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK_EQ(agent_list, 0);
+    KCHECK_EQ(agent_status, 0);
+    KCHECK_EQ(agent_stop, -EACCES);
+    KCHECK_EQ(agent_disable, -EACCES);
+    KCHECK_EQ(agent_log, -EACCES);
+    KCHECK_EQ(agent_power, -EACCES);
+    KCHECK(untouched);
+    KCHECK(said);
+    KCHECK_EQ(start_ready, -EALREADY);
+    KCHECK_EQ(stop1, 0);
+    KCHECK(stopped);
+    KCHECK_EQ(stop2, -EALREADY);
+    KCHECK_EQ(unknown, -EPERM);
+    KCHECK_EQ(code, 0);
+}
+
+/*
+ * Audit 16 L8: root's list comes into reach, and a DISABLE arrives before
+ * initk's next once-a-second look. Its own write used to be taken as the
+ * list's new place, so the list that had come into reach was never read
+ * this boot. Now the change is looked at first: the list is read, and
+ * what it turns off stops.
+ */
+KTEST(initk_reads_roots_list_that_came_into_reach_just_before_a_change)
+{
+    remove_boot_folder();
+    fresh_dir();
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    service("ktother", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktsvc: starting -> ready", 5000) &&
+                 wait_seen("initk: ktother: starting -> ready", 5000);
+    thread_sleep_ms(1200);              /* just past a look: the next is ~1 s away */
+    vfs_mkdir(BOOT_FOLDER);
+    put_file("settings/list.tmp", "[boot]\nktsvc = false\n");
+    vfs_rename(BOOT_FOLDER "/list.tmp", BOOT_LIST);
+    struct init_reply reply;
+    int disabled = ask_op_as(INIT_MSG_DISABLE, "ktother", UID_ROOT, 0, &reply);
+    bool reread = wait_seen("came into reach", 4000);
+    bool svc_stopped = wait_seen("initk: ktsvc: stopped: disabled at boot in services.conf",
+                                 3000);
+    int code = stop_initk(init, 20000);
+    remove_boot_folder();
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK_EQ(disabled, 0);
+    KCHECK(reread);
+    KCHECK(svc_stopped);
+    KCHECK_EQ(code, 0);
+}
+
+/*
+ * Audit 16 M5: a service with `watchdog = 1` that stops saying it is alive
+ * (it pings 5 times, then hangs) is ended and restarted by its policy;
+ * one that keeps pinging is left alone.
+ */
+KTEST(initk_restarts_a_service_that_goes_silent_past_its_watchdog)
+{
+    fresh_dir();
+    service("kthangs", "program = \"spin\"\narguments = [\"alive\", \"200\", \"5\"]\n"
+                       "watchdog = 1\nstop_timeout = 1\nrestart = \"always\"\n");
+    service("ktpings", "program = \"spin\"\narguments = [\"alive\", \"200\", \"1000000\"]\n"
+                       "watchdog = 1\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: kthangs: starting -> ready", 5000) &&
+                 wait_seen("initk: ktpings: starting -> ready", 5000);
+    bool ended = wait_seen("kthangs: ready -> stopping (did not say it is alive within 1 s", 6000);
+    bool restarted = wait_seen("kthangs: waiting to restart -> starting", 6000);
+    bool pinger_kept = !seen("ktpings: ready -> stopping");
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK(ended);
+    KCHECK(restarted);
+    KCHECK(pinger_kept);
+    KCHECK_EQ(code, 0);
+}

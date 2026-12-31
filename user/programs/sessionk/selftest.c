@@ -91,6 +91,25 @@ static void ended_by_a_task_manager(void)
           "a kill nobody asked for through a task manager is leaving");
 }
 
+/* Audit 16 M1: the kernel's out-of-memory end is not the person leaving -
+ * restarted, counted like a crash, and said as it is. */
+static void ended_for_lack_of_memory(void)
+{
+    struct sessionk_desktop d;
+    memset(&d, 0, sizeof d);
+    char why[160];
+    struct sessionk_end e = end_of(EXIT_OUT_OF_MEMORY, 1000);
+    CHECK(sessionk_desktop_ended(&d, &e, why, sizeof why) == SESSIONK_RESTART,
+          "out of memory: started again, not a logout");
+    CHECK(strstr(why, "out of memory") != NULL, "why: %s", why);
+    e.now = 1500;
+    CHECK(sessionk_desktop_ended(&d, &e, why, sizeof why) == SESSIONK_RESTART, "2nd");
+    e.now = 2000;
+    CHECK(sessionk_desktop_ended(&d, &e, why, sizeof why) == SESSIONK_GAVE_UP,
+          "the 3rd within a minute gives up");
+    CHECK(strstr(why, "memory") != NULL, "why: %s", why);
+}
+
 static void failed_starts(void)
 {
     struct sessionk_desktop d;
@@ -159,6 +178,7 @@ int sessionk_selftest(void)
     how_programs_end();
     crashes_after_ready();
     ended_by_a_task_manager();
+    ended_for_lack_of_memory();
     failed_starts();
     login_screen();
     words();

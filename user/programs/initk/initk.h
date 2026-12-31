@@ -172,6 +172,7 @@ enum initk_stop_cause {
     INITK_STOP_NONE,
     INITK_STOP_REQUESTED,
     INITK_STOP_START_TIMEOUT,
+    INITK_STOP_WATCHDOG,            /* ready, but silent past its watchdog   */
 };
 
 struct initk_run {
@@ -181,7 +182,9 @@ struct initk_run {
     uint64_t since_ms;              /* entered this state                    */
     uint64_t deadline_ms;           /* 0: none. STARTING (notify): the ready
                                        deadline; STOPPING: when to SIGKILL;
-                                       WAITING: when it may start again     */
+                                       WAITING: when it may start again;
+                                       READY (watchdog): when it must have
+                                       said INIT_MSG_ALIVE by               */
     uint64_t started_ms;            /* last spawn                            */
     uint64_t ready_since_ms;        /* this run became ready (0: not ready) */
     int64_t  pid;                   /* its first process, 0 when none        */
@@ -221,6 +224,9 @@ struct initk_service {
     enum initk_ready ready;
     uint32_t start_timeout_s;
     uint32_t stop_timeout_s;
+    uint32_t watchdog_s;                    /* 0: none; else it must say
+                                             * INIT_MSG_ALIVE at least this
+                                             * often while ready (audit 16) */
     bool     protect_requested;             /* `protected = true`            */
     bool     protect;                       /* ...and honoured (securityk)   */
     enum initk_role role;
@@ -399,6 +405,21 @@ void initk_begin_shutdown(struct initk_registry *r);
 bool initk_all_stopped(const struct initk_registry *r);
 
 /*
+ * The kernel answered the switch-off (INIT_POWER) with `err` on try
+ * `tries` (1, 2, ...): what now (audit 16 L1)? DONE: it took it (0), or
+ * a save is already on its way (-EBUSY: the machine goes off all the
+ * same). AGAIN: a passing refusal (-ENOMEM: no thread for the save now)
+ * - try again after INITK_POWER_RETRY_MS, at most INITK_POWER_TRIES
+ * tries in all. RESCUE: still refused - every service is stopped, so the
+ * rescue console is opened with the reason rather than leaving a machine
+ * that does nothing.
+ */
+#define INITK_POWER_TRIES     5
+#define INITK_POWER_RETRY_MS  1000
+enum initk_power_next { INITK_POWER_DONE, INITK_POWER_AGAIN, INITK_POWER_RESCUE };
+enum initk_power_next initk_power_after(int err, unsigned tries);
+
+/*
  * The order a boot would start the included services in, and the order
  * a shutdown would stop them in, as WAVES: services of the same wave
  * don't wait for each other. wave[i] is service i's wave (1, 2, ...) or
@@ -449,6 +470,10 @@ bool initk_on_started(struct initk_service *s, int64_t pid, uint64_t now_ms,
  * start, under the restart policy. */
 bool initk_on_spawn_failed(struct initk_service *s, int error, uint64_t now_ms,
                            struct initk_step *step);
+/* It said it is alive (INIT_MSG_ALIVE, audit 16): a ready service with a
+ * watchdog gets watchdog_s more. Never a change of state (false). */
+bool initk_on_alive(struct initk_service *s, uint64_t now_ms);
+
 /* It said it is ready (INIT_MSG_READY). Only counts for a `ready =
  * notify` service that is starting; false (nothing changes) otherwise. */
 bool initk_on_ready(struct initk_service *s, uint64_t now_ms, struct initk_step *step);

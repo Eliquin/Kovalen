@@ -186,17 +186,49 @@ static void deciding(void)
     v = volume("usb1", 0x0BAD0BAD, 0);
     diskk_decide(&rules, &v, &d);
     CHECK(d.action == DISKK_SKIP_RULE, "[all] never");
+    /* Audit 16 M2: a serial is forgeable, so a rule never gives what
+     * [all] withholds - a crafted stick with the backup stick's serial
+     * waits like any other. */
     v = volume("usb0p1", 0x1A2B3C4D, 0);
     diskk_decide(&rules, &v, &d);
-    CHECK(d.action == DISKK_MOUNT && strcmp(d.place, "/backup") == 0, "a rule over [all]");
+    CHECK(d.action == DISKK_SKIP_RULE && !d.by_rule, "a rule can't mount past [all] never");
+    read1("[all]\nmount = \"never\"\n[volume-1A2B-3C4D]\nmount = \"auto\"\n");
+    diskk_decide(&rules, &v, &d);
+    CHECK(d.action == DISKK_SKIP_RULE, "not even one that says auto");
     read1("[all]\naccess = \"read-only\"\n");
     v = volume("usb1", 7, 0);
     diskk_decide(&rules, &v, &d);
     CHECK(d.action == DISKK_MOUNT && d.read_only, "[all] read-only");
+    read1("[all]\naccess = \"read-only\"\n[volume-1A2B-3C4D]\nplace = \"/backup\"\n");
+    v = volume("usb0p1", 0x1A2B3C4D, 0);
+    diskk_decide(&rules, &v, &d);
+    CHECK(d.action == DISKK_MOUNT && d.read_only && strcmp(d.place, "/backup") == 0,
+          "a rule without access stays read-only under [all] read-only");
+    read1("[all]\naccess = \"read-only\"\n[volume-1A2B-3C4D]\naccess = \"normal\"\n");
+    diskk_decide(&rules, &v, &d);
+    CHECK(d.action == DISKK_MOUNT && d.read_only, "nor one that says normal");
+    read1("[volume-1A2B-3C4D]\nmount = \"never\"\n");
+    diskk_decide(&rules, &v, &d);
+    CHECK(d.action == DISKK_SKIP_RULE && d.by_rule, "a rule may take rights away");
+}
+
+/* Audit 16 L4: a passing refusal is tried again, a bounded number of
+ * times; a lasting one never. */
+static void retrying(void)
+{
+    CHECK(diskk_mount_again(-ENOMEM, 1), "no memory now: again");
+    CHECK(diskk_mount_again(-EBUSY, 1) && diskk_mount_again(-EINTR, 1) &&
+          diskk_mount_again(-EAGAIN, 1), "busy, interrupted: again");
+    CHECK(diskk_mount_again(-ENOMEM, DISKK_MOUNT_TRIES - 1), "up to the last try");
+    CHECK(!diskk_mount_again(-ENOMEM, DISKK_MOUNT_TRIES), "then given up on");
+    CHECK(!diskk_mount_again(-EINVAL, 1) && !diskk_mount_again(-ESTALE, 1) &&
+          !diskk_mount_again(-EACCES, 1) && !diskk_mount_again(-EIO, 1) &&
+          !diskk_mount_again(0, 1), "a lasting refusal: never again");
 }
 
 int diskk_selftest(void)
 {
+    retrying();
     serials();
     places();
     reading();

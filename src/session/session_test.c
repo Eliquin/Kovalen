@@ -17,6 +17,10 @@
 #include "lib/errno.h"
 #include "abi/syscall.h"
 #include "abi/session.h"
+#include "abi/memory.h"
+#include "abi/hwinfo.h"
+#include "mm/kheap.h"
+#include "lib/kprintf.h"
 
 KTEST(session_finds_the_desktop_on_the_test_machine)
 {
@@ -278,6 +282,94 @@ KTEST(sessionk_starts_a_desktop_ended_from_a_task_manager_again)
     KCHECK(ended_pids[2] > ended_pids[1]);      /* ...and again */
     KCHECK_EQ(console_mode, SESSION_CONSOLE_CONTINUE);
     KCHECK(strstr(console_text, "crashed too often") != NULL);
+}
+
+/* Audit 16 M1: the kernel ends the desktop for lack of memory, three
+ * times, as its out-of-memory path does (process_kill_because with
+ * EXIT_OUT_OF_MEMORY). Each time a new desktop is started - the person
+ * is not logged out (which would end every program they run) - and the
+ * third within a minute is given up on like a crash. */
+static int64_t oom_pids[3];
+
+static void end_it_for_lack_of_memory(struct run *r)
+{
+    int64_t after = r->pid;
+    for (int k = 0; k < 3; k++) {
+        int64_t pid = wait_for_desktop(after);
+        oom_pids[k] = pid;
+        struct process *p = pid != 0 ? process_find(pid) : NULL;
+        if (p == NULL)
+            return;
+        int err = process_kill_because(p, EXIT_OUT_OF_MEMORY);
+        process_put(p);
+        if (err != 0)
+            return;
+        after = pid;
+    }
+}
+
+KTEST(sessionk_starts_a_desktop_the_kernel_ended_for_memory_again)
+{
+    static const char *const sleeper[] = { "spin", "sleep" };
+    memset(oom_pids, 0, sizeof oom_pids);
+    struct run r = run_sessionk(sleeper, 2, NULL, end_it_for_lack_of_memory);
+    KCHECK_EQ(r.exit_code, 0);
+    KCHECK(oom_pids[0] > 0);
+    KCHECK(oom_pids[1] > oom_pids[0]);          /* started again, not logged out */
+    KCHECK(oom_pids[2] > oom_pids[1]);
+    KCHECK_EQ(console_mode, SESSION_CONSOLE_CONTINUE);
+    KCHECK(strstr(console_text, "crashed too often") != NULL);
+}
+
+/* Audit 16 L3: while the desktop runs, sessionk sleeps - it waits on the
+ * desktop's handle with no time-out (it used to wake once a second to
+ * collect children it doesn't have). Counted by the kernel's own wake-up
+ * counters over 5 s, as desktop_idle_test.c does for the desktop. */
+static uint64_t idle_wakeups;
+static bool idle_measured;
+
+static bool wakeups_of(int64_t pid, uint64_t *wakeups)
+{
+    struct hwinfo_app_energy *e = kzalloc(sizeof *e);
+    if (e == NULL)
+        return false;
+    process_energy_snapshot(e, 0, true);
+    bool found = false;
+    for (uint32_t i = 0; i < e->count; i++)
+        if (e->apps[i].pid == pid) {
+            *wakeups = e->apps[i].wakeups;
+            found = true;
+        }
+    kfree(e);
+    return found;
+}
+
+static void measure_sessionk_idle(struct run *r)
+{
+    int64_t desktop = wait_for_desktop(r->pid);
+    if (desktop != 0) {
+        thread_sleep_ms(1000);          /* settled: waiting on the desktop */
+        uint64_t w0 = 0, w1 = 0;
+        bool a = wakeups_of(r->pid, &w0);
+        thread_sleep_ms(5000);
+        bool b = wakeups_of(r->pid, &w1);
+        idle_measured = a && b;
+        idle_wakeups = w1 - w0;
+    }
+    process_end(NULL, r->pid);          /* sessionk; then its desktop */
+    if (desktop != 0)
+        process_end(NULL, desktop);
+}
+
+KTEST(sessionk_sleeps_while_the_desktop_runs)
+{
+    static const char *const sleeper[] = { "spin", "ready" };   /* says ready */
+    idle_wakeups = 0;
+    idle_measured = false;
+    run_sessionk(sleeper, 2, NULL, measure_sessionk_idle);
+    kprintf("    idle sessionk: %llu wake-ups in 5 s\n", (unsigned long long)idle_wakeups);
+    KCHECK(idle_measured);
+    KCHECK(idle_wakeups <= 1);
 }
 
 /* ------------------------------------------------- the logout's /tmp -- */

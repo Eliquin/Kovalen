@@ -472,6 +472,84 @@ static void test_the_store(void)
     CHECK(listed("ktdave") != NULL, "memory only");
 }
 
+/* Audit 16 M4: a hash with fewer rounds than new ones get (an older
+ * accountk's) still opens its account, and is made again with today's
+ * rounds at the next right password - a wrong one, or a store that
+ * can't save, leaves it as it was and the login still works. */
+static void test_old_hashes_are_made_stronger(void)
+{
+    start(0);
+    static struct accountk_account list[ACCOUNT_LIST_MAX];
+    memset(list, 0, sizeof list);
+    list[0].used = true;
+    list[0].default_password = true;
+    strlcpy(list[0].name, "root", sizeof list[0].name);
+    struct accountk_account *a = &list[1];
+    a->used = true;
+    strlcpy(a->name, "ktold", sizeof a->name);
+    a->uid = a->gid = 1003;
+    a->iterations = 1;                  /* fewer than test mode's 2 */
+    for (size_t i = 0; i < sizeof a->salt; i++)
+        a->salt[i] = (uint8_t)(i * 7 + 1);
+    CHECK(pbkdf2_sha256("old secret", 10, a->salt, sizeof a->salt, 1, a->hash,
+                        sizeof a->hash) == 0, "the old hash");
+    store_size = (int64_t)accounts_format(list, 1004, store, sizeof store);
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK(store_has("ktold:1003:1003:1:"), "stored at 1 round");
+
+    size_t writes = store_writes;
+    CHECK_EQ(check("ktold", "wrong one"), -EACCES);
+    CHECK(store_has("ktold:1003:1003:1:") && store_writes == writes,
+          "a wrong password changes nothing");
+    store_replace_answer = -EIO;
+    CHECK_EQ(check("ktold", "old secret"), 0);
+    store_replace_answer = 0;
+    CHECK(store_has("ktold:1003:1003:1:"), "a store that can't save: the old hash stays");
+    CHECK_EQ(check("ktold", "old secret"), 0);
+    CHECK(store_has("ktold:1003:1003:2:") && !store_has("ktold:1003:1003:1:"),
+          "the right password: made again with today's rounds");
+    writes = store_writes;
+    CHECK_EQ(check("ktold", "old secret"), 0);
+    CHECK_EQ(store_writes, writes);     /* once is enough */
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(check("ktold", "old secret"), 0);
+    CHECK_EQ(check("ktold", "wrong one"), -EACCES);
+    secure_zero(list, sizeof list);
+}
+
+/* Audit 16 L5: the disk the accounts were kept on goes away - a change is
+ * refused (-ENODEV), never answered done in memory only; the old password
+ * still works. */
+static void test_a_disk_that_went_refuses_changes(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "leaked one", NULL), 0);
+    store_size = -ENODEV;
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktcarol", "a new one", NULL), -ENODEV);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -ENODEV);
+    CHECK_EQ(check("ktcarol", "leaked one"), 0);
+    CHECK_EQ(check("ktcarol", "a new one"), -EACCES);
+    CHECK(listed("ktdave") == NULL, "nothing changed");
+    store_size = -ENOENT;
+}
+
+/* Audit 16 L6: root set back to the built-in password is stored as the
+ * built-in one, so it must be changed again. */
+static void test_root_set_to_the_built_in_password_must_change(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "root", "a real one", NULL), 0);
+    const struct account_svc_entry *root = listed("root");
+    CHECK(root != NULL && !(root->flags & ACCOUNT_ENTRY_MUST_CHANGE), "changed");
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "root", ACCOUNTK_DEFAULT_ROOT_PASSWORD, NULL), 0);
+    root = listed("root");
+    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_MUST_CHANGE) &&
+          (root->flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD), "the built-in one: must change");
+    CHECK(store_has("root:0:0:default::"), "saved as the built-in one");
+    CHECK_EQ(check("root", ACCOUNTK_DEFAULT_ROOT_PASSWORD), 0);
+    CHECK_EQ(check("root", "a real one"), -EACCES);
+}
+
 /* K1022: a system disk that takes no writes (the kernel's store calls
  * answer -EROFS). The accounts stay in memory, usable and unlocked, and
  * every change is refused - never taken as done like "no disk". */
@@ -1238,6 +1316,9 @@ int accountk_selftest(void)
     test_a_disk_that_takes_no_writes();
     test_reset_root();
     test_the_file_is_read_strictly();
+    test_old_hashes_are_made_stronger();
+    test_a_disk_that_went_refuses_changes();
+    test_root_set_to_the_built_in_password_must_change();
     test_uids_are_never_given_twice();
     test_requests_from_a_broken_kernel();
     test_fail_closed();
