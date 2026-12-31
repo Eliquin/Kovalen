@@ -172,6 +172,13 @@ void xhci_test_fake_break_camera(struct xhci *x);
 int  xhci_test_fake_storage_command(struct xhci *x, const uint8_t *cdb, uint8_t cdb_length,
                                     bool in, void *data, uint32_t length, uint32_t *actual);
 void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32]);
+/* K1070: one bulk IN transfer of `length` bytes (at most a page) on the
+ * fake disk's bulk IN endpoint, as storage_command's data stage runs it:
+ * its completion code (CC_SUCCESS 1 for a short one too) and bytes moved;
+ * and how many late events naming another transfer's TRB bulk transfers
+ * passed over since boot. */
+uint32_t xhci_test_fake_bulk_in(struct xhci *x, uint32_t length, uint32_t *actual);
+uint64_t xhci_test_stale_bulk_events(void);
 
 /* Where in a DMA run of `room` bytes at physical `phys` a buffer of
  * `want` bytes (at most 64 KiB) starts so that it crosses no 64 KiB

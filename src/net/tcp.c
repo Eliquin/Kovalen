@@ -204,7 +204,7 @@ static bool parse(struct segment *seg, uint32_t source, uint32_t destination,
     if (header < TCP_HEADER || header > length)
         return false;
     if (inet_checksum(source, destination, IP_PROTO_TCP, t, length) != 0) {
-        __atomic_fetch_add(&tcp_stats.bad_checksum, 1, __ATOMIC_RELAXED);    /* (no lock) */
+        tcp_stats.bad_checksum++;    /* (no lock) */
         return false;
     }
     seg->source = source;
@@ -639,6 +639,12 @@ static bool cookie_ack(struct sock *l, const struct segment *seg)
         return false;
     }
     tcp_stats.cookies_accepted++;
+    /* (A cookie answers a SYN that was admitted; the grants may have
+     * changed since - and a cookie is only a hash. K1071.) */
+    if (!sock_listener_admits(l, seg->adapter, seg->source, seg->source_port)) {
+        tcp_stats.agent_syn_refused++;
+        return true;                            /* dropped, no reset */
+    }
     uint32_t half, proven;
     count_from(l, seg->source, &half, &proven);
     if (lc->ready_count >= lc->backlog || proven >= TCP_PER_REMOTE_MAX) {
@@ -725,6 +731,12 @@ static void listen_input(struct sock *l, const struct segment *seg, const uint32
     }
     if (!(seg->flags & TCP_SYN))
         return;
+    /* An agent's listener: a peer its grants don't cover gets no answer
+     * at all, as if a firewall had dropped its SYN (K1071). */
+    if (!sock_listener_admits(l, seg->adapter, seg->source, seg->source_port)) {
+        tcp_stats.agent_syn_refused++;
+        return;
+    }
     if (lc->ready_count >= lc->backlog) {
         tcp_stats.syn_dropped++;                /* nobody accepts: no room */
         return;
@@ -1446,9 +1458,9 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
                size_t length)
 {
     struct segment seg;
-    __atomic_fetch_add(&tcp_stats.segments_in, 1, __ATOMIC_RELAXED);   /* (no lock yet) */
+    tcp_stats.segments_in++;   /* (no lock yet) */
     if (!parse(&seg, source, destination, tcp, length)) {
-        __atomic_fetch_add(&tcp_stats.dropped, 1, __ATOMIC_RELAXED);
+        tcp_stats.dropped++;
         return;
     }
     if (adapter >= NET_ADAPTERS_MAX)

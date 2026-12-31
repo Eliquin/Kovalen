@@ -124,11 +124,12 @@ static int init_waits_for_memory(struct process *p, uint64_t address, bool write
 }
 
 /* The user-copy instructions (arch/x86_64/user_entry.asm). */
-extern const uint64_t user_access_instructions[2];
+extern const uint64_t user_access_instructions[3];
 
 bool mm_is_user_access_instruction(uint64_t rip)
 {
-    return rip == user_access_instructions[0] || rip == user_access_instructions[1];
+    return rip == user_access_instructions[0] || rip == user_access_instructions[1] ||
+           rip == user_access_instructions[2];
 }
 
 bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)

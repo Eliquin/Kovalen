@@ -69,4 +69,26 @@ void ahci_test_fake_free(struct block_device *dev);
 bool ahci_test_fake_gone_reported(struct block_device *dev);
 int  ahci_test_fake_probe_identify(struct block_device *dev, const char **why);
 
+/*
+ * Kernel tests only (K1078, hot-plug): a pretend controller over `abar`
+ * (0x100 + 32 * 0x80 bytes of RAM played by the test's thread) with the
+ * ports in `implemented`, set up as at boot, with its hot-plug thread.
+ * `interrupts`: the thread waits for ahci_test_fake_interrupt (which runs
+ * the interrupt handler) and scans every 30 s; without, it scans every
+ * 2 s as on a polled controller. Its disks are registered block devices.
+ * ahci_test_controller_disk: whether port `index` holds a registered
+ * disk that is not gone, and its name; ahci_test_controller_attached: disks found after the
+ * set-up; ahci_test_identity_checks: how often a disk was checked to be
+ * the same one; ahci_test_fake_controller_free: everything off the list
+ * and given back.
+ */
+struct ahci_controller;
+struct ahci_controller *ahci_test_fake_controller(volatile uint8_t *abar, uint32_t implemented,
+                                                  bool interrupts);
+void ahci_test_fake_interrupt(struct ahci_controller *h);
+bool ahci_test_controller_disk(struct ahci_controller *h, int index, char name[16]);
+uint32_t ahci_test_controller_attached(struct ahci_controller *h);
+uint32_t ahci_test_identity_checks(struct block_device *dev);
+void ahci_test_fake_controller_free(struct ahci_controller *h);
+
 #endif

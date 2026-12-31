@@ -3890,3 +3890,58 @@ KTEST(tcp_root_reserve_holds_when_a_listener_accepts)
     tap_clear();
     harness_stop();
 }
+
+/* ------------------------------------------ counters lose nothing (K1071) -- */
+
+#define COUNTER_THREADS 4
+#define COUNTER_RUN_MS  150
+
+static volatile bool counters_stop;
+static uint64_t counter_bumps[COUNTER_THREADS];     /* each thread's own count */
+
+static int bump_main(void *argument)
+{
+    uint64_t *mine = argument, n = 0;
+    while (!__atomic_load_n(&counters_stop, __ATOMIC_ACQUIRE)) {
+        tcp_stats.paws_dropped++;
+        __asm__ volatile("" ::: "memory");      /* one bump per pass, not folded */
+        n++;
+    }
+    *mine = n;
+    return 0;
+}
+
+/*
+ * K1071 (audit 11, net-correctness 8): the TCP counters were bumped with a
+ * plain ++ under inet_lock in some places and an atomic add without it in
+ * others, so concurrent bumps were lost. They are _Atomic now: four
+ * threads bumping one counter for 150 ms (run side by side by the idle
+ * processors' work stealing with TEST_SMP=4) lose nothing - the counter
+ * rose by exactly what they counted. (paws_dropped: a counter no other
+ * path bumps while this runs - no timestamped peer is talking.)
+ */
+KTEST(tcp_counters_lose_no_bumps_between_processors)
+{
+    _Static_assert(__builtin_types_compatible_p(__typeof__(tcp_stats.segments_out),
+                                                _Atomic uint64_t),
+                   "the TCP counters must stay atomic");
+    uint64_t before = tcp_stats.paws_dropped;
+    counters_stop = false;
+    struct thread *t[COUNTER_THREADS];
+    for (int i = 0; i < COUNTER_THREADS; i++) {
+        counter_bumps[i] = 0;
+        t[i] = thread_create("counter bumps", bump_main, &counter_bumps[i]);
+    }
+    thread_sleep_ms(COUNTER_RUN_MS);
+    __atomic_store_n(&counters_stop, true, __ATOMIC_RELEASE);
+    uint64_t made = 0;
+    for (int i = 0; i < COUNTER_THREADS; i++) {
+        KCHECK(t[i] != NULL);
+        if (t[i] != NULL)
+            thread_join(t[i]);
+        made += counter_bumps[i];
+    }
+    KCHECK(made > 0);
+    KCHECK_EQ(tcp_stats.paws_dropped - before, made);
+    tcp_stats.paws_dropped = before;           /* as it was, for `net` */
+}

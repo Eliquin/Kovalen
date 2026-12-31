@@ -499,6 +499,16 @@ void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
     if (base != 0) {
         __atomic_add_fetch(&aml_counters.maps_reused, 1, __ATOMIC_RELAXED);
     } else {
+        /* Not the kernel's memory (K1070, audit 10 platform 10): AML
+         * regions and register blocks were checked already, but ACPICA's
+         * own table and FACS mappings were not - a FADT whose FACS address
+         * points into RAM had the Global Lock's compare-and-swap flip bits
+         * in whatever kernel page lay there. Kovalen's own table reader
+         * refuses the same places (acpi_table_place_ok). */
+        if (!aml_os_memory_allowed(Where, Length, "mapping")) {
+            kfree(m);
+            return NULL;
+        }
         bool memory = range_is_memory(Where, Length);
         const unsigned types[2] = { memory ? cached : uncached, memory ? uncached : cached };
         type = types[0];

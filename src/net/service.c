@@ -13,8 +13,12 @@
  *     replay counter too, for a netk that restarts) and whether netk has
  *     heard of it;
  *   - a queue of frames for netk: DHCP messages and EAPOL frames, copied
- *     in. Full: the oldest frame goes, counted in `dropped` - as if the
- *     network had lost it, which both protocols survive.
+ *     in. DHCP may fill at most DHCP_SLOTS_MAX of it, so EAPOL always has
+ *     room (K1071, audit 11: any machine on the network may broadcast
+ *     DHCP answers, and a flood of them pushed the handshake's frames out
+ *     of a shared queue). Full: the oldest DHCP message goes (the oldest
+ *     frame if there is none), counted in `dropped` - as if the network
+ *     had lost it, which both protocols survive.
  *
  * WHAT NETK SENDS is checked as anything from a program is: the adapter
  * exists, DHCP goes only from port 68 to 67 and only to the broadcast
@@ -39,6 +43,7 @@
 #include "lib/string.h"
 
 #define FRAME_SLOTS 16
+#define DHCP_SLOTS_MAX (FRAME_SLOTS - 4)        /* 4 kept for EAPOL (K1071) */
 
 struct frame_slot {
     uint32_t type;                      /* NET_SVC_EVENT_DHCP or _EAPOL       */
@@ -97,13 +102,31 @@ void net_service_adapters_changed(void)
     spin_unlock_irqrestore(&lock, flags);
 }
 
-/* Queue a frame (lock held). */
+/* Take the queued frame `at` (counted from the oldest) out, wiped; the
+ * later ones move up (lock held). */
+static void frame_remove(size_t at)
+{
+    struct frame_slot *gone = &frames[(frames_head + at) % FRAME_SLOTS];
+    secure_zero(gone->data, gone->length);
+    for (size_t i = at; i + 1 < frames_count; i++)
+        frames[(frames_head + i) % FRAME_SLOTS] = frames[(frames_head + i + 1) % FRAME_SLOTS];
+    frames_count--;
+}
+
+/* Queue a frame (lock held). DHCP never takes EAPOL's last slots: a DHCP
+ * message over its share replaces the oldest DHCP message, and a full
+ * queue gives up its oldest DHCP message first. */
 static void queue_frame(uint32_t type, uint32_t adapter, uint32_t number,
                         const uint8_t *data, size_t size)
 {
-    if (frames_count == FRAME_SLOTS) {
-        frames_head = (frames_head + 1) % FRAME_SLOTS;
-        frames_count--;
+    size_t dhcp = 0, oldest_dhcp = FRAME_SLOTS;
+    for (size_t i = 0; i < frames_count; i++)
+        if (frames[(frames_head + i) % FRAME_SLOTS].type == NET_SVC_EVENT_DHCP) {
+            if (dhcp++ == 0)
+                oldest_dhcp = i;
+        }
+    if ((type == NET_SVC_EVENT_DHCP && dhcp >= DHCP_SLOTS_MAX) || frames_count == FRAME_SLOTS) {
+        frame_remove(oldest_dhcp < frames_count ? oldest_dhcp : 0);
         dropped++;
     }
     struct frame_slot *f = &frames[(frames_head + frames_count) % FRAME_SLOTS];
@@ -528,4 +551,39 @@ int64_t net_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, 
     case NET_SVC_HANDSHAKE_FAILED: return handshake_failed(a1, a2, a3);
     default:                       return -EINVAL;
     }
+}
+
+/* ------------------------------------------------------ for the tests -- */
+
+int net_service_test_queue(uint32_t type, uint32_t number, uint8_t mark)
+{
+    uint64_t flags = spin_lock_irqsave(&lock);
+    int result = -EBUSY;
+    if (attached == NULL) {             /* never beside a real netk's frames */
+        queue_frame(type, 0, number, &mark, 1);
+        result = 0;
+    }
+    spin_unlock_irqrestore(&lock, flags);
+    return result;
+}
+
+size_t net_service_test_queued(uint32_t *types, uint8_t *marks, size_t capacity,
+                               uint64_t *dropped_out)
+{
+    uint64_t flags = spin_lock_irqsave(&lock);
+    size_t n = 0;
+    if (attached == NULL) {
+        for (; n < frames_count && n < capacity; n++) {
+            const struct frame_slot *f = &frames[(frames_head + n) % FRAME_SLOTS];
+            types[n] = f->type;
+            marks[n] = f->length > 0 ? f->data[0] : 0;
+        }
+        *dropped_out = dropped;
+        while (frames_count > 0)
+            frame_remove(0);
+        frames_head = 0;
+        dropped = 0;
+    }
+    spin_unlock_irqrestore(&lock, flags);
+    return n;
 }

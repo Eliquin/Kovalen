@@ -63,6 +63,15 @@ int copy_from_user_nosleep(void *kernel_destination, const void *user_source, si
  * may sleep. 0, or -EFAULT where the program has no readable memory. */
 int user_fault_in_readable(const void *user_source, size_t size);
 
+/* Fault every page of [user_destination, user_destination + size) in for
+ * writing, changing nothing (K1071): one atomic no-change write per page
+ * (a locked OR with 0), so a byte another thread of the program writes at
+ * the same moment is never put back to an older value. May sleep. 0, or
+ * -EFAULT where the program has no writable memory. For a caller that must
+ * know a buffer takes its data before it takes the data from somewhere it
+ * can't put back (a socket's receive queue). */
+int user_fault_in_writable(void *user_destination, size_t size);
+
 /*
  * Copy a '\0'-terminated string of at most capacity - 1 characters.
  * Returns its length, -EFAULT, or -ENAMETOOLONG if it doesn't fit.

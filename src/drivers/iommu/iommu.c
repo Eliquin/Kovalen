@@ -722,6 +722,40 @@ out:
     return err;
 }
 
+/* Tests only (K1070; under `lock`): see iommu_test_unmap_unit_failed. */
+static const struct pci_device *unmap_failed_scope;
+
+void iommu_test_unmap_unit_failed(const struct pci_device *dev)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    unmap_failed_scope = dev;
+    mutex_unlock(&lock);
+}
+
+bool iommu_test_mapped(const struct pci_device *dev, uint64_t iova)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    phys_addr_t phys;
+    unsigned access;
+    bool mapped = d != NULL && d->pt.root != PHYS_NULL &&
+                  iommu_pt_lookup(&d->pt, iova, &phys, &access);
+    mutex_unlock(&lock);
+    return mapped;
+}
+
+/*
+ * A FAILED UNIT (K1070; audit 10, platform 8). Before, an unmap on a unit
+ * taken for failed did nothing and said 0: dma.c then zeroed the pages and
+ * gave them to the page allocator while the device's tables - "the second
+ * wall, for a device that ignores the command register" - still named
+ * them. Now the tables are cleared all the same (plain memory: the unit
+ * walks them on its next miss), and since no invalidation can be
+ * confirmed, the answer is IOMMU_UNMAP_UNCONFIRMED: the memory is never
+ * reused. The same when this unmap's own IOTLB flush is not confirmed.
+ */
 int iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages)
 {
     if (!active)
@@ -729,15 +763,20 @@ int iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages)
     mutex_lock(&lock);
     struct device *d = find_device(dev);
     int err = 0;
-    if (d != NULL && d->unit != NULL && d->unit->translating && !d->unit->failed &&
+    if (d != NULL && d->unit != NULL && d->unit->translating &&
         d->pt.root != PHYS_NULL && (d->state == IOMMU_DEVICE_PRIVATE || d->stopped)) {
         /* (A stopped device's bus mastering is off: its memory may be
          * reused once the tables no longer name it either.) */
+        bool failed = d->unit->failed || (unmap_failed_scope != NULL && unmap_failed_scope == dev);
         err = iommu_pt_unmap(&d->pt, iova, pages);
         /* Only when the unit has dropped its cached copy may the memory be
          * handed to someone else. */
-        if (err == 0 && !invalidate_iotlb(d->unit))
+        if (err == 0 && failed) {
+            err = IOMMU_UNMAP_UNCONFIRMED;
+        } else if (err == 0 && !invalidate_iotlb(d->unit)) {
             unit_fail(d->unit, "an IOTLB invalidation");
+            err = IOMMU_UNMAP_UNCONFIRMED;
+        }
     }
     mutex_unlock(&lock);
     return err;
@@ -1732,8 +1771,11 @@ void iommu_test_fail_next_remap_flush(const struct pci_device *scope)
 
 /* Make the unit forget its cached copy of remapping entry `index` (lock
  * held). False: it did not answer in time, or refused the request. */
+static uint64_t remap_flushes;          /* entry flushes asked for (atomic; tests) */
+
 static bool flush_remapping_entry(struct unit *u, int index)
 {
+    __atomic_add_fetch(&remap_flushes, 1, __ATOMIC_RELAXED);
     if (iec_failure_wanted)
         return false;                   /* (tests: iommu_test_fail_next_remap_flush) */
     return invalidate_iec(u, index);
@@ -1808,6 +1850,87 @@ int iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
     return result;
 }
 
+/* Tests only (K1080): QEMU's DMAR names no HPET, so a test makes the
+ * unit of one device stand in for the HPET's (with a made-up source id)
+ * to drive iommu_ir_map_hpet_nmi's replacement. Under `lock`. */
+static const struct pci_device *test_hpet_dev;
+static uint16_t test_hpet_source;
+
+/*
+ * Empty the HPET watchdog's current remapping entry and give it back
+ * (K1080; lock held). As in iommu_ir_unmap: the entry is cleared, the
+ * unit told to forget its cached copy, and only an entry it confirmed it
+ * forgot goes back to the allocator - one it may still hold is retired
+ * (never handed to another device, whose interrupts the stale copy would
+ * route) and the unit is taken for failed. False: the entry was retired.
+ */
+static bool hpet_entry_release(struct unit *u)
+{
+    if (!hpet_nmi_handle_valid)
+        return true;
+    hpet_nmi_handle_valid = false;
+    uint16_t index = hpet_nmi_entry;
+    if (u == NULL || u->irt == NULL || index == 0 || index >= IOMMU_IRT_ENTRIES)
+        return true;
+    volatile uint64_t *e = &u->irt[index * 2];
+    e[0] = 0;                                   /* not present first */
+    e[1] = 0;
+    flush_if_needed(u, e, 16);
+    if (u->failed)
+        return false;                           /* nothing can be confirmed: kept taken */
+    if (!flush_remapping_entry(u, index)) {
+        remapping_flush_failed(u, index, "emptied for the HPET");
+        return false;
+    }
+    iommu_irt_free(&u->irt_used, index);
+    return true;
+}
+
+/* The unit that lists the HPET (lock held): the firmware's, or a test's. */
+static struct unit *hpet_unit_of(uint16_t *source)
+{
+    if (test_hpet_dev != NULL) {
+        struct device *d = find_device(test_hpet_dev);
+        *source = test_hpet_source;
+        return d != NULL ? d->unit : NULL;
+    }
+    struct unit *found = NULL;
+    for (size_t i = 0; i < unit_count; i++)
+        if (units[i].desc->has_hpet && !units[i].refused) {
+            found = &units[i];
+            *source = found->desc->hpet_source;
+        }
+    return found;
+}
+
+void iommu_test_hpet_unit(const struct pci_device *dev, uint16_t source)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    if (dev == NULL && test_hpet_dev != NULL) {
+        uint16_t ignored;
+        hpet_entry_release(hpet_unit_of(&ignored));
+    }
+    test_hpet_dev = dev;
+    test_hpet_source = source;
+    mutex_unlock(&lock);
+}
+
+uint64_t iommu_test_remap_flushes(void)
+{
+    return __atomic_load_n(&remap_flushes, __ATOMIC_RELAXED);
+}
+
+bool iommu_test_hpet_entry(uint16_t *index)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    bool valid = hpet_nmi_handle_valid;
+    *index = hpet_nmi_entry;
+    mutex_unlock(&lock);
+    return valid;
+}
+
 int iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle)
 {
     if (!active)
@@ -1815,12 +1938,11 @@ int iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle)
     mutex_lock(&lock);
     /* The unit that lists the HPET; and is plain format blocked anywhere
      * (remapping on and old-format messages refused)? */
-    struct unit *hpet_unit = NULL;
+    uint16_t hpet_source = 0;
+    struct unit *hpet_unit = hpet_unit_of(&hpet_source);
     bool blocked = false;
     for (size_t i = 0; i < unit_count; i++) {
         struct unit *u = &units[i];
-        if (u->desc->has_hpet && !u->refused)
-            hpet_unit = u;
         if ((u->ir == IR_ON || u->ir == IR_TRIAL) && !u->ir_compat)
             blocked = true;
     }
@@ -1829,14 +1951,18 @@ int iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle)
         (hpet_unit->ir == IR_ON || hpet_unit->ir == IR_TRIAL)) {
         result = -EIO;                  /* no new entries on a unit taken for failed */
     } else if (hpet_unit != NULL && (hpet_unit->ir == IR_ON || hpet_unit->ir == IR_TRIAL)) {
-        if (hpet_nmi_handle_valid)
-            iommu_irt_free(&hpet_unit->irt_used, hpet_nmi_entry);
-        int index = iommu_irt_alloc(&hpet_unit->irt_used);
-        if (index < 0) {
+        /* A replacement (K1080): the old entry is emptied and flushed
+         * before it is given back. The HPET's comparator is off while it
+         * is reprogrammed (hpet_nmi.c), so no message is in flight. */
+        int index = hpet_entry_release(hpet_unit) ? iommu_irt_alloc(&hpet_unit->irt_used)
+                                                  : -EIO;
+        if (index == -EIO) {
+            result = -EIO;              /* the old entry is retired, the unit failed */
+        } else if (index < 0) {
             result = -ENOSPC;
         } else {
             volatile uint64_t *e = &hpet_unit->irt[index * 2];
-            e[1] = iommu_irte_high(hpet_unit->desc->hpet_source);
+            e[1] = iommu_irte_high(hpet_source);
             e[0] = iommu_irte_low_nmi(apic_id, hpet_unit->ir_x2apic);
             flush_if_needed(hpet_unit, e, 16);
             if (!flush_remapping_entry(hpet_unit, index)) {

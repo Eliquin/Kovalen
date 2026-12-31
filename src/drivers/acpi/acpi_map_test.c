@@ -160,17 +160,19 @@ KTEST(acpi_kept_mappings_keep_their_cache_type)
     KCHECK_EQ(after.maps_unmapped - before.maps_unmapped, 1);
     KCHECK_EQ(acpi_os_kept_mappings(), 2);
 
-    /* RAM: write-back, and unmapped at once - the page goes back to the
-     * page allocator below, and nothing of ACPI's may still reach it. */
+    /* RAM the kernel hands out: refused, not mapped at all (K1070: ACPICA's
+     * own table and FACS mappings went unchecked - a FACS "in RAM" had the
+     * Global Lock's compare-and-swap write a kernel page). */
+    kprintf("(a WARN line next is expected: the refusal) ");
     acpi_aml_summary(&before);
-    volatile uint32_t *r = AcpiOsMapMemory(ram_pa, 4);
-    KCHECK(r != NULL);
-    KCHECK(!(flags_of((const void *)r) & (VMM_UNCACHED | VMM_WRITE_COMBINE)));
+    uint64_t refused = aml_os_memory_refused();
     ram[0] = 0x4B323831;
-    KCHECK_EQ(r[0], 0x4B323831);
-    AcpiOsUnmapMemory((void *)r, 4);
+    volatile uint32_t *r = AcpiOsMapMemory(ram_pa, 4);
+    KCHECK(r == NULL);
+    KCHECK_EQ(aml_os_memory_refused(), refused + 1);
+    KCHECK_EQ(ram[0], 0x4B323831u);
     acpi_aml_summary(&after);
-    KCHECK_EQ(after.maps_unmapped - before.maps_unmapped, 1);
+    KCHECK_EQ(after.maps_made - before.maps_made, 0);
     KCHECK_EQ(acpi_os_kept_mappings(), 2);
 
     /* On demand, all of them go. */

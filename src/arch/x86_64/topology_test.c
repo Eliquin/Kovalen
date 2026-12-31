@@ -7,6 +7,8 @@
 #include "arch/x86_64/smp.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
+#include "mm/kheap.h"
 
 KTEST(topology_splits_apic_ids_into_package_core_and_thread)
 {
@@ -76,4 +78,65 @@ KTEST(every_processor_has_a_place_of_its_own)
     smp_topology_text(text, sizeof text);
     KCHECK(strstr(text, "core") != NULL);
     kprintf("    %s\n", text);
+}
+
+/*
+ * K1076: the boot log's "Logical processors" is the count of processors
+ * that run threads - not CPUID leaf 1's EBX[23:16], the APIC id space a
+ * package reserves (16 on the Legion's 12 threads). Exactly one such line,
+ * after the processors started, with the running count. Skipped when the
+ * boot's lines were pushed out of the history by a long run.
+ */
+KTEST(boot_log_counts_the_processors_that_run)
+{
+    struct smp_topology_counts counts;
+    smp_topology_count(&counts);
+    enum { BATCH = 32 };
+    struct klog_entry *got = kmalloc(BATCH * sizeof *got);
+    KCHECK(got != NULL);
+    if (got == NULL)
+        return;
+    struct klog_entries_info info;
+    uint64_t from = 0;
+    unsigned lines = 0, value = 0;
+    bool layout_after = false, start_seen = false;
+    for (;;) {
+        size_t n = klog_entries(from, got, BATCH, &info);
+        if (n == 0)
+            break;
+        for (size_t i = 0; i < n; i++) {
+            /* The line as logged: klog splits a short name off as the
+             * source ("Logical processors" / "4 running"). */
+            char line[KLOG_SOURCE_MAX + KLOG_TEXT_MAX + 2];
+            if (got[i].source[0] != '\0')
+                ksnprintf(line, sizeof line, "%s: %s", got[i].source, got[i].text);
+            else
+                strlcpy(line, got[i].text, sizeof line);
+            const char *t = line;
+            if (strstr(t, "Multiprocessing:") != NULL)
+                start_seen = true;
+            const char *at = strstr(t, "Logical processors:");
+            if (at != NULL) {
+                lines++;
+                KCHECK(start_seen);             /* counted once they started */
+                value = 0;
+                at += strlen("Logical processors:");
+                while (*at == ' ')
+                    at++;
+                for (; *at >= '0' && *at <= '9'; at++)
+                    value = value * 10 + (unsigned)(*at - '0');
+            }
+            if (lines > 0 && strstr(t, "Processor layout:") != NULL)
+                layout_after = true;
+        }
+        from = got[n - 1].sequence + 1;
+    }
+    kfree(got);
+    if (info.first_kept > 1 && lines == 0) {
+        kprintf("    the boot's lines are no longer in the history; skipped\n");
+        return;
+    }
+    KCHECK_EQ(lines, 1u);
+    KCHECK_EQ(value, counts.threads);
+    KCHECK(layout_after);
 }

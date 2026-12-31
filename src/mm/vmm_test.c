@@ -12,6 +12,7 @@
 #include "net/firewall.h"
 #include "mm/memory.h"
 #include "mm/fault.h"
+#include "proc/uaccess.h"
 #include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
 #include "arch/x86_64/paging.h"
@@ -1117,12 +1118,12 @@ KTEST(vmm_user_tables_are_counted_and_a_live_programs_freed_table_is_no_leak)
 
 /*
  * Audit MM-17: a kernel-mode page fault fills in a program's page only at
- * the two user-copy instructions. Every other entry of the exception
+ * the user-copy instructions (three since K1071's writable check). Every other entry of the exception
  * table (the probes, the MSR writes) is not a copy to or from a program;
  * before, a fault at any of them went into the program's fault path and
  * could page in, copy on write or count an out-of-memory against it.
  */
-extern const uint64_t user_access_instructions[2];
+extern const uint64_t user_access_instructions[3];
 extern const char cpu_power_msr_write_access[];
 
 KTEST(only_the_user_copy_instructions_may_page_in_from_the_kernel)
@@ -1132,6 +1133,8 @@ KTEST(only_the_user_copy_instructions_may_page_in_from_the_kernel)
     KCHECK(extable_find_fixup(user_access_instructions[1]) != 0);
     KCHECK(mm_is_user_access_instruction(user_access_instructions[0]));
     KCHECK(mm_is_user_access_instruction(user_access_instructions[1]));
+    KCHECK(extable_find_fixup(user_access_instructions[2]) != 0);
+    KCHECK(mm_is_user_access_instruction(user_access_instructions[2]));
     /* ...and another entry, with a fixup of its own, is not one. */
     KCHECK(extable_find_fixup((uint64_t)cpu_power_msr_write_access) != 0);
     KCHECK(!mm_is_user_access_instruction((uint64_t)cpu_power_msr_write_access));
@@ -1333,4 +1336,97 @@ KTEST(vmm_a_batch_full_of_emptied_tables_flushes_early_and_keeps_none)
         KCHECK(!vmm_query(space, base + (uintptr_t)i * step, NULL, NULL));
     pmm_free_page(page);
     vmm_space_destroy(space);
+}
+
+/*
+ * K1071 (audit 11, net-correctness): recv checked a buffer writable by
+ * reading each page's first byte and writing it back, which undid a write
+ * another thread of the program made in between. user_fault_in_writable
+ * writes nothing new (an atomic OR with 0): with another thread adding to
+ * the very word for 200 ms (on another processor with TEST_SMP=4), not one
+ * addition is lost. A read-only
+ * page is still refused, and its byte stays as it was.
+ */
+#define WRITABLE_RUN_MS 200
+
+static volatile uint64_t *bump_word;
+static volatile bool bumps_stop;
+static uint64_t bumps_made;
+
+static int bump_main(void *argument)
+{
+    (void)argument;
+    uint64_t n = 0;
+    while (!__atomic_load_n(&bumps_stop, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(bump_word, 1, __ATOMIC_RELAXED);
+        n++;
+    }
+    bumps_made = n;
+    return 0;
+}
+
+KTEST(a_buffer_checked_writable_keeps_what_another_thread_writes)
+{
+    struct address_space *s = vmm_space_create();
+    phys_addr_t page = pmm_alloc_page(), read_only = pmm_alloc_page();
+    KCHECK(s != NULL && page != PHYS_NULL && read_only != PHYS_NULL);
+    bool mapped = s != NULL && page != PHYS_NULL && read_only != PHYS_NULL &&
+                  vmm_map_page(s, TEST_LOWER_VA, page, VMM_USER | VMM_WRITE | VMM_SHARED) == 0 &&
+                  vmm_map_page(s, TEST_LOWER_VA + PAGE_SIZE, read_only,
+                               VMM_USER | VMM_SHARED) == 0;
+    KCHECK(mapped);
+    if (!mapped)
+        goto out;
+    bump_word = phys_to_virt(page);
+    *bump_word = 0;
+    *(volatile uint8_t *)phys_to_virt(read_only) = 0x5A;
+    bumps_stop = false;
+    bumps_made = 0;
+
+    kprintf("(uaccess warnings next are expected: the checks run with interrupts off) ");
+    /* The read-only page: refused, unchanged. */
+    uint64_t flags = irq_save();
+    vmm_activate(s);
+    int refused = user_fault_in_writable((void *)(TEST_LOWER_VA + PAGE_SIZE), 1);
+    int spanning = user_fault_in_writable((void *)(TEST_LOWER_VA + PAGE_SIZE - 1), 2);
+    int fine = user_fault_in_writable((void *)TEST_LOWER_VA, PAGE_SIZE);
+    vmm_activate(NULL);
+    irq_restore(flags);
+    KCHECK_EQ(refused, -EFAULT);
+    KCHECK_EQ(spanning, -EFAULT);
+    KCHECK_EQ(fine, 0);
+    KCHECK_EQ(*(volatile uint8_t *)phys_to_virt(read_only), 0x5A);
+
+    /* The race: the check runs flat out while another thread adds. */
+    struct thread *t = thread_create("writable bumps", bump_main, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        goto out;
+    /* For 200 ms: it keeps adding (an idle processor steals it from this
+     * one's queue with TEST_SMP=4, so the two run side by side). */
+    uint64_t checks = 0, end = timer_uptime_ms() + WRITABLE_RUN_MS;
+    bool failed = false;
+    while (timer_uptime_ms() < end) {
+        flags = irq_save();             /* interrupts off for a short burst */
+        vmm_activate(s);
+        for (int i = 0; i < 2000; i++)
+            failed |= user_fault_in_writable((void *)TEST_LOWER_VA, 1) != 0;
+        vmm_activate(NULL);
+        irq_restore(flags);
+        checks += 2000;
+        thread_yield();                 /* one processor: let it run too */
+    }
+    __atomic_store_n(&bumps_stop, true, __ATOMIC_RELEASE);
+    thread_join(t);
+    KCHECK(!failed);
+    KCHECK(checks > 0);
+    KCHECK(bumps_made > 0);
+    KCHECK_EQ(*bump_word, bumps_made);
+out:
+    if (s != NULL)
+        vmm_space_destroy(s);           /* VMM_SHARED: the pages stay ours */
+    if (page != PHYS_NULL)
+        pmm_free_page(page);
+    if (read_only != PHYS_NULL)
+        pmm_free_page(read_only);
 }
