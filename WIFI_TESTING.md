@@ -276,8 +276,14 @@ what you did and what you saw.
 - Interrupt storms (PLAN.md K1330): a cause the driver did not acknowledge (the
   high-priority RX bit, fixed) made the AX201 send 165,000 messages a second.
   A guard now stops using interrupts when 2000 rounds in one second find nothing
-  to do: `wifi log` (and `log`) then says "iwl: interrupt storm: ... CSR_INT ...,
-  CSR_INT_MASK ..., CSR_FH_INT_STATUS ...; the card is polled, interrupts tried
-  again in N s" and Wi-Fi goes on polled, retrying after 10 s, 20 s, ... up to 10
-  minutes. Send that line back: its register values name the cause. With Wi-Fi
+  to do (counted only when two such rounds come in a row): `wifi log` (and `log`)
+  then says "iwl: interrupt storm: ... CSR_INT ..., CSR_INT_MASK ...,
+  CSR_FH_INT_STATUS ...; the card is polled, interrupts tried again in N s" and
+  Wi-Fi goes on polled, retrying after 10 s, 20 s, ... up to 10 minutes (back to
+  10 s once the last trip is an hour or more ago, its back-off included). If
+  messages keep coming with the mask off, a second line says the message
+  interrupt was switched off until the retry. Send those lines back: their
+  register values name the cause. The once-a-minute "wifi thread: ..." line ends
+  with "at most N empty interrupt rounds in a second": during a download that
+  is the margin to the guard's 2000. With Wi-Fi
   on, System Monitor's interrupts or `hw interrupts` should show the Wi-Fi vector at a few per second idle.

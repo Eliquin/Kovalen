@@ -2117,10 +2117,15 @@ static void count_wakeup(uint64_t now)
     uint64_t span = now - sta.wakeups_since_ms;
     if (span < WAKEUPS_LOG_MS)
         return;
-    wifi_trace("wifi thread: %lu wake-ups in %lu s (%lu a second), driver interrupts %s",
+    /* The storm guard's margin (K1330): the most empty interrupt rounds
+     * the driver counted in a second in this minute, then cleared. */
+    uint32_t peak = sta.hw != NULL ? __atomic_exchange_n(&sta.hw->empty_rounds_peak, 0,
+                                                         __ATOMIC_RELAXED) : 0;
+    wifi_trace("wifi thread: %lu wake-ups in %lu s (%lu a second), driver interrupts %s, "
+               "at most %u empty interrupt rounds in a second",
                (unsigned long)sta.wakeups, (unsigned long)(span / 1000),
                (unsigned long)(sta.wakeups * 1000 / span),
-               sta.hw != NULL && sta.hw->interrupts ? "on" : "off");
+               sta.hw != NULL && sta.hw->interrupts ? "on" : "off", peak);
     sta.wakeups = 0;
     sta.wakeups_since_ms = now;
 }
