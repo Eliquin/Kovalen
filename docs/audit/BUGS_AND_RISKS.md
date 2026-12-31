@@ -660,3 +660,39 @@ wip/fix853-h/i/j. Every fix has a KTEST or host test that fails without it
 | Fresh review r2: a refused hot-plugged SATA disk never retried, a reset command sent unchecked, TIME_WAIT ended before the agent check, SYN refusals unrecorded, dma_unmap_phys reuse, HPA growth taken for a new disk | review r2 (medium, low) | confirmed | fixed on wip/fix853-h; K1200, K1201 |
 | Fresh review r3: passwords via sudo in the security log, the recovery key on serial through /bin/homes, rm through links and bind sources, world-readable copy temporaries | review r3 (2 high, medium) | confirmed | fixed on wip/fix853-j; K1220 (scrollback), K1221 |
 | Full make test (31 December 2026): the PS/2 recovery thread's back-off was a plain sleep of up to 16 s, so a back-off left from an earlier episode held back the next episode's first look (no-AML run); the USB fuzzer's stand-ins lacked five functions the new code calls | full make test | confirmed | the back-off is a wait a new episode cuts short (ps2_a_new_episode_does_not_wait_out_an_old_back_off, mutation-checked); stand-ins added |
+
+## 15. user/kui, user/wm, user/look, user/gfx, user/programs/desktop (31 December 2026)
+
+Four fresh reviews: kui (12 findings, 4 medium), wm and gfx (12, 3
+medium), the desktop (15, 1 high, 3 medium), and one across them (16, 1
+high, 7 medium). Every claim was checked against the code; the verdicts
+are in PLAN.md's done rows K1340 (kui), K1354 (the desktop's trust
+boundary) and the K1360 group (pictures and the main loop).
+
+Bugs fixed, each with a test that fails without its fix:
+- A password box with no name gave the password to the meaning tree and
+  the inspector (kui F1). Undo merged an agent's typing into the person's
+  step (F3); an agent's timers and posts were marked as the program's (F11).
+- WM_LOCK was taken from any program; agents' requests to the desktop were
+  not checked against `sender_agent`; one program could fill every client
+  place; any program could close or minimize system windows; titles and
+  tray texts were drawn unfiltered; key releases were dropped on a full
+  backlog.
+- A 5.7 KB JPEG made the thumbnailer allocate 3.1 GB; a side over 16384
+  wrote through a null pointer; the image fuzzer was not in `make test`.
+  `gfx_image_save` overwrote in place (now a safe save).
+- The wallpaper was decoded and settings were saved on the desktop's main
+  thread; the idle desktop woke 24 times in 10 s (now 10).
+- The islands' redraw rects were 14 px short on each side
+  (`gfx_rect_inset` with a negative value shrinks), so an island's edge
+  was cut off and an expired island stayed on screen (K1390; found by the
+  owner on the Legion; the golden images drew whole frames and missed it,
+  so the scene test now checks per-frame redraws against a full repaint).
+
+Risks left open:
+- No trusted path for the root password (r3 F1, high): owner's decision,
+  the prompt moves to the secure screen (K1400, in progress).
+- Shutdown does not ask windows about unsaved work (r3 F2) and every kui
+  app ends when the desktop restarts (r4 X1): each its own step.
+- Debt: K1341-K1344 (kui), K1350-K1353 (desktop), K1360-K1364 (pictures in
+  a sandbox, file work on the main thread, polls, saves).

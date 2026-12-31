@@ -98,7 +98,7 @@ read are done and its findings have verdicts.
 - [x] 12. src/input
 - [x] 13. src/shell, src/test
 - [ ] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
-- [ ] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
+- [x] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
 - [ ] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
 - [ ] 17. the system apps: user/programs settings, taskmgr, sysmon, search, terminal, disks, transfers, vkeyboard, magnifier, snip (~85 000)
 - [ ] 18. the everyday apps, part 1: user/programs files, notepad, paint, imgview, kondensar, kondensar-app (~60 000)
@@ -120,6 +120,24 @@ and PLAN.md's K-rows of their audits)
   keys, ops and flags cut to 32 bits, the app interface checker's gaps);
   the rest in K888's open items. FUNCTIONAL BUT INCOMPLETE: the contract
   is frozen and checked (v1.lock .. v1.3.lock, abiprobe, old binaries).
+- **15. user/kui, user/wm, user/look, user/gfx, user/programs/desktop**
+  (31 December 2026, K1340-K1364, K1390, K1400; BUGS_AND_RISKS.md section
+  15): four fresh reviews (kui; wm and gfx; the desktop; across them), 55
+  findings, all checked against the code. Confirmed and fixed with tests,
+  each mutation-checked: kui F1-F12 (a password box without a name gave
+  its text to the meaning tree; undo mixed an agent's typing with the
+  person's; a quadratic click), the desktop's trust boundary (WM_LOCK from
+  any program, agents' requests unchecked, no reserved client places,
+  programs closing system windows, unsafe titles, dropped release events),
+  and pictures and the main loop (a 5.7 KB JPEG asking 3.1 GB, a null
+  write past 16384 pixels, the wallpaper and settings saves on the main
+  thread, idle wake-ups 24 -> 10 in 10 s); the island redraw rects (K1390,
+  found by the owner on the Legion). The high r3 F1 (no trusted path for
+  the root password) is decided by the owner: the prompt moves to the
+  secure screen (K1400, in progress). r3 F2 (shutdown asking about unsaved
+  work) and r4 X1 (apps surviving a desktop restart) are their own steps.
+  The rest are debt rows K1341-K1344, K1350-K1353, K1360-K1364.
+  FUNCTIONAL BUT INCOMPLETE until K1400 lands.
 - **7. src/proc** (29 December 2026, K960-K979; BUGS_AND_RISKS.md section
   7): four fresh reviews, 39 claims (23 once duplicates are merged), all
   checked against the code: 15 confirmed and fixed with tests (one
