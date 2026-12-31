@@ -1030,21 +1030,24 @@ static void test_long_names_get_a_copy_name(void)
     p(dir, root, "long");
     wipe(dir);
     CHECK(dir_create(dir) == 0);
-    /* 246 bytes: "é" (2 bytes) x 121, then ".txt". */
+    /* As long as the path allows (FILE_PATH_MAX counts the whole path):
+     * "é" (2 bytes) repeated, then ".txt". */
+    size_t room = FILE_PATH_MAX - 1 - (strlen(dir) + 1);
     size_t n = 0;
-    for (int i = 0; i < 121; i++) {
+    while (n + 2 + 4 <= room) {
         name[n++] = (char)0xC3;
         name[n++] = (char)0xA9;
     }
     memcpy(name + n, ".txt", 5);
     n += 4;
-    p(x, dir, name);
+    CHECK(n > 200);
+    CHECK(path_join(dir, name, x) == 0);
     put(x, "long");
-    CHECK(there(x));
+    CHECK(there(x) && strcmp(path_name(x), name) == 0);
     CHECK(free_destination(dir, name, false, true, out) == 0);
     const char *got = path_name(out);
     size_t len = strlen(got);
-    CHECK(len <= FILE_NAME_MAX - 1);
+    CHECK(len <= FILE_NAME_MAX - 1 && strlen(out) <= FILE_PATH_MAX - 1);
     CHECK(len > 11 && strcmp(got + len - 11, " - Copy.txt") == 0);
     /* The cut is between characters: the byte before " - Copy" starts no
      * sequence half-way (an even count of the 2-byte "é"). */

@@ -40,7 +40,15 @@ int free_destination(const char *dir, const char *name, bool is_folder, bool sam
             /* A name too long for the words: its base is shortened to fit
              * (audit 16, r3 L14: a 250-byte name couldn't be duplicated),
              * never inside a UTF-8 character; the extension is kept. */
+            /* Room: one name's, and what the whole path leaves after
+             * "dir/" (FILE_PATH_MAX counts the whole path). */
             size_t room = sizeof candidate - 1;
+            size_t d = strlen(dir);
+            size_t lead = (d == 1 && dir[0] == '/') ? 1 : d + 1;
+            if (lead >= FILE_PATH_MAX - 1)
+                return -ENAMETOOLONG;
+            if (room > FILE_PATH_MAX - 1 - lead)
+                room = FILE_PATH_MAX - 1 - lead;
             size_t fixed = strlen(suffix) + tail;
             if (fixed >= room)
                 return -ENAMETOOLONG;
