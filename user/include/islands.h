@@ -90,4 +90,27 @@ static inline uint32_t island_ring_sweep(uint16_t progress)
     return progress > 1000 ? 1000 : progress;
 }
 
+/* ---------------------------------------- the media island (step 3) -- */
+
+/* Where a session is now: `position` (ms) as its program last said it,
+ * moved on by `since` ms while it plays, never past a known `length`
+ * (0: unknown, a stream - only the cap of a week). */
+uint32_t island_media_position(uint32_t position, uint32_t length, bool playing, uint64_t since);
+
+/* A time as a player shows it: "0:07", "3:34", "1:02:03" (hours past 59
+ * minutes). Always '\0'-ended in `size` (> 0). */
+void island_media_time(uint32_t ms, char *out, size_t size);
+
+/* Is the media island wanted for a session in `state` (1 playing, 2
+ * paused, 3 stopped; protocol.h WM_MEDIA_*) that stopped playing
+ * `paused_for` ms ago, `keep` ms the paused grace: playing always, paused
+ * only within the grace, stopped never. (The X, the switch and a full
+ * screen are the desktop's own, beside this.) */
+bool island_media_wanted(uint8_t state, uint64_t paused_for, uint64_t keep);
+
+/* Where a press at x on a progress line from x0 that is w wide puts a
+ * track of `length` ms (clamped to the line's ends; 0 for an unknown
+ * length or an empty line). */
+uint32_t island_media_seek_at(int32_t x, int32_t x0, int32_t w, uint32_t length);
+
 #endif

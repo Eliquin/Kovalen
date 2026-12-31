@@ -238,6 +238,13 @@ enum wm_request {
                            (struct wm_island_set; hello first)             */
     WM_ISLAND_CLEAR,    /* 43: take one of our islands away
                            (struct wm_island_clear)                        */
+    /* Media sessions (December 2026, K1310 step 3; below, at "MEDIA
+     * SESSIONS"). */
+    WM_MEDIA_SET,       /* 44: what we play now (struct wm_media_set; hello
+                           first)                                         */
+    WM_MEDIA_CLEAR,     /* 45: our session is over (struct wm_media_clear) */
+    WM_MEDIA_ART,       /* 46: the track's artwork (struct wm_media_art;
+                           attach: shared memory with its pixels, READ)   */
 };
 
 /*
@@ -494,6 +501,176 @@ enum wm_island_rule {
 uint32_t wm_island_check(const struct wm_island_set *m, size_t size);
 /* The rule in words ("The title is empty or not clean text."). */
 const char *wm_island_rule_text(uint32_t rule);
+
+/*
+ * MEDIA SESSIONS (K1310 step 3; docs/NOTIFICATIONS.md section 10). A
+ * program that plays sound - a music player, a video player - may tell
+ * the desktop what it plays, and the desktop shows it as the MEDIA
+ * ISLAND (a compact island while it plays that opens on hover with
+ * previous, play/pause, next and a progress line) and sends the media
+ * keys of the person's keyboard to it. One session per program (it said
+ * hello first); it is the program's view, never its sound: the desktop
+ * never pauses, mutes or ends anything itself.
+ *
+ *   WM_MEDIA_SET    what plays now (struct wm_media_set): the session is
+ *                   made by the first SET and changed by each one after.
+ *                   Shown at most WM_MEDIA_REDRAW_HZ times a second (the
+ *                   newest wins), so sending one per change is fine; while
+ *                   PLAYING the desktop moves the position on by itself
+ *                   from the last SET's, so a program sends the position
+ *                   only when it jumps (a seek, a new track) or the state
+ *                   changes - never as a clock.
+ *   WM_MEDIA_ART    the artwork of track `track` (struct wm_media_art): a
+ *                   picture of at most WM_MEDIA_ART_MAX x WM_MEDIA_ART_MAX
+ *                   pixels (0xAARRGGBB, alpha ignored: drawn opaque), rows
+ *                   of `stride` pixels, in the shared memory attached
+ *                   (READ is enough; at least stride * height * 4 bytes).
+ *                   The desktop copies it (and checks the copy) and closes
+ *                   the handle; it is shown only while the session's
+ *                   `track` is the art's, so a new track's old cover never
+ *                   shows. width = height = 0 and nothing attached: no
+ *                   artwork (the icon, else the app's, is drawn instead).
+ *                   Copied at most WM_MEDIA_REDRAW_HZ times a second: one
+ *                   that comes sooner waits (a newer one replaces it).
+ *   WM_MEDIA_CLEAR  the session is over (nothing plays any more). It is
+ *                   over too when the program closes its connection or
+ *                   dies.
+ *
+ * Fields of the SET:
+ *   state       WM_MEDIA_PLAYING, WM_MEDIA_PAUSED or WM_MEDIA_STOPPED
+ *   controls    what the program does when asked (WM_MEDIA_CAN_*): only
+ *               these buttons are offered and only these keys sent
+ *   track       the program's number for what plays: a new number is a
+ *               new track (any value; the island's X lasts until it)
+ *   position_ms where it is; at most length_ms when that is known, and at
+ *               most WM_MEDIA_TIME_MAX
+ *   length_ms   how long the track is, 0 unknown (a stream: no line, the
+ *               time played only); at most WM_MEDIA_TIME_MAX
+ *   title       1-63 bytes; artist, album 0-47 bytes: strict UTF-8 without
+ *               control characters, zero after the end
+ *   icon        a picture in /res, [a-z0-9_-] ("" the app's own icon)
+ *   reserved, header.window: 0
+ *
+ * WHAT COMES BACK: WM_EV_MEDIA (struct wm_ev_media). `what`:
+ *   WM_MEDIA_EV_PLAY_PAUSE, _NEXT, _PREVIOUS, _STOP   the person pressed
+ *               that control on the island or that media key (`origin`
+ *               says which); only for controls the session offers
+ *   WM_MEDIA_EV_SEEK  the person let go of the progress line at
+ *               `position_ms` (WM_MEDIA_CAN_SEEK and a known length only)
+ *   WM_MEDIA_EV_REFUSED  a SET or ART was refused and changed nothing:
+ *               `error` (-EINVAL, -ENOSPC the limit, -ESRCH not named,
+ *               -ENOENT an ART without a session, -EPERM switched off,
+ *               -EAGAIN too fast) and `rule`
+ *               (enum wm_media_rule)
+ * The program does what it is asked and sends its new state (a SET):
+ * the island shows what the program says, never what was asked. Only the
+ * person's pointer on the island and the person's own keyboard press
+ * these (no agent, no other program; K680), and a press never reaches a
+ * program that is not the one shown.
+ *
+ * WHICH SESSION. The island shows one session - the one that last started
+ * playing (else the newest) - and the media keys go to that one. It shows
+ * while that session plays, and for WM_MEDIA_PAUSED_KEEP_MS after it
+ * paused; a STOPPED one is not shown. The person's X hides the program's
+ * island until the next track (a new `track`) or until the person presses
+ * play on it themselves (a media key); it is the program's, so a CLEAR
+ * and a new SET don't undo it, nor does the program's own PLAYING.
+ * Settings > Notifications > "Show what is playing" turns the island off
+ * (the keys still work), and the app's own switch there (the per-app
+ * notification switch) refuses its sessions (WM_MEDIA_RULE_SWITCHED_OFF,
+ * -EPERM; one that exists ends within a couple of seconds). At most
+ * WM_MEDIA_SESSIONS_MAX sessions in all (WM_MEDIA_RULE_LIMIT), and a
+ * program starts at most WM_MEDIA_NEW_MAX sessions in
+ * WM_MEDIA_NEW_WINDOW_MS (WM_MEDIA_RULE_RATE, -EAGAIN); within the same
+ * budget a session's start takes the island from another program's
+ * (past it, it plays on behind). The sender is named by the subject the
+ * kernel checked (its app's name on the island, compact or open; a
+ * double-click opens that app's window, or starts it), never by what the
+ * message says. An agent's program (docs/AGENTS.md) may publish a
+ * session: its island says "Agent", it is never shown over a person's
+ * program's session, and the person's media keys never go to it (the
+ * person may still press its island's own buttons).
+ */
+#define WM_MEDIA_TITLE_MAX      64
+#define WM_MEDIA_ARTIST_MAX     48
+#define WM_MEDIA_ALBUM_MAX      48
+#define WM_MEDIA_PLAYING        1u
+#define WM_MEDIA_PAUSED         2u
+#define WM_MEDIA_STOPPED        3u
+#define WM_MEDIA_CAN_PREVIOUS   (1u << 0)
+#define WM_MEDIA_CAN_PLAY_PAUSE (1u << 1)
+#define WM_MEDIA_CAN_NEXT       (1u << 2)
+#define WM_MEDIA_CAN_SEEK       (1u << 3)
+#define WM_MEDIA_CAN_STOP       (1u << 4)
+#define WM_MEDIA_CAN_KNOWN      (WM_MEDIA_CAN_PREVIOUS | WM_MEDIA_CAN_PLAY_PAUSE | \
+                                 WM_MEDIA_CAN_NEXT | WM_MEDIA_CAN_SEEK | WM_MEDIA_CAN_STOP)
+#define WM_MEDIA_TIME_MAX       (7u * 24u * 3600u * 1000u)  /* a week, in ms  */
+#define WM_MEDIA_REDRAW_HZ      4
+#define WM_MEDIA_ART_MAX        128     /* pixels a side                     */
+#define WM_MEDIA_SESSIONS_MAX   16
+#define WM_MEDIA_PAUSED_KEEP_MS 120000u /* a paused session's island stays   */
+#define WM_MEDIA_NEW_MAX        4       /* new sessions (and takings) of a  */
+#define WM_MEDIA_NEW_WINDOW_MS  10000u  /* ... program in this many ms      */
+struct wm_media_set {
+    struct wm_header header;        /* window = 0                            */
+    uint8_t  state;                 /* WM_MEDIA_PLAYING / PAUSED / STOPPED   */
+    uint8_t  controls;              /* WM_MEDIA_CAN_*                        */
+    uint16_t reserved;              /* 0                                     */
+    uint32_t track;                 /* the program's number for the track    */
+    uint32_t position_ms;
+    uint32_t length_ms;             /* 0: unknown                            */
+    char     title[WM_MEDIA_TITLE_MAX];
+    char     artist[WM_MEDIA_ARTIST_MAX];
+    char     album[WM_MEDIA_ALBUM_MAX];
+    char     icon[WM_ICON_MAX];     /* "" = the app's icon                   */
+};
+_Static_assert(sizeof(struct wm_media_set) == 232, "a media session is one port message");
+struct wm_media_clear {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t reserved[2];           /* 0                                     */
+};
+struct wm_media_art {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t track;                 /* shown while the session's track is this */
+    uint16_t width, height;         /* 1..WM_MEDIA_ART_MAX each, or both 0   */
+    uint32_t stride;                /* pixels a row: width..WM_MEDIA_ART_MAX (0 with none) */
+    uint32_t reserved;              /* 0                                     */
+};
+/* Why a SET or ART was refused (WM_EV_MEDIA's `rule`). */
+enum wm_media_rule {
+    WM_MEDIA_RULE_NONE = 0,
+    WM_MEDIA_RULE_SIZE,             /* not the message's size                */
+    WM_MEDIA_RULE_STATE,            /* not playing, paused or stopped        */
+    WM_MEDIA_RULE_CONTROLS,         /* an unknown control                    */
+    WM_MEDIA_RULE_TIME,             /* past WM_MEDIA_TIME_MAX, or the position
+                                       past a known length                  */
+    WM_MEDIA_RULE_TITLE,            /* empty, unended, not clean UTF-8       */
+    WM_MEDIA_RULE_ARTIST,           /* unended, not clean UTF-8              */
+    WM_MEDIA_RULE_ALBUM,            /* unended, not clean UTF-8              */
+    WM_MEDIA_RULE_ICON,             /* not a picture's name                  */
+    WM_MEDIA_RULE_RESERVED,         /* a reserved field (or the window) not 0 */
+    WM_MEDIA_RULE_ART,              /* an artwork's size, stride or memory   */
+    WM_MEDIA_RULE_LIMIT,            /* the desktop holds as many sessions as
+                                       it keeps                            */
+    WM_MEDIA_RULE_UNNAMED,          /* the sender could not be named         */
+    WM_MEDIA_RULE_NO_SESSION,       /* an artwork before any SET             */
+    WM_MEDIA_RULE_SWITCHED_OFF,     /* the person switched this app's
+                                       notifications off                    */
+    WM_MEDIA_RULE_RATE,             /* too many new sessions too fast        */
+    WM_MEDIA_RULE_LAST = WM_MEDIA_RULE_RATE,
+};
+/* Check a SET / an ART's numbers as they arrived (`size` bytes): NONE or
+ * the first rule broken. Pure (user/wm/island.c); the desktop checks the
+ * ART's memory itself (its size, that it is shared memory). */
+uint32_t wm_media_check(const struct wm_media_set *m, size_t size);
+uint32_t wm_media_art_check(const struct wm_media_art *m, size_t size);
+/* The rule in words. */
+const char *wm_media_rule_text(uint32_t rule);
+/* `text` fitted into a text field of `size` bytes (size >= 1) as
+ * wm_media_build does: anything not clean UTF-8, or a control, becomes
+ * U+FFFD, and it is cut at a character's start; the result always passes
+ * the check (empty for NULL). */
+void wm_media_fit(char *field, size_t size, const char *text);
 
 /* WM_TRAY_MENU: what a RIGHT click on one of our tray icons shows - a
  * menu the desktop draws (the program may have no window then), up to
@@ -1077,6 +1254,9 @@ enum wm_event_kind {
     WM_EV_ISLAND,           /* 137: one of our live islands: a button
                                pressed, closed, ended, or a SET refused
                                (struct wm_ev_island; K1310 step 2)       */
+    WM_EV_MEDIA,            /* 138: a control of our media session pressed,
+                               or a SET/ART refused (struct wm_ev_media;
+                               K1310 step 3)                              */
 };
 
 struct wm_ev_welcome {
@@ -1220,6 +1400,28 @@ struct wm_ev_island {
     uint32_t rule;                  /* REFUSED: enum wm_island_rule; else 0  */
     uint32_t generation;            /* the island's (LIVE ISLANDS, GENERATIONS) */
 };
+
+/* WM_EV_MEDIA (MEDIA SESSIONS, above). */
+#define WM_MEDIA_EV_PLAY_PAUSE  1u
+#define WM_MEDIA_EV_NEXT        2u
+#define WM_MEDIA_EV_PREVIOUS    3u
+#define WM_MEDIA_EV_SEEK        4u
+#define WM_MEDIA_EV_STOP        5u
+#define WM_MEDIA_EV_REFUSED     6u
+#define WM_MEDIA_FROM_ISLAND    1u      /* the person's pointer on the island */
+#define WM_MEDIA_FROM_KEY       2u      /* the person's media key            */
+struct wm_ev_media {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t what;                  /* WM_MEDIA_EV_*                         */
+    uint32_t origin;                /* WM_MEDIA_FROM_*; REFUSED: 0           */
+    uint32_t position_ms;           /* SEEK: where to; else 0                */
+    int32_t  error;                 /* REFUSED: a negative errno; else 0     */
+    uint32_t rule;                  /* REFUSED: enum wm_media_rule; else 0   */
+    uint32_t reserved;              /* 0                                     */
+};
+_Static_assert(sizeof(struct wm_ev_media) == 32, "message layout");
+_Static_assert(sizeof(struct wm_media_art) == 24, "message layout");
+_Static_assert(sizeof(struct wm_media_clear) == 16, "message layout");
 
 /* WM_EV_TRAY_MENU: item `item` (an index into what WM_TRAY_MENU sent)
  * of tray icon `id`'s menu was chosen. */

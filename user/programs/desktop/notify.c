@@ -205,6 +205,7 @@ static struct {
     struct island q[ISLANDS_MAX];       /* [0] the newest                   */
     int         count;
     struct gfx_rect privacy;            /* where micpill draws (empty: none) */
+    struct gfx_rect media;              /* where media.c draws (empty: none) */
     struct gfx_rect drawn;              /* what the last layout covered     */
     bool        over;                   /* the pointer is over an island    */
     uint32_t    click_seq;              /* the last click's island, and when */
@@ -439,12 +440,17 @@ static void island_gone(int k, enum gone_why why)
 static void islands_layout_at(int32_t px, int32_t py)
 {
     struct island_spot spot = spot_now();
-    int32_t pw = 0, ph = 0;
+    int32_t pw = 0, ph = 0, mw = 0, mh = 0;
     bool privacy = micpill_island_size(&pw, &ph);
-    int room = ISLANDS_SHOWN - (privacy ? 1 : 0);
+    /* the media island (media.c, K1310 step 3): after the privacy island,
+     * before the rest, counted in the three */
+    bool media = media_island_size(&mw, &mh);
+    int room = ISLANDS_SHOWN - (privacy ? 1 : 0) - (media ? 1 : 0);
 
     /* the pointer: over which (as drawn now) */
-    bool over = privacy && gfx_rect_contains(is.privacy, px, py);
+    bool on_media = media && gfx_rect_contains(is.media, px, py);
+    media_hover(on_media);
+    bool over = (privacy && gfx_rect_contains(is.privacy, px, py)) || on_media;
     for (int k = 0; k < is.count; k++) {
         struct island *i = &is.q[k];
         i->hover = i->up && gfx_rect_contains(shown_rect(i), px, py);
@@ -472,11 +478,17 @@ static void islands_layout_at(int32_t px, int32_t py)
     /* where: the privacy island first, then the ones up, newest first */
     int32_t w[ISLANDS_SHOWN], h[ISLANDS_SHOWN];
     struct island *who[ISLANDS_SHOWN];
+    static struct island media_mark;    /* who[] for the media island */
     int n = 0;
     if (privacy) {
         w[n] = pw;
         h[n] = ph;
         who[n++] = NULL;
+    }
+    if (media && n < ISLANDS_SHOWN) {
+        w[n] = mw;
+        h[n] = mh;
+        who[n++] = &media_mark;
     }
     for (int k = 0; k < is.count && n < ISLANDS_SHOWN; k++)
         if (is.q[k].up) {
@@ -489,10 +501,16 @@ static void islands_layout_at(int32_t px, int32_t py)
                                      boxes) : 0;
     struct gfx_rect covered = gfx_rect_make(0, 0, 0, 0);
     is.privacy = gfx_rect_make(0, 0, 0, 0);
+    is.media = gfx_rect_make(0, 0, 0, 0);
     for (int k = 0; k < laid; k++) {
         struct gfx_rect to = rect_of(boxes[k]);
         if (who[k] == NULL) {
             is.privacy = to;            /* never slides: it shows at once */
+            covered = gfx_rect_union(covered, to);
+            continue;
+        }
+        if (who[k] == &media_mark) {
+            is.media = to;              /* in place; it grows and shrinks itself */
             covered = gfx_rect_union(covered, to);
             continue;
         }
@@ -516,6 +534,7 @@ static void islands_layout_at(int32_t px, int32_t py)
     /* repaint what the islands covered and cover now (shadows included);
      * damage is merged per frame, so an unchanged area costs nothing more
      * than the rectangle */
+    media_placed(is.media);
     covered = island_reach(covered);
     struct gfx_rect was = is.drawn;
     bool same = was.x == covered.x && was.y == covered.y && was.w == covered.w &&
@@ -562,6 +581,7 @@ static void settings_changed_do(void)
         while (is.count > 0)            /* off: the bell's list only, now */
             island_gone(is.count - 1, GONE_OFF);
     lives_return();                     /* back on (or Do Not Disturb off) */
+    media_settings_changed();           /* "Show what is playing" */
     islands_changed();
 }
 
@@ -722,12 +742,13 @@ static void draw_island(struct gfx_surface *s, const struct island *i, struct gf
 
 void notify_draw(struct gfx_surface *s)
 {
-    if (is.count == 0 || gfx_rect_empty(gfx_rect_intersect(is.drawn, s->clip)))
+    if (gfx_rect_empty(gfx_rect_intersect(is.drawn, s->clip)))
         return;
     /* within the work area: an arriving island comes out from under the
      * panel, never over it */
     struct gfx_rect clip = s->clip;
     s->clip = gfx_rect_intersect(clip, desktop.work);
+    media_draw(s);                      /* (empty when it is not up) */
     for (int k = is.count - 1; k >= 0; k--) {        /* the newest on top */
         const struct island *i = &is.q[k];
         struct gfx_rect r = shown_rect(i);
@@ -809,6 +830,40 @@ static void open_words(const struct note *n, char *out, size_t size)
         else if (n->pid > 0 && client_of(n->pid) != NULL)
             strlcpy(out, "its window", size);
     }
+}
+
+/* For media.c (K1310 step 3): a program's subject as its app (the
+ * catalogue's index, -1 none), in words ("Music"; "" for none), and
+ * opening it as a double-click on its island does. */
+int notify_subject_app(const char *subject)
+{
+    return subject != NULL ? app_of_subject(subject) : -1;
+}
+
+void notify_subject_words(const char *subject, char *out, size_t size)
+{
+    struct note n;
+    memset(&n, 0, sizeof n);
+    copy_clean(n.subject, subject, sizeof n.subject);
+    char words[NOTIFY_SUBJECT_MAX + 4];
+    sender_words(&n, words, sizeof words);
+    /* sender_words says "· NAME": the name alone */
+    strlcpy(out, words[0] != '\0' ? words + 3 : "", size);
+}
+
+bool notify_open_program(const char *subject, int64_t pid)
+{
+    struct note n;
+    memset(&n, 0, sizeof n);
+    copy_clean(n.subject, subject, sizeof n.subject);
+    n.pid = pid;
+    n.open = NOTIFY_OPEN_SENDER;
+    return open_sender(&n);
+}
+
+const char *notify_agent_name(uint32_t id, char *out)
+{
+    return agent_name_of(id, out);
 }
 
 /* ------------------------------------------------------------- the stack -- */
@@ -911,9 +966,12 @@ static void islands_clear(void)
  * pointer over the stack holds it (islands_layout reads where it is). */
 static bool pointer_do(const struct input_event *e)
 {
-    if (is.count == 0)
+    if (is.count == 0 && gfx_rect_empty(is.media))
         return false;
     islands_layout_at(e->x, e->y);      /* hover as of this event */
+    /* the media island's own controls (media.c: the person's pointer is
+     * the only way they are pressed); islands never overlap it */
+    bool on_media = media_pointer(e);
     int k = -1;
     for (int j = 0; j < is.count; j++)
         if (is.q[j].up && gfx_rect_contains(shown_rect(&is.q[j]), e->x, e->y))
@@ -942,8 +1000,8 @@ static bool pointer_do(const struct input_event *e)
             i->button_down = -1;
         }
     }
-    if (k < 0)
-        return false;
+    if (k < 0 || on_media)
+        return on_media;
     struct island *i = &is.q[k];
     bool press = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     bool release = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
@@ -1091,6 +1149,8 @@ size_t notify_islands_describe(char *out, size_t size)
     if (micpill_describe(privacy, sizeof privacy) > 0)
         put(out, size, &at, "island slot=%d kind=privacy %s actions=\"Stop\"\n", slot++,
             privacy);
+    /* the media island (shown), then each session not shown, "media ..." */
+    (void)media_describe(out, size, &at, &slot, !gfx_rect_empty(is.media));
     for (int pass = 0; pass < 2; pass++)
         for (int k = 0; k < is.count; k++) {
             const struct island *i = &is.q[k];
@@ -1124,6 +1184,14 @@ static void per_app_open(void)
     pa.switches = settings_open(NOTIFY_DOMAIN);      /* NULL: all allowed  */
     pa.file = settings_open(NOTIFY_RECORD_DOMAIN);   /* NULL: kept in memory */
     notify_record_load(pa.file, &pa.rec);
+}
+
+bool notify_subject_allowed(const char *subject)
+{
+    per_app_open();
+    if (pa.switches != NULL)
+        (void)settings_refresh(pa.switches);   /* a switch counts at once */
+    return notify_app_allowed(pa.switches, subject);
 }
 
 /* Name the sender: its checked subject, or a path cut to its end. */
@@ -2132,6 +2200,9 @@ static uint64_t tick_do(void)
     uint64_t live_next = lives_tick();  /* updates waiting for their redraw */
     if (live_next < next)
         next = live_next;
+    uint64_t media_next = media_tick(); /* the media island: its grow, its times */
+    if (media_next < next)
+        next = media_next;
     bool gone = false;
     for (int k = is.count - 1; k >= 0; k--)
         if (is.q[k].deadline != 0 && desktop.now >= is.q[k].deadline) {

@@ -114,6 +114,18 @@ enum wm_event_type {
     WM_EVENT_ISLAND,        /* one of our live islands: a button pressed,
                                closed, hidden, ended or refused (island;
                                window NULL; K1310 step 2)               */
+    WM_EVENT_MEDIA,         /* our media session: a control pressed by the
+                               person, or a SET/ART refused (media; window
+                               NULL; K1310 step 3)                      */
+};
+
+/* WM_EVENT_MEDIA (protocol.h, MEDIA SESSIONS): checked by the library. */
+struct wm_media_event {
+    uint32_t what;                  /* WM_MEDIA_EV_*                        */
+    uint32_t origin;                /* WM_MEDIA_FROM_ISLAND / _KEY          */
+    uint32_t position_ms;           /* SEEK: where to                       */
+    int32_t  error;                 /* REFUSED: a negative errno            */
+    uint32_t rule;                  /* REFUSED: enum wm_media_rule          */
 };
 
 /* WM_EVENT_ISLAND (protocol.h, LIVE ISLANDS): checked by the library. */
@@ -233,6 +245,7 @@ struct wm_event {
     struct wm_magnifier_info magnifier; /* MAGNIFIER                         */
     struct wm_snip_info snip;           /* SNIP                              */
     struct wm_island_event island;      /* ISLAND                            */
+    struct wm_media_event media;        /* MEDIA                             */
 };
 
 /*
@@ -385,6 +398,46 @@ int wm_island_clear(uint32_t id);
  * say exactly what is wrong before connecting. */
 int wm_island_build(uint32_t id, const struct wm_island *island, struct wm_island_set *out,
                     uint32_t *rule);
+/*
+ * MEDIA SESSIONS (protocol.h has the rules; docs/NOTIFICATIONS.md 10):
+ * what the program plays, shown by the desktop as the media island, with
+ * the person's presses of its controls and of the media keys coming back
+ * as WM_EVENT_MEDIA (window NULL). Send a SET whenever something in it
+ * changes - the state, the track, a seek; the desktop moves the position
+ * on by itself while playing, so the position is no reason to send. A SET
+ * equal to the last one sent is not sent again. A program with a session
+ * stays connected, like one with tray icons.
+ *
+ *   struct wm_media m = { .state = WM_MEDIA_PLAYING, .track = 7,
+ *                         .controls = WM_MEDIA_CAN_PLAY_PAUSE | WM_MEDIA_CAN_NEXT,
+ *                         .position_ms = 83000, .length_ms = 214000,
+ *                         .title = "Northern Lights", .artist = "The Quiet Hours" };
+ *   wm_media_set(&m);
+ *
+ * The title, artist and album are fitted, never refused for their bytes
+ * (they come from a file's tags): cut at a character's start to fit their
+ * field, and anything not clean UTF-8, or a control, becomes U+FFFD. The
+ * icon is refused, never cut (-E2BIG). -EINVAL for anything
+ * wm_media_check refuses (wm_media_build says which rule: an empty title,
+ * a bad state or time), -ENOENT without a desktop, or the port's error (-EAGAIN: the
+ * desktop is busy - send again at the next change). wm_media_art copies
+ * a picture (at most WM_MEDIA_ART_MAX a side; NULL pixels: none) into new
+ * shared memory and sends it for `track`. wm_media_clear ends the session
+ * (0 if there is none; the port's error, -EAGAIN, if the desktop was too
+ * busy: the session still stands - call it again).
+ */
+struct wm_media {
+    uint8_t     state;              /* WM_MEDIA_PLAYING / PAUSED / STOPPED  */
+    uint8_t     controls;           /* WM_MEDIA_CAN_*                       */
+    uint32_t    track;
+    uint32_t    position_ms, length_ms;     /* length 0: unknown            */
+    const char *title, *artist, *album, *icon;
+};
+int wm_media_set(const struct wm_media *media);
+int wm_media_build(const struct wm_media *media, struct wm_media_set *out, uint32_t *rule);
+int wm_media_art(uint32_t track, const uint32_t *pixels, int32_t width, int32_t height,
+                 int32_t stride);
+int wm_media_clear(void);
 int wm_tray_remove(uint32_t id);
 /* The icon's right-click menu, drawn by the desktop (protocol.h,
  * WM_TRAY_MENU): up to WM_TRAY_MENU_ITEMS items; the one chosen comes

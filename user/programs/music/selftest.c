@@ -2149,6 +2149,71 @@ static bool test_window(void)
     CHECK(win_act(ui_bar_id("play"), KUI_ACT_PRESS) == 0);
     CHECK(app.player.state == PLAYER_PAUSED);
 
+    /* the media session (K1310 step 3): what plays is told (paused now,
+     * the first song); the island's and the keys' controls obeyed */
+    CHECK(app.media_on && app.media_state == WM_MEDIA_PAUSED && app.media_track == ids[0]);
+    struct wm_media_event me = { .what = WM_MEDIA_EV_PLAY_PAUSE, .origin = WM_MEDIA_FROM_ISLAND };
+    struct kui_msg media = { .size = sizeof media, .msg = MSG_MEDIA, .what = KUI_WHAT_MEDIA,
+                             .source = KUI_SOURCE_PERSON, .raw = &me };
+    uint32_t done = app.media_controls_done;
+    media.value = (int32_t)me.what;
+    CHECK(kui_app_deliver(win_app, &media));
+    win_play(200);
+    CHECK(app.player.state == PLAYER_PLAYING && app.media_state == WM_MEDIA_PLAYING);
+    me.what = WM_MEDIA_EV_NEXT;
+    me.origin = WM_MEDIA_FROM_KEY;
+    CHECK(kui_app_deliver(win_app, &media));
+    win_play(200);
+    CHECK(app.queue.current == 1 && app.media_track == ids[1]);
+    me.what = WM_MEDIA_EV_PREVIOUS;
+    CHECK(kui_app_deliver(win_app, &media));
+    win_play(200);
+    CHECK(app.queue.current == 0 && app.media_track == ids[0]);
+    me.what = WM_MEDIA_EV_SEEK;
+    me.position_ms = 4000;
+    CHECK(kui_app_deliver(win_app, &media));
+    win_play(100);
+    at = player_position_ms(&app.player);
+    CHECK(at >= 3900 && at <= 4600);
+    CHECK(app.media_position >= 3900 && app.media_position <= 4600);  /* a seek is told */
+    me.what = WM_MEDIA_EV_STOP;                 /* no stop of its own: a pause */
+    CHECK(kui_app_deliver(win_app, &media));
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.player.state == PLAYER_PAUSED && app.media_state == WM_MEDIA_PAUSED);
+    CHECK(kui_app_deliver(win_app, &media));    /* Stop again: never a start */
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.player.state == PLAYER_PAUSED);
+    CHECK(app.media_controls_done == done + 5);
+    /* a refusal, a newer desktop's event and a message without its event:
+     * nothing done */
+    me.what = WM_MEDIA_EV_REFUSED;
+    me.rule = WM_MEDIA_RULE_LIMIT;
+    me.error = -ENOSPC;
+    CHECK(kui_app_deliver(win_app, &media));
+    me.what = 99;
+    CHECK(kui_app_deliver(win_app, &media));
+    media.raw = NULL;
+    me.what = WM_MEDIA_EV_PLAY_PAUSE;
+    CHECK(kui_app_deliver(win_app, &media));
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.player.state == PLAYER_PAUSED && app.media_controls_done == done + 5);
+    /* the position told only when it drifts: a paused session's SET is
+     * not made again for nothing */
+    uint64_t told = app.media_told_at;
+    win_play(300);
+    CHECK(app.media_told_at == told);
+    /* refused for its rate (songs stopped and started fast): no session
+     * there, so it is told again at the housekeeping */
+    media.raw = &me;
+    me.what = WM_MEDIA_EV_REFUSED;
+    me.rule = WM_MEDIA_RULE_RATE;
+    me.error = -EAGAIN;
+    CHECK(kui_app_deliver(win_app, &media));
+    CHECK(!app.media_on && app.media_retry);
+    struct kui_msg tidy = { .size = sizeof tidy, .msg = MSG_HOUSE };
+    CHECK(kui_app_deliver(win_app, &tidy));
+    CHECK(app.media_on && !app.media_retry && app.media_state == WM_MEDIA_PAUSED);
+
     /* the queue: a row dragged two rows down with the pointer */
     uint32_t ids3[3] = { app.lib.songs[one].id, app.lib.songs[two].id,
                          id_of_title("Velvet Static") };
@@ -2182,10 +2247,16 @@ static bool test_window(void)
         win_key(KUI_KEY_SPACE, 0);
     win_play(300);
     CHECK(app.player.state == PLAYER_PLAYING);
+    app.media_scene_err = -EAGAIN;      /* the desktop too busy for the CLEAR */
     CHECK(win_act(PATH("music", "body", "top", "main", "header", "actions", "clear"),
                   KUI_ACT_PRESS) == 0);
     CHECK(app.queue.count == 0 && app.player.state == PLAYER_STOPPED && can_undo_clear());
     CHECK(strstr(app.message, "Ctrl+Z") != NULL);
+    CHECK(app.media_on && app.media_retry);     /* the session still stands */
+    app.media_scene_err = 0;
+    struct kui_msg house = { .size = sizeof house, .msg = MSG_HOUSE };
+    CHECK(kui_app_deliver(win_app, &house));
+    CHECK(!app.media_on && !app.media_retry);   /* ended at the housekeeping */
     scene_step(win_app, &win_clock, NULL);
     CHECK(win_act(PATH("music", "body", "top", "main", "header", "actions", "undo"),
                   KUI_ACT_PRESS) == 0);

@@ -320,6 +320,25 @@ Additions keep version 1 (old apps never send or expect them):
   island's lives apart. Lua and C# apps have no binding
   for notifications yet (K1323). These additions are not in a lock yet:
   they go into the next one (`tools/app_interface.py freeze-additions`).
+* **Media sessions (K1310 step 3, 31 December 2026)**: `WM_MEDIA_SET`
+  (44, `struct wm_media_set`), `WM_MEDIA_CLEAR` (45, `struct
+  wm_media_clear`) and `WM_MEDIA_ART` (46, `struct wm_media_art`, with
+  shared memory), the event `WM_EV_MEDIA` (138, `struct wm_ev_media`),
+  the constants `WM_MEDIA_*` (states, `WM_MEDIA_CAN_*` controls, the
+  text sizes, `WM_MEDIA_TIME_MAX`, `WM_MEDIA_ART_MAX` 128,
+  `WM_MEDIA_SESSIONS_MAX` 16, `WM_MEDIA_REDRAW_HZ`,
+  `WM_MEDIA_PAUSED_KEEP_MS`, `WM_MEDIA_NEW_MAX` 4 in
+  `WM_MEDIA_NEW_WINDOW_MS` 10 s (new sessions; the rules
+  `WM_MEDIA_RULE_SWITCHED_OFF` and `WM_MEDIA_RULE_RATE`, review 3), the events' `WM_MEDIA_EV_*` and
+  `WM_MEDIA_FROM_*`) and `enum wm_media_rule`; `wm_media_check()`,
+  `wm_media_art_check()`, `wm_media_rule_text()` and `wm_media_fit()`
+  (wm/island.c). Through `wm_media_set(&media)`, `wm_media_art(track,
+  pixels, w, h, stride)`, `wm_media_clear()` and the event
+  `WM_EVENT_MEDIA` (`e.media`: what, origin, position_ms, error, rule) in
+  wm.h, and in kui 1.14 `kui_media_listener(app, msg)` (KUI_WHAT_MEDIA):
+  what a program plays is shown on the media island and the person's
+  presses there and their media keys come back (docs/NOTIFICATIONS.md
+  section 10). Lua and C# have no binding yet (K1373). Not in a lock yet.
 
 ## 2. The SDK: `make app-sdk`
 

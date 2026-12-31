@@ -248,6 +248,7 @@ static void client_remove(struct client *c)
     }
     tray_client_gone(c);
     notify_client_gone(c);          /* its live islands (K1310 step 2) */
+    media_client_gone(c);           /* its media session (K1310 step 3) */
     dnd_client_gone(c);
     vkeys_client_gone(c);
     magnify_client_gone(c);         /* the lens goes with its program */
@@ -710,8 +711,8 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     /* Only hello, a big drag's start, a notification (its answer port)
      * and the portal's carry a handle. */
     int list = -1;
-    if (handle >= 0 && h->type == WM_DRAG_START_SHARED)
-        list = handle;                  /* dnd_start_shared takes it */
+    if (handle >= 0 && (h->type == WM_DRAG_START_SHARED || h->type == WM_MEDIA_ART))
+        list = handle;                  /* dnd_start_shared / media_message take it */
     else if (handle >= 0 && h->type != WM_NOTIFY)
         handle_close(handle);
     if (h->type == WM_NOTIFY) {
@@ -907,6 +908,14 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         /* Live islands (protocol.h, LIVE ISLANDS): checked, named and
          * refused or kept in notify.c; a refusal comes back on c's port. */
         notify_island_message(c, data, size);
+        break;
+    case WM_MEDIA_SET:
+    case WM_MEDIA_CLEAR:
+    case WM_MEDIA_ART:
+        /* Media sessions (protocol.h, MEDIA SESSIONS): checked, named and
+         * kept in media.c (an ART's memory with it); a refusal comes back
+         * on c's port. */
+        media_message(c, data, size, h->type == WM_MEDIA_ART ? list : -1);
         break;
     case WM_TRAY_REMOVE: {
         const struct wm_tray_remove *m = data;
@@ -1327,10 +1336,11 @@ static void on_key(const struct input_event *e)
     /* The media keys (K541; abi/input.h MEDIA KEYS) are past v1's
      * KEY_COUNT: a program built against v1 may size a table by it, so
      * none of them ever goes to a window. The volume keys are the
-     * desktop's (volume.c); the track keys go nowhere until a media
-     * session says which app plays (PLAN.md K541). */
+     * desktop's (volume.c); the track keys go to the media session
+     * shown, or the one that last played (media.c, K1310 step 3). */
     if (e->key >= KEY_COUNT) {
-        (void)volume_media_key(e);
+        if (!media_key(e))
+            (void)volume_media_key(e);
         return;
     }
     /* The root dialog up (K484): every key is its, and none of the

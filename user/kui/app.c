@@ -141,6 +141,7 @@ struct kui_app {
     int32_t  mag_w, mag_h;
     uint32_t mag_zoom, mag_serial;
     uint32_t snip_msg;
+    uint32_t media_msg;                 /* 1.14: kui_media_listener */
     uint32_t snip_mode, snip_delay, snip_serial;
     struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
     uint32_t watch_count;
@@ -1197,6 +1198,21 @@ int kui_snipper(kui_app *app, uint32_t msg)
 uint32_t kui_app_snipper(const kui_app *app)
 {
     return app != NULL ? app->snip_msg : 0;
+}
+
+/* --------------------------------------- 1.14: media sessions ------- */
+
+int kui_media_listener(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->media_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_media_listener(const kui_app *app)
+{
+    return app != NULL ? app->media_msg : 0;
 }
 
 int kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s)

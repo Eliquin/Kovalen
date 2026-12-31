@@ -113,6 +113,8 @@ static struct {
     uint32_t         tray;              /* bit i: tray icon i is shown      */
     uint32_t         islands;           /* bit i: live island i is ours (K1310) */
     uint32_t         island_gen[WM_ISLANDS_PER_PROGRAM];    /* each one's life */
+    bool             media;             /* our media session is up (K1310 step 3) */
+    struct wm_media_set media_sent;     /* ... as last sent                 */
     bool             watching;          /* wm_watch_windows(true)           */
     bool             list_lost;         /* window-list events were lost: a
                                            WM_CHANGE_LIST_AGAIN is due      */
@@ -175,7 +177,7 @@ static unsigned choose_open_count(void);
  * a chooser request not yet answered (or a Save not yet finished). */
 static bool in_use(void)
 {
-    return any_window_open() || wm.tray != 0 || wm.islands != 0 || wm.watching ||
+    return any_window_open() || wm.tray != 0 || wm.islands != 0 || wm.media || wm.watching ||
            choose_open_count() > 0;
 }
 
@@ -234,6 +236,7 @@ static void push_gone(void)
     wm.gone = true;
     wm.tray = 0;                        /* the tray went with the desktop */
     wm.islands = 0;                     /* and the islands */
+    wm.media = false;                   /* and the media session */
     struct wm_event e;
     memset(&e, 0, sizeof e);
     e.type = WM_EVENT_GONE;
@@ -886,6 +889,29 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         if (t->what == WM_ISLAND_EV_CLOSED || t->what == WM_ISLAND_EV_ENDED ||
             t->what == WM_ISLAND_EV_REFUSED)
             wm.islands &= ~(1u << t->id);
+        push_event(&e);
+        break;
+    }
+    case WM_EV_MEDIA: {
+        /* Only while we have a session (a refusal also after: it ended
+         * it), and only what we may be asked. */
+        const struct wm_ev_media *t = (const struct wm_ev_media *)data;
+        if (size < (long)sizeof *t || t->what < WM_MEDIA_EV_PLAY_PAUSE ||
+            t->what > WM_MEDIA_EV_REFUSED || (!wm.media && t->what != WM_MEDIA_EV_REFUSED))
+            break;
+        e.type = WM_EVENT_MEDIA;
+        e.window = NULL;
+        bool refused = t->what == WM_MEDIA_EV_REFUSED;
+        e.media.what = t->what;
+        e.media.origin = refused ? 0 : t->origin;
+        e.media.position_ms = t->what == WM_MEDIA_EV_SEEK ? t->position_ms : 0;
+        e.media.error = refused ? t->error : 0;
+        e.media.rule = refused && t->rule <= WM_MEDIA_RULE_LAST ? t->rule : 0;
+        if (refused && (t->rule == WM_MEDIA_RULE_LIMIT || t->rule == WM_MEDIA_RULE_UNNAMED ||
+                        t->rule == WM_MEDIA_RULE_SWITCHED_OFF || t->rule == WM_MEDIA_RULE_RATE)) {
+            wm.media = false;           /* no session was made (or it was ended) */
+            memset(&wm.media_sent, 0, sizeof wm.media_sent);
+        }
         push_event(&e);
         break;
     }
@@ -1772,6 +1798,114 @@ int wm_island_clear(uint32_t id)
     wm.islands &= ~(1u << id);
     disconnect_if_unused();
     return err;
+}
+
+int wm_media_build(const struct wm_media *media, struct wm_media_set *out, uint32_t *rule)
+{
+    uint32_t dummy;
+    if (rule == NULL)
+        rule = &dummy;
+    *rule = WM_MEDIA_RULE_NONE;
+    if (media == NULL || out == NULL)
+        return -EINVAL;
+    memset(out, 0, sizeof *out);
+    out->header.type = WM_MEDIA_SET;
+    out->state = media->state;
+    out->controls = media->controls;
+    out->track = media->track;
+    out->position_ms = media->position_ms;
+    out->length_ms = media->length_ms;
+    wm_media_fit(out->title, sizeof out->title, media->title);
+    wm_media_fit(out->artist, sizeof out->artist, media->artist);
+    wm_media_fit(out->album, sizeof out->album, media->album);
+    int err = island_text(out->icon, sizeof out->icon, media->icon);
+    if (err < 0)
+        return err;
+    *rule = wm_media_check(out, sizeof *out);
+    return *rule == WM_MEDIA_RULE_NONE ? 0 : -EINVAL;
+}
+
+int wm_media_set(const struct wm_media *media)
+{
+    struct wm_media_set m;
+    int err = wm_media_build(media, &m, NULL);
+    if (err < 0)
+        return err;
+    if (wm.media && wm.mode == ON_DESKTOP && !wm.gone &&
+        memcmp(&m, &wm.media_sent, sizeof m) == 0)
+        return 0;                       /* nothing new: not sent again */
+    err = connect_only();
+    if (err < 0)
+        return err;
+    /* never waited on: a player's sound comes first; a busy desktop
+     * (-EAGAIN) gets the next change */
+    err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err < 0) {
+        disconnect_if_unused();
+        return err;
+    }
+    wm.media = true;
+    wm.media_sent = m;
+    return 0;
+}
+
+int wm_media_art(uint32_t track, const uint32_t *pixels, int32_t width, int32_t height,
+                 int32_t stride)
+{
+    struct wm_media_art a;
+    memset(&a, 0, sizeof a);
+    a.header.type = WM_MEDIA_ART;
+    a.track = track;
+    bool none = pixels == NULL;
+    if (!none) {
+        if (width < 1 || height < 1 || width > WM_MEDIA_ART_MAX || height > WM_MEDIA_ART_MAX ||
+            stride < width)
+            return -EINVAL;
+        a.width = (uint16_t)width;
+        a.height = (uint16_t)height;
+        a.stride = (uint32_t)width;     /* sent packed, whatever the source's rows */
+    }
+    if (wm_media_art_check(&a, sizeof a) != WM_MEDIA_RULE_NONE)
+        return -EINVAL;
+    if (!wm.media || wm.mode != ON_DESKTOP || wm.gone)
+        return -ENOENT;                 /* a SET first: the art is the session's */
+    int handle = NO_HANDLE;
+    if (!none) {
+        size_t bytes = (size_t)width * (size_t)height * sizeof(uint32_t);
+        handle = shm_create(bytes);
+        if (handle < 0)
+            return handle;
+        int err;
+        uint32_t *shared = shm_map(handle, MAP_READ | MAP_WRITE, &err);
+        if (shared == NULL) {
+            handle_close(handle);
+            return err;
+        }
+        for (int32_t y = 0; y < height; y++)
+            memcpy(shared + (size_t)y * (size_t)width, pixels + (size_t)y * (size_t)stride,
+                   (size_t)width * sizeof(uint32_t));
+        memory_unmap(shared);
+    }
+    int err = port_send(wm.server, &a, sizeof a, handle, handle == NO_HANDLE ? 0 : RIGHT_READ);
+    if (handle != NO_HANDLE)
+        handle_close(handle);           /* the message holds its own */
+    return err;
+}
+
+int wm_media_clear(void)
+{
+    if (wm.mode != ON_DESKTOP || !wm.media)
+        return 0;
+    struct wm_media_clear m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_MEDIA_CLEAR;
+    int err = wm.gone ? 0 : port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err < 0)
+        return err;                     /* the session stands: call again (-EAGAIN: busy) */
+    wm.media = false;
+    memset(&wm.media_sent, 0, sizeof wm.media_sent);
+    disconnect_if_unused();
+    return 0;
 }
 
 int wm_tray_remove(uint32_t id)

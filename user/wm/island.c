@@ -12,6 +12,10 @@
  * (no overlong forms, no surrogates, nothing past U+10FFFF) without
  * control characters, and the icon a plain picture name.
  *
+ * K1310 step 3: the media session's SET and ART (protocol.h "MEDIA
+ * SESSIONS") are checked here too, with the same text rules, and
+ * wm_media_fit makes a file's tags into texts that pass them.
+ *
  * Pure on purpose - no system calls, no C library - so the host check
  * (tests/host/islands_test.c, `make islands-host-test`) runs it with the
  * sanitizers, over made-up and random messages.
@@ -145,4 +149,112 @@ const char *wm_island_rule_text(uint32_t rule)
         [WM_ISLAND_RULE_RATE]         = "Too many new islands: at most 4 in 10 seconds.",
     };
     return rule <= WM_ISLAND_RULE_LAST ? words[rule] : "An unknown rule.";
+}
+
+/* ------------------------------------------------------ media sessions -- */
+
+/* A media text fitted to its field (wm_media_build's; a song's tags are
+ * whatever a file said): each character that is not clean UTF-8 or is a
+ * control (C0, DEL, C1) becomes U+FFFD, and the text is cut at a
+ * character's start so it ends inside `size`, the rest of the field zero.
+ * The result passes clean_text. */
+void wm_media_fit(char *field, size_t size, const char *text)
+{
+    static const char replacement[] = "\xEF\xBF\xBD";    /* U+FFFD */
+    if (field == NULL || size == 0)
+        return;
+    const unsigned char *p = (const unsigned char *)(text != NULL ? text : "");
+    size_t at = 0;
+    for (size_t i = 0; p[i] != 0;) {
+        unsigned char c = p[i];
+        size_t n = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3
+                 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        uint32_t code = n == 1 ? c : n == 2 ? (c & 0x1Fu) : n == 3 ? (c & 0x0Fu) : (c & 0x07u);
+        bool good = n != 0;
+        size_t k = 1;
+        for (; good && k < n; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) {
+                good = false;           /* (a NUL ends here too) */
+                break;
+            }
+            code = code << 6 | (p[i + k] & 0x3Fu);
+        }
+        if (good && ((n == 3 && code < 0x800) || (n == 4 && code < 0x10000) ||
+                     code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) || code < 0x20 ||
+                     code == 0x7F || (code >= 0x80 && code <= 0x9F)))
+            good = false;
+        const char *put = good ? (const char *)p + i : replacement;
+        size_t len = good ? n : 3;
+        if (at + len >= size)
+            break;                      /* the next character doesn't fit */
+        for (size_t b = 0; b < len; b++)
+            field[at++] = put[b];       /* (no C library here) */
+        i += good ? n : (k > 1 ? k : 1);  /* a broken sequence: past what was read */
+    }
+    while (at < size)
+        field[at++] = '\0';            /* the rest zero: nothing hides there */
+}
+
+uint32_t wm_media_check(const struct wm_media_set *m, size_t size)
+{
+    if (m == NULL || size != sizeof *m)
+        return WM_MEDIA_RULE_SIZE;
+    if (m->state != WM_MEDIA_PLAYING && m->state != WM_MEDIA_PAUSED &&
+        m->state != WM_MEDIA_STOPPED)
+        return WM_MEDIA_RULE_STATE;
+    if ((m->controls & ~WM_MEDIA_CAN_KNOWN) != 0)
+        return WM_MEDIA_RULE_CONTROLS;
+    if (m->length_ms > WM_MEDIA_TIME_MAX || m->position_ms > WM_MEDIA_TIME_MAX ||
+        (m->length_ms != 0 && m->position_ms > m->length_ms))
+        return WM_MEDIA_RULE_TIME;
+    if (m->reserved != 0 || m->header.window != 0)
+        return WM_MEDIA_RULE_RESERVED;
+    if (!clean_text(m->title, sizeof m->title, false))
+        return WM_MEDIA_RULE_TITLE;
+    if (!clean_text(m->artist, sizeof m->artist, true))
+        return WM_MEDIA_RULE_ARTIST;
+    if (!clean_text(m->album, sizeof m->album, true))
+        return WM_MEDIA_RULE_ALBUM;
+    if (!clean_icon(m->icon, sizeof m->icon))
+        return WM_MEDIA_RULE_ICON;
+    return WM_MEDIA_RULE_NONE;
+}
+
+uint32_t wm_media_art_check(const struct wm_media_art *m, size_t size)
+{
+    if (m == NULL || size != sizeof *m)
+        return WM_MEDIA_RULE_SIZE;
+    if (m->reserved != 0 || m->header.window != 0)
+        return WM_MEDIA_RULE_RESERVED;
+    if (m->width == 0 && m->height == 0)
+        return m->stride == 0 ? WM_MEDIA_RULE_NONE : WM_MEDIA_RULE_ART;    /* none */
+    if (m->width == 0 || m->height == 0 || m->width > WM_MEDIA_ART_MAX ||
+        m->height > WM_MEDIA_ART_MAX || m->stride < m->width || m->stride > WM_MEDIA_ART_MAX)
+        return WM_MEDIA_RULE_ART;
+    return WM_MEDIA_RULE_NONE;
+}
+
+const char *wm_media_rule_text(uint32_t rule)
+{
+    static const char *const words[] = {
+        [WM_MEDIA_RULE_NONE]       = "Fine.",
+        [WM_MEDIA_RULE_SIZE]       = "The message is not a media session's size.",
+        [WM_MEDIA_RULE_STATE]      = "The state is not playing, paused or stopped.",
+        [WM_MEDIA_RULE_CONTROLS]   = "A control is not previous, play/pause, next, seek or "
+                                     "stop.",
+        [WM_MEDIA_RULE_TIME]       = "A time is past a week, or the position past the length.",
+        [WM_MEDIA_RULE_TITLE]      = "The title is empty or not clean text.",
+        [WM_MEDIA_RULE_ARTIST]     = "The artist is not clean text.",
+        [WM_MEDIA_RULE_ALBUM]      = "The album is not clean text.",
+        [WM_MEDIA_RULE_ICON]       = "The icon is not a picture's name.",
+        [WM_MEDIA_RULE_RESERVED]   = "A reserved field is not 0.",
+        [WM_MEDIA_RULE_ART]        = "The artwork's size, rows or memory are not right "
+                                     "(at most 128 x 128 pixels, in shared memory).",
+        [WM_MEDIA_RULE_LIMIT]      = "The desktop holds as many media sessions as it keeps.",
+        [WM_MEDIA_RULE_UNNAMED]    = "The sender could not be named.",
+        [WM_MEDIA_RULE_NO_SESSION] = "Artwork came before the session (send a SET first).",
+        [WM_MEDIA_RULE_SWITCHED_OFF] = "The person switched this app's notifications off.",
+        [WM_MEDIA_RULE_RATE]       = "Too many new media sessions too fast (4 in 10 seconds).",
+    };
+    return rule <= WM_MEDIA_RULE_LAST ? words[rule] : "An unknown rule.";
 }
