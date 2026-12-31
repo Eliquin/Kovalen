@@ -382,7 +382,12 @@ disk work (`power_hold`), new programs and disk jobs are refused with
 interface v1.8): a program or agent can tell it from an ordinary busy
 resource (`EBUSY`) and knows not to try again. musl programs see `EBUSY`
 (docs/MUSL.md). A second shutdown request (`INIT_POWER`) still answers
-`EBUSY`: it joins the one on its way, which is not a refusal.
+`EBUSY`: it joins the one on its way, which is not a refusal. `initk`
+reads it so. Any other refusal of its `INIT_POWER` (`ENOMEM`: no thread
+for the save now) is tried again every second, 5 tries in all, and then
+`initk` opens the rescue console with the reason (audit 16 L1): every
+service is stopped by then, and a machine that does nothing and says
+nothing is the worst outcome.
 
 **A failed final write is said (K1104).** The storage phase keeps the
 result of every write (each volume's sync, every disk's cache and

@@ -306,14 +306,34 @@ void diskk_decide(const struct diskk_rules *r, const struct volume_device *v,
     out->place = "";
     if (v->flags & (VOLUME_MOUNTED | VOLUME_EJECTED))
         return;
+    /*
+     * A serial number is 32 bits anyone can write into a stick's boot
+     * sector, so a rule can choose a place or take rights away, never
+     * give any (docs/SERVICES.md section 15; audit 16 M2): [all]'s
+     * "never" and "read-only" hold whatever a volume's rule says, and a
+     * rule only narrows them further.
+     */
     const struct diskk_rule *rule = diskk_rule_for(r, v->serial);
     out->rule = rule;
-    enum diskk_mount mount = rule != NULL ? rule->mount : r->all_mount;
-    if (mount == DISKK_MOUNT_NEVER) {
+    bool never = r->all_mount == DISKK_MOUNT_NEVER ||
+                 (rule != NULL && rule->mount == DISKK_MOUNT_NEVER);
+    if (never) {
         out->action = DISKK_SKIP_RULE;
+        out->by_rule = rule != NULL && rule->mount == DISKK_MOUNT_NEVER;
         return;
     }
     out->action = DISKK_MOUNT;
     out->place = rule != NULL ? rule->place : "";
-    out->read_only = rule != NULL ? rule->read_only : r->all_read_only;
+    out->read_only = r->all_read_only || (rule != NULL && rule->read_only);
+    out->by_rule = rule != NULL && rule->read_only && !r->all_read_only;
+}
+
+bool diskk_mount_error_passing(int err)
+{
+    return err == -ENOMEM || err == -EBUSY || err == -EINTR || err == -EAGAIN;
+}
+
+bool diskk_mount_again(int err, unsigned tries)
+{
+    return diskk_mount_error_passing(err) && tries < DISKK_MOUNT_TRIES;
 }

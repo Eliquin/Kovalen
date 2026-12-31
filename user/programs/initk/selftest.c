@@ -976,6 +976,59 @@ static void test_backoff(void)
           "keeper: the 3rd failure within a minute gives up");
 }
 
+/* Audit 16 M5: a ready service with `watchdog = N` must say it is alive
+ * at least every N s; silent, it is ended and its restart policy decides
+ * (counted like a crash). Without a watchdog nothing waits. */
+static void test_watchdog(void)
+{
+    struct initk_service *s = one("watchdog = 2\n");
+    CHECK(s->watchdog_s == 2, "read: %u", s->watchdog_s);
+    start(s, 0);
+    CHECK(s->run.state == INITK_READY && s->run.deadline_ms == 2000, "armed when ready: %lu",
+          (unsigned long)s->run.deadline_ms);
+    CHECK(initk_next_deadline(&reg) == 2000, "its deadline wakes the loop");
+    CHECK(!initk_on_alive(s, 1500) && s->run.deadline_ms == 3500, "a ping: 2 s more");
+    CHECK(!initk_tick(s, 3400, &st) && s->run.state == INITK_READY, "not yet");
+    CHECK(initk_tick(s, 3600, &st) && s->run.state == INITK_STOPPING &&
+          st.action == INITK_ACTION_TERMINATE && s->run.stop_cause == INITK_STOP_WATCHDOG,
+          "silent: ended");
+    CHECK(strstr(st.line[0], "watchdog") != NULL, "%s", st.line[0]);
+    initk_on_exit(s, EXIT_KILLED, 3700, &st);
+    CHECK(s->run.state == INITK_WAITING && s->run.restart_count == 1,
+          "then restarted by its policy, counted: %d", (int)s->run.state);
+
+    s = one("ready = notify\nwatchdog = 5\nrestart = never\n");
+    start(s, 0);
+    CHECK(initk_on_ready(s, 100, &st) && s->run.deadline_ms == 5100, "armed at notify");
+    initk_tick(s, 5100, &st);
+    initk_on_exit(s, EXIT_KILLED, 5200, &st);
+    CHECK(s->run.state == INITK_FAILED, "restart = never: failed");
+
+    s = one("");
+    start(s, 0);
+    CHECK(s->run.state == INITK_READY && s->run.deadline_ms == 0 &&
+          initk_next_deadline(&reg) == UINT64_MAX, "no watchdog: nothing waits");
+    CHECK(!initk_tick(s, 100000000, &st) && s->run.state == INITK_READY, "never ended");
+
+    fresh();
+    add_with("big", "watchdog = 601\n");
+    CHECK(reg.problem_count > 0, "a watchdog past 600 s is refused");
+}
+
+/* Audit 16 L1: a refused switch-off is tried again, then the rescue
+ * console - never a machine left with every service stopped. */
+static void test_power_refused(void)
+{
+    CHECK(initk_power_after(0, 1) == INITK_POWER_DONE, "taken");
+    CHECK(initk_power_after(-EBUSY, 1) == INITK_POWER_DONE, "a save on its way already");
+    CHECK(initk_power_after(-ENOMEM, 1) == INITK_POWER_AGAIN, "no thread now: again");
+    CHECK(initk_power_after(-ENOMEM, INITK_POWER_TRIES - 1) == INITK_POWER_AGAIN,
+          "up to the last try");
+    CHECK(initk_power_after(-ENOMEM, INITK_POWER_TRIES) == INITK_POWER_RESCUE,
+          "then the rescue console");
+    CHECK(initk_power_after(-EINVAL, INITK_POWER_TRIES) == INITK_POWER_RESCUE, "any refusal");
+}
+
 static void test_requests(void)
 {
     /* Stop. */
@@ -991,6 +1044,26 @@ static void test_requests(void)
           strcmp(st.line[0], "svc: stopping -> stopped (stopped (killed))") == 0,
           "stopped: %s", st.line[0]);
     CHECK(!initk_may_start(&reg, 0, 300), "and stays so");
+    /* Audit 16 L2: nothing changes now - the caller answers -EALREADY. */
+    CHECK(!initk_on_stop_request(s, "stop asked for by root", 400, &st) &&
+          s->run.state == INITK_STOPPED && !s->run.wanted && st.action == INITK_ACTION_NONE,
+          "a stop of a stopped service changes nothing (-EALREADY)");
+    s = one("restart_limit = 0\n");
+    start(s, 0);
+    initk_on_exit(s, 1, 10, &st);
+    CHECK(s->run.state == INITK_FAILED && !initk_on_stop_request(s, "stop", 20, &st),
+          "a stop of a failed service changes nothing (-EALREADY)");
+    s = one("");
+    start(s, 0);
+    CHECK(s->run.state == INITK_READY &&
+          !initk_on_start_request(s, "start asked for by root", 10, &st) &&
+          s->run.state == INITK_READY && st.action == INITK_ACTION_NONE,
+          "a start of a ready service changes nothing (-EALREADY)");
+    s = one("ready = notify\n");
+    start(s, 0);
+    CHECK(s->run.state == INITK_STARTING &&
+          !initk_on_start_request(s, "start asked for by root", 10, &st),
+          "nor of a starting one");
 
     /* Stop while waiting to restart. */
     s = one("restart = always\n");
@@ -1260,6 +1333,8 @@ int initk_selftest(void)
     test_restart_kinds();
     test_backoff();
     test_requests();
+    test_power_refused();
+    test_watchdog();
     test_folder();
     test_overrides();
     printf("  %d checks, %d failed\n", checks, failed);

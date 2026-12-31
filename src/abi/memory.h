@@ -223,7 +223,10 @@
 #define MEMORY_MAP_MAX_BYTES    (1ull << 32)
 
 /* Exit code of a program ended because a page it touched could not be
- * given RAM (see "MEMORY ON DEMAND"). Next to EXIT_KILLED (abi/syscall.h). */
+ * given RAM (see "MEMORY ON DEMAND"), or ended by the kernel to free RAM
+ * for another (the biggest program in the worst band; audit 16: never
+ * EXIT_KILLED, which says someone asked). Next to EXIT_KILLED
+ * (abi/syscall.h). */
 #define EXIT_OUT_OF_MEMORY      (-1001)
 
 struct memory_map_request {

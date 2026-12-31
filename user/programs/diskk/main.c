@@ -4,14 +4,27 @@
  * Attach as the disk service; then forever: read the volume list, mount
  * each volume that waits as its rule says, and wait until the volumes
  * change. A volume is looked at once per plug-in (its `plug` number): a
- * volume the kernel couldn't mount is not tried again and again, and one
- * a person unmounted stays so (the kernel marks it ejected anyway).
+ * volume the kernel refused to mount is not tried again and again, and
+ * one a person unmounted stays so (the kernel marks it ejected anyway).
+ * A PASSING refusal (no memory now, the device busy for a moment, an
+ * interrupted call) is tried again, every RETRY_MS, at most
+ * DISKK_MOUNT_TRIES times in all (audit 16 L4), then given up on with a
+ * line in the log.
  */
 #include "diskk.h"
 
-#define LIST_MAX      32
+#define LIST_MAX      32                /* = the kernel's VOLUME_LIST cap      */
 #define DEFAULTS_PATH "/res/defaults/disks.conf"
 #define DONE_MAX      64
+#define RETRY_MS      1000
+
+/* Plugs whose mount failed for a passing reason: tried again. */
+struct retry {
+    uint64_t plug;
+    unsigned tries;
+};
+static struct retry retries[LIST_MAX];
+static size_t retry_count;
 
 static uint64_t done[DONE_MAX];         /* plug numbers already looked at */
 static size_t done_count;
@@ -46,20 +59,36 @@ static void log_problem(void *context, const char *message)
     printf("rules: %s\n", message);
 }
 
+/* The defaults file, whole (read until its end: one read may return
+ * less), or NULL - also for one bigger than DISK_SVC_RULES_MAX, said in
+ * the log rather than read in part (a cut file could drop a rule that
+ * takes rights away). */
 static char *read_defaults(size_t *size)
 {
     *size = 0;
     int h = file_open(DEFAULTS_PATH, FILE_READ);
     if (h < 0)
         return NULL;
-    char *text = malloc(DISK_SVC_RULES_MAX);
-    long n = text != NULL ? file_read(h, text, DISK_SVC_RULES_MAX) : -1;
+    char *text = malloc(DISK_SVC_RULES_MAX + 1);
+    size_t used = 0;
+    long n = text != NULL ? 1 : -ENOMEM;
+    while (n > 0 && used <= DISK_SVC_RULES_MAX) {
+        n = file_read(h, text + used, DISK_SVC_RULES_MAX + 1 - used);
+        if (n > 0)
+            used += (size_t)n;
+    }
     handle_close(h);
-    if (n < 0) {
+    if (n < 0 || used > DISK_SVC_RULES_MAX) {
+        if (used > DISK_SVC_RULES_MAX)
+            printf("rules: %s is bigger than %u bytes: not used\n", DEFAULTS_PATH,
+                   DISK_SVC_RULES_MAX);
+        else
+            printf("rules: %s can't be read (%s): not used\n", DEFAULTS_PATH,
+                   error_name((int)-n));
         free(text);
         return NULL;
     }
-    *size = (size_t)n;
+    *size = used;
     return text;
 }
 
@@ -93,7 +122,26 @@ static void describe(const struct volume_device *v, const struct diskk_rule *rul
         snprintf(out, size, "%s (%s)", v->name, v->kind);
 }
 
-static void mount_one(const struct volume_device *v, const struct diskk_decision *d)
+static struct retry *retry_of(uint64_t plug)
+{
+    for (size_t i = 0; i < retry_count; i++)
+        if (retries[i].plug == plug)
+            return &retries[i];
+    return NULL;
+}
+
+static void retry_forget(uint64_t plug)
+{
+    for (size_t i = 0; i < retry_count; i++)
+        if (retries[i].plug == plug) {
+            retries[i] = retries[--retry_count];
+            return;
+        }
+}
+
+/* Mount it; true if it is done with (mounted, refused for good, or out
+ * of tries), false if it is to be tried again. */
+static bool mount_one(const struct volume_device *v, const struct diskk_decision *d)
 {
     char who[120];
     describe(v, d->rule, who, sizeof who);
@@ -109,44 +157,87 @@ static void mount_one(const struct volume_device *v, const struct diskk_decision
         in.place[0] = '\0';
         err = disk_service_mount(&in, path);
     }
-    if (err == 0)
-        printf("%s: mounted at %s%s%s\n", who, path, d->read_only ? ", read-only" : "",
+    if (err == 0) {
+        printf("%s: mounted at %s%s%s\n", who, path,
+               !d->read_only ? "" : d->by_rule ? ", read-only" : ", read-only ([all])",
                d->rule != NULL ? " (its rule)" : "");
-    else if (err != -ESTALE)                /* pulled out meanwhile: nothing to say */
+        retry_forget(v->plug);
+        return true;
+    }
+    if (diskk_mount_error_passing(err)) {
+        struct retry *r = retry_of(v->plug);
+        if (r == NULL && retry_count < LIST_MAX) {
+            r = &retries[retry_count++];
+            r->plug = v->plug;
+            r->tries = 0;
+        }
+        if (r != NULL && diskk_mount_again(err, ++r->tries)) {
+            printf("%s: not mounted yet (%s): trying again in %d s\n", who,
+                   error_name(-err), RETRY_MS / 1000);
+            return false;
+        }
+        retry_forget(v->plug);
+        printf("%s: not mounted (%s, %d tries): `mount` mounts it by hand\n", who,
+               error_name(-err), DISKK_MOUNT_TRIES);
+        return true;
+    }
+    if (err != -ESTALE)                     /* pulled out meanwhile: nothing to say */
         printf("%s: not mounted (%s)\n", who, error_name(-err));
+    retry_forget(v->plug);
+    return true;
 }
 
-static void look(void)
+/* Look at every volume not looked at yet. True if a passing failure
+ * waits to be tried again (the loop then wakes after RETRY_MS). */
+static bool look(void)
 {
     static struct volume_device list[LIST_MAX];
+    static long said_total;
     long total = volume_list(list, LIST_MAX);
     if (total < 0) {
         printf("can't list the volumes (%s)\n", error_name((int)-total));
-        return;
+        return false;
     }
     size_t count = (size_t)total < LIST_MAX ? (size_t)total : LIST_MAX;
+    if (total > LIST_MAX && total != said_total)
+        printf("%ld volumes: only the first %d are looked at; mount the others by hand\n",
+               total, LIST_MAX);
+    said_total = total;
+    /* Retries of plugs that went away are forgotten. */
+    for (size_t i = 0; i < retry_count;) {
+        bool present = false;
+        for (size_t j = 0; j < count; j++)
+            present |= list[j].plug == retries[i].plug;
+        if (present)
+            i++;
+        else
+            retries[i] = retries[--retry_count];
+    }
     bool loaded = false;
     static struct diskk_rules rules;
     for (size_t i = 0; i < count; i++) {
         const struct volume_device *v = &list[i];
         if (is_done(v->plug))
             continue;
-        mark_done(v->plug, list, count);
         if (!loaded) {
             load_rules(&rules);
             loaded = true;
         }
         struct diskk_decision d;
         diskk_decide(&rules, v, &d);
+        bool done_with = true;
         if (d.action == DISKK_MOUNT) {
-            mount_one(v, &d);
+            done_with = mount_one(v, &d);
         } else if (d.action == DISKK_SKIP_RULE) {
             char who[120];
             describe(v, d.rule, who, sizeof who);
             printf("%s: left unmounted (%s says never; `mount` mounts it by hand)\n", who,
-                   d.rule != NULL ? "its rule" : "[all]");
+                   d.by_rule ? "its rule" : "[all]");
         }
+        if (done_with)
+            mark_done(v->plug, list, count);
     }
+    return retry_count > 0;
 }
 
 static int serve(void)
@@ -162,10 +253,11 @@ static int serve(void)
         return 3;
     }
     printf("attached: which volumes are mounted, and where, is decided here\n");
+    bool again = false;
     for (;;) {
-        int r = disk_service_wait(UINT64_MAX);
-        if (r == 1) {
-            look();
+        int r = disk_service_wait(again ? RETRY_MS : UINT64_MAX);
+        if (r == 1 || (r == 0 && again)) {
+            again = look();
         } else if (r == -EPERM) {
             printf("no longer the disk service: stopping\n");
             return 3;
