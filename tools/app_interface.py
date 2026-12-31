@@ -35,11 +35,16 @@ long it still runs the old one (KOVALEN_NOTE_ABI_MIN).
 
 The headers <kovalen.h> pulls into every program are all in it (K889):
 volume.h, disk.h, stats.h, hwinfo.h and session.h too, since an app can
-use them whether or not they were meant for it. Only the service
-channels (accountservice.h, netservice.h, security.h, agent.h, init.h)
-stay out: their programs ship in the image with the kernel and change
-with it. Their system call NUMBERS are still locked (syscall.h is in the
-set): a number is never given to another call.
+use them whether or not they were meant for it. SYS_SECURITY's
+operations that any program may call are in it too (audit 14): the
+"anyone" ones and their structures, split out into security_app.h, and
+the agents' (agent.h: a person makes and runs their own agents, an
+agent-run program asks AGENT_SELF and AGENT_ASK - the AI partnership's
+surface, docs/AI.md 3.1). Only the service channels (accountservice.h,
+netservice.h, init.h) and root's and the security service's operations
+(security.h) stay out: their programs ship in the image with the kernel
+and change with it. Their system call NUMBERS are still locked
+(syscall.h is in the set): a number is never given to another call.
 
 THE MINOR NUMBER (K889). KOVALEN_NOTE_ABI_MINOR in abi/program.h is the
 newest vN.M of the newest version this kernel runs, and every program
@@ -69,6 +74,9 @@ APP_HEADERS = [
     # unlocked, so an app using them could break unseen).
     "src/abi/volume.h", "src/abi/disk.h", "src/abi/stats.h",
     "src/abi/hwinfo.h", "src/abi/session.h",
+    # SYS_SECURITY's app-callable operations (audit 14; until then only
+    # the call's number was locked).
+    "src/abi/security_app.h", "src/abi/agent.h",
 ]
 
 # The interface's own numbers: raising them is how a version is added.
@@ -83,7 +91,11 @@ UNLOCKED = {"KOVALEN_NOTE_ABI", "KOVALEN_NOTE_ABI_MIN", "KOVALEN_NOTE_ABI_MINOR"
 # and are evaluated by the same program.
 DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Z][A-Z0-9_]*)\s+(.+?)\s*(?:/[*/].*)?$")
 DEFINE_FN_RE = re.compile(r"^\s*#\s*define\s+([A-Z][A-Z0-9_]*)\(([a-z_][a-z0-9_]*)\)\s+(.+?)\s*(?:/[*/].*)?$")
+# Several arguments (audit 14: NET_IPV4(a, b, c, d) was skipped).
+DEFINE_FNN_RE = re.compile(r"^\s*#\s*define\s+([A-Z][A-Z0-9_]*)\(\s*([a-z_][a-z0-9_]*(?:\s*,\s*[a-z_][a-z0-9_]*)+)\s*\)\s+(.+?)\s*(?:/[*/].*)?$")
 STRING_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
+# Adjacent string literals ("a" "b": a refusal text over several lines).
+STRINGS_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)*"\s*)+$')
 NUMBER_RE = re.compile(r"\b(?:0[xX][0-9A-Fa-f]+|[0-9]+)[uUlL]*\b")
 INTEGER_EXPR = re.compile(r"^[\s0-9A-Za-z_()+\-*/%<>|&~^=!]+$")
 CFLAGS = ["-std=gnu11", "-ffreestanding", "-I", os.path.join(ROOT, "src"),
@@ -151,6 +163,7 @@ def current():
 
         entries = []                    # (key, C expression)
         hashed = {}                     # key: number, from the text
+        skipped = SKIPPED               # #defines of no kind it locks
         state = {"file": None}
 
         def file_of(node):
@@ -194,6 +207,8 @@ def current():
 
         for path, short in sorted(paths.items(), key=lambda p: p[1]):
             for line in logical_lines(path):
+                if re.match(r"^\s*#\s*define\s+[A-Z][A-Z0-9_]*_H\s*$", line):
+                    continue            # the include guard
                 m = DEFINE_RE.match(line)
                 if m and "(" not in line[line.index(m.group(1)) + len(m.group(1)):][:1]:
                     value = m.group(2).strip()
@@ -201,6 +216,33 @@ def current():
                         entries.append(("%s:%s" % (short, m.group(1)), m.group(1)))
                     elif STRING_RE.match(value):
                         hashed["%s:%s#text" % (short, m.group(1))] = text_hash(value)
+                    elif STRINGS_RE.match(value):
+                        # Several literals: their joined text (audit 14).
+                        joined = '"%s"' % "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', value))
+                        hashed["%s:%s#text" % (short, m.group(1))] = text_hash(joined)
+                    elif value.startswith("{"):
+                        # An initialiser (a GUID's bytes a program passes):
+                        # its text, spaces folded (audit 14).
+                        hashed["%s:%s#text" % (short, m.group(1))] = \
+                            text_hash(re.sub(r"\s+", " ", value))
+                    else:
+                        skipped.append("%s:%s" % (short, m.group(1)))
+                    continue
+                m = DEFINE_FNN_RE.match(line)
+                if m:
+                    name, params, body = m.groups()
+                    plain = body
+                    for i, param in enumerate(p.strip() for p in params.split(",")):
+                        plain = re.sub(r"\b%s\b" % param, str(i + 1), plain)
+                    plain = re.sub(r"\(\s*(?:unsigned\s+)?(?:int|long|u?int(?:8|16|32|64)_t)\s*\)",
+                                   "", plain)
+                    if is_integer_expression(plain):
+                        count = len(params.split(","))
+                        sample = ", ".join(str(i + 1) for i in range(count))
+                        entries.append(("%s:%s(%s)" % (short, name, sample),
+                                        "%s(%s)" % (name, sample)))
+                    else:
+                        skipped.append("%s:%s()" % (short, name))
                     continue
                 m = DEFINE_FN_RE.match(line)
                 if m:
@@ -218,6 +260,12 @@ def current():
                         for sample in samples:
                             entries.append(("%s:%s(%d)" % (short, name, sample),
                                             "%s(%d)" % (name, sample)))
+                    else:
+                        skipped.append("%s:%s()" % (short, name))
+                    continue
+                if re.match(r"^\s*#\s*define\s", line):
+                    skipped.append("%s:%s" % (short, line.split()[1] if len(line.split()) > 1
+                                              else line.strip()))
 
         seen = set()
         program = os.path.join(tmp, "show.c")
@@ -241,6 +289,11 @@ def current():
                 found[key] = int(value)
         found.update(hashed)
         return found
+
+
+# The #defines current() could lock as none of its kinds (audit 14): said
+# by `check`, so a new kind of macro can't drop out of the lock unseen.
+SKIPPED = []
 
 
 def write_lock(entries, out):
@@ -347,12 +400,20 @@ def check(release=False):
                    "user/musl/overlay/arch/x86_64/crt_arch.h)"
                    % (minor, lock_name((newest, newest_minor(versions, newest))),
                       newest_minor(versions, newest)))
+    if SKIPPED:
+        # Not an error (it may be a macro an app never computes with), but
+        # never silent: a new kind of #define must be locked or answered
+        # for here (audit 14; the hex numbers of audit 6 were this).
+        sys.stderr.write("app_interface.py: %d #define(s) of no kind the lock holds: %s\n"
+                         % (len(SKIPPED), ", ".join(sorted(set(SKIPPED)))))
     added = unfrozen(now, versions)
     if added:
         # An addition is fine while it is being made; what a release ships
         # is frozen, or a later change to it would break apps unseen.
-        say = "\n".join("  " + k for k in added[:20]) + \
-              ("\n  ... and %d more" % (len(added) - 20) if len(added) > 20 else "")
+        # (All of them for a release: each one it refuses is named.)
+        shown = added if release else added[:20]
+        say = "\n".join("  " + k for k in shown) + \
+              ("\n  ... and %d more" % (len(added) - len(shown)) if len(added) > len(shown) else "")
         sys.stderr.write("app_interface.py: %d addition(s) no lock holds yet "
                          "(tools/app_interface.py freeze-additions):\n%s\n" % (len(added), say))
         if release:

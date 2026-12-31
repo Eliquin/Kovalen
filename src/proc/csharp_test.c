@@ -398,12 +398,26 @@ KTEST(csharp_gc_collects_within_kovalens_limits)
     KCHECK_EQ(s1.committed, s0.committed);
 }
 
-/* A 64 MiB heap (DOTNET_GCHeapHardLimit, read by the GC at start):
+/* Audit 14 (r3-langs M2): a range the environment gives is the GC's, and
+ * tools/kovalen_dotnet_gc.c leaves it alone (`cstests gc` checks both
+ * cases; csharp_gc_collects_within_kovalens_limits runs the chosen one). */
+KTEST(csharp_a_gc_range_from_the_environment_is_kept)
+{
+    NEED_CSHARP_PROGRAMS();
+    static const char block[] = "PATH=/bin\0DOTNET_GCRegionRange=50000000";
+    struct spawn_env env = CS_ENV(block, 2);
+    const char *argv[] = { "cstests", "gc" };
+    run_part_env(ktest_ctx, argv, 2, 180, &env, NULL);
+}
+
+/* A 64 MiB heap (DOTNET_GCHeapHardLimit, read by the GC at start; in
+ * hexadecimal without "0x", which NativeAOT ignores - until audit 14 this
+ * test ran with the whole 152 MiB because its value had the prefix):
  * allocating past it is an OutOfMemoryException the program catches. */
 KTEST(csharp_running_out_of_heap_is_an_exception)
 {
     NEED_CSHARP_PROGRAMS();
-    static const char block[] = "PATH=/bin\0DOTNET_GCHeapHardLimit=0x4000000";
+    static const char block[] = "PATH=/bin\0DOTNET_GCHeapHardLimit=4000000";
     struct spawn_env env = CS_ENV(block, 2);
     const char *argv[] = { "cstests", "oom" };
     run_part_env(ktest_ctx, argv, 2, 120, &env, NULL);
@@ -563,10 +577,10 @@ KTEST(csharp_hostile_input_is_refused_cleanly)
 
     /* GC settings that can't fit: each run must end (not hang, not crash
      * the kernel) with a non-zero exit, and promise nothing afterwards. */
-    static const char huge_range[] = "PATH=/bin\0DOTNET_GCRegionRange=0x100000000000000";
-    static const char tiny_limit[] = "PATH=/bin\0DOTNET_GCHeapHardLimit=0x1";
+    static const char huge_range[] = "PATH=/bin\0DOTNET_GCRegionRange=100000000000000";
+    static const char tiny_limit[] = "PATH=/bin\0DOTNET_GCHeapHardLimit=1";
     static const char words[] = "PATH=/bin\0DOTNET_GCRegionRange=lots\0DOTNET_GCgen0size=-5";
-    static const char over_mapping[] = "PATH=/bin\0DOTNET_GCRegionRange=0x200000000";
+    static const char over_mapping[] = "PATH=/bin\0DOTNET_GCRegionRange=200000000";
     const struct spawn_env envs[] = { CS_ENV(huge_range, 2), CS_ENV(tiny_limit, 2), CS_ENV(words, 3),
                                       CS_ENV(over_mapping, 2) };
     static const char *const what[] = { "a 64 PiB range", "a 1-byte heap limit", "words for numbers",
@@ -583,6 +597,12 @@ KTEST(csharp_hostile_input_is_refused_cleanly)
          * read and the program ran correctly. Never a timeout. */
         bool clean = h.code != -ETIMEDOUT &&
                      (h.code != 0 || said(&h, "cshello: all checks passed"));
+        /* Audit 14: the numbers are hexadecimal without "0x" (NativeAOT's
+         * RhConfig reads no prefix; with one the setting was ignored and
+         * this case passed by running). The three that can't fit must
+         * now be refused at start; only the words may be ignored. */
+        if (i != 2 && h.code == 0)
+            clean = false;
         if (!clean)
             show(what[i], &h);
         kfree(h.text);

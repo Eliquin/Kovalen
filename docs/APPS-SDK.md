@@ -75,11 +75,22 @@ display, input, clipboard, log, exceptions, camera, the program mark) and
 the hardware information and sessions - an app can use them, so they
 can't change under it. The hardware information's answers grow by the
 rule below ("Structures that grow"), so their sizes may grow; their
-fields' offsets and types are locked like everything else. Only the
-service channels (`accountservice.h`, `netservice.h`, `security.h`,
-`agent.h`, `init.h`) are not part of it: those programs ship in the image
-with the kernel and change with it. Their system call numbers are still
-locked, since a number is never reused.
+fields' offsets and types are locked like everything else. Since audit
+14 the security operations any app may call (`src/abi/security_app.h`:
+SECURITY_STATUS, PLACES, CHECK_EXEC, REPORT, APP_LIST, APP_CHECK and
+RANDOM_FOLD, with their structures; Settings, the file chooser and the
+installer use them) and the agent calls (`agent.h`: an agent's own
+identity, grants and action records, docs/AGENTS.md) are part of it too;
+they are additions the next lock (v1.7) freezes. Only the service
+channels (`accountservice.h`, `netservice.h`, `init.h`, and `security.h`'s
+root and service operations: ALLOW, DISALLOW, EVENTS, the app install
+steps, SERVICE_WAIT, DONE, LOG_ANCHORS) are not part of it: those
+programs ship in the image with the kernel and change with it. Their
+system call numbers are still locked, since a number is never reused.
+`tools/app_interface.py check` also names every `#define` in these
+headers it could lock as none of its kinds, so a new kind of macro can't
+drop out of the lock unseen; initialisers (a GUID's bytes), macros of
+several arguments and strings over several lines are locked (audit 14).
 
 **The minor number (K889).** Additions are frozen as `v1.1`, `v1.2` ...,
 and `KOVALEN_NOTE_ABI_MINOR` in `src/abi/program.h` is the newest of them

@@ -6,9 +6,9 @@
  */
 #include "kz_internal.h"
 
-int kzp_open_read(const char *path, int *handle, uint64_t *size)
+static int open_read(const char *path, uint32_t flags, int *handle, uint64_t *size)
 {
-    int h = file_open(path, FILE_READ);
+    int h = file_open(path, FILE_READ | flags);
     if (h < 0)
         return h;
     struct file_info info;
@@ -24,6 +24,16 @@ int kzp_open_read(const char *path, int *handle, uint64_t *size)
     *handle = h;
     *size = info.size;
     return 0;
+}
+
+int kzp_open_read(const char *path, int *handle, uint64_t *size)
+{
+    return open_read(path, 0, handle, size);
+}
+
+int kzp_open_read_nofollow(const char *path, int *handle, uint64_t *size)
+{
+    return open_read(path, FILE_NOFOLLOW, handle, size);
 }
 
 long kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size)

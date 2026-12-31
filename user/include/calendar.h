@@ -43,15 +43,18 @@
  *      color   blue, green, orange, red, purple, teal or grey
  *      title   (required) place, notes: text in double quotes; \" \\ \n
  *              and \t inside. A bare word without quotes works too.
- *    Fields may come in any order; unknown fields are ignored (and not
- *    written back). Blank lines and lines starting with '#' are comments.
+ *    Fields may come in any order; unknown fields (a newer version's)
+ *    are kept as they are and written back after the known ones; a line
+ *    with more of them than CAL_EXTRA_MAX holds is kept whole as a line
+ *    not understood (below). Blank lines and lines starting with '#' are comments.
  *
  *    ROBUSTNESS: a line that can't be understood (a bad date, a broken
  *    quote, an end before its start, longer than CAL_LINE_MAX) is SKIPPED
  *    and counted - the rest of the file still counts - and kept as it is
- *    when the file is saved again (unless it is over CAL_LINE_MAX), so a
+ *    when the file is saved again (every such line, of any length), so a
  *    typo made in Notepad loses nothing. A file over CAL_FILE_MAX is not
- *    read at all (and not overwritten). Saving is atomic, as the settings
+ *    read at all (and not overwritten), and a change that would make the
+ *    file pass CAL_FILE_MAX is refused with -EFBIG, the file unchanged. Saving is atomic, as the settings
  *    library does it: under a lock file the file is READ AGAIN, the one
  *    change (add / change / delete one event, by id) is applied to that,
  *    and the result is written to a ".new" file that then takes the old
@@ -170,10 +173,19 @@ bool    cal_now(struct cal_date *today, int *minute_of_day, int64_t *seconds);
 #define CAL_TITLE_MAX     96            /* bytes, with the '\0'            */
 #define CAL_PLACE_MAX     96
 #define CAL_NOTES_MAX     480
+#define CAL_EXTRA_MAX     384           /* a newer version's fields, kept  */
 #define CAL_LINE_MAX      2048          /* longer lines are skipped        */
-#define CAL_FILE_MAX      (512 * 1024)  /* larger files are not read       */
 #define CAL_EVENTS_MAX    2000          /* events in one file              */
-#define CAL_KEPT_MAX      (16 * 1024)   /* bytes of bad lines kept         */
+/* Room for lines Kovalen can't read, beside a full calendar. Every such
+ * line is kept, however many (the file they came from was readable);
+ * this much is sure to fit next to CAL_EVENTS_MAX longest lines. */
+#define CAL_KEPT_MAX      (64 * 1024)
+/* Larger files are not read, and a change that would make the file
+ * larger is refused (-EFBIG) - so the library never writes a file it
+ * would then refuse to read (audit 14). CAL_EVENTS_MAX events of the
+ * longest line, CAL_KEPT_MAX of kept lines and the header fit (checked by
+ * a _Static_assert in calendar.c). */
+#define CAL_FILE_MAX      (4 * 1024 * 1024 + 128 * 1024)
 #define CAL_ALL_DAY       (-1)          /* start of an all-day event       */
 #define CAL_NO_REMINDER   (-1)
 #define CAL_REMIND_MAX    10080         /* a week, in minutes              */
@@ -199,6 +211,11 @@ struct cal_event {
     char            title[CAL_TITLE_MAX];
     char            place[CAL_PLACE_MAX];
     char            notes[CAL_NOTES_MAX];
+    /* Fields this version doesn't know (a newer Kovalen's), exactly as
+     * they were in the file - " name=value name2=\"text\"" - written back
+     * after the known ones, so an older build editing the file loses
+     * nothing. Empty for a new event. */
+    char            extra[CAL_EXTRA_MAX];
 };
 
 /* A new event's defaults on a date: all day, blue, no repeat, no reminder. */
@@ -278,11 +295,17 @@ int  cal_store_refresh(struct cal_store *s);
 /* Change the file - each re-reads it first, under its lock (see above).
  * add gives e->id a new id. 0, or -ENOENT (update/remove: no such event
  * any more), -ENOSPC (CAL_EVENTS_MAX), -EINVAL (cal_event_problem), -EBUSY
- * (the lock is held too long), -EFBIG, or a filesystem error. The store
- * then shows the file as it now is. */
+ * (the lock is held too long), -EFBIG (the file is, or would become,
+ * larger than CAL_FILE_MAX), or a filesystem error. The store then shows
+ * the file as it now is. cal_store_error_text() words such an error for
+ * the person ("The calendar file would pass its 4 MiB limit...").
+ * -ENOMEM while reading the file refuses the change rather than drop a
+ * line it couldn't keep. */
 int  cal_store_add(struct cal_store *s, struct cal_event *e);
 int  cal_store_update(struct cal_store *s, const struct cal_event *e);
 int  cal_store_remove(struct cal_store *s, uint32_t id);
+/* A sentence for an error of the calls above (never NULL). */
+const char *cal_store_error_text(int err);
 /* The event with this id, or NULL. */
 const struct cal_event *cal_store_find(const struct cal_store *s, uint32_t id);
 

@@ -106,7 +106,7 @@ struct editor {
     char             fields[ED_FIELDS][FIELD_MAX];  /* the text boxes' text */
     bool             all_day;
     const char      *problem;           /* shown in red, or NULL           */
-    char             problem_text[96];
+    char             problem_text[160];
     bool             confirm;           /* "Delete?" is showing            */
     int              focus_to;          /* a field to give the keys (the one
                                            a problem is in), or -1         */

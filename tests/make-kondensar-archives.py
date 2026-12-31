@@ -31,6 +31,7 @@ The 4 GiB and 100 MiB entries are cheap: one megabyte of zeros deflated
 with a FULL FLUSH is a piece of deflate that stands alone, so the piece
 repeated is the deflate of many megabytes.
 """
+import gzip
 import os
 import random
 import struct
@@ -223,6 +224,25 @@ def main():
     run(['tar', '--format=pax', '-cf', '../special.tar', 'real.txt', 'link', 'hard.txt',
          'fifo'], side)
     run(['zip', '-q', '-y', '-X', '../symlink.zip', 'real.txt', 'link'], side)
+    # For kz_add (audit 14 M5): links, a FIFO and a script's mode kept or
+    # reported when the archive is written again.
+    write(f'{side}/run.sh', b'#!/bin/sh\necho run\n')
+    os.chmod(f'{side}/run.sh', 0o755)
+    run(['tar', '--format=pax', '-cf', '../addmodes.tar', 'real.txt', 'link', 'hard.txt',
+         'fifo', 'run.sh'], side)
+
+    # The list's names in all (audit 14 M4): 40 GNU long names of 60000
+    # bytes each, 2.3 MiB of names, plain and gzipped (where it matters:
+    # a few KB unpack to megabytes of names).
+    longnames = bytearray()
+    for i in range(40):
+        name = (b'%02d-' % i) + b'n' * 59996 + b'\0'
+        longnames += tar_header('././@LongLink', len(name), kind=b'L')
+        longnames += name + bytes(-len(name) % 512)
+        longnames += tar_header('x%d' % i, 0)
+    longnames += bytes(1024)
+    write(f'{out}/longnames.tar', bytes(longnames))
+    write(f'{out}/longnames.tar.gz', gzip.compress(bytes(longnames), 9))
 
     ok = stored('ok.txt', b'harmless\n')
     raw_zip(f'{out}/slip.zip', [ok, stored('../evil.txt', b'evil\n')])

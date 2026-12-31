@@ -107,6 +107,9 @@ struct kzp_fs {
 };
 
 int     kzp_open_read(const char *path, int *handle, uint64_t *size);
+/* The same, but a link at `path` itself is refused, never followed (the
+ * files kz_create gathered; audit 14 L6), and only a plain file opens. */
+int     kzp_open_read_nofollow(const char *path, int *handle, uint64_t *size);
 long    kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size);
 /* A new file, which must not exist and is never reached through a link. */
 int     kzp_create(const char *path, int *handle);
@@ -327,9 +330,16 @@ struct kz_archive {
     struct kz_open_options options;
     /* gzip: the stream's total size (from the scan at open). */
     uint64_t gzip_size;
+    /* The bytes of names and link targets the list keeps (limits'
+     * max_name_bytes). */
+    uint64_t name_bytes;
 };
 
 int  kz_archive_add_entry(struct kz_archive *a, struct kz_entry_x **out, struct kz_result *r);
+/* Count an entry's name (and link target, or NULL) against the list's
+ * max_name_bytes: KZ_OK, or KZ_ERR_LIMIT before it is kept. */
+int  kz_archive_count_names(struct kz_archive *a, const char *name, const char *link,
+                            struct kz_result *r);
 
 /* The walk: every selected entry in archive order, each with a stream of
  * its data (files only; NULL for the others). The visitor may read all,
@@ -378,6 +388,19 @@ void kz_zip_writer_free(struct kz_zip_writer *w);
 
 int  kz_tar_write_header(struct kz_sink *out, const char *name, bool folder, uint64_t size,
                          int64_t mtime, struct kz_result *r);
+/* One tar header of any kind Kondensar writes: a file ('0'), a folder
+ * ('5'), a hard link ('1') or a symbolic link ('2', link = its target),
+ * with its permission bits (mode & 07777; 0: 0644, folders 0755, links
+ * 0777). Long names and targets and big sizes go in a pax header first. */
+struct kz_tar_out {
+    const char *name;
+    char        type;
+    uint64_t    size;                   /* files only                    */
+    int64_t     mtime;
+    uint32_t    mode;
+    const char *link;                   /* '1' and '2' only              */
+};
+int  kz_tar_write_entry(struct kz_sink *out, const struct kz_tar_out *e, struct kz_result *r);
 int  kz_tar_write_padding(struct kz_sink *out, uint64_t size, struct kz_result *r);
 int  kz_tar_write_end(struct kz_sink *out, uint64_t written, struct kz_result *r);
 

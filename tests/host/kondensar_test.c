@@ -321,6 +321,131 @@ static void links_and_devices_are_skipped(void)
     CHECK(!exists(path_of(work, "symzip/link")), "no symlink from a zip");
 }
 
+/* A sink into a fixed buffer (the tar writer's own tests). */
+struct mem_sink {
+    struct kz_sink base;
+    unsigned char  data[16384];
+    size_t         used;
+};
+
+static int mem_write(struct kz_sink *s, const void *data, size_t size, struct kz_result *r)
+{
+    struct mem_sink *m = (struct mem_sink *)s;
+    if (size > sizeof m->data - m->used)
+        return kz_fail(r, KZ_ERR_IO, 0, "the test's buffer is full");
+    memcpy(m->data + m->used, data, size);
+    m->used += size;
+    return KZ_OK;
+}
+
+/* audit 14 M5: kz_add writes a tar's links again as links, keeps every
+ * entry's permission bits, and reports what it can't write again (the
+ * FIFO) instead of dropping it without a word. */
+static void add_keeps_links_and_modes(void)
+{
+    struct kz_result r;
+    size_t size;
+    unsigned char *old = slurp(archive("addmodes.tar"), &size);
+    CHECK(old != NULL, "addmodes.tar read");
+    if (old == NULL)
+        return;
+    char *dir = fresh("addmodes");
+    char *made = path_of(dir, "add.tar");
+    FILE *f = fopen(made, "wb");
+    CHECK(f != NULL && fwrite(old, 1, size, f) == size, "copy written");
+    if (f != NULL)
+        fclose(f);
+    free(old);
+    char *extra = path_of(dir, "new.sh");
+    f = fopen(extra, "w");
+    fputs("#!/bin/sh\n", f);
+    fclose(f);
+    chmod(extra, 0750);
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    const char *more[] = { extra };
+    CHECK_STATUS(kz_add(made, more, 1, &co, &r), KZ_SKIPPED, r);
+    CHECK(r.skipped == 1, "the FIFO reported: %lu skipped", (unsigned long)r.skipped);
+    kz_archive *a;
+    CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
+    if (r.status != KZ_OK)
+        return;
+    long at = kz_find(a, "link");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->type == KZ_ENTRY_SYMLINK &&
+          strcmp(kz_entry_at(a, (size_t)at)->link_target, "real.txt") == 0, "the symlink kept");
+    at = kz_find(a, "hard.txt");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->type == KZ_ENTRY_HARDLINK &&
+          strcmp(kz_entry_at(a, (size_t)at)->link_target, "real.txt") == 0, "the hard link kept");
+    at = kz_find(a, "run.sh");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->mode == 0755, "run.sh keeps 0755: %o",
+          at >= 0 ? kz_entry_at(a, (size_t)at)->mode : 0);
+    at = kz_find(a, "new.sh");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->mode == 0750, "new.sh keeps 0750: %o",
+          at >= 0 ? kz_entry_at(a, (size_t)at)->mode : 0);
+    CHECK(kz_find(a, "fifo") < 0 && kz_find(a, "real.txt") >= 0, "the FIFO left out, said");
+    kz_close(a);
+    /* A link's target longer than a ustar header holds goes in pax, and
+     * reads back whole. */
+    char long_target[300];
+    memset(long_target, 't', sizeof long_target - 1);
+    long_target[sizeof long_target - 1] = '\0';
+    struct mem_sink sink = { { mem_write }, { 0 }, 0 };
+    struct kz_tar_out h = { "far-link", '2', 0, 0, 0, long_target };
+    CHECK_STATUS(kz_tar_write_entry(&sink.base, &h, &r), KZ_OK, r);
+    CHECK_STATUS(kz_tar_write_end(&sink.base, sink.used, &r), KZ_OK, r);
+    CHECK_STATUS(kz_open_memory(sink.data, sink.used, "far.tar", NULL, &a, &r), KZ_OK, r);
+    if (r.status == KZ_OK) {
+        CHECK(kz_entry_count(a) == 1 && kz_entry_at(a, 0)->type == KZ_ENTRY_SYMLINK &&
+              strcmp(kz_entry_at(a, 0)->link_target, long_target) == 0 &&
+              kz_entry_at(a, 0)->mode == 0777, "a long link target kept whole");
+        kz_close(a);
+    }
+}
+
+/* audit 14 M4: the names an open archive's list keeps are capped (a
+ * small tar.gz of long names would otherwise take gigabytes). */
+static void the_names_in_the_list_are_capped(void)
+{
+    static const char *const list[] = { "longnames.tar", "longnames.tar.gz" };
+    for (size_t i = 0; i < 2; i++) {
+        struct kz_result r;
+        kz_archive *a;
+        struct kz_open_options oo;
+        kz_open_options_default(&oo);
+        CHECK(oo.limits.max_name_bytes == KZ_DEFAULT_MAX_NAME_BYTES, "a default cap");
+        CHECK_STATUS(kz_open(archive(list[i]), &oo, &a, &r), KZ_OK, r);
+        if (r.status == KZ_OK) {
+            CHECK(kz_entry_count(a) == 40, "%s: 40 entries", list[i]);
+            kz_close(a);
+        }
+        oo.limits.max_name_bytes = 1u << 20;
+        CHECK_STATUS(kz_open(archive(list[i]), &oo, &a, &r), KZ_ERR_LIMIT, r);
+        if (r.status == KZ_OK)
+            kz_close(a);
+        CHECK(strstr(r.message, "names") != NULL, "%s: the message says why: %s", list[i],
+              r.message);
+    }
+}
+
+/* audit 14 L6: the files kz_create gathered are opened without following
+ * a link, so one swapped in after the listing can't bring in its target. */
+static void gathered_files_are_not_read_through_links(void)
+{
+    char *dir = fresh("nofollow");
+    char *target = path_of(dir, "secret.txt");
+    FILE *f = fopen(target, "w");
+    fputs("secret\n", f);
+    fclose(f);
+    char *link = path_of(dir, "swapped");
+    CHECK(symlink("secret.txt", link) == 0, "a link made");
+    int handle;
+    uint64_t size;
+    CHECK(kzp_open_read_nofollow(link, &handle, &size) == -ELOOP, "a link is refused");
+    CHECK(kzp_open_read_nofollow(dir, &handle, &size) < 0, "a folder is refused");
+    CHECK(kzp_open_read_nofollow(target, &handle, &size) == 0 && size == 7, "a file opens");
+    kzp_close(handle);
+}
+
 static void unsafe_names_are_refused(void)
 {
     static const char *const list[] = {
@@ -728,7 +853,7 @@ static void zip64_when_needed(bool big)
         CHECK_STATUS(kz_create(made, one, 1, &co, &r), KZ_OK, r);
         CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
         CHECK(kz_entry_at(a, 0)->size == (4097ull << 20), "%s: the size", names[i]);
-        struct kz_limits none = { 0, 0, 0, 0 };
+        struct kz_limits none = { 0 };
         CHECK_STATUS(kz_test(a, NULL, 0, &none, NULL, &r), KZ_OK, r);
         kz_close(a);
     }
@@ -985,6 +1110,9 @@ int main(int argc, char **argv)
 
     host_made_archives_read_and_extract();
     links_and_devices_are_skipped();
+    add_keeps_links_and_modes();
+    the_names_in_the_list_are_capped();
+    gathered_files_are_not_read_through_links();
     unsafe_names_are_refused();
     links_in_the_target_are_never_followed();
     encrypted_entries_are_refused();

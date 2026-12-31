@@ -111,22 +111,49 @@ size_t audio_make_chime(int16_t *out, size_t max_frames)
     return frames;
 }
 
-int audio_play_all(const void *samples, size_t bytes, bool wait_until_played)
+static long real_play(const void *samples, size_t bytes)
+{
+    return audio_play(samples, bytes);
+}
+
+static int real_info(struct audio_info *info)
+{
+    return audio_info(info);
+}
+
+int audio_play_all_with(long (*play)(const void *, size_t), int (*info_of)(struct audio_info *),
+                        const void *samples, size_t bytes, bool wait_until_played)
 {
     const uint8_t *p = samples;
+    /* A full buffer drains as it plays; one that stops draining (a
+     * stalled controller) must not keep us here for ever (audit 14 L20):
+     * with nothing taken for longer than what was queued takes to play
+     * (queued / 192 ms: 48000 frames of 4 bytes a second) and a second
+     * more, give up. */
+    uint64_t last_taken = uptime_ms();
     while (bytes > 0) {
-        long taken = audio_play(p, bytes);
+        long taken = play(p, bytes);
         if (taken < 0)
             return (int)taken;
-        p += taken;
-        bytes -= (size_t)taken;
+        if (taken > 0) {
+            p += taken;
+            bytes -= (size_t)taken;
+            last_taken = uptime_ms();
+        } else {
+            struct audio_info now;
+            int err = info_of(&now);
+            if (err < 0)
+                return err;
+            if (uptime_ms() - last_taken > now.queued_bytes / 192 + 1000)
+                return -ETIMEDOUT;
+        }
         if (bytes > 0)
             sleep_ms(20);                   /* full: let some of it play */
     }
     if (!wait_until_played)
         return 0;
     struct audio_info info;
-    int err = audio_info(&info);
+    int err = info_of(&info);
     if (err < 0)
         return err;
     /* What is queued plays in queued / 192 ms (48000 frames of 4 bytes a
@@ -136,10 +163,15 @@ int audio_play_all(const void *samples, size_t bytes, bool wait_until_played)
         if (uptime_ms() > deadline)
             return -ETIMEDOUT;
         sleep_ms(10);
-        if ((err = audio_info(&info)) < 0)
+        if ((err = info_of(&info)) < 0)
             return err;
     }
     return 0;
+}
+
+int audio_play_all(const void *samples, size_t bytes, bool wait_until_played)
+{
+    return audio_play_all_with(real_play, real_info, samples, bytes, wait_until_played);
 }
 
 int audio_stream_open_simple(unsigned channels, unsigned rate)

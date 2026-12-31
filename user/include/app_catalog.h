@@ -33,7 +33,10 @@
  *   app:NAME   the installed app's title - unless that title LOOKS like
  *              another name (app_names.c: compared as a visible skeleton -
  *              characters the fonts draw as nothing dropped, spaces
- *              collapsed, case folded): a built-in app's title or program,
+ *              collapsed, case folded, Greek and Cyrillic look-alikes as
+ *              Latin, and Latin look-alikes as one letter - I l 1 | as l,
+ *              0 as o, rn as m, vv as w, cl as d; audit 14): a built-in
+ *              app's title or program,
  *              another installed app's title or installed name, a program
  *              of the system's own in /bin ("portalk"), or a word for the
  *              system ("kernel", "A program", "Kovalen", "system", "root",
@@ -48,7 +51,9 @@
  * NAMING A PROGRAM (K681): app_catalog_program_name gives what the flyout
  * and Settings > Sound show for a program by its program name: the
  * built-in or installed (window) app that starts that program, its title
- * and icon; else the program's own name and an icon of that name.
+ * and icon (an installed app's title only as NAMING A SUBJECT allows it,
+ * else its installed name; audit 14); else the program's own name and an
+ * icon of that name.
  *
  * Everything but app_catalog_refresh and app_icon_get is pure: the
  * tests feed a catalog of their own (app_catalog_add_test). Where a
@@ -169,15 +174,23 @@ struct app_icon {
 };
 
 /* The icon called `name`: /res/NAME.bmp, or an installed app's own
- * picture ("@NAME", its path from `c`; NULL: none). Loaded once and kept
- * by name and install (up to 32; the pictures are never freed, so a
- * pointer a window keeps stays good): a reinstalled app's new picture is
- * loaded anew. Files over 1 MiB and pictures over 256 x 256 are not even
- * decoded. A missing or broken one is
- * the generic program icon, and without that a plain grey square: never
- * NULL. Not thread-safe (each program calls it from its UI thread). */
+ * picture ("@NAME", its path from `c`; NULL: none). One entry per name,
+ * never freed, so a pointer a window keeps stays good for the program's
+ * life; a reinstalled app's new picture is loaded into the same entry
+ * (the old pictures freed). At most APP_ICONS_LOADED_MAX entries hold
+ * pictures: the least recently asked-for one gives its pictures back and
+ * shows the generic picture until asked for again. So a picture (its
+ * gfx_surface) is good until APP_ICONS_LOADED_MAX more calls; keep the
+ * struct app_icon pointer, not the surface, across frames. Files over
+ * 1 MiB and pictures over 256 x 256 are not even decoded. A missing or
+ * broken one is the generic program icon (and takes no entry), and
+ * without that a plain grey square: never NULL. Not thread-safe (each
+ * program calls it from its UI thread). */
+#define APP_ICONS_LOADED_MAX 192
 const struct app_icon *app_icon_get(const struct app_catalog *c, const char *name);
 /* For the tests: is the icon `name` of install `gen` ("" for /res) kept? */
 bool app_icon_cached_test(const char *name, const char *gen);
+/* For the tests: how many entries there are, and how many hold pictures. */
+void app_icon_stats_test(int *entries, int *loaded);
 
 #endif

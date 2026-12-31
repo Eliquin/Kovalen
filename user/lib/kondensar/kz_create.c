@@ -35,6 +35,7 @@ struct item {
     bool     folder;
     uint64_t size;
     int64_t  mtime;
+    uint32_t mode;                  /* permission bits, as found (tar keeps them) */
     uint32_t crc;                   /* zip: computed while writing           */
 };
 
@@ -99,7 +100,7 @@ static bool absolute(const char *path, char *out, size_t size)
 /* ----------------------------------------------------------------- gather -- */
 
 static int add_item(struct creator *c, const char *path, const char *name, bool folder,
-                    uint64_t size, int64_t mtime)
+                    uint64_t size, int64_t mtime, uint32_t mode)
 {
     if (c->count == c->capacity) {
         size_t capacity = c->capacity ? c->capacity * 2 : 64;
@@ -121,6 +122,7 @@ static int add_item(struct creator *c, const char *path, const char *name, bool 
     it->folder = folder;
     it->size = size;
     it->mtime = mtime;
+    it->mode = mode & 07777;
     c->count++;
     if (!folder)
         c->total_bytes += size;
@@ -224,13 +226,13 @@ static int gather(struct creator *c, const char *path, const char *name, int dep
         return KZ_OK;
     }
     if (st.type == KZP_FILE)
-        return name[0] != '\0' ? add_item(c, path, name, false, st.size, st.modified)
+        return name[0] != '\0' ? add_item(c, path, name, false, st.size, st.modified, st.mode)
                                : kz_fail(c->r, KZ_ERR_ARGUMENT, 0, "%s: no name", path);
     if (depth >= DEPTH_MAX)
         return kz_fail(c->r, KZ_ERR_LIMIT, 0, "%s: folders nested more than %d deep", path,
                        DEPTH_MAX);
     if (name[0] != '\0') {
-        int s = add_item(c, path, name, true, 0, st.modified);
+        int s = add_item(c, path, name, true, 0, st.modified, st.mode);
         if (s != KZ_OK)
             return s;
     }
@@ -336,7 +338,9 @@ static int file_stream_open(struct file_stream *f, const struct item *it, struct
     memset(f, 0, sizeof *f);
     f->source.handle = -1;
     f->source.name = it->path;
-    int err = kzp_open_read(it->path, &f->source.handle, &f->source.size);
+    /* Never through a link (audit 14 L6): gather saw a file here; one
+     * swapped for a link since would bring in whatever it points at. */
+    int err = kzp_open_read_nofollow(it->path, &f->source.handle, &f->source.size);
     if (err < 0)
         return kz_fail(r, kzp_is_not_found(err) ? KZ_ERR_NOT_FOUND : KZ_ERR_IO, err,
                        "%s: can't read it: %s", it->path, kz_os_error_name(err));
@@ -451,7 +455,8 @@ static int write_tar_items(struct creator *c, struct kz_sink *out)
                      i, c->count))
             return kz_fail(c->r, KZ_ERR_CANCELLED, 0, "cancelled");
         if (it->folder) {
-            int st = kz_tar_write_header(out, it->name, true, 0, it->mtime, c->r);
+            struct kz_tar_out h = { it->name, '5', 0, it->mtime, it->mode, NULL };
+            int st = kz_tar_write_entry(out, &h, c->r);
             if (st != KZ_OK)
                 return st;
             if (c->r != NULL)
@@ -463,7 +468,8 @@ static int write_tar_items(struct creator *c, struct kz_sink *out)
         if (st != KZ_OK)
             return st;
         it->size = f.source.size;
-        st = kz_tar_write_header(out, it->name, false, it->size, it->mtime, c->r);
+        struct kz_tar_out h = { it->name, '0', it->size, it->mtime, it->mode, NULL };
+        st = kz_tar_write_entry(out, &h, c->r);
         uint64_t bytes = 0;
         if (st == KZ_OK)
             st = pump(c, &f.raw.base, out, &bytes, it->path);
@@ -538,7 +544,7 @@ static int verify(struct creator *c, const char *temp, enum kz_format format, si
                            "the new archive doesn't read back right (at \"%s\")", it->name);
         }
     }
-    struct kz_limits none = { 0, 0, 0, 0 };
+    struct kz_limits none = { 0 };
     struct kz_callbacks cb = { verify_progress, NULL, NULL, &v };
     st = kz_test(a, NULL, 0, &none, &cb, &vr);
     kz_close(a);
@@ -745,19 +751,35 @@ struct copy_walk {
     struct kz_zip_writer *zip;
 };
 
-/* kz_add, tar: an old entry read and written again. */
+/* kz_add, tar: an old entry read and written again - files and folders
+ * with their permission bits, links as links (audit 14 M5: links were
+ * dropped without a word and every mode reset). Devices, FIFOs and
+ * sparse files are not selected (kz_add reports each one). */
 static int copy_tar_entry(struct kz_archive *a, size_t i, struct kz_stream *data, void *context,
                           struct kz_result *r)
 {
     struct copy_walk *w = context;
     const struct kz_entry *e = &a->entries[i].pub;
-    if (e->type == KZ_ENTRY_FOLDER)
-        return kz_tar_write_header(w->out, e->name, true, 0, e->modified, r);
+    if (e->type == KZ_ENTRY_FOLDER) {
+        struct kz_tar_out h = { e->name, '5', 0, e->modified, e->mode, NULL };
+        return kz_tar_write_entry(w->out, &h, r);
+    }
+    if (e->type == KZ_ENTRY_SYMLINK || e->type == KZ_ENTRY_HARDLINK) {
+        if (e->link_target == NULL) {
+            skip_note(w->c, e->name, KZ_ERR_LINK, "a link of the old archive without a target: "
+                      "dropped");
+            return KZ_OK;
+        }
+        struct kz_tar_out h = { e->name, e->type == KZ_ENTRY_SYMLINK ? '2' : '1', 0, e->modified,
+                                e->mode, e->link_target };
+        return kz_tar_write_entry(w->out, &h, r);
+    }
     if (data == NULL) {
-        skip_note(w->c, e->name, KZ_ERR_LINK, "a link or special file of the old archive: dropped");
+        skip_note(w->c, e->name, KZ_ERR_UNSUPPORTED, "a special file of the old archive: dropped");
         return KZ_OK;
     }
-    int st = kz_tar_write_header(w->out, e->name, false, e->size, e->modified, r);
+    struct kz_tar_out h = { e->name, '0', e->size, e->modified, e->mode, NULL };
+    int st = kz_tar_write_entry(w->out, &h, r);
     uint64_t bytes = 0;
     if (st == KZ_OK)
         st = pump(w->c, data, w->out, &bytes, e->name);
@@ -815,7 +837,7 @@ static int write_archive(struct creator *c, int handle, const char *temp, enum k
             struct counter k = { { counter_write }, sink, 0 };
             if (from != NULL) {
                 struct copy_walk cw = { c, &k.base, NULL };
-                struct kz_limits none = { 0, 0, 0, 0 };
+                struct kz_limits none = { 0 };
                 st = kz_walk(from, keep, &none, NULL, copy_tar_entry, &cw, r);
             }
             if (st == KZ_OK)
@@ -882,9 +904,15 @@ int kz_add(const char *path, const char *const *sources, size_t count,
             kz_report(&options->callbacks, KZ_NOTE, e->name, KZ_ERR_EXISTS,
                       "replaced by the new file");
         }
-        if (keep[i] && a->format != KZ_FORMAT_ZIP && e->type != KZ_ENTRY_FILE &&
-            e->type != KZ_ENTRY_FOLDER)
-            keep[i] = false;                /* links etc.: dropped, said in the copy */
+        /* A tar's devices, FIFOs and sparse files can't be written again
+         * (Kondensar writes files, folders and links): each one dropped is
+         * said, and the add ends KZ_SKIPPED (audit 14 M5: they vanished
+         * without a word). A zip's entries are copied as they are. */
+        if (keep[i] && a->format != KZ_FORMAT_ZIP && e->type == KZ_ENTRY_OTHER) {
+            keep[i] = false;
+            skip_note(&c, e->name, KZ_ERR_UNSUPPORTED,
+                      "a device, FIFO or sparse file of the old archive: dropped");
+        }
         if (keep[i])
             kept++;
     }

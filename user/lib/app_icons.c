@@ -8,11 +8,6 @@
 #include "kovalen.h"
 #include "gfx/image.h"
 
-#define MAX_ICONS 32
-
-static struct app_icon icons[MAX_ICONS];
-static int icon_count;
-
 /*
  * Shrink src into dst (any sizes, dst smaller) by averaging: each new
  * pixel is the mean of a 4x4 grid of samples over the source pixels it
@@ -134,38 +129,224 @@ static const char *generation_of(const struct app_catalog *c, const char *name)
     return a != NULL ? a->gen : "";
 }
 
+/*
+ * THE CACHE (audit 14 M4; 32 fixed slots before, never evicted, a slot
+ * per missing name and per reinstall). One entry per icon NAME - the
+ * package's identity for an installed app ("@NAME") - each malloc'd on
+ * its own and never freed, so the pointer app_icon_get gives stays good
+ * for the program's life (windows, the tray and drags keep it). What an
+ * entry shows follows the install: a reinstalled app's new picture is
+ * loaded INTO its entry (the old pictures freed), so a window that kept
+ * the pointer shows the new picture and nothing leaks.
+ *
+ * At most APP_ICONS_LOADED_MAX entries hold pictures of their own (each
+ * about 14 KiB): loading one more frees the least recently asked-for
+ * one's pictures, and that entry shows the generic picture until it is
+ * asked for again (then it is loaded again). The generic "app" entry is
+ * never evicted (the others point at its pictures). The victim was not
+ * asked for in the last APP_ICONS_LOADED_MAX calls, so a caller holding
+ * a picture (a gfx_surface) only within a frame never sees it freed.
+ *
+ * A name with no picture (no such file, a broken one, an app that is
+ * gone) takes no entry: a small ring remembers the last MISSING_MAX such
+ * names, so the file isn't tried again every frame, and the generic
+ * entry is returned.
+ */
+struct icon_entry {
+    struct app_icon icon;               /* first: what callers get         */
+    uint32_t        hash;               /* of the name, a quick compare    */
+    bool            own;                /* holds pictures of its own       */
+    bool            failed;             /* this install's picture failed   */
+    uint64_t        used;               /* the last call that asked for it */
+};
+
+#define MISSING_MAX 64
+
+static struct icon_entry **entries;
+static int entry_count, entry_capacity, loaded_count;
+static uint64_t clock_now;
+static struct {
+    char name[WM_ICON_MAX];
+    char gen[24];
+} missing[MISSING_MAX];
+static int missing_next;
+
+static uint32_t name_hash(const char *name)
+{
+    uint32_t h = 2166136261u;
+    for (; *name != '\0'; name++)
+        h = (h ^ (uint8_t)*name) * 16777619u;
+    return h;
+}
+
+static struct icon_entry *find_entry(const char *name, uint32_t hash)
+{
+    for (int i = 0; i < entry_count; i++)
+        if (entries[i]->hash == hash && strcmp(entries[i]->icon.name, name) == 0)
+            return entries[i];
+    return NULL;
+}
+
+static bool is_missing(const char *name, const char *gen)
+{
+    for (int i = 0; i < MISSING_MAX; i++)
+        if (missing[i].name[0] != '\0' && strcmp(missing[i].name, name) == 0 &&
+            strcmp(missing[i].gen, gen) == 0)
+            return true;
+    return false;
+}
+
+static void remember_missing(const char *name, const char *gen)
+{
+    strlcpy(missing[missing_next].name, name, sizeof missing[missing_next].name);
+    strlcpy(missing[missing_next].gen, gen, sizeof missing[missing_next].gen);
+    missing_next = (missing_next + 1) % MISSING_MAX;
+}
+
+/* Show the generic pictures (shared, never freed by this entry). */
+static void show_generic(struct icon_entry *e, const struct app_icon *generic)
+{
+    if (e->own) {
+        gfx_surface_free(&e->icon.large);
+        gfx_surface_free(&e->icon.medium);
+        gfx_surface_free(&e->icon.small);
+        e->own = false;
+        loaded_count--;
+    }
+    e->icon.large = generic->large;
+    e->icon.medium = generic->medium;
+    e->icon.small = generic->small;
+}
+
+/* Make room for one more entry with pictures: free the least recently
+ * used one's (never the generic entry's). */
+static void evict_one(const struct app_icon *generic)
+{
+    struct icon_entry *victim = NULL;
+    for (int i = 0; i < entry_count; i++) {
+        struct icon_entry *e = entries[i];
+        if (e->own && &e->icon != generic && (victim == NULL || e->used < victim->used))
+            victim = e;
+    }
+    if (victim != NULL)
+        show_generic(victim, generic);
+}
+
+/* Load the picture of `name` (install `gen`) into a fresh icon; false if
+ * there is none. */
+static bool load_fresh(const struct app_catalog *c, const char *name, const char *gen,
+                       const struct app_icon *generic, struct app_icon *out)
+{
+    memset(out, 0, sizeof *out);
+    if (loaded_count >= APP_ICONS_LOADED_MAX && generic != NULL)
+        evict_one(generic);
+    if (!load_icon(c, out, name))
+        return false;
+    strlcpy(out->gen, gen, sizeof out->gen);
+    return true;
+}
+
+static const struct app_icon *generic_icon(const struct app_catalog *c);
+
+static const struct app_icon *get(const struct app_catalog *c, const char *name, bool generic_itself)
+{
+    const char *gen = generation_of(c, name);
+    uint32_t hash = name_hash(name);
+    struct icon_entry *e = find_entry(name, hash);
+    if (e != NULL) {
+        e->used = ++clock_now;
+        bool current = strcmp(e->icon.gen, gen) == 0;
+        if (current && (e->own || e->failed))
+            return &e->icon;
+        /* A new install, or pictures evicted: load again, into the entry. */
+        const struct app_icon *generic = generic_itself ? fallback_icon() : generic_icon(c);
+        struct app_icon fresh;
+        if (load_fresh(c, name, gen, generic_itself ? NULL : generic, &fresh)) {
+            show_generic(e, generic);   /* frees the old pictures, if any  */
+            e->icon.large = fresh.large;
+            e->icon.medium = fresh.medium;
+            e->icon.small = fresh.small;
+            e->own = true;
+            e->failed = false;
+            loaded_count++;
+        } else {
+            show_generic(e, generic);
+            e->failed = true;
+        }
+        strlcpy(e->icon.gen, gen, sizeof e->icon.gen);
+        return &e->icon;
+    }
+    if (!generic_itself && is_missing(name, gen))
+        return generic_icon(c);
+    const struct app_icon *generic = generic_itself ? NULL : generic_icon(c);
+    struct app_icon fresh;
+    bool loaded = load_fresh(c, name, gen, generic, &fresh);
+    if (!loaded && !generic_itself) {
+        remember_missing(name, gen);
+        return generic;
+    }
+    /* A new entry (the generic one gets one even without its file, so
+     * the pointer is the same every time). */
+    if (entry_count == entry_capacity) {
+        int capacity = entry_capacity == 0 ? 64 : entry_capacity * 2;
+        struct icon_entry **grown = realloc(entries, (size_t)capacity * sizeof *grown);
+        if (grown == NULL)
+            goto no_memory;
+        entries = grown;
+        entry_capacity = capacity;
+    }
+    e = malloc(sizeof *e);
+    if (e == NULL)
+        goto no_memory;
+    memset(e, 0, sizeof *e);
+    e->hash = hash;
+    e->used = ++clock_now;
+    strlcpy(e->icon.name, name, sizeof e->icon.name);
+    strlcpy(e->icon.gen, gen, sizeof e->icon.gen);
+    if (loaded) {
+        e->icon.large = fresh.large;
+        e->icon.medium = fresh.medium;
+        e->icon.small = fresh.small;
+        e->own = true;
+        loaded_count++;
+    } else {
+        show_generic(e, fallback_icon());
+        e->failed = true;
+    }
+    entries[entry_count++] = e;
+    return &e->icon;
+
+no_memory:
+    if (loaded) {
+        gfx_surface_free(&fresh.large);
+        gfx_surface_free(&fresh.medium);
+        gfx_surface_free(&fresh.small);
+    }
+    return generic_itself ? fallback_icon() : generic;
+}
+
+/* The generic program icon ("app"): never evicted. */
+static const struct app_icon *generic_icon(const struct app_catalog *c)
+{
+    return get(c, "app", true);
+}
+
 const struct app_icon *app_icon_get(const struct app_catalog *c, const char *name)
 {
     if (name == NULL || (!valid_icon_name(name) && !(name[0] == '@' && valid_icon_name(name + 1))))
         name = "app";
-    /* Kept by name AND install: a reinstalled app's new picture is loaded
-     * again (K670 review). The old one stays where it is - a window may
-     * still hold it - but is never found again. */
-    const char *gen = generation_of(c, name);
-    for (int i = 0; i < icon_count; i++)
-        if (strcmp(icons[i].name, name) == 0 && strcmp(icons[i].gen, gen) == 0)
-            return &icons[i];
-    if (icon_count < MAX_ICONS && load_icon(c, &icons[icon_count], name)) {
-        strlcpy(icons[icon_count].gen, gen, sizeof icons[icon_count].gen);
-        return &icons[icon_count++];
-    }
-    /* Missing or broken: use the generic one (and remember that, so we
-     * don't try to load the file again and again). */
-    const struct app_icon *generic = strcmp(name, "app") == 0 ? fallback_icon() : app_icon_get(c, "app");
-    if (icon_count < MAX_ICONS) {
-        icons[icon_count] = *generic;   /* shares the pictures: never freed */
-        strlcpy(icons[icon_count].name, name, sizeof icons[icon_count].name);
-        strlcpy(icons[icon_count].gen, gen, sizeof icons[icon_count].gen);
-        return &icons[icon_count++];
-    }
-    return generic;
+    return get(c, name, strcmp(name, "app") == 0);
+}
+
+void app_icon_stats_test(int *entry_total, int *loaded)
+{
+    *entry_total = entry_count;
+    *loaded = loaded_count;
 }
 
 /* For the tests: is the icon `name` of the install `gen` loaded? */
 bool app_icon_cached_test(const char *name, const char *gen)
 {
-    for (int i = 0; i < icon_count; i++)
-        if (strcmp(icons[i].name, name) == 0 && strcmp(icons[i].gen, gen) == 0)
-            return true;
-    return false;
+    struct icon_entry *e = find_entry(name, name_hash(name));
+    return e != NULL && e->own && strcmp(e->icon.gen, gen) == 0;
 }

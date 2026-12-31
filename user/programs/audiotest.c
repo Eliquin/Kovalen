@@ -81,6 +81,39 @@ static void test_arguments(void)
     EXPECT(syscall3(SYS_AUDIO, AUDIO_FADE_OUT, 10, 1), -EINVAL);
 }
 
+/* audio_play_all against a device that stops taking samples (audit 14
+ * L20: it slept 20 ms at a time for ever). */
+static long stalled_play(const void *samples, size_t bytes)
+{
+    (void)samples;
+    (void)bytes;
+    return 0;
+}
+
+static int stalled_info(struct audio_info *info)
+{
+    memset(info, 0, sizeof *info);
+    info->queued_bytes = 19200;             /* 100 ms that never play */
+    return 0;
+}
+
+static long eager_play(const void *samples, size_t bytes)
+{
+    (void)samples;
+    return (long)bytes;
+}
+
+static void test_stalled_device(void)
+{
+    static const int16_t frames[64];
+    uint64_t start = uptime_ms();
+    EXPECT(audio_play_all_with(stalled_play, stalled_info, frames, sizeof frames, false),
+           -ETIMEDOUT);
+    uint64_t took = uptime_ms() - start;
+    EXPECT(took >= 1000 && took < 5000, 1);  /* the queue's 100 ms and a second */
+    EXPECT(audio_play_all_with(eager_play, stalled_info, frames, sizeof frames, false), 0);
+}
+
 static void test_without_device(void)
 {
     EXPECT(audio_set_volume(50), -ENODEV);
@@ -385,6 +418,7 @@ int main(int argc, char **argv)
             return own_volume(false, (unsigned)n);
     }
     test_arguments();
+    test_stalled_device();
     test_streams();
     struct audio_info info;
     int err = audio_info(&info);

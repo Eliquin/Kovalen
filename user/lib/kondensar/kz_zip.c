@@ -368,7 +368,10 @@ int kz_zip_read_index(struct kz_archive *a, struct kz_result *r)
         else if ((mode & 0170000) != 0 && (mode & 0170000) != 0100000)
             type = KZ_ENTRY_OTHER;
 
-        x->pub.name = name;
+        x->pub.name = name;             /* freed by kz_close, even on failure */
+        st = kz_archive_count_names(a, name, NULL, r);
+        if (st != KZ_OK)
+            break;
         x->pub.type = type;
         x->pub.size = type == KZ_ENTRY_FOLDER ? 0 : usize;
         x->pub.compressed = csize;

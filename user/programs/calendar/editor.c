@@ -142,9 +142,9 @@ static void save(void)
     int err = ed->existing ? cal_store_update(&app.store, &ed->event)
                            : cal_store_add(&app.store, &ed->event);
     if (err < 0) {
-        char text[96];
-        if (err == -ENOENT)
-            snprintf(text, sizeof text, "This event was deleted meanwhile (by another program).");
+        char text[160];
+        if (err == -ENOENT || err == -ENOSPC || err == -EFBIG || err == -EBUSY || err == -ENOMEM)
+            snprintf(text, sizeof text, "%s", cal_store_error_text(err));
         else
             snprintf(text, sizeof text, "Couldn't save: %s.", error_name(-err));
         set_problem(text);

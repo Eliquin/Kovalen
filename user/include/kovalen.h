@@ -1031,8 +1031,13 @@ static inline long audio_fade_out(unsigned ms)
 { return syscall3(SYS_AUDIO, AUDIO_FADE_OUT, ms, 0); }
 /* Queue all of `bytes`, sleeping while the buffer is full; then, if
  * `wait_until_played`, until the last sample has been played. 0 or an
- * error (util.c). */
+ * error (audio.c); -ETIMEDOUT when the device stops taking or playing
+ * samples (nothing taken for longer than the queue takes to play, and a
+ * second more). */
 int audio_play_all(const void *samples, size_t bytes, bool wait_until_played);
+/* The same with the two calls given (the tests pass a stalled device). */
+int audio_play_all_with(long (*play)(const void *, size_t), int (*info_of)(struct audio_info *),
+                        const void *samples, size_t bytes, bool wait_until_played);
 /* Write a pleasant two-note chime ("ding-dong", E5 then C5, like a door
  * bell) into `out`: up to `max_frames` stereo frames (AUDIO_CHIME_FRAMES
  * is all of it, one second). Returns the frames written (audio.c). */

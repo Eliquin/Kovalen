@@ -35,6 +35,10 @@
 #                                object is checked first: its .rodata must
 #                                be exactly the 8-byte cookie, or the link
 #                                is refused.
+#                                tools/kovalen_dotnet_gc.c goes in with it:
+#                                the GC's address range chosen for this
+#                                machine before the runtime starts (docs/
+#                                CSHARP.md section 4).
 #   libaotminipal.a              tools/kovalen_dotnet_random.c goes in
 #                                first, in place of the runtime's
 #                                random.c.o, which reads /dev/urandom
@@ -49,7 +53,8 @@
 # A link that did not pass both archives is refused, and the program it
 # made is checked afterwards: the cookie in writable data, its protect
 # calls sent to kovalen_cookie_protect, and our random bytes linked
-# (kovalen_random_fill there, minipal's own gone). If any of it is missing, the
+# (kovalen_random_fill there, minipal's own gone), the GC range's file
+# linked (kovalen_gc_range_read). If any of it is missing, the
 # program is deleted and the link fails.
 #
 # Everything else goes to kovalen-musl-gcc unchanged.
@@ -60,7 +65,7 @@ cookie_done=
 random_done=
 cleanup() {
     if [ -n "$work" ] && [ -d "$work" ]; then
-        rm -f "$work/startup.o" "$work/cookie.o" "$work/random.c.o" "$work/random.o"
+        rm -f "$work/startup.o" "$work/cookie.o" "$work/gc.o" "$work/random.c.o" "$work/random.o"
         rmdir "$work"
     fi
 }
@@ -124,6 +129,9 @@ cookie_objects() {
     esac
     "$here/kovalen-musl-gcc" -O2 -Wall -Wextra -Werror -c "$here/kovalen_dotnet_cookie.c" \
             -o "$work/cookie.o" || return 1
+    # The GC's range for this machine (tools/kovalen_dotnet_gc.c; audit 14).
+    "$here/kovalen-musl-gcc" -O2 -Wall -Wextra -Werror -c "$here/kovalen_dotnet_gc.c" \
+            -o "$work/gc.o" || return 1
 }
 
 # Our random bytes in place of minipal's random.c.o (see above).
@@ -188,7 +196,7 @@ while [ "$i" -lt "$n" ]; do
         if [ -z "$cookie_done" ]; then
             cookie_objects "$a" || exit 1
             cookie_done=1
-            set -- "$@" "$work/startup.o" "$work/cookie.o"
+            set -- "$@" "$work/startup.o" "$work/cookie.o" "$work/gc.o"
         fi ;;
     */libaotminipal.a)
         if [ -z "$random_done" ]; then
@@ -217,6 +225,7 @@ problem=
 echo "$symbols" | grep -qx 'T kovalen_cookie_protect' || problem="no kovalen_cookie_protect"
 echo "$symbols" | grep -qx '[Dd] __security_cookie' || problem="$problem; __security_cookie not in writable data"
 echo "$symbols" | grep -qx 'T kovalen_random_fill' || problem="$problem; our random bytes are not linked"
+echo "$symbols" | grep -qx 'T kovalen_gc_range_read' || problem="$problem; the GC range is not linked"
 echo "$symbols" | grep -q 'sMissingDevURandom' && problem="$problem; minipal's own random.c.o is linked"
 if [ -n "$problem" ]; then
     rm -f "$out"
