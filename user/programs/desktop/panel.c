@@ -1342,7 +1342,7 @@ static void wl_save_mode(bool icons_only)
     if (desktop.settings != NULL) {
         settings_set_string(desktop.settings, "layout", "window_list",
                             icons_only ? "icons" : "titles");
-        settings_save(desktop.settings);
+        desk_save_soon();               /* saving.c: off the screen's path */
     }
     popup_resize(wl_build());
 }

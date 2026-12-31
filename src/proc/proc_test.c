@@ -358,6 +358,14 @@ KTEST(config_tool_reads_and_changes_settings)
     KCHECK_EQ(RUN("config", "check"), 0);       /* the shipped defaults are clean */
 }
 
+/* Audit 15, r2 F9: the wm library refuses a window buffer whose shared
+ * memory is smaller than its sizes say (a flip window's must hold both
+ * frames) before mapping it - it used to map and draw past it. */
+KTEST(wm_library_refuses_a_window_buffer_smaller_than_its_sizes)
+{
+    KCHECK_EQ(RUN("wmtest", "buffer-size"), 0);
+}
+
 KTEST(graphics_library_and_display_calls_work)
 {
     static const char *const argv[] = { "gfxtest" };

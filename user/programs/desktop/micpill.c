@@ -222,7 +222,7 @@ uint64_t micpill_tick(void)
         next_poll = desktop.now + 3000;         /* after the drivers started */
     if (desktop.now < next_poll)
         return next_poll - desktop.now;
-    next_poll = desktop.now + POLL_MS;
+    next_poll = desk_beat_after(POLL_MS);   /* on the desktop's beat */
     refresh_one(&pills[0]);
     refresh_one(&pills[1]);
     return POLL_MS;

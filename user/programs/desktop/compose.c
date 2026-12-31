@@ -127,6 +127,15 @@ static bool rect_covers(struct gfx_rect outer, struct gfx_rect inner)
            inner.y + inner.h <= outer.y + outer.h;
 }
 
+/* Does w's contents hide everything of `r` beneath it? A bare window's
+ * contents don't: its rounded corners and the gap between its parts are
+ * see-through (audit 15, r4 X10 - taking them as opaque left stale or
+ * missing pixels there, and called a window under one hidden). */
+bool window_hides(const struct window *w, struct gfx_rect r)
+{
+    return !w->minimized && !w->bare && rect_covers(window_content(w), r);
+}
+
 bool window_visible(const struct window *w)
 {
     if (w == NULL || !w->used || w->minimized)
@@ -141,10 +150,38 @@ bool window_visible(const struct window *w)
             above = true;
             continue;
         }
-        if (above && !stack[i]->minimized && rect_covers(window_content(stack[i]), frame))
+        if (above && window_hides(stack[i], frame))
             return false;
     }
     return true;
+}
+
+/* WM_EV_PRESENTED to every window whose present is waiting for it. */
+static bool send_acks(void)
+{
+    bool sent = false;
+    for (int i = 0; i < stack_count; i++) {
+        struct window *w = stack[i];
+        if (!w->ack_due || w->client == NULL)
+            continue;
+        w->ack_due = false;
+        struct wm_ev_presented m = { { WM_EV_PRESENTED, w->id }, w->ack_serial, 0 };
+        client_send(w->client, &m, sizeof m, -1);
+        sent = true;
+    }
+    return sent;
+}
+
+/*
+ * A present that damaged nothing (its window minimized, covered or off
+ * the screen, or an older serial) has no frame coming to carry its
+ * acknowledgement: answer it now (audit 15, r4 X9). Waiting for some
+ * unrelated frame held the program up to the library's 1 s time-out.
+ * With a frame pending, that frame sends it (after the pixels are shown).
+ */
+bool compose_ack_idle(void)
+{
+    return !compose_pending() && send_acks();
 }
 
 /* ------------------------------------------------------------ the clock -- */
@@ -352,7 +389,7 @@ static void draw_snap_preview(struct gfx_surface *s)
  *
  * Painter's algorithm, minus the hidden part: a window's contents are
  * fully opaque (window_draw copies the program's pixels and fills any
- * remainder), so if the topmost window covering the clip rectangle
+ * remainder) - all but a bare window's (window_hides) - so if the topmost window covering the clip rectangle
  * covers it COMPLETELY with its contents, nothing below it can show
  * through. Start there - no wallpaper or lower windows.
  * The common case it saves: a program animating in a window on top of
@@ -364,8 +401,7 @@ static void draw_scene(struct gfx_surface *s)
     int first = 0;
     bool covered = false;
     for (int i = stack_count - 1; i >= 0 && !covered; i--) {
-        if (!stack[i]->minimized && !snip_hides(stack[i]) &&
-            rect_covers(window_content(stack[i]), clip)) {
+        if (!snip_hides(stack[i]) && window_hides(stack[i], clip)) {
             first = i;
             covered = true;
         }
@@ -482,14 +518,7 @@ void compose_frame(void)
 
     /* Now that it is on the screen, tell the programs whose frames were
      * presented that they may send the next one... */
-    for (int i = 0; i < stack_count; i++) {
-        struct window *w = stack[i];
-        if (!w->ack_due || w->client == NULL)
-            continue;
-        w->ack_due = false;
-        struct wm_ev_presented m = { { WM_EV_PRESENTED, w->id }, w->ack_serial, 0 };
-        client_send(w->client, &m, sizeof m, -1);
-    }
+    (void)send_acks();
     /* ...and answer the frame callbacks of the windows that can be seen.
      * The others keep theirs until they can. */
     /* The next slot after the moment it was shown - not after the slot it

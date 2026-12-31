@@ -224,6 +224,18 @@ confirmed by measuring on the Legion:
   while connected (its own safety interval, `POLL_IRQ_SAFETY_MS`; K399's
   power save work is where that changes).
 
+- **The desktop's polls share one beat** (audit 15, r4 X8;
+  `user/programs/desktop/main.c`, THE BEAT). Finished programs, the
+  agents', microphone and camera lists, the settings file, the battery,
+  the network status, the volume, the Desktop folder and transferk's watch
+  each counted their own "1 s (or 2 s) from now", out of step, so an idle
+  desktop woke several times a second. They now run on one beat of 1 s of
+  uptime (`desk_beat_after`), a wait of a second or more ends on it, and
+  compose.c draws nothing when nothing changes: the idle desktop wakes
+  about once a second (KTEST `desktop_left_alone_wakes_at_most_once_a_second`
+  counts it with this kit's counters over 10 s on QEMU: 24 wake-ups before, 10 after). What could
+  be events instead of polls is K1362.
+
 ## Where to see it
 
 - **System Monitor → Power** (Ctrl+4). Its cards:

@@ -244,7 +244,7 @@ static void history_add(const char *command)
            keep > 1)
         keep--;
     if (err == 0)
-        settings_save(desktop.settings);    /* a failure: only not kept */
+        desk_save_soon();                   /* saving.c: off the screen's path */
 }
 
 /* ------------------------------------------------------ Run suggestions -- */

@@ -218,7 +218,8 @@ KTEST(desktop_copies_run_four_at_once_and_the_rest_wait)
  * K193: a program's window that closes and opens again (Search out of
  * the tray) comes back where it was - `desktop --selftest windows`: by
  * title, at the size asked, fitted into a smaller screen, maximized ones
- * maximized, the oldest of a program's kept places replaced.
+ * maximized, the oldest of a program's kept places replaced. And (audit
+ * 15, r4 X10) a bare window never counts as hiding the one under it.
  */
 KTEST(desktop_brings_a_window_back_where_it_closed)
 {
@@ -226,6 +227,37 @@ KTEST(desktop_brings_a_window_back_where_it_closed)
     struct process *p = NULL;
     KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
     KCHECK_EQ(finish(p, 60000), 0);
+}
+
+/*
+ * Audit 15, r2 F4: the wallpaper is decoded by a worker thread -
+ * `desktop --selftest wallpaper`: asking for it returns at once while the
+ * worker is held (a slow file), the gradient shows until the picture is
+ * ready, a second request cancels the first and wins, a missing or
+ * damaged file leaves the gradient, stopping joins a held worker.
+ */
+KTEST(desktop_decodes_the_wallpaper_off_its_main_thread)
+{
+    const char *argv[] = { "desktop", "--selftest", "wallpaper" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+}
+
+/*
+ * Audit 15, r4 X5: the desktop's choices are saved after a burst, with a
+ * short lock wait - `desktop --selftest saving`: 30 key repeats are one
+ * save, a steady stream is still saved, a lock held by someone else costs
+ * the main loop a short wait (not 3 s) and the change is kept and saved
+ * once the lock is free.
+ */
+KTEST(desktop_saves_its_choices_after_a_burst_without_waiting_on_a_lock)
+{
+    const char *argv[] = { "desktop", "--selftest", "saving" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+    KCHECK(!folder_has_prefix("/tmp", "desktop-saving-"));
 }
 
 /* ------------------------------------------------- the pointer and keys -- */

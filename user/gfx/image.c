@@ -57,10 +57,24 @@ bool dec_size_ok(const struct gfx_decode_options *o, int64_t w, int64_t h)
     return w > 0 && h > 0 && w <= side && h <= side && w * h <= pixels;
 }
 
+bool dec_memory_ok(const struct gfx_decode_options *o, uint64_t bytes)
+{
+    uint64_t limit = o != NULL && o->max_memory ? o->max_memory : GFX_IMAGE_MAX_MEMORY;
+    return bytes <= limit;
+}
+
 int dec_output(const struct gfx_decode_options *o, int32_t w, int32_t h,
                struct gfx_surface *out)
 {
     memset(out, 0, sizeof *out);
+    /* A surface has its own limit on a side (gfx/surface.c); options may
+     * allow a bigger picture than any surface can hold. Refused here,
+     * before allocating: a surface that failed to be made would leave
+     * the decoder writing through a null pointer. */
+    struct gfx_surface probe;
+    static uint32_t one;
+    if (!gfx_surface_init(&probe, &one, w, h, w))
+        return GFX_IMAGE_TOO_LARGE;
     size_t bytes = (size_t)w * (size_t)h * 4;
     if (fail_now())
         return GFX_IMAGE_NO_MEMORY;
@@ -69,7 +83,13 @@ int dec_output(const struct gfx_decode_options *o, int32_t w, int32_t h,
                        : gfx_pixels_alloc(bytes);
     if (pixels == NULL)
         return GFX_IMAGE_NO_MEMORY;
-    gfx_surface_init(out, pixels, w, h, w);
+    if (!gfx_surface_init(out, pixels, w, h, w)) {
+        /* (Can't happen after the probe above; never leave it half made.) */
+        if (o == NULL || o->alloc_pixels == NULL)
+            gfx_pixels_free(pixels);
+        memset(out, 0, sizeof *out);
+        return GFX_IMAGE_TOO_LARGE;
+    }
     return GFX_IMAGE_OK;
 }
 
@@ -173,7 +193,10 @@ int dec_bmp_decode(const uint8_t *d, size_t n, const struct gfx_decode_options *
     int r = dec_bmp_info(d, n, info);
     if (r < 0)
         return r;
-    if (!dec_size_ok(o, info->width, info->height))
+    /* A BMP is decoded straight into the output: its pixels are all the
+     * memory it takes. */
+    if (!dec_size_ok(o, info->width, info->height) ||
+        !dec_memory_ok(o, (uint64_t)info->width * (uint64_t)info->height * 4))
         return GFX_IMAGE_TOO_LARGE;
     r = dec_output(o, info->width, info->height, out);
     if (r < 0)
@@ -357,6 +380,13 @@ void gfx_image_orient(struct gfx_surface *dst, const struct gfx_surface *src,
 int gfx_image_thumbnail(const void *data, size_t size, int32_t max_w, int32_t max_h,
                         struct gfx_surface *out, struct gfx_image_info *info)
 {
+    return gfx_image_thumbnail_with(data, size, max_w, max_h, NULL, out, info);
+}
+
+int gfx_image_thumbnail_with(const void *data, size_t size, int32_t max_w, int32_t max_h,
+                             const struct gfx_decode_options *options,
+                             struct gfx_surface *out, struct gfx_image_info *info)
+{
     struct gfx_image_info local;
     if (info == NULL)
         info = &local;
@@ -381,6 +411,15 @@ int gfx_image_thumbnail(const void *data, size_t size, int32_t max_w, int32_t ma
     if (th < 1) th = 1;
     struct gfx_decode_options o;
     memset(&o, 0, sizeof o);
+    if (options != NULL) {
+        o.max_side = options->max_side;
+        o.max_pixels = options->max_pixels;
+        o.strict = options->strict;
+        o.progress = options->progress;
+        o.progress_context = options->progress_context;
+    }
+    uint64_t budget = options != NULL && options->max_memory ? options->max_memory
+                                                            : GFX_THUMBNAIL_MAX_MEMORY;
     if (info->format == GFX_FORMAT_JPEG) {
         /* The smallest decode that is still at least as big as the
          * thumbnail - a huge JPEG may be decoded this way even if its
@@ -391,6 +430,15 @@ int gfx_image_thumbnail(const void *data, size_t size, int32_t max_w, int32_t ma
     } else if (r == GFX_IMAGE_TOO_LARGE) {
         return r;
     }
+    /* The budget is for everything: the decode gets what is left after
+     * the thumbnail's own pixels and the shrinking's row of sums (one
+     * per decoded column). */
+    uint64_t dw = (uint64_t)(w + (1 << o.scale_shift) - 1) >> o.scale_shift;
+    uint64_t dh = (uint64_t)(h + (1 << o.scale_shift) - 1) >> o.scale_shift;
+    uint64_t reserve = (uint64_t)tw * (uint64_t)th * 4 + ((dw > dh ? dw : dh) + 1) * 16;
+    if (reserve >= budget)
+        return GFX_IMAGE_TOO_LARGE;
+    o.max_memory = budget - reserve;
     struct gfx_surface full;
     struct gfx_image_info decoded;
     r = gfx_image_decode(data, size, &o, &full, &decoded);

@@ -240,21 +240,45 @@ static void push_gone(void)
     push_event(&e);
 }
 
+/* Does shared memory `handle` hold at least `need` bytes? 0, -EMSGSIZE,
+ * or shm_size's error (not shared memory). */
+static int shm_holds(int handle, uint64_t need)
+{
+    long have = shm_size(handle);
+    if (have < 0)
+        return (int)have;
+    return (uint64_t)have >= need ? 0 : -EMSGSIZE;
+}
+
+int wm_buffer_fits(int handle, int32_t width, int32_t height, uint32_t stride, uint32_t frames)
+{
+    if (width < 1 || height < 1 || width > WM_WINDOW_MAX_SIDE || height > WM_WINDOW_MAX_SIDE ||
+        stride < (uint32_t)width || stride > WM_WINDOW_MAX_SIDE || frames < 1 || frames > 2)
+        return -EINVAL;
+    return shm_holds(handle, (uint64_t)stride * (uint64_t)height * 4u * frames);
+}
+
 /* Map a window buffer the desktop sent us (and close the handle: the
- * mapping keeps the memory alive). NULL if it is unusable. */
+ * mapping keeps the memory alive). NULL if it is unusable. `frames`: 2
+ * for a flip window (both frames in the one buffer). The shared memory
+ * must really hold what the sizes say: the desktop is trusted (its pid is
+ * pinned), but a wrong size from it would have us draw past the mapping
+ * (audit 15, r2 F9; WM_EV_SNIP has always checked so). */
 static void *map_buffer(int handle, int32_t width, int32_t height, uint32_t stride,
-                        struct gfx_surface *out)
+                        uint32_t frames, struct gfx_surface *out)
 {
     if (handle < 0)
         return NULL;
+    if (wm_buffer_fits(handle, width, height, stride, frames) != 0) {
+        handle_close(handle);
+        return NULL;
+    }
     int err;
     void *address = shm_map(handle, MAP_READ | MAP_WRITE, &err);
     handle_close(handle);
     if (address == NULL)
         return NULL;
-    if (width < 1 || height < 1 || width > WM_WINDOW_MAX_SIDE || height > WM_WINDOW_MAX_SIDE ||
-        stride < (uint32_t)width || stride > WM_WINDOW_MAX_SIDE ||
-        !gfx_surface_init(out, (uint32_t *)address, width, height, (int32_t)stride)) {
+    if (!gfx_surface_init(out, (uint32_t *)address, width, height, (int32_t)stride)) {
         memory_unmap(address);
         return NULL;
     }
@@ -532,7 +556,7 @@ static void handle_resize(const struct wm_ev_resize *m, int handle)
         return;
     }
     struct gfx_surface surface;
-    void *buffer = map_buffer(handle, m->width, m->height, m->stride, &surface);
+    void *buffer = map_buffer(handle, m->width, m->height, m->stride, w->flip ? 2 : 1, &surface);
     if (buffer == NULL)
         return;                 /* keep drawing in the old one; the desktop shows it */
     memory_unmap(w->buffer);
@@ -595,6 +619,11 @@ static bool drag_keep(uint32_t id, int handle, uint32_t bytes, uint32_t count)
         count == 0 || count > WM_DRAG_SHARED_PATHS_MAX) {
         handle_close(handle);
         return drag_find(id) != NULL;
+    }
+    /* The memory must hold the `bytes` we are told to copy from it. */
+    if (shm_holds(handle, bytes) != 0) {
+        handle_close(handle);
+        return false;
     }
     int err;
     const void *shared = shm_map(handle, MAP_READ, &err);
@@ -1297,7 +1326,8 @@ static int create_on_desktop(struct wm_window *w, const char *title, int32_t wid
             ((const struct wm_ev_created *)data)->request == c.request) {
             const struct wm_ev_created *m = (const struct wm_ev_created *)data;
             struct gfx_surface shared;
-            w->buffer = map_buffer(info.handle, m->width, m->height, m->stride, &shared);
+            w->buffer = map_buffer(info.handle, m->width, m->height, m->stride,
+                                   (flags & WM_FLAG_FLIP) ? 2 : 1, &shared);
             if (w->buffer != NULL) {
                 w->private_copy = false;
                 w->flip = (flags & WM_FLAG_FLIP) != 0;

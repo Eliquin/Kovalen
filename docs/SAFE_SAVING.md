@@ -201,6 +201,7 @@ Every program that saves a file now goes through this path:
 | Paint (`paint/fileio.c`) | `file_save_*` |
 | The Recorder's takes (`recorder/model.c`, K665) | streamed into `file_save_begin`'s temporary file; sizes written and synced every 10 s; Stop: cut to whole frames, final sizes, sync, rename (a failure keeps the file); the next start finishes a crash's leftover (dead PID, the Recorder's own header) under its name |
 | Photos, the turned picture (`imgview/actions.c`) | writes `PATH.photos~`, syncs it, `file_replace` |
+| gfx's `gfx_image_save` (`gfx/system.c`: the BMPs of Paint's quick saves, Photos' "Set as wallpaper", Snip, the tests) | `file_save_atomic` (audit 15, r2 F5: it used to truncate and write in place, so a cut or a full disk left an empty or short picture, the wallpaper's included); KTEST `graphics_library_and_display_calls_work` fails a save's sync and finds the old picture whole |
 | Music's library cache (`music/library.c`) | `file_save_atomic` |
 | Music's playlists and saved queue (`music/playlist.c`) | `file_save_atomic` |
 | Search's index (`search/persist.c`) | `file_save_*` (the new file 0600) |

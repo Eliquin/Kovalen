@@ -396,6 +396,44 @@ struct window *window_find(uint32_t id);
 void window_place_keep(struct client *c, const struct window *w, uint64_t now);
 bool window_place_recall(const struct client *c, const char *title, struct gfx_rect work,
                          struct gfx_rect *frame, bool *maximized);
+/* The wallpaper (wallpaper.c): decoded by a worker thread, never on the
+ * main loop. show: the gradient now, the picture when ready; tick: take a
+ * finished one (ms until the next look, UINT64_MAX when idle); wait: up to
+ * ms for it (start-up); stop: cancel and join (shut-down). */
+void     wallpaper_show(const char *file, const char *fit);
+uint64_t wallpaper_tick(void);
+bool     wallpaper_busy(void);
+void     wallpaper_wait(uint64_t ms);
+void     wallpaper_stop(void);
+/* `desktop --selftest wallpaper`. */
+int      wallpaper_selftest(void);
+
+/*
+ * THE BEAT (audit 15, r4 X8): the desktop's polls (finished programs,
+ * the agents', microphone and camera lists, the settings file, the
+ * battery, the network, the volume, the Desktop folder) run on one shared
+ * beat of DESK_BEAT_MS of uptime, so an idle desktop wakes once a beat,
+ * not once per poll on clocks of their own. desk_beat_after(period): the
+ * first beat at least period - DESK_BEAT_EARLY_MS from now (absolute,
+ * desktop.now's clock): a poll asked again every `period` stays on it.
+ */
+#define DESK_BEAT_MS        1000
+#define DESK_BEAT_EARLY_MS  150
+uint64_t desk_beat_after(uint64_t period);
+/* ms from now until desk_beat_after(period). */
+uint64_t desk_beat_wait(uint64_t period);
+
+/* The desktop's own choices saved off the screen's path (saving.c): a
+ * short lock wait on its settings objects; save_soon saves after a burst
+ * of changes (tick: ms until then, UINT64_MAX when nothing waits), a
+ * failure kept and tried again; flush at shut-down. */
+void     desk_settings_init(void);
+void     desk_save_soon(void);
+uint64_t desk_save_tick(void);
+void     desk_save_flush(void);
+/* `desktop --selftest saving`. */
+int      saving_selftest(void);
+
 /* `desktop --selftest windows`: the places kept and given back. */
 int  windows_selftest(void);
 /* A new window (not yet shown): contents width x height. NULL if full. */
@@ -704,6 +742,8 @@ size_t sequence_count(struct settings *s);
  * where transferk runs one job at a time anyway - so the queue here says
  * what really happens, and its boxes don't all claim to be copying. */
 #define JOBS_AT_ONCE 1
+/* Deletes (Trash jobs) at once, beside the copies (audit 15, r3 F12). */
+#define TRASH_JOBS_AT_ONCE 2
 struct desk_job {
     struct desk_job  *next;
     uint32_t          id;
@@ -887,7 +927,13 @@ void damage_all(void);
  * this slot has had none). compose_frame(): repaint, present, answer
  * presents and frame callbacks.
  */
+/* Do w's contents hide all of r beneath them (not minimized, not bare:
+ * a bare window's corners are see-through)? */
+bool     window_hides(const struct window *w, struct gfx_rect r);
 bool     compose_pending(void);
+/* Presents that damaged nothing, answered at once (no frame will carry
+ * their WM_EV_PRESENTED); true if any was sent. */
+bool     compose_ack_idle(void);
 uint64_t compose_due(uint64_t now_ns);
 void     compose_frame(void);
 /* Read the refresh rate and start the clock (start-up). */
@@ -1501,6 +1547,10 @@ bool portal_root_is(int64_t pid);
 void portal_root_guard(void);
 /* Portals that ended (every REAP_MS). */
 void portal_reap(void);
+/* A root dialog's finish the portal couldn't take yet (its queue full):
+ * retried from the main loop, never slept on. Returns ms until the next
+ * try (UINT64_MAX: none queued). */
+uint64_t portal_tick(void);
 /* Agents' questions to the person (TK5b): show new ones, close ended
  * ones; every REAP_MS. */
 void portal_agents(void);

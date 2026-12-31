@@ -567,4 +567,11 @@ int wm_portal_saved(uint32_t ticket, int status);
 /* The root dialog's answer: a status only (0, -ECANCELED, -EIO, ...). */
 int wm_portal_root_answer(uint32_t ticket, int status);
 
+/* Does shared memory `handle` hold a window buffer of these sizes
+ * (frames: 1, or 2 for a flip window)? 0, -EINVAL (sizes out of range),
+ * -EMSGSIZE (the memory is smaller) or shm_size's error. The library
+ * checks every buffer the desktop sends with this before mapping it;
+ * public for its test (wmtest buffer-size). */
+int wm_buffer_fits(int handle, int32_t width, int32_t height, uint32_t stride, uint32_t frames);
+
 #endif
