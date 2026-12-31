@@ -881,8 +881,9 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         e.media.position_ms = t->what == WM_MEDIA_EV_SEEK ? t->position_ms : 0;
         e.media.error = refused ? t->error : 0;
         e.media.rule = refused && t->rule <= WM_MEDIA_RULE_LAST ? t->rule : 0;
-        if (refused && (t->rule == WM_MEDIA_RULE_LIMIT || t->rule == WM_MEDIA_RULE_UNNAMED)) {
-            wm.media = false;           /* no session was made */
+        if (refused && (t->rule == WM_MEDIA_RULE_LIMIT || t->rule == WM_MEDIA_RULE_UNNAMED ||
+                        t->rule == WM_MEDIA_RULE_SWITCHED_OFF || t->rule == WM_MEDIA_RULE_RATE)) {
+            wm.media = false;           /* no session was made (or it was ended) */
             memset(&wm.media_sent, 0, sizeof wm.media_sent);
         }
         push_event(&e);
@@ -1852,11 +1853,13 @@ int wm_media_clear(void)
     struct wm_media_clear m;
     memset(&m, 0, sizeof m);
     m.header.type = WM_MEDIA_CLEAR;
-    int err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    int err = wm.gone ? 0 : port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err < 0)
+        return err;                     /* the session stands: call again (-EAGAIN: busy) */
     wm.media = false;
     memset(&wm.media_sent, 0, sizeof wm.media_sent);
     disconnect_if_unused();
-    return err;
+    return 0;
 }
 
 int wm_tray_remove(uint32_t id)

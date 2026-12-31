@@ -575,8 +575,17 @@ void update_tray(void)
 
 static void media_end(void)
 {
-    if (app.media_on && !app.scene)
-        (void)wm_media_clear();
+    if (app.media_on) {
+        int err = app.scene ? app.media_scene_err : wm_media_clear();
+        if (err < 0) {
+            /* the desktop didn't take it (busy): the session still
+             * stands there, so it is ended again at the housekeeping,
+             * never forgotten here while the island shows it playing */
+            app.media_retry = true;
+            return;
+        }
+    }
+    app.media_retry = false;
     app.media_on = false;
     app.media_track = app.media_art_track = 0;
     app.media_art_none = false;
@@ -607,6 +616,10 @@ static void media_art(const struct song *s)
 
 void update_media(void)
 {
+    if (app.media_retry)
+        return;                         /* only at the housekeeping (main.c): a
+                                           refusal answered at once would be a
+                                           loop with the desktop */
     const struct song *s = app.player.state != PLAYER_STOPPED ? current_song() : NULL;
     if (s == NULL) {
         media_end();
@@ -649,9 +662,15 @@ void update_media(void)
     else {
         struct wm_media_set check;
         err = wm_media_build(&m, &check, NULL);  /* (the scene: checked as sent) */
+        if (err == 0)
+            err = app.media_scene_err;
     }
-    if (err < 0)
-        return;                         /* tried again at the next update */
+    if (err < 0) {
+        if (err == -EAGAIN)
+            app.media_retry = true;     /* the desktop busy: at the housekeeping */
+        return;                         /* else tried again at the next update */
+    }
+    app.media_retry = false;
     if (app.media_track != s->id) {
         app.media_art_track = 0;        /* a new song: its own cover */
         app.media_art_none = false;
@@ -694,8 +713,15 @@ void media_control(const struct kui_msg *m)
         cmd_play_pause();
         break;
     case WM_MEDIA_EV_REFUSED:
-        /* the session is not told again until the song, the state or the
-         * place changes (update_media's own test) */
+        /* too many new sessions too fast (the desktop's limit, e.g. songs
+         * stopped and started quickly): there is none, told again at the
+         * housekeeping. Otherwise the session is not told again until
+         * the song, the state or the place changes (update_media's own
+         * test) */
+        if (e->rule == WM_MEDIA_RULE_RATE) {
+            app.media_on = false;
+            app.media_retry = true;
+        }
         printf("music: the desktop refused what is playing: %s (%s)\n",
                wm_media_rule_text(e->rule), error_name(-e->error));
         return;

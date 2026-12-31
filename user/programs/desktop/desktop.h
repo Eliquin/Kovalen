@@ -256,6 +256,16 @@ struct client {
     uint64_t islands_window_at;
     uint32_t islands_new;
     uint64_t islands_quiet_until;
+    /* Its media session's lasting state (media.c, protocol.h MEDIA
+     * SESSIONS): kept with the program, not its session, so a CLEAR and a
+     * new SET start nothing afresh - the last time a SET was drawn (the
+     * 4 a second), the person's X and the track it was pressed on, and
+     * the new sessions and takings of the island in the current window. */
+    uint64_t media_applied_at;
+    bool     media_x_hidden;
+    uint32_t media_x_track;
+    uint64_t media_window_at;
+    uint32_t media_new;
     /* The generation each id's last island ended with (bit i of
      * islands_ended: id i has one): a SET still carrying it crossed the
      * end on its way and is dropped (protocol.h GENERATIONS). */
@@ -1255,6 +1265,9 @@ int  notify_subject_app(const char *subject);
 void notify_subject_words(const char *subject, char *out, size_t size);
 bool notify_open_program(const char *subject, int64_t pid);
 const char *notify_agent_name(uint32_t id, char *out);   /* AGENT_NAME_MAX bytes */
+/* The person's per-app notification switch for this subject (true: on, or
+ * no switches file); looked at afresh. */
+bool notify_subject_allowed(const char *subject);
 
 /* Media sessions and the media island (media.c; K1310 step 3,
  * wm/protocol.h "MEDIA SESSIONS"). A program's SET / CLEAR / ART (main.c;
@@ -1288,8 +1301,9 @@ void     media_scene_message(struct client *c, const char *subject, const char *
 void     media_scene_events(void (*hook)(struct client *c, const struct wm_ev_media *e));
 void     media_scene_reset(void);
 struct gfx_rect media_scene_part(int which);
-/* mediascene.c: the media island's pictures and behaviour (islands_scene). */
-int      media_scene(struct gfx_surface *screen);
+/* mediascene.c: the media island's pictures and behaviour (islands_scene;
+ * its per-app switches in `folder`). */
+int      media_scene(struct gfx_surface *screen, const char *folder);
 /* The record (for the self-test) and its save now. */
 struct notify_record;
 const struct notify_record *notify_record_now(uint64_t *unnamed);

@@ -15,6 +15,7 @@
  *     shell-media-paused   compact and paused (the play mark)
  *     shell-media-long     a title longer than the island (cut with "…")
  *     shell-media-noart    no cover: the session's icon in its place
+ *     shell-media-agent    an agent's program: its sender and "Agent Scout"
  *     shell-media-stack    with the privacy island and two notifications:
  *                       three up, the media island second, one waiting
  *   WHAT IT DOES (checked by notify_islands_describe and the events)
@@ -31,10 +32,19 @@
  *     a stop; the one that last started playing is shown; "Show what is
  *     playing" off hides it, Do Not Disturb doesn't; a double-click opens
  *     the sender's window; the program gone, its island goes.
+ *   THE LIMITS (review 3, K1377; limits()) the rate across a CLEAR, a
+ *     CLEAR/SET loop and starts counted against the program's budget
+ *     (neither the island nor the keys taken past it), the X kept with
+ *     the program, an agent's session named and never over the person's
+ *     nor given the keys, the per-app switch, no redraw for a session not
+ *     shown, covers in too much memory, in a port, in memory without READ,
+ *     the covers' rate and a waiting one closed with its program, a press
+ *     across a new track, a double-click across two sessions, full screen.
  */
 #include "desktop.h"
 #include "golden.h"
 #include "islands.h"
+#include "notify_rules.h"
 
 #define MCHECK(condition, ...) do {                                             \
         if (!(condition)) {                                                     \
@@ -167,6 +177,8 @@ static uint32_t heard_seek(struct client *c)
 
 static struct client music = { .used = true, .pid = 401, .program = "bin:music" };
 static struct client other = { .used = true, .pid = 402, .program = "bin:player" };
+static struct client radio = { .used = true, .pid = 404, .program = "path:/tmp/radio" };
+static struct client helper = { .used = true, .pid = 405, .program = "bin:helper" };
 
 #define ALL_CONTROLS (WM_MEDIA_CAN_PREVIOUS | WM_MEDIA_CAN_PLAY_PAUSE | WM_MEDIA_CAN_NEXT | \
                       WM_MEDIA_CAN_SEEK)
@@ -202,17 +214,17 @@ static void play(struct client *c, uint8_t state, uint32_t track, uint32_t posit
 }
 
 /* A cover (a made-up one: a dusk gradient with a sun) for `track`. */
-static void send_art(struct client *c, uint32_t track, int32_t side)
+static int send_art(struct client *c, uint32_t track, int32_t side)
 {
     size_t bytes = (size_t)side * (size_t)side * sizeof(uint32_t);
     int handle = shm_create(bytes);
     if (handle < 0)
-        return;
+        return handle;
     int err;
     uint32_t *p = shm_map(handle, MAP_READ | MAP_WRITE, &err);
     if (p == NULL) {
         handle_close(handle);
-        return;
+        return err;
     }
     for (int32_t y = 0; y < side; y++)
         for (int32_t x = 0; x < side; x++) {
@@ -231,11 +243,27 @@ static void send_art(struct client *c, uint32_t track, int32_t side)
                               .width = (uint16_t)side, .height = (uint16_t)side,
                               .stride = (uint32_t)side };
     media_scene_message(c, c->program, NULL, &a, sizeof a, handle);
+    return handle;
+}
+
+/* A program's lasting media state (its X, its rate, its budget of new
+ * sessions) forgotten: each part of the scene stands alone. */
+static void forget(struct client *c)
+{
+    c->media_applied_at = 0;
+    c->media_x_hidden = false;
+    c->media_x_track = 0;
+    c->media_window_at = 0;
+    c->media_new = 0;
 }
 
 static void fresh(void)
 {
     media_scene_reset();
+    forget(&music);
+    forget(&other);
+    forget(&radio);
+    forget(&helper);
     heard_count = 0;
     pointer(-100, -100, 0, 0);
     pass(10);
@@ -267,10 +295,10 @@ static int pictures(struct gfx_surface *screen)
                                             "shell-media-contrast" };
     static const char *const opened[3] = { "shell-media-open", "shell-media-open-light",
                                            "shell-media-open-contrast" };
-    static const uint64_t compact_hash[3] = { 0x2931e35d7f8d6210ull, 0xddd85c1667d7f705ull,
-                                              0x00c3fdc767f79af2ull };
-    static const uint64_t open_hash[3] = { 0x341e6b8af0c0dfe6ull, 0xc96f247dee6d9bdbull,
-                                           0x76ff61bd450ceec8ull };
+    static const uint64_t compact_hash[3] = { 0xdc7c9a07dc1622f4ull, 0x7f1bfc0491bea328ull,
+                                              0x7634fd5d820c5b72ull };
+    static const uint64_t open_hash[3] = { 0x71aef5d3ceb87adeull, 0xe3275de7dca251b3ull,
+                                           0x2270a5e22a5eba20ull };
     for (int theme = 0; theme <= 2; theme++) {
         desktop.choices.dark = theme != 1;
         desktop.choices.high_contrast = theme == 2;
@@ -288,7 +316,7 @@ static int pictures(struct gfx_surface *screen)
     play(&music, WM_MEDIA_PAUSED, 7, 83000, 214000, "Northern Lights", "The Quiet Hours");
     send_art(&music, 7, 128);
     pass(300);
-    failures += shot(screen, "shell-media-paused", 0x38045edc1bc2021dull);
+    failures += shot(screen, "shell-media-paused", 0x590a50511418a46dull);
 
     fresh();
     play(&music, WM_MEDIA_PLAYING, 8, 0, 3723000,
@@ -296,12 +324,19 @@ static int pictures(struct gfx_surface *screen)
          "An Artist With A Long Name Too");
     send_art(&music, 8, 128);
     pass(300);
-    failures += shot(screen, "shell-media-long", 0x07553c9cb9dfbcd1ull);
+    failures += shot(screen, "shell-media-long", 0xb2b77fca65837030ull);
 
     fresh();
     play(&music, WM_MEDIA_PLAYING, 9, 7000, 0, "Field Recording", "");
     pass(300);
-    failures += shot(screen, "shell-media-noart", 0x52f45be8ae24edadull);
+    failures += shot(screen, "shell-media-noart", 0xa80865922b1c8ddeull);
+
+    /* an agent's program: compact, it says whose and "Agent" */
+    fresh();
+    struct wm_media_set by_agent = fill(WM_MEDIA_PLAYING, 4, 1000, 60000, "Summary read aloud", "");
+    media_scene_message(&helper, helper.program, "Scout", &by_agent, sizeof by_agent, -1);
+    pass(300);
+    failures += shot(screen, "shell-media-agent", 0xcba29b78aebf88fcull);
 
     /* with the privacy island and notifications: three up in all */
     playing();
@@ -317,7 +352,7 @@ static int pictures(struct gfx_surface *screen)
            line_with("island slot=3 ", "")[0] != '\0' && line_with("island slot=4 ", "")[0] == 0 &&
            line_with("waiting", "")[0] != '\0',
            "privacy, media and one notification: %s", said);
-    failures += shot(screen, "shell-media-stack", 0x39eab520d732382eull);
+    failures += shot(screen, "shell-media-stack", 0xfd85a05e1189f4c2ull);
     micpill_scene(NULL, 0, NULL, 0);
     notify_scene_reset();
     return failures;
@@ -514,7 +549,6 @@ static int behaviour(void)
      * app: the presses on the other places are the body's, and a
      * double-click there opens nothing) */
     fresh();
-    static struct client radio = { .used = true, .pid = 404, .program = "path:/tmp/radio" };
     struct wm_media_set only = fill(WM_MEDIA_PLAYING, 5, 0, 60000, "Radio", "Live");
     only.controls = WM_MEDIA_CAN_PLAY_PAUSE;
     send_set(&radio, &only, sizeof only);
@@ -555,10 +589,27 @@ static int behaviour(void)
     MCHECK(!media_shown(), "back at a pause: %s", said);
     play(&music, WM_MEDIA_PLAYING, 8, 1000, 200000, "Second Song", "The Quiet Hours");
     pass(300);
-    MCHECK(media_shown(), "not back when it plays again: %s", said);
-    /* the keys still reach a closed island's session */
+    MCHECK(!media_shown(), "back when the program played again by itself: %s", said);
+    /* the person's own play (the key) brings it back */
+    play(&music, WM_MEDIA_PAUSED, 8, 1000, 200000, "Second Song", "The Quiet Hours");
+    pass(300);
+    heard_count = 0;
+    key(KEY_MEDIA_PLAY_PAUSE, KEY_ACTION_PRESS);
+    MCHECK(heard_one(&music, WM_MEDIA_EV_PLAY_PAUSE, WM_MEDIA_FROM_KEY, -1), "play key, closed");
+    play(&music, WM_MEDIA_PLAYING, 8, 1000, 200000, "Second Song", "The Quiet Hours");
+    pass(300);
+    MCHECK(media_shown(), "not back after the person's play: %s", said);
+    /* the X is the program's: a CLEAR and a new SET don't undo it */
     click_rect(media_scene_part(1));
     pass(10);
+    struct wm_media_clear clear = { .header = { WM_MEDIA_CLEAR, 0 } };
+    media_scene_message(&music, music.program, NULL, &clear, sizeof clear, -1);
+    pass(300);
+    play(&music, WM_MEDIA_PLAYING, 8, 2000, 200000, "Second Song", "The Quiet Hours");
+    pass(300);
+    MCHECK(!media_shown() && strstr(line_with("media ", ""), "hidden=closed") != NULL,
+           "a CLEAR and a SET undid the X: %s", said);
+    /* the keys still reach a closed island's session */
     heard_count = 0;
     key(KEY_MEDIA_NEXT, KEY_ACTION_PRESS);
     MCHECK(heard_one(&music, WM_MEDIA_EV_NEXT, WM_MEDIA_FROM_KEY, -1), "next key, closed");
@@ -680,17 +731,320 @@ static int behaviour(void)
     return failures;
 }
 
-int media_scene(struct gfx_surface *screen)
+
+/* ------------------------------------------------------ the limits (review 3) -- */
+
+static void island_hook(const struct wm_ev_island *e)
+{
+    (void)e;                            /* (the media scene sends none) */
+}
+
+static void clear(struct client *c)
+{
+    struct wm_media_clear m = { .header = { WM_MEDIA_CLEAR, 0 } };
+    media_scene_message(c, c->program, NULL, &m, sizeof m, -1);
+}
+
+static int limits(struct gfx_surface *screen, struct settings *switches)
 {
     int failures = 0;
+
+    /* M1: the rate is the program's - a CLEAR and a SET at once wait for
+     * the 250 ms like any SET */
+    fresh();
+    play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "First", "");
+    pass(10);
+    clear(&music);
+    play(&music, WM_MEDIA_PLAYING, 2, 0, 200000, "Again", "");
+    MCHECK(!media_shown(), "a CLEAR and a SET drawn within 250 ms: %s", said);
+    pass(300);
+    MCHECK(strstr(line_with("island slot=", "kind=media"), "title=\"Again\"") != NULL,
+           "the SET after a CLEAR never drawn: %s", said);
+
+    /* M1: a program's new sessions are counted: CLEAR and SET in a loop
+     * neither takes the island from another program's playing session
+     * past WM_MEDIA_NEW_MAX nor gets its keys */
+    fresh();
+    play(&other, WM_MEDIA_PLAYING, 1, 0, 200000, "From Player", "");
+    pass(300);
+    for (int k = 0; k < 2 * WM_MEDIA_NEW_MAX; k++) {
+        clear(&music);
+        play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "Grabber", "");
+        pass(300);
+    }
+    MCHECK(heard_one(&music, WM_MEDIA_EV_REFUSED, -1, WM_MEDIA_RULE_RATE),
+           "no new session refused for its rate");
+    MCHECK(strstr(line_with("island slot=", "kind=media"), "title=\"From Player\"") != NULL,
+           "a CLEAR/SET loop took the island: %s", said);
+    heard_count = 0;
+    key(KEY_MEDIA_NEXT, KEY_ACTION_PRESS);
+    MCHECK(heard_one(&other, WM_MEDIA_EV_NEXT, -1, -1) && !heard_one(&music, WM_MEDIA_EV_NEXT, -1, -1),
+           "a CLEAR/SET loop took the keys");
+    /* the window over, a new session is made again */
+    pass(WM_MEDIA_NEW_WINDOW_MS);
+    heard_count = 0;
+    play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "Later", "");
+    pass(300);
+    MCHECK(!heard_one(&music, WM_MEDIA_EV_REFUSED, -1, -1) &&
+           strstr(line_with("island slot=", "kind=media"), "title=\"Later\"") != NULL,
+           "a session after the window: %s", said);
+
+    /* M1: a start that takes the island from another program's is
+     * counted too: past the budget it plays on behind */
+    fresh();
+    play(&other, WM_MEDIA_PLAYING, 1, 0, 200000, "From Player", "");
+    play(&music, WM_MEDIA_PAUSED, 1, 0, 200000, "Toggler", "");    /* (1 of 4) */
+    pass(300);
+    int took = 0;
+    for (int k = 0; k < 2 * WM_MEDIA_NEW_MAX; k++) {
+        play(&other, WM_MEDIA_PAUSED, 1, 0, 200000, "From Player", "");
+        pass(300);
+        play(&other, WM_MEDIA_PLAYING, 1, 0, 200000, "From Player", "");
+        pass(300);
+        forget(&other);                 /* (the player's own budget aside) */
+        play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "Toggler", "");
+        pass(300);
+        took += strstr(line_with("island slot=", "kind=media"), "Toggler") != NULL;
+        play(&music, WM_MEDIA_PAUSED, 1, 0, 200000, "Toggler", "");
+        pass(300);
+    }
+    MCHECK(took == WM_MEDIA_NEW_MAX - 1, "the toggling program took the island %d times", took);
+
+    /* M2: an agent's program publishes, is named, never shown over the
+     * person's program, never gets the keys */
+    fresh();
+    struct wm_media_set by_agent = fill(WM_MEDIA_PLAYING, 4, 1000, 60000, "Summary", "");
+    media_scene_message(&helper, helper.program, "Scout", &by_agent, sizeof by_agent, -1);
+    pass(300);
+    const char *l = line_with("island slot=", "kind=media");
+    MCHECK(strstr(l, "agent=\"Scout\"") != NULL && strstr(l, "sender=\"bin:helper\"") != NULL,
+           "the agent's session: %s", said);
+    heard_count = 0;
+    key(KEY_MEDIA_PLAY_PAUSE, KEY_ACTION_PRESS);
+    key(KEY_MEDIA_NEXT, KEY_ACTION_PRESS);
+    MCHECK(heard_count == 0, "the person's keys went to an agent's program (%d)", heard_count);
+    /* its island's own buttons are the person's to press */
+    click_rect(media_scene_part(2));
+    MCHECK(heard_one(&helper, WM_MEDIA_EV_PLAY_PAUSE, WM_MEDIA_FROM_ISLAND, -1),
+           "the agent's island's play/pause");
+    play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "From Music", "");
+    pass(300);
+    by_agent.track = 5;                 /* the agent starts again, later */
+    by_agent.state = WM_MEDIA_PAUSED;
+    media_scene_message(&helper, helper.program, "Scout", &by_agent, sizeof by_agent, -1);
+    pass(300);
+    by_agent.state = WM_MEDIA_PLAYING;
+    media_scene_message(&helper, helper.program, "Scout", &by_agent, sizeof by_agent, -1);
+    pass(300);
+    MCHECK(strstr(line_with("island slot=", "kind=media"), "From Music") != NULL &&
+           strstr(line_with("media ", "Summary"), "hidden=another-shown") != NULL,
+           "an agent's session shown over the person's: %s", said);
+    heard_count = 0;
+    key(KEY_MEDIA_NEXT, KEY_ACTION_PRESS);
+    MCHECK(heard_one(&music, WM_MEDIA_EV_NEXT, -1, -1) && !heard_one(&helper, WM_MEDIA_EV_NEXT, -1, -1),
+           "the key went to the agent's program");
+
+    /* M2: the per-app switch - refused at the start, ended within 2 s
+     * when switched off while it plays */
+    char key_player[NOTIFY_KEY_SIZE], key_music[NOTIFY_KEY_SIZE];
+    MCHECK(notify_key(other.program, key_player) == 0 && notify_key(music.program, key_music) == 0,
+           "the switches' keys");
+    fresh();
+    settings_set_bool(switches, NOTIFY_SECTION_APPS, key_player, false);
+    MCHECK(settings_save(switches) == 0, "the switch saved");
+    play(&other, WM_MEDIA_PLAYING, 1, 0, 200000, "Muted Player", "");
+    pass(300);
+    MCHECK(heard_one(&other, WM_MEDIA_EV_REFUSED, -1, WM_MEDIA_RULE_SWITCHED_OFF) && !media_shown(),
+           "a switched-off app's session: %s", said);
+    play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "From Music", "");
+    pass(300);
+    MCHECK(media_shown(), "another app's session refused: %s", said);
+    settings_set_bool(switches, NOTIFY_SECTION_APPS, key_music, false);
+    MCHECK(settings_save(switches) == 0, "the switch saved");
+    pass(2100);
+    MCHECK(!media_shown() && line_with("media", "")[0] == '\0' &&
+           heard_one(&music, WM_MEDIA_EV_REFUSED, -1, WM_MEDIA_RULE_SWITCHED_OFF),
+           "switched off while playing, still there: %s", said);
+    settings_remove(switches, NOTIFY_SECTION_APPS, key_player);
+    settings_remove(switches, NOTIFY_SECTION_APPS, key_music);
+    (void)settings_save(switches);
+
+    /* L3: a session not shown draws nothing (no damage) */
+    fresh();
+    play(&music, WM_MEDIA_PAUSED, 1, 0, 200000, "Behind", "");
+    pass(300);
+    play(&other, WM_MEDIA_PLAYING, 1, 0, 200000, "In Front", "");
+    pass(300);
+    struct gfx_damage saved = desktop.display.damage;
+    gfx_damage_init(&desktop.display.damage, gfx_surface_rect(screen));
+    play(&music, WM_MEDIA_PAUSED, 1, 5000, 200000, "Behind, moved", "");
+    send_art(&music, 1, 32);
+    MCHECK(desktop.display.damage.count == 0, "a session not shown damaged %u rects",
+           desktop.display.damage.count);
+    desktop.display.damage = saved;
+
+    /* L4: shared memory far past the picture is refused */
+    fresh();
+    play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "Song", "");
+    pass(300);
+    heard_count = 0;
+    int big = shm_create(64u * 1024u * 1024u);
+    struct wm_media_art a = { .header = { WM_MEDIA_ART, 0 }, .track = 1, .width = 16,
+                              .height = 16, .stride = 16 };
+    if (big >= 0)
+        media_scene_message(&music, music.program, NULL, &a, sizeof a, big);
+    pass(300);
+    MCHECK(big >= 0 && heard_one(&music, WM_MEDIA_EV_REFUSED, -1, WM_MEDIA_RULE_ART),
+           "64 MiB of memory for a 16 x 16 cover");
+
+    /* L8: a handle that isn't shared memory, and memory without READ */
+    heard_count = 0;
+    int port = port_create();
+    if (port >= 0)
+        media_scene_message(&music, music.program, NULL, &a, sizeof a, port);
+    pass(300);
+    MCHECK(port >= 0 && heard_one(&music, WM_MEDIA_EV_REFUSED, -1, WM_MEDIA_RULE_ART),
+           "a port as a cover");
+    heard_count = 0;
+    int mine = port_create(), mem = shm_create(4096);
+    int blind = -1;
+    if (mine >= 0 && mem >= 0) {
+        char byte = 0;
+        struct port_message_info info;
+        if (port_send(mine, &byte, 1, mem, RIGHT_WRITE | RIGHT_TRANSFER) == 0 &&
+            port_receive(mine, &byte, 1, &info, 0) == 1)
+            blind = info.handle;
+    }
+    MCHECK(blind >= 0, "no write-only memory to send");
+    if (blind >= 0)
+        media_scene_message(&music, music.program, NULL, &a, sizeof a, blind);
+    pass(300);
+    MCHECK(heard_one(&music, WM_MEDIA_EV_REFUSED, -1, WM_MEDIA_RULE_ART), "memory without READ");
+    if (mine >= 0)
+        handle_close(mine);
+    if (mem >= 0)
+        handle_close(mem);
+
+    /* L8: covers copied at most 4 a second, the newest; one waiting is
+     * closed when its program goes */
+    fresh();
+    play(&music, WM_MEDIA_PLAYING, 3, 0, 200000, "Covers", "");
+    pass(300);
+    (void)send_art(&music, 1, 16);      /* copied at once (for track 1) */
+    (void)send_art(&music, 2, 16);      /* waits ... */
+    (void)send_art(&music, 3, 16);      /* ... and is replaced */
+    MCHECK(strstr(line_with("island slot=", "kind=media"), "artwork=no") != NULL,
+           "a cover copied within 250 ms: %s", said);
+    pass(300);
+    MCHECK(strstr(line_with("island slot=", "kind=media"), "artwork=yes") != NULL,
+           "the newest cover not copied: %s", said);
+    pass(300);
+    (void)send_art(&music, 3, 16);
+    int waiting = send_art(&music, 3, 16);
+    media_client_gone(&music);
+    MCHECK(waiting >= 0 && shm_size(waiting) < 0, "a waiting cover's memory outlived its program");
+
+    /* L5: a press is for the track it began on */
+    fresh();
+    play(&music, WM_MEDIA_PLAYING, 7, 83000, 214000, "Northern Lights", "The Quiet Hours");
+    pass(300);
+    open_it();
+    heard_count = 0;
+    struct gfx_rect next = media_scene_part(4);
+    pointer(next.x + 4, next.y + 4, BUTTON_LEFT, BUTTON_LEFT);
+    play(&music, WM_MEDIA_PLAYING, 8, 0, 200000, "Second Song", "The Quiet Hours");
+    pass(300);
+    pointer(next.x + 4, next.y + 4, 0, BUTTON_LEFT);
+    MCHECK(heard_count == 0, "a press begun on one track pressed the next");
+    struct gfx_rect line = media_scene_part(5);
+    pointer(line.x + line.w / 4, line.y + line.h / 2, BUTTON_LEFT, BUTTON_LEFT);
+    play(&music, WM_MEDIA_PLAYING, 9, 0, 200000, "Third Song", "The Quiet Hours");
+    pass(300);
+    pointer(line.x + line.w / 2, line.y + line.h / 2, 0, BUTTON_LEFT);
+    MCHECK(heard_seek(&music) == UINT32_MAX, "a seek begun on one track moved the next");
+
+    /* L6: a double-click spans one session, not two: a click on Music's
+     * island, then Notes's shown, a click on it - Notes stays behind */
+    struct window *notes = NULL, *front = NULL;
+    int notepad = app_index_of("notepad");
+    for (int k = 0; k < stack_count; k++)
+        if (strcmp(stack[k]->title, "Notes") == 0)
+            notes = stack[k];
+    for (int k = 0; k < stack_count && front == NULL; k++)
+        if (stack[k] != notes && !stack[k]->minimized)
+            front = stack[k];
+    MCHECK(notes != NULL && front != NULL && notepad >= 0, "the scene's windows");
+    if (notes != NULL && front != NULL && notepad >= 0) {
+        struct window *was_top = stack[stack_count - 1];
+        int was_app = notes->app;
+        notes->app = notepad;
+        window_activate(front);
+        struct client notepad_client = { .used = true, .pid = 403, .program = "bin:notepad" };
+        fresh();
+        play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "From Music", "");
+        pass(300);
+        struct gfx_rect r = media_scene_part(0);
+        click(r.x + 60, r.y + r.h / 2);
+        play(&notepad_client, WM_MEDIA_PLAYING, 1, 0, 60000, "Dictation", "");
+        pass(10);
+        MCHECK(strstr(line_with("island slot=", "kind=media"), "Dictation") != NULL,
+               "Notes's session not shown: %s", said);
+        r = media_scene_part(0);
+        click(r.x + 60, r.y + r.h / 2);
+        pass(10);
+        MCHECK(stack[stack_count - 1] == front,
+               "a click on each of two sessions was a double-click");
+        notes->app = was_app;
+        media_client_gone(&notepad_client);
+        window_activate(was_top);       /* (the later scenes' windows as they were) */
+    }
+    pointer(-100, -100, 0, 0);
+
+    /* L8: a window full screen keeps it away; a media key shows it for
+     * 3 s */
+    fresh();
+    play(&music, WM_MEDIA_PLAYING, 1, 0, 200000, "From Music", "");
+    pass(300);
+    struct window *top = stack_count > 0 ? stack[stack_count - 1] : NULL;
+    MCHECK(top != NULL, "no window for full screen");
+    if (top != NULL) {
+        bool was = top->fullscreen;
+        top->fullscreen = true;
+        notify_islands_changed();
+        pass(10);
+        MCHECK(!media_shown() && strstr(line_with("media ", ""), "hidden=full-screen") != NULL,
+               "shown over a full-screen window: %s", said);
+        key(KEY_MEDIA_NEXT, KEY_ACTION_PRESS);
+        pass(10);
+        MCHECK(media_shown(), "a key didn't show it over full screen: %s", said);
+        pass(3100);
+        MCHECK(!media_shown(), "still over full screen after 3 s: %s", said);
+        top->fullscreen = was;
+        notify_islands_changed();
+    }
+    return failures;
+}
+
+int media_scene(struct gfx_surface *screen, const char *folder)
+{
+    int failures = 0;
+    /* the per-app switches: the scene's own file, none switched off */
+    struct settings *switches = settings_open_in(folder, NOTIFY_DOMAIN);
+    MCHECK(switches != NULL, "the switches in %s", folder);
+    if (switches == NULL)
+        return failures;
+    notify_scene_events(island_hook, switches);
     media_scene_events(hear);
     notify_scene_reset();
     micpill_scene(NULL, 0, NULL, 0);
     failures += pictures(screen);
     failures += refusals();
     failures += behaviour();
+    failures += limits(screen, switches);
     media_scene_reset();
     media_scene_events(NULL);
+    notify_scene_events(NULL, NULL);
+    settings_close(switches);
     notify_scene_reset();
     pass(10);
     return failures;

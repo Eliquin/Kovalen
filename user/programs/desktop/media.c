@@ -27,7 +27,12 @@
  * double-click on the island (not on a control) opens the sender - its
  * window, or its app started - from the kernel-checked subject, never from
  * what the message says; the island stays (it is the app's view, not a
- * notification). X hides it until the next track or until it plays again.
+ * notification). X hides the program's island until its next track or
+ * until the person presses play on it (a media key) - kept with the
+ * program (struct client), so a CLEAR and a new SET, or the program's own
+ * PLAYING, never undo it. The compact island names the sender ("· Music",
+ * muted, as a program's islands do) and says "Agent NAME" for an agent's
+ * program (docs/AI.md 3.1).
  *
  * WHEN IT SHOWS (decided with the owner's "all the time while music
  * plays"): while the session plays; for WM_MEDIA_PAUSED_KEEP_MS (2
@@ -46,7 +51,9 @@
  * island hidden (X, off, full screen), to the one that last started
  * playing - and only for controls it offers (Stop falls back to a pause
  * for a player that has no stop). A press reaches no program but that
- * one.
+ * one. AGENTS: an agent's program may publish a session, but it is never
+ * shown over a person's program's session and never gets the keys (a
+ * press on its own island's buttons is the person's own, and goes).
  *
  * WHO PRESSES (docs/AI.md 3.1, K680): only the person - this file's
  * pointer handling (media_pointer, from the desktop's own input) and the
@@ -59,9 +66,16 @@
  * an ART's numbers likewise, and its memory is checked to be shared
  * memory big enough before it is mapped, copied row by row into the
  * desktop's own buffer (the program can't change what was checked) and
- * drawn opaque. SETs are applied at most WM_MEDIA_REDRAW_HZ times a second
- * (the newest wins) and an ART copied at most as often (a newer one
- * replaces one that waits); at most WM_MEDIA_SESSIONS_MAX sessions. The
+ * drawn opaque (memory past the picture's pages is refused: never mapped
+ * whole). SETs are applied at most WM_MEDIA_REDRAW_HZ times a second per
+ * program (the newest wins; counted from its last, whichever session -
+ * a CLEAR starts nothing afresh) and an ART copied at most as often (a
+ * newer one replaces one that waits); at most WM_MEDIA_SESSIONS_MAX
+ * sessions, a program's new sessions (and its starts that take the
+ * island from another program) at most WM_MEDIA_NEW_MAX in
+ * WM_MEDIA_NEW_WINDOW_MS, and none for an app the person switched off
+ * (the per-app switch, looked at again every MEDIA_SWEEP_MS). Only a
+ * change to the session shown (or about to be) redraws anything. The
  * position moves on here between SETs while playing, so a program never
  * needs to send it as a clock.
  */
@@ -91,6 +105,8 @@
 #define APPLY_MS         (1000 / WM_MEDIA_REDRAW_HZ)
 #define DOUBLE_CLICK_MS  500
 #define FRAME_MS         16
+#define MEDIA_SWEEP_MS   2000           /* the per-app switches looked at  */
+#define ART_PAGE         4096u          /* shared memory comes in pages     */
 
 enum part { MP_NONE, MP_X, MP_PLAY, MP_PREV, MP_NEXT, MP_LINE, MP_BODY };
 
@@ -110,8 +126,7 @@ struct session {
     uint64_t            made_at;
     uint64_t            played_at;      /* it last started playing (0 never) */
     uint64_t            stopped_at;     /* it last stopped playing          */
-    bool                x_hidden;       /* the person's X ...                */
-    uint32_t            x_track;        /* ... for this track                */
+    int32_t             compact_w;      /* measured at apply (0: not yet)    */
     /* the cover: the desktop's own copy, shown while its track plays */
     uint32_t           *art;            /* WM_MEDIA_ART_MAX squared, or NULL */
     uint16_t            art_w, art_h;
@@ -138,6 +153,8 @@ static struct {
     uint64_t       key_until;           /* full screen: shown till then      */
     struct gfx_rect placed;             /* where notify.c's layout put it    */
     uint64_t       hover_since;         /* the pointer came on it then       */
+    uint32_t       down_track;          /* the track a press began on        */
+    uint64_t       swept_at;            /* the per-app switches last looked at */
     void         (*hook)(struct client *c, const struct wm_ev_media *e);  /* the scene's */
 } md;
 
@@ -186,20 +203,54 @@ static uint32_t position_now(const struct session *s)
                                  desktop.now - s->position_at);
 }
 
-/* The session the island is about: the one that last started playing,
- * else the newest. */
-static struct session *active(void)
+static uint64_t stamp(void)
+{
+    return desktop.now != 0 ? desktop.now : 1;
+}
+
+/* The person's X on the program's island (kept with the program). */
+static bool x_hidden(const struct session *s)
+{
+    return s->client != NULL && s->client->media_x_hidden;
+}
+
+/* The session the island is about: a person's program's before any
+ * agent's (an agent's is never shown over one), then the one that last
+ * started playing, else the newest. With `keys`, the one the media keys go
+ * to: never an agent's (NULL if only agents' are left). */
+static struct session *pick(bool keys)
 {
     struct session *best = NULL;
     for (int k = 0; k < WM_MEDIA_SESSIONS_MAX; k++) {
         struct session *s = &md.s[k];
-        if (!s->used || !s->started)
+        if (!s->used || !s->started || (keys && s->agent))
             continue;
-        if (best == NULL || s->played_at > best->played_at ||
-            (s->played_at == best->played_at && s->made_at > best->made_at))
+        if (best == NULL || (best->agent && !s->agent) ||
+            (best->agent == s->agent &&
+             (s->played_at > best->played_at ||
+              (s->played_at == best->played_at && s->made_at > best->made_at))))
             best = s;
     }
     return best;
+}
+
+static struct session *active(void)
+{
+    return pick(false);
+}
+
+/* One more new session, or taking of the island, for program c (false:
+ * it had WM_MEDIA_NEW_MAX in the current WM_MEDIA_NEW_WINDOW_MS). */
+static bool budget(struct client *c)
+{
+    if (c->media_window_at == 0 || desktop.now - c->media_window_at >= WM_MEDIA_NEW_WINDOW_MS) {
+        c->media_window_at = stamp();
+        c->media_new = 0;
+    }
+    if (c->media_new >= WM_MEDIA_NEW_MAX)
+        return false;
+    c->media_new++;
+    return true;
 }
 
 static void settings_read(void)
@@ -216,7 +267,7 @@ static bool fullscreen_in_front(void)
 /* Should the island show s now (notify.c lays it out when it should)? */
 static bool wanted(const struct session *s)
 {
-    if (s == NULL || !s->started || s->x_hidden)
+    if (s == NULL || !s->started || x_hidden(s))
         return false;
     if (!md.read)
         settings_read();
@@ -230,30 +281,47 @@ static bool wanted(const struct session *s)
                                WM_MEDIA_PAUSED_KEEP_MS);
 }
 
-/* The newest SET of s drawn: its play times kept, the X let go at a new
- * track or a new start. */
+/* Does a change to s show? It is the island's session, or would be at the
+ * next layout (the others are drawn by nobody: no redraw for them). */
+static bool shows(const struct session *s)
+{
+    return s == md.shown || s == active();
+}
+
+/* The newest SET of s drawn: its play times kept. A start takes the
+ * island only within the program's budget when another program's session
+ * has it (past it, it plays on behind); the X lets go only at a new
+ * track (or the person's own play, press()). */
 static void apply(struct session *s)
 {
     const struct wm_media_set *m = &s->next;
     bool was_playing = s->started && s->now.state == WM_MEDIA_PLAYING;
     bool playing = m->state == WM_MEDIA_PLAYING;
+    bool showed = shows(s);
     if (playing && !was_playing) {
-        s->played_at = desktop.now != 0 ? desktop.now : 1;
-        s->x_hidden = false;            /* it plays again: back */
+        struct session *holder = active();
+        bool taking = s->started && holder != NULL && holder != s && holder->client != s->client;
+        if (!taking || budget(s->client))
+            s->played_at = stamp();     /* (a new session paid at its making) */
     }
     if (!playing && (was_playing || !s->started))
         s->stopped_at = desktop.now;
-    if (s->x_hidden && m->track != s->x_track)
-        s->x_hidden = false;            /* the next track */
+    struct client *c = s->client;
+    if (c->media_x_hidden && m->track != c->media_x_track)
+        c->media_x_hidden = false;      /* the next track */
     s->now = *m;
     s->started = true;
     s->pending = false;
-    s->applied_at = desktop.now != 0 ? desktop.now : 1;
+    s->compact_w = 0;                   /* measured again */
+    s->applied_at = stamp();
+    c->media_applied_at = s->applied_at;
     s->position_at = desktop.now;
     if (!md.seeking || md.shown != s)
         md.seek_ms = 0;
-    damage(island_reach(md.placed));
-    notify_islands_changed();
+    if (showed || shows(s)) {
+        damage(island_reach(md.placed));
+        notify_islands_changed();
+    }
 }
 
 /* The waiting cover copied: from the program's shared memory (checked
@@ -263,13 +331,16 @@ static void art_copy(struct session *s)
 {
     int handle = s->art_handle;
     s->art_handle = -1;
-    s->art_at = desktop.now != 0 ? desktop.now : 1;
+    s->art_at = stamp();
     const struct wm_media_art *a = &s->art_msg;
     size_t bytes = (size_t)a->stride * a->height * sizeof(uint32_t);
     long size = shm_size(handle);
     int err = 0;
     const uint32_t *shared = NULL;
-    if (size < 0 || (unsigned long)size < bytes)
+    /* big enough, and no bigger than the picture's whole pages: shared
+     * memory of any size would be mapped whole only to read 64 KiB */
+    size_t most = (bytes + ART_PAGE - 1) / ART_PAGE * ART_PAGE;
+    if (size < 0 || (unsigned long)size < bytes || (unsigned long)size > most)
         err = -EINVAL;
     else if ((shared = shm_map(handle, MAP_READ, &err)) == NULL)
         err = err == -ENOMEM ? -ENOMEM : -EINVAL;
@@ -290,7 +361,8 @@ static void art_copy(struct session *s)
     handle_close(handle);
     if (err < 0)
         tell(s->client, WM_MEDIA_EV_REFUSED, 0, 0, err, WM_MEDIA_RULE_ART);
-    damage(island_reach(md.placed));
+    if (shows(s))
+        damage(island_reach(md.placed));
 }
 
 static void set_message(struct client *c, const char *subject, const char *agent_name,
@@ -323,6 +395,17 @@ static void set_message(struct client *c, const char *subject, const char *agent
             agent = desktop.sender_agent != 0;
             agent_name = agent ? notify_agent_name(desktop.sender_agent, agent_buf) : "";
         }
+        /* the person's per-app switch (as for its notifications), then
+         * the program's budget of new sessions (a CLEAR and a SET in a
+         * loop make no island, no redraw, no taking) */
+        if (!notify_subject_allowed(subject != NULL ? subject : "")) {
+            tell(c, WM_MEDIA_EV_REFUSED, 0, 0, -EPERM, WM_MEDIA_RULE_SWITCHED_OFF);
+            return;
+        }
+        if (!budget(c)) {
+            tell(c, WM_MEDIA_EV_REFUSED, 0, 0, -EAGAIN, WM_MEDIA_RULE_RATE);
+            return;
+        }
         memset(s, 0, sizeof *s);
         s->used = true;
         s->client = c;
@@ -331,12 +414,14 @@ static void set_message(struct client *c, const char *subject, const char *agent
         strlcpy(s->subject, subject != NULL ? subject : "", sizeof s->subject);
         s->agent = agent;
         strlcpy(s->agent_name, agent_name != NULL ? agent_name : "", sizeof s->agent_name);
-        s->made_at = desktop.now != 0 ? desktop.now : 1;
+        s->made_at = stamp();
+        s->applied_at = c->media_applied_at;    /* the rate is the program's */
     }
     s->next = *m;
     s->pending = true;
-    /* the rate: at most WM_MEDIA_REDRAW_HZ drawn a second, the newest */
-    if (!s->started || desktop.now - s->applied_at >= APPLY_MS)
+    /* the rate: at most WM_MEDIA_REDRAW_HZ drawn a second, the newest -
+     * counted from the program's last, whichever session it was */
+    if (c->media_applied_at == 0 || desktop.now - c->media_applied_at >= APPLY_MS)
         apply(s);
 }
 
@@ -362,7 +447,8 @@ static void art_message(struct client *c, const struct wm_media_art *m, size_t s
     art_drop_pending(s);                /* a newer one replaces one waiting */
     if (none) {
         s->has_art = false;
-        damage(island_reach(md.placed));
+        if (shows(s))
+            damage(island_reach(md.placed));
         return;
     }
     s->art_msg = *m;
@@ -385,8 +471,10 @@ static void media_message_do(struct client *c, const char *subject, const char *
         const struct wm_media_clear *m = data;
         struct session *s = session_of(c);
         if (size == sizeof *m && m->reserved[0] == 0 && m->reserved[1] == 0 && s != NULL) {
+            bool showed = shows(s);
             session_free(s);
-            notify_islands_changed();
+            if (showed)
+                notify_islands_changed();
         }
         return;
     }
@@ -419,37 +507,98 @@ void media_client_gone(struct client *c)
     notify_islands_changed();
 }
 
+/* An app the person switched off loses its session (within
+ * MEDIA_SWEEP_MS of the switch, as its live islands do). */
+static void switch_sweep(void)
+{
+    bool gone = false;
+    for (int k = 0; k < WM_MEDIA_SESSIONS_MAX; k++) {
+        struct session *s = &md.s[k];
+        if (!s->used || notify_subject_allowed(s->subject))
+            continue;
+        struct client *c = s->client;
+        gone |= shows(s);
+        session_free(s);
+        tell(c, WM_MEDIA_EV_REFUSED, 0, 0, -EPERM, WM_MEDIA_RULE_SWITCHED_OFF);
+    }
+    if (gone)
+        notify_islands_changed();
+}
+
 void media_settings_changed(void)
 {
     bool was = md.on;
     settings_read();
+    for (int k = 0; k < WM_MEDIA_SESSIONS_MAX; k++)
+        md.s[k].compact_w = 0;          /* (the fonts may have changed) */
     if (was != md.on)
         notify_islands_changed();
 }
 
 /* ------------------------------------------------------------- the size -- */
 
+/* The sender's app in words, "Music" (the subject the kernel checked). */
 static void sender_name(const struct session *s, char *out, size_t size)
 {
     notify_subject_words(s->subject, out, size);
 }
 
-static int32_t compact_width(const struct session *s)
+/* The compact island's sender, small and muted after the words ("· Music",
+ * as a program's islands say it) and "Agent NAME" for an agent's program
+ * (docs/AI.md 3.1): who this is, without opening it. */
+static void sender_words(const struct session *s, char *out, size_t size)
 {
-    if (desktop.font_bold == NULL || desktop.font == NULL)
+    char name[NOTIFY_SUBJECT_MAX];
+    sender_name(s, name, sizeof name);
+    if (name[0] == '\0')
+        out[0] = '\0';
+    else
+        snprintf(out, size, "\xC2\xB7 %s", name);
+}
+
+static void agent_words(const struct session *s, char *out, size_t size)
+{
+    snprintf(out, size, "Agent%s%s", s->agent_name[0] != '\0' ? " " : "", s->agent_name);
+}
+
+static int32_t sender_width(const struct session *s)
+{
+    char words[NOTIFY_SUBJECT_MAX + 4];
+    sender_words(s, words, sizeof words);
+    return words[0] != '\0' && desktop.font_small != NULL
+               ? gfx_text_width(desktop.font_small, words) + 6 : 0;
+}
+
+static int32_t agent_width(const struct session *s)
+{
+    if (!s->agent || desktop.font_small == NULL)
+        return 0;
+    char words[AGENT_NAME_MAX + 8];
+    agent_words(s, words, sizeof words);
+    return gfx_text_width(desktop.font_small, words) + 12 + 6;
+}
+
+/* Measured once per SET (and after a settings change), not per layout. */
+static int32_t compact_width(struct session *s)
+{
+    if (desktop.font_bold == NULL || desktop.font == NULL || desktop.font_small == NULL)
         return COMPACT_W_MIN;
+    if (s->compact_w != 0)
+        return s->compact_w;
     int32_t text = gfx_text_width(desktop.font_bold, s->now.title);
     if (s->now.artist[0] != '\0') {
         char rest[WM_MEDIA_ARTIST_MAX + 8];
         snprintf(rest, sizeof rest, " \xC2\xB7 %s", s->now.artist);
         text += gfx_text_width(desktop.font, rest);
     }
+    text += sender_width(s) + agent_width(s);
     int32_t w = PAD + COMPACT_ART + 10 + text + 10 + BUTTON + 4 + BUTTON + 12;
-    return w < COMPACT_W_MIN ? COMPACT_W_MIN : w > COMPACT_W_MAX ? COMPACT_W_MAX : w;
+    s->compact_w = w < COMPACT_W_MIN ? COMPACT_W_MIN : w > COMPACT_W_MAX ? COMPACT_W_MAX : w;
+    return s->compact_w;
 }
 
 /* The island's size now: compact, open, or between (the grow's ease). */
-static struct island_box size_now(const struct session *s)
+static struct island_box size_now(struct session *s)
 {
     struct island_box compact = { 0, 0, compact_width(s), COMPACT_H };
     struct island_box open = { 0, 0, OPEN_W, OPEN_H };
@@ -479,11 +628,15 @@ bool media_island_size(int32_t *w, int32_t *h)
 {
     struct session *s = active();
     if (s != md.shown) {
+        /* another session: nothing of the last one's hover or clicks
+         * carries over (a double-click spans one island) */
         md.shown = s;
         md.open = false;
         md.turned_at = 0;
         md.hot = md.down = MP_NONE;
         md.seeking = false;
+        md.click_at = 0;
+        md.hover_since = stamp();
     }
     if (!wanted(s))
         return false;
@@ -770,17 +923,44 @@ static void draw_compact(struct gfx_surface *s, const struct session *se, struct
 {
     struct gfx_rect play = control_rect(r, MP_PLAY);
     int32_t tx = r.x + PAD + COMPACT_ART + 10, end = play.x - 8;
+    /* who sent it comes first: the sender and the agent tag keep their
+     * room at the right of the words (the title down to a third first) */
+    int32_t from_w = sender_width(se), tag_w = agent_width(se);
+    int32_t words_end = end - from_w - tag_w;
+    if (words_end < tx + (end - tx) / 3)
+        words_end = tx + (end - tx) / 3;
+    int32_t room = words_end - tx;
     int32_t want = gfx_text_width(desktop.font_bold, se->now.title);
-    int32_t title_w = want < end - tx ? want : end - tx;
-    if (se->now.artist[0] != '\0' && title_w > (end - tx) * 2 / 3 && want > (end - tx) * 2 / 3)
-        title_w = (end - tx) * 2 / 3;   /* the artist keeps a third */
+    int32_t title_w = want < room ? want : room;
+    if (se->now.artist[0] != '\0' && title_w > room * 2 / 3 && want > room * 2 / 3)
+        title_w = room * 2 / 3;         /* the artist keeps a third */
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(tx, r.y, title_w, r.h), se->now.title,
                      GFX_ALIGN_LEFT, FLAT_TEXT);
-    if (se->now.artist[0] != '\0' && tx + title_w < end) {
+    int32_t x0 = tx + title_w;
+    if (se->now.artist[0] != '\0' && x0 < words_end) {
         char rest[WM_MEDIA_ARTIST_MAX + 8];
         snprintf(rest, sizeof rest, " \xC2\xB7 %s", se->now.artist);
-        gfx_draw_text_in(s, desktop.font, gfx_rect_make(tx + title_w, r.y, end - tx - title_w, r.h),
-                         rest, GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
+        int32_t w = gfx_text_width(desktop.font, rest);
+        if (w > words_end - x0)
+            w = words_end - x0;
+        gfx_draw_text_in(s, desktop.font, gfx_rect_make(x0, r.y, w, r.h), rest, GFX_ALIGN_LEFT,
+                         FLAT_TEXT_DIM);
+        x0 += w;
+    }
+    if (from_w > 0 && x0 + 6 < end) {
+        char words[NOTIFY_SUBJECT_MAX + 4];
+        sender_words(se, words, sizeof words);
+        int32_t w = from_w < end - x0 ? from_w : end - x0;
+        gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(x0 + 6, r.y, w - 6, r.h), words,
+                         GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
+        x0 += w;
+    }
+    if (tag_w > 0 && x0 + tag_w <= end) {
+        char words[AGENT_NAME_MAX + 8];
+        agent_words(se, words, sizeof words);
+        struct gfx_rect tag = gfx_rect_make(x0 + 6, r.y + (r.h - 18) / 2, tag_w - 6, 18);
+        shell_round_state(s, tag, 9, SHELL_REST, 0x26, true);
+        gfx_draw_text_in(s, desktop.font_small, tag, words, GFX_ALIGN_CENTER, FLAT_TEXT_DIM);
     }
     draw_control(s, se, play, MP_PLAY);
 }
@@ -806,8 +986,9 @@ static void draw_open(struct gfx_surface *s, const struct session *se, struct gf
                 at += (size_t)n;
         }
     if (se->agent) {
-        int n = snprintf(line + at, sizeof line - at, " \xC2\xB7 Agent%s%s",
-                         se->agent_name[0] != '\0' ? " " : "", se->agent_name);
+        char tag[AGENT_NAME_MAX + 8];
+        agent_words(se, tag, sizeof tag);
+        int n = snprintf(line + at, sizeof line - at, " \xC2\xB7 %s", tag);
         if (n > 0 && (size_t)n < sizeof line - at)
             at += (size_t)n;
     }
@@ -873,7 +1054,22 @@ static void press(struct session *s, enum part p, uint32_t origin)
         return;
     uint32_t what = p == MP_PLAY ? WM_MEDIA_EV_PLAY_PAUSE
                   : p == MP_PREV ? WM_MEDIA_EV_PREVIOUS : WM_MEDIA_EV_NEXT;
+    if (p == MP_PLAY && s->now.state != WM_MEDIA_PLAYING && s->client->media_x_hidden) {
+        /* the person asked it to play: its island may come back (the
+         * only way but a new track; the program's own PLAYING is not) */
+        s->client->media_x_hidden = false;
+        notify_islands_changed();
+    }
     tell(s->client, what, origin, 0, 0, 0);
+}
+
+/* The seek's redraw: the line with the knob's reach past both ends and
+ * the time words under it (the left one says where the drag is). */
+static struct gfx_rect seek_damage(struct gfx_rect r)
+{
+    struct gfx_rect band = line_rect(r);
+    int32_t reach = (int32_t)KNOB_R + 2;
+    return gfx_rect_make(band.x - reach, band.y - 2, band.w + 2 * reach, 104 - (band.y - r.y) + 2);
 }
 
 /* Only from the desktop's pointer handling (notify_pointer): the person's
@@ -889,16 +1085,17 @@ bool media_pointer(const struct input_event *e)
     }
     bool press_now = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     bool release = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    struct gfx_rect band = line_rect(r);
     int32_t x0 = column_x(r), x1 = r.x + r.w - OPEN_PAD;
     if (md.seeking) {
         /* a drag on the line is the island's wherever the pointer goes */
         md.seek_ms = island_media_seek_at(e->x, x0, x1 - x0, s->now.length_ms);
-        damage(band);
+        damage(seek_damage(r));
         if (release) {
             md.seeking = false;
             md.down = MP_NONE;
-            if (offers(s, MP_LINE))
+            /* only for the track it began on (a new one came: its own
+             * length, never a place on the last one's line) */
+            if (offers(s, MP_LINE) && s->now.track == md.down_track)
                 tell(s->client, WM_MEDIA_EV_SEEK, WM_MEDIA_FROM_ISLAND, md.seek_ms, 0, 0);
             md.seek_ms = 0;
             damage(r);                  /* (its controls are inside it) */
@@ -917,6 +1114,7 @@ bool media_pointer(const struct input_event *e)
     }
     if (press_now) {
         md.down = p;
+        md.down_track = s->now.track;
         if (p == MP_LINE) {
             md.seeking = true;
             md.seek_ms = island_media_seek_at(e->x, x0, x1 - x0, s->now.length_ms);
@@ -928,9 +1126,12 @@ bool media_pointer(const struct input_event *e)
         damage(r);                  /* (its controls are inside it) */
         if (was != p)
             return true;
+        if (s->now.track != md.down_track && p != MP_X)
+            return true;                /* a new track came between: not for it */
         if (p == MP_X) {
-            s->x_hidden = true;         /* until the next track or a new start */
-            s->x_track = s->now.track;
+            /* the program's, until its next track or the person's play */
+            s->client->media_x_hidden = true;
+            s->client->media_x_track = s->now.track;
             md.hover = false;
             md.open = false;
             md.turned_at = 0;
@@ -942,7 +1143,7 @@ bool media_pointer(const struct input_event *e)
                 md.click_at = 0;
                 (void)notify_open_program(s->subject, s->pid);
             } else {
-                md.click_at = desktop.now != 0 ? desktop.now : 1;
+                md.click_at = stamp();
             }
         }
     }
@@ -959,7 +1160,7 @@ bool media_key(const struct input_event *e)
         return false;
     if (e->action != KEY_ACTION_PRESS)
         return true;                    /* a held key presses once */
-    struct session *s = active();
+    struct session *s = pick(true);     /* never an agent's program */
     if (s == NULL)
         return true;
     if (fullscreen_in_front()) {
@@ -986,6 +1187,16 @@ bool media_key(const struct input_event *e)
 uint64_t media_tick(void)
 {
     uint64_t next = UINT64_MAX;
+    bool any = false;
+    for (int k = 0; k < WM_MEDIA_SESSIONS_MAX; k++)
+        any |= md.s[k].used;
+    if (any) {
+        if (desktop.now - md.swept_at >= MEDIA_SWEEP_MS) {
+            md.swept_at = desktop.now;
+            switch_sweep();
+        }
+        next = md.swept_at + MEDIA_SWEEP_MS - desktop.now;
+    }
     for (int k = 0; k < WM_MEDIA_SESSIONS_MAX; k++) {
         struct session *s = &md.s[k];
         if (!s->used)
@@ -1034,7 +1245,7 @@ uint64_t media_tick(void)
         notify_islands_changed();
     }
     /* a paused session's grace, a full screen's moment */
-    if (s->started && s->now.state == WM_MEDIA_PAUSED && !s->x_hidden) {
+    if (s->started && s->now.state == WM_MEDIA_PAUSED && !x_hidden(s)) {
         uint64_t end = s->stopped_at + WM_MEDIA_PAUSED_KEEP_MS;
         if (end > desktop.now) {
             if (end - desktop.now < next)
@@ -1054,8 +1265,7 @@ uint64_t media_tick(void)
     if (md.open && !gfx_rect_empty(md.placed) && s->now.state == WM_MEDIA_PLAYING) {
         uint32_t into = position_now(s) % 1000;
         uint64_t wait = 1000 - into;
-        damage(line_rect(md.placed));
-        damage(gfx_rect_make(md.placed.x, md.placed.y + 80, md.placed.w, 20));
+        damage(seek_damage(md.placed));
         if (wait < next)
             next = wait;
     }
@@ -1115,7 +1325,7 @@ static void describe_one(char *out, size_t size, size_t *at, const struct sessio
     if (shown)
         put(out, size, at, " form=%s", md.open ? "open" : "compact");
     else
-        put(out, size, at, " hidden=%s", s->x_hidden ? "closed" : !md.on ? "switched-off"
+        put(out, size, at, " hidden=%s", x_hidden(s) ? "closed" : !md.on ? "switched-off"
                                          : s->now.state == WM_MEDIA_STOPPED ? "stopped"
                                          : s != md.shown ? "another-shown"
                                          : fullscreen_in_front() ? "full-screen" : "paused");

@@ -291,6 +291,10 @@ struct app {
     uint32_t  media_art_track;          /* the cover sent for (0: none yet) */
     bool      media_art_none;           /* that song has no cover: none sent */
     uint32_t  media_controls_done;      /* controls obeyed (the self-test)   */
+    bool      media_retry;              /* told again at the housekeeping:
+                                           a CLEAR the desktop was too busy
+                                           for, a SET refused for its rate  */
+    int       media_scene_err;          /* the scene's desktop answers this  */
 
     /* What Clear queue took away, for Undo (commands.c). */
     struct play_queue undo_queue;

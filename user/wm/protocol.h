@@ -535,7 +535,8 @@ const char *wm_island_rule_text(uint32_t rule);
  *               `position_ms` (WM_MEDIA_CAN_SEEK and a known length only)
  *   WM_MEDIA_EV_REFUSED  a SET or ART was refused and changed nothing:
  *               `error` (-EINVAL, -ENOSPC the limit, -ESRCH not named,
- *               -ENOENT an ART without a session) and `rule`
+ *               -ENOENT an ART without a session, -EPERM switched off,
+ *               -EAGAIN too fast) and `rule`
  *               (enum wm_media_rule)
  * The program does what it is asked and sends its new state (a SET):
  * the island shows what the program says, never what was asked. Only the
@@ -546,13 +547,25 @@ const char *wm_island_rule_text(uint32_t rule);
  * WHICH SESSION. The island shows one session - the one that last started
  * playing (else the newest) - and the media keys go to that one. It shows
  * while that session plays, and for WM_MEDIA_PAUSED_KEEP_MS after it
- * paused; a STOPPED one is not shown. The person's X hides it until the
- * next track (a new `track`) or until it plays again after a pause or a
- * stop; Settings > Notifications > "Show what is playing" turns the island
- * off (the keys still work). At most WM_MEDIA_SESSIONS_MAX sessions in all
- * (WM_MEDIA_RULE_LIMIT). The sender is named by the subject the kernel
- * checked (its app's name on the island; a double-click opens that app's
- * window, or starts it), never by what the message says.
+ * paused; a STOPPED one is not shown. The person's X hides the program's
+ * island until the next track (a new `track`) or until the person presses
+ * play on it themselves (a media key); it is the program's, so a CLEAR
+ * and a new SET don't undo it, nor does the program's own PLAYING.
+ * Settings > Notifications > "Show what is playing" turns the island off
+ * (the keys still work), and the app's own switch there (the per-app
+ * notification switch) refuses its sessions (WM_MEDIA_RULE_SWITCHED_OFF,
+ * -EPERM; one that exists ends within a couple of seconds). At most
+ * WM_MEDIA_SESSIONS_MAX sessions in all (WM_MEDIA_RULE_LIMIT), and a
+ * program starts at most WM_MEDIA_NEW_MAX sessions in
+ * WM_MEDIA_NEW_WINDOW_MS (WM_MEDIA_RULE_RATE, -EAGAIN); within the same
+ * budget a session's start takes the island from another program's
+ * (past it, it plays on behind). The sender is named by the subject the
+ * kernel checked (its app's name on the island, compact or open; a
+ * double-click opens that app's window, or starts it), never by what the
+ * message says. An agent's program (docs/AGENTS.md) may publish a
+ * session: its island says "Agent", it is never shown over a person's
+ * program's session, and the person's media keys never go to it (the
+ * person may still press its island's own buttons).
  */
 #define WM_MEDIA_TITLE_MAX      64
 #define WM_MEDIA_ARTIST_MAX     48
@@ -572,6 +585,8 @@ const char *wm_island_rule_text(uint32_t rule);
 #define WM_MEDIA_ART_MAX        128     /* pixels a side                     */
 #define WM_MEDIA_SESSIONS_MAX   16
 #define WM_MEDIA_PAUSED_KEEP_MS 120000u /* a paused session's island stays   */
+#define WM_MEDIA_NEW_MAX        4       /* new sessions (and takings) of a  */
+#define WM_MEDIA_NEW_WINDOW_MS  10000u  /* ... program in this many ms      */
 struct wm_media_set {
     struct wm_header header;        /* window = 0                            */
     uint8_t  state;                 /* WM_MEDIA_PLAYING / PAUSED / STOPPED   */
@@ -615,7 +630,10 @@ enum wm_media_rule {
                                        it keeps                            */
     WM_MEDIA_RULE_UNNAMED,          /* the sender could not be named         */
     WM_MEDIA_RULE_NO_SESSION,       /* an artwork before any SET             */
-    WM_MEDIA_RULE_LAST = WM_MEDIA_RULE_NO_SESSION,
+    WM_MEDIA_RULE_SWITCHED_OFF,     /* the person switched this app's
+                                       notifications off                    */
+    WM_MEDIA_RULE_RATE,             /* too many new sessions too fast        */
+    WM_MEDIA_RULE_LAST = WM_MEDIA_RULE_RATE,
 };
 /* Check a SET / an ART's numbers as they arrived (`size` bytes): NONE or
  * the first rule broken. Pure (user/wm/island.c); the desktop checks the

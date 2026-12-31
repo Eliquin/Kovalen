@@ -327,7 +327,9 @@ Additions keep version 1 (old apps never send or expect them):
   the constants `WM_MEDIA_*` (states, `WM_MEDIA_CAN_*` controls, the
   text sizes, `WM_MEDIA_TIME_MAX`, `WM_MEDIA_ART_MAX` 128,
   `WM_MEDIA_SESSIONS_MAX` 16, `WM_MEDIA_REDRAW_HZ`,
-  `WM_MEDIA_PAUSED_KEEP_MS`, the events' `WM_MEDIA_EV_*` and
+  `WM_MEDIA_PAUSED_KEEP_MS`, `WM_MEDIA_NEW_MAX` 4 in
+  `WM_MEDIA_NEW_WINDOW_MS` 10 s (new sessions; the rules
+  `WM_MEDIA_RULE_SWITCHED_OFF` and `WM_MEDIA_RULE_RATE`, review 3), the events' `WM_MEDIA_EV_*` and
   `WM_MEDIA_FROM_*`) and `enum wm_media_rule`; `wm_media_check()`,
   `wm_media_art_check()`, `wm_media_rule_text()` and `wm_media_fit()`
   (wm/island.c). Through `wm_media_set(&media)`, `wm_media_art(track,

@@ -423,7 +423,8 @@ int wm_island_build(uint32_t id, const struct wm_island *island, struct wm_islan
  * desktop is busy - send again at the next change). wm_media_art copies
  * a picture (at most WM_MEDIA_ART_MAX a side; NULL pixels: none) into new
  * shared memory and sends it for `track`. wm_media_clear ends the session
- * (0 if there is none).
+ * (0 if there is none; the port's error, -EAGAIN, if the desktop was too
+ * busy: the session still stands - call it again).
  */
 struct wm_media {
     uint8_t     state;              /* WM_MEDIA_PLAYING / PAUSED / STOPPED  */

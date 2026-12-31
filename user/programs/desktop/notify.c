@@ -1186,6 +1186,14 @@ static void per_app_open(void)
     notify_record_load(pa.file, &pa.rec);
 }
 
+bool notify_subject_allowed(const char *subject)
+{
+    per_app_open();
+    if (pa.switches != NULL)
+        (void)settings_refresh(pa.switches);   /* a switch counts at once */
+    return notify_app_allowed(pa.switches, subject);
+}
+
 /* Name the sender: its checked subject, or a path cut to its end. */
 int notify_sender_subject(int64_t pid, char out[NOTIFY_SUBJECT_MAX])
 {

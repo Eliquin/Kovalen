@@ -557,6 +557,86 @@ static void pointer_damaged(int32_t x, int32_t y, uint32_t buttons, uint32_t cha
     damage(gfx_rect_make(x - 32, y - 32, 96, 96));
 }
 
+static void media_heard(struct client *c, const struct wm_ev_media *e)
+{
+    (void)c;
+    (void)e;                            /* (only the pictures matter here) */
+}
+
+static void media_island_heard(const struct wm_ev_island *e)
+{
+    (void)e;
+}
+
+static int media_damage(struct gfx_surface *screen)
+{
+    int failures = 0;
+    struct client player = { .used = true, .pid = 451, .program = "bin:music" };
+    media_scene_events(media_heard);
+    notify_scene_events(media_island_heard, NULL);  /* (no switches: all on) */
+    for (int contrast = 0; contrast <= 1; contrast++) {
+        desktop.choices.high_contrast = contrast;
+        shell_look_refresh();
+        damage(gfx_surface_rect(screen));   /* (a new look repaints all, as the desktop does) */
+        notify_islands_changed();
+        failures += frames(screen, 100, contrast ? "high contrast" : "the theme");
+        struct wm_media_set m;
+        memset(&m, 0, sizeof m);
+        m.header.type = WM_MEDIA_SET;
+        m.state = WM_MEDIA_PLAYING;
+        m.controls = WM_MEDIA_CAN_PREVIOUS | WM_MEDIA_CAN_PLAY_PAUSE | WM_MEDIA_CAN_NEXT |
+                     WM_MEDIA_CAN_SEEK;
+        m.track = 1;
+        m.position_ms = 1000;
+        m.length_ms = 200000;
+        strlcpy(m.title, "Northern Lights", sizeof m.title);
+        strlcpy(m.artist, "The Quiet Hours", sizeof m.artist);
+        media_scene_message(&player, player.program, NULL, &m, sizeof m, -1);
+        failures += frames(screen, 1000, "the media island came");
+        struct gfx_rect r = media_scene_part(0);
+        ICHECK(!gfx_rect_empty(r), "no media island");
+        if (gfx_rect_empty(r))
+            break;
+        pointer_damaged(r.x + 20, r.y + r.h / 2, 0, 0);
+        failures += frames(screen, 1000, "the media island opened");
+        failures += frames(screen, 2100, "its clock's seconds");
+        struct gfx_rect line = media_scene_part(5);
+        int32_t y = line.y + line.h / 2;
+        pointer_damaged(line.x + line.w / 2, y, BUTTON_LEFT, BUTTON_LEFT);
+        failures += frames(screen, 20, "a seek pressed");
+        static const int32_t past[] = { -40, -8, 0, 4, 30, 200, 600, 300, 2 };
+        for (size_t k = 0; k < sizeof past / sizeof past[0]; k++) {
+            int32_t x = past[k] == 600 ? line.x + line.w + 40 : line.x + past[k];
+            pointer_damaged(x, y, BUTTON_LEFT, 0);
+            failures += frames(screen, 20, "a seek dragged");
+        }
+        pointer_damaged(line.x + 2, y, 0, BUTTON_LEFT);
+        failures += frames(screen, 300, "a seek let go");
+        struct gfx_rect x = media_scene_part(1);
+        pointer_damaged(x.x + x.w / 2, x.y + x.h / 2, 0, 0);
+        pointer_damaged(x.x + x.w / 2, x.y + x.h / 2, BUTTON_LEFT, BUTTON_LEFT);
+        pointer_damaged(x.x + x.w / 2, x.y + x.h / 2, 0, BUTTON_LEFT);
+        pointer_damaged(-100, -100, 0, 0);
+        failures += frames(screen, 1000, "the media island closed");
+        m.track = 2;                    /* back for the next track */
+        media_scene_message(&player, player.program, NULL, &m, sizeof m, -1);
+        failures += frames(screen, 1000, "the next track");
+        media_client_gone(&player);
+        failures += frames(screen, 1000, "its program gone");
+        memset(&player, 0, sizeof player);
+        player = (struct client){ .used = true, .pid = 451, .program = "bin:music" };
+    }
+    desktop.choices.high_contrast = 0;
+    shell_look_refresh();
+    damage(gfx_surface_rect(screen));
+    notify_islands_changed();
+    failures += frames(screen, 100, "the theme back");
+    media_scene_reset();
+    media_scene_events(NULL);
+    notify_scene_events(NULL, NULL);
+    return failures;
+}
+
 static int damage_scene(struct gfx_surface *screen)
 {
     int failures = 0;
@@ -622,6 +702,11 @@ static int damage_scene(struct gfx_surface *screen)
     failures += frames(screen, 7000, "gone bottom right");
     set("popup_position", "taskbar");
     failures += frames(screen, 100, "the place back");
+
+    /* the media island (review 3, L2): in, opened, a seek dragged past
+     * both ends of its line and back, its clock's second in high contrast
+     * (the knob always drawn), closed with X, its program gone */
+    failures += media_damage(screen);
 
     notify_scene_reset();
     free(inc.pixels);
@@ -1440,7 +1525,7 @@ int islands_scene(struct gfx_surface *screen, const char *folder)
     failures += behaviour();
     failures += live_pictures(screen);
     failures += live_behaviour(screen, folder);
-    failures += media_scene(screen);    /* K1310 step 3 (mediascene.c) */
+    failures += media_scene(screen, folder);    /* K1310 step 3 (mediascene.c) */
     failures += damage_scene(screen);   /* K1390 (last: it moves the scene's clock on) */
     micpill_scene(NULL, 0, NULL, 0);
     notify_scene_reset();

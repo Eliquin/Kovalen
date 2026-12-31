@@ -253,6 +253,8 @@ const char *wm_media_rule_text(uint32_t rule)
         [WM_MEDIA_RULE_LIMIT]      = "The desktop holds as many media sessions as it keeps.",
         [WM_MEDIA_RULE_UNNAMED]    = "The sender could not be named.",
         [WM_MEDIA_RULE_NO_SESSION] = "Artwork came before the session (send a SET first).",
+        [WM_MEDIA_RULE_SWITCHED_OFF] = "The person switched this app's notifications off.",
+        [WM_MEDIA_RULE_RATE]       = "Too many new media sessions too fast (4 in 10 seconds).",
     };
     return rule <= WM_MEDIA_RULE_LAST ? words[rule] : "An unknown rule.";
 }

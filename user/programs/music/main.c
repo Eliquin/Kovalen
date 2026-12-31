@@ -594,6 +594,10 @@ static void housekeeping(void)
         check_audio();
     if (app.child_count > 0)
         reap_children();
+    if (app.media_retry) {
+        app.media_retry = false;
+        update_media();                 /* (sets it again if still refused) */
+    }
 }
 
 /* ------------------------------------------------------------- the keys -- */

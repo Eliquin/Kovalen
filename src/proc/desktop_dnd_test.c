@@ -575,6 +575,21 @@ static int32_t island_band(const uint32_t *base, uint32_t *now, uint32_t *again,
     return best;
 }
 
+/* Rows below the top panel (28 rows, its clock in the middle column:
+ * the only thing there that may change on its own) where the settled
+ * column (`again`, after island_band) is not `base`: 0 when an island
+ * went whole - its shadow and its lowest rows too (a bleed left behind
+ * shows here; review 3, L7). The rest of the middle column is the
+ * wallpaper, drawn the same each time, and the pointer is at x = 10. */
+#define PANEL_ROWS 30
+static int32_t rows_left(const uint32_t *base, const uint32_t *again)
+{
+    int32_t h = (int32_t)screen_height(), n = 0;
+    for (int32_t y = PANEL_ROWS; y < h; y++)
+        n += !near_color(again[y], base[y]);
+    return n;
+}
+
 /*
  * K1310 step 2, LIVE ISLANDS (wm/protocol.h; desktop/notify.c "LIVE
  * ISLANDS"): `wmtest islands` checks the library's refusals, then keeps
@@ -645,7 +660,9 @@ KTEST(desktop_keeps_a_programs_live_island_and_sends_its_button_back)
     /* (the panel's clock, in the middle of a top panel, may have changed:
      * a run of its height, far below an island's 60 rows) */
     int32_t left = island_band(base, now, again, &top2);
-    kprintf("    after the program died: the longest run of changed rows is %d\n", left);
+    int32_t stale = rows_left(base, again);
+    kprintf("    after the program died: the longest run of changed rows is %d, rows changed "
+            "below the panel %d\n", left, stale);
 
     stop_desktop(desktop);
     kfree(base);
@@ -660,6 +677,7 @@ KTEST(desktop_keeps_a_programs_live_island_and_sends_its_button_back)
     KCHECK(band3 >= 40);
     KCHECK(code != 0);                          /* killed, not ended by itself */
     KCHECK(left < 40);
+    KCHECK(stale == 0);                         /* not a row of it left behind */
     KCHECK(!screen_console_detached());
 }
 
@@ -743,7 +761,9 @@ KTEST(desktop_shows_a_programs_media_island_and_sends_its_controls_back)
     int code = finish(program, 10000);
     thread_sleep_ms(1500);
     int32_t left = island_band(base, now, again, &top2);
-    kprintf("    after the program died: the longest run of changed rows is %d\n", left);
+    int32_t stale = rows_left(base, again);
+    kprintf("    after the program died: the longest run of changed rows is %d, rows changed "
+            "below the panel %d\n", left, stale);
 
     stop_desktop(desktop);
     kfree(base);
@@ -757,6 +777,7 @@ KTEST(desktop_shows_a_programs_media_island_and_sends_its_controls_back)
     KCHECK(band3 >= 40);                        /* paused: still shown */
     KCHECK(code != 0);                          /* killed, not ended by itself */
     KCHECK(left < 40);
+    KCHECK(stale == 0);                         /* not a row of it left behind */
     KCHECK(!screen_console_detached());
 }
 

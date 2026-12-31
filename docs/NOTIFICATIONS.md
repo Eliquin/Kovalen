@@ -442,33 +442,45 @@ wm/protocol.h "MEDIA SESSIONS"; the library's `wm_media_*` in wm.h).
 - `WM_MEDIA_CLEAR` (45): the session ends. It also ends with the program.
 - One session per program, at most 16 in the desktop. The sender is named
   by the subject the kernel checked, never by the message.
+- A program makes at most 4 new sessions in 10 s (`WM_MEDIA_NEW_MAX`,
+  `WM_MEDIA_NEW_WINDOW_MS`; past it `WM_MEDIA_RULE_RATE`, -EAGAIN), and
+  within the same budget its starts take the island from another
+  program's session (past it, it plays on behind). The person's per-app
+  notification switch counts for media too: a switched-off app's session
+  is refused (`WM_MEDIA_RULE_SWITCHED_OFF`, -EPERM), and one that exists
+  ends within 2 s of the switch (review 3, K1377).
 - Everything is checked as hostile (`wm_media_check`,
   `wm_media_art_check` in user/wm/island.c, the same code in the library
   and the desktop): sizes, states, controls, times (the position never
   past a known length), strict UTF-8 texts without controls and zero after
   their end, reserved fields 0. The cover's memory is checked to be shared
-  memory big enough before it is mapped, then copied into the desktop's
+  memory big enough (and no bigger than the picture's pages: never a big
+  object mapped whole) before it is mapped, then copied into the desktop's
   own buffer and drawn opaque. A refusal comes back as `WM_EV_MEDIA`
   `WM_MEDIA_EV_REFUSED` with its rule.
 - The library fits the title, artist and album (`wm_media_fit`: cut at a
   letter, anything broken or a control becomes U+FFFD): they come from a
   file's tags.
-- Rate: a session's SETs are drawn at most 4 a second (the newest wins),
-  covers copied at most as often. The desktop moves the position on by
+- Rate: a program's SETs are drawn at most 4 a second (the newest wins),
+  counted from its last whichever session it was (a CLEAR starts nothing
+  afresh), covers copied at most as often. Only a change to the session
+  shown (or about to be) redraws anything. The desktop moves the position on by
   itself while playing, so a player sends a SET only when the track, the
   state, the length or the controls change, or after a seek - Music sends
   one when its position drifts more than 1.5 s from the desktop's.
 
 ### 10.2 The island
 
-- Compact (52 px high, 260-420 wide): the cover, "title · artist", a
-  play/pause and X. The pointer resting on it for 300 ms opens it
+- Compact (52 px high, 260-420 wide): the cover, "title · artist", who
+  sent it, small and muted ("· Music", as a program's islands say it),
+  "Agent NAME" in a tag for an agent's program, a play/pause and X. The pointer resting on it for 300 ms opens it
   (440 x 148, over the theme's long motion, at once with reduce motion):
   the big cover, title, artist and album, the progress line with its times
   (a press and drag on it seeks, sent on release, only when the session
   offers seek and knows its length), previous, play/pause and next (each
   only if offered). It shrinks back 400 ms after the pointer leaves.
-- Which session: the one that last started playing (else the newest).
+- Which session: a person's program's before any agent's, then the one
+  that last started playing (else the newest).
 - When it shows: while the session plays; for 2 minutes after it paused
   (`WM_MEDIA_PAUSED_KEEP_MS`: long enough to answer the door and press
   play on it, short enough that a forgotten pause leaves the screen);
@@ -478,8 +490,12 @@ wm/protocol.h "MEDIA SESSIONS"; the library's `wm_media_*` in wm.h).
   playing" (`[notifications] media_island`, on by default), turns it off.
   While a window is full screen it stays away; a media key shows it for
   3 s.
-- X hides it until the next track or until the session plays again after
-  a pause or stop. The music keeps playing.
+- X hides the program's island until its next track or until the person
+  presses play on it themselves (a media key). It is kept with the
+  program, not the session: a CLEAR and a new SET, or the program's own
+  PLAYING, don't undo it. The music keeps playing.
+- A press (or a seek) counts only for the track it began on: a new track
+  arriving between press and release drops it.
 - A double-click on it (not on a control) opens the sender: its window,
   its app's window, or its app started. The island stays.
 
@@ -489,7 +505,9 @@ Play/pause, next, previous and stop on the keyboard (abi/input.h MEDIA
 KEYS, K541) go to the session shown, or - with the island hidden (X, the
 switch, full screen) - to the one that last started playing, and only for
 controls it offers. Stop is the player's own stop, or else a pause (never
-a start). The volume keys stay the desktop's (volume.c).
+a start). The keys never go to an agent's program (with only agents'
+sessions they do nothing); a press on an agent's island's own buttons is
+the person's and goes. The volume keys stay the desktop's (volume.c).
 
 ### 10.4 For agents (K680)
 
@@ -507,7 +525,9 @@ for each session not shown.
 Music publishes its session (the song, its cover once the now-playing bar
 has loaded it, playing or paused, the position) and obeys play/pause,
 next, previous, seek and stop (as a pause). It keeps playing when the
-island is closed. Music is a kui app and ends with the desktop (kui quits
+island is closed. A CLEAR the desktop was too busy for, or a session
+refused for its rate, is sent again at Music's housekeeping (every 2 s);
+`wm_media_clear` keeps the session when the send fails. Music is a kui app and ends with the desktop (kui quits
 on WM_EVENT_GONE), so a desktop restart ends its session with it. kui
 apps get the events with `kui_media_listener(app, msg)` (kui 1.14,
 KUI_WHAT_MEDIA, `m->raw` the `struct wm_media_event`). The Video Player
@@ -522,13 +542,25 @@ KUI_WHAT_MEDIA, `m->raw` the `struct wm_media_event`). The Video Player
   when it is wanted, where a press on the line seeks.
 - `desktop --selftest shell` (mediascene.c): the pictures `shell-media`
   (compact, three themes), `shell-media-open` (three themes),
-  `-paused`, `-long`, `-noart`, `-stack` (with the privacy island and
-  notifications); every refusal with its rule, the session limit, the
+  `-paused`, `-long`, `-noart`, `-agent`, `-stack` (with the privacy
+  island and notifications); every refusal with its rule, the session limit, the
   rate, the clock, opening and shrinking (and with reduce motion), each
   control from the island (only the offered ones), a press dragged off a
   button, the seek, X and its return, the paused grace, stopped, the
   keys (held, Stop as a pause, none without a session), two sessions, the
-  program gone, the switch, Do Not Disturb, the double-click.
+  program gone, the switch, Do Not Disturb, the double-click; review 3
+  (K1377): the rate across a CLEAR, a CLEAR/SET loop neither taking the
+  island nor the keys past the budget, starts that take it counted, the X
+  through a CLEAR and the program's PLAYING (back at the person's play),
+  an agent's session named, never over the person's, never the keys, the
+  per-app switch at the start and while playing, no redraw for a session
+  not shown, memory too big, a port and memory without READ as a cover,
+  the covers' rate and a waiting one closed with its program, a press
+  across a new track, a double-click across two sessions, full screen and
+  a key's 3 s. The islands' damage scene draws the media island frame
+  by frame (in, open, its clock, a seek dragged past both ends, X, the
+  next track, gone; the dark theme and high contrast) against whole
+  repaints.
 - `settings --selftest`: the switch and what it writes.
 - `music --selftest`: the session told, each control obeyed, refusals and
   unknown events ignored, no SET for nothing.
@@ -536,4 +568,4 @@ KUI_WHAT_MEDIA, `m->raw` the `struct wm_media_event`). The Video Player
   (`wmtest media`): the library's refusals, the island shown, opened
   under the pointer, Next pressed and heard by the program (from the
   island), the play/pause key heard (from the key), the island gone with
-  the killed program.
+  the killed program - not one row of it left below the panel.

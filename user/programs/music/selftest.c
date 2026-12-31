@@ -2202,6 +2202,17 @@ static bool test_window(void)
     uint64_t told = app.media_told_at;
     win_play(300);
     CHECK(app.media_told_at == told);
+    /* refused for its rate (songs stopped and started fast): no session
+     * there, so it is told again at the housekeeping */
+    media.raw = &me;
+    me.what = WM_MEDIA_EV_REFUSED;
+    me.rule = WM_MEDIA_RULE_RATE;
+    me.error = -EAGAIN;
+    CHECK(kui_app_deliver(win_app, &media));
+    CHECK(!app.media_on && app.media_retry);
+    struct kui_msg tidy = { .size = sizeof tidy, .msg = MSG_HOUSE };
+    CHECK(kui_app_deliver(win_app, &tidy));
+    CHECK(app.media_on && !app.media_retry && app.media_state == WM_MEDIA_PAUSED);
 
     /* the queue: a row dragged two rows down with the pointer */
     uint32_t ids3[3] = { app.lib.songs[one].id, app.lib.songs[two].id,
@@ -2236,10 +2247,16 @@ static bool test_window(void)
         win_key(KUI_KEY_SPACE, 0);
     win_play(300);
     CHECK(app.player.state == PLAYER_PLAYING);
+    app.media_scene_err = -EAGAIN;      /* the desktop too busy for the CLEAR */
     CHECK(win_act(PATH("music", "body", "top", "main", "header", "actions", "clear"),
                   KUI_ACT_PRESS) == 0);
     CHECK(app.queue.count == 0 && app.player.state == PLAYER_STOPPED && can_undo_clear());
     CHECK(strstr(app.message, "Ctrl+Z") != NULL);
+    CHECK(app.media_on && app.media_retry);     /* the session still stands */
+    app.media_scene_err = 0;
+    struct kui_msg house = { .size = sizeof house, .msg = MSG_HOUSE };
+    CHECK(kui_app_deliver(win_app, &house));
+    CHECK(!app.media_on && !app.media_retry);   /* ended at the housekeeping */
     scene_step(win_app, &win_clock, NULL);
     CHECK(win_act(PATH("music", "body", "top", "main", "header", "actions", "undo"),
                   KUI_ACT_PRESS) == 0);
