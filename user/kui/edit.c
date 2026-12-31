@@ -327,17 +327,27 @@ static int32_t x_of(const struct kui_ui *ui, const struct gfx_font *f, const str
     return gfx_text_width_n(f, e->text + from, at - from);
 }
 
-/* The byte nearest x pixels into the line starting at `from`. */
+/* The byte nearest x pixels into the line starting at `from`. One walk
+ * over the line (audit 15: measuring each offset from the line's start was
+ * O(n^2), 0.4 s a click in a 20 KB line); the same boundaries and the same
+ * tie rule (the earlier one) as x_of measures. */
 static uint32_t at_x(const struct kui_ui *ui, const struct gfx_font *f, const struct kui_node *c,
                      const struct kui_edit *e, uint32_t from, int32_t x)
 {
-    uint32_t end = multiline(c->kind) ? line_end(e, from) : e->len, best = from;
-    int32_t best_gap = x < 0 ? -x : x;
+    uint32_t end = multiline(c->kind) ? line_end(e, from) : e->len;
+    if (!shown_as_dots(ui, c, e))
+        return from + (uint32_t)gfx_text_nearest(f, e->text + from, end - from, x);
+    int32_t dot = kui__px(ui, DOT_POINTS);
+    int64_t best_gap = x < 0 ? -(int64_t)x : x, width = 0;
+    uint32_t best = from;
     for (uint32_t i = from; i < end;) {
         uint32_t next = i + 1;
         while (next < end && ((uint8_t)e->text[next] & 0xC0) == 0x80)
             next++;
-        int32_t gap = x_of(ui, f, c, e, next) - x;
+        width += dot;
+        int64_t gap = width - x;
+        if (gap >= 0 && gap >= best_gap)
+            break;
         gap = gap < 0 ? -gap : gap;
         if (gap < best_gap) {
             best_gap = gap;
@@ -426,7 +436,10 @@ static uint32_t sel_hi(const struct kui_edit *e)
 static bool replace(struct kui_edit *e, const char *bytes, size_t length, uint32_t limit)
 {
     uint32_t lo = sel_lo(e), hi = sel_hi(e);
-    size_t room = limit - (e->len - (hi - lo));
+    /* what stays; the program may have lowered the limit below it (audit
+     * 15: the unsigned difference wrapped and the limit went unkept) */
+    uint32_t kept = e->len - (hi - lo);
+    size_t room = kept >= limit ? 0 : limit - kept;
     if (length > room) {
         length = room;
         while (length > 0 && ((uint8_t)bytes[length] & 0xC0) == 0x80)
@@ -848,6 +861,15 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev)
                     }
             changed = insert(ui, c, e, paste, length);
         }
+        /* it may be a password, or one the person copied (audit 15): wiped
+         * like the edit buffers (K522) before it goes back to the heap */
+        volatile char *wipe = paste;
+        for (size_t i = 0; i < (size_t)limit + 1; i++)
+            wipe[i] = 0;
+#ifdef KUI_HOST
+        if (kui__test_paste_freed != NULL)
+            kui__test_paste_freed(paste, (size_t)limit + 1);
+#endif
         free(paste);
         if (!changed)
             return true;
@@ -927,18 +949,42 @@ int kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum k
     struct kui_edit *e = kui__edit_of(ui, c);
     if (e == NULL)
         return -ENOMEM;
-    if (!set_text(e, text, length, max_of(n)))
+    /* audit 15 (F10, docs/AI.md 3.1): this hand's message carries its own
+     * text, and a message of the person's still waiting keeps the text as
+     * the person left it - so neither gives the other's words under its
+     * own name, however late the program takes them (core.c kui_message).
+     * Made before anything changes: no memory refuses the whole act. */
+    struct kui__text_copy *own = NULL, *before = NULL;
+    int32_t waiting = -1;
+    if (n->p.msg != 0) {
+        own = kui__copy_text(text, (uint32_t)length);
+        waiting = e->pending > 0 ? kui__live_text_slot(ui, n->id) : -1;
+        if (waiting >= 0)
+            before = kui__copy_text(e->text != NULL ? e->text : "", e->text != NULL ? e->len : 0);
+        if (own == NULL || (waiting >= 0 && before == NULL)) {
+            kui__copy_free(own);
+            kui__copy_free(before);
+            return -ENOMEM;
+        }
+    }
+    if (!set_text(e, text, length, max_of(n))) {
+        kui__copy_free(own);
+        kui__copy_free(before);
         return -ENOMEM;
+    }
+    if (before != NULL)
+        kui__keep_text(ui, waiting, before);
     kui__changed(ui);                       /* the box shows it now */
     if (n->p.msg == 0)
         return 0;
     struct kui_msg m = {
         .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
         .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = KUI_EDIT_CHANGED,
-        .text = e->text, .text_len = e->len,
     };
-    if (!kui__post(ui, &m))
+    if (!kui__post_owned(ui, &m, own)) {
+        kui__copy_free(own);
         return -ENOSPC;
+    }
     e->pending++;
     return 0;
 }

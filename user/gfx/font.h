@@ -138,6 +138,13 @@ int32_t gfx_text_width_n(const struct gfx_font *font, const char *text, size_t l
 size_t gfx_text_fit(const struct gfx_font *font, const char *text, size_t length,
                     int32_t max_width);
 
+/* The character boundary (a byte offset into text, 0..length) whose
+ * distance from the line's start, gfx_text_width_n(text, offset), is
+ * nearest x pixels; on a tie the earlier one. One walk over the text, so a
+ * click in a long line costs O(length), not O(length^2) (audit 15). */
+size_t gfx_text_nearest(const struct gfx_font *font, const char *text, size_t length,
+                        int32_t x);
+
 /*
  * Word wrapping: how many bytes of text go on the first line when lines
  * are at most max_width pixels. Breaks after spaces and hyphens and at
@@ -169,6 +176,10 @@ enum gfx_align { GFX_ALIGN_LEFT, GFX_ALIGN_CENTER, GFX_ALIGN_RIGHT };
  * "…" if too wide. For buttons, labels, title bars. */
 void gfx_draw_text_in(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
                       const char *text, enum gfx_align align, uint32_t color);
+/* The _n forms of these three take a length instead of a NUL, so a caller
+ * that measures text_len bytes draws the same bytes (kui, audit 15). */
+void gfx_draw_text_in_n(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
+                        const char *text, size_t length, enum gfx_align align, uint32_t color);
 
 /* A paragraph wrapped to box r's width, from its top; lines below the box
  * are not drawn. Returns the height the whole text needs (also the part
@@ -176,8 +187,13 @@ void gfx_draw_text_in(struct gfx_surface *s, const struct gfx_font *font, struct
 int32_t gfx_draw_text_wrapped(struct gfx_surface *s, const struct gfx_font *font,
                               struct gfx_rect r, const char *text, enum gfx_align align,
                               uint32_t color);
+int32_t gfx_draw_text_wrapped_n(struct gfx_surface *s, const struct gfx_font *font,
+                                struct gfx_rect r, const char *text, size_t length,
+                                enum gfx_align align, uint32_t color);
 
 /* The height gfx_draw_text_wrapped would need, without drawing. */
 int32_t gfx_text_wrapped_height(const struct gfx_font *font, const char *text, int32_t width);
+int32_t gfx_text_wrapped_height_n(const struct gfx_font *font, const char *text, size_t length,
+                                  int32_t width);
 
 #endif

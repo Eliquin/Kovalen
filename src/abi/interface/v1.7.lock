@@ -339,6 +339,99 @@ hwinfo.h:type(struct hwinfo_shutdown, reserved) 4228560087959233995
 hwinfo.h:type(struct hwinfo_shutdown, save_since_ms) 2930216532891176188
 hwinfo.h:type(struct hwinfo_shutdown, waiting_for) 8297014472822945881
 net.h:NET_IPV4(1, 2, 3, 4) 16909060
+protocol.h:WM_EV_ISLAND 137
+protocol.h:WM_ISLANDS_PER_PROGRAM 4
+protocol.h:WM_ISLAND_BODY_MAX 96
+protocol.h:WM_ISLAND_BUSY 65534
+protocol.h:WM_ISLAND_BUTTONS 2
+protocol.h:WM_ISLAND_BUTTON_MAX 20
+protocol.h:WM_ISLAND_CLEAR 43
+protocol.h:WM_ISLAND_EV_BUTTON 1
+protocol.h:WM_ISLAND_EV_CLOSED 2
+protocol.h:WM_ISLAND_EV_ENDED 4
+protocol.h:WM_ISLAND_EV_HIDDEN 3
+protocol.h:WM_ISLAND_EV_REFUSED 5
+protocol.h:WM_ISLAND_FLAGS_KNOWN 3
+protocol.h:WM_ISLAND_MESSAGE 1
+protocol.h:WM_ISLAND_NEW_MAX 4
+protocol.h:WM_ISLAND_NEW_WINDOW_MS 10000
+protocol.h:WM_ISLAND_NO_PROGRESS 65535
+protocol.h:WM_ISLAND_NO_TIME 4294967295
+protocol.h:WM_ISLAND_ONGOING 1
+protocol.h:WM_ISLAND_PER_MILLE 1000
+protocol.h:WM_ISLAND_PROGRESS 2
+protocol.h:WM_ISLAND_QUIET_MS 30000
+protocol.h:WM_ISLAND_REDRAW_HZ 4
+protocol.h:WM_ISLAND_REMINDER 3
+protocol.h:WM_ISLAND_RULE_BODY 8
+protocol.h:WM_ISLAND_RULE_BUTTONS 10
+protocol.h:WM_ISLAND_RULE_FLAGS 4
+protocol.h:WM_ISLAND_RULE_ICON 9
+protocol.h:WM_ISLAND_RULE_ID 2
+protocol.h:WM_ISLAND_RULE_KIND 3
+protocol.h:WM_ISLAND_RULE_LAST 15
+protocol.h:WM_ISLAND_RULE_LIMIT 12
+protocol.h:WM_ISLAND_RULE_NONE 0
+protocol.h:WM_ISLAND_RULE_PROGRESS 5
+protocol.h:WM_ISLAND_RULE_RATE 15
+protocol.h:WM_ISLAND_RULE_RESERVED 11
+protocol.h:WM_ISLAND_RULE_SIZE 1
+protocol.h:WM_ISLAND_RULE_SWITCHED_OFF 13
+protocol.h:WM_ISLAND_RULE_TIME 6
+protocol.h:WM_ISLAND_RULE_TITLE 7
+protocol.h:WM_ISLAND_RULE_UNNAMED 14
+protocol.h:WM_ISLAND_SECONDS_MAX 604800
+protocol.h:WM_ISLAND_SET 42
+protocol.h:WM_ISLAND_TITLE_MAX 48
+protocol.h:WM_ISLAND_URGENT 2
+protocol.h:alignof(struct wm_ev_island) 4
+protocol.h:alignof(struct wm_island_clear) 4
+protocol.h:alignof(struct wm_island_set) 4
+protocol.h:offsetof(struct wm_ev_island, button) 16
+protocol.h:offsetof(struct wm_ev_island, error) 20
+protocol.h:offsetof(struct wm_ev_island, generation) 28
+protocol.h:offsetof(struct wm_ev_island, header) 0
+protocol.h:offsetof(struct wm_ev_island, id) 8
+protocol.h:offsetof(struct wm_ev_island, rule) 24
+protocol.h:offsetof(struct wm_ev_island, what) 12
+protocol.h:offsetof(struct wm_island_clear, header) 0
+protocol.h:offsetof(struct wm_island_clear, id) 8
+protocol.h:offsetof(struct wm_island_clear, reserved) 12
+protocol.h:offsetof(struct wm_island_set, body) 72
+protocol.h:offsetof(struct wm_island_set, buttons) 216
+protocol.h:offsetof(struct wm_island_set, flags) 13
+protocol.h:offsetof(struct wm_island_set, generation) 20
+protocol.h:offsetof(struct wm_island_set, header) 0
+protocol.h:offsetof(struct wm_island_set, icon) 168
+protocol.h:offsetof(struct wm_island_set, id) 8
+protocol.h:offsetof(struct wm_island_set, kind) 12
+protocol.h:offsetof(struct wm_island_set, progress) 14
+protocol.h:offsetof(struct wm_island_set, seconds_left) 16
+protocol.h:offsetof(struct wm_island_set, title) 24
+protocol.h:sizeof(struct wm_ev_island) 32
+protocol.h:sizeof(struct wm_island_clear) 16
+protocol.h:sizeof(struct wm_island_set) 256
+protocol.h:type(struct wm_ev_island, button) 4228560087959233995
+protocol.h:type(struct wm_ev_island, error) 3143511548502526014
+protocol.h:type(struct wm_ev_island, generation) 4228560087959233995
+protocol.h:type(struct wm_ev_island, header) 810741221391130928
+protocol.h:type(struct wm_ev_island, id) 4228560087959233995
+protocol.h:type(struct wm_ev_island, rule) 4228560087959233995
+protocol.h:type(struct wm_ev_island, what) 4228560087959233995
+protocol.h:type(struct wm_island_clear, header) 810741221391130928
+protocol.h:type(struct wm_island_clear, id) 4228560087959233995
+protocol.h:type(struct wm_island_clear, reserved) 4228560087959233995
+protocol.h:type(struct wm_island_set, body) 2192606180170627464
+protocol.h:type(struct wm_island_set, buttons) 2145143124262617473
+protocol.h:type(struct wm_island_set, flags) 8770437006160779238
+protocol.h:type(struct wm_island_set, generation) 4228560087959233995
+protocol.h:type(struct wm_island_set, header) 810741221391130928
+protocol.h:type(struct wm_island_set, icon) 8297014472822945881
+protocol.h:type(struct wm_island_set, id) 4228560087959233995
+protocol.h:type(struct wm_island_set, kind) 8770437006160779238
+protocol.h:type(struct wm_island_set, progress) 2856468399610700180
+protocol.h:type(struct wm_island_set, seconds_left) 4228560087959233995
+protocol.h:type(struct wm_island_set, title) 8297014472822945881
 security_app.h:SECURITY_ALLOW_REMOVABLE 1
 security_app.h:SECURITY_APPS_MAX 128
 security_app.h:SECURITY_APP_CHECK 12

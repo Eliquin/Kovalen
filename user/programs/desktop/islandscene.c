@@ -21,6 +21,10 @@
  *     off and Do Not Disturb (the bell only, the privacy island still up);
  *     reduce motion (no slide); the Classic taskbar's place; the actions
  *     named for the desktop's own (Transfers, Settings > Power).
+ *   THE DAMAGE (K1390): frames drawn only where damage was noted equal a
+ *     whole repaint after every tick - an island shown, gone at its time,
+ *     three and X, the privacy island coming and going, pop-ups off, and
+ *     the bottom right.
  *   LIVE ISLANDS (K1310 step 2; wm/protocol.h "LIVE ISLANDS")
  *     shell-islands-live[-light|-contrast]   a Transfers copy (64 %, three
  *                       minutes left, Stop), a program's busy ring, and a
@@ -481,6 +485,148 @@ static int behaviour(void)
     desktop.work = was_work;
     micpill_scene(NULL, 0, NULL, 0);
     notify_scene_reset();
+    return failures;
+}
+
+/* --------------------------------------------------------- the damage -- */
+
+/*
+ * K1390: what the islands damage is what changed. A second picture is
+ * drawn as the desktop's frames draw: only where damage was noted, frame
+ * after frame (each tick of the main loop one frame), and after every
+ * frame it must equal a whole repaint. A rect short of the island and
+ * its shadow (the bottom cut off), or an island gone without its area
+ * damaged (left on the screen till the pointer passes), shows here as
+ * pixels that differ.
+ */
+static struct gfx_surface inc;          /* the frames' picture */
+
+/* One frame: draw the damage into `inc`, forget it, then compare with a
+ * whole repaint. 0 or 1 (a failure, said with `step`). */
+static int frame_check(struct gfx_surface *screen, const char *step)
+{
+    struct gfx_damage *d = &desktop.display.damage;
+    for (uint32_t k = 0; k < d->count; k++) {
+        gfx_set_clip(&inc, d->rects[k]);
+        compose_scene(&inc);
+    }
+    gfx_damage_clear(d);
+    gfx_reset_clip(&inc);
+    gfx_reset_clip(screen);
+    compose_scene(screen);
+    uint64_t differ = 0;
+    int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = -1, y1 = -1;
+    for (int32_t y = 0; y < screen->height; y++)
+        for (int32_t x = 0; x < screen->width; x++)
+            if (inc.pixels[y * inc.stride + x] != screen->pixels[y * screen->stride + x]) {
+                differ++;
+                x0 = x < x0 ? x : x0;
+                y0 = y < y0 ? y : y0;
+                x1 = x > x1 ? x : x1;
+                y1 = y > y1 ? y : y1;
+            }
+    if (differ == 0)
+        return 0;
+    printf("desktop shell scene: islands: damage: after \"%s\" %llu pixels differ from a whole "
+           "repaint, in %d,%d..%d,%d\n", step, (unsigned long long)differ, x0, y0, x1, y1);
+    /* start again from the truth, so one miss is said once */
+    memcpy(inc.pixels, screen->pixels, (size_t)screen->stride * (size_t)screen->height * 4);
+    return 1;
+}
+
+/* `ms` go by, a frame after each tick (as the main loop draws them). */
+static int frames(struct gfx_surface *screen, uint64_t ms, const char *step)
+{
+    int failures = frame_check(screen, step);
+    uint64_t end = desktop.now + ms;
+    while (desktop.now < end) {
+        uint64_t next = notify_tick();
+        uint64_t step_ms = next < end - desktop.now ? next : end - desktop.now;
+        desktop.now += step_ms > 0 ? step_ms : 1;
+        failures += frame_check(screen, step);
+    }
+    return failures;
+}
+
+/* The pointer moved (the main loop damages the cursor's old and new
+ * places; the islands' own damage is what is checked). */
+static void pointer_damaged(int32_t x, int32_t y, uint32_t buttons, uint32_t changed)
+{
+    damage(gfx_rect_make(desktop.pointer_x - 32, desktop.pointer_y - 32, 96, 96));
+    pointer(x, y, buttons, changed);
+    damage(gfx_rect_make(x - 32, y - 32, 96, 96));
+}
+
+static int damage_scene(struct gfx_surface *screen)
+{
+    int failures = 0;
+    struct panel_shape top;
+    panel_shape_read(&top, "top", 28, 56, true, false, 4);
+    panel_shape_use(&top);
+    desktop.work = panel_work_area();
+    set("popup_position", "taskbar");
+    set_int("popup_distance", 10);
+    pointer(-100, -100, 0, 0);
+    notify_scene_reset();
+    micpill_scene(NULL, 0, NULL, 0);
+    pass(10);
+
+    inc = *screen;
+    inc.pixels = malloc((size_t)screen->stride * (size_t)screen->height * 4);
+    ICHECK(inc.pixels != NULL, "no memory for the damage picture");
+    if (inc.pixels == NULL)
+        return failures;
+    struct gfx_damage saved = desktop.display.damage;
+    gfx_damage_init(&desktop.display.damage, gfx_surface_rect(screen));
+    gfx_reset_clip(&inc);
+    compose_scene(&inc);
+
+    /* one island: in, settled, out at its time */
+    notify_open("Backup finished", "412 files saved", "info", NOTIFY_OPEN_NONE, NULL);
+    failures += frames(screen, 1000, "one island shown");
+    failures += frames(screen, 7000, "its time ran out");
+    ICHECK(lines_with("island") == 0, "the island didn't go: %s", said);
+
+    /* three, then the newest closed with X: the stack moves up */
+    notify_open("One", "1", "info", NOTIFY_OPEN_NONE, NULL);
+    notify_open("Two", "2", "info", NOTIFY_OPEN_NONE, NULL);
+    two_notes();
+    failures += frames(screen, 1000, "three shown");
+    struct gfx_rect first = notify_scene_island_rect("Transfers done", -1);
+    ICHECK(!gfx_rect_empty(first), "no island to close");
+    if (!gfx_rect_empty(first)) {
+        int32_t x = first.x + first.w - 14 - 14, y = first.y + first.h / 2;  /* its X */
+        pointer_damaged(x, y, 0, 0);
+        failures += frames(screen, 200, "the pointer on X");
+        pointer_damaged(x, y, BUTTON_LEFT, BUTTON_LEFT);
+        pointer_damaged(x, y, 0, BUTTON_LEFT);
+        pointer_damaged(-100, -100, 0, 0);
+        failures += frames(screen, 1000, "X: the stack moved up");
+    }
+    /* the privacy island comes and goes: the stack moves down and up */
+    micpill_scene(mic, 1, NULL, 0);
+    failures += frames(screen, 1000, "the privacy island came");
+    micpill_scene(NULL, 0, NULL, 0);
+    failures += frames(screen, 1000, "the privacy island went");
+    /* pop-ups off: all gone at once */
+    settings_set_bool(desktop.settings, "notifications", "popups", false);
+    notify_settings_changed();
+    failures += frames(screen, 500, "pop-ups switched off");
+    settings_remove(desktop.settings, "notifications", "popups");
+    notify_settings_changed();
+    /* from the bottom right: in and out at its time */
+    set("popup_position", "bottom-right");
+    failures += frames(screen, 100, "the place changed");
+    notify_open("Battery at 20 %", "Plug in soon", "info", NOTIFY_OPEN_NONE, NULL);
+    failures += frames(screen, 1000, "shown bottom right");
+    failures += frames(screen, 7000, "gone bottom right");
+    set("popup_position", "taskbar");
+    failures += frames(screen, 100, "the place back");
+
+    notify_scene_reset();
+    free(inc.pixels);
+    inc.pixels = NULL;
+    desktop.display.damage = saved;
     return failures;
 }
 
@@ -1295,6 +1441,7 @@ int islands_scene(struct gfx_surface *screen, const char *folder)
     failures += live_pictures(screen);
     failures += live_behaviour(screen, folder);
     failures += media_scene(screen);    /* K1310 step 3 (mediascene.c) */
+    failures += damage_scene(screen);   /* K1390 (last: it moves the scene's clock on) */
     micpill_scene(NULL, 0, NULL, 0);
     notify_scene_reset();
     if (desktop.settings != NULL)

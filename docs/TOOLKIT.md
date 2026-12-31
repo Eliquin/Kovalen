@@ -246,7 +246,14 @@ int main(void)
 `kui_undoable` is the undo hook (C3): the toolkit keeps the state as it
 was before that message, and Ctrl+Z / Ctrl+Y move through the steps
 (typing in one text box is one step; each step says who acted, so an
-agent's work can be shown and taken back). Timers (`kui_timer_start`)
+agent's work can be shown and taken back). **The state's size** (audit
+15, r4 A3): with a `state_size`, kui copies the state before every
+message - pointer moves and frames included - since it can't know in
+advance whether update will call `kui_undoable`; keep it small (a budget
+of 64 KiB: a copy of that is a few microseconds; today's apps hold a few
+KiB). Big data the person doesn't undo (a picture, a file's bytes, a
+list of thousands) belongs outside the state, in the program's own
+memory, and `state_size` 0 copies nothing. Timers (`kui_timer_start`)
 and `kui_post` (from any thread) arrive as messages like any other; a
 tick takes at most 64 posts, so a busy thread can't keep input and timers
 waiting (K524). **Tasks (TK8a).** Work that would hold the UI thread -
@@ -294,7 +301,10 @@ and the host tests run it.
   in the meaning tree (role `command`, `shortcut="Ctrl+S"`). A
   breadcrumb's path box takes Ctrl+L. `kui_shortcut_name` and
   `kui_shortcut_parse` turn keys into "Ctrl+Shift+S" and back, for
-  menus' `.detail` and layout files.
+  menus' `.detail` and layout files. Besides letters, function and named
+  keys, the digit row and `=`, `+`, `-`, `,` can be shortcuts (audit 15:
+  "Ctrl+1", "Ctrl+Plus", "Ctrl+Minus", "Ctrl+=", "Ctrl+,"); like a
+  letter, each needs Ctrl or Alt.
 - **Access keys** (the owner chose Windows' way). A menu title's or
   item's label marks its letter with `&` ("&File"; "&&" is a plain `&`;
   with no mark, the first letter or digit counts). The mark is never
@@ -525,7 +535,15 @@ runs:
 - The meaning tree says it: `agents=on|paused|off` on its first line,
   `for=person` on each element agents can't act on.
 - A task started while update handles an agent's message comes back as
-  the agent's (`.source`, `.agent`), so its undo step says who.
+  the agent's (`.source`, `.agent`), so its undo step says who; so do a
+  timer started and a `kui_post` made there, and a post from such a
+  task's work (audit 15).
+- Undo keeps hands apart (audit 15): typing into one box is one step
+  only while the same source and agent type; an agent's change to the
+  box the person types in is a step of its own, and undone alone.
+- A text message keeps its writer's text: a message of the person's
+  still waiting when an agent writes the box gives the person's text,
+  and the agent's gives the agent's (audit 15).
 
 What comes with the AI layer, on top of this: the way an agent outside
 the program reaches a window (through the desktop, its identity checked
@@ -1533,7 +1551,9 @@ carries this into apps:
   toolkit uses them, so apps can't go round them.
 - **Password fields** are drawn and read by the toolkit: the text never
   appears in the accessibility tree, can't be copied out (K300 already
-  does this), and is wiped after use.
+  does this), and is wiped after use - Ctrl+V's buffer too (audit 15). A
+  password box with no `.name` is named by its placeholder, or not at all,
+  never by its text as other controls are (audit 15).
 - **Asking for root** goes through one system dialog (TK5c, done),
   never through an app drawing its own password prompt. A program asks
   the desktop (`wm_ask_root()`, WM_CHOOSE with mode WM_CHOOSE_ROOT,

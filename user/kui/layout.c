@@ -165,8 +165,8 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
     case KUI_TEXT: {
         const struct gfx_font *f = kui__font(ui, n);
         h = (n->p.flags & KUI_WRAP) && n->text_len > 0
-            ? gfx_text_wrapped_height(f, kui__text(ui, n),
-                                      n->r.w - pad_x(ui, n) > 0 ? n->r.w - pad_x(ui, n) : 1)
+            ? gfx_text_wrapped_height_n(f, kui__text(ui, n), n->text_len,
+                                        n->r.w - pad_x(ui, n) > 0 ? n->r.w - pad_x(ui, n) : 1)
             : f->line_height;
         break;
     }
@@ -718,6 +718,7 @@ static void place_layer(struct kui_ui *ui, int32_t l)
 
 void kui__place(struct kui_ui *ui)
 {
+    ui->ink = KUI__INK_NONE;            /* the diff finds where things paint */
     struct kui_node *root = &ui->nodes[0];
     root->r.x = root->r.y = 0;
     root->clip = gfx_rect_make(0, 0, ui->width, ui->height);

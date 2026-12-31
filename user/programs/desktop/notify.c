@@ -535,7 +535,7 @@ static void islands_layout_at(int32_t px, int32_t py)
      * damage is merged per frame, so an unchanged area costs nothing more
      * than the rectangle */
     media_placed(is.media);
-    covered = gfx_rect_empty(covered) ? covered : gfx_rect_inset(covered, -14);
+    covered = island_reach(covered);
     struct gfx_rect was = is.drawn;
     bool same = was.x == covered.x && was.y == covered.y && was.w == covered.w &&
                 was.h == covered.h;
@@ -752,7 +752,7 @@ void notify_draw(struct gfx_surface *s)
     for (int k = is.count - 1; k >= 0; k--) {        /* the newest on top */
         const struct island *i = &is.q[k];
         struct gfx_rect r = shown_rect(i);
-        if (gfx_rect_empty(r) || gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, -14),
+        if (gfx_rect_empty(r) || gfx_rect_empty(gfx_rect_intersect(island_reach(r),
                                                                    s->clip)))
             continue;
         draw_island(s, i, r);
@@ -1554,7 +1554,7 @@ static void live_apply(struct live *l)
     if (k < 0)
         return;
     struct island *i = &is.q[k];
-    damage(gfx_rect_inset(shown_rect(i), -14));
+    damage(island_reach(shown_rect(i)));
     uint8_t changed = (uint8_t)((i->n.flags ^ l->n.flags) & (WM_ISLAND_ONGOING | WM_ISLAND_URGENT));
     i->n = l->n;
     if (i->button_hover >= 0 && l->n.buttons[i->button_hover][0] == '\0')
@@ -1571,7 +1571,7 @@ static void live_apply(struct live *l)
     islands_changed();                  /* its width may have grown */
     k = island_find(l->n.seq);
     if (k >= 0)
-        damage(gfx_rect_inset(shown_rect(&is.q[k]), -14));
+        damage(island_reach(shown_rect(&is.q[k])));
 }
 
 /* Pop-ups now? And for how long (0: until closed). */
@@ -2210,7 +2210,7 @@ static uint64_t tick_do(void)
         if (i->deadline != 0 && i->deadline - desktop.now < next)
             next = i->deadline - desktop.now;
         if (moving(i)) {
-            damage(gfx_rect_inset(gfx_rect_union(i->from, i->target), -14));
+            damage(island_reach(gfx_rect_union(i->from, i->target)));
             if (next > FRAME_MS)
                 next = FRAME_MS;
         }

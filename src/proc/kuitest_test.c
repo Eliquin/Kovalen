@@ -1,8 +1,9 @@
 /*
  * kuitest_test.c - runs Kovalen UI's on-Kovalen checks: `kuitest
  * --selftest` (user/programs/kuitest.c), and the two example apps'
- * self-tests (kuicounter, kuitodo: TK3), and the toolkit's benchmarks
- * once, quickly (kuibench --selftest: TK8s).
+ * self-tests (kuicounter, kuitodo: TK3), the toolkit's benchmarks
+ * once, quickly (kuibench --selftest: TK8s), and kui_run's end with a
+ * task still working (kuitodo --exit-test: audit 15, X14).
  *
  * kuitest reads the shipped themes from /res/themes, draws the toolkit's
  * sample window in the dark and light themes at 100% and 150% with the
@@ -23,6 +24,9 @@
 #include "sched/thread.h"
 #include "abi/program.h"
 #include "proc/port.h"
+#include "mm/kheap.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
 
 #define GOLDEN_FOLDER "/disk/Kovalen Golden"
 
@@ -168,4 +172,67 @@ KTEST(the_toolkit_runs_an_app_in_a_window)
     process_release(desktop);
     vfs_unlink("/tmp/kuitodo.ready");
     input_reset_state();
+}
+
+/* Audit 15, X14: kui_run closes its windows before it waits for a task
+ * still at work. `kuitodo --exit-test` quits with a task running; the task,
+ * once kui_run waits for it, asks the desktop whether the window is still
+ * listed and writes the answer: "closed" (before the fix, "shown": a stuck
+ * task kept a frozen window on the screen). */
+static bool exited_text(char *out, size_t size)
+{
+    void *data = NULL;
+    size_t n = 0;
+    if (vfs_read_whole("/tmp/kuitodo.exited", size - 1, &data, &n) < 0)
+        return false;
+    memcpy(out, data, n);
+    out[n] = 0;
+    kfree(data);
+    return true;
+}
+
+KTEST(the_toolkit_closes_its_windows_before_waiting_for_tasks)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    vfs_unlink("/tmp/kuitodo.exited");
+    static const char *const desktop_argv[] = { "desktop" };
+    struct process *desktop;
+    KCHECK_EQ(process_spawn_flags("desktop", desktop_argv, 1, NULL, "/", SPAWN_FOREGROUND,
+                                  &desktop), 0);
+    if (desktop == NULL)
+        return;
+    for (int i = 0; i < 200; i++) {     /* until it publishes its port */
+        struct port *port = port_lookup("desktop");
+        if (port != NULL) {
+            kobject_put(&port->object);
+            break;
+        }
+        thread_sleep_ms(50);
+    }
+    static const char *const argv[] = { "kuitodo", "--exit-test" };
+    struct process *app = NULL;
+    KCHECK_EQ(process_spawn("kuitodo", argv, 2, NULL, &app), 0);
+    int code = -1;
+    if (app != NULL) {
+        if (process_wait(app, &code, false, timer_deadline_ms(25000)) != 0) {
+            process_kill(app);
+            process_wait(app, &code, false, WAIT_FOREVER);
+            code = -1;
+        }
+        process_release(app);
+    }
+    KCHECK_EQ(code, 0);
+    char seen[16] = "";
+    KCHECK(exited_text(seen, sizeof seen));
+    KCHECK(strcmp(seen, "closed") == 0);
+    if (strcmp(seen, "closed") != 0)
+        kprintf("kuitodo --exit-test: the window was %s while kui_run waited for its task\n",
+                seen[0] != 0 ? seen : "(not written)");
+    process_kill(desktop);
+    int desktop_code;
+    process_wait(desktop, &desktop_code, false, timer_deadline_ms(5000));
+    process_set_foreground(0);
+    process_release(desktop);
+    vfs_unlink("/tmp/kuitodo.exited");
 }

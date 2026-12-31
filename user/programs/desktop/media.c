@@ -252,7 +252,7 @@ static void apply(struct session *s)
     s->position_at = desktop.now;
     if (!md.seeking || md.shown != s)
         md.seek_ms = 0;
-    damage(gfx_rect_inset(md.placed, -14));
+    damage(island_reach(md.placed));
     notify_islands_changed();
 }
 
@@ -290,7 +290,7 @@ static void art_copy(struct session *s)
     handle_close(handle);
     if (err < 0)
         tell(s->client, WM_MEDIA_EV_REFUSED, 0, 0, err, WM_MEDIA_RULE_ART);
-    damage(gfx_rect_inset(md.placed, -14));
+    damage(island_reach(md.placed));
 }
 
 static void set_message(struct client *c, const char *subject, const char *agent_name,
@@ -362,7 +362,7 @@ static void art_message(struct client *c, const struct wm_media_art *m, size_t s
     art_drop_pending(s);                /* a newer one replaces one waiting */
     if (none) {
         s->has_art = false;
-        damage(gfx_rect_inset(md.placed, -14));
+        damage(island_reach(md.placed));
         return;
     }
     s->art_msg = *m;
@@ -853,7 +853,7 @@ void media_draw(struct gfx_surface *s)
     struct gfx_rect r = md.placed;
     struct session *se = md.shown;
     if (se == NULL || gfx_rect_empty(r) ||
-        gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, -14), s->clip)))
+        gfx_rect_empty(gfx_rect_intersect(island_reach(r), s->clip)))
         return;
     draw_island_surface(s, r, look.island_edge, look.high_contrast ? 2 : 1);
     draw_art(s, se, art_rect(r));
@@ -901,14 +901,14 @@ bool media_pointer(const struct input_event *e)
             if (offers(s, MP_LINE))
                 tell(s->client, WM_MEDIA_EV_SEEK, WM_MEDIA_FROM_ISLAND, md.seek_ms, 0, 0);
             md.seek_ms = 0;
-            damage(gfx_rect_inset(r, -2));
+            damage(r);                  /* (its controls are inside it) */
         }
         return true;
     }
     enum part p = part_at(s, r, e->x, e->y);
     if (p != md.hot) {
         md.hot = p;
-        damage(gfx_rect_inset(r, -2));
+        damage(r);                  /* (its controls are inside it) */
     }
     if (p == MP_NONE) {
         if (release)
@@ -921,11 +921,11 @@ bool media_pointer(const struct input_event *e)
             md.seeking = true;
             md.seek_ms = island_media_seek_at(e->x, x0, x1 - x0, s->now.length_ms);
         }
-        damage(gfx_rect_inset(r, -2));
+        damage(r);                  /* (its controls are inside it) */
     } else if (release) {
         enum part was = md.down;
         md.down = MP_NONE;
-        damage(gfx_rect_inset(r, -2));
+        damage(r);                  /* (its controls are inside it) */
         if (was != p)
             return true;
         if (p == MP_X) {

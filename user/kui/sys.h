@@ -64,6 +64,12 @@ static inline void kui__thread_join(kui__thread t)
 {
     pthread_join(t, NULL);
 }
+/* The calling thread, as a number that is never 0 (audit 15: kui_post
+ * asks which thread posts, to tell whose doing the message is). */
+static inline uint64_t kui__thread_me(void)
+{
+    return (uint64_t)(uintptr_t)pthread_self() | (1ull << 63);
+}
 #else
 typedef thread_t kui__thread;
 static inline int kui__thread_start(kui__thread *t, int (*fn)(void *), void *arg)
@@ -73,6 +79,10 @@ static inline int kui__thread_start(kui__thread *t, int (*fn)(void *), void *arg
 static inline void kui__thread_join(kui__thread t)
 {
     thread_join(t, NULL);
+}
+static inline uint64_t kui__thread_me(void)
+{
+    return (uint64_t)thread_self() | (1ull << 63);
 }
 #endif
 

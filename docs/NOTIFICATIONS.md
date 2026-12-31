@@ -193,6 +193,12 @@ read from it, and pressing another app's island stays person-only.
   nothing to open, until-closed, pop-ups off and Do Not Disturb (the
   privacy island still up), reduce motion, the Classic taskbar's place.
 - `settings --selftest`: the Pop-ups rows, what each writes, refusals.
+- `desktop --selftest shell`, the damage (K1390): a second picture drawn
+  only where damage was noted, a frame per tick, must equal a whole
+  repaint after every frame - one island shown and gone at its time,
+  three and X, the privacy island coming and going, pop-ups off, the
+  bottom right. Every island's damage and draw test covers the island
+  and its shadow (`island_reach`, desktop.h).
 - `desktop --selftest shell`, live islands (section 9.7).
 
 ## 9. Live islands (K1310 step 2)
