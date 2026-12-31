@@ -12,6 +12,8 @@
  *     /disk/Kovalen/av       the clips, NAME.ref, NAME.cref, list.txt and
  *                            bench.mp4 (1080p H.264)
  *     /disk/Kovalen/avbad    the clips cut short and with bytes flipped
+ *     /disk/Kovalen/avremoved files in the formats removed on purpose
+ *                            (K1164): RealMedia, H.261, Cinepak, ...
  * Without them (no ffmpeg on the build machine) the tests say so and pass.
  *
  * The checks run inside avtest (user/musl/tests/avtest.c), which says
@@ -30,6 +32,7 @@
 
 #define AV_DIR      "/disk/Kovalen/av"
 #define AV_BAD_DIR  "/disk/Kovalen/avbad"
+#define AV_REMOVED_DIR "/disk/Kovalen/avremoved"
 #define AV_OUT      "/tmp/avtest.out"
 
 static bool have_clips(void)
@@ -135,6 +138,72 @@ KTEST(ffmpeg_ends_cleanly_on_damaged_clips)
     const char *argv[] = { "avtest", "--hostile", AV_BAD_DIR };
     int code = run_avtest(argv, 3, 900);
     KCHECK(avtest_passed(code, false, 2));
+}
+
+/* Files in the formats Kovalen's FFmpeg leaves out on purpose (K1164,
+ * user/include/av_removed.h) are refused with a sentence that names the
+ * format and the rule, never with FFmpeg's generic words ("Invalid data
+ * found when processing input", "no decoder"): a container FFmpeg can no
+ * longer open (RealMedia, raw H.261) is recognised by its first bytes; a
+ * removed decoder in a kept container (Cinepak, MS-MPEG-4 v2 in AVI) is
+ * named by its stream, and with nothing else to decode the file is
+ * refused (exit 1); beside a stream that still plays (SVQ1 with PCM sound
+ * in MOV) its own line says why and the rest decodes (exit 0). With the
+ * old decoders built in again these files would decode, and the test
+ * fails too. */
+static const struct removed_case {
+    const char *name;
+    const char *format;     /* the sentence's first words */
+    int exit_code;
+    const char *where;      /* what comes just before the sentence */
+} removed_cases[] = {
+    { "rv20-ra144.rm", "RealMedia video", 1, "avtest: " AV_REMOVED_DIR "/rv20-ra144.rm: " },
+    { "h261.h261", "H.261 video", 1, "avtest: " AV_REMOVED_DIR "/h261.h261: " },
+    { "cinepak.avi", "Cinepak video", 1, "avtest: " AV_REMOVED_DIR "/cinepak.avi: " },
+    { "msmpeg4v2.avi", "MS-MPEG-4 v2 video", 1, "avtest: " AV_REMOVED_DIR "/msmpeg4v2.avi: " },
+    { "svq1-pcm.mov", "Sorenson video", 0, " video svq1: " },
+};
+
+KTEST(ffmpeg_refuses_removed_formats_by_name)
+{
+    if (!have_clips())
+        return;
+    unsigned present = 0;
+    for (size_t i = 0; i < sizeof removed_cases / sizeof removed_cases[0]; i++) {
+        const struct removed_case *c = &removed_cases[i];
+        char path[128];
+        ksnprintf(path, sizeof path, "%s/%s", AV_REMOVED_DIR, c->name);
+        struct file_info info;
+        if (vfs_stat(path, &info) < 0) {
+            kprintf("avtest: %s not on the test disk (the build machine's ffmpeg "
+                    "could not make it: build/video-clips/report.txt)\n", path);
+            continue;
+        }
+        present++;
+        const char *argv[] = { "avtest", path };
+        int code = run_avtest(argv, 2, 120);
+        void *data = NULL;
+        size_t size = 0;
+        vfs_read_whole(AV_OUT, 1 << 20, &data, &size);
+        const char *text = data != NULL ? data : "";
+        char want[192];
+        ksnprintf(want, sizeof want, "%s%s is not supported: its decoders were removed "
+                  "for security\n", c->where, c->format);
+        bool named = find_text(text, size, want) != NULL;
+        if (!named || code != c->exit_code) {
+            kprintf("avtest %s: exit %d (want %d); wanted the line \"%s\"; it said:\n",
+                    c->name, code, c->exit_code, want);
+            char shown[1024] = { 0 };
+            memcpy(shown, text, size < sizeof shown - 1 ? size : sizeof shown - 1);
+            kprintf("%s\n", shown);
+        }
+        kfree(data);
+        vfs_unlink(AV_OUT);
+        KCHECK(named);
+        KCHECK_EQ(code, c->exit_code);
+    }
+    if (present == 0)
+        KSKIP("no files in removed formats on the test disk (" AV_REMOVED_DIR ")");
 }
 
 /* The benchmark runs: 1080p H.264 decoded once through, then again

@@ -314,7 +314,11 @@ This builds what a musl app links against, then writes
   `transfer/batch.h`; below).
 * FFmpeg's and dav1d's static libraries (docs/MUSL.md section 8.5).
   `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch them into
-  `external/` and check their checksums.
+  `external/` and check their checksums. Some old formats are left out
+  on purpose (K1164: RealMedia, Indeo, Sorenson, Cinepak, H.261, VP6/VP7
+  and others); `av_removed.h` (header-only, on `KOVALEN_MUSL_CFLAGS`'s
+  path) gives the sentence that names such a file's format, so an app
+  says why instead of FFmpeg's generic "invalid data".
 
 `build/app-sdk.mk` (rules in `user/musl/sdk.mk`) is a file of make
 variables. **Every path in it is absolute**, so an app repository simply

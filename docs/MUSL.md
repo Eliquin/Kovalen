@@ -1717,11 +1717,21 @@ build machine's `pkg-config` (`PKG_CONFIG_LIBDIR=build/musl/av/lib/pkgconfig`,
 --disable-hwaccels --disable-debug --enable-pthreads --enable-x86asm --x86asmexe=nasm
 --disable-everything --enable-libdav1d --enable-protocol=file
 --enable-demuxer=matroska,mov,avi,mpegts,mpegps,mpegvideo,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf
+--enable-demuxer=h264,hevc,vvc,m4v,obu,ivf,mxf,nut,yuv4mpegpipe,dv,wtv,vc1,vc1t,h263
+--enable-demuxer=caf,aiff,ape,tta,wv,dts,truehd,eac3,ac3,mlp,w64,amr,mpc,mpc8,xwma
+--enable-demuxer=microdvd,subviewer,subviewer1,sami,mpl2,realtext,pjs,jacosub,vplayer,stl
 --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v3,theora,mjpeg
+--enable-decoder=vvc,vc1,wmv1,wmv2,wmv3,h263,h263p,flv
+--enable-decoder=prores,dnxhd,dvvideo,ffv1,huffyuv,ffvhuff,utvideo,rawvideo
 --enable-decoder=aac,aac_latm,ac3,eac3,dca,mp3,mp2,opus,vorbis,flac,alac,truehd,wmav2,'pcm_*'
+--enable-decoder=wmav1,wmapro,wmalossless,amrnb,amrwb
+--enable-decoder=ape,wavpack,tta,tak,mp1,gsm,adpcm_ms,adpcm_ima_wav,speex,mlp
 --enable-decoder=subrip,srt,ass,ssa,movtext,webvtt,dvdsub,pgssub
+--enable-decoder=dvbsub,text,microdvd,subviewer,subviewer1,sami,xsub,mpl2,realtext,pjs
+--enable-decoder=jacosub,vplayer,stl,ccaption
 --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,vp3,aac,aac_latm,ac3,dca
 --enable-parser=mpegaudio,opus,vorbis,flac,mlp,dvdsub
+--enable-parser=vvc,vc1,h263,dnxhd,prores,dvbsub,gsm,amr,tak,ffv1
 --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe_split
 --enable-bsf=extract_extradata,av1_frame_split
 ```
@@ -1733,10 +1743,37 @@ if configure stops saying "License: LGPL version 2.1 or later"; no
 programs, devices, filters, network or GPU decoding (no GPU driver);
 `--disable-debug` (DWARF would quadruple the libraries); threads and the
 x86 SIMD code because 1080p on the processor needs every core and AVX2.
-In: 70 decoders (configure adds `h263` for MPEG-4 and MS-MPEG-4, `vp3`
-for Theora; 36 of them PCM variants), 16 demuxers (MKV/WebM, MP4/MOV,
-AVI, MPEG-TS, MPEG-PS, MPEG video (which MPEG-PS needs to find MPEG-1/2 pictures, K342), Ogg, FLV, WAV, MP3, AAC, FLAC, SRT, ASS, WebVTT,
-ASF/WMA), 19 parsers, 6 bitstream filters, the `file` protocol. AV1 is
+In (FFmpeg's `config_components.h` after configure): 114 decoders
+(configure adds `vp3` for Theora; many of them PCM variants), 55
+demuxers, 29 parsers, 7 bitstream filters, the `file` protocol. The
+first line of each kind is the original set (MKV/WebM, MP4/MOV, AVI,
+MPEG-TS, MPEG-PS, MPEG video (which MPEG-PS needs to find MPEG-1/2
+pictures, K342), Ogg, FLV, WAV, MP3, AAC, FLAC, SRT, ASS, WebVTT,
+ASF/WMA); the rest came with the Video Player's maturing (K890): Windows
+Media video (WMV1-3, VC-1), VVC, H.263 and Sorenson H.263 in FLV, the
+studio formats (ProRes, DNxHD, DV, FFV1, HuffYUV, UtVideo), WMA 1/Pro/
+Lossless, AMR, APE, WavPack, TTA, TAK, MP1, GSM, ADPCM, Speex, MLP, DVB
+subtitles, closed captions and ten text subtitle formats.
+
+**Left out on purpose (K1164, owner, 31 December 2026).** K890 had
+also enabled RealMedia (the `rm` demuxer, RealVideo 1-4, Cook,
+RealAudio 14.4/28.8, SIPR, ATRAC3/3+, and the `cook`, `rv34` and `sipr`
+parsers), Indeo 3-5, Sorenson SVQ1/SVQ3, Cinepak, Motion JPEG-B,
+QuickTime Animation (`qtrle`), H.261 (demuxer, decoder, parser), Intel
+H.263 (`h263i`), MS-MPEG-4 v1/v2 and On2 VP6/VP7. These old decoders
+have a long record of security holes, run unsandboxed inside the player,
+and nothing tracks FFmpeg's advisories for the pinned version, so they
+are gone (140 decoders, 57 demuxers and 33 parsers before). None of the
+kept parts selects one of them in configure. A program does not fail
+on such a file with FFmpeg's generic words: `user/include/av_removed.h`
+(header-only, in the app SDK) gives the sentence for a removed codec id
+(`av_removed_codec`: "Cinepak video is not supported: its decoders were
+removed for security") and, after `avformat_open_input` failed with
+`AVERROR_INVALIDDATA`, for a removed container recognised by its first
+bytes (`av_removed_file`: RealMedia's `.RMF`/`.ra`, raw H.261's picture
+and group start codes). avtest and the Video Player use it. Kept: the
+`realtext` subtitle format (plain text, its own demuxer), H.263 and FLV's
+Sorenson H.263, MS-MPEG-4 v3 and WMV1-3. AV1 is
 dav1d (FFmpeg's own AV1 decoder only drives GPUs); `mp3` and `mp2` are
 FFmpeg's fixed-point decoders. musl's `iconv` is used (configure probes
 the C library's own even with `--disable-autodetect`), so subtitles can
@@ -1788,7 +1825,7 @@ size, as on any static build.)
 * `--cpuflags FLAGS` first restricts FFmpeg's SIMD (`0` = plain C).
 
 **Tests.** `tests/make-video-clips.py` (run by `make` before the QEMU
-tests; skipped without an `ffmpeg` on the build machine) makes 34 clips
+tests; skipped without an `ffmpeg` on the build machine) makes 35 clips
 with the build machine's ffmpeg (6.1 here, with libx264, libx265,
 libvpx, libaom, SVT-AV1, libtheora, libvorbis, libopus, libmp3lame and
 its own encoders): 320x240, 25 pictures/s, 2 s, stereo 48 kHz (5.1 for
@@ -1796,7 +1833,7 @@ E-AC-3, DTS, TrueHD), subtitle tracks in MP4 (mov_text), MKV (SRT and
 ASS), WebM (WebVTT) and picture subtitles in MKV (PGS copied, and DVD
 `dvdsub` encoded, from a PGS stream the script builds by hand: ffmpeg
 can't turn text into bitmap subtitles; K340) - H.264 (8- and 10-bit) in MP4, MKV, FLV and
-MPEG-TS (AAC-LATM), HEVC (8- and 10-bit), VP8, VP9, AV1 (8- and 10-bit),
+MPEG-TS (AAC-LATM), Sorenson H.263 with MP3 in FLV, HEVC (8- and 10-bit), VP8, VP9, AV1 (8- and 10-bit),
 MPEG-4, MS-MPEG-4 v3 and MP3 in AVI, MPEG-2 in TS, MPEG-1 in PS, Theora
 in Ogg, MJPEG in AVI and MOV, and sound alone: DTS, TrueHD, ALAC, WMA v2,
 FLAC, PCM s16 and f32, MP3, MP2, ADTS AAC, Opus, Vorbis; and SRT and ASS
@@ -1816,7 +1853,8 @@ sound decoders to the bit (the decoders run with
 within rounding (the same frames and sizes, MD5s aside, the sums within
 one per sample). Clips with float sound keep the plain C listing too
 (`NAME.cref`). `tests/run-tests.sh` puts them on the host-made FAT32 disk
-(`Kovalen/av`, the damaged copies in `Kovalen/avbad`, about 11.5 MB).
+(`Kovalen/av`, the damaged copies in `Kovalen/avbad`, about 11.5 MB;
+the files in removed formats in `Kovalen/avremoved`, K1164).
 KTESTs in `src/proc/avtest_test.c`:
 
 * `ffmpeg_and_dav1d_decode_every_clip_as_on_the_build_machine`:
@@ -1833,6 +1871,12 @@ KTESTs in `src/proc/avtest_test.c`:
   0.5% of its bits flipped), each in its own process with a 120 s limit;
   each must end by itself with exit 0 (decoded what it could) or 1
   (refused) - no signal, no hang.
+* `ffmpeg_refuses_removed_formats_by_name`: the files in
+  `Kovalen/avremoved` (made by the same script: RealVideo 2 with
+  RealAudio 14.4 in RealMedia, raw H.261, Cinepak and MS-MPEG-4 v2 in
+  AVI, SVQ1 with PCM in MOV; K1164) are each named by `avtest FILE` with
+  the sentence of `av_removed.h` - refused with exit 1, or for the MOV,
+  its video stream's line naming the format while the sound decodes.
 * `avtest_bench_decodes_1080p`: `avtest --bench bench.mp4 0`.
 
 **Results** (QEMU 8.2 without KVM, `make test-one`): with 1 processor
@@ -1865,10 +1909,12 @@ QEMU 8.2's emulation of that AVX2 sequence, not Kovalen: the default
 processor (`qemu64`, no AVX2) the tests use is unaffected. On the Legion
 `avtest --verify` on the clips would settle it.
 
-**Sizes.** The libraries (no DWARF): libavcodec.a 10.5 MB, libdav1d.a
-3.6 MB, libswscale.a 2.9 MB, libavutil.a 1.5 MB, libavformat.a 1.3 MB,
-libswresample.a 0.2 MB. avtest: 16.5 MB as linked, 15.2 MB as shipped
-(debug info stripped; its code is 11.4 MB). It is on the test ISO only
+**Sizes.** The libraries (no DWARF), with K890's formats and without
+K1164's: libavcodec.a 13.8 MB (14.9 MB before K1164), libdav1d.a 3.6
+MB, libswscale.a 2.9 MB, libavutil.a 1.5 MB, libavformat.a 1.7 MB (1.8),
+libswresample.a 0.2 MB: 23.8 MB in all (24.9 before K1164; 20.1 before
+K890). avtest: 19.3 MB as linked, 16.2 MB stripped (16.9 before K1164;
+its code 15.8 MB, 16.5 before). It is on the test ISO only
 (K332: until then both ISOs carried it, `kovalen.iso` 42.1 MB with it, and
 it was in memory at every boot; without it `kovalen.iso` is 32 MB). The clips on the test disk: 11.5 MB.
 

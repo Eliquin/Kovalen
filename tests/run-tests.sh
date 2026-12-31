@@ -231,7 +231,8 @@ PY
     fi
     # The video clips (tests/make-video-clips.py, made by the GNUmakefile
     # with this machine's ffmpeg) in Kovalen/av with their references and
-    # the 1080p benchmark clip, their damaged copies in Kovalen/avbad
+    # the 1080p benchmark clip, their damaged copies in Kovalen/avbad, the
+    # files in formats removed on purpose (K1164) in Kovalen/avremoved
     # (src/proc/avtest_test.c).
     if [ -f build/video-clips/.made ]; then
         MTOOLS_SKIP_CHECK=1 mmd -D s -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen \
@@ -242,6 +243,11 @@ PY
             build/video-clips/clips/* build/video-clips/bench.mp4 ::/Kovalen/av/
         MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
             build/video-clips/bad/* ::/Kovalen/avbad/
+        if [ -n "$(ls -A build/video-clips/removed 2>/dev/null)" ]; then
+            MTOOLS_SKIP_CHECK=1 mmd -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen/avremoved
+            MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
+                build/video-clips/removed/* ::/Kovalen/avremoved/
+        fi
     fi
     # Apps of other repositories (docs/APPS-SDK.md): TEST_KAPPS="a.kapp
     # b.kapp" puts them in Kovalen/extapps, where the app test runner
