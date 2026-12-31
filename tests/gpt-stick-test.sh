@@ -257,8 +257,10 @@ gated() {
         echo "the USB disks were not read-only (was usbdisk=rw given?)"
     elif ! grep -q "read-only (boot option nvme=rw to write)" <<<"$t"; then
         echo "the NVMe SSD was not read-only"
-    elif ! grep -q "usb0: its own space, from [0-9]* MiB to its end, may be written" <<<"$t"; then
-        echo "the stick's own space was not allowed - $(grep -m1 "usb0: another disk looks" <<<"$t")"
+    # (Two sticks are found side by side, each by its own thread, so which
+    # one is usb0 is a race: the boot stick is named by what the log says.)
+    elif ! grep -q "usb[0-9]*: its own space, from [0-9]* MiB to its end, may be written" <<<"$t"; then
+        echo "the stick's own space was not allowed - $(grep -m1 "usb[0-9]*: another disk looks" <<<"$t")"
     fi
 }
 # start_changed A B: the sectors of the first 15 (sector 0, the main GPT)
@@ -386,7 +388,7 @@ elif ! blank "$W/other-usb.img"; then
     v="FAIL: the other USB disk was written to"
 elif ! blank "$W/nvme.img"; then
     v="FAIL: the NVMe SSD was written to"
-elif ! grep -q "Partition usb0p4 .* was created" <<<"$(text "$W/keep4.log")"; then
+elif ! grep -q "Partition usb[0-9]*p4 .* was created" <<<"$(text "$W/keep4.log")"; then   # (usb0 or usb1: see gated)
     v="FAIL: no partition 4 - $(text "$W/keep4.log" | grep -m1 "Keep files: .*fail\|job [0-9]* failed")"
 elif command -v sgdisk >/dev/null && ! sgdisk -v "$W/keep.img" 2>&1 | grep -q "No problems found"; then
     v="FAIL: sgdisk -v: $(sgdisk -v "$W/keep.img" 2>&1 | grep -iv "^$\|warning" | head -n 2 | tr '\n' ' ')"
