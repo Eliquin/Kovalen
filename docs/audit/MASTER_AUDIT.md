@@ -96,7 +96,7 @@ read are done and its findings have verdicts.
 - [x] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
 - [x] 11. src/net
 - [x] 12. src/input
-- [ ] 13. src/shell, src/test
+- [x] 13. src/shell, src/test
 - [ ] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
 - [ ] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
 - [ ] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
