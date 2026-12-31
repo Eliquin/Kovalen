@@ -34,6 +34,11 @@ int clock_sleep(uint64_t id, uint64_t flags, uint64_t ns, uint64_t *remaining);
 /* SYS_CLOCK's handler (syscall.c's table). */
 int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
+/* Set the clock to `when` (Unix seconds, local time as the RTC keeps it)
+ * for CLOCK_OP_SET and the console's `date set`: the RTC, the kernel log
+ * and the security log (audit 13). The caller checked the rights. */
+int clock_set_time(int64_t when);
+
 /* The time zone (abi/clock.h, CLOCK_OP_ZONE / CLOCK_OP_SET_ZONE). */
 struct clock_zone;
 void clock_get_zone(struct clock_zone *out);

@@ -408,6 +408,22 @@ int delete_tree(const char *path, struct op_report *r, struct op_context *ctx)
         report_note(r, line);
         return -EBUSY;
     }
+    /* Not into another volume mounted inside it (audit 13): refused
+     * before anything is deleted. */
+    char mounted[FILE_PATH_MAX];
+    int held = path_holds_mount(p, mounted);
+    if (held != 0) {
+        char line[REPORT_LINE_MAX];
+        if (held > 0)
+            snprintf(line, sizeof line, "%s holds a mounted volume (%s): unmount it first.",
+                     p, mounted);
+        else
+            snprintf(line, sizeof line, "Couldn't tell what is mounted inside %s (%s).", p,
+                     error_name(held));
+        r->failures++;
+        report_note(r, line);
+        return held > 0 ? -EBUSY : held;
+    }
     int err = delete_level(p, r, ctx, 0);
     if (err == 0)
         r->items++;

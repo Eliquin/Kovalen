@@ -9,10 +9,12 @@
 #include "lib/line_edit.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "lib/sha256.h"                 /* secure_zero */
 #include "lib/errno.h"
 #include "proc/console_mode.h"
 #include "proc/process.h"
 #include "sched/thread.h"
+#include "drivers/timer.h"
 #include "drivers/screen.h"
 #include "block/block.h"
 #include "fs/ext4.h"
@@ -114,23 +116,46 @@ void shell_read_command(char *line, size_t capacity)
 void shell_read_secret(char *line, size_t capacity)
 {
     size_t length = 0;
+    bool too_long = false;
     console_mode_reset(console_state_of(NULL));     /* as read_line */
+    uint64_t mark = shell_break_mark();
     for (;;) {
-        char c = tty_getc();
+        /* Ctrl+C is a press count in the console's usual mode, not a byte
+         * (input/tty.h): looked at every 100 ms while nothing is typed. */
+        char c;
+        if (tty_read_until(&c, 1, false, timer_deadline_ms(100)) <= 0)
+            c = shell_break_pressed(mark) ? 0x03 : 0;
+        if (c == 0)
+            continue;
         if (c == '\n' || c == '\r')
             break;
+        if (c == 0x03) {                /* Ctrl+C: nothing is taken (audit 13) */
+            secure_zero(line, capacity);
+            kprintf("^C\n");
+            return;
+        }
         if (c == '\b' || c == 0x7F) {
             if (length > 0)
-                length--;
+                line[--length] = '\0';
             continue;
         }
         if ((unsigned char)c < 0x20)
             continue;                   /* escape sequences, Tab, ... */
         if (length + 1 < capacity)
             line[length++] = c;
+        else
+            too_long = true;
     }
     line[length] = '\0';
     kprintf("\n");
+    /* Audit 13: a longer one was once cut silently to the first
+     * capacity-1 characters - a password that then "worked" with only its
+     * start typed. Nothing is taken instead, and the person is told. */
+    if (too_long) {
+        secure_zero(line, capacity);
+        kprintf("That is longer than %lu characters; nothing was taken.\n",
+                (unsigned long)(capacity - 1));
+    }
 }
 
 uint64_t shell_break_mark(void)
@@ -465,6 +490,27 @@ int shell_write_file(const char *command, const char *typed, const char *text, s
     if (err < 0) {
         kprintf("%s: %s: %s\n", command, typed, error_name(err));
         return err;
+    }
+    /* A whole file is saved safely (audit 13 maturity F20: truncated in
+     * place, a full disk or a power cut lost the old one): path + ".new",
+     * synced, then replaced in one step (vfs_save_atomic), keeping the old
+     * file's mode and owner. Appends, links and devices are written in
+     * place as before: an append never loses what was there, a link is
+     * written through to its target, and a device has no "whole file". */
+    struct file_info old;
+    int found = vfs_lstat(path, &old);
+    if (!append && (found == -ENOENT || (found == 0 && old.type == FILE_TYPE_FILE))) {
+        err = vfs_save_atomic(path, text, length, found == 0 ? old.mode & FILE_MODE_BITS : 0);
+        if (err == 0 && found == 0 && old.uid != cred_current().uid)
+            (void)vfs_chown(path, old.uid, old.gid);    /* root writing for another;
+                                                         * -ENOSYS: FAT keeps none */
+        if (err < 0) {
+            shell_fail(command, "write", path, err);
+            return err;
+        }
+        kprintf("Wrote %lu byte%s%s to %s\n", (uint64_t)length, length == 1 ? "" : "s", what,
+                path);
+        return 0;
     }
     err = vfs_open(path, FILE_WRITE | FILE_CREATE | (append ? FILE_APPEND : FILE_TRUNCATE),
                    &file);

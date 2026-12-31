@@ -111,6 +111,7 @@ static const char *kind_name(uint32_t kind)
     case SECURITY_EVENT_RUN_AS:           return "run as";
     case SECURITY_EVENT_MICROPHONE:       return "microphone";
     case SECURITY_EVENT_CAMERA:           return "camera";
+    case SECURITY_EVENT_ADMIN:            return "admin";
     default:                              return "event";
     }
 }

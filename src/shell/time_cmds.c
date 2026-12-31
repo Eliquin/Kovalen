@@ -156,12 +156,11 @@ void cmd_date(const char *args)
                 "(2000-2099), e.g. 'date set 2026-12-08 14:30'\n");
         return;
     }
-    int err = rtc_set(when);
+    int err = clock_set_time(when);     /* logged there (audit 13) */
     if (err < 0) {
         kprintf("date: the clock chip refused: %s\n", error_name(err));
         return;
     }
-    klog_info("Clock: set by root at the console");
     struct date_time dt;
     time_from_unix(when, &dt);
     char text[TIME_STRING_SIZE];

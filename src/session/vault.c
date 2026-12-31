@@ -32,6 +32,7 @@
 #include "proc/accounts.h"
 #include "proc/cred.h"
 #include "security/security.h"
+#include "proc/process.h"
 #include "abi/file.h"
 #include "sync/mutex.h"
 #include "mm/kheap.h"
@@ -1167,9 +1168,9 @@ static int usable(struct block_device *dev, bool allow_whole)
 
 /* `fat`: the mount of the FAT32 system disk the homes are on, or "" for
  * /home in memory. */
-static int setup(const char *device, const char *root_password, bool allow_whole,
-                 uint32_t rounds, const char *fat, char *recovery_out, vault_progress progress,
-                 void *arg)
+static int setup_now(const char *device, const char *root_password, bool allow_whole,
+                     uint32_t rounds, const char *fat, char *recovery_out,
+                     vault_progress progress, void *arg)
 {
     struct copy_state c = { .progress = progress, .arg = arg };
     if (vault_scan())
@@ -1336,6 +1337,22 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     }
     say(&c, "Done. The homes, the accounts and the settings are encrypted on %s.", device);
     return 0;
+}
+
+/* setup_now, and what came of it in the security log (audit 13: a disk
+ * taken over for the encrypted homes left no record of who did it). */
+static int setup(const char *device, const char *root_password, bool allow_whole,
+                 uint32_t rounds, const char *fat, char *recovery_out, vault_progress progress,
+                 void *arg)
+{
+    int err = setup_now(device, root_password, allow_whole, rounds, fat, recovery_out,
+                        progress, arg);
+    struct cred me = cred_current();
+    struct process *p = process_current();
+    security_event(SECURITY_EVENT_ADMIN, me.uid, p != NULL ? process_pid(p) : 0, device,
+                   "encrypted homes set up on %.31s: %s", device,
+                   err == 0 ? "done" : error_name(err));
+    return err;
 }
 
 int vault_setup(const char *device, const char *root_password, bool allow_whole,

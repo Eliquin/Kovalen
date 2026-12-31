@@ -14,41 +14,45 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
+#include "security/security.h"
 
 int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
                         const struct spawn_std *std)
 {
-    return spawn_from_user_with(program, argv, argc, std, NULL, NULL, 0, NULL, NULL, NULL);
+    return spawn_from_user_with(program, argv, argc, std, NULL, NULL, 0, NULL, NULL, NULL,
+                                NULL);
 }
 
 static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
                           const struct spawn_std *std, const char *cwd_in,
                           const struct cred *cred, unsigned flags,
                           const struct spawn_env *env, struct rgroup *group, uint32_t agent,
-                          struct process **held);
+                          const struct spawn_log *log, struct process **held);
 
 int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
                              const struct spawn_std *std, const char *cwd_in,
                              const struct cred *cred, unsigned flags,
                              const struct spawn_env *env, struct rgroup *group,
-                             struct process **held)
+                             const struct spawn_log *log, struct process **held)
 {
     return spawn_core(program, argv, argc, std, cwd_in, cred, flags, env, group, AGENT_INHERIT,
-                      held);
+                      log, held);
 }
 
 int64_t spawn_from_user_agent(uint64_t program, uint64_t argv, uint64_t argc, const char *cwd,
                               const struct cred *cred, unsigned flags, uint32_t agent,
                               struct process **held)
 {
-    return spawn_core(program, argv, argc, NULL, cwd, cred, flags, NULL, NULL, agent, held);
+    return spawn_core(program, argv, argc, NULL, cwd, cred, flags, NULL, NULL, agent, NULL,
+                      held);
 }
 
 static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
                           const struct spawn_std *std, const char *cwd_in,
                           const struct cred *cred, unsigned flags,
                           const struct spawn_env *env, struct rgroup *group, uint32_t agent,
-                          struct process **held)
+                          const struct spawn_log *log, struct process **held)
 {
     if (argc > SPAWN_MAX_ARGS)
         return -E2BIG;
@@ -97,6 +101,17 @@ static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
             process_get_cwd(me, cwd);
         result = process_spawn_agent(name, pointers, argc, me, cwd, flags, cred, std, env,
                                      group, agent, &child);
+        if (result == 0 && log != NULL) {
+            /* The path it was started from and the kernel's copies of
+             * its arguments: what runs, whatever the caller's memory
+             * says by now (the log cleans control characters). */
+            char header[96];
+            ksnprintf(header, sizeof header, "started as %.31s (process %ld), %u argument(s)",
+                      log->subject, (long)child->pid, argc > 1 ? (unsigned)(argc - 1) : 0u);
+            security_log_command(log->kind, log->uid, log->pid, log->subject, header, "run as",
+                                 NULL, child->path, argc > 1 ? pointers + 1 : NULL,
+                                 argc > 1 ? argc - 1 : 0);
+        }
         if (result == 0) {
             result = child->pid;     /* the reference lives in our child list */
             if (held != NULL)

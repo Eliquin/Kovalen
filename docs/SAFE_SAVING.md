@@ -185,6 +185,8 @@ Every program that saves a file now goes through this path:
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
 | The network-off switch (`net/netaccess.c`: root's `Settings/network-switch`, K409) | the firewall thread's `vfs_save_atomic` after each switch; read where firewall.conf is read; a damaged file means off (failing safe) |
 | The random generator's saved seed and its ledger (`security/random_seed.c`: `random-seed`, `random-seed.used` in the security store) | the kernel's own store write (`vfs_save_atomic`); at a start the ledger is written before the new seed, and both before the old seed is used, so a cut at any point never lets one seed be counted twice; one the volume won't read is kept aside as NAME.damaged-N and a fresh one written (K476); never on a read-only system volume |
+| The console shell's `cp` and `mv` across volumes (`shell/files.c`, audit 13) | a temporary `.copying-…` file in the destination's folder, written, synced, given the old file's mode, then `vfs_replace` over the destination; a failure deletes the temporary file and leaves the old destination whole; `mv` deletes its source only after that |
+| The console shell's `echo >`, `clip >`, `acpi >` and `power report` (`shell_write_file`, audit 13) | `vfs_save_atomic` with the old file's mode (and owner, when root writes another account's file); appends, links and devices are written in place |
 | Kondensar's extraction and `create --replace`/`add` (`kz_platform.c`) | `kzp_rename` uses `file_replace` over an existing file; the move-aside path stays for volumes without it (-ENOSYS) |
 
 The loaders still understand what older builds left (`.old`/`.new`

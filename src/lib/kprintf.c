@@ -730,3 +730,31 @@ void console_write_program(const char *text, size_t length)
 {
     write_text(text, length, true);
 }
+
+/*
+ * A secret for the person at the screen (audit 13: the encrypted homes'
+ * recovery key). kprintf copies every byte to the serial port, which is a
+ * log anyone with a cable - or the test host - reads; this writes `text`
+ * to the screen only and puts `serial_note` (a line saying something was
+ * left out) on the serial port instead. A kprintf_capture of the calling
+ * thread gets the text (the tests check what the person saw), and so
+ * does a terminal the thread's output is redirected to (the screen of
+ * that terminal: it never reaches the serial port either).
+ */
+void console_write_screen_only(const char *text, size_t length, const char *serial_note)
+{
+    KASSERT(!in_interrupt());
+    if (capturing())
+        capture_write(text, length);
+    struct terminal *t = redirected();
+    if (t != NULL) {
+        terminal_write(t, text, length, false);
+        return;
+    }
+    console_lock_for_output();
+    for (size_t i = 0; serial_note != NULL && serial_note[i] != '\0'; i++)
+        serial_putc(serial_note[i]);
+    for (size_t i = 0; i < length; i++)
+        screen_putc(text[i]);
+    console_unlock();
+}

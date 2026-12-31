@@ -160,12 +160,14 @@ static void progress(const char *line, void *arg)
     kprintf("%s\n", line);
 }
 
-static void show_recovery_key(const char *key)
+void shell_show_recovery_key(const char *key)
 {
     kprintf("\nThe RECOVERY KEY - write it down and keep it somewhere safe, away from "
             "this computer:\n\n    ");
     shell_color(SHELL_WHITE);
-    kprintf("%s", key);
+    /* The screen only: kprintf would copy it to the serial port, a log
+     * (audit 13). */
+    console_write_screen_only(key, strlen(key), "[the recovery key: shown on the screen only]");
     shell_color(SHELL_GRAY);
     kprintf("\n\nIt opens the encrypted homes if every password is forgotten (log in as "
             "root\nwith it as the password). It is shown only now.\n");
@@ -236,7 +238,7 @@ static void setup(const char *device)
     int err = vault_setup(name, password, false, 0, key, progress, NULL);
     secure_zero(password, sizeof password);
     if (err == 0) {
-        show_recovery_key(key);
+        shell_show_recovery_key(key);
         secure_zero(key, sizeof key);
         say_missing_keys();
         return;
@@ -291,7 +293,7 @@ static void new_recovery_key(void)
                 error_name(err));
         return;
     }
-    show_recovery_key(key);
+    shell_show_recovery_key(key);
     secure_zero(key, sizeof key);
 }
 
@@ -472,7 +474,7 @@ static void stick_setup(const char *size_word, bool existing)
     int err = keepfiles_run(sectors, existing, password, 0, device, key, stick_progress, NULL);
     secure_zero(password, sizeof password);
     if (err == 0) {
-        show_recovery_key(key);
+        shell_show_recovery_key(key);
         secure_zero(key, sizeof key);
         kprintf("Done. Your files are now kept on this stick (%s).\n", device);
         return;

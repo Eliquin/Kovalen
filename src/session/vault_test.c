@@ -19,6 +19,7 @@
  *     disk is used as before, with all its files.
  */
 #include "test/ktest.h"
+#include "lib/panic.h"
 #include "session/vault.h"
 #include "session/homes.h"
 #include "security/security.h"
@@ -1533,4 +1534,23 @@ KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
     drop_disk(&disk);
     KCHECK(!vault_scan());
     homes_refresh();
+}
+
+/* Audit 13: setting up the encrypted homes takes a disk over; who did it,
+ * on which disk, and what came of it are in the security log - a refused
+ * try too (here: no such disk). */
+KTEST(vault_setup_is_in_the_security_log)
+{
+    char recovery[CRYPT_RECOVERY_TEXT];
+    uint64_t before = security_events_last();
+    KCHECK(vault_test_setup("ktvnodisk", "not root's password", NULL, recovery, NULL, NULL) < 0);
+    struct security_event *e = kcalloc(32, sizeof *e);
+    KASSERT(e != NULL);
+    size_t n = security_events_copy(e, 32, before);
+    bool logged = false;
+    for (size_t i = 0; i < n; i++)
+        logged |= e[i].kind == SECURITY_EVENT_ADMIN && strcmp(e[i].subject, "ktvnodisk") == 0 &&
+                  strncmp(e[i].detail, "encrypted homes set up on ktvnodisk: ", 37) == 0;
+    kfree(e);
+    KCHECK(logged);
 }

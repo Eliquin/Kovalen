@@ -5,6 +5,7 @@
  * or the security service, as the kernel's own rules for programs.
  */
 #include "test/ktest.h"
+#include "lib/panic.h"
 #include "shell/jobs.h"
 #include "shell/complete.h"
 #include "shell/common.h"
@@ -15,6 +16,12 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "security/security.h"
+#include "shell/shell.h"
+#include "input/input.h"
+#include "input/tty.h"
+#include "abi/input.h"
+#include "mm/kheap.h"
 
 /* `spin` (runs until stopped) as `who`; NULL if it couldn't start. */
 static struct process *start_spin(struct cred who)
@@ -224,6 +231,81 @@ KTEST(shell_run_tells_a_quoted_ampersand_from_the_background)
     cmd_run("hello 'not closed");
     kprintf_capture(NULL, 0);
     KCHECK_STR_EQ(said, "run: too many arguments, or a quote that is not closed\n");
+}
+
+/* Audit 13: root stopping another account's program from the console is
+ * in the security log (its own programs are not: nothing to account for). */
+KTEST(shell_kill_of_another_accounts_program_is_in_the_security_log)
+{
+    struct process *theirs = start_spin(CRED_USER), *own = start_spin(CRED_ROOT);
+    KCHECK(theirs != NULL && own != NULL);
+    if (theirs == NULL || own == NULL) {
+        if (theirs != NULL)
+            stop(theirs);
+        if (own != NULL)
+            stop(own);
+        return;
+    }
+    struct cred before = cred_set_current(CRED_ROOT);
+    uint64_t last = security_events_last();
+    int64_t their_pid = process_pid(theirs), own_pid = process_pid(own);
+    command(cmd_kill, their_pid, "");
+    char line[32];
+    ksnprintf(line, sizeof line, "-9 %ld", (long)own_pid);
+    cmd_kill(line);
+    cred_set_current(before);
+    struct security_event *e = kcalloc(64, sizeof *e);
+    KASSERT(e != NULL);
+    size_t n = security_events_copy(e, 64, last);
+    char theirs_text[64], own_text[64];
+    ksnprintf(theirs_text, sizeof theirs_text, "asked to stop process %ld (spin) of ",
+              (long)their_pid);
+    ksnprintf(own_text, sizeof own_text, "process %ld (spin)", (long)own_pid);
+    bool logged = false, own_logged = false;
+    for (size_t i = 0; i < n; i++) {
+        if (e[i].kind != SECURITY_EVENT_ADMIN)
+            continue;
+        logged |= strstr(e[i].detail, theirs_text) != NULL;
+        own_logged |= strstr(e[i].detail, own_text) != NULL;
+    }
+    kfree(e);
+    KCHECK(logged);
+    KCHECK(!own_logged);
+    int code;
+    KCHECK(ends_within(theirs, 10000, &code));
+    process_release(theirs);
+    KCHECK(ends_within(own, 2000, &code));
+    process_release(own);
+}
+
+static int sleep_a_minute(void *argument)
+{
+    (void)argument;
+    char line[] = "sleep 60";
+    shell_execute(line);
+    return 0;
+}
+
+/* Audit 13: `sleep` wakes at Ctrl+C (it once held the console for up to a
+ * day): pressed 300 ms in, `sleep 60` ends within a second or two. */
+KTEST(shell_sleep_wakes_at_ctrl_c)
+{
+    input_reset_state();
+    tty_discard_input();
+    uint64_t start = timer_uptime_ms();
+    struct thread *t = thread_create("kt sleep", sleep_a_minute, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    thread_sleep_ms(300);
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_C, true);
+    input_report_key(KEY_C, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+    thread_join(t);
+    KCHECK(timer_uptime_ms() - start < 5000);
+    input_reset_state();
+    tty_discard_input();
 }
 
 /*

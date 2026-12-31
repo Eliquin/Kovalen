@@ -49,6 +49,9 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "lib/panic.h"
+#include "lib/format.h"
+#include "proc/process.h"
+#include "security/security.h"
 #include "shell/power.h"
 
 #define WATCH_INTERVAL_MS   250     /* how often the watcher looks          */
@@ -83,6 +86,11 @@ struct job {
     struct disk_request req;
     bool                cancel;     /* asked to stop (job_lock)             */
     bool                used;
+    /* The disk it was asked for, by its plug number (block.h: new at every
+     * block_register), or 0 for "whatever is called req.disk" (programs:
+     * the ABI has no plug). Audit 13: the console asks its question by a
+     * device name, and a stick swapped meanwhile got the job. */
+    uint64_t            plug;
 };
 
 static struct mutex     job_lock = MUTEX_INIT(job_lock, "disk jobs");
@@ -672,8 +680,56 @@ static int refuse(char *reply, size_t size, int err, const char *why)
     return err;
 }
 
+static bool op_writes(uint32_t op, uint32_t flags);
+
+/* What a job does, for the security log. */
+static const char *op_word(uint32_t op)
+{
+    switch (op) {
+    case DISK_OP_NEW_TABLE:      return "new partition table";
+    case DISK_OP_CREATE:         return "create a partition";
+    case DISK_OP_DELETE:         return "delete partition";
+    case DISK_OP_FORMAT:         return "format";
+    case DISK_OP_SET:            return "change partition";
+    case DISK_OP_RESIZE:         return "resize partition";
+    case DISK_OP_MERGE:          return "merge into partition";
+    case DISK_OP_CHECK:          return "check and repair";
+    case DISK_OP_REPAIR_TABLE:   return "repair the partition table";
+    case DISK_OP_RETRY_WRITES:   return "retry the unwritten data";
+    case DISK_OP_DISCARD_WRITES: return "discard the unwritten data";
+    default:                     return "disk job";
+    }
+}
+
+/*
+ * A job that writes, in the security log as it is queued (audit 13: a
+ * format, a new table or a repair left no record of who asked). Mounts
+ * and checks without repair change nothing and aren't logged; the job's
+ * result is in its own record (diskman_job) and the kernel log. Who: the
+ * caller's account and program (pid 0, "console": the console).
+ */
+static void log_job(const struct disk_request *rq, const struct cred *who, uint64_t id)
+{
+    if (!op_writes(rq->op, rq->flags))
+        return;
+    struct process *p = process_current();
+    char part[24] = "";
+    if (rq->op != DISK_OP_NEW_TABLE && rq->op != DISK_OP_CREATE &&
+        rq->op != DISK_OP_RETRY_WRITES && rq->op != DISK_OP_DISCARD_WRITES)
+        ksnprintf(part, sizeof part, rq->number == 0 ? " (whole disk)" : " %u", rq->number);
+    security_event(SECURITY_EVENT_ADMIN, who->uid, p != NULL ? process_pid(p) : 0, rq->disk,
+                   "disk job %lu: %s%s on %.31s by %s", (unsigned long)id, op_word(rq->op), part,
+                   rq->disk, p != NULL ? p->name : "the console");
+}
+
 int diskman_start(const struct disk_request *req, const struct cred *who, uint64_t *id,
                   char *reply, size_t reply_size)
+{
+    return diskman_start_on(req, who, 0, id, reply, reply_size);
+}
+
+int diskman_start_on(const struct disk_request *req, const struct cred *who, uint64_t plug,
+                     uint64_t *id, char *reply, size_t reply_size)
 {
     if (reply != NULL && reply_size > 0)
         reply[0] = '\0';
@@ -732,6 +788,7 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
     slot->used = true;
     slot->req = *req;
     slot->req.reply[0] = '\0';
+    slot->plug = plug;
     slot->pub.id = next_id++;
     slot->pub.op = req->op;
     slot->pub.state = DISK_JOB_QUEUED;
@@ -740,6 +797,7 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
     current = slot;
     *id = slot->pub.id;
     mutex_unlock(&job_lock);
+    log_job(req, who, *id);
     semaphore_up(&work);
     return 0;
 }
@@ -2165,6 +2223,10 @@ static int run_job(struct run *r)
     if (r->disk == NULL || r->disk->parent != NULL) {
         say(r, "There is no disk \"%s\" (was it unplugged?). Nothing was done.", rq->disk);
         err = -ENODEV;
+    } else if (r->job->plug != 0 && r->disk->plug != r->job->plug) {
+        say(r, "%s is another disk now: the one asked about was unplugged and this one "
+            "took its name. Nothing was done.", r->disk->name);
+        err = -ESTALE;
     } else if (op_writes(rq->op, rq->flags) && r->disk->read_only &&
                !own_space_create(rq, r->disk)) {
         say(r, "%s is read-only (%s). Nothing was written.", r->disk->name,

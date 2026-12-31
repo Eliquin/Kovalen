@@ -75,6 +75,12 @@ bool path_is_within(const char *path, const char *ancestor);
  * but only AFTER a recursive delete had emptied it. */
 bool path_is_root(const char *path);
 bool path_is_top_level(const char *path);
+/* Is a volume or a bind mount at `path` (canonical) or anywhere inside
+ * it (audit 13: one mounted deeper, at /home/root/stick, was emptied by a
+ * recursive delete of /home/root before the VFS refused the folder
+ * itself)? 1 with its place in `found` (FILE_PATH_MAX), 0 if none, or a
+ * negative error when the mounts can't be read (callers refuse then). */
+int  path_holds_mount(const char *path, char *found);
 
 /* The extension of a name, without the dot ("photo.BMP" -> "BMP"), or ""
  * for none. A leading dot (".profile") is not an extension. */

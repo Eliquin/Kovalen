@@ -25,6 +25,8 @@
  */
 #include "shell/files.h"
 #include "shell/fsck_cmds.h"
+#include "shell/disk_cmds.h"
+#include "shell/users.h"
 #include "shell/common.h"
 #include "shell/jobs.h"
 #include "shell/power.h"
@@ -34,12 +36,14 @@
 #include "fs/storage.h"
 #include "block/block.h"
 #include "drivers/pci.h"
+#include "drivers/timer.h"
 #include "drivers/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/io.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "lib/safe_name.h"
 #include "lib/errno.h"
 #include "lib/time.h"
 #include "proc/cred.h"
@@ -157,12 +161,27 @@ static void print_entry(const struct file_entry *e, const char *path, bool long_
         kprintf("  %s  %-9s %-9s ", mode, account_user_name(e->uid, user, sizeof user),
                 account_group_name(e->gid, group, sizeof group));
     }
-    char target[FILE_PATH_MAX];
-    if (e->type == FILE_TYPE_LINK && path != NULL && vfs_readlink(path, target) >= 0) {
-        kprintf("  %12s  %s  %s -> %s\n", size, date, e->name, target);
-        return;
+    /* Names and link targets come from a disk: control bytes in them are
+     * shown as text, never sent to the terminal (audit 13, lib/safe_name.h:
+     * an ext4 name may clear the console and draw a fake prompt). The
+     * buffers are on the heap: a target escaped may be 4x FILE_PATH_MAX. */
+    char *name = kmalloc(SAFE_NAME_SIZE(FILE_NAME_MAX) + FILE_PATH_MAX +
+                         SAFE_NAME_SIZE(FILE_PATH_MAX));     /* one allocation */
+    if (name == NULL) {
+        kprintf("  %12s  %s  (out of memory to show the name)\n", size, date);
+    } else {
+        char *target = name + SAFE_NAME_SIZE(FILE_NAME_MAX);
+        char *shown = target + FILE_PATH_MAX;
+        safe_name(e->name, name, SAFE_NAME_SIZE(FILE_NAME_MAX));
+        if (e->type == FILE_TYPE_LINK && path != NULL && vfs_readlink(path, target) >= 0) {
+            safe_name(target, shown, SAFE_NAME_SIZE(FILE_PATH_MAX));
+            kprintf("  %12s  %s  %s -> %s\n", size, date, name, shown);
+        } else {
+            kprintf("  %12s  %s  %s%s\n", size, date, name,
+                    e->type == FILE_TYPE_DIR ? "/" : "");
+        }
     }
-    kprintf("  %12s  %s  %s%s\n", size, date, e->name, e->type == FILE_TYPE_DIR ? "/" : "");
+    kfree(name);
 }
 
 /* Directories first, then by name (ignoring case). */
@@ -431,15 +450,19 @@ void cmd_touch(const char *args)
 /* ------------------------------------------------------------- cp, mv -- */
 
 /*
- * Copy one file. On failure a copy we CREATED is removed again (an
- * existing destination is left as far as it got - it was already being
- * replaced).
+ * Copy one file, the safe way (docs/SAFE_SAVING.md; audit 13): into a new
+ * file next to the destination, synced, then put in its place with
+ * vfs_replace. After a power cut or a failure at any point the
+ * destination is its whole old self or the whole copy - never the old
+ * one emptied and half written over, as when it was truncated in place.
+ * The new file gets the old destination's permissions. (As with any safe
+ * save, other hard links of an old destination keep the old contents.)
  *
- * The destination is opened WITHOUT truncation first, and compared with
- * the source: different paths can name the same file - on FAT "a.txt" and
- * "A.TXT", or a long name and its 8.3 alias ("LONGFI~1.TXT"). Truncating
- * first would empty the very file we are about to read, and then "copy"
- * nothing over it. Only once we know they differ is it truncated.
+ * A destination that exists is opened first, without changing it, and
+ * compared with the source: different paths can name the same file - on
+ * FAT "a.txt" and "A.TXT", or a long name and its 8.3 alias
+ * ("LONGFI~1.TXT"). That is refused (-EINVAL): copying a file over
+ * itself would only waste the time.
  */
 static int copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
 {
@@ -451,23 +474,40 @@ static int copy_file(const char *from, const char *to, uint64_t *copied, bool *r
         return err;
     *reading = false;
     struct file_info existing;
-    bool created = vfs_stat(to, &existing) == -ENOENT;
-    err = vfs_open(to, FILE_WRITE | FILE_CREATE, &out);
-    if (err < 0) {
-        vfs_close(in);
-        return err;
+    bool replacing = vfs_stat(to, &existing) == 0;
+    if (replacing) {
+        err = vfs_open(to, FILE_WRITE, &out);       /* no CREATE, no truncation */
+        if (err == 0) {
+            bool same = out->fs == in->fs && out->node == in->node;
+            vfs_close(out);
+            if (same)
+                err = -EINVAL;          /* the same file under another name */
+        }
+        if (err < 0) {
+            vfs_close(in);
+            return err;
+        }
     }
-    if (out->fs == in->fs && out->node == in->node) {
+    /* The new file: in the destination's folder (vfs_replace stays on one
+     * volume), under a name no one else uses. */
+    char *temporary = kmalloc(FILE_PATH_MAX);
+    if (temporary == NULL) {
         vfs_close(in);
-        vfs_close(out);
-        return -EINVAL;                 /* the same file under another name */
+        return -ENOMEM;
     }
-    err = vfs_truncate(out, 0);
-    if (err < 0) {
+    static uint64_t copies;             /* the console's: one shell (common.c) */
+    const char *slash = strrchr(to, '/');
+    size_t folder = slash != NULL ? (size_t)(slash - to) : 0;
+    if (ksnprintf(temporary, FILE_PATH_MAX, "%.*s/.copying-%lx-%lx", (int)folder, to,
+                  (unsigned long)timer_ticks(), (unsigned long)++copies) >= FILE_PATH_MAX) {
+        kfree(temporary);
         vfs_close(in);
-        vfs_close(out);
-        if (created)
-            vfs_unlink(to);
+        return -ENAMETOOLONG;
+    }
+    err = vfs_open(temporary, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &out);
+    if (err < 0) {
+        kfree(temporary);
+        vfs_close(in);
         return err;
     }
     uint8_t *buffer = kmalloc(COPY_BUFFER);
@@ -493,9 +533,19 @@ static int copy_file(const char *from, const char *to, uint64_t *copied, bool *r
     }
     kfree(buffer);
     vfs_close(in);
+    if (err == 0)
+        err = vfs_file_sync(out);       /* on the disk before it takes the name */
     vfs_close(out);
-    if (err < 0 && created)
-        vfs_unlink(to);
+    if (err == 0 && replacing) {
+        int kept = vfs_chmod(temporary, existing.mode & FILE_MODE_BITS);
+        if (kept < 0 && kept != -ENOSYS && kept != -EPERM)
+            err = kept;
+    }
+    if (err == 0)
+        err = vfs_replace(temporary, to);
+    if (err < 0)
+        vfs_unlink(temporary);          /* the destination is as it was */
+    kfree(temporary);
     return err;
 }
 
@@ -760,8 +810,40 @@ void cmd_readlink(const char *args)
 
 /* ------------------------------------------------ rm, mkdir, rmdir -- */
 
+/* Is a volume (or a bind mount) shown at `path` or anywhere inside it?
+ * Its place in `found`. rm -r refuses such a folder before deleting
+ * anything (audit 13): deleting "a folder" must not empty another disk
+ * mounted inside it - a stick mounted at /home/root/stick, the homes'
+ * bind mounts. A volume is unmounted, never emptied by rm. */
+static bool holds_a_mount(const char *path, char found[FILE_PATH_MAX])
+{
+    size_t length = strlen(path);
+    char *where = kmalloc(2 * FILE_PATH_MAX);
+    if (where == NULL) {
+        strlcpy(found, "(out of memory to check)", FILE_PATH_MAX);
+        return true;                    /* can't tell: don't go in */
+    }
+    bool held = false;
+    for (int kind = 0; kind < 2 && !held; kind++) {
+        struct filesystem *fs;
+        for (size_t i = 0; !held; i++) {
+            bool more = kind == 0 ? vfs_mount_at_index(i, where, &fs)
+                                  : vfs_bind_at_index(i, where, where + FILE_PATH_MAX);
+            if (!more)
+                break;
+            held = strncmp(where, path, length) == 0 &&
+                   (where[length] == '\0' || where[length] == '/');
+        }
+    }
+    if (held)
+        strlcpy(found, where, FILE_PATH_MAX);
+    kfree(where);
+    return held;
+}
+
 /* Delete a directory and everything in it. A symbolic link in it is
- * deleted itself, never followed: `rm -r` never reaches outside the tree.
+ * deleted itself, never followed: `rm -r` never reaches outside the tree
+ * (and cmd_rm refuses a tree with a volume mounted inside: holds_a_mount).
  * `removed` counts what went (files, links and folders); a part that
  * can't go is said at once, and `said` set. */
 static int remove_tree(const char *path, int depth, uint64_t *removed, bool *said)
@@ -866,6 +948,19 @@ void cmd_rm(const char *args)
                 shell_fail("rm", "delete", path, err);
             else
                 kprintf("Deleted %s\n", path);
+            continue;
+        }
+        /* Never the whole tree, never a volume itself (audit 13; GNU rm's
+         * --preserve-root does the first): a typo must not erase every
+         * disk, and a mounted volume is unmounted, not emptied. */
+        if (strcmp(path, "/") == 0) {
+            kprintf("rm: refusing to delete / (every volume is under it)\n");
+            continue;
+        }
+        char mounted[FILE_PATH_MAX];
+        if (holds_a_mount(path, mounted)) {
+            kprintf("rm: %s holds a mounted volume (%s): unmount it first ('umount %s'); "
+                    "nothing was deleted\n", path, mounted, mounted);
             continue;
         }
         /* Never pull the working directory out from under the shell. */
@@ -1251,30 +1346,10 @@ void cmd_eject(const char *args)
 
 /* -------------------------------------------------------------- format -- */
 
-/* Is the device, its disk, or one of its partitions mounted? Called with
- * the storage lock held (so nothing is mounted meanwhile). */
-static bool anything_mounted(struct block_device *dev)
-{
-    struct block_device *list[MAX_DEVICES];
-    size_t count = block_get_all(list, MAX_DEVICES);
-    char where[FILE_PATH_MAX];
-    bool mounted = false;
-    for (size_t i = 0; i < count && !mounted; i++) {
-        struct block_device *d = list[i];
-        bool related = d == dev || d == dev->parent || d->parent == dev;
-        if (related && storage_mount_point(d, where) == 0) {
-            kprintf("format: %s is mounted at %s; unmount it first: umount %s\n", d->name,
-                    where, where);
-            mounted = true;
-        }
-    }
-    block_put_all(list, count);
-    return mounted;
-}
-
-static bool format_claimed(struct block_device *dev, const char *label, bool ext4,
-                           char formatted[BLOCK_NAME_MAX]);
-
+/* `format [--ext4] DEVICE [LABEL]`: the disk manager does it, exactly as
+ * `disk format` / `disk new-table` + `disk create` and the Disks app do
+ * (audit 13): the protected-partition question, the job rules, the
+ * security log, and the disk bound by identity across the question. */
 void cmd_format(const char *args)
 {
     char line[SHELL_LINE_MAX];
@@ -1299,106 +1374,11 @@ void cmd_format(const char *args)
                     "  read it).\n");
         return;
     }
-    /* The checks, and what the question shows, with the storage lock
-     * held; the device is then known by name only while we wait for the
-     * answer - a USB stick can be pulled out while the question is on the
-     * screen, and its thread waits for references to it. */
-    char name[BLOCK_NAME_MAX];
-    strlcpy(name, words[0], sizeof name);
-    storage_lock();
-    struct block_device *dev = block_get(name);
-    bool ok = dev != NULL && !dev->read_only && !block_claimed(dev) && !anything_mounted(dev);
-    if (dev == NULL) {
-        kprintf("format: no device '%s' ('disks' lists them)\n", name);
-    } else if (dev->read_only) {
-        kprintf("format: %s is read-only (%s)\n", dev->name,
-                dev->read_only_reason[0] ? dev->read_only_reason : "the device");
-    } else if (block_claimed(dev)) {
-        kprintf("format: %s is being changed (the Disks app); try again later\n", dev->name);
-    } else if (ok) {
-        char size[16];
-        human_size(dev->sectors * SECTOR_SIZE, size, sizeof size);
-        kprintf("This ERASES EVERYTHING on %s (%s, %s).\n", dev->name, size,
-                dev->parent ? dev->partition_type : dev->model);
-        kprintf("Type the device name (%s) to continue, anything else to cancel: ", dev->name);
-    }
-    block_put(dev);
-    storage_unlock();
-    if (!ok)
-        return;
-    char answer[SHELL_LINE_MAX];
-    shell_read_line(answer, sizeof answer);
-    if (strcmp(answer, name) != 0) {
-        kprintf("Cancelled; nothing was changed.\n");
+    if (!shell_is_root()) {
+        kprintf("format: only root can change disks. Try 'sudo format %s'.\n", words[0]);
         return;
     }
-
-    /* Find it again and claim its disk, all under the storage lock: it
-     * may be gone, read-only, mounted or claimed by now. Once claimed,
-     * nothing can mount it, start a Disks job on it or unregister it
-     * (unplugging waits) while the shell changes it. Our reference is
-     * kept until the claim is given back. */
-    storage_lock();
-    dev = block_get(name);
-    struct block_device *disk = dev == NULL ? NULL : dev->parent != NULL ? dev->parent : dev;
-    int claim = -ENODEV;
-    if (dev == NULL)
-        kprintf("format: %s is gone; nothing was changed\n", name);
-    else if (dev->read_only)
-        kprintf("format: %s is read-only now; nothing was changed\n", name);
-    else if (anything_mounted(dev))
-        claim = -EBUSY;
-    else if ((claim = block_claim(disk)) < 0)
-        kprintf("format: %s is being changed (the Disks app); try again later\n", name);
-    storage_unlock();
-    if (claim < 0) {
-        block_put(dev);
-        return;
-    }
-    char formatted[BLOCK_NAME_MAX];
-    bool done = format_claimed(dev, count == 2 ? words[1] : "KOVALEN", ext4, formatted);
-    block_unclaim(disk);
-    block_put(dev);
-    /* Mounted by name: once unclaimed, a USB stick may be gone. */
-    if (done)
-        mount_one(formatted, NULL);
-}
-
-/* cmd_format's work, with the disk claimed. True with the formatted
- * device's name in `formatted`, or false (the reason printed). */
-static bool format_claimed(struct block_device *dev, const char *label, bool ext4,
-                           char formatted[BLOCK_NAME_MAX])
-{
-    struct block_device *target = dev;
-    if (dev->parent == NULL) {
-        /* A whole disk: give it a partition table first, like Windows
-         * would. Then format the new partition. */
-        int err = block_create_single_partition(dev);
-        if (err < 0) {
-            complain("format", dev->name, err);
-            return false;
-        }
-        char name[BLOCK_NAME_MAX + 4];
-        ksnprintf(name, sizeof name, "%sp1", dev->name);
-        target = block_get(name);
-        if (target == NULL) {
-            kprintf("format: the new partition didn't appear\n");
-            return false;
-        }
-    } else {
-        block_hold(target);
-    }
-    kprintf("Formatting %s as %s...\n", target->name, ext4 ? "ext4" : "FAT32");
-    int err = ext4 ? ext4_format(target, label) : fat_format(target, label);
-    if (err == -ENOSPC)
-        kprintf("format: %s is too small for %s (it needs at least %s)\n", target->name,
-                ext4 ? "ext4" : "FAT32", ext4 ? "4 MiB" : "33 MiB");
-    else if (err < 0)
-        complain("format", target->name, err);
-    else
-        strlcpy(formatted, target->name, BLOCK_NAME_MAX);
-    block_put(target);
-    return err == 0;
+    disk_format_device(words[0], count == 2 ? words[1] : NULL, ext4);
 }
 
 /* ---------------------------------------------------------------- fsck -- */
@@ -1406,6 +1386,7 @@ static bool format_claimed(struct block_device *dev, const char *label, bool ext
 struct fsck_request {
     bool                     repair;
     bool                     ext4;      /* set by run_check: ext4_report holds it */
+    char                     refusal[96];   /* run_check: why a repair may not write */
     struct fat_check_report  report;
     struct ext4_check_report ext4_report;
 };
@@ -1421,6 +1402,17 @@ static int run_check(struct filesystem *fs, void *arg)
     }
     if (!fat_is_fat(fs))
         return -ENODEV;
+    if (request->repair) {
+        /* The rule of every repair (fsck_refusal; audit 13): never the
+         * NVMe SSD, even where nvme=rw lets it be written - as the help
+         * says - and never a read-only device. */
+        char reason[sizeof request->refusal];
+        const char *why = fsck_refusal(fs->device, reason, sizeof reason);
+        if (why != NULL) {
+            strlcpy(request->refusal, why, sizeof request->refusal);
+            return -EROFS;
+        }
+    }
     return fat_check(fs, request->repair, &request->report);
 }
 
@@ -1502,6 +1494,10 @@ void cmd_fsck(const char *args)
     }
     if (err == -EBUSY) {
         kprintf("fsck: files are open on %s; close them (stop the programs) to repair\n", where);
+        return;
+    }
+    if (err == -EROFS && request.refusal[0] != '\0') {
+        kprintf("fsck: can't repair %s: %s\n", where, request.refusal);
         return;
     }
     if (err < 0) {

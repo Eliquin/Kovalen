@@ -108,8 +108,10 @@ void shell_read_command(char *line, size_t capacity);
 void shell_prompt(void);
 
 /* Read a password at the console: nothing is shown, nothing goes into
- * the history. Backspace works; Enter ends it. The caller should
- * secure_zero() it after use. */
+ * the history. Backspace works; Enter ends it. Ctrl+C, or more than
+ * capacity-1 characters, gives an empty string (audit 13: a longer one
+ * is not cut to its start). The caller should secure_zero() it after
+ * use, and take an empty one as "cancelled". */
 void shell_read_secret(char *line, size_t capacity);
 
 /* Ctrl+C: take a mark before a long job, then ask whether it was pressed
