@@ -29,6 +29,12 @@
  *                          127.0.0.1: what must keep working with the
  *                          network switched off (netaccess_test.c)
  *
+ *   sockettest hosts       (as root; audit 14, L7) /config/hosts with an
+ *                          address token too long to be one and lines past
+ *                          the 16 KiB the client reads: neither may name a
+ *                          host. The file is put back as it was. Exit
+ *                          code = failures
+ *
  *   sockettest udp-send ADDRESS PORT COUNT SIZE
  *                          (for the per-app counters and cap, G7b:
  *                          src/net/fwguard_test.c) send COUNT datagrams of
@@ -646,6 +652,66 @@ static int net_permission(void)
     return 20;
 }
 
+/* `sockettest hosts` (audit 14, L7): an over-long address token is not
+ * cut into another address, and the hosts file's lines past its 16 KiB
+ * limit - the one the limit cuts too - are not read. */
+#define HOSTS_PATH  "/config/hosts"
+#define HOSTS_LIMIT 16384               /* dns_client.c HOSTS_MAX_BYTES */
+static int hosts_limits(void)
+{
+    /* What is there now, to put back. */
+    char *old = NULL;
+    size_t old_size = 0;
+    bool had = false;
+    int f = file_open(HOSTS_PATH, FILE_READ);
+    if (f >= 0) {
+        had = true;
+        old = malloc(64 * 1024);
+        CHECK(old != NULL);
+        long n;
+        while (old != NULL && old_size < 64 * 1024 &&
+               (n = file_read(f, old + old_size, 64 * 1024 - old_size)) > 0)
+            old_size += (size_t)n;
+        handle_close(f);
+    }
+    char *text = malloc(HOSTS_LIMIT + 256);
+    CHECK(text != NULL);
+    if (text == NULL)
+        return failures;
+    size_t len = (size_t)snprintf(text, 256, "192.168.100.1000 cutaddr\n10.1.2.3 goodname # c\n");
+    /* Comment lines up to 14 bytes before the limit, then a line the
+     * limit cuts after "10.7.7.7 bound", then one wholly past it. */
+    size_t target = HOSTS_LIMIT - 14;
+    while (len < target) {
+        size_t line = target - len > 64 ? 64 : target - len;
+        memset(text + len, '#', line);
+        text[len + line - 1] = '\n';
+        len += line;
+    }
+    len += (size_t)snprintf(text + len, 256, "10.7.7.7 boundaryname\n10.9.9.9 farname\n");
+    EXPECT(file_save_atomic(HOSTS_PATH, text, len), 0);
+    free(text);
+
+    struct dns_options refusing = { .server = LOOPBACK, .port = 9, .timeout_ms = 300,
+                                    .no_cache = true };
+    struct dns_lookup_result r;
+    EXPECT(dns_lookup("goodname", &refusing, &r), 0);
+    CHECK(r.from_hosts && r.answer.count == 1 && r.answer.addresses[0] == NET_IPV4(10, 1, 2, 3));
+    /* Not from the hosts file: asked of the (refusing) server. */
+    EXPECT(dns_lookup("cutaddr", &refusing, &r), -ECONNREFUSED);
+    EXPECT(dns_lookup("bound", &refusing, &r), -ECONNREFUSED);
+    EXPECT(dns_lookup("boundaryname", &refusing, &r), -ECONNREFUSED);
+    EXPECT(dns_lookup("farname", &refusing, &r), -ECONNREFUSED);
+
+    if (had)
+        EXPECT(file_save_atomic(HOSTS_PATH, old != NULL ? old : "", old != NULL ? old_size : 0), 0);
+    else
+        EXPECT(file_delete(HOSTS_PATH), 0);
+    free(old);
+    printf("sockettest hosts: %d failure(s)\n", failures);
+    return failures;
+}
+
 static int outgoing(void)
 {
     int results[2];
@@ -794,6 +860,8 @@ int main(int argc, char **argv)
         return net_permission_child();
     if (argc == 2 && strcmp(argv[1], "out") == 0)
         return outgoing();
+    if (argc == 2 && strcmp(argv[1], "hosts") == 0)
+        return hosts_limits();
     if (argc == 2 && strcmp(argv[1], "loopback") == 0) {
         test_tcp_stream();
         test_udp();

@@ -115,7 +115,9 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   musl's own start code is built without it, and Kovalen's `_start`
   (`overlay/arch/x86_64/crt_arch.h`) gives the main thread a temporary
   thread pointer until `__init_tls`, because the translation layer's C
-  may run before it and the canary is read at `%fs:0x28`; audit 14).
+  may run before it and the canary is read at `%fs:0x28` - the mmap of a
+  TLS block too big for musl's built-in one does, which `musltls` and
+  `a_musl_program_with_big_thread_local_storage_starts` check; audit 14).
   `tools/kovalen-musl-gcc` passes `-fstack-protector-strong` to every
   program too, whatever the build machine's gcc does by default; musl's
   `__init_ssp` sets the canary from AT_RANDOM.

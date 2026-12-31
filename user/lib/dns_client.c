@@ -138,6 +138,11 @@ static bool hosts_line(const char *line, size_t length, const char *host, uint32
     while (i < length && line[i] != ' ' && line[i] != '\t' && line[i] != '#' && n < 15)
         number[n++] = line[i++];
     number[n] = '\0';
+    /* The address must end within its 15 characters: a longer token
+     * ("192.168.100.1000") is refused, never cut into another address
+     * with its rest read as a name (audit 14, L7). */
+    if (i < length && line[i] != ' ' && line[i] != '\t' && line[i] != '#')
+        return false;
     uint32_t address;
     if (!net_parse_ipv4(number, &address))
         return false;
@@ -160,9 +165,34 @@ static bool hosts_lookup(const char *host, uint32_t *out)
     int f = file_open(HOSTS_FILE, FILE_READ);
     if (f < 0)
         return false;
-    char *text = malloc(HOSTS_MAX_BYTES);
-    long size = text ? file_read(f, text, HOSTS_MAX_BYTES) : -1;
+    /* Read to the end or one byte past the limit, however many reads it
+     * takes (one read may return less than asked). */
+    char *text = malloc(HOSTS_MAX_BYTES + 1);
+    long size = 0;
+    while (text != NULL && size <= HOSTS_MAX_BYTES) {
+        long n = file_read(f, text + size, (size_t)(HOSTS_MAX_BYTES + 1 - size));
+        if (n < 0)
+            size = 0;                   /* unreadable: no hosts lines */
+        if (n <= 0)
+            break;
+        size += n;
+    }
     handle_close(f);
+    if (size > HOSTS_MAX_BYTES) {
+        /* Too long: only the lines wholly within the limit count - a line
+         * cut at it could name a shorter host ("10.0.0.1 example.org" cut
+         * to "10.0.0.1 exam") - and the person hears of it once. */
+        static bool reported;
+        if (!reported) {
+            reported = true;
+            static const char message[] = HOSTS_FILE " is longer than 16 KiB: the lines "
+                                                     "past that are not read";
+            log_write(LOG_PROBLEM, message, sizeof message - 1);
+        }
+        size = HOSTS_MAX_BYTES;
+        while (size > 0 && text[size - 1] != '\n')
+            size--;
+    }
     bool found = false;
     for (long i = 0; i < size && !found;) {
         long end = i;

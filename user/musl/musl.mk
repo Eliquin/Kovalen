@@ -185,8 +185,9 @@ $(addprefix $(MUSL_DIR)/bin/,$(KOVALEN_MUSL_TESTS)): $(MUSL_DIR)/bin/%: user/mus
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
 # malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2),
 # muslevents, muslcrash, muslbench (Phase 3), muslterm (console modes,
-# K235), muslnet (name lookups: localhost, the hosts file), muslstack
-# (below); and libctest, below.
+# K235), muslnet (name lookups: localhost, the hosts file), musltls (TLS
+# too big for musl's built-in block: audit 14), muslstack (below); and
+# libctest, below.
 build/musl/bin/%: user/musl/tests/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@"
 	@mkdir -p $(dir $@)

@@ -74,6 +74,27 @@ KTEST(sockettest_program_passes_as_an_ordinary_user)
     KCHECK(WAIT_UNTIL(sock_count() <= sockets, 5000));
 }
 
+/* Audit 14, L7: /config/hosts - an address token too long to be one is
+ * refused (it was cut: "192.168.100.1000" read as .100), and the lines
+ * past the 16 KiB the client reads, the one cut at the limit too, name
+ * no host. Root, to write the file (put back as it was). */
+KTEST(the_hosts_file_refuses_long_addresses_and_lines_past_its_limit)
+{
+    const char *argv[] = { "sockettest", "hosts" };
+    struct cred root = CRED_ROOT;
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_as("sockettest", argv, 2, NULL, "/", 0, &root, &p), 0);
+    if (p == NULL)
+        return;
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(60000)) != 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+    }
+    process_release(p);
+    KCHECK_EQ(code, 0);
+}
+
 KTEST(socket_cleanup_when_a_program_dies_mid_connection)
 {
     size_t sockets = sock_count();

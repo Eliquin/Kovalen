@@ -174,7 +174,7 @@ COMMAND_PROGRAMS := $(basename $(notdir $(wildcard user/commands/*.c)))
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslnet muslevents muslcrash muslterm muslbench \
                  libctest lua \
-                 muslstack muslstack256 muslstackhuge \
+                 muslstack muslstack256 muslstackhuge musltls \
                  minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua \
                  kcalc
 # The ones the user's stick carries too: real programs to try on the

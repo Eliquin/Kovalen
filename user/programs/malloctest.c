@@ -159,6 +159,12 @@ static void test_secrets(void)
         uint64_t old_style = (address ^ h.prev_size ^ (h.size_flags * 31) ^ (h.requested * 17))
                              * 0x9e3779b97f4a7c15ull;
         CHECK(h.check != old_style);
+        /* Nor today's formula over the fallback key (only for a start
+         * without AT_RANDOM): the key really is this process's own. */
+        uint64_t fallback = 0x9e3779b97f4a7c15ull | 1;
+        uint64_t fixed_key = ((address ^ h.prev_size ^ (h.size_flags * 31) ^ (h.requested * 17))
+                              * fallback) ^ (fallback >> 29);
+        CHECK(h.check != fixed_key);
         free(p);
     }
 }
