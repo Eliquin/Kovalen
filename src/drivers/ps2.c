@@ -405,6 +405,7 @@ static bool recovery_given_up;      /* PS2_RECOVERY_TRIES failed: for good */
 static bool recovery_waiting;       /* a verdict the thread hasn't taken */
 static uint64_t recovered_at_ms;    /* the last recovery (0: none)       */
 static uint64_t recoveries;         /* since boot (ps2_recoveries)       */
+static uint64_t episode;            /* bumped when an episode starts afresh */
 
 static inline bool is_stuck(void)
 {
@@ -422,8 +423,10 @@ static void controller_stuck(uint8_t byte)
     uint64_t now = timer_uptime_ms();
     /* Long quiet since the last recovery: a new episode, a full set of
      * tries. Soon after one: the same episode goes on. */
-    if (recovered_at_ms == 0 || now - recovered_at_ms >= PS2_RECOVERY_EPISODE_MS)
+    if (recovered_at_ms == 0 || now - recovered_at_ms >= PS2_RECOVERY_EPISODE_MS) {
         recovery_tries = 0;
+        episode++;                      /* a back-off still running is stale */
+    }
     bool retry = !recovery_given_up && recovery_tries < PS2_RECOVERY_TRIES;
     unsigned wait_ms = retry ? PS2_RECOVERY_FIRST_MS << recovery_tries : 0;
     if (retry)
@@ -520,8 +523,19 @@ static int recovery_thread(void *unused)
         while (!recovery_waiting)
             wait_queue_wait_idle(&recovery_queue, &recovery_lock, WAIT_FOREVER);
         unsigned tries = recovery_tries;
+        uint64_t mine = episode;
+        /* The back-off, as a wait a new episode (or ps2_test_unstick)
+         * cuts short: before, a plain sleep of up to 16 s left over from
+         * an earlier episode held back the first look of the next one
+         * (the full make test of 31 December 2026, no-AML run). */
+        uint64_t until = timer_deadline_ms(PS2_RECOVERY_FIRST_MS <<
+                                           (tries < PS2_RECOVERY_TRIES ? tries : 0));
+        while (episode == mine && timer_ticks() < until)
+            wait_queue_wait_idle(&recovery_queue, &recovery_lock, until);
+        bool stale = episode != mine;
         spin_unlock_irqrestore(&recovery_lock, flags);
-        thread_sleep_ms(PS2_RECOVERY_FIRST_MS << (tries < PS2_RECOVERY_TRIES ? tries : 0));
+        if (stale)
+            continue;                   /* start the new episode's back-off */
         if (!is_stuck()) {
             /* Unstuck meanwhile (a test's ps2_test_unstick): nothing to do. */
             flags = spin_lock_irqsave(&recovery_lock);
@@ -749,6 +763,9 @@ void ps2_test_unstick(void)
     recovery_given_up = false;
     recovery_waiting = false;
     recovered_at_ms = 0;
+    episode++;
+    wait_queue_wake_all(&recovery_queue);   /* a back-off in progress is stale
+                                             * (interrupts are off here) */
     spin_unlock_irqrestore(&recovery_lock, flags);
     if (was && irq_used[PS2_KEYBOARD])
         pic_unmask(1);
@@ -759,6 +776,15 @@ void ps2_test_unstick(void)
 bool ps2_test_recover_now(void)
 {
     return recovery_attempt();
+}
+
+void ps2_test_start_back_off(unsigned tries)
+{
+    uint64_t flags = spin_lock_irqsave(&recovery_lock);
+    recovery_tries = tries;
+    recovery_waiting = true;
+    wait_queue_wake_all(&recovery_queue);   /* (interrupts are off here) */
+    spin_unlock_irqrestore(&recovery_lock, flags);
 }
 
 bool ps2_recovery_given_up(void)

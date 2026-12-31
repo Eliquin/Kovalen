@@ -159,6 +159,16 @@ void hid_decode(const struct hid_layout *layout, struct hid_state *state,
     (void)layout; (void)state; (void)report; (void)length;
 }
 void hid_tick(struct hid_state *state) { (void)state; }
+void hid_boot_mouse(struct hid_layout *out) { memset(out, 0, sizeof *out); }
+/* No report descriptor is believed here: the HID parser has its own
+ * fuzzer (fuzz_hid.c); the boot layout is used instead. */
+bool hid_parse(const uint8_t *descriptor, size_t length, struct hid_layout *out)
+{
+    (void)descriptor; (void)length; memset(out, 0, sizeof *out);
+    return false;
+}
+uint64_t timer_ticks_to_ms(uint64_t t) { return t; }   /* a tick is 1 ms here */
+void block_will_wait(void) {}                           /* no flusher to hand on */
 void hid_release_all(struct hid_state *state) { (void)state; }
 /* A camera (uvc.c) is started from the controller's thread only, never
  * from the parsers fuzzed here; its descriptors have their own fuzzer
@@ -171,6 +181,11 @@ struct uvc_camera *uvc_attach(struct usbv *v, uint8_t *config, size_t length, ui
     return NULL;
 }
 void uvc_detach(struct uvc_camera *camera, bool broken) { (void)camera; (void)broken; }
+bool uvc_has_video(const uint8_t *config, size_t length)
+{
+    (void)config; (void)length;
+    return false;
+}
 
 #include "drivers/usb/xhci.c"
 #include "drivers/usb/msc.c"

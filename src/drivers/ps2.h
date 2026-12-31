@@ -79,6 +79,10 @@ void ps2_test_unstick(void);
  * out (stuck for good); recoveries since boot. ps2_test_unstick also
  * gives the tries back. */
 bool ps2_test_recover_now(void);
+/* Sets the episode's tries to `tries` and hands the recovery thread a
+ * verdict, so it starts that try's back-off (1 s << tries) while nothing
+ * is stuck: a test of a later episode cutting it short. */
+void ps2_test_start_back_off(unsigned tries);
 bool ps2_recovery_given_up(void);
 uint64_t ps2_recoveries(void);
 void (*ps2_handler(int port))(uint8_t byte);

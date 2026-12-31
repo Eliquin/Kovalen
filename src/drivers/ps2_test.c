@@ -419,6 +419,35 @@ KTEST(ps2_stuck_controller_recovers_after_a_back_off_and_gives_up_bounded)
     KCHECK(!ps2_test_stuck());
 }
 
+/*
+ * The full make test of 31 December 2026 (no-AML run): the recovery
+ * thread's back-off was a plain sleep of up to 16 s, so a back-off left
+ * over from an earlier episode held back the first look of the next one,
+ * and a stuck controller stayed stuck long past its 1 s. Now a new
+ * episode (here: the unstick, then a fresh storm) cuts it short.
+ */
+KTEST(ps2_a_new_episode_does_not_wait_out_an_old_back_off)
+{
+    if (!ps2_port_exists(PS2_KEYBOARD))
+        return;
+    void (*keyboard)(uint8_t) = ps2_handler(PS2_KEYBOARD);
+    ps2_set_handler(PS2_KEYBOARD, count_byte);
+    ps2_test_unstick();
+    ps2_test_start_back_off(4);             /* 16 s (1 s << 4) */
+    thread_sleep_ms(50);                    /* the thread is in it now */
+    ps2_test_unstick();                     /* that episode is over */
+    bool stuck = storm();                   /* a new one: 1 s */
+    ps2_test_use_ports(NULL, NULL);         /* and the controller is quiet */
+    ps2_set_handler(PS2_KEYBOARD, keyboard);
+    uint64_t deadline = timer_deadline_ms(3000);
+    while (ps2_test_stuck() && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    bool recovered = !ps2_test_stuck();
+    ps2_test_unstick();
+    KCHECK(stuck);
+    KCHECK(recovered);
+}
+
 /* A controller that has gone quiet: status says nothing waits. */
 static uint8_t quiet_in(uint16_t port)
 {
