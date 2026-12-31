@@ -1234,7 +1234,8 @@ KTEST(iwl_interrupt_ack_clears_the_high_priority_rx_cause)
         return;
     }
     le32_put(regs + CSR_INT, CSR_INT_FH_RX);
-    le32_put(regs + CSR_FH_INT_STATUS, CSR_FH_INT_HI_PRIOR);
+    /* With the DMA error beside it, so a missing write shows too. */
+    le32_put(regs + CSR_FH_INT_STATUS, CSR_FH_INT_ERR | CSR_FH_INT_HI_PRIOR);
     KCHECK_EQ(iwl_irq_ack(d), CSR_INT_FH_RX);
     KCHECK_EQ(le32_get(regs + CSR_FH_INT_STATUS), CSR_FH_INT_HI_PRIOR);
     /* Every RX and TX cause at once; the error and unknown bits stay out. */
