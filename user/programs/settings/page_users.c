@@ -18,8 +18,9 @@
  *
  * ROOT'S WORK
  * Creating an account needs root. When you are not root, this page asks
- * the system's root dialog (rootwork.c, TK5c): it takes root's password
- * and the new account's password in a window of the system's own, and
+ * the system's root dialog (rootwork.c, TK5c): it takes the new account's
+ * password in a window of the system's own (K1401), root's password is
+ * typed on the kernel's secure screen (K1400), and
  * the kernel runs `settings --create-account NAME` as root - this page
  * never sees either password. Root itself makes and changes accounts
  * with SYS_ACCOUNT (abi/syscall.h; G8d stage 4 - before, a hidden kernel

@@ -16,11 +16,14 @@
  *   portalk camera QUESTION
  *                     the same for a program asking for the camera
  *                     (abi/camera.h CAMERA_ASK; the same window)
- *   portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT
+ *   portalk root TICKET ACTION OPTION WHO PROGRAM ASKER TITLE ARGUMENT
  *                     started by the desktop when a program asks for root
- *                     work (TK5c; rootask.h): root's password, then the
- *                     kernel starts the job as root (K539: or a boot-image
- *                     program, detached; ARGUMENT its command line)
+ *                     work (TK5c; rootask.h): the job shown, root's
+ *                     password asked for on the kernel's secure screen
+ *                     (K1400; ASKER the asking program's pid, TITLE its
+ *                     window's title or ""), then the kernel starts the
+ *                     job as root (K539: or a boot-image program,
+ *                     detached; ARGUMENT its command line)
  *   portalk --selftest [--golden-out FOLDER]
  *                     check the chooser without a window (exit code 0 =
  *                     all passed)
@@ -494,36 +497,64 @@ static int camera_question(int argc, char **argv)
 /* ------------------------------------------------------ the root dialog -- */
 
 /* The job: the kernel starts it (LOGIN_ROOT_RUN); we read its output from
- * a pipe and wait for it as its parent. */
+ * a pipe and wait for it as its parent.
+ *
+ * K1400: the request is asked about on the secure screen, and the kernel
+ * is called again with the SAME bytes until it answers (it is bound to
+ * their SHA-256): the request, and the pipes its std[] names, are made
+ * once (`prepared`) and kept until an answer other than -EINPROGRESS. */
 struct root_job {
     int64_t pid;
     int     output;                     /* the read end, or -1              */
+    bool    prepared;                   /* the request below is being asked */
+    int     out[2];                     /* its pipe while prepared (-1)     */
+    struct login_root_run run;          /* version 1 (a list job)           */
+    struct login_root_run2 run2;        /* version 2 (a program as root)    */
 };
+
+static void close_handle(int *h)
+{
+    if (*h >= 0)
+        handle_close(*h);
+    *h = -1;
+}
+
+/* The request answered (or never asked): its pipes' ends we don't keep
+ * are closed, and the next start makes a new one. */
+static void root_unprepare(struct root_job *j, bool started)
+{
+    close_handle(&j->out[1]);           /* the job has its own copy */
+    if (!started)
+        close_handle(&j->out[0]);
+    j->prepared = false;
+}
 
 /* K539: a program as root - version 2's LOGIN_ROOT_JOB_PROGRAM. The
  * kernel starts it detached (no parent, no handles): nothing to read,
  * nothing to wait for. */
 static int root_start_program(struct rootask *r)
 {
-    static struct login_root_run2 run;  /* 2.3 KiB: not on the stack */
-    memset(&run, 0, sizeof run);
-    run.version = LOGIN_ROOT_RUN_VERSION2;
-    run.job = LOGIN_ROOT_JOB_PROGRAM;
-    for (int i = 0; i < 3; i++)
-        run.std[i] = PIPE_SPAWN_INHERIT;
-    strlcpy(run.password, r->password, sizeof run.password);
-    int64_t result = -EINVAL;
-    if (strlen(r->run.program) < sizeof run.program &&
-        r->run.argument_count <= LOGIN_ROOT2_ARGS_MAX) {
-        strlcpy(run.program, r->run.program, sizeof run.program);
+    struct root_job *j = r->job;
+    struct login_root_run2 *run = &j->run2;
+    if (!j->prepared) {
+        memset(run, 0, sizeof *run);
+        run->version = LOGIN_ROOT_RUN_VERSION2;
+        run->job = LOGIN_ROOT_JOB_PROGRAM;
+        for (int i = 0; i < 3; i++)
+            run->std[i] = PIPE_SPAWN_INHERIT;
+        if (strlen(r->run.program) >= sizeof run->program ||
+            r->run.argument_count > LOGIN_ROOT2_ARGS_MAX)
+            return -EINVAL;
+        strlcpy(run->program, r->run.program, sizeof run->program);
         for (uint32_t a = 0; a < r->run.argument_count; a++)
-            strlcpy(run.args[a], r->run.arguments[a], sizeof run.args[a]);
-        run.argc = r->run.argument_count;
-        result = login_root_run2(&run);
+            strlcpy(run->args[a], r->run.arguments[a], sizeof run->args[a]);
+        run->argc = r->run.argument_count;
+        j->prepared = true;
     }
-    volatile char *secret = run.password;
-    for (size_t i = 0; i < sizeof run.password; i++)
-        secret[i] = 0;
+    int64_t result = login_root_run2(&r->ask, run);
+    if (result == -EINPROGRESS)
+        return -EINPROGRESS;
+    j->prepared = false;
     if (result < 0)
         return (int)result;
     r->started_pid = result;
@@ -531,17 +562,16 @@ static int root_start_program(struct rootask *r)
 }
 
 /* K539: the dialog refused the command line before asking (rootask.c
- * refuse): the kernel is told too, without a password, so the refusal is
- * in the security log with the kernel's own rule. Only a text the kernel's
- * rule refuses is sent (login_root_program_ok), so this never counts as a
- * wrong root password; the answer (-EPERM) changes nothing here. */
+ * refuse): the kernel is told too, so the refusal is in the security log
+ * with the kernel's own rule. Only a text the kernel's rule refuses is
+ * sent (login_root_program_ok); the answer (-EPERM) changes nothing here. */
 static void root_report_refusal(struct rootask *r)
 {
     /* K539 final review: every up-front refusal reaches the security log
      * whole - the kernel judges it again and logs it with its rule
-     * (LOGIN_ROOT_JOB_REFUSED: no password, never a try, never a start).
-     * The program and its arguments as read; a line that couldn't be read
-     * (or whose program is too long for the field) goes whole as args[0]. */
+     * (LOGIN_ROOT_JOB_REFUSED: never asked, never a start). The program
+     * and its arguments as read; a line that couldn't be read (or whose
+     * program is too long for the field) goes whole as args[0]. */
     static struct login_root_run2 run;
     memset(&run, 0, sizeof run);
     run.version = LOGIN_ROOT_RUN_VERSION2;
@@ -559,7 +589,47 @@ static void root_report_refusal(struct rootask *r)
         strlcpy(run.args[0], r->argument, sizeof run.args[0]);
         run.argc = 1;
     }
-    (void)login_root_run2(&run);        /* -EPERM: logged; nothing else can come of it */
+    (void)login_root_run2(NULL, &run);  /* -EPERM: logged; nothing else can come of it */
+}
+
+/* A list job's request and its pipes (root_start). */
+static int root_prepare(struct rootask *r, struct root_job *j)
+{
+    j->out[0] = j->out[1] = -1;
+    int err = pipe_create(j->out, 0);
+    if (err < 0) {
+        j->out[0] = j->out[1] = -1;
+        return err;
+    }
+    struct login_root_run *run = &j->run;
+    memset(run, 0, sizeof *run);
+    run->version = LOGIN_ROOT_RUN_VERSION;
+    /* Never an input of ours: a new account's password goes from the
+     * secure screen to the job by the kernel alone (K1401). */
+    run->std[0] = PIPE_SPAWN_INHERIT;
+    run->std[1] = j->out[1];
+    run->std[2] = j->out[1];
+    strlcpy(run->program, "settings", sizeof run->program);
+    bool deleting = r->option == WM_ROOT_OPTION_DELETE;
+    static const char *const actions[] = { NULL, "--install-app", "--uninstall-app",
+                                           "--create-account", "--delete-account" };
+    strlcpy(run->args[0], actions[r->action], sizeof run->args[0]);
+    strlcpy(run->args[1], r->argument, sizeof run->args[1]);
+    run->argc = 2;
+    if (r->action == WM_ROOT_INSTALL_APP) {
+        /* K487: the package we read and showed, by name and SHA-256. */
+        snprintf(run->args[2], sizeof run->args[2], "--expect=%s", r->app_name);
+        snprintf(run->args[3], sizeof run->args[3], "--sha256=%s", r->sha256);
+        run->argc = 4;
+    }
+    if (deleting) {
+        strlcpy(run->args[2], r->action == WM_ROOT_UNINSTALL_APP ? "--delete-data"
+                                                                 : "--delete-home",
+                sizeof run->args[2]);
+        run->argc = 3;
+    }
+    j->prepared = true;
+    return 0;
 }
 
 static int root_start(struct rootask *r)
@@ -567,73 +637,20 @@ static int root_start(struct rootask *r)
     if (r->action == WM_ROOT_RUN_PROGRAM)
         return root_start_program(r);
     struct root_job *j = r->job;
-    int out[2], in[2] = { -1, -1 };
-    int err = pipe_create(out, 0);
-    if (err < 0)
-        return err;
-    bool create = r->action == WM_ROOT_CREATE_ACCOUNT;
-    if (create && (err = pipe_create(in, 0)) < 0) {
-        handle_close(out[0]);
-        handle_close(out[1]);
-        return err;
+    if (!j->prepared) {
+        int err = root_prepare(r, j);
+        if (err < 0)
+            return err;
     }
-    static struct login_root_run run;   /* 1.2 KiB: not on the stack */
-    memset(&run, 0, sizeof run);
-    run.version = LOGIN_ROOT_RUN_VERSION;
-    run.std[0] = create ? in[0] : PIPE_SPAWN_INHERIT;
-    run.std[1] = out[1];
-    run.std[2] = out[1];
-    strlcpy(run.password, r->password, sizeof run.password);
-    strlcpy(run.program, "settings", sizeof run.program);
-    bool deleting = r->option == WM_ROOT_OPTION_DELETE;
-    static const char *const actions[] = { NULL, "--install-app", "--uninstall-app",
-                                           "--create-account", "--delete-account" };
-    strlcpy(run.args[0], actions[r->action], sizeof run.args[0]);
-    strlcpy(run.args[1], r->argument, sizeof run.args[1]);
-    run.argc = 2;
-    if (r->action == WM_ROOT_INSTALL_APP) {
-        /* K487: the package we read and showed, by name and SHA-256. */
-        snprintf(run.args[2], sizeof run.args[2], "--expect=%s", r->app_name);
-        snprintf(run.args[3], sizeof run.args[3], "--sha256=%s", r->sha256);
-        run.argc = 4;
-    }
-    if (deleting) {
-        strlcpy(run.args[2], r->action == WM_ROOT_UNINSTALL_APP ? "--delete-data"
-                                                                : "--delete-home",
-                sizeof run.args[2]);
-        run.argc = 3;
-    }
-    int64_t pid = login_root_run(&run);
-    volatile char *secret = run.password;
-    for (size_t i = 0; i < sizeof run.password; i++)
-        secret[i] = 0;
-    handle_close(out[1]);               /* the job has its own copy */
-    if (create)
-        handle_close(in[0]);
-    if (pid < 0) {
-        handle_close(out[0]);
-        if (create)
-            handle_close(in[1]);
+    int64_t pid = login_root_run(&r->ask, &j->run);
+    if (pid == -EINPROGRESS)
+        return -EINPROGRESS;            /* the secure screen asks: the same next time */
+    root_unprepare(j, pid >= 0);
+    if (pid < 0)
         return (int)pid;
-    }
-    if (create) {
-        /* The new password, once, as `users create` asks for it twice
-         * (settings --create-account reads one line). Short enough to go
-         * in whole (PIPE_ATOMIC_MAX); then the end is closed. */
-        char line[ROOTASK_SECRET + 1];
-        size_t n = strlcpy(line, r->fresh, sizeof line - 1);
-        line[n++] = '\n';
-        long w = file_write(in[1], line, n);
-        volatile char *v = line;
-        for (size_t i = 0; i < sizeof line; i++)
-            v[i] = 0;
-        handle_close(in[1]);
-        if (w != (long)n)
-            program_log(LOG_PROBLEM, "portalk: can't give the new password to the job: %s",
-                        error_name(w < 0 ? (int)w : -EIO));
-    }
     j->pid = pid;
-    j->output = out[0];
+    j->output = j->out[0];
+    j->out[0] = -1;
     return 0;
 }
 
@@ -675,18 +692,19 @@ static int root_poll(struct rootask *r, int *exit_code)
 static int root_work(int argc, char **argv)
 {
     uint32_t ticket, action, option;
-    if (argc != 8 || !parse_number(argv[2], &ticket) || ticket == 0 ||
+    if (argc != 10 || !parse_number(argv[2], &ticket) || ticket == 0 ||
         !parse_number(argv[3], &action) || !parse_number(argv[4], &option)) {
         printf("portalk: started by the desktop only\n");
         return 2;
     }
     static struct rootask r;
-    static struct root_job job = { .pid = -1, .output = -1 };
+    static struct root_job job = { .pid = -1, .output = -1, .out = { -1, -1 } };
     r.start = root_start;
     r.poll = root_poll;
     r.refused = root_report_refusal;
     r.job = &job;
-    if (!rootask_init(&r, action, option, argv[5], argv[7])) {
+    if (!rootask_init(&r, action, option, argv[5], argv[9]) ||
+        !rootask_asker(&r, argv[7], argv[8])) {
         (void)wm_portal_root_answer(ticket, -EINVAL);
         return 2;
     }
@@ -721,8 +739,7 @@ static int root_work(int argc, char **argv)
     struct kui_app_def def = {
         .size = sizeof def, .title = "Administrator", .icon = "user",
         .width = ROOTASK_WIDTH,
-        .height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0) +
-                  (rootask_what_height(&r) - 22),
+        .height = ROOTASK_HEIGHT + (rootask_what_height(&r) - 22),
         .state = &r, .view = rootask_view, .update = rootask_update,
         .keys_msg = ROOT_MSG_KEYS, .close_msg = ROOT_MSG_CANCEL,
         /* Typing is allowed ROOTASK_ARM_MS after the dialog is in front
@@ -731,7 +748,6 @@ static int root_work(int argc, char **argv)
     };
     int result = kui_run_app(&def);
     rootask_tell_refusal(&r);           /* the window never showed */
-    rootask_wipe(&r);
     if (result < 0) {
         program_log(LOG_PROBLEM, "portalk: can't show the root dialog: %s", error_name(result));
         if (r.phase == ROOTASK_ASKING)
@@ -741,6 +757,13 @@ static int root_work(int argc, char **argv)
      * program is told it isn't known how it ended. */
     if (r.phase == ROOTASK_WORKING)
         r.status = -EIO;
+    /* The window closed while the secure screen asked (it can't be
+     * pressed then; the desktop ended it): nothing was done. Our exit
+     * ends the request in the kernel too (the dialog is gone). */
+    if (r.phase == ROOTASK_SECURE)
+        r.status = -ECANCELED;
+    if (job.prepared)
+        root_unprepare(&job, false);
     if (job.output >= 0)
         handle_close(job.output);
     int err = wm_portal_root_answer(ticket, r.status);

@@ -937,8 +937,8 @@ text box with nothing chosen, or with Shift, is left to the program
 (Search copies the chosen file's path). For Settings: `kui_ask_root`
 asks the system's root dialog for one of its root jobs (install or
 uninstall an app, create or delete an account; wm/protocol.h "ROOT
-WORK"), the person types root's password in the system's window, never
-the app's, and the answer comes as the message with `KUI_WHAT_CHOSEN`,
+WORK"), the person types root's password on the kernel's secure screen
+(K1400), never in the app's window or any window, and the answer comes as the message with `KUI_WHAT_CHOSEN`,
 `.x` `WM_CHOOSE_ROOT`, `.last` the request and `.value` the status alone;
 `kui_reveal` scrolls the scroll areas around an element of the last
 frame until it is in sight, the keyboard left where it was (a search
@@ -1575,17 +1575,77 @@ carries this into apps:
   rootask.c, golden images in both themes) says who asks and for what
   (who by the kernel's word: a system program in /bin by its name, any
   other by its full path, then the title it gave in brackets, so a
-  program can't pose as another by its file name or title; audit 15),
-  and takes root's password - and for a new account its password, twice.
+  program can't pose as another by its file name or title; audit 15).
+  The window has no password field of any kind: a new account's own
+  password is typed on the secure screen too (owner, 31 December 2026,
+  K1401: "On the secure screen").
+  **Root's password is typed only on the kernel's secure screen** (audit
+  15 r3 F1, owner 31 December 2026, K1400): a full-screen program could
+  draw a perfect copy of any desktop window, so a password box in a
+  window is never the real one. Once the dialog has been in front for
+  ROOTASK_ARM_MS, it
+  hands the request to the kernel (`SYS_LOGIN LOGIN_ROOT_RUN` with a
+  `struct login_root_ask` and an empty password field; abi/syscall.h
+  "ROOT'S PASSWORD ON THE SECURE SCREEN", session/rootprompt.c), which
+  starts its secure screen over the desktop - `/bin/login --secure`, the
+  one Ctrl+Alt+Del uses, as nobody, the screen's cover: every program's
+  frames dropped, all input to it, no program able to draw on it or read
+  its keys. It shows who asks by the kernel's own name for the asking
+  program (the pid the desktop gave, checked to be a live program of the
+  person: a system program's name or a full path, marked "part of
+  Kovalen" or "check the path", an agent's program marked with the
+  agent's name, the window's title in brackets if the kernel's rule for
+  shown text allows it), what for (the kernel's own words for the
+  request, never the dialog's) and root's password field, with Cancel
+  and Enter; Esc refuses. Keyboard only works throughout (Tab, Shift+Tab,
+  Enter, Space, Esc); the person's dark or light theme, High contrast
+  black and text size are followed (passed in the ask; only looks).
+  Golden images in all three looks (`login --selftest`,
+  tests/host/login_test.c). The dialog asks the kernel again every 100
+  ms with the same bytes (the answer is bound to their SHA-256, to the
+  dialog, the desktop and the asking program) and shows that it waits.
+  Wrong passwords are said, and waited out, on the secure screen; the
+  request ends refused after LOGIN_ROOT_ASK_WAIT_MS (2 minutes), when
+  the asking program ends, when the desktop or the dialog ends, on a
+  lock or a logout, or on the rescue console. A request that still
+  carries a password is the old way: refused (-EPERM) and logged.
+  The secure screen answers only the request it was started for (by
+  number), shows the asking program's path with any byte the shown-text
+  rule refuses as `\xNN`, in a box of its own below the kernel's marks
+  (so its own text, wrapped on a space or '/', can't pose as a mark;
+  second review N3), counts no key or click for its first 0.7 s
+  (nor a key held from before), and offers Cancel only if the card can't
+  fit the screen; a job longer than 12 rows is refused (-E2BIG, "too long
+  to show whole on the secure screen"), as is any request while the
+  session is locked (K1400 review). Root's password field opens only
+  after the person presses Ctrl+Alt+Del on the secure screen (owner, 31
+  December 2026: "Require Ctrl Alt Del"): the key no program ever
+  receives, noted by the kernel itself, 0.7 s after the screen's first
+  frame with the request reached the display at the earliest and once
+  per request. Until then the
+  field says "Locked: press Ctrl+Alt+Del" and typing goes nowhere; on a
+  program's copy the same press brings up the real secure screen
+  instead (docs/SERVICES.md section 14).
+  A request that creates an account (K1401) shows two more fields above
+  root's, "The new account's password" and "The same again", locked
+  behind the same press; the screen checks them first (at least
+  LOGIN_NEW_PASSWORD_MIN characters - not bytes - the same twice: "The two new
+  passwords are not the same", the second field emptied, nothing asked
+  of the kernel) and sends them with root's (`LOGIN_SECURE_ROOT_ANSWER`
+  with a `struct login_root_new_password`). The kernel checks them
+  again (-EINVAL, -ERANGE, nothing counted against root), keeps them
+  with the grant and, when it starts `settings --create-account`, gives
+  the new password as that job's input on a pipe of its own: it never
+  passes through portalk or the asking program. Golden image of the
+  create view in `login --selftest`.
   The program never sees a password: it hears 0, -ECANCELED or -EIO (the
   job ran and failed; the dialog showed the job's last line), and looks
-  again at what it changed. portalk hands the password to the kernel
-  (`SYS_LOGIN LOGIN_ROOT_RUN`, session/rootrun.c), which accepts the call
+  again at what it changed. The kernel accepts `LOGIN_ROOT_RUN`
   only from the /bin/portalk the session's desktop started for this
   dialog and named with `LOGIN_ROOT_DIALOG` (K488; not a chooser's or a
   question's), running as the logged-in person and not as an agent, checks root's password
   through accountk (with its waits after wrong tries; root with the
-  built-in password is refused, -ENOKEY), checks the request against its
+  built-in password is refused before any secure screen, -ENOKEY), checks the request against its
   own short list (`settings --install-app FILE --no-window
   --expect=NAME --sha256=HEX`, `--uninstall-app NAME [--delete-data]`,
   `--create-account NAME`, `--delete-account NAME [--delete-home]`) and
@@ -1602,7 +1662,7 @@ carries this into apps:
   window stays full screen or may go full screen, every activation goes
   to the dialog, every key reaches it (Alt+F4 closes it), and presses
   outside it do nothing; only the person's own input counts in it (kui
-  KUI_SOURCE_PERSON), and Esc or the X cancel. Nothing can be typed in
+  KUI_SOURCE_PERSON), and Esc or the X cancel. Nothing happens in
   it, and an agent's question can't be allowed, until the window has
   been in front of the person for a moment (ROOTASK_ARM_MS,
   ASKING_ARM_MS), counted from the runner's `kui_app_def.shown_msg`
@@ -1620,8 +1680,8 @@ carries this into apps:
   `LOGIN_ROOT_JOB_PROGRAM` runs one program as root: Task Manager's Run
   new task with "Create this task with administrative privileges" asks
   for it (`WM_ROOT_RUN_PROGRAM`, the command line with the program's full
-  path). The dialog shows the exact program and each argument before the
-  password, and refuses at once, naming the rule, anything but a program
+  path). The dialog shows the exact program and each argument before
+  anything is asked, and refuses at once, naming the rule, anything but a program
   of the boot image: `/bin/NAME` (letters, digits, `-`, `_`, `.`, not
   starting with `.`; no other folder, no `..`, no installed app) and not
   the session's or the services' own (initk, securityk, sessionk,

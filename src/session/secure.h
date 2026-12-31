@@ -16,6 +16,13 @@ void session_secure_start(void);
 /* Is `pid` the secure screen the kernel started? (DISPLAY_OPEN_SECURE,
  * INPUT_OPEN_SECURE, LOGIN_UNLOCK, LOGIN_SECURE_INFO.) */
 bool session_is_secure_screen(int64_t pid);
+/* If `pid` is the secure screen started for a root request (K1400): the
+ * number of the one request it was started for (rootprompt.c's `seq`),
+ * else 0. A screen is bound to that request only (K1400 review F4). */
+uint64_t session_secure_root_request(int64_t pid);
+
+/* Wake the secure screen's thread (a root request waits: rootprompt.c). */
+void session_secure_wake(void);
 
 /* Is the session locked? */
 bool session_locked(void);
@@ -38,6 +45,13 @@ int64_t session_secure_info(int64_t caller_pid, struct login_info *user_info);
 /* The session ended (session.c's logout): no lock, no hold, no screen. */
 void session_secure_logged_out(void);
 
+/* Tests only: none of these is in a release kernel (K1400 review F9,
+ * secure.c). */
+/* Tests: `p` stands as the secure screen started for the root request
+ * `request` (held while it does; NULL: none again). False if a real
+ * secure screen runs. With the thread paused (session_secure_test_pause). */
+struct process;
+bool session_secure_test_pose(struct process *p, uint64_t request);
 /* Tests: start this instead of /bin/login --secure (NULL: the real one);
  * and a Ctrl+Alt+Del as from the keyboard. */
 void session_secure_test_program(const char *const *argv, size_t argc);

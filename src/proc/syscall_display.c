@@ -74,6 +74,7 @@
 #include "boot/boot_info.h"
 #include "session/session.h"
 #include "session/secure.h"
+#include "session/rootprompt.h"
 #include "test/ktest.h"
 #include "lib/panic.h"
 
@@ -159,6 +160,14 @@ static void release(struct display_handle *handle)
      * know when "the screen froze" (and tests/hw-matrix.sh checks it). */
     if (owned && !handle->revoked)
         klog_info("Graphics: screen back to the console (from '%s')", handle->name);
+}
+
+int64_t display_cover_pid(void)
+{
+    mutex_lock(&display_lock);
+    int64_t pid = cover != NULL ? cover->pid : 0;
+    mutex_unlock(&display_lock);
+    return pid;
 }
 
 bool display_owned_by(int64_t pid)
@@ -646,6 +655,7 @@ DISPLAY_SYSCALL(sys_display_present)
     if (err < 0)
         return err;
     struct display_handle *handle = (struct display_handle *)object;
+    bool secure_screen = handle->secure;    /* read while referenced */
 
     /* The rectangles are read BEFORE the lock (audit 7, K962): no copy
      * from the program sleeps with display_lock held. The desktop's few
@@ -715,7 +725,12 @@ DISPLAY_SYSCALL(sys_display_present)
     kobject_put(object);
     /* The login screen's and the desktop's first frames are boot steps
      * (boot/boot_timing.h). */
-    if (result == 0 && !covered)
+    if (result == 0 && !covered) {
         session_frame_shown(process_pid(process_current()));
+        /* A root request is on the display from the secure screen's first
+         * frame: Ctrl+Alt+Del counts from then (K1400 review 2 N2). */
+        if (secure_screen)
+            rootprompt_presented(process_pid(process_current()));
+    }
     return result;
 }

@@ -235,8 +235,8 @@ they all look alike and a change of look is made once. A dialog is a
   wiped on submit, on close, on a refusal and when the page is left;
   Wi-Fi's goes only into the kernel's call.
 - **Root's work** goes through the system's root dialog (`kui_ask_root`,
-  rootwork.c): the person types root's password in the system's window,
-  never in Settings, and the page hears only the status. A page whose
+  rootwork.c): the person types root's password on the kernel's secure
+  screen (K1400), never in Settings or any window, and the page hears only the status. A page whose
   changes are root's alone in the kernel (Firewall; Network's router
   card) shows everything read-only to anyone else and offers "Open as
   Administrator": `settings KEY` started as root by the root dialog

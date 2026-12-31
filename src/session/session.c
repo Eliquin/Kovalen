@@ -8,6 +8,7 @@
 #include "session/session.h"
 #include "session/secure.h"
 #include "session/rootrun.h"
+#include "session/rootprompt.h"
 #include "shell/shell.h"
 #include "shell/jobs.h"
 #include "proc/process.h"
@@ -316,7 +317,14 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         return (int64_t)account_wait_ms(who_name);
     }
     if (op == LOGIN_ROOT_RUN)           /* the root dialog (session/rootrun.c) */
-        return rootrun_sys_run(me, (const void *)info);
+        return rootrun_sys_run(me, (const void *)name, (const void *)info);
+    if (op == LOGIN_SECURE_ROOT_INFO)   /* the secure screen (session/rootprompt.c) */
+        return rootprompt_info(me != NULL ? process_pid(me) : 0,
+                               (struct login_secure_root *)(void *)info);
+    if (op == LOGIN_SECURE_ROOT_ANSWER)
+        return rootprompt_answer_new(me != NULL ? process_pid(me) : 0,
+                                     (const struct login_root_new_password *)(const void *)name,
+                                     password, (uint64_t)(uintptr_t)info);
     if (op == LOGIN_ROOT_DIALOG)        /* the desktop names it (K488) */
         return rootrun_sys_dialog(me, (int64_t)(uintptr_t)info);
     if (op == LOGIN_PASSWORD)           /* the caller's own password */

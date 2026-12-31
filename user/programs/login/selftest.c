@@ -26,6 +26,12 @@
  *     backdrop at 800 x 600: tests/host/login_test.c draws the same with
  *     the same code on the host and checks the same numbers.
  *
+ *   - THE ROOT PROMPT (K1400; rootprompt.c): its golden images at 800 x
+ *     600 on the gradient in the dark theme, the light theme read from
+ *     /res/themes/light.theme (as the secure screen reads it) and High
+ *     contrast black - the numbers tests/host/login_test.c checks; and a
+ *     not-system program's mark changes the picture.
+ *
  * The exit code is the number of failed checks.
  */
 #include "kovalen.h"
@@ -33,6 +39,7 @@
 #include "gfx/font.h"
 #include "gfx/system.h"
 #include "keyboard_layouts.h"
+#include "kui/theme.h"
 #include "login.h"
 
 /* The picture of the line at 96/256 bits, 640 x 80, on (0x12, 0x3C, 0x6E),
@@ -213,6 +220,66 @@ static void test_first_golden(void)
     v.high_contrast = true;
     login_draw_welcome(&s, &b, &v);
     check_golden(&s, LOGIN_GOLDEN_FIRST_HC, "the first stage in high contrast");
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+}
+
+
+/* THE ROOT PROMPT'S GOLDEN IMAGES (K1400): rootprompt.c's drawing of its
+ * fixed view, as the secure screen draws the live one. */
+static void test_root_golden(void)
+{
+    struct gfx_surface s;
+    struct login_backdrop b = { 0 };
+    if (gfx_surface_alloc(&s, 800, 600) < 0 || !login_backdrop_set(&b, NULL, 800, 600)) {
+        CHECK(!"a picture in memory");
+        return;
+    }
+    static struct kui_theme light;
+    static char text[16384];
+    bool have_light = false;
+    int h = file_open(LOGIN_LIGHT_THEME, FILE_READ);
+    if (h >= 0) {
+        long n = file_read(h, text, sizeof text);
+        handle_close(h);
+        struct kui_theme_error err;
+        have_light = n > 0 && (size_t)n < sizeof text &&
+                     kui_theme_parse(text, (size_t)n, kui_theme_builtin(), &light, &err) == 0;
+    }
+    CHECK(have_light);
+    struct login_root_view v;
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_DARK, "the root prompt (dark)");
+    if (have_light) {
+        login_root_golden_view(&v, &light, false, 800, 600);
+        login_draw_root(&s, &b, &v);
+        check_golden(&s, LOGIN_GOLDEN_ROOT_LIGHT, "the root prompt (light)");
+    }
+    login_root_golden_view(&v, kui_theme_builtin_high_contrast(), true, 800, 600);
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_HC, "the root prompt (high contrast)");
+    /* Before Ctrl+Alt+Del (owner, 31 December 2026): the field locked,
+     * saying which key opens it. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.attended = false;
+    v.typed = 0;
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_LOCKED, "the root prompt (before Ctrl+Alt+Del)");
+    /* Creating an account (K1401): its password twice, then root's. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.new_account = true;
+    v.what = "Create the account \"sam\"";
+    v.action = "Create";
+    v.typed_new = 9;
+    v.typed_again = 9;
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_CREATE, "the root prompt (a new account)");
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.system = false;
+    v.program = "/home/sam/apps/settings";
+    login_draw_root(&s, &b, &v);
+    CHECK(hash_surface(&s) != LOGIN_GOLDEN_ROOT_DARK);
     login_backdrop_free(&b);
     gfx_surface_free(&s);
 }
@@ -494,6 +561,7 @@ int login_selftest(void)
     test_kernel();
     test_golden();
     test_first_golden();
+    test_root_golden();
     struct account_entry me;
     memset(&me, 0, sizeof me);
     CHECK(identity(&me) == 0);

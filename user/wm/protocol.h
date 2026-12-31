@@ -845,10 +845,11 @@ struct wm_set_size {
 /*
  * ROOT WORK (TK5c; docs/TOOLKIT.md section 9). A program that needs root
  * for one of the system's root jobs asks the desktop with WM_CHOOSE, mode
- * WM_CHOOSE_ROOT, and the system's root dialog asks the person for
- * root's password (a portalk window with the system mark; nothing else
- * may type it). The kernel then starts that one job as root, and only a
- * job on its list (abi/syscall.h LOGIN_ROOT_RUN). `action`:
+ * WM_CHOOSE_ROOT, and the system's root dialog (a portalk window with the
+ * system mark) shows the job; root's password is asked for only on the
+ * kernel's secure screen, never in a window (K1400; abi/syscall.h "ROOT'S
+ * PASSWORD ON THE SECURE SCREEN"). The kernel then starts that one job as
+ * root, and only a job on its list (LOGIN_ROOT_RUN). `action`:
  *   WM_ROOT_INSTALL_APP     the start path is the .kapp file (one the
  *                           person can read); name ""
  *   WM_ROOT_UNINSTALL_APP   name: the app (option WM_ROOT_OPTION_DELETE:
