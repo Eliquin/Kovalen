@@ -2725,6 +2725,20 @@ bool block_exists(const char *name)
     return found;
 }
 
+bool block_registered(const struct block_device *dev)
+{
+    bool found = false;
+    mutex_lock(&devices_lock);
+    list_for_each(node, &devices) {
+        if (list_entry(node, struct block_device, node) == dev) {
+            found = true;
+            break;
+        }
+    }
+    mutex_unlock(&devices_lock);
+    return found;
+}
+
 size_t block_get_all(struct block_device **out, size_t max)
 {
     size_t count = 0;

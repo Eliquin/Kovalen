@@ -372,6 +372,10 @@ void block_hold(struct block_device *dev);
 void block_put(struct block_device *dev);
 /* Is there a device of this name right now? */
 bool block_exists(const char *name);
+/* Is this very device on the list (registered, not unregistered since)?
+ * For the test harness (test/ktest_disk.c: a wrapper is unwrapped only
+ * from a disk nothing can write through any more). */
+bool block_registered(const struct block_device *dev);
 /* For listings: the devices, disks each followed by their partitions,
  * each with a reference; give them back with block_put_all. */
 size_t block_get_all(struct block_device **out, size_t max);

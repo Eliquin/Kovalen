@@ -13,7 +13,12 @@
  *   - a save that hangs ends at its deadline, once;
  *   - the WORK phase waits for kernel disk work, bounded;
  *   - no program starts once the save has begun;
- *   - the shutdown stops every program, past the old 128.
+ *   - the shutdown stops every program, past the old 128;
+ *   - a switch-off that hangs ends at "safe to turn off", once, with the
+ *     HPET NMI watchdog stopped (review r1) - after a normal save and
+ *     after the deadline;
+ *   - an urgent switch-off turns a restart on its way into a switch-off,
+ *     also when initk asks for the restart afterwards (review r1).
  */
 #include "test/ktest.h"
 #include "shell/power.h"
@@ -25,6 +30,7 @@
 #include "proc/cred.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
+#include "drivers/sensors/hpet_nmi.h"
 #include "abi/init.h"
 #include "abi/syscall.h"
 #include "lib/kprintf.h"
@@ -488,4 +494,197 @@ KTEST(the_shutdown_stops_every_program_past_the_old_128)
     KCHECK_EQ(started, COUNT);
     KCHECK_EQ(left, 0);
     KCHECK_EQ(gone, COUNT);
+}
+
+/* ---- the switch-off watched (review r1) ------------------------------------------ */
+
+static volatile bool block_off;             /* the replaced end hangs while true */
+static uint32_t stops, stops_hung;
+static uint64_t off_began_at, stopped_at;
+static bool watchdog_armed_at_stop;
+
+static void hanging_off(unsigned action, bool by_deadline)
+{
+    count_off(action, by_deadline);
+    off_began_at = timer_uptime_ms();
+    while (__atomic_load_n(&block_off, __ATOMIC_ACQUIRE))
+        thread_sleep_ms(5);
+}
+
+static void count_stopped(unsigned action, bool hung)
+{
+    (void)action;
+    struct hpet_nmi_status st;
+    hpet_nmi_status(&st);
+    watchdog_armed_at_stop = st.armed;
+    stopped_at = timer_uptime_ms();
+    __atomic_add_fetch(&stops, 1, __ATOMIC_ACQ_REL);
+    if (hung)
+        __atomic_add_fetch(&stops_hung, 1, __ATOMIC_ACQ_REL);
+}
+
+/* Whatever the test did: the switch-off let go, the watchdog armed again. */
+static void unhang(void *unused)
+{
+    (void)unused;
+    block_off = false;
+    hpet_nmi_test_resume();
+}
+
+static bool wait_stops(uint32_t n, uint64_t ms)
+{
+    uint64_t until = timer_uptime_ms() + ms;
+    while (__atomic_load_n(&stops, __ATOMIC_ACQUIRE) < n && timer_uptime_ms() < until)
+        thread_sleep_ms(5);
+    return __atomic_load_n(&stops, __ATOMIC_ACQUIRE) >= n;
+}
+
+KTEST(a_hung_switch_off_ends_safe_to_turn_off_once)
+{
+    KCHECK(ktest_at_end(unhang, NULL));
+    struct hpet_nmi_status before;
+    hpet_nmi_status(&before);
+    struct power_test_hooks h = fake();
+    h.off = hanging_off;
+    h.stopped = count_stopped;
+    h.off_limit_ms = 500;
+
+    /* After a normal save: the firmware's switch-off never returns. */
+    KCHECK(start(&h));
+    stops = stops_hung = 0;
+    watchdog_armed_at_stop = true;
+    block_off = true;
+    int asked = power_request(POWER_OFF);
+    bool off_began = wait_offs(1, 5000);
+    bool stopped = wait_stops(1, 5000);
+    uint64_t waited = stopped_at - off_began_at;
+    bool armed_then = watchdog_armed_at_stop;
+    thread_sleep_ms(300);               /* a second stop would come now */
+    uint32_t normal_stops = stops, normal_hung = stops_hung;
+    block_off = false;                  /* it returns after all: nothing more */
+    thread_sleep_ms(100);
+    uint32_t normal_ends = offs;
+    KCHECK(power_test_install(NULL));
+    hpet_nmi_test_resume();
+
+    /* After the deadline: the save hangs, then its switch-off too. */
+    h.save_limit_ms = 600;
+    KCHECK(start(&h));
+    stops = stops_hung = 0;
+    block_off = true;
+    block_programs = true;
+    int asked2 = power_request(POWER_RESTART);
+    bool off_began2 = wait_offs(1, 5000);
+    bool stopped2 = wait_stops(1, 5000);
+    uint64_t waited2 = stopped_at - off_began_at;
+    uint32_t by_deadline = offs_by_deadline;
+    block_off = false;
+    block_programs = false;
+    thread_sleep_ms(300);
+    uint32_t deadline_stops = stops, deadline_hung = stops_hung, deadline_ends = offs;
+    KCHECK(power_test_install(NULL));
+    hpet_nmi_test_resume();
+
+    /* A switch-off that works ends the watch: no last resort. */
+    h.save_limit_ms = 0;
+    KCHECK(start(&h));
+    stops = 0;
+    int asked3 = power_request(POWER_OFF);
+    bool off3 = wait_offs(1, 5000);
+    thread_sleep_ms(800);               /* past the watch's 500 ms */
+    uint32_t working_stops = stops;
+    KCHECK(power_test_install(NULL));
+    struct hpet_nmi_status after;
+    hpet_nmi_status(&after);
+
+    KCHECK_EQ(asked, 0);
+    KCHECK(off_began);
+    KCHECK(stopped);
+    KCHECK(waited >= 450 && waited < 3000);
+    KCHECK_EQ(normal_stops, 1);
+    KCHECK_EQ(normal_hung, 1);
+    KCHECK_EQ(normal_ends, 1);
+    KCHECK(!armed_then);                /* the watchdog was off before the halt */
+    KCHECK_EQ(asked2, 0);
+    KCHECK(off_began2);
+    KCHECK(stopped2);
+    KCHECK(waited2 >= 450 && waited2 < 3000);
+    KCHECK_EQ(by_deadline, 1);
+    KCHECK_EQ(deadline_stops, 1);
+    KCHECK_EQ(deadline_hung, 1);
+    KCHECK_EQ(deadline_ends, 1);
+    KCHECK_EQ(asked3, 0);
+    KCHECK(off3);
+    KCHECK_EQ(working_stops, 0);
+    KCHECK_EQ(after.armed, before.armed);   /* and back on for the rest */
+}
+
+KTEST(an_urgent_switch_off_turns_a_restart_into_a_switch_off)
+{
+    /* initk takes the restart, stops its services (100 ms), and asks for
+     * the restart; the battery empties meanwhile. */
+    struct thread *initk = start_initk(0, true);
+    KCHECK(initk != NULL);
+    struct power_test_hooks h = fake();
+    h.init = init_port;
+    h.grace_ms = 60000;
+    h.urgent_grace_ms = 5000;
+    bool started = start(&h);
+    int restart = power_request_clean(POWER_RESTART, NULL, false);
+    uint64_t until = timer_uptime_ms() + 2000;
+    while (__atomic_load_n(&init_asked, __ATOMIC_ACQUIRE) < 1 && timer_uptime_ms() < until)
+        thread_sleep_ms(1);
+    bool asked_restart = init_asked >= 1;
+    int empty = power_request_clean(POWER_OFF, "Battery empty: shutting down...", true);
+    bool ended = wait_offs(1, 5000);
+    unsigned how = off_action;
+    struct power_state st;
+    power_state_get(&st);
+    /* initk first: it was told again (urgent) and asks once more after
+     * its 100 ms - while the hooks are still in place (-EBUSY). */
+    stop_initk(initk);
+    KCHECK(power_test_install(NULL));
+
+    /* The restart's save already running when it empties. */
+    KCHECK(start(&h));
+    block_programs = true;
+    int saving = power_request(POWER_RESTART);
+    bool in_programs = wait_programs(1, 2000);
+    int empty2 = power_request_clean(POWER_OFF, "Battery empty: shutting down...", true);
+    struct power_state st2;
+    power_state_get(&st2);
+    block_programs = false;
+    bool ended2 = wait_offs(1, 5000);
+    unsigned how2 = off_action;
+    KCHECK(power_test_install(NULL));
+
+    /* A plain (not urgent) switch-off never turns a restart. */
+    KCHECK(start(&h));
+    block_programs = true;
+    int saving3 = power_request(POWER_RESTART);
+    bool in3 = wait_programs(1, 2000);
+    int plain = power_request_clean(POWER_OFF, NULL, false);
+    block_programs = false;
+    bool ended3 = wait_offs(1, 5000);
+    unsigned how3 = off_action;
+    KCHECK(power_test_install(NULL));
+
+    KCHECK(started);
+    KCHECK_EQ(restart, 0);
+    KCHECK(asked_restart);
+    KCHECK_EQ(empty, -EBUSY);
+    KCHECK(ended);
+    KCHECK_EQ(how, POWER_OFF);
+    KCHECK(st.urgent);
+    KCHECK_EQ(saving, 0);
+    KCHECK(in_programs);
+    KCHECK_EQ(empty2, -EBUSY);
+    KCHECK_EQ(st2.action, POWER_OFF);
+    KCHECK(ended2);
+    KCHECK_EQ(how2, POWER_OFF);
+    KCHECK_EQ(saving3, 0);
+    KCHECK(in3);
+    KCHECK_EQ(plain, -EBUSY);
+    KCHECK(ended3);
+    KCHECK_EQ(how3, POWER_RESTART);
 }

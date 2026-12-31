@@ -54,8 +54,10 @@ uint64_t ktest_exfat_cluster_lba(const struct ktest_exfat_layout *l, uint32_t cl
 int  powercut_attach(struct block_device *disk);
 /* Is `disk` wrapped? */
 bool powercut_attached(const struct block_device *disk);
-/* The driver back as it was; the remembered sectors given back. */
-void powercut_detach(struct block_device *disk);
+/* The driver back as it was; the remembered sectors given back. 0, or
+ * -EBUSY (said in the log; nothing changed) if `disk` is still
+ * registered: unregister it first. */
+int  powercut_detach(struct block_device *disk);
 /* From now on, the writes beyond `budget` sectors are dropped (UINT64_MAX:
  * none); the count starts again at 0. */
 void powercut_arm(uint64_t budget);

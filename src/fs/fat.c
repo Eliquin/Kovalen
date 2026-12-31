@@ -3562,11 +3562,22 @@ struct check_state {
     uint32_t                 expected_used;  /* for the progress estimate  */
 };
 
-/* Stop? Only a check that changes nothing may stop half-way. */
+/* Stop? A check that changes nothing may stop anywhere (cancelled); a
+ * repair only when asked to stop (stop_repair: the shutdown) and only at
+ * the places that call this - before a folder, between the allocation
+ * table's runs - where every fix made so far is whole. */
+static bool stop_asked(const struct fat_progress *p, bool repair)
+{
+    if (p == NULL)
+        return false;
+    if (!repair)
+        return p->cancelled != NULL && p->cancelled(p->context);
+    return p->stop_repair != NULL && p->stop_repair(p->context);
+}
+
 static bool check_cancelled(const struct check_state *c)
 {
-    const struct fat_progress *p = c->progress;
-    return !c->repair && p != NULL && p->cancelled != NULL && p->cancelled(p->context);
+    return stop_asked(c->progress, c->repair);
 }
 
 static bool seen(struct check_state *c, uint32_t cluster)
@@ -3793,8 +3804,7 @@ static int check_fat_copies(struct fat_volume *v, bool repair, struct fat_check_
     uint8_t *first = kmalloc(SECTOR), *other = kmalloc(SECTOR);
     int err = first != NULL && other != NULL ? 0 : -ENOMEM;
     for (uint32_t s = 0; err == 0 && s < v->fat_size; s++) {
-        if (s % 8192 == 0 && !repair && progress != NULL && progress->cancelled != NULL &&
-            progress->cancelled(progress->context)) {
+        if (s % 8192 == 0 && stop_asked(progress, repair)) {
             err = -ECANCELED;
             break;
         }
@@ -3878,6 +3888,15 @@ int fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *ou
     kfree(c.starts);
     if (err == 0)
         err = check_fat_copies(v, repair, out, progress);
+    if (err == -ECANCELED && repair) {
+        /* Stopped (the shutdown): what was fixed is whole - written now.
+         * was_dirty stays as it was (the volume was not checked to the
+         * end); the free count is left to be counted again. */
+        v->free_count = FREE_UNKNOWN;
+        v->fsinfo_dirty = true;
+        int synced = fat_sync(fs);
+        return synced < 0 ? synced : -ECANCELED;
+    }
     if (err < 0)
         return err;
     if (repair && out->lost_clusters)

@@ -94,8 +94,8 @@ static void drop_volume(void)
         return;
     storage_unmount(MOUNT);
     vfs_rmdir(MOUNT);
-    block_unregister(disk);
-    powercut_detach(disk);
+    if (block_unregister(disk) < 0 || powercut_detach(disk) < 0)
+        return;                         /* still in use: kept (a leak), never freed */
     ramdisk_destroy(disk);
     disk = NULL;
 }

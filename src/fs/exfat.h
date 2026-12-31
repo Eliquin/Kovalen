@@ -112,6 +112,18 @@ int exfat_fsck(struct filesystem *fs, struct exfat_fsck_report *out, exfat_say_f
  */
 int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
                       exfat_say_fn say, void *context);
+/*
+ * The same, and a repair that can be stopped (the computer shutting
+ * down): `stop(stop_context)` (NULL: never) is asked before the first
+ * write, before each entry set and every 8192 clusters of the bitmap's
+ * pass - only where every fix made so far is whole. True: the repair
+ * stops there, writes what it fixed (out->repaired counts it), keeps
+ * VolumeDirty set (the volume mounts read-only until a repair finishes)
+ * and returns -ECANCELED; asked before anything was written, nothing is.
+ */
+int exfat_fsck_device_ex(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
+                         exfat_say_fn say, void *context, bool (*stop)(void *stop_context),
+                         void *stop_context);
 
 /*
  * Erase `dev` and make an empty exFAT volume on it (exfat_mkfs.c, with

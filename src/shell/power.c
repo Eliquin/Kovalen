@@ -19,9 +19,28 @@
  *   ended      the end (power off or reset): taken by the save when it is
  *              done, or by the deadline thread when the save took too long.
  *              Whoever loses it stands still for good.
+ *   stopped    the last resort, "It is now safe to turn off the computer":
+ *              taken by switch_off when there is no ACPI power-off (or it
+ *              returned), or by the deadline thread when the switch-off
+ *              itself hung (POWER_OFF_LIMIT_MS, below). One of them halts.
  * `urgent` only ever goes from false to true; whoever waits on a budget
  * (the clean request, the WORK phase, the deadline thread) is woken by
  * `changed` and works its deadline out again.
+ *
+ * URGENT WINS (review r1 of audit 13): an urgent switch-off (the battery
+ * empty, heat) that comes while a restart is on its way makes it a
+ * switch-off (`off_wins`), also when initk asks for the restart later -
+ * a machine must not restart on an empty battery. Logged.
+ *
+ * THE SWITCH-OFF IS WATCHED TOO (review r1): AcpiEnterSleepState runs the
+ * firmware's _PTS and _S5, and an embedded-controller wait or an AML loop
+ * there can block for good - and on the deadline's path the save thread
+ * may still hold ACPICA or the EC on another CPU. So the deadline thread
+ * keeps watching once the end began: if the machine is still on
+ * POWER_OFF_LIMIT_MS after the OFF phase began, it speaks on the screen,
+ * says it is safe to turn the computer off, halts the other CPUs and
+ * stops. The deadline's own switch-off runs in a thread of its own, so
+ * the watch is never the thread that hangs.
  *
  * Kernel work that writes to disks takes a hold (power_hold) first; a hold
  * is refused once a shutdown is on its way, and the WORK phase waits for
@@ -38,6 +57,7 @@
 #include "net/wifi/wifi.h"
 #include "drivers/timer.h"
 #include "drivers/screen.h"
+#include "drivers/sensors/hpet_nmi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/io.h"
 #include "arch/x86_64/smp.h"
@@ -59,6 +79,10 @@ static struct spinlock state_lock = SPINLOCK_INIT("power state");
 static struct wait_queue changed = WAIT_QUEUE_INIT(changed, "power state");
 
 static bool             requested, saving, ended, urgent;  /* written under state_lock */
+static bool             stopped;                /* the last resort claimed */
+static bool             off_wins;               /* an urgent switch-off was asked */
+static bool             ended_by_deadline;      /* not everything was written */
+static bool             off_returned;           /* tests: the replaced end returned */
 static unsigned         action;                 /* what will be done */
 static enum power_phase phase;
 static uint64_t         phase_since_ms, asked_ms, save_started_ms;
@@ -237,8 +261,10 @@ static bool is_urgent(void)
  * stop (SIGTERM; they may save) and the stubborn killed. */
 static void phase_programs(unsigned a)
 {
+    (void)a;
     uint64_t flags = lock_state();
-    const char *text = a == POWER_RESTART ? "Restarting..."
+    /* What is done now: an urgent switch-off may have replaced a restart. */
+    const char *text = action == POWER_RESTART ? "Restarting..."
                      : screen_text != NULL ? screen_text : "Shutting down...";
     unlock_state(flags);
     console_draw(draw_power_screen, (void *)text);
@@ -353,12 +379,70 @@ static void (*const real_phase[POWER_PHASE_COUNT])(unsigned) = {
 
 /* ---- the end ---------------------------------------------------------------------- */
 
+/* The last resort: nothing switched the machine off. Say it is safe to
+ * turn it off, halt every CPU, stop. Claimed: of switch_off's own
+ * fallback and the deadline thread's watch, one halts; the other stands
+ * still. `unsaved`: the save's deadline cut it. `hung`: the watch found
+ * the switch-off hung (then the other CPUs are halted before anything is
+ * printed, unlocked: a CPU stuck in the firmware may hold any lock). */
+static void stop_here(unsigned a, bool unsaved, bool hung)
+{
+    uint64_t flags = lock_state();
+    bool mine = !stopped;
+    stopped = true;
+    wait_queue_wake_all(&changed);
+    unlock_state(flags);
+    if (!mine) {
+        stand_still();
+        return;
+    }
+    /* The HPET NMI watchdog (K371) would see the halted CPUs stop
+     * ticking and, in a release kernel, reset the machine after
+     * HPET_NMI_RESET_S - a restart nobody asked for, at "safe to turn
+     * off". It is switched off first (also in the tests, which turn it
+     * back on: hpet_nmi_test_resume). */
+    hpet_nmi_stop();
+    if (hooked) {
+        if (hook.stopped != NULL)
+            hook.stopped(a, hung);
+        return;
+    }
+    if (hung) {
+        /* A CPU spinning in the firmware with interrupts off never
+         * pauses: smp_pause_others then panics, which also ends in every
+         * CPU halted (with the report on the screen) - loud, not hung. */
+        smp_halt_others();
+        screen_set_quiet(false);
+        kprintf_unlocked("\nThe computer did not %s within %u s. ",
+                         a == POWER_RESTART ? "restart" : "switch off",
+                         POWER_OFF_LIMIT_MS / 1000);
+        if (unsaved)
+            kprintf_unlocked("Not everything may have been written (see above). ");
+        kprintf_unlocked("It is now safe to turn off the computer.\n");
+    } else {
+        screen_set_quiet(false);
+        if (unsaved)
+            kprintf("Not everything may have been written (see above). ");
+        kprintf("It is now safe to turn off the computer.\n");
+        /* The other CPUs halt too (audit 13: they used to go on running
+         * threads at full idle power). */
+        smp_halt_others();
+    }
+    interrupts_disable();
+    for (;;)
+        cpu_halt();
+}
+
 /* Switch off or reset. Never returns (but in the tests). */
 static void switch_off(unsigned a, bool by_deadline)
 {
     if (hooked) {
         if (hook.off != NULL)
             hook.off(a, by_deadline);
+        uint64_t flags = lock_state();
+        off_returned = true;            /* the watch ends: it was "switched off" */
+        wait_queue_wake_all(&changed);
+        unlock_state(flags);
         return;
     }
     if (a == POWER_RESTART) {
@@ -372,23 +456,18 @@ static void switch_off(unsigned a, bool by_deadline)
         acpi_power_off();
     }
     /* No ACPI (or it didn't work): stop here, the person flips the
-     * switch. The other CPUs halt too (audit 13: they used to go on
-     * running threads at full idle power). */
-    screen_set_quiet(false);
-    if (by_deadline)
-        kprintf("Not everything may have been written (see above). ");
-    kprintf("It is now safe to turn off the computer.\n");
-    smp_halt_others();
-    interrupts_disable();
-    for (;;)
-        cpu_halt();
+     * switch. */
+    stop_here(a, by_deadline, false);
 }
 
-/* The save is done: the end, unless the deadline took it already. */
-static void finish(unsigned a)
+/* The save is done: the end, unless the deadline took it already. What
+ * is done is read now: an urgent switch-off may have replaced a restart
+ * while the save ran. */
+static void finish(void)
 {
     uint64_t flags = lock_state();
     bool mine = !ended;
+    unsigned a = action;
     if (mine) {
         ended = true;
         enter_locked(POWER_PHASE_OFF);
@@ -401,36 +480,77 @@ static void finish(unsigned a)
     switch_off(a, false);
 }
 
+/* The deadline's switch-off, in a thread of its own: the deadline thread
+ * goes on watching it. */
+static int off_main(void *argument)
+{
+    switch_off((unsigned)(uintptr_t)argument, true);
+    thread_done();
+    return 0;
+}
+
 /* The save's deadline: a hung phase can't leave "Shutting down..." up for
  * ever. It says which phase was stuck (and what it waited for), speaks on
  * the screen again, and switches off - the person would otherwise have to
- * hold the power button, the very cut the save exists to avoid. */
+ * hold the power button, the very cut the save exists to avoid. Then, and
+ * after a normal save too, it watches the switch-off itself (OFF): still
+ * on POWER_OFF_LIMIT_MS later, it stops the machine where it is
+ * (stop_here). */
 static int deadline_main(void *argument)
 {
     (void)argument;
     uint64_t flags = lock_state();
     for (;;) {
-        if (ended)
-            break;
+        uint64_t now = timer_uptime_ms();
+        if (ended) {
+            /* OFF: the switch-off is under way. Done when it returned
+             * (the tests) or the last resort was taken. */
+            if (off_returned || stopped)
+                break;
+            uint64_t limit = hooked && hook.off_limit_ms != 0 ? hook.off_limit_ms
+                                                              : POWER_OFF_LIMIT_MS;
+            uint64_t spent = now - phase_since_ms;
+            if (spent >= limit) {
+                unsigned a = action;
+                bool unsaved = ended_by_deadline;
+                unlock_state(flags);
+                stop_here(a, unsaved, true);
+                thread_done();
+                return 0;
+            }
+            wait_queue_wait_idle(&changed, &state_lock, timer_deadline_ms(limit - spent));
+            continue;
+        }
         uint64_t limit = budget(hook.save_limit_ms, hook.urgent_save_limit_ms,
                                 POWER_SAVE_LIMIT_MS, POWER_URGENT_SAVE_LIMIT_MS, urgent);
-        uint64_t now = timer_uptime_ms();
         if (now - save_started_ms >= limit) {
             enum power_phase stuck = phase;
             char what[48];
             strlcpy(what, waiting_for, sizeof what);
             unsigned a = action;
             ended = true;
+            ended_by_deadline = true;
             enter_locked(POWER_PHASE_OFF);
+            threads++;                  /* the switch-off's thread, below */
             unlock_state(flags);
             screen_set_quiet(false);
             klog_fail("Power: the %s did not finish within %lu s (stuck %s%s%s); %s without "
                       "it", action_word(a), (unsigned long)(limit / 1000),
                       power_phase_name(stuck), what[0] ? ": " : "", what,
                       a == POWER_RESTART ? "restarting" : "switching off");
-            switch_off(a, true);
-            thread_done();
-            return 0;
+            struct thread *off = thread_create("power off", off_main, (void *)(uintptr_t)a);
+            if (off == NULL) {
+                /* No memory for it: switched off here, unwatched. */
+                klog_warn("Power: no memory for the switch-off's thread; switching off "
+                          "without a watch");
+                thread_done();
+                switch_off(a, true);
+                thread_done();
+                return 0;
+            }
+            thread_detach(off);
+            flags = lock_state();
+            continue;
         }
         wait_queue_wait_idle(&changed, &state_lock,
                              timer_deadline_ms(limit - (now - save_started_ms)));
@@ -485,7 +605,7 @@ static void run_save(void)
         klog_info("Power: %s: %lu ms", power_phase_name(p),
                   (unsigned long)(timer_uptime_ms() - start));
     }
-    finish(a);
+    finish();
 }
 
 /* ---- the requests ----------------------------------------------------------------- */
@@ -511,13 +631,18 @@ int power_request(unsigned a)
     }
     __atomic_store_n(&saving, true, __ATOMIC_RELEASE);
     /* initk does what it was asked first; what it asks for now is what
-     * happens (the desktop may have asked it before the console did). */
-    action = a;
+     * happens (the desktop may have asked it before the console did) -
+     * but an urgent switch-off asked for meanwhile wins over a restart. */
+    bool overruled = off_wins && a == POWER_RESTART;
+    action = overruled ? POWER_OFF : a;
     if (!requested)
         strlcpy(asked_by, from_init ? "initk" : "the program in front", sizeof asked_by);
     threads++;
     wait_queue_wake_all(&changed);      /* the clean request: initk did it */
     unlock_state(flags);
+    if (overruled)
+        klog_warn("Power: %s asked for a restart, but an urgent switch-off was asked for "
+                  "meanwhile: switching off instead", from_init ? "initk" : "a program");
     struct thread *t = thread_create("power", save_thread, NULL);
     if (t == NULL) {
         flags = lock_state();
@@ -620,8 +745,11 @@ static void clean_steps(bool say)
             if (saving)
                 break;
             if (urgent && !told_urgent) {
-                /* It became urgent meanwhile: initk hurries too. */
+                /* It became urgent meanwhile: initk hurries too (and is
+                 * told what is done now: a restart may have become a
+                 * switch-off). */
                 told_urgent = true;
+                a = action;
                 unlock_state(flags);
                 int ignored;
                 ask_init(a, true, &ignored);
@@ -696,11 +824,25 @@ int power_request_clean(unsigned a, const char *text, bool want_urgent)
     uint64_t flags = lock_state();
     bool on_its_way = requested || saving;
     bool hurried = want_urgent && make_urgent_locked() && on_its_way;
+    /* Urgent wins: a restart on its way becomes this switch-off (and a
+     * restart initk asks for later does too: power_request). */
+    bool turned = false;
+    if (want_urgent && a == POWER_OFF) {
+        off_wins = true;
+        if (on_its_way && action == POWER_RESTART) {
+            action = POWER_OFF;
+            screen_text = text;
+            turned = true;
+        }
+    }
     bool mine = claim_request_locked(a, text, "the power policy");
     if (mine)
         threads++;
     unlock_state(flags);
-    if (hurried)
+    if (turned)
+        klog_warn("Power: the restart on its way becomes a switch-off: an urgent switch-off "
+                  "was asked for (%s)", text != NULL ? text : "the power policy");
+    else if (hurried)
         klog_warn("Power: the shutdown on its way became urgent");
     if (!mine)
         return -EBUSY;
@@ -760,6 +902,10 @@ bool power_test_install(const struct power_test_hooks *hooks)
             __atomic_store_n(&saving, false, __ATOMIC_RELEASE);
             __atomic_store_n(&urgent, false, __ATOMIC_RELEASE);
             ended = false;
+            stopped = false;
+            off_wins = false;
+            ended_by_deadline = false;
+            off_returned = false;
             action = 0;
             asked_by[0] = '\0';
             screen_text = NULL;

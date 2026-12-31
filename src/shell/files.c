@@ -1413,7 +1413,10 @@ static int run_check(struct filesystem *fs, void *arg)
             return -EROFS;
         }
     }
-    return fat_check(fs, request->repair, &request->report);
+    /* A repair stops at its next safe step when the computer starts
+     * shutting down (fs/fat.h: stop_repair; shell/power.h). */
+    const struct fat_progress progress = { .stop_repair = fsck_repair_should_stop };
+    return fat_check_ex(fs, request->repair, &request->report, &progress);
 }
 
 /* What ext4_check found, for people. */
@@ -1494,6 +1497,12 @@ void cmd_fsck(const char *args)
     }
     if (err == -EBUSY) {
         kprintf("fsck: files are open on %s; close them (stop the programs) to repair\n", where);
+        return;
+    }
+    if (err == -ECANCELED && request.repair) {
+        kprintf("fsck: the computer is shutting down: the repair of %s stopped after %u "
+                "fix%s. What it fixed is written; repair it again after the restart.\n",
+                where, request.report.repaired, request.report.repaired == 1 ? "" : "es");
         return;
     }
     if (err == -EROFS && request.refusal[0] != '\0') {

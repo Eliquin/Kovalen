@@ -23,7 +23,10 @@
  *     meanwhile, repairs, and mounts it again where it was;
  *   - when the driver understands the whole volume (else nothing is
  *     written, and the reason is shown).
- * Every repair goes into the security log.
+ * Every repair goes into the security log. A shutdown that starts during
+ * a repair stops it at its next safe step (between entry sets, or in the
+ * bitmap's pass): what it fixed is written, the volume stays marked
+ * dirty (it mounts read-only), and the next repair finishes it.
  */
 #include "shell/fsck_cmds.h"
 #include "shell/files.h"
@@ -175,6 +178,12 @@ const char *fsck_refusal(struct block_device *dev, char *reason, size_t size)
     return NULL;
 }
 
+bool fsck_repair_should_stop(void *unused)
+{
+    (void)unused;
+    return power_shutting_down();
+}
+
 static void say_refusal(const char *name, const char *refusal, bool found)
 {
     kprintf("fsck: can't repair %s: %s\n", name, refusal);
@@ -274,7 +283,7 @@ static void repair_held(const char *name, const char *path, bool mounted, uint64
         kprintf("Repairing %s (exFAT)...\n", name);
         security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, name, "fsck repair %s: started",
                        name);
-        err = exfat_fsck_device(dev, true, r, say, &listing);
+        err = exfat_fsck_device_ex(dev, true, r, say, &listing, fsck_repair_should_stop, NULL);
         block_unclaim(disk);
     } else if (err == -EBUSY) {
         kprintf("fsck: %s is busy (mounted again, or being changed by the Disks app)\n", name);
@@ -292,6 +301,11 @@ static void repair_held(const char *name, const char *path, bool mounted, uint64
                     r->repaired == 1 ? "" : "es");
         else
             kprintf("  No problems found; nothing was written.\n");
+    } else if (r != NULL && err == -ECANCELED) {
+        kprintf("fsck: the computer is shutting down: the repair of %s stopped after %u "
+                "fix%s. What it fixed is written; %s stays marked as not unmounted cleanly "
+                "(it mounts read-only): repair it again.\n", name, r->repaired,
+                r->repaired == 1 ? "" : "es", name);
     } else if (err < 0 && err != -EBUSY && err != -ESTALE && err != -EROFS) {
         kprintf("fsck: repairing %s failed: %s (it stays marked as not unmounted cleanly)\n",
                 name, error_name(err));
@@ -299,7 +313,8 @@ static void repair_held(const char *name, const char *path, bool mounted, uint64
     if (r != NULL)
         security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, name,
                        "fsck repair %s: %s, %u fixes%s%s", name,
-                       err < 0 ? error_name(err) : r->refused[0] ? "refused" : "done",
+                       err == -ECANCELED ? "stopped by the shutdown"
+                       : err < 0 ? error_name(err) : r->refused[0] ? "refused" : "done",
                        r->repaired, r->refused[0] ? ": " : "", r->refused);
     kfree(r);
 

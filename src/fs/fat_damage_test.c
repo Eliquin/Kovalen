@@ -17,7 +17,10 @@
  *    (WHEN WRITES FAIL); retried, both copies are alike again; discarded,
  *    the check finds the copies differ and the repair makes them alike;
  *  - the disk pulled out while a thread writes and another reads: errors,
- *    no crash, and the volume can be forgotten once the files are closed.
+ *    no crash, and the volume can be forgotten once the files are closed;
+ *  - a repair asked to stop (the shutdown: review r1 of audit 13) stops
+ *    only between folders and in the allocation-table passes, keeps what
+ *    it fixed, frees nothing a file owns, and the next repair goes on.
  *
  * The volume is fat_format's own on a 40 MiB RAM disk: 512-byte clusters,
  * so cluster n is sector data_start + n - 2, and two FATs.
@@ -835,4 +838,116 @@ KTEST(fat_new_name_over_the_end_marker_keeps_stale_entries_hidden)
     ktest_volume_unmount(&v);
     ktest_volume_drop(&v);
     vfs_rmdir("/tmp/ktstale");
+}
+
+/* ------------------------------------------- a repair that is stopped -- */
+
+/* The entry `name` in the first cluster of folder `dir_cluster`. */
+static int raw_find_in(const struct raw *g, uint32_t dir_cluster, const char name[11],
+                       uint32_t *first)
+{
+    uint8_t sector[SECTOR_SIZE];
+    int err = block_read(disk, g->data_start + dir_cluster - 2, 1, sector);
+    for (uint32_t at = 0; err == 0 && at < SECTOR_SIZE; at += 32) {
+        if (memcmp(sector + at, name, 11) != 0)
+            continue;
+        uint16_t high, low;
+        memcpy(&high, sector + at + 20, 2);
+        memcpy(&low, sector + at + 26, 2);
+        *first = (uint32_t)high << 16 | low;
+        return 0;
+    }
+    return err < 0 ? err : -ENOENT;
+}
+
+static uint32_t stop_at, stop_asks;
+
+static bool stop_on_count(void *unused)
+{
+    (void)unused;
+    return ++stop_asks == stop_at;
+}
+
+struct stopped_args {
+    struct fat_check_report report;
+};
+
+static int stopped_check_fn(struct filesystem *fs, void *arg)
+{
+    struct stopped_args *a = arg;
+    const struct fat_progress progress = { .stop_repair = stop_on_count };
+    return fat_check_ex(fs, true, &a->report, &progress);
+}
+
+/*
+ * Two cross-links: B.BIN runs into A.BIN in the root, D.BIN into C.BIN in
+ * SUB. A repair stopped at its first chance changes nothing; at its
+ * second (before SUB) the root's cross-link is cut and SUB's is not; and
+ * so on, each run from where the last stopped, until one runs to its
+ * end. After every stop the files read as they should (A and C whole, B
+ * and D their own first cluster), nothing new is wrong, and the lost
+ * clusters are freed only by a run that walked the whole tree.
+ */
+DAMAGE_TEST(fat_damage_repair_stops_between_folders_and_goes_on)
+{
+    static uint8_t a[1536], b[1536], c[1536], d[1536];
+    memset(a, 0xAA, sizeof a);
+    memset(b, 0xBB, sizeof b);
+    memset(c, 0xCC, sizeof c);
+    memset(d, 0xDD, sizeof d);
+    KCHECK_EQ(put(MOUNT "/A.BIN", a, sizeof a), 0);
+    KCHECK_EQ(put(MOUNT "/B.BIN", b, sizeof b), 0);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/SUB"), 0);
+    KCHECK_EQ(put(MOUNT "/SUB/C.BIN", c, sizeof c), 0);
+    KCHECK_EQ(put(MOUNT "/SUB/D.BIN", d, sizeof d), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    struct raw g;
+    uint32_t first_a, first_b, sub, first_c, first_d;
+    KCHECK_EQ(raw_geometry(&g), 0);
+    KCHECK_EQ(raw_find(&g, "A       BIN", &first_a), 0);
+    KCHECK_EQ(raw_find(&g, "B       BIN", &first_b), 0);
+    KCHECK_EQ(raw_find(&g, "SUB        ", &sub), 0);
+    KCHECK_EQ(raw_find_in(&g, sub, "C       BIN", &first_c), 0);
+    KCHECK_EQ(raw_find_in(&g, sub, "D       BIN", &first_d), 0);
+    KCHECK_EQ(raw_fat_set(&g, first_b, first_a + 1, 2), 0);
+    KCHECK_EQ(raw_fat_set(&g, first_d, first_c + 1, 2), 0);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+
+    struct fat_check_report report;
+    KCHECK_EQ(problems(false, &report), 6);
+    KCHECK_EQ(report.cross_links, 2);
+    KCHECK_EQ(report.lost_clusters, 4);
+
+    struct stopped_args args;
+    int err = -ECANCELED;
+    uint32_t stops = 0, last = 6;
+    uint32_t cross_after_root = 99, lost_after_root = 99;
+    for (stop_at = 1; stop_at < 64 && err == -ECANCELED; stop_at++) {
+        stop_asks = 0;
+        memset(&args, 0, sizeof args);
+        err = vfs_with_filesystem(MOUNT, stopped_check_fn, &args);
+        if (err != -ECANCELED)
+            break;
+        stops++;
+        int now = problems(false, &report);
+        KCHECK(now >= 0 && (uint32_t)now <= last);      /* nothing new */
+        last = (uint32_t)now;
+        if (stop_at == 1)
+            KCHECK_EQ(now, 6);                          /* nothing changed */
+        if (stop_at == 2) {
+            cross_after_root = report.cross_links;
+            lost_after_root = report.lost_clusters;
+        }
+        KCHECK(holds(MOUNT "/A.BIN", a, sizeof a));
+        KCHECK(holds(MOUNT "/SUB/C.BIN", c, sizeof c));
+    }
+    KCHECK_EQ(err, 0);
+    KCHECK(stops >= 3);
+    KCHECK_EQ(cross_after_root, 1);                     /* the root's cut, SUB's not */
+    KCHECK_EQ(lost_after_root, 4);                      /* nothing freed before the end */
+    KCHECK_EQ(problems(false, &report), 0);
+    KCHECK(holds(MOUNT "/A.BIN", a, sizeof a));
+    KCHECK(holds(MOUNT "/B.BIN", b, 512));
+    KCHECK(holds(MOUNT "/SUB/C.BIN", c, sizeof c));
+    KCHECK(holds(MOUNT "/SUB/D.BIN", d, 512));
 }

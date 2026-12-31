@@ -473,6 +473,45 @@ void hpet_nmi_remapping_on(void)
         klog_detail("HPET NMI watchdog: its message now goes through interrupt remapping");
 }
 
+/* ---- stopping it ---------------------------------------------------------------- */
+
+/* Stopped by hpet_nmi_stop: the comparator is ours still (tests resume it). */
+static bool stopped_for_good;
+
+void hpet_nmi_stop(void)
+{
+    if (!__atomic_load_n(&armed, __ATOMIC_ACQUIRE))
+        return;
+    /* The interrupt off first, then `armed`: an NMI already on its way
+     * finds the handler still armed and is taken as ours; one after
+     * that (none should come) is an unclaimed NMI, counted and let go. */
+    uint64_t tconfig = rd64(HPET_TIMER_CONFIG(timer));
+    wr64(HPET_TIMER_CONFIG(timer), tconfig & ~TN_INT_ENABLE);
+    stopped_for_good = true;
+    __atomic_store_n(&armed, false, __ATOMIC_RELEASE);
+    strlcpy(why_not, "stopped at the end of a shutdown", sizeof why_not);
+}
+
+void hpet_nmi_test_resume(void)
+{
+    if (!stopped_for_good || __atomic_load_n(&armed, __ATOMIC_ACQUIRE) || regs == NULL)
+        return;
+    stopped_for_good = false;
+    strlcpy(why_not, "", sizeof why_not);
+    /* The handler's clocks go on from now: the stretch it was off is
+     * no CPU's stall. */
+    uint64_t now = rd_counter();
+    elapsed_ticks += wide ? now - last_counter : (uint32_t)(now - last_counter);
+    last_counter = now;
+    for (uint32_t i = 0; i < MAX_CPUS; i++)
+        cpu_still_since[i] = 0;
+    rounds_still_since = 0;
+    __atomic_store_n(&armed, true, __ATOMIC_RELEASE);
+    rearm(now);
+    uint64_t tconfig = rd64(HPET_TIMER_CONFIG(timer));
+    wr64(HPET_TIMER_CONFIG(timer), tconfig | TN_INT_ENABLE);
+}
+
 /* ---- reading it ----------------------------------------------------------------- */
 
 void hpet_nmi_status(struct hpet_nmi_status *out)

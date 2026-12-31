@@ -50,8 +50,8 @@ static void drop_disk(void)
 {
     if (disk == NULL)
         return;
-    block_unregister(disk);
-    powercut_detach(disk);              /* the RAM disk's own ops, for its destroy */
+    if (block_unregister(disk) < 0 || powercut_detach(disk) < 0)
+        return;                         /* still in use: kept (a leak), never freed */
     ramdisk_destroy(disk);
     disk = NULL;
 }
@@ -785,8 +785,11 @@ KTEST(ext4_survives_power_cuts)
             unmount_it();
         }
     }
-    drop_disk();
+    /* Counted before the disk is unwrapped: drop_disk's powercut_detach
+     * forgets the wrapper (audit 13's per-disk state), and read after it
+     * the count was always 0. */
     uint64_t total = powercut_written();
+    drop_disk();
     KCHECK_EQ(err, 0);
     KCHECK(base != NULL && total > 0);
     const int cuts = 24;
