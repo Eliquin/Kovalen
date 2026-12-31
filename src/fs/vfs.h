@@ -372,6 +372,8 @@ int  vfs_rename_beneath_known(struct vfs_file *base, const char *from, const cha
 /* For the tests: `fn(arg)` runs inside every confined lookup between its
  * walk and its operation, with no lock held (NULL: none) - to race it. */
 void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool vfs_beneath_test_hook_disarm(void);
 
 /*
  * A running program's file can't be written (debt K90): its pages are
@@ -507,6 +509,29 @@ int  vfs_replace_ex(const char *from, const char *to, uint32_t flags,
  * after path + ".new" was made deletes it again where the volume still
  * takes writes, and never touches `path`. */
 int  vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mode);
+/* (vfs_save_atomic never follows a link at path + ".new": -ELOOP, review
+ * r3 finding 9. Its fixed name is the kernel's own folders' protocol.)
+ *
+ * SAVING IN ANYONE'S FOLDER (review r3, findings 7-9; fs/vfs.c): a new
+ * file beside `path`, `path`'s folder + "/.TAG-TICKS-N", made exclusive
+ * (never a link followed, never an existing file reused: another name is
+ * tried on -EEXIST) and private (0600 from the create on: FILE_PRIVATE),
+ * opened for writing into *out; its name into `temp_out` (FILE_PATH_MAX).
+ * Then vfs_temp_settle once the data is synced: the owner (`set_owner`:
+ * `uid`/`gid`, when the new file's differ) and `mode` set - only now -
+ * then vfs_replace over `path`. Any failure but -ENOSYS (FAT and exFAT
+ * keep no owner or mode per file: the place decides) deletes the
+ * temporary and leaves `path` as it was. vfs_save_whole does both for
+ * `size` bytes of `data`, with the mode and owner of `like` (the file it
+ * replaces, as vfs_lstat gave it), or VFS_NEW_FILE_MODE and the caller's
+ * own for a new file (`like` NULL). -EINVAL, -ENAMETOOLONG, -EISDIR as
+ * vfs_save_atomic. */
+#define VFS_NEW_FILE_MODE 0644u
+int  vfs_temp_beside(const char *path, const char *tag, char *temp_out, struct vfs_file **out);
+int  vfs_temp_settle(const char *temp, const char *path, uint32_t mode, bool set_owner,
+                     uint32_t uid, uint32_t gid);
+int  vfs_save_whole(const char *path, const void *data, size_t size,
+                    const struct file_info *like);
 /* Change a file's mode (the owner or root: else -EPERM) / owner and group
  * (root only: -EPERM; an unknown account: -EINVAL). A filesystem that
  * can't store them: -ENOSYS. FAT32 keeps only "read-only" (fat.c). */
@@ -552,6 +577,10 @@ int  vfs_sync_path(const char *path);
 /* Unmount everything (shutdown). Returns how many writable volumes stay
  * mounted because they are in use (read-only ones in use are normal). */
 int  vfs_unmount_all(void);
+/* The same, but the volume mounted at `keep` stays mounted (and is not
+ * counted): the shutdown keeps the kernel log's volume to the last, so
+ * what the unmount found reaches the kept log (audit 13). */
+int  vfs_unmount_all_but(const char *keep);
 
 /* Run fn(fs, arg) on the filesystem mounted exactly at `mount_path`, with
  * its lock held and counted as a user (so it can't be unmounted meanwhile).

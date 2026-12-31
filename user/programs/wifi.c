@@ -7,7 +7,10 @@
  *   wifi connect NAME       connect; asks for the password (not shown as
  *                           it is typed) when the network needs one
  *   wifi connect NAME PASSWORD   the same, password given (then it is in
- *                           the shell history: prefer being asked)
+ *                           the shell history and the program's
+ *                           arguments: prefer being asked; run as root,
+ *                           the security log leaves it out - kernel
+ *                           security_argument_is_secret, review r3)
  *        --once             ... and don't save it (no auto-connect at boot)
  *   wifi disconnect         leave the network (stays off until connect)
  *   wifi known              the saved networks

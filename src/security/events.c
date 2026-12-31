@@ -49,6 +49,8 @@
 #include "lib/format.h"
 #include "lib/string.h"
 #include "lib/sha256.h"
+#include "lib/safe_name.h"
+#include "proc/accounts.h"
 
 #define EVENT_RING   128
 #define REPORT_RING  64
@@ -111,6 +113,7 @@ static const char *kind_name(uint32_t kind)
     case SECURITY_EVENT_RUN_AS:           return "run as";
     case SECURITY_EVENT_MICROPHONE:       return "microphone";
     case SECURITY_EVENT_CAMERA:           return "camera";
+    case SECURITY_EVENT_ADMIN:            return "admin";
     default:                              return "event";
     }
 }
@@ -142,13 +145,14 @@ static void add(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
         strlcpy(e.subject, subject, sizeof e.subject);
     strlcpy(e.detail, detail, sizeof e.detail);
     /* Names and paths come from people and programs: a newline in a file
-     * name would write a second, made-up line into the log (audit 2). */
-    for (char *c = e.subject; *c != '\0'; c++)
-        if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7F)
-            *c = '?';
-    for (char *c = e.detail; *c != '\0'; c++)
-        if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7F)
-            *c = '?';
+     * name would write a second, made-up line into the log (audit 2), and
+     * a C1 control (UTF-8 C2 80-9F, or a raw 0x80-0x9F that an 8-bit
+     * terminal reads as one) would be a terminal command on whatever
+     * shows the serial log or security.log (review r3, finding 11). The
+     * rule is lib/safe_name.h's, in place: each such byte becomes '?'.
+     * (strlcpy may have cut a UTF-8 sequence at the end: it becomes '?'.) */
+    safe_text_in_place(e.subject);
+    safe_text_in_place(e.detail);
     struct event_ring *r = kind == SECURITY_EVENT_REPORTED ? &reports : &events;
     uint64_t flags = spin_lock_irqsave(&events_lock);
     e.seq = next_seq++;
@@ -203,6 +207,70 @@ static bool log_piece(uint32_t kind, uint32_t uid, int64_t pid, const char *subj
     return true;
 }
 
+/*
+ * SECRETS ON A COMMAND LINE (review r3, finding 1). A few commands take a
+ * secret as an argument - `wifi connect NAME PASSWORD`, and lines that
+ * are refused but still carry one (`users create NAME PASSWORD`, `passwd
+ * PASSWORD` typed by mistake). Run as root (the console's sudo, kosh's
+ * sudo through PROCESS_SPAWN_AS, the root dialog), every argument used to
+ * go into the log - the ring, the kernel log, the serial port and
+ * security.log on disk. Such an argument is logged as SECURITY_SECRET_TEXT
+ * instead, and the line's SHA-256 is taken over that text too: a hash of
+ * a password and the rest of a known line could be tried against guesses.
+ */
+static const char *program_base(const char *program)
+{
+    const char *slash = strrchr(program, '/');
+    return slash != NULL ? slash + 1 : program;
+}
+
+bool security_argument_is_secret(const char *program, const char *const *args, size_t count,
+                                 size_t index)
+{
+    if (program == NULL || args == NULL || index >= count)
+        return false;
+    const char *base = program_base(program);
+    /* The console's `run PROGRAM ...` and `sudo COMMAND ...` run the rest
+     * as a command line of its own: judged as that line. */
+    while ((strcmp(base, "run") == 0 || strcmp(base, "sudo") == 0) && count > 0) {
+        if (index == 0)
+            return false;               /* the program run: a name */
+        base = program_base(args[0] != NULL ? args[0] : "");
+        args++;
+        count--;
+        index--;
+    }
+    const char *first = args[0] != NULL ? args[0] : "";
+    if (strcmp(base, "users") == 0)     /* users create NAME [PASSWORD...] */
+        return strcmp(first, "create") == 0 && index >= 2;
+    if (strcmp(base, "passwd") == 0 || strcmp(base, "su") == 0) {
+        /* passwd [NAME], su [NAME]: an account's name is kept; anything
+         * else there may be the password typed in the wrong place. */
+        struct account_entry a;
+        return !(index == 0 && args[0] != NULL && account_by_name(args[0], &a));
+    }
+    if (strcmp(base, "wifi") == 0 && strcmp(first, "connect") == 0) {
+        /* wifi connect NAME [PASSWORD] [--once] (user/programs/wifi.c):
+         * the second word that isn't --once is the password. */
+        if (index == 0 || (args[index] != NULL && strcmp(args[index], "--once") == 0))
+            return false;
+        for (size_t i = 1; i < index; i++)
+            if (args[i] == NULL || strcmp(args[i], "--once") != 0)
+                return true;            /* the name came before it */
+        return false;
+    }
+    return false;
+}
+
+/* What the log holds for argument `i`. */
+static const char *shown_argument(const char *program, const char *const *args, size_t count,
+                                  size_t i)
+{
+    if (security_argument_is_secret(program, args, count, i))
+        return SECURITY_SECRET_TEXT;
+    return args[i] != NULL ? args[i] : "";
+}
+
 void security_command_hash(const char *program, const char *const *args, size_t count,
                            uint8_t out[SHA256_SIZE], size_t *bytes)
 {
@@ -211,7 +279,7 @@ void security_command_hash(const char *program, const char *const *args, size_t 
     size_t total = strlen(program) + 1;
     sha256_update(&h, program, total);              /* with its '\0' */
     for (size_t i = 0; i < count; i++) {
-        const char *a = args[i] != NULL ? args[i] : "";
+        const char *a = shown_argument(program, args, count, i);
         size_t n = strlen(a) + 1;
         sha256_update(&h, a, n);
         total += n;
@@ -236,8 +304,8 @@ void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *
     for (size_t i = 0; whole && i < count; i++) {
         char label[24];
         ksnprintf(label, sizeof label, "argument %u", (unsigned)i + 1);
-        whole = log_piece(kind, uid, pid, subject, tag, label, args[i] != NULL ? args[i] : "",
-                          &budget);
+        whole = log_piece(kind, uid, pid, subject, tag, label,
+                          shown_argument(program, args, count, i), &budget);
     }
     if (whole)
         return;

@@ -34,7 +34,12 @@ December 2026, merged from five branches (Helium-850), `v1.4.lock` the
 window manager's WM_MOVE_START and K792's two messages (Helium-851), and
 `v1.5.lock` the Wi-Fi handshake failure reason, the hidden-names flag and
 PROCESS_SPAWN_BACKGROUND with PROCESS_SPAWN_ALL_FLAGS (Helium-852; the
-all-flags mask may only grow, like SYS_COUNT): every enum value and
+all-flags mask may only grow, like SYS_COUNT), and `v1.6.lock` the
+console's CONSOLE_MODE_GIVE_BACK (terminals run kosh, audit 13), the
+screen-only console write CONSOLE_WRITE_SCREEN_ONLY with
+CONSOLE_WRITE_FLAGS (the recovery key never reaches the serial port) and
+DISK_PLUG (disk jobs bound to the disk that was asked about; DISK_START's
+second argument takes that plug number, 0 as before) (Helium-853): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),

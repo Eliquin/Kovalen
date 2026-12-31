@@ -520,6 +520,13 @@ void exec_policy_test_allow_hook(void (*hook)(void))
     __atomic_store_n(&allow_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool exec_policy_test_allow_hook_disarm(void)
+{
+    return __atomic_exchange_n(&allow_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 int exec_policy_allow(const char *path, uint32_t flags)
 {
     if (flags & ~SECURITY_ALLOW_FLAGS)
@@ -649,4 +656,11 @@ void exec_policy_test_reset(void)
 void exec_policy_test_open(bool open)
 {
     __atomic_store_n(&open_override, open ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int exec_policy_test_override(int value)
+{
+    if (value < -1 || value > 1)
+        value = -1;
+    return __atomic_exchange_n(&open_override, value, __ATOMIC_ACQ_REL);
 }

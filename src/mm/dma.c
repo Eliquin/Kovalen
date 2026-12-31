@@ -307,9 +307,23 @@ void dma_free_coherent(void *virt, size_t bytes)
     /* Out of the device's reach (and out of the IOMMU's caches) before
      * anyone else can get the pages. */
     at_test_point(DMA_TEST_BEFORE_UNMAP, found->dev, found->device_address);
-    if (iommu_unmap(found->dev, found->device_address, found->pages) < 0)
+    int unmapped = iommu_unmap(found->dev, found->device_address, found->pages);
+    if (unmapped < 0)
         panic("dma_free_coherent: %p was not mapped for its device", virt);
     unlist(found, true, false);
+    if (unmapped == IOMMU_UNMAP_UNCONFIRMED) {
+        /* The device's IOMMU unit failed: it may still translate to these
+         * pages (K1070). They are never given to anyone else - kept for
+         * the rest of the boot, counted, said once per buffer. */
+        secure_zero(phys_to_virt(phys), found->pages * PAGE_SIZE);   /* (K826) */
+        uint64_t irq = spin_lock_irqsave(&records_lock);
+        stats.kept_pages += found->pages;
+        spin_unlock_irqrestore(&records_lock, irq);
+        klog_warn("DMA: %zu page(s) of a freed buffer kept for good: the device's IOMMU unit "
+                  "failed, so it may still reach them", found->pages);
+        kfree(found);
+        return;
+    }
     /* What the device read or wrote - a disk's sectors, perhaps an
      * encrypted volume's plain text - leaves no copy in free memory
      * (K826). */
@@ -374,7 +388,7 @@ int dma_map_phys(const struct pci_device *dev, phys_addr_t phys, size_t bytes,
     return 0;
 }
 
-void dma_unmap_phys(const struct pci_device *dev, dma_addr_t device_address, size_t bytes)
+int dma_unmap_phys(const struct pci_device *dev, dma_addr_t device_address, size_t bytes)
 {
     uint64_t irq = spin_lock_irqsave(&records_lock);
     struct record *found = find_mapping_locked(dev, device_address, bytes);
@@ -389,11 +403,28 @@ void dma_unmap_phys(const struct pci_device *dev, dma_addr_t device_address, siz
         panic("dma_unmap_phys: the mapping at %#lx (%zu bytes) is %s",
               (unsigned long)device_address, bytes, state_name(state));
     at_test_point(DMA_TEST_BEFORE_UNMAP, dev, device_address);
-    if (iommu_unmap(dev, device_address_of(found->first_page), found->pages) < 0)
+    int unmapped = iommu_unmap(dev, device_address_of(found->first_page), found->pages);
+    if (unmapped < 0)
         panic("dma_unmap_phys: the IOMMU had no mapping at %#lx",
               (unsigned long)found->first_page);
     unlist(found, true, false);
+    int result = 0;
+    if (unmapped == IOMMU_UNMAP_UNCONFIRMED) {
+        /* The pages are the caller's, not ours to keep - but the unit may
+         * still translate to them (iommu.h: they must NEVER be reused), so
+         * the caller is told, and must keep them out of circulation for
+         * the boot (fresh review r2 of K1070: before, it got them back as
+         * if nothing had happened). Said loudly, and counted. */
+        uint64_t irq = spin_lock_irqsave(&records_lock);
+        stats.unconfirmed_unmaps++;
+        spin_unlock_irqrestore(&records_lock, irq);
+        klog_fail("DMA: a mapping of %zu page(s) at %#lx was taken out of the tables, but the "
+                  "device's IOMMU unit failed and may still reach them; they are kept",
+                  found->pages, (unsigned long)found->first_page);
+        result = -EIO;
+    }
     kfree(found);
+    return result;
 }
 
 bool dma_is_mapped(const struct pci_device *dev, dma_addr_t device_address, size_t bytes)

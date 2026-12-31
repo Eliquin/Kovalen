@@ -50,8 +50,14 @@ activation, timers, cgroup resource limits).
    machine), stops the services in order and then calls `SYS_POWER`; the
    kernel does the last part (K140: the remaining programs, the disks,
    Wi-Fi). The kernel's own shell (the console and the rescue console)
-   asks the same way, as sender 0, and switches the machine off itself
-   if `initk` has not done so within 75 s.
+   and its power policy (the battery empty, the lid, heat) ask the same
+   way, as sender 0, read the answer, and switch the machine off
+   themselves if `initk` refused, does not answer within 5 s, or has not
+   switched off within 75 s. A shutdown that can't wait (the battery
+   empty, heat) is asked for with `INIT_POWER_URGENT`, which only the
+   kernel may add: the services then get 5 s in all, and the kernel waits
+   8 s - also for a shutdown already on its way, which becomes urgent.
+   One shutdown runs at a time (docs/POWER.md, "Shutting down").
 6. **Its port.** The port name `init` is reserved: only process 1 may
    publish it.
 7. **Its log.** `INIT_LOG` puts process 1's lines into the kernel log: its
@@ -261,7 +267,7 @@ knows who asks from the kernel (`sender_pid`), never from the message.
 | `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit, the account it runs as, whether it starts at boot (`INIT_BOOT_ENABLED`, `DISABLED` or `REQUIRED`: it can't be disabled) |
 | `INIT_MSG_START`, `STOP`, `RESTART` | root | change one service |
 | `INIT_MSG_ENABLE`, `DISABLE` | root | start it at boot or not, from the next boot on (section 4); `DISABLE` of a service the system needs is refused, root included (`-EPERM`) |
-| `INIT_MSG_POWER` | root or the foreground program | shut down or restart |
+| `INIT_MSG_POWER` | root or the foreground program | shut down or restart; `-EBUSY` while one is on its way; `INIT_POWER_URGENT` (the kernel only, else `-EINVAL`): the services get 5 s |
 | `INIT_MSG_LOG` | root | one service's last 16 lines, one per answer: `initk`'s lines about it and what its group's processes wrote with `SYS_LOG` |
 
 The `service` command (`service list`, `service status NAME`, `service
@@ -594,10 +600,25 @@ received (UDP 67 -> 68 for that adapter), a handshake begun (the PMK, the
 two addresses, both RSN elements, a handshake number), an EAPOL frame
 for it, a handshake ended. Every handshake has a number; frames and
 answers for an older one are dropped, so a slow `netk` can't install
-keys into a newer connection.
+keys into a newer connection. The frames wait in a queue of 16; DHCP
+messages fill at most 12 of it, so a flood of DHCP broadcasts from
+anyone on the network can't push a handshake's EAPOL frames out, and a
+full queue gives up its oldest DHCP message first (K1071; the event's
+`dropped` counts what went).
 
 **When `netk` isn't running.** Addresses already given keep working:
 the kernel drops one itself when its lease ends or the link goes down.
+Whenever an adapter's address goes or changes, the kernel ends the TCP
+connections that use it (K1071; net/ip.c "ADDRESSES THAT WENT"). Replaced
+by another address (`netk` setting a different one): at once, the
+programs get `-EADDRNOTAVAIL`. Released (the link down, a lease ended,
+the network switched off): only if the address is still not ours 60 s
+later, then `-ENETDOWN` - so a short Wi-Fi drop, a roam, a beacon-loss
+reconnect or a moved cable, after which DHCP gives the same lease back,
+leaves downloads and sessions running, as TCP's retransmissions carry
+them across the gap; a network that is really gone is still reported in
+a minute instead of minutes of retransmissions. No reset is sent from an
+address that is no longer ours; listeners and TIME_WAIT stay.
 A Wi-Fi connection stays up (the keys are installed; a group key change
 in that time is missed, and the access point then sends us away and the
 station connects again). A new connection's handshake waits until its
@@ -615,6 +636,12 @@ passed over for a minute when the network has another in range; only
 two such failures in a row on the same access point (its silence, or a
 reason that means the handshake failed: 14, 15, 23) are "wrong password".
 A network this connection already worked on is tried again even then.
+While joined, a beacon that names our access point must match it -
+sent by that BSSID, on our channel, with our network's name (or none)
+and the security and RSN element we joined with - or it changes
+nothing: not the scan list, not the signal, not the beacon-loss clock
+(K1071: anyone in radio range can send beacons). A full scan list never
+gives up the joined access point's entry to make room.
 A lost connection is tried 5 times - the first after 1 s, the rest 3
 minutes apart (owner, 30 December 2026) - and then given up as a
 Disconnect is: auto-connect pauses until the person connects again or

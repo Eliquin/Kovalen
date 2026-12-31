@@ -696,7 +696,53 @@ void console_write_line(const char *screen_text, size_t screen_length,
     console_unlock();
 }
 
+static void write_text(const char *text, size_t length, bool program)
+{
+    KASSERT(!in_interrupt());
+    if (capturing())
+        capture_write(text, length);
+    struct terminal *t = redirected();
+    if (t != NULL) {
+        terminal_write(t, text, length, false);
+        return;
+    }
+    console_lock_for_output();          /* (kernel messages parked: drawn as the kernel's) */
+    /* A program's text is decoded apart from the kernel's, and can't wipe
+     * a kernel message off the screen without the scrollback keeping it
+     * (drivers/screen.c, KERNEL MESSAGES SURVIVE, K1072). Back to the
+     * kernel's before the lock goes: the messages parked meanwhile are
+     * drawn by console_unlock. */
+    if (program)
+        screen_text_source(SCREEN_TEXT_PROGRAM);
+    for (size_t i = 0; i < length; i++)
+        kputc(text[i]);
+    if (program)
+        screen_text_source(SCREEN_TEXT_KERNEL);
+    console_unlock();
+}
+
 void console_write(const char *text, size_t length)
+{
+    write_text(text, length, false);
+}
+
+void console_write_program(const char *text, size_t length)
+{
+    write_text(text, length, true);
+}
+
+/*
+ * A secret for the person at the screen (audit 13: the encrypted homes'
+ * recovery key). kprintf copies every byte to the serial port, which is a
+ * log anyone with a cable - or the test host - reads; this writes `text`
+ * to the screen only and puts `serial_note` (a line saying something was
+ * left out) on the serial port instead. A kprintf_capture of the calling
+ * thread gets the text (the tests check what the person saw), and so
+ * does a terminal the thread's output is redirected to (the screen of
+ * that terminal: it never reaches the serial port either).
+ */
+static void write_screen_only(const char *text, size_t length, const char *serial_note,
+                              bool program)
 {
     KASSERT(!in_interrupt());
     if (capturing())
@@ -707,7 +753,24 @@ void console_write(const char *text, size_t length)
         return;
     }
     console_lock_for_output();
+    for (size_t i = 0; serial_note != NULL && serial_note[i] != '\0'; i++)
+        serial_putc(serial_note[i]);
+    if (program)
+        screen_text_source(SCREEN_TEXT_PROGRAM);    /* as write_text (K1072) */
     for (size_t i = 0; i < length; i++)
-        kputc(text[i]);
+        screen_putc(text[i]);
+    if (program)
+        screen_text_source(SCREEN_TEXT_KERNEL);
     console_unlock();
+}
+
+void console_write_screen_only(const char *text, size_t length, const char *serial_note)
+{
+    write_screen_only(text, length, serial_note, false);
+}
+
+void console_write_program_screen_only(const char *text, size_t length,
+                                       const char *serial_note)
+{
+    write_screen_only(text, length, serial_note, true);
 }

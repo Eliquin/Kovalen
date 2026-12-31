@@ -142,3 +142,48 @@ KTEST(net_service_address_lease_end_saturates)
     a.lease_s = 0;
     KCHECK(!net_service_check_address(&a, 1000, &out));
 }
+
+/*
+ * K1071 (audit 11, net-correctness): netk's frame queue was one ring of 16
+ * for DHCP and EAPOL alike, oldest out - so anyone on the network sending
+ * DHCP broadcasts pushed a Wi-Fi handshake's EAPOL frames out before netk
+ * read them. DHCP now fills at most 12; EAPOL frames stay through a DHCP
+ * flood; a full queue gives up DHCP first.
+ */
+KTEST(netk_frame_queue_keeps_eapol_through_a_dhcp_flood)
+{
+    uint32_t types[16];
+    uint8_t marks[16];
+    uint64_t dropped;
+    net_service_test_queued(types, marks, 16, &dropped);    /* start empty */
+    KCHECK_EQ(net_service_test_queue(NET_SVC_EVENT_EAPOL, 1, 0xE1), 0);
+    KCHECK_EQ(net_service_test_queue(NET_SVC_EVENT_EAPOL, 1, 0xE2), 0);
+    for (int i = 0; i < 40; i++)
+        KCHECK_EQ(net_service_test_queue(NET_SVC_EVENT_DHCP, 0, (uint8_t)i), 0);
+    KCHECK_EQ(net_service_test_queue(NET_SVC_EVENT_EAPOL, 1, 0xE3), 0);
+    size_t n = net_service_test_queued(types, marks, 16, &dropped);
+    KCHECK_EQ(n, 15u);                                      /* 3 EAPOL + 12 DHCP */
+    KCHECK_EQ(dropped, 28u);                                /* 40 - 12 DHCP */
+    size_t eapol = 0, dhcp = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (types[i] == NET_SVC_EVENT_EAPOL)
+            eapol++;
+        else
+            dhcp++;
+    }
+    KCHECK_EQ(eapol, 3u);
+    KCHECK_EQ(dhcp, 12u);
+    KCHECK_EQ(marks[0], 0xE1);                              /* order kept */
+    KCHECK_EQ(marks[1], 0xE2);
+    KCHECK_EQ(marks[2], 28);                                /* the newest 12 DHCP */
+    KCHECK_EQ(marks[13], 39);
+    KCHECK_EQ(marks[14], 0xE3);
+    /* A queue full of EAPOL (a handshake can't send that many, but a
+     * forger can): the oldest gives way, nothing else is refused. */
+    for (int i = 0; i < 18; i++)
+        KCHECK_EQ(net_service_test_queue(NET_SVC_EVENT_EAPOL, 1, (uint8_t)i), 0);
+    n = net_service_test_queued(types, marks, 16, &dropped);
+    KCHECK_EQ(n, 16u);
+    KCHECK_EQ(dropped, 2u);
+    KCHECK_EQ(marks[0], 2);
+}

@@ -26,6 +26,14 @@ the audit's.
    docs/: correctness and memory safety; concurrency and interrupts;
    security and hostile input; maturity against mature systems plus
    performance.
+   Every reviewer's brief carries the owner's whole audit command and its
+   additional requirement, word for word (OWNER_AUDIT_COMMAND.md; owner, 30
+   December 2026): feature maturity per feature (COMPLETE ... PLACEHOLDER)
+   judged on invalid input, exhaustion, concurrency, failures, cleanup and
+   tests; each finding with subsystem, functions, consequences,
+   dependencies and verification; power and idle cost on the Legion;
+   architecture; missing capabilities against mature implementations;
+   human-AI readiness; performance baselines. Not a quick bug hunt.
 3. Every claim checked against the code. Verdicts: **confirmed**, **true but
    harmless**, **already fixed**, **wrong**. Unconfirmed ideas stay marked as
    hypotheses.
@@ -88,11 +96,18 @@ read are done and its findings have verdicts.
 - [x] 10. src/drivers (in four parts: storage and USB; network, Wi-Fi and audio; ACPI, PCI, IOMMU and power; display and input)
 - [x] 11. src/net
 - [x] 12. src/input
-- [ ] 13. src/shell, src/test
-- [ ] 14. user/musl, user/lib, user/rust, user/csharp (the language platforms)
-- [ ] 15. user/kui, user/wm, user/look (toolkit and desktop)
-- [ ] 16. user/programs, user/commands, user/transfer (apps and services)
-- [ ] 17. tools/, tests/, the build system
+- [x] 13. src/shell, src/test
+- [ ] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
+- [ ] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
+- [ ] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
+- [ ] 17. the system apps: user/programs settings, taskmgr, sysmon, search, terminal, disks, transfers, vkeyboard, magnifier, snip (~85 000)
+- [ ] 18. the everyday apps, part 1: user/programs files, notepad, paint, imgview, kondensar, kondensar-app (~60 000)
+- [ ] 19. the everyday apps, part 2: user/programs music, calc, calendar, recorder, cameraapp, avxtest and the test programs in user/programs/*.c (~70 000)
+- [ ] 20. tools/, tests/, the build system
+
+The whole of `user/` is covered (owner, 30 December 2026: "I like to be
+thorough"); user/programs (about 249 000 lines) is split by kind so each
+round's four reviewers can read their part in full.
 
 ## Verdicts by folder
 

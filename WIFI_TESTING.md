@@ -141,7 +141,9 @@ to WPA2), or an open one.
 wifi connect "Network name"
 ```
 
-It asks for the password and shows a `*` for each character. It then
+It asks for the password and shows a `*` for each character (prefer
+this to `wifi connect NAME PASSWORD`: a password typed on the line stays
+in the shell's history; the security log leaves it out either way). It then
 follows the steps: *connecting*, *checking the password*, *connected*,
 then an address from DHCP. On the desktop, the network icon on the panel
 does the same. Click the icon, pick the network, type the password,
@@ -238,6 +240,12 @@ what you did and what you saw.
 - 802.11n/ac/ax rates: data goes at 802.11a/b/g rates only (at most 54
   Mbit/s), chosen by the firmware (section 6). Encryption is done by the
   processor, not the card.
+- Channel switch announcements (CSA) are not followed. While joined,
+  beacons that name our access point but differ from it (another
+  sender, channel, name or security) are ignored as forgeries (PLAN.md
+  K1071; `wifi log` has "a beacon naming our AP ... ignored"), so an
+  access point that really moves to another channel is lost and found
+  again by the usual reconnect (the first try after 1 s).
 - Power saving is the firmware's basic one (section 6): no U-APSD, no
   beacon filtering (the card still passes every beacon up, about ten a
   second), no low-power receive.

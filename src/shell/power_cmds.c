@@ -117,10 +117,16 @@ static void print_tickless(const struct hwinfo_cpu_power *p)
     else if (p->flags & HWINFO_CPUPM_NOHZ_OFF)
         kprintf(" (boot option nohz=off)");
     kprintf("\n");
-    enum { N = 16 };                    /* the first 16 processors */
-    static struct {
+    /* Every processor (audit 13: the first 16 only, in a static array a
+     * second `power` could overwrite); the samples are this call's own. */
+    enum { N = MAX_CPUS };
+    struct sample {
         uint64_t irqs, sleeps, slept_ns, ticks;
-    } before[N];
+    } *before = kzalloc(N * sizeof *before);
+    if (before == NULL) {
+        kprintf("  (out of memory for the per-processor figures)\n");
+        return;
+    }
     uint64_t online = smp_online_cpus();
     for (uint32_t i = 0; i < N; i++) {
         struct cpu *c = cpu_at(i);
@@ -156,6 +162,7 @@ static void print_tickless(const struct hwinfo_cpu_power *p)
         }
         kprintf("%s\n", !ts.tickless ? " (always ticks)" : ts.stopped ? ", tick stopped now" : "");
     }
+    kfree(before);
 }
 
 /* Each processor's clock: APERF/MPERF twice, a quarter second apart. */

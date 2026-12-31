@@ -1,18 +1,20 @@
 /*
  * shell.c - a hidden shell, for what only the shell can do.
  *
- * Some things in Kovalen are still done by kernel shell commands and by
- * no system call a program could make: installing and removing apps
- * (page_apps.c, page_install.c) and telling the kernel's version and
- * build date (`info`, for About). Accounts and passwords moved to
- * SYS_ACCOUNT and SYS_LOGIN (G8d stage 4, page_users.c); the rest
- * follows as the kernel shell shrinks to the rescue console (PLAN.md G8d). The kernel decides who may do them - it
- * asks for passwords itself - so the app must not (and can't) go around
- * that. What it CAN do is what the Terminal window does: open a terminal
- * (SYS_TERMINAL_OPEN starts a shell of its own, running as us), type the
- * command into it and read what it prints. Unix GUIs have long worked
- * this way (a "front end" to passwd), and it means Settings can do
- * exactly what you could do in the Terminal - nothing more.
+ * Root installs and removes apps (page_apps.c, page_install.c) the way
+ * it would in the Terminal: `install ...` and `uninstall ...`, kosh's
+ * words for Kondensar's program. Everyone else goes through the root
+ * dialog (rootwork.c), and so does a Settings run as administrator,
+ * which may start no shell (the root dialog's rules). Accounts and
+ * passwords moved to SYS_ACCOUNT and SYS_LOGIN (G8d stage 4,
+ * page_users.c), the kernel's name and build to SYS_HWINFO (About;
+ * audit 13). The kernel decides who may do what, so the app must not
+ * (and can't) go around that. What it does is what the Terminal window
+ * does: open a terminal (SYS_TERMINAL_OPEN starts kosh, a program of
+ * ours, under every rule we are under), type the command into it and
+ * read what it prints. Unix GUIs have long worked this way (a "front
+ * end" to passwd), and it means Settings can do exactly what you could
+ * do in the Terminal - nothing more.
  *
  * ONE JOB AT A TIME, NEVER BLOCKING
  * A job is a small state machine driven by the window's event loop: the

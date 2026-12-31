@@ -62,6 +62,11 @@ static struct spinlock process_lock = SPINLOCK_INIT("processes");
 static struct list_node all_processes = LIST_INIT(all_processes);
 static size_t           total_processes;     /* entries in all_processes */
 static int64_t next_pid = 1;
+/* The shutdown's save has begun: no program starts any more (audit 13).
+ * Read and set under process_lock, the lock a new process is added to
+ * all_processes under: once process_spawns_close(true) returned, every
+ * program there will ever be is in that list for the shutdown to stop. */
+static bool spawns_closed;
 /* Program threads in all processes (THREADS_MAX_TOTAL), under process_lock. */
 static uint32_t         total_threads;
 /*
@@ -662,6 +667,13 @@ void process_test_std_hook(void (*hook)(void))
     __atomic_store_n(&std_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool process_test_std_hook_disarm(void)
+{
+    return __atomic_exchange_n(&std_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 static void install_std_handles(struct process *p, struct process *parent,
                                 const struct spawn_std *std)
 {
@@ -801,11 +813,13 @@ static int root_task_spawn_check(struct process *parent, const struct cred *cred
     return -EPERM;
 }
 
-int process_spawn_agent(const char *program, const char *const *argv, size_t argc,
-                        struct process *parent, const char *cwd, unsigned flags_in,
-                        const struct cred *cred_in, const struct spawn_std *std,
-                        const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
-                        struct process **out)
+/* Every spawn comes here. `shell_of` (NULL for all but
+ * process_spawn_terminal_shell): the terminal window whose shell this is. */
+static int spawn_core(const char *program, const char *const *argv, size_t argc,
+                      struct process *parent, const char *cwd, unsigned flags_in,
+                      const struct cred *cred_in, const struct spawn_std *std,
+                      const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
+                      struct terminal *shell_of, struct process **out)
 {
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     /*
@@ -937,14 +951,18 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         process_discard(p);             /* closes the image too */
         return err;
     }
-    /* Its console: none with SPAWN_NO_TERMINAL, else its parent's, or the
-     * starting kernel thread's (a terminal window's shell). Only the parent itself spawns its
-     * children, so parent->terminal can't change under us. */
-    p->terminal = (flags_in & SPAWN_NO_TERMINAL) ? NULL
+    /* Its console: the terminal window it is the shell of; none with
+     * SPAWN_NO_TERMINAL; else its parent's, or the starting kernel
+     * thread's (the kernel tests give a thread a terminal: thread.h).
+     * Only the parent itself spawns its children, so parent->terminal
+     * can't change under us. */
+    p->terminal = shell_of != NULL                ? shell_of
+                  : (flags_in & SPAWN_NO_TERMINAL) ? NULL
                   : parent != NULL                ? parent->terminal
                                                   : thread_current()->terminal;
     if (p->terminal != NULL)
         terminal_get(p->terminal);
+    p->terminal_shell = shell_of != NULL;
     p->background = (flags_in & SPAWN_BACKGROUND) != 0;    /* K1066 */
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
     p->system_program = strncmp(path, "/bin/", 5) == 0;
@@ -1009,6 +1027,8 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         err = -ESRCH;
     else if ((flags_in & SPAWN_INIT) && init_process != NULL)
         err = -EBUSY;                   /* there is one process 1 */
+    else if (spawns_closed)
+        err = -EBUSY;                   /* the shutdown's save has begun (audit 13) */
     else if (total_processes >= PROCESS_MAX_TOTAL || total_threads >= THREADS_MAX_TOTAL ||
              (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN))
         err = -EAGAIN;
@@ -1092,10 +1112,43 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
      * before its first instruction, so it can't end before it started. */
     if (flags_in & SPAWN_PROTECTED)
         security_service_started(p);
+    /* A terminal's shell has the keyboard of its terminal before its
+     * first instruction (as SPAWN_FOREGROUND on the screen): its first
+     * console calls must not wait for a foreground nobody would give. */
+    if (shell_of != NULL)
+        terminal_shell_started(shell_of, p->pid);
     thread_start_prepared(t);
 
     *out = p;
     return 0;
+}
+
+int process_spawn_agent(const char *program, const char *const *argv, size_t argc,
+                        struct process *parent, const char *cwd, unsigned flags_in,
+                        const struct cred *cred_in, const struct spawn_std *std,
+                        const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
+                        struct process **out)
+{
+    return spawn_core(program, argv, argc, parent, cwd, flags_in, cred_in, std, env, group,
+                      agent_in, NULL, out);
+}
+
+int process_spawn_terminal_shell(const char *program, struct process *parent,
+                                 const struct cred *cred, const char *cwd,
+                                 struct terminal *terminal, struct process **out)
+{
+    KASSERT(parent != NULL && terminal != NULL);
+    /* No standard handle of the window's (std given, all empty): the
+     * shell's console is the terminal, even when the window's program
+     * itself was started with its output in a pipe. */
+    static const struct spawn_std none;
+    const char *slash = strrchr(program, '/');
+    const char *argv[] = { slash != NULL ? slash + 1 : program };
+    /* SPAWN_HOLD: the caller's reference, taken before anyone (the
+     * window's program waiting for any child, the shell ending at once)
+     * could let the process go. */
+    return spawn_core(program, argv, 1, parent, cwd, SPAWN_HOLD, cred, &none, NULL, NULL,
+                      AGENT_INHERIT, terminal, out);
 }
 
 /* ------------------------------------------------------------- waiting -- */
@@ -1332,6 +1385,8 @@ int process_end(struct process *caller, int64_t pid)
      * -ESRCH, as above. */
     if (result == 0)
         result = signal_polite_stop(target, caller != NULL ? caller->pid : 0);
+    if (result == 0 && caller != NULL)     /* root ending another's (finding 15) */
+        signal_log_cross_account(caller, target, "asked to stop");
     process_put(target);
     return result;
 }
@@ -1545,7 +1600,9 @@ void process_exit(int exit_code)
     p->exit_code = exit_code;
     p->end_ms = timer_uptime_ms();
     struct process *parent = p->parent;
-    if (parent != NULL)
+    /* A terminal's shell is the kernel's to collect (below): its parent,
+     * the window's program, did not start it and hears nothing. */
+    if (parent != NULL && !p->terminal_shell)
         signal_child_ended_locked(parent, p->pid, exit_code);
     __atomic_store_n(&p->state, PROCESS_ZOMBIE, __ATOMIC_RELEASE);
     wait_queue_wake_all(&p->exit_waiters);
@@ -1553,6 +1610,14 @@ void process_exit(int exit_code)
         wait_queue_wake_all(&parent->child_waiters);
     spin_unlock_irqrestore(&process_lock, flags);
     poll_notify(p);                     /* process handles (SYS_PROCESS) */
+    /* The terminal's shell: collected here, so a window that opens and
+     * closes tabs all day never fills its child list with ended shells.
+     * Claimed first, as SYS_WAIT does: a parent waiting for any child
+     * (or process 1, after an adoption) may take it at the same moment,
+     * and then that one lets it go. Our own thread's reference keeps the
+     * descriptor until the scheduler frees the stack (step 5). */
+    if (p->terminal_shell && process_claim_collect(p))
+        process_release(p);
 
     /* 5. End the thread. When the scheduler has freed its stack, it drops
      *    the thread's reference to this process (process_thread_released). */
@@ -2798,7 +2863,12 @@ int64_t process_foreground(int64_t *handed_by)
 static void foreground_process_ended(struct process *p)
 {
     if (p->terminal != NULL) {
-        terminal_process_ended(p->terminal, p->pid);
+        /* The terminal's shell: the terminal hangs up (its window closes)
+         * and whatever still runs in it is told (SIGHUP) - normally
+         * nothing, a shell that ends stops its jobs first; but a shell
+         * that crashed or was ended leaves them with no one to type to. */
+        if (terminal_process_ended(p->terminal, p->pid) && p->terminal_shell)
+            process_terminal_hang_up(p->terminal, p->pid);
         return;
     }
     uint64_t flags = spin_lock_irqsave(&process_lock);
@@ -2943,6 +3013,21 @@ struct process *process_init_get(void)
     return p;
 }
 
+void process_spawns_close(bool closed)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    spawns_closed = closed;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+bool process_spawns_closed(void)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool closed = spawns_closed;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return closed;
+}
+
 bool process_unstoppable(const struct process *p)
 {
     return process_is_init(p) || security_process_protected(p);
@@ -2958,6 +3043,17 @@ void process_init_test_hook(void (*hook)(int exit_code))
     uint64_t flags = spin_lock_irqsave(&process_lock);
     init_test_hook = hook;
     spin_unlock_irqrestore(&process_lock, flags);
+}
+
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool process_init_test_hook_disarm(void)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool was = init_test_hook != NULL;
+    init_test_hook = NULL;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return was;
 }
 
 void process_init_test_forget(void)
@@ -3071,6 +3167,44 @@ size_t process_group_signal(int64_t group, int signal, int64_t sender_pid)
             if (signal_send_kernel(p, signal, sender_pid) == 0)
                 signalled++;
             process_put(p);
+        }
+        if (n < PIECE)
+            break;
+    }
+    return signalled;
+}
+
+size_t process_terminal_hang_up(struct terminal *terminal, int64_t except)
+{
+    /* As process_group_signal: picked under the lock in pieces sorted by
+     * pid, signalled without it. A program in a terminal is never process
+     * 1 or the protected security service (both start without one), but
+     * neither is ever signalled from here, whatever happens. */
+    enum { PIECE = 16 };
+    size_t signalled = 0;
+    int64_t after = 0;
+    for (;;) {
+        struct process *members[PIECE];
+        size_t n = 0;
+        uint64_t flags = spin_lock_irqsave(&process_lock);
+        list_for_each(node, &all_processes) {
+            struct process *p = list_entry(node, struct process, all_node);
+            if (p->pid <= after || p->terminal != terminal || p->pid == except ||
+                p->state != PROCESS_ALIVE || p->exiting || p->thread == NULL)
+                continue;
+            if (p == init_process || security_process_protected(p))
+                continue;
+            p->references++;
+            members[n++] = p;
+            if (n == PIECE)
+                break;
+        }
+        spin_unlock_irqrestore(&process_lock, flags);
+        for (size_t i = 0; i < n; i++) {
+            after = members[i]->pid;
+            if (signal_send_kernel(members[i], SIGHUP, 0) == 0)
+                signalled++;
+            process_put(members[i]);
         }
         if (n < PIECE)
             break;

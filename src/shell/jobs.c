@@ -29,19 +29,30 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/klog.h"
+#include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "session/session.h"
-#include "proc/terminal.h"
 #include "security/security.h"
 #include "security/apps.h"
 #include "proc/signal.h"
-#include "proc/console_mode.h"
 #include "shell/presses.h"
 
 #define MAX_JOBS SHELL_MAX_JOBS
 
 /* The background jobs are the shell's session's (common.h). */
 #define jobs (shell_session()->jobs)
+
+/*
+ * The console's jobs[] is reached by more than the console's thread: a
+ * logout from a program's system call (SYS_SESSION) releases them while
+ * the console thread reaps them before its prompt, and both once could
+ * see the same ended job and release it twice (a panic; audit 13). So a
+ * slot is only read or changed with this lock held, and a job is TAKEN
+ * out of its slot (set to NULL) under the lock before anyone waits on it
+ * or releases it - whoever took it is the only one who does.
+ */
+static struct mutex jobs_lock = MUTEX_INIT(jobs_lock, "shell jobs");
 
 /* "exit code 0", "killed", "crashed: Page fault" */
 static void describe_exit(int code, char *text, size_t size)
@@ -70,14 +81,54 @@ static void report_exit(struct process *p, int code)
 
 void jobs_reap(void)
 {
+    struct process **slots = jobs;
+    struct process *ended[MAX_JOBS];
+    int codes[MAX_JOBS];
+    int count = 0;
+    mutex_lock(&jobs_lock);
     for (int i = 0; i < MAX_JOBS; i++) {
         int code;
-        if (jobs[i] == NULL || process_wait(jobs[i], &code, false, timer_ticks()) != 0)
+        /* A wait with the deadline now never sleeps. */
+        if (slots[i] == NULL || process_wait(slots[i], &code, false, timer_ticks()) != 0)
             continue;
-        report_exit(jobs[i], code);
-        process_release(jobs[i]);
-        jobs[i] = NULL;
+        ended[count] = slots[i];
+        codes[count++] = code;
+        slots[i] = NULL;                /* taken: nobody else releases it */
     }
+    mutex_unlock(&jobs_lock);
+    for (int i = 0; i < count; i++) {
+        report_exit(ended[i], codes[i]);
+        process_release(ended[i]);
+    }
+}
+
+/* Is there a free slot for a background job now? */
+static bool job_slot_free(void)
+{
+    struct process **slots = jobs;
+    bool free = false;
+    mutex_lock(&jobs_lock);
+    for (int i = 0; i < MAX_JOBS && !free; i++)
+        free = slots[i] == NULL;
+    mutex_unlock(&jobs_lock);
+    return free;
+}
+
+/* Keep `p` as a background job. False if every slot was taken meanwhile
+ * (another thread of this shell's: the caller then stops `p`). */
+static bool job_keep(struct process *p)
+{
+    struct process **slots = jobs;
+    bool kept = false;
+    mutex_lock(&jobs_lock);
+    for (int i = 0; i < MAX_JOBS && !kept; i++) {
+        if (slots[i] == NULL) {
+            slots[i] = p;
+            kept = true;
+        }
+    }
+    mutex_unlock(&jobs_lock);
+    return kept;
 }
 
 int jobs_wait_foreground(struct process *p)
@@ -88,31 +139,23 @@ int jobs_wait_foreground(struct process *p)
 /* Give `p` the keyboard and wait for it; its exit code (`p` is kept). */
 static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *argument)
 {
-    struct terminal *terminal = shell_session()->terminal;
     uint64_t interrupts = shell_break_mark();
     bool killed = false;
-    int code;
-    /* It gets the keyboard: the console's, or its terminal window's. A
-     * window also names its tab after it while it runs (ESC ] 0 ; title
-     * BEL; the next prompt names it after the folder again). */
-    if (terminal != NULL) {
-        kprintf("\x1b]0;%s\x07", p->name);
-        terminal_set_foreground(terminal, process_pid(p));
-    } else {
-        process_set_foreground(process_pid(p));
-    }
-    /* Check for Ctrl+C (or a closed window) 20 times a second. Each
+    int code = -1;                      /* (audit 13: an unexpected wait error
+                                         * once left it unset) */
+    /* It gets the console's keyboard. */
+    process_set_foreground(process_pid(p));
+    /* Check for Ctrl+C 20 times a second. Each
      * Ctrl+C sends SIGINT to the program that had the keyboard when it
      * was pressed and everything that program started (K3): one with no
      * handler ends, as it always did; one that handles it decides for
      * itself. The third press in a row on the same program kills it
      * outright, and the third since the keyboard was last at rest kills
      * ours (shell/presses.h), so a program that ignores SIGINT can't hold
-     * the shell forever. A closed window kills ours at once: nobody is
-     * left to see it.
+     * the shell forever.
      *
      * Which program (K892): the one with the keyboard AT THE PRESS
-     * (terminal_interrupt_holder), not ours and its whole tree as found
+     * (tty_interrupt_holder), not ours and its whole tree as found
      * up to 50 ms later. Ours may be kosh, which handed the keyboard to a
      * program of its own: the press is for that program (kosh signals it
      * too); kosh's background jobs and kosh (which ignores SIGINT) are
@@ -129,25 +172,14 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
         }
         if (killed)
             continue;
-        struct terminal *window = shell_session()->terminal;
         if (!shell_break_pressed(interrupts)) {
-            int64_t front = window != NULL ? terminal_foreground(window, NULL)
-                                           : process_foreground(NULL);
-            bool byte = window != NULL
-                ? !(console_mode_flags(terminal_console(window)) & CONSOLE_SIGNALS)
-                : tty_interrupt_is_a_byte();
-            press_count_poll(&presses, front == process_pid(p) || byte);
+            press_count_poll(&presses, process_foreground(NULL) == process_pid(p) ||
+                                       tty_interrupt_is_a_byte());
             continue;
         }
         interrupts = shell_break_mark();
         kprintf("^C\n");
-        if (window != NULL && terminal_hung_up(window)) {
-            process_kill(p);
-            killed = true;
-            continue;
-        }
-        int64_t holder = window != NULL ? terminal_interrupt_holder(window)
-                                        : tty_interrupt_holder();
+        int64_t holder = tty_interrupt_holder();
         struct process *target = NULL;
         if (holder == 0 || holder == process_pid(p)) {
             target = p;                 /* ours, or before it had the keyboard */
@@ -172,10 +204,7 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
             process_put(target);
     }
     /* The shell gets it back. */
-    if (terminal != NULL)
-        terminal_set_foreground(terminal, 0);
-    else
-        process_set_foreground(0);
+    process_set_foreground(0);
     return code;
 }
 
@@ -247,24 +276,18 @@ static bool run_program(const char *args, const char *typed)
     }
     const char *who = typed != NULL ? words[0] : "run";
 
-    int slot = -1;
     if (background) {
         jobs_reap();
-        for (int i = 0; i < MAX_JOBS && slot < 0; i++)
-            if (jobs[i] == NULL)
-                slot = i;
-        if (slot < 0) {
+        if (!job_slot_free()) {
             kprintf("%s: already %d background jobs; wait or kill some\n", who, MAX_JOBS);
             return true;
         }
     }
 
     struct process *p;
-    /* SPAWN_FOREGROUND gives it the CONSOLE's keyboard; in a terminal
-     * window, jobs_wait_foreground hands it the window's instead. */
-    bool console = shell_session()->terminal == NULL;
+    /* SPAWN_FOREGROUND gives it the console's keyboard. */
     int err = process_spawn_flags(words[0], words, (size_t)count, NULL, shell_cwd(),
-                                  background || !console ? 0 : SPAWN_FOREGROUND, &p);
+                                  background ? 0 : SPAWN_FOREGROUND, &p);
     if (err == -ENOENT && strchr(words[0], '/') == NULL) {
         if (typed != NULL)
             return false;
@@ -282,7 +305,14 @@ static bool run_program(const char *args, const char *typed)
     }
     note_hidden_app(words[0]);
     if (background) {
-        jobs[slot] = p;
+        if (!job_keep(p)) {
+            process_kill(p);
+            process_wait(p, NULL, false, timer_deadline_ms(2000));
+            process_release(p);
+            kprintf("%s: already %d background jobs; '%s' was stopped again\n", who, MAX_JOBS,
+                    words[0]);
+            return true;
+        }
         kprintf("[%ld] %s started in the background (process %ld; 'jobs' lists it)\n",
                 (long)process_pid(p), p->name, (long)process_pid(p));
         return true;
@@ -331,10 +361,6 @@ void cmd_desktop(const char *args)
         kprintf("Usage: desktop   (start the graphical desktop)\n");
         return;
     }
-    if (shell_session()->terminal != NULL) {
-        kprintf("desktop: you are in it already (this is a terminal window)\n");
-        return;
-    }
     const char *why_not = session_desktop_unavailable();
     if (why_not != NULL) {
         kprintf("desktop: can't start it: %s\n", why_not);
@@ -352,7 +378,13 @@ void cmd_service(const char *args)
         return;
     }
     char line[SHELL_LINE_MAX];
-    ksnprintf(line, sizeof line, "service %s", args != NULL ? args : "");
+    /* Refused when it doesn't fit, as run_named does (audit 13: cut, the
+     * last word - a service's name - could become another, shorter one). */
+    if ((size_t)ksnprintf(line, sizeof line, "service %s", args != NULL ? args : "") >=
+        sizeof line) {
+        kprintf("service: the line is too long\n");
+        return;
+    }
     cmd_run(line);
 }
 
@@ -412,13 +444,23 @@ void cmd_jobs(const char *args)
 {
     (void)args;
     jobs_reap();
+    /* Copied under the lock, printed after it (a window's output can
+     * wait for the window). */
+    struct process **slots = jobs;
+    int64_t pids[MAX_JOBS];
+    char names[MAX_JOBS][PROGRAM_NAME_MAX];
     int shown = 0;
+    mutex_lock(&jobs_lock);
     for (int i = 0; i < MAX_JOBS; i++) {
-        if (jobs[i] != NULL) {
-            kprintf("[%ld] %s (running)\n", process_pid(jobs[i]), jobs[i]->name);
+        if (slots[i] != NULL) {
+            pids[shown] = process_pid(slots[i]);
+            strlcpy(names[shown], slots[i]->name, sizeof names[shown]);
             shown++;
         }
     }
+    mutex_unlock(&jobs_lock);
+    for (int i = 0; i < shown; i++)
+        kprintf("[%ld] %s (running)\n", pids[i], names[i]);
     if (shown == 0)
         kprintf("No background jobs.\n");
 }
@@ -518,20 +560,21 @@ void cmd_kill(const char *args)
     if (target == NULL)
         return;
     int64_t pid = process_pid(target);
-    /* Our own background jobs, always (as a program may always end its
-     * children); anything else only from the console or a window in the
-     * foreground (process_end's rule again). */
-    bool own_job = false;
-    for (int i = 0; i < MAX_JOBS; i++)
-        own_job |= jobs[i] == target;
-    if (!own_job && !shell_window_may_act("kill")) {
-        process_put(target);
-        return;
-    }
     char name[PROGRAM_NAME_MAX];
     strlcpy(name, target->name, sizeof name);
+    struct cred me = cred_current(), owner = process_cred(target);
     int err = force ? process_kill(target) : signal_polite_stop(target, 0);
     process_put(target);
+    if (err >= 0 && owner.uid != me.uid) {
+        /* Root stopping another account's program: in the security log
+         * (audit 13), as the root dialog's acts are. */
+        char who[16], whose[16];
+        security_event(SECURITY_EVENT_ADMIN, me.uid, 0, name,
+                       "console: %.15s %s process %ld (%s) of %.15s",
+                       account_user_name(me.uid, who, sizeof who),
+                       force ? "killed" : "asked to stop", (long)pid, name,
+                       account_user_name(owner.uid, whose, sizeof whose));
+    }
     if (err < 0)
         kprintf("kill: process %ld (%s) has already finished\n", pid, name);
     else if (force)
@@ -657,58 +700,111 @@ void cmd_programs(const char *args)
 
 void jobs_release_all(void)
 {
+    /* Taken out of their slots first (jobs_lock), then all killed at
+     * once and waited for with ONE shared deadline: 16 stubborn jobs
+     * cost 2 s, not 32 s one after another (audit 13). A job not gone by
+     * then is let go all the same: its exit is collected by nobody, and
+     * it is freed when it ends. */
+    struct process **slots = jobs;
+    struct process *taken[MAX_JOBS];
+    int count = 0;
+    mutex_lock(&jobs_lock);
     for (int i = 0; i < MAX_JOBS; i++) {
-        if (jobs[i] == NULL)
-            continue;
-        process_kill(jobs[i]);
+        if (slots[i] != NULL) {
+            taken[count++] = slots[i];
+            slots[i] = NULL;
+        }
+    }
+    mutex_unlock(&jobs_lock);
+    for (int i = 0; i < count; i++)
+        process_kill(taken[i]);
+    uint64_t deadline = timer_deadline_ms(JOBS_RELEASE_WAIT_MS);
+    for (int i = 0; i < count; i++) {
         int code;
-        process_wait(jobs[i], &code, false, timer_deadline_ms(2000));
-        process_release(jobs[i]);
-        jobs[i] = NULL;
+        process_wait(taken[i], &code, false, deadline);
+        process_release(taken[i]);
     }
 }
 
-void jobs_stop_all(void)
+/* What one pass over the programs does to each it finds. */
+enum sweep { SWEEP_ASK, SWEEP_COUNT, SWEEP_KILL };
+
+/* One pass over every program from pid `first` on (paged by pid, as
+ * session.c's end_all_programs: no list to allocate, none cut short at a
+ * fixed size; audit 13 - the old snapshot saw at most 128 of up to 256,
+ * and none when its allocation failed). Process 1 and the security
+ * service are left alone: nobody stops them, and waiting for them would
+ * only cost the grace. How many stoppable programs were still running. */
+static size_t sweep(int64_t first, enum sweep how)
+{
+    enum { PAGE = 16 };
+    struct process_entry page[PAGE];
+    size_t running = 0;
+    int64_t after = first > 0 ? first - 1 : 0;
+    for (;;) {
+        size_t count = process_list(page, PAGE, after);
+        for (size_t i = 0; i < count; i++) {
+            after = page[i].pid;
+            if (page[i].state != PROCESS_ENTRY_RUNNING)
+                continue;
+            struct process *p = process_find(page[i].pid);
+            if (p == NULL)
+                continue;
+            if (!process_unstoppable(p)) {
+                running++;
+                if (how == SWEEP_ASK)
+                    signal_polite_stop(p, 0);
+                else if (how == SWEEP_KILL)
+                    process_kill(p);
+            }
+            process_put(p);
+        }
+        if (count < PAGE)
+            break;
+    }
+    return running;
+}
+
+/* Wait until no stoppable program from `first` on runs, or the tick
+ * `deadline`. How many still run. */
+static size_t wait_gone(int64_t first, uint64_t deadline)
+{
+    size_t left;
+    while ((left = sweep(first, SWEEP_COUNT)) > 0 && timer_ticks() < deadline)
+        thread_sleep_ms(20);
+    return left;
+}
+
+size_t jobs_stop_programs(int64_t first, uint32_t grace_ms)
 {
     /* Politely first, as other systems do: every program gets SIGTERM
      * at once (one that handles it can save its work), they share one
-     * SIGNAL_GRACE_MS wait, and only those still running are killed. A
-     * program without a SIGTERM handler - most today - ends at once. */
-    enum { MAX_PROCESSES = 128 };
-    struct process_info *list = kmalloc(MAX_PROCESSES * sizeof *list);
-    if (list == NULL)
-        return;
-    size_t count = process_snapshot(list, MAX_PROCESSES);
-    for (size_t i = 0; i < count; i++) {
-        struct process *p = list[i].state == PROCESS_ALIVE ? process_find(list[i].pid) : NULL;
-        if (p == NULL)
-            continue;
-        /* Process 1 and the security service stay: nobody stops them, and
-         * waiting for them below would only cost the grace period. */
-        if (process_unstoppable(p))
-            list[i].state = PROCESS_ZOMBIE;     /* skipped by the passes below */
-        else
-            signal_polite_stop(p, 0);
-        process_put(p);
-    }
-    uint64_t deadline = timer_deadline_ms(SIGNAL_GRACE_MS);
-    for (int pass = 0; pass < 2; pass++) {
-        for (size_t i = 0; i < count; i++) {
-            if (list[i].state != PROCESS_ALIVE)
-                continue;
-            struct process *p = process_find(list[i].pid);
-            if (p == NULL)
-                continue;
-            if (pass == 1)
-                process_kill(p);        /* ignored its SIGTERM */
-            int code;
-            process_wait(p, &code, false, deadline);
-            process_put(p);
-        }
-        deadline = timer_deadline_ms(2000);
-    }
-    kfree(list);
-    jobs_reap();
+     * grace, and only those still running are killed - then waited for
+     * as long again at most (2 s at most). A program without a SIGTERM
+     * handler - most today - ends at once. The shutdown has closed the
+     * door to new programs before this (process_spawns_close), and every
+     * pass reads the list afresh, so none is missed. */
+    if (sweep(first, SWEEP_ASK) == 0)
+        return 0;
+    if (wait_gone(first, timer_deadline_ms(grace_ms)) == 0)
+        return 0;
+    size_t stubborn = sweep(first, SWEEP_KILL);
+    size_t left = wait_gone(first, timer_deadline_ms(grace_ms < 2000 ? grace_ms : 2000));
+    if (stubborn > 0)
+        klog_warn("Shutdown: %lu program(s) ignored SIGTERM and were killed%s",
+                  (unsigned long)stubborn, left > 0 ? "" : "; all are gone");
+    if (left > 0)
+        klog_warn("Shutdown: %lu program(s) still running after being killed (stuck in the "
+                  "kernel?)", (unsigned long)left);
+    return left;
+}
+
+size_t jobs_stop_all(uint32_t grace_ms)
+{
+    /* The programs only: never this shell's jobs[] (each shell reaps its
+     * own; the power thread reaping the console's beside the console
+     * once released a job twice, audit 13). */
+    return jobs_stop_programs(0, grace_ms);
 }
 
 /*

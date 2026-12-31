@@ -37,7 +37,7 @@
 
 enum syscall_number {
     SYS_EXIT          = 0,  /* (int code)                                  never returns */
-    SYS_CONSOLE_WRITE = 1,  /* (const char *text, size_t length)           -> bytes written */
+    SYS_CONSOLE_WRITE = 1,  /* (const char *text, size_t length[, CONSOLE_WRITE_SCREEN_ONLY]) -> bytes written */
     SYS_CONSOLE_READ  = 2,  /* (char *buffer, size_t capacity[, CONSOLE_READ_TIMEOUT, ms]) -> bytes read (waits for >= 1; 0 = timed out) */
     SYS_SLEEP         = 3,  /* (uint64_t milliseconds)                     -> 0 */
     SYS_UPTIME        = 4,  /* ()                                          -> milliseconds since boot */
@@ -133,8 +133,10 @@ enum syscall_number {
     SYS_CLIPBOARD_INFO  = 55, /* (struct clipboard_info *out)              -> 0 */
     SYS_CLIPBOARD_CLEAR = 56, /* (uint64_t expected_sequence; 0 = any)     -> 0 / -EAGAIN */
     /* Terminals (proc/terminal.h): a shell for a terminal window. OPEN
-     * starts a new shell session, running as the caller, in folder `cwd`
-     * (NULL or "": the caller's working directory); the handle (READ|WRITE) is readable for
+     * starts /bin/kosh as the caller's child (audit 13: every rule on the
+     * caller is on the shell and its programs), running as the caller, in
+     * folder `cwd` (NULL or "": the caller's working directory; one the
+     * caller can't enter: the caller's, else "/"); the handle (READ|WRITE) is readable for
      * SYS_HANDLE_WAIT when there is output, hung up when the shell has
      * ended. READ takes output without waiting (0: none now; -EPIPE: the
      * shell ended and everything was read). WRITE gives the shell and its
@@ -146,7 +148,10 @@ enum syscall_number {
      * taken (events or bytes; less when the input is full). Closing the
      * handle ends the session and stops its programs. -EAGAIN: 16
      * terminals are open, or 8 of this account's (root: none of its own;
-     * the others leave root one; K153, proc/account_limits.h). */
+     * the others leave root one; K153, proc/account_limits.h), or the
+     * account's programs are at their limit. -EPERM: an agent (never a
+     * terminal), or a program under the root dialog's rules (no shell).
+     * The shell is never the caller's to wait for: the kernel collects it. */
     SYS_TERMINAL_OPEN   = 57, /* (const char *cwd)                         -> handle */
     SYS_TERMINAL_READ   = 58, /* (int handle, char *buffer, size_t capacity) -> bytes (0 = none now) */
     SYS_TERMINAL_WRITE  = 59, /* (int handle, const void *data, size_t size, unsigned kind) -> taken */
@@ -737,6 +742,20 @@ static inline bool login_root_text_shown_ok(const char *s)
 #define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */
 #define RIGHTS_KNOWN    (RIGHT_READ | RIGHT_WRITE | RIGHT_SEND | RIGHT_RECEIVE | RIGHT_TRANSFER)
 
+/* SYS_CONSOLE_WRITE flags (the 3rd argument; 0 before review r3, and
+ * every wrapper passes 0). CONSOLE_WRITE_SCREEN_ONLY: the text goes to
+ * the screen's console but NOT to its copy on the serial port, which
+ * gets one line saying something was left out - for a secret shown to
+ * the person once (the encrypted homes' recovery key, /bin/homes). Only
+ * the console's foreground program may (-EPERM otherwise: a program in
+ * the background must not draw on the screen what the serial log won't
+ * show). In a terminal window the flag changes nothing (a window's text
+ * never goes to the serial port); with standard output redirected (a
+ * pipe, a file) the write goes there as without the flag: the program
+ * decides whether a secret may go to a pipe. Other bits: -EINVAL. */
+#define CONSOLE_WRITE_SCREEN_ONLY (1u << 0)
+#define CONSOLE_WRITE_FLAGS       CONSOLE_WRITE_SCREEN_ONLY
+
 /* SYS_CONSOLE_READ flags: CONSOLE_READ_TIMEOUT - wait at most the 4th
  * argument's milliseconds (0: just look), then return 0. A program that
  * also watches a socket (nc) reads the keyboard this way. With the flag,
@@ -811,6 +830,16 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
  *                               read yet (TCSAFLUSH)
  *   CONSOLE_MODE_GET_TERMINAL   the mode of the terminal window `handle`
  *                               (RIGHT_READ; the Terminal app asks)
+ *   CONSOLE_MODE_GIVE_BACK      the caller's mode goes, as when it ends:
+ *                               the one before it comes back (and those of
+ *                               programs it started go with it). A shell
+ *                               gives its prompt's mode back before a
+ *                               program starts, so the program finds the
+ *                               terminal as nobody set it (musl's line
+ *                               mode; audit 13: every terminal runs kosh
+ *                               now). The foreground program only (others
+ *                               wait, as for SET); 0 also when it had set
+ *                               none
  * -EINVAL: unknown flags, or reserved bytes not 0 (`depth` is ignored).
  *
  * JOB CONTROL (G8d: what a shell in user space - kosh - needs; a2 is
@@ -856,6 +885,7 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
 #define CONSOLE_FOREGROUND_SET      4u
 #define CONSOLE_INTERRUPTS          5u
 #define CONSOLE_FOREGROUND_SIGNAL   6u
+#define CONSOLE_MODE_GIVE_BACK      7u
 #define CONSOLE_MODE_DEPTH          8u
 #define CONSOLE_LINE_MAX            1024u   /* longest line in line mode */
 struct console_mode {

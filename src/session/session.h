@@ -177,6 +177,8 @@ bool session_test_login_commit(const char *name, struct cred who);
  * logged in" check and before the delete, with the account marked as
  * being deleted and the login gate free (K501; NULL: none). */
 void session_test_delete_hook(void (*hook)(const char *name));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool session_test_delete_hook_disarm(void);
 void session_test_forget(void);
 /* Tests only: the logout counts process `pid` as one of the person's
  * programs still running but never tells it to end - a program that does
@@ -201,6 +203,22 @@ void session_test_desktop(const char *const *argv, size_t argc);
 void session_test_login_program(const char *const *argv, size_t argc);
 /* The login screen's pid once it drew its first frame, else 0. */
 int64_t session_test_login_shown(void);
+
+/* The console's "login:" after the password was read (review r3,
+ * finding 12): `how` is shell_read_secret's result (enum shell_secret,
+ * shell/common.h). A Ctrl+C or a password too long is no try at all -
+ * ASK_AGAIN, never a wrong password that counts against the name (S10) -
+ * and only an empty password ENTERED for root may start the rescue
+ * console's recovery (`rescue_possible`: the rescue console, no encrypted
+ * homes, a locked accounts file). Else CHECK it. For login_console and
+ * its tests. */
+enum console_login_step {
+    CONSOLE_LOGIN_ASK_AGAIN,
+    CONSOLE_LOGIN_RESCUE,
+    CONSOLE_LOGIN_CHECK,
+};
+enum console_login_step session_console_login_step(const char *name, int how,
+                                                   const char *secret, bool rescue_possible);
 
 /* SYS_LOGIN (abi/syscall.h). */
 int64_t session_sys_login(uint32_t op, const char *name, const char *password,

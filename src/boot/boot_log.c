@@ -137,7 +137,10 @@ void boot_log_cpu(void)
     if (cpu->physical_address_bits > 0)
         klog_detail("Addresses: %u-bit physical, %u-bit virtual",
                     cpu->physical_address_bits, cpu->virtual_address_bits);
-    klog_detail("Logical processors: %u", cpu->logical_processors);
+    /* No processor count here (K1076): CPUID leaf 1's "logical
+     * processors" field is the APIC id space a package reserves (16 on the
+     * Legion's 12 threads). The count comes once they start:
+     * boot_log_processors. */
     const char *hypervisor = cpu_hypervisor_name();
     if (hypervisor != NULL)
         klog_detail("Running in a virtual machine: %s", hypervisor);
@@ -294,6 +297,11 @@ void boot_log_processors(void)
         klog_info("Multiprocessing: 1 processor runs threads");
     }
     {
+        /* The count of the processors that started and run threads, each
+         * placed by its own CPUID (leaf 0x1F / 0x0B; K1076). */
+        struct smp_topology_counts counts;
+        smp_topology_count(&counts);
+        klog_detail("Logical processors: %u running", counts.threads);
         char layout[128];
         smp_topology_text(layout, sizeof layout);
         klog_detail("Processor layout: %s", layout);

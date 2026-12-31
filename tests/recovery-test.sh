@@ -91,7 +91,11 @@ type ls /disk/Kovalen/Logs
 expect kernel.log
 type fsck /disk
 expect No problems found.
-type users create alice first1
+type users create alice
+expect New password:
+type first1
+expect The same again:
+type first1
 expect Account 'alice' created
 type passwd alice
 expect New password:

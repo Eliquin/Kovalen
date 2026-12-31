@@ -54,6 +54,14 @@ int    diskman_describe(const char *disk, struct disk_layout *out);
  */
 int    diskman_start(const struct disk_request *req, const struct cred *who, uint64_t *id,
                      char *reply, size_t reply_size);
+/* The same, for that very disk only: `plug` is its block_device's plug
+ * number when the person was asked (0: any disk of that name). A disk
+ * that has the name by the time the job runs but another plug - the
+ * stick was swapped - fails the job, -ESTALE, nothing written (audit 13:
+ * the console's questions are by device name). Kernel callers only: the
+ * request a program sends has no plug. */
+int    diskman_start_on(const struct disk_request *req, const struct cred *who,
+                        uint64_t plug, uint64_t *id, char *reply, size_t reply_size);
 /* A job's state (the last 16 jobs are remembered). -ENOENT. */
 int    diskman_job(uint64_t id, struct disk_job *out);
 /* Stop a job that can be stopped safely (a check without repair).
@@ -64,5 +72,14 @@ int    diskman_cancel(uint64_t id, const struct cred *who);
 int    diskman_wait(uint64_t id, uint64_t timeout_ms, struct disk_job *out);
 /* diskman_start as root + diskman_wait: the job's result (tests). */
 int    diskman_run(const struct disk_request *req, struct disk_job *out);
+
+/* The shutdown (shell/power.h, its WORK phase; audit 13): no new job from
+ * now on (diskman_start says the computer is shutting down), a queued job
+ * or one that can stop safely (a check without repair) is cancelled, and
+ * nothing is mounted after a job. A job that writes runs to its end: it
+ * holds a power hold (power_hold), which the shutdown waits for. */
+void   diskman_shutdown(void);
+/* Tests only: take diskman_shutdown back. */
+void   diskman_test_reopen(void);
 
 #endif

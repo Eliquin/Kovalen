@@ -34,6 +34,6 @@ START ": \n"
 "	.long 4 \n"              /* descsz                          */
 "	.long 2 \n"              /* KOVALEN_NOTE_MINOR              */
 "	.asciz \"Kovalen\" \n"
-"	.long 5 \n"              /* KOVALEN_NOTE_ABI_MINOR (v1.5)   */
+"	.long 6 \n"              /* KOVALEN_NOTE_ABI_MINOR (v1.6)   */
 ".text \n"
 );

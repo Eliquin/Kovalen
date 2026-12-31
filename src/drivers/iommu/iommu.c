@@ -722,6 +722,40 @@ out:
     return err;
 }
 
+/* Tests only (K1070; under `lock`): see iommu_test_unmap_unit_failed. */
+static const struct pci_device *unmap_failed_scope;
+
+void iommu_test_unmap_unit_failed(const struct pci_device *dev)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    unmap_failed_scope = dev;
+    mutex_unlock(&lock);
+}
+
+bool iommu_test_mapped(const struct pci_device *dev, uint64_t iova)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    phys_addr_t phys;
+    unsigned access;
+    bool mapped = d != NULL && d->pt.root != PHYS_NULL &&
+                  iommu_pt_lookup(&d->pt, iova, &phys, &access);
+    mutex_unlock(&lock);
+    return mapped;
+}
+
+/*
+ * A FAILED UNIT (K1070; audit 10, platform 8). Before, an unmap on a unit
+ * taken for failed did nothing and said 0: dma.c then zeroed the pages and
+ * gave them to the page allocator while the device's tables - "the second
+ * wall, for a device that ignores the command register" - still named
+ * them. Now the tables are cleared all the same (plain memory: the unit
+ * walks them on its next miss), and since no invalidation can be
+ * confirmed, the answer is IOMMU_UNMAP_UNCONFIRMED: the memory is never
+ * reused. The same when this unmap's own IOTLB flush is not confirmed.
+ */
 int iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages)
 {
     if (!active)
@@ -729,15 +763,20 @@ int iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages)
     mutex_lock(&lock);
     struct device *d = find_device(dev);
     int err = 0;
-    if (d != NULL && d->unit != NULL && d->unit->translating && !d->unit->failed &&
+    if (d != NULL && d->unit != NULL && d->unit->translating &&
         d->pt.root != PHYS_NULL && (d->state == IOMMU_DEVICE_PRIVATE || d->stopped)) {
         /* (A stopped device's bus mastering is off: its memory may be
          * reused once the tables no longer name it either.) */
+        bool failed = d->unit->failed || (unmap_failed_scope != NULL && unmap_failed_scope == dev);
         err = iommu_pt_unmap(&d->pt, iova, pages);
         /* Only when the unit has dropped its cached copy may the memory be
          * handed to someone else. */
-        if (err == 0 && !invalidate_iotlb(d->unit))
+        if (err == 0 && failed) {
+            err = IOMMU_UNMAP_UNCONFIRMED;
+        } else if (err == 0 && !invalidate_iotlb(d->unit)) {
             unit_fail(d->unit, "an IOTLB invalidation");
+            err = IOMMU_UNMAP_UNCONFIRMED;
+        }
     }
     mutex_unlock(&lock);
     return err;
@@ -845,51 +884,61 @@ static void count_device_fault(uint8_t bus, uint8_t devfn, uint64_t now)
  * device stopped since the last time (a quarantine, a failed unit) -
  * outside the lock, as a driver's answer may well be to free its DMA
  * memory (dma.h -> iommu_unmap, which takes the lock).
+ *
+ * One driver at a time (K1070): the lock is taken again for each, and
+ * the one to tell is copied out under it. A list of all of them on the
+ * stack was 4 KiB (PCI_MAX_DEVICES entries) on the fault thread's and
+ * every caller's stack; a static list would need a lock of its own held
+ * across the drivers' answers. Stops are rare, so the rescan costs
+ * nothing that matters. (Thread context only: it takes a mutex - never
+ * from an interrupt, an NMI or a panic.)
  */
 static void stop_and_tell(void)
 {
     if (!__atomic_exchange_n(&tell_pending, false, __ATOMIC_ACQ_REL))
         return;
-    struct {
-        const struct pci_device *pci;
-        iommu_stop_fn fn;
-        void *context;
-        enum iommu_stop_reason why;
-    } tell[PCI_MAX_DEVICES];
-    size_t n = 0;
     mutex_lock(&lock);
     for (size_t i = 0; i < device_count; i++) {
         struct device *d = &devices[i];
-        if (__atomic_exchange_n(&d->quarantine_due, false, __ATOMIC_ACQ_REL)) {
-            uint32_t seen = d->fault_window_count;
-            if (d->scanout) {
-                klog_warn("IOMMU: display %02x:%02x.%u made %u refused accesses in a second; "
-                          "it keeps running (the screen is scanned out by it)", d->bus,
-                          d->devfn >> 3, d->devfn & 7, seen);
-            } else if (stop_device(d, IOMMU_STOP_QUARANTINE)) {
-                /* Its context entry too: nothing it sends is translated now.
-                 * (Bus mastering off already stops it; this is the second
-                 * wall, for a device that ignores the command register.) */
-                if (d->unit != NULL && d->unit->translating && !d->unit->failed)
-                    (void)set_context(d->unit, d, d->unit->blocked.root, DID_BLOCKED);
-                klog_fail("IOMMU: %02x:%02x.%u (%s) made %u refused DMA accesses in a second: "
-                          "quarantined - its DMA is stopped for this boot and its driver told",
-                          d->bus, d->devfn >> 3, d->devfn & 7, pci_class_name(d->pci), seen);
-            }
-        }
-        if (d->stopped && !d->told) {
-            d->told = true;
-            if (d->on_stop != NULL && n < PCI_MAX_DEVICES)
-                tell[n++] = (typeof(tell[0])){ d->pci, d->on_stop, d->on_stop_context,
-                                               d->stop_reason };
-            else if (d->on_stop == NULL)
-                klog_detail("IOMMU: %02x:%02x.%u has no driver that asked to hear of it",
-                            d->bus, d->devfn >> 3, d->devfn & 7);
+        if (!__atomic_exchange_n(&d->quarantine_due, false, __ATOMIC_ACQ_REL))
+            continue;
+        uint32_t seen = d->fault_window_count;
+        if (d->scanout) {
+            klog_warn("IOMMU: display %02x:%02x.%u made %u refused accesses in a second; "
+                      "it keeps running (the screen is scanned out by it)", d->bus,
+                      d->devfn >> 3, d->devfn & 7, seen);
+        } else if (stop_device(d, IOMMU_STOP_QUARANTINE)) {
+            /* Its context entry too: nothing it sends is translated now.
+             * (Bus mastering off already stops it; this is the second
+             * wall, for a device that ignores the command register.) */
+            if (d->unit != NULL && d->unit->translating && !d->unit->failed)
+                (void)set_context(d->unit, d, d->unit->blocked.root, DID_BLOCKED);
+            klog_fail("IOMMU: %02x:%02x.%u (%s) made %u refused DMA accesses in a second: "
+                      "quarantined - its DMA is stopped for this boot and its driver told",
+                      d->bus, d->devfn >> 3, d->devfn & 7, pci_class_name(d->pci), seen);
         }
     }
+    /* The device table is built once, at iommu_init, and never shrinks:
+     * an index carried across the unlocked calls stays valid. */
+    for (size_t i = 0; i < device_count; i++) {
+        struct device *d = &devices[i];
+        if (!d->stopped || d->told)
+            continue;
+        d->told = true;
+        if (d->on_stop == NULL) {
+            klog_detail("IOMMU: %02x:%02x.%u has no driver that asked to hear of it",
+                        d->bus, d->devfn >> 3, d->devfn & 7);
+            continue;
+        }
+        const struct pci_device *pci = d->pci;
+        iommu_stop_fn fn = d->on_stop;
+        void *context = d->on_stop_context;
+        enum iommu_stop_reason why = d->stop_reason;
+        mutex_unlock(&lock);
+        fn(pci, why, context);
+        mutex_lock(&lock);
+    }
     mutex_unlock(&lock);
-    for (size_t i = 0; i < n; i++)
-        tell[i].fn(tell[i].pci, tell[i].why, tell[i].context);
 }
 
 size_t iommu_poll_faults(void)
@@ -1703,6 +1752,64 @@ void iommu_ir_trial_end(const struct pci_device *dev, enum iommu_ir_trial_result
                   "IOMMU %s; devices use plain messages", who, u->name);
 }
 
+/* Tests only (K1070): the next remapping-entry flush fails as if the
+ * unit's queue had not answered, and the failure it causes stops only the
+ * device `iec_failure_scope` - iommu_test_fail_closed's way - instead of
+ * every device on the unit, so the rest of the test machine keeps its
+ * disks and network. Under `lock`. */
+static bool iec_failure_wanted;
+static const struct pci_device *iec_failure_scope;
+
+void iommu_test_fail_next_remap_flush(const struct pci_device *scope)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    iec_failure_wanted = scope != NULL;
+    iec_failure_scope = scope;
+    mutex_unlock(&lock);
+}
+
+/* Make the unit forget its cached copy of remapping entry `index` (lock
+ * held). False: it did not answer in time, or refused the request. */
+static uint64_t remap_flushes;          /* entry flushes asked for (atomic; tests) */
+
+static bool flush_remapping_entry(struct unit *u, int index)
+{
+    __atomic_add_fetch(&remap_flushes, 1, __ATOMIC_RELAXED);
+    if (iec_failure_wanted)
+        return false;                   /* (tests: iommu_test_fail_next_remap_flush) */
+    return invalidate_iec(u, index);
+}
+
+/*
+ * A remapping-entry flush the unit did not finish (K1070; lock held). The
+ * unit may still hold its old copy of entry `index`, so the entry is
+ * RETIRED: it stays taken in the allocator for the rest of the boot and
+ * is never handed to another device, whose interrupts would otherwise go
+ * where the stale copy says. And the unit is taken for failed, as for a
+ * failed context or IOTLB flush: the queue that did not answer carries
+ * every other invalidation too (unit_fail: its devices' DMA is stopped,
+ * translation stays on - fail closed).
+ */
+static void remapping_flush_failed(struct unit *u, int index, const char *what)
+{
+    klog_fail("IOMMU %s: remapping entry %d was %s but the unit did not confirm it forgot "
+              "the old one; the entry is retired for this boot", u->name, index, what);
+    if (iec_failure_wanted) {
+        iec_failure_wanted = false;
+        struct device *d = find_device(iec_failure_scope);
+        iec_failure_scope = NULL;
+        if (d != NULL && stop_device(d, IOMMU_STOP_UNIT_FAILED)) {
+            klog_info("IOMMU: %02x:%02x.%u stopped as its failed unit's devices are (test)",
+                      d->bus, d->devfn >> 3, d->devfn & 7);
+            __atomic_store_n(&tell_pending, true, __ATOMIC_RELEASE);
+            semaphore_up(&fault_wake);
+        }
+        return;
+    }
+    unit_fail(u, "a remapping entry flush");
+}
+
 int iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
                  uint16_t *handle)
 {
@@ -1712,7 +1819,7 @@ int iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
     struct device *d = find_device(dev);
     struct unit *u = d != NULL ? d->unit : NULL;
     int result = 0;
-    if (u != NULL && (u->ir == IR_TRIAL || u->ir == IR_ON)) {
+    if (u != NULL && !u->failed && (u->ir == IR_TRIAL || u->ir == IR_ON)) {
         int index = iommu_irt_alloc(&u->irt_used);
         if (index < 0) {
             result = -ENOSPC;
@@ -1722,14 +1829,106 @@ int iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
             e[1] = iommu_irte_high((uint16_t)(d->bus << 8 | d->devfn));
             e[0] = iommu_irte_low(vector, apic_id, u->ir_x2apic);
             flush_if_needed(u, e, 16);
-            if (!invalidate_iec(u, index))
-                klog_warn("IOMMU %s: flushing remapping entry %d timed out", u->name, index);
-            *handle = (uint16_t)index;
-            result = 1;
+            if (!flush_remapping_entry(u, index)) {
+                /* The unit may hold an older copy of this entry; the
+                 * device gets no remapped message, its MSI set-up fails
+                 * (pci_msi.c gives everything back). */
+                e[0] = 0;
+                e[1] = 0;
+                flush_if_needed(u, e, 16);
+                remapping_flush_failed(u, index, "made");
+                result = -EIO;
+            } else {
+                *handle = (uint16_t)index;
+                result = 1;
+            }
         }
+    } else if (u != NULL && u->failed && (u->ir == IR_TRIAL || u->ir == IR_ON)) {
+        result = -EIO;                  /* no new entries on a unit taken for failed */
     }
     mutex_unlock(&lock);
     return result;
+}
+
+/* Tests only (K1080): QEMU's DMAR names no HPET, so a test makes the
+ * unit of one device stand in for the HPET's (with a made-up source id)
+ * to drive iommu_ir_map_hpet_nmi's replacement. Under `lock`. */
+static const struct pci_device *test_hpet_dev;
+static uint16_t test_hpet_source;
+
+/*
+ * Empty the HPET watchdog's current remapping entry and give it back
+ * (K1080; lock held). As in iommu_ir_unmap: the entry is cleared, the
+ * unit told to forget its cached copy, and only an entry it confirmed it
+ * forgot goes back to the allocator - one it may still hold is retired
+ * (never handed to another device, whose interrupts the stale copy would
+ * route) and the unit is taken for failed. False: the entry was retired.
+ */
+static bool hpet_entry_release(struct unit *u)
+{
+    if (!hpet_nmi_handle_valid)
+        return true;
+    hpet_nmi_handle_valid = false;
+    uint16_t index = hpet_nmi_entry;
+    if (u == NULL || u->irt == NULL || index == 0 || index >= IOMMU_IRT_ENTRIES)
+        return true;
+    volatile uint64_t *e = &u->irt[index * 2];
+    e[0] = 0;                                   /* not present first */
+    e[1] = 0;
+    flush_if_needed(u, e, 16);
+    if (u->failed)
+        return false;                           /* nothing can be confirmed: kept taken */
+    if (!flush_remapping_entry(u, index)) {
+        remapping_flush_failed(u, index, "emptied for the HPET");
+        return false;
+    }
+    iommu_irt_free(&u->irt_used, index);
+    return true;
+}
+
+/* The unit that lists the HPET (lock held): the firmware's, or a test's. */
+static struct unit *hpet_unit_of(uint16_t *source)
+{
+    if (test_hpet_dev != NULL) {
+        struct device *d = find_device(test_hpet_dev);
+        *source = test_hpet_source;
+        return d != NULL ? d->unit : NULL;
+    }
+    struct unit *found = NULL;
+    for (size_t i = 0; i < unit_count; i++)
+        if (units[i].desc->has_hpet && !units[i].refused) {
+            found = &units[i];
+            *source = found->desc->hpet_source;
+        }
+    return found;
+}
+
+void iommu_test_hpet_unit(const struct pci_device *dev, uint16_t source)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    if (dev == NULL && test_hpet_dev != NULL) {
+        uint16_t ignored;
+        hpet_entry_release(hpet_unit_of(&ignored));
+    }
+    test_hpet_dev = dev;
+    test_hpet_source = source;
+    mutex_unlock(&lock);
+}
+
+uint64_t iommu_test_remap_flushes(void)
+{
+    return __atomic_load_n(&remap_flushes, __ATOMIC_RELAXED);
+}
+
+bool iommu_test_hpet_entry(uint16_t *index)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&lock);
+    bool valid = hpet_nmi_handle_valid;
+    *index = hpet_nmi_entry;
+    mutex_unlock(&lock);
+    return valid;
 }
 
 int iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle)
@@ -1739,34 +1938,47 @@ int iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle)
     mutex_lock(&lock);
     /* The unit that lists the HPET; and is plain format blocked anywhere
      * (remapping on and old-format messages refused)? */
-    struct unit *hpet_unit = NULL;
+    uint16_t hpet_source = 0;
+    struct unit *hpet_unit = hpet_unit_of(&hpet_source);
     bool blocked = false;
     for (size_t i = 0; i < unit_count; i++) {
         struct unit *u = &units[i];
-        if (u->desc->has_hpet && !u->refused)
-            hpet_unit = u;
         if ((u->ir == IR_ON || u->ir == IR_TRIAL) && !u->ir_compat)
             blocked = true;
     }
     int result = 0;
-    if (hpet_unit != NULL && (hpet_unit->ir == IR_ON || hpet_unit->ir == IR_TRIAL)) {
-        if (hpet_nmi_handle_valid)
-            iommu_irt_free(&hpet_unit->irt_used, hpet_nmi_entry);
-        int index = iommu_irt_alloc(&hpet_unit->irt_used);
-        if (index < 0) {
+    if (hpet_unit != NULL && hpet_unit->failed &&
+        (hpet_unit->ir == IR_ON || hpet_unit->ir == IR_TRIAL)) {
+        result = -EIO;                  /* no new entries on a unit taken for failed */
+    } else if (hpet_unit != NULL && (hpet_unit->ir == IR_ON || hpet_unit->ir == IR_TRIAL)) {
+        /* A replacement (K1080): the old entry is emptied and flushed
+         * before it is given back. The HPET's comparator is off while it
+         * is reprogrammed (hpet_nmi.c), so no message is in flight. */
+        int index = hpet_entry_release(hpet_unit) ? iommu_irt_alloc(&hpet_unit->irt_used)
+                                                  : -EIO;
+        if (index == -EIO) {
+            result = -EIO;              /* the old entry is retired, the unit failed */
+        } else if (index < 0) {
             result = -ENOSPC;
         } else {
             volatile uint64_t *e = &hpet_unit->irt[index * 2];
-            e[1] = iommu_irte_high(hpet_unit->desc->hpet_source);
+            e[1] = iommu_irte_high(hpet_source);
             e[0] = iommu_irte_low_nmi(apic_id, hpet_unit->ir_x2apic);
             flush_if_needed(hpet_unit, e, 16);
-            if (!invalidate_iec(hpet_unit, index))
-                klog_warn("IOMMU %s: flushing remapping entry %d timed out", hpet_unit->name,
-                          index);
-            hpet_nmi_entry = (uint16_t)index;
-            hpet_nmi_handle_valid = true;
-            *handle = (uint16_t)index;
-            result = 1;
+            if (!flush_remapping_entry(hpet_unit, index)) {
+                /* As in iommu_ir_map: no entry, and the watchdog says off. */
+                e[0] = 0;
+                e[1] = 0;
+                flush_if_needed(hpet_unit, e, 16);
+                remapping_flush_failed(hpet_unit, index, "made for the HPET");
+                hpet_nmi_handle_valid = false;
+                result = -EIO;
+            } else {
+                hpet_nmi_entry = (uint16_t)index;
+                hpet_nmi_handle_valid = true;
+                *handle = (uint16_t)index;
+                result = 1;
+            }
         }
     } else if (blocked && hpet_unit == NULL) {
         result = -ENODEV;               /* refused, and no entry can be made */
@@ -1784,9 +1996,14 @@ void iommu_ir_unmap(const struct pci_device *dev, uint16_t handle)
         e[0] = 0;                               /* not present first */
         e[1] = 0;
         flush_if_needed(u, e, 16);
-        if (!invalidate_iec(u, handle))
-            klog_warn("IOMMU %s: flushing remapping entry %u timed out", u->name, handle);
-        iommu_irt_free(&u->irt_used, handle);
+        /* Freed only once the unit has forgotten it: an entry it may
+         * still hold must never be handed to another device. */
+        if (u->failed || !flush_remapping_entry(u, handle)) {
+            if (!u->failed)
+                remapping_flush_failed(u, handle, "emptied");
+        } else {
+            iommu_irt_free(&u->irt_used, handle);
+        }
     }
     mutex_unlock(&lock);
 }
@@ -1990,6 +2207,17 @@ void iommu_test_fail_lockdown(unsigned devices)
     mutex_lock(&lock);
     lockdown_failures_wanted = devices;
     mutex_unlock(&lock);
+}
+
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool iommu_test_fail_lockdown_disarm(void)
+{
+    mutex_lock(&lock);
+    bool was = lockdown_failures_wanted != 0;
+    lockdown_failures_wanted = 0;
+    mutex_unlock(&lock);
+    return was;
 }
 
 int iommu_test_passthrough(const struct pci_device *dev)

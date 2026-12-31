@@ -22,7 +22,8 @@
  *   - the keyboard layout and a pending dead key (input/keymap.c);
  *   - the pointer position and buttons. Relative mice (PS/2) move it by
  *     their deltas; VMware's absolute pointer sets it directly. Either way
- *     it stays on the screen.
+ *     it stays on the screen - but a relative mouse's event still carries
+ *     its whole movement in dx/dy where the edge holds x/y (K1072).
  *   - the pointer configuration (SYS_INPUT_CONFIG, abi/input.h): a speed
  *     for relative mice, left-handed buttons, the scroll direction. It is
  *     applied here, before the event exists, so every program - and the
@@ -429,9 +430,15 @@ void input_report_key(uint16_t key, bool pressed)
     }
     /* The secure attention key: no program sees it, only the session's
      * handler - and the secure screen, as a note that it was pressed.
-     * Its release is hidden too (nobody saw it go down). */
+     * Its release is hidden too (nobody saw it go down) - but only when
+     * this event IS its press. A repeat that became the chord (Delete
+     * held and repeating, then Ctrl+Alt pressed: K1072) is swallowed,
+     * yet the owner saw Delete go down, so its release must still reach
+     * it, and the repeats after Ctrl or Alt is let go too; hiding the
+     * release here left the program with Delete held for ever. */
     if (attention) {
-        hidden_releases[key / 64] |= hidden_bit;
+        if (!repeat)
+            hidden_releases[key / 64] |= hidden_bit;
         if (!repeat && secure != NULL) {
             struct input_event note = event;
             note.type = INPUT_EVENT_ATTENTION;
@@ -441,8 +448,11 @@ void input_report_key(uint16_t key, bool pressed)
         }
     }
     /* Ctrl+Alt+Pause: every agent is paused (docs/AGENTS.md). Nobody
-     * gets the key, its repeats or its release - wherever the input is. */
-    if (agents_stop)
+     * gets the key, its repeats or its release - wherever the input is.
+     * As above, only its press hides the release: a Pause that was
+     * already down (and delivered) when Ctrl+Alt joined it is released
+     * to the owner that saw it go down (K1072). */
+    if (agents_stop && !repeat)
         hidden_releases[key / 64] |= hidden_bit;
 
     key_event_count++;
@@ -478,8 +488,17 @@ void input_report_key(uint16_t key, bool pressed)
 }
 
 /* Common part of both pointer reports (input_lock held): move, update
- * the buttons, build and deliver the event. */
-static void pointer_update_locked(int32_t new_x, int32_t new_y, int32_t wheel,
+ * the buttons, build and deliver the event.
+ *
+ * `relative` is set for a relative mouse (input_report_motion), whose
+ * movement is (dx, dy) at the configured speed: the event's dx and dy
+ * carry that movement whole, even where the clamp at the screen's edge
+ * keeps x and y from changing (K1072). A game or a 3D view that turns
+ * by dx would otherwise stop turning once the pointer reached the edge,
+ * and lose part of the step that reached it. For the absolute pointer
+ * dx and dy are the change of the position, as before. */
+static void pointer_update_locked(int32_t new_x, int32_t new_y, bool relative,
+                                  int32_t rel_dx, int32_t rel_dy, int32_t wheel,
                                   int32_t hwheel, uint32_t buttons)
 {
     buttons &= BUTTON_LEFT | BUTTON_RIGHT | BUTTON_MIDDLE | BUTTON_BACK | BUTTON_FORWARD;
@@ -493,9 +512,13 @@ static void pointer_update_locked(int32_t new_x, int32_t new_y, int32_t wheel,
     new_x = clamp(new_x, 0, (int32_t)screen_w - 1);
     new_y = clamp(new_y, 0, (int32_t)screen_h - 1);
     uint32_t changed = buttons ^ pointer_buttons;
-    if (new_x == pointer_x && new_y == pointer_y && changed == 0 &&
+    int32_t dx = relative ? rel_dx : new_x - pointer_x;
+    int32_t dy = relative ? rel_dy : new_y - pointer_y;
+    /* Nothing to tell: no movement (not even one held at the edge), no
+     * button, no wheel. */
+    if (new_x == pointer_x && new_y == pointer_y && dx == 0 && dy == 0 && changed == 0 &&
         wheel == 0 && hwheel == 0)
-        return;                         /* nothing to tell (e.g. at the edge) */
+        return;
 
     struct input_event event = {
         .time_ms = timer_uptime_ms(),
@@ -505,8 +528,8 @@ static void pointer_update_locked(int32_t new_x, int32_t new_y, int32_t wheel,
         .changed = changed,
         .x = new_x,
         .y = new_y,
-        .dx = new_x - pointer_x,
-        .dy = new_y - pointer_y,
+        .dx = dx,
+        .dy = dy,
         .wheel = wheel,
         .hwheel = hwheel,
     };
@@ -547,7 +570,7 @@ void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
     dy = scale_motion(dy, &speed_carry_y);
     pointer_update_locked(clamp((int64_t)pointer_x + dx, INT32_MIN, INT32_MAX),
                           clamp((int64_t)pointer_y + dy, INT32_MIN, INT32_MAX),
-                          wheel, hwheel, buttons);
+                          true, dx, dy, wheel, hwheel, buttons);
     bool moved = pointer_x != old_x || pointer_y != old_y;
     int32_t x = pointer_x, y = pointer_y;
     /* P2: the console's pointer is drawn only while the console has the
@@ -577,7 +600,7 @@ void input_report_position(uint32_t x, uint32_t y, uint32_t range, int32_t wheel
     int32_t px = (int32_t)(((uint64_t)x * (screen_w - 1) + range / 2) / range);
     int32_t py = (int32_t)(((uint64_t)y * (screen_h - 1) + range / 2) / range);
     int32_t old_x = pointer_x, old_y = pointer_y;
-    pointer_update_locked(px, py, wheel, 0, buttons);
+    pointer_update_locked(px, py, false, 0, 0, wheel, 0, buttons);
     bool moved = pointer_x != old_x || pointer_y != old_y;
     bool to_console = console_has_input_locked();       /* P2, as above */
     spin_unlock_irqrestore(&input_lock, flags);

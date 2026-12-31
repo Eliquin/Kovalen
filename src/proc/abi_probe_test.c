@@ -29,6 +29,7 @@
 #include "proc/port.h"
 #include "abi/agent.h"
 #include "lib/errno.h"
+#include "drivers/serial.h"
 
 /* Run `program` (abiprobe or the v1-era abiv1era) with `mode` (NULL:
  * the default checks) as `cred` (NULL: the kernel's own, root); its exit
@@ -167,4 +168,32 @@ KTEST(agent_grants_refuse_reserved_fields)
             KCHECK(!agent_grant_valid(&g));
         }
     }
+}
+
+/* Review r3, finding 2: /bin/homes printed the recovery key with
+ * SYS_CONSOLE_WRITE, which copies the console's text to the serial port.
+ * CONSOLE_WRITE_SCREEN_ONLY keeps it off the serial port; only the
+ * foreground program may use it; unknown flag bits are refused. */
+KTEST(console_write_screen_only_keeps_text_off_the_serial_port)
+{
+    const char *argv[] = { "abiprobe", "screen-only" };
+    struct process *p;
+    /* In the background: refused, nothing shown. */
+    KCHECK_EQ(process_spawn_as("abiprobe", argv, 2, NULL, "/", 0, NULL, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 1);
+
+    /* In the foreground: 2000 bytes on the screen, one short note on the
+     * serial port (other kernel lines may come meanwhile: far below the
+     * text's size all the same). */
+    uint64_t serial_before = serial_bytes_written();
+    KCHECK_EQ(process_spawn_as("abiprobe", argv, 2, NULL, "/", SPAWN_FOREGROUND, NULL, &p), 0);
+    code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    process_set_foreground(0);          /* the test owns the console again */
+    KCHECK_EQ(code, 0);
+    KCHECK(serial_bytes_written() - serial_before < 1000);
 }

@@ -548,7 +548,7 @@ static inline int account_status_get(struct account_status *out)
  * ------------------------------------------------------------------------- */
 /* Take ALL keyboard and mouse input (only the foreground program may).
  * Returns a handle, or -EPERM / -EBUSY. Close it to give the input back. */
-/* A terminal: a shell of its own, for a terminal window (abi/syscall.h). */
+/* A terminal: kosh as a child of ours, for a terminal window (abi/syscall.h). */
 static inline int terminal_open(const char *cwd)
 { return (int)syscall1(SYS_TERMINAL_OPEN, cwd); }
 static inline long terminal_read(int handle, char *buffer, size_t capacity)
@@ -616,6 +616,13 @@ static inline int disk_layout(const char *disk, struct disk_layout *out)
 /* > 0: the job's id; < 0: refused, req->reply says why. */
 static inline long disk_start(struct disk_request *req)
 { return syscall3(SYS_DISK, DISK_START, req, 0); }
+/* The disk's plug number (> 0; abi/disk.h, THAT VERY DISK), -ENODEV. */
+static inline long disk_plug(const char *disk)
+{ return syscall3(SYS_DISK, DISK_PLUG, disk, 0); }
+/* disk_start for the disk with plug number `plug` only: -ESTALE when
+ * another disk has its name (now, or by the time the job runs). */
+static inline long disk_start_on(struct disk_request *req, uint64_t plug)
+{ return syscall3(SYS_DISK, DISK_START, req, plug); }
 static inline int disk_job(uint64_t id, struct disk_job *out)
 { return (int)syscall3(SYS_DISK, DISK_JOB, id, out); }
 static inline int disk_cancel(uint64_t id)

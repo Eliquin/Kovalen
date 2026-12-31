@@ -5,6 +5,7 @@
 #ifndef PROC_SYSCALL_MEMORY_H
 #define PROC_SYSCALL_MEMORY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
@@ -14,5 +15,7 @@ int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
  * mapping is added (agent_map_lock held). NULL: nothing. */
 struct process;
 void memory_test_agent_map_hook(void (*hook)(struct process *p));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool memory_test_agent_map_hook_disarm(void);
 
 #endif

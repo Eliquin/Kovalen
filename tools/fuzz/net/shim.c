@@ -226,6 +226,7 @@ void process_count_io(unsigned kind, int64_t bytes) { (void)kind; (void)bytes; }
 bool user_range_ok(uintptr_t address, size_t size) { (void)address; (void)size; return true; }
 int copy_from_user(void *to, const void *from, size_t size) { memcpy(to, from, size); return 0; }
 int copy_to_user(void *to, const void *from, size_t size) { memcpy(to, from, size); return 0; }
+int user_fault_in_writable(void *to, size_t size) { (void)to; (void)size; return 0; }
 
 /* ---------------------------------------------------------------- files -- */
 
@@ -312,6 +313,11 @@ void mutex_unlock(struct mutex *m) { (void)m; }
 void agent_net_incoming_refused(uint32_t agent, uint8_t protocol, uint32_t peer,
                                 uint16_t peer_port, uint16_t local_port, uint32_t count)
 { (void)agent; (void)protocol; (void)peer; (void)peer_port; (void)local_port; (void)count; }
+void agent_net_incoming_refused_for(uint32_t agent, uint8_t protocol, uint32_t peer,
+                                    uint16_t peer_port, uint16_t local_port, uint32_t count,
+                                    int64_t pid, uint32_t uid)
+{ (void)agent; (void)protocol; (void)peer; (void)peer_port; (void)local_port; (void)count;
+  (void)pid; (void)uid; }
 void netlog_socket_owned(struct sock *s) { (void)s; }
 /* Each app's network cap (netlog.c, kept in firewall.conf by firewall.c,
  * K412): the fuzzer has no apps; firewall.c's calls only link. */

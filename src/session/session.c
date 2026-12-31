@@ -462,9 +462,15 @@ static bool console_forced_change(const char *name, const char *old_password)
             "(at least %d characters, not the built-in one).\n", name, LOGIN_NEW_PASSWORD_MIN);
     for (int tries = 0; tries < 5; tries++) {
         kprintf("New password: ");
-        shell_read_secret(fresh, sizeof fresh);
-        kprintf("The same again: ");
-        shell_read_secret(again, sizeof again);
+        enum shell_secret first = shell_read_secret(fresh, sizeof fresh);
+        enum shell_secret second = first == SHELL_SECRET_CANCELLED ? first
+                                 : (kprintf("The same again: "),
+                                    shell_read_secret(again, sizeof again));
+        if (first == SHELL_SECRET_CANCELLED || second == SHELL_SECRET_CANCELLED) {
+            secure_zero(fresh, sizeof fresh);           /* Ctrl+C: given up */
+            secure_zero(again, sizeof again);
+            return false;
+        }
         bool same = strcmp(fresh, again) == 0;
         secure_zero(again, sizeof again);
         if (!same) {
@@ -561,6 +567,13 @@ void session_test_delete_hook(void (*hook)(const char *name))
     __atomic_store_n(&delete_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool session_test_delete_hook_disarm(void)
+{
+    return __atomic_exchange_n(&delete_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 int session_delete_account(const char *name, bool delete_home, char *kept, size_t size,
                            int *home_error)
 {
@@ -639,9 +652,15 @@ static bool rescue_recovery(struct cred *who)
             "accounts back; a new accounts file is written.\n", LOGIN_NEW_PASSWORD_MIN);
     for (int tries = 0; tries < 5; tries++) {
         kprintf("New password for root: ");
-        shell_read_secret(fresh, sizeof fresh);
-        kprintf("The same again: ");
-        shell_read_secret(again, sizeof again);
+        enum shell_secret first = shell_read_secret(fresh, sizeof fresh);
+        enum shell_secret second = first == SHELL_SECRET_CANCELLED ? first
+                                 : (kprintf("The same again: "),
+                                    shell_read_secret(again, sizeof again));
+        if (first == SHELL_SECRET_CANCELLED || second == SHELL_SECRET_CANCELLED) {
+            secure_zero(fresh, sizeof fresh);           /* Ctrl+C: given up */
+            secure_zero(again, sizeof again);
+            return false;
+        }
         bool same = strcmp(fresh, again) == 0;
         secure_zero(again, sizeof again);
         if (!same) {
@@ -667,6 +686,16 @@ static bool rescue_recovery(struct cred *who)
         secure_zero(fresh, sizeof fresh);
     }
     return false;
+}
+
+enum console_login_step session_console_login_step(const char *name, int how,
+                                                   const char *secret, bool rescue_possible)
+{
+    if (how != SHELL_SECRET_TYPED)
+        return CONSOLE_LOGIN_ASK_AGAIN;     /* Ctrl+C, too long: no try */
+    if (secret[0] == '\0' && strcmp(name, "root") == 0 && rescue_possible)
+        return CONSOLE_LOGIN_RESCUE;
+    return CONSOLE_LOGIN_CHECK;
 }
 
 /* "login:" until someone gets in (true) - or, in the rescue console,
@@ -695,11 +724,19 @@ static bool login_console(void)
             continue;
         console_wait(name);
         kprintf("Password: ");
-        shell_read_secret(secret, sizeof secret);
+        enum shell_secret how = shell_read_secret(secret, sizeof secret);
+        enum console_login_step step = session_console_login_step(
+            name, how, secret, session_rescue_active() && !vault_present() &&
+                               account_store_locked() != 0);
+        if (step == CONSOLE_LOGIN_ASK_AGAIN) {
+            /* Ctrl+C or too long: start over, not a wrong try (finding 12). */
+            secure_zero(secret, sizeof secret);
+            kprintf("\n");
+            continue;
+        }
         struct cred who;
         int err;
-        if (secret[0] == '\0' && strcmp(name, "root") == 0 && session_rescue_active() &&
-            !vault_present() && account_store_locked() != 0)
+        if (step == CONSOLE_LOGIN_RESCUE)
             err = rescue_recovery(&who) ? 0 : -EACCES;
         else
             err = account_check_password(name, secret, &who);

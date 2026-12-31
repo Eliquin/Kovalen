@@ -31,11 +31,13 @@
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "fs/vfs.h"
-#include "shell/shell.h"
+#include "proc/cred.h"
+#include "lib/panic.h"
 #include "arch/x86_64/idt.h"
 
-/* At most TERMINALS_MAX terminal windows at once: each has a kernel
- * thread and 65 KiB of buffers, and a program must not be able to open
+/* At most TERMINALS_MAX terminal windows at once: each has a shell
+ * (a program, counted against its account like any other) and 65 KiB of
+ * buffers, and a program must not be able to open
  * them without end. One account other than root may have
  * ACCOUNT_TERMINALS_MAX of them, and all such accounts together leave
  * TERMINALS_ROOT_RESERVE for root (K153, proc/account_limits.h). */
@@ -59,16 +61,12 @@ struct terminal {
     struct wait_queue foreground_waiters;
 
     uint64_t          interrupts;       /* Ctrl+C presses                 */
-    /* Who had the keyboard at the last press (0: the shell; K892): the
-     * kernel's shell may look up to 50 ms later, when that program may
-     * have ended and the keyboard gone back to kosh - whose background
-     * jobs a Ctrl+C was never meant for. */
-    int64_t           interrupt_holder;
-    int64_t           foreground;       /* pid, 0: the shell              */
+    int64_t           foreground;       /* pid (0: nobody yet)            */
     struct handover   handed;           /* who gave it with SYS_CONSOLE_MODE's
                                            CONSOLE_FOREGROUND_SET, a chain
                                            (proc/handover.h; empty: the
-                                           kernel shell did)              */
+                                           kernel did, to the shell)      */
+    int64_t           shell;            /* its shell's pid (0: none yet)  */
     uint64_t          foreground_generation;
     int64_t           owner;            /* the window's program           */
     bool              hung_up;          /* the window let go              */
@@ -374,14 +372,6 @@ uint64_t terminal_interrupts(struct terminal *t)
     return n;
 }
 
-int64_t terminal_interrupt_holder(struct terminal *t)
-{
-    uint64_t flags = spin_lock_irqsave(&t->lock);
-    int64_t pid = t->interrupt_holder;
-    spin_unlock_irqrestore(&t->lock, flags);
-    return pid;
-}
-
 bool terminal_hung_up(struct terminal *t)
 {
     uint64_t flags = spin_lock_irqsave(&t->lock);
@@ -433,18 +423,40 @@ int64_t terminal_foreground(struct terminal *t, int64_t *handed_by)
     return pid;
 }
 
-void terminal_process_ended(struct terminal *t, int64_t pid)
+bool terminal_process_ended(struct terminal *t, int64_t pid)
 {
     uint64_t flags = spin_lock_irqsave(&t->lock);
+    /* Its shell: the terminal hangs up (terminal_shell_ended's part,
+     * under the same hold of the lock). */
+    bool shell = pid != 0 && pid == t->shell;
+    if (shell) {
+        t->shell_done = true;
+        t->hung_up = true;
+        wait_queue_wake_all(&t->readers);
+        wait_queue_wake_all(&t->writers);
+        wait_queue_wake_all(&t->foreground_waiters);
+    }
     /* The keyboard goes back to the program that handed it over (kosh,
      * waiting for this one), before it hears of the end. */
-    if (handover_ended(&t->handed, &t->foreground, pid) != 0) {
+    else if (handover_ended(&t->handed, &t->foreground, pid) != 0) {
         __atomic_store_n(&t->foreground_generation, t->foreground_generation + 1,
                      __ATOMIC_RELEASE);
         wait_queue_wake_all(&t->foreground_waiters);
         wait_queue_wake_all(&t->readers);   /* K1066 */
     }
     spin_unlock_irqrestore(&t->lock, flags);
+    if (shell)
+        poll_notify(&t->object);        /* the window: HUNG_UP */
+    return shell;
+}
+
+void terminal_shell_started(struct terminal *t, int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    KASSERT(t->shell == 0);             /* one shell per terminal, for good */
+    t->shell = pid;
+    spin_unlock_irqrestore(&t->lock, flags);
+    terminal_set_foreground(t, pid);    /* by the kernel: the chain starts */
 }
 
 int terminal_wait_for_foreground(struct terminal *t, struct process *p, uint64_t *gate)
@@ -499,22 +511,6 @@ void terminal_shell_ended(struct terminal *t)
 
 /* ------------------------------------------------------ system calls -- */
 
-struct shell_start {
-    struct terminal *t;
-    char             cwd[FILE_PATH_MAX];
-};
-
-static int terminal_thread(void *argument)
-{
-    struct shell_start *start = argument;
-    struct terminal *t = start->t;
-    char cwd[FILE_PATH_MAX];
-    strlcpy(cwd, start->cwd, sizeof cwd);
-    kfree(start);
-    shell_terminal_main(t, cwd);        /* takes over our reference */
-    return 0;
-}
-
 /* A new terminal with one reference (ours), counted against `uid`
  * already (count_take); NULL without memory. */
 static struct terminal *terminal_make(int64_t owner, uint32_t uid)
@@ -556,62 +552,84 @@ bool terminal_test_type(struct terminal *t, const char *bytes, size_t n)
     return taken;
 }
 
+/* The program every terminal window runs as its shell (audit 13): the
+ * user-space shell, never the kernel's (which is the rescue console's
+ * only: shell/shell.c). */
+#define TERMINAL_SHELL_PROGRAM "/bin/kosh"
+
+/* May `cred` work in folder `path` (absolute, normalised)? A folder that
+ * exists and that it may enter (x), as `cd` checks. */
+static bool folder_usable(const struct cred *cred, const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info) == 0 && info.type == FILE_TYPE_DIR &&
+           cred_check(cred, &info, ACCESS_EXEC) == 0;
+}
+
 int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64_t a4,
                           uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     struct process *self = process_current();
-    struct shell_start *start = kzalloc(sizeof *start);
-    if (start == NULL)
-        return -ENOMEM;
-    /* By default the caller's own folder (a terminal opened from the
-     * desktop starts in the person's home). */
-    char self_cwd[FILE_PATH_MAX];
+    struct cred cred = process_cred(self);
+    /* Where the shell starts: the folder asked for (relative to the
+     * caller's own), else - and when that one is not a folder this
+     * account may enter (gone since, a file, no x) - the caller's own
+     * folder (a terminal opened from the desktop starts in the person's
+     * home), else "/". */
+    char self_cwd[FILE_PATH_MAX], cwd[FILE_PATH_MAX];
     process_get_cwd(self, self_cwd);
-    strlcpy(start->cwd, self_cwd[0] == '/' ? self_cwd : "/", sizeof start->cwd);
+    if (self_cwd[0] != '/')
+        strlcpy(self_cwd, "/", sizeof self_cwd);
+    strlcpy(cwd, self_cwd, sizeof cwd);
     if (cwd_address != 0) {
         char typed[FILE_PATH_MAX];
         long n = copy_string_from_user(typed, (const char *)cwd_address, sizeof typed);
-        if (n < 0) {
-            kfree(start);
+        if (n < 0)
             return n;
-        }
-        if (typed[0] != '\0' && vfs_join(self_cwd, typed, start->cwd) < 0)
-            strlcpy(start->cwd, "/", sizeof start->cwd);
+        char asked[FILE_PATH_MAX];
+        if (typed[0] != '\0' && vfs_join(self_cwd, typed, asked) == 0 &&
+            folder_usable(&cred, asked))
+            strlcpy(cwd, asked, sizeof cwd);
     }
+    if (!folder_usable(&cred, cwd))
+        strlcpy(cwd, "/", sizeof cwd);
 
-    /* Counted against the account it runs as (the shell takes the
-     * caller's credentials). */
-    uint32_t uid = process_cred(self).uid;
-    if (!count_take(uid)) {
-        kfree(start);
+    /* Counted against the account its shell runs as: the caller's. */
+    uint32_t uid = cred.uid;
+    if (!count_take(uid))
         return -EAGAIN;
-    }
-
     struct terminal *t = terminal_make(process_pid(self), uid);
     if (t == NULL) {
-        kfree(start);
         count_give(uid);
         return -ENOMEM;
     }
 
+    /*
+     * The shell: /bin/kosh, a program like any other the caller could
+     * start (audit 13, findings 1 and 2: the kernel's own shell ran
+     * here, in ring 0, and the programs it started had no parent - out
+     * of the root dialog's limits, the app's network refusal, its
+     * resource group and memory band). The caller is its parent, so
+     * every such rule is handed on; a refusal (a root task may not start
+     * a shell: root_task_spawn_check logs it) refuses the terminal.
+     */
+    struct process *shell;
+    int err = process_spawn_terminal_shell(TERMINAL_SHELL_PROGRAM, self, &cred, cwd, t,
+                                           &shell);
+    if (err < 0) {
+        terminal_put(t);
+        return err;
+    }
     int handle = handle_install(&self->handles, &t->object, RIGHT_READ | RIGHT_WRITE);
     if (handle < 0) {
-        kfree(start);
+        process_kill(shell);            /* nobody would ever read it */
+        process_put(shell);
         terminal_put(t);
         return handle;
     }
-    /* The shell: a kernel thread, running as the caller (threads take
-     * their creator's credentials), with our reference. */
-    start->t = t;
-    struct thread *shell = thread_create("terminal shell", terminal_thread, start);
-    if (shell == NULL) {
-        kfree(start);
-        terminal_shell_ended(t);
-        terminal_put(t);
-        return handle;                  /* the window sees HUNG_UP at once */
-    }
-    thread_detach(shell);
+    process_put(shell);
+    terminal_put(t);                    /* the window's handle and the shell hold it */
     return handle;
 }
 
@@ -715,10 +733,8 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
             size_t n = tty_translate_mode(&event, bytes, &interrupt, modes);
             uint64_t flags = spin_lock_irqsave(&t->lock);
             bool put = true;
-            if (interrupt) {
+            if (interrupt)
                 t->interrupts++;
-                t->interrupt_holder = t->foreground;
-            }
             else if (n > 0)
                 put = put_input_locked(t, bytes, n);
             spin_unlock_irqrestore(&t->lock, flags);

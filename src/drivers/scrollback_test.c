@@ -513,3 +513,216 @@ KTEST(screen_scrollback_in_a_narrow_window_stays_inside_it)
     KCHECK_EQ(c.offset_after, 0);
     KCHECK(c.outside_after);
 }
+
+/* ------------------------------------------ kernel messages survive -- */
+
+/* The ring keeps only flagged lines on request, in order, across its
+ * wrap-around point, and flags never come from a line's colours. */
+KTEST(scrollback_keeps_only_flagged_lines_in_order)
+{
+    enum { W = 4, N = 5 };
+    struct sb_cell memory[W * N];
+    struct sb_cell line[W];
+    struct scrollback sb;
+    scrollback_init(&sb, memory, W, N);
+    struct sb_cell blank = sb_cell_make(' ', 1, 2);
+    /* Seven lines into five slots: "l2".."l6" stay, the ring wrapped. */
+    for (int i = 0; i < 7; i++) {
+        char text[3] = { 'l', (char)('0' + i), '\0' };
+        make_line(line, W, text, 7, 8);
+        line[0].bg |= 0xFF000000u;              /* junk in the spare byte */
+        scrollback_push_flags(&sb, line, W, blank, i % 2 == 0 ? SB_LINE_KERNEL : 0);
+    }
+    KCHECK_EQ(sb.count, N);
+    KCHECK_EQ(sb_cell_bg(scrollback_line(&sb, 1)[0]), 8);   /* the colour, unflagged */
+    KCHECK_EQ(sb_line_flags(scrollback_line(&sb, 2)), 0);   /* "l5": not from the junk */
+    scrollback_keep_flagged(&sb, SB_LINE_KERNEL);
+    KCHECK_EQ(sb.count, 3);                     /* l2, l4, l6 */
+    KCHECK(line_starts(scrollback_line(&sb, 1), "l6"));
+    KCHECK(line_starts(scrollback_line(&sb, 2), "l4"));
+    KCHECK(line_starts(scrollback_line(&sb, 3), "l2"));
+    KCHECK(scrollback_line(&sb, 4) == NULL);
+    /* New lines go after them, the ring still a ring. */
+    for (int i = 0; i < 4; i++) {
+        make_line(line, W, "nw", 7, 8);
+        scrollback_push(&sb, line, W, blank);
+    }
+    KCHECK_EQ(sb.count, N);
+    KCHECK(line_starts(scrollback_line(&sb, 5), "l6"));
+}
+
+struct survive_check {
+    bool     ready;
+    uint64_t back_cleared;              /* KMSG-A after a program's 2J      */
+    uint32_t flags_cleared;
+    uint64_t back_program_line;         /* PROG-X after a program's 3J: 0   */
+    uint64_t back_kept_by_3j;           /* KMSG-B after it                  */
+    uint64_t back_half_sequence;        /* KMSG-C after a program's ESC [   */
+    uint64_t back_eaten;                /* "MSG-C" (its K eaten): 0          */
+    uint32_t fg_half_sequence, fg_plain;
+    uint64_t back_overwritten;          /* KMSG-D after the cursor went up  */
+    uint64_t back_program_row;          /* a program's own row: not kept    */
+};
+
+static void push_up(void)
+{
+    for (uint64_t i = 0; i < screen_rows() + 1; i++)
+        put("\n");
+}
+
+static void survive_draw(void *context)
+{
+    struct survive_check *c = context;
+    c->ready = console_has_scrollback() && screen_text_source_now() == SCREEN_TEXT_KERNEL;
+    if (!c->ready)
+        return;
+    uint64_t within = screen_scrollback_count() + 1;
+
+    /* A program clears the screen: the kernel line on it is kept. */
+    put("\x1b[0m\nKMSG-A kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("\x1b[2J");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    c->back_cleared = find_line("KMSG-A", within + 2);
+    if (c->back_cleared != 0)
+        c->flags_cleared = sb_line_flags(screen_scrollback_line(c->back_cleared));
+
+    /* A program's line goes into the history, then a kernel line, then
+     * the program forgets the history: its own line goes, the kernel's
+     * stays. */
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("\nPROG-X program\n");
+    push_up();
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    put("KMSG-B kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("\x1b[3J");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    within = screen_scrollback_count() + 1;
+    c->back_program_line = find_line("PROG-X", within);
+    c->back_kept_by_3j = find_line("KMSG-B", within);
+
+    /* A program leaves "ESC [ 3" unfinished (and red text on): a kernel
+     * line in between is drawn whole, in the kernel's colours; the
+     * program's sequence goes on after it. */
+    put("KMSG-P plain\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("\x1b[31m\x1b[3");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    put("KMSG-C kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("2m\x1b[0m");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    push_up();
+    within = screen_scrollback_count() + 1;
+    c->back_half_sequence = find_line("KMSG-C", within);
+    c->back_eaten = find_line("MSG-C", within);
+    uint64_t plain = find_line("KMSG-P", within);
+    if (c->back_half_sequence != 0 && plain != 0) {
+        c->fg_half_sequence = sb_cell_fg(screen_scrollback_line(c->back_half_sequence)[0]);
+        c->fg_plain = sb_cell_fg(screen_scrollback_line(plain)[0]);
+    }
+
+    /* A program moves up over a kernel line and writes on it: the
+     * line is kept first. Its own row, written over, is not. */
+    put("KMSG-D kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("PROG-ROW\r\x1b[APROG-OVER\x1b[K\n\x1b[2K");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    within = screen_scrollback_count() + 1;
+    c->back_overwritten = find_line("KMSG-D", 2);
+    c->back_program_row = find_line("PROG-ROW", within);
+    put("\n");
+}
+
+/* K1072: a program's escape sequences can't erase kernel messages. */
+KTEST(screen_kernel_messages_survive_programs_escape_sequences)
+{
+    struct survive_check c;
+    memset(&c, 0, sizeof c);
+    console_draw(survive_draw, &c);
+    if (!c.ready) {
+        kprintf("    (no screen with scrollback here: nothing to check)\n");
+        return;
+    }
+    KCHECK(c.back_cleared != 0);
+    KCHECK_EQ(c.flags_cleared, SB_LINE_KERNEL);
+    KCHECK_EQ(c.back_program_line, 0);
+    KCHECK(c.back_kept_by_3j != 0);
+    KCHECK(c.back_half_sequence != 0);
+    KCHECK_EQ(c.back_eaten, 0);
+    KCHECK_EQ(c.fg_half_sequence, c.fg_plain);
+    KCHECK(c.fg_plain != 0xAA0000);
+    KCHECK(c.back_overwritten != 0);
+    KCHECK_EQ(c.back_program_row, 0);
+}
+
+/* How many of the newest `within` history lines start with `text`, and
+ * how far back the newest one is (0: none). */
+static uint64_t count_lines(const char *text, uint64_t within, uint64_t *newest)
+{
+    uint64_t n = 0;
+    *newest = 0;
+    for (uint64_t back = 1; back <= within; back++) {
+        const struct sb_cell *line = screen_scrollback_line(back);
+        if (line == NULL)
+            break;
+        if (line_starts(line, text)) {
+            if (n++ == 0)
+                *newest = back;
+        }
+    }
+    return n;
+}
+
+struct order_check {
+    bool     ready;
+    uint64_t n1, n2, n3, nover;         /* how often each is kept      */
+    uint64_t b1, b2, b3, bover;         /* where (1 = the newest)      */
+};
+
+static void order_draw(void *context)
+{
+    struct order_check *c = context;
+    c->ready = console_has_scrollback() && screen_text_source_now() == SCREEN_TEXT_KERNEL;
+    if (!c->ready)
+        return;
+    /* Bottom of the screen: a kernel line, a program's, a kernel line;
+     * then the program goes up onto the last kernel line and writes. */
+    push_up();
+    put("KORD-1 kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("PORD-2 program\n");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    put("KORD-3 kernel\n");
+    screen_text_source(SCREEN_TEXT_PROGRAM);
+    put("\x1b[APOVER-4 program\n");
+    screen_text_source(SCREEN_TEXT_KERNEL);
+    push_up();                          /* everything scrolls off */
+    uint64_t within = screen_rows() * 3 + 8;
+    c->n1 = count_lines("KORD-1", within, &c->b1);
+    c->n2 = count_lines("PORD-2", within, &c->b2);
+    c->n3 = count_lines("KORD-3", within, &c->b3);
+    c->nover = count_lines("POVER-4", within, &c->bover);
+}
+
+/* Fresh review of K1072: kernel lines kept early stay in screen order,
+ * and nothing is kept twice. */
+KTEST(screen_kept_kernel_lines_stay_in_order_without_duplicates)
+{
+    struct order_check c;
+    memset(&c, 0, sizeof c);
+    console_draw(order_draw, &c);
+    if (!c.ready) {
+        kprintf("    (no screen with scrollback here: nothing to check)\n");
+        return;
+    }
+    KCHECK_EQ(c.n1, 1);
+    KCHECK_EQ(c.n2, 1);
+    KCHECK_EQ(c.n3, 1);
+    KCHECK_EQ(c.nover, 1);
+    /* Oldest first: KORD-1, PORD-2, KORD-3, then what replaced it. */
+    KCHECK(c.b1 > c.b2);
+    KCHECK(c.b2 > c.b3);
+    KCHECK(c.b3 > c.bover);
+}

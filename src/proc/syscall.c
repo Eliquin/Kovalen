@@ -89,15 +89,24 @@ static int64_t sys_exit(uint64_t code, uint64_t a2, uint64_t a3, uint64_t a4, ui
     process_exit((int)(code & 0xff));
 }
 
-static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
+static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t flags,
                                  uint64_t a4, uint64_t a5)
 {
-    (void)a3; (void)a4; (void)a5;
-    /* Output redirected (abi/pipe.h): it is a write to handle 1. */
+    (void)a4; (void)a5;
+    if (flags & ~(uint64_t)CONSOLE_WRITE_FLAGS)
+        return -EINVAL;
+    /* Output redirected (abi/pipe.h): it is a write to handle 1 (the
+     * screen-only flag too: abi/syscall.h). */
     if (self()->std_redirected & (1u << STD_OUTPUT))
         return sys_file_write(STD_OUTPUT, text, length, 0, 0);
     if (!user_range_ok(text, length))
         return -EFAULT;
+    /* Screen only (review r3, finding 2): the console's foreground
+     * program alone; the serial port gets one note per call. */
+    bool screen_only = (flags & CONSOLE_WRITE_SCREEN_ONLY) && self()->terminal == NULL;
+    if (screen_only && !process_in_foreground(self()))
+        return -EPERM;
+    const char *note = "[a program's text: shown on the screen only]\n";
     /* In pieces, through a small kernel buffer. */
     char chunk[256];
     uint64_t done = 0;
@@ -111,8 +120,11 @@ static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
             long taken = terminal_write(terminal, chunk, piece, true);
             if (taken < 0)
                 return done > 0 ? (int64_t)done : taken;
+        } else if (screen_only) {
+            console_write_program_screen_only(chunk, piece, note);
+            note = NULL;                /* once per call */
         } else {
-            console_write(chunk, piece);
+            console_write_program(chunk, piece);    /* K1072: a program's text */
         }
         done += piece;
         /* A huge write must not delay a kill for long. */
@@ -867,6 +879,13 @@ static void (*agent_receive_hook)(void);
 void port_test_agent_receive_hook(void (*hook)(void))
 {
     __atomic_store_n(&agent_receive_hook, hook, __ATOMIC_RELEASE);
+}
+
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool port_test_agent_receive_hook_disarm(void)
+{
+    return __atomic_exchange_n(&agent_receive_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
 }
 
 static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t capacity,

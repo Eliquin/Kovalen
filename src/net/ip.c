@@ -28,7 +28,10 @@
  * 64 KiB (the "ping of death"), pieces that overlap with different data
  * (the "teardrop" family - which copy is the real one?), a flood of
  * first pieces that never complete. So: at most IP_REASSEMBLY_SLOTS
- * datagrams at once (the oldest gives way), each forgotten after 30 s,
+ * datagrams at once (the oldest gives way), at most
+ * IP_REASSEMBLY_PER_SOURCE of them from one sender (its own oldest gives
+ * way: one sender's flood can't push the others out, K1071), each
+ * forgotten after 30 s,
  * and a piece that overlaps another with different bytes throws the
  * whole datagram away (as RFC 5722 does for IPv6). Exact repeats are
  * harmless and ignored. A datagram whose first piece carries IP options
@@ -208,15 +211,17 @@ uint16_t inet_checksum(uint32_t source, uint32_t destination, uint8_t protocol,
 }
 
 static void put_ip_header(uint8_t *ip, uint32_t source, uint32_t destination,
-                          uint8_t protocol, size_t payload)
+                          uint8_t protocol, size_t payload, bool dont_fragment)
 {
     ip[0] = 0x45;
     ip[1] = 0;
     put_be16(ip + 2, (uint16_t)(IP_HEADER + payload));
     put_be16(ip + 4, ip_next_id(source, destination, protocol));    /* K1062 */
     /* Don't fragment TCP: its segments are sized to the route, and a
-     * router's "fragmentation needed" tells us when they aren't. */
-    put_be16(ip + 6, protocol == IP_PROTO_TCP ? 0x4000 : 0);
+     * router's "fragmentation needed" tells us when they aren't - unless
+     * the connection's path is below TCP's floor (IP_SEND_MAY_FRAGMENT,
+     * K1071: tcp.c PATH MTU). */
+    put_be16(ip + 6, dont_fragment ? 0x4000 : 0);
     ip[8] = IP_TTL;
     ip[9] = protocol;
     put_be16(ip + 10, 0);
@@ -455,8 +460,149 @@ void ip_kick(void)
     spin_unlock_irqrestore(&loop_lock, flags);
 }
 
+/*
+ * ADDRESSES THAT WENT (K1071). When an adapter's address is released or
+ * changed (net_set_address, net_lock held), connections that use the old
+ * one may never hear from their peer again - its packets go to an address
+ * that is no longer ours - and used to hang until their own time-outs
+ * (minutes of retransmissions, or forever for an idle one without
+ * keep-alive). net.c can't end them itself: it holds net_lock, and the
+ * order is inet_lock before net_lock (inet.h). So the address is noted
+ * here, under loop_lock (a leaf: nothing takes net_lock under it), and
+ * the inet thread ends them (tcp_address_gone) when the note is due:
+ *
+ *   - REPLACED by another address (-EADDRNOTAVAIL): at once. The old one
+ *     is not coming back to this adapter, and the network may already
+ *     have given it to another machine.
+ *   - RELEASED (-ENETDOWN: the link went down, the lease ran out, the
+ *     network switch): only after ip_address_grace_ms, and only if it
+ *     is still not ours then. Most releases are short - a Wi-Fi drop, a
+ *     roam, a beacon-loss reconnect (10 s to notice, the first retry
+ *     after 1 s), a cable moved - and DHCP then gives the same lease
+ *     back within seconds. TCP's own retransmissions carry a connection
+ *     across such a gap (RFC 1122 4.2.3.5: at least 100 s before giving
+ *     up on data; Linux keeps connections when an address goes and lets
+ *     retransmission decide), so ending them at once would turn every
+ *     short drop into broken downloads and sessions. 60 s covers the
+ *     beacon-loss reconnect plus a DHCP exchange with a few retries,
+ *     while a connection whose network is really gone still learns it
+ *     in a minute instead of hanging. An address that comes back takes
+ *     its note away (ip_address_back), so the next release starts a
+ *     whole grace again.
+ *
+ * No timer cost when nothing is noted: the earliest due note is one more
+ * deadline for the inet thread's existing sleep. A few slots are plenty;
+ * if more addresses go at once, `gone_overflow` asks the thread to judge
+ * every connection by whether its address is still ours (at the
+ * earliest of their times).
+ */
+#define GONE_SLOTS 8
+uint32_t ip_address_grace_ms = 60000;   /* the tests shorten it */
+static struct {
+    uint32_t address;
+    int error;
+    uint64_t due_ms;                    /* uptime when it is acted on */
+} gone[GONE_SLOTS];                                                /* loop_lock */
+static size_t gone_count;                                          /* loop_lock */
+static bool gone_overflow;                                         /* loop_lock */
+static int gone_overflow_error;                                    /* loop_lock */
+static uint64_t gone_overflow_due;                                 /* loop_lock */
+
+void ip_address_gone(uint32_t address, int error)
+{
+    if (address == 0)
+        return;
+    uint64_t now = timer_uptime_ms();
+    uint64_t due = error == -ENETDOWN ? now + ip_address_grace_ms : now;
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    size_t i = 0;
+    while (i < gone_count && gone[i].address != address)
+        i++;
+    if (i < gone_count) {
+        /* Noted already (released, not back yet): the sooner time and
+         * its reason win - a replacement ends them at once. */
+        if (due < gone[i].due_ms) {
+            gone[i].due_ms = due;
+            gone[i].error = error;
+        }
+    } else if (gone_count < GONE_SLOTS) {
+        gone[gone_count].address = address;
+        gone[gone_count].error = error;
+        gone[gone_count].due_ms = due;
+        gone_count++;
+    } else {
+        if (!gone_overflow || due < gone_overflow_due) {
+            gone_overflow_due = due;
+            gone_overflow_error = error;
+        }
+        gone_overflow = true;
+    }
+    kicked = true;
+    wait_queue_wake_all(&loop_wake);
+    spin_unlock_irqrestore(&loop_lock, flags);
+}
+
+void ip_address_back(uint32_t address)
+{
+    if (address == 0)
+        return;
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    for (size_t i = 0; i < gone_count; i++)
+        if (gone[i].address == address) {
+            gone[i] = gone[--gone_count];
+            break;
+        }
+    spin_unlock_irqrestore(&loop_lock, flags);
+}
+
+/* The inet thread, no lock held: end the connections of the addresses
+ * whose note is due. Returns when the next note is due (UINT64_MAX:
+ * none). */
+static uint64_t ended_addresses(uint64_t now)
+{
+    uint32_t addresses[GONE_SLOTS];
+    int errors[GONE_SLOTS];
+    size_t n = 0;
+    uint64_t next = UINT64_MAX;
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    for (size_t i = 0; i < gone_count;) {
+        if (gone[i].due_ms <= now) {
+            addresses[n] = gone[i].address;
+            errors[n] = gone[i].error;
+            n++;
+            gone[i] = gone[--gone_count];
+        } else {
+            if (gone[i].due_ms < next)
+                next = gone[i].due_ms;
+            i++;
+        }
+    }
+    bool all = gone_overflow && gone_overflow_due <= now;
+    int all_error = gone_overflow_error;
+    if (all)
+        gone_overflow = false;
+    else if (gone_overflow && gone_overflow_due < next)
+        next = gone_overflow_due;
+    spin_unlock_irqrestore(&loop_lock, flags);
+    for (size_t i = 0; i < n; i++)
+        tcp_address_gone(addresses[i], errors[i]);
+    if (all)
+        tcp_address_gone(0, all_error);
+    return next;
+}
+
+/* For tcp_address_gone(0, ...): is `address` one a connection may still
+ * use - ours, or the test link's while a test has it (those are no
+ * adapter's)? */
+bool ip_address_still_usable(uint32_t address)
+{
+    if (ip_is_local(address))
+        return true;
+    return __atomic_load_n(&test_tap, __ATOMIC_ACQUIRE) != NULL && is_test_net(address);
+}
+
 static int loopback_send(uint32_t source, uint32_t destination, uint8_t protocol,
-                         const void *packet, size_t length)
+                         const void *packet, size_t length, bool dont_fragment)
 {
     if (IP_HEADER + length > LOOPBACK_MTU)
         return -EMSGSIZE;
@@ -466,7 +612,7 @@ static int loopback_send(uint32_t source, uint32_t destination, uint8_t protocol
         return -ENOBUFS;
     }
     p->length = IP_HEADER + length;
-    put_ip_header(p->data, source, destination, protocol, length);
+    put_ip_header(p->data, source, destination, protocol, length, dont_fragment);
     memcpy(p->data + IP_HEADER, packet, length);
     uint64_t flags = spin_lock_irqsave(&loop_lock);
     if (loop_bytes + p->length > LOOPBACK_QUEUE_MAX) {
@@ -526,8 +672,12 @@ static int inet_thread(void *unused)
         }
         __atomic_store_n(&hinted, UINT64_MAX, __ATOMIC_SEQ_CST);
         uint64_t now = timer_uptime_ms();
+        uint64_t gone_next = ended_addresses(now);  /* K1071: before the timers */
         uint64_t next = tcp_timers(now);
+        if (gone_next < next)
+            next = gone_next;
         fwguard_flush_audit();          /* G7b: the guard's block records (fwguard.h) */
+        sock_flush_syn_notes();         /* K1071: agents' refused SYNs (socket.c) */
         uint64_t flags = spin_lock_irqsave(&loop_lock);
         if (!kicked && list_empty(&loop_queue)) {
             uint64_t wake = next > now ? next : now + 1;
@@ -581,12 +731,19 @@ static uint8_t tx_frame[ETH_FRAME_MAX];         /* net lock */
 int ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
             const void *packet, size_t length)
 {
+    return ip_send_flags(source, destination, protocol, packet, length, 0);
+}
+
+int ip_send_flags(uint32_t source, uint32_t destination, uint8_t protocol,
+                  const void *packet, size_t length, uint32_t flags_in)
+{
+    bool dont_fragment = protocol == IP_PROTO_TCP && !(flags_in & IP_SEND_MAY_FRAGMENT);
     if (IP_HEADER + length > IP_DATAGRAM_MAX)
         return -EMSGSIZE;
     if (ip_is_local(destination)) {
         if (source == 0)
             source = destination;
-        int err = loopback_send(source, destination, protocol, packet, length);
+        int err = loopback_send(source, destination, protocol, packet, length, dont_fragment);
         if (err == 0)
             COUNT(sent);
         return err;
@@ -598,7 +755,7 @@ int ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
         uint8_t *p = kmalloc(IP_HEADER + length);
         if (p == NULL)
             return -ENOBUFS;
-        put_ip_header(p, source, destination, protocol, length);
+        put_ip_header(p, source, destination, protocol, length, dont_fragment);
         memcpy(p + IP_HEADER, packet, length);
         tap(p, IP_HEADER + length);
         kfree(p);
@@ -618,7 +775,7 @@ int ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
         uint8_t *ip = tx_frame + ETH_HEADER;
         memcpy(tx_frame + 6, dev->mac, ETH_ALEN);
         put_be16(tx_frame + 12, ETHERTYPE_IPV4);
-        put_ip_header(ip, source, destination, protocol, length);
+        put_ip_header(ip, source, destination, protocol, length, dont_fragment);
         memcpy(ip + IP_HEADER, packet, length);
         size_t frame_length = ETH_HEADER + IP_HEADER + length;
         const uint8_t *mac = net_arp_lookup(dev, hop);
@@ -999,17 +1156,35 @@ static bool refused_piece(const uint8_t *ip, uint64_t now_ms)
 }
 
 /* Lock held: a slot for a new datagram, with `buffer` (allocated by the
- * caller, without the lock): a free one, or the oldest - thrown away, so
- * a flood of first pieces can't lock others out; its buffer goes to
- * *evicted for the caller to free. */
+ * caller, without the lock). A sender that holds IP_REASSEMBLY_PER_SOURCE
+ * already gets its own oldest (K1071, audit 11: with four slots shared,
+ * one sender's first pieces pushed every other sender's datagrams out);
+ * any other gets a free one, or the oldest of all - thrown away, so a
+ * flood of first pieces can't lock others out. The thrown-away slot's
+ * buffer goes to *evicted for the caller to free. (A sender that forges
+ * many source addresses is limited only by the slots as a whole; the
+ * firewall's flood guard sees it.) */
 static struct reassembly *slot_start(const uint8_t *ip, uint32_t adapter, uint8_t *buffer,
                                      uint64_t now_ms, uint8_t **evicted)
 {
-    struct reassembly *r = NULL;
-    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS && (r == NULL || r->used); i++) {
+    uint32_t source = be32(ip + 12);
+    struct reassembly *r = NULL, *own = NULL;
+    size_t own_count = 0;
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
         struct reassembly *s = &slots[i];
+        if (s->used && s->source == source) {
+            own_count++;
+            if (own == NULL || s->started_ms < own->started_ms)
+                own = s;
+        }
+        if (r != NULL && !r->used)
+            continue;                           /* a free one: taken */
         if (!s->used || r == NULL || s->started_ms < r->started_ms)
             r = s;
+    }
+    if (own_count >= IP_REASSEMBLY_PER_SOURCE) {
+        r = own;
+        COUNT(reassembly_source_limited);
     }
     if (r->used) {
         COUNT(reassembly_failed);

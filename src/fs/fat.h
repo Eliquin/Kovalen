@@ -69,11 +69,23 @@ int  fat_format(struct block_device *dev, const char *label);
  * Long operations (format, check) can tell how far they are, and a check
  * that only reads can be stopped. `report` gets 0-1000 and what is being
  * done; `cancelled` is asked now and then (NULL: can't be stopped).
+ * `stop_repair` (NULL: never) is asked by a REPAIR, only where what it
+ * fixed so far is whole - before each folder, and every 8192 clusters of
+ * the allocation-table passes: true (the computer is shutting down, say)
+ * and the repair stops there, writes what it fixed (fat_sync; the free
+ * count in FSInfo as "unknown", to be counted again) and returns
+ * -ECANCELED. The passes that need the whole tree (lost clusters) never
+ * run after a stop, so nothing a file owns is freed. Each fix is a step
+ * of its own: a stopped repair leaves the volume with fewer of the
+ * problems it found and no new one, and the next repair goes on from
+ * there. (The volume is mounted: its unmount marks it as it always
+ * does.)
  */
 struct fat_progress {
     void (*report)(void *context, uint32_t permille, const char *phase);
     bool (*cancelled)(void *context);
     void *context;
+    bool (*stop_repair)(void *context);
 };
 
 /*
@@ -166,7 +178,8 @@ struct fat_check_report {
  * Repairing needs no files open on the volume (-EBUSY). */
 int  fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out);
 /* The same, reporting progress; a check without repair can be cancelled
- * (-ECANCELED; nothing was changed). */
+ * (-ECANCELED; nothing was changed), a repair stopped (-ECANCELED; what
+ * it fixed is written: struct fat_progress's stop_repair). */
 int  fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *out,
                   const struct fat_progress *progress);
 

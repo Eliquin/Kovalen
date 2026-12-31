@@ -136,6 +136,7 @@ struct seen {
     uint32_t length;
     uint16_t mss;
     int wscale;
+    bool df;                            /* K1071: IP's "don't fragment" */
     bool ts;                            /* K401: a timestamp option */
     uint32_t tsval, tsecr;
     uint8_t data[64];                   /* the first bytes only */
@@ -154,6 +155,7 @@ static bool decode(const struct captured *c, struct seen *out)
     size_t header = (size_t)(t[12] >> 4) * 4;
     out->source = be32(ip + 12);
     out->destination = be32(ip + 16);
+    out->df = (be16(ip + 6) & 0x4000) != 0;
     out->source_port = be16(t);
     out->destination_port = be16(t + 2);
     out->seq = be32(t + 4);
@@ -666,6 +668,237 @@ KTEST(tcp_simultaneous_open_and_simultaneous_close)
     spin_unlock_irqrestore(&inet_lock, flags);
     sock_close(s);
     harness_stop();
+}
+
+/* K1071: a router at 192.0.2.1 says "fragmentation needed, the next hop
+ * takes `mtu`" about our segment `seq` on connection `k` (RFC 1191: the
+ * original IP header and the first 8 bytes of TCP quoted). */
+static void inject_frag_needed(const struct conn *k, uint32_t seq, uint16_t mtu)
+{
+    uint8_t p[20 + 8 + 28];
+    memset(p, 0, sizeof p);
+    p[0] = 0x45;
+    put_be16(p + 2, sizeof p);
+    p[8] = 64;
+    p[9] = IP_PROTO_ICMP;
+    put_be32(p + 12, NET_IPV4(192, 0, 2, 1));
+    put_be32(p + 16, ME);
+    put_be16(p + 10, net_checksum(p, 20));
+    uint8_t *icmp = p + 20;
+    icmp[0] = 3;                                /* destination unreachable */
+    icmp[1] = 4;                                /* fragmentation needed */
+    put_be16(icmp + 6, mtu);
+    uint8_t *q = icmp + 8;                      /* our segment's header */
+    q[0] = 0x45;
+    put_be16(q + 2, 1500);
+    put_be16(q + 6, 0x4000);
+    q[8] = 64;
+    q[9] = IP_PROTO_TCP;
+    put_be32(q + 12, ME);
+    put_be32(q + 16, PEER);
+    put_be16(q + 10, net_checksum(q, 20));
+    put_be16(q + 20, k->port);
+    put_be16(q + 22, 80);
+    put_be32(q + 24, seq);
+    put_be16(icmp + 2, net_checksum(icmp, 8 + 28));
+    ip_input_packet(p, sizeof p);
+}
+
+/* The peer acknowledges everything sent, again and again, until the send
+ * buffer is empty (Nagle holds a short tail back until then). */
+static void ack_all(struct conn *k)
+{
+    for (int i = 0; i < 64 && __atomic_load_n(&k->s->tcp.sbuf_len, __ATOMIC_RELAXED) > 0; i++) {
+        uint32_t sent = __atomic_load_n(&k->s->tcp.snd_max, __ATOMIC_RELAXED);
+        if (k->s->tcp.fin_queued)
+            break;
+        inject(80, k->port, k->peer_seq, sent, F_ACK, 65535, NULL, 0, NULL, 0);
+        k->our_seq = sent;
+    }
+    tap_clear();
+}
+
+/* The first data segment the stack sends next (pure ACKs skipped). */
+static bool take_data(struct seen *d)
+{
+    while (take(d, WAIT_MS))
+        if (d->length > 0)
+            return true;
+    return false;
+}
+
+static void path_mtu_body(struct ktest_context *ktest_ctx, struct conn *k, uint8_t *data,
+                          size_t size)
+{
+    KCHECK(open_active(k, 65535, 0, 1460));
+    if (k->s == NULL)
+        return;
+    KCHECK_EQ(k->s->tcp.mss, 1460);
+    KCHECK_EQ(sock_send(k->s, data, size), (long)size);
+    struct seen d;
+    KCHECK(take_data(&d));
+    KCHECK_EQ(d.length, 1460);
+    KCHECK(d.df);
+    /* A router takes 1000: the segment goes again, smaller, still DF. */
+    tap_clear();
+    inject_frag_needed(k, k->our_seq, 1000);
+    KCHECK(take_data(&d));
+    KCHECK_EQ(d.seq, k->our_seq);
+    KCHECK_EQ(d.length, 1000 - 40);
+    KCHECK(d.df);
+    /* One that claims 200 (a forged one could say 68): held at the floor,
+     * 552 - 40 bytes, and "don't fragment" off so a link that small
+     * really passes it. Before K1071: 160-byte segments, still DF. */
+    tap_clear();
+    inject_frag_needed(k, k->our_seq, 200);
+    KCHECK(take_data(&d));
+    KCHECK_EQ(d.seq, k->our_seq);
+    KCHECK_EQ(d.length, TCP_PMTU_MIN - 40);
+    KCHECK(!d.df);
+    KCHECK_EQ(k->s->tcp.mss, TCP_PMTU_MIN - 40);
+    /* And 0 (a router older than RFC 1191): nothing lower than that. */
+    tap_clear();
+    inject_frag_needed(k, k->our_seq, 0);
+    KCHECK_EQ(k->s->tcp.mss, TCP_PMTU_MIN - 40);
+    /* Everything acknowledged; ten quiet minutes later the route's own
+     * size is tried again (RFC 1191 6.3), with DF. */
+    ack_all(k);
+    KCHECK_EQ(k->s->tcp.sbuf_len, 0);
+    KCHECK_EQ(k->s->tcp.snd_una, k->our_seq);
+    tcp_test_clock_advance(TCP_PMTU_RAISE_MS - 1000);
+    tap_clear();
+    KCHECK_EQ(sock_send(k->s, data, 600), 600);
+    KCHECK(take_data(&d));
+    KCHECK_EQ(d.length, TCP_PMTU_MIN - 40);     /* not yet */
+    KCHECK(!d.df);
+    ack_all(k);                                 /* (the 600's last bytes too) */
+    KCHECK_EQ(k->s->tcp.sbuf_len, 0);
+    tcp_test_clock_advance(1000);
+    tap_clear();
+    KCHECK_EQ(sock_send(k->s, data, size), (long)size);
+    KCHECK(take_data(&d));
+    KCHECK_EQ(d.length, 1460);
+    KCHECK(d.df);
+    KCHECK_EQ(k->s->tcp.mss, 1460);
+}
+
+KTEST(tcp_path_mtu_has_a_floor_and_is_raised_again_after_ten_minutes)
+{
+    harness_start(1500);
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    size_t size = 3000;
+    uint8_t *data = kzalloc(size);
+    KCHECK(data != NULL);
+    struct conn k = { 0 };
+    tcp_test_clock_start();
+    if (data != NULL)
+        path_mtu_body(ktest_ctx, &k, data, size);
+    tcp_test_clock_stop();
+    tcp_get_stats(&after);
+    KCHECK(after.pmtu_lowered >= before.pmtu_lowered + 2);
+    KCHECK(after.pmtu_floored >= before.pmtu_floored + 1);
+    KCHECK(after.pmtu_raised >= before.pmtu_raised + 1);
+    conn_drop(&k);
+    kfree(data);
+    harness_stop();
+}
+
+/* K1071: a program's blocking connect through a simultaneous open. */
+struct connector {
+    struct sock *s;
+    uint16_t port;
+    int result;
+    int done;
+};
+
+static int connector_main(void *argument)
+{
+    struct connector *k = argument;
+    k->result = sock_connect(k->s, PEER, k->port);
+    __atomic_store_n(&k->done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* How the peer ends the simultaneous open: it acknowledges our SYN, it
+ * resets, or it says nothing more (the connect's time limit decides). */
+enum peer_answer { PEER_ACKS, PEER_RESETS, PEER_SILENT };
+
+static void simultaneous_connect_body(struct ktest_context *ktest_ctx, struct connector *k,
+                                      struct thread **thread, enum peer_answer answer)
+{
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &k->s), 0);
+    if (k->s == NULL)
+        return;
+    sock_setopt(k->s, SOCKET_OPT_SEND_TIMEOUT, answer == PEER_SILENT ? 800 : 5000);
+    *thread = thread_create("kt tcp connector", connector_main, k);
+    KCHECK(*thread != NULL);
+    if (*thread == NULL)
+        return;
+    struct seen syn;
+    KCHECK(take(&syn, 2000));
+    KCHECK_EQ(syn.flags, F_SYN);
+    /* The peer's own SYN, no ACK: both open at once. */
+    uint8_t options[8] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 1 };
+    inject(k->port, syn.source_port, 500, 0, F_SYN, 4000, options, 8, NULL, 0);
+    struct seen synack;
+    KCHECK(take(&synack, WAIT_MS));
+    KCHECK_EQ(synack.flags, F_SYN | F_ACK);
+    KCHECK_EQ(state_of(k->s), SOCKET_STATE_SYN_RECEIVED);
+    /* Half done: our SYN is not acknowledged yet, so the connect has not
+     * succeeded - even when its waiter wakes for another reason (any
+     * wait may; before K1071 such a wake-up, or its time limit running
+     * out here, returned 0). */
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    sock_wake(k->s);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    thread_sleep_ms(200);
+    KCHECK_EQ(__atomic_load_n(&k->done, __ATOMIC_ACQUIRE), 0);
+    /* Another connect meanwhile: it is still in progress. */
+    KCHECK_EQ(sock_connect(k->s, PEER, k->port), -EALREADY);
+    if (answer == PEER_RESETS)
+        inject(k->port, syn.source_port, 501, 0, F_RST, 0, NULL, 0, NULL, 0);
+    else if (answer == PEER_ACKS)
+        inject(k->port, syn.source_port, 501, syn.seq + 1, F_ACK, 4000, NULL, 0, NULL, 0);
+    uint64_t end = timer_uptime_ms() + 3000;
+    while (!__atomic_load_n(&k->done, __ATOMIC_ACQUIRE) && timer_uptime_ms() < end)
+        thread_sleep_ms(2);
+    KCHECK_EQ(__atomic_load_n(&k->done, __ATOMIC_ACQUIRE), 1);
+    switch (answer) {
+    case PEER_ACKS:
+        KCHECK_EQ(k->result, 0);
+        KCHECK_EQ(state_of(k->s), SOCKET_STATE_ESTABLISHED);
+        break;
+    case PEER_RESETS:
+        KCHECK_EQ(k->result, -ECONNREFUSED);
+        KCHECK_EQ(state_of(k->s), SOCKET_STATE_CLOSED);
+        break;
+    case PEER_SILENT:
+        KCHECK_EQ(k->result, -ETIMEDOUT);
+        KCHECK_EQ(state_of(k->s), SOCKET_STATE_CLOSED);
+        break;
+    }
+}
+
+KTEST(tcp_connect_succeeds_only_when_a_simultaneous_open_is_complete)
+{
+    for (int answer = PEER_ACKS; answer <= PEER_SILENT; answer++) {
+        harness_start(1500);
+        struct connector k = { .port = (uint16_t)(92 + answer) };
+        struct thread *thread = NULL;
+        simultaneous_connect_body(ktest_ctx, &k, &thread, (enum peer_answer)answer);
+        abort_leftovers();                      /* (wakes a connect a failed check left) */
+        if (thread != NULL)
+            thread_join(thread);
+        if (k.s != NULL) {
+            uint64_t flags = spin_lock_irqsave(&inet_lock);
+            if (k.s->tcp.state != SOCKET_STATE_CLOSED)
+                tcp_abort(k.s, 0);
+            spin_unlock_irqrestore(&inet_lock, flags);
+            sock_close(k.s);
+        }
+        harness_stop();
+    }
 }
 
 KTEST(tcp_zero_window_is_probed_and_reopens)
@@ -3519,6 +3752,63 @@ KTEST(tcp_time_wait_stays_without_a_listener_or_past_the_firewall)
 }
 
 /*
+ * Fresh review r2 of K1060: a listener made by an agent's program judges
+ * each SYN by the agent's grants (K1071) - but that check ran in
+ * listen_input, after tcp_input had already ended TIME_WAIT for a newer
+ * SYN. So a peer the grants no longer cover (or a spoofed source) ended
+ * the old connection's TIME_WAIT and then got no answer. Now the agent's
+ * refusal comes first: no SYN-ACK, and TIME_WAIT stays - a record's and a
+ * socket's still held by its program.
+ */
+static void tw_kept_agent_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    uint32_t tsval = 0, snd = 0;
+    size_t records = tcp_time_wait_records();
+    server_closes_first(ktest_ctx, l, 5401, 90000, false, false, &tsval, &snd, NULL);
+    KCHECK_EQ(tcp_time_wait_records(), records + 1);
+    struct sock *held = NULL;
+    server_closes_first(ktest_ctx, l, 5402, 91000, true, false, &tsval, &snd, &held);
+    KCHECK(held != NULL);
+    /* The listener as an agent's whose grants cover nobody: an agent
+     * number no agent has (agent_net_incoming_ok fails closed for it).
+     * Set under inet_lock, where the SYN path reads it. */
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    l->agent = 0x7FFFFFF0u;
+    spin_unlock_irqrestore(&inet_lock, flags);
+    inject(5401, 18080, 90002 + 100000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    inject(5402, 18080, 91002 + 100000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    bool silent = quiet(50);
+    size_t kept = tcp_time_wait_records();
+    uint32_t state = held != NULL ? held->tcp.state : SOCKET_STATE_CLOSED;
+    flags = spin_lock_irqsave(&inet_lock);
+    l->agent = 0;
+    spin_unlock_irqrestore(&inet_lock, flags);
+    tcp_get_stats(&after);
+    if (held != NULL)
+        sock_close(held);
+    KCHECK(silent);                             /* no SYN-ACK, no reset */
+    KCHECK_EQ(kept, records + 1);               /* the record stays */
+    KCHECK_EQ(state, SOCKET_STATE_TIME_WAIT);   /* the held socket's too */
+    KCHECK_EQ(after.agent_syn_refused, before.agent_syn_refused + 2);
+    KCHECK_EQ(after.time_wait_reopened, before.time_wait_reopened);
+}
+
+KTEST(tcp_time_wait_stays_when_the_listeners_agent_refuses_the_syn)
+{
+    harness_start(1500);
+    struct sock *l = listener(8);
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        tw_kept_agent_body(ktest_ctx, l);
+        sock_close(l);
+    }
+    abort_leftovers();
+    harness_stop();
+}
+
+/*
  * K1061: one account can't take all the sockets' memory. As uid 4244,
  * connections with the biggest buffers (512 KiB each) until refused: the
  * account stops at its share, half the system's; another account and
@@ -3656,4 +3946,59 @@ KTEST(tcp_root_reserve_holds_when_a_listener_accepts)
     abort_leftovers();
     tap_clear();
     harness_stop();
+}
+
+/* ------------------------------------------ counters lose nothing (K1071) -- */
+
+#define COUNTER_THREADS 4
+#define COUNTER_RUN_MS  150
+
+static volatile bool counters_stop;
+static uint64_t counter_bumps[COUNTER_THREADS];     /* each thread's own count */
+
+static int bump_main(void *argument)
+{
+    uint64_t *mine = argument, n = 0;
+    while (!__atomic_load_n(&counters_stop, __ATOMIC_ACQUIRE)) {
+        tcp_stats.paws_dropped++;
+        __asm__ volatile("" ::: "memory");      /* one bump per pass, not folded */
+        n++;
+    }
+    *mine = n;
+    return 0;
+}
+
+/*
+ * K1071 (audit 11, net-correctness 8): the TCP counters were bumped with a
+ * plain ++ under inet_lock in some places and an atomic add without it in
+ * others, so concurrent bumps were lost. They are _Atomic now: four
+ * threads bumping one counter for 150 ms (run side by side by the idle
+ * processors' work stealing with TEST_SMP=4) lose nothing - the counter
+ * rose by exactly what they counted. (paws_dropped: a counter no other
+ * path bumps while this runs - no timestamped peer is talking.)
+ */
+KTEST(tcp_counters_lose_no_bumps_between_processors)
+{
+    _Static_assert(__builtin_types_compatible_p(__typeof__(tcp_stats.segments_out),
+                                                _Atomic uint64_t),
+                   "the TCP counters must stay atomic");
+    uint64_t before = tcp_stats.paws_dropped;
+    counters_stop = false;
+    struct thread *t[COUNTER_THREADS];
+    for (int i = 0; i < COUNTER_THREADS; i++) {
+        counter_bumps[i] = 0;
+        t[i] = thread_create("counter bumps", bump_main, &counter_bumps[i]);
+    }
+    thread_sleep_ms(COUNTER_RUN_MS);
+    __atomic_store_n(&counters_stop, true, __ATOMIC_RELEASE);
+    uint64_t made = 0;
+    for (int i = 0; i < COUNTER_THREADS; i++) {
+        KCHECK(t[i] != NULL);
+        if (t[i] != NULL)
+            thread_join(t[i]);
+        made += counter_bumps[i];
+    }
+    KCHECK(made > 0);
+    KCHECK_EQ(tcp_stats.paws_dropped - before, made);
+    tcp_stats.paws_dropped = before;           /* as it was, for `net` */
 }

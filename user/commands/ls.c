@@ -18,6 +18,7 @@
 #include "command.h"
 #include "fileops/fileops.h"
 #include "lib/errno.h"
+#include "lib/safe_name.h"
 
 #define MAX_LISTED 65536u               /* entries one folder may show     */
 
@@ -74,11 +75,19 @@ static void show_entry(const struct file_entry *e, const char *path)
         snprintf(size, sizeof size, "%lu", (unsigned long)e->size);
     if (long_format)
         command_print(&c, "  %s  %-9s %-9s ", mode, user, group);
-    if (has_target)
-        command_print(&c, "  %12s  %s  %s -> %s\n", size, date, e->name, target);
-    else
-        command_print(&c, "  %12s  %s  %s%s\n", size, date, e->name,
+    /* Names and link targets come from a disk: control bytes in them are
+     * shown as text, never sent to the terminal (audit 13, lib/safe_name.h:
+     * an ext4 name could set the Terminal's title and working folder, or
+     * draw a fake prompt). --json escapes them itself. */
+    static char name[SAFE_NAME_SIZE(FILE_NAME_MAX)], shown[SAFE_NAME_SIZE(FILE_PATH_MAX)];
+    safe_name(e->name, name, sizeof name);
+    if (has_target) {
+        safe_name(target, shown, sizeof shown);
+        command_print(&c, "  %12s  %s  %s -> %s\n", size, date, name, shown);
+    } else {
+        command_print(&c, "  %12s  %s  %s%s\n", size, date, name,
                       e->type == FILE_TYPE_DIR ? "/" : "");
+    }
 }
 
 /* Folders first, then by name ignoring case. */
@@ -251,6 +260,16 @@ static int selftest(void)
                             command_contains(out, "/none"), "the missing part is named");
     COMMAND_CHECK(failures, command_contains(out, "\"errno\":2") &&
                             command_contains(out, "\"ok\":false"), "the failure in JSON");
+
+    /* A name with terminal control bytes (ext4 allows any byte but '/'):
+     * shown as text, never sent to the terminal (audit 13). */
+    snprintf(path, sizeof path, "%s/\x1b]0;kt\x07x", dir);
+    COMMAND_CHECK(failures, file_save_atomic(path, "e", 1) == 0, "write a name with ESC");
+    COMMAND_CHECK(failures, command_run_capture(plain, 2, out, sizeof out) == 0 &&
+                            strchr(out, 0x1b) == NULL && strchr(out, 0x07) == NULL &&
+                            command_contains(out, "\\x1b]0;kt\\x07x"),
+                  "control bytes in a name shown as text");
+    file_delete(path);
 
     const char *bad[] = { "ls", "-q" };
     COMMAND_CHECK(failures, command_run_capture(bad, 2, out, sizeof out) == COMMAND_USAGE_EXIT,

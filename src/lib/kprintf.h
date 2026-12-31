@@ -34,6 +34,21 @@ void kputc(char c);
 
 /* Write raw text (may contain any bytes) as one piece. */
 void console_write(const char *text, size_t length);
+/* `text` on the screen (and a capture or redirected terminal) but NOT the
+ * serial port, which gets `serial_note` instead (may be NULL): for a
+ * secret shown to the person once, the recovery key (audit 13). */
+void console_write_screen_only(const char *text, size_t length, const char *serial_note);
+/* The same for a PROGRAM's text (SYS_CONSOLE_WRITE, the echo of what it
+ * reads): decoded apart from the kernel's, and unable to wipe a kernel
+ * message without the scrollback keeping it (drivers/screen.c, KERNEL
+ * MESSAGES SURVIVE, K1072). */
+void console_write_program(const char *text, size_t length);
+/* A program's text for the screen only (SYS_CONSOLE_WRITE with
+ * CONSOLE_WRITE_SCREEN_ONLY, review r3 finding 2: /bin/homes' recovery
+ * key): as console_write_program, but the serial port gets `serial_note`
+ * (may be NULL) instead of the text, as console_write_screen_only. */
+void console_write_program_screen_only(const char *text, size_t length,
+                                       const char *serial_note);
 void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
 
 /*

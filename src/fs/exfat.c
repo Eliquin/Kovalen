@@ -239,6 +239,9 @@ struct volume {
     uint8_t  sector[SECTOR_SIZE];       /* for read-modify-write            */
     uint8_t *cluster;
     uint64_t cluster_loaded;            /* cluster number, or 0 */
+    /* A repair asked to stop (exfat_fsck_device_ex; NULL: never). */
+    bool   (*fsck_stop)(void *context);
+    void    *fsck_stop_context;
 };
 
 /* Zeros to write from (never changed). */
@@ -2680,6 +2683,16 @@ struct fsck {
 
 enum chain_end { CHAIN_OK, CHAIN_CROSS, CHAIN_BROKEN, CHAIN_SHORT, CHAIN_LONG };
 
+/* A repair asked to stop (the shutdown)? Asked only where every fix so
+ * far is whole: before each entry set, between the bitmap's runs. The
+ * volume is marked dirty on the disk from the repair's first write
+ * (begin_change), so whatever is left undone is a volume that mounts
+ * read-only until the next repair - never one used as if it were sound. */
+static bool fsck_stopping(const struct fsck *f)
+{
+    return f->repair && f->v->fsck_stop != NULL && f->v->fsck_stop(f->v->fsck_stop_context);
+}
+
 static void fsck_say(struct fsck *f, const char *format, ...) KPRINTF_FORMAT(2, 3);
 static void fsck_say(struct fsck *f, const char *format, ...)
 {
@@ -2967,6 +2980,10 @@ static int fsck_dir(struct fsck *f, struct node *dir, int depth)
     int err = set && other && child && name ? set_table_make(&seen) : -ENOMEM;
     size_t base = strlen(f->path);
     for (uint64_t at = 0; err == 0 && at < dir->size; at += ENTRY_SIZE) {
+        if (fsck_stopping(f)) {
+            err = -ECANCELED;
+            break;
+        }
         f->path[base] = '\0';
         const char *where = base ? f->path : "/";
         long got = node_read(v, dir, at, set, ENTRY_SIZE);
@@ -3189,6 +3206,10 @@ static int fsck_pass(struct volume *v, bool repair, struct exfat_fsck_report *r,
     bool run_used = false;
     for (uint32_t i = 0; err == 0 && bitmap_ok && i <= v->cluster_count; i++) {
         bool fix = false, used = false;
+        if (i % 8192 == 0 && fsck_stopping(f)) {
+            err = -ECANCELED;               /* the runs so far are written */
+            break;
+        }
         if (i < v->cluster_count) {
             bool is_free;
             uint8_t whole;
@@ -3557,6 +3578,8 @@ static int repair_volume(struct volume *v, struct exfat_fsck_report *out, exfat_
     }
     if (exfat_fsck_problems(out) == 0 && !out->marked_dirty)
         return 0;                               /* nothing to do: nothing written */
+    if (v->fsck_stop != NULL && v->fsck_stop(v->fsck_stop_context))
+        return -ECANCELED;                      /* stopped before a byte was written */
     v->dirty = out->marked_dirty;               /* already on the disk */
     int err = begin_change(v);
     struct exfat_fsck_report *fixing = kzalloc(sizeof *fixing);
@@ -3566,6 +3589,14 @@ static int repair_volume(struct volume *v, struct exfat_fsck_report *out, exfat_
         err = fsck_pass(v, true, fixing, say, context);
     if (err == 0 && v->write_failed)
         err = -EIO;
+    if (err == -ECANCELED) {
+        /* Stopped at a safe step: what was fixed goes to the disk, the
+         * mark stays (the next repair finishes it). */
+        out->repaired = fixing->repaired;
+        int synced = block_sync(v->dev);
+        kfree(fixing);
+        return synced < 0 ? synced : -ECANCELED;
+    }
     if (err < 0) {
         kfree(fixing);
         return err;                             /* stays marked dirty */
@@ -3594,6 +3625,13 @@ static int repair_volume(struct volume *v, struct exfat_fsck_report *out, exfat_
 int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
                       exfat_say_fn say, void *context)
 {
+    return exfat_fsck_device_ex(dev, repair, out, say, context, NULL, NULL);
+}
+
+int exfat_fsck_device_ex(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
+                         exfat_say_fn say, void *context, bool (*stop)(void *stop_context),
+                         void *stop_context)
+{
     memset(out, 0, sizeof *out);
     if (repair && dev->read_only)
         return -EROFS;
@@ -3602,6 +3640,8 @@ int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_r
     int err = volume_load(dev, repair, &v, &why);
     if (err < 0)
         return err;
+    v->fsck_stop = stop;
+    v->fsck_stop_context = stop_context;
     block_get_user(dev);
     if (repair && why != NULL) {
         /* Not even its tables are understood: nothing is read further. */

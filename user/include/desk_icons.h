@@ -77,6 +77,9 @@ enum desk_icon_arrange { DESK_ARRANGE_FREE, DESK_ARRANGE_AUTO, DESK_ARRANGES };
 #define DESK_FAR_MARGIN      10         /* the far side keeps at most this   */
 #define DESK_NAME_MIN_W      80         /* a cell is never narrower (names)  */
 #define DESK_LABEL_H         36         /* two lines of the name and room    */
+                                        /* (both at the 13 px label font:    */
+                                        /* they grow with it, K1024)         */
+#define DESK_LABEL_PX        13         /* the names' font at the defaults   */
 #define DESK_SCALE_MIN       100        /* the system scale, per cent        */
 #define DESK_SCALE_MAX       400
 #define DESK_GRID_MAX        512        /* columns or rows at most           */
@@ -120,6 +123,14 @@ const char *desk_icon_start_title(enum desk_icon_start start);
 const char *desk_icon_arrange_name(enum desk_icon_arrange arrange);
 /* The picture's side at 100 %: 32, 48, 64, 96 (medium for out of range). */
 int32_t desk_icon_px(enum desk_icon_size size);
+/* K1024: the pixel size of the icons' names (the Sans font) for an icon
+ * size at a system scale (per cent, pulled into DESK_SCALE_MIN..MAX).
+ * The name grows with the picture and the scale: 13 px for small, medium
+ * and large at 100 % (the look of before), 16 for extra large, and those
+ * times the scale - always one of the Sans sizes the font file holds
+ * (13, 16, 20, 28: gfx/fonts.c sans_sizes; the nearest, the smaller of
+ * two as near), so the desktop draws exactly the size laid out for. */
+int32_t desk_label_px(enum desk_icon_size size, uint32_t scale);
 static inline bool desk_start_right(enum desk_icon_start s)
 {
     return s == DESK_START_TOP_RIGHT || s == DESK_START_BOTTOM_RIGHT;
@@ -145,6 +156,7 @@ struct desk_grid {
     int32_t icon;                       /* the picture's side               */
     int32_t cell_w, cell_h;             /* one icon with its name           */
     int32_t label_top;                  /* the name, below the picture      */
+    int32_t label_px;                   /* its font (desk_label_px, K1024)  */
     int32_t pad_top;                    /* the picture's top in its cell    */
     int32_t margin_x, margin_y;         /* scaled                           */
     int32_t gap_x, gap_y;
@@ -155,7 +167,10 @@ struct desk_grid {
 
 /* The grid for `p` over the area at `scale` per cent (pulled into
  * DESK_SCALE_MIN..MAX). `label_h`: the space under the picture for two
- * lines of the name (the desktop's font; 0 or less: DESK_LABEL_H). */
+ * lines of the name in the font of g->label_px (2 * its line height + 2,
+ * as the desktop and Settings pass it; 0 or less: DESK_LABEL_H grown in
+ * step with the font, label_px / 13). The cell's width (38 px beside
+ * the picture, at least DESK_NAME_MIN_W) grows in that step too. */
 void desk_grid_make(struct desk_grid *g, const struct desk_icon_prefs *p, int32_t area_x,
                     int32_t area_y, int32_t area_w, int32_t area_h, uint32_t scale,
                     int32_t label_h);

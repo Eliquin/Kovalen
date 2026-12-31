@@ -370,6 +370,13 @@ static void part_words(const struct disk_part *p, char *out, size_t size)
 
 /* ------------------------------------------------------ the description -- */
 
+/* The disk the last description was of, and its plug number (abi/disk.h,
+ * THAT VERY DISK; review r3, finding 16): a job is started for that very
+ * disk, so a stick swapped meanwhile under the same name is refused
+ * (-ESTALE), never written. */
+static char looked_disk[DISK_NAME_MAX];
+static uint64_t looked_plug;
+
 /* The disk as the disk manager describes it right now (a fresh look),
  * or NULL with the reason said. free() it. */
 static struct disk_layout *layout_of(const char *disk)
@@ -380,7 +387,14 @@ static struct disk_layout *layout_of(const char *disk)
         return NULL;
     }
     settle();
-    int err = disk_layout(disk, l);
+    long plug = disk_plug(disk);
+    int err = plug < 0 ? (int)plug : disk_layout(disk, l);
+    if (err == 0 && disk_plug(disk) != plug) {
+        command_error(&c, -ESTALE, "%s was unplugged and plugged in while it was looked at; "
+                      "try again", disk);
+        free(l);
+        return NULL;
+    }
     if (err < 0) {
         if (err == -ENODEV || err == -EINVAL)
             command_error(&c, err, "there is no disk '%s' ('disk list' shows them)", disk);
@@ -389,6 +403,8 @@ static struct disk_layout *layout_of(const char *disk)
         free(l);
         return NULL;
     }
+    strlcpy(looked_disk, disk, sizeof looked_disk);
+    looked_plug = (uint64_t)plug;
     return l;
 }
 
@@ -626,7 +642,12 @@ static void start(struct disk_request *r)
         say("(--preview: nothing was changed.)\n");
         return;
     }
-    long id = disk_start(r);
+    /* The disk described (and asked about), or - when none was - the one
+     * that has the name now. */
+    r->disk[sizeof r->disk - 1] = '\0';
+    long plug = strcmp(r->disk, looked_disk) == 0 && looked_plug != 0 ? (long)looked_plug
+                                                                     : disk_plug(r->disk);
+    long id = plug < 0 ? plug : disk_start_on(r, (uint64_t)plug);
     if (id < 0) {
         r->reply[sizeof r->reply - 1] = '\0';
         command_error(&c, (int)id, "%s", r->reply[0] ? r->reply : error_name((int)id));

@@ -9,44 +9,28 @@
 #include "lib/line_edit.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "lib/sha256.h"                 /* secure_zero */
 #include "lib/errno.h"
-#include "proc/terminal.h"
 #include "proc/console_mode.h"
 #include "proc/process.h"
 #include "sched/thread.h"
+#include "drivers/timer.h"
 #include "drivers/screen.h"
 #include "block/block.h"
 #include "fs/ext4.h"
 
-/* The console's shell. Terminal windows' are made by shell_terminal_main
- * (shell.c). */
+/* The console's shell - the only one: a terminal window runs kosh, a
+ * program (proc/terminal.c; audit 13). */
 static struct shell_session console_session = { .cwd = "/" };
 
 struct shell_session *shell_session(void)
 {
-    struct thread *self = thread_current();
-    if (self != NULL && self->shell_session != NULL)
-        return self->shell_session;
     return &console_session;
 }
 
 struct shell_session *shell_console_session(void)
 {
     return &console_session;
-}
-
-bool shell_window_may_act(const char *command)
-{
-    struct terminal *terminal = shell_session()->terminal;
-    if (terminal == NULL)
-        return true;                    /* the console: someone is there */
-    struct process *owner = process_find(terminal_owner(terminal));
-    bool allowed = owner != NULL && process_in_foreground(owner);
-    if (owner != NULL)
-        process_put(owner);
-    if (!allowed)
-        kprintf("%s: not allowed from a window in the background\n", command);
-    return allowed;
 }
 
 const char *shell_cwd(void)
@@ -109,16 +93,9 @@ static void read_line(char *line, size_t capacity, bool command)
     line_edit_start(&editor, line, capacity, &session->history, &io);
     /* Whatever a program left (raw, no echo, Ctrl+C as a byte), the
      * shell reads with the default mode (proc/console_mode.h). */
-    console_mode_reset(console_state_of(session->terminal));
+    console_mode_reset(console_state_of(NULL));
     for (;;) {
-        char c;
-        if (session->terminal == NULL) {
-            c = tty_getc();
-        } else if (terminal_read(session->terminal, &c, 1, false) < 0) {
-            session->ended = true;      /* the window is gone */
-            line[0] = '\0';
-            return;
-        }
+        char c = tty_getc();
         enum line_edit_result result = line_edit_feed(&editor, c);
         if (result == LINE_EDIT_DONE)
             return;
@@ -136,63 +113,65 @@ void shell_read_command(char *line, size_t capacity)
     read_line(line, capacity, true);
 }
 
-bool shell_read_secret(char *line, size_t capacity)
+enum shell_secret shell_read_secret(char *line, size_t capacity)
 {
-    struct shell_session *session = shell_session();
     size_t length = 0;
-    bool ok = true;
-    console_mode_reset(console_state_of(session->terminal));    /* as read_line */
+    bool too_long = false;
+    console_mode_reset(console_state_of(NULL));     /* as read_line */
+    uint64_t mark = shell_break_mark();
     for (;;) {
+        /* Ctrl+C is a press count in the console's usual mode, not a byte
+         * (input/tty.h): looked at every 100 ms while nothing is typed. */
         char c;
-        if (session->terminal == NULL) {
-            c = tty_getc();
-        } else if (terminal_read(session->terminal, &c, 1, false) < 0) {
-            session->ended = true;
-            ok = false;
-            break;
-        }
+        if (tty_read_until(&c, 1, false, timer_deadline_ms(100)) <= 0)
+            c = shell_break_pressed(mark) ? 0x03 : 0;
+        if (c == 0)
+            continue;
         if (c == '\n' || c == '\r')
             break;
+        if (c == 0x03) {                /* Ctrl+C: nothing is taken (audit 13) */
+            secure_zero(line, capacity);
+            kprintf("^C\n");
+            return SHELL_SECRET_CANCELLED;
+        }
         if (c == '\b' || c == 0x7F) {
             if (length > 0)
-                length--;
+                line[--length] = '\0';
             continue;
         }
         if ((unsigned char)c < 0x20)
             continue;                   /* escape sequences, Tab, ... */
         if (length + 1 < capacity)
             line[length++] = c;
+        else
+            too_long = true;
     }
     line[length] = '\0';
     kprintf("\n");
-    return ok;
+    /* Audit 13: a longer one was once cut silently to the first
+     * capacity-1 characters - a password that then "worked" with only its
+     * start typed. Nothing is taken instead, and the person is told. */
+    if (too_long) {
+        secure_zero(line, capacity);
+        kprintf("That is longer than %lu characters; nothing was taken.\n",
+                (unsigned long)(capacity - 1));
+        return SHELL_SECRET_TOO_LONG;
+    }
+    return SHELL_SECRET_TYPED;
 }
 
 uint64_t shell_break_mark(void)
 {
-    struct terminal *t = shell_session()->terminal;
-    return t != NULL ? terminal_interrupts(t) : tty_interrupt_count();
+    return tty_interrupt_count();
 }
 
 bool shell_break_pressed(uint64_t mark)
 {
-    struct terminal *t = shell_session()->terminal;
-    /* A closed window counts as Ctrl+C: nobody is left to wait for. */
-    if (t != NULL && terminal_hung_up(t))
-        return true;
     return shell_break_mark() != mark;
 }
 
 void shell_color(enum shell_color color)
 {
-    if (shell_session()->terminal != NULL) {
-        static const char *const codes[] = {
-            [SHELL_GREEN] = "\x1b[92m", [SHELL_RED] = "\x1b[91m",
-            [SHELL_WHITE] = "\x1b[97m", [SHELL_GRAY] = "\x1b[0m",
-        };
-        kprintf("%s", codes[color]);
-        return;
-    }
     static const uint32_t colors[] = {
         [SHELL_GREEN] = COLOR_GREEN, [SHELL_RED] = COLOR_RED,
         [SHELL_WHITE] = COLOR_WHITE, [SHELL_GRAY] = COLOR_GRAY,
@@ -513,6 +492,29 @@ int shell_write_file(const char *command, const char *typed, const char *text, s
     if (err < 0) {
         kprintf("%s: %s: %s\n", command, typed, error_name(err));
         return err;
+    }
+    /* A whole file is saved safely (audit 13 maturity F20: truncated in
+     * place, a full disk or a power cut lost the old one): a new private
+     * file under a fresh name beside it, synced, the old file's mode and
+     * owner set, then replaced in one step (vfs_save_whole; review r3
+     * finding 9: never a fixed PATH.new, which truncated whatever file of
+     * that name was there and followed a link planted there). A mode or
+     * owner that can't be kept fails the write, the old file untouched
+     * (FAT and exFAT keep none: the place decides). Appends, links and
+     * devices are written in place as before: an append never loses what
+     * was there, a link is written through to its target, and a device
+     * has no "whole file". */
+    struct file_info old;
+    int found = vfs_lstat(path, &old);
+    if (!append && (found == -ENOENT || (found == 0 && old.type == FILE_TYPE_FILE))) {
+        err = vfs_save_whole(path, text, length, found == 0 ? &old : NULL);
+        if (err < 0) {
+            shell_fail(command, "write", path, err);
+            return err;
+        }
+        kprintf("Wrote %lu byte%s%s to %s\n", (uint64_t)length, length == 1 ? "" : "s", what,
+                path);
+        return 0;
     }
     err = vfs_open(path, FILE_WRITE | FILE_CREATE | (append ? FILE_APPEND : FILE_TRUNCATE),
                    &file);

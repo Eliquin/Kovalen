@@ -91,6 +91,8 @@ struct xhci_fake_status {
     uint64_t kept_pages;                /* never reused                   */
     uint32_t port_failed;               /* port 1's failed attaches (3: given
                                            up until a replug)             */
+    bool     port_resting;              /* port 1 flapped too often (K1070) */
+    uint64_t attaches;                  /* attaches tried by port scans   */
 };
 struct xhci *xhci_test_fake_running(volatile uint8_t *regs, size_t size, uint32_t timeout_ms);
 int  xhci_test_fake_device(struct xhci *x, bool keyboard);
@@ -151,6 +153,12 @@ void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out);
  * `no_pointer`, no TRB at all), as a controller may report a TRB Error. */
 int  xhci_test_fake_iso_link(struct xhci *x, uint32_t code, bool no_pointer);
 void xhci_test_fake_unplug(struct xhci *x);
+/* K1070: one scan of the ports, as the controller's thread makes on a
+ * port change; and the flapping port's limits (re-plugs per window, the
+ * still time that ends a rest), shortened for a test. */
+void xhci_test_fake_scan(struct xhci *x);
+void xhci_test_fake_replug_limits(struct xhci *x, uint32_t max, uint32_t window_ms,
+                                  uint32_t quiet_ms);
 /* The camera's device breaks (its control endpoint can't be recovered)
  * and the controller's thread retires it, as recover_endpoint's failure
  * would lead to. */
@@ -164,6 +172,13 @@ void xhci_test_fake_break_camera(struct xhci *x);
 int  xhci_test_fake_storage_command(struct xhci *x, const uint8_t *cdb, uint8_t cdb_length,
                                     bool in, void *data, uint32_t length, uint32_t *actual);
 void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32]);
+/* K1070: one bulk IN transfer of `length` bytes (at most a page) on the
+ * fake disk's bulk IN endpoint, as storage_command's data stage runs it:
+ * its completion code (CC_SUCCESS 1 for a short one too) and bytes moved;
+ * and how many late events naming another transfer's TRB bulk transfers
+ * passed over since boot. */
+uint32_t xhci_test_fake_bulk_in(struct xhci *x, uint32_t length, uint32_t *actual);
+uint64_t xhci_test_stale_bulk_events(void);
 
 /* Where in a DMA run of `room` bytes at physical `phys` a buffer of
  * `want` bytes (at most 64 KiB) starts so that it crosses no 64 KiB

@@ -271,6 +271,13 @@ enum security_event_kind {
     SECURITY_EVENT_CAMERA,              /* the camera switch was turned on,
                                          * or a remembered answer forgotten
                                          * or denied (abi/camera.h)        */
+    SECURITY_EVENT_ADMIN,               /* root changed the system (audit
+                                         * 13): the clock or the time zone,
+                                         * a disk (format, partitions,
+                                         * repair: a disk job), the
+                                         * encrypted homes; at the console
+                                         * su, sudo (the command line),
+                                         * kill of another's program       */
 };
 
 struct security_event {

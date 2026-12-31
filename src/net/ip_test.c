@@ -70,6 +70,21 @@ static uint8_t *fragment(uint16_t id, const uint8_t *data, size_t offset, size_t
     return p;
 }
 
+/* The same from sender `source`. */
+static uint8_t *feed_from(uint32_t source, uint16_t id, const uint8_t *data, size_t offset,
+                          size_t size, bool more, uint64_t now, size_t *whole_length)
+{
+    size_t length = IP_HEADER + size;
+    uint8_t *p = kmalloc(length);
+    if (p == NULL)
+        return NULL;
+    header(p, length, id, offset, more, IP_PROTO_UDP, source, ME);
+    memcpy(p + IP_HEADER, data + offset, size);
+    uint8_t *whole = ip_reassemble(p, length, now, whole_length);
+    kfree(p);
+    return whole;
+}
+
 /* Feed one fragment to the reassembler; the whole datagram if complete. */
 static uint8_t *feed(uint16_t id, const uint8_t *data, size_t offset, size_t size, bool more,
                      uint64_t now, size_t *whole_length)
@@ -265,14 +280,16 @@ KTEST(ip_reassembly_is_bounded_and_times_out)
      * expires slots by the real uptime every 100 ms, so a made-up time
      * like "20 ms" would look minutes old to it (K85). */
     uint64_t base = timer_uptime_ms() - 50;
-    /* More half-done datagrams than slots: the oldest goes, the rest stay. */
+    /* More half-done datagrams than slots, each from a sender of its own:
+     * the oldest goes, the rest stay. */
     for (uint16_t id = 20; id < 20 + IP_REASSEMBLY_SLOTS + 1; id++)
-        KCHECK(feed(id, data, 0, 8, true, base + (id - 20), &length) == NULL);
+        KCHECK(feed_from(PEER + id, id, data, 0, 8, true, base + (id - 20), &length) == NULL);
     KCHECK_EQ(ip_reassembly_pending(), IP_REASSEMBLY_SLOTS);
     /* The oldest (20) was thrown away: its last piece completes nothing... */
-    KCHECK(feed(20, data, 8, 8, false, base + 40, &length) == NULL);
-    /* ...while the newest (24) still completes. */
-    uint8_t *whole = feed(20 + IP_REASSEMBLY_SLOTS, data, 8, 8, false, base + 40, &length);
+    KCHECK(feed_from(PEER + 20, 20, data, 8, 8, false, base + 40, &length) == NULL);
+    /* ...while the newest still completes. */
+    uint8_t *whole = feed_from(PEER + 20 + IP_REASSEMBLY_SLOTS, 20 + IP_REASSEMBLY_SLOTS, data,
+                               8, 8, false, base + 40, &length);
     KCHECK(whole != NULL);
     kfree(whole);
     /* Unfinished ones are forgotten after the timeout, not before. */
@@ -668,4 +685,43 @@ KTEST(ip_reassembles_a_64k_datagram_last_piece_first)
     KCHECK(same);
     KCHECK(header_ok);
     KCHECK_EQ(ip_reassembly_pending(), 0);
+}
+
+/*
+ * K1071 (audit 11, net-correctness): the reassembly slots were shared, so
+ * one sender's stream of first pieces pushed every other sender's
+ * half-built datagrams out (the oldest always gave way). Now a sender
+ * holds at most IP_REASSEMBLY_PER_SOURCE: its next datagram replaces its
+ * own oldest, and another sender's datagram, started before the flood,
+ * still completes.
+ */
+KTEST(ip_reassembly_keeps_other_senders_datagrams_through_ones_flood)
+{
+    fill();
+    ip_reassembly_flush();
+    size_t length;
+    uint64_t base = timer_uptime_ms() - 100;
+    struct ip_stats before, after;
+    ip_get_stats(&before);
+    const uint32_t other = PEER + 50;
+    KCHECK(feed_from(other, 7, data, 0, 8, true, base, &length) == NULL);
+    /* The flood: many more first pieces than slots, all from PEER. */
+    for (uint16_t id = 100; id < 100 + 4 * IP_REASSEMBLY_SLOTS; id++)
+        KCHECK(feed_from(PEER, id, data, 0, 8, true, base + 1 + (id - 100), &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 1 + IP_REASSEMBLY_PER_SOURCE);
+    /* The other sender's datagram is still there and completes... */
+    uint8_t *whole = feed_from(other, 7, data, 8, 8, false, base + 60, &length);
+    KCHECK(whole != NULL);
+    KCHECK_EQ(length, IP_HEADER + 16);
+    kfree(whole);
+    /* ...and so does the flood's newest; its older ones are gone. */
+    uint16_t newest = 100 + 4 * IP_REASSEMBLY_SLOTS - 1;
+    whole = feed_from(PEER, newest, data, 8, 8, false, base + 60, &length);
+    KCHECK(whole != NULL);
+    kfree(whole);
+    KCHECK(feed_from(PEER, 100, data, 8, 8, false, base + 60, &length) == NULL);
+    ip_get_stats(&after);
+    KCHECK(after.reassembly_source_limited - before.reassembly_source_limited >=
+           4 * IP_REASSEMBLY_SLOTS - IP_REASSEMBLY_PER_SOURCE);
+    ip_reassembly_flush();
 }

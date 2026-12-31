@@ -38,7 +38,8 @@ static uint64_t free_pages(void)
     return s.free_pages;
 }
 
-#define FAKE_SIZE 0x6000                /* past the last register we touch */
+#define FAKE_SIZE 0x6000
+#define REG_TEST_INTRMASK 0x3C          /* rtl8168.c's REG_INTRMASK */                /* past the last register we touch */
 
 KTEST(nic_drivers_give_up_on_cards_that_dont_answer)
 {
@@ -223,6 +224,30 @@ KTEST(rtl8168_restart_gives_up_a_chip_stuck_in_reset)
     kfree(regs);
 }
 
+/* K1070: a probe that fails after the rings were made (too many
+ * adapters, for one) frees them only once the chip's DMA has stopped -
+ * the chip reset and out of it again - and keeps them if it never comes
+ * out. Before K1070 they were freed right after "receive and send off",
+ * which a chip finishes in its own time. */
+KTEST(rtl8168_frees_its_rings_only_once_the_chip_stopped)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    KCHECK(regs != NULL);
+    if (regs == NULL)
+        return;
+    uint64_t pages = free_pages();
+    for (int resets = 0; resets < 2; resets++) {
+        memset(regs, 0x00, FAKE_SIZE);
+        regs[REG_TEST_INTRMASK] = 0xFF;             /* interrupts on, as a running chip's */
+        const char *problem = rtl8168_test_cleanup(regs, resets != 0);
+        if (problem != NULL)
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s (chip %s)", problem,
+                       resets ? "resets" : "stuck in its reset");
+    }
+    KCHECK(free_pages() + 2 >= pages);              /* the test gave back what was kept */
+    kfree(regs);
+}
+
 static struct netdev *the_e1000(void)
 {
     for (size_t i = 0; i < netdev_count(); i++)
@@ -404,4 +429,82 @@ KTEST(netdev_names_follow_the_pci_address_not_the_start_order)
             eth0 = true;
     }
     KCHECK(eth0);
+}
+
+/* ------------------------------------------ a send that waits (K1070) -- */
+
+/* A card whose send ring stays full (-EAGAIN) until `full_for` answers
+ * have been given; 0 for ever. */
+static volatile uint64_t full_answers, full_for;
+
+static int full_transmit(struct netdev *dev, const void *frame, size_t length)
+{
+    (void)dev; (void)frame; (void)length;
+    if (full_for == 0 || full_answers < full_for) {
+        full_answers++;
+        return -EAGAIN;
+    }
+    return 0;
+}
+
+struct waiting_send {
+    struct netdev *dev;
+    volatile int result;
+    volatile bool done;
+    uint64_t busy;
+};
+
+static int waiting_send_main(void *argument)
+{
+    struct waiting_send *w = argument;
+    static uint8_t frame[64];
+    w->result = netdev_transmit_waiting(w->dev, frame, sizeof frame, 300, &w->busy);
+    __atomic_store_n(&w->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/*
+ * K1070: the network benchmark's send waited for room in the ring with no
+ * limit - a card that hung or was given up while the benchmark ran held
+ * it (and `make bench`) for ever. netdev_transmit_waiting gives up after
+ * its time limit with -ETIMEDOUT, and sends once room comes. The send
+ * runs in a thread watched for 3 s, so a wait without a limit fails the
+ * check instead of hanging the run.
+ */
+KTEST(netdev_send_waiting_for_room_gives_up_at_its_limit)
+{
+    static const struct netdev_ops ops = { full_transmit, fake_poll };
+    static struct netdev dev;
+    memset(&dev, 0, sizeof dev);
+    dev.ops = &ops;
+    strlcpy(dev.ifname, "full0", sizeof dev.ifname);
+
+    /* Full for ever: -ETIMEDOUT after about 300 ms. */
+    full_answers = 0;
+    full_for = 0;
+    static struct waiting_send w;
+    memset(&w, 0, sizeof w);
+    w.dev = &dev;
+    uint64_t start = timer_uptime_ms();
+    struct thread *t = thread_create("waiting send", waiting_send_main, &w);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE) && timer_uptime_ms() - start < 3000)
+        thread_sleep_ms(10);
+    bool ended = __atomic_load_n(&w.done, __ATOMIC_ACQUIRE);
+    full_for = 1;                       /* (a wait without a limit ends now) */
+    thread_join(t);
+    KCHECK(ended);
+    KCHECK_EQ(w.result, -ETIMEDOUT);
+    KCHECK(w.busy > 0);
+    KCHECK(timer_uptime_ms() - start >= 290);
+
+    /* Room after 5000 answers: sent. */
+    full_answers = 0;
+    full_for = 5000;
+    static uint8_t frame[64];
+    uint64_t busy = 0;
+    KCHECK_EQ(netdev_transmit_waiting(&dev, frame, sizeof frame, 2000, &busy), 0);
+    KCHECK_EQ(busy, 5000u);
 }

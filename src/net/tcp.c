@@ -204,7 +204,7 @@ static bool parse(struct segment *seg, uint32_t source, uint32_t destination,
     if (header < TCP_HEADER || header > length)
         return false;
     if (inet_checksum(source, destination, IP_PROTO_TCP, t, length) != 0) {
-        __atomic_fetch_add(&tcp_stats.bad_checksum, 1, __ATOMIC_RELAXED);    /* (no lock) */
+        tcp_stats.bad_checksum++;    /* (no lock) */
         return false;
     }
     seg->source = source;
@@ -358,6 +358,51 @@ void tcp_abort(struct sock *s, int error)
     if (reset || s->tcp.state == SOCKET_STATE_SYN_SENT)
         fwguard_tcp_ended(s->local_address, s->local_port, s->remote_address, s->remote_port);
     tcp_enter_closed(s, error);
+}
+
+/* K1071: the connections of an address that went (ip.c, ADDRESSES THAT
+ * WENT). Ended without a reset: the address is not ours any more, and a
+ * segment from it would speak for whoever holds it next (the network
+ * may give it to another machine at once). The peer finds out as for any
+ * machine that left the network: its own retransmissions run out, or
+ * the address's next holder answers with a reset. Listeners stay - one
+ * bound to the address just hears nothing until it comes back, as with
+ * the network switched off (netaccess.c) - and so does TIME_WAIT, which
+ * has no program waiting and ends by itself. */
+size_t tcp_address_gone(uint32_t address, int error)
+{
+    /* Back already (a link that blinked, the same lease again): its
+     * connections live on. Looked at under net_lock, which every address
+     * change holds: a change made of several steps in one hold (released
+     * and set again) is seen whole. (It is let go before inet_lock is
+     * taken: the two are never held together here.) */
+    if (address != 0) {
+        uint64_t net_flags = spin_lock_irqsave(&net_lock);
+        bool back = ip_is_local(address);
+        spin_unlock_irqrestore(&net_lock, net_flags);
+        if (back)
+            return 0;
+    }
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each_safe(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        uint32_t state = s->tcp.state;
+        if (s->type != SOCKET_STREAM || state == SOCKET_STATE_CLOSED ||
+            state == SOCKET_STATE_LISTEN || state == SOCKET_STATE_TIME_WAIT ||
+            s->local_address == 0)
+            continue;
+        if (address != 0 ? s->local_address != address
+                         : ip_address_still_usable(s->local_address))
+            continue;
+        kobject_get(&s->object);
+        tcp_stats.address_gone++;
+        tcp_enter_closed(s, error);
+        kobject_put(&s->object);
+        n++;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return n;
 }
 
 void tcp_shutdown_write(struct sock *s)
@@ -594,6 +639,12 @@ static bool cookie_ack(struct sock *l, const struct segment *seg)
         return false;
     }
     tcp_stats.cookies_accepted++;
+    /* (A cookie answers a SYN that was admitted; the grants may have
+     * changed since - and a cookie is only a hash. K1071.) */
+    if (!sock_listener_admits(l, seg->adapter, seg->source, seg->source_port)) {
+        tcp_stats.agent_syn_refused++;
+        return true;                            /* dropped, no reset */
+    }
     uint32_t half, proven;
     count_from(l, seg->source, &half, &proven);
     if (lc->ready_count >= lc->backlog || proven >= TCP_PER_REMOTE_MAX) {
@@ -680,6 +731,14 @@ static void listen_input(struct sock *l, const struct segment *seg, const uint32
     }
     if (!(seg->flags & TCP_SYN))
         return;
+    /* An agent's listener: a peer its grants don't cover gets no answer
+     * at all, as if a firewall had dropped its SYN (K1071). A SYN that
+     * ended TIME_WAIT (isn_floor) was judged by tcp_input before that. */
+    if (isn_floor == NULL &&
+        !sock_listener_admits(l, seg->adapter, seg->source, seg->source_port)) {
+        tcp_stats.agent_syn_refused++;
+        return;
+    }
     if (lc->ready_count >= lc->backlog) {
         tcp_stats.syn_dropped++;                /* nobody accepts: no room */
         return;
@@ -1401,9 +1460,9 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
                size_t length)
 {
     struct segment seg;
-    __atomic_fetch_add(&tcp_stats.segments_in, 1, __ATOMIC_RELAXED);   /* (no lock yet) */
+    tcp_stats.segments_in++;   /* (no lock yet) */
     if (!parse(&seg, source, destination, tcp, length)) {
-        __atomic_fetch_add(&tcp_stats.dropped, 1, __ATOMIC_RELAXED);
+        tcp_stats.dropped++;
         return;
     }
     if (adapter >= NET_ADAPTERS_MAX)
@@ -1481,8 +1540,19 @@ void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const ui
                          seg.destination_port);
         return;
     }
-    /* K1060: the firewall and the guard passed the SYN for the listener -
-     * now TIME_WAIT ends, and the listener takes it. */
+    /* An agent's listener (K1071): a peer its grants don't cover gets no
+     * answer - and its SYN ends no TIME_WAIT either (fresh review r2 of
+     * K1060: the check ran in listen_input, after TIME_WAIT had ended, so
+     * a newer SYN from a peer no longer granted - or spoofed - ended the
+     * old connection's TIME_WAIT and then got nothing). Judged once, here;
+     * listen_input skips it for a reopening SYN. */
+    if (reopened && !sock_listener_admits(s, seg.adapter, source, seg.source_port)) {
+        tcp_stats.agent_syn_refused++;
+        spin_unlock_irqrestore(&inet_lock, flags);
+        return;
+    }
+    /* K1060: the firewall, the guard and the listener's agent passed the
+     * SYN - now TIME_WAIT ends, and the listener takes it. */
     if (ending_sock != NULL) {
         kobject_get(&ending_sock->object);
         tcp_enter_closed(ending_sock, 0);
@@ -1536,14 +1606,38 @@ void tcp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
     }
     struct tcp_conn *c = &s->tcp;
     kobject_get(&s->object);
-    if (error == -EMSGSIZE && mtu >= 68 + IP_HEADER) {
-        /* Path MTU discovery: a router can't pass segments this big. */
+    if (error == -EMSGSIZE) {
+        /* PATH MTU (RFC 1191; K1071). A router can't pass segments this
+         * big. Never below TCP_PMTU_MIN, whatever the message says: RFC
+         * 791's 68 bytes would let one forged ICMP (it only has to quote
+         * a sequence number in flight) cut a connection to segments of a
+         * few dozen bytes - each with 40 of headers and an ACK - for as
+         * long as it lasts. Linux holds the same floor (ip_rt_min_pmtu,
+         * 552). Below it, or 0 (a router older than RFC 1191), the
+         * connection sends floor-sized segments without "don't fragment"
+         * (as Linux does when it clamps): a link that really is smaller
+         * fragments them instead of losing every one. */
+        bool floored = mtu < TCP_PMTU_MIN;
+        if (floored)
+            mtu = TCP_PMTU_MIN;
         uint32_t mss = mtu - IP_HEADER - TCP_HEADER;
         /* (K401: the timestamps' 12 bytes come out of the data.) */
         uint32_t data = c->ts_ok ? mss - TCP_TS_OPTION : mss;
-        if (data < c->mss && mss >= 88) {
-            c->mss = (uint16_t)data;
-            c->path_mss = (uint16_t)mss;
+        bool lower = data < c->mss;
+        if (lower || (floored && !c->pmtu_may_fragment)) {
+            if (lower) {
+                c->mss = (uint16_t)data;
+                c->path_mss = (uint16_t)min32(mss, c->path_mss);
+            }
+            if (floored) {
+                c->pmtu_may_fragment = true;
+                tcp_stats.pmtu_floored++;
+            }
+            /* The time since the last lowering decides when the route's
+             * own size is tried again (tcp_out.c, pmtu_raise). */
+            c->pmtu_lowered = true;
+            c->pmtu_lowered_at = tcp_now();
+            tcp_stats.pmtu_lowered++;
             c->snd_nxt = c->snd_una;
             tcp_output(s);
         }

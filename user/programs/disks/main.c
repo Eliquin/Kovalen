@@ -127,10 +127,17 @@ static void load_layout(void)
     app.have_layout = false;
     app.item_count = 0;
     app.map_count = 0;
+    app.layout_plug = 0;
     if (app.disk < 0)
         return;
-    if (disk_layout(app.disk_name, &app.layout) < 0)
+    /* The plug number before and after (review r3, finding 16): the same
+     * twice, so the layout is that very disk's; a stick swapped while it
+     * was read is read again at the next change (the status serial). */
+    long plug = disk_plug(app.disk_name);
+    if (plug <= 0 || disk_layout(app.disk_name, &app.layout) < 0 ||
+        disk_plug(app.disk_name) != plug)
         return;
+    app.layout_plug = (uint64_t)plug;
     app.have_layout = true;
     app.item_count = layout_items(&app.layout, false, app.items, ITEM_MAX);
     app.map_count = layout_items(&app.layout, true, app.map, ITEM_MAX);
@@ -194,7 +201,12 @@ static void choose_disk(int index)
 
 static void start_job(struct disk_request *req)
 {
-    long id = disk_start(req);
+    /* That very disk (review r3, finding 16): the one the person saw and
+     * chose; another stick under its name now is refused (-ESTALE). */
+    req->disk[sizeof req->disk - 1] = '\0';
+    long plug = app.have_layout && strcmp(req->disk, app.disk_name) == 0
+              ? (long)app.layout_plug : disk_plug(req->disk);
+    long id = plug <= 0 ? (plug < 0 ? plug : -ENODEV) : disk_start_on(req, (uint64_t)plug);
     if (id < 0) {
         message(true, "%s", req->reply[0] ? req->reply : error_name((int)-id));
         return;

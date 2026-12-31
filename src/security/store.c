@@ -924,6 +924,20 @@ void security_store_test_fail_end_reads(const char *name, uint32_t count)
     spin_unlock_irqrestore(&fault_lock, flags);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool security_store_test_fail_reads_disarm(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fault_lock);
+    bool was = fault_count > 0 || end_fault_count > 0;
+    fault_count = 0;
+    end_fault_count = 0;
+    fault_name[0] = '\0';
+    end_fault_name[0] = '\0';
+    spin_unlock_irqrestore(&fault_lock, flags);
+    return was;
+}
+
 static int injected_end_fault(const char *path)
 {
     uint64_t flags = spin_lock_irqsave(&fault_lock);

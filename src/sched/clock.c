@@ -47,6 +47,7 @@
 #include "mm/kheap.h"
 #include "proc/cred.h"
 #include "sync/mutex.h"
+#include "security/security.h"
 
 static struct spinlock realtime_lock = SPINLOCK_INIT("realtime");
 static bool realtime_anchored;          /* under realtime_lock */
@@ -319,6 +320,48 @@ void clock_get_zone(struct clock_zone *out)
     mutex_unlock(&zone_lock);
 }
 
+/*
+ * A change of the clock or the zone in the security log (audit 13: it was
+ * only in the kernel log, which rotates and isn't what Settings > Security
+ * shows). Who: the calling thread's account, and its program (none for
+ * the console, a kernel thread: pid 0, subject "console").
+ */
+static void log_clock_change(const char *what)
+{
+    struct cred me = cred_current();
+    struct process *p = process_current();
+    security_event(SECURITY_EVENT_ADMIN, me.uid, p != NULL ? process_pid(p) : 0,
+                   p != NULL ? p->name : "console", "%s", what);
+}
+
+int clock_set_time(int64_t when)
+{
+    /* The time it said before (review r3, finding 14): the event is
+     * stamped with the NEW clock, like every later one, so a clock set
+     * back makes the record look older; the old time in its words keeps
+     * both ends of the jump. */
+    int64_t before = 0;
+    bool known = time_now(&before);
+    int err = rtc_set(when);
+    struct process *p = process_current();
+    if (err == 0) {
+        klog_info("Clock: set by root (%s %ld)", p != NULL ? "process" : "the console",
+                  p != NULL ? (long)process_pid(p) : 0L);
+        struct date_time dt;
+        time_from_unix(when, &dt);
+        char text[TIME_STRING_SIZE], was[TIME_STRING_SIZE] = "unknown";
+        char detail[2 * TIME_STRING_SIZE + 40];
+        time_format(&dt, text);
+        if (known) {
+            time_from_unix(before, &dt);
+            time_format(&dt, was);
+        }
+        ksnprintf(detail, sizeof detail, "the clock set to %s (it said %s)", text, was);
+        log_clock_change(detail);
+    }
+    return err;
+}
+
 int clock_set_zone(const struct clock_zone *in)
 {
     struct clock_zone z = *in;
@@ -356,9 +399,12 @@ int clock_set_zone(const struct clock_zone *in)
     if (err == 0) {
         zone = z;
         zone_loaded = true;
-        klog_info("Clock: time zone UTC%c%02d:%02d (%s)", z.offset_minutes < 0 ? '-' : '+',
-                  (z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes) / 60,
-                  (z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes) % 60, z.name);
+        int32_t m = z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes;
+        char detail[CLOCK_ZONE_NAME_MAX + 48];
+        ksnprintf(detail, sizeof detail, "the time zone set to UTC%c%02d:%02d (%s)",
+                  z.offset_minutes < 0 ? '-' : '+', (int)(m / 60), (int)(m % 60), z.name);
+        klog_info("Clock: %s", detail);
+        log_clock_change(detail);
     } else {
         klog_warn("Clock: time zone not changed (error %d)", err);
     }
@@ -422,10 +468,7 @@ int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
             return -EPERM;
         if (me.agent != 0)
             return -EACCES;             /* K860: the clock is the person's (as the diagnostics) */
-        int err = rtc_set((int64_t)b);
-        if (err == 0)
-            klog_info("Clock: set by root (process %ld)", (long)process_pid(process_current()));
-        return err;
+        return clock_set_time((int64_t)b);
     }
     case CLOCK_OP_ZONE: {
         if (b != 0 || c != 0 || d != 0)

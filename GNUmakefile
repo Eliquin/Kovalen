@@ -146,6 +146,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
                     build/user/lib/blake2b.o build/user/lib/program_note.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
+                    build/user/lib/safe_name.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
@@ -391,13 +392,36 @@ build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHE
 	@ld $(LDFLAGS) $(OBJECTS) -o $@
 
 # The RELEASE kernel (src/boot/boot_policy.h): the same objects, except
-# that boot_policy_built.c is compiled with KOVALEN_RELEASE=1 - critical
-# boot files that fail their check then stop the boot at the rescue
-# console. Only `make release` builds it.
+#   - boot_policy_built.c is compiled with KOVALEN_RELEASE=1 - critical
+#     boot files that fail their check then stop the boot at the rescue
+#     console;
+#   - no test code (audit 13, security finding 11): the kernel tests
+#     (*_test.c), the benchmarks (*_bench.c) and the test harness (src/test:
+#     the runner, the power-cut disk that writes around the write gates,
+#     the app installer for tests) are left out of the link, and
+#     src/boot/release_without_tests.c stands in for the runner's few entry
+#     points the rest of the kernel calls (never running: the release
+#     kernel refuses `selftest`);
+#   - the files in RELEASE_VARIANT_SOURCES are compiled again with
+#     KOVALEN_RELEASE=1: the kernel shell without `crash` (a panic on
+#     purpose) and without `battery simulate` (the test SSDT's battery).
+# Only `make release` builds it.
 RELEASE_POLICY_OBJECT := build/obj-release/boot/boot_policy_built.o
-# In the same place in the link, so the two kernels differ only in that
-# object's data: the policy and the list's hash.
-RELEASE_OBJECTS := $(patsubst build/obj/boot/boot_policy_built.o,$(RELEASE_POLICY_OBJECT),$(OBJECTS))
+RELEASE_VARIANT_SOURCES := src/shell/shell.c src/shell/battery_cmds.c \
+                           src/boot/release_without_tests.c
+RELEASE_TEST_OBJECTS := $(filter build/obj/test/% %_test.o %_bench.o,$(OBJECTS))
+RELEASE_VARIANT_OBJECTS := build/obj/boot/boot_policy_built.o \
+                           $(patsubst src/%.c,build/obj/%.o,$(RELEASE_VARIANT_SOURCES))
+# In the same places in the link as the development kernel's objects.
+RELEASE_OBJECTS := $(foreach o,$(filter-out $(RELEASE_TEST_OBJECTS),$(OBJECTS)),\
+                     $(if $(filter $(o),$(RELEASE_VARIANT_OBJECTS)),\
+                          $(patsubst build/obj/%,build/obj-release/%,$(o)),$(o)))
+RELEASE_OBJECT_LIST := $(call object_list,build/lists/release-kernel,$(RELEASE_OBJECTS))
+
+build/obj-release/%.o: src/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (release)"
+	@gcc $(CFLAGS) -DKOVALEN_RELEASE=1 -c $< -o $@
 
 # It also carries the hash of its list of hashes, without the kernel's own
 # line (build/release/files.b2, below): a list rewritten on the stick is
@@ -412,15 +436,49 @@ $(RELEASE_POLICY_OBJECT): src/boot/boot_policy_built.c src/boot/boot_policy.h GN
 
 # Checked, not assumed: the release kernel must hold the release object's
 # list hash (if the patsubst above ever stopped matching, it wouldn't).
-build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED) \
-                          $(APP_INTERFACE_RELEASE)
+# And it must hold no test code: no kernel test in its list, no symbol of
+# the harness or of a test file (tools/check_release_kernel.sh).
+build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(RELEASE_OBJECT_LIST) $(APP_INTERFACE_CHECKED) \
+                          $(APP_INTERFACE_RELEASE) tools/check_release_kernel.sh
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@ (release)"
 	@ld $(LDFLAGS) $(RELEASE_OBJECTS) -o $@.new
 	@grep -qF "$$(b2sum < build/release/files.b2 | cut -d' ' -f1)" $@.new || \
 	    { echo "error: $@ is not a release kernel (no release policy object)"; \
 	      rm -f $@.new; exit 1; }
+	@sh tools/check_release_kernel.sh $@.new || { rm -f $@.new; exit 1; }
 	@mv -f $@.new $@
+
+# The TEST kernel for the end-to-end battery scripts (tests/battery-test.sh,
+# classic-shots.sh, sysmon-shots.sh): the same objects, except that
+# drivers/acpi/ec_sim_serial.c is compiled with KOVALEN_TEST_SIM=1 - a
+# thread reading `battery simulate ...` lines from COM2, since Terminals
+# run kosh and the kernel console is behind the desktop. Every other
+# kernel compiles that file empty. Only build/kovalen-sim.iso carries this
+# kernel, and it is never signed (signs_iso).
+SIM_HOOK_OBJECT := build/obj-sim/drivers/acpi/ec_sim_serial.o
+SIM_OBJECTS := $(patsubst build/obj/drivers/acpi/ec_sim_serial.o,$(SIM_HOOK_OBJECT),$(OBJECTS))
+$(SIM_HOOK_OBJECT): src/drivers/acpi/ec_sim_serial.c src/drivers/acpi/ec_sim_serial.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (test kernel)"
+	@gcc $(CFLAGS) -DKOVALEN_TEST_SIM=1 -c $< -o $@
+build/sim/kernel.elf: $(SIM_OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED)
+	@mkdir -p $(dir $@)
+	@echo "  LD   $@ (test kernel)"
+	@ld $(LDFLAGS) $(SIM_OBJECTS) -o $@.new
+	@grep -qF "Test serial input: listening on COM2" $@.new || \
+	    { echo "error: $@ has no test serial input (the patsubst did not match)"; \
+	      rm -f $@.new; exit 1; }
+	@mv -f $@.new $@
+
+# Checked, not assumed: the hook is in the test kernel and in no other.
+check-sim-hook: build/sim/kernel.elf build/kernel.elf $(if $(wildcard build/release/kernel.elf),build/release/kernel.elf)
+	@grep -qF "Test serial input" build/sim/kernel.elf
+	@for k in build/kernel.elf $(wildcard build/release/kernel.elf); do \
+	    if grep -qF "Test serial input" $$k; then \
+	        echo "error: $$k carries the test serial input"; exit 1; fi; done
+	@echo "  CHECK the test serial input is only in build/sim/kernel.elf"
+.PHONY: check-sim-hook
 
 # --- step 4: user programs -------------------------------------------------
 build/user/lib/%.o: user/lib/%.c GNUmakefile
@@ -622,6 +680,11 @@ $(SHIP_RELEASE_KERNEL): build/release/kernel.elf
 	@mkdir -p $(dir $@)
 	@strip --strip-debug -o $@ $<
 
+SHIP_SIM_KERNEL := build/ship-sim/kernel.elf
+$(SHIP_SIM_KERNEL): build/sim/kernel.elf
+	@mkdir -p $(dir $@)
+	@strip --strip-debug -o $@ $<
+
 build/ship/bin/%: build/user/bin/%
 	@mkdir -p $(dir $@)
 	@strip --strip-debug -o $@ $<
@@ -691,6 +754,9 @@ build/release/files.b2: $(HASHED_FILES)
 build/release/hashes.b2: $(SHIP_RELEASE_KERNEL) build/release/files.b2
 	$(call make_hashes,$(SHIP_RELEASE_KERNEL),build/release/files.b2)
 
+build/sim/hashes.b2: $(SHIP_SIM_KERNEL) build/files.b2
+	$(call make_hashes,$(SHIP_SIM_KERNEL),build/files.b2)
+
 # Which firmware files there are: rewritten only when the list changes, so
 # deleting firmware/ also rebuilds the ISOs (without it).
 build/firmware.list: FORCE
@@ -701,6 +767,10 @@ FORCE:
 
 build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS))
+
+# The battery scripts' stick: the same menu, with the test kernel's hash.
+build/sim/limine.conf: limine.conf GNUmakefile build/sim/hashes.b2 tools/secureboot/add_hashes.sh
+	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS),build/sim/hashes.b2)
 
 build/limine-test.conf: tests/limine-test.conf GNUmakefile build/test/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,tests/limine-test.conf,$@,$(TEST_IMAGE_PROGRAMS),build/test/hashes.b2)
@@ -774,7 +844,7 @@ build/signing.list: FORCE
 # there adds the C# test programs (build/limine-csharp.conf; its list of
 # hashes is the fifth argument, CSHARP_ISO_INPUTS).
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
-signs_iso = $(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes)
+signs_iso = $(if $(filter build/kovalen-sim.iso,$(2)),,$(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes))
 
 define make_iso
 	@echo "  ISO  $(2)"
@@ -827,6 +897,12 @@ CSHARP_ISO_INPUTS := $(ISO_INPUTS) build/csharp-test/hashes.b2 $(SHIP_RUST_PROGR
 
 kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
+
+# The development stick with the test kernel (build/sim/kernel.elf, above):
+# for the end-to-end battery scripts only. Never signed.
+build/kovalen-sim.iso: build/sim/limine.conf $(SHIP_SIM_KERNEL) build/sim/hashes.b2 $(ISO_INPUTS) \
+                       | $(LIMINE_DIR) check-sim-hook
+	$(call make_iso,build/sim/limine.conf,$@,,$(SHIP_SIM_KERNEL),build/sim/hashes.b2)
 
 # `make release`: the same stick with the release kernel and its own list
 # of hashes (src/boot/boot_policy.h, docs/SECURE_BOOT.md "The boot
@@ -996,8 +1072,8 @@ test: test-scrollback
 # K step B's end-to-end check (tests/battery-test.sh): with the KTEST SSDT
 # the battery is run down from a Terminal (`battery simulate`): the tray
 # icon, the warnings, and at 2 % a clean shutdown by the kernel itself.
-test-battery: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-scrollback)
-	tests/battery-test.sh
+test-battery: build/kovalen-sim.iso | $(if $(filter test,$(MAKECMDGOALS)),test-scrollback)
+	ISO=build/kovalen-sim.iso tests/battery-test.sh
 test: test-battery
 .PHONY: test-battery
 .PHONY: test-hw-faults
@@ -1072,7 +1148,7 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
                     src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c \
-                    user/lib/json_text.c
+                    src/lib/safe_name.c user/lib/json_text.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@
@@ -1951,6 +2027,15 @@ build/kovalen-ktest.iso: build/limine-ktest.conf \
 	$(call make_iso,build/limine-ktest.conf,$@,test,,$(if $(KTEST_CSHARP),build/csharp-test/hashes.b2),$(if $(KTEST_CSHARP),csharp,rust))
 test-one: build/kovalen-ktest.iso
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-ktest.iso
+
+# The test runner's own checks that need runs of their own
+# (tests/ktest-harness-test.sh; audit 13): a choice that matches no test
+# and a bad number option are refused, and a test that never ends is
+# named by the watchdog, with where it waits, and fails the run.
+test-harness: | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu)
+	tests/ktest-harness-test.sh
+test: test-harness
+.PHONY: test-harness
 
 # The normal image with the random generator not counting the CPU or the
 # boot's timing jitter, so it starts NOT READY: tests/randomness-shots.sh

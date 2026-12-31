@@ -473,6 +473,11 @@ struct process {
      * console (the screen's, or `terminal`'s). Set before it runs, never
      * changed. */
     bool               background;
+    /* The shell of its terminal window (process_spawn_terminal_shell):
+     * its end hangs the terminal up, and the kernel collects it - its
+     * parent, the window's program, is never asked to. Set at spawn,
+     * never changed. */
+    bool               terminal_shell;
     /* Signals (proc/signal.h): actions, what is pending for the whole
      * process, a polite stop in progress. Under signals.lock. */
     struct process_signals signals;
@@ -659,12 +664,36 @@ int  process_spawn_grouped(const char *program, const char *const *argv, size_t 
 /* For tests (K990): a one-shot hook a new agent program's start calls
  * after its standard handles were taken and before they are installed. */
 void process_test_std_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool process_test_std_hook_disarm(void);
 #define AGENT_INHERIT 0u
 int  process_spawn_agent(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          const struct cred *cred, const struct spawn_std *std,
                          const struct spawn_env *env, struct rgroup *group, uint32_t agent,
                          struct process **out);
+/*
+ * The shell of a terminal window (proc/terminal.c, SYS_TERMINAL_OPEN;
+ * audit 13): `program` started as every program a process starts -
+ * `parent` (the window's program) is its parent, so every rule a parent
+ * hands on applies to it and to all it starts (the root dialog's
+ * root_task, the app's network refusal, the resource group, the memory
+ * band, the input family, the agent) - running as `cred`, in `cwd`, with
+ * `terminal` as its console instead of the parent's and no standard
+ * handle of the parent's. It is the terminal's foreground before its
+ * first instruction; its end hangs the terminal up, and the programs
+ * left in it get SIGHUP (terminal_shell_ended). The kernel collects it
+ * when it ends (struct process, terminal_shell). *out: a reference of
+ * the caller's (process_put it), not the creator's.
+ */
+struct terminal;
+int  process_spawn_terminal_shell(const char *program, struct process *parent,
+                                  const struct cred *cred, const char *cwd,
+                                  struct terminal *terminal, struct process **out);
+/* SIGHUP, as the kernel, to every live program whose console is
+ * `terminal`, except `except` (its shell, ending): the terminal was hung
+ * up under them. The number signalled. */
+size_t process_terminal_hang_up(struct terminal *terminal, int64_t except);
 /* Up to `max` running programs of agent `agent` with a pid above `after`,
  * in pid order, each with a reference (process_put): for walking all of
  * them in pieces without the process lock. */
@@ -945,6 +974,13 @@ struct process *process_init_get(void);
 /* May nobody end or signal `p` (process 1, the protected security
  * service)? The one question every "stop it" path asks. */
 bool process_unstoppable(const struct process *p);
+/* The shutdown (shell/power.h, its PROGRAMS phase): from here on no
+ * program starts - every spawn, the kernel's own too, is refused with
+ * -EBUSY - so the programs it stops are all there are (audit 13).
+ * false opens the door again (the tests only: a real shutdown ends in
+ * the power going). */
+void process_spawns_close(bool closed);
+bool process_spawns_closed(void);
 /* Is `p` a service (struct process: service)? */
 bool process_is_service(const struct process *p);
 
@@ -981,6 +1017,8 @@ size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64
  * next SPAWN_INIT may start another). NULL restores the panic.
  */
 void process_init_test_hook(void (*hook)(int exit_code));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool process_init_test_hook_disarm(void);
 /* For the kernel tests only: forget process 1 (it becomes an ordinary
  * process the test can end). */
 void process_init_test_forget(void);

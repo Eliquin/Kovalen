@@ -86,7 +86,6 @@ typedef int (*thread_entry_t)(void *argument);
 
 struct process;
 struct terminal;
-struct shell_session;
 
 struct thread {
     /* Where the thread's stack pointer was when it was switched out.
@@ -175,12 +174,12 @@ struct thread {
     volatile bool      signal_pending;
     struct thread_signals signals;      /* masks and pending signals          */
     /* A kernel thread's terminal (proc/terminal.h): where its console
-     * output goes and its input comes from; NULL = the real console. A
-     * program's threads use their process's instead. The thread holds a
-     * reference while this is set. */
+     * output goes, and the console of the programs it starts; NULL = the
+     * real console. Only the kernel tests set it, for a moment, to start
+     * a program in a test terminal they hold (no terminal window's shell
+     * is a kernel thread: audit 13). A program's threads use their
+     * process's instead. */
     struct terminal   *terminal;
-    /* The shell session this thread runs (shell/common.h), or NULL. */
-    struct shell_session *shell_session;
     /* block/block.c: > 0 while this thread is inside the driver of a
      * STACKED disk (an encrypted volume) called by the block cache - the
      * driver's own reads and writes of the disk under it come back into

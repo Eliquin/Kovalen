@@ -620,6 +620,19 @@ static void test_about_name(void)
     struct system_prefs p;
     app_system_prefs(&p);
     CHECK_STR(p.name, "");
+    /* The kernel's name, build and machine come from SYS_HWINFO, as
+     * `info` prints them - no hidden shell scraped (audit 13: a Settings
+     * run as administrator may start no shell, and the kernel shell's
+     * `info` this once parsed is not a terminal's any more). */
+    static struct hwinfo_system sys;
+    static struct hwinfo_cpu cpu;
+    CHECK(hwinfo(HWINFO_SYSTEM, &sys, sizeof sys, 0) >= 0);
+    CHECK(hwinfo(HWINFO_CPU, &cpu, sizeof cpu, 0) >= 0);
+    char version[48], built[48], machine[48];
+    about_kernel_facts(version, built, machine, sizeof version);
+    CHECK(version[0] != '\0' && strncmp(version, sys.kernel_name, sizeof version - 1) == 0);
+    CHECK(built[0] != '\0' && strncmp(built, sys.build_date, strlen(sys.build_date)) == 0);
+    CHECK_STR(machine, cpu.hypervisor[0] ? cpu.hypervisor : "real hardware");
 }
 
 /* The Wi-Fi page's arithmetic: bars, names, the passphrase rule the kernel
@@ -903,38 +916,6 @@ static void test_shell_text(void)
     t = "root@kovalen:/# true\nroot@kovalen:/# ";
     transcript_answer(t, strlen(t), answer, sizeof answer);
     CHECK_STR(answer, "");
-}
-
-/* `info`'s output, as the hidden shell gets it. */
-static void test_info(void)
-{
-    const char *t = "Kovalen shell. Type 'help' to see what you can do, 'exit' to close.\n\n"
-                    "root@kovalen# info\n"
-                    "Kovalen 0.1-dev (stage 8) - a small x86_64 learning kernel\n"
-                    "Built:    Dec  4 2026 10:12:00\n"
-                    "CPU:      QEMU Virtual CPU\n"
-                    "Machine:  QEMU\n"
-                    "Firmware: UEFI, started by Limine 8.0\n"
-                    "root@kovalen# ";
-    size_t n = strlen(t);
-    char out[64];
-    CHECK(info_version(t, n, out, sizeof out));
-    CHECK_STR(out, "0.1-dev (stage 8)");            /* not the greeting's "shell." */
-    CHECK(transcript_field(t, n, "Built:", out, sizeof out));
-    CHECK_STR(out, "Dec  4 2026 10:12:00");
-    CHECK(transcript_field(t, n, "Machine:", out, sizeof out));
-    CHECK_STR(out, "QEMU");
-    CHECK(!transcript_field(t, n, "Disk:", out, sizeof out));
-    CHECK_STR(out, "");
-    CHECK(transcript_field(t, n, "Firmware:", out, 5));     /* cut to the buffer */
-    CHECK_STR(out, "UEFI");
-    CHECK(!transcript_field(t, n, "Built:", out, 0));       /* no room at all */
-    CHECK(info_version(t, n, out, 4));
-    CHECK_STR(out, "0.1");
-    const char *none = "Kovalen shell. Type 'help'.\nroot@kovalen# ";
-    CHECK(!info_version(none, strlen(none), out, sizeof out));
-    CHECK(!info_version("Kovalen  - x", 12, out, sizeof out));  /* no version */
-    CHECK(!info_version("", 0, out, sizeof out));
 }
 
 /*
@@ -2958,7 +2939,6 @@ int selftest_run(void)
     test_wifi_hostile_names();
     test_shell_text();
     test_real_shell_prompt();
-    test_info();
     test_apps();
     test_install();
     test_licences();

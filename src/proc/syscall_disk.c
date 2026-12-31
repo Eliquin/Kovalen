@@ -99,7 +99,28 @@ static int64_t disk_io(uint64_t a, uint64_t b)
     return result;
 }
 
-static int64_t disk_start(uint64_t a, const struct cred *who)
+/* DISK_PLUG: the plug number of the disk named `a` now (block_device's
+ * `plug`: new at every plug-in, never reused while Kovalen runs). */
+static int64_t disk_plug(uint64_t a)
+{
+    char name[DISK_NAME_MAX];
+    long got = copy_string_from_user(name, (const char *)a, sizeof name);
+    if (got < 0)
+        return got == -ENAMETOOLONG ? -ENODEV : got;
+    struct block_device *dev = block_get(name);
+    if (dev == NULL)
+        return -ENODEV;
+    uint64_t plug = dev->parent == NULL ? dev->plug : 0;
+    block_put(dev);
+    return plug != 0 && plug <= INT64_MAX ? (int64_t)plug : -ENODEV;
+}
+
+/* DISK_START with b = 0 (any disk of that name when the job runs) or the
+ * plug number from DISK_PLUG (review r3, finding 16): that very disk, or
+ * -ESTALE - now if the name already belongs to another disk, else as the
+ * job's result if the disk is swapped before the job runs (diskman's
+ * run_job checks under the storage lock). */
+static int64_t disk_start(uint64_t a, uint64_t plug, const struct cred *who)
 {
     if (!user_range_ok(a, sizeof(struct disk_request)))
         return -EFAULT;
@@ -112,7 +133,21 @@ static int64_t disk_start(uint64_t a, const struct cred *who)
     } else {
         uint64_t id = 0;
         char reply[sizeof req->reply];
-        int err = diskman_start(req, who, &id, reply, sizeof reply);
+        int err = 0;
+        reply[0] = '\0';
+        /* (Root's request, well formed: else diskman_start_on refuses it
+         * with its own reason.) */
+        if (plug != 0 && cred_is_root(who) && memchr(req->disk, '\0', sizeof req->disk)) {
+            struct block_device *dev = block_get(req->disk);
+            if (dev == NULL || dev->parent != NULL || dev->plug != plug) {
+                err = -ESTALE;
+                strlcpy(reply, "That disk is not plugged in any more (another one may have "
+                        "its name now). Nothing was done.", sizeof reply);
+            }
+            block_put(dev);
+        }
+        if (err == 0)
+            err = diskman_start_on(req, who, plug, &id, reply, sizeof reply);
         result = err < 0 ? err : (int64_t)id;
         /* Why it was refused, into the caller's request. */
         struct disk_request *user = (struct disk_request *)a;
@@ -242,9 +277,11 @@ int64_t sys_disk(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
     case DISK_LAYOUT:
         return disk_layout(a, b);
     case DISK_START:
+        return disk_start(a, b, &me);
+    case DISK_PLUG:
         if (b != 0)
             return -EINVAL;
-        return disk_start(a, &me);
+        return disk_plug(a);
     case DISK_JOB: {
         struct disk_job job;
         if (!user_range_ok(b, sizeof job))

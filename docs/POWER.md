@@ -177,6 +177,11 @@ kit"). The kernel side is `src/drivers/power/`.
 - **The display, Wi-Fi and sound** (`HWINFO_ENERGY`):
   - the backlight's way (the Intel PWM, ACPI, or software), the last level
     set, and for the Intel PWM the live duty, frequency and panel power;
+    the System Monitor's "Display backlight" card shows these first (the
+    level Kovalen set and how, the duty as a fraction of the period) and
+    the firmware's `_BQC` after them as the firmware's view only: dimming
+    through the Intel PWM never reaches it, so on the Legion it stays at
+    100 (K1048);
   - Wi-Fi power save, as the driver chose it;
   - the number of open sound streams.
 
@@ -310,6 +315,63 @@ The interesting differences are:
 - **the rest of the platform** (Wi-Fi power save, the dGPU, ASPM, the
   panel);
 - **wake-ups per second.**
+
+## Shutting down and restarting (src/shell/power.c, audit 13)
+
+Every way to switch off or restart goes through one state machine: the
+desktop's Shut down (through `initk`), the kernel console's `shutdown`
+and `reboot`, and the power policy (the battery empty, the lid, heat, the
+power button). There is one claim for a request that waits for `initk`
+and one for the save itself, so a second request joins the first instead
+of running beside it: the console says which shutdown is on its way and
+who asked, and waits for it.
+
+| Phase | What happens | Budget (normal / urgent) |
+|---|---|---|
+| asked | `initk` stops the services in order; its answer is read (a refusal, no answer in 5 s or no `initk`: the kernel saves at once) | 75 s / 8 s, then the kernel saves itself |
+| programs | no program starts any more (`-EBUSY`); every program gets SIGTERM, the rest are killed - all of them, paged by pid | 5 s + 2 s / 1 s + 1 s |
+| work | the disk manager's job (a check is cancelled; a job that writes runs to its end, K1212), the console's `fsck repair` (stops between folders or entry sets, what it fixed written, the volume left for the next repair), `image` and `recover` (they stop at their next step, their state saved), disks still claimed | 30 s / 3 s |
+| network | the access point told goodbye | 0.5 s |
+| storage | every volume written and unmounted, the kept log's volume last, so the busy-volume warning and the phase times are in `kernel.log` | the save's deadline |
+| disks | the disks told the power is going | the save's deadline |
+| hold | "Shutting down..." stays up 2 s from the start of the save (the owner's choice) | 0 |
+| off | power off or reset; without ACPI power-off every CPU halts | 10 s, then "It is now safe to turn off the computer" |
+
+The whole save has a deadline: 120 s, or 30 s when urgent. A phase that
+hangs (a dead USB bridge) is then named in the log, the screen speaks
+again, and the machine switches off or restarts without it - the person
+never has to hold the power button. Each phase's time is logged
+(`Power: stopping programs: 812 ms`), the baseline for the Legion.
+
+The switch-off itself is watched too (review r1 of audit 13, K1210): the
+firmware's `_PTS` and `_S5` run inside ACPI power-off, and an
+embedded-controller wait or an AML loop there can block for good (on the
+deadline's path the save may still hold ACPICA on another CPU). If the
+machine is still on 10 s after the off phase began, the screen speaks
+again, says "The computer did not switch off within 10 s. It is now safe
+to turn off the computer.", and every CPU halts. Before any such halt the
+HPET NMI watchdog (K371) is stopped: it would see the halted CPUs stop
+ticking, and a release kernel resets the machine after 60 s of that - a
+restart nobody asked for.
+
+An urgent request (the battery empty, a thermal zone at `_CRT`) tells
+`initk` (`INIT_POWER_URGENT`: the services get 5 s in all) and uses the
+short budgets; it also makes a normal shutdown that is already on its
+way urgent. An urgent switch-off that comes while a restart is on its way
+makes it a switch-off, also when `initk` asks for the restart afterwards:
+a machine never restarts on an empty battery (logged; K1214). While a
+shutdown is on its way the kernel console takes no commands, and kernel
+disk work (`power_hold`) is refused.
+
+Tests: `make test-one KTEST=shutdown` (`src/shell/power_test.c`: one save
+for requests from every path at once, the console joining, `initk`'s
+answer, the urgent budget, the deadline, the work phase, no new programs,
+every program stopped past 128; `a_hung_switch_off` and
+`an_urgent_switch_off`), `hpet_nmi_stops`, the repairs that stop
+(`fat_damage_repair_stops`, `exfat_fsck_repair_stops`,
+`exfat_console_repair_stops`) and `initk_urgent` (`src/proc/
+initk_run_test.c`); end to end, `make test-battery` (an empty battery
+shuts down cleanly) and `make test-service-kill`.
 
 ## Not covered yet (and why)
 

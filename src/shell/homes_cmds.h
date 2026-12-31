@@ -8,6 +8,9 @@ void cmd_homes(const char *args);
 /* If root's password is still the recovery key (session/vault.h): a
  * reminder to change it, for root's login and shell banner. */
 void shell_recovery_key_reminder(void);
+/* Show a new recovery key: on the screen, never the serial port (audit
+ * 13; a test checks it). */
+void shell_show_recovery_key(const char *key);
 
 /* Root's console login: one line if this stick can keep the files
  * (session/keepfiles.h) and root hasn't declined. */

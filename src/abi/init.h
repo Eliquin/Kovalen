@@ -26,7 +26,14 @@
  *   INIT_MSG_POWER      root, or the program in the foreground (the person
  *                       at the machine): `arg` = POWER_OFF or
  *                       POWER_RESTART. initk answers 0 at once, then stops
- *                       every service in order and switches off.
+ *                       every service in order and switches off (all the
+ *                       same after 60 s). -EBUSY: a shutdown is already
+ *                       on its way. The kernel alone (sender 0: its power
+ *                       policy, its console) may add INIT_POWER_URGENT to
+ *                       `arg` (the battery empty, heat): the services then
+ *                       get INIT_URGENT_LIMIT_MS in all - also a shutdown
+ *                       already on its way, which still answers -EBUSY.
+ *                       From anyone else the flag is -EINVAL.
  *   INIT_MSG_LOG        root: service `name`'s last lines (K148), one per
  *                       answer, in `log`: what initk logged about it (its
  *                       state changes, what it printed) and the lines its
@@ -77,6 +84,11 @@
 #define INIT_MSG_LOG            8u
 #define INIT_MSG_ENABLE         9u
 #define INIT_MSG_DISABLE        10u
+
+/* INIT_MSG_POWER's `arg`: or-ed onto POWER_OFF / POWER_RESTART by the
+ * kernel for a shutdown that can't wait (shell/power.h, audit 13). */
+#define INIT_POWER_URGENT       (1u << 8)
+#define INIT_URGENT_LIMIT_MS    5000    /* the services' time, in all      */
 
 #define INIT_SERVICE_NAME_SIZE  32      /* 31 characters and the '\0'          */
 

@@ -339,61 +339,185 @@ int copy_tree(const char *from, const char *to, struct op_report *r, struct op_c
 
 /* ---------------------------------------------------------- deleting -- */
 
-static int delete_level(const char *path, struct op_report *r, struct op_context *ctx,
-                        int depth)
+/* One folder of tree_remove's walk. */
+struct tree_walk {
+    struct tree_remove *t;
+    int                 base;           /* the top folder, FILE_NO_LINKS */
+    const char         *top;            /* its real path, for messages   */
+};
+
+/* `rel` below the top, as a full path for a message. */
+static void walk_full(const struct tree_walk *w, const char *rel, char *out)
 {
-    if (!progress(ctx, r, "Deleting", path, false))
+    if (rel[0] == '\0')
+        snprintf(out, FILE_PATH_MAX, "%s", w->top);
+    else
+        snprintf(out, FILE_PATH_MAX, "%s/%s", path_is_root(w->top) ? "" : w->top, rel);
+}
+
+static void walk_failure(struct tree_walk *w, const char *verb, const char *rel, int err)
+{
+    char full[FILE_PATH_MAX];
+    walk_full(w, rel, full);
+    if (w->t->failure != NULL)
+        w->t->failure(w->t->arg, verb, full, err);
+}
+
+static bool walk_progress(struct tree_walk *w, const char *rel)
+{
+    if (w->t->cancelled)
+        return false;
+    if (w->t->progress == NULL)
+        return true;
+    char full[FILE_PATH_MAX];
+    walk_full(w, rel, full);
+    if (!w->t->progress(w->t->arg, full)) {
+        w->t->cancelled = true;
+        return false;
+    }
+    return true;
+}
+
+/* The names in folder `rel` (below the base): "dNAME\0" or "fNAME\0"
+ * one after another into *names (malloc'ed; *used bytes). */
+static int walk_list(struct tree_walk *w, const char *rel, char **names, size_t *used)
+{
+    *names = NULL;
+    *used = 0;
+    int dir = file_open_beneath(w->base, rel[0] != '\0' ? rel : ".",
+                                FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
+    if (dir < 0)
+        return dir;
+    struct file_entry entry;
+    size_t capacity = 0;
+    int r;
+    while ((r = dir_read(dir, &entry)) == 1) {
+        entry.name[FILE_NAME_MAX - 1] = '\0';
+        size_t length = strlen(entry.name) + 2;     /* type + name + '\0' */
+        if (length == 2)
+            continue;
+        if (*used + length > capacity) {
+            size_t bigger = capacity != 0 ? capacity * 2 : 1024;
+            while (bigger < *used + length)
+                bigger *= 2;
+            char *grown = realloc(*names, bigger);
+            if (grown == NULL) {
+                r = -ENOMEM;
+                break;
+            }
+            *names = grown;
+            capacity = bigger;
+        }
+        (*names)[*used] = entry.type == FILE_TYPE_DIR ? 'd' : 'f';
+        memcpy(*names + *used + 1, entry.name, length - 1);
+        *used += length;
+    }
+    handle_close(dir);
+    if (r < 0) {
+        free(*names);
+        *names = NULL;
+        *used = 0;
+    }
+    return r < 0 ? r : 0;
+}
+
+/* Everything in folder `rel`, then the folder itself unless it is the
+ * top (tree_remove deletes that by its path, once the base is closed). */
+static int walk_level(struct tree_walk *w, const char *rel, int depth)
+{
+    if (!walk_progress(w, rel))
         return -EINTR;
-    if (depth > MAX_DEPTH) {
-        report_failure(r, "delete", path, -ENAMETOOLONG);
+    if (depth > w->t->max_depth) {
+        walk_failure(w, "delete", rel, -ENAMETOOLONG);
         return -ENAMETOOLONG;
     }
-    struct file_info info;
-    int err = file_lstat(path, &info);         /* a link goes, not what it names */
+    char *names;
+    size_t used;
+    int err = walk_list(w, rel, &names, &used);
     if (err < 0) {
-        report_failure(r, "find", path, err);
-        return err;
-    }
-    if (info.type != FILE_TYPE_DIR) {
-        err = file_delete(path);
-        if (err < 0)
-            report_failure(r, "delete", path, err);
-        else
-            r->files++;
-        return err;
-    }
-
-    struct listing l;
-    err = listing_load(&l, path);
-    if (err < 0) {
-        report_failure(r, "read the folder", path, err);
+        walk_failure(w, err == -EXDEV ? "delete (another volume is mounted there)"
+                                      : "read the folder", rel, err);
         return err;
     }
     int result = 0;
-    for (size_t i = 0; i < l.count && !r->cancelled; i++) {
+    for (size_t at = 0; at < used && !w->t->cancelled; at += strlen(names + at + 1) + 2) {
+        const char *name = names + at + 1;
         char child[FILE_PATH_MAX];
-        err = path_join(path, item_name(&l, &l.items[i]), child);
-        if (err < 0)
-            report_failure(r, "delete", item_name(&l, &l.items[i]), err);
-        else
-            err = delete_level(child, r, ctx, depth + 1);
+        if ((size_t)snprintf(child, sizeof child, "%s%s%s", rel, rel[0] != '\0' ? "/" : "",
+                             name) >= sizeof child) {
+            walk_failure(w, "delete", rel, -ENAMETOOLONG);
+            err = -ENAMETOOLONG;
+        } else if (names[at] == 'd') {
+            err = walk_level(w, child, depth + 1);
+        } else if (!walk_progress(w, child)) {
+            err = -EINTR;
+        } else {
+            err = file_delete_beneath(w->base, child);
+            if (err < 0)
+                walk_failure(w, "delete", child, err);
+            else
+                w->t->files++;
+        }
         if (err < 0 && result == 0)
             result = err;
     }
-    listing_free(&l);
-    if (r->cancelled)
+    free(names);
+    if (w->t->cancelled)
         return -EINTR;
-    /* If something inside couldn't be deleted, the folder isn't empty:
-     * the failure is already reported, don't report the folder too. */
-    if (result < 0)
+    /* Something inside couldn't go: the folder isn't empty, and that is
+     * reported already. */
+    if (result < 0 || rel[0] == '\0')
         return result;
-    err = dir_delete(path);
+    err = dir_delete_beneath(w->base, rel);
     if (err < 0) {
-        report_failure(r, "delete the folder", path, err);
+        walk_failure(w, "delete the folder", rel, err);
         return err;
     }
-    r->folders++;
+    w->t->folders++;
     return 0;
+}
+
+int tree_remove(const char *path, struct tree_remove *t)
+{
+    struct tree_walk w = { .t = t, .top = path };
+    t->files = t->folders = 0;
+    t->cancelled = false;
+    if (t->max_depth <= 0)
+        t->max_depth = MAX_DEPTH;
+    w.base = file_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS);
+    if (w.base < 0) {
+        walk_failure(&w, "read the folder", "", w.base);
+        return w.base;
+    }
+    int err = walk_level(&w, "", 0);
+    handle_close(w.base);
+    if (err < 0)
+        return err;
+    err = dir_delete(path);
+    if (err < 0) {
+        walk_failure(&w, "delete the folder", "", err);
+        return err;
+    }
+    t->folders++;
+    return 0;
+}
+
+/* delete_tree's report and progress, for tree_remove's calls. */
+struct delete_state {
+    struct op_report  *r;
+    struct op_context *ctx;
+};
+
+static bool delete_progress(void *arg, const char *path)
+{
+    struct delete_state *d = arg;
+    return progress(d->ctx, d->r, "Deleting", path, false);
+}
+
+static void delete_failure(void *arg, const char *verb, const char *path, int err)
+{
+    struct delete_state *d = arg;
+    report_failure(d->r, verb, path, err);
 }
 
 int delete_tree(const char *path, struct op_report *r, struct op_context *ctx)
@@ -401,6 +525,12 @@ int delete_tree(const char *path, struct op_report *r, struct op_context *ctx)
     char p[FILE_PATH_MAX];
     if (canonical(path, p, r, "delete") < 0)
         return -EINVAL;
+    /* The real path (review r3, finding 4): what is checked is what goes. */
+    int err = path_real(p, p);
+    if (err < 0) {
+        report_failure(r, "delete", path, err);
+        return err;
+    }
     if (path_is_root(p) || path_is_top_level(p)) {
         char line[REPORT_LINE_MAX];
         snprintf(line, sizeof line, "%s is a volume: it can't be deleted.", p);
@@ -408,7 +538,49 @@ int delete_tree(const char *path, struct op_report *r, struct op_context *ctx)
         report_note(r, line);
         return -EBUSY;
     }
-    int err = delete_level(p, r, ctx, 0);
+    if (!progress(ctx, r, "Deleting", p, false))
+        return -EINTR;
+    struct file_info info;
+    err = file_lstat(p, &info);                /* a link goes, not what it names */
+    if (err < 0) {
+        report_failure(r, "find", p, err);
+        return err;
+    }
+    if (info.type != FILE_TYPE_DIR) {
+        err = file_delete(p);
+        if (err < 0) {
+            report_failure(r, "delete", p, err);
+            return err;
+        }
+        r->files++;
+        r->items++;
+        return 0;
+    }
+    /* Not into another volume mounted inside it, nor a bind mount's
+     * folder (audit 13; review r3, finding 5): refused before anything is
+     * deleted. The walk never crosses a mount either (finding 6). */
+    char mounted[FILE_PATH_MAX];
+    int held = path_holds_mount(p, mounted);
+    if (held != 0) {
+        char line[REPORT_LINE_MAX];
+        if (held > 0)
+            snprintf(line, sizeof line, "%s holds a mounted volume (%s): unmount it first.",
+                     p, mounted);
+        else
+            snprintf(line, sizeof line, "Couldn't tell what is mounted inside %s (%s).", p,
+                     error_name(held));
+        r->failures++;
+        report_note(r, line);
+        return held > 0 ? -EBUSY : held;
+    }
+    struct delete_state state = { r, ctx };
+    struct tree_remove t = { .progress = delete_progress, .failure = delete_failure,
+                             .arg = &state };
+    err = tree_remove(p, &t);
+    r->files += (unsigned)t.files;
+    r->folders += (unsigned)t.folders;
+    if (t.cancelled)
+        r->cancelled = true;
     if (err == 0)
         r->items++;
     return err;
@@ -473,7 +645,7 @@ int move_tree(const char *from, const char *to, struct op_report *r, struct op_c
      * only its failures matter. */
     struct op_report removal;
     report_init(&removal);
-    err = delete_level(a, &removal, ctx, 0);
+    err = delete_tree(a, &removal, ctx);      /* never across a mount */
     if (err < 0) {
         r->failures += removal.failures;
         for (int i = 0; i < REPORT_LINES; i++)

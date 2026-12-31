@@ -6,9 +6,19 @@
  * `exit`, closing - and `terminal --selftest` checks the window's text
  * grid. Both report failures through their exit code. `termtest rawmode`
  * checks the terminal's console modes with a musl program (muslterm).
+ *
+ * Audit 13: a terminal's shell is kosh, a program whose parent is the
+ * program that opened the terminal - so every rule on that program is on
+ * the shell and on what it starts (the root dialog's list, the app's
+ * network line: src/security/apps_test.c, the account's limits). Before,
+ * a kernel thread ran the kernel shell there, and its programs had no
+ * parent at all.
  */
 #include <stdint.h>
 #include "proc/process.h"
+#include "proc/cred.h"
+#include "security/security.h"
+#include "lib/string.h"
 #include "proc/programs.h"
 #include "fs/vfs.h"
 #include "test/ktest.h"
@@ -71,6 +81,49 @@ KTEST(kosh_runs_in_a_terminal_window)
 KTEST(kosh_background_job_does_not_read_the_prompts_lines)
 {
     KCHECK_EQ(RUN("termtest", "kosh-background"), 0);
+}
+
+/* Audit 13: the terminal's shell is /bin/kosh, our child, in the folder
+ * asked for (ours when that is no folder); closing the window ends it and
+ * the kernel collects it - nothing stays behind, nothing is ours to wait
+ * for. Under the old kernel shell there was no kosh child at all. */
+KTEST(a_terminals_shell_is_kosh_a_child_of_the_window)
+{
+    KCHECK_EQ(RUN("termtest", "lineage"), 0);
+}
+
+/* Audit 13: a killed shell hangs its terminal up like `exit`, and the
+ * background job it left there gets SIGHUP and ends. */
+KTEST(a_killed_terminal_shell_hangs_up_and_its_jobs_end)
+{
+    KCHECK_EQ(RUN("termtest", "orphans"), 0);
+}
+
+/* Audit 13, finding 1: a program under the root dialog's mark could open
+ * a terminal and type anything there, run as root by a shell outside the
+ * dialog's rules. Now the shell is the program's child, and the dialog's
+ * rules refuse it: SYS_TERMINAL_OPEN says -EPERM, and the security log
+ * says which rule. */
+KTEST(a_root_task_is_refused_a_terminal)
+{
+    const char *argv[] = { "termtest", "roottask" };
+    struct cred root = CRED_ROOT;
+    struct process *p = NULL;
+    uint64_t before = security_events_last();
+    KCHECK_EQ(process_spawn_as("termtest", argv, 2, NULL, "/", SPAWN_ROOT_TASK, &root, &p), 0);
+    if (p == NULL)
+        return;
+    KCHECK(p->root_task);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+    static struct security_event events[64];
+    size_t n = security_events_copy(events, 64, before);
+    bool said = false;
+    for (size_t i = 0; i < n; i++)
+        said |= strstr(events[i].detail, "refused program: /bin/kosh") != NULL;
+    KCHECK(said);
 }
 
 KTEST(the_terminal_text_grid_passes_its_selftest)

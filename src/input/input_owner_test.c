@@ -14,6 +14,7 @@
  *   input_readers_woken_once_per_burst_never_asleep_with_events
  *   input_owner_record_says_who_has_the_keyboard
  *   input_ctrl_alt_pause_reaches_no_program
+ *   input_chord_during_auto_repeat_keeps_the_release   (K1072)
  *   input_key_repeat_changes_are_rate_limited
  *   tty_counts_whole_sequences_dropped_under_pressure
  *   input_state_for_never_shows_another_owners_keys     several CPUs
@@ -959,6 +960,112 @@ KTEST(input_ctrl_alt_pause_reaches_no_program)
     tty_discard_input();
     kfree(c);
     kfree(top);
+    kfree(ev);
+}
+
+/* ------------------------------------- a chord during auto-repeat -- */
+
+static int attention_presses;                   /* atomic */
+
+static void count_attention(void)
+{
+    __atomic_add_fetch(&attention_presses, 1, __ATOMIC_ACQ_REL);
+}
+
+/* The actions of every `key` event `c` has queued, in order, into
+ * `actions` (at most `max`); how many. */
+static int key_actions(struct input_client *c, struct input_event *ev, uint16_t key,
+                       uint16_t *actions, int max)
+{
+    int found = 0;
+    long n;
+    while ((n = take_all(c, ev)) > 0)
+        for (long i = 0; i < n; i++)
+            if (ev[i].type == INPUT_EVENT_KEY && ev[i].key == key && found < max)
+                actions[found++] = ev[i].action;
+    return found;
+}
+
+/* `key` held and repeating, then Ctrl+Alt pressed on top of it (the
+ * chord made by a REPEAT, not by a press), then let go in the order a
+ * person does: the program must see press, repeat, the repeats after
+ * Alt went up, and the release - and the chord's handler never runs
+ * (no press of the chord ever happened). */
+static void chord_on_repeat(struct ktest_context *ktest_ctx, struct input_client *c,
+                            struct input_event *ev, uint16_t key)
+{
+    uint16_t actions[8];
+    input_report_key(key, true);                /* press: the program's */
+    input_report_key(key, true);                /* repeat */
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    input_report_key(key, true);                /* repeats that are "the chord" */
+    input_report_key(key, true);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(key, true);                /* repeat again, Ctrl alone */
+    input_report_key(key, false);               /* the release */
+    input_report_key(KEY_LEFT_CTRL, false);
+    int n = key_actions(c, ev, key, actions, 8);
+    KCHECK_EQ(n, 4);
+    if (n == 4) {
+        KCHECK_EQ(actions[0], KEY_ACTION_PRESS);
+        KCHECK_EQ(actions[1], KEY_ACTION_REPEAT);
+        KCHECK_EQ(actions[2], KEY_ACTION_REPEAT);
+        KCHECK_EQ(actions[3], KEY_ACTION_RELEASE);
+    }
+    /* Nothing is left held in the hub, and the next press is the
+     * program's again, whole. */
+    struct input_state st;
+    input_get_state(&st);
+    KCHECK_EQ((st.keys_down[key / 64] >> (key % 64)) & 1, 0);
+    tap(key);
+    n = key_actions(c, ev, key, actions, 8);
+    KCHECK_EQ(n, 2);
+}
+
+static void chord_body(struct ktest_context *ktest_ctx, struct input_client *c,
+                       struct input_event *ev)
+{
+    KCHECK_EQ(input_grab(c), 0);
+    chord_on_repeat(ktest_ctx, c, ev, KEY_DELETE);
+    chord_on_repeat(ktest_ctx, c, ev, KEY_PAUSE);
+    KCHECK_EQ(__atomic_load_n(&attention_presses, __ATOMIC_ACQUIRE), 0);
+    KCHECK_EQ(__atomic_load_n(&stop_presses, __ATOMIC_ACQUIRE), 0);
+    /* A real press of the chord still hides its own release. */
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    input_report_key(KEY_DELETE, true);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+    input_report_key(KEY_DELETE, false);
+    uint16_t actions[8];
+    KCHECK_EQ(key_actions(c, ev, KEY_DELETE, actions, 8), 0);
+    KCHECK_EQ(__atomic_load_n(&attention_presses, __ATOMIC_ACQUIRE), 1);
+    input_release(c);
+}
+
+/* K1072: a chord made while a key auto-repeats hid that key's release. */
+KTEST(input_chord_during_auto_repeat_keeps_the_release)
+{
+    struct input_client *c = kzalloc(sizeof *c);
+    struct input_event *ev = kmalloc(EVENTS * sizeof *ev);
+    KCHECK(c != NULL && ev != NULL);
+    if (c != NULL && ev != NULL) {
+        input_reset_state();
+        tty_discard_input();
+        input_client_init(c, "ktest grabber");
+        __atomic_store_n(&attention_presses, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&stop_presses, 0, __ATOMIC_RELEASE);
+        input_attention_fn saved_attention = input_set_attention_handler(count_attention);
+        input_agent_pause_fn saved_stop = input_set_agent_pause_handler(count_stop);
+        chord_body(ktest_ctx, c, ev);
+        input_set_agent_pause_handler(saved_stop);
+        input_set_attention_handler(saved_attention);
+        input_release(c);
+    }
+    input_reset_state();
+    tty_discard_input();
+    kfree(c);
     kfree(ev);
 }
 

@@ -138,6 +138,14 @@ int  command_destination(struct command *c, const char *from, const char *typed_
 void command_write(struct command *c, const void *data, size_t size);
 void command_print(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
 void command_flush(struct command *c);
+/* A secret for the person at the screen (review r3, finding 2: the
+ * recovery key): standard output flushed, then `text` with
+ * CONSOLE_WRITE_SCREEN_ONLY - on the screen's console, never on its copy
+ * on the serial port; in a terminal window as any text; to a pipe or a
+ * file when standard output is redirected (the caller decides whether a
+ * secret may go there). 0, or the error: -EPERM when this program is not
+ * the console's foreground program now (nothing was shown). */
+int  command_print_secret(struct command *c, const char *text);
 
 /* Is handle 0 (1) a pipe or a file rather than the keyboard (screen)? */
 bool command_input_redirected(void);

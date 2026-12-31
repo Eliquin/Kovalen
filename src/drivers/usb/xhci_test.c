@@ -147,6 +147,7 @@ KTEST(xhci_given_up_after_its_rings_keeps_its_pages)
 #include "sync/mutex.h"
 #include "abi/hwinfo.h"
 #include "lib/string.h"
+#include "lib/panic.h"
 
 #define F_CRCR          (FAKE_OP + 0x18)
 #define F_RT_ERSTBA     (FAKE_RT + 0x20 + 0x10)
@@ -200,6 +201,15 @@ struct fake_xhci {
     volatile uint64_t storm_rings[32];  /* xhci_test_fake_rings            */
     volatile uint64_t storm_posted;
     uint64_t ev_phys;
+    /* K1070, a late event (late_script): 1 waits for the first transfer on
+     * the ring at context index late_dci, then names a TRB of no transfer
+     * of it with success; 2 a few turns on, completes the real one short. */
+    volatile uint32_t late_step, late_dci, late_turns;
+    /* K1141: the controller it runs, and whether the runner stops both at
+     * the test's end (ktest_at_end) - a failed check never leaves this
+     * thread running on a test's memory. */
+    struct xhci *x;
+    bool at_end;
 };
 
 static uint32_t freg(struct fake_xhci *f, uint32_t at)
@@ -430,6 +440,37 @@ static void storm_post(struct fake_xhci *f)
     }
 }
 
+/* A Transfer Event (type 32) for slot 1's endpoint `dci`. */
+static void post_transfer(struct fake_xhci *f, uint64_t param, uint32_t status, uint32_t dci)
+{
+    volatile struct ftrb *e = &f->ev[f->ev_index];
+    e->param = param;
+    e->status = status;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    e->control = 32u << 10 | 1u << 24 | dci << 16 | f->ev_cycle;
+    if (++f->ev_index == f->ev_size) {
+        f->ev_index = 0;
+        f->ev_cycle ^= 1;
+    }
+}
+
+static void late_script(struct fake_xhci *f)
+{
+    uint64_t ring = f->storm_rings[f->late_dci & 31];
+    if (ring == 0)
+        return;
+    const volatile struct ftrb *t = phys_to_virt(ring);
+    if (f->late_step == 1 && (t[0].control & 1) && ((t[0].control >> 10) & 0x3F) == 1) {
+        /* An earlier transfer's late answer: TRB 100 was never used. */
+        post_transfer(f, ring + 100 * sizeof(struct ftrb), 1u << 24, f->late_dci);
+        f->late_turns = 0;
+        f->late_step = 2;
+    } else if (f->late_step == 2 && ++f->late_turns >= 3) {
+        post_transfer(f, ring, 13u << 24 | 100, f->late_dci);     /* short by 100 */
+        f->late_step = 3;
+    }
+}
+
 static int fake_xhci_main(void *argument)
 {
     struct fake_xhci *f = argument;
@@ -482,33 +523,105 @@ static int fake_xhci_main(void *argument)
             run_commands(f);
             if (f->storm)
                 storm_post(f);
+            if (f->late_step == 1 || f->late_step == 2)
+                late_script(f);
         }
         thread_sleep_ms(1);
     }
     return 0;
 }
 
-static struct xhci *fake_xhci_start(struct fake_xhci *f)
+/*
+ * K1141 (a full `make test`): a camera test's check failed and returned
+ * before fake_xhci_stop; the fake's thread went on with `f` on the dead
+ * stack frame and the kernel faulted in fake_xhci_main. So the fake is
+ * static memory now (KASSERTed: never on the caller's stack) and the
+ * runner stops it at the test's end whatever the checks did
+ * (ktest_at_end); fake_xhci_stop, called by the test, does it first and
+ * takes that back.
+ */
+static void fake_xhci_stop(struct fake_xhci *f, struct xhci *x);
+
+static void fake_xhci_end(void *argument)
 {
+    struct fake_xhci *f = argument;
+    f->at_end = false;                  /* (taken off the list already) */
+    fake_xhci_stop(f, f->x);
+}
+
+static bool on_my_stack(const void *p)
+{
+    const struct thread *me = thread_current();
+    uintptr_t at = (uintptr_t)p, low = (uintptr_t)me->stack;
+    return at >= low && at < low + me->stack_pages * PAGE_SIZE;
+}
+
+/* The controller and fake for `f` (static memory), started; or with the
+ * controller's own wait for each command (cmd_timeout_ms). */
+static struct xhci *fake_xhci_start_waiting(struct fake_xhci *f, uint32_t cmd_timeout_ms)
+{
+    KASSERT(!on_my_stack(f));           /* the runner stops it after we return */
     memset(f, 0, sizeof *f);
     f->regs = fake_controller(0);
     if (f->regs == NULL)
         return NULL;
+    f->at_end = ktest_at_end(fake_xhci_end, f);
     f->thread = thread_create("fake xhci", fake_xhci_main, f);
     if (f->thread == NULL)
-        return NULL;
-    return xhci_test_fake_running(f->regs, FAKE_SIZE, CMD_TIMEOUT_MS);
+        return NULL;                    /* (the regs: freed at the end) */
+    f->x = xhci_test_fake_running(f->regs, FAKE_SIZE, cmd_timeout_ms);
+    return f->x;
+}
+
+static struct xhci *fake_xhci_start(struct fake_xhci *f)
+{
+    return fake_xhci_start_waiting(f, CMD_TIMEOUT_MS);
 }
 
 static void fake_xhci_stop(struct fake_xhci *f, struct xhci *x)
 {
+    if (f->at_end) {
+        ktest_at_end_cancel(fake_xhci_end, f);
+        f->at_end = false;
+    }
+    if (x == NULL)
+        x = f->x;
     if (x != NULL)
         xhci_test_fake_stop(x);
+    f->x = NULL;
     if (f->thread != NULL) {
         f->stop = true;
         thread_join(f->thread);
+        f->thread = NULL;
     }
     kfree((void *)f->regs);
+    f->regs = NULL;
+}
+
+/* K1141: a check that fails right after the fake started returns at
+ * once; the runner stops the fake when that test returns (ktest_at_end).
+ * Before K1141 its thread ran on, on the test's dead stack frame. */
+static struct fake_xhci left_fake;
+static struct xhci *left_x;
+
+static void fails_with_the_fake_running(struct ktest_context *ktest_ctx)
+{
+    left_x = fake_xhci_start(&left_fake);
+    KCHECK(left_x != NULL);
+    KCHECK(!"failing on purpose: the fake is still running");
+    fake_xhci_stop(&left_fake, left_x);             /* (never reached) */
+}
+
+KTEST(a_failed_xhci_test_leaves_no_fake_controller_running)
+{
+    kprintf("\n  (a CHECK FAILED line next is this test's own inner test, on purpose)");
+    bool failed = ktest_run_inner(fails_with_the_fake_running);
+    bool stopped = left_fake.thread == NULL && left_fake.regs == NULL && left_fake.x == NULL;
+    if (!stopped)
+        fake_xhci_stop(&left_fake, left_x);         /* the old way: by hand */
+    KCHECK(failed);
+    KCHECK(left_x != NULL);
+    KCHECK(stopped);
 }
 
 /* The pages of a disk device (fake): contexts in and out, its control
@@ -519,7 +632,7 @@ KTEST(xhci_endpoint_recovery_needs_every_command_to_succeed)
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     struct xhci_fake_status s;
@@ -593,7 +706,7 @@ KTEST(xhci_command_without_answer_is_aborted_as_a_no_op)
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     struct xhci_fake_status s;
@@ -635,7 +748,7 @@ KTEST(xhci_controller_error_resets_it_keeping_every_page)
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     struct xhci_fake_status s;
@@ -690,18 +803,9 @@ KTEST(xhci_stopped_by_the_iommu_ends_its_waits_and_is_given_up)
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
-    struct fake_xhci f;
-    memset(&f, 0, sizeof f);
-    f.regs = fake_controller(0);
-    KCHECK(f.regs != NULL);
-    f.thread = f.regs != NULL ? thread_create("fake xhci", fake_xhci_main, &f) : NULL;
-    KCHECK(f.thread != NULL);
-    struct xhci *x = f.thread != NULL ? xhci_test_fake_running(f.regs, FAKE_SIZE, 20000) : NULL;
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start_waiting(&f, 20000);
     KCHECK(x != NULL);
-    if (x == NULL) {
-        fake_xhci_stop(&f, NULL);
-        return;
-    }
     int device = xhci_test_fake_device(x, false);
     f.swallow_type = T_NOOP_CMD;
     f.swallow_count = 1;
@@ -746,7 +850,7 @@ KTEST(xhci_stopped_by_the_iommu_ends_its_waits_and_is_given_up)
 
 KTEST(xhci_keyboard_report_errors_are_recovered_then_given_up)
 {
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     struct xhci_fake_status s;
@@ -788,7 +892,7 @@ static int hold_lock(void *argument)
 
 KTEST(xhci_describe_does_not_wait_for_a_long_command)
 {
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     KCHECK_EQ(xhci_test_fake_device(x, false), 0);
@@ -841,6 +945,7 @@ struct fake_camera {
     uint32_t fail_alt0;                 /* SET_INTERFACE 0 unanswered this often */
     const volatile uint32_t *configures; /* the controller's Configure count   */
     uint32_t configures_at_alt0;        /* ...when SET_INTERFACE 0 last came  */
+    uint32_t stops_begun;               /* SET_INTERFACE 0 requests come (atomic) */
 };
 
 static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint16_t value,
@@ -849,6 +954,8 @@ static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint
     struct fake_camera *c = context;
     if (type == 0x01 && request == 11) {            /* SET_INTERFACE */
         if (index == 1) {
+            if (value == 0)
+                __atomic_fetch_add(&c->stops_begun, 1, __ATOMIC_RELEASE);
             if (value == 0 && c->configures != NULL)
                 c->configures_at_alt0 = *c->configures;
             if (value == 0 && c->fail_alt0 != 0) {
@@ -946,7 +1053,7 @@ KTEST(a_usb_camera_streams_through_the_controller_and_turns_off)
     dma_get_stats(&before);
     camera_test_switch_persist(false);
     unsigned cameras = camera_test_devices();
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1151,7 +1258,7 @@ KTEST(a_failed_usb_camera_is_stopped_at_once_and_a_broken_ones_port_turned_off)
     dma_get_stats(&before);
     camera_test_switch_persist(false);
     unsigned cameras = camera_test_devices();
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1282,7 +1389,7 @@ KTEST(a_closing_camera_stream_races_the_switch_and_stop_safely)
     struct dma_stats before, after;
     dma_get_stats(&before);
     camera_test_switch_persist(false);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1433,7 +1540,7 @@ static bool stream_unconfigured(struct xhci *x, uint32_t ms)
 KTEST(a_usb_camera_whose_first_transfer_is_refused_tries_the_other_trb_forms)
 {
     camera_test_switch_persist(false);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1503,7 +1610,7 @@ KTEST(a_usb_camera_whose_first_transfer_is_refused_tries_the_other_trb_forms)
 KTEST(a_usb_camera_refused_on_a_multi_transaction_setting_falls_back_to_one)
 {
     camera_test_switch_persist(false);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1542,12 +1649,61 @@ KTEST(a_usb_camera_refused_on_a_multi_transaction_setting_falls_back_to_one)
     fake_xhci_stop(&f, x);
 }
 
+/* K1140 (a full `make test`): the test above failed at its second OPEN
+ * with -EBUSY. The failed stream was being stopped by the ender (which
+ * holds a reference while it stops the device), so the program's close
+ * was not the last reference, and the OPEN right after it found the old
+ * stream still `current`. An OPEN waits for a stream that is ending now
+ * (camera.c, AN OPEN WHILE A STREAM ENDS). Here the stop is slowed to 300
+ * ms and the close and OPEN come while the ender is inside it. */
+KTEST(a_camera_closed_while_its_failed_stream_is_stopped_opens_again)
+{
+    camera_test_switch_persist(false);
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    cam.slow_stop_ms = 300;
+    uint32_t begun = __atomic_load_n(&cam.stops_begun, __ATOMIC_ACQUIRE);
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 6, NULL, 0), 0);    /* it halts: the ender ends it */
+    for (int i = 0; i < 2000 && __atomic_load_n(&cam.stops_begun, __ATOMIC_ACQUIRE) == begun;
+         i++)
+        thread_sleep_ms(1);
+    /* Inside the ender's stop now (it holds its reference): the program's
+     * close is not the last one, and its OPEN comes at once. */
+    bool stopping = __atomic_load_n(&cam.stops_begun, __ATOMIC_ACQUIRE) != begun;
+    kobject_put(s);
+    s = NULL;
+    uint64_t t0 = timer_uptime_ms();
+    int again = camera_open(&who, &want, &s);
+    uint64_t waited = timer_uptime_ms() - t0;
+    uint8_t alt = __atomic_load_n(&cam.alt, __ATOMIC_ACQUIRE);
+    if (s != NULL)
+        kobject_put(s);
+    cam.slow_stop_ms = 0;
+    fake_xhci_stop(&f, x);
+    camera_test_switch_persist(true);
+    KCHECK(stopping);
+    KCHECK_EQ(again, 0);                            /* not -EBUSY */
+    KCHECK_EQ(alt, 3);                              /* the new stream runs */
+    KCHECK(waited < 5000);                          /* the old stop's time, not the limit */
+}
+
 KTEST(a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error)
 {
     struct dma_stats before, during, after;
     dma_get_stats(&before);
     camera_test_switch_persist(false);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1660,7 +1816,7 @@ KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
     struct dma_stats before, during, after;
     dma_get_stats(&before);
     camera_test_switch_persist(false);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1742,7 +1898,7 @@ KTEST(a_usb_camera_that_refuses_setting_zero_is_turned_off_and_reset)
     struct dma_stats before, after;
     dma_get_stats(&before);
     camera_test_switch_persist(false);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1800,7 +1956,7 @@ KTEST(a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt)
     struct dma_stats before, after;
     dma_get_stats(&before);
     camera_test_switch_persist(false);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     KCHECK(x != NULL);
     static uint8_t cfg[1024];
@@ -1914,7 +2070,7 @@ static bool disk_storm(bool wild, uint64_t seed, uint32_t *commands_out, uint64_
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     if (x == NULL)
         return false;
@@ -1991,7 +2147,7 @@ static bool keyboard_storm(bool wild, uint64_t seed, uint64_t *posted_out)
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     if (x == NULL)
         return false;
@@ -2037,7 +2193,7 @@ static bool camera_storm(bool wild, uint64_t seed, uint64_t *posted_out)
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
-    struct fake_xhci f;
+    static struct fake_xhci f;
     struct xhci *x = fake_xhci_start(&f);
     if (x == NULL)
         return false;
@@ -2090,4 +2246,98 @@ KTEST(a_usb_camera_survives_a_storm_of_hostile_transfer_events)
     KCHECK(camera_storm(true, 0x18CA0002ull, &posted));
     KCHECK(posted >= 500);
     camera_test_switch_persist(true);
+}
+
+/* K1070: a flapping port. Port 1 of the pretend controller says
+ * "connected, connect change" at every scan (its change bits are RAM:
+ * clearing them writes 1s, which stay), and its port never enables, so
+ * every attach fails at once. Before K1070 each connect change started
+ * the attach tries afresh: an attach at every scan, without end. Now the
+ * port gets `max` re-plugs in its window, then rests - and is tried
+ * again by itself once it has been still for the quiet time. */
+#define F_PORTSC1       (FAKE_OP + 0x400)
+
+KTEST(xhci_a_flapping_port_rests_after_its_replug_limit)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    enum { MAX = 3, QUIET_MS = 300 };
+    xhci_test_fake_replug_limits(x, MAX, 60000, QUIET_MS);
+    /* Connected, powered, high speed; CSC and PRC set (PRC: a port reset
+     * ends at once); PED never set: the attach fails at its reset. */
+    const uint32_t flapping = 1u | 1u << 9 | 3u << 10 | 1u << 17 | 1u << 21;
+    fset(&f, F_PORTSC1, flapping);
+    struct xhci_fake_status status;
+    for (int scan = 0; scan < 3 * MAX; scan++) {
+        fset(&f, F_PORTSC1, freg(&f, F_PORTSC1) | flapping);
+        xhci_test_fake_scan(x);
+    }
+    xhci_test_fake_status(x, &status);
+    KCHECK_EQ(status.attaches, (uint64_t)MAX);      /* not one per scan */
+    KCHECK(status.port_resting);
+    KCHECK(!status.device);
+
+    /* Still flapping: the rest goes on (each change pushes its end). */
+    thread_sleep_ms(QUIET_MS / 2);
+    fset(&f, F_PORTSC1, freg(&f, F_PORTSC1) | flapping);
+    xhci_test_fake_scan(x);
+    thread_sleep_ms(QUIET_MS / 2 + 50);
+    fset(&f, F_PORTSC1, freg(&f, F_PORTSC1) | flapping);
+    xhci_test_fake_scan(x);
+    xhci_test_fake_status(x, &status);
+    KCHECK_EQ(status.attaches, (uint64_t)MAX);
+    KCHECK(status.port_resting);
+
+    /* Still for the quiet time (no change bits): tried again, once. */
+    fset(&f, F_PORTSC1, 1u | 1u << 9 | 3u << 10);
+    thread_sleep_ms(QUIET_MS + 50);
+    xhci_test_fake_scan(x);
+    xhci_test_fake_status(x, &status);
+    KCHECK(!status.port_resting);
+    KCHECK_EQ(status.attaches, (uint64_t)MAX + 1);
+
+    fset(&f, F_PORTSC1, 0);                         /* unplugged */
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+}
+
+/*
+ * K1070 (audit 10, drivers): a bulk transfer took the first event for its
+ * endpoint as its own completion, whichever TRB it named - an earlier
+ * transfer's answer that came after the 5 ms drain of a time-out's
+ * recovery (or a hostile device's) ended it early, with the full length
+ * counted as moved. Now an event naming none of the transfer's TRBs is
+ * stale: passed over, counted, and the real completion (short by 100
+ * bytes here) is the one that counts.
+ */
+KTEST(a_usb_bulk_transfer_passes_over_an_earlier_transfers_late_event)
+{
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    f.storm_rings[3] = phys[3];                         /* bulk IN */
+    f.late_dci = 3;
+    uint64_t stale = xhci_test_stale_bulk_events();
+    __atomic_store_n(&f.late_step, 1, __ATOMIC_RELEASE);
+    uint32_t actual = 0;
+    uint32_t code = xhci_test_fake_bulk_in(x, 4096, &actual);
+    KCHECK_EQ(code, 1u);                                /* a short one: success */
+    KCHECK_EQ(actual, 4096u - 100u);                    /* the real answer's length */
+    KCHECK_EQ(f.late_step, 3u);
+    KCHECK_EQ(xhci_test_stale_bulk_events(), stale + 1);
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    KCHECK(!st.failed && !st.broken);
+    fake_xhci_stop(&f, x);
 }

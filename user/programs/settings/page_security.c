@@ -425,6 +425,8 @@ static const char *event_name(uint32_t kind)
     case SECURITY_EVENT_ROOT_DIALOG:      return "Root dialog";
     case SECURITY_EVENT_RUN_AS:           return "Run as";
     case SECURITY_EVENT_MICROPHONE:       return "Microphone";
+    case SECURITY_EVENT_CAMERA:           return "Camera";
+    case SECURITY_EVENT_ADMIN:            return "System change";
     case SECURITY_EVENT_ACCOUNT:          return "Account";
     case SECURITY_EVENT_NETWORK_REFUSED:  return "Network refused";
     case SECURITY_EVENT_NETWORK_BLOCKED:  return "Network blocked";

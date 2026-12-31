@@ -20,6 +20,7 @@
 #include "boot/build_info.h"
 #include "drivers/screen.h"
 #include "lib/string.h"
+#include "lib/sha256.h"                 /* secure_zero */
 #include "drivers/timer.h"
 #include "arch/x86_64/io.h"
 #include "arch/x86_64/cpu.h"
@@ -27,6 +28,7 @@
 #include "lib/time.h"
 #include "mm/kheap.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 #include "mm/pmm.h"
 #include "sched/thread.h"
 #include "arch/x86_64/percpu.h"
@@ -61,7 +63,6 @@
 #include "session/session.h"
 #include "mm/mem_stats.h"
 #include "sync/sync_stats.h"
-#include "proc/terminal.h"
 
 
 /* ---------------------------------------------------------------- commands */
@@ -88,15 +89,21 @@ static void cmd_uptime(const char *args)
 static void cmd_ps(const char *args)
 {
     (void)args;
-    enum { MAX_SHOWN = 64 };
-    struct thread_info *list = kmalloc(MAX_SHOWN * sizeof *list);
+    /* Every thread and every program (audit 13: a fixed 64 once hid the
+     * rest - the very one looked for, in a rescue). Room for the threads
+     * there are now and a few more; a bound, so a runaway count can't
+     * make the console ask for unbounded memory ("... and N more" then). */
+    enum { THREADS_SHOWN_MAX = 4096 };
+    struct sched_stats stats;
+    sched_get_stats(&stats);
+    size_t room = stats.threads + 32 < THREADS_SHOWN_MAX ? stats.threads + 32
+                                                         : THREADS_SHOWN_MAX;
+    struct thread_info *list = kmalloc(room * sizeof *list);
     if (list == NULL) {
         kprintf("ps: out of memory\n");
         return;
     }
-    size_t count = thread_snapshot(list, MAX_SHOWN);
-
-    struct sched_stats stats;
+    size_t count = thread_snapshot(list, room);
     sched_get_stats(&stats);
 
     kprintf("  ID  %-20s %-8s %3s %10s  %s\n", "NAME", "STATE", "ON", "CPU (ms)", "STACK USED");
@@ -119,10 +126,12 @@ static void cmd_ps(const char *args)
     kfree(list);
 
     /* And the user programs. */
-    struct process_info *procs = kmalloc(MAX_SHOWN * sizeof *procs);
-    if (procs == NULL)
+    struct process_info *procs = kmalloc(PROCESS_MAX_TOTAL * sizeof *procs);
+    if (procs == NULL) {
+        kprintf("ps: out of memory to list the programs\n");
         return;
-    count = process_snapshot(procs, MAX_SHOWN);
+    }
+    count = process_snapshot(procs, PROCESS_MAX_TOTAL);     /* all there can be */
     int64_t init_pid = 0;
     struct process *init = process_init_get();
     if (init != NULL) {
@@ -217,11 +226,14 @@ static void cmd_mem(const char *args)
     }
     mem_stats_print(kprintf, "", true);
 
-    enum { PROCESSES_SHOWN = 64 };
-    struct process_info *procs = kmalloc(PROCESSES_SHOWN * sizeof *procs);
-    if (procs == NULL)
+    /* Every program there can be (audit 13: 64 once, and "64 running"
+     * printed when there were more). */
+    struct process_info *procs = kmalloc(PROCESS_MAX_TOTAL * sizeof *procs);
+    if (procs == NULL) {
+        kprintf("mem: out of memory to list the programs\n");
         return;
-    size_t count = process_snapshot(procs, PROCESSES_SHOWN);
+    }
+    size_t count = process_snapshot(procs, PROCESS_MAX_TOTAL);
     uint64_t total_pages = 0;
     for (size_t i = 0; i < count; i++)
         total_pages += procs[i].memory_pages;
@@ -241,7 +253,7 @@ static void cmd_info(const char *args)
     cpu_info_feature_names(features, sizeof features);
     const char *hypervisor = cpu_hypervisor_name();
 
-    kprintf("Kovalen %s - a small x86_64 learning kernel\n", KOVALEN_VERSION);
+    kprintf("Kovalen %s - an x86-64 operating system\n", KOVALEN_VERSION);
     kprintf("Built:    %s%s%s\n", kovalen_build_date, kovalen_build_commit[0] ? ", commit " : "",
             kovalen_build_commit);
     kprintf("CPU:      %s\n", cpu->brand[0] ? cpu->brand : cpu->vendor);
@@ -325,13 +337,29 @@ static void cmd_sleep(const char *args)
     }
     if (*args == '\0')
         seconds = 3;
-    kprintf("Sleeping for %lu second(s)...\n", seconds);
-    thread_sleep_ms(seconds * 1000);
+    kprintf("Sleeping for %lu second(s)... (Ctrl+C wakes it)\n", seconds);
+    /* In 100 ms steps, watching Ctrl+C (audit 13: `sleep 86400` once held
+     * the console for a day). */
+    uint64_t mark = shell_break_mark();
+    uint64_t deadline = timer_deadline_ms(seconds * 1000);
+    while (timer_ticks() < deadline) {
+        if (shell_break_pressed(mark)) {
+            kprintf("Woken by Ctrl+C.\n");
+            return;
+        }
+        uint64_t left = timer_ticks_to_ms(deadline - timer_ticks());
+        thread_sleep_ms(left < 100 ? (left > 0 ? left : 1) : 100);
+    }
     kprintf("Awake!\n");
 }
 
+#ifndef KOVALEN_RELEASE
 /*
- * Deliberately crash, to see the crash reporting in action. Each kind
+ * Deliberately crash, to see the crash reporting in action. Only in the
+ * development kernel: a release kernel has no `crash` (audit 13, security
+ * finding 11 - a panic on purpose, without the save of a shutdown, is not
+ * a command for a machine in use; the kernel tests reach the crash paths
+ * directly). Each kind
  * exercises a different part of the error handling:
  *   divide    - a simple CPU exception (divide by zero)
  *   pagefault - reading memory that isn't mapped
@@ -418,6 +446,7 @@ static void cmd_crash(const char *args)
                 "Each stops the kernel with an error report.\n");
     }
 }
+#endif /* !KOVALEN_RELEASE */
 
 /*
  * HOW TO ADD A COMMAND
@@ -697,9 +726,11 @@ static const struct command commands[] = {
       "save everything and restart the computer", NULL },
     { "shutdown", cmd_shutdown, CAT_POWER,    0,
       "save everything and switch the computer off", NULL },
-    /* CAT_DEBUG */
+#ifndef KOVALEN_RELEASE
+    /* CAT_DEBUG: the development kernel's only (see cmd_crash). */
     { "crash",    cmd_crash,    CAT_DEBUG,    ROOT,
       "crash on purpose: divide|pagefault|stack|overflow|mutex|assert", NULL },
+#endif
 };
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
@@ -720,6 +751,15 @@ static int rescue_override = -1;
 void shell_test_rescue(int rescue)
 {
     rescue_override = rescue;
+}
+
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool shell_test_rescue_disarm(void)
+{
+    bool was = rescue_override >= 0;
+    rescue_override = -1;
+    return was;
 }
 
 static bool in_rescue(void)
@@ -914,6 +954,18 @@ void shell_execute(char *line)
     if (*line == '\0')
         return;                     /* empty line: do nothing */
 
+    /* A shutdown or restart is on its way (shell/power.h): nothing new
+     * starts - a mount, a disk change or a program now would be cut off
+     * by the disks being switched off (audit 13). */
+    if (power_shutting_down()) {
+        struct power_state state;
+        power_state_get(&state);
+        kprintf("The computer is %s (now: %s): no commands are taken any more.\n",
+                state.action == POWER_RESTART ? "restarting" : "shutting down",
+                power_phase_name(state.phase));
+        return;
+    }
+
     /* Split "echo hello world" into name "echo" and args "hello world". */
     char *args = line;
     while (*args && *args != ' ')
@@ -949,38 +1001,6 @@ void shell_execute(char *line)
     kprintf("Unknown command '%s'. Type 'help' for a list.\n", line);
 }
 
-/*
- * A terminal window learns where the shell is from two escape codes the
- * console doesn't need (xterm's "operating system commands"):
- *     ESC ] 7 ; file://kovalen/disk/docs BEL    the working directory
- *     ESC ] 0 ; /disk/docs BEL                  the title (tab, window)
- * The Terminal names its tab after it, opens new tabs and Files there.
- * In the path, '%', ' ' and control bytes are written %XX (as in a URL);
- * the title just gets '?' for control bytes (they would end the code).
- */
-static void tell_terminal_where(const char *cwd)
-{
-    char url[FILE_PATH_MAX * 3 + 1];
-    char title[FILE_PATH_MAX];
-    size_t n = 0, t = 0;
-    for (const char *p = cwd; *p && n + 4 < sizeof url; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c <= ' ' || c == '%' || c == 0x7F) {
-            static const char hex[] = "0123456789ABCDEF";
-            url[n++] = '%';
-            url[n++] = hex[c >> 4];
-            url[n++] = hex[c & 15];
-        } else {
-            url[n++] = (char)c;
-        }
-        if (t + 1 < sizeof title)
-            title[t++] = c < ' ' || c == 0x7F ? '?' : (char)c;
-    }
-    url[n] = '\0';
-    title[t] = '\0';
-    kprintf("\x1b]7;file://kovalen%s\x07\x1b]0;%s\x07", url, title);
-}
-
 /* "alice@kovalen:/disk3>" - the account, the working directory (so `cd`
  * needs no message of its own), and '>' for an ordinary account, '#' for
  * root: the Unix sign that care is needed. Also the line editor's prompt
@@ -988,8 +1008,6 @@ static void tell_terminal_where(const char *cwd)
 void shell_prompt(void)
 {
     struct shell_session *session = shell_session();
-    if (session->terminal != NULL)
-        tell_terminal_where(session->cwd);
     struct cred me = cred_current();
     char name[ACCOUNT_NAME_MAX];
     account_user_name(me.uid, name, sizeof name);
@@ -1010,7 +1028,10 @@ static void shell_loop(struct shell_session *session)
         shell_color(SHELL_GRAY);
         if (!session->ended)
             shell_execute(line);
-        if (session->terminal == NULL && session_logout_requested())
+        /* The line is not left on the stack for the next one to find
+         * (audit 13): a command may have had a secret in it. */
+        secure_zero(line, sizeof line);
+        if (session_logout_requested())
             session->ended = true;
     }
 }
@@ -1033,40 +1054,4 @@ void shell_console_reset(const char *cwd)
     line_history_clear(&session->history);
     strlcpy(session->cwd, cwd, sizeof session->cwd);
     session->ended = false;
-}
-
-/*
- * A terminal window's shell (proc/terminal.c starts a kernel thread here,
- * running as the window's user). Its own session: working directory,
- * history, `su`s and jobs. It ends with `exit`, or when the window
- * closes; then its jobs are stopped and the window is told.
- */
-void shell_terminal_main(struct terminal *t, const char *cwd)
-{
-    struct thread *self = thread_current();
-    struct shell_session *session = kzalloc(sizeof *session);
-    if (session == NULL) {
-        terminal_shell_ended(t);
-        terminal_put(t);
-        return;
-    }
-    session->terminal = t;
-    strlcpy(session->cwd, cwd, sizeof session->cwd);
-    self->terminal = t;                 /* from here on kprintf goes there */
-    self->shell_session = session;
-
-    kprintf("Kovalen shell. Type 'help' to see what you can do, 'exit' to close.\n\n");
-    if (shell_is_root())
-        shell_recovery_key_reminder();
-    shell_loop(session);
-
-    jobs_release_all();
-    /* Leave the account as it was, for whatever runs on this thread. */
-    while (session->su_depth > 0)
-        cred_set_current(session->su_stack[--session->su_depth]);
-    self->terminal = NULL;
-    self->shell_session = NULL;
-    terminal_shell_ended(t);
-    terminal_put(t);
-    kfree(session);
 }

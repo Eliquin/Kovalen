@@ -156,7 +156,7 @@ static int64_t status_op(uint64_t handle, uint64_t out)
 static int64_t spawn_request(const struct process_spawn *request_in,
                              const struct process_spawn_env *request_env,
                              uint64_t out_user, struct rgroup *group, const struct cred *as,
-                             char *path_out, size_t path_size);
+                             const struct spawn_log *log);
 
 _Static_assert(PROCESS_SPAWN_AS_NAME_MAX == ACCOUNT_NAME_MAX, "abi/process.h: a name's size");
 _Static_assert(PROCESS_SPAWN_AS_PASSWORD_MAX == ACCOUNT_PASSWORD_MAX + 1,
@@ -180,7 +180,7 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup 
     if (group != NULL && !with_env && (request_env.envp != 0 || request_env.envc != 0))
         return -EINVAL;                 /* the ABI's rule: unused means 0 */
     return spawn_request(&request, with_env ? &request_env : NULL, out_user, group, NULL,
-                         NULL, 0);
+                         NULL);
 }
 
 /*
@@ -283,13 +283,12 @@ static int64_t spawn_as_op(uint64_t request_user, uint64_t out_user)
         goto out;
     }
     secure_zero(r.password, sizeof r.password);
-    char started[FILE_PATH_MAX];
-    started[0] = '\0';
-    result = spawn_request(&r.spawn, NULL, out_user, NULL, &target, started, sizeof started);
-    if (result >= 0) {
-        security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
-                       "started %s as %s (process %ld)", started, r.account, (long)result);
-    } else {
+    /* A start is logged by the spawn itself, with the path and every
+     * argument it really started with (audit 13: what ran as the account
+     * was not recorded, only the program). */
+    const struct spawn_log log = { SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account };
+    result = spawn_request(&r.spawn, NULL, out_user, NULL, &target, &log);
+    if (result < 0) {
         security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
                        "could not start %s as %s: %ld", program, r.account, (long)result);
         /* The password was right: a program the account may not run (or
@@ -308,12 +307,12 @@ out:
  * `as`: PROCESS_SPAWN_AS's account (the caller checked the request's
  * numbers are SAME_ACCOUNT); the child then gets that account's default
  * environment, and without a working folder named, the caller's when the
- * account may enter it, else "/". `path_out` (may be NULL): the program's
- * path as the kernel started it. */
+ * account may enter it, else "/". `log` (may be NULL): the start goes into
+ * the security log (syscall_spawn.h). */
 static int64_t spawn_request(const struct process_spawn *request_in,
                              const struct process_spawn_env *request_env,
                              uint64_t out_user, struct rgroup *group, const struct cred *as,
-                             char *path_out, size_t path_size)
+                             const struct spawn_log *log)
 {
     const struct process_spawn request = *request_in;
     bool with_env = request_env != NULL;
@@ -438,7 +437,8 @@ static int64_t spawn_request(const struct process_spawn *request_in,
     if (result >= 0)
         result = spawn_from_user_with(request.program, request.argv, request.argc, &std, cwd,
                                       &cred, flags,
-                                      with_env || as != NULL ? &env : NULL, group, &child);
+                                      with_env || as != NULL ? &env : NULL, group, log,
+                                      &child);
     env_free(&env);
     pipe_spawn_std_put(&std);
     if (result < 0) {
@@ -446,8 +446,6 @@ static int64_t spawn_request(const struct process_spawn *request_in,
         return result;
     }
 
-    if (path_out != NULL)
-        strlcpy(path_out, child->path, path_size);  /* fixed at its start */
     kobject_init(&o->object, KOBJECT_PROCESS, &process_object_ops);
     o->process = child;                 /* SPAWN_HOLD's reference */
     __atomic_add_fetch(&objects_live, 1, __ATOMIC_RELAXED);

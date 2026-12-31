@@ -67,6 +67,12 @@ void ip_init(void);
  * -ENOBUFS... A lost packet is not an error: the transports cope. */
 int  ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
              const void *packet, size_t length);
+/* The same with IP_SEND_* flags. IP_SEND_MAY_FRAGMENT: a TCP segment
+ * without "don't fragment" (a path below TCP's floor, K1071; other
+ * protocols never set it). */
+int  ip_send_flags(uint32_t source, uint32_t destination, uint8_t protocol,
+                   const void *packet, size_t length, uint32_t flags);
+#define IP_SEND_MAY_FRAGMENT    0x1
 
 /* For a socket: which of our addresses talks to `destination`, and the
  * largest IP packet that goes there unfragmented. 0 or an error. */
@@ -106,6 +112,20 @@ void ip_input_packet(const uint8_t *ip, size_t length);
 void ip_kick(void);
 void tcp_timer_hint(uint64_t when);
 
+/* K1071: an adapter's address `address` went (released: `error`
+ * -ENETDOWN; replaced by another: -EADDRNOTAVAIL). Called by
+ * net_set_address with net_lock held; the inet thread ends the TCP
+ * connections on it (tcp_address_gone) - a replaced one's at once, a
+ * released one's after ip_address_grace_ms if it is still not ours (ip.c,
+ * ADDRESSES THAT WENT). ip_address_back: it is an adapter's again (also
+ * net_set_address): its note goes. */
+void ip_address_gone(uint32_t address, int error);
+void ip_address_back(uint32_t address);
+extern uint32_t ip_address_grace_ms;    /* 60 s; the tests shorten it */
+/* Is `address` still one a connection may use: ours, or the test link's
+ * while a test has it? */
+bool ip_address_still_usable(uint32_t address);
+
 /* Reassembly of fragments (exposed for the tests). Returns the whole
  * datagram (header + data) in *out (kmalloc'd, the caller frees) when
  * this fragment completed one, else NULL. */
@@ -119,7 +139,11 @@ uint8_t *ip_reassemble_on(const uint8_t *ip, size_t length, uint32_t adapter, ui
 uint64_t ip_reassembly_expire(uint64_t now_ms);   /* the next expiry, or UINT64_MAX */
 size_t   ip_reassembly_pending(void);
 void     ip_reassembly_flush(void);
-#define IP_REASSEMBLY_SLOTS     4
+#define IP_REASSEMBLY_SLOTS     8       /* datagrams being put together at once */
+#define IP_REASSEMBLY_PER_SOURCE 2      /* ...of them from one sender (K1071): its
+                                         * next one replaces its own oldest, so
+                                         * one sender's flood of first pieces
+                                         * can't push everyone else's out   */
 #define IP_REASSEMBLY_TIMEOUT   30000   /* ms, RFC 791 suggests 15 s or more */
 
 /* A test link (ip.c): while set, packets to 192.0.2.0/24 and
@@ -146,6 +170,7 @@ struct ip_stats {
     uint64_t zero_source;               /* from 0.0.0.0, not a DHCP answer  */
     uint64_t reassembly_options;        /* first pieces with options refused */
     uint64_t reassembly_refused_pieces; /* later pieces of those, dropped at once (K405) */
+    uint64_t reassembly_source_limited; /* a sender's own oldest given way (K1071) */
 };
 void ip_get_stats(struct ip_stats *out);
 
@@ -187,6 +212,12 @@ struct tcp_conn {
     uint16_t mss;                       /* the most data we put in a segment */
     uint16_t peer_mss;                  /* what the peer's SYN allowed       */
     uint16_t path_mss;                  /* what our route allows             */
+    /* K1071, path MTU (tcp.c PATH MTU): lowered by an ICMP at
+     * pmtu_lowered_at (tcp_now), raised again TCP_PMTU_RAISE_MS later;
+     * pmtu_may_fragment: held at the floor, sent without "don't
+     * fragment". */
+    bool     pmtu_lowered, pmtu_may_fragment;
+    uint64_t pmtu_lowered_at;
     /* RFC 7323 timestamps (K401; tcp.c TIMESTAMPS). ts_ok: both SYNs
      * carried the option, so every segment does; syn_ts: the peer's SYN
      * did (our SYN-ACK offers it back). Our TSval is tcp_now() +
@@ -288,6 +319,15 @@ struct sock {
      * because no grant of its covers the peer (security/agents.c,
      * INCOMING). inet_lock. */
     uint32_t agent_refused;
+    /* K1071 (audit 11): the agent whose program made the socket (0: none).
+     * A listener of an agent's program judges each SYN by its grants
+     * before any answer goes out - a peer they don't cover no longer
+     * completes a handshake (and learns the port is open) only to be reset
+     * at accept. The accept still judges by the accepting program's agent
+     * (a socket can be handed on). The record of a SYN refusal is written
+     * by the inet thread, for the socket's owner (socket.c SYN REFUSALS'
+     * RECORDS; fresh review r2: before, only at the next accept). */
+    uint32_t agent;
     /* K420: a TCP connection this machine started (sock_connect), and for
      * whom the outgoing check decided: SOCK_OUT_PROGRAM (a system program
      * or an app: its app's list) or SOCK_OUT_AGENT (an agent's program:
@@ -320,6 +360,8 @@ void sock_close(struct sock *s);                /* the creator's reference */
 /* Tests only (agents_reach_test.c): called in SOCKET_ACCEPT between the
  * agent check and the install, with agent_map_lock held. NULL: none. */
 void sock_test_agent_accept_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool sock_test_agent_accept_hook_disarm(void);
 int  sock_bind(struct sock *s, uint32_t address, uint16_t port);
 int  sock_listen(struct sock *s, uint32_t backlog);
 int  sock_accept(struct sock *s, struct sock **out);
@@ -358,6 +400,14 @@ struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remot
                              uint16_t remote_port);
 struct sock *sock_lookup_tcp_listener(uint32_t local, uint16_t local_port);  /* NULL: none */
 struct sock *sock_new_child(struct sock *listener);    /* NULL: no memory */
+/* K1071, inet_lock held: may a SYN (or a returning cookie) from `peer`
+ * start a connection on listener `l`? (Its agent's grants; socket.c.) */
+bool sock_listener_admits(struct sock *l, uint8_t adapter, uint32_t peer, uint16_t peer_port);
+/* The inet thread (no lock held): write the agents' records of the SYNs
+ * their listeners refused (socket.c SYN REFUSALS' RECORDS). The count of
+ * notes a full queue dropped (tests, diagnostics). */
+void sock_flush_syn_notes(void);
+uint64_t sock_syn_notes_dropped(void);
 uint16_t sock_ephemeral_port(uint32_t type);           /* 0: none free  */
 /* Buffers for a connection, counted against the system's socket memory:
  * the socket's sizes, or (a child nobody accepted yet) `send` and
@@ -437,6 +487,11 @@ int  tcp_connect(struct sock *s);               /* sends the SYN          */
 void tcp_user_close(struct sock *s);            /* the handle was closed  */
 void tcp_shutdown_write(struct sock *s);        /* queue a FIN            */
 void tcp_abort(struct sock *s, int error);      /* RST, and forget it     */
+/* K1071 (the inet thread, no lock held): end, with `error`, every
+ * connection whose own address is `address` - or, for 0, every one whose
+ * address is no longer usable (ip_address_still_usable) - unless it is
+ * ours again. Listeners and TIME_WAIT stay. Returns how many ended. */
+size_t tcp_address_gone(uint32_t address, int error);
 void tcp_output(struct sock *s);                /* send what may be sent  */
 void tcp_send_window_update(struct sock *s);    /* after the program read */
 void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length);
@@ -543,6 +598,14 @@ extern uint32_t tcp_keepalive_idle_ms;
                                          * for this long: reset             */
 #define TCP_COOKIE_PERIOD_MS 64000      /* a SYN cookie's key lives two of these */
 #define TCP_DEFAULT_MSS     536         /* RFC 9293, without an MSS option   */
+/* Path MTU (K1071; tcp.c PATH MTU). A router's "fragmentation needed"
+ * lowers a connection's segments, never below TCP_PMTU_MIN: an MTU
+ * reported lower (or 0, from a router older than RFC 1191) holds the
+ * connection at the floor with "don't fragment" off, so a really small
+ * link fragments it instead of losing it. TCP_PMTU_RAISE_MS after the
+ * last lowering the route's own size is tried again (RFC 1191 6.3). */
+#define TCP_PMTU_MIN        552         /* 512 bytes of data + 40 of headers */
+#define TCP_PMTU_RAISE_MS   600000      /* RFC 1191 6.3: "10 minutes"       */
 #define TCP_RESETS_PER_S    100         /* resets to the network, all together */
 #define TCP_ACKS_PER_S      20          /* per connection: ACKs that answer
                                          * segments outside the window      */
@@ -550,18 +613,27 @@ extern uint32_t tcp_keepalive_idle_ms;
                                          * program holds may send, then it
                                          * is given up                       */
 
-/* The counters are bumped with atomics where inet_lock may not be held. */
+/* The counters. Every one is _Atomic (K1071, audit 11 net-correctness 8):
+ * they are bumped both under inet_lock and outside it (a segment's first
+ * checks, resets to unknown peers), and a plain ++ beside an atomic add
+ * lost counts - honest machine-readable state must not. With the type,
+ * every ++ is an atomic add; a plain one can't be written by mistake. */
 struct tcp_stats {
-    uint64_t segments_in, segments_out, retransmits, fast_retransmits, timeouts,
+    _Atomic uint64_t segments_in, segments_out, retransmits, fast_retransmits, timeouts,
              resets_in, resets_out, challenge_acks, bad_checksum, dropped,
              syn_dropped, active_opens, passive_opens, ooo_segments,
              resets_limited, acks_limited, orphans_given_up, cookies_sent,
              cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts,
              random_not_ready, cookies_unready,
              paws_dropped, ts_missing_dropped;  /* K401: RFC 7323 5.3 R1, 3.2 */
-    uint64_t time_wait_records,         /* K1059: sockets turned into records  */
+    _Atomic uint64_t time_wait_records,         /* K1059: sockets turned into records  */
              time_wait_evicted,         /* ... the oldest given way, table full */
              time_wait_reopened;        /* K1060: ended by a newer SYN          */
+    _Atomic uint64_t address_gone,              /* K1071: ended, their address went     */
+             pmtu_lowered,              /* ... path MTU lowered by an ICMP      */
+             pmtu_floored,              /* ... of those, held at the floor      */
+             pmtu_raised;               /* ... raised again after the quiet time */
+    _Atomic uint64_t agent_syn_refused;         /* K1071: SYNs an agent's grants refused */
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;

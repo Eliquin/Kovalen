@@ -1,8 +1,10 @@
 /*
  * view_power.c - the Power page: the battery in detail, the power drawn
  * over the last ten minutes, the charger, the lid and the low-battery
- * levels the kernel acts on, the display backlight as the firmware sees it,
- * and the fans (the firmware's).
+ * levels the kernel acts on, the display backlight (the level Kovalen set
+ * and how - the Intel GPU's PWM, the firmware's _BCM or software - with
+ * the firmware's own view, _BQC, beside it: K1048), and the fans (the
+ * firmware's).
  *
  * The power kit's cards (docs/POWER.md): where the power goes (the
  * battery, the package and its parts side by side - never added - the
@@ -24,6 +26,8 @@
  * doesn't pull the average down.
  */
 #include "sysmon.h"
+
+#define DOT " \xC2\xB7 "
 
 #define ROW(rows, n, max, l, c, ...) do { if ((n) < (max)) {                         \
         strlcpy((rows)[n].label, (l), sizeof (rows)[n].label);                         \
@@ -147,17 +151,71 @@ size_t power_policy_rows(const struct snapshot *snap, struct info_row *rows, siz
     return n;
 }
 
-/* The backlight card's rows. */
+/* K1048: the level Kovalen set, and how (HWINFO_ENERGY: the power kit's
+ * backlight report, src/drivers/backlight.h). The firmware's _BQC is not
+ * it: Kovalen dims through the Intel GPU's PWM where it can, which the
+ * firmware never hears of (on the Legion _BQC stays at 100 at any
+ * brightness). */
+static void backlight_set_rows(const struct snapshot *snap, struct info_row *rows, size_t *n,
+                               size_t max)
+{
+    if (!snap->kit_valid) {
+        ROW(rows, *n, max, "Brightness", KUI_C_DISABLED, "not reported by this kernel");
+        return;
+    }
+    const struct hwinfo_energy *e = &snap->energy;
+    char level[24];
+    if (e->backlight_percent == HWINFO_POWER_UNKNOWN || !(e->backlight_flags & HWINFO_BL_SET))
+        strlcpy(level, "not set since start", sizeof level);
+    else
+        snprintf(level, sizeof level, "%u %%", e->backlight_percent);
+    switch (e->backlight_way) {
+    case HWINFO_BL_INTEL:
+        ROW(rows, *n, max, "Brightness", KUI_C_TEXT, "%s" DOT "the Intel GPU's PWM", level);
+        if (!(e->backlight_flags & HWINFO_BL_READ) || e->backlight_frequency == 0) {
+            ROW(rows, *n, max, "PWM duty", KUI_C_DISABLED, "its registers could not be read");
+        } else {
+            /* The duty out of the period, as the panel gets it (already
+             * the right way up for an inverted PWM), to a tenth. */
+            uint64_t permille = (uint64_t)e->backlight_duty * 1000u / e->backlight_frequency;
+            ROW(rows, *n, max, "PWM duty", KUI_C_TEXT, "%u of %u (%u.%u %%)%s%s",
+                e->backlight_duty, e->backlight_frequency, (unsigned)(permille / 10),
+                (unsigned)(permille % 10),
+                (e->backlight_flags & HWINFO_BL_PWM_ON) ? "" : DOT "the PWM is off",
+                (e->backlight_flags & HWINFO_BL_PANEL_ON) ? "" : DOT "the panel's power is off");
+        }
+        break;
+    case HWINFO_BL_ACPI:
+        ROW(rows, *n, max, "Brightness", KUI_C_TEXT, "%s" DOT "the firmware's _BCM", level);
+        break;
+    case HWINFO_BL_NONE:
+        ROW(rows, *n, max, "Brightness", KUI_C_TEXT, "%s" DOT "dimmed in software (no "
+            "backlight control found)", level);
+        break;
+    default:
+        ROW(rows, *n, max, "Brightness", KUI_C_TEXT_2, "%s" DOT "the way is chosen when the "
+            "slider first moves", level);
+        break;
+    }
+}
+
+/* The backlight card's rows: the level Kovalen set and how (K1048), then
+ * the firmware's view - its levels and _BQC. */
 size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, size_t max)
 {
     size_t n = 0;
     const struct hwinfo_firmware *f = &snap->firmware;
-    if (!snap->firmware_valid) {
+    if (!snap->firmware_valid && !snap->kit_valid) {
         ROW(rows, n, max, "Backlight", KUI_C_DISABLED, "not read (no AML interpreter)");
         return n;
     }
+    backlight_set_rows(snap, rows, &n, max);
+    if (!snap->firmware_valid) {
+        ROW(rows, n, max, "Firmware (_BQC)", KUI_C_DISABLED, "not read (no AML interpreter)");
+        return n;
+    }
     if (!(f->backlight_flags & HWINFO_BACKLIGHT_PRESENT)) {
-        ROW(rows, n, max, "Backlight", KUI_C_DISABLED,
+        ROW(rows, n, max, "Firmware", KUI_C_DISABLED,
             "no display with ACPI brightness levels (_BCL)");
         return n;
     }
@@ -173,19 +231,17 @@ size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, 
     }
     if (f->backlight_flags & HWINFO_BACKLIGHT_CURRENT)
         /* The kernel reads _BQC every 10 s: a level older than two reads
-         * is the last good one, kept while reads failed (K653). */
-        ROW(rows, n, max, "Now (_BQC)", KUI_C_TEXT, "%u%s", f->backlight_current,
+         * is the last good one, kept while reads failed (K653). It is the
+         * firmware's view only: dimming through the Intel PWM never
+         * reaches it (K1048). */
+        ROW(rows, n, max, "Firmware (_BQC)", KUI_C_TEXT_2, "%u%s", f->backlight_current,
             f->backlight_age_ms > 20000 ? " (an older reading)" : "");
     else
-        ROW(rows, n, max, "Now (_BQC)", KUI_C_DISABLED, "not reported by the firmware");
-    ROW(rows, n, max, "The slider", KUI_C_TEXT_2, "sets the Intel GPU's backlight if it can, else "
-        "_BCM, else dims in software; `acpi backlight` says which");
+        ROW(rows, n, max, "Firmware (_BQC)", KUI_C_DISABLED, "not reported by the firmware");
     return n;
 }
 
 /* ------------------------------------------------------- the power kit -- */
-
-#define DOT " \xC2\xB7 "
 
 static const struct sensor *sensor_of(const struct snapshot *snap, const char *key)
 {

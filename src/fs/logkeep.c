@@ -193,6 +193,14 @@ void logkeep_detach(void)
     mutex_unlock(&keeper_lock);
 }
 
+bool logkeep_mount_path(char *out, size_t size)
+{
+    mutex_lock(&keeper_lock);
+    bool ok = started && mount_path[0] != '\0' && strlcpy(out, mount_path, size) < size;
+    mutex_unlock(&keeper_lock);
+    return ok;
+}
+
 bool logkeep_previous_path(char *out, size_t size)
 {
     mutex_lock(&keeper_lock);

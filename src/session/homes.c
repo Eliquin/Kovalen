@@ -975,6 +975,13 @@ void homes_test_retire_hook(void (*hook)(void))
     __atomic_store_n(&retire_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool homes_test_retire_hook_disarm(void)
+{
+    return __atomic_exchange_n(&retire_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size)
 {
     char path[FILE_PATH_MAX];

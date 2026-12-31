@@ -60,6 +60,22 @@ void command_print(struct command *c, const char *format, ...)
     command_write(c, text, n);
 }
 
+int command_print_secret(struct command *c, const char *text)
+{
+    command_flush(c);                   /* the lines keep their order */
+    size_t length = strlen(text), done = 0;
+    while (done < length) {
+        long n = syscall3(SYS_CONSOLE_WRITE, text + done, length - done,
+                          CONSOLE_WRITE_SCREEN_ONLY);
+        if (n < 0)
+            return (int)n;
+        if (n == 0)
+            return -EPIPE;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
 /* Text for standard error: handle 2 when kosh gave one, else the
  * console. Standard output is flushed first, so the lines keep their
  * order on a screen that shows both. */

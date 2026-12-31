@@ -13,6 +13,7 @@
 
 /* In user_entry.asm: the copies that may fault. */
 long user_copy_raw(void *destination, const void *source, size_t count);
+long user_touch_writable_raw(void *address);
 long user_strnlen_raw(const char *string, size_t max);
 
 /*
@@ -115,6 +116,24 @@ int user_fault_in_readable(const void *user_source, size_t size)
          at = (at & ~(uintptr_t)(PAGE_SIZE - 1)) + PAGE_SIZE) {
         uint8_t byte;
         if (copy_from_user(&byte, (const void *)at, 1) < 0)
+            return -EFAULT;
+    }
+    return 0;
+}
+
+int user_fault_in_writable(void *user_destination, size_t size)
+{
+    check_may_sleep("user_fault_in_writable", (uintptr_t)__builtin_return_address(0));
+    uintptr_t address = (uintptr_t)user_destination;
+    if (!user_range_ok(address, size) || range_has_no_access_page(address, size))
+        return -EFAULT;
+    uintptr_t end = address + size;     /* user_range_ok: no wrap */
+    for (uintptr_t at = address; at < end;
+         at = (at & ~(uintptr_t)(PAGE_SIZE - 1)) + PAGE_SIZE) {
+        user_access_begin();
+        long result = user_touch_writable_raw((void *)at);
+        user_access_end();
+        if (result < 0)
             return -EFAULT;
     }
     return 0;

@@ -104,7 +104,11 @@ static void grid_for(const struct desk_icon_prefs *p, struct desk_grid *g)
     work_area_of(sw, sh, &x, &y, &w, &h, &edge, &thickness);
     struct system_prefs sp;
     app_system_prefs(&sp);
-    desk_grid_make(g, p, x, y, w, h, system_prefs_scale(sp.scale), 0);
+    uint32_t scale = system_prefs_scale(sp.scale);
+    /* The names' font as the desktop takes it (K1024, icons.c
+     * label_font), so the room counted here is the desktop's. */
+    const struct gfx_font *f = gfx_font_get(GFX_FONT_SANS, desk_label_px(p->size, scale));
+    desk_grid_make(g, p, x, y, w, h, scale, 2 * f->line_height + 2);
 }
 
 /* The preview: the screen at a small scale - the plain wallpaper, the

@@ -134,7 +134,11 @@ details are not its to see). Enough to tell the person why it can't act
 
 **Never allowed, whatever it holds** (no "tool" grant exists yet, PLAN.md
 debt): the screen, the keyboard and mouse (but for the owner record
-above), the clipboard, sound, disks
+above; `SYS_INPUT_STATE` too - the keys held now and the pointer: its
+root exception in `src/proc/syscall_input.c` asks no agent question, and
+needs none, because this call gate refuses the call with `-EACCES` before
+it runs, and an agent never has root's uid; K1072, pinned by
+`agent_calls_outside_its_lot_are_refused`), the clipboard, sound, disks
 and volumes, the session, accounts, logging in, the machine's power and
 clock, the list of programs and their details, the list of every
 program's sockets and the connection log (`SOCKET_LIST`, netstat;
@@ -273,9 +277,13 @@ serves) in the grant's ports. So `net tcp to 10.0.0.5 port 8080` lets
 no exception: an agent serving on 127.0.0.1 needs a grant naming
 127.0.0.1. A connection from anyone else is reset before the agent sees
 it, a datagram dropped unread (`src/net/socket.c`, `incoming_allowed`);
-each is counted on the socket and recorded (rule `net-incoming`) at the
-1st, 2nd, 4th, 8th... refusal on that socket, so a peer flooding an
-agent's port can't flood its log. Another program reading the same
+a listener the agent's program made answers no SYN from such a peer at
+all (K1071: no SYN-ACK, and no TIME_WAIT of an earlier connection ends
+for it). Each is counted on the socket and recorded (rule `net-incoming`)
+at the 1st, 2nd, 4th, 8th... refusal on that socket, so a peer flooding
+an agent's port can't flood its log; a refused SYN is recorded by the
+network thread at once, for the listener's owner, whether or not the
+program ever calls accept (fresh review r2 of K1071). Another program reading the same
 socket is judged by its own rules, not the agent's.
 
 ### 2.3 Revocation

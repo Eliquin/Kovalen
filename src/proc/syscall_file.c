@@ -247,6 +247,13 @@ void file_test_agent_open_hook(void (*hook)(void))
     __atomic_store_n(&agent_open_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool file_test_agent_open_hook_disarm(void)
+{
+    return __atomic_exchange_n(&agent_open_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 FILE_SYSCALL(sys_file_read)
 {
     UNUSED3(a4, a5, 0);

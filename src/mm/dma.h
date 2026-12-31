@@ -86,10 +86,17 @@ void dma_free_coherent(void *virt, size_t bytes);
  * offset into the first page included) and the same `bytes`. Unmapping
  * what is not mapped that way, or a mapping whose dma_map_phys has not
  * returned yet, or one being unmapped already, is a driver bug: a panic.
+ * dma_unmap_phys returns 0 when the pages are the caller's to reuse again,
+ * or -EIO when the device's IOMMU unit failed and did not confirm the
+ * unmap (K1070): the device may still reach them, so the caller must
+ * NEVER reuse or free them - keep them out of circulation for the boot
+ * (fresh review r2 of K1070). The result can't be ignored (the compiler
+ * refuses).
  */
 int  dma_map_phys(const struct pci_device *dev, phys_addr_t phys, size_t bytes,
                   unsigned direction, dma_addr_t *device_address);
-void dma_unmap_phys(const struct pci_device *dev, dma_addr_t device_address, size_t bytes);
+__attribute__((warn_unused_result))
+int  dma_unmap_phys(const struct pci_device *dev, dma_addr_t device_address, size_t bytes);
 
 /* Is there a finished mapping for `dev` that dma_unmap_phys(dev,
  * device_address, bytes) would undo? (For the tests and for checks.) */
@@ -101,6 +108,11 @@ struct dma_stats {
     size_t   mappings;          /* dma_map_phys mappings in place         */
     uint64_t mapped_pages;
     uint64_t failures;          /* allocations or mappings refused        */
+    /* Pages of freed buffers kept out of circulation for the rest of the
+     * boot: their IOMMU unit failed, so it may still translate to them
+     * (K1070; iommu_unmap's IOMMU_UNMAP_UNCONFIRMED). */
+    uint64_t kept_pages;
+    uint64_t unconfirmed_unmaps;    /* dma_unmap_phys whose unit failed  */
 };
 void dma_get_stats(struct dma_stats *out);
 

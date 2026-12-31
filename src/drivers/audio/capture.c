@@ -920,6 +920,17 @@ void capture_test_inject_errors(unsigned count)
     audio_refill_now();
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool capture_test_inject_errors_disarm(void)
+{
+    audio_lock();
+    bool was = cap.inject_errors != 0;
+    cap.inject_errors = 0;
+    audio_unlock();
+    return was;
+}
+
 void capture_test_restore(void)
 {
     audio_lock();

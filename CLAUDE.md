@@ -604,7 +604,38 @@ In short:
   scrollback, battery, Rust and C# checks, no-AML 338/338, C# 20/20, early
   fault (owner's rule: rerun what failed or didn't run). Not on the Legion
   yet. Kovalen-apps needs a rebuild (ABI minor 5). Open: K1069-K1079; the
-  Wi-Fi first retry is after 1 s (owner may want all five 3 minutes apart).
+  Wi-Fi's first retry after 1 s kept (owner).
+- **Helium-853** (31 December 2026, merged to `Development` from
+  wip/int-853): debt batch 54 (shutdown screen a fixed 2 s, owner); audit
+  13 (`src/shell`, `src/test`; four reviews, the owner's choices: terminals
+  run kosh, shutdown safety, recover and image now): terminals start
+  /bin/kosh as the opener's child, the kernel shell is only the rescue
+  console; the shutdown state machine (docs/POWER.md: claims, phases, power
+  holds, deadlines, a watched switch-off, urgent beats restart); recover
+  and image without links; the honest test harness (no-match fails,
+  per-test watchdog, leftovers put back, KSKIP); the security log's admin
+  records (no secrets), rm never crossing a mount, safe names in ls, the
+  recovery key screen-only, cp/mv/echo safe saving, format and disk jobs
+  bound to their disk, a release kernel without test code; the remaining
+  audit 10-12 lows (HPET flush, CPU count, SATA hot-plug, IOMMU, network);
+  the flake fixes K1140-K1142 and the battery scripts on a test-only sim
+  kernel; three fresh reviews of all of it, their confirmed points fixed
+  with tests (two highs: passwords via sudo in the security log, the key on
+  serial); app interface v1.6 (CONSOLE_MODE_GIVE_BACK,
+  CONSOLE_WRITE_SCREEN_ONLY, CONSOLE_WRITE_FLAGS, DISK_PLUG). Every fix
+  mutation-checked. Tests: full `make test` on a567942: plain
+  kernel 2071/2072 (a new SATA test's expectation, fixed, 20/20 on 1 and 4
+  CPUs), then every later part: IOMMU 823/823, host checks, Secure Boot,
+  boot policy 19/19, boot stages 14/14, recovery, boot menu, GPT stick,
+  secure screen, hw faults, service kill, scrollback, battery, harness,
+  early fault, Rust and C# checks; the USB fuzzer's link (stand-ins added)
+  and no-AML (a PS/2 back-off that couldn't be cut short, fixed with a
+  test; a SATA test's race, fixed) failed and passed on rerun: all fuzzers,
+  no-AML 363/363, C# 20/20 (owner's rule: rerun what failed). 8 tests
+  skipped (Rust game, WordCraft: not in this image). Not on the Legion.
+  Kovalen-apps needs a rebuild (ABI minor 6). Open: K1069, K1072 rest,
+  K1171-K1175, K1181, K1184-K1188, K1190-K1201, K1212, K1216-K1221.
+  Next (owner): audits 14-20, then K1161 (AI security), then K1160 (Qwen).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

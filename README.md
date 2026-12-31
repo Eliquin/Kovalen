@@ -276,7 +276,7 @@ laptop.
   kernel, what it is for, the devices it runs or why it could not start
   one, as the drivers reported it themselves - the services, and a text
   report with all of it to save or copy; only reads the hardware, never
-  writes it), **Terminal** (the shell in a window - as many as
+  writes it), **Terminal** (`kosh`, the shell, in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
   typed there; tabs, find in the scrollback, four colour schemes, a
@@ -605,9 +605,9 @@ laptop.
   Every change, profile change and refusal is in the security log
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
-  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm`, `mkdir`, `rmdir`, `df`,
+  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv` (both save safely: the destination is replaced whole or not at all), `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm` (`rm -r` judges the real path, links resolved, refuses `/` and a tree holding a mounted volume or a bind's source, and never steps onto another volume while it deletes), `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `acpi`, `mount`, `umount`, `format`, `fsck`, `keymap`,
-  `input`, `log`, `crash`, `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
+  `input`, `log`, `crash` (development kernels only), `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
   (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd`, `wifi` and `firewall` for the network
@@ -969,7 +969,7 @@ Read the files in the order the computer runs them:
 | 82g | `src/fs/exfat_format.c`, `exfat_mkfs.c` | **Making exFAT:** a new volume from Microsoft's specification - the boot region and its checksum, Windows' cluster sizes, 1 MiB alignment, the recommended up-case table, and a write order that leaves no half-made volume behind |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** kui menus built from one list of commands; Properties as a kui window counting a huge folder as a task (a queue, not recursion); showing only what the kernel would allow, and the permission boxes the person's alone |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
-| 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
+| 85 | `src/shell/common.h` (`struct shell_session`), `src/proc/terminal.c` (`sys_terminal_open`) | A terminal's shell is `kosh`, a child of the window's program (audit 13: it was the kernel shell in a kernel thread, outside the window's rules); the kernel shell is the console's alone; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
 | 87 | `user/programs/settings/settingsapp.h`, `main.c`, `shell.c` | **The Settings app:** immediate-mode controls (one list for drawing, clicks and Tab); doing what a program has no system call for by driving the shell in a hidden terminal, like `expect` |
 | 88 | `user/look/look.h`, `look.c`, `edit.h`, `edit.c` | **The apps' shared look:** one palette and stateless controls (buttons, fields, menus, slim scroll bars, sliders) that any app can draw - and hit-test with the same arithmetic; the one-line field's editing (UTF-8 caret, selection, clipboard; ASCII-only and password fields, drawn as dots) on a buffer the caller owns, for every one-line field of the desktop, Files, Notepad and Settings |
@@ -1166,8 +1166,9 @@ Date & Time the clock's 24-hour or AM/PM format, seconds and date,
 Wi-Fi scans (in the background, the window stays live), connects with a
 password, disconnects, and for saved networks sets auto-join, a priority
 and Forget, Network shows the addresses, the firewall and lets you pick
-your own DNS servers, and Settings remembers the page and the window size. **The Terminal** is the same shell as the
-console, in a window: right-click the desktop for "Open terminal", or in
+your own DNS servers, and Settings remembers the page and the window size. **The Terminal** runs `kosh`, the shell, in a window -
+a program of yours, under every rule your programs are under (the
+console's kernel shell is only the rescue console): right-click the desktop for "Open terminal", or in
 Files right-click the empty list or a place for "Open terminal here".
 Select text by dragging (past the top or bottom edge it scrolls),
 double-click for a word, triple-click for a line, Shift+click to extend;
@@ -1387,8 +1388,8 @@ accounts live in memory, so that is every boot.) Root makes the others:
 
 ```
 users                         the accounts
-users create alice            a new account; asks for its password twice
-users create alice s3cret     ...or with the password on the line (not kept in the history)
+users create alice            a new account; asks for its password twice (never on
+                              the line: a password there was shown and kept in memory)
 users delete alice            the account; its home is kept as alice.old
 users delete alice --delete-home    ...or deleted with it
 passwd                        change your own password (root: passwd alice)
@@ -1430,6 +1431,11 @@ and `passwd` alike, and a try that comes too early is not even looked at
 (the login screen shows "Try again in 8 s" and counts down). An unknown
 name waits and takes as long as a wrong password, and the screen answers
 both alike, so neither tells a guesser anything. Every wrong password is in the security log.
+So is every `su` and `sudo` at the console (who, to whom, and the command
+`sudo` ran, word for word), every program started as another account (`su`
+and `sudo` in a terminal: the program and its arguments), `kill` of another
+account's program, `date set` and `timezone`, setting up encrypted homes, and
+every disk job that writes (`disk`, `format`), as `admin` events.
 Early in a boot on a computer whose random generator is not ready yet, a
 login or a new password can be answered "Not yet": nothing was checked or
 changed; move the mouse and type a little, then try again. An account
@@ -1450,7 +1456,10 @@ password, shows its progress, copies the homes, the accounts, the
 settings and the logs in (each file read back and compared), moves
 `/home` and `/config` onto it, and overwrites and deletes the old
 copies on the FAT32 disk. Then it shows a **recovery key** once: write
-it down.
+it down. It goes to the screen only, never to the serial port (the
+`homes` program in the foreground uses SYS_CONSOLE_WRITE's
+CONSOLE_WRITE_SCREEN_ONLY; `homes --json` hands it to whatever reads
+its output, as asked).
 
 ```
 homes                         where the homes are kept, encrypted or not, and who has a key
@@ -1764,12 +1773,25 @@ stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
 it first lists the whole folder and checks the stick has room (nothing
 is copied otherwise; the room counts one file already there being made
 again, since a changed copy is replaced only after the new one is
-checked), copies each file into NAME.part, reads it back from the disk
-and compares SHA-256 hashes before naming it NAME (an older NAME is kept
-until then, and put back if that fails), skips a file that can't be read
-(a bad sector: tried twice) and goes on, and lists the skipped ones in
-`/rescued/recover-report.txt` - said only once the report is on the
-stick. If part of the folder can't be listed (a folder with a bad
+checked), copies each file into its own folder on the stick
+(`.recover-staging`, removed at the end), reads it back from the disk
+and compares SHA-256 hashes before putting it in place as NAME (an older
+NAME is replaced in one step, never lost on the way; a file named
+`photo.jpg.old` or `.part` is a file like any other), skips a file that
+can't be read (a bad sector: tried twice) and goes on, and lists the
+skipped ones in `/rescued/recover-report.txt` - said only once the
+report is on the stick. It never follows a link on the stick: a link
+where a file or folder goes is refused or, for a link it copies, put
+back. On a FAT or exFAT stick a name the stick can't hold gets one it
+can - a character FAT refuses (`"*/:<>?\|`, control characters) and a
+trailing dot or space become `_`, and of names that differ only in case
+(`Notes` and `notes`) the later one becomes `notes (2)` - each said and
+listed in the report (*Complete, with names changed*); a folder it
+can't make is skipped with all in it, listed, and the rest goes on. A
+stick holding unfinished copies from a run cut off by a power cut asks
+for `fsck` first (on FAT a cut rename can leave two names on the same
+space). Names from the disk being rescued are shown with control
+characters as `\xNN`. If part of the folder can't be listed (a folder with a bad
 sector, a path too long for the stick, too little memory), nothing is
 copied and it says what was missed; `recover --partial SOURCE DEST`
 copies what can be seen anyway. The last line says how it ended:
@@ -1792,13 +1814,22 @@ Before copying from a disk that misbehaves, `hw disks` shows an NVMe
 disk's own health report (SMART): a verdict, wear, spare blocks,
 temperature, media errors and unsafe shutdowns. *FAILING* means copy
 what matters off it now. `sysmon --print disks` prints the same.
-For such a disk, `sudo image nvme0 /rescued/nvme0.img` first copies the
-whole disk (or one partition) into a file, 1 MiB at a time; a part that
-can't be read is tried again sector by sector, and sectors that still
-fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
-format). It shows MB/s, the time left and the bad sectors; Ctrl+C stops
-it with the map saved, and `image --resume nvme0 /rescued/nvme0.img`
-continues and tries the bad sectors once more. The map's comments say
+For such a disk, `sudo image nvme0 /rescued/nvme0.img` copies the
+whole disk (or one partition) into a file in GNU ddrescue's order, so
+what reads easily is safe before the disk is worn on what doesn't:
+first 1 MiB at a time, skipping ahead past a part that fails (further
+after each failure in a row), then what was skipped; then each failed
+part is trimmed - read from both ends in to its first bad sector - and
+what is between scraped, 4 KiB and then sector by sector. Sectors that
+still fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
+format, with its states kept: copied, bad, not tried, not trimmed, not
+scraped - a ddrescue map continues here). It shows MB/s, the time left,
+the phase and the bad sectors; Ctrl+C stops it at once, even while a
+read hangs on the dying disk, with the map saved, and `image --resume
+nvme0 /rescued/nvme0.img` continues and tries the bad sectors once
+more. The source is only read - not even data the cache still holds
+for it is written onto it: the image is the disk as it is, and it says
+so (unmount the disk first for an image with that data). The map's comments say
 which disk it is of (size, model, the partition's place, the disk's id
 and the volume's serial number): `--resume` refuses another disk -
 changing nothing - and when it can't tell (a disk with no id, or a map
@@ -1816,7 +1847,10 @@ ended: *Complete and verified*, *Complete*, *Complete with unreadable
 sectors* (never "verified": those are zeros), *Interrupted* (with the
 command that continues), *Source disappeared*, *Destination failure* or
 *Verification failed*. It never writes to the
-disk it reads, and refuses a file on that same disk, a stick without
+disk it reads, and refuses a file on that same disk (an encrypted
+volume on it counts as that disk too, for `recover` as well; judged on the
+folder it opened, and the image, its map, sums and `.sha256` are never
+written through a link left there), a stick without
 room, or FAT32 for an image of 4 GiB or more (use exFAT). An image of a
 BitLocker partition stays encrypted.
 An exFAT stick that Windows or a camera didn't unmount cleanly is mounted
@@ -1825,7 +1859,11 @@ files sharing space, damaged entries); `sudo fsck usb0 repair` unmounts
 it, frees lost space, cuts a damaged file down to its readable part
 (and says which), fixes checksums, clears the "dirty" mark and mounts it
 again writable. It refuses what it doesn't fully understand (changing
-nothing), and never repairs the NVMe.
+nothing), and never repairs a volume on the NVMe (FAT32 and exFAT alike,
+partitions and encrypted volumes included). If the computer starts
+shutting down meanwhile, a repair stops at its next safe step (between
+folders or entry sets): what it fixed is written, an exFAT volume stays
+marked dirty, and running the repair again finishes it.
 `sudo selftest` runs each app's own self-test (all, or the ones named:
 `selftest notepad paint`) and ends with a line each: passed or FAILED.
 `sudo memtest` writes patterns into the RAM that is free and reads them
@@ -1857,7 +1895,11 @@ Kovalen:
 disks                  shows the disk, e.g. "sata0  1.0 GiB  VMware Virtual SATA Hard Drive"
 sudo format sata0 MYDISK   erases it (you type "sata0" again to confirm), makes
                            one FAT32 partition and mounts it at /disk
-                           (sudo: only root may erase a disk)
+                           (sudo: only root may erase a disk); through the
+                           disk manager, as `disk` does: its rules for
+                           protected partitions, one job per disk, the
+                           security log, and a stick swapped meanwhile is
+                           never the one erased
 ```
 
 From then on it is mounted at `/disk` at every boot. Try:
@@ -1963,6 +2005,28 @@ procs= names=` line, sizes in KiB, src/test/ktest.c); `tools/ktest_mem.py
 build/test-serial.log` sums such a log up into the tests that kept the
 most. Every run fails a test that leaves file data or names in `/tmp`
 (it is RAM, for every later test; K654).
+
+**What the runner guards (audit 13).** A failed check returns from its
+test at once, past the test's own clean-up, so after every test the
+runner puts back, and fails the test for, what it left: the other CPUs
+paused, interrupts off, the thread acting as another account, any fault
+switch or test hook still armed (the table in `src/test/ktest_knobs.c`;
+a test file's own state - a pretend battery, an apps folder - goes back
+through `ktest_at_end`), and programs it started that still run 5 s
+after it ended (killed and named; the account service, which the kernel
+starts again on demand, is left running). Kernel threads it started that still
+run get a `note:` line (some start for good on first use). A test that
+never ends is named by the runner's watchdog after 600 s
+(`ktest.timeout=SECONDS`, 0: no limit), with where the runner waits, its
+stack and every blocked thread, and the run ends as failed - instead of
+the host's guard saying only "hang" after 2100 s. A choice that matches
+no test (`make test-one KTEST=<typo>`) is refused, never "ALL TESTS
+PASSED", and so are number options that aren't numbers (`ktest.repeat=`,
+`ktest.mem=`). A test that can't run here says so with `KSKIP("why")`: a
+`SKIP` line and a list in the summary instead of a silent pass
+(`ktest.no_skip=1` makes each one a failure). `make test-harness`
+(`tests/ktest-harness-test.sh`, in `make test`) checks the refusals and
+the watchdog with runs that must fail.
 
 **Kondensar** is tested three ways, all on archives made at test time
 (`tests/make-kondensar-archives.py`: the host's own zip, tar and gzip,
@@ -2230,7 +2294,9 @@ addr2line -f -e build/kernel.elf 0xffffffff80003220
 ```
 
 Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow`, `crash smash` (the stack canary), `crash mutex` or `crash assert` in
-the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
+the console shell of a development kernel to see each kind of report (a
+release kernel has no `crash`, and none of the kernel tests' hooks:
+`tools/check_release_kernel.sh` checks the release build). Use the same `build/kernel.elf` the ISO
 was built from, or the addresses won't match.
 
 A crash in a **user program** is different: the kernel prints a short

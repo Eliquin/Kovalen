@@ -23,7 +23,10 @@
  *     meanwhile, repairs, and mounts it again where it was;
  *   - when the driver understands the whole volume (else nothing is
  *     written, and the reason is shown).
- * Every repair goes into the security log.
+ * Every repair goes into the security log. A shutdown that starts during
+ * a repair stops it at its next safe step (between entry sets, or in the
+ * bitmap's pass): what it fixed is written, the volume stays marked
+ * dirty (it mounts read-only), and the next repair finishes it.
  */
 #include "shell/fsck_cmds.h"
 #include "shell/files.h"
@@ -40,6 +43,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 
 #define SHOWN_LINES 40
 
@@ -137,6 +141,15 @@ void fsck_test_after_unmount(void (*hook)(const char *name))
     after_unmount = hook;
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool fsck_test_after_unmount_disarm(void)
+{
+    bool was = after_unmount != NULL;
+    after_unmount = NULL;
+    return was;
+}
+
 /* May `dev` (held) be written by a repair? NULL, or why not. The reason
  * is copied into reason[size]: once the reference is given back, a USB
  * stick pulled out meanwhile takes its device (and the text) with it.
@@ -144,9 +157,17 @@ void fsck_test_after_unmount(void (*hook)(const char *name))
  * the boot stick's own partitions, a failing disk) never. */
 static const char *refusal_of(struct block_device *dev, char *reason, size_t size)
 {
+    return fsck_refusal(dev, reason, size);
+}
+
+const char *fsck_refusal(struct block_device *dev, char *reason, size_t size)
+{
     if (dev == NULL)
         return "no such device";
-    if ((dev->parent ? dev->parent : dev)->bus == BLOCK_BUS_NVME)
+    /* The disk itself, through any stacking (audit 13: an encrypted
+     * volume has no parent; its `below` leads to the disk). */
+    struct block_device *disk = block_physical_disk(dev);
+    if (disk != NULL && disk->bus == BLOCK_BUS_NVME)
         return "it is on the NVMe SSD, which Kovalen never repairs (Windows' disk: use "
                "chkdsk there)";
     if (dev->read_only) {
@@ -155,6 +176,12 @@ static const char *refusal_of(struct block_device *dev, char *reason, size_t siz
         return reason;
     }
     return NULL;
+}
+
+bool fsck_repair_should_stop(void *unused)
+{
+    (void)unused;
+    return power_shutting_down();
 }
 
 static void say_refusal(const char *name, const char *refusal, bool found)
@@ -167,10 +194,11 @@ static void say_refusal(const char *name, const char *refusal, bool found)
         kprintf("  (SATA disks are written only with the boot option sata=rw)\n");
 }
 
+static void repair_held(const char *name, const char *path, bool mounted, uint64_t plug);
+
 /* Unmount, claim, repair, give back, mount again. */
 static void repair(const char *name, const char *path, bool mounted)
 {
-    struct cred me = cred_current();
     /* What may be written at all. */
     storage_lock();
     struct block_device *dev = block_get(name);
@@ -185,6 +213,25 @@ static void repair(const char *name, const char *path, bool mounted)
         say_refusal(name, refusal, found);
         return;
     }
+    /* The shutdown waits for a repair to end (shell/power.h): one is
+     * never cut off by the disks being switched off under it. */
+    int hold = power_hold("fsck repair");
+    if (hold < 0) {
+        kprintf("fsck: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing was "
+                "repaired" : "too much disk work at once; try again later");
+        return;
+    }
+    repair_held(name, path, mounted, plug);
+    power_release(hold);
+}
+
+/* repair's work, with the power hold taken. */
+static void repair_held(const char *name, const char *path, bool mounted, uint64_t plug)
+{
+    struct cred me = cred_current();
+    char reason[sizeof ((struct block_device *)0)->read_only_reason] = "";
+    const char *refusal;
+    struct block_device *dev;
 
     /* Unmounted first; the shell steps out of it. */
     char saved_cwd[FILE_PATH_MAX];
@@ -236,7 +283,7 @@ static void repair(const char *name, const char *path, bool mounted)
         kprintf("Repairing %s (exFAT)...\n", name);
         security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, name, "fsck repair %s: started",
                        name);
-        err = exfat_fsck_device(dev, true, r, say, &listing);
+        err = exfat_fsck_device_ex(dev, true, r, say, &listing, fsck_repair_should_stop, NULL);
         block_unclaim(disk);
     } else if (err == -EBUSY) {
         kprintf("fsck: %s is busy (mounted again, or being changed by the Disks app)\n", name);
@@ -254,6 +301,11 @@ static void repair(const char *name, const char *path, bool mounted)
                     r->repaired == 1 ? "" : "es");
         else
             kprintf("  No problems found; nothing was written.\n");
+    } else if (r != NULL && err == -ECANCELED) {
+        kprintf("fsck: the computer is shutting down: the repair of %s stopped after %u "
+                "fix%s. What it fixed is written; %s stays marked as not unmounted cleanly "
+                "(it mounts read-only): repair it again.\n", name, r->repaired,
+                r->repaired == 1 ? "" : "es", name);
     } else if (err < 0 && err != -EBUSY && err != -ESTALE && err != -EROFS) {
         kprintf("fsck: repairing %s failed: %s (it stays marked as not unmounted cleanly)\n",
                 name, error_name(err));
@@ -261,12 +313,16 @@ static void repair(const char *name, const char *path, bool mounted)
     if (r != NULL)
         security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, name,
                        "fsck repair %s: %s, %u fixes%s%s", name,
-                       err < 0 ? error_name(err) : r->refused[0] ? "refused" : "done",
+                       err == -ECANCELED ? "stopped by the shutdown"
+                       : err < 0 ? error_name(err) : r->refused[0] ? "refused" : "done",
                        r->repaired, r->refused[0] ? ": " : "", r->refused);
     kfree(r);
 
-    /* Back where it was. */
-    if (mounted) {
+    /* Back where it was - not while the computer shuts down: the volumes
+     * are being unmounted, and one mounted now would be cut dirty. */
+    if (mounted && power_shutting_down()) {
+        kprintf("fsck: %s is not mounted again: the computer is shutting down.\n", name);
+    } else if (mounted) {
         char where[FILE_PATH_MAX];
         int again = storage_mount_named_at(name, path, where);
         struct fs_info info;

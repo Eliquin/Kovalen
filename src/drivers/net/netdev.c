@@ -278,6 +278,29 @@ int netdev_transmit(struct netdev *dev, const void *frame, size_t length)
     return 0;
 }
 
+int netdev_transmit_waiting(struct netdev *dev, const void *frame, size_t length,
+                            uint64_t timeout_ms, uint64_t *busy)
+{
+    uint64_t deadline = 0;
+    for (uint32_t spins = 0;; spins++) {
+        int err = netdev_transmit(dev, frame, length);
+        if (err != -EAGAIN)
+            return err;
+        if (busy != NULL)
+            (*busy)++;
+        /* The clock read only now and then: the ring usually frees a
+         * slot within microseconds. */
+        if ((spins & 1023) == 0) {
+            uint64_t now = timer_uptime_ms();
+            if (deadline == 0)
+                deadline = now + timeout_ms;
+            else if (now >= deadline)
+                return -ETIMEDOUT;
+        }
+        cpu_relax();
+    }
+}
+
 void netdev_set_receiver(netdev_receiver_t r, netdev_tick_t tick)
 {
     stack_tick = tick;

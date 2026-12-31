@@ -161,6 +161,9 @@ static void show(void)
     kprintf("(%lu readings, %lu firmware events)\n", p.refreshes, p.events);
 }
 
+#ifndef KOVALEN_RELEASE
+/* `battery simulate`, the test SSDT's battery: the development kernel's
+ * only (a release kernel carries no test firmware to drive, audit 13). */
 static bool parse_percent(const char *s, uint32_t *out)
 {
     uint32_t v = 0;
@@ -179,6 +182,11 @@ static void simulate(const char *args)
         kprintf("battery: only root may simulate\n");
         return;
     }
+    battery_simulate(args);
+}
+
+void battery_simulate(const char *args)
+{
     while (*args == ' ')
         args++;
     if (strcmp(args, "off") == 0) {
@@ -227,6 +235,7 @@ static void simulate(const char *args)
     ec_sim_battery_percent(percent, ac);
     kprintf("Simulated: %u %%, %s.\n", percent, ac ? "charger plugged in" : "on battery");
 }
+#endif
 
 void cmd_battery(const char *args)
 {
@@ -234,11 +243,17 @@ void cmd_battery(const char *args)
         args++;
     if (args[0] == '\0') {
         show();
+#ifndef KOVALEN_RELEASE
     } else if (strncmp(args, "simulate", 8) == 0 && (args[8] == ' ' || args[8] == '\0')) {
         simulate(args + 8);
+#endif
     } else {
+#ifndef KOVALEN_RELEASE
         kprintf("Usage: battery              the battery, the charger, the lid\n"
                 "       battery simulate ... (root, test SSDT only: PERCENT [ac] | "
                 "lid open|closed | off)\n");
+#else
+        kprintf("Usage: battery              the battery, the charger, the lid\n");
+#endif
     }
 }

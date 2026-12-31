@@ -10,6 +10,7 @@
  * PORT_RECEIVE that hold it inside the window.
  *
  *   agent_incoming_needs_a_grant_covering_the_peer   accept, UDP receive
+ *   agent_listener_refusals_are_recorded_without_an_accept  the SYN's record
  *   agent_escalation_attempts_are_recorded           AGENT_* by an agent,
  *                                                    with rule codes
  *   agent_records_say_the_rule_and_the_boot          v2 records, log lines
@@ -178,15 +179,24 @@ KTEST(agent_incoming_needs_a_grant_covering_the_peer)
     KCHECK_EQ(sock_bind(l, INET_LOOPBACK, 0), 0);
     KCHECK_EQ(sock_listen(l, 4), 0);
     KCHECK_EQ(sock_create(SOCKET_STREAM, &c1), 0);
-    if (c1 != NULL)
-        KCHECK_EQ(sock_connect(c1, INET_LOOPBACK, l->local_port), 0);
-    /* 127.0.0.1 is no peer its grants name: never handed to it, reset. */
+    uint64_t syn_refused = tcp_stats.agent_syn_refused;
+    if (c1 != NULL) {
+        sock_setopt(c1, SOCKET_OPT_NONBLOCK, 1);
+        KCHECK_EQ(sock_connect(c1, INET_LOOPBACK, l->local_port), -EINPROGRESS);
+    }
+    /* 127.0.0.1 is no peer its grants name: its SYN gets no answer at all
+     * (K1071: before, the handshake completed and accept reset it), and
+     * the refusal is recorded by the agent's accept. */
     child = accept_as(&as, l, 500);
     KCHECK(child == NULL);
     KCHECK(l->agent_refused >= 1);
+    KCHECK(tcp_stats.agent_syn_refused > syn_refused);
     KCHECK(rule_count(id, AGENT_RULE_NET_INCOMING) >= 1);
-    if (c1 != NULL)
-        KCHECK(WAIT_UNTIL(c1->tcp.state == SOCKET_STATE_CLOSED, 2000));
+    if (c1 != NULL) {
+        KCHECK_EQ(c1->tcp.state, SOCKET_STATE_SYN_SENT);   /* never answered */
+        sock_close(c1);
+        c1 = NULL;
+    }
     if (child != NULL) {
         sock_close(child);
         child = NULL;
@@ -240,6 +250,76 @@ out:
         sock_close(c1);
     if (c2 != NULL)
         sock_close(c2);
+    if (l != NULL)
+        sock_close(l);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* The newest record of agent `id` saying rule `rule` (false: none). */
+static bool last_rule_record(uint32_t id, uint32_t rule, struct agent_record *out)
+{
+    struct agent_record *r = kmalloc(sizeof *r * AGENT_RECORDS_KEPT);
+    if (r == NULL)
+        return false;
+    long n = agent_records_copy(id, r, AGENT_RECORDS_KEPT, 0);
+    bool found = false;
+    for (long i = 0; i < n; i++) {
+        if (r[i].rule == rule && r[i].version == AGENT_RECORD_VERSION) {
+            *out = r[i];
+            found = true;
+        }
+    }
+    kfree(r);
+    return found;
+}
+
+/*
+ * Fresh review r2 of K1071: a SYN an agent's listener refuses was recorded
+ * only at the listener's next accept - which a program driven by poll
+ * never makes, since a refused SYN makes nothing to accept: the person's
+ * record showed nothing for any number of refused peers. And when it was
+ * recorded it carried the accepting thread's uid. Now the inet thread
+ * records it at once, for the listener's owner: here nobody accepts, and
+ * the thread that connects is root's, yet the record comes, with the
+ * agent's owner's uid.
+ */
+KTEST(agent_listener_refusals_are_recorded_without_an_accept)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktreach-syn", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "net tcp to 127.0.0.2 port 1") > 0);
+    struct cred as = { f.uid, f.gid, id };
+    struct sock *l = NULL, *c = NULL;
+    struct cred saved = cred_set_current(as);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
+    cred_set_current(saved);
+    if (l == NULL)
+        goto out;
+    KCHECK_EQ(sock_bind(l, INET_LOOPBACK, 0), 0);
+    KCHECK_EQ(sock_listen(l, 4), 0);
+    KCHECK_EQ(rule_count(id, AGENT_RULE_NET_INCOMING), 0);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &c), 0);   /* root's */
+    if (c != NULL) {
+        sock_setopt(c, SOCKET_OPT_NONBLOCK, 1);
+        KCHECK_EQ(sock_connect(c, INET_LOOPBACK, l->local_port), -EINPROGRESS);
+    }
+    KCHECK(WAIT_UNTIL(rule_count(id, AGENT_RULE_NET_INCOMING) >= 1, 2000));
+    struct agent_record r;
+    KCHECK(last_rule_record(id, AGENT_RULE_NET_INCOMING, &r));
+    if (last_rule_record(id, AGENT_RULE_NET_INCOMING, &r)) {
+        KCHECK_EQ(r.uid, f.uid);                    /* the listener's owner */
+        KCHECK_EQ(r.pid, l->pid);
+        KCHECK_EQ(r.result, -EACCES);
+    }
+    KCHECK(l->agent_refused >= 1);
+    if (c != NULL)
+        KCHECK_EQ(c->tcp.state, SOCKET_STATE_SYN_SENT);     /* never answered */
+out:
+    if (c != NULL)
+        sock_close(c);
     if (l != NULL)
         sock_close(l);
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);

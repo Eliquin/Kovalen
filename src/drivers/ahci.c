@@ -66,8 +66,25 @@
  *     layer, no retry), its block device is marked detached (so `recover`
  *     and `image` tell a gone disk from bad sectors), the log and the
  *     driver list say why, and shutdown skips its flush and standby.
- * The disk stays registered (with its mounts): taking it off the list and
- * finding a disk plugged in later (hot-plug proper) is K1078.
+ * HOT-PLUG (K1078). Each port's PhyRdy and connect changes (PxIS.PRCS,
+ * PCS) wake a thread per controller ("ahci hotplug"; without interrupts it
+ * looks at every port each 2 s): a gone disk's port is taken off the
+ * controller and its block device unregistered once no one holds it (its
+ * mounts let go first; retried every 5 s, never freed while in use); a
+ * disk put in is started, IDENTIFYed and registered under a new name,
+ * behind the same sata=rw gate as at boot. A link that blinked while a
+ * disk stayed registered makes the next command re-read its IDENTIFY
+ * first: another disk in its place (serial or model differ, or a size
+ * that shrank) is gone, never written as if it were the first one. A
+ * command that had to reset the link itself (a COMRESET inside
+ * issue_command) is not sent: it goes back through that check first
+ * (fresh review r2 of K1078). A port whose device was refused stays
+ * ignored until its link changes - the interrupt, which has to clear
+ * PxSERR's change bits, remembers the change for the thread
+ * (link_events) - and a disk that was only not READY (no signature yet,
+ * a failed IDENTIFY: a hard disk still spinning up) is tried again 5,
+ * 10, 20 and 40 s later. PhyRdy changes under link power management
+ * still cost a check each (K1200).
  * A port that loses its link during the probe's IDENTIFY, before it was
  * ever a disk, is only "no disk": one warning, no [FAILED] line and no
  * driver-list entry (fresh review of K1051). A gone disk counts as a
@@ -147,6 +164,14 @@
 #define IS_ERRORS      ((1u << 30) | (1u << 29) | (1u << 28) | (1u << 27) | \
                         (1u << 26) | (1u << 24) | (1u << 23))
 #define IS_TFES        (1u << 30)       /* the disk reported an error  */
+/* Hot-plug (K1078). Both are read-only mirrors of a PxSERR bit and stay
+ * set - with their interrupt - until that bit is cleared. */
+#define IS_PCS         (1u << 6)        /* connect change: SERR.DIAG.X */
+#define IS_PRCS        (1u << 22)       /* PhyRdy change: SERR.DIAG.N  */
+#define IE_HOTPLUG     (IS_PCS | IS_PRCS)
+#define SERR_DIAG_N    (1u << 16)       /* PhyRdy changed              */
+#define SERR_DIAG_X    (1u << 26)       /* a device sent COMINIT       */
+#define SERR_CHANGED   (SERR_DIAG_N | SERR_DIAG_X)
 
 #define SSTS_DET       0xFu             /* device detection            */
 #define DET_PRESENT    3u               /* a device, PHY communication up */
@@ -168,6 +193,26 @@
 #define MAX_SECTORS_PER_IO (DMA_BYTES / SECTOR_SIZE)
 #define COMMAND_TIMEOUT_MS 10000
 #define IO_ATTEMPTS        2
+/* Where in the port's page the check that a disk is still the same one
+ * reads its IDENTIFY (K1078): past the command table (2048 + 0x90), so a
+ * write's data, already in the bounce buffer, is not overwritten. */
+#define IDENTIFY_SPARE     3584
+/* The hot-plug thread (K1078): with interrupts it sleeps until a port
+ * changes, and looks at every port once in HOTPLUG_SAFETY_MS in case a
+ * controller never reports one; polled, it looks every HOTPLUG_POLL_MS
+ * (a few register reads). A gone disk still mounted is tried for removal
+ * every HOTPLUG_RETRY_MS until it is unmounted. */
+#define HOTPLUG_SAFETY_MS  30000
+#define HOTPLUG_POLL_MS    2000
+#define HOTPLUG_RETRY_MS   5000
+/* A device refused only because it was not ready yet (setup_port's
+ * PORT_NOT_READY: no signature after 6 s and a COMRESET, or its IDENTIFY
+ * failed - a 3.5" disk in a hot-swap bay can take longer than that to
+ * spin up) is tried again NOT_READY_FIRST_MS later, then twice as long
+ * each time, NOT_READY_TRIES times (5, 10, 20, 40 s), then left until its
+ * link changes (fresh review r2 of K1078). */
+#define NOT_READY_TRIES    4
+#define NOT_READY_FIRST_MS 5000
 
 struct ahci_controller;
 
@@ -203,6 +248,19 @@ struct ahci_port {
                                                then is gone reported      */
     bool                    gone_reported;  /* port_gone logged it (tests) */
     bool                    pretend;        /* the tests' (port_write)     */
+    /* The link changed since the disk was identified (K1078; atomic): set
+     * by the interrupt (PxIS.PCS/PRCS) and by every COMRESET of a
+     * registered disk; the next command first checks, with IDENTIFY, that
+     * the same disk is there - a disk swapped in the bay between two
+     * commands must never get the other one's writes. */
+    bool                    phy_changed;
+    uint32_t                identity_checks;    /* (tests)             */
+    bool                    size_change_logged; /* check_same_disk     */
+    /* ahci_shutdown keeps this port's lock for good (atomic; fresh review
+     * r2 of K1078): the structure is then never freed - a held mutex in
+     * freed memory is a trap for anything that tracks lock owners. */
+    bool                    lock_kept;
+    struct ahci_port       *next_retired;   /* the controller's list       */
 };
 
 struct ahci_controller {
@@ -221,9 +279,37 @@ struct ahci_controller {
     /* 0, or the enum iommu_stop_reason the IOMMU stopped its DMA for
      * (atomic; ahci_iommu_stopped). */
     int                      iommu_stop;
+    bool                     pretend;       /* the tests' RAM controller   */
+    /* HOT-PLUG (K1078; see hotplug_main). hotplug_ports: ports to look at,
+     * set by the interrupt and port_gone (under hotplug_lock, with a wake
+     * of hotplug_wait). ignored: ports with a device the driver does not
+     * use (a CD drive, an IDENTIFY it refused) - not tried again until
+     * their link changes. retired: gone disks still registered (mounted),
+     * removed once nothing uses them. The last three: the thread's own. */
+    struct spinlock          hotplug_lock;
+    struct wait_queue        hotplug_wait;
+    uint32_t                 hotplug_ports;
+    bool                     hotplug_stop;
+    struct thread           *hotplug;
+    uint32_t                 ignored;
+    struct ahci_port        *retired;
+    uint32_t                 attached;      /* disks found after the boot  */
+    /* Ports without a structure (empty or ignored) whose link changed
+     * (hotplug_lock): the interrupt must clear PxSERR's change bits to end
+     * itself, so without this the thread could not tell an ignored port's
+     * device was swapped (fresh review r2 of K1078). */
+    uint32_t                 link_events;
+    /* A device that was not ready (PORT_NOT_READY; the thread's): tries so
+     * far, and when to try again (0: no try pending). */
+    uint8_t                  not_ready_tries[32];
+    uint64_t                 retry_at_ms[32];
+    /* Gone ports whose lock ahci_shutdown kept (lock_kept): off the disk
+     * list, never freed (the thread's; counted for the tests). */
+    struct ahci_port        *kept;
+    uint32_t                 kept_count;
 };
 
-static int disk_counter;
+static int disk_counter;                    /* atomic: boot and hot-plug   */
 
 /* Ports whose memory was deliberately kept because they would not stop
  * (release_port). */
@@ -241,7 +327,14 @@ static inline uint32_t hba_read(struct ahci_controller *h, uint32_t reg)
 }
 static inline void hba_write(struct ahci_controller *h, uint32_t reg, uint32_t value)
 {
-    *(volatile uint32_t *)(h->abar + reg) = value;
+    volatile uint32_t *at = (volatile uint32_t *)(h->abar + reg);
+    if (__builtin_expect(h->pretend, 0) && reg == HBA_IS) {
+        /* Write-1-to-clear, as the real one; atomic: the test's thread
+         * sets bits beside it. */
+        __atomic_and_fetch((uint32_t *)at, ~value, __ATOMIC_SEQ_CST);
+        return;
+    }
+    *at = value;
 }
 static inline uint32_t port_read(struct ahci_port *p, uint32_t reg)
 {
@@ -253,7 +346,23 @@ static inline void port_write(struct ahci_port *p, uint32_t reg, uint32_t value)
     /* PxIS and PxSERR are write-1-to-clear. A pretend port's registers
      * are plain RAM (the kernel tests): it clears them the same way. */
     if (__builtin_expect(p->pretend, 0) && (reg == PORT_IS || reg == PORT_SERR)) {
-        *at &= ~value;
+        __atomic_and_fetch((uint32_t *)at, ~value, __ATOMIC_SEQ_CST);
+        return;
+    }
+    *at = value;
+}
+
+/* A register of port `index` that has no structure (an empty port). */
+static inline uint32_t raw_port_read(struct ahci_controller *h, int index, uint32_t reg)
+{
+    return *(volatile uint32_t *)(h->abar + 0x100 + index * 0x80 + reg);
+}
+static inline void raw_port_write(struct ahci_controller *h, int index, uint32_t reg,
+                                  uint32_t value)
+{
+    volatile uint32_t *at = (volatile uint32_t *)(h->abar + 0x100 + index * 0x80 + reg);
+    if (__builtin_expect(h->pretend, 0) && (reg == PORT_IS || reg == PORT_SERR)) {
+        __atomic_and_fetch((uint32_t *)at, ~value, __ATOMIC_SEQ_CST);
         return;
     }
     *at = value;
@@ -288,13 +397,27 @@ static bool iommu_stopped(struct ahci_port *p)
     return p->hba != NULL && __atomic_load_n(&p->hba->iommu_stop, __ATOMIC_ACQUIRE) != 0;
 }
 
+/* Ask the controller's hot-plug thread to look at `index` (K1078). Any
+ * context; nothing without a thread. */
+static void hotplug_look(struct ahci_controller *h, int index)
+{
+    if (h == NULL || __atomic_load_n(&h->hotplug, __ATOMIC_ACQUIRE) == NULL)
+        return;
+    uint64_t flags = spin_lock_irqsave(&h->hotplug_lock);
+    h->hotplug_ports |= 1u << index;
+    wait_queue_wake_all(&h->hotplug_wait);
+    spin_unlock_irqrestore(&h->hotplug_lock, flags);
+}
+
 /* The disk is gone (see A DISK THAT IS GONE): once, with the reason in
- * the log and the driver list. Port lock held. */
+ * the log and the driver list; the hot-plug thread then takes it off the
+ * list and looks for a disk put in its place (K1078). Port lock held. */
 static void port_gone(struct ahci_port *p, const char *why)
 {
     if (__atomic_exchange_n(&p->gone, true, __ATOMIC_ACQ_REL))
         return;
     p->device.detached = true;
+    hotplug_look(p->hba, p->index);
     /* During the probe (no disk yet, not even a name) setup_port says
      * "ignoring the disk" itself: no failure of anything registered. */
     if (!p->registered)
@@ -329,6 +452,11 @@ static void port_start(struct ahci_port *p)
  * plugged in again. Returns true if a device is there afterwards. */
 static bool port_comreset(struct ahci_port *p)
 {
+    /* The link goes down and up: whatever answers afterwards may be
+     * another disk (K1078) - a registered one is checked again before
+     * its next command. */
+    if (p->registered)
+        __atomic_store_n(&p->phy_changed, true, __ATOMIC_RELEASE);
     uint32_t sctl = port_read(p, PORT_SCTL) & ~0xFu;
     port_write(p, PORT_SCTL, sctl | 1);             /* DET = 1: reset      */
     thread_sleep_ms(2);                             /* at least 1 ms       */
@@ -394,17 +522,31 @@ static bool ahci_irq(void *context)
         if (!(pending & (1u << i)) || !(h->implemented & (1u << i)))
             continue;
         struct ahci_port *p = h->ports[i];
+        uint32_t is = raw_port_read(h, i, PORT_IS);
+        if (is & IE_HOTPLUG) {
+            /* A disk put in, pulled out or swapped (K1078). PCS and PRCS
+             * only clear with their PxSERR bits - left set, the interrupt
+             * would never end. The thread does the rest. */
+            raw_port_write(h, i, PORT_SERR, SERR_CHANGED);
+            if (p != NULL)
+                __atomic_store_n(&p->phy_changed, true, __ATOMIC_RELEASE);
+            spin_lock(&h->hotplug_lock);
+            h->hotplug_ports |= 1u << i;
+            if (p == NULL)                  /* the SERR bits are gone: kept here */
+                h->link_events |= 1u << i;
+            wait_queue_wake_all(&h->hotplug_wait);
+            spin_unlock(&h->hotplug_lock);
+        }
         if (p != NULL) {
             /* Acknowledge, remember what happened (see latched_is), and
              * wake whoever waits. */
-            uint32_t is = port_read(p, PORT_IS);
             port_write(p, PORT_IS, is);
             spin_lock(&p->irq_lock);
             p->latched_is |= is;
             wait_queue_wake_all(&p->waiters);
             spin_unlock(&p->irq_lock);
         } else {
-            *(volatile uint32_t *)(h->abar + 0x100 + i * 0x80 + PORT_IS) = 0xFFFFFFFF;
+            raw_port_write(h, i, PORT_IS, 0xFFFFFFFF);
         }
     }
     spin_unlock(&h->ports_lock);
@@ -415,11 +557,16 @@ static bool ahci_irq(void *context)
 /* ------------------------------------------------------------- commands -- */
 
 /*
- * Run one ATA command on slot 0. `bytes` of data move between the disk and
- * the bounce buffer (0 for none). Port lock held. Returns 0 or -EIO.
+ * Issue one ATA command on slot 0. `bytes` of data move between the disk
+ * and the memory at `buffer_phys` (the bounce buffer, or the IDENTIFY
+ * spare; 0 bytes for none). Port lock held. Returns 0 or -EIO (-ENODEV:
+ * the disk is gone; -EAGAIN: the link was reset, or changed, before the
+ * command went out - a registered disk's command is then NOT sent, and
+ * run_command checks the disk is the same one first). run_command is the
+ * one to call.
  */
-static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
-                       uint16_t sectors, size_t bytes, bool write)
+static int issue_command(struct ahci_port *p, uint8_t command, uint64_t lba,
+                         uint16_t sectors, size_t bytes, bool write, phys_addr_t buffer_phys)
 {
     uint8_t *command_list = p->memory;              /* 1 KiB at offset 0    */
     uint8_t *table = p->memory + 2048;              /* 128-byte aligned     */
@@ -448,6 +595,13 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
         if (p->disabled || (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ)))
             return -EIO;
     }
+    /* A COMRESET above (port_comreset marks it), or a change the interrupt
+     * saw meanwhile: whatever answers now may be another disk, put in
+     * while the link was down. A registered disk's command - perhaps a
+     * write - waits for run_command's identity check (fresh review r2 of
+     * K1078: before, it went out in this same call). */
+    if (p->registered && __atomic_load_n(&p->phy_changed, __ATOMIC_ACQUIRE))
+        return -EAGAIN;
 
     /* Command header, slot 0. */
     uint32_t *header = (uint32_t *)command_list;
@@ -477,8 +631,8 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
     /* One memory area: the bounce buffer. */
     if (bytes) {
         uint32_t *prd = (uint32_t *)(table + 0x80);
-        prd[0] = (uint32_t)p->dma_phys;
-        prd[1] = (uint32_t)(p->dma_phys >> 32);
+        prd[0] = (uint32_t)buffer_phys;
+        prd[1] = (uint32_t)(buffer_phys >> 32);
         prd[2] = 0;
         prd[3] = (uint32_t)(bytes - 1) | (1u << 31);   /* interrupt when done */
     }
@@ -547,8 +701,14 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
             p->timeouts++;
         else
             p->errors++;
+        /* (During the probe the disk has no name yet: its port then.) */
+        char where[24];
+        if (p->device.name[0] != '\0')
+            strlcpy(where, p->device.name, sizeof where);
+        else
+            ksnprintf(where, sizeof where, "AHCI port %d", p->index);
         klog_warn("%s: command 0x%x at sector %lu failed (%s, TFD 0x%x); "
-                "resetting the port", p->device.name, command, lba,
+                "resetting the port", where, command, lba,
                 result == -ETIMEDOUT ? "timeout" : result == -ENODEV ? "the link went down"
                                                                      : "disk error",
                 port_read(p, PORT_TFD));
@@ -561,6 +721,100 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
         return -EIO;
     }
     return 0;
+}
+
+/* Did the link change since the disk was identified (K1078)? The
+ * interrupt's flag, or - on a polled controller, or before the interrupt
+ * came - PxSERR's change bits, cleared here. Port lock held. */
+static bool link_changed(struct ahci_port *p)
+{
+    bool changed = __atomic_exchange_n(&p->phy_changed, false, __ATOMIC_ACQ_REL);
+    uint32_t serr = port_read(p, PORT_SERR);
+    if (serr != ALL_ONES && (serr & SERR_CHANGED)) {
+        port_write(p, PORT_SERR, SERR_CHANGED);
+        changed = true;
+    }
+    return changed;
+}
+
+/*
+ * The link changed (K1078): is the disk there the one this port's block
+ * device is? Its IDENTIFY (into the spare area: a write's data is already
+ * in the bounce buffer) must give the same serial number and model, and
+ * no fewer sectors (a size that grew is kept, see below). Another disk:
+ * the old one is gone (and the hot-plug thread attaches the
+ * new one under a new name) - so a disk swapped between two commands
+ * never gets the other's writes. An IDENTIFY that fails leaves the check
+ * owed: no command is sent unchecked (-EAGAIN: the link was reset during
+ * the check itself - run_command checks again). Port lock held. 0 or an
+ * error.
+ */
+static int check_same_disk(struct ahci_port *p)
+{
+    p->identity_checks++;
+    int err = issue_command(p, ATA_IDENTIFY, 0, 0, SECTOR_SIZE, false,
+                            p->memory_phys + IDENTIFY_SPARE);
+    if (err == -ENODEV)
+        return err;
+    if (err < 0) {
+        __atomic_store_n(&p->phy_changed, true, __ATOMIC_RELEASE);
+        return err == -EAGAIN ? -EAGAIN : -EIO;
+    }
+    struct ahci_identity identity;
+    bool same = ahci_parse_identify((const uint16_t *)(p->memory + IDENTIFY_SPARE),
+                                    &identity) == 0 &&
+                strcmp(identity.serial, p->serial) == 0 &&
+                strcmp(identity.model, p->device.model) == 0;
+    if (!same) {
+        port_gone(p, "another disk was put in its place (its IDENTIFY differs)");
+        return -ENODEV;
+    }
+    if (identity.sectors != p->device.sectors) {
+        /* The same serial number and model, another size: a host protected
+         * area the firmware set as volatile is lost at a COMRESET (fresh
+         * review r2 of K1078), and the disk is the same one. Grown: it is
+         * kept at the size it was registered with (what lies past it was
+         * never ours). Shrunk: what was registered no longer fits - gone.
+         * Without a serial number the size is all that tells two disks of
+         * one model apart: gone too. */
+        if (p->serial[0] == '\0' || identity.sectors < p->device.sectors) {
+            port_gone(p, p->serial[0] == '\0'
+                             ? "a disk without a serial number answered with another size"
+                             : "the disk now reports fewer sectors than it was registered with");
+            return -ENODEV;
+        }
+        if (!p->size_change_logged) {
+            p->size_change_logged = true;
+            klog_warn("%s: the disk now reports %lu sectors (registered with %lu: a host "
+                      "protected area undone by a link reset?); it keeps its first size",
+                      p->device.name, (unsigned long)identity.sectors,
+                      (unsigned long)p->device.sectors);
+        }
+    }
+    return 0;
+}
+
+/* Run one ATA command (see issue_command) on the disk this port's block
+ * device is - checked first when its link changed (K1078), and again when
+ * the link was reset on the way (issue_command's -EAGAIN; three rounds at
+ * most, then -EIO: a link that keeps changing gets no command). */
+static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
+                       uint16_t sectors, size_t bytes, bool write)
+{
+    for (int round = 0; round < 3; round++) {
+        if (p->registered && !p->disabled && !__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE) &&
+            link_changed(p)) {
+            int err = check_same_disk(p);
+            if (err == -EAGAIN)
+                continue;
+            if (err < 0)
+                return err;
+        }
+        int err = issue_command(p, command, lba, sectors, bytes, write, p->dma_phys);
+        if (err != -EAGAIN)
+            return err;
+    }
+    return -EIO;
 }
 
 static int ahci_transfer(struct block_device *dev, uint64_t lba, size_t count,
@@ -576,6 +830,11 @@ static int ahci_transfer(struct block_device *dev, uint64_t lba, size_t count,
         if (chunk > MAX_SECTORS_PER_IO)
             chunk = MAX_SECTORS_PER_IO;
         size_t bytes = chunk * SECTOR_SIZE;
+        /* A gone port's memory may have been given back (retire_port). */
+        if (p->dma == NULL || __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) {
+            err = -ENODEV;
+            break;
+        }
         if (write)
             memcpy(p->dma, (const uint8_t *)write_buffer + done * SECTOR_SIZE, bytes);
         for (int attempt = 0; attempt < IO_ATTEMPTS; attempt++) {
@@ -636,6 +895,8 @@ static int ahci_shutdown(struct block_device *dev)
 {
     struct ahci_port *p = dev->driver_data;
     mutex_lock(&p->lock);
+    /* Kept from here on: the structure must outlive it (retire_port). */
+    __atomic_store_n(&p->lock_kept, true, __ATOMIC_RELEASE);
     if (__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) {
         /* Nothing to flush or park: no time-outs at power-off. */
         p->disabled = true;
@@ -694,7 +955,8 @@ static bool release_port(struct ahci_port *p)
                   (unsigned long)((PAGE_SIZE + DMA_BYTES) / 1024));
         return false;
     }
-    port_write(p, PORT_IE, 0);
+    /* An empty port still tells the hot-plug thread of a disk put in. */
+    port_write(p, PORT_IE, p->hba != NULL && p->hba->hotplug != NULL ? IE_HOTPLUG : 0);
     dma_free_coherent(p->memory, PAGE_SIZE);
     dma_free_coherent(p->dma, DMA_BYTES);
     p->memory = NULL;
@@ -705,12 +967,16 @@ static bool release_port(struct ahci_port *p)
 /* The probe's IDENTIFY on a port not yet registered: 0 with `identity`
  * filled, or an error with `*why` saying what for the log. (Before the
  * fresh review a command that failed with -ENODEV - the link gone - was
- * logged with identity.why, never set then.) */
-static int probe_identify(struct ahci_port *p, struct ahci_identity *identity, const char **why)
+ * logged with identity.why, never set then.) `*answered`: false when the
+ * command itself failed (a disk not ready yet may answer later), true when
+ * the disk answered (an answer refused is final). */
+static int probe_identify(struct ahci_port *p, struct ahci_identity *identity, const char **why,
+                          bool *answered)
 {
     mutex_lock(&p->lock);
     int err = run_command(p, ATA_IDENTIFY, 0, 0, SECTOR_SIZE, false);
     mutex_unlock(&p->lock);
+    *answered = err == 0;
     if (err < 0) {
         *why = err == -ENODEV ? "no link to the disk during IDENTIFY" : "IDENTIFY failed";
         return err;
@@ -769,7 +1035,10 @@ struct block_device *ahci_test_fake_disk(volatile uint8_t *regs)
         return NULL;
     }
     h->ports_lock = (struct spinlock)SPINLOCK_INIT("ahci ports");
+    h->hotplug_lock = (struct spinlock)SPINLOCK_INIT("ahci hotplug");
+    wait_queue_init(&h->hotplug_wait, "ahci hotplug");
     h->irq = -1;
+    h->pretend = true;
     p->hba = h;
     p->index = 0;
     p->regs = regs;
@@ -812,8 +1081,9 @@ int ahci_test_fake_probe_identify(struct block_device *dev, const char **why)
 {
     struct ahci_port *p = dev->driver_data;
     struct ahci_identity identity;
+    bool answered;
     p->registered = false;                  /* as in setup_port, before it is one */
-    return probe_identify(p, &identity, why);
+    return probe_identify(p, &identity, why, &answered);
 }
 
 void ahci_test_fake_iommu_stop(struct block_device *dev)
@@ -869,20 +1139,34 @@ bool ahci_release_fake_port(volatile uint8_t *regs, void **memory, void **dma)
     return freed;
 }
 
-/* One detail line per partition found on a new disk, for the boot log. */
-static void setup_port(struct ahci_controller *h, int index)
+/* What setup_port found on a port. */
+enum port_found {
+    PORT_EMPTY,                 /* no device (no link)                       */
+    PORT_DISK,                  /* a disk, registered                        */
+    PORT_REFUSED,               /* a device not used, or set-up failed       */
+    PORT_NOT_READY,             /* refused, but only because the device did
+                                   not answer yet (tried again)              */
+};
+
+/*
+ * Set up the disk on port `index`, if one is there, and register it - at
+ * boot, or later from the hot-plug thread (`hotplug`: a disk put in after
+ * the boot, K1078). The boot gate sata=rw decides the same way for both.
+ */
+static enum port_found setup_port(struct ahci_controller *h, int index, bool hotplug)
 {
     volatile uint8_t *regs = h->abar + 0x100 + index * 0x80;
     uint32_t ssts = *(volatile uint32_t *)(regs + PORT_SSTS);
-    if ((ssts & 0xF) != 3)
-        return;                                     /* nothing plugged in */
+    if (ssts == ALL_ONES || (ssts & 0xF) != 3)
+        return PORT_EMPTY;                          /* nothing plugged in */
 
     struct ahci_port *p = kzalloc(sizeof *p);
     if (p == NULL)
-        return;
+        return PORT_REFUSED;
     p->hba = h;
     p->index = index;
     p->regs = regs;
+    p->pretend = h->pretend;
     mutex_init(&p->lock, "ahci port");
     p->irq_lock = (struct spinlock)SPINLOCK_INIT("ahci irq");
     wait_queue_init(&p->waiters, "ahci");
@@ -892,7 +1176,7 @@ static void setup_port(struct ahci_controller *h, int index)
     if (!port_stop(p)) {
         klog_warn("AHCI port %d won't stop; ignoring it", index);
         kfree(p);
-        return;
+        return PORT_REFUSED;
     }
 
     /* Our memory: command list etc. (1 page) and the bounce buffer. The
@@ -906,7 +1190,7 @@ static void setup_port(struct ahci_controller *h, int index)
         dma_free_coherent(p->memory, PAGE_SIZE);
         dma_free_coherent(p->dma, DMA_BYTES);
         kfree(p);
-        return;
+        return PORT_REFUSED;
     }
     port_write(p, PORT_CLB, (uint32_t)p->memory_phys);
     port_write(p, PORT_CLBU, (uint32_t)(p->memory_phys >> 32));
@@ -914,7 +1198,7 @@ static void setup_port(struct ahci_controller *h, int index)
     port_write(p, PORT_FBU, (uint32_t)((p->memory_phys + 1024) >> 32));
     port_write(p, PORT_SERR, 0xFFFFFFFF);
     port_write(p, PORT_IS, 0xFFFFFFFF);
-    port_write(p, PORT_IE, IS_DHRS | IS_ERRORS);
+    port_write(p, PORT_IE, IS_DHRS | IS_ERRORS | IE_HOTPLUG);
     port_write(p, PORT_CMD, port_read(p, PORT_CMD) | CMD_SUD);
     port_start(p);
 
@@ -934,8 +1218,11 @@ static void setup_port(struct ahci_controller *h, int index)
     if (signature != SIG_ATA) {
         if (signature == SIG_ATAPI)
             klog_detail("Port %d: CD/DVD drive (not used)", index);
+        else if (signature == 0xFFFFFFFF)
+            klog_warn("AHCI port %d: the device has not introduced itself (still "
+                      "spinning up?); ignoring it for now", index);
         drop_port(h, p);
-        return;
+        return signature == 0xFFFFFFFF ? PORT_NOT_READY : PORT_REFUSED;
     }
 
     uint64_t flags = spin_lock_irqsave(&h->ports_lock);
@@ -943,15 +1230,20 @@ static void setup_port(struct ahci_controller *h, int index)
     spin_unlock_irqrestore(&h->ports_lock, flags);
     struct ahci_identity identity;
     const char *why = NULL;
-    if (probe_identify(p, &identity, &why) < 0) {
-        klog_warn("AHCI port %d: %s; ignoring the disk", index, why);
+    bool answered = false;
+    if (probe_identify(p, &identity, &why, &answered) < 0) {
+        klog_warn("AHCI port %d: %s; ignoring the disk%s", index, why,
+                  answered ? "" : " for now");
         drop_port(h, p);
-        return;
+        return answered ? PORT_REFUSED : PORT_NOT_READY;
     }
     strlcpy(p->device.model, identity.model, sizeof p->device.model);
     strlcpy(p->serial, identity.serial, sizeof p->serial);
-    random_seed_note_disk('s', p->serial);    /* the seed's machine tie (K472) */
-    ksnprintf(p->device.name, sizeof p->device.name, "sata%d", disk_counter++);
+    if (!hotplug && !h->pretend)
+        random_seed_note_disk('s', p->serial);    /* the seed's machine tie (K472):
+                                                     the boot's disks only */
+    ksnprintf(p->device.name, sizeof p->device.name, "sata%d",
+              __atomic_fetch_add(&disk_counter, 1, __ATOMIC_RELAXED));
     p->device.sectors = identity.sectors;
     /* The boot gate (see SAFETY at the top). */
     p->device.read_only = !boot_cmdline_has("sata=rw");
@@ -964,15 +1256,284 @@ static void setup_port(struct ahci_controller *h, int index)
 
     if (block_register(&p->device) < 0) {
         drop_port(h, p);
-        return;
+        return PORT_REFUSED;
     }
     p->registered = true;           /* (a probe holds the port: no lock needed) */
-    klog_detail("Port %d: %s \"%s\", %lu MiB%s", index, p->device.name, p->device.model,
-                identity.sectors / 2048,
+    /* Changes the probe's own COMRESETs left are not news. */
+    __atomic_store_n(&p->phy_changed, false, __ATOMIC_RELEASE);
+    if (hotplug)
+        klog_ok("AHCI port %d: a disk was put in: %s \"%s\", %lu MiB%s", index,
+                p->device.name, p->device.model, identity.sectors / 2048,
                 p->device.read_only ? ", read-only (boot option sata=rw to write)" : "");
+    else
+        klog_detail("Port %d: %s \"%s\", %lu MiB%s", index, p->device.name, p->device.model,
+                    identity.sectors / 2048,
+                    p->device.read_only ? ", read-only (boot option sata=rw to write)" : "");
     int partitions = block_scan_partitions(&p->device);
     if (partitions > 0)
         block_log_partitions(&p->device);
+    return PORT_DISK;
+}
+
+/* ---- hot-plug (K1078) --------------------------------------------------- */
+
+/* setup_port refused the device on port `index` (at boot, or in the
+ * thread): ignored until its link changes - and, if it was only not ready
+ * (PORT_NOT_READY), tried again NOT_READY_FIRST_MS later, twice as long
+ * each time, NOT_READY_TRIES times (fresh review r2 of K1078). */
+static void note_refused(struct ahci_controller *h, int index, enum port_found found)
+{
+    h->ignored |= 1u << index;
+    h->retry_at_ms[index] = 0;
+    if (found != PORT_NOT_READY || h->not_ready_tries[index] >= NOT_READY_TRIES)
+        return;
+    uint64_t wait = (uint64_t)NOT_READY_FIRST_MS << h->not_ready_tries[index];
+    h->not_ready_tries[index]++;
+    h->retry_at_ms[index] = timer_uptime_ms() + wait;
+}
+
+/* The ports whose retry is due at `now` (*due), and the milliseconds to
+ * the next one not due yet (UINT64_MAX: none). */
+static uint64_t retries_due(struct ahci_controller *h, uint64_t now, uint32_t *due)
+{
+    uint64_t next = UINT64_MAX;
+    *due = 0;
+    for (int i = 0; i < 32; i++) {
+        uint64_t at = h->retry_at_ms[i];
+        if (at == 0)
+            continue;
+        if (at <= now)
+            *due |= 1u << i;
+        else if (at - now < next)
+            next = at - now;
+    }
+    return next;
+}
+
+/*
+ * A port whose disk is gone leaves the controller (K1078; the hot-plug
+ * thread). Its memory goes back once its engine has stopped (release_port;
+ * kept for good, counted, if it won't), under its lock - a command still
+ * on its way out sees `gone` and touches nothing. Then its block device
+ * leaves the list (block_unregister) unless something uses it - a mounted
+ * volume: then it waits on `retired` until unmounted (retry_retired).
+ */
+/* A port leaving for good (the thread): freed - unless ahci_shutdown kept
+ * its lock (block_shutdown_all serialises that with block_unregister, so
+ * the flag is settled once the device left the list): then the structure,
+ * a held mutex inside, is never freed; it goes on `kept` (fresh review r2
+ * of K1078: before, it was freed with its mutex held). */
+static void free_or_keep(struct ahci_controller *h, struct ahci_port *p)
+{
+    if (__atomic_load_n(&p->lock_kept, __ATOMIC_ACQUIRE)) {
+        p->next_retired = h->kept;
+        h->kept = p;
+        __atomic_fetch_add(&h->kept_count, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    kfree(p);
+}
+
+static void retire_port(struct ahci_controller *h, struct ahci_port *p)
+{
+    uint64_t flags = spin_lock_irqsave(&h->ports_lock);
+    if (h->ports[p->index] == p)
+        h->ports[p->index] = NULL;
+    spin_unlock_irqrestore(&h->ports_lock, flags);
+    /* A gone port's lock is held only for a moment (every command is
+     * refused at once) - except by ahci_shutdown, which keeps it: then
+     * the memory stays, as for a port that won't stop. */
+    bool locked = false;
+    for (int i = 0; i < 1000 && !(locked = mutex_trylock(&p->lock)); i++)
+        thread_sleep_ms(1);
+    if (locked) {
+        if (p->memory != NULL && !release_port(p)) {
+            p->memory = NULL;           /* kept by the controller for good */
+            p->dma = NULL;
+        }
+        mutex_unlock(&p->lock);
+    } else {
+        __atomic_fetch_add(&ports_leaked, 1, __ATOMIC_RELAXED);
+    }
+    if (!p->registered) {
+        free_or_keep(h, p);
+        return;
+    }
+    p->next_retired = h->retired;
+    h->retired = p;
+}
+
+/* Take gone disks that nothing uses any more off the list (thread). */
+static void retry_retired(struct ahci_controller *h)
+{
+    struct ahci_port **link = &h->retired;
+    while (*link != NULL) {
+        struct ahci_port *p = *link;
+        if (!block_in_use(&p->device) && block_unregister(&p->device) == 0) {
+            klog_info("%s: removed from the disk list (it was gone)", p->device.name);
+            *link = p->next_retired;
+            free_or_keep(h, p);
+        } else {
+            link = &p->next_retired;
+        }
+    }
+}
+
+/* Did port `index` (no structure) report a link change through the
+ * interrupt since the last look? Taken. */
+static bool take_link_event(struct ahci_controller *h, int index)
+{
+    uint64_t flags = spin_lock_irqsave(&h->hotplug_lock);
+    bool changed = (h->link_events & (1u << index)) != 0;
+    h->link_events &= ~(1u << index);
+    spin_unlock_irqrestore(&h->hotplug_lock, flags);
+    return changed;
+}
+
+/*
+ * Look at port `index` (the hot-plug thread): its disk still the same, or
+ * gone, or a disk newly there. Nothing here holds the controller's lock
+ * across a command - each port's own lock, as every command does.
+ */
+static void hotplug_port(struct ahci_controller *h, int index)
+{
+    struct ahci_port *p = h->ports[index];          /* (this thread changes it) */
+    if (p != NULL)
+        h->retry_at_ms[index] = 0;                  /* (a disk there: no retry owed) */
+    if (p != NULL && !__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) {
+        if (p->disabled)
+            return;                                 /* shut down, or stuck */
+        /* A registered disk: if its link changed, the check run_command
+         * makes - now, so a disk pulled out is noticed without waiting for
+         * a command, and a disk swapped in is found. */
+        bool changed = __atomic_load_n(&p->phy_changed, __ATOMIC_ACQUIRE) ||
+                       (port_read(p, PORT_SERR) & SERR_CHANGED) != 0;
+        if (!changed)
+            return;
+        mutex_lock(&p->lock);
+        if (!p->disabled && !__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE) && link_changed(p)) {
+            if (!link_up(p) && (port_read(p, PORT_SSTS) == ALL_ONES || !port_comreset(p)))
+                port_gone(p, port_read(p, PORT_SSTS) == ALL_ONES
+                                 ? "the controller is gone from the bus (its registers read all ones)"
+                                 : "no link to the disk (removed, or its link died)");
+            else
+                check_same_disk(p);
+        }
+        mutex_unlock(&p->lock);
+        if (!__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE))
+            return;
+    }
+    if (p != NULL)
+        retire_port(h, p);
+    /* The port is empty as far as the driver knows. A device the driver
+     * refused is tried again after its link changed - PxSERR's change
+     * bits, or (with interrupts, which clear those) the interrupt's
+     * link_events - or, refused only as not ready, when its retry is due. */
+    uint32_t bit = 1u << index;
+    bool changed = take_link_event(h, index);
+    uint32_t serr = raw_port_read(h, index, PORT_SERR);
+    if (serr != ALL_ONES && (serr & SERR_CHANGED)) {
+        raw_port_write(h, index, PORT_SERR, SERR_CHANGED);
+        changed = true;
+    }
+    uint32_t ssts = raw_port_read(h, index, PORT_SSTS);
+    if (changed || ssts == ALL_ONES || (ssts & SSTS_DET) != DET_PRESENT) {
+        h->ignored &= ~bit;                         /* changed, or nothing there now */
+        h->not_ready_tries[index] = 0;
+        h->retry_at_ms[index] = 0;
+    }
+    if (ssts == ALL_ONES || (ssts & SSTS_DET) != DET_PRESENT)
+        return;
+    if (h->ignored & bit) {
+        if (h->retry_at_ms[index] == 0 || timer_uptime_ms() < h->retry_at_ms[index])
+            return;
+        klog_info("AHCI port %d: trying the device again (%u of %u)", index,
+                  (unsigned)h->not_ready_tries[index], NOT_READY_TRIES);
+        h->retry_at_ms[index] = 0;
+    }
+    if (block_shutting_down())
+        return;
+    enum port_found found = setup_port(h, index, true);
+    /* The set-up's own COMRESETs changed the link: not news (left set,
+     * every refusal would start the next try at once). */
+    (void)take_link_event(h, index);
+    if (found == PORT_DISK) {
+        h->attached++;
+        h->not_ready_tries[index] = 0;
+        return;
+    }
+    raw_port_write(h, index, PORT_SERR, SERR_CHANGED);
+    raw_port_write(h, index, PORT_IS, 0xFFFFFFFF);
+    raw_port_write(h, index, PORT_IE, IE_HOTPLUG);
+    if (found != PORT_EMPTY)
+        note_refused(h, index, found);
+}
+
+/*
+ * THE HOT-PLUG THREAD (K1078), one per controller. Before it a disk put
+ * into a port after the boot was never found, and a gone disk stayed on
+ * the list for good. Woken by the interrupt (a port's PhyRdy or connect
+ * change: PxIS.PRCS / PCS, enabled on every port) or by port_gone, it
+ * looks at the ports named; on its time-out at every port - each 2 s on a
+ * polled controller (a few register reads), each 30 s with interrupts as
+ * a safety net for a controller that never reports a change. Disks are
+ * set up as at boot (setup_port), gated by sata=rw the same way; a disk
+ * swapped in a bay is told from the one before by its IDENTIFY
+ * (check_same_disk). Idle waits: never counted as hung.
+ */
+static int hotplug_main(void *argument)
+{
+    struct ahci_controller *h = argument;
+    for (;;) {
+        uint64_t wait_ms = h->irq >= 0 ? HOTPLUG_SAFETY_MS : HOTPLUG_POLL_MS;
+        if (h->retired != NULL && wait_ms > HOTPLUG_RETRY_MS)
+            wait_ms = HOTPLUG_RETRY_MS;
+        uint32_t due;
+        uint64_t next_retry = retries_due(h, timer_uptime_ms(), &due);
+        if (due != 0)
+            wait_ms = 0;                            /* (looked at below) */
+        else if (next_retry < wait_ms)
+            wait_ms = next_retry;
+        uint64_t deadline = timer_deadline_ms(wait_ms);
+        uint64_t flags = spin_lock_irqsave(&h->hotplug_lock);
+        bool timed_out = false;
+        while (wait_ms > 0 && h->hotplug_ports == 0 && !h->hotplug_stop && !timed_out)
+            timed_out = wait_queue_wait_idle(&h->hotplug_wait, &h->hotplug_lock,
+                                             deadline) == -ETIMEDOUT;
+        uint32_t look = h->hotplug_ports;
+        h->hotplug_ports = 0;
+        bool stop = h->hotplug_stop;
+        spin_unlock_irqrestore(&h->hotplug_lock, flags);
+        if (stop)
+            break;
+        if (timed_out)
+            look |= h->implemented;                 /* the scan */
+        (void)retries_due(h, timer_uptime_ms(), &due);
+        look |= due;                                /* not-ready devices' retries */
+        for (int i = 0; i < 32; i++)
+            if (look & h->implemented & (1u << i))
+                hotplug_port(h, i);
+        retry_retired(h);
+    }
+    return 0;
+}
+
+/* Every implemented port without a disk reports a disk put in; then the
+ * thread starts (K1078). False if it could not be started. */
+static bool hotplug_start(struct ahci_controller *h)
+{
+    for (int i = 0; i < 32; i++) {
+        if (!(h->implemented & (1u << i)) || h->ports[i] != NULL)
+            continue;
+        raw_port_write(h, i, PORT_SERR, 0xFFFFFFFF);
+        raw_port_write(h, i, PORT_IS, 0xFFFFFFFF);
+        raw_port_write(h, i, PORT_IE, IE_HOTPLUG);
+    }
+    struct thread *t = thread_create("ahci hotplug", hotplug_main, h);
+    if (t == NULL)
+        return false;
+    __atomic_store_n(&h->hotplug, t, __ATOMIC_RELEASE);
+    return true;
 }
 
 /* Firmware may still "own" the controller (for its own disk access); ask
@@ -1011,6 +1572,8 @@ static bool setup_controller(const struct pci_device *pci)
         return false;
     h->pci = pci;
     h->ports_lock = (struct spinlock)SPINLOCK_INIT("ahci ports");
+    h->hotplug_lock = (struct spinlock)SPINLOCK_INIT("ahci hotplug");
+    wait_queue_init(&h->hotplug_wait, "ahci hotplug");
     h->abar_size = bar->size;
     h->abar = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
     if (h->abar == NULL) {
@@ -1071,8 +1634,12 @@ static bool setup_controller(const struct pci_device *pci)
         if (cap & CAP_SSS)
             *(volatile uint32_t *)(regs + PORT_CMD) |= CMD_SUD;
         wait_reg(regs, PORT_SSTS, 0xF, 3, 100);
-        setup_port(h, i);
+        enum port_found found = setup_port(h, i, false);
+        if (found == PORT_REFUSED || found == PORT_NOT_READY)
+            note_refused(h, i, found);      /* until its link changes, or a retry */
     }
+    if (!hotplug_start(h))
+        klog_warn("AHCI: no hot-plug thread (no memory): a disk put in later is not found");
     return true;
 }
 
@@ -1093,4 +1660,116 @@ size_t ahci_init(void)
         }
     }
     return working;
+}
+
+/* ---- a pretend controller, for the hot-plug tests (K1078) --------------- */
+
+struct ahci_controller *ahci_test_fake_controller(volatile uint8_t *abar, uint32_t implemented,
+                                                  bool interrupts)
+{
+    struct ahci_controller *h = kzalloc(sizeof *h);
+    if (h == NULL)
+        return NULL;
+    h->ports_lock = (struct spinlock)SPINLOCK_INIT("ahci ports");
+    h->hotplug_lock = (struct spinlock)SPINLOCK_INIT("ahci hotplug");
+    wait_queue_init(&h->hotplug_wait, "ahci hotplug");
+    h->pretend = true;
+    h->abar = abar;
+    h->abar_size = 0x100 + 32 * 0x80;
+    h->s64a = true;
+    h->implemented = implemented;
+    h->irq = interrupts ? 0 : -1;       /* (never registered: the test calls the handler) */
+    for (int i = 0; i < 32; i++) {
+        if (!(implemented & (1u << i)))
+            continue;
+        enum port_found found = setup_port(h, i, false);
+        if (found == PORT_REFUSED || found == PORT_NOT_READY)
+            note_refused(h, i, found);
+    }
+    if (!hotplug_start(h)) {
+        kfree(h);
+        return NULL;
+    }
+    return h;
+}
+
+void ahci_test_fake_interrupt(struct ahci_controller *h)
+{
+    uint64_t flags = irq_save();
+    ahci_irq(h);
+    irq_restore(flags);
+}
+
+bool ahci_test_controller_disk(struct ahci_controller *h, int index, char name[16])
+{
+    /* Under ports_lock: a port leaves ports[] under it before it can be
+     * freed (retire_port). */
+    uint64_t flags = spin_lock_irqsave(&h->ports_lock);
+    struct ahci_port *p = h->ports[index];
+    bool there = p != NULL && p->registered && !__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE);
+    if (there)
+        strlcpy(name, p->device.name, 16);
+    spin_unlock_irqrestore(&h->ports_lock, flags);
+    return there;
+}
+
+uint32_t ahci_test_controller_attached(struct ahci_controller *h)
+{
+    return __atomic_load_n(&h->attached, __ATOMIC_ACQUIRE);
+}
+
+uint32_t ahci_test_identity_checks(struct block_device *dev)
+{
+    struct ahci_port *p = dev->driver_data;
+    return __atomic_load_n(&p->identity_checks, __ATOMIC_ACQUIRE);
+}
+
+/* Stop the thread, take every disk off the list, give everything back
+ * (pretend hardware never wrote the buffers). */
+void ahci_test_fake_controller_free(struct ahci_controller *h)
+{
+    uint64_t flags = spin_lock_irqsave(&h->hotplug_lock);
+    h->hotplug_stop = true;
+    wait_queue_wake_all(&h->hotplug_wait);
+    spin_unlock_irqrestore(&h->hotplug_lock, flags);
+    struct thread *t = __atomic_load_n(&h->hotplug, __ATOMIC_ACQUIRE);
+    if (t != NULL)
+        thread_join(t);
+    for (int i = 0; i < 32; i++) {
+        struct ahci_port *p = h->ports[i];
+        if (p == NULL)
+            continue;
+        h->ports[i] = NULL;
+        if (p->registered && block_unregister(&p->device) != 0)
+            continue;                   /* in use: kept (a test bug, logged by the test) */
+        dma_free_coherent(p->memory, PAGE_SIZE);
+        dma_free_coherent(p->dma, DMA_BYTES);
+        kfree(p);
+    }
+    while (h->retired != NULL) {
+        struct ahci_port *p = h->retired;
+        h->retired = p->next_retired;
+        if (block_unregister(&p->device) == 0)
+            kfree(p);
+    }
+    /* Kept ports (their lock held by the test's shutdown): pretend
+     * hardware, so given back here, memory and all. */
+    while (h->kept != NULL) {
+        struct ahci_port *p = h->kept;
+        h->kept = p->next_retired;
+        dma_free_coherent(p->memory, PAGE_SIZE);
+        dma_free_coherent(p->dma, DMA_BYTES);
+        kfree(p);
+    }
+    kfree(h);
+}
+
+uint32_t ahci_test_controller_kept(struct ahci_controller *h)
+{
+    return __atomic_load_n(&h->kept_count, __ATOMIC_ACQUIRE);
+}
+
+uint32_t ahci_test_controller_ignored(struct ahci_controller *h)
+{
+    return __atomic_load_n(&h->ignored, __ATOMIC_ACQUIRE);
 }

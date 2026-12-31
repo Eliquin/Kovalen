@@ -177,6 +177,7 @@ void net_set_address(struct netdev *dev, const struct netdev_ipv4 *in)
     struct netdev_ipv4 *ip = &dev->ip;
     uint32_t address = in->address, netmask = in->netmask, gateway = in->gateway;
     bool from_dhcp = in->from_dhcp;
+    uint32_t old_address = ip->address;
     bool changed = ip->address != address || ip->netmask != netmask || ip->gateway != gateway;
     bool names = ip->dns_count != in->dns_count ||
                  memcmp(ip->dns_servers, in->dns_servers, sizeof ip->dns_servers) != 0 ||
@@ -192,6 +193,15 @@ void net_set_address(struct netdev *dev, const struct netdev_ipv4 *in)
         return;
     }
     netdev_changed();
+    /* K1071: connections on the old address can never hear from their
+     * peers again - ended by the inet thread (ip.c, ADDRESSES THAT WENT):
+     * "address not available" at once when the adapter has another one;
+     * "network is down" when it has none now - after a grace, in which
+     * the same address coming back (a short drop, the same lease) keeps
+     * them. */
+    if (old_address != 0 && old_address != address)
+        ip_address_gone(old_address, address == 0 ? -ENETDOWN : -EADDRNOTAVAIL);
+    ip_address_back(address);           /* (back within its grace: kept) */
     /* Cached MACs of the old network mean nothing on a new one. */
     for (size_t i = 0; i < ARP_ENTRIES; i++)
         if (arp_cache[i].dev == dev)

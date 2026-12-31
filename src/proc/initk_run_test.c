@@ -164,6 +164,46 @@ static int ask_power(void)
     return err;
 }
 
+/* An INIT_MSG_POWER with `arg`, sent as `sender` (0: the kernel), and
+ * initk's answer: its result, or an error of asking. */
+static int ask_power_answered(uint32_t arg, int64_t sender)
+{
+    struct port *init = NULL;
+    for (int i = 0; i < 100 && (init = port_lookup(INIT_PORT_NAME)) == NULL; i++)
+        thread_sleep_ms(20);
+    if (init == NULL)
+        return -ENOENT;
+    struct port *answers = port_create();
+    if (answers == NULL) {
+        kobject_put(&init->object);
+        return -ENOMEM;
+    }
+    struct init_request rq;
+    memset(&rq, 0, sizeof rq);
+    rq.op = INIT_MSG_POWER;
+    rq.arg = arg;
+    kobject_get(&answers->object);              /* the message takes this one */
+    int err = port_send(init, &rq, sizeof rq, sender, &answers->object,
+                        RIGHT_SEND | RIGHT_TRANSFER);
+    kobject_put(&init->object);
+    if (err < 0) {
+        kobject_put(&answers->object);
+        kobject_put(&answers->object);
+        return err;
+    }
+    struct port_message *m = NULL;
+    err = port_receive(answers, &m, timer_deadline_ms(5000));
+    if (err == 0) {
+        struct init_reply reply;
+        memset(&reply, 0, sizeof reply);
+        memcpy(&reply, m->data, m->size < sizeof reply ? m->size : sizeof reply);
+        err = m->size == sizeof reply ? reply.result : -EPROTO;
+        port_message_free(m);
+    }
+    kobject_put(&answers->object);
+    return err;
+}
+
 /* Shut it down and collect it. initk's exit code (0: every service
  * stopped), or -1 if it did not end within `ms` (then it is forgotten
  * as process 1 and killed, so nothing is left for the next test). */
@@ -895,4 +935,72 @@ KTEST(initk_reads_roots_list_again_when_it_comes_into_reach)
     KCHECK(busy_took < 2000);           /* initk waited 0.2 s, not 3 */
     KCHECK(busy_said);
     KCHECK_EQ(code, 0);
+}
+
+/*
+ * Audit 13: a shutdown that can't wait (the battery empty, heat). Only the
+ * kernel may ask for it urgently; the services then get 5 s in all, not
+ * their stop timeouts - and an urgent request during a normal shutdown
+ * cuts that one short too. A service that ignores SIGTERM with a 30 s
+ * stop timeout shows it.
+ */
+KTEST(initk_urgent_shutdown_gives_the_services_5_s)
+{
+    fresh_dir();
+    service("ktstubborn", "program = \"signaltest\"\narguments = [\"termignore\"]\n"
+                          "stop_timeout = 30\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktstubborn: starting -> ready", 5000);
+    /* Urgent from a program: refused, nothing starts. */
+    int from_program = ask_power_answered(POWER_OFF | INIT_POWER_URGENT, 12345);
+    /* A normal shutdown first... */
+    int normal = ask_power_answered(POWER_OFF, 0);
+    thread_sleep_ms(1000);
+    bool waiting = !init_ended;
+    /* ...then the battery runs out. */
+    uint64_t t0 = timer_uptime_ms();
+    int urgent = ask_power_answered(POWER_OFF | INIT_POWER_URGENT, 0);
+    int code = -1;
+    bool ended = process_wait(init, &code, false, timer_deadline_ms(12000)) == 0;
+    uint64_t took = timer_uptime_ms() - t0;
+    if (!ended) {
+        process_init_test_forget();
+        process_kill(init);
+        process_wait(init, NULL, false, WAIT_FOREVER);
+    }
+    process_release(init);
+    process_init_test_hook(NULL);
+    /* initk --test "switches off" without killing what would not stop:
+     * the stubborn service is still running. Ended here, as the power-off
+     * would have done (the runner's after-test check counts a program a
+     * test left running as a failure). */
+    struct process_info *list = kcalloc(PROCESS_MAX_TOTAL, sizeof *list);
+    size_t n = list != NULL ? process_snapshot(list, PROCESS_MAX_TOTAL) : 0;
+    for (size_t i = 0; i < n; i++) {
+        if (list[i].state != PROCESS_ALIVE || strcmp(list[i].name, "signaltest") != 0)
+            continue;
+        struct process *left = process_find(list[i].pid);
+        if (left == NULL)
+            continue;
+        process_kill(left);
+        process_wait(left, NULL, false, timer_deadline_ms(5000));
+        process_put(left);
+    }
+    kfree(list);
+    bool hurried = seen("initk: the shutdown became urgent");
+    bool all_same = seen("did not all stop within 5 s");
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK_EQ(from_program, -EINVAL);
+    KCHECK_EQ(normal, 0);
+    KCHECK(waiting);
+    KCHECK_EQ(urgent, -EBUSY);          /* on its way already: hurried */
+    KCHECK(ended);
+    KCHECK(took < 8000);                /* not the 30 s stop timeout */
+    KCHECK(hurried);
+    KCHECK(all_same);
 }

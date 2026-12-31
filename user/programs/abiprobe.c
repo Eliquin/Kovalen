@@ -1049,8 +1049,26 @@ static int mode_porthandle(void)
     return failures;
 }
 
+/* `abiprobe screen-only` (review r3, finding 2; abi_probe_test.c):
+ * SYS_CONSOLE_WRITE's flags. Unknown bits are refused; then 2000 bytes
+ * written with CONSOLE_WRITE_SCREEN_ONLY. Exit 0: all written, 1: -EPERM
+ * (not the foreground program), 2: anything else, 3: an unknown flag was
+ * taken. The kernel test counts what reached the serial port. */
+static int mode_screen_only(void)
+{
+    if (syscall3(SYS_CONSOLE_WRITE, "", 0, 1u << 7) != -EINVAL)
+        return 3;
+    static char text[2000];
+    for (size_t i = 0; i < sizeof text; i++)
+        text[i] = (i % 50 == 49) ? '\n' : 'S';
+    long n = syscall3(SYS_CONSOLE_WRITE, text, sizeof text, CONSOLE_WRITE_SCREEN_ONLY);
+    return n == (long)sizeof text ? 0 : n == -EPERM ? 1 : 2;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "screen-only") == 0)
+        return mode_screen_only();
     if (argc > 1 && strcmp(argv[1], "reserved") == 0)
         return mode_reserved();
     if (argc > 1 && strcmp(argv[1], "porthandle") == 0)

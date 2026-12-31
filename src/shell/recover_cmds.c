@@ -7,36 +7,78 @@
  *
  *   1. Plan: walk SOURCE, count its files and bytes - and what DEST
  *      already holds from an earlier run. Refuse before copying anything
- *      when DEST is on the same disk as SOURCE (a disk being rescued is
- *      never written) or hasn't the room (rounded up to its clusters).
- *      A walk that could not see everything - a folder that can't be
- *      opened or read to its end, a path too long, folders nested too
- *      deep, too little memory - stops here too, saying what was missed:
- *      `recover --partial SOURCE DEST` copies what can be seen anyway.
- *   2. Copy each file into NAME.part, hashing what is read (SHA-256);
- *      write it to the disk, read it back from the file system past the
- *      page cache and hash that; only when both hashes agree is it
- *      renamed to NAME. An older NAME is moved aside to NAME.old first
- *      and only deleted once the new one is in place (if that fails, it
- *      is put back). A file that can't be read - a bad sector, a Windows
- *      file in a form Kovalen can't read - is tried once more, then
- *      skipped, and the copy goes on.
+ *      when DEST is on the same physical disk as SOURCE (a disk being
+ *      rescued is never written - an encrypted volume counts as the disk
+ *      under it: block_physical_disk), when DEST is SOURCE itself, or
+ *      hasn't the room (rounded up to its clusters). DEST inside SOURCE
+ *      (`recover / /disk1`) is allowed: the walk passes DEST by. A walk
+ *      that could not see everything - a folder that can't be opened or
+ *      read to its end, a path too long, folders nested too deep, too
+ *      little memory - stops here too, saying what was missed: `recover
+ *      --partial SOURCE DEST` copies what can be seen anyway.
+ *   2. Copy each file into DEST/.recover-staging/fN (a folder of recover's
+ *      own, so its temporary names can never be a name of SOURCE: a real
+ *      "report.doc.old" or "video.mkv.part" is a file like any other),
+ *      hashing what is read (SHA-256); write it to the disk, read it back
+ *      from the file system past the page cache and hash that; only when
+ *      both hashes agree is it moved to its name - over an older copy by
+ *      the file system's atomic replace (docs/SAFE_SAVING.md: after a
+ *      power cut the name holds the older copy or the new one, never
+ *      neither). A file that can't be read - a bad sector, a Windows file
+ *      in a form Kovalen can't read - is tried once more, then skipped,
+ *      and the copy goes on.
  *   3. Again: a file already in DEST with the same size is compared byte
  *      for byte; when equal it is skipped. So running the same command
  *      after Ctrl+C, a full stick or a pulled cable continues where it
- *      stopped, and a half-written NAME.part is never mistaken for a
- *      copy. The plan counts room for one such file being copied again
- *      (the biggest), since a different one is replaced only after the
- *      new copy is checked.
- *   4. Report: what was copied, already there, skipped and why, and
- *      whether all of SOURCE could be listed; the list is also written to
- *      DEST/recover-report.txt (and said so only once it is on the disk).
- *      The start and the end go into the security log.
+ *      stopped; a copy that was not finished never got its name. The
+ *      staging folder is emptied at the start of a run - except on FAT
+ *      and exFAT, where a rename cut by a power cut can leave one file
+ *      under two names (the volume's check takes one back): there,
+ *      leftovers stop the run until the disk was checked (`fsck DEV
+ *      repair`) and the folder deleted, as deleting one of two such names
+ *      would free the other's data. The plan counts room for one file
+ *      being copied again (the biggest), since a different one is
+ *      replaced only after the new copy is checked.
+ *   4. Report: what was copied, already there, skipped and why, renamed,
+ *      and whether all of SOURCE could be listed; the list is also written
+ *      to DEST/recover-report.txt (and said so only once it is on the
+ *      disk). The start and the end go into the security log.
+ *
+ * DEST IS NEVER FOLLOWED THROUGH A LINK (audit 13): every change in DEST
+ * is a confined lookup (vfs.h "CONFINED LOOKUPS") below DEST, opened
+ * FILE_NO_LINKS - a link met on the way or at the end is refused
+ * (-ELOOP), and so is another volume mounted inside DEST (-EXDEV). A
+ * hostile source can't make root write anywhere else: a link "x" it left
+ * in DEST in an earlier run, and a folder "x" in SOURCE now, skip that
+ * folder ("a link has its name in the destination") instead of writing
+ * through it.
+ *
+ * NAMES DEST CAN'T HOLD. FAT and exFAT refuse "*:<>?\| and control
+ * characters, a dot or a space at the end, and text that isn't UTF-8;
+ * and they don't tell upper and lower case apart. Onto them, by this
+ * rule (the same on every run, so a second run finds the first's copies):
+ *   - each character they can't hold becomes '_' ("2024: taxes" ->
+ *     "2024_ taxes", "backup." -> "backup_");
+ *   - a name that is then the same (case ignored) as one used before in
+ *     that folder in this walk - "notes.txt" after "Notes.txt" - gets
+ *     " (2)", " (3)", ... before its extension ("notes (2).txt").
+ * Each name changed is listed with its new name, on the screen and in
+ * the report, and the summary counts them: never a silent merge. A name
+ * DEST refuses anyway (any other file system's rules) skips that file or
+ * folder, listed, and the walk goes on. The names recover keeps for
+ * itself directly in DEST (.recover-staging, recover-report.txt) are
+ * given " (2)" the same way when SOURCE's own name is one of them.
+ *
+ * Names from SOURCE are shown escaped (control characters, DEL, C1
+ * controls and bytes that aren't UTF-8 as \xNN, '\' as "\\"): a hostile
+ * disk's names can't move the cursor, clear the screen or retitle a
+ * window, on the screen or in the report.
  *
  * Before each file both sides are looked at again: a SOURCE or DEST that
  * was unmounted or pulled out stops the copy ("Source disappeared",
  * "Destination failure") - never a silent copy into the empty folder a
- * volume was mounted on.
+ * volume was mounted on. One recover runs at a time (its staging folder
+ * is its own).
  *
  * Files of 4 GiB or more can't be on FAT32: they are listed, not copied.
  * Dates and owners are not kept (FAT32 keeps no owners).
@@ -44,9 +86,9 @@
  * Symbolic links are never followed inside SOURCE (a link to a folder
  * above would copy forever): each is made again in DEST, or - where DEST
  * can't hold links (FAT32, exFAT) - listed in the report, not copied. A
- * link already in DEST that points elsewhere is replaced, the same way as
- * a file (NAME.part, then put in place; the older one kept if that
- * fails), and listed; anything else with its name is left alone.
+ * link already in DEST that points elsewhere is replaced (and listed;
+ * if making the new one fails, the older one is made again); anything
+ * else with its name is left alone.
  */
 #include "shell/recover_cmds.h"
 #include "shell/common.h"
@@ -62,6 +104,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 
 #define CHUNK          (64u * 1024)
 #define DEPTH_MAX      32
@@ -69,6 +112,10 @@
 #define SHOWN_FAILURES 20
 #define FAT32_FILE_MAX 0xFFFFFFFFull
 #define PROGRESS_MS    3000
+#define STAGING        ".recover-staging"   /* in DEST: recover's own folder  */
+#define REPORT_NAME    "recover-report.txt"
+#define ALIKE_MAX      1000                 /* "NAME (2)" up to "NAME (999)" */
+#define SHOWN_MAX      (4 * FILE_PATH_MAX * 2 + 64)  /* an escaped line part  */
 
 /* What a walk of the source could not see (planning or copying). */
 struct unseen {
@@ -95,11 +142,20 @@ struct volume_id {
     uint32_t serial;                /* 0: none (FAT, exFAT, NTFS have one) */
 };
 
+/* The names used so far in one folder of DEST, by a 64-bit hash of the
+ * name as DEST compares names (case ignored on FAT and exFAT). Open
+ * addressing; 0 marks a free slot (a key is never 0). */
+struct names {
+    uint64_t *slot;
+    size_t    capacity, used;
+    bool      fold;                 /* upper and lower case are one       */
+};
+
 struct job {
     bool     planning;
     bool     partial;               /* --partial: copy what can be seen  */
     /* The plan. */
-    uint64_t files, bytes, folders;
+    uint64_t files, bytes, folders, plan_links;
     uint64_t need_bytes;            /* what still has to be written      */
     uint64_t stage_bytes;           /* + the biggest same-sized file that
                                      * may have to be copied again       */
@@ -107,16 +163,26 @@ struct job {
     /* The copy. */
     uint64_t done_files, done_bytes, same_files, same_bytes;
     uint64_t failed, too_big, links;
+    uint64_t skipped_folders;       /* folders DEST refused (and all in them) */
+    uint64_t renamed;               /* names changed for DEST            */
     uint64_t relinked;              /* links in DEST that pointed elsewhere */
+    uint64_t staged;                /* the next staging file's number    */
     struct unseen unseen;
     bool     stopped;
+    bool     shutdown;              /* stopped: the computer shuts down  */
     bool     source_gone;
     int      fatal;                 /* DEST went wrong: stop everything  */
     /* SOURCE and DEST. */
     const char *from_root, *into;
+    const char *skip;               /* DEST inside SOURCE: its path there */
+    const char *own_at;             /* DEST is SOURCE: the folder whose
+                                     * STAGING is recover's own, passed by */
     struct volume_id source, dest;
     bool     dest_fat32;
+    bool     fat_like;              /* FAT or exFAT: their names, their renames */
+    bool     dest_links;            /* DEST may hold links (not FAT-like) */
     uint32_t block;
+    struct vfs_file *held;          /* the DEST base while planning       */
     /* Everything else. */
     uint64_t mark, started, last_progress;
     uint8_t *a, *b;
@@ -126,10 +192,12 @@ struct job {
     size_t   shown;
 };
 
-/* Tests only (recover_test_faults). */
+/* Tests only (recover_test_faults). One recover runs at a time (`running`),
+ * so these are never raced. */
 static struct recover_faults faults;
 static unsigned allocations;
 static size_t report_used_most;         /* the most a report ever held      */
+static bool running;                    /* a recover is under way           */
 
 void recover_test_faults(const struct recover_faults *f)
 {
@@ -144,6 +212,17 @@ void recover_test_faults(const struct recover_faults *f)
 size_t recover_test_report_used(void)
 {
     return report_used_most;
+}
+
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool recover_test_faults_disarm(void)
+{
+    bool was = faults.fail_allocation != 0 || faults.replace_error != 0 ||
+               faults.report_error != 0 || faults.relink_error != 0 ||
+               faults.before_file != NULL;
+    recover_test_faults(NULL);
+    return was;
 }
 
 /* The walk's allocations, which a test can make fail. */
@@ -174,6 +253,233 @@ static void size_text(uint64_t bytes, char *out, size_t size)
                   (unsigned long)((bytes & 0x3FFFFFFF) * 10 >> 30));
 }
 
+/* ---------------------------------------------------------- names -- */
+
+/* How long the UTF-8 sequence starting at `p` is (1-4), or 0 when it is
+ * not UTF-8 (a stray continuation byte, an overlong form, a surrogate,
+ * past U+10FFFF, or cut short). */
+static size_t utf8_length(const unsigned char *p)
+{
+    unsigned char c = p[0];
+    if (c < 0x80)
+        return 1;
+    size_t n = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 :
+               c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+    if (n == 0)
+        return 0;
+    unsigned char low = 0x80, high = 0xBF;          /* the second byte's range */
+    if (c == 0xE0)
+        low = 0xA0;
+    else if (c == 0xED)
+        high = 0x9F;
+    else if (c == 0xF0)
+        low = 0x90;
+    else if (c == 0xF4)
+        high = 0x8F;
+    if (p[1] < low || p[1] > high)
+        return 0;
+    for (size_t i = 2; i < n; i++)
+        if (p[i] < 0x80 || p[i] > 0xBF)
+            return 0;
+    return n;
+}
+
+/*
+ * `in` as it may be shown: a byte below 0x20, DEL, a C1 control (U+0080 -
+ * U+009F) and a byte that isn't UTF-8 become \xNN (each byte), '\' is
+ * "\\". What doesn't fit in `size` is cut, at a whole character, with
+ * "...". A hostile disk's names never reach the terminal as controls.
+ */
+static void shown(const char *in, char *out, size_t size)
+{
+    size_t o = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p != '\0') {
+        size_t n = utf8_length(p);
+        char piece[16];
+        size_t len;
+        if (n == 0 || p[0] < 0x20 || p[0] == 0x7F || (n == 2 && p[0] == 0xC2 && p[1] < 0xA0)) {
+            size_t bytes = n == 0 ? 1 : n;
+            len = 0;
+            for (size_t i = 0; i < bytes; i++)
+                len += ksnprintf(piece + len, sizeof piece - len, "\\x%02x", p[i]);
+            n = bytes;
+        } else if (p[0] == '\\') {
+            memcpy(piece, "\\\\", 2);
+            len = 2;
+        } else {
+            memcpy(piece, p, n);
+            len = n;
+        }
+        if (o + len + 4 > size) {                   /* room for "..." and '\0' */
+            if (o + 4 <= size) {
+                memcpy(out + o, "...", 3);
+                o += 3;
+            }
+            break;
+        }
+        memcpy(out + o, piece, len);
+        o += len;
+        p += n;
+    }
+    out[o] = '\0';
+}
+
+/* Is `c` a character FAT and exFAT can't hold in a name? */
+static bool fat_refuses(unsigned char c)
+{
+    return c < 0x20 || (c != '\0' && strchr("\"*/:<>?\\|", c) != NULL);
+}
+
+/* `name` as FAT and exFAT can hold it (the rule at the top): true when it
+ * changed. `out` holds FILE_NAME_MAX bytes; the length never grows. */
+static bool fat_escape(const char *name, char *out)
+{
+    bool changed = false;
+    size_t o = 0;
+    const unsigned char *p = (const unsigned char *)name;
+    while (*p != '\0' && o + 1 < FILE_NAME_MAX) {
+        size_t n = utf8_length(p);
+        if (n == 0 || fat_refuses(p[0])) {
+            out[o++] = '_';
+            p++;
+            changed = true;
+            continue;
+        }
+        if (o + n >= FILE_NAME_MAX)
+            break;
+        memcpy(out + o, p, n);
+        o += n;
+        p += n;
+    }
+    out[o] = '\0';
+    if (o > 0 && (out[o - 1] == '.' || out[o - 1] == ' ')) {
+        out[o - 1] = '_';
+        changed = true;
+    }
+    return changed;
+}
+
+/* `base` with " (k)" before its extension ("notes.txt" -> "notes (2).txt";
+ * no extension, or a name starting with its only dot: at the end). The
+ * stem is shortened, at a whole character, to stay a name DEST can hold.
+ * `out` holds FILE_NAME_MAX bytes. */
+static void numbered(const char *base, unsigned k, char *out)
+{
+    char suffix[16];
+    size_t s = ksnprintf(suffix, sizeof suffix, " (%u)", k);
+    size_t length = strlen(base);
+    const char *dot = strrchr(base, '.');
+    size_t stem = dot != NULL && dot != base && dot[1] != '\0' ? (size_t)(dot - base) : length;
+    size_t ext = length - stem;
+    while (stem > 0 && stem + s + ext >= FILE_NAME_MAX) {
+        stem--;
+        while (stem > 0 && ((unsigned char)base[stem] & 0xC0) == 0x80)
+            stem--;                                 /* not inside a character */
+    }
+    if (stem + s + ext >= FILE_NAME_MAX) {          /* the extension alone is too long */
+        ext = FILE_NAME_MAX - 1 - stem - s;
+        while (ext > 0 && ((unsigned char)base[stem + ext] & 0xC0) == 0x80)
+            ext--;                                  /* not inside a character */
+    }
+    memcpy(out, base, stem);
+    memcpy(out + stem, suffix, s);
+    memcpy(out + stem + s, base + stem, ext);
+    out[stem + s + ext] = '\0';
+}
+
+static uint64_t name_key(const char *name, bool fold)
+{
+    uint64_t h = 0xcbf29ce484222325ull;                 /* FNV-1a */
+    for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; p++) {
+        unsigned char c = *p;
+        if (fold && c >= 'a' && c <= 'z')
+            c = (unsigned char)(c - 32);
+        h = (h ^ c) * 0x100000001b3ull;
+    }
+    return h | 1;                                       /* never 0: a free slot */
+}
+
+static void names_free(struct names *n)
+{
+    kfree(n->slot);
+    n->slot = NULL;
+    n->capacity = n->used = 0;
+}
+
+/* Take the name with `key`: 0, -EEXIST (taken already), -ENOMEM. */
+static int names_take(struct names *n, uint64_t key)
+{
+    if ((n->used + 1) * 2 > n->capacity) {
+        size_t capacity = n->capacity ? n->capacity * 2 : 64;
+        uint64_t *slot = walk_alloc(capacity * sizeof *slot);
+        if (slot == NULL)
+            return -ENOMEM;
+        memset(slot, 0, capacity * sizeof *slot);
+        for (size_t i = 0; i < n->capacity; i++) {
+            if (n->slot[i] == 0)
+                continue;
+            size_t at = (size_t)(n->slot[i] & (capacity - 1));
+            while (slot[at] != 0)
+                at = (at + 1) & (capacity - 1);
+            slot[at] = n->slot[i];
+        }
+        kfree(n->slot);
+        n->slot = slot;
+        n->capacity = capacity;
+    }
+    size_t at = (size_t)(key & (n->capacity - 1));
+    while (n->slot[at] != 0) {
+        if (n->slot[at] == key)
+            return -EEXIST;
+        at = (at + 1) & (n->capacity - 1);
+    }
+    n->slot[at] = key;
+    n->used++;
+    return 0;
+}
+
+/*
+ * The name a SOURCE entry gets in DEST (the rule at the top): `out`
+ * (FILE_NAME_MAX bytes), and in *why the reason when it differs from
+ * `name` (NULL when it doesn't). `set`: the folder's names so far (NULL
+ * where no two names can be one in DEST: a folder of a case-sensitive
+ * DEST below its top). 0, -ENOMEM, -EEXIST (ALIKE_MAX names alike).
+ */
+static int dest_name(struct job *j, struct names *set, const char *name, char *out,
+                     const char **why)
+{
+    char *base = kmalloc(FILE_NAME_MAX);
+    if (base == NULL)
+        return -ENOMEM;
+    *why = NULL;
+    if (j->fat_like && fat_escape(name, base))
+        *why = "this disk can't hold some of its characters (\"*/:<>?\\| , control characters, "
+               "text that isn't UTF-8, or a dot or space at the end)";
+    else
+        strlcpy(base, name, FILE_NAME_MAX);
+    int err = -EEXIST;
+    for (unsigned k = 1; set != NULL && k < ALIKE_MAX && err == -EEXIST; k++) {
+        if (k == 1)
+            strlcpy(out, base, FILE_NAME_MAX);
+        else
+            numbered(base, k, out);
+        err = names_take(set, name_key(out, set->fold));
+        if (err == 0 && k > 1)
+            *why = "another name in its folder is the same on this disk (it doesn't tell upper "
+                   "and lower case apart, or characters were changed), or is one recover "
+                   "keeps for itself";
+    }
+    if (set == NULL) {
+        strlcpy(out, base, FILE_NAME_MAX);
+        err = 0;
+    }
+    kfree(base);
+    return err;
+}
+
+/* --------------------------------------------------------- the report -- */
+
 /* What a line may never take: room for the report's last line (and its
  * '\0'), "the report is full". */
 #define REPORT_LAST 80
@@ -184,6 +490,8 @@ static void report_used_seen(const struct job *j)
         report_used_most = j->report_used;
 }
 
+/* A line for the report; `a` and `b` are shown as they are (the callers
+ * escape names first). */
 static void report_line(struct job *j, const char *format, const char *a, const char *b)
 {
     if (j->report == NULL || j->report_full)
@@ -204,20 +512,54 @@ static void report_line(struct job *j, const char *format, const char *a, const 
     report_used_seen(j);
 }
 
+/* A line on the screen (the first few) and in the report: `format` with
+ * `a` and `b` escaped (shown). */
+static void tell(struct job *j, const char *format, const char *a, const char *b,
+                 bool to_report)
+{
+    char *text = kmalloc(2 * SHOWN_MAX);
+    if (text == NULL) {
+        if (j->shown < SHOWN_FAILURES)
+            kprintf("  (a line about %s could not be shown: out of memory)\n",
+                    j->planning ? "the plan" : "the copy");
+        j->shown++;
+        return;
+    }
+    shown(a, text, SHOWN_MAX);
+    shown(b, text + SHOWN_MAX, SHOWN_MAX);
+    if (j->shown < SHOWN_FAILURES) {
+        kprintf("  ");
+        kprintf(format, text, text + SHOWN_MAX);
+    } else if (j->shown == SHOWN_FAILURES) {
+        kprintf("  ... (more; %s)\n", j->planning ? "the counts below are complete"
+                                                  : "the rest are in " REPORT_NAME);
+    }
+    j->shown++;
+    if (to_report)
+        report_line(j, format, text, text + SHOWN_MAX);
+    kfree(text);
+}
+
 /* A line for the report (and the first few on the screen). While
  * planning: what the walk could not see. */
 static void note(struct job *j, const char *path, const char *why)
 {
-    const char *verb = j->planning ? "can't list" : "skipped";
-    if (j->shown < SHOWN_FAILURES)
-        kprintf("  %s %s: %s\n", verb, path, why);
-    else if (j->shown == SHOWN_FAILURES)
-        kprintf("  ... (more; %s)\n", j->planning ? "the counts below are complete"
-                                                  : "the rest are in recover-report.txt");
-    j->shown++;
-    if (!j->planning)
-        report_line(j, "skipped %s: %s\n", path, why);
+    tell(j, j->planning ? "can't list %s: %s\n" : "skipped %s: %s\n", path, why, !j->planning);
 }
+
+/* SOURCE's `from` is `name` in DEST, for `why`: counted, said, reported. */
+static void say_renamed(struct job *j, const char *from, const char *name, const char *why)
+{
+    j->renamed++;
+    size_t size = FILE_NAME_MAX + 320;
+    char *text = kmalloc(size);
+    if (text != NULL)
+        ksnprintf(text, size, "now \"%s\" - %s", name, why);
+    tell(j, "renamed %s: %s\n", from, text != NULL ? text : name, true);
+    kfree(text);
+}
+
+/* ------------------------------------------------------ the volumes -- */
 
 /* (A volume in memory - /tmp - grows and shrinks: only a disk's size says
  * which volume it is.) */
@@ -253,19 +595,24 @@ static bool interrupted(struct job *j)
 {
     if (!j->stopped && shell_break_pressed(j->mark))
         j->stopped = true;
+    /* A shutdown from elsewhere: stop at the next step of the walk or
+     * the copy, so the disks can be switched off cleanly (audit 13). */
+    if (!j->stopped && power_shutting_down())
+        j->stopped = j->shutdown = true;
     return j->stopped || j->fatal != 0 || j->source_gone;
 }
 
 /* Was the disk of a volume pulled out? (It stays mounted, its reads
  * failing, until no file is open there.) A device of that name with
- * another plug number is another stick put in its place. */
+ * another plug number is another stick put in its place. The physical
+ * disk is looked at: an encrypted volume's is the one under it. */
 static bool disk_gone(const struct volume_id *v)
 {
     if (v->device[0] == '\0')
         return false;
     struct block_device *dev = block_get(v->device);
     bool gone = dev == NULL || dev->unregistered || dev->plug != v->plug ||
-                (dev->parent != NULL ? dev->parent : dev)->detached;
+                block_physical_disk(dev)->detached;
     block_put(dev);
     return gone;
 }
@@ -279,6 +626,31 @@ static bool sides_gone(struct job *j)
         (disk_gone(&j->dest) || !still_there(j->into, &j->dest)))
         j->fatal = -ENODEV;
     return j->source_gone || j->fatal != 0;
+}
+
+/* DEST, opened as the base of every change in it: no link is followed
+ * below it, no other volume entered (the top). While planning one base
+ * is held; while copying each step opens its own, so that DEST can be
+ * unmounted between two files (and that is seen: sides_gone). */
+static int base_open(struct job *j, struct vfs_file **out)
+{
+    if (j->held != NULL) {
+        *out = j->held;
+        return 0;
+    }
+    return vfs_open(j->into, FILE_READ | FILE_DIRECTORY | FILE_NO_LINKS, out);
+}
+
+static void base_close(struct job *j, struct vfs_file *base)
+{
+    if (base != NULL && base != j->held)
+        vfs_close(base);
+}
+
+/* `rel` (below DEST) as a whole path, for the person: into/rel. */
+static void dest_path(const struct job *j, const char *rel, char *out)
+{
+    ksnprintf(out, FILE_PATH_MAX, "%s/%s", strcmp(j->into, "/") == 0 ? "" : j->into, rel);
 }
 
 static void progress(struct job *j, bool force)
@@ -316,13 +688,24 @@ static long read_at(struct vfs_file *f, uint64_t at, void *buffer, size_t size)
     return n;
 }
 
-/* Are the two files byte for byte the same? */
-static bool same_contents(struct job *j, const char *from, const char *to, uint64_t size)
+/* ------------------------------------------------------- the copy -- */
+
+/* SOURCE as the person typed it may be a link (followed, as they asked);
+ * below it, nothing is followed (a link listed as a file or folder and
+ * swapped in since is refused, never read through). */
+static unsigned source_nofollow(const struct job *j, const char *from)
+{
+    return strcmp(from, j->from_root) == 0 ? 0 : FILE_NOFOLLOW;
+}
+
+/* Is the copy `rel` in DEST byte for byte the file `from`? */
+static bool same_contents(struct job *j, struct vfs_file *base, const char *from,
+                          const char *rel, uint64_t size)
 {
     struct vfs_file *x, *y;
-    if (vfs_open(from, FILE_READ, &x) < 0)
+    if (vfs_open(from, FILE_READ | source_nofollow(j, from), &x) < 0)
         return false;
-    if (vfs_open(to, FILE_READ, &y) < 0) {
+    if (vfs_open_beneath(base, rel, FILE_READ | FILE_NOFOLLOW, &y) < 0) {
         vfs_close(x);
         return false;
     }
@@ -341,75 +724,46 @@ static bool same_contents(struct job *j, const char *from, const char *to, uint6
 /* An error writing DEST that every file would get: stop everything. */
 static bool dest_error(int err)
 {
-    return err == -EROFS || err == -ENOSPC || err == -EIO || err == -ENODEV;
+    return err == -EROFS || err == -ENOSPC || err == -EIO || err == -ENODEV || err == -ESTALE;
 }
 
-/* NAME.part (checked) in place of NAME: an older NAME is moved to
- * NAME.old first, deleted only once NAME is the new copy and on the disk,
- * and put back if the rename fails - so a failed replacement never loses
- * the older copy (if only the sync fails, both stay: NAME and NAME.old).
- * `kind`: what an older NAME may be (a file for a file, a link for a
- * link); anything else there is never touched (-EEXIST). */
-static int put_in_place(const char *part, const char *to, uint32_t kind)
+/* The checked copy `staged` to its name `rel`: a plain rename where there
+ * is nothing, the file system's atomic replace over an older copy (the
+ * name holds the older or the new one, whatever happens). Anything else
+ * with that name - a folder, a link - is never touched (-EEXIST). */
+static int put_in_place(struct vfs_file *base, const char *staged, const char *rel)
 {
+    if (faults.replace_error != 0)
+        return faults.replace_error;
     struct file_info old;
-    if (vfs_lstat(to, &old) < 0)
-        return vfs_rename(part, to);
-    if (old.type != kind)
+    int err = vfs_stat_beneath(base, rel, false, &old);
+    if (err == -ENOENT)
+        return vfs_rename_beneath(base, staged, rel, false, NULL);
+    if (err < 0)
+        return err;
+    if (old.type != FILE_TYPE_FILE)
         return -EEXIST;
-    char *aside = kmalloc(FILE_PATH_MAX);
-    if (aside == NULL)
-        return -ENOMEM;
-    int err = (size_t)ksnprintf(aside, FILE_PATH_MAX, "%s.old", to) >= FILE_PATH_MAX
-              ? -ENAMETOOLONG : 0;
-    struct file_info stale;
-    if (err == 0 && vfs_lstat(aside, &stale) == 0 && stale.type == kind)
-        vfs_unlink(aside);                  /* left by a run stopped right here */
-    if (err == 0)
-        err = vfs_rename(to, aside);
-    if (err == 0) {
-        err = faults.replace_error != 0 ? faults.replace_error : vfs_rename(part, to);
-        if (err < 0) {
-            vfs_rename(aside, to);          /* the older copy back */
-        } else {
-            /* The new name on the disk before the older copy's space is
-             * given back (FAT frees clusters in a sector written before
-             * the directory's); only when a copy is replaced, so rarely.
-             * If that sync fails, the new copy stays in place (its name
-             * already taken: the older one can't go back) and the older
-             * one stays as NAME.old; the error is the caller's to say. */
-            err = faults.sync_error != 0 ? faults.sync_error : vfs_sync_path(to);
-            if (err == 0)
-                vfs_unlink(aside);
-        }
-    }
-    kfree(aside);
-    return err;
+    return vfs_rename_beneath(base, staged, rel, true, NULL);
 }
 
-/* NAME.part, hashed both ways (-EPROTO: they differ), then NAME. 0, or why not (the caller
- * notes it); a DEST error that would fail every file sets j->fatal. */
-static int copy_one(struct job *j, const char *from, const char *to, uint64_t size)
+/* SOURCE's `from` into STAGING/fN, hashed both ways (-EPROTO: they
+ * differ), then to `rel`. 0, or why not (the caller notes it); a DEST
+ * error that would fail every file sets j->fatal. */
+static int copy_one(struct job *j, struct vfs_file *base, const char *from, const char *rel,
+                    uint64_t size)
 {
-    char *part = kmalloc(FILE_PATH_MAX);
-    if (part == NULL)
-        return -ENOMEM;
-    if ((size_t)ksnprintf(part, FILE_PATH_MAX, "%s.part", to) >= FILE_PATH_MAX) {
-        kfree(part);
-        return -ENAMETOOLONG;
-    }
+    char staged[48];
+    ksnprintf(staged, sizeof staged, STAGING "/f%lu", (unsigned long)j->staged++);
     struct vfs_file *in, *out;
-    int err = vfs_open(from, FILE_READ, &in);
-    if (err < 0) {
-        kfree(part);
+    int err = vfs_open(from, FILE_READ | source_nofollow(j, from), &in);
+    if (err < 0)
         return err;
-    }
-    err = vfs_open(part, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &out);
+    /* Made new, never an existing name (and so never followed). */
+    err = vfs_open_beneath(base, staged, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &out);
     if (err < 0) {
         vfs_close(in);
-        kfree(part);
-        if (dest_error(err))
-            j->fatal = err;
+        if (dest_error(err) || err == -EEXIST || err == -ELOOP || err == -ENOENT)
+            j->fatal = err;                 /* the staging folder itself is wrong */
         return err;
     }
     struct sha256 hash;
@@ -443,9 +797,9 @@ static int copy_one(struct job *j, const char *from, const char *to, uint64_t si
     vfs_close(in);
     vfs_close(out);
     /* On the disk, then read back from it. */
-    if (err == 0 && (err = vfs_sync_path(part)) < 0)
+    if (err == 0 && (err = vfs_sync_path(j->into)) < 0)
         j->fatal = err;
-    if (err == 0 && (err = vfs_open(part, FILE_READ, &out)) == 0) {
+    if (err == 0 && (err = vfs_open_beneath(base, staged, FILE_READ | FILE_NOFOLLOW, &out)) == 0) {
         sha256_init(&hash);
         for (uint64_t back = 0; err == 0 && back < size; back += CHUNK) {
             size_t want = size - back < CHUNK ? (size_t)(size - back) : CHUNK;
@@ -460,11 +814,10 @@ static int copy_one(struct job *j, const char *from, const char *to, uint64_t si
         if (err == 0 && memcmp(read_hash, disk_hash, SHA256_SIZE) != 0)
             err = -EPROTO;
     }
-    if (err == 0 && (err = put_in_place(part, to, FILE_TYPE_FILE)) < 0 && dest_error(err))
+    if (err == 0 && (err = put_in_place(base, staged, rel)) < 0 && dest_error(err))
         j->fatal = err;
     if (err < 0)
-        vfs_unlink(part);
-    kfree(part);
+        vfs_unlink_beneath(base, staged);
     return err;
 }
 
@@ -477,22 +830,30 @@ static const char *why_text(int err)
     case -EPERM:   return "not allowed";
     case -ENOSYS:
     case -ENODATA: return "stored in a form Kovalen can't read";
-    case -EEXIST:  return "something that isn't a file has its name in the destination";
+    case -EEXIST:  return "something that isn't a file has its name in the destination "
+                          "(left as it is)";
+    case -ELOOP:   return "a symbolic link is on its way in the destination (never followed)";
+    case -EXDEV:   return "another disk is mounted on its way in the destination";
+    case -EBUSY:   return "the copy in the destination is open in a program";
+    case -EINVAL:  return "the destination refuses its name";
     case -ENAMETOOLONG: return "its path in the destination is too long";
     default:       return error_name(err);
     }
 }
 
-static void file(struct job *j, const char *from, const char *to, uint64_t size)
+/* SOURCE's file `from` -> `rel` below DEST. */
+static void file(struct job *j, const char *from, const char *rel, uint64_t size)
 {
+    struct vfs_file *base;
     if (j->planning) {
         j->files++;
         j->bytes += size;
         if (j->dest_fat32 && size > FAT32_FILE_MAX)
             return;
         struct file_info there;
-        bool same_size = vfs_stat(to, &there) == 0 && there.type == FILE_TYPE_FILE &&
-                         there.size == size;
+        bool same_size = base_open(j, &base) == 0 &&
+                         vfs_stat_beneath(base, rel, false, &there) == 0 &&
+                         there.type == FILE_TYPE_FILE && there.size == size;
         /* A same-sized copy is compared when copying; if it differs, the
          * new one is written next to it before the old one goes. */
         if (!same_size)
@@ -511,18 +872,27 @@ static void file(struct job *j, const char *from, const char *to, uint64_t size)
     /* Both sides still the ones the copy started with? */
     if (sides_gone(j))
         return;
+    int err = base_open(j, &base);
+    if (err < 0) {
+        j->fatal = err;
+        return;
+    }
     struct file_info there;
-    if (vfs_stat(to, &there) == 0 && there.type == FILE_TYPE_FILE && there.size == size &&
-        same_contents(j, from, to, size)) {
+    if (vfs_stat_beneath(base, rel, false, &there) == 0 && there.type == FILE_TYPE_FILE &&
+        there.size == size && same_contents(j, base, from, rel, size)) {
         j->same_files++;
         j->same_bytes += size;
         progress(j, false);
+        base_close(j, base);
         return;
     }
-    if (interrupted(j))
+    if (interrupted(j)) {
+        base_close(j, base);
         return;
+    }
     uint64_t before = j->done_bytes;
-    int err = copy_one(j, from, to, size);
+    err = copy_one(j, base, from, rel, size);
+    base_close(j, base);
     if (err == 0) {
         j->done_files++;
         return;
@@ -536,64 +906,62 @@ static void file(struct job *j, const char *from, const char *to, uint64_t size)
     note(j, from, why_text(err));
 }
 
-/* A link in DEST that points elsewhere: the new one is made as NAME.part,
- * then put in its place (the older one kept if that fails). */
-static int relink(const char *target, const char *to, char *part)
-{
-    if ((size_t)ksnprintf(part, FILE_PATH_MAX, "%s.part", to) >= FILE_PATH_MAX)
-        return -ENAMETOOLONG;
-    struct file_info stale;
-    if (vfs_lstat(part, &stale) == 0) {
-        if (stale.type != FILE_TYPE_LINK)
-            return -EEXIST;
-        vfs_unlink(part);                   /* left by a run stopped right here */
-    }
-    int err = faults.relink_error != 0 ? faults.relink_error : vfs_symlink(target, part);
-    if (err == 0 && (err = put_in_place(part, to, FILE_TYPE_LINK)) < 0)
-        vfs_unlink(part);
-    return err;
-}
-
 /* A symbolic link: the same link in DEST, never what it points to. One
- * there already pointing elsewhere is replaced (and listed). */
-static void link_one(struct job *j, const char *from, const char *to)
+ * there already pointing elsewhere is replaced (and listed): removed, the
+ * new one made, and the older one made again if that fails. */
+static void link_one(struct job *j, const char *from, const char *rel)
 {
     char *target = kmalloc(FILE_PATH_MAX), *old = kmalloc(FILE_PATH_MAX),
-         *why = kmalloc(FILE_PATH_MAX * 2 + 64);
-    if (target == NULL || old == NULL || why == NULL) {
-        kfree(target);
-        kfree(old);
-        kfree(why);
+         *why = kmalloc(FILE_PATH_MAX * 2 + 64), *where = kmalloc(FILE_PATH_MAX);
+    struct vfs_file *base = NULL;
+    if (target == NULL || old == NULL || why == NULL || where == NULL) {
         j->links++;
         note(j, from, "a symbolic link: out of memory");
-        return;
+        goto out;
+    }
+    if (sides_gone(j))
+        goto out;
+    int err = base_open(j, &base);
+    if (err < 0) {
+        j->fatal = err;
+        goto out;
     }
     bool replaced = false;
-    int err = vfs_readlink(from, target);
+    err = vfs_readlink(from, target);
     if (err >= 0) {
         err = 0;
         struct file_info there;
-        if (vfs_lstat(to, &there) < 0) {
-            err = vfs_symlink(target, to);
+        int looked = vfs_stat_beneath(base, rel, false, &there);
+        if (looked == -ENOENT) {
+            err = vfs_symlink_beneath(base, rel, target);
+        } else if (looked < 0) {
+            err = looked;
         } else if (there.type != FILE_TYPE_LINK) {
             err = -EEXIST;
+        } else if (vfs_readlink_beneath(base, rel, old) >= 0 && strcmp(old, target) == 0) {
+            goto out;                       /* the same link: already there */
         } else {
-            if (vfs_readlink(to, old) < 0)
-                strlcpy(old, "(a target that can't be read)", FILE_PATH_MAX);
-            else if (strcmp(old, target) == 0)
-                goto out;                   /* the same link: already there */
-            if ((err = relink(target, to, why)) == 0)
+            if (vfs_readlink_beneath(base, rel, old) < 0)
+                old[0] = '\0';
+            err = vfs_unlink_beneath(base, rel);
+            if (err == 0) {
+                err = faults.relink_error != 0 ? faults.relink_error
+                                               : vfs_symlink_beneath(base, rel, target);
+                if (err < 0 && old[0] != '\0')
+                    vfs_symlink_beneath(base, rel, old);    /* the older one back */
+            }
+            if (err == 0)
                 replaced = true;
+            if (old[0] == '\0')
+                strlcpy(old, "(a target that can't be read)", FILE_PATH_MAX);
         }
     }
     if (replaced) {
         j->relinked++;
         ksnprintf(why, FILE_PATH_MAX * 2 + 64, "pointed to %s, now to %s (as in the source)",
                   old, target);
-        if (j->shown < SHOWN_FAILURES)
-            kprintf("  replaced the link %s: %s\n", to, why);
-        j->shown++;
-        report_line(j, "replaced the link %s: %s\n", to, why);
+        dest_path(j, rel, where);
+        tell(j, "replaced the link %s: %s\n", where, why, true);
     } else if (err < 0) {
         j->links++;
         if (err == -EPERM)
@@ -604,13 +972,15 @@ static void link_one(struct job *j, const char *from, const char *to)
                       "isn't a link has its name in the destination (left as it is)", target);
         else
             ksnprintf(why, FILE_PATH_MAX * 2 + 64, "a symbolic link (to %s): %s", target,
-                      error_name(err));
+                      err == -ELOOP || err == -EXDEV ? why_text(err) : error_name(err));
         note(j, from, why);
     }
 out:
+    base_close(j, base);
     kfree(target);
     kfree(old);
     kfree(why);
+    kfree(where);
 }
 
 static struct unseen *unseen_of(struct job *j)
@@ -618,7 +988,51 @@ static struct unseen *unseen_of(struct job *j)
     return j->planning ? &j->plan_unseen : &j->unseen;
 }
 
-static void tree(struct job *j, const char *from, const char *to, int depth)
+/* The folder `rel` below DEST, made (or there already, a folder): 0, or
+ * why not - a per-name refusal (the caller skips the folder), or a DEST
+ * failure (j->fatal set). */
+static int make_folder(struct job *j, const char *rel)
+{
+    struct vfs_file *base;
+    int err = base_open(j, &base);
+    if (err < 0) {
+        j->fatal = err;
+        return err;
+    }
+    err = vfs_mkdir_beneath(base, rel);
+    if (err == -EEXIST) {
+        struct file_info there;
+        err = vfs_stat_beneath(base, rel, false, &there);
+        if (err == 0 && there.type == FILE_TYPE_LINK)
+            err = -ELOOP;
+        else if (err == 0 && there.type != FILE_TYPE_DIR)
+            err = -ENOTDIR;
+    }
+    base_close(j, base);
+    if (dest_error(err) || err == -ENOMEM)
+        j->fatal = err;
+    return err;
+}
+
+static const char *folder_why(int err)
+{
+    switch (err) {
+    case -ELOOP:   return "a symbolic link has its name in the destination (never followed): "
+                          "the folder and all in it were not copied";
+    case -ENOTDIR: return "something that isn't a folder has its name in the destination "
+                          "(left as it is): the folder and all in it were not copied";
+    case -EXDEV:   return "another disk is mounted there in the destination: the folder and "
+                          "all in it were not copied";
+    case -EINVAL:  return "the destination refuses its name: the folder and all in it were not "
+                          "copied";
+    case -ENAMETOOLONG: return "its path in the destination is too long: the folder and all in "
+                               "it were not copied";
+    default:       return error_name(err);
+    }
+}
+
+/* Folder `from` of SOURCE -> `rel` below DEST. */
+static void tree(struct job *j, const char *from, const char *rel, int depth)
 {
     struct unseen *u = unseen_of(j);
     if (depth > DEPTH_MAX) {
@@ -629,20 +1043,29 @@ static void tree(struct job *j, const char *from, const char *to, int depth)
     if (!j->planning) {
         if (sides_gone(j))
             return;
-        int err = vfs_mkdir(to);
-        if (err < 0 && err != -EEXIST) {
-            j->fatal = err;
-            shell_fail("recover", "make", to, err);
+        int err = make_folder(j, rel);
+        if (err < 0) {
+            if (j->fatal == 0) {
+                j->skipped_folders++;
+                note(j, from, folder_why(err));
+            } else {
+                char *where = kmalloc(FILE_PATH_MAX);
+                if (where != NULL)
+                    dest_path(j, rel, where);
+                shell_fail("recover", "make", where != NULL ? where : rel, err);
+                kfree(where);
+            }
             return;
         }
     } else {
         j->folders++;
+        struct vfs_file *base;
         struct file_info there;
-        if (vfs_stat(to, &there) < 0)
+        if (base_open(j, &base) == 0 && vfs_stat_beneath(base, rel, false, &there) < 0)
             j->need_bytes += rounded(1, j->block);     /* a new folder takes a cluster */
     }
     struct vfs_file *dir;
-    int err = vfs_open(from, FILE_READ | FILE_DIRECTORY, &dir);
+    int err = vfs_open(from, FILE_READ | FILE_DIRECTORY | source_nofollow(j, from), &dir);
     if (err < 0) {
         if (sides_gone(j))
             return;
@@ -653,30 +1076,71 @@ static void tree(struct job *j, const char *from, const char *to, int depth)
     }
     struct file_entry *e = walk_alloc(sizeof *e);
     char *src = walk_alloc(FILE_PATH_MAX), *dst = walk_alloc(FILE_PATH_MAX);
+    char *name = walk_alloc(FILE_NAME_MAX);
+    /* Two names of this folder that are one in DEST: only where DEST
+     * doesn't tell case apart or changes names (fat_like). */
+    struct names set = { .fold = true };
     int result = 0;
-    if (e == NULL || src == NULL || dst == NULL) {
+    if (e == NULL || src == NULL || dst == NULL || name == NULL) {
         u->no_memory++;
         note(j, from, "out of memory: the folder was not looked into");
     } else {
+        size_t into_length = strcmp(j->into, "/") == 0 ? 0 : strlen(j->into);
         while (!interrupted(j) && (result = vfs_readdir(dir, e)) == 1) {
             if (strcmp(e->name, ".") == 0 || strcmp(e->name, "..") == 0)
                 continue;
-            if ((size_t)ksnprintf(src, FILE_PATH_MAX, "%s/%s", from, e->name) >= FILE_PATH_MAX ||
-                (size_t)ksnprintf(dst, FILE_PATH_MAX, "%s/%s", to, e->name) >= FILE_PATH_MAX) {
+            if ((size_t)ksnprintf(src, FILE_PATH_MAX, "%s/%s", strcmp(from, "/") == 0 ? "" : from,
+                                  e->name) >= FILE_PATH_MAX) {
                 u->too_long++;
                 ksnprintf(src, FILE_PATH_MAX, "a path too long (over %u characters) with the "
                           "name \"%s\"", FILE_PATH_MAX - 1, e->name);
                 note(j, from, src);
                 continue;
             }
+            /* DEST inside SOURCE: never copied into itself (nor its own
+             * staging folder, where DEST is SOURCE). */
+            if ((j->skip != NULL && strcmp(src, j->skip) == 0) ||
+                (j->own_at != NULL && strcmp(from, j->own_at) == 0 &&
+                 strcmp(e->name, STAGING) == 0)) {
+                bool itself = j->skip != NULL && strcmp(src, j->skip) == 0;
+                if (!j->planning)
+                    tell(j, "passed by %s: %s\n", src,
+                         itself ? "the destination itself" : "recover's own folder", true);
+                continue;
+            }
+            const char *why;
+            int named = dest_name(j, j->fat_like ? &set : NULL, e->name, name, &why);
+            if (named < 0) {
+                if (named == -ENOMEM) {
+                    u->no_memory++;
+                    note(j, src, "out of memory: not looked at");
+                } else if (!j->planning) {
+                    j->failed++;
+                    note(j, src, "too many names in its folder are the same on this disk: not "
+                                 "copied");
+                }
+                continue;
+            }
+            if ((size_t)ksnprintf(dst, FILE_PATH_MAX, "%s/%s", rel, name) >= FILE_PATH_MAX ||
+                into_length + 1 + strlen(dst) >= FILE_PATH_MAX) {
+                u->too_long++;
+                ksnprintf(dst, FILE_PATH_MAX, "a path too long (over %u characters) with the "
+                          "name \"%s\"", FILE_PATH_MAX - 1, e->name);
+                note(j, from, dst);
+                continue;
+            }
+            if (why != NULL && !j->planning)
+                say_renamed(j, src, name, why);
             if (e->type == FILE_TYPE_DIR) {
                 tree(j, src, dst, depth + 1);
             } else if (e->type == FILE_TYPE_LINK) {
-                if (!j->planning)
+                if (j->planning)
+                    j->plan_links++;
+                else
                     link_one(j, src, dst);
             } else if (e->type == FILE_TYPE_FILE) {
                 struct file_info info;
-                if (vfs_stat(src, &info) == 0) {
+                if (vfs_lstat(src, &info) == 0 && info.type == FILE_TYPE_FILE) {
                     file(j, src, dst, info.size);
                 } else if (!sides_gone(j)) {
                     u->unknown++;
@@ -696,22 +1160,12 @@ static void tree(struct job *j, const char *from, const char *to, int depth)
                                          : "the folder could not be read to its end");
         }
     }
+    names_free(&set);
     kfree(e);
     kfree(src);
     kfree(dst);
+    kfree(name);
     vfs_close(dir);
-}
-
-/* "usb0p1" -> "usb0": the disk a volume is on. */
-static void disk_of(const char *device, char *out, size_t size)
-{
-    strlcpy(out, device, size);
-    size_t n = strlen(out);
-    size_t i = n;
-    while (i > 0 && out[i - 1] >= '0' && out[i - 1] <= '9')
-        i--;
-    if (i < n && i >= 2 && out[i - 1] == 'p' && out[i - 2] >= '0' && out[i - 2] <= '9')
-        out[i - 1] = '\0';
 }
 
 static const char *last_name(const char *path)
@@ -723,8 +1177,9 @@ static const char *last_name(const char *path)
     return name;
 }
 
-/* DEST/recover-report.txt, whole and on the disk: 0, or why not. */
-static int save_report(struct job *j, const char *dest_root)
+/* DEST/recover-report.txt, whole and on the disk: 0, or why not. Made
+ * new below DEST (never through a link), then put in place as a file is. */
+static int save_report(struct job *j)
 {
     if (j->report_full && j->report_used < REPORT_MAX) {
         /* report_line kept REPORT_LAST bytes for this. */
@@ -734,23 +1189,24 @@ static int save_report(struct job *j, const char *dest_root)
             j->report_used += n;
         report_used_seen(j);
     }
-    char *path = kmalloc(FILE_PATH_MAX);
-    if (path == NULL)
-        return -ENOMEM;
-    int err = (size_t)ksnprintf(path, FILE_PATH_MAX, "%s/recover-report.txt",
-                                strcmp(dest_root, "/") == 0 ? "" : dest_root) >= FILE_PATH_MAX
-              ? -ENAMETOOLONG : 0;
-    struct vfs_file *f;
+    int err = faults.report_error;
+    struct vfs_file *base = NULL, *f;
+    char staged[48];
+    ksnprintf(staged, sizeof staged, STAGING "/f%lu", (unsigned long)j->staged++);
     if (err == 0)
-        err = faults.report_error;
+        err = base_open(j, &base);
     if (err == 0)
-        err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+        err = vfs_open_beneath(base, staged, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &f);
     if (err == 0) {
         long n = vfs_write(f, j->report, j->report_used);
         vfs_close(f);
-        err = n == (long)j->report_used ? vfs_sync_path(path) : n < 0 ? (int)n : -ENOSPC;
+        err = n == (long)j->report_used ? vfs_sync_path(j->into) : n < 0 ? (int)n : -ENOSPC;
+        if (err == 0)
+            err = put_in_place(base, staged, REPORT_NAME);
+        if (err < 0)
+            vfs_unlink_beneath(base, staged);
     }
-    kfree(path);
+    base_close(j, base);
     return err;
 }
 
@@ -770,6 +1226,114 @@ static void say_unseen(const struct unseen *u, const char *indent)
             kprintf("%s%lu %s\n", indent, (unsigned long)kinds[i].n, kinds[i].what);
 }
 
+/*
+ * The staging folder, ready and empty, before the first copy: 0, or why
+ * not (said). Made when missing; anything else with its name (a file, a
+ * link) is not recover's and is left alone. Leftovers of a run that was
+ * cut off are deleted - except on FAT and exFAT (the top).
+ */
+static int staging_ready(struct job *j, const char *device)
+{
+    struct vfs_file *base, *dir = NULL;
+    char *where = kmalloc(FILE_PATH_MAX);
+    struct file_entry *e = kmalloc(sizeof *e);
+    int err = where == NULL || e == NULL ? -ENOMEM : base_open(j, &base);
+    if (err < 0) {
+        kfree(where);
+        kfree(e);
+        kprintf("recover: can't get %s ready: %s\n", j->into, error_name(err));
+        return err;
+    }
+    dest_path(j, STAGING, where);
+    struct file_info info;
+    err = vfs_stat_beneath(base, STAGING, false, &info);
+    if (err == -ENOENT) {
+        err = vfs_mkdir_beneath(base, STAGING);
+        if (err < 0)
+            kprintf("recover: can't make %s: %s\n", where, error_name(err));
+        goto out;
+    }
+    if (err == 0 && info.type != FILE_TYPE_DIR) {
+        kprintf("recover: %s is not recover's own folder (it is %s). Nothing was copied; move "
+                "it away, then run the same command again.\n", where,
+                info.type == FILE_TYPE_LINK ? "a symbolic link" : "not a folder");
+        err = -EEXIST;
+        goto out;
+    }
+    if (err == 0)
+        err = vfs_open_beneath(base, STAGING, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
+    /* Leftovers: counted first, deleted only where that is safe. */
+    uint64_t left = 0, others = 0;
+    int r = 0;
+    while (err == 0 && (r = vfs_readdir(dir, e)) == 1)
+        if (strcmp(e->name, ".") != 0 && strcmp(e->name, "..") != 0)
+            *(e->type == FILE_TYPE_FILE || e->type == FILE_TYPE_LINK ? &left : &others) += 1;
+    if (err == 0 && r < 0)
+        err = r;
+    if (err == 0 && others > 0) {
+        kprintf("recover: %s holds folders recover never makes there. Nothing was copied; "
+                "move them away, then run the same command again.\n", where);
+        err = -EEXIST;
+    } else if (err == 0 && left > 0 && j->fat_like) {
+        kprintf("recover: %s holds %lu unfinished cop%s from a run that was cut off (a pulled "
+                "cable or a power cut). On this kind of disk such a cut can leave one file "
+                "under two names, so they are not deleted blindly. Nothing was copied.\n"
+                "  Check the disk first ('fsck %s repair'), then delete that folder ('rm -r "
+                "%s') and run the same command again.\n", where, (unsigned long)left,
+                left == 1 ? "y" : "ies", device[0] ? device : "DEVICE", where);
+        err = -EEXIST;
+    } else if (err == 0 && left > 0) {
+        /* A file system whose renames can't be cut half way: safe. */
+        char rel[FILE_NAME_MAX + sizeof STAGING + 2];
+        vfs_close(dir);
+        dir = NULL;
+        err = vfs_open_beneath(base, STAGING, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
+        while (err == 0 && (r = vfs_readdir(dir, e)) == 1) {
+            if (strcmp(e->name, ".") == 0 || strcmp(e->name, "..") == 0)
+                continue;
+            ksnprintf(rel, sizeof rel, STAGING "/%s", e->name);
+            err = vfs_unlink_beneath(base, rel);
+        }
+        if (err == 0 && r < 0)
+            err = r;
+        if (err == 0)
+            kprintf("  (%lu unfinished cop%s from a run that was cut off: deleted)\n",
+                    (unsigned long)left, left == 1 ? "y" : "ies");
+        else
+            kprintf("recover: can't empty %s: %s\n", where, error_name(err));
+    } else if (err < 0) {
+        kprintf("recover: can't look into %s: %s\n", where, error_name(err));
+    }
+out:
+    if (dir != NULL)
+        vfs_close(dir);
+    base_close(j, base);
+    kfree(where);
+    kfree(e);
+    return err;
+}
+
+/* The staging folder away at the end, when empty (it is, unless DEST
+ * failed: then it waits for the next run). */
+static void staging_done(struct job *j)
+{
+    struct vfs_file *base;
+    if (base_open(j, &base) == 0) {
+        vfs_rmdir_beneath(base, STAGING);
+        base_close(j, base);
+    }
+}
+
+/* The physical disk under the volume of `device` ("" - a volume in
+ * memory - or a device gone: NULL), with a reference (block_put) that is
+ * given back as soon as the two sides are compared: a run never holds a
+ * disk (unplugging one waits for its references, block_unregister). */
+static struct block_device *physical_of(const char *device, struct block_device **held)
+{
+    *held = device[0] != '\0' ? block_get(device) : NULL;
+    return *held != NULL ? block_physical_disk(*held) : NULL;
+}
+
 static void usage(void)
 {
     kprintf("Usage: recover SOURCE DEST            copy a file or a folder (and all in it)\n"
@@ -779,6 +1343,8 @@ static void usage(void)
             "       recover --partial SOURCE DEST  the same, when not all of SOURCE can be\n"
             "                                      listed: copy what can be seen\n");
 }
+
+static void run(const char *typed_from, const char *typed_into, bool partial);
 
 void cmd_recover(const char *args)
 {
@@ -791,15 +1357,31 @@ void cmd_recover(const char *args)
         usage();
         return;
     }
-    const char *typed_from = words[partial ? 1 : 0], *typed_into = words[partial ? 2 : 1];
     if (!shell_is_root()) {
         kprintf("recover: only root recovers files ('sudo recover ...')\n");
         return;
     }
+    if (__atomic_exchange_n(&running, true, __ATOMIC_ACQ_REL)) {
+        kprintf("recover: another recover is running (at the console or in another window); "
+                "run this one when it has ended\n");
+        return;
+    }
+    run(words[partial ? 1 : 0], words[partial ? 2 : 1], partial);
+    __atomic_store_n(&running, false, __ATOMIC_RELEASE);
+}
+
+static void run(const char *typed_from, const char *typed_into, bool partial)
+{
     char *from = kmalloc(FILE_PATH_MAX), *into = kmalloc(FILE_PATH_MAX),
-         *to = kmalloc(FILE_PATH_MAX);
+         *to = kmalloc(FILE_PATH_MAX), *real_from = kmalloc(FILE_PATH_MAX),
+         *real_into = kmalloc(FILE_PATH_MAX), *skip = kmalloc(FILE_PATH_MAX),
+         *real_to = kmalloc(FILE_PATH_MAX), *name = kmalloc(FILE_NAME_MAX);
     struct job *j = kzalloc(sizeof *j);
-    if (from == NULL || into == NULL || to == NULL || j == NULL) {
+    struct block_device *src_held = NULL, *dst_held = NULL;
+    struct names top = { 0 };
+    int hold = -1;                      /* power_hold's */
+    if (from == NULL || into == NULL || to == NULL || real_from == NULL || real_into == NULL ||
+        skip == NULL || real_to == NULL || name == NULL || j == NULL) {
         kprintf("recover: out of memory\n");
         goto out;
     }
@@ -828,27 +1410,85 @@ void cmd_recover(const char *args)
     }
     j->from_root = from;
     j->into = into;
-    char src_disk[16], dst_disk[16];
-    disk_of(src_fs.device, src_disk, sizeof src_disk);
-    disk_of(dst_fs.device, dst_disk, sizeof dst_disk);
     if (dst_fs.read_only) {
         kprintf("recover: %s is read-only (a USB stick needs the boot menu entry \"rescue "
                 "console, writing to USB disks\")\n", into);
         goto out;
     }
-    if (src_disk[0] != '\0' && strcmp(src_disk, dst_disk) == 0) {
-        kprintf("recover: %s and %s are both on %s: a disk being rescued is never written; "
-                "copy onto another disk\n", from, into, src_disk);
+    /* The same physical disk - a partition of it, or an encrypted volume
+     * on it - is never written. */
+    struct block_device *src_disk = physical_of(src_fs.device, &src_held),
+                        *dst_disk = physical_of(dst_fs.device, &dst_held);
+    bool same_disk = src_disk != NULL && src_disk == dst_disk;
+    if (same_disk)
+        kprintf("recover: %s and %s are both on the disk %s: a disk being rescued is never "
+                "written; copy onto another disk\n", from, into, src_disk->name);
+    block_put(src_held);
+    block_put(dst_held);
+    src_held = dst_held = NULL;
+    if (same_disk)
         goto out;
-    }
-    const char *name = strcmp(from, "/") == 0 ? "root" : last_name(from);
-    if ((size_t)ksnprintf(to, FILE_PATH_MAX, "%s%s%s", into,
-                          strcmp(into, "/") == 0 ? "" : "/", name) >= FILE_PATH_MAX) {
-        kprintf("recover: the path is too long\n");
+    /* Where both really are (links in the paths taken), for DEST inside
+     * SOURCE (passed by) and SOURCE inside what DEST would get (refused). */
+    if (vfs_realpath(from, true, real_from) < 0 || vfs_realpath(into, true, real_into) < 0) {
+        kprintf("recover: can't tell where %s and %s are\n", from, into);
         goto out;
     }
     j->dest_fat32 = strncmp(dst_fs.type, "fat", 3) == 0;     /* FAT32, 16 or 12 */
+    j->fat_like = j->dest_fat32 || strcmp(dst_fs.type, "exfat") == 0;
+    j->dest_links = !j->fat_like;
     j->block = dst_fs.block_size;
+    /* SOURCE's own name in DEST: by the same rule as every other name, the
+     * names recover keeps for itself there taken first. */
+    top.fold = j->fat_like;
+    const char *why;
+    if (names_take(&top, name_key(STAGING, top.fold)) < 0 ||
+        names_take(&top, name_key(REPORT_NAME, top.fold)) < 0 ||
+        dest_name(j, &top, strcmp(from, "/") == 0 ? "root" : last_name(from), name, &why) < 0) {
+        kprintf("recover: out of memory\n");
+        goto out;
+    }
+    if ((size_t)ksnprintf(to, FILE_PATH_MAX, "%s%s%s", into, strcmp(into, "/") == 0 ? "" : "/",
+                          name) >= FILE_PATH_MAX) {
+        kprintf("recover: the path is too long\n");
+        goto out;
+    }
+    /* SOURCE inside (or equal to) what DEST would get: the copy would land
+     * on the source itself. */
+    if (vfs_realpath(to, false, real_to) < 0) {
+        kprintf("recover: can't tell where %s is\n", to);
+        goto out;
+    }
+    size_t rt = strlen(real_to), rf = strlen(real_from);
+    if (strncmp(real_from, real_to, rt) == 0 && (real_from[rt] == '\0' || real_from[rt] == '/')) {
+        kprintf("recover: %s would be copied onto itself (%s); copy it into another folder\n",
+                from, to);
+        goto out;
+    }
+    /* DEST inside SOURCE: the walk passes it by - DEST itself where it is
+     * a folder in SOURCE (`recover / /disk1`: never the stick onto
+     * itself), the copy's own folder where DEST is SOURCE. Spelled as the
+     * walk spells SOURCE's paths (`from`, then the names below it). */
+    bool from_is_root = strcmp(real_from, "/") == 0;
+    const char *from_text = strcmp(from, "/") == 0 ? "" : from;
+    if (src_info.type == FILE_TYPE_DIR) {
+        size_t made = 0;
+        if (strcmp(real_into, real_from) == 0) {
+            made = ksnprintf(skip, FILE_PATH_MAX, "%s/%s", from_text, name);
+            j->own_at = from;
+        }
+        else if (from_is_root || (strncmp(real_into, real_from, rf) == 0 && real_into[rf] == '/'))
+            made = ksnprintf(skip, FILE_PATH_MAX, "%s%s", from_text,
+                             real_into + (from_is_root ? 0 : rf));
+        else
+            skip[0] = '\0';
+        if (made >= FILE_PATH_MAX) {
+            kprintf("recover: the path is too long\n");
+            goto out;
+        }
+        if (skip[0] != '\0')
+            j->skip = skip;
+    }
     j->a = kmalloc(CHUNK);
     j->b = kmalloc(CHUNK);
     j->report = kmalloc(REPORT_MAX);
@@ -858,31 +1498,48 @@ void cmd_recover(const char *args)
     }
     j->mark = shell_break_mark();
 
-    /* 1. The plan. */
-    kprintf("Looking at %s ...\n", from);
+    /* 1. The plan (one DEST base held through it). */
+    if ((err = vfs_open(into, FILE_READ | FILE_DIRECTORY | FILE_NO_LINKS, &j->held)) < 0) {
+        shell_fail("recover", "open", into, err);
+        j->held = NULL;
+        goto out;
+    }
+    char *shown_from = kmalloc(SHOWN_MAX);
+    if (shown_from != NULL)
+        shown(from, shown_from, SHOWN_MAX);
+    kprintf("Looking at %s ...\n", shown_from != NULL ? shown_from : from);
     j->planning = true;
     if (src_info.type == FILE_TYPE_DIR)
-        tree(j, from, to, 0);
+        tree(j, from, name, 0);
     else
-        file(j, from, to, src_info.size);
+        file(j, from, name, src_info.size);
     j->planning = false;
+    vfs_close(j->held);
+    j->held = NULL;
     if (j->stopped) {
         kprintf("Stopped; nothing was copied.\n");
+        kfree(shown_from);
         goto out;
     }
     if (j->source_gone) {
         kprintf("recover: %s disappeared while it was being looked at (unplugged or "
                 "unmounted?). Nothing was copied.\n", from);
+        kfree(shown_from);
         goto out;
     }
-    uint64_t need_bytes = j->need_bytes + j->stage_bytes;
+    kfree(shown_from);
+    /* + the staging folder, the report, and a block per link (where DEST
+     * holds them: a short ext4 link needs none, a long one does). */
+    uint64_t need_bytes = j->need_bytes + j->stage_bytes + rounded(1, j->block) +
+                          rounded(REPORT_MAX, j->block) +
+                          (j->dest_links ? j->plan_links * rounded(1, j->block) : 0);
     char total[24], need[24], free_text[24];
     size_text(j->bytes, total, sizeof total);
     size_text(need_bytes, need, sizeof need);
     size_text(dst_fs.free_bytes, free_text, sizeof free_text);
     kprintf("%lu file%s in %lu folder%s, %s; to write: up to %s; free on %s: %s\n",
             (unsigned long)j->files, s_if(j->files), (unsigned long)j->folders,
-            s_if(j->folders), total, need, dst_disk[0] ? dst_disk : into, free_text);
+            s_if(j->folders), total, need, dst_fs.device[0] ? dst_fs.device : into, free_text);
     if (j->stage_bytes > 0) {
         size_text(j->stage_bytes, need, sizeof need);
         kprintf("  (that counts %s for a copy already there being made again, if it turns "
@@ -907,18 +1564,30 @@ void cmd_recover(const char *args)
                 "copy a smaller folder, or onto a bigger disk.\n", into, need);
         goto out;
     }
+    /* The shutdown waits for the copy to stop (shell/power.h); taken
+     * before the staging folder is made, so a refusal leaves nothing. */
+    hold = power_hold("recover");
+    if (hold < 0) {
+        kprintf("recover: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing "
+                "was copied" : "too much disk work at once; try again later");
+        goto out;
+    }
+    if (staging_ready(j, dst_fs.device) < 0)
+        goto out;
     j->shown = 0;
 
     /* 2. The copy. */
     struct cred me = cred_current();
     security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, from, "recover %s -> %s: started%s",
                    from, into, partial ? " (--partial)" : "");
+    if (why != NULL)
+        say_renamed(j, from, name, why);
     kprintf("Copying into %s (Ctrl+C stops; the same command continues)\n", to);
     j->started = j->last_progress = timer_uptime_ms();
     if (src_info.type == FILE_TYPE_DIR)
-        tree(j, from, to, 0);
+        tree(j, from, name, 0);
     else
-        file(j, from, to, src_info.size);
+        file(j, from, name, src_info.size);
     if (!j->source_gone && j->fatal == 0 && !still_there(into, &j->dest))
         j->fatal = -ENODEV;
     if (j->fatal == 0 && vfs_sync_path(into) < 0)
@@ -926,7 +1595,7 @@ void cmd_recover(const char *args)
     progress(j, true);
 
     /* 3. What happened. */
-    uint64_t skipped = j->failed + j->too_big + j->links;
+    uint64_t skipped = j->failed + j->too_big + j->links + j->skipped_folders;
     uint64_t missed = unseen_total(&j->unseen);
     bool whole = missed == 0 && !j->stopped && !j->fatal && !j->source_gone;
     const char *how;
@@ -942,6 +1611,8 @@ void cmd_recover(const char *args)
         how = "Complete, with unreadable files";
     else if (skipped > 0)
         how = "Complete, with files skipped";
+    else if (j->renamed > 0)
+        how = "Complete, with names changed";
     else
         how = "Complete";
     char done[24], same[24];
@@ -956,9 +1627,15 @@ void cmd_recover(const char *args)
         kprintf(" (%lu too big for FAT32)", (unsigned long)j->too_big);
     if (j->links > 0)
         kprintf(" (%lu symbolic link%s)", (unsigned long)j->links, s_if(j->links));
+    if (j->skipped_folders > 0)
+        kprintf(" (%lu folder%s, and all in %s)", (unsigned long)j->skipped_folders,
+                s_if(j->skipped_folders), j->skipped_folders == 1 ? "it" : "them");
     if (j->relinked > 0)
         kprintf(", %lu symbolic link%s replaced (%s pointed elsewhere)",
                 (unsigned long)j->relinked, s_if(j->relinked), j->relinked == 1 ? "it" : "they");
+    if (j->renamed > 0)
+        kprintf(", %lu renamed (this disk can't hold %s name%s)", (unsigned long)j->renamed,
+                j->renamed == 1 ? "its" : "their", j->renamed == 1 ? "" : "s");
     kprintf(".\n");
     if (whole)
         kprintf("All of %s was listed and looked at.\n", from);
@@ -974,35 +1651,53 @@ void cmd_recover(const char *args)
     else if (j->fatal)
         kprintf("The disk being written to failed: %s. Free some room or use another disk, "
                 "then run the same command again.\n", error_name(j->fatal));
+    else if (j->shutdown)
+        kprintf("Stopped: the computer is shutting down. 'recover %s%s %s' continues after "
+                "the next start.\n", partial ? "--partial " : "", typed_from, typed_into);
     else if (j->stopped)
         kprintf("Interrupted by Ctrl+C. 'recover %s%s %s' continues.\n",
                 partial ? "--partial " : "", typed_from, typed_into);
-    if (skipped + missed + j->relinked > 0) {
-        int saved = j->fatal == -ENODEV ? -ENODEV : save_report(j, into);
+    if (skipped + missed + j->relinked + j->renamed > 0) {
+        int saved = j->fatal == -ENODEV ? -ENODEV : save_report(j);
         if (saved == 0)
-            kprintf("The list of what was skipped%s: %s/recover-report.txt%s\n",
-                    j->relinked > 0 ? " or replaced" : "", strcmp(into, "/") == 0 ? "" : into,
+            kprintf("The list of what was skipped%s: %s/" REPORT_NAME "%s\n",
+                    j->relinked + j->renamed > 0 ? ", replaced or renamed" : "",
+                    strcmp(into, "/") == 0 ? "" : into,
                     j->report_full ? " (the first part of it: the list was too long)" : "");
         else
-            kprintf("Report could not be saved (%s): recover-report.txt was not written; "
+            kprintf("Report could not be saved (%s): " REPORT_NAME " was not written; "
                     "what was skipped is listed above (the first %u).\n", error_name(saved),
                     SHOWN_FAILURES);
     }
+    if (j->fatal != -ENODEV)
+        staging_done(j);
     security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, from,
                    "recover %s -> %s: %s, %lu copied, %lu already there, %lu skipped, "
-                   "%lu not listed, %lu links replaced", from, into, how,
+                   "%lu not listed, %lu links replaced, %lu renamed", from, into, how,
                    (unsigned long)j->done_files, (unsigned long)j->same_files,
-                   (unsigned long)skipped, (unsigned long)missed, (unsigned long)j->relinked);
+                   (unsigned long)skipped, (unsigned long)missed, (unsigned long)j->relinked,
+                   (unsigned long)j->renamed);
 out:
+    power_release(hold);
     if (j != NULL) {
+        if (j->held != NULL)
+            vfs_close(j->held);
         kfree(j->a);
         kfree(j->b);
         kfree(j->report);
     }
+    names_free(&top);
+    block_put(src_held);
+    block_put(dst_held);
     kfree(j);
     kfree(from);
     kfree(into);
     kfree(to);
+    kfree(real_from);
+    kfree(real_into);
+    kfree(skip);
+    kfree(real_to);
+    kfree(name);
 }
 
 /* ------------------------------------------------------------------ du -- */

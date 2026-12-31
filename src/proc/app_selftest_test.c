@@ -487,6 +487,9 @@ KTEST(app_packages_install_selftest_and_uninstall)
     struct package_run run;
     test_every_package(&run);
     check_package_run(ktest_ctx, &run);
+    /* Nothing tested is no pass (audit 13): a SKIP in the summary. */
+    if (run.count == 0 && run.untested == 0 && run.failed == 0)
+        KSKIP("no packages on the host disk (TEST_KAPPS)");
 }
 
 /* The runner's own listing: packages past the limit are counted as not

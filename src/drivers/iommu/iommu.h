@@ -101,8 +101,18 @@ int  iommu_map(const struct pci_device *dev, uint64_t iova, phys_addr_t phys, si
 
 /* Take the mapping away and wait until the IOMMU has forgotten it (IOTLB
  * flushed), so the memory can be reused. 0, or -EINVAL if it was not
- * mapped. */
+ * mapped. IOMMU_UNMAP_UNCONFIRMED (K1070): taken out of the tables, but
+ * the unit has failed (or failed this flush), so it may still hold the old
+ * translation - the memory must NEVER be reused (dma.c keeps it out of
+ * circulation for the rest of the boot). */
+#define IOMMU_UNMAP_UNCONFIRMED 1
 int  iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages);
+/* Tests only (K1070): iommu_unmap for `dev` behaves as on a unit that has
+ * failed - without failing the real unit, which carries the test machine's
+ * disks (NULL ends it). iommu_test_mapped: does `dev`'s domain still map
+ * `iova` (its tables, as the unit walks them)? */
+void iommu_test_unmap_unit_failed(const struct pci_device *dev);
+bool iommu_test_mapped(const struct pci_device *dev, uint64_t iova);
 
 /*
  * STOPPED DEVICES (G6). The IOMMU stops a device's DMA for the rest of the
@@ -161,6 +171,22 @@ int  iommu_test_release(const struct pci_device *dev);
  * blocked device without a driver (no RMRR, not a display) put back in
  * pass-through, as it was before the lockdown (0, or -EINVAL). */
 void iommu_test_fail_lockdown(unsigned devices);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool iommu_test_fail_lockdown_disarm(void);
+/* Tests only (K1070): the next remapping-entry flush fails as if the unit
+ * had not answered; the unit failure that follows stops only `scope`
+ * (as iommu_test_fail_closed does) rather than every device on the unit.
+ * NULL cancels. */
+void iommu_test_fail_next_remap_flush(const struct pci_device *scope);
+/* Tests only (K1080): the unit of `dev` stands in for the one the DMAR
+ * names for the HPET, with HPET source id `source`, so a test can drive
+ * iommu_ir_map_hpet_nmi (QEMU's table names no HPET). NULL ends it and
+ * empties the entry made meanwhile. iommu_test_hpet_entry: the HPET's
+ * current entry (false: none). */
+void iommu_test_hpet_unit(const struct pci_device *dev, uint16_t source);
+bool iommu_test_hpet_entry(uint16_t *index);
+/* Remapping-entry flushes asked for since boot (K1080's test). */
+uint64_t iommu_test_remap_flushes(void);
 int  iommu_test_passthrough(const struct pci_device *dev);
 
 /* One refused DMA access or interrupt, as the IOMMU recorded it. */
@@ -232,7 +258,9 @@ void iommu_ir_trial_end(const struct pci_device *dev, enum iommu_ir_trial_result
  * An entry for one vector of `dev`: interrupts naming it go to `vector`
  * on the CPU with `apic_id`, and only dev may use it. 1: remapped,
  * *handle is the entry (iommu_ir_message() gives the device's message);
- * 0: remapping is off for this device, use a plain message; -ENOSPC.
+ * 0: remapping is off for this device, use a plain message; -ENOSPC;
+ * -EIO: the unit did not confirm the entry's flush (K1070: the entry is
+ * retired and the unit taken for failed) or is failed already.
  */
 int  iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
                   uint16_t *handle);
@@ -242,11 +270,13 @@ int  iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id
  * the HPET's source id from the DMAR table. 1: made (*handle; one at a
  * time, a new one replaces the old); 0: no remapping in the HPET's way,
  * use a plain message; -ENODEV: plain messages are refused and the DMAR
- * names no HPET, so no entry can be made; -ENOSPC.
+ * names no HPET, so no entry can be made; -ENOSPC; -EIO as iommu_ir_map.
  */
 int  iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle);
 
-/* Empty the entry again (the device must not use it any more). */
+/* Empty the entry again (the device must not use it any more). If the
+ * unit does not confirm it forgot the entry, the entry is retired (never
+ * handed out again this boot) and the unit taken for failed (K1070). */
 void iommu_ir_unmap(const struct pci_device *dev, uint16_t handle);
 
 /* The tests: an entry as the unit sees it; switching remapping off and on

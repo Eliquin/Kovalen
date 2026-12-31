@@ -107,9 +107,14 @@ bool exec_policy_open(void);
  * execpolicy=off override on or off. */
 void exec_policy_test_reset(void);
 void exec_policy_test_open(bool open);
+/* The override itself: -1 (none: execpolicy=off on the command line
+ * decides), 0 (closed) or 1 (open); returns what it was. */
+int  exec_policy_test_override(int value);
 /* For tests (K994): a one-shot hook exec_policy_allow calls after adding
  * the place and before saving it (the place is not trusted then). */
 void exec_policy_test_allow_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool exec_policy_test_allow_hook_disarm(void);
 
 #define EXEC_POLICY_FILE   "exec-policy"      /* in the store folder */
 
@@ -242,6 +247,8 @@ void security_store_test_fail_reads(const char *name, int err, uint32_t count);
 /* For tests: the next `count` reads of the end of the log `name` (a file
  * name; K439's anchor and the chain's own) fail with -EIO; NULL ends it. */
 void security_store_test_fail_end_reads(const char *name, uint32_t count);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool security_store_test_fail_reads_disarm(void);
 /* For tests, on any folder (no store attached): what an attach does with
  * leftover NAME.new files (0, or the first error; how many were left for
  * their reader - no NAME - and how many deleted), and the kernel's own
@@ -290,12 +297,21 @@ uint64_t security_events_last(void);
 #define SECURITY_LOG_PART           40
 #define SECURITY_LOG_COMMAND_PARTS  10
 /* The SHA-256 of a command line as logged: the program and each argument,
- * each with its '\0', in order; *bytes their total length. */
+ * each with its '\0', in order, a secret argument as SECURITY_SECRET_TEXT
+ * (security_argument_is_secret); *bytes their total length. */
 void security_command_hash(const char *program, const char *const *args, size_t count,
                            uint8_t out[32], size_t *bytes);
 void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
                           const char *header, const char *tag, const char *rule,
                           const char *program, const char *const *args, size_t count);
+/* Is args[index] of `program args...` a secret that the log must not
+ * hold (review r3, finding 1)? `wifi connect NAME PASSWORD`'s password;
+ * every word after `users create NAME`; any argument of passwd or su
+ * but an account's name; `run` and `sudo` judged by the line they run.
+ * security_log_command writes SECURITY_SECRET_TEXT in its place. */
+bool security_argument_is_secret(const char *program, const char *const *args, size_t count,
+                                 size_t index);
+#define SECURITY_SECRET_TEXT "(a secret: not logged)"
 /* For the service: the not yet written events as log lines, at most
  * `size` bytes into `out`; *last_out = the seq of the last one in it.
  * Returns the bytes (0: nothing new). */

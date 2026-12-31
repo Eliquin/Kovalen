@@ -152,9 +152,17 @@ static void fire(uint32_t reason)
                        : reason == HWINFO_POWER_REASON_LID     ? "Lid closed: shutting down..."
                        : reason == HWINFO_POWER_REASON_THERMAL ? "Too hot: shutting down..."
                                                                : NULL;
-    int err = power_request_clean(POWER_OFF, screen);
+    int err = power_request_clean(POWER_OFF, screen, battery_shutdown_urgent(reason));
     if (err != 0 && err != -EBUSY)
         klog_warn("ACPI power: the shutdown could not be started (%d)", err);
+}
+
+/* An empty battery or a hot machine can't wait for the shutdown screen's
+ * least time (shell/power.h): the power goes as soon as all is saved. A
+ * closed lid or an unanswered power button holds it as usual. */
+bool battery_shutdown_urgent(uint32_t reason)
+{
+    return reason == HWINFO_POWER_REASON_BATTERY || reason == HWINFO_POWER_REASON_THERMAL;
 }
 
 void battery_shutdown_for(uint32_t reason)

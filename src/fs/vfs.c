@@ -27,6 +27,7 @@
 #include "lib/panic.h"
 #include "lib/time.h"
 #include "sched/clock.h"
+#include "drivers/timer.h"
 
 /* Mounts and binds together. A laptop's disk with three partitions, the
  * same disk again over USB and two sticks already take ten /diskN, next
@@ -992,18 +993,23 @@ bool vfs_bind_at_index(size_t n, char *path_out, char *target_out)
     return ok;
 }
 
-int vfs_unmount_all(void)
+/* vfs_unmount_all and vfs_unmount_all_but: every volume but the root (and
+ * `keep`, if not NULL: left mounted and not counted). */
+static int unmount_all(const char *keep)
 {
     int failures = 0;                   /* tries that failed */
     /* Deepest first: later mounts can be inside earlier ones. */
     for (;;) {
         char path[FILE_PATH_MAX];
+        size_t at = 0;
         mutex_lock(&mount_lock);
-        bool any = mount_count > 1;
-        if (any)
-            strlcpy(path, mounts[mount_count - 1].path, sizeof path);
+        for (size_t i = mount_count; i-- > 1 && at == 0;)
+            if (keep == NULL || strcmp(mounts[i].path, keep) != 0)
+                at = i;
+        if (at != 0)
+            strlcpy(path, mounts[at].path, sizeof path);
         mutex_unlock(&mount_lock);
-        if (!any)
+        if (at == 0)
             break;
         /* Power-off: changes that still can't be written are lost now
          * anyway - said, and the volume unmounted cleanly (K372). */
@@ -1012,11 +1018,17 @@ int vfs_unmount_all(void)
             failures++;
             mutex_lock(&mount_lock);
             /* Move it to the front of the non-root mounts so the loop
-             * moves on to the others. */
-            for (size_t i = mount_count - 1; i > 1; i--) {
-                struct mount t = mounts[i];
-                mounts[i] = mounts[i - 1];
-                mounts[i - 1] = t;
+             * moves on to the others (it is found again by its path: the
+             * list may have changed while the lock was not held). */
+            for (size_t i = mount_count; i-- > 1;) {
+                if (strcmp(mounts[i].path, path) != 0)
+                    continue;
+                for (; i > 1; i--) {
+                    struct mount t = mounts[i];
+                    mounts[i] = mounts[i - 1];
+                    mounts[i - 1] = t;
+                }
+                break;
             }
             mutex_unlock(&mount_lock);
             if ((size_t)failures >= MAX_MOUNTS)
@@ -1031,6 +1043,8 @@ int vfs_unmount_all(void)
     int busy = 0;
     mutex_lock(&mount_lock);
     for (size_t i = 1; i < mount_count; i++) {
+        if (keep != NULL && strcmp(mounts[i].path, keep) == 0)
+            continue;
         if (!mounts[i].fs->read_only) {
             kprintf("vfs: %s is still in use; its data is written, it stays mounted\n",
                     mounts[i].path);
@@ -1039,6 +1053,16 @@ int vfs_unmount_all(void)
     }
     mutex_unlock(&mount_lock);
     return busy;
+}
+
+int vfs_unmount_all(void)
+{
+    return unmount_all(NULL);
+}
+
+int vfs_unmount_all_but(const char *keep)
+{
+    return unmount_all(keep);
 }
 
 /* ------------------------------------------------- write access (K90) -- */
@@ -2867,7 +2891,12 @@ int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mo
     memcpy(fresh, path, length);
     memcpy(fresh + length, ".new", sizeof ".new");
     struct vfs_file *file;
-    err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+    /* Never through a link at path + ".new" (review r3, finding 9): -ELOOP
+     * and nothing written. A plain file there is a leftover of this very
+     * save's protocol (the kernel's own folders: the security store's
+     * readers settle it, docs/SAFE_SAVING.md, K426) and is overwritten;
+     * a save into a folder other accounts write uses vfs_save_whole. */
+    err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE | FILE_NOFOLLOW, &file);
     if (err < 0)
         return err;
     const uint8_t *p = data;
@@ -2889,6 +2918,109 @@ int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mo
         err = vfs_replace(fresh, path);
     if (err < 0)
         vfs_unlink(fresh);
+    return err;
+}
+
+/*
+ * SAVING BESIDE A FILE IN ANYONE'S FOLDER (review r3, findings 7-9). The
+ * console's cp and its whole-file writes (shell_write_file) save into
+ * folders other accounts may write. A fixed temporary name (PATH.new)
+ * would truncate whatever file of that name is there, and follow a link
+ * planted there; a temporary made with the default mode would be readable
+ * by others while the data goes in, before its mode is set. So: a fresh
+ * name no one uses, made exclusive (never a link followed, never an
+ * existing file reused) and private (0600, mode set in the same step as
+ * the create, FILE_PRIVATE); the final mode and owner set only after the
+ * data is on the disk; then vfs_replace.
+ */
+int vfs_temp_beside(const char *path, const char *tag, char *temp_out, struct vfs_file **out)
+{
+    static uint64_t made;               /* names differ within one tick too */
+    const char *slash = strrchr(path, '/');
+    if (path[0] != '/' || slash == NULL || slash[1] == '\0')
+        return -EINVAL;
+    size_t folder = (size_t)(slash - path);
+    int err = -EEXIST;
+    for (int tries = 0; tries < 8 && err == -EEXIST; tries++) {
+        uint64_t n = __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
+        if (ksnprintf(temp_out, FILE_PATH_MAX, "%.*s/.%s-%lx-%lx", (int)folder, path, tag,
+                      (unsigned long)timer_ticks(), (unsigned long)n) >= FILE_PATH_MAX)
+            return -ENAMETOOLONG;
+        err = vfs_open(temp_out, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_PRIVATE, out);
+    }
+    return err;
+}
+
+int vfs_temp_settle(const char *temp, const char *path, uint32_t mode, bool set_owner,
+                    uint32_t uid, uint32_t gid)
+{
+    int err = 0;
+    if (mode & ~FILE_MODE_BITS)
+        err = -EINVAL;
+    if (err == 0 && set_owner) {
+        struct file_info now;
+        err = vfs_stat(temp, &now);
+        if (err == 0 && (now.uid != uid || now.gid != gid)) {
+            err = vfs_chown(temp, uid, gid);
+            if (err == -ENOSYS)
+                err = 0;                /* FAT, exFAT: the place decides */
+        }
+    }
+    if (err == 0) {
+        err = vfs_chmod(temp, mode);
+        if (err == -ENOSYS)
+            err = 0;                    /* FAT, exFAT: the place decides */
+    }
+    if (err == 0)
+        err = vfs_replace(temp, path);
+    if (err < 0)
+        vfs_unlink(temp);               /* `path` is as it was */
+    return err;
+}
+
+int vfs_save_whole(const char *path, const void *data, size_t size,
+                   const struct file_info *like)
+{
+    if (path == NULL || (data == NULL && size != 0))
+        return -EINVAL;
+    size_t length = strnlen(path, FILE_PATH_MAX);
+    if (length == 0 || length >= FILE_PATH_MAX || path[0] != '/')
+        return -EINVAL;
+    if (path[length - 1] == '/')
+        return -EISDIR;
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    if (err == 0 && info.type == FILE_TYPE_DIR)
+        return -EISDIR;
+    if (err < 0 && err != -ENOENT)
+        return err;
+    char *temp = kmalloc(FILE_PATH_MAX);
+    if (temp == NULL)
+        return -ENOMEM;
+    struct vfs_file *file;
+    err = vfs_temp_beside(path, "saving", temp, &file);
+    if (err < 0) {
+        kfree(temp);
+        return err;
+    }
+    const uint8_t *p = data;
+    size_t done = 0;
+    while (err == 0 && done < size) {
+        long n = vfs_write(file, p + done, size - done);
+        err = n < 0 ? (int)n : n == 0 ? -ENOSPC : 0;
+        done += n > 0 ? (size_t)n : 0;
+    }
+    if (err == 0)
+        err = vfs_file_sync(file);      /* on the disk before it takes the name */
+    vfs_close(file);
+    if (err == 0)
+        err = vfs_temp_settle(temp, path,
+                              like != NULL ? like->mode & FILE_MODE_BITS : VFS_NEW_FILE_MODE,
+                              like != NULL, like != NULL ? like->uid : 0,
+                              like != NULL ? like->gid : 0);
+    else
+        vfs_unlink(temp);
+    kfree(temp);
     return err;
 }
 
@@ -3009,6 +3141,16 @@ void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg)
 {
     beneath_hook_arg = arg;
     beneath_hook = fn;
+}
+
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool vfs_beneath_test_hook_disarm(void)
+{
+    bool was = beneath_hook != NULL;
+    beneath_hook = NULL;
+    beneath_hook_arg = NULL;
+    return was;
 }
 
 /* Lexical normalisation of a RELATIVE path, below the base: "." goes, a

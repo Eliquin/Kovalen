@@ -245,6 +245,8 @@ static struct {
     unsigned tries;
     uint16_t aid, sequence;
     uint64_t last_beacon_ms, last_traffic_ms;
+    /* K1071: beacons naming our AP that did not match it (handle_mgmt). */
+    uint64_t forged_beacons;
     /* WPA2. The handshake itself is netk's: `handshake` is its number
      * (net/service.c), 0 when there is none; msg2_sent says netk answered
      * a message 1 (so a handshake that then stops means a wrong
@@ -774,13 +776,19 @@ static void bss_update(const struct wifi_bss *b)
     if (slot == NULL && sta.bss_count < NET_WIFI_RESULTS_MAX)
         slot = &sta.bss[sta.bss_count++];
     if (slot == NULL) {
-        /* Full: replace the oldest, or the weakest if it is quieter. */
-        slot = &sta.bss[0];
-        for (size_t i = 1; i < sta.bss_count; i++)
-            if (sta.bss[i].seen_ms < slot->seen_ms ||
+        /* Full: replace the oldest, or the weakest if it is quieter -
+         * never the AP we are joined to (K1071: a flood of beacons from
+         * made-up BSSIDs, which anyone can send, would push it out, and
+         * with it what a reconnect looks for). */
+        bool joined = sta.state >= ST_AUTH;
+        for (size_t i = 0; i < sta.bss_count; i++) {
+            if (joined && memcmp(sta.bss[i].bssid, sta.ap.bssid, 6) == 0)
+                continue;
+            if (slot == NULL || sta.bss[i].seen_ms < slot->seen_ms ||
                 (sta.bss[i].seen_ms == slot->seen_ms && sta.bss[i].signal_dbm < slot->signal_dbm))
                 slot = &sta.bss[i];
-        if (slot->signal_dbm > b->signal_dbm &&
+        }
+        if (slot != NULL && slot->signal_dbm > b->signal_dbm &&
             timer_uptime_ms() - slot->seen_ms < BSS_FRESH_MS)
             slot = NULL;
     }
@@ -1114,6 +1122,15 @@ static uint32_t reconnect_pause_ms = RECONNECT_PAUSE_MS;
 void wifi_test_set_reconnect_pause(uint32_t ms)
 {
     reconnect_pause_ms = ms != 0 ? ms : RECONNECT_PAUSE_MS;
+}
+
+/* For the test runner (src/test/ktest_knobs.c): the real pause back after
+ * every test; true if a test's pause was still set. */
+bool wifi_test_reconnect_pause_disarm(void)
+{
+    bool was = reconnect_pause_ms != RECONNECT_PAUSE_MS;
+    reconnect_pause_ms = RECONNECT_PAUSE_MS;
+    return was;
 }
 
 static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ...)
@@ -1707,6 +1724,36 @@ static bool for_me(const uint8_t *a1)
     return memcmp(a1, sta.hw->mac, 6) == 0;
 }
 
+/*
+ * K1071: a beacon (or probe response) naming the AP we are joined to. A
+ * beacon carries no proof of who sent it (no 802.11w beacon protection
+ * here), so anyone in radio range can send one with our AP's BSSID - to
+ * rename it in the list, change what security it claims (a reconnect
+ * would then refuse it, or the 4-way handshake's check of the AP's RSN
+ * element would fail), or keep a lost AP looking alive. While we are
+ * joined, our AP cannot change any of that without ending the
+ * association, so such a beacon is not believed: it must be sent by the
+ * BSS itself (transmitter = BSSID, as every AP's own beacons are), on our
+ * channel, with our network's name (or none: a hidden network) and
+ * exactly the security and RSN element we joined with. One that isn't
+ * changes nothing - not the list, not the signal, not the beacon clock -
+ * and is counted. (An AP that really switches channel or security drops
+ * us; its beacons then stop counting as signs of life and the usual
+ * beacon-loss reconnect finds it again.)
+ */
+static bool joined_ap_beacon_ok(const uint8_t *f, const struct wifi_bss *b)
+{
+    const uint8_t *name = sta.ap.ssid_len != 0 ? sta.ap.ssid : sta.target_ssid;
+    size_t name_length = sta.ap.ssid_len != 0 ? sta.ap.ssid_len : sta.target_ssid_len;
+    return memcmp(f + 10, b->bssid, 6) == 0 &&
+           b->channel == sta.ap.channel &&
+           (b->ssid_len == 0 ||
+            (b->ssid_len == name_length && memcmp(b->ssid, name, name_length) == 0)) &&
+           b->security == sta.ap.security && b->supported == sta.ap.supported &&
+           b->rsn_ie_len == sta.ap.rsn_ie_len &&
+           memcmp(b->rsn_ie, sta.ap.rsn_ie, b->rsn_ie_len) == 0;
+}
+
 static void handle_mgmt(const uint8_t *f, size_t length, int signal, unsigned channel)
 {
     uint8_t subtype = f[0] & WLAN_FC_SUBTYPE_MASK;
@@ -1714,8 +1761,17 @@ static void handle_mgmt(const uint8_t *f, size_t length, int signal, unsigned ch
         struct wifi_bss b;
         if (!wifi_parse_bss(f, length, signal, channel, &b))
             return;
+        bool ours = sta.state >= ST_AUTH && memcmp(b.bssid, sta.ap.bssid, 6) == 0;
+        if (ours && !joined_ap_beacon_ok(f, &b)) {
+            uint64_t n = __atomic_add_fetch(&sta.forged_beacons, 1, __ATOMIC_RELAXED);
+            if ((n & (n - 1)) == 0)             /* 1, 2, 4, 8...: not a log flood */
+                wifi_trace("a beacon naming our AP " MAC_FMT " but not matching it "
+                           "(sender, channel %u, name or security): ignored (%lu so far)",
+                           MAC_ARGS(b.bssid), b.channel, (unsigned long)n);
+            return;
+        }
         bss_update(&b);
-        if (sta.state >= ST_AUTH && memcmp(b.bssid, sta.ap.bssid, 6) == 0) {
+        if (ours) {
             sta.last_beacon_ms = timer_uptime_ms();
             if (sta.ap.signal_dbm != b.signal_dbm) {
                 sta.ap.signal_dbm = b.signal_dbm;
@@ -1962,6 +2018,11 @@ uint64_t wifi_test_round_max_ns(bool reset)
     if (reset)
         __atomic_store_n(&sta.round_max_ns, 0, __ATOMIC_RELAXED);
     return max;
+}
+
+uint64_t wifi_test_forged_beacons(void)
+{
+    return __atomic_load_n(&sta.forged_beacons, __ATOMIC_RELAXED);
 }
 
 uint64_t wifi_test_rx_dropped(void)

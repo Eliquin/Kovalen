@@ -1,4 +1,6 @@
-/* shell.h - a tiny command line. See shell.c. */
+/* shell.h - the kernel's own command line: the console's (the rescue
+ * console, and the console before the desktop). A terminal window runs
+ * kosh, a program, instead (proc/terminal.c; audit 13). See shell.c. */
 #ifndef SHELL_SHELL_H
 #define SHELL_SHELL_H
 
@@ -11,10 +13,5 @@ void shell_console_reset(const char *cwd);
 
 /* Run one command line, as if typed (sudo uses it). `line` is changed. */
 void shell_execute(char *line);
-
-struct terminal;
-/* The shell of a terminal window (proc/terminal.c). Takes over the
- * caller's reference to `t`; returns when the session ends. */
-void shell_terminal_main(struct terminal *t, const char *cwd);
 
 #endif

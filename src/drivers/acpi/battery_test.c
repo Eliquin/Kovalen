@@ -9,6 +9,7 @@
  * No test switches the computer off: battery_test_hook() replaces the
  * shutdown with a call that records "a shutdown would start now".
  */
+#include "shell/power.h"
 #include "test/ktest.h"
 #include "drivers/acpi/battery.h"
 #include "drivers/acpi/ec_sim.h"
@@ -395,10 +396,25 @@ static void hook(uint32_t reason)
 /* Before each: a known state, the simulated EC attached at 80 %, the
  * shutdown replaced by the hook. False without the service (acpi=noaml,
  * or no test SSDT): the test then checks only that. */
+static void cleanup(void);
+static void cleanup_at_end(void *unused)
+{
+    (void)unused;
+    cleanup();
+}
+
+/* The pretend battery and the shut-down hook, put back after the test
+ * even when a check fails before its own cleanup() (ktest_at_end; audit
+ * 13: a hook left set turns a later real shut-down into nothing, a
+ * pretend battery left empty shuts the test machine down once the hook
+ * goes). */
 static bool setup(bool hold)
 {
     if (!battery_running())
         return false;
+    ktest_at_end_cancel(cleanup_at_end, NULL);
+    if (!ktest_at_end(cleanup_at_end, NULL))
+        return false;                   /* (no room: nothing set up) */
     ec_sim_detach();
     battery_test_hook(hook);
     battery_test_reset();
@@ -414,6 +430,7 @@ static bool setup(bool hold)
 
 static void cleanup(void)
 {
+    ktest_at_end_cancel(cleanup_at_end, NULL);
     ec_sim_detach();
     battery_test_hold(false);
     battery_test_reset();
@@ -748,4 +765,41 @@ KTEST(battery_power_button_asks_before_shutting_down)
     KCHECK(timed_out);
     KCHECK(took >= 1200);
     KCHECK(twice);
+}
+
+/*
+ * The shutdown screen (shell/power.h): every shutdown holds "Shutting
+ * down..." for 2 s at least (owner, 30 December 2026: it was 3 s), the
+ * saving counting towards it - except an empty battery or heat, which
+ * switch off as soon as everything is saved.
+ */
+KTEST(an_empty_battery_or_heat_does_not_hold_the_shutdown_screen)
+{
+    KCHECK_EQ(power_screen_hold_for(false), 2000u);
+    KCHECK_EQ(power_screen_hold_for(true), 0u);
+    KCHECK(battery_shutdown_urgent(HWINFO_POWER_REASON_BATTERY));
+    KCHECK(battery_shutdown_urgent(HWINFO_POWER_REASON_THERMAL));
+    KCHECK(!battery_shutdown_urgent(HWINFO_POWER_REASON_LID));
+    KCHECK(!battery_shutdown_urgent(HWINFO_POWER_REASON_BUTTON));
+}
+
+/* A check that fails between setup() and cleanup() still has the pretend
+ * battery taken away and the shut-down hook let go (ktest_at_end; audit
+ * 13): the next test must find the real state. */
+static bool inner_setup_ran;
+static void fails_after_setup(struct ktest_context *ktest_ctx)
+{
+    inner_setup_ran = setup(false);
+    KCHECK(inner_setup_ran && ec_sim_attached());
+    KCHECK(false);                      /* the failure before cleanup() */
+}
+
+KTEST(battery_test_setup_is_put_back_after_a_failed_check)
+{
+    if (!battery_running())
+        KSKIP("no battery service on this machine");
+    inner_setup_ran = false;
+    KCHECK(ktest_run_inner(fails_after_setup));
+    KCHECK(inner_setup_ran);
+    KCHECK(!ec_sim_attached());
 }

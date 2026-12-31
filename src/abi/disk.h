@@ -7,7 +7,7 @@
  *   DISK_STATUS   struct disk_status *out      0                      0
  *   DISK_LIST     struct disk_info *out        max entries            how many disks
  *   DISK_LAYOUT   const char *disk             struct disk_layout *out 0
- *   DISK_START    struct disk_request *req     0                      job id (> 0)
+ *   DISK_START    struct disk_request *req     0 or a plug number     job id (> 0)
  *   DISK_JOB      uint64_t job id              struct disk_job *out   0
  *   DISK_CANCEL   uint64_t job id              0                      0
  *   DISK_REFRESH  0                            0                      0
@@ -21,6 +21,7 @@
  *   DISK_HOMES_RECOVERY struct disk_homes_request *req   struct disk_homes_key *out  0
  *   DISK_HOMES_RELEASE  struct disk_homes_busy *out (or 0)  0       0
  *   DISK_HOMES_ATTACH   struct disk_homes_request *req   0           0
+ *   DISK_PLUG     const char *disk             0                      plug number (> 0)
  *
  * LOOKING (anyone)
  * The kernel keeps a DESCRIPTION of every disk: its partition table, the
@@ -54,6 +55,18 @@
  * worker before it writes a single sector, against the disk as it is at
  * that moment - a refusal is then the job's result, with the reason in
  * its `message`. When DISK_START itself refuses, req->reply says why.
+ *
+ * THAT VERY DISK (review r3, finding 16). A request names a disk by its
+ * name ("usb0"), and a stick pulled out and another plugged in may get
+ * the same name between the person's choice and the job. DISK_PLUG
+ * (anyone) gives the disk's PLUG NUMBER: new at every plug-in, never
+ * reused while Kovalen runs (-ENODEV: no such whole disk). A program reads
+ * it before and after DISK_LAYOUT (the same number twice: the layout is
+ * that disk's) and passes it as DISK_START's second argument: the job
+ * then runs on that disk only - -ESTALE at once (req->reply says why)
+ * when the name belongs to another disk already, or as the job's result,
+ * nothing written, when the disk is swapped before the job runs. 0 keeps
+ * the old meaning: any disk of that name when the job runs.
  *
  * KEEPING FILES ON THE BOOT STICK (session/keepfiles.h)
  * The four DISK_KEEP_* calls are the "Keep your files on this stick?"
@@ -159,6 +172,7 @@
 #define DISK_HOMES_RECOVERY 14u
 #define DISK_HOMES_RELEASE  15u
 #define DISK_HOMES_ATTACH   16u
+#define DISK_PLUG           17u
 
 #define DISK_NAME_MAX   16
 #define DISK_PART_MAX   32          /* partitions described per disk         */

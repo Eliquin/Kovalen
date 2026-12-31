@@ -663,6 +663,7 @@ int sock_create(uint32_t type, struct sock **out)
     struct sock *s = sock_alloc(type, me.uid, true);
     if (s == NULL)
         return -ENOBUFS;
+    s->agent = me.agent;                /* K1071: its listener's SYNs */
     *out = s;
     return 0;
 }
@@ -822,6 +823,83 @@ static bool incoming_allowed(struct sock *s, uint32_t agent, uint32_t peer, uint
     return false;
 }
 
+/*
+ * SYN REFUSALS' RECORDS (K1071; fresh review r2). A SYN an agent's
+ * listener refuses is judged under inet_lock, in whatever thread carries
+ * the segment (the inet thread, or a loopback sender), where the agent's
+ * record can't be written: it reads the clock, which may take its time.
+ * Before, the record waited for the listener's next accept - which a
+ * program driven by poll never makes, since refused SYNs make nothing to
+ * accept - and then carried the ACCEPTING thread's uid. Now each note goes
+ * into this small queue (inet_lock), with the listener's owner (its uid
+ * and pid) and the inet thread writes the records (sock_flush_syn_notes).
+ * A full queue counts what it drops: the next record's count, the
+ * socket's total, still says how many were refused.
+ */
+#define SYN_NOTES_MAX 16
+
+struct syn_note {
+    uint32_t agent, uid, peer, count;
+    int64_t  pid;
+    uint16_t peer_port, local_port;
+};
+static struct syn_note syn_notes[SYN_NOTES_MAX];      /* inet_lock */
+static size_t syn_notes_head, syn_notes_count;
+static uint64_t syn_notes_dropped;
+
+/* K1071: inet_lock held, a SYN or a returning SYN cookie to listener `l`:
+ * may it start a connection? Yes unless `l` was made by an agent's program
+ * and that agent's grants don't cover the peer; then it is counted, and
+ * (the 1st, 2nd, 4th... time) queued for the inet thread to record. */
+bool sock_listener_admits(struct sock *l, uint8_t adapter, uint32_t peer, uint16_t peer_port)
+{
+    if (l->agent == 0 ||
+        agent_net_incoming_ok(l->agent, adapter, NET_FW_PROTO_TCP, peer, peer_port,
+                              l->local_port))
+        return true;
+    if (l->agent_refused < UINT32_MAX)
+        l->agent_refused++;
+    if ((l->agent_refused & (l->agent_refused - 1)) == 0) {      /* a power of two */
+        if (syn_notes_count == SYN_NOTES_MAX) {
+            syn_notes_dropped++;
+        } else {
+            syn_notes[(syn_notes_head + syn_notes_count) % SYN_NOTES_MAX] = (struct syn_note){
+                .agent = l->agent, .uid = l->uid, .pid = l->pid, .peer = peer,
+                .count = l->agent_refused, .peer_port = peer_port,
+                .local_port = l->local_port,
+            };
+            syn_notes_count++;
+            ip_kick();                          /* the inet thread records it */
+        }
+    }
+    return false;
+}
+
+void sock_flush_syn_notes(void)
+{
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&inet_lock);
+        if (syn_notes_count == 0) {
+            spin_unlock_irqrestore(&inet_lock, flags);
+            return;
+        }
+        struct syn_note n = syn_notes[syn_notes_head];
+        syn_notes_head = (syn_notes_head + 1) % SYN_NOTES_MAX;
+        syn_notes_count--;
+        spin_unlock_irqrestore(&inet_lock, flags);
+        agent_net_incoming_refused_for(n.agent, NET_FW_PROTO_TCP, n.peer, n.peer_port,
+                                       n.local_port, n.count, n.pid, n.uid);
+    }
+}
+
+uint64_t sock_syn_notes_dropped(void)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    uint64_t dropped = syn_notes_dropped;
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return dropped;
+}
+
 /* The record of a refusal incoming_allowed asked for (no lock held). */
 struct incoming_note {
     bool     due;
@@ -930,7 +1008,8 @@ static int connect_udp(struct sock *s, uint32_t address, uint16_t port)
 static int connect_tcp_start(struct sock *s, uint32_t address, uint16_t port)
 {
     struct tcp_conn *c = &s->tcp;
-    if (c->state == SOCKET_STATE_SYN_SENT)
+    /* (A simultaneous open half done is still this connect: K1071.) */
+    if (c->state == SOCKET_STATE_SYN_SENT || c->state == SOCKET_STATE_SYN_RECEIVED)
         return -EALREADY;
     if (c->state == SOCKET_STATE_LISTEN)
         return -EINVAL;
@@ -1043,7 +1122,15 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
             err = -EINPROGRESS;
         } else {
             uint64_t deadline = deadline_for(s->send_timeout);
-            while (s->tcp.state == SOCKET_STATE_SYN_SENT) {
+            /* Until the handshake is really over (K1071): a simultaneous
+             * open (both sides sent a SYN, tcp.c) passes through
+             * SYN_RECEIVED, where the peer has not yet acknowledged our
+             * SYN - success there would hand the program a connection
+             * that may still be refused or time out, and its first send
+             * would wait anyway. RFC 9293 3.5: ESTABLISHED only once the
+             * ACK of our SYN came. */
+            while (s->tcp.state == SOCKET_STATE_SYN_SENT ||
+                   s->tcp.state == SOCKET_STATE_SYN_RECEIVED) {
                 if ((err = sock_wait(s, deadline)) < 0)
                     break;
             }
@@ -1497,6 +1584,30 @@ void sock_test_agent_accept_hook(void (*hook)(void))
     __atomic_store_n(&agent_accept_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool sock_test_agent_accept_hook_disarm(void)
+{
+    return __atomic_exchange_n(&agent_accept_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
+/* A connection sock_accept handed out that never reaches the program
+ * (no handle slot, or an agent's grant taken back meanwhile): reset, not
+ * closed (K1071). The peer must learn its connection was refused - a FIN
+ * would tell it the program read nothing and said goodbye, and it might
+ * go on writing into a connection nobody will ever read (RFC 9293 3.10.4:
+ * ABORT, not CLOSE, for a connection whose user is gone). Drops the
+ * caller's reference. */
+static void reset_unaccepted(struct sock *child)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    child->user_closed = true;                  /* (buffers freed with it) */
+    child->pid = 0;
+    tcp_abort(child, 0);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    kobject_put(&child->object);
+}
+
 static int64_t sys_accept(struct sock *s, uint64_t peer)
 {
     /* Prove `peer` writable first: a connection must not be taken and
@@ -1529,7 +1640,7 @@ static int64_t sys_accept(struct sock *s, uint64_t peer)
             mutex_unlock(&me->agent_map_lock);
             agent_net_incoming_refused(agent, NET_FW_PROTO_TCP, child->remote_address,
                                        child->remote_port, child->local_port, 1);
-            sock_close(child);                  /* reset, never seen (its reference) */
+            reset_unaccepted(child);            /* never seen (its reference) */
             return -EACCES;
         }
     }
@@ -1537,7 +1648,7 @@ static int64_t sys_accept(struct sock *s, uint64_t peer)
     if (agent != 0)
         mutex_unlock(&me->agent_map_lock);
     if (h < 0) {
-        sock_close(child);                      /* no room: reset it */
+        reset_unaccepted(child);                /* no room: reset it (K1071) */
         return h;
     }
     if (peer != 0)
@@ -1581,19 +1692,14 @@ static int64_t sys_send(struct sock *s, uint64_t data, uint64_t size, uint32_t a
     return done > 0 ? (int64_t)done : result;
 }
 
-/* Can the program's buffer really be written? Each page is read and its
- * byte written back unchanged - so data taken from the socket is not
- * then lost for a bad pointer (a read-only or unmapped page). */
+/* Can the program's buffer really be written? Checked before data is
+ * taken from the socket, so it is not then lost for a bad pointer (a
+ * read-only or unmapped page). Each page gets an atomic write that changes
+ * nothing (K1071: it read each byte and wrote it back, which undid a write
+ * another thread of the program made in between). */
 static bool buffer_writable(uint64_t buffer, size_t size)
 {
-    for (uint64_t at = buffer; size > 0 && at < buffer + size;
-         at = (at & ~(uint64_t)(PAGE_SIZE - 1)) + PAGE_SIZE) {
-        uint8_t byte;
-        if (copy_from_user(&byte, (const void *)at, 1) < 0 ||
-            copy_to_user((void *)at, &byte, 1) < 0)
-            return false;
-    }
-    return true;
+    return user_fault_in_writable((void *)buffer, size) == 0;
 }
 
 static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t from)
