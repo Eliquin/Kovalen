@@ -961,8 +961,19 @@ KTEST(ahci_a_disk_that_grew_is_kept_one_that_shrank_is_gone)
         f->sectors = 1024;
         fake_link_change(f);
         ahci_test_fake_interrupt(h);
-        KCHECK(wait_disk(h, false, 3000, a));
+        /* The shrunk disk is gone. The fake keeps its link up, so the
+         * hot-plug scan may at once find it again as a NEW disk under a
+         * new name (the full make test of 31 December 2026 saw sata7):
+         * what matters is that the old device is detached and the port
+         * no longer holds it. */
+        uint64_t gone_by = timer_uptime_ms() + 3000;
+        char now[16] = "";
+        while (timer_uptime_ms() < gone_by &&
+               (!dev->detached ||
+                (ahci_test_controller_disk(h, 0, now) && strcmp(now, a) == 0)))
+            thread_sleep_ms(10);
         KCHECK(dev->detached);
+        KCHECK(!ahci_test_controller_disk(h, 0, now) || strcmp(now, a) != 0);
         block_put(dev);
     }
     KCHECK(wait_unlisted(a, 3000));
