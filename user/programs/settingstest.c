@@ -88,7 +88,7 @@ static bool file_there(const char *path)
 
 static bool contains(const char *text, const char *part)
 {
-    return strstr(text, part) != NULL;
+    return text != NULL && strstr(text, part) != NULL;   /* (no such problem: NULL) */
 }
 
 /* -------------------------------------------------------------- tests -- */
@@ -329,6 +329,166 @@ static void test_recovery(void)
     settings_close(s);
 }
 
+/* ------------------------------------------- links, owners, a full file -- */
+
+#define LINKS_DIR   "/tmp/settingstest-links"
+#define VICTIM      "/tmp/settingstest-victim"
+#define VICTIM2     "/tmp/settingstest-victim2"
+
+static void remove_links_files(void)
+{
+    static const char *const names[] = { "/l.conf", "/l.conf.new", "/l.conf.old", "/l.conf.lock",
+                                         "/n.conf", "/n.conf.lock" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char path[96];
+        snprintf(path, sizeof path, LINKS_DIR "%s", names[i]);
+        file_delete(path);
+    }
+    dir_delete(LINKS_DIR);
+    file_delete(LINKS_DIR "-link");
+    file_delete(VICTIM);
+    file_delete(VICTIM2);
+}
+
+/* Audit 14, H1: no file operation follows a link someone planted in the
+ * folder (root's `config --user NAME` saves in a folder NAME writes), and
+ * a save keeps the file's mode and owner. */
+static void test_links_and_owners(void)
+{
+    static const char victim_text[] = "not a settings file of this folder\n";
+    char text[256];
+    remove_links_files();
+    EXPECT(dir_create(LINKS_DIR), 0);
+    EXPECT(write_text(VICTIM, victim_text, sizeof victim_text - 1), 0);
+    EXPECT(write_text(VICTIM2, victim_text, sizeof victim_text - 1), 0);
+
+    /* The settings file is a link: not read, not written through. */
+    EXPECT(file_symlink(VICTIM, LINKS_DIR "/l.conf"), 0);
+    struct settings *s = settings_open_in(LINKS_DIR, "l");
+    EXPECT(s != NULL, 1);
+    EXPECT(settings_problem_count(s) >= 1, 1);
+    EXPECT(contains(settings_problem(s, settings_problem_count(s) - 1), "is a link"), 1);
+    EXPECT(settings_set_int(s, "x", "y", 1), 0);
+    EXPECT(settings_save(s), -ELOOP);
+    EXPECT(settings_dirty(s), 1);
+    EXPECT(read_text(VICTIM, text, sizeof text), (long)sizeof victim_text - 1);
+    EXPECT_TEXT(text, victim_text);
+    struct file_info info;
+    EXPECT(file_lstat(LINKS_DIR "/l.conf", &info), 0);
+    EXPECT(info.type, FILE_TYPE_LINK);                 /* still the link    */
+
+    /* The fixed temporary name is a link: deleted, never followed. */
+    EXPECT(file_delete(LINKS_DIR "/l.conf"), 0);
+    EXPECT(file_symlink(VICTIM2, LINKS_DIR "/l.conf.new"), 0);
+    EXPECT(settings_save(s), 0);
+    EXPECT(read_text(VICTIM2, text, sizeof text), (long)sizeof victim_text - 1);
+    EXPECT_TEXT(text, victim_text);
+    EXPECT(file_lstat(LINKS_DIR "/l.conf", &info), 0);
+    EXPECT(info.type, FILE_TYPE_FILE);
+    EXPECT(info.mode & FILE_MODE_BITS, 0644);          /* a first save      */
+    EXPECT(file_there(LINKS_DIR "/l.conf.new"), 0);
+
+    /* The lock's name is a link: taken over as a stale lock (the link is
+     * deleted), never opened through. */
+    EXPECT(file_symlink(VICTIM2, LINKS_DIR "/l.conf.lock"), 0);
+    EXPECT(settings_set_int(s, "x", "y", 2), 0);
+    EXPECT(settings_save(s), 0);
+    EXPECT(read_text(VICTIM2, text, sizeof text), (long)sizeof victim_text - 1);
+    EXPECT_TEXT(text, victim_text);
+    EXPECT(file_there(LINKS_DIR "/l.conf.lock"), 0);
+    settings_close(s);
+
+    /* The folder itself is a link: refused as a whole. */
+    EXPECT(file_symlink(LINKS_DIR, LINKS_DIR "-link"), 0);
+    s = settings_open_in(LINKS_DIR "-link", "l");
+    EXPECT(s != NULL, 1);
+    EXPECT(contains(settings_problem(s, settings_problem_count(s) - 1), "is a link"), 1);
+    EXPECT(settings_get_int(s, "x", "y", 0), 0);       /* not read through  */
+    EXPECT(settings_set_int(s, "x", "y", 3), 0);
+    EXPECT(settings_save(s), -ELOOP);
+    settings_close(s);
+    s = settings_open_in(LINKS_DIR, "l");
+    EXPECT(settings_get_int(s, "x", "y", 0), 2);       /* unchanged         */
+    settings_close(s);
+    EXPECT(file_delete(LINKS_DIR "-link"), 0);
+
+    /* A crash leftover of the old protocol whose .new is a link: the
+     * link never becomes the settings file. */
+    EXPECT(file_delete(LINKS_DIR "/l.conf"), 0);
+    EXPECT(write_text(LINKS_DIR "/l.conf.old", "[x]\ny = 7\n", 10), 0);
+    EXPECT(file_symlink(VICTIM2, LINKS_DIR "/l.conf.new"), 0);
+    s = settings_open_in(LINKS_DIR, "l");
+    EXPECT(settings_get_int(s, "x", "y", 0), 7);       /* .old came back    */
+    EXPECT(file_lstat(LINKS_DIR "/l.conf", &info), 0);
+    EXPECT(info.type, FILE_TYPE_FILE);
+    EXPECT(file_there(LINKS_DIR "/l.conf.new"), 0);
+    settings_close(s);
+
+    /* The mode is kept; saved by root, the owner too - and a first save
+     * in someone's folder gives the file to the folder's owner. */
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    EXPECT(file_chmod(LINKS_DIR "/l.conf", 0600), 0);
+    if (me.uid == 0) {
+        EXPECT(file_chown(LINKS_DIR "/l.conf", 1000, 1000), 0);
+        EXPECT(file_chown(LINKS_DIR, 1000, 1000), 0);
+    }
+    s = settings_open_in(LINKS_DIR, "l");
+    EXPECT(settings_set_int(s, "x", "y", 8), 0);
+    EXPECT(settings_save(s), 0);
+    settings_close(s);
+    EXPECT(file_lstat(LINKS_DIR "/l.conf", &info), 0);
+    EXPECT(info.mode & FILE_MODE_BITS, 0600);
+    if (me.uid == 0) {
+        EXPECT(info.uid, 1000);
+        EXPECT(info.gid, 1000);
+        s = settings_open_in(LINKS_DIR, "n");
+        EXPECT(settings_set_int(s, "x", "y", 1), 0);
+        EXPECT(settings_save(s), 0);
+        settings_close(s);
+        EXPECT(file_lstat(LINKS_DIR "/n.conf", &info), 0);
+        EXPECT(info.uid, 1000);
+        EXPECT(info.mode & FILE_MODE_BITS, 0644);
+    }
+    remove_links_files();
+}
+
+/* Audit 14, M1: a change that doesn't fit in the file as another program
+ * left it (full: SETTINGS_ENTRIES_MAX) fails the save and stays pending -
+ * it used to be dropped while the save said 0. */
+static void test_full_file_keeps_changes(void)
+{
+    remove_files(DOMAIN);
+    struct settings *s = settings_open(DOMAIN);
+    EXPECT(settings_set_int(s, "mine", "fresh", 42), 0);
+    /* Meanwhile another program fills the file. */
+    size_t capacity = (size_t)SETTINGS_ENTRIES_MAX * 16 + 16, size = 0;
+    char *full = malloc(capacity);
+    EXPECT(full != NULL, 1);
+    if (full == NULL) {
+        settings_close(s);
+        return;
+    }
+    size += (size_t)snprintf(full + size, capacity - size, "[full]\n");
+    for (int i = 0; i < SETTINGS_ENTRIES_MAX; i++)
+        size += (size_t)snprintf(full + size, capacity - size, "k%d = %d\n", i, i);
+    EXPECT(write_text(FILE_PATH, full, size), 0);
+    free(full);
+    EXPECT(settings_save(s), -ENOSPC);
+    EXPECT(settings_dirty(s), 1);                      /* still pending     */
+    EXPECT(settings_get_int(s, "mine", "fresh", 0), 42);
+    /* Room again: the change is saved. */
+    EXPECT(write_text(FILE_PATH, "[full]\nk0 = 0\n", 14), 0);
+    EXPECT(settings_save(s), 0);
+    EXPECT(settings_dirty(s), 0);
+    settings_close(s);
+    s = settings_open(DOMAIN);
+    EXPECT(settings_get_int(s, "mine", "fresh", 0), 42);
+    EXPECT(settings_get_int(s, "full", "k0", 1), 0);
+    settings_close(s);
+    remove_files(DOMAIN);
+}
+
 /* Files that aren't settings files are used as "no settings", never
  * changed - except by "back to the defaults". */
 static void test_damaged_files(void)
@@ -505,6 +665,8 @@ int main(int argc, char **argv)
     test_damaged_files();
     test_defaults();
     test_each();
+    test_links_and_owners();
+    test_full_file_keeps_changes();
     malloc_get_stats(&after);
     /* Every object was closed: nothing may be left allocated. */
     EXPECT(after.blocks_in_use, before.blocks_in_use);

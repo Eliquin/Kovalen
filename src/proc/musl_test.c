@@ -101,6 +101,17 @@ KTEST(a_program_built_with_musl_runs_on_the_console)
     KCHECK_EQ(run(argv, 1, user, false), 0);
 }
 
+/* Audit 14: TLS too big for musl's built-in block makes __init_tls map
+ * one through the translation layer, whose C reads the stack canary
+ * before the main thread has its thread pointer: Kovalen's _start gives
+ * it a temporary one (crt_arch.h). Big TLS works, per thread. */
+KTEST(a_musl_program_with_big_thread_local_storage_starts)
+{
+    const char *argv[] = { "musltls" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(argv, 1, user, false), 0);
+}
+
 KTEST(a_program_built_with_musl_writes_to_a_redirected_output)
 {
     const char *argv[] = { "muslhello", "file" };

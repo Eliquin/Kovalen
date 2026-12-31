@@ -3622,31 +3622,29 @@ int vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode)
     return beneath_name_call(base, path, &call);
 }
 
-struct chown_args {
+struct chown_ids {
     uint32_t uid, gid;
 };
 
 static int chown_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
-                            void *arg)
+                            void *ids)
 {
-    (void)c;                            /* (root: checked by the caller) */
-    const struct chown_args *a = arg;
+    const struct chown_ids *i = ids;
     /* The last part is not followed: a link there is -ELOOP (chown_locked). */
-    return chown_locked(fs, relative, a->uid, a->gid);
+    int err = agent_check(fs, relative, c, true);
+    return err < 0 ? err : chown_locked(fs, relative, i->uid, i->gid);
 }
 
-/* SYS_CHOWN's rules (vfs_chown) on a name below `base`, never followed
- * (audit 14: fchownat with AT_SYMLINK_NOFOLLOW, lchown). */
 int vfs_chown_beneath(struct vfs_file *base, const char *path, uint32_t uid, uint32_t gid)
 {
     struct cred cred = cred_current();
     if (!cred_is_root(&cred))
-        return -EPERM;
+        return -EPERM;                  /* giving files away: root only */
     struct account_entry account;
     if (!account_by_uid(uid, &account) || !account_group_exists(gid))
         return -EINVAL;
-    struct chown_args args = { uid, gid };
-    struct beneath_call call = { chown_beneath_fn, &args, true };
+    struct chown_ids ids = { uid, gid };
+    struct beneath_call call = { chown_beneath_fn, &ids, true };
     return beneath_name_call(base, path, &call);
 }
 

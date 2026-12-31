@@ -296,8 +296,12 @@ This builds what a musl app links against, then writes
 `build/app-sdk.mk`:
 
 * Kovalen's musl: its headers, `libc.a`, and the `kovalen-musl-gcc`
-  wrapper. Programs built with it are static and carry the Kovalen mark
-  (docs/MUSL.md).
+  wrapper. Programs built with it are static, carry the Kovalen mark and
+  have stack canaries (`-fstack-protector-strong`, set from the kernel's
+  random start bytes; audit 14) (docs/MUSL.md). When the system says RAM
+  is short (SIGMEMORY), musl's malloc already gives freed memory back;
+  an app drops its own caches from its main loop, not in the handler
+  (malloc and free are not async-signal-safe).
 * The bridge, `libkovalen-musl.a`: windows, drawing, sound and settings
   for a musl program (docs/MUSL.md section 3.1), Kovalen UI (`kui/kui.h`,
   docs/TOOLKIT.md), the reference-picture check (`golden.h`) for an

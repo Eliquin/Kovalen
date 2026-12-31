@@ -1,7 +1,14 @@
 /*
- * memtest - tests memory in user mode: the kernel's SYS_MEMORY_MAP and
+ * malloctest - tests memory in user mode: the kernel's SYS_MEMORY_MAP and
  * SYS_MEMORY_UNMAP, its per-process limit, and the malloc allocator.
  * Prints each failure; exit code = number of failures (0 = all passed).
+ *
+ * Helper modes for the kernel's tests (proc/proc_test.c), each of which
+ * must END the program with the abort code 134 and a clear message:
+ *   malloctest unlink   a freed block's list links overwritten (a
+ *                    use-after-free write), then malloc (audit 14, M1)
+ *   malloctest smash    a stack buffer overrun past its end (the canary,
+ *                    R4-M2)
  */
 #include "kovalen.h"
 
@@ -10,7 +17,7 @@ static int failures;
 #define CHECK(condition)                                                       \
     do {                                                                       \
         if (!(condition)) {                                                    \
-            printf("memtest: FAILED line %d: %s\n", __LINE__, #condition);     \
+            printf("malloctest: FAILED line %d: %s\n", __LINE__, #condition);  \
             failures++;                                                        \
         }                                                                      \
     } while (0)
@@ -72,7 +79,7 @@ static void test_kernel_mappings(void)
     CHECK(again != NULL);
     if (again)
         memory_unmap(again);
-    printf("memtest: %d x 16 MiB mapped before ENOMEM\n", count);
+    printf("malloctest: %d x 16 MiB mapped before ENOMEM\n", count);
 }
 
 static void test_malloc_basics(void)
@@ -124,6 +131,118 @@ static void test_malloc_basics(void)
     free(big);
     malloc_get_stats(&after);
     CHECK(after.large_blocks == before.large_blocks);
+}
+
+/* The secrets crt0 took from the kernel's AT_RANDOM bytes (audit 14). */
+extern uintptr_t __stack_chk_guard;
+
+/* Block header as malloc.c lays it out (its first 32 bytes). */
+struct header_copy {
+    uint64_t prev_size, size_flags, requested, check;
+};
+
+static void test_secrets(void)
+{
+    /* The canary: from the kernel, not the file's fallback; its lowest
+     * byte zero. */
+    CHECK(__stack_chk_guard != 0x5a17c0ffee00d500ull);
+    CHECK((__stack_chk_guard & 0xff) == 0);
+    CHECK(__stack_chk_guard >> 8 != 0);
+    /* malloc's header checksum is keyed with this process's secret, not
+     * the constant it once was (a fake header could then be made). */
+    uint8_t *p = malloc(40);
+    CHECK(p != NULL);
+    if (p != NULL) {
+        struct header_copy h;
+        memcpy(&h, p - sizeof h, sizeof h);
+        uint64_t address = (uintptr_t)(p - sizeof h);
+        uint64_t old_style = (address ^ h.prev_size ^ (h.size_flags * 31) ^ (h.requested * 17))
+                             * 0x9e3779b97f4a7c15ull;
+        CHECK(h.check != old_style);
+        /* Nor today's formula over the fallback key (only for a start
+         * without AT_RANDOM): the key really is this process's own. */
+        uint64_t fallback = 0x9e3779b97f4a7c15ull | 1;
+        uint64_t fixed_key = ((address ^ h.prev_size ^ (h.size_flags * 31) ^ (h.requested * 17))
+                              * fallback) ^ (fallback >> 29);
+        CHECK(h.check != fixed_key);
+        free(p);
+    }
+}
+
+/* malloc_release (audit 14, M2): a big free block between live ones gives
+ * its pages back - before, only a wholly free arena did. */
+static void test_malloc_release(void)
+{
+    enum { PIECE = 200 * 1024, PIECES = 4 };
+    struct process_details d;
+    malloc_release();                               /* earlier tests' blocks */
+    char *pieces[PIECES];
+    for (int i = 0; i < PIECES; i++) {
+        pieces[i] = malloc(PIECE);
+        CHECK(pieces[i] != NULL);
+        if (pieces[i] != NULL)
+            memset(pieces[i], 0x77, PIECE);         /* resident */
+    }
+    /* The last stays: the others are free blocks the heap keeps (an
+     * arena with a live block isn't given back). */
+    for (int i = 0; i < PIECES - 1; i++)
+        free(pieces[i]);
+    CHECK(process_details(getpid(), &d) == 0);
+    uint64_t before = d.private_bytes;
+    size_t given = malloc_release();
+    CHECK(given >= (size_t)PIECE - 2 * 4096);
+    CHECK(process_details(getpid(), &d) == 0);
+    CHECK(d.private_bytes + PIECE - 2 * 4096 <= before);
+    /* Asked again: nothing more to give (the blocks are marked). */
+    CHECK(malloc_release() == 0);
+    /* The memory is still the heap's: it can be used again. */
+    uint8_t *again = malloc(PIECE);
+    CHECK(again != NULL);
+    if (again != NULL) {
+        memset(again, 1, PIECE);
+        free(again);
+    }
+    /* From a signal handler's side: only a flag; the next call releases. */
+    char *more = malloc(PIECE);
+    CHECK(more != NULL);
+    if (more != NULL)
+        memset(more, 2, PIECE);
+    free(more);
+    CHECK(process_details(getpid(), &d) == 0);
+    before = d.private_bytes;
+    malloc_release_soon();
+    CHECK(process_details(getpid(), &d) == 0);
+    CHECK(d.private_bytes + 4096 >= before);        /* nothing yet */
+    free(malloc(16));                               /* now */
+    CHECK(process_details(getpid(), &d) == 0);
+    CHECK(d.private_bytes + PIECE - 2 * 4096 <= before);
+    free(pieces[PIECES - 1]);
+    malloc_check();
+}
+
+/* malloctest unlink: a use-after-free write over a free block's links. */
+static int unlink_damaged(void)
+{
+    char *a = malloc(100), *b = malloc(100), *c = malloc(100);
+    if (a == NULL || b == NULL || c == NULL)
+        return 2;
+    free(b);                                        /* b: a free list's head */
+    /* "next" now names a's header - a block in use, a write target. */
+    void *fake[2] = { a - 32, NULL };
+    memcpy(b, fake, sizeof fake);
+    char *d = malloc(100);                          /* takes b: must stop */
+    printf("malloctest unlink: malloc went on with damaged links (%p)\n", (void *)d);
+    return 1;
+}
+
+/* malloctest smash: write past a stack buffer's end, as an overflow does. */
+static volatile size_t smash_size = 64;
+static __attribute__((noinline)) int smash_stack(void)
+{
+    char buffer[16];
+    memset(buffer, 'x', smash_size);                /* 48 bytes too many */
+    __asm__ volatile ("" : : "r"(buffer) : "memory"); /* the writes happen */
+    return buffer[3];
 }
 
 /* Thousands of random allocations and frees, checking contents and the
@@ -185,10 +304,18 @@ static void test_malloc_stress(void)
 
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc == 2 && strcmp(argv[1], "unlink") == 0)
+        return unlink_damaged();
+    if (argc == 2 && strcmp(argv[1], "smash") == 0) {
+        int seen = smash_stack();
+        printf("malloctest smash: the overrun was returned through (%d)\n", seen);
+        return 1;
+    }
     test_kernel_mappings();
+    test_secrets();
     test_malloc_basics();
+    test_malloc_release();
     test_malloc_stress();
-    printf("memtest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
+    printf("malloctest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

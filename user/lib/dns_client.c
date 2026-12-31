@@ -13,6 +13,9 @@
  */
 #include "dns.h"
 #include "settings.h"
+#ifdef KOVALEN_MUSL
+#include <pthread.h>
+#endif
 
 #define DEFAULT_TIMEOUT_MS  5000
 #define FIRST_WAIT_MS       1000        /* per question; doubles each round */
@@ -21,7 +24,26 @@
 #define HOSTS_FILE          "/config/hosts"
 #define HOSTS_MAX_BYTES     16384
 
+/*
+ * The cache is the process's, shared by its threads: tcp_connect and
+ * kv_tls_connect (which promises that different connections may be used
+ * from different threads, kv_tls.h) both come here. lib/dns.c's get and
+ * put read and write an entry field by field, so a lock keeps one
+ * thread from reading another's half-written answer - a name paired with
+ * another name's address (audit 14, R4-M3). It is held only around the
+ * cache, never while a server is asked. The musl build has musl's
+ * threads, so musl's mutex; a native program the user library's.
+ */
 static struct dns_cache cache;
+#ifdef KOVALEN_MUSL
+static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+#define CACHE_LOCK()   pthread_mutex_lock(&cache_lock)
+#define CACHE_UNLOCK() pthread_mutex_unlock(&cache_lock)
+#else
+static mutex_t cache_lock = MUTEX_INIT;
+#define CACHE_LOCK()   mutex_lock(&cache_lock)
+#define CACHE_UNLOCK() mutex_unlock(&cache_lock)
+#endif
 
 /* ------------------------------------------------------------ helpers -- */
 
@@ -116,6 +138,11 @@ static bool hosts_line(const char *line, size_t length, const char *host, uint32
     while (i < length && line[i] != ' ' && line[i] != '\t' && line[i] != '#' && n < 15)
         number[n++] = line[i++];
     number[n] = '\0';
+    /* The address must end within its 15 characters: a longer token
+     * ("192.168.100.1000") is refused, never cut into another address
+     * with its rest read as a name (audit 14, L7). */
+    if (i < length && line[i] != ' ' && line[i] != '\t' && line[i] != '#')
+        return false;
     uint32_t address;
     if (!net_parse_ipv4(number, &address))
         return false;
@@ -138,9 +165,34 @@ static bool hosts_lookup(const char *host, uint32_t *out)
     int f = file_open(HOSTS_FILE, FILE_READ);
     if (f < 0)
         return false;
-    char *text = malloc(HOSTS_MAX_BYTES);
-    long size = text ? file_read(f, text, HOSTS_MAX_BYTES) : -1;
+    /* Read to the end or one byte past the limit, however many reads it
+     * takes (one read may return less than asked). */
+    char *text = malloc(HOSTS_MAX_BYTES + 1);
+    long size = 0;
+    while (text != NULL && size <= HOSTS_MAX_BYTES) {
+        long n = file_read(f, text + size, (size_t)(HOSTS_MAX_BYTES + 1 - size));
+        if (n < 0)
+            size = 0;                   /* unreadable: no hosts lines */
+        if (n <= 0)
+            break;
+        size += n;
+    }
     handle_close(f);
+    if (size > HOSTS_MAX_BYTES) {
+        /* Too long: only the lines wholly within the limit count - a line
+         * cut at it could name a shorter host ("10.0.0.1 example.org" cut
+         * to "10.0.0.1 exam") - and the person hears of it once. */
+        static bool reported;
+        if (!reported) {
+            reported = true;
+            static const char message[] = HOSTS_FILE " is longer than 16 KiB: the lines "
+                                                     "past that are not read";
+            log_write(LOG_PROBLEM, message, sizeof message - 1);
+        }
+        size = HOSTS_MAX_BYTES;
+        while (size > 0 && text[size - 1] != '\n')
+            size--;
+    }
     bool found = false;
     for (long i = 0; i < size && !found;) {
         long end = i;
@@ -363,14 +415,21 @@ static int ask_servers(const char *name, const struct dns_options *o, uint64_t d
 static int lookup_name(const char *name, const struct dns_options *o, uint64_t deadline,
                        struct dns_lookup_result *out)
 {
-    if (!o->no_cache && dns_cache_get(&cache, name, o->type, uptime_ms(), &out->answer)) {
-        out->from_cache = true;
-        return answer_result(&out->answer);
+    if (!o->no_cache) {
+        CACHE_LOCK();
+        bool found = dns_cache_get(&cache, name, o->type, uptime_ms(), &out->answer);
+        CACHE_UNLOCK();
+        if (found) {
+            out->from_cache = true;
+            return answer_result(&out->answer);
+        }
     }
     int err = ask_servers(name, o, deadline, out);
     if (err < 0)
         return err;
+    CACHE_LOCK();
     dns_cache_put(&cache, name, o->type, &out->answer, uptime_ms());
+    CACHE_UNLOCK();
     return answer_result(&out->answer);
 }
 
@@ -441,6 +500,10 @@ int dns_lookup(const char *host, const struct dns_options *options,
     if (host == NULL || (o.type != DNS_TYPE_A && o.type != DNS_TYPE_AAAA))
         return -EINVAL;
     uint64_t start = uptime_ms();
+    /* The deadline saturates: TIMEOUT_FOREVER (tcp_connect accepts it) or
+     * any huge timeout means "no deadline", not one that wrapped round to
+     * the past and failed every lookup at once (audit 14, L5). */
+    uint64_t deadline = o.timeout_ms > UINT64_MAX - start ? UINT64_MAX : start + o.timeout_ms;
     if (dns_is_localhost_name(host))
         return localhost_answer(host, &o, out);
     if (local_answer(host, &o, out))
@@ -459,13 +522,13 @@ int dns_lookup(const char *host, const struct dns_options *options,
     }
     int err = -ENOENT;
     if (qualify) {
-        err = lookup_name(qualified, &o, start + o.timeout_ms, out);
+        err = lookup_name(qualified, &o, deadline, out);
         if (err == -ENOENT || err == -ENODATA) {
             memset(out, 0, sizeof *out);
-            err = lookup_name(host, &o, start + o.timeout_ms, out);
+            err = lookup_name(host, &o, deadline, out);
         }
     } else {
-        err = lookup_name(host, &o, start + o.timeout_ms, out);
+        err = lookup_name(host, &o, deadline, out);
     }
     out->elapsed_ms = uptime_ms() - start;
     return err;

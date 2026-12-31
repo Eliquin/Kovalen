@@ -340,6 +340,9 @@ static inline long file_readlink_beneath(int base, const char *path, char *out, 
 { return KV_BENEATH(FILE_BENEATH_READLINK, base, path, (uintptr_t)out, size); }
 static inline int file_chmod_beneath(int base, const char *path, uint32_t mode)
 { return KV_BENEATH(FILE_BENEATH_CHMOD, base, path, mode, 0); }
+/* Root: give `path` (not a link: -ELOOP) to uid and gid (audit 14). */
+static inline int file_chown_beneath(int base, const char *path, uint32_t uid, uint32_t gid)
+{ return KV_BENEATH(FILE_BENEATH_CHOWN, base, path, uid, gid); }
 static inline int file_replace_ex(const char *from, const char *to, unsigned flags,
                                   const struct file_replace_expect *expect)
 { return (int)syscall4(SYS_FILE_REPLACE, from, to, flags, expect); }
@@ -380,8 +383,9 @@ static inline long getcwd(char *buffer, size_t capacity)
 /* ---------------------------------------------------------------------------
  * Saving a file safely (user/lib/safesave.c; docs/SAFE_SAVING.md). The
  * new content goes into a new file next to the old one (PATH.kvsave-N),
- * is synced (file_sync), gets the old file's permissions and then takes
- * the old one's place with file_replace. A failure at any step leaves the
+ * private (0600) while it is written, is synced (file_sync), gets the old
+ * file's permissions (and, saved by root, its owner and group) and then
+ * takes the old one's place with file_replace. A failure at any step leaves the
  * old file as it was; a power cut at any moment leaves PATH holding the
  * whole old file or the whole new one - on FAT32, exFAT and ext4 alike.
  * ------------------------------------------------------------------------- */
@@ -389,6 +393,7 @@ struct file_save {
     int  handle;                        /* write the new content here    */
     bool replacing;                     /* PATH was there                */
     uint32_t mode;                      /* ... with these permissions    */
+    uint32_t uid, gid;                  /* ... this owner and group      */
     char path[FILE_PATH_MAX];
     char temp[FILE_PATH_MAX];
 };
@@ -406,9 +411,11 @@ void file_save_abort(struct file_save *s);
 /* The whole job for content in memory. */
 int  file_save_atomic(const char *path, const void *data, size_t size);
 /* Self-tests: make the next commit fail at a step (FILE_SAVE_FAIL_SYNC,
- * FILE_SAVE_FAIL_REPLACE) with -EIO, as a disk would; reset after use. */
+ * FILE_SAVE_FAIL_REPLACE, FILE_SAVE_FAIL_RIGHTS: setting the mode or
+ * owner) with -EIO, as a disk would; reset after use. */
 #define FILE_SAVE_FAIL_SYNC    1
 #define FILE_SAVE_FAIL_REPLACE 2
+#define FILE_SAVE_FAIL_RIGHTS  3
 extern int file_save_fail_step;
 
 /* File locks (abi/file.h, FILE LOCKS): advisory, held by the OPEN (this
@@ -1251,6 +1258,15 @@ void   malloc_get_stats(struct malloc_stats *out);
 /* Walk every block and verify all the checks; stops the program if the
  * heap is damaged. Returns the number of blocks checked. */
 size_t malloc_check(void);
+/* Give the RAM of free memory back to the kernel: the whole pages inside
+ * every free block (they come back, zeroed, when used again). Returns the
+ * bytes given back. What a program does when RAM is short (SIGMEMORY,
+ * abi/signal.h) - but not from the signal handler: malloc, free and this
+ * take a lock the interrupted code may hold. A handler calls
+ * malloc_release_soon() instead (async-signal-safe: it only sets a flag),
+ * and the next malloc, free or realloc does the release. */
+size_t malloc_release(void);
+void   malloc_release_soon(void);
 
 /* ---------------------------------------------------------------------------
  * Threads and locks (thread.c; the system calls are in abi/thread.h).

@@ -39,7 +39,12 @@ MUSL_PATCHES  := $(sort $(wildcard user/musl/patches/*.patch))
 MUSL_HEADERS  := $(filter %.h,$(MUSL_OVERLAY)) $(wildcard src/abi/*.h)
 # -idirafter: Kovalen's src/ comes after all of musl's include folders, so
 # only "abi/..." is found there (by the translation layer, src/kovalen/).
-MUSL_CFLAGS   := -O2 -g -fno-stack-protector -idirafter $(abspath src)
+# -fstack-protector-strong (audit 14, R4-M2): stated, not left to the build
+# machine's gcc default. musl's own Makefile builds its start code
+# (__libc_start_main, __init_tls, __stack_chk_fail, ...) without it, and
+# crt_arch.h gives the main thread a temporary thread pointer until
+# __init_tls, so the canary at %fs:0x28 can be read from the first call.
+MUSL_CFLAGS   := -O2 -g -fstack-protector-strong -idirafter $(abspath src)
 
 .PHONY: musl musl-hello
 musl: $(MUSL_LIBC) $(MUSL_SPECS)
@@ -180,8 +185,9 @@ $(addprefix $(MUSL_DIR)/bin/,$(KOVALEN_MUSL_TESTS)): $(MUSL_DIR)/bin/%: user/mus
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
 # malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2),
 # muslevents, muslcrash, muslbench (Phase 3), muslterm (console modes,
-# K235), muslnet (name lookups: localhost, the hosts file), muslstack
-# (below); and libctest, below.
+# K235), muslnet (name lookups: localhost, the hosts file), musltls (TLS
+# too big for musl's built-in block: audit 14), muslstack (below); and
+# libctest, below.
 build/musl/bin/%: user/musl/tests/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@"
 	@mkdir -p $(dir $@)

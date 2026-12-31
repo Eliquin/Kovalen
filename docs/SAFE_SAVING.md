@@ -78,10 +78,20 @@ temporary and fails the save, the old file whole. In user space `kovalen.h` has
     }
     /* or, for content in memory: file_save_atomic(path, data, size) */
 
-`file_save_commit` copies the old file's permissions onto the new file
-before the replace, and on any failure deletes the temporary file and
-leaves the old one untouched. `file_save_begin` refuses a folder
-(-EISDIR) and a read-only file (-EACCES) before writing anything.
+The temporary is made exclusive, without following a link, and private
+(`FILE_PRIVATE`: 0600 from its creation, so no other account can open it
+while the new content goes in; audit 14, M2). `file_save_commit` then
+gives the finished file the old file's mode (a new file: 0644) and, when
+root saves, the old file's owner and group - the rules of the kernel's
+`vfs_temp_settle` - before the replace, both beneath the temporary's
+folder (`file_chown_beneath`, `file_chmod_beneath`), so a link someone
+swapped in as the temporary is refused, never changed through (the
+kernel's own `vfs_temp_settle` still works by path: PLAN.md K1232); a
+mode or owner that can't be set
+fails the save (FAT and exFAT, which keep neither, are no failure). On
+any failure it deletes the temporary file and leaves the old one
+untouched. `file_save_begin` refuses a folder (-EISDIR) and a read-only
+file (-EACCES) before writing anything.
 
 ## 3. Why each file system's replace is crash-safe
 
@@ -189,7 +199,7 @@ Every program that saves a file now goes through this path:
 | Music's library cache (`music/library.c`) | `file_save_atomic` |
 | Music's playlists and saved queue (`music/playlist.c`) | `file_save_atomic` |
 | Search's index (`search/persist.c`) | `file_save_*` (the new file 0600) |
-| The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
+| The settings library (`lib/settings.c`) | Everything beneath the folder, opened FILE_NO_LINKS without following its own name: `NAME.new` - whatever has that name deleted first, then made exclusive, no-follow and private - sync, the old file's mode (and, by root, owner), the confined replace (retrying -EBUSY); a link as the folder, the file, the lock, `.new` or `.old` is refused (-ELOOP) and reported, never read, written or changed through (audit 14, H1: root's `config --user NAME` saves in a folder NAME writes) |
 | The calendar library (`lib/calendar.c`) | the same |
 | securityk's store files | `NAME.new`, sync, `file_replace` |
 | The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there. When it is not, it is left for the file's reader (K426): a first save cut before its rename (it may be short: a prefix) or an older build's save cut between its two steps. The reader reads it in `NAME`'s place and settles it (`security_store_settle`): whole by the file's format, it becomes `NAME`; not, it is kept aside as `NAME.unfinished-N` (never read, never deleted) and the file is as before that save - none. Each judges by parsing and by its end line, which a prefix never has (K426, K500): `# end of the accounts`, `# end of the execution policy`, `# end of the installed apps`; a file without one (saved before them) is still read when it is `NAME` itself. The reader holds its own writer's lock from the read to the settle (the policy's change lock, the apps' lock, accountk's one request at a time), so a save can't slip in between. Before K426 the attach made it `NAME` unseen, and a short accounts file locked root out until a recovery |
