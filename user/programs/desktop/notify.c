@@ -114,13 +114,19 @@
 #define ISLAND_X        28              /* the close button's circle        */
 #define ISLAND_PILL_H   28              /* a live island's button (kui pill) */
 #define ISLAND_PILL_MIN 64
+#define ISLAND_PILL_MAX 124             /* two of them leave the title room  */
 #define ISLAND_PILL_PAD 14
 #define ISLAND_PILL_GAP 8
+/* The title's room on the widest island with two of the widest buttons
+ * (a program's labels are its own: they never push the title away) */
+#define ISLAND_TITLE_MIN (ISLAND_W_MAX - 2 * ISLAND_PAD - ISLAND_ICON - 24 - ISLAND_X - \
+                          (2 * (ISLAND_PILL_MAX + ISLAND_PILL_GAP) + 2))
+_Static_assert(ISLAND_TITLE_MIN >= 100, "an island's buttons leave its title room");
 #define ISLAND_RING_R   15.0f           /* a progress island's ring          */
 #define ISLAND_BUSY_MS  1200            /* the busy ring's turn              */
 #define ISLAND_BUSY_FRAME_MS 33         /* ... drawn at 30 a second          */
 #define ISLAND_REDRAW_MS (1000 / WM_ISLAND_REDRAW_HZ)   /* updates at most   */
-#define LIVE_MAX        32              /* live islands, all programs and ours */
+#define LIVE_MAX        48              /* live islands, all programs and ours */
 #define ISLAND_FOREVER  UINT64_MAX      /* "until I close it"               */
 #define DOUBLE_CLICK_MS 500             /* as the desktop's icons (icons.c) */
 #define FRAME_MS        16              /* a slide's steps                   */
@@ -151,6 +157,10 @@ static void notify_note(const char *title, const char *body, const char *icon,
                         const char *subject, int64_t pid, enum notify_open open,
                         const char *command, const char *agent_name);
 static const char *agent_name_of(uint32_t id, char out[AGENT_NAME_MAX]);
+static void live_flush(void);
+static void copy_text(char *out, size_t size, const char *text);
+static void live_row_clicked(uint32_t seq);
+static struct live *live_by_seq(uint32_t seq);
 
 static struct {
     struct note history[HISTORY];       /* [0] the newest                   */
@@ -183,6 +193,7 @@ struct island {
     uint64_t    deadline;               /* counting: it goes then; else 0   */
     bool        hover, x_hover, x_down;
     int8_t      button_hover, button_down;  /* a live island's button, -1   */
+    uint8_t     rank;                   /* island_rank: its place in the stack */
     int32_t     width;                  /* the widest it was while up: an
                                            update never shrinks it (no jump) */
     bool        placed;                 /* target is where it is going      */
@@ -282,7 +293,9 @@ static int32_t pill_width(const char *label)
 {
     int32_t w = (desktop.font != NULL ? gfx_text_width(desktop.font, label) : 0) +
                 2 * ISLAND_PILL_PAD;
-    return w < ISLAND_PILL_MIN ? ISLAND_PILL_MIN : w;
+    /* at most ISLAND_PILL_MAX: two buttons and X still leave the title
+     * ISLAND_TITLE_MIN on the widest island (a longer label is cut) */
+    return w < ISLAND_PILL_MIN ? ISLAND_PILL_MIN : w > ISLAND_PILL_MAX ? ISLAND_PILL_MAX : w;
 }
 
 /* The buttons' room at the right, before the X (0: none). */
@@ -308,13 +321,46 @@ static int32_t agent_tag_width(const struct note *n)
     return desktop.font_small != NULL ? gfx_text_width(desktop.font_small, tag) + 12 : 0;
 }
 
+static int app_of_subject(const char *subject);
+
+/* A program's island names its sender after the title, small and muted
+ * ("· Notes"): the kernel-checked subject's app (the catalogue's name),
+ * else the name in the subject ("bin:tool" -> "tool", a path's last
+ * part). The desktop's own (Transfers, Calendar, the battery...) have
+ * none, so a program's island can't pass for one of them. "" for ours. */
+static void sender_words(const struct note *n, char *out, size_t size)
+{
+    out[0] = '\0';
+    if (n->subject[0] == '\0')
+        return;
+    char name[NOTIFY_SUBJECT_MAX];
+    int app = app_of_subject(n->subject);
+    if (app >= 0) {
+        copy_text(name, sizeof name, apps[app].name);
+    } else {
+        const char *at = strchr(n->subject, ':');
+        at = at != NULL ? at + 1 : n->subject;
+        const char *slash = strrchr(at, '/');
+        copy_text(name, sizeof name, slash != NULL && slash[1] != '\0' ? slash + 1 : at);
+    }
+    snprintf(out, size, "\xC2\xB7 %s", name);
+}
+
+static int32_t sender_width(const struct note *n)
+{
+    char words[NOTIFY_SUBJECT_MAX + 4];
+    sender_words(n, words, sizeof words);
+    return words[0] != '\0' && desktop.font_small != NULL
+               ? gfx_text_width(desktop.font_small, words) + 6 : 0;
+}
+
 static int32_t island_width(const struct note *n)
 {
     if (desktop.font == NULL || desktop.font_bold == NULL)
         return ISLAND_W_MIN;            /* no screen (the icons' self-test) */
     char line[WM_NOTIFY_BODY_MAX + 64];
     note_line(n, line, sizeof line);
-    int32_t text = gfx_text_width(desktop.font_bold, n->title) +
+    int32_t text = gfx_text_width(desktop.font_bold, n->title) + sender_width(n) +
                    (n->agent ? 6 + agent_tag_width(n) : 0);
     int32_t body = gfx_text_width(desktop.font, line);
     if (body > text)
@@ -506,13 +552,16 @@ struct gfx_rect notify_privacy_rect(void)
     return is.privacy;
 }
 
-void notify_settings_changed(void)
+static void lives_return(void);
+
+static void settings_changed_do(void)
 {
     bool was = is.popups;
     islands_settings();
     if (was && !is.popups)
         while (is.count > 0)            /* off: the bell's list only, now */
             island_gone(is.count - 1, GONE_OFF);
+    lives_return();                     /* back on (or Do Not Disturb off) */
     islands_changed();
 }
 
@@ -620,16 +669,32 @@ static void draw_island(struct gfx_surface *s, const struct island *i, struct gf
             text_end = pills[b].x;
     int32_t tx = r.x + ISLAND_PAD + ISLAND_ICON + 12, tw = text_end - 12 - tx;
     int32_t title_w = tw;
-    if (n->agent) {
-        /* "Agent": who sent it is an agent's program (docs/AI.md 3.1) */
-        char words[AGENT_NAME_MAX + 8];
-        agent_tag(n, words, sizeof words);
-        int32_t tag_w = agent_tag_width(n);
+    int32_t from_w = sender_width(n), tag_w = n->agent ? agent_tag_width(n) + 6 : 0;
+    if (from_w > 0 || tag_w > 0) {
+        /* after the title, small: who sent it ("· Notes"), and "Agent"
+         * if an agent's program did (docs/AI.md 3.1); the title gives way
+         * first, down to a third of the room */
         int32_t want = gfx_text_width(desktop.font_bold, n->title);
-        title_w = want < tw - tag_w - 6 ? want : tw - tag_w - 6;
-        struct gfx_rect tag = gfx_rect_make(tx + title_w + 6, r.y + 11, tag_w, 18);
-        shell_round_state(s, tag, 9, SHELL_REST, 0x26, true);
-        gfx_draw_text_in(s, desktop.font_small, tag, words, GFX_ALIGN_CENTER, FLAT_TEXT_DIM);
+        int32_t room = tw - from_w - tag_w;
+        if (room < tw / 3)
+            room = tw / 3;
+        title_w = want < room ? want : room;
+        int32_t x0 = tx + title_w;
+        if (from_w > 0) {
+            char words[NOTIFY_SUBJECT_MAX + 4];
+            sender_words(n, words, sizeof words);
+            int32_t w = from_w < tx + tw - x0 ? from_w : tx + tw - x0;
+            gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(x0 + 6, r.y + 10, w - 6, 20),
+                             words, GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
+            x0 += w;
+        }
+        if (tag_w > 0 && x0 + tag_w <= tx + tw) {
+            char words[AGENT_NAME_MAX + 8];
+            agent_tag(n, words, sizeof words);
+            struct gfx_rect tag = gfx_rect_make(x0 + 6, r.y + 11, tag_w - 6, 18);
+            shell_round_state(s, tag, 9, SHELL_REST, 0x26, true);
+            gfx_draw_text_in(s, desktop.font_small, tag, words, GFX_ALIGN_CENTER, FLAT_TEXT_DIM);
+        }
     }
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(tx, r.y + 10, title_w, 20), n->title,
                      GFX_ALIGN_LEFT, FLAT_TEXT);
@@ -644,8 +709,13 @@ static void draw_island(struct gfx_surface *s, const struct island *i, struct gf
         enum shell_state st = shell_state_of(i->button_hover == b, i->button_down == b);
         shell_round_state(s, pills[b], ISLAND_PILL_H / 2, st,
                           st == SHELL_PRESSED ? 0x40 : st == SHELL_HOVER ? 0x30 : 0x1A, true);
-        gfx_draw_text_in(s, desktop.font, pills[b], n->buttons[b], GFX_ALIGN_CENTER,
-                         shell_state_ink(st, FLAT_TEXT));
+        /* a label too long for ISLAND_PILL_MAX: from its start, cut at
+         * the pill's padding (never drawn outside it) */
+        struct gfx_rect inner = gfx_rect_make(pills[b].x + ISLAND_PILL_PAD, pills[b].y,
+                                              pills[b].w - 2 * ISLAND_PILL_PAD, pills[b].h);
+        bool fits = gfx_text_width(desktop.font, n->buttons[b]) <= inner.w;
+        gfx_draw_text_in(s, desktop.font, fits ? pills[b] : inner, n->buttons[b],
+                         fits ? GFX_ALIGN_CENTER : GFX_ALIGN_LEFT, shell_state_ink(st, FLAT_TEXT));
     }
     draw_x(s, x, i->x_hover, i->x_down);
 }
@@ -754,22 +824,76 @@ static int island_find(uint32_t seq)
 /* A new notification's island, nearest the anchor - after the urgent
  * ones, unless it is urgent itself (protocol.h: urgent is first after the
  * privacy island, never before it); `ms` its time (0: until closed). */
+/*
+ * An island's rank in the stack (higher first; the newest first within a
+ * rank): the desktop's own live islands (Transfers, Calendar) 2; a
+ * program's urgent one 1 - but only one of a program's at a time (its
+ * second urgent island waits its turn as any other), so no program can
+ * hold the stack by calling everything urgent; the rest 0. Asked with
+ * the island not in the stack (new, or taken out to be ranked again).
+ */
+static uint8_t island_rank(const struct note *n)
+{
+    if (n->live && n->subject[0] == '\0')
+        return 2;
+    if (!(n->flags & WM_ISLAND_URGENT) || n->subject[0] == '\0')
+        return 0;
+    for (int k = 0; k < is.count; k++)
+        if (is.q[k].rank == 1 && is.q[k].n.pid == n->pid &&
+            strcmp(is.q[k].n.subject, n->subject) == 0)
+            return 0;                   /* that program has its urgent one */
+    return 1;
+}
+
+/* Where an island of `rank` goes: before the first of a rank no higher. */
+static int rank_place(uint8_t rank)
+{
+    int at = 0;
+    while (at < is.count && is.q[at].rank > rank)
+        at++;
+    return at;
+}
+
 static void island_push(const struct note *n, uint64_t ms)
 {
-    if (is.count == ISLANDS_MAX)
-        island_gone(is.count - 1, GONE_LET_GO);     /* the oldest waiting one goes */
-    int at = 0;
-    if (!(n->flags & WM_ISLAND_URGENT))
-        while (at < is.count && (is.q[at].n.flags & WM_ISLAND_URGENT))
-            at++;
+    if (is.count == ISLANDS_MAX) {
+        /* Full: the oldest waiting one that is over by itself goes (it is
+         * in the bell's list); an ongoing one (a reminder, a copy) only if
+         * nothing else waits - it is hidden then, and comes back. */
+        int victim = is.count - 1;
+        for (int k = is.count - 1; k >= 0; k--)
+            if (!is.q[k].up && !(is.q[k].n.flags & WM_ISLAND_ONGOING)) {
+                victim = k;
+                break;
+            }
+        island_gone(victim, GONE_LET_GO);
+    }
+    uint8_t rank = island_rank(n);
+    int at = rank_place(rank);
     memmove(&is.q[at + 1], &is.q[at], (size_t)(is.count - at) * sizeof is.q[0]);
     is.count++;
     struct island *i = &is.q[at];
     memset(i, 0, sizeof *i);
     i->n = *n;
+    i->rank = rank;
     i->left = ms == 0 ? ISLAND_FOREVER : ms;
     i->button_hover = i->button_down = -1;
     islands_changed();
+}
+
+/* Island k's urgency changed (live_apply): to its new rank's place, kept
+ * as it is otherwise (it glides there). */
+static void island_rank_again(int k)
+{
+    if (k < 0 || k >= is.count)
+        return;
+    struct island moved = is.q[k];
+    island_remove(k);
+    moved.rank = island_rank(&moved.n);
+    int at = rank_place(moved.rank);
+    memmove(&is.q[at + 1], &is.q[at], (size_t)(is.count - at) * sizeof is.q[0]);
+    is.q[at] = moved;
+    is.count++;
 }
 
 /* The bell opened or was cleared: every island goes but the ongoing ones
@@ -785,7 +909,7 @@ static void islands_clear(void)
 
 /* A click on X closes one; a double-click opens what sent it. The
  * pointer over the stack holds it (islands_layout reads where it is). */
-bool notify_pointer(const struct input_event *e)
+static bool pointer_do(const struct input_event *e)
 {
     if (is.count == 0)
         return false;
@@ -1117,8 +1241,9 @@ void notify_record_flush(void)
  * the newest), and drawn at most every ISLAND_REDRAW_MS (WM_ISLAND_REDRAW
  * _HZ a second; the newest wins, notify_tick draws one left waiting): a
  * copy loop sending a message per block costs a memcpy each, never a
- * frame. It never re-slides the island or moves it in the stack, and its
- * width only grows while it is up.
+ * frame. It never re-slides the island, and its width only grows while
+ * it is up; a change of ONGOING or URGENT waits for the same limit, then
+ * moves it to its rank (island_rank).
  *
  * ITS END pops up again: an ongoing island set without ONGOING is "done";
  * if the person had hidden it (X) or it never showed, it comes back as a
@@ -1130,7 +1255,20 @@ void notify_record_flush(void)
  * owner hears ENDED or CLOSED (the id is free). An ongoing one may be
  * without an island (hidden: X on a progress island, pop-ups off, let go
  * past ISLANDS_MAX, or Do Not Disturb when it came): its owner hears
- * HIDDEN, and its updates go to the bell's list only.
+ * HIDDEN, and its updates go to the bell's list only. One hidden by the
+ * rules (pop-ups off, DND, let go) comes back as soon as pop-ups may
+ * show (lives_return); one hidden by the person's X only by its bell row
+ * or its end.
+ *
+ * LIMITS ON A PROGRAM (protocol.h): WM_ISLAND_NEW_MAX new islands in
+ * WM_ISLAND_NEW_WINDOW_MS; bell-only for WM_ISLAND_QUIET_MS after an X;
+ * its per-app switch looked at again every LIVE_SWEEP_MS; a SET that
+ * crossed its id's end (the generation it ended with) dropped.
+ *
+ * OUR OWN OWNERS (Transfers, Calendar) are called after a change is
+ * complete: live_tell queues, every way into this file ends with
+ * live_flush - never in the middle of island_push or a loop over the
+ * stack, where a handler setting an island would break it.
  *
  * Programs may hold LIVE_PROGRAMS_MAX in all (4 each, by the id's range);
  * the rest of LIVE_MAX is kept for the desktop's own, so no program can
@@ -1141,18 +1279,32 @@ void notify_record_flush(void)
 struct live {
     bool            used;
     bool            hidden;             /* ongoing, without its island      */
+    bool            by_person;          /* hidden by the person's X (or bell-
+                                           only after one): stays hidden
+                                           until its row is clicked or its
+                                           end; else it comes back by itself */
     bool            pending;            /* an update waits to be drawn      */
     struct client  *client;             /* a program's (NULL: ours)         */
     notify_live_fn  owner;              /* ours: the handler                */
     uint64_t        id;
+    uint32_t        generation;         /* a program's: its events carry it */
     uint64_t        drawn_at;           /* the last update drawn            */
     struct note     n;                  /* the newest state                 */
 };
+
+/* Our own owners' calls, made after the change that caused them is
+ * complete (a handler may set or clear islands again: never in the
+ * middle of island_push or a loop over the stack). */
+#define LIVE_DUE_MAX 64
 
 static struct {
     struct live lives[LIVE_MAX];
     uint64_t    applied;                /* updates drawn (the rate limit's check) */
     void      (*hook)(const struct wm_ev_island *e);    /* the scene's      */
+    struct { notify_live_fn owner; uint64_t id; uint32_t what, button; } due[LIVE_DUE_MAX];
+    int         due_count;
+    bool        flushing;
+    uint64_t    swept_at;               /* the per-app switches looked at   */
 } lv;
 
 uint64_t notify_live_applied(void)
@@ -1195,25 +1347,60 @@ static struct live *live_find(struct client *c, notify_live_fn owner, uint64_t i
     return NULL;
 }
 
-/* Tell the owner. A program: WM_EV_ISLAND on its event port (never
- * waited on: a full port loses it, as any event). Ours: the handler -
- * called last by every caller, after the live island's state is settled,
- * since a handler may set or clear islands again. */
-static void live_tell(struct client *c, notify_live_fn owner, uint64_t id, uint32_t what,
-                      uint32_t button, int32_t error, uint32_t rule)
+/* A program's island `id` of `generation` ended: a SET still carrying
+ * that generation was sent before the program heard, and is dropped. */
+static void live_ended(struct client *c, uint64_t id, uint32_t generation)
+{
+    if (id >= WM_ISLANDS_PER_PROGRAM)
+        return;
+    c->islands_ended |= (uint8_t)(1u << id);
+    c->islands_ended_gen[id] = generation;
+}
+
+/* Tell the owner. A program: WM_EV_ISLAND on its event port at once
+ * (never waited on: a full port loses it, as any event), with the
+ * island's generation. Ours: the handler, queued for live_flush. */
+static void live_tell(struct client *c, notify_live_fn owner, uint64_t id, uint32_t generation,
+                      uint32_t what, uint32_t button, int32_t error, uint32_t rule)
 {
     if (c != NULL) {
+        if ((what == WM_ISLAND_EV_CLOSED || what == WM_ISLAND_EV_ENDED) && generation != 0)
+            live_ended(c, id, generation);
         struct wm_ev_island e = {
             .header = { WM_EV_ISLAND, 0 },
             .id = (uint32_t)id, .what = what, .button = button, .error = error, .rule = rule,
+            .generation = generation,
         };
         if (lv.hook != NULL)
             lv.hook(&e);
         else
             client_send(c, &e, sizeof e, -1);
     } else if (owner != NULL) {
-        owner(id, what, button);
+        if (lv.due_count == LIVE_DUE_MAX) {
+            /* (never with the desktop's few owners: an assertion that
+             * speaks rather than calling a handler mid-change) */
+            program_log(LOG_PROBLEM, "desktop: an island's answer to its owner lost (queue full)");
+            return;
+        }
+        lv.due[lv.due_count].owner = owner;
+        lv.due[lv.due_count].id = id;
+        lv.due[lv.due_count].what = what;
+        lv.due[lv.due_count].button = button;
+        lv.due_count++;
     }
+}
+
+/* Our owners' queued calls, in order (one may queue more: those too).
+ * Every way in from outside ends with it. */
+static void live_flush(void)
+{
+    if (lv.flushing)
+        return;                         /* (a handler's own call: the loop goes on) */
+    lv.flushing = true;
+    for (int k = 0; k < lv.due_count; k++)
+        lv.due[k].owner(lv.due[k].id, lv.due[k].what, lv.due[k].button);
+    lv.due_count = 0;
+    lv.flushing = false;
 }
 
 static void live_free(struct live *l)
@@ -1230,20 +1417,27 @@ static void live_island_gone(uint32_t seq, enum gone_why why)
     struct client *c = l->client;
     notify_live_fn owner = l->owner;
     uint64_t id = l->id;
+    uint32_t gen = l->generation;
     bool ongoing = (l->n.flags & WM_ISLAND_ONGOING) != 0;
     bool by_hand = why == GONE_X || why == GONE_OPENED;
     /* X on an ongoing PROGRESS island only hides it (the copy goes on);
      * X on anything else, and every other end of a non-ongoing one, ends
      * it. An ongoing one taken away by the rest (pop-ups off, let go) is
-     * hidden. */
+     * hidden, and comes back when it may (lives_return). */
     if (ongoing && why != GONE_BUTTON && (!by_hand || l->n.kind == WM_ISLAND_PROGRESS)) {
         l->hidden = true;
+        l->by_person = by_hand;
         l->pending = false;
-        live_tell(c, owner, id, WM_ISLAND_EV_HIDDEN, 0, 0, 0);
+        live_tell(c, owner, id, gen, WM_ISLAND_EV_HIDDEN, 0, 0, 0);
         return;
     }
     live_free(l);
-    live_tell(c, owner, id, by_hand ? WM_ISLAND_EV_CLOSED : WM_ISLAND_EV_ENDED, 0, 0, 0);
+    /* Closed by the person's X: that program's next new islands go to the
+     * bell only for a while - an island closed can't come straight back
+     * as a new one (protocol.h LIMITS ON A PROGRAM). */
+    if (why == GONE_X && c != NULL)
+        c->islands_quiet_until = desktop.now + WM_ISLAND_QUIET_MS;
+    live_tell(c, owner, id, gen, by_hand ? WM_ISLAND_EV_CLOSED : WM_ISLAND_EV_ENDED, 0, 0, 0);
 }
 
 /* The person pressed button `button` of the live island `seq` (only from
@@ -1258,6 +1452,7 @@ static void live_button(uint32_t seq, uint32_t button)
     struct client *c = l->client;
     notify_live_fn owner = l->owner;
     uint64_t id = l->id;
+    uint32_t gen = l->generation;
     bool goes = l->n.kind != WM_ISLAND_PROGRESS;
     if (goes) {
         int k = island_find(seq);
@@ -1266,9 +1461,9 @@ static void live_button(uint32_t seq, uint32_t button)
         live_free(l);
         islands_changed();
     }
-    live_tell(c, owner, id, WM_ISLAND_EV_BUTTON, button, 0, 0);
+    live_tell(c, owner, id, gen, WM_ISLAND_EV_BUTTON, button, 0, 0);
     if (goes)
-        live_tell(c, owner, id, WM_ISLAND_EV_ENDED, 0, 0, 0);
+        live_tell(c, owner, id, gen, WM_ISLAND_EV_ENDED, 0, 0, 0);
 }
 
 /* The bell's entry of `seq`, changed in place to `n` (if it is still in
@@ -1284,7 +1479,12 @@ static void bell_update(const struct note *n)
         }
 }
 
-/* Draw the newest state: into its island, repainted. */
+static uint64_t popup_ms(const struct note *n);
+
+/* Draw the newest state: into its island, repainted. A change of
+ * ONGOING or URGENT is drawn here too (never before the redraw limit
+ * allows): its time starts again (the person's pop-up time from now, or
+ * until it is over) and its place in the stack follows its new rank. */
 static void live_apply(struct live *l)
 {
     l->pending = false;
@@ -1295,13 +1495,23 @@ static void live_apply(struct live *l)
         return;
     struct island *i = &is.q[k];
     damage(gfx_rect_inset(shown_rect(i), -14));
+    uint8_t changed = (uint8_t)((i->n.flags ^ l->n.flags) & (WM_ISLAND_ONGOING | WM_ISLAND_URGENT));
     i->n = l->n;
     if (i->button_hover >= 0 && l->n.buttons[i->button_hover][0] == '\0')
         i->button_hover = -1;           /* that button is gone */
     if (i->button_down >= 0 && l->n.buttons[i->button_down][0] == '\0')
         i->button_down = -1;
+    if (changed) {
+        i->deadline = 0;
+        uint64_t ms = popup_ms(&l->n);
+        i->left = ms == 0 ? ISLAND_FOREVER : ms;
+        if (changed & WM_ISLAND_URGENT)
+            island_rank_again(k);
+    }
     islands_changed();                  /* its width may have grown */
-    damage(gfx_rect_inset(shown_rect(i), -14));
+    k = island_find(l->n.seq);
+    if (k >= 0)
+        damage(gfx_rect_inset(shown_rect(&is.q[k]), -14));
 }
 
 /* Pop-ups now? And for how long (0: until closed). */
@@ -1341,12 +1551,13 @@ static void note_from_set(struct note *n, const struct wm_island_set *m)
 }
 
 /* Make or change a live island (m checked already). New ones need the
- * sender's name, agent mark and what a double-click opens. 0, or -ENOSPC
- * (*rule WM_ISLAND_RULE_LIMIT). */
+ * sender's name, agent mark and what a double-click opens; `quiet`: the
+ * sender is in its bell-only time (after an X), so a new one doesn't pop
+ * up. 0, or -ENOSPC (*rule WM_ISLAND_RULE_LIMIT). */
 static int live_set(struct client *c, notify_live_fn owner, uint64_t id,
                     const struct wm_island_set *m, const char *subject, int64_t pid, bool agent,
                     const char *agent_name, enum notify_open open, const char *command,
-                    uint32_t *rule)
+                    bool quiet, uint32_t *rule)
 {
     *rule = WM_ISLAND_RULE_NONE;
     struct live *l = live_find(c, owner, id);
@@ -1375,15 +1586,18 @@ static int live_set(struct client *c, notify_live_fn owner, uint64_t id,
         l->client = c;
         l->owner = owner;
         l->id = id;
+        l->generation = m->generation;
         l->n = *note_insert(&n);        /* the bell's entry: its seq and time */
         l->drawn_at = desktop.now;
-        if (popup_allowed()) {
+        if (popup_allowed() && !quiet) {
             island_push(&l->n, popup_ms(&l->n));
         } else if (l->n.flags & WM_ISLAND_ONGOING) {
-            l->hidden = true;           /* the bell's list; its end may pop up */
+            l->hidden = true;           /* the bell's list; back when it may */
+            l->by_person = quiet;       /* (after an X: only by its row) */
         } else {
+            uint32_t gen = l->generation;
             live_free(l);               /* the bell only: over at once */
-            live_tell(c, owner, id, WM_ISLAND_EV_ENDED, 0, 0, 0);
+            live_tell(c, owner, id, gen, WM_ISLAND_EV_ENDED, 0, 0, 0);
         }
         return 0;
     }
@@ -1392,34 +1606,27 @@ static int live_set(struct client *c, notify_live_fn owner, uint64_t id,
     bell_update(&l->n);
     bool was_ongoing = (was.flags & WM_ISLAND_ONGOING) != 0;
     bool ongoing = (l->n.flags & WM_ISLAND_ONGOING) != 0;
-    bool urgency = ((was.flags ^ l->n.flags) & WM_ISLAND_URGENT) != 0;
     int k = island_find(l->n.seq);
     if (k >= 0) {
-        if (was_ongoing != ongoing || urgency) {
-            /* Its end ("Done": the person's pop-up time from now), or it
-             * became ongoing or urgent (until it is over / closed): at
-             * once, not after the redraw wait. */
-            struct island *i = &is.q[k];
-            i->deadline = 0;
-            uint64_t ms = popup_ms(&l->n);
-            i->left = ms == 0 ? ISLAND_FOREVER : ms;
+        /* every change waits for the redraw limit, its end and a change
+         * of urgency too (live_apply restarts its time and ranks it) */
+        if (desktop.now - l->drawn_at >= ISLAND_REDRAW_MS)
             live_apply(l);
-        } else if (desktop.now - l->drawn_at >= ISLAND_REDRAW_MS) {
-            live_apply(l);
-        } else {
+        else
             l->pending = true;          /* notify_tick draws the newest */
-        }
         return 0;
     }
     if (was_ongoing && !ongoing) {
         /* Its end, while hidden or never shown: pops up, if pop-ups may */
         l->hidden = false;
+        l->by_person = false;
         l->pending = false;
         if (popup_allowed()) {
             island_push(&l->n, popup_ms(&l->n));
         } else {
+            uint32_t gen = l->generation;
             live_free(l);
-            live_tell(c, owner, id, WM_ISLAND_EV_ENDED, 0, 0, 0);
+            live_tell(c, owner, id, gen, WM_ISLAND_EV_ENDED, 0, 0, 0);
         }
     }
     return 0;
@@ -1438,8 +1645,72 @@ static void live_clear(struct live *l)
     }
 }
 
-/* Updates waiting for their redraw whose time has come; the time until
- * the next one (UINT64_MAX: none). */
+/* A hidden ongoing island that went by the rules, not by the person
+ * (pop-ups off or Do Not Disturb when it came or later, pushed out of a
+ * full stack) comes back as soon as pop-ups may show and there is room:
+ * a reminder must not be lost in the bell's list for the session. */
+static void lives_return(void)
+{
+    if (!popup_allowed())
+        return;
+    for (int k = 0; k < LIVE_MAX && is.count < ISLANDS_MAX; k++) {
+        struct live *l = &lv.lives[k];
+        if (!l->used || !l->hidden || l->by_person || island_find(l->n.seq) >= 0)
+            continue;
+        l->hidden = false;
+        island_push(&l->n, popup_ms(&l->n));
+    }
+}
+
+/* The person clicked a live island's row in the bell's list: a hidden
+ * one comes back (its buttons are only on its island). */
+static void live_row_clicked(uint32_t seq)
+{
+    struct live *l = live_by_seq(seq);
+    if (l == NULL || !l->hidden || island_find(seq) >= 0)
+        return;
+    l->hidden = false;
+    l->by_person = false;
+    island_push(&l->n, popup_ms(&l->n));
+}
+
+/* An app the person switched off loses its live islands (within a
+ * couple of seconds of the switch: looked at every LIVE_SWEEP_MS). */
+#define LIVE_SWEEP_MS 2000
+static void lives_switch_sweep(void)
+{
+    bool any = false;
+    for (int k = 0; k < LIVE_MAX && !any; k++)
+        any = lv.lives[k].used && lv.lives[k].client != NULL;
+    if (!any)
+        return;
+    per_app_open();
+    if (pa.switches != NULL)
+        (void)settings_refresh(pa.switches);
+    bool gone = false;
+    for (int k = 0; k < LIVE_MAX; k++) {
+        struct live *l = &lv.lives[k];
+        if (!l->used || l->client == NULL || notify_app_allowed(pa.switches, l->n.subject))
+            continue;
+        struct client *c = l->client;
+        uint64_t id = l->id;
+        uint32_t gen = l->generation;
+        int q = island_find(l->n.seq);
+        if (q >= 0)
+            island_remove(q);
+        live_free(l);
+        gone = true;
+        if (gen != 0)
+            live_ended(c, id, gen);
+        live_tell(c, NULL, id, gen, WM_ISLAND_EV_REFUSED, 0, -EPERM, WM_ISLAND_RULE_SWITCHED_OFF);
+    }
+    if (gone)
+        islands_changed();
+}
+
+/* Updates waiting for their redraw whose time has come, hidden ones that
+ * may come back, the switches; the time until the next look (UINT64_MAX:
+ * none). */
 static uint64_t lives_tick(void)
 {
     uint64_t next = UINT64_MAX;
@@ -1453,6 +1724,21 @@ static uint64_t lives_tick(void)
         else if (due - desktop.now < next)
             next = due - desktop.now;
     }
+    lives_return();
+    bool programs = false, waiting = false;
+    for (int k = 0; k < LIVE_MAX; k++) {
+        const struct live *l = &lv.lives[k];
+        programs |= l->used && l->client != NULL;
+        waiting |= l->used && l->hidden && !l->by_person;
+    }
+    if (programs && desktop.now - lv.swept_at >= LIVE_SWEEP_MS) {
+        lv.swept_at = desktop.now;
+        lives_switch_sweep();
+    }
+    if (programs && next > LIVE_SWEEP_MS)
+        next = LIVE_SWEEP_MS;
+    if (waiting && next > 1000)
+        next = 1000;                    /* Do Not Disturb may end: look again */
     return next;
 }
 
@@ -1467,6 +1753,56 @@ static void describe_hidden(char *out, size_t size, size_t *at)
     }
 }
 
+/* Copy `text` into a field of `size` bytes as clean UTF-8: a byte that
+ * isn't part of a whole, valid letter becomes '?' (a letter cut short at
+ * the very end is dropped), a control (C0, DEL, C1) a space, and the
+ * copy is cut on a whole letter. What a file's name
+ * or an event's title holds is not ours to trust, and an island refused
+ * for it would be no island at all. */
+static void copy_text(char *out, size_t size, const char *text)
+{
+    size_t o = 0;
+    const unsigned char *p = (const unsigned char *)(text != NULL ? text : "");
+    while (*p != '\0') {
+        unsigned char c = *p;
+        size_t n = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3
+                 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        uint32_t code = n == 1 ? c : n == 2 ? c & 0x1Fu : n == 3 ? c & 0x0Fu : c & 0x07u;
+        bool ok = n > 0, cut = false;
+        for (size_t k = 1; ok && k < n; k++) {
+            if ((p[k] & 0xC0) != 0x80) {
+                ok = false;
+                cut = p[k] == '\0';    /* a letter cut off at the end */
+            } else {
+                code = code << 6 | (p[k] & 0x3Fu);
+            }
+        }
+        if (cut)
+            break;                      /* (someone's cut text: dropped) */
+        if (ok && ((n == 3 && code < 0x800) || (n == 4 && code < 0x10000) || code > 0x10FFFF ||
+                   (code >= 0xD800 && code <= 0xDFFF)))
+            ok = false;
+        char repl = 0;
+        if (!ok) {
+            repl = '?';
+            n = 1;
+        } else if (code < 0x20 || code == 0x7F || (code >= 0x80 && code <= 0x9F)) {
+            repl = ' ';
+        }
+        size_t put_n = repl != 0 ? 1 : n;
+        if (o + put_n >= size)
+            break;                      /* only whole letters */
+        if (repl != 0)
+            out[o++] = repl;
+        else
+            for (size_t k = 0; k < n; k++)
+                out[o++] = (char)p[k];
+        p += n;
+    }
+    if (size > 0)
+        out[o] = '\0';
+}
+
 void notify_live_fill(struct wm_island_set *m, uint8_t kind, uint8_t flags, uint16_t progress,
                       uint32_t seconds_left, const char *title, const char *body,
                       const char *icon, const char *button0, const char *button1)
@@ -1479,27 +1815,27 @@ void notify_live_fill(struct wm_island_set *m, uint8_t kind, uint8_t flags, uint
     /* zero-friendly as the library's wm_island_build: 0 seconds is none */
     m->seconds_left = kind == WM_ISLAND_PROGRESS && seconds_left != 0 ? seconds_left
                                                                       : WM_ISLAND_NO_TIME;
-    const char *texts[] = { title, body, icon, button0, button1 };
-    char *fields[] = { m->title, m->body, m->icon, m->buttons[0], m->buttons[1] };
-    size_t sizes[] = { sizeof m->title, sizeof m->body, sizeof m->icon, sizeof m->buttons[0],
-                       sizeof m->buttons[1] };
-    for (int f = 0; f < 5; f++) {
-        copy_clean(fields[f], texts[f], sizes[f]);
-        /* cut on a whole letter (a file's name can be long) */
-        size_t len = strlen(fields[f]);
-        if (len == sizes[f] - 1 && texts[f] != NULL &&
-            ((unsigned char)texts[f][len] & 0xC0) == 0x80) {
-            while (len > 0 && ((unsigned char)fields[f][len - 1] & 0xC0) == 0x80)
-                len--;
-            if (len > 0)
-                len--;
-            fields[f][len] = '\0';
-        }
-        /* DEL is a control too (copy_clean leaves it) */
-        for (char *p = fields[f]; *p != '\0'; p++)
-            if (*p == 0x7F)
-                *p = ' ';
+    copy_text(m->title, sizeof m->title, title);
+    if (m->title[0] == '\0')
+        strlcpy(m->title, "?", sizeof m->title);    /* a title is required */
+    copy_text(m->body, sizeof m->body, body);
+    copy_text(m->buttons[0], sizeof m->buttons[0], button0);
+    copy_text(m->buttons[1], sizeof m->buttons[1], button1);
+    if (m->buttons[0][0] == '\0' && m->buttons[1][0] != '\0') {
+        memcpy(m->buttons[0], m->buttons[1], sizeof m->buttons[0]);
+        memset(m->buttons[1], 0, sizeof m->buttons[1]);
     }
+    /* an icon's name: a-z 0-9 - _ or none (the information icon) */
+    size_t o = 0;
+    for (const char *p = icon != NULL ? icon : ""; *p != '\0' && o + 1 < sizeof m->icon; p++) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            o = 0;
+            break;
+        }
+        m->icon[o++] = c;
+    }
+    memset(m->icon + o, 0, sizeof m->icon - o);
 }
 
 int notify_live_set(notify_live_fn owner, uint64_t id, const struct wm_island_set *m,
@@ -1519,14 +1855,18 @@ int notify_live_set(notify_live_fn owner, uint64_t id, const struct wm_island_se
     if (open == NOTIFY_OPEN_SENDER)
         open = NOTIFY_OPEN_NONE;        /* ours have no sender */
     uint32_t rule;
-    return live_set(NULL, owner, id, &checked, "", 0, false, "", open,
-                    open == NOTIFY_OPEN_COMMAND && command != NULL ? command : "", &rule);
+    int err = live_set(NULL, owner, id, &checked, "", 0, false, "", open,
+                       open == NOTIFY_OPEN_COMMAND && command != NULL ? command : "", false,
+                       &rule);
+    live_flush();
+    return err;
 }
 
 void notify_live_clear(notify_live_fn owner, uint64_t id)
 {
     if (owner != NULL)
         live_clear(live_find(NULL, owner, id));
+    live_flush();
 }
 
 /* The name of agent `id` among those the desktop (the person) may see;
@@ -1545,7 +1885,8 @@ static const char *agent_name_of(uint32_t id, char out[AGENT_NAME_MAX])
 }
 
 /* A program's SET or CLEAR. `subject` NULL: name it here (the scene
- * gives one). Refusals come back on its port (WM_ISLAND_EV_REFUSED). */
+ * gives one). Refusals come back on its port (WM_ISLAND_EV_REFUSED, with
+ * the refused message's generation). */
 static void island_message(struct client *c, const char *subject, const char *agent_name,
                            bool agent, bool named, const void *data, size_t size)
 {
@@ -1558,22 +1899,41 @@ static void island_message(struct client *c, const char *subject, const char *ag
     }
     const struct wm_island_set *m = data;
     uint32_t id = size >= offsetof(struct wm_island_set, kind) ? m->id : 0;
+    uint32_t gen = size >= offsetof(struct wm_island_set, title) ? m->generation : 0;
     uint32_t rule = wm_island_check(m, size);
     if (rule != WM_ISLAND_RULE_NONE) {
-        live_tell(c, NULL, id < WM_ISLANDS_PER_PROGRAM ? id : 0, WM_ISLAND_EV_REFUSED, 0,
+        live_tell(c, NULL, id < WM_ISLANDS_PER_PROGRAM ? id : 0, gen, WM_ISLAND_EV_REFUSED, 0,
                   -EINVAL, rule);
         return;
     }
     char name[NOTIFY_SUBJECT_MAX];
     char agent_buf[AGENT_NAME_MAX];
-    if (live_find(c, NULL, id) == NULL) {
-        /* New: named by the kernel's checked subject, and the person's
+    bool quiet = false;
+    struct live *l = live_find(c, NULL, id);
+    if (l == NULL && gen != 0 && (c->islands_ended & (1u << id)) &&
+        c->islands_ended_gen[id] == gen)
+        return;     /* an update of an island that has ended: the end is on its way */
+    if (l == NULL) {
+        c->islands_ended &= (uint8_t)~(1u << id);
+        /* New: at most WM_ISLAND_NEW_MAX in WM_ISLAND_NEW_WINDOW_MS a
+         * program (updates are free), before anything is looked up */
+        if (c->islands_window_at == 0 ||
+            desktop.now - c->islands_window_at >= WM_ISLAND_NEW_WINDOW_MS) {
+            c->islands_window_at = desktop.now != 0 ? desktop.now : 1;
+            c->islands_new = 0;
+        }
+        if (c->islands_new >= WM_ISLAND_NEW_MAX) {
+            live_tell(c, NULL, id, gen, WM_ISLAND_EV_REFUSED, 0, -EAGAIN, WM_ISLAND_RULE_RATE);
+            return;
+        }
+        c->islands_new++;
+        /* Named by the kernel's checked subject, and the person's
          * per-app switch asked (as WM_NOTIFY: notify.c "PER APP"). */
         per_app_open();
         if (!named) {
             if (notify_sender_subject(c->pid, name) < 0) {
                 pa.unnamed++;
-                live_tell(c, NULL, id, WM_ISLAND_EV_REFUSED, 0, -ESRCH,
+                live_tell(c, NULL, id, gen, WM_ISLAND_EV_REFUSED, 0, -ESRCH,
                           WM_ISLAND_RULE_UNNAMED);
                 return;
             }
@@ -1592,21 +1952,26 @@ static void island_message(struct client *c, const char *subject, const char *ag
         bool allowed = notify_app_allowed(pa.switches, subject);
         (void)notify_record_note(&pa.rec, subject, allowed, now);
         if (!allowed) {
-            live_tell(c, NULL, id, WM_ISLAND_EV_REFUSED, 0, -EPERM,
+            live_tell(c, NULL, id, gen, WM_ISLAND_EV_REFUSED, 0, -EPERM,
                       WM_ISLAND_RULE_SWITCHED_OFF);
             return;
         }
+        quiet = c->islands_quiet_until > desktop.now;
+    } else if (l->generation != gen) {
+        l->generation = gen;            /* (the program's count moved on: follow it) */
     }
     int err = live_set(c, NULL, id, m, subject != NULL ? subject : "", c->pid, agent,
-                       agent_name != NULL ? agent_name : "", NOTIFY_OPEN_SENDER, "", &rule);
+                       agent_name != NULL ? agent_name : "", NOTIFY_OPEN_SENDER, "", quiet,
+                       &rule);
     if (err < 0)
-        live_tell(c, NULL, id, WM_ISLAND_EV_REFUSED, 0, err, rule);
+        live_tell(c, NULL, id, gen, WM_ISLAND_EV_REFUSED, 0, err, rule);
 }
 
 void notify_island_message(struct client *c, const void *data, size_t size)
 {
     if (c != NULL && size >= sizeof(struct wm_header))
         island_message(c, NULL, NULL, false, false, data, size);
+    live_flush();
 }
 
 void notify_scene_island(struct client *c, const char *subject, const char *agent_name,
@@ -1614,6 +1979,7 @@ void notify_scene_island(struct client *c, const char *subject, const char *agen
 {
     if (c != NULL && size >= sizeof(struct wm_header))
         island_message(c, subject, agent_name, agent_name != NULL, true, data, size);
+    live_flush();
 }
 
 /* A program closed its connection or died: its islands go at once (no
@@ -1754,7 +2120,7 @@ const struct notify_record *notify_record_now(uint64_t *unnamed)
     return &pa.rec;
 }
 
-uint64_t notify_tick(void)
+static uint64_t tick_do(void)
 {
     uint64_t next = UINT64_MAX;
     if (pa.rec.dirty) {
@@ -1849,6 +2215,7 @@ static void notify_note(const char *title, const char *body, const char *icon,
     struct note *n = note_insert(&t);
     if (popup_allowed())
         island_push(n, popup_ms(n));
+    live_flush();                       /* (one it pushed out: its owner hears) */
 }
 
 void notify(const char *title, const char *body, const char *icon)
@@ -1949,7 +2316,7 @@ static void center_draw(struct gfx_surface *s)
     }
 }
 
-static bool center_pointer(const struct input_event *e)
+static bool center_pointer_do(const struct input_event *e)
 {
     int hover = -1;
     for (int i = 0; i < nt.count && i < rows_fit(); i++)
@@ -1977,9 +2344,17 @@ static bool center_pointer(const struct input_event *e)
         popup_close();
     } else if (up && hover >= 0) {
         /* A click on one forgets it, and its island if it is waiting -
-         * but not a live one still going (its row is its state). */
+         * but not a live one still going (its row is its state): a hidden
+         * one's island comes back instead, buttons and X with it (a
+         * reminder hidden while Do Not Disturb was on can be snoozed or
+         * dismissed from there). */
         const struct live *l = live_by_seq(nt.history[hover].seq);
-        if (l == NULL || !(l->n.flags & WM_ISLAND_ONGOING)) {
+        if (l != NULL && (l->n.flags & WM_ISLAND_ONGOING)) {
+            if (l->hidden) {
+                live_row_clicked(l->n.seq);
+                popup_close();
+            }
+        } else {
             island_gone(island_find(nt.history[hover].seq), GONE_BELL);
             memmove(&nt.history[hover], &nt.history[hover + 1],
                     (size_t)(nt.count - hover - 1) * sizeof nt.history[0]);
@@ -1990,6 +2365,14 @@ static bool center_pointer(const struct input_event *e)
         }
     }
     return true;
+}
+
+/* (the popup's pointer: owners hear after the list's change, live_flush) */
+static bool center_pointer(const struct input_event *e)
+{
+    bool taken = center_pointer_do(e);
+    live_flush();
+    return taken;
 }
 
 static bool center_key(const struct input_event *e)
@@ -2004,7 +2387,7 @@ static void center_closed(void)
     damage(bar_rect());
 }
 
-void notify_center_toggle(struct gfx_rect anchor)
+static void center_toggle_do(struct gfx_rect anchor)
 {
     if (popup.kind == POPUP_NOTIFY) {
         popup_close();
@@ -2072,13 +2455,52 @@ struct gfx_rect notify_scene_island_rect(const char *title, int button)
     return gfx_rect_make(0, 0, 0, 0);
 }
 
+struct gfx_rect notify_scene_row_rect(int row)
+{
+    if (popup.kind != POPUP_NOTIFY || row < 0 || row >= nt.count || row >= rows_fit())
+        return gfx_rect_make(0, 0, 0, 0);
+    return row_rect(row);
+}
+
 void notify_scene_reset(void)
 {
     nt.count = 0;
     nt.unseen = 0;
     is.count = 0;
     memset(lv.lives, 0, sizeof lv.lives);   /* (the scene's made-up owners) */
+    lv.due_count = 0;
+    lv.swept_at = 0;
     is.click_seq = 0;
     islands_settings();
     islands_changed();
+}
+
+/* ------------------------------------------------------ the ways in -- */
+/* Each ends with live_flush: our own owners (Transfers, Calendar) hear of
+ * their islands only after the change is complete (live_tell). */
+
+bool notify_pointer(const struct input_event *e)
+{
+    bool taken = pointer_do(e);
+    live_flush();
+    return taken;
+}
+
+uint64_t notify_tick(void)
+{
+    uint64_t next = tick_do();
+    live_flush();
+    return next;
+}
+
+void notify_settings_changed(void)
+{
+    settings_changed_do();
+    live_flush();
+}
+
+void notify_center_toggle(struct gfx_rect anchor)
+{
+    center_toggle_do(anchor);
+    live_flush();
 }

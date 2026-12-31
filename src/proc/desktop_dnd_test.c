@@ -635,7 +635,8 @@ KTEST(desktop_keeps_a_programs_live_island_and_sends_its_button_back)
                    text_appears(ISLAND_PRESSED, "ok", 1000);
 
     /* the busy progress island, then the program killed: it goes too */
-    bool second = pressed && wait_file(ISLAND_SECOND, 20000);
+    bool second = pressed && wait_file(ISLAND_SECOND, 40000) &&  /* (its 10 s rate window) */
+                  text_appears(ISLAND_SECOND, "second", 1000);   /* not "failed" */
     int32_t band3 = second ? island_band(base, now, again, &top2) : 0;
     if (program != NULL)
         process_kill(program);

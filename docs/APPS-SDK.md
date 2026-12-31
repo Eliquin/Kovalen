@@ -309,7 +309,13 @@ Additions keep version 1 (old apps never send or expect them):
   are the desktop's own checks, for a program that builds the message
   itself. The rules, what X does per kind, and urgency are in
   wm/protocol.h "LIVE ISLANDS" and docs/NOTIFICATIONS.md section 9;
-  `notify --live` does it from a script. Lua and C# apps have no binding
+  `notify --live` does it from a script. A program makes at most 4 new
+  islands in 10 s (`WM_ISLAND_NEW_MAX`, `WM_ISLAND_NEW_WINDOW_MS`;
+  `WM_ISLAND_RULE_RATE`), its new islands go to the bell only for 30 s
+  after the person closes one with X (`WM_ISLAND_QUIET_MS`), and the
+  island is drawn with the program's name after the title. `generation`
+  in the SET and the event (the library fills and filters it) tells an
+  island's lives apart. Lua and C# apps have no binding
   for notifications yet (K1323). These additions are not in a lock yet:
   they go into the next one (`tools/app_interface.py freeze-additions`).
 

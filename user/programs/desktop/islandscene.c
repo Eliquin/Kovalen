@@ -169,7 +169,7 @@ static int pictures(struct gfx_surface *screen)
 {
     int failures = 0;
     static const struct { uint64_t dark, light, contrast; } main_shot = {
-        0x061c3495730d61b9ull, 0x60eb5e05593c4e3eull, 0x38479110416ec690ull,
+        0x35e6af471b882657ull, 0x2a7332edb6f39d8bull, 0x9fd8633d31e82efbull,
     };
     for (int theme = 0; theme <= 2; theme++) {
         desktop.choices.dark = theme != 1;
@@ -293,7 +293,7 @@ static int pictures(struct gfx_surface *screen)
     ICHECK(x_x > 0, "no island at the top");
     pointer(x_x, y0 + 30, 0, 0);
     pass(16);
-    failures += shot(screen, "shell-islands-x-hover", 0x89ef3009f964b7f6ull);
+    failures += shot(screen, "shell-islands-x-hover", 0xea70b708740084e2ull);
     pointer(-100, -100, 0, 0);
     return failures;
 }
@@ -523,6 +523,15 @@ static void press(struct gfx_rect r)
     pointer(-100, -100, 0, 0);
 }
 
+/* A program's limits on new islands start again (the rate's window, the
+ * bell-only time after an X): each part of the scene stands alone. */
+static void fresh(struct client *c)
+{
+    c->islands_window_at = 0;
+    c->islands_new = 0;
+    c->islands_quiet_until = 0;
+}
+
 static bool same_rect(struct gfx_rect a, struct gfx_rect b)
 {
     return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.w > 0;
@@ -576,7 +585,7 @@ static int live_pictures(struct gfx_surface *screen)
 {
     int failures = 0;
     static const struct { uint64_t dark, light, contrast; } three = {
-        0xa461c84e02d258bbull, 0x66d174680aefd7e7ull, 0x76cbdc25707c03d9ull,
+        0x26eb04ebc106a9cdull, 0xc300d5ac36fe5352ull, 0x39c145f53feaff8dull,
     };
     for (int theme = 0; theme <= 2; theme++) {
         desktop.choices.dark = theme != 1;
@@ -606,7 +615,7 @@ static int live_pictures(struct gfx_surface *screen)
     ICHECK(same_rect(before, after), "the copy's island moved: %d,%d %dx%d -> %d,%d %dx%d",
            before.x, before.y, before.w, before.h, after.x, after.y, after.w, after.h);
     ICHECK(strstr(describe(), "progress=800/1000") != NULL, "not changed in place: %s", said);
-    failures += shot(screen, "shell-islands-live-updated", 0xf23f089fa1769c1aull);
+    failures += shot(screen, "shell-islands-live-updated", 0xb8354182b1ccbe08ull);
 
     /* an agent's program: labelled with its agent */
     notify_scene_reset();
@@ -617,11 +626,324 @@ static int live_pictures(struct gfx_surface *screen)
     notify_scene_island(&helper, "bin:helper", "Research", &m, sizeof m);
     pass(1000);
     ICHECK(strstr(slot_line(1), "agent=\"Research\"") != NULL, "no agent named: %s", said);
-    failures += shot(screen, "shell-islands-live-agent", 0x925465764ce4b492ull);
+    failures += shot(screen, "shell-islands-live-agent", 0xe4783763545364b7ull);
     notify_client_gone(&helper);
     calendar_scene_end();
     transfers_scene(0, false);
     notify_scene_reset();
+    return failures;
+}
+
+/* An owner of the desktop's own (as Transfers and Calendar are) that sets
+ * a new island from inside its handler: told only after the change that
+ * ended the first is complete (K1310 L7). */
+static int again_heard;
+
+static void again_owner(uint64_t id, uint32_t what, uint32_t button)
+{
+    (void)button;
+    if (id != 1 || what != WM_ISLAND_EV_ENDED || again_heard++ != 0)
+        return;
+    struct wm_island_set m;
+    notify_live_fill(&m, WM_ISLAND_MESSAGE, 0, 0, 0, "Again", "set from its handler", "info",
+                     NULL, NULL);
+    (void)notify_live_set(again_owner, 100, &m, NOTIFY_OPEN_NONE, NULL);
+}
+
+/* The limits on programs (K1310 M1, M2, L4-L7, L10, L11). */
+static int live_limits(struct gfx_surface *screen, struct settings *switches)
+{
+    int failures = 0;
+    struct client r = { .used = true, .pid = 321, .program = "bin:rate" };
+    struct client u = { .used = true, .pid = 322, .program = "bin:urgent" };
+    struct client v = { .used = true, .pid = 323, .program = "bin:plain" };
+
+    /* M2: at most 4 new islands in 10 s a program; updates are free */
+    notify_scene_reset();
+    heard_count = 0;
+    for (uint32_t id = 0; id < WM_ISLANDS_PER_PROGRAM; id++)
+        live_send(&r, id, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 10, 0, "Rated", "", NULL, NULL);
+    live_send(&r, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 20, 0, "Rated", "", NULL, NULL);
+    ICHECK(heard_count == 0, "4 new and an update refused: %d heard", heard_count);
+    struct wm_island_clear cl = { .header = { WM_ISLAND_CLEAR, 0 }, .id = 3 };
+    notify_scene_island(&r, r.program, NULL, &cl, sizeof cl);
+    live_send(&r, 3, WM_ISLAND_MESSAGE, 0, 0, 0, "Fifth", "", NULL, NULL);
+    ICHECK(heard_count == 1 && heard[0].what == WM_ISLAND_EV_REFUSED &&
+           heard[0].rule == WM_ISLAND_RULE_RATE && heard[0].error == -EAGAIN,
+           "a fifth new one in 10 s not refused: %d heard", heard_count);
+    ICHECK(strstr(describe(), "Fifth") == NULL, "the refused one shown: %s", said);
+    pass(WM_ISLAND_NEW_WINDOW_MS);
+    heard_count = 0;
+    live_send(&r, 3, WM_ISLAND_MESSAGE, 0, 0, 0, "Fifth", "", NULL, NULL);
+    ICHECK(heard_count == 0 && strstr(describe(), "Fifth") != NULL,
+           "not allowed again after 10 s: %s", said);
+    notify_client_gone(&r);
+
+    /* M2: closed with X, a program's new islands go to the bell only for
+     * 30 s (an ongoing one hidden, the rest ended at once) */
+    notify_scene_reset();
+    fresh(&r);
+    live_send(&r, 0, WM_ISLAND_MESSAGE, WM_ISLAND_URGENT, 0, 0, "Pester", "", NULL, NULL);
+    pass(1000);
+    struct gfx_rect px = notify_scene_island_rect("Pester", -1);
+    heard_count = 0;
+    click(px.x + px.w - 28, px.y + px.h / 2);
+    pointer(-100, -100, 0, 0);
+    pass(10);
+    ICHECK(heard_one(0, WM_ISLAND_EV_CLOSED, -1, -1), "X: %s", said);
+    int bell = notify_bell_count();
+    heard_count = 0;
+    live_send(&r, 0, WM_ISLAND_MESSAGE, WM_ISLAND_URGENT, 0, 0, "Pester", "again", NULL, NULL);
+    live_send(&r, 1, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 10, 0, "Sneak", "", NULL, NULL);
+    pass(10);
+    ICHECK(lines_with("island") == 0 && heard_one(0, WM_ISLAND_EV_ENDED, -1, -1) &&
+           lines_with("hidden") == 1 && notify_bell_count() == bell + 2,
+           "back straight after X: %s", said);
+    pass(WM_ISLAND_QUIET_MS / 2);
+    lines_with("island");
+    ICHECK(lines_with("hidden") == 1, "the person's hidden one came back by itself: %s", said);
+    pass(WM_ISLAND_QUIET_MS / 2 + 10);
+    live_send(&r, 2, WM_ISLAND_MESSAGE, 0, 0, 0, "Later", "", NULL, NULL);
+    pass(10);
+    ICHECK(strstr(slot_line(1), "title=\"Later\"") != NULL, "not shown after 30 s: %s", said);
+    notify_client_gone(&r);
+
+    /* M2: one urgent island a program ahead, never before the desktop's
+     * own (a reminder); a program's second urgent one queues as usual */
+    notify_scene_reset();
+    fresh(&r);
+    struct cal_event e;
+    cal_event_init(&e, (struct cal_date){ 2026, 12, 31 });
+    e.id = 91;
+    e.start = 9 * 60;
+    e.end = 10 * 60;
+    e.remind = 10;
+    strlcpy(e.title, "Own reminder", sizeof e.title);
+    int64_t day = cal_day_number(e.date), at = cal_start_time(&e, day) - 10 * 60;
+    calendar_scene_remind(&e, day, at);
+    live_send(&u, 0, WM_ISLAND_MESSAGE, WM_ISLAND_URGENT, 0, 0, "Urgent one", "", NULL, NULL);
+    live_send(&u, 1, WM_ISLAND_MESSAGE, WM_ISLAND_URGENT, 0, 0, "Urgent two", "", NULL, NULL);
+    live_send(&v, 0, WM_ISLAND_MESSAGE, 0, 0, 0, "Plain", "", NULL, NULL);
+    pass(10);
+    calendar_scene_remind(&e, day, at);     /* (shown again: in place) */
+    pass(10);
+    ICHECK(strstr(slot_line(1), "title=\"Own reminder\"") != NULL &&
+           strstr(slot_line(2), "title=\"Urgent one\"") != NULL &&
+           strstr(slot_line(3), "title=\"Plain\"") != NULL &&
+           strstr(said, "waiting kind=message live=yes sender=\"bin:urgent\" title=\"Urgent two\"") != NULL,
+           "the order: %s", said);
+    notify_client_gone(&u);
+    notify_client_gone(&v);
+    calendar_scene_end();
+
+    /* L6: becoming urgent waits for the redraw limit, then moves it */
+    notify_scene_reset();
+    fresh(&u);
+    fresh(&v);
+    live_send(&u, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 100, 0, "Turns", "", NULL, NULL);
+    live_send(&v, 0, WM_ISLAND_MESSAGE, 0, 0, 0, "Newer", "", NULL, NULL);
+    pass(10);
+    uint64_t applied = notify_live_applied();
+    ICHECK(strstr(slot_line(2), "title=\"Turns\"") != NULL, "the start: %s", said);
+    live_send(&u, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING | WM_ISLAND_URGENT, 110, 0, "Turns",
+              "", NULL, NULL);
+    live_send(&u, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 120, 0, "Turns", "", NULL, NULL);
+    live_send(&u, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING | WM_ISLAND_URGENT, 130, 0, "Turns",
+              "", NULL, NULL);
+    ICHECK(notify_live_applied() == applied && strstr(slot_line(2), "title=\"Turns\"") != NULL,
+           "a change of urgency drawn at once: %s", said);
+    pass(300);
+    ICHECK(notify_live_applied() == applied + 1 &&
+           strstr(slot_line(1), "title=\"Turns\"") != NULL &&
+           strstr(slot_line(1), "urgent=yes") != NULL, "not moved ahead: %s", said);
+    notify_client_gone(&u);
+    notify_client_gone(&v);
+
+    /* M1: a reminder hidden by "pop-ups off" comes back with them, by
+     * the main loop's look too (no settings call), and its bell row
+     * brings it back when pop-ups are on but it was hidden by the X of a
+     * full stack's turn; Dismiss ends it */
+    notify_scene_reset();
+    settings_set_bool(desktop.settings, "notifications", "popups", false);
+    notify_settings_changed();
+    calendar_scene_remind(&e, day, at);
+    pass(10);
+    ICHECK(lines_with("island") == 0 && lines_with("hidden") == 1, "pop-ups off: %s", said);
+    settings_remove(desktop.settings, "notifications", "popups");
+    notify_settings_changed();
+    ICHECK(strstr(slot_line(1), "title=\"Own reminder\"") != NULL, "not back with pop-ups: %s",
+           said);
+    calendar_scene_end();
+    notify_scene_reset();
+    settings_set_bool(desktop.settings, "notifications", "do_not_disturb", true);
+    notify_settings_changed();
+    calendar_scene_remind(&e, day, at);
+    pass(10);
+    ICHECK(lines_with("hidden") == 1, "DND: %s", said);
+    settings_remove(desktop.settings, "notifications", "do_not_disturb");
+    pass(1100);                         /* (only the main loop's look) */
+    ICHECK(strstr(slot_line(1), "title=\"Own reminder\"") != NULL, "not back after DND: %s",
+           said);
+    calendar_scene_end();
+
+    /* M1: its bell row, while it is hidden in Do Not Disturb, brings it
+     * back with its buttons; Dismiss ends it and the row can go */
+    notify_scene_reset();
+    settings_set_bool(desktop.settings, "notifications", "do_not_disturb", true);
+    notify_settings_changed();
+    calendar_scene_remind(&e, day, at);
+    pass(10);
+    notify_center_toggle(gfx_rect_make(1100, 0, 28, 28));
+    struct gfx_rect row = notify_scene_row_rect(0);
+    ICHECK(row.w > 0 && popup.kind == POPUP_NOTIFY, "no bell row");
+    if (row.w > 0) {
+        struct input_event pe = { .type = INPUT_EVENT_POINTER, .x = row.x + row.w / 2,
+                                  .y = row.y + row.h / 2, .buttons = BUTTON_LEFT,
+                                  .changed = BUTTON_LEFT };
+        popup.pointer(&pe);
+        pe.buttons = 0;
+        popup.pointer(&pe);
+    }
+    pass(10);
+    ICHECK(strstr(slot_line(1), "title=\"Own reminder\"") != NULL && lines_with("hidden") == 0 &&
+           popup.kind != POPUP_NOTIFY, "the row didn't bring it back: %s", said);
+    press(notify_scene_island_rect("Own reminder", 1));     /* Dismiss */
+    pass(10);
+    ICHECK(lines_with("island") == 0 && lines_with("hidden") == 0, "Dismiss: %s", said);
+    settings_remove(desktop.settings, "notifications", "do_not_disturb");
+    notify_settings_changed();
+    calendar_scene_end();
+
+    /* M1: a full stack lets the oldest that is over by itself go, not an
+     * ongoing one; reminders are at most 4 islands at once */
+    notify_scene_reset();
+    fresh(&r);
+    live_send(&r, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 300, 0, "Keep going", "", NULL, NULL);
+    for (int k = 0; k < 16; k++) {
+        char t[16];
+        snprintf(t, sizeof t, "Note %d", k);
+        notify_open(t, "", "info", NOTIFY_OPEN_NONE, NULL);
+    }
+    pass(10);
+    describe();
+    ICHECK(strstr(said, "title=\"Keep going\"") != NULL && lines_with("hidden") == 0,
+           "a full stack let an ongoing one go: %s", said);
+    notify_client_gone(&r);
+    notify_scene_reset();
+    static struct cal_event many[6];
+    for (int k = 0; k < 6; k++) {
+        many[k] = e;
+        many[k].id = 100 + (uint32_t)k;
+        snprintf(many[k].title, sizeof many[k].title, "Reminder %d", k);
+        calendar_scene_remind(&many[k], day, at);
+    }
+    pass(10);
+    int reminders = 0;
+    describe();
+    for (const char *p = said; (p = strstr(p, "kind=reminder")) != NULL; p++)
+        reminders++;
+    ICHECK(reminders == 4 && strstr(said, "Reminder 5") != NULL &&
+           strstr(said, "Reminder 0") == NULL, "6 reminders: %d islands, %s", reminders, said);
+    calendar_scene_end();
+
+    /* L5: switched off while it has islands: they end within 2 s */
+    notify_scene_reset();
+    struct client later = { .used = true, .pid = 324, .program = "bin:later" };
+    live_send(&later, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 300, 0, "Switch me", "", NULL,
+              NULL);
+    pass(10);
+    char key[NOTIFY_KEY_SIZE];
+    ICHECK(notify_key("bin:later", key) == 0 && strstr(slot_line(1), "Switch me") != NULL,
+           "the start: %s", said);
+    settings_set_bool(switches, NOTIFY_SECTION_APPS, key, false);
+    ICHECK(settings_save(switches) == 0, "the switch saved");
+    heard_count = 0;
+    pass(2100);
+    ICHECK(heard_one(0, WM_ISLAND_EV_REFUSED, -1, WM_ISLAND_RULE_SWITCHED_OFF) &&
+           lines_with("island") == 0 && lines_with("hidden") == 0,
+           "a switched-off app's island stayed: %s", said);
+    settings_remove(switches, NOTIFY_SECTION_APPS, key);
+    (void)settings_save(switches);
+
+    /* L7: an owner's handler that sets a new island hears after the
+     * change: a stack full of our own islands (16) lets the oldest go for
+     * a 17th, and its handler sets "Again" - after the push is complete,
+     * never inside it (the stack would hold 17) */
+    notify_scene_reset();
+    struct wm_island_set m;
+    again_heard = 0;
+    for (uint64_t id = 1; id <= 17; id++) {
+        char t[24];
+        snprintf(t, sizeof t, "Own %llu", (unsigned long long)id);
+        notify_live_fill(&m, WM_ISLAND_MESSAGE, 0, 0, 0, t, "", "info", NULL, NULL);
+        ICHECK(notify_live_set(again_owner, id, &m, NOTIFY_OPEN_NONE, NULL) == 0, "%s", t);
+    }
+    pass(10);
+    describe();
+    ICHECK(again_heard == 1 && strstr(said, "title=\"Again\"") != NULL &&
+           strstr(said, "title=\"Own 17\"") != NULL &&
+           lines_with("island slot=") + lines_with("waiting") == 16,
+           "the handler's island: %d heard, %s", again_heard, said);
+    for (uint64_t id = 1; id <= 100; id++)
+        notify_live_clear(again_owner, id);
+
+    /* L3: events carry the island's generation; a SET still carrying
+     * the generation its id ended with (sent before the end was heard)
+     * is dropped; a new generation is a new island */
+    notify_scene_reset();
+    struct client g = { .used = true, .pid = 326, .program = "bin:gens" };
+    notify_live_fill(&m, WM_ISLAND_REMINDER, WM_ISLAND_ONGOING, 0, 0, "Gen", "", "info",
+                     "Done", NULL);
+    m.id = 1;
+    m.generation = 7;
+    heard_count = 0;
+    notify_scene_island(&g, g.program, NULL, &m, sizeof m);
+    pass(1000);
+    press(notify_scene_island_rect("Gen", 0));
+    pass(10);
+    ICHECK(heard_count == 2 && heard[0].generation == 7 && heard[1].generation == 7 &&
+           heard[1].what == WM_ISLAND_EV_ENDED, "the end's generation: %d heard", heard_count);
+    int bell_before = notify_bell_count();
+    heard_count = 0;
+    notify_scene_island(&g, g.program, NULL, &m, sizeof m);     /* crossed the end */
+    pass(10);
+    ICHECK(heard_count == 0 && lines_with("island") == 0 && notify_bell_count() == bell_before,
+           "a stale update made an island: %s", said);
+    m.generation = 8;
+    m.progress = 5;                     /* refused: the refused message's generation */
+    notify_scene_island(&g, g.program, NULL, &m, sizeof m);
+    ICHECK(heard_count == 1 && heard[0].generation == 8 && heard[0].what == WM_ISLAND_EV_REFUSED,
+           "a refusal's generation");
+    m.progress = WM_ISLAND_NO_PROGRESS;
+    notify_scene_island(&g, g.program, NULL, &m, sizeof m);
+    pass(10);
+    ICHECK(strstr(slot_line(1), "title=\"Gen\"") != NULL, "a new generation: %s", said);
+    notify_client_gone(&g);
+
+    /* L4, L10, L11: long labels cut inside their pills and the title kept;
+     * a broken name sanitised, not refused; a program's island names its
+     * sender */
+    notify_scene_reset();
+    struct client files = { .used = true, .pid = 325, .program = "bin:copier" };
+    char name[64];
+    snprintf(name, sizeof name, "Copying r\xC3\xA9sum\xC3%c.txt \xFF\xFE ok", 'X');
+    notify_live_fill(&m, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 400, 90, name,
+                     "to a stick with a long name", "info",
+                     "A button label far too long to fit", "Another very long label");
+    m.id = 0;
+    heard_count = 0;
+    notify_scene_island(&files, files.program, NULL, &m, sizeof m);
+    pass(1000);
+    ICHECK(heard_count == 0 && strstr(slot_line(1), "title=\"Copying r\xC3\xA9sum?X.txt ?? ok\"") != NULL,
+           "a broken name: %d heard, %s", heard_count, said);
+    struct gfx_rect isl = notify_scene_island_rect(m.title, -1);
+    struct gfx_rect b0 = notify_scene_island_rect(m.title, 0);
+    struct gfx_rect b1 = notify_scene_island_rect(m.title, 1);
+    ICHECK(b0.w > 0 && b0.w <= 124 && b1.w <= 124 && b0.x >= isl.x + 14 + 32 + 12 + 100 &&
+           b1.x + b1.w <= isl.x + isl.w, "long labels: island %d+%d, pills %d+%d %d+%d", isl.x,
+           isl.w, b0.x, b0.w, b1.x, b1.w);
+    failures += shot(screen, "shell-islands-live-long", 0x2318ca73e3f1f462ull);
+    notify_client_gone(&files);
     return failures;
 }
 
@@ -766,6 +1088,7 @@ static int live_behaviour(struct gfx_surface *screen, const char *folder)
 
     /* urgent: first, after the privacy island; through nothing */
     notify_scene_reset();
+    fresh(&a);
     notify_open("Plain one", "1", "info", NOTIFY_OPEN_NONE, NULL);
     notify_open("Plain two", "2", "info", NOTIFY_OPEN_NONE, NULL);
     live_send(&a, 3, WM_ISLAND_MESSAGE, WM_ISLAND_URGENT, 0, 0, "Urgent", "first", NULL, NULL);
@@ -781,6 +1104,7 @@ static int live_behaviour(struct gfx_surface *screen, const char *folder)
     micpill_scene(NULL, 0, NULL, 0);
     notify_client_gone(&a);
     notify_scene_reset();
+    fresh(&a);
     settings_set_bool(desktop.settings, "notifications", "do_not_disturb", true);
     notify_settings_changed();
     heard_count = 0;
@@ -794,8 +1118,11 @@ static int live_behaviour(struct gfx_surface *screen, const char *folder)
            said);
     settings_remove(desktop.settings, "notifications", "do_not_disturb");
     notify_settings_changed();
+    /* hidden by Do Not Disturb, not by the person: back as DND ends */
+    ICHECK(strstr(slot_line(1), "title=\"Quiet copy\"") != NULL && lines_with("hidden") == 0,
+           "not back after DND: %s", said);
     live_send(&a, 0, WM_ISLAND_PROGRESS, 0, 1000, 0, "Quiet copy", "Done", NULL, NULL);
-    pass(10);
+    pass(300);
     ICHECK(strstr(slot_line(1), "title=\"Quiet copy\"") != NULL, "its end after DND: %s", said);
     notify_client_gone(&a);
     pass(10);
@@ -803,6 +1130,7 @@ static int live_behaviour(struct gfx_surface *screen, const char *folder)
 
     /* the bell opened, and Clear all, spare an ongoing one */
     notify_scene_reset();
+    fresh(&a);
     live_send(&a, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, 500, 0, "Kept", "", NULL, NULL);
     notify_open("Not kept", "x", "info", NOTIFY_OPEN_NONE, NULL);
     pass(10);
@@ -815,6 +1143,7 @@ static int live_behaviour(struct gfx_surface *screen, const char *folder)
 
     /* the busy ring turns, and stands still with reduce motion */
     notify_scene_reset();
+    fresh(&a);
     live_send(&a, 0, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, WM_ISLAND_BUSY, 0, "Busy", "",
               NULL, NULL);
     pass(1000);
@@ -866,7 +1195,7 @@ static int live_behaviour(struct gfx_surface *screen, const char *folder)
     p.state = TX_FINISHED;
     p.bytes_done = p.bytes_total;
     transfers_scene_progress(&p);
-    pass(10);
+    pass(300);                          /* (its end, too, waits for the redraw limit) */
     ICHECK(strstr(slot_line(1), "title=\"Copied 3 files to STICK\"") != NULL &&
            strstr(slot_line(1), "progress=1000/1000") != NULL &&
            strstr(slot_line(1), "ongoing") == NULL && notify_bell_count() == 1,
@@ -921,8 +1250,32 @@ static int live_behaviour(struct gfx_surface *screen, const char *folder)
     pass(10);
     ICHECK(lines_with("island") == 0 && calendar_snoozed() == 0,
            "a deleted event's reminder came back: %s", said);
+    /* moved (a later start) or its reminder turned off while snoozed: not
+     * shown again either (K1310 L9) */
+    e.id = 77;
+    for (int change = 0; change < 3; change++) {
+        notify_scene_reset();
+        calendar_scene_remind(&e, day, at);
+        pass(10);
+        press(notify_scene_island_rect("Stand-up", 0));
+        ICHECK(calendar_snoozed() == 1, "not snoozed (%d)", change);
+        if (change == 0)
+            e.start = 11 * 60;
+        else if (change == 1)
+            e.remind = CAL_NO_REMINDER;
+        else
+            e.date.day = 30;            /* moved to another day */
+        calendar_scene_snoozes(now + 10 * 60 + 60);
+        pass(10);
+        ICHECK(lines_with("island") == 0 && calendar_snoozed() == 0,
+               "a changed event's (%d) snooze came back: %s", change, said);
+        e.start = 9 * 60;
+        e.remind = 10;
+        e.date.day = 31;
+    }
     calendar_scene_end();
 
+    failures += live_limits(screen, switches);
     notify_scene_events(NULL, NULL);
     settings_close(switches);
     notify_scene_reset();

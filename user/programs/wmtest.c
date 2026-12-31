@@ -2927,7 +2927,36 @@ static int islands_mode(void)
         .title = "Island test working",
     };
     CHECK(wm_island_set(1, &p) == 0);
-    write_file(ISLAND_SECOND, "second");
+
+    /* K1310 L3: an event about an earlier life of an id is not ours.
+     * Five new islands in the window (1 above, 2, 3, 3 again, 2 again):
+     * the fifth is refused, and that REFUSED waits unread while the
+     * window passes; then id 2 is cleared and set anew (a new
+     * generation, shown). The old REFUSED must not reach us. */
+    struct wm_island q = {
+        .kind = WM_ISLAND_PROGRESS, .flags = WM_ISLAND_ONGOING, .progress = 10,
+        .title = "Island test gens",
+    };
+    CHECK(wm_island_set(2, &q) == 0);
+    CHECK(wm_island_set(3, &q) == 0);
+    CHECK(wm_island_clear(3) == 0);
+    CHECK(wm_island_set(3, &q) == 0);
+    CHECK(wm_island_clear(2) == 0);
+    CHECK(wm_island_set(2, &q) == 0);           /* the fifth: refused (unread) */
+    sleep_ms(WM_ISLAND_NEW_WINDOW_MS + 500);
+    CHECK(wm_island_clear(2) == 0);
+    CHECK(wm_island_set(2, &q) == 0);           /* a new life: shown */
+    uint64_t until = uptime_ms() + 1500;
+    while (uptime_ms() < until) {
+        if (island_event(&ev, 100) && ev.id == 2) {
+            printf("wmtest islands: an old life's event %u (rule %u) for 2\n", ev.what,
+                   ev.rule);
+            CHECK(false);
+        }
+    }
+    CHECK(wm_island_clear(2) == 0);
+    CHECK(wm_island_clear(3) == 0);
+    write_file(ISLAND_SECOND, failures == 0 ? "second" : "failed");
     deadline = uptime_ms() + 60000;             /* the test kills us long before */
     while (uptime_ms() < deadline)
         (void)island_event(&ev, 1000);

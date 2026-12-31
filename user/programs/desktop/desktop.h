@@ -251,6 +251,16 @@ struct client {
     bool     budget_told;               /* its window budget's refusal is in
                                            the log (once per program)      */
     struct window_place places[WINDOW_PLACES];  /* K193, windows.c         */
+    /* Its live islands' limits (notify.c, protocol.h LIVE ISLANDS): new
+     * ones in the current window, and bell-only until (after an X). */
+    uint64_t islands_window_at;
+    uint32_t islands_new;
+    uint64_t islands_quiet_until;
+    /* The generation each id's last island ended with (bit i of
+     * islands_ended: id i has one): a SET still carrying it crossed the
+     * end on its way and is dropped (protocol.h GENERATIONS). */
+    uint32_t islands_ended_gen[WM_ISLANDS_PER_PROGRAM];
+    uint8_t  islands_ended;
 };
 
 /* Every connected program (main.c); unused slots have used = false. */
@@ -1188,6 +1198,9 @@ uint64_t notify_live_applied(void);
 /* The shell scene's: the island titled `title` (button < 0) or its
  * button's pill, as drawn now; empty when there is none. */
 struct gfx_rect notify_scene_island_rect(const char *title, int button);
+/* The shell scene's: row `row` (0 the newest) of the bell's open list;
+ * empty when the list is closed or the row isn't drawn. */
+struct gfx_rect notify_scene_row_rect(int row);
 /* [notifications] changed (the main loop's settings look): pop-ups on or
  * off, the position and the distance are followed at once. */
 void notify_settings_changed(void);

@@ -53,10 +53,14 @@
  * only on the island (the bell's list keeps its words). Snooze keeps the
  * occurrence (event id and day) for SNOOZE_S and shows it again then,
  * with its words as of that moment ("in 5 minutes", "now"); an event
- * deleted or moved meanwhile is not shown. Dismiss and X end it. At most
- * SNOOZE_MAX wait at once (one more replaces the soonest; it is in the
- * bell's list). Snoozes live in the desktop's memory: they end with the
- * session (PLAN.md K1321).
+ * deleted, moved (its date, start or repeat changed) or with its
+ * reminder changed or turned off meanwhile is not shown. Dismiss and X
+ * end it. At most SNOOZE_MAX wait at once (one more replaces the soonest;
+ * it is in the bell's list), and at most REMINDERS_LIVE are islands at
+ * once (one more ends the oldest; it stays in the bell's list), so
+ * reminders never fill the desktop's share of live islands that
+ * Transfers needs. Snoozes live in the desktop's memory: they end with
+ * the session (PLAN.md K1321).
  */
 #include "desktop.h"
 #include "calendar.h"
@@ -76,6 +80,7 @@
 #define REMINDER_LATE_S (10 * 60)
 #define SNOOZE_S        (10 * 60)
 #define SNOOZE_MAX      8
+#define REMINDERS_LIVE  4
 #define AGENDA_MAX      32
 
 /* What is under the pointer (or was pressed): a kind and an index. */
@@ -110,8 +115,20 @@ static struct {
     int64_t  shown_until;               /* reminders up to here are shown  */
     int64_t  next_due;                  /* the next one's time (cached)    */
     uint64_t next_check;                /* uptime of the next minute check */
-    /* Snoozed occurrences (K1310 step 2): shown again at `at`. */
-    struct { uint32_t event; int64_t day; int64_t at; } snoozed[SNOOZE_MAX];
+    /* Snoozed occurrences (K1310 step 2): shown again at `at` if the
+     * event still is what was snoozed (its date, start, repeat and
+     * reminder as they were). */
+    struct {
+        uint32_t        event;
+        int64_t         day;
+        int64_t         at;
+        struct cal_date date;
+        int16_t         start, remind;
+        uint8_t         repeat;
+    } snoozed[SNOOZE_MAX];
+    /* The reminders that are islands now, the oldest first. */
+    uint64_t live[REMINDERS_LIVE];
+    int      live_count;
 } rem;
 
 /* ------------------------------------------------------------ the store -- */
@@ -1002,23 +1019,48 @@ static uint64_t reminder_id(uint32_t event, int64_t day)
 
 static void reminder_event(uint64_t id, uint32_t what, uint32_t button);
 
+static void live_forget(uint64_t id)
+{
+    for (int k = 0; k < rem.live_count; k++)
+        if (rem.live[k] == id) {
+            memmove(&rem.live[k], &rem.live[k + 1],
+                    (size_t)(rem.live_count - k - 1) * sizeof rem.live[0]);
+            rem.live_count--;
+            return;
+        }
+}
+
 /* Show one due reminder as its island (buttons: Snooze, Dismiss). */
 static void reminder_show(const struct cal_due *due, int64_t now)
 {
-    char title[CAL_TITLE_MAX], body[WM_NOTIFY_BODY_MAX];
+    /* the words in room to spare: notify_live_fill cuts them to the
+     * island's on a whole letter (a title or place may be any UTF-8) */
+    char title[CAL_TITLE_MAX], body[CAL_TITLE_MAX + CAL_PLACE_MAX + 128];
     cal_reminder_text(due, now, title, sizeof title, body, sizeof body);
     struct wm_island_set m;
     notify_live_fill(&m, WM_ISLAND_REMINDER, WM_ISLAND_ONGOING, 0, 0, title, body, "calendar",
                      "Snooze 10 min", "Dismiss");
-    if (notify_live_set(reminder_event, reminder_id(due->event->id, due->day), &m,
-                        NOTIFY_OPEN_COMMAND, "calendar") < 0)
-        notify_open(title, body, "calendar", NOTIFY_OPEN_COMMAND, "calendar");  /* full: plain */
+    uint64_t id = reminder_id(due->event->id, due->day);
+    live_forget(id);                    /* (shown again: the newest now) */
+    if (rem.live_count == REMINDERS_LIVE) {
+        uint64_t oldest = rem.live[0];
+        live_forget(oldest);
+        notify_live_clear(reminder_event, oldest);  /* its row stays in the bell */
+    }
+    if (notify_live_set(reminder_event, id, &m, NOTIFY_OPEN_COMMAND, "calendar") < 0) {
+        notify_open(m.title, m.body, "calendar", NOTIFY_OPEN_COMMAND, "calendar");  /* plain */
+        return;
+    }
+    if (rem.live_count < REMINDERS_LIVE)    /* (shown and ended at once: forgotten) */
+        rem.live[rem.live_count++] = id;
 }
 
 /* The person answered a reminder's island. Snooze: again in SNOOZE_S;
  * Dismiss, X: over (nothing to do - each reminder shows once). */
 static void reminder_event(uint64_t id, uint32_t what, uint32_t button)
 {
+    if (what == WM_ISLAND_EV_CLOSED || what == WM_ISLAND_EV_ENDED)
+        live_forget(id);
     if (what != WM_ISLAND_EV_BUTTON || button != 0)
         return;
     int64_t now = 0;
@@ -1033,13 +1075,25 @@ static void reminder_event(uint64_t id, uint32_t what, uint32_t button)
         if (rem.snoozed[k].at < rem.snoozed[at].at)
             at = k;                     /* full: the soonest makes room */
     }
-    rem.snoozed[at].event = (uint32_t)(id >> 32);
+    uint32_t event = (uint32_t)(id >> 32);
+    const struct cal_event *e = NULL;
+    for (int i = 0; i < store.count && e == NULL; i++)
+        if (store.events[i].id == event)
+            e = &store.events[i];
+    if (e == NULL)
+        return;                         /* gone already: nothing to snooze */
+    rem.snoozed[at].event = event;
     rem.snoozed[at].day = (int64_t)(int32_t)(uint32_t)id;
     rem.snoozed[at].at = now + SNOOZE_S;
+    rem.snoozed[at].date = e->date;
+    rem.snoozed[at].start = e->start;
+    rem.snoozed[at].remind = e->remind;
+    rem.snoozed[at].repeat = e->repeat;
 }
 
 /* Snoozed reminders whose time came: shown again, if the event is still
- * there (its reminder may have been changed or the event deleted). */
+ * there as it was snoozed - not deleted, not moved (date, start, repeat),
+ * its reminder neither changed nor turned off - and still has that day. */
 static void snoozes_check(int64_t now)
 {
     for (int k = 0; k < SNOOZE_MAX; k++) {
@@ -1048,12 +1102,18 @@ static void snoozes_check(int64_t now)
         uint32_t event = rem.snoozed[k].event;
         int64_t day = rem.snoozed[k].day;
         rem.snoozed[k].event = 0;
-        for (int i = 0; i < store.count; i++)
-            if (store.events[i].id == event) {
+        for (int i = 0; i < store.count; i++) {
+            const struct cal_event *e = &store.events[i];
+            if (e->id != event)
+                continue;
+            if (e->remind != CAL_NO_REMINDER && e->remind == rem.snoozed[k].remind &&
+                e->start == rem.snoozed[k].start && e->repeat == rem.snoozed[k].repeat &&
+                cal_same(e->date, rem.snoozed[k].date) && cal_occurs_on(e, day)) {
                 struct cal_due due = { .event = &store.events[i], .day = day, .fire = now };
                 reminder_show(&due, now);
-                break;
             }
+            break;
+        }
     }
 }
 
@@ -1088,6 +1148,7 @@ void calendar_scene_snoozes(int64_t now)
 void calendar_scene_end(void)
 {
     memset(rem.snoozed, 0, sizeof rem.snoozed);
+    rem.live_count = 0;
     if (scene_on) {
         store = saved_store;
         store_ready = saved_ready;

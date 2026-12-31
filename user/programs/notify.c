@@ -53,6 +53,7 @@
 #include "kovalen.h"
 #include "wm/wm.h"
 #include "command.h"
+#include "line_feed.h"
 
 #define LINE_MAX_BYTES 256
 
@@ -216,6 +217,22 @@ static bool change(char *line)
     return send_island() == 0;
 }
 
+/* A line of changes read (line_feed): applied, or a line over the limit
+ * refused out loud (never cut and applied in part). */
+static void line_done(void *ctx, enum line_feed_what what, const char *line)
+{
+    int *status = ctx;
+    if (what == LINE_FEED_TOO_LONG) {
+        printf("notify: a line over %d bytes ignored\n", LINE_MAX_BYTES - 1);
+        *status = 1;
+        return;
+    }
+    char copy[LINE_MAX_BYTES];
+    strlcpy(copy, line, sizeof copy);
+    if (!change(copy))
+        *status = 1;
+}
+
 /* The --live loop: events out, changes in. */
 static int live_loop(void)
 {
@@ -224,7 +241,8 @@ static int live_loop(void)
      * window library's): never read then. */
     bool input = command_input_redirected();
     char line[LINE_MAX_BYTES];
-    size_t used = 0;
+    struct line_feed feed;
+    line_feed_init(&feed, line, sizeof line);
     int status = 0;
     while (il.live != 0 || input) {
         struct wm_event e;
@@ -270,23 +288,15 @@ static int live_loop(void)
         if (ready & HANDLE_READABLE) {
             char chunk[128];
             long got = file_read(0, chunk, sizeof chunk);
-            if (got <= 0) {
+            if (got <= 0)
                 input = false;          /* the input ended: wait for the islands */
-                continue;
-            }
-            for (long k = 0; k < got; k++) {
-                if (chunk[k] == '\n' || chunk[k] == '\r') {
-                    line[used] = '\0';
-                    if (used > 0 && !change(line))
-                        status = 1;
-                    used = 0;
-                } else if (used + 1 < sizeof line) {
-                    line[used++] = chunk[k];
-                }
-            }
+            else
+                line_feed_put(&feed, chunk, (size_t)got, line_done, &status);
         } else if (ready & (HANDLE_HUNG_UP | HANDLE_INVALID)) {
             input = false;
         }
+        if (!input)
+            line_feed_end(&feed, line_done, &status);   /* a last line without '\n' */
     }
     return status;
 }

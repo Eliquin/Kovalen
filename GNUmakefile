@@ -1500,9 +1500,10 @@ host-tests: desk-icons-host-test
 # and the pop-up settings in desktop_prefs.h: every position with the
 # panel at each edge, the distance, the stack, the slide, random areas.
 # K1310 step 2: also the live islands' message check (user/wm/island.c),
-# with a million random and mutated messages, and the progress line.
+# with a million random and mutated messages, and the progress line;
+# notify --live's line reader (user/include/line_feed.h).
 build/host/islands_test: tests/host/islands_test.c user/lib/islands.c user/include/islands.h \
-                         user/include/desktop_prefs.h user/wm/island.c user/wm/protocol.h \
+                         user/include/desktop_prefs.h user/include/line_feed.h user/wm/island.c user/wm/protocol.h \
                          GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"

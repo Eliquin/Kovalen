@@ -227,7 +227,8 @@ limit) and `WM_ISLAND_CLEAR` (`struct wm_island_clear`). Fields:
 | `title` | 1-47 bytes, `body` 0-95, each strict UTF-8 with no control characters, zero after its end |
 | `icon` | a name in /res, `[a-z0-9_-]` |
 | `buttons` | up to 2 labels of 1-19 bytes; a second only with a first |
-| `reserved`, `header.window` | 0 |
+| `generation` | the program's number for this island's life (section 9.3, Generations); 0: none |
+| `header.window` | 0 |
 
 `wm_island_check` (user/wm/island.c, pure) is the one check, shared by
 the desktop and the library; each refusal has a rule
@@ -249,7 +250,10 @@ and keeps the program's connection while it has islands.
 | `WM_ISLAND_EV_CLOSED` | the person closed it with X, or a double-click opened the sender (the id is free) |
 | `WM_ISLAND_EV_HIDDEN` | an ongoing island was put away (X on progress, pop-ups off, pushed out of a full stack); it is still kept and updated |
 | `WM_ISLAND_EV_ENDED` | over by itself: its time ran out, the bell took it, a button ended it, or pop-ups were off for a non-ongoing one (the id is free) |
-| `WM_ISLAND_EV_REFUSED` | the message was refused: `error` (-EINVAL, -EPERM switched off, -ESRCH not named, -ENOSPC the limit) and `rule` |
+| `WM_ISLAND_EV_REFUSED` | the message was refused: `error` (-EINVAL, -EPERM switched off - also later, when the person switches the app off while its islands live -, -ESRCH not named, -ENOSPC the limit, -EAGAIN too many new ones) and `rule` |
+
+Every event carries the island's `generation` (a refusal: the refused
+message's).
 
 ### 9.3 Rules
 
@@ -264,18 +268,56 @@ and keeps the program's connection while it has islands.
   `WM_ISLAND_REDRAW_HZ` (4) times a second, always the newest state;
   updates in between are not answered.
 - **Limits.** 4 ids per program; programs together keep at most 24 live
-  islands (the desktop keeps 8 more for its own); past that
-  `WM_ISLAND_RULE_LIMIT`.
+  islands (the desktop keeps 24 more for its own, so Transfers always has
+  room); past that `WM_ISLAND_RULE_LIMIT`. At most `WM_ISLAND_NEW_MAX`
+  (4) new islands in `WM_ISLAND_NEW_WINDOW_MS` (10 s) a program, updates
+  free; past that `WM_ISLAND_RULE_RATE` (-EAGAIN).
+- **After X.** When the person closes a program's island with X, that
+  program's new islands go to the bell's list only for
+  `WM_ISLAND_QUIET_MS` (30 s): a non-ongoing one ends at once (ENDED),
+  an ongoing one is hidden until its row in the bell is clicked or it is
+  over. An island closed can't come straight back as a new pop-up.
+- **Switched off later.** The per-app switch is looked at every 2 s while
+  a program has live islands: switched off, they end (REFUSED,
+  `WM_ISLAND_RULE_SWITCHED_OFF`).
+- **Generations.** The library counts up `generation` each time an id is
+  made anew. Events about an earlier life (a CLOSED crossing the
+  program's new SET of that id) are dropped by the library, and a SET for
+  an id with no island that still carries the generation its last island
+  ended with (sent before the program heard) is dropped by the desktop
+  without an answer.
+- **Sender.** A program's island names its sender after the title, small
+  and muted ("· Notes": the catalogue's name of the kernel-checked
+  subject, else the subject's name), so it can't pass for one of the
+  desktop's own (Transfers, Calendar), which have none.
+- **Text.** The desktop's own islands' words (a file's name, an event's
+  title) are made clean UTF-8 before they are sent: a broken byte becomes
+  "?", a control a space, a letter cut short at the end is dropped.
 - **Over.** A program's islands go when it clears them, disconnects or
   dies; the bell's list keeps their last state.
-- **Urgent** islands go first in the stack, after the privacy island,
-  and stay until closed. They do **not** pass Do Not Disturb or "show
-  pop-ups" off: the person's quiet wins (a per-app "may break through"
-  choice is K1320). Nothing is ever above the privacy island.
+- **The stack's order.** First the privacy island, then the desktop's
+  own live islands (Transfers, Calendar), then one urgent island per
+  program (a program's second urgent island queues with the rest), then
+  the rest, the newest first within each. An island that becomes urgent
+  or stops being urgent moves to its place - after the redraw limit, as
+  any change.
+- **Urgent** islands stay until closed. They do **not** pass Do Not
+  Disturb or "show pop-ups" off: the person's quiet wins (a per-app "may
+  break through" choice is K1320; owner, 31 December 2026: keep).
 - **Ongoing** islands stay until they are over; opening the bell and
   Clear all leave them (a copy still running, a reminder waiting for an
   answer). Pop-ups off or Do Not Disturb keep them hidden, in the bell's
-  list; their end (ongoing cleared) pops up then, if pop-ups are allowed.
+  list, and they come back as soon as pop-ups may show again (a reminder
+  is never lost for the session); their end pops up then too. Clicking
+  the bell's row of a hidden ongoing island brings it back with its
+  buttons. A full stack (16) lets the oldest waiting island that is over
+  by itself go first; an ongoing one is pushed out only when nothing else
+  waits, and comes back.
+- **Changes** of ongoing or urgent wait for the redraw limit like any
+  other update.
+- **Owners inside the desktop** (Transfers, Calendar) hear of their
+  islands after the change that caused it is complete, never from inside
+  the stack's own update.
 
 ### 9.4 What X does, by kind
 
@@ -299,7 +341,9 @@ minute, "N min left" rounded up, "N h M min left"), then " · body". Busy
 is a quarter arc turning once every 1.2 s, standing still with reduce
 motion; the island is redrawn at 30 a second only while a busy ring is up.
 Buttons are kui pills (28 px high, at least 64 wide), hover and press
-shown, right-aligned before X.
+shown, right-aligned before X; at most 124 px each, so two of them leave
+the title at least 100 px on the widest island (a longer label is cut
+with "...", inside its pill).
 
 ### 9.6 The users
 
@@ -313,15 +357,19 @@ shown, right-aligned before X.
   "Stopped. What was done stays.". Double-click opens Transfers.
 - **Calendar reminders** (desktop/calendar.c): an ongoing reminder island
   with **Snooze 10 min** and **Dismiss**. Snooze shows it again 10
-  minutes later with its words as of then, unless the event was deleted
-  or moved; at most 8 wait (one more replaces the soonest). Snoozes are
+  minutes later with its words as of then, unless the event was deleted,
+  moved (date, start, repeat) or its reminder changed or turned off; at
+  most 8 wait (one more replaces the soonest), and at most 4 reminders are
+  islands at once (one more ends the oldest; its row stays in the bell). Snoozes are
   kept in the desktop's memory and end with the session (K1321).
 - **`notify --live`** (user/programs/notify.c): a script's or an agent's
   island for as long as the command runs - progress, a reminder, buttons,
   ongoing, urgent, an id - printing what the person does (`button N
   LABEL`, `closed`, `hidden`, `ended`, `refused WORDS`) and reading
   changes from a piped or redirected input (`progress`, `left`, `title`,
-  `text`, `ongoing`, `done`, `id`, `clear`). `notify --help` lists them.
+  `text`, `ongoing`, `done`, `id`, `clear`); the last line counts without
+  a newline too, and a line over 255 bytes is refused whole with a
+  message (exit 1), never cut. `notify --help` lists them.
   The KTEST `desktop_names_a_notify_that_ends_at_once_and_keeps_its_switch`
   runs it (a live progress island, named and counted, ended by its pop-up
   time; a bad `--progress` refused).
@@ -335,8 +383,10 @@ shown, right-aligned before X.
   strict UTF-8: overlong forms, surrogates, past U+10FFFF, cut short,
   controls and C1, bytes after the end; icons; button order), a million
   random and mutated messages (whatever passes meets the rules), the rule
-  sentences, and the progress line (percent, the time words, cutting on a
-  whole letter).
+  sentences, the progress line (percent, the time words, cutting on a
+  whole letter), and `notify --live`'s line reader (user/include/
+  line_feed.h: the last line, empty lines, a long line refused whole, in
+  every piece size).
 - `desktop --selftest shell`: the pictures `shell-islands-live` (a
   Transfers copy at 64 % with Stop, a busy ring, a Calendar reminder with
   its two buttons) in dark, light and high contrast, `-updated` (the copy
@@ -348,9 +398,21 @@ shown, right-aligned before X.
   Not Disturb; an ongoing one hidden in Do Not Disturb and its end shown
   after; the bell sparing ongoing ones; the busy ring turning and still
   with reduce motion; Transfers (quick, quiet, Stop, Done, Failed) and
-  Calendar (Snooze, back after 10 minutes, Dismiss, a deleted event).
+  Calendar (Snooze, back after 10 minutes, Dismiss, a deleted, moved or
+  re-timed event, the reminder turned off). The review fixes: the rate
+  limit (-EAGAIN), bell-only for 30 s after X, one urgent per program and
+  the desktop's own ahead, becoming urgent waiting for the redraw limit
+  and then moving, a reminder hidden by pop-ups off or Do Not Disturb
+  coming back (with the settings call and by the main loop's look), its
+  bell row bringing it back and Dismiss, a full stack sparing an ongoing
+  island, at most 4 reminder islands, an app switched off later, an
+  owner's handler setting an island from inside (heard after), the
+  generations (echoed, a stale SET dropped, a refusal's), and long labels
+  with a broken file name (`shell-islands-live-long`: cut inside the
+  pills, the title kept, "?" for the broken bytes, "· copier").
 - KTEST `desktop_keeps_a_programs_live_island_and_sends_its_button_back`:
   `wmtest islands` on a real desktop - the library's refusals, an island
   shown, changed in place (the same rows), this test's press on its
-  button sent back (BUTTON then ENDED), and its next island gone when the
-  program is killed.
+  button sent back (BUTTON then ENDED), a REFUSED of an earlier life of
+  an id left unread past the rate window and not delivered after the id
+  is set anew, and its next island gone when the program is killed.

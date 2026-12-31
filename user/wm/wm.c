@@ -111,6 +111,7 @@ static struct {
     uint32_t         next_request;
     uint32_t         tray;              /* bit i: tray icon i is shown      */
     uint32_t         islands;           /* bit i: live island i is ours (K1310) */
+    uint32_t         island_gen[WM_ISLANDS_PER_PROGRAM];    /* each one's life */
     bool             watching;          /* wm_watch_windows(true)           */
     bool             list_lost;         /* window-list events were lost: a
                                            WM_CHANGE_LIST_AGAIN is due      */
@@ -839,6 +840,10 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         if (size < (long)sizeof *t || t->id >= WM_ISLANDS_PER_PROGRAM ||
             t->what < WM_ISLAND_EV_BUTTON || t->what > WM_ISLAND_EV_REFUSED ||
             (t->what == WM_ISLAND_EV_BUTTON && t->button >= WM_ISLAND_BUTTONS))
+            break;
+        /* About this island's life only: an event about an earlier one of
+         * the same id (a CLOSED crossing our new SET) must not end it */
+        if (t->generation != wm.island_gen[t->id])
             break;
         if (!(wm.islands & (1u << t->id)) && t->what != WM_ISLAND_EV_REFUSED)
             break;
@@ -1692,11 +1697,17 @@ int wm_island_set(uint32_t id, const struct wm_island *island)
     err = connect_only();
     if (err < 0)
         return err;
+    /* a new life for the id: a new generation (an update keeps it) */
+    uint32_t gen = wm.island_gen[id];
+    if (!(wm.islands & (1u << id)))
+        gen = gen + 1 != 0 ? gen + 1 : 1;
+    m.generation = gen;
     err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
     if (err < 0) {
         disconnect_if_unused();
         return err;
     }
+    wm.island_gen[id] = gen;
     wm.islands |= 1u << id;
     return 0;
 }

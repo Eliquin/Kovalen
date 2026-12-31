@@ -346,12 +346,15 @@ _Static_assert(sizeof(struct wm_tray_set) <= 256, "a tray icon is one port messa
  *                      island the person closes with X is only hidden:
  *                      it is still the program's, its updates go to the
  *                      bell's list, and its end pops up again.
- *   WM_ISLAND_URGENT   first in the stack after the privacy island (never
- *                      before it), and it stays until closed. It does
- *                      NOT pass Do Not Disturb or "pop-ups off": those
- *                      are the person's rules, and any program could call
- *                      itself urgent (a per-app "may break through" switch
- *                      is PLAN.md K1320).
+ *   WM_ISLAND_URGENT   ahead of other programs' islands in the stack, and
+ *                      it stays until closed - but never before the
+ *                      privacy island or the desktop's own live islands
+ *                      (Transfers, Calendar), and only one urgent island
+ *                      of a program at a time is put ahead (a second one
+ *                      queues as usual). It does NOT pass Do Not Disturb
+ *                      or "pop-ups off": those are the person's rules, and
+ *                      any program could call itself urgent (a per-app
+ *                      "may break through" switch is PLAN.md K1320).
  *
  * WHAT ENDS AN ISLAND (WM_EV_ISLAND says which; then the id is free, and
  * a new SET is a new notification): X (WM_ISLAND_EV_CLOSED; an ongoing
@@ -362,6 +365,26 @@ _Static_assert(sizeof(struct wm_tray_set) <= 256, "a tray icon is one port messa
  * keeping a non-ongoing one off the screen (WM_ISLAND_EV_ENDED). All of
  * a program's islands go when it closes its connection or dies (as its
  * tray icons do).
+ *
+ * GENERATIONS. `generation` is the program's own number for this
+ * island's life (any value; the library counts up each time an id is
+ * made anew). The desktop keeps the one the island was made with - an
+ * update of a living island leaves it - and every WM_EV_ISLAND about the
+ * island carries it (a refusal carries the refused message's), so an
+ * event that was on its way about an island already ended - a CLOSED
+ * crossing the program's new SET of that id - is told from one about the
+ * new island and ignored. The other way round too: a SET for an id with
+ * no island that carries the generation that id's last island ended with
+ * was sent before the program heard of the end, and is dropped without
+ * an answer (the end event is on its way). So each new life of an id
+ * needs a new generation; 0 means "no generations" (nothing is dropped).
+ *
+ * LIMITS ON A PROGRAM. A program makes at most WM_ISLAND_NEW_MAX new
+ * islands in WM_ISLAND_NEW_WINDOW_MS (WM_ISLAND_RULE_RATE, -EAGAIN;
+ * updates don't count). After the person closes one of its islands with
+ * X, its new islands for WM_ISLAND_QUIET_MS go to the bell's list only
+ * (no pop-up: ongoing ones hidden, the rest ENDED at once) - an island
+ * closed can't come straight back.
  *
  * The rules, as for WM_NOTIFY: the sender is named by the subject the
  * kernel checked, the person's per-app switch (Settings > Notifications)
@@ -388,6 +411,9 @@ _Static_assert(sizeof(struct wm_tray_set) <= 256, "a tray icon is one port messa
 #define WM_ISLAND_NO_PROGRESS   0xFFFFu /* a message or a reminder         */
 #define WM_ISLAND_NO_TIME       0xFFFFFFFFu     /* seconds_left: unknown   */
 #define WM_ISLAND_SECONDS_MAX   (7u * 24u * 3600u)  /* a week              */
+#define WM_ISLAND_NEW_MAX       4       /* new islands of a program ...    */
+#define WM_ISLAND_NEW_WINDOW_MS 10000u  /* ... in this many ms             */
+#define WM_ISLAND_QUIET_MS      30000u  /* after X: new ones bell-only     */
 struct wm_island_set {
     struct wm_header header;        /* window = 0                            */
     uint32_t id;                    /* 0 .. WM_ISLANDS_PER_PROGRAM - 1       */
@@ -397,7 +423,7 @@ struct wm_island_set {
                                        else WM_ISLAND_NO_PROGRESS            */
     uint32_t seconds_left;          /* PROGRESS: 0..WM_ISLAND_SECONDS_MAX or
                                        WM_ISLAND_NO_TIME; else NO_TIME       */
-    uint32_t reserved;              /* 0                                     */
+    uint32_t generation;            /* the program's: echoed in its events   */
     /* Texts: UTF-8, '\0'-ended in the field and zero after it, no control
      * characters. The title must not be empty. */
     char     title[WM_ISLAND_TITLE_MAX];
@@ -435,7 +461,8 @@ enum wm_island_rule {
     WM_ISLAND_RULE_SWITCHED_OFF,    /* the person switched this app's
                                        notifications off                    */
     WM_ISLAND_RULE_UNNAMED,         /* the sender could not be named         */
-    WM_ISLAND_RULE_LAST = WM_ISLAND_RULE_UNNAMED,
+    WM_ISLAND_RULE_RATE,            /* too many new islands too fast         */
+    WM_ISLAND_RULE_LAST = WM_ISLAND_RULE_RATE,
 };
 /* Check a SET as it arrived (`size` bytes): WM_ISLAND_RULE_NONE or the
  * first rule it breaks. Pure (user/wm/island.c): the library checks
@@ -1163,7 +1190,7 @@ struct wm_ev_island {
     uint32_t button;                /* BUTTON: 0 .. WM_ISLAND_BUTTONS - 1    */
     int32_t  error;                 /* REFUSED: a negative errno; else 0     */
     uint32_t rule;                  /* REFUSED: enum wm_island_rule; else 0  */
-    uint32_t reserved;              /* 0                                     */
+    uint32_t generation;            /* the island's (LIVE ISLANDS, GENERATIONS) */
 };
 
 /* WM_EV_TRAY_MENU: item `item` (an index into what WM_TRAY_MENU sent)

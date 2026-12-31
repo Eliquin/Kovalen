@@ -13,7 +13,10 @@
  * limits and past them, hostile texts (unended, bytes after the end,
  * controls, overlong and cut UTF-8, surrogates, C1), and a million
  * random and mutated messages that must never crash it, with every
- * accepted one meeting each rule; and the progress line's words.
+ * accepted one meeting each rule; and the progress line's words. And
+ * notify --live's line reader (user/include/line_feed.h): the last line
+ * without a newline, empty lines, a line too long refused whole, fed
+ * in every piece size.
  * Built with -Wall -Wextra -Werror and ASan/UBSan (make islands-host-test).
  */
 #include <stdio.h>
@@ -21,6 +24,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "islands.h"
+#include "line_feed.h"
 #include "wm/protocol.h"
 
 static int failures, checks;
@@ -295,7 +299,7 @@ static struct wm_island_set good_set(void)
 static bool meets_rules(const struct wm_island_set *m)
 {
     if (m->id >= WM_ISLANDS_PER_PROGRAM || m->kind < 1 || m->kind > 3 ||
-        (m->flags & ~WM_ISLAND_FLAGS_KNOWN) || m->reserved != 0 || m->header.window != 0)
+        (m->flags & ~WM_ISLAND_FLAGS_KNOWN) || m->header.window != 0)
         return false;
     if (m->kind == WM_ISLAND_PROGRESS) {
         if (m->progress > 1000 && m->progress != WM_ISLAND_BUSY)
@@ -369,10 +373,10 @@ static void check_island_messages(void)
     CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TIME);
     m.seconds_left = WM_ISLAND_NO_TIME;
     CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
-    /* reserved */
+    /* the generation is the program's own: any value (L3) */
     m = good_set();
-    m.reserved = 1;
-    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_RESERVED);
+    m.generation = 0xFFFFFFFFu;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
     m = good_set();
     m.header.window = 7;
     CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_RESERVED);
@@ -502,8 +506,60 @@ static void check_island_messages(void)
     }
 }
 
+/* ---------------------------------------------- notify --live's lines -- */
+
+static char fed[16][64];
+static int fed_count, fed_long;
+
+static void fed_line(void *ctx, enum line_feed_what what, const char *line)
+{
+    (void)ctx;
+    if (what == LINE_FEED_TOO_LONG) {
+        fed_long++;
+        return;
+    }
+    if (fed_count < 16)
+        snprintf(fed[fed_count], sizeof fed[0], "%s", line);
+    fed_count++;
+}
+
+/* `text` fed in pieces of `step` bytes into a 16-byte buffer. */
+static void feed_all(const char *text, size_t step, bool end)
+{
+    char buf[16];
+    struct line_feed f;
+    line_feed_init(&f, buf, sizeof buf);
+    fed_count = fed_long = 0;
+    size_t n = strlen(text);
+    for (size_t at = 0; at < n; at += step)
+        line_feed_put(&f, text + at, n - at < step ? n - at : step, fed_line, NULL);
+    if (end)
+        line_feed_end(&f, fed_line, NULL);
+}
+
+static void check_line_feed(void)
+{
+    for (size_t step = 1; step <= 40; step++) {
+        /* the last line without a newline counts at the end (K1310 L8) */
+        feed_all("progress 10\nprogress 20", step, true);
+        CHECK(fed_count == 2 && strcmp(fed[1], "progress 20") == 0 && fed_long == 0);
+        feed_all("progress 10\nprogress 20", step, false);
+        CHECK(fed_count == 1 && strcmp(fed[0], "progress 10") == 0);
+        /* empty lines and \r\n skipped */
+        feed_all("\r\na\r\n\n\nb\n", step, true);
+        CHECK(fed_count == 2 && strcmp(fed[0], "a") == 0 && strcmp(fed[1], "b") == 0);
+        /* 15 bytes fit; 16 are refused whole, once, never cut */
+        feed_all("123456789012345\n1234567890123456\nnext", step, true);
+        CHECK(fed_count == 2 && strcmp(fed[0], "123456789012345") == 0 &&
+              strcmp(fed[1], "next") == 0 && fed_long == 1);
+        feed_all("a very long last line with no end", step, true);
+        CHECK(fed_count == 0 && fed_long == 1);
+    }
+}
+
 int main(void)
 {
+    check_line_feed();
     check_prefs();
     check_spots();
     check_known();

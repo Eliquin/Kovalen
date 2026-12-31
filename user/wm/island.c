@@ -7,7 +7,7 @@
  * desktop checks again on arrival, since a program can write the message
  * by hand. Everything in the message is hostile until checked here:
  * its size, the id, the kind, flags, progress and time and how they fit
- * the kind, the reserved field, and every text - ended inside its field,
+ * the kind, the header's window, and every text - ended inside its field,
  * zero after the end (nothing hidden travels), well-formed UTF-8
  * (no overlong forms, no surrogates, nothing past U+10FFFF) without
  * control characters, and the icon a plain picture name.
@@ -107,7 +107,7 @@ uint32_t wm_island_check(const struct wm_island_set *m, size_t size)
         if (m->seconds_left != WM_ISLAND_NO_TIME)
             return WM_ISLAND_RULE_TIME;
     }
-    if (m->reserved != 0 || m->header.window != 0)
+    if (m->header.window != 0)
         return WM_ISLAND_RULE_RESERVED;
     if (!clean_text(m->title, sizeof m->title, false))
         return WM_ISLAND_RULE_TITLE;
@@ -142,6 +142,7 @@ const char *wm_island_rule_text(uint32_t rule)
         [WM_ISLAND_RULE_LIMIT]        = "The desktop holds as many live islands as it keeps.",
         [WM_ISLAND_RULE_SWITCHED_OFF] = "The person switched this app's notifications off.",
         [WM_ISLAND_RULE_UNNAMED]      = "The sender could not be named.",
+        [WM_ISLAND_RULE_RATE]         = "Too many new islands: at most 4 in 10 seconds.",
     };
     return rule <= WM_ISLAND_RULE_LAST ? words[rule] : "An unknown rule.";
 }
