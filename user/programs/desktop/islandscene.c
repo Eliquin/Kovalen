@@ -39,6 +39,7 @@
  *     motion; Transfers (no island for a job over within 1 s, the quiet
  *     job's after it, Stop, Done and Failed) and Calendar (Snooze shows it
  *     again after 10 minutes, not for an event gone; Dismiss ends it).
+ *   THE MEDIA ISLAND (K1310 step 3): mediascene.c.
  */
 #include "desktop.h"
 #include "golden.h"
@@ -1293,6 +1294,7 @@ int islands_scene(struct gfx_surface *screen, const char *folder)
     failures += behaviour();
     failures += live_pictures(screen);
     failures += live_behaviour(screen, folder);
+    failures += media_scene(screen);    /* K1310 step 3 (mediascene.c) */
     micpill_scene(NULL, 0, NULL, 0);
     notify_scene_reset();
     if (desktop.settings != NULL)

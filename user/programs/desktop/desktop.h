@@ -1238,6 +1238,48 @@ bool notify_from_subject(const char *subject, const char *title, const char *bod
                          const char *icon);
 /* The checked subject of a sender (process_subject, or its path's end). */
 int notify_sender_subject(int64_t pid, char out[48]);
+/* For the media island (media.c): a subject's catalogue app (-1 none), its
+ * name in words ("Music"), opening it as a double-click does (its window
+ * or its app started; false: nothing to open), an agent's name. */
+int  notify_subject_app(const char *subject);
+void notify_subject_words(const char *subject, char *out, size_t size);
+bool notify_open_program(const char *subject, int64_t pid);
+const char *notify_agent_name(uint32_t id, char *out);   /* AGENT_NAME_MAX bytes */
+
+/* Media sessions and the media island (media.c; K1310 step 3,
+ * wm/protocol.h "MEDIA SESSIONS"). A program's SET / CLEAR / ART (main.c;
+ * `handle` the ART's memory or -1, closed here), and its session going
+ * with it (client_remove). */
+void media_message(struct client *c, const void *data, size_t size, int handle);
+void media_client_gone(struct client *c);
+/* notify.c's: the island's size now (false: not shown), the pointer on it
+ * or not, where it was put, drawing it, its controls under the person's
+ * pointer (true: the event was the island's), the clock (ms to the next
+ * need), the settings read again, and its lines in the islands'
+ * description ("island slot=N kind=media ..." when shown, "media ..."
+ * for each session not shown). */
+bool     media_island_size(int32_t *w, int32_t *h);
+void     media_hover(bool on);
+void     media_placed(struct gfx_rect r);
+void     media_draw(struct gfx_surface *s);
+bool     media_pointer(const struct input_event *e);
+uint64_t media_tick(void);
+void     media_settings_changed(void);
+size_t   media_describe(char *out, size_t size, size_t *at, int *slot, bool shown_now);
+/* The person's media keys (main.c, from the input hub only): true for the
+ * track keys (play/pause, next, previous, stop), used or not. */
+bool     media_key(const struct input_event *e);
+/* The shell scene's: a message as from client c named `subject` (agent
+ * `agent_name`, NULL none); events to `hook` instead of a port; every
+ * session forgotten; a part's rect as placed (0 the island, 1 X, 2
+ * play/pause, 3 previous, 4 next, 5 the line, 6 the art). */
+void     media_scene_message(struct client *c, const char *subject, const char *agent_name,
+                             const void *data, size_t size, int handle);
+void     media_scene_events(void (*hook)(struct client *c, const struct wm_ev_media *e));
+void     media_scene_reset(void);
+struct gfx_rect media_scene_part(int which);
+/* mediascene.c: the media island's pictures and behaviour (islands_scene). */
+int      media_scene(struct gfx_surface *screen);
 /* The record (for the self-test) and its save now. */
 struct notify_record;
 const struct notify_record *notify_record_now(uint64_t *unnamed);

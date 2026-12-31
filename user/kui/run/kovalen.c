@@ -1217,6 +1217,19 @@ int kui_run_app(const struct kui_app_def *def)
             }
             wm_snip_release();
             break;
+        case WM_EVENT_MEDIA:
+            if (kui_app_media_listener(r.app) != 0) {
+                /* 1.14: the person's press on the media island or a media
+                 * key (the desktop sends only those), or a refusal */
+                struct kui_msg m = {
+                    .size = sizeof m, .msg = kui_app_media_listener(r.app),
+                    .source = ev.media.what == WM_MEDIA_EV_REFUSED ? KUI_SOURCE_PROGRAM
+                                                                   : KUI_SOURCE_PERSON,
+                    .what = KUI_WHAT_MEDIA, .value = ev.media.what, .raw = &ev.media,
+                    .raw_size = sizeof ev.media };
+                (void)kui_app_deliver(r.app, &m);
+            }
+            break;
         case WM_EVENT_SUMMON:
             if (!kui__app_summon(r.app) && r.window != NULL)
                 (void)wm_window_control(wm_window_id(r.window), WM_ACTION_ACTIVATE);

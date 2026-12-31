@@ -458,6 +458,7 @@ void update_title(void)
     if (strcmp(title, app.title_shown) != 0 && kui_set_title(app.kui, title) == 0)
         strlcpy(app.title_shown, title, sizeof app.title_shown);
     update_tray();
+    update_media();
 }
 
 /* Cut `text` (NUL-terminated, at most size - 1 bytes) so it doesn't end
@@ -556,6 +557,151 @@ void update_tray(void)
         strlcpy(app.tray_shown, tip, sizeof app.tray_shown);
     }
     update_tray_menu(playing, fresh);
+}
+
+/* ---------------------------------------------------- the media session -- */
+
+/* What Music plays, told to the desktop's media island (K1310 step 3,
+ * wm/protocol.h MEDIA SESSIONS): a SET when the song, the state, the
+ * length or the controls change, or when the position is more than
+ * MEDIA_DRIFT_MS from where the desktop's own clock puts it (a seek, a
+ * stall) - never once a second; the cover once per song (when the
+ * now-playing bar has loaded it; none for a song without one). Nothing
+ * current: the session ends. A refused send (-EAGAIN, the desktop busy)
+ * is tried again at the next update, as the tray's is. */
+#define MEDIA_DRIFT_MS 1500u
+#define MEDIA_CONTROLS (WM_MEDIA_CAN_PREVIOUS | WM_MEDIA_CAN_PLAY_PAUSE | WM_MEDIA_CAN_NEXT | \
+                        WM_MEDIA_CAN_SEEK)
+
+static void media_end(void)
+{
+    if (app.media_on && !app.scene)
+        (void)wm_media_clear();
+    app.media_on = false;
+    app.media_track = app.media_art_track = 0;
+    app.media_art_none = false;
+}
+
+static void media_art(const struct song *s)
+{
+    if (app.media_art_track == s->id)
+        return;
+    const struct gfx_surface *cover = cover_loaded(s);
+    if (cover == NULL && s->cover_size != 0)
+        return;                         /* not loaded yet: at a later update */
+    int err = 0;
+    if (!app.scene) {
+        if (cover != NULL) {
+            int32_t w = cover->width < WM_MEDIA_ART_MAX ? cover->width : WM_MEDIA_ART_MAX;
+            int32_t h = cover->height < WM_MEDIA_ART_MAX ? cover->height : WM_MEDIA_ART_MAX;
+            err = wm_media_art(s->id, cover->pixels, w, h, cover->stride);
+        } else {
+            err = wm_media_art(s->id, NULL, 0, 0, 0);
+        }
+    }
+    if (err == 0) {
+        app.media_art_track = s->id;
+        app.media_art_none = cover == NULL;
+    }
+}
+
+void update_media(void)
+{
+    const struct song *s = app.player.state != PLAYER_STOPPED ? current_song() : NULL;
+    if (s == NULL) {
+        media_end();
+        return;
+    }
+    uint8_t state = app.player.state == PLAYER_PLAYING ? WM_MEDIA_PLAYING : WM_MEDIA_PAUSED;
+    uint64_t length = current_length_ms();
+    uint64_t position = current_position_ms();
+    if (length > WM_MEDIA_TIME_MAX)
+        length = 0;                     /* (nonsense from a file: unknown) */
+    if (length != 0 && position > length)
+        position = length;
+    if (position > WM_MEDIA_TIME_MAX)
+        position = 0;
+    uint64_t now = now_ms();
+    if (app.media_on && app.media_track == s->id && app.media_state == state &&
+        app.media_length == length) {
+        uint64_t expected = app.media_position;
+        if (state == WM_MEDIA_PLAYING)
+            expected += now - app.media_told_at;
+        if (length != 0 && expected > length)
+            expected = length;
+        uint64_t drift = expected > position ? expected - position : position - expected;
+        if (drift <= MEDIA_DRIFT_MS) {
+            media_art(s);
+            return;                     /* the desktop's clock is right */
+        }
+    }
+    const char *artist = song_artist(s);
+    struct wm_media m = {
+        .state = state, .controls = MEDIA_CONTROLS, .track = s->id,
+        .position_ms = (uint32_t)position, .length_ms = (uint32_t)length,
+        .title = song_title(s), .artist = artist, .album = s->album, .icon = "music",
+    };
+    if ((m.title == NULL || m.title[0] == '\0'))
+        m.title = "Unknown song";
+    int err = 0;
+    if (!app.scene)
+        err = wm_media_set(&m);
+    else {
+        struct wm_media_set check;
+        err = wm_media_build(&m, &check, NULL);  /* (the scene: checked as sent) */
+    }
+    if (err < 0)
+        return;                         /* tried again at the next update */
+    if (app.media_track != s->id) {
+        app.media_art_track = 0;        /* a new song: its own cover */
+        app.media_art_none = false;
+    }
+    app.media_on = true;
+    app.media_state = state;
+    app.media_track = s->id;
+    app.media_position = (uint32_t)position;
+    app.media_told_at = now;
+    app.media_length = length;
+    media_art(s);
+}
+
+/* A control from the media island (the person's pointer: the desktop sends
+ * nothing else) or a media key. The event names no song: it is about what
+ * plays now. A refusal from the desktop (the session table full, a bad
+ * message) is said once in the strip, and the session is not told again
+ * until something changes. */
+void media_control(const struct kui_msg *m)
+{
+    if (m == NULL || m->what != KUI_WHAT_MEDIA || m->raw == NULL)
+        return;
+    const struct wm_media_event *e = m->raw;
+    switch (e->what) {
+    case WM_MEDIA_EV_PLAY_PAUSE:
+        cmd_play_pause();
+        break;
+    case WM_MEDIA_EV_NEXT:
+        cmd_next();
+        break;
+    case WM_MEDIA_EV_PREVIOUS:
+        cmd_prev();
+        break;
+    case WM_MEDIA_EV_SEEK:
+        cmd_seek_ms(e->position_ms);
+        break;
+    case WM_MEDIA_EV_STOP:              /* (Music offers no stop: as a pause) */
+        if (app.player.state == PLAYER_PLAYING)
+            cmd_play_pause();
+        break;
+    case WM_MEDIA_EV_REFUSED:
+        /* the session is not told again until the song, the state or the
+         * place changes (update_media's own test) */
+        printf("music: the desktop refused what is playing: %s (%s)\n",
+               wm_media_rule_text(e->rule), error_name(-e->error));
+        return;
+    default:
+        return;                         /* a newer desktop's: not ours */
+    }
+    app.media_controls_done++;
 }
 
 static void track_changed(void)

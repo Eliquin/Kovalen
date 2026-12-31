@@ -66,6 +66,12 @@
  *   wmtest snip-stranger  a program that is not Snip asks for a snip
  *                   (src/proc/desktop_snip_test.c): refused "not Snip",
  *                   no capture (exit 3: not even connected, as an agent)
+ *   wmtest media    a media session (K1310 step 3; src/proc/
+ *                   desktop_dnd_test.c): the library's refusals, then a
+ *                   playing track with a cover; the kernel test's press
+ *                   on the island's Next must come back (from the island)
+ *                   and its play/pause key (from the key); killed, the
+ *                   island goes with it
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -2963,6 +2969,120 @@ static int islands_mode(void)
     return 1;
 }
 
+/*
+ * `wmtest media` (K1310 step 3, MEDIA SESSIONS; src/proc/
+ * desktop_dnd_test.c): the library refuses what the desktop would (no
+ * title, a bad state, a position past the length, art before a session)
+ * and fits a long or broken title; then a playing track with previous,
+ * play/pause and next and a 64 x 64 cover - ready. The person's press on
+ * the island's Next must come back as NEXT from the island: the track
+ * moves to the second (next "ok"); then their play/pause key as
+ * PLAY_PAUSE from the key: paused (key "ok"). Any other event fails. Then
+ * it waits to be killed: the island must go with it.
+ */
+#define MEDIA_READY "/tmp/wmtest-media.ready"
+#define MEDIA_NEXT  "/tmp/wmtest-media.next"
+#define MEDIA_KEY   "/tmp/wmtest-media.key"
+
+static bool media_event(struct wm_media_event *out, uint64_t ms)
+{
+    uint64_t deadline = uptime_ms() + ms;
+    while (uptime_ms() < deadline) {
+        struct wm_event e;
+        int r = wm_wait_event(&e, 100);
+        if (r < 0)
+            return false;
+        if (r == 1 && e.type == WM_EVENT_MEDIA) {
+            *out = e.media;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int media_mode(void)
+{
+    struct wm_media_set m;
+    uint32_t rule = 0;
+    struct wm_media bad = { .state = WM_MEDIA_PLAYING, .title = "" };
+    CHECK(wm_media_build(&bad, &m, &rule) == -EINVAL && rule == WM_MEDIA_RULE_TITLE);
+    bad.title = "x";
+    bad.state = 7;
+    CHECK(wm_media_build(&bad, &m, &rule) == -EINVAL && rule == WM_MEDIA_RULE_STATE);
+    bad.state = WM_MEDIA_PAUSED;
+    bad.length_ms = 1000;
+    bad.position_ms = 1001;
+    CHECK(wm_media_build(&bad, &m, &rule) == -EINVAL && rule == WM_MEDIA_RULE_TIME);
+    bad.position_ms = 0;
+    bad.controls = 0x80;
+    CHECK(wm_media_build(&bad, &m, &rule) == -EINVAL && rule == WM_MEDIA_RULE_CONTROLS);
+    bad.controls = 0;
+    bad.icon = "Not/An/Icon";
+    CHECK(wm_media_build(&bad, &m, &rule) < 0);
+    bad.icon = NULL;
+    /* a title too long, with a newline and a broken letter: fitted */
+    bad.title = "A title\nwith \xC3 far more letters than its field could ever hold, really";
+    CHECK(wm_media_build(&bad, &m, &rule) == 0 && rule == WM_MEDIA_RULE_NONE &&
+          strlen(m.title) < sizeof m.title && strchr(m.title, '\n') == NULL);
+    uint32_t pixel = 0xFF336699u;
+    CHECK(wm_media_art(1, &pixel, 1, 1, 1) == -ENOENT);         /* no session yet */
+    CHECK(wm_media_art(1, &pixel, 0, 1, 1) == -EINVAL);
+    CHECK(wm_media_clear() == 0);               /* none: nothing sent */
+
+    struct wm_media one = {
+        .state = WM_MEDIA_PLAYING, .track = 1, .position_ms = 0, .length_ms = 180000,
+        .controls = WM_MEDIA_CAN_PREVIOUS | WM_MEDIA_CAN_PLAY_PAUSE | WM_MEDIA_CAN_NEXT,
+        .title = "Media test", .artist = "wmtest", .icon = "music",
+    };
+    int err = wm_media_set(&one);
+    CHECK(err == 0);
+    if (err < 0) {
+        printf("wmtest media: not shown: %s\n", error_name(err));
+        return 1;
+    }
+    static uint32_t cover[64 * 64];
+    for (int i = 0; i < 64 * 64; i++)
+        cover[i] = 0xFF000000u | (uint32_t)((i / 64) * 3) << 16 | 0x40u << 8 | 0xA0u;
+    CHECK(wm_media_art(1, cover, 64, 64, 64) == 0);
+    struct wm_media_event ev;
+    if (media_event(&ev, 500)) {                /* nothing may come back yet */
+        printf("wmtest media: unexpected event %u (rule %u)\n", ev.what, ev.rule);
+        CHECK(false);
+    }
+    write_file(MEDIA_READY, "ready");
+
+    bool next = false, key = false;
+    while (!(next && key) && media_event(&ev, 60000)) {
+        if (!next && ev.what == WM_MEDIA_EV_NEXT && ev.origin == WM_MEDIA_FROM_ISLAND) {
+            next = true;
+            one.track = 2;
+            one.title = "Media test two";
+            CHECK(wm_media_set(&one) == 0);
+            write_file(MEDIA_NEXT, failures == 0 ? "ok" : "failed");
+        } else if (next && !key && ev.what == WM_MEDIA_EV_PLAY_PAUSE &&
+                   ev.origin == WM_MEDIA_FROM_KEY) {
+            key = true;
+            one.state = WM_MEDIA_PAUSED;
+            one.position_ms = 4000;
+            CHECK(wm_media_set(&one) == 0);
+            write_file(MEDIA_KEY, failures == 0 ? "ok" : "failed");
+        } else {
+            printf("wmtest media: event %u from %u (rule %u, error %d)\n", ev.what, ev.origin,
+                   ev.rule, ev.error);
+            CHECK(false);
+            break;
+        }
+    }
+    if (!next)
+        write_file(MEDIA_NEXT, "failed");
+    if (!key)
+        write_file(MEDIA_KEY, "failed");
+    uint64_t deadline = uptime_ms() + 60000;    /* the test kills us long before */
+    while (uptime_ms() < deadline)
+        (void)media_event(&ev, 1000);
+    return 1;
+}
+
 static int mag_stranger_mode(void)
 {
     int err = 0;
@@ -3120,6 +3240,8 @@ int main(int argc, char **argv)
         r = move_body_mode();
     else if (argc == 2 && strcmp(argv[1], "islands") == 0)
         r = islands_mode();
+    else if (argc == 2 && strcmp(argv[1], "media") == 0)
+        r = media_mode();
     else if (argc == 2 && strcmp(argv[1], "mag-stranger") == 0)
         r = mag_stranger_mode();
     else if (argc == 2 && strcmp(argv[1], "snip-stranger") == 0)
@@ -3136,7 +3258,7 @@ int main(int argc, char **argv)
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
                "              choose-gone | choose-full | fill N | fill-big N |\n"
                "              keys-target [NAME] | keys-start [now] | keys-stranger | move-body |\n"
-               "              islands | mag-stranger | snip-stranger]\n"
+               "              islands | media | mag-stranger | snip-stranger]\n"
                "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");

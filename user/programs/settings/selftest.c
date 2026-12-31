@@ -1946,7 +1946,8 @@ static void test_popups(void)
         CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
         static const char *const rows[] = { "Pop-ups", "Show pop-up notifications", "Position",
                                             "Alignment", "Distance from the panel",
-                                            "How long a pop-up stays", "Do Not Disturb" };
+                                            "How long a pop-up stays", "Show what is playing",
+                                            "Do Not Disturb" };
         for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++)
             CHECK(parts_anchor(rows[i]) != 0);
         settings_headless_end(a);
@@ -1962,6 +1963,16 @@ static void test_popups(void)
     m.value = 1;
     page_notifications.update(200, 0, &m);
     CHECK(settings_get_bool(app.desktop, sec, "popups", false));
+    /* K1310 step 3: "Show what is playing", on by default, its own switch
+     * (pop-ups off leave it as it is) */
+    CHECK(settings_get_bool(app.desktop, sec, "media_island", true));
+    m.value = 0;
+    page_notifications.update(204, 0, &m);                  /* ID_MEDIA */
+    CHECK(!settings_get_bool(app.desktop, sec, "media_island", true));
+    CHECK(settings_get_bool(app.desktop, sec, "popups", false));
+    m.value = 1;
+    page_notifications.update(204, 0, &m);
+    CHECK(settings_get_bool(app.desktop, sec, "media_island", false));
     /* position: Top, then Right; Bottom keeps Right; Follow; alignment
      * refused while following */
     page_notifications.update(201, 1, NULL);                /* ID_EDGE: Top */

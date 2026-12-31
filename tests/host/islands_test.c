@@ -17,6 +17,12 @@
  * notify --live's line reader (user/include/line_feed.h): the last line
  * without a newline, empty lines, a line too long refused whole, fed
  * in every piece size.
+ * K1310 step 3: the media session's checks (wm_media_check,
+ * wm_media_art_check: every rule at its limit and past it, a million
+ * random and mutated messages, every accepted one meeting each rule),
+ * wm_media_fit over hostile tag texts (always accepted, never cut in a
+ * letter), and the media island's pure helpers (the clock, the times,
+ * when it is wanted, where a press on the line seeks).
  * Built with -Wall -Wextra -Werror and ASan/UBSan (make islands-host-test).
  */
 #include <stdio.h>
@@ -506,6 +512,325 @@ static void check_island_messages(void)
     }
 }
 
+/* ------------------------------------------------------- media sessions -- */
+
+static struct wm_media_set good_media(void)
+{
+    struct wm_media_set m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_MEDIA_SET;
+    m.state = WM_MEDIA_PLAYING;
+    m.controls = WM_MEDIA_CAN_KNOWN;
+    m.track = 7;
+    m.position_ms = 83000;
+    m.length_ms = 214000;
+    strcpy(m.title, "Northern Lights");
+    strcpy(m.artist, "The Quiet Hours");
+    strcpy(m.album, "Night Roads");
+    strcpy(m.icon, "music");
+    return m;
+}
+
+static bool clean_field(const char *f, size_t size, bool may_be_empty)
+{
+    size_t len = strnlen(f, size);
+    if (len == size || (len == 0 && !may_be_empty))
+        return false;
+    for (size_t i = 0; i < len; i++)
+        if ((unsigned char)f[i] < 0x20 || f[i] == 0x7F)
+            return false;
+    for (size_t i = len; i < size; i++)
+        if (f[i] != 0)
+            return false;
+    return true;
+}
+
+/* What wm_media_check promises of anything it accepts. */
+static bool media_meets_rules(const struct wm_media_set *m)
+{
+    if (m->state < 1 || m->state > 3 || (m->controls & ~WM_MEDIA_CAN_KNOWN) ||
+        m->reserved != 0 || m->header.window != 0)
+        return false;
+    if (m->length_ms > WM_MEDIA_TIME_MAX || m->position_ms > WM_MEDIA_TIME_MAX ||
+        (m->length_ms != 0 && m->position_ms > m->length_ms))
+        return false;
+    return clean_field(m->title, sizeof m->title, false) &&
+           clean_field(m->artist, sizeof m->artist, true) &&
+           clean_field(m->album, sizeof m->album, true) &&
+           clean_field(m->icon, sizeof m->icon, true);
+}
+
+/* Is `text` whole UTF-8 (every lead byte with all its continuations)? */
+static bool whole_letters(const char *text)
+{
+    size_t len = strlen(text);
+    for (size_t i = 0; i < len;) {
+        unsigned char c = (unsigned char)text[i];
+        size_t n = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+        if (c >= 0x80 && c < 0xC2)
+            return false;
+        if (i + n > len)
+            return false;
+        for (size_t k = 1; k < n; k++)
+            if (((unsigned char)text[i + k] & 0xC0) != 0x80)
+                return false;
+        i += n;
+    }
+    return true;
+}
+
+static void check_media_messages(void)
+{
+    struct wm_media_set m = good_media();
+    CHECK(sizeof m <= 256 && sizeof(struct wm_media_art) <= 256);
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);
+    CHECK(wm_media_check(&m, sizeof m - 1) == WM_MEDIA_RULE_SIZE);
+    CHECK(wm_media_check(&m, sizeof m + 1) == WM_MEDIA_RULE_SIZE);
+    CHECK(wm_media_check(NULL, sizeof m) == WM_MEDIA_RULE_SIZE);
+    /* the state */
+    for (int st = 0; st < 256; st++) {
+        m = good_media();
+        m.state = (uint8_t)st;
+        CHECK((wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE) == (st >= 1 && st <= 3));
+        if (st == 0 || st > 3)
+            CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_STATE);
+    }
+    /* each unknown control bit */
+    for (int bit = 0; bit < 8; bit++) {
+        m = good_media();
+        m.controls = (uint8_t)(1u << bit);
+        bool known = (m.controls & ~WM_MEDIA_CAN_KNOWN) == 0;
+        CHECK(wm_media_check(&m, sizeof m) == (known ? WM_MEDIA_RULE_NONE
+                                                     : WM_MEDIA_RULE_CONTROLS));
+    }
+    m = good_media();
+    m.controls = 0;                     /* a session with no controls: allowed */
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);
+    /* the times: at the week and past it; position at and past the length;
+     * an unknown length (a stream) takes any position up to the week */
+    m = good_media();
+    m.length_ms = WM_MEDIA_TIME_MAX;
+    m.position_ms = WM_MEDIA_TIME_MAX;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);
+    m.length_ms = WM_MEDIA_TIME_MAX + 1;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TIME);
+    m.length_ms = 0;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);
+    m.position_ms = WM_MEDIA_TIME_MAX + 1;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TIME);
+    m = good_media();
+    m.position_ms = m.length_ms;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);
+    m.position_ms = m.length_ms + 1;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TIME);
+    m.position_ms = 0xFFFFFFFFu;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TIME);
+    /* reserved fields and the header's window */
+    m = good_media();
+    m.reserved = 1;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_RESERVED);
+    m = good_media();
+    m.header.window = 5;
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_RESERVED);
+    /* texts: the title must be there; every field ended, clean, zero after */
+    m = good_media();
+    memset(m.title, 0, sizeof m.title);
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TITLE);
+    m = good_media();
+    memset(m.title, 'A', sizeof m.title);           /* not ended */
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TITLE);
+    m = good_media();
+    memset(m.title, 'A', sizeof m.title - 1);       /* exactly full: fine */
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);
+    m = good_media();
+    m.title[sizeof m.title - 1] = 'x';              /* a byte hidden after the end */
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TITLE);
+    static const char *const bad[] = { "a\nb", "\x1B[2J", "\x7F", "\xC0\xAF", "\xE0\x80\xAF",
+                                       "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xC2\x85",
+                                       "\xE2\x82", "\x80", "\xFF" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        m = good_media();
+        memset(m.artist, 0, sizeof m.artist);
+        strcpy(m.artist, bad[i]);
+        CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_ARTIST);
+        m = good_media();
+        memset(m.album, 0, sizeof m.album);
+        strcpy(m.album, bad[i]);
+        CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_ALBUM);
+        m = good_media();
+        memset(m.title, 0, sizeof m.title);
+        strcpy(m.title, bad[i]);
+        CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_TITLE);
+    }
+    m = good_media();
+    m.artist[0] = '\0';
+    m.album[0] = '\0';
+    memset(m.artist, 0, sizeof m.artist);
+    memset(m.album, 0, sizeof m.album);
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);   /* both optional */
+    m = good_media();
+    strcpy(m.icon, "../x");
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_ICON);
+    m = good_media();
+    strcpy(m.title, "Caf\xC3\xA9 \xE2\x80\x94 \xF0\x9F\x8E\xB5");  /* é, —, a note */
+    CHECK(wm_media_check(&m, sizeof m) == WM_MEDIA_RULE_NONE);
+
+    /* the art's numbers */
+    struct wm_media_art a;
+    memset(&a, 0, sizeof a);
+    a.header.type = WM_MEDIA_ART;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_NONE);          /* none */
+    CHECK(wm_media_art_check(&a, sizeof a - 1) == WM_MEDIA_RULE_SIZE);
+    CHECK(wm_media_art_check(NULL, sizeof a) == WM_MEDIA_RULE_SIZE);
+    a.stride = 4;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_ART);           /* none with rows */
+    a.width = a.height = WM_MEDIA_ART_MAX;
+    a.stride = WM_MEDIA_ART_MAX;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_NONE);
+    a.width = WM_MEDIA_ART_MAX + 1;
+    a.stride = WM_MEDIA_ART_MAX + 1;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_ART);
+    a.width = 64;
+    a.height = 0;
+    a.stride = 64;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_ART);
+    a.height = 64;
+    a.stride = 63;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_ART);           /* rows too short */
+    a.stride = WM_MEDIA_ART_MAX + 1;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_ART);
+    a.stride = 64;
+    a.reserved = 1;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_RESERVED);
+    a.reserved = 0;
+    a.header.window = 1;
+    CHECK(wm_media_art_check(&a, sizeof a) == WM_MEDIA_RULE_RESERVED);
+    for (uint32_t r = 0; r <= WM_MEDIA_RULE_LAST + 1; r++)
+        CHECK(wm_media_rule_text(r) != NULL && wm_media_rule_text(r)[0] != '\0');
+
+    /* a million random and mutated messages: never a crash, everything
+     * accepted meets every rule */
+    long accepted = 0;
+    for (int round = 0; round < 1000000; round++) {
+        struct wm_media_set r = good_media();
+        unsigned char *b = (unsigned char *)&r;
+        if (round % 4 == 0) {
+            for (size_t i = 0; i < sizeof r; i++)
+                b[i] = (unsigned char)next();
+        } else {
+            int flips = 1 + (int)(next() % 6);
+            for (int f = 0; f < flips; f++)
+                b[next() % sizeof r] = (unsigned char)next();
+        }
+        size_t size = round % 97 == 0 ? (size_t)(next() % 300) : sizeof r;
+        uint32_t rule = wm_media_check(&r, size);
+        CHECK(rule <= WM_MEDIA_RULE_LAST);
+        if (rule == WM_MEDIA_RULE_NONE) {
+            accepted++;
+            if (!media_meets_rules(&r))
+                CHECK(!"an accepted media SET breaks a rule");
+        }
+        struct wm_media_art ar;
+        unsigned char *ab = (unsigned char *)&ar;
+        for (size_t i = 0; i < sizeof ar; i++)
+            ab[i] = round % 3 == 0 ? (unsigned char)next() : 0;
+        ar.width = (uint16_t)(next() % 160);
+        ar.height = (uint16_t)(next() % 160);
+        ar.stride = (uint32_t)(next() % 160);
+        if (wm_media_art_check(&ar, sizeof ar) == WM_MEDIA_RULE_NONE) {
+            bool none = ar.width == 0 && ar.height == 0 && ar.stride == 0;
+            CHECK(ar.reserved == 0 && ar.header.window == 0);
+            CHECK(none || (ar.width >= 1 && ar.height >= 1 && ar.width <= WM_MEDIA_ART_MAX &&
+                           ar.height <= WM_MEDIA_ART_MAX && ar.stride >= ar.width &&
+                           ar.stride <= WM_MEDIA_ART_MAX));
+        }
+    }
+    CHECK(accepted > 1000);             /* the mutations reach the accepted side */
+
+    /* wm_media_fit: anything at all becomes a text the check takes, cut at
+     * a letter, the rest of the field zero */
+    char field[WM_MEDIA_TITLE_MAX];
+    wm_media_fit(field, sizeof field, "Northern Lights");
+    CHECK(strcmp(field, "Northern Lights") == 0);
+    wm_media_fit(field, sizeof field, NULL);
+    CHECK(field[0] == '\0');
+    wm_media_fit(field, sizeof field, "a\nb");
+    CHECK(strcmp(field, "a\xEF\xBF\xBD" "b") == 0);
+    wm_media_fit(field, sizeof field, "\xC0\xAF!");
+    CHECK(strcmp(field, "\xEF\xBF\xBD\xEF\xBF\xBD!") == 0);
+    wm_media_fit(field, sizeof field, "x\xE2\x82");                 /* cut short at the end */
+    CHECK(strcmp(field, "x\xEF\xBF\xBD") == 0);
+    wm_media_fit(field, sizeof field, "\xED\xA0\x80" "z");          /* a surrogate */
+    CHECK(strcmp(field, "\xEF\xBF\xBD" "z") == 0);
+    wm_media_fit(field, sizeof field, "\xC2\x85" "c");              /* C1 */
+    CHECK(strcmp(field, "\xEF\xBF\xBD" "c") == 0);
+    char lots[300];
+    memset(lots, 0, sizeof lots);
+    for (size_t i = 0; i + 2 < sizeof lots - 1; i += 2)
+        memcpy(lots + i, "\xC3\xA9", 2);                            /* é, é, ... */
+    wm_media_fit(field, sizeof field, lots);
+    CHECK(strlen(field) == 62 && whole_letters(field));             /* 31 whole é */
+    wm_media_fit(field, 1, "abc");
+    CHECK(field[0] == '\0');
+    for (int round = 0; round < 200000; round++) {
+        char text[120];
+        size_t len = (size_t)(next() % sizeof text);
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)next();
+            text[i] = (char)(c == 0 ? 'q' : c);
+        }
+        text[len] = '\0';
+        struct wm_media_set f = good_media();
+        size_t sizes[3] = { sizeof f.title, sizeof f.artist, sizeof f.album };
+        char *fields[3] = { f.title, f.artist, f.album };
+        int which = round % 3;
+        memset(fields[which], 'Z', sizes[which]);       /* garbage the fit must clear */
+        wm_media_fit(fields[which], sizes[which], text);
+        if (which == 0 && f.title[0] == '\0')
+            strcpy(f.title, "t");                       /* (an empty title is the check's) */
+        CHECK(wm_media_check(&f, sizeof f) == WM_MEDIA_RULE_NONE);
+        CHECK(whole_letters(fields[which]));
+    }
+
+    /* the media island's helpers */
+    CHECK(island_media_position(1000, 200000, true, 5000) == 6000);
+    CHECK(island_media_position(1000, 200000, false, 5000) == 1000);
+    CHECK(island_media_position(199000, 200000, true, 5000) == 200000);
+    CHECK(island_media_position(1000, 0, true, 5000) == 6000);           /* a stream */
+    CHECK(island_media_position(0, 0, true, UINT64_MAX) == WM_MEDIA_TIME_MAX);
+    CHECK(island_media_position(WM_MEDIA_TIME_MAX, 0, true, 1000) == WM_MEDIA_TIME_MAX);
+    char t[16];
+    island_media_time(7000, t, sizeof t);
+    CHECK(strcmp(t, "0:07") == 0);
+    island_media_time(214000, t, sizeof t);
+    CHECK(strcmp(t, "3:34") == 0);
+    island_media_time(3723000, t, sizeof t);
+    CHECK(strcmp(t, "1:02:03") == 0);
+    island_media_time(3599999, t, sizeof t);
+    CHECK(strcmp(t, "59:59") == 0);
+    island_media_time(WM_MEDIA_TIME_MAX, t, sizeof t);
+    CHECK(strcmp(t, "168:00:00") == 0);
+    island_media_time(0xFFFFFFFFu, t, 4);
+    CHECK(strlen(t) < 4);
+    island_media_time(5000, t, 1);
+    CHECK(t[0] == '\0');
+    CHECK(island_media_wanted(WM_MEDIA_PLAYING, 999999999, WM_MEDIA_PAUSED_KEEP_MS));
+    CHECK(island_media_wanted(WM_MEDIA_PAUSED, WM_MEDIA_PAUSED_KEEP_MS - 1,
+                              WM_MEDIA_PAUSED_KEEP_MS));
+    CHECK(!island_media_wanted(WM_MEDIA_PAUSED, WM_MEDIA_PAUSED_KEEP_MS,
+                               WM_MEDIA_PAUSED_KEEP_MS));
+    CHECK(!island_media_wanted(WM_MEDIA_STOPPED, 0, WM_MEDIA_PAUSED_KEEP_MS));
+    CHECK(!island_media_wanted(0, 0, WM_MEDIA_PAUSED_KEEP_MS));
+    CHECK(island_media_seek_at(150, 100, 200, 200000) == 50000);
+    CHECK(island_media_seek_at(50, 100, 200, 200000) == 0);
+    CHECK(island_media_seek_at(400, 100, 200, 200000) == 200000);
+    CHECK(island_media_seek_at(150, 100, 200, 0) == 0);
+    CHECK(island_media_seek_at(150, 100, 0, 200000) == 0);
+    CHECK(island_media_seek_at(INT32_MIN, INT32_MAX, INT32_MAX, WM_MEDIA_TIME_MAX) == 0);
+    CHECK(island_media_seek_at(INT32_MAX, INT32_MIN, INT32_MAX, WM_MEDIA_TIME_MAX) ==
+          WM_MEDIA_TIME_MAX);
+}
+
 /* ---------------------------------------------- notify --live's lines -- */
 
 static char fed[16][64];
@@ -566,6 +891,7 @@ int main(void)
     check_moves();
     check_random();
     check_island_messages();
+    check_media_messages();
     if (failures != 0) {
         printf("islands: %d of %d checks FAILED\n", failures, checks);
         return 1;

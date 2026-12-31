@@ -193,3 +193,56 @@ void island_progress_line(uint16_t progress, uint32_t seconds_left, const char *
         add(out, size, &at, body);
     }
 }
+
+/* ---------------------------------------- the media island (step 3) -- */
+
+uint32_t island_media_position(uint32_t position, uint32_t length, bool playing, uint64_t since)
+{
+    const uint64_t cap = 7ull * 24 * 3600 * 1000;      /* WM_MEDIA_TIME_MAX */
+    uint64_t at = position;
+    if (playing)
+        at += since > cap ? cap : since;
+    if (length != 0 && at > length)
+        at = length;
+    if (at > cap)
+        at = cap;
+    return (uint32_t)at;
+}
+
+void island_media_time(uint32_t ms, char *out, size_t size)
+{
+    size_t at = 0;
+    out[0] = '\0';
+    uint32_t s = ms / 1000;
+    uint32_t h = s / 3600, m = (s / 60) % 60, sec = s % 60;
+    if (h > 0) {
+        add_number(out, size, &at, h);
+        add(out, size, &at, ":");
+        if (m < 10)
+            add(out, size, &at, "0");
+    }
+    add_number(out, size, &at, h > 0 ? m : s / 60);
+    add(out, size, &at, sec < 10 ? ":0" : ":");
+    add_number(out, size, &at, sec);
+}
+
+bool island_media_wanted(uint8_t state, uint64_t paused_for, uint64_t keep)
+{
+    if (state == 1)
+        return true;
+    if (state == 2)
+        return paused_for < keep;
+    return false;
+}
+
+uint32_t island_media_seek_at(int32_t x, int32_t x0, int32_t w, uint32_t length)
+{
+    if (length == 0 || w <= 0)
+        return 0;
+    int64_t d = (int64_t)x - x0;
+    if (d < 0)
+        d = 0;
+    if (d > w)
+        d = w;
+    return (uint32_t)((uint64_t)length * (uint64_t)d / (uint64_t)w);
+}

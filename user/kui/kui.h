@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 13            /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 14            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -1395,6 +1395,11 @@ enum kui_drop_phase {
  * record (Kovalen: struct wm_snip_info, wm/wm.h; its pixels valid only
  * during update - copy them), .value its result (0: taken). */
 #define KUI_WHAT_SNIP       34
+/* 1.14: the person pressed a control of the app's media session on the
+ * desktop's media island, or a media key (kui_media_listener): .raw is
+ * the platform's record (Kovalen: struct wm_media_event, wm/wm.h), .value
+ * its `what` (WM_MEDIA_EV_*), source PERSON - or PROGRAM for a refusal. */
+#define KUI_WHAT_MEDIA      35
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -2074,6 +2079,14 @@ uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int
 #define KUI_SNIP_DELAY_MAX   10u
 int      kui_snipper(kui_app *app, uint32_t msg);
 uint32_t kui_app_snipper(const kui_app *app);
+/* 1.14: MEDIA SESSIONS (K1310 step 3; wm/protocol.h "MEDIA SESSIONS").
+ * kui_media_listener (in setup): update gets `msg` (KUI_WHAT_MEDIA) for
+ * each press of the app's media session's controls - on the desktop's
+ * media island or a media key - and each refusal of what it sent. The app
+ * publishes the session itself (Kovalen: wm_media_set, wm/wm.h); headless
+ * nothing comes. -EINVAL for msg 0. */
+int      kui_media_listener(kui_app *app, uint32_t msg);
+uint32_t kui_app_media_listener(const kui_app *app);
 int      kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s);
 uint32_t kui_app_snip_asked(const kui_app *app, uint32_t *mode, uint32_t *delay_s);
 

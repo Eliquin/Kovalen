@@ -20,6 +20,9 @@
  *   toast_seconds       how long a pop-up stays (4, 6, 10 or 30 seconds
  *                       here; any 4-30 works from `config set`)
  *   toast_until_closed  "Until I close it" instead of the seconds
+ *   media_island        "Show what is playing" (K1310 step 3): the media
+ *                       island while music plays (on by default; the
+ *                       media keys work either way)
  *
  * The privacy island (who uses the microphone or the camera) is not a
  * notification: none of these hide it, and the page says so.
@@ -49,8 +52,8 @@
 
 enum { ID_DND = 1, ID_DURATION, ID_TEST, ID_APP };
 /* the pop-ups' rows, past the apps' range (ID_APP + NOTIFY_SENDERS_MAX) */
-enum { ID_POPUPS = 200, ID_EDGE, ID_ALIGN, ID_DISTANCE };
-_Static_assert(ID_APP + NOTIFY_SENDERS_MAX < ID_POPUPS && ID_DISTANCE <= PAGE_ID_MAX,
+enum { ID_POPUPS = 200, ID_EDGE, ID_ALIGN, ID_DISTANCE, ID_MEDIA };
+_Static_assert(ID_APP + NOTIFY_SENDERS_MAX < ID_POPUPS && ID_MEDIA <= PAGE_ID_MAX,
                "the pop-ups' ids are their own");
 
 #define REFRESH_MS 2000
@@ -212,6 +215,11 @@ static bool popups(void)
     return settings_get_bool(app.desktop, "notifications", "popups", true);
 }
 
+static bool media_island(void)
+{
+    return settings_get_bool(app.desktop, "notifications", "media_island", true);
+}
+
 static bool until_closed(void)
 {
     return settings_get_bool(app.desktop, "notifications", "toast_until_closed", false);
@@ -296,6 +304,11 @@ static void view_popups(kui_ui *ui, bool can_save)
         strlcpy(detail, "The pointer over a pop-up holds it", sizeof detail);
     part_choices(ui, "How long a pop-up stays", detail, ID_DURATION, labels,
                  PREFS_TOAST_CHOICE_COUNT + 1, choice, can_save && on);
+    part_line(ui);
+    /* not a pop-up: its own switch, whatever the one above says */
+    part_switch(ui, "Show what is playing",
+                "An island while music plays: the pointer over it opens its controls",
+                ID_MEDIA, media_island(), can_save);
     part_close(ui);
     part_note(ui, "X closes a pop-up; a double-click opens the app that sent it. The bell "
                   "keeps every notification, newest first; clicking one there forgets it. "
@@ -405,6 +418,12 @@ static void update(int id, int choice, const struct kui_msg *m)
             app_save_desktop();
         }
         break;
+    case ID_MEDIA:
+        if (m != NULL && (m->value != 0) != media_island()) {
+            settings_set_bool(app.desktop, "notifications", "media_island", m->value != 0);
+            app_save_desktop();
+        }
+        break;
     case ID_EDGE: {
         int edge, align;
         position_rows(position(), &edge, &align);
@@ -443,6 +462,8 @@ const struct page page_notifications = {
                 "Pop-ups|Popups=Pop-ups|Toasts=Pop-ups|Islands=Pop-ups|"
                 "Show pop-up notifications|Position|Alignment|Distance from the panel|"
                 "How long a pop-up stays|How long=How long a pop-up stays|"
+                "Show what is playing|Now playing=Show what is playing|"
+                "Music island=Show what is playing|Media=Show what is playing|"
                 "Until I close it=How long a pop-up stays|"
                 "Send Test Notification|Test notification=Send Test Notification|"
                 "Bell=Behaviour|Alerts=Behaviour|Apps|Block an app=Apps|"

@@ -126,6 +126,7 @@ enum msg {
     MSG_DLG_SUGGEST = MSG_DLG_REMOVE + LIBRARY_MAX_FOLDERS,   /* + index     */
     MSG_TRAY = MSG_DLG_SUGGEST + 16,
     MSG_DROP,                   /* files dragged over the window (K542)     */
+    MSG_MEDIA,                  /* the media island or a media key (K1310)  */
     MSG_COUNT
 };
 /* A tracked element's messages carry no value of the program's, so a queue
@@ -279,6 +280,17 @@ struct app {
     char      title_shown[KUI_TITLE_MAX];
     char      tray_shown[KUI_TRAY_TIP_MAX];
     int       tray_menu_playing;        /* the menu says Pause (1), Play (0), -1 */
+    /* the media session (K1310 step 3; commands.c update_media): what was
+     * last told the desktop, so a SET goes only when something changed */
+    bool      media_on;                 /* a session is up                  */
+    uint8_t   media_state;
+    uint32_t  media_track;              /* the song id told                 */
+    uint32_t  media_position;           /* the position told, ...           */
+    uint64_t  media_told_at;            /* ... at this uptime               */
+    uint64_t  media_length;
+    uint32_t  media_art_track;          /* the cover sent for (0: none yet) */
+    bool      media_art_none;           /* that song has no cover: none sent */
+    uint32_t  media_controls_done;      /* controls obeyed (the self-test)   */
 
     /* What Clear queue took away, for Undo (commands.c). */
     struct play_queue undo_queue;
@@ -414,6 +426,11 @@ void  playback_message_for(const struct song *s, int err, char *out, size_t size
 bool  song_can_play(const struct song *s, char *why, size_t size);
 void  update_title(void);
 void  update_tray(void);
+/* The media session (K1310 step 3): told to the desktop at each change
+ * (update_tray calls it), and a control from the media island or a media
+ * key obeyed. */
+void  update_media(void);
+void  media_control(const struct kui_msg *m);
 void  menu_open_for_row(long row, int32_t x, int32_t y);
 void  menu_open_for_tile(long tile, int32_t x, int32_t y);
 void  menu_close(void);
@@ -443,6 +460,7 @@ const struct gfx_surface *big_note_icon(void);
 uint64_t icons_version(void);
 void  covers_free(void);
 const struct gfx_surface *cover_for(const struct song *s);
+const struct gfx_surface *cover_loaded(const struct song *s);
 bool  visualiser_update(void);      /* true: the levels changed */
 
 /* What a picture painter shows, copied in the view (art.c's painters run
