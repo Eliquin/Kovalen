@@ -119,12 +119,18 @@ OBJECTS     := $(patsubst src/%.c,build/obj/%.o,$(C_SOURCES)) \
 #     for each program
 #   - -Iuser/include for kovalen.h, the user library; -Iuser for the
 #     graphics library's headers ("gfx/gfx.h", "look/look.h", ...)
+#   - stack canaries (-fstack-protector-strong, one guard for all threads
+#     as in the kernel: -mstack-protector-guard=global), set by crt0 from
+#     the kernel's random start bytes before any C code runs
+#     (user/lib/start_random.c; audit 14). Still missing: a random image
+#     base (static-PIE, needs the loader: K1233) and CET (K1234).
 # They share a few files with the kernel: the ABI headers (src/abi/), the
 # string functions and the printf formatter (src/lib/), compiled again with
 # these flags.
 # -----------------------------------------------------------------------------
 USER_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
-               -ffreestanding -fno-stack-protector -fno-stack-check \
+               -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+               -fno-stack-check \
                -fno-PIC -fno-PIE -fno-omit-frame-pointer -m64 -march=x86-64 \
                -fno-tree-loop-distribute-patterns \
                -fcf-protection=none -fno-stack-clash-protection \
@@ -277,7 +283,7 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
-                      maptest memtest nettest permtest pipetest sectest settingstest \
+                      maptest malloctest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest transfertest wmtest \
                       $(ABI_V1_PROGRAMS) $(ABI_V1_ERA_PROGRAMS) \
                       $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))

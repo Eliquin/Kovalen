@@ -15,7 +15,11 @@
 #
 # Always: -static (Kovalen has no dynamic linker), -no-pie (programs load
 # at their link address), 4 KiB pages (no two segments share a page, as
-# the loader insists), code apart from data (W^X), no executable stack.
+# the loader insists), code apart from data (W^X), no executable stack,
+# and stack canaries (-fstack-protector-strong; musl's __init_ssp sets them
+# from the kernel's AT_RANDOM bytes) whatever the build machine's gcc does
+# by default - a later -fno-stack-protector on the command line still
+# wins, for the rare file that must not have them.
 # KOVALEN_MUSL_SYSROOT=<dir> uses another sysroot; KOVALEN_HOST_CC=<cc>
 # another gcc.
 # =============================================================================
@@ -26,5 +30,5 @@ if [ ! -f "$specs" ]; then
     echo "kovalen-musl-gcc: no $specs - run 'make musl' first" >&2
     exit 1
 fi
-exec "${KOVALEN_HOST_CC:-gcc}" -specs "$specs" -static -no-pie "$@" \
+exec "${KOVALEN_HOST_CC:-gcc}" -specs "$specs" -static -no-pie -fstack-protector-strong "$@" \
     -Wl,-z,max-page-size=4096 -Wl,-z,separate-code -Wl,-z,noexecstack

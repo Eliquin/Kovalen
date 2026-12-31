@@ -41,6 +41,26 @@
  *                                  finished new file - it takes its place
  *   .conf missing, .old only       (can't happen; to be safe .old goes back)
  *
+ * LINKS AND OWNERS (audit 14, H1)
+ * The folder may belong to someone else than the program saving: root's
+ * `config --user NAME` repairs the settings in /home/NAME/Settings, a
+ * folder NAME writes. So no file operation here follows a link NAME may
+ * have planted. The folder is opened once per load or save without
+ * following a link at its name, as a FILE_NO_LINKS base, and every file
+ * in it is reached through the confined calls (SYS_FILE_BENEATH), which
+ * refuse any link they meet (-ELOOP) - so the folder, the user file, the
+ * lock, .new and .old are never read, written, renamed, chmod'ed or
+ * chown'ed through a link, and swapping a name between two calls changes
+ * nothing. A link as the file is reported and saving refuses. The new
+ * file is made afresh - deleted first, then created exclusive, no-follow
+ * and private (FILE_PRIVATE: 0600 from the start, readable by nobody else
+ * while the data goes in) - and it takes the old one's place with the
+ * confined replace. Before that it gets the old file's mode and, when
+ * root saves, its owner and group (a new file: mode 0644 and, for root,
+ * the folder's owner), as the kernel's vfs_temp_settle does.
+ * A mode or owner that can't be set fails the save (the old file stays);
+ * FAT and exFAT, which keep no rights per file, are not an error.
+ *
  * THE LOCK
  * A file that is open can't be deleted (vfs.h), and when a program ends -
  * however it ends - the kernel closes its files. So a lock file that CAN be
@@ -62,6 +82,7 @@
 #define RENAME_TRIES     40         /* a reader may have the file open       */
 #define PROBLEMS_MAX     16         /* kept; more are only counted           */
 #define PROBLEM_TEXT_MAX 256
+#define NEW_FILE_MODE    0644u      /* a first save's file (VFS_NEW_FILE_MODE) */
 
 enum op_kind {
     OP_SET,
@@ -79,10 +100,14 @@ struct op {
 struct settings {
     char         domain[SETTINGS_DOMAIN_MAX + 1];
     char         path[SETTINGS_PATH_MAX]; /* /config/<domain>.conf           */
+    char         folder[SETTINGS_PATH_MAX]; /* /config                       */
+    char         name[SETTINGS_DOMAIN_MAX + 8]; /* <domain>.conf             */
     struct doc   defaults;
     struct doc   user;
     bool         user_broken;       /* the file is too big or not text       */
-    int          user_error;        /* why (-EFBIG, -EINVAL)                 */
+    int          user_error;        /* why broken (-EFBIG, -EINVAL), or why
+                                       unreadable (-ELOOP, -EACCES, ...;
+                                       0: there or simply missing)      */
     char        *seen;              /* its text as last read/written (NULL:
                                        there was no file)                    */
     size_t       seen_size;
@@ -132,12 +157,6 @@ static char *dup_text(const char *text)
     return copy;
 }
 
-/* "<path><suffix>" into out (paths here are short: domain <= 32). */
-static void path_with(const struct settings *s, const char *suffix, char *out, size_t size)
-{
-    snprintf(out, size, "%s%s", s->path, suffix);
-}
-
 /* ---------------------------------------------------------- problems -- */
 
 struct problem_context {
@@ -180,20 +199,41 @@ static void drop_user_problems(struct settings *s)
 /* --------------------------------------------------------------- files -- */
 
 /*
- * Read a whole settings file. 0 with *text (malloc'd, '\0'-terminated, may
- * contain no '\0' before the end) and *size; or -ENOENT, -EFBIG (over
- * SETTINGS_FILE_MAX), -EINVAL (a '\0' byte: not a text file), -ENOMEM, or
- * another error from the filesystem.
+ * Every file of the domain is reached BENEATH its folder (LINKS AND
+ * OWNERS above): the folder is opened once per load or save, without
+ * following a link at its own name and as a FILE_NO_LINKS base, and the
+ * names below it go through the confined calls (SYS_FILE_BENEATH), which
+ * meet no link anywhere - a link is -ELOOP - and never leave the folder.
+ * So a link planted as the folder, the file, the lock or the temporary
+ * is refused, never read, written, renamed, chmod'ed or chown'ed through,
+ * and swapping a name between two calls changes nothing either.
  */
-static int read_file(const char *path, char **text_out, size_t *size_out)
+static int open_folder(const struct settings *s)
+{
+    return file_open(s->folder, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS);
+}
+
+/* "<domain>.conf<suffix>" into out (the names are short: domain <= 32). */
+static void name_with(const struct settings *s, const char *suffix, char *out, size_t size)
+{
+    snprintf(out, size, "%s%s", s->name, suffix);
+}
+
+/*
+ * Read a whole settings file from an open handle. 0 with *text (malloc'd,
+ * '\0'-terminated, may contain no '\0' before the end) and *size; or
+ * -EFBIG (over SETTINGS_FILE_MAX), -EINVAL (a '\0' byte: not a text file),
+ * -ENOMEM, or another error from the filesystem. *info_out (may be NULL)
+ * describes the file read. The handle is closed.
+ */
+static int read_handle(int handle, char **text_out, size_t *size_out, struct file_info *info_out)
 {
     *text_out = NULL;
     *size_out = 0;
-    int handle = file_open(path, FILE_READ);
-    if (handle < 0)
-        return handle;
     struct file_info info;
     int err = file_fstat(handle, &info);
+    if (err == 0 && info_out != NULL)
+        *info_out = info;
     if (err == 0 && info.type != FILE_TYPE_FILE)
         err = -EISDIR;
     if (err == 0 && info.size > SETTINGS_FILE_MAX)
@@ -233,17 +273,66 @@ static int read_file(const char *path, char **text_out, size_t *size_out)
     return 0;
 }
 
-static bool exists(const char *path)
+/* The defaults' file by its path (/res/defaults: the system's, read only). */
+static int read_file(const char *path, char **text_out, size_t *size_out)
 {
-    struct file_info info;
-    return file_stat(path, &info) == 0;
+    *text_out = NULL;
+    *size_out = 0;
+    int handle = file_open(path, FILE_READ);
+    return handle < 0 ? handle : read_handle(handle, text_out, size_out, NULL);
 }
 
-/* Write data to path completely (created or emptied first), and sync it
- * (file_sync): on the disk before any name points at it. */
-static int write_file(const char *path, const char *data, size_t size)
+/* The domain's file below the open folder: as read_handle, or -ENOENT,
+ * -ELOOP (a link: never followed). */
+static int read_user_file(const struct settings *s, int base, char **text_out, size_t *size_out,
+                          struct file_info *info_out)
 {
-    int handle = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    *text_out = NULL;
+    *size_out = 0;
+    int handle = file_open_beneath(base, s->name, FILE_READ | FILE_NOFOLLOW);
+    return handle < 0 ? handle : read_handle(handle, text_out, size_out, info_out);
+}
+
+/* Is there anything (a file, a folder, a link) by this name? */
+static bool exists_at(int base, const char *name)
+{
+    struct file_info info;
+    return file_stat_beneath(base, name, false, &info) == 0;
+}
+
+/* Is the name a plain file itself (not a link to one)? */
+static bool plain_file_at(int base, const char *name)
+{
+    struct file_info info;
+    return file_stat_beneath(base, name, false, &info) == 0 && info.type == FILE_TYPE_FILE;
+}
+
+static int delete_patiently(int base, const char *name)
+{
+    int err = -EBUSY;
+    for (int i = 0; i < RENAME_TRIES && err == -EBUSY; i++) {
+        err = file_delete_beneath(base, name);
+        if (err == -EBUSY)
+            sleep_ms(LOCK_STEP_MS);
+    }
+    return err == -ENOENT ? 0 : err;
+}
+
+/* Write data to a NEW file `name` completely, and sync it (file_sync): on
+ * the disk before any name points at it. Whatever has the name is deleted
+ * first (a leftover, or a link: deleting a link removes the link, never
+ * what it names), then the file is made exclusive - so never a file or
+ * link someone put there meanwhile - and private (see LINKS AND OWNERS). */
+static int write_file_at(int base, const char *name, const char *data, size_t size)
+{
+    int handle = -EEXIST;
+    for (int tries = 0; tries < 3 && handle == -EEXIST; tries++) {
+        int err = delete_patiently(base, name);
+        if (err < 0)
+            return err;
+        handle = file_open_beneath(base, name, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE |
+                                                   FILE_NOFOLLOW | FILE_PRIVATE);
+    }
     if (handle < 0)
         return handle;
     int err = 0;
@@ -268,13 +357,14 @@ static int write_file(const char *path, const char *data, size_t size)
     return err;
 }
 
-/* Replace `to` with `from` in one step (file_replace), waiting a little
+/* Replace `to` with `from` in one step (SYS_FILE_REPLACE, confined: a
+ * link as `to` is refused, never replaced through), waiting a little
  * while someone has either open (-EBUSY on FAT and exFAT). */
-static int replace_patiently(const char *from, const char *to)
+static int replace_patiently(int base, const char *from, const char *to)
 {
     int err = -EBUSY;
     for (int i = 0; i < RENAME_TRIES && err == -EBUSY; i++) {
-        err = file_replace(from, to);
+        err = file_replace_beneath(base, from, to, NULL);
         if (err == -EBUSY)
             sleep_ms(LOCK_STEP_MS);
     }
@@ -283,45 +373,35 @@ static int replace_patiently(const char *from, const char *to)
 
 /* Rename, waiting a little while someone has the file open (a program
  * reading its settings at that very moment: -EBUSY). */
-static int rename_patiently(const char *from, const char *to)
+static int rename_patiently(int base, const char *from, const char *to)
 {
     int err = -EBUSY;
     for (int i = 0; i < RENAME_TRIES && err == -EBUSY; i++) {
-        err = file_rename(from, to);
+        err = file_rename_beneath(base, from, to);
         if (err == -EBUSY)
             sleep_ms(LOCK_STEP_MS);
     }
     return err;
 }
 
-static int delete_patiently(const char *path)
-{
-    int err = -EBUSY;
-    for (int i = 0; i < RENAME_TRIES && err == -EBUSY; i++) {
-        err = file_delete(path);
-        if (err == -EBUSY)
-            sleep_ms(LOCK_STEP_MS);
-    }
-    return err == -ENOENT ? 0 : err;
-}
-
 /* ---------------------------------------------------------------- lock -- */
 
 /* Take the domain's lock: returns the open lock file's handle, or -EBUSY
- * (someone holds it for too long), -EROFS, -ENOENT (no /config), ... */
-static int lock_domain(const struct settings *s)
+ * (someone holds it for too long), -EROFS, ... */
+static int lock_domain(const struct settings *s, int base)
 {
-    char path[SETTINGS_PATH_MAX + 8];
-    path_with(s, ".lock", path, sizeof path);
+    char name[SETTINGS_DOMAIN_MAX + 16];
+    name_with(s, ".lock", name, sizeof name);
     uint64_t start = uptime_ms();
     for (;;) {
-        int handle = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+        int handle = file_open_beneath(base, name, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE |
+                                                       FILE_NOFOLLOW | FILE_PRIVATE);
         if (handle >= 0)
             return handle;
         if (handle != -EEXIST)
             return handle;
         /* Deletable means nobody has it open: its owner is gone. */
-        int err = file_delete(path);
+        int err = file_delete_beneath(base, name);
         if (err == 0 || err == -ENOENT)
             continue;
         if (err != -EBUSY)
@@ -338,29 +418,31 @@ void settings_set_lock_wait(struct settings *s, uint32_t ms)
         s->lock_wait_ms = ms;
 }
 
-static void unlock_domain(const struct settings *s, int handle)
+static void unlock_domain(const struct settings *s, int base, int handle)
 {
-    char path[SETTINGS_PATH_MAX + 8];
-    path_with(s, ".lock", path, sizeof path);
+    char name[SETTINGS_DOMAIN_MAX + 16];
+    name_with(s, ".lock", name, sizeof name);
     handle_close(handle);
-    file_delete(path);              /* if this fails the next one cleans up */
+    file_delete_beneath(base, name);    /* if this fails the next one cleans up */
 }
 
 /* Lock held: put the files right after an interrupted save (see the top
  * of this file). */
-static void recover_locked(const struct settings *s)
+static void recover_locked(const struct settings *s, int base)
 {
-    char new_path[SETTINGS_PATH_MAX + 8], old_path[SETTINGS_PATH_MAX + 8];
-    path_with(s, ".new", new_path, sizeof new_path);
-    path_with(s, ".old", old_path, sizeof old_path);
-    if (!exists(s->path) && exists(old_path)) {
-        if (exists(new_path))
-            rename_patiently(new_path, s->path);
+    char new_name[SETTINGS_DOMAIN_MAX + 16], old_name[SETTINGS_DOMAIN_MAX + 16];
+    name_with(s, ".new", new_name, sizeof new_name);
+    name_with(s, ".old", old_name, sizeof old_name);
+    /* Only plain files are put back: a link planted as .new or .old must
+     * never become the settings file (it is deleted below). */
+    if (!exists_at(base, s->name) && plain_file_at(base, old_name)) {
+        if (plain_file_at(base, new_name))
+            rename_patiently(base, new_name, s->name);
         else
-            rename_patiently(old_path, s->path);
+            rename_patiently(base, old_name, s->name);
     }
-    delete_patiently(new_path);
-    delete_patiently(old_path);
+    delete_patiently(base, new_name);
+    delete_patiently(base, old_name);
 }
 
 /* ------------------------------------------------------------- loading -- */
@@ -373,50 +455,76 @@ static int parse_into(struct settings *s, struct doc *out, const char *path, con
     return settings_doc_parse(out, text, size, add_problem, &pc);
 }
 
-static void apply_op(struct doc *d, const struct op *o)
+/*
+ * Apply one op to a doc: 0, or the error with that op not applied -
+ * -ENOMEM, or -ENOSPC when the doc is another than the one the op was
+ * checked against (the file as re-read by a load or a save) and is full
+ * (SETTINGS_ENTRIES_MAX, reached by another program's save meanwhile).
+ * The callers then keep every op pending (audit 14, M1: a save used to
+ * drop the change and report success).
+ */
+static int apply_op(struct doc *d, const struct op *o)
 {
-    /* Applying to the doc the ops were checked against can't fail except
-     * for memory; a failure here means the doc keeps the older value - the
-     * op itself stays in the log, so the next save tries again. */
     switch (o->kind) {
     case OP_SET:
-        settings_doc_set(d, o->section, o->key, &o->value);
-        break;
+        return settings_doc_set(d, o->section, o->key, &o->value);
     case OP_REMOVE:
         settings_doc_remove(d, o->section, o->key);
-        break;
+        return 0;
     case OP_REMOVE_ALL:
         settings_doc_free(d);
-        break;
+        return 0;
     }
+    return -EINVAL;
+}
+
+/* Every pending op, in order; the first error stops it. */
+static int apply_ops(const struct settings *s, struct doc *d)
+{
+    for (size_t i = 0; i < s->op_count; i++) {
+        int err = apply_op(d, &s->ops[i]);
+        if (err < 0)
+            return err;
+    }
+    return 0;
 }
 
 /*
  * Read the user's file into s->user (with the pending ops applied on top),
- * replacing what was there. Returns 0, or an error with s unchanged:
- * -ENOMEM, or -EAGAIN when a save is in progress (try later).
+ * replacing what was there. Returns 0, or an error with s's values
+ * unchanged: -ENOMEM, -ENOSPC (a pending change doesn't fit in the file
+ * as it is now: it stays pending, settings_save reports it), or -EAGAIN
+ * when a save is in progress (try later). A link as the file is not
+ * followed: it reads as "can't be read (ELOOP)" (LINKS AND OWNERS).
  */
 static int load_user(struct settings *s, bool *changed)
 {
     *changed = false;
-    char *text;
-    size_t size;
-    int err = read_file(s->path, &text, &size);
-    if (err == -ENOENT) {
+    char *text = NULL;
+    size_t size = 0;
+    /* A folder that isn't there (yet) reads as a missing file; a link as
+     * the folder as a link (-ELOOP). */
+    int base = open_folder(s);
+    int err = base < 0 ? base : read_user_file(s, base, &text, &size, NULL);
+    if (err == -ENOENT && base >= 0) {
         /* Missing in the middle of someone's save? Then look later. */
-        char old_path[SETTINGS_PATH_MAX + 8];
-        path_with(s, ".old", old_path, sizeof old_path);
-        if (exists(old_path)) {
+        char old_name[SETTINGS_DOMAIN_MAX + 16];
+        name_with(s, ".old", old_name, sizeof old_name);
+        if (exists_at(base, old_name)) {
             /* A save is in progress - or crashed. If nobody holds the
              * lock, put things right now. */
-            int lock = lock_domain(s);
-            if (lock < 0)
+            int lock = lock_domain(s, base);
+            if (lock < 0) {
+                handle_close(base);
                 return -EAGAIN;
-            recover_locked(s);
-            unlock_domain(s, lock);
-            err = read_file(s->path, &text, &size);
+            }
+            recover_locked(s, base);
+            unlock_domain(s, base, lock);
+            err = read_user_file(s, base, &text, &size, NULL);
         }
     }
+    if (base >= 0)
+        handle_close(base);
     if (err == -ENOMEM)
         return -ENOMEM;
 
@@ -424,7 +532,10 @@ static int load_user(struct settings *s, bool *changed)
     bool broken = err == -EFBIG || err == -EINVAL;
     /* Unchanged since we last looked? */
     if (!broken && s->user_broken == false) {
-        if (missing && s->seen == NULL)
+        /* Still missing for the same reason: nothing new. (A file that
+         * can't be read - a link, say - is reported on the first load
+         * too, not only when it changes.) */
+        if (missing && s->seen == NULL && s->user_error == (err == -ENOENT ? 0 : err))
             return 0;
         if (!missing && s->seen != NULL && s->seen_size == size &&
             memcmp(s->seen, text, size) == 0) {
@@ -441,7 +552,12 @@ static int load_user(struct settings *s, bool *changed)
         free(text);
         return -ENOMEM;
     }
-    if (missing && err != -ENOENT) {
+    if (missing && err == -ELOOP) {
+        struct problem_context pc = { s, s->path };
+        add_problem(&pc, 0, "is a link, or in a folder that is one, which is never followed "
+                            "(a settings file must be a file of its own): using the "
+                            "defaults, and saving refuses");
+    } else if (missing && err != -ENOENT) {
         struct problem_context pc = { s, s->path };
         char message[96];
         snprintf(message, sizeof message, "can't be read (%s); using the defaults",
@@ -454,8 +570,12 @@ static int load_user(struct settings *s, bool *changed)
                                 ? "is bigger than 64 KiB: ignored (and not changed by saving)"
                                 : "is not a text file: ignored (and not changed by saving)");
     }
-    for (size_t i = 0; i < s->op_count; i++)
-        apply_op(&fresh, &s->ops[i]);
+    int applied = apply_ops(s, &fresh);
+    if (applied < 0) {
+        settings_doc_free(&fresh);
+        free(text);
+        return applied;
+    }
 
     settings_doc_free(&s->user);
     s->user = fresh;
@@ -465,7 +585,7 @@ static int load_user(struct settings *s, bool *changed)
     if (missing || broken)
         free(text);
     s->user_broken = broken;
-    s->user_error = broken ? err : 0;
+    s->user_error = broken || (missing && err != -ENOENT) ? err : 0;
     *changed = true;
     return 0;
 }
@@ -485,6 +605,8 @@ struct settings *settings_open_in(const char *folder, const char *domain)
         return NULL;
     memcpy(s->domain, domain, strlen(domain) + 1);
     snprintf(s->path, sizeof s->path, "%s/%s.conf", folder, domain);
+    snprintf(s->folder, sizeof s->folder, "%s", folder);
+    snprintf(s->name, sizeof s->name, "%s.conf", domain);
 
     char defaults_path[80];
     snprintf(defaults_path, sizeof defaults_path, SETTINGS_DEFAULTS "/%s.conf", domain);
@@ -845,22 +967,63 @@ bool settings_dirty(const struct settings *s)
     return s != NULL && s->op_count > 0;
 }
 
-/* Lock held. Write `text` as the domain's file, atomically (see the top
- * of this file); text == NULL deletes the file instead. */
-static int replace_locked(const struct settings *s, const char *text, size_t size)
+/* -ENOSYS (FAT, exFAT: the place decides the rights) is not an error. */
+static int rights_result(int err)
 {
-    char new_path[SETTINGS_PATH_MAX + 8];
-    path_with(s, ".new", new_path, sizeof new_path);
+    return err == -ENOSYS ? 0 : err;
+}
+
+/*
+ * The finished new file gets the rights the settings file should keep
+ * (LINKS AND OWNERS): the old file's mode, owner and group, or for a first
+ * save NEW_FILE_MODE and the folder's owner. Owners are only given by
+ * root (no one else may give a file away); another account's save makes
+ * the file its own, as any save by replacing does. Both go beneath the
+ * folder: a link swapped in as the temporary is refused (-ELOOP), never
+ * chown'ed or chmod'ed through.
+ */
+static int settle_rights(int base, const char *new_name, const struct file_info *old)
+{
+    uint32_t mode = old != NULL ? old->mode & FILE_MODE_BITS : NEW_FILE_MODE;
+    struct account_entry me;
+    int err = identity(&me);
+    if (err == 0 && me.uid == 0) {
+        struct file_info owner;
+        if (old != NULL)
+            owner = *old;
+        else
+            err = file_fstat(base, &owner);     /* the folder's owner */
+        struct file_info now;
+        if (err == 0)
+            err = file_stat_beneath(base, new_name, false, &now);
+        if (err == 0 && (now.uid != owner.uid || now.gid != owner.gid))
+            err = rights_result(file_chown_beneath(base, new_name, owner.uid, owner.gid));
+    }
+    if (err == 0)
+        err = rights_result(file_chmod_beneath(base, new_name, mode));
+    return err;
+}
+
+/* Lock held. Write `text` as the domain's file, atomically (see the top
+ * of this file), with the rights of `old` (the file it replaces; NULL:
+ * there is none); text == NULL deletes the file instead. */
+static int replace_locked(const struct settings *s, int base, const char *text, size_t size,
+                          const struct file_info *old)
+{
+    char new_name[SETTINGS_DOMAIN_MAX + 16];
+    name_with(s, ".new", new_name, sizeof new_name);
     if (text == NULL) {
-        int err = delete_patiently(s->path);
+        int err = delete_patiently(base, s->name);
         fs_sync();
         return err;
     }
-    int err = write_file(new_path, text, size);  /* .new is on the disk before ... */
+    int err = write_file_at(base, new_name, text, size); /* .new is on the disk before ... */
     if (err == 0)
-        err = replace_patiently(new_path, s->path); /* ... it takes the name, at once */
+        err = settle_rights(base, new_name, old);
+    if (err == 0)
+        err = replace_patiently(base, new_name, s->name); /* ... it takes the name, at once */
     if (err < 0)
-        file_delete(new_path);                      /* never in place: the old stays */
+        file_delete_beneath(base, new_name);              /* never in place: the old stays */
     return err;
 }
 
@@ -870,15 +1033,21 @@ int settings_save(struct settings *s)
         return -EINVAL;
     if (s->op_count == 0)
         return 0;
-    int lock = lock_domain(s);
-    if (lock < 0)
+    int base = open_folder(s);
+    if (base < 0)
+        return base;                    /* -ELOOP: the folder is a link */
+    int lock = lock_domain(s, base);
+    if (lock < 0) {
+        handle_close(base);
         return lock;
-    recover_locked(s);
+    }
+    recover_locked(s, base);
 
     /* The file as it is now (someone may have saved since we read it). */
     char *text = NULL;
     size_t size = 0;
-    int err = read_file(s->path, &text, &size);
+    struct file_info old = { 0 };
+    int err = read_user_file(s, base, &text, &size, &old);
     bool starts_empty = s->ops[0].kind == OP_REMOVE_ALL;
     struct doc merged = { 0 };
     bool missing = err == -ENOENT;
@@ -899,14 +1068,18 @@ int settings_save(struct settings *s)
     }
     if (err < 0)
         goto unlock;
-    for (size_t i = 0; i < s->op_count; i++)
-        apply_op(&merged, &s->ops[i]);
+    /* A change that can't be applied to the file as it is now (it is full:
+     * another program saved meanwhile) fails the save: nothing is written
+     * and every change stays pending (audit 14, M1). */
+    err = apply_ops(s, &merged);
+    if (err < 0)
+        goto unlock;
 
     char *out = NULL;
     size_t out_size = 0;
     if (merged.entries == 0 && starts_empty) {
         /* Back to the defaults: no file at all. */
-        err = missing ? 0 : replace_locked(s, NULL, 0);
+        err = missing ? 0 : replace_locked(s, base, NULL, 0, NULL);
     } else {
         out = settings_doc_write(&merged, &out_size);
         if (out == NULL)
@@ -914,7 +1087,7 @@ int settings_save(struct settings *s)
         else if (out_size > SETTINGS_FILE_MAX)
             err = -EFBIG;               /* couldn't be read back           */
         else
-            err = replace_locked(s, out, out_size);
+            err = replace_locked(s, base, out, out_size, missing ? NULL : &old);
     }
     if (err == 0) {
         /* Saved: what is in the file is what we have. */
@@ -936,7 +1109,8 @@ int settings_save(struct settings *s)
 unlock:
     settings_doc_free(&merged);
     free(text);
-    unlock_domain(s, lock);
+    unlock_domain(s, base, lock);
+    handle_close(base);
     return err;
 }
 

@@ -76,6 +76,18 @@ KTEST(signaltest_passes)
     KCHECK_EQ(futex_waiters(), 0);
 }
 
+/* Audit 14, M3: a handler that prints, arriving while its own thread gives
+ * stdio's output lock back, used to find the depth already 0, wait for the
+ * lock its thread still held, and hang the program for good. */
+KTEST(a_handler_printing_while_its_thread_releases_stdio_does_not_hang)
+{
+    const char *argv[] = { "signaltest", "printrelease" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), 0);
+}
+
 /* A program without a SIGTERM handler ends at once, as before signals. */
 KTEST(a_polite_stop_ends_a_program_without_a_handler_at_once)
 {

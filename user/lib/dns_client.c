@@ -13,6 +13,9 @@
  */
 #include "dns.h"
 #include "settings.h"
+#ifdef KOVALEN_MUSL
+#include <pthread.h>
+#endif
 
 #define DEFAULT_TIMEOUT_MS  5000
 #define FIRST_WAIT_MS       1000        /* per question; doubles each round */
@@ -21,7 +24,26 @@
 #define HOSTS_FILE          "/config/hosts"
 #define HOSTS_MAX_BYTES     16384
 
+/*
+ * The cache is the process's, shared by its threads: tcp_connect and
+ * kv_tls_connect (which promises that different connections may be used
+ * from different threads, kv_tls.h) both come here. lib/dns.c's get and
+ * put read and write an entry field by field, so a lock keeps one
+ * thread from reading another's half-written answer - a name paired with
+ * another name's address (audit 14, R4-M3). It is held only around the
+ * cache, never while a server is asked. The musl build has musl's
+ * threads, so musl's mutex; a native program the user library's.
+ */
 static struct dns_cache cache;
+#ifdef KOVALEN_MUSL
+static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+#define CACHE_LOCK()   pthread_mutex_lock(&cache_lock)
+#define CACHE_UNLOCK() pthread_mutex_unlock(&cache_lock)
+#else
+static mutex_t cache_lock = MUTEX_INIT;
+#define CACHE_LOCK()   mutex_lock(&cache_lock)
+#define CACHE_UNLOCK() mutex_unlock(&cache_lock)
+#endif
 
 /* ------------------------------------------------------------ helpers -- */
 
@@ -363,14 +385,21 @@ static int ask_servers(const char *name, const struct dns_options *o, uint64_t d
 static int lookup_name(const char *name, const struct dns_options *o, uint64_t deadline,
                        struct dns_lookup_result *out)
 {
-    if (!o->no_cache && dns_cache_get(&cache, name, o->type, uptime_ms(), &out->answer)) {
-        out->from_cache = true;
-        return answer_result(&out->answer);
+    if (!o->no_cache) {
+        CACHE_LOCK();
+        bool found = dns_cache_get(&cache, name, o->type, uptime_ms(), &out->answer);
+        CACHE_UNLOCK();
+        if (found) {
+            out->from_cache = true;
+            return answer_result(&out->answer);
+        }
     }
     int err = ask_servers(name, o, deadline, out);
     if (err < 0)
         return err;
+    CACHE_LOCK();
     dns_cache_put(&cache, name, o->type, &out->answer, uptime_ms());
+    CACHE_UNLOCK();
     return answer_result(&out->answer);
 }
 
@@ -441,6 +470,10 @@ int dns_lookup(const char *host, const struct dns_options *options,
     if (host == NULL || (o.type != DNS_TYPE_A && o.type != DNS_TYPE_AAAA))
         return -EINVAL;
     uint64_t start = uptime_ms();
+    /* The deadline saturates: TIMEOUT_FOREVER (tcp_connect accepts it) or
+     * any huge timeout means "no deadline", not one that wrapped round to
+     * the past and failed every lookup at once (audit 14, L5). */
+    uint64_t deadline = o.timeout_ms > UINT64_MAX - start ? UINT64_MAX : start + o.timeout_ms;
     if (dns_is_localhost_name(host))
         return localhost_answer(host, &o, out);
     if (local_answer(host, &o, out))
@@ -459,13 +492,13 @@ int dns_lookup(const char *host, const struct dns_options *options,
     }
     int err = -ENOENT;
     if (qualify) {
-        err = lookup_name(qualified, &o, start + o.timeout_ms, out);
+        err = lookup_name(qualified, &o, deadline, out);
         if (err == -ENOENT || err == -ENODATA) {
             memset(out, 0, sizeof *out);
-            err = lookup_name(host, &o, start + o.timeout_ms, out);
+            err = lookup_name(host, &o, deadline, out);
         }
     } else {
-        err = lookup_name(host, &o, start + o.timeout_ms, out);
+        err = lookup_name(host, &o, deadline, out);
     }
     out->elapsed_ms = uptime_ms() - start;
     return err;

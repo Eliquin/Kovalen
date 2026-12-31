@@ -19,7 +19,8 @@
  * number each thread gets on first use) - taking a free one is one
  * atomic compare-and-swap, no system call; only contention sleeps in the
  * kernel (SYS_FUTEX). It is RECURSIVE per thread, counted in a
- * thread-local depth that goes up BEFORE the lock is taken (why: below).
+ * thread-local depth that goes up BEFORE the lock is taken and comes down
+ * only AFTER it is given back (why: below).
  * A program that builds one line from several calls holds it around
  * them with stdio_lock / stdio_unlock (kovalen.h), like C's flockfile.
  *
@@ -28,7 +29,13 @@
  * that interrupts its thread inside printf finds the depth already above
  * zero and goes on without waiting (it may land in the middle of the line
  * the interrupted printf was writing, or, if the thread had not got the
- * lock yet, between another thread's pieces). Nothing in stdio keeps
+ * lock yet or has just given it back, between another thread's pieces).
+ * The depth is above zero for the WHOLE time the thread may hold the
+ * lock: it was once lowered first and the lock given back after, and a
+ * handler arriving between the two found depth 0, asked for the lock its
+ * own thread still held and slept forever (audit 14, M3). The order is
+ * kept by compiler signal fences (a handler runs on the same CPU thread,
+ * so no CPU fence is needed). Nothing in stdio keeps
  * shared state that a handler could damage (each printf formats into its
  * own buffer on the stack). getchar and readline are NOT safe in a
  * handler (they share the keyboard buffer); neither are malloc and the
@@ -48,7 +55,7 @@ struct recursive_lock {
 static struct recursive_lock output_lock, input_lock;
 static uint32_t next_token;                 /* tokens handed out so far */
 static __thread uint32_t my_token;
-static __thread uint32_t output_depth, input_depth;
+static __thread volatile uint32_t output_depth, input_depth;
 
 /* This thread's token: 1, 2, 3, ... (wraps after 2^31 threads, by when
  * the first ones are long gone). */
@@ -99,28 +106,56 @@ static void lock_give(struct recursive_lock *l)
  * printing why) there are no other threads: no lock needed. */
 extern bool tls_ready;
 
+/* Tests only (stdiotest in signaltest): called while this thread gives
+ * the output lock back, where a signal used to deadlock (audit 14, M3). */
+void (*stdio_release_hook_for_tests)(void);
+
+/* Depth up, then (from 0) the lock: a handler in between sees depth > 0. */
+static void enter(struct recursive_lock *l, volatile uint32_t *depth)
+{
+    uint32_t was = *depth;
+    *depth = was + 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (was == 0)
+        lock_take(l);
+}
+
+/* The lock back (at depth 1), THEN depth down: depth > 0 the whole time
+ * the lock may be this thread's. */
+static void leave(struct recursive_lock *l, volatile uint32_t *depth)
+{
+    uint32_t was = *depth;
+    if (was == 1) {
+        lock_give(l);
+        if (stdio_release_hook_for_tests != NULL && l == &output_lock)
+            stdio_release_hook_for_tests();
+    }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    *depth = was - 1;
+}
+
 static void output_begin(void)
 {
-    if (tls_ready && output_depth++ == 0)
-        lock_take(&output_lock);
+    if (tls_ready)
+        enter(&output_lock, &output_depth);
 }
 
 static void output_end(void)
 {
-    if (tls_ready && --output_depth == 0)
-        lock_give(&output_lock);
+    if (tls_ready)
+        leave(&output_lock, &output_depth);
 }
 
 static void keyboard_begin(void)
 {
-    if (tls_ready && input_depth++ == 0)
-        lock_take(&input_lock);
+    if (tls_ready)
+        enter(&input_lock, &input_depth);
 }
 
 static void keyboard_end(void)
 {
-    if (tls_ready && --input_depth == 0)
-        lock_give(&input_lock);
+    if (tls_ready)
+        leave(&input_lock, &input_depth);
 }
 
 void stdio_lock(void)

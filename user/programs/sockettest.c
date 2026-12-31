@@ -508,6 +508,103 @@ static void test_list_and_dns(void)
     /* No server there at all: refused. */
     o.port = 9;
     EXPECT(dns_lookup("example.org", &o, &r), -ECONNREFUSED);
+    /* An unbounded timeout (tcp_connect takes TIMEOUT_FOREVER) asks the
+     * server too: the deadline once wrapped round to the past, and every
+     * such lookup failed at once with -ETIMEDOUT, asking nobody (audit
+     * 14, L5). */
+    o.timeout_ms = TIMEOUT_FOREVER;
+    EXPECT(dns_lookup("example.org", &o, &r), -ECONNREFUSED);
+    CHECK(r.attempts >= 1);
+}
+
+/* ------------------------------------------------- the DNS cache, threads -- */
+
+/* A DNS "server" on loopback answering every A question about "nNN.test"
+ * with 10.99.0.NN, with a TTL of a minute - so answers go into the cache. */
+static volatile bool dns_server_stop;
+
+static int fake_dns_server(void *argument)
+{
+    int s = *(int *)argument;
+    socket_setopt(s, SOCKET_OPT_RECV_TIMEOUT, 100);
+    while (!dns_server_stop) {
+        uint8_t m[512 + 16];
+        struct socket_address from;
+        long n = socket_recvfrom(s, m, 512, &from);
+        if (n < 12 + 5 + 4 || m[12] < 2 || m[13] != 'n' || 12 + 1 + m[12] > n)
+            continue;                           /* a time-out, or not ours */
+        unsigned number = 0;
+        for (unsigned i = 14; i < 13u + m[12]; i++)
+            number = number * 10 + (unsigned)(m[i] - '0');
+        m[2] = 0x81;                            /* an answer, recursion asked */
+        m[3] = 0x80;                            /* ... and available, no error */
+        m[6] = 0;
+        m[7] = 1;                               /* one answer */
+        static const uint8_t record[] = { 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 99, 0 };
+        memcpy(m + n, record, sizeof record);
+        m[n + sizeof record] = (uint8_t)number;
+        socket_sendto(s, m, (size_t)n + sizeof record + 1, from.address, from.port);
+    }
+    return 0;
+}
+
+#define DNS_THREADS  4
+#define DNS_ROUNDS   400
+#define DNS_NAMES    48                         /* more than the cache's 32 */
+
+static uint16_t dns_server_port;
+static volatile int dns_wrong;
+
+static int dns_client_thread(void *argument)
+{
+    int number = (int)(intptr_t)argument;
+    struct dns_options o = { .server = LOOPBACK, .port = dns_server_port, .timeout_ms = 2000 };
+    for (int i = 0; i < DNS_ROUNDS; i++) {
+        int k = (number * 13 + i * 7) % DNS_NAMES;
+        char name[16];
+        snprintf(name, sizeof name, "n%d.test", k);
+        struct dns_lookup_result r;
+        int err = dns_lookup(name, &o, &r);
+        if (err != 0 || r.answer.count != 1 ||
+            r.answer.addresses[0] != NET_IPV4(10, 99, 0, (uint32_t)k)) {
+            printf("sockettest: FAILED: thread %d, %s: %d, %u address(es), first %x%s\n",
+                   number, name, err, (unsigned)r.answer.count,
+                   (unsigned)r.answer.addresses[0], r.from_cache ? " (cache)" : "");
+            __atomic_add_fetch(&dns_wrong, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The resolver's cache is the process's: threads resolving at once must
+ * each get their own name's address, never another's half-written entry
+ * (audit 14, R4-M3: no lock). Many names, so entries are replaced all the
+ * time while others read. */
+static void test_dns_cache_threads(void)
+{
+    int s = udp_open(0);
+    CHECK(s >= 0);
+    if (s < 0)
+        return;
+    struct socket_address where;
+    EXPECT(socket_name(s, false, &where), 0);
+    dns_server_port = where.port;
+    dns_server_stop = false;
+    thread_t server;
+    EXPECT(thread_create(&server, fake_dns_server, &s), 0);
+    thread_t clients[DNS_THREADS];
+    for (int i = 0; i < DNS_THREADS; i++)
+        EXPECT(thread_create(&clients[i], dns_client_thread, (void *)(intptr_t)i), 0);
+    for (int i = 0; i < DNS_THREADS; i++) {
+        int code = -1;
+        EXPECT(thread_join(clients[i], &code), 0);
+        EXPECT(code, 0);
+    }
+    dns_server_stop = true;
+    EXPECT(thread_join(server, NULL), 0);
+    EXPECT(dns_wrong, 0);
+    handle_close(s);
 }
 
 /* ------------------------------------------------------------ hold -- */
@@ -710,6 +807,7 @@ int main(int argc, char **argv)
     test_many_connections();
     test_udp();
     test_list_and_dns();
+    test_dns_cache_threads();
     if (failures == 0)
         printf("sockettest: all checks passed\n");
     return failures;

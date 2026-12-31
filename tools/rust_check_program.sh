@@ -75,6 +75,14 @@ trap 'rm -f "$tmp/libc" "$tmp/disasm" "$tmp/callers" "$tmp/left" "$tmp/local" "$
 nm --defined-only "$libc" 2> /dev/null | awk 'NF == 3 && $2 ~ /^[TtWi]$/ { print $3 }' |
     sort -u > "$tmp/libc"
 [ -s "$tmp/libc" ] || fail "no functions read from $libc"
+# And Kovalen's start file beside it (crt1.o): its _start sets a temporary
+# thread pointer with one Kovalen system call before musl's start code
+# runs (crt_arch.h; audit 14, stack canaries).
+crt1=$(dirname "$libc")/crt1.o
+if [ -f "$crt1" ]; then
+    nm --defined-only "$crt1" 2> /dev/null | awk 'NF == 3 && $2 ~ /^[TtWi]$/ { print $3 }' |
+        sort -u -o "$tmp/libc" "$tmp/libc" -
+fi
 if [ $# -gt 0 ]; then
     nm --defined-only "$@" 2> /dev/null | awk 'NF == 3 && $2 ~ /^[TWi]$/ { print $3 }' |
         sort -u -o "$tmp/libc" "$tmp/libc" -

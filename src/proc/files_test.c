@@ -8,7 +8,7 @@
  * against read-only /res and /bin), prints every check that fails, and
  * exits with 0 only if all passed. This test starts it like any other
  * program and checks that exit code - the same pattern as syscalltest
- * and memtest in proc_test.c.
+ * and malloctest in proc_test.c.
  *
  * It also checks the self-test cleaned up after itself (nothing left in
  * /tmp or /) and that it leaked no kernel memory. The self-test hashes

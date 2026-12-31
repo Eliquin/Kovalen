@@ -483,7 +483,7 @@ FILE_SYSCALL(sys_file_replace)
  * a3 the path below it, a4/a5 per op. */
 FILE_SYSCALL(sys_file_beneath)
 {
-    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_DETAILS)
+    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_CHOWN)
         return -EINVAL;
     uint32_t op = (uint32_t)a1;
     /* What each op takes; the rest must be 0. */
@@ -491,12 +491,12 @@ FILE_SYSCALL(sys_file_beneath)
                    op == FILE_BENEATH_DETAILS ||
                    op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE ||
                    op == FILE_BENEATH_SYMLINK || op == FILE_BENEATH_READLINK ||
-                   op == FILE_BENEATH_CHMOD;
+                   op == FILE_BENEATH_CHMOD || op == FILE_BENEATH_CHOWN;
     bool same_as = op == FILE_BENEATH_OPEN && (a4 & FILE_SAME_AS) != 0;
     bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS ||
                    op == FILE_BENEATH_REPLACE || op == FILE_BENEATH_UNLINK ||
                    op == FILE_BENEATH_RENAME ||
-                   op == FILE_BENEATH_READLINK || same_as;
+                   op == FILE_BENEATH_READLINK || op == FILE_BENEATH_CHOWN || same_as;
     if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
         return -EINVAL;
     if (op == FILE_BENEATH_OPEN &&
@@ -511,7 +511,8 @@ FILE_SYSCALL(sys_file_beneath)
     if ((op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS) && a5 > 1)
         return -EINVAL;
     if ((op == FILE_BENEATH_SYMLINK && a4 == 0) || (op == FILE_BENEATH_READLINK && (a4 == 0 || a5 == 0)) ||
-        (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)))
+        (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)) ||
+        (op == FILE_BENEATH_CHOWN && (a4 > UINT32_MAX || a5 > UINT32_MAX)))
         return -EINVAL;
     struct file_replace_expect expect;
     /* REPLACE: what `to` must be; UNLINK and RENAME (K820): what `path`
@@ -606,6 +607,9 @@ FILE_SYSCALL(sys_file_beneath)
                 result = -EFAULT;
             break;
         case FILE_BENEATH_CHMOD:   result = vfs_chmod_beneath(base, path, (uint32_t)a4); break;
+        case FILE_BENEATH_CHOWN:
+            result = vfs_chown_beneath(base, path, (uint32_t)a4, (uint32_t)a5);
+            break;
         }
         kobject_put(object);
     }

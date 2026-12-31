@@ -213,6 +213,12 @@ struct file_replace_expect {
  *   CHMOD    a = the FILE_MODE_* bits, b = 0 (a link: -ELOOP) -> 0
  *   DETAILS  a = struct file_details *, b = 1 follow / 0 not: STAT with
  *            every time to the nanosecond (as FILE_TIMES_STAT) -> 0
+ *   CHOWN    a = uid, b = gid: root only (-EPERM), as SYS_CHOWN (-EINVAL
+ *            for an account or group that doesn't exist, -ENOSYS where the
+ *            volume keeps no owners), but a link: -ELOOP - so a saver
+ *            running as root gives its temporary to the old file's owner
+ *            without following a link someone swapped in by that name
+ *            meanwhile (audit 14: SYS_CHOWN follows)      -> 0
  * Arguments an op doesn't use must be 0 (-EINVAL).
  */
 #define FILE_BENEATH_OPEN     1u
@@ -228,6 +234,7 @@ struct file_replace_expect {
 #define FILE_BENEATH_READLINK 9u
 #define FILE_BENEATH_CHMOD    10u
 #define FILE_BENEATH_DETAILS  11u
+#define FILE_BENEATH_CHOWN    12u     /* audit 14: an app interface addition */
 
 /*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of

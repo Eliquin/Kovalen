@@ -3622,6 +3622,32 @@ int vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode)
     return beneath_name_call(base, path, &call);
 }
 
+struct chown_ids {
+    uint32_t uid, gid;
+};
+
+static int chown_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                            void *ids)
+{
+    const struct chown_ids *i = ids;
+    /* The last part is not followed: a link there is -ELOOP (chown_locked). */
+    int err = agent_check(fs, relative, c, true);
+    return err < 0 ? err : chown_locked(fs, relative, i->uid, i->gid);
+}
+
+int vfs_chown_beneath(struct vfs_file *base, const char *path, uint32_t uid, uint32_t gid)
+{
+    struct cred cred = cred_current();
+    if (!cred_is_root(&cred))
+        return -EPERM;                  /* giving files away: root only */
+    struct account_entry account;
+    if (!account_by_uid(uid, &account) || !account_group_exists(gid))
+        return -EINVAL;
+    struct chown_ids ids = { uid, gid };
+    struct beneath_call call = { chown_beneath_fn, &ids, true };
+    return beneath_name_call(base, path, &call);
+}
+
 /* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */
 static int rename_beneath_once(struct vfs_file *base, const char *from, const char *to,
                                const struct replace_opts *replace,

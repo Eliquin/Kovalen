@@ -4,7 +4,7 @@
  *
  * Most of these start real programs from user/programs/ (the test ISO
  * contains them, like the normal one) and check how they end. The
- * programs syscalltest, memtest, ipctest and fputest test the system call
+ * programs syscalltest, malloctest, ipctest and fputest test the system call
  * interface from the inside, in user mode, and report through their exit
  * code (0 = everything passed; they print the details of any failure).
  */
@@ -238,9 +238,30 @@ KTEST(system_calls_reject_every_bad_argument)
     KCHECK_EQ(RUN("syscalltest"), 0);
 }
 
+/* malloctest (user/programs/malloctest.c). It was called memtest until
+ * audit 14, when the RAM tester command of the same name (user/commands/
+ * memtest.c, G8d, tested by memtest_command_*) had long taken its place
+ * in /bin: this test ran the command, and the allocator's own checks ran
+ * nowhere. */
 KTEST(user_memory_and_malloc_work)
 {
-    KCHECK_EQ(RUN("memtest"), 0);
+    KCHECK_EQ(RUN("malloctest"), 0);
+}
+
+/* Audit 14, M1: a use-after-free write over a free block's list links
+ * ends the program at the next malloc (safe unlinking) - before, the
+ * unlink wrote where the damaged links said and the program went on. */
+KTEST(malloc_stops_a_program_whose_free_list_was_overwritten)
+{
+    KCHECK_EQ(RUN("malloctest", "unlink"), 134);
+}
+
+/* Audit 14, R4-M2: native programs have stack canaries, set from the
+ * kernel's AT_RANDOM bytes: a stack buffer overrun ends the program
+ * (__stack_chk_fail, abort code) instead of returning through it. */
+KTEST(a_stack_buffer_overrun_in_a_native_program_is_stopped)
+{
+    KCHECK_EQ(RUN("malloctest", "smash"), 134);
 }
 
 /* Start a program as the foreground one (it may then own the screen and
