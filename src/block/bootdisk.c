@@ -202,7 +202,7 @@ const char *bootdisk_origin_name(enum bootdisk_origin origin)
  * leave the real stick looking unmarked for a moment, or a twin unseen
  * (K1410 review M1). Logged when it changes, not at every rescan.
  */
-void bootdisk_mark(struct block_device *disk, const struct ptable *t)
+static void mark(struct block_device *disk, const struct ptable *t, bool quiet)
 {
     uint64_t end = 0, own = 0;
     struct bootdisk_media m;
@@ -219,10 +219,16 @@ void bootdisk_mark(struct block_device *disk, const struct ptable *t)
     bool changed = end != disk->boot_end || own != disk->own_start;
     __atomic_store_n(&disk->own_start, own, __ATOMIC_RELEASE);
     __atomic_store_n(&disk->boot_end, end, __ATOMIC_RELEASE);
+    /* Before registration the name may still change (msc.c tries usb0,
+     * usb1, ...): nothing is said then, and the twin mark waits for the
+     * scan - the live check (block_is_the_boot_disk) sees it already. */
+    if (quiet)
+        return;
     if (end != 0)
         block_boot_mark_check(disk);    /* a second disk with the id: K1410 */
-    if (!changed)
+    if (!changed && disk->boot_said)
         return;
+    disk->boot_said = true;
     if (end != 0)
         klog_info("%s: the stick Kovalen started from: its boot partitions (the first "
                   "%lu MiB) stay read-only", disk->name, (unsigned long)((end + 2047) / 2048));
@@ -233,6 +239,11 @@ void bootdisk_mark(struct block_device *disk, const struct ptable *t)
     else if (own != 0)
         klog_warn("%s: another disk looks like the stick Kovalen started from: neither is "
                   "written", disk->name);
+}
+
+void bootdisk_mark(struct block_device *disk, const struct ptable *t)
+{
+    mark(disk, t, false);
 }
 
 /*
@@ -251,7 +262,7 @@ void bootdisk_premark(struct block_device *disk)
     if (t == NULL)
         return;
     if (ptable_read(disk, t) == 0)
-        bootdisk_mark(disk, t);
+        mark(disk, t, true);
     ptable_free(t);
     kfree(t);
 }

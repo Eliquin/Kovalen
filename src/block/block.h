@@ -214,6 +214,9 @@ struct block_device {
                                          * hold its boot partitions and are
                                          * never written (bootdisk.c); 0 =
                                          * another disk                    */
+    bool     boot_said;                 /* whole disks: bootdisk.c logged
+                                         * its mark (not before the scan:
+                                         * the name may still change)      */
     bool     table_write_open;          /* whole disks: ptable_write is
                                          * writing a table it checked keeps
                                          * the boot partitions (bootdisk.c) */

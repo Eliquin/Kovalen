@@ -311,8 +311,9 @@ KTEST(a_stick_that_comes_first_never_takes_the_system_disks_place)
     st.twin_disk = prewritten_stick("ktsdtwin");
     KCHECK(st.twin_disk != NULL);
     KCHECK(st.twin_disk->boot_end != 0);
-    KCHECK(block_boot_twins_seen());
+    KCHECK(!storage_system_disk_allowed(sys, NULL));
     KCHECK(block_scan_partitions(st.twin_disk) >= 3);
+    KCHECK(block_boot_twins_seen());                    /* (said at the scan) */
     st.twin = part_of("ktsdtwin", 3);
     KCHECK(st.twin != NULL);
     KCHECK(!storage_system_disk_allowed(sys, &why));
