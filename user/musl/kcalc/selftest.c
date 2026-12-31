@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* The pictures (golden.h; looked at with --golden-out before a number
  * here is changed). */
@@ -225,6 +226,47 @@ static kui_id layer_part(const struct kc_app *a, const char *name, const char *c
     return id;
 }
 
+/* The meaning tree's last line that holds `needle` (empty when none): so
+ * a test can ask about one element's state and tip. */
+static const char *meaning_line(const char *meaning, const char *needle, char *line, size_t cap)
+{
+    line[0] = '\0';
+    /* the last element with it: the window's commands and the display come
+     * before the panels in the tree */
+    const char *at = NULL;
+    for (const char *p = strstr(meaning, needle); p != NULL; p = strstr(p + 1, needle))
+        at = p;
+    if (at == NULL)
+        return line;
+    const char *start = at;
+    while (start > meaning && start[-1] != '\n')
+        start--;
+    const char *end = strchr(at, '\n');
+    size_t n = end != NULL ? (size_t)(end - start) : strlen(start);
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(line, start, n);
+    line[n] = '\0';
+    return line;
+}
+
+/* One typed event: text, or a key. */
+static void type_text_event(kui_app *app, const char *text, int32_t w, int32_t h)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text), .time_ms = now };
+    kui_app_event(app, &e);
+    step(app, w, h);
+}
+
+static void type_key_event(kui_app *app, uint32_t key, int32_t w, int32_t h)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .time_ms = now };
+    kui_app_event(app, &e);
+    step(app, w, h);
+}
+
 static int setup(kui_app *app, void *user)
 {
     (void)user;
@@ -258,6 +300,14 @@ static void test_window(void)
     CHECK(strcmp(a.basic.calc.display, "1") == 0);
     basic_press(&a, CALC_KEY_2);
     basic_press(&a, CALC_KEY_ADD);
+    static char meaning[131072];
+    char line[1024];
+    /* audit 14: the pending operation is in the display's name, not only
+     * the number */
+    follow(app, LOOK_DARK);
+    step(app, BW, BH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "name=\"12 + 12\"") != NULL);
     basic_press(&a, CALC_KEY_3);
     basic_press(&a, CALC_KEY_EQUALS);
     CHECK(strcmp(a.basic.calc.display, "15") == 0);
@@ -317,7 +367,6 @@ static void test_window(void)
     CHECK(kui_act(ui, shift, KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
     step(app, SW, SH);
     CHECK(a.sci.shift);
-    static char meaning[131072];
     CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
     CHECK(strstr(meaning, "name=\"Inverse sine\"") != NULL);
     CHECK(strstr(meaning, "name=\"Sine\"") == NULL);
@@ -331,7 +380,10 @@ static void test_window(void)
     CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
     CHECK(strstr(meaning, "name=\"Sine\"") != NULL);
     CHECK(!a.sci.shift);
-
+    /* audit 14 (M1): the modes are in the meaning tree in words - and the
+     * angle unit an agent's sin(30) is worked out in */
+    CHECK(strstr(meaning, "name=\"Modes: degrees, shown as degrees minutes seconds, word size "
+                          "32-bit.\"") != NULL);
     /* landscape, with the history beside */
     picture(app, "sci-wide", WW, WH, GOLDEN_SCI_WIDE_DARK);
     follow(app, LOOK_LIGHT);
@@ -339,6 +391,50 @@ static void test_window(void)
     follow(app, LOOK_HC);
     picture(app, "sci-wide-hc", WW, WH, GOLDEN_SCI_WIDE_HC);
     follow(app, LOOK_DARK);
+    /* (M3) hyp on: the trig keys are named, and labelled, for what they
+     * insert - sinh(, asinh( with SHIFT */
+    a.sci.shift = true;
+    sci_press(&a.sci, SK_PI);
+    CHECK(a.sci.hyp);
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "name=\"Hyperbolic sine\"") != NULL);
+    CHECK(strstr(meaning, "name=\"Sine\"") == NULL);
+    CHECK(strstr(meaning, "hyperbolic on") != NULL);
+    a.sci.shift = true;
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "name=\"Inverse hyperbolic cosine\"") != NULL);
+    CHECK(kui_act(ui, SCI_KEY(SK_COS), KUI_ACT_PRESS, KUI_SOURCE_AGENT, true) == 0);
+    step(app, SW, SH);
+    CHECK(!a.sci.hyp && a.sci.expr.count > 0 &&
+          a.sci.expr.tok[a.sci.expr.cursor - 1].kind == T_ACOSH);
+    /* (M1) a refusal is in the tree, and the caret where the next key goes */
+    sci_press(&a.sci, SK_AC);
+    sci_press(&a.sci, SK_STO);          /* nothing to store */
+    sci_press(&a.sci, SK_7);
+    sci_press(&a.sci, SK_LEFT);
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "name=\"\xE2\x80\xB8" "7\"") != NULL);
+    sci_press(&a.sci, SK_AC);
+    sci_press(&a.sci, SK_STO);
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "name=\"Work something out first: there is no result to store.\"") !=
+          NULL);
+    /* (L9) MTRX can't be pressed, and says why before it is */
+    CHECK(kui_act(ui, SCI_KEY(SK_MTRX), KUI_ACT_PRESS, KUI_SOURCE_AGENT, true) == -EPERM);
+    meaning_line(meaning, "name=\"Matrices\"", line, sizeof line);
+    CHECK(strstr(line, "disabled") != NULL && strstr(line, "K947") != NULL);
+    sci_press(&a.sci, SK_AC);
+    follow(app, LOOK_DARK);
+    step(app, SW, SH);
+
 
     /* an error, shown with its reason */
     sci_press(&a.sci, SK_AC);
@@ -468,6 +564,12 @@ static void test_window(void)
     const kc_num *mean = sci_stat_value(&a.sci, STAT_MEAN_X);
     CHECK(mean != NULL && kc_to_double(mean) == 4.0);
     picture(app, "sci-stat", SW, SH, GOLDEN_SCI_STAT);
+    /* audit 14 (M2): an agent reads the data and the statistics */
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "name=\"Remove 4\"") != NULL);
+    CHECK(strstr(meaning, "name=\"mean x = 4\"") != NULL);
+    CHECK(strstr(meaning, "name=\"sx = 2\"") != NULL);
+    CHECK(strstr(meaning, "STAT 3 values") != NULL);
     kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_LAYER },
               NULL);
     step(app, SW, SH);
@@ -524,6 +626,28 @@ static void test_window(void)
     sci_press(&a.sci, SK_EQUALS);
     CHECK(result_is(&a.sci, "3"));
     sci_stat_set_fit(&a.sci, FIT_LINEAR);
+    sci_stat_clear(&a.sci);
+    /* (M5) one value beyond Σx²'s range: the rest is there, and Σx² and
+     * sx say why they are not */
+    {
+        kc_num big;
+        kc_num_init(&big);
+        CHECK(kc_set_literal(&big, "1E5001", 10) == KC_OK && sci_stat_add(&a.sci, &big, NULL));
+        kc_num_free(&big);
+    }
+    sci_press(&a.sci, SK_AC);
+    a.sci.shift = true;
+    CHECK(kui_act(ui, SCI_KEY(SK_DMS), KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+    step(app, SW, SH);
+    CHECK(a.layer == L_STAT);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    CHECK(strstr(meaning, "name=\"mean x = 1") != NULL);
+    meaning_line(meaning, "name=\"\xCE\xA3x\xC2\xB2: none.", line, sizeof line);
+    CHECK(strstr(line, "disabled") != NULL && strstr(line, "too large") != NULL);
+    CHECK(strstr(meaning, "name=\"sx: none. sx needs at least two values.\"") != NULL);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_LAYER },
+              NULL);
+    step(app, SW, SH);
     sci_stat_clear(&a.sci);
     /* TABLE (K948): X² + 1, the end typed as a person does, the table
      * copied, a row's value inserted by an agent */
@@ -613,6 +737,59 @@ static void test_window(void)
     kui_app_event(app, &enter);
     step(app, SW, SH);
     CHECK(result_is(&a.sci, "1024"));
+    /* audit 14 (L4): the keyboard - ',' is the argument separator; ×, π
+     * and the other signs on the keys type; a character no key takes is
+     * said; Home and End; F3-F5 the angle unit */
+    {
+        int lines = a.sci.history_count;
+        sci_press(&a.sci, SK_AC);
+        type_text_event(app, "2", SW, SH);
+        type_text_event(app, ",", SW, SH);
+        CHECK(a.sci.expr.count == 2 && a.sci.expr.tok[1].kind == T_COMMA);
+        sci_press(&a.sci, SK_AC);
+        type_text_event(app, "6", SW, SH);
+        type_text_event(app, "\xC3\x97", SW, SH);               /* × */
+        type_text_event(app, "7", SW, SH);
+        type_key_event(app, KUI_KEY_ENTER, SW, SH);
+        CHECK(result_is(&a.sci, "42"));
+        sci_press(&a.sci, SK_AC);
+        type_text_event(app, "2\xC3\x97" "3", SW, SH);              /* an input method's 2×3 */
+        CHECK(a.sci.expr.count == 3 && a.sci.expr.tok[1].kind == T_MUL);
+        type_text_event(app, "\xE2\x82\xAC", SW, SH);           /* € */
+        CHECK(a.sci.message != NULL && strstr(a.sci.message, "no key for") != NULL &&
+              strstr(a.sci.message, "\xE2\x82\xAC") != NULL);
+        /* SHIFT lit on the face: a typed 7 is still 7 */
+        sci_press(&a.sci, SK_AC);
+        CHECK(kui_act(ui, shift, KUI_ACT_PRESS, KUI_SOURCE_PERSON, false) == 0);
+        step(app, SW, SH);
+        bool complex_was = a.sci.env.m.complex_ok;
+        type_text_event(app, "7", SW, SH);
+        CHECK(a.sci.expr.count == 1 && a.sci.expr.tok[0].kind == T_D7 && !a.sci.shift &&
+              a.sci.env.m.complex_ok == complex_was);
+        /* the keyboard's SHIFT (F2): the next typed key's second meaning */
+        type_key_event(app, KUI_KEY_F2, SW, SH);
+        type_text_event(app, "7", SW, SH);
+        CHECK(a.sci.env.m.complex_ok != complex_was);
+        sci_set_complex(&a.sci, complex_was);
+        type_key_event(app, KUI_KEY_HOME, SW, SH);
+        CHECK(a.sci.expr.cursor == 0);
+        type_key_event(app, KUI_KEY_END, SW, SH);
+        CHECK(a.sci.expr.cursor == a.sci.expr.count);
+        type_key_event(app, KUI_KEY_F4, SW, SH);
+        CHECK(a.sci.env.m.angle == KC_RAD);
+        type_key_event(app, KUI_KEY_F5, SW, SH);
+        CHECK(a.sci.env.m.angle == KC_GRAD);
+        type_key_event(app, KUI_KEY_F3, SW, SH);
+        CHECK(a.sci.env.m.angle == KC_DEG);
+        /* the lines worked out here stay out of the history checks below */
+        while (a.sci.history_count > lines) {
+            memmove(&a.sci.history[0], &a.sci.history[1],
+                    (size_t)(a.sci.history_count - 1) * sizeof a.sci.history[0]);
+            a.sci.history_count--;
+        }
+        a.sci.history_generation++;
+        sci_press(&a.sci, SK_AC);
+    }
 
     /* one history for both views (K945): a complex result, then the Basic
      * view with its panel shows every line and greys the one it can't
@@ -652,6 +829,12 @@ static void test_window(void)
     follow(app, LOOK_DARK);
     CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
     CHECK(strstr(meaning, "complex number can't be used in the Basic view") != NULL);
+    /* audit 14 (L5, L6): the panel's lines are named with their expression
+     * and reached by the keyboard; the bin too */
+    meaning_line(meaning, "name=\"2^10 = 1", line, sizeof line);   /* 1 024: a thin space */
+    CHECK(strstr(line, "actions=press,focus") != NULL);
+    meaning_line(meaning, "name=\"Clear history\"", line, sizeof line);
+    CHECK(strstr(line, "focus") != NULL && strstr(line, "disabled") == NULL);
     /* the Basic engine works on from the recalled value */
     basic_press(&a, CALC_KEY_ADD);
     basic_press(&a, CALC_KEY_1);
@@ -673,6 +856,16 @@ static void test_window(void)
     kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
                                           .msg = MSG_CLEAR_HISTORY }, NULL);
     CHECK(a.sci.history_count == 0 && a.basic.calc.history_count == 0);
+    /* the Basic panel's bin, with nothing to clear: disabled */
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_VIEW + KC_VIEW_BASIC }, NULL);
+    step(app, BWW, BH);
+    CHECK(kui_meaning(ui, meaning, sizeof meaning) < sizeof meaning);
+    meaning_line(meaning, "name=\"Clear history\"", line, sizeof line);
+    CHECK(strstr(line, "disabled") != NULL);
+    kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg),
+                                          .msg = MSG_PICK + PICK_VIEW + KC_VIEW_SCIENTIFIC }, NULL);
+    step(app, SW, SH);
 
     /* K946: the menu's switch, then keep.c's file in a folder of the
      * test's own: a round trip, removal, and files that are refused */
@@ -688,9 +881,13 @@ static void test_window(void)
     CHECK(strstr(meaning, "Keep history after closing") != NULL);
     kc_update(app, &a, &(struct kui_msg){ .size = sizeof(struct kui_msg), .msg = MSG_LAYER },
               NULL);
-    a.keep_folder = "/tmp";
-    static const char kept[] = "/tmp/" KC_KEEP_FILE;
-    remove(kept);
+    /* a folder of this run's own (audit 14: a fixed name in the shared
+     * /tmp, which parallel runs on the build machine shared) */
+    static char folder[] = "/tmp/kcalc-selftest-XXXXXX";
+    CHECK(mkdtemp(folder) != NULL);
+    a.keep_folder = folder;
+    static char kept[sizeof folder + sizeof KC_KEEP_FILE + 1];
+    snprintf(kept, sizeof kept, "%s/%s", folder, KC_KEEP_FILE);
     CHECK(kc_keep_load(&a) == 0 && a.sci.history_count == 0);  /* none: fine */
     static const enum sci_key six[] = { SK_AC, SK_2, SK_MUL, SK_3, SK_EQUALS };
     for (size_t i = 0; i < sizeof six / sizeof six[0]; i++)
@@ -724,7 +921,8 @@ static void test_window(void)
         fclose(f);
     }
     CHECK(kc_keep_load(&a) == -EFBIG && a.sci.history_count == 2);
-    CHECK(kc_keep_forget(&a) == 0);                 /* /tmp left as found */
+    CHECK(kc_keep_forget(&a) == 0);
+    CHECK(rmdir(folder) == 0);                      /* /tmp left as found */
     a.keep_folder = SETTINGS_FOLDER;
     /* the kept expressions: what doesn't read is passed over */
     sci_press(&a.sci, SK_AC);

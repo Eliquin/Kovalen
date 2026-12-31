@@ -134,6 +134,12 @@ struct kc_app {
     /* the format dialog's choice while it is open */
     struct kc_format format_draft;
 
+    bool shift_typed;               /* SHIFT came from the keyboard (F2): it
+                                       applies to the next typed key; one
+                                       from the screen doesn't change what
+                                       a typed character means              */
+    char typed_note[128];           /* "There is no key for ...": the text
+                                       sci.message points at                */
     int flash;                      /* a typed key shown pressed: MSG_ id   */
     int flash_timer;
     bool standalone;                /* no desktop: our own close button     */
@@ -243,7 +249,8 @@ void sci_history_list(kui_ui *ui, const struct kc_app *a, bool for_basic);
 /* The label (with markup) and the person's name of a key, plain and
  * shifted. */
 const char *sci_key_label(enum sci_key k, bool shifted);
-const char *sci_key_name(enum sci_key k, bool shifted);
+/* A key's name as pressing it now acts (SHIFT, hyp). */
+const char *sci_key_name(const struct sci *s, enum sci_key k);
 
 /* The OTHER menu's items. */
 struct kc_other_item {

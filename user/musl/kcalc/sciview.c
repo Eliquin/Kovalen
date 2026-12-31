@@ -17,7 +17,8 @@
  *
  * Every key is one element (a custom painter: its face, its label and the
  * shifted label above), named for the meaning tree by what pressing it
- * does NOW: "sine", or "inverse sine" while SHIFT is on.
+ * does NOW: "sine", "inverse sine" while SHIFT is on, "hyperbolic sine"
+ * while hyp is on (its labels then read sinh, sinh⁻¹).
  */
 #include "app.h"
 #include "kcalc_font.h"
@@ -110,12 +111,46 @@ const char *sci_key_label(enum sci_key k, bool shifted)
     return shifted ? keys[k].shifted : keys[k].label;
 }
 
-const char *sci_key_name(enum sci_key k, bool shifted)
+/* sin, cos and tan while hyp is on (SHIFT π): what they insert then -
+ * sinh(, or asinh( with SHIFT (audit 14: the names and labels said sine
+ * while sinh( went in). [inverse][which]. */
+static const char *const hyp_names[2][3] = {
+    { "Hyperbolic sine", "Hyperbolic cosine", "Hyperbolic tangent" },
+    { "Inverse hyperbolic sine", "Inverse hyperbolic cosine", "Inverse hyperbolic tangent" },
+};
+static const char *const hyp_labels[2][3] = {
+    { "sinh", "cosh", "tanh" },
+    { "sinh^{\xE2\x88\x92" "1}", "cosh^{\xE2\x88\x92" "1}", "tanh^{\xE2\x88\x92" "1}" },
+};
+
+static bool is_trig(enum sci_key k)
+{
+    return k == SK_SIN || k == SK_COS || k == SK_TAN;
+}
+
+const char *sci_key_name(const struct sci *s, enum sci_key k)
 {
     if ((unsigned)k >= SK_COUNT)
         return "";
-    return shifted && keys[k].shifted[0] != '\0' ? keys[k].shifted_name : keys[k].name;
+    bool shifted = s->shift && k != SK_SHIFT && keys[k].shifted[0] != '\0';
+    if (s->hyp && is_trig(k))
+        return hyp_names[shifted][k - SK_SIN];
+    return shifted ? keys[k].shifted_name : keys[k].name;
 }
+
+/* The key's label, and the small one above it, as they read now. */
+static const char *key_label(const struct sci *s, enum sci_key k, bool shifted)
+{
+    if (s->hyp && is_trig(k))
+        return hyp_labels[shifted][k - SK_SIN];
+    return shifted ? keys[k].shifted : keys[k].label;
+}
+
+/* MTRX is a key of the layout (the owner's mockup) whose stage isn't built
+ * (K947): disabled, with the reason as its tooltip, so a person and an
+ * agent see before pressing that it does nothing (audit 14). */
+#define MTRX_WHY "Matrices are not part of KCalculator yet (PLAN.md K947)."
+#define KEY_DISABLED(k) ((k) == SK_MTRX)
 
 /* ------------------------------------------------- the keys' painter -- */
 
@@ -186,7 +221,8 @@ static void paint_key(void *user, struct gfx_surface *s, struct gfx_rect r,
     if (ref->strip) {
         int32_t strip_h = kui_scaled(17, scale);
         struct gfx_rect strip = gfx_rect_make(r.x, r.y, r.w, strip_h);
-        paint_shifted(s, &p, k->shifted, strip, scale, sc->shift ? p.accent_text : p.text_3);
+        paint_shifted(s, &p, key_label(sc, (enum sci_key)ref->key, true), strip, scale,
+                      sc->shift ? p.accent_text : p.text_3);
         face.y += strip_h;
         face.h -= strip_h;
     }
@@ -237,11 +273,12 @@ static void paint_key(void *user, struct gfx_surface *s, struct gfx_rect r,
     int32_t size = kui_scaled(ref->size, scale);
     if (is_operator(k->label))
         size = size * 5 / 4;                /* the operators' signs, as the Calculator's */
-    bool bold = k->style == KS_DIGIT && plain_ascii(k->label);
-    if (k->label[0] == '{' && strcmp(k->label, "{BACK}") == 0)
+    const char *label = key_label(sc, (enum sci_key)ref->key, false);
+    bool bold = k->style == KS_DIGIT && plain_ascii(label);
+    if (label[0] == '{' && strcmp(label, "{BACK}") == 0)
         kc_draw_backspace(s, cx, cy, (float)size * 1.05f, color);
     else
-        kc_label_draw(s, k->label, size, cx, cy, color, bold);
+        kc_label_draw(s, label, size, cx, cy, color, bold);
 }
 
 static void key_cell(kui_ui *ui, const struct kc_app *a, enum sci_key key, bool strip,
@@ -250,20 +287,27 @@ static void key_cell(kui_ui *ui, const struct kc_app *a, enum sci_key key, bool 
     struct key_ref *ref = &key_refs[key];
     *ref = (struct key_ref){ a, (int)key, strip, dark, size };
     const struct sci *s = &a->sci;
-    bool shifted = s->shift && key != SK_SHIFT;
+    bool hyp = s->hyp && is_trig(key);
     struct kui_painter painter = {
         .paint_state = paint_key, .user = ref,
         .version = (uint64_t)s->shift | (uint64_t)(a->flash == MSG_SCI_TYPED + (int)key) << 1 |
-                   (uint64_t)strip << 2 | (uint64_t)dark << 3 | (uint64_t)size << 8,
+                   (uint64_t)strip << 2 | (uint64_t)dark << 3 | (uint64_t)hyp << 4 |
+                   (uint64_t)size << 8,
     };
-    char tip[96];
-    if (keys[key].shifted[0] != '\0')
+    char tip[128];
+    if (KEY_DISABLED(key))
+        snprintf(tip, sizeof tip, "%s", MTRX_WHY);
+    else if (hyp)
+        snprintf(tip, sizeof tip, "%s (Shift: %s)", hyp_names[0][key - SK_SIN],
+                 hyp_names[1][key - SK_SIN]);
+    else if (keys[key].shifted[0] != '\0')
         snprintf(tip, sizeof tip, "%s (Shift: %s)", keys[key].name, keys[key].shifted_name);
     else
         snprintf(tip, sizeof tip, "%s", keys[key].name);
     kui_custom(ui, KUI_KEY_N("key", key), .width = width, .height = height, .painter = &painter,
-               .msg = MSG_SCI_KEY + key, .flags = KUI_FOCUSABLE,
-               .name = sci_key_name(key, shifted), .tooltip = tip);
+               .msg = KEY_DISABLED(key) ? 0 : MSG_SCI_KEY + key,
+               .flags = KEY_DISABLED(key) ? KUI_DISABLED : KUI_FOCUSABLE,
+               .name = sci_key_name(s, key), .tooltip = tip);
 }
 
 /* ------------------------------------------------------ the display -- */
@@ -388,10 +432,7 @@ static void paint_display(void *user, struct gfx_surface *s, struct gfx_rect r,
     s->clip = old_clip;
 
     /* a refusal, the error's reason, or why the chosen view can't be used */
-    const char *note = sc->phase == SP_ERROR ? (sc->last.why != NULL ? sc->last.why : "")
-                     : sc->message != NULL ? sc->message : sc->show_why;
-    if (note != NULL && sc->message != NULL && sc->phase == SP_ERROR && sc->message != sc->last.why)
-        note = sc->message;
+    const char *note = sci_note(sc);
     int32_t bottom = r.y + r.h - kui_scaled(10, scale);
     const struct gfx_font *nf = kcalc_sans_pick(kui_scaled(13, scale));
     int32_t note_y = ey + ef->line_height + kui_scaled(4, scale);
@@ -496,35 +537,35 @@ static uint64_t display_version(const struct sci *s, bool dark)
     return h;
 }
 
-/* What the display says, for the meaning tree: an agent reads the same
- * state the person sees. */
-static void display_name(const struct sci *s, char *out, size_t cap)
-{
-    char expr[KC_TEXT_MAX];
-    sci_expression(s, true, expr, sizeof expr, NULL);
-    if (s->phase == SP_ERROR)
-        snprintf(out, cap, "%s: %s. %s", expr, kc_err_title(s->last.err),
-                 s->last.why != NULL ? s->last.why : "");
-    else if (s->phase == SP_RESULT)
-        snprintf(out, cap, "%s %s %s", expr, s->approximate ? "~" : "=", s->result_plain);
-    else
-        snprintf(out, cap, "%s", expr[0] != '\0' ? expr : "0");
-}
-
 static void display(kui_ui *ui, const struct kc_app *a, bool dark, bool wide, int32_t height)
 {
     const struct sci *s = &a->sci;
     display_ref = (struct display_ref){ a, dark, wide };
     struct kui_painter painter = { .paint = paint_display, .user = &display_ref,
                                    .version = display_version(s, dark) ^ (uint64_t)wide << 59 };
-    static char name[KC_TEXT_MAX + KC_NUM_TEXT_MAX + 64];
-    display_name(s, name, sizeof name);
+    /* What the display says, for the meaning tree (docs/AI.md 3.1): an
+     * agent reads the state the person sees - the expression with its
+     * caret or the result (the display's name), the refusal or reason
+     * under it ("note") and the mode chips in words ("modes"; audit 14:
+     * only the expression and result were there). Three elements, as the
+     * meaning tree shows at most 200 bytes of a name; the note and modes
+     * have no painter (the display draws them) and take the spacer's place
+     * in the top row, so nothing moves. */
+    static char name[KC_TEXT_MAX + KC_NUM_TEXT_MAX + 64], modes[KC_NUM_TEXT_MAX + 200];
+    sci_describe(s, name, sizeof name);
+    sci_modes_text(s, modes, sizeof modes);
+    const char *note = sci_note(s);
     kui_stack(ui, KUI_KEY("display-stack"), .width = KUI_GROW, .height = KUI_FIXED(height)) {
         kui_custom(ui, KUI_KEY("display"), .width = KUI_GROW, .height = KUI_GROW,
                    .painter = &painter, .name = name);
         kui_row(ui, KUI_KEY("display-top"), .width = KUI_GROW, .height = KUI_FIXED(38),
                 .pad = { .top = 8, .right = 10 }, .align_y = KUI_START) {
-            kui_box(ui, .width = KUI_GROW);
+            kui_custom(ui, KUI_KEY("modes"), .width = KUI_GROW, .height = KUI_GROW,
+                       .name = modes);
+            kui_custom(ui, KUI_KEY("note"), .width = KUI_FIXED(0), .height = KUI_GROW,
+                       .name = note != NULL && note[0] != '\0' && !(s->phase == SP_ERROR &&
+                                                                    note == s->last.why)
+                                   ? note : NULL);
             static const struct kui_painter info = { .paint_state = paint_info };
             kui_custom(ui, KUI_KEY("info"), .width = KUI_FIXED(22), .height = KUI_FIXED(22),
                        .painter = &info, .msg = MSG_INFO,
@@ -540,6 +581,7 @@ struct history_ref {
     const struct sci_history_entry *e;
 };
 static struct history_ref history_refs[SCI_HISTORY_MAX];
+static char history_names[SCI_HISTORY_MAX][256];  /* the meaning tree shows 200 bytes */
 
 static void paint_history_entry(void *user, struct gfx_surface *s, struct gfx_rect r,
                                 const struct kui_theme *theme, uint32_t scale, uint32_t state)
@@ -606,6 +648,7 @@ void sci_history_list(kui_ui *ui, const struct kc_app *a, bool for_basic)
             /* the Basic view can't take every line: greyed, with why */
             const char *refusal = for_basic ? sci_history_basic_refusal(e, NULL) : NULL;
             history_refs[i].e = e;
+            sci_history_entry_name(e, history_names[i], sizeof history_names[i]);
             struct kui_painter painter = {
                 .paint_state = paint_history_entry, .user = &history_refs[i],
                 .version = kc_hash(kc_hash(0, e->shown), e->result) ^ (refusal != NULL),
@@ -614,7 +657,7 @@ void sci_history_list(kui_ui *ui, const struct kc_app *a, bool for_basic)
                        .height = KUI_FIXED(58), .painter = &painter,
                        .msg = (for_basic ? MSG_BASIC_HISTORY : MSG_SCI_HISTORY) + i,
                        .flags = refusal != NULL ? KUI_DISABLED : KUI_FOCUSABLE,
-                       .name = e->result,
+                       .name = history_names[i],
                        .tooltip = refusal != NULL ? refusal : e->expression);
         }
     }

@@ -7,6 +7,7 @@
  */
 #include "sci.h"
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -86,10 +87,25 @@ static void full(struct sci *s)
     s->message = "The expression is full (240 parts).";
 }
 
+/* Would n tokens fit after begin_edit(s, first)? Asked BEFORE anything
+ * changes, so an insert that can't be made leaves the expression, the
+ * phase and the way of showing as they were (all or nothing, sci.h). */
+static bool fits_after_edit(const struct sci *s, const struct kc_token *first, int n)
+{
+    int count = s->expr.count;
+    if (s->phase != SP_EDIT)
+        count = s->phase == SP_RESULT && first != NULL && continues(first) ? 1 : 0;
+    return n >= 0 && count + n <= KC_EXPR_MAX;
+}
+
 void sci_insert(struct sci *s, const struct kc_token *t, int n)
 {
     if (n <= 0)
         return;
+    if (!fits_after_edit(s, &t[0], n)) {
+        full(s);
+        return;
+    }
     begin_edit(s, &t[0]);
     if (!kc_expr_insert_n(&s->expr, t, n))
         full(s);
@@ -109,12 +125,36 @@ void sci_insert_template(struct sci *s, enum kc_tok kind, int slots)
     for (int i = 1; i < slots && n < 3; i++)
         t[n++] = TOK(T_COMMA);
     t[n++] = TOK(T_CLOSE);
+    if (!fits_after_edit(s, &t[0], n)) {
+        full(s);
+        return;
+    }
     begin_edit(s, &t[0]);
     if (!kc_expr_insert_n(&s->expr, t, n)) {
         full(s);
         return;
     }
     s->expr.cursor -= n - 1;            /* into the first slot */
+}
+
+/* Where the number that ends at token `end` starts: digits (hex digits
+ * too), the point, E with its sign, and a 0x/0o/0b prefix, so "0x12",
+ * "1E5" and "2.5E−3" move whole (audit 14: only decimal digits did, and
+ * "1E5 nCr" became "1E nCr(5, □)"). */
+static int number_start(const struct kc_expr *e, int end)
+{
+    int start = end;
+    while (start > 0) {
+        enum kc_tok k = e->tok[start - 1].kind;
+        enum kc_tok_class c = kc_tok_class(k);
+        if (c == TC_DIGIT || c == TC_NUMBER_PART || c == TC_PREFIX)
+            start--;
+        else if ((k == T_NEG || k == T_SUB) && start >= 2 && e->tok[start - 2].kind == T_EXP)
+            start--;                    /* the sign of an exponent: 1E−5 */
+        else
+            break;
+    }
+    return start;
 }
 
 /* nCr and nPr: a number just before the cursor becomes the first argument
@@ -132,14 +172,7 @@ static void insert_pair_function(struct sci *s, enum kc_tok kind)
         return;
     }
     begin_edit(s, NULL);
-    int end = s->expr.cursor, start = end;
-    while (start > 0) {
-        enum kc_tok k = s->expr.tok[start - 1].kind;
-        if ((k >= T_D0 && k <= T_D9) || k == T_POINT)
-            start--;
-        else
-            break;
-    }
+    int end = s->expr.cursor, start = number_start(&s->expr, end);
     if (start == end || s->expr.count + 3 > KC_EXPR_MAX) {
         if (start == end)
             sci_insert_template(s, kind, 2);
@@ -183,7 +216,13 @@ static void insert_dms_mark(struct sci *s)
  * before ")" (a guess or bounds can follow after a comma). */
 static void wrap_solve(struct sci *s)
 {
-    begin_edit(s, NULL);
+    /* after "=" or an error: the same expression is the one solved (as
+     * TABLE takes it in every phase; audit 14: it was thrown away) */
+    if (s->phase != SP_EDIT) {
+        s->phase = SP_EDIT;
+        s->show = KC_SHOW_DECIMAL;
+    }
+    s->message = NULL;
     struct kc_expr *e = &s->expr;
     bool already = e->count > 0 && e->tok[0].kind == T_SOLVE;
     if (e->count == 0 || already) {
@@ -233,8 +272,17 @@ static bool evaluate(struct sci *s)
         refresh_text(s);
         return false;
     }
-    kc_copy(&s->result, &v);
-    kc_copy(&s->env.ans, &v);
+    if (kc_copy(&s->result, &v) != KC_OK || kc_copy(&s->env.ans, &v) != KC_OK) {
+        /* no memory to keep the value: an error, never the old result
+         * shown as the new one (audit 14) */
+        kc_num_free(&v);
+        s->last = (struct kc_result){ .err = KC_E_MEMORY, .where = -1,
+                                      .why = "There is not enough memory to keep the result." };
+        s->phase = SP_ERROR;
+        s->has_result = false;
+        refresh_text(s);
+        return false;
+    }
     kc_num_free(&v);
     s->has_result = true;
     s->boolean = r.boolean;
@@ -276,6 +324,16 @@ void sci_set_show(struct sci *s, enum kc_show show, int base)
         s->show = show;
     s->base = base;
     refresh_text(s);
+    if (s->show_why != NULL) {
+        /* this way can't show the result: the decimal form is drawn with
+         * the reason, and the chip and the next press say so too - the
+         * way is not left chosen (audit 14: the chip read D°M′S over a
+         * decimal number, and the next press "toggled back" to nothing) */
+        const char *why = s->show_why;
+        s->show = KC_SHOW_DECIMAL;
+        refresh_text(s);
+        s->show_why = why;
+    }
     /* the history keeps the way shown last */
     if (s->history_count > 0 && !s->history[0].basic)
         snprintf(s->history[0].result, sizeof s->history[0].result, "%s", s->result_text);
@@ -326,19 +384,29 @@ bool sci_store(struct sci *s, char target)
             return false;
     }
     struct kc_math *m = &s->env.m;
-    enum kc_err e = KC_OK;
-    switch (target) {
-    case 'X': e = kc_copy(&s->env.x, &s->result); break;
-    case 'Y': e = kc_copy(&s->env.y, &s->result); break;
-    case 'M': e = kc_copy(&s->env.mem, &s->result); break;
-    case '+': e = kc_add(m, &s->env.mem, &s->env.mem, &s->result); break;
-    case '-': e = kc_sub(m, &s->env.mem, &s->env.mem, &s->result); break;
-    default: return false;
-    }
+    kc_num *to = target == 'X' ? &s->env.x : target == 'Y' ? &s->env.y
+               : target == 'M' || target == '+' || target == '-' ? &s->env.mem : NULL;
+    if (to == NULL)
+        return false;
+    /* worked out into a temporary and checked; the variable changes only
+     * when the whole value is good (audit 14: M+ moved an out-of-range sum
+     * into M before the range check refused it) */
+    kc_num v;
+    kc_num_init(&v);
+    m->why = NULL;
+    enum kc_err e = target == '+' ? kc_add(m, &v, &s->env.mem, &s->result)
+                  : target == '-' ? kc_sub(m, &v, &s->env.mem, &s->result)
+                                  : kc_copy(&v, &s->result);
+    if (e == KC_OK)
+        e = kc_normalize(m, &v);
+    if (e == KC_OK)
+        e = kc_copy(to, &v);
+    kc_num_free(&v);
     if (e != KC_OK) {
         s->message = m->why != NULL ? m->why : kc_err_title(e);
         return false;
     }
+    s->message = NULL;
     return true;
 }
 
@@ -359,16 +427,127 @@ bool sci_paste(struct sci *s, const char *text, size_t length)
 {
     struct kc_expr pasted;
     size_t bad = 0;
-    if (length > KC_TEXT_MAX || !kc_expr_from_text(&pasted, text, length, &bad))
+    if (text == NULL || length > KC_TEXT_MAX ||
+        !kc_expr_from_text(&pasted, text, length, &bad) || pasted.count == 0) {
+        s->message = "That text isn't an expression KCalculator reads.";
         return false;
-    if (pasted.count == 0)
+    }
+    if (!fits_after_edit(s, &pasted.tok[0], pasted.count)) {
+        s->message = "That doesn't fit: the expression is full (240 parts).";
         return false;
+    }
     begin_edit(s, &pasted.tok[0]);
     if (!kc_expr_insert_n(&s->expr, pasted.tok, pasted.count)) {
         full(s);
         return false;
     }
     return true;
+}
+
+void sci_cursor_to(struct sci *s, bool end)
+{
+    if (s->phase != SP_EDIT) {
+        s->phase = SP_EDIT;
+        s->message = NULL;
+    }
+    s->expr.cursor = end ? s->expr.count : 0;
+}
+
+const char *sci_note(const struct sci *s)
+{
+    if (s->phase == SP_ERROR) {
+        /* a refusal made after the error (a store, a paste) says more
+         * than the error's own reason */
+        if (s->message != NULL && s->message != s->last.why)
+            return s->message;
+        return s->last.why;
+    }
+    return s->message != NULL ? s->message : s->show_why;
+}
+
+/* Text added to a buffer, always terminated, cut at its end. */
+struct text {
+    char *out;
+    size_t cap, len;
+};
+
+static void add(struct text *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void add(struct text *t, const char *fmt, ...)
+{
+    if (t->len + 1 >= t->cap)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(t->out + t->len, t->cap - t->len, fmt, ap);
+    va_end(ap);
+    if (n > 0)
+        t->len = (size_t)n < t->cap - t->len ? t->len + (size_t)n : t->cap - 1;
+}
+
+size_t sci_describe(const struct sci *s, char *out, size_t cap)
+{
+    if (cap == 0)
+        return 0;
+    out[0] = '\0';
+    struct text t = { out, cap, 0 };
+    char expr[KC_TEXT_MAX];
+    size_t caret = 0;
+    size_t len = kc_expr_text(&s->expr, true, expr, sizeof expr, &caret);
+    if (s->phase == SP_ERROR) {
+        add(&t, "%s: %s. %s", expr, kc_err_title(s->last.err),
+            s->last.why != NULL ? s->last.why : "");
+    } else if (s->phase == SP_RESULT) {
+        add(&t, "%s %s %s", expr, s->approximate ? "~" : "=", s->result_plain);
+    } else if (len == 0) {
+        add(&t, "\xE2\x80\xB8 (empty)");
+    } else {
+        /* the caret where the next key goes in */
+        add(&t, "%.*s\xE2\x80\xB8%s", (int)caret, expr, expr + caret);
+    }
+    return t.len;
+}
+
+size_t sci_modes_text(const struct sci *s, char *out, size_t cap)
+{
+    if (cap == 0)
+        return 0;
+    out[0] = '\0';
+    struct text t = { out, cap, 0 };
+    static const char *const angles[] = { "degrees", "radians", "gradians" };
+    unsigned angle = (unsigned)s->env.m.angle;
+    add(&t, "Modes: %s", angle < 3 ? angles[angle] : "?");
+    if (s->env.m.complex_ok)
+        add(&t, ", complex results");
+    if (s->shift)
+        add(&t, ", SHIFT on");
+    if (s->hyp)
+        add(&t, ", hyperbolic on");
+    switch (s->format.notation) {
+    case KC_FIX: add(&t, ", fixed %d decimals", s->format.digits); break;
+    case KC_SCI: add(&t, ", scientific %d digits", s->format.digits); break;
+    case KC_ENG: add(&t, ", engineering %d digits", s->format.digits); break;
+    default: break;
+    }
+    static const char *const shows[] = {
+        [KC_SHOW_EXPONENT] = "times ten to a power", [KC_SHOW_DMS] = "degrees minutes seconds",
+        [KC_SHOW_MIXED] = "a mixed fraction", [KC_SHOW_IMPROPER] = "an improper fraction",
+        [KC_SHOW_RECURRING] = "a recurring decimal", [KC_SHOW_POLAR] = "magnitude and angle",
+    };
+    if (s->show == KC_SHOW_BASE)
+        add(&t, ", shown in %s", s->base == 2 ? "binary" : s->base == 8 ? "octal"
+                               : s->base == 16 ? "hexadecimal" : "decimal");
+    else if ((unsigned)s->show < sizeof shows / sizeof shows[0] && shows[s->show] != NULL)
+        add(&t, ", shown as %s", shows[s->show]);
+    add(&t, ", word size %d-bit", s->word_bits);
+    if (!kc_is_zero(&s->env.mem)) {
+        char m[KC_NUM_TEXT_MAX];
+        sci_variable_text(s, 'M', m, sizeof m);
+        add(&t, ", memory M = %s", m);
+    }
+    if (s->stat_count > 0)
+        add(&t, ", STAT %d %s", s->stat_count, s->stat_has_y ? "pairs" : "values");
+    add(&t, ".");
+    return t.len;
 }
 
 void sci_variable_text(const struct sci *s, char which, char *out, size_t cap)

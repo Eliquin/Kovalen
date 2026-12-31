@@ -106,6 +106,10 @@ static const struct test_case cases[] = {
      * fails this test at its exit without the fix */
     BAD("99E99999999999999999", KC_E_OVERFLOW), OK("9^0.5", "3"), OK("16^0.25", "2"),
     BAD("1E9999 mod 7", KC_E_ARGUMENT), OK("1E50 mod 7", "2"), OK("sin(1E30)", "-0.98480775301220805937"),
+    /* audit 14: nothing is colder than absolute zero */
+    OK("-273.15[C>K]", "0"), OK("-459.67[F>K]", "0"), OK("0[K>C]", "-273.15"),
+    BAD("-300[C>F]", KC_E_ARGUMENT), BAD("-273.16[C>K]", KC_E_ARGUMENT),
+    BAD("-460[F>C]", KC_E_ARGUMENT), BAD("-1[K>F]", KC_E_ARGUMENT),
 };
 
 static int failures;
@@ -198,6 +202,175 @@ static void test_editor(void)
         printf("kcalc engine FAILED: the expression took %d tokens, not %d\n", n, KC_EXPR_MAX);
         failures++;
     }
+}
+
+/* ------------------------------------------------ the machine (audit 14) -- */
+
+static struct sci machine_sci;
+
+static void press_all(struct sci *s, const enum sci_key *k, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        sci_press(s, k[i]);
+}
+#define PRESS(s, ...) press_all((s), (const enum sci_key[]){ __VA_ARGS__ }, \
+                                sizeof((const enum sci_key[]){ __VA_ARGS__ }) / sizeof(enum sci_key))
+
+static void expect(bool ok, const char *what)
+{
+    if (!ok) {
+        printf("kcalc engine FAILED: %s\n", what);
+        failures++;
+    }
+}
+
+static bool expr_is(const struct sci *s, const char *plain)
+{
+    char text[KC_TEXT_MAX];
+    kc_expr_text(&s->expr, true, text, sizeof text, NULL);
+    if (strcmp(text, plain) == 0)
+        return true;
+    printf("    expression \"%s\", wanted \"%s\"\n", text, plain);
+    return false;
+}
+
+/* Text into the expression as if typed (a fresh calculation). */
+static void type_text(struct sci *s, const char *text)
+{
+    sci_press(s, SK_AC);
+    sci_paste(s, text, strlen(text));
+}
+
+static void test_machine(void)
+{
+    struct sci *s = &machine_sci;
+    sci_init(s);
+    char text[1024];
+
+    /* M4: a failed M+ leaves M as it was; MR of M then reads the old M */
+    type_text(s, "9E9999");
+    sci_equals(s);
+    expect(sci_store(s, 'M'), "x->M of 9E9999");
+    expect(!sci_store(s, '+') && s->message != NULL, "M+ beyond the range is refused");
+    {
+        kc_num nine;
+        kc_num_init(&nine);
+        struct kc_expr e;
+        size_t bad = 0;
+        kc_expr_from_text(&e, "9E9999", 6, &bad);
+        kc_evaluate(&s->env, &e, &nine);
+        int c = 1;
+        kc_compare(&s->env.m, &s->env.mem, &nine, &c);
+        expect(c == 0, "M is exactly 9E9999 after a refused M+");
+        kc_num_free(&nine);
+    }
+    /* the final range check: a variable beyond the range (made outside the
+     * arithmetic) is refused when read, never shown */
+    kc_set_literal(&s->env.mem, "1E10001", 10);
+    {
+        struct kc_expr e;
+        size_t bad = 0;
+        kc_num v;
+        kc_num_init(&v);
+        kc_expr_from_text(&e, "M", 1, &bad);
+        struct kc_result r = kc_evaluate(&s->env, &e, &v);
+        expect(r.err == KC_E_OVERFLOW, "M beyond the range is refused when read");
+        kc_num_free(&v);
+    }
+    sci_clear_variables(s);
+
+    /* L1: SOLVE after "=" solves the same expression */
+    type_text(s, "X^2-2");
+    sci_equals(s);
+    sci_press(s, SK_SOLVE);
+    expect(s->phase == SP_EDIT && expr_is(s, "solve(X^2-2)"), "SOLVE after = keeps the expression");
+
+    /* L2: a paste that doesn't fit changes nothing (after a result, an
+     * operator first would have cleared the expression for Ans) */
+    type_text(s, "1+1");
+    sci_equals(s);
+    {
+        static char big[2 * KC_EXPR_MAX + 8];
+        size_t n = 0;
+        big[n++] = '+';
+        for (int i = 0; i < KC_EXPR_MAX - 1; i++)  /* 240 parts: with Ans, 241 */
+            big[n++] = '1';
+        big[n] = '\0';
+        expect(!sci_paste(s, big, n) && s->phase == SP_RESULT && expr_is(s, "1+1") &&
+               s->message != NULL && strstr(s->message, "full") != NULL,
+               "a paste that doesn't fit leaves the result and the expression");
+        struct kc_token toks[KC_EXPR_MAX];
+        for (int i = 0; i < KC_EXPR_MAX; i++)
+            toks[i] = (struct kc_token){ i == 0 ? T_ADD : T_D1, 0 };
+        sci_insert(s, toks, KC_EXPR_MAX);
+        expect(s->phase == SP_RESULT && expr_is(s, "1+1"), "an insert that doesn't fit changes nothing");
+    }
+
+    /* L3: nCr takes a whole hex or E number */
+    type_text(s, "0x12");
+    PRESS(s, SK_SHIFT, SK_5);
+    expect(expr_is(s, "nCr(0x12,)"), "0x12 nCr");
+    type_text(s, "1E5");
+    PRESS(s, SK_SHIFT, SK_6);
+    expect(expr_is(s, "nPr(1E5,)"), "1E5 nPr");
+    type_text(s, "2+25");
+    PRESS(s, SK_SHIFT, SK_5);
+    expect(expr_is(s, "2+nCr(25,)"), "2+25 nCr takes 25 only");
+
+    /* L10: a way of showing doesn't make "=" again a second line */
+    type_text(s, "1.5");
+    sci_equals(s);
+    int lines = s->history_count;
+    sci_press(s, SK_DMS);
+    sci_equals(s);
+    expect(s->history_count == lines, "= again after D°M′S adds no second line");
+    type_text(s, "2.25");
+    sci_equals(s);
+    lines = s->history_count;
+    sci_set_format(s, (struct kc_format){ KC_FIX, 1, true });
+    sci_equals(s);
+    expect(s->history_count == lines && strcmp(s->history[0].result, "2.3") == 0,
+           "= again after a new format: the same line, shown the new way");
+    sci_set_format(s, kc_format_default());
+
+    /* L8: a way that can't show the result isn't left chosen */
+    type_text(s, "0.5");
+    sci_equals(s);
+    PRESS(s, SK_SHIFT, SK_MUL);         /* →BIN of 0.5 */
+    expect(s->show_why != NULL && s->show == KC_SHOW_DECIMAL, "→BIN of 0.5: decimal with why");
+
+    /* Home and End */
+    type_text(s, "12+3");
+    sci_cursor_to(s, false);
+    expect(s->expr.cursor == 0, "Home");
+    sci_cursor_to(s, true);
+    expect(s->expr.cursor == s->expr.count, "End");
+
+    /* M1: the description an agent reads: caret, note, modes */
+    sci_cursor_to(s, false);
+    sci_describe(s, text, sizeof text);
+    expect(strcmp(text, "\xE2\x80\xB8" "12+3") == 0, "the caret in the description");
+    sci_press(s, SK_AC);
+    sci_store(s, 'M');                  /* nothing to store: a refusal */
+    expect(sci_note(s) != NULL && strstr(sci_note(s), "Work something out") != NULL,
+           "the refusal is the note");
+    sci_set_angle(s, KC_RAD);
+    sci_set_complex(s, true);
+    s->hyp = true;
+    s->shift = true;
+    type_text(s, "42");
+    s->hyp = s->shift = true;
+    sci_equals(s);
+    sci_store(s, 'M');
+    s->hyp = s->shift = true;
+    sci_modes_text(s, text, sizeof text);
+    expect(strstr(text, "radians") != NULL && strstr(text, "complex") != NULL &&
+           strstr(text, "SHIFT on") != NULL && strstr(text, "hyperbolic on") != NULL &&
+           strstr(text, "word size 32-bit") != NULL && strstr(text, "memory M = 42") != NULL,
+           "the modes in words");
+    sci_describe(s, text, sizeof text);
+    expect(strcmp(text, "42 = 42") == 0, "the result in the description");
+    sci_end(s);
 }
 
 /* ------------------------------------------------------------- STAT -- */
@@ -331,6 +504,30 @@ static void test_stat(void)
     stat_refused(FIT_LINEAR, "1,1", "two points");
     /* every y the same: a fit (b = 0) but no r */
     stat_fit(FIT_LINEAR, "1,4;2,4;3,4", "4", "0", NULL, NULL);
+    /* audit 14 (M5): a sum beyond the range takes only itself out, with
+     * its reason; the rest is there, an x-only list too */
+    stat_data("1E5001");
+    stat_is("huge", STAT_MEAN_X, "1E5001");
+    stat_is("huge", STAT_SUM_X, "1E5001");
+    stat_is("huge", STAT_SUM_X2, NULL);
+    stat_is("huge", STAT_SIGMA_X, "0");
+    stat_is("huge", STAT_MAX_X, "1E5001");
+    expect(sci_stat_why(&stat_sci, STAT_SUM_X2) != NULL &&
+           sci_stat_why(&stat_sci, STAT_SX) != NULL &&
+           strstr(sci_stat_why(&stat_sci, STAT_SX), "two values") != NULL &&
+           sci_stat_why(&stat_sci, STAT_MEAN_X) == NULL,
+           "STAT says why Σx² and sx are missing");
+    stat_data("-1E5001;1E5001");
+    stat_is("huge pair", STAT_MEAN_X, "0");
+    stat_is("huge pair", STAT_SIGMA_X, "1E5001");
+    stat_is("huge pair", STAT_SX, "1.4142135623730950488E5001");
+    stat_data("9E9999;9E9999");
+    stat_is("sum beyond", STAT_SUM_X, NULL);
+    stat_is("sum beyond", STAT_MEAN_X, "9E9999");
+    stat_data("1E5001,1;2,3");
+    stat_is("pairs", STAT_SUM_X2, NULL);
+    stat_is("pairs", STAT_MEAN_Y, "2");
+    stat_is("pairs", STAT_SY, "1.4142135623730950488");
     /* the list's own rules */
     sci_stat_clear(&stat_sci);
     kc_num v;
@@ -456,9 +653,20 @@ static void test_table(void)
     table_refused("X+", "1", "5", "1", "f(X):");
     /* a slow f(X): the table stops where its budget ends, with the rows */
     bool done = table_make("sum(X,1,39999)", "1", "200", "1");
-    if (done || s->table.count < 15 || s->table.count > 30 || s->table.why == NULL ||
-        strstr(s->table.why, "too long") == NULL) {
+    if (done || s->table.count < 6 || s->table.count > 15 || s->table.why == NULL ||
+        strstr(s->table.why, "too long") == NULL || s->table.steps > KC_STEPS_MAX + 100) {
         printf("kcalc engine FAILED: a slow TABLE: %d rows, %s\n", s->table.count,
+               s->table.why != NULL ? s->table.why : "no reason");
+        failures++;
+    }
+    /* audit 14 (R4-L8): the budget is shared inside a row too - a table
+     * of rows that each take most of one calculation's budget stops within
+     * that one budget, not three */
+    done = table_make("sum(X,1,150000)", "1", "200", "1");
+    if (done || s->table.steps > KC_STEPS_MAX + 100 || s->table.why == NULL ||
+        strstr(s->table.why, "too long") == NULL) {
+        printf("kcalc engine FAILED: a heavy TABLE used %ld steps (about %d at most), %d rows, %s\n",
+               s->table.steps, KC_STEPS_MAX, s->table.count,
                s->table.why != NULL ? s->table.why : "no reason");
         failures++;
     }
@@ -622,11 +830,12 @@ int main(void)
         run_case(&env, &cases[i]);
     test_round_trip();
     test_editor();
+    test_machine();
     test_stat();
     test_table();
     test_history_file();
     kc_env_free(&env);
     kc_math_end();
-    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 5, failures);
+    printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 6, failures);
     return failures == 0 ? 0 : 1;
 }
