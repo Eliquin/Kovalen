@@ -8,7 +8,9 @@
  * behind it; the driver only starts, stops and reports the position.
  *
  * Every function is called with the audio layer's lock held, so a driver
- * needs no lock of its own.
+ * needs no lock of its own - but one: sense_jacks is called WITHOUT it
+ * (K1193: a slow codec must not hold up the mixer), so the driver keeps
+ * what that touches (its codec commands) under a lock of its own.
  */
 #ifndef DRIVERS_AUDIO_AUDIO_DEVICE_H
 #define DRIVERS_AUDIO_AUDIO_DEVICE_H
@@ -75,8 +77,13 @@ struct audio_device {
     int64_t (*position)(struct audio_device *d);
     const char *fault;
     void    (*set_volume)(struct audio_device *d, unsigned volume, bool muted);
-    /* Headphones plugged in? (Switches the speakers off while they are.) */
-    bool    (*check_jacks)(struct audio_device *d);
+    /* Headphones plugged in (*headphones)? False: no jack can tell.
+     * Changes nothing; called WITHOUT the audio layer's lock, from its
+     * jack thread (audio.c, THE JACK THREAD). */
+    bool    (*sense_jacks)(struct audio_device *d, bool *headphones);
+    /* Switch the outputs for that answer (the speakers off while
+     * headphones are plugged in). With the lock, as everything else. */
+    void    (*apply_jacks)(struct audio_device *d, bool headphones);
     /* "Speaker + Headphones", or the outputs that sound right now. */
     void    (*output_name)(struct audio_device *d, bool headphones, char *out, size_t size);
     /* For tests: the volume amplifier's gain and mute, read back from the

@@ -138,6 +138,12 @@ static struct sim {
     uint8_t assoc_rsn[64];
     size_t assoc_rsn_len;
     uint32_t sta_ip;
+    /* K1194: the hardware radio switch. `switch_off`: its position (what
+     * sim_radio_switch_off reads, and what refuses a start); with
+     * `switch_report` the next poll says it changed, as the Intel card's
+     * RF-kill interrupt does. */
+    volatile bool switch_off, switch_report;
+    unsigned starts;
 } sim = { .lock = SPINLOCK_INIT("simap") };
 
 /* ------------------------------------------------------- the pretend air -- */
@@ -562,6 +568,12 @@ static void router_rx(const uint8_t *dest, uint16_t type, const uint8_t *p, size
 
 static int sim_start(struct wifi_hw *hw)
 {
+    sim.starts++;
+    if (sim.switch_off) {
+        /* As the Intel driver: refused, the switch told (K1194). */
+        wifi_hw_radio_switch(hw, true);
+        return -EPERM;
+    }
     if (sim.fail_start) {
         wifi_hw_status(hw, true, true, "Firmware missing: simulated-firmware.ucode");
         return -ENOENT;
@@ -775,7 +787,11 @@ static void sim_poll(struct wifi_hw *hw)
         sim.scanning = false;
     bool lose = sim.lose_now;
     sim.lose_now = false;
+    bool report = sim.switch_report;
+    sim.switch_report = false;
     spin_unlock_irqrestore(&sim.lock, flags);
+    if (report)
+        wifi_hw_radio_switch(hw, sim.switch_off);
     if (done)
         wifi_hw_scan_done(hw, false);
     if (lose) {
@@ -799,10 +815,16 @@ static int sim_power_save(struct wifi_hw *hw, bool on)
     return 0;
 }
 
+static bool sim_radio_switch_off(struct wifi_hw *hw)
+{
+    (void)hw;
+    return sim.switch_off;
+}
+
 static const struct wifi_hw_ops sim_ops = {
     .start = sim_start, .stop = sim_stop, .scan = sim_scan, .scan_abort = sim_scan_abort,
     .join = sim_join, .associated = sim_associated, .leave = sim_leave, .tx = sim_tx,
-    .poll = sim_poll, .power_save = sim_power_save,
+    .poll = sim_poll, .power_save = sim_power_save, .radio_switch_off = sim_radio_switch_off,
 };
 
 /* ------------------------------------------------------------- helpers -- */
@@ -837,6 +859,7 @@ static bool sim_attach(bool fail_start)
     sim.ps_on = sim.ps_fail = false;
     sim.impostor_on = false;
     sim.impostor_msg2 = 0;
+    sim.switch_report = false;          /* (switch_off: the caller's) */
     memset(&sim.hw, 0, sizeof sim.hw);
     strlcpy(sim.hw.name, "Simulated Wi-Fi (tests)", sizeof sim.hw.name);
     strlcpy(sim.hw.driver, "simap", sizeof sim.hw.driver);
@@ -2280,6 +2303,124 @@ KTEST_WITH_NETK(wifi_sim_ap_radio_off_is_kept_across_a_restart)
     KCHECK_EQ(vfs_stat(SIM_STORE, &info), 0);
     KCHECK_EQ(info.mode & 077, 0);
 
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Test", 12), 0);
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
+/* Is the station's network device's link up? */
+static bool wlan_link_up(void)
+{
+    int index = wifi_netdev_index();
+    struct netdev *dev = index >= 0 ? netdev_at((size_t)index) : NULL;
+    return dev != NULL && dev->link_up;
+}
+
+static bool switched_off_shown(void)
+{
+    struct net_wifi_status s = status_now();
+    return s.state == NET_WIFI_OFF && (s.flags & NET_WIFI_FLAG_RFKILL) &&
+           !(s.flags & NET_WIFI_FLAG_FAILED) && strstr(s.message, "switched off") != NULL;
+}
+
+/*
+ * K1194 (audit 10 drivers): the hardware radio switch (RF-kill) was only
+ * logged - the station went on scanning and joining with the radio off.
+ * Now, switched off while connected: the device is stopped, the link
+ * goes down, nothing is sent to the AP (the radio can't), the status says
+ * why (NET_WIFI_OFF with NET_WIFI_FLAG_RFKILL), scans and connects are
+ * refused as for a radio switched off, nothing is joined, and the saved
+ * switch is not touched. Switched on (seen by asking the driver): the
+ * device starts again and the network is joined again by itself. A
+ * start the switch refuses is no device problem; and a radio the person
+ * switched off meanwhile stays off when the switch comes on.
+ */
+KTEST_WITH_NETK(wifi_sim_ap_radio_switch_off_stops_and_resumes)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    sim.switch_off = false;
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, true));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
+    KCHECK(WAIT_UNTIL(store_has_a_network(), 8000));
+    KCHECK(WAIT_UNTIL(wlan_link_up(), 2000));
+
+    /* Off, as the card's interrupt says it. */
+    unsigned deauths = sim.deauth_rx;
+    sim.switch_off = true;
+    sim.switch_report = true;
+    KCHECK(WAIT_UNTIL(switched_off_shown(), 3000));
+    KCHECK(WAIT_UNTIL(!wlan_link_up(), 2000));
+    KCHECK(!sim.started);                       /* the device stopped   */
+    KCHECK_EQ(sim.deauth_rx, deauths);          /* nothing went out     */
+    KCHECK_EQ(wifi_scan(), -ENETDOWN);
+    KCHECK_EQ(wifi_connect((const uint8_t *)"Kovalen-Test", 12, NULL, false), -ENETDOWN);
+    unsigned auths = sim.auth_rx;
+    thread_sleep_ms(1500);                      /* a reconnect would have begun */
+    KCHECK(switched_off_shown());
+    KCHECK_EQ(sim.auth_rx, auths);
+    KCHECK(!store_contains("\nradio off\n"));  /* the person's switch: as it was */
+
+    /* On: noticed by asking the driver (its interrupt is off with it). */
+    sim.switch_off = false;
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000));
+    KCHECK(!(status_now().flags & NET_WIFI_FLAG_RFKILL));
+    KCHECK(WAIT_UNTIL(wlan_link_up(), 3000));
+
+    /* A start the switch refuses: off by the switch, no device problem;
+     * the saved network is joined once it is on. */
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    wifi_set_store_path(SIM_STORE);
+    sim.switch_off = true;
+    unsigned starts = sim.starts;
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(switched_off_shown(), 3000));
+    KCHECK(sim.starts > starts);
+    KCHECK(!(status_now().flags & NET_WIFI_FLAG_FIRMWARE_MISSING));
+    sim.switch_off = false;
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000));
+
+    /* The person switches the radio off while the switch is off: it stays
+     * off when the switch comes on, until they switch it on. */
+    sim.switch_off = true;
+    sim.switch_report = true;
+    KCHECK(WAIT_UNTIL(switched_off_shown(), 3000));
+    KCHECK_EQ(wifi_enable(false), 0);
+    sim.switch_off = false;
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_RFKILL), 3000));
+    thread_sleep_ms(1000);
+    KCHECK_EQ(status_now().state, NET_WIFI_OFF);
+    KCHECK(!sim.started);
+    KCHECK_EQ(wifi_enable(true), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000));
+
+    /* Disconnect asked while the switch is off: nothing is joined when it
+     * comes on. */
+    sim.switch_off = true;
+    sim.switch_report = true;
+    KCHECK(WAIT_UNTIL(switched_off_shown(), 3000));
+    KCHECK_EQ(wifi_disconnect(), 0);
+    auths = sim.auth_rx;
+    sim.switch_off = false;
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    thread_sleep_ms(1500);
+    KCHECK_EQ(status_now().state, NET_WIFI_DISCONNECTED);
+    KCHECK_EQ(sim.auth_rx, auths);
+
+    sim.switch_off = false;
     KCHECK_EQ(wifi_disconnect(), 0);
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
     KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Test", 12), 0);

@@ -93,6 +93,7 @@
 #include "drivers/iommu/iommu.h"
 #include "drivers/acpi.h"
 #include "sync/semaphore.h"
+#include "sync/mutex.h"
 #include "drivers/timer.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
@@ -204,7 +205,13 @@ struct hda_controller {
     unsigned input_streams, output_streams, bidi_streams;
     uint16_t codec_mask;            /* STATESTS after the reset              */
 
-    /* Commands. */
+    /* Commands. One at a time, under `verb_lock` (K1193): the audio
+     * layer's lock covers every other call into the driver, but the
+     * headphone jack is sensed without it (audio.c, THE JACK THREAD), so
+     * the command rings, `immediate`, the counters and the codecs' `dead`
+     * marks have a lock of their own. Taken inside the audio layer's
+     * lock, never around it. */
+    struct mutex verb_lock;
     phys_addr_t rings_phys;         /* one page: CORB at 0, RIRB at 2048     */
     volatile uint32_t *corb;
     volatile uint32_t *rirb;        /* two words per answer                  */
@@ -416,8 +423,21 @@ static bool immediate_command(struct hda_controller *c, uint32_t command, uint32
     return true;
 }
 
+static bool send_verb(struct hda_controller *c, struct hda_codec *codec, uint8_t nid,
+                      uint32_t verb, uint32_t *response);
+
 bool hda_command(struct hda_controller *c, struct hda_codec *codec, uint8_t nid,
                  uint32_t verb, uint32_t *response)
+{
+    mutex_lock(&c->verb_lock);
+    bool ok = send_verb(c, codec, nid, verb, response);
+    mutex_unlock(&c->verb_lock);
+    return ok;
+}
+
+/* hda_command's work, under c->verb_lock. */
+static bool send_verb(struct hda_controller *c, struct hda_codec *codec, uint8_t nid,
+                      uint32_t verb, uint32_t *response)
 {
     if (c->dead || codec->dead || __atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
         return false;
@@ -631,6 +651,7 @@ static struct hda_controller *controller_probe(const struct pci_device *pci)
     struct hda_controller *c = kzalloc(sizeof *c);
     if (c == NULL)
         return NULL;
+    mutex_init(&c->verb_lock, "hda verbs");
     c->pci = pci;
     pci_wake(pci);
     intel_quirks(pci);
@@ -884,10 +905,18 @@ static void dev_set_volume(struct audio_device *d, unsigned volume, bool muted)
         hda_codec_set_volume(c, c->codec, volume, muted);
 }
 
-static bool dev_check_jacks(struct audio_device *d)
+/* K1193: without the audio layer's lock (only c->verb_lock, in hda_command):
+ * reads the pins, changes nothing. */
+static bool dev_sense_jacks(struct audio_device *d, bool *headphones)
 {
     struct hda_controller *c = controller_of(d);
-    return hda_codec_check_jacks(c, c->codec);
+    return hda_codec_sense_jacks(c, c->codec, headphones);
+}
+
+static void dev_apply_jacks(struct audio_device *d, bool headphones)
+{
+    struct hda_controller *c = controller_of(d);
+    hda_codec_apply_jacks(c, c->codec, headphones);
 }
 
 static void dev_output_name(struct audio_device *d, bool headphones, char *out, size_t size)
@@ -967,7 +996,8 @@ static bool output_setup(struct hda_controller *c)
     d->stop = dev_stop;
     d->position = dev_position;
     d->set_volume = dev_set_volume;
-    d->check_jacks = dev_check_jacks;
+    d->sense_jacks = dev_sense_jacks;
+    d->apply_jacks = dev_apply_jacks;
     d->output_name = dev_output_name;
     d->read_volume_amp = dev_read_volume_amp;
     return true;
@@ -1349,6 +1379,7 @@ struct hda_controller *hda_test_controller_new(void)
     struct hda_controller *c = kzalloc(sizeof *c);
     if (c == NULL)
         return NULL;
+    mutex_init(&c->verb_lock, "hda verbs (test)");
     c->regs = kzalloc(TEST_REGS_SIZE);
     c->corb = kzalloc(PAGE_SIZE);
     if (c->regs == NULL || c->corb == NULL) {

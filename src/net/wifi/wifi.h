@@ -123,6 +123,11 @@ struct wifi_hw_ops {
      * leave), and when the setting changes (wifi_set_power_save). 0 or
      * an error: the station then stays awake and says so in the log. */
     int  (*power_save)(struct wifi_hw *hw, bool on);
+    /* K1194: is the radio switched off by the hardware switch or Wi-Fi
+     * key (RF-kill) - asked while it is (wifi_hw_radio_switch said so),
+     * the device stopped, until it says no. May be NULL: then only the
+     * driver's own wifi_hw_radio_switch(hw, false) brings the radio back. */
+    bool (*radio_switch_off)(struct wifi_hw *hw);
 };
 
 struct wifi_hw {
@@ -156,6 +161,15 @@ void wifi_hw_set_mac(struct wifi_hw *hw, const uint8_t mac[6]);
 /* From the driver's interrupt handler (any context): "look at the
  * hardware now" - the wifi thread runs a round at once. */
 void wifi_hw_kick(struct wifi_hw *hw);
+/* K1194: the hardware radio switch (RF-kill) was seen off or on (at a
+ * start, or when it changes). Off: the station leaves the network
+ * without a word to the AP (the radio can't send), stops scanning and
+ * joining, stops the device, takes the link down and says "the radio is
+ * switched off" (NET_WIFI_OFF with NET_WIFI_FLAG_RFKILL); a start that
+ * failed because of it is no device problem. On: the device is started
+ * again if the radio is wanted on, and the network it was on is joined
+ * again. On the wifi thread, from inside an op (acted on after it). */
+void wifi_hw_radio_switch(struct wifi_hw *hw, bool off);
 /* What the device is doing now, in words ("Loading the firmware"). With
  * `problem`, the device is unusable and this says why. */
 void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,

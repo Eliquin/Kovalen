@@ -290,3 +290,21 @@ The KTEST `microphone_records_the_tone_fed_to_qemu` records half a second
 and counts the zero crossings (900-1100 a second) and the peak. Without
 ALSA on the host the test says so and passes; the rest of the capture
 tests use the driver's test hooks.
+
+## 7. The headphone jack
+
+Every 500 ms the codec is asked whether headphones are plugged in; while
+they are, the speakers are switched off. A codec answers in microseconds,
+but a slow or dying one takes up to its time limit per command (20 ms,
+two commands per headphone jack). Since K1193 a thread of its own, "audio
+jack", asks - without the audio lock: it notes the output device and a
+generation under the lock, lets it go, asks (the driver's codec commands
+have a lock of their own, `verb_lock` in `hda.c`), and takes the lock again
+only to switch the speakers, if the device and the generation are still
+the same (a device switched or restarted meanwhile: the answer is dropped
+and asked again next time). So the mixer thread sends no codec command in
+its steady state, and a slow codec never holds up the mixing or a
+program's sound. Test: `a_slow_headphone_jack_answer_does_not_hold_the_mixer`
+(an 800 ms answer: the lock stays free, the mixer keeps its passes). The
+microphone jack, looked at only while recording, is still asked by the
+mixer thread (K1301).

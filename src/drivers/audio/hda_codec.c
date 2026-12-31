@@ -648,7 +648,7 @@ void hda_codec_set_volume(struct hda_controller *c, struct hda_codec *codec,
     }
 }
 
-bool hda_codec_check_jacks(struct hda_controller *c, struct hda_codec *codec)
+bool hda_codec_sense_jacks(struct hda_controller *c, struct hda_codec *codec, bool *out)
 {
     bool headphones = false, any_jack = false;
     for (size_t i = 0; i < codec->path_count; i++) {
@@ -663,10 +663,14 @@ bool hda_codec_check_jacks(struct hda_controller *c, struct hda_codec *codec)
             (sense & PIN_SENSE_PRESENT))
             headphones = true;
     }
-    if (!any_jack)
-        return false;
+    *out = headphones;
+    return any_jack;
+}
+
+void hda_codec_apply_jacks(struct hda_controller *c, struct hda_codec *codec, bool headphones)
+{
     if (codec->jacks_checked && headphones == codec->headphones)
-        return headphones;                      /* nothing changed */
+        return;                                 /* nothing changed */
     codec->jacks_checked = true;
     codec->headphones = headphones;
     for (size_t i = 0; i < codec->path_count; i++) {
@@ -675,7 +679,6 @@ bool hda_codec_check_jacks(struct hda_controller *c, struct hda_codec *codec)
             verb(c, codec, p->nodes[0],
                  verb8(VERB_SET_PIN_CONTROL, headphones ? 0 : PIN_OUT_ENABLE), NULL);
     }
-    return headphones;
 }
 
 /* ------------------------------------------------ setting up an input -- */

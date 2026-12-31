@@ -102,6 +102,7 @@ int iwl_start_device(struct iwl *d)
     d->dead = false;
     d->alive = false;
     d->scanning = false;
+    d->rfkill = false;                  /* looked at again: iwl_trans_start_fw */
 
     if (d->pci != NULL)                 /* back on if a stop took it away */
         pci_write16(d->pci, 0x04, (uint16_t)(pci_read16(d->pci, 0x04) | 0x0004));

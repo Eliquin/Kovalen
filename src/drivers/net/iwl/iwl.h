@@ -273,6 +273,9 @@ struct iwl {
     /* state */
     bool        alive;
     bool        dead;           /* a firmware error: needs a restart     */
+    bool        rfkill;         /* K1194: the radio switch is off: no host
+                                   command is sent (as Linux refuses them
+                                   with -ERFKILL) until the next start   */
     bool        fw_error;       /* ... asked for; done on the next poll  */
     /* 0, or the enum iommu_stop_reason the IOMMU stopped the card's DMA
      * for (atomic; iwl_iommu_stopped, K1050): given up for this boot, no

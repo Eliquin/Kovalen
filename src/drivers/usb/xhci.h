@@ -179,6 +179,13 @@ void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32]);
  * passed over since boot. */
 uint32_t xhci_test_fake_bulk_in(struct xhci *x, uint32_t length, uint32_t *actual);
 uint64_t xhci_test_stale_bulk_events(void);
+/* K1190: a disk's transfer time limit (20 s), shortened for a test. The
+ * completion codes the driver makes up: no event in time, device or
+ * controller broken, device forgotten while the transfer waited. */
+void xhci_test_fake_bulk_timeout(struct xhci *x, uint32_t ms);
+#define XHCI_TEST_CC_TIMEOUT 0x100u
+#define XHCI_TEST_CC_BROKEN  0x101u
+#define XHCI_TEST_CC_GONE    0x102u
 
 /* Where in a DMA run of `room` bytes at physical `phys` a buffer of
  * `want` bytes (at most 64 KiB) starts so that it crosses no 64 KiB

@@ -181,8 +181,8 @@ struct hda_codec {
     size_t   path_count;
     struct hda_input inputs[HDA_MAX_INPUTS];        /* best first             */
     size_t   input_count;
-    bool     jacks_checked;         /* hda_codec_check_jacks ran once         */
-    bool     headphones;            /* ...and saw headphones plugged in       */
+    bool     jacks_checked;         /* hda_codec_apply_jacks ran once         */
+    bool     headphones;            /* ...for headphones plugged in           */
     char     name[48];
 };
 
@@ -292,9 +292,14 @@ void hda_codec_setup(struct hda_controller *c, struct hda_codec *codec, unsigned
 /* Put volume 0..100 and mute on every path's volume amp (if it has one). */
 void hda_codec_set_volume(struct hda_controller *c, struct hda_codec *codec,
                           unsigned volume, bool muted);
-/* Look at the headphone jacks; switch the speakers off while headphones
- * are plugged in. Returns true if headphones are plugged in. */
-bool hda_codec_check_jacks(struct hda_controller *c, struct hda_codec *codec);
+/* The headphone jacks (K1193), in two steps. sense: are headphones
+ * plugged in (*headphones)? False when no jack can tell. Only codec
+ * commands (hda_command's own lock), no change: callable without the
+ * audio layer's lock. apply: switch the speakers off while headphones are
+ * plugged in, on otherwise (nothing sent when that is so already); with
+ * the audio layer's lock. */
+bool hda_codec_sense_jacks(struct hda_controller *c, struct hda_codec *codec, bool *headphones);
+void hda_codec_apply_jacks(struct hda_controller *c, struct hda_codec *codec, bool headphones);
 /* The input side (docs/AUDIO.md "The microphone"). setup_input routes
  * `in` (pin on with its bias, selectors, amps at 0 dB, the boost) and
  * points its ADC at stream `tag` in 48 kHz 16-bit (stereo if the ADC is).

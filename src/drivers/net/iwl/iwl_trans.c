@@ -709,6 +709,8 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
     struct iwl_txq *q = &d->cmdq;
     if (!q->used || d->dead)
         return -EIO;
+    if (d->rfkill)
+        return -EPERM;                  /* K1194: the radio is switched off */
     if (8 + length > IWL_SLOT_BUFFER)
         return -E2BIG;
     if (txq_in_use(q) >= q->slots - 2) {
@@ -1028,6 +1030,8 @@ int iwl_trans_start_fw(struct iwl *d, char *why, size_t why_size)
     if (!(gp & GP_CNTRL_HW_RF_KILL_SW)) {
         ksnprintf(why, why_size, "the radio is switched off (the Wi-Fi key or switch)");
         wifi_log(KLOG_WARN, "iwl: hardware radio kill is on (GP_CNTRL %08x)", gp);
+        d->rfkill = true;
+        wifi_hw_radio_switch(&d->hw, true);     /* no device problem (K1194) */
         return -EPERM;
     }
     iwl_write32(d, CSR_UCODE_DRV_GP1_CLR, GP1_SW_RFKILL);

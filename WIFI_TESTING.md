@@ -93,7 +93,16 @@ If it stops early, the last lines say why. Some likely failures:
   powered off or hidden. Check that Wi-Fi is enabled in the BIOS setup,
   and that airplane mode was off when Windows shut down.
 - **`the radio is switched off (the Wi-Fi key or switch)`**: press the
-  laptop's airplane-mode key, then `wifi off`, `wifi on`.
+  laptop's airplane-mode key. Since K1194 that is all: the card's switch
+  is watched (its RF-kill interrupt while running, the switch line every
+  250 ms while off), Settings and the network panel say "switched off by
+  the computer's Wi-Fi key or airplane-mode switch" (`NET_WIFI_OFF` with
+  `NET_WIFI_FLAG_RFKILL`), nothing is scanned or joined meanwhile, and
+  when the switch comes on the card starts again and the network it was
+  on is joined again by itself (unless Wi-Fi was switched off in Kovalen
+  meanwhile). To check on the Legion: switch it off while connected
+  (`wifi log` shows `iwl: radio switch: off` and `the radio is switched
+  off by the Wi-Fi key or switch`), then on again.
 - **`no ALIVE: CSR_INT ...`**: the firmware didn't start. This is the
   most likely place for a mistake in the driver, and the register
   values in that line are exactly what is needed to fix it.

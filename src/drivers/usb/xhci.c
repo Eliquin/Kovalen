@@ -97,8 +97,13 @@
  *    still for REPLUG_QUIET_MS - then the device there is tried again by
  *    itself (unplugging it and waiting does the same).
  *  - xhci_describe (the System Monitor) reads a copy of the device list
- *    kept under a spinlock: a disk command holds the controller's lock
- *    for up to 20 s, and the System Monitor must not wait for it.
+ *    kept under a spinlock: the controller's lock may be held for a
+ *    command's time limit (seconds, on a failing device), and the System
+ *    Monitor must not wait for it.
+ *  - A USB disk's transfer (up to 20 s) is waited for WITHOUT the
+ *    controller's lock (K1190; DISKS WAIT WITHOUT THE LOCK, below): a
+ *    stalled disk no longer holds up the keyboards, the cameras, the port
+ *    scan or the other disks.
  */
 /*
  * CAMERAS (USB Video Class; uvc.c drives them through usb_video.h)
@@ -317,6 +322,8 @@ enum {
 #define CC_TIMEOUT      0x100           /* ours: no event came */
 #define CC_BROKEN       0x101           /* ours: device or controller broken,
                                            nothing was sent                */
+#define CC_GONE         0x102           /* ours: the device was forgotten
+                                           while a disk's transfer waited  */
 
 /* Endpoint context states (its dword 0, bits 0-2). */
 #define EP_DISABLED     0
@@ -325,8 +332,10 @@ enum {
 #define EP_STOPPED      3
 #define EP_ERROR        4
 
-/* Time limits (ms). Tests may shorten the first two (xhci_test_fake_*). */
+/* Time limits (ms). Tests may shorten the command, abort and bulk ones
+ * (xhci_test_fake_running, xhci_test_fake_bulk_timeout). */
 #define COMMAND_TIMEOUT_MS  2000
+#define BULK_TIMEOUT_MS     20000       /* a disk's transfer (spin-up)     */
 #define ABORT_TIMEOUT_MS    5000        /* xHCI 4.6.1.2: the ring must stop */
 #define CONTROLLER_RESETS_MAX 3
 #define HID_ERRORS_PER_SECOND 10
@@ -447,6 +456,11 @@ struct usb_device {
     struct bulk_endpoint bulk_in, bulk_out;
     uint8_t    *pages[MSC_PAGES];       /* data, a page per TRB */
     phys_addr_t pages_phys[MSC_PAGES];
+    /* The command block (CBW, at 0) and status (CSW, at CSW_OFFSET): a
+     * page of its own, not d->buf - a disk command waits without `lock`
+     * (K1190), and a composite device's camera may use d->buf meanwhile. */
+    uint8_t    *msc_buf;
+    phys_addr_t msc_buf_phys;
     struct usb_storage *storage;
     struct msc_serial serial;           /* its USB serial number (none: 0) */
     /* A camera (CAMERAS): */
@@ -517,6 +531,7 @@ struct xhci {
      * (atomic, set without `lock`: xhci_iommu_stopped). */
     int      iommu_stop;
     uint32_t command_timeout_ms, abort_timeout_ms;
+    uint32_t bulk_timeout_ms;           /* a disk's transfer (tests shorten) */
     /* Pages the controller may still write, kept for good: remembered
      * (up to KEPT_LIST_MAX; the rest only counted) so the tests' pretend
      * hardware can have them back. */
@@ -530,7 +545,9 @@ struct xhci {
                              uint16_t index, uint8_t *data, uint16_t length);
     void    *test_control_context;
     /* Everything above is used by the controller's thread and, for USB
-     * disks, by the threads reading them: one at a time. */
+     * disks, by the threads reading them: one at a time. A disk's thread
+     * holds it to queue a transfer and to read its result, never while it
+     * waits for the device (K1190, DISKS WAIT WITHOUT THE LOCK). */
     struct mutex lock;
     /* What xhci_describe shows: a copy of the device list, made under
      * `lock` whenever it changes (publish_devices), read under this
@@ -550,6 +567,18 @@ struct usb_storage {
     volatile bool gone;
     uint32_t tag;
     struct msc_transport transport;
+    /* K1190: the bulk transfer in flight, waited for without `lock`. Set
+     * by bulk() under `lock`; whoever reads the event ring (under `lock`)
+     * hands the transfer's event over (storage_event). All under `lock`,
+     * but `wake`. */
+    bool        waiting;                /* its event is wanted              */
+    bool        done;                   /* ...and came: in `event`          */
+    uint8_t     wait_dci;
+    uint32_t    wait_count;
+    phys_addr_t wait_at[MSC_PAGES];     /* the transfer's TRBs              */
+    struct trb  event;
+    /* Upped when the event came, or the device broke or was forgotten. */
+    struct semaphore wake;
 };
 
 /* A camera, as uvc.c holds it (usb_video.h). Outlives the device: freed
@@ -1045,9 +1074,46 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
     doorbell(x, d->slot, s->dci);
 }
 
-/* An event nobody is waiting for: a report arrived, or a port changed.
- * May run inside any wait (wait_event), so it only notes what needs
- * commands - the controller's thread does those (recover_hid). */
+static uint64_t stale_bulk_events;      /* passed over by bulk (atomic, K1070) */
+
+/* A disk's thread waiting without `lock` (K1190): wake it to look. */
+static void storage_wake(struct usb_storage *s)
+{
+    if (s != NULL && s->waiting)
+        semaphore_up(&s->wake);
+}
+
+/*
+ * An event for the endpoint a disk's transfer waits on (K1190). It must
+ * name one of the transfer's TRBs (K1070, audit 10 drivers: an earlier
+ * transfer's late event - one that came after the drain of a time-out's
+ * recovery, or a hostile device's - was taken for this one's completion,
+ * its length too). A success or short packet naming another TRB is stale:
+ * counted and passed over. An error naming another TRB (a TRB Error may
+ * name none) still ends the transfer, with nothing counted as moved: the
+ * endpoint stopped, and waiting on would only run out the time.
+ */
+static void storage_event(struct usb_storage *s, const struct trb *ev)
+{
+    uint32_t code = ev->status >> 24;
+    bool ours = false;
+    for (uint32_t i = 0; i < s->wait_count; i++)
+        if (s->wait_at[i] == ev->param)
+            ours = true;
+    if (!ours && (code == CC_SUCCESS || code == CC_SHORT)) {
+        __atomic_add_fetch(&stale_bulk_events, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    s->event = *ev;
+    s->done = true;
+    s->waiting = false;
+    semaphore_up(&s->wake);
+}
+
+/* An event nobody is waiting for under `lock`: a report arrived, a disk's
+ * transfer ended (its thread waits without the lock, K1190), or a port
+ * changed. May run inside any wait (wait_event), so it only notes what
+ * needs commands - the controller's thread does those (recover_hid). */
 static void handle_event(struct xhci *x, const struct trb *ev)
 {
     if (TRB_GET_TYPE(ev->control) != TRB_EV_TRANSFER)
@@ -1060,6 +1126,10 @@ static void handle_event(struct xhci *x, const struct trb *ev)
         return;
     if (d->stream.active && d->stream.dci == dci) {
         video_event(x, d, ev);
+        return;
+    }
+    if (d->storage != NULL && d->storage->waiting && d->storage->wait_dci == dci) {
+        storage_event(d->storage, ev);
         return;
     }
     for (size_t i = 0; i < d->hid_count; i++) {
@@ -1258,8 +1328,10 @@ static void device_broken(struct usb_device *d, uint32_t dci, const char *what, 
                   "the device is no longer used", d->vendor, d->product, d->port, what, dci,
                   code);
     d->broken = true;
-    if (d->storage != NULL)
+    if (d->storage != NULL) {
         d->storage->gone = true;
+        storage_wake(d->storage);       /* its transfer ends now (K1190) */
+    }
 }
 
 /*
@@ -1461,6 +1533,7 @@ static void device_forget_keeping_pages(struct xhci *x, struct usb_device *d, co
         d->video->d = NULL;
     for (size_t i = 0; i < MSC_PAGES; i++)
         keep_page(x, d->pages[i]);
+    keep_page(x, d->msc_buf);
     keep_page(x, d->ep0.trbs);
     keep_page(x, d->buf);
     keep_page(x, d->in_ctx);
@@ -1468,6 +1541,7 @@ static void device_forget_keeping_pages(struct xhci *x, struct usb_device *d, co
     if (d->storage != NULL) {
         d->storage->d = NULL;
         d->storage->gone = true;
+        storage_wake(d->storage);       /* a waiting transfer: CC_GONE */
     }
     __atomic_add_fetch(&devices_leaked, 1, __ATOMIC_RELAXED);
     klog_warn("USB: slot %u %s; its memory is kept, never reused", d->slot, why);
@@ -1489,10 +1563,15 @@ static void device_free(struct xhci *x, struct usb_device *d)
     for (size_t i = 0; i < MSC_PAGES; i++)
         if (d->pages[i] != NULL)
             dma_free(d->pages[i], d->pages_phys[i]);
+    if (d->msc_buf != NULL)
+        dma_free(d->msc_buf, d->msc_buf_phys);
     if (d->storage != NULL) {
-        /* Its thread finds out, unmounts and frees it. */
+        /* Its thread finds out, unmounts and frees it. A transfer it waits
+         * for (K1190) ends with CC_GONE: the slot was disabled (every
+         * endpoint stopped, xHCI 4.6.4) before these pages went back. */
         d->storage->d = NULL;
         d->storage->gone = true;
+        storage_wake(d->storage);
     }
     ring_free(&d->ep0);
     dma_free(d->buf, d->buf_phys);
@@ -1657,23 +1736,101 @@ static bool setup_hid(struct xhci *x, struct usb_device *d, struct hid_endpoint 
 
 /* ------------------------------------------------------ USB disks -- */
 
-static uint64_t stale_bulk_events;      /* passed over by bulk (atomic, K1070) */
+/*
+ * DISKS WAIT WITHOUT THE LOCK (K1190, audit 10 drivers)
+ * A disk's transfer may take up to bulk_timeout_ms (20 s: a hard disk
+ * spinning up, a slow stick). Before K1190 its thread held the
+ * controller's lock all that time, so a stalled disk held up everything
+ * else on the controller: a keyboard's recovery, a camera, the port scan
+ * (a plug or unplug), the other disks. Now the lock is held only to queue
+ * the transfer (ring and doorbell) and to read its result:
+ *  - bulk() notes the transfer in its usb_storage (waiting, its TRBs) and
+ *    lets the lock go. Whoever reads the event ring - always under the
+ *    lock: the controller's thread, any command's or control transfer's
+ *    wait, or the disk's own thread - hands the transfer's event over
+ *    (handle_event -> storage_event) and ups the disk's semaphore.
+ *  - The disk's thread meanwhile reads the event ring itself whenever the
+ *    lock is free (mutex_trylock: a thread waiting for the lock gets it
+ *    first, the mutex's hand-off rule), so a transfer that ends in
+ *    microseconds costs no more than before - most do - and a controller
+ *    without interrupts needs no other thread to look. After a short spin
+ *    it sleeps on its semaphore, 1 ms (polled) or 5 ms (interrupts) at a
+ *    time, and checks the controller's health as wait_event does.
+ *  - The device may be unplugged, broken (by the composite device's other
+ *    function) or forgotten (a controller reset) meanwhile; each of those
+ *    wakes the thread (storage_wake), and it finds out under the lock: a
+ *    forgotten device is never touched again (CC_GONE - its slot was
+ *    disabled before its pages went back, or the pages were kept), a
+ *    broken one or a failed controller ends the transfer (CC_BROKEN).
+ *  - One transfer per disk at a time (one thread per disk, one SCSI
+ *    command at a time), so one waiting slot per usb_storage does; two
+ *    disks on one controller now wait side by side.
+ * What still runs under the lock: the recovery after an error or a time-
+ * out (Stop or Reset Endpoint, Set TR Dequeue Pointer, a Bulk-Only Mass
+ * Storage Reset's control transfers) - commands every user of the
+ * controller shares, each with its own time limit (K1300).
+ */
+
+/* The disk's transfer is over, one way or another. Lock held. */
+static bool storage_wait_over(struct xhci *x, struct usb_device *d, struct usb_storage *s)
+{
+    return s->done || s->d != d || d->broken || x->failed || x->gone;
+}
+
+/* Wait for the transfer bulk() queued (DISKS WAIT WITHOUT THE LOCK),
+ * until storage_wait_over or `deadline`. Called and returns with `lock`
+ * held; does not hold it while it waits. */
+static void storage_wait(struct xhci *x, struct usb_device *d, struct usb_storage *s,
+                         uint64_t deadline)
+{
+    uint32_t nap = x->irq ? 5 : 1;
+    uint32_t spins = 0;
+    mutex_unlock(&x->lock);
+    for (;;) {
+        if (mutex_trylock(&x->lock)) {
+            struct trb ev;
+            while (!storage_wait_over(x, d, s) && next_event(x, &ev))
+                handle_event(x, &ev);
+            if (storage_wait_over(x, d, s) || timer_ticks() >= deadline)
+                return;
+            /* About to sleep: is the controller still well? (As in
+             * wait_event: once per sleep, a register read is a round trip
+             * over PCIe.) A failed one is reset by its thread. */
+            if (spins >= 20000 && !controller_check(x))
+                return;
+            nap = x->irq ? 5 : 1;
+            mutex_unlock(&x->lock);
+        } else if (timer_ticks() >= deadline) {
+            mutex_lock(&x->lock);
+            return;
+        }
+        if (spins < 20000) {
+            spins++;
+            cpu_relax();
+            continue;
+        }
+        (void)semaphore_down_timeout(&s->wake, nap);
+    }
+}
 
 /*
  * One bulk transfer of `length` bytes, in pages (a TRB each, chained into
  * one "TD"). Returns the completion code (a short transfer counts as
  * success) and the bytes moved. On a STALL the endpoint is reset, here
- * and on the device.
+ * and on the device. Called with `lock` held and returns with it held,
+ * but lets it go while the device answers (DISKS WAIT WITHOUT THE LOCK):
+ * on CC_GONE the device was forgotten meanwhile and `d` must not be
+ * touched again (it may already be another device).
  */
 static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint *e,
                      const phys_addr_t *pages, uint32_t length, uint32_t *actual)
 {
     uint32_t count = (length + PAGE_SIZE - 1) / PAGE_SIZE;
-    phys_addr_t at[MSC_PAGES];
+    struct usb_storage *s = d->storage;
     *actual = 0;
     if (count == 0 || count > MSC_PAGES)
         return CC_TIMEOUT;
-    if (d->broken || x->failed)
+    if (d->broken || x->failed || s == NULL)
         return CC_BROKEN;
     ring_reserve(&e->ring, count);
     uint32_t mps = e->max_packet ? e->max_packet : 512;
@@ -1684,45 +1841,39 @@ static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint 
         uint32_t status = piece | (packets > 31 ? 31 : packets) << 17;
         uint32_t control = TRB_TYPE(TRB_NORMAL) | TRB_SHORT_OK |
                            (i + 1 == count ? TRB_IOC : TRB_CHAIN);
-        at[i] = ring_push(&e->ring, pages[i], status, control);
+        s->wait_at[i] = ring_push(&e->ring, pages[i], status, control);
     }
+    s->wait_count = count;
+    s->wait_dci = e->dci;
+    s->done = false;
+    s->waiting = true;
     doorbell(x, d->slot, e->dci);
 
-    /* The event must name one of this transfer's TRBs (K1070, audit 10
-     * drivers: an earlier transfer's late event - one that came after the
-     * 5 ms drain of a time-out's recovery, or a hostile device's - was
-     * taken for this one's completion, its length too). A success or
-     * short packet naming another TRB is stale: counted and passed over,
-     * within the same 20 s. An error naming another TRB (a TRB Error may
-     * name none) still ends the transfer, with nothing counted as moved:
-     * the endpoint stopped, and waiting on would only run out the time. */
+    storage_wait(x, d, s, timer_deadline_ms(x->bulk_timeout_ms));
+    s->waiting = false;
+    if (s->d != d)
+        return CC_GONE;                 /* forgotten: d is not ours now */
     struct trb ev;
-    uint32_t code, residual, index;
-    bool ours;
-    uint64_t deadline = timer_deadline_ms(20000);
-    for (;;) {
-        uint64_t now = timer_ticks();
-        uint32_t left = now >= deadline ? 0 : (uint32_t)timer_ticks_to_ms(deadline - now);
-        if (left == 0 ||
-            !wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, left)) {
-            if (recover_endpoint(x, d, e->dci, &e->ring))
-                while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 5))
-                    ;
-            return CC_TIMEOUT;
-        }
-        code = ev.status >> 24;
-        residual = ev.status & 0xFFFFFF;
-        index = count - 1;
-        ours = false;
-        for (uint32_t i = 0; i < count; i++)
-            if (at[i] == ev.param) {
-                index = i;
-                ours = true;
-            }
-        if (ours || (code != CC_SUCCESS && code != CC_SHORT))
-            break;
-        __atomic_add_fetch(&stale_bulk_events, 1, __ATOMIC_RELAXED);
+    if (!s->done) {
+        if (d->broken || x->failed || x->gone)
+            return CC_BROKEN;
+        /* Timed out: not left queued (a late answer would land in pages
+         * the next transfer uses). */
+        if (recover_endpoint(x, d, e->dci, &e->ring))
+            while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 5))
+                ;
+        return CC_TIMEOUT;
     }
+    ev = s->event;
+    uint32_t code = ev.status >> 24;
+    uint32_t residual = ev.status & 0xFFFFFF;
+    uint32_t index = count - 1;
+    bool ours = false;
+    for (uint32_t i = 0; i < count; i++)
+        if (s->wait_at[i] == ev.param) {
+            index = i;
+            ours = true;
+        }
     uint32_t piece = length - index * PAGE_SIZE < PAGE_SIZE ? length - index * PAGE_SIZE : PAGE_SIZE;
     *actual = !ours ? 0 : index * PAGE_SIZE + (residual <= piece ? piece - residual : 0);
     if (code == CC_SHORT && index + 1 != count) {
@@ -1753,7 +1904,7 @@ static void reset_recovery(struct xhci *x, struct usb_device *d)
 
 #define CBW_SIGNATURE   0x43425355u     /* "USBC" */
 #define CSW_SIGNATURE   0x53425355u     /* "USBS" */
-#define CSW_OFFSET      64              /* in d->buf; the CBW is at 0 */
+#define CSW_OFFSET      64              /* in d->msc_buf; the CBW is at 0 */
 
 /*
  * Bulk-only transport: a 31-byte "command block wrapper" (CBW) holding
@@ -1779,7 +1930,7 @@ static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length
         return -ENODEV;
     }
     uint32_t tag = ++s->tag;
-    uint8_t *cbw = d->buf;
+    uint8_t *cbw = d->msc_buf;
     memset(cbw, 0, 31);
     uint32_t signature = CBW_SIGNATURE;
     memcpy(cbw, &signature, 4);
@@ -1790,24 +1941,33 @@ static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length
     cbw[14] = cdb_length;
     memcpy(cbw + 15, cdb, cdb_length);
 
+    /* Each bulk() lets the lock go while the disk answers (K1190): after
+     * CC_GONE the device was forgotten meanwhile, and d is not touched. */
     int result = -EIO;
     uint32_t moved = 0, got;
-    if (bulk(x, d, &d->bulk_out, &d->buf_phys, 31, &got) != CC_SUCCESS)
+    uint32_t code = bulk(x, d, &d->bulk_out, &d->msc_buf_phys, 31, &got);
+    if (code == CC_GONE)
+        goto gone;
+    if (code != CC_SUCCESS)
         goto reset;
     if (length > 0) {
         if (!in)
             for (uint32_t i = 0; i * PAGE_SIZE < length; i++)
                 memcpy(d->pages[i], (const uint8_t *)data + i * PAGE_SIZE,
                        length - i * PAGE_SIZE < PAGE_SIZE ? length - i * PAGE_SIZE : PAGE_SIZE);
-        uint32_t code = bulk(x, d, in ? &d->bulk_in : &d->bulk_out, d->pages_phys, length, &moved);
+        code = bulk(x, d, in ? &d->bulk_in : &d->bulk_out, d->pages_phys, length, &moved);
+        if (code == CC_GONE)
+            goto gone;
         if (code != CC_SUCCESS && code != CC_STALL)
             goto reset;                         /* a STALL: the CSW says why */
     }
-    phys_addr_t csw_phys = d->buf_phys + CSW_OFFSET;
-    uint32_t code = bulk(x, d, &d->bulk_in, &csw_phys, 13, &got);
+    phys_addr_t csw_phys = d->msc_buf_phys + CSW_OFFSET;
+    code = bulk(x, d, &d->bulk_in, &csw_phys, 13, &got);
     if (code == CC_STALL)
         code = bulk(x, d, &d->bulk_in, &csw_phys, 13, &got);
-    const uint8_t *csw = d->buf + CSW_OFFSET;
+    if (code == CC_GONE)
+        goto gone;
+    const uint8_t *csw = d->msc_buf + CSW_OFFSET;
     uint32_t csw_signature, csw_tag;
     memcpy(&csw_signature, csw, 4);
     memcpy(&csw_tag, csw + 4, 4);
@@ -1830,6 +1990,10 @@ reset:
     bool lost = d->broken || x->failed;
     mutex_unlock(&x->lock);
     return lost ? -ENODEV : -EIO;
+
+gone:
+    mutex_unlock(&x->lock);
+    return -ENODEV;
 }
 
 static int storage_thread(void *argument)
@@ -1854,6 +2018,7 @@ static void start_storage(struct xhci *x, struct usb_device *d)
         return;
     s->x = x;
     s->d = d;
+    semaphore_init(&s->wake, 0, "usb disk");
     s->transport = (struct msc_transport){
         .command = storage_command, .context = s, .max_transfer = MSC_PAGES * PAGE_SIZE,
         .gone = &s->gone, .vendor = d->vendor, .product = d->product,
@@ -2533,6 +2698,7 @@ static bool attach(struct xhci *x, uint32_t port)
         bool ok = setup_bulk(x, d, &d->bulk_in) && setup_bulk(x, d, &d->bulk_out);
         for (size_t i = 0; ok && i < MSC_PAGES; i++)
             ok = (d->pages[i] = dma_page(x, &d->pages_phys[i])) != NULL;
+        ok = ok && (d->msc_buf = dma_page(x, &d->msc_buf_phys)) != NULL;
         if (ok) {
             add |= 1u << d->bulk_in.dci | 1u << d->bulk_out.dci;
             if (d->bulk_in.dci > last_dci)
@@ -2945,6 +3111,7 @@ static void xhci_defaults(struct xhci *x)
 {
     x->command_timeout_ms = COMMAND_TIMEOUT_MS;
     x->abort_timeout_ms = ABORT_TIMEOUT_MS;
+    x->bulk_timeout_ms = BULK_TIMEOUT_MS;
     x->replugs_max = REPLUGS_MAX;
     x->replug_window_ms = REPLUG_WINDOW_MS;
     x->replug_quiet_ms = REPLUG_QUIET_MS;
@@ -3384,8 +3551,10 @@ static volatile uint32_t running_count;
 /*
  * The IOMMU stopped the controller (iommu.h STOPPED DEVICES): its thread,
  * without its lock. Flag it and wake the waits (the controller's thread
- * and a disk's read share the semaphore: twice). Not `lock` - a disk
- * command may hold it for 20 s.
+ * and a wait under the lock - a command, a disk's recovery - share the
+ * semaphore: twice; a disk's transfer waiting without the lock looks at
+ * the controller at least every 5 ms, K1190). Not `lock` - a command may
+ * hold it for seconds.
  */
 static void xhci_iommu_stopped(const struct pci_device *pci, enum iommu_stop_reason why,
                                void *context)
@@ -3613,10 +3782,12 @@ int xhci_test_fake_device(struct xhci *x, bool keyboard)
         ok = ok && ring_init(x, &d->bulk_in.ring) && ring_init(x, &d->bulk_out.ring);
         for (size_t i = 0; ok && i < MSC_PAGES; i++)
             ok = (d->pages[i] = dma_page(x, &d->pages_phys[i])) != NULL;
+        ok = ok && (d->msc_buf = dma_page(x, &d->msc_buf_phys)) != NULL;
         struct usb_storage *s = ok ? kzalloc(sizeof *s) : NULL;
         if (s != NULL) {
             s->x = x;
             s->d = d;
+            semaphore_init(&s->wake, 0, "usb disk");
             d->storage = s;
             x->test_storage = s;
         }
@@ -3927,6 +4098,16 @@ uint32_t xhci_test_fake_bulk_in(struct xhci *x, uint32_t length, uint32_t *actua
     mutex_unlock(&x->lock);
     return code;
 }
+
+void xhci_test_fake_bulk_timeout(struct xhci *x, uint32_t ms)
+{
+    mutex_lock(&x->lock);
+    x->bulk_timeout_ms = ms;
+    mutex_unlock(&x->lock);
+}
+
+_Static_assert(CC_TIMEOUT == XHCI_TEST_CC_TIMEOUT && CC_BROKEN == XHCI_TEST_CC_BROKEN &&
+               CC_GONE == XHCI_TEST_CC_GONE, "xhci.h's copies of the made-up codes");
 
 uint64_t xhci_test_stale_bulk_events(void)
 {

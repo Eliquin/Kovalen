@@ -478,3 +478,55 @@ KTEST(nobody_logged_in_leaves_sound_and_power_to_root_and_the_login_screen)
     audio_forget_volumes();             /* PROGRAM_VOLUME 100 forgets anyway (K116) */
     audio_test_settle(5000);            /* their legacy sound played out (K1020) */
 }
+
+/*
+ * K1193 (audit 10 drivers): the headphone jack was asked of the codec by
+ * the mixer thread with the audio lock held, so a slow codec answer held
+ * up the mixing and every program's sound. Now the jack thread asks
+ * without the lock. Here the answer takes 800 ms (a codec that slow):
+ * meanwhile the audio lock stays free (taken within milliseconds) and the
+ * mixer goes on making its passes (at least one per IDLE_WAKE_MS, 100 ms);
+ * the answer is still applied afterwards.
+ */
+KTEST(a_slow_headphone_jack_answer_does_not_hold_the_mixer)
+{
+    if (!audio_wait_ready(3000)) {
+        kprintf("      (skipped: no sound device)\n");
+        return;
+    }
+    uint64_t checks = audio_test_jack_checks();
+    uint64_t deadline = timer_deadline_ms(3000);
+    while (audio_test_jack_checks() == checks && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    KCHECK(audio_test_jack_checks() > checks);          /* the thread runs */
+
+    audio_test_slow_jack_sense(800);
+    checks = audio_test_jack_checks();
+    uint64_t end = timer_uptime_ms() + 1700;            /* a whole slow answer inside */
+    uint64_t worst_lock_ns = 0, worst_gap_ms = 0;
+    uint64_t passes = audio_test_passes(), pass_at = timer_uptime_ms();
+    while (timer_uptime_ms() < end) {
+        uint64_t t0 = timer_uptime_ns();
+        (void)audio_stream_recoveries();                /* takes the audio lock */
+        uint64_t took = timer_uptime_ns() - t0;
+        if (took > worst_lock_ns)
+            worst_lock_ns = took;
+        uint64_t now = timer_uptime_ms(), p = audio_test_passes();
+        if (p != passes) {
+            passes = p;
+            pass_at = now;
+        } else if (now - pass_at > worst_gap_ms) {
+            worst_gap_ms = now - pass_at;
+        }
+        thread_sleep_ms(2);
+    }
+    audio_test_slow_jack_sense(0);
+    deadline = timer_deadline_ms(3000);
+    while (audio_test_jack_checks() == checks && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    kprintf("    (audio lock taken within %lu us at worst, mixer passes at most %lu ms apart)\n",
+            (unsigned long)(worst_lock_ns / 1000), (unsigned long)worst_gap_ms);
+    KCHECK(worst_lock_ns < 50000000ull);                /* < 50 ms, not 800 */
+    KCHECK(worst_gap_ms < 300);
+    KCHECK(audio_test_jack_checks() > checks);          /* the answer still counts */
+}

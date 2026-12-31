@@ -90,6 +90,7 @@ static const struct {
     { "exec_policy_test_allow_hook",         exec_policy_test_allow_hook_disarm },
     { "iommu_test_fail_lockdown",            iommu_test_fail_lockdown_disarm },
     { "audio_test_inject_stream_errors",     audio_test_inject_stream_errors_disarm },
+    { "audio_test_slow_jack_sense",          audio_test_slow_jack_sense_disarm },
     { "capture_test_inject_errors",          capture_test_inject_errors_disarm },
     { "wifi_test_set_reconnect_pause",       wifi_test_reconnect_pause_disarm },
     { "recover_test_faults",                 recover_test_faults_disarm },
