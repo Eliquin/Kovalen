@@ -126,11 +126,17 @@ static inline int64_t login_root_run2(const struct login_root_ask *ask,
                                       struct login_root_run2 *request)
 { return syscall4(SYS_LOGIN, LOGIN_ROOT_RUN, ask, 0, request); }
 /* The secure screen only (K1400): the root request it was started for,
- * and the person's answer (root's password, or NULL: refused). */
+ * and the person's answer (root's password, or NULL: refused) to the
+ * request numbered `request` (login_secure_root.request). */
 static inline int64_t login_secure_root_info(struct login_secure_root *out)
 { return syscall4(SYS_LOGIN, LOGIN_SECURE_ROOT_INFO, 0, 0, out); }
-static inline int64_t login_secure_root_answer(const char *password)
-{ return syscall4(SYS_LOGIN, LOGIN_SECURE_ROOT_ANSWER, 0, password, 0); }
+static inline int64_t login_secure_root_answer(const char *password, uint64_t request)
+{ return syscall4(SYS_LOGIN, LOGIN_SECURE_ROOT_ANSWER, 0, password, request); }
+/* The same for a request that creates an account (K1401): its new
+ * password, twice, with root's. */
+static inline int64_t login_secure_root_answer_new(const struct login_root_new_password *fresh,
+                                                   const char *password, uint64_t request)
+{ return syscall4(SYS_LOGIN, LOGIN_SECURE_ROOT_ANSWER, fresh, password, request); }
 /* The desktop names the portalk it started for a root dialog (K488):
  * only that one may call login_root_run (0: none). */
 static inline int login_root_dialog(int64_t pid)

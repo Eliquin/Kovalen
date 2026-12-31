@@ -16,12 +16,15 @@
  *              cancelled, nothing done.
  *   cancel     the secure screen comes up; Esc on it: the program hears
  *              -ECANCELED, the secure screen is gone.
- *   create     the new account's password twice in the window (Enter),
- *              then on the secure screen a wrong root password (refused
- *              there, the screen stays, nothing done), the wait after it,
- *              then the right one: the kernel runs `settings
- *              --create-account` as root and the account exists; Esc
- *              closes the finished window; the program hears 0.
+ *   create     the window has no field (K1401): the secure screen comes
+ *              up at once; after Ctrl+Alt+Del the new account's password
+ *              twice there - first not the same (refused there, nothing
+ *              asked of the kernel, root's wait not raised), then the same
+ *              with a wrong root password (refused, the screen stays,
+ *              nothing done), the wait after it, then the right one: the
+ *              kernel runs `settings --create-account` as root with the
+ *              new password as its input and the account exists with it;
+ *              Esc closes the finished window; the program hears 0.
  *   delete     the right password on the secure screen: the account is
  *              gone; 0 again.
  *   asker      the asking program ends while the secure screen asks: the
@@ -72,6 +75,19 @@ static void tap(uint16_t code)
     thread_sleep_ms(20);
     input_report_key(code, false);
     thread_sleep_ms(40);
+}
+
+/* Ctrl+Alt+Del from the keyboard: the kernel's own key path (input.c
+ * calls the secure screen's handler; no program sees it). On the root
+ * prompt it opens the password field (owner, 31 December 2026). */
+static void attention_key(void)
+{
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    tap(KEY_DELETE);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+    thread_sleep_ms(300);               /* the screen hears it and redraws */
 }
 
 /* Lower-case letters and spaces, as typed on the US layout. */
@@ -321,19 +337,30 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
     KCHECK(secure_screen_gone(5000));
     KCHECK(account_there("ktuser"));
 
-    /* Create: the new password twice in the window, then root's password
-     * on the secure screen - a wrong one first. */
+    /* Create (K1401): nothing to type in the window - the new password
+     * twice and root's are all typed on the secure screen, after
+     * Ctrl+Alt+Del. First the two new ones not the same: refused there,
+     * before the kernel is asked anything. */
     step_asking = ask("3", NEW_ACCOUNT, false);
     KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
-    KCHECK_EQ(session_secure_test_screen_pid(), 0);    /* not before the new password */
+    KCHECK(secure_screen_ready());      /* at once: no field in the window */
+    int64_t screen = session_secure_test_screen_pid();
+    attention_key();                    /* the keys go to the new password */
     type("sunny day");
     tap(KEY_TAB);
+    type("sunny dax");
+    tap(KEY_TAB);
+    type("not it");
+    tap(KEY_ENTER);
+    thread_sleep_ms(1500);
+    KCHECK(!account_there(NEW_ACCOUNT));
+    KCHECK_EQ(session_secure_test_screen_pid(), screen);   /* still asking */
+    KCHECK_EQ(account_wait_ms("root"), 0);                  /* nothing checked */
+    /* The same again (the second field was emptied; Enter goes on to
+     * root's, which still holds the wrong one): refused by the kernel. */
     type("sunny day");
     tap(KEY_ENTER);
-    KCHECK(secure_screen_ready());
-    int64_t screen = session_secure_test_screen_pid();
-    type("not it");
     tap(KEY_ENTER);
     thread_sleep_ms(1500);              /* checked and refused there */
     KCHECK(!account_there(NEW_ACCOUNT));
@@ -350,11 +377,22 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
     tap(KEY_ESCAPE);
     KCHECK_EQ(finish_asking(10000), 0);
 
-    /* Delete it again, its home with it. */
+    /* Delete it again, its home with it. Root's password typed before
+     * Ctrl+Alt+Del goes nowhere (the field is locked; the kernel would
+     * refuse it too): nothing happens, the screen stays. Then the key,
+     * and the password works. */
     step_asking = ask("4", NEW_ACCOUNT, true);
     KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
     KCHECK(secure_screen_ready());
+    screen = session_secure_test_screen_pid();
+    type(ROOT_TEST_PASSWORD);
+    tap(KEY_ENTER);
+    thread_sleep_ms(1500);
+    KCHECK(account_there(NEW_ACCOUNT));
+    KCHECK_EQ(session_secure_test_screen_pid(), screen);   /* still asking, locked */
+    KCHECK_EQ(account_wait_ms("root"), 0);                  /* no wrong try counted */
+    attention_key();
     type(ROOT_TEST_PASSWORD);
     tap(KEY_ENTER);
     KCHECK(wait_account(NEW_ACCOUNT, false, 30000));
@@ -510,6 +548,7 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     if (desktop != NULL) {
         struct process *asking = ask("5", "/bin/taskmgr", false);
         shown = asking != NULL && dialog_up() && secure_screen_ready();
+        attention_key();
         type(ROOT_TEST_PASSWORD);
         tap(KEY_ENTER);
         for (int waited = 0; waited < 100 && started == 0; waited++) {

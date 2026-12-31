@@ -807,7 +807,9 @@ root's built-in password gives -ENOKEY before any screen); then one job
 from a fixed list started as root (`settings --install-app`,
 `--uninstall-app`, `--create-account`, `--delete-account`, each with
 its own argument rules), its standard handles the caller's pipes. A
-request that still carries a password is refused (-EPERM). Every
+request that still carries a password is refused (-EPERM); a new
+account's password comes from the secure screen through the kernel,
+never from the caller (K1401). Every
 refusal, wrong password and start is a "root dialog" event in the
 security log.
 `LOGIN_PASSWORD` (10) changes the caller's own password: the old one,
@@ -996,7 +998,54 @@ sees, and a screen only the kernel can call up.**
   refused after 2 minutes (`LOGIN_ROOT_ASK_WAIT_MS`), when the asking
   program, the dialog or the desktop ends, on a lock, a logout or the
   rescue console; the thread then ends a screen still showing it. One
-  request at a time (-EBUSY). session/rootprompt.c keeps it.
+  request at a time (-EBUSY). session/rootprompt.c keeps it. After its
+  fresh review (K1400 review): each secure screen is bound to the one
+  request it was started for - INFO gives the request's number, ANSWER
+  must pass it back, and a screen whose request ended never takes the
+  next one (the thread ends it); the asking program's path goes through
+  the shown-text rule (a byte it refuses is shown, and logged, as
+  `\xNN`; one that doesn't fit is refused, -E2BIG); no request begins
+  while the session is locked or the rescue console runs (-ECANCELED);
+  a lock, the asker ending or the desktop changing drop even a grant
+  not yet used; a job longer than `LOGIN_SECURE_ROOT_WHAT_ROWS` rows is
+  refused (-E2BIG), and a card that still doesn't fit the screen offers
+  Cancel only; no key or click counts until `LOGIN_ROOT_ARM_MS` (0.7 s)
+  after the card shows, and a key held from before only once pressed
+  anew. The prompt's test doors are not in a release kernel.
+  **Ctrl+Alt+Del first** (owner, 31 December 2026: "Require Ctrl Alt
+  Del"; review F1): root's password field stays locked, and says "Press
+  Ctrl+Alt+Del to type root's password", until the person presses
+  Ctrl+Alt+Del on that screen. The key is seen only by the kernel's
+  keyboard path (input.c calls this thread's handler, which notes it on
+  the request: `LOGIN_SECURE_ROOT_ATTENDED` in what INFO returns); no
+  program receives it, so a program's copy of the prompt can never open
+  its field. A press counts only `LOGIN_SECURE_ROOT_ARM_MS` (0.7 s)
+  after the screen took the request - a press from before it showed
+  doesn't - and each request needs its own. A password sent before it
+  is refused unchecked (-ENOTREADY: no wrong try counted against root);
+  Cancel and Esc need no press. What Ctrl+Alt+Del does: on the root
+  prompt it opens the field and nothing else; anywhere else (a
+  program's copy of the prompt included) it brings up the real secure
+  screen with Lock, Sign out and Cancel, over whatever was drawn - a
+  waiting root request then comes after that screen closes. So the rule
+  the person learns is: press Ctrl+Alt+Del before typing root's
+  password; if the prompt goes away, it was not the real one.
+  **A new account's password there too** (owner, 31 December 2026: "On
+  the secure screen"; K1401): a create request (flag
+  `LOGIN_SECURE_ROOT_NEW_ACCOUNT`) shows the new account's password,
+  twice, above root's, behind the same press. The screen checks the
+  rules first (at least `LOGIN_NEW_PASSWORD_MIN`, the same twice, a
+  clear message, the second field emptied) and answers with a `struct
+  login_root_new_password` in `LOGIN_SECURE_ROOT_ANSWER`; the kernel
+  checks it again before root's password (-EINVAL ended and the same,
+  -ERANGE too short, neither counted against root), refuses a create
+  answer without it and any other answer with it (-EINVAL), keeps it
+  with the grant, wipes it on every end, and gives it to `settings
+  --create-account` as its standard input on a pipe the kernel makes and
+  closes (session/rootrun.c `give_new_password`). The request must ask
+  for the job's input to be inherited (`PIPE_SPAWN_INHERIT`, else
+  -EINVAL): the dialog never holds a handle that could carry it, and
+  neither it nor the asking program ever sees the password.
 - **Who may do what.**
 
 | | who |
@@ -1005,7 +1054,7 @@ sees, and a screen only the kernel can call up.**
 | `LOGIN_LOCK` | the session's desktop, the secure screen |
 | `LOGIN_UNLOCK` | the secure screen only (it was the desktop) |
 | `LOGIN_SECURE_INFO` | the secure screen only |
-| `LOGIN_SECURE_ROOT_INFO`, `LOGIN_SECURE_ROOT_ANSWER` | the secure screen only, while it shows the root request (K1400); never an agent |
+| `LOGIN_SECURE_ROOT_INFO`, `LOGIN_SECURE_ROOT_ANSWER` | the secure screen only, and only for the one root request it was started for, by number (K1400); never an agent (also checked by the prompt's own gate) |
 | `LOGIN_LOGOUT` | the person, root - and the secure screen's Sign out |
 | `LOGIN_WAIT` | the login screen, the secure screen (no longer the desktop) |
 
@@ -1076,7 +1125,13 @@ an agent can't read or answer a root request. Root's password
 kernel's words for each job, a password in a request refused, one job
 per right password for the same bytes, a wrong one keeps asking,
 changed bytes, Cancel, -ENOKEY, the deadline, the asker or the dialog
-ending, -EBUSY, and only the secure screen reading or answering;
+ending, -EBUSY, and only the secure screen reading or answering; after
+the review also who asks (another account's or an ended program
+refused, an agent's marked, a path with a new line or a right-to-left
+mark escaped), no request while locked, grants dropped by a lock, the
+asker or the desktop, a lock while shown, a job too long to show, and a
+screen answering only its own request (never one begun after its own,
+never an agent's program posing as it);
 `desktop_rootdialog_test.c` drives it on a real desktop (the secure
 screen is the cover, Esc, a wrong and the right password, the asker
 killed).

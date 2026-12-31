@@ -406,8 +406,16 @@ Root's password itself is typed only on the kernel's secure screen
 (K1400, docs/SERVICES.md section 14): the screen takes the display and
 all input, so no program - and no agent acting through one - can draw
 on it, read its keys or press its buttons, and `LOGIN_SECURE_ROOT_INFO`
-and `LOGIN_SECURE_ROOT_ANSWER` answer only that screen (an agent's lot
-has no `SYS_LOGIN` anyway; agenttest checks both). When an agent's
+and `LOGIN_SECURE_ROOT_ANSWER` answer only that screen, for the one
+request it was started for (an agent's lot has no `SYS_LOGIN` anyway;
+agenttest checks both, and the prompt's own gate refuses an agent's
+program even if it posed as the screen - a KTEST checks that too).
+The field opens only after the person presses Ctrl+Alt+Del on that
+screen (owner, 31 December 2026), a key that reaches no program and no
+agent: only the person's own hand at the keyboard can open it. A new
+account's password is typed there too, behind the same press (K1401),
+and goes to the job by the kernel: an agent that asks for an account
+never sees it, nor does the dialog. When an agent's
 program is the one that asked, the secure screen says so, with the
 agent's name, beside the kernel's own name for the program, so the
 person sees an agent is behind the request before typing anything.

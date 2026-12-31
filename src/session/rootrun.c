@@ -57,6 +57,7 @@
 #include "proc/process.h"
 #include "proc/accounts.h"
 #include "proc/pipe.h"
+#include "proc/object.h"
 #include "proc/environment.h"
 #include "proc/uaccess.h"
 #include "security/security.h"
@@ -404,6 +405,33 @@ int64_t rootrun_sys_run(struct process *me, const void *user_ask, const void *us
     return result;
 }
 
+/* K1401: the new account's password (typed on the secure screen, kept
+ * by the kernel) as the job's standard input - one line, as `settings
+ * --create-account` reads it - in a pipe of the kernel's own whose write
+ * end is closed at once. No program ever holds it. */
+static int give_new_password(struct spawn_std *std, const char *fresh)
+{
+    struct kobject *read_end = NULL, *write_end = NULL;
+    int err = pipe_create_as(0, 0, &read_end, &write_end);
+    if (err < 0)
+        return err;
+    char line[LOGIN_ROOT_NEW_PASSWORD_MAX + 2];
+    size_t n = strlcpy(line, fresh, sizeof line - 1);
+    line[n++] = '\n';
+    long w = pipe_write(write_end, line, n, false);  /* < PIPE_ATOMIC_MAX: whole */
+    secure_zero(line, sizeof line);
+    kobject_put(write_end);
+    if (w != (long)n) {
+        kobject_put(read_end);
+        return w < 0 ? (int)w : -EIO;
+    }
+    if (std->object[STD_INPUT] != NULL)
+        kobject_put(std->object[STD_INPUT]);
+    std->object[STD_INPUT] = read_end;
+    std->rights[STD_INPUT] = RIGHT_READ;
+    return 0;
+}
+
 /* A version-1 request (also a version-2 LOGIN_ROOT_JOB_LIST), copied and
  * the caller checked: the list, the secure screen's answer, the program. */
 static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
@@ -411,6 +439,9 @@ static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
 {
     struct cred caller = process_cred(me);
     int64_t result;
+    char fresh[LOGIN_ROOT_NEW_PASSWORD_MAX + 1];    /* K1401, below */
+    fresh[0] = '\0';
+    bool create = false;
     const char *argv[ROOTRUN_ARGV_MAX];
     size_t argc = 0;
     result = rootrun_request_terminated(r) ? rootrun_request_argv(r, argv, &argc) : -EINVAL;
@@ -426,6 +457,14 @@ static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
     result = refuse_password(me, caller.uid, r->password, sizeof r->password);
     if (result < 0)
         goto out;
+    /* K1401: a new account's password is typed on the secure screen and
+     * given to the job's input by the kernel: the dialog's own input
+     * handle has no place in it. */
+    create = strcmp(argv[1], "--create-account") == 0;
+    if (create && r->std[0] != PIPE_SPAWN_INHERIT) {
+        result = -EINVAL;
+        goto out;
+    }
     {
         char *what = kmalloc(LOGIN_SECURE_ROOT_WHAT_MAX);
         if (what == NULL) {
@@ -435,7 +474,8 @@ static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
         const char *action = NULL;
         result = rootrun_describe_list(argv, argc, what, LOGIN_SECURE_ROOT_WHAT_MAX, &action);
         if (result == 0) {
-            struct rootprompt_job job = { r, sizeof *r, what, action };
+            struct rootprompt_job job = { r, sizeof *r, what, action, create,
+                                          create ? fresh : NULL, sizeof fresh };
             result = rootprompt_gate(me, ask, &job);
         }
         kfree(what);
@@ -447,6 +487,13 @@ static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
     result = pipe_spawn_std_get(r->std, &std);
     if (result < 0)
         goto out;
+    if (create) {
+        result = give_new_password(&std, fresh);
+        if (result < 0) {
+            pipe_spawn_std_put(&std);
+            goto out;
+        }
+    }
     struct process *child = NULL;
     struct cred root = CRED_ROOT;
     /* By its whole path: a bare name would fall back to an installed app
@@ -466,6 +513,7 @@ static int64_t run_v1(struct process *me, const struct login_root_ask *ask,
                    argv[2], argc > 3 ? " " : "", argc > 3 ? argv[3] : "",
                    argc > 4 ? " " : "", argc > 4 ? argv[4] : "");
 out:
+    secure_zero(fresh, sizeof fresh);
     return result;
 }
 
@@ -597,6 +645,9 @@ int64_t rootrun_refused_job(struct process *me, uint32_t uid, const struct login
     return result;
 }
 
+/* Tests only (K1400 review F9): naming a dialog without the desktop is
+ * not in a release kernel (GNUmakefile's RELEASE_VARIANT_SOURCES). */
+#ifndef KOVALEN_RELEASE
 void rootrun_test_name(int64_t pid, int64_t desktop)
 {
     uint64_t flags = spin_lock_irqsave(&named_lock);
@@ -612,6 +663,7 @@ int64_t rootrun_test_named(void)
     spin_unlock_irqrestore(&named_lock, flags);
     return pid;
 }
+#endif /* KOVALEN_RELEASE */
 
 int rootrun_start_program(const char *path, const char *const *args, size_t count,
                           int64_t *pid_out)
@@ -737,7 +789,7 @@ static int64_t run_v2(struct process *me, const struct login_root_ask *ask,
         }
         result = rootrun_describe_program(r, what, LOGIN_SECURE_ROOT_WHAT_MAX);
         if (result == 0) {
-            struct rootprompt_job job = { r, sizeof *r, what, "Run" };
+            struct rootprompt_job job = { r, sizeof *r, what, "Run", false, NULL, 0 };
             result = rootprompt_gate(me, ask, &job);
         }
         kfree(what);

@@ -184,10 +184,14 @@ void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t h
  * (the kernel's name for the program, the title it gave in brackets, the
  * system or not-system mark, an agent's mark), what for, root's password
  * field, Cancel and the job's button. Drawn from this view alone. */
+#define LOGIN_ROOT_PRESS "Press Ctrl+Alt+Del to type root's password"
 #define LOGIN_ROOT_NOTE "This is Kovalen's secure screen: no program can draw here or see " \
                         "what you type. Root's password is never asked for in a window."
 #define LOGIN_LIGHT_THEME "/res/themes/light.theme"
-enum { LOGIN_ROOT_FIELD, LOGIN_ROOT_CANCEL, LOGIN_ROOT_OK, LOGIN_ROOT_FOCUSES };
+enum { LOGIN_ROOT_FIELD, LOGIN_ROOT_CANCEL, LOGIN_ROOT_OK, LOGIN_ROOT_FOCUSES,
+       /* A request that creates an account (K1401): its password, twice,
+        * above root's. Tab goes NEW, AGAIN, FIELD, CANCEL, OK. */
+       LOGIN_ROOT_NEW = LOGIN_ROOT_FOCUSES, LOGIN_ROOT_AGAIN };
 struct kui_theme;
 struct login_root_view {
     int32_t  width, height;
@@ -201,9 +205,18 @@ struct login_root_view {
     const char *what;                   /* the job, lines                    */
     const char *action;                 /* the button: "Install", "Run" ...  */
     size_t   typed;                     /* characters in the field (dots)    */
+    /* The request creates an account (LOGIN_SECURE_ROOT_NEW_ACCOUNT): its
+     * new password, twice, on this screen too (owner, 31 December 2026,
+     * K1401); what is typed in each, as dots. */
+    bool     new_account;
+    size_t   typed_new, typed_again;
     int      focus;                     /* LOGIN_ROOT_FIELD ...              */
     int      hover;                     /* the button under the pointer, -1  */
     bool     ring;                      /* the focus ring shows              */
+    /* Ctrl+Alt+Del was pressed on this screen (the kernel says so:
+     * LOGIN_SECURE_ROOT_ATTENDED): until then the field is locked and
+     * says to press it (owner, 31 December 2026; K1400 review F1). */
+    bool     attended;
     bool     checking, caps_lock;
     uint32_t wait_s;                    /* the wait after wrong passwords    */
     uint32_t closes_s;                  /* shown when 1..30: it runs out     */
@@ -211,12 +224,41 @@ struct login_root_view {
 };
 struct login_root_layout {
     struct gfx_rect card, title, note, who_label, who, mark, agent, what_label, what_box, what,
-                    field_label, field, line, cancel, ok;
+                    field_label, field, line, cancel, ok,
+                    new_label, new_field, again_label, again_field;  /* K1401 */
+    /* The whole card doesn't fit the screen (K1400 review F8): then it is
+     * a short card instead - the title, the note, LOGIN_ROOT_TOO_LONG and
+     * Cancel only (`field`, `ok` and the rest empty): no password is
+     * offered for a request the person can't read whole. */
+    bool too_long;
 };
+#define LOGIN_ROOT_TOO_LONG "This request is too long to show whole on this screen, so it " \
+                            "can't be allowed here. Nothing will be done."
+/* Keys before the prompt is armed (K1400 review F5): the secure screen
+ * may come up by itself while the person is typing elsewhere, so for
+ * LOGIN_ROOT_ARM_MS after it is first drawn no key counts, and a key
+ * already held then counts only once it has been let go and pressed
+ * again - nothing typed for another window lands in root's field or
+ * presses a button. */
+/* The next focus after `focus` (Tab; back with Shift+Tab). */
+int    login_root_next_focus(const struct login_root_view *v, int focus, bool back);
+#define LOGIN_ROOT_ARM_MS 700u          /* = LOGIN_SECURE_ROOT_ARM_MS */
+#define LOGIN_ROOT_ARM_KEYS 256u
+struct login_root_arm {
+    uint64_t armed_at;                  /* uptime; 0: not drawn yet          */
+    uint8_t  down[LOGIN_ROOT_ARM_KEYS / 8]; /* presses that counted, still held */
+};
+/* The prompt was drawn at `now` (the first time only). */
+void   login_root_arm_start(struct login_root_arm *a, uint64_t now);
+/* Does this key event count? `action`: 0 release, 1 press, 2 repeat (the
+ * input ABI's KEY_ACTION_*). A release always ends a held key. */
+bool   login_root_arm_key(struct login_root_arm *a, uint64_t now, uint16_t key, uint16_t action);
+/* Does a click count (armed)? */
+bool   login_root_arm_click(const struct login_root_arm *a, uint64_t now);
 void   login_root_layout(const struct login_root_view *v, struct login_root_layout *l);
 void   login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
                        const struct login_root_view *v);
-/* LOGIN_ROOT_FIELD / _CANCEL / _OK at (x, y), or -1. */
+/* LOGIN_ROOT_FIELD / _CANCEL / _OK / _NEW / _AGAIN at (x, y), or -1. */
 int    login_root_hit(const struct login_root_view *v, int32_t x, int32_t y);
 /* "settings (Settings)": the name, then the title in brackets. */
 void   login_root_who(const struct login_root_view *v, char *out, size_t size);
@@ -224,8 +266,9 @@ void   login_root_who(const struct login_root_view *v, char *out, size_t size);
 void   login_root_line(const struct login_root_view *v, char *out, size_t size, bool *alarm);
 /* kui's meaning text for the prompt (docs/AI.md 3.1: named controls). */
 size_t login_root_meaning(const struct login_root_view *v, char *out, size_t size);
-/* The golden images' view: Settings asking to remove "paint", five
- * characters typed, the field focused with its ring, 100 % text. */
+/* The golden images' view: Settings asking to remove "paint", Ctrl+Alt+Del
+ * pressed, five characters typed, the field focused with its ring, 100 %
+ * text. */
 void   login_root_golden_view(struct login_root_view *v, const struct kui_theme *theme,
                               bool high_contrast, int32_t width, int32_t height);
 /* The golden images of the prompt at 800 x 600 on the gradient: dark,
@@ -233,6 +276,11 @@ void   login_root_golden_view(struct login_root_view *v, const struct kui_theme 
 #define LOGIN_GOLDEN_ROOT_DARK  0xa91153ec7c4464d2ull
 #define LOGIN_GOLDEN_ROOT_LIGHT 0xed47127407e7909aull
 #define LOGIN_GOLDEN_ROOT_HC    0x6cc6661bab1d5cccull
+/* Before Ctrl+Alt+Del (dark, nothing typed, the field locked). */
+/* A request that creates an account (K1401): its password twice, then
+ * root's (dark, after Ctrl+Alt+Del, all three typed). */
+#define LOGIN_GOLDEN_ROOT_CREATE 0x499608c5c301dca3ull
+#define LOGIN_GOLDEN_ROOT_LOCKED 0x8903be8b31b2e985ull
 
 /* Which Kovalen this is (version.c), three lines right-aligned at `right`
  * and ending at `bottom`; returns the top of the first line. */

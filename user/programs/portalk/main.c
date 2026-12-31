@@ -507,7 +507,7 @@ struct root_job {
     int64_t pid;
     int     output;                     /* the read end, or -1              */
     bool    prepared;                   /* the request below is being asked */
-    int     out[2], in[2];              /* its pipes while prepared (-1)    */
+    int     out[2];                     /* its pipe while prepared (-1)     */
     struct login_root_run run;          /* version 1 (a list job)           */
     struct login_root_run2 run2;        /* version 2 (a program as root)    */
 };
@@ -523,12 +523,9 @@ static void close_handle(int *h)
  * are closed, and the next start makes a new one. */
 static void root_unprepare(struct root_job *j, bool started)
 {
-    close_handle(&j->out[1]);           /* the job has its own copies */
-    close_handle(&j->in[0]);
-    if (!started) {
+    close_handle(&j->out[1]);           /* the job has its own copy */
+    if (!started)
         close_handle(&j->out[0]);
-        close_handle(&j->in[1]);
-    }
     j->prepared = false;
 }
 
@@ -598,22 +595,18 @@ static void root_report_refusal(struct rootask *r)
 /* A list job's request and its pipes (root_start). */
 static int root_prepare(struct rootask *r, struct root_job *j)
 {
-    j->out[0] = j->out[1] = j->in[0] = j->in[1] = -1;
+    j->out[0] = j->out[1] = -1;
     int err = pipe_create(j->out, 0);
     if (err < 0) {
         j->out[0] = j->out[1] = -1;
         return err;
     }
-    bool create = r->action == WM_ROOT_CREATE_ACCOUNT;
-    if (create && (err = pipe_create(j->in, 0)) < 0) {
-        j->in[0] = j->in[1] = -1;
-        root_unprepare(j, false);
-        return err;
-    }
     struct login_root_run *run = &j->run;
     memset(run, 0, sizeof *run);
     run->version = LOGIN_ROOT_RUN_VERSION;
-    run->std[0] = create ? j->in[0] : PIPE_SPAWN_INHERIT;
+    /* Never an input of ours: a new account's password goes from the
+     * secure screen to the job by the kernel alone (K1401). */
+    run->std[0] = PIPE_SPAWN_INHERIT;
     run->std[1] = j->out[1];
     run->std[2] = j->out[1];
     strlcpy(run->program, "settings", sizeof run->program);
@@ -652,31 +645,9 @@ static int root_start(struct rootask *r)
     int64_t pid = login_root_run(&r->ask, &j->run);
     if (pid == -EINPROGRESS)
         return -EINPROGRESS;            /* the secure screen asks: the same next time */
-    bool create = r->action == WM_ROOT_CREATE_ACCOUNT;
-    int in = j->in[1];
-    j->in[1] = -1;                      /* ours to write and close below */
     root_unprepare(j, pid >= 0);
-    if (pid < 0) {
-        if (in >= 0)
-            handle_close(in);
+    if (pid < 0)
         return (int)pid;
-    }
-    if (create) {
-        /* The new password, once, as `users create` asks for it twice
-         * (settings --create-account reads one line). Short enough to go
-         * in whole (PIPE_ATOMIC_MAX); then the end is closed. */
-        char line[ROOTASK_SECRET + 1];
-        size_t n = strlcpy(line, r->fresh, sizeof line - 1);
-        line[n++] = '\n';
-        long w = file_write(in, line, n);
-        volatile char *v = line;
-        for (size_t i = 0; i < sizeof line; i++)
-            v[i] = 0;
-        handle_close(in);
-        if (w != (long)n)
-            program_log(LOG_PROBLEM, "portalk: can't give the new password to the job: %s",
-                        error_name(w < 0 ? (int)w : -EIO));
-    }
     j->pid = pid;
     j->output = j->out[0];
     j->out[0] = -1;
@@ -727,8 +698,7 @@ static int root_work(int argc, char **argv)
         return 2;
     }
     static struct rootask r;
-    static struct root_job job = { .pid = -1, .output = -1, .out = { -1, -1 },
-                                   .in = { -1, -1 } };
+    static struct root_job job = { .pid = -1, .output = -1, .out = { -1, -1 } };
     r.start = root_start;
     r.poll = root_poll;
     r.refused = root_report_refusal;
@@ -769,8 +739,7 @@ static int root_work(int argc, char **argv)
     struct kui_app_def def = {
         .size = sizeof def, .title = "Administrator", .icon = "user",
         .width = ROOTASK_WIDTH,
-        .height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0) +
-                  (rootask_what_height(&r) - 22),
+        .height = ROOTASK_HEIGHT + (rootask_what_height(&r) - 22),
         .state = &r, .view = rootask_view, .update = rootask_update,
         .keys_msg = ROOT_MSG_KEYS, .close_msg = ROOT_MSG_CANCEL,
         /* Typing is allowed ROOTASK_ARM_MS after the dialog is in front
@@ -779,7 +748,6 @@ static int root_work(int argc, char **argv)
     };
     int result = kui_run_app(&def);
     rootask_tell_refusal(&r);           /* the window never showed */
-    rootask_wipe(&r);
     if (result < 0) {
         program_log(LOG_PROBLEM, "portalk: can't show the root dialog: %s", error_name(result));
         if (r.phase == ROOTASK_ASKING)

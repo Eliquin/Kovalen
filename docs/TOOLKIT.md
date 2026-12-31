@@ -1564,13 +1564,15 @@ carries this into apps:
   rootask.c, golden images in both themes) says who asks and for what
   (who by the kernel's word: a system program in /bin by its name, any
   other by its full path, then the title it gave in brackets, so a
-  program can't pose as another by its file name or title; audit 15),
-  and for a new account takes its password, twice (K1401).
+  program can't pose as another by its file name or title; audit 15).
+  The window has no password field of any kind: a new account's own
+  password is typed on the secure screen too (owner, 31 December 2026,
+  K1401: "On the secure screen").
   **Root's password is typed only on the kernel's secure screen** (audit
   15 r3 F1, owner 31 December 2026, K1400): a full-screen program could
   draw a perfect copy of any desktop window, so a password box in a
   window is never the real one. Once the dialog has been in front for
-  ROOTASK_ARM_MS (a new account: once its password is typed twice), it
+  ROOTASK_ARM_MS, it
   hands the request to the kernel (`SYS_LOGIN LOGIN_ROOT_RUN` with a
   `struct login_root_ask` and an empty password field; abi/syscall.h
   "ROOT'S PASSWORD ON THE SECURE SCREEN", session/rootprompt.c), which
@@ -1596,6 +1598,32 @@ carries this into apps:
   the asking program ends, when the desktop or the dialog ends, on a
   lock or a logout, or on the rescue console. A request that still
   carries a password is the old way: refused (-EPERM) and logged.
+  The secure screen answers only the request it was started for (by
+  number), shows the asking program's path with any byte the shown-text
+  rule refuses as `\xNN`, counts no key or click for its first 0.7 s
+  (nor a key held from before), and offers Cancel only if the card can't
+  fit the screen; a job longer than 12 rows is refused (-E2BIG, "too long
+  to show whole on the secure screen"), as is any request while the
+  session is locked (K1400 review). Root's password field opens only
+  after the person presses Ctrl+Alt+Del on the secure screen (owner, 31
+  December 2026: "Require Ctrl Alt Del"): the key no program ever
+  receives, noted by the kernel itself, 0.7 s after the screen showed
+  the request at the earliest and once per request. Until then the
+  field says "Locked: press Ctrl+Alt+Del" and typing goes nowhere; on a
+  program's copy the same press brings up the real secure screen
+  instead (docs/SERVICES.md section 14).
+  A request that creates an account (K1401) shows two more fields above
+  root's, "The new account's password" and "The same again", locked
+  behind the same press; the screen checks them first (at least
+  LOGIN_NEW_PASSWORD_MIN characters, the same twice: "The two new
+  passwords are not the same", the second field emptied, nothing asked
+  of the kernel) and sends them with root's (`LOGIN_SECURE_ROOT_ANSWER`
+  with a `struct login_root_new_password`). The kernel checks them
+  again (-EINVAL, -ERANGE, nothing counted against root), keeps them
+  with the grant and, when it starts `settings --create-account`, gives
+  the new password as that job's input on a pipe of its own: it never
+  passes through portalk or the asking program. Golden image of the
+  create view in `login --selftest`.
   The program never sees a password: it hears 0, -ECANCELED or -EIO (the
   job ran and failed; the dialog showed the job's last line), and looks
   again at what it changed. The kernel accepts `LOGIN_ROOT_RUN`

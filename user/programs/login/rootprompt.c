@@ -23,8 +23,13 @@
  *     agent's name;
  *   - what for, as the kernel read the request: each line whole (a long
  *     one wraps, nothing is cut);
- *   - root's password field, and the line under it (a wrong password,
- *     the wait after wrong tries, Caps Lock);
+ *   - root's password field, LOCKED until the person presses
+ *     Ctrl+Alt+Del on this screen (owner, 31 December 2026: "Require
+ *     Ctrl Alt Del"; the kernel sees the key, no program can, so a
+ *     program's copy of this card can never open its field - the press
+ *     brings up the real secure screen), and the line under it (press
+ *     Ctrl+Alt+Del, a wrong password, the wait after wrong tries, Caps
+ *     Lock);
  *   - Cancel and the job's own word ("Install", "Run" ...).
  * Keyboard only works fully: Tab and Shift+Tab move between the field,
  * Cancel and the job's button (the focus ring shows where), Enter submits
@@ -106,12 +111,38 @@ void login_root_layout(const struct login_root_view *v, struct login_root_layout
     int32_t what_h = gfx_text_wrapped_height(f.body, v->what, inner - 2 * box_pad);
     int32_t field_h = px(v, FIELD_H), line_h = f.small->line_height;
     int32_t button_h = px(v, BUTTON_H);
+    /* A new account's two fields (K1401), above root's. */
+    int32_t new_h = v->new_account ? 2 * (label_h + field_h) + gap + gap * 2 : 0;
     int32_t h = pad + title_h + gap / 2 + note_h + gap * 2 + label_h + who_h + mark_h +
-                agent_h + gap * 2 + label_h + what_h + 2 * box_pad + gap * 2 + label_h +
+                agent_h + gap * 2 + label_h + what_h + 2 * box_pad + gap * 2 + new_h + label_h +
                 field_h + gap / 2 + line_h + gap * 2 + button_h + pad;
-    int32_t x = (v->width - w) / 2, y = (v->height - h) / 2;
+    int32_t x = (v->width - w) / 2;
+    int32_t bw = px(v, BUTTON_W);
+    if (h > v->height - 20) {
+        /* Doesn't fit (K1400 review F8): the short card. The kernel keeps
+         * jobs to LOGIN_SECURE_ROOT_WHAT_ROWS rows, so this is a very
+         * small screen or very wide text - never a field below the edge,
+         * typed into blind. */
+        l->too_long = true;
+        int32_t message_h = gfx_text_wrapped_height(f.body, LOGIN_ROOT_TOO_LONG, inner);
+        h = pad + title_h + gap / 2 + note_h + gap * 2 + message_h + gap * 2 + button_h + pad;
+        int32_t y = (v->height - h) / 2;
+        if (y < 10)
+            y = 10;
+        l->card = gfx_rect_make(x, y, w, h);
+        int32_t cx = x + pad, cy = y + pad;
+        l->title = gfx_rect_make(cx, cy, inner, title_h);
+        cy += title_h + gap / 2;
+        l->note = gfx_rect_make(cx, cy, inner, note_h);
+        cy += note_h + gap * 2;
+        l->what = gfx_rect_make(cx, cy, inner, message_h);
+        cy += message_h + gap * 2;
+        l->cancel = gfx_rect_make(x + w - pad - bw, cy, bw, button_h);
+        return;
+    }
+    int32_t y = (v->height - h) / 2;
     if (y < 10)
-        y = 10;                         /* a very small screen: from the top */
+        y = 10;
     l->card = gfx_rect_make(x, y, w, h);
     int32_t cx = x + pad, cy = y + pad;
     l->title = gfx_rect_make(cx, cy, inner, title_h);
@@ -131,13 +162,22 @@ void login_root_layout(const struct login_root_view *v, struct login_root_layout
     l->what_box = gfx_rect_make(cx, cy, inner, what_h + 2 * box_pad);
     l->what = gfx_rect_make(cx + box_pad, cy + box_pad, inner - 2 * box_pad, what_h);
     cy += what_h + 2 * box_pad + gap * 2;
+    if (v->new_account) {
+        l->new_label = gfx_rect_make(cx, cy, inner, label_h);
+        cy += label_h;
+        l->new_field = gfx_rect_make(cx, cy, inner, field_h);
+        cy += field_h + gap;
+        l->again_label = gfx_rect_make(cx, cy, inner, label_h);
+        cy += label_h;
+        l->again_field = gfx_rect_make(cx, cy, inner, field_h);
+        cy += field_h + gap * 2;
+    }
     l->field_label = gfx_rect_make(cx, cy, inner, label_h);
     cy += label_h;
     l->field = gfx_rect_make(cx, cy, inner, field_h);
     cy += field_h + gap / 2;
     l->line = gfx_rect_make(cx, cy, inner, line_h);
     cy += line_h + gap * 2;
-    int32_t bw = px(v, BUTTON_W);
     l->ok = gfx_rect_make(x + w - pad - bw, cy, bw, button_h);
     l->cancel = gfx_rect_make(l->ok.x - gap - bw, cy, bw, button_h);
 }
@@ -148,6 +188,10 @@ int login_root_hit(const struct login_root_view *v, int32_t x, int32_t y)
     login_root_layout(v, &l);
     if (gfx_rect_contains(l.field, x, y))
         return LOGIN_ROOT_FIELD;
+    if (gfx_rect_contains(l.new_field, x, y))
+        return LOGIN_ROOT_NEW;
+    if (gfx_rect_contains(l.again_field, x, y))
+        return LOGIN_ROOT_AGAIN;
     if (gfx_rect_contains(l.cancel, x, y))
         return LOGIN_ROOT_CANCEL;
     if (gfx_rect_contains(l.ok, x, y))
@@ -162,6 +206,10 @@ void login_root_line(const struct login_root_view *v, char *out, size_t size, bo
     *alarm = true;
     if (v->checking) {
         snprintf(out, size, "Checking...");
+        *alarm = false;
+    } else if (!v->attended && v->message[0] == '\0' && v->wait_s == 0 &&
+               !(v->closes_s > 0 && v->closes_s <= 30)) {
+        snprintf(out, size, "%s, or Esc to cancel", LOGIN_ROOT_PRESS);
         *alarm = false;
     } else if (v->caps_lock) {
         if (v->message[0] != '\0')
@@ -205,6 +253,57 @@ static void draw_button(struct gfx_surface *s, const struct login_root_view *v,
         draw_ring(s, v, r);
 }
 
+/* A password field: locked until Ctrl+Alt+Del (F1), then dots. */
+static void draw_field(struct gfx_surface *s, const struct login_root_view *v,
+                       const struct login_fonts *f, struct gfx_rect r, int which, size_t typed,
+                       const char *placeholder)
+{
+    uint32_t text = color(v, KUI_C_TEXT);
+    bool focus = v->attended && v->focus == which;
+    gfx_fill_round_rect(s, r, px(v, 6), color(v, focus ? KUI_C_BOX_FOCUSED : KUI_C_FIELD));
+    gfx_draw_round_rect(s, r, px(v, 6), v->high_contrast || focus ? 2 : 1,
+                        color(v, focus ? KUI_C_ACCENT : KUI_C_FIELD_BORDER));
+    struct gfx_rect inside = gfx_rect_make(r.x + px(v, 12), r.y, r.w - px(v, 24), r.h);
+    if (!v->attended) {
+        /* Locked until Ctrl+Alt+Del (F1): no caret, the key to press. */
+        gfx_draw_text_in(s, f->body, inside, "Locked: press Ctrl+Alt+Del", GFX_ALIGN_LEFT,
+                         color(v, KUI_C_TEXT_3));
+    } else if (typed == 0) {
+        gfx_draw_text_in(s, f->body, inside, placeholder, GFX_ALIGN_LEFT,
+                         color(v, KUI_C_TEXT_3));
+        if (focus)
+            gfx_draw_vline(s, inside.x, r.y + px(v, 9), r.h - 2 * px(v, 9), text);
+    } else {
+        /* Dots - and not even one per character beyond what fits. */
+        int32_t step = px(v, DOT_STEP);
+        size_t n = typed, max = (size_t)((inside.w - step) / step);
+        if (n > max)
+            n = max;
+        float cy = (float)r.y + (float)r.h / 2.0f;
+        for (size_t i = 0; i < n; i++)
+            gfx_fill_circle(s, (float)inside.x + (float)step / 2.0f + (float)i * (float)step, cy,
+                            (float)px(v, 4), text);
+        if (focus)
+            gfx_draw_vline(s, inside.x + (int32_t)n * step + px(v, 2), r.y + px(v, 9),
+                           r.h - 2 * px(v, 9), text);
+    }
+    if (focus && v->ring)
+        draw_ring(s, v, r);
+}
+
+int login_root_next_focus(const struct login_root_view *v, int focus, bool back)
+{
+    static const int plain[] = { LOGIN_ROOT_FIELD, LOGIN_ROOT_CANCEL, LOGIN_ROOT_OK };
+    static const int create[] = { LOGIN_ROOT_NEW, LOGIN_ROOT_AGAIN, LOGIN_ROOT_FIELD,
+                                  LOGIN_ROOT_CANCEL, LOGIN_ROOT_OK };
+    const int *order = v->new_account ? create : plain;
+    int n = v->new_account ? 5 : 3, at = 0;
+    for (int i = 0; i < n; i++)
+        if (order[i] == focus)
+            at = i;
+    return order[(at + (back ? n - 1 : 1)) % n];
+}
+
 void login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
                      const struct login_root_view *v)
 {
@@ -229,6 +328,13 @@ void login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
 
     gfx_draw_text_in(s, f.huge, l.title, "Root's password is needed", GFX_ALIGN_LEFT, text);
     gfx_draw_text_wrapped(s, f.small, l.note, LOGIN_ROOT_NOTE, GFX_ALIGN_LEFT, dim);
+    if (l.too_long) {
+        gfx_draw_text_wrapped(s, f.body, l.what, LOGIN_ROOT_TOO_LONG, GFX_ALIGN_LEFT,
+                              color(v, KUI_C_WARNING));
+        draw_button(s, v, f.body, l.cancel, "Cancel", true, v->hover == LOGIN_ROOT_CANCEL,
+                    true);
+        return;
+    }
 
     gfx_draw_text_in(s, f.small, l.who_label, "Asked by", GFX_ALIGN_LEFT,
                      color(v, KUI_C_TEXT_3));
@@ -250,36 +356,18 @@ void login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
         gfx_draw_round_rect(s, l.what_box, px(v, 6), 1, color(v, KUI_C_CARD_BORDER));
     gfx_draw_text_wrapped(s, f.body, l.what, v->what, GFX_ALIGN_LEFT, text);
 
+    if (v->new_account) {
+        gfx_draw_text_in(s, f.small, l.new_label, "The new account's password", GFX_ALIGN_LEFT,
+                         color(v, KUI_C_TEXT_3));
+        draw_field(s, v, &f, l.new_field, LOGIN_ROOT_NEW, v->typed_new, "New password");
+        gfx_draw_text_in(s, f.small, l.again_label, "The same again", GFX_ALIGN_LEFT,
+                         color(v, KUI_C_TEXT_3));
+        draw_field(s, v, &f, l.again_field, LOGIN_ROOT_AGAIN, v->typed_again,
+                   "The same again");
+    }
     gfx_draw_text_in(s, f.small, l.field_label, "Root's password", GFX_ALIGN_LEFT,
                      color(v, KUI_C_TEXT_3));
-    bool field_focus = v->focus == LOGIN_ROOT_FIELD;
-    gfx_fill_round_rect(s, l.field, px(v, 6),
-                        color(v, field_focus ? KUI_C_BOX_FOCUSED : KUI_C_FIELD));
-    gfx_draw_round_rect(s, l.field, px(v, 6), v->high_contrast || field_focus ? 2 : 1,
-                        color(v, field_focus ? KUI_C_ACCENT : KUI_C_FIELD_BORDER));
-    struct gfx_rect inside = gfx_rect_make(l.field.x + px(v, 12), l.field.y,
-                                           l.field.w - px(v, 24), l.field.h);
-    if (v->typed == 0) {
-        gfx_draw_text_in(s, f.body, inside, "Password", GFX_ALIGN_LEFT,
-                         color(v, KUI_C_TEXT_3));
-        if (field_focus)
-            gfx_draw_vline(s, inside.x, l.field.y + px(v, 9), l.field.h - 2 * px(v, 9), text);
-    } else {
-        /* Dots - and not even one per character beyond what fits. */
-        int32_t step = px(v, DOT_STEP);
-        size_t n = v->typed, max = (size_t)((inside.w - step) / step);
-        if (n > max)
-            n = max;
-        float cy = (float)l.field.y + (float)l.field.h / 2.0f;
-        for (size_t i = 0; i < n; i++)
-            gfx_fill_circle(s, (float)inside.x + (float)step / 2.0f + (float)i * (float)step, cy,
-                            (float)px(v, 4), text);
-        if (field_focus)
-            gfx_draw_vline(s, inside.x + (int32_t)n * step + px(v, 2), l.field.y + px(v, 9),
-                           l.field.h - 2 * px(v, 9), text);
-    }
-    if (field_focus && v->ring)
-        draw_ring(s, v, l.field);
+    draw_field(s, v, &f, l.field, LOGIN_ROOT_FIELD, v->typed, "Password");
     char line[160];
     bool alarm;
     login_root_line(v, line, sizeof line, &alarm);
@@ -346,12 +434,27 @@ size_t login_root_meaning(const struct login_root_view *v, char *out, size_t siz
     struct login_root_layout l;
     login_root_layout(v, &l);
     char line[160];
-    snprintf(line, sizeof line, "kui-meaning 1 elements=6 width=%d height=%d scale=100%s\n",
-             (int)v->width, (int)v->height, v->high_contrast ? " contrast=high" : "");
+    snprintf(line, sizeof line, "kui-meaning 1 elements=%d width=%d height=%d scale=100%s\n",
+             l.too_long ? 3 : v->new_account ? 8 : 6, (int)v->width, (int)v->height,
+             v->high_contrast ? " contrast=high" : "");
     add(&o, line);
     add(&o, "dialog");
     add_quoted(&o, "name", "Root's password is needed (the secure screen)");
     add_at(&o, l.card);
+    if (l.too_long) {
+        add(&o, "\n  text");
+        add_quoted(&o, "name", "Problem");
+        add_quoted(&o, "value", LOGIN_ROOT_TOO_LONG);
+        add_at(&o, l.what);
+        add(&o, "\n  button");
+        add_quoted(&o, "name", "Cancel");
+        add(&o, " state=focused actions=press");
+        add_at(&o, l.cancel);
+        add(&o, "\n");
+        if (size > 0)
+            out[o.length < size ? o.length : size - 1] = '\0';
+        return o.length;
+    }
     add(&o, "\n  text");
     char who[512];
     login_root_who(v, who, sizeof who);
@@ -365,13 +468,38 @@ size_t login_root_meaning(const struct login_root_view *v, char *out, size_t siz
     add_quoted(&o, "name", "To do as root");
     add_quoted(&o, "value", v->what);
     add_at(&o, l.what);
+    if (v->new_account) {
+        /* K1401: the new account's password, twice, on this screen. */
+        static const char *const names[2] = { "The new account's password", "The same again" };
+        const size_t typed[2] = { v->typed_new, v->typed_again };
+        const int which[2] = { LOGIN_ROOT_NEW, LOGIN_ROOT_AGAIN };
+        const struct gfx_rect at[2] = { l.new_field, l.again_field };
+        for (int i = 0; i < 2; i++) {
+            add(&o, "\n  password");
+            add_quoted(&o, "name", names[i]);
+            snprintf(line, sizeof line, " typed=%u", (unsigned)typed[i]);
+            add(&o, line);
+            if (!v->attended)
+                add(&o, " state=locked");
+            else if (v->focus == which[i])
+                add(&o, " state=focused");
+            if (v->attended)
+                add(&o, " actions=type,submit");
+            add_at(&o, at[i]);
+        }
+    }
     add(&o, "\n  password");
     add_quoted(&o, "name", "Root's password");
     snprintf(line, sizeof line, " typed=%u", (unsigned)v->typed);
     add(&o, line);
-    if (v->focus == LOGIN_ROOT_FIELD)
+    if (!v->attended)
+        add(&o, " state=locked");       /* until Ctrl+Alt+Del: no action */
+    else if (v->focus == LOGIN_ROOT_FIELD)
         add(&o, " state=focused");
-    add(&o, " actions=type,submit");
+    if (!v->attended)
+        add_quoted(&o, "hint", LOGIN_ROOT_PRESS);
+    else
+        add(&o, " actions=type,submit");
     add_at(&o, l.field);
     bool alarm;
     login_root_line(v, line, sizeof line, &alarm);
@@ -397,6 +525,39 @@ size_t login_root_meaning(const struct login_root_view *v, char *out, size_t siz
     return o.length;
 }
 
+/* ------------------------------------------------------- arming -- */
+
+void login_root_arm_start(struct login_root_arm *a, uint64_t now)
+{
+    if (a->armed_at == 0)
+        a->armed_at = now + LOGIN_ROOT_ARM_MS;
+}
+
+bool login_root_arm_key(struct login_root_arm *a, uint64_t now, uint16_t key, uint16_t action)
+{
+    bool known = key < LOGIN_ROOT_ARM_KEYS;
+    uint8_t bit = (uint8_t)(1u << (key % 8));
+    if (action == 0) {                  /* a release: never typed, ends a hold */
+        if (known)
+            a->down[key / 8] &= (uint8_t)~bit;
+        return false;
+    }
+    if (action == 2)                    /* a repeat: only of a press that counted */
+        return known && (a->down[key / 8] & bit) != 0;
+    /* A press: only once armed. A key held from before arrives as
+     * repeats, never as a press, so it can't count until pressed anew. */
+    if (a->armed_at == 0 || now < a->armed_at)
+        return false;
+    if (known)
+        a->down[key / 8] |= bit;
+    return true;
+}
+
+bool login_root_arm_click(const struct login_root_arm *a, uint64_t now)
+{
+    return a->armed_at != 0 && now >= a->armed_at;
+}
+
 /* -------------------------------------------------- the golden view -- */
 
 void login_root_golden_view(struct login_root_view *v, const struct kui_theme *theme,
@@ -414,6 +575,7 @@ void login_root_golden_view(struct login_root_view *v, const struct kui_theme *t
     v->agent = "";
     v->what = "Remove the app \"paint\" (its data is kept)";
     v->action = "Remove";
+    v->attended = true;
     v->typed = 5;
     v->focus = LOGIN_ROOT_FIELD;
     v->hover = -1;

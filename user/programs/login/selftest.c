@@ -259,6 +259,22 @@ static void test_root_golden(void)
     login_root_golden_view(&v, kui_theme_builtin_high_contrast(), true, 800, 600);
     login_draw_root(&s, &b, &v);
     check_golden(&s, LOGIN_GOLDEN_ROOT_HC, "the root prompt (high contrast)");
+    /* Before Ctrl+Alt+Del (owner, 31 December 2026): the field locked,
+     * saying which key opens it. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.attended = false;
+    v.typed = 0;
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_LOCKED, "the root prompt (before Ctrl+Alt+Del)");
+    /* Creating an account (K1401): its password twice, then root's. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.new_account = true;
+    v.what = "Create the account \"sam\"";
+    v.action = "Create";
+    v.typed_new = 9;
+    v.typed_again = 9;
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_CREATE, "the root prompt (a new account)");
     login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
     v.system = false;
     v.program = "/home/sam/apps/settings";

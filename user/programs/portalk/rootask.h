@@ -7,13 +7,14 @@
  * desktop starts `portalk root ...` for it, as the person, and this
  * window says who asks for what. ROOT'S PASSWORD IS NOT TYPED HERE
  * (audit 15 r3 F1, owner 31 December 2026, K1400): any full-screen
- * program could draw a perfect copy of this window. Once the window is
- * armed (a new account: once its password is typed twice and OK pressed)
- * the dialog hands the request to the kernel, which shows it on its
+ * program could draw a perfect copy of this window - nor a new account's
+ * (owner 31 December 2026, K1401): it is typed twice on the secure screen
+ * with root's and goes from there to the job by the kernel alone. Once
+ * the window is armed the dialog hands the request to the kernel, which shows it on its
  * SECURE SCREEN - the one Ctrl+Alt+Del uses: the desktop and every
  * program hidden, all input to it - with who asks (the kernel's own name
  * for the program, the title it gave, an agent's mark) and what for, and
- * takes root's password there (abi/syscall.h "ROOT'S PASSWORD ON THE
+ * takes root's password (and a new account's) there (abi/syscall.h "ROOT'S PASSWORD ON THE
  * SECURE SCREEN", session/rootprompt.c). Meanwhile the dialog is in phase
  * SECURE and asks the kernel again every ROOTASK_POLL_MS. The kernel
  * starts the job as root only for this program started by the desktop
@@ -29,8 +30,7 @@
  * really in front of the person - its first frame on the screen, shown
  * and the active window (kui_app_def.shown_msg, K486), however slow the
  * machine - so the person sees which window asked before the screen
- * changes, and typing meant for another window never lands in a new
- * account's password field. Arming is once.
+ * changes. Arming is once.
  *
  * AN INSTALL (K487): the dialog reads the package itself, as the person,
  * whole into memory (apppackage.h, kapp_image_load), and shows the app's
@@ -69,11 +69,8 @@
 enum {
     ROOT_MSG_OK = 1,
     ROOT_MSG_CANCEL,        /* also the window's X and Esc                   */
-    ROOT_MSG_FRESH,         /* create: the new account's password            */
-    ROOT_MSG_AGAIN,         /* ... again                                     */
     ROOT_MSG_POLL,          /* the timer: has the secure screen answered (phase
                                SECURE), has the job printed or ended?        */
-    ROOT_MSG_FOCUS,         /* the timer: the keys to the first field        */
     ROOT_MSG_CLOSE,         /* after the job: close                          */
     ROOT_MSG_ARM,           /* the timer: ROOTASK_ARM_MS after it showed      */
     ROOT_MSG_KEYS,          /* keys no element took (kui_app_def.keys_msg):
@@ -83,12 +80,8 @@ enum {
 
 #define ROOTASK_WIDTH      520      /* the window, in points                 */
 #define ROOTASK_HEIGHT     280
-#define ROOTASK_NEW_EXTRA  120      /* create: the two new-password fields    */
 #define ROOTASK_POLL_MS    100
 #define ROOTASK_ARM_MS     800      /* nothing can be typed in before this   */
-#define ROOTASK_SECRET     129      /* ACCOUNT_PASSWORD_MAX + 1               */
-#define ROOTASK_FRESH_MAX  71       /* create: what `settings --create-account`
-                                       takes (its FIELD_MAX - 1, settingsapp.h) */
 #define ROOTASK_OUTPUT     1024     /* what the job printed, the end kept     */
 /* The job in words. The longest is a program as root (K539): the line is
  * under FILE_PATH_MAX bytes, and each of its STARTUP_ARGS_MAX arguments
@@ -101,7 +94,7 @@ enum {
 #define ROOTASK_WHAT_LINES 12
 #define ROOTASK_WHAT_W     448      /* the job's text: 520 - 2 * 24 - 2 * 12  */
 
-/* ASKING: the window shows the job (a new account: its password fields);
+/* ASKING: the window shows the job;
  * SECURE: the kernel's secure screen asks for root's password (K1400);
  * WORKING: the job runs as root; DONE: its answer, Close only. */
 enum rootask_phase { ROOTASK_ASKING, ROOTASK_SECURE, ROOTASK_WORKING, ROOTASK_DONE };
@@ -132,8 +125,6 @@ struct rootask {
      * the secure screen shows it in the same theme and text size. */
     struct login_root_ask ask;
     bool     auto_started;              /* the secure screen was asked once */
-    char     fresh[ROOTASK_SECRET];     /* create: the new account's        */
-    char     again[ROOTASK_SECRET];
     enum rootask_phase phase;
     int      status;                    /* the answer: 0, -ECANCELED, -EIO  */
     char     info[240];                 /* the last problem or the result   */
@@ -142,7 +133,6 @@ struct rootask {
     size_t   output_length;
     bool     armed;                     /* ROOT_MSG_ARM came: typing allowed */
     int      arm_timer;                 /* its id while counting, else 0    */
-    int      focus_tries;
     int      poll_timer;                /* its id while working, else 0     */
     /* The job (main.c's, or the selftest's). start: hand the request and
      * r->ask to the kernel; called again every ROOTASK_POLL_MS while the
@@ -193,12 +183,6 @@ void rootask_package_refused(struct rootask *r, const char *why);
 void rootask_output(struct rootask *r, const char *bytes, size_t length);
 /* The job's last non-empty line of output ("" if none) into out. */
 void rootask_last_line(const struct rootask *r, char *out, size_t size);
-/* Wipe the new account's password (the only one the dialog holds). */
-void rootask_wipe(struct rootask *r);
-/* The keys to the first field (a timer, after the first frame; a new
- * account's password - the only fields there are): 0, or -ENOENT before
- * there is one or for another job. */
-int  rootask_focus(kui_ui *ui, const struct rootask *r);
 void rootask_view(kui_ui *ui, const void *state, void *user);
 void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *user);
 

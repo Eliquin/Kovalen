@@ -49,6 +49,7 @@
 #include "gfx/image.h"
 #include "kui/theme.h"
 #include "programs/login/login.h"
+#include "abi/syscall.h"            /* LOGIN_SECURE_ROOT_WHAT_ROWS ... */
 
 bool kui_host_fonts(const char *path);
 
@@ -467,6 +468,22 @@ static void test_root_prompt(void)
     login_root_golden_view(&v, kui_theme_builtin_high_contrast(), true, 800, 600);
     login_draw_root(&s, &b, &v);
     check_hash(&s, LOGIN_GOLDEN_ROOT_HC, "the root prompt (high contrast)");
+    /* Before Ctrl+Alt+Del (owner, 31 December 2026): the field locked,
+     * saying which key opens it. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.attended = false;
+    v.typed = 0;
+    login_draw_root(&s, &b, &v);
+    check_hash(&s, LOGIN_GOLDEN_ROOT_LOCKED, "the root prompt (before Ctrl+Alt+Del)");
+    /* Creating an account (K1401): its password twice, then root's. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.new_account = true;
+    v.what = "Create the account \"sam\"";
+    v.action = "Create";
+    v.typed_new = 9;
+    v.typed_again = 9;
+    login_draw_root(&s, &b, &v);
+    check_hash(&s, LOGIN_GOLDEN_ROOT_CREATE, "the root prompt (a new account)");
     /* Another program (not of the system) is another picture. */
     login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
     v.system = false;
@@ -508,8 +525,15 @@ static void test_root_prompt(void)
             struct login_root_layout l;
             login_root_layout(&v, &l);
             CHECK(l.card.x >= 0 && l.card.y >= 0 && l.card.x + l.card.w <= w);
+            CHECK(l.card.y + l.card.h <= h);        /* never past the edge */
             if (h >= 900)
-                CHECK(l.card.y + l.card.h <= h);    /* fits whole on a real screen */
+                CHECK(!l.too_long);                 /* fits whole on a real screen */
+            if (l.too_long) {
+                /* The short card (K1400 review F8): Cancel only. */
+                CHECK(l.field.w == 0 && l.ok.w == 0 && l.cancel.w > 0);
+                CHECK(login_root_hit(&v, l.cancel.x + 4, l.cancel.y + 4) == LOGIN_ROOT_CANCEL);
+                continue;
+            }
             CHECK(l.title.y < l.who.y && l.who.y < l.what.y && l.what.y < l.field.y &&
                   l.field.y < l.ok.y);
             CHECK(l.cancel.y == l.ok.y && l.cancel.x + l.cancel.w < l.ok.x);
@@ -552,6 +576,157 @@ static void test_root_prompt(void)
     char small[40];
     n = login_root_meaning(&v, small, sizeof small);
     CHECK(n > sizeof small && strlen(small) == sizeof small - 1);
+
+    /* The biggest job the kernel lets through: LOGIN_SECURE_ROOT_WHAT_ROWS
+     * rows of LOGIN_SECURE_ROOT_ROW_BYTES - ordinary path-like text, then
+     * all wide letters - with a long program path and an agent. Ordinary
+     * text shows whole on the Legion's screen (1920 x 1080) and larger at
+     * every text size; whatever the text and the screen, the card stays
+     * inside it: whole, or the short card with Cancel only - never a field
+     * below the edge, typed into blind (K1400 review F8). */
+    static char big_job[LOGIN_SECURE_ROOT_WHAT_MAX], wide_job[LOGIN_SECURE_ROOT_WHAT_MAX];
+    size_t at = 0;
+    for (uint32_t row = 0; row < LOGIN_SECURE_ROOT_WHAT_ROWS; row++) {
+        if (row > 0) {
+            big_job[at] = '\n';
+            wide_job[at++] = '\n';
+        }
+        for (uint32_t i = 0; i < LOGIN_SECURE_ROOT_ROW_BYTES; i++, at++) {
+            big_job[at] = i % 9 == 8 ? '/' : (char)('a' + (row * 7 + i) % 26);
+            wide_job[at] = i % 2 ? 'W' : 'M';
+        }
+    }
+    big_job[at] = wide_job[at] = '\0';
+    static const char path[] = "/home/sam/Downloads/a-rather-long-folder-name/tools/the-tool";
+    static char big_program[256];
+    memset(big_program, 'W', sizeof big_program - 1);
+    big_program[0] = '/';
+    static const int32_t real[][2] = { { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 },
+                                       { 800, 600 } };
+    for (size_t i = 0; i < sizeof real / sizeof real[0]; i++)
+        for (size_t t = 0; t < 3; t++)
+            for (int wide = 0; wide < 2; wide++) {
+                int32_t sw = real[i][0], sh = real[i][1];
+                login_root_golden_view(&v, kui_theme_builtin(), false, sw, sh);
+                v.text_size = texts[t];
+                v.what = wide ? wide_job : big_job;
+                v.program = wide ? big_program : path;
+                v.title = "A title of some length here";
+                v.agent = "helper";
+                v.system = false;
+                struct login_root_layout l;
+                login_root_layout(&v, &l);
+                CHECK(l.card.y >= 0 && l.card.y + l.card.h <= sh);
+                if (!wide && sh >= 1080)
+                    CHECK(!l.too_long);
+                if (l.too_long)
+                    CHECK(l.field.w == 0 && l.ok.w == 0 && l.cancel.y + l.cancel.h <= sh);
+                else
+                    CHECK(l.ok.y + l.ok.h <= sh && l.field.y + l.field.h <= sh);
+            }
+    /* A card that doesn't fit: the short one - no field, no job button,
+     * only Cancel, inside the screen; its meaning text says why. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.text_size = 150;
+    v.what = big_job;
+    v.program = big_program;
+    struct login_root_layout tl;
+    login_root_layout(&v, &tl);
+    CHECK(tl.too_long);
+    CHECK(tl.field.w == 0 && tl.ok.w == 0 && tl.cancel.w > 0);
+    CHECK(tl.card.y + tl.card.h <= 600 && tl.cancel.y + tl.cancel.h <= 600);
+    CHECK(login_root_hit(&v, tl.cancel.x + 4, tl.cancel.y + 4) == LOGIN_ROOT_CANCEL);
+    CHECK(login_root_hit(&v, tl.what.x + 4, tl.what.y + 4) == -1);
+    n = login_root_meaning(&v, tree, sizeof tree);
+    CHECK(strncmp(tree, "kui-meaning 1 elements=3", 24) == 0);
+    CHECK(strstr(tree, "too long to show whole") != NULL);
+    CHECK(strstr(tree, "  password ") == NULL);
+    {
+        struct gfx_surface ts;
+        struct login_backdrop tb = { 0 };
+        CHECK(gfx_surface_alloc(&ts, 800, 600) == 0);
+        login_draw_root(&ts, &tb, &v);  /* drawn without a fault (ASan) */
+        gfx_surface_free(&ts);
+    }
+
+    /* Before Ctrl+Alt+Del (owner, 31 December 2026; K1400 review F1):
+     * the line says which key opens the field, the meaning text marks it
+     * locked with no action - and the same picture never says "typed". */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.attended = false;
+    v.typed = 0;
+    login_root_line(&v, line, sizeof line, &alarm);
+    CHECK(!alarm && strstr(line, "Press Ctrl+Alt+Del to type root's password") == line);
+    n = login_root_meaning(&v, tree, sizeof tree);
+    CHECK(strstr(tree, "password name=\"Root's password\" typed=0 state=locked hint=") != NULL);
+    CHECK(strstr(tree, "actions=type") == NULL);
+    strcpy(v.message, "That is not root's password");
+    login_root_line(&v, line, sizeof line, &alarm);
+    CHECK(alarm && strcmp(line, "That is not root's password") == 0);
+    CHECK(LOGIN_ROOT_ARM_MS == LOGIN_SECURE_ROOT_ARM_MS);   /* one arming, both sides */
+
+    /* A new account's password on the secure screen (K1401): two fields
+     * above root's, found where drawn, Tab through all five, locked
+     * until Ctrl+Alt+Del like root's, named in the meaning text. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 1920, 1080);
+    v.new_account = true;
+    v.what = "Create the account \"sam\"";
+    v.action = "Create";
+    {
+        struct login_root_layout cl;
+        login_root_layout(&v, &cl);
+        CHECK(!cl.too_long);
+        CHECK(cl.what.y < cl.new_field.y && cl.new_field.y < cl.again_field.y &&
+              cl.again_field.y < cl.field.y && cl.field.y < cl.ok.y);
+        CHECK(login_root_hit(&v, cl.new_field.x + 4, cl.new_field.y + 4) == LOGIN_ROOT_NEW);
+        CHECK(login_root_hit(&v, cl.again_field.x + 4, cl.again_field.y + 4) ==
+              LOGIN_ROOT_AGAIN);
+        CHECK(login_root_next_focus(&v, LOGIN_ROOT_NEW, false) == LOGIN_ROOT_AGAIN);
+        CHECK(login_root_next_focus(&v, LOGIN_ROOT_AGAIN, false) == LOGIN_ROOT_FIELD);
+        CHECK(login_root_next_focus(&v, LOGIN_ROOT_OK, false) == LOGIN_ROOT_NEW);
+        CHECK(login_root_next_focus(&v, LOGIN_ROOT_NEW, true) == LOGIN_ROOT_OK);
+        n = login_root_meaning(&v, tree, sizeof tree);
+        CHECK(strncmp(tree, "kui-meaning 1 elements=8", 24) == 0);
+        CHECK(strstr(tree, "password name=\"The new account's password\" typed=0 "
+                           "state=focused") == NULL);   /* focus starts at root's here */
+        CHECK(strstr(tree, "password name=\"The same again\" typed=0") != NULL);
+        v.attended = false;
+        n = login_root_meaning(&v, tree, sizeof tree);
+        CHECK(strstr(tree, "password name=\"The new account's password\" typed=0 "
+                           "state=locked") != NULL);
+        /* Every size at 100 %: the five controls inside the screen. */
+        login_root_golden_view(&v, kui_theme_builtin(), false, 1280, 720);
+        v.new_account = true;
+        login_root_layout(&v, &cl);
+        CHECK(!cl.too_long && cl.ok.y + cl.ok.h <= 720);
+    }
+    /* Plain requests: three controls only. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    CHECK(login_root_next_focus(&v, LOGIN_ROOT_OK, false) == LOGIN_ROOT_FIELD);
+
+    /* Arming (K1400 review F5): nothing counts before the card has been
+     * drawn and LOGIN_ROOT_ARM_MS have passed; a key held from before
+     * counts only once let go and pressed again; a click likewise. */
+    struct login_root_arm arm;
+    memset(&arm, 0, sizeof arm);
+    CHECK(!login_root_arm_key(&arm, 5000, 30, 1));          /* not drawn yet */
+    CHECK(!login_root_arm_click(&arm, 5000));
+    login_root_arm_start(&arm, 1000);
+    login_root_arm_start(&arm, 1500);                       /* the first draw only */
+    CHECK(arm.armed_at == 1000 + LOGIN_ROOT_ARM_MS);
+    CHECK(!login_root_arm_key(&arm, 1000, 30, 1));          /* typed into the moment */
+    CHECK(!login_root_arm_key(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1, 28, 1));   /* Enter */
+    CHECK(!login_root_arm_click(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1));
+    uint64_t armed = 1000 + LOGIN_ROOT_ARM_MS;
+    CHECK(!login_root_arm_key(&arm, armed, 28, 2));         /* Enter held: its repeats */
+    CHECK(!login_root_arm_key(&arm, armed + 50, 28, 0));    /* let go */
+    CHECK(login_root_arm_key(&arm, armed + 60, 28, 1));     /* pressed anew: counts */
+    CHECK(login_root_arm_key(&arm, armed + 90, 28, 2));     /* and its repeats */
+    CHECK(!login_root_arm_key(&arm, armed + 95, 28, 0));
+    CHECK(!login_root_arm_key(&arm, armed + 99, 28, 2));    /* no repeat after a release */
+    CHECK(login_root_arm_key(&arm, armed, 600, 1));         /* a key beyond the table */
+    CHECK(!login_root_arm_key(&arm, armed, 600, 2));
+    CHECK(login_root_arm_click(&arm, armed));
 }
 
 static void root_shot(const struct login_backdrop *b, struct gfx_surface *s,
@@ -610,6 +785,23 @@ static void root_shots(const struct gfx_surface *wallpaper, int32_t w, int32_t h
     v.action = "Run";
     v.focus = LOGIN_ROOT_OK;
     root_shot(&b, &s, &v, "rootprompt-run-program-ok-focused");
+    /* Before Ctrl+Alt+Del: the field locked (owner, 31 December 2026). */
+    login_root_golden_view(&v, kui_theme_builtin(), false, w, h);
+    v.attended = false;
+    v.typed = 0;
+    root_shot(&b, &s, &v, "rootprompt-locked");
+    login_root_golden_view(&v, &light, false, w, h);
+    v.attended = false;
+    v.typed = 0;
+    root_shot(&b, &s, &v, "rootprompt-locked-light");
+    login_root_golden_view(&v, kui_theme_builtin(), false, w, h);
+    v.new_account = true;
+    v.what = "Create the account \"sam\"";
+    v.action = "Create";
+    v.typed_new = 9;
+    v.typed_again = 9;
+    v.typed = 0;
+    root_shot(&b, &s, &v, "rootprompt-create");
     login_backdrop_free(&b);
     gfx_surface_free(&s);
 }

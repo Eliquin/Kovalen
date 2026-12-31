@@ -322,7 +322,9 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         return rootprompt_info(me != NULL ? process_pid(me) : 0,
                                (struct login_secure_root *)(void *)info);
     if (op == LOGIN_SECURE_ROOT_ANSWER)
-        return rootprompt_answer(me != NULL ? process_pid(me) : 0, password);
+        return rootprompt_answer_new(me != NULL ? process_pid(me) : 0,
+                                     (const struct login_root_new_password *)(const void *)name,
+                                     password, (uint64_t)(uintptr_t)info);
     if (op == LOGIN_ROOT_DIALOG)        /* the desktop names it (K488) */
         return rootrun_sys_dialog(me, (int64_t)(uintptr_t)info);
     if (op == LOGIN_PASSWORD)           /* the caller's own password */

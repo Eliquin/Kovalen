@@ -397,11 +397,16 @@ enum syscall_number {
                                          * the secure screen only, while it was
                                          * started for a root request
                                          * (LOGIN_SECURE_ROOT): who asks and for
-                                         * what, as the kernel read them.
+                                         * what, as the kernel read them, and
+                                         * the request's number (`request`):
+                                         * a screen is bound to the one request
+                                         * it was started for, never another.
                                          * -EPERM not the secure screen, -ENOENT
                                          * no request on the screen any more */
-#define LOGIN_SECURE_ROOT_ANSWER 13u    /* (NULL, password or NULL) the secure
-                                         * screen only, for the request it shows:
+#define LOGIN_SECURE_ROOT_ANSWER 13u    /* (new, password or NULL, request)
+                                         * the secure screen only, for the
+                                         * request it shows - `request` the
+                                         * number INFO gave (another: -ENOENT):
                                          * root's password -> 0 granted (the
                                          * dialog's LOGIN_ROOT_RUN then starts
                                          * the job), -EACCES wrong, -EAGAIN wait
@@ -410,7 +415,26 @@ enum syscall_number {
                                          * request ends refused), -EHOSTDOWN /
                                          * -ETIMEDOUT the accounts service; NULL:
                                          * the person refused (Cancel, Esc) -> 0.
-                                         * -ENOENT no request any more         */
+                                         * `new`: a struct
+                                         * login_root_new_password for a
+                                         * request that creates an account
+                                         * (LOGIN_SECURE_ROOT_NEW_ACCOUNT;
+                                         * else NULL): its password, twice,
+                                         * typed on this screen (owner, 31
+                                         * December 2026, K1401). Checked
+                                         * before root's password: -EINVAL
+                                         * missing or not the same twice,
+                                         * -ERANGE shorter than
+                                         * LOGIN_NEW_PASSWORD_MIN (nothing
+                                         * counted against root). Kept by
+                                         * the kernel and handed to the job
+                                         * on its input; never to a program.
+                                         * -ENOTREADY a password before the
+                                         * person pressed Ctrl+Alt+Del on this
+                                         * screen (LOGIN_SECURE_ROOT_ATTENDED;
+                                         * not checked, not counted).
+                                         * -ENOENT no request any more, or not
+                                         * that one                            */
 #define LOGIN_SECURE_ATTENTION 1        /* Ctrl+Alt+Del: Lock, Sign out, Cancel */
 #define LOGIN_SECURE_LOCKED    2        /* locked: only the password ends it */
 #define LOGIN_SECURE_ROOT      3        /* a root request (audit 15 r3 F1, K1400):
@@ -454,7 +478,10 @@ struct login_info {
  *                                      bytes the dialog read and showed,
  *                                      64 lowercase hex digits: K487)
  *   settings --uninstall-app NAME [--delete-data]
- *   settings --create-account NAME     (the new password on its input)
+ *   settings --create-account NAME     (the new password typed on the
+ *                                      secure screen, given on its input
+ *                                      by the kernel: K1401; std[0] must
+ *                                      be PIPE_SPAWN_INHERIT)
  *   settings --delete-account NAME [--delete-home]
  * std[] are the new program's standard handles (PIPE_SPAWN_INHERIT: the
  * caller's), as PROCESS_SPAWN takes them. Every string ends with '\0'
@@ -483,7 +510,10 @@ struct login_info {
  *   the new pid (as before)   root's password was right: the job started
  *   -ECANCELED                the person refused (Cancel, Esc), the
  *                             secure screen ended, the asking program
- *                             ended, or the session was locked meanwhile
+ *                             ended, or the session was locked (or the
+ *                             rescue console took over) before or
+ *                             meanwhile - even after the right password,
+ *                             if that happened before the job started
  *   -ETIMEDOUT                no answer within LOGIN_ROOT_ASK_WAIT_MS
  *   -ENOKEY                   root has only its built-in password
  *   -EPIPE                    the desktop that named the dialog is gone
@@ -491,6 +521,16 @@ struct login_info {
  *   -EINVAL                   the request changed between two calls (it
  *                             ends refused), or the ask is malformed
  *   -ESRCH                    `asker` is not a live program of the person
+ *   -E2BIG                    the job, or the asking program's name, is
+ *                             too long to show whole on the secure screen
+ *                             (more than LOGIN_SECURE_ROOT_WHAT_ROWS rows
+ *                             of LOGIN_SECURE_ROOT_ROW_BYTES): never cut
+ * Root's password is taken only after the person presses Ctrl+Alt+Del on
+ * that screen (owner, 31 December 2026): the key no program ever
+ * receives, so a program's copy of the screen can't take a password -
+ * the person's Ctrl+Alt+Del brings up the real secure screen instead.
+ * A press before the request was shown and armed doesn't count; each
+ * request needs its own.
  * Wrong passwords are said on the secure screen and the person tries
  * again there, with the usual waits; the dialog never sees them. Only the
  * person's keys reach the secure screen: no program or agent can answer.
@@ -517,19 +557,49 @@ struct login_root_ask {
 #define LOGIN_SECURE_ROOT_SYSTEM  1u    /* `program` is a system program's
                                          * name (the boot image's /bin)    */
 #define LOGIN_SECURE_ROOT_AGENT   2u    /* the asking program is an agent's */
+#define LOGIN_SECURE_ROOT_ATTENDED 4u   /* Ctrl+Alt+Del was pressed on this
+                                         * screen, after it showed the request
+                                         * and was armed: root's password may
+                                         * be typed (owner, 31 December 2026,
+                                         * K1400 review F1). Seen by the
+                                         * kernel's own keyboard path only. */
+#define LOGIN_SECURE_ROOT_NEW_ACCOUNT 8u /* the request creates an account:
+                                         * the screen takes its new password
+                                         * too, twice (K1401)               */
+#define LOGIN_SECURE_ROOT_ARM_MS  700u  /* a Ctrl+Alt+Del (and any key) counts
+                                         * this long after the screen took
+                                         * the request, not before          */
 #define LOGIN_SECURE_ROOT_WHAT_MAX 2560u
+/* How much job the secure screen shows whole: its lines, each counted as
+ * one row per LOGIN_SECURE_ROOT_ROW_BYTES bytes (rounded up), at most
+ * LOGIN_SECURE_ROOT_WHAT_ROWS rows (the root dialog's own rule, 12). */
+#define LOGIN_SECURE_ROOT_WHAT_ROWS 12u
+#define LOGIN_SECURE_ROOT_ROW_BYTES 56u
 struct login_secure_root {
     uint32_t flags;                     /* LOGIN_SECURE_ROOT_*               */
     uint32_t look;                      /* LOGIN_ROOT_LOOK_*                 */
     uint32_t text_size;                 /* 100, 125 or 150                   */
     uint32_t seconds_left;              /* until the request runs out        */
     int64_t  asker;                     /* its pid                           */
-    char     program[256];              /* name, or full path               */
+    uint64_t request;                   /* this request's number: passed back
+                                         * with LOGIN_SECURE_ROOT_ANSWER     */
+    char     program[256];              /* name, or full path; a byte the
+                                         * shown-text rule refuses written as
+                                         * \xNN, a backslash as \\         */
     char     title[LOGIN_ROOT_TITLE_MAX]; /* "" when none or not showable    */
     char     agent[32];                 /* the agent's name (AGENT_NAME_MAX) */
     char     person[32];                /* who is logged in                  */
     char     action[16];                /* the button: "Install", "Run" ... */
     char     what[LOGIN_SECURE_ROOT_WHAT_MAX];  /* the job: lines, '\n'      */
+};
+
+/* LOGIN_SECURE_ROOT_ANSWER's new account password (K1401): each ends
+ * with '\0' inside its field (at most LOGIN_ROOT_NEW_PASSWORD_MAX bytes,
+ * what `settings --create-account` takes). */
+#define LOGIN_ROOT_NEW_PASSWORD_MAX 71u
+struct login_root_new_password {
+    char password[LOGIN_ROOT_NEW_PASSWORD_MAX + 1];
+    char again[LOGIN_ROOT_NEW_PASSWORD_MAX + 1];
 };
 
 #define LOGIN_ROOT_RUN_VERSION 1u

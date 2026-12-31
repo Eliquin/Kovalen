@@ -12,7 +12,18 @@
  *     and the same dialog; changed bytes end it; Cancel, -ENOKEY, the
  *     deadline, the asking program ending and the dialog ending each end
  *     it; a second dialog meets -EBUSY;
- *   - only the secure screen may read the request or answer it.
+ *   - only the secure screen may read the request or answer it, and
+ *     only the request it was started for, by number; never an agent's
+ *     program (K1400 review F4, and the gate's own agent check);
+ *   - who asks, as the kernel names it: another account's or an ended
+ *     program refused, an agent's marked, a path that could add lines or
+ *     turn text around written with \xNN (review F2);
+ *   - no request begins while the session is locked; a lock, the asker
+ *     ending or the desktop changing drop even a grant (F6, F7); a lock
+ *     while the screen shows it refuses it and unbinds the screen;
+ *   - a job too long to show whole is refused (F8);
+ *   - root's password only after Ctrl+Alt+Del on the screen, through the
+ *     kernel's key path, armed, once per request (owner's decision, F1).
  * The secure screen itself, drawn over a real desktop with the person
  * typing, is desktop_rootdialog_test.c's. The state tests hold the secure
  * screen's thread still (session_secure_test_pause): once an earlier test
@@ -25,6 +36,9 @@
 #include "session/secure.h"
 #include "session/session.h"
 #include "proc/process.h"
+#include "proc/accounts.h"
+#include "input/input.h"
+#include "abi/input.h"
 #include "proc/cred.h"
 #include "abi/syscall.h"
 #include "abi/security.h"
@@ -143,14 +157,29 @@ KTEST(root_prompt_shows_the_kernels_words_for_the_job)
 }
 
 /* A live program of the person ("spin"), held; NULL on failure. */
-static struct process *live(void)
+static struct process *live_as(struct cred who)
 {
     const char *argv[] = { "spin", "sleep" };
-    struct cred person = { 1000, 1000, 0 };
     struct process *p = NULL;
-    if (process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &person, &p) < 0)
+    if (process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &who, &p) < 0)
         return NULL;
     return p;
+}
+
+static struct process *live(void)
+{
+    return live_as((struct cred){ 1000, 1000, 0 });
+}
+
+/* A held program of the person as if started for agent `agent`: spawning
+ * takes the agent from the parent, and a real agent needs grants, so the
+ * test sets it on the program that never runs - and puts it back to 0
+ * before ending it (as_agent(p, 0)), so the account's counts, taken
+ * without an agent, are given back the same way. */
+static void as_agent(struct process *p, uint32_t agent)
+{
+    if (p != NULL)
+        p->cred.agent = agent;
 }
 
 static void end_live(struct process *p)
@@ -192,7 +221,7 @@ static void let_thread_go(void)
 static struct rootprompt_job job_of(const struct request *r)
 {
     struct rootprompt_job j = { r, sizeof *r, "Remove the app \"paint\" (its data is kept)",
-                                "Remove" };
+                                "Remove", false, NULL, 0 };
     return j;
 }
 
@@ -368,8 +397,8 @@ KTEST(root_prompt_answers_only_the_secure_screen)
         rootprompt_test_begin(process_pid(p), session_desktop_pid(), process_pid(p), &job);
         screen = session_is_secure_screen(process_pid(p));
         info = rootprompt_info(process_pid(p), NULL);
-        answer = rootprompt_answer(process_pid(p), "toor");
-        cancel = rootprompt_answer(process_pid(p), NULL);
+        answer = rootprompt_answer(process_pid(p), "toor", 1);
+        cancel = rootprompt_answer(process_pid(p), NULL, 1);
         phase = rootprompt_test_phase();
     }
     let_thread_go();
@@ -381,5 +410,476 @@ KTEST(root_prompt_answers_only_the_secure_screen)
     KCHECK_EQ(cancel, -EPERM);
     KCHECK_EQ(phase, ROOTPROMPT_SHOWN);             /* untouched by any of them */
     KCHECK_EQ(rootprompt_info(0, NULL), -EPERM);
-    KCHECK_EQ(rootprompt_answer(0, NULL), -EPERM);
+    KCHECK_EQ(rootprompt_answer(0, NULL, 1), -EPERM);
+}
+
+/* Who asks (review F2 and the test gap): the kernel's own name for the
+ * program, through the shown-text rule; never another account's or an
+ * ended program; an agent's marked. */
+KTEST(root_prompt_names_the_asker_as_the_kernel_knows_it)
+{
+    /* The rule itself. */
+    char out[64];
+    KCHECK(rootprompt_shown_or_escaped("/home/sam/tool", out, sizeof out));
+    KCHECK_EQ(strcmp(out, "/home/sam/tool"), 0);
+    KCHECK(rootprompt_shown_or_escaped("/tmp/x\nSystem program", out, sizeof out));
+    KCHECK_EQ(strcmp(out, "/tmp/x\\x0aSystem program"), 0);
+    KCHECK(rootprompt_shown_or_escaped("/tmp/a\xE2\x80\xAEgpj", out, sizeof out));
+    KCHECK_EQ(strcmp(out, "/tmp/a\\xe2\\x80\\xaegpj"), 0);
+    KCHECK(rootprompt_shown_or_escaped("/tmp/a\\x0a", out, sizeof out));   /* looks escaped */
+    KCHECK_EQ(strcmp(out, "/tmp/a\\\\x0a"), 0);
+    KCHECK(rootprompt_shown_or_escaped("caf\xC3\xA9", out, sizeof out));    /* fine as it is */
+    KCHECK_EQ(strcmp(out, "caf\xC3\xA9"), 0);
+    KCHECK(!rootprompt_shown_or_escaped("\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+                                        "\x01\x01\x01\x01", out, sizeof out));  /* never cut */
+    KCHECK(!rootprompt_shown_or_escaped("0123456789", out, 10));
+
+    struct process *p = live();
+    struct process *agent = live();
+    as_agent(agent, 77);
+    bool was_system = p != NULL && p->system_program;
+    if (p != NULL)
+        p->system_program = false;      /* `spin` is in /bin: named by its path here */
+    static struct login_secure_root d;
+    int plain = 1, other = 1, newline = 1, bidi = 1, too_long = 1, agent_r = 1, gone = 1;
+    bool plain_ok = false, newline_ok = false, bidi_ok = false, agent_ok = false;
+    if (p != NULL && agent != NULL) {
+        memset(&d, 0, sizeof d);
+        plain = rootprompt_describe_asker(process_pid(p), 1000, &d);
+        plain_ok = d.asker == process_pid(p) && (d.flags & LOGIN_SECURE_ROOT_SYSTEM) == 0 &&
+                   (d.flags & LOGIN_SECURE_ROOT_AGENT) == 0 && strcmp(d.program, p->path) == 0 &&
+                   d.agent[0] == '\0';
+        memset(&d, 0, sizeof d);
+        other = rootprompt_describe_asker(process_pid(p), 1001, &d);    /* not the person's */
+
+        /* A file may be named with any byte but '/' and NUL: a path that
+         * would add a line that looks like the kernel's own mark... */
+        char saved[sizeof p->path];
+        strlcpy(saved, p->path, sizeof saved);
+        strlcpy(p->path, "/tmp/x\nSystem program: part of Kovalen\n", sizeof p->path);
+        memset(&d, 0, sizeof d);
+        newline = rootprompt_describe_asker(process_pid(p), 1000, &d);
+        newline_ok = strchr(d.program, '\n') == NULL &&
+                     strcmp(d.program, "/tmp/x\\x0aSystem program: part of Kovalen\\x0a") == 0;
+        /* ...or turn its own name around. */
+        strlcpy(p->path, "/tmp/annexe\xE2\x80\xAEgpj.kapp", sizeof p->path);
+        memset(&d, 0, sizeof d);
+        bidi = rootprompt_describe_asker(process_pid(p), 1000, &d);
+        bidi_ok = strcmp(d.program, "/tmp/annexe\\xe2\\x80\\xaegpj.kapp") == 0;
+        /* Escaped, it would not fit: refused, never cut. */
+        memset(p->path, '\x7f', sizeof p->path - 1);
+        p->path[0] = '/';
+        p->path[sizeof p->path - 1] = '\0';
+        memset(&d, 0, sizeof d);
+        too_long = rootprompt_describe_asker(process_pid(p), 1000, &d);
+        strlcpy(p->path, saved, sizeof p->path);
+
+        /* An agent's program: marked, with the agent's name (no such
+         * agent here: its number). */
+        memset(&d, 0, sizeof d);
+        agent_r = rootprompt_describe_asker(process_pid(agent), 1000, &d);
+        agent_ok = (d.flags & LOGIN_SECURE_ROOT_AGENT) != 0 && strcmp(d.agent, "agent 77") == 0;
+
+        /* An ended program asks for nothing. */
+        process_kill(p);
+        if (ended(p)) {
+            memset(&d, 0, sizeof d);
+            gone = rootprompt_describe_asker(process_pid(p), 1000, &d);
+        }
+    }
+    if (p != NULL)
+        p->system_program = was_system;
+    as_agent(agent, 0);
+    end_live(p);
+    end_live(agent);
+    KCHECK(p != NULL && agent != NULL);
+    KCHECK_EQ(plain, 0);
+    KCHECK(plain_ok);
+    KCHECK_EQ(other, -ESRCH);
+    KCHECK_EQ(newline, 0);
+    KCHECK(newline_ok);
+    KCHECK_EQ(bidi, 0);
+    KCHECK(bidi_ok);
+    KCHECK_EQ(too_long, -E2BIG);
+    KCHECK_EQ(agent_r, 0);
+    KCHECK(agent_ok);
+    KCHECK_EQ(gone, -ESRCH);
+    KCHECK_EQ(rootprompt_describe_asker(999999999, 1000, &d), -ESRCH);
+}
+
+/* A job the secure screen can't show whole is refused (review F8). */
+KTEST(root_prompt_refuses_a_job_too_long_to_show)
+{
+    static char what[LOGIN_SECURE_ROOT_WHAT_MAX];
+    /* Twelve short lines: shown; thirteen: not. */
+    size_t at = strlcpy(what, "Run as root: /bin/x", sizeof what);
+    for (int i = 1; i < 12; i++)
+        at += strlcpy(what + at, "\nArgument: \"a\"", sizeof what - at);
+    KCHECK(rootprompt_job_shows_whole(what));
+    strlcpy(what + at, "\nArgument: \"b\"", sizeof what - at);
+    KCHECK(!rootprompt_job_shows_whole(what));
+    /* One long line counts a row per LOGIN_SECURE_ROOT_ROW_BYTES. */
+    size_t n = LOGIN_SECURE_ROOT_ROW_BYTES * LOGIN_SECURE_ROOT_WHAT_ROWS;
+    memset(what, 'a', n);
+    what[n] = '\0';
+    KCHECK(rootprompt_job_shows_whole(what));
+    what[n] = 'a';
+    what[n + 1] = '\0';
+    KCHECK(!rootprompt_job_shows_whole(what));
+    /* Empty lines count too. */
+    memset(what, '\n', LOGIN_SECURE_ROOT_WHAT_ROWS);
+    what[LOGIN_SECURE_ROOT_WHAT_ROWS] = '\0';
+    KCHECK(!rootprompt_job_shows_whole(what));          /* 13 empty lines */
+    KCHECK(!rootprompt_job_shows_whole(NULL));
+    /* Every job the kernel describes today fits. */
+    const char *install[] = { "settings", "--install-app",
+                              "/home/sam/Downloads/a-rather-long-folder-name/and-another-one/"
+                              "the-app-with-a-long-name-1.2.3.kapp",
+                              "--expect=the-app-with-a-long-name", "--sha256=00" };
+    const char *action = NULL;
+    KCHECK_EQ(rootrun_describe_list(install, 5, what, sizeof what, &action), 0);
+    KCHECK(rootprompt_job_shows_whole(what));
+}
+
+/* No request begins while the session is locked (review F6), and a grant
+ * is dropped by a lock, the asker ending or the desktop changing before
+ * its job starts (F7). */
+KTEST(root_prompt_waits_for_no_lock_and_drops_stale_grants)
+{
+    struct process *dialog = live(), *asker = live();
+    hold_thread();
+    struct request req;
+    memset(&req, 0, sizeof req);
+    strlcpy(req.bytes, "uninstall paint", sizeof req.bytes);
+    struct rootprompt_job job = job_of(&req);
+    struct login_root_ask a = good_ask();
+    int64_t while_locked = 1, granted_locked = 1, granted_refused = 1, granted_gone = 1,
+            granted_desktop = 1, phase_locked = -1;
+    bool was_locked = false;
+    int64_t desktop = session_desktop_pid();
+    if (dialog != NULL && asker != NULL) {
+        int64_t d = process_pid(dialog), k = process_pid(asker);
+        a.asker = k;
+        /* Granted, then the lock (secure.c's lock_now refuses through
+         * rootprompt_refuse): dropped, -ECANCELED. */
+        rootprompt_test_begin(d, desktop, k, &job);
+        KCHECK_EQ(rootprompt_test_verdict(0), 0);
+        rootprompt_refuse(-ECANCELED, "the session was locked (test)");
+        granted_refused = rootprompt_test_collect(d, &job);
+        /* Granted, then the desktop that named the dialog changed. */
+        rootprompt_test_begin(d, desktop + 1000000, k, &job);
+        KCHECK_EQ(rootprompt_test_verdict(0), 0);
+        granted_desktop = rootprompt_test_collect(d, &job);
+
+        /* Locked: no request begins (and none is left waiting). A grant
+         * still held is not started either. */
+        session_secure_test_lock();
+        was_locked = session_locked();
+        while_locked = rootprompt_gate(dialog, &a, &job);
+        phase_locked = rootprompt_test_phase();
+        rootprompt_test_begin(d, desktop, k, &job);
+        KCHECK_EQ(rootprompt_test_verdict(0), 0);
+        granted_locked = rootprompt_test_collect(d, &job);
+        session_test_forget();          /* the lock goes with the session */
+
+        /* Granted, then the program that asked ended. */
+        rootprompt_test_begin(d, desktop, k, &job);
+        KCHECK_EQ(rootprompt_test_verdict(0), 0);
+        process_kill(asker);
+        if (ended(asker))
+            granted_gone = rootprompt_test_collect(d, &job);
+    }
+    let_thread_go();
+    end_live(dialog);
+    end_live(asker);
+    KCHECK(dialog != NULL && asker != NULL);
+    KCHECK(was_locked);
+    KCHECK(!session_locked());
+    KCHECK_EQ(while_locked, -ECANCELED);
+    KCHECK_EQ(phase_locked, ROOTPROMPT_NONE);
+    KCHECK_EQ(granted_refused, -ECANCELED);
+    KCHECK_EQ(granted_desktop, -EPIPE);
+    KCHECK_EQ(granted_locked, -ECANCELED);
+    KCHECK_EQ(granted_gone, -ECANCELED);
+}
+
+/* One screen, one request (review F4): a secure screen reads and answers
+ * only the request it was started for, by number - never one begun after
+ * its own ended. A lock while it shows it refuses it and unbinds the
+ * screen. An agent's program is refused by this gate itself, even posing
+ * as the screen. (A live program poses as the secure screen through the
+ * test door; the thread is held still meanwhile.) */
+KTEST(root_prompt_screen_answers_only_its_own_request)
+{
+    struct process *dialog = live(), *asker = live(), *screen = live();
+    struct process *agent = live();
+    as_agent(agent, 77);
+    hold_thread();
+    struct request ra, rb;
+    memset(&ra, 0, sizeof ra);
+    strlcpy(ra.bytes, "request A", sizeof ra.bytes);
+    rb = ra;
+    rb.bytes[8] = 'B';
+    struct rootprompt_job ja = job_of(&ra), jb = job_of(&rb);
+    int64_t desktop = session_desktop_pid();
+    int64_t wrong_info = 1, a_info = 1, a_wrong_answer = 1, a_no_number = 1, a_collect = 1,
+            b_info = 1, b_answer = 1, locked_collect = 1, locked_answer = 1, agent_info = 1,
+            agent_answer = 1;
+    int64_t phase_wrong = -1, phase_a = -1, phase_a_after = -1, phase_b = -1, phase_agent = -1;
+    bool posed = false, a_ends_screen = false, b_shown = false, unbound = false;
+    if (dialog != NULL && asker != NULL && screen != NULL && agent != NULL) {
+        int64_t d = process_pid(dialog), k = process_pid(asker), sp = process_pid(screen);
+        uint64_t a = rootprompt_test_wait(d, desktop, k, &ja);
+        /* A screen started for another request takes nothing. */
+        posed = session_secure_test_pose(screen, a + 1000);
+        wrong_info = rootprompt_info(sp, NULL);
+        phase_wrong = rootprompt_test_phase();
+        /* Its own: bound (the copy to a NULL buffer then faults). */
+        session_secure_test_pose(screen, a);
+        a_info = rootprompt_info(sp, NULL);
+        phase_a = rootprompt_test_phase();
+        /* An answer for another number, or none, changes nothing. */
+        a_wrong_answer = rootprompt_answer(sp, NULL, a + 1);
+        a_no_number = rootprompt_answer(sp, NULL, 0);
+        phase_a_after = rootprompt_test_phase();
+        /* A ends; B begins. The screen that showed A never takes B, and
+         * the thread would end it. */
+        rootprompt_refuse(-ECANCELED, "the person refused (test)");
+        a_collect = rootprompt_test_collect(d, &ja);
+        uint64_t b = rootprompt_test_wait(d, desktop, k, &jb);
+        a_ends_screen = !rootprompt_showing(a) && rootprompt_showing(b);
+        b_info = rootprompt_info(sp, NULL);
+        b_answer = rootprompt_answer(sp, NULL, b);
+        phase_b = rootprompt_test_phase();
+
+        /* A screen started for B shows it; then the session is locked:
+         * refused, and the screen no longer answers it. */
+        session_secure_test_pose(screen, b);
+        b_shown = rootprompt_info(sp, NULL) == -EFAULT &&
+                  rootprompt_test_phase() == ROOTPROMPT_SHOWN;
+        session_test_login("ktuser", (struct cred){ 1000, 1000, 0 });
+        session_secure_start();         /* lock_now needs the thread (held) */
+        KCHECK_EQ(session_lock_for(&(struct cred){ 1000, 1000, 0 }), 0);
+        unbound = session_secure_root_request(sp) == 0;
+        locked_answer = rootprompt_answer(sp, NULL, b);
+        locked_collect = rootprompt_test_collect(d, &jb);
+        session_secure_test_pose(NULL, 0);
+        session_test_forget();
+
+        /* An agent's program posing as the screen: refused here too. */
+        uint64_t c = rootprompt_test_wait(d, desktop, k, &ja);
+        session_secure_test_pose(agent, c);
+        agent_info = rootprompt_info(process_pid(agent), NULL);
+        agent_answer = rootprompt_answer(process_pid(agent), NULL, c);
+        phase_agent = rootprompt_test_phase();
+        session_secure_test_pose(NULL, 0);
+    }
+    let_thread_go();
+    end_live(dialog);
+    end_live(asker);
+    end_live(screen);
+    as_agent(agent, 0);
+    end_live(agent);
+    KCHECK(dialog != NULL && asker != NULL && screen != NULL && agent != NULL);
+    KCHECK(posed);
+    KCHECK_EQ(wrong_info, -ENOENT);
+    KCHECK_EQ(phase_wrong, ROOTPROMPT_WAITING);
+    KCHECK_EQ(a_info, -EFAULT);
+    KCHECK_EQ(phase_a, ROOTPROMPT_SHOWN);
+    KCHECK_EQ(a_wrong_answer, -ENOENT);
+    KCHECK_EQ(a_no_number, -ENOENT);
+    KCHECK_EQ(phase_a_after, ROOTPROMPT_SHOWN);
+    KCHECK_EQ(a_collect, -ECANCELED);
+    KCHECK(a_ends_screen);
+    KCHECK_EQ(b_info, -ENOENT);
+    KCHECK_EQ(b_answer, -ENOENT);
+    KCHECK_EQ(phase_b, ROOTPROMPT_WAITING);
+    KCHECK(b_shown);
+    KCHECK(unbound);
+    KCHECK_EQ(locked_answer, -ENOENT);
+    KCHECK_EQ(locked_collect, -ECANCELED);
+    KCHECK_EQ(agent_info, -EPERM);
+    KCHECK_EQ(agent_answer, -EPERM);
+    KCHECK_EQ(phase_agent, ROOTPROMPT_WAITING);
+    KCHECK(!session_locked());
+}
+
+/* Ctrl+Alt+Del from the keyboard, through the kernel's own key path
+ * (input.c calls the secure screen's handler; no program receives it). */
+static void ctrl_alt_del(void)
+{
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    input_report_key(KEY_DELETE, true);
+    input_report_key(KEY_DELETE, false);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+}
+
+/* Root's password only after Ctrl+Alt+Del on the screen showing the
+ * request (owner, 31 December 2026: "Require Ctrl Alt Del"; K1400 review
+ * F1): a password before it is refused unchecked (-ENOTREADY: no wrong
+ * try counted); a press before the request was shown, or in the screen's
+ * first LOGIN_SECURE_ROOT_ARM_MS, doesn't count; the screen's own calls
+ * never open it; each new request needs a new press. Refusing (NULL)
+ * needs none. */
+KTEST(root_prompt_takes_a_password_only_after_ctrl_alt_del)
+{
+    struct process *dialog = live(), *asker = live(), *screen = live();
+    session_secure_start();             /* its handler takes the key (once) */
+    hold_thread();
+    struct request ra, rb;
+    memset(&ra, 0, sizeof ra);
+    strlcpy(ra.bytes, "request A", sizeof ra.bytes);
+    rb = ra;
+    rb.bytes[8] = 'B';
+    struct rootprompt_job ja = job_of(&ra), jb = job_of(&rb);
+    static const char wrong[] = "not root's password, ktest";
+    bool waiting_press = true, early_press = true, info_opens = true, armed_press = false,
+         second_fresh = true, posed = false;
+    int64_t before = 1, second_before = 1, cancel = 1, phase_before = -1, phase_cancel = -1;
+    uint64_t root_wait_before = account_wait_ms("root"), root_wait_after = 1;
+    if (dialog != NULL && asker != NULL && screen != NULL) {
+        int64_t d = process_pid(dialog), k = process_pid(asker), sp = process_pid(screen);
+        int64_t desktop = session_desktop_pid();
+        uint64_t a = rootprompt_test_wait(d, desktop, k, &ja);
+        /* Pressed before any screen shows it: nothing. */
+        ctrl_alt_del();
+        waiting_press = rootprompt_test_attended();
+        posed = session_secure_test_pose(screen, a);
+        (void)rootprompt_info(sp, NULL);        /* shown now (the copy faults) */
+        /* Pressed in its first moment (typed into the screen as it came
+         * up): nothing either. */
+        ctrl_alt_del();
+        early_press = rootprompt_test_attended();
+        /* A password now: refused, never checked or counted. */
+        before = rootprompt_answer(sp, wrong, a);
+        phase_before = rootprompt_test_phase();
+        root_wait_after = account_wait_ms("root");
+        /* Nothing the screen itself calls opens it. */
+        thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
+        (void)rootprompt_info(sp, NULL);
+        info_opens = rootprompt_test_attended();
+        /* Armed, then the key: open. */
+        ctrl_alt_del();
+        armed_press = rootprompt_test_attended();
+
+        /* A new request needs a new press. */
+        rootprompt_refuse(-ECANCELED, "the person refused (test)");
+        (void)rootprompt_test_collect(d, &ja);
+        uint64_t b = rootprompt_test_wait(d, desktop, k, &jb);
+        session_secure_test_pose(screen, b);
+        (void)rootprompt_info(sp, NULL);
+        thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
+        second_fresh = rootprompt_test_attended();
+        second_before = rootprompt_answer(sp, wrong, b);
+        /* Refusing needs no press. */
+        cancel = rootprompt_answer(sp, NULL, b);
+        phase_cancel = rootprompt_test_phase();
+        session_secure_test_pose(NULL, 0);
+    }
+    let_thread_go();
+    end_live(dialog);
+    end_live(asker);
+    end_live(screen);
+    KCHECK(dialog != NULL && asker != NULL && screen != NULL);
+    KCHECK(posed);
+    KCHECK(!waiting_press);
+    KCHECK(!early_press);
+    KCHECK_EQ(before, -ENOTREADY);
+    KCHECK_EQ(phase_before, ROOTPROMPT_SHOWN);
+    KCHECK_EQ(root_wait_after, root_wait_before);  /* no wrong try counted */
+    KCHECK(!info_opens);
+    KCHECK(armed_press);
+    KCHECK(!second_fresh);
+    KCHECK_EQ(second_before, -ENOTREADY);
+    KCHECK_EQ(cancel, 0);
+    KCHECK_EQ(phase_cancel, ROOTPROMPT_REFUSED);
+}
+
+/* A new account's password on the secure screen (owner, 31 December
+ * 2026, K1401): the rules (the same twice, at least
+ * LOGIN_NEW_PASSWORD_MIN, ended inside its field); a request that creates
+ * an account must bring it with root's and any other must not; a grant
+ * hands it to the job's starter once, and nothing of it stays after. */
+KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
+{
+    static struct login_root_new_password n;
+    memset(&n, 0, sizeof n);
+    strlcpy(n.password, "sunny day", sizeof n.password);
+    strlcpy(n.again, "sunny day", sizeof n.again);
+    KCHECK_EQ(rootprompt_new_password_ok(&n), 0);
+    strlcpy(n.again, "sunny dax", sizeof n.again);
+    KCHECK_EQ(rootprompt_new_password_ok(&n), -EINVAL);    /* not the same */
+    strlcpy(n.password, "abc", sizeof n.password);
+    strlcpy(n.again, "abc", sizeof n.again);
+    KCHECK_EQ(rootprompt_new_password_ok(&n), -ERANGE);    /* too short */
+    memset(n.password, 'a', sizeof n.password);            /* not ended */
+    memcpy(n.again, n.password, sizeof n.again);
+    KCHECK_EQ(rootprompt_new_password_ok(&n), -EINVAL);
+
+    struct process *dialog = live(), *asker = live(), *screen = live();
+    session_secure_start();
+    hold_thread();
+    struct request req;
+    memset(&req, 0, sizeof req);
+    strlcpy(req.bytes, "create sam", sizeof req.bytes);
+    char got[LOGIN_ROOT_NEW_PASSWORD_MAX + 1];
+    memset(got, 'x', sizeof got);
+    struct rootprompt_job job = { &req, sizeof req, "Create the account \"sam\"", "Create", true,
+                                  got, sizeof got };
+    int64_t without = 1, with_on_other = 1, collected = 1, after = 1, mismatch = 1;
+    uint64_t root_wait_before = account_wait_ms("root"), root_wait_after = 1;
+    bool handed = false, gone = false;
+    if (dialog != NULL && asker != NULL && screen != NULL) {
+        int64_t d = process_pid(dialog), k = process_pid(asker), sp = process_pid(screen);
+        int64_t desktop = session_desktop_pid();
+        uint64_t a = rootprompt_test_wait(d, desktop, k, &job);
+        session_secure_test_pose(screen, a);
+        (void)rootprompt_info(sp, NULL);
+        thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
+        ctrl_alt_del();
+        /* Root's password without the new account's: refused unchecked. */
+        without = rootprompt_test_answer_new(sp, NULL, "not root's password, ktest", a);
+        /* Not the same twice: refused there, before root's is checked -
+         * root's wait is not raised. */
+        static struct login_root_new_password slip;
+        memset(&slip, 0, sizeof slip);
+        strlcpy(slip.password, "sunny day", sizeof slip.password);
+        strlcpy(slip.again, "sunny dax", sizeof slip.again);
+        mismatch = rootprompt_test_answer_new(sp, &slip, "not root's password, ktest", a);
+        root_wait_after = account_wait_ms("root");
+        /* As if the screen's answer was right: kept, then handed over once
+         * with the grant, and wiped. */
+        KCHECK_EQ(rootprompt_test_verdict_new(0, "sunny day"), 0);
+        collected = rootprompt_test_collect(d, &job);
+        handed = strcmp(got, "sunny day") == 0;
+        memset(got, 'x', sizeof got);
+        after = rootprompt_test_collect(d, &job);
+        gone = got[0] == 'x';                     /* nothing given a second time */
+
+        /* Another request: a new account's password is no part of it. */
+        struct rootprompt_job plain = job_of(&req);
+        uint64_t b = rootprompt_test_wait(d, desktop, k, &plain);
+        session_secure_test_pose(screen, b);
+        (void)rootprompt_info(sp, NULL);
+        thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
+        ctrl_alt_del();
+        with_on_other = rootprompt_test_answer_new(sp, &n, "not root's password, ktest", b);
+        session_secure_test_pose(NULL, 0);
+        rootprompt_test_reset();
+    }
+    let_thread_go();
+    end_live(dialog);
+    end_live(asker);
+    end_live(screen);
+    KCHECK(dialog != NULL && asker != NULL && screen != NULL);
+    KCHECK_EQ(without, -EINVAL);
+    KCHECK_EQ(mismatch, -EINVAL);
+    KCHECK_EQ(root_wait_after, root_wait_before);
+    KCHECK_EQ(collected, 0);
+    KCHECK(handed);
+    KCHECK_EQ(after, -ENOENT);
+    KCHECK(gone);
+    KCHECK_EQ(with_on_other, -EINVAL);
 }

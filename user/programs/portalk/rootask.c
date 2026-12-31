@@ -1,29 +1,17 @@
 /*
  * rootask.c - the system's root dialog (TK5c; rootask.h says what and
- * why). Root's password is not typed here: the dialog hands the request
- * to the kernel's secure screen and follows its answer (K1400).
+ * why). No password is typed here - root's (K1400) nor a new account's
+ * (K1401): the dialog hands the request to the kernel's secure screen and
+ * follows its answer.
  */
 #include "rootask.h"
 #include "gfx/font.h"
-
-static void wipe(char *p, size_t n)
-{
-    volatile char *v = p;               /* not optimised away */
-    for (size_t i = 0; i < n; i++)
-        v[i] = 0;
-}
 
 /* The line under the job: what went wrong or what happened. */
 static void say(struct rootask *r, enum kui_color_token color, const char *text)
 {
     r->info_color = color;
     strlcpy(r->info, text, sizeof r->info);
-}
-
-void rootask_wipe(struct rootask *r)
-{
-    wipe(r->fresh, sizeof r->fresh);
-    wipe(r->again, sizeof r->again);
 }
 
 bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const char *who,
@@ -282,30 +270,6 @@ void rootask_last_line(const struct rootask *r, char *out, size_t size)
     out[k] = '\0';
 }
 
-static kui_id id_of(const char *const *path, size_t count)
-{
-    kui_id id = kui_child_id(0, kui_key("kui-root"));
-    for (size_t i = 0; i < count; i++)
-        id = kui_child_id(id, kui_key(path[i]));
-    return id;
-}
-
-int rootask_focus(kui_ui *ui, const struct rootask *r)
-{
-    static const char *const fresh[] = { "rootask", "body", "fresh" };
-    if (r->action != WM_ROOT_CREATE_ACCOUNT)
-        return -ENOENT;                 /* no field: root's password is not typed here */
-    return kui_act(ui, id_of(fresh, 3), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
-}
-
-static void take_text(char *field, size_t size, const struct kui_msg *m)
-{
-    wipe(field, size);
-    size_t n = m->text_len < size - 1 ? m->text_len : size - 1;
-    memcpy(field, m->text, n);
-    field[n] = '\0';
-}
-
 static void stop_poll(kui_app *app, struct rootask *r)
 {
     if (r->poll_timer > 0)
@@ -340,8 +304,6 @@ static void answered(kui_app *app, struct rootask *r, int err)
     stop_poll(app, r);
     switch (err) {
     case 0:
-        wipe(r->fresh, sizeof r->fresh);    /* written to the job already */
-        wipe(r->again, sizeof r->again);
         if (r->action == WM_ROOT_RUN_PROGRAM) {
             /* Detached (K539): started is all there is to know here. */
             char text[sizeof r->info];
@@ -373,7 +335,6 @@ static void answered(kui_app *app, struct rootask *r, int err)
         /* Cancel or Esc on the secure screen (or it ended, the session
          * locked): the person said no - as Cancel here. */
         r->status = -ECANCELED;
-        rootask_wipe(r);
         if (app != NULL)
             kui_quit(app, 0);
         r->phase = ROOTASK_DONE;
@@ -399,6 +360,14 @@ static void answered(kui_app *app, struct rootask *r, int err)
         r->status = -ECANCELED;
         say(r, KUI_C_DANGER, err == -ESRCH ? "The program that asked has ended. Nothing was done."
                                            : "The desktop that asked has ended. Nothing was done.");
+        return;
+    case -E2BIG:
+        /* The kernel shows a job only whole on the secure screen (K1400
+         * review F8); this one is too long for it. */
+        r->phase = ROOTASK_DONE;
+        r->status = -E2BIG;
+        say(r, KUI_C_DANGER, "This job is too long to show whole on the secure screen. "
+            "Nothing was done.");
         return;
     default:
         break;
@@ -438,21 +407,6 @@ static void try_it(kui_app *app, struct rootask *r)
 {
     if (r->phase != ROOTASK_ASKING || !r->armed)
         return;
-    if (r->action == WM_ROOT_CREATE_ACCOUNT) {
-        if (strlen(r->fresh) < LOGIN_NEW_PASSWORD_MIN) {
-            say(r, KUI_C_DANGER, "Give the new account a password of at least 4 characters.");
-            return;
-        }
-        if (strlen(r->fresh) > ROOTASK_FRESH_MAX) {
-            say(r, KUI_C_DANGER, "The new password is too long: at most 71 characters.");
-            return;
-        }
-        if (strcmp(r->fresh, r->again) != 0) {
-            say(r, KUI_C_DANGER, "The two new passwords are not the same.");
-            wipe(r->again, sizeof r->again);
-            return;
-        }
-    }
     if (r->action == WM_ROOT_INSTALL_APP && (r->app_name[0] == '\0' || r->sha256[0] == '\0')) {
         say(r, KUI_C_DANGER, "The package wasn't read, so it can't be installed from here.");
         return;                         /* never an install of unseen bytes */
@@ -560,36 +514,19 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
         r->arm_timer = 0;
         if (!r->armed && r->phase == ROOTASK_ASKING) {
             r->armed = true;
-            rootask_wipe(r);
-            if (r->action == WM_ROOT_CREATE_ACCOUNT) {
-                (void)kui_timer_start(app, ROOT_MSG_FOCUS, 1, false);
-            } else if (!r->auto_started) {
-                /* Nothing to type here: on to the secure screen at once
-                 * (K1400). Once - after an answer the person presses OK. */
+            if (!r->auto_started) {
+                /* Nothing to type here, not even a new account's password
+                 * (K1401): on to the secure screen at once (K1400). Once -
+                 * after an answer the person presses OK. */
                 r->auto_started = true;
                 try_it(app, r);
             }
         }
         return;
     }
-    if (m->msg == ROOT_MSG_FOCUS) {
-        if (rootask_focus(kui_app_ui(app), r) == -ENOENT && ++r->focus_tries < 50)
-            (void)kui_timer_start(app, ROOT_MSG_FOCUS, 20, false);
-        return;
-    }
     if (m->source != KUI_SOURCE_PERSON)
         return;
     switch (m->msg) {
-    case ROOT_MSG_FRESH:
-        if (r->phase == ROOTASK_ASKING)
-            take_text(r->fresh, sizeof r->fresh, m);
-        break;
-    case ROOT_MSG_AGAIN:
-        if (r->phase == ROOTASK_ASKING) {
-            take_text(r->again, sizeof r->again, m);
-            if (m->value == KUI_EDIT_SUBMIT)
-                try_it(app, r);
-        }
         break;
     case ROOT_MSG_OK:
         try_it(app, r);
@@ -599,7 +536,6 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
          * stays until it has ended, so the person learns how. */
         if (r->phase == ROOTASK_ASKING) {
             r->status = -ECANCELED;
-            rootask_wipe(r);
             kui_quit(app, 0);
         } else if (r->phase == ROOTASK_DONE) {
             kui_quit(app, 0);
@@ -612,7 +548,6 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
             break;
         if (r->phase == ROOTASK_ASKING) {
             r->status = -ECANCELED;
-            rootask_wipe(r);
             kui_quit(app, 0);
         } else if (r->phase == ROOTASK_DONE) {
             kui_quit(app, 0);
@@ -637,7 +572,7 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
     bool typing = asking && r->armed;   /* the fields and OK: not before armed */
     char who[sizeof r->who + 48];
     snprintf(who, sizeof who, "%s asks to do this as root:", r->who);
-    const char *ok = r->action == WM_ROOT_CREATE_ACCOUNT ? "Continue" : r->ok_label;
+    const char *ok = r->ok_label;
     kui_column(ui, KUI_KEY("rootask"), .width = KUI_FIXED(w), .height = KUI_FIXED(h)) {
         kui_column(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW, .gap = 10,
                    .pad = { .left = 24, .right = 24, .top = 18, .bottom = 12 }) {
@@ -669,21 +604,8 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
                              .height = KUI_FIXED(rootask_what_height(r)), .flags = KUI_WRAP,
                              .name = r->what);
                 }
-            if (r->action == WM_ROOT_CREATE_ACCOUNT) {
-                kui_text(ui, "The new account's password", KUI_KEY("fresh-label"),
-                         .width = KUI_GROW, .height = KUI_FIXED(18),
-                         .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
-                kui_password(ui, r->fresh, KUI_KEY("fresh"), .msg = ROOT_MSG_FRESH,
-                             .max_length = ROOTASK_FRESH_MAX, .width = KUI_GROW,
-                             .height = KUI_FIXED(32), .name = "The new account's password",
-                             .flags = typing ? 0 : KUI_DISABLED);
-                kui_password(ui, r->again, KUI_KEY("again"), .msg = ROOT_MSG_AGAIN,
-                             .max_length = ROOTASK_FRESH_MAX, .width = KUI_GROW,
-                             .height = KUI_FIXED(32), .name = "The same again",
-                             .placeholder = "The same again",
-                             .flags = typing ? 0 : KUI_DISABLED);
-            }
-            /* K1400: where root's password is typed - never here. */
+            /* K1400, K1401: where root's password - and a new account's -
+             * is typed: never here. */
             kui_text(ui, ROOTASK_SECURE_NOTE, KUI_KEY("secure-note"), .width = KUI_GROW,
                      .height = KUI_FIXED(36), .flags = KUI_WRAP,
                      .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_2),

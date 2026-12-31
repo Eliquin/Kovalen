@@ -224,8 +224,8 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     EXPECT(login_root_run(NULL, &run), -EACCES);
     /* K1400: nor answer a root request on the secure screen, or read it:
      * only the person's keys on the kernel's own secure screen do. */
-    EXPECT(login_secure_root_answer("toor"), -EACCES);
-    EXPECT(login_secure_root_answer(NULL), -EACCES);
+    EXPECT(login_secure_root_answer("toor", 1), -EACCES);
+    EXPECT(login_secure_root_answer(NULL, 1), -EACCES);
     static struct login_secure_root shown_root;
     EXPECT(login_secure_root_info(&shown_root), -EACCES);
     /* K539: nor version 2's "run this program as root", however good the
