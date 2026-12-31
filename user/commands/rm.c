@@ -8,7 +8,11 @@
  *
  * A link is deleted itself, never what it points to: rm -r never reaches
  * outside the tree, and refuses a tree with another volume mounted inside
- * it (audit 13: unmount that first). A part that can't go is said with its reason, and
+ * it (audit 13: unmount that first) or holding the folder a bind mount
+ * shows (/vault/alice for /home/alice), judged by the REAL path (links on
+ * the way resolved); the walk never enters a mount even if one comes
+ * after that check (fileops' tree_remove; review r3, findings 4-6). A
+ * part that can't go is said with its reason, and
  * the rest still goes; the summary says how much went. --preview counts
  * what would go and deletes nothing.
  */
@@ -30,47 +34,28 @@ static struct command c = {
 
 static bool recursive, force;
 
-/* Delete the tree at `path` (lstat'ed as `info`). Counts what went;
- * every failure is said. 0, or the first error. */
-static int remove_tree(const char *path, int depth, uint64_t *removed)
+/* tree_remove's failures, said with their reason. */
+static void walk_failed(void *arg, const char *verb, const char *path, int err)
 {
-    if (depth > MAX_DEPTH) {
-        command_error(&c, -ENAMETOOLONG, "%s is nested more than %d folders deep; "
-                      "it was left", path, MAX_DEPTH);
-        return -ENAMETOOLONG;
-    }
-    struct listing l;
-    int err = listing_load(&l, path);
-    if (err < 0) {
-        command_fail(&c, "read the folder", path, err);
-        return err;
-    }
-    int result = 0;
-    for (size_t i = 0; i < l.count; i++) {
-        char child[FILE_PATH_MAX];
-        struct file_info info;
-        err = path_join(path, item_name(&l, &l.items[i]), child);
-        if (err == 0)
-            err = file_lstat(child, &info);
-        if (err < 0)
-            command_fail(&c, "delete", child, err);
-        else if (info.type == FILE_TYPE_DIR)
-            err = remove_tree(child, depth + 1, removed);
-        else if ((err = file_delete(child)) < 0)
-            command_fail(&c, "delete", child, err);
-        else
-            (*removed)++;
-        if (err < 0 && result == 0)
-            result = err;
-    }
-    listing_free(&l);
-    if (result < 0)
-        return result;                  /* not empty: said already */
-    err = dir_delete(path);
-    if (err < 0)
-        command_fail(&c, "delete", path, err);
+    (void)arg;
+    if (err == -EXDEV)
+        command_error(&c, err, "%s is another volume mounted there: it was left (unmount "
+                      "it first)", path);
+    else if (err == -ENAMETOOLONG)
+        command_error(&c, err, "%s is nested more than %d folders deep; it was left", path,
+                      MAX_DEPTH);
     else
-        (*removed)++;
+        command_fail(&c, verb, path, err);
+}
+
+/* Delete the folder at the real path `path` and everything in it
+ * (fileops' tree_remove: never through a link, never into another
+ * mount). Counts what went; every failure is said. 0, or the first error. */
+static int remove_tree(const char *path, uint64_t *removed)
+{
+    struct tree_remove t = { .failure = walk_failed, .max_depth = MAX_DEPTH };
+    int err = tree_remove(path, &t);
+    *removed = t.files + t.folders;
     return err;
 }
 
@@ -92,6 +77,13 @@ static void remove_path(const char *typed)
     int err = file_lstat(path, &info);          /* a link goes, not what it names */
     if (err == -ENOENT && force)
         return;
+    if (err < 0) {
+        command_fail(&c, "delete", path, err);
+        return;
+    }
+    /* The real path (review r3, finding 4): links on the way resolved, the
+     * last part not followed - what is checked below is what goes. */
+    err = path_real(path, path);
     if (err < 0) {
         command_fail(&c, "delete", path, err);
         return;
@@ -150,7 +142,7 @@ static void remove_path(const char *typed)
         return;
     }
     uint64_t removed = 0;
-    err = remove_tree(path, 0, &removed);
+    err = remove_tree(path, &removed);
     if (c.json)
         said(path, err == 0 ? "deleted" : removed > 0 ? "partly deleted" : "not deleted",
              removed);

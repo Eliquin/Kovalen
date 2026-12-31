@@ -875,3 +875,58 @@ KTEST(security_service_that_hangs_or_crashes_is_stopped_and_replaced)
     KCHECK(none_at_end);
     KCHECK_EQ(security_service_failed(), failed_before);
 }
+
+/* Review r3, finding 1: a secret on a command line run as root (`wifi
+ * connect NAME PASSWORD`) went word by word into the log - the ring, the
+ * kernel log, the serial port, security.log. It is logged as
+ * SECURITY_SECRET_TEXT, and the line's hash is taken over that text. */
+KTEST(security_log_command_leaves_secret_arguments_out)
+{
+    uint64_t before = security_events_last();
+    const char *wifi[] = { "connect", "ktnet", "ktwifipw1", "--once" };
+    security_log_command(SECURITY_EVENT_ADMIN, 0, 0, "kt", "kt header", "kt", NULL,
+                         "/bin/wifi", wifi, 4);
+    KCHECK(!logged(SECURITY_EVENT_ADMIN, before, "ktwifipw1"));
+    KCHECK(logged(SECURITY_EVENT_ADMIN, before, "kt argument 3: " SECURITY_SECRET_TEXT));
+    KCHECK(logged(SECURITY_EVENT_ADMIN, before, "kt argument 2: ktnet"));
+    KCHECK(logged(SECURITY_EVENT_ADMIN, before, "kt argument 4: --once"));
+
+    /* The rule, form by form. */
+    const char *once_first[] = { "connect", "--once", "ktnet", "pw" };
+    KCHECK(!security_argument_is_secret("wifi", once_first, 4, 2));
+    KCHECK(security_argument_is_secret("wifi", once_first, 4, 3));
+    const char *scan[] = { "scan", "x", "y" };
+    KCHECK(!security_argument_is_secret("wifi", scan, 3, 2));
+    const char *create[] = { "create", "ktname", "my", "pass" };
+    KCHECK(!security_argument_is_secret("users", create, 4, 1));
+    KCHECK(security_argument_is_secret("users", create, 4, 2));
+    KCHECK(security_argument_is_secret("/bin/users", create, 4, 3));
+    const char *passwd_root[] = { "root" }, *passwd_typo[] = { "ktnotanaccount" };
+    KCHECK(!security_argument_is_secret("passwd", passwd_root, 1, 0));
+    KCHECK(security_argument_is_secret("passwd", passwd_typo, 1, 0));
+    KCHECK(security_argument_is_secret("su", passwd_typo, 1, 0));
+    const char *run[] = { "/bin/wifi", "connect", "ktnet", "pw" };
+    KCHECK(!security_argument_is_secret("run", run, 4, 0));
+    KCHECK(!security_argument_is_secret("run", run, 4, 2));
+    KCHECK(security_argument_is_secret("run", run, 4, 3));
+    const char *echo[] = { "connect", "ktnet", "pw" };
+    KCHECK(!security_argument_is_secret("echo", echo, 3, 2));
+
+    /* The hash doesn't depend on the secret (no guessing against it). */
+    const char *a[] = { "connect", "ktnet", "first" }, *b[] = { "connect", "ktnet", "second" };
+    uint8_t da[32], db[32];
+    size_t na, nb;
+    security_command_hash("wifi", a, 3, da, &na);
+    security_command_hash("wifi", b, 3, db, &nb);
+    KCHECK(memcmp(da, db, sizeof da) == 0 && na == nb);
+}
+
+/* Review r3, finding 11: C1 controls (UTF-8 C2 80-9F, raw 0x80-0x9F)
+ * went into the log as they were. */
+KTEST(security_events_clean_c1_controls)
+{
+    uint64_t before = security_events_last();
+    security_event(SECURITY_EVENT_ADMIN, 0, 0, "kt\xc2\x9bsub", "ktc1 \xc2\x9b" "2J \x9b" "x");
+    KCHECK(logged(SECURITY_EVENT_ADMIN, before, "ktc1 ??2J ?x"));
+    KCHECK(logged(SECURITY_EVENT_ADMIN, before, "kt??sub"));
+}

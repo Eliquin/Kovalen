@@ -113,7 +113,7 @@ void shell_read_command(char *line, size_t capacity)
     read_line(line, capacity, true);
 }
 
-void shell_read_secret(char *line, size_t capacity)
+enum shell_secret shell_read_secret(char *line, size_t capacity)
 {
     size_t length = 0;
     bool too_long = false;
@@ -132,7 +132,7 @@ void shell_read_secret(char *line, size_t capacity)
         if (c == 0x03) {                /* Ctrl+C: nothing is taken (audit 13) */
             secure_zero(line, capacity);
             kprintf("^C\n");
-            return;
+            return SHELL_SECRET_CANCELLED;
         }
         if (c == '\b' || c == 0x7F) {
             if (length > 0)
@@ -155,7 +155,9 @@ void shell_read_secret(char *line, size_t capacity)
         secure_zero(line, capacity);
         kprintf("That is longer than %lu characters; nothing was taken.\n",
                 (unsigned long)(capacity - 1));
+        return SHELL_SECRET_TOO_LONG;
     }
+    return SHELL_SECRET_TYPED;
 }
 
 uint64_t shell_break_mark(void)
@@ -492,18 +494,20 @@ int shell_write_file(const char *command, const char *typed, const char *text, s
         return err;
     }
     /* A whole file is saved safely (audit 13 maturity F20: truncated in
-     * place, a full disk or a power cut lost the old one): path + ".new",
-     * synced, then replaced in one step (vfs_save_atomic), keeping the old
-     * file's mode and owner. Appends, links and devices are written in
-     * place as before: an append never loses what was there, a link is
-     * written through to its target, and a device has no "whole file". */
+     * place, a full disk or a power cut lost the old one): a new private
+     * file under a fresh name beside it, synced, the old file's mode and
+     * owner set, then replaced in one step (vfs_save_whole; review r3
+     * finding 9: never a fixed PATH.new, which truncated whatever file of
+     * that name was there and followed a link planted there). A mode or
+     * owner that can't be kept fails the write, the old file untouched
+     * (FAT and exFAT keep none: the place decides). Appends, links and
+     * devices are written in place as before: an append never loses what
+     * was there, a link is written through to its target, and a device
+     * has no "whole file". */
     struct file_info old;
     int found = vfs_lstat(path, &old);
     if (!append && (found == -ENOENT || (found == 0 && old.type == FILE_TYPE_FILE))) {
-        err = vfs_save_atomic(path, text, length, found == 0 ? old.mode & FILE_MODE_BITS : 0);
-        if (err == 0 && found == 0 && old.uid != cred_current().uid)
-            (void)vfs_chown(path, old.uid, old.gid);    /* root writing for another;
-                                                         * -ENOSYS: FAT keeps none */
+        err = vfs_save_whole(path, text, length, found == 0 ? &old : NULL);
         if (err < 0) {
             shell_fail(command, "write", path, err);
             return err;

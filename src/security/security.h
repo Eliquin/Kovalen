@@ -297,12 +297,21 @@ uint64_t security_events_last(void);
 #define SECURITY_LOG_PART           40
 #define SECURITY_LOG_COMMAND_PARTS  10
 /* The SHA-256 of a command line as logged: the program and each argument,
- * each with its '\0', in order; *bytes their total length. */
+ * each with its '\0', in order, a secret argument as SECURITY_SECRET_TEXT
+ * (security_argument_is_secret); *bytes their total length. */
 void security_command_hash(const char *program, const char *const *args, size_t count,
                            uint8_t out[32], size_t *bytes);
 void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
                           const char *header, const char *tag, const char *rule,
                           const char *program, const char *const *args, size_t count);
+/* Is args[index] of `program args...` a secret that the log must not
+ * hold (review r3, finding 1)? `wifi connect NAME PASSWORD`'s password;
+ * every word after `users create NAME`; any argument of passwd or su
+ * but an account's name; `run` and `sudo` judged by the line they run.
+ * security_log_command writes SECURITY_SECRET_TEXT in its place. */
+bool security_argument_is_secret(const char *program, const char *const *args, size_t count,
+                                 size_t index);
+#define SECURITY_SECRET_TEXT "(a secret: not logged)"
 /* For the service: the not yet written events as log lines, at most
  * `size` bytes into `out`; *last_out = the seq of the last one in it.
  * Returns the bytes (0: nothing new). */

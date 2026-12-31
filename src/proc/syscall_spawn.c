@@ -104,7 +104,9 @@ static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
         if (result == 0 && log != NULL) {
             /* The path it was started from and the kernel's copies of
              * its arguments: what runs, whatever the caller's memory
-             * says by now (the log cleans control characters). */
+             * says by now (the log cleans control characters, and leaves
+             * a secret argument out - `wifi connect NAME PASSWORD`'s:
+             * security_argument_is_secret, review r3 finding 1). */
             char header[96];
             ksnprintf(header, sizeof header, "started as %.31s (process %ld), %u argument(s)",
                       log->subject, (long)child->pid, argc > 1 ? (unsigned)(argc - 1) : 0u);

@@ -317,6 +317,93 @@ KTEST(shell_rm_refuses_root_and_a_tree_holding_a_mounted_volume)
     clean();
 }
 
+/* Review r3, findings 4-6: rm -r judged the TYPED path against the mounts
+ * (a link on the way led into a mounted stick and emptied it), never the
+ * folder a bind mount shows, and its walk followed the path text into a
+ * volume mounted after the check. */
+static bool mount_in_hook_done;
+
+static void mount_during_walk(void *arg)
+{
+    (void)arg;
+    if (mount_in_hook_done)
+        return;
+    mount_in_hook_done = true;
+    char where[FILE_PATH_MAX];
+    storage_mount_named_at("ktfb4", DIR "/tree/stick", where);
+}
+
+KTEST(shell_rm_judges_the_real_path_and_never_crosses_a_mount)
+{
+    clean();
+    struct cred saved = cred_set_current(CRED_ROOT);
+    struct block_device *dev = fat_ramdisk("ktfb4");
+    KCHECK(dev != NULL);
+    if (dev == NULL) {
+        cred_set_current(saved);
+        return;
+    }
+    vfs_mkdir(DIR);
+    vfs_mkdir(DIR "/tree");
+    vfs_mkdir(DIR "/tree/stick");
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount_named_at("ktfb4", DIR "/tree/stick", where), 0);
+    KCHECK_EQ(put(DIR "/tree/stick/keep.txt", "keep"), 0);
+
+    /* (4) Through a link: DIR/l -> DIR/tree, so DIR/l/stick IS the stick. */
+    KCHECK_EQ(vfs_symlink(DIR "/tree", DIR "/l"), 0);
+    KCHECK(says_part(cmd_rm, "-r " DIR "/l/stick", "holds a mounted volume (" DIR
+                     "/tree/stick)"));
+    KCHECK(exists(DIR "/tree/stick/keep.txt"));
+    const char *bin_rm[] = { "rm", "-r", DIR "/l/stick" };
+    KCHECK_EQ(run_program(bin_rm, 3), 1);
+    KCHECK(exists(DIR "/tree/stick/keep.txt"));
+    KCHECK_EQ(vfs_unlink(DIR "/l"), 0);
+
+    /* (6) Mounted after the check, while rm walks the tree: left alone. */
+    KCHECK_EQ(storage_unmount(DIR "/tree/stick"), 0);
+    KCHECK_EQ(put(DIR "/tree/a.txt", "a"), 0);
+    mount_in_hook_done = false;
+    vfs_beneath_set_test_hook(mount_during_walk, NULL);
+    const char *text = said(cmd_rm, "-r " DIR "/tree");
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK(mount_in_hook_done);
+    KCHECK(strstr(text, "another volume") != NULL);
+    KCHECK(exists(DIR "/tree/stick/keep.txt"));
+    /* ... and /bin/rm (fileops' tree_remove, SYS_FILE_BENEATH) alike. */
+    KCHECK_EQ(storage_unmount(DIR "/tree/stick"), 0);
+    KCHECK_EQ(put(DIR "/tree/a.txt", "a"), 0);
+    mount_in_hook_done = false;
+    vfs_beneath_set_test_hook(mount_during_walk, NULL);
+    const char *bin_rm_tree[] = { "rm", "-r", DIR "/tree" };
+    KCHECK_EQ(run_program(bin_rm_tree, 3), 1);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK(mount_in_hook_done);
+    KCHECK(exists(DIR "/tree/stick/keep.txt"));
+    storage_unmount(DIR "/tree/stick");
+    vfs_unlink(DIR "/tree/a.txt");
+
+    /* (5) The folder a bind mount shows: refused like the bind itself. */
+    vfs_mkdir(DIR "/src");
+    vfs_mkdir(DIR "/shown");
+    KCHECK_EQ(put(DIR "/src/t.txt", "t"), 0);
+    KCHECK_EQ(vfs_bind(DIR "/shown", DIR "/src"), 0);
+    KCHECK(says_part(cmd_rm, "-r " DIR "/src", "holds a mounted volume (" DIR "/src"));
+    KCHECK(says_part(cmd_rm, "-r " DIR "/shown", "holds a mounted volume"));
+    const char *bin_rm_src[] = { "rm", "-r", DIR "/src" };
+    KCHECK_EQ(run_program(bin_rm_src, 3), 1);
+    KCHECK(exists(DIR "/src/t.txt"));
+    KCHECK_EQ(vfs_unmount(DIR "/shown"), 0);
+    vfs_unlink(DIR "/src/t.txt");
+    vfs_rmdir(DIR "/src");
+    vfs_rmdir(DIR "/shown");
+
+    vfs_rmdir(DIR "/tree/stick");
+    drop_ramdisk(dev, NULL);
+    cred_set_current(saved);
+    clean();
+}
+
 /* cp writes a new file and puts it in place (docs/SAFE_SAVING.md): a copy
  * that fails half way - here for want of room - leaves the destination
  * as it was, not emptied and half written over; mv across volumes keeps
@@ -399,6 +486,119 @@ KTEST(shell_cp_and_echo_replace_a_destination_whole_or_not_at_all)
     vfs_unlink(DIR "/q.txt");
     drop_ramdisk(dev, "/ktfbcp");
     vfs_rmdir("/ktfbcp");
+    clean();
+}
+
+/* Is there a leftover temporary (".copying-" or ".saving-") in `dir`? */
+static bool temporary_left(const char *dir)
+{
+    struct vfs_file *d;
+    struct file_entry e;
+    bool left = false;
+    if (vfs_open(dir, FILE_READ | FILE_DIRECTORY, &d) == 0) {
+        while (vfs_readdir(d, &e) == 1)
+            left |= strncmp(e.name, ".copying-", 9) == 0 || strncmp(e.name, ".saving-", 8) == 0;
+        vfs_close(d);
+    }
+    return left;
+}
+
+/* Review r3, findings 7 and 8: cp's temporary was made with the default
+ * mode (readable by others while a secret went in), a mode it couldn't
+ * set was ignored, and the owner was lost when root copied over another
+ * account's file; a link as the destination is written through. */
+KTEST(shell_cp_temporary_is_private_and_the_owner_and_mode_stay)
+{
+    clean();
+    struct cred saved = cred_set_current(CRED_ROOT);
+    vfs_mkdir(DIR);
+
+    /* The temporary is private from its create on. */
+    char temp[FILE_PATH_MAX];
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_temp_beside(DIR "/x.txt", "copying", temp, &f), 0);
+    struct file_info info;
+    KCHECK(vfs_stat(temp, &info) == 0 && (info.mode & FILE_MODE_BITS) == 0600);
+    vfs_close(f);
+    vfs_unlink(temp);
+
+    /* Root copying over alice's 0640 file: hers, 0640, the new bytes. */
+    KCHECK_EQ(put(DIR "/src.txt", "new"), 0);
+    KCHECK_EQ(put(DIR "/hers.txt", "old"), 0);
+    KCHECK_EQ(vfs_chown(DIR "/hers.txt", UID_USER, GID_USERS), 0);
+    KCHECK_EQ(vfs_chmod(DIR "/hers.txt", 0640), 0);
+    KCHECK(says_part(cmd_cp, DIR "/src.txt " DIR "/hers.txt", "Copied "));
+    KCHECK(vfs_stat(DIR "/hers.txt", &info) == 0 && info.uid == UID_USER &&
+           info.gid == GID_USERS && (info.mode & FILE_MODE_BITS) == 0640);
+    KCHECK(holds(DIR "/hers.txt", "new"));
+
+    /* An owner that can't be kept (alice copying over root's 0666 file
+     * in a folder anyone writes): refused, root's file as it was. */
+    KCHECK_EQ(vfs_chmod(DIR, 0777), 0);
+    KCHECK_EQ(put(DIR "/roots.txt", "old"), 0);
+    KCHECK_EQ(vfs_chmod(DIR "/roots.txt", 0666), 0);
+    KCHECK_EQ(vfs_chmod(DIR "/src.txt", 0644), 0);
+    cred_set_current((struct cred){ UID_USER, GID_USERS, 0 });
+    const char *text = said(cmd_cp, DIR "/src.txt " DIR "/roots.txt");
+    cred_set_current(CRED_ROOT);
+    KCHECK(strstr(text, "Copied ") == NULL);
+    KCHECK(vfs_stat(DIR "/roots.txt", &info) == 0 && info.uid == 0);
+    KCHECK(holds(DIR "/roots.txt", "old"));
+    KCHECK(!temporary_left(DIR));
+
+    /* A link as the destination: the file it names gets the copy; a link
+     * to nothing is refused, nothing made at its target. */
+    KCHECK_EQ(put(DIR "/target.txt", "t"), 0);
+    KCHECK_EQ(vfs_symlink(DIR "/target.txt", DIR "/lnk"), 0);
+    KCHECK(says_part(cmd_cp, DIR "/src.txt " DIR "/lnk", "Copied "));
+    KCHECK(holds(DIR "/target.txt", "new"));
+    KCHECK(vfs_lstat(DIR "/lnk", &info) == 0 && info.type == FILE_TYPE_LINK);
+    KCHECK_EQ(vfs_symlink(DIR "/none.txt", DIR "/dangling"), 0);
+    said(cmd_cp, DIR "/src.txt " DIR "/dangling");
+    KCHECK(!exists(DIR "/none.txt"));
+    KCHECK(vfs_lstat(DIR "/dangling", &info) == 0 && info.type == FILE_TYPE_LINK);
+
+    static const char *const gone[] = { "/src.txt", "/hers.txt", "/roots.txt", "/target.txt",
+                                        "/lnk", "/dangling" };
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
+        char path[FILE_PATH_MAX];
+        ksnprintf(path, sizeof path, DIR "%s", gone[i]);
+        vfs_unlink(path);
+    }
+    cred_set_current(saved);
+    clean();
+}
+
+/* Review r3, finding 9: a whole-file write went through a fixed PATH.new,
+ * opened to truncate and following links: an unrelated file of that name
+ * was emptied and taken, a link there written through. */
+KTEST(shell_whole_file_write_never_takes_an_existing_dot_new)
+{
+    clean();
+    struct cred saved = cred_set_current(CRED_ROOT);
+    vfs_mkdir(DIR);
+    KCHECK_EQ(put(DIR "/w.txt", "w"), 0);
+    KCHECK_EQ(put(DIR "/w.txt.new", "unrelated"), 0);
+    KCHECK_EQ(put(DIR "/victim.txt", "victim"), 0);
+    KCHECK_EQ(shell_write_file("echo", DIR "/w.txt", "fresh", 5, false, ""), 0);
+    KCHECK(holds(DIR "/w.txt", "fresh"));
+    KCHECK(holds(DIR "/w.txt.new", "unrelated"));
+
+    /* A link at PATH.new: never followed. */
+    KCHECK_EQ(vfs_unlink(DIR "/w.txt.new"), 0);
+    KCHECK_EQ(vfs_symlink(DIR "/victim.txt", DIR "/w.txt.new"), 0);
+    KCHECK_EQ(shell_write_file("echo", DIR "/w.txt", "again", 5, false, ""), 0);
+    KCHECK(holds(DIR "/w.txt", "again"));
+    KCHECK(holds(DIR "/victim.txt", "victim"));
+    /* The kernel's own fixed-name saves refuse the link too. */
+    KCHECK_EQ(vfs_save_atomic(DIR "/w.txt", "x", 1, 0), -ELOOP);
+    KCHECK(holds(DIR "/victim.txt", "victim") && holds(DIR "/w.txt", "again"));
+    KCHECK(!temporary_left(DIR));
+
+    vfs_unlink(DIR "/w.txt.new");
+    vfs_unlink(DIR "/w.txt");
+    vfs_unlink(DIR "/victim.txt");
+    cred_set_current(saved);
     clean();
 }
 

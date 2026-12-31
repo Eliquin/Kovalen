@@ -27,6 +27,7 @@
 #include "lib/panic.h"
 #include "lib/time.h"
 #include "sched/clock.h"
+#include "drivers/timer.h"
 
 /* Mounts and binds together. A laptop's disk with three partitions, the
  * same disk again over USB and two sticks already take ten /diskN, next
@@ -2890,7 +2891,12 @@ int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mo
     memcpy(fresh, path, length);
     memcpy(fresh + length, ".new", sizeof ".new");
     struct vfs_file *file;
-    err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+    /* Never through a link at path + ".new" (review r3, finding 9): -ELOOP
+     * and nothing written. A plain file there is a leftover of this very
+     * save's protocol (the kernel's own folders: the security store's
+     * readers settle it, docs/SAFE_SAVING.md, K426) and is overwritten;
+     * a save into a folder other accounts write uses vfs_save_whole. */
+    err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE | FILE_NOFOLLOW, &file);
     if (err < 0)
         return err;
     const uint8_t *p = data;
@@ -2912,6 +2918,109 @@ int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mo
         err = vfs_replace(fresh, path);
     if (err < 0)
         vfs_unlink(fresh);
+    return err;
+}
+
+/*
+ * SAVING BESIDE A FILE IN ANYONE'S FOLDER (review r3, findings 7-9). The
+ * console's cp and its whole-file writes (shell_write_file) save into
+ * folders other accounts may write. A fixed temporary name (PATH.new)
+ * would truncate whatever file of that name is there, and follow a link
+ * planted there; a temporary made with the default mode would be readable
+ * by others while the data goes in, before its mode is set. So: a fresh
+ * name no one uses, made exclusive (never a link followed, never an
+ * existing file reused) and private (0600, mode set in the same step as
+ * the create, FILE_PRIVATE); the final mode and owner set only after the
+ * data is on the disk; then vfs_replace.
+ */
+int vfs_temp_beside(const char *path, const char *tag, char *temp_out, struct vfs_file **out)
+{
+    static uint64_t made;               /* names differ within one tick too */
+    const char *slash = strrchr(path, '/');
+    if (path[0] != '/' || slash == NULL || slash[1] == '\0')
+        return -EINVAL;
+    size_t folder = (size_t)(slash - path);
+    int err = -EEXIST;
+    for (int tries = 0; tries < 8 && err == -EEXIST; tries++) {
+        uint64_t n = __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
+        if (ksnprintf(temp_out, FILE_PATH_MAX, "%.*s/.%s-%lx-%lx", (int)folder, path, tag,
+                      (unsigned long)timer_ticks(), (unsigned long)n) >= FILE_PATH_MAX)
+            return -ENAMETOOLONG;
+        err = vfs_open(temp_out, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_PRIVATE, out);
+    }
+    return err;
+}
+
+int vfs_temp_settle(const char *temp, const char *path, uint32_t mode, bool set_owner,
+                    uint32_t uid, uint32_t gid)
+{
+    int err = 0;
+    if (mode & ~FILE_MODE_BITS)
+        err = -EINVAL;
+    if (err == 0 && set_owner) {
+        struct file_info now;
+        err = vfs_stat(temp, &now);
+        if (err == 0 && (now.uid != uid || now.gid != gid)) {
+            err = vfs_chown(temp, uid, gid);
+            if (err == -ENOSYS)
+                err = 0;                /* FAT, exFAT: the place decides */
+        }
+    }
+    if (err == 0) {
+        err = vfs_chmod(temp, mode);
+        if (err == -ENOSYS)
+            err = 0;                    /* FAT, exFAT: the place decides */
+    }
+    if (err == 0)
+        err = vfs_replace(temp, path);
+    if (err < 0)
+        vfs_unlink(temp);               /* `path` is as it was */
+    return err;
+}
+
+int vfs_save_whole(const char *path, const void *data, size_t size,
+                   const struct file_info *like)
+{
+    if (path == NULL || (data == NULL && size != 0))
+        return -EINVAL;
+    size_t length = strnlen(path, FILE_PATH_MAX);
+    if (length == 0 || length >= FILE_PATH_MAX || path[0] != '/')
+        return -EINVAL;
+    if (path[length - 1] == '/')
+        return -EISDIR;
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    if (err == 0 && info.type == FILE_TYPE_DIR)
+        return -EISDIR;
+    if (err < 0 && err != -ENOENT)
+        return err;
+    char *temp = kmalloc(FILE_PATH_MAX);
+    if (temp == NULL)
+        return -ENOMEM;
+    struct vfs_file *file;
+    err = vfs_temp_beside(path, "saving", temp, &file);
+    if (err < 0) {
+        kfree(temp);
+        return err;
+    }
+    const uint8_t *p = data;
+    size_t done = 0;
+    while (err == 0 && done < size) {
+        long n = vfs_write(file, p + done, size - done);
+        err = n < 0 ? (int)n : n == 0 ? -ENOSPC : 0;
+        done += n > 0 ? (size_t)n : 0;
+    }
+    if (err == 0)
+        err = vfs_file_sync(file);      /* on the disk before it takes the name */
+    vfs_close(file);
+    if (err == 0)
+        err = vfs_temp_settle(temp, path,
+                              like != NULL ? like->mode & FILE_MODE_BITS : VFS_NEW_FILE_MODE,
+                              like != NULL, like != NULL ? like->uid : 0,
+                              like != NULL ? like->gid : 0);
+    else
+        vfs_unlink(temp);
+    kfree(temp);
     return err;
 }
 

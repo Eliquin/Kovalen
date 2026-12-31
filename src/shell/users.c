@@ -40,6 +40,7 @@
 #include "session/session.h"
 #include "session/homes.h"
 #include "lib/sha256.h"
+#include "mm/kheap.h"
 #include "security/security.h"
 #include "fs/vfs.h"
 #include "lib/kprintf.h"
@@ -262,29 +263,97 @@ void cmd_exit(const char *args)
 
 /* ---------------------------------------------------------------- sudo -- */
 
-/* The command run as root, in the security log (audit 13): its words,
+/* As many words as a console line can hold (one letter and a space
+ * each): the log splits every line it can run, never cuts it short. */
+#define SUDO_WORDS  (SHELL_LINE_MAX / 2 + 1)
+
+/* `users create NAME PASSWORD...`: a password on the command line, with
+ * any number of words after the name (review r3, finding 13). */
+static bool users_create_has_password(const char *const *words, int count)
+{
+    return count >= 3 && strcmp(words[0], "create") == 0;
+}
+
+/* Such a line is refused before anything else - before sudo logs it
+ * (review r3, finding 1) - and goes out of the history. */
+static void refuse_password_line(const char *name)
+{
+    forget_command_line();
+    kprintf("users: the password is not given on the command line; type "
+            "'users create %s' and it is asked for (this line is out of the history)\n",
+            name);
+}
+
+/*
+ * The command run as root, in the security log (audit 13): its words,
  * each argument in the log's parts, as PROCESS_SPAWN_AS logs kosh's sudo.
- * No password is ever on a console command line (`users create` asks). */
+ * A secret argument (`wifi connect NAME PASSWORD`) is logged as "(a
+ * secret: not logged)" (security_argument_is_secret, review r3 finding
+ * 1); `users create NAME PASSWORD` never gets here (cmd_sudo refuses it
+ * first). A line longer than the log's parts ends with a "cut here" mark
+ * and the SHA-256 (security_log_command). A line that can't be split (a
+ * quote not closed: no command runs it as words) is logged as its length
+ * and SHA-256 only, never as text that might hold a secret (finding 10).
+ */
 static void log_sudo(const char *line)
 {
-    char copy[SHELL_LINE_MAX];
-    const char *words[MAX_WORDS];
-    strlcpy(copy, line, sizeof copy);
-    int count = shell_split(copy, words, MAX_WORDS);
+    char *copy = kmalloc(SHELL_LINE_MAX);
+    const char **words = kmalloc(SUDO_WORDS * sizeof *words);
     struct cred me = cred_current();
     char who[ACCOUNT_NAME_MAX];
     account_user_name(me.uid, who, sizeof who);
+    int count = -1;
+    if (copy != NULL && words != NULL) {
+        strlcpy(copy, line, SHELL_LINE_MAX);
+        count = shell_split(copy, words, SUDO_WORDS);
+    }
     if (count <= 0) {
-        /* Not splittable (too many words, a missing "): the line itself,
-         * cut to what one event holds. */
-        security_event(SECURITY_EVENT_ADMIN, me.uid, 0, who, "console: sudo %.200s", line);
+        uint8_t digest[SHA256_SIZE];
+        struct sha256 h;
+        size_t length = strlen(line);
+        sha256_init(&h);
+        sha256_update(&h, line, length);
+        sha256_final(&h, digest);
+        char hex[SHA256_SIZE * 2 + 1];
+        for (size_t i = 0; i < SHA256_SIZE; i++)
+            ksnprintf(hex + i * 2, 3, "%02x", digest[i]);
+        security_event(SECURITY_EVENT_ADMIN, me.uid, 0, who,
+                       "console: sudo by %.31s, a line of %lu bytes not split into words "
+                       "(%s)", who, (unsigned long)length,
+                       copy == NULL || words == NULL ? "out of memory" : "a missing quote");
+        security_event(SECURITY_EVENT_ADMIN, me.uid, 0, who, "sudo sha256 %s", hex);
     } else {
         char header[64];
         ksnprintf(header, sizeof header, "console: sudo by %.31s, %d word(s)", who, count);
         security_log_command(SECURITY_EVENT_ADMIN, me.uid, 0, who, header, "sudo", NULL,
                              words[0], count > 1 ? words + 1 : NULL, (size_t)(count - 1));
     }
-    secure_zero(copy, sizeof copy);
+    if (copy != NULL)
+        secure_zero(copy, SHELL_LINE_MAX);
+    kfree(copy);
+    kfree(words);
+}
+
+/* Is `line` `users create NAME PASSWORD...`? 1 (its NAME into `name`),
+ * 0, or -ENOMEM (couldn't look). A line that can't be split (a missing
+ * quote) isn't run as words by any command, so it is none. */
+static int sudo_line_has_password(const char *line, char name[ACCOUNT_NAME_MAX])
+{
+    char *copy = kmalloc(SHELL_LINE_MAX);
+    const char **words = kmalloc(SUDO_WORDS * sizeof *words);
+    int found = -ENOMEM;
+    if (copy != NULL && words != NULL) {
+        strlcpy(copy, line, SHELL_LINE_MAX);
+        int count = shell_split(copy, words, SUDO_WORDS);
+        found = count >= 1 && strcmp(words[0], "users") == 0 &&
+                users_create_has_password(words + 1, count - 1);
+        if (found == 1)
+            strlcpy(name, words[2], ACCOUNT_NAME_MAX);
+        secure_zero(copy, SHELL_LINE_MAX);
+    }
+    kfree(copy);
+    kfree(words);
+    return found;
 }
 
 void cmd_sudo(const char *args)
@@ -305,6 +374,16 @@ void cmd_sudo(const char *args)
                     refused[i]);
             return;
         }
+    }
+    char named[ACCOUNT_NAME_MAX];
+    int password_line = sudo_line_has_password(args, named);
+    if (password_line < 0) {
+        kprintf("sudo: out of memory; nothing was run\n");
+        return;
+    }
+    if (password_line > 0) {
+        refuse_password_line(named);
+        return;
     }
     if (!shell_is_root() && account_must_change_password("root")) {
         /* As su (G8): not with the built-in password. */
@@ -487,15 +566,15 @@ void cmd_users(const char *args)
         users_list();
         return;
     }
-    if (strcmp(words[0], "create") == 0 && count == 3) {
+    if (users_create_has_password(words, count)) {
         /* Audit 13: a password on the command line went to the serial
          * port (the echo), stayed in the line buffers and was easy to
-         * see over a shoulder. It is asked for, as /bin/users does. */
-        forget_command_line();
+         * see over a shoulder. It is asked for, as /bin/users does; any
+         * number of words after the name (review r3, finding 13). */
+        char name[ACCOUNT_NAME_MAX];
+        strlcpy(name, words[1], sizeof name);
         secure_zero(line, sizeof line);
-        kprintf("users: the password is not given on the command line; type "
-                "'users create %s' and it is asked for (this line is out of the history)\n",
-                words[1]);
+        refuse_password_line(name);
         return;
     }
     if (strcmp(words[0], "create") == 0 && count == 2) {

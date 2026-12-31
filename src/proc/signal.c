@@ -23,6 +23,7 @@
 #include "lib/panic.h"
 #include "lib/string.h"
 #include "security/agents.h"
+#include "lib/format.h"
 #include "test/ktest.h"
 
 /* user_entry.asm marks a system call's frame with this "vector". */
@@ -465,6 +466,28 @@ static int may_send(struct process *caller, struct process *target, uint64_t sig
     return 0;
 }
 
+/* Is `caller` the system itself - process 1 or a service - rather than
+ * a person's program? Their stops of the services aren't logged. */
+static bool system_caller(struct process *caller)
+{
+    return process_is_init(caller) || process_is_service(caller);
+}
+
+void signal_log_cross_account(struct process *caller, struct process *target,
+                              const char *what)
+{
+    struct cred me = process_cred(caller), them = process_cred(target);
+    if (!cred_is_root(&me) || me.uid == them.uid || system_caller(caller))
+        return;
+    char who[16], whose[16], name[PROGRAM_NAME_MAX];
+    strlcpy(name, target->name, sizeof name);
+    security_event(SECURITY_EVENT_ADMIN, me.uid, process_pid(caller), name,
+                   "%.15s %s process %ld (%.31s) of %.15s",
+                   account_user_name(me.uid, who, sizeof who), what,
+                   (long)process_pid(target), name,
+                   account_user_name(them.uid, whose, sizeof whose));
+}
+
 /* The info of a signal a program sends: SIGNAL_FROM_QUEUE with `value`
  * if it has one (K238). */
 static struct signal_info program_signal_info(struct process *caller, uint64_t sig,
@@ -502,6 +525,15 @@ static int send_from_program(struct process *caller, int64_t pid, uint64_t sig,
         struct signal_info info = program_signal_info(caller, sig, has_value, value);
         result = send(target, (int)sig, &info);
     }
+    if (result == 0 && sig != 0) {
+        /* Root signalling another account's program (finding 15). */
+        char what[32];
+        if (sig == SIGKILL)
+            strlcpy(what, "killed", sizeof what);
+        else
+            ksnprintf(what, sizeof what, "sent signal %lu to", (unsigned long)sig);
+        signal_log_cross_account(caller, target, what);
+    }
     process_put(target);
     return result;
 }
@@ -524,7 +556,8 @@ static int send_to_many(struct process *caller, uint64_t sig, bool all)
         return -ENOMEM;
     size_t count = process_snapshot(list, PROCESS_LIST_MAX);
     struct signal_info info = program_signal_info(caller, sig, false, 0);
-    size_t reached = 0;
+    size_t reached = 0, others = 0;
+    struct cred me_cred = process_cred(caller);
     for (size_t i = 0; i < count; i++) {
         if (list[i].state != PROCESS_ALIVE || list[i].pid == me)
             continue;
@@ -533,11 +566,22 @@ static int send_to_many(struct process *caller, uint64_t sig, bool all)
             continue;
         bool chosen = all ? !process_is_init(p) && !process_is_service(p)
                           : process_descends_from(p, me);
-        if (chosen && may_send(caller, p, sig) == 0 && send(p, (int)sig, &info) == 0)
+        if (chosen && may_send(caller, p, sig) == 0 && send(p, (int)sig, &info) == 0) {
             reached++;
+            others += process_cred(p).uid != me_cred.uid;
+        }
         process_put(p);
     }
     kfree(list);
+    /* Root reaching other accounts' programs (finding 15): one record for
+     * the whole act, not one per program. */
+    if (others > 0 && sig != 0 && cred_is_root(&me_cred) && !system_caller(caller)) {
+        char who[16];
+        security_event(SECURITY_EVENT_ADMIN, me_cred.uid, me, caller->name,
+                       "%.15s sent signal %lu to %lu program(s) of other accounts (%s)",
+                       account_user_name(me_cred.uid, who, sizeof who), (unsigned long)sig,
+                       (unsigned long)others, all ? "all programs" : "its own tree");
+    }
     /* The caller last (kill(0, SIGKILL) ends it only once the others had
      * theirs). */
     if (!all && send(caller, (int)sig, &info) == 0)

@@ -455,8 +455,23 @@ void cmd_touch(const char *args)
  * vfs_replace. After a power cut or a failure at any point the
  * destination is its whole old self or the whole copy - never the old
  * one emptied and half written over, as when it was truncated in place.
- * The new file gets the old destination's permissions. (As with any safe
- * save, other hard links of an old destination keep the old contents.)
+ * (As with any safe save, other hard links of an old destination keep the
+ * old contents.)
+ *
+ * The new file is made PRIVATE (0600) under a fresh name no one uses
+ * (vfs_temp_beside); only once the data is on the disk does it get the
+ * old destination's mode and owner (root copying over alice's file keeps
+ * it alice's), then it takes the name (vfs_temp_settle). Review r3,
+ * findings 7 and 8: it was made with the default mode, so another account
+ * could open it - and keep the open - while a 0600 secret went in, and a
+ * mode or owner that couldn't be set was ignored, leaving the file wider
+ * open or root's. Now that fails the copy, the destination untouched -
+ * except on FAT and exFAT, which keep no mode or owner per file (the
+ * place decides: -ENOSYS is not a failure there).
+ *
+ * A destination that is a symbolic link is written THROUGH, as before:
+ * the file it names is replaced, with that file's mode and owner; a link
+ * to nothing is refused (-ENOENT) rather than made into a file.
  *
  * A destination that exists is opened first, without changing it, and
  * compared with the source: different paths can name the same file - on
@@ -464,7 +479,7 @@ void cmd_touch(const char *args)
  * ("LONGFI~1.TXT"). That is refused (-EINVAL): copying a file over
  * itself would only waste the time.
  */
-static int copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
+static int copy_file(const char *from, const char *typed_to, uint64_t *copied, bool *reading)
 {
     struct vfs_file *in, *out;
     *copied = 0;
@@ -473,9 +488,21 @@ static int copy_file(const char *from, const char *to, uint64_t *copied, bool *r
     if (err < 0)
         return err;
     *reading = false;
+    char *to = kmalloc(2 * FILE_PATH_MAX);
+    if (to == NULL) {
+        vfs_close(in);
+        return -ENOMEM;
+    }
+    char *temporary = to + FILE_PATH_MAX;
     struct file_info existing;
-    bool replacing = vfs_stat(to, &existing) == 0;
-    if (replacing) {
+    err = vfs_realpath(typed_to, true, to);         /* a link: the file it names */
+    bool replacing = err == 0 && vfs_stat(to, &existing) == 0;
+    if (err == 0 && !replacing) {
+        struct file_info link;
+        if (vfs_lstat(typed_to, &link) == 0 && link.type == FILE_TYPE_LINK)
+            err = -ENOENT;              /* a link to nothing */
+    }
+    if (err == 0 && replacing) {
         err = vfs_open(to, FILE_WRITE, &out);       /* no CREATE, no truncation */
         if (err == 0) {
             bool same = out->fs == in->fs && out->node == in->node;
@@ -483,30 +510,13 @@ static int copy_file(const char *from, const char *to, uint64_t *copied, bool *r
             if (same)
                 err = -EINVAL;          /* the same file under another name */
         }
-        if (err < 0) {
-            vfs_close(in);
-            return err;
-        }
     }
     /* The new file: in the destination's folder (vfs_replace stays on one
-     * volume), under a name no one else uses. */
-    char *temporary = kmalloc(FILE_PATH_MAX);
-    if (temporary == NULL) {
-        vfs_close(in);
-        return -ENOMEM;
-    }
-    static uint64_t copies;             /* the console's: one shell (common.c) */
-    const char *slash = strrchr(to, '/');
-    size_t folder = slash != NULL ? (size_t)(slash - to) : 0;
-    if (ksnprintf(temporary, FILE_PATH_MAX, "%.*s/.copying-%lx-%lx", (int)folder, to,
-                  (unsigned long)timer_ticks(), (unsigned long)++copies) >= FILE_PATH_MAX) {
-        kfree(temporary);
-        vfs_close(in);
-        return -ENAMETOOLONG;
-    }
-    err = vfs_open(temporary, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &out);
+     * volume), private, under a name no one else uses. */
+    if (err == 0)
+        err = vfs_temp_beside(to, "copying", temporary, &out);
     if (err < 0) {
-        kfree(temporary);
+        kfree(to);
         vfs_close(in);
         return err;
     }
@@ -536,16 +546,14 @@ static int copy_file(const char *from, const char *to, uint64_t *copied, bool *r
     if (err == 0)
         err = vfs_file_sync(out);       /* on the disk before it takes the name */
     vfs_close(out);
-    if (err == 0 && replacing) {
-        int kept = vfs_chmod(temporary, existing.mode & FILE_MODE_BITS);
-        if (kept < 0 && kept != -ENOSYS && kept != -EPERM)
-            err = kept;
-    }
     if (err == 0)
-        err = vfs_replace(temporary, to);
-    if (err < 0)
+        err = vfs_temp_settle(temporary, to,
+                              replacing ? existing.mode & FILE_MODE_BITS : VFS_NEW_FILE_MODE,
+                              replacing, replacing ? existing.uid : 0,
+                              replacing ? existing.gid : 0);
+    else
         vfs_unlink(temporary);          /* the destination is as it was */
-    kfree(temporary);
+    kfree(to);
     return err;
 }
 
@@ -810,29 +818,43 @@ void cmd_readlink(const char *args)
 
 /* ------------------------------------------------ rm, mkdir, rmdir -- */
 
-/* Is a volume (or a bind mount) shown at `path` or anywhere inside it?
- * Its place in `found`. rm -r refuses such a folder before deleting
- * anything (audit 13): deleting "a folder" must not empty another disk
- * mounted inside it - a stick mounted at /home/root/stick, the homes'
- * bind mounts. A volume is unmounted, never emptied by rm. */
-static bool holds_a_mount(const char *path, char found[FILE_PATH_MAX])
+/* Is `place` `path` itself or inside it ("/a" holds "/a" and "/a/x", not
+ * "/ab"; a trailing '/' on `place` ignored)? */
+static bool path_holds(const char *path, const char *place)
 {
     size_t length = strlen(path);
+    if (strcmp(path, "/") == 0)
+        return place[0] == '/';
+    return strncmp(place, path, length) == 0 &&
+           (place[length] == '\0' || place[length] == '/');
+}
+
+/* Is a volume (or a bind mount) shown at `path` or anywhere inside it, or
+ * is the folder a bind mount shows (its source: /vault/alice for
+ * /home/alice) `path` or inside it? Its place in `found`. rm -r refuses
+ * such a folder before deleting anything (audit 13): deleting "a folder"
+ * must not empty another disk mounted inside it - a stick mounted at
+ * /home/root/stick - nor what a home's bind mount shows (review r3,
+ * finding 5). `path` is the REAL path (links resolved: finding 4); the
+ * walk itself never crosses a mount either (remove_tree). A volume is
+ * unmounted, never emptied by rm. */
+static bool holds_a_mount(const char *path, char found[FILE_PATH_MAX])
+{
     char *where = kmalloc(2 * FILE_PATH_MAX);
     if (where == NULL) {
         strlcpy(found, "(out of memory to check)", FILE_PATH_MAX);
         return true;                    /* can't tell: don't go in */
     }
+    char *shows = where + FILE_PATH_MAX;
     bool held = false;
-    for (int kind = 0; kind < 2 && !held; kind++) {
-        struct filesystem *fs;
-        for (size_t i = 0; !held; i++) {
-            bool more = kind == 0 ? vfs_mount_at_index(i, where, &fs)
-                                  : vfs_bind_at_index(i, where, where + FILE_PATH_MAX);
-            if (!more)
-                break;
-            held = strncmp(where, path, length) == 0 &&
-                   (where[length] == '\0' || where[length] == '/');
+    struct filesystem *fs;
+    for (size_t i = 0; !held && vfs_mount_at_index(i, where, &fs); i++)
+        held = path_holds(path, where);
+    for (size_t i = 0; !held && vfs_bind_at_index(i, where, shows); i++) {
+        held = path_holds(path, where);
+        if (!held && path_holds(path, shows)) {
+            held = true;
+            strlcpy(where, shows, FILE_PATH_MAX);
         }
     }
     if (held)
@@ -841,19 +863,50 @@ static bool holds_a_mount(const char *path, char found[FILE_PATH_MAX])
     return held;
 }
 
-/* Delete a directory and everything in it. A symbolic link in it is
- * deleted itself, never followed: `rm -r` never reaches outside the tree
- * (and cmd_rm refuses a tree with a volume mounted inside: holds_a_mount).
- * `removed` counts what went (files, links and folders); a part that
- * can't go is said at once, and `said` set. */
-static int remove_tree(const char *path, int depth, uint64_t *removed, bool *said)
+/* One folder of the tree rm -r deletes: `rel` below the walk's base
+ * (`top`: its real path, for the messages; "" is the base itself). */
+struct rm_walk {
+    struct vfs_file *base;
+    const char      *top;
+    uint64_t         removed;
+    bool             said;
+};
+
+static void rm_walk_fail(struct rm_walk *w, const char *rel, int err)
+{
+    if (w->said)
+        return;
+    char *full = kmalloc(FILE_PATH_MAX);
+    const char *shown = w->top;
+    if (full != NULL && rel[0] != '\0') {
+        ksnprintf(full, FILE_PATH_MAX, "%s/%s", strcmp(w->top, "/") ? w->top : "", rel);
+        shown = full;
+    }
+    if (err == -EXDEV)
+        kprintf("rm: %s is another volume (mounted there since the check): it was left; "
+                "unmount it first\n", shown);
+    else
+        shell_fail("rm", "delete", shown, err);
+    kfree(full);
+    w->said = true;
+}
+
+/* Delete everything in the folder `rel` (below w->base), then the folder
+ * itself unless it is the base. Every name is looked up BENEATH the base
+ * (vfs_open_beneath and friends, fs/vfs.c "CONFINED LOOKUPS"), which was
+ * opened FILE_NO_LINKS: a link in the tree is deleted itself, never
+ * followed (a folder swapped for a link meanwhile fails, -ELOOP), and a
+ * mount point - another volume, a bind mount - is never crossed (-EXDEV),
+ * whatever was mounted after cmd_rm's check (review r3, findings 4, 6). */
+static int remove_tree(struct rm_walk *w, const char *rel, int depth)
 {
     if (depth > MAX_DEPTH)
         return -ENAMETOOLONG;
     /* Read the names first: deleting while reading a directory would make
      * some filesystems skip entries. */
     struct vfs_file *dir;
-    int err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
+    int err = vfs_open_beneath(w->base, rel[0] != '\0' ? rel : ".",
+                               FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
     if (err < 0)
         return err;
     struct file_entry *entry = kmalloc(sizeof *entry);
@@ -888,30 +941,48 @@ static int remove_tree(const char *path, int depth, uint64_t *removed, bool *sai
         err = -ENOMEM;
     for (size_t at = 0; err == 0 && at < used; at += strlen(names + at + 1) + 2) {
         const char *name = names + at + 1;
-        if (ksnprintf(child, FILE_PATH_MAX, "%s/%s", strcmp(path, "/") ? path : "", name)
+        if (ksnprintf(child, FILE_PATH_MAX, "%s%s%s", rel, rel[0] != '\0' ? "/" : "", name)
             >= FILE_PATH_MAX) {
             err = -ENAMETOOLONG;
             break;
         }
         if (names[at] == 'd') {
-            err = remove_tree(child, depth + 1, removed, said);
+            err = remove_tree(w, child, depth + 1);
         } else {
-            err = vfs_unlink(child);
+            err = vfs_unlink_beneath(w->base, child);
             if (err == 0)
-                (*removed)++;
+                w->removed++;
         }
-        if (err < 0 && !*said) {
-            shell_fail("rm", "delete", child, err);
-            *said = true;
-        }
+        if (err < 0)
+            rm_walk_fail(w, child, err);
     }
     kfree(child);
     kfree(names);
-    if (err == 0) {
-        err = vfs_rmdir(path);
+    if (err == 0 && rel[0] != '\0') {
+        err = vfs_rmdir_beneath(w->base, rel);
         if (err == 0)
-            (*removed)++;
+            w->removed++;
     }
+    return err;
+}
+
+/* rm -r of the folder at the real path `top`: its tree, then itself. */
+static int remove_folder(const char *top, uint64_t *removed, bool *said)
+{
+    struct rm_walk w = { .top = top };
+    int err = vfs_open(top, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS,
+                       &w.base);
+    if (err == 0) {
+        err = remove_tree(&w, "", 0);
+        vfs_close(w.base);
+    }
+    if (err == 0) {
+        err = vfs_rmdir(top);
+        if (err == 0)
+            w.removed++;
+    }
+    *removed = w.removed;
+    *said = w.said;
     return err;
 }
 
@@ -937,6 +1008,16 @@ void cmd_rm(const char *args)
             shell_fail("rm", "delete", path, err);
             continue;
         }
+        /* The real path (review r3, finding 4): links on the way resolved,
+         * the last part not followed - what is checked below is what
+         * gets deleted (/home/root/l/mnt with l -> / is /mnt). */
+        char real[FILE_PATH_MAX];
+        err = vfs_realpath(path, false, real);
+        if (err < 0) {
+            shell_fail("rm", "delete", path, err);
+            continue;
+        }
+        strlcpy(path, real, sizeof path);
         if (info.type == FILE_TYPE_DIR && !recursive) {
             kprintf("rm: %s is a folder: use rmdir (an empty one), or rm -r (with "
                     "everything in it)\n", path);
@@ -972,7 +1053,7 @@ void cmd_rm(const char *args)
         }
         uint64_t removed = 0;
         bool said = false;
-        err = remove_tree(path, 0, &removed, &said);
+        err = remove_folder(path, &removed, &said);
         if (err == 0 && removed <= 1)
             kprintf("Deleted the folder %s (it was empty)\n", path);
         else if (err == 0)

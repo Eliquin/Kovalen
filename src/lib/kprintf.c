@@ -741,7 +741,8 @@ void console_write_program(const char *text, size_t length)
  * does a terminal the thread's output is redirected to (the screen of
  * that terminal: it never reaches the serial port either).
  */
-void console_write_screen_only(const char *text, size_t length, const char *serial_note)
+static void write_screen_only(const char *text, size_t length, const char *serial_note,
+                              bool program)
 {
     KASSERT(!in_interrupt());
     if (capturing())
@@ -754,7 +755,22 @@ void console_write_screen_only(const char *text, size_t length, const char *seri
     console_lock_for_output();
     for (size_t i = 0; serial_note != NULL && serial_note[i] != '\0'; i++)
         serial_putc(serial_note[i]);
+    if (program)
+        screen_text_source(SCREEN_TEXT_PROGRAM);    /* as write_text (K1072) */
     for (size_t i = 0; i < length; i++)
         screen_putc(text[i]);
+    if (program)
+        screen_text_source(SCREEN_TEXT_KERNEL);
     console_unlock();
+}
+
+void console_write_screen_only(const char *text, size_t length, const char *serial_note)
+{
+    write_screen_only(text, length, serial_note, false);
+}
+
+void console_write_program_screen_only(const char *text, size_t length,
+                                       const char *serial_note)
+{
+    write_screen_only(text, length, serial_note, true);
 }

@@ -56,7 +56,19 @@ size, mode)` is the whole save for content in memory (it writes
 anything is made, a size of 0 saves an empty file, and a failure deletes
 `path.new` again where the volume still takes writes - on a disk that
 failed the sync, nothing of it reached the disk: G5,
-`vfs_save_atomic_failing_leaves_the_old_file_and_no_temporary`). In user space `kovalen.h` has
+`vfs_save_atomic_failing_leaves_the_old_file_and_no_temporary`). It
+opens `path.new` without following a link there (a link planted at that
+name is refused with -ELOOP, never written through; review r3, 31
+December 2026); the fixed name stays because the security store's
+readers settle a `NAME.new` a power cut left (K426). For other files
+the kernel has `vfs_save_whole(path, data, size, like)`: a temporary of
+its own (`vfs_temp_beside`: `.save-TICKS-N` beside the file, made new
+and exclusive and 0600 from its first byte, never an existing file or
+link), written and synced, then `vfs_temp_settle`: the owner (`like`'s,
+when root writes another account's file) and the mode set on the
+finished data, then the replace. A volume that keeps no owners or modes
+(FAT: -ENOSYS) is no failure; any other failure to set them deletes the
+temporary and fails the save, the old file whole. In user space `kovalen.h` has
 `file_replace`, and `user/lib/safesave.c` the whole save:
 
     struct file_save s;
@@ -185,8 +197,8 @@ Every program that saves a file now goes through this path:
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
 | The network-off switch (`net/netaccess.c`: root's `Settings/network-switch`, K409) | the firewall thread's `vfs_save_atomic` after each switch; read where firewall.conf is read; a damaged file means off (failing safe) |
 | The random generator's saved seed and its ledger (`security/random_seed.c`: `random-seed`, `random-seed.used` in the security store) | the kernel's own store write (`vfs_save_atomic`); at a start the ledger is written before the new seed, and both before the old seed is used, so a cut at any point never lets one seed be counted twice; one the volume won't read is kept aside as NAME.damaged-N and a fresh one written (K476); never on a read-only system volume |
-| The console shell's `cp` and `mv` across volumes (`shell/files.c`, audit 13) | a temporary `.copying-…` file in the destination's folder, written, synced, given the old file's mode, then `vfs_replace` over the destination; a failure deletes the temporary file and leaves the old destination whole; `mv` deletes its source only after that |
-| The console shell's `echo >`, `clip >`, `acpi >` and `power report` (`shell_write_file`, audit 13) | `vfs_save_atomic` with the old file's mode (and owner, when root writes another account's file); appends, links and devices are written in place |
+| The console shell's `cp` and `mv` across volumes (`shell/files.c`, audit 13; review r3) | the destination resolved first (a link there is written through to its target, as a plain `cp` does; a link to nothing is refused); a temporary from `vfs_temp_beside` (`.copying-…`, private 0600, exclusive) in the target's folder, written, synced, then `vfs_temp_settle` gives it the old file's owner and mode (a new file: root's, 0644) after the data, and `vfs_replace` puts it in place; a failure to set them fails the copy (not on FAT, which keeps neither), deletes the temporary and leaves the old destination whole; `mv` deletes its source only after that |
+| The console shell's `echo >`, `clip >`, `acpi >` and `power report` (`shell_write_file`, audit 13; review r3) | `vfs_save_whole` with the old file's mode and owner (a new file: 0644); appends, links and devices are written in place |
 | Kondensar's extraction and `create --replace`/`add` (`kz_platform.c`) | `kzp_rename` uses `file_replace` over an existing file; the move-aside path stays for volumes without it (-ENOSYS) |
 
 The loaders still understand what older builds left (`.old`/`.new`

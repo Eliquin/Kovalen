@@ -141,7 +141,9 @@ to WPA2), or an open one.
 wifi connect "Network name"
 ```
 
-It asks for the password and shows a `*` for each character. It then
+It asks for the password and shows a `*` for each character (prefer
+this to `wifi connect NAME PASSWORD`: a password typed on the line stays
+in the shell's history; the security log leaves it out either way). It then
 follows the steps: *connecting*, *checking the password*, *connected*,
 then an address from DHCP. On the desktop, the network icon on the panel
 does the same. Click the icon, pick the network, type the password,

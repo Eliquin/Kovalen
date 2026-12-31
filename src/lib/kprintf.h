@@ -43,6 +43,12 @@ void console_write_screen_only(const char *text, size_t length, const char *seri
  * message without the scrollback keeping it (drivers/screen.c, KERNEL
  * MESSAGES SURVIVE, K1072). */
 void console_write_program(const char *text, size_t length);
+/* A program's text for the screen only (SYS_CONSOLE_WRITE with
+ * CONSOLE_WRITE_SCREEN_ONLY, review r3 finding 2: /bin/homes' recovery
+ * key): as console_write_program, but the serial port gets `serial_note`
+ * (may be NULL) instead of the text, as console_write_screen_only. */
+void console_write_program_screen_only(const char *text, size_t length,
+                                       const char *serial_note);
 void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
 
 /*

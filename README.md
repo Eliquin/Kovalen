@@ -605,7 +605,7 @@ laptop.
   Every change, profile change and refusal is in the security log
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
-  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv` (both save safely: the destination is replaced whole or not at all), `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm` (`rm -r` refuses `/` and a tree holding a mounted volume), `mkdir`, `rmdir`, `df`,
+  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv` (both save safely: the destination is replaced whole or not at all), `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm` (`rm -r` judges the real path, links resolved, refuses `/` and a tree holding a mounted volume or a bind's source, and never steps onto another volume while it deletes), `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `acpi`, `mount`, `umount`, `format`, `fsck`, `keymap`,
   `input`, `log`, `crash` (development kernels only), `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
@@ -1456,7 +1456,10 @@ password, shows its progress, copies the homes, the accounts, the
 settings and the logs in (each file read back and compared), moves
 `/home` and `/config` onto it, and overwrites and deletes the old
 copies on the FAT32 disk. Then it shows a **recovery key** once: write
-it down.
+it down. It goes to the screen only, never to the serial port (the
+`homes` program in the foreground uses SYS_CONSOLE_WRITE's
+CONSOLE_WRITE_SCREEN_ONLY; `homes --json` hands it to whatever reads
+its output, as asked).
 
 ```
 homes                         where the homes are kept, encrypted or not, and who has a key

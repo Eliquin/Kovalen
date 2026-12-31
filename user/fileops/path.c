@@ -137,6 +137,58 @@ bool path_is_top_level(const char *path)
     return path[0] == '/' && path[1] != '\0' && strchr(path + 1, '/') == NULL;
 }
 
+int path_real(const char *path, char *out)
+{
+    char work[FILE_PATH_MAX];
+    int err = path_resolve("/", path, work);
+    if (err < 0)
+        return err;
+    unsigned followed = 0;
+    size_t at = 1;                      /* work[0..at) is checked: no link */
+    for (;;) {
+        char *slash = strchr(work + at, '/');
+        if (slash == NULL)
+            break;                      /* the last part: not followed */
+        size_t n = (size_t)(slash - work);
+        char prefix[FILE_PATH_MAX];
+        memcpy(prefix, work, n);
+        prefix[n] = '\0';
+        struct file_info info;
+        err = file_lstat(prefix, &info);
+        if (err == -ENOENT)
+            break;                      /* the rest doesn't exist: as it is */
+        if (err < 0)
+            return err;
+        if (info.type != FILE_TYPE_LINK) {
+            at = n + 1;
+            continue;
+        }
+        if (++followed > PATH_LINKS_MAX)
+            return -ELOOP;
+        char target[FILE_PATH_MAX], parent[FILE_PATH_MAX];
+        long length = file_readlink(prefix, target, sizeof target);
+        if (length < 0)
+            return (int)length;
+        target[sizeof target - 1] = '\0';
+        /* The target in the link's place (relative to the link's folder;
+         * ".." taken on the text, as the kernel takes it), then the rest,
+         * checked again from the start. */
+        char joined[2 * FILE_PATH_MAX];
+        if ((size_t)snprintf(joined, sizeof joined, "%s/%s", target, slash + 1) >=
+            sizeof joined)
+            return -ENAMETOOLONG;
+        if (strlen(joined) >= FILE_PATH_MAX)
+            return -ENAMETOOLONG;
+        path_parent(prefix, parent);
+        err = path_resolve(parent, joined, work);
+        if (err < 0)
+            return err;
+        at = 1;
+    }
+    strlcpy(out, work, FILE_PATH_MAX);
+    return 0;
+}
+
 int path_holds_mount(const char *path, char *found)
 {
     long count = volume_mounts(NULL, 0);
@@ -151,11 +203,15 @@ int path_holds_mount(const char *path, char *found)
     /* More than it could list (the kernel's cap, or many new ones): some
      * were not seen - "none" can't be said. */
     int result = n < 0 ? (int)n : (size_t)n > room ? -ERANGE : 0;
-    size_t length = strlen(path);
     for (long i = 0; result == 0 && i < n && (size_t)i < room; i++) {
-        const char *where = m[i].path;
-        if (strncmp(where, path, length) == 0 &&
-            (where[length] == '\0' || where[length] == '/' || (length == 1 && path[0] == '/'))) {
+        m[i].path[sizeof m[i].path - 1] = '\0';
+        m[i].shows[sizeof m[i].shows - 1] = '\0';
+        /* Where it is shown; and for a bind mount the folder it shows (its
+         * source, /vault/alice for /home/alice: review r3, finding 5). */
+        const char *where = path_is_within(m[i].path, path) ? m[i].path
+                          : (m[i].flags & VOLUME_MOUNT_BIND) && m[i].shows[0] == '/' &&
+                            path_is_within(m[i].shows, path) ? m[i].shows : NULL;
+        if (where != NULL) {
             strlcpy(found, where, FILE_PATH_MAX);
             result = 1;
         }

@@ -1385,6 +1385,8 @@ int process_end(struct process *caller, int64_t pid)
      * -ESRCH, as above. */
     if (result == 0)
         result = signal_polite_stop(target, caller != NULL ? caller->pid : 0);
+    if (result == 0 && caller != NULL)     /* root ending another's (finding 15) */
+        signal_log_cross_account(caller, target, "asked to stop");
     process_put(target);
     return result;
 }

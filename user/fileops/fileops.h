@@ -75,12 +75,23 @@ bool path_is_within(const char *path, const char *ancestor);
  * but only AFTER a recursive delete had emptied it. */
 bool path_is_root(const char *path);
 bool path_is_top_level(const char *path);
-/* Is a volume or a bind mount at `path` (canonical) or anywhere inside
- * it (audit 13: one mounted deeper, at /home/root/stick, was emptied by a
- * recursive delete of /home/root before the VFS refused the folder
- * itself)? 1 with its place in `found` (FILE_PATH_MAX), 0 if none, or a
- * negative error when the mounts can't be read (callers refuse then). */
+/* Is a volume or a bind mount at `path` (its REAL path: path_real) or
+ * anywhere inside it (audit 13: one mounted deeper, at /home/root/stick,
+ * was emptied by a recursive delete of /home/root before the VFS refused
+ * the folder itself), or the folder a bind mount shows (/vault/alice for
+ * /home/alice; review r3, finding 5)? 1 with its place in `found`
+ * (FILE_PATH_MAX), 0 if none, or a negative error when the mounts can't
+ * be read (callers refuse then). The tree walkers never cross a mount
+ * either (tree_remove), so one mounted after this check is left alone. */
 int  path_holds_mount(const char *path, char *found);
+/* The path `path` really names (review r3, finding 4): canonical, every
+ * symbolic link on the way replaced by its target - the last part NOT
+ * followed (a link is deleted itself). Parts that don't exist are kept as
+ * they are. Check a path against the mounts in this form: /home/root/l/mnt
+ * with l -> / is /mnt. 0, -ELOOP (more than PATH_LINKS_MAX links),
+ * -ENAMETOOLONG, or the error of a part that can't be read. */
+#define PATH_LINKS_MAX 40
+int  path_real(const char *path, char *out);
 
 /* The extension of a name, without the dot ("photo.BMP" -> "BMP"), or ""
  * for none. A leading dot (".profile") is not an extension. */
@@ -326,8 +337,35 @@ int  tree_count(const char *path, struct tree_count *out, struct op_context *ctx
 int  copy_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx);
 
 /* Delete a file, or a folder with everything in it (deepest first).
- * Carries on past failures, records them. 0 or the first error. */
+ * Carries on past failures, records them. 0 or the first error. The
+ * path is made real first (path_real), and refused when it holds a
+ * mount or a bind mount's folder (path_holds_mount); the walk is
+ * tree_remove's. */
 int  delete_tree(const char *path, struct op_report *r, struct op_context *ctx);
+
+/*
+ * The walk every tree delete uses (delete_tree, /bin/rm; review r3,
+ * findings 4-6): the folder `path` (its real path, already checked by the
+ * caller) and everything in it, deepest first. Every name is looked up
+ * BENEATH a handle on `path` opened FILE_NO_LINKS (SYS_FILE_BENEATH): a
+ * link in the tree is deleted itself, never followed (a folder swapped
+ * for a link meanwhile fails, -ELOOP), and a mount point - another volume
+ * or a bind mount, even one mounted after the caller's check - is never
+ * entered (-EXDEV, said through `failure`). Carries on past failures; a
+ * folder with something left in it stays. `progress` (may be NULL) is
+ * called before each item with its path, false cancels; `failure` (may
+ * be NULL) gets every failure. `max_depth` 0: MAX_DEPTH. 0 or the first
+ * error; `files` and `folders` count what went (a link is a file).
+ */
+struct tree_remove {
+    bool   (*progress)(void *arg, const char *path);
+    void   (*failure)(void *arg, const char *verb, const char *path, int err);
+    void    *arg;
+    int      max_depth;
+    uint64_t files, folders;
+    bool     cancelled;
+};
+int  tree_remove(const char *path, struct tree_remove *t);
 
 /* Move `from` to the new name `to`: a rename when both are on the same
  * volume (instant, nothing copied); otherwise a copy, and the original
