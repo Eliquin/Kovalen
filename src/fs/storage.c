@@ -762,7 +762,11 @@ int storage_forget(struct block_device *disk)
     return err;
 }
 
-int storage_shutdown(void)
+/* storage_shutdown_begin's word to its end: the kept log's volume, left
+ * mounted until the log's last lines are written. */
+static char log_volume[FILE_PATH_MAX];
+
+int storage_shutdown_begin(void)
 {
     /* First: a disk away for a moment (K710) is not waited for any more -
      * the syncs below would otherwise sit out its time-out. */
@@ -773,10 +777,27 @@ int storage_shutdown(void)
     firewall_shutdown(FIREWALL_SHUTDOWN_MS);
     security_logs_close();              /* no more log lines; "stopped cleanly" (K440) */
     random_seed_shutdown();             /* a fresh seed for the next start */
-    logkeep_flush();                    /* the log's last lines, then the rest */
+    logkeep_flush();                    /* the log so far, in case a sync hangs */
     vfs_sync_all();
-    int failures = vfs_unmount_all();
+    /* Every volume but the kept log's: what this finds (a volume still in
+     * use) is said before the log's last write (audit 13: those lines
+     * used to come after it, so only the serial line had them). */
+    if (!logkeep_mount_path(log_volume, sizeof log_volume))
+        log_volume[0] = '\0';
+    return vfs_unmount_all_but(log_volume[0] != '\0' ? log_volume : NULL);
+}
+
+int storage_shutdown_end(void)
+{
+    logkeep_flush();                    /* the log's last lines */
+    int failures = vfs_unmount_all();   /* the log's volume too now */
     block_sync(NULL);
     vault_shutdown();                   /* the encrypted volumes' keys: wiped */
     return failures;
+}
+
+int storage_shutdown(void)
+{
+    storage_shutdown_begin();
+    return storage_shutdown_end();
 }

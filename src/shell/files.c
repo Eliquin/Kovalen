@@ -1480,10 +1480,18 @@ void cmd_fsck(const char *args)
         return;
     char path[FILE_PATH_MAX];
     int err = shell_path(where, path);
+    /* A repair writes: the shutdown waits for it (shell/power.h). */
+    int hold = -1;
+    if (err == 0 && request.repair && (hold = power_hold("fsck repair")) < 0) {
+        kprintf("fsck: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing was "
+                "repaired" : "too much disk work at once; try again later");
+        return;
+    }
     if (err == 0) {
         kprintf("Checking %s%s...\n", path, request.repair ? " (and repairing)" : "");
         err = vfs_with_filesystem(path, run_check, &request);
     }
+    power_release(hold);
     if (err == -EINVAL || err == -ENODEV) {
         kprintf("fsck: %s is not a mounted FAT, exFAT or ext4 volume\n", where);
         return;

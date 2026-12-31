@@ -43,6 +43,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "drivers/acpi/ec_sim_serial.h"
 #include "kernel.h"
 #include "boot/boot_log.h"
 #include "boot/boot_info.h"
@@ -851,6 +852,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     security_service_init();
     session_secure_start();             /* Ctrl+Alt+Del and the lock */
     agents_stop_key_start();            /* Ctrl+Alt+Pause: every agent paused */
+    ec_sim_serial_start();              /* the test kernel only; empty elsewhere */
     start_process_one();
     session_console_thread();
 }

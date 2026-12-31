@@ -50,8 +50,14 @@ activation, timers, cgroup resource limits).
    machine), stops the services in order and then calls `SYS_POWER`; the
    kernel does the last part (K140: the remaining programs, the disks,
    Wi-Fi). The kernel's own shell (the console and the rescue console)
-   asks the same way, as sender 0, and switches the machine off itself
-   if `initk` has not done so within 75 s.
+   and its power policy (the battery empty, the lid, heat) ask the same
+   way, as sender 0, read the answer, and switch the machine off
+   themselves if `initk` refused, does not answer within 5 s, or has not
+   switched off within 75 s. A shutdown that can't wait (the battery
+   empty, heat) is asked for with `INIT_POWER_URGENT`, which only the
+   kernel may add: the services then get 5 s in all, and the kernel waits
+   8 s - also for a shutdown already on its way, which becomes urgent.
+   One shutdown runs at a time (docs/POWER.md, "Shutting down").
 6. **Its port.** The port name `init` is reserved: only process 1 may
    publish it.
 7. **Its log.** `INIT_LOG` puts process 1's lines into the kernel log: its
@@ -261,7 +267,7 @@ knows who asks from the kernel (`sender_pid`), never from the message.
 | `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit, the account it runs as, whether it starts at boot (`INIT_BOOT_ENABLED`, `DISABLED` or `REQUIRED`: it can't be disabled) |
 | `INIT_MSG_START`, `STOP`, `RESTART` | root | change one service |
 | `INIT_MSG_ENABLE`, `DISABLE` | root | start it at boot or not, from the next boot on (section 4); `DISABLE` of a service the system needs is refused, root included (`-EPERM`) |
-| `INIT_MSG_POWER` | root or the foreground program | shut down or restart |
+| `INIT_MSG_POWER` | root or the foreground program | shut down or restart; `-EBUSY` while one is on its way; `INIT_POWER_URGENT` (the kernel only, else `-EINVAL`): the services get 5 s |
 | `INIT_MSG_LOG` | root | one service's last 16 lines, one per answer: `initk`'s lines about it and what its group's processes wrote with `SYS_LOG` |
 
 The `service` command (`service list`, `service status NAME`, `service
