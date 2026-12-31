@@ -1,0 +1,6 @@
+# Kovalen app interface v1, additions frozen as v1.6 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+disk.h:DISK_PLUG 17
+syscall.h:CONSOLE_MODE_GIVE_BACK 7
+syscall.h:CONSOLE_WRITE_FLAGS 1
+syscall.h:CONSOLE_WRITE_SCREEN_ONLY 1
