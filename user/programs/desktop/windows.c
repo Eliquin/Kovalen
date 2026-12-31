@@ -48,6 +48,7 @@
  * program started again cascades as before.
  */
 #include "desktop.h"
+#include "gates.h"
 
 struct window *stack[MAX_WINDOWS];
 int stack_count;
@@ -387,6 +388,32 @@ static void request_buffer(struct window *w)
     client_send(w->client, &m, sizeof m, handle);
 }
 
+bool windows_resize_lost(struct client *c, uint32_t id, uint32_t serial)
+{
+    struct window *w = window_find(id);
+    if (w == NULL || w->client != c || w->next_memory == NULL || w->next_serial != serial)
+        return false;
+    /* The program never got it: unmapped here, or no later resize could
+     * be sent (one would be pending for ever). */
+    memory_unmap(w->next_memory);
+    w->next_memory = NULL;
+    struct gfx_surface none = { 0 };
+    w->next = none;
+    w->resize_owed = true;
+    return true;
+}
+
+void windows_resize_owed(struct client *c)
+{
+    for (int i = 0; i < stack_count; i++) {
+        struct window *w = stack[i];
+        if (w->client == c && w->resize_owed) {
+            w->resize_owed = false;
+            request_buffer(w);          /* its size now; nothing if it has it */
+        }
+    }
+}
+
 /* A program's new pixels need repainting only if the window is on screen:
  * a minimized window that keeps animating (a clock, a game) must not keep
  * the desktop recomposing what nobody can see. Its frame is still
@@ -470,12 +497,13 @@ void window_flipped(struct window *w, uint32_t serial, uint32_t frame)
 /* ------------------------------------------------------- creating -- */
 
 /* Clean up text from a program: no control characters in a title. */
+/* A program's title, made safe to show and to hand on (the window list
+ * gives it to Task Manager and agents): controls a space or U+FFFD, the
+ * direction and invisible characters U+FFFD, bad UTF-8 repaired, never
+ * cut inside a character (gates.h, TEXT; audit 15). */
 static void copy_title(char *dst, const char *src)
 {
-    size_t i = 0;
-    for (; i + 1 < WM_TITLE_MAX && src[i] != '\0'; i++)
-        dst[i] = (uint8_t)src[i] < 0x20 ? ' ' : src[i];
-    dst[i] = '\0';
+    gates_clean_text(src, WM_TITLE_MAX, dst, WM_TITLE_MAX);
 }
 
 /* A program window's contents never get bigger than the screen allows,

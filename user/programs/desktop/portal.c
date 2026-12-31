@@ -52,7 +52,12 @@
  * refused, the dialog died) must wait before it may ask again (ROOT_QUIET:
  * 2 s, doubling to 2 minutes; -EAGAIN meanwhile), so a program can't
  * put the dialog back up as fast as the person closes it and lock them
- * out of their own screen (security review of TK5c, finding 4).
+ * out of their own screen (security review of TK5c, finding 4). The wait
+ * is kept by the kernel's word on the program, not its file name (audit
+ * 15, gates_root_quiet_key): a system program in /bin by its path, every
+ * other program under one shared key - a copy under another name waits
+ * with the rest. The dialog names a system program by its name and any
+ * other by its full path (gates_root_who).
  *
  * AGENTS' QUESTIONS (TK5b; abi/agent.h AGENT_ASK, docs/AGENTS.md 2.4).
  * Every REAP_MS the desktop reads the questions its person's agents are
@@ -79,6 +84,7 @@
 #include "desktop.h"
 #include "wm/choose.h"
 #include "security.h"
+#include "gates.h"
 
 #define PORTAL_PROGRAM  "/bin/portalk"
 #define STARTS          WM_CHOOSE_TOTAL_MAX
@@ -104,7 +110,7 @@ struct ticket {
     uint32_t path_got;
     bool     placed;                    /* its window was put over the app's */
     uint64_t done_at;                   /* T_DONE since (desktop.now)      */
-    char     program[WM_PROGRAM_MAX];   /* the asking program's name (root) */
+    char     quiet[PROCESS_DETAIL_TEXT_MAX];    /* its back-off key (root) */
 };
 
 /* A portal owes nothing more after T_DONE; one still running this long
@@ -121,14 +127,17 @@ struct ticket {
 
 static struct ticket tickets[WM_CHOOSE_TOTAL_MAX];
 
-/* The root dialog's back-off, by program name (the kernel's, so a program
- * can't dodge it by a new pid or a new window title). A full table drops
- * its entry that can ask soonest. */
+/* The root dialog's back-off (audit 15): a system program's by its path
+ * (the kernel's, so a program can't dodge it by a new pid or a new window
+ * title), and one shared by every other program (gates_root_quiet_key:
+ * copies under new names don't each start afresh). A full table drops its
+ * entry that can ask soonest. */
 #define ROOT_QUIET_SLOTS   8
 #define ROOT_QUIET_FIRST   2000ULL      /* ms after the first no           */
 #define ROOT_QUIET_MAX     120000ULL    /* ms, the longest wait            */
 static struct {
-    char     program[WM_PROGRAM_MAX];   /* "": free                        */
+    bool     used;
+    char     key[PROCESS_DETAIL_TEXT_MAX];  /* "": the non-system programs' */
     uint64_t wait;                      /* the current wait, ms            */
     uint64_t until;                     /* desktop.now it may ask again    */
 } root_quiet[ROOT_QUIET_SLOTS];
@@ -146,24 +155,23 @@ static uint64_t start_clock;
 
 /* ------------------------------------------------------------ helpers -- */
 
-static int root_quiet_find(const char *program)
+static int root_quiet_find(const char *key)
 {
     for (int i = 0; i < ROOT_QUIET_SLOTS; i++)
-        if (root_quiet[i].program[0] != '\0' &&
-            strncmp(root_quiet[i].program, program, WM_PROGRAM_MAX) == 0)
+        if (root_quiet[i].used && strcmp(root_quiet[i].key, key) == 0)
             return i;
     return -1;
 }
 
-/* A root dialog for `program` ended without the work done: its next wait
+/* A root dialog for `key` ended without the work done: its next wait
  * doubles. */
-static void root_quiet_note(const char *program)
+static void root_quiet_note(const char *key)
 {
-    int i = root_quiet_find(program);
+    int i = root_quiet_find(key);
     if (i < 0) {
         i = 0;
         for (int k = 0; k < ROOT_QUIET_SLOTS; k++) {
-            if (root_quiet[k].program[0] == '\0') {
+            if (!root_quiet[k].used) {
                 i = k;
                 break;
             }
@@ -171,7 +179,8 @@ static void root_quiet_note(const char *program)
                 i = k;
         }
         memset(&root_quiet[i], 0, sizeof root_quiet[i]);
-        snprintf(root_quiet[i].program, sizeof root_quiet[i].program, "%s", program);
+        root_quiet[i].used = true;
+        strlcpy(root_quiet[i].key, key, sizeof root_quiet[i].key);
     }
     uint64_t wait = root_quiet[i].wait == 0 ? ROOT_QUIET_FIRST : root_quiet[i].wait * 2;
     if (wait > ROOT_QUIET_MAX)
@@ -181,16 +190,16 @@ static void root_quiet_note(const char *program)
 }
 
 /* The work was done: the program starts afresh. */
-static void root_quiet_clear(const char *program)
+static void root_quiet_clear(const char *key)
 {
-    int i = root_quiet_find(program);
+    int i = root_quiet_find(key);
     if (i >= 0)
         memset(&root_quiet[i], 0, sizeof root_quiet[i]);
 }
 
-static bool root_quiet_now(const char *program)
+static bool root_quiet_now(const char *key)
 {
-    int i = root_quiet_find(program);
+    int i = root_quiet_find(key);
     return i >= 0 && desktop.now < root_quiet[i].until;
 }
 
@@ -370,7 +379,9 @@ void portal_choose(struct client *c, const void *data, size_t size)
         answer_app(c->pid, m->request, -EBUSY, m->mode, NULL, -1, 0);
         return;
     }
-    if (root && root_quiet_now(c->program)) {
+    char quiet[PROCESS_DETAIL_TEXT_MAX];
+    gates_root_quiet_key(quiet, sizeof quiet, c->system, c->path);
+    if (root && root_quiet_now(quiet)) {
         answer_app(c->pid, m->request, -EAGAIN, m->mode, NULL, -1, 0);
         return;
     }
@@ -393,16 +404,18 @@ void portal_choose(struct client *c, const void *data, size_t size)
     snprintf(mode_text, sizeof mode_text, "%u", (unsigned)m->mode);
     /* The title is the program's to set, so the program's name (which
      * the kernel gives) is shown with it: "Notes (notepad)". */
-    char who[WM_TITLE_MAX + WM_PROGRAM_MAX + 4];
-    if (w != NULL && w->title[0] != '\0' && strcmp(w->title, c->program) != 0) {
+    char who[PROCESS_DETAIL_TEXT_MAX + WM_TITLE_MAX + 4];
+    if (root) {
         /* For root work the kernel's name comes first, so a title can't
          * pose as another program ("Settings" from "evil" reads
-         * "evil (Settings)"; review finding 8). */
-        if (root)
-            snprintf(who, sizeof who, "%s (%s)", c->program, w->title);
-        else
-            snprintf(who, sizeof who, "%s (%s)", w->title, c->program);
-    } else
+         * "evil (Settings)"; review finding 8), and a program not of the
+         * system is named by its whole path, so a copy at ~/apps/settings
+         * can't pass for the system's Settings (audit 15). */
+        gates_root_who(who, sizeof who, c->system, c->program, c->path,
+                       w != NULL ? w->title : NULL);
+    } else if (w != NULL && w->title[0] != '\0' && strcmp(w->title, c->program) != 0)
+        snprintf(who, sizeof who, "%s (%s)", w->title, c->program);
+    else
         snprintf(who, sizeof who, "%s", c->program);
     const char *argv[] = { PORTAL_PROGRAM, "choose", ticket_text, mode_text, who, c->program,
                            m->types, m->name, start };
@@ -450,7 +463,7 @@ void portal_choose(struct client *c, const void *data, size_t size)
     t->mode = m->mode;
     t->portal_pid = pid;
     t->finish_port = -1;
-    snprintf(t->program, sizeof t->program, "%s", c->program);
+    strlcpy(t->quiet, quiet, sizeof t->quiet);
 }
 
 void portal_save_finish(struct client *c, const void *data, size_t size)
@@ -490,7 +503,7 @@ void portal_client_gone(int64_t pid)
         if (t->state == T_FREE || t->app_pid != pid)
             continue;
         if (t->state == T_ASKED && t->mode == WM_CHOOSE_ROOT)
-            root_quiet_note(t->program);    /* quitting doesn't skip the wait */
+            root_quiet_note(t->quiet);    /* quitting doesn't skip the wait */
         if (t->state == T_ASKED && !t->ended) {
             if (t->finish_port >= 0) {
                 /* A Save's portal (K485): the person may have just
@@ -582,9 +595,9 @@ bool portal_message(int64_t pid, const void *data, size_t size, int handle)
                 handle_close(handle);
             handle = -1;
             if (status == 0)
-                root_quiet_clear(t->program);
+                root_quiet_clear(t->quiet);
             else
-                root_quiet_note(t->program);
+                root_quiet_note(t->quiet);
         } else if (status == 0 &&
                    (handle < 0 || !wm_path_piece_whole(t->path, t->path_got, m->path_length) ||
                     (t->mode == WM_CHOOSE_SAVE && t->finish_port < 0)))
@@ -695,7 +708,7 @@ void portal_reap(void)
         if (owes && desktop.now - t->ended_at < ENDED_GRACE_MS)
             continue;
         if (t->state == T_ASKED && t->mode == WM_CHOOSE_ROOT)
-            root_quiet_note(t->program);    /* the dialog died unanswered */
+            root_quiet_note(t->quiet);    /* the dialog died unanswered */
         if (t->app_pid != 0) {
             if (t->state == T_ASKED)
                 answer_app(t->app_pid, t->request, -EPIPE, t->mode, NULL, -1, 0);
@@ -750,9 +763,12 @@ void portal_root_guard(void)
 
 /* ------------------------------------------------ agents' questions -- */
 
-/* Windows up at once (two agents asking together is already a lot; the
- * rest wait their turn, their time running). */
-#define ASKING_MAX      2
+/* Windows up at once: two agents' questions (two agents asking together
+ * is already a lot; the rest wait their turn, their time running) and,
+ * beside them, two of the microphone's and camera's (audit 15: they shared
+ * two places, so agents asking could keep the person from answering the
+ * app they had just opened). gates.h, ASKING. */
+#define ASKING_MAX      GATES_ASKING_MAX
 /* Questions already shown or answered here (a question is shown once). */
 #define ASKED_KEPT      32
 
@@ -823,6 +839,25 @@ static bool asking_place(int64_t pid, struct gfx_rect *frame)
     return true;
 }
 
+/* A free place for a question window of this kind (gates_asking_room),
+ * or -1: the rest wait their turn. */
+static int asking_slot(bool device)
+{
+    unsigned agents = 0, devices = 0;
+    int free_slot = -1;
+    for (int j = 0; j < ASKING_MAX; j++) {
+        if (askings[j].question == 0) {
+            if (free_slot < 0)
+                free_slot = j;
+        } else if (askings[j].device != 0) {
+            devices++;
+        } else {
+            agents++;
+        }
+    }
+    return free_slot >= 0 && gates_asking_room(agents, devices, device) ? free_slot : -1;
+}
+
 static const struct agent_question *question_find(long n, uint32_t id)
 {
     for (long i = 0; i < n && i < AGENTS_MAX; i++)
@@ -869,10 +904,7 @@ void portal_agents(void)
             asked_add(q->id);
             continue;
         }
-        int slot = -1;
-        for (int j = 0; j < ASKING_MAX && slot < 0; j++)
-            if (askings[j].question == 0)
-                slot = j;
+        int slot = asking_slot(false);
         if (slot < 0)
             break;                              /* the rest wait their turn */
         char id[16];
@@ -896,8 +928,8 @@ void portal_agents(void)
  * record") or for the camera (CAMERA_ASK; docs/CAMERA.md): the kernel
  * keeps the question, this shows it in a system window (`portalk mic ID`,
  * `portalk camera ID`), the only program whose answer the kernel takes.
- * The same slots as the agents' questions: two windows at most, each
- * question shown once; a window whose question ended (answered, run out)
+ * Places of their own beside the agents' questions (ASKING_MAX): two
+ * windows at most, each question shown once; a window whose question ended (answered, run out)
  * is closed. The two kernels' question records have one layout (micask.h
  * checks it; here only id, uid and program are read). */
 enum { ASK_MIC = 1, ASK_CAMERA = 2 };
@@ -981,10 +1013,7 @@ static void portal_device(int kind)
         const struct device_question *q = &qs[k];
         if (q->uid != desktop.uid || device_asked_before(kind, q->id))
             continue;
-        int slot = -1;
-        for (int j = 0; j < ASKING_MAX && slot < 0; j++)
-            if (askings[j].question == 0)
-                slot = j;
+        int slot = asking_slot(true);
         if (slot < 0)
             break;                              /* the rest wait their turn */
         char id[16];

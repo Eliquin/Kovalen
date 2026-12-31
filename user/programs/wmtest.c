@@ -66,6 +66,17 @@
  *   wmtest snip-stranger  a program that is not Snip asks for a snip
  *                   (src/proc/desktop_snip_test.c): refused "not Snip",
  *                   no capture (exit 3: not even connected, as an agent)
+ *   wmtest agent-desktop ID / lock-now / lock-ask / hello-hold N / hello-lib /
+ *          late-create / choose-guarded / busy-keys   the desktop's trust
+ *                   gates (src/proc/desktop_gates_test.c, audit 15): an
+ *                   agent's program given the desktop's port refused all
+ *                   but its own; the lock asked from the background and
+ *                   from our window after a key press; connections of one
+ *                   program held to its limit, the refusal said at once; a
+ *                   window whose answer nobody waits for closed by the
+ *                   library; the chooser's window not closed or hidden by
+ *                   a program; key releases and a new buffer not lost to
+ *                   a busy program's full backlog
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -3031,6 +3042,295 @@ static int keys_fit_mode(const char *path)
     return failures > 0;
 }
 
+/* ------------------------------------------- audit 15: the trust gates -- */
+
+/* `wmtest agent-desktop` - run FOR AN AGENT, with the desktop's port as
+ * its handle 0 (a person's program could hand one over; the kernel test
+ * does: src/proc/desktop_gates_test.c). The desktop allows what is
+ * labelled for agents (a hello) and refuses the rest per request: a
+ * window (-EACCES), an action on the person's window (ID: -EACCES,
+ * and it never got a close), the window list (no entry comes), the lock
+ * (the kernel test reads the desktop's log). Exit 0 if all held. */
+static int agent_desktop_mode(const char *target_id)
+{
+    server = 0;                         /* the port we were given */
+    events = port_create();
+    CHECK(events >= 0);
+    if (events < 0)
+        return 1;
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    struct wm_hello hello = { { WM_HELLO, 0 }, WM_PROTOCOL_VERSION, 0 };
+    CHECK(port_send(server, &hello, sizeof hello, events, RIGHT_SEND) == 0);
+    CHECK(expect(WM_EV_WELCOME, data, &info, ANSWER_MS) == sizeof(struct wm_ev_welcome));
+    /* A window: refused with -EACCES, said at once. */
+    struct wm_create c;
+    memset(&c, 0, sizeof c);
+    c.header.type = WM_CREATE;
+    c.request = 77;
+    c.width = 200;
+    c.height = 100;
+    snprintf(c.title, sizeof c.title, "Agent window");
+    send(&c, sizeof c);
+    uint64_t deadline = uptime_ms() + ANSWER_MS;
+    bool refused = false, created = false;
+    while (!refused && !created && uptime_ms() < deadline) {
+        long n = receive(data, &info, deadline - uptime_ms());
+        if (n <= 0)
+            break;
+        const struct wm_header *h = (const void *)data;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        if (h->type == WM_EV_CREATED)
+            created = true;
+        if (h->type == WM_EV_FAILED && n >= (long)sizeof(struct wm_ev_failed)) {
+            const struct wm_ev_failed *f = (const void *)data;
+            refused = f->request == 77 && f->error == -EACCES;
+        }
+    }
+    CHECK(refused && !created);
+    /* The person's window (its id from the kernel test: an agent reads
+     * no file without a grant): no close, no minimize. */
+    uint32_t target = 0;
+    for (const char *t = target_id; *t >= '0' && *t <= '9'; t++)
+        target = target * 10 + (uint32_t)(*t - '0');
+    CHECK(target != 0);
+    struct wm_window_action act = { { WM_WINDOW_ACTION, target }, WM_ACTION_CLOSE, 5 };
+    send(&act, sizeof act);
+    long n = expect(WM_EV_ACTION_DONE, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_action_done));
+    if (n == sizeof(struct wm_ev_action_done))
+        CHECK(((const struct wm_ev_action_done *)data)->error == -EACCES);
+    act.action = WM_ACTION_MINIMIZE;
+    act.request = 6;
+    send(&act, sizeof act);
+    n = expect(WM_EV_ACTION_DONE, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_action_done) &&
+          ((const struct wm_ev_action_done *)data)->error == -EACCES);
+    /* The window list: nothing of the person's. */
+    struct wm_list_windows list = { { WM_LIST_WINDOWS, 0 }, 9, 0 };
+    send(&list, sizeof list);
+    CHECK(expect(WM_EV_WINDOW, data, &info, 800) == 0);
+    /* The lock: refused (the log says so). */
+    struct wm_header lock = { WM_LOCK, 0 };
+    send(&lock, sizeof lock);
+    sleep_ms(300);
+    return failures == 0 ? 0 : 1;
+}
+
+/* `wmtest lock-now`: Settings' Lock Now from a program the person isn't
+ * using (no window at all). `wmtest lock-ask`: from our window, right
+ * after the person's key press in it - and once more at once. The kernel
+ * test reads which the desktop took from its log. */
+#define LOCK_UP "/tmp/wmtest-lock.up"
+static int lock_mode(bool ask)
+{
+    if (!ask) {
+        CHECK(wm_lock_screen() == 0);
+        sleep_ms(200);
+        return failures == 0 ? 0 : 1;
+    }
+    struct wm_window *w = plain_window("wmtest lock", 240, 140);
+    if (w == NULL)
+        return 1;
+    write_file(LOCK_UP, "");
+    struct wm_event e;
+    bool pressed = false;
+    uint64_t deadline = uptime_ms() + 20000;
+    while (!pressed && uptime_ms() < deadline)
+        if (wm_wait_event(&e, deadline - uptime_ms()) == 1 && e.type == WM_EVENT_KEY &&
+            e.input.action == KEY_ACTION_PRESS)
+            pressed = true;
+    CHECK(pressed);
+    CHECK(wm_lock_screen() == 0);
+    CHECK(wm_lock_screen() == 0);           /* again at once: refused */
+    sleep_ms(300);
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
+/* `wmtest hello-hold N`: one connection, by hand, kept until
+ * /tmp/wmtest-hold.done; writes /tmp/wmtest-hold.N with 0 (welcome) or the
+ * refusal's error. `wmtest hello-lib`: the same through wm_connect,
+ * writing its result - a refusal must come at once, not after the
+ * library's time-out. */
+#define HOLD_FILE "/tmp/wmtest-hold."
+#define HOLD_DONE "/tmp/wmtest-hold.done"
+static int hello_hold_mode(const char *n)
+{
+    server = port_lookup(WM_PORT_NAME);
+    events = port_create();
+    CHECK(server >= 0 && events >= 0);
+    if (server < 0 || events < 0)
+        return 1;
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    struct wm_hello hello = { { WM_HELLO, 0 }, WM_PROTOCOL_VERSION, 0 };
+    CHECK(port_send(server, &hello, sizeof hello, events, RIGHT_SEND) == 0);
+    int result = -ETIMEDOUT;
+    uint64_t deadline = uptime_ms() + ANSWER_MS;
+    while (result == -ETIMEDOUT && uptime_ms() < deadline) {
+        long got = receive(data, &info, deadline - uptime_ms());
+        if (got <= 0)
+            break;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        const struct wm_header *h = (const void *)data;
+        if (h->type == WM_EV_WELCOME)
+            result = 0;
+        else if (h->type == WM_EV_FAILED && got >= (long)sizeof(struct wm_ev_failed))
+            result = ((const struct wm_ev_failed *)data)->error;
+    }
+    char path[48], text[16];
+    snprintf(path, sizeof path, HOLD_FILE "%s", n);
+    snprintf(text, sizeof text, "%d", result);
+    write_file(path, text);
+    for (int i = 0; i < 1200 && !exists(HOLD_DONE); i++)
+        sleep_ms(50);
+    return 0;
+}
+
+static int hello_lib_mode(void)
+{
+    uint64_t start = uptime_ms();
+    int r = wm_connect();
+    uint64_t took = uptime_ms() - start;
+    char text[32];
+    snprintf(text, sizeof text, "%d %lu", r, (unsigned long)took);
+    write_file(HOLD_FILE "lib", text);
+    return 0;
+}
+
+/* `wmtest late-create`: a window, then a second WM_CREATE sent behind the
+ * library's back - as a create whose answer came after the library had
+ * given up (its time-out). The library, not waiting for it, must close
+ * the window the desktop made: we have one window, not two. */
+static int late_create_mode(void)
+{
+    struct wm_window *w = plain_window("wmtest late", 200, 120);
+    if (w == NULL)
+        return 1;
+    int desk = port_lookup(WM_PORT_NAME);
+    CHECK(desk >= 0);
+    struct wm_create c;
+    memset(&c, 0, sizeof c);
+    c.header.type = WM_CREATE;
+    c.request = 0x7FFF0001u;            /* no request of the library's */
+    c.width = 150;
+    c.height = 90;
+    snprintf(c.title, sizeof c.title, "wmtest orphan");
+    CHECK(port_send(desk, &c, sizeof c, NO_HANDLE, 0) == 0);
+    handle_close(desk);
+    struct wm_event e;
+    uint64_t deadline = uptime_ms() + 1500;
+    while (uptime_ms() < deadline)
+        (void)wm_wait_event(&e, deadline - uptime_ms());
+    static struct wm_window_entry list[64];
+    long n = wm_list_windows(list, 64);
+    int mine = 0, orphans = 0;
+    for (long i = 0; i < n; i++)
+        if (list[i].pid == getpid()) {
+            mine++;
+            orphans += strcmp(list[i].title, "wmtest orphan") == 0;
+        }
+    printf("wmtest late-create: %d window(s) of ours, %d orphan(s)\n", mine, orphans);
+    CHECK(mine == 1 && orphans == 0);
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
+/* `wmtest choose-guarded`: the file chooser up for us; then, as any
+ * program of the person could, we try to close and hide its window (the
+ * person's to answer: -EPERM) and bring it forward (allowed). The kernel
+ * test then cancels it (Esc). */
+static int choose_guarded_mode(void)
+{
+    struct wm_window *w = plain_window("wmtest guarded", 240, 140);
+    if (w == NULL)
+        return 1;
+    CHECK(wm_choose(w, 1, WM_CHOOSE_OPEN, "/tmp", "", "") == 0);
+    static struct wm_window_entry list[64];
+    uint32_t chooser = 0;
+    for (int tries = 0; tries < 80 && chooser == 0; tries++) {
+        long n = wm_list_windows(list, 64);
+        for (long i = 0; i < n; i++)
+            if (strcmp(list[i].program, "portalk") == 0)
+                chooser = list[i].id;
+        if (chooser == 0)
+            sleep_ms(100);
+    }
+    CHECK(chooser != 0);
+    if (chooser != 0) {
+        int closed = wm_window_control(chooser, WM_ACTION_CLOSE);
+        int hidden = wm_window_control(chooser, WM_ACTION_MINIMIZE);
+        int raised = wm_window_control(chooser, WM_ACTION_ACTIVATE);
+        printf("wmtest choose-guarded: close %d, minimize %d, activate %d\n", closed, hidden,
+               raised);
+        CHECK(closed == -EPERM && hidden == -EPERM && raised == 0);
+    }
+    write_file("/tmp/wmtest-choose.step1", "");     /* the kernel test presses Esc */
+    struct wm_event e;
+    bool got = wait_for(WM_EVENT_CHOSEN, &e, 30000);
+    CHECK(got && e.choose.status == -ECANCELED);
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
+/* `wmtest busy-keys`: the person holds thirteen keys in our window
+ * (A..M), then we read nothing for a while (busy, not hung) while the
+ * kernel test turns the wheel over us a few hundred times - our queue and
+ * the desktop's backlog for us fill - lets go of A..L and maximizes the
+ * window (Super+Up). When we read again we must see the twelve releases
+ * (they have places of their own in the backlog) and get the maximized
+ * window's buffer (lost with its message, it is sent again once the
+ * backlog drains). */
+#define BUSY_UP   "/tmp/wmtest-busy.up"
+#define BUSY_DEAF "/tmp/wmtest-busy.deaf"
+#define BUSY_DONE "/tmp/wmtest-busy.done"
+static int busy_keys_mode(void)
+{
+    int err = 0;
+    struct wm_window *w = wm_window_open("wmtest busy", 600, 400, WM_FLAG_RESIZABLE, "app", &err);
+    CHECK(w != NULL);
+    if (w == NULL)
+        return 1;
+    gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x60, 0x90));
+    CHECK(wm_window_present(w, NULL, 0) == 0);
+    write_file(BUSY_UP, "");
+    struct wm_event e;
+    bool m_down = false;
+    uint64_t deadline = uptime_ms() + 20000;
+    while (!m_down && uptime_ms() < deadline)
+        if (wm_wait_event(&e, deadline - uptime_ms()) == 1 && e.type == WM_EVENT_KEY &&
+            e.input.action == KEY_ACTION_PRESS && e.input.key == KEY_M)
+            m_down = true;
+    CHECK(m_down);
+    write_file(BUSY_DEAF, "");
+    for (int i = 0; i < 200 && !exists(BUSY_DONE); i++)
+        sleep_ms(50);                   /* deaf: busy, as a long load */
+    sleep_ms(200);
+    int releases = 0;
+    int32_t width = 0;
+    deadline = uptime_ms() + 4000;
+    while (uptime_ms() < deadline) {
+        if (wm_wait_event(&e, 100) != 1)
+            continue;
+        if (e.type == WM_EVENT_KEY && e.input.action == KEY_ACTION_RELEASE &&
+            e.input.key >= KEY_A && e.input.key <= KEY_L)
+            releases++;
+        if (e.type == WM_EVENT_RESIZE) {
+            width = e.width;
+            gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x60, 0x90));
+            (void)wm_window_present(w, NULL, 0);
+        }
+    }
+    printf("wmtest busy-keys: %d of 12 releases, maximized to width %d\n", releases, (int)width);
+    CHECK(releases == 12);
+    CHECK(width > 600);
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     int r;
@@ -3089,6 +3389,22 @@ int main(int argc, char **argv)
         r = keys_stranger_mode();
     else if (argc == 2 && strcmp(argv[1], "move-body") == 0)
         r = move_body_mode();
+    else if (argc == 3 && strcmp(argv[1], "agent-desktop") == 0)
+        r = agent_desktop_mode(argv[2]);
+    else if (argc == 2 && strcmp(argv[1], "lock-now") == 0)
+        r = lock_mode(false);
+    else if (argc == 2 && strcmp(argv[1], "lock-ask") == 0)
+        r = lock_mode(true);
+    else if (argc == 3 && strcmp(argv[1], "hello-hold") == 0)
+        r = hello_hold_mode(argv[2]);
+    else if (argc == 2 && strcmp(argv[1], "hello-lib") == 0)
+        r = hello_lib_mode();
+    else if (argc == 2 && strcmp(argv[1], "late-create") == 0)
+        r = late_create_mode();
+    else if (argc == 2 && strcmp(argv[1], "choose-guarded") == 0)
+        r = choose_guarded_mode();
+    else if (argc == 2 && strcmp(argv[1], "busy-keys") == 0)
+        r = busy_keys_mode();
     else if (argc == 2 && strcmp(argv[1], "islands") == 0)
         r = islands_mode();
     else if (argc == 2 && strcmp(argv[1], "mag-stranger") == 0)
@@ -3107,7 +3423,9 @@ int main(int argc, char **argv)
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
                "              choose-gone | choose-full | fill N | fill-big N |\n"
                "              keys-target [NAME] | keys-start [now] | keys-stranger | move-body |\n"
-               "              islands | mag-stranger | snip-stranger]\n"
+               "              islands | mag-stranger | snip-stranger | agent-desktop ID |\n"
+               "              lock-now | lock-ask | hello-hold N | hello-lib | late-create |\n"
+               "              choose-guarded | busy-keys]\n"
                "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");

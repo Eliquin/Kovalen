@@ -22,7 +22,7 @@
 struct stack app_stacks[STACK_MAX];
 int app_stack_count;
 
-static bool pinned[64];
+static bool pinned[APPS_CATALOG_MAX];   /* every app of the catalog (audit 15) */
 static bool loaded;
 
 static const char *app_key(int a)
@@ -80,11 +80,11 @@ static void load(void)
     loaded = true;
     struct settings *s = desktop.settings;
     const char *list = s != NULL ? settings_get_string(s, "apps", "pinned", NULL) : NULL;
-    for (int a = 0; a < app_count && a < 64; a++)
+    for (int a = 0; a < app_count && a < APPS_CATALOG_MAX; a++)
         pinned[a] = list == NULL && apps[a].pinned;
     if (list != NULL) {
-        int found[64];
-        int n = parse_list(list, found, 64);
+        int found[APPS_CATALOG_MAX];
+        int n = parse_list(list, found, APPS_CATALOG_MAX);
         for (int i = 0; i < n; i++)
             pinned[found[i]] = true;
     }
@@ -130,8 +130,8 @@ static void save(void)
     if (s == NULL)
         return;
     char text[LIST_MAX];
-    int list[64], n = 0;
-    for (int a = 0; a < app_count && a < 64; a++)
+    int list[APPS_CATALOG_MAX], n = 0;
+    for (int a = 0; a < app_count && a < APPS_CATALOG_MAX; a++)
         if (pinned[a])
             list[n++] = a;
     write_list(text, sizeof text, list, n);
@@ -172,12 +172,12 @@ void stacks_forget(void)
 bool app_pinned(int a)
 {
     load();
-    return a >= 0 && a < app_count && a < 64 && pinned[a];
+    return a >= 0 && a < app_count && a < APPS_CATALOG_MAX && pinned[a];
 }
 
 bool app_pinnable(int a)
 {
-    return a >= 0 && a < app_count && a < 64 && apps[a].internal == NULL;
+    return a >= 0 && a < app_count && a < APPS_CATALOG_MAX && apps[a].internal == NULL;
 }
 
 void app_set_pinned(int a, bool on)

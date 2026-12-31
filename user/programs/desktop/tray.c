@@ -27,8 +27,13 @@
  * files.
  */
 #include "desktop.h"
+#include "gates.h"
 
-#define TRAY_MAX    16
+/* Room for every program to have an icon (audit 15: 16 places, four a
+ * program, so four programs filled it): a program's first icon needs one
+ * free place, its later ones wait for room beyond GATES_TRAY_KEEP. */
+#define TRAY_MAX    32
+_Static_assert(TRAY_MAX > GATES_TRAY_KEEP + WM_TRAY_PER_PROGRAM, "room for many programs");
 #define COLUMNS     4
 #define CELL        40
 #define PAD         10
@@ -40,7 +45,10 @@ struct tray_item {
     struct client      *client;
     uint32_t            id;
     const struct app_icon  *icon;
-    char                tooltip[WM_TRAY_TIP_MAX];
+    /* "program: tooltip" - the kernel's name of the program first, so an
+     * icon can't pose as one of the system's indicators ("Wi-Fi"); the
+     * program's text cleaned (gates_clean_text). */
+    char                tooltip[WM_PROGRAM_MAX + 2 + GFX_TEXT_SAFE_SIZE(WM_TRAY_TIP_MAX)];
     struct wm_tray_menu_item menu[WM_TRAY_MENU_ITEMS];
     int                 menu_count;
 };
@@ -291,24 +299,54 @@ static struct tray_item *find(const struct client *c, uint32_t id)
     return NULL;
 }
 
+/* A program's refused icon, in the log once per program (it may keep
+ * asking): the rule that said no. */
+static void refused(struct client *c, int error)
+{
+    if (c->tray_told)
+        return;
+    c->tray_told = true;
+    program_log(LOG_PROBLEM, "desktop: %s's tray icon refused: %s", c->path,
+                error == -EPERM ? "only the person's own programs (or root's) put icons in "
+                                  "the tray"
+                                : "the tray has no room for another icon of that program");
+}
+
 void tray_set(struct client *c, const struct wm_tray_set *m)
 {
     if (m->id >= WM_TRAY_PER_PROGRAM)
         return;
     struct tray_item *it = find(c, m->id);
     if (it == NULL) {
-        for (int i = 0; i < TRAY_MAX && it == NULL; i++)
-            if (!items[i].used)
-                it = &items[i];
-        if (it == NULL)
-            return;                     /* full: the program just has none */
+        unsigned free_places = 0, mine = 0;
+        struct tray_item *slot = NULL;
+        for (int i = 0; i < TRAY_MAX; i++) {
+            if (!items[i].used) {
+                free_places++;
+                if (slot == NULL)
+                    slot = &items[i];
+            } else if (items[i].client == c) {
+                mine++;
+            }
+        }
+        int admit = gates_tray_admit(free_places, mine, c->uid, desktop.uid);
+        if (admit < 0 || slot == NULL) {
+            refused(c, admit < 0 ? admit : -ENOSPC);
+            return;
+        }
+        it = slot;
         memset(it, 0, sizeof *it);
         it->used = true;
         it->client = c;
         it->id = m->id;
     }
     it->icon = icon_get(m->icon[0] != '\0' ? m->icon : "app");
-    strlcpy(it->tooltip, m->tooltip, sizeof it->tooltip);
+    char tip[GFX_TEXT_SAFE_SIZE(WM_TRAY_TIP_MAX)];
+    gates_clean_text(m->tooltip, sizeof m->tooltip, tip, sizeof tip);
+    if (tip[0] != '\0')
+        snprintf(it->tooltip, sizeof it->tooltip, "%s: %s", c->program, tip);
+    else
+        snprintf(it->tooltip, sizeof it->tooltip, "%s", c->program);
     changed();
 }
 
@@ -318,9 +356,12 @@ void tray_set_menu(struct client *c, const struct wm_tray_menu *m)
     if (it == NULL)
         return;                         /* the icon first */
     int n = m->count > WM_TRAY_MENU_ITEMS ? WM_TRAY_MENU_ITEMS : (int)m->count;
-    memcpy(it->menu, m->items, sizeof it->menu);
-    for (int i = 0; i < WM_TRAY_MENU_ITEMS; i++)
-        it->menu[i].label[WM_TRAY_LABEL_MAX - 1] = '\0';
+    for (int i = 0; i < WM_TRAY_MENU_ITEMS; i++) {
+        it->menu[i].flags = m->items[i].flags;
+        /* cleaned as a title is (gates.h, TEXT) */
+        gates_clean_text(m->items[i].label, sizeof m->items[i].label, it->menu[i].label,
+                         sizeof it->menu[i].label);
+    }
     it->menu_count = n;
 }
 

@@ -1541,7 +1541,10 @@ carries this into apps:
   a .kapp, remove an app (optionally with everyone's data), create an
   account, delete an account (optionally with its home). The desktop
   starts `/bin/portalk root ...` as the person; the dialog (portalk
-  rootask.c, golden images in both themes) says who asks and for what,
+  rootask.c, golden images in both themes) says who asks and for what
+  (who by the kernel's word: a system program in /bin by its name, any
+  other by its full path, then the title it gave in brackets, so a
+  program can't pose as another by its file name or title; audit 15),
   and takes root's password - and for a new account its password, twice.
   The program never sees a password: it hears 0, -ECANCELED or -EIO (the
   job ran and failed; the dialog showed the job's last line), and looks

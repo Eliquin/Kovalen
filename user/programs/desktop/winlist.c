@@ -186,6 +186,14 @@ void winlist_action(struct client *c, const struct wm_window_action *m)
          * only: no program closes, hides or moves it for them (security
          * review of TK5c, finding 5). */
         error = -EPERM;
+    } else if ((w->system || w->client == NULL) && m->action != WM_ACTION_ACTIVATE &&
+               m->action != WM_ACTION_RESTORE) {
+        /* The system's own windows - the file chooser, the agents' and
+         * the microphone's and camera's questions (portal windows), the
+         * desktop's own dialogs - are the person's to answer: a program
+         * may bring one forward, never close it (that cancels or denies
+         * for the person) or hide it (audit 15). */
+        error = -EPERM;
     } else {
         switch (m->action) {
         case WM_ACTION_ACTIVATE:
