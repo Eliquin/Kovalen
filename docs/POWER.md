@@ -224,6 +224,18 @@ confirmed by measuring on the Legion:
   while connected (its own safety interval, `POLL_IRQ_SAFETY_MS`; K399's
   power save work is where that changes).
 
+- **The desktop's polls share one beat** (audit 15, r4 X8;
+  `user/programs/desktop/main.c`, THE BEAT). Finished programs, the
+  agents', microphone and camera lists, the settings file, the battery,
+  the network status, the volume, the Desktop folder and transferk's watch
+  each counted their own "1 s (or 2 s) from now", out of step, so an idle
+  desktop woke several times a second. They now run on one beat of 1 s of
+  uptime (`desk_beat_after`), a wait of a second or more ends on it, and
+  compose.c draws nothing when nothing changes: the idle desktop wakes
+  about once a second (KTEST `desktop_left_alone_wakes_at_most_once_a_second`
+  counts it with this kit's counters over 10 s on QEMU: 24 wake-ups before, 10 after). What could
+  be events instead of polls is K1362.
+
 ## Where to see it
 
 - **System Monitor → Power** (Ctrl+4). Its cards:
@@ -259,6 +271,10 @@ confirmed by measuring on the Legion:
   of every 30 s (one AML method through the embedded controller). The
   recorder itself shows up in the wake-up list, as the shell thread, at
   about 1/s.
+- **`power state [--json]`** in the terminal: what a shutdown on its way
+  is doing (phase, action, urgent, who asked, since when, what it waits
+  for) and how the last one ended, from HWINFO_POWER's `shutdown`
+  (K1101, K1105; see "Shutting down and restarting").
 
 ## Measuring on the Legion
 
@@ -329,10 +345,10 @@ who asked, and waits for it.
 | Phase | What happens | Budget (normal / urgent) |
 |---|---|---|
 | asked | `initk` stops the services in order; its answer is read (a refusal, no answer in 5 s or no `initk`: the kernel saves at once) | 75 s / 8 s, then the kernel saves itself |
-| programs | no program starts any more (`-EBUSY`); every program gets SIGTERM, the rest are killed - all of them, paged by pid | 5 s + 2 s / 1 s + 1 s |
-| work | the disk manager's job (a check is cancelled; a job that writes runs to its end, K1212), the console's `fsck repair` (stops between folders or entry sets, what it fixed written, the volume left for the next repair), `image` and `recover` (they stop at their next step, their state saved), disks still claimed | 30 s / 3 s |
+| programs | no program starts any more (`ESHUTTINGDOWN`, "the computer is shutting down"; K1106); every program gets SIGTERM, the rest are killed - all of them, paged by pid | 5 s + 2 s / 1 s + 1 s |
+| work | the disk manager's job (a check is cancelled; a repair stops at its next safe point, what it fixed written, K1212; another job that writes runs to its end), the console's `fsck repair` (stops between folders or entry sets, what it fixed written, the volume left for the next repair), `image` and `recover` (they stop at their next step, their state saved), disks still claimed | 30 s / 3 s |
 | network | the access point told goodbye | 0.5 s |
-| storage | every volume written and unmounted, the kept log's volume last, so the busy-volume warning and the phase times are in `kernel.log` | the save's deadline |
+| storage | every volume written and unmounted, the kept log's volume last, so the busy-volume warning and the phase times are in `kernel.log`; a write that failed is said (below) | the save's deadline |
 | disks | the disks told the power is going | the save's deadline |
 | hold | "Shutting down..." stays up 2 s from the start of the save (the owner's choice) | 0 |
 | off | power off or reset; without ACPI power-off every CPU halts | 10 s, then "It is now safe to turn off the computer" |
@@ -361,13 +377,62 @@ way urgent. An urgent switch-off that comes while a restart is on its way
 makes it a switch-off, also when `initk` asks for the restart afterwards:
 a machine never restarts on an empty battery (logged; K1214). While a
 shutdown is on its way the kernel console takes no commands, and kernel
-disk work (`power_hold`) is refused.
+disk work (`power_hold`), new programs and disk jobs are refused with
+`ESHUTTINGDOWN` (142, "the computer is shutting down"; K1106, app
+interface v1.8): a program or agent can tell it from an ordinary busy
+resource (`EBUSY`) and knows not to try again. musl programs see `EBUSY`
+(docs/MUSL.md). A second shutdown request (`INIT_POWER`) still answers
+`EBUSY`: it joins the one on its way, which is not a refusal.
+
+**A failed final write is said (K1104).** The storage phase keeps the
+result of every write (each volume's sync, every disk's cache and
+flush) and asks the block layer which disks still hold failed or lost
+writes. When any failed, the log says so with the disks' names
+(`Power: not everything could be written to the disks (usb0); what was
+not is lost, and the volumes may need a check at the next start`), the
+shutdown screen shows a second line ("Not everything could be written to
+the disks (usb0).") for at least 2 s more, and the record below keeps
+it. A clean save logs "every volume was unmounted; their data was
+written" only when it was.
+
+**The record of the last shutdown (K1105).** `Kovalen/Logs/shutdown.rec`
+on the kept log's volume (192 bytes, CRC-32 checked; src/lib/
+shutdown_record.c, fuzzed by `make fuzz-boot` target `shutrec`) is
+written power-cut-safe (vfs_save_atomic) by a thread of its own, so a
+stuck disk never holds the shutdown: at each start it reads the record
+and writes "running"; the save writes "saving" as each phase starts
+(with what the work phase waits for), "done" at its end (urgent, the
+disks with unwritten data, busy volumes), or "cut" with the phase and
+what it waited for when the deadline ends it. The next start reads it,
+logs one line (`Last shutdown: cut by its deadline while waiting for
+disk work to end (the USB disk's job)`) and keeps it for programs: a
+record still saying "running" means the computer stopped without a
+shutdown (power loss, a hang, the power button held), "saving" that it
+went off during the save. A damaged record is said as damaged, never
+half used.
+
+**What a shutdown is doing, for programs (K1101).** `HWINFO_POWER`
+version 4 (app interface v1.8) adds `struct hwinfo_shutdown`: the phase
+now (`HWINFO_SHUTDOWN_PHASE_*`, as above), the action, urgent, who asked,
+since when (the save and the phase) and what the work phase waits for -
+and the last shutdown's record as read at this start (`last`: not read
+yet, none, stopped without a shutdown, cut while saving, cut by its
+deadline, done, damaged). `power state` shows both (`--json` for agents
+and scripts). Nothing in it needs root; the names of the asking program
+and the disk work are what the console already shows.
 
 Tests: `make test-one KTEST=shutdown` (`src/shell/power_test.c`: one save
 for requests from every path at once, the console joining, `initk`'s
 answer, the urgent budget, the deadline, the work phase, no new programs,
 every program stopped past 128; `a_hung_switch_off` and
-`an_urgent_switch_off`), `hpet_nmi_stops`, the repairs that stop
+`an_urgent_switch_off`; `the_shutdown_record_says_how_each_shutdown_ended`,
+`the_shutdown_phase_is_visible_to_programs`,
+`a_failed_final_write_is_said_on_the_screen_in_the_log_and_the_record`),
+`the_shutdown_check_names_a_disk_whose_writes_failed`,
+`hwinfo_power_version_follows_the_callers_size`,
+`diskman_repair_stops_at_a_safe_point_when_the_computer_shuts_down`,
+the record's parser in `make lib-host-test` and `make fuzz-boot`,
+`hpet_nmi_stops`, the repairs that stop
 (`fat_damage_repair_stops`, `exfat_fsck_repair_stops`,
 `exfat_console_repair_stops`) and `initk_urgent` (`src/proc/
 initk_run_test.c`); end to end, `make test-battery` (an empty battery

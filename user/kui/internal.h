@@ -33,6 +33,12 @@
 #define KUI__BAR_MAX    10              /* menu bar titles the panel can show
                                            (WM_MENUBAR_MAX)                   */
 #define KUI_PX_LIMIT    (1 << 20)       /* no size or offset beyond this      */
+#define KUI__SPINNERS   16              /* spinners the tick keeps a list of  */
+/* struct kui_ui ink: the nodes' ink (F6) unknown (placed since the last
+ * diff), not found yet (the diff knows what each shows), or ready */
+#define KUI__INK_NONE   0
+#define KUI__INK_SHOWN  1
+#define KUI__INK_READY  2
 
 struct kui_node {
     uint8_t  kind;                      /* enum kui_kind                      */
@@ -76,6 +82,9 @@ struct kui_node {
     struct gfx_rect r;                  /* where it is                        */
     struct gfx_rect clip;               /* what its ancestors let it show     */
     struct gfx_rect vis;                /* r within clip                      */
+    struct gfx_rect ink;                /* audit 15 (F6): where it and all inside
+                                           it may paint (core.c find_ink);
+                                           good while the ui's ink is READY  */
     /* 1.5: what its children are drawn on (kui__ground), kept for one pass
      * (diff, paint) while ground_stamp is the ui's */
     uint32_t ground_in, ground_stamp;
@@ -92,6 +101,13 @@ struct kui_edit {
     uint32_t pending;                   /* edit messages not yet taken        */
     bool     dirty;                     /* a spin box: typed, not yet sent    */
     bool     secret;                    /* a password: wiped, never copied    */
+};
+
+/* A text kept for a message (struct kui_ui msg_copy). */
+struct kui__text_copy {
+    struct kui__text_copy *next;        /* in `spent`                          */
+    uint32_t len;
+    char     bytes[];                   /* len bytes and a NUL                */
 };
 
 struct kui_record {
@@ -268,6 +284,13 @@ struct kui_ui {
     struct kui_msg messages[KUI_MAX_MESSAGES];
     uint32_t msg_head, msg_count;
     uint64_t msg_lost;
+    /* audit 15 (F10, docs/AI.md 3.1): a text message's own copy of its
+     * text, for the rare case the box was written by another hand before
+     * the program took it (core.c kui_message has the rule); NULL: the box's
+     * text when taken. Taken copies wait in `spent` until the next event or
+     * kui_end, as long as kui_msg.text is promised to stay. */
+    struct kui__text_copy *msg_copy[KUI_MAX_MESSAGES];
+    struct kui__text_copy *spent;
     /* agents (TK8a): the window's switch, the last refusal's words, the
      * watcher of every agent's action */
     enum kui_agents agents;
@@ -277,6 +300,13 @@ struct kui_ui {
     kui_agent_watch_fn agent_watch;
     void    *agent_watch_user;
     bool     inspect;                   /* kui_inspect allowed (TK8c)         */
+    uint8_t  ink;                       /* audit 15: KUI__INK_... - whether the
+                                           nodes' ink is of their places now  */
+    /* audit 15 (F5): the spinners kui_end found, for the tick (spinners
+     * past KUI__SPINNERS: spin_many, and the tick looks at every node) */
+    int32_t  spinners[KUI__SPINNERS];
+    uint32_t spinner_count;
+    bool     spin_many;
 };
 
 #ifdef KUI_HOST
@@ -296,6 +326,17 @@ const char *kui__name(const struct kui_ui *ui, const struct kui_node *n, size_t 
 struct kui_record *kui__record(struct kui_ui *ui, const struct kui_node *n);
 bool kui__interactive(const struct kui_node *n);
 bool kui__focusable(const struct kui_node *n);
+/* Audit 15 (F10): a message's own text. kui__copy_text makes one (NULL:
+ * no memory); kui__live_text_slot is the newest waiting text message of
+ * `element` that gives the box's text when taken (or -1), and
+ * kui__keep_text gives that message `copy`; kui__post_owned posts m with
+ * `copy` as its text (false: the queue is full, the copy is the
+ * caller's). */
+struct kui__text_copy *kui__copy_text(const char *text, uint32_t length);
+void kui__copy_free(struct kui__text_copy *copy);
+int32_t kui__live_text_slot(const struct kui_ui *ui, kui_id element);
+void kui__keep_text(struct kui_ui *ui, int32_t slot, struct kui__text_copy *copy);
+bool kui__post_owned(struct kui_ui *ui, const struct kui_msg *m, struct kui__text_copy *copy);
 
 /* Container n's scroll bar as a kui_scrollbar (pixels; its hot part and
  * drag from ui->bar when it is ui->bar_node's): false when n doesn't
@@ -355,6 +396,10 @@ const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
 void kui__style_free(struct kui_ui *ui);
 void kui__style_truncate(struct kui_ui *ui, uint32_t classes, uint32_t templates);
 void kui__app_end_tasks(kui_app *app);
+/* ... only asked to stop, not waited for (kui_run, audit 15 X14: it closes
+ * the windows before it waits, so a task stuck in I/O leaves no frozen
+ * window on the screen). */
+void kui__app_cancel_tasks(kui_app *app);
 
 /* 1.1, asking the window (app.c; kui_run carries them out). Each change
  * to the title or a tray icon raises its serial, so the runner sends only
@@ -560,6 +605,11 @@ int32_t kui__word_index(const char *words, const char *word, size_t length);
 /* The host tests' look at the frame text just before kui_destroy frees it
  * (K522: no password may be left in it). NULL outside those tests. */
 extern void (*kui__test_text_freed)(const char *text, uint32_t size);
+/* ... and at Ctrl+V's buffer just before it is freed (audit 15, F9). */
+extern void (*kui__test_paste_freed)(const char *buffer, size_t size);
+/* ... and counts of the work a tick and a paint do (audit 15, F5 and F6):
+ * the looks found (paint.c kui__look) and the nodes painting visited. */
+extern uint64_t kui__test_looks, kui__test_visits;
 #endif
 
 #endif

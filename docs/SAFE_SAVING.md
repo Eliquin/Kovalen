@@ -66,7 +66,10 @@ its own (`vfs_temp_beside`: `.save-TICKS-N` beside the file, made new
 and exclusive and 0600 from its first byte, never an existing file or
 link), written and synced, then `vfs_temp_settle`: the owner (`like`'s,
 when root writes another account's file) and the mode set on the
-finished data, then the replace. A volume that keeps no owners or modes
+finished data while the temporary is still open (`vfs_file_set_rights`:
+only if its name is still that very file, so nothing put at the name
+meanwhile gets root's chown; fresh review of audit 14, F1, K1232), then
+the replace. A volume that keeps no owners or modes
 (FAT: -ENOSYS) is no failure; any other failure to set them deletes the
 temporary and fails the save, the old file whole. In user space `kovalen.h` has
 `file_replace`, and `user/lib/safesave.c` the whole save:
@@ -74,14 +77,26 @@ temporary and fails the save, the old file whole. In user space `kovalen.h` has
     struct file_save s;
     if (file_save_begin(&s, path) == 0) {      /* PATH.kvsave-PID-N    */
         file_save_write(&s, data, size);       /* or write s.handle    */
-        err = file_save_commit(&s);            /* sync, mode, replace  */
+        err = file_save_commit(&s);            /* sync, rights, close, replace */
     }
     /* or, for content in memory: file_save_atomic(path, data, size) */
 
-`file_save_commit` copies the old file's permissions onto the new file
-before the replace, and on any failure deletes the temporary file and
-leaves the old one untouched. `file_save_begin` refuses a folder
-(-EISDIR) and a read-only file (-EACCES) before writing anything.
+The temporary is made exclusive, without following a link, and private
+(`FILE_PRIVATE`: 0600 from its creation, so no other account can open it
+while the new content goes in; audit 14, M2). `file_save_commit` then
+gives the finished file the old file's mode (a new file: 0644) and, when
+root saves, the old file's owner and group - the rules of the kernel's
+`vfs_temp_settle` - before the close and the replace, in one call
+beneath the temporary's folder that acts only if the name is still the
+file the save holds open (`file_rights_beneath`, FILE_BENEATH_RIGHTS), so
+a link, or a hard link to another account's file, that someone who writes
+the folder swapped in as the temporary is refused, never changed through
+(fresh review of audit 14, F1; by name after the close, a hard link put
+there got root's chown); a mode or owner that can't be set
+fails the save (FAT and exFAT, which keep neither, are no failure). On
+any failure it deletes the temporary file and leaves the old one
+untouched. `file_save_begin` refuses a folder (-EISDIR) and a read-only
+file (-EACCES) before writing anything.
 
 ## 3. Why each file system's replace is crash-safe
 
@@ -186,10 +201,11 @@ Every program that saves a file now goes through this path:
 | Paint (`paint/fileio.c`) | `file_save_*` |
 | The Recorder's takes (`recorder/model.c`, K665) | streamed into `file_save_begin`'s temporary file; sizes written and synced every 10 s; Stop: cut to whole frames, final sizes, sync, rename (a failure keeps the file); the next start finishes a crash's leftover (dead PID, the Recorder's own header) under its name |
 | Photos, the turned picture (`imgview/actions.c`) | writes `PATH.photos~`, syncs it, `file_replace` |
+| gfx's `gfx_image_save` (`gfx/system.c`: the BMPs of Paint's quick saves, Photos' "Set as wallpaper", Snip, the tests) | `file_save_atomic` (audit 15, r2 F5: it used to truncate and write in place, so a cut or a full disk left an empty or short picture, the wallpaper's included); KTEST `graphics_library_and_display_calls_work` fails a save's sync and finds the old picture whole |
 | Music's library cache (`music/library.c`) | `file_save_atomic` |
 | Music's playlists and saved queue (`music/playlist.c`) | `file_save_atomic` |
 | Search's index (`search/persist.c`) | `file_save_*` (the new file 0600) |
-| The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
+| The settings library (`lib/settings.c`) | Everything beneath the folder, opened FILE_NO_LINKS without following its own name: `NAME.new` - whatever has that name deleted first, then made exclusive, no-follow and private - sync, the old file's mode (and, by root, owner), the confined replace (retrying -EBUSY); a link as the folder, the file, the lock, `.new` or `.old` is refused (-ELOOP) and reported, never read, written or changed through (audit 14, H1: root's `config --user NAME` saves in a folder NAME writes) |
 | The calendar library (`lib/calendar.c`) | the same |
 | securityk's store files | `NAME.new`, sync, `file_replace` |
 | The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there. When it is not, it is left for the file's reader (K426): a first save cut before its rename (it may be short: a prefix) or an older build's save cut between its two steps. The reader reads it in `NAME`'s place and settles it (`security_store_settle`): whole by the file's format, it becomes `NAME`; not, it is kept aside as `NAME.unfinished-N` (never read, never deleted) and the file is as before that save - none. Each judges by parsing and by its end line, which a prefix never has (K426, K500): `# end of the accounts`, `# end of the execution policy`, `# end of the installed apps`; a file without one (saved before them) is still read when it is `NAME` itself. The reader holds its own writer's lock from the read to the settle (the policy's change lock, the apps' lock, accountk's one request at a time), so a save can't slip in between. Before K426 the attach made it `NAME` unseen, and a short accounts file locked root out until a recovery |
@@ -197,7 +213,7 @@ Every program that saves a file now goes through this path:
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
 | The network-off switch (`net/netaccess.c`: root's `Settings/network-switch`, K409) | the firewall thread's `vfs_save_atomic` after each switch; read where firewall.conf is read; a damaged file means off (failing safe) |
 | The random generator's saved seed and its ledger (`security/random_seed.c`: `random-seed`, `random-seed.used` in the security store) | the kernel's own store write (`vfs_save_atomic`); at a start the ledger is written before the new seed, and both before the old seed is used, so a cut at any point never lets one seed be counted twice; one the volume won't read is kept aside as NAME.damaged-N and a fresh one written (K476); never on a read-only system volume |
-| The console shell's `cp` and `mv` across volumes (`shell/files.c`, audit 13; review r3) | the destination resolved first (a link there is written through to its target, as a plain `cp` does; a link to nothing is refused); a temporary from `vfs_temp_beside` (`.copying-…`, private 0600, exclusive) in the target's folder, written, synced, then `vfs_temp_settle` gives it the old file's owner and mode (a new file: root's, 0644) after the data, and `vfs_replace` puts it in place; a failure to set them fails the copy (not on FAT, which keeps neither), deletes the temporary and leaves the old destination whole; `mv` deletes its source only after that |
+| The console shell's `cp` and `mv` across volumes (`shell/files.c`, audit 13; review r3) | the destination resolved first (a link there is written through to its target, as a plain `cp` does; a link to nothing is refused); a temporary from `vfs_temp_beside` (`.copying-…`, private 0600, exclusive) in the target's folder, written, synced, then `vfs_temp_settle` gives it the old file's owner and mode (a new file: root's, 0644) after the data, through the still-open temporary (F1), and `vfs_replace` puts it in place; a failure to set them fails the copy (not on FAT, which keeps neither), deletes the temporary and leaves the old destination whole; `mv` deletes its source only after that |
 | The console shell's `echo >`, `clip >`, `acpi >` and `power report` (`shell_write_file`, audit 13; review r3) | `vfs_save_whole` with the old file's mode and owner (a new file: 0644); appends, links and devices are written in place |
 | Kondensar's extraction and `create --replace`/`add` (`kz_platform.c`) | `kzp_rename` uses `file_replace` over an existing file; the move-aside path stays for volumes without it (-ENOSYS) |
 

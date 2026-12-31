@@ -93,7 +93,21 @@ If it stops early, the last lines say why. Some likely failures:
   powered off or hidden. Check that Wi-Fi is enabled in the BIOS setup,
   and that airplane mode was off when Windows shut down.
 - **`the radio is switched off (the Wi-Fi key or switch)`**: press the
-  laptop's airplane-mode key, then `wifi off`, `wifi on`.
+  laptop's airplane-mode key. Since K1194 that is all: the card's switch
+  is watched (its RF-kill interrupt while running, the switch line every
+  250 ms while off), Settings and the network panel say "switched off by
+  the computer's Wi-Fi key or airplane-mode switch" (`NET_WIFI_OFF` with
+  `NET_WIFI_FLAG_RFKILL`), nothing is scanned or joined meanwhile, and
+  when the switch comes on the card starts again and the network it was
+  on is joined again by itself (unless Wi-Fi was switched off in Kovalen
+  meanwhile). To check on the Legion: switch it off while connected
+  (`wifi log` shows `iwl: radio switch: off` and `the radio is switched
+  off by the Wi-Fi key or switch`), then on again. While it is off, the
+  log must stay quiet: repeated `starting ...` or `radio switching on`
+  lines four times a second would mean the card reads its switch as on
+  while it is held in reset (K1303). If Wi-Fi was switched off in Kovalen
+  and the switch comes on, the card is not started at all until Wi-Fi is
+  switched on (`Wi-Fi stays off, as chosen`).
 - **`no ALIVE: CSR_INT ...`**: the firmware didn't start. This is the
   most likely place for a mistake in the driver, and the register
   values in that line are exactly what is needed to fix it.
@@ -259,3 +273,17 @@ what you did and what you saw.
   polled; with interrupts it should be about 10 plus the card's interrupts (its
   beacons). Worth checking on the Legion: that line, a download (no stalls, no
   "firmware error" lines), and a suspend-free hour connected.
+- Interrupt storms (PLAN.md K1330): a cause the driver did not acknowledge (the
+  high-priority RX bit, fixed) made the AX201 send 165,000 messages a second.
+  A guard now stops using interrupts when 2000 rounds in one second find nothing
+  to do (counted only when two such rounds come in a row): `wifi log` (and `log`)
+  then says "iwl: interrupt storm: ... CSR_INT ..., CSR_INT_MASK ...,
+  CSR_FH_INT_STATUS ...; the card is polled, interrupts tried again in N s" and
+  Wi-Fi goes on polled, retrying after 10 s, 20 s, ... up to 10 minutes (back to
+  10 s once the last trip is an hour or more ago, its back-off included). If
+  messages keep coming with the mask off, a second line says the message
+  interrupt was switched off until the retry. Send those lines back: their
+  register values name the cause. The once-a-minute "wifi thread: ..." line ends
+  with "at most N empty interrupt rounds in a second": during a download that
+  is the margin to the guard's 2000. With Wi-Fi
+  on, System Monitor's interrupts or `hw interrupts` should show the Wi-Fi vector at a few per second idle.

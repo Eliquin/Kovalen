@@ -1475,16 +1475,26 @@ static void op_poll(struct wifi_hw *hw)
         iwl_trans_fw_error(d, inta, "while running");
         return;
     }
+    /* Work done in this round, for the storm guard (iwl_irq_rearm). */
+    bool worked = (inta & (CSR_INT_ALIVE | CSR_INT_RF_KILL)) != 0;
     if (inta & CSR_INT_RF_KILL) {
+        /* K1194: the station stops the device while it is off (as Linux's
+         * iwl_mvm_set_hw_rfkill_state has mac80211 stop it) and asks
+         * op_radio_switch_off until it is on again. Meanwhile no command
+         * goes to the firmware (iwl_send_cmd). */
         bool off = !(iwl_read32(d, CSR_GP_CNTRL) & GP_CNTRL_HW_RF_KILL_SW);
         wifi_log(KLOG_WARN, "iwl: radio switch: %s", off ? "off" : "on");
+        d->rfkill = off;
+        wifi_hw_radio_switch(&d->hw, off);
     }
-    iwl_rx_poll(d);
+    if (iwl_rx_poll(d) != 0)
+        worked = true;
     /* A firmware that stopped serving a TX queue without crashing would
      * leave op_tx at -EAGAIN for ever: restarted on the next poll. */
-    if (iwl_tx_watchdog(d, timer_uptime_ms()))
+    uint64_t now = timer_uptime_ms();
+    if (iwl_tx_watchdog(d, now))
         return;
-    iwl_irq_rearm(d);
+    iwl_irq_rearm(d, worked, now);
 }
 
 /* --------------------------------------------------------- start / stop -- */
@@ -1495,6 +1505,17 @@ static int op_start(struct wifi_hw *hw)
     struct iwl *d = dev_of(hw);
     iwl_restart_log_clear(&d->restarts);
     return iwl_start_device(d);
+}
+
+/* K1194: the radio switch, read while the device is stopped. Linux reads
+ * the same bit after stopping the card (iwl_pcie_check_hw_rf_kill at the
+ * end of _iwl_trans_pcie_stop_device): it is the switch's line, not the
+ * firmware's. A card gone from the bus reads all ones - "on": the start
+ * that follows then fails and says why. */
+static bool op_radio_switch_off(struct wifi_hw *hw)
+{
+    struct iwl *d = dev_of(hw);
+    return !(iwl_read32(d, CSR_GP_CNTRL) & GP_CNTRL_HW_RF_KILL_SW);
 }
 
 static void op_stop(struct wifi_hw *hw)
@@ -1517,4 +1538,5 @@ const struct wifi_hw_ops iwl_wifi_ops = {
     .tx = op_tx,
     .poll = op_poll,
     .power_save = op_power_save,
+    .radio_switch_off = op_radio_switch_off,
 };

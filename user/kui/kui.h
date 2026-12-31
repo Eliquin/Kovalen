@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 13            /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 14            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -772,7 +772,10 @@ struct kui_props {
     uint32_t          changed_count;
 };
 #define KUI_CHANGED_MAX 256             /* changed parts kept in one frame    */
-/* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z'). */
+/* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z';
+ * audit 15: also '0'-'9', '=', '+', '-', ',' - these and the letters need
+ * Ctrl or Alt; named "Ctrl+1", "Ctrl+Plus", "Ctrl+Minus", "Ctrl+=",
+ * "Ctrl+,"). */
 #define KUI_SHORTCUT(mods, key) ((uint32_t)(mods) << 16 | (uint32_t)(key))
 /* A shortcut as people read it ("Ctrl+Shift+S", "F5", "Delete"; a menu
  * item's .detail), into out (at least 32 bytes): its length, or 0 for a
@@ -1395,6 +1398,11 @@ enum kui_drop_phase {
  * record (Kovalen: struct wm_snip_info, wm/wm.h; its pixels valid only
  * during update - copy them), .value its result (0: taken). */
 #define KUI_WHAT_SNIP       34
+/* 1.14: the person pressed a control of the app's media session on the
+ * desktop's media island, or a media key (kui_media_listener): .raw is
+ * the platform's record (Kovalen: struct wm_media_event, wm/wm.h), .value
+ * its `what` (WM_MEDIA_EV_*), source PERSON - or PROGRAM for a refusal. */
+#define KUI_WHAT_MEDIA      35
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -2074,6 +2082,14 @@ uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int
 #define KUI_SNIP_DELAY_MAX   10u
 int      kui_snipper(kui_app *app, uint32_t msg);
 uint32_t kui_app_snipper(const kui_app *app);
+/* 1.14: MEDIA SESSIONS (K1310 step 3; wm/protocol.h "MEDIA SESSIONS").
+ * kui_media_listener (in setup): update gets `msg` (KUI_WHAT_MEDIA) for
+ * each press of the app's media session's controls - on the desktop's
+ * media island or a media key - and each refusal of what it sent. The app
+ * publishes the session itself (Kovalen: wm_media_set, wm/wm.h); headless
+ * nothing comes. -EINVAL for msg 0. */
+int      kui_media_listener(kui_app *app, uint32_t msg);
+uint32_t kui_app_media_listener(const kui_app *app);
 int      kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s);
 uint32_t kui_app_snip_asked(const kui_app *app, uint32_t *mode, uint32_t *delay_s);
 
@@ -2156,14 +2172,18 @@ void kui_quit(kui_app *app, int code);
  * called kui_undo or kui_redo (an Undo button's message is no step). */
 int  kui_undoable(kui_app *app);
 /* A timer: after `ms` (then every `ms` if repeat) a message `msg` with
- * value = the timer's id and source PROGRAM. The id (> 0), or -EINVAL
+ * value = the timer's id and source PROGRAM (AGENT, with its agent, when
+ * started in update handling an agent's message: the agent's doing, as a
+ * task's is; audit 15). The id (> 0), or -EINVAL
  * (ms 0 or more than a day, msg 0), -E2BIG (KUI_MAX_TIMERS running). */
 #define KUI_MAX_TIMERS 32
 int  kui_timer_start(kui_app *app, uint32_t msg, uint32_t ms, bool repeat);
 /* Stop timer `id`; true if it was running. */
 bool kui_timer_stop(kui_app *app, int id);
 /* Send the app a message (msg, value, source PROGRAM) from any thread: it
- * is handled on the UI thread, in order. 0, -EINVAL (msg 0), -ENOSPC (256
+ * is handled on the UI thread, in order. Posted in update handling an
+ * agent's message, or by the work of a task such an update started, the
+ * source is AGENT with that agent (audit 15). 0, -EINVAL (msg 0), -ENOSPC (256
  * waiting already). Only while the app runs: stop the threads that post
  * before it quits (kui_run frees what kui_post uses when it returns). */
 int  kui_post(kui_app *app, uint32_t msg, int64_t value);

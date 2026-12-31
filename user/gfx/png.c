@@ -481,6 +481,20 @@ int dec_png_decode(const uint8_t *d, size_t n, const struct gfx_decode_options *
     struct pass passes[7];
     int pass_count;
     size_t raw_size = plan_passes(p, passes, &pass_count);
+    /* Deflate makes at most 1032 bytes of each byte it reads (a length
+     * code of 258 in a bit or two), so data that can't fill the rows
+     * gets no room for them: a few hundred bytes of IDAT claiming a
+     * 8192 x 4096 picture of 16-bit RGBA takes no 256 MB here (the rows
+     * the data doesn't reach are damage, as for a cut-off file). */
+    uint64_t can_make = (uint64_t)p->idat_total * 1032 + 1024;
+    if (raw_size > can_make)
+        raw_size = (size_t)can_make;
+    uint64_t need = sizeof *p + (p->idat_chunks > 1 ? p->idat_total : 0) + raw_size +
+                    (uint64_t)p->width * p->height * 4 + 16384;  /* + inflate's tables */
+    if (!dec_memory_ok(o, need)) {
+        r = GFX_IMAGE_TOO_LARGE;
+        goto done;
+    }
     uint8_t *joined;
     const uint8_t *zdata = join_idat(p, &joined);
     uint8_t *raw = zdata != NULL ? dec_alloc(raw_size) : NULL;

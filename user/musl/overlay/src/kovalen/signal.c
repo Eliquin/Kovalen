@@ -143,6 +143,8 @@ static void fill_kinds(int sig, const struct signal_info *ki, struct kv_siginfo 
 		si->kill.uid = ki->sender_uid;
 		break;
 	case SIGNAL_FROM_FAULT:
+		/* Always SEGV_MAPERR: signal_info has no page-fault error code
+		 * to tell SEGV_ACCERR by (debt K1243). */
 		si->code = sig == SIGSEGV ? 1 /* SEGV_MAPERR */ : sig == SIGILL ? 2 /* ILL_ILLOPN */
 		         : sig == SIGFPE ? 1 /* FPE_INTDIV */ : sig == SIGBUS ? 1 : L_SI_KERNEL;
 		si->fault.addr = (void *)ki->fault_address;
@@ -167,15 +169,101 @@ static void fill_kinds(int sig, const struct signal_info *ki, struct kv_siginfo 
 	}
 }
 
+/*
+ * A delivery that finds SIG_DFL or SIG_IGN in the table (audit 14): the
+ * kernel queued it to the trampoline while a handler was installed, and
+ * the action changed before the trampoline read the table - another
+ * thread's sigaction or signal(), or SA_RESETHAND. Linux applies the
+ * action in force when the signal is delivered, so this does too:
+ * ignored, it is dropped; default, it is what the kernel's default does -
+ * nothing for the signals the kernel ignores by default (SIGCHLD,
+ * SIGMEMORY; proc/signal.c default_ignores), else the program ends by
+ * the signal: the kernel's action is set to the default, the signal
+ * unblocked and sent to this thread again, which the kernel then acts on
+ * as it would have. (Before, the trampoline called address 0 or 1 and
+ * the program died of SIGSEGV instead.)
+ */
+static void trampoline(int sig, struct signal_info *ki, struct signal_context *kc);
+
+/* The kernel's action for what the table holds for `sig` now (handler
+ * `h`): as sigaction sets it. */
+static void kernel_action_of(int sig, unsigned long h, struct signal_action *k)
+{
+	__builtin_memset(k, 0, sizeof *k);
+	unsigned long f = __atomic_load_n(&actions[sig].flags, __ATOMIC_RELAXED);
+	k->mask = actions[sig].mask;
+	k->flags = ((f & L_SA_RESTART) && sig != L_SIGCANCEL ? SIGNAL_RESTART : 0) |
+	           (f & L_SA_NODEFER ? SIGNAL_NODEFER : 0) |
+	           (f & L_SA_RESETHAND ? SIGNAL_RESETHAND : 0) |
+	           (f & L_SA_ONSTACK ? SIGNAL_ONSTACK : 0);
+	if (h == L_SIG_DFL || h == L_SIG_IGN) {
+		k->handler = h == L_SIG_DFL ? SIGNAL_DEFAULT : SIGNAL_IGNORE;
+	} else {
+		k->handler = (uint64_t)(unsigned long)trampoline;
+		k->restorer = (uint64_t)(unsigned long)__restore_rt;
+	}
+}
+
+/*
+ * (Fresh review of audit 14, F4.) The default is put in the kernel only
+ * while the table still says SIG_DFL, judged with a compare-exchange as
+ * the SA_RESETHAND path does, and checked again after the kernel call: a
+ * handler another thread installs meanwhile (table first, then kernel)
+ * would otherwise be overwritten in the kernel by this default for good,
+ * and a terminating signal kill the program with a handler installed. If
+ * the table changed, the kernel gets the table's action back and the
+ * signal is sent again, for the new handler to take (or dropped if it is
+ * now ignored), instead of ending the program.
+ */
+static void act_without_handler(int sig, unsigned long handler)
+{
+	if (handler == L_SIG_IGN || sig == L_SIGCHLD || sig == SIGMEMORY)
+		return;
+	uint64_t bit = SIGNAL_BIT(sig);
+	long self = KV1(SYS_THREAD, THREAD_SELF);
+	struct signal_action k;
+	unsigned long now = L_SIG_DFL;
+	if (__atomic_compare_exchange_n(&actions[sig].handler, &now, L_SIG_DFL, 0,
+	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		__builtin_memset(&k, 0, sizeof k);
+		k.handler = SIGNAL_DEFAULT;
+		KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &k, 0);
+		now = __atomic_load_n(&actions[sig].handler, __ATOMIC_ACQUIRE);
+	}
+	if (now != L_SIG_DFL) {
+		/* A sigaction ran since the table said SIG_DFL: the kernel may
+		 * hold a default (ours, or the earlier signal(SIG_DFL)'s) that
+		 * its own kernel write hasn't replaced yet, or replaced before
+		 * ours. Put the table's action in (the same as its own write). */
+		kernel_action_of(sig, now, &k);
+		KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &k, 0);
+		if (now != L_SIG_IGN)
+			KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, self, sig);
+		return;
+	}
+	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_UNBLOCK, &bit, 0);
+	KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, self, sig);
+}
+
 /* Every handler the program installs runs through here. */
 static void trampoline(int sig, struct signal_info *ki, struct signal_context *kc)
 {
-	unsigned long handler = actions[sig].handler;
-	if (actions[sig].flags & L_SA_RESETHAND)
-		actions[sig].handler = L_SIG_DFL;   /* the kernel did the same */
+	unsigned long handler = __atomic_load_n(&actions[sig].handler, __ATOMIC_ACQUIRE);
+	if (__atomic_load_n(&actions[sig].flags, __ATOMIC_RELAXED) & L_SA_RESETHAND) {
+		/* The kernel did the same at this delivery. Only if the table
+		 * still holds what was read: a handler another thread installed
+		 * meanwhile (the kernel has the trampoline again) stays. */
+		unsigned long expected = handler;
+		__atomic_compare_exchange_n(&actions[sig].handler, &expected, L_SIG_DFL, 0,
+		                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+	}
 
 	struct kv_siginfo si;
 	fill_siginfo(sig, ki, &si);
+	if (handler == L_SIG_DFL || handler == L_SIG_IGN) {
+		act_without_handler(sig, handler);
+		return;
+	}
 
 	struct kv_ucontext uc;
 	__builtin_memset(&uc, 0, sizeof uc);
@@ -256,25 +344,43 @@ hidden long __kv_sigaction(long sig, const void *act_in, void *old_out, long siz
 		          (f & L_SA_NODEFER ? SIGNAL_NODEFER : 0) |
 		          (f & L_SA_RESETHAND ? SIGNAL_RESETHAND : 0) |
 		          (f & L_SA_ONSTACK ? SIGNAL_ONSTACK : 0);
-		if (act->handler == L_SIG_DFL || act->handler == L_SIG_IGN) {
+		int plain = act->handler == L_SIG_DFL || act->handler == L_SIG_IGN;
+		if (plain) {
 			k.handler = act->handler == L_SIG_DFL ? SIGNAL_DEFAULT : SIGNAL_IGNORE;
 		} else {
 			k.handler = (uint64_t)(unsigned long)trampoline;
 			k.restorer = (uint64_t)(unsigned long)__restore_rt;
 		}
-		/* The table first: a signal may arrive the moment the kernel
-		 * has the new action. */
-		actions[sig].handler = act->handler;
-		actions[sig].flags = f & ~(unsigned long)L_SA_RESTORER;
-		actions[sig].mask = act->mask;
 		kp = &k;
-	}
-	long r = KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, kp, &kold);
-	if (r < 0) {
-		actions[sig].handler = saved_handler;
-		actions[sig].flags = saved_flags;
-		actions[sig].mask = saved_mask;
-		return __kv_err(r);
+		/* The order (audit 14): a handler goes into the table first, a
+		 * signal may reach the trampoline the moment the kernel has the
+		 * new action; SIG_DFL or SIG_IGN goes to the kernel first, so
+		 * while the kernel can still send a signal to the trampoline
+		 * the table holds the old handler (the trampoline copes with
+		 * DFL and IGN anyway, for SA_RESETHAND and other threads). */
+		if (plain) {
+			long r = KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, kp, &kold);
+			if (r < 0)
+				return __kv_err(r);
+			actions[sig].flags = f & ~(unsigned long)L_SA_RESTORER;
+			actions[sig].mask = act->mask;
+			__atomic_store_n(&actions[sig].handler, act->handler, __ATOMIC_RELEASE);
+		} else {
+			actions[sig].flags = f & ~(unsigned long)L_SA_RESTORER;
+			actions[sig].mask = act->mask;
+			__atomic_store_n(&actions[sig].handler, act->handler, __ATOMIC_RELEASE);
+			long r = KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, kp, &kold);
+			if (r < 0) {
+				actions[sig].flags = saved_flags;
+				actions[sig].mask = saved_mask;
+				__atomic_store_n(&actions[sig].handler, saved_handler, __ATOMIC_RELEASE);
+				return __kv_err(r);
+			}
+		}
+	} else {
+		long r = KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, 0, &kold);
+		if (r < 0)
+			return __kv_err(r);
 	}
 	/* Ignored now: the kernel threw away what was queued of it, the
 	 * timers' signals too (timer.c, K241). */

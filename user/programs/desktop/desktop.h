@@ -89,7 +89,17 @@
 #define RESIZE_GIVE_UP_MS   2000    /* an unused resize buffer is dropped  */
 #define SNAP_EDGE           2       /* pointer this close to an edge: snap */
 
-#define MAX_CLIENTS         24      /* programs connected at once          */
+/* Programs connected at once (audit 15): of them, CLIENTS_RESERVED are
+ * kept for the system's own programs the desktop starts - the file
+ * chooser, the root dialog and every question (portalk), the on-screen
+ * keyboard, Snip, the Magnifier (gates.h) - so programs filling the table
+ * can't keep the person from saving, answering or typing; and one program
+ * file (the kernel's path) has at most CLIENTS_PER_PROGRAM, so one
+ * program starting copies of itself can't take every place either. */
+#define MAX_CLIENTS         64
+#define CLIENTS_RESERVED    8
+#define CLIENTS_PER_PROGRAM 16
+_Static_assert(CLIENTS_PER_PROGRAM < MAX_CLIENTS - CLIENTS_RESERVED, "room for others");
 /* Every window of the session, the desktop's own dialogs included: room
  * for a document editor's WM_WINDOWS_PER_PROGRAM and everyone else's.
  * Each costs a struct window here (no pixels: those are the budget's,
@@ -104,7 +114,11 @@ _Static_assert(MAX_WINDOWS >= 2 * WM_WINDOWS_PER_PROGRAM, "one program can't tak
 #define WINDOWS_RESERVED    8
 _Static_assert(WINDOWS_RESERVED < MAX_WINDOWS - WM_WINDOWS_PER_PROGRAM, "room for programs");
 #define MAX_CHILDREN        32      /* programs started from the desktop   */
-#define BACKLOG             32      /* messages waiting for a busy program */
+#define BACKLOG             48      /* messages waiting for a busy program */
+/* Of them, the last BACKLOG_EDGES (before the chooser's answers, main.c
+ * BACKLOG_ANSWERS) only for messages that change a program's state for
+ * good - a key's release, the close, a new buffer (gates.h, BACKLOG). */
+#define BACKLOG_EDGES       12
 #define CLIENT_HUNG_MS      15000   /* reads nothing this long: cut off    */
 #define REFRESH_DEFAULT_MHZ 60000   /* 60 Hz, when the mode doesn't say    */
 #define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
@@ -143,7 +157,7 @@ struct app {
 /* The catalog: the built-in apps, then the installed ones (/InstalledApps,
  * from each one's app.conf; apps.c). An installed app's `program` is its
  * name (spawn finds it) and its icon "@NAME" (its own picture). */
-#define APPS_CATALOG_MAX 64
+#define APPS_CATALOG_MAX (APP_CATALOG_BUILTIN_MAX + APP_CATALOG_INSTALLED_MAX)
 extern struct app apps[];
 extern int app_count;
 /* The installed apps as the catalog last read them (app_catalog.h): the
@@ -245,12 +259,38 @@ struct client {
                                            empty to non-empty, or 0       */
     uint32_t uid;                       /* the user it runs as (SYS_STATS) */
     char     program[WM_PROGRAM_MAX];   /* its program's name              */
+    char     path[PROCESS_DETAIL_TEXT_MAX]; /* ... its file, whole (kernel's) */
+    bool     system;                    /* loaded from /bin (the kernel's flag) */
+    bool     tray_told;                 /* its tray refusal is in the log  */
+    bool     resize_owed;               /* a window's new buffer was lost to a
+                                           full backlog: sent again once it
+                                           drains (windows_resize_owed)    */
     bool     watching;                  /* WM_WATCH_WINDOWS is on          */
     uint32_t list_lost;                 /* change events dropped, not yet
                                            told (WM_EV_WINDOW_LIST_OVERFLOW) */
     bool     budget_told;               /* its window budget's refusal is in
                                            the log (once per program)      */
     struct window_place places[WINDOW_PLACES];  /* K193, windows.c         */
+    /* Its live islands' limits (notify.c, protocol.h LIVE ISLANDS): new
+     * ones in the current window, and bell-only until (after an X). */
+    uint64_t islands_window_at;
+    uint32_t islands_new;
+    uint64_t islands_quiet_until;
+    /* Its media session's lasting state (media.c, protocol.h MEDIA
+     * SESSIONS): kept with the program, not its session, so a CLEAR and a
+     * new SET start nothing afresh - the last time a SET was drawn (the
+     * 4 a second), the person's X and the track it was pressed on, and
+     * the new sessions and takings of the island in the current window. */
+    uint64_t media_applied_at;
+    bool     media_x_hidden;
+    uint32_t media_x_track;
+    uint64_t media_window_at;
+    uint32_t media_new;
+    /* The generation each id's last island ended with (bit i of
+     * islands_ended: id i has one): a SET still carrying it crossed the
+     * end on its way and is dropped (protocol.h GENERATIONS). */
+    uint32_t islands_ended_gen[WM_ISLANDS_PER_PROGRAM];
+    uint8_t  islands_ended;
 };
 
 /* Every connected program (main.c); unused slots have used = false. */
@@ -315,6 +355,8 @@ struct window {
     void               *next_memory;
     uint32_t            next_serial;
     uint64_t            next_sent_at;   /* when `next` went to the program  */
+    bool                resize_owed;    /* its WM_EV_RESIZE was lost to a full
+                                           backlog: asked again (main.c)    */
     uint32_t            serials;        /* the last serial handed out      */
     bool                drawn;          /* the program presented at least once */
 
@@ -364,6 +406,44 @@ struct window *window_find(uint32_t id);
 void window_place_keep(struct client *c, const struct window *w, uint64_t now);
 bool window_place_recall(const struct client *c, const char *title, struct gfx_rect work,
                          struct gfx_rect *frame, bool *maximized);
+/* The wallpaper (wallpaper.c): decoded by a worker thread, never on the
+ * main loop. show: the gradient now, the picture when ready; tick: take a
+ * finished one (ms until the next look, UINT64_MAX when idle); wait: up to
+ * ms for it (start-up); stop: cancel and join (shut-down). */
+void     wallpaper_show(const char *file, const char *fit);
+uint64_t wallpaper_tick(void);
+bool     wallpaper_busy(void);
+void     wallpaper_wait(uint64_t ms);
+void     wallpaper_stop(void);
+/* `desktop --selftest wallpaper`. */
+int      wallpaper_selftest(void);
+
+/*
+ * THE BEAT (audit 15, r4 X8): the desktop's polls (finished programs,
+ * the agents', microphone and camera lists, the settings file, the
+ * battery, the network, the volume, the Desktop folder) run on one shared
+ * beat of DESK_BEAT_MS of uptime, so an idle desktop wakes once a beat,
+ * not once per poll on clocks of their own. desk_beat_after(period): the
+ * first beat at least period - DESK_BEAT_EARLY_MS from now (absolute,
+ * desktop.now's clock): a poll asked again every `period` stays on it.
+ */
+#define DESK_BEAT_MS        1000
+#define DESK_BEAT_EARLY_MS  150
+uint64_t desk_beat_after(uint64_t period);
+/* ms from now until desk_beat_after(period). */
+uint64_t desk_beat_wait(uint64_t period);
+
+/* The desktop's own choices saved off the screen's path (saving.c): a
+ * short lock wait on its settings objects; save_soon saves after a burst
+ * of changes (tick: ms until then, UINT64_MAX when nothing waits), a
+ * failure kept and tried again; flush at shut-down. */
+void     desk_settings_init(void);
+void     desk_save_soon(void);
+uint64_t desk_save_tick(void);
+void     desk_save_flush(void);
+/* `desktop --selftest saving`. */
+int      saving_selftest(void);
+
 /* `desktop --selftest windows`: the places kept and given back. */
 int  windows_selftest(void);
 /* A new window (not yet shown): contents width x height. NULL if full. */
@@ -392,6 +472,13 @@ void window_restore(struct window *w);
 /* Move/resize to `frame` (outer). Program windows get a new buffer. */
 void window_set_frame(struct window *w, struct gfx_rect frame);
 void window_set_title(struct window *w, const char *title);
+/* A full backlog dropped c's WM_EV_RESIZE for window `id` with buffer
+ * `serial` (main.c): that buffer is dropped too, and the window is marked
+ * to get a new one. True if it was c's window's pending buffer. */
+bool windows_resize_lost(struct client *c, uint32_t id, uint32_t serial);
+/* c's backlog has room again: every window of c marked above gets a new
+ * buffer of its size now. */
+void windows_resize_owed(struct client *c);
 /* WM_FULLSCREEN: the whole screen for a resizable window of a program's,
  * or back to its frame. */
 void window_set_fullscreen(struct window *w, bool on);
@@ -665,6 +752,8 @@ size_t sequence_count(struct settings *s);
  * where transferk runs one job at a time anyway - so the queue here says
  * what really happens, and its boxes don't all claim to be copying. */
 #define JOBS_AT_ONCE 1
+/* Deletes (Trash jobs) at once, beside the copies (audit 15, r3 F12). */
+#define TRASH_JOBS_AT_ONCE 2
 struct desk_job {
     struct desk_job  *next;
     uint32_t          id;
@@ -848,7 +937,13 @@ void damage_all(void);
  * this slot has had none). compose_frame(): repaint, present, answer
  * presents and frame callbacks.
  */
+/* Do w's contents hide all of r beneath them (not minimized, not bare:
+ * a bare window's corners are see-through)? */
+bool     window_hides(const struct window *w, struct gfx_rect r);
 bool     compose_pending(void);
+/* Presents that damaged nothing, answered at once (no frame will carry
+ * their WM_EV_PRESENTED); true if any was sent. */
+bool     compose_ack_idle(void);
 uint64_t compose_due(uint64_t now_ns);
 void     compose_frame(void);
 /* Read the refresh rate and start the clock (start-up). */
@@ -1035,6 +1130,15 @@ void switcher_check(void);
 /* The calendar shows seconds, and checks reminders once a minute: its
  * part of a tick (calendar.c). */
 uint64_t calendar_tick(uint64_t next);
+/* K1310 step 2: reminders as live islands (Snooze 10 min, Dismiss). How
+ * many occurrences are snoozed; the shell scene's made-up reminder (`e`
+ * the only event, shown as of `now`), its snoozes looked at as of `now`,
+ * and everything put back. */
+struct cal_event;
+int  calendar_snoozed(void);
+void calendar_scene_remind(struct cal_event *e, int64_t day, int64_t now);
+void calendar_scene_snoozes(int64_t now);
+void calendar_scene_end(void);
 
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
  * the item's index. Opens with its corner at (x, y), kept on screen. */
@@ -1131,8 +1235,95 @@ void power_question_show(uint32_t seconds);
 void power_question_close(void);
 bool power_question_open(void);
 
-/* Notifications (notify.c): toasts, and the bell's list. */
+/* Notifications (notify.c): the islands that pop up (K1310), and the
+ * bell's list. */
 void notify(const char *title, const char *body, const char *icon);
+/* What a double-click on a notification's island opens. A program's
+ * always opens its sender (the subject the kernel checked: its window, or
+ * its app started); the desktop's own say here: the Transfers window, or
+ * a command line (program_launch: "settings power", "calendar"). */
+enum notify_open { NOTIFY_OPEN_NONE, NOTIFY_OPEN_SENDER, NOTIFY_OPEN_TRANSFERS,
+                   NOTIFY_OPEN_COMMAND };
+#define NOTIFY_COMMAND_MAX 64
+void notify_open(const char *title, const char *body, const char *icon, enum notify_open open,
+                 const char *command);
+/*
+ * LIVE ISLANDS (K1310 step 2; protocol.h "LIVE ISLANDS"): a notification
+ * kept and changed in place - a program's (WM_ISLAND_SET from a client)
+ * or the desktop's own (Transfers' progress, Calendar's reminders). The
+ * desktop's own are named by their handler and an id of the handler's
+ * choosing; what happens to them (a button pressed, X, the end) comes
+ * back to the handler as WM_ISLAND_EV_* (button: 0 or 1 for BUTTON).
+ */
+typedef void (*notify_live_fn)(uint64_t id, uint32_t what, uint32_t button);
+/* The desktop's own: m as a program would send it (wm_island_check'ed:
+ * a bad one is a bug, logged and refused). 0, or -EINVAL / -ENOSPC. */
+int  notify_live_set(notify_live_fn owner, uint64_t id, const struct wm_island_set *m,
+                     enum notify_open open, const char *command);
+void notify_live_clear(notify_live_fn owner, uint64_t id);
+/* Fill a SET for the desktop's own: texts cut on a whole letter, control
+ * characters made spaces (job titles come from files' names). */
+void notify_live_fill(struct wm_island_set *m, uint8_t kind, uint8_t flags, uint16_t progress,
+                      uint32_t seconds_left, const char *title, const char *body,
+                      const char *icon, const char *button0, const char *button1);
+/* A program's WM_ISLAND_SET / WM_ISLAND_CLEAR (main.c, connected clients
+ * only), and its islands going with it (client_remove). */
+void notify_island_message(struct client *c, const void *data, size_t size);
+void notify_client_gone(struct client *c);
+/* The scene's: a program's SET as from client c named `subject` (sent
+ * by agent `agent_name`, NULL none); with a hook, events go to it instead
+ * of a port, and the per-app rules read `switches` (NULL: all allowed;
+ * the scene's to close) with the record kept in memory only. */
+void notify_scene_island(struct client *c, const char *subject, const char *agent_name,
+                         const void *data, size_t size);
+void notify_scene_events(void (*hook)(const struct wm_ev_island *e), struct settings *switches);
+/* How many live updates were drawn (applied) so far: the rate limit's
+ * check. */
+uint64_t notify_live_applied(void);
+/* The shell scene's: the island titled `title` (button < 0) or its
+ * button's pill, as drawn now; empty when there is none. */
+struct gfx_rect notify_scene_island_rect(const char *title, int button);
+/* The shell scene's: row `row` (0 the newest) of the bell's open list;
+ * empty when the list is closed or the row isn't drawn. */
+struct gfx_rect notify_scene_row_rect(int row);
+/* [notifications] changed (the main loop's settings look): pop-ups on or
+ * off, the position and the distance are followed at once. */
+void notify_settings_changed(void);
+/* The privacy island came, went or changed size (micpill.c): lay the
+ * stack out again. */
+void notify_islands_changed(void);
+/* Where the privacy island goes (empty: it isn't up): always nearest the
+ * anchor, laid out with the others (islands.h). */
+struct gfx_rect notify_privacy_rect(void);
+/* The islands in words for an agent or a test (docs/AI.md 3.1), one line
+ * each: "island slot=N kind=... sender=... title=... body=... time_left=...
+ * actions=..." for those up, nearest the anchor first, then "waiting ..."
+ * lines. Returns the length written (cut to fit `size`). */
+size_t notify_islands_describe(char *out, size_t size);
+/* The rounded island surface with its shadow and an edge `width` px in
+ * `edge` (the theme's island tokens; the privacy island's red edge). */
+void draw_island_surface(struct gfx_surface *s, struct gfx_rect r, uint32_t edge, int32_t width);
+/* Everything draw_island_surface can paint for an island at r: r and its
+ * shadow (draw_popup_shadow: 10 pixels of blur, 2 down), with a little
+ * spare. What an island's damage and its draw test must cover (K1390: the
+ * islands used gfx_rect_inset(r, -14), which SHRINKS r - the bottom of a
+ * shown island cut off, a gone one left on the screen). */
+#define ISLAND_REACH 14
+static inline struct gfx_rect island_reach(struct gfx_rect r)
+{
+    return gfx_rect_empty(r) ? r : gfx_rect_inset(r, ISLAND_REACH);
+}
+/* The shell scene's (shellscene.c): a program's notification without the
+ * per-app record (subject and pid as the kernel would name them); how
+ * many the bell's list holds; everything forgotten and the settings read
+ * again. */
+void notify_scene_from(const char *subject, int64_t pid, const char *title, const char *body,
+                       const char *icon);
+int  notify_bell_count(void);
+void notify_scene_reset(void);
+/* islandscene.c: the islands' pictures and behaviour in the shell scene,
+ * with a desktop.conf in `folder`; the failures. */
+int  islands_scene(struct gfx_surface *screen, const char *folder);
 /* A program's notification (WM_NOTIFY from `pid`): shown unless the
  * person switched its sender off; counted either way (notify.c "PER
  * APP"). notify_from_subject is the same for a sender already named (NULL:
@@ -1142,6 +1333,52 @@ bool notify_from_subject(const char *subject, const char *title, const char *bod
                          const char *icon);
 /* The checked subject of a sender (process_subject, or its path's end). */
 int notify_sender_subject(int64_t pid, char out[48]);
+/* For the media island (media.c): a subject's catalogue app (-1 none), its
+ * name in words ("Music"), opening it as a double-click does (its window
+ * or its app started; false: nothing to open), an agent's name. */
+int  notify_subject_app(const char *subject);
+void notify_subject_words(const char *subject, char *out, size_t size);
+bool notify_open_program(const char *subject, int64_t pid);
+const char *notify_agent_name(uint32_t id, char *out);   /* AGENT_NAME_MAX bytes */
+/* The person's per-app notification switch for this subject (true: on, or
+ * no switches file); looked at afresh. */
+bool notify_subject_allowed(const char *subject);
+
+/* Media sessions and the media island (media.c; K1310 step 3,
+ * wm/protocol.h "MEDIA SESSIONS"). A program's SET / CLEAR / ART (main.c;
+ * `handle` the ART's memory or -1, closed here), and its session going
+ * with it (client_remove). */
+void media_message(struct client *c, const void *data, size_t size, int handle);
+void media_client_gone(struct client *c);
+/* notify.c's: the island's size now (false: not shown), the pointer on it
+ * or not, where it was put, drawing it, its controls under the person's
+ * pointer (true: the event was the island's), the clock (ms to the next
+ * need), the settings read again, and its lines in the islands'
+ * description ("island slot=N kind=media ..." when shown, "media ..."
+ * for each session not shown). */
+bool     media_island_size(int32_t *w, int32_t *h);
+void     media_hover(bool on);
+void     media_placed(struct gfx_rect r);
+void     media_draw(struct gfx_surface *s);
+bool     media_pointer(const struct input_event *e);
+uint64_t media_tick(void);
+void     media_settings_changed(void);
+size_t   media_describe(char *out, size_t size, size_t *at, int *slot, bool shown_now);
+/* The person's media keys (main.c, from the input hub only): true for the
+ * track keys (play/pause, next, previous, stop), used or not. */
+bool     media_key(const struct input_event *e);
+/* The shell scene's: a message as from client c named `subject` (agent
+ * `agent_name`, NULL none); events to `hook` instead of a port; every
+ * session forgotten; a part's rect as placed (0 the island, 1 X, 2
+ * play/pause, 3 previous, 4 next, 5 the line, 6 the art). */
+void     media_scene_message(struct client *c, const char *subject, const char *agent_name,
+                             const void *data, size_t size, int handle);
+void     media_scene_events(void (*hook)(struct client *c, const struct wm_ev_media *e));
+void     media_scene_reset(void);
+struct gfx_rect media_scene_part(int which);
+/* mediascene.c: the media island's pictures and behaviour (islands_scene;
+ * its per-app switches in `folder`). */
+int      media_scene(struct gfx_surface *screen, const char *folder);
 /* The record (for the self-test) and its save now. */
 struct notify_record;
 const struct notify_record *notify_record_now(uint64_t *unnamed);
@@ -1152,6 +1389,16 @@ void notify_draw(struct gfx_surface *s);
  * on, each with a Stop button. */
 uint64_t micpill_tick(void);
 void micpill_draw(struct gfx_surface *s);
+/* K1310: the indicator is the privacy island; its size when up (false:
+ * nothing is recording or filming, nor did in the last HOLD_MS). */
+bool micpill_island_size(int32_t *w, int32_t *h);
+/* Its words for notify_islands_describe ("name=... microphone=... camera=..."):
+ * the length, 0 when it isn't up. */
+size_t micpill_describe(char *out, size_t size);
+/* The shell scene's: show these as if the kernel had listed them (NULL, 0:
+ * none), held until the next call; micpill_tick then leaves them alone. */
+void micpill_scene(const struct audio_capture_entry *mic, size_t mic_count,
+                   const struct audio_capture_entry *camera, size_t camera_count);
 bool micpill_pointer(const struct input_event *e);
 size_t micpill_programs(void);
 size_t campill_programs(void);
@@ -1176,6 +1423,11 @@ uint64_t net_status_tick(void);
 bool net_icon_shown(void);
 void draw_net_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void net_flyout_toggle(struct gfx_rect anchor);
+/* The reference pictures (shellscene.c, K1109): from now on the network
+ * drop-down shows the machine's cards as they are without an address -
+ * nothing a lease, an earlier test's netk or a Wi-Fi adapter left - and
+ * the panel's status is never asked; the same picture every time. */
+void net_use_fixed(void);
 
 /* The sound volume on the panel (volume.c). */
 uint64_t volume_tick(void);
@@ -1284,6 +1536,13 @@ void magnify_state(struct magnify_state *out);
 bool     transfers_message(int64_t pid, const void *data, size_t size, int handle);
 bool     transfers_show_allowed(uint32_t sender_agent, const void *data, size_t size);
 uint64_t transfers_tick(void);
+/* K1310 step 2, the shell scene's: a job's progress as if transferk had
+ * sent it (the panel's list and the job's island), and the last job the
+ * person pressed Stop on (0: none). */
+struct tx_progress;
+void     transfers_scene_progress(const struct tx_progress *p);
+uint64_t transfers_scene_stopped(void);
+void     transfers_scene_quiet(void);       /* the 1 s look at quiet jobs */
 void     transfers_stop(void);
 /* The panel's Transfers item (TR3): the port transferk's events come to
  * (-1 none; the main loop waits on it and calls transfers_read when it is
@@ -1344,6 +1603,10 @@ bool portal_root_is(int64_t pid);
 void portal_root_guard(void);
 /* Portals that ended (every REAP_MS). */
 void portal_reap(void);
+/* A root dialog's finish the portal couldn't take yet (its queue full):
+ * retried from the main loop, never slept on. Returns ms until the next
+ * try (UINT64_MAX: none queued). */
+uint64_t portal_tick(void);
 /* Agents' questions to the person (TK5b): show new ones, close ended
  * ones; every REAP_MS. */
 void portal_agents(void);
@@ -1365,7 +1628,9 @@ bool summon_key(const struct input_event *e);
 int  lock_screen(void);
 bool lock_requested(void);     /* we locked; the cover hasn't gone yet */
 bool lock_possible(void);      /* false: the kernel said we may not    */
+void lock_look_send(void);     /* the curtain's look to the kernel (K580) */
 void lock_exposed(void);       /* INPUT_EVENT_EXPOSE: the cover is gone */
+void lock_unlocked(void);      /* main.c: WM_LOCK waits GATES_LOCK_GAP_MS after it */
 
 /* Small white glyphs shared by the panel's pop-overs and the launcher's
  * toolbar (quick.c, panel.c): a magnifier, a padlock, the power sign,
@@ -1394,6 +1659,10 @@ struct shell_look {
     uint32_t disabled, hover;           /* TK9: faded text; a solid hover face */
     uint32_t pressed, selected;         /* TK9: the pressed face; a chosen
                                            day's (ROW_SELECTED, ON_ACCENT ink) */
+    /* K1310: the notification islands (notify.c, micpill.c) */
+    uint32_t island, island_edge, privacy_edge, button_danger_hover;
+    int32_t  radius_island;             /* their corners (size.radius-island) */
+    uint32_t motion_long;               /* ms a slide takes; 0: reduce motion */
 };
 extern struct shell_look look;
 /* Read the colours again (at start, and when desktop.choices change). */

@@ -12,6 +12,15 @@
  * review), and so is "Саmera" with Cyrillic letters that look Latin
  * (K730). appconf_parse already refuses invisible characters in a title;
  * this is the second line, for anything that gets past it.
+ *
+ * Latin look-alikes of Latin count too (audit 14): in the Sans the pill
+ * and the question window use, a capital I, a small l and a 1 are each a
+ * plain stroke, and "rn" reads as "m" - so "TerminaI", "Carnera", "Fi1es"
+ * and "Adrnin" are Terminal, Camera, Files and Admin to a person. The
+ * skeleton follows Unicode TR39's idea (one letter for each class of
+ * look-alikes, and look-alike letter PAIRS as the one letter they pass
+ * for). Mapping more than needed only ever makes two titles more alike -
+ * the safe direction: such a title falls back to the installed name.
  */
 #include "app_catalog.h"
 #include "kovalen.h"
@@ -75,13 +84,48 @@ static uint32_t confusable(uint32_t c)
         { 0x430, 'a' }, { 0x435, 'e' }, { 0x43A, 'k' }, { 0x43E, 'o' }, { 0x440, 'p' },
         { 0x441, 'c' }, { 0x443, 'y' }, { 0x445, 'x' }, { 0x455, 's' }, { 0x456, 'i' },
         { 0x458, 'j' }, { 0x4BB, 'h' }, { 0x4CF, 'l' }, { 0x501, 'd' },
-        /* Latin look-alikes of Latin */
-        { 0x131, 'i' },                 /* dotless i */
+        /* Latin look-alikes of Latin (audit 14): the strokes I l 1 | and
+         * their kin are one letter, l; 0 is o. Applied before folding, so
+         * the capitals map too (fold would make I an i). */
+        { 0x131, 'l' },                 /* dotless i                       */
+        { 'I', 'l' }, { 'i', 'l' }, { '1', 'l' }, { '|', 'l' }, { '!', 'l' },
+        { 0x1C0, 'l' },                 /* Latin letter dental click ǀ     */
+        { 0xA6, 'l' },                  /* broken bar ¦                    */
+        { 0xCC, 'l' }, { 0xCD, 'l' }, { 0xCE, 'l' }, { 0xCF, 'l' },   /* Ì Í Î Ï */
+        { 0xEC, 'l' }, { 0xED, 'l' }, { 0xEE, 'l' }, { 0xEF, 'l' },   /* ì í î ï */
+        { '0', 'o' },
     };
     for (size_t k = 0; k < sizeof map / sizeof map[0]; k++)
-        if (map[k].from == c)
-            return (uint32_t)(unsigned char)map[k].to;
+        if (map[k].from == c) {
+            c = (uint32_t)(unsigned char)map[k].to;
+            /* Greek and Cyrillic I and i (and the Latin ones) join l. */
+            return c == 'I' || c == 'i' ? 'l' : c;
+        }
     return c;
+}
+
+/* Letter pairs that read as one letter (TR39's "rn" -> "m"), on a skeleton
+ * already folded and mapped: rn is m, vv is w, cl (and so cI, c1) is d.
+ * In place, left to right; the result is never longer. */
+static void join_pairs(char *s)
+{
+    static const struct { char a, b, to; } pairs[] = {
+        { 'r', 'n', 'm' }, { 'v', 'v', 'w' }, { 'c', 'l', 'd' },
+    };
+    size_t r = 0, w = 0;
+    while (s[r] != '\0') {
+        bool joined = false;
+        for (size_t k = 0; k < sizeof pairs / sizeof pairs[0]; k++)
+            if (s[r] == pairs[k].a && s[r + 1] == pairs[k].b) {
+                s[w++] = pairs[k].to;
+                r += 2;
+                joined = true;
+                break;
+            }
+        if (!joined)
+            s[w++] = s[r++];
+    }
+    s[w] = '\0';
 }
 
 /* Does the desktop draw character c as something you can see, in each
@@ -110,9 +154,11 @@ static bool drawn_visibly(uint32_t c)
  * What `text` looks like, into out[SKELETON_MAX] as UTF-8: characters
  * drawn as nothing dropped, every run of spaces one space, none at the
  * ends, letters in lower case. Malformed UTF-8 reads as U+FFFD, as the
- * fonts draw it.
+ * fonts draw it. With `alike`, look-alikes are one letter too (confusable,
+ * join_pairs) - what two titles are compared by; without, only spaces,
+ * invisible characters and case - a real program name to look up.
  */
-static void skeleton(const char *text, char *out)
+static void skeleton_of(const char *text, char *out, bool alike)
 {
     const char *p = text, *end = text + strlen(text);
     size_t n = 0;
@@ -123,7 +169,8 @@ static void skeleton(const char *text, char *out)
             space = n > 0;
             continue;
         }
-        c = confusable(c);          /* before the font's say: it may lack the script */
+        if (alike)
+            c = confusable(c);      /* before the font's say: it may lack the script */
         if (!drawn_visibly(c))
             continue;
         char bytes[4];
@@ -137,6 +184,13 @@ static void skeleton(const char *text, char *out)
         n += length;
     }
     out[n] = '\0';
+    if (alike)
+        join_pairs(out);
+}
+
+static void skeleton(const char *text, char *out)
+{
+    skeleton_of(text, out, true);
 }
 
 static bool same_look(const char *skel, const char *other)
@@ -146,22 +200,75 @@ static bool same_look(const char *skel, const char *other)
     return strcmp(skel, b) == 0;
 }
 
-/* Is there a program /bin/SKEL? Its subject "bin:SKEL" is shown as SKEL
- * (portalk, desktop, sessionk: the system's own programs that are not in
- * the Applications list). Only a plain program name is looked up. */
-static bool a_system_program(const char *skel)
+/* The look (skeleton) of every program in /bin, read once: the system's
+ * programs come with the system image and don't change while a program
+ * runs. NULL until read, or if it couldn't be (then only the plain name
+ * is looked up, as before). */
+static char (*bin_looks)[SKELETON_MAX];
+static int bin_look_count;
+static bool bin_looks_tried;
+
+static void read_bin_looks(void)
 {
-    size_t n = strlen(skel);
-    if (n == 0 || n > 40 || skel[0] == '.')
+    bin_looks_tried = true;
+    int h = file_open("/bin", FILE_READ | FILE_DIRECTORY);
+    if (h < 0)
+        return;
+    int capacity = 0, count = 0;
+    char (*looks)[SKELETON_MAX] = NULL;
+    struct file_entry entry;
+    int r;
+    while ((r = dir_read(h, &entry)) == 1) {
+        if (entry.name[0] == '.' || entry.type == FILE_TYPE_DIR)
+            continue;
+        if (count == capacity) {
+            int grown_to = capacity == 0 ? 128 : capacity * 2;
+            if (grown_to > 4096)
+                break;                  /* a sane /bin is far smaller      */
+            char (*grown)[SKELETON_MAX] = realloc(looks, (size_t)grown_to * sizeof *grown);
+            if (grown == NULL) {
+                r = -ENOMEM;
+                break;
+            }
+            looks = grown;
+            capacity = grown_to;
+        }
+        skeleton(entry.name, looks[count]);
+        if (looks[count][0] != '\0')
+            count++;
+    }
+    handle_close(h);
+    if (r < 0) {
+        free(looks);                    /* half a list would hide a name   */
+        return;
+    }
+    bin_looks = looks;
+    bin_look_count = count;
+}
+
+/* Is there a program /bin/NAME (its plain skeleton), or one that looks
+ * like `skel`? Its subject "bin:NAME" is shown as NAME (portalk, desktop,
+ * sessionk: the system's own programs that are not in the Applications
+ * list). */
+static bool a_system_program(const char *plain, const char *skel)
+{
+    if (!bin_looks_tried)
+        read_bin_looks();
+    for (int i = 0; i < bin_look_count; i++)
+        if (strcmp(bin_looks[i], skel) == 0)
+            return true;
+    const char *name = plain;
+    size_t n = strlen(name);
+    if (n == 0 || n > 40 || name[0] == '.')
         return false;
     for (size_t i = 0; i < n; i++) {
-        char ch = skel[i];
+        char ch = name[i];
         if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
               ch == '.'))
             return false;
     }
     char path[64];
-    snprintf(path, sizeof path, "/bin/%s", skel);
+    snprintf(path, sizeof path, "/bin/%s", name);
     struct file_info info;
     return file_stat(path, &info) == 0;
 }
@@ -187,7 +294,7 @@ static bool title_is_its_own(const struct app_catalog *c, const struct app_catal
             (builtins[i].program != NULL && same_look(skel, builtins[i].program)))
             return false;
     for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; i++)
-        if (strcmp(skel, reserved[i]) == 0)
+        if (same_look(skel, reserved[i]))
             return false;
     for (int i = 0; i < c->count; i++)
         if (&c->apps[i] != a &&
@@ -196,7 +303,9 @@ static bool title_is_its_own(const struct app_catalog *c, const struct app_catal
     for (int i = 0; i < c->seen_count && i < APP_CATALOG_INSTALLED_MAX; i++)
         if (strcmp(c->seen_name[i], a->name) != 0 && same_look(skel, c->seen_name[i]))
             return false;
-    return !a_system_program(skel);
+    char plain[SKELETON_MAX];
+    skeleton_of(a->title, plain, false);
+    return !a_system_program(plain, skel);
 }
 
 const char *app_catalog_titled(const struct app_catalog *c, const char *name)

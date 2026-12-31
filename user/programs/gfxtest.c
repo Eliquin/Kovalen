@@ -498,6 +498,23 @@ static void test_font_pack(void)
         printf("gfxtest: FAILED: the Display font is not the one drawn in December 2026\n");
         failures++;
     }
+    /* The lock and welcome screens' faces (31 December 2026): found by
+     * their exact size only; a size between them finds nothing, and the
+     * nearest-size lookup still gives the clock of December 2026, never a
+     * capitals-only face. */
+    for (size_t i = 0; pixels != NULL && i < FONT_GOLDEN_FACES; i++) {
+        const struct font_golden *g = &font_golden_faces[i];
+        const struct gfx_font *f = gfx_font_find(GFX_FONT_DISPLAY, g->size);
+        if (f == NULL || f->size != g->size || font_golden_content(f) != g->content ||
+            font_golden_drawn(f, pixels) != g->drawn) {
+            printf("gfxtest: FAILED: the Display face %d is missing or not as drawn\n", g->size);
+            failures++;
+        }
+    }
+    EXPECT(gfx_font_find(GFX_FONT_DISPLAY, 170) == NULL, 1);
+    EXPECT(gfx_font_find((enum gfx_font_style)9, 13) == NULL, 1);
+    EXPECT(gfx_font_get(GFX_FONT_DISPLAY, 168)->size, 120);
+    EXPECT(gfx_font_find(GFX_FONT_SANS, 13) != NULL, 1);
     free(pixels);
 
     /* The loader on the real file, a missing one, a folder, damaged ones. */
@@ -723,6 +740,21 @@ static void test_files(void)
                     }
                 }
             EXPECT(different, 0);
+            gfx_surface_free(&again);
+        }
+        /* A save over it that fails half way (the disk refuses the sync)
+         * leaves the old picture whole: a safe save, never written in
+         * place (audit 15, r2 F5). */
+        struct file_info before, after;
+        EXPECT(file_stat("/tmp/gfxtest.bmp", &before), 0);
+        file_save_fail_step = FILE_SAVE_FAIL_SYNC;
+        EXPECT(gfx_image_save("/tmp/gfxtest.bmp", &icon, gfx_rect_make(0, 0, 8, 8), false), -EIO);
+        file_save_fail_step = 0;
+        EXPECT(file_stat("/tmp/gfxtest.bmp", &after), 0);
+        EXPECT(after.size == before.size, 1);
+        EXPECT(gfx_image_load("/tmp/gfxtest.bmp", &again, NULL), 0);
+        if (again.pixels != NULL) {
+            EXPECT(again.width == 48 && again.height == 48, 1);
             gfx_surface_free(&again);
         }
         file_delete("/tmp/gfxtest.bmp");

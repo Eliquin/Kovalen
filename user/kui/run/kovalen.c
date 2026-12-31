@@ -1217,6 +1217,19 @@ int kui_run_app(const struct kui_app_def *def)
             }
             wm_snip_release();
             break;
+        case WM_EVENT_MEDIA:
+            if (kui_app_media_listener(r.app) != 0) {
+                /* 1.14: the person's press on the media island or a media
+                 * key (the desktop sends only those), or a refusal */
+                struct kui_msg m = {
+                    .size = sizeof m, .msg = kui_app_media_listener(r.app),
+                    .source = ev.media.what == WM_MEDIA_EV_REFUSED ? KUI_SOURCE_PROGRAM
+                                                                   : KUI_SOURCE_PERSON,
+                    .what = KUI_WHAT_MEDIA, .value = ev.media.what, .raw = &ev.media,
+                    .raw_size = sizeof ev.media };
+                (void)kui_app_deliver(r.app, &m);
+            }
+            break;
         case WM_EVENT_SUMMON:
             if (!kui__app_summon(r.app) && r.window != NULL)
                 (void)wm_window_control(wm_window_id(r.window), WM_ACTION_ACTIVATE);
@@ -1229,23 +1242,27 @@ int kui_run_app(const struct kui_app_def *def)
         }
         }
     }
-    kui__app_end_tasks(r.app);          /* no worker wakes a closed pipe */
-    kui_app_set_wake(r.app, NULL, NULL);
-    running = NULL;
-    /* Saves left unfinished: thrown away (the old files stay as they were). */
+    /* The app is over. Its tasks are asked to stop, and its windows, tray
+     * icons and unfinished saves go first (audit 15, X14): a worker stuck
+     * in I/O then keeps no frozen window on the screen while we wait for it.
+     * Saves left unfinished are thrown away (the old files stay). */
+    kui__app_cancel_tasks(r.app);
     for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
         if (r.choosing[i].request != 0 && r.choosing[i].saving)
             (void)wm_save_finish(r.choosing[i].request, false);
     for (uint32_t id = 0; id < KUI_TRAY_MAX; id++)
         if (r.tray_shown[id])
             (void)wm_tray_remove(id);   /* the app is over: so are its icons */
-    handle_close(r.wake_pipe[0]);
-    handle_close(r.wake_pipe[1]);
     for (int i = 0; i < KUI_WINDOWS_MAX; i++)
         if (r.extra[i].id != 0)
             wm_window_close(r.extra[i].window);
     if (r.window != NULL)
         wm_window_close(r.window);
+    kui__app_end_tasks(r.app);          /* no worker wakes a closed pipe */
+    kui_app_set_wake(r.app, NULL, NULL);
+    running = NULL;
+    handle_close(r.wake_pipe[0]);
+    handle_close(r.wake_pipe[1]);
     kui_app_destroy(r.app);
     return code;
 }

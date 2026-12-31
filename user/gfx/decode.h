@@ -35,6 +35,11 @@ void *dec_zalloc(size_t bytes);
 /* Is a w x h output allowed by the options' limits? */
 bool dec_size_ok(const struct gfx_decode_options *o, int64_t w, int64_t h);
 
+/* May a decode allocate `bytes` in all (working memory and the output's
+ * pixels)? The options' max_memory, or GFX_IMAGE_MAX_MEMORY. Each decoder
+ * adds up what it will allocate from the headers and asks this first. */
+bool dec_memory_ok(const struct gfx_decode_options *o, uint64_t bytes);
+
 /* ------------------------------------------------------ output surface -- */
 
 /* Make the output surface (options' allocator, or gfx_pixels_alloc). */

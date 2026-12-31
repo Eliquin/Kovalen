@@ -15,8 +15,9 @@ regression/tls_get_new-dtv        dlopen
 regression/tls_get_new-dtv_dso    a shared object
 
 # They fill memory until allocation fails, trusting RLIMIT_AS/RLIMIT_DATA
-# to stop them early. Kovalen keeps no such limits (setrlimit is accepted,
-# not enforced: docs/MUSL.md), so they would take all of the machine's RAM.
+# to stop them early. Kovalen keeps no such per-process limits (setrlimit
+# refuses them with EINVAL since audit 14: docs/MUSL.md, debt K1241), so
+# they would take all of the machine's RAM.
 regression/malloc-brk-fail        fills memory (t_vmfill)
 regression/malloc-oom             RLIMIT_AS
 regression/pthread_create-oom     fills memory (t_vmfill)

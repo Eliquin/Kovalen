@@ -531,6 +531,24 @@ KTEST(beneath_makes_links_and_sets_modes_only_inside)
     KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
     KCHECK_EQ(info.mode, outside_mode);
     KCHECK_EQ(vfs_chmod_beneath(base, "file", 0x10000), -EINVAL);
+    /* Owners (audit 14, lchown / fchownat AT_SYMLINK_NOFOLLOW): a file
+     * inside, yes; a link at the last part is not followed (the file
+     * outside keeps its owner); out: no; root only; known accounts. */
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    uint32_t outside_uid = info.uid;
+    KCHECK_EQ(vfs_chown_beneath(base, "file", UID_USER, GID_USERS), 0);
+    KCHECK_EQ(vfs_stat(BOX "/file", &info), 0);
+    KCHECK_EQ(info.uid, UID_USER);
+    KCHECK_EQ(info.gid, GID_USERS);
+    KCHECK_EQ(vfs_chown_beneath(base, "up2", UID_USER, GID_USERS), -ELOOP);
+    KCHECK_EQ(vfs_chown_beneath(base, "../outside", UID_USER, GID_USERS), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    KCHECK_EQ(info.uid, outside_uid);
+    KCHECK_EQ(vfs_chown_beneath(base, "file", 4000000000u, GID_USERS), -EINVAL);
+    struct cred was = cred_set_current(CRED_USER);
+    KCHECK_EQ(vfs_chown_beneath(base, "file", 0, 0), -EPERM);
+    cred_set_current(was);
+    KCHECK_EQ(vfs_chown_beneath(base, "file", 0, 0), 0);
     KCHECK_EQ(vfs_unlink_beneath(base, "ln"), 0);
     KCHECK_EQ(vfs_unlink_beneath(base, "sub/ln2"), 0);
     teardown(base);
@@ -781,5 +799,125 @@ KTEST(beneath_keeps_the_permission_checks)
     struct cred old = cred_set_current((struct cred){ 1234, 1234, 0 });
     as_other(ktest_ctx, base);
     cred_set_current(old);
+    teardown(base);
+}
+
+/*
+ * FILE_BENEATH_RIGHTS and vfs_file_set_rights (fresh review of audit 14,
+ * F1): a saver running as root settles its still-open temporary. Here the
+ * attack is played out exactly, with no timing: the volume lets an open
+ * file's name go (ramfs_unlink_open, as /dev/shm), so the temporary's
+ * name is removed while it is held and a hard link to another account's
+ * file is put there - as someone who writes the folder could do in the
+ * moment after a close. Root's rights change must refuse (-ESTALE) and
+ * leave that file's owner and mode alone; on the real temporary it works.
+ */
+KTEST(rights_go_only_to_the_file_the_saver_holds)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct file_info info;
+    /* The victim: another account's file in the folder (here: inside). */
+    KCHECK_EQ(put(BOX "/victim", "theirs"), 0);
+    KCHECK_EQ(vfs_chown(BOX "/victim", 0, 0), 0);
+    KCHECK_EQ(vfs_chmod(BOX "/victim", 0600), 0);
+    struct vfs_file *temp = NULL;
+    KCHECK_EQ(vfs_open(BOX "/t.new", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_PRIVATE,
+                       &temp), 0);
+    if (temp == NULL) {
+        teardown(base);
+        return;
+    }
+    /* The real temporary: owner and mode set, KEEP leaves a part. */
+    KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, 0640, UID_USER, GID_USERS), 0);
+    KCHECK_EQ(vfs_stat(BOX "/t.new", &info), 0);
+    KCHECK_EQ(info.uid, UID_USER);
+    KCHECK_EQ(info.gid, GID_USERS);
+    KCHECK_EQ(info.mode & FILE_MODE_BITS, 0640u);
+    KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP, 0), 0);
+    KCHECK_EQ(vfs_stat(BOX "/t.new", &info), 0);
+    KCHECK_EQ(info.uid, UID_USER);
+    KCHECK_EQ(info.gid, 0u);
+    KCHECK_EQ(vfs_file_set_rights(temp, 0644, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP), 0);
+    KCHECK_EQ(vfs_stat(BOX "/t.new", &info), 0);
+    KCHECK_EQ(info.mode & FILE_MODE_BITS, 0644u);
+    /* Refused before anything: nothing to change, bad mode, unknown account. */
+    KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP,
+                                 FILE_RIGHTS_KEEP), -EINVAL);
+    KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, 070000, FILE_RIGHTS_KEEP,
+                                 FILE_RIGHTS_KEEP), -EINVAL);
+    KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, FILE_RIGHTS_KEEP, 4000000000u,
+                                 FILE_RIGHTS_KEEP), -EINVAL);
+    /* Another file of the folder is not the held one. */
+    KCHECK_EQ(vfs_rights_beneath(base, "file", temp, 0600, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP),
+              -ESTALE);
+    /* A symbolic link at the name: never followed. */
+    KCHECK_EQ(vfs_rights_beneath(base, "up2", temp, 0600, UID_USER, GID_USERS), -ELOOP);
+
+    /* The swap: the temporary's name removed while open, a hard link to
+     * the victim put in its place. Root's change must not reach it. */
+    KCHECK_EQ(vfs_unlink(BOX "/t.new"), 0);
+    KCHECK_EQ(vfs_link(BOX "/victim", BOX "/t.new"), 0);
+    KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, 0666, UID_USER, GID_USERS), -ESTALE);
+    KCHECK_EQ(vfs_file_set_rights(temp, 0666, UID_USER, GID_USERS), -ESTALE);
+    KCHECK_EQ(vfs_file_set_rights(temp, 0666, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP), -ESTALE);
+    KCHECK_EQ(vfs_stat(BOX "/victim", &info), 0);
+    KCHECK_EQ(info.uid, 0u);
+    KCHECK_EQ(info.gid, 0u);
+    KCHECK_EQ(info.mode & FILE_MODE_BITS, 0600u);
+
+    /* An account that isn't root: the owner part is refused, the mode
+     * part of its own file is allowed (as chown and chmod). */
+    vfs_close(temp);
+    temp = NULL;
+    KCHECK_EQ(vfs_unlink(BOX "/t.new"), 0);
+    KCHECK_EQ(vfs_open(BOX "/t.new", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &temp), 0);
+    KCHECK_EQ(vfs_chown(BOX "/t.new", UID_USER, GID_USERS), 0);
+    KCHECK_EQ(vfs_chmod(BOX, 0777), 0);
+    struct cred was = cred_set_current(CRED_USER);
+    if (temp != NULL) {
+        KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, FILE_RIGHTS_KEEP, 0, 0), -EPERM);
+        KCHECK_EQ(vfs_rights_beneath(base, "t.new", temp, 0604, FILE_RIGHTS_KEEP,
+                                     FILE_RIGHTS_KEEP), 0);
+    }
+    cred_set_current(was);
+    KCHECK_EQ(vfs_stat(BOX "/t.new", &info), 0);
+    KCHECK_EQ(info.mode & FILE_MODE_BITS, 0604u);
+    KCHECK_EQ(info.uid, UID_USER);
+    if (temp != NULL)
+        vfs_close(temp);
+    teardown(base);
+}
+
+/* The kernel's own saver (vfs_save_whole -> vfs_temp_settle) gives a
+ * replaced file's owner and mode to the new one, through the open
+ * temporary (F1); a first save gets VFS_NEW_FILE_MODE. */
+KTEST(kernel_saves_keep_the_owner_and_mode_through_the_open_temporary)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct file_info old, info;
+    KCHECK_EQ(put(BOX "/saved", "before"), 0);
+    KCHECK_EQ(vfs_chown(BOX "/saved", UID_USER, GID_USERS), 0);
+    KCHECK_EQ(vfs_chmod(BOX "/saved", 0640), 0);
+    KCHECK_EQ(vfs_lstat(BOX "/saved", &old), 0);
+    KCHECK_EQ(vfs_save_whole(BOX "/saved", "after", 5, &old), 0);
+    KCHECK_EQ(vfs_stat(BOX "/saved", &info), 0);
+    KCHECK_EQ(info.uid, UID_USER);
+    KCHECK_EQ(info.gid, GID_USERS);
+    KCHECK_EQ(info.mode & FILE_MODE_BITS, 0640u);
+    KCHECK_EQ(info.size, 5u);
+    READS("saved", "after");
+    KCHECK_EQ(vfs_save_whole(BOX "/fresh", "x", 1, NULL), 0);
+    KCHECK_EQ(vfs_stat(BOX "/fresh", &info), 0);
+    KCHECK_EQ(info.mode & FILE_MODE_BITS, VFS_NEW_FILE_MODE);
     teardown(base);
 }

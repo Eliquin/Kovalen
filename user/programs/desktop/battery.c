@@ -334,7 +334,7 @@ static void choose_mode(uint32_t profile)
     if (profile >= HWINFO_PROFILE_COUNT || profile == chosen_profile())
         return;
     settings_set_string(desktop.settings, "power", "profile", mode_keys[profile]);
-    settings_save(desktop.settings);    /* a failure: only not kept */
+    desk_save_soon();                   /* saving.c: off the screen's path */
     bt.profile_sent = 0;
     battery_settings_changed();         /* to the kernel, now */
     bt.next_poll = 0;
@@ -416,12 +416,13 @@ static void warning_changed(void)
     switch (bt.p.warning) {
     case HWINFO_POWER_WARN_LOW:
         snprintf(body, sizeof body, "Battery low (%u%%). Plug in the charger.", bt.p.warn_low);
-        notify("Battery low", body, "battery");
+        notify_open("Battery low", body, "battery", NOTIFY_OPEN_COMMAND, "settings power");
         break;
     case HWINFO_POWER_WARN_VERY_LOW:
         snprintf(body, sizeof body, "Kovalen will shut down at %u%%. Plug in the charger now.",
                  bt.p.shutdown_at);
-        notify("Battery very low", body, "battery");
+        notify_open("Battery very low", body, "battery", NOTIFY_OPEN_COMMAND,
+                    "settings power");
         if (bt.kept_box != 0 && window_find(bt.kept_box) == NULL)
             bt.kept_box = 0;            /* closed with OK meanwhile */
         if (bt.kept_box == 0) {
@@ -497,7 +498,7 @@ uint64_t battery_tick(void)
 {
     if (desktop.now < bt.next_poll)
         return bt.next_poll - desktop.now;
-    bt.next_poll = desktop.now + POLL_MS;
+    bt.next_poll = desk_beat_after(POLL_MS);    /* on the desktop's beat */
     if (bt.lid_sent == 0 || bt.profile_sent == 0 || bt.saver_sent == 0)
         battery_settings_changed();
     struct hwinfo_power now;

@@ -594,6 +594,10 @@ static void housekeeping(void)
         check_audio();
     if (app.child_count > 0)
         reap_children();
+    if (app.media_retry) {
+        app.media_retry = false;
+        update_media();                 /* (sets it again if still refused) */
+    }
 }
 
 /* ------------------------------------------------------------- the keys -- */
@@ -1073,6 +1077,9 @@ void music_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
             if (m->what == KUI_WHAT_DROP)
                 on_drop(m);
             break;
+        case MSG_MEDIA:
+            media_control(m);           /* the media island, a media key */
+            break;
         default:
             break;
         }
@@ -1091,6 +1098,9 @@ static int setup(kui_app *a, void *user)
     int err = ui_setup(kui_app_ui(a));
     if (err < 0)
         return err;
+    /* what plays goes to the desktop's media island; its controls and the
+     * media keys come back here (K1310 step 3) */
+    (void)kui_media_listener(a, MSG_MEDIA);   /* (only -EINVAL, for msg 0) */
     if (!app.scene) {           /* (a scene has its library and queue made up) */
         library_scan_start(&app.lib);
         if (start_argc > 1)

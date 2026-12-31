@@ -55,6 +55,7 @@ static const struct app_catalog_builtin builtins[] = {
       "and what is done", "transfers", false, NULL, APP_CATEGORY_SYSTEM },
 };
 #define BUILTIN_COUNT (sizeof builtins / sizeof builtins[0])
+_Static_assert(BUILTIN_COUNT <= APP_CATALOG_BUILTIN_MAX, "the desktop's catalog holds them all");
 
 const char *app_category_title(enum app_category c)
 {
@@ -208,7 +209,12 @@ const char *app_catalog_program_name(const struct app_catalog *c, const char *pr
     const struct app_catalog_app *a = app_catalog_find(c, program);
     if (a != NULL && a->argument[0] == '\0') {
         *icon = a->icon_key;
-        return a->title;
+        /* Named as everywhere else (K670, audit 14): by its title only
+         * when that can't pass for another name - an installed app titled
+         * "Music" would be a second "Music" in the volume list - else by
+         * its installed name. */
+        const char *title = app_catalog_titled(c, a->name);
+        return title != NULL ? title : a->name;
     }
     *icon = program;
     return program;

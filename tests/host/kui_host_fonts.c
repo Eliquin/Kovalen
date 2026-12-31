@@ -38,7 +38,29 @@ const struct gfx_font *gfx_font_exact(enum gfx_font_style style, int32_t size)
     return gfx_font_get(style, size);
 }
 
-/* Read the font file; false with a message if it can't be used. */
+/* A test's switch: the Display faces as if /res/fonts/display.kfp were
+ * missing (the login screens' fallback is checked with it). */
+static bool forget_display;
+
+void kui_host_fonts_forget_display(bool forget)
+{
+    forget_display = forget;
+}
+
+/* fonts.c's exact lookup: that style and size, or NULL. */
+const struct gfx_font *gfx_font_find(enum gfx_font_style style, int32_t size)
+{
+    if (forget_display && style == GFX_FONT_DISPLAY)
+        return NULL;
+    for (size_t i = 0; i < pack_count; i++)
+        if (pack[i].style == style && pack[i].font.size == size)
+            return &pack[i].font;
+    return NULL;
+}
+
+/* Read the font file; false with a message if it can't be used. A
+ * second call adds that file's fonts to the first's (the login test reads
+ * fonts.kfp, then display.kfp). */
 bool kui_host_fonts(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -64,10 +86,13 @@ bool kui_host_fonts(const char *path)
     }
     fclose(f);
     struct gfx_font_pack_problem p = { 0 };
-    if (!gfx_font_pack_parse(data, (size_t)size, pack, GFX_FONT_PACK_MAX, &pack_count, &p)) {
+    size_t got = 0;
+    if (!gfx_font_pack_parse(data, (size_t)size, pack + pack_count, GFX_FONT_PACK_MAX - pack_count,
+                             &got, &p)) {
         fprintf(stderr, "kui host fonts: %s refused: %s\n", path, p.what);
         free(data);
         return false;
     }
+    pack_count += got;
     return true;
 }

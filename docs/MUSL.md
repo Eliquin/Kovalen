@@ -111,7 +111,16 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
 * `user/musl/musl.mk` (included by the GNUmakefile) unpacks into
   `build/musl/src`, applies patches and the remove list, copies the overlay,
   and runs musl's own `configure` and `Makefile` out of tree in
-  `build/musl/obj` (`--disable-shared`, `-O2 -g -fno-stack-protector`).
+  `build/musl/obj` (`--disable-shared`, `-O2 -g -fstack-protector-strong`;
+  musl's own start code is built without it, and Kovalen's `_start`
+  (`overlay/arch/x86_64/crt_arch.h`) gives the main thread a temporary
+  thread pointer until `__init_tls`, because the translation layer's C
+  may run before it and the canary is read at `%fs:0x28` - the mmap of a
+  TLS block too big for musl's built-in one does, which `musltls` and
+  `a_musl_program_with_big_thread_local_storage_starts` check; audit 14).
+  `tools/kovalen-musl-gcc` passes `-fstack-protector-strong` to every
+  program too, whatever the build machine's gcc does by default; musl's
+  `__init_ssp` sets the canary from AT_RANDOM.
   Incremental: an overlay `.c` rebuilds its object; an overlay header or a
   `src/abi/` header deletes the objects (musl's Makefile tracks no header
   dependencies).
@@ -346,7 +355,7 @@ The shared time page (section 7.1) is not done, on Phase 3's numbers
 |---|---|---|
 | A fixed device folder at `/dev` (`devfs`): `null` (reads end at once, writes vanish), `zero` (reads give zeroes, writes vanish) - a new file type, `FILE_TYPE_DEVICE`, which is never run (not even by root) and never mapped - and `shm` | `fs/devfs.c`, `abi/file.h`, `proc/cred.c` | `dev_null_and_dev_zero_read_and_write_as_on_unix`, `dev_is_fixed_and_its_devices_are_neither_run_nor_mapped` |
 | `/dev/random` and `/dev/urandom` (K649): the kernel's generator, the same for both. A read waits until the generator is seeded, as `getrandom` does (never unseeded bytes; Linux's `urandom` would give them), outside devfs's lock and the open file's own (`fs_ops.read_wait`), and a signal or a kill ends the wait (EINTR); a read gives up to 1 MiB at a time, takes no devfs lock (`fs_ops.read_without_lock`), and a long `read`/`pread` ends early at a signal or a kill with the bytes so far; the system call clears its buffers after the copy. Mode 0444, writes refused (EACCES; EPERM for root): Linux mixes them into its pool, Kovalen seeds only from sources it vouches for. No non-blocking mode (Kovalen's files have none): `O_NONBLOCK` waits too | `fs/devfs.c`, `fs/vfs.c`, `lib/random.c`, `proc/syscall_file.c` | `dev_random_and_urandom_give_the_generators_bytes_and_take_none`, `dev_urandom_waits_for_an_unseeded_generator_outside_the_devfs_lock`, `musl_reading_dev_urandom_waits_for_an_unseeded_generator`, `dev_urandom_waiters_on_one_open_file_can_be_stopped`, `dev_urandom_reads_without_the_devfs_lock`, `musl_dev_urandom_bytes_leave_nothing_in_the_kernels_buffers`, `musl_a_signal_ends_a_long_read_of_dev_urandom` |
-| `SIGURG` is Kovalen's `SIGMEMORY` (23; K835): sent when RAM is short, before any program is ended, to every program but the services (at most once in 2 s), asking it to give back what it can (drop caches, `malloc_trim`-like work). Ignored by default, as Linux's `SIGURG`; Kovalen has no urgent (out-of-band) TCP data, so the number means only this | `proc/signal.c`, `proc/process.c`, `mm/fault.c`, `mm/reclaim.c` | `the_memory_notice_is_ignored_by_default_and_sent_at_most_every_two_seconds` |
+| `SIGURG` is Kovalen's `SIGMEMORY` (23; K835): sent when RAM is short, before any program is ended, to every program but the services (at most once in 2 s), asking it to give back what it can (drop caches, `malloc_trim`-like work: musl's malloc gives freed memory back by itself; a native program calls `malloc_release()` from its main loop, or `malloc_release_soon()` from the handler, which only sets a flag the next malloc or free acts on - malloc itself is not async-signal-safe). Ignored by default, as Linux's `SIGURG`; Kovalen has no urgent (out-of-band) TCP data, so the number means only this | `proc/signal.c`, `proc/process.c`, `mm/fault.c`, `mm/reclaim.c` | `the_memory_notice_is_ignored_by_default_and_sent_at_most_every_two_seconds` |
 | `/dev/shm`: shared memory by name - a ramfs (mode 01777, like `/tmp`) where a file may be removed while it is open or mapped (POSIX's rule, `ramfs_unlink_open`); it lives on, nameless, until its last handle or mapping goes. Everywhere else an open file is still busy (EBUSY) | `fs/ramfs.c`, `fs/vfs.c` | `dev_shm_holds_shared_memory_by_name_for_everyone` |
 
 Why in the kernel and not emulated by the layer: a child's standard
@@ -559,8 +568,10 @@ KTESTs: `musl_signals_handlers_waits_and_timers_work`,
 `__kv_syscall(n, a..f)`, itself static inline: a `switch` with the few hot
 calls translated in place, everything else to the out-of-line
 `__kv_dispatch`. Kovalen's error returns are `-errno` with Linux's values
-except `EUNTRUSTED` (140), which becomes `EACCES`, and `ENOTREADY` (141,
-the random generator not ready yet), which becomes `EAGAIN`; the console calls'
+except `EUNTRUSTED` (140), which becomes `EACCES`, `ENOTREADY` (141,
+the random generator not ready yet), which becomes `EAGAIN`, and
+`ESHUTTINGDOWN` (142, the computer is shutting down), which becomes
+`EBUSY`; the console calls'
 `-1` becomes `EBADF` where Linux would say so.
 
 Cancellation points: musl's `__syscall_cp_asm` (`syscall_cp.c`) keeps the
@@ -618,7 +629,13 @@ and `process/posix_spawn{,p}.c`.
   musl's cancellation handler does) is obeyed. `SIGCANCEL` never gets
   `SA_RESTART`; when it lands at the end of a cancellable call that
   returned `EINTR`, the trampoline shows musl the instruction pointer of
-  the `syscall` instruction, so musl acts on the cancel. Since K238:
+  the `syscall` instruction, so musl acts on the cancel. A delivery that
+  finds SIG_DFL in the table (the action changed after the kernel queued
+  it) ends the program the kernel's way only while the table still says
+  SIG_DFL, judged with a compare-exchange and checked again after the
+  kernel call; a handler another thread installed meanwhile keeps its
+  place in the kernel and gets the signal (fresh review of audit 14, F4).
+  Since K238:
   * `sigtimedwait`, `sigwaitinfo` and `sigwait` are the kernel's
     `SIGNAL_WAIT`: one sleep until a signal of the set is pending (it is
     taken, with its info, and no handler runs), another signal comes
@@ -650,7 +667,11 @@ and `process/posix_spawn{,p}.c`.
     (`kill(-pid)`) is `ESRCH`, as each program reports itself as its own
     group.
 * **Timers** (`timer.c`): one helper thread of the layer (made with
-  `THREAD_CREATE_EX`, every signal blocked, its own mapped stack) sleeps
+  `THREAD_CREATE_EX`, every signal blocked, its own mapped stack, and a
+  small thread block as its FS base holding the process's stack canary at
+  0x28, which the stack protector reads: with none, its first protected
+  frame was a NULL read and every program with a timer crashed - found
+  after audit 14) sleeps
   with `FUTEX_WAIT_NS` until the next deadline and sends the signal to
   the process or thread. 32 timers; slot 0 is `setitimer`/`alarm`.
   A `timer_create` timer's signal carries a value naming the timer
@@ -718,10 +739,52 @@ and `process/posix_spawn{,p}.c`.
   searches `PATH`. `wait4`/`waitid` → `SYS_WAIT` with Linux statuses
   (exit codes, and signal deaths as `WIFSIGNALED`). `execve` is spawn,
   wait, and exit with the child's status (a signal death is raised again);
-  the pid changes (K240). `fork` stays ENOSYS.
+  the pid changes (K240). While it stands in for the new program it
+  closes the descriptors marked close-on-exec (they would hold files,
+  locks and pipe ends open), and passes the catchable signals sent to it
+  on to the program (SIGTERM, SIGINT, SIGHUP, ... - audit 14); other
+  threads, timers and SIGKILL/SIGSTOP are not covered (K1240: exec in
+  place in the kernel). File actions: any number of `addopen`s, each
+  descriptor closed at the end; a descriptor 3 or up an action opened or
+  dup'ed is remembered for a later `adddup2`, and one an `addclose`
+  closed makes a later `adddup2` from it EBADF, as in the child on Linux
+  (fresh review of audit 14, N2); a joined path too long is
+  ENAMETOOLONG; `posix_spawnp` tries only a `PATH` folder that has the
+  name, so the file actions run once. The child starts with nothing
+  blocked and every signal at its default: `POSIX_SPAWN_SETSIGDEF` always
+  holds, and a `POSIX_SPAWN_SETSIGMASK` mask, or a signal the parent
+  ignores, is not passed on (K1242). `fork` stays ENOSYS.
 * **Limits**: `RLIMIT_NOFILE` can be lowered and is enforced by the fd
-  table; `RLIMIT_STACK` is the main stack's real size (section 4.6); the
-  other limits report what Kovalen allows.
+  table; `RLIMIT_STACK` is the main stack's real size (section 4.6);
+  `RLIMIT_CORE` and `RLIMIT_RTPRIO` are 0 (no core files, no realtime
+  priorities). The others read unlimited and a change is EINVAL: Kovalen
+  keeps them per account or resource group, not per process, and a
+  success that limits nothing would be a lie (audit 14; K1241).
+* **Sockets** (audit 14): `MSG_DONTWAIT` is that call's alone
+  (`SOCKET_CALL_DONTWAIT`, abi/socket.h): a thread blocked in a receive
+  on the same socket never sees EAGAIN from it, and the socket's own mode
+  is never touched. `sendmsg`, `writev` and `readv` keep a UDP datagram
+  whole (one datagram, EMSGSIZE past 65535 bytes; the receive is
+  scattered over the pieces); on a stream the pieces go in order. Large
+  gathers use a mapping, never the stack, so 16 KiB thread stacks are
+  enough for any socket call and for `epoll_wait`/`pselect`.
+* **Links** (audit 14): `fchmodat` and `fchownat` with
+  `AT_SYMLINK_NOFOLLOW` change the file the path names when its last part
+  is not a link, and refuse a link with EOPNOTSUPP (Kovalen links have no mode or owner of
+  their own; `FILE_BENEATH_CHMOD` / `FILE_BENEATH_CHOWN`, abi/file.h);
+  an unknown flag is EINVAL. `fchmod` and `fchown` (and `fchownat` with
+  AT_EMPTY_PATH) change the open file itself: `FILE_BENEATH_RIGHTS` on
+  its folder, which acts only while the fd's name is still that very file
+  (fresh review of audit 14, F1: by name, a root program's
+  mkstemp-fchown-rename in a folder others write could have its fchown
+  land on a hard link to another file put at that name). A file renamed
+  or replaced since it was opened gives ESTALE where Linux would still
+  change it; `fchown(fd, -1, -1)` changes nothing and returns 0.
+* **select's sets and sendmsg's pieces** (fresh review of audit 14, F2,
+  F3): `select`/`pselect` read the three sets once into a copy, and
+  `sendmsg` of a datagram reads each piece's length once and never copies
+  past the total it measured, so another thread changing them during the
+  call can't make libc write past its own buffers.
 
 ### 5.6 Phase 3: what the layer adds
 
@@ -972,6 +1035,7 @@ checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
 | Mapping a shared memory handle without the right for it: `-EPERM` | Linux-like: mmap says `EACCES` | proc/syscall.c `sys_shm_map` | not reached by musl's mmap |
 | A program a place may not run: `-EUNTRUSTED` (140) | Kovalen's own | security/ (execution control) | `EACCES` (section 5.1) |
 | Not yet: the random generator isn't ready (a new password's salt, K470): `-ENOTREADY` (141) | Kovalen's own | user/programs/accountk (through SYS_LOGIN, SYS_ACCOUNT) | `EAGAIN` |
+| The computer is shutting down: a spawn, kernel disk work or a disk job refused (K1106): `-ESHUTTINGDOWN` (142) | Kovalen's own | proc/process.c, shell/power.c, fs/diskman.c | `EBUSY` |
 | `SYS_KILL` of a process that is not the caller's child: `-ESRCH` (the others are ended through `SYS_PROCESS_END` or signals) | Kovalen's own | proc/syscall.c `sys_kill` | `kill` goes to `SIGNAL_SEND` |
 | Deleting a folder with `SYS_FILE_DELETE`: `-EISDIR`; a folder that isn't empty: `-ENOTEMPTY` | Linux's (unlink, rmdir) | fs/vfs.c | passes it |
 | Renaming a folder into itself: `-EINVAL`; across volumes: `-EXDEV` | Linux's | fs/vfs.c | passes it |
@@ -1018,7 +1082,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK` (K466; `GRND_INSECURE` waits too, K584: a program asking at boot where the generator seeds slowly waits, possibly for a person's input); `GRND_RANDOM \| GRND_INSECURE`: `EINVAL`, as Linux |
 | `getresgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getresuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
-| `getrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `getrlimit` | **1 (done)** | RLIMIT_NOFILE 1024, enforced by the fd table, and RLIMIT_STACK the main stack's size (section 4.6), both lowerable; RLIMIT_CORE and RLIMIT_RTPRIO 0; every other limit reads unlimited and a change to it is EINVAL (audit 14: never a success that limits nothing; K1241); raising above the maximum EPERM |
 | `gettid` | **1 (done)** | `THREAD_SELF` (masked to 30 bits, as futex owner fields need) |
 | `getuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `ioctl` | **1 (done)** | `TIOCGWINSZ` (the console's size from `SYS_CONSOLE_INFO`), `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`/`TCFLSH` on `SYS_CONSOLE_MODE` (ICANON, ECHO, ISIG, ICRNL, VMIN, VTIME honoured; section 5.5), `FIONBIO`, `FIONREAD` |
@@ -1030,9 +1094,9 @@ dispatcher, so a program calling it directly gets the same answers.
 | `msync` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC`; arena pages: `MEMORY_ADVICE_DONT_NEED` and marked free |
 | `nanosleep` | **1 (done)** | `CLOCK_OP_SLEEP` (ns, relative or TIMER_ABSTIME, remaining time on EINTR) |
-| `prlimit64` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `prlimit64` | **1 (done)** | RLIMIT_NOFILE 1024, enforced by the fd table, and RLIMIT_STACK the main stack's size (section 4.6), both lowerable; RLIMIT_CORE and RLIMIT_RTPRIO 0; every other limit reads unlimited and a change to it is EINVAL (audit 14: never a success that limits nothing; K1241); raising above the maximum EPERM |
 | `read` | **1 (done)** | fd table (below): console → `CONSOLE_READ/WRITE`, file → `FILE_READ/WRITE`, pipe/socket → their handle calls; inline fast path |
-| `readv` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole) |
+| `readv` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole); on a socket, readv and writev are recvmsg and sendmsg: a UDP datagram stays whole (audit 14) |
 | `rt_sigprocmask` | **1 (done)** | `SIGNAL_MASK` (same `how` values, one 64-bit set) |
 | `sched_yield` | **1 (done)** | `SYS_YIELD`; inline fast path |
 | `set_tid_address` | **1 (done)** | `THREAD_SET_CLEAR_ID`; returns the tid |
@@ -1044,20 +1108,20 @@ dispatcher, so a program calling it directly gets the same answers.
 | `setresgid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `setresuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `setreuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
-| `setrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `setrlimit` | **1 (done)** | RLIMIT_NOFILE 1024, enforced by the fd table, and RLIMIT_STACK the main stack's size (section 4.6), both lowerable; RLIMIT_CORE and RLIMIT_RTPRIO 0; every other limit reads unlimited and a change to it is EINVAL (audit 14: never a success that limits nothing; K1241); raising above the maximum EPERM |
 | `setuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `uname` | **1 (done)** | filled in user space: `Kovalen`, `kovalen`, release `0.3`, `x86_64` |
 | `vfork` | **1 (done)** | ENOSYS: Kovalen has no fork, a decided won't-do; `posix_spawn` is built on `SYS_SPAWN` (K240) |
 | `write` | **1 (done)** | fd table (below): console → `CONSOLE_READ/WRITE`, file → `FILE_READ/WRITE`, pipe/socket → their handle calls; inline fast path |
-| `writev` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole) |
+| `writev` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole); on a socket, readv and writev are recvmsg and sendmsg: a UDP datagram stays whole (audit 14) |
 | `accept` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; `SOCKET_ACCEPT` |
 | `accept4` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; `SOCKET_ACCEPT` with SOCK_NONBLOCK/CLOEXEC |
 | `access` | **2 (done)** | `FILE_STAT` + the mode bits against `SYS_IDENTITY` |
 | `adjtimex` | **2 (done)** | EPERM (Kovalen's time service sets the clock) |
 | `bind` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `chdir` | **2 (done)** | `CHDIR`, `GETCWD` |
-| `chmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `chown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
+| `chmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `chown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `clock_adjtime` | **2 (done)** | EPERM (Kovalen's time service sets the clock) |
 | `clock_settime` | **2 (done)** | EPERM (Kovalen's time service sets the clock) |
 | `clone` | **2 (done)** | `THREAD_CREATE_EX` (new: set/clear child id, no handle) for the flags pthread_create uses (thread/x86_64/clone.c); posix_spawn does not clone |
@@ -1068,11 +1132,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fadvise64` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
 | `fallocate` | **2 (done)** | EOPNOTSUPP (posix_fallocate falls back to writing) |
 | `fchdir` | **2 (done)** | `CHDIR` to the fd's path |
-| `fchmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchmodat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchmodat2` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
+| `fchmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms: `FILE_BENEATH_RIGHTS`, only while the fd's name is that file, else ESTALE; F1); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchmodat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchmodat2` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms: `FILE_BENEATH_RIGHTS`, only while the fd's name is that file, else ESTALE; F1); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `fdatasync` | **2 (done)** | `FILE_SYNC` on the descriptor's handle, as fsync (a file's size and entry are written with its data anyway); EINVAL for a pipe, socket or the console |
 | `flock` | **2 (done)** | `SYS_LOCK` (advisory, per open file) |
 | `fstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); one call, `FILE_TIMES` STAT/FSTAT: the details and the times with nanoseconds from one walk of the path (a kernel without it: two calls); `FILE_FSTAT` for an fd |
@@ -1096,7 +1160,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getsockopt` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; options one by one, others ENOPROTOOPT |
 | `gettimeofday` | **2 (done)** | clock_gettime(CLOCK_REALTIME) (musl itself uses clock_gettime) |
 | `kill` | **2 (done)** | `SIGNAL_SEND`; pid 0 (and -getpid()) `SIGNAL_SEND_TREE`: ourselves and the programs we started; -1 `SIGNAL_SEND_ALL`: every program we may signal but process 1, the services and ourselves (K238, section 5.5) |
-| `lchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
+| `lchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `link` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `linkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `listen` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
@@ -1131,7 +1195,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` answered from `AT_EXECFN`, the program's path (K587) |
 | `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` as readlink |
 | `recvfrom` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; MSG_PEEK/MSG_OOB EOPNOTSUPP; UDP through `SOCKET_RECV_DATAGRAM`: MSG_TRUNC returns a cut datagram's whole length (G7; EOPNOTSUPP on TCP) |
-| `recvmmsg` | **2 (done)** | one recvmsg after another |
+| `recvmmsg` | **2 (done)** | one recvmsg after another (at most 1024); MSG_WAITFORONE stops waiting after the first; the timeout is looked at after each datagram and the time left written back, as on Linux (audit 14) |
 | `recvmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `rename` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
 | `renameat` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
@@ -1145,16 +1209,16 @@ dispatcher, so a program calling it directly gets the same answers.
 | `rt_sigtimedwait` | **2 (done)** | signal.c: `SIGNAL_WAIT`, one sleep until a signal of the set, another signal (EINTR) or the timeout (EAGAIN) (K238) |
 | `sched_get_priority_max` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_get_priority_min` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
-| `sched_getaffinity` | **2 (done)** | every processor (`SYS_SYSTEM_INFO`); setaffinity accepted, not enforced (K240) |
+| `sched_getaffinity` | **2 (done)** | every processor (`SYS_CPU_STATS`); setaffinity accepts a mask of every processor and refuses a narrower one with EINVAL - Kovalen pins no thread (K240; audit 14: it was accepted) |
 | `sched_getparam` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_getscheduler` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_rr_get_interval` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
-| `sched_setaffinity` | **2 (done)** | every processor (`SYS_SYSTEM_INFO`); setaffinity accepted, not enforced (K240) |
+| `sched_setaffinity` | **2 (done)** | every processor (`SYS_CPU_STATS`); setaffinity accepts a mask of every processor and refuses a narrower one with EINVAL - Kovalen pins no thread (K240; audit 14: it was accepted) |
 | `sched_setparam` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_setscheduler` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `select` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
-| `sendfile` | **2 (done)** | read and write through a 4 KiB buffer (pread with an offset) |
-| `sendmmsg` | **2 (done)** | one sendmsg after another |
+| `sendfile` | **2 (done)** | pread and write through a 4 KiB buffer; the input must be a file (EINVAL); without an offset the file's position moves by what was sent, so a short write loses nothing (audit 14) |
+| `sendmmsg` | **2 (done)** | one sendmsg after another (at most 1024) |
 | `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `sendto` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `set_robust_list` | **2 (done)** | accepted, nothing to keep: musl walks a thread's robust list itself when it ends, and a thread can't end any other way on Kovalen (a fault ends the program). So robust mutexes work, private and process-shared (futex words are the program's own) - K234 |
@@ -1367,7 +1431,23 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
 * KTEST `programs_without_the_kovalen_mark_are_refused` and the ELF
   fuzzer's seeds (section 4.1).
 * Phase 2's test programs (`user/musl/tests/`), each run by a KTEST in
-  `src/proc/musl_test.c` that wants exit 0 and "NAME: all checks passed":
+  `src/proc/musl_test.c` that wants exit 0 and "NAME: all checks passed".
+  Audit 14 added (each mutation-checked: the check fails with its fix
+  taken out): `muslthreads` - a cancelled thread's cleanup handler that
+  blocks on a mutex and sleeps; `muslsignals` - actions switched between
+  a handler and SIG_IGN/SIG_DFL while another thread raises (`dflrace`:
+  the death is by the signal, never SIGSEGV) and the `execve` stand-in
+  (`execwrap`/`execchild`: SIGTERM passed on, a close-on-exec lock let
+  go); `muslfiles` - `AT_SYMLINK_NOFOLLOW` for fchmodat/fchownat, refused
+  rlimits and affinity, many `addopen`s leaking nothing, `posix_spawnp`
+  running an `O_EXCL` action once; `muslevents` - a short sendmsg/
+  recvmsg re-arms an EPOLLET entry; and `muslnet sockets`
+  (`musl_socket_calls_keep_datagrams_whole_and_dontwait_per_call`):
+  sendfile's position after a short send, recvmmsg's MSG_WAITFORONE and
+  timeout, whole UDP datagrams through writev/readv/sendmsg (EMSGSIZE),
+  MSG_DONTWAIT per call against a blocking reader, 16 KiB thread stacks
+  for recvmsg and epoll_wait, epoll's maxevents. sockettest checks
+  `SOCKET_CALL_DONTWAIT` itself and the beneath KTEST `FILE_BENEATH_CHOWN`.
   - `muslthreads` (`musl_threads_mutexes_conditions_and_cancellation_work`):
     create and join, detached threads freeing their own stacks,
     thread-local storage, mutexes and condition variables (broadcast,
@@ -1664,11 +1744,21 @@ build machine's `pkg-config` (`PKG_CONFIG_LIBDIR=build/musl/av/lib/pkgconfig`,
 --disable-hwaccels --disable-debug --enable-pthreads --enable-x86asm --x86asmexe=nasm
 --disable-everything --enable-libdav1d --enable-protocol=file
 --enable-demuxer=matroska,mov,avi,mpegts,mpegps,mpegvideo,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf
+--enable-demuxer=h264,hevc,vvc,m4v,obu,ivf,mxf,nut,yuv4mpegpipe,dv,wtv,vc1,vc1t,h263
+--enable-demuxer=caf,aiff,ape,tta,wv,dts,truehd,eac3,ac3,mlp,w64,amr,mpc,mpc8,xwma
+--enable-demuxer=microdvd,subviewer,subviewer1,sami,mpl2,realtext,pjs,jacosub,vplayer,stl
 --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v3,theora,mjpeg
+--enable-decoder=vvc,vc1,wmv1,wmv2,wmv3,h263,h263p,flv
+--enable-decoder=prores,dnxhd,dvvideo,ffv1,huffyuv,ffvhuff,utvideo,rawvideo
 --enable-decoder=aac,aac_latm,ac3,eac3,dca,mp3,mp2,opus,vorbis,flac,alac,truehd,wmav2,'pcm_*'
+--enable-decoder=wmav1,wmapro,wmalossless,amrnb,amrwb
+--enable-decoder=ape,wavpack,tta,tak,mp1,gsm,adpcm_ms,adpcm_ima_wav,speex,mlp
 --enable-decoder=subrip,srt,ass,ssa,movtext,webvtt,dvdsub,pgssub
+--enable-decoder=dvbsub,text,microdvd,subviewer,subviewer1,sami,xsub,mpl2,realtext,pjs
+--enable-decoder=jacosub,vplayer,stl,ccaption
 --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,vp3,aac,aac_latm,ac3,dca
 --enable-parser=mpegaudio,opus,vorbis,flac,mlp,dvdsub
+--enable-parser=vvc,vc1,h263,dnxhd,prores,dvbsub,gsm,amr,tak,ffv1
 --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe_split
 --enable-bsf=extract_extradata,av1_frame_split
 ```
@@ -1680,10 +1770,37 @@ if configure stops saying "License: LGPL version 2.1 or later"; no
 programs, devices, filters, network or GPU decoding (no GPU driver);
 `--disable-debug` (DWARF would quadruple the libraries); threads and the
 x86 SIMD code because 1080p on the processor needs every core and AVX2.
-In: 70 decoders (configure adds `h263` for MPEG-4 and MS-MPEG-4, `vp3`
-for Theora; 36 of them PCM variants), 16 demuxers (MKV/WebM, MP4/MOV,
-AVI, MPEG-TS, MPEG-PS, MPEG video (which MPEG-PS needs to find MPEG-1/2 pictures, K342), Ogg, FLV, WAV, MP3, AAC, FLAC, SRT, ASS, WebVTT,
-ASF/WMA), 19 parsers, 6 bitstream filters, the `file` protocol. AV1 is
+In (FFmpeg's `config_components.h` after configure): 114 decoders
+(configure adds `vp3` for Theora; many of them PCM variants), 55
+demuxers, 29 parsers, 7 bitstream filters, the `file` protocol. The
+first line of each kind is the original set (MKV/WebM, MP4/MOV, AVI,
+MPEG-TS, MPEG-PS, MPEG video (which MPEG-PS needs to find MPEG-1/2
+pictures, K342), Ogg, FLV, WAV, MP3, AAC, FLAC, SRT, ASS, WebVTT,
+ASF/WMA); the rest came with the Video Player's maturing (K890): Windows
+Media video (WMV1-3, VC-1), VVC, H.263 and Sorenson H.263 in FLV, the
+studio formats (ProRes, DNxHD, DV, FFV1, HuffYUV, UtVideo), WMA 1/Pro/
+Lossless, AMR, APE, WavPack, TTA, TAK, MP1, GSM, ADPCM, Speex, MLP, DVB
+subtitles, closed captions and ten text subtitle formats.
+
+**Left out on purpose (K1164, owner, 31 December 2026).** K890 had
+also enabled RealMedia (the `rm` demuxer, RealVideo 1-4, Cook,
+RealAudio 14.4/28.8, SIPR, ATRAC3/3+, and the `cook`, `rv34` and `sipr`
+parsers), Indeo 3-5, Sorenson SVQ1/SVQ3, Cinepak, Motion JPEG-B,
+QuickTime Animation (`qtrle`), H.261 (demuxer, decoder, parser), Intel
+H.263 (`h263i`), MS-MPEG-4 v1/v2 and On2 VP6/VP7. These old decoders
+have a long record of security holes, run unsandboxed inside the player,
+and nothing tracks FFmpeg's advisories for the pinned version, so they
+are gone (140 decoders, 57 demuxers and 33 parsers before). None of the
+kept parts selects one of them in configure. A program does not fail
+on such a file with FFmpeg's generic words: `user/include/av_removed.h`
+(header-only, in the app SDK) gives the sentence for a removed codec id
+(`av_removed_codec`: "Cinepak video is not supported: its decoders were
+removed for security") and, after `avformat_open_input` failed with
+`AVERROR_INVALIDDATA`, for a removed container recognised by its first
+bytes (`av_removed_file`: RealMedia's `.RMF`/`.ra`, raw H.261's picture
+and group start codes). avtest and the Video Player use it. Kept: the
+`realtext` subtitle format (plain text, its own demuxer), H.263 and FLV's
+Sorenson H.263, MS-MPEG-4 v3 and WMV1-3. AV1 is
 dav1d (FFmpeg's own AV1 decoder only drives GPUs); `mp3` and `mp2` are
 FFmpeg's fixed-point decoders. musl's `iconv` is used (configure probes
 the C library's own even with `--disable-autodetect`), so subtitles can
@@ -1735,7 +1852,7 @@ size, as on any static build.)
 * `--cpuflags FLAGS` first restricts FFmpeg's SIMD (`0` = plain C).
 
 **Tests.** `tests/make-video-clips.py` (run by `make` before the QEMU
-tests; skipped without an `ffmpeg` on the build machine) makes 34 clips
+tests; skipped without an `ffmpeg` on the build machine) makes 35 clips
 with the build machine's ffmpeg (6.1 here, with libx264, libx265,
 libvpx, libaom, SVT-AV1, libtheora, libvorbis, libopus, libmp3lame and
 its own encoders): 320x240, 25 pictures/s, 2 s, stereo 48 kHz (5.1 for
@@ -1743,7 +1860,7 @@ E-AC-3, DTS, TrueHD), subtitle tracks in MP4 (mov_text), MKV (SRT and
 ASS), WebM (WebVTT) and picture subtitles in MKV (PGS copied, and DVD
 `dvdsub` encoded, from a PGS stream the script builds by hand: ffmpeg
 can't turn text into bitmap subtitles; K340) - H.264 (8- and 10-bit) in MP4, MKV, FLV and
-MPEG-TS (AAC-LATM), HEVC (8- and 10-bit), VP8, VP9, AV1 (8- and 10-bit),
+MPEG-TS (AAC-LATM), Sorenson H.263 with MP3 in FLV, HEVC (8- and 10-bit), VP8, VP9, AV1 (8- and 10-bit),
 MPEG-4, MS-MPEG-4 v3 and MP3 in AVI, MPEG-2 in TS, MPEG-1 in PS, Theora
 in Ogg, MJPEG in AVI and MOV, and sound alone: DTS, TrueHD, ALAC, WMA v2,
 FLAC, PCM s16 and f32, MP3, MP2, ADTS AAC, Opus, Vorbis; and SRT and ASS
@@ -1763,7 +1880,8 @@ sound decoders to the bit (the decoders run with
 within rounding (the same frames and sizes, MD5s aside, the sums within
 one per sample). Clips with float sound keep the plain C listing too
 (`NAME.cref`). `tests/run-tests.sh` puts them on the host-made FAT32 disk
-(`Kovalen/av`, the damaged copies in `Kovalen/avbad`, about 11.5 MB).
+(`Kovalen/av`, the damaged copies in `Kovalen/avbad`, about 11.5 MB;
+the files in removed formats in `Kovalen/avremoved`, K1164).
 KTESTs in `src/proc/avtest_test.c`:
 
 * `ffmpeg_and_dav1d_decode_every_clip_as_on_the_build_machine`:
@@ -1780,6 +1898,12 @@ KTESTs in `src/proc/avtest_test.c`:
   0.5% of its bits flipped), each in its own process with a 120 s limit;
   each must end by itself with exit 0 (decoded what it could) or 1
   (refused) - no signal, no hang.
+* `ffmpeg_refuses_removed_formats_by_name`: the files in
+  `Kovalen/avremoved` (made by the same script: RealVideo 2 with
+  RealAudio 14.4 in RealMedia, raw H.261, Cinepak and MS-MPEG-4 v2 in
+  AVI, SVQ1 with PCM in MOV; K1164) are each named by `avtest FILE` with
+  the sentence of `av_removed.h` - refused with exit 1, or for the MOV,
+  its video stream's line naming the format while the sound decodes.
 * `avtest_bench_decodes_1080p`: `avtest --bench bench.mp4 0`.
 
 **Results** (QEMU 8.2 without KVM, `make test-one`): with 1 processor
@@ -1812,10 +1936,12 @@ QEMU 8.2's emulation of that AVX2 sequence, not Kovalen: the default
 processor (`qemu64`, no AVX2) the tests use is unaffected. On the Legion
 `avtest --verify` on the clips would settle it.
 
-**Sizes.** The libraries (no DWARF): libavcodec.a 10.5 MB, libdav1d.a
-3.6 MB, libswscale.a 2.9 MB, libavutil.a 1.5 MB, libavformat.a 1.3 MB,
-libswresample.a 0.2 MB. avtest: 16.5 MB as linked, 15.2 MB as shipped
-(debug info stripped; its code is 11.4 MB). It is on the test ISO only
+**Sizes.** The libraries (no DWARF), with K890's formats and without
+K1164's: libavcodec.a 13.8 MB (14.9 MB before K1164), libdav1d.a 3.6
+MB, libswscale.a 2.9 MB, libavutil.a 1.5 MB, libavformat.a 1.7 MB (1.8),
+libswresample.a 0.2 MB: 23.8 MB in all (24.9 before K1164; 20.1 before
+K890). avtest: 19.3 MB as linked, 16.2 MB stripped (16.9 before K1164;
+its code 15.8 MB, 16.5 before). It is on the test ISO only
 (K332: until then both ISOs carried it, `kovalen.iso` 42.1 MB with it, and
 it was in memory at every boot; without it `kovalen.iso` is 32 MB). The clips on the test disk: 11.5 MB.
 

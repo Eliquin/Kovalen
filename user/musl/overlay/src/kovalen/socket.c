@@ -239,22 +239,14 @@ hidden long __kv_send_result(long r, int nosignal)
 	return r;
 }
 
-/* MSG_DONTWAIT on a blocking socket: non-blocking for this one call
- * (another thread using the same socket meanwhile sees it too). */
-static int dontwait_begin(int h, long flags)
+/* MSG_DONTWAIT: this one call does not wait - SOCKET_CALL_DONTWAIT on
+ * the kernel's op (abi/socket.h, audit 14). It used to switch the whole
+ * socket to non-blocking around the call, which another thread's
+ * blocking call on the same socket saw (a false EAGAIN), and which put a
+ * mode set meanwhile with fcntl back. */
+static unsigned long call_op(unsigned op, long flags)
 {
-	if (!(flags & L_MSG_DONTWAIT))
-		return 0;
-	if (KV3(SYS_SOCKET, SOCKET_GETOPT, h, SOCKET_OPT_NONBLOCK) == 1)
-		return 0;
-	KV4(SYS_SOCKET, SOCKET_SETOPT, h, SOCKET_OPT_NONBLOCK, 1);
-	return 1;
-}
-
-static void dontwait_end(int h, int was)
-{
-	if (was)
-		KV4(SYS_SOCKET, SOCKET_SETOPT, h, SOCKET_OPT_NONBLOCK, 0);
+	return op | ((flags & L_MSG_DONTWAIT) ? SOCKET_CALL_DONTWAIT : 0);
 }
 
 static long sock_err(long r)
@@ -277,10 +269,8 @@ hidden long __kv_sendto(long fd, const void *data, long size, long flags, const 
 		if (r < 0)
 			return r;
 	}
-	int dw = dontwait_begin(h, flags);
-	r = addr ? KVB5(SYS_SOCKET, SOCKET_SENDTO, h, data, size, &a)
-	         : KVB4(SYS_SOCKET, SOCKET_SEND, h, data, size);
-	dontwait_end(h, dw);
+	r = addr ? KVB5(SYS_SOCKET, call_op(SOCKET_SENDTO, flags), h, data, size, &a)
+	         : KVB4(SYS_SOCKET, call_op(SOCKET_SEND, flags), h, data, size);
 	r = sock_err(r);
 	__kv_rearm(fd, 1, r, (unsigned long)size);      /* EPOLLET (events.c) */
 	return __kv_send_result(r, (flags & L_MSG_NOSIGNAL) != 0);
@@ -297,9 +287,7 @@ static long recv_datagram(int h, void *buffer, long size, long flags, void *addr
                           unsigned *alenp, int *truncated)
 {
 	struct socket_datagram info;
-	int dw = dontwait_begin(h, flags);
-	long r = KVB5(SYS_SOCKET, SOCKET_RECV_DATAGRAM, h, buffer, size, &info);
-	dontwait_end(h, dw);
+	long r = KVB5(SYS_SOCKET, call_op(SOCKET_RECV_DATAGRAM, flags), h, buffer, size, &info);
 	if (r < 0)
 		return sock_err(r);
 	if (addr && alenp)
@@ -361,12 +349,13 @@ static long recvfrom_core(long fd, void *buffer, long size, long flags, void *ad
 	 * the address may be written more than once, and *alenp already says
 	 * the full size after the first (found by the host fuzzer). */
 	unsigned room = alenp ? *alenp : 0;
-	int dw = dontwait_begin(h, flags);
 	long done = 0;
 	for (;;) {
 		struct socket_address a;
-		r = addr ? KVB5(SYS_SOCKET, SOCKET_RECVFROM, h, (char *)buffer + done, size - done, &a)
-		         : KVB4(SYS_SOCKET, SOCKET_RECV, h, (char *)buffer + done, size - done);
+		r = addr ? KVB5(SYS_SOCKET, call_op(SOCKET_RECVFROM, flags), h, (char *)buffer + done,
+		                size - done, &a)
+		         : KVB4(SYS_SOCKET, call_op(SOCKET_RECV, flags), h, (char *)buffer + done,
+		                size - done);
 		if (r > 0 && addr && alenp) {
 			*alenp = room;
 			to_linux(&a, addr, alenp);
@@ -379,7 +368,6 @@ static long recvfrom_core(long fd, void *buffer, long size, long flags, void *ad
 			break;
 		}
 	}
-	dontwait_end(h, dw);
 	if (r < 0)
 		return done > 0 ? done : sock_err(r);
 	return done + r;
@@ -400,89 +388,334 @@ struct kv_msghdr {
 	int flags;
 };
 
-#define GATHER_MAX 65536
+/*
+ * sendmsg and recvmsg (audit 14). Kovalen has no gathering send, so:
+ *   - a DATAGRAM is one message, whatever the pieces: they are gathered
+ *     into one buffer and sent with one call (more than DATAGRAM_MAX
+ *     bytes is EMSGSIZE, as the kernel would say for one send), and one
+ *     datagram received is scattered over the pieces - never split into
+ *     several datagrams or cut to the first piece;
+ *   - a STREAM is a stream: the pieces go in order, small ones gathered
+ *     on the stack, large ones sent as they are (no copy), stopping at
+ *     the first short send; a receive fills the pieces in order, waiting
+ *     only for the first (with MSG_WAITALL, for all).
+ * The buffer for a datagram is on the stack up to STACK_GATHER bytes and
+ * a mapping of its own above (MEMORY_MAP directly: async-signal-safe, as
+ * sendmsg and recvmsg are; not the arena, whose lock a signal handler
+ * could find held) - never the up to 64 KiB of stack it took before,
+ * which a thread with musl's 128 KiB stack deep in its calls could
+ * overflow.
+ */
+#define STACK_GATHER  2048
+#define DATAGRAM_MAX  65535UL       /* IP_DATAGRAM_MAX (net/inet.h) */
+#define IOV_LIMIT     1024          /* Linux's UIO_MAXIOV */
+#define KE_MSGSIZE    90
+#define L_MSG_WAITFORONE 0x10000
 
+struct scratch {
+	char *buffer;
+	unsigned long mapped;       /* bytes mapped, 0 = the stack's */
+};
+
+static char *scratch_get(struct scratch *sc, char *stack, unsigned long n)
+{
+	sc->mapped = 0;
+	sc->buffer = stack;
+	if (n <= STACK_GATHER)
+		return stack;
+	struct memory_map_request r = {
+		.address = 0, .length = n, .protection = MEMORY_READ | MEMORY_WRITE,
+		.flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS, .handle = -1, .offset = 0,
+	};
+	long a = KV2(SYS_MEMORY, MEMORY_MAP, &r);
+	if (a < 0)
+		return 0;
+	sc->buffer = (char *)a;
+	sc->mapped = n;
+	return sc->buffer;
+}
+
+static void scratch_put(struct scratch *sc)
+{
+	if (sc->mapped)
+		KV3(SYS_MEMORY, MEMORY_UNMAP, sc->buffer, sc->mapped);
+}
+
+/* The pieces' total; -EINVAL past what a call can count. */
+static long iov_total(const struct kv_iovec *iov, int count, unsigned long *total)
+{
+	if (count < 0 || count > IOV_LIMIT)
+		return -KE_INVAL;
+	unsigned long t = 0;
+	for (int i = 0; i < count; i++) {
+		if (iov[i].length > 0x7fffffffffffffffUL - t)
+			return -KE_INVAL;
+		t += iov[i].length;
+	}
+	*total = t;
+	return 0;
+}
+
+/* (EPOLLET: a piece's own send or receive that was short or said
+ * EAGAIN re-arms the entry - __kv_rearm in __kv_sendto and the receives -
+ * and the pieces stop there, so a sendmsg or recvmsg that moved less than
+ * its pieces hold has always re-armed it; events.c, K645.) */
 hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags)
 {
-	unsigned long total = 0;
-	if (m->iovlen < 0 || m->iovlen > 1024)
-		return -KE_INVAL;
-	for (int i = 0; i < m->iovlen; i++)
-		total += m->iov[i].length;
+	unsigned long total;
+	long r = iov_total(m->iov, m->iovlen, &total);
+	if (r < 0)
+		return r;
 	if (m->iovlen == 1)
 		return __kv_sendto(fd, m->iov[0].base, (long)m->iov[0].length, flags, m->name,
 		                   m->namelen);
-	/* One datagram (or one piece of a stream): gather first. */
-	unsigned long asked = total;
-	if (total > GATHER_MAX)
-		total = GATHER_MAX;
-	char *buffer = __builtin_alloca(total ? total : 1);
-	unsigned long at = 0;
-	for (int i = 0; i < m->iovlen && at < total; i++) {
-		unsigned long n = m->iov[i].length;
-		if (n > total - at)
-			n = total - at;
-		__builtin_memcpy(buffer + at, m->iov[i].base, n);
-		at += n;
+	unsigned long long e = __kv_fd_get(fd);
+	if (e == 0)
+		return -KE_BADF;
+	char stack[STACK_GATHER];
+	if ((KV_FD_FLAGS(e) & KV_FDF_DATAGRAM) || total == 0) {
+		/* One datagram (or nothing at all: one empty send). */
+		if (total > DATAGRAM_MAX)
+			return -KE_MSGSIZE;
+		struct scratch sc;
+		char *buffer = scratch_get(&sc, stack, total);
+		if (!buffer)
+			return -KE_NOMEM;
+		/* Each length read once and clamped to what is left of
+		 * `total` (fresh review of audit 14, F3): another thread that
+		 * grows an iov entry or iovlen after iov_total measured them
+		 * must not make this copy run past the buffer sized by it. */
+		unsigned long at = 0;
+		int pieces = m->iovlen;
+		for (int i = 0; i < pieces && at < total; i++) {
+			unsigned long len = m->iov[i].length;
+			if (len > total - at)
+				len = total - at;
+			__builtin_memcpy(buffer + at, m->iov[i].base, len);
+			at += len;
+		}
+		r = __kv_sendto(fd, buffer, (long)total, flags, m->name, m->namelen);
+		scratch_put(&sc);
+		return r;
 	}
-	long r = __kv_sendto(fd, buffer, (long)total, flags, m->name, m->namelen);
-	/* Less than the program asked (the gather cap took the rest): a
-	 * short write to it, so an edge-triggered entry re-arms (events.c,
-	 * K645) - __kv_sendto only saw the capped size go whole. */
-	if (r >= 0 && (unsigned long)r < asked)
-		__kv_again(fd, 1);
-	return r;
+	/* A stream: in order, stopping at the first short send. Only the
+	 * first send may raise SIGPIPE; a later one's EPIPE is left for the
+	 * next call, after the count of what went (as Linux). */
+	long done = 0;
+	unsigned long fill = 0;
+	for (int i = 0; i <= m->iovlen; i++) {
+		int last = i == m->iovlen;
+		const char *base = last ? 0 : m->iov[i].base;
+		unsigned long len = last ? 0 : m->iov[i].length;
+		if (!last && len <= STACK_GATHER - fill) {
+			__builtin_memcpy(stack + fill, base, len);
+			fill += len;
+			continue;
+		}
+		if (fill) {
+			long f = done ? flags | L_MSG_NOSIGNAL : flags;
+			r = __kv_sendto(fd, stack, (long)fill, f, m->name, m->namelen);
+			if (r < 0)
+				return done ? done : r;
+			done += r;
+			if ((unsigned long)r < fill)
+				return done;
+			fill = 0;
+		}
+		if (last)
+			break;
+		if (len <= STACK_GATHER) {
+			__builtin_memcpy(stack, base, len);
+			fill = len;
+			continue;
+		}
+		long f = done ? flags | L_MSG_NOSIGNAL : flags;
+		r = __kv_sendto(fd, base, (long)len, f, m->name, m->namelen);
+		if (r < 0)
+			return done ? done : r;
+		done += r;
+		if ((unsigned long)r < len)
+			return done;
+	}
+	return done;
 }
 
 hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
 {
-	if (m->iovlen < 0 || m->iovlen > 1024)
-		return -KE_INVAL;
+	unsigned long total;
+	long r = iov_total(m->iov, m->iovlen, &total);
+	if (r < 0)
+		return r;
 	m->controllen = 0;
 	m->flags = 0;
 	int truncated = 0;
+	unsigned len = m->namelen;
 	if (m->iovlen == 1) {
-		unsigned len = m->namelen;
-		long r = recvfrom_flags(fd, m->iov[0].base, (long)m->iov[0].length, flags, m->name,
-		                        m->name ? &len : 0, &truncated);
+		r = recvfrom_flags(fd, m->iov[0].base, (long)m->iov[0].length, flags, m->name,
+		                   m->name ? &len : 0, &truncated);
 		if (r >= 0 && m->name)
 			m->namelen = len;
 		if (r >= 0 && truncated)
 			m->flags |= L_MSG_TRUNC;
 		return r;
 	}
-	unsigned long total = 0;
-	for (int i = 0; i < m->iovlen; i++)
-		total += m->iov[i].length;
-	unsigned long asked = total;
-	if (total > GATHER_MAX)
-		total = GATHER_MAX;
-	char *buffer = __builtin_alloca(total ? total : 1);
-	unsigned len = m->namelen;
-	long r = recvfrom_flags(fd, buffer, (long)total, flags, m->name, m->name ? &len : 0,
-	                        &truncated);
-	if (r < 0)
+	unsigned long long e = __kv_fd_get(fd);
+	if (e == 0)
+		return -KE_BADF;
+	if (KV_FD_KIND(e) != KV_FD_SOCKET)
+		return -KE_NOTSOCK;
+	if (KV_FD_FLAGS(e) & KV_FDF_DATAGRAM) {
+		/* One datagram, scattered over the pieces. */
+		unsigned long room = total < DATAGRAM_MAX ? total : DATAGRAM_MAX;
+		char stack[STACK_GATHER];
+		struct scratch sc;
+		char *buffer = scratch_get(&sc, stack, room);
+		if (!buffer)
+			return -KE_NOMEM;
+		r = recvfrom_flags(fd, buffer, (long)room, flags, m->name, m->name ? &len : 0,
+		                   &truncated);
+		if (r >= 0) {
+			if (m->name)
+				m->namelen = len;
+			if (truncated)
+				m->flags |= L_MSG_TRUNC;
+			/* What was copied: with MSG_TRUNC, r may be the
+			 * datagram's whole length, more than the buffer. */
+			unsigned long copied = (unsigned long)r < room ? (unsigned long)r : room;
+			unsigned long at = 0;
+			for (int i = 0; i < m->iovlen && at < copied; i++) {
+				unsigned long n = m->iov[i].length;
+				if (n > copied - at)
+					n = copied - at;
+				__builtin_memcpy(m->iov[i].base, buffer + at, n);
+				at += n;
+			}
+		}
+		scratch_put(&sc);
 		return r;
-	/* Less than the program's buffers hold: a short read to it (as in
-	 * __kv_sendmsg), whatever the gather cap made of it. */
-	if ((unsigned long)r < asked)
-		__kv_again(fd, 0);
-	if (m->name)
-		m->namelen = len;
-	if (truncated)
-		m->flags |= L_MSG_TRUNC;
-	/* What was copied: with MSG_TRUNC, r may be the datagram's whole
-	 * length, more than the gather buffer holds. */
-	unsigned long copied = (unsigned long)r < total ? (unsigned long)r : total;
-	unsigned long at = 0;
-	for (int i = 0; i < m->iovlen && at < copied; i++) {
-		unsigned long n = m->iov[i].length;
-		if (n > copied - at)
-			n = copied - at;
-		__builtin_memcpy(m->iov[i].base, buffer + at, n);
-		at += n;
 	}
-	return r;
+	/* A stream: the pieces in order; only the first waits (all of them
+	 * with MSG_WAITALL); a later one takes only what is there now. */
+	long done = 0;
+	int first = 1;
+	for (int i = 0; i < m->iovlen; i++) {
+		if (m->iov[i].length == 0)
+			continue;
+		long f = first || (flags & L_MSG_WAITALL) ? flags : flags | L_MSG_DONTWAIT;
+		r = recvfrom_flags(fd, m->iov[i].base, (long)m->iov[i].length, f,
+		                   first ? m->name : 0, first && m->name ? &len : 0, 0);
+		if (r < 0)
+			return done ? done : r;
+		if (first && m->name)
+			m->namelen = len;
+		first = 0;
+		done += r;
+		if ((unsigned long)r < m->iov[i].length)
+			break;
+	}
+	if (first) {                /* only empty pieces: a receive of 0 */
+		char none;
+		r = recvfrom_flags(fd, &none, 0, flags, m->name, m->name ? &len : 0, 0);
+		if (r >= 0 && m->name)
+			m->namelen = len;
+		return r;
+	}
+	return done;
+}
+
+/* sendmmsg: the messages one after another (struct mmsghdr: a msghdr
+ * and the length sent). */
+struct kv_mmsghdr {
+	struct kv_msghdr hdr;
+	unsigned len;
+	int pad;
+};
+_Static_assert(sizeof(struct kv_mmsghdr) == 64, "struct mmsghdr");
+
+hidden long __kv_sendmmsg(long fd, void *vec, long vlen, long flags)
+{
+	struct kv_mmsghdr *v = vec;
+	if (vlen < 0)
+		return -KE_INVAL;
+	if (vlen > IOV_LIMIT)
+		vlen = IOV_LIMIT;           /* Linux's cap too */
+	long i = 0;
+	for (; i < vlen; i++) {
+		long r = __kv_sendmsg(fd, &v[i].hdr, flags);
+		if (r < 0)
+			return i ? i : r;
+		v[i].len = (unsigned)r;
+	}
+	return i;
+}
+
+/* recvmmsg (audit 14): with MSG_WAITFORONE only the first message is
+ * waited for - the others are taken while there are any (it used to
+ * wait for all vlen); the timeout, as Linux's, is looked at after each
+ * message received (it does not cut the wait for one short), and what is
+ * left of it is written back. */
+hidden long __kv_recvmmsg(long fd, void *vec, long vlen, long flags, void *timeout)
+{
+	struct kv_mmsghdr *v = vec;
+	if (vlen < 0)
+		return -KE_INVAL;
+	if (vlen > IOV_LIMIT)
+		vlen = IOV_LIMIT;
+	unsigned long long deadline = 0;
+	long *ts = timeout;
+	if (ts) {
+		if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000L)
+			return -KE_INVAL;
+		unsigned long long ns = (unsigned long)ts[0] >= 18000000000ul ? ~0ull >> 1
+		                      : (unsigned long long)ts[0] * 1000000000ull + (unsigned long)ts[1];
+		deadline = __kv_monotonic_ns() + ns;
+	}
+	long f = flags & ~(long)L_MSG_WAITFORONE;
+	long i = 0;
+	while (i < vlen) {
+		long r = __kv_recvmsg(fd, &v[i].hdr, f);
+		if (r < 0) {
+			if (i == 0)
+				return r;
+			break;                  /* (the error comes again next call) */
+		}
+		v[i++].len = (unsigned)r;
+		if (flags & L_MSG_WAITFORONE)
+			f |= L_MSG_DONTWAIT;
+		if (ts && __kv_monotonic_ns() >= deadline)
+			break;
+	}
+	if (ts) {
+		unsigned long long now = __kv_monotonic_ns();
+		unsigned long long left = now >= deadline ? 0 : deadline - now;
+		ts[0] = (long)(left / 1000000000ull);
+		ts[1] = (long)(left % 1000000000ull);
+	}
+	return i;
+}
+
+/* readv and writev on a socket (fd.c): as recvmsg and sendmsg with no
+ * address and no flags - a datagram stays one datagram. */
+hidden long __kv_sock_readv(long fd, const void *iov, long count)
+{
+	if (count < 0 || count > IOV_LIMIT)
+		return -KE_INVAL;
+	struct kv_msghdr m;
+	__builtin_memset(&m, 0, sizeof m);
+	m.iov = (struct kv_iovec *)iov;
+	m.iovlen = (int)count;
+	return __kv_recvmsg(fd, &m, 0);
+}
+
+hidden long __kv_sock_writev(long fd, const void *iov, long count)
+{
+	if (count < 0 || count > IOV_LIMIT)
+		return -KE_INVAL;
+	struct kv_msghdr m;
+	__builtin_memset(&m, 0, sizeof m);
+	m.iov = (struct kv_iovec *)iov;
+	m.iovlen = (int)count;
+	return __kv_sendmsg(fd, &m, 0);
 }
 
 /* ----------------------------------------------------------- options -- */

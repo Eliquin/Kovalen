@@ -13,7 +13,10 @@
  *
  * Other modes, for itself and the kernel tests (src/proc/musl_test.c):
  * "target PID" (a child waiting for SIGUSR1 from PID), "exit7",
- * "killall" and "waitlong" (below).
+ * "killall" and "waitlong" (below); "dflrace", "execwrap" and "execchild"
+ * for the audit 14 checks (an action changed while a signal is on its
+ * way; execve's stand-in forwarding signals and closing close-on-exec
+ * descriptors).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -22,7 +25,10 @@
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
+#include <fcntl.h>
+#include <stdatomic.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -883,6 +889,159 @@ static int waitlong_main(void)
 	return sig == SIGUSR1 && si.si_code == SI_KERNEL ? 0 : 1;
 }
 
+/* ------------------------------------------------- audit 14: actions -- */
+
+static volatile sig_atomic_t toggle_hits;
+static atomic_int toggle_stop;
+
+static void on_toggle(int sig)
+{
+	(void)sig;
+	toggle_hits++;
+}
+
+static void *raiser(void *arg)
+{
+	(void)arg;
+	while (!atomic_load(&toggle_stop))
+		raise(SIGUSR2);
+	return NULL;
+}
+
+static long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* One thread raises SIGUSR2 without pause while another switches its
+ * action between a handler and SIG_IGN. A delivery the kernel sent to
+ * the layer's trampoline (a handler was installed) that finds SIG_IGN in
+ * the layer's table by the time it reads it must be dropped: before
+ * audit 14 the trampoline called address 1 and the program died of
+ * SIGSEGV (on several processors within a fraction of a second). */
+static void check_action_change_during_delivery(void)
+{
+	toggle_hits = 0;
+	atomic_store(&toggle_stop, 0);
+	CHECK(signal(SIGUSR2, on_toggle) != SIG_ERR);
+	pthread_t t;
+	CHECK(pthread_create(&t, NULL, raiser, NULL) == 0);
+	long end = now_ms() + 1500;
+	for (int i = 0; i < 300000 && now_ms() < end; i++) {
+		signal(SIGUSR2, SIG_IGN);
+		signal(SIGUSR2, on_toggle);
+	}
+	atomic_store(&toggle_stop, 1);
+	CHECK(pthread_join(t, NULL) == 0);
+	signal(SIGUSR2, SIG_DFL);
+	CHECK(toggle_hits > 0);
+}
+
+/* "dflrace": the same between a handler and SIG_DFL - so some SIGUSR2
+ * finds the default and must end the program BY SIGUSR2 (the kernel's
+ * default, or the trampoline's), never by SIGSEGV. */
+static int dflrace_main(void)
+{
+	signal(SIGUSR2, on_toggle);
+	pthread_t t;
+	if (pthread_create(&t, NULL, raiser, NULL) != 0)
+		return 2;
+	long end = now_ms() + 5000;
+	while (now_ms() < end) {
+		signal(SIGUSR2, SIG_DFL);
+		signal(SIGUSR2, on_toggle);
+	}
+	return 3;                           /* never ended: wrong too */
+}
+
+static void check_default_while_on_the_way(void)
+{
+	pid_t pid;
+	char *argv[] = { (char *)self_path, "dflrace", 0 };
+	CHECK(posix_spawn(&pid, self_path, NULL, NULL, argv, environ) == 0);
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR2);
+	if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR2))
+		fprintf(stderr, "muslsignals: dflrace ended with status %#x\n", status);
+}
+
+/* ------------------------------------------------- audit 14: execve -- */
+
+static volatile sig_atomic_t term_seen;
+
+static void on_term(int sig)
+{
+	(void)sig;
+	term_seen = 1;
+}
+
+/* "execchild LOCK": what execwrap's execve started. Takes the lock the
+ * wrapper held through a close-on-exec descriptor (free only if the
+ * stand-in closed it), says "ready", waits up to 5 s for SIGTERM. */
+static int execchild_main(const char *lock)
+{
+	signal(SIGTERM, on_term);
+	int fd = open(lock, O_RDWR);
+	int locked = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+	printf("ready\n");
+	fflush(stdout);
+	long end = now_ms() + 5000;
+	while (!term_seen && now_ms() < end)
+		usleep(2000);
+	if (!term_seen)
+		return 44;                  /* SIGTERM never came through */
+	return locked ? 42 : 43;        /* 43: the lock was still held */
+}
+
+/* "execwrap LOCK": hold the lock through a close-on-exec descriptor,
+ * then execve the child. */
+static int execwrap_main(const char *lock)
+{
+	int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (fd < 0 || flock(fd, LOCK_EX) != 0)
+		return 91;
+	char *argv[] = { (char *)self_path, "execchild", (char *)lock, 0 };
+	execv(self_path, argv);
+	return 90;
+}
+
+/* Kovalen has no exec in place: execve is spawn, wait, exit with the
+ * child's status (docs/MUSL.md 4.6). Since audit 14 the stand-in sends
+ * the signals it gets on to the child (a supervisor's SIGTERM to the pid
+ * it started reaches the real program) and closes its close-on-exec
+ * descriptors as exec would. */
+static void check_execve_stand_in(void)
+{
+	char lock[64];
+	snprintf(lock, sizeof lock, "/tmp/muslsignals-%d.lock", (int)getpid());
+	int p[2];
+	CHECK(pipe(p) == 0);
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	pid_t pid;
+	char *argv[] = { (char *)self_path, "execwrap", lock, 0 };
+	CHECK(posix_spawn(&pid, self_path, &fa, NULL, argv, environ) == 0);
+	posix_spawn_file_actions_destroy(&fa);
+	close(p[1]);
+	struct pollfd pf = { p[0], POLLIN, 0 };
+	char said[16] = { 0 };
+	CHECK(poll(&pf, 1, 5000) == 1);
+	CHECK(read(p[0], said, sizeof said - 1) > 0);
+	CHECK(strncmp(said, "ready", 5) == 0);
+	CHECK(kill(pid, SIGTERM) == 0);
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+	if (!(WIFEXITED(status) && WEXITSTATUS(status) == 42))
+		fprintf(stderr, "muslsignals: execwrap ended with status %#x\n", status);
+	close(p[0]);
+	unlink(lock);
+}
+
 int main(int argc, char **argv)
 {
 	self_path = argv[0];
@@ -894,6 +1053,12 @@ int main(int argc, char **argv)
 		return killall_main();
 	if (argc >= 2 && strcmp(argv[1], "waitlong") == 0)
 		return waitlong_main();
+	if (argc >= 2 && strcmp(argv[1], "dflrace") == 0)
+		return dflrace_main();
+	if (argc >= 3 && strcmp(argv[1], "execwrap") == 0)
+		return execwrap_main(argv[2]);
+	if (argc >= 3 && strcmp(argv[1], "execchild") == 0)
+		return execchild_main(argv[2]);
 	check_sigaction();
 	check_mask_pending_suspend();
 	check_altstack_and_resethand();
@@ -908,6 +1073,9 @@ int main(int argc, char **argv)
 	check_sigqueue();
 	check_sigtimedwait();
 	check_kill_groups();
+	check_action_change_during_delivery();
+	check_default_while_on_the_way();
+	check_execve_stand_in();
 	if (failures == 0)
 		printf("muslsignals: all checks passed\n");
 	return failures == 0 ? 0 : 1;

@@ -56,6 +56,17 @@ static const struct font_golden font_golden[] = {
  * fonts.kfp so older readers still accept that one (fontpack.h). */
 static const struct font_golden font_golden_display =
     { 3, 120, 0x57f8ecb35e521764ull, 0x7b623f03ff8585faull };
+/* The same file's lock and welcome screen faces (owner, 31 December 2026;
+ * user/programs/login/face.c), reached only by exact size (gfx_font_find):
+ * Inter Display Light 180 and 112 (digits and ':'), Inter Display Medium
+ * 168 and 80 (the capitals A-Z). */
+static const struct font_golden font_golden_faces[] = {
+    { 3, 180, 0x836811e423a63651ull, 0x63b9140cb26a290bull },
+    { 3, 112, 0xf00bdea7d28796faull, 0x275f5ceb5e94ff61ull },
+    { 3, 168, 0x32f3c53dcbea87ffull, 0x21273e7e1443b364ull },
+    { 3,  80, 0x22e3b16faef90501ull, 0x931699077d2003b8ull },
+};
+#define FONT_GOLDEN_FACES (sizeof font_golden_faces / sizeof font_golden_faces[0])
 #endif
 
 #define FONT_DRAW_W 640

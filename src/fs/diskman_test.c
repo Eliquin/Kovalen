@@ -26,6 +26,7 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "proc/cred.h"
+#include "sched/thread.h"
 
 #define MIB         2048ull                 /* sectors */
 #define DISK_GIB    (1024 * MIB)
@@ -1230,6 +1231,94 @@ KTEST(diskman_runs_one_job_at_a_time_and_cancels_checks)
     KCHECK_EQ(diskman_wait(id, 60000, &job), 0);
     KCHECK(job.state == DISK_JOB_DONE || job.state == DISK_JOB_CANCELLED);
     KCHECK(job.state == DISK_JOB_DONE ? job.result == 0 : job.result == -ECANCELED);
+    drop_disk(disk);
+}
+
+/* Start a repair while the storage lock is held (so the worker is held at
+ * its first step, already running with its power hold), then the
+ * shutdown comes, then the lock goes: the repair meets `stopping` at its
+ * first safe point. The job's outcome in *job. */
+static int repair_through_a_shutdown(const char *disk, uint32_t number, const char *confirm,
+                                     struct disk_job *job)
+{
+    struct cred root = CRED_ROOT;
+    struct disk_request r = request(DISK_OP_CHECK, disk);
+    r.number = number;
+    r.flags = DISK_REQ_REPAIR;
+    strlcpy(r.confirm, confirm, sizeof r.confirm);
+    char reply[160];
+    uint64_t id = 0;
+    storage_lock();
+    int err = diskman_start(&r, &root, &id, reply, sizeof reply);
+    for (int i = 0; err == 0 && i < 2000; i++) {
+        if (diskman_job(id, job) == 0 && job->state == DISK_JOB_RUNNING)
+            break;
+        thread_sleep_ms(1);
+    }
+    diskman_shutdown();
+    storage_unlock();
+    if (err == 0)
+        err = diskman_wait(id, 60000, job);
+    diskman_test_reopen();
+    return err;
+}
+
+/*
+ * K1212: a repair job running when the computer shuts down stops at a
+ * safe point (exFAT: before its first write, VolumeDirty kept; FAT:
+ * before its first folder) and says so, instead of running to its end
+ * past the WORK phase's budget. Repaired once the shutdown is taken
+ * back.
+ */
+KTEST(diskman_repair_stops_at_a_safe_point_when_the_computer_shuts_down)
+{
+    /* exFAT on a whole disk, left dirty. */
+    struct block_device *disk = ramdisk_create("ktdmr", 32 * MIB);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    struct ktest_exfat_layout geometry;
+    KCHECK_EQ(ktest_make_exfat(disk, 12, "KTDMR", &geometry), 0);
+    disk->ejected = true;
+    KCHECK_EQ(block_register(disk), 0);
+    uint8_t sector[512];
+    KCHECK_EQ(block_read(disk, 0, 1, sector), 0);
+    sector[0x6A] |= 2;                          /* VolumeDirty */
+    KCHECK_EQ(block_write(disk, 0, 1, sector), 0);
+    KCHECK_EQ(block_sync(disk), 0);
+    struct disk_job job;
+    memset(&job, 0, sizeof job);
+    KCHECK_EQ(repair_through_a_shutdown("ktdmr", 0, "ktdmr", &job), 0);
+    KCHECK_EQ(job.state, DISK_JOB_CANCELLED);
+    KCHECK_EQ(job.result, -ECANCELED);
+    KCHECK(strstr(job.message, "stopped by the shutdown at a safe point") != NULL);
+    KCHECK_EQ(block_read(disk, 0, 1, sector), 0);
+    KCHECK_EQ(sector[0x6A] & 2, 2);             /* nothing written: still dirty */
+    struct disk_request again = request(DISK_OP_CHECK, "ktdmr");
+    again.flags = DISK_REQ_REPAIR;
+    strlcpy(again.confirm, "ktdmr", sizeof again.confirm);
+    RUN_EQ(again, 0);                           /* no shutdown now: repaired */
+    KCHECK_EQ(block_read(disk, 0, 1, sector), 0);
+    KCHECK_EQ(sector[0x6A] & 2, 0);
+    drop_disk(disk);
+
+    /* FAT32 on a partition, unmounted. */
+    disk = make_disk("ktdmf", DISK_GIB);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(gpt_with_partition("ktdmf", MIB, 64 * MIB, true), 0);  /* not mounted */
+    memset(&job, 0, sizeof job);
+    KCHECK_EQ(repair_through_a_shutdown("ktdmf", 1, "ktdmfp1", &job), 0);
+    KCHECK_EQ(job.state, DISK_JOB_CANCELLED);
+    KCHECK_EQ(job.result, -ECANCELED);
+    KCHECK(strstr(job.message, "stopped by the shutdown at a safe point: what it fixed so far "
+                               "is written") != NULL);
+    struct disk_request fat = request(DISK_OP_CHECK, "ktdmf");
+    fat.number = 1;
+    fat.flags = DISK_REQ_REPAIR;
+    strlcpy(fat.confirm, "ktdmfp1", sizeof fat.confirm);
+    RUN_EQ(fat, 0);
     drop_disk(disk);
 }
 

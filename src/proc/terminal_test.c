@@ -75,6 +75,15 @@ KTEST(kosh_runs_in_a_terminal_window)
     KCHECK_EQ(RUN("termtest", "kosh"), 0);
 }
 
+/* K1081: kosh waits for its program in front on events (the program's
+ * end, a Ctrl+C watch, the hang-up), not by looking 20 times a second:
+ * its wake-ups over 3 s are counted, then Ctrl+C and closing the window
+ * must still end the wait. */
+KTEST(kosh_waits_for_its_program_without_waking_up)
+{
+    KCHECK_EQ(RUN("termtest", "kosh-wait"), 0);
+}
+
 /* K1066: kosh's background job (`spin echo &`) is not in the terminal's
  * foreground, though kosh is: every line typed at the prompt reaches
  * kosh, none the job. */

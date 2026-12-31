@@ -78,10 +78,23 @@ DAV1D_OPTIONS := --buildtype release --default-library static -Dbitdepths=8,16 \
 # and the parts: the containers and codecs of films and series, their
 # parsers and bitstream filters, subtitles, and files as the only protocol.
 # configure adds what these need (h263 for mpeg4/msmpeg4v3, vp3 for theora).
-# The second set of each (December 2026, the Video Player's maturing): the
-# Windows Media, RealMedia, QuickTime-era, studio (ProRes, DNxHD, DV, FFV1),
-# lossless audio (APE, WavPack, TTA, TAK) and text-subtitle formats. All are
-# LGPL 2.1+ like the rest: without --enable-gpl configure refuses any GPL-only
+# The second set of each (December 2026, the Video Player's maturing, K890):
+# the Windows Media, studio (ProRes, DNxHD, DV, FFV1), lossless audio (APE,
+# WavPack, TTA, TAK) and text-subtitle formats.
+# LEFT OUT ON PURPOSE (owner, 31 December 2026, K1164, audit 14): K890 also
+# had RealMedia (the rm demuxer; RealVideo 1-4, Cook, RealAudio 14.4/28.8,
+# SIPR, ATRAC3/3+ and their parsers), Indeo 3-5, Sorenson SVQ1/SVQ3,
+# Cinepak, Motion JPEG-B, QuickTime Animation, H.261 (demuxer, decoder,
+# parser), Intel H.263, MS-MPEG-4 v1/v2 and On2 VP6/VP7. These old decoders
+# have a long record of security holes, run unsandboxed inside the player,
+# and nothing tracks FFmpeg's advisories for the pinned version; few files
+# still need them. Programs name such a file's format instead of failing
+# with FFmpeg's generic words (user/include/av_removed.h, which keeps the
+# same list). Kept: the realtext subtitle format (plain text, its own
+# demuxer), H.263 and Sorenson H.263 in FLV (the flv decoder), MS-MPEG-4 v3
+# and WMV1-3. No part kept here selects a removed one (configure's
+# _select lines checked for FFmpeg 9.1).
+# Everything enabled is LGPL 2.1+: without --enable-gpl configure refuses any GPL-only
 # part, and the build checks configure's own "License:" line; a name
 # configure doesn't know stops the build (it would only warn).
 FFMPEG_CONFIGURE := \
@@ -90,22 +103,21 @@ FFMPEG_CONFIGURE := \
     --disable-hwaccels --disable-debug --enable-pthreads --enable-x86asm --x86asmexe=nasm \
     --disable-everything --enable-libdav1d --enable-protocol=file \
     --enable-demuxer=matroska,mov,avi,mpegts,mpegps,mpegvideo,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf \
-    --enable-demuxer=h264,hevc,vvc,m4v,obu,ivf,mxf,nut,rm,yuv4mpegpipe,dv,wtv,vc1,vc1t,h261,h263 \
+    --enable-demuxer=h264,hevc,vvc,m4v,obu,ivf,mxf,nut,yuv4mpegpipe,dv,wtv,vc1,vc1t,h263 \
     --enable-demuxer=caf,aiff,ape,tta,wv,dts,truehd,eac3,ac3,mlp,w64,amr,mpc,mpc8,xwma \
     --enable-demuxer=microdvd,subviewer,subviewer1,sami,mpl2,realtext,pjs,jacosub,vplayer,stl \
     --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v3,theora,mjpeg \
-    --enable-decoder=vvc,vc1,wmv1,wmv2,wmv3,msmpeg4v1,msmpeg4v2,h263,h263i,h263p,h261,flv \
-    --enable-decoder=vp6,vp6f,vp6a,vp7,prores,dnxhd,dvvideo,ffv1,huffyuv,ffvhuff,utvideo \
-    --enable-decoder=rv10,rv20,rv30,rv40,cinepak,indeo3,indeo4,indeo5,svq1,svq3,mjpegb,qtrle,rawvideo \
+    --enable-decoder=vvc,vc1,wmv1,wmv2,wmv3,h263,h263p,flv \
+    --enable-decoder=prores,dnxhd,dvvideo,ffv1,huffyuv,ffvhuff,utvideo,rawvideo \
     --enable-decoder=aac,aac_latm,ac3,eac3,dca,mp3,mp2,opus,vorbis,flac,alac,truehd,wmav2,'pcm_*' \
-    --enable-decoder=cook,ra_144,ra_288,sipr,atrac3,atrac3p,wmav1,wmapro,wmalossless,amrnb,amrwb \
+    --enable-decoder=wmav1,wmapro,wmalossless,amrnb,amrwb \
     --enable-decoder=ape,wavpack,tta,tak,mp1,gsm,adpcm_ms,adpcm_ima_wav,speex,mlp \
     --enable-decoder=subrip,srt,ass,ssa,movtext,webvtt,dvdsub,pgssub \
     --enable-decoder=dvbsub,text,microdvd,subviewer,subviewer1,sami,xsub,mpl2,realtext,pjs \
     --enable-decoder=jacosub,vplayer,stl,ccaption \
     --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,vp3,aac,aac_latm,ac3,dca \
     --enable-parser=mpegaudio,opus,vorbis,flac,mlp,dvdsub \
-    --enable-parser=vvc,vc1,h263,h261,dnxhd,prores,dvbsub,cook,rv34,sipr,gsm,amr,tak,ffv1 \
+    --enable-parser=vvc,vc1,h263,dnxhd,prores,dvbsub,gsm,amr,tak,ffv1 \
     --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe_split \
     --enable-bsf=extract_extradata,av1_frame_split
 
@@ -187,12 +199,12 @@ $(FFMPEG_STAMP): $(FFMPEG_SRC)/.unpacked $(AV_DIR)/.dav1d user/musl/ffmpeg.mk $(
 
 # avtest (user/musl/tests/avtest.c): an 8 MiB main stack, as on Linux
 # (the decoders run in the main thread too when a file has no threads).
-$(MUSL_DIR)/bin/avtest: user/musl/tests/avtest.c $(FFMPEG_STAMP) $(MUSL_LIBC) $(MUSL_SPECS) \
+$(MUSL_DIR)/bin/avtest: user/musl/tests/avtest.c user/include/av_removed.h $(FFMPEG_STAMP) $(MUSL_LIBC) $(MUSL_SPECS) \
                         $(MUSL_CC)
 	@echo "  MUSLCC $@ (FFmpeg $(FFMPEG_VERSION), dav1d $(DAV1D_VERSION))"
 	@mkdir -p $(dir $@)
-	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(FFMPEG_CFLAGS) -Wl,-z,stack-size=8388608 \
-	    -o $@ $< $(FFMPEG_LIBS)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(FFMPEG_CFLAGS) -iquote user/include \
+	    -Wl,-z,stack-size=8388608 -o $@ $< $(FFMPEG_LIBS)
 
 # --- for this machine, for the tests ---------------------------------------------
 $(HOST_AV_DIR)/av/.dav1d: $(DAV1D_SRC)/.unpacked $(MESON)
@@ -203,9 +215,9 @@ $(HOST_AV_STAMP): $(FFMPEG_SRC)/.unpacked $(HOST_AV_DIR)/av/.dav1d user/musl/ffm
 	@echo "  CC   FFmpeg $(FFMPEG_VERSION)'s libraries for this machine (the tests' references)"
 	$(call build_ffmpeg,$(HOST_AV_DIR)/ffmpeg-obj,$(HOST_AV_DIR)/av,)
 	@touch $@
-$(HOST_AV_DIR)/avtest: user/musl/tests/avtest.c $(HOST_AV_STAMP)
+$(HOST_AV_DIR)/avtest: user/musl/tests/avtest.c user/include/av_removed.h $(HOST_AV_STAMP)
 	@echo "  CC   $@ (host)"
-	@gcc -O2 -g -Wall -Wextra -Werror -I$(HOST_AV_DIR)/av/include -o $@ $< \
+	@gcc -O2 -g -Wall -Wextra -Werror -I$(HOST_AV_DIR)/av/include -iquote user/include -o $@ $< \
 	    $(foreach l,$(AV_LIB_NAMES),$(HOST_AV_DIR)/av/lib/lib$(l).a) -lm -lpthread
 
 # The test clips, their references and their damaged copies

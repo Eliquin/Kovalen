@@ -62,6 +62,7 @@
 struct block_device;
 struct filesystem;
 struct vfs_file;
+struct cred;
 
 /* For fs_ops' open only, never from a program (outside FILE_OPEN_FLAGS):
  * the open is FILE_TRUNCATE's, and the VFS truncates the file to 0 right
@@ -363,6 +364,19 @@ int  vfs_mkdir_beneath(struct vfs_file *base, const char *path);
 int  vfs_symlink_beneath(struct vfs_file *base, const char *path, const char *target);
 int  vfs_readlink_beneath(struct vfs_file *base, const char *path, char *out);
 int  vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode);
+/* SYS_CHOWN beneath `base` (root only), a link at the end refused (-ELOOP). */
+int  vfs_chown_beneath(struct vfs_file *base, const char *path, uint32_t uid, uint32_t gid);
+/* FILE_BENEATH_RIGHTS (abi/file.h; fresh review of audit 14, F1): the
+ * owner (root only) and mode (as vfs_chmod) of `path` below `base`, set
+ * under the volume's lock only if `path` is the very file `held` is an
+ * open of (else -ESTALE; a link: -ELOOP); FILE_RIGHTS_KEEP leaves a part.
+ * vfs_file_set_rights does the same by the name `file` was opened at:
+ * the kernel's own savers settle their temporaries with it while they
+ * are still open. A part the volume keeps nothing of is left out; -ENOSYS
+ * only when nothing asked for could be set. */
+int  vfs_rights_beneath(struct vfs_file *base, const char *path, const struct vfs_file *held,
+                        uint32_t mode, uint32_t uid, uint32_t gid);
+int  vfs_file_set_rights(struct vfs_file *file, uint32_t mode, uint32_t uid, uint32_t gid);
 int  vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
                         bool replace, const struct file_replace_expect *expect);
 /* K820: a rename (never a replace) whose `from` must still be the file
@@ -479,6 +493,16 @@ int  vfs_link(const char *existing, const char *path);
  * `out` must hold FILE_PATH_MAX bytes. 0, -ELOOP, -EACCES (a link the
  * caller may not follow), -EINVAL, -ENAMETOOLONG. */
 int  vfs_realpath(const char *path, bool follow_last, char *out);
+/* vfs_stat with the checks made for `cred` instead of the calling thread
+ * (search on the way, private folders, an agent's grants). */
+int  vfs_stat_as(const struct cred *cred, const char *path, struct file_info *out);
+/* May `cred` work in folder `path` (absolute)? The checks SYS_CHDIR makes
+ * (K1217): the path resolved (links replaced, as `pwd -P`: into `out`,
+ * FILE_PATH_MAX bytes), every folder on the way searchable for `cred`, no
+ * private folder or agent's limit in the way - on the path as given and
+ * the resolved one - and the last part a folder it may enter (x). 0,
+ * -ENOENT, -ENOTDIR, -EACCES, -ELOOP, ... */
+int  vfs_work_folder(const struct cred *cred, const char *path, char *out);
 int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
 int  vfs_rmdir(const char *path);
@@ -518,18 +542,20 @@ int  vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t m
  * tried on -EEXIST) and private (0600 from the create on: FILE_PRIVATE),
  * opened for writing into *out; its name into `temp_out` (FILE_PATH_MAX).
  * Then vfs_temp_settle once the data is synced: the owner (`set_owner`:
- * `uid`/`gid`, when the new file's differ) and `mode` set - only now -
- * then vfs_replace over `path`. Any failure but -ENOSYS (FAT and exFAT
- * keep no owner or mode per file: the place decides) deletes the
- * temporary and leaves `path` as it was. vfs_save_whole does both for
+ * `uid`/`gid`) and `mode` set - only now, on the still-open `file`
+ * (vfs_file_set_rights: never on another file put at the temporary's
+ * name meanwhile, fresh review of audit 14, F1) - then `file` closed
+ * (always: vfs_temp_settle takes it over) and vfs_replace over `path`.
+ * Any failure but -ENOSYS (FAT and exFAT keep no owner or mode per file:
+ * the place decides) deletes the temporary and leaves `path` as it was. vfs_save_whole does both for
  * `size` bytes of `data`, with the mode and owner of `like` (the file it
  * replaces, as vfs_lstat gave it), or VFS_NEW_FILE_MODE and the caller's
  * own for a new file (`like` NULL). -EINVAL, -ENAMETOOLONG, -EISDIR as
  * vfs_save_atomic. */
 #define VFS_NEW_FILE_MODE 0644u
 int  vfs_temp_beside(const char *path, const char *tag, char *temp_out, struct vfs_file **out);
-int  vfs_temp_settle(const char *temp, const char *path, uint32_t mode, bool set_owner,
-                     uint32_t uid, uint32_t gid);
+int  vfs_temp_settle(struct vfs_file *file, const char *temp, const char *path, uint32_t mode,
+                     bool set_owner, uint32_t uid, uint32_t gid);
 int  vfs_save_whole(const char *path, const void *data, size_t size,
                     const struct file_info *like);
 /* Change a file's mode (the owner or root: else -EPERM) / owner and group

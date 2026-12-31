@@ -1,21 +1,35 @@
 /*
- * page_notifications.c - Notifications: Do Not Disturb, how long a toast
- * stays, and a test.
+ * page_notifications.c - Notifications: Do Not Disturb, the pop-ups
+ * (K1310: on or off, where, how far from the panel, how long), and a test.
  *
- * A notification (a drive plugged in, `notify` in a terminal, any
- * program's wm_notify) pops up as a TOAST in the corner for a few
- * seconds and is kept in the panel bell's list. The desktop shows them
- * (desktop/notify.c); two of its settings decide how, and this page
- * writes them ([notifications] in desktop.conf; desktop_prefs.h has the
- * rules both programs follow):
+ * A notification (the battery, Transfers, `notify` in a terminal, any
+ * program's wm_notify) pops up as an ISLAND (docs/NOTIFICATIONS.md) and is
+ * kept in the panel bell's list. The desktop shows them (desktop/
+ * notify.c); its settings decide how, and this page writes them
+ * ([notifications] in desktop.conf; desktop_prefs.h has the rules both
+ * programs follow):
  *
- *   do_not_disturb   no toasts: each notification goes quietly into the
- *                    bell's list, whose dot says something came
- *   toast_seconds    how long a toast stays up (4, 6 or 10 seconds here;
- *                    any 4-30 works from `config set`)
+ *   do_not_disturb      no pop-ups: each notification goes quietly into
+ *                       the bell's list, whose dot says something came
+ *   popups              pop-ups at all (off: the bell's list only)
+ *   popup_position      follow the panel (or the taskbar), or the top or
+ *                       the bottom at the left, centre or right: two rows
+ *                       here, "Position" and "Alignment" (the second only
+ *                       for top or bottom)
+ *   popup_distance      0-48 px from the panel
+ *   toast_seconds       how long a pop-up stays (4, 6, 10 or 30 seconds
+ *                       here; any 4-30 works from `config set`)
+ *   toast_until_closed  "Until I close it" instead of the seconds
+ *   media_island        "Show what is playing" (K1310 step 3): the media
+ *                       island while music plays (on by default; the
+ *                       media keys work either way)
  *
- * The desktop reads them again within two seconds, and uses them for
- * the next notification. "Send Test Notification" sends one through the
+ * The privacy island (who uses the microphone or the camera) is not a
+ * notification: none of these hide it, and the page says so.
+ *
+ * The desktop reads them again within two seconds; the place and the
+ * pop-up switch count at once, the time and Do Not Disturb from the next
+ * notification. "Send Test Notification" sends one through the
  * window protocol (wm_notify) - the same way every program does - so it
  * shows exactly what the settings do.
  *
@@ -37,6 +51,10 @@
 #include "notify_rules.h"
 
 enum { ID_DND = 1, ID_DURATION, ID_TEST, ID_APP };
+/* the pop-ups' rows, past the apps' range (ID_APP + NOTIFY_SENDERS_MAX) */
+enum { ID_POPUPS = 200, ID_EDGE, ID_ALIGN, ID_DISTANCE, ID_MEDIA };
+_Static_assert(ID_APP + NOTIFY_SENDERS_MAX < ID_POPUPS && ID_MEDIA <= PAGE_ID_MAX,
+               "the pop-ups' ids are their own");
 
 #define REFRESH_MS 2000
 
@@ -192,34 +210,129 @@ static uint32_t toast_seconds(void)
                                                 PREFS_TOAST_SECONDS_DEFAULT));
 }
 
+static bool popups(void)
+{
+    return settings_get_bool(app.desktop, "notifications", "popups", true);
+}
+
+static bool media_island(void)
+{
+    return settings_get_bool(app.desktop, "notifications", "media_island", true);
+}
+
+static bool until_closed(void)
+{
+    return settings_get_bool(app.desktop, "notifications", "toast_until_closed", false);
+}
+
+static enum prefs_popup_position position(void)
+{
+    return prefs_popup_position(
+        settings_get_string(app.desktop, "notifications", "popup_position", "taskbar"));
+}
+
+static uint32_t distance(void)
+{
+    return prefs_popup_distance(settings_get_int(app.desktop, "notifications", "popup_distance",
+                                                 PREFS_POPUP_DISTANCE_DEFAULT));
+}
+
+/* The position as the two rows show it: the edge (0 follow, 1 top,
+ * 2 bottom) and the alignment (0 left, 1 centre, 2 right). */
+static void position_rows(enum prefs_popup_position p, int *edge, int *align)
+{
+    static const int8_t e[PREFS_POPUP_POSITIONS] = { 0, 1, 1, 1, 2, 2, 2 };
+    static const int8_t a[PREFS_POPUP_POSITIONS] = { 1, 1, 0, 2, 1, 0, 2 };
+    *edge = e[p];
+    *align = a[p];
+}
+
+static enum prefs_popup_position position_of(int edge, int align)
+{
+    static const enum prefs_popup_position top[3] = { PREFS_POPUP_TOP_LEFT, PREFS_POPUP_TOP_CENTER,
+                                                      PREFS_POPUP_TOP_RIGHT };
+    static const enum prefs_popup_position bottom[3] = {
+        PREFS_POPUP_BOTTOM_LEFT, PREFS_POPUP_BOTTOM_CENTER, PREFS_POPUP_BOTTOM_RIGHT };
+    if (align < 0 || align > 2)
+        align = 1;
+    return edge == 1 ? top[align] : edge == 2 ? bottom[align] : PREFS_POPUP_FOLLOW;
+}
+
+static void set_position(enum prefs_popup_position p)
+{
+    if (p == position())
+        return;
+    settings_set_string(app.desktop, "notifications", "popup_position",
+                        prefs_popup_position_names[p]);
+    app_save_desktop();
+}
+
+static void view_popups(kui_ui *ui, bool can_save)
+{
+    bool on = popups();
+    part_heading(ui, "Pop-ups");
+    part_card_open(ui, "popups");
+    part_switch(ui, "Show pop-up notifications",
+                "Off: notifications go only into the bell's list", ID_POPUPS, on, can_save);
+    part_line(ui);
+    int edge, align;
+    position_rows(position(), &edge, &align);
+    static const char *const edges[3] = { "Follow the panel", "Top", "Bottom" };
+    part_choices(ui, "Position",
+                 edge == 0 ? "Where the panel or the taskbar is: from under it, or beside it"
+                           : "From this edge of the screen", ID_EDGE, edges, 3, edge,
+                 can_save && on);
+    part_line(ui);
+    static const char *const aligns[3] = { "Left", "Centre", "Right" };
+    part_choices(ui, "Alignment", edge == 0 ? "Centred (beside a side panel: at its top)"
+                                            : "Along that edge", ID_ALIGN, aligns, 3,
+                 edge == 0 ? 1 : align, can_save && on && edge != 0);
+    part_line(ui);
+    char detail[64];
+    snprintf(detail, sizeof detail, "%u px from the panel or the screen's edge", distance());
+    part_slider(ui, "Distance from the panel", detail, ID_DISTANCE, (int32_t)distance(), 0,
+                (int32_t)PREFS_POPUP_DISTANCE_MAX, 1, can_save && on);
+    part_line(ui);
+    static const char *const labels[PREFS_TOAST_CHOICE_COUNT + 1] = { "4 s", "6 s", "10 s",
+                                                                      "30 s", "Until I close it" };
+    int choice = until_closed() ? PREFS_TOAST_CHOICE_COUNT
+                                : choice_index(prefs_toast_choices, PREFS_TOAST_CHOICE_COUNT,
+                                               toast_seconds());
+    if (choice < 0)
+        snprintf(detail, sizeof detail, "Now %u seconds (set elsewhere)", toast_seconds());
+    else
+        strlcpy(detail, "The pointer over a pop-up holds it", sizeof detail);
+    part_choices(ui, "How long a pop-up stays", detail, ID_DURATION, labels,
+                 PREFS_TOAST_CHOICE_COUNT + 1, choice, can_save && on);
+    part_line(ui);
+    /* not a pop-up: its own switch, whatever the one above says */
+    part_switch(ui, "Show what is playing",
+                "An island while music plays: the pointer over it opens its controls",
+                ID_MEDIA, media_island(), can_save);
+    part_close(ui);
+    part_note(ui, "X closes a pop-up; a double-click opens the app that sent it. The bell "
+                  "keeps every notification, newest first; clicking one there forgets it. "
+                  "The microphone and camera island always shows, whatever is chosen here.");
+}
+
 static void view(kui_ui *ui)
 {
     bool quiet = dnd();
     bool can_save = app.desktop != NULL;
+    bool shown = popups() && !quiet;
 
     part_hero(ui, ICON_NOTIFICATIONS, quiet ? "Do Not Disturb is on" : "Notifications are on",
-              quiet ? "New notifications go only into the bell's list on the panel"
-                    : "New notifications pop up in the corner of the screen",
+              shown ? "New notifications pop up, and stay in the bell's list on the panel"
+                    : "New notifications go only into the bell's list on the panel",
               quiet ? DOT_WARNING : DOT_GOOD);
 
     part_heading(ui, "Behaviour");
     part_card_open(ui, "behaviour");
     part_switch(ui, "Do Not Disturb",
-                "Don't show toasts; keep every notification in the bell's list", ID_DND, quiet,
+                "Don't pop up; keep every notification in the bell's list", ID_DND, quiet,
                 can_save);
-    part_line(ui);
-    static const char *const labels[PREFS_TOAST_CHOICE_COUNT] = { "4 s", "6 s", "10 s" };
-    int choice = choice_index(prefs_toast_choices, PREFS_TOAST_CHOICE_COUNT, toast_seconds());
-    char detail[64];
-    if (choice < 0)
-        snprintf(detail, sizeof detail, "Now %u seconds (set elsewhere)", toast_seconds());
-    else
-        strlcpy(detail, "How long a toast stays in the corner", sizeof detail);
-    part_choices(ui, "Show toasts for", detail, ID_DURATION, labels, PREFS_TOAST_CHOICE_COUNT,
-                 choice, can_save);
     part_close(ui);
-    part_note(ui, "A click on a toast sends it away sooner. Opening the bell shows every "
-                  "notification, newest first; clicking one there forgets it.");
+    view_popups(ui, can_save);
 
     part_heading(ui, "Try it");
     part_card_open(ui, "try");
@@ -265,14 +378,17 @@ static void send_test(void)
     snprintf(title, sizeof title, "Test notification %u", sent);
     snprintf(body, sizeof body, "%s Sent from Settings.",
              dnd() ? "Do Not Disturb is on: this one is only in the bell's list."
-                   : "It stays for the time you chose.");
+             : !popups() ? "Pop-ups are off: this one is only in the bell's list."
+                         : "It stays for the time you chose.");
     int err = wm_notify(title, body, "settings");
     if (err < 0)
         app_toast(true, "The notification could not be sent: %s.", error_name(err));
     else if (dnd())
         app_toast(false, "Sent. Do Not Disturb is on: look in the bell's list.");
+    else if (!popups())
+        app_toast(false, "Sent. Pop-ups are off: look in the bell's list.");
     else
-        app_toast(false, "Sent: it shows in the corner of the screen.");
+        app_toast(false, "Sent: it pops up as the others do.");
 }
 
 static void update(int id, int choice, const struct kui_msg *m)
@@ -285,10 +401,47 @@ static void update(int id, int choice, const struct kui_msg *m)
         }
         break;
     case ID_DURATION:
-        if (choice >= 0 && choice < PREFS_TOAST_CHOICE_COUNT &&
-            prefs_toast_choices[choice] != toast_seconds()) {
+        if (choice == PREFS_TOAST_CHOICE_COUNT && !until_closed()) {
+            settings_set_bool(app.desktop, "notifications", "toast_until_closed", true);
+            app_save_desktop();
+        } else if (choice >= 0 && choice < PREFS_TOAST_CHOICE_COUNT &&
+                   (prefs_toast_choices[choice] != toast_seconds() || until_closed())) {
             settings_set_int(app.desktop, "notifications", "toast_seconds",
                              prefs_toast_choices[choice]);
+            settings_set_bool(app.desktop, "notifications", "toast_until_closed", false);
+            app_save_desktop();
+        }
+        break;
+    case ID_POPUPS:
+        if (m != NULL && (m->value != 0) != popups()) {
+            settings_set_bool(app.desktop, "notifications", "popups", m->value != 0);
+            app_save_desktop();
+        }
+        break;
+    case ID_MEDIA:
+        if (m != NULL && (m->value != 0) != media_island()) {
+            settings_set_bool(app.desktop, "notifications", "media_island", m->value != 0);
+            app_save_desktop();
+        }
+        break;
+    case ID_EDGE: {
+        int edge, align;
+        position_rows(position(), &edge, &align);
+        if (choice >= 0 && choice <= 2)
+            set_position(position_of(choice, align));
+        break;
+    }
+    case ID_ALIGN: {
+        int edge, align;
+        position_rows(position(), &edge, &align);
+        if (edge != 0 && choice >= 0 && choice <= 2)
+            set_position(position_of(edge, choice));
+        break;
+    }
+    case ID_DISTANCE:
+        if (m != NULL && m->value >= 0 && m->value <= (int32_t)PREFS_POPUP_DISTANCE_MAX &&
+            (uint32_t)m->value != distance()) {
+            settings_set_int(app.desktop, "notifications", "popup_distance", m->value);
             app_save_desktop();
         }
         break;
@@ -306,7 +459,12 @@ const struct page page_notifications = {
     .name = "Notifications",
     .key = "notifications",
     .keywords = "Do Not Disturb|DND=Do Not Disturb|Quiet=Do Not Disturb|"
-                "Toasts=Show toasts for|Show toasts for|How long=Show toasts for|"
+                "Pop-ups|Popups=Pop-ups|Toasts=Pop-ups|Islands=Pop-ups|"
+                "Show pop-up notifications|Position|Alignment|Distance from the panel|"
+                "How long a pop-up stays|How long=How long a pop-up stays|"
+                "Show what is playing|Now playing=Show what is playing|"
+                "Music island=Show what is playing|Media=Show what is playing|"
+                "Until I close it=How long a pop-up stays|"
                 "Send Test Notification|Test notification=Send Test Notification|"
                 "Bell=Behaviour|Alerts=Behaviour|Apps|Block an app=Apps|"
                 "Per app=Apps",

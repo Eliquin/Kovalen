@@ -396,6 +396,27 @@ enum kc_err conversions_apply(struct kc_math *m, int index, const kc_num *in, kc
             m->why = "Temperature conversions take real numbers.";
             return KC_E_ARGUMENT;
         }
+        /* nothing is colder than absolute zero: a temperature below it is
+         * refused in words, not converted to a number that means nothing
+         * (audit 14) */
+        bool celsius = kind == C_C_TO_F || kind == C_C_TO_K;
+        bool fahrenheit = kind == C_F_TO_C || kind == C_F_TO_K;
+        kc_num zero;
+        kc_num_init(&zero);
+        enum kc_err e = celsius ? lit(&zero, "-273.15")
+                      : fahrenheit ? lit(&zero, "-459.67") : KC_OK;
+        int below = 0;
+        if (e == KC_OK)
+            e = kc_compare(m, in, &zero, &below);
+        kc_num_free(&zero);
+        if (e != KC_OK)
+            return e;
+        if (below < 0) {
+            m->why = celsius ? "That is below absolute zero (\xE2\x88\x92" "273.15 \xC2\xB0" "C)."
+                   : fahrenheit ? "That is below absolute zero (\xE2\x88\x92" "459.67 \xC2\xB0" "F)."
+                                : "That is below absolute zero (0 K).";
+            return KC_E_ARGUMENT;
+        }
         switch (kind) {
         case C_C_TO_F: return affine(m, out, in, NULL, 9, 5, "32");
         case C_F_TO_C: return affine(m, out, in, "-32", 5, 9, NULL);

@@ -90,12 +90,15 @@ Kovalen's style, not the reference picture's:
 ## The keys (Scientific)
 
 Each key has a second meaning on SHIFT; its tooltip and its name in the
-meaning tree say both ("sin (Shift: sin⁻¹)").
+meaning tree say both ("sin (Shift: sin⁻¹)"). While hyp is on, sin, cos
+and tan read sinh, cosh, tanh (sinh⁻¹ ... with SHIFT) and are named for
+what they insert ("Hyperbolic sine"). MTRX is disabled until matrices
+exist (K947); its tooltip says so.
 
 | Key | SHIFT | Key | SHIFT |
 |---|---|---|---|
 | DRG (angle marks ° ′ ″ ʳ ᵍ) | →DRG (convert the result) | x⇔E (FSE: number format) | FSE |
-| MTRX | - (K947) | Σ (sum) | Π (product) |
+| MTRX (disabled, K947) | - | Σ (sum) | Π (product) |
 | ∫dx | d/dx | SOLVE | TABLE |
 | π | hyp | sin cos tan | sin⁻¹ cos⁻¹ tan⁻¹ |
 | i | ∠ (polar r∠θ) | e | logₓy |
@@ -117,7 +120,8 @@ results on or off, the number format, the word size of the base forms (8,
 **OTHER**: Re, Im, arg, conj, abs, sign, floor, ceil, round, int, frac,
 gcd, lcm, the comma and the polar form. **CNST**: 31 constants (below).
 **CONV**: unit conversions in groups (length, area, volume, mass, speed,
-pressure, energy, power, temperature). **STAT**: a list of x values or x,
+pressure, energy, power, temperature; a temperature below absolute zero
+is refused in words). **STAT**: a list of x values or x,
 y pairs (up to 200): n, mean, Σx, Σx², sample and population deviations,
 min, max, and for pairs Σy, Σy², Σxy and a regression chosen in the
 dialog's drop-down - linear y = a + bx, quadratic y = a + bx + cx²,
@@ -126,7 +130,13 @@ y = a·b^x, power y = a·x^b and inverse y = a + b/x (as Casio's
 calculators) - with its a, b (c) and r (R² for the quadratic) listed
 first. A rule the data break (x > 0 for ln x, y > 0 for ln y, no x = 0
 for 1/x, two or three different x) is said in words under the drop-down.
-A statistic pressed goes into the expression at 20 digits.
+Each statistic is worked out on its own: one that leaves the range (Σx²
+of 1E5001) or can't be given (sx of one value) is listed greyed with its
+reason, and the others are still there (the mean and the deviations never
+leave the range when the data don't). A statistic pressed goes into the
+expression at 20 digits.
+**SOLVE** wraps the expression (after "=" or an error too: the same
+expression) as SOLVE(f) with the caret before ")" for a guess or bounds.
 **TABLE** (SHIFT SOLVE): the expression in the display becomes f(X) and
 is worked out for X from Start to End by Step (typed, and read as
 expressions: π/4 works; 1 to 5 by 1 the first time). At most 200 rows,
@@ -134,21 +144,31 @@ counted on the 256-bit numbers (0 to 1 by 0.1 is 11 rows, the last X is
 1 exactly: X is start + i·step, not a running sum). A step of 0, one that
 goes away from the end, too many rows or a bound that isn't a real
 number are refused in words; a row whose f(X) is refused (ln of a
-negative X) shows the refusal's title and the table goes on; a slow f(X)
-stops the table at twice one calculation's work, with the rows done and
-the reason. A row pressed puts its f(X) into the expression at the
+negative X) shows the refusal's title and the table goes on; the whole
+table shares one calculation's step budget (each row gets what is left),
+so a slow f(X) stops the table with the rows done and the reason, and
+the window is held no longer than one "=" can hold it (nothing cancels a
+calculation yet: K1262). A row pressed puts its f(X) into the expression at the
 cursor; Copy table puts X and f(X) on the clipboard, tab-separated, one
 row a line (a spreadsheet reads it).
 
 ## The keyboard
 
 Typed by character, so every keyboard layout works. Scientific: digits,
-`.` and `,` (the point), `+ - * / ^ ( )`, `%`, `!`, `=` or Enter (equals),
+`.` (the point), `,` (the argument separator of log(b, x), gcd, nCr, Σ,
+as Paste reads it), `+ - * / ^ ( )`, `%`, `!`, `=` or Enter (equals),
 `p` π, `e`, `i`, `s` sin, `c` cos, `t` tan, `l` ln, `g` log, `r` √, `x`
-X, `y` Y, `m` MR, `E` EXP, `n` +/−, `a` Ans; Backspace, Esc or Delete
-(AC), the arrows (move the caret), F2 (SHIFT), F9 (+/−). Basic: as the
-Calculator. In both: Ctrl+C copies the result (plain text, as many
-digits as shown), Ctrl+V pastes an expression or a number, Ctrl+H shows
+X, `y` Y, `m` MR, `E` EXP, `n` +/−, `a` Ans, and the signs on the keys
+typed or from an input method (× ÷ − π √ ² ³); Backspace, Esc or Delete
+(AC), the arrows (move the caret), Home and End, F2 (SHIFT), F3, F4, F5
+(degrees, radians, gradians, as Windows' Calculator), F9 (+/−). A
+character no key takes is said under the expression, never dropped
+silently. A typed character means itself: SHIFT lit on the screen
+doesn't change it (only F2, the keyboard's SHIFT, gives the next typed
+key its second meaning). Basic: as the Calculator. In both: Ctrl+C copies the result (plain text, as many
+digits as shown), Ctrl+V pastes an expression or a number (all or
+nothing: text that doesn't read or doesn't fit changes nothing and says
+why), Ctrl+H shows
 the history, Ctrl+Shift+Delete clears it.
 
 ## The engine and its precision
@@ -198,11 +218,22 @@ Illinois regula falsi with a bracket search and Newton as a fallback),
 
 Every key is a named control: `window > main > calculator > body >
 scientific > row R > key K` and `... > pad > row R > key K`, named by
-what it does now ("sine", or "inverse sine" while SHIFT is on); the
-display's name is the expression and the result, or the error and its
-reason, in words. An agent presses keys with `kui_act` or types text, and
-reads the honest state from the meaning tree: the angle unit, complex
-results and the format are chips with names. Nothing KCalculator does is
+what it does now ("sine", "inverse sine" while SHIFT is on, "hyperbolic
+sine" while hyp is on); MTRX is disabled with its reason as the tip. The
+display says three things (`body > display-stack`; audit 14): `display`
+is the expression with a caret ‸ where the next key goes in, or
+"expression = result", or "expression: error. reason"; `display-top >
+note` is the refusal or reason shown under it ("Work something out
+first: there is no result to store."); `display-top > modes` is the mode
+chips in words ("Modes: radians, complex results, SHIFT on, hyperbolic
+on, fixed 4 decimals, shown in binary, word size 32-bit, memory M = 42,
+STAT 3 values."). The meaning tree shows 200 bytes of a name (K1263).
+STAT's rows are named with their values ("Remove 2.5", "Remove x = 1, y =
+6"), its statistics with theirs ("mean x = 4", or "sx: none. sx needs at
+least two values."); history lines with their expression ("2*3 = 6");
+the Basic display with its pending operation ("12 + 3") and the memory.
+An agent presses keys with `kui_act` or types text, and reads the honest
+state from the meaning tree. Nothing KCalculator does is
 destructive beyond its own history and variables, which the person clears
 from the menu.
 
@@ -211,8 +242,8 @@ from the menu.
 - `kcalc --selftest` (user/musl/kcalc/selftest.c): the Scientific machine
   key by key and the whole window headless, both views, pressed as a
   person and as an agent, the pop-ups, the shared history, the kept
-  history's file (a round trip in /tmp, removed after; a file not ours and
-  one too long refused) and the kept expressions, and 30
+  history's file (a round trip in a folder of the run's own under /tmp,
+  removed after; a file not ours and one too long refused) and the kept expressions, and 30
   reference pictures (Basic, its history panel with Scientific lines,
   and Scientific; dark, light and high contrast; portrait and landscape;
   SHIFT on; the error, the constants, the menu, the number format, OTHER,
@@ -227,7 +258,8 @@ from the menu.
   back to the same tokens, and STAT: each regression's coefficients from
   data on a known curve, to 20 digits, and every refusal by its words;
   TABLE: row counts (0 to 1 by 0.1, downwards, 200 exactly), each limit
-  and refusal, a refused row inside a table, the work budget, the
+  and refusal, a refused row inside a table, the work budget (shared
+  inside a row too), the
   clipboard's text and the fields' bounds; the history file: a round
   trip, a cut file never written, and hostile files (no magic line,
   another version, too long, 23 kinds of damaged line, more than 40
@@ -254,4 +286,9 @@ parser made.
 
 ## What it doesn't do yet
 
-Matrices (MTRX, K947).
+Matrices (MTRX, K947). Against Windows 11's Scientific mode: sec, csc and
+cot, Γ for n! of non-integers, a memory list, deleting one history line,
+the converter's breadth (K1260). STAT's typed entry, editing,
+frequencies, median and quartiles, and keeping the data (K1261). Cancelling
+a long calculation (K1262). Up/Down through the history, Delete-forward
+(K1263).

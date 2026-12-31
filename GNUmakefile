@@ -119,12 +119,18 @@ OBJECTS     := $(patsubst src/%.c,build/obj/%.o,$(C_SOURCES)) \
 #     for each program
 #   - -Iuser/include for kovalen.h, the user library; -Iuser for the
 #     graphics library's headers ("gfx/gfx.h", "look/look.h", ...)
+#   - stack canaries (-fstack-protector-strong, one guard for all threads
+#     as in the kernel: -mstack-protector-guard=global), set by crt0 from
+#     the kernel's random start bytes before any C code runs
+#     (user/lib/start_random.c; audit 14). Still missing: a random image
+#     base (static-PIE, needs the loader: K1233) and CET (K1234).
 # They share a few files with the kernel: the ABI headers (src/abi/), the
 # string functions and the printf formatter (src/lib/), compiled again with
 # these flags.
 # -----------------------------------------------------------------------------
 USER_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
-               -ffreestanding -fno-stack-protector -fno-stack-check \
+               -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+               -fno-stack-check \
                -fno-PIC -fno-PIE -fno-omit-frame-pointer -m64 -march=x86-64 \
                -fno-tree-loop-distribute-patterns \
                -fcf-protection=none -fno-stack-clash-protection \
@@ -168,7 +174,7 @@ COMMAND_PROGRAMS := $(basename $(notdir $(wildcard user/commands/*.c)))
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslnet muslevents muslcrash muslterm muslbench \
                  libctest lua \
-                 muslstack muslstack256 muslstackhuge \
+                 muslstack muslstack256 muslstackhuge musltls \
                  minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua \
                  kcalc
 # The ones the user's stick carries too: real programs to try on the
@@ -277,7 +283,7 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
-                      maptest memtest nettest permtest pipetest sectest settingstest \
+                      maptest malloctest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest transfertest wmtest \
                       $(ABI_V1_PROGRAMS) $(ABI_V1_ERA_PROGRAMS) \
                       $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -404,11 +410,17 @@ build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHE
 #     kernel refuses `selftest`);
 #   - the files in RELEASE_VARIANT_SOURCES are compiled again with
 #     KOVALEN_RELEASE=1: the kernel shell without `crash` (a panic on
-#     purpose) and without `battery simulate` (the test SSDT's battery).
+#     purpose) and without `battery simulate` (the test SSDT's battery);
+#     the root prompt, the root dialog's checks and the secure screen
+#     without their test doors (K1400 review F9: forged requests, grants,
+#     a program posing as the secure screen), and the PS/2 driver
+#     without its key injection and test doors (review 2 N7).
 # Only `make release` builds it.
 RELEASE_POLICY_OBJECT := build/obj-release/boot/boot_policy_built.o
 RELEASE_VARIANT_SOURCES := src/shell/shell.c src/shell/battery_cmds.c \
-                           src/boot/release_without_tests.c
+                           src/boot/release_without_tests.c \
+                           src/session/rootprompt.c src/session/rootrun.c \
+                           src/session/secure.c src/drivers/ps2.c
 RELEASE_TEST_OBJECTS := $(filter build/obj/test/% %_test.o %_bench.o,$(OBJECTS))
 RELEASE_VARIANT_OBJECTS := build/obj/boot/boot_policy_built.o \
                            $(patsubst src/%.c,build/obj/%.o,$(RELEASE_VARIANT_SOURCES))
@@ -1108,6 +1120,8 @@ include tools/fuzz/shortcut/fuzz.mk
 # ... and of the transfer engine's journal, read and resumed (TR1); adds
 # fuzz-transfer-quick.
 include tools/fuzz/transfer/fuzz.mk
+# ... and of the picture decoders (audit 15); adds fuzz-images-quick.
+include tools/fuzz/images/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1148,7 +1162,7 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
                     src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c \
-                    src/lib/safe_name.c user/lib/json_text.c
+                    src/lib/safe_name.c src/lib/shutdown_record.c user/lib/json_text.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@
@@ -1337,6 +1351,25 @@ lens-host-test: build/host/lens_test
 	@printf '==> host check: '; build/host/lens_test
 host-tests: lens-host-test
 
+# The desktop's trust rules at its message boundary (user/programs/
+# desktop/gates.c, audit 15: agents per request, the kept client places,
+# the lock, the tray, the question places, text cleaning, the root
+# dialog's wording and back-off, the backlog's tiers) and the wm
+# library's full-queue choice (user/wm/evqueue.c), with the sanitizers.
+build/host/desk_gates_test: tests/host/desk_gates_test.c user/programs/desktop/gates.c \
+                            user/programs/desktop/gates.h user/wm/evqueue.c user/wm/evqueue.h \
+                            user/wm/protocol.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Iuser -Iuser/include -iquote user/programs/desktop \
+	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/desk_gates_test.c \
+	    user/programs/desktop/gates.c user/wm/evqueue.c user/gfx/font.c user/gfx/fontpack.c \
+	    user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c -lm -o $@
+.PHONY: desk-gates-host-test
+desk-gates-host-test: build/host/desk_gates_test
+	@printf '==> host check: '; build/host/desk_gates_test
+host-tests: desk-gates-host-test
+
 # The system's WAV reader and writer (user/lib/wav.c: the Recorder's and
 # Music's) with the sanitizers: each kind of file, each refusal, the
 # conversions, the rate halving's filter, and random damage.
@@ -1490,6 +1523,24 @@ build/host/desk_icons_test: tests/host/desk_icons_test.c user/lib/desk_icons.c \
 desk-icons-host-test: build/host/desk_icons_test
 	@printf '==> host check: '; build/host/desk_icons_test
 host-tests: desk-icons-host-test
+# The notification islands' places and moves (user/lib/islands.c, K1310)
+# and the pop-up settings in desktop_prefs.h: every position with the
+# panel at each edge, the distance, the stack, the slide, random areas.
+# K1310 step 2: also the live islands' message check (user/wm/island.c),
+# with a million random and mutated messages, and the progress line;
+# notify --live's line reader (user/include/line_feed.h).
+build/host/islands_test: tests/host/islands_test.c user/lib/islands.c user/include/islands.h \
+                         user/include/desktop_prefs.h user/include/line_feed.h user/wm/island.c user/wm/protocol.h \
+                         GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Iuser/include -Iuser -Isrc -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/islands_test.c user/lib/islands.c user/wm/island.c -o $@
+.PHONY: islands-host-test
+islands-host-test: build/host/islands_test
+	@printf '==> host check: '; build/host/islands_test
+host-tests: islands-host-test
 # The Applications launcher's settings and snug size (user/lib/
 # launcher_prefs.c, K1030-K1033): defaults, hostile values, the safe
 # minimum of Lock and Power, sizes for few and many apps, random rooms.
@@ -1551,21 +1602,45 @@ font-host-test: build/host/font_test $(FONTS)
 	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
 
+# The picture decoders' resource limits (tests/host/image_limits_test.c;
+# audit 15): the JPEG decompression bomb, every decoder within its
+# max_memory, a PNG with too little data, the JPEG DC prediction's
+# overflow, a GIF's disposal-3 frames, a thumbnail cancelled.
+IMAGE_HOST_SOURCES := $(addprefix user/gfx/,image.c inflate.c png.c jpeg.c gif.c exif.c bmp.c \
+                        surface.c blit.c)
+build/host/image_limits_test: tests/host/image_limits_test.c $(IMAGE_HOST_SOURCES) \
+                              $(wildcard user/gfx/*.h) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc -Iuser/include -Iuser \
+	    tests/host/image_limits_test.c $(IMAGE_HOST_SOURCES) -lm -o $@
+.PHONY: image-limits-host-test
+image-limits-host-test: build/host/image_limits_test
+	@printf '==> host check: '; build/host/image_limits_test > build/host/image_limits.log 2>&1 && \
+	    tail -n 1 build/host/image_limits.log || { cat build/host/image_limits.log; exit 1; }
+host-tests: image-limits-host-test
+
 # The login and lock screens' shared drawing (tests/host/login_test.c;
-# user/programs/login/backdrop.c): the first stage's golden images (the
-# same numbers `login --selftest` checks in Kovalen) and the lock screen's
-# blur. `make login-shots` also writes the first stage on the real
+# user/programs/login/backdrop.c, face.c): the first stage's and the
+# curtain's golden images (the same numbers `login --selftest` checks in
+# Kovalen), the face's layout at every screen and text size, and the lock
+# screen's blur. The Display faces come from res/fonts/display.kfp. `make
+# login-shots` also writes the first stage and the curtain on the real
 # wallpaper as PNGs (build/golden): normal and high contrast, 100 % and
-# 150 % text, each corner menu open.
+# 150 % text, 12-hour, each corner menu open, several screen sizes.
 LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
                       user/programs/login/backdrop.c user/programs/login/welcome.c \
+                      user/programs/login/rootprompt.c user/programs/login/face.c \
+                      user/lib/caldate.c src/lib/time.c src/lib/format.c \
                       user/look/glyphs.c user/kui/theme.c \
                       user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
                       user/gfx/font.c user/gfx/fontpack.c user/gfx/bmp.c user/gfx/image.c \
                       user/gfx/png.c user/gfx/inflate.c user/gfx/jpeg.c user/gfx/gif.c \
                       user/gfx/exif.c
 build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/look/glyphs.h \
-                       user/include/keyboard_layouts.h GNUmakefile
+                       user/include/keyboard_layouts.h user/include/calendar.h \
+                       user/include/system_prefs.h user/include/desktop_prefs.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
 	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -1573,10 +1648,10 @@ build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/lo
 	    $(LOGIN_HOST_SOURCES) -lm -o $@
 .PHONY: login-host-test login-shots
 login-host-test: build/host/login_test $(FONTS)
-	@printf '==> host check: '; build/host/login_test res/fonts/fonts.kfp res/wallpaper.png
+	@printf '==> host check: '; build/host/login_test res/fonts/fonts.kfp res/fonts/display.kfp res/wallpaper.png
 login-shots: build/host/login_test $(FONTS)
 	@mkdir -p build/golden
-	@build/host/login_test res/fonts/fonts.kfp res/wallpaper.png --out build/golden
+	@build/host/login_test res/fonts/fonts.kfp res/fonts/display.kfp res/wallpaper.png --out build/golden
 	@python3 tools/golden_png.py build/golden >/dev/null
 	@echo "login-shots: build/golden/login-*.png"
 host-tests: login-host-test

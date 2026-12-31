@@ -48,6 +48,7 @@
  * program started again cascades as before.
  */
 #include "desktop.h"
+#include "gates.h"
 
 struct window *stack[MAX_WINDOWS];
 int stack_count;
@@ -387,6 +388,32 @@ static void request_buffer(struct window *w)
     client_send(w->client, &m, sizeof m, handle);
 }
 
+bool windows_resize_lost(struct client *c, uint32_t id, uint32_t serial)
+{
+    struct window *w = window_find(id);
+    if (w == NULL || w->client != c || w->next_memory == NULL || w->next_serial != serial)
+        return false;
+    /* The program never got it: unmapped here, or no later resize could
+     * be sent (one would be pending for ever). */
+    memory_unmap(w->next_memory);
+    w->next_memory = NULL;
+    struct gfx_surface none = { 0 };
+    w->next = none;
+    w->resize_owed = true;
+    return true;
+}
+
+void windows_resize_owed(struct client *c)
+{
+    for (int i = 0; i < stack_count; i++) {
+        struct window *w = stack[i];
+        if (w->client == c && w->resize_owed) {
+            w->resize_owed = false;
+            request_buffer(w);          /* its size now; nothing if it has it */
+        }
+    }
+}
+
 /* A program's new pixels need repainting only if the window is on screen:
  * a minimized window that keeps animating (a clock, a game) must not keep
  * the desktop recomposing what nobody can see. Its frame is still
@@ -470,12 +497,13 @@ void window_flipped(struct window *w, uint32_t serial, uint32_t frame)
 /* ------------------------------------------------------- creating -- */
 
 /* Clean up text from a program: no control characters in a title. */
+/* A program's title, made safe to show and to hand on (the window list
+ * gives it to Task Manager and agents): controls a space or U+FFFD, the
+ * direction and invisible characters U+FFFD, bad UTF-8 repaired, never
+ * cut inside a character (gates.h, TEXT; audit 15). */
 static void copy_title(char *dst, const char *src)
 {
-    size_t i = 0;
-    for (; i + 1 < WM_TITLE_MAX && src[i] != '\0'; i++)
-        dst[i] = (uint8_t)src[i] < 0x20 ? ' ' : src[i];
-    dst[i] = '\0';
+    gates_clean_text(src, WM_TITLE_MAX, dst, WM_TITLE_MAX);
 }
 
 /* A program window's contents never get bigger than the screen allows,
@@ -2027,6 +2055,36 @@ int windows_selftest(void)
     CHECK(window_place_recall(&other, "window new", work, &f, &max) && same(f, 55, 66, 200, 100) &&
           window_place_recall(&other, "window 3", work, &f, &max),
           "the new one and the rest are there");
+
+    /* Audit 15, r4 X10: a bare window (see-through corners) never hides
+     * the window under it; a full-screen one (opaque) does. */
+    {
+        struct gfx_surface saved_frame = desktop.display.frame;
+        struct window *saved_stack[2] = { stack[0], stack[1] };
+        int saved_count = stack_count;
+        desktop.display.frame.width = 1280;
+        desktop.display.frame.height = 800;
+        struct window low = test_window("low", gfx_rect_make(200, 200, 300, 200));
+        struct window top = test_window("top", gfx_rect_make(100, 100, 600, 500));
+        low.used = top.used = true;
+        top.bare = true;
+        stack[0] = &low;
+        stack[1] = &top;
+        stack_count = 2;
+        CHECK(!window_hides(&top, low.frame) && window_visible(&low),
+              "a bare window on top doesn't hide the one under it");
+        top.bare = false;
+        top.fullscreen = true;
+        CHECK(window_hides(&top, low.frame) && !window_visible(&low),
+              "an opaque full-screen window on top hides it");
+        top.minimized = true;
+        CHECK(!window_hides(&top, low.frame) && window_visible(&low),
+              "a minimized one hides nothing");
+        stack[0] = saved_stack[0];
+        stack[1] = saved_stack[1];
+        stack_count = saved_count;
+        desktop.display.frame = saved_frame;
+    }
 
     int failures = selftest_failures();
     printf("desktop selftest windows: %s\n", failures == 0 ? "passed" : "FAILED");

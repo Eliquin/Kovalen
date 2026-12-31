@@ -499,6 +499,7 @@ static struct block_device *make_fat(void)
     if (err < 0) {
         storage_unmount(FATM);
         drop_disk(&dev);
+        vfs_rmdir(FATM);                /* (/tmp is every later test's) */
     }
     return dev;
 }
@@ -946,6 +947,102 @@ KTEST(vault_a_read_error_refuses_the_login_instead_of_skipping_the_homes)
     drop_disk(&disk);
     KCHECK(disk == NULL);
     KCHECK(!vault_scan());
+    homes_refresh();
+}
+
+/*
+ * K1186: encrypted homes whose disk is missing or can't be read must never
+ * look like none. The FAT32 system disk's note says the homes moved into a
+ * volume: with the volume not here, vault_noted_on/vault_noted_missing/
+ * vault_known say so (the rescue console refuses its empty-password root
+ * reset then), and the disk is not used for homes - also when the note
+ * can't be read, and when it is damaged but the move had finished (the
+ * old folders gone). Only a damaged note beside all the old folders (a
+ * setup cut before the volume was ready) is taken back, as before.
+ */
+#define NOTED_DISK "/disk97"
+static void noted_volume_checks(struct ktest_context *ktest_ctx, struct block_device *fat)
+{
+    const char *note = FATM "/" VAULT_FAT_NOTE;
+    /* No note: no vault, the disk is usable. */
+    KCHECK(!vault_noted_on(FATM));
+    KCHECK(vault_fat_usable(FATM));
+
+    /* A whole note naming a volume that isn't here. */
+    KCHECK_EQ(put(note, "volume 00112233445566778899aabbccddeeff\n"), 0);
+    KCHECK(vault_noted_on(FATM));
+    KCHECK(!vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), 0);
+
+    /* The same disk as a system disk (/diskN): the vault is known. */
+    KCHECK(!vault_noted_missing());     /* (only /diskN mounts count) */
+    storage_unmount(FATM);
+    KCHECK_EQ(storage_mount(fat, NOTED_DISK, NULL), 0);
+    /* K1410 review L1: only a note on a volume that may be the system
+     * disk counts - with the run's own system disk pinned, this one is
+     * just a stick carrying a note: no vault known from it. */
+    KCHECK(!vault_noted_missing());
+    KCHECK(!vault_known());
+    storage_test_identity(true);        /* (the pin aside: it may be one) */
+    KCHECK(!vault_present());
+    bool noted = vault_noted_missing(), known = vault_known();
+    storage_test_identity(false);
+    KCHECK(noted);
+    KCHECK(known);
+    storage_unmount(NOTED_DISK);
+    vfs_rmdir(NOTED_DISK);
+    KCHECK(!vault_noted_missing());
+    KCHECK(!vault_known());
+    KCHECK_EQ(storage_mount(fat, FATM, NULL), 0);
+
+    /* A note that can't be read (a folder in its place): still a note -
+     * never "no vault", never deleted. */
+    KCHECK_EQ(vfs_unlink(note), 0);
+    KCHECK_EQ(vfs_mkdir(note), 0);
+    KCHECK(vault_noted_on(FATM));
+    KCHECK(!vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), 0);
+    KCHECK_EQ(vfs_rmdir(note), 0);
+
+    /* A damaged note beside the old folders: a setup cut before its volume
+     * was ready - the note goes, the disk is used as before. */
+    KCHECK_EQ(put(note, "volu"), 0);
+    KCHECK(vault_noted_on(FATM));
+    KCHECK(vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), -ENOENT);
+
+    /* A damaged note with the old folders gone: the move had finished, its
+     * volume isn't here - not used, the note kept. */
+    KCHECK_EQ(homes_delete_tree(FATM "/Kovalen/Home"), 0);
+    KCHECK_EQ(homes_delete_tree(FATM "/Kovalen/System"), 0);
+    KCHECK_EQ(homes_delete_tree(FATM "/Kovalen/Logs"), 0);
+    KCHECK_EQ(put(note, "volu"), 0);
+    KCHECK(!vault_fat_usable(FATM));
+    KCHECK_EQ(stat_of(note), 0);
+}
+
+KTEST(vault_a_missing_or_unreadable_volume_is_never_taken_for_none)
+{
+    if (vault_present())
+        KCHECK_EQ(vault_test_forget(), 0);
+    KCHECK(!vault_scan());
+    /* The run's own system disks carry no note: a test that set up the
+     * encrypted homes from the real /disk and left its note (and wiped its
+     * homes) is caught here, not taken for this test's own disk. */
+    KCHECK(!vault_noted_missing());
+    struct block_device *fat = make_fat();
+    KCHECK(fat != NULL);
+    if (fat == NULL)
+        return;
+    /* The checks in a function of their own: a failed one returns from
+     * it, and the disk and its mount points still go (a leftover /tmp/
+     * ktvfat failed every later vault test that makes one). */
+    noted_volume_checks(ktest_ctx, fat);
+    storage_unmount(NOTED_DISK);
+    vfs_rmdir(NOTED_DISK);
+    storage_unmount(FATM);
+    drop_disk(&fat);
+    vfs_rmdir(FATM);
     homes_refresh();
 }
 
@@ -1422,15 +1519,9 @@ KTEST(homes_calls_are_roots_never_an_agents_and_refuse_bad_requests)
     drop_disk(&disk);
 }
 
-KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
+static void homes_calls_set_up(struct ktest_context *ktest_ctx)
 {
-    accounts_test_mode(true);
-    KCHECK(!vault_scan());
     struct cred root = CRED_ROOT;
-    struct block_device *disk = new_disk("ktvhs", 2 * VAULT_SECTORS);
-    KCHECK(disk != NULL);
-    if (disk == NULL)
-        return;
     KCHECK_EQ(one_partition("ktvhs", 18), 0);
 
     /* A wrong password: refused at once, nothing started. */
@@ -1441,10 +1532,6 @@ KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
     /* The setup runs in the background; its status hands the key once. */
     r = homes_req("ktvhsp1", ROOT_PW);
     int err = keepfiles_setup_partition(&r, &root);
-    if (err != 0) {                     /* cleaned up first: KCHECK returns */
-        block_remove_partitions(disk);
-        drop_disk(&disk);
-    }
     KCHECK_EQ(err, 0);
     struct disk_keep_status job;
     memset(&job, 0, sizeof job);
@@ -1463,8 +1550,6 @@ KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
     secure_zero(&job, sizeof job);
     if (!vault_is_open()) {
         secure_zero(first_key, sizeof first_key);
-        block_remove_partitions(disk);
-        drop_disk(&disk);
         return;
     }
     r = homes_req("ktvhsp1", ROOT_PW);
@@ -1530,10 +1615,46 @@ KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
 
     session_again();
     KCHECK_EQ(restart(), 0);
-    block_remove_partitions(disk);
-    drop_disk(&disk);
+}
+
+/*
+ * keepfiles_setup_partition is the real setup (vault_setup): it takes the
+ * homes from where they are now. On the test run's FAT32 system disk that
+ * is /disk, and a finished setup writes /disk's Kovalen/ENCRYPTED note and
+ * wipes its Kovalen/Home and System - every later test then ran with the
+ * system disk's homes gone and its note naming a volume no longer here
+ * (found by the K1186 test). So /home goes into memory first, and comes
+ * back onto /disk at the end; the disk must be as it was.
+ */
+KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
+{
+    accounts_test_mode(true);
     KCHECK(!vault_scan());
-    homes_refresh();
+    KCHECK(!vault_noted_missing());
+    char where[FILE_PATH_MAX], before[FILE_PATH_MAX];
+    bool was_on_disk = homes_where(before, sizeof before);
+    if (was_on_disk)
+        KCHECK_EQ(homes_to_memory(), 0);
+    KCHECK(!homes_where(where, sizeof where));
+    struct block_device *disk = new_disk("ktvhs", 2 * VAULT_SECTORS);
+    KCHECK(disk != NULL);
+    if (disk != NULL)
+        homes_calls_set_up(ktest_ctx);     /* (a failed check returns here) */
+    /* Back as it was, whatever the checks said. */
+    if (vault_present())
+        vault_test_forget();
+    if (disk != NULL) {
+        block_remove_partitions(disk);
+        drop_disk(&disk);
+    }
+    homes_test_choose();
+    KCHECK(!vault_scan());
+    KCHECK(!vault_noted_missing());         /* no note left on the system disk */
+    if (was_on_disk) {
+        KCHECK(homes_where(where, sizeof where));
+        KCHECK_STR_EQ(where, before);
+        KCHECK_EQ(stat_of(HOME_PATH "/root"), 0);   /* its homes not wiped */
+    }
 }
 
 /* Audit 13: setting up the encrypted homes takes a disk over; who did it,

@@ -102,8 +102,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         hda_codec_set_volume(NULL, codec, 0, false);
         hda_codec_set_volume(NULL, codec, 57, false);
         hda_codec_set_volume(NULL, codec, 100, true);
-        hda_codec_check_jacks(NULL, codec);
-        hda_codec_check_jacks(NULL, codec);
+        /* The jack's two halves (K1193: sensed without the mixer's lock,
+         * applied under it), twice: the first time and a repeat. */
+        for (int round = 0; round < 2; round++) {
+            bool headphones = false;
+            if (hda_codec_sense_jacks(NULL, codec, &headphones))
+                hda_codec_apply_jacks(NULL, codec, headphones);
+        }
         if (codec->path_count > 0) {
             unsigned gain;
             bool muted;

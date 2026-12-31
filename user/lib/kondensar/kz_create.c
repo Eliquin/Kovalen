@@ -35,6 +35,7 @@ struct item {
     bool     folder;
     uint64_t size;
     int64_t  mtime;
+    uint32_t mode;                  /* permission bits, as found (tar keeps them) */
     uint32_t crc;                   /* zip: computed while writing           */
 };
 
@@ -48,6 +49,8 @@ struct creator {
     char temp_abs[KZ_PATH_MAX];     /* "ARCHIVE.kz-part": files starting so  */
                                     /* are never taken in                    */
     bool skipped;
+    uint32_t shared;                /* the group/other read bits every source
+                                     * allows (0044 at most; K1250)          */
 };
 
 /* ------------------------------------------------------------------ paths -- */
@@ -98,8 +101,60 @@ static bool absolute(const char *path, char *out, size_t size)
 
 /* ----------------------------------------------------------------- gather -- */
 
+/*
+ * NEW ARCHIVES ARE PRIVATE FIRST (K1250; audit 14 r2-lib L5). The archive
+ * is created 0600 (kzp_create) and widened, just before it takes its name,
+ * only to what every source allows: group or others may read it only if
+ * they may read every file and folder in it, and get to each one (x on
+ * every folder on the way, from "/"). The owner alone writes it, as
+ * before; the old 0644 is the most it gets. Compressing 0600 files into a
+ * shared folder once published them.
+ */
+#define SHARE_MAX 0044u
+
+/* The read bits for group and others `mode` gives: for a folder only
+ * with x as well (r alone lists it, its files stay out of reach). */
+static uint32_t class_read(uint32_t mode, bool folder)
+{
+    uint32_t bits = mode & SHARE_MAX;
+    if (folder)
+        bits &= (mode & 0011u) << 2;
+    return bits;
+}
+
+/* What the way to `path` (absolute) allows: x for each class on every
+ * folder above it; and `path` itself, with class_read. A part that can't
+ * be looked at allows nothing (the archive stays private). */
+static uint32_t way_allows(const char *path)
+{
+    char prefix[KZ_PATH_MAX];
+    uint32_t bits = SHARE_MAX;
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof prefix)
+        return 0;
+    for (size_t i = 1; i <= n && bits != 0; i++) {
+        if (i < n && path[i] != '/')
+            continue;
+        memcpy(prefix, path, i);
+        prefix[i] = '\0';
+        struct kzp_stat st;
+        if (kzp_lstat(prefix, &st) < 0)
+            return 0;
+        if (st.type == KZP_LINK)
+            return 0;                   /* (its target's rights aren't known here) */
+        if (i == n)
+            bits &= class_read(st.mode, st.type == KZP_FOLDER);
+        else if (st.type == KZP_FOLDER)
+            bits &= (st.mode & 0011u) << 2;
+    }
+    struct kzp_stat root;
+    if (bits != 0 && (kzp_lstat("/", &root) < 0 || root.type != KZP_FOLDER))
+        return 0;
+    return bits & ((root.mode & 0011u) << 2);
+}
+
 static int add_item(struct creator *c, const char *path, const char *name, bool folder,
-                    uint64_t size, int64_t mtime)
+                    uint64_t size, int64_t mtime, uint32_t mode)
 {
     if (c->count == c->capacity) {
         size_t capacity = c->capacity ? c->capacity * 2 : 64;
@@ -121,6 +176,8 @@ static int add_item(struct creator *c, const char *path, const char *name, bool 
     it->folder = folder;
     it->size = size;
     it->mtime = mtime;
+    it->mode = mode & 07777;
+    c->shared &= class_read(mode, folder);
     c->count++;
     if (!folder)
         c->total_bytes += size;
@@ -224,13 +281,13 @@ static int gather(struct creator *c, const char *path, const char *name, int dep
         return KZ_OK;
     }
     if (st.type == KZP_FILE)
-        return name[0] != '\0' ? add_item(c, path, name, false, st.size, st.modified)
+        return name[0] != '\0' ? add_item(c, path, name, false, st.size, st.modified, st.mode)
                                : kz_fail(c->r, KZ_ERR_ARGUMENT, 0, "%s: no name", path);
     if (depth >= DEPTH_MAX)
         return kz_fail(c->r, KZ_ERR_LIMIT, 0, "%s: folders nested more than %d deep", path,
                        DEPTH_MAX);
     if (name[0] != '\0') {
-        int s = add_item(c, path, name, true, 0, st.modified);
+        int s = add_item(c, path, name, true, 0, st.modified, st.mode);
         if (s != KZ_OK)
             return s;
     }
@@ -292,11 +349,14 @@ static void source_name(const char *source, char *out, size_t size)
 static int gather_all(struct creator *c, const char *const *sources, size_t count)
 {
     for (size_t i = 0; i < count; i++) {
-        char name[KZ_COMPONENT_MAX + 1];
+        char name[KZ_COMPONENT_MAX + 1], abs[KZ_PATH_MAX];
         source_name(sources[i], name, sizeof name);
         int st = gather(c, sources[i], name, 0);
         if (st != KZ_OK)
             return st;
+        /* The way to it, and the source itself (a source named "" adds
+         * no item of its own). */
+        c->shared &= absolute(sources[i], abs, sizeof abs) ? way_allows(abs) : 0;
     }
     /* Two sources of the same name would make two entries of that name. */
     struct item **sorted;
@@ -336,7 +396,9 @@ static int file_stream_open(struct file_stream *f, const struct item *it, struct
     memset(f, 0, sizeof *f);
     f->source.handle = -1;
     f->source.name = it->path;
-    int err = kzp_open_read(it->path, &f->source.handle, &f->source.size);
+    /* Never through a link (audit 14 L6): gather saw a file here; one
+     * swapped for a link since would bring in whatever it points at. */
+    int err = kzp_open_read_nofollow(it->path, &f->source.handle, &f->source.size);
     if (err < 0)
         return kz_fail(r, kzp_is_not_found(err) ? KZ_ERR_NOT_FOUND : KZ_ERR_IO, err,
                        "%s: can't read it: %s", it->path, kz_os_error_name(err));
@@ -451,7 +513,8 @@ static int write_tar_items(struct creator *c, struct kz_sink *out)
                      i, c->count))
             return kz_fail(c->r, KZ_ERR_CANCELLED, 0, "cancelled");
         if (it->folder) {
-            int st = kz_tar_write_header(out, it->name, true, 0, it->mtime, c->r);
+            struct kz_tar_out h = { it->name, '5', 0, it->mtime, it->mode, NULL };
+            int st = kz_tar_write_entry(out, &h, c->r);
             if (st != KZ_OK)
                 return st;
             if (c->r != NULL)
@@ -463,7 +526,8 @@ static int write_tar_items(struct creator *c, struct kz_sink *out)
         if (st != KZ_OK)
             return st;
         it->size = f.source.size;
-        st = kz_tar_write_header(out, it->name, false, it->size, it->mtime, c->r);
+        struct kz_tar_out h = { it->name, '0', it->size, it->mtime, it->mode, NULL };
+        st = kz_tar_write_entry(out, &h, c->r);
         uint64_t bytes = 0;
         if (st == KZ_OK)
             st = pump(c, &f.raw.base, out, &bytes, it->path);
@@ -538,7 +602,7 @@ static int verify(struct creator *c, const char *temp, enum kz_format format, si
                            "the new archive doesn't read back right (at \"%s\")", it->name);
         }
     }
-    struct kz_limits none = { 0, 0, 0, 0 };
+    struct kz_limits none = { 0 };
     struct kz_callbacks cb = { verify_progress, NULL, NULL, &v };
     st = kz_test(a, NULL, 0, &none, &cb, &vr);
     kz_close(a);
@@ -628,7 +692,15 @@ static int finish(struct creator *c, const char *path, const char *temp, enum kz
      * power cut then leaves the name over a short or empty archive. A
      * sync that fails is an error: the caller deletes the temporary file
      * and the old archive stays as it was. */
-    int err = kzp_sync(temp);
+    /* Private until now (K1250): widened to what every source allows. A
+     * chmod that fails leaves it private - said, not an error. */
+    uint32_t mode = 0600u | (c->shared & SHARE_MAX);
+    int err = mode == 0600u ? 0 : kzp_chmod(temp, mode);
+    if (err < 0)
+        kz_report(&c->o->callbacks, KZ_WARNING, path, kz_status_from_os(err),
+                  "kept private (its owner's alone): its permissions can't be set (%s)",
+                  kz_os_error_name(err));
+    err = kzp_sync(temp);
     if (err < 0)
         return kz_fail(r, kz_status_from_os(err), err,
                        "%s: the new archive didn't reach the disk: %s; the old one is kept",
@@ -664,6 +736,7 @@ static int finish(struct creator *c, const char *path, const char *temp, enum kz
 static int prepare(struct creator *c, const char *path, struct kz_result *r)
 {
     char temp[KZ_PATH_MAX];
+    c->shared = SHARE_MAX;              /* narrowed by every source (K1250) */
     if (!absolute(path, c->out_abs, sizeof c->out_abs) ||
         (size_t)snprintf(temp, sizeof temp, "%s.kz-part-18446744073709551615-99",
                          c->out_abs) >= sizeof temp ||
@@ -703,6 +776,9 @@ int kz_create(const char *path, const char *const *sources, size_t count,
     c.o = options;
     c.r = r;
     int st = prepare(&c, path, r);
+    /* Replacing an archive: never wider than the one replaced (K1250). */
+    if (st == KZ_OK && options->replace && kzp_lstat(path, &st_info) == 0)
+        c.shared &= st_info.mode & SHARE_MAX;
     if (st == KZ_OK)
         st = gather_all(&c, sources, count);
     if (st == KZ_OK && format == KZ_FORMAT_GZIP && (c.count != 1 || c.items[0].folder))
@@ -745,19 +821,35 @@ struct copy_walk {
     struct kz_zip_writer *zip;
 };
 
-/* kz_add, tar: an old entry read and written again. */
+/* kz_add, tar: an old entry read and written again - files and folders
+ * with their permission bits, links as links (audit 14 M5: links were
+ * dropped without a word and every mode reset). Devices, FIFOs and
+ * sparse files are not selected (kz_add reports each one). */
 static int copy_tar_entry(struct kz_archive *a, size_t i, struct kz_stream *data, void *context,
                           struct kz_result *r)
 {
     struct copy_walk *w = context;
     const struct kz_entry *e = &a->entries[i].pub;
-    if (e->type == KZ_ENTRY_FOLDER)
-        return kz_tar_write_header(w->out, e->name, true, 0, e->modified, r);
+    if (e->type == KZ_ENTRY_FOLDER) {
+        struct kz_tar_out h = { e->name, '5', 0, e->modified, e->mode, NULL };
+        return kz_tar_write_entry(w->out, &h, r);
+    }
+    if (e->type == KZ_ENTRY_SYMLINK || e->type == KZ_ENTRY_HARDLINK) {
+        if (e->link_target == NULL) {
+            skip_note(w->c, e->name, KZ_ERR_LINK, "a link of the old archive without a target: "
+                      "dropped");
+            return KZ_OK;
+        }
+        struct kz_tar_out h = { e->name, e->type == KZ_ENTRY_SYMLINK ? '2' : '1', 0, e->modified,
+                                e->mode, e->link_target };
+        return kz_tar_write_entry(w->out, &h, r);
+    }
     if (data == NULL) {
-        skip_note(w->c, e->name, KZ_ERR_LINK, "a link or special file of the old archive: dropped");
+        skip_note(w->c, e->name, KZ_ERR_UNSUPPORTED, "a special file of the old archive: dropped");
         return KZ_OK;
     }
-    int st = kz_tar_write_header(w->out, e->name, false, e->size, e->modified, r);
+    struct kz_tar_out h = { e->name, '0', e->size, e->modified, e->mode, NULL };
+    int st = kz_tar_write_entry(w->out, &h, r);
     uint64_t bytes = 0;
     if (st == KZ_OK)
         st = pump(w->c, data, w->out, &bytes, e->name);
@@ -815,7 +907,7 @@ static int write_archive(struct creator *c, int handle, const char *temp, enum k
             struct counter k = { { counter_write }, sink, 0 };
             if (from != NULL) {
                 struct copy_walk cw = { c, &k.base, NULL };
-                struct kz_limits none = { 0, 0, 0, 0 };
+                struct kz_limits none = { 0 };
                 st = kz_walk(from, keep, &none, NULL, copy_tar_entry, &cw, r);
             }
             if (st == KZ_OK)
@@ -865,6 +957,11 @@ int kz_add(const char *path, const char *const *sources, size_t count,
     c.o = options;
     c.r = r;
     st = prepare(&c, path, r);
+    /* The old entries keep no wider readers than the old archive had: the
+     * new one is never wider than it (K1250). */
+    struct kzp_stat old_info;
+    if (st == KZ_OK)
+        c.shared &= kzp_lstat(path, &old_info) == 0 ? old_info.mode & SHARE_MAX : 0;
     if (st == KZ_OK)
         st = gather_all(&c, sources, count);
     struct item **sorted = NULL;
@@ -882,9 +979,15 @@ int kz_add(const char *path, const char *const *sources, size_t count,
             kz_report(&options->callbacks, KZ_NOTE, e->name, KZ_ERR_EXISTS,
                       "replaced by the new file");
         }
-        if (keep[i] && a->format != KZ_FORMAT_ZIP && e->type != KZ_ENTRY_FILE &&
-            e->type != KZ_ENTRY_FOLDER)
-            keep[i] = false;                /* links etc.: dropped, said in the copy */
+        /* A tar's devices, FIFOs and sparse files can't be written again
+         * (Kondensar writes files, folders and links): each one dropped is
+         * said, and the add ends KZ_SKIPPED (audit 14 M5: they vanished
+         * without a word). A zip's entries are copied as they are. */
+        if (keep[i] && a->format != KZ_FORMAT_ZIP && e->type == KZ_ENTRY_OTHER) {
+            keep[i] = false;
+            skip_note(&c, e->name, KZ_ERR_UNSUPPORTED,
+                      "a device, FIFO or sparse file of the old archive: dropped");
+        }
         if (keep[i])
             kept++;
     }

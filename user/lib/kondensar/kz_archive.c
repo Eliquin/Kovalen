@@ -40,6 +40,19 @@ int kz_archive_add_entry(struct kz_archive *a, struct kz_entry_x **out, struct k
     return KZ_OK;
 }
 
+int kz_archive_count_names(struct kz_archive *a, const char *name, const char *link,
+                           struct kz_result *r)
+{
+    uint64_t n = strlen(name) + 1 + (link != NULL ? strlen(link) + 1 : 0);
+    uint64_t cap = a->options.limits.max_name_bytes;
+    if (cap != 0 && (a->name_bytes > cap || n > cap - a->name_bytes))
+        return kz_fail(r, KZ_ERR_LIMIT, 0,
+                       "%s: the entries' names take more than %lu MiB in all (an archive made "
+                       "to fill memory?)", a->name, (unsigned long)(cap >> 20));
+    a->name_bytes += n;
+    return KZ_OK;
+}
+
 void kz_close(kz_archive *a)
 {
     if (a == NULL)
@@ -177,8 +190,11 @@ static int open_tar_entry(void *context, struct kz_entry_x *x, struct kz_stream 
     if (lim->max_entries != 0 && a->count >= lim->max_entries)
         return kz_fail(r, KZ_ERR_LIMIT, 0, "%s: more than %lu entries (a zip bomb?)", a->name,
                        (unsigned long)lim->max_entries);
+    int st = kz_archive_count_names(a, x->pub.name, x->pub.link_target, r);
+    if (st != KZ_OK)
+        return st;
     struct kz_entry_x *copy;
-    int st = kz_archive_add_entry(a, &copy, r);
+    st = kz_archive_add_entry(a, &copy, r);
     if (st != KZ_OK)
         return st;
     *copy = *x;

@@ -6,9 +6,9 @@
  */
 #include "kz_internal.h"
 
-int kzp_open_read(const char *path, int *handle, uint64_t *size)
+static int open_read(const char *path, uint32_t flags, int *handle, uint64_t *size)
 {
-    int h = file_open(path, FILE_READ);
+    int h = file_open(path, FILE_READ | flags);
     if (h < 0)
         return h;
     struct file_info info;
@@ -26,6 +26,16 @@ int kzp_open_read(const char *path, int *handle, uint64_t *size)
     return 0;
 }
 
+int kzp_open_read(const char *path, int *handle, uint64_t *size)
+{
+    return open_read(path, 0, handle, size);
+}
+
+int kzp_open_read_nofollow(const char *path, int *handle, uint64_t *size)
+{
+    return open_read(path, FILE_NOFOLLOW, handle, size);
+}
+
 long kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size)
 {
     int64_t at = file_seek(handle, (int64_t)offset, SEEK_SET);
@@ -36,7 +46,10 @@ long kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size)
 
 int kzp_create(const char *path, int *handle)
 {
-    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW);
+    /* Private from the first moment (K1250): kz_create widens it to what
+     * its sources allow; extraction to its own mode. */
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW |
+                            FILE_PRIVATE);
     if (h < 0)
         return h;
     *handle = h;

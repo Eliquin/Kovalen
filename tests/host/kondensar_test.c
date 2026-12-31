@@ -321,6 +321,131 @@ static void links_and_devices_are_skipped(void)
     CHECK(!exists(path_of(work, "symzip/link")), "no symlink from a zip");
 }
 
+/* A sink into a fixed buffer (the tar writer's own tests). */
+struct mem_sink {
+    struct kz_sink base;
+    unsigned char  data[16384];
+    size_t         used;
+};
+
+static int mem_write(struct kz_sink *s, const void *data, size_t size, struct kz_result *r)
+{
+    struct mem_sink *m = (struct mem_sink *)s;
+    if (size > sizeof m->data - m->used)
+        return kz_fail(r, KZ_ERR_IO, 0, "the test's buffer is full");
+    memcpy(m->data + m->used, data, size);
+    m->used += size;
+    return KZ_OK;
+}
+
+/* audit 14 M5: kz_add writes a tar's links again as links, keeps every
+ * entry's permission bits, and reports what it can't write again (the
+ * FIFO) instead of dropping it without a word. */
+static void add_keeps_links_and_modes(void)
+{
+    struct kz_result r;
+    size_t size;
+    unsigned char *old = slurp(archive("addmodes.tar"), &size);
+    CHECK(old != NULL, "addmodes.tar read");
+    if (old == NULL)
+        return;
+    char *dir = fresh("addmodes");
+    char *made = path_of(dir, "add.tar");
+    FILE *f = fopen(made, "wb");
+    CHECK(f != NULL && fwrite(old, 1, size, f) == size, "copy written");
+    if (f != NULL)
+        fclose(f);
+    free(old);
+    char *extra = path_of(dir, "new.sh");
+    f = fopen(extra, "w");
+    fputs("#!/bin/sh\n", f);
+    fclose(f);
+    chmod(extra, 0750);
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    const char *more[] = { extra };
+    CHECK_STATUS(kz_add(made, more, 1, &co, &r), KZ_SKIPPED, r);
+    CHECK(r.skipped == 1, "the FIFO reported: %lu skipped", (unsigned long)r.skipped);
+    kz_archive *a;
+    CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
+    if (r.status != KZ_OK)
+        return;
+    long at = kz_find(a, "link");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->type == KZ_ENTRY_SYMLINK &&
+          strcmp(kz_entry_at(a, (size_t)at)->link_target, "real.txt") == 0, "the symlink kept");
+    at = kz_find(a, "hard.txt");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->type == KZ_ENTRY_HARDLINK &&
+          strcmp(kz_entry_at(a, (size_t)at)->link_target, "real.txt") == 0, "the hard link kept");
+    at = kz_find(a, "run.sh");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->mode == 0755, "run.sh keeps 0755: %o",
+          at >= 0 ? kz_entry_at(a, (size_t)at)->mode : 0);
+    at = kz_find(a, "new.sh");
+    CHECK(at >= 0 && kz_entry_at(a, (size_t)at)->mode == 0750, "new.sh keeps 0750: %o",
+          at >= 0 ? kz_entry_at(a, (size_t)at)->mode : 0);
+    CHECK(kz_find(a, "fifo") < 0 && kz_find(a, "real.txt") >= 0, "the FIFO left out, said");
+    kz_close(a);
+    /* A link's target longer than a ustar header holds goes in pax, and
+     * reads back whole. */
+    char long_target[300];
+    memset(long_target, 't', sizeof long_target - 1);
+    long_target[sizeof long_target - 1] = '\0';
+    struct mem_sink sink = { { mem_write }, { 0 }, 0 };
+    struct kz_tar_out h = { "far-link", '2', 0, 0, 0, long_target };
+    CHECK_STATUS(kz_tar_write_entry(&sink.base, &h, &r), KZ_OK, r);
+    CHECK_STATUS(kz_tar_write_end(&sink.base, sink.used, &r), KZ_OK, r);
+    CHECK_STATUS(kz_open_memory(sink.data, sink.used, "far.tar", NULL, &a, &r), KZ_OK, r);
+    if (r.status == KZ_OK) {
+        CHECK(kz_entry_count(a) == 1 && kz_entry_at(a, 0)->type == KZ_ENTRY_SYMLINK &&
+              strcmp(kz_entry_at(a, 0)->link_target, long_target) == 0 &&
+              kz_entry_at(a, 0)->mode == 0777, "a long link target kept whole");
+        kz_close(a);
+    }
+}
+
+/* audit 14 M4: the names an open archive's list keeps are capped (a
+ * small tar.gz of long names would otherwise take gigabytes). */
+static void the_names_in_the_list_are_capped(void)
+{
+    static const char *const list[] = { "longnames.tar", "longnames.tar.gz" };
+    for (size_t i = 0; i < 2; i++) {
+        struct kz_result r;
+        kz_archive *a;
+        struct kz_open_options oo;
+        kz_open_options_default(&oo);
+        CHECK(oo.limits.max_name_bytes == KZ_DEFAULT_MAX_NAME_BYTES, "a default cap");
+        CHECK_STATUS(kz_open(archive(list[i]), &oo, &a, &r), KZ_OK, r);
+        if (r.status == KZ_OK) {
+            CHECK(kz_entry_count(a) == 40, "%s: 40 entries", list[i]);
+            kz_close(a);
+        }
+        oo.limits.max_name_bytes = 1u << 20;
+        CHECK_STATUS(kz_open(archive(list[i]), &oo, &a, &r), KZ_ERR_LIMIT, r);
+        if (r.status == KZ_OK)
+            kz_close(a);
+        CHECK(strstr(r.message, "names") != NULL, "%s: the message says why: %s", list[i],
+              r.message);
+    }
+}
+
+/* audit 14 L6: the files kz_create gathered are opened without following
+ * a link, so one swapped in after the listing can't bring in its target. */
+static void gathered_files_are_not_read_through_links(void)
+{
+    char *dir = fresh("nofollow");
+    char *target = path_of(dir, "secret.txt");
+    FILE *f = fopen(target, "w");
+    fputs("secret\n", f);
+    fclose(f);
+    char *link = path_of(dir, "swapped");
+    CHECK(symlink("secret.txt", link) == 0, "a link made");
+    int handle;
+    uint64_t size;
+    CHECK(kzp_open_read_nofollow(link, &handle, &size) == -ELOOP, "a link is refused");
+    CHECK(kzp_open_read_nofollow(dir, &handle, &size) < 0, "a folder is refused");
+    CHECK(kzp_open_read_nofollow(target, &handle, &size) == 0 && size == 7, "a file opens");
+    kzp_close(handle);
+}
+
 static void unsafe_names_are_refused(void)
 {
     static const char *const list[] = {
@@ -728,7 +853,7 @@ static void zip64_when_needed(bool big)
         CHECK_STATUS(kz_create(made, one, 1, &co, &r), KZ_OK, r);
         CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
         CHECK(kz_entry_at(a, 0)->size == (4097ull << 20), "%s: the size", names[i]);
-        struct kz_limits none = { 0, 0, 0, 0 };
+        struct kz_limits none = { 0 };
         CHECK_STATUS(kz_test(a, NULL, 0, &none, NULL, &r), KZ_OK, r);
         kz_close(a);
     }
@@ -967,6 +1092,115 @@ static int remove_one(const char *path, const struct stat *st, int flag, struct 
     return remove(path);
 }
 
+/* K1250: what group and others may read along the way to `dir` (x on
+ * every folder from "/" to it, itself too), as kz_create works it out. */
+static unsigned way_bits(const char *dir)
+{
+    char real[4096];
+    if (realpath(dir, real) == NULL)
+        return 0;
+    unsigned bits = 0044;
+    size_t n = strlen(real);
+    for (size_t i = 1; i <= n; i++) {
+        if (i < n && real[i] != '/')
+            continue;
+        char prefix[4096];
+        memcpy(prefix, real, i);
+        prefix[i] = '\0';
+        struct stat st;
+        if (lstat(prefix, &st) < 0)
+            return 0;
+        bits &= (st.st_mode & 0011u) << 2;
+    }
+    struct stat root;
+    if (lstat("/", &root) < 0)
+        return 0;
+    return bits & ((root.st_mode & 0011u) << 2);
+}
+
+static unsigned mode_of(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 ? st.st_mode & 07777 : 07777;
+}
+
+/* K1250: new archives are private first, widened only to what every
+ * source allows (audit 14 r2-lib L5: they were 0644 whatever went in). */
+static void new_archives_are_only_as_shared_as_their_sources(void)
+{
+    struct kz_result r;
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    char *dir = fresh("modes");
+    unsigned way = way_bits(dir);
+    char *open_a = strdup(path_of(dir, "open-a.txt"));
+    char *open_b = strdup(path_of(dir, "open-b.txt"));
+    char *group = strdup(path_of(dir, "group.txt"));
+    char *secret = strdup(path_of(dir, "secret.txt"));
+    char *closed = strdup(path_of(dir, "closed"));
+    char *inside = strdup(path_of(closed, "inside.txt"));
+    write_text(open_a, "a\n");
+    write_text(open_b, "b\n");
+    write_text(group, "g\n");
+    write_text(secret, "s\n");
+    chmod(open_a, 0644);
+    chmod(open_b, 0664);
+    chmod(group, 0640);
+    chmod(secret, 0600);
+    CHECK(mkdir(closed, 0755) == 0, "closed made");
+    write_text(inside, "i\n");
+    chmod(inside, 0644);
+    chmod(closed, 0700);                /* an open file in a private folder */
+
+    /* Readable by all: as readable as the way to it allows. */
+    const char *opened[] = { open_a, open_b };
+    char *made = path_of(dir, "open.zip");
+    CHECK_STATUS(kz_create(made, opened, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == (0600u | way), "open sources: %o, not %o", mode_of(made),
+          0600u | way);
+    /* One for the group only: the archive too. */
+    const char *grouped[] = { open_a, group };
+    made = path_of(dir, "group.tar");
+    CHECK_STATUS(kz_create(made, grouped, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == (0600u | (way & 0040u)), "a group file: %o", mode_of(made));
+    /* One private file: private. */
+    const char *mixed[] = { open_a, secret };
+    made = path_of(dir, "secret.tar.gz");
+    CHECK_STATUS(kz_create(made, mixed, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "a private file: %o", mode_of(made));
+    /* A private folder (its files open): private - also given as the file
+     * inside it (the way to it is closed). */
+    const char *folder[] = { closed };
+    made = path_of(dir, "closed.zip");
+    CHECK_STATUS(kz_create(made, folder, 1, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "a private folder: %o", mode_of(made));
+    const char *within[] = { inside };
+    made = path_of(dir, "within.gz");
+    CHECK_STATUS(kz_create(made, within, 1, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "a file in a private folder: %o", mode_of(made));
+    /* Replacing a private archive with open sources: never wider than the
+     * one replaced; adding to it neither. */
+    made = path_of(dir, "secret.tar.gz");
+    co.replace = true;
+    CHECK_STATUS(kz_create(made, opened, 2, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "replaced: %o", mode_of(made));
+    co.replace = false;
+    made = path_of(dir, "kept.tar");
+    const char *one[] = { open_a };
+    CHECK_STATUS(kz_create(made, one, 1, &co, &r), KZ_OK, r);
+    chmod(made, 0600);
+    const char *another[] = { open_b };
+    CHECK_STATUS(kz_add(made, another, 1, &co, &r), KZ_OK, r);
+    CHECK(mode_of(made) == 0600u, "added to: %o", mode_of(made));
+    chmod(closed, 0755);                /* (WORK is cleared at the next run) */
+    free(open_a);
+    free(open_b);
+    free(group);
+    free(secret);
+    free(closed);
+    free(inside);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
@@ -985,6 +1219,9 @@ int main(int argc, char **argv)
 
     host_made_archives_read_and_extract();
     links_and_devices_are_skipped();
+    add_keeps_links_and_modes();
+    the_names_in_the_list_are_capped();
+    gathered_files_are_not_read_through_links();
     unsafe_names_are_refused();
     links_in_the_target_are_never_followed();
     encrypted_entries_are_refused();
@@ -1000,6 +1237,7 @@ int main(int argc, char **argv)
     sizes_format_without_overflow();
     many_names();
     a_failed_sync_is_an_error();
+    new_archives_are_only_as_shared_as_their_sources();
 
     printf("kondensar host test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

@@ -18,6 +18,7 @@
 #include "sched/thread.h"
 #include "proc/programs.h"
 #include "net/wifi/ieee80211.h"
+#include "net/wifi/wifi_log.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
@@ -1196,22 +1197,326 @@ KTEST(iwl_interrupt_mask_armed_only_when_proven_and_running)
         kfree(regs);
         return;
     }
-    iwl_irq_rearm(d);                                   /* no MSI: polled */
+    iwl_irq_rearm(d, true, 0);                                /* no MSI: polled */
     KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
     d->irq = true;
-    iwl_irq_rearm(d);                                   /* not proven yet */
+    iwl_irq_rearm(d, true, 0);                                /* not proven yet */
     KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
     d->irq_proven = true;
     d->dead = true;
-    iwl_irq_rearm(d);                                   /* a firmware error */
+    iwl_irq_rearm(d, true, 0);                                /* a firmware error */
     KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
     d->dead = false;
-    iwl_irq_rearm(d);
+    iwl_irq_rearm(d, true, 0);
     KCHECK_EQ(le32_get(regs + CSR_INT_MASK), (uint32_t)IWL_INT_WANTED);
     /* The poll's first step reads CSR_INT; errors are left for the log. */
     le32_put(regs + CSR_INT, CSR_INT_FH_RX | CSR_INT_SW_ERR);
     KCHECK_EQ(iwl_irq_ack(d), CSR_INT_FH_RX | CSR_INT_SW_ERR);
     KCHECK_EQ(le32_get(regs + CSR_INT), CSR_INT_FH_RX);    /* what was acknowledged */
+    kfree(d);
+    kfree(regs);
+}
+
+/*
+ * K1330: the high-priority RX cause (CSR_FH_INT_STATUS bit 30) is
+ * acknowledged with the RX channels and TX - left set, it raised
+ * CSR_INT_FH_RX again at once (the Legion's interrupt storm). The DMA
+ * error bit stays for the firmware restart. The fake registers are plain
+ * memory: after the ack they hold what was written, the bits cleared.
+ */
+KTEST(iwl_interrupt_ack_clears_the_high_priority_rx_cause)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = regs != NULL ? fault_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    le32_put(regs + CSR_INT, CSR_INT_FH_RX);
+    /* With the DMA error beside it, so a missing write shows too. */
+    le32_put(regs + CSR_FH_INT_STATUS, CSR_FH_INT_ERR | CSR_FH_INT_HI_PRIOR);
+    KCHECK_EQ(iwl_irq_ack(d), CSR_INT_FH_RX);
+    KCHECK_EQ(le32_get(regs + CSR_FH_INT_STATUS), CSR_FH_INT_HI_PRIOR);
+    /* Every RX and TX cause at once; the error and unknown bits stay out. */
+    le32_put(regs + CSR_FH_INT_STATUS, CSR_FH_INT_ERR | CSR_FH_INT_HI_PRIOR | 0x00030003u |
+             0x00000100u);
+    (void)iwl_irq_ack(d);
+    KCHECK_EQ(le32_get(regs + CSR_FH_INT_STATUS), CSR_FH_INT_HI_PRIOR | 0x00030003u);
+    KCHECK_EQ(CSR_FH_INT_RX_MASK, CSR_FH_INT_HI_PRIOR | 0x00030000u);
+    kfree(d);
+    kfree(regs);
+}
+
+/*
+ * K1330: a cause that never clears (here CSR_INT_FH_RX, re-set after
+ * every ack) trips the storm guard: after IWL_STORM_EMPTY_ROUNDS counted
+ * empty rounds in a second the mask stays off, hw.interrupts goes false
+ * (the wifi thread polls), the warning carries the raw registers (the
+ * mask as the handler left it: 0), rounds go on polled without arming
+ * the mask, and interrupts are tried again after the back-off, which
+ * doubles at the next trip. Rounds with work, the slow safety polls with
+ * no cause, and the empty round after each working one never count.
+ */
+
+/* One round of a storm: the poll's ack, the cause raised again at once,
+ * its message (the handler clears the mask and counts, as
+ * iwl_interrupt), then the re-arm. */
+static void storm_round(struct iwl *d, uint8_t *regs, bool worked, uint64_t now)
+{
+    (void)iwl_irq_ack(d);
+    le32_put(regs + CSR_INT, CSR_INT_FH_RX);
+    le32_put(regs + CSR_FH_INT_STATUS, CSR_FH_INT_HI_PRIOR);
+    le32_put(regs + CSR_INT_MASK, 0);
+    d->irq_count++;
+    iwl_irq_rearm(d, worked, now);
+}
+
+/* Storm rounds at `now` until the guard trips (true) or `limit` rounds. */
+static bool storm_until_trip(struct iwl *d, uint8_t *regs, uint64_t now, unsigned limit)
+{
+    uint32_t trips = d->storm_trips;
+    for (unsigned i = 0; i < limit && d->storm_trips == trips; i++)
+        storm_round(d, regs, false, now);
+    return d->storm_trips != trips;
+}
+
+static struct iwl *storm_setup(uint8_t *regs)
+{
+    struct iwl *d = fault_setup(regs);
+    if (d != NULL) {
+        d->irq = d->irq_proven = true;
+        d->hw.interrupts = true;
+    }
+    return d;
+}
+
+KTEST(iwl_interrupt_storm_guard_falls_back_to_polling_and_retries)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = regs != NULL ? storm_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    uint64_t t = 100000;
+    /* Busy but real: every round took work - never trips. */
+    for (unsigned i = 0; i < 3 * IWL_STORM_EMPTY_ROUNDS; i++)
+        storm_round(d, regs, true, t);
+    KCHECK(d->hw.interrupts);
+    KCHECK_EQ(d->storm_trips, 0u);
+    /* A download's race: a working round, then an empty one (its frame's
+     * cause left set), over and over - never counts. */
+    for (unsigned i = 0; i < 3 * IWL_STORM_EMPTY_ROUNDS; i++)
+        storm_round(d, regs, (i & 1) == 0, t);
+    KCHECK_EQ(d->storm_empty, 0u);
+    KCHECK_EQ(d->hw.empty_rounds_peak, 0u);
+    /* The safety poll with nothing pending and no message: never counts. */
+    le32_put(regs + CSR_INT, 0);
+    for (unsigned i = 0; i < 3 * IWL_STORM_EMPTY_ROUNDS; i++)
+        iwl_irq_rearm(d, false, t);
+    KCHECK_EQ(d->storm_empty, 0u);
+    /* Empty rounds spread over seconds stay under the bound (the window
+     * is fixed: each second starts again); the peak is kept. */
+    for (unsigned s = 0; s < 4; s++)
+        for (unsigned i = 0; i < IWL_STORM_EMPTY_ROUNDS / 2; i++)
+            storm_round(d, regs, false, t + 1000 * (s + 1));
+    KCHECK_EQ(d->storm_trips, 0u);
+    KCHECK_EQ(d->hw.empty_rounds_peak, IWL_STORM_EMPTY_ROUNDS / 2);    /* the 2nd second: all */
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), (uint32_t)IWL_INT_WANTED);
+
+    /* The storm: a stuck cause, nothing to do, all within one second. */
+    t += 10000;
+    KCHECK(storm_until_trip(d, regs, t, 2 * IWL_STORM_EMPTY_ROUNDS));
+    KCHECK_EQ(d->storm_trips, 1u);
+    KCHECK_EQ(d->hw.empty_rounds_peak, (uint32_t)IWL_STORM_EMPTY_ROUNDS);
+    KCHECK(!d->hw.interrupts);
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
+    KCHECK_EQ(d->storm_retry_ms, t + IWL_STORM_BACKOFF_MS);
+    /* The warning names the registers as the round found them. */
+    char *text = kmalloc(WIFI_LOG_SIZE);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        wifi_log_text(text, WIFI_LOG_SIZE);
+        KCHECK(strstr(text, "interrupt storm: 2000 rounds") != NULL);
+        KCHECK(strstr(text, "CSR_INT 80000000, CSR_INT_MASK 00000000, "
+                            "CSR_FH_INT_STATUS 40000000") != NULL);
+        kfree(text);
+    }
+
+    /* Polled meanwhile: rounds go on, the mask is never armed, even after
+     * a restart's load armed it and set hw.interrupts. A few late
+     * messages leave the message interrupt on. */
+    uint64_t retry = d->storm_retry_ms;
+    le32_put(regs + CSR_INT_MASK, IWL_INT_WANTED);
+    d->hw.interrupts = true;
+    for (uint64_t now = t + 1000; now < retry; now += 500) {
+        storm_round(d, regs, false, now);
+        KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
+        KCHECK(!d->hw.interrupts);
+    }
+    KCHECK_EQ(d->storm_trips, 1u);
+    KCHECK(!d->storm_msi_off);
+    KCHECK(d->irq);
+
+    /* The retry: interrupts on again; the cause is still stuck, so the
+     * guard trips a second time, with twice the back-off. */
+    iwl_irq_rearm(d, true, retry);
+    KCHECK(d->hw.interrupts);
+    KCHECK_EQ(d->storm_retry_ms, 0u);
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), (uint32_t)IWL_INT_WANTED);
+    KCHECK(storm_until_trip(d, regs, retry + 1, 2 * IWL_STORM_EMPTY_ROUNDS));
+    KCHECK_EQ(d->storm_trips, 2u);
+    KCHECK_EQ(d->storm_retry_ms, retry + 1 + 2 * IWL_STORM_BACKOFF_MS);
+    KCHECK(!d->hw.interrupts);
+
+    /* The back-off stops growing at IWL_STORM_BACKOFF_MAX_MS. */
+    for (unsigned n = 0; n < 12; n++) {
+        uint64_t at = d->storm_retry_ms;
+        iwl_irq_rearm(d, true, at);
+        KCHECK(storm_until_trip(d, regs, at, 2 * IWL_STORM_EMPTY_ROUNDS));
+        KCHECK(d->storm_retry_ms - at <= IWL_STORM_BACKOFF_MAX_MS);
+    }
+    KCHECK_EQ(d->storm_backoff_ms, (uint32_t)IWL_STORM_BACKOFF_MAX_MS);
+
+    /* An hour after the last trip (its back-off included), the next trip
+     * starts again at 10 s. */
+    uint64_t last = d->storm_last_trip_ms;
+    iwl_irq_rearm(d, true, last + IWL_STORM_FORGET_MS);
+    KCHECK(d->hw.interrupts);
+    KCHECK(storm_until_trip(d, regs, last + IWL_STORM_FORGET_MS, 2 * IWL_STORM_EMPTY_ROUNDS));
+    KCHECK_EQ(d->storm_retry_ms, last + IWL_STORM_FORGET_MS + IWL_STORM_BACKOFF_MS);
+    KCHECK_EQ(d->storm_backoff_ms, 2u * IWL_STORM_BACKOFF_MS);
+    /* ... and not a moment before the hour. */
+    last = d->storm_last_trip_ms;
+    iwl_irq_rearm(d, true, d->storm_retry_ms);
+    KCHECK(storm_until_trip(d, regs, last + IWL_STORM_FORGET_MS - 1,
+                            2 * IWL_STORM_EMPTY_ROUNDS));
+    KCHECK_EQ(d->storm_retry_ms, last + IWL_STORM_FORGET_MS - 1 + 2 * IWL_STORM_BACKOFF_MS);
+    kfree(d);
+    kfree(regs);
+}
+
+/* K1330: a wanted cause pending at every re-arm with no message at all
+ * (an MSI that never fires, the re-arm's own kick bringing the rounds)
+ * counts on its own and trips the guard. */
+KTEST(iwl_interrupt_storm_guard_counts_a_pending_cause_without_messages)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = regs != NULL ? storm_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    uint64_t irqs = d->irq_count;
+    for (unsigned i = 0; i < 2 * IWL_STORM_EMPTY_ROUNDS && d->storm_trips == 0; i++) {
+        (void)iwl_irq_ack(d);
+        le32_put(regs + CSR_INT, CSR_INT_FH_RX);
+        iwl_irq_rearm(d, false, 5000);
+    }
+    KCHECK_EQ(d->irq_count, irqs);
+    KCHECK_EQ(d->storm_trips, 1u);
+    KCHECK(!d->hw.interrupts);
+    /* The mask was armed (no handler ran): the log says so. */
+    char *text = kmalloc(WIFI_LOG_SIZE);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        wifi_log_text(text, WIFI_LOG_SIZE);
+        KCHECK(strstr(text, "CSR_INT 80000000, CSR_INT_MASK aa000089") != NULL);
+        kfree(text);
+    }
+    kfree(d);
+    kfree(regs);
+}
+
+/* K1330: messages that go on while polled with the mask off (a storm the
+ * mask does not gate) switch the message interrupt off, logged with the
+ * count; the retry switches it on again with the same back-off. */
+KTEST(iwl_interrupt_storm_guard_switches_off_an_ungated_message)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = regs != NULL ? storm_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    KCHECK(storm_until_trip(d, regs, 7000, 2 * IWL_STORM_EMPTY_ROUNDS));
+    uint64_t retry = d->storm_retry_ms;
+    /* A few late messages: not enough. */
+    d->irq_count += 3;
+    iwl_irq_rearm(d, false, 7100);
+    KCHECK(!d->storm_msi_off);
+    /* The storm goes on with the mask off. */
+    d->irq_count += IWL_STORM_MASKED_MESSAGES;
+    iwl_irq_rearm(d, false, 7200);
+    KCHECK(d->storm_msi_off);
+    KCHECK(!d->irq);
+    KCHECK(!d->hw.interrupts);
+    char *text = kmalloc(WIFI_LOG_SIZE);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        wifi_log_text(text, WIFI_LOG_SIZE);
+        KCHECK(strstr(text, "1003 messages came with the card's mask off") != NULL);
+        kfree(text);
+    }
+    /* Polled until the retry: off stays off. */
+    iwl_irq_rearm(d, false, retry - 1);
+    KCHECK(d->storm_msi_off);
+    KCHECK(!d->hw.interrupts);
+    /* The retry: the message on, the mask armed, interrupts used. */
+    le32_put(regs + CSR_INT, 0);
+    iwl_irq_rearm(d, true, retry);
+    KCHECK(!d->storm_msi_off);
+    KCHECK(d->irq && d->irq_proven);
+    KCHECK(d->hw.interrupts);
+    KCHECK_EQ(d->storm_retry_ms, 0u);
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), (uint32_t)IWL_INT_WANTED);
+    /* Still storming: tripped again, with the doubled back-off. */
+    KCHECK(storm_until_trip(d, regs, retry + 1, 2 * IWL_STORM_EMPTY_ROUNDS));
+    KCHECK_EQ(d->storm_retry_ms, retry + 1 + 2 * IWL_STORM_BACKOFF_MS);
+    kfree(d);
+    kfree(regs);
+}
+
+/* K1330: op_poll tells the guard when a round took RX buffers: a stuck
+ * cause with a frame in every round never trips it; the same cause with
+ * nothing in the RX queue does. */
+KTEST(iwl_poll_round_with_rx_work_is_not_an_empty_round)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = regs != NULL ? storm_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    KCHECK(rx_setup(d));
+    unsigned card_at = 0;
+    for (unsigned i = 0; i < 4 * IWL_STORM_EMPTY_ROUNDS && !d->dead; i++) {
+        le32_put(regs + CSR_INT, CSR_INT_FH_RX);
+        le32_put(regs + CSR_INT_MASK, 0);
+        d->irq_count++;
+        uint16_t id = d->rx_free_id[card_at++ & (IWL_RX_BUFFERS - 1)];
+        card_returns(d, &id, 1);
+        d->hw.ops->poll(&d->hw);
+    }
+    KCHECK(!d->dead);
+    KCHECK_EQ(d->storm_trips, 0u);
+    KCHECK(d->hw.interrupts);
+    /* Nothing arrives any more: empty rounds, the guard trips (within a
+     * few windows of the real clock). */
+    for (unsigned i = 0; i < 20 * IWL_STORM_EMPTY_ROUNDS && d->storm_trips == 0; i++) {
+        le32_put(regs + CSR_INT, CSR_INT_FH_RX);
+        le32_put(regs + CSR_INT_MASK, 0);
+        d->irq_count++;
+        d->hw.ops->poll(&d->hw);
+    }
+    KCHECK_EQ(d->storm_trips, 1u);
+    KCHECK(!d->hw.interrupts);
+    iwl_trans_free(d);
     kfree(d);
     kfree(regs);
 }

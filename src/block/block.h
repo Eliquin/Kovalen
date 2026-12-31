@@ -81,6 +81,30 @@ struct block_ops {
      * parks and records a clean power-off. Never writes the media; the
      * device is unusable after. 0 when it confirmed. */
     int (*shutdown)(struct block_device *dev);
+    /* The disk's memory may go now (may be NULL; K1174). A driver that
+     * sets this lets block_unregister stop waiting for a reference that
+     * isn't given back: past BLOCK_UNREGISTER_WAIT_MS it returns
+     * BLOCK_UNREGISTER_LATER, the device off the list and its holders
+     * named in the log, and a thread of the block layer calls this once,
+     * after the last reference is given back and the disk's cached blocks
+     * are dropped - from then on (and only then) the driver frees `dev`.
+     * Called with no lock held; it must not call back into the block
+     * layer for `dev`. Without it block_unregister waits for ever (saying
+     * who holds the disk every BLOCK_HOLDERS_TELL_MS). */
+    void (*release)(struct block_device *dev);
+};
+
+/* Who holds references to a whole disk (block.c, K1174): only for the
+ * log line of a block_unregister that waits - a thread's name and how
+ * many references it took and didn't give back yet. A reference given
+ * back by another thread than the one that took it is taken off its
+ * oldest holder, so the table can name the wrong thread then; the count
+ * itself (refs) is always exact. */
+#define BLOCK_HOLDERS 6
+struct block_holder {
+    const void *thread;                 /* identity only, never followed   */
+    char        name[24];
+    uint32_t    count;
 };
 
 /* What a disk is attached to (struct block_device.bus): shown by the
@@ -120,6 +144,13 @@ struct block_device {
                                          * partition's also count on its disk */
     bool     unregistered;              /* off the list; freed (partitions)
                                          * or handed back (disks) at refs 0 */
+    bool     orphaned;                  /* whole disks: block_unregister
+                                         * gave up waiting; ops->release
+                                         * comes at refs 0 (K1174)          */
+    struct block_holder holders[BLOCK_HOLDERS];
+    uint32_t holders_other;             /* whole disks (devices_lock): the
+                                         * references the table has no room
+                                         * for (K1174)                      */
     bool     detached;                  /* whole disks: the hardware is gone
                                          * (a USB stick pulled out) - set
                                          * before it is unmounted, which may
@@ -183,6 +214,9 @@ struct block_device {
                                          * hold its boot partitions and are
                                          * never written (bootdisk.c); 0 =
                                          * another disk                    */
+    bool     boot_said;                 /* whole disks: bootdisk.c logged
+                                         * its mark (not before the scan:
+                                         * the name may still change)      */
     bool     table_write_open;          /* whole disks: ptable_write is
                                          * writing a table it checked keeps
                                          * the boot partitions (bootdisk.c) */
@@ -245,8 +279,24 @@ int  block_register(struct block_device *dev);
  * call it while holding a reference to the disk, or a lock that someone
  * holding a reference may be waiting for (the storage lock). A partition
  * still referenced is freed by its last block_put.
+ * The wait is BOUNDED for a disk whose driver has ops->release (K1174: a
+ * leaked reference never hangs an unplug): past BLOCK_UNREGISTER_WAIT_MS
+ * the holders are named in the log and this returns
+ * BLOCK_UNREGISTER_LATER - the disk is gone from the list and fails every
+ * read and write its driver gets, but the caller must NOT free `dev`: the
+ * block layer calls ops->release once the last reference is back.
+ * Without ops->release it waits as long as it takes, saying who holds the
+ * disk every BLOCK_HOLDERS_TELL_MS.
  */
+#define BLOCK_UNREGISTER_WAIT_MS 5000
+#define BLOCK_HOLDERS_TELL_MS    30000
+#define BLOCK_UNREGISTER_LATER   1
 int  block_unregister(struct block_device *dev);
+/* Tests only: the bound above, in ms (0: back to BLOCK_UNREGISTER_WAIT_MS). */
+void block_test_unregister_wait(uint32_t ms);
+/* The holders of whole disk `disk` as "name xN, ..." in out[size], for the
+ * log (K1174); "" when nobody holds it. */
+void block_describe_holders(struct block_device *disk, char *out, size_t size);
 
 /*
  * A counter that changes whenever a device appears or goes, partitions are
@@ -416,6 +466,19 @@ int  block_write(struct block_device *dev, uint64_t lba, size_t count, const voi
 bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count);
 /* Does the exception hold for `disk` at all now? */
 bool block_own_space_active(struct block_device *disk);
+
+/* Is `disk` (a whole disk) the one Kovalen started from - marked by
+ * block/bootdisk.c (boot_end) from the bootloader's id, present, no other
+ * present disk marked too, and no two seen at once in this boot (TWINS OF
+ * THE BOOT DISK, block.c)? What fs/storage.c's system disk rule asks. */
+bool block_is_the_boot_disk(const struct block_device *disk);
+/* bootdisk.c, after marking `disk`: another present disk marked too sets
+ * the boot-long twin mark, loudly. */
+void block_boot_mark_check(struct block_device *disk);
+/* Were two disks with the boot id seen at once in this boot? */
+bool block_boot_twins_seen(void);
+/* Tests only: set or clear that mark (to put back what they found). */
+void block_test_set_boot_twins_seen(bool seen);
 /* May all of `dev` (a disk or a partition) be written? Not read-only, or
  * a partition entirely in its disk's own space. */
 bool block_writable(struct block_device *dev);
@@ -460,6 +523,14 @@ int64_t block_discard_failed(struct block_device *dev);
 /* At power-off, after block_sync and the unmounts: each whole disk's
  * `shutdown` (struct block_ops). Returns how many confirmed. */
 int  block_shutdown_all(void);
+
+/* The names of the whole disks that hold writes which failed or were
+ * lost (failed_blocks or lost_writes: WHEN WRITES FAIL), space-separated
+ * into out[size] ("" if none; a name that doesn't fit whole is left out,
+ * and "..." ends the list); returns how many such disks there are. The
+ * shutdown names them (K1104: a failed final write is said, never "data
+ * written"). Thread context. */
+size_t block_unwritten_disks(char *out, size_t size);
 
 /*
  * The periodic flusher normally writes only the block cache. Filesystems

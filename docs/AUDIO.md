@@ -135,15 +135,18 @@ kernel (`src/drivers/audio/mic_access.c`):
 - Every refusal says which rule decided (`AUDIO_MIC_INFO.rule`), in words
   an app shows as they are.
 
-**Seeing and stopping.** While anything records, the desktop shows a
-pill at the top of the screen: a red dot, "Recorder is using the
-microphone" (the subject the kernel verified, named as the question
+**Seeing and stopping.** While anything records, the desktop shows the
+**privacy island** (K1310, docs/NOTIFICATIONS.md; it was a pill at the
+top of the screen until then): a red-edged island, always first in the
+notifications' stack and drawn over every window, full screen too,
+whatever Do Not Disturb or "show pop-ups" say, with no X and no timer -
+a red dot, "Recorder is using the microphone" (the subject the kernel verified, named as the question
 window names it, never the name the program was started under; or how
 many apps), and **Stop**, which ends every listed
 stream (`AUDIO_CAPTURE_STOP`; readers drain, then get `-ECANCELED`). **No
 recording is too short to see:** the kernel keeps a program in the list
 for 3 s after its streams end (`streams = 0`), longer than the desktop's
-one-second look, and the pill stays at least 3 s after the last look
+one-second look, and the island stays at least 3 s after the last look
 that found anyone ("... used the microphone"). `AUDIO_MIC_INFO` also
 counts the streams opened since boot and says when one was last open.
 **Settings > Privacy & Security > Microphone** has the global mute (the
@@ -290,3 +293,37 @@ The KTEST `microphone_records_the_tone_fed_to_qemu` records half a second
 and counts the zero crossings (900-1100 a second) and the peak. Without
 ALSA on the host the test says so and passes; the rest of the capture
 tests use the driver's test hooks.
+
+## 7. The headphone jack
+
+Every 500 ms the codec is asked whether headphones are plugged in; while
+they are, the speakers are switched off. A codec answers in microseconds,
+but a slow or dying one takes up to its time limit per command (20 ms,
+two commands per headphone jack). Since K1193 a thread of its own, "audio
+jack", asks - without the audio lock: it notes the output device and a
+generation under the lock, lets it go, asks (the driver's codec commands
+have a lock of their own, `verb_lock` in `hda.c`), and takes the lock again
+only to switch the speakers, if the device and the generation are still
+the same (a device switched or restarted meanwhile: the answer is dropped
+and asked again next time). So the mixer thread sends no codec command in
+its steady state, and a slow codec never holds up the mixing or a
+program's sound. Test: `a_slow_headphone_jack_answer_does_not_hold_the_mixer`
+(an 800 ms answer: the lock stays free, the mixer keeps its passes).
+
+The microphone jack, looked at only while recording, is asked by the same
+thread the same way (K1301): `capture_jack_watch_locked` notes whether the
+input records and a count of its starts and stops, `capture_jack_sense`
+asks without the lock, and `capture_jack_apply_locked` restarts the input
+on the other source if the answer changed - unless it stopped or
+restarted meanwhile. Test: `a_slow_microphone_jack_answer_does_not_hold_the_mixer`.
+So the mixer thread sends no codec command at all while it runs, and its
+passes never wait behind a slow jack answer on `verb_lock` either.
+
+What still sends codec commands under the audio lock: a stream's start
+and stop (the input's path set-up) and a volume change. One of those may
+now wait behind the jack thread's command in flight - one command at
+most: the mutex hands `verb_lock` to a waiter at the jack thread's next
+release, and a codec answers its commands in order anyway (K1302).
+`verb_lock` itself is tested by `codec_commands_from_several_threads_take_turns`
+(three threads, every command made slow: never two inside the driver at
+once, every answer right).

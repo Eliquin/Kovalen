@@ -127,6 +127,15 @@ uint64_t screen_window_rows(void);
 struct sb_cell;
 uint64_t screen_scrollback_count(void);
 const struct sb_cell *screen_scrollback_line(uint64_t back);
+/* SECRETS ARE FORGOTTEN (screen.c, K1220). While on, every row text is
+ * drawn into is marked secret (lib/kprintf.c's console_write_screen_only
+ * sets it around the text, under the console lock). screen_forget_secrets
+ * blanks the secret rows still on the screen (cells and pixels) and
+ * removes the secret lines from the scrollback, wiping their memory;
+ * returns how many rows and lines it forgot. Console lock held. Called
+ * after the recovery key is shown and at every logout. */
+void     screen_text_secret(bool on);
+uint64_t screen_forget_secrets(void);
 /* For a panic: the live screen, and no scrollback from now on (nothing
  * more is recorded, the history is never read again); an update the
  * panic interrupted is ended, so everything printed shows at once. */

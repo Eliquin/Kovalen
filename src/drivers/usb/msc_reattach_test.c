@@ -70,6 +70,10 @@ struct fake {
     uint64_t slow_from;                 /* reads from this sector on ...  */
     uint32_t slow_ms;                   /* ... take this long (0: none)   */
     volatile bool die_on_write;         /* the next WRITE kills it (dead) */
+    bool die_on_scan;                   /* the 2nd READ of sector 0 (the
+                                           partition scan after the
+                                           probe's) kills it: dead, gone */
+    uint32_t reads_of_0;
     char died_by[THREAD_NAME_MAX];      /* ...and the thread that sent it */
 };
 
@@ -77,6 +81,7 @@ struct fake {
 static bool next_no_sync;
 static uint64_t next_slow_from;
 static uint32_t next_slow_ms;
+static bool next_die_on_scan;
 
 static void put_be32(uint8_t *p, uint32_t v)
 {
@@ -148,6 +153,11 @@ static int fake_command(void *context, const uint8_t *cdb, uint8_t cdb_length, b
             return 1;
         if (in && f->slow_ms != 0 && lba + n > f->slow_from)
             thread_sleep_ms(f->slow_ms);
+        if (in && lba == 0 && f->die_on_scan && ++f->reads_of_0 == 2) {
+            __atomic_store_n(&f->dead, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&f->gone, true, __ATOMIC_RELEASE);
+            return -ENODEV;             /* pulled during its first scan */
+        }
         if (!in && f->die_on_write) {   /* the drop meets this very write */
             strlcpy(f->died_by, thread_current()->name, sizeof f->died_by);
             f->die_on_write = false;
@@ -210,6 +220,7 @@ static struct fake *fake_plug(struct block_device *backing, const char *serial)
     f->no_sync = next_no_sync;
     f->slow_from = next_slow_from;
     f->slow_ms = next_slow_ms;
+    f->die_on_scan = next_die_on_scan;
     set_serial(&f->t.serial, serial);
     struct thread *t = thread_create("kt-usb-disk", fake_thread, f);
     if (t == NULL) {
@@ -947,6 +958,42 @@ static int twins_are_refused(struct scene5 *s)
     /* A's kept write went nowhere; it is lost when its time is up. */
     CHECK(wait_state(s->a.dev, MSC_TEST_LOST, WAIT_MS));
     return 0;
+}
+
+/*
+ * K937: a stick pulled while its own thread still reads its partition
+ * table (register_new's scan, before the thread runs the disk's life).
+ * The read's -ENODEV waited for the disk's thread to see it gone - the
+ * same thread, so it waited out GONE_WAIT_MS and then, the device gone,
+ * the whole away time (17 s in the full run, where the twin test killed
+ * its second stick in that window). Now the disk's own thread never waits
+ * for itself: the scan fails at once and the disk is lost and let go.
+ */
+KTEST(a_usb_stick_pulled_during_its_first_partition_scan_is_let_go_at_once)
+{
+    uint32_t old_ms = msc_test_set_reattach_ms(4000);
+    struct block_device *backing = ramdisk_create("ktreatscan", 8 * MIB_SECTORS);
+    KCHECK(backing != NULL);
+    struct fake *f = NULL;
+    if (backing != NULL) {
+        next_die_on_scan = true;
+        f = fake_plug(backing, "");
+        next_die_on_scan = false;
+    }
+    bool quick = f != NULL && wait_flag(&f->done, 3000);
+    bool died = f != NULL && __atomic_load_n(&f->gone, __ATOMIC_ACQUIRE);
+    /* Freed only once its thread is done (else it is still in use). */
+    bool done = f == NULL || quick || wait_flag(&f->done, 30000);
+    if (done) {
+        kfree(f);
+        if (backing != NULL)
+            ramdisk_destroy(backing);
+    }
+    msc_test_set_reattach_ms(old_ms);
+    KCHECK(f != NULL);
+    KCHECK(died);                       /* (the scan's read met it) */
+    KCHECK(quick);
+    KCHECK(done);
 }
 
 KTEST(a_twin_usb_stick_that_dropped_too_is_never_taken_for_the_other)

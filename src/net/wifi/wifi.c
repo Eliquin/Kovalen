@@ -284,6 +284,20 @@ static struct {
     char device_message[80];
     bool device_problem, firmware_missing, starting;
     bool driver_failed;             /* told the driver list (driver_list.h) */
+    /* K1194, the hardware radio switch (RF-kill). `rfkill`: seen off, the
+     * device stopped (or never started) for it - written by the thread,
+     * read by the system calls (atomic). `switch_seen`/`switch_off`: what
+     * the driver said last from inside an op (wifi_hw_radio_switch),
+     * acted on after it (handle_radio_switch); `switch_was_off`: it said
+     * off at least once since - an off and on again in between still
+     * stops and starts the device (the firmware lost its radio). */
+    bool rfkill, switch_seen, switch_off, switch_was_off;
+    uint64_t next_switch_look;
+    /* The switch came on with the device never started and the radio not
+     * wanted (left off, or the network held off): it is started only when
+     * the radio is switched on (the fresh review of K1194, F7). Written by
+     * the thread, read by the system calls (atomic). */
+    bool start_deferred;
     bool ps_active;                 /* the driver dozes (ops->power_save on) */
 } sta = {
     .lock = SPINLOCK_INIT("wifi"),
@@ -397,9 +411,18 @@ static void publish(void)
     if (hw == NULL) {
         s.state = NET_WIFI_NO_DEVICE;
         strlcpy(s.message, "No Wi-Fi adapter", sizeof s.message);
+    } else if (sta.rfkill) {
+        /* K1194: off by the switch, whatever the saved switch says. */
+        s.state = NET_WIFI_OFF;
+        s.flags |= NET_WIFI_FLAG_RFKILL;
+        strlcpy(s.message, "The radio is switched off (the Wi-Fi key or switch)",
+                sizeof s.message);
     } else if (sta.device_problem) {
         s.state = NET_WIFI_UNAVAILABLE;
         strlcpy(s.message, sta.device_message, sizeof s.message);
+    } else if (sta.start_deferred && !sta.device_ok) {
+        s.state = NET_WIFI_OFF;         /* F7: off, as chosen; not started */
+        strlcpy(s.message, "Wi-Fi is off", sizeof s.message);
     } else if (sta.starting || !sta.device_ok) {
         s.state = NET_WIFI_STARTING;
         strlcpy(s.message, sta.device_message[0] ? sta.device_message : "Starting",
@@ -2094,10 +2117,15 @@ static void count_wakeup(uint64_t now)
     uint64_t span = now - sta.wakeups_since_ms;
     if (span < WAKEUPS_LOG_MS)
         return;
-    wifi_trace("wifi thread: %lu wake-ups in %lu s (%lu a second), driver interrupts %s",
+    /* The storm guard's margin (K1330): the most empty interrupt rounds
+     * the driver counted in a second in this minute, then cleared. */
+    uint32_t peak = sta.hw != NULL ? __atomic_exchange_n(&sta.hw->empty_rounds_peak, 0,
+                                                         __ATOMIC_RELAXED) : 0;
+    wifi_trace("wifi thread: %lu wake-ups in %lu s (%lu a second), driver interrupts %s, "
+               "at most %u empty interrupt rounds in a second",
                (unsigned long)sta.wakeups, (unsigned long)(span / 1000),
                (unsigned long)(sta.wakeups * 1000 / span),
-               sta.hw != NULL && sta.hw->interrupts ? "on" : "off");
+               sta.hw != NULL && sta.hw->interrupts ? "on" : "off", peak);
     sta.wakeups = 0;
     sta.wakeups_since_ms = now;
 }
@@ -2177,16 +2205,158 @@ static void apply_saved_radio(void)
         radio_off(" (the network is off)");
 }
 
+/* ----------------------------------------- K1194, the radio switch -- */
+
+#define SWITCH_LOOK_MS  250             /* asked this often while off      */
+
+void wifi_hw_radio_switch(struct wifi_hw *hw, bool off)
+{
+    if (hw != sta.hw)
+        return;                         /* (a driver's tests: no station) */
+    sta.switch_seen = true;
+    sta.switch_off = off;
+    if (off)
+        sta.switch_was_off = true;
+}
+
+/* Is the radio wanted on: not left off (the saved switch, K151), not
+ * held off by the network-off switch? */
+static bool radio_wanted(void)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool wanted = !sta.radio_off_saved && !sta.held_off;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return wanted;
+}
+
+/*
+ * The switch went off: the radio can't send or hear any more. Leave the
+ * network without a deauthentication (it could not go out), stop the
+ * scan and the device, take the link down. The network wanted stays
+ * wanted - joined again at once when the switch comes back on (not one
+ * of the five tries of a lost connection: nothing failed). The saved
+ * switch is not changed: this is the hardware's, not the person's.
+ */
+static void radio_switched_off(void)
+{
+    struct wifi_hw *hw = sta.hw;
+    __atomic_store_n(&sta.rfkill, true, __ATOMIC_RELEASE);
+    sta.next_switch_look = timer_uptime_ms() + SWITCH_LOOK_MS;
+    wifi_log(KLOG_WARN, "the radio is switched off by the Wi-Fi key or switch: nothing is "
+             "scanned or joined until it is switched on");
+    if (sta.device_ok && sta.radio_on) {
+        bool was = sta.state != ST_IDLE;
+        leave(WLAN_REASON_DEAUTH_LEAVING, false);
+        if (sta.scanning)
+            hw->ops->scan_abort(hw);
+        sta.scanning = sta.scan_for_search = sta.scan_for_auto = false;
+        hw->ops->stop(hw);
+        sta.radio_on = false;
+        if (was || sta.want_connected) {
+            sta.reconnect_at = 0;
+            sta.reconnects = 0;
+        }
+    }
+    /* A start the switch refused is no device problem, whichever path
+     * tried it (attach, the radio switched on, a firmware restart): the
+     * driver's own "can't start" status is dropped here, once (the fresh
+     * review of K1194, F4) - else it showed as UNAVAILABLE after the
+     * switch came on with the radio left off. */
+    sta.device_problem = false;
+    sta.firmware_missing = false;
+    sta.device_message[0] = '\0';
+    sta.failed = false;
+    set_link(false);
+    publish();
+}
+
+static void start_device(void);
+
+/* The switch came back on: start the device again if the radio is
+ * wanted on (else it stays off, as the person left it). */
+static void radio_switched_on(void)
+{
+    struct wifi_hw *hw = sta.hw;
+    __atomic_store_n(&sta.rfkill, false, __ATOMIC_RELEASE);
+    wifi_log(KLOG_INFO, "the radio switch is on again");
+    if (!sta.device_ok) {
+        /* Never started: it was off then. Started now only if the radio
+         * is wanted on; else when it is switched on (F7). */
+        if (radio_wanted()) {
+            start_device();
+        } else {
+            __atomic_store_n(&sta.start_deferred, true, __ATOMIC_RELEASE);
+            wifi_log(KLOG_INFO, "Wi-Fi stays off, as chosen; the card starts when it is "
+                     "switched on");
+            publish();
+        }
+        return;
+    }
+    if (!sta.radio_on && radio_wanted()) {
+        int err = hw->ops->start(hw);
+        if (sta.switch_seen && sta.switch_off) {
+            sta.switch_seen = sta.switch_was_off = false;    /* off again already */
+            radio_switched_off();
+            return;
+        }
+        if (err < 0) {
+            sta.device_ok = false;
+            sta.device_problem = true;
+            wifi_log(KLOG_FAIL, "the radio did not come back on (%s)", error_name(err));
+        } else {
+            /* (auto_paused as it was: a Disconnect asked before or while
+             * the switch was off still holds.) */
+            sta.radio_on = true;
+            sta.next_auto_scan = timer_uptime_ms() + 200;
+        }
+    }
+    publish();
+}
+
+/* What the driver said about the switch (or, while it is off, what it
+ * says when asked), acted on. On the thread, outside any op. */
+static void handle_radio_switch(void)
+{
+    struct wifi_hw *hw = sta.hw;
+    if (hw == NULL || hw == sta.hw_detaching)
+        return;
+    uint64_t now = timer_uptime_ms();
+    if (sta.rfkill && !sta.switch_seen && hw->ops->radio_switch_off != NULL &&
+        now >= sta.next_switch_look) {
+        sta.next_switch_look = now + SWITCH_LOOK_MS;
+        if (!hw->ops->radio_switch_off(hw)) {
+            sta.switch_seen = true;
+            sta.switch_off = false;
+        }
+    }
+    if (!sta.switch_seen)
+        return;
+    bool was_off = sta.switch_was_off;
+    sta.switch_seen = sta.switch_was_off = false;
+    if (was_off && !sta.rfkill)
+        radio_switched_off();
+    if (!sta.switch_off && sta.rfkill)
+        radio_switched_on();
+}
+
 static void start_device(void)
 {
     struct wifi_hw *hw = sta.hw;
     sta.device_ok = false;
     sta.starting = true;
     sta.device_problem = false;
+    __atomic_store_n(&sta.start_deferred, false, __ATOMIC_RELEASE);
     publish();
     wifi_log(KLOG_INFO, "starting %s (%s at %s)", hw->name, hw->driver, hw->location);
     int err = hw->ops->start(hw);
     sta.starting = false;
+    if (err < 0 && sta.switch_seen && sta.switch_off) {
+        /* K1194: refused because the radio is switched off - no device
+         * problem; started when the switch comes on. */
+        sta.switch_seen = sta.switch_was_off = false;
+        radio_switched_off();
+        return;
+    }
     if (err < 0) {
         if (!sta.device_problem) {
             sta.device_problem = true;
@@ -2257,6 +2427,10 @@ static void handle_requests(void)
     }
     if (r & REQ_START)
         start_device();
+    /* Switched on with the card never started, the switch on (F7). */
+    if (r & REQ_RADIO_ON && !sta.device_ok && !sta.rfkill &&
+        __atomic_load_n(&sta.start_deferred, __ATOMIC_ACQUIRE) && radio_wanted())
+        start_device();
     if (!sta.device_ok) {
         secure_zero(pmk, sizeof pmk);
         return;
@@ -2266,10 +2440,17 @@ static void handle_requests(void)
     spin_unlock_irqrestore(&sta.lock, flags);
     if (r & REQ_RADIO_OFF && sta.radio_on)
         radio_off(held ? " (the network is off)" : "");
-    if (r & REQ_RADIO_ON && !sta.radio_on && !held) {
+    /* Switched off by the hardware switch (K1194): the wish is kept (the
+     * saved switch) and followed when the switch comes on. */
+    if (r & REQ_RADIO_ON && !sta.radio_on && !held && !sta.rfkill) {
         wifi_log(KLOG_INFO, "radio switching on");
         int err = sta.hw->ops->start(sta.hw);
-        if (err < 0) {
+        if (err < 0 && sta.switch_seen && sta.switch_off) {
+            /* Refused: the hardware switch is off (K1194) - no device
+             * problem; it comes on with the switch. */
+            sta.switch_seen = sta.switch_was_off = false;
+            radio_switched_off();
+        } else if (err < 0) {
             sta.device_ok = false;
             sta.device_problem = true;
             wifi_log(KLOG_FAIL, "the radio did not come back on (%s)", error_name(err));
@@ -2278,6 +2459,15 @@ static void handle_requests(void)
             sta.auto_paused = false;
             sta.next_auto_scan = timer_uptime_ms() + 200;
         }
+        publish();
+    }
+    if (r & REQ_DISCONNECT && sta.rfkill) {
+        /* Off by the switch (K1194), the network it was on still wanted:
+         * not any more - nothing is joined when the switch comes on. */
+        sta.want_connected = false;
+        sta.auto_paused = true;
+        sta.scan_for_auto = false;
+        sta.failed = false;
         publish();
     }
     if (!sta.radio_on) {
@@ -2478,6 +2668,9 @@ static int wifi_thread(void *unused)
                 detaching->ops->stop(detaching);
             }
             sta.scanning = sta.device_ok = sta.radio_on = false;
+            __atomic_store_n(&sta.rfkill, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&sta.start_deferred, false, __ATOMIC_RELEASE);
+            sta.switch_seen = sta.switch_was_off = false;
             sta.want_connected = false;
             sta.state = ST_IDLE;
             forget_keys();          /* and the handshake, for netk */
@@ -2497,6 +2690,7 @@ static int wifi_thread(void *unused)
         }
 
         handle_requests();
+        handle_radio_switch();
         handle_service();
         if (sta.renew_keys)                 /* (netk's frames use the key too) */
             renew_keys();
@@ -2511,6 +2705,17 @@ static int wifi_thread(void *unused)
             uint64_t round_cpu = thread_cpu_time_ns(thread_current());
             unsigned round_rx = 0, round_tx = 0;
             sta.hw->ops->poll(sta.hw);
+            if (sta.switch_seen && sta.switch_was_off) {
+                /* The poll said the switch went off: act before this round
+                 * sends anything (a command or frame now is refused, and
+                 * would be taken for a device failure; the fresh review of
+                 * K1194, F5). The frames waiting are dropped (leave). */
+                handle_radio_switch();
+                if (!sta.radio_on) {
+                    more = false;
+                    continue;
+                }
+            }
             while (round_rx < FRAMES_PER_ROUND) {
                 int signal;
                 unsigned channel;
@@ -2548,10 +2753,15 @@ static int wifi_thread(void *unused)
             handle_timers(timer_uptime_ms());
             round_done(round_start, round_cpu, round_rx, round_tx);
             more = round_rx == FRAMES_PER_ROUND || round_tx == FRAMES_PER_ROUND;
+            handle_radio_switch();          /* said from inside the poll */
         }
 
         uint64_t now = timer_uptime_ms();
-        if (sta.hw != NULL && sta.device_ok)
+        /* The file is read (and the person's choices saved) while the card
+         * is off by the switch too: what it says decides whether the card
+         * starts when the switch comes on (F7). */
+        if (sta.hw != NULL && (sta.device_ok || sta.rfkill ||
+                               __atomic_load_n(&sta.start_deferred, __ATOMIC_ACQUIRE)))
             handle_store(now);
         uint32_t interval = POLL_IDLE_MS;
         if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
@@ -2721,8 +2931,18 @@ static bool usable(void)
     return wifi_present() && sta.device_ok;
 }
 
+/* Off, but not by a failure: the switch (K1194), or left off by the
+ * person with the card not started yet (F7). */
+static bool radio_down_not_failed(void)
+{
+    return wifi_present() && (__atomic_load_n(&sta.rfkill, __ATOMIC_ACQUIRE) ||
+                              __atomic_load_n(&sta.start_deferred, __ATOMIC_ACQUIRE));
+}
+
 int wifi_scan(void)
 {
+    if (radio_down_not_failed())
+        return -ENETDOWN;               /* K1194: the radio switch is off */
     if (!usable() || sta.device_problem)
         return -ENODEV;
     if (!sta.radio_on)
@@ -2777,6 +2997,8 @@ int wifi_connect(const uint8_t *ssid, size_t ssid_len, const char *passphrase, b
 {
     if (ssid_len == 0 || ssid_len > NET_WIFI_SSID_MAX)
         return -EINVAL;
+    if (radio_down_not_failed())
+        return -ENETDOWN;               /* K1194: the radio switch is off */
     if (!usable())
         return -ENODEV;
     if (!sta.radio_on)
@@ -2905,7 +3127,9 @@ int wifi_known_set(const uint8_t *ssid, size_t ssid_len, uint32_t flags)
 
 int wifi_enable(bool on)
 {
-    if (!usable() && !(on && wifi_present()))
+    /* With the radio switched off (K1194) the device may never have
+     * started: the choice is still kept, and followed once it is on. */
+    if (!usable() && !(wifi_present() && (on || radio_down_not_failed())))
         return -ENODEV;
     /* Kept for the next start (K151). The caller was checked as for any
      * change to Wi-Fi (net.c, may_change_wifi); the file is root's. */

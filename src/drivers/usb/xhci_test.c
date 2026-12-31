@@ -205,6 +205,11 @@ struct fake_xhci {
      * the ring at context index late_dci, then names a TRB of no transfer
      * of it with success; 2 a few turns on, completes the real one short. */
     volatile uint32_t late_step, late_dci, late_turns;
+    /* K1190 F1 (answer_script): while set, every transfer queued on the
+     * ring at context index 3 (the disk's bulk IN) from answer_index on
+     * is answered at once, in full. */
+    volatile bool answer_bulk;
+    volatile uint32_t answer_index, answered;
     /* K1141: the controller it runs, and whether the runner stops both at
      * the test's end (ktest_at_end) - a failed check never leaves this
      * thread running on a test's memory. */
@@ -471,6 +476,21 @@ static void late_script(struct fake_xhci *f)
     }
 }
 
+static void answer_script(struct fake_xhci *f)
+{
+    uint64_t ring = f->storm_rings[3];
+    if (ring == 0)
+        return;
+    const volatile struct ftrb *t = phys_to_virt(ring);
+    /* (The cycle bit 1: the test stays inside the ring's first lap.) */
+    while (f->answer_index < 255 && (t[f->answer_index].control & 1) &&
+           ((t[f->answer_index].control >> 10) & 0x3F) == 1) {
+        post_transfer(f, ring + f->answer_index * sizeof(struct ftrb), 1u << 24, 3);
+        f->answer_index++;
+        f->answered++;
+    }
+}
+
 static int fake_xhci_main(void *argument)
 {
     struct fake_xhci *f = argument;
@@ -525,6 +545,8 @@ static int fake_xhci_main(void *argument)
                 storm_post(f);
             if (f->late_step == 1 || f->late_step == 2)
                 late_script(f);
+            if (f->answer_bulk)
+                answer_script(f);
         }
         thread_sleep_ms(1);
     }
@@ -625,8 +647,9 @@ KTEST(a_failed_xhci_test_leaves_no_fake_controller_running)
 }
 
 /* The pages of a disk device (fake): contexts in and out, its control
- * transfer page and ring, two bulk rings, 16 data pages. */
-#define DISK_DEVICE_PAGES 22
+ * transfer page and ring, two bulk rings, 16 data pages, and the page of
+ * its command blocks and statuses (msc_buf, K1190). */
+#define DISK_DEVICE_PAGES 23
 
 KTEST(xhci_endpoint_recovery_needs_every_command_to_succeed)
 {
@@ -2340,4 +2363,298 @@ KTEST(a_usb_bulk_transfer_passes_over_an_earlier_transfers_late_event)
     xhci_test_fake_status(x, &st);
     KCHECK(!st.failed && !st.broken);
     fake_xhci_stop(&f, x);
+}
+
+/* ---------------------------------- K1190, disks wait without the lock -- */
+
+/* A bulk IN transfer on a thread of its own: the fake disk's data stage. */
+struct waiting_bulk {
+    struct xhci *x;
+    volatile uint32_t code;
+    uint32_t actual;
+    volatile bool ended;
+    uint64_t ended_ms;
+};
+
+static int waiting_bulk_main(void *argument)
+{
+    struct waiting_bulk *w = argument;
+    w->code = xhci_test_fake_bulk_in(w->x, 4096, &w->actual);
+    w->ended_ms = timer_uptime_ms();
+    __atomic_store_n(&w->ended, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* Start a waiting bulk transfer on the fake disk; true once its TRB is
+ * on the ring (the fake answers no transfer: it waits). */
+static bool start_waiting_bulk(struct xhci *x, struct waiting_bulk *w, struct thread **t)
+{
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    const volatile struct ftrb *ring = phys_to_virt(phys[3]);
+    memset(w, 0, sizeof *w);
+    w->x = x;
+    *t = thread_create("xhci waiting bulk", waiting_bulk_main, w);
+    if (*t == NULL)
+        return false;
+    uint64_t deadline = timer_uptime_ms() + 2000;
+    while (!(ring[0].control & 1) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(1);
+    thread_sleep_ms(20);                /* past its spin: asleep, unlocked */
+    return (ring[0].control & 1) != 0 && !w->ended;
+}
+
+/*
+ * K1190 (audit 10 drivers): a disk's transfer held the controller's lock
+ * until the disk answered - up to 20 s - so a stalled disk held up the
+ * keyboards' recovery, the cameras and the port scan. Now, while the
+ * transfer waits (here for a disk that never answers, its limit cut to
+ * 1.5 s), the lock is free within milliseconds and a command runs at
+ * once; at its limit the transfer still times out, recovered as before
+ * (Stop Endpoint, Set TR Dequeue Pointer), the device not broken.
+ */
+KTEST(a_stalled_usb_disk_transfer_does_not_hold_the_controller)
+{
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    xhci_test_fake_bulk_timeout(x, 1500);
+    uint32_t stops = f.seen[T_STOP_EP], moves = f.seen[T_SET_DEQUEUE];
+    static struct waiting_bulk w;
+    struct thread *t = NULL;
+    bool waiting = start_waiting_bulk(x, &w, &t);
+    uint64_t before = timer_uptime_ms();
+    mutex_lock(xhci_test_fake_lock(x));
+    uint64_t locked_after = timer_uptime_ms() - before;
+    mutex_unlock(xhci_test_fake_lock(x));
+    before = timer_uptime_ms();
+    uint32_t noop = xhci_test_fake_command(x, T_NOOP_CMD);
+    uint64_t command_after = timer_uptime_ms() - before;
+    bool still_waiting = !__atomic_load_n(&w.ended, __ATOMIC_ACQUIRE);
+    if (t != NULL)
+        thread_join(t);
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    uint32_t stops_seen = f.seen[T_STOP_EP] - stops, moves_seen = f.seen[T_SET_DEQUEUE] - moves;
+    fake_xhci_stop(&f, x);
+    KCHECK(t != NULL);
+    KCHECK(waiting);
+    kprintf("    (lock free after %lu ms, a command took %lu ms)\n",
+            (unsigned long)locked_after, (unsigned long)command_after);
+    KCHECK(locked_after < 100);                         /* not 1.5 s      */
+    KCHECK_EQ(noop, 1u);
+    KCHECK(command_after < 200);
+    KCHECK(still_waiting);                              /* ...meanwhile   */
+    KCHECK_EQ(w.code, XHCI_TEST_CC_TIMEOUT);
+    KCHECK_EQ(w.actual, 0u);
+    KCHECK_EQ(stops_seen, 1u);                          /* recovered      */
+    KCHECK_EQ(moves_seen, 1u);
+    KCHECK(!st.failed && !st.broken && st.device);
+}
+
+/*
+ * K1190: while a disk's transfer waits without the lock, its device may
+ * be unplugged (the port scan disables the slot and frees its pages) or
+ * its controller stopped by the IOMMU. Either ends the wait at once -
+ * well inside the 20 s limit - and the unplugged device is never touched
+ * again (CC_GONE: -ENODEV to msc.c); nothing leaks.
+ */
+KTEST(a_usb_disk_transfer_ends_at_once_when_its_device_goes)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    static struct fake_xhci f;
+    static struct waiting_bulk w;
+    struct thread *t = NULL;
+
+    /* Unplugged. */
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);
+    bool waiting = start_waiting_bulk(x, &w, &t);
+    uint64_t unplugged = timer_uptime_ms();
+    xhci_test_fake_unplug(x);
+    if (t != NULL)
+        thread_join(t);
+    uint64_t took = w.ended_ms - unplugged;
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    fake_xhci_stop(&f, x);
+    KCHECK(t != NULL && waiting);
+    KCHECK_EQ(w.code, XHCI_TEST_CC_GONE);
+    KCHECK(took < 1000);
+    KCHECK(!st.device && !st.failed);
+
+    /* The controller stopped by the IOMMU. */
+    x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);
+    t = NULL;
+    waiting = start_waiting_bulk(x, &w, &t);
+    uint64_t stopped = timer_uptime_ms();
+    xhci_test_fake_iommu_stop(x);
+    if (t != NULL)
+        thread_join(t);
+    took = w.ended_ms - stopped;
+    xhci_test_fake_turn(x);                             /* given up */
+    xhci_test_fake_status(x, &st);
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK(t != NULL && waiting);
+    KCHECK_EQ(w.code, XHCI_TEST_CC_BROKEN);
+    KCHECK(took < 1000);
+    KCHECK(st.gone && !st.device);
+    KCHECK_EQ(after.buffers, before.buffers);
+}
+
+/*
+ * K1190, the fresh review's F1: every transfer's end upped the disk's
+ * semaphore, but only a thread asleep on it took the up - most transfers
+ * end while their thread still reads the event ring itself - so the ups
+ * piled up (about 48 000 per GB copied), and every later long wait (a
+ * disk spinning up) ran through them in quick wake-ups for nothing: an
+ * event ring read, a register read and the controller's lock taken each
+ * time. Now bulk() empties the semaphore before each transfer. Here 100
+ * transfers the fake answers at once, then one it never answers (its
+ * limit cut to 300 ms): that wait wakes for nothing not once.
+ */
+KTEST(a_usb_disk_slow_transfer_after_fast_ones_sleeps_quietly)
+{
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    f.storm_rings[3] = phys[3];                         /* bulk IN */
+    f.answer_index = 0;
+    f.answer_bulk = true;
+    unsigned fast_ok = 0;
+    for (int i = 0; i < 100; i++) {
+        uint32_t actual = 0;
+        if (xhci_test_fake_bulk_in(x, 4096, &actual) == 1u && actual == 4096)
+            fast_ok++;
+    }
+    f.answer_bulk = false;
+    xhci_test_fake_bulk_timeout(x, 300);
+    uint32_t actual = 0;
+    uint32_t code = xhci_test_fake_bulk_in(x, 4096, &actual);
+    uint32_t empty = xhci_test_fake_storage_empty_wakes(x);
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    fake_xhci_stop(&f, x);
+    kprintf("    (%u fast transfers, then %u wake-up(s) for nothing)\n", fast_ok, empty);
+    KCHECK_EQ(fast_ok, 100u);
+    KCHECK_EQ(code, XHCI_TEST_CC_TIMEOUT);
+    KCHECK_EQ(empty, 0u);
+    KCHECK(!st.failed && !st.broken && st.device);
+}
+
+/* ------------------------- K1380, one SCSI command at a time per disk -- */
+
+/* A whole SCSI command (READ (10) of a page) on a thread of its own. */
+struct scsi_command_job {
+    struct xhci *x;
+    uint8_t data[4096];
+    volatile int result;
+    volatile bool ended;
+};
+
+static int scsi_command_main(void *argument)
+{
+    struct scsi_command_job *w = argument;
+    static const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 8, 0 };
+    uint32_t actual = 0;
+    w->result = xhci_test_fake_storage_command(w->x, cdb, sizeof cdb, true, w->data,
+                                               sizeof w->data, &actual);
+    __atomic_store_n(&w->ended, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* TRBs the driver has put on a ring so far (cycle bit set; the fake's
+ * rings start zeroed with cycle state 1). */
+static uint32_t trbs_on_ring(uint64_t phys)
+{
+    const volatile struct ftrb *ring = phys_to_virt(phys);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 16; i++)
+        if (ring[i].control & 1)
+            n++;
+    return n;
+}
+
+/*
+ * K1380 (the owner on the Legion, release a96fd1b: Files hung "not
+ * responding", its processes could not be ended, the restart hung). Since
+ * K1190 bulk() lets the controller's lock go while the device answers -
+ * and that lock was all that kept two SCSI commands on one disk apart. A
+ * disk is read by many threads at once (programs' reads, the flusher, the
+ * vault on top), so a second command wrote its CBW into the same msc_buf,
+ * queued it beside the first one's and took over the one waiting slot:
+ * the first command's answer was passed over as stale, the stick saw two
+ * CBWs at once (Bulk-Only allows one), and every command ran into its 20 s
+ * limit and a reset, again and again. Now a command holds the disk from
+ * its CBW to its CSW: while one waits (here for a disk that never
+ * answers), a second command on the same disk queues nothing - only the
+ * first CBW is on the bulk OUT ring.
+ */
+KTEST(a_usb_disk_runs_one_scsi_command_at_a_time)
+{
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    xhci_test_fake_bulk_timeout(x, 1000);
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    static struct scsi_command_job a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    a.x = b.x = x;
+    struct thread *ta = thread_create("usb command a", scsi_command_main, &a);
+    uint64_t deadline = timer_uptime_ms() + 2000;
+    while (ta != NULL && trbs_on_ring(phys[4]) == 0 && timer_uptime_ms() < deadline)
+        thread_sleep_ms(1);
+    uint32_t first = trbs_on_ring(phys[4]);
+    thread_sleep_ms(20);                /* a: past its spin, waiting unlocked */
+    struct thread *tb = thread_create("usb command b", scsi_command_main, &b);
+    thread_sleep_ms(200);               /* b: had it run, its CBW is queued   */
+    uint32_t both = trbs_on_ring(phys[4]);
+    bool a_waiting = !__atomic_load_n(&a.ended, __ATOMIC_ACQUIRE);
+    if (ta != NULL)
+        thread_join(ta);
+    if (tb != NULL)
+        thread_join(tb);
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    fake_xhci_stop(&f, x);
+    kprintf("    (CBWs queued: %u, then %u while the first waited; results %d, %d)\n", first,
+            both, a.result, b.result);
+    KCHECK(ta != NULL && tb != NULL);
+    KCHECK_EQ(first, 1u);
+    KCHECK(a_waiting);                  /* the window the test looks into */
+    KCHECK_EQ(both, 1u);                /* b waited its turn: no second CBW */
+    KCHECK(a.result < 0 && b.result < 0);       /* a disk that never answers */
+    KCHECK(!st.failed);
 }

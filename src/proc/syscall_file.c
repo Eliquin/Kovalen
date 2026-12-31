@@ -483,7 +483,7 @@ FILE_SYSCALL(sys_file_replace)
  * a3 the path below it, a4/a5 per op. */
 FILE_SYSCALL(sys_file_beneath)
 {
-    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_DETAILS)
+    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_RIGHTS)
         return -EINVAL;
     uint32_t op = (uint32_t)a1;
     /* What each op takes; the rest must be 0. */
@@ -491,12 +491,14 @@ FILE_SYSCALL(sys_file_beneath)
                    op == FILE_BENEATH_DETAILS ||
                    op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE ||
                    op == FILE_BENEATH_SYMLINK || op == FILE_BENEATH_READLINK ||
-                   op == FILE_BENEATH_CHMOD;
+                   op == FILE_BENEATH_CHMOD || op == FILE_BENEATH_CHOWN ||
+                   op == FILE_BENEATH_RIGHTS;
     bool same_as = op == FILE_BENEATH_OPEN && (a4 & FILE_SAME_AS) != 0;
     bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS ||
                    op == FILE_BENEATH_REPLACE || op == FILE_BENEATH_UNLINK ||
                    op == FILE_BENEATH_RENAME ||
-                   op == FILE_BENEATH_READLINK || same_as;
+                   op == FILE_BENEATH_READLINK || op == FILE_BENEATH_CHOWN ||
+                   op == FILE_BENEATH_RIGHTS || same_as;
     if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
         return -EINVAL;
     if (op == FILE_BENEATH_OPEN &&
@@ -511,8 +513,18 @@ FILE_SYSCALL(sys_file_beneath)
     if ((op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS) && a5 > 1)
         return -EINVAL;
     if ((op == FILE_BENEATH_SYMLINK && a4 == 0) || (op == FILE_BENEATH_READLINK && (a4 == 0 || a5 == 0)) ||
-        (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)))
+        (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)) ||
+        (op == FILE_BENEATH_CHOWN && (a4 > UINT32_MAX || a5 > UINT32_MAX)) ||
+        (op == FILE_BENEATH_RIGHTS && a4 == 0))
         return -EINVAL;
+    /* RIGHTS (F1): the request, copied once; its checks are vfs's. */
+    struct file_rights rights;
+    if (op == FILE_BENEATH_RIGHTS) {
+        if (copy_from_user(&rights, (const void *)a4, sizeof rights) < 0)
+            return -EFAULT;
+        if (rights.reserved != 0)
+            return -EINVAL;
+    }
     struct file_replace_expect expect;
     /* REPLACE: what `to` must be; UNLINK and RENAME (K820): what `path`
      * must be. (vfs checks reserved and the nanoseconds.) */
@@ -606,6 +618,22 @@ FILE_SYSCALL(sys_file_beneath)
                 result = -EFAULT;
             break;
         case FILE_BENEATH_CHMOD:   result = vfs_chmod_beneath(base, path, (uint32_t)a4); break;
+        case FILE_BENEATH_CHOWN:
+            result = vfs_chown_beneath(base, path, (uint32_t)a4, (uint32_t)a5);
+            break;
+        case FILE_BENEATH_RIGHTS: {
+            /* The held file: any handle to it (only its identity is
+             * compared, as FILE_SAME_AS); it stays held for the call. */
+            struct kobject *held_object = NULL;
+            result = handle_get(&self()->handles, handle_from_user(a5), KOBJECT_FILE, 0,
+                                &held_object, NULL);
+            if (result == 0) {
+                result = vfs_rights_beneath(base, path, vfs_file_from_object(held_object),
+                                            rights.mode, rights.uid, rights.gid);
+                kobject_put(held_object);
+            }
+            break;
+        }
         }
         kobject_put(object);
     }
@@ -656,19 +684,12 @@ FILE_SYSCALL(sys_chdir)
     UNUSED3(a2, a3, a4); (void)a5;
     char typed[FILE_PATH_MAX], path[FILE_PATH_MAX];
     int err = user_path(a1, typed);
-    /* Kept with its links resolved, like `pwd -P` (fs/vfs.h). */
+    /* Kept with its links resolved, like `pwd -P`; x on a directory: may
+     * it be the working one (abi/file.h). The same checks as a terminal's
+     * and a new program's folder (vfs_work_folder, K1217). */
+    struct cred cred = cred_current();
     if (err == 0)
-        err = vfs_realpath(typed, true, path);
-    struct file_info info;
-    if (err == 0)
-        err = vfs_stat(path, &info);
-    if (err == 0 && info.type != FILE_TYPE_DIR)
-        err = -ENOTDIR;
-    if (err == 0) {
-        /* x on a directory: may it be the working one (abi/file.h). */
-        struct cred cred = cred_current();
-        err = cred_check(&cred, &info, ACCESS_EXEC);
-    }
+        err = vfs_work_folder(&cred, typed, path);
     if (err == 0)
         process_set_cwd(self(), path);
     return err;

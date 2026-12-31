@@ -318,11 +318,45 @@ static void body(struct ktest_context *ktest_ctx)
     KCHECK_EQ(sum(other, 0, other->sectors), other_all);
 }
 
+/*
+ * Keep files' setup is the real one (vault_setup): it takes the homes from
+ * where they are now. On the test run's FAT32 system disk that is /disk,
+ * and a finished setup would write /disk's Kovalen/ENCRYPTED note and wipe
+ * its Kovalen/Home and System for every later test (vault_test.c,
+ * homes_calls_set_up_a_partition_and_change_the_recovery_key, found by the
+ * K1186 test). /home goes into memory first and back at the end.
+ * 1: it was on a disk (path in `was`), 0: it wasn't, <0: it can't move.
+ */
+static int homes_off_the_system_disk(char *was, size_t size)
+{
+    if (!homes_where(was, size))
+        return 0;
+    int err = homes_to_memory();
+    return err < 0 ? err : 1;
+}
+
+static void homes_back_on_the_system_disk(struct ktest_context *ktest_ctx, int moved,
+                                          const char *was)
+{
+    char where[FILE_PATH_MAX];
+    homes_test_choose();
+    KCHECK(!vault_noted_missing());     /* no note left on the system disk */
+    if (moved == 1) {
+        KCHECK(homes_where(where, sizeof where));
+        KCHECK_STR_EQ(where, was);
+    }
+}
+
 KTEST(keepfiles_offers_and_sets_up_only_the_boot_stick)
 {
     accounts_test_mode(true);
-    keepfiles_test_mode(true);
     KCHECK(!vault_scan());
+    char homes_were[FILE_PATH_MAX];
+    int homes_moved = homes_off_the_system_disk(homes_were, sizeof homes_were);
+    KCHECK(homes_moved >= 0);
+    if (homes_moved < 0)
+        return;
+    keepfiles_test_mode(true);
     memset(&media, 0, sizeof media);
     stick = new_disk("ktkstick", STICK);
     nvme = new_disk("ktknvme", STICK);
@@ -337,8 +371,9 @@ KTEST(keepfiles_offers_and_sets_up_only_the_boot_stick)
     drop_disk(&other);
     bootdisk_pretend(NULL);
     keepfiles_test_mode(false);
-    KCHECK(!vault_scan());
-    homes_refresh();
+    bool vault_left = vault_scan();
+    homes_back_on_the_system_disk(ktest_ctx, homes_moved, homes_were);
+    KCHECK(!vault_left);
 }
 
 /*
@@ -466,8 +501,13 @@ static void gated_body(struct ktest_context *ktest_ctx)
 KTEST(keepfiles_sets_up_the_boot_stick_without_usbdisk_rw)
 {
     accounts_test_mode(true);
-    keepfiles_test_mode(true);
     KCHECK(!vault_scan());
+    char homes_were[FILE_PATH_MAX];
+    int homes_moved = homes_off_the_system_disk(homes_were, sizeof homes_were);
+    KCHECK(homes_moved >= 0);
+    if (homes_moved < 0)
+        return;
+    keepfiles_test_mode(true);
     memset(&media, 0, sizeof media);
     stick = new_disk("ktkstick", STICK);
     nvme = new_disk("ktknvme", 16u * 2048);
@@ -481,8 +521,9 @@ KTEST(keepfiles_sets_up_the_boot_stick_without_usbdisk_rw)
     drop_disk(&other);
     bootdisk_pretend(NULL);
     keepfiles_test_mode(false);
-    KCHECK(!vault_scan());
-    homes_refresh();
+    bool vault_left = vault_scan();
+    homes_back_on_the_system_disk(ktest_ctx, homes_moved, homes_were);
+    KCHECK(!vault_left);
 }
 
 /*
@@ -573,8 +614,13 @@ static void boot_only_body(struct ktest_context *ktest_ctx)
 KTEST(keepfiles_unmounts_only_the_sticks_boot_partitions)
 {
     accounts_test_mode(true);
-    keepfiles_test_mode(true);
     KCHECK(!vault_scan());
+    char homes_were[FILE_PATH_MAX];
+    int homes_moved = homes_off_the_system_disk(homes_were, sizeof homes_were);
+    KCHECK(homes_moved >= 0);
+    if (homes_moved < 0)
+        return;
+    keepfiles_test_mode(true);
     memset(&media, 0, sizeof media);
     stick = new_disk("ktkbig", BIG_STICK);
     other = new_disk("ktkother", 40u * 2048);
@@ -590,8 +636,9 @@ KTEST(keepfiles_unmounts_only_the_sticks_boot_partitions)
     drop_disk(&other);
     bootdisk_pretend(NULL);
     keepfiles_test_mode(false);
-    KCHECK(!vault_scan());
-    homes_refresh();
+    bool vault_left = vault_scan();
+    homes_back_on_the_system_disk(ktest_ctx, homes_moved, homes_were);
+    KCHECK(!vault_left);
 }
 
 /* START's password answers (security review, 23 December 2026): before,

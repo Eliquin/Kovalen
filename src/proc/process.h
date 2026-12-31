@@ -478,6 +478,11 @@ struct process {
      * parent, the window's program, is never asked to. Set at spawn,
      * never changed. */
     bool               terminal_shell;
+    /* It wrote text for the screen only (CONSOLE_WRITE_SCREEN_ONLY: the
+     * recovery key, /bin/homes): its end wipes that text from the screen
+     * and the scrollback (console_forget_secrets, K1220). Set by its own
+     * system call, read at its end. */
+    bool               secret_on_screen;
     /* Signals (proc/signal.h): actions, what is pending for the whole
      * process, a polite stop in progress. Under signals.lock. */
     struct process_signals signals;
@@ -976,7 +981,8 @@ struct process *process_init_get(void);
 bool process_unstoppable(const struct process *p);
 /* The shutdown (shell/power.h, its PROGRAMS phase): from here on no
  * program starts - every spawn, the kernel's own too, is refused with
- * -EBUSY - so the programs it stops are all there are (audit 13).
+ * -ESHUTTINGDOWN (K1106; -EBUSY before) - so the programs it stops are
+ * all there are (audit 13).
  * false opens the door again (the tests only: a real shutdown ends in
  * the power going). */
 void process_spawns_close(bool closed);

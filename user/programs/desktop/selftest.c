@@ -577,6 +577,30 @@ static void jobs_checks(const char *root, const char *service)
     CHECK(!there(dest, "f2.txt") && !there(dest, "f6.txt"), "the cancelled ones are not");
     CHECK(there(src, "f1.txt"), "a copy leaves the original");
 
+    /* Deletes: at most TRASH_JOBS_AT_ONCE workers, the rest wait (audit
+     * 15, r3 F12: each used to start a thread at once). All called off
+     * before they do anything. */
+    jobs_hold(true);
+    struct desk_job *trash_jobs[5];
+    size_t del_started = 0;
+    for (int i = 0; i < 5; i++) {
+        const char *one[] = { file[0] };
+        trash_jobs[i] = jobs_add_trash(one, 1);
+        CHECK(trash_jobs[i] != NULL, "delete %d added", i + 1);
+    }
+    for (int i = 0; i < 5; i++)
+        del_started += trash_jobs[i] != NULL && trash_jobs[i]->started;
+    CHECK(del_started == TRASH_JOBS_AT_ONCE, "%lu of 5 deletes started, at most %d",
+          (unsigned long)del_started, TRASH_JOBS_AT_ONCE);
+    for (int i = 0; i < 5; i++)
+        jobs_cancel(trash_jobs[i]);
+    jobs_hold(false);
+    n = hand_back(h, 8);
+    CHECK(n == 5 && !jobs_busy(), "the five deletes handed back: %lu", (unsigned long)n);
+    for (size_t i = 0; i < n; i++)
+        CHECK(h[i].cancelled, "a cancelled delete did nothing");
+    CHECK(there(src, "f1.txt"), "nothing was deleted");
+
     /* A taken name is never overwritten. The person's "ask" (the
      * default): it waits for them in Transfers. */
     const char *again[] = { file[0] };

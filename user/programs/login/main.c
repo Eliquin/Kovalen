@@ -12,8 +12,10 @@
  *
  * TWO STAGES (owner, 25 December 2026):
  *
- *   FIRST      the desktop picture, sharp (the lock screen's curtain's
- *              backdrop, backdrop.c), a small "Log in" button centred low,
+ *   FIRST      the desktop picture blurred, with the face - the day, the
+ *              clock (hours and minutes), the date and the calendar - as
+ *              on the lock screen's curtain (owner, 31 December 2026:
+ *              face.c, backdrop.c), a small "Log in" button centred low,
  *              and in the bottom-right corner a row of four items, as on
  *              Windows 11's sign-in screen: the keyboard layout, the
  *              network, accessibility and power, each opening a small menu
@@ -27,8 +29,10 @@
  *              exists yet, so a password typed here blind goes nowhere and
  *              is never shown. Any key shows the focus ring (a click hides
  *              it, as kui does).
- *   SIGN-IN    the same picture blurred exactly as the lock screen's
- *              sign-in (backdrop.c makes both, once), and the steps below.
+ *   SIGN-IN    the same blurred picture as the lock screen's sign-in
+ *              (backdrop.c makes it once, before the first frame), and
+ *              the steps below. The first stage's clock is drawn again
+ *              when a minute turns (only its box: minute_tick).
  *              Esc in an empty name field, or LOGIN_IDLE_MS (the lock
  *              screen's 30 s) without a key, a click or a mouse movement,
  *              goes back to the first stage, and everything typed is wiped.
@@ -248,8 +252,10 @@ bool login_backdrop_load(struct login_backdrop *b, const char *path, int32_t wid
     return made;
 }
 
-/* The sharp backdrop for this screen's size; the blur is made when the
- * sign-in is first shown (enter_sign_in), or now if it is up. */
+/* The backdrop for this screen's size, blurred at once: both stages
+ * show the blurred picture (owner, 31 December 2026). The blur is made
+ * once per size, before the first frame; what it costs is said once in
+ * the log (the first frame waits for it). */
 static void paint_background(void)
 {
     struct gfx_surface *s = surface();
@@ -257,8 +263,52 @@ static void paint_background(void)
         login_backdrop_set(&backdrop, NULL, s->width, s->height);
     else
         login_backdrop_load(&backdrop, DEFAULT_WALLPAPER, s->width, s->height);
-    if (stage == LOGIN_STAGE_SIGN_IN)
-        login_backdrop_blur(&backdrop);
+    uint64_t start = uptime_ms();
+    bool blurred = login_backdrop_blur(&backdrop);
+    static bool told;
+    if (headless == NULL && !told && backdrop.have_sharp) {
+        told = true;
+        if (blurred)
+            printf("login: the blurred picture (%dx%d) took %llu ms\n", (int)s->width,
+                   (int)s->height, (unsigned long long)(uptime_ms() - start));
+        else
+            printf("login: no memory for the blurred picture: the sharp one is shaded\n");
+    }
+}
+
+/* THE FACE'S CLOCK (face.c): the time the first stage shows. The self-
+ * test's screen shows the golden moment, so its pictures don't follow the
+ * clock. Returns what changed: 0 nothing, 1 the minute, 2 the day (or
+ * whether the time is known). */
+static int read_time(void)
+{
+    struct date_time t;
+    bool known = true;
+    if (headless != NULL) {
+        login_face_golden_time(&t);
+    } else {
+        int64_t seconds = 0;
+        known = unix_time(&seconds) == 0 && seconds > 0;
+        if (known)
+            time_from_unix(seconds, &t);
+    }
+    int changed = 0;
+    if (known != view.time_known || (known && (t.year != view.time.year ||
+                                               t.month != view.time.month ||
+                                               t.day != view.time.day)))
+        changed = 2;
+    else if (known && (t.hour != view.time.hour || t.minute != view.time.minute))
+        changed = 1;
+    view.time_known = known;
+    if (known)
+        view.time = t;
+    return changed;
+}
+
+/* When to look at the clock again: just after the next minute begins. */
+static uint64_t next_minute_at(void)
+{
+    return uptime_ms() + login_face_tick_ms(view.time_known ? view.time.second : 0);
 }
 
 static void present(void)
@@ -488,8 +538,9 @@ static void go_to(enum step to)
     step = to;
 }
 
-/* Into the sign-in, at its first step, every field empty. The blur is
- * made here the first time (backdrop.c), never per frame. */
+/* Into the sign-in, at its first step, every field empty. The blur was
+ * made before the first frame (paint_background); asking again costs
+ * nothing, and makes it if there was no memory then. */
 static void enter_sign_in(void)
 {
     wipe(name);
@@ -520,6 +571,7 @@ static void leave_sign_in(void)
     view.menu = LOGIN_MENU_NONE;
     view.message[0] = '\0';
     stage = LOGIN_STAGE_FIRST;
+    read_time();                        /* the face shows now, not then */
 }
 
 /* LOGIN_IDLE_MS after the last key or click in the sign-in (not while
@@ -1083,8 +1135,36 @@ static void prepare(void)
     have_k_picture = gfx_image_load(LOGIN_AVATAR, &k_picture, NULL) == 0;
     login_randomness_read(&randomness);
     stage = LOGIN_STAGE_FIRST;
+    read_time();
     paint_background();
     draw();
+}
+
+/* A new minute in the first stage: only the clock is drawn again (its box
+ * holds every time: face.c), clipped, and only it is sent to the screen;
+ * a new day draws everything (the day word, the date, the calendar). */
+static void minute_tick(void)
+{
+    int changed = read_time();
+    if (stage != LOGIN_STAGE_FIRST || changed == 0)
+        return;
+    if (changed == 2 || window == NULL) {
+        draw();
+        return;
+    }
+    struct login_face_look look;
+    struct login_face face;
+    login_welcome_face(&view, &look, &face);
+    struct gfx_surface *s = surface();
+    struct gfx_rect area = gfx_rect_intersect(face.clock_area, gfx_surface_rect(s));
+    if (!face.shown || area.w <= 0 || area.h <= 0) {
+        draw();
+        return;
+    }
+    gfx_set_clip(s, area);
+    login_draw_welcome(s, &backdrop, &view);
+    gfx_reset_clip(s);
+    wm_window_present(window, &area, 1);
 }
 
 /* ------------------------------------------------- the self-test's way -- */
@@ -1176,6 +1256,7 @@ int main(int argc, char **argv)
     prepare();
     uint64_t next_look = uptime_ms() + RANDOMNESS_POLL_MS;
     uint64_t next_net = uptime_ms() + NETWORK_POLL_MS;
+    uint64_t next_minute = next_minute_at();
     for (;;) {
         struct wm_event e;
         /* While the field shakes, a frame every step; while a wait runs,
@@ -1189,6 +1270,10 @@ int main(int argc, char **argv)
         if (stage == LOGIN_STAGE_FIRST) {
             /* The corner's network item follows the link (the panel's pace). */
             uint64_t until = next_net > now ? next_net - now : 0;
+            if (until < timeout)
+                timeout = until;
+            /* The face's clock: at the next minute (face.c). */
+            until = next_minute > now ? next_minute - now : 0;
             if (until < timeout)
                 timeout = until;
         }
@@ -1217,6 +1302,10 @@ int main(int argc, char **argv)
         }
         if (idle_back(uptime_ms()))
             draw();
+        if (uptime_ms() >= next_minute) {
+            minute_tick();
+            next_minute = next_minute_at();
+        }
         if (stage == LOGIN_STAGE_FIRST && uptime_ms() >= next_net) {
             next_net = uptime_ms() + NETWORK_POLL_MS;
             if (read_network())

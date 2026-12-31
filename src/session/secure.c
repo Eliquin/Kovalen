@@ -10,7 +10,17 @@
  *     and the input on top of the desktop (session_is_secure_screen), and
  *     ask LOGIN_UNLOCK and LOGIN_SECURE_INFO;
  *   - why it was started: ATTENTION (Ctrl+Alt+Del: Lock, Sign out,
- *     Cancel) or LOCKED.
+ *     Cancel), LOCKED, or ROOT (K1400: a root dialog's request - who asks,
+ *     for what, root's password; session/rootprompt.c keeps the request).
+ *
+ * ROOT REQUESTS (audit 15 r3 F1, owner 31 December 2026)
+ * Root's password is typed here, never into the desktop: the thread
+ * starts the secure screen for a waiting request (after a lock and a
+ * Ctrl+Alt+Del, which come first), holds the input from that moment as
+ * Ctrl+Alt+Del does, and ends the screen when the request ends on its own
+ * (time-out, the asking program or the dialog gone: rootprompt_tick). A
+ * lock, the rescue console or a logout refuses the request; a screen that
+ * ends without an answer (Cancel, a crash) refuses it too.
  *
  * FAIL CLOSED
  * While locked, the display and the input HOLD (display_hold,
@@ -30,6 +40,7 @@
  */
 #include "session/session.h"
 #include "session/secure.h"
+#include "session/rootprompt.h"
 #include "proc/process.h"
 #include "proc/accounts.h"
 #include "proc/syscall_display.h"
@@ -57,6 +68,9 @@ static struct spinlock secure_lock = SPINLOCK_INIT("secure screen");
 /* Under secure_lock. */
 static bool            locked;
 static int             mode;            /* LOGIN_SECURE_* of the one running */
+static uint64_t        screen_request;  /* LOGIN_SECURE_ROOT: the one root
+                                         * request it was started for (K1400
+                                         * review F4); 0 for any other mode */
 static int64_t         screen_pid;      /* the secure screen; 0: none       */
 static struct process *screen;          /* held (SPAWN_HOLD) while it runs  */
 static bool            attention;       /* Ctrl+Alt+Del not yet looked at   */
@@ -65,6 +79,11 @@ static uint64_t        fails[FAILS_MAX];/* uptimes of ends while locked     */
 static bool            giving_up;       /* logout asked: hold until it's done */
 static bool            attention_hold;  /* Ctrl+Alt+Del held the input      */
 static uint64_t        session_round;   /* +1 at each logout (K984)         */
+/* LOGIN_LOCK_LOOK (owner, 31 December 2026; K580): the locked person's
+ * choices the curtain follows, as the desktop last gave them; the
+ * defaults until it does, and again after a logout. */
+static struct login_lock_look lock_look;
+static bool            lock_look_given;
 
 static struct semaphore wake = SEMAPHORE_INIT(wake, 0, "secure screen");
 static bool started;
@@ -96,6 +115,9 @@ static void on_attention(void)
     attention_hold = true;
     input_secure_hold(true);
     spin_unlock_irqrestore(&secure_lock, f);
+    /* A root request on the secure screen takes root's password only
+     * after this key (K1400 review F1): noted there, from here only. */
+    rootprompt_attention();
     semaphore_up(&wake);
 }
 
@@ -124,7 +146,7 @@ static bool desktop_session(void)
 }
 
 /* Start the secure screen for `why` (secure_lock NOT held). */
-static int start_screen(int why)
+static int start_screen(int why, uint64_t request)
 {
     static const char *const secure_argv[] = { SECURE_PROGRAM, "--secure" };
     const char *const *argv = test_argv != NULL ? test_argv : secure_argv;
@@ -133,6 +155,7 @@ static int start_screen(int why)
     struct process *p = NULL;
     uint64_t f = spin_lock_irqsave(&secure_lock);
     mode = why;                         /* before it can ask */
+    screen_request = why == LOGIN_SECURE_ROOT ? request : 0;
     unlocked_by_it = false;
     spin_unlock_irqrestore(&secure_lock, f);
     int err = process_spawn_as(argv[0], argv, argc, NULL, "/", SPAWN_NEW_GROUP | SPAWN_HOLD,
@@ -147,7 +170,9 @@ static int start_screen(int why)
     __atomic_store_n(&screen_pid, process_pid(p), __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&secure_lock, f);
     klog_info("Session: the secure screen started (process %ld, %s)", process_pid(p),
-              why == LOGIN_SECURE_LOCKED ? "locked" : "Ctrl+Alt+Del");
+              why == LOGIN_SECURE_LOCKED ? "locked"
+              : why == LOGIN_SECURE_ROOT ? "root's password"
+                                         : "Ctrl+Alt+Del");
     return 0;
 }
 
@@ -203,12 +228,15 @@ static void give_up(const char *why)
     session_request_logout();
 }
 
+static void start_root_screen(uint64_t request);
+
 /* One look at everything (the thread). */
 static void tick(void)
 {
     if (session_rescue_active()) {
         /* The rescue console has the computer; nothing of ours runs. */
         __atomic_store_n(&attention, false, __ATOMIC_RELEASE);
+        rootprompt_refuse(-ECANCELED, "the rescue console took the computer");
         stop_screen();
         release_attention_hold();
         return;
@@ -235,6 +263,8 @@ static void tick(void)
          * stayed listed as a zombie) and SPAWN_HOLD's. */
         process_release(p);
         process_put(p);
+        /* A root request it showed and nobody answered: refused. */
+        rootprompt_screen_ended();
         if (EXIT_IS_CRASH(code))
             klog_warn("Session: the secure screen crashed (%s)%s",
                       exception_name_of(EXIT_CRASH_VECTOR(code)),
@@ -264,6 +294,7 @@ static void tick(void)
         giving_up = false;
         memset(fails, 0, sizeof fails);
         spin_unlock_irqrestore(&secure_lock, f);
+        rootprompt_logged_out();
         stop_screen();
         if (was)
             set_hold(false);
@@ -271,21 +302,59 @@ static void tick(void)
         return;
     }
 
+    /* A root request's deadlines and its programs (rootprompt.c). */
+    rootprompt_tick();
     f = spin_lock_irqsave(&secure_lock);
     bool running = screen != NULL;
+    bool root_screen = running && mode == LOGIN_SECURE_ROOT;
+    uint64_t root_request = screen_request;
     bool want_locked = locked && !giving_up;
     bool waiting_logout = giving_up;
     spin_unlock_irqrestore(&secure_lock, f);
+    if (root_screen && !rootprompt_showing(root_request)) {
+        /* Its request ended (time-out, the asker or the dialog gone), or
+         * the one on is not the one it was started for: the screen goes;
+         * the next tick sees it ended and lifts the hold. It never takes
+         * another request (K1400 review F4). */
+        stop_screen();
+        return;
+    }
     if (running || waiting_logout)
         return;                         /* the one that runs got the key */
+    uint64_t waiting = 0;
     if (want_locked) {
-        if (start_screen(LOGIN_SECURE_LOCKED) < 0)
+        if (start_screen(LOGIN_SECURE_LOCKED, 0) < 0)
             give_up("the secure screen can't start while the session is locked");
-    } else if (asked && desktop_session() && start_screen(LOGIN_SECURE_ATTENTION) == 0) {
+    } else if (asked && desktop_session() && start_screen(LOGIN_SECURE_ATTENTION, 0) == 0) {
         /* The secure screen has the input; its end lifts the hold. */
+    } else if (rootprompt_wanted(&waiting)) {
+        start_root_screen(waiting);
     } else {
         release_attention_hold();       /* no screen to take the keys */
     }
+}
+
+/* A root request waits (rootprompt.c): its secure screen. The input is
+ * held from now, as after Ctrl+Alt+Del, so nothing typed reaches the
+ * program under it until the screen has the keys; the screen's end lifts
+ * the hold (tick). No desktop session, or no screen: refused. */
+static void start_root_screen(uint64_t request)
+{
+    if (!desktop_session()) {
+        rootprompt_refuse(-EPIPE, "no desktop session");
+        release_attention_hold();
+        return;
+    }
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    attention_hold = true;
+    input_secure_hold(true);
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (start_screen(LOGIN_SECURE_ROOT, request) < 0) {
+        rootprompt_refuse(-EIO, "the secure screen can't start");
+        release_attention_hold();
+        return;
+    }
+    rootprompt_screen_started(__atomic_load_n(&screen_pid, __ATOMIC_ACQUIRE), request);
 }
 
 static int secure_thread(void *unused)
@@ -317,9 +386,24 @@ void session_secure_start(void)
     input_set_attention_handler(on_attention);
 }
 
+void session_secure_wake(void)
+{
+    semaphore_up(&wake);
+}
+
 bool session_is_secure_screen(int64_t pid)
 {
     return pid != 0 && pid == __atomic_load_n(&screen_pid, __ATOMIC_ACQUIRE);
+}
+
+uint64_t session_secure_root_request(int64_t pid)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    bool yes = pid != 0 && screen != NULL && pid == __atomic_load_n(&screen_pid, __ATOMIC_ACQUIRE) &&
+               mode == LOGIN_SECURE_ROOT;
+    uint64_t request = yes ? screen_request : 0;
+    spin_unlock_irqrestore(&secure_lock, f);
+    return request;
 }
 
 bool session_locked(void)
@@ -361,9 +445,14 @@ static int lock_now(void)
     uint64_t f = spin_lock_irqsave(&secure_lock);
     bool was = locked;
     locked = true;
-    if (screen != NULL)
+    if (screen != NULL) {
         mode = LOGIN_SECURE_LOCKED;     /* the one that runs asks again */
+        screen_request = 0;             /* and answers no root request */
+    }
     spin_unlock_irqrestore(&secure_lock, f);
+    /* A root request waiting or on the screen is refused: the screen that
+     * showed it now asks for the person's own password (K1400). */
+    rootprompt_refuse(-ECANCELED, "the session was locked");
     /* Covered at once - before the secure screen even starts. */
     set_hold(true);
     if (!was)
@@ -386,6 +475,71 @@ int64_t session_secure_info(int64_t caller_pid, struct login_info *user_info)
     if (copy_to_user(user_info, &out, sizeof out) < 0)
         return -EFAULT;
     return why;
+}
+
+/* ---------------------------------------------------- the curtain's look -- */
+
+static void lock_look_default(struct login_lock_look *out)
+{
+    memset(out, 0, sizeof *out);
+    out->version = LOGIN_LOCK_LOOK_VERSION;
+    out->flags = LOGIN_LOCK_LOOK_24H;   /* desktop_prefs.h: format_24h's default */
+    out->week_start = 1;                /* Monday                                */
+    out->date_format = 0;               /* dmy                                   */
+}
+
+bool session_lock_look_valid(const struct login_lock_look *look)
+{
+    return look->version == LOGIN_LOCK_LOOK_VERSION &&
+           (look->flags & ~LOGIN_LOCK_LOOK_ALL) == 0 &&
+           (look->week_start == 1 || look->week_start == 6 || look->week_start == 7) &&
+           look->date_format <= 2 && look->reserved == 0;
+}
+
+int session_lock_look_store(const struct login_lock_look *look)
+{
+    if (!session_lock_look_valid(look))
+        return -EINVAL;
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    lock_look = *look;
+    lock_look_given = true;
+    spin_unlock_irqrestore(&secure_lock, f);
+    return 0;
+}
+
+void session_lock_look_current(struct login_lock_look *out)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    if (lock_look_given)
+        *out = lock_look;
+    else
+        lock_look_default(out);
+    spin_unlock_irqrestore(&secure_lock, f);
+}
+
+int session_lock_look_set(int64_t caller_pid, const struct login_lock_look *look_user)
+{
+    if (caller_pid == 0 || caller_pid != session_desktop_pid())
+        return -EPERM;
+    if (!session_user(NULL, 0, NULL))
+        return -ENOENT;
+    struct login_lock_look look;
+    if (copy_from_user(&look, look_user, sizeof look) < 0)
+        return -EFAULT;
+    return session_lock_look_store(&look);
+}
+
+int session_secure_look(int64_t caller_pid, struct login_lock_look *look_user)
+{
+    if (!session_is_secure_screen(caller_pid))
+        return -EPERM;
+    if (!session_user(NULL, 0, NULL))
+        return -ENOENT;
+    struct login_lock_look out;
+    session_lock_look_current(&out);
+    if (copy_to_user(look_user, &out, sizeof out) < 0)
+        return -EFAULT;
+    return 0;
 }
 
 int session_unlock(int64_t caller_pid, const char *password_user)
@@ -445,15 +599,54 @@ void session_secure_logged_out(void)
 {
     uint64_t f = spin_lock_irqsave(&secure_lock);
     session_round++;
+    lock_look_given = false;            /* the next person's own, or the defaults */
     bool was = locked || giving_up;
     locked = false;
     giving_up = false;
     memset(fails, 0, sizeof fails);
     spin_unlock_irqrestore(&secure_lock, f);
+    rootprompt_logged_out();
     stop_screen();
     if (was)
         set_hold(false);
     semaphore_up(&wake);
+}
+
+/* ------------------------------------------------------------ tests -- */
+
+/* Not in a release kernel (K1400 review F9; GNUmakefile's
+ * RELEASE_VARIANT_SOURCES): only the kernel tests call these, and they
+ * can make the kernel believe things - a lock nobody asked for, a program
+ * posing as the secure screen. A release kernel links without them; a
+ * caller outside the tests would fail its link. */
+#ifndef KOVALEN_RELEASE
+static bool posed;                      /* session_secure_test_pose's      */
+
+bool session_secure_test_pose(struct process *p, uint64_t request)
+{
+    if (p != NULL)
+        process_get(p);
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    bool ok = screen == NULL || posed;
+    struct process *old = NULL;
+    if (ok) {
+        old = screen;
+        screen = p;
+        posed = p != NULL;
+        __atomic_store_n(&screen_pid, p != NULL ? process_pid(p) : 0, __ATOMIC_RELEASE);
+        if (p != NULL)
+            mode = LOGIN_SECURE_ROOT;
+        screen_request = p != NULL ? request : 0;
+    }
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (!ok) {
+        if (p != NULL)
+            process_put(p);
+        return false;
+    }
+    if (old != NULL)
+        process_put(old);
+    return true;
 }
 
 void session_secure_test_program(const char *const *argv, size_t argc)
@@ -516,3 +709,4 @@ bool session_secure_test_gave_up(void)
     spin_unlock_irqrestore(&secure_lock, f);
     return gave_up;
 }
+#endif /* KOVALEN_RELEASE */

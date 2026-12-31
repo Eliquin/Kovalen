@@ -53,6 +53,9 @@
  *   suspendother PID  outside the foreground and not PID's ancestor:
  *               SCHED_SUSPEND of PID is refused as SIGNAL_SEND would be
  *               (audit 7, K970); exit 0 if so
+ *   printrelease  a SIGUSR1 handler that prints, the signal arriving
+ *               while printf gives the output lock back (stdio.c's test
+ *               hook): must finish, exit 0 (audit 14, M3: it hung)
  */
 #include "kovalen.h"
 
@@ -927,9 +930,38 @@ static int reap_order(const char *rounds_text)
     return wrong;
 }
 
+/* printrelease: stdio.c calls this while it gives the output lock back. */
+extern void (*stdio_release_hook_for_tests)(void);
+static volatile int print_handler_ran;
+
+static void print_handler(int signal, struct signal_info *info, struct signal_context *context)
+{
+    (void)signal; (void)info; (void)context;
+    printf("signaltest printrelease: the handler prints\n");
+    print_handler_ran++;
+}
+
+static void send_while_releasing(void)
+{
+    stdio_release_hook_for_tests = NULL;            /* once */
+    signal_send(getpid(), SIGUSR1);                 /* delivered on return */
+}
+
+static int print_at_release(void)
+{
+    if (signal_handle(SIGUSR1, print_handler, 0) < 0)
+        return 2;
+    stdio_release_hook_for_tests = send_while_releasing;
+    printf("signaltest printrelease: the main code prints\n");
+    printf("signaltest printrelease: %s\n", print_handler_ran == 1 ? "passed" : "FAILED");
+    return print_handler_ran == 1 ? 0 : 1;
+}
+
 static int helper(int argc, char **argv)
 {
     const char *mode = argv[1];
+    if (strcmp(mode, "printrelease") == 0)
+        return print_at_release();
     if (strcmp(mode, "fgchild") == 0) {
         static const char *const sleeper[] = { "spin", "sleep" };
         int64_t g = spawn("spin", sleeper, 2);

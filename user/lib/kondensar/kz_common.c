@@ -90,6 +90,7 @@ void kz_limits_default(struct kz_limits *limits)
     limits->max_entries = KZ_DEFAULT_MAX_ENTRIES;
     limits->max_ratio = KZ_DEFAULT_MAX_RATIO;
     limits->ratio_from_bytes = KZ_DEFAULT_RATIO_FROM;
+    limits->max_name_bytes = KZ_DEFAULT_MAX_NAME_BYTES;
 }
 
 void kz_open_options_default(struct kz_open_options *options)

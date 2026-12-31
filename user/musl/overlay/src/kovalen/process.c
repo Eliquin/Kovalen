@@ -8,7 +8,8 @@
  * posix_spawn (process/posix_spawn.c) comes here with its file actions
  * already applied to the child's standard descriptors; execve is spawn,
  * wait, then exit with the child's status (docs/MUSL.md: the pid changes,
- * which a program that exec's itself can see; debt K240).
+ * which a program that exec's itself can see; debt K240), the stand-in
+ * forwarding signals and closing close-on-exec descriptors meanwhile.
  */
 #include "kovalen_impl.h"
 
@@ -198,12 +199,115 @@ hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
 	return pid;
 }
 
+/*
+ * execve's stand-in (audit 14). With no exec in place, the caller stays
+ * as the child's stand-in until the child ends, and exits with its
+ * status. What it does meanwhile to look like the program it "became":
+ *   - every signal it may catch and is not ignoring is sent on to the
+ *     child (a supervisor's SIGTERM to the pid it started reaches the
+ *     real program), by a forwarder installed before the spawn - one
+ *     that comes before the child's pid is known is kept and sent on
+ *     once it is. Not SIGKILL and SIGSTOP (nobody can catch them: the
+ *     stand-in ends and the child goes on - docs/MUSL.md 5.6, debt K1240), SIGCHLD
+ *     (the child's own ending), SIGMEMORY (the kernel's word to this
+ *     program) and musl's internal 32-34. An ignored signal stays
+ *     ignored, as exec keeps it. A fault of the stand-in's own threads
+ *     is never forwarded: the default comes back and the fault ends it.
+ *   - its close-on-exec descriptors are closed, as exec closes them (a
+ *     lock held through one is let go).
+ * Its other threads and timers still run: only an exec in the kernel
+ * could end them (debt K1240).
+ */
+hidden void __restore_rt(void);
+
+static long standin_child;              /* the child, once known */
+static uint64_t standin_early;          /* signals that came before */
+static uint64_t standin_set;            /* the forwarded signals */
+static struct signal_action standin_old[SIGNAL_MAX + 1];
+
+static void standin_forward(int sig, struct signal_info *ki, struct signal_context *kc)
+{
+	(void)kc;
+	if (ki->code == SIGNAL_FROM_FAULT) {
+		struct signal_action dfl;
+		__builtin_memset(&dfl, 0, sizeof dfl);
+		KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &dfl, 0);
+		return;                 /* runs the instruction again: ends */
+	}
+	long child = __atomic_load_n(&standin_child, __ATOMIC_ACQUIRE);
+	if (child <= 0) {
+		__atomic_fetch_or(&standin_early, SIGNAL_BIT(sig), __ATOMIC_ACQ_REL);
+		return;
+	}
+	if (ki->code == SIGNAL_FROM_QUEUE)
+		KV4(SYS_SIGNAL, SIGNAL_SEND_VALUE, child, sig, ki->value);
+	else
+		KV3(SYS_SIGNAL, SIGNAL_SEND, child, sig);
+}
+
+static int standin_forwards(int sig)
+{
+	return sig != SIGKILL && sig != 19 /* SIGSTOP */ && sig != SIGCHLD && sig != SIGMEMORY &&
+	       (sig < 32 || sig > 34);
+}
+
+static void standin_install(void)
+{
+	struct signal_action fwd;
+	__builtin_memset(&fwd, 0, sizeof fwd);
+	fwd.handler = (uint64_t)(unsigned long)standin_forward;
+	fwd.restorer = (uint64_t)(unsigned long)__restore_rt;
+	fwd.mask = ~0ull;               /* one forward at a time */
+	__atomic_store_n(&standin_child, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&standin_early, 0, __ATOMIC_RELEASE);
+	standin_set = 0;
+	for (int sig = 1; sig <= SIGNAL_MAX; sig++) {
+		if (!standin_forwards(sig))
+			continue;
+		if (KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, 0, &standin_old[sig]) < 0 ||
+		    standin_old[sig].handler == SIGNAL_IGNORE)
+			continue;
+		if (KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &fwd, 0) == 0)
+			standin_set |= SIGNAL_BIT(sig);
+	}
+}
+
+/* The spawn failed: the program goes on as it was, with what came
+ * meanwhile delivered to it now. */
+static void standin_remove(void)
+{
+	for (int sig = 1; sig <= SIGNAL_MAX; sig++)
+		if (standin_set & SIGNAL_BIT(sig))
+			KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &standin_old[sig], 0);
+	uint64_t early = __atomic_exchange_n(&standin_early, 0, __ATOMIC_ACQ_REL);
+	long self = KV0(SYS_GETPID);
+	for (int sig = 1; sig <= SIGNAL_MAX; sig++)
+		if (early & SIGNAL_BIT(sig))
+			KV3(SYS_SIGNAL, SIGNAL_SEND, self, sig);
+}
+
 hidden long __kv_execve(const char *path, char *const *argv, char *const *envp)
 {
+	standin_install();
 	long pid = __kv_spawn(path, argv, envp, 0, 0, 0);
-	if (pid < 0)
+	if (pid < 0) {
+		standin_remove();
 		return pid;
+	}
 	/* From here on this program is only the child's stand-in. */
+	__atomic_store_n(&standin_child, pid, __ATOMIC_RELEASE);
+	uint64_t early = __atomic_exchange_n(&standin_early, 0, __ATOMIC_ACQ_REL);
+	for (int sig = 1; sig <= SIGNAL_MAX; sig++)
+		if (early & SIGNAL_BIT(sig))
+			KV3(SYS_SIGNAL, SIGNAL_SEND, pid, sig);
+	for (int fd = 0; fd < KV_FD_MAX; fd++) {
+		unsigned long long e = __kv_fd_get(fd);
+		if (e != 0 && (KV_FD_FLAGS(e) & KV_FDF_CLOEXEC))
+			__kv_close(fd);
+	}
+	/* This thread takes the forwarded signals (any thread may: the
+	 * forwarder runs wherever one lands). */
+	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_UNBLOCK, &standin_set, 0);
 	int code = 0;
 	long r;
 	do
@@ -288,8 +392,20 @@ hidden long __kv_sched(long n, long a, long b, long c)
 			mask[i / 64] |= 1ul << (i % 64);
 		return bytes;
 	}
-	case L_sched_setaffinity:
-		return 0;               /* accepted, not enforced */
+	case L_sched_setaffinity: {
+		/* Kovalen does not pin threads (K240): a mask of every
+		 * processor (what getaffinity says) changes nothing and is
+		 * accepted; any narrower one would be a success that pins
+		 * nothing, so it is EINVAL (audit 14; it used to be 0). */
+		long cpus = cpu_count();
+		const unsigned char *mask = (const unsigned char *)c;
+		if (b < 0 || !mask)
+			return -KE_INVAL;
+		for (long i = 0; i < cpus; i++)
+			if (i / 8 >= b || !(mask[i / 8] & (1u << (i % 8))))
+				return -KE_INVAL;
+		return 0;
+	}
 	case L_sched_getscheduler:
 		return L_SCHED_OTHER;
 	case L_sched_getparam:
@@ -480,16 +596,144 @@ struct kv_fdop {
 #define FDOP_FCHDIR 5
 #define L_POSIX_SPAWN_SETPGROUP 2
 
-/* Join folder and path into out (FILE_PATH_MAX). */
-static void join(const char *folder, const char *path, char *out)
+/* Join folder and path into out (FILE_PATH_MAX); -ENAMETOOLONG rather
+ * than a cut path that would name another file (audit 14). */
+static long join(const char *folder, const char *path, char *out)
 {
 	long n = 0;
-	for (; folder[n] && n < FILE_PATH_MAX - 2; n++)
+	for (; folder[n]; n++) {
+		if (n >= FILE_PATH_MAX - 2)
+			return -KE_NAMETOOLONG;
 		out[n] = folder[n];
+	}
 	out[n++] = '/';
-	for (long i = 0; path[i] && n < FILE_PATH_MAX - 1; i++)
+	for (long i = 0; path[i]; i++) {
+		if (n >= FILE_PATH_MAX - 1)
+			return -KE_NAMETOOLONG;
 		out[n++] = path[i];
+	}
 	out[n] = 0;
+	return 0;
+}
+
+/*
+ * What the file actions have made so far (audit 14). std: our
+ * descriptors the child's 0-2 name (-1: none). extra: files an addopen
+ * opened as the child's descriptor 3 or up - never passed on (Kovalen
+ * gives a program only 0-2), but a later adddup2 from that number must
+ * find them, not our own descriptor of the same number. opened: every
+ * descriptor the actions opened here; one nothing names any more is
+ * closed when room is needed, and all are closed at the end - none
+ * leaks, however many actions there are (it used to keep 16 and leak
+ * the rest). closed: the child's descriptors 3 and up an addclose closed
+ * (fresh review of audit 14, N2): a later adddup2 from such a number
+ * fails with EBADF, as in the child on Linux, instead of finding our own
+ * descriptor of that number. A bitmap, so no number of addcloses runs
+ * out of room.
+ */
+#define SPAWN_EXTRA   16
+#define SPAWN_OPENED  24
+#define SPAWN_CLOSED_WORDS (KV_FD_MAX / (8 * sizeof(unsigned long)))
+struct spawn_fds {
+	int std[3];
+	struct { int child, ours; } extra[SPAWN_EXTRA];
+	int extra_count;
+	int opened[SPAWN_OPENED];
+	int opened_count;
+	unsigned long closed[SPAWN_CLOSED_WORDS];
+};
+
+static void spawn_mark_closed(struct spawn_fds *s, int fd, int closed)
+{
+	if (fd < 3 || fd >= KV_FD_MAX)
+		return;                         /* (no descriptor that high exists) */
+	unsigned long bit = 1ul << (fd % (8 * sizeof(unsigned long)));
+	if (closed)
+		s->closed[fd / (8 * sizeof(unsigned long))] |= bit;
+	else
+		s->closed[fd / (8 * sizeof(unsigned long))] &= ~bit;
+}
+
+static int spawn_is_closed(const struct spawn_fds *s, int fd)
+{
+	return fd >= 3 && fd < KV_FD_MAX &&
+	       (s->closed[fd / (8 * sizeof(unsigned long))] >> (fd % (8 * sizeof(unsigned long)))) & 1;
+}
+
+static int spawn_named(const struct spawn_fds *s, int fd)
+{
+	for (int i = 0; i < 3; i++)
+		if (s->std[i] == fd)
+			return 1;
+	for (int i = 0; i < s->extra_count; i++)
+		if (s->extra[i].ours == fd)
+			return 1;
+	return 0;
+}
+
+/* Keep `fd` (opened here) to close at the end; -ENOMEM (fd closed) only
+ * if more than SPAWN_OPENED are named at once - which 3 + SPAWN_EXTRA
+ * can't reach. */
+static long spawn_keep(struct spawn_fds *s, int fd)
+{
+	if (s->opened_count == SPAWN_OPENED) {
+		int kept = 0;
+		for (int i = 0; i < s->opened_count; i++) {
+			if (spawn_named(s, s->opened[i]) || s->opened[i] == fd)
+				s->opened[kept++] = s->opened[i];
+			else
+				__kv_close(s->opened[i]);
+		}
+		s->opened_count = kept;
+	}
+	if (s->opened_count == SPAWN_OPENED) {
+		__kv_close(fd);
+		return -KE_NOMEM;
+	}
+	s->opened[s->opened_count++] = fd;
+	return 0;
+}
+
+/* Our descriptor behind the child's `fd` as the actions left it. */
+static int spawn_source(const struct spawn_fds *s, int fd)
+{
+	if (fd >= 0 && fd < 3)
+		return s->std[fd];
+	for (int i = 0; i < s->extra_count; i++)
+		if (s->extra[i].child == fd)
+			return s->extra[i].ours;
+	return spawn_is_closed(s, fd) ? -1 : fd;
+}
+
+/* The child's `fd` names `ours` (-1: closed). */
+static long spawn_set(struct spawn_fds *s, int fd, int ours)
+{
+	if (fd < 0)
+		return -KE_BADF;
+	if (fd < 3) {
+		s->std[fd] = ours;
+		return 0;
+	}
+	spawn_mark_closed(s, fd, ours < 0);
+	for (int i = 0; i < s->extra_count; i++) {
+		if (s->extra[i].child == fd) {
+			if (ours < 0)
+				s->extra[i] = s->extra[--s->extra_count];
+			else
+				s->extra[i].ours = ours;
+			return 0;
+		}
+	}
+	if (ours < 0)
+		return 0;
+	/* Remembered: a descriptor the actions opened, and one of ours
+	 * dup'ed to 3 or up under another number (the child's `fd` then
+	 * names `ours`, not our own `fd`; fresh review of audit 14, N3). */
+	if (s->extra_count == SPAWN_EXTRA)
+		return -KE_NOMEM;
+	s->extra[s->extra_count].child = fd;
+	s->extra[s->extra_count++].ours = ours;
+	return 0;
 }
 
 /* posix_spawn (process/posix_spawn.c): the file actions, oldest first
@@ -498,29 +742,35 @@ static void join(const char *folder, const char *path, char *out)
 hidden long __kv_posix_spawn(const char *path, const struct kv_fdop *first, int flags, int pgrp,
                              char *const argv[], char *const envp[])
 {
-	int std[3] = { 0, 1, 2 };   /* our descriptors the child's 0-2 name; -1: none */
-	int opened[16], opened_count = 0;
+	struct spawn_fds s;
+	s.std[0] = 0;
+	s.std[1] = 1;
+	s.std[2] = 2;
+	s.extra_count = 0;
+	s.opened_count = 0;
+	__builtin_memset(s.closed, 0, sizeof s.closed);
 	char cwd[FILE_PATH_MAX], scratch[FILE_PATH_MAX];
 	int have_cwd = 0;
 	long r = 0;
 	for (const struct kv_fdop *op = first; op && r >= 0; op = op->prev) {
 		switch (op->cmd) {
 		case FDOP_CLOSE:
-			if (op->fd >= 0 && op->fd < 3)
-				std[op->fd] = -1;
+			r = spawn_set(&s, op->fd, -1);
 			break;
 		case FDOP_DUP2: {
-			int src = op->srcfd >= 0 && op->srcfd < 3 ? std[op->srcfd] : op->srcfd;
-			if (src >= 0 && !__kv_fd_get(src))
+			int src = spawn_source(&s, op->srcfd);
+			if (src < 0 || !__kv_fd_get(src))
 				r = -KE_BADF;
-			else if (op->fd >= 0 && op->fd < 3)
-				std[op->fd] = src;
+			else
+				r = spawn_set(&s, op->fd, src);
 			break;
 		}
 		case FDOP_OPEN: {
 			const char *p = op->path;
 			if (have_cwd && p[0] != '/') {
-				join(cwd, p, scratch);
+				r = join(cwd, p, scratch);
+				if (r < 0)
+					break;
 				p = scratch;
 			}
 			long fd = __kv_openat(-100, p, op->oflag, op->mode);
@@ -528,16 +778,16 @@ hidden long __kv_posix_spawn(const char *path, const struct kv_fdop *first, int 
 				r = fd;
 				break;
 			}
-			if (opened_count < 16)
-				opened[opened_count++] = (int)fd;
-			if (op->fd >= 0 && op->fd < 3)
-				std[op->fd] = (int)fd;
+			r = spawn_keep(&s, (int)fd);
+			if (r == 0)
+				r = spawn_set(&s, op->fd, (int)fd);
 			break;
 		}
 		case FDOP_CHDIR:
 			if (have_cwd && op->path[0] != '/') {
-				join(cwd, op->path, scratch);
-				r = __kv_resolve(-100, scratch, cwd);
+				r = join(cwd, op->path, scratch);
+				if (r == 0)
+					r = __kv_resolve(-100, scratch, cwd);
 			} else {
 				r = __kv_resolve(-100, op->path, cwd);
 			}
@@ -564,9 +814,9 @@ hidden long __kv_posix_spawn(const char *path, const struct kv_fdop *first, int 
 		}
 	}
 	if (r >= 0)
-		r = __kv_spawn(path, argv, envp, std, have_cwd ? cwd : 0,
+		r = __kv_spawn(path, argv, envp, s.std, have_cwd ? cwd : 0,
 		               (flags & L_POSIX_SPAWN_SETPGROUP) && pgrp == 0);
-	for (int i = 0; i < opened_count; i++)
-		__kv_close(opened[i]);
+	for (int i = 0; i < s.opened_count; i++)
+		__kv_close(s.opened[i]);
 	return r;
 }

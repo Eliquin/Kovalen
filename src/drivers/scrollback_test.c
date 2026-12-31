@@ -726,3 +726,108 @@ KTEST(screen_kept_kernel_lines_stay_in_order_without_duplicates)
     KCHECK(c.b2 > c.b3);
     KCHECK(c.b3 > c.bover);
 }
+
+/* ------------------------------------------ secrets are forgotten -- */
+
+/* K1220: scrollback_forget_flagged removes the flagged lines across the
+ * wrap-around point, keeps the rest in order, and leaves no cell of a
+ * forgotten line anywhere in the ring's memory. */
+KTEST(scrollback_forgets_secret_lines_and_wipes_their_memory)
+{
+    enum { W = 4, N = 5 };
+    struct sb_cell memory[W * N];
+    struct sb_cell line[W];
+    struct scrollback sb;
+    scrollback_init(&sb, memory, W, N);
+    struct sb_cell blank = sb_cell_make(' ', 1, 2);
+    /* Seven lines into five slots (the ring wraps): l2..l6 stay; l3 and
+     * l5 are secret, written with a 'Z' in every cell. */
+    for (int i = 0; i < 7; i++) {
+        bool secret = i == 3 || i == 5;
+        char text[5] = { secret ? 'Z' : 'l', (char)('0' + i), secret ? 'Z' : ' ',
+                         secret ? 'Z' : ' ', '\0' };
+        make_line(line, W, text, 7, 8);
+        scrollback_push_flags(&sb, line, W, blank, secret ? SB_LINE_SECRET : 0);
+    }
+    KCHECK_EQ(scrollback_forget_flagged(&sb, SB_LINE_SECRET), 2);
+    KCHECK_EQ(sb.count, 3);                     /* l2, l4, l6 */
+    KCHECK(line_starts(scrollback_line(&sb, 1), "l6"));
+    KCHECK(line_starts(scrollback_line(&sb, 2), "l4"));
+    KCHECK(line_starts(scrollback_line(&sb, 3), "l2"));
+    KCHECK(scrollback_line(&sb, 4) == NULL);
+    for (size_t i = 0; i < W * N; i++)
+        KCHECK(sb_cell_char(memory[i]) != 'Z');
+    /* Nothing flagged: nothing forgotten; the ring goes on as a ring. */
+    KCHECK_EQ(scrollback_forget_flagged(&sb, SB_LINE_SECRET), 0);
+    for (int i = 0; i < 3; i++) {
+        make_line(line, W, "nw", 7, 8);
+        scrollback_push(&sb, line, W, blank);
+    }
+    KCHECK_EQ(sb.count, N);
+    KCHECK(line_starts(scrollback_line(&sb, 5), "l4"));
+}
+
+struct secret_check {
+    bool     ready;
+    uint64_t back_secret_before;        /* SB-SECRET-1 in the history: != 0 */
+    uint64_t forgotten;
+    uint64_t back_secret_1, back_secret_2;  /* after: 0 */
+    uint64_t back_plain_1, back_plain_2;    /* the lines around: kept */
+    uint64_t offset_after;
+};
+
+static void secret_draw(void *context)
+{
+    struct secret_check *c = context;
+    c->ready = console_has_scrollback();
+    if (!c->ready)
+        return;
+    uint64_t rows = screen_rows();
+    /* One secret line scrolled into the history, one still on the screen. */
+    put("\x1b[0m\nSB-PLAIN-1\n");
+    screen_text_secret(true);
+    put("SB-SECRET-1 key");
+    screen_text_secret(false);
+    put("\n");
+    for (uint64_t i = 0; i < rows; i++)
+        put("\n");
+    c->back_secret_before = find_line("SB-SECRET-1", rows + 4);
+    put("SB-PLAIN-2\n");
+    screen_text_secret(true);
+    put("SB-SECRET-2 key\n");
+    screen_text_secret(false);
+    /* Scrolled back over it while it is forgotten: back to the live screen. */
+    screen_scroll_view(2);
+    c->forgotten = screen_forget_secrets();
+    c->offset_after = screen_scrollback_offset();
+    /* The window (with whatever is left of the second key's row) goes
+     * into the history, as `clear` would: no key there either. */
+    put("\f");
+    uint64_t within = screen_scrollback_count();
+    c->back_secret_1 = find_line("SB-SECRET-1", within);
+    c->back_secret_2 = find_line("SB-SECRET-2", within);
+    c->back_plain_1 = find_line("SB-PLAIN-1", within);
+    c->back_plain_2 = find_line("SB-PLAIN-2", within);
+}
+
+/* K1220: text drawn while secret (the recovery key, console_write_screen_
+ * only) can't be paged back to once screen_forget_secrets ran - neither
+ * from the history nor from what was still on the screen - while the
+ * lines around it stay. */
+KTEST(screen_forgets_secret_lines_on_the_screen_and_in_the_scrollback)
+{
+    struct secret_check c;
+    memset(&c, 0, sizeof c);
+    console_draw(secret_draw, &c);
+    if (!c.ready) {
+        kprintf("    (no screen with scrollback here: nothing to check)\n");
+        return;
+    }
+    KCHECK(c.back_secret_before != 0);
+    KCHECK(c.forgotten >= 2);           /* a row on the screen, a history line */
+    KCHECK_EQ(c.offset_after, 0);
+    KCHECK_EQ(c.back_secret_1, 0);
+    KCHECK_EQ(c.back_secret_2, 0);
+    KCHECK(c.back_plain_1 != 0);
+    KCHECK(c.back_plain_2 != 0);
+}

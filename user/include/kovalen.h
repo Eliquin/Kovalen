@@ -340,6 +340,16 @@ static inline long file_readlink_beneath(int base, const char *path, char *out, 
 { return KV_BENEATH(FILE_BENEATH_READLINK, base, path, (uintptr_t)out, size); }
 static inline int file_chmod_beneath(int base, const char *path, uint32_t mode)
 { return KV_BENEATH(FILE_BENEATH_CHMOD, base, path, mode, 0); }
+/* Root: give `path` (not a link: -ELOOP) to uid and gid (audit 14). */
+static inline int file_chown_beneath(int base, const char *path, uint32_t uid, uint32_t gid)
+{ return KV_BENEATH(FILE_BENEATH_CHOWN, base, path, uid, gid); }
+/* The owner (root only) and mode of `path`, only if it is the very file
+ * `held` is open on (else -ESTALE; a link: -ELOOP): a saver settles its
+ * still-open temporary with it (FILE_BENEATH_RIGHTS; FILE_RIGHTS_KEEP in
+ * a field leaves that part). */
+static inline int file_rights_beneath(int base, const char *path, int held,
+                                      const struct file_rights *rights)
+{ return KV_BENEATH(FILE_BENEATH_RIGHTS, base, path, (uintptr_t)rights, (uint64_t)held); }
 static inline int file_replace_ex(const char *from, const char *to, unsigned flags,
                                   const struct file_replace_expect *expect)
 { return (int)syscall4(SYS_FILE_REPLACE, from, to, flags, expect); }
@@ -380,15 +390,19 @@ static inline long getcwd(char *buffer, size_t capacity)
 /* ---------------------------------------------------------------------------
  * Saving a file safely (user/lib/safesave.c; docs/SAFE_SAVING.md). The
  * new content goes into a new file next to the old one (PATH.kvsave-N),
- * is synced (file_sync), gets the old file's permissions and then takes
- * the old one's place with file_replace. A failure at any step leaves the
+ * private (0600) while it is written, is synced (file_sync), gets the old
+ * file's permissions (and, saved by root, its owner and group) and then
+ * takes the old one's place with file_replace. A failure at any step leaves the
  * old file as it was; a power cut at any moment leaves PATH holding the
  * whole old file or the whole new one - on FAT32, exFAT and ext4 alike.
  * ------------------------------------------------------------------------- */
 struct file_save {
     int  handle;                        /* write the new content here    */
     bool replacing;                     /* PATH was there                */
-    uint32_t mode;                      /* ... with these permissions    */
+    uint32_t mode;                      /* ... with these permissions
+                                         * (0 before commit: keep the
+                                         * mode set on `temp`)           */
+    uint32_t uid, gid;                  /* ... this owner and group      */
     char path[FILE_PATH_MAX];
     char temp[FILE_PATH_MAX];
 };
@@ -406,9 +420,11 @@ void file_save_abort(struct file_save *s);
 /* The whole job for content in memory. */
 int  file_save_atomic(const char *path, const void *data, size_t size);
 /* Self-tests: make the next commit fail at a step (FILE_SAVE_FAIL_SYNC,
- * FILE_SAVE_FAIL_REPLACE) with -EIO, as a disk would; reset after use. */
+ * FILE_SAVE_FAIL_REPLACE, FILE_SAVE_FAIL_RIGHTS: setting the mode or
+ * owner) with -EIO, as a disk would; reset after use. */
 #define FILE_SAVE_FAIL_SYNC    1
 #define FILE_SAVE_FAIL_REPLACE 2
+#define FILE_SAVE_FAIL_RIGHTS  3
 extern int file_save_fail_step;
 
 /* File locks (abi/file.h, FILE LOCKS): advisory, held by the OPEN (this
@@ -571,6 +587,13 @@ static inline int login_lock(void)
  * and who is logged in (info->last_name). */
 static inline int login_secure_info(struct login_info *info)
 { return (int)syscall4(SYS_LOGIN, LOGIN_SECURE_INFO, 0, 0, info); }
+/* The session's desktop: the person's choices the lock screen's curtain
+ * follows (week start, date format, 12/24-hour clock, high contrast).
+ * The secure screen only: read them (the defaults until given). */
+static inline int login_lock_look(const struct login_lock_look *look)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_LOCK_LOOK, 0, 0, look); }
+static inline int login_secure_look(struct login_lock_look *out)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_SECURE_LOOK, 0, 0, out); }
 static inline int login_try(const char *name, const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
 static inline int logout(void)
@@ -1031,8 +1054,13 @@ static inline long audio_fade_out(unsigned ms)
 { return syscall3(SYS_AUDIO, AUDIO_FADE_OUT, ms, 0); }
 /* Queue all of `bytes`, sleeping while the buffer is full; then, if
  * `wait_until_played`, until the last sample has been played. 0 or an
- * error (util.c). */
+ * error (audio.c); -ETIMEDOUT when the device stops taking or playing
+ * samples (nothing taken for longer than the queue takes to play, and a
+ * second more). */
 int audio_play_all(const void *samples, size_t bytes, bool wait_until_played);
+/* The same with the two calls given (the tests pass a stalled device). */
+int audio_play_all_with(long (*play)(const void *, size_t), int (*info_of)(struct audio_info *),
+                        const void *samples, size_t bytes, bool wait_until_played);
 /* Write a pleasant two-note chime ("ding-dong", E5 then C5, like a door
  * bell) into `out`: up to `max_frames` stereo frames (AUDIO_CHIME_FRAMES
  * is all of it, one second). Returns the frames written (audio.c). */
@@ -1246,6 +1274,15 @@ void   malloc_get_stats(struct malloc_stats *out);
 /* Walk every block and verify all the checks; stops the program if the
  * heap is damaged. Returns the number of blocks checked. */
 size_t malloc_check(void);
+/* Give the RAM of free memory back to the kernel: the whole pages inside
+ * every free block (they come back, zeroed, when used again). Returns the
+ * bytes given back. What a program does when RAM is short (SIGMEMORY,
+ * abi/signal.h) - but not from the signal handler: malloc, free and this
+ * take a lock the interrupted code may hold. A handler calls
+ * malloc_release_soon() instead (async-signal-safe: it only sets a flag),
+ * and the next malloc, free or realloc does the release. */
+size_t malloc_release(void);
+void   malloc_release_soon(void);
 
 /* ---------------------------------------------------------------------------
  * Threads and locks (thread.c; the system calls are in abi/thread.h).

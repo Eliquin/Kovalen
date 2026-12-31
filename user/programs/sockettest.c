@@ -29,6 +29,12 @@
  *                          127.0.0.1: what must keep working with the
  *                          network switched off (netaccess_test.c)
  *
+ *   sockettest hosts       (as root; audit 14, L7) /config/hosts with an
+ *                          address token too long to be one and lines past
+ *                          the 16 KiB the client reads: neither may name a
+ *                          host. The file is put back as it was. Exit
+ *                          code = failures
+ *
  *   sockettest udp-send ADDRESS PORT COUNT SIZE
  *                          (for the per-app counters and cap, G7b:
  *                          src/net/fwguard_test.c) send COUNT datagrams of
@@ -435,6 +441,54 @@ static void test_udp(void)
     handle_close(w);
 }
 
+/* ------------------------------ one call without waiting (audit 14) -- */
+
+/* SOCKET_CALL_DONTWAIT: this call alone doesn't wait; the socket's own
+ * mode stays as it was. Only on the five data calls; any other bit
+ * above the operation, or the bit on another operation, is -EINVAL. */
+static void test_dontwait(void)
+{
+    int u = udp_open(0);
+    int v = udp_open(0);
+    CHECK(u >= 0 && v >= 0);
+    struct socket_address va;
+    socket_name(v, false, &va);
+    char b[16];
+    uint64_t op_recv = SOCKET_RECV | SOCKET_CALL_DONTWAIT;
+    EXPECT(syscall4(SYS_SOCKET, op_recv, v, b, sizeof b), -EAGAIN);
+    struct socket_address from;
+    EXPECT(syscall5(SYS_SOCKET, SOCKET_RECVFROM | SOCKET_CALL_DONTWAIT, (uint64_t)v,
+                    (uint64_t)b, sizeof b, (uint64_t)&from), -EAGAIN);
+    struct socket_datagram info;
+    EXPECT(syscall5(SYS_SOCKET, SOCKET_RECV_DATAGRAM | SOCKET_CALL_DONTWAIT, (uint64_t)v,
+                    (uint64_t)b, sizeof b, (uint64_t)&info), -EAGAIN);
+    /* The socket still blocks: a plain receive waits for its timeout. */
+    socket_setopt(v, SOCKET_OPT_RECV_TIMEOUT, 200);
+    uint64_t t0 = uptime_ms();
+    EXPECT(socket_recv(v, b, sizeof b), -EAGAIN);
+    CHECK(uptime_ms() - t0 >= 150);
+    /* Something there: a DONTWAIT receive takes it. */
+    EXPECT(socket_sendto(u, "hi", 2, LOOPBACK, va.port), 2);
+    sleep_ms(10);
+    EXPECT(syscall4(SYS_SOCKET, op_recv, v, b, sizeof b), 2);
+    struct socket_address to = { LOOPBACK, va.port, 0 };
+    EXPECT(syscall5(SYS_SOCKET, SOCKET_SENDTO | SOCKET_CALL_DONTWAIT, (uint64_t)u,
+                    (uint64_t)"x", 1, (uint64_t)&to), 1);
+    sleep_ms(10);
+    /* A non-blocking socket stays non-blocking after one. */
+    socket_setopt(v, SOCKET_OPT_NONBLOCK, 1);
+    EXPECT(syscall4(SYS_SOCKET, op_recv, v, b, sizeof b), 1);
+    EXPECT(socket_recv(v, b, sizeof b), -EAGAIN);
+    /* Refused: on other operations, and unknown bits. */
+    struct socket_address any = { 0 };
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_BIND | SOCKET_CALL_DONTWAIT, u, &any), -EINVAL);
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_LISTEN | SOCKET_CALL_DONTWAIT, u, 1), -EINVAL);
+    EXPECT(syscall4(SYS_SOCKET, SOCKET_RECV | (1u << 17), v, b, sizeof b), -EINVAL);
+    EXPECT(syscall4(SYS_SOCKET, (uint64_t)SOCKET_RECV | (1ull << 32), v, b, sizeof b), -EINVAL);
+    handle_close(u);
+    handle_close(v);
+}
+
 /* ----------------------------------------------------- the whole list -- */
 
 static void test_list_and_dns(void)
@@ -508,6 +562,103 @@ static void test_list_and_dns(void)
     /* No server there at all: refused. */
     o.port = 9;
     EXPECT(dns_lookup("example.org", &o, &r), -ECONNREFUSED);
+    /* An unbounded timeout (tcp_connect takes TIMEOUT_FOREVER) asks the
+     * server too: the deadline once wrapped round to the past, and every
+     * such lookup failed at once with -ETIMEDOUT, asking nobody (audit
+     * 14, L5). */
+    o.timeout_ms = TIMEOUT_FOREVER;
+    EXPECT(dns_lookup("example.org", &o, &r), -ECONNREFUSED);
+    CHECK(r.attempts >= 1);
+}
+
+/* ------------------------------------------------- the DNS cache, threads -- */
+
+/* A DNS "server" on loopback answering every A question about "nNN.test"
+ * with 10.99.0.NN, with a TTL of a minute - so answers go into the cache. */
+static volatile bool dns_server_stop;
+
+static int fake_dns_server(void *argument)
+{
+    int s = *(int *)argument;
+    socket_setopt(s, SOCKET_OPT_RECV_TIMEOUT, 100);
+    while (!dns_server_stop) {
+        uint8_t m[512 + 16];
+        struct socket_address from;
+        long n = socket_recvfrom(s, m, 512, &from);
+        if (n < 12 + 5 + 4 || m[12] < 2 || m[13] != 'n' || 12 + 1 + m[12] > n)
+            continue;                           /* a time-out, or not ours */
+        unsigned number = 0;
+        for (unsigned i = 14; i < 13u + m[12]; i++)
+            number = number * 10 + (unsigned)(m[i] - '0');
+        m[2] = 0x81;                            /* an answer, recursion asked */
+        m[3] = 0x80;                            /* ... and available, no error */
+        m[6] = 0;
+        m[7] = 1;                               /* one answer */
+        static const uint8_t record[] = { 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 99, 0 };
+        memcpy(m + n, record, sizeof record);
+        m[n + sizeof record] = (uint8_t)number;
+        socket_sendto(s, m, (size_t)n + sizeof record + 1, from.address, from.port);
+    }
+    return 0;
+}
+
+#define DNS_THREADS  4
+#define DNS_ROUNDS   400
+#define DNS_NAMES    48                         /* more than the cache's 32 */
+
+static uint16_t dns_server_port;
+static volatile int dns_wrong;
+
+static int dns_client_thread(void *argument)
+{
+    int number = (int)(intptr_t)argument;
+    struct dns_options o = { .server = LOOPBACK, .port = dns_server_port, .timeout_ms = 2000 };
+    for (int i = 0; i < DNS_ROUNDS; i++) {
+        int k = (number * 13 + i * 7) % DNS_NAMES;
+        char name[16];
+        snprintf(name, sizeof name, "n%d.test", k);
+        struct dns_lookup_result r;
+        int err = dns_lookup(name, &o, &r);
+        if (err != 0 || r.answer.count != 1 ||
+            r.answer.addresses[0] != NET_IPV4(10, 99, 0, (uint32_t)k)) {
+            printf("sockettest: FAILED: thread %d, %s: %d, %u address(es), first %x%s\n",
+                   number, name, err, (unsigned)r.answer.count,
+                   (unsigned)r.answer.addresses[0], r.from_cache ? " (cache)" : "");
+            __atomic_add_fetch(&dns_wrong, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The resolver's cache is the process's: threads resolving at once must
+ * each get their own name's address, never another's half-written entry
+ * (audit 14, R4-M3: no lock). Many names, so entries are replaced all the
+ * time while others read. */
+static void test_dns_cache_threads(void)
+{
+    int s = udp_open(0);
+    CHECK(s >= 0);
+    if (s < 0)
+        return;
+    struct socket_address where;
+    EXPECT(socket_name(s, false, &where), 0);
+    dns_server_port = where.port;
+    dns_server_stop = false;
+    thread_t server;
+    EXPECT(thread_create(&server, fake_dns_server, &s), 0);
+    thread_t clients[DNS_THREADS];
+    for (int i = 0; i < DNS_THREADS; i++)
+        EXPECT(thread_create(&clients[i], dns_client_thread, (void *)(intptr_t)i), 0);
+    for (int i = 0; i < DNS_THREADS; i++) {
+        int code = -1;
+        EXPECT(thread_join(clients[i], &code), 0);
+        EXPECT(code, 0);
+    }
+    dns_server_stop = true;
+    EXPECT(thread_join(server, NULL), 0);
+    EXPECT(dns_wrong, 0);
+    handle_close(s);
 }
 
 /* ------------------------------------------------------------ hold -- */
@@ -547,6 +698,66 @@ static int net_permission(void)
     if (tcp == -EACCES && udp == -EACCES && ping == -EACCES)
         return 10;
     return 20;
+}
+
+/* `sockettest hosts` (audit 14, L7): an over-long address token is not
+ * cut into another address, and the hosts file's lines past its 16 KiB
+ * limit - the one the limit cuts too - are not read. */
+#define HOSTS_PATH  "/config/hosts"
+#define HOSTS_LIMIT 16384               /* dns_client.c HOSTS_MAX_BYTES */
+static int hosts_limits(void)
+{
+    /* What is there now, to put back. */
+    char *old = NULL;
+    size_t old_size = 0;
+    bool had = false;
+    int f = file_open(HOSTS_PATH, FILE_READ);
+    if (f >= 0) {
+        had = true;
+        old = malloc(64 * 1024);
+        CHECK(old != NULL);
+        long n;
+        while (old != NULL && old_size < 64 * 1024 &&
+               (n = file_read(f, old + old_size, 64 * 1024 - old_size)) > 0)
+            old_size += (size_t)n;
+        handle_close(f);
+    }
+    char *text = malloc(HOSTS_LIMIT + 256);
+    CHECK(text != NULL);
+    if (text == NULL)
+        return failures;
+    size_t len = (size_t)snprintf(text, 256, "192.168.100.1000 cutaddr\n10.1.2.3 goodname # c\n");
+    /* Comment lines up to 14 bytes before the limit, then a line the
+     * limit cuts after "10.7.7.7 bound", then one wholly past it. */
+    size_t target = HOSTS_LIMIT - 14;
+    while (len < target) {
+        size_t line = target - len > 64 ? 64 : target - len;
+        memset(text + len, '#', line);
+        text[len + line - 1] = '\n';
+        len += line;
+    }
+    len += (size_t)snprintf(text + len, 256, "10.7.7.7 boundaryname\n10.9.9.9 farname\n");
+    EXPECT(file_save_atomic(HOSTS_PATH, text, len), 0);
+    free(text);
+
+    struct dns_options refusing = { .server = LOOPBACK, .port = 9, .timeout_ms = 300,
+                                    .no_cache = true };
+    struct dns_lookup_result r;
+    EXPECT(dns_lookup("goodname", &refusing, &r), 0);
+    CHECK(r.from_hosts && r.answer.count == 1 && r.answer.addresses[0] == NET_IPV4(10, 1, 2, 3));
+    /* Not from the hosts file: asked of the (refusing) server. */
+    EXPECT(dns_lookup("cutaddr", &refusing, &r), -ECONNREFUSED);
+    EXPECT(dns_lookup("bound", &refusing, &r), -ECONNREFUSED);
+    EXPECT(dns_lookup("boundaryname", &refusing, &r), -ECONNREFUSED);
+    EXPECT(dns_lookup("farname", &refusing, &r), -ECONNREFUSED);
+
+    if (had)
+        EXPECT(file_save_atomic(HOSTS_PATH, old != NULL ? old : "", old != NULL ? old_size : 0), 0);
+    else
+        EXPECT(file_delete(HOSTS_PATH), 0);
+    free(old);
+    printf("sockettest hosts: %d failure(s)\n", failures);
+    return failures;
 }
 
 static int outgoing(void)
@@ -697,6 +908,8 @@ int main(int argc, char **argv)
         return net_permission_child();
     if (argc == 2 && strcmp(argv[1], "out") == 0)
         return outgoing();
+    if (argc == 2 && strcmp(argv[1], "hosts") == 0)
+        return hosts_limits();
     if (argc == 2 && strcmp(argv[1], "loopback") == 0) {
         test_tcp_stream();
         test_udp();
@@ -709,7 +922,9 @@ int main(int argc, char **argv)
     test_accept_without_room();
     test_many_connections();
     test_udp();
+    test_dontwait();
     test_list_and_dns();
+    test_dns_cache_threads();
     if (failures == 0)
         printf("sockettest: all checks passed\n");
     return failures;

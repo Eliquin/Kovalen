@@ -101,6 +101,17 @@ KTEST(a_program_built_with_musl_runs_on_the_console)
     KCHECK_EQ(run(argv, 1, user, false), 0);
 }
 
+/* Audit 14: TLS too big for musl's built-in block makes __init_tls map
+ * one through the translation layer, whose C reads the stack canary
+ * before the main thread has its thread pointer: Kovalen's _start gives
+ * it a temporary one (crt_arch.h). Big TLS works, per thread. */
+KTEST(a_musl_program_with_big_thread_local_storage_starts)
+{
+    const char *argv[] = { "musltls" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(argv, 1, user, false), 0);
+}
+
 KTEST(a_program_built_with_musl_writes_to_a_redirected_output)
 {
     const char *argv[] = { "muslhello", "file" };
@@ -449,6 +460,19 @@ KTEST(musl_resolver_answers_localhost_names_itself)
 KTEST(musl_socket_send_after_shutdown_raises_sigpipe_unless_nosignal)
 {
     const char *argv[] = { "muslnet", "sigpipe" };
+    run_checks(ktest_ctx, "muslnet", argv, 2);
+}
+
+/* Audit 14 (r1 M3-M7): the socket layer's rules (`muslnet sockets`).
+ * sendfile without an offset on a socket that fills moves the file by
+ * what was sent; recvmmsg's MSG_WAITFORONE returns after the first
+ * datagram and its timeout is looked at per datagram; writev, readv and
+ * sendmsg keep a UDP datagram whole (EMSGSIZE past 65535); MSG_DONTWAIT
+ * is the call's alone (a blocking reader beside it never sees EAGAIN);
+ * recvmsg and epoll_wait work on 16 KiB thread stacks. */
+KTEST(musl_socket_calls_keep_datagrams_whole_and_dontwait_per_call)
+{
+    const char *argv[] = { "muslnet", "sockets" };
     run_checks(ktest_ctx, "muslnet", argv, 2);
 }
 

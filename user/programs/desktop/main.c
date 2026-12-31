@@ -39,6 +39,7 @@
 #include "desktop_prefs.h"
 #include "startup.h"
 #include "lib/time.h"
+#include "gates.h"
 
 struct desktop desktop;
 
@@ -49,6 +50,7 @@ struct client clients[MAX_CLIENTS];
 #define RETRY_MS        10      /* a busy program's backlog: try again    */
 #define REAP_MS         1000    /* look for finished children this often  */
 #define SETTINGS_MS     2000    /* look for changed settings this often    */
+#define WALLPAPER_START_WAIT_MS 2000 /* the first picture, before the first frame */
 #define WALLPAPER_DEFAULT "/res/wallpaper.png"
 
 /* ============================================================ clients == */
@@ -61,39 +63,18 @@ struct client *client_of(int64_t pid)
     return NULL;
 }
 
-/* Messages a busy program can miss without harm: a pointer movement with
- * no buttons changing and no wheel (the next one says where the pointer
- * is anyway), and a key's auto-repeat (the key is still down; the user
- * just gets a few fewer repeats). */
-static bool is_droppable(const void *message, size_t size)
-{
-    /* A drag moving over a busy window: the next one says where it is. */
-    const struct wm_header *h = message;
-    if (size == sizeof(struct wm_ev_drag) && h->type == WM_EV_DRAG_OVER)
-        return true;
-    const struct wm_ev_input *m = message;
-    if (size != sizeof *m || m->header.type != WM_EV_INPUT)
-        return false;
-    if (m->event.type == INPUT_EVENT_POINTER)
-        return m->event.changed == 0 && m->event.wheel == 0 && m->event.hwheel == 0;
-    return m->event.type == INPUT_EVENT_KEY && m->event.action == KEY_ACTION_REPEAT;
-}
-
 /* The file chooser's answers (portal.c): never lost to a busy program's
- * full backlog - they carry its file and end its request. They may use
- * the last BACKLOG_ANSWERS places, which nothing else may. A program has
- * at most WM_CHOOSE_OPEN_MAX requests open, each answered with up to two
- * path pieces and WM_EV_CHOSEN, then perhaps WM_EV_SAVED: 8. (A program
- * that sends bad requests gets more answers, and fills only its own.) */
+ * full backlog - the program would wait for an answer forever - so they
+ * may use the last BACKLOG_ANSWERS places, which nothing else may. A
+ * program has at most WM_CHOOSE_OPEN_MAX requests open, each answered
+ * with up to two path pieces and WM_EV_CHOSEN, then perhaps WM_EV_SAVED:
+ * 8. (A program that sends bad requests gets more answers, and fills
+ * only its own.) Before them, BACKLOG_EDGES places only for what changes
+ * a program's state for good (gates.h, BACKLOG: a key's release, the
+ * close, a new buffer; audit 15), and pointer moves and key repeats are
+ * dropped at once when the program is busy. */
 #define BACKLOG_ANSWERS (WM_CHOOSE_OPEN_MAX * 4)
-_Static_assert(BACKLOG_ANSWERS < BACKLOG, "room for the rest");
-
-static bool is_chooser_answer(const void *message, size_t size)
-{
-    const struct wm_header *h = message;
-    return size >= sizeof *h && (h->type == WM_EV_CHOSEN_PATH || h->type == WM_EV_CHOSEN ||
-                                 h->type == WM_EV_SAVED);
-}
+_Static_assert(BACKLOG_ANSWERS + BACKLOG_EDGES < BACKLOG, "room for the rest");
 
 /* Programs that broke the rules or can't keep up: dropped at the end of
  * the pass (not on the spot - we may be in the middle of walking the
@@ -119,7 +100,9 @@ static bool is_list_change(const void *message, size_t size)
 static void tell_list_lost(struct client *c)
 {
     /* (Only where an ordinary message fits: it would be lost otherwise.) */
-    if (c->list_lost == 0 || c->backlog_count >= BACKLOG - BACKLOG_ANSWERS ||
+    if (c->list_lost == 0 ||
+        c->backlog_count >= gates_backlog_limit(GATES_ORDINARY, BACKLOG, BACKLOG_ANSWERS,
+                                                BACKLOG_EDGES) ||
         doomed[c - clients])
         return;
     struct wm_ev_window_list_overflow m;
@@ -160,6 +143,13 @@ static void flush_backlog(struct client *c)
         }
     }
     tell_list_lost(c);
+    /* Buffers lost to the full backlog: asked again now there is room
+     * (windows.c makes each window a new one, sent as any resize). */
+    if (c->resize_owed && c->backlog_count < gates_backlog_limit(GATES_ORDINARY, BACKLOG,
+                                                                  BACKLOG_ANSWERS, BACKLOG_EDGES)) {
+        c->resize_owed = false;
+        windows_resize_owed(c);
+    }
 }
 
 void client_send(struct client *c, const void *message, size_t size, int handle)
@@ -201,12 +191,12 @@ void client_send_rights(struct client *c, const void *message, size_t size, int 
             return;
         }
     }
-    if (is_droppable(message, size) && handle < 0) {
+    enum gates_tier tier = gates_backlog_tier(message, size, handle >= 0);
+    if (tier == GATES_DROPPABLE) {
         c->dropped++;                   /* busy: it'll get the next one */
         return;
     }
-    if (c->backlog_count >= (is_chooser_answer(message, size) ? BACKLOG
-                                                                : BACKLOG - BACKLOG_ANSWERS)) {
+    if (c->backlog_count >= gates_backlog_limit(tier, BACKLOG, BACKLOG_ANSWERS, BACKLOG_EDGES)) {
         /*
          * Backlog full. A program that has read nothing for a long time
          * is hung (or hostile): cut it off, its windows go away. One that
@@ -222,6 +212,13 @@ void client_send_rights(struct client *c, const void *message, size_t size, int 
             c->dropped++;
             if (is_list_change(message, size))
                 winlist_lost(c);        /* told once there is room again */
+            /* A new buffer lost with its message: the window would stay at
+             * its old size until the next resize. Asked again once the
+             * backlog drains (flush_backlog). */
+            const struct wm_header *h = message;
+            if (size == sizeof(struct wm_ev_resize) && h->type == WM_EV_RESIZE &&
+                windows_resize_lost(c, h->window, ((const struct wm_ev_resize *)message)->serial))
+                c->resize_owed = true;
         }
         return;
     }
@@ -250,6 +247,8 @@ static void client_remove(struct client *c)
         c->backlog_count--;
     }
     tray_client_gone(c);
+    notify_client_gone(c);          /* its live islands (K1310 step 2) */
+    media_client_gone(c);           /* its media session (K1310 step 3) */
     dnd_client_gone(c);
     vkeys_client_gone(c);
     magnify_client_gone(c);         /* the lens goes with its program */
@@ -285,6 +284,30 @@ static bool client_dead(struct client *c)
     return handle_wait(&item, 1, 0) > 0 && (item.ready & (HANDLE_HUNG_UP | HANDLE_INVALID));
 }
 
+/* Programs whose refused hello is in the log already: once each while
+ * the desktop runs, so a program retrying can't fill the log. A ring: past
+ * HELLO_TOLD different programs, the oldest may be logged again. */
+#define HELLO_TOLD 16
+static char hello_told[HELLO_TOLD][PROCESS_DETAIL_TEXT_MAX];
+static unsigned hello_told_next;
+
+static void hello_refused(int handle, const char *path, int error, const char *rule)
+{
+    /* Said on its port (protocol.h, WM_HELLO: WM_EV_FAILED with request
+     * 0), so its wm library reports the reason at once instead of a
+     * time-out; then closed. */
+    struct wm_ev_failed f = { { WM_EV_FAILED, 0 }, 0, error };
+    (void)port_send(handle, &f, sizeof f, NO_HANDLE, 0);
+    handle_close(handle);
+    for (unsigned i = 0; i < HELLO_TOLD; i++)
+        if (strcmp(hello_told[i], path) == 0)
+            return;
+    strlcpy(hello_told[hello_told_next], path, sizeof hello_told[0]);
+    hello_told_next = (hello_told_next + 1) % HELLO_TOLD;
+    program_log(LOG_PROBLEM, "desktop: %s can't connect: %s (%s)", path, rule,
+                error_name(error));
+}
+
 static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
 {
     if (handle < 0)
@@ -302,20 +325,39 @@ static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
         handle_close(handle);
         return;
     }
-    struct client *c = NULL;
-    for (int i = 0; i < MAX_CLIENTS && c == NULL; i++)
-        if (!clients[i].used && !doomed[i])
-            c = &clients[i];
-    if (c == NULL) {
-        handle_close(handle);           /* too many programs */
-        return;
-    }
     /* Who it is, from the kernel: the window list's permission rule
-     * needs its user (protocol.h), the list shows its program's name. A
-     * program we can't look up (gone already) gets no connection. */
+     * needs its user (protocol.h), the list shows its program's name, the
+     * table's places go by its program file. A program we can't look up
+     * (gone already) gets no connection. */
     struct process_details details;
     if (process_details(pid, &details) < 0) {
         handle_close(handle);
+        return;
+    }
+    /* The table (audit 15): the last CLIENTS_RESERVED places only for the
+     * system's own programs this desktop started (the kernel's system
+     * flag, its parent, its path: never the name a program claims), and
+     * CLIENTS_PER_PROGRAM per program file. */
+    bool reserved = (details.flags & PROCESS_DETAIL_SYSTEM) && details.parent_pid == desktop.pid &&
+                    !(details.flags & PROCESS_DETAIL_AGENT) && gates_reserved_program(details.path);
+    unsigned used = 0, same = 0;
+    struct client *c = NULL;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].used || doomed[i]) {
+            used++;
+            if (clients[i].used && strcmp(clients[i].path, details.path) == 0)
+                same++;
+        } else if (c == NULL) {
+            c = &clients[i];
+        }
+    }
+    int admit = gates_client_admit(used, MAX_CLIENTS, CLIENTS_RESERVED, reserved, same,
+                                   CLIENTS_PER_PROGRAM);
+    if (admit < 0 || c == NULL) {
+        hello_refused(handle, details.path, admit < 0 ? admit : -ENFILE,
+                      admit == -EMFILE ? "that program has as many connections as one may"
+                                       : "the desktop's table is full (its last places are "
+                                         "kept for the system's own windows)");
         return;
     }
     memset(c, 0, sizeof *c);
@@ -323,6 +365,8 @@ static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
     c->pid = pid;
     c->port = handle;
     c->uid = details.uid;
+    c->system = (details.flags & PROCESS_DETAIL_SYSTEM) != 0;
+    strlcpy(c->path, details.path, sizeof c->path);
     const char *name = details.path;
     for (const char *p = details.path; *p != '\0'; p++)
         if (*p == '/')
@@ -522,6 +566,114 @@ static struct window *owned(struct client *c, uint32_t id)
 
 static void cursor_update(int32_t x, int32_t y);
 
+/* Agents whose refusal is in the log already, with the request: once per
+ * agent and request while the desktop runs (a ring, bounded). */
+#define AGENTS_TOLD 32
+static struct { uint32_t agent, type; } agents_told[AGENTS_TOLD];
+static unsigned agents_told_next;
+
+/* An agent's program asked for something only the person may (gates.h):
+ * refused, said in the log once with the rule, and answered where the
+ * request has an answer, so its library reports -EACCES at once. */
+static void agent_refused(int64_t pid, const void *data, size_t size, const char *rule)
+{
+    const struct wm_header *h = data;
+    uint32_t agent = desktop.sender_agent;
+    bool told = false;
+    for (unsigned i = 0; i < AGENTS_TOLD && !told; i++)
+        told = agents_told[i].agent == agent && agents_told[i].type == h->type;
+    if (!told) {
+        agents_told[agents_told_next].agent = agent;
+        agents_told[agents_told_next].type = h->type;
+        agents_told_next = (agents_told_next + 1) % AGENTS_TOLD;
+        program_log(LOG_PROBLEM, "desktop: agent %u's program (pid %ld) asked for request %u: "
+                    "refused, %s (docs/AGENTS.md 2.5)", agent, (long)pid, h->type, rule);
+    }
+    struct client *c = client_of(pid);
+    if (c == NULL || doomed[c - clients])
+        return;
+    if (h->type == WM_CREATE && size == sizeof(struct wm_create)) {
+        send_failed(c, ((const struct wm_create *)data)->request, -EACCES);
+    } else if (h->type == WM_WINDOW_ACTION && size == sizeof(struct wm_window_action)) {
+        struct wm_ev_action_done done;
+        memset(&done, 0, sizeof done);
+        done.header.type = WM_EV_ACTION_DONE;
+        done.header.window = h->window;
+        done.request = ((const struct wm_window_action *)data)->request;
+        done.error = -EACCES;
+        client_send(c, &done, sizeof done, -1);
+    } else if (h->type == WM_CHOOSE && size == sizeof(struct wm_choose)) {
+        const struct wm_choose *m = data;
+        struct wm_ev_chosen chosen;
+        memset(&chosen, 0, sizeof chosen);
+        chosen.header.type = WM_EV_CHOSEN;
+        chosen.request = m->request;
+        chosen.status = -EACCES;
+        chosen.mode = m->mode;
+        client_send(c, &chosen, sizeof chosen, -1);
+    }
+}
+
+/* WM_LOCK from a program (gates.h, LOCK): the kernel's facts gathered,
+ * the rule applied; a lock that goes ahead is in the log with who asked,
+ * a refusal with the rule (once per program and rule is enough: a loop
+ * asking is told once). */
+static struct {
+    bool     unlocked;
+    uint64_t unlocked_at;               /* the cover last went away         */
+    char     last_path[PROCESS_DETAIL_TEXT_MAX];    /* the last program locking */
+    uint64_t last_at;
+    char     refused_path[PROCESS_DETAIL_TEXT_MAX]; /* the last refusal told */
+    const char *refused_rule;
+} lock_asks;
+
+void lock_unlocked(void)
+{
+    lock_asks.unlocked = true;
+    lock_asks.unlocked_at = desktop.now;
+}
+
+static void lock_asked(int64_t pid)
+{
+    struct process_details d;
+    bool known = process_details(pid, &d) == 0;
+    struct client *c = client_of(pid);
+    struct window *active = window_active();
+    struct gates_lock_ask a = {
+        .agent = desktop.sender_agent != 0 || (known && (d.flags & PROCESS_DETAIL_AGENT)),
+        .uid = known ? d.uid : UINT32_MAX,
+        .desktop_uid = desktop.uid,
+        .connected = c != NULL && !doomed[c - clients],
+        .active = c != NULL && active != NULL && active->client == c,
+        .person_pressed = desktop.person_pressed,
+        .now = desktop.now,
+        .pressed_at = desktop.person_pressed_at,
+        .unlocked = lock_asks.unlocked,
+        .unlocked_at = lock_asks.unlocked_at,
+    };
+    const char *path = known ? d.path : "an ended program";
+    if (known && lock_asks.last_path[0] != '\0' && strcmp(lock_asks.last_path, d.path) == 0) {
+        a.asked_before = true;
+        a.asked_at = lock_asks.last_at;
+    }
+    const char *no = known ? gates_lock_refusal(&a) : "the program can't be looked up";
+    if (no != NULL) {
+        if (lock_asks.refused_rule != no || strcmp(lock_asks.refused_path, path) != 0) {
+            lock_asks.refused_rule = no;
+            strlcpy(lock_asks.refused_path, path, sizeof lock_asks.refused_path);
+            program_log(LOG_PROBLEM, "desktop: %s (pid %ld) asked to lock the screen: refused, "
+                        "%s (wm/protocol.h WM_LOCK)", path, (long)pid, no);
+        }
+        return;
+    }
+    strlcpy(lock_asks.last_path, d.path, sizeof lock_asks.last_path);
+    lock_asks.last_at = desktop.now;
+    lock_asks.refused_rule = NULL;      /* a refusal after this is news */
+    program_log(LOG_INFO, "desktop: locking the screen, asked by %s (pid %ld)", d.path,
+                (long)pid);
+    (void)lock_screen();
+}
+
 static void on_message(int64_t pid, void *data, size_t size, int handle)
 {
     const struct wm_header *h = data;
@@ -543,11 +695,24 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     /* transferk's port, and programs asking for it (transfers.c). */
     if (transfers_message(pid, data, size, handle))
         return;
+    /* An agent's program (the kernel's sender_agent): only what is
+     * labelled or refused for agents further on (gates.h, AGENTS; docs/
+     * AGENTS.md 2.5). It can't look the desktop up, but a person's program
+     * may hand it the port. */
+    if (desktop.sender_agent != 0) {
+        const char *no = gates_agent_refusal(h->type);
+        if (no != NULL) {
+            if (handle >= 0)
+                handle_close(handle);
+            agent_refused(pid, data, size, no);
+            return;
+        }
+    }
     /* Only hello, a big drag's start, a notification (its answer port)
      * and the portal's carry a handle. */
     int list = -1;
-    if (handle >= 0 && h->type == WM_DRAG_START_SHARED)
-        list = handle;                  /* dnd_start_shared takes it */
+    if (handle >= 0 && (h->type == WM_DRAG_START_SHARED || h->type == WM_MEDIA_ART))
+        list = handle;                  /* dnd_start_shared / media_message take it */
     else if (handle >= 0 && h->type != WM_NOTIFY)
         handle_close(handle);
     if (h->type == WM_NOTIFY) {
@@ -581,10 +746,13 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         return;
     }
     if (h->type == WM_LOCK) {
-        /* Settings' "Lock Now": like Super+L. Anyone may ask - locking
-         * hides the screen, and only the password opens it again. */
+        /* Settings' "Lock Now": like Super+L, but only as the kernel would
+         * lock for a program itself (gates.h, LOCK; audit 15): the
+         * person's program whose window they just used, not an agent, not
+         * again at once - so no program in the background can lock the
+         * person out of their screen as fast as they unlock it. */
         if (size == sizeof *h)
-            (void)lock_screen();
+            lock_asked(pid);
         return;
     }
     struct client *c = client_of(pid);
@@ -735,6 +903,20 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         }
         break;
     }
+    case WM_ISLAND_SET:
+    case WM_ISLAND_CLEAR:
+        /* Live islands (protocol.h, LIVE ISLANDS): checked, named and
+         * refused or kept in notify.c; a refusal comes back on c's port. */
+        notify_island_message(c, data, size);
+        break;
+    case WM_MEDIA_SET:
+    case WM_MEDIA_CLEAR:
+    case WM_MEDIA_ART:
+        /* Media sessions (protocol.h, MEDIA SESSIONS): checked, named and
+         * kept in media.c (an ART's memory with it); a refusal comes back
+         * on c's port. */
+        media_message(c, data, size, h->type == WM_MEDIA_ART ? list : -1);
+        break;
     case WM_TRAY_REMOVE: {
         const struct wm_tray_remove *m = data;
         if (size == sizeof *m)
@@ -1037,7 +1219,11 @@ static void on_pointer(const struct input_event *e)
         return;
     }
 
-    /* Snip's capture screen takes all of the pointer until it ends. */
+    /* Snip's capture screen takes all of the pointer until it ends - but
+     * never while the root dialog is up (audit 15: it ends at once, before
+     * any press of this pass can take a picture). */
+    if (snip_capturing() && portal_root_window() != NULL)
+        snip_screen_locked();
     if (snip_pointer(e)) {
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
@@ -1150,24 +1336,23 @@ static void on_key(const struct input_event *e)
     /* The media keys (K541; abi/input.h MEDIA KEYS) are past v1's
      * KEY_COUNT: a program built against v1 may size a table by it, so
      * none of them ever goes to a window. The volume keys are the
-     * desktop's (volume.c); the track keys go nowhere until a media
-     * session says which app plays (PLAN.md K541). */
+     * desktop's (volume.c); the track keys go to the media session
+     * shown, or the one that last played (media.c, K1310 step 3). */
     if (e->key >= KEY_COUNT) {
-        (void)volume_media_key(e);
+        if (!media_key(e))
+            (void)volume_media_key(e);
         return;
     }
-    /* Snip's capture screen takes every key but Super+L (snip.c). */
-    if (snip_key(e))
-        return;
-
-    /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
-     * that Win+D and friends don't. */
     /* The root dialog up (K484): every key is its, and none of the
-     * desktop's shortcuts work but Alt+F4, which closes it (= Cancel). */
+     * desktop's shortcuts work but Alt+F4, which closes it (= Cancel).
+     * First of every hook (audit 15: Snip's capture screen took keys
+     * before this and relied on its own later check). */
     struct window *root = portal_root_window();
     if (root != NULL) {
         super_alone = false;
         popup_close();
+        if (snip_capturing())
+            snip_screen_locked();       /* no capture while it is up */
         if (window_active() != root)
             window_activate(root);
         if (e->key == KEY_F4 && (e->modifiers & MOD_ALT) && e->action == KEY_ACTION_PRESS)
@@ -1176,6 +1361,12 @@ static void on_key(const struct input_event *e)
             windows_key(e);
         return;
     }
+    /* Snip's capture screen takes every key but Super+L (snip.c). */
+    if (snip_key(e))
+        return;
+
+    /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
+     * that Win+D and friends don't. */
     if (is_super(e->key)) {
         if (e->action == KEY_ACTION_PRESS)
             super_alone = true;
@@ -1378,6 +1569,36 @@ static bool read_input(void)
     }
 }
 
+/* ============================================================= the beat == */
+
+uint64_t desk_beat_after(uint64_t period)
+{
+    uint64_t at = desktop.now + (period > DESK_BEAT_EARLY_MS ? period - DESK_BEAT_EARLY_MS : 0);
+    return (at + DESK_BEAT_MS - 1) / DESK_BEAT_MS * DESK_BEAT_MS;
+}
+
+uint64_t desk_beat_wait(uint64_t period)
+{
+    uint64_t at = desk_beat_after(period);
+    return at > desktop.now ? at - desktop.now : 0;
+}
+
+/*
+ * A wait the loop is about to make, of a second or more, ends on the beat
+ * instead (up to DESK_BEAT_EARLY_MS early, or later by less than a beat):
+ * a time-out of a poll that counts "1000 ms from now" on its own clock
+ * (transferk's, transfers.c) is folded into the beat's wake-up. Shorter
+ * waits (animations, a pop-up's delay) are left alone.
+ */
+static uint64_t on_the_beat(uint64_t timeout)
+{
+    if (timeout == UINT64_MAX || timeout < DESK_BEAT_MS - DESK_BEAT_EARLY_MS)
+        return timeout;
+    if (timeout > UINT64_MAX / 2)
+        return timeout;
+    return desk_beat_wait(timeout);
+}
+
 /* =========================================================== start-up == */
 
 /*
@@ -1387,49 +1608,10 @@ static bool read_input(void)
  *                    "fit"     all of it, on the gradient (bands at the sides)
  *                    "stretch" the screen's shape, whatever the picture's
  * Behind it (and instead of it, when there is none or it can't be read) a
- * plain Windows 7-like blue gradient. Painted into the surface the desktop
- * keeps; nothing else changes, so a failure leaves a usable desktop.
+ * plain Windows 7-like blue gradient. The picture is decoded by a worker
+ * thread (wallpaper.c: an untrusted file never holds the main loop); the
+ * gradient shows until it is ready, and stays if it can't be shown.
  */
-static void paint_wallpaper(const char *file, const char *fit)
-{
-    struct gfx_surface *wp = &desktop.wallpaper;
-    gfx_fill_gradient(wp, gfx_surface_rect(wp), gfx_rgb(0x1B, 0x5A, 0x9C),
-                      gfx_rgb(0x0A, 0x24, 0x48), GFX_VERTICAL);
-    if (file[0] == '\0')
-        return;
-    struct gfx_surface image;
-    int err = gfx_image_load(file, &image, NULL);
-    if (err < 0) {
-        printf("desktop: can't show the wallpaper %s: %s\n", file, error_name(err));
-        return;
-    }
-    struct gfx_rect src = gfx_surface_rect(&image);
-    struct gfx_rect dst = gfx_surface_rect(wp);
-    int64_t lhs = (int64_t)image.width * desktop.height;
-    int64_t rhs = (int64_t)image.height * desktop.width;
-    if (strcmp(fit, "stretch") == 0) {
-        /* as it is: src and dst are both whole */
-    } else if (strcmp(fit, "fit") == 0) {
-        if (lhs > rhs) {                /* wider: bands above and below */
-            int32_t h = (int32_t)(rhs / image.width);
-            dst = gfx_rect_make(0, (desktop.height - h) / 2, desktop.width, h);
-        } else if (lhs < rhs) {         /* taller: bands at the sides   */
-            int32_t w = (int32_t)(lhs / image.height);
-            dst = gfx_rect_make((desktop.width - w) / 2, 0, w, desktop.height);
-        }
-    } else {                            /* "fill", and anything unknown */
-        if (lhs > rhs) {                /* wider: crop the sides        */
-            int32_t w = (int32_t)(rhs / desktop.height);
-            src = gfx_rect_make((image.width - w) / 2, 0, w, image.height);
-        } else if (lhs < rhs) {         /* taller: crop top and bottom  */
-            int32_t h = (int32_t)(lhs / desktop.width);
-            src = gfx_rect_make(0, (image.height - h) / 2, image.width, h);
-        }
-    }
-    if (src.w > 0 && src.h > 0 && dst.w > 0 && dst.h > 0)
-        gfx_blit_scaled(wp, dst, &image, src, GFX_SCALE_SMOOTH);
-    gfx_surface_free(&image);
-}
 
 /* Before the wallpapers became PNG files they were /res/wallpaper.bmp,
  * dusk.bmp and aurora.bmp; a setting saved then still finds its picture. */
@@ -1456,7 +1638,7 @@ static void update_wallpaper(void)
         return;
     strlcpy(desktop.wallpaper_shown, file, sizeof desktop.wallpaper_shown);
     strlcpy(desktop.wallpaper_fit, fit, sizeof desktop.wallpaper_fit);
-    paint_wallpaper(file, fit);
+    wallpaper_show(file, fit);          /* the gradient now, the picture later */
     damage_all();
 }
 
@@ -1467,9 +1649,14 @@ static bool load_wallpaper(void)
     /* No settings object (out of memory): the defaults, from the fallbacks. */
     desktop.settings = settings_open("desktop");
     desktop.system = settings_open(SYSTEM_PREFS_DOMAIN);
+    desk_settings_init();               /* a short lock wait (saving.c) */
     system_choices_refresh(true);       /* serial 1: differs from all-zero */
+    lock_look_send();                   /* the curtain follows the person (K580) */
     desktop.wallpaper_shown[0] = '\x01';  /* matches no file: paint now */
     update_wallpaper();
+    /* The first frame normally shows the picture; a slow or hostile file
+     * can't hold the start longer than this (it comes when it is ready). */
+    wallpaper_wait(WALLPAPER_START_WAIT_MS);
     return true;
 }
 
@@ -1557,6 +1744,8 @@ static void shut_down(void)
     handle_close(desktop.port);
     handle_close(desktop.input);
     gfx_display_close(&desktop.display);
+    wallpaper_stop();
+    desk_save_flush();                  /* choices still waiting to be saved */
     gfx_surface_free(&desktop.wallpaper);
     settings_close(desktop.settings);
     settings_close(desktop.system);
@@ -1605,6 +1794,15 @@ int main(int argc, char **argv)
                    strcmp(argv[2], "windows") == 0) {
             /* Where closed windows come back (K193), without a screen. */
             return windows_selftest();
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc == 3 &&
+                   strcmp(argv[2], "wallpaper") == 0) {
+            /* The wallpaper's worker (audit 15, r2 F4), without a screen. */
+            return wallpaper_selftest();
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc == 3 &&
+                   strcmp(argv[2], "saving") == 0) {
+            /* The choices saved after a burst, the short lock wait (audit
+             * 15, r4 X5), in /tmp. */
+            return saving_selftest();
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
@@ -1622,7 +1820,8 @@ int main(int argc, char **argv)
             return startup_apps_run(false, measure);
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
-                   "       desktop --selftest [trash-rename | places | jobs | windows]\n"
+                   "       desktop --selftest [trash-rename | places | jobs | windows | wallpaper |\n"
+                   "                          saving]\n"
                    "       desktop --selftest dialogs [--golden-out DIR]\n"
                    "       desktop --selftest shell [--golden-out DIR]\n"
                    "                         the desktop's dialogs and their pictures\n"
@@ -1642,8 +1841,8 @@ int main(int argc, char **argv)
     if (stats)
         stats_overlay_toggle();
 
-    uint64_t next_reap = desktop.now + REAP_MS;
-    uint64_t next_settings = desktop.now + SETTINGS_MS;
+    uint64_t next_reap = desk_beat_after(REAP_MS);
+    uint64_t next_settings = desk_beat_after(SETTINGS_MS);
     bool frames_shown = false, told_ready = false;
     while (!desktop.quit) {
         desktop.now = uptime_ms();
@@ -1694,6 +1893,15 @@ int main(int argc, char **argv)
         t = launcher_tick();            /* K1035: a drag's edge scrolling */
         if (t < timeout)
             timeout = t;
+        t = desk_save_tick();           /* choices saved after a burst (saving.c) */
+        if (t < timeout)
+            timeout = t;
+        t = wallpaper_tick();           /* a picture decoded by the worker */
+        if (t < timeout)
+            timeout = t;
+        t = portal_tick();              /* a root dialog's queued finish */
+        if (t < timeout)
+            timeout = t;
         if (desktop.now >= next_reap) {
             apps_reap();
             portal_reap();
@@ -1701,7 +1909,7 @@ int main(int argc, char **argv)
             portal_mic();
             portal_camera();
             portal_stop_key();
-            next_reap = desktop.now + REAP_MS;
+            next_reap = desk_beat_after(REAP_MS);
         }
         /* The root dialog holds the screen while it is up (K484): each
          * pass, after whatever the last batch of messages changed. */
@@ -1723,12 +1931,15 @@ int main(int argc, char **argv)
                 battery_settings_changed();
                 panel_settings_changed();
                 icons_settings_changed();   /* the saved places ([icons]) */
+                notify_settings_changed();  /* pop-ups, their place ([notifications]) */
             }
             system_choices_refresh(settings_refresh(desktop.system));
-            next_settings = desktop.now + SETTINGS_MS;
+            lock_look_send();               /* the curtain's look, if it changed */
+            next_settings = desk_beat_after(SETTINGS_MS);
         }
         if (next_settings - desktop.now < timeout)
             timeout = next_settings - desktop.now;
+        timeout = on_the_beat(timeout);
 
         /* Busy programs' backlogs: retry soon. */
         for (int i = 0; i < MAX_CLIENTS; i++)
@@ -1789,6 +2000,17 @@ int main(int argc, char **argv)
             }
             told_ready = true;
             boot_warning_once();
+        }
+
+        /* Presents that damaged nothing are answered now, not at some
+         * later frame (compose.c), and what that queued is sent. */
+        if (compose_ack_idle()) {
+            for (int i = 0; i < MAX_CLIENTS; i++)
+                if (clients[i].used)
+                    flush_backlog(&clients[i]);
+            remove_doomed();
+            if (desktop.quit)
+                break;
         }
 
         /* Sleep until something happens. */

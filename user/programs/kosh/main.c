@@ -340,6 +340,28 @@ static int selftest(void)
     CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SIGNAL, 1ull << 40, 0) == -EINVAL);
     CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPTS, 0, 1) == -EINVAL);
     CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPTS, 0, 0) >= 0);
+    /* The Ctrl+C watch (K1081): a handle given, a count no console can
+     * have; then one for the count now - not ready until a press. */
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPT_WATCH, 0, 1) == -EINVAL);
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPT_WATCH, 1ull << 63, 0) == -EINVAL);
+    int64_t presses = syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPTS, 0, 0);
+    int64_t watch = presses >= 0 ? syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPT_WATCH,
+                                            (uint64_t)presses, 0) : -1;
+    CHECK(watch >= 0);
+    if (watch >= 0) {
+        struct handle_wait item = { .handle = (int)watch, .wanted = HANDLE_READABLE };
+        CHECK(handle_wait(&item, 1, 0) == 0);           /* nothing yet */
+        handle_close((int)watch);
+        /* A count that is not the console's: ready at once. */
+        watch = syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPT_WATCH, (uint64_t)presses + 1, 0);
+        CHECK(watch >= 0);
+        if (watch >= 0) {
+            item.handle = (int)watch;
+            item.ready = 0;
+            CHECK(handle_wait(&item, 1, 0) == 1 && (item.ready & HANDLE_READABLE));
+            handle_close((int)watch);
+        }
+    }
     if (failures == 0)
         printf("kosh selftest: all checks passed\n");
     return failures == 0 ? 0 : 1;

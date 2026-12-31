@@ -26,6 +26,12 @@
  *     backdrop at 800 x 600: tests/host/login_test.c draws the same with
  *     the same code on the host and checks the same numbers.
  *
+ *   - THE ROOT PROMPT (K1400; rootprompt.c): its golden images at 800 x
+ *     600 on the gradient in the dark theme, the light theme read from
+ *     /res/themes/light.theme (as the secure screen reads it) and High
+ *     contrast black - the numbers tests/host/login_test.c checks; and a
+ *     not-system program's mark changes the picture.
+ *
  * The exit code is the number of failed checks.
  */
 #include "kovalen.h"
@@ -33,6 +39,8 @@
 #include "gfx/font.h"
 #include "gfx/system.h"
 #include "keyboard_layouts.h"
+#include "kui/theme.h"
+#include "system_prefs.h"       /* SYSTEM_DATE_MDY */
 #include "login.h"
 
 /* The picture of the line at 96/256 bits, 640 x 80, on (0x12, 0x3C, 0x6E),
@@ -89,6 +97,17 @@ static void test_kernel(void)
     /* The test kernel is seeded at boot (the CPU or the jitter). */
     CHECK(r.ready);
     CHECK(!login_randomness_shown(&r));
+    /* The curtain's look (LOGIN_LOCK_LOOK, LOGIN_SECURE_LOOK): this
+     * program is neither the desktop nor the secure screen - refused both
+     * ways, a valid look or not, and nothing is read back. */
+    struct login_lock_look look = { LOGIN_LOCK_LOOK_VERSION, LOGIN_LOCK_LOOK_24H, 1, 0, 0 };
+    CHECK(login_lock_look(&look) == -EPERM);
+    look.week_start = 2;
+    CHECK(login_lock_look(&look) == -EPERM);
+    struct login_lock_look out;
+    memset(&out, 0xA5, sizeof out);
+    CHECK(login_secure_look(&out) == -EPERM);
+    CHECK(out.version == 0xA5A5A5A5u);
 }
 
 static void test_golden(void)
@@ -217,6 +236,107 @@ static void test_first_golden(void)
     gfx_surface_free(&s);
 }
 
+/* THE CURTAIN'S GOLDEN IMAGES (31 December 2026): face.c's drawing of the
+ * lock screen's curtain at the golden moment, on the gradient - the
+ * numbers tests/host/login_test.c checks. secure.c draws the live curtain
+ * with the same function (and the version corner over it). */
+static void test_curtain_golden(void)
+{
+    static const struct { int32_t w, h; bool hc; uint32_t text; bool h12; uint64_t golden;
+                          const char *what; } goldens[] = {
+        { 800, 600, false, 100, false, LOGIN_GOLDEN_CURTAIN, "the curtain" },
+        { 800, 600, true, 100, false, LOGIN_GOLDEN_CURTAIN_HC, "the curtain in high contrast" },
+        { 1920, 1080, false, 150, false, LOGIN_GOLDEN_CURTAIN_150, "the curtain at 150 %" },
+        { 800, 600, false, 100, true, LOGIN_GOLDEN_CURTAIN_12H, "the curtain, 12-hour" },
+        { 640, 480, false, 100, false, LOGIN_GOLDEN_CURTAIN_SMALL, "the curtain at 640 x 480" },
+    };
+    for (size_t i = 0; i < sizeof goldens / sizeof goldens[0]; i++) {
+        struct gfx_surface s;
+        struct login_backdrop b = { 0 };
+        if (gfx_surface_alloc(&s, goldens[i].w, goldens[i].h) < 0 ||
+            !login_backdrop_set(&b, NULL, goldens[i].w, goldens[i].h)) {
+            CHECK(!"a picture in memory");
+            return;
+        }
+        struct login_curtain v;
+        login_curtain_golden_view(&v, goldens[i].w, goldens[i].h);
+        v.look.high_contrast = goldens[i].hc;
+        v.look.text_size = goldens[i].text;
+        if (goldens[i].h12) {
+            v.look.clock_24h = false;
+            v.look.week_start = 7;
+            v.look.date_format = SYSTEM_DATE_MDY;
+        }
+        struct login_face f;
+        login_face_layout(&v.look, &v.time, v.width, v.height, &f);
+        CHECK(f.shown);
+        login_draw_curtain(&s, &b, &v, &f);
+        check_golden(&s, goldens[i].golden, goldens[i].what);
+        login_backdrop_free(&b);
+        gfx_surface_free(&s);
+    }
+}
+
+
+/* THE ROOT PROMPT'S GOLDEN IMAGES (K1400): rootprompt.c's drawing of its
+ * fixed view, as the secure screen draws the live one. */
+static void test_root_golden(void)
+{
+    struct gfx_surface s;
+    struct login_backdrop b = { 0 };
+    if (gfx_surface_alloc(&s, 800, 600) < 0 || !login_backdrop_set(&b, NULL, 800, 600)) {
+        CHECK(!"a picture in memory");
+        return;
+    }
+    static struct kui_theme light;
+    static char text[16384];
+    bool have_light = false;
+    int h = file_open(LOGIN_LIGHT_THEME, FILE_READ);
+    if (h >= 0) {
+        long n = file_read(h, text, sizeof text);
+        handle_close(h);
+        struct kui_theme_error err;
+        have_light = n > 0 && (size_t)n < sizeof text &&
+                     kui_theme_parse(text, (size_t)n, kui_theme_builtin(), &light, &err) == 0;
+    }
+    CHECK(have_light);
+    struct login_root_view v;
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_DARK, "the root prompt (dark)");
+    if (have_light) {
+        login_root_golden_view(&v, &light, false, 800, 600);
+        login_draw_root(&s, &b, &v);
+        check_golden(&s, LOGIN_GOLDEN_ROOT_LIGHT, "the root prompt (light)");
+    }
+    login_root_golden_view(&v, kui_theme_builtin_high_contrast(), true, 800, 600);
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_HC, "the root prompt (high contrast)");
+    /* Before Ctrl+Alt+Del (owner, 31 December 2026): the field locked,
+     * saying which key opens it. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.attended = false;
+    v.typed = 0;
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_LOCKED, "the root prompt (before Ctrl+Alt+Del)");
+    /* Creating an account (K1401): its password twice, then root's. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.new_account = true;
+    v.what = "Create the account \"sam\"";
+    v.action = "Create";
+    v.typed_new = 9;
+    v.typed_again = 9;
+    login_draw_root(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_ROOT_CREATE, "the root prompt (a new account)");
+    login_root_golden_view(&v, kui_theme_builtin(), false, 800, 600);
+    v.system = false;
+    v.program = "/home/sam/apps/settings";
+    login_draw_root(&s, &b, &v);
+    CHECK(hash_surface(&s) != LOGIN_GOLDEN_ROOT_DARK);
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+}
+
 /* The two stages, the corner row and its menus, through the screen's own
  * key, pointer and time-out code. `root`: this test runs as root (the
  * kernel test runs it both ways): the layout switch is then allowed and
@@ -234,8 +354,14 @@ static void test_stages(bool root)
     CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
     CHECK(v->focus == LOGIN_ITEM_LOG_IN && v->menu == LOGIN_MENU_NONE && !v->ring);
 
-    /* Every control named in the meaning tree; Log in has the keys. */
-    CHECK(meaning_has("kui-meaning 1 elements=6 width=800 height=600"));
+    /* Every control named in the meaning tree; Log in has the keys. The
+     * face too (face.c): the day, the time and the date (the self-test's
+     * screen shows the golden moment; 800 x 600 has no room for the
+     * calendar). */
+    CHECK(meaning_has("kui-meaning 1 elements=9 width=800 height=600"));
+    CHECK(meaning_has("  text name=\"Thursday\" at="));
+    CHECK(meaning_has("  text name=\"15:42\" at="));
+    CHECK(meaning_has("  text name=\"Thursday 31 December\" at="));
     CHECK(meaning_has("  button name=\"Log in\" state=focused actions=press,focus"));
     CHECK(meaning_has("  button name=\"Keyboard layout: "));
     CHECK(meaning_has("  button name=\"Network: "));
@@ -494,6 +620,8 @@ int login_selftest(void)
     test_kernel();
     test_golden();
     test_first_golden();
+    test_curtain_golden();
+    test_root_golden();
     struct account_entry me;
     memset(&me, 0, sizeof me);
     CHECK(identity(&me) == 0);

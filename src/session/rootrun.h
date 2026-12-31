@@ -84,8 +84,23 @@ int  rootrun_start_program(const char *path, const char *const *args, size_t cou
 
 /* The system calls (session_sys_login sends them here). The request is a
  * user pointer to a struct login_root_run or login_root_run2: its first
- * word, the version, says which. */
-int64_t rootrun_sys_run(struct process *me, const void *user_request);
+ * word, the version, says which. `user_ask` is the dialog's struct
+ * login_root_ask (K1400: root's password is asked on the secure screen,
+ * session/rootprompt.c), or NULL - enough only for LOGIN_ROOT_JOB_REFUSED. */
+int64_t rootrun_sys_run(struct process *me, const void *user_ask, const void *user_request);
+
+/* K1400: a request carrying a password is the old way - root's password
+ * typed into the desktop - and is refused: -EPERM if `password` (a field
+ * of `size` bytes) holds anything, else 0. */
+int  rootrun_password_refused(const char *password, size_t size);
+
+/* K1400: the job in words for the secure screen, from the request as the
+ * kernel read it (never the dialog's words), and the button's word.
+ * `argv`/`argc` from rootrun_request_argv. 0, or -E2BIG if it can't be
+ * said whole in `size` bytes (then refused: never shown cut). */
+int  rootrun_describe_list(const char *const *argv, size_t argc, char *what, size_t size,
+                           const char **action);
+int  rootrun_describe_program(const struct login_root_run2 *r, char *what, size_t size);
 /* LOGIN_ROOT_DIALOG (K488): the session's desktop names the portalk it
  * just started for a root dialog (0: none). 0, -EPERM (not the desktop),
  * -ESRCH (no such process), -EINVAL (not the desktop's /bin/portalk

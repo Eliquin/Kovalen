@@ -854,7 +854,9 @@ static void wipe_old_folders(const char *mount)
 }
 
 /* The note on a FAT32 disk: which volume its homes went to. 1 (and the
- * id), 0: no note, -1: a note that can't be read (cut while written). */
+ * id), 0: no note, -1: a note that doesn't say (cut while written),
+ * -2: a note that is there but can't be read (a read error, a folder in
+ * its place: K1186 - never taken for "no note"). */
 static int read_note(const char *mount, uint8_t id[16])
 {
     char path[FILE_PATH_MAX];
@@ -865,7 +867,7 @@ static int read_note(const char *mount, uint8_t id[16])
         return -1;                      /* (a mount path that long: unreadable) */
     err = vfs_read_whole(path, 1024, &data, &size);
     if (err < 0)
-        return err == -ENOENT ? 0 : -1;
+        return err == -ENOENT ? 0 : -2;
     const char *text = data;
     const char *at = NULL;
     for (size_t i = 0; i + 7 + 32 <= size && at == NULL; i++)   /* "volume ID" on a line */
@@ -908,6 +910,55 @@ static int write_note(const char *mount, const uint8_t id[16])
     return err == 0 ? vfs_sync_path(path) : err;
 }
 
+/* Are the FAT32 disk at `mount`'s old Kovalen folders (moved_folders)
+ * still there - any of them, or one that can't be looked at? */
+static bool old_folders_here(const char *mount)
+{
+    char path[FILE_PATH_MAX];
+    struct cred saved = cred_begin_system_work();
+    bool here = false;
+    for (size_t i = 0; !here && i < sizeof moved_folders / sizeof moved_folders[0]; i++) {
+        struct file_info info;
+        if (path_join(path, sizeof path, "%s/Kovalen/%s", mount, moved_folders[i]) < 0)
+            continue;
+        int err = vfs_stat(path, &info);
+        here = err != -ENOENT;
+    }
+    cred_end_system_work(saved);
+    return here;
+}
+
+bool vault_noted_on(const char *mount)
+{
+    uint8_t id[16];
+    struct cred saved = cred_begin_system_work();
+    int noted = read_note(mount, id);
+    cred_end_system_work(saved);
+    return noted != 0;
+}
+
+bool vault_noted_missing(void)
+{
+    if (vault_present())
+        return false;
+    char path[FILE_PATH_MAX];
+    struct filesystem *fs;
+    for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
+        bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
+        /* Only the system disk's note counts: a stick carrying one is not
+         * this computer's (K1410 review L1). */
+        if (disk_path && strcmp(fs->type, "fat32") == 0 && fs->device != NULL &&
+            storage_system_disk_allowed(fs->device, NULL) && vault_noted_on(path))
+            return true;
+    }
+    return false;
+}
+
+bool vault_known(void)
+{
+    return vault_present() || vault_noted_missing();
+}
+
 bool vault_fat_usable(const char *mount)
 {
     uint8_t id[16];
@@ -921,11 +972,26 @@ bool vault_fat_usable(const char *mount)
     mutex_unlock(&state_lock);
     if (ours || vault_scan())
         return false;
+    /* FAIL CLOSED (K1186): a note that can't be read says nothing about
+     * where the homes are - never "no note", never deleted. */
+    if (noted == -2) {
+        klog_warn("Homes: %s/" VAULT_FAT_NOTE " can't be read: its homes may be in an "
+                  "encrypted volume, so homes are in memory until it can", mount);
+        return false;
+    }
     /* A setup that never finished (its volume isn't ready): this disk's
      * homes are all still here. The note goes; it is used as before. A
      * note cut while it was written is one of those: it is written (and
-     * synced) before the volume is made ready. */
-    bool unfinished = noted < 0;
+     * synced) before the volume is made ready - and the old folders are
+     * still all here then (they go only after the volume is ready). A note
+     * that doesn't say on a disk whose old folders are gone is a finished
+     * move whose volume isn't here (K1186): not used, kept. */
+    bool unfinished = noted == -1 && old_folders_here(mount);
+    if (noted == -1 && !unfinished) {
+        klog_warn("Homes: %s/" VAULT_FAT_NOTE " is damaged and the homes moved off %s: "
+                  "homes are in memory until their encrypted volume is here", mount, mount);
+        return false;
+    }
     if (!unfinished)
         scan_devices(NULL, NULL, id, &unfinished);
     if (!unfinished) {

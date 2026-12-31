@@ -42,6 +42,7 @@
 #include "system_prefs.h"
 #include "wm/cursor.h"
 #include "wm/choose.h"
+#include "wm/evqueue.h"
 #include "gfx/system.h"
 #include "gfx/damage.h"
 
@@ -110,6 +111,10 @@ static struct {
     int64_t          desktop_pid;       /* only it may send us events       */
     uint32_t         next_request;
     uint32_t         tray;              /* bit i: tray icon i is shown      */
+    uint32_t         islands;           /* bit i: live island i is ours (K1310) */
+    uint32_t         island_gen[WM_ISLANDS_PER_PROGRAM];    /* each one's life */
+    bool             media;             /* our media session is up (K1310 step 3) */
+    struct wm_media_set media_sent;     /* ... as last sent                 */
     bool             watching;          /* wm_watch_windows(true)           */
     bool             list_lost;         /* window-list events were lost: a
                                            WM_CHANGE_LIST_AGAIN is due      */
@@ -172,7 +177,8 @@ static unsigned choose_open_count(void);
  * a chooser request not yet answered (or a Save not yet finished). */
 static bool in_use(void)
 {
-    return any_window_open() || wm.tray != 0 || wm.watching || choose_open_count() > 0;
+    return any_window_open() || wm.tray != 0 || wm.islands != 0 || wm.media || wm.watching ||
+           choose_open_count() > 0;
 }
 
 /* The refresh period for a rate in millihertz (0: unknown, 60 Hz). */
@@ -192,33 +198,29 @@ static bool any_window_open(void)
 }
 
 /* Hand an event to the program (later, from wm_wait_event). When the
- * queue is full, plain pointer movements are dropped first: losing one
- * is harmless; losing a click or a key is not. A lost window-list change
- * is made good by a WM_CHANGE_LIST_AGAIN (take_event). */
+ * queue is full, the event least worth keeping goes, the oldest of its
+ * rank first (evqueue.h: a pointer move before a click, a click before
+ * the person's close or a key's release; a chooser's answer never - it may
+ * carry a handle and comes only once, and at most 2 * WM_CHOOSE_OPEN_MAX
+ * are ever in the queue). A lost window-list change is made good by a
+ * WM_CHANGE_LIST_AGAIN (take_event). */
 static void push_event(const struct wm_event *e)
 {
-    bool motion = e->type == WM_EVENT_POINTER && e->input.changed == 0 &&
-                  e->input.wheel == 0 && e->input.hwheel == 0;
     if (wm.count == EVENT_QUEUE) {
-        if (motion)
-            return;
-        /* Make room: drop the oldest event - but never a chooser's answer,
-         * which may carry a handle and comes only once (at most
-         * 2 * WM_CHOOSE_OPEN_MAX are ever in the queue, so one is found). */
-        unsigned drop = 0;
-        while (drop < wm.count) {
-            enum wm_event_type t = wm.queue[(wm.head + drop) % EVENT_QUEUE].type;
-            if (t != WM_EVENT_CHOSEN && t != WM_EVENT_SAVED)
-                break;
-            drop++;
+        uint8_t ranks[EVENT_QUEUE];
+        for (unsigned i = 0; i < wm.count; i++)
+            ranks[i] = (uint8_t)wm_event_rank(&wm.queue[(wm.head + i) % EVENT_QUEUE]);
+        int drop = wm_event_drop_pick(ranks, wm.count, wm_event_rank(e));
+        if (drop < 0) {
+            if (e->type == WM_EVENT_WINDOW_LIST && wm.watching)
+                wm.list_lost = true;
+            return;                     /* the new one is worth least */
         }
-        if (drop == wm.count)
-            return;                     /* can't happen (above); keep the answers */
-        if (wm.queue[(wm.head + drop) % EVENT_QUEUE].type == WM_EVENT_WINDOW_LIST &&
+        if (wm.queue[(wm.head + (unsigned)drop) % EVENT_QUEUE].type == WM_EVENT_WINDOW_LIST &&
             wm.watching)
             wm.list_lost = true;
         /* Close the gap: the events before it move up one place. */
-        for (unsigned i = drop; i > 0; i--)
+        for (unsigned i = (unsigned)drop; i > 0; i--)
             wm.queue[(wm.head + i) % EVENT_QUEUE] = wm.queue[(wm.head + i - 1) % EVENT_QUEUE];
         wm.head = (wm.head + 1) % EVENT_QUEUE;
         wm.count--;
@@ -233,27 +235,53 @@ static void push_gone(void)
         return;
     wm.gone = true;
     wm.tray = 0;                        /* the tray went with the desktop */
+    wm.islands = 0;                     /* and the islands */
+    wm.media = false;                   /* and the media session */
     struct wm_event e;
     memset(&e, 0, sizeof e);
     e.type = WM_EVENT_GONE;
     push_event(&e);
 }
 
+/* Does shared memory `handle` hold at least `need` bytes? 0, -EMSGSIZE,
+ * or shm_size's error (not shared memory). */
+static int shm_holds(int handle, uint64_t need)
+{
+    long have = shm_size(handle);
+    if (have < 0)
+        return (int)have;
+    return (uint64_t)have >= need ? 0 : -EMSGSIZE;
+}
+
+int wm_buffer_fits(int handle, int32_t width, int32_t height, uint32_t stride, uint32_t frames)
+{
+    if (width < 1 || height < 1 || width > WM_WINDOW_MAX_SIDE || height > WM_WINDOW_MAX_SIDE ||
+        stride < (uint32_t)width || stride > WM_WINDOW_MAX_SIDE || frames < 1 || frames > 2)
+        return -EINVAL;
+    return shm_holds(handle, (uint64_t)stride * (uint64_t)height * 4u * frames);
+}
+
 /* Map a window buffer the desktop sent us (and close the handle: the
- * mapping keeps the memory alive). NULL if it is unusable. */
+ * mapping keeps the memory alive). NULL if it is unusable. `frames`: 2
+ * for a flip window (both frames in the one buffer). The shared memory
+ * must really hold what the sizes say: the desktop is trusted (its pid is
+ * pinned), but a wrong size from it would have us draw past the mapping
+ * (audit 15, r2 F9; WM_EV_SNIP has always checked so). */
 static void *map_buffer(int handle, int32_t width, int32_t height, uint32_t stride,
-                        struct gfx_surface *out)
+                        uint32_t frames, struct gfx_surface *out)
 {
     if (handle < 0)
         return NULL;
+    if (wm_buffer_fits(handle, width, height, stride, frames) != 0) {
+        handle_close(handle);
+        return NULL;
+    }
     int err;
     void *address = shm_map(handle, MAP_READ | MAP_WRITE, &err);
     handle_close(handle);
     if (address == NULL)
         return NULL;
-    if (width < 1 || height < 1 || width > WM_WINDOW_MAX_SIDE || height > WM_WINDOW_MAX_SIDE ||
-        stride < (uint32_t)width || stride > WM_WINDOW_MAX_SIDE ||
-        !gfx_surface_init(out, (uint32_t *)address, width, height, (int32_t)stride)) {
+    if (!gfx_surface_init(out, (uint32_t *)address, width, height, (int32_t)stride)) {
         memory_unmap(address);
         return NULL;
     }
@@ -531,7 +559,7 @@ static void handle_resize(const struct wm_ev_resize *m, int handle)
         return;
     }
     struct gfx_surface surface;
-    void *buffer = map_buffer(handle, m->width, m->height, m->stride, &surface);
+    void *buffer = map_buffer(handle, m->width, m->height, m->stride, w->flip ? 2 : 1, &surface);
     if (buffer == NULL)
         return;                 /* keep drawing in the old one; the desktop shows it */
     memory_unmap(w->buffer);
@@ -594,6 +622,11 @@ static bool drag_keep(uint32_t id, int handle, uint32_t bytes, uint32_t count)
         count == 0 || count > WM_DRAG_SHARED_PATHS_MAX) {
         handle_close(handle);
         return drag_find(id) != NULL;
+    }
+    /* The memory must hold the `bytes` we are told to copy from it. */
+    if (shm_holds(handle, bytes) != 0) {
+        handle_close(handle);
+        return false;
     }
     int err;
     const void *shared = shm_map(handle, MAP_READ, &err);
@@ -829,6 +862,59 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_ISLAND: {
+        /* Only for an island we set (a desktop is trusted, but a stray
+         * event must not name an id we never had); the values in range. */
+        const struct wm_ev_island *t = (const struct wm_ev_island *)data;
+        if (size < (long)sizeof *t || t->id >= WM_ISLANDS_PER_PROGRAM ||
+            t->what < WM_ISLAND_EV_BUTTON || t->what > WM_ISLAND_EV_REFUSED ||
+            (t->what == WM_ISLAND_EV_BUTTON && t->button >= WM_ISLAND_BUTTONS))
+            break;
+        /* About this island's life only: an event about an earlier one of
+         * the same id (a CLOSED crossing our new SET) must not end it */
+        if (t->generation != wm.island_gen[t->id])
+            break;
+        if (!(wm.islands & (1u << t->id)) && t->what != WM_ISLAND_EV_REFUSED)
+            break;
+        e.type = WM_EVENT_ISLAND;
+        e.window = NULL;
+        e.island.id = t->id;
+        e.island.what = t->what;
+        e.island.button = t->what == WM_ISLAND_EV_BUTTON ? t->button : 0;
+        e.island.error = t->what == WM_ISLAND_EV_REFUSED ? t->error : 0;
+        e.island.rule = t->what == WM_ISLAND_EV_REFUSED && t->rule <= WM_ISLAND_RULE_LAST
+                            ? t->rule : 0;
+        /* Its end frees the id: a new set is a new notification. A refused
+         * first set leaves nothing either. */
+        if (t->what == WM_ISLAND_EV_CLOSED || t->what == WM_ISLAND_EV_ENDED ||
+            t->what == WM_ISLAND_EV_REFUSED)
+            wm.islands &= ~(1u << t->id);
+        push_event(&e);
+        break;
+    }
+    case WM_EV_MEDIA: {
+        /* Only while we have a session (a refusal also after: it ended
+         * it), and only what we may be asked. */
+        const struct wm_ev_media *t = (const struct wm_ev_media *)data;
+        if (size < (long)sizeof *t || t->what < WM_MEDIA_EV_PLAY_PAUSE ||
+            t->what > WM_MEDIA_EV_REFUSED || (!wm.media && t->what != WM_MEDIA_EV_REFUSED))
+            break;
+        e.type = WM_EVENT_MEDIA;
+        e.window = NULL;
+        bool refused = t->what == WM_MEDIA_EV_REFUSED;
+        e.media.what = t->what;
+        e.media.origin = refused ? 0 : t->origin;
+        e.media.position_ms = t->what == WM_MEDIA_EV_SEEK ? t->position_ms : 0;
+        e.media.error = refused ? t->error : 0;
+        e.media.rule = refused && t->rule <= WM_MEDIA_RULE_LAST ? t->rule : 0;
+        if (refused && (t->rule == WM_MEDIA_RULE_LIMIT || t->rule == WM_MEDIA_RULE_UNNAMED ||
+                        t->rule == WM_MEDIA_RULE_SWITCHED_OFF || t->rule == WM_MEDIA_RULE_RATE)) {
+            wm.media = false;           /* no session was made (or it was ended) */
+            memset(&wm.media_sent, 0, sizeof wm.media_sent);
+        }
+        push_event(&e);
+        break;
+    }
     case WM_EV_TRAY_MENU: {
         const struct wm_ev_tray_menu *t = (const struct wm_ev_tray_menu *)data;
         if (size < (long)sizeof *t || t->id >= WM_TRAY_PER_PROGRAM ||
@@ -1056,6 +1142,17 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_CREATED:
+        /* A window nobody waits for: its WM_CREATE timed out here (a busy
+         * desktop answered late), or it was never ours to use. The desktop
+         * made it all the same - shown blank, counted against our windows
+         * and our pixels - so it is closed at once rather than left
+         * orphaned until we end (audit 15). Its buffer goes below. */
+        if (w == NULL && h->window != 0) {
+            struct wm_header d = { WM_DESTROY, h->window };
+            (void)port_send(wm.server, &d, sizeof d, NO_HANDLE, 0);
+        }
+        break;
     default:
         break;                          /* unknown or unexpected: ignore */
     }
@@ -1166,6 +1263,14 @@ static int connect_to_desktop(int server)
             continue;
         if (info.handle >= 0)
             handle_close(info.handle);
+        /* Refused (protocol.h, WM_HELLO): the desktop says why at once -
+         * its table is full, or this program has as many connections as
+         * one may. Only the desktop holds our new port's handle. */
+        const struct wm_ev_failed *no = (const struct wm_ev_failed *)data;
+        if (info.size >= sizeof *no && no->header.type == WM_EV_FAILED && no->request == 0) {
+            disconnect();
+            return no->error < 0 ? no->error : -EIO;
+        }
         const struct wm_ev_welcome *w = (const struct wm_ev_welcome *)data;
         if (info.size < sizeof *w || w->header.type != WM_EV_WELCOME)
             continue;
@@ -1247,7 +1352,8 @@ static int create_on_desktop(struct wm_window *w, const char *title, int32_t wid
             ((const struct wm_ev_created *)data)->request == c.request) {
             const struct wm_ev_created *m = (const struct wm_ev_created *)data;
             struct gfx_surface shared;
-            w->buffer = map_buffer(info.handle, m->width, m->height, m->stride, &shared);
+            w->buffer = map_buffer(info.handle, m->width, m->height, m->stride,
+                                   (flags & WM_FLAG_FLIP) ? 2 : 1, &shared);
             if (w->buffer != NULL) {
                 w->private_copy = false;
                 w->flip = (flags & WM_FLAG_FLIP) != 0;
@@ -1604,6 +1710,201 @@ int wm_tray_set(uint32_t id, const char *icon, const char *tooltip)
         return err;
     }
     wm.tray |= 1u << id;
+    return 0;
+}
+
+/* Copy `text` into a field of `size` bytes: -E2BIG if it doesn't fit
+ * whole (an island's texts are refused, never cut silently). */
+static int island_text(char *field, size_t size, const char *text)
+{
+    if (text == NULL)
+        text = "";
+    size_t len = strlen(text);
+    if (len >= size)
+        return -E2BIG;
+    memcpy(field, text, len);           /* the rest is zero: memset below */
+    return 0;
+}
+
+int wm_island_build(uint32_t id, const struct wm_island *island, struct wm_island_set *out,
+                    uint32_t *rule)
+{
+    uint32_t dummy;
+    if (rule == NULL)
+        rule = &dummy;
+    *rule = WM_ISLAND_RULE_NONE;
+    if (island == NULL || out == NULL)
+        return -EINVAL;
+    memset(out, 0, sizeof *out);
+    out->header.type = WM_ISLAND_SET;
+    out->id = id;
+    out->kind = island->kind;
+    out->flags = island->flags;
+    /* The library's struct is zero-friendly: a message or reminder has no
+     * progress whatever the field says, and seconds_left 0 is "unknown"
+     * (the wire's values are strict: WM_ISLAND_NO_PROGRESS, _NO_TIME). */
+    bool progress = island->kind == WM_ISLAND_PROGRESS;
+    out->progress = progress ? island->progress : WM_ISLAND_NO_PROGRESS;
+    out->seconds_left = progress && island->seconds_left != 0 ? island->seconds_left
+                                                               : WM_ISLAND_NO_TIME;
+    int err = island_text(out->title, sizeof out->title, island->title);
+    if (err == 0)
+        err = island_text(out->body, sizeof out->body, island->body);
+    if (err == 0)
+        err = island_text(out->icon, sizeof out->icon, island->icon);
+    for (int b = 0; b < WM_ISLAND_BUTTONS && err == 0; b++)
+        err = island_text(out->buttons[b], sizeof out->buttons[b], island->buttons[b]);
+    if (err < 0)
+        return err;
+    *rule = wm_island_check(out, sizeof *out);
+    return *rule == WM_ISLAND_RULE_NONE ? 0 : -EINVAL;
+}
+
+int wm_island_set(uint32_t id, const struct wm_island *island)
+{
+    struct wm_island_set m;
+    int err = wm_island_build(id, island, &m, NULL);
+    if (err < 0)
+        return err;
+    err = connect_only();
+    if (err < 0)
+        return err;
+    /* a new life for the id: a new generation (an update keeps it) */
+    uint32_t gen = wm.island_gen[id];
+    if (!(wm.islands & (1u << id)))
+        gen = gen + 1 != 0 ? gen + 1 : 1;
+    m.generation = gen;
+    err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err < 0) {
+        disconnect_if_unused();
+        return err;
+    }
+    wm.island_gen[id] = gen;
+    wm.islands |= 1u << id;
+    return 0;
+}
+
+int wm_island_clear(uint32_t id)
+{
+    if (id >= WM_ISLANDS_PER_PROGRAM)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP || !(wm.islands & (1u << id)))
+        return 0;
+    struct wm_island_clear m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_ISLAND_CLEAR;
+    m.id = id;
+    int err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    wm.islands &= ~(1u << id);
+    disconnect_if_unused();
+    return err;
+}
+
+int wm_media_build(const struct wm_media *media, struct wm_media_set *out, uint32_t *rule)
+{
+    uint32_t dummy;
+    if (rule == NULL)
+        rule = &dummy;
+    *rule = WM_MEDIA_RULE_NONE;
+    if (media == NULL || out == NULL)
+        return -EINVAL;
+    memset(out, 0, sizeof *out);
+    out->header.type = WM_MEDIA_SET;
+    out->state = media->state;
+    out->controls = media->controls;
+    out->track = media->track;
+    out->position_ms = media->position_ms;
+    out->length_ms = media->length_ms;
+    wm_media_fit(out->title, sizeof out->title, media->title);
+    wm_media_fit(out->artist, sizeof out->artist, media->artist);
+    wm_media_fit(out->album, sizeof out->album, media->album);
+    int err = island_text(out->icon, sizeof out->icon, media->icon);
+    if (err < 0)
+        return err;
+    *rule = wm_media_check(out, sizeof *out);
+    return *rule == WM_MEDIA_RULE_NONE ? 0 : -EINVAL;
+}
+
+int wm_media_set(const struct wm_media *media)
+{
+    struct wm_media_set m;
+    int err = wm_media_build(media, &m, NULL);
+    if (err < 0)
+        return err;
+    if (wm.media && wm.mode == ON_DESKTOP && !wm.gone &&
+        memcmp(&m, &wm.media_sent, sizeof m) == 0)
+        return 0;                       /* nothing new: not sent again */
+    err = connect_only();
+    if (err < 0)
+        return err;
+    /* never waited on: a player's sound comes first; a busy desktop
+     * (-EAGAIN) gets the next change */
+    err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err < 0) {
+        disconnect_if_unused();
+        return err;
+    }
+    wm.media = true;
+    wm.media_sent = m;
+    return 0;
+}
+
+int wm_media_art(uint32_t track, const uint32_t *pixels, int32_t width, int32_t height,
+                 int32_t stride)
+{
+    struct wm_media_art a;
+    memset(&a, 0, sizeof a);
+    a.header.type = WM_MEDIA_ART;
+    a.track = track;
+    bool none = pixels == NULL;
+    if (!none) {
+        if (width < 1 || height < 1 || width > WM_MEDIA_ART_MAX || height > WM_MEDIA_ART_MAX ||
+            stride < width)
+            return -EINVAL;
+        a.width = (uint16_t)width;
+        a.height = (uint16_t)height;
+        a.stride = (uint32_t)width;     /* sent packed, whatever the source's rows */
+    }
+    if (wm_media_art_check(&a, sizeof a) != WM_MEDIA_RULE_NONE)
+        return -EINVAL;
+    if (!wm.media || wm.mode != ON_DESKTOP || wm.gone)
+        return -ENOENT;                 /* a SET first: the art is the session's */
+    int handle = NO_HANDLE;
+    if (!none) {
+        size_t bytes = (size_t)width * (size_t)height * sizeof(uint32_t);
+        handle = shm_create(bytes);
+        if (handle < 0)
+            return handle;
+        int err;
+        uint32_t *shared = shm_map(handle, MAP_READ | MAP_WRITE, &err);
+        if (shared == NULL) {
+            handle_close(handle);
+            return err;
+        }
+        for (int32_t y = 0; y < height; y++)
+            memcpy(shared + (size_t)y * (size_t)width, pixels + (size_t)y * (size_t)stride,
+                   (size_t)width * sizeof(uint32_t));
+        memory_unmap(shared);
+    }
+    int err = port_send(wm.server, &a, sizeof a, handle, handle == NO_HANDLE ? 0 : RIGHT_READ);
+    if (handle != NO_HANDLE)
+        handle_close(handle);           /* the message holds its own */
+    return err;
+}
+
+int wm_media_clear(void)
+{
+    if (wm.mode != ON_DESKTOP || !wm.media)
+        return 0;
+    struct wm_media_clear m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_MEDIA_CLEAR;
+    int err = wm.gone ? 0 : port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err < 0)
+        return err;                     /* the session stands: call again (-EAGAIN: busy) */
+    wm.media = false;
+    memset(&wm.media_sent, 0, sizeof wm.media_sent);
+    disconnect_if_unused();
     return 0;
 }
 

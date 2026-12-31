@@ -23,6 +23,10 @@ version with the encoders below; nothing binary is committed):
                         flipped (about 0.5% of the bytes after the first
                         64, a fixed random choice); avtest --hostile must
                         end on each by itself
+  removed/NAME          files in the formats K1164 removed (RealMedia,
+                        H.261, Cinepak, MS-MPEG-4 v2, Sorenson): no
+                        reference; each must be refused with a sentence
+                        that names its format
   bench.mp4             H.264 1920x1080, 25 pictures/s, 2 s, with grain
                         (a realistic bit rate) for avtest --bench
   report.txt            what was made, what the build machine's ffmpeg
@@ -118,6 +122,8 @@ CLIPS = [
     ('h264-aac-dvdsub.mkv', 'vaP', ['-copyts', '-c:v', 'libx264', '-c:a', 'aac',
                                     '-c:s', 'dvdsub']),
     ('h264-aac.flv', 'va', ['-c:v', 'libx264', '-c:a', 'aac']),
+    # Sorenson H.263 in FLV: kept when K1164 removed the other old codecs.
+    ('flv1-mp3.flv', 'va', ['-c:v', 'flv', '-c:a', 'libmp3lame']),
     ('h264-aaclatm.ts', 'va', ['-c:v', 'libx264', '-c:a', 'aac', '-mpegts_flags', 'latm']),
     ('h264-high10.mkv', 'va', ['-c:v', 'libx264', '-pix_fmt', 'yuv420p10le', '-c:a', 'flac']),
     ('hevc-eac3.mkv', 'v5', ['-c:v', 'libx265', '-x265-params', 'log-level=error',
@@ -153,6 +159,25 @@ CLIPS = [
     ('vorbis.ogg', 'a', ['-c:a', 'libvorbis']),
     ('subs.srt', 's', []),
     ('subs.ass', 'S', []),
+]
+
+# Files in formats Kovalen's FFmpeg leaves out on purpose (K1164,
+# user/include/av_removed.h): kept as files only, no reference. Each must
+# be refused with the sentence naming its format (src/proc/avtest_test.c,
+# the Video Player's self-test). One per way of being refused: a removed
+# container (RealMedia, raw H.261: FFmpeg can't open them, the first
+# bytes are read), a removed decoder in a kept container (Cinepak and
+# MS-MPEG-4 v2 in AVI), and one beside a stream that still plays (SVQ1
+# with PCM sound in MOV). A short piece of the test picture is enough.
+REMOVED_VIDEO = ['-f', 'lavfi', '-i', f'testsrc2=s={SIZE}:r=25:d=0.4']
+REMOVED = [
+    ('rv20-ra144.rm', ['-f', 'lavfi', '-i', 'sine=f=440:r=8000:d=0.4'],
+     ['-c:v', 'rv20', '-c:a', 'real_144', '-ac', '1', '-ar', '8000']),
+    ('h261.h261', [], ['-c:v', 'h261', '-s', '352x288']),
+    ('cinepak.avi', [], ['-c:v', 'cinepak']),
+    ('msmpeg4v2.avi', [], ['-c:v', 'msmpeg4v2']),
+    ('svq1-pcm.mov', ['-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=0.4'],
+     ['-c:v', 'svq1', '-c:a', 'pcm_s16le']),
 ]
 
 # The Legion's (AVX2, no AVX-512); QEMU's default processor's (qemu64:
@@ -246,7 +271,8 @@ def main():
         raise SystemExit('usage: make-video-clips.py OUTDIR HOST_AVTEST')
     out, avtest = sys.argv[1], os.path.abspath(sys.argv[2])
     clips, bad = os.path.join(out, 'clips'), os.path.join(out, 'bad')
-    for d in (clips, bad):
+    removed = os.path.join(out, 'removed')
+    for d in (clips, bad, removed):
         if os.path.isdir(d):
             shutil.rmtree(d)
         os.makedirs(d)
@@ -297,6 +323,16 @@ def main():
     with open(os.path.join(clips, 'list.txt'), 'w') as f:
         f.write(''.join(n + '\n' for n in made))
 
+    for name, extra, options in REMOVED:
+        inputs = REMOVED_VIDEO + extra
+        args = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-y', '-bitexact'] + inputs
+        for i in range(inputs.count('-i')):
+            args += ['-map', str(i)]
+        r = run(args + options + [os.path.join(removed, name)])
+        if r.returncode != 0:
+            last = r.stderr.decode(errors='replace').strip().splitlines()[-1:] or ['failed']
+            report.append(f'not made: removed/{name} ({last[0]})')
+
     bench = os.path.join(out, 'bench.mp4')
     r = run([FFMPEG, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i',
              'testsrc2=s=1920x1080:r=25:d=2,noise=alls=6:allf=t', '-c:v', 'libx264',
@@ -304,7 +340,8 @@ def main():
     if r.returncode != 0:
         report.append('not made: bench.mp4 (' + r.stderr.decode(errors='replace').strip() + ')')
 
-    report.insert(0, f'{len(made)} clips made, {len(os.listdir(bad))} hostile copies')
+    report.insert(0, f'{len(made)} clips made, {len(os.listdir(bad))} hostile copies, '
+                     f'{len(os.listdir(removed))} files in removed formats')
     report += differ or [f'every listing the same with all, qemu64\'s and no processor features'
                          f' ({rounded} of them with float sound within rounding)']
     with open(os.path.join(out, 'report.txt'), 'w') as f:

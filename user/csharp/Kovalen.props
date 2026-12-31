@@ -75,29 +75,33 @@
   <!--
     The garbage collector on Kovalen (docs/CSHARP.md section 4). .NET's GC
     sets aside one range of addresses for its heap at start ("regions"),
-    by default 256 GiB or twice the RAM. Kovalen allows one mapping of at
-    most 4 GiB (MEMORY_MAP_MAX_BYTES) and a program at most eight times its
-    memory limit in all (PROCESS_MAPPED_LIMIT_PAGES; the limit is half the
-    RAM, at least 256 MiB, at most 8 GiB, so at least 2 GiB in all). So the
-    range is set here, baked into the program: 1 GiB, in 1 MiB regions
-    (large objects in 8 MiB ones). The range costs addresses only: the GC
-    reserves it PROT_NONE and makes pages usable as it needs them, and
-    Kovalen promises memory only for what is made usable (K640; section 4).
-    The heap's real limit is the program's memory limit, as for every
-    program. A program may give itself other values with the same items in
-    its project file; the environment (DOTNET_GCRegionRange ...) overrides
-    them, and a value that does not fit stops the program at start with
-    the GC's message, never anything worse.
+    by default 256 GiB or twice the RAM, and never commits more heap than
+    the range holds. Kovalen allows one mapping of at most 4 GiB
+    (MEMORY_MAP_MAX_BYTES) and a program at most eight times its memory
+    limit in all (PROCESS_MAPPED_LIMIT_PAGES; the limit is half the RAM, at
+    least 256 MiB, at most 8 GiB). So the range is not baked in here any
+    more (a fixed 1 GiB held every heap under 1 GiB on big machines; audit
+    14): tools/kovalen_dotnet_gc.c, linked into every program, sets it at
+    start to the machine's RAM (twice the memory limit, as .NET's
+    documentation advises), at least 1 GiB, at most 4 GiB. The range costs
+    addresses only: the GC reserves it PROT_NONE and makes pages usable as
+    it needs them, and Kovalen promises memory only for what is made
+    usable (K640). The heap's real limit is the program's memory limit,
+    up to the 4 GiB one mapping can hold (K1252). A program may give
+    itself its own System.GC.RegionRange in its project file, and the
+    environment (DOTNET_GCRegionRange ...) overrides both; a value that
+    does not fit stops the program at start with the GC's message, never
+    anything worse. Regions are 1 MiB (large objects in 8 MiB ones): the
+    documentation's advice for small heaps.
   -->
   <ItemGroup>
-    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="0x40000000" />
     <RuntimeHostConfigurationOption Include="System.GC.RegionSize" Value="0x100000" />
     <!-- Workstation GC, concurrent: one heap, a background thread for the
          old generation. (Server GC makes a heap per processor.) -->
     <RuntimeHostConfigurationOption Include="System.GC.Server" Value="false" />
     <!-- The mark tools/csharp_check_program.sh looks for: this file's
          settings are in the program. Its value is this file's version. -->
-    <RuntimeHostConfigurationOption Include="Kovalen.Props.Version" Value="1" />
+    <RuntimeHostConfigurationOption Include="Kovalen.Props.Version" Value="2" />
   </ItemGroup>
 
   <!-- NativeAOT relinks only when its objects or its own libraries change;
@@ -107,7 +111,7 @@
        too: when any is newer than the program, the program goes, so
        LinkNative runs again. -->
   <Target Name="KovalenRelinkWhenTheLinkerChanges" BeforeTargets="LinkNative"
-          Inputs="$(KovalenRoot)tools/kovalen-dotnet-link;$(KovalenRoot)tools/kovalen_dotnet_cookie.c;$(KovalenRoot)tools/kovalen_dotnet_random.c;$(KovalenRoot)build/musl/sysroot/lib/libc.a;$(KovalenRoot)build/musl/sysroot/lib/crt1.o"
+          Inputs="$(KovalenRoot)tools/kovalen-dotnet-link;$(KovalenRoot)tools/kovalen_dotnet_cookie.c;$(KovalenRoot)tools/kovalen_dotnet_gc.c;$(KovalenRoot)tools/kovalen_dotnet_random.c;$(KovalenRoot)build/musl/sysroot/lib/libc.a;$(KovalenRoot)build/musl/sysroot/lib/crt1.o"
           Outputs="$(NativeBinary)">
     <Delete Files="$(NativeBinary)" />
   </Target>

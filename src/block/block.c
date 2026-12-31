@@ -131,6 +131,7 @@
  * Kernel threads (no process) and processes in no group are not charged.
  */
 #include "block/block.h"
+#include "block/bootdisk.h"
 #include "sync/mutex.h"
 #include "sync/spinlock.h"
 #include "sched/thread.h"
@@ -1502,6 +1503,36 @@ int block_sync_background(void)
     return sync_disks(NULL, true);
 }
 
+size_t block_unwritten_disks(char *out, size_t size)
+{
+    sched_assert_may_block();
+    size_t count = 0, used = 0;
+    bool cut = false;
+    if (size > 0)
+        out[0] = '\0';
+    mutex_lock(&devices_lock);
+    list_for_each(node, &devices) {
+        struct block_device *d = list_entry(node, struct block_device, node);
+        if (d->parent != NULL ||
+            (__atomic_load_n(&d->failed_blocks, __ATOMIC_RELAXED) == 0 &&
+             __atomic_load_n(&d->lost_writes, __ATOMIC_RELAXED) == 0))
+            continue;
+        count++;
+        size_t n = strlen(d->name) + (used > 0 ? 1 : 0);
+        if (!cut && size > 4 && used + n + 4 < size) {     /* room for " ..." */
+            if (used > 0)
+                out[used++] = ' ';
+            strlcpy(out + used, d->name, size - used);
+            used += strlen(d->name);
+        } else if (!cut && size > 4) {
+            strlcpy(out + used, used > 0 ? " ..." : "...", size - used);
+            cut = true;
+        }
+    }
+    mutex_unlock(&devices_lock);
+    return count;
+}
+
 int block_shutdown_all(void)
 {
     sched_assert_may_block();
@@ -2518,6 +2549,70 @@ static bool only_boot_disk(const struct block_device *disk)
     return only;
 }
 
+/*
+ * TWINS OF THE BOOT DISK (K1410 review M1). Two disks carrying the boot
+ * id in one boot - two sticks from one ISO, or one made to look like the
+ * real one - and no disk is the system disk for the rest of the boot,
+ * even after one of them is pulled: which was first is not proof of
+ * anything. A disk that is gone (detached: pulled) doesn't count, so the
+ * real stick pulled and put back is not its own twin; whether it is the
+ * same stick is storage.c's pin.
+ */
+static bool boot_twins_seen;            /* devices_lock */
+
+/* devices_lock held: another present whole disk is marked too. */
+static bool other_marked_locked(const struct block_device *disk)
+{
+    list_for_each(node, &devices) {
+        const struct block_device *d = list_entry(node, struct block_device, node);
+        if (d != disk && d->parent == NULL && !d->detached && !d->unregistered &&
+            __atomic_load_n(&d->boot_end, __ATOMIC_ACQUIRE) != 0)
+            return true;
+    }
+    return false;
+}
+
+void block_boot_mark_check(struct block_device *disk)
+{
+    mutex_lock(&devices_lock);
+    bool twin = other_marked_locked(disk);
+    bool news = twin && !boot_twins_seen;
+    if (twin)
+        boot_twins_seen = true;
+    mutex_unlock(&devices_lock);
+    if (news)
+        klog_fail("%s: a second disk carries the id of the disk Kovalen started from (two "
+                  "Kovalen sticks?). For the rest of this boot no disk is the system disk: "
+                  "the accounts are in memory only, and changes made now are lost at "
+                  "shutdown. Remove the other Kovalen stick and restart.", disk->name);
+}
+
+bool block_boot_twins_seen(void)
+{
+    mutex_lock(&devices_lock);
+    bool seen = boot_twins_seen;
+    mutex_unlock(&devices_lock);
+    return seen;
+}
+
+void block_test_set_boot_twins_seen(bool seen)
+{
+    mutex_lock(&devices_lock);
+    boot_twins_seen = seen;
+    mutex_unlock(&devices_lock);
+}
+
+bool block_is_the_boot_disk(const struct block_device *disk)
+{
+    if (disk == NULL || disk->parent != NULL || disk->detached ||
+        __atomic_load_n(&disk->boot_end, __ATOMIC_ACQUIRE) == 0)
+        return false;
+    mutex_lock(&devices_lock);
+    bool only = !boot_twins_seen && !other_marked_locked(disk);
+    mutex_unlock(&devices_lock);
+    return only;
+}
+
 bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count)
 {
     if (disk->parent != NULL || disk->own_start == 0 || sector < disk->own_start ||
@@ -2629,6 +2724,12 @@ int block_register(struct block_device *dev)
     KASSERT(dev->parent != NULL || dev->ops != NULL);
     if (dev->parent == NULL)
         cache_part(dev);                /* before devices_lock: THE LOCKS */
+    /* A real disk is checked for the boot id before anyone can see it
+     * (bootdisk_premark; K1410 review M1). RAM disks (tests) and stacked
+     * ones (an encrypted volume) are never the stick Kovalen started from. */
+    if (dev->parent == NULL && dev->below == NULL && !dev->stacked &&
+        (dev->bus == BLOCK_BUS_USB || dev->bus == BLOCK_BUS_SATA || dev->bus == BLOCK_BUS_NVME))
+        bootdisk_premark(dev);
     mutex_lock(&devices_lock);
     int result = 0;
     if (find_locked(dev->name) != NULL) {
@@ -2641,6 +2742,9 @@ int block_register(struct block_device *dev)
         dev->users = 0;
         dev->refs = 0;
         dev->unregistered = false;
+        dev->orphaned = false;
+        memset(dev->holders, 0, sizeof dev->holders);
+        dev->holders_other = 0;
         if (dev->parent == NULL && dev->bus == BLOCK_BUS_SATA) {
             /* SATA disks before NVMe ones, as when the boot started the
              * AHCI controllers first and the NVMe ones after them: the
@@ -2670,6 +2774,51 @@ int block_register(struct block_device *dev)
     return result;
 }
 
+/* K1174: who holds the disk, for the log of an unregister that waits
+ * (struct block_holder). devices_lock held. */
+static void holder_add_locked(struct block_device *disk)
+{
+    const void *me = thread_current();
+    struct block_holder *free_slot = NULL;
+    for (int i = 0; i < BLOCK_HOLDERS; i++) {
+        struct block_holder *h = &disk->holders[i];
+        if (h->count > 0 && h->thread == me) {
+            h->count++;
+            return;
+        }
+        if (h->count == 0 && free_slot == NULL)
+            free_slot = h;
+    }
+    if (free_slot == NULL) {
+        disk->holders_other++;
+        return;
+    }
+    free_slot->thread = me;
+    const char *name = me != NULL ? thread_current_name() : NULL;
+    strlcpy(free_slot->name, name != NULL && name[0] ? name : "the boot", sizeof free_slot->name);
+    free_slot->count = 1;
+}
+
+static void holder_drop_locked(struct block_device *disk)
+{
+    const void *me = thread_current();
+    for (int i = 0; i < BLOCK_HOLDERS; i++)
+        if (disk->holders[i].count > 0 && disk->holders[i].thread == me) {
+            disk->holders[i].count--;
+            return;
+        }
+    if (disk->holders_other > 0) {
+        disk->holders_other--;
+        return;
+    }
+    /* Given back by another thread than the one that took it. */
+    for (int i = 0; i < BLOCK_HOLDERS; i++)
+        if (disk->holders[i].count > 0) {
+            disk->holders[i].count--;
+            return;
+        }
+}
+
 /* Take a reference (devices_lock held). A partition's reference also
  * counts on its disk: the disk must outlive anyone using a partition. */
 static void hold_locked(struct block_device *dev)
@@ -2677,6 +2826,28 @@ static void hold_locked(struct block_device *dev)
     dev->refs++;
     if (dev->parent != NULL)
         dev->parent->refs++;
+    holder_add_locked(dev->parent != NULL ? dev->parent : dev);
+}
+
+static void describe_holders_locked(struct block_device *disk, char *out, size_t size)
+{
+    size_t used = 0;
+    out[0] = '\0';
+    for (int i = 0; i < BLOCK_HOLDERS && used < size; i++)
+        if (disk->holders[i].count > 0)
+            used += ksnprintf(out + used, size - used, "%s%s x%u", used ? ", " : "",
+                              disk->holders[i].name, disk->holders[i].count);
+    if (disk->holders_other > 0 && used < size)
+        ksnprintf(out + used, size - used, "%s%u more", used ? ", " : "", disk->holders_other);
+}
+
+void block_describe_holders(struct block_device *disk, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    mutex_lock(&devices_lock);
+    describe_holders_locked(disk_of(disk), out, size);
+    mutex_unlock(&devices_lock);
 }
 
 struct block_device *block_get(const char *name)
@@ -2708,6 +2879,7 @@ void block_put(struct block_device *dev)
         KASSERT(dev->parent->refs > 0);
         dev->parent->refs--;
     }
+    holder_drop_locked(dev->parent != NULL ? dev->parent : dev);
     /* A partition removed while we held it: ours was the last reference.
      * (A whole disk belongs to its driver, which frees it once
      * block_unregister has seen the count reach zero.) */
@@ -2854,6 +3026,53 @@ int block_remove_partitions(struct block_device *disk)
     return err;
 }
 
+/* K1174: block_unregister's bound (tests shorten it). */
+static uint32_t unregister_wait_ms = BLOCK_UNREGISTER_WAIT_MS;
+
+/* An orphaned disk's own thread: waits (without a bound - it holds
+ * nothing anyone needs) for its last reference, drops its cached blocks
+ * and hands it back to its driver (ops->release). */
+static int orphan_thread(void *argument)
+{
+    struct block_device *dev = argument;
+    char name[BLOCK_NAME_MAX];
+    strlcpy(name, dev->name, sizeof name);
+    uint64_t start = timer_uptime_ms(), tell = start + BLOCK_HOLDERS_TELL_MS;
+    for (;;) {
+        char holders[96];
+        mutex_lock(&devices_lock);
+        uint32_t refs = dev->refs;
+        if (refs != 0)
+            describe_holders_locked(dev, holders, sizeof holders);
+        mutex_unlock(&devices_lock);
+        if (refs == 0)
+            break;
+        uint64_t now = timer_uptime_ms();
+        if (now >= tell) {
+            klog_warn("%s: still %u reference(s) to the removed disk (held by %s)", name, refs,
+                      holders);
+            tell = now + BLOCK_HOLDERS_TELL_MS;
+        }
+        thread_sleep_ms(50);
+    }
+    discard_disk_blocks(dev);
+    klog_info("%s: the last reference to the removed disk was given back after %lu ms; "
+              "its memory is released", name, timer_uptime_ms() - start);
+    dev->ops->release(dev);
+    return 0;
+}
+
+static bool orphan_start(struct block_device *dev)
+{
+    char name[THREAD_NAME_MAX];
+    ksnprintf(name, sizeof name, "orphan %s", dev->name);
+    struct thread *t = thread_create(name, orphan_thread, dev);
+    if (t == NULL)
+        return false;
+    thread_detach(t);
+    return true;
+}
+
 int block_unregister(struct block_device *dev)
 {
     KASSERT(dev->parent == NULL);
@@ -2874,22 +3093,48 @@ int block_unregister(struct block_device *dev)
      * moments, so a short sleep between looks is enough. Reads they make
      * meanwhile may still fill the cache: it is emptied after. */
     sched_assert_may_block();
-    bool told = false;
-    for (uint32_t waited = 0;; waited += 10) {
+    uint32_t bound = __atomic_load_n(&unregister_wait_ms, __ATOMIC_RELAXED);
+    uint64_t start = timer_uptime_ms(), tell = start + 2000;
+    for (;;) {
+        char holders[96];
         mutex_lock(&devices_lock);
         uint32_t refs = dev->refs;
+        if (refs != 0)
+            describe_holders_locked(dev, holders, sizeof holders);
         mutex_unlock(&devices_lock);
         if (refs == 0)
             break;
-        if (waited >= 2000 && !told) {
-            klog_warn("%s: removed; waiting for %u reference(s) to it to be given back",
-                      dev->name, refs);
-            told = true;
+        uint64_t now = timer_uptime_ms();
+        if (dev->ops->release != NULL && now - start >= bound) {
+            /* K1174: a reference not given back (a leak, or a holder
+             * stuck for good) never hangs the unplug: the disk is handed
+             * to a thread that waits for it and then releases it. */
+            dev->orphaned = true;
+            if (orphan_start(dev)) {
+                klog_fail("%s: removed, but %u reference(s) to it weren't given back in %u ms "
+                          "(held by %s): its memory is kept until they are",
+                          dev->name, refs, bound, holders);
+                return BLOCK_UNREGISTER_LATER;
+            }
+            dev->orphaned = false;      /* no thread: wait here instead */
+            klog_warn("%s: no thread to hand it to; waiting here", dev->name);
+            bound = UINT32_MAX;
+        }
+        if (now >= tell) {
+            klog_warn("%s: removed; waiting for %u reference(s) to it to be given back "
+                      "(held by %s)", dev->name, refs, holders);
+            tell = now + BLOCK_HOLDERS_TELL_MS;
         }
         thread_sleep_ms(10);
     }
     discard_disk_blocks(dev);
     return 0;
+}
+
+void block_test_unregister_wait(uint32_t ms)
+{
+    __atomic_store_n(&unregister_wait_ms, ms != 0 ? ms : BLOCK_UNREGISTER_WAIT_MS,
+                     __ATOMIC_RELAXED);
 }
 
 void block_log_partitions(struct block_device *disk)

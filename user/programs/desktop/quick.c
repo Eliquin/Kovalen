@@ -92,7 +92,7 @@ static void brightness_save(void)
     if (desktop.settings == NULL)
         return;
     settings_set_int(desktop.settings, "display", "brightness", brightness);
-    settings_save(desktop.settings);
+    desk_save_soon();                   /* once per burst of key repeats (saving.c) */
 }
 
 /* --------------------------------------------------------------- layout -- */

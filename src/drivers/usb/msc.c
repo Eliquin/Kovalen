@@ -225,9 +225,20 @@ struct msc_disk {
                                            thread that waited sees it    */
     bool     alone;                     /* msc_test_flush's: no thread runs
                                            its life, nothing waits        */
+    /* The thread that runs this disk's life (msc_run's; the new
+     * transport's after a reattach). Its own reads - the partition scan
+     * of register_new - never wait for the disk to move on: only this
+     * thread moves it, so it would wait for itself (17 s for a stick
+     * pulled during its first scan, K937). Written with __atomic, read
+     * only to compare with thread_current(). */
+    struct thread *runner;
     struct list_node node;              /* msc_disks, then msc_gone
                                            (msc_lock)                      */
     uint64_t gone_until;                /* on msc_gone: dropped then (ticks) */
+    /* K1174 (msc_lock): block_unregister gave up waiting for a leaked
+     * reference (BLOCK_UNREGISTER_LATER) - the memory is freed only after
+     * msc_release, and if the gone list dropped it first, by it. */
+    bool     orphaned, block_released, free_deferred;
 };
 
 /* Every USB disk registered, for reattach. Taken before a disk's
@@ -411,8 +422,16 @@ static void state_changed_locked(struct msc_disk *d)
  * a mistake there could not hold a reader for ever. Without `wait`, NULL
  * at once unless the transport works now.
  */
+static bool own_thread(struct msc_disk *d)
+{
+    return __atomic_load_n(&d->runner, __ATOMIC_RELAXED) == thread_current();
+}
+
 static const struct msc_transport *transport_get(struct msc_disk *d, bool wait)
 {
+    /* Its own thread: nobody else moves the disk on - never wait. */
+    if (wait && own_thread(d))
+        wait = false;
     uint64_t limit = timer_deadline_ms((uint64_t)__atomic_load_n(&reattach_ms, __ATOMIC_RELAXED) +
                                        GONE_WAIT_MS + CANDIDATE_WAIT_MS);
     const struct msc_transport *t = NULL;
@@ -458,8 +477,8 @@ static void transport_put(struct msc_disk *d)
  * that did not happen within GONE_WAIT_MS - then the command fails. */
 static bool wait_off(struct msc_disk *d, const struct msc_transport *t)
 {
-    if (d->alone)
-        return false;
+    if (d->alone || own_thread(d))
+        return false;                   /* (nothing would move it on) */
     block_will_wait();                  /* the flusher hands its rounds on (K1142) */
     uint64_t limit = timer_deadline_ms(GONE_WAIT_MS);
     uint64_t flags = state_lock(d);
@@ -795,8 +814,10 @@ int msc_test_flush(const struct msc_transport *t, bool *no_cache_sync)
     return result;
 }
 
+static void msc_release(struct block_device *dev);
 static const struct block_ops msc_ops = {
     .read = msc_read, .write = msc_write, .flush = msc_flush, .shutdown = msc_shutdown,
+    .release = msc_release,
 };
 
 /* Copy a space-padded SCSI text field, trimmed. */
@@ -1006,6 +1027,28 @@ static void disk_free(struct msc_disk *d)
     kfree(d);
 }
 
+/* A lost disk leaves the gone list (msc_lock held): freed - unless the
+ * block layer still holds it (K1174), then msc_release frees it. */
+static void gone_free_locked(struct msc_disk *d)
+{
+    if (d->orphaned && !d->block_released)
+        d->free_deferred = true;
+    else
+        disk_free(d);
+}
+
+/* ops->release (K1174): the last reference to an orphaned disk is back. */
+static void msc_release(struct block_device *dev)
+{
+    struct msc_disk *d = dev->driver_data;
+    mutex_lock(&msc_lock);
+    d->block_released = true;
+    bool free_now = d->free_deferred;
+    mutex_unlock(&msc_lock);
+    if (free_now)
+        disk_free(d);
+}
+
 /* Could `fresh` be the disk `c` was, by what the device says of itself?
  * (The content is compared after this, same_content.) */
 static bool same_identity(const struct msc_disk *c, const struct msc_disk *fresh)
@@ -1151,7 +1194,7 @@ static void prune_gone_locked(void)
         if (now >= x->gone_until) {
             list_remove(&x->node);
             gone_count--;
-            disk_free(x);
+            gone_free_locked(x);
         }
         n = next;
     }
@@ -1297,7 +1340,8 @@ static void lose(struct msc_disk *d)
     klog_info("USB disk %s unplugged", d->dev.name);
     d->dev.detached = true;
     bool told = false;
-    while (storage_forget(&d->dev) < 0) {
+    int forgot;
+    while ((forgot = storage_forget(&d->dev)) < 0) {
         if (!told)
             klog_warn("%s: files are still open there; it is released when they're closed",
                       d->dev.name);
@@ -1310,6 +1354,10 @@ static void lose(struct msc_disk *d)
     uint64_t window = (uint64_t)__atomic_load_n(&reattach_ms, __ATOMIC_RELAXED) +
                       GONE_WAIT_MS + CANDIDATE_WAIT_MS;
     mutex_lock(&msc_lock);
+    /* K1174: a reference not given back - the block layer frees it
+     * through msc_release, never before (msc_release may have come
+     * already: then block_released is set and this changes nothing). */
+    d->orphaned = forgot == BLOCK_UNREGISTER_LATER;
     list_remove(&d->node);
     prune_gone_locked();
     if (gone_count == GONE_KEPT) {
@@ -1318,7 +1366,7 @@ static void lose(struct msc_disk *d)
             gone_overflow_until = oldest->gone_until;
         list_remove(&oldest->node);
         gone_count--;
-        disk_free(oldest);
+        gone_free_locked(oldest);
     }
     d->gone_until = timer_deadline_ms(window);
     list_push_back(&msc_gone, &d->node);
@@ -1414,6 +1462,7 @@ void msc_run(const struct msc_transport *t)
     if (d == NULL)
         return;
     d->t = t;
+    __atomic_store_n(&d->runner, thread_current(), __ATOMIC_RELAXED);
     if (!probe_identity(d, what)) {
         disk_free(d);
         driver_fail(DRIVER_USB_STORAGE, what, "did not answer as a disk (the kernel log says why)");
@@ -1423,6 +1472,8 @@ void msc_run(const struct msc_transport *t)
     if (back != NULL) {
         disk_free(d);
         d = back;
+        /* (the thread that ran it before has returned: this one runs it) */
+        __atomic_store_n(&d->runner, thread_current(), __ATOMIC_RELAXED);
     } else {
         if (!register_new(d, what)) {
             disk_free(d);

@@ -636,6 +636,31 @@ In short:
   Kovalen-apps needs a rebuild (ABI minor 6). Open: K1069, K1072 rest,
   K1171-K1175, K1181, K1184-K1188, K1190-K1201, K1212, K1216-K1221.
   Next (owner): audits 14-20, then K1161 (AI security), then K1160 (Qwen).
+- **Helium-854** (31 December 2026, merged to `Development` from
+  wip/int-854): audit 14 (`user/musl`, `user/lib`, the language
+  platforms; K1230-K1263, app interface v1.7, 687 entries) and audit 15
+  (kui, wm, gfx, the desktop; K1340-K1364: kui F1-F12, the desktop's
+  trust boundary, picture budgets, idle wake-ups) ticked; the owner's
+  Legion finds fixed: Files hanging with a second stick (K1380: one SCSI
+  command at a time per stick), the island bleed (K1390), the Windows ESP
+  mounted at /disk (K1410: the system disk by the boot disk's identity);
+  islands step 3 (the media island, kui 1.14); the root password on the
+  secure screen after Ctrl+Alt+Del and new account passwords there too
+  (K1400-K1403, owner); the lock and welcome redesign (K1420: blurred,
+  the day word, hours and minutes, the larger calendar; owner: "perfect
+  look"). Tests: full `make test` on dfd1b52: plain 2137/2138 (a stale
+  HWINFO_POWER version, fixed), then every later part on 861d7a8 and later: IOMMU
+  849/849, host checks, Secure Boot, boot policy 19/19, boot stages
+  14/14, recovery, boot menu, GPT stick (its usb0 assumption fixed, the
+  naming race is K1425), secure screen, hw faults, service kill,
+  scrollback, battery, the fuzzers (two storage fuzzers' stand-ins
+  fixed), Rust and C# checks, early fault, harness, no-AML 378/378, C#
+  21/21 (owner's rule: rerun what failed or didn't run). The signed ISO
+  of d66f2db went to the owner; not on the Legion after it. Kovalen-apps
+  needs a rebuild (ABI minor 7). Open: K1341-K1344, K1350-K1353,
+  K1360-K1364, K1370-K1377, K1381, K1402, K1403, K1411, K1412,
+  K1421-K1425. Next: audit 16's fixes (wip/audit16-a/b/c), 50 easy
+  findings of audits 14-16, then audits 17-20.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

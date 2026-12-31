@@ -28,6 +28,7 @@
 #define ROW         22
 
 static struct {
+    bool                    fixed;      /* net_use_fixed: never asked      */
     bool                    known;      /* asked at least once             */
     struct net_status       status;
     uint64_t                next_poll;
@@ -77,6 +78,8 @@ bool net_icon_shown(void)
 
 static void wifi_poll(void)
 {
+    if (ns.fixed)
+        return;                         /* (no Wi-Fi in the fixed pictures) */
     struct net_wifi_status now;
     if (wifi_status(&now) < 0)
         return;                         /* a kernel without Wi-Fi ops */
@@ -93,9 +96,11 @@ static void wifi_poll(void)
 
 uint64_t net_status_tick(void)
 {
+    if (ns.fixed)
+        return POLL_MS;
     if (desktop.now < ns.next_poll)
         return ns.next_poll - desktop.now;
-    ns.next_poll = desktop.now + POLL_MS;
+    ns.next_poll = desk_beat_after(POLL_MS);    /* on the desktop's beat */
     wifi_poll();
     struct net_status now;
     if (net_status(&now) < 0)
@@ -117,11 +122,13 @@ uint64_t net_status_tick(void)
             format_ipv4(address, sizeof address, now.ipv4);
             snprintf(text, sizeof text, "%s, address %s",
                      (now.flags & NET_STATUS_WIFI_PRIMARY) ? "Wi-Fi" : "Wired network", address);
-            notify("Connected", text, "info");
+            notify_open("Connected", text, "info", NOTIFY_OPEN_COMMAND, "settings network");
         } else if (now.state == NET_STATE_UNPLUGGED && !wifi_present()) {
-            notify("Network cable unplugged", "You are offline.", "info");
+            notify_open("Network cable unplugged", "You are offline.", "info",
+                        NOTIFY_OPEN_COMMAND, "settings network");
         } else if (now.state == NET_STATE_NO_ADAPTER && before.state != NET_STATE_NO_ADAPTER) {
-            notify("Network adapter gone", "You are offline.", "info");
+            notify_open("Network adapter gone", "You are offline.", "info",
+                        NOTIFY_OPEN_COMMAND, "settings network");
         }
     }
     return POLL_MS;
@@ -619,10 +626,12 @@ static void wifi_changed(const struct net_wifi_status *before, const struct net_
     char message[GFX_TEXT_SAFE_SIZE(sizeof now->message)];   /* K778 */
     gfx_text_safe(now->message, sizeof now->message, message, sizeof message);
     if (failed_now && now->message[0])
-        notify("Wi-Fi: not connected", message, "info");
+        notify_open("Wi-Fi: not connected", message, "info", NOTIFY_OPEN_COMMAND,
+                    "settings network/wifi");
     else if (now->state == NET_WIFI_UNAVAILABLE && before->state != NET_WIFI_UNAVAILABLE &&
              now->message[0])
-        notify("Wi-Fi unavailable", message, "info");
+        notify_open("Wi-Fi unavailable", message, "info", NOTIFY_OPEN_COMMAND,
+                    "settings network/wifi");
     if (now->state != before->state)
         wf.error[0] = '\0';
     if (popup.kind == POPUP_NETWORK) {
@@ -798,6 +807,12 @@ static void net_flyout_closed(void)
     damage(bar_rect());
 }
 
+void net_use_fixed(void)
+{
+    memset(&ns, 0, sizeof ns);          /* no status asked: "No network adapter" */
+    ns.fixed = true;
+}
+
 void net_flyout_toggle(struct gfx_rect anchor)
 {
     if (popup.kind == POPUP_NETWORK) {
@@ -806,6 +821,15 @@ void net_flyout_toggle(struct gfx_rect anchor)
     }
     int n = net_info(cards, sizeof cards / sizeof cards[0]);
     card_count = n < 0 ? 0 : n > 4 ? 4 : n;
+    if (ns.fixed)
+        for (int i = 0; i < card_count; i++) {
+            /* What a lease gave, and the traffic so far: not the card's. */
+            struct net_adapter_info *a = &cards[i];
+            a->ipv4 = a->netmask = a->gateway = a->dns = a->lease_seconds = 0;
+            a->flags &= ~(uint32_t)NET_ADAPTER_IPV4;
+            a->rx_packets = a->rx_bytes = a->tx_packets = a->tx_bytes = 0;
+            a->rx_dropped = a->tx_dropped = a->rx_errors = a->link_changes = 0;
+        }
     wifi_poll();
     if (wifi_present()) {
         if (ns.wifi.state >= NET_WIFI_DISCONNECTED &&

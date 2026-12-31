@@ -146,7 +146,7 @@ static void load(void)
 
 /* The Display file (GFX_FONT_DISPLAY_PACK_PATH): loaded on the first
  * request for that style, the same way, kept for the program's life. */
-#define DISPLAY_FONTS_MAX 4
+#define DISPLAY_FONTS_MAX GFX_FONT_DISPLAY_MAX
 static uint32_t display_state = UNLOADED;
 static struct gfx_font_pack_font display_pack[DISPLAY_FONTS_MAX];
 static size_t display_count;
@@ -233,6 +233,14 @@ const struct gfx_font *gfx_font_get(enum gfx_font_style style, int32_t size)
     }
     const struct gfx_font *font = find(style, best);
     return font != NULL ? font : missing(style, best);
+}
+
+const struct gfx_font *gfx_font_find(enum gfx_font_style style, int32_t size)
+{
+    if (style != GFX_FONT_SANS && style != GFX_FONT_SANS_BOLD && style != GFX_FONT_MONO &&
+        style != GFX_FONT_DISPLAY)
+        return NULL;
+    return find(style, size);
 }
 
 const struct gfx_font *gfx_font_exact(enum gfx_font_style style, int32_t size)

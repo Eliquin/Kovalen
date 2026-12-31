@@ -233,11 +233,17 @@ once a second, K669):
 ## 6. The indicator
 
 Whenever any program has the camera on - and for 3 s after it stops -
-a pill at the top of the screen (above the taskbar in the Classic
-layout) says who, with a green lens mark, and its Stop button turns the
-camera off (CAMERA_STOP). With the microphone in use too, the two pills
-sit side by side. It is drawn by the desktop over every window, not a
-panel item that could be hidden.
+the **privacy island** (K1310, docs/NOTIFICATIONS.md) says who, with a
+green lens mark, and its Stop button turns the camera off (CAMERA_STOP).
+With the microphone in use too, the island has two rows, the
+microphone's first, each with its own Stop. It is drawn by the desktop
+over every window (full screen too), always first in the notifications'
+stack (under the panel, above the Classic taskbar, or where the person
+put the pop-ups), with a red edge, no X and no timer, and neither Do Not
+Disturb nor "show pop-ups" hides it: not a panel item or a notification
+that could be hidden. The Camera and Recorder apps have no notice of
+their own that repeats it: their status lines and info bars say what
+they are doing and why something failed.
 
 ## 7. The Camera app
 

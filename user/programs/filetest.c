@@ -154,6 +154,8 @@ static void test_big_file(void)
  * deleting an open file works there. None does today: Kovalen's lock
  * files rely on an open file's name staying (K760, reopened). */
 static bool unix_names;
+/* The volume keeps a mode, owner and links per file (ramfs, ext4). */
+static bool rights_kept;
 
 static void test_directories(void)
 {
@@ -407,6 +409,115 @@ static void test_replace_flags(void)
     EXPECT(file_delete("r_old"), 0);
 }
 
+/* Safe saving (safesave.c; audit 14, M2): the temporary is private
+ * while the data goes in, the file keeps its mode (and, saved by root,
+ * its owner), a new file gets 0644 (mode 0: the temporary's own), and a mode that can't be set fails
+ * the save with the old file untouched. `rights`: the file system keeps
+ * modes and owners per file (not FAT, exFAT). */
+static void test_safe_save(bool rights)
+{
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    EXPECT(put_text("s_file", "old text"), 0);
+    if (rights)
+        EXPECT(file_chmod("s_file", 0600), 0);
+    bool root = me.uid == 0 && rights;
+    if (root)
+        EXPECT(file_chown("s_file", 1000, 1000), 0);
+    struct file_save save;
+    EXPECT(file_save_begin(&save, "s_file"), 0);
+    struct file_info info;
+    EXPECT(file_lstat(save.temp, &info), 0);
+    if (rights) {
+        EXPECT(info.mode & FILE_MODE_BITS, 0600);           /* private at once */
+        EXPECT(info.uid, me.uid);
+    }
+    EXPECT(file_save_write(&save, "new text", 8), 0);
+    EXPECT(file_save_commit(&save), 0);
+    EXPECT(file_lstat("s_file", &info), 0);
+    EXPECT(info.size, 8);
+    if (rights)
+        EXPECT(info.mode & FILE_MODE_BITS, 0600);           /* the old mode kept */
+    if (root) {
+        EXPECT(info.uid, 1000);                             /* the old owner kept */
+        EXPECT(info.gid, 1000);
+    }
+    /* Setting the rights fails: the save fails, the old file stays, the
+     * temporary is gone. */
+    EXPECT(file_save_begin(&save, "s_file"), 0);
+    char temp[FILE_PATH_MAX];
+    strlcpy(temp, save.temp, sizeof temp);
+    EXPECT(file_save_write(&save, "lost", 4), 0);
+    file_save_fail_step = FILE_SAVE_FAIL_RIGHTS;
+    EXPECT(file_save_commit(&save), -EIO);
+    file_save_fail_step = 0;
+    EXPECT(file_lstat("s_file", &info), 0);
+    EXPECT(info.size, 8);
+    EXPECT(file_lstat(temp, &info), -ENOENT);
+    EXPECT(file_delete("s_file"), 0);
+    /* A new file: 0644, as one made with file_open. */
+    EXPECT(file_save_atomic("s_new", "x", 1), 0);
+    EXPECT(file_lstat("s_new", &info), 0);
+    if (rights)
+        EXPECT(info.mode & FILE_MODE_BITS, 0644);
+    EXPECT(file_delete("s_new"), 0);
+    /* mode 0 (kovalen.h): the new file keeps the temporary's own mode -
+     * a caller that wants it private (Search's index) chmods the
+     * temporary and sets 0, over an old 0644 file and for a new one
+     * (the full test of int-854: both came out 0644). */
+    if (rights) {
+        EXPECT(put_text("s_priv", "old"), 0);
+        EXPECT(file_chmod("s_priv", 0644), 0);
+        const char *names[2] = { "s_priv", "s_priv_new" };
+        for (int i = 0; i < 2; i++) {
+            EXPECT(file_save_begin(&save, names[i]), 0);
+            EXPECT(file_chmod(save.temp, 0600), 0);
+            save.mode = 0;
+            EXPECT(file_save_write(&save, "secret", 6), 0);
+            EXPECT(file_save_commit(&save), 0);
+            EXPECT(file_lstat(names[i], &info), 0);
+            EXPECT(info.mode & FILE_MODE_BITS, 0600);
+            EXPECT(file_delete(names[i]), 0);
+        }
+    }
+}
+
+/*
+ * The fresh review of audit 14, F1, played out with no timing: in
+ * /dev/shm the name of an open file may be removed (as on Unix), so the
+ * test removes the save's open temporary and puts a hard link to another
+ * file at its name - what someone who writes the folder could do the
+ * moment after a close. The commit must fail (-ESTALE) and leave that
+ * file's mode alone and the saved file as it was. (Before the fix the
+ * rights went by name after the close, and the victim got the saved
+ * file's mode.)
+ */
+static void test_safe_save_swapped_temporary(void)
+{
+    const char *victim = "/dev/shm/filetest-victim";
+    const char *saved = "/dev/shm/filetest-saved";
+    struct file_info info;
+    if (file_stat("/dev/shm", &info) < 0)
+        return;                             /* (no /dev/shm: nothing to show) */
+    EXPECT(put_text(victim, "theirs"), 0);
+    EXPECT(file_chmod(victim, 0600), 0);
+    EXPECT(put_text(saved, "old"), 0);
+    EXPECT(file_chmod(saved, 0644), 0);
+    struct file_save save;
+    EXPECT(file_save_begin(&save, saved), 0);
+    EXPECT(file_save_write(&save, "new text", 8), 0);
+    EXPECT(file_delete(save.temp), 0);      /* the open temporary's name goes */
+    EXPECT(file_link(victim, save.temp), 0);
+    EXPECT(file_save_commit(&save), -ESTALE);
+    EXPECT(file_stat(victim, &info), 0);
+    EXPECT(info.mode & FILE_MODE_BITS, 0600);
+    EXPECT(info.size, 6);
+    EXPECT(file_stat(saved, &info), 0);
+    EXPECT(info.size, 3);                   /* "old": as it was */
+    EXPECT(file_delete(victim), 0);
+    EXPECT(file_delete(saved), 0);
+}
+
 /* SYS_FILE_BENEATH (K3), from a program, on every volume tested: the
  * engine's steps at a destination (a folder, a .kpart opened exclusively,
  * written, renamed into place, replaced as seen), ways out refused, and
@@ -488,7 +599,64 @@ static void test_beneath(void)
     /* Arguments: a bad op, unused arguments not 0, no such handle, a
      * handle not open for reading, bad pointers. */
     EXPECT(syscall5(SYS_FILE_BENEATH, 0, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
-    EXPECT(syscall5(SYS_FILE_BENEATH, 12, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, 14, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
+    /* CHOWN (audit 14): root only, never through a link, both numbers
+     * 32-bit, accounts that exist. */
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_CHOWN, (uint64_t)base, (uint64_t)"d/x",
+                    1ull << 32, 0), -EINVAL);
+    if (me.uid != 0) {
+        EXPECT(file_chown_beneath(base, "d/x", me.uid, me.gid), -EPERM);
+    } else if (rights_kept) {
+        EXPECT(file_chown_beneath(base, "d/x", 1000, 1000), 0);
+        EXPECT(file_stat_beneath(base, "d/x", false, &info), 0);
+        EXPECT(info.uid, 1000);
+        EXPECT(file_symlink_beneath(base, "d/cl", "x"), 0);
+        EXPECT(file_chown_beneath(base, "d/cl", 0, 0), -ELOOP);
+        EXPECT(file_stat_beneath(base, "d/x", false, &info), 0);
+        EXPECT(info.uid, 1000);                     /* not through the link */
+        EXPECT(file_delete_beneath(base, "d/cl"), 0);
+        EXPECT(file_chown_beneath(base, "d/x", 4242424, 0), -EINVAL);
+        EXPECT(file_chown_beneath(base, "d/x", 0, 0), 0);
+    }
+    /* RIGHTS (fresh review of audit 14, F1): the owner and mode of the
+     * name only while it is the file a handle holds; else -ESTALE and
+     * nothing changed. The request is copied and checked: reserved must
+     * be 0, at least one part must change, the pointer must be good. */
+    {
+        int held_x = file_open_beneath(base, "d/x", FILE_READ | FILE_NOFOLLOW);
+        EXPECT(held_x >= 0, 1);
+        struct file_rights keep_owner = { 0640, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP, 0 };
+        struct file_rights reserved = { 0640, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP, 1 };
+        struct file_rights nothing = { FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP, 0 };
+        struct file_rights give = { FILE_RIGHTS_KEEP, 1000, 1000, 0 };
+        if (held_x >= 0) {
+            EXPECT(file_rights_beneath(base, "d/x", held_x, &reserved), -EINVAL);
+            EXPECT(file_rights_beneath(base, "d/x", held_x, &nothing), -EINVAL);
+            EXPECT(file_rights_beneath(base, "d/x", held_x, NULL), -EINVAL);
+            EXPECT(file_rights_beneath(base, "d/x", held_x, (const struct file_rights *)8),
+                   -EFAULT);
+            EXPECT(file_rights_beneath(base, "d/x", 4000, &keep_owner), -EBADF);
+            /* The folder's handle is not the file's. */
+            EXPECT(file_rights_beneath(base, "d/x", base, &keep_owner), -ESTALE);
+            if (rights_kept) {
+                EXPECT(file_rights_beneath(base, "d/x", held_x, &keep_owner), 0);
+                EXPECT(file_stat_beneath(base, "d/x", false, &info), 0);
+                EXPECT(info.mode & FILE_MODE_BITS, 0640);
+            }
+            if (me.uid != 0) {
+                EXPECT(file_rights_beneath(base, "d/x", held_x, &give), -EPERM);
+            } else if (rights_kept) {
+                EXPECT(file_rights_beneath(base, "d/x", held_x, &give), 0);
+                EXPECT(file_stat_beneath(base, "d/x", false, &info), 0);
+                EXPECT(info.uid, 1000);
+                give.uid = give.gid = 0;
+                EXPECT(file_rights_beneath(base, "d/x", held_x, &give), 0);
+            }
+            EXPECT(handle_close(held_x), 0);
+        }
+    }
     /* Links and modes (where the file system has them). */
     char text[64];
     if (unix_names) {
@@ -555,6 +723,7 @@ static void test_in(const char *base)
     printf("filetest: testing in %s (%s, %lu KiB free)\n", base, fs.type,
            (unsigned long)(fs.free_bytes / 1024));
     unix_names = false;                 /* (every file system today, K760) */
+    rights_kept = strcmp(fs.type, "ramfs") == 0 || strcmp(fs.type, "ext4") == 0;
     EXPECT(getcwd(start, sizeof start) > 0, 1);
     snprintf(path, sizeof path, "%s/filetest.tmp", base);
     EXPECT(dir_create(path), 0);
@@ -567,6 +736,7 @@ static void test_in(const char *base)
     test_bad_arguments();
     test_file_times();
     test_replace_flags();
+    test_safe_save(rights_kept);
     test_beneath();
     EXPECT(chdir(".."), 0);
     EXPECT(dir_delete("filetest.tmp"), 0);
@@ -581,6 +751,7 @@ static void test_in(const char *base)
 int main(int argc, char **argv)
 {
     test_in("/tmp");
+    test_safe_save_swapped_temporary();
     for (int i = 1; i < argc; i++)
         test_in(argv[i]);
     if (failures == 0)

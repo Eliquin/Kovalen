@@ -49,7 +49,9 @@
  *                                                           "power" below): a kept answer,
  *                                                           cheap to ask once a second;
  *                                                           version 2: the processor's
- *                                                           idle states, HWP, profile
+ *                                                           idle states, HWP, profile;
+ *                                                           version 4: the shutdown
+ *                                                           (phase, last one's end)
  *   HWINFO_THERMAL      struct hwinfo_thermal      0        the firmware's temperature
  *                                                           sensors (ACPI thermal zones,
  *                                                           Intel INT3403): a kept answer
@@ -144,12 +146,14 @@
  *   HWINFO_ACPI        2  the AML interpreter's state and counts appended
  *                         (HWINFO_ACPI_V1_SIZE bytes or more but less than
  *                         the whole: 1)
- *   HWINFO_POWER       3  the processor's power management (`cpu`: idle
+ *   HWINFO_POWER       4  the processor's power management (`cpu`: idle
  *                         states, Speed Shift, the profile) appended
  *                         (HWINFO_POWER_V1_SIZE bytes or more but less
  *                         than HWINFO_POWER_V2_SIZE: 1); then
  *                         cpu_idle_sampled_us, when the idle counts were
- *                         read (the whole structure: 3)
+ *                         read (HWINFO_POWER_V3_SIZE: 3); then `shutdown`,
+ *                         what a shutdown is doing and how the last one
+ *                         ended (the whole structure: 4; K1101, K1105)
  *   everything else    1
  *
  * WHAT IS READ, AND HOW SAFELY (src/drivers/sensors/cpu_sensors.c)
@@ -1227,6 +1231,95 @@ struct hwinfo_cpu_power {
 _Static_assert(sizeof(struct hwinfo_cpu_power) == HWINFO_CPU_POWER_SIZE,
                "struct hwinfo_cpu_power is ABI");
 
+/*
+ * HWINFO_POWER version 4 (K1101, K1105): the SHUTDOWN, honestly (docs/AI.md
+ * 3.1: the desktop, the Task Manager and agents can read what it is doing
+ * instead of guessing from a frozen screen). shell/power.h has the phases.
+ *   phase            HWINFO_SHUTDOWN_PHASE_*: NONE while no shutdown or
+ *                    restart is on its way
+ *   action           POWER_OFF or POWER_RESTART (abi/syscall.h); 0: none
+ *   flags            HWINFO_SHUTDOWN_URGENT (the battery empty, heat: the
+ *                    short budgets)
+ *   phase_since_ms   uptime the phase began
+ *   save_since_ms    uptime the kernel's save began (PROGRAMS); 0 before
+ *   asked_by         who asked: "initk", "the power policy", "the kernel
+ *                    console", "the program in front"
+ *   waiting_for      what the phase waits for now ("the disk manager's
+ *                    job", "fsck repair" ...); "" when nothing
+ * And how the LAST shutdown ended - the one before this start - read from
+ * its record on the system disk (lib/shutdown_record.h) when that disk
+ * was first there:
+ *   last             HWINFO_LAST_SHUTDOWN_*
+ *   last_action      POWER_OFF / POWER_RESTART; 0 (no shutdown)
+ *   last_phase       SAVING, CUT: the phase it stopped in; DONE: STORAGE
+ *   last_flags       HWINFO_SHUTDOWN_URGENT, _UNWRITTEN (a disk refused
+ *                    its last writes: last_unwritten names them), _IN_USE
+ *                    (last_busy volumes stayed in use; written anyway)
+ *   last_uptime_ms   how long that start had run when the record was written
+ *   last_save_ms     how long its save had run
+ *   last_asked_by, last_waiting_for, last_unwritten  as above
+ * Anyone may read it: none of it is private.
+ */
+#define HWINFO_SHUTDOWN_PHASE_NONE      0u
+#define HWINFO_SHUTDOWN_PHASE_ASKED     1u      /* initk stops the services   */
+#define HWINFO_SHUTDOWN_PHASE_PROGRAMS  2u      /* stopping programs          */
+#define HWINFO_SHUTDOWN_PHASE_WORK      3u      /* kernel disk work ending    */
+#define HWINFO_SHUTDOWN_PHASE_NETWORK   4u      /* the access point told      */
+#define HWINFO_SHUTDOWN_PHASE_STORAGE   5u      /* volumes written, unmounted */
+#define HWINFO_SHUTDOWN_PHASE_DISKS     6u      /* the disks told             */
+#define HWINFO_SHUTDOWN_PHASE_HOLD      7u      /* the screen's least time    */
+#define HWINFO_SHUTDOWN_PHASE_OFF       8u      /* switching off, restarting  */
+
+#define HWINFO_SHUTDOWN_URGENT          (1u << 0)
+#define HWINFO_SHUTDOWN_UNWRITTEN       (1u << 1)
+#define HWINFO_SHUTDOWN_IN_USE          (1u << 2)
+
+#define HWINFO_LAST_SHUTDOWN_NOT_READ   0u      /* no system disk yet this start */
+#define HWINFO_LAST_SHUTDOWN_NONE       1u      /* no record on it (the first
+                                                 * start that keeps one, or a
+                                                 * new disk; read-only disks
+                                                 * keep none)                  */
+#define HWINFO_LAST_SHUTDOWN_STOPPED    2u      /* no shutdown at all: the power
+                                                 * went, a crash, a reset, the
+                                                 * power button held           */
+#define HWINFO_LAST_SHUTDOWN_SAVING     3u      /* its save began, never ended:
+                                                 * the power went or a reset in
+                                                 * last_phase (or its deadline
+                                                 * cut it there and could not
+                                                 * write that)                 */
+#define HWINFO_LAST_SHUTDOWN_CUT        4u      /* cut by its deadline in
+                                                 * last_phase                  */
+#define HWINFO_LAST_SHUTDOWN_DONE       5u      /* the save finished (see
+                                                 * last_flags)                 */
+#define HWINFO_LAST_SHUTDOWN_DAMAGED    6u      /* the record was unreadable   */
+
+#define HWINFO_SHUTDOWN_TEXT            48
+
+struct hwinfo_shutdown {
+    uint32_t phase;
+    uint32_t action;
+    uint32_t flags;
+    uint32_t reserved;                      /* 0                              */
+    uint64_t phase_since_ms;
+    uint64_t save_since_ms;
+    char     asked_by[HWINFO_SHUTDOWN_TEXT];
+    char     waiting_for[HWINFO_SHUTDOWN_TEXT];
+    uint32_t last;
+    uint32_t last_action;
+    uint32_t last_phase;
+    uint32_t last_flags;
+    uint32_t last_busy;
+    uint32_t last_reserved;                 /* 0                              */
+    uint64_t last_uptime_ms;
+    uint64_t last_save_ms;
+    char     last_asked_by[HWINFO_SHUTDOWN_TEXT];
+    char     last_waiting_for[HWINFO_SHUTDOWN_TEXT];
+    char     last_unwritten[HWINFO_SHUTDOWN_TEXT];
+};
+#define HWINFO_SHUTDOWN_SIZE 312
+_Static_assert(sizeof(struct hwinfo_shutdown) == HWINFO_SHUTDOWN_SIZE,
+               "struct hwinfo_shutdown is ABI");
+
 struct hwinfo_power {
     struct hwinfo_header h;
     uint64_t generation;                    /* rises with every change below    */
@@ -1259,14 +1352,20 @@ struct hwinfo_power {
      * for root, up to HWINFO_IDLE_KEPT_MS ago for anyone else ("WHO
      * MAY"). A share of time over two answers uses this interval. */
     uint64_t cpu_idle_sampled_us;
+    /* Version 4 (K1101, K1105): the shutdown - what one on its way is
+     * doing, and how the last one ended (struct hwinfo_shutdown, above). */
+    struct hwinfo_shutdown shutdown;
 };
 #define HWINFO_POWER_V1_SIZE    (112 + 200 * HWINFO_BATTERIES_MAX)
 #define HWINFO_POWER_V2_SIZE    (HWINFO_POWER_V1_SIZE + HWINFO_CPU_POWER_SIZE)
+#define HWINFO_POWER_V3_SIZE    (HWINFO_POWER_V2_SIZE + 8)
 _Static_assert(__builtin_offsetof(struct hwinfo_power, cpu) == HWINFO_POWER_V1_SIZE,
                "struct hwinfo_power is ABI");
 _Static_assert(__builtin_offsetof(struct hwinfo_power, cpu_idle_sampled_us) ==
                HWINFO_POWER_V2_SIZE, "struct hwinfo_power version 2 is ABI");
-_Static_assert(sizeof(struct hwinfo_power) == HWINFO_POWER_V2_SIZE + 8,
+_Static_assert(__builtin_offsetof(struct hwinfo_power, shutdown) == HWINFO_POWER_V3_SIZE,
+               "struct hwinfo_power version 3 is ABI");
+_Static_assert(sizeof(struct hwinfo_power) == HWINFO_POWER_V3_SIZE + HWINFO_SHUTDOWN_SIZE,
                "struct hwinfo_power is ABI");
 
 /* -------------------------------------------------------------- thermal -- */

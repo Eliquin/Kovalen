@@ -386,7 +386,10 @@ learns the answer). Each question is a record twice: `asked` (approval
 `required`) and `answered`, whose approval says `granted` or `denied`
 (or stays `required` when it ran out or was withdrawn), with the grant
 made and who answered. The desktop looks for new questions every second
-and shows at most two windows at once; the rest wait their turn.
+and shows at most two agent questions at once, with two more places kept
+for the microphone's and camera's questions, so neither kind can keep the
+other waiting (audit 15, user/programs/desktop/gates.h `GATES_ASKING_*`);
+the rest wait their turn.
 
 ### 2.5 Root's password is never an agent's (TK5c)
 
@@ -398,6 +401,24 @@ by name to open a window or ask it for anything. The kernel checks once
 more that the root dialog's caller is not an agent (-EPERM). Inside the
 dialog only the person's own input counts: kui's agent and program
 actions are ignored.
+
+Root's password itself is typed only on the kernel's secure screen
+(K1400, docs/SERVICES.md section 14): the screen takes the display and
+all input, so no program - and no agent acting through one - can draw
+on it, read its keys or press its buttons, and `LOGIN_SECURE_ROOT_INFO`
+and `LOGIN_SECURE_ROOT_ANSWER` answer only that screen, for the one
+request it was started for (an agent's lot has no `SYS_LOGIN` anyway;
+agenttest checks both, and the prompt's own gate refuses an agent's
+program even if it posed as the screen - a KTEST checks that too).
+The field opens only after the person presses Ctrl+Alt+Del on that
+screen (owner, 31 December 2026), a key that reaches no program and no
+agent: only the person's own hand at the keyboard can open it. A new
+account's password is typed there too, behind the same press (K1401),
+and goes to the job by the kernel: an agent that asks for an account
+never sees it, nor does the dialog. When an agent's
+program is the one that asked, the secure screen says so, with the
+agent's name, beside the kernel's own name for the program, so the
+person sees an agent is behind the request before typing anything.
 
 The same holds for version 2's "run this program as root" (K539, Task
 Manager's "Create this task with administrative privileges"): the same
@@ -413,7 +434,7 @@ under the same rules (K539 final review; proc/process.c
 `root_task_spawn_check`), so a root Task Manager, Files or Settings
 can't be used to reach a shell. Every refusal is in the security log
 whole (rule, program, every argument), including the ones the dialog
-makes before the password (`LOGIN_ROOT_JOB_REFUSED`). And no person's
+makes before anything is asked (`LOGIN_ROOT_JOB_REFUSED`). And no person's
 program can drag paths into a window run as root (the desktop delivers
 a drag only within one account).
 And an agent never acts in a **window of a program running as root**:
@@ -421,11 +442,23 @@ kui's `agent_gate` (user/kui/core.c), the one door every agent action
 into a window goes through, refuses them all there ("agents never act in
 a window of a program running as root", -EACCES), and the window's
 meaning tree says `agents=off` - every window kui's runner puts on the
-screen (`kui__app_on_screen`). That is the one place it is enforced:
-an agent's program has no connection to the desktop at all (it can't
-look it up), and the desktop's own window controls (`WM_WINDOW_ACTION`)
-are only for the window's own account or root, so the only way an
-agent's action reaches a window is through kui's agent path.
+screen (`kui__app_on_screen`). That is where it is enforced for
+actions inside a window. An agent's program can't look the desktop up,
+but a person's program could hand it the desktop's port, so the desktop
+judges every request by the kernel's own word on the sender
+(`sender_agent`, never a name the program claims; audit 15,
+user/programs/desktop/gates.c `gates_agent_refusal`). An agent's program
+may say hello, send a notification, set and clear its islands, close its
+own window and read the frame statistics - what is labelled for agents.
+Everything else is refused per request with the rule named in the
+desktop's log (once per agent and kind of request): no window of its own
+(-EACCES, said at once), no window list, no window controls
+(`WM_WINDOW_ACTION`: -EACCES), no lock, no file chooser, no tray icon, no
+drag, no keys, no Magnifier and no Snip. The desktop's window controls
+are besides only for the window's own account or root, and never close
+or hide a system window (the file chooser, the root dialog, a question;
+only bringing it forward is allowed), so the only way an agent's action
+reaches a window is through kui's agent path.
 
 ### 2.6 The on-screen keyboard is a person's (December 2026)
 

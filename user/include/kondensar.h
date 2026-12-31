@@ -41,7 +41,8 @@
  *     link already in the target folder where a folder of the archive
  *     would go stops that entry (KZ_ERR_LINK).
  *   - Zip bombs: struct kz_limits caps the total size, the expansion ratio
- *     of each entry, the number of entries (KZ_ERR_LIMIT). An archive
+ *     of each entry, the number of entries, and the memory the list of
+ *     entries' names takes when an archive is opened (KZ_ERR_LIMIT). An archive
  *     inside the archive is just a file: never opened.
  *   - The target's free space is checked first (KZ_ERR_NO_SPACE), and on
  *     FAT32 every file of 4 GiB or more is named before anything starts
@@ -227,11 +228,16 @@ struct kz_limits {
     uint32_t max_ratio;             /* uncompressed : compressed, per entry
                                      * (tar.gz and gzip: for the whole stream) */
     uint64_t ratio_from_bytes;      /* the ratio counts only past this size   */
+    /* The entries' names and link targets kept in an open archive's list,
+     * in all (audit 14: a 13 MB tar.gz of 64 KiB GNU long names could
+     * make the list take gigabytes while it was read). */
+    uint64_t max_name_bytes;
 };
 #define KZ_DEFAULT_MAX_TOTAL     (16ull << 30)   /* 16 GiB                   */
 #define KZ_DEFAULT_MAX_ENTRIES   100000u
 #define KZ_DEFAULT_MAX_RATIO     1000u           /* deflate's best is ~1032  */
 #define KZ_DEFAULT_RATIO_FROM    (1ull << 20)    /* 1 MiB                    */
+#define KZ_DEFAULT_MAX_NAME_BYTES (64ull << 20)  /* 64 MiB of names         */
 void kz_limits_default(struct kz_limits *limits);
 
 /* ---------------------------------------------------------------- opening -- */
@@ -346,7 +352,12 @@ void kz_create_options_default(struct kz_create_options *options);
  * complete (and verified) and synced to the disk - so a power cut leaves
  * the old archive or the new one under the name, never a short one; a
  * sync that fails is an error (the old archive stays). On cancel or error
- * nothing is left. A gzip file holds exactly one file. */
+ * nothing is left. A gzip file holds exactly one file. Its mode (K1250):
+ * created 0600, then widened to read for group and others only as far as
+ * every source allows it - each file's own read bit and x on every folder
+ * on the way to it - and, when replacing, the old archive's own mode; a
+ * file reachable only by its owner gives an archive only its owner reads
+ * (writing beyond the owner is never given). */
 int kz_create(const char *path, const char *const *sources, size_t count,
               const struct kz_create_options *options, struct kz_result *result);
 
@@ -354,7 +365,13 @@ int kz_create(const char *path, const char *const *sources, size_t count,
  * one file: KZ_ERR_UNSUPPORTED). An entry of the same name is replaced.
  * The archive is rewritten under a temporary name, synced to the disk and
  * put in place whole, as by kz_create; options->format and replace are
- * not used. */
+ * not used. A tar's old entries keep their permission bits, and its links
+ * stay links; its devices, FIFOs and sparse files can't be written again:
+ * each is reported (a warning) and counted in `skipped`, and the add ends
+ * KZ_SKIPPED, never a silent KZ_OK (audit 14). New files keep their
+ * permission bits in a tar too. The rewritten archive is never more
+ * readable than the old one or than the new sources allow (K1250, as
+ * for kz_create). */
 int kz_add(const char *path, const char *const *sources, size_t count,
            const struct kz_create_options *options, struct kz_result *result);
 

@@ -168,6 +168,9 @@ Each result is a time per operation at 100 % and 200 % scale (`_100`,
 | `kui.paint/sample_S` | painting the sample window whole |
 | `kui.paint/text_heavy_S` | painting the text-heavy view whole |
 | `kui.paint/custom_image_S` | 64 program painters' rectangles and 16 images scaled to 48 points |
+| `kui.edit/click_long_S` | a click (down and up) at the end of a text area's single 20,000-character line, the end in sight (audit 15, F2) |
+| `kui.tick/blink_2000_S` | one caret blink (`kui_tick`) beside 2,000 texts and a focused 16 KiB text area (audit 15, F5) |
+| `kui.paint/rects_2000_S` | painting 32 small damaged spots, apart, over the 2,000 texts (audit 15, F6) |
 
 First numbers (build machine, TK8s, 22 December 2026, fastest round,
 3 runs; an A/A pair of runs on the shared host differed by up to 18 %):
@@ -182,6 +185,20 @@ all of it is painting in `user/gfx` - filling spans of rounded shapes
 small (`kui__look` 4.6 %, layout 1.8 %, building the tree 1.3 %). The
 toolkit's cost per frame is in drawing, and painting only the damage
 keeps it to a fraction of a whole repaint.
+
+Audit 15 before and after (31 December 2026; the toolkit at 606b22e
+against the fixes, the same benchmark built on each, fastest round of 15,
+two runs a side, on the shared build machine): a click at the end of a
+20,000-character line 423 ms -> 0.20 ms (the click's place was found by
+measuring the line again for every character, O(n^2); now one walk); a
+blink beside 2,000 texts 200 us -> 17 us (it was a whole diff that hashed
+every text box's text; now only the focused box's editor and the
+spinners' parts are compared); 32 damaged spots over 2,000 texts 0.91 ms
+-> 99 us at 100 % and 0.87 ms -> 39 us at 200 % (every container was
+visited once per spot; now a subtree whose ink misses the spot is passed
+over). The other 16 results the same within the host's noise (up to 5 %
+between runs; frame/texts_2000 531-556 us after against 530-537 us
+before).
 
 TK8s before and after (the toolkit at a8cc2fd against K522-K525, the same
 benchmark built on each, 5 runs a side alternated): 14 results the same,

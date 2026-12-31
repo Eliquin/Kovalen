@@ -2021,7 +2021,7 @@ void cmd_image(const char *args)
      * at `out` all the same. */
     j->hold = power_hold("image");
     if (j->hold < 0) {
-        kprintf("image: %s\n", j->hold == -EBUSY ? "the computer is shutting down; nothing "
+        kprintf("image: %s\n", j->hold == -ESHUTTINGDOWN ? "the computer is shutting down; nothing "
                 "was copied" : "too much disk work at once; try again later");
         goto out;
     }

@@ -182,6 +182,11 @@ static struct {
     unsigned volume;
     bool     muted;
     bool     headphones;
+    uint64_t jack_checks;               /* answers applied (tests)          */
+    /* K1193 (THE JACK THREAD): changes whenever the output device or the
+     * state does, so a jack sensed across such a change is not applied
+     * (atomic; read and compared under `lock`). */
+    uint64_t jack_generation;
     struct mixer mixer;
     bool     running;                   /* the device's stream plays        */
     uint64_t ring_base;                 /* the frame at ring position 0     */
@@ -222,6 +227,14 @@ static int state(void)
 static void set_state(int s)
 {
     __atomic_store_n(&audio.state, s, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&audio.jack_generation, 1, __ATOMIC_ACQ_REL);
+}
+
+/* The output from now on (`lock` held). */
+static void use_device(struct audio_device *d)
+{
+    audio.dev = d;
+    __atomic_add_fetch(&audio.jack_generation, 1, __ATOMIC_ACQ_REL);
 }
 
 bool audio_wait_ready(uint64_t timeout_ms)
@@ -317,10 +330,16 @@ static void null_set_volume(struct audio_device *d, unsigned volume, bool muted)
     (void)d; (void)volume; (void)muted;
 }
 
-static bool null_check_jacks(struct audio_device *d)
+static bool null_sense_jacks(struct audio_device *d, bool *headphones)
 {
     (void)d;
+    *headphones = false;
     return false;
+}
+
+static void null_apply_jacks(struct audio_device *d, bool headphones)
+{
+    (void)d; (void)headphones;
 }
 
 static void null_output_name(struct audio_device *d, bool headphones, char *out, size_t size)
@@ -347,7 +366,8 @@ static bool null_output_init(void)
     d->stop = null_stop;
     d->position = null_position;
     d->set_volume = null_set_volume;
-    d->check_jacks = null_check_jacks;
+    d->sense_jacks = null_sense_jacks;
+    d->apply_jacks = null_apply_jacks;
     d->output_name = null_output_name;
     d->read_volume_amp = null_read_volume_amp;
     return true;
@@ -409,7 +429,7 @@ static void broken(const char *why)
     if (audio.running)
         audio.dev->stop(audio.dev);
     audio.running = false;
-    audio.dev = &null_output.dev;
+    use_device(&null_output.dev);
     set_state(BROKEN);
     master_update();
 }
@@ -1292,7 +1312,7 @@ void audio_force_null_output(bool on)
     if (audio.dev != want) {
         if (audio.running)
             stop_device();
-        audio.dev = want;
+        use_device(want);
         master_update();
     }
     mutex_unlock(&audio.lock);
@@ -1335,7 +1355,7 @@ bool audio_test_restore_hardware(void)
     if (ok && state() == BROKEN) {
         if (audio.running)
             stop_device();
-        audio.dev = audio.hardware;
+        use_device(audio.hardware);
         audio.recovered_at = 0;
         audio.inject_errors = 0;
         set_state(READY);
@@ -1417,6 +1437,107 @@ size_t audio_bench_lateness_take(uint64_t *out, size_t max)
     return n;
 }
 
+/* ------------------------------------------------------ the jack thread -- */
+
+/*
+ * THE JACK THREAD (K1193, audit 10 drivers)
+ * Whether headphones are plugged in is asked of the codec every
+ * JACK_CHECK_MS. A codec answers in microseconds - but a slow or dying
+ * one takes up to its time limit per command (hda.c VERB_TIMEOUT_MS, two
+ * commands per headphone jack). Before K1193 the mixer thread asked,
+ * holding the audio lock: a slow answer held up the mixing (an underrun:
+ * the lead is 15 ms) and every program writing sound. Now a thread of
+ * its own asks, without the lock: it notes the output device and the
+ * generation (jack_generation) under the lock, lets it go, senses (the
+ * driver's codec commands have their own lock, hda.c `verb_lock`), and takes
+ * the lock again only to apply the answer - switching the speakers - if
+ * the device and generation are still the same (else the answer is
+ * dropped and asked again next time). While recording it looks at the
+ * microphone jack the same way (capture.c, K1301). The mixer thread sends
+ * no codec command in its steady state, recording or not, so its passes
+ * never wait behind a slow jack answer on `verb_lock` either (only a
+ * stream's start and stop, and a volume change, send commands under the
+ * audio lock: K1302). Normal priority: it is not urgent.
+ */
+static uint32_t test_slow_jack_ms;      /* tests: a codec this slow to answer */
+
+static int jack_thread(void *argument)
+{
+    (void)argument;
+    for (;;) {
+        thread_sleep_ms(JACK_CHECK_MS);
+        mutex_lock(&audio.lock);
+        struct audio_device *d = audio.dev;
+        uint64_t generation = __atomic_load_n(&audio.jack_generation, __ATOMIC_ACQUIRE);
+        bool ready = state() == READY && d == audio.hardware;
+        if (state() == READY && d != audio.hardware)
+            audio.headphones = false;   /* the null output has no jack */
+        /* The microphone jack too, while recording (K1301). */
+        struct audio_device *hw = audio.hardware;
+        uint64_t mic_generation = 0;
+        bool mic = hw != NULL && capture_jack_watch_locked(&mic_generation);
+        mutex_unlock(&audio.lock);
+        if (mic) {
+            bool jack = capture_jack_sense(hw);
+            mutex_lock(&audio.lock);
+            capture_jack_apply_locked(mic_generation, jack);
+            mutex_unlock(&audio.lock);
+        }
+        if (!ready)
+            continue;
+        uint32_t slow = __atomic_load_n(&test_slow_jack_ms, __ATOMIC_ACQUIRE);
+        if (slow != 0)
+            thread_sleep_ms(slow);
+        bool headphones = false;
+        bool can_tell = d->sense_jacks(d, &headphones);
+        mutex_lock(&audio.lock);
+        if (audio.dev == d && state() == READY &&
+            __atomic_load_n(&audio.jack_generation, __ATOMIC_ACQUIRE) == generation) {
+            if (can_tell)
+                d->apply_jacks(d, headphones);
+            else
+                headphones = false;
+            if (headphones != audio.headphones)
+                klog_info("Sound: headphones %s", headphones ? "plugged in" : "unplugged");
+            audio.headphones = headphones;
+            audio.jack_checks++;
+        }
+        mutex_unlock(&audio.lock);
+    }
+    return 0;
+}
+
+void audio_test_slow_jack_sense(uint32_t ms)
+{
+    __atomic_store_n(&test_slow_jack_ms, ms, __ATOMIC_RELEASE);
+}
+
+bool audio_test_slow_jack_sense_disarm(void)
+{
+    return __atomic_exchange_n(&test_slow_jack_ms, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
+struct audio_device *audio_test_hardware(void)
+{
+    mutex_lock(&audio.lock);
+    struct audio_device *d = audio.hardware;
+    mutex_unlock(&audio.lock);
+    return d;
+}
+
+uint64_t audio_test_passes(void)
+{
+    return pass_count();
+}
+
+uint64_t audio_test_jack_checks(void)
+{
+    mutex_lock(&audio.lock);
+    uint64_t n = audio.jack_checks;
+    mutex_unlock(&audio.lock);
+    return n;
+}
+
 /* ---------------------------------------------------------- the thread -- */
 
 static int audio_thread(void *argument)
@@ -1425,19 +1546,34 @@ static int audio_thread(void *argument)
     struct audio_device *d = hda_probe();
     mutex_lock(&audio.lock);
     if (d != NULL) {
-        audio.dev = audio.hardware = d;
+        audio.hardware = d;
+        use_device(d);
         d->set_volume(d, audio.volume, audio.muted);
-        audio.headphones = d->check_jacks(d);
+        /* The first look at the jack before any sound (nothing else runs
+         * yet); later ones by the jack thread, without the lock. */
+        bool headphones = false;
+        if (d->sense_jacks(d, &headphones))
+            d->apply_jacks(d, headphones);
+        else
+            headphones = false;
+        audio.headphones = headphones;
         set_state(READY);
     } else {
         klog_info("No sound device (HD Audio): programs play into nothing");
-        audio.dev = &null_output.dev;
+        use_device(&null_output.dev);
         set_state(NONE);
     }
     master_update();
     mutex_unlock(&audio.lock);
+    if (d != NULL) {
+        struct thread *jacks = thread_create("audio jack", jack_thread, NULL);
+        if (jacks != NULL)
+            thread_detach(jacks);
+        else
+            klog_warn("Sound: could not start the headphone jack's thread; the speakers "
+                      "stay as they are when headphones are plugged in or out");
+    }
 
-    uint64_t next_jack_check = timer_uptime_ms() + JACK_CHECK_MS;
     uint64_t next_forget = timer_uptime_ms() + FORGET_CHECK_MS;
     for (;;) {
         uint64_t start_ns = timer_uptime_ns();
@@ -1445,17 +1581,10 @@ static int audio_thread(void *argument)
         uint64_t now = timer_uptime_ms();
         mix_pass(now);
         sweep();
-        bool capturing = capture_pass_locked(now);     /* the microphone (capture.c) */
+        bool capturing = capture_pass_locked();     /* the microphone (capture.c) */
         if (now >= next_forget) {
             forget_ended_programs();
             next_forget = now + FORGET_CHECK_MS;
-        }
-        if (state() == READY && now >= next_jack_check) {
-            bool headphones = audio.dev->check_jacks(audio.dev);
-            if (headphones != audio.headphones)
-                klog_info("Sound: headphones %s", headphones ? "plugged in" : "unplugged");
-            audio.headphones = headphones;
-            next_jack_check = now + JACK_CHECK_MS;
         }
         bool running = audio.running;
         mutex_unlock(&audio.lock);

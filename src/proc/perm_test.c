@@ -24,6 +24,7 @@
 #include "security/security.h"
 #include "proc/cred.h"
 #include "proc/process.h"
+#include "proc/terminal.h"
 #include "fs/vfs.h"
 #include "fs/fat.h"
 #include "fs/storage.h"
@@ -531,6 +532,59 @@ KTEST(shell_cd_needs_x_on_the_directory)
     KCHECK_EQ(shell_set_cwd("/tmp/cdx"), 0);                      /* root may */
     KCHECK_EQ(shell_set_cwd("/"), 0);
     KCHECK_EQ(vfs_rmdir("/tmp/cdx"), 0);
+}
+
+/*
+ * K1217: a terminal's start folder and a new program's (PROCESS_SPAWN's
+ * cwd, also started as another account by root) get the checks `cd`
+ * makes, for the account that will work there - search on the way, not
+ * only x on the last folder - and the path with its links resolved.
+ * Asked from a root thread, as root's PROCESS_SPAWN_AS is: the way was
+ * once checked as the caller (root: no check at all).
+ */
+KTEST(work_folders_are_checked_for_their_account_and_resolved)
+{
+    struct cred user = CRED_USER, root = CRED_ROOT;
+    char out[FILE_PATH_MAX];
+    vfs_unlink("/tmp/kwplink");
+    vfs_unlink("/tmp/kwpub/file");
+    vfs_rmdir("/tmp/kwpub");
+    vfs_rmdir("/tmp/kwf/in");
+    vfs_rmdir("/tmp/kwf");
+    KCHECK_EQ(vfs_mkdir("/tmp/kwf"), 0);
+    KCHECK_EQ(vfs_chmod("/tmp/kwf", 0700), 0);              /* root's only */
+    KCHECK_EQ(vfs_mkdir("/tmp/kwf/in"), 0);
+    KCHECK_EQ(vfs_chmod("/tmp/kwf/in", 0755), 0);           /* open, behind it */
+    KCHECK_EQ(vfs_mkdir("/tmp/kwpub"), 0);
+    KCHECK_EQ(vfs_chmod("/tmp/kwpub", 0755), 0);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/kwpub/file", FILE_WRITE | FILE_CREATE, &f), 0);
+    vfs_close(f);
+    KCHECK_EQ(vfs_symlink("/tmp/kwpub", "/tmp/kwplink"), 0);
+
+    /* Behind a folder it can't search: refused for the account... */
+    KCHECK_EQ(vfs_work_folder(&user, "/tmp/kwf/in", out), -EACCES);
+    terminal_start_folder(&user, "/tmp", "kwf/in", out);
+    KCHECK_STR_EQ(out, "/tmp");                             /* its own folder instead */
+    terminal_start_folder(&user, "/tmp/kwf/in", NULL, out);
+    KCHECK_STR_EQ(out, "/");                                /* nor its own: "/" */
+    /* ... not for root. */
+    KCHECK_EQ(vfs_work_folder(&root, "/tmp/kwf/in", out), 0);
+    KCHECK_STR_EQ(out, "/tmp/kwf/in");
+    /* Resolved: the link's target, as `pwd -P`. */
+    terminal_start_folder(&user, "/", "/tmp/kwplink", out);
+    KCHECK_STR_EQ(out, "/tmp/kwpub");
+    KCHECK_EQ(vfs_work_folder(&user, "/tmp/kwplink", out), 0);
+    KCHECK_STR_EQ(out, "/tmp/kwpub");
+    /* A file is no folder; a missing one is missing. */
+    KCHECK_EQ(vfs_work_folder(&user, "/tmp/kwpub/file", out), -ENOTDIR);
+    KCHECK_EQ(vfs_work_folder(&user, "/tmp/kwnothing", out), -ENOENT);
+
+    KCHECK_EQ(vfs_unlink("/tmp/kwplink"), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/kwpub/file"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/kwpub"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/kwf/in"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/kwf"), 0);
 }
 
 /* The same program as root: what root may that `user` may not. */

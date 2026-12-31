@@ -69,7 +69,10 @@ static bool same_target(const struct target *a, const struct target *b)
 
 void report_error(const char *what, int err)
 {
-    snprintf(app.message, sizeof app.message, "%s: %s.", what, error_name(-err));
+    if (err == -ENOSPC || err == -EFBIG || err == -EBUSY || err == -ENOMEM)
+        snprintf(app.message, sizeof app.message, "%s. %s", what, cal_store_error_text(err));
+    else
+        snprintf(app.message, sizeof app.message, "%s: %s.", what, error_name(-err));
 }
 
 void reload(void)

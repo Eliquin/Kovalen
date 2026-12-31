@@ -33,7 +33,7 @@
 CSHARP_DIR      := build/csharp
 DOTNET_SDK_DIR  := $(CSHARP_DIR)/sdk
 DOTNET_PINNED   := $(DOTNET_SDK_DIR)/kovalen-pinned.txt
-CSHARP_TOOLS    := tools/kovalen-dotnet tools/kovalen-dotnet-link tools/kovalen_dotnet_cookie.c tools/kovalen_dotnet_random.c \
+CSHARP_TOOLS    := tools/kovalen-dotnet tools/kovalen-dotnet-link tools/kovalen_dotnet_cookie.c tools/kovalen_dotnet_gc.c tools/kovalen_dotnet_random.c \
                    tools/csharp_check_program.sh \
                    tools/rust_check_program.sh user/csharp/Kovalen.props user/csharp/csharp.mk
 CSHARP_DEPS     := $(CSHARP_TOOLS) $(DOTNET_PINNED) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)

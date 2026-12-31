@@ -8,6 +8,7 @@
 #include "session/session.h"
 #include "session/secure.h"
 #include "session/rootrun.h"
+#include "session/rootprompt.h"
 #include "shell/shell.h"
 #include "shell/jobs.h"
 #include "proc/process.h"
@@ -299,6 +300,15 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     }
     if (op == LOGIN_SECURE_INFO)
         return session_secure_info(me != NULL ? process_pid(me) : 0, info);
+    if (op == LOGIN_LOCK_LOOK) {        /* the desktop: the curtain's look */
+        if (me != NULL && process_cred(me).agent != 0)
+            return -EACCES;             /* an agent never */
+        return session_lock_look_set(me != NULL ? process_pid(me) : 0,
+                                     (const struct login_lock_look *)(const void *)info);
+    }
+    if (op == LOGIN_SECURE_LOOK)        /* the secure screen reads it */
+        return session_secure_look(me != NULL ? process_pid(me) : 0,
+                                   (struct login_lock_look *)(void *)info);
     if (op == LOGIN_WAIT) {
         /* How long a name must wait after wrong passwords: for the login
          * screen's and the secure screen's "Try again in 8 s" - only them,
@@ -316,7 +326,14 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         return (int64_t)account_wait_ms(who_name);
     }
     if (op == LOGIN_ROOT_RUN)           /* the root dialog (session/rootrun.c) */
-        return rootrun_sys_run(me, (const void *)info);
+        return rootrun_sys_run(me, (const void *)name, (const void *)info);
+    if (op == LOGIN_SECURE_ROOT_INFO)   /* the secure screen (session/rootprompt.c) */
+        return rootprompt_info(me != NULL ? process_pid(me) : 0,
+                               (struct login_secure_root *)(void *)info);
+    if (op == LOGIN_SECURE_ROOT_ANSWER)
+        return rootprompt_answer_new(me != NULL ? process_pid(me) : 0,
+                                     (const struct login_root_new_password *)(const void *)name,
+                                     password, (uint64_t)(uintptr_t)info);
     if (op == LOGIN_ROOT_DIALOG)        /* the desktop names it (K488) */
         return rootrun_sys_dialog(me, (int64_t)(uintptr_t)info);
     if (op == LOGIN_PASSWORD)           /* the caller's own password */
@@ -625,6 +642,12 @@ static void say_accounts_locked(uint32_t locked)
     if (vault_present())
         kprintf("Log in as root with the encrypted homes' recovery key as the password: it\n"
                 "becomes root's password, and the accounts are written again.\n");
+    else if (vault_noted_missing())
+        kprintf("This computer has encrypted homes, but their disk is missing or can't be\n"
+                "read (a system disk says they were moved into one): put that disk back,\n"
+                "then log in as root with the recovery key as the password. Root's password\n"
+                "is not reset without them (if they are gone for good, delete the note\n"
+                "Kovalen/ENCRYPTED on the system disk from another computer).\n");
     else if (session_rescue_active())
         kprintf("This computer has no encrypted homes: here, at the rescue console, root may\n"
                 "be given a new password - log in as root and leave the password empty.\n");
@@ -644,7 +667,9 @@ static void say_accounts_locked(uint32_t locked)
  */
 static bool rescue_recovery(struct cred *who)
 {
-    if (!session_rescue_active() || vault_present() || account_store_locked() == 0)
+    /* vault_known, not vault_present (K1186): encrypted homes whose disk
+     * is missing or can't be read must not look like none. */
+    if (!session_rescue_active() || vault_known() || account_store_locked() == 0)
         return false;
     char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\nRecovery: choose root's new password (at least %d characters, not the\n"
@@ -726,8 +751,8 @@ static bool login_console(void)
         kprintf("Password: ");
         enum shell_secret how = shell_read_secret(secret, sizeof secret);
         enum console_login_step step = session_console_login_step(
-            name, how, secret, session_rescue_active() && !vault_present() &&
-                               account_store_locked() != 0);
+            name, how, secret, session_rescue_active() && account_store_locked() != 0 &&
+                               !vault_known());
         if (step == CONSOLE_LOGIN_ASK_AGAIN) {
             /* Ctrl+C or too long: start over, not a wrong try (finding 12). */
             secure_zero(secret, sizeof secret);
@@ -887,6 +912,7 @@ static void logout(void)
     shell_console_reset("/");
     vfs_sync_all();
     kprintf("\f");                     /* nothing of theirs left on the screen */
+    console_forget_secrets();          /* ... nor in its scrollback (K1220) */
     if (someone)
         klog_info("Session: '%s' logged out", name);
 }

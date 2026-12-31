@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include "gfx/gfx.h"
 #include "gfx/font.h"
+#include "lib/time.h"         /* struct date_time */
+#include "abi/syscall.h"       /* struct login_lock_look */
 
 /* THE BACKDROP (backdrop.c): the desktop picture behind both screens,
  * sharp (the lock screen's curtain, the login screen's first stage) and
@@ -81,11 +83,100 @@ void login_draw_ring(struct gfx_surface *s, const struct login_palette *p, struc
 void login_draw_ground(struct gfx_surface *s, const struct login_backdrop *b,
                        const struct login_palette *p, bool blurred);
 
-/* THE FIRST STAGE (welcome.c; owner, 25 December 2026): the sharp picture,
- * the Log in button centred low, and in the bottom-right corner a row of
- * four items - keyboard layout, network, accessibility, power - each
- * opening a small menu. Nothing else. All of it is drawn from this view
- * of the screen's state, so the host tests draw what the screen draws. */
+/* THE FACE (face.c; owner, 31 December 2026): what the lock screen's
+ * curtain and the login screen's first stage both show on the blurred
+ * picture - the day of the week in big, widely spaced capitals (Inter
+ * Display Medium), the clock under it (Inter Display Light; hours and
+ * minutes only, owner: no seconds) with the full date beneath, and beside
+ * it the month's calendar (the month and year, "Mo Tu We" initials from
+ * the week start, today in an accent-filled circle, weekends dimmer).
+ * One drawer, so both screens look the same and the host tests draw what
+ * the screens draw. */
+struct login_face_look {
+    bool     high_contrast;
+    bool     clock_24h;                 /* 14:05, or 2:05 with PM beside it  */
+    uint8_t  week_start;                /* ISO weekday: 1, 6 or 7            */
+    uint8_t  date_format;               /* SYSTEM_DATE_DMY / MDY / YMD       */
+    uint32_t text_size;                 /* 100, 125, 150: the small text     */
+};
+/* The welcome screen's look (nobody's choices yet): Monday, dmy, 24-hour.
+ * The curtain's is the locked person's (LOGIN_SECURE_LOOK). */
+void login_face_look_default(struct login_face_look *l, bool high_contrast, uint32_t text_size);
+/* The curtain's look from what the kernel gives the secure screen
+ * (LOGIN_SECURE_LOOK): the locked person's clock form, week start, date
+ * order and high contrast, at 100 % text. Anything not a valid look (the
+ * kernel never gives one) is the default look, and false. */
+bool login_face_look_from_lock(const struct login_lock_look *given, struct login_face_look *l);
+/* Where everything goes for one screen and one day (login_face_layout). */
+struct login_face {
+    bool     shown;                     /* the time is known and valid       */
+    int      faces;                     /* LOGIN_FACES_LARGE, _SMALL, _FALLBACK */
+    bool     calendar;                  /* the calendar fits and is drawn    */
+    const struct gfx_font *day_font, *clock_font, *ampm_font, *date_font;
+    const struct gfx_font *title_font, *initial_font, *number_font, *today_font;
+    int32_t  track;                     /* the day word's letter spacing     */
+    int32_t  cell_w, cell_h, title_h, head_h;
+    int32_t  digits_x, digits_y;        /* the clock's line box, top-left    */
+    struct gfx_rect day, clock, date, cal;  /* each part's box               */
+    struct gfx_rect clock_area;         /* what a minute's tick redraws      */
+    char     day_text[16], clock_text[8], ampm_text[4], date_text[64], month_text[32];
+};
+enum { LOGIN_FACES_LARGE, LOGIN_FACES_SMALL, LOGIN_FACES_FALLBACK };
+/* The lowest y (exclusive) the face may use on a screen, the same for
+ * both screens so they look the same: above the curtain's "Press
+ * Ctrl+Alt+Del" line and the version corner, and above the welcome
+ * screen's Log in button and its focus ring, with a gap. */
+int32_t login_face_bottom(int32_t width, int32_t height, uint32_t text_size);
+/* Lay the face out for `t` (NULL or not a real date: nothing shown) on a
+ * width x height screen. Tried in order until one fits: the large faces
+ * with the calendar, the small faces with it, the large without it, the
+ * small without it (SMALL SCREENS: the calendar goes first), then the
+ * fallback fonts (Sans Bold) when the Display faces are missing. */
+void login_face_layout(const struct login_face_look *l, const struct date_time *t,
+                       int32_t width, int32_t height, struct login_face *f);
+void login_draw_face(struct gfx_surface *s, const struct login_face *f,
+                     const struct login_face_look *l, const struct date_time *t);
+/* The face's elements as kui's meaning text, each line starting with
+ * `indent`; returns the length needed (as snprintf). The day, the time,
+ * the date and the calendar with today, in words. */
+size_t login_face_meaning(const struct login_face *f, const struct login_face_look *l,
+                          const struct date_time *t, const char *indent, char *out,
+                          size_t size);
+int    login_face_elements(const struct login_face *f);
+/* The fixed moment the golden images show: Thursday 31 December 2026,
+ * 15:42. */
+void   login_face_golden_time(struct date_time *t);
+/* THE TICK (no seconds shown: owner, 31 December 2026): how long to wait,
+ * from a time whose seconds are `second`, to look at the clock just after
+ * the next minute begins. The wall clock is read in whole seconds, so the
+ * wait ends a quarter second into the second before the minute, and again
+ * every quarter second until the minute has turned: at most four extra
+ * looks a minute, and the clock is never more than about 250 ms late. */
+uint64_t login_face_tick_ms(unsigned second);
+
+/* THE CURTAIN (face.c): the lock screen before Ctrl+Alt+Del - the blurred
+ * picture (High contrast black: plain black), the face, and "Press
+ * Ctrl+Alt+Del to unlock". secure.c draws the version corner over it. */
+#define LOGIN_CURTAIN_HINT "Press Ctrl+Alt+Del to unlock"
+struct login_curtain {
+    int32_t  width, height;
+    struct login_face_look look;        /* the locked person's               */
+    bool     time_known;                /* the clock could be read           */
+    struct date_time time;
+};
+struct gfx_rect login_curtain_hint(int32_t width, int32_t height);
+void   login_draw_curtain(struct gfx_surface *s, const struct login_backdrop *b,
+                          const struct login_curtain *v, const struct login_face *f);
+/* kui's meaning text for the curtain: the face and the hint. */
+size_t login_curtain_meaning(const struct login_curtain *v, const struct login_face *f,
+                             char *out, size_t size);
+
+/* THE FIRST STAGE (welcome.c; owner, 25 December 2026; the face and the
+ * blurred picture, 31 December 2026): the face, the Log in button centred
+ * low, and in the bottom-right corner a row of four items - keyboard
+ * layout, network, accessibility, power - each opening a small menu.
+ * Nothing else. All of it is drawn from this view of the screen's state,
+ * so the host tests draw what the screen draws. */
 enum login_item {
     LOGIN_ITEM_LOG_IN, LOGIN_ITEM_KEYBOARD, LOGIN_ITEM_NETWORK, LOGIN_ITEM_ACCESS,
     LOGIN_ITEM_POWER, LOGIN_ITEMS
@@ -129,6 +220,10 @@ struct login_welcome {
     int      menu_hover;                /* the row under the pointer, -1     */
     char     message[LOGIN_MESSAGE_MAX];    /* the open menu's last answer   */
     bool     message_is_error;
+    /* The face (face.c): the time it shows, in the system's look (nobody's
+     * choices yet); time_known false: no face, the rest as before. */
+    bool     time_known;
+    struct date_time time;
 };
 struct gfx_rect login_welcome_button(int32_t width, int32_t height, uint32_t text_size);
 struct gfx_rect login_item_rect(const struct login_welcome *v, int item);
@@ -160,8 +255,12 @@ void login_draw_welcome(struct gfx_surface *s, const struct login_backdrop *b,
 size_t login_welcome_meaning(const struct login_welcome *v, char *out, size_t size);
 /* The fixed view the golden images are drawn from: `width` x `height`,
  * text 100 %, layout "us", wired and online (10.0.2.15, 1000 Mb/s), Log
- * in with the keys, no ring, nothing open. */
+ * in with the keys, no ring, nothing open, at login_face_golden_time. */
 void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t height);
+/* The face the first stage shows for `v` (its look and layout): main.c's
+ * minute tick redraws only face.clock_area. */
+void login_welcome_face(const struct login_welcome *v, struct login_face_look *l,
+                        struct login_face *f);
 
 /* THE GOLDEN IMAGES (25 December 2026), checked by `login --selftest` in
  * Kovalen and by tests/host/login_test.c on the host - the same pixels:
@@ -170,13 +269,134 @@ void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t h
  *                      and with the focus ring on Log in;
  *   FIRST_HC           the same in high contrast;
  *   BLUR               the host test's fixed 320 x 200 picture blurred
- *                      (the lock screen's blur, as secure.c made it).
- * A change to the look changes them: look at the new pictures (`make
+ *                      (the lock screen's blur, as secure.c made it);
+ *   CURTAIN            the lock screen's curtain (login_curtain_golden_view,
+ *                      31 December 2026) at 800 x 600 on the gradient;
+ *   CURTAIN_HC         the same in high contrast;
+ *   CURTAIN_150        at 150 % text, at 1920 x 1080 (the calendar's
+ *                      cells grow with the text; at 800 x 600 there is
+ *                      no calendar and 150 % would draw as 100 %);
+ *   CURTAIN_12H        a 12-hour clock, weeks from Sunday, month first;
+ *   CURTAIN_SMALL      at 640 x 480, where the calendar is left out.
+ * The FIRST images hold the face too (at login_face_golden_time). A
+ * change to the look changes them: look at the new pictures (`make
  * login-shots`), then write the numbers the tests print here. */
-#define LOGIN_GOLDEN_FIRST      0x37baa1544077e9a6ull
-#define LOGIN_GOLDEN_FIRST_RING 0x0956ab79108f9112ull
-#define LOGIN_GOLDEN_FIRST_HC   0xa1d94b1ab9566491ull
+#define LOGIN_GOLDEN_FIRST      0xc33110daa9c26fafull
+#define LOGIN_GOLDEN_FIRST_RING 0x7301678b6e54c5afull
+#define LOGIN_GOLDEN_FIRST_HC   0xcf4b7014e2f3e1f6ull
 #define LOGIN_GOLDEN_BLUR       0xfbe311347a80be12ull
+#define LOGIN_GOLDEN_CURTAIN       0x52d1d8ad2c30d7dcull
+#define LOGIN_GOLDEN_CURTAIN_HC    0x1b369c0deb4f5c3full
+#define LOGIN_GOLDEN_CURTAIN_150   0x0135e811fa84f853ull
+#define LOGIN_GOLDEN_CURTAIN_12H   0x95a71e0177f3f753ull
+#define LOGIN_GOLDEN_CURTAIN_SMALL 0x928ebe78d62bfeefull
+/* The curtain the golden images show: `width` x `height`, the default
+ * look (24-hour, Monday, day first, 100 %), at login_face_golden_time. */
+void login_curtain_golden_view(struct login_curtain *v, int32_t width, int32_t height);
+
+/* THE ROOT PROMPT (rootprompt.c; audit 15 r3 F1, owner 31 December 2026,
+ * K1400): root's password on the secure screen, never in a window. A card
+ * on the blurred picture in the person's theme and text size: who asks
+ * (the kernel's name for the program, the title it gave in brackets, the
+ * system or not-system mark, an agent's mark), what for, root's password
+ * field, Cancel and the job's button. Drawn from this view alone. */
+#define LOGIN_ROOT_PRESS "Press Ctrl+Alt+Del to type root's password"
+#define LOGIN_ROOT_NOTE "This is Kovalen's secure screen: no program can draw here or see " \
+                        "what you type. Root's password is never asked for in a window."
+#define LOGIN_LIGHT_THEME "/res/themes/light.theme"
+enum { LOGIN_ROOT_FIELD, LOGIN_ROOT_CANCEL, LOGIN_ROOT_OK, LOGIN_ROOT_FOCUSES,
+       /* A request that creates an account (K1401): its password, twice,
+        * above root's. Tab goes NEW, AGAIN, FIELD, CANCEL, OK. */
+       LOGIN_ROOT_NEW = LOGIN_ROOT_FOCUSES, LOGIN_ROOT_AGAIN };
+struct kui_theme;
+struct login_root_view {
+    int32_t  width, height;
+    uint32_t text_size;                 /* 100, 125, 150                     */
+    bool     high_contrast;
+    const struct kui_theme *theme;      /* dark, light or High contrast black */
+    const char *program;                /* the kernel's name, or full path   */
+    const char *title;                  /* the title it gave ("" none)       */
+    bool     system;                    /* a system program                  */
+    const char *agent;                  /* the agent's name ("" none)        */
+    const char *what;                   /* the job, lines                    */
+    const char *action;                 /* the button: "Install", "Run" ...  */
+    size_t   typed;                     /* characters in the field (dots)    */
+    /* The request creates an account (LOGIN_SECURE_ROOT_NEW_ACCOUNT): its
+     * new password, twice, on this screen too (owner, 31 December 2026,
+     * K1401); what is typed in each, as dots. */
+    bool     new_account;
+    size_t   typed_new, typed_again;
+    int      focus;                     /* LOGIN_ROOT_FIELD ...              */
+    int      hover;                     /* the button under the pointer, -1  */
+    bool     ring;                      /* the focus ring shows              */
+    /* Ctrl+Alt+Del was pressed on this screen (the kernel says so:
+     * LOGIN_SECURE_ROOT_ATTENDED): until then the field is locked and
+     * says to press it (owner, 31 December 2026; K1400 review F1). */
+    bool     attended;
+    bool     checking, caps_lock;
+    uint32_t wait_s;                    /* the wait after wrong passwords    */
+    uint32_t closes_s;                  /* shown when 1..30: it runs out     */
+    char     message[LOGIN_MESSAGE_MAX];
+};
+struct login_root_layout {
+    struct gfx_rect card, title, note, who_label, who_box, who, mark, agent, what_label, what_box, what,
+                    field_label, field, line, cancel, ok,
+                    new_label, new_field, again_label, again_field;  /* K1401 */
+    /* The whole card doesn't fit the screen (K1400 review F8): then it is
+     * a short card instead - the title, the note, LOGIN_ROOT_TOO_LONG and
+     * Cancel only (`field`, `ok` and the rest empty): no password is
+     * offered for a request the person can't read whole. */
+    bool too_long;
+};
+#define LOGIN_ROOT_TOO_LONG "This request is too long to show whole on this screen, so it " \
+                            "can't be allowed here. Nothing will be done."
+/* Keys before the prompt is armed (K1400 review F5): the secure screen
+ * may come up by itself while the person is typing elsewhere, so for
+ * LOGIN_ROOT_ARM_MS after it is first drawn no key counts, and a key
+ * already held then counts only once it has been let go and pressed
+ * again - nothing typed for another window lands in root's field or
+ * presses a button. */
+/* The next focus after `focus` (Tab; back with Shift+Tab). */
+int    login_root_next_focus(const struct login_root_view *v, int focus, bool back);
+#define LOGIN_ROOT_ARM_MS 700u          /* = LOGIN_SECURE_ROOT_ARM_MS */
+#define LOGIN_ROOT_ARM_KEYS 256u
+struct login_root_arm {
+    uint64_t armed_at;                  /* uptime; 0: not drawn yet          */
+    uint8_t  down[LOGIN_ROOT_ARM_KEYS / 8]; /* presses that counted, still held */
+};
+/* The prompt was drawn at `now` (the first time only). */
+void   login_root_arm_start(struct login_root_arm *a, uint64_t now);
+/* Does this key event count? `action`: 0 release, 1 press, 2 repeat (the
+ * input ABI's KEY_ACTION_*). A release always ends a held key. */
+bool   login_root_arm_key(struct login_root_arm *a, uint64_t now, uint16_t key, uint16_t action);
+/* Does a click count (armed)? */
+bool   login_root_arm_click(const struct login_root_arm *a, uint64_t now);
+void   login_root_layout(const struct login_root_view *v, struct login_root_layout *l);
+void   login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
+                       const struct login_root_view *v);
+/* LOGIN_ROOT_FIELD / _CANCEL / _OK / _NEW / _AGAIN at (x, y), or -1. */
+int    login_root_hit(const struct login_root_view *v, int32_t x, int32_t y);
+/* "settings (Settings)": the name, then the title in brackets. */
+void   login_root_who(const struct login_root_view *v, char *out, size_t size);
+/* The line under the field; *alarm when it is a problem. */
+void   login_root_line(const struct login_root_view *v, char *out, size_t size, bool *alarm);
+/* kui's meaning text for the prompt (docs/AI.md 3.1: named controls). */
+size_t login_root_meaning(const struct login_root_view *v, char *out, size_t size);
+/* The golden images' view: Settings asking to remove "paint", Ctrl+Alt+Del
+ * pressed, five characters typed, the field focused with its ring, 100 %
+ * text. */
+void   login_root_golden_view(struct login_root_view *v, const struct kui_theme *theme,
+                              bool high_contrast, int32_t width, int32_t height);
+/* The golden images of the prompt at 800 x 600 on the gradient: dark,
+ * light and High contrast black (the numbers the tests print). */
+#define LOGIN_GOLDEN_ROOT_DARK  0xcd785e368bcb2a30ull
+#define LOGIN_GOLDEN_ROOT_LIGHT 0x455bdf46c2b0a233ull
+#define LOGIN_GOLDEN_ROOT_HC    0xd515b40a7653794cull
+/* Before Ctrl+Alt+Del (dark, nothing typed, the field locked). */
+/* A request that creates an account (K1401): its password twice, then
+ * root's (dark, after Ctrl+Alt+Del, all three typed). */
+#define LOGIN_GOLDEN_ROOT_CREATE 0x3656b71ababd3faaull
+#define LOGIN_GOLDEN_ROOT_LOCKED 0x54d67570e55d823full
 
 /* Which Kovalen this is (version.c), three lines right-aligned at `right`
  * and ending at `bottom`; returns the top of the first line. */

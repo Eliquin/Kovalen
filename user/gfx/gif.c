@@ -348,10 +348,20 @@ int gfx_gif_open(struct gfx_gif *g, const void *data, size_t size,
     /* Count the frames (and find the loop count) first. */
     size_t pos = h.first;
     struct frame f;
-    while ((r = next_frame(g->data, size, &pos, &f, &g->loop_count)) == 1)
+    bool restores = false;
+    while ((r = next_frame(g->data, size, &pos, &f, &g->loop_count)) == 1) {
         g->frame_count++;
+        restores |= f.disposal == 3;
+    }
     if (g->frame_count == 0)
         return r < 0 ? r : GFX_IMAGE_TRUNCATED;
+    /* The memory it will take, before any of it is allocated: the
+     * canvas, one frame's indexes and the dictionary, and a copy of the
+     * canvas if a frame asks for what was under it back (disposal 3). */
+    uint64_t canvas = (uint64_t)h.width * (uint64_t)h.height;
+    if (!dec_memory_ok(options, sizeof *g + canvas * 4 + index_bytes(g) +
+                                sizeof(struct dictionary) + (restores ? canvas * 4 : 0)))
+        return GFX_IMAGE_TOO_LARGE;
     r = dec_output(options, h.width, h.height, &g->canvas);
     if (r < 0)
         return r;
@@ -433,7 +443,8 @@ int gfx_gif_next(struct gfx_gif *g, uint32_t *delay_ms)
     if (g->last_disposal == 2) {
         clear_rect(&g->canvas, g->last);
     } else if (g->last_disposal == 3 && g->saved != NULL) {
-        struct gfx_rect r = gfx_rect_intersect(g->last, gfx_surface_rect(&g->canvas));
+        /* Only what the frame drew on was saved, and changed. */
+        struct gfx_rect r = gfx_rect_intersect(g->saved_rect, gfx_surface_rect(&g->canvas));
         for (int32_t y = r.y; y < r.y + r.h; y++)
             memcpy(g->canvas.pixels + (size_t)y * g->canvas.stride + r.x,
                    g->saved + (size_t)y * (size_t)g->width + r.x, (size_t)r.w * 4);
@@ -450,14 +461,6 @@ int gfx_gif_next(struct gfx_gif *g, uint32_t *delay_ms)
         return wrapped;
     }
     g->frame = g->frame == g->frame_count ? 0 : g->frame + 1;
-    if (f.disposal == 3) {
-        if (g->saved == NULL)
-            g->saved = dec_alloc((size_t)g->width * (size_t)g->height * 4);
-        if (g->saved != NULL)
-            for (int32_t y = 0; y < g->height; y++)
-                memcpy(g->saved + (size_t)y * (size_t)g->width,
-                       g->canvas.pixels + (size_t)y * g->canvas.stride, (size_t)g->width * 4);
-    }
     /* Decode within the canvas's budget (a frame may claim to be bigger
      * than the canvas: only what lands on it is decoded). */
     uint32_t local[256];
@@ -471,7 +474,17 @@ int gfx_gif_next(struct gfx_gif *g, uint32_t *delay_ms)
     size_t pixels = (size_t)f.rect.w * (size_t)f.rect.h;
     size_t budget = (size_t)g->width * (size_t)g->height;
     struct gfx_rect visible = gfx_rect_intersect(f.rect, gfx_surface_rect(&g->canvas));
+    g->saved_rect = gfx_rect_make(0, 0, 0, 0);
     if (pixels > 0 && !gfx_rect_empty(visible)) {
+        /* Rows in file order: those below the canvas never show, so a
+         * frame that is mostly below it costs only its visible rows
+         * (audit 15, r2 F8). Interlaced rows come in four passes, any of
+         * which may land on the canvas: those are decoded whole. */
+        size_t rows = (size_t)f.rect.h;
+        if (!f.interlaced && f.rect.y + f.rect.h > g->height)
+            rows = (size_t)(g->height - f.rect.y);
+        if (rows * (size_t)f.rect.w < pixels)
+            pixels = rows * (size_t)f.rect.w;
         if (pixels > budget) {
             /* Only frames that fit the canvas are decoded whole; a
              * bigger one is cut to its first rows that fit. */
@@ -483,6 +496,24 @@ int gfx_gif_next(struct gfx_gif *g, uint32_t *delay_ms)
         size_t produced = lzw_decode(g->data, g->size, f.data, g->indexes, pixels, dict);
         if (produced < pixels)
             g->partial = true;
+        if (f.disposal == 3) {
+            /* Keep what is under the part the frame draws on: the rows its
+             * data reached (all its rows when interlaced), clipped to the
+             * canvas - never the whole canvas for a small or empty frame. */
+            struct gfx_rect drawn = f.rect;
+            if (!f.interlaced)
+                drawn.h = (int32_t)((produced + (size_t)f.rect.w - 1) / (size_t)f.rect.w);
+            drawn = gfx_rect_intersect(drawn, gfx_surface_rect(&g->canvas));
+            if (g->saved == NULL && !gfx_rect_empty(drawn))
+                g->saved = dec_alloc((size_t)g->width * (size_t)g->height * 4);
+            if (g->saved != NULL && !gfx_rect_empty(drawn)) {
+                for (int32_t y = drawn.y; y < drawn.y + drawn.h; y++)
+                    memcpy(g->saved + (size_t)y * (size_t)g->width + drawn.x,
+                           g->canvas.pixels + (size_t)y * g->canvas.stride + drawn.x,
+                           (size_t)drawn.w * 4);
+                g->saved_rect = drawn;
+            }
+        }
         draw_frame(g, &f, palette, palette_count, produced);
     }
     g->last = f.rect;

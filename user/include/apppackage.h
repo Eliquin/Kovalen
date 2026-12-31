@@ -32,7 +32,9 @@
 #define KAPP_DEPTH_MAX    8
 
 /* Judge an open package: 0 and its app.conf, data bytes and file count;
- * -1 with `why`. */
+ * -1 with `why`. Its program is read whole and its CRC checked, so a
+ * damaged package is refused here ("the package is damaged: ..."), not
+ * only by the installer's own kz_test later (audit 14). */
 int  kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
                 size_t *files_out, char *why, size_t why_size);
 /* Kondensar's limits for a package (kz_open, kz_test, kz_extract). */

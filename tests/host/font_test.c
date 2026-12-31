@@ -135,7 +135,7 @@ DAMAGE(family_empty, entry(b, 0)[0] = 0)
 DAMAGE(family_control, entry(b, 0)[1] = '\n')
 DAMAGE(family_tail, entry(b, 0)[20] = 'x')
 DAMAGE(style, entry(b, 2)[24] = 4)
-DAMAGE(flags, entry(b, 2)[25] = 2)
+DAMAGE(flags, entry(b, 2)[25] = 4)
 DAMAGE(size0, put16(entry(b, 1) + 26, 0))
 DAMAGE(ascent, put16(entry(b, 1) + 28, 0x8000))
 DAMAGE(line_height, put16(entry(b, 1) + 32, 99))
@@ -203,6 +203,81 @@ static void check_damage(void)
     expect_refused("Latin-1 names no glyph", latin1_index, "wrong glyph");
     expect_refused("Latin-1 misses a glyph", latin1_missing, "missing from the Latin-1");
     expect_refused("two fonts the same", same_font, "same style and size");
+}
+
+/* WIDE TOPS (fontpack.h, 31 December 2026): font `f` of a copy made wide
+ * - flag bit 1, every glyph's top also in bytes 10-11. */
+static void make_wide(uint8_t *b, int f)
+{
+    entry(b, f)[25] |= GFX_FONT_PACK_WIDE_TOP;
+    uint32_t n = (uint32_t)(entry(b, f)[34] | entry(b, f)[35] << 8);
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *g = glyph(b, f, (int)i);
+        put16(g + 10, (uint16_t)(int16_t)(int8_t)g[7]);
+    }
+}
+
+static void check_wide_tops(void)
+{
+    uint8_t *b = malloc(file_size);
+    static struct gfx_font_pack_font out[GFX_FONT_PACK_MAX];
+    size_t count = 0;
+    struct gfx_font_pack_problem p = { 0 };
+    /* The same tops, wide: the same font, drawn the same. */
+    memcpy(b, file, file_size);
+    make_wide(b, 1);
+    CHECK(gfx_font_pack_parse(b, file_size, out, GFX_FONT_PACK_MAX, &count, &p));
+    if (count > 1) {
+        CHECK(out[1].font.wide_top && !out[0].font.wide_top);
+        CHECK(font_golden_content(&out[1].font) == font_golden_content(&fonts[1].font));
+        CHECK(font_golden_drawn(&out[1].font, pixels) == font_golden_drawn(&fonts[1].font, pixels));
+        for (uint32_t i = 0; i < out[1].font.glyph_count; i++)
+            CHECK(gfx_glyph_top(&out[1].font, &out[1].font.glyphs[i]) ==
+                  fonts[1].font.glyphs[i].top);
+    }
+    /* A top past a byte (200): kept whole, the byte clamped; the glyph is
+     * drawn 200 rows down, where the byte alone would put it at 127. */
+    memcpy(b, file, file_size);
+    make_wide(b, 1);
+    uint8_t *a = glyph(b, 1, 'A' - 0x20);           /* Sans 13's glyphs start at ' ' */
+    CHECK(get32(a) == 'A');
+    put16(a + 10, 200);
+    a[7] = 127;
+    CHECK(gfx_font_pack_parse(b, file_size, out, GFX_FONT_PACK_MAX, &count, &p));
+    if (count > 1) {
+        const struct gfx_font *f = &out[1].font;
+        const struct gfx_glyph *g = gfx_font_glyph(f, 'A');
+        CHECK(gfx_glyph_top(f, g) == 200 && g->top == 127);
+        struct gfx_surface s;
+        gfx_surface_init(&s, pixels, 64, 260, 64);
+        for (int i = 0; i < 64 * 260; i++)
+            pixels[i] = 0;
+        gfx_draw_text(&s, f, 4, 0, "A", 0xFFFFFFFF);
+        int first = -1;
+        for (int y = 0; y < 260 && first < 0; y++)
+            for (int x = 0; x < 64; x++)
+                if (pixels[y * 64 + x] != 0) {
+                    first = y;
+                    break;
+                }
+        CHECK(first == 200);
+    }
+    /* Out of range, disagreeing, and a wide top in a narrow font: refused. */
+    memcpy(b, file, file_size);
+    make_wide(b, 1);
+    put16(glyph(b, 1, 3) + 10, 2000);
+    CHECK(!gfx_font_pack_parse(b, file_size, out, GFX_FONT_PACK_MAX, &count, &p) &&
+          strstr(p.what, "wide top is out of range") != NULL);
+    memcpy(b, file, file_size);
+    make_wide(b, 1);
+    glyph(b, 1, 3)[7] ^= 1;
+    CHECK(!gfx_font_pack_parse(b, file_size, out, GFX_FONT_PACK_MAX, &count, &p) &&
+          strstr(p.what, "disagree") != NULL);
+    memcpy(b, file, file_size);
+    put16(glyph(b, 1, 3) + 10, 5);
+    CHECK(!gfx_font_pack_parse(b, file_size, out, GFX_FONT_PACK_MAX, &count, &p) &&
+          strstr(p.what, "reserved") != NULL);
+    free(b);
 }
 
 /* Random damage: one to eight bytes changed, or the file cut. */
@@ -274,16 +349,35 @@ int main(int argc, char **argv)
     }
 
     if (argc > 2 && strcmp(argv[2], "--display") == 0) {
-        /* The Display file: its one font, as drawn in December 2026. */
-        CHECK(count == 1);
-        if (count == 1) {
-            CHECK((int)fonts[0].style == font_golden_display.style &&
-                  fonts[0].font.size == font_golden_display.size);
-            CHECK(font_golden_content(&fonts[0].font) == font_golden_display.content);
-            CHECK(font_golden_drawn(&fonts[0].font, pixels) == font_golden_display.drawn);
+        /* The Display file: the clock of December 2026, byte for byte as
+         * drawn then, and the lock and welcome screens' faces (31 December
+         * 2026), each as drawn, each with the characters it is used for.
+         * Every font Display (an older reader knows the style) and none
+         * with wide tops (an older reader would refuse the whole file). */
+        CHECK(count == 1 + FONT_GOLDEN_FACES);
+        for (size_t i = 0; i < count; i++) {
+            CHECK(fonts[i].style == GFX_FONT_DISPLAY && !fonts[i].font.wide_top);
+            const struct font_golden *g = fonts[i].font.size == font_golden_display.size
+                                              ? &font_golden_display : NULL;
+            for (size_t k = 0; g == NULL && k < FONT_GOLDEN_FACES; k++)
+                if (font_golden_faces[k].size == fonts[i].font.size)
+                    g = &font_golden_faces[k];
+            CHECK(g != NULL);
+            if (g == NULL)
+                continue;
+            if (font_golden_content(&fonts[i].font) != g->content ||
+                font_golden_drawn(&fonts[i].font, pixels) != g->drawn) {
+                fprintf(stderr, "font_test: FAILED: Display %d is not as drawn\n", g->size);
+                failures++;
+            }
+            /* Capitals (the day word) or digits (the clocks), whole. */
+            bool caps = strcmp(fonts[i].font.family, "Display Medium") == 0;
+            const char *need = caps ? "ABCDEFGHIJKLMNOPQRSTUVWXYZ ?" : "0123456789: ?";
+            for (const char *c = need; *c != '\0'; c++)
+                CHECK(gfx_font_has(&fonts[i].font, (uint8_t)*c));
         }
         if (failures == 0)
-            printf("    the Display file: 1 font, %zu bytes, as drawn\n", file_size);
+            printf("    the Display file: %zu fonts, %zu bytes, as drawn\n", count, file_size);
         return failures != 0;
     }
 
@@ -326,6 +420,7 @@ int main(int argc, char **argv)
 
     /* 3, 4. */
     check_damage();
+    check_wide_tops();
     check_random();
 
     if (failures == 0)

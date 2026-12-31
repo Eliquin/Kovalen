@@ -35,7 +35,12 @@
  * processors sched_getaffinity reports) and frame and slice threads, as a
  * player should; dav1d through libavcodec the same way. Exit 0 when the
  * file was read (a damaged packet is counted, not fatal), 1 when it can't
- * be opened or a check failed, 2 for a wrong command line.
+ * be opened or a check failed, 2 for a wrong command line. A file in a
+ * format Kovalen's FFmpeg leaves out on purpose (K1164: RealMedia, Indeo,
+ * Cinepak ...; user/include/av_removed.h) is named with the rule that
+ * decided - "avtest: FILE: RealMedia video is not supported: its
+ * decoders were removed for security" - on its stream's line and, when
+ * nothing else in the file decodes, on stderr with exit 1.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -60,6 +65,8 @@
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
+
+#include "av_removed.h"          /* the formats left out on purpose (K1164) */
 
 extern char **environ;
 
@@ -314,7 +321,10 @@ static int hash_file(const char *path, FILE *out)
 	AVFormatContext *fmt = NULL;
 	int err = avformat_open_input(&fmt, path, NULL, NULL);
 	if (err < 0) {
-		fprintf(stderr, "avtest: %s: %s\n", path, av_err2str(err));
+		/* A container that was removed (RealMedia, raw H.261) is named,
+		 * not reported as bad data (K1164). */
+		const char *removed = err == AVERROR_INVALIDDATA ? av_removed_file(path) : NULL;
+		fprintf(stderr, "avtest: %s: %s\n", path, removed ? removed : av_err2str(err));
 		return 1;
 	}
 	err = avformat_find_stream_info(fmt, NULL);
@@ -323,6 +333,7 @@ static int hash_file(const char *path, FILE *out)
 		avformat_close_input(&fmt);
 		return 1;
 	}
+	const char *refused = NULL;      /* a stream's removed format, for the summary */
 	unsigned count = fmt->nb_streams < MAX_STREAMS ? fmt->nb_streams : MAX_STREAMS;
 	struct stream *streams = calloc(count ? count : 1, sizeof *streams);
 	AVPacket *pkt = av_packet_alloc();
@@ -341,6 +352,15 @@ static int hash_file(const char *path, FILE *out)
 		    type != AVMEDIA_TYPE_SUBTITLE)
 			continue;
 		err = open_decoder(st, &streams[i], 0, 1);
+		const char *removed = err == AVERROR_DECODER_NOT_FOUND
+		                      ? av_removed_codec(st->codecpar->codec_id) : NULL;
+		if (removed != NULL) {
+			fprintf(out, "#stream %u %s %s: %s\n", i, media_name(type),
+			        avcodec_get_name(st->codecpar->codec_id), removed);
+			refused = removed;
+			avcodec_free_context(&streams[i].dec);
+			continue;
+		}
 		if (err < 0) {
 			fprintf(out, "#stream %u %s %s: no decoder (%s)\n", i, media_name(type),
 			        avcodec_get_name(st->codecpar->codec_id), av_err2str(err));
@@ -416,6 +436,8 @@ static int hash_file(const char *path, FILE *out)
 	av_frame_free(&tmp);
 	avformat_close_input(&fmt);
 	(void)bad_packets;
+	if (usable == 0 && refused != NULL)
+		fprintf(stderr, "avtest: %s: %s\n", path, refused);
 	return usable > 0 ? 0 : 1;
 }
 
@@ -761,6 +783,10 @@ static int bench(const char *path, double seconds)
 {
 	AVFormatContext *fmt = NULL;
 	int err = avformat_open_input(&fmt, path, NULL, NULL);
+	if (err == AVERROR_INVALIDDATA && av_removed_file(path) != NULL) {
+		fprintf(stderr, "avtest: %s: %s\n", path, av_removed_file(path));
+		return 1;
+	}
 	if (err >= 0)
 		err = avformat_find_stream_info(fmt, NULL);
 	if (err < 0) {
@@ -776,7 +802,9 @@ static int bench(const char *path, double seconds)
 	struct stream s = { 0 };
 	err = open_decoder(st, &s, bench_threads, 0);
 	if (err < 0) {
-		fprintf(stderr, "avtest: %s: %s\n", path, av_err2str(err));
+		const char *removed = err == AVERROR_DECODER_NOT_FOUND
+		                      ? av_removed_codec(st->codecpar->codec_id) : NULL;
+		fprintf(stderr, "avtest: %s: %s\n", path, removed ? removed : av_err2str(err));
 		return 1;
 	}
 	for (unsigned i = 0; i < fmt->nb_streams; i++)

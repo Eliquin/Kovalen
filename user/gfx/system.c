@@ -143,27 +143,11 @@ int gfx_image_save(const char *path, const struct gfx_surface *s, struct gfx_rec
     if (data == NULL)
         return error < 0 ? error : -ENOMEM;
     int64_t length = gfx_bmp_encode(s, r, alpha, data, size);
-    int result = length < 0 ? -EINVAL : 0;
-    if (result == 0) {
-        int handle = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
-        if (handle < 0) {
-            result = handle;
-        } else {
-            size_t done = 0;
-            while (result == 0 && done < (size_t)length) {
-                long n = file_write(handle, data + done, (size_t)length - done);
-                if (n < 0)
-                    result = (int)n;
-                else if (n == 0)
-                    result = -ENOSPC;
-                else
-                    done += (size_t)n;
-            }
-            int closed = handle_close(handle);
-            if (result == 0 && closed < 0)
-                result = closed;
-        }
-    }
+    /* A safe save (docs/SAFE_SAVING.md): a new file beside the old one,
+     * synced, then put in its place - a power cut or a full disk leaves
+     * the old picture whole, never an empty or short one (audit 15,
+     * r2 F5: it used to be truncated and written in place). */
+    int result = length < 0 ? -EINVAL : file_save_atomic(path, data, (size_t)length);
     memory_unmap(data);
     return result;
 }

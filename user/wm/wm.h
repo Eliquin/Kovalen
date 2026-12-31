@@ -111,6 +111,30 @@ enum wm_event_type {
                                why not (magnifier; window 0)            */
     WM_EVENT_SNIP,          /* Snip only: the person's snip, or why none
                                (snip; window 0)                         */
+    WM_EVENT_ISLAND,        /* one of our live islands: a button pressed,
+                               closed, hidden, ended or refused (island;
+                               window NULL; K1310 step 2)               */
+    WM_EVENT_MEDIA,         /* our media session: a control pressed by the
+                               person, or a SET/ART refused (media; window
+                               NULL; K1310 step 3)                      */
+};
+
+/* WM_EVENT_MEDIA (protocol.h, MEDIA SESSIONS): checked by the library. */
+struct wm_media_event {
+    uint32_t what;                  /* WM_MEDIA_EV_*                        */
+    uint32_t origin;                /* WM_MEDIA_FROM_ISLAND / _KEY          */
+    uint32_t position_ms;           /* SEEK: where to                       */
+    int32_t  error;                 /* REFUSED: a negative errno            */
+    uint32_t rule;                  /* REFUSED: enum wm_media_rule          */
+};
+
+/* WM_EVENT_ISLAND (protocol.h, LIVE ISLANDS): checked by the library. */
+struct wm_island_event {
+    uint32_t id;                    /* 0 .. WM_ISLANDS_PER_PROGRAM - 1      */
+    uint32_t what;                  /* WM_ISLAND_EV_*                       */
+    uint32_t button;                /* BUTTON: 0 or 1                       */
+    int32_t  error;                 /* REFUSED: a negative errno            */
+    uint32_t rule;                  /* REFUSED: enum wm_island_rule         */
 };
 
 /* WM_EVENT_SNIP (protocol.h, SNIP): checked and '\0'-ended by the
@@ -220,6 +244,8 @@ struct wm_event {
     struct wm_keys_info keys;           /* KEY_TARGET                        */
     struct wm_magnifier_info magnifier; /* MAGNIFIER                         */
     struct wm_snip_info snip;           /* SNIP                              */
+    struct wm_island_event island;      /* ISLAND                            */
+    struct wm_media_event media;        /* MEDIA                             */
 };
 
 /*
@@ -330,6 +356,88 @@ void wm_set_secure(bool on);
  * them with wm_wait_event. -ENOENT: there is no desktop (no tray).
  */
 int wm_tray_set(uint32_t id, const char *icon, const char *tooltip);
+
+/*
+ * LIVE ISLANDS (protocol.h has the rules; docs/NOTIFICATIONS.md 9): a
+ * notification the program keeps and changes in place - a copy's
+ * progress, a reminder with buttons. `id` is the program's own number
+ * (0 .. WM_ISLANDS_PER_PROGRAM - 1); setting it again updates the same
+ * island (no new pop-up, the same place; shown at most
+ * WM_ISLAND_REDRAW_HZ times a second). Button presses, X and its end come
+ * back as WM_EVENT_ISLAND (window NULL); after CLOSED or ENDED the id is
+ * free. A program with islands stays connected, like one with tray icons.
+ *
+ *   struct wm_island i = { .kind = WM_ISLAND_PROGRESS, .flags = WM_ISLAND_ONGOING,
+ *                          .progress = 640, .seconds_left = 180,
+ *                          .title = "Copying 3 files", .icon = "transfers",
+ *                          .buttons = { "Stop" } };
+ *   wm_island_set(0, &i);
+ *
+ * Texts are refused, never cut: -E2BIG for one longer than its field
+ * (WM_ISLAND_TITLE_MAX ... less the '\0'), -EINVAL for anything
+ * wm_island_check refuses (wm_island_build says which rule), -ENOENT
+ * without a desktop. NULL texts are "". The desktop may still refuse
+ * (its limit, the person's per-app switch): WM_EVENT_ISLAND, REFUSED.
+ * wm_island_clear: off the screen now (the bell's list keeps it); 0 for
+ * an id we have no island under.
+ */
+struct wm_island {
+    uint8_t     kind;               /* WM_ISLAND_MESSAGE / PROGRESS / REMINDER */
+    uint8_t     flags;              /* WM_ISLAND_ONGOING | WM_ISLAND_URGENT */
+    uint16_t    progress;           /* PROGRESS: 0..1000 or WM_ISLAND_BUSY;
+                                       ignored for the other kinds          */
+    uint32_t    seconds_left;       /* PROGRESS: 1..WM_ISLAND_SECONDS_MAX;
+                                       0 = unknown (none shown)             */
+    const char *title, *body, *icon;
+    const char *buttons[WM_ISLAND_BUTTONS];
+};
+int wm_island_set(uint32_t id, const struct wm_island *island);
+int wm_island_clear(uint32_t id);
+/* The message wm_island_set would send, checked: 0, -E2BIG, -EINVAL with
+ * *rule (may be NULL) the rule broken. For tools (`notify`) that want to
+ * say exactly what is wrong before connecting. */
+int wm_island_build(uint32_t id, const struct wm_island *island, struct wm_island_set *out,
+                    uint32_t *rule);
+/*
+ * MEDIA SESSIONS (protocol.h has the rules; docs/NOTIFICATIONS.md 10):
+ * what the program plays, shown by the desktop as the media island, with
+ * the person's presses of its controls and of the media keys coming back
+ * as WM_EVENT_MEDIA (window NULL). Send a SET whenever something in it
+ * changes - the state, the track, a seek; the desktop moves the position
+ * on by itself while playing, so the position is no reason to send. A SET
+ * equal to the last one sent is not sent again. A program with a session
+ * stays connected, like one with tray icons.
+ *
+ *   struct wm_media m = { .state = WM_MEDIA_PLAYING, .track = 7,
+ *                         .controls = WM_MEDIA_CAN_PLAY_PAUSE | WM_MEDIA_CAN_NEXT,
+ *                         .position_ms = 83000, .length_ms = 214000,
+ *                         .title = "Northern Lights", .artist = "The Quiet Hours" };
+ *   wm_media_set(&m);
+ *
+ * The title, artist and album are fitted, never refused for their bytes
+ * (they come from a file's tags): cut at a character's start to fit their
+ * field, and anything not clean UTF-8, or a control, becomes U+FFFD. The
+ * icon is refused, never cut (-E2BIG). -EINVAL for anything
+ * wm_media_check refuses (wm_media_build says which rule: an empty title,
+ * a bad state or time), -ENOENT without a desktop, or the port's error (-EAGAIN: the
+ * desktop is busy - send again at the next change). wm_media_art copies
+ * a picture (at most WM_MEDIA_ART_MAX a side; NULL pixels: none) into new
+ * shared memory and sends it for `track`. wm_media_clear ends the session
+ * (0 if there is none; the port's error, -EAGAIN, if the desktop was too
+ * busy: the session still stands - call it again).
+ */
+struct wm_media {
+    uint8_t     state;              /* WM_MEDIA_PLAYING / PAUSED / STOPPED  */
+    uint8_t     controls;           /* WM_MEDIA_CAN_*                       */
+    uint32_t    track;
+    uint32_t    position_ms, length_ms;     /* length 0: unknown            */
+    const char *title, *artist, *album, *icon;
+};
+int wm_media_set(const struct wm_media *media);
+int wm_media_build(const struct wm_media *media, struct wm_media_set *out, uint32_t *rule);
+int wm_media_art(uint32_t track, const uint32_t *pixels, int32_t width, int32_t height,
+                 int32_t stride);
+int wm_media_clear(void);
 int wm_tray_remove(uint32_t id);
 /* The icon's right-click menu, drawn by the desktop (protocol.h,
  * WM_TRAY_MENU): up to WM_TRAY_MENU_ITEMS items; the one chosen comes
@@ -488,8 +596,8 @@ int wm_choose(struct wm_window *window, uint32_t request, unsigned mode, const c
  * .kapp's absolute path; WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or
  * _DELETE_ACCOUNT with the name; `option`: delete the app's data or the
  * account's home too; K539: WM_ROOT_RUN_PROGRAM with the command line,
- * its program a full /bin path, started detached). The person types root's password there - never in
- * the program. The answer is WM_EVENT_CHOSEN with mode WM_CHOOSE_ROOT and
+ * its program a full /bin path, started detached). The person types root's password on the
+ * kernel's secure screen (K1400) - never in the program or any window. The answer is WM_EVENT_CHOSEN with mode WM_CHOOSE_ROOT and
  * a status only (0 done, -ECANCELED, -EIO the job failed and the dialog
  * said why). Errors as wm_choose's.
  */
@@ -511,5 +619,12 @@ int wm_portal_answer(uint32_t ticket, int status, const char *path, int handle,
 int wm_portal_saved(uint32_t ticket, int status);
 /* The root dialog's answer: a status only (0, -ECANCELED, -EIO, ...). */
 int wm_portal_root_answer(uint32_t ticket, int status);
+
+/* Does shared memory `handle` hold a window buffer of these sizes
+ * (frames: 1, or 2 for a flip window)? 0, -EINVAL (sizes out of range),
+ * -EMSGSIZE (the memory is smaller) or shm_size's error. The library
+ * checks every buffer the desktop sends with this before mapping it;
+ * public for its test (wmtest buffer-size). */
+int wm_buffer_fits(int handle, int32_t width, int32_t height, uint32_t stride, uint32_t frames);
 
 #endif

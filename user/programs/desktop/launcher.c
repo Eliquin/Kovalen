@@ -814,7 +814,7 @@ static void set_list(bool list)
 {
     lc.list = list;
     settings_set_string(desktop.settings, "launcher", "view", list ? "list" : "grid");
-    settings_save(desktop.settings);    /* a failure: only not kept */
+    desk_save_soon();                   /* saving.c: off the screen's path */
     filter();
     damage(popup.rect);
 }

@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include "abi/audio.h"
 
+struct audio_device;
+
 struct kobject;
 struct process;
 
@@ -59,10 +61,18 @@ int     capture_report(char **out, size_t *length);
 void    capture_mic_seen(uint32_t *opened, uint64_t *last_ns);
 
 /* The audio thread (audio.c), with audio.lock held, on every pass: copy
- * what the hardware recorded to the streams, watch the input's health
- * and the jack. True while recording (the thread then keeps its 5 ms
- * period). */
-bool    capture_pass_locked(uint64_t now_ms);
+ * what the hardware recorded to the streams, watch the input's health.
+ * True while recording (the thread then keeps its 5 ms period). */
+bool    capture_pass_locked(void);
+
+/* The microphone jack, looked at by audio.c's jack thread (K1301): with
+ * audio.lock, is the input recording (then look; `generation` notes its
+ * starts); without it, the codec's answer (plugged in?); with it again,
+ * the answer applied - the input restarted on the other source if it
+ * changed - unless the input stopped or restarted meanwhile. */
+bool    capture_jack_watch_locked(uint64_t *generation);
+bool    capture_jack_sense(struct audio_device *d);
+void    capture_jack_apply_locked(uint64_t generation, bool jack);
 
 /* Tests: capture streams alive (not stopped); how often the input was restarted after a
  * failure since boot; the next `count` position reads report a failed
@@ -78,5 +88,10 @@ bool     capture_test_running(void);
 /* Tests: hold the pump off (as if the audio thread never came), or let
  * it run again. */
 void     capture_test_hold_pump(bool hold);
+/* Tests: the microphone jack's answer takes `ms` (a slow codec); the
+ * jack answers applied since boot. */
+void     capture_test_slow_mic_jack(uint32_t ms);
+bool     capture_test_slow_mic_jack_disarm(void);  /* ktest_knobs.c */
+uint64_t capture_test_jack_looks(void);
 
 #endif

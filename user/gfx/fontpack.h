@@ -28,7 +28,8 @@
  *     0  family         24 bytes: printable ASCII, '\0'-ended and padded
  *    24  style          u8: 0 Sans, 1 Sans Bold, 2 Mono, 3 Display (enum
  *                       gfx_font_style)
- *    25  flags          u8: bit 0 = monospace; the others 0
+ *    25  flags          u8: bit 0 = monospace; bit 1 = wide tops
+ *                       (GFX_FONT_PACK_WIDE_TOP, below); the others 0
  *    26  size           u16, 1..1024: nominal size in pixels
  *    28  ascent         i16, 0..1024: top of the line to the baseline
  *    30  descent        i16, 0..1024: baseline to the bottom of the line
@@ -50,8 +51,19 @@
  *     4  advance        u16: pen movement after it, in 1/16 pixels
  *     6  left, top      i8, i8: where the bitmap goes from the pen
  *     8  width, height  u8, u8: the bitmap's size in pixels
- *    10  reserved       u16 = 0
+ *    10  wide top       i16: 0; in a font with wide tops, the glyph's top
+ *                       (-1024..1024), and `top` above is it clamped to
+ *                       -128..127
  *    12  offset         u32: where its bitmap starts in the font's bitmaps
+ *
+ *   WIDE TOPS (31 December 2026). `top` is a byte, so a glyph that starts
+ *   more than 127 pixels below the top of its line - any glyph low in a
+ *   line of very large type, a '.' at 180 pixels - can't be stored in it.
+ *   A font with such a glyph sets flag bit 1 and gives every glyph's top
+ *   in the record's two spare bytes as well (gfx_glyph_top reads it).
+ *   make_font.py sets the flag only for a font that needs it, so a file
+ *   without such a font stays what every reader from before accepts (a
+ *   reader that doesn't know the flag refuses the whole file).
  *
  *   a bitmap: width x height coverage values, 4 bits each (0 background,
  *   15 fully covered), two per byte, the first in the high nibble, rows one
@@ -68,7 +80,9 @@
  *     fonts of the same style and size;
  *   - each table inside the file, after the directory, aligned;
  *   - every glyph's bitmap inside its font's bitmaps (64-bit sums, so no
- *     sum wraps), code points strictly increasing, reserved fields 0;
+ *     sum wraps), code points strictly increasing, reserved fields 0 (in
+ *     a font with wide tops: each wide top in range, its byte `top` the
+ *     same top clamped);
  *   - the latin1 table and the glyphs agreeing both ways: an entry names
  *     a glyph with that very code point, and every glyph below U+0100 is
  *     in the table.
@@ -93,6 +107,9 @@
 #define GFX_FONT_PACK_MAX_GLYPHS   4096            /* glyphs in one font   */
 #define GFX_FONT_PACK_MAX_BYTES    (16u * 1024 * 1024)
 #define GFX_FONT_PACK_FAMILY_MAX   24
+#define GFX_FONT_PACK_MONOSPACE    1u              /* entry flags          */
+#define GFX_FONT_PACK_WIDE_TOP     2u
+#define GFX_FONT_PACK_TOP_MAX      1024            /* a wide top's range   */
 
 /* The file the library loads its fonts from. */
 #define GFX_FONT_PACK_PATH "/res/fonts/fonts.kfp"
@@ -102,6 +119,7 @@
  * it doesn't know (Legion, 15 December 2026: the video app fell back to
  * the built-in fonts). Only a program asking for Display opens this. */
 #define GFX_FONT_DISPLAY_PACK_PATH "/res/fonts/display.kfp"
+#define GFX_FONT_DISPLAY_MAX 8                     /* fonts read from it   */
 
 /* One font read from a pack: a struct gfx_font whose tables point into
  * the file's bytes, and what the file says about it. */

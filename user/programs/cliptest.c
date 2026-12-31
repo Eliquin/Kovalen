@@ -129,6 +129,28 @@ static void test_library(void)
     const char *newline[] = { "/a\nb" };
     EXPECT(clipboard_put_files(newline, 1, false, NULL), -EINVAL);
     EXPECT(clipboard_put_files(paths, 0, false, NULL), -EINVAL);
+    /* A FILES clip some other program puts raw (audit 14 L19): the
+     * kernel refuses one that isn't a list of absolute paths
+     * (src/proc/clipboard.c files_ok) - empty, relative, an empty line, a
+     * NUL inside, too long - so clipboard_get_files never sees one; its
+     * own check of the same rules is a second guard for a kernel that
+     * let one through. */
+    static char too_long[FILE_PATH_MAX + 2];
+    too_long[0] = '/';
+    memset(too_long + 1, 'x', FILE_PATH_MAX);
+    static const struct { const char *bytes; size_t size; } raws[] = {
+        { "relative", 8 }, { "/ok\n", 4 }, { "/a\0b", 4 }, { "/ok\n\n/x", 7 },
+        { "/ok\nrel", 7 }, { too_long, FILE_PATH_MAX + 1 },
+    };
+    for (size_t i = 0; i < sizeof raws / sizeof raws[0]; i++) {
+        struct clipboard_item item = { CLIPBOARD_FILES, 0, (uint64_t)(uintptr_t)raws[i].bytes,
+                                       raws[i].size };
+        long put = clipboard_set_raw(&item, 1, 0);
+        if (put >= 0)
+            printf("cliptest: raw FILES clip %zu was taken (%ld)\n", i, put);
+        EXPECT(put < 0, 1);
+    }
+    EXPECT(clipboard_put_files(paths, 2, true, &seq), 0);
 
     /* Clearing: only the clip we expect. */
     EXPECT(clipboard_clear(seq + 1), -EAGAIN);

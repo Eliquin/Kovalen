@@ -42,6 +42,9 @@
  * the card's causes (CSR_INT_MASK 0) and kicks the wifi thread, whose
  * poll acknowledges, empties the RX queue and arms the mask again. The
  * thread then polls only slowly, as a safety net (net/wifi/wifi.c).
+ * Should the card's messages come with nothing to do, again and again
+ * (a cause that never clears: K1330), a storm guard falls back to
+ * polling and tries interrupts again later (iwl_trans.c, THE STORM GUARD).
  * Without a working MSI everything is polled as before: the wifi thread
  * calls ops->poll every few milliseconds while busy. Answers to host
  * commands are always waited for by polling CSR_INT and the RX queue,
@@ -75,7 +78,16 @@
 #define   CSR_INT_FH_RX                 (1u << 31)
 #define CSR_INT_MASK            0x00c
 #define CSR_FH_INT_STATUS       0x010
-#define   CSR_FH_INT_RX_MASK            0x00030000      /* RX channels 0, 1  */
+/* The DMA (flow handler) causes, write 1 to clear. RX is the high-priority
+ * cause (bit 30: "bypass coalescing") and RX channels 0 and 1; bit 31 is
+ * the DMA error behind CSR_INT_HW_ERR. K1330: this was 0x00030000, the
+ * channels only, so a high-priority RX cause was never acknowledged and
+ * stayed set. As Intel's own definition (Linux's iwl-csr.h,
+ * CSR_FH_INT_RX_MASK = HI_PRIOR | RX_CHNL1 | RX_CHNL0; read for the
+ * hardware's meaning, not copied). */
+#define   CSR_FH_INT_ERR                (1u << 31)
+#define   CSR_FH_INT_HI_PRIOR           (1u << 30)
+#define   CSR_FH_INT_RX_MASK            (CSR_FH_INT_HI_PRIOR | 0x00030000u)
 #define   CSR_FH_INT_TX_MASK            0x00000003      /* TX channels 0, 1  */
 /* The causes that interrupt (by message) while the firmware runs. */
 #define IWL_INT_WANTED  (CSR_INT_ALIVE | CSR_INT_SW_RX | CSR_INT_RF_KILL | CSR_INT_SW_ERR | \
@@ -269,10 +281,25 @@ struct iwl {
     bool        irq;            /* MSI is on: the mask is armed while running */
     bool        irq_proven;     /* the ALIVE came by message              */
     uint64_t    irq_count;      /* interrupts handled (the log)           */
+    /* the storm guard (K1330; iwl_trans.c, INTERRUPTS): rounds that found
+     * a cause (or a message) but no work, counted per second */
+    uint64_t    storm_window_ms;  /* start of the current second          */
+    uint32_t    storm_empty;      /* empty rounds in it                    */
+    uint64_t    storm_irq_seen;   /* irq_count at the last re-arm          */
+    uint64_t    storm_retry_ms;   /* 0: interrupts used; else polled until */
+    uint32_t    storm_backoff_ms; /* the next back-off (grows)             */
+    uint64_t    storm_last_trip_ms;
+    uint32_t    storm_trips;      /* times the guard stopped interrupts    */
+    bool        storm_prev_empty; /* the last round was empty              */
+    bool        storm_msi_off;    /* messages came with the mask off: the
+                                     MSI itself is off until the retry    */
 
     /* state */
     bool        alive;
     bool        dead;           /* a firmware error: needs a restart     */
+    bool        rfkill;         /* K1194: the radio switch is off: no host
+                                   command is sent (as Linux refuses them
+                                   with -ERFKILL) until the next start   */
     bool        fw_error;       /* ... asked for; done on the next poll  */
     /* 0, or the enum iommu_stop_reason the IOMMU stopped the card's DMA
      * for (atomic; iwl_iommu_stopped, K1050): given up for this boot, no
@@ -357,9 +384,19 @@ void     iwl_trans_firmware_fault(struct iwl *d, const char *what);
 /* Interrupts: set up MSI for the card (probe; false: polled), arm the
  * mask after a poll (and kick again if a cause is already waiting), and
  * the poll's first step - read CSR_INT, acknowledge it and the DMA
- * causes; returns what was read (0xFFFFFFFF: the card is gone). */
+ * causes; returns what was read (0xFFFFFFFF: the card is gone).
+ * iwl_irq_rearm is told whether the round did any work (`worked`) and
+ * the time: the storm guard (K1330; iwl_trans.c, INTERRUPTS) stops
+ * arming the mask, and the card is polled, when rounds keep finding a
+ * cause but nothing to do, and tries interrupts again after a back-off. */
+#define IWL_STORM_EMPTY_ROUNDS   2000   /* empty rounds in one second     */
+#define IWL_STORM_WINDOW_MS      1000
+#define IWL_STORM_BACKOFF_MS     10000  /* the first back-off, doubled ... */
+#define IWL_STORM_BACKOFF_MAX_MS 600000 /* ... up to 10 minutes            */
+#define IWL_STORM_FORGET_MS      3600000 /* last trip an hour ago: 10 s    */
+#define IWL_STORM_MASKED_MESSAGES 1000  /* while polled, mask off: MSI off */
 bool     iwl_irq_setup(struct iwl *d);
-void     iwl_irq_rearm(struct iwl *d);
+void     iwl_irq_rearm(struct iwl *d, bool worked, uint64_t now_ms);
 uint32_t iwl_irq_ack(struct iwl *d);
 
 /* Send a host command; with `answer`, wait for its answer (up to
@@ -368,8 +405,9 @@ int      iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
                       const void *data, size_t length, bool answer, uint32_t timeout_ms);
 /* Wait for a notification (group, id): 0 with it in d->notif, or an error. */
 int      iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms);
-/* Look at the RX queue and hand everything that arrived to iwl_rx_packet. */
-void     iwl_rx_poll(struct iwl *d);
+/* Look at the RX queue and hand everything that arrived to iwl_rx_packet.
+ * Returns how many RX buffers it took (0: nothing had arrived). */
+unsigned iwl_rx_poll(struct iwl *d);
 /* The firmware is done with the frames before index `ssn` (a TX response,
  * a flush's answer): `read` moves up to it, and the queue's progress time
  * to `now_ms` if it moved (IWL_RECLAIM_DONE). Only an ssn in [read, write]

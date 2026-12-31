@@ -170,7 +170,16 @@ void shell_show_recovery_key(const char *key)
     console_write_screen_only(key, strlen(key), "[the recovery key: shown on the screen only]");
     shell_color(SHELL_GRAY);
     kprintf("\n\nIt opens the encrypted homes if every password is forgotten (log in as "
-            "root\nwith it as the password). It is shown only now.\n");
+            "root\nwith it as the password). It is shown only now.\n"
+            "Press Enter once it is written down: it is then wiped from the screen and "
+            "its scrollback. ");
+    /* Whatever ends the wait (Enter, Ctrl+C, too much typed) wipes it: the
+     * next person at the console must not page back to it (K1220). */
+    char typed[64];
+    shell_read_secret(typed, sizeof typed);
+    secure_zero(typed, sizeof typed);
+    console_forget_secrets();
+    kprintf("\nThe recovery key was wiped from the screen.\n");
 }
 
 static bool read_root_password(char *out, size_t size)

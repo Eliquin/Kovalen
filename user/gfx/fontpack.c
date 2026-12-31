@@ -87,8 +87,9 @@ static bool parse_font(const uint8_t *file, size_t size, uint32_t data_start, in
 
     if (style > GFX_FONT_DISPLAY)
         return refuse(problem, "a font has an unknown style", index, -1);
-    if (flags & ~1u)
+    if (flags & ~(GFX_FONT_PACK_MONOSPACE | GFX_FONT_PACK_WIDE_TOP))
         return refuse(problem, "a font has unknown flags", index, -1);
+    bool wide = (flags & GFX_FONT_PACK_WIDE_TOP) != 0;
     if (font_size < 1 || font_size > 1024)
         return refuse(problem, "a font's size is out of range", index, -1);
     if (ascent < 0 || ascent > 1024 || descent < 0 || descent > 1024)
@@ -121,8 +122,18 @@ static bool parse_font(const uint8_t *file, size_t size, uint32_t data_start, in
             return refuse(problem, "a glyph's code point is beyond Unicode", index, (int32_t)i);
         if (i > 0 && codepoint <= previous)
             return refuse(problem, "the glyphs are not in code point order", index, (int32_t)i);
-        if (u16_at(g + 10) != 0)
+        if (!wide && u16_at(g + 10) != 0)
             return refuse(problem, "a glyph's reserved bytes are not zero", index, (int32_t)i);
+        if (wide) {
+            /* The wide top in range, and the byte agreeing with it, so a
+             * reader of either sees the same glyph. */
+            int32_t top = i16_at(g + 10), narrow = (int8_t)g[7];
+            int32_t clamped = top < -128 ? -128 : top > 127 ? 127 : top;
+            if (top < -GFX_FONT_PACK_TOP_MAX || top > GFX_FONT_PACK_TOP_MAX)
+                return refuse(problem, "a glyph's wide top is out of range", index, (int32_t)i);
+            if (narrow != clamped)
+                return refuse(problem, "a glyph's top and wide top disagree", index, (int32_t)i);
+        }
         uint64_t bytes = ((uint64_t)width * height + 1) / 2;
         if ((uint64_t)offset > bitmaps_size || bytes > (uint64_t)bitmaps_size - offset)
             return refuse(problem, "a glyph's bitmap is outside the font's bitmaps", index,
@@ -154,13 +165,14 @@ static bool parse_font(const uint8_t *file, size_t size, uint32_t data_start, in
         .ascent = ascent,
         .descent = descent,
         .line_height = line_height,
-        .monospace = (flags & 1) != 0,
+        .monospace = (flags & GFX_FONT_PACK_MONOSPACE) != 0,
         .glyph_count = glyph_count,
         .glyphs = (const struct gfx_glyph *)(const void *)(file + glyphs_at),
         .latin1 = (const uint16_t *)(const void *)(file + latin1_at),
         .bitmaps = file + bitmaps_at,
         .bitmaps_size = bitmaps_size,
         .fallback = fallback,
+        .wide_top = wide,
     };
     return true;
 }

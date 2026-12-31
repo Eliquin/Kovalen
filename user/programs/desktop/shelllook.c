@@ -76,8 +76,16 @@ static void fill(const struct kui_theme *t)
     C(hover, HOVER);
     C(pressed, PRESSED);
     C(selected, ROW_SELECTED);
+    C(island, ISLAND);
+    C(island_edge, ISLAND_EDGE);
+    C(privacy_edge, PRIVACY_EDGE);
+    C(button_danger_hover, BUTTON_DANGER_HOVER);
 #undef C
     look.ink = look.text | 0xFF000000u;
+    look.radius_island = t->size[KUI_S_RADIUS_ISLAND];
+    /* reduce motion: kui_app_follow zeroes every motion token (the person's
+     * choice); the built-in fallback is not followed, so it is checked here */
+    look.motion_long = desktop.choices.reduce_motion != 0 ? 0 : t->motion[KUI_M_LONG];
 }
 
 /* The look app draws nothing (yet): it only holds the theme. */

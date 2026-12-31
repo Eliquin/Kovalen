@@ -114,7 +114,10 @@
     X(WINDOW_EDGE,         "window-edge",         0xC0000000u)      \
     X(WINDOW_EDGE_AWAY,    "window-edge-away",    0x90000000u)      \
     X(WINDOW_SHADOW,       "window-shadow",       0xA8000000u)      \
-    X(WINDOW_SHADOW_AWAY,  "window-shadow-away",  0x60000000u)
+    X(WINDOW_SHADOW_AWAY,  "window-shadow-away",  0x60000000u)      \
+    X(ISLAND,              "island",              0xF51C1C1Fu)      \
+    X(ISLAND_EDGE,         "island-edge",         0x1AFFFFFFu)      \
+    X(PRIVACY_EDGE,        "privacy-edge",        0xFFE5484Du)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \
@@ -142,7 +145,8 @@
     X(NAV_ITEM_GAP,        "nav-item-gap",        4)                \
     X(MARGIN,              "margin",              12)               \
     X(ROW_HEIGHT,          "row-height",          28)               \
-    X(HEADER_HEIGHT,       "header-height",       28)
+    X(HEADER_HEIGHT,       "header-height",       28)               \
+    X(RADIUS_ISLAND,       "radius-island",       18)
 
 #define KUI_FONT_TOKENS(X)                                          \
     X(CAPTION,             "caption",             SANS,      11)    \

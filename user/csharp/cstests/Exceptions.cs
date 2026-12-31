@@ -16,6 +16,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -196,13 +197,56 @@ internal static class GcSoakTests
     }
 }
 
+// tools/kovalen_dotnet_gc.c's choice, and the RAM it chose from.
+internal static unsafe partial class GcRange
+{
+    [LibraryImport("kovalen", EntryPoint = "kovalen_gc_range_chosen")]
+    private static partial ulong ChosenRange();
+
+    [LibraryImport("libc", EntryPoint = "sysinfo")]
+    private static partial int SysInfo(byte* info);
+
+    public static ulong Chosen() => ChosenRange();
+
+    // struct sysinfo (musl, x86-64): totalram at 32, mem_unit at 104.
+    public static ulong Ram()
+    {
+        byte* info = stackalloc byte[512];
+        if (SysInfo(info) != 0) return 0;
+        uint unit = *(uint*)(info + 104);
+        return *(ulong*)(info + 32) * (unit == 0 ? 1u : unit);
+    }
+}
+
 internal static class GcTests
 {
     public static void Run(string[] args)
     {
-        // The settings Kovalen.props baked in (docs/CSHARP.md section 4).
-        T.Check(AppContext.GetData("System.GC.RegionRange") as string == "0x40000000",
-                $"the GC's range is baked in: {AppContext.GetData("System.GC.RegionRange")}");
+        // The GC's range (docs/CSHARP.md section 4; audit 14): not baked in
+        // any more but chosen at start by tools/kovalen_dotnet_gc.c for
+        // this machine - its RAM, at least 1 GiB, at most 4 GiB, whole MiB
+        // - unless the environment names one, which is kept as given.
+        T.Check(AppContext.GetData("System.GC.RegionRange") == null,
+                $"no fixed range baked in: {AppContext.GetData("System.GC.RegionRange")}");
+        ulong range = Convert.ToUInt64(GC.GetConfigurationVariables()["GCRegionRange"]);
+        ulong chosen = GcRange.Chosen();
+        string? given = Environment.GetEnvironmentVariable("DOTNET_GCRegionRange");
+        if (given != null)
+        {
+            ulong want = Convert.ToUInt64(given.StartsWith("0x") ? given[2..] : given, 16);
+            T.Check(chosen == 0 && range == want,
+                    $"the environment's range is kept: {range:x} (asked {want:x}, chosen here {chosen:x})");
+        }
+        else
+        {
+            T.Check(chosen == range, $"the GC uses the range chosen at start ({range:x}, chosen {chosen:x})");
+            T.Check(range >= 1UL << 30 && range <= 1UL << 32 && range % (1UL << 20) == 0,
+                    $"the range is 1-4 GiB in whole MiB ({range >> 20} MiB)");
+            ulong ram = GcRange.Ram();
+            ulong expect = Math.Clamp(ram, 1UL << 30, 1UL << 32) & ~((1UL << 20) - 1);
+            T.Check(range == expect, $"the range follows the RAM ({range >> 20} MiB for {ram >> 20} MiB)");
+            T.Note($"GC range {range >> 20} MiB for {ram >> 20} MiB of RAM");
+        }
         T.Check(AppContext.GetData("System.GC.RegionSize") as string == "0x100000", "its region size too");
         T.Check(!GCSettings.IsServerGC, "workstation GC");
         var info0 = GC.GetGCMemoryInfo();

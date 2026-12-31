@@ -401,6 +401,21 @@ static bool load_cover(const struct song *song, struct gfx_surface *out)
  * shown in this frame (used == app.view_stamp) is never reused for
  * another in the same frame, so every painter's pointer stays good until
  * it has painted. */
+/* A song's cover if it is loaded already (the media island's picture,
+ * commands.c update_media): never loads, never takes a slot - the
+ * now-playing bar's view loads it. */
+const struct gfx_surface *cover_loaded(const struct song *s)
+{
+    if (s == NULL || s->cover_size == 0)
+        return NULL;
+    for (int i = 0; i < COVER_SLOTS; i++) {
+        const struct cover_slot *c = &app.covers[i];
+        if (c->song_id == s->id)
+            return c->failed || c->image.pixels == NULL ? NULL : &c->image;
+    }
+    return NULL;
+}
+
 const struct gfx_surface *cover_for(const struct song *s)
 {
     if (s == NULL || s->cover_size == 0)

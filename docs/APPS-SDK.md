@@ -39,7 +39,22 @@ console's CONSOLE_MODE_GIVE_BACK (terminals run kosh, audit 13), the
 screen-only console write CONSOLE_WRITE_SCREEN_ONLY with
 CONSOLE_WRITE_FLAGS (the recovery key never reaches the serial port) and
 DISK_PLUG (disk jobs bound to the disk that was asked about; DISK_START's
-second argument takes that plug number, 0 as before) (Helium-853): every enum value and
+second argument takes that plug number, 0 as before) (Helium-853), and
+`v1.7.lock` audit 14's additions (Helium-854): the security operations apps
+call (src/abi/security_app.h) and agent.h, the macros the freezer now locks
+(initialisers, several-argument macros, multi-line strings), the per-call
+SOCKET_CALL_DONTWAIT with SOCKET_OP_MASK, FILE_BENEATH_CHOWN, FILE_BENEATH_RIGHTS
+with `struct file_rights` and FILE_RIGHTS_KEEP (rights set only on the file a
+handle holds), ESHUTTINGDOWN, `struct hwinfo_shutdown` (HWINFO_POWER v4) and
+CONSOLE_INTERRUPT_WATCH, and the live islands (WM_ISLAND_SET, WM_ISLAND_CLEAR,
+WM_EV_ISLAND, their structs with `generation`, the WM_ISLAND_* constants and rules;
+K1310 step 2), the media sessions (WM_MEDIA_SET/CLEAR/ART, WM_EV_MEDIA,
+their structs and the WM_MEDIA_* constants and rules; K1310 step 3), the
+secure-screen root prompt (LOGIN_SECURE_ROOT_INFO/ANSWER, struct
+login_root_ask and struct login_secure_root; K1400, K1401) and the lock
+screen's look (LOGIN_LOCK_LOOK, LOGIN_SECURE_LOOK, struct login_lock_look;
+K1420) (687 entries;
+kovalen.h's struct file_save grew uid and gid: rebuild apps that use it): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
@@ -75,11 +90,22 @@ display, input, clipboard, log, exceptions, camera, the program mark) and
 the hardware information and sessions - an app can use them, so they
 can't change under it. The hardware information's answers grow by the
 rule below ("Structures that grow"), so their sizes may grow; their
-fields' offsets and types are locked like everything else. Only the
-service channels (`accountservice.h`, `netservice.h`, `security.h`,
-`agent.h`, `init.h`) are not part of it: those programs ship in the image
-with the kernel and change with it. Their system call numbers are still
-locked, since a number is never reused.
+fields' offsets and types are locked like everything else. Since audit
+14 the security operations any app may call (`src/abi/security_app.h`:
+SECURITY_STATUS, PLACES, CHECK_EXEC, REPORT, APP_LIST, APP_CHECK and
+RANDOM_FOLD, with their structures; Settings, the file chooser and the
+installer use them) and the agent calls (`agent.h`: an agent's own
+identity, grants and action records, docs/AGENTS.md) are part of it too;
+they are additions the next lock (v1.7) freezes. Only the service
+channels (`accountservice.h`, `netservice.h`, `init.h`, and `security.h`'s
+root and service operations: ALLOW, DISALLOW, EVENTS, the app install
+steps, SERVICE_WAIT, DONE, LOG_ANCHORS) are not part of it: those
+programs ship in the image with the kernel and change with it. Their
+system call numbers are still locked, since a number is never reused.
+`tools/app_interface.py check` also names every `#define` in these
+headers it could lock as none of its kinds, so a new kind of macro can't
+drop out of the lock unseen; initialisers (a GUID's bytes), macros of
+several arguments and strings over several lines are locked (audit 14).
 
 **The minor number (K889).** Additions are frozen as `v1.1`, `v1.2` ...,
 and `KOVALEN_NOTE_ABI_MINOR` in `src/abi/program.h` is the newest of them
@@ -274,6 +300,50 @@ Additions keep version 1 (old apps never send or expect them):
   longer `struct wm_ev_input_from` with `origin` WM_INPUT_FROM_KEYBOARD;
   the library gives it as `wm_event.input_origin` (an app built before
   reads the first part only, and every key still works).
+* **Live islands (K1310 step 2, 31 December 2026)**: `WM_ISLAND_SET`
+  (42, `struct wm_island_set`, exactly 256 bytes) and `WM_ISLAND_CLEAR`
+  (43, `struct wm_island_clear`), with the event `WM_EV_ISLAND` (137,
+  `struct wm_ev_island`), and the constants `WM_ISLAND*` (kinds message,
+  progress, reminder; flags ongoing, urgent; `WM_ISLAND_BUSY`,
+  `WM_ISLAND_NO_PROGRESS`, `WM_ISLAND_NO_TIME`, the limits, the events'
+  `WM_ISLAND_EV_*` and the refusals' `enum wm_island_rule`). Through
+  `wm_island_set(id, &island)` / `wm_island_clear(id)` and the event
+  `WM_EVENT_ISLAND` (`e.island`: id, what, button, error, rule) in wm.h:
+  a program keeps up to 4 islands, each changed in place by its id, with
+  a progress ring ("64% · 3 min left"), up to 2 buttons whose presses
+  come back as events, and a reminder kind; they go when the program
+  ends. `wm_island_check()` and `wm_island_rule_text()` (wm/island.c)
+  are the desktop's own checks, for a program that builds the message
+  itself. The rules, what X does per kind, and urgency are in
+  wm/protocol.h "LIVE ISLANDS" and docs/NOTIFICATIONS.md section 9;
+  `notify --live` does it from a script. A program makes at most 4 new
+  islands in 10 s (`WM_ISLAND_NEW_MAX`, `WM_ISLAND_NEW_WINDOW_MS`;
+  `WM_ISLAND_RULE_RATE`), its new islands go to the bell only for 30 s
+  after the person closes one with X (`WM_ISLAND_QUIET_MS`), and the
+  island is drawn with the program's name after the title. `generation`
+  in the SET and the event (the library fills and filters it) tells an
+  island's lives apart. Lua and C# apps have no binding
+  for notifications yet (K1323). These additions are not in a lock yet:
+  they go into the next one (`tools/app_interface.py freeze-additions`).
+* **Media sessions (K1310 step 3, 31 December 2026)**: `WM_MEDIA_SET`
+  (44, `struct wm_media_set`), `WM_MEDIA_CLEAR` (45, `struct
+  wm_media_clear`) and `WM_MEDIA_ART` (46, `struct wm_media_art`, with
+  shared memory), the event `WM_EV_MEDIA` (138, `struct wm_ev_media`),
+  the constants `WM_MEDIA_*` (states, `WM_MEDIA_CAN_*` controls, the
+  text sizes, `WM_MEDIA_TIME_MAX`, `WM_MEDIA_ART_MAX` 128,
+  `WM_MEDIA_SESSIONS_MAX` 16, `WM_MEDIA_REDRAW_HZ`,
+  `WM_MEDIA_PAUSED_KEEP_MS`, `WM_MEDIA_NEW_MAX` 4 in
+  `WM_MEDIA_NEW_WINDOW_MS` 10 s (new sessions; the rules
+  `WM_MEDIA_RULE_SWITCHED_OFF` and `WM_MEDIA_RULE_RATE`, review 3), the events' `WM_MEDIA_EV_*` and
+  `WM_MEDIA_FROM_*`) and `enum wm_media_rule`; `wm_media_check()`,
+  `wm_media_art_check()`, `wm_media_rule_text()` and `wm_media_fit()`
+  (wm/island.c). Through `wm_media_set(&media)`, `wm_media_art(track,
+  pixels, w, h, stride)`, `wm_media_clear()` and the event
+  `WM_EVENT_MEDIA` (`e.media`: what, origin, position_ms, error, rule) in
+  wm.h, and in kui 1.14 `kui_media_listener(app, msg)` (KUI_WHAT_MEDIA):
+  what a program plays is shown on the media island and the person's
+  presses there and their media keys come back (docs/NOTIFICATIONS.md
+  section 10). Lua and C# have no binding yet (K1373). Not in a lock yet.
 
 ## 2. The SDK: `make app-sdk`
 
@@ -285,8 +355,12 @@ This builds what a musl app links against, then writes
 `build/app-sdk.mk`:
 
 * Kovalen's musl: its headers, `libc.a`, and the `kovalen-musl-gcc`
-  wrapper. Programs built with it are static and carry the Kovalen mark
-  (docs/MUSL.md).
+  wrapper. Programs built with it are static, carry the Kovalen mark and
+  have stack canaries (`-fstack-protector-strong`, set from the kernel's
+  random start bytes; audit 14) (docs/MUSL.md). When the system says RAM
+  is short (SIGMEMORY), musl's malloc already gives freed memory back;
+  an app drops its own caches from its main loop, not in the handler
+  (malloc and free are not async-signal-safe).
 * The bridge, `libkovalen-musl.a`: windows, drawing, sound and settings
   for a musl program (docs/MUSL.md section 3.1), Kovalen UI (`kui/kui.h`,
   docs/TOOLKIT.md), the reference-picture check (`golden.h`) for an
@@ -294,7 +368,11 @@ This builds what a musl app links against, then writes
   `transfer/batch.h`; below).
 * FFmpeg's and dav1d's static libraries (docs/MUSL.md section 8.5).
   `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch them into
-  `external/` and check their checksums.
+  `external/` and check their checksums. Some old formats are left out
+  on purpose (K1164: RealMedia, Indeo, Sorenson, Cinepak, H.261, VP6/VP7
+  and others); `av_removed.h` (header-only, on `KOVALEN_MUSL_CFLAGS`'s
+  path) gives the sentence that names such a file's format, so an app
+  says why instead of FFmpeg's generic "invalid data".
 
 `build/app-sdk.mk` (rules in `user/musl/sdk.mk`) is a file of make
 variables. **Every path in it is absolute**, so an app repository simply

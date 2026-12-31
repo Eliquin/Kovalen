@@ -84,6 +84,7 @@ static inline const char *error_name(int err)
     case ENOKEY:   return "no key to the encrypted homes";
     case EUNTRUSTED: return "programs may not run from this place (execution control)";
     case ENOTREADY: return "not yet: the random generator isn't ready";
+    case ESHUTTINGDOWN: return "the computer is shutting down";
     default:     return "unknown error";
     }
 }
@@ -182,6 +183,8 @@ static inline const char *error_explain(int err)
                             "only /bin and places root allowed ('security allow').";
     case ENOTREADY: return "Not yet: the random generator isn't ready. Moving the mouse and "
                            "typing help; try again in a moment.";
+    case ESHUTTINGDOWN: return "The computer is shutting down or restarting: nothing new starts "
+                               "now. Don't try again; it won't pass before the next start.";
     default:      return "An error this system does not know.";
     }
 }

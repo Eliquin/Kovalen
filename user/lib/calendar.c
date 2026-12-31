@@ -32,187 +32,24 @@
 #define LOCK_STEP_MS      20
 #define RENAME_TRIES      50
 
+/* The longest line cal_event_format can write: the fixed fields (at most
+ * the 160 bytes of its `head`), each text field with every byte escaped
+ * into two (" notes=\"" + 2 x text + "\""), and the kept fields with their
+ * space. It must fit in a line the reader takes, and CAL_EVENTS_MAX such
+ * lines with CAL_KEPT_MAX of kept lines and the header in a file it
+ * reads, so reader and writer always agree (audit 14). */
+#define WORST_TEXT(max)   (9 + 2 * ((max) - 1) + 1)
+#define WORST_LINE        (160 + WORST_TEXT(CAL_TITLE_MAX) + WORST_TEXT(CAL_PLACE_MAX) + \
+                           WORST_TEXT(CAL_NOTES_MAX) + 1 + CAL_EXTRA_MAX)
+#define FILE_HEADER_MAX   256
+_Static_assert(WORST_LINE <= CAL_LINE_MAX, "an event line must fit in CAL_LINE_MAX");
+_Static_assert(FILE_HEADER_MAX + (size_t)CAL_EVENTS_MAX * (CAL_LINE_MAX + 1) + CAL_KEPT_MAX
+               <= CAL_FILE_MAX, "a full calendar must fit in CAL_FILE_MAX");
+
 static void copy_text(char *dst, size_t size, const char *src, size_t n);
 
-/* =============================================================== dates == */
-
-bool cal_is_leap_year(int32_t year)
-{
-    return time_is_leap_year(year);
-}
-
-int cal_days_in_month(int32_t year, int month)
-{
-    if (month < 1 || month > 12)
-        return 0;
-    return time_days_in_month(year, (uint8_t)month);
-}
-
-bool cal_date_valid(struct cal_date d)
-{
-    return d.year >= CAL_YEAR_MIN && d.year <= CAL_YEAR_MAX && d.month >= 1 && d.month <= 12 &&
-           d.day >= 1 && d.day <= cal_days_in_month(d.year, d.month);
-}
-
-int64_t cal_day_number(struct cal_date d)
-{
-    /* Midnight of the date in Unix time is an exact multiple of a day. */
-    struct date_time dt = { d.year, d.month, d.day, 0, 0, 0, 0 };
-    return time_to_unix(&dt) / SECONDS_PER_DAY;
-}
-
-struct cal_date cal_from_day_number(int64_t day)
-{
-    struct date_time dt;
-    time_from_unix(day * SECONDS_PER_DAY, &dt);
-    return cal_date_make(dt.year, dt.month, dt.day);
-}
-
-int cal_compare(struct cal_date a, struct cal_date b)
-{
-    if (a.year != b.year)
-        return a.year < b.year ? -1 : 1;
-    if (a.month != b.month)
-        return a.month < b.month ? -1 : 1;
-    if (a.day != b.day)
-        return a.day < b.day ? -1 : 1;
-    return 0;
-}
-
-int cal_weekday(struct cal_date d)
-{
-    return cal_weekday_of_day(cal_day_number(d));
-}
-
-int cal_iso_week(struct cal_date d, int32_t *iso_year)
-{
-    /* ISO 8601: a week belongs to the year that has its THURSDAY, and
-     * week 1 is the one with the year's first Thursday. So: find this
-     * week's Thursday; its year is the week's year, and counting
-     * Thursdays from that year's first one gives the number. */
-    int64_t day = cal_day_number(d);
-    int64_t thursday = day - (cal_weekday_of_day(day) - 1) + 3;
-    struct cal_date t = cal_from_day_number(thursday);
-    int64_t jan1 = cal_day_number(cal_date_make(t.year, 1, 1));
-    if (iso_year != NULL)
-        *iso_year = t.year;
-    return (int)((thursday - jan1) / 7 + 1);
-}
-
-int cal_iso_weeks_in_year(int32_t year)
-{
-    int jan1 = cal_weekday(cal_date_make(year, 1, 1));
-    int dec31 = cal_weekday(cal_date_make(year, 12, 31));
-    return jan1 == 4 || dec31 == 4 ? 53 : 52;
-}
-
-static int64_t first_day(void)
-{
-    return cal_day_number(cal_date_make(CAL_YEAR_MIN, 1, 1));
-}
-
-static int64_t last_day(void)
-{
-    return cal_day_number(cal_date_make(CAL_YEAR_MAX, 12, 31));
-}
-
-struct cal_date cal_add_days(struct cal_date d, int64_t n)
-{
-    int64_t day = cal_day_number(d);
-    /* Clamp n first: day + n must not overflow either. */
-    int64_t lo = first_day(), hi = last_day();
-    if (n < lo - day)
-        n = lo - day;
-    if (n > hi - day)
-        n = hi - day;
-    return cal_from_day_number(day + n);
-}
-
-struct cal_date cal_add_months(struct cal_date d, int64_t n)
-{
-    int64_t lo = (int64_t)CAL_YEAR_MIN * 12, hi = (int64_t)CAL_YEAR_MAX * 12 + 11;
-    int64_t months = (int64_t)d.year * 12 + (d.month - 1);
-    if (n < lo - months)
-        n = lo - months;
-    if (n > hi - months)
-        n = hi - months;
-    months += n;
-    int32_t year = (int32_t)(months / 12);
-    int month = (int)(months % 12) + 1;
-    int last = cal_days_in_month(year, month);
-    return cal_date_make(year, month, d.day > last ? last : d.day);
-}
-
-void cal_month_step(int32_t *year, int *month, int n)
-{
-    struct cal_date d = cal_add_months(cal_date_make(*year, *month, 1), n);
-    *year = d.year;
-    *month = d.month;
-}
-
-struct cal_date cal_week_start(struct cal_date d, unsigned week_start)
-{
-    if (week_start < 1 || week_start > 7)
-        week_start = 1;
-    unsigned column = ((unsigned)cal_weekday(d) + 7 - week_start) % 7;
-    return cal_add_days(d, -(int64_t)column);
-}
-
-struct cal_date cal_grid_start_from(int32_t year, int month, unsigned week_start)
-{
-    return cal_week_start(cal_date_make(year, month, 1), week_start);
-}
-
-int cal_grid_rows_from(int32_t year, int month, unsigned week_start)
-{
-    int64_t first = cal_day_number(cal_date_make(year, month, 1));
-    int64_t lead = first - cal_day_number(cal_grid_start_from(year, month, week_start));
-    return (int)((lead + cal_days_in_month(year, month) + 6) / 7);
-}
-
-struct cal_date cal_grid_start(int32_t year, int month)
-{
-    return cal_grid_start_from(year, month, 1);
-}
-
-int cal_grid_rows(int32_t year, int month)
-{
-    return cal_grid_rows_from(year, month, 1);
-}
-
-/* ------------------------------------------------------------- names -- */
-
-static const char *const month_names[12] = {
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December"
-};
-static const char *const weekday_names[7] = {
-    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
-};
-static const char *const month_shorts[12] = {
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
-};
-static const char *const weekday_shorts[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
-
-const char *cal_month_name(int month)
-{
-    return month >= 1 && month <= 12 ? month_names[month - 1] : "?";
-}
-
-const char *cal_month_short(int month)
-{
-    return month >= 1 && month <= 12 ? month_shorts[month - 1] : "?";
-}
-
-const char *cal_weekday_name(int weekday)
-{
-    return weekday >= 1 && weekday <= 7 ? weekday_names[weekday - 1] : "?";
-}
-
-const char *cal_weekday_short(int weekday)
-{
-    return weekday >= 1 && weekday <= 7 ? weekday_shorts[weekday - 1] : "?";
-}
+/* The date maths and the names are in caldate.c (no system calls: the
+ * login and lock screens' host tests link them too). */
 
 size_t cal_format_long(struct cal_date d, char *out, size_t size)
 {
@@ -512,6 +349,14 @@ size_t cal_event_format(const struct cal_event *e, char *out, size_t size)
         put_quoted(&o, "place", e->place);
     if (e->notes[0] != '\0')
         put_quoted(&o, "notes", e->notes);
+    /* A newer version's fields, as they were (each starts with a space).
+     * Only what a parse could have put there is written: a hand-made
+     * event's extra that isn't " name=value ..." would corrupt the line. */
+    if (e->extra[0] != '\0') {
+        size_t n = strnlen(e->extra, sizeof e->extra);
+        if (n < sizeof e->extra && memchr(e->extra, '\n', n) == NULL && e->extra[0] == ' ')
+            put(&o, e->extra, n);
+    }
     if (o.full) {
         out[0] = '\0';
         return 0;
@@ -595,6 +440,7 @@ int cal_event_parse(const char *line, size_t length, struct cal_event *out, cons
             p++;
         if (p == end)
             break;
+        const char *field = p;          /* the whole name=value, kept raw  */
         char key[16];
         size_t k = 0;
         while (p < end && *p >= 'a' && *p <= 'z') {
@@ -713,8 +559,19 @@ int cal_event_parse(const char *line, size_t length, struct cal_event *out, cons
             copy_text(e.place, sizeof e.place, value, v);
         } else if (strcmp(key, "notes") == 0) {
             copy_text(e.notes, sizeof e.notes, value, v);
+        } else {
+            /* A field of a newer version: kept exactly as written, to be
+             * written back (calendar.h). More than CAL_EXTRA_MAX holds:
+             * the line is not understood, so it is kept whole instead. */
+            size_t have = strlen(e.extra), n = (size_t)(p - field);
+            if (have + 1 + n + 1 > sizeof e.extra) {
+                *why = "too many fields this version doesn't know";
+                return -1;
+            }
+            e.extra[have] = ' ';
+            memcpy(e.extra + have + 1, field, n);
+            e.extra[have + 1 + n] = '\0';
         }
-        /* Any other name: a field of a newer version - ignored. */
     }
     if (!have_date || !have_title) {
         *why = !have_date ? "no date" : "no title";
@@ -785,19 +642,21 @@ static int store_append(struct cal_store *s, const struct cal_event *e)
     return 0;
 }
 
-/* Keep a line we didn't understand, to write it back unchanged. */
-static void keep_line(struct cal_store *s, const char *line, size_t n)
+/* Keep a line we didn't understand, to write it back unchanged. Every
+ * such line is kept, of any length: the file they come from was at most
+ * CAL_FILE_MAX, and a change whose file would pass it is refused. Out of
+ * memory fails the whole read - a save must never drop the line. */
+static int keep_line(struct cal_store *s, const char *line, size_t n)
 {
-    if (s->kept_size + n + 1 > CAL_KEPT_MAX)
-        return;                         /* too much damage: the rest goes  */
     char *grown = realloc(s->kept, s->kept_size + n + 2);
     if (grown == NULL)
-        return;
+        return -ENOMEM;
     s->kept = grown;
     memcpy(s->kept + s->kept_size, line, n);
     s->kept_size += n;
     s->kept[s->kept_size++] = '\n';
     s->kept[s->kept_size] = '\0';
+    return 0;
 }
 
 /* FNV-1a: a line's id when it has none - the same in every program. */
@@ -835,8 +694,7 @@ int cal_store_parse(struct cal_store *s, const char *text, size_t size)
             fresh.skipped++;
             if (fresh.first_bad_line == 0)
                 fresh.first_bad_line = (int)number;
-            if (n <= CAL_LINE_MAX)
-                keep_line(&fresh, line, n);
+            err = keep_line(&fresh, line, n);
             continue;
         }
         /* No id, or one already taken: make one up from the line. */
@@ -868,7 +726,8 @@ int cal_store_format(const struct cal_store *s, char **text, size_t *size)
     static const char header[] =
         "# Kovalen calendar: one event per line. The format is explained in\n"
         "# user/include/calendar.h; lines Kovalen can't read are kept as they are.\n";
-    /* Two passes: measure, then write (a line is at most CAL_LINE_MAX). */
+    _Static_assert(sizeof header <= FILE_HEADER_MAX, "the header is counted in CAL_FILE_MAX");
+    /* Two passes: measure, then write (a line is at most WORST_LINE). */
     char line[CAL_LINE_MAX + 1];
     size_t capacity = sizeof header + s->kept_size + 1;
     for (int i = 0; i < s->count; i++)
@@ -879,8 +738,10 @@ int cal_store_format(const struct cal_store *s, char **text, size_t *size)
     size_t used = strlcpy(buffer, header, capacity);
     for (int i = 0; i < s->count; i++) {
         size_t n = cal_event_format(&s->events[i], buffer + used, capacity - used);
-        if (n == 0)
-            continue;                   /* can't happen: CAL_LINE_MAX fits all */
+        if (n == 0) {                   /* can't happen: WORST_LINE fits    */
+            free(buffer);
+            return -EINVAL;             /* never drop an event unsaid       */
+        }
         used += n;
         buffer[used++] = '\n';
     }
@@ -1194,7 +1055,10 @@ static int change(struct cal_store *s, enum change_kind kind, struct cal_event *
         size_t size;
         err = cal_store_format(s, &text, &size);
         if (err == 0) {
-            err = replace_locked(s, text, size);
+            /* The reader refuses a file over CAL_FILE_MAX: never write
+             * one (a full calendar of the longest lines fits; only a file
+             * with more kept lines than CAL_KEPT_MAX can get here). */
+            err = size > CAL_FILE_MAX ? -EFBIG : replace_locked(s, text, size);
             free(text);
         }
     }
@@ -1204,6 +1068,22 @@ static int change(struct cal_store *s, enum change_kind kind, struct cal_event *
         take_stamp(s);
     unlock_file(s, lock);
     return err;
+}
+
+const char *cal_store_error_text(int err)
+{
+    _Static_assert(CAL_EVENTS_MAX == 2000 && CAL_FILE_MAX / (1024 * 1024) == 4,
+                   "the sentences below name these limits");
+    switch (err) {
+    case -ENOENT: return "This event was deleted meanwhile (by another program).";
+    case -ENOSPC: return "The calendar is full: it holds 2000 events at most. Delete old events first.";
+    case -EFBIG:  return "The calendar file is too big (over 4 MiB). Delete old events or shorten "
+                         "long notes first.";
+    case -EBUSY:  return "Another program is changing the calendar. Try again in a moment.";
+    case -EINVAL: return "The event isn't complete (a title, an end after its start).";
+    case -ENOMEM: return "There isn't enough memory to change the calendar.";
+    default:      return error_name(err < 0 ? -err : err);
+    }
 }
 
 int cal_store_add(struct cal_store *s, struct cal_event *e)
@@ -1241,11 +1121,11 @@ bool cal_next_occurrence(const struct cal_event *e, int64_t from, int64_t *day)
     switch (e->repeat) {
     case CAL_REPEAT_DAILY:
         *day = from;
-        return from <= last_day();
+        return from <= cal_last_day_number();
     case CAL_REPEAT_WEEKLY: {
         int64_t d = start + (from - start + 6) / 7 * 7;
         *day = d;
-        return d <= last_day();
+        return d <= cal_last_day_number();
     }
     case CAL_REPEAT_MONTHLY:
     case CAL_REPEAT_YEARLY: {

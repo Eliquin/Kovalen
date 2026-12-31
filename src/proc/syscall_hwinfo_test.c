@@ -25,3 +25,14 @@ KTEST(hwinfo_system_version_follows_the_callers_size)
     KCHECK(HWINFO_SYSTEM_V3_SIZE < HWINFO_SYSTEM_V4_SIZE);
     KCHECK(HWINFO_SYSTEM_V4_SIZE < sizeof(struct hwinfo_system));
 }
+
+/* K1101: HWINFO_POWER grew a fourth version (the shutdown); an older
+ * caller's size still gets the version it knows. */
+KTEST(hwinfo_power_version_follows_the_callers_size)
+{
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V1_SIZE), 1u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V2_SIZE), 2u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V3_SIZE), 3u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, sizeof(struct hwinfo_power) - 1), 3u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, sizeof(struct hwinfo_power)), 4u);
+}

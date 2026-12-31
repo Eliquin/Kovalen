@@ -20,8 +20,9 @@
  * refuses SECURITY_APP_REMOVE to anyone else. Root's Settings runs
  * `uninstall NAME --yes [--delete-data]` in a hidden shell (shell.c),
  * exactly what root could do in the Terminal. Anyone else asks the
- * system's root dialog (TK5c, rootwork.c): the desktop shows it, it takes
- * root's password - this page never sees it - and the kernel runs
+ * system's root dialog (TK5c, rootwork.c): the desktop shows it, root's
+ * password is typed on the kernel's secure screen (K1400) - this page
+ * never sees it - and the kernel runs
  * `settings --uninstall-app NAME [--delete-data]` as root, which is
  * apps_uninstall_cli below, the same shell path. The page hears only
  * whether it worked, and looks at the list again.

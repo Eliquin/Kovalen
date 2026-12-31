@@ -95,8 +95,16 @@ struct component {
     uint32_t width, height;         /* samples in the plane that count     */
     uint8_t  bs;                    /* samples per block side in the plane */
     uint8_t  uh, uv;                /* sampling factors at that size       */
-    int32_t  dc_pred;
-    int16_t *coefs;                 /* progressive: bw * bh * 64           */
+    int32_t  dc_pred;               /* kept inside int16_t (dc_add)        */
+    /* Progressive: the coefficients kept for each block - only the cn x
+     * cn lowest frequencies a scaled decode uses (cn = bs: 8 at full
+     * size, 4, 2, or 1, the DC alone), cn * cn per block; and for cn 2
+     * and 4, nz: one bit per natural position for the others, which is
+     * all a refining scan needs to know of them (whether they are zero
+     * decides which bits of the data belong to which coefficient). */
+    uint8_t  cn;
+    int16_t *coefs;
+    uint64_t *nz;
     uint8_t *plane;                 /* samples, (bw * bs) wide             */
     size_t   stride;
 };
@@ -106,7 +114,17 @@ struct jbits {
     uint64_t buffer;                /* the next bit is bit 63              */
     int      count;
     int      marker;                /* the marker that stopped the data    */
+    uint32_t zeros;                 /* zero bits fed in after the data
+                                       stopped (a marker or the end)       */
 };
+
+/* How many bits past the end of its data a scan (or restart interval)
+ * may read before it counts as over: none in a correct file (the coder
+ * pads the last byte with 1 bits), a little slack for a decoder looking
+ * ahead. Without this rule a scan whose data has ended decodes zero bits
+ * for every block it has left: a 5 KB file claiming half a gigapixel and
+ * 400 scans made billions of blocks of work (audit 15, r2 F1). */
+#define OVERRUN_BITS 16
 
 struct jpeg {
     const uint8_t *data;
@@ -479,15 +497,18 @@ static void fill(struct jbits *b)
 {
     while (b->count <= 56) {
         uint32_t byte = 0;
+        bool data = false;
         if (b->marker == 0 && b->p < b->end) {
             byte = *b->p;
             if (byte != 0xFF) {
                 b->p++;
+                data = true;
             } else if (b->p + 1 >= b->end) {
                 b->p = b->end;
                 byte = 0;
             } else if (b->p[1] == 0x00) {
                 b->p += 2;
+                data = true;
             } else if (b->p[1] == 0xFF) {
                 b->p++;                     /* a fill byte before a marker */
                 continue;
@@ -496,6 +517,8 @@ static void fill(struct jbits *b)
                 byte = 0;
             }
         }
+        if (!data && b->zeros < 0x7FFFFFFF)
+            b->zeros += 8;                  /* not data: padding */
         b->buffer |= (uint64_t)byte << (56 - b->count);
         b->count += 8;
     }
@@ -516,6 +539,13 @@ static inline uint32_t get_bits(struct jbits *b, int n)
 static inline int get_bit(struct jbits *b)
 {
     return (int)get_bits(b, 1);
+}
+
+/* Has the decoder used up more than OVERRUN_BITS of padding? (The bits
+ * in the buffer come first from the data, then the padding.) */
+static inline bool overrun(const struct jbits *b)
+{
+    return b->zeros > (uint32_t)b->count && b->zeros - (uint32_t)b->count > OVERRUN_BITS;
 }
 
 /* An n-bit value of a "size category": the bits as an unsigned number,
@@ -730,10 +760,20 @@ static void block_to_samples(const struct jpeg *j, const struct component *c,
 
 /* ------------------------------------------------------------ planes -- */
 
-static int allocate_planes(struct jpeg *j)
+/*
+ * Lay the planes out (sizes only) and add up the memory the decode will
+ * take: planes, kept coefficients, and the output's pixels and rows.
+ * Nothing is allocated, so a picture over the memory limit is refused
+ * before it costs anything.
+ */
+static int plan_planes(struct jpeg *j, uint32_t out_w, uint32_t out_h, uint64_t *bytes)
 {
     j->mcux = (j->width + 8u * j->hmax - 1) / (8u * j->hmax);
     j->mcuy = (j->height + 8u * j->vmax - 1) / (8u * j->vmax);
+    uint64_t total = sizeof *j + (uint64_t)out_w * out_h * 4;
+    /* write_output's rows, mix and upsampling plans. */
+    total += (uint64_t)out_w * (j->ncomp + 1) + 64 + ((uint64_t)out_w + 16) * 2 +
+             (uint64_t)j->ncomp * out_w * 6;
     for (int i = 0; i < j->ncomp; i++) {
         struct component *c = &j->comp[i];
         if (!j->qt_present[c->tq])
@@ -758,15 +798,36 @@ static int allocate_planes(struct jpeg *j)
         c->width = (cw * c->bs + 7) / 8;
         c->height = (ch * c->bs + 7) / 8;
         c->stride = (size_t)c->bw * c->bs;
+        c->cn = c->bs;
+        uint64_t blocks = (uint64_t)c->bw * c->bh;
+        total += (uint64_t)c->stride * c->bh * c->bs;
+        if (j->progressive)
+            total += blocks * c->cn * c->cn * sizeof(int16_t) +
+                     (c->cn > 1 && c->cn < 8 ? blocks * sizeof(uint64_t) : 0);
+    }
+    *bytes = total;
+    return GFX_IMAGE_OK;
+}
+
+static int allocate_planes(struct jpeg *j)
+{
+    for (int i = 0; i < j->ncomp; i++) {
+        struct component *c = &j->comp[i];
         size_t bytes = c->stride * (size_t)c->bh * c->bs;
         c->plane = dec_alloc(bytes);
         if (c->plane == NULL)
             return GFX_IMAGE_NO_MEMORY;
         memset(c->plane, 128, bytes);       /* missing blocks: mid grey */
         if (j->progressive) {
-            c->coefs = dec_zalloc((size_t)c->bw * c->bh * 64 * sizeof(int16_t));
+            size_t blocks = (size_t)c->bw * c->bh;
+            c->coefs = dec_zalloc(blocks * c->cn * c->cn * sizeof(int16_t));
             if (c->coefs == NULL)
                 return GFX_IMAGE_NO_MEMORY;
+            if (c->cn > 1 && c->cn < 8) {
+                c->nz = dec_zalloc(blocks * sizeof(uint64_t));
+                if (c->nz == NULL)
+                    return GFX_IMAGE_NO_MEMORY;
+            }
         }
     }
     return GFX_IMAGE_OK;
@@ -777,8 +838,10 @@ static void free_planes(struct jpeg *j)
     for (int i = 0; i < j->ncomp; i++) {
         dec_free(j->comp[i].plane);
         dec_free(j->comp[i].coefs);
+        dec_free(j->comp[i].nz);
         j->comp[i].plane = NULL;
         j->comp[i].coefs = NULL;
+        j->comp[i].nz = NULL;
     }
 }
 
@@ -790,6 +853,21 @@ struct scan {
     int      ss, se, ah, al;        /* spectral band, approximation bits  */
 };
 
+/* Add a DC difference to the channel's prediction. The prediction is
+ * only reset at restart markers, so a long run of hostile differences
+ * would overflow it (undefined behaviour in C; audit 15, r2 F6). A real
+ * DC value fits 16 bits with room to spare (8-bit samples: within
+ * +-2^11 before the point transform); past that the data is corrupt, as
+ * libjpeg-turbo also decides. */
+static inline bool dc_add(struct component *c, int32_t diff)
+{
+    int32_t v = c->dc_pred + diff;          /* |dc_pred| <= 32767, |diff| < 2^16 */
+    if (v < -32768 || v > 32767)
+        return false;
+    c->dc_pred = v;
+    return true;
+}
+
 /* Decode one block of a scan. coef: the block's 64 coefficients (zeroed
  * for baseline, accumulated over scans for progressive). false = the
  * data is corrupt here. */
@@ -797,9 +875,8 @@ static bool decode_baseline_block(struct jpeg *j, struct jbits *b, struct compon
                                   int16_t coef[64])
 {
     int t = decode(b, &j->dc[c->dc_table]);
-    if (t < 0 || t > 11)
+    if (t < 0 || t > 11 || !dc_add(c, receive_extend(b, t)))
         return false;
-    c->dc_pred += receive_extend(b, t);
     coef[0] = (int16_t)c->dc_pred;
     const struct huffman *ac = &j->ac[c->ac_table];
     for (int k = 1; k < 64; k++) {
@@ -825,9 +902,8 @@ static bool decode_dc_first(struct jpeg *j, struct jbits *b, struct component *c
                             int16_t coef[64], int al)
 {
     int t = decode(b, &j->dc[c->dc_table]);
-    if (t < 0 || t > 11)
+    if (t < 0 || t > 11 || !dc_add(c, receive_extend(b, t)))
         return false;
-    c->dc_pred += receive_extend(b, t);
     coef[0] = (int16_t)((uint32_t)c->dc_pred << al);
     return true;
 }
@@ -936,11 +1012,42 @@ static bool decode_block(struct jpeg *j, struct jbits *b, const struct scan *s,
         block_to_samples(j, c, coef, bx, by);
         return ok;
     }
-    int16_t *coef = c->coefs + ((size_t)by * c->bw + bx) * 64;
-    if (s->ss == 0)
-        return s->ah == 0 ? decode_dc_first(j, b, c, coef, s->al)
-                          : decode_dc_refine(b, coef, s->al);
-    return s->ah == 0 ? decode_ac_first(j, b, s, coef) : decode_ac_refine(j, b, s, coef);
+    size_t block = (size_t)by * c->bw + bx;
+    int16_t *kept = c->coefs + block * c->cn * c->cn;
+    if (s->ss == 0)                         /* the DC is always kept first */
+        return s->ah == 0 ? decode_dc_first(j, b, c, kept, s->al)
+                          : decode_dc_refine(b, kept, s->al);
+    if (c->cn == 8)
+        return s->ah == 0 ? decode_ac_first(j, b, s, kept) : decode_ac_refine(j, b, s, kept);
+    /* A scaled channel (its AC scans are skipped at cn 1): the band's
+     * coefficients as the decoders expect them - the kept ones, and for
+     * the others 1 or 0 by their bit (only zero or not matters for them)
+     * - then back. A block inside an end-of-band run of a first scan
+     * reads nothing at all. */
+    if (s->ah == 0 && j->eobrun > 0) {
+        j->eobrun--;
+        return true;
+    }
+    int16_t full[64];
+    uint64_t nz = c->nz[block];
+    int cn = c->cn;
+    /* From ss to the end: a corrupt run may write past se (up to 63). */
+    for (int k = s->ss; k < 64; k++) {
+        int p = zigzag[k], row = p >> 3, col = p & 7;
+        full[p] = row < cn && col < cn ? kept[row * cn + col] : (int16_t)(nz >> p & 1);
+    }
+    bool ok = s->ah == 0 ? decode_ac_first(j, b, s, full) : decode_ac_refine(j, b, s, full);
+    for (int k = s->ss; k < 64; k++) {
+        int p = zigzag[k], row = p >> 3, col = p & 7;
+        if (row < cn && col < cn)
+            kept[row * cn + col] = full[p];
+        else if (full[p] != 0)
+            nz |= 1ull << p;
+        else
+            nz &= ~(1ull << p);
+    }
+    c->nz[block] = nz;
+    return ok;
 }
 
 static void reset_predictions(struct jpeg *j)
@@ -977,6 +1084,7 @@ static int restart(struct jpeg *j, struct jbits *b, int *expected)
     b->buffer = 0;
     b->count = 0;
     b->marker = 0;
+    b->zeros = 0;
     reset_predictions(j);
     return skip;
 }
@@ -1010,6 +1118,10 @@ static int decode_scan(struct jpeg *j, struct jbits *b, const struct scan *s)
             }
         }
         mcu++;
+        /* Past the end of its data, the scan (or this restart interval)
+         * is over: what is left of it is damage, not zero bits. */
+        if (ok && overrun(b))
+            ok = false;
         if (!ok) {
             j->damaged = true;
             if (interval == 0)
@@ -1178,9 +1290,29 @@ static int progressive_to_samples(struct jpeg *j)
 {
     for (int i = 0; i < j->ncomp; i++) {
         struct component *c = &j->comp[i];
+        int cn = c->cn;
         for (uint32_t by = 0; by < c->bh_real; by++) {
-            for (uint32_t bx = 0; bx < c->bw_real; bx++)
-                block_to_samples(j, c, c->coefs + ((size_t)by * c->bw + bx) * 64, bx, by);
+            for (uint32_t bx = 0; bx < c->bw_real; bx++) {
+                size_t block = (size_t)by * c->bw + bx;
+                const int16_t *kept = c->coefs + block * cn * cn;
+                if (cn == 8 || cn == 1) {
+                    /* All 64, or the DC alone (all a 1/8 block reads). */
+                    block_to_samples(j, c, kept, bx, by);
+                    continue;
+                }
+                /* The kept n x n in their natural places; a coefficient
+                 * that isn't kept but isn't zero marks the block as not
+                 * flat (block_to_samples takes the IDCT path for it, as
+                 * with all 64 kept: the same samples). */
+                int16_t full[64];
+                memset(full, 0, sizeof full);
+                for (int r = 0; r < cn; r++)
+                    for (int col = 0; col < cn; col++)
+                        full[r * 8 + col] = kept[r * cn + col];
+                if (c->nz[block] != 0)
+                    full[63] = 1;
+                block_to_samples(j, c, full, bx, by);
+            }
             if ((by & 15) == 15 && !dec_progress(j->options, by, c->bh_real))
                 return GFX_IMAGE_CANCELLED;
         }
@@ -1455,10 +1587,17 @@ int dec_jpeg_decode(const uint8_t *d, size_t n, const struct gfx_decode_options 
         return GFX_IMAGE_TOO_LARGE;
     }
     reduced_tables();
+    uint64_t need;
+    r = plan_planes(j, w, h, &need);
+    if (r == GFX_IMAGE_OK && !dec_memory_ok(o, need)) {
+        dec_free(j);
+        return GFX_IMAGE_TOO_LARGE;
+    }
     /* A bound on the work a hostile file can cause: real progressive
      * files have about 10 scans; allow 64 passes over every block. */
     uint64_t blocks = 0;
-    r = allocate_planes(j);
+    if (r == GFX_IMAGE_OK)
+        r = allocate_planes(j);
     for (int i = 0; i < j->ncomp; i++)
         blocks += (uint64_t)j->comp[i].bw * j->comp[i].bh;
     j->work_limit = blocks * (j->progressive ? 64 : 4) + 64;

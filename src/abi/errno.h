@@ -83,5 +83,14 @@
  * new password's salt, the waits' key - answers this instead of failing
  * (K470); the same request a moment later can pass. */
 #define ENOTREADY 141   /* not yet: the random generator isn't ready        */
+/* Kovalen's own (K1106, app interface v1.8): the computer is shutting
+ * down or restarting (shell/power.h). What can't start once a shutdown
+ * is on its way answers this, not EBUSY: a new program (SYS_PROCESS_SPAWN
+ * and the other spawns), kernel disk work (the console's fsck repair,
+ * image, recover), a disk job (SYS_DISK's DISK_OP_*). Unlike "busy" it
+ * will not pass later in this boot: don't try again. (A second shutdown
+ * request still answers EBUSY: initk's INIT_POWER contract, abi/init.h.)
+ * musl's programs see EBUSY, as before. */
+#define ESHUTTINGDOWN 142 /* the computer is shutting down                  */
 
 #endif

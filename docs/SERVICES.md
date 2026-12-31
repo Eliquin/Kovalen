@@ -776,7 +776,14 @@ console** of a computer *without* encrypted homes - root, an empty
 password, then the new one twice: there whoever holds the computer
 could take the disk out and delete the file anyway (README.md). With
 encrypted homes the accounts are inside the volume, and only the key
-gets root back. The people whose lines in the damaged file were whole
+gets root back. "Without encrypted homes" is decided fail closed
+(K1186): a vault found now, or the system disk's note that homes moved
+into one (`Kovalen/ENCRYPTED`, written when they moved) on a disk whose
+vault is missing or can't be read, both count as encrypted homes - the
+console then says the homes' disk is missing and refuses the reset, so
+taking the vault's disk out does not open root. A damaged note is not
+taken for "no note" either. If the encrypted homes are gone for good,
+the note is deleted from another computer. The people whose lines in the damaged file were whole
 come back with their own passwords (a name or number twice: neither);
 after a restart that list is gone (the lines are still in the file
 aside, which root can read). The new file is never written over the
@@ -793,12 +800,18 @@ the system's root dialog's (session/rootrun.c): only `/bin/portalk`
 whose parent is the session's desktop, running as the logged-in person,
 never an agent, and named by that desktop for this dialog with
 `LOGIN_ROOT_DIALOG` (11) right after it started it (K488: a file
-chooser's or a question's portalk is refused); root's password checked by `accountk` (its waits apply;
-root's built-in password gives -ENOKEY); then one job from a fixed list
-started as root (`settings --install-app`, `--uninstall-app`,
-`--create-account`, `--delete-account`, each with its own argument
-rules), its standard handles the caller's pipes. Every refusal, wrong
-password and start is a "root dialog" event in the security log.
+chooser's or a question's portalk is refused); root's password asked
+for on the kernel's secure screen, never in the dialog (K1400; section
+14 "Root's password"), and checked by `accountk` (its waits apply;
+root's built-in password gives -ENOKEY before any screen); then one job
+from a fixed list started as root (`settings --install-app`,
+`--uninstall-app`, `--create-account`, `--delete-account`, each with
+its own argument rules), its standard handles the caller's pipes. A
+request that still carries a password is refused (-EPERM); a new
+account's password comes from the secure screen through the kernel,
+never from the caller (K1401). Every
+refusal, wrong password and start is a "root dialog" event in the
+security log.
 `LOGIN_PASSWORD` (10) changes the caller's own password: the old one,
 then the new one (at least 4 characters, not the built-in one),
 `account_change_password`'s checks and waits; agents can't.
@@ -939,9 +952,24 @@ sees, and a screen only the kernel can call up.**
 - **Two reasons to show it** (`LOGIN_SECURE_INFO` tells it which):
   - *attention* - Ctrl+Alt+Del in a desktop session: **Lock**, **Sign
     out**, **Cancel** (Esc). It says it comes from Kovalen itself.
-  - *locked* - the screen is locked: a curtain with the clock and
-    "Press Ctrl+Alt+Del to unlock", then the person's name and the
-    password field. Only Ctrl+Alt+Del lifts the curtain (the kernel tells
+  - *locked* - the screen is locked: a curtain and "Press Ctrl+Alt+Del
+    to unlock", then the person's name and the password field. The
+    curtain (owner, 31 December 2026; `user/programs/login/face.c`) is the
+    blurred desktop picture with the day of the week in big, widely
+    spaced capitals (Inter Display Medium), the clock under it (Inter
+    Display Light, hours and minutes only - no seconds, owner), the full
+    date beneath, and the month's calendar beside it ("Mo Tu We"
+    initials, today in an accent circle, weekends dimmer). It follows the
+    locked person's week start, date order, 12- or 24-hour clock and high
+    contrast: the desktop gives them to the kernel (`LOGIN_LOCK_LOOK`),
+    which checks and keeps them for the secure screen (`LOGIN_SECURE_LOOK`)
+    - the screen runs as nobody and can't read the person's settings, and
+    it learns nothing else about them. A small screen leaves the calendar
+    out first, then takes the smaller faces. The login screen's first
+    stage shows the same face on the same blurred picture, in the
+    system's defaults (Monday, day first, 24-hour). The curtain is drawn
+    again only when a minute turns (the clock's box alone) or the day or
+    the look changes. Only Ctrl+Alt+Del lifts the curtain (the kernel tells
     the secure screen with `INPUT_EVENT_ATTENTION`, which no other
     program can receive). So the habit is: **always Ctrl+Alt+Del before
     a password.** On a fake lock screen that key brings up the real one,
@@ -963,6 +991,82 @@ sees, and a screen only the kernel can call up.**
   the session is ended (as a logout: the programs are ended, nothing is
   shown) and the login screen comes - safe, and the owner is not locked
   out of the computer.
+- **Root's password (audit 15 r3 F1, owner 31 December 2026, K1400).**
+  The system's root dialog (portalk, section 9 of docs/TOOLKIT.md) never
+  takes root's password: a full-screen program could draw a perfect copy
+  of it. Its `LOGIN_ROOT_RUN` (with a `struct login_root_ask` and an
+  empty password field) makes the request wait (-EINPROGRESS) and wakes
+  this thread, which starts the secure screen in mode
+  `LOGIN_SECURE_ROOT` (3) - the input held from that moment, as after
+  Ctrl+Alt+Del. The screen reads the request with
+  `LOGIN_SECURE_ROOT_INFO` (12): who asks, by the kernel's own name for
+  the asking program's pid (a system program by its name, any other by
+  its full path, an agent's program marked; the window title in brackets
+  only if the kernel's rule for shown text passes), what for (the
+  kernel's words for the request) and the person's look; and answers
+  with `LOGIN_SECURE_ROOT_ANSWER` (13): root's password (checked by
+  accountk with its waits; a wrong one is said there and the request
+  goes on), or NULL for Cancel/Esc. A right password grants exactly one
+  job: the request's SHA-256, the dialog, the desktop and the asking
+  program must be the same when the dialog calls again (every 100 ms),
+  and the job starts in the dialog's call as before. The request ends
+  refused after 2 minutes (`LOGIN_ROOT_ASK_WAIT_MS`), when the asking
+  program, the dialog or the desktop ends, on a lock, a logout or the
+  rescue console; the thread then ends a screen still showing it. One
+  request at a time (-EBUSY). session/rootprompt.c keeps it. After its
+  fresh review (K1400 review): each secure screen is bound to the one
+  request it was started for - INFO gives the request's number, ANSWER
+  must pass it back, and a screen whose request ended never takes the
+  next one (the thread ends it); the asking program's path goes through
+  the shown-text rule (a byte it refuses is shown, and logged, as
+  `\xNN`; one that doesn't fit is refused, -E2BIG); no request begins
+  while the session is locked or the rescue console runs (-ECANCELED);
+  a lock, the asker ending or the desktop changing drop even a grant
+  not yet used; a job longer than `LOGIN_SECURE_ROOT_WHAT_ROWS` rows is
+  refused (-E2BIG), and a card that still doesn't fit the screen offers
+  Cancel only; no key or click counts until `LOGIN_ROOT_ARM_MS` (0.7 s)
+  after the card shows, and a key held from before only once pressed
+  anew. The prompt's test doors are not in a release kernel.
+  **Ctrl+Alt+Del first** (owner, 31 December 2026: "Require Ctrl Alt
+  Del"; review F1): root's password field stays locked, and says "Press
+  Ctrl+Alt+Del to type root's password", until the person presses
+  Ctrl+Alt+Del on that screen. The key is seen only by the kernel's
+  keyboard path (input.c calls this thread's handler, which notes it on
+  the request: `LOGIN_SECURE_ROOT_ATTENDED` in what INFO returns); no
+  program receives it, so a program's copy of the prompt can never open
+  its field. A press counts only `LOGIN_SECURE_ROOT_ARM_MS` (0.7 s)
+  after the screen's first frame with the request is on the display
+  (the display tells the prompt, `rootprompt_presented`; second review
+  N2: a press on a program's copy while the real screen was still
+  starting doesn't count) - a press from before it showed
+  doesn't - and each request needs its own. A password sent before it
+  is refused unchecked (-ENOTREADY: no wrong try counted against root);
+  Cancel and Esc need no press. What Ctrl+Alt+Del does: on the root
+  prompt it opens the field and nothing else; anywhere else (a
+  program's copy of the prompt included) it brings up the real secure
+  screen with Lock, Sign out and Cancel, over whatever was drawn - a
+  waiting root request then comes after that screen closes. So the rule
+  the person learns is: press Ctrl+Alt+Del before typing root's
+  password; if the prompt goes away, it was not the real one.
+  **A new account's password there too** (owner, 31 December 2026: "On
+  the secure screen"; K1401): a create request (flag
+  `LOGIN_SECURE_ROOT_NEW_ACCOUNT`) shows the new account's password,
+  twice, above root's, behind the same press. The screen checks the
+  rules first (at least `LOGIN_NEW_PASSWORD_MIN` characters, the same twice, a
+  clear message, the second field emptied) and answers with a `struct
+  login_root_new_password` in `LOGIN_SECURE_ROOT_ANSWER`; the kernel
+  checks it again before root's password (-EINVAL ended and the same,
+  -ERANGE fewer than 4 characters, a control byte or root's built-in
+  password - accountk's own rule, so the job never fails on it - neither
+  counted against root), refuses a create
+  answer without it and any other answer with it (-EINVAL), keeps it
+  with the grant, wipes it on every end (a grant dropped by a lock
+  included, at once), and gives it to `settings
+  --create-account` as its standard input on a pipe the kernel makes and
+  closes (session/rootrun.c `give_new_password`). The request must ask
+  for the job's input to be inherited (`PIPE_SPAWN_INHERIT`, else
+  -EINVAL): the dialog never holds a handle that could carry it, and
+  neither it nor the asking program ever sees the password.
 - **Who may do what.**
 
 | | who |
@@ -971,6 +1075,9 @@ sees, and a screen only the kernel can call up.**
 | `LOGIN_LOCK` | the session's desktop, the secure screen |
 | `LOGIN_UNLOCK` | the secure screen only (it was the desktop) |
 | `LOGIN_SECURE_INFO` | the secure screen only |
+| `LOGIN_LOCK_LOOK` | the session's desktop only, never an agent: `struct login_lock_look` (version 1; flags 24-hour and high contrast; week start 1, 6 or 7; date order 0-2; reserved 0), anything else `-EINVAL`; forgotten at logout |
+| `LOGIN_SECURE_LOOK` | the secure screen only: the look the desktop gave, or the defaults (24-hour, Monday, day first) |
+| `LOGIN_SECURE_ROOT_INFO`, `LOGIN_SECURE_ROOT_ANSWER` | the secure screen only, and only for the one root request it was started for, by number (K1400); never an agent (also checked by the prompt's own gate) |
 | `LOGIN_LOGOUT` | the person, root - and the secure screen's Sign out |
 | `LOGIN_WAIT` | the login screen, the secure screen (no longer the desktop) |
 
@@ -1035,7 +1142,22 @@ nobody; the rescue console takes everything; only the secure screen may
 unlock or ask why it runs; a locked session whose secure screen crashes
 at once gets a new one twice, then is ended - covered all the while.
 `syscalltest` checks that an ordinary program can't open the screen or
-the input with the secure flags, lock, unlock or ask.
+the input with the secure flags, lock, unlock or ask; `agenttest` that
+an agent can't read or answer a root request. Root's password
+(`src/session/rootprompt_test.c`, K1400): the ask's checks, the
+kernel's words for each job, a password in a request refused, one job
+per right password for the same bytes, a wrong one keeps asking,
+changed bytes, Cancel, -ENOKEY, the deadline, the asker or the dialog
+ending, -EBUSY, and only the secure screen reading or answering; after
+the review also who asks (another account's or an ended program
+refused, an agent's marked, a path with a new line or a right-to-left
+mark escaped), no request while locked, grants dropped by a lock, the
+asker or the desktop, a lock while shown, a job too long to show, and a
+screen answering only its own request (never one begun after its own,
+never an agent's program posing as it);
+`desktop_rootdialog_test.c` drives it on a real desktop (the secure
+screen is the cover, Esc, a wrong and the right password, the asker
+killed).
 `tests/secure-screen-test.sh` (`make test-secure-screen`, part of `make
 test`) drives a real boot: log in, Ctrl+Alt+Del → Cancel, Ctrl+Alt+Del →
 Lock, Ctrl+Alt+Backspace (nothing), typing on the curtain (nothing),
@@ -1065,7 +1187,7 @@ by itself.
 | which volume to mount, when, and where: its rule's folder, or the next `/diskN` | the file systems, mounting and unmounting, the folders it makes for them |
 | the rules: reading them strictly, and what a volume without one gets | reading root's rules file's bytes for it (`DISK_SVC_RULES`) |
 | skipping volumes that were ejected | the ejected mark itself: set by an eject, kept until the stick is plugged in again or mounted by a person - a mount `diskk` asks for is refused while it's set |
-| | **the system disk**: at boot the kernel itself mounts the first writable FAT32 volume at `/disk` and puts the security store, `/home` and `/config` on it, before process 1 starts |
+| | **the system disk**: at boot the kernel itself mounts a writable FAT32 volume on the disk Kovalen proved it started from at `/disk` (below) and puts the security store, `/home` and `/config` on it, before process 1 starts |
 | | eject, "in use" (`-EBUSY` while files are open), the volume list, mounts by hand (the Files app, the shell's `mount`) |
 | | unplugging: everything on the stick is unmounted at once - except a stick in use that only dropped off the bus (a controller reset): it waits up to 30 s to come back and, checked to be the same stick, carries on as it was (K710, drivers/usb/msc.c) |
 
@@ -1074,10 +1196,55 @@ security store and `/home` must never depend on a service's choice. A
 bug in `diskk`, or a rule, can't make an attacker's stick the system
 disk, can't mount anything over `/bin`, `/home` or `/config`, and can't
 mount a volume someone ejected. As before, the system disk can still
-come later in a boot that found none (the first writable FAT32 volume
-mounted at a `/diskN` folder, only between sessions): what
+come later in a boot that found none (a writable FAT32 volume the rule
+below allows, mounted at a `/diskN` folder, only between sessions): what
 changes is that the volume is mounted by `diskk`, and the choice of it
 as the system disk is still the kernel's (`homes.c`).
+
+**Which disk may be the system disk (K1410).** Never the first one
+found: a stick that enumerates before the boot stick, or one an
+attacker plugs in, would otherwise get `/disk` and the system's files
+(with `usbdisk=rw` it would receive them). The bootloader says what
+Kovalen started from (`block/bootdisk.h`, `bootdisk_origin`), and
+`storage_system_disk_allowed` (`fs/storage.c`, "THE SYSTEM DISK")
+decides from that alone:
+
+| Started from | May hold the system disk |
+|---|---|
+| a disk, known by its MBR id or GPT disk GUID | only that disk (the one `bootdisk.c` marks), and only while no other disk carries the same id (two sticks from one ISO: neither) |
+| a CD or DVD (or an ISO a VM gives as one: the tests) | only a disk inside the computer - SATA, NVMe (RAM disks, which only tests make) - never a USB disk or a stacked device |
+| the network, or not said | none: `[FAILED] System disk: ... nothing is mounted at /disk and the accounts stay in memory` |
+
+Three more guards (the K1410 review):
+
+- *Twins, for the whole boot.* A real disk is checked for the boot id
+  before it goes on the device list (`bootdisk_premark`), so it is never
+  seen registered but unchecked. Once two present disks carry the id in
+  one boot, no disk is the system disk for the rest of that boot, even
+  after one is pulled (`[FAILED] usbN: a second disk carries the id ...
+  Remove the other Kovalen stick and restart`); homes already on the boot
+  stick leave it at the next point nobody is logged in, and account
+  changes are refused as unsaved.
+- *The pin.* The first volume taken for the system disk in a boot is
+  remembered by the disk's size and model, the volume's place and size and
+  its FAT32 serial number; from then on only a match is the system disk.
+  The real stick pulled and put back is taken again; another stick with
+  the same id put in its place is not (nor a SATA disk plugged in later
+  after a CD/DVD boot). A clone made from the real stick matches.
+- *Late boot sticks.* A USB stick can come after the boot's mounting step
+  (on the Legion about 2 s after it). Its automatic mount (`diskk`'s, or
+  the fallback's) takes `/disk` when `/disk` is free and the volume is a
+  writable FAT32 one the rule allows; the homes then move onto it between
+  sessions. Only FAT32 can be at `/disk`.
+
+Every other volume is mounted at `/disk1`, `/disk2`, ... however early it
+turns up: `/disk` is never "the next free name". A writable FAT32 volume
+the rule refuses is logged (`usb1p1: a writable FAT32 volume, but never
+the system disk: it is not on the disk Kovalen started from`); a mount
+at `/disk` by hand of such a volume is refused (`-EPERM`), and the homes
+never choose it at a `/diskN` folder either; only the system disk's
+`Kovalen/ENCRYPTED` note counts for `vault_known`. The encrypted homes'
+volume is found by its own header, not by this rule (K1411).
 
 What doesn't move: the file systems themselves. A stick's FAT32, NTFS
 or exFAT is still read by kernel code, as today. `diskk` makes the
@@ -1096,7 +1263,9 @@ still works. A restarted `diskk` attaches, hears about every volume and
 mounts the ones that wait. A change: `/disk` is now always the system
 disk. Before, it was the first volume found, so a computer whose
 Windows NTFS disk was found first had it at `/disk` and its own disk at
-`/disk1`.
+`/disk1`. Since K1410 `/disk` stays empty when there is no system disk
+(before, `diskk`'s first volume took the free name - a second stick's
+FAT32 among them).
 
 **The channel.** `SYS_VOLUME`'s `DISK_SVC_*` operations
 (`src/abi/diskservice.h`), only for the process started with

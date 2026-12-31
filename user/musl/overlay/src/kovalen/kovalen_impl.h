@@ -182,6 +182,11 @@ hidden long __kv_recvfrom(long fd, void *buffer, long size, long flags, void *ad
                           unsigned *alenp);
 hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags);
 hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags);
+hidden long __kv_sendmmsg(long fd, void *vec, long vlen, long flags);
+hidden long __kv_recvmmsg(long fd, void *vec, long vlen, long flags, void *timeout);
+/* readv/writev on a socket: recvmsg/sendmsg without address or flags. */
+hidden long __kv_sock_readv(long fd, const void *iov, long count);
+hidden long __kv_sock_writev(long fd, const void *iov, long count);
 hidden long __kv_setsockopt(long fd, long level, long name, const void *value, long len);
 hidden long __kv_getsockopt(long fd, long level, long name, void *value, unsigned *lenp);
 

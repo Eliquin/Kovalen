@@ -16,7 +16,14 @@
  *                 with flags in the low 4 bits (IN_USE, LARGE, END)
  *     requested   how many bytes the program asked for
  *     check       a checksum of the three fields above and the block's
- *                 address - a damaged or fake header is noticed
+ *                 address, keyed with a secret of this process (eight of
+ *                 the kernel's 16 random start bytes, AT_RANDOM: crt0
+ *                 puts them in kovalen_malloc_key) - a damaged header
+ *                 is noticed, and a fake one can't be made blind,
+ *                 without knowing the secret (audit 14, M1). How strong:
+ *                 see checksum() - it is hardening against overflows
+ *                 that write blind, not against a program whose heap
+ *                 memory an attacker can also read
  *   The program's bytes follow the header (16-byte aligned, as C requires),
  *   then an 8-byte "canary" with a known value. If the program writes past
  *   the end of its block, it overwrites the canary, and free() notices.
@@ -51,8 +58,29 @@
  *   block header is in. A lookup hashes the pointer's granule and checks
  *   the few candidates found there - O(1) however big the heap gets.
  *
+ * CHECKING THE FREE LISTS
+ *   A free block's bin links live in its first 16 payload bytes, where a
+ *   use-after-free write lands. Before a block is taken out of its bin,
+ *   both neighbours must point back at it (the "safe unlinking" check):
+ *   a damaged link ends the program with "heap corrupted" instead of
+ *   letting the unlink write where the damage says (audit 14, M1).
+ *
+ * GIVING RAM BACK (audit 14, M2)
+ *   An arena goes back to the kernel only when all of it is free, so a
+ *   big free block between live ones keeps its pages. malloc_release()
+ *   gives the RAM of every free block's whole pages back (the pages
+ *   strictly inside it, MEMORY_ADVICE_DONT_NEED; they come back zeroed
+ *   when a block is cut from there again) - what a program does when the
+ *   kernel says RAM is short (SIGMEMORY). A signal handler must not call
+ *   malloc or free (the lock below may be held by the very code it
+ *   interrupted), so a handler calls malloc_release_soon(): it only sets
+ *   a flag, and the next malloc, free or realloc does the work. A block
+ *   whose pages were given back is marked (FLAG_RELEASED) so a second
+ *   release doesn't ask again; cutting or merging it clears the mark.
+ *
  * THREADS
- *   A Kovalen process has exactly one thread, so no locking is needed.
+ *   One lock around the whole allocator (see "threads" at the end); not
+ *   async-signal-safe. heap_corrupted ends the program holding it.
  */
 #include "kovalen.h"
 
@@ -63,11 +91,12 @@
 #define FLAG_IN_USE      1ull
 #define FLAG_LARGE       2ull
 #define FLAG_END         4ull
+#define FLAG_RELEASED    8ull     /* free block: its inner pages were given back */
 #define FLAG_MASK        15ull
 
 #define ARENA_MAGIC      0x41524e4541524e41ull   /* "ARNEARNA" */
 #define LARGE_MAGIC      0x4c524745424c4f4bull
-#define CHECK_SECRET     0x9e3779b97f4a7c15ull
+#define CHECK_SECRET     0x9e3779b97f4a7c15ull     /* only without AT_RANDOM */
 #define CANARY           0xfeedfacecafebeefull
 
 struct block {
@@ -224,10 +253,41 @@ static inline bool   is_end(const struct block *b)     { return b->size_flags & 
 static inline void  *payload(struct block *b)          { return (uint8_t *)b + HEADER_SIZE; }
 static inline struct free_links *links(struct block *b) { return payload(b); }
 
+/* The checksum's key: odd (so the multiply loses nothing), fixed on the
+ * first use - crt0 has filled kovalen_malloc_key before any C code runs,
+ * so that is before the first block exists. */
+static uint64_t check_key;
+extern uint64_t kovalen_malloc_key;       /* start_random.c, filled by crt0 */
+
+static uint64_t key(void)
+{
+    if (__builtin_expect(check_key == 0, 0)) {
+        uint64_t k = kovalen_malloc_key;
+        check_key = (k != 0 ? k : CHECK_SECRET) | 1;
+    }
+    return check_key;
+}
+
+/*
+ * HOW STRONG (fresh review of audit 14, F5). One multiply and one xor:
+ * cheap enough for every header change and check (malloc and free each do
+ * several). It catches any accidental damage, and an overflow that writes
+ * a header blind passes with a chance of 2^-64. It is NOT a keyed hash an
+ * attacker can't invert: given one header whose address and fields are
+ * known and its check (a heap read: an info leak), guessing the 35 bits of
+ * k >> 29 fixes the rest of k (x is odd-invertible), and a second header
+ * confirms the guess - about 2^35 tries offline, seconds to minutes. So it
+ * stops blind header forgeries, not an attacker who can read the heap too.
+ * A real keyed hash would close that: SipHash-1-3 over the four words took
+ * 11.8 ns a call against this one's 0.8 ns (a host microbenchmark, -O2;
+ * not measured in Kovalen's malloc benchmark), and malloc and free each
+ * check or set several headers. PLAN.md K1271 holds that choice.
+ */
 static uint64_t checksum(const struct block *b)
 {
-    return ((uintptr_t)b ^ b->prev_size ^ (b->size_flags * 31) ^ (b->requested * 17))
-           * CHECK_SECRET;
+    uint64_t k = key();
+    return (((uintptr_t)b ^ b->prev_size ^ (b->size_flags * 31) ^ (b->requested * 17)) * k)
+           ^ (k >> 29);
 }
 
 /* Every header change goes through here, so the checksum stays right. */
@@ -306,6 +366,21 @@ static void bin_remove(struct block *b)
 {
     unsigned i = bin_of(block_size(b));
     struct free_links *l = links(b);
+    /* Safe unlinking: the neighbours (or the bin's head) must point back
+     * at b, and be free blocks with good headers, before anything is
+     * written through b's links. */
+    if (l->prev != NULL) {
+        verify_header(l->prev);
+        if (in_use(l->prev) || links(l->prev)->next != b)
+            heap_corrupted("free list damaged - memory was written after free()", b);
+    } else if (bins[i] != b) {
+        heap_corrupted("free list damaged - memory was written after free()", b);
+    }
+    if (l->next != NULL) {
+        verify_header(l->next);
+        if (in_use(l->next) || links(l->next)->prev != b)
+            heap_corrupted("free list damaged - memory was written after free()", b);
+    }
     if (l->prev)
         links(l->prev)->next = l->next;
     else
@@ -390,12 +465,31 @@ static void arena_release(struct arena *a)
  * there again - then they come back, zeroed, on first touch (abi/memory.h).
  * A failure only means the RAM stays: harmless.
  */
-static void give_back_free_pages(struct block *free_block, struct block *end_marker)
+static size_t give_back_free_pages(struct block *free_block, struct block *end_marker)
 {
     uintptr_t from = ((uintptr_t)free_block + MIN_BLOCK + 4095) & ~(uintptr_t)4095;
     uintptr_t to = (uintptr_t)end_marker & ~(uintptr_t)4095;
-    if (to > from)
-        memory_advise((void *)from, to - from, MEMORY_ADVICE_DONT_NEED);
+    if (to > from && memory_advise((void *)from, to - from, MEMORY_ADVICE_DONT_NEED) == 0)
+        return to - from;
+    return 0;
+}
+
+/* Lock held: give back the inner pages of every free block not given
+ * back since it was last cut or merged. Returns the bytes. */
+static size_t heap_release(void)
+{
+    size_t bytes = 0;
+    for (unsigned i = 0; i < 64; i++) {
+        for (struct block *b = bins[i]; b != NULL; b = links(b)->next) {
+            verify_header(b);
+            if (b->size_flags & FLAG_RELEASED)
+                continue;
+            bytes += give_back_free_pages(b, next_block(b));
+            /* Marked even when nothing was whole pages: no use asking again. */
+            set_header(b, b->prev_size, block_size(b), FLAG_RELEASED, 0);
+        }
+    }
+    return bytes;
 }
 
 /* ------------------------------------------------------------- malloc -- */
@@ -449,8 +543,9 @@ static void *carve(struct block *b, size_t size, size_t n)
     if (spare_arena != NULL && spans_arena(b) && (struct arena *)b - 1 == spare_arena)
         spare_arena = NULL;                 /* the spare is in use again */
     if (total - size >= MIN_BLOCK) {
+        /* The rest's inner pages are given back still if b's were. */
         struct block *rest = (struct block *)((uint8_t *)b + size);
-        set_header(rest, size, total - size, 0, 0);
+        set_header(rest, size, total - size, b->size_flags & FLAG_RELEASED, 0);
         set_prev_size(next_block(rest), total - size);
         bin_insert(rest);
         total = size;
@@ -588,6 +683,7 @@ static void heap_free(void *pointer)
         spare_arena = a;
         bin_insert(b);
         give_back_free_pages(b, after);
+        set_header(b, b->prev_size, size, FLAG_RELEASED, 0);
         return;
     }
     bin_insert(b);
@@ -759,9 +855,21 @@ static size_t heap_check(void)
  */
 static mutex_t heap_lock = MUTEX_INIT;
 
-void *malloc(size_t n)
+/* Set by malloc_release_soon (a signal handler may call it: one atomic
+ * store, no lock); the next call below does the release. */
+static volatile uint32_t release_asked;
+
+static inline void heap_enter(void)
 {
     mutex_lock(&heap_lock);
+    if (__builtin_expect(release_asked != 0, 0) &&
+        __atomic_exchange_n(&release_asked, 0, __ATOMIC_ACQ_REL) != 0)
+        heap_release();
+}
+
+void *malloc(size_t n)
+{
+    heap_enter();
     void *p = heap_malloc(n);
     mutex_unlock(&heap_lock);
     return p;
@@ -771,17 +879,31 @@ void free(void *pointer)
 {
     if (pointer == NULL)
         return;
-    mutex_lock(&heap_lock);
+    heap_enter();
     heap_free(pointer);
     mutex_unlock(&heap_lock);
 }
 
 void *realloc(void *pointer, size_t n)
 {
-    mutex_lock(&heap_lock);
+    heap_enter();
     void *p = heap_realloc(pointer, n);
     mutex_unlock(&heap_lock);
     return p;
+}
+
+size_t malloc_release(void)
+{
+    mutex_lock(&heap_lock);
+    __atomic_store_n(&release_asked, 0, __ATOMIC_RELAXED);
+    size_t bytes = heap_release();
+    mutex_unlock(&heap_lock);
+    return bytes;
+}
+
+void malloc_release_soon(void)
+{
+    __atomic_store_n(&release_asked, 1, __ATOMIC_RELEASE);
 }
 
 void malloc_get_stats(struct malloc_stats *out)

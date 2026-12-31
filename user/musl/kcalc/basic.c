@@ -565,6 +565,7 @@ struct paint_ref {
 };
 static struct paint_ref key_refs[GRID_ROWS * GRID_COLUMNS];
 static struct paint_ref history_refs[SCI_HISTORY_MAX];
+static char history_names[SCI_HISTORY_MAX][256];  /* the meaning tree shows 200 bytes */
 
 /* The √x and ⌫ keys: a function key's face by state, and the sign. */
 static void paint_sign_key(void *user, struct gfx_surface *s, struct gfx_rect r,
@@ -716,6 +717,7 @@ static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width, int
                     for (int i = 0; i < sc->history_count; i++) {
                         const struct sci_history_entry *e = &sc->history[i];
                         const char *refusal = sci_history_basic_refusal(e, NULL);
+                        sci_history_entry_name(e, history_names[i], sizeof history_names[i]);
                         history_refs[i] = (struct paint_ref){ a, i };
                         struct kui_painter painter = {
                             .paint_state = paint_entry, .user = &history_refs[i],
@@ -726,8 +728,8 @@ static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width, int
                         kui_custom(ui, KUI_KEY_N("entry", (uint64_t)i), .width = KUI_GROW,
                                    .height = KUI_FIXED(item_h - 4), .painter = &painter,
                                    .msg = MSG_BASIC_HISTORY + i,
-                                   .flags = refusal != NULL ? KUI_DISABLED : 0,
-                                   .tooltip = refusal, .name = e->result);
+                                   .flags = refusal != NULL ? KUI_DISABLED : KUI_FOCUSABLE,
+                                   .tooltip = refusal, .name = history_names[i]);
                     }
                 }
             }
@@ -735,9 +737,12 @@ static void history_panel(kui_ui *ui, const struct kc_app *a, int32_t width, int
             kui_row(ui, KUI_KEY("bottom"), .width = KUI_GROW, .height = KUI_FIXED(52),
                     .pad = { .top = 4, .right = 4 }, .align_x = KUI_END) {
                 static const struct kui_painter bin = { .paint_state = paint_bin };
+                /* keyboard-reachable, and disabled while there is nothing to
+                 * clear, as the Scientific panel's (audit 14) */
                 kui_custom(ui, KUI_KEY("clear"), .width = KUI_FIXED(36), .height = KUI_FIXED(36),
                            .painter = &bin, .name = "Clear history",
                            .msg = sc->history_count > 0 ? MSG_CLEAR_HISTORY : 0,
+                           .flags = sc->history_count > 0 ? KUI_FOCUSABLE : KUI_DISABLED,
                            .tooltip = "Clear the history (Ctrl+Shift+D)");
             }
         }
@@ -778,9 +783,16 @@ void basic_view(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
                                                (uint64_t)a->basic.line_from_sci << 16,
                                                c->expression), c->display) ^ (uint64_t)look,
                 };
+                /* the meaning tree's name: the expression line and the
+                 * number, and the memory badge (audit 14: only the number
+                 * was there, not the pending "12 +") */
+                static char display_name[CALC_EXPRESSION_MAX + 128];
+                snprintf(display_name, sizeof display_name, "%s%s%s%s", c->expression,
+                         c->expression[0] != '\0' ? " " : "", c->display,
+                         c->has_memory ? ". Memory holds a value" : "");
                 kui_custom(ui, KUI_KEY("display"), .width = KUI_GROW,
                            .height = KUI_FIXED(EXPRESSION_HEIGHT + 10 + display_h),
-                           .painter = &display, .name = c->display);
+                           .painter = &display, .name = display_name);
             }
             kui_row(ui, KUI_KEY("memory"), .width = KUI_GROW, .height = KUI_FIXED(memory_h + 8),
                     .pad = { .left = MARGIN, .top = 8, .right = MARGIN }) {

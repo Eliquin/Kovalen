@@ -106,6 +106,14 @@ bool     audio_test_restore_hardware(void);
  * after it ends, which a test measuring the whole system's memory (K510)
  * or counting the streams and programs (K1020) must not see half done. */
 void     audio_test_settle(uint32_t timeout_ms);
+/* K1193: the headphone jack's answer takes `ms` longer (a slow codec; 0:
+ * as it is), and how many answers the jack thread applied so far. */
+void     audio_test_slow_jack_sense(uint32_t ms);
+bool     audio_test_slow_jack_sense_disarm(void);       /* ktest_knobs.c */
+uint64_t audio_test_jack_checks(void);
+uint64_t audio_test_passes(void);                       /* the mixer's passes */
+struct audio_device;
+struct audio_device *audio_test_hardware(void);           /* the sound card, or NULL */
 
 /* For benchmarks (netaudio_bench.c): record how late each timed pass of
  * the mixer thread woke past its 5 ms deadline (ns), while the device

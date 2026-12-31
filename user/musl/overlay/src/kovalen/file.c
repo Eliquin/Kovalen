@@ -748,12 +748,89 @@ hidden long __kv_getcwd(char *buffer, long size)
 	return n + 1;                   /* Linux: the length with its '\0' */
 }
 
+/*
+ * AT_SYMLINK_NOFOLLOW for chmod and chown (audit 14): the name itself,
+ * never what a link there names - an archive extractor running as root
+ * that restores modes with fchmodat(..., AT_SYMLINK_NOFOLLOW) must not
+ * change the file a planted link points at. Kovalen's SYS_CHMOD and
+ * SYS_CHOWN follow the last part; the confined calls on its folder
+ * (SYS_FILE_BENEATH CHMOD and CHOWN, abi/file.h) never do, and decide
+ * under the file system's lock, so no link can be put there in between.
+ * A link itself: EOPNOTSUPP, Linux's answer for a link's mode (a link's
+ * mode is always 0777, its owner whoever made it). Unknown flags: EINVAL.
+ *
+ * nofollow_call: `abs`'s folder opened as the base, op on the last part;
+ * 1 if abs is "/" (no last part, and never a link).
+ */
+static long nofollow_call(unsigned op, const char *abs, unsigned long a, unsigned long b,
+                          long *result)
+{
+	size_t n = kv_strlen(abs), cut = n;
+	while (cut > 0 && abs[cut - 1] != '/')
+		cut--;
+	if (cut == 0 || cut == n)
+		return 1;                   /* "/" (resolved paths are absolute) */
+	char dir[FILE_PATH_MAX];
+	size_t dn = cut > 1 ? cut - 1 : 1;  /* "/a" -> "/", "/a/b" -> "/a" */
+	__builtin_memcpy(dir, abs, dn);
+	dir[dn] = 0;
+	long base = KV2(SYS_FILE_OPEN, dir, FILE_READ | FILE_DIRECTORY);
+	if (base < 0) {
+		*result = __kv_err(base);
+		return 0;
+	}
+	long r = KV5(SYS_FILE_BENEATH, op, base, abs + cut, a, b);
+	KV1(SYS_HANDLE_CLOSE, base);
+	*result = r == -KE_LOOP ? -KE_OPNOTSUPP : __kv_err(r);
+	return 0;
+}
+
 hidden long __kv_fchmodat(long dirfd, const char *path, long mode, long flags)
 {
-	(void)flags;
+	if (flags & ~(long)L_AT_SYMLINK_NOFOLLOW)
+		return -KE_INVAL;
 	char abs[FILE_PATH_MAX];
 	long r = __kv_resolve(dirfd, path, abs);
-	return r < 0 ? r : __kv_err(KV2(SYS_CHMOD, abs, (unsigned)mode & 07777));
+	if (r < 0)
+		return r;
+	unsigned m = (unsigned)mode & 07777;
+	if ((flags & L_AT_SYMLINK_NOFOLLOW) && nofollow_call(FILE_BENEATH_CHMOD, abs, m, 0, &r) == 0)
+		return r;
+	return __kv_err(KV2(SYS_CHMOD, abs, m));
+}
+
+/*
+ * fchmod and fchown (fresh review of audit 14, F1): the open file itself.
+ * Kovalen's handles have no chmod of their own, and by the name they were
+ * opened at, a program running as root that does mkstemp, write, fchown,
+ * rename in a folder others write could have its fchown applied to a hard
+ * link to another file put at that name meanwhile. FILE_BENEATH_RIGHTS on
+ * the name's folder acts only if the name is still the file the handle is
+ * open on (else ESTALE: the file was renamed or replaced since it was
+ * opened, where Linux would still change it).
+ */
+static long handle_rights(unsigned long long e, unsigned mode, unsigned uid, unsigned gid)
+{
+	const char *p = __kv_handle_path(KV_FD_HANDLE(e));
+	if (!p[0] || (KV_FD_KIND(e) != KV_FD_FILE && KV_FD_KIND(e) != KV_FD_DIR))
+		return -KE_BADF;
+	struct file_rights rights = { mode, uid, gid, 0 };
+	long r;
+	if (nofollow_call(FILE_BENEATH_RIGHTS, p, (unsigned long)&rights,
+	                  (unsigned long)KV_FD_HANDLE(e), &r) == 0)
+		return r;
+	/* "/" itself: no name to swap. */
+	if (uid != FILE_RIGHTS_KEEP || gid != FILE_RIGHTS_KEEP) {
+		struct file_info info;
+		r = KV2(SYS_FILE_STAT, p, &info);
+		if (r < 0)
+			return __kv_err(r);
+		r = KV3(SYS_CHOWN, p, uid != FILE_RIGHTS_KEEP ? uid : info.uid,
+		        gid != FILE_RIGHTS_KEEP ? gid : info.gid);
+		if (r < 0 || mode == FILE_RIGHTS_KEEP)
+			return __kv_err(r);
+	}
+	return __kv_err(KV2(SYS_CHMOD, p, mode));
 }
 
 hidden long __kv_fchmod(long fd, long mode)
@@ -761,38 +838,49 @@ hidden long __kv_fchmod(long fd, long mode)
 	unsigned long long e = __kv_fd_get(fd);
 	if (e == 0)
 		return -KE_BADF;
-	const char *p = __kv_handle_path(KV_FD_HANDLE(e));
-	if (!p[0] || (KV_FD_KIND(e) != KV_FD_FILE && KV_FD_KIND(e) != KV_FD_DIR))
-		return -KE_BADF;
-	return __kv_err(KV2(SYS_CHMOD, p, (unsigned)mode & 07777));
+	return handle_rights(e, (unsigned)mode & 07777, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP);
 }
 
 hidden long __kv_fchownat(long dirfd, const char *path, long uid, long gid, long flags)
 {
+	if (flags & ~(long)(L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
+		return -KE_INVAL;
 	char abs[FILE_PATH_MAX];
 	long r;
+	int nofollow = (flags & L_AT_SYMLINK_NOFOLLOW) != 0;
 	if ((flags & L_AT_EMPTY_PATH) && path[0] == 0) {
+		/* The open file itself (it is never a link): fchown. -1 keeps
+		 * a part (FILE_RIGHTS_KEEP is the same number); both -1 change
+		 * nothing, as on Linux. */
 		unsigned long long e = __kv_fd_get(dirfd);
 		if (e == 0)
 			return -KE_BADF;
-		kv_strcpy(abs, __kv_handle_path(KV_FD_HANDLE(e)), sizeof abs);
-		r = abs[0] ? 0 : -KE_BADF;
+		if ((unsigned)uid == 0xffffffffu && (unsigned)gid == 0xffffffffu)
+			return __kv_handle_path(KV_FD_HANDLE(e))[0] ? 0 : -KE_BADF;
+		return handle_rights(e, FILE_RIGHTS_KEEP, (unsigned)uid, (unsigned)gid);
 	} else {
 		r = __kv_resolve(dirfd, path, abs);
 	}
 	if (r < 0)
 		return r;
-	/* -1 keeps that part: Kovalen's chown takes both, so read them. */
+	/* -1 keeps that part: Kovalen's chown takes both, so read them (of
+	 * the name itself with AT_SYMLINK_NOFOLLOW: a link is refused by the
+	 * chown below anyway). */
 	if (uid == -1 || gid == -1 || (unsigned)uid == 0xffffffffu || (unsigned)gid == 0xffffffffu) {
 		struct file_info info;
-		r = KV2(SYS_FILE_STAT, abs, &info);
+		r = nofollow ? KV3(SYS_LINK, LINK_LSTAT, abs, &info) : KV2(SYS_FILE_STAT, abs, &info);
 		if (r < 0)
 			return __kv_err(r);
+		if (nofollow && info.type == FILE_TYPE_LINK)
+			return -KE_OPNOTSUPP;
 		if ((unsigned)uid == 0xffffffffu)
 			uid = info.uid;
 		if ((unsigned)gid == 0xffffffffu)
 			gid = info.gid;
 	}
+	if (nofollow &&
+	    nofollow_call(FILE_BENEATH_CHOWN, abs, (unsigned)uid, (unsigned)gid, &r) == 0)
+		return r;
 	return __kv_err(KV3(SYS_CHOWN, abs, (unsigned)uid, (unsigned)gid));
 }
 

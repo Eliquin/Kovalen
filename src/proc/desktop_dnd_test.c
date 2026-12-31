@@ -29,6 +29,9 @@
  *                          attached, a port, too short for what is
  *                          announced, over the limits, a bad list in it):
  *                          refused, and the desktop carries on.
+ *     wmtest islands       a program's live islands (K1310 step 2): set,
+ *                          changed in place, its button pressed and sent
+ *                          back, gone with the program.
  * The kernel's half of a big drag, MEMORY_SHM_SIZE, is in syscalltest.
  * Files' own rules for drops (drop_choose, drop_problem) are in `files
  * --selftest` (files_test.c).
@@ -215,7 +218,8 @@ KTEST(desktop_copies_run_four_at_once_and_the_rest_wait)
  * K193: a program's window that closes and opens again (Search out of
  * the tray) comes back where it was - `desktop --selftest windows`: by
  * title, at the size asked, fitted into a smaller screen, maximized ones
- * maximized, the oldest of a program's kept places replaced.
+ * maximized, the oldest of a program's kept places replaced. And (audit
+ * 15, r4 X10) a bare window never counts as hiding the one under it.
  */
 KTEST(desktop_brings_a_window_back_where_it_closed)
 {
@@ -223,6 +227,37 @@ KTEST(desktop_brings_a_window_back_where_it_closed)
     struct process *p = NULL;
     KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
     KCHECK_EQ(finish(p, 60000), 0);
+}
+
+/*
+ * Audit 15, r2 F4: the wallpaper is decoded by a worker thread -
+ * `desktop --selftest wallpaper`: asking for it returns at once while the
+ * worker is held (a slow file), the gradient shows until the picture is
+ * ready, a second request cancels the first and wins, a missing or
+ * damaged file leaves the gradient, stopping joins a held worker.
+ */
+KTEST(desktop_decodes_the_wallpaper_off_its_main_thread)
+{
+    const char *argv[] = { "desktop", "--selftest", "wallpaper" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+}
+
+/*
+ * Audit 15, r4 X5: the desktop's choices are saved after a burst, with a
+ * short lock wait - `desktop --selftest saving`: 30 key repeats are one
+ * save, a steady stream is still saved, a lock held by someone else costs
+ * the main loop a short wait (not 3 s) and the change is kept and saved
+ * once the lock is free.
+ */
+KTEST(desktop_saves_its_choices_after_a_burst_without_waiting_on_a_lock)
+{
+    const char *argv[] = { "desktop", "--selftest", "saving" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+    KCHECK(!folder_has_prefix("/tmp", "desktop-saving-"));
 }
 
 /* ------------------------------------------------- the pointer and keys -- */
@@ -498,6 +533,284 @@ static bool text_appears(const char *path, const char *part, uint64_t ms)
             return found;
         thread_sleep_ms(100);
     }
+}
+
+/* ------------------------------------------------------- live islands -- */
+
+#define ISLAND_READY   "/tmp/wmtest-island.ready"
+#define ISLAND_UPDATE  "/tmp/wmtest-island.update"
+#define ISLAND_UPDATED "/tmp/wmtest-island.updated"
+#define ISLAND_PRESSED "/tmp/wmtest-island.pressed"
+#define ISLAND_SECOND  "/tmp/wmtest-island.second"
+#define ISLAND_WIDTH   320              /* notify.c ISLAND_W_MIN: short texts */
+
+static void islands_forget(void)
+{
+    vfs_unlink(ISLAND_READY);
+    vfs_unlink(ISLAND_UPDATE);
+    vfs_unlink(ISLAND_UPDATED);
+    vfs_unlink(ISLAND_PRESSED);
+    vfs_unlink(ISLAND_SECOND);
+}
+
+/* The screen's middle column, into `col` (h pixels). */
+static void middle_column(uint32_t *col)
+{
+    uint64_t x = screen_width() / 2;
+    for (uint64_t y = 0; y < screen_height(); y++) {
+        uint32_t *row = screen_framebuffer_row(y);
+        col[y] = row != NULL ? row[x] & 0xFFFFFFu : 0;
+    }
+}
+
+static bool near_color(uint32_t a, uint32_t b)
+{
+    for (int shift = 0; shift < 24; shift += 8) {
+        int d = (int)((a >> shift) & 0xFF) - (int)((b >> shift) & 0xFF);
+        if (d > 6 || d < -6)
+            return false;
+    }
+    return true;
+}
+
+/* The longest stretch of rows where the middle column differs from
+ * `base` (gaps of up to 6 rows inside it allowed), once the screen has
+ * stood still for 200 ms (an island's slide done): its first row and
+ * length (0: nothing there). An island is 60 rows, its shadow a few
+ * more. */
+static int32_t island_band(const uint32_t *base, uint32_t *now, uint32_t *again, int32_t *top)
+{
+    int32_t h = (int32_t)screen_height();
+    for (int tries = 0; tries < 20; tries++) {
+        middle_column(now);
+        thread_sleep_ms(200);
+        middle_column(again);
+        if (memcmp(now, again, (size_t)h * sizeof *now) == 0)
+            break;
+    }
+    /* Runs of changed rows with gaps of at most 6 rows joined: inside an
+     * island some rows can match what was behind them (a dark wallpaper
+     * behind a dark island); a top panel's clock is further away. */
+    int32_t best = 0, start = -1, last = -1;
+    *top = -1;
+    for (int32_t y = 0; y < h; y++) {
+        if (near_color(again[y], base[y]))
+            continue;
+        if (start < 0 || y - last > 7)
+            start = y;
+        last = y;
+        if (last - start + 1 > best) {
+            best = last - start + 1;
+            *top = start;
+        }
+    }
+    return best;
+}
+
+/* Rows below the top panel (28 rows, its clock in the middle column:
+ * the only thing there that may change on its own) where the settled
+ * column (`again`, after island_band) is not `base`: 0 when an island
+ * went whole - its shadow and its lowest rows too (a bleed left behind
+ * shows here; review 3, L7). The rest of the middle column is the
+ * wallpaper, drawn the same each time, and the pointer is at x = 10. */
+#define PANEL_ROWS 30
+static int32_t rows_left(const uint32_t *base, const uint32_t *again)
+{
+    int32_t h = (int32_t)screen_height(), n = 0;
+    for (int32_t y = PANEL_ROWS; y < h; y++)
+        n += !near_color(again[y], base[y]);
+    return n;
+}
+
+/*
+ * K1310 step 2, LIVE ISLANDS (wm/protocol.h; desktop/notify.c "LIVE
+ * ISLANDS"): `wmtest islands` checks the library's refusals, then keeps
+ * a reminder island with a "Go" button. Its island appears in the middle
+ * (top or bottom, as the taskbar is), is changed in place - the same
+ * rows, no slide - and this test's press on Go comes back to the program
+ * as BUTTON 0 and then ENDED (a button ends a reminder; the program
+ * checks the order). Then it keeps a busy progress island and is killed:
+ * a program's islands go with it, so the screen's middle is as before.
+ * Where Go is: the island is ISLAND_WIDTH wide for these short texts
+ * (notify.c island_width), centred; its X is ISLAND_PAD + 28 from the
+ * right edge, the pill (64, its least) 8 to the left of that
+ * (button_rects): the pill's middle 84 pixels in from the right.
+ */
+KTEST(desktop_keeps_a_programs_live_island_and_sends_its_button_back)
+{
+    int32_t w = (int32_t)screen_width(), h = (int32_t)screen_height();
+    if (w < 800 || h < 600)
+        return;
+    islands_forget();
+    uint32_t *base = kmalloc((size_t)h * 3 * sizeof(uint32_t));
+    KCHECK(base != NULL);
+    uint32_t *now = base + h, *again = base + 2 * h;
+    struct process *desktop = start_desktop();
+    pointer_at(10, h / 2);                      /* away from where islands go */
+    thread_sleep_ms(1500);
+    middle_column(base);
+
+    struct process *program = start("wmtest", "islands");
+    bool ready = desktop != NULL && program != NULL && wait_file(ISLAND_READY, 20000);
+    int32_t top = -1, top2 = -1;
+    int32_t band = ready ? island_band(base, now, again, &top) : 0;
+    kprintf("    the island: rows %d..%d\n", top, top + band - 1);
+
+    /* changed in place: the same rows (and no slide in between) */
+    struct vfs_file *f;
+    if (vfs_open(ISLAND_UPDATE, FILE_WRITE | FILE_CREATE, &f) == 0)
+        vfs_close(f);
+    bool updated = ready && wait_file(ISLAND_UPDATED, 20000);
+    thread_sleep_ms(400);                       /* past the redraw limit */
+    int32_t band2 = updated ? island_band(base, now, again, &top2) : 0;
+    bool in_place = band2 == band && top2 == top;
+    kprintf("    updated: rows %d..%d\n", top2, top2 + band2 - 1);
+
+    /* the person presses Go */
+    if (band >= 40) {
+        int32_t right = (w - ISLAND_WIDTH) / 2 + ISLAND_WIDTH;
+        int32_t px = right - 84, py = top + band / 2 - 2;
+        glide(10, h / 2, px, py);
+        thread_sleep_ms(150);
+        buttons(px, py, BUTTON_LEFT);
+        thread_sleep_ms(100);
+        buttons(px, py, 0);
+        thread_sleep_ms(100);
+        glide(px, py, 10, h / 2);
+    }
+    bool pressed = updated && wait_file(ISLAND_PRESSED, 20000) &&
+                   text_appears(ISLAND_PRESSED, "ok", 1000);
+
+    /* the busy progress island, then the program killed: it goes too */
+    bool second = pressed && wait_file(ISLAND_SECOND, 40000) &&  /* (its 10 s rate window) */
+                  text_appears(ISLAND_SECOND, "second", 1000);   /* not "failed" */
+    int32_t band3 = second ? island_band(base, now, again, &top2) : 0;
+    if (program != NULL)
+        process_kill(program);
+    int code = finish(program, 10000);
+    thread_sleep_ms(1500);                      /* its island slides away */
+    /* (the panel's clock, in the middle of a top panel, may have changed:
+     * a run of its height, far below an island's 60 rows) */
+    int32_t left = island_band(base, now, again, &top2);
+    int32_t stale = rows_left(base, again);
+    kprintf("    after the program died: the longest run of changed rows is %d, rows changed "
+            "below the panel %d\n", left, stale);
+
+    stop_desktop(desktop);
+    kfree(base);
+    islands_forget();
+    KCHECK(desktop != NULL);
+    KCHECK(ready);
+    KCHECK(band >= 40 && band <= 100);
+    KCHECK(updated);
+    KCHECK(in_place);
+    KCHECK(pressed);
+    KCHECK(second);
+    KCHECK(band3 >= 40);
+    KCHECK(code != 0);                          /* killed, not ended by itself */
+    KCHECK(left < 40);
+    KCHECK(stale == 0);                         /* not a row of it left behind */
+    KCHECK(!screen_console_detached());
+}
+
+
+/* ------------------------------------------------------ the media island -- */
+
+#define MEDIA_READY "/tmp/wmtest-media.ready"
+#define MEDIA_NEXT  "/tmp/wmtest-media.next"
+#define MEDIA_KEY   "/tmp/wmtest-media.key"
+
+static void media_forget(void)
+{
+    vfs_unlink(MEDIA_READY);
+    vfs_unlink(MEDIA_NEXT);
+    vfs_unlink(MEDIA_KEY);
+}
+
+/*
+ * K1310 step 3, MEDIA SESSIONS (wm/protocol.h; desktop/media.c): `wmtest
+ * media` plays a track. Its media island appears in the middle (top or
+ * bottom, as the taskbar is) - compact, about 52 rows. The pointer resting
+ * on it opens it (148 rows); this test's press on its Next comes back to
+ * the program as NEXT from the island, and the program moves to the next
+ * track. The play/pause key then comes back to it as PLAY_PAUSE from the
+ * key. Then the program is killed: its session goes with it, so the
+ * screen's middle is as before.
+ * Where Next is: the opened island is 440 wide, centred; its controls'
+ * column runs from 150 to 424 in, centred at 287; Next is 64 right of
+ * that (351 in), 120 rows down from its top (media.c control_rect).
+ */
+KTEST(desktop_shows_a_programs_media_island_and_sends_its_controls_back)
+{
+    int32_t w = (int32_t)screen_width(), h = (int32_t)screen_height();
+    if (w < 800 || h < 600)
+        return;
+    media_forget();
+    uint32_t *base = kmalloc((size_t)h * 3 * sizeof(uint32_t));
+    KCHECK(base != NULL);
+    uint32_t *now = base + h, *again = base + 2 * h;
+    struct process *desktop = start_desktop();
+    pointer_at(10, h / 2);                      /* away from where islands go */
+    thread_sleep_ms(1500);
+    middle_column(base);
+
+    struct process *program = start("wmtest", "media");
+    bool ready = desktop != NULL && program != NULL && wait_file(MEDIA_READY, 20000);
+    int32_t top = -1, top2 = -1;
+    int32_t band = ready ? island_band(base, now, again, &top) : 0;
+    kprintf("    the media island: rows %d..%d\n", top, top + band - 1);
+
+    /* the pointer resting on it opens it */
+    int32_t band2 = 0;
+    if (band >= 40) {
+        int32_t cy = top + band / 2;
+        glide(10, h / 2, w / 2, cy);
+        thread_sleep_ms(1200);                  /* its rest, its grow */
+        band2 = island_band(base, now, again, &top2);
+        kprintf("    opened: rows %d..%d\n", top2, top2 + band2 - 1);
+        if (band2 >= 140) {
+            int32_t px = (w - 440) / 2 + 351, py = top2 + 120;
+            glide(w / 2, cy, px, py);
+            thread_sleep_ms(150);
+            buttons(px, py, BUTTON_LEFT);
+            thread_sleep_ms(100);
+            buttons(px, py, 0);
+            thread_sleep_ms(100);
+            glide(px, py, 10, h / 2);
+        }
+    }
+    bool next = ready && wait_file(MEDIA_NEXT, 20000) && text_appears(MEDIA_NEXT, "ok", 1000);
+
+    /* the person's play/pause key: to the session */
+    if (next)
+        key(KEY_MEDIA_PLAY_PAUSE);
+    bool keyed = next && wait_file(MEDIA_KEY, 20000) && text_appears(MEDIA_KEY, "ok", 1000);
+    thread_sleep_ms(800);                       /* back to compact, paused */
+    int32_t band3 = keyed ? island_band(base, now, again, &top2) : 0;
+
+    if (program != NULL)
+        process_kill(program);
+    int code = finish(program, 10000);
+    thread_sleep_ms(1500);
+    int32_t left = island_band(base, now, again, &top2);
+    int32_t stale = rows_left(base, again);
+    kprintf("    after the program died: the longest run of changed rows is %d, rows changed "
+            "below the panel %d\n", left, stale);
+
+    stop_desktop(desktop);
+    kfree(base);
+    media_forget();
+    KCHECK(desktop != NULL);
+    KCHECK(ready);
+    KCHECK(band >= 40 && band <= 80);
+    KCHECK(band2 >= 140 && band2 <= 180);
+    KCHECK(next);
+    KCHECK(keyed);
+    KCHECK(band3 >= 40);                        /* paused: still shown */
+    KCHECK(code != 0);                          /* killed, not ended by itself */
+    KCHECK(left < 40);
+    KCHECK(stale == 0);                         /* not a row of it left behind */
+    KCHECK(!screen_console_detached());
 }
 
 static void put_text(const char *path, const char *text)

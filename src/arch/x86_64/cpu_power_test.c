@@ -447,7 +447,7 @@ KTEST(cpupm_idle_counts_are_a_kept_copy_for_others_and_live_for_root)
     thread_sleep_ms(200);       /* the processors idle meanwhile */
     KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, false, b), 0);
     KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, true, r), 0);
-    KCHECK_EQ(b->h.version, 3);
+    KCHECK_EQ(b->h.version, 4);             /* K1101: the shutdown record */
     KCHECK(b->cpu.flags & HWINFO_CPUPM_IDLE_KEPT);
     KCHECK(!(r->cpu.flags & HWINFO_CPUPM_IDLE_KEPT));
     KCHECK(b->cpu.cstate_count >= 1);
@@ -499,7 +499,7 @@ KTEST(cpupm_profile_system_call_takes_only_profiles)
     KCHECK(p != NULL);
     KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, true, p), 0);
     uint32_t before = p->cpu.profile_chosen, saver_before = p->cpu.saver_on_battery;
-    KCHECK_EQ(p->h.version, 3);              /* K508: the idle counts' moment */
+    KCHECK_EQ(p->h.version, 4);              /* K508 v3, K1101 v4: the shutdown */
     KCHECK_EQ(sys_power_policy(POWER_POLICY_CPU_PROFILE, HWINFO_PROFILE_PERFORMANCE, 0, 0, 0), 0);
     KCHECK_EQ(sys_power_policy(POWER_POLICY_SAVER_ON_BATTERY, 0, 0, 0, 0), 0);
     KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, true, p), 0);
@@ -523,7 +523,9 @@ KTEST(cpupm_profile_system_call_takes_only_profiles)
     /* The old, shorter answer is version 1 (programs from before step C). */
     KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V1_SIZE), 1);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V2_SIZE), 2);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, sizeof *p), 3);
+    /* A version-3 program (K508's idle moment, no shutdown) still reads 3. */
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V3_SIZE), 3);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, sizeof *p), 4);
     kfree(p);
 }
 

@@ -57,7 +57,7 @@ void boot_warning_once(void)
         return;
     char title[WM_NOTIFY_TITLE_MAX], body[WM_NOTIFY_BODY_MAX];
     if (boot_warning(&sy, title, sizeof title, body, sizeof body))
-        notify(title, body, "info");
+        notify_open(title, body, "info", NOTIFY_OPEN_COMMAND, "settings about");
     /* Root logged in with the encrypted homes' recovery key (it became
      * root's password): at every login until root chooses another. */
     struct login_info login;
@@ -65,8 +65,8 @@ void boot_warning_once(void)
     bool have_login = login_info(&login) == 0;
     if (have_login && (login.flags & LOGIN_FLAG_RECOVERY_KEY) && identity(&me) == 0 &&
         me.uid == 0)
-        notify("Change root's password", "It is still the recovery key. Settings > Users > "
-               "Change Password, or passwd.", "info");
+        notify_open("Change root's password", "It is still the recovery key. Settings > Users > "
+                    "Change Password, or passwd.", "info", NOTIFY_OPEN_COMMAND, "settings accounts");
     /* The kernel could not show this person's Settings as /config: it is
      * read-only this session (session/homes.c, show_config_locked). */
     if (have_login && (login.flags & LOGIN_FLAG_NO_SETTINGS))

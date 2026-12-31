@@ -37,6 +37,8 @@
 #include "security/apps.h"
 #include "proc/signal.h"
 #include "shell/presses.h"
+#include "sched/poll.h"
+#include "sched/wait.h"
 
 #define MAX_JOBS SHELL_MAX_JOBS
 
@@ -145,7 +147,9 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
                                          * once left it unset) */
     /* It gets the console's keyboard. */
     process_set_foreground(process_pid(p));
-    /* Check for Ctrl+C 20 times a second. Each
+    /* Wait for its end or a Ctrl+C, whichever comes (K1081: event-driven,
+     * no longer a look 20 times a second; still_ok, when given, is still
+     * asked every 50 ms). Each
      * Ctrl+C sends SIGINT to the program that had the keyboard when it
      * was pressed and everything that program started (K3): one with no
      * handler ends, as it always did; one that handles it decides for
@@ -165,7 +169,19 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
      * nothing. */
     struct press_count presses;
     press_count_start(&presses);
-    while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
+    uint64_t seen = poll_generation();
+    while (process_wait(p, &code, false, timer_ticks()) == -ETIMEDOUT) {
+        /* Sleep until it ends (poll_notify(p)) or the console's state
+         * changes - a press, the keyboard handed on, the key mode
+         * (tty_state_key) - or anything since `seen`: no wake-up is lost
+         * (sched/poll.h), the look below is made after every one. */
+        uint64_t mask = poll_mask(p) | poll_mask(tty_state_key());
+        if (poll_wait(seen, mask, still_ok != NULL ? timer_deadline_ms(50) : WAIT_FOREVER) ==
+            -EINTR)
+            process_wait(p, &code, false, timer_deadline_ms(50));   /* (no spin) */
+        seen = poll_generation();
+        if (process_wait(p, &code, false, timer_ticks()) == 0)
+            break;
         if (!killed && still_ok != NULL && !still_ok(argument)) {
             process_kill(p);
             killed = true;

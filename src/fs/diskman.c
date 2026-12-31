@@ -772,7 +772,7 @@ int diskman_start_on(const struct disk_request *req, const struct cred *who, uin
     mutex_lock(&job_lock);
     if (stopping || power_shutting_down()) {
         mutex_unlock(&job_lock);
-        return refuse(reply, reply_size, -EBUSY,
+        return refuse(reply, reply_size, -ESHUTTINGDOWN,
                       "The computer is shutting down: no disk changes now.");
     }
     if (current != NULL) {
@@ -934,6 +934,21 @@ static bool fat_cancelled(void *context)
     bool cancel = r->job->cancel;
     mutex_unlock(&job_lock);
     return cancel;
+}
+
+/* K1212: a REPAIR asks this at each of its safe points (struct
+ * fat_progress's stop_repair, exfat_fsck_device_ex's stop): true once the
+ * computer is shutting down - diskman_shutdown came, or a shutdown is on
+ * its way - and the repair stops there, what it fixed so far written,
+ * instead of running to its end and being cut off by the WORK phase's
+ * budget (POWER_WORK_MS, 3 s when urgent) or the disks going. */
+static bool repair_should_stop(void *context)
+{
+    (void)context;
+    mutex_lock(&job_lock);
+    bool stop = stopping;
+    mutex_unlock(&job_lock);
+    return stop || power_shutting_down();
 }
 
 static void allow_cancel(struct run *r, bool allow)
@@ -2000,7 +2015,8 @@ static int op_check(struct run *r)
     }
     c->kind = kind;
     c->repair = repair;
-    c->progress = (struct fat_progress){ fat_report, fat_cancelled, r, NULL };
+    c->progress = (struct fat_progress){ fat_report, fat_cancelled, r,
+                                         repair ? repair_should_stop : NULL };
     r->progress_low = 0;
     r->progress_high = 1000;
     /* Only FAT's check reports progress and can stop part way. */
@@ -2009,7 +2025,8 @@ static int op_check(struct run *r)
     if (mounted) {
         err = vfs_with_filesystem(path, check_mounted, c);
     } else if (kind == CHECK_EXFAT) {
-        err = exfat_fsck_device(dev, repair, &c->exfat, NULL, NULL);
+        err = exfat_fsck_device_ex(dev, repair, &c->exfat, NULL, NULL,
+                                   repair ? repair_should_stop : NULL, r);
     } else {
         mutex_lock(&fs->lock);          /* fat_check's rule, private or not */
         err = fat_check_ex(fs, repair, &c->report, &c->progress);
@@ -2022,7 +2039,17 @@ static int op_check(struct run *r)
     uint32_t problems = rep->lost_clusters + rep->bad_chains + rep->cross_links +
                         rep->size_mismatches + rep->fat_copies_differ +
                         (rep->free_count_wrong ? 1 : 0);
-    if (err == -ECANCELED) {
+    if (err == -ECANCELED && repair) {
+        /* Only the shutdown stops a repair (it can't be cancelled). */
+        if (kind == CHECK_EXFAT)
+            say(r, "The repair of %s was stopped by the shutdown at a safe point: %u fix%s "
+                "made so far %s written. It keeps its \"not unmounted cleanly\" mark until a repair "
+                "finishes: repair it again.", name, c->exfat.repaired,
+                c->exfat.repaired == 1 ? "" : "es", c->exfat.repaired == 1 ? "is" : "are");
+        else
+            say(r, "The repair of %s was stopped by the shutdown at a safe point: what it "
+                "fixed so far is written. Repair it again to finish.", name);
+    } else if (err == -ECANCELED) {
         say(r, "The check of %s was stopped. Nothing was changed.", name);
     } else if (err == -EBUSY) {
         say(r, "%s can't be repaired while files are open on it. Close them, or unmount it, "
@@ -2311,7 +2338,7 @@ static int worker_main(void *argument)
             job->pub.result = -ECANCELED;
             job->pub.state = DISK_JOB_CANCELLED;
             strlcpy(job->pub.phase, "Stopped", sizeof job->pub.phase);
-            strlcpy(job->pub.message, hold == -EBUSY ? "The computer is shutting down: nothing "
+            strlcpy(job->pub.message, hold == -ESHUTTINGDOWN ? "The computer is shutting down: nothing "
                     "was done." : "Too much kernel disk work at once: nothing was done.",
                     sizeof job->pub.message);
             current = NULL;
@@ -2377,7 +2404,9 @@ void diskman_shutdown(void)
                   current != NULL ? "; the running one is stopped where it safely can be" : "");
     stopping = true;
     /* A job not started yet, or a check without repair: stopped now. A
-     * job that writes runs to its end - the shutdown waits for its hold. */
+     * repair sees `stopping` at its next safe point and stops there
+     * (repair_should_stop, K1212). Any other job that writes runs to its
+     * end - the shutdown waits for its hold. */
     if (current != NULL &&
         (current->pub.state == DISK_JOB_QUEUED || (current->pub.flags & DISK_JOB_CAN_CANCEL)))
         current->cancel = true;

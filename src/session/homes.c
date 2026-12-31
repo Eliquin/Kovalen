@@ -23,6 +23,7 @@
 #include "proc/accounts.h"
 #include "proc/process.h"
 #include "fs/vfs.h"
+#include "fs/storage.h"
 #include "fs/tree.h"
 #include "sync/mutex.h"
 #include "mm/kheap.h"
@@ -84,7 +85,8 @@ static bool exists(const char *path)
     return vfs_stat(path, &info) == 0;
 }
 
-/* The first FAT32 volume at /disk, /disk1, ... that can be written. */
+/* The first FAT32 volume at /disk, /disk1, ... that can be written and
+ * may hold the system (storage_system_disk_allowed). */
 /*
  * The rescue console makes no new system disk: a stick plugged in to
  * copy files onto must stay as it is (setting one up moves its loose
@@ -118,8 +120,12 @@ static struct filesystem *find_disk(char *path_out)
                 !exists(home))
                 continue;
         }
+        /* Only a volume the system disk rule allows (fs/storage.c, "THE
+         * SYSTEM DISK"): a stick at /diskN that is not on the disk Kovalen
+         * started from never gets the accounts, however early it came. */
         if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0 &&
-            vault_fat_usable(path)) {
+            fs->device != NULL && vault_fat_usable(path) &&
+            storage_system_disk_take(fs->device, NULL)) {
             strlcpy(path_out, path, FILE_PATH_MAX);
             return fs;
         }
@@ -526,6 +532,23 @@ static void choose_locked(void)
                       disk_mount, error_name(err));
             return;
         }
+    }
+    /* The disk the homes are on no longer passes the system disk rule (a
+     * twin of the boot stick turned up: block.c, TWINS OF THE BOOT DISK):
+     * they leave it now, between sessions, and stay in memory. */
+    const char *why = NULL;
+    if (disk != NULL && !owned && disk->device != NULL &&
+        !storage_system_disk_allowed(disk->device, &why)) {
+        klog_fail("Homes: %s is no longer taken for the system disk (%s): /home and the "
+                  "accounts go into memory", disk_mount, why);
+        int err = leave_locked();
+        if (err < 0) {
+            klog_warn("Homes: /home can't leave %s yet (%s)", disk_mount, error_name(err));
+            return;
+        }
+        use_ram();
+        accounts_store_refused(true);
+        return;
     }
     if (disk != NULL)
         return;

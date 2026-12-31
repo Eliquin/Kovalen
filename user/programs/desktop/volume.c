@@ -228,7 +228,8 @@ uint64_t volume_tick(void)
     if (desktop.now < vol.next_poll)
         return vol.next_poll - desktop.now;
     uint64_t every = popup.kind == POPUP_VOLUME ? POLL_OPEN_MS : POLL_MS;
-    vol.next_poll = desktop.now + every;
+    /* Closed: on the desktop's beat; open, its own quicker look. */
+    vol.next_poll = popup.kind == POPUP_VOLUME ? desktop.now + every : desk_beat_after(every);
     if (vol.dragging == NOWHERE && !vol.bar_dragging && !vol.fixed)
         refresh();
     return every;
@@ -617,12 +618,15 @@ static void toggle_mute(int row)
 static void toggle_apps(void)
 {
     vol.open = !apps_open();
-    /* (no settings file: kept until the desktop ends) */
-    if (desktop.settings != NULL &&
-        (settings_set_bool(desktop.settings, "sound", "apps_open", vol.open) != 0 ||
-         settings_save(desktop.settings) != 0))
-        printf("desktop: the apps' list stays %s, but it couldn't be kept\n",
-               vol.open ? "open" : "folded");
+    /* (no settings file: kept until the desktop ends; a save that fails
+     * is logged and tried again by saving.c) */
+    if (desktop.settings != NULL) {
+        if (settings_set_bool(desktop.settings, "sound", "apps_open", vol.open) != 0)
+            printf("desktop: the apps' list stays %s, but it couldn't be kept\n",
+                   vol.open ? "open" : "folded");
+        else
+            desk_save_soon();
+    }
     clamp();
     reshape(true);
 }

@@ -16,7 +16,23 @@
  *   [notifications] do_not_disturb   bool   toasts are not shown; each
  *                                           notification still goes into
  *                                           the bell's list (and its dot)
- *   [notifications] toast_seconds    4..30  how long a toast stays up
+ *   [notifications] toast_seconds    4..30  how long a pop-up (an island,
+ *                                           docs/NOTIFICATIONS.md) stays up
+ *   [notifications] toast_until_closed bool  pop-ups stay until the person
+ *                                           closes them (X); the seconds
+ *                                           are kept for when it is off
+ *   [notifications] popups           bool   pop-ups at all (default on);
+ *                                           off = the bell's list only. The
+ *                                           privacy island (microphone,
+ *                                           camera) shows whatever this says
+ *   [notifications] popup_position   string "taskbar" (default: follow the
+ *                                           panel or taskbar), "top-center",
+ *                                           "top-left", "top-right",
+ *                                           "bottom-center", "bottom-left",
+ *                                           "bottom-right"
+ *   [notifications] popup_distance   0..48  px from the panel/taskbar (or
+ *                                           the screen's edge) to the first
+ *                                           island (default 10)
  *   [lock]          idle_minutes     0..120 lock the screen after this
  *                                           long without a key or a
  *                                           mouse movement; 0 = never
@@ -58,9 +74,10 @@
 #define PREFS_TOAST_SECONDS_MIN     4u
 #define PREFS_TOAST_SECONDS_MAX     30u
 
-/* The choices Settings offers (any value in the range works). */
-static const uint32_t prefs_toast_choices[] = { 4, 6, 10 };
-#define PREFS_TOAST_CHOICE_COUNT 3
+/* The choices Settings offers (any value in the range works); "Until I
+ * close it" is the toast_until_closed switch beside them. */
+static const uint32_t prefs_toast_choices[] = { 4, 6, 10, 30 };
+#define PREFS_TOAST_CHOICE_COUNT 4
 
 /* A configured number of seconds, made valid: out of range -> default. */
 static inline uint32_t prefs_toast_seconds(int64_t configured)
@@ -79,6 +96,65 @@ static inline uint32_t prefs_toast_seconds(int64_t configured)
 static inline bool prefs_toast_shown(bool do_not_disturb)
 {
     return !do_not_disturb;
+}
+
+/*
+ * K1310: notifications pop up as ISLANDS (desktop/notify.c). Does a new
+ * one pop up? Only with pop-ups on and Do Not Disturb off; either way it
+ * goes into the bell's list. (The privacy island is not a notification
+ * and never asks this.)
+ */
+static inline bool prefs_popup_shown(bool popups, bool do_not_disturb)
+{
+    return popups && prefs_toast_shown(do_not_disturb);
+}
+
+/* Where the islands come from. FOLLOW: the panel's or the taskbar's edge
+ * (top centre under a top panel, bottom centre above a bottom one or the
+ * Classic taskbar, from the side of a left or right panel). */
+enum prefs_popup_position {
+    PREFS_POPUP_FOLLOW, PREFS_POPUP_TOP_CENTER, PREFS_POPUP_TOP_LEFT, PREFS_POPUP_TOP_RIGHT,
+    PREFS_POPUP_BOTTOM_CENTER, PREFS_POPUP_BOTTOM_LEFT, PREFS_POPUP_BOTTOM_RIGHT,
+    PREFS_POPUP_POSITIONS
+};
+static const char *const prefs_popup_position_names[PREFS_POPUP_POSITIONS] = {
+    "taskbar", "top-center", "top-left", "top-right", "bottom-center", "bottom-left",
+    "bottom-right",
+};
+
+/* A configured position, made valid: NULL or unknown -> FOLLOW. */
+static inline enum prefs_popup_position prefs_popup_position(const char *configured)
+{
+    if (configured == NULL)
+        return PREFS_POPUP_FOLLOW;
+    for (int i = 0; i < PREFS_POPUP_POSITIONS; i++) {
+        const char *a = prefs_popup_position_names[i], *b = configured;
+        while (*a != '\0' && *a == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
+            return (enum prefs_popup_position)i;
+    }
+    return PREFS_POPUP_FOLLOW;
+}
+
+#define PREFS_POPUP_DISTANCE_DEFAULT 10u
+#define PREFS_POPUP_DISTANCE_MAX     48u
+
+/* A configured distance in px, made valid: out of range -> the default
+ * (never pulled to an edge: 49 is a typing slip, not "as far as can be"). */
+static inline uint32_t prefs_popup_distance(int64_t configured)
+{
+    if (configured < 0 || configured > (int64_t)PREFS_POPUP_DISTANCE_MAX)
+        return PREFS_POPUP_DISTANCE_DEFAULT;
+    return (uint32_t)configured;
+}
+
+/* How long a new island stays, in ms; 0 = until the person closes it. */
+static inline uint64_t prefs_popup_ms(int64_t toast_seconds, bool until_closed)
+{
+    return until_closed ? 0 : (uint64_t)prefs_toast_seconds(toast_seconds) * 1000u;
 }
 
 /* ---------------------------------------------------------------- lock -- */
