@@ -1475,6 +1475,8 @@ static void op_poll(struct wifi_hw *hw)
         iwl_trans_fw_error(d, inta, "while running");
         return;
     }
+    /* Work done in this round, for the storm guard (iwl_irq_rearm). */
+    bool worked = (inta & (CSR_INT_ALIVE | CSR_INT_RF_KILL)) != 0;
     if (inta & CSR_INT_RF_KILL) {
         /* K1194: the station stops the device while it is off (as Linux's
          * iwl_mvm_set_hw_rfkill_state has mac80211 stop it) and asks
@@ -1485,12 +1487,14 @@ static void op_poll(struct wifi_hw *hw)
         d->rfkill = off;
         wifi_hw_radio_switch(&d->hw, off);
     }
-    iwl_rx_poll(d);
+    if (iwl_rx_poll(d) != 0)
+        worked = true;
     /* A firmware that stopped serving a TX queue without crashing would
      * leave op_tx at -EAGAIN for ever: restarted on the next poll. */
-    if (iwl_tx_watchdog(d, timer_uptime_ms()))
+    uint64_t now = timer_uptime_ms();
+    if (iwl_tx_watchdog(d, now))
         return;
-    iwl_irq_rearm(d);
+    iwl_irq_rearm(d, worked, now);
 }
 
 /* --------------------------------------------------------- start / stop -- */

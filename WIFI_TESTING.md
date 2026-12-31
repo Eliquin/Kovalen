@@ -273,3 +273,11 @@ what you did and what you saw.
   polled; with interrupts it should be about 10 plus the card's interrupts (its
   beacons). Worth checking on the Legion: that line, a download (no stalls, no
   "firmware error" lines), and a suspend-free hour connected.
+- Interrupt storms (PLAN.md K1330): a cause the driver did not acknowledge (the
+  high-priority RX bit, fixed) made the AX201 send 165,000 messages a second.
+  A guard now stops using interrupts when 2000 rounds in one second find nothing
+  to do: `wifi log` (and `log`) then says "iwl: interrupt storm: ... CSR_INT ...,
+  CSR_INT_MASK ..., CSR_FH_INT_STATUS ...; the card is polled, interrupts tried
+  again in N s" and Wi-Fi goes on polled, retrying after 10 s, 20 s, ... up to 10
+  minutes. Send that line back: its register values name the cause. With Wi-Fi
+  on, System Monitor's interrupts or `hw interrupts` should show the Wi-Fi vector at a few per second idle.
