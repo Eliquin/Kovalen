@@ -1,0 +1,328 @@
+# Kovalen app interface v1, additions frozen as v1.7 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+agent.h:AGENTS_MAX 32
+agent.h:AGENT_ANSWER 78
+agent.h:AGENT_ANSWER_ALLOW 1
+agent.h:AGENT_ANSWER_DENY 2
+agent.h:AGENT_ANSWER_DENY_SETTING 3
+agent.h:AGENT_APPROVAL_DENIED 3
+agent.h:AGENT_APPROVAL_GRANTED 2
+agent.h:AGENT_APPROVAL_NONE 0
+agent.h:AGENT_APPROVAL_REQUIRED 1
+agent.h:AGENT_ASK 76
+agent.h:AGENT_ASK_QUIET_MS 30000
+agent.h:AGENT_ASK_VERSION 1
+agent.h:AGENT_ASK_WAIT_MS 120000
+agent.h:AGENT_CREATE 64
+agent.h:AGENT_DURATION_MAX 604800
+agent.h:AGENT_FIRST 64
+agent.h:AGENT_GRANT 66
+agent.h:AGENT_GRANTS 73
+agent.h:AGENT_GRANTS_MAX 16
+agent.h:AGENT_GRANT_FOLDER 1
+agent.h:AGENT_GRANT_NET 2
+agent.h:AGENT_GRANT_TEXT_MAX 320
+agent.h:AGENT_GRANT_VERSION 1
+agent.h:AGENT_INFO_VERSION 1
+agent.h:AGENT_LAST 79
+agent.h:AGENT_LIST 72
+agent.h:AGENT_NAME_MAX 32
+agent.h:AGENT_OWNER_SELF 4294967295
+agent.h:AGENT_PAUSE 69
+agent.h:AGENT_QUESTIONS 77
+agent.h:AGENT_QUESTION_DENIED 3
+agent.h:AGENT_QUESTION_EXPIRED 4
+agent.h:AGENT_QUESTION_GRANTED 2
+agent.h:AGENT_QUESTION_VERSION 1
+agent.h:AGENT_QUESTION_WAITING 1
+agent.h:AGENT_QUESTION_WITHDRAWN 5
+agent.h:AGENT_REASON_MAX 200
+agent.h:AGENT_RECORDS 74
+agent.h:AGENT_RECORDS_KEPT 64
+agent.h:AGENT_RECORD_ANSWERED 15
+agent.h:AGENT_RECORD_ASKED 14
+agent.h:AGENT_RECORD_CALL 13
+agent.h:AGENT_RECORD_CLOSED 10
+agent.h:AGENT_RECORD_CREATED 1
+agent.h:AGENT_RECORD_EXPIRED 9
+agent.h:AGENT_RECORD_FILE 11
+agent.h:AGENT_RECORD_GRANTED 7
+agent.h:AGENT_RECORD_NET 12
+agent.h:AGENT_RECORD_PAUSED 3
+agent.h:AGENT_RECORD_REMOVED 6
+agent.h:AGENT_RECORD_RESUMED 4
+agent.h:AGENT_RECORD_REVOKED 8
+agent.h:AGENT_RECORD_STARTED 2
+agent.h:AGENT_RECORD_STOPPED 5
+agent.h:AGENT_RECORD_VERSION 2
+agent.h:AGENT_REMOVE 65
+agent.h:AGENT_RESUME 70
+agent.h:AGENT_REVOKE 67
+agent.h:AGENT_RIGHT_CALL 8
+agent.h:AGENT_RIGHT_CONTROL 16
+agent.h:AGENT_RIGHT_NET 4
+agent.h:AGENT_RIGHT_READ 1
+agent.h:AGENT_RIGHT_WRITE 2
+agent.h:AGENT_RULE_CALL_NOT_IN_LOT 8
+agent.h:AGENT_RULE_CONSOLE 9
+agent.h:AGENT_RULE_FOLDER_OUTSIDE 2
+agent.h:AGENT_RULE_FOLDER_READ_ONLY 3
+agent.h:AGENT_RULE_GRANT_GONE 14
+agent.h:AGENT_RULE_HANDLE_KIND 11
+agent.h:AGENT_RULE_HANDLE_NOT_COVERED 10
+agent.h:AGENT_RULE_NET_BLOCK_RULE 6
+agent.h:AGENT_RULE_NET_INCOMING 7
+agent.h:AGENT_RULE_NET_NOT_COVERED 5
+agent.h:AGENT_RULE_NET_NO_GRANT 4
+agent.h:AGENT_RULE_NONE 0
+agent.h:AGENT_RULE_NOT_AN_AGENTS 12
+agent.h:AGENT_RULE_OTHER_PROGRAM 13
+agent.h:AGENT_RULE_REMOVED 1
+agent.h:AGENT_SELF 75
+agent.h:AGENT_SPAWN 68
+agent.h:AGENT_SPAWN_ARGS_MAX 32
+agent.h:AGENT_STATE_ACTIVE 1
+agent.h:AGENT_STATE_PAUSED 2
+agent.h:AGENT_STATE_STOPPED 3
+agent.h:AGENT_STOP 71
+agent.h:AGENT_STOP_KEY 79
+agent.h:AGENT_STOP_KEY_VERSION 1
+agent.h:alignof(struct agent_ask) 8
+agent.h:alignof(struct agent_grant) 8
+agent.h:alignof(struct agent_info) 8
+agent.h:alignof(struct agent_question) 8
+agent.h:alignof(struct agent_record) 8
+agent.h:alignof(struct agent_spawn) 8
+agent.h:alignof(struct agent_stop_key) 8
+agent.h:offsetof(struct agent_ask, grant) 8
+agent.h:offsetof(struct agent_ask, reason) 344
+agent.h:offsetof(struct agent_ask, reserved) 4
+agent.h:offsetof(struct agent_ask, version) 0
+agent.h:offsetof(struct agent_grant, created_ms) 24
+agent.h:offsetof(struct agent_grant, duration_s) 16
+agent.h:offsetof(struct agent_grant, expires_ms) 32
+agent.h:offsetof(struct agent_grant, granted_by) 20
+agent.h:offsetof(struct agent_grant, id) 4
+agent.h:offsetof(struct agent_grant, kind) 8
+agent.h:offsetof(struct agent_grant, last_used_ms) 48
+agent.h:offsetof(struct agent_grant, path) 80
+agent.h:offsetof(struct agent_grant, peer) 64
+agent.h:offsetof(struct agent_grant, port_first) 58
+agent.h:offsetof(struct agent_grant, port_last) 60
+agent.h:offsetof(struct agent_grant, prefix) 57
+agent.h:offsetof(struct agent_grant, protocol) 56
+agent.h:offsetof(struct agent_grant, reserved) 68
+agent.h:offsetof(struct agent_grant, reserved0) 62
+agent.h:offsetof(struct agent_grant, rights) 12
+agent.h:offsetof(struct agent_grant, uses) 40
+agent.h:offsetof(struct agent_grant, version) 0
+agent.h:offsetof(struct agent_info, created) 56
+agent.h:offsetof(struct agent_info, created_by) 52
+agent.h:offsetof(struct agent_info, created_ms) 64
+agent.h:offsetof(struct agent_info, grants) 76
+agent.h:offsetof(struct agent_info, id) 8
+agent.h:offsetof(struct agent_info, last_seq) 104
+agent.h:offsetof(struct agent_info, name) 16
+agent.h:offsetof(struct agent_info, owner_uid) 12
+agent.h:offsetof(struct agent_info, processes) 72
+agent.h:offsetof(struct agent_info, records) 80
+agent.h:offsetof(struct agent_info, records_lost) 88
+agent.h:offsetof(struct agent_info, refusals) 96
+agent.h:offsetof(struct agent_info, size) 4
+agent.h:offsetof(struct agent_info, state) 48
+agent.h:offsetof(struct agent_info, version) 0
+agent.h:offsetof(struct agent_question, agent) 12
+agent.h:offsetof(struct agent_question, agent_name) 24
+agent.h:offsetof(struct agent_question, answered_by) 80
+agent.h:offsetof(struct agent_question, answered_ms) 72
+agent.h:offsetof(struct agent_question, asked_ms) 56
+agent.h:offsetof(struct agent_question, detail) 632
+agent.h:offsetof(struct agent_question, ends_ms) 64
+agent.h:offsetof(struct agent_question, grant) 96
+agent.h:offsetof(struct agent_question, grant_id) 84
+agent.h:offsetof(struct agent_question, id) 8
+agent.h:offsetof(struct agent_question, owner_uid) 16
+agent.h:offsetof(struct agent_question, pid) 88
+agent.h:offsetof(struct agent_question, reason) 432
+agent.h:offsetof(struct agent_question, size) 4
+agent.h:offsetof(struct agent_question, state) 20
+agent.h:offsetof(struct agent_question, version) 0
+agent.h:offsetof(struct agent_record, agent) 28
+agent.h:offsetof(struct agent_record, approval) 56
+agent.h:offsetof(struct agent_record, detail) 192
+agent.h:offsetof(struct agent_record, grant) 60
+agent.h:offsetof(struct agent_record, kind) 36
+agent.h:offsetof(struct agent_record, pid) 40
+agent.h:offsetof(struct agent_record, result) 52
+agent.h:offsetof(struct agent_record, right) 48
+agent.h:offsetof(struct agent_record, rule) 252
+agent.h:offsetof(struct agent_record, seq) 0
+agent.h:offsetof(struct agent_record, target) 64
+agent.h:offsetof(struct agent_record, time) 8
+agent.h:offsetof(struct agent_record, uid) 32
+agent.h:offsetof(struct agent_record, uptime_ms) 16
+agent.h:offsetof(struct agent_record, version) 24
+agent.h:offsetof(struct agent_spawn, argc) 16
+agent.h:offsetof(struct agent_spawn, argv) 8
+agent.h:offsetof(struct agent_spawn, cwd) 24
+agent.h:offsetof(struct agent_spawn, program) 0
+agent.h:offsetof(struct agent_stop_key, last_by) 28
+agent.h:offsetof(struct agent_stop_key, last_ms) 16
+agent.h:offsetof(struct agent_stop_key, last_paused) 24
+agent.h:offsetof(struct agent_stop_key, rounds) 8
+agent.h:offsetof(struct agent_stop_key, size) 4
+agent.h:offsetof(struct agent_stop_key, version) 0
+agent.h:sizeof(struct agent_ask) 544
+agent.h:sizeof(struct agent_grant) 336
+agent.h:sizeof(struct agent_info) 112
+agent.h:sizeof(struct agent_question) 696
+agent.h:sizeof(struct agent_record) 256
+agent.h:sizeof(struct agent_spawn) 32
+agent.h:sizeof(struct agent_stop_key) 32
+agent.h:type(struct agent_ask, grant) 5594071193956360040
+agent.h:type(struct agent_ask, reason) 8013988249191381639
+agent.h:type(struct agent_ask, reserved) 4228560087959233995
+agent.h:type(struct agent_ask, version) 4228560087959233995
+agent.h:type(struct agent_grant, created_ms) 2930216532891176188
+agent.h:type(struct agent_grant, duration_s) 4228560087959233995
+agent.h:type(struct agent_grant, expires_ms) 2930216532891176188
+agent.h:type(struct agent_grant, granted_by) 4228560087959233995
+agent.h:type(struct agent_grant, id) 4228560087959233995
+agent.h:type(struct agent_grant, kind) 4228560087959233995
+agent.h:type(struct agent_grant, last_used_ms) 2930216532891176188
+agent.h:type(struct agent_grant, path) 1936117769192265618
+agent.h:type(struct agent_grant, peer) 4228560087959233995
+agent.h:type(struct agent_grant, port_first) 2856468399610700180
+agent.h:type(struct agent_grant, port_last) 2856468399610700180
+agent.h:type(struct agent_grant, prefix) 8770437006160779238
+agent.h:type(struct agent_grant, protocol) 8770437006160779238
+agent.h:type(struct agent_grant, reserved) 4650568706038561608
+agent.h:type(struct agent_grant, reserved0) 2856468399610700180
+agent.h:type(struct agent_grant, rights) 4228560087959233995
+agent.h:type(struct agent_grant, uses) 2930216532891176188
+agent.h:type(struct agent_grant, version) 4228560087959233995
+agent.h:type(struct agent_info, created) 5613958682276620083
+agent.h:type(struct agent_info, created_by) 4228560087959233995
+agent.h:type(struct agent_info, created_ms) 2930216532891176188
+agent.h:type(struct agent_info, grants) 4228560087959233995
+agent.h:type(struct agent_info, id) 4228560087959233995
+agent.h:type(struct agent_info, last_seq) 2930216532891176188
+agent.h:type(struct agent_info, name) 5166505856526543690
+agent.h:type(struct agent_info, owner_uid) 4228560087959233995
+agent.h:type(struct agent_info, processes) 4228560087959233995
+agent.h:type(struct agent_info, records) 2930216532891176188
+agent.h:type(struct agent_info, records_lost) 2930216532891176188
+agent.h:type(struct agent_info, refusals) 2930216532891176188
+agent.h:type(struct agent_info, size) 4228560087959233995
+agent.h:type(struct agent_info, state) 4228560087959233995
+agent.h:type(struct agent_info, version) 4228560087959233995
+agent.h:type(struct agent_question, agent) 4228560087959233995
+agent.h:type(struct agent_question, agent_name) 5166505856526543690
+agent.h:type(struct agent_question, answered_by) 4228560087959233995
+agent.h:type(struct agent_question, answered_ms) 2930216532891176188
+agent.h:type(struct agent_question, asked_ms) 2930216532891176188
+agent.h:type(struct agent_question, detail) 7006638621408375791
+agent.h:type(struct agent_question, ends_ms) 2930216532891176188
+agent.h:type(struct agent_question, grant) 5594071193956360040
+agent.h:type(struct agent_question, grant_id) 4228560087959233995
+agent.h:type(struct agent_question, id) 4228560087959233995
+agent.h:type(struct agent_question, owner_uid) 4228560087959233995
+agent.h:type(struct agent_question, pid) 5613958682276620083
+agent.h:type(struct agent_question, reason) 8013988249191381639
+agent.h:type(struct agent_question, size) 4228560087959233995
+agent.h:type(struct agent_question, state) 4228560087959233995
+agent.h:type(struct agent_question, version) 4228560087959233995
+agent.h:type(struct agent_record, agent) 4228560087959233995
+agent.h:type(struct agent_record, approval) 4228560087959233995
+agent.h:type(struct agent_record, detail) 7010297796106305099
+agent.h:type(struct agent_record, grant) 4228560087959233995
+agent.h:type(struct agent_record, kind) 4228560087959233995
+agent.h:type(struct agent_record, pid) 5613958682276620083
+agent.h:type(struct agent_record, result) 3143511548502526014
+agent.h:type(struct agent_record, right) 4228560087959233995
+agent.h:type(struct agent_record, rule) 4228560087959233995
+agent.h:type(struct agent_record, seq) 2930216532891176188
+agent.h:type(struct agent_record, target) 5432924390356187490
+agent.h:type(struct agent_record, time) 5613958682276620083
+agent.h:type(struct agent_record, uid) 4228560087959233995
+agent.h:type(struct agent_record, uptime_ms) 2930216532891176188
+agent.h:type(struct agent_record, version) 4228560087959233995
+agent.h:type(struct agent_spawn, argc) 2930216532891176188
+agent.h:type(struct agent_spawn, argv) 2390473986531191815
+agent.h:type(struct agent_spawn, cwd) 1226968636088196134
+agent.h:type(struct agent_spawn, program) 1226968636088196134
+agent.h:type(struct agent_stop_key, last_by) 4228560087959233995
+agent.h:type(struct agent_stop_key, last_ms) 2930216532891176188
+agent.h:type(struct agent_stop_key, last_paused) 4228560087959233995
+agent.h:type(struct agent_stop_key, rounds) 2930216532891176188
+agent.h:type(struct agent_stop_key, size) 4228560087959233995
+agent.h:type(struct agent_stop_key, version) 4228560087959233995
+disk.h:DISK_GUID_BASIC_DATA#text 3920847569224973922
+disk.h:DISK_GUID_EFI_SYSTEM#text 989888889239585602
+disk.h:DISK_GUID_LINUX_DATA#text 4834083817103108089
+file.h:FILE_BENEATH_CHOWN 12
+net.h:NET_IPV4(1, 2, 3, 4) 16909060
+security_app.h:SECURITY_ALLOW_REMOVABLE 1
+security_app.h:SECURITY_APPS_MAX 128
+security_app.h:SECURITY_APP_CHECK 12
+security_app.h:SECURITY_APP_CHECK_MAX 65536
+security_app.h:SECURITY_APP_LIST 11
+security_app.h:SECURITY_CHECK_EXEC 4
+security_app.h:SECURITY_PLACES 1
+security_app.h:SECURITY_PLACES_MAX 16
+security_app.h:SECURITY_RANDOM_FOLD 18
+security_app.h:SECURITY_REPORT 6
+security_app.h:SECURITY_REPORTS_PER_SECOND 10
+security_app.h:SECURITY_REPORT_BURST 10
+security_app.h:SECURITY_REPORT_MAX 96
+security_app.h:SECURITY_REPORT_REFILL_MS 6000
+security_app.h:SECURITY_STATUS 0
+security_app.h:SECURITY_STATUS_DEFAULT_ROOT 16
+security_app.h:SECURITY_STATUS_EXEC_OPEN 4
+security_app.h:SECURITY_STATUS_SERVICE_FAILED 2
+security_app.h:SECURITY_STATUS_SERVICE_RUNNING 1
+security_app.h:SECURITY_STATUS_STORE 8
+security_app.h:alignof(struct security_app) 1
+security_app.h:alignof(struct security_place) 4
+security_app.h:alignof(struct security_status) 8
+security_app.h:offsetof(struct security_app, gen) 40
+security_app.h:offsetof(struct security_app, name) 0
+security_app.h:offsetof(struct security_app, path) 192
+security_app.h:offsetof(struct security_app, program) 64
+security_app.h:offsetof(struct security_place, device) 256
+security_app.h:offsetof(struct security_place, flags) 272
+security_app.h:offsetof(struct security_place, path) 0
+security_app.h:offsetof(struct security_place, volume) 276
+security_app.h:offsetof(struct security_status, exec_refused) 20
+security_app.h:offsetof(struct security_status, flags) 0
+security_app.h:offsetof(struct security_status, last_event) 24
+security_app.h:offsetof(struct security_status, places) 4
+security_app.h:offsetof(struct security_status, service_pid) 8
+security_app.h:offsetof(struct security_status, service_restarts) 16
+security_app.h:offsetof(struct security_status, store) 32
+security_app.h:sizeof(struct security_app) 448
+security_app.h:sizeof(struct security_place) 280
+security_app.h:sizeof(struct security_status) 288
+security_app.h:type(struct security_app, gen) 4517445450865456403
+security_app.h:type(struct security_app, name) 8289414648450265249
+security_app.h:type(struct security_app, path) 1936117769192265618
+security_app.h:type(struct security_app, program) 5432924390356187490
+security_app.h:type(struct security_place, device) 6361241788491730656
+security_app.h:type(struct security_place, flags) 4228560087959233995
+security_app.h:type(struct security_place, path) 1936117769192265618
+security_app.h:type(struct security_place, volume) 4228560087959233995
+security_app.h:type(struct security_status, exec_refused) 4228560087959233995
+security_app.h:type(struct security_status, flags) 4228560087959233995
+security_app.h:type(struct security_status, last_event) 2930216532891176188
+security_app.h:type(struct security_status, places) 4228560087959233995
+security_app.h:type(struct security_status, service_pid) 5613958682276620083
+security_app.h:type(struct security_status, service_restarts) 4228560087959233995
+security_app.h:type(struct security_status, store) 1936117769192265618
+socket.h:SOCKET_CALL_DONTWAIT 65536
+socket.h:SOCKET_OP_MASK 65535
+syscall.h:LOGIN_ROOT_RULE_ALLOWED#text 2599874857107403252
+syscall.h:LOGIN_ROOT_RULE_JOBS#text 1694126074858072000
+syscall.h:LOGIN_ROOT_RULE_PRINTS#text 8835107720862429845
+syscall.h:LOGIN_ROOT_RULE_SERVICE#text 4834507196513746392
+syscall.h:LOGIN_ROOT_RULE_TEST#text 638307280150007654
+syscall.h:LOGIN_ROOT_RULE_WRITES#text 6526262810576135785

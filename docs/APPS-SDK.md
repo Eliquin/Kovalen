@@ -39,7 +39,12 @@ console's CONSOLE_MODE_GIVE_BACK (terminals run kosh, audit 13), the
 screen-only console write CONSOLE_WRITE_SCREEN_ONLY with
 CONSOLE_WRITE_FLAGS (the recovery key never reaches the serial port) and
 DISK_PLUG (disk jobs bound to the disk that was asked about; DISK_START's
-second argument takes that plug number, 0 as before) (Helium-853): every enum value and
+second argument takes that plug number, 0 as before) (Helium-853), and
+`v1.7.lock` audit 14's additions (Helium-854): the security operations apps
+call (src/abi/security_app.h) and agent.h, the macros the freezer now locks
+(initialisers, several-argument macros, multi-line strings), the per-call
+SOCKET_CALL_DONTWAIT with SOCKET_OP_MASK and FILE_BENEATH_CHOWN (326 entries;
+kovalen.h's struct file_save grew uid and gid: rebuild apps that use it): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
