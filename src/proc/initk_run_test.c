@@ -973,6 +973,23 @@ KTEST(initk_urgent_shutdown_gives_the_services_5_s)
     }
     process_release(init);
     process_init_test_hook(NULL);
+    /* initk --test "switches off" without killing what would not stop:
+     * the stubborn service is still running. Ended here, as the power-off
+     * would have done (the runner's after-test check counts a program a
+     * test left running as a failure). */
+    struct process_info *list = kcalloc(PROCESS_MAX_TOTAL, sizeof *list);
+    size_t n = list != NULL ? process_snapshot(list, PROCESS_MAX_TOTAL) : 0;
+    for (size_t i = 0; i < n; i++) {
+        if (list[i].state != PROCESS_ALIVE || strcmp(list[i].name, "signaltest") != 0)
+            continue;
+        struct process *left = process_find(list[i].pid);
+        if (left == NULL)
+            continue;
+        process_kill(left);
+        process_wait(left, NULL, false, timer_deadline_ms(5000));
+        process_put(left);
+    }
+    kfree(list);
     bool hurried = seen("initk: the shutdown became urgent");
     bool all_same = seen("did not all stop within 5 s");
     remove_dir();
