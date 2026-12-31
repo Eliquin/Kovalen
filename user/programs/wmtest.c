@@ -2834,6 +2834,106 @@ static int keys_stranger_mode(void)
 
 /* The Magnifier's lens asked for by a program that isn't the system's
  * Magnifier: the desktop answers with the rule, and shows nothing. */
+/*
+ * `wmtest islands` (K1310 step 2, LIVE ISLANDS; src/proc/desktop_dnd_test.c):
+ * the library's own refusals first (an id past the limit, no title, a
+ * second button without a first, a text too long); then a reminder
+ * island (id 0, ongoing, button "Go") - ready; on the test's word it is
+ * changed in place (its line), updated; then the person's press on Go
+ * must come back as BUTTON 0 and then ENDED (a button ends a reminder);
+ * then a busy progress island (id 1), second - and the program waits to
+ * be killed: its island must go with it.
+ */
+#define ISLAND_READY   "/tmp/wmtest-island.ready"
+#define ISLAND_UPDATE  "/tmp/wmtest-island.update"
+#define ISLAND_UPDATED "/tmp/wmtest-island.updated"
+#define ISLAND_PRESSED "/tmp/wmtest-island.pressed"
+#define ISLAND_SECOND  "/tmp/wmtest-island.second"
+
+/* Wait for one island event (any id), at most `ms`; false: none. */
+static bool island_event(struct wm_island_event *out, uint64_t ms)
+{
+    uint64_t deadline = uptime_ms() + ms;
+    while (uptime_ms() < deadline) {
+        struct wm_event e;
+        int r = wm_wait_event(&e, 100);
+        if (r < 0)
+            return false;
+        if (r == 1 && e.type == WM_EVENT_ISLAND) {
+            *out = e.island;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int islands_mode(void)
+{
+    struct wm_island bad = { .kind = WM_ISLAND_MESSAGE, .title = "x" };
+    struct wm_island_set m;
+    uint32_t rule = 0;
+    CHECK(wm_island_set(WM_ISLANDS_PER_PROGRAM, &bad) == -EINVAL);
+    bad.title = "";
+    CHECK(wm_island_build(0, &bad, &m, &rule) == -EINVAL && rule == WM_ISLAND_RULE_TITLE);
+    bad.title = "x";
+    bad.buttons[1] = "Second";
+    CHECK(wm_island_build(0, &bad, &m, &rule) == -EINVAL && rule == WM_ISLAND_RULE_BUTTONS);
+    bad.buttons[1] = NULL;
+    bad.buttons[0] = "A label far longer than a button may hold";
+    CHECK(wm_island_build(0, &bad, &m, &rule) == -E2BIG);
+    CHECK(wm_island_clear(0) == 0);             /* none: nothing sent, no desktop needed */
+
+    struct wm_island r = {
+        .kind = WM_ISLAND_REMINDER, .flags = WM_ISLAND_ONGOING, .title = "Island test",
+        .body = "Press Go", .icon = "calendar", .buttons = { "Go", NULL },
+    };
+    int err = wm_island_set(0, &r);
+    CHECK(err == 0);
+    if (err < 0) {
+        printf("wmtest islands: not shown: %s\n", error_name(err));
+        return 1;
+    }
+    struct wm_island_event ev;
+    if (island_event(&ev, 500)) {               /* nothing may come back yet */
+        printf("wmtest islands: unexpected event %u (rule %u)\n", ev.what, ev.rule);
+        CHECK(false);
+    }
+    write_file(ISLAND_READY, "ready");
+    uint64_t deadline = uptime_ms() + 30000;
+    while (!exists(ISLAND_UPDATE) && uptime_ms() < deadline)
+        sleep_ms(50);
+    r.body = "Updated in place";
+    CHECK(wm_island_set(0, &r) == 0);
+    write_file(ISLAND_UPDATED, "updated");
+
+    bool pressed = false, ended = false;
+    while (!ended && island_event(&ev, 30000)) {
+        if (ev.id == 0 && ev.what == WM_ISLAND_EV_BUTTON && ev.button == 0 && !pressed)
+            pressed = true;
+        else if (ev.id == 0 && ev.what == WM_ISLAND_EV_ENDED && pressed)
+            ended = true;
+        else {
+            printf("wmtest islands: event %u for %u (button %u)\n", ev.what, ev.id, ev.button);
+            CHECK(false);
+            break;
+        }
+    }
+    CHECK(pressed);
+    CHECK(ended);
+    write_file(ISLAND_PRESSED, pressed && ended && failures == 0 ? "ok" : "failed");
+
+    struct wm_island p = {
+        .kind = WM_ISLAND_PROGRESS, .flags = WM_ISLAND_ONGOING, .progress = WM_ISLAND_BUSY,
+        .title = "Island test working",
+    };
+    CHECK(wm_island_set(1, &p) == 0);
+    write_file(ISLAND_SECOND, "second");
+    deadline = uptime_ms() + 60000;             /* the test kills us long before */
+    while (uptime_ms() < deadline)
+        (void)island_event(&ev, 1000);
+    return 1;
+}
+
 static int mag_stranger_mode(void)
 {
     int err = 0;
@@ -2989,6 +3089,8 @@ int main(int argc, char **argv)
         r = keys_stranger_mode();
     else if (argc == 2 && strcmp(argv[1], "move-body") == 0)
         r = move_body_mode();
+    else if (argc == 2 && strcmp(argv[1], "islands") == 0)
+        r = islands_mode();
     else if (argc == 2 && strcmp(argv[1], "mag-stranger") == 0)
         r = mag_stranger_mode();
     else if (argc == 2 && strcmp(argv[1], "snip-stranger") == 0)
@@ -3005,7 +3107,7 @@ int main(int argc, char **argv)
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
                "              choose-gone | choose-full | fill N | fill-big N |\n"
                "              keys-target [NAME] | keys-start [now] | keys-stranger | move-body |\n"
-               "              mag-stranger | snip-stranger]\n"
+               "              islands | mag-stranger | snip-stranger]\n"
                "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");

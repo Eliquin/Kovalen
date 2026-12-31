@@ -117,3 +117,79 @@ struct island_box island_moving(struct island_box from, struct island_box to, ui
     };
     return b;
 }
+
+/* ------------------------------------------------- the progress line -- */
+
+/* Append `text` at *at, never past size - 1, never half a letter. */
+static void add(char *out, size_t size, size_t *at, const char *text)
+{
+    const char *p = text;
+    while (*p != '\0' && *at + 1 < size)
+        out[(*at)++] = *p++;
+    /* Cut short in the middle of a letter (the next byte continues it):
+     * back off to that letter's first byte, so no half letter is left. */
+    if (*p != '\0' && ((unsigned char)*p & 0xC0) == 0x80) {
+        while (*at > 0 && ((unsigned char)out[*at - 1] & 0xC0) == 0x80)
+            (*at)--;
+        if (*at > 0)
+            (*at)--;                    /* the cut letter's lead byte */
+    }
+    out[*at] = '\0';
+}
+
+static void add_number(char *out, size_t size, size_t *at, uint32_t n)
+{
+    char digits[11];
+    int k = 0;
+    do {
+        digits[k++] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n > 0);
+    char text[12];
+    int t = 0;
+    while (k > 0)
+        text[t++] = digits[--k];
+    text[t] = '\0';
+    add(out, size, at, text);
+}
+
+#define DOT " \xC2\xB7 "                /* " · " */
+
+void island_progress_line(uint16_t progress, uint32_t seconds_left, const char *body, char *out,
+                          size_t size)
+{
+    if (size == 0)
+        return;
+    size_t at = 0;
+    out[0] = '\0';
+    if (progress <= 1000) {
+        add_number(out, size, &at, progress / 10u);     /* 999 is 99%: not done yet */
+        add(out, size, &at, "%");
+    } else {
+        add(out, size, &at, "Working\xE2\x80\xA6");    /* "Working…" */
+    }
+    if (seconds_left != 0xFFFFFFFFu) {
+        add(out, size, &at, DOT);
+        if (seconds_left < 60) {
+            add_number(out, size, &at, seconds_left);
+            add(out, size, &at, " s left");
+        } else if (seconds_left < 3600) {
+            add_number(out, size, &at, (seconds_left + 59) / 60);
+            add(out, size, &at, " min left");
+        } else {
+            uint32_t minutes = (seconds_left + 59) / 60;
+            add_number(out, size, &at, minutes / 60);
+            add(out, size, &at, " h");
+            if (minutes % 60 != 0) {
+                add(out, size, &at, " ");
+                add_number(out, size, &at, minutes % 60);
+                add(out, size, &at, " min");
+            }
+            add(out, size, &at, " left");
+        }
+    }
+    if (body != NULL && body[0] != '\0') {
+        add(out, size, &at, DOT);
+        add(out, size, &at, body);
+    }
+}

@@ -2,12 +2,14 @@
 
 Kovalen's notifications (PLAN.md K1310, the owner's design and mock-ups
 of 31 December 2026) pop up as **islands** that drop in from the panel,
-and every one is kept in the **bell's list** on the panel. This document
-is step 1 of K1310: the island surface, where it goes, its settings, and
-today's notifications and the microphone/camera indicator moved onto it.
-Steps 2 (richer notifications: an id updated in place, progress, buttons,
-urgency, as app interface additions) and 3 (the media island for Music
-and the Video Player, opening on hover) are still open.
+and every one is kept in the **bell's list** on the panel. Step 1 of
+K1310 (sections 1-8) is the island surface, where it goes, its settings,
+and today's notifications and the microphone/camera indicator moved onto
+it. Step 2 (section 9) is **live islands**: a program's island kept by an
+id and changed in place, with progress, a reminder's buttons and urgency
+(app interface additions), used by Transfers, Calendar and `notify`.
+Step 3 (the media island for Music and the Video Player, opening on
+hover) is still open.
 
 | What | Where |
 |---|---|
@@ -17,7 +19,12 @@ and the Video Player, opening on hover) are still open.
 | The settings' rules (shared with Settings) | `user/include/desktop_prefs.h` |
 | Settings > Notifications | `user/programs/settings/page_notifications.c` |
 | Pictures and behaviour checks | `user/programs/desktop/islandscene.c` (`desktop --selftest shell`) |
+| Live islands: the protocol, its checks | `user/wm/protocol.h` "LIVE ISLANDS", `user/wm/island.c` |
+| ... the library | `wm_island_set`, `wm_island_clear`, `WM_EVENT_ISLAND` (`user/wm/wm.h`) |
+| ... Transfers' and Calendar's | `user/programs/desktop/transfers.c`, `calendar.c` |
+| ... the command | `notify --live` (`user/programs/notify.c`) |
 | Host checks | `tests/host/islands_test.c` (`make islands-host-test`) |
+| A real desktop | KTEST `desktop_keeps_a_programs_live_island_and_sends_its_button_back` (`wmtest islands`) |
 
 ## 1. Where a notification comes from
 
@@ -149,14 +156,29 @@ away), the time and Do Not Disturb count from the next notification.
 ## 7. For agents (docs/AI.md 3.1)
 
 `notify_islands_describe` gives each island as a line: its slot (1 nearest
-the anchor), kind (`privacy` or `message`), sender (the checked subject,
-`kovalen` for the desktop's own), title, body, time left (ms, `paused`
-while held, or `until-closed`) and its actions (`Close`, `Open NAME`;
-`Stop` on the privacy island), then the waiting ones. The shell has no
+the anchor), kind (`privacy`, `message`, `progress` or `reminder`), sender
+(the checked subject, `kovalen` for the desktop's own), `agent="NAME"`
+when an agent's program sent it, title, body, a live island's
+`progress=N/1000` or `busy`, `seconds_left`, `ongoing=yes`, `urgent=yes`,
+time left (ms, `paused` while held, or `until-closed`) and its actions
+(`Close`, `Open NAME`, a live island's buttons by their labels; `Stop` on
+the privacy island), then the waiting ones, then the `hidden` live ones
+(an ongoing island put away with X, or waiting for pop-ups to be allowed:
+still happening, still in the bell's list).
+
+An island sent by an agent's program is labelled on the island itself
+("Agent NAME" in a small pill after the title, and "Agent · " in the
+bell's row): the kernel says which agent sent the message
+(`port_message_info.sender_agent`), and the name is looked up among the
+person's agents (`agent_list`; one the desktop can't see is labelled
+"Agent" alone). Nothing the message says sets it. This holds for
+WM_NOTIFY as for live islands. The shell has no
 meaning tree for agents yet (K680): today only the desktop's self-test
-reads it, and no agent can press X, Open or Stop - those stay the
-person's. When K680 gives the shell a meaning tree, the islands are read
-from it, and pressing another app's island stays person-only.
+reads it, and no agent can press X, Open, Stop or a live island's buttons
+- those stay the person's: a button press reaches its program only from
+the desktop's pointer handling (`notify_pointer` -> `live_button`), never
+from a message. When K680 gives the shell a meaning tree, the islands are
+read from it, and pressing another app's island stays person-only.
 
 ## 8. Tests
 
@@ -171,3 +193,164 @@ from it, and pressing another app's island stays person-only.
   nothing to open, until-closed, pop-ups off and Do Not Disturb (the
   privacy island still up), reduce motion, the Classic taskbar's place.
 - `settings --selftest`: the Pop-ups rows, what each writes, refusals.
+- `desktop --selftest shell`, live islands (section 9.7).
+
+## 9. Live islands (K1310 step 2)
+
+A program that said hello to the desktop keeps **live islands**: each
+named by a small id of its own (0-3, `WM_ISLANDS_PER_PROGRAM`), set again
+to change it **in place** and cleared when it is over. WM_NOTIFY is
+unchanged and still the way to say one thing once.
+
+```
+   +-----------------------------------------------------------+
+   | ( 64%)  Copying 3 files to STICK            [ Stop ]  (X) |  progress
+   |  ring   64% · 3 min left                                  |
+   +-----------------------------------------------------------+
+   | [cal]   Design review                [Snooze 10 min] [Dismiss] (X) |  reminder
+   |         in 10 minutes, 14:00 - Room 2                     |
+   +-----------------------------------------------------------+
+```
+
+### 9.1 The message
+
+`WM_ISLAND_SET` (`struct wm_island_set`, exactly 256 bytes, the port's
+limit) and `WM_ISLAND_CLEAR` (`struct wm_island_clear`). Fields:
+
+| Field | Values |
+|---|---|
+| `id` | 0-3, the program's own |
+| `kind` | `WM_ISLAND_MESSAGE`, `WM_ISLAND_PROGRESS`, `WM_ISLAND_REMINDER` |
+| `flags` | `WM_ISLAND_ONGOING` (stays until it is over, not the pop-up time), `WM_ISLAND_URGENT` |
+| `progress` | progress kind: 0-1000 per mille or `WM_ISLAND_BUSY`; other kinds `WM_ISLAND_NO_PROGRESS` |
+| `seconds_left` | progress kind: 0-604800 or `WM_ISLAND_NO_TIME`; other kinds `WM_ISLAND_NO_TIME` |
+| `title` | 1-47 bytes, `body` 0-95, each strict UTF-8 with no control characters, zero after its end |
+| `icon` | a name in /res, `[a-z0-9_-]` |
+| `buttons` | up to 2 labels of 1-19 bytes; a second only with a first |
+| `reserved`, `header.window` | 0 |
+
+`wm_island_check` (user/wm/island.c, pure) is the one check, shared by
+the desktop and the library; each refusal has a rule
+(`enum wm_island_rule`) and a sentence (`wm_island_rule_text`). The
+library's `wm_island_set(id, &island)` builds the message from a
+zero-friendly `struct wm_island` (an unset progress or time means none),
+refuses a text that doesn't fit with -E2BIG (never cut), checks it with
+the desktop's own rules (-EINVAL), connects without a window if needed,
+and keeps the program's connection while it has islands.
+
+### 9.2 What comes back
+
+`WM_EV_ISLAND` (`struct wm_ev_island`; `WM_EVENT_ISLAND` with
+`e.island` in the library) says, for an id:
+
+| `what` | When |
+|---|---|
+| `WM_ISLAND_EV_BUTTON` | the person pressed button `button` (0 or 1) |
+| `WM_ISLAND_EV_CLOSED` | the person closed it with X, or a double-click opened the sender (the id is free) |
+| `WM_ISLAND_EV_HIDDEN` | an ongoing island was put away (X on progress, pop-ups off, pushed out of a full stack); it is still kept and updated |
+| `WM_ISLAND_EV_ENDED` | over by itself: its time ran out, the bell took it, a button ended it, or pop-ups were off for a non-ongoing one (the id is free) |
+| `WM_ISLAND_EV_REFUSED` | the message was refused: `error` (-EINVAL, -EPERM switched off, -ESRCH not named, -ENOSPC the limit) and `rule` |
+
+### 9.3 Rules
+
+- **Named and switched as WM_NOTIFY.** A new id is named by the sender's
+  checked subject and asked of the person's per-app switch (a refusal is
+  counted in the record as a dropped notification); an agent's program is
+  labelled (section 7).
+- **In place.** A SET of a known id changes its island and its one entry
+  in the bell's list; it never re-animates or moves the island in the
+  stack, and the island never gets narrower while it is up (the ones
+  beside it would move at every percent). Redrawn at most
+  `WM_ISLAND_REDRAW_HZ` (4) times a second, always the newest state;
+  updates in between are not answered.
+- **Limits.** 4 ids per program; programs together keep at most 24 live
+  islands (the desktop keeps 8 more for its own); past that
+  `WM_ISLAND_RULE_LIMIT`.
+- **Over.** A program's islands go when it clears them, disconnects or
+  dies; the bell's list keeps their last state.
+- **Urgent** islands go first in the stack, after the privacy island,
+  and stay until closed. They do **not** pass Do Not Disturb or "show
+  pop-ups" off: the person's quiet wins (a per-app "may break through"
+  choice is K1320). Nothing is ever above the privacy island.
+- **Ongoing** islands stay until they are over; opening the bell and
+  Clear all leave them (a copy still running, a reminder waiting for an
+  answer). Pop-ups off or Do Not Disturb keep them hidden, in the bell's
+  list; their end (ongoing cleared) pops up then, if pop-ups are allowed.
+
+### 9.4 What X does, by kind
+
+| Kind | X | A button |
+|---|---|---|
+| progress, ongoing | hides it (HIDDEN): the work goes on, the bell's row keeps updating, its end pops up again | stays (BUTTON); the program answers with an update ("Stopped") |
+| progress, not ongoing ("Done") | closes it (CLOSED) | stays (BUTTON) |
+| message | closes it (CLOSED) | ends it (BUTTON, then ENDED) |
+| reminder | closes it (CLOSED): counts as Dismiss | ends it (BUTTON, then ENDED) |
+
+A double-click opens the sender as for any notification (section 2) and
+closes the island; on a button it is only that button.
+
+### 9.5 The drawing
+
+A progress island has a **ring** in the icon's place: a track
+(`shell_track`, visible in high contrast) and the done part from the top,
+clockwise, in the accent (the text colour in high contrast), the app's
+icon small inside. The line is "64% · 3 min left" ("N s left" under a
+minute, "N min left" rounded up, "N h M min left"), then " · body". Busy
+is a quarter arc turning once every 1.2 s, standing still with reduce
+motion; the island is redrawn at 30 a second only while a busy ring is up.
+Buttons are kui pills (28 px high, at least 64 wide), hover and press
+shown, right-aligned before X.
+
+### 9.6 The users
+
+- **Transfers** (desktop/transfers.c): one ongoing progress island per
+  running job ("Copying 3 files to STICK", bytes or items done, the time
+  left from its rate, "Waiting for the disk" / "Paused" / "Files wait for
+  you"), with **Stop** (TX_CANCEL) while it can be stopped. A job over
+  within 1 s pops nothing; a quiet one (no new progress) still gets its
+  island after 1 s. Its end replaces it as a normal timed island: "Copied
+  ... / Done" (progress 100 %), "Failed. Open Transfers to see why." or
+  "Stopped. What was done stays.". Double-click opens Transfers.
+- **Calendar reminders** (desktop/calendar.c): an ongoing reminder island
+  with **Snooze 10 min** and **Dismiss**. Snooze shows it again 10
+  minutes later with its words as of then, unless the event was deleted
+  or moved; at most 8 wait (one more replaces the soonest). Snoozes are
+  kept in the desktop's memory and end with the session (K1321).
+- **`notify --live`** (user/programs/notify.c): a script's or an agent's
+  island for as long as the command runs - progress, a reminder, buttons,
+  ongoing, urgent, an id - printing what the person does (`button N
+  LABEL`, `closed`, `hidden`, `ended`, `refused WORDS`) and reading
+  changes from a piped or redirected input (`progress`, `left`, `title`,
+  `text`, `ongoing`, `done`, `id`, `clear`). `notify --help` lists them.
+  The KTEST `desktop_names_a_notify_that_ends_at_once_and_keeps_its_switch`
+  runs it (a live progress island, named and counted, ended by its pop-up
+  time; a bad `--progress` refused).
+- `fetch` keeps printing its own progress; a download island is K1322.
+- The Lua and C# bindings have no WM_NOTIFY today and no live islands
+  either (K1323).
+
+### 9.7 Tests
+
+- `make islands-host-test`: `wm_island_check` at every limit (each rule,
+  strict UTF-8: overlong forms, surrogates, past U+10FFFF, cut short,
+  controls and C1, bytes after the end; icons; button order), a million
+  random and mutated messages (whatever passes meets the rules), the rule
+  sentences, and the progress line (percent, the time words, cutting on a
+  whole letter).
+- `desktop --selftest shell`: the pictures `shell-islands-live` (a
+  Transfers copy at 64 % with Stop, a busy ring, a Calendar reminder with
+  its two buttons) in dark, light and high contrast, `-updated` (the copy
+  at 80 %, the same box) and `-agent`; every refusal coming back with its
+  rule, the per-app switch, the limit of 24; in place (one bell entry, 20
+  updates in 400 ms drawn 2-3 times, the newest drawn, nothing moved);
+  Stop heard and the island kept; X per kind; a reminder's button (BUTTON
+  then ENDED); urgent first and under the privacy island, not through Do
+  Not Disturb; an ongoing one hidden in Do Not Disturb and its end shown
+  after; the bell sparing ongoing ones; the busy ring turning and still
+  with reduce motion; Transfers (quick, quiet, Stop, Done, Failed) and
+  Calendar (Snooze, back after 10 minutes, Dismiss, a deleted event).
+- KTEST `desktop_keeps_a_programs_live_island_and_sends_its_button_back`:
+  `wmtest islands` on a real desktop - the library's refusals, an island
+  shown, changed in place (the same rows), this test's press on its
+  button sent back (BUTTON then ENDED), and its next island gone when the
+  program is killed.

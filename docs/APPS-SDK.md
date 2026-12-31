@@ -293,6 +293,25 @@ Additions keep version 1 (old apps never send or expect them):
   longer `struct wm_ev_input_from` with `origin` WM_INPUT_FROM_KEYBOARD;
   the library gives it as `wm_event.input_origin` (an app built before
   reads the first part only, and every key still works).
+* **Live islands (K1310 step 2, 31 December 2026)**: `WM_ISLAND_SET`
+  (42, `struct wm_island_set`, exactly 256 bytes) and `WM_ISLAND_CLEAR`
+  (43, `struct wm_island_clear`), with the event `WM_EV_ISLAND` (137,
+  `struct wm_ev_island`), and the constants `WM_ISLAND*` (kinds message,
+  progress, reminder; flags ongoing, urgent; `WM_ISLAND_BUSY`,
+  `WM_ISLAND_NO_PROGRESS`, `WM_ISLAND_NO_TIME`, the limits, the events'
+  `WM_ISLAND_EV_*` and the refusals' `enum wm_island_rule`). Through
+  `wm_island_set(id, &island)` / `wm_island_clear(id)` and the event
+  `WM_EVENT_ISLAND` (`e.island`: id, what, button, error, rule) in wm.h:
+  a program keeps up to 4 islands, each changed in place by its id, with
+  a progress ring ("64% · 3 min left"), up to 2 buttons whose presses
+  come back as events, and a reminder kind; they go when the program
+  ends. `wm_island_check()` and `wm_island_rule_text()` (wm/island.c)
+  are the desktop's own checks, for a program that builds the message
+  itself. The rules, what X does per kind, and urgency are in
+  wm/protocol.h "LIVE ISLANDS" and docs/NOTIFICATIONS.md section 9;
+  `notify --live` does it from a script. Lua and C# apps have no binding
+  for notifications yet (K1323). These additions are not in a lock yet:
+  they go into the next one (`tools/app_interface.py freeze-additions`).
 
 ## 2. The SDK: `make app-sdk`
 
