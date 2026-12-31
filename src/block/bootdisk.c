@@ -134,7 +134,61 @@ static const struct bootdisk_media *test_media;
 
 void bootdisk_pretend(const struct bootdisk_media *m)
 {
-    test_media = m;
+    __atomic_store_n(&test_media, m, __ATOMIC_RELEASE);
+}
+
+/* The bootloader's answer, or the one a test pretends: false when there
+ * is none. */
+static bool media_now(struct bootdisk_media *m)
+{
+    const struct bootdisk_media *pretend = __atomic_load_n(&test_media, __ATOMIC_ACQUIRE);
+    if (pretend != NULL) {
+        *m = *pretend;
+        return true;
+    }
+    const struct boot_info *b = boot_info();
+    if (b == NULL)
+        return false;
+    *m = (struct bootdisk_media){
+        .media_type = b->boot_media_type,
+        .partition_index = b->boot_partition_index,
+        .mbr_disk_id = b->boot_mbr_disk_id,
+    };
+    memcpy(m->gpt_disk_uuid, b->boot_gpt_disk_uuid, 16);
+    return true;
+}
+
+/*
+ * Limine's media types: 0 a disk, 1 optical, 2 TFTP. A "disk" counts only
+ * with an id to know it by (the MBR's or the GPT's): without one, nothing
+ * here can tell which of the disks it was - unknown, never a guess.
+ */
+enum bootdisk_origin bootdisk_origin(void)
+{
+    struct bootdisk_media m;
+    if (!media_now(&m))
+        return BOOTDISK_FROM_UNKNOWN;
+    switch (m.media_type) {
+    case 0:
+        return m.mbr_disk_id != 0 || !all_zero(m.gpt_disk_uuid, 16) ? BOOTDISK_FROM_DISK
+                                                                     : BOOTDISK_FROM_UNKNOWN;
+    case 1:
+        return BOOTDISK_FROM_OPTICAL;
+    case 2:
+        return BOOTDISK_FROM_NETWORK;
+    default:
+        return BOOTDISK_FROM_UNKNOWN;
+    }
+}
+
+const char *bootdisk_origin_name(enum bootdisk_origin origin)
+{
+    switch (origin) {
+    case BOOTDISK_FROM_DISK:    return "a disk";
+    case BOOTDISK_FROM_OPTICAL: return "a CD or DVD";
+    case BOOTDISK_FROM_NETWORK: return "the network";
+    default:                    return "somewhere the boot loader did not say";
+    }
 }
 
 void bootdisk_mark(struct block_device *disk, const struct ptable *t)
@@ -142,19 +196,8 @@ void bootdisk_mark(struct block_device *disk, const struct ptable *t)
     disk->boot_end = 0;
     disk->own_start = 0;
     struct bootdisk_media m;
-    if (test_media != NULL) {
-        m = *test_media;
-    } else {
-        const struct boot_info *b = boot_info();
-        if (b == NULL || (b->boot_mbr_disk_id == 0 && all_zero(b->boot_gpt_disk_uuid, 16)))
-            return;
-        m = (struct bootdisk_media){
-            .media_type = b->boot_media_type,
-            .partition_index = b->boot_partition_index,
-            .mbr_disk_id = b->boot_mbr_disk_id,
-        };
-        memcpy(m.gpt_disk_uuid, b->boot_gpt_disk_uuid, 16);
-    }
+    if (!media_now(&m) || (m.mbr_disk_id == 0 && all_zero(m.gpt_disk_uuid, 16)))
+        return;
 
     uint8_t *buf = kmalloc(1024 + 2048);
     if (buf == NULL)

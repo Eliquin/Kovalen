@@ -23,6 +23,7 @@
 #include "proc/accounts.h"
 #include "proc/process.h"
 #include "fs/vfs.h"
+#include "fs/storage.h"
 #include "fs/tree.h"
 #include "sync/mutex.h"
 #include "mm/kheap.h"
@@ -84,7 +85,8 @@ static bool exists(const char *path)
     return vfs_stat(path, &info) == 0;
 }
 
-/* The first FAT32 volume at /disk, /disk1, ... that can be written. */
+/* The first FAT32 volume at /disk, /disk1, ... that can be written and
+ * may hold the system (storage_system_disk_allowed). */
 /*
  * The rescue console makes no new system disk: a stick plugged in to
  * copy files onto must stay as it is (setting one up moves its loose
@@ -118,7 +120,11 @@ static struct filesystem *find_disk(char *path_out)
                 !exists(home))
                 continue;
         }
+        /* Only a volume the system disk rule allows (fs/storage.c, "THE
+         * SYSTEM DISK"): a stick at /diskN that is not on the disk Kovalen
+         * started from never gets the accounts, however early it came. */
         if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0 &&
+            fs->device != NULL && storage_system_disk_allowed(fs->device, NULL) &&
             vault_fat_usable(path)) {
             strlcpy(path_out, path, FILE_PATH_MAX);
             return fs;

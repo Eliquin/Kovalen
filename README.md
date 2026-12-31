@@ -1645,10 +1645,12 @@ below). Since that can't be typed, the menu has an entry
 *Kovalen (allow writing to USB disks)*: FAT32 volumes on USB disks become
 writable (homes and settings kept across restarts, saved reports), so
 do exFAT volumes on them (files over 4 GB too), NTFS stays read-only,
-and the internal NVMe is never written - there is no `nvme=rw` entry. The first writable FAT32 disk becomes the system
-disk (`session/homes.h`): on a second stick, its loose files are moved
-into root's home, so use an empty stick or the Kovalen stick's own FAT32
-partition.
+and the internal NVMe is never written - there is no `nvme=rw` entry. A writable FAT32 partition on the Kovalen stick
+itself (after its boot partitions) becomes the system disk
+(`session/homes.h`; its loose files are moved into root's home). A
+second stick never does, however early it is found (K1410): it is
+mounted at `/disk1`, `/disk2`, ... like any other volume, and the log
+says `a writable FAT32 volume, but never the system disk`.
 
 **The stick Kovalen started from keeps its boot partitions.** The boot
 loader tells which disk it read the kernel from (by its partition
@@ -1807,7 +1809,8 @@ disk it reads from. `search --in /windows *.jpg|*.png` finds files
 (the Search app's rules), `du /windows/Users` shows how big folders are.
 Then `sync` and `eject usb0`. The rescue console sets up no new
 system disk, so a stick's own files stay where they are (in the other
-entries the first writable FAT32 disk becomes the system disk). All of
+entries a writable FAT32 volume on the disk Kovalen started from
+becomes the system disk; docs/SERVICES.md section 15, K1410). All of
 this is root's: another account mounts only USB sticks and reads only
 what is its own.
 A Windows partition encrypted with BitLocker can't be read: `disks`

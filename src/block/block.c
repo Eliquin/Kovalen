@@ -2548,6 +2548,12 @@ static bool only_boot_disk(const struct block_device *disk)
     return only;
 }
 
+bool block_is_the_boot_disk(const struct block_device *disk)
+{
+    return disk != NULL && disk->parent == NULL && disk->boot_end != 0 &&
+           only_boot_disk(disk);
+}
+
 bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count)
 {
     if (disk->parent != NULL || disk->own_start == 0 || sector < disk->own_start ||

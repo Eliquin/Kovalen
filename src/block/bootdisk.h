@@ -54,6 +54,21 @@ int bootdisk_check_table(struct block_device *disk, const struct ptable *t,
 int bootdisk_check_own_table(struct block_device *disk, const struct ptable *t,
                              uint64_t *window_end, char *what, size_t size);
 
+/* What the bootloader said Kovalen started from: what decides which disk
+ * may hold the system disk (fs/storage.c, "THE SYSTEM DISK"). */
+enum bootdisk_origin {
+    BOOTDISK_FROM_UNKNOWN,          /* not said, or no id to know the disk by */
+    BOOTDISK_FROM_DISK,             /* a disk, known by its MBR id or GPT GUID */
+    BOOTDISK_FROM_OPTICAL,          /* a CD/DVD (or an ISO a VM gives as one) */
+    BOOTDISK_FROM_NETWORK,          /* the network (TFTP)                      */
+};
+
+/* The bootloader's answer (or the one a test pretends). */
+enum bootdisk_origin bootdisk_origin(void);
+
+/* For people: "a disk", "a CD or DVD", ... */
+const char *bootdisk_origin_name(enum bootdisk_origin origin);
+
 /* Tests: take `m` as the bootloader's answer (NULL: the real one again). */
 void bootdisk_pretend(const struct bootdisk_media *m);
 
