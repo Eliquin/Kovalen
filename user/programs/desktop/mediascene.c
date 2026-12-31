@@ -267,8 +267,10 @@ static int pictures(struct gfx_surface *screen)
                                             "shell-media-contrast" };
     static const char *const opened[3] = { "shell-media-open", "shell-media-open-light",
                                            "shell-media-open-contrast" };
-    static const uint64_t compact_hash[3] = { 0, 0, 0 };
-    static const uint64_t open_hash[3] = { 0, 0, 0 };
+    static const uint64_t compact_hash[3] = { 0x2931e35d7f8d6210ull, 0xddd85c1667d7f705ull,
+                                              0x00c3fdc767f79af2ull };
+    static const uint64_t open_hash[3] = { 0x341e6b8af0c0dfe6ull, 0xc96f247dee6d9bdbull,
+                                           0x76ff61bd450ceec8ull };
     for (int theme = 0; theme <= 2; theme++) {
         desktop.choices.dark = theme != 1;
         desktop.choices.high_contrast = theme == 2;
@@ -286,7 +288,7 @@ static int pictures(struct gfx_surface *screen)
     play(&music, WM_MEDIA_PAUSED, 7, 83000, 214000, "Northern Lights", "The Quiet Hours");
     send_art(&music, 7, 128);
     pass(300);
-    failures += shot(screen, "shell-media-paused", 0);
+    failures += shot(screen, "shell-media-paused", 0x38045edc1bc2021dull);
 
     fresh();
     play(&music, WM_MEDIA_PLAYING, 8, 0, 3723000,
@@ -294,12 +296,12 @@ static int pictures(struct gfx_surface *screen)
          "An Artist With A Long Name Too");
     send_art(&music, 8, 128);
     pass(300);
-    failures += shot(screen, "shell-media-long", 0);
+    failures += shot(screen, "shell-media-long", 0x07553c9cb9dfbcd1ull);
 
     fresh();
     play(&music, WM_MEDIA_PLAYING, 9, 7000, 0, "Field Recording", "");
     pass(300);
-    failures += shot(screen, "shell-media-noart", 0);
+    failures += shot(screen, "shell-media-noart", 0x52f45be8ae24edadull);
 
     /* with the privacy island and notifications: three up in all */
     playing();
@@ -315,7 +317,7 @@ static int pictures(struct gfx_surface *screen)
            line_with("island slot=3 ", "")[0] != '\0' && line_with("island slot=4 ", "")[0] == 0 &&
            line_with("waiting", "")[0] != '\0',
            "privacy, media and one notification: %s", said);
-    failures += shot(screen, "shell-media-stack", 0);
+    failures += shot(screen, "shell-media-stack", 0x39eab520d732382eull);
     micpill_scene(NULL, 0, NULL, 0);
     notify_scene_reset();
     return failures;
@@ -526,14 +528,13 @@ static int behaviour(void)
     MCHECK(strstr(line_with("island slot=", "kind=media"), "actions=\"Close, Pause\"") != NULL,
            "its actions: %s", said);
     MCHECK(media_shown(), "presses on the body closed it: %s", said);
+    key(KEY_MEDIA_NEXT, KEY_ACTION_PRESS);
+    MCHECK(heard_count == 0, "the next key pressed what it doesn't offer");
     media_client_gone(&radio);
     playing();
     MCHECK(strstr(line_with("island slot=", "kind=media"),
                   "actions=\"Close, Open Music, Previous, Pause, Next, Seek\"") != NULL,
            "Music's actions: %s", said);
-    open_it();
-    key(KEY_MEDIA_NEXT, KEY_ACTION_PRESS);
-    MCHECK(heard_count == 0, "the next key pressed what it doesn't offer");
 
     /* X: hidden until the next track or a new start */
     playing();

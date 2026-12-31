@@ -689,8 +689,9 @@ void media_control(const struct kui_msg *m)
         cmd_seek_ms(e->position_ms);
         break;
     case WM_MEDIA_EV_STOP:              /* (Music offers no stop: as a pause) */
-        if (app.player.state == PLAYER_PLAYING)
-            cmd_play_pause();
+        if (app.player.state != PLAYER_PLAYING)
+            return;                     /* never a start */
+        cmd_play_pause();
         break;
     case WM_MEDIA_EV_REFUSED:
         /* the session is not told again until the song, the state or the

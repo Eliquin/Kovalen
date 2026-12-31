@@ -2979,7 +2979,7 @@ static void test_pictures(void)
         [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xe0de35634ced3563ull },
         [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x7c93a8f633b2e56dull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x315c7a8a71b5abceull },
-        [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xea33700656675b3dull },
+        [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xf93a0ef3d9388cb2ull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x54ac8dfad09be412ull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
         [SETTINGS_SCENE_PANEL]         = { "panel", 0xa0f60052b136557full },

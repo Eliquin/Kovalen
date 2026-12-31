@@ -422,3 +422,118 @@ with "...", inside its pill).
   button sent back (BUTTON then ENDED), a REFUSED of an earlier life of
   an id left unread past the rate window and not delivered after the id
   is set anew, and its next island gone when the program is killed.
+
+## 10. The media island (K1310 step 3)
+
+A program that plays sound tells the desktop what it plays, and the
+desktop shows it as the **media island**: the first island after the
+privacy island, counted in the three (user/programs/desktop/media.c;
+wm/protocol.h "MEDIA SESSIONS"; the library's `wm_media_*` in wm.h).
+
+### 10.1 The session
+
+- `WM_MEDIA_SET` (44, `struct wm_media_set`, 232 bytes): state (playing,
+  paused, stopped), the controls it answers (`WM_MEDIA_CAN_PREVIOUS`,
+  `_PLAY_PAUSE`, `_NEXT`, `_SEEK`, `_STOP`), a track number, the position
+  and length in ms (length 0: unknown, a stream; at most a week), the
+  title (needed), artist and album (optional), an icon name.
+- `WM_MEDIA_ART` (46, `struct wm_media_art`, with shared memory): a cover
+  of at most 128 x 128 for a track, or none (0 x 0, no memory).
+- `WM_MEDIA_CLEAR` (45): the session ends. It also ends with the program.
+- One session per program, at most 16 in the desktop. The sender is named
+  by the subject the kernel checked, never by the message.
+- Everything is checked as hostile (`wm_media_check`,
+  `wm_media_art_check` in user/wm/island.c, the same code in the library
+  and the desktop): sizes, states, controls, times (the position never
+  past a known length), strict UTF-8 texts without controls and zero after
+  their end, reserved fields 0. The cover's memory is checked to be shared
+  memory big enough before it is mapped, then copied into the desktop's
+  own buffer and drawn opaque. A refusal comes back as `WM_EV_MEDIA`
+  `WM_MEDIA_EV_REFUSED` with its rule.
+- The library fits the title, artist and album (`wm_media_fit`: cut at a
+  letter, anything broken or a control becomes U+FFFD): they come from a
+  file's tags.
+- Rate: a session's SETs are drawn at most 4 a second (the newest wins),
+  covers copied at most as often. The desktop moves the position on by
+  itself while playing, so a player sends a SET only when the track, the
+  state, the length or the controls change, or after a seek - Music sends
+  one when its position drifts more than 1.5 s from the desktop's.
+
+### 10.2 The island
+
+- Compact (52 px high, 260-420 wide): the cover, "title · artist", a
+  play/pause and X. The pointer resting on it for 300 ms opens it
+  (440 x 148, over the theme's long motion, at once with reduce motion):
+  the big cover, title, artist and album, the progress line with its times
+  (a press and drag on it seeks, sent on release, only when the session
+  offers seek and knows its length), previous, play/pause and next (each
+  only if offered). It shrinks back 400 ms after the pointer leaves.
+- Which session: the one that last started playing (else the newest).
+- When it shows: while the session plays; for 2 minutes after it paused
+  (`WM_MEDIA_PAUSED_KEEP_MS`: long enough to answer the door and press
+  play on it, short enough that a forgotten pause leaves the screen);
+  not while stopped. The pointer on it holds it. It is not a
+  notification: Do Not Disturb and "Show pop-up notifications" leave it
+  alone; its own switch, Settings > Notifications > "Show what is
+  playing" (`[notifications] media_island`, on by default), turns it off.
+  While a window is full screen it stays away; a media key shows it for
+  3 s.
+- X hides it until the next track or until the session plays again after
+  a pause or stop. The music keeps playing.
+- A double-click on it (not on a control) opens the sender: its window,
+  its app's window, or its app started. The island stays.
+
+### 10.3 The keys
+
+Play/pause, next, previous and stop on the keyboard (abi/input.h MEDIA
+KEYS, K541) go to the session shown, or - with the island hidden (X, the
+switch, full screen) - to the one that last started playing, and only for
+controls it offers. Stop is the player's own stop, or else a pause (never
+a start). The volume keys stay the desktop's (volume.c).
+
+### 10.4 For agents (K680)
+
+Only the person presses the island's controls: they come from the
+desktop's own pointer handling and the person's keyboard, never from a
+message. `notify_islands_describe` lists the session for agents and the
+self-test: `island slot=N kind=media sender=... title=... artist=...
+album=... state=playing position=...ms length=...ms artwork=yes form=compact
+actions="Close, Open Music, Previous, Pause, Next, Seek"`, and a line
+`media ... hidden=closed|switched-off|stopped|another-shown|full-screen|paused`
+for each session not shown.
+
+### 10.5 Users
+
+Music publishes its session (the song, its cover once the now-playing bar
+has loaded it, playing or paused, the position) and obeys play/pause,
+next, previous, seek and stop (as a pause). It keeps playing when the
+island is closed. Music is a kui app and ends with the desktop (kui quits
+on WM_EVENT_GONE), so a desktop restart ends its session with it. kui
+apps get the events with `kui_media_listener(app, msg)` (kui 1.14,
+KUI_WHAT_MEDIA, `m->raw` the `struct wm_media_event`). The Video Player
+(Kovalen-apps) does not publish yet (K1370).
+
+### 10.6 Tests
+
+- `make islands-host-test`: every rule of `wm_media_check` and
+  `wm_media_art_check` at its limit and past it, a million random and
+  mutated messages (whatever passes meets the rules), `wm_media_fit` over
+  random bytes (always accepted, whole letters), the clock, time words,
+  when it is wanted, where a press on the line seeks.
+- `desktop --selftest shell` (mediascene.c): the pictures `shell-media`
+  (compact, three themes), `shell-media-open` (three themes),
+  `-paused`, `-long`, `-noart`, `-stack` (with the privacy island and
+  notifications); every refusal with its rule, the session limit, the
+  rate, the clock, opening and shrinking (and with reduce motion), each
+  control from the island (only the offered ones), a press dragged off a
+  button, the seek, X and its return, the paused grace, stopped, the
+  keys (held, Stop as a pause, none without a session), two sessions, the
+  program gone, the switch, Do Not Disturb, the double-click.
+- `settings --selftest`: the switch and what it writes.
+- `music --selftest`: the session told, each control obeyed, refusals and
+  unknown events ignored, no SET for nothing.
+- KTEST `desktop_shows_a_programs_media_island_and_sends_its_controls_back`
+  (`wmtest media`): the library's refusals, the island shown, opened
+  under the pointer, Next pressed and heard by the program (from the
+  island), the play/pause key heard (from the key), the island gone with
+  the killed program.

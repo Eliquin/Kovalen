@@ -1303,6 +1303,17 @@ the press again itself. **`kui_app_move_asked(app, &window)`** is the
 serial of the last ask (for tests). Additions only; `kui_version_minor()`
 is 13.
 
+1.14 (31 December 2026, K1310 step 3, the media island):
+**`kui_media_listener(app, msg)`**: the app's media session events
+(`WM_EVENT_MEDIA`: the media island's previous, play/pause, next and seek,
+the person's media keys, a refusal) arrive as `msg` with `what`
+KUI_WHAT_MEDIA (35), `value` the event (`WM_MEDIA_EV_*`), `raw` the
+`struct wm_media_event`, the source PERSON (PROGRAM for a refusal). The
+session itself is sent with wm.h's `wm_media_set` / `wm_media_art` /
+`wm_media_clear` (docs/NOTIFICATIONS.md section 10).
+**`kui_app_media_listener(app)`** reads it back (for tests). Additions
+only; `kui_version_minor()` is 14.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 
