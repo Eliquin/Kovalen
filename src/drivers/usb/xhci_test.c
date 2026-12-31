@@ -2566,3 +2566,95 @@ KTEST(a_usb_disk_slow_transfer_after_fast_ones_sleeps_quietly)
     KCHECK_EQ(empty, 0u);
     KCHECK(!st.failed && !st.broken && st.device);
 }
+
+/* ------------------------- K1380, one SCSI command at a time per disk -- */
+
+/* A whole SCSI command (READ (10) of a page) on a thread of its own. */
+struct scsi_command_job {
+    struct xhci *x;
+    uint8_t data[4096];
+    volatile int result;
+    volatile bool ended;
+};
+
+static int scsi_command_main(void *argument)
+{
+    struct scsi_command_job *w = argument;
+    static const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 8, 0 };
+    uint32_t actual = 0;
+    w->result = xhci_test_fake_storage_command(w->x, cdb, sizeof cdb, true, w->data,
+                                               sizeof w->data, &actual);
+    __atomic_store_n(&w->ended, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* TRBs the driver has put on a ring so far (cycle bit set; the fake's
+ * rings start zeroed with cycle state 1). */
+static uint32_t trbs_on_ring(uint64_t phys)
+{
+    const volatile struct ftrb *ring = phys_to_virt(phys);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 16; i++)
+        if (ring[i].control & 1)
+            n++;
+    return n;
+}
+
+/*
+ * K1380 (the owner on the Legion, release a96fd1b: Files hung "not
+ * responding", its processes could not be ended, the restart hung). Since
+ * K1190 bulk() lets the controller's lock go while the device answers -
+ * and that lock was all that kept two SCSI commands on one disk apart. A
+ * disk is read by many threads at once (programs' reads, the flusher, the
+ * vault on top), so a second command wrote its CBW into the same msc_buf,
+ * queued it beside the first one's and took over the one waiting slot:
+ * the first command's answer was passed over as stale, the stick saw two
+ * CBWs at once (Bulk-Only allows one), and every command ran into its 20 s
+ * limit and a reset, again and again. Now a command holds the disk from
+ * its CBW to its CSW: while one waits (here for a disk that never
+ * answers), a second command on the same disk queues nothing - only the
+ * first CBW is on the bulk OUT ring.
+ */
+KTEST(a_usb_disk_runs_one_scsi_command_at_a_time)
+{
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    xhci_test_fake_bulk_timeout(x, 1000);
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    static struct scsi_command_job a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    a.x = b.x = x;
+    struct thread *ta = thread_create("usb command a", scsi_command_main, &a);
+    uint64_t deadline = timer_uptime_ms() + 2000;
+    while (ta != NULL && trbs_on_ring(phys[4]) == 0 && timer_uptime_ms() < deadline)
+        thread_sleep_ms(1);
+    uint32_t first = trbs_on_ring(phys[4]);
+    thread_sleep_ms(20);                /* a: past its spin, waiting unlocked */
+    struct thread *tb = thread_create("usb command b", scsi_command_main, &b);
+    thread_sleep_ms(200);               /* b: had it run, its CBW is queued   */
+    uint32_t both = trbs_on_ring(phys[4]);
+    bool a_waiting = !__atomic_load_n(&a.ended, __ATOMIC_ACQUIRE);
+    if (ta != NULL)
+        thread_join(ta);
+    if (tb != NULL)
+        thread_join(tb);
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    fake_xhci_stop(&f, x);
+    kprintf("    (CBWs queued: %u, then %u while the first waited; results %d, %d)\n", first,
+            both, a.result, b.result);
+    KCHECK(ta != NULL && tb != NULL);
+    KCHECK_EQ(first, 1u);
+    KCHECK(a_waiting);                  /* the window the test looks into */
+    KCHECK_EQ(both, 1u);                /* b waited its turn: no second CBW */
+    KCHECK(a.result < 0 && b.result < 0);       /* a disk that never answers */
+    KCHECK(!st.failed);
+}

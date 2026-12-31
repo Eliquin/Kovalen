@@ -586,6 +586,14 @@ struct usb_storage {
     struct semaphore wake;
     uint32_t    empty_wakes;            /* the last wait's wake-ups for
                                            nothing (tests)                  */
+    /* One SCSI command at a time on this disk (K1380): held by
+     * storage_command from the CBW to the CSW. `lock` alone no longer
+     * serialises them - bulk() lets it go while the device answers
+     * (K1190) - and a disk is read by many threads at once (programs'
+     * system calls, the block cache's flusher, a stacked vault, the
+     * disk's own thread): two commands would share msc_buf, pages[] and
+     * the one waiting slot above. Taken before `lock`, never under it. */
+    struct mutex command_lock;
 };
 
 /* A camera, as uvc.c holds it (usb_video.h). Outlives the device: freed
@@ -1938,10 +1946,13 @@ static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length
     if (length > MSC_PAGES * PAGE_SIZE || cdb_length > 16)
         return -EIO;
     __atomic_add_fetch(&storage_commands, 1, __ATOMIC_RELAXED);
+    /* The whole command, CBW to CSW, alone on this disk (K1380). */
+    mutex_lock(&s->command_lock);
     mutex_lock(&x->lock);
     struct usb_device *d = s->d;
     if (d == NULL || d->broken) {
         mutex_unlock(&x->lock);
+        mutex_unlock(&s->command_lock);
         return -ENODEV;
     }
     uint32_t tag = ++s->tag;
@@ -1996,6 +2007,7 @@ static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length
                    moved - i * PAGE_SIZE < PAGE_SIZE ? moved - i * PAGE_SIZE : PAGE_SIZE);
     *actual = moved;
     mutex_unlock(&x->lock);
+    mutex_unlock(&s->command_lock);
     return result;
 
 reset:
@@ -2004,10 +2016,12 @@ reset:
      * that failed: as if unplugged (s->gone is set; msc.c unmounts). */
     bool lost = d->broken || x->failed;
     mutex_unlock(&x->lock);
+    mutex_unlock(&s->command_lock);
     return lost ? -ENODEV : -EIO;
 
 gone:
     mutex_unlock(&x->lock);
+    mutex_unlock(&s->command_lock);
     return -ENODEV;
 }
 
@@ -2034,6 +2048,7 @@ static void start_storage(struct xhci *x, struct usb_device *d)
     s->x = x;
     s->d = d;
     semaphore_init(&s->wake, 0, "usb disk");
+    mutex_init(&s->command_lock, "usb disk command");
     s->transport = (struct msc_transport){
         .command = storage_command, .context = s, .max_transfer = MSC_PAGES * PAGE_SIZE,
         .gone = &s->gone, .vendor = d->vendor, .product = d->product,
@@ -3803,6 +3818,7 @@ int xhci_test_fake_device(struct xhci *x, bool keyboard)
             s->x = x;
             s->d = d;
             semaphore_init(&s->wake, 0, "usb disk");
+            mutex_init(&s->command_lock, "usb disk command");
             d->storage = s;
             x->test_storage = s;
         }
